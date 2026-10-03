@@ -1,12 +1,14 @@
 name: release-packages
 
-# 仅正式版本或人工明确要求时构建全平台安装包,挂为 GitHub Actions artifact(保留 90 天)。
+# 仅正式版本 tag 或人工明确要求时构建全平台安装包,挂为 GitHub Actions artifact(保留 90 天)。
 #
-# 触发条件:
-# - push main 且 VERSION 被修改;
-# - workflow_dispatch 手动触发:全量构建(用于补打/重打或显式验证)。例外:
-#   build-windows-x64 仅在 main ref 上运行(仅由其 if 条件强制;windows-release
-#   Environment 只是发布边界,不含分支保护规则),非 main ref 手动触发时产出 4/5 平台。
+# 触发条件(2026-10 CI 成本重构:全平台构建只挂 release tag):
+# - push tag v*(tag 名必须等于 v$VERSION,fail closed);
+# - workflow_dispatch 手动触发:无条件全量构建(用于补打/重打或显式验证)。例外:
+#   build-windows-x64 仅在 main ref 或 release tag 上运行(仅由其 if 条件强制;
+#   windows-release Environment 只是发布边界,不含分支保护规则),非 main/tag ref
+#   手动触发时产出 4/5 平台。
+# main 上 VERSION bump 的 push 不再自动构建安装包——发布动作 = 打 tag。
 # 普通 PR 不进入本工作流；版本/打包脚本的轻量契约由 pr-check.yml 验证。
 #
 # 资产命名 = 全平台统一前缀 pinvou-agent_<version>- + 平台各自生态的传统架构名:
@@ -31,7 +33,7 @@ name: release-packages
 #   installers); macOS native regression is also folded into its
 #   macos-rust-check push leg (2026-10; the former standalone mac-build was
 #   deleted).
-# - release-packages(本 workflow):VERSION bump 或人工触发时产出全平台安装包 artifact。
+# - release-packages(本 workflow):release tag push 或人工触发时产出全平台安装包 artifact。
 # - 本 workflow 只上传 CI artifact,绝不创建/推送 GitHub Release,release 由人工填写。
 #
 # 签名:Windows nsis 不签名(config/platforms/windows 无证书配置);macOS ad-hoc
@@ -41,9 +43,8 @@ name: release-packages
 
 on:
   push:
-    branches: [main]
-    paths:
-      - 'VERSION'
+    tags:
+      - 'v*'
   workflow_dispatch:
 
 permissions:
@@ -56,7 +57,8 @@ concurrency:
 
 jobs:
   # ── Job 1: 发布 gate(跑 ubuntu 快) ─────────────────────────────────
-  # 只有 VERSION push 或人工触发能进入本工作流，因此通过版本一致性检查后直接放行。
+  # 只有 release tag push 或人工触发能进入本工作流，因此通过版本一致性
+  # 检查与 tag 名比对后直接放行。
   check-version-bump:
     name: 校验发布版本
     runs-on: ubuntu-22.04
@@ -91,13 +93,22 @@ jobs:
       - name: 校验各处版本文件与 VERSION 一致
         run: node scripts/sync-version.mjs --check
 
-      - name: 输出发布版本
+      - name: 输出发布版本 (tag 触发时校验 tag 名 = v$VERSION)
         id: release
         run: |
           set -euo pipefail
 
           V=$(tr -d '[:space:]' < VERSION)
           echo "当前 VERSION: $V"
+          # fail closed:tag 触发时 tag 名必须等于 v$VERSION,防止错版本
+          # 的 tag(或打了 tag 后 VERSION 又被改)产出号实不符的安装包。
+          if [ "$GITHUB_EVENT_NAME" = "push" ]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+            if [ "$TAG" != "v$V" ]; then
+              echo "❌ tag ($TAG) 与 VERSION (v$V) 不一致;请修正 tag 或 VERSION 后重试" >&2
+              exit 1
+            fi
+          fi
           echo "build_required=true" >> "$GITHUB_OUTPUT"
           echo "version=$V" >> "$GITHUB_OUTPUT"
 
@@ -416,7 +427,7 @@ jobs:
 
       # 连接器 CLI 不在构建期下载或打入安装包；用户首次连接时，应用按
       # connectors.lock.json 在线下载、校验并安装到用户目录。
-      # VERSION bump 与人工触发都产出正式 artifact，完整使用 release profile。
+      # release tag 与人工触发都产出正式 artifact，完整使用 release profile。
       - name: 构建 deb
         working-directory: pinvou3-app
         run: node scripts/tauri/build.js build --bundles deb
@@ -459,14 +470,16 @@ jobs:
   build-linux-loongarch64:
     name: 构建 Linux loong64 deb
     needs: check-version-bump
-    # 触发合同:只有手动触发或 push 到 main 才进入这个重交叉构建。
+    # 触发合同:只有手动触发、push 到 main 或 release tag 才进入这个重交叉
+    # 构建(tag 构建 = 全平台发布,与其他四个平台保持一致)。
     # gate 无条件置 build_required=true;一旦本 workflow 的触发面扩大
     # (如引入 pull_request 做发布链路轻量契约验证),缺这层守卫就会让每个
     # 触碰发布链路的 PR 都发起 loong64 交叉构建。
     if: >-
       needs.check-version-bump.outputs.build_required == 'true' &&
       (github.event_name == 'workflow_dispatch' ||
-       (github.event_name == 'push' && github.ref == 'refs/heads/main'))
+       (github.event_name == 'push' &&
+        (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))))
     # GitHub 托管 runner 没有 loong64,job 跑在 x86_64 ubuntu-22.04 上,由
     # scripts/ci-build-linux-loongarch64.sh 全程交叉:sha256 钉死的
     # loong64/cross-tools 20260912(stable, gcc 14.4/glibc 2.38;只有 bfd,
@@ -668,11 +681,11 @@ jobs:
           retention-days: 90
           if-no-files-found: error
 
-  # ── Job 5: Windows x64 nsis(仅受保护的 main 上下文) ────────────────
+  # ── Job 5: Windows x64 nsis(仅受保护的 main / release tag 上下文) ──
   build-windows-x64:
     name: 构建 Windows x64 nsis
     needs: check-version-bump
-    if: github.ref == 'refs/heads/main' && needs.check-version-bump.outputs.build_required == 'true'
+    if: (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) && needs.check-version-bump.outputs.build_required == 'true'
     runs-on: windows-latest
     # 0.10.5 的 nsis 构建耗时 ~86min,90min 上限在 post cache save 阶段被撞掉。
     timeout-minutes: 150
