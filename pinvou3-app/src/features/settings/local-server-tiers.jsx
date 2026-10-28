@@ -166,8 +166,13 @@ export function useModelReasoningTierState({ model, storedEffort = null, baseUrl
 //   onSelect   - (tier) => void
 //   pending    - probe in progress (gray "probing service type…" hint line)
 //   noControlThinking - "thinking is always on and cannot be disabled" hint (takes precedence over "unsupported")
+//   localRoute - true on local server routes (probed local-compatible endpoint or
+//                the local_vllm preset): only there does a two-tier off/high
+//                ladder render its high pill as the thinking toggle label ("On"),
+//                because that pair is the boolean think switch on local wires;
+//                cloud ladders keep the tier names.
 //   variant    - 'composer' | 'form'
-export function ReasoningTierPicker({ t, tiers, selected, onSelect, pending, noControlThinking, variant = 'composer' }) {
+export function ReasoningTierPicker({ t, tiers, selected, onSelect, pending, noControlThinking, localRoute = false, variant = 'composer' }) {
   if (!Array.isArray(tiers) || tiers.length === 0) {
     const detail = (t && t.uiSettingsDetail) || {};
     const text = pending
@@ -185,6 +190,7 @@ export function ReasoningTierPicker({ t, tiers, selected, onSelect, pending, noC
   const tierLabels = variant === 'form'
     ? ((t && t.uiSettingsDetail && t.uiSettingsDetail.reasoningEffortTiers) || {})
     : ((t && t.thinkingDepthTiers) || {});
+  const toggleOnly = localRoute && tiers.length === 2 && tiers[0] === 'off' && tiers[1] === 'high';
   return (
     <div className={variant === 'form' ? 'ml-auto flex flex-wrap justify-end gap-1' : 'flex flex-wrap gap-1'}>
       {tiers.map(tier => (
@@ -200,7 +206,7 @@ export function ReasoningTierPicker({ t, tiers, selected, onSelect, pending, noC
               ? 'h-7 min-w-[52px] px-3 rounded-full text-[13px] font-medium transition-colors bg-[#E5E5EA] text-[#636366] hover:bg-[#D9D9DE] dark:bg-white/[0.07] dark:text-[#C7C7CC] dark:hover:bg-white/[0.12]'
               : 'h-7 min-w-[48px] px-2.5 rounded-full text-[12px] font-medium transition-colors bg-black/[0.05] dark:bg-white/[0.08] text-gray-600 dark:text-gray-300 hover:bg-black/[0.09] dark:hover:bg-white/[0.13]')
           }
-        >{tierLabels[tier] || tier}</button>
+        >{(toggleOnly && tier === 'high' && t?.uiSettingsDetail?.reasoningThinkingEnabled) || tierLabels[tier] || tier}</button>
       ))}
     </div>
   );
