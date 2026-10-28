@@ -1763,5 +1763,43 @@ test('OpenAI Responses wire 谓词的前缀集跨语言一致（bridge.rs ↔ mo
   assert.deepStrictEqual(jsPrefixes, rustPrefixes);
 });
 
+// --- 本地视觉族保留既有思考控制（rebased from the external local-model-reasoning
+// draft; pins the current generic ladders instead of a per-model candidate table) ---
+test('local vision families retain the generic off ladder and stored off choice', () => {
+  // Vision-suffixed local families are NOT in the always-thinking knowledge
+  // table: they keep the four-tier local ladder whose off tier stays
+  // selectable, a stored off survives normalization verbatim, and the model
+  // switch default stays the lowest thinking tier (low), not off.
+  const visionModels = [
+    'DeepSeek-V4-Flash-Vision-Exp',
+    'DeepSeek-V4-Flash-Vision-Exp-NVFP4',
+    'nvidia/DeepSeek-V4-Flash-Vision-Exp',
+  ];
+  for (const name of visionModels) {
+    const model = mk({ preset: 'local_vllm', model: name, base_url: 'http://127.0.0.1:8000/v1' });
+    assert.strictEqual(alwaysThinkingSpecForModel(name), null, `${name}: knowledge-table miss`);
+    assert.deepStrictEqual(
+      [...reasoningEffortTiersForModel(model)],
+      ['off', 'low', 'medium', 'high'],
+      `${name}: static vllm ladder must keep the off tier`,
+    );
+    for (const kind of ['vllm', 'sglang', 'llamacpp', null]) {
+      assert.deepStrictEqual(
+        [...localReasoningTiers(name, kind)],
+        ['off', 'low', 'medium', 'high'],
+        `${name}/${kind}: probed ladder must keep the off tier`,
+      );
+    }
+    assert.strictEqual(normalizeStoredReasoningEffort(model, 'off'), 'off', `${name}: stored off retained`);
+    assert.strictEqual(reasoningEffortForModelSwitch(model), 'low', `${name}: default stays low`);
+  }
+  // The always-thinking knowledge table still governs R1 thinking variants on
+  // local routes: noControl → no tier switch offered at all.
+  assert.deepStrictEqual(alwaysThinkingSpecForModel('DeepSeek-R1-Flash-Vision'), { noControl: true });
+  const r1Vision = mk({ preset: 'local_vllm', model: 'DeepSeek-R1-Flash-Vision', base_url: 'http://127.0.0.1:8000/v1' });
+  assert.strictEqual(reasoningEffortTiersForModel(r1Vision), null);
+  assert.strictEqual(localReasoningTiers('DeepSeek-R1-Flash-Vision', 'vllm'), null);
+});
+
 console.log(`\nmodel_catalog_grouping: ${pass} passed, ${fail} failed`);
 if (fail > 0) process.exit(1);
