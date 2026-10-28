@@ -12198,6 +12198,58 @@ mod tests {
         }
     }
 
+    #[test]
+    fn reviewed_local_reasoning_keeps_route_and_credentials() {
+        let (_lock, _env) = locked_env(&[
+            "DEEPSEEK_MODEL",
+            "DEEPSEEK_PROVIDER",
+            "DEEPSEEK_BASE_URL",
+            "DEEPSEEK_API_KEY",
+        ]);
+        for (model, stored, expected) in [
+            // Models outside the always-thinking table keep their explicit
+            // stored tier verbatim ("explicit user choice wins").
+            ("Qwen3.8-27B-NVFP4", "high", "high"),
+            ("Qwen3.8-Flash-Next-NVFP4", "max", "max"),
+            ("Ornith-1.5-35B-A3B-NVFP4", "medium", "medium"),
+            ("Qwen3.6-35B-A3B-NVFP4-Fast", "low", "low"),
+            // GLM-5.3 is always-thinking with only low/high controllable:
+            // an out-of-tier stored value normalizes to the lowest tier.
+            ("GLM-5.3-Flash-NVFP4", "medium", "low"),
+            ("GLM-5.3-Flash-NVFP4", "high", "high"),
+            ("DeepSeek-V4-Flash-Vision-Exp", "medium", "medium"),
+        ] {
+            let mut bridge = fixture_bridge();
+            set_active_model(
+                &mut bridge,
+                ModelPreset::OpenaiCompatible,
+                model,
+                "http://127.0.0.1:8000/v1",
+                "fixture-local-key",
+            );
+            bridge.probed_local_kind = Some(LocalServerKind::Sglang);
+            bridge.prefs.advanced.saved_models[0].reasoning_effort = Some(stored.to_string());
+            let config = bridge.build_dt_config();
+            assert_eq!(
+                config.reasoning_effort.as_deref(),
+                Some(expected),
+                "{model}"
+            );
+            assert_eq!(bridge.provider(), "vllm");
+            assert_eq!(bridge.base_url(), "http://127.0.0.1:8000/v1");
+            assert_eq!(
+                config.providers.as_ref().unwrap().vllm.api_key.as_deref(),
+                Some("fixture-local-key")
+            );
+            assert_eq!(
+                bridge.prefs.advanced.saved_models[0]
+                    .reasoning_effort
+                    .as_deref(),
+                Some(stored)
+            );
+        }
+    }
+
     /// Tachyon (驭光) 探测命中走独立的 engine provider 方言：默认档 low（不落
     /// `_ => Some("high")` 通配，high 在 Tachyon wire 上是 400）、本地免密、
     /// providers.tachyon 槽位携带 separate_field 流式风格（reasoning_content
