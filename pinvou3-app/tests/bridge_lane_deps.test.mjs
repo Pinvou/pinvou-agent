@@ -243,7 +243,12 @@ const EXPECTED_SURFACE = {
   // read START boundary for absence proofs) reads only the shared closure's
   // modelsLoadSeq counter — no invoke, no cluster-visible dependency. Count
   // only.
-  sharedFnCount: 333,
+  // handleModeSwitchFailure / editResendSyncBlocked / markModeSwitchSettled
+  // (#809 review P2, receipt-equals-effective) read invoke / bt /
+  // addSystemItemFor / applyAuthoritativeModeState / state — every dep the
+  // consuming clusters (web, tauriInteraction) already pass for
+  // setPlanModeNext; no cluster literal gains a dep — count only.
+  sharedFnCount: 336,
 };
 
 assert.equal(
