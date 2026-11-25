@@ -25,7 +25,8 @@ use std::{collections::HashMap, path::PathBuf, sync::Arc};
 use anyhow::Result;
 use deepseek_tui::AppMode;
 use deepseek_tui::config::{
-    ApiProvider, Config as DtConfig, ProviderConfig, ProvidersConfig, wire_model_for_provider,
+    ApiProvider, Config as DtConfig, ProviderConfig, ProvidersConfig, ToolSchemaPolicy,
+    wire_model_for_provider,
 };
 use deepseek_tui::core::engine::EngineConfig;
 use deepseek_tui::core::ops::Op;
@@ -2408,6 +2409,7 @@ impl Pinvou3Bridge {
             memory_path: _,
             locale_tag: _,
             strict_tool_mode: _,
+            tool_schema_policy: _,
             translation_enabled: _,
             vision_config: _,
             subagent_api_timeout: _, // pinvou3-customized (see below); 120s is not enough for local slow inference
@@ -2499,10 +2501,10 @@ impl Pinvou3Bridge {
             // enumerates the default shape; the real per-session keychain is
             // assigned in `build_engine_config_for_session_roots`.
             workspace_roots: _,
-            // Engine-owned tool-schema policy knob (fork #179): pass the
-            // engine default (`auto`) through untouched; a host-side UI lane
-            // lands separately and never via this bridge.
-            tool_schema_policy,
+            // Engine-owned tool-schema policy knob (fork #179): the host
+            // bridge pins it to `Relaxed` below (the independent host-side
+            // policy lane), so the engine default is not passed through.
+            tool_schema_policy: _,
         } = EngineConfig::default();
 
         // Hooks have two consumption paths: turn_loop runs ToolCallBefore
@@ -2578,9 +2580,9 @@ impl Pinvou3Bridge {
             memory_path: paths::memory_path(),
             locale_tag: self.locale_tag().to_string(),
             strict_tool_mode: false,
-            // Engine default (`auto`) passed through from the destructure
-            // above: the host takes no policy override here.
-            tool_schema_policy,
+            // Independent host-side policy lane: pin `Relaxed` here rather
+            // than passing the engine default (`auto`) through.
+            tool_schema_policy: ToolSchemaPolicy::Relaxed,
             // pinvou3's Chinese users are already in a Chinese context; the
             // /translate path is not used
             translation_enabled: false,
@@ -8880,6 +8882,16 @@ mod tests {
                 .max_tool_calls,
             None,
             "the removed knob must not reach per-session configs either"
+        );
+    }
+
+    #[test]
+    fn forkguard_relaxed_tool_schema_preserves_automatic_tool_choice() {
+        let cfg = fixture_bridge().build_engine_config();
+        assert_eq!(cfg.tool_schema_policy, ToolSchemaPolicy::Relaxed);
+        assert!(
+            !cfg.strict_tool_mode,
+            "relaxed schemas must preserve automatic tool choice"
         );
     }
 
