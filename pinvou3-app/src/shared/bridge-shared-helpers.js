@@ -4641,14 +4641,23 @@
     // Draft state: do not materialize a session; rewrite this lane's global
     // default (two-lane semantics).
     if (!sid) { await setDraftMode("yolo"); return; }
+    const switchAttempt = beginModeSwitchAttempt(sid);
+    let preSwitchMode = null;
+    runSyncOnSession(sid, function () { preSwitchMode = state.modeState && state.modeState.mode; });
     try {
       // The invoke targets sid directly at issue time; after the await, the
-      // result is written back to the same sid (the protocol fingerprint is
-      // computed from the call text; parameterizing it requires recomputing the
-      // interaction-feature digest in step).
-      const st = await invoke("exit_plan_to_yolo", { sessionId: sid });
+      // result is written back to the same sid and modeSyncSeq is bumped.
+      const outcome = await invoke("exit_plan_to_yolo", { sessionId: sid });
+      // Settlement acceptance BEFORE any projection or notice (review P2):
+      // a stale success — a newer switch already settled — must not write
+      // its old state back or emit its durability note.
+      if (!settleModeSwitchSuccess(sid, switchAttempt)) { notify(); return; }
+      const st = outcome && outcome.state ? outcome.state : outcome;
       applyAuthoritativeModeState(sid, st);
-    } catch (e) { addSystemItemFor(sid, bt("exitPlanFailed") + e); }
+      if (outcome && outcome.persist_error) {
+        addSystemItemFor(sid, bt("modePersistFailed") + outcome.persist_error);
+      }
+    } catch (e) { await handleModeSwitchFailure(sid, e, bt("exitPlanFailed"), switchAttempt, preSwitchMode); }
     notify();
   }
 
@@ -6452,7 +6461,7 @@
     },
     "tauriInteraction": function (deps) {
       const b = sharedBridgeBase(ensureCells(deps));
-      return Object.freeze({ refreshSuperPerm: b.refreshSuperPerm, toggleSuperPerm: b.toggleSuperPerm, setModeLane: b.setModeLane, patchItemById: b.patchItemById, runOnSession: b.runOnSession, addSystemItemFor: b.addSystemItemFor, patchItemByIdFor: b.patchItemByIdFor, flushAssistantMessageToHistory: b.flushAssistantMessageToHistory, startThinking: b.startThinking, thinkingTool: b.thinkingTool, thinkingIdle: b.thinkingIdle, stopThinking: b.stopThinking, isActionablePlanCard: b.isActionablePlanCard, setPlanModeNext: b.setPlanModeNext, planStuckReplan: b.planStuckReplan, submitUserInput: b.submitUserInput, beginModeSwitchAttempt: b.beginModeSwitchAttempt, settleModeSwitchSuccess: b.settleModeSwitchSuccess, handleModeSwitchFailure: b.handleModeSwitchFailure, editResendSyncBlocked: b.editResendSyncBlocked });
+      return Object.freeze({ refreshSuperPerm: b.refreshSuperPerm, toggleSuperPerm: b.toggleSuperPerm, setModeLane: b.setModeLane, patchItemById: b.patchItemById, runOnSession: b.runOnSession, addSystemItemFor: b.addSystemItemFor, patchItemByIdFor: b.patchItemByIdFor, flushAssistantMessageToHistory: b.flushAssistantMessageToHistory, startThinking: b.startThinking, thinkingTool: b.thinkingTool, thinkingIdle: b.thinkingIdle, stopThinking: b.stopThinking, isActionablePlanCard: b.isActionablePlanCard, setPlanModeNext: b.setPlanModeNext, planStuckReplan: b.planStuckReplan, discardPlan: b.discardPlan, exitPlanToYolo: b.exitPlanToYolo, submitUserInput: b.submitUserInput, beginModeSwitchAttempt: b.beginModeSwitchAttempt, settleModeSwitchSuccess: b.settleModeSwitchSuccess, handleModeSwitchFailure: b.handleModeSwitchFailure, editResendSyncBlocked: b.editResendSyncBlocked });
     },
     "tauriMemory": function (deps) {
       const b = sharedBridgeBase(ensureCells(deps));
