@@ -709,7 +709,7 @@ async function createNewSession() { return pinvouSharedtauriSessions().createNew
             // during the awaits above the user may have switched away, and
             // running the mode command against the current active session would
             // target the wrong one.
-            const stagedAttempt = pinvouSharedtauriSessions().beginModeSwitchAttempt(meta.id);
+            const stagedAttempt = pinvouSharedtauriSessions().beginModeSwitchAttempt();
             let stagedPreMode = null;
             runSyncOnSession(meta.id, function () { stagedPreMode = state.modeState && state.modeState.mode; });
             try {
@@ -755,7 +755,7 @@ async function createNewSession() { return pinvouSharedtauriSessions().createNew
         // Use the meta.id captured at materialization, not activeSessionId: the user
         // may have switched away during the awaits above, and a mode command against the current active session would target the wrong object.
         if (["plan", "yolo", "auto"].includes(laneDefault)) {
-          const laneAttempt = pinvouSharedtauriSessions().beginModeSwitchAttempt(meta.id);
+          const laneAttempt = pinvouSharedtauriSessions().beginModeSwitchAttempt();
           let lanePreMode = null;
           runSyncOnSession(meta.id, function () { lanePreMode = state.modeState && state.modeState.mode; });
           try {
