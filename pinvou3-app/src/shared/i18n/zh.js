@@ -45,7 +45,7 @@ const codexZh = {
   branchSwitchCommitPrompt:(branch)=>`将全部未提交更改提交到当前分支，然后切换到「${branch}」：`,
   branchSwitchBusyError:'Agent 正在运行，请等待当前任务完成后再切换分支',
   modePersistFailed:'模式已生效但未保存——重启后将恢复旧模式： ',
-  modeAskPersistFailed:'模式已生效，但 ask-on-guardrail 设置未保存： ',
+  modeAskPersistFailed:'模式已生效，但「守卫命中时询问」设置未保存： ',
   modeSyncFailedEffective:'模式已生效，但引擎实时同步失败；重新切换一次可修复： ',
   recreatePrefix:'原项目目录已不存在，', recreate:'重新创建会话',
   welcomeTitle:'使用代码 Agent 处理代码任务',
@@ -217,9 +217,9 @@ export const dictZh = {
         kbMount: '知识库', kbMountTitle: '管理本对话挂载的知识集', kbMountPick: '选择知识集', kbMountNone: '还没有知识集，前往「知识库」创建或连接', kbMountRemove: '移除全部', kbMountRemoveOne: '移除此知识集', kbMountEnable: '启用', kbMountDisable: '停用', kbMountEnabled: '已启用', kbMountDisabled: '已停用', kbMountCount: n => `${n} 个知识库`,  kbMountNoModel: '需先安装 Embedding 模型：前往「知识库 → 本地知识库」下载后即可挂载', kbMountNotReady: 'Embedding 模型正在加载或加载失败，暂时无法挂载知识集',
         modeYolo: 'YOLO', modePlan: 'Plan', modeSwitchTitle: '切换工作模式', modeYoloDesc: '直接动手执行', modePlanDesc: '先出方案，确认后执行',
         modeAuto: 'Auto', modeAutoDesc: '普通操作逐项询问确认，工作区内文件写入免确认',
-        modeAutoUnsupportedHint: 'Web 端无审批决策面：草稿车道默认与已物化会话均不支持 Auto',
+        modeAutoUnsupportedHint: '网页端没有审批决策卡：Auto 不能作为新会话的默认模式，已创建的会话也无法切换到 Auto',
         modeAskOnGuardrail: '守卫命中时询问', modeAskOnGuardrailDesc: '关闭后守卫命中将直接拒绝，不再弹卡询问',
-        modeYoloConfirmTitle: '切换到 YOLO 模式？', modeYoloConfirmBody: '该模式下模型将对你的项目目录全自动读写、可执行 shell 命令，无逐步审批。', modeYoloConfirmHint: '确认后全局记住，以后切换不再提示。', modeYoloConfirmHintWeb: '网页端暂不能保存这次确认——每次进入 Yolo 都会再次提示。', modeYoloConfirmOk: '确认切换', modeYoloConfirmCancel: '取消',
+        modeYoloConfirmTitle: '切换到 YOLO 模式？', modeYoloConfirmBody: '该模式下模型将对你的项目目录全自动读写、可执行 shell 命令，无逐步审批。', modeYoloConfirmHint: '确认后全局记住，以后切换不再提示。', modeYoloConfirmHintWeb: '网页端暂不能保存这次确认——每次进入 YOLO 都会再次提示。', modeYoloConfirmOk: '确认切换', modeYoloConfirmCancel: '取消',
  
         kbRescan: '重新扫描', kbScanning: '扫描中',  kbScanNow: '扫描本机',
   
@@ -623,12 +623,12 @@ export const dictZh = {
         stuckPlanPre: '⚠️ AI 在 Plan 模式调用了', stuckPlanPost: '但被白名单挡掉。Plan 模式只能讨论方案,不能动手。给你两个出路:',
         handled: '已处理',
         stuckReplan: '📋 让 AI 重出方案',
-        stuckGoAuto: '继续 (Auto)', stuckGoYolo: '继续 (Yolo)',
+        stuckGoAuto: '继续 (Auto)', stuckGoYolo: '继续 (YOLO)',
         approvalTitle: '需要你审批的工具调用', approvalIntent: '模型意图',
         approvalAllow: '允许', approvalAllowSession: '本会话允许', approvalDeny: '拒绝',
         approvalAllowed: '✅ 已允许', approvalAllowedSession: '✅ 本会话允许', approvalDenied: '🚫 已拒绝', approvalSubmitting: '提交中…',
         approvalShowFullInput: '查看完整输入',
-        approvalOutcomeUnknown: '⚠️ 结果未知——引擎可能在迟交这次决策；请以会话中的实际执行结果为准',
+        approvalOutcomeUnknown: '⚠️ 决策结果未知——引擎可能稍后才应用这次决策；请稍后在会话中核对该步骤是否实际执行',
         // 品悟检阅卡(PinvouSummonCard/Rows/Loading)。品/悟 字形是品牌、保留;周边文案随语言。
         pvLoadingPin: 'Pinvou 品·查错检阅', pvLoadingWu: 'Pinvou 悟·发散补全',
         pvLoadingPinSub: '正在逐条核对、揪问题', pvLoadingWuSub: '正在比对完整性维度、发散补点',
@@ -1123,7 +1123,7 @@ dictZh.uiChatWorkspace = {
   // modeYoloConfirm*，但措辞是「工作目录」而非「项目目录」，故独立成键）。
   yoloConfirmTitle:'切换到 YOLO 模式？', yoloConfirmBody:'该模式下模型将对你的工作目录全自动读写、可执行 shell 命令，无逐步审批。',
   yoloConfirmHint:'确认后全局记住，以后切换不再提示。',
-  yoloConfirmHintWeb:'网页端暂不能保存这次确认——每次进入 Yolo 都会再次提示。', yoloConfirmOk:'确认切换', yoloConfirmCancel:'取消',
+  yoloConfirmHintWeb:'网页端暂不能保存这次确认——每次进入 YOLO 都会再次提示。', yoloConfirmOk:'确认切换', yoloConfirmCancel:'取消',
 };
 
 // 会话「更多」菜单的查看工作区弹窗（features/projects/SessionWorkspaceDialog.jsx）：

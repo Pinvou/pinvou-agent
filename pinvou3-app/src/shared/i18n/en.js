@@ -216,7 +216,7 @@ export const dictEn = {
         kbMount: 'Knowledge', kbMountTitle: 'Manage collections attached to this chat', kbMountPick: 'Pick a collection', kbMountNone: 'No collections yet — create or connect one in Knowledge', kbMountRemove: 'Remove all', kbMountRemoveOne: 'Remove this collection', kbMountEnable: 'Enable', kbMountDisable: 'Disable', kbMountEnabled: 'Enabled', kbMountDisabled: 'Disabled', kbMountCount: n => `${n} knowledge bases`,  kbMountNoModel: 'Install the embedding model first (Knowledge → Local Knowledge) to attach a local collection', kbMountNotReady: 'The embedding model is still loading or failed to load, so collections cannot be attached yet',
         modeYolo: 'YOLO', modePlan: 'Plan', modeSwitchTitle: 'Switch mode', modeYoloDesc: 'Act directly', modePlanDesc: 'Plan first, then execute',
         modeAuto: 'Auto', modeAutoDesc: 'Asks per ordinary operation; workspace file writes skip confirmation',
-        modeAutoUnsupportedHint: 'The web face has no approval decision surface: Auto is unavailable both as the lane draft default and for a materialized session',
+        modeAutoUnsupportedHint: 'The web app cannot show approval cards: Auto is unavailable as the default for new chats, and chats that are already created cannot switch to it',
         modeAskOnGuardrail: 'Ask on guardrail hits', modeAskOnGuardrailDesc: 'When off, guardrail hits are denied outright without prompting',
         modeYoloConfirmTitle: 'Switch to YOLO mode?', modeYoloConfirmBody: 'In this mode the model reads and writes your project directory fully automatically and can run shell commands, without step-by-step approvals.', modeYoloConfirmHint: 'Remembered globally once confirmed — you will not be asked again.', modeYoloConfirmHintWeb: 'The web face cannot store this confirmation yet — you will be asked again on each entry.', modeYoloConfirmOk: 'Confirm', modeYoloConfirmCancel: 'Cancel',
  
@@ -621,7 +621,7 @@ export const dictEn = {
         stuckPlanPre: '⚠️ In Plan mode the AI called', stuckPlanPost: 'but the whitelist blocked it. Plan mode is discussion-only. Two ways out:',
         handled: 'Handled',
         stuckReplan: '📋 Ask AI to re-plan',
-        stuckGoAuto: 'Continue (Auto)', stuckGoYolo: 'Continue (Yolo)',
+        stuckGoAuto: 'Continue (Auto)', stuckGoYolo: 'Continue (YOLO)',
         approvalTitle: 'Tool call awaiting your approval', approvalIntent: 'Model intent',
         approvalAllow: 'Allow', approvalAllowSession: 'Allow for this session', approvalDeny: 'Deny',
         approvalAllowed: '✅ Allowed', approvalAllowedSession: '✅ Allowed for this session', approvalDenied: '🚫 Denied', approvalSubmitting: 'Submitting…',

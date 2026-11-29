@@ -1378,8 +1378,8 @@ try {
     // （doSendFor/editLastTurn 的当前档语义不变）。
     assert.match(web, /opts && opts\.requireExecutablePostAccept && modeState\.post_accept_mode === "auto"[\s\S]{0,200}?webAutoNoticeAndThrow\(sid\);/,
       'acceptPlan 必须校验 post_accept_mode（将恢复的执行模式）并走同一拒绝面');
-    assert.match(web, /async function acceptPlan\(itemId, planMarkdown, echo, planId\) \{[\s\S]{0,3200}?return await webAutoAdmissionGate\(sid, function \(\) \{\s*\n\s*return acceptPlanAdmitted\(sid, itemId, planMarkdown, echo, planId, admissionToken\);\s*\n\s*\}, \{ requireExecutablePostAccept: true \}\);[\s\S]{0,120}?\} finally \{\s*\n\s*releaseAdmission\(sid, admissionToken\);\s*\n\s*flushQueued\(sid\);/,
-      'acceptPlan 必须携带 requireExecutablePostAccept 进入姿态门,并在受理拥有者持有下过门（finally 释放 + 补排空,round-20 M2）');
+    assert.match(web, /async function acceptPlan\(itemId, planMarkdown, echo, planId\) \{[\s\S]{0,3200}?return await webAutoAdmissionGate\(sid, function \(\) \{\s*\n\s*return acceptPlanAdmitted\(sid, itemId, planMarkdown, echo, planId, admissionToken\);\s*\n\s*\}, \{ requireExecutablePostAccept: true \}\);[\s\S]{0,120}?\} finally \{\s*\n\s*releaseAdmission\(sid, admissionToken\);\s*\n\s*(?:\/\/[^\n]*\n\s*)*try \{\s*\n\s*flushQueued\(sid\);/,
+      'acceptPlan 必须携带 requireExecutablePostAccept 进入姿态门,并在受理拥有者持有下过门（finally 释放 + 补排空;round-24 M1 起补排空重抛就地收容）');
     assert.match(web, /webAutoSendNoticeSids = new Map\(\)/,
       'Auto 拦截通告必须按 sid 去重（flushQueued 每 turn-end 重试,不去重会逐轮刷屏）');
     assert.match(web, /webAutoSendNoticeSids\.size > WEB_AUTO_SEND_NOTICE_CAP/,
