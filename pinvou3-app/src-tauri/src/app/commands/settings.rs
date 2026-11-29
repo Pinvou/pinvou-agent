@@ -603,7 +603,7 @@ pub(super) fn save_model_inner(
     // lowercase + one trailing :latest on the model; trim → strip suffix →
     // trim on the endpoint) so the resolution agrees with the guard.
     let resolved = std::cell::RefCell::new(model.id.clone());
-    UserPrefs::update_transaction_with_post_commit(
+    UserPrefs::update_transaction_with_recovery(
         |prefs| {
             prefs.normalize_model_record(&mut model);
             // An explicitly selected existing id takes precedence over the
@@ -612,15 +612,44 @@ pub(super) fn save_model_inner(
             // resolving B's identity to first-match A would overwrite A and
             // never edit B. Canonical reconciliation applies only when the
             // incoming id does not exist — a genuinely fresh allocation.
-            let target_id = if prefs.model_by_id(&model.id).is_some() {
-                model.id.clone()
+            //
+            // A fresh allocation whose identity resolves to an EXISTING
+            // record (review P2, the delayed-rewrite witness: the previous
+            // shape adopted the hit as the target id, destination_conflicts
+            // saw an unchanged identity and upsert took its same-ID
+            // replacement arm — the fresh-Add conflict arm never fired and
+            // the unselected record's name/limits/options were replaced by
+            // the form's fresh defaults) is an ADD onto an occupied
+            // identity, never an edit of a record the user selected:
+            // keyless is idempotent — report the existing id and touch
+            // nothing; a key is a conflict surfaced BEFORE any credential
+            // effect (silently reporting success with the key unused would
+            // leave the user believing they configured a credential that
+            // was never stored).
+            let (target_id, old) = if prefs.model_by_id(&model.id).is_some() {
+                let retained = prefs.model_by_id(&model.id).cloned();
+                (model.id.clone(), retained)
+            } else if let Some(hit) = prefs
+                .resolve_model_identity(&model.model, &model.base_url, model.endpoint_mode.as_deref())
+            {
+                if model.api_key.trim().is_empty() {
+                    resolved.borrow_mut().clone_from(&hit);
+                    return Ok(());
+                }
+                return Err(sanitize_command_error(
+                    "save_model",
+                    format!(
+                        "a model with the same name and endpoint already exists (id {hit}); edit that record to replace its credential"
+                    ),
+                ));
             } else {
-                prefs
-                    .resolve_model_identity(&model.model, &model.base_url, model.endpoint_mode.as_deref())
-                    .unwrap_or_else(|| model.id.clone())
+                // Genuinely new identity: keep the fresh allocation; there
+                // is no retained record, so no destination check (the
+                // identity is unoccupied by the resolver's own miss) — the
+                // upsert's locked collision line stays as defense in depth.
+                (model.id.clone(), None)
             };
             resolved.borrow_mut().clone_from(&target_id);
-            let old = prefs.model_by_id(&target_id).cloned();
             if let Some(old_ref) = old.as_ref() {
                 // Identity-CHANGING edit: the final normalized destination
                 // must not collide with ANOTHER record — the form key check
@@ -673,21 +702,25 @@ pub(super) fn save_model_inner(
                 }
             }
         },
-    )
-    .map_err(|error| {
         // Commit failure after a Replace (review P2): restore the captured
         // working secret so the saved model's credential keeps working
-        // instead of silently using the key the failed save wrote.
-        if let Some(restore) = credential_restore.borrow_mut().take() {
-            if let Err(restore_error) = store.set(&restore.reference, &restore.previous) {
-                log::warn!(
-                    "save_model: commit failed and the working credential could not be restored: {}",
-                    restore_error.user_message()
-                );
+        // instead of silently using the key the failed save wrote. The
+        // recovery hook runs INSIDE the transaction's critical section —
+        // a restore executed after the locks were released would race a
+        // concurrent writer that commits a newer secret for the same
+        // reference and silently undo it (review P2, delayed-restore
+        // witness). Restoration errors are returned and appended to the
+        // transaction error (never swallowed).
+        || {
+            if let Some(restore) = credential_restore.borrow_mut().take() {
+                store.set(&restore.reference, &restore.previous)
+                    .map_err(|e| e.user_message())
+            } else {
+                Ok(())
             }
-        }
-        sanitize_command_error("save_model", error)
-    })?;
+        },
+    )
+    .map_err(|error| sanitize_command_error("save_model", error))?;
     // The ACTUAL persisted id (review P2): identity reconciliation can keep
     // an existing record, and the pool notification must bump THAT record —
     // a key replacement updates its credential reference without changing
