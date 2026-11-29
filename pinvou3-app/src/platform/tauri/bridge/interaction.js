@@ -614,6 +614,7 @@ async function planStuckReplan(itemId) { return pinvouSharedtauriInteraction().p
         card.statusLabel = "";
       });
     } catch (e) {
+      let settledDuringAwait = false;
       runSyncOnSession(sid, function () {
         card.submitting = false;
         // M5: terminal cleanup (chat:done) may already have settled the card to cancelled in
@@ -629,9 +630,17 @@ async function planStuckReplan(itemId) { return pinvouSharedtauriInteraction().p
         if (!card.resolved) {
           card.resolved = previous.resolved;
           card.cardState = previous.cardState;
+        } else {
+          // The card settled while our decide_approval was in flight
+          // (another surface's decision or the turn-terminal sweep won
+          // the race): our click is moot and the backend rejection is the
+          // expected echo of it — appending a failure notice under a
+          // visibly settled card would describe a failure that never
+          // happened (round-24 review L07-F1).
+          settledDuringAwait = true;
         }
       });
-      addSystemItemFor(sid, bt("approvalDecisionFailed") + e);
+      if (!settledDuringAwait) addSystemItemFor(sid, bt("approvalDecisionFailed") + e);
     }
     notify();
   }

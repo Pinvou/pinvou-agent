@@ -1957,10 +1957,32 @@ async function createNewSession() { return pinvouSharedweb().createNewSession();
           const abortLaneDefault = state.modeDefaults
             && state.modeDefaults[state.modeLane === "code" ? "code" : "work"];
           if (["plan", "yolo", "auto"].includes(abortLaneDefault)) {
-            (abortLaneDefault === "plan"
+            // Still fire-and-forget (the abort leg must not hold the
+            // caller's send on a mode round trip), but the outcome is no
+            // longer dropped (round-24 review M2): persist_error means the
+            // mode IS effective engine-side while the durable record can
+            // reopen as the old value — surface the same truthful notice
+            // as the committed lane arm below, scoped to the created
+            // session; a rejected command surfaces the switch-failure
+            // notice (a failed application degrades to the Auto fallback).
+            const abortAttempt = (abortLaneDefault === "plan"
               ? invoke("set_plan_mode_next", { sessionId: meta.id })
-              : invoke("set_session_mode", { sessionId: meta.id, mode: abortLaneDefault })
-            ).catch(function () {});
+              : invoke("set_session_mode", { sessionId: meta.id, mode: abortLaneDefault }));
+            abortAttempt
+              .then(function (abortOutcome) {
+                if (abortOutcome && abortOutcome.persist_error) {
+                  runSyncOnSession(meta.id, function () {
+                    addSystemItem(bt("modePersistFailed") + abortOutcome.persist_error);
+                  });
+                  notify();
+                }
+              })
+              .catch(function (abortError) {
+                runSyncOnSession(meta.id, function () {
+                  addSystemItem(bt("switchModeFailed") + abortError);
+                });
+                notify();
+              });
           }
           return null;
         }
