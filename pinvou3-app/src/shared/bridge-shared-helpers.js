@@ -30,7 +30,6 @@
   // edit-resend guards dispatched through another. The per-instance begin/
   // settle/failure functions close over this state.
   const modeSyncUnresolvedSids = new Set();
-  const modeSyncAttempt = new Map();
   // Round-24 review L05-4a: attempt ids are a process-global monotonic
   // sequence, never a per-sid counter. A deleted session's fence maps are
   // swept (purgeModeSyncStateForSession), so a per-sid counter restarts at 1
@@ -4403,9 +4402,12 @@
   // those surfaces, so one owner is shared by every instance of this
   // script load (the state itself lives at the top of this script; the
   // begin/settle/failure functions below close over it).
-  function beginModeSwitchAttempt(sid) {
+  function beginModeSwitchAttempt() {
+    // The returned seq id IS the attempt identity (L05-4a): the fence
+    // comparisons run against modeSyncSettled, and the per-sid attempt map
+    // this write used to feed was never read anywhere — removed (sonarjs
+    // no-unused-collection), not disabled.
     const next = ++modeSyncAttemptSeq;
-    modeSyncAttempt.set(sid, next);
     return next;
   }
   // Settlement acceptance (review P2, delayed-success ordering): returns
@@ -4501,7 +4503,6 @@
   // onSessionBufferPurged hook instead.
   function purgeModeSyncStateForSession(sid) {
     modeSyncUnresolvedSids.delete(sid);
-    modeSyncAttempt.delete(sid);
     modeSyncSettled.delete(sid);
     modeSyncUnresolvedArmedBy.delete(sid);
   }
@@ -4513,7 +4514,7 @@
     // first — clicking Plan on the draft page conjured an empty session).
     const sid = state.activeSessionId;
     if (!sid) { await setDraftMode("plan"); return; }
-    const switchAttempt = beginModeSwitchAttempt(sid);
+    const switchAttempt = beginModeSwitchAttempt();
     let preSwitchMode = null;
     runSyncOnSession(sid, function () { preSwitchMode = state.modeState && state.modeState.mode; });
     try {
@@ -4597,7 +4598,7 @@
     // Draft state: do not materialize a session; rewrite this lane's global
     // default (two-lane semantics).
     if (!sid) { await setDraftMode("yolo"); return; }
-    const switchAttempt = beginModeSwitchAttempt(sid);
+    const switchAttempt = beginModeSwitchAttempt();
     let preSwitchMode = null;
     runSyncOnSession(sid, function () { preSwitchMode = state.modeState && state.modeState.mode; });
     try {

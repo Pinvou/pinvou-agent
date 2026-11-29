@@ -402,7 +402,7 @@ async function planStuckReplan(itemId) { return pinvouSharedtauriInteraction().p
     });
     if (stuck && (stuck.submitting || stuck.resolved)) return;
     patchItemByIdFor(sid, itemId, { submitting: true }); notify();
-    const switchAttempt = pinvouSharedtauriInteraction().beginModeSwitchAttempt(sid);
+    const switchAttempt = pinvouSharedtauriInteraction().beginModeSwitchAttempt();
     let preSwitchMode = null;
     runSyncOnSession(sid, function () { preSwitchMode = state.modeState && state.modeState.mode; });
     try {
@@ -458,7 +458,7 @@ async function planStuckReplan(itemId) { return pinvouSharedtauriInteraction().p
     });
     if (stuck && (stuck.submitting || stuck.resolved)) return;
     patchItemByIdFor(sid, itemId, { submitting: true }); notify();
-    const switchAttempt = pinvouSharedtauriInteraction().beginModeSwitchAttempt(sid);
+    const switchAttempt = pinvouSharedtauriInteraction().beginModeSwitchAttempt();
     let preSwitchMode = null;
     runSyncOnSession(sid, function () { preSwitchMode = state.modeState && state.modeState.mode; });
     try {
@@ -500,7 +500,7 @@ async function planStuckReplan(itemId) { return pinvouSharedtauriInteraction().p
       ? targetSessionId
       : state.activeSessionId;
     if (!sid) return;
-    const switchAttempt = pinvouSharedtauriInteraction().beginModeSwitchAttempt(sid);
+    const switchAttempt = pinvouSharedtauriInteraction().beginModeSwitchAttempt();
     let preSwitchMode = null;
     runSyncOnSession(sid, function () { preSwitchMode = state.modeState && state.modeState.mode; });
     try {
@@ -627,10 +627,7 @@ async function planStuckReplan(itemId) { return pinvouSharedtauriInteraction().p
         // unknown state — restoring pre-call active would flip it back to clickable (re-inviting a click
         // on a possibly consumed decision), so we must yield. When the event lands later this restores as usual and the convergence event then rewrites the card to unknown (undecided cards only); both arrival orders converge to undecidable.
         if (card.cardState === "unknown") return;
-        if (!card.resolved) {
-          card.resolved = previous.resolved;
-          card.cardState = previous.cardState;
-        } else {
+        if (card.resolved) {
           // The card settled while our decide_approval was in flight
           // (another surface's decision or the turn-terminal sweep won
           // the race): our click is moot and the backend rejection is the
@@ -638,6 +635,9 @@ async function planStuckReplan(itemId) { return pinvouSharedtauriInteraction().p
           // visibly settled card would describe a failure that never
           // happened (round-24 review L07-F1).
           settledDuringAwait = true;
+        } else {
+          card.resolved = previous.resolved;
+          card.cardState = previous.cardState;
         }
       });
       if (!settledDuringAwait) addSystemItemFor(sid, bt("approvalDecisionFailed") + e);
