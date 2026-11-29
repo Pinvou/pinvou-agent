@@ -1092,6 +1092,161 @@ test('web 排队受理 FIFO：flush 入队臂 notify 抛出必须把队首放回
 });
 
 
+// ── Round-24 review M1: 补排空臂的重抛不得回队已终态的外层消息 ──
+// flush 链 success 臂的补排空是递归 flushQueued：后继队首的入队臂在 notify
+// 抛出时 park 自己再重抛（round-32 P2）。该重抛若落进外层链的 .catch，
+// catch 会把外层 item——已受理且已终态——unshift 回队，下一触发重复派发
+// 已完成回合（修复前队列 = [A(重派), B]）。修复 = 递归调用点就地收容重抛。
+// 触发序：X 占位抬 busy → A、B 排队 → X 终态排水 A（回执在途、busy 再起）
+// → A 终态（busy 落、done 触发的 flush 被在途拥有者挡回）→ A 回执落定为
+// true → success 臂释放 + 补排空 → B 入队臂 notify 抛出。
+test('web 排队受理 FIFO：补排空臂 notify 抛出不得回队已终态的外层消息（round-24 M1）', async () => {
+  const rt = bootWebBridge();
+  await primeSessionA(rt);
+
+  let receiptResolve = null;
+  let chatCalls = 0;
+  rt.setHandler('get_mode_state', () => Promise.resolve({ mode: 'plan', multi_agent: false }));
+  const dispatchOrder = [];
+  rt.setHandler('web_access_chat', () => {
+    chatCalls += 1;
+    dispatchOrder.push(chatCalls === 1 ? 'X' : chatCalls === 2 ? 'A' : 'B');
+    if (chatCalls === 2) return new Promise(resolve => { receiptResolve = resolve; }); // A 的回执挂起
+    if (chatCalls === 1) return Promise.resolve({}); // X：composer 直发，{} 回执（对齐 935 用例）
+    return Promise.resolve(true); // B 的回执立即落定
+  });
+  const sendX = rt.flat.sendMessage('X');
+  await tick(); await tick();
+  assert.equal(rt.view().busy, true, 'precondition: X 已受理抬 busy');
+  await rt.flat.sendMessage('A');
+  await rt.flat.sendMessage('B');
+  assert.equal(rt.view().queued.length, 2, 'precondition: A、B 排队');
+
+  // X 终态 → busy 落 → done 排水队首 A：A 的受理抬回 busy，回执保持挂起。
+  rt.emit('chat:done', { session_id: 'chat-a', seq: 1501 });
+  await tick(); await tick();
+  assert.deepEqual(dispatchOrder, ['X', 'A'], 'precondition: A 已被 flush 链派发、回执在途');
+  assert.equal(rt.view().busy, true, 'precondition: A 受理抬回 busy');
+  assert.equal(rt.view().queued.length, 1, 'precondition: B 仍在队');
+
+  // A 的终态事件先于回执到达：busy 落，done 触发的 flush 被在途拥有者挡回。
+  rt.emit('chat:done', { session_id: 'chat-a', seq: 1502 });
+  await tick(); await tick();
+  assert.deepEqual(dispatchOrder, ['X', 'A'], 'precondition: 拥有者未释放，done 触发不排水');
+
+  let armed = true;
+  const unsubscribe = rt.flat.subscribe(function (snapshot) {
+    // 补排空入队臂的 notify：B 已 shift（busy=false 且队列为空）——命中即抛。
+    if (armed && snapshot && snapshot.busy === false && snapshot.queued.length === 0) {
+      armed = false;
+      throw new Error('subscriber boom on the top-up drain entry notify');
+    }
+  });
+
+  receiptResolve(true); // A 回执落定 → success 臂释放 + 补排空 → 入队臂抛出
+  await tick(); await tick();
+  unsubscribe();
+
+  const viewAfterThrow = rt.view();
+  assert.equal(viewAfterThrow.queued.length, 1, '只有 B 在队（修复前 A 被回队 → 长度 2）');
+  assert.equal(viewAfterThrow.queued[0].text, 'B', '队列头必须是 B 本身，而非已终态的 A');
+  assert.deepEqual(dispatchOrder, ['X', 'A'], '异常路径不得重复派发 A');
+
+  // 下一触发照常排水 B（chat:mode_changed 的直呼 flush，终态已过后的确定性
+  // 触发点，同 1030 用例口径），最终派发序严格 X,A,B，队列清空。
+  rt.emit('chat:mode_changed', { session_id: 'chat-a', mode: 'plan' });
+  await tick(); await tick(); await tick();
+  assert.deepEqual(dispatchOrder, ['X', 'A', 'B'], '后继队首照常 FIFO 排水');
+  assert.equal(rt.view().queued.length, 0, '队列清空');
+  unsubscribe();
+  await sendX;
+});
+
+// ── Round-24 review M1（直发孪生）：composer 直发 finally 补排空的重抛不得拒绝已受理的直发 ──
+// 后端已受理的 composer 直发（doSendFor callerToken==null 路径），其 finally
+// 补排空里后继队首的入队臂重抛若外泄，会把整条直发 promise 打成
+// rejection——已送达的消息被谎报为失败。修复 = 同一收容。
+test('web 排队受理 FIFO：直发 finally 补排空 notify 抛出不得拒绝已受理的直发（round-24 M1）', async () => {
+  const rt = bootWebBridge();
+  await primeSessionA(rt);
+
+  let receiptResolve = null;
+  let chatCalls = 0;
+  rt.setHandler('get_mode_state', () => Promise.resolve({ mode: 'plan', multi_agent: false }));
+  const dispatchOrder = [];
+  rt.setHandler('web_access_chat', () => {
+    chatCalls += 1;
+    dispatchOrder.push(chatCalls === 1 ? 'D' : 'B');
+    if (chatCalls === 1) return new Promise(resolve => { receiptResolve = resolve; }); // composer 直发 D 回执挂起
+    return Promise.resolve(true);
+  });
+
+  const sendD = rt.flat.sendMessage('D');
+  await tick(); await tick();
+  assert.equal(rt.view().busy, true, 'precondition: composer 直发 D 已受理、回执在途');
+
+  await rt.flat.sendMessage('B');
+  assert.equal(rt.view().queued.length, 1, 'precondition: B 排队');
+
+  // D 的终态事件先于回执到达：busy 落，done 触发的 flush 被直发持有的拥有者挡回。
+  rt.emit('chat:done', { session_id: 'chat-a', seq: 1601 });
+  await tick(); await tick();
+  assert.deepEqual(dispatchOrder, ['D'], 'precondition: 仅直发 D 派发过，拥有者在途 done 触发不排水');
+
+  let armed = true;
+  const unsubscribe = rt.flat.subscribe(function (snapshot) {
+    if (armed && snapshot && snapshot.busy === false && snapshot.queued.length === 0) {
+      armed = false;
+      throw new Error('subscriber boom on the direct finally drain entry notify');
+    }
+  });
+
+  receiptResolve(true); // D 回执落定 → finally 释放 + 补排空 → 入队臂抛出
+  await sendD; // 修复前 finally 重抛外泄 → 直发 promise rejection（已受理消息被谎报失败）
+  await tick(); await tick();
+  unsubscribe();
+
+  const viewAfterThrow = rt.view();
+  assert.equal(viewAfterThrow.queued.length, 1, '只有 B 在队');
+  assert.equal(viewAfterThrow.queued[0].text, 'B', '队列头必须是 B 本身');
+  assert.deepEqual(dispatchOrder, ['D'], '异常路径不得额外派发（B 未派发）');
+
+  // 下一触发照常排水 B（chat:mode_changed 直呼 flush，同 1030 用例口径）。
+  rt.emit('chat:mode_changed', { session_id: 'chat-a', mode: 'plan' });
+  await tick(); await tick(); await tick();
+  assert.deepEqual(dispatchOrder, ['D', 'B'], '后继队首照常 FIFO 排水');
+  assert.equal(rt.view().queued.length, 0, '队列清空');
+});
+
+// ── Round-24 review P3（L12 突变缺口）：guardrail 通告 dedup 键必须含工具维度 ──
+// dedup 键拓宽（去掉 tool 成分）的突变全绿——现有钉的载荷从不变化 tool_name，
+// 同回合两个不同工具以同理由被拒时第二个通告被静默吞掉（可见性回归）无钉可
+// 抓。本钉用同理由 + 不同工具的载荷锁键的维度：两条各自可见，同键重放去重。
+test('web 守卫拒绝通告：同回合不同工具的同理由拒绝各自可见（dedup 键含工具维度，round-24 P3）', async () => {
+  const rt = bootWebBridge();
+  await primeSessionA(rt);
+
+  let lastItems = [];
+  const unsubscribeNotice = rt.flat.subscribe(function (snapshot) {
+    if (snapshot && Array.isArray(snapshot.chatItems)) lastItems = snapshot.chatItems;
+  });
+
+  rt.emit('chat:guardrail_denied', { session_id: 'chat-a', tool_name: 'exec_shell', reason: 'session_denied' });
+  await tick();
+  rt.emit('chat:guardrail_denied', { session_id: 'chat-a', tool_name: 'apply_patch', reason: 'session_denied' });
+  await tick();
+  // 同键重复（同会话同工具同理由）必须被去重，不得再落一条。
+  rt.emit('chat:guardrail_denied', { session_id: 'chat-a', tool_name: 'exec_shell', reason: 'session_denied' });
+  await tick(); await tick();
+
+  const guardrailNotices = lastItems.filter(item => item && item.type === 'system' && item.guardrailDenied);
+  const shellNotices = guardrailNotices.filter(item => item.toolName === 'exec_shell');
+  const patchNotices = guardrailNotices.filter(item => item.toolName === 'apply_patch');
+  assert.equal(shellNotices.length, 1, 'exec_shell 拒绝恰好一条（同键重放去重生效）');
+  assert.equal(patchNotices.length, 1, 'apply_patch 拒绝通告必须可见（dedup 键去掉工具维度的突变吞掉第二条即红，round-24 P3）');
+  unsubscribeNotice();
+});
+
 // ── Structural pins (review 5812242993: asymmetric red arms of the direct-send fence)────────────────────────
 // The direct-send fence is defense in depth: deleting either of the two
 // pre-/post-hydrate checks alone does not change observable behavior (the
@@ -1151,9 +1306,9 @@ assert.equal(
   'doSendFor 唤醒后的复查必须覆盖 busy + 队列（缺队列臂即红）'
 );
 assert.equal(
-  (bridgeSource.match(/releaseAdmission\(sid, admissionToken\);\s*flushQueued\(sid\);/g) || []).length,
+  (bridgeSource.match(/releaseAdmission\(sid, admissionToken\);\s*(?:\/\/[^\n]*\n\s*)*try \{\s*flushQueued\(sid\);/g) || []).length,
   2,
-  'acceptPlan/editLastTurn 的持有者 finally 必须先释放后补排空（持有窗口内的 turn 终态不再有别的触发点,缺补排空即红）'
+  'acceptPlan/editLastTurn 的持有者 finally 必须先释放后补排空（持有窗口内的 turn 终态不再有别的触发点,缺补排空即红）;round-24 M1 起补排空必须就地收容入队臂重抛'
 );
 // Round-31 (review zhuowp 5854578975 P2): the direct-entry top-up — after a
 // tokenless (composer / explicit-session) send settles accepted with the
@@ -1164,9 +1319,26 @@ assert.equal(
 // interleaving, deleting the accepted guard turns a refused/requeued settle
 // into an Auto-refusal spin).
 assert.equal(
-  (bridgeSource.match(/directAccepted && !isBusyFor\(sid\)\) flushQueued\(sid\);/g) || []).length,
+  (bridgeSource.match(/directAccepted && !isBusyFor\(sid\)\) \{\s*try \{\s*flushQueued\(sid\);/g) || []).length,
   1,
-  '直发受理成功落定后必须由 doSendFor 自身补排空（缺 drain 即红，终态先于回执的交错永不再触发）'
+  '直发受理成功落定后必须由 doSendFor 自身补排空（缺 drain 即红，终态先于回执的交错永不再触发）;round-24 M1 起 drain 重抛必须就地收容'
+);
+// Round-24 review M1: the flush chain's success-arm top-up drain is a
+// recursive flushQueued call whose entry arm parks the head before
+// rethrowing a subscriber exception. The rethrow must be contained at every
+// recursive call site (flush-chain top-up + acceptPlan/editLastTurn
+// finallys + the direct-send finally) — the flush chain's own re-queue
+// catch unshifts the OUTER, already-terminal item, which would re-dispatch
+// a completed turn (VM-reproduced). Four containment blocks total.
+assert.equal(
+  (bridgeSource.match(/\* head parked by the entry arm; next trigger re-drives \*/g) || []).length,
+  4,
+  '四处递归补排空调用点（flush 链/acceptPlan/editLastTurn/直发 finally）都必须收容入队臂重抛——缺一即可能重派已完成回合或谎报已受理消息失败（round-24 M1）'
+);
+assert.equal(
+  (bridgeSource.match(/releaseAdmission\(sid, admissionToken\);\s*if \(accepted === true && !isBusyFor\(sid\)\) \{[\s\S]{0,900}?try \{\s*flushQueued\(sid\);/g) || []).length,
+  1,
+  'flush 链 success 臂的补排空必须保留 accepted + 非 busy 守卫且重抛被收容（改回裸调用即红，round-24 M1）'
 );
 
 console.log('web_queue_admission_fifo: ok');
