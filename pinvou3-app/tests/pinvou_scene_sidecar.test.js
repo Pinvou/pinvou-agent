@@ -477,9 +477,11 @@ function rec(name, pass, detail = '') {
     'normalize allowlist must register design:ppt across tauri bridge, web bridge and Rust backend');
 
   {
-    // Entry 臂抛错安全（review JensenChen28 2026-11-28 P2，与 web lane 的
-    // round-32 修复对称）：notify() 按契约重抛订阅者异常——队头已 shift，
-    // 此处抛出不得丢消息：回队队首并重抛，什么都不派发。
+    // Entry-arm throw safety (review JensenChen28 2026-11-28 P2, symmetric
+    // with the web lane's round-32 fix): notify() rethrows subscriber
+    // exceptions by contract — with the head already shifted, a throw here
+    // must not lose the message: park it back at the queue head and
+    // rethrow; nothing is dispatched.
     const { feature, state, invokes } = createFeature({ throwNotify: true });
     state.queued.push({ id: 7, text: 'payload 7', displayText: '第七条', attachments: [], meta: null, restrictTools: false });
     let escaped = null;

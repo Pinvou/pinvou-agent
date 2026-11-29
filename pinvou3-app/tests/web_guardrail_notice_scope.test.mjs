@@ -1,16 +1,25 @@
-// 守卫拒绝通告去重的作用域 + web 本地 per-sid 表删除清扫（round-32 review m7/m8）。
+// Guardrail-denied notice dedup scope + deletion sweep of the web-side
+// per-sid closure tables (round-32 review m7/m8).
 //
-// m7：web 的 chat:guardrail_denied 去重键（sid\0tool\0reason）不带 per-call id——
-// 修复前它存活整个 tab 生命周期，不同 turn 里同会话+同工具+同理由的两次真实拒绝
-// 只显示第一条（desktop 侧完全不去重，双车道行为分叉）。去重存在的理由是重连重放/
-// 重挂载重喂（只会回放仍在途 turn 的拒绝），因此键按 sid 归档并在该 sid 的 turn
-// 终态清除：turn 内重放仍去重，后续 turn 的同形拒绝重新通告。
+// m7: the web chat:guardrail_denied dedup key (sid\0tool\0reason) carries no
+// per-call id — before the fix it lived for the whole tab lifetime, so two
+// genuinely distinct denials of the same session+tool+reason in DIFFERENT
+// turns showed only the first notice (the desktop twin does not dedup at
+// all; the two lanes diverged). The dedup exists for reconnect replays /
+// remount re-feeds, which only echo denials of the turn still in flight, so
+// the keys are filed per sid and cleared at that sid's turn terminal: a
+// within-turn replay still dedups, a later turn's same-shaped denial
+// notifies again.
 //
-// m8：web bridge 闭包的五个本地 per-sid 表（webAutoSendNoticeSids /
-// webApprovalNoticeIds / 守卫键双表 / webApprovalReplayTerminalSeq）是共享
-// applyDeletedSession 够不到的闭包态——本文件经 session:deleted 事件走
-// applyDeletedSession 包装，验证删除后守卫键确被清扫（同 id 字符串重喂不再被
-// 旧键压制；id 实际永不复用，此处以重喂可观察性钉清扫契约，desktop 车道同卫生）。
+// m8: the five per-sid Maps in the web bridge's closure (webAutoSendNoticeSids
+// / webApprovalNoticeIds / the two guardrail key tables /
+// webApprovalReplayTerminalSeq) are closure state the shared
+// applyDeletedSession cannot reach — this suite drives the session:deleted
+// event through the applyDeletedSession wrapper and verifies the guardrail
+// keys are actually swept (re-feeding the same id string is no longer
+// suppressed by the stale key; ids are never reused in practice, so the
+// re-feed pins the sweep contract observably — the desktop lane keeps the
+// same hygiene).
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -42,6 +51,13 @@ function bootWebBridge() {
   const listeners = {};
   const windowObject = {
     PinvouPlatform: { kind: 'web', isWeb: true, capabilities: {}, can: () => false, canInvoke: () => false },
+    // Round-24 review perf fix (L09-9.1): without a capabilities-ready
+    // marker, every invoke behind waitForWebInvokeCapabilities burns the
+    // full 10s WEB_CAPABILITIES_WAIT_TIMEOUT_MS per attempt and the suite
+    // measured ~61s wall for ~50ms of assertions. Mark the desktop
+    // capability snapshot ready so waits resolve immediately — the suite
+    // tests notice scoping/sweeps, not capability-wait behavior.
+    PinvouWebClient: { desktopCapabilitiesReady: true },
     __TAURI__: {
       core: { invoke: (name, args) => {
         if (handlers[name]) return handlers[name](args);

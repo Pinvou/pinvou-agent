@@ -584,12 +584,35 @@ async function createNewSession() { return pinvouSharedtauriSessions().createNew
             ? (["plan", "yolo", "auto"].includes(abortStagedMode) ? abortStagedMode : null)
             : (["plan", "yolo", "auto"].includes(abortLaneDefault) ? abortLaneDefault : null);
           if (abortMode) {
-            (abortMode === "plan"
+            // Still fire-and-forget (the abort leg must not hold the
+            // caller's send on a mode round trip), but the outcome is no
+            // longer dropped (round-24 review M2): persist_error means the
+            // mode IS effective engine-side while the durable record can
+            // reopen as the old value — surface the same truthful notice
+            // as the committed legs, scoped to the created session; a
+            // rejected command surfaces the switch-failure notice (a
+            // failed application degrades to the Auto fallback, and the
+            // user can see why the staged mode did not stick).
+            const abortAttempt = (abortMode === "plan"
               ? invoke("set_plan_mode_next", { sessionId: meta.id })
               : abortMode === "yolo" && boundWorkspace
               ? invoke("exit_plan_to_yolo", { sessionId: meta.id })
-              : invoke("set_session_mode", { sessionId: meta.id, mode: abortMode })
-            ).catch(function () {});
+              : invoke("set_session_mode", { sessionId: meta.id, mode: abortMode }));
+            abortAttempt
+              .then(function (abortOutcome) {
+                if (abortOutcome && abortOutcome.persist_error) {
+                  runSyncOnSession(meta.id, function () {
+                    addSystemItem(bt("modePersistFailed") + abortOutcome.persist_error);
+                  });
+                  notify();
+                }
+              })
+              .catch(function (abortError) {
+                runSyncOnSession(meta.id, function () {
+                  addSystemItem(bt("switchModeFailed") + abortError);
+                });
+                notify();
+              });
           }
           sessionStates[meta.id] = freshBuffer();
           sessionStates[meta.id].loadedFromDisk = true;
