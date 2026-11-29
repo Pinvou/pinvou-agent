@@ -2917,6 +2917,116 @@ fn save_model_inner_commits_prefs_before_the_deferred_delete() {
     });
 }
 
+// ---- occupied-identity Add (review P2: a fresh Add must never be rewritten
+// into an edit of a record the user did not select) ----
+
+#[test]
+fn keyless_add_to_an_occupied_identity_is_idempotent() {
+    crate::platform::test_support::with_temp_home("save-add-keyless-idempotent", || {
+        seed_model_deletion_prefs(&[model_deletion_test_model("m-a", true)]);
+        // The fixture's fixed identity (deepseek-v4-pro @ api.deepseek.com)
+        // collides with m-a's; the fresh id is not in prefs, so this is the
+        // resolve fallback arm.
+        let model = model_deletion_test_model("m-fresh", false);
+        let store = crate::platform::credential_store::RecordingCredentialStore::new();
+
+        let persisted = super::settings::save_model_inner(model, &store)
+            .expect("a keyless add onto an occupied identity must succeed idempotently");
+
+        assert_eq!(
+            persisted, "m-a",
+            "the existing id is reported, not the fresh one"
+        );
+        let prefs = UserPrefs::load();
+        assert_eq!(prefs.advanced.saved_models.len(), 1, "no second record");
+        let kept = prefs
+            .model_by_id("m-a")
+            .expect("the retained record survives");
+        assert_eq!(kept.name, "Model m-a", "the retained record is untouched");
+        assert!(
+            kept.credential_ref.is_some(),
+            "the retained credential reference survives"
+        );
+        assert!(
+            store.ops().iter().all(|op| !op.starts_with("set:")),
+            "no keyring write may run for an idempotent add: {:?}",
+            store.ops()
+        );
+    });
+}
+
+#[test]
+fn keyed_add_to_an_occupied_identity_conflicts_before_credentials() {
+    crate::platform::test_support::with_temp_home("save-add-keyed-conflict", || {
+        seed_model_deletion_prefs(&[model_deletion_test_model("m-a", true)]);
+        let mut model = model_deletion_test_model("m-fresh", false);
+        model.api_key = "sk-intruder".to_string();
+        let store = crate::platform::credential_store::RecordingCredentialStore::new();
+
+        let error = super::settings::save_model_inner(model, &store)
+            .expect_err("a keyed add onto an occupied identity must conflict");
+
+        assert!(
+            error.contains("already exists"),
+            "the error must name the conflict: {error}"
+        );
+        let prefs = UserPrefs::load();
+        assert_eq!(prefs.advanced.saved_models.len(), 1, "no second record");
+        let kept = prefs
+            .model_by_id("m-a")
+            .expect("the retained record survives");
+        assert_eq!(kept.name, "Model m-a", "the retained record is untouched");
+        assert!(
+            store.ops().iter().all(|op| !op.starts_with("set:")),
+            "the conflict must fire BEFORE any credential effect: {:?}",
+            store.ops()
+        );
+    });
+}
+
+// ---- commit-failure credential restore (review P2: the restore must run in
+// the same critical section as the overwrite it undoes) ----
+
+#[cfg(unix)]
+#[test]
+fn commit_failure_restores_the_previous_secret() {
+    use std::os::unix::fs::PermissionsExt as _;
+    crate::platform::test_support::with_temp_home("save-model-restore", || {
+        seed_model_deletion_prefs(&[model_deletion_test_model("m-r", true)]);
+        let store = crate::platform::credential_store::RecordingCredentialStore::new();
+        store.seed("pinvou3-model-api-key:model:m-r", "sk-old");
+
+        // Replace with an explicit key: the Replace arm writes sk-new first,
+        // then the read-only home fails the prefs commit — the recovery hook
+        // must restore sk-old under the lock.
+        let mut model = model_deletion_test_model("m-r", true);
+        model.api_key = "sk-new".to_string();
+        std::fs::set_permissions(
+            crate::platform::paths::pinvou3_home(),
+            std::fs::Permissions::from_mode(0o555),
+        )
+        .expect("make PINVOU3_HOME read-only");
+        let error = super::settings::save_model_inner(model, &store)
+            .expect_err("the failing disk write must fail the save");
+        std::fs::set_permissions(
+            crate::platform::paths::pinvou3_home(),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .expect("restore PINVOU3_HOME permissions");
+
+        assert!(error.contains("save settings failed"), "{error}");
+        let ops = store.ops();
+        assert!(
+            ops.contains(&"set:pinvou3-model-api-key:model:m-r=sk-new".to_string()),
+            "the replacement must have been written before the commit failed: {ops:?}"
+        );
+        assert!(
+            ops.contains(&"set:pinvou3-model-api-key:model:m-r=sk-old".to_string()),
+            "the recovery hook must restore the captured previous secret: {ops:?}"
+        );
+    });
+}
+
 // ---- search credential deletion ordering (search settings save commits before the keyring) ----
 
 use crate::platform::prefs::{SearchCredential, SearchProvider};

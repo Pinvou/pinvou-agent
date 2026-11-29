@@ -1513,6 +1513,37 @@ impl UserPrefs {
         F: FnOnce(&mut Self) -> Result<(), String>,
         C: FnOnce(),
     {
+        Self::update_transaction_with_recovery(mutate, post_commit, || Ok(()))
+    }
+
+    /// Same critical section and `post_commit` hook as
+    /// [`Self::update_transaction_with_post_commit`], plus an
+    /// `on_commit_failure` hook that runs when `save_unlocked()` fails,
+    /// while both locks are STILL HELD.
+    ///
+    /// The hook exists for in-lock rollback of keyring writes the mutate
+    /// closure already made (a Replace that captured the previous secret
+    /// and then failed the preferences commit): running the rollback after
+    /// the locks are released races a concurrent writer that may commit a
+    /// NEWER secret for the same deterministic reference between this
+    /// transaction's failure and the rollback — the stale restore would
+    /// then silently undo the writer's committed replacement. Under the
+    /// lock the two saves are totally ordered, the same barrier the
+    /// deferred-delete `post_commit` hook applies on the success path.
+    ///
+    /// Recovery errors are never swallowed: they are appended to the save
+    /// error so the caller reports both the failed commit and the failed
+    /// rollback (the credential may be left on the replacement's value).
+    pub fn update_transaction_with_recovery<F, C, R>(
+        mutate: F,
+        post_commit: C,
+        on_commit_failure: R,
+    ) -> Result<Self, String>
+    where
+        F: FnOnce(&mut Self) -> Result<(), String>,
+        C: FnOnce(),
+        R: FnOnce() -> Result<(), String>,
+    {
         let _guard = lock_user_prefs();
         let _file_lock = lock_settings_file()
             .map_err(|error| format!("acquire settings lock failed: {error}"))?;
@@ -1535,9 +1566,21 @@ impl UserPrefs {
             );
         }
         mutate(&mut prefs)?;
-        prefs
-            .save_unlocked()
-            .map_err(|error| format!("save settings failed: {error:#}"))?;
+        if let Err(error) = prefs.save_unlocked() {
+            // In-lock recovery (review P2): the caller's failure rollback
+            // runs BEFORE either lock is released — a restore executed
+            // after release races a concurrent writer that may commit a
+            // newer secret for the same reference, and the stale restore
+            // would silently undo it. Recovery errors are appended to the
+            // save error, never swallowed.
+            let recovery = on_commit_failure();
+            return Err(match recovery {
+                Ok(()) => format!("save settings failed: {error:#}"),
+                Err(recovery_error) => format!(
+                    "save settings failed: {error:#}; restoring the previous credential also failed: {recovery_error}"
+                ),
+            });
+        }
         post_commit();
         // 返回再次从磁盘解析的规范化结果，保证桥接层内存状态与实际持久化内容一致。
         Ok(Self::load_unlocked_with_migration(false).0)
@@ -2401,6 +2444,62 @@ mod tests {
                 std::fs::read_to_string(&path).unwrap(),
                 "{ not valid json",
                 "the on-disk file must stay byte-identical"
+            );
+        });
+    }
+
+    /// In-lock recovery (review P2): the on_commit_failure hook must run
+    /// while both locks are still held — a restore executed after release
+    /// races a concurrent writer that may have committed a newer secret for
+    /// the same reference, and the stale restore would silently undo it.
+    /// Also pins that recovery errors are appended to the save error,
+    /// never swallowed.
+    #[cfg(unix)]
+    #[test]
+    fn recovery_hook_runs_while_the_locks_are_held() {
+        use std::os::unix::fs::PermissionsExt;
+        // with_temp_home already holds ENV_LOCK for the closure.
+        with_temp_home("prefs-recovery-under-lock", || {
+            let path = crate::platform::paths::settings_path();
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "{}").unwrap();
+
+            // A read-only home fails save_unlocked AFTER the mutate closure
+            // returned Ok — the recovery hook's only reachable trigger here.
+            // The lock file must already exist: creating it in a read-only
+            // directory would fail the LOCK ACQUISITION instead, erroring
+            // before the mutate ever ran.
+            std::fs::File::create(path.with_file_name("settings.json.lock"))
+                .expect("pre-create the settings lock file");
+            std::fs::set_permissions(
+                crate::platform::paths::pinvou3_home(),
+                std::fs::Permissions::from_mode(0o555),
+            )
+            .expect("make PINVOU3_HOME read-only");
+            let ran_under_lock = std::cell::Cell::new(false);
+            let error = UserPrefs::update_transaction_with_recovery(
+                |_prefs| Ok(()),
+                || (),
+                || {
+                    ran_under_lock.set(!UserPrefs::user_prefs_lock_free_for_test());
+                    Err("keyring gone".to_string())
+                },
+            )
+            .expect_err("the read-only home must fail the save");
+            std::fs::set_permissions(
+                crate::platform::paths::pinvou3_home(),
+                std::fs::Permissions::from_mode(0o755),
+            )
+            .expect("restore PINVOU3_HOME permissions");
+
+            assert!(
+                ran_under_lock.get(),
+                "the recovery hook must run while USER_PREFS_LOCK is held"
+            );
+            assert!(error.contains("save settings failed"), "{error}");
+            assert!(
+                error.contains("restoring the previous credential also failed: keyring gone"),
+                "recovery errors must be appended, never swallowed: {error}"
             );
         });
     }

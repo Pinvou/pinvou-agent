@@ -1347,6 +1347,10 @@ pub struct RecordingCredentialStore {
     ops: std::sync::Mutex<Vec<String>>,
     fail_set: std::sync::Mutex<bool>,
     fail_delete: std::sync::Mutex<bool>,
+    // Pre-existing keyring entries for `get` (label → value): lets a test
+    // exercise the Replace arm's previous-secret capture without a real
+    // keyring.
+    seeded: std::sync::Mutex<Vec<(String, String)>>,
 }
 
 #[cfg(test)]
@@ -1356,11 +1360,21 @@ impl RecordingCredentialStore {
             ops: std::sync::Mutex::new(Vec::new()),
             fail_set: std::sync::Mutex::new(false),
             fail_delete: std::sync::Mutex::new(false),
+            seeded: std::sync::Mutex::new(Vec::new()),
         }
     }
 
     pub fn ops(&self) -> Vec<String> {
         self.ops.lock().expect("recording ops lock").clone()
+    }
+
+    /// Seeds an existing keyring entry so a later `get` observes it (the
+    /// Replace arm's previous-secret capture lane).
+    pub fn seed(&self, label: &str, value: &str) {
+        self.seeded
+            .lock()
+            .expect("recording seed lock")
+            .push((label.to_string(), value.to_string()));
     }
 
     /// Makes every `set` fail, so tests can force a mid-transaction failure
@@ -1381,12 +1395,19 @@ impl RecordingCredentialStore {
 
 #[cfg(test)]
 impl CredentialStore for RecordingCredentialStore {
-    fn get(&self, _reference: &CredentialReference) -> Result<Option<String>, CredentialError> {
+    fn get(&self, reference: &CredentialReference) -> Result<Option<String>, CredentialError> {
         self.ops
             .lock()
             .expect("recording ops lock")
             .push("get".to_string());
-        Ok(None)
+        let label = Self::label(reference);
+        Ok(self
+            .seeded
+            .lock()
+            .expect("recording seed lock")
+            .iter()
+            .find(|(seeded_label, _)| *seeded_label == label)
+            .map(|(_, value)| value.clone()))
     }
 
     fn set(&self, reference: &CredentialReference, value: &str) -> Result<(), CredentialError> {
