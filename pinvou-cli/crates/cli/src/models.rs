@@ -1437,36 +1437,74 @@ fn add<S: CredentialStore>(
         credential_action: None,
     };
     let active_id = id.clone();
+    // Captured before the move into the transaction closure (review P2):
+    // the rollback must address the credential that was actually written,
+    // and the deterministic reference is a pure function of the saved
+    // record's identity — identical for the fresh id and for any id the
+    // reconcile retains.
+    let rollback_reference = std::cell::RefCell::new(saved.credential_reference());
     // Whether the keyring write actually happened inside the closure: a
     // failure BEFORE it (the vision-model gate below) must not delete a
     // reference nothing was stored under — a never-written reference errors
     // on most keyrings, and the module's other rollback lanes gate on
     // "written" for exactly that reason.
     let credential_written = std::sync::atomic::AtomicBool::new(false);
+    // The upsert may reconcile the fresh id onto an existing record with the
+    // same canonical identity (review P2); callers must print/activate the
+    // id that actually persisted, captured from inside the transaction.
+    let retained_id = std::cell::RefCell::new(id.clone());
     let transaction = UserPrefs::update_transaction(|prefs| {
         require_known_vision_model(prefs, saved.vision_model_id.as_deref())?;
+        // Identity collision: an add with no key that lands on an already
+        // configured identity must not deconfigure it (review P2). Resolve
+        // the identity BEFORE credential processing and, on a hit, inherit
+        // the retained record's credential posture (the KeepExisting
+        // semantics the GUI uses) so upsert updates that record in place.
+        if saved.api_key.trim().is_empty() {
+            if let Some(hit) = prefs.resolve_model_identity(&saved.model, &saved.base_url) {
+                if let Some(existing) = prefs.model_by_id(&hit).cloned() {
+                    let mut merged = saved;
+                    merged.credential_ref = existing.credential_ref.clone();
+                    merged.credential_state = existing.credential_state;
+                    merged.has_secret = existing.has_secret;
+                    merged.api_key = existing.api_key.clone();
+                    credential_written.store(true, std::sync::atomic::Ordering::Release);
+                    let persisted = prefs.upsert_model(merged);
+                    retained_id.borrow_mut().clone_from(&persisted);
+                    if set_active {
+                        prefs.advanced.active_model_id = Some(persisted);
+                    }
+                    return Ok(());
+                }
+            }
+        }
         let stored = apply_new_model_credential(store, saved.clone())
             .map_err(|error| format!("credential store unavailable: {error}"))?;
         credential_written.store(true, std::sync::atomic::Ordering::Release);
-        prefs.upsert_model(stored);
+        let persisted = prefs.upsert_model(stored);
+        retained_id.borrow_mut().clone_from(&persisted);
         if set_active {
-            prefs.advanced.active_model_id = Some(active_id.clone());
+            prefs.advanced.active_model_id = Some(persisted);
         }
         Ok(())
     });
     if let Err(error) = transaction {
         // The closure may have stored the keyring secret before the save
-        // failed; roll it back so no orphaned entry outlives the model.
+        // failed; roll it back so no orphaned entry outlives the model. The
+        // reference is deterministic per provider, so building it from the
+        // (possibly reconciled) retained id covers both the fresh and the
+        // collision paths.
         if stores_secret && credential_written.load(std::sync::atomic::Ordering::Acquire) {
-            let reference = saved.credential_reference();
+            let reference = rollback_reference.borrow().clone();
             let _ = store.delete(&reference);
         }
         return Err(prefs_error(error));
     }
+    let final_id = retained_id.into_inner();
     let text = render(
         output,
-        format!("id: {id}"),
-        &serde_json::json!({ "id": id }),
+        format!("id: {final_id}"),
+        &serde_json::json!({ "id": final_id }),
     );
     Ok(success(text))
 }
