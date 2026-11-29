@@ -124,6 +124,37 @@ const normalizeBaseUrlKey = baseUrl => {
 };
 
 /**
+ * Effective wire route of a model configuration (review P2 r10): the
+ * identity's protocol dimension is the ACTUAL wire, not endpoint_mode as a
+ * proxy. endpoint_mode is authoritative when set; otherwise the preset
+ * selects the wire — `openai_responses` runs the Responses protocol
+ * (openai_responses_wire_model) while every other preset (including the
+ * custom `openai_compatible`) runs Chat Completions. The two custom catalog
+ * choices both leave endpoint_mode empty, so deriving from the preset is
+ * what lets a Chat and a Responses configuration coexist for the same
+ * gateway base URL/model.
+ * @param {string|null|undefined} endpointMode Persisted endpoint_mode ('' = derive from preset).
+ * @param {string|null|undefined} preset SavedModel preset id.
+ * @returns {string} Route key ('' = default Chat Completions wire).
+ */
+export function effectiveRouteKey(endpointMode, preset) {
+  const explicit = (endpointMode || '').trim().toLowerCase();
+  if (explicit) return explicit;
+  return preset === 'openai_responses' ? 'openai_responses' : '';
+}
+
+/**
+ * Effective wire route of a saved record (the same fold as the Rust
+ * SavedModel::effective_route — the native resolver/upsert/destination
+ * checks compare this dimension).
+ * @param {{endpoint_mode?: string|null, preset?: string|null}} model SavedModel-shaped record.
+ * @returns {string} Route key ('' = default Chat Completions wire).
+ */
+export function savedModelEffectiveRoute(model) {
+  return effectiveRouteKey(model && model.endpoint_mode, model && model.preset);
+}
+
+/**
  * Dedup key for one model entry: (model id + base_url), case-insensitive on
  * the id AND on the URL, trailing-slash-insensitive on the URL (spec §2.6
  * batch dedup rule; ids already fold via toLowerCase, the URL folds here).
@@ -146,22 +177,22 @@ const normalizeBaseUrlKey = baseUrl => {
  * different model).
  * @param {string} modelId Wire model id.
  * @param {string} baseUrl Endpoint base URL the model was found on / saved with.
- * @param {string} [endpointMode] Effective endpoint protocol ('' = default Chat
- *   Completions; e.g. 'full_chat_completions' for the Responses-style route).
- *   A gateway can serve the same model at the same base URL under both
- *   protocols, so the route is part of the persisted identity (review P2).
+ * @param {string} [route] Effective wire route (see effectiveRouteKey; ''
+ *   = default Chat Completions). A gateway can serve the same model at the
+ *   same base URL under different protocols, so the route is part of the
+ *   persisted identity (review P2; preset-derived since r10).
  */
-export function modelDuplicationKey(modelId, baseUrl, endpointMode) {
+export function modelDuplicationKey(modelId, baseUrl, route) {
   let id = (modelId || '').trim().toLowerCase();
   if (id.endsWith(':latest')) id = id.slice(0, -':latest'.length);
-  const route = (endpointMode || '').trim().toLowerCase();
-  return `${id}\n${normalizeBaseUrlKey(baseUrl)}\n${route}`;
+  const routeKey = (route || '').trim().toLowerCase();
+  return `${id}\n${normalizeBaseUrlKey(baseUrl)}\n${routeKey}`;
 }
 
 /**
  * Key set of already-saved models, used to tag/disable picker rows and to
  * dedupe the "add all" batch.
- * @param {Array<{model?: string, id?: string, base_url?: string}>} savedModels SavedModel records.
+ * @param {Array<{model?: string, id?: string, base_url?: string, endpoint_mode?: string|null, preset?: string|null}>} savedModels SavedModel records.
  * @returns {Set<string>} Keys as produced by modelDuplicationKey.
  */
 export function savedModelKeys(savedModels) {
@@ -170,7 +201,7 @@ export function savedModelKeys(savedModels) {
     if (!model) continue;
     const wireId = model.model || model.id;
     if (!wireId) continue;
-    keys.add(modelDuplicationKey(wireId, model.base_url, model.endpoint_mode));
+    keys.add(modelDuplicationKey(wireId, model.base_url, savedModelEffectiveRoute(model)));
   }
   return keys;
 }

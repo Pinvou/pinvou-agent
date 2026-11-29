@@ -644,8 +644,8 @@ assert.match(
 );
 assert.match(
   settingsViewSource,
-  /const formIdentity = modelDuplicationKey\(model\.trim\(\), baseUrl\.trim\(\)\);\s*if \(inFlightModelCreates\.has\(formIdentity\)\) return;/,
-  'doSave must refuse an identity already in flight from another entry (endpoint pick/batch/local row) — the ref-only shape cannot see across entries or remounts',
+  /const formIdentity = modelDuplicationKey\(model\.trim\(\), baseUrl\.trim\(\), effectiveRouteKey\(endpointMode, preset\)\);\s*if \(inFlightModelCreates\.has\(formIdentity\)\) return;/,
+  'doSave must refuse an identity already in flight from another entry (endpoint pick/batch/local row) — the ref-only shape cannot see across entries or remounts; the identity carries the effective wire route (r10 review P2)',
 );
 assert.match(
   settingsViewSource,
@@ -654,8 +654,8 @@ assert.match(
 );
 assert.match(
   settingsViewSource,
-  /const pickIdentity = modelDuplicationKey\(row\.id, baseUrl\.trim\(\)\);\s*if \(inFlightModelCreates\.has\(pickIdentity\)\) return;/,
-  'the endpoint pick must refuse an identity already in flight (the local-save-pending → endpoint re-add repro) and register its own — note rows key on row.id, the payload model field',
+  /const pickIdentity = modelDuplicationKey\(row\.id, baseUrl\.trim\(\), effectiveRouteKey\(endpointMode, preset\)\);\s*if \(inFlightModelCreates\.has\(pickIdentity\)\) return;/,
+  'the endpoint pick must refuse an identity already in flight (the local-save-pending → endpoint re-add repro) and register its own — note rows key on row.id, the payload model field; the identity carries the effective wire route (r10 review P2)',
 );
 assert.match(
   settingsViewSource,

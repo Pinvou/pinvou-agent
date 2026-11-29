@@ -629,9 +629,11 @@ pub(super) fn save_model_inner(
             let (target_id, old) = if prefs.model_by_id(&model.id).is_some() {
                 let retained = prefs.model_by_id(&model.id).cloned();
                 (model.id.clone(), retained)
-            } else if let Some(hit) = prefs
-                .resolve_model_identity(&model.model, &model.base_url, model.endpoint_mode.as_deref())
-            {
+            } else if let Some(hit) = prefs.resolve_model_identity(
+                &model.model,
+                &model.base_url,
+                Some(&model.effective_route()),
+            ) {
                 if model.api_key.trim().is_empty() {
                     resolved.borrow_mut().clone_from(&hit);
                     return Ok(());
@@ -662,10 +664,10 @@ pub(super) fn save_model_inner(
                     &target_id,
                     &old_ref.model,
                     &old_ref.base_url,
-                    old_ref.endpoint_mode.as_deref(),
+                    Some(&old_ref.effective_route()),
                     &model.model,
                     &model.base_url,
-                    model.endpoint_mode.as_deref(),
+                    Some(&model.effective_route()),
                 ) {
                     return Err(sanitize_command_error(
                         "save_model",
