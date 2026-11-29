@@ -52,13 +52,22 @@ pub(super) fn trim_url_tail(value: &str) -> String {
 }
 
 pub(crate) fn strip_chat_completions_suffix(value: &str) -> String {
-    let trimmed = trim_url_tail(value);
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.ends_with("/chat/completions") {
-        trimmed[..trimmed.len() - "/chat/completions".len()].to_string()
-    } else {
-        trimmed
+    // 幂等折叠（review P2，三重后缀证人）：归一化在多个阶段各跑一次
+    // （save_model_inner 的 normalize_model_record、upsert_model 的记录
+    // 三连、save_unlocked 的整列表 normalize_saved_model_metadata）——单条
+    // strip 让每阶段只剥一个后缀，`destination_conflicts` 用同一规范线比较
+    // 的是中间态 URL（`/v1/chat/completions`），漏判会在持久化终点与既有
+    // `/v1` 身份相撞的编辑。循环剥到无后缀为止（每轮剥后重trim 尾斜杠，
+    // 与多阶段持久化的实际折叠结果逐字节一致），身份在任一阶段都取终态。
+    let mut trimmed = trim_url_tail(value);
+    loop {
+        let lower = trimmed.to_ascii_lowercase();
+        if !lower.ends_with("/chat/completions") {
+            break;
+        }
+        trimmed = trim_url_tail(&trimmed[..trimmed.len() - "/chat/completions".len()]);
     }
+    trimmed
 }
 
 /// 身份键的端点规范线（review P2）：strip `/chat/completions` 后缀 → 去尾

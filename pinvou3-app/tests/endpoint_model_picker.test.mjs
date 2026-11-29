@@ -467,6 +467,11 @@ test('modelDuplicationKey strips the /chat/completions suffix exactly like the R
     'all trailing slashes fold before the suffix check (trim_end_matches)',
   );
   assert.equal(
+    modelDuplicationKey('glm-5', 'https://api.example.com/v1/chat/completions/chat/completions/chat/completions'),
+    modelDuplicationKey('glm-5', 'https://api.example.com/v1'),
+    'IDEMPOTENT fold (r9 review P2, triple-suffix witness): N stacked suffixes collapse to the bare identity — the native pipeline strips at several stages and lands at the bare /v1, so a single-strip key judged an intermediate url',
+  );
+  assert.equal(
     modelDuplicationKey('glm-5', 'https://api.example.com/v1/Chat/Completions'),
     modelDuplicationKey('glm-5', 'https://api.example.com/v1'),
     'the suffix matches case-insensitively (to_ascii_lowercase probe)',
