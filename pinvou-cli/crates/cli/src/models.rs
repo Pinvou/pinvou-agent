@@ -9720,11 +9720,14 @@ mod tests {
         let home = TempHome::new("add-rollback");
         let _key = TempEnv::set("MODELS_UNIT_TEST_KEY", "sk-rollback");
         let store = RecordingStore::new();
-        // settings.json as a DIRECTORY: reads fall back to defaults (the path
-        // holds no file), but the commit's tmp->rename cannot replace a
-        // non-empty directory target, so `save_unlocked` fails after the
-        // closure already stored the secret.
-        std::fs::create_dir_all(home.join("settings.json")).expect("place the commit blocker");
+        // settings.json as a DIRECTORY: the read is degraded (the path
+        // exists but holds no parseable file), and since the degraded-read
+        // gate the transaction now aborts BEFORE the closure runs — no
+        // store.set ever happens, so there is no orphaned secret to roll
+        // back. The secret-storage-then-failed-save ordering is covered by
+        // the edit-rotation rollback fixture (a read-only home dir fails
+        // the commit after the closure's store.set).
+        std::fs::create_dir_all(home.join("settings.json")).expect("place the degraded read");
 
         let error = add(
             &store,
@@ -9743,22 +9746,16 @@ mod tests {
             },
             OutputMode::Human,
         )
-        .expect_err("must fail: the settings commit fails");
+        .expect_err("must fail: the settings read degraded");
         assert_eq!(error.exit_code(), ExitCode::Failed);
         let operations = store.operations();
-        let set_at = operations
-            .iter()
-            .position(|op| op.starts_with("set:"))
-            .expect("the key was stored before the failure");
         assert!(
-            operations[set_at..]
-                .iter()
-                .any(|op| op.starts_with("delete:")),
-            "a failed save must roll the stored secret back: {operations:?}"
+            !operations.iter().any(|op| op.starts_with("set:")),
+            "the degraded-read abort must precede any credential write: {operations:?}"
         );
         assert!(
             store.entries().is_empty(),
-            "no orphaned credential may outlive the failed add"
+            "no credential may outlive the failed add"
         );
     }
 
@@ -10469,7 +10466,7 @@ mod tests {
             "the human block must surface the declaration: {}",
             outcome.stdout
         );
-        let other = add_model(&store, "Plain", "M", "http://127.0.0.1:9/v1", None);
+        let other = add_model(&store, "Plain", "M", "http://127.0.0.1:10/v1", None);
         let outcome = show(&store, &other, false, OutputMode::Human).expect("show succeeds");
         assert!(
             !outcome.stdout.contains("auth_mode"),
@@ -10562,7 +10559,7 @@ mod tests {
             &store,
             "Keyless2",
             "M",
-            "http://127.0.0.1:9/v1",
+            "http://127.0.0.1:11/v1",
             Some("MODELS_UNIT_TEST_KEY"),
         );
         UserPrefs::update_transaction(|prefs| {
