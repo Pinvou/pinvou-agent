@@ -1454,12 +1454,18 @@ fn add<S: CredentialStore>(
     // id that actually persisted, captured from inside the transaction.
     let retained_id = std::cell::RefCell::new(id.clone());
     let transaction = UserPrefs::update_transaction(|prefs| {
+        let mut saved = saved;
         require_known_vision_model(prefs, saved.vision_model_id.as_deref())?;
         // Identity collision: an add with no key that lands on an already
         // configured identity must not deconfigure it (review P2). Resolve
         // the identity BEFORE credential processing and, on a hit, inherit
         // the retained record's credential posture (the KeepExisting
         // semantics the GUI uses) so upsert updates that record in place.
+        // Normalize the candidate FIRST (review P2 round 5): provider URL
+        // migrations (the minimax legacy origin) happen inside upsert, so an
+        // un-normalized candidate misses an existing record stored under the
+        // migrated URL — the GUI path already normalizes before resolving.
+        prefs.normalize_model_record(&mut saved);
         if saved.api_key.trim().is_empty() {
             if let Some(hit) = prefs.resolve_model_identity(&saved.model, &saved.base_url) {
                 if let Some(existing) = prefs.model_by_id(&hit).cloned() {
