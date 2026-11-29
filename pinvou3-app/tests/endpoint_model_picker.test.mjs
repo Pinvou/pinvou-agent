@@ -159,6 +159,24 @@ test('effectiveRouteKey derives the wire from the preset at null endpoint_mode (
   assert.equal(effectiveRouteKey('  ', 'openai_compatible'), '');
   assert.equal(effectiveRouteKey('Anthropic', 'openai_compatible'), 'anthropic', 'an explicit endpoint_mode stays authoritative');
 });
+test('splitBatchAdd judges the route: a Chat record does not block a Responses row (r10/r11 review P2)', () => {
+  // The read-side entry points (row saved/disabled tags, the batch prefilter)
+  // must judge the same effective wire the mutation loop does — an existing
+  // Chat record must not disable a same-gateway/model Responses discovery
+  // row, and the batch prefilter must not return addable=[] before the
+  // route-aware mutation ever runs.
+  const saved = savedModelKeys([
+    { id: 'c1', model: 'shared-model', base_url: 'https://gateway.test/v1', preset: 'openai_compatible', endpoint_mode: null },
+  ]);
+  const rows = [{ id: 'shared-model', title: 'Shared' }];
+  const planResponses = splitBatchAdd(rows, saved, 'https://gateway.test/v1', 'openai_responses');
+  assert.equal(planResponses.addable.length, 1, 'the Responses discovery row is addable under the responses route');
+  assert.equal(planResponses.duplicates, 0);
+  const planChat = splitBatchAdd(rows, saved, 'https://gateway.test/v1', '');
+  assert.equal(planChat.addable.length, 0, 'the same row under the chat route is already saved');
+  assert.equal(planChat.duplicates, 1);
+});
+
 test('savedModelKeys distinguishes the two custom presets at null endpoint_mode (r10 review P2)', () => {
   // J's concrete false-collision witness: an existing openai_compatible
   // record and a new openai_responses record for the same model at the same
@@ -331,8 +349,8 @@ test('rows pipeline is memoized and the render is capped with an "N more" footer
   );
   assert.match(
     componentSource,
-    /const addableCount = useMemo\(\(\) => \{[\s\S]*?const uniqueKeys = new Set\(\);[\s\S]*?for \(const row of rows\) uniqueKeys\.add\(modelDuplicationKey\(row\.id, baseUrl\)\);[\s\S]*?if \(!savedSet\) return uniqueKeys\.size;[\s\S]*?\}, \[rows, savedSet, baseUrl\]\);/,
-    'the addable count must be memoized on [rows, savedSet, baseUrl] and counted over UNIQUE duplication keys — a per-row count advertised in-listing duplicates the confirmed batch collapses (round-3 review minor + round-4 review M4 follow-up)',
+    /const addableCount = useMemo\(\(\) => \{[\s\S]*?const uniqueKeys = new Set\(\);[\s\S]*?for \(const row of rows\) uniqueKeys\.add\(modelDuplicationKey\(row\.id, baseUrl, route\)\);[\s\S]*?if \(!savedSet\) return uniqueKeys\.size;[\s\S]*?\}, \[rows, savedSet, baseUrl, route\]\);/,
+    'the addable count must be memoized on [rows, savedSet, baseUrl, route] and counted over UNIQUE duplication keys — a per-row count advertised in-listing duplicates the confirmed batch collapses (round-3 review minor + round-4 review M4 follow-up; the route joins the memo with the r10 wire identity)',
   );
   assert.match(
     componentSource,

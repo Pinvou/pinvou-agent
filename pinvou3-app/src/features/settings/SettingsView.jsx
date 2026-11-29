@@ -1039,7 +1039,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
         // addable in the confirm dialog (the loop's own book check would
         // skip it, but the dialog's addable count has to agree).
         for (const key of inFlightModelCreates.listed) batchSavedKeys.add(key);
-        const { addable, truncated } = splitBatchAdd(normalizeDiscoveredRows(endpointListing), batchSavedKeys, baseUrl.trim(), ADD_ALL_BATCH_LIMIT);
+        const { addable, truncated } = splitBatchAdd(normalizeDiscoveredRows(endpointListing), batchSavedKeys, baseUrl.trim(), effectiveRouteKey(endpointMode, preset), ADD_ALL_BATCH_LIMIT);
         if (addable.length === 0) return;
         // round-5 审 m1(键盘可达的拆批):确认弹窗没有焦点陷阱,键盘用户可
         // 以在批量保存循环进行中改 URL(URL 变更清扫只摘弹窗,已开跑的循环
@@ -2277,6 +2277,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
             onPick={handleEndpointModelPick}
             onAddAll={handleAddAllEndpointModels}
             baseUrl={baseUrl.trim()}
+            route={effectiveRouteKey(endpointMode, preset)}
             savedKeys={(() => {
               const keys = new Set(endpointSavedKeys);
               for (const k of inFlightModelCreates) keys.add(k);

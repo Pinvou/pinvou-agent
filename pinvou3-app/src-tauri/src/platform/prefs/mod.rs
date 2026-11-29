@@ -2383,11 +2383,6 @@ mod tests {
         );
     }
 
-    /// The effective route is part of the identity (review P2): the same
-    /// model at the same base URL under a different endpoint_mode is a
-    /// genuinely distinct record — a gateway can serve both protocols —
-    /// while the same mode still conflicts.
-    #[test]
     /// 生效路由按 preset 推导（review P2 r10 的实钉）：目录里两个自定义
     /// preset（openai_compatible / openai_responses）的 endpoint_mode 都为
     /// null，线由 preset 决定——同网关 URL+模型的 Chat 与 Responses 两条
@@ -2422,6 +2417,11 @@ mod tests {
         assert_eq!(prefs.advanced.saved_models.len(), 2);
     }
 
+    /// The effective route is part of the identity (review P2): the same
+    /// model at the same base URL under a different endpoint_mode is a
+    /// genuinely distinct record — a gateway can serve both protocols —
+    /// while the same mode still conflicts.
+    #[test]
     fn upsert_identity_spans_the_endpoint_mode() {
         let mut prefs = UserPrefs::default();
         prefs.advanced.saved_models.clear();

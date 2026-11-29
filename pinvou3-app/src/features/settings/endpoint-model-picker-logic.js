@@ -254,16 +254,19 @@ export function filterModelRows(rows, query) {
 
 /**
  * Split a discovered listing into the "add all" batch:
- * rows already saved (same model id + base_url) are skipped, duplicate ids
- * inside one listing collapse to the first occurrence, and the batch caps at
- * `limit` entries with a `truncated` flag for the confirm copy (spec §2.6).
+ * rows already saved (same model id + base_url + effective route) are
+ * skipped, duplicate ids inside one listing collapse to the first occurrence,
+ * and the batch caps at `limit` entries with a `truncated` flag for the
+ * confirm copy (spec §2.6).
  * @param {Array<{id: string}>} rows - Normalized picker rows.
  * @param {Set<string>} savedKeys - Keys from savedModelKeys.
  * @param {string} baseUrl - The base URL the batch would be saved with.
+ * @param {string} [route] - Effective wire route of the save (see
+ *   effectiveRouteKey; '' = default Chat Completions).
  * @param {number} [limit] - Batch cap (default ADD_ALL_BATCH_LIMIT).
  * @returns {{addable: Array, truncated: boolean, duplicates: number}} Batch plan; duplicates counts skipped rows.
  */
-export function splitBatchAdd(rows, savedKeys, baseUrl, limit = ADD_ALL_BATCH_LIMIT) {
+export function splitBatchAdd(rows, savedKeys, baseUrl, route = '', limit = ADD_ALL_BATCH_LIMIT) {
   const all = Array.isArray(rows) ? rows : [];
   const saved = savedKeys instanceof Set ? savedKeys : new Set();
   const seenInBatch = new Set();
@@ -271,7 +274,7 @@ export function splitBatchAdd(rows, savedKeys, baseUrl, limit = ADD_ALL_BATCH_LI
   let duplicates = 0;
   for (const row of all) {
     if (!row || !row.id) continue;
-    const key = modelDuplicationKey(row.id, baseUrl);
+    const key = modelDuplicationKey(row.id, baseUrl, route);
     if (saved.has(key) || seenInBatch.has(key)) {
       duplicates += 1;
       continue;
