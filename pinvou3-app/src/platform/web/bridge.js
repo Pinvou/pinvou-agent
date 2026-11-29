@@ -2957,8 +2957,12 @@ function rebuiltQueuedMetaPayload(item, userText) { return pinvouSharedweb().reb
         // alone let the woken waiter run its own gate query and dispatch
         // ahead of the parked head, violating the FIFO contract; the
         // recheck must consult the session queue as well, and this message
-        // then lands on the queue tail — every earlier entry keeps its
-        // priority and the parked head keeps its disclosed
+        // then lands on the queue TAIL (round-24 review L08-F2 precision):
+        // entries enqueued while this waiter was blocked — e.g. a composer
+        // send typed after the plan-accept click — therefore precede it, so
+        // "earlier intent keeps priority" holds only against entries already
+        // queued at waiter registration, not against later enqueues. The
+        // parked head keeps its disclosed
         // wait-for-next-trigger retry semantics (this requeue does not
         // schedule a flush of its own, so a rejection-parked head is not
         // retried into an Auto-deny spin). The only reachable tokenless
@@ -3010,7 +3014,19 @@ function rebuiltQueuedMetaPayload(item, userText) { return pinvouSharedweb().reb
         // wait-for-trigger semantics (no drain on resolved-false or a gate
         // throw), and a successor that raced a fresh owner makes flushQueued
         // stand down on the owner guard, preserving its ownership.
-        if (directAccepted && !isBusyFor(sid)) flushQueued(sid);
+        // Containment (round-24 review M1, same shape as the flush chain's
+        // top-up drain): the drain's entry arm parks the head before
+        // rethrowing a subscriber exception; the rethrow must not reject
+        // THIS direct send — the backend already accepted it, and a
+        // rejection here would surface a failure notice for a delivered
+        // message. The head stays parked for the next flush trigger.
+        if (directAccepted && !isBusyFor(sid)) {
+          try {
+            flushQueued(sid);
+          } catch (error) {
+            /* head parked by the entry arm; next trigger re-drives */
+          }
+        }
       }
     }
   }
@@ -3203,7 +3219,22 @@ function rebuiltQueuedMetaPayload(item, userText) { return pinvouSharedweb().reb
       // below, and re-scheduling immediately would bypass the existing "wait for the next trigger" semantics and become an Auto-refusal spin.
       .then(function (accepted) {
         releaseAdmission(sid, admissionToken);
-        if (accepted === true && !isBusyFor(sid)) flushQueued(sid);
+        if (accepted === true && !isBusyFor(sid)) {
+          // The top-up drain is a recursive flushQueued call: the successor
+          // head's entry arm parks itself before rethrowing a subscriber
+          // exception (round-32 P2). That rethrow must not reach THIS
+          // chain's re-queue catch below — the catch unshifts the OUTER
+          // item, which is already accepted and terminal, and re-queueing
+          // it would re-dispatch a completed turn on the next trigger
+          // (round-24 review M1, VM-reproduced). The head is already
+          // parked by the entry arm; like every parked head it waits for
+          // the next flush trigger, so the rethrow is contained here.
+          try {
+            flushQueued(sid);
+          } catch (error) {
+            /* head parked by the entry arm; next trigger re-drives */
+          }
+        }
       }, function (error) {
         // No early release here (review asto18089 5812242993, M-3/error window): the error arm runs
         // before the catch re-queue arm below — releasing here would open an owner-free gap in the microtask
@@ -5565,7 +5596,8 @@ function isActionablePlanCard(sid, itemId, planId) { return pinvouSharedweb().is
     // execution turn. Although a plan card is born in the Plan mode, once the desktop switches the session into
     // Auto a leftover clickable card would still start an ungated turn on the web — resolve the posture before
     // admission, explicitly refuse Auto (sharing the notice-dedup surface; the refusal must be observable); a
-    // get_mode_state failure is fail-open.
+    // get_mode_state failure is fail-closed (posture-unknown refusal,
+    // retryable — round-16 runtime arm; round-24 review corrected this comment).
     // requireExecutablePostAccept (zhuowp 5780927743, third point): mode === "auto" only blocks "the current
     // mode is Auto"; a Plan card entered from Auto has current mode plan and passes the gate check, but accept_plan
     // restores pre_plan_mode after opening the turn (falling back to Auto when absent) — the card would execute
@@ -5596,7 +5628,16 @@ function isActionablePlanCard(sid, itemId, planId) { return pinvouSharedweb().is
       }, { requireExecutablePostAccept: true });
     } finally {
       releaseAdmission(sid, admissionToken);
-      flushQueued(sid);
+      // Round-24 review M1 containment: the drain's entry arm parks the head
+      // before rethrowing a subscriber exception; the rethrow must not
+      // replace this action's own settle (a gate rejection must stay a gate
+      // rejection, an accepted plan must not surface as a failure). The
+      // head stays parked for the next flush trigger.
+      try {
+        flushQueued(sid);
+      } catch (error) {
+        /* head parked by the entry arm; next trigger re-drives */
+      }
     }
   }
   // Parked queue head goes first (review JensenChen28 5816589125 P2): a
@@ -5851,7 +5892,9 @@ async function submitUserInput(itemId, toolCallId, answers, questions) { return 
     // Posture gate (same as doSendFor, the review P2 gap fix): edit_last_turn admits a new execution rerun
     // turn (the multi-agent deny-send list also classifies it as execution) and must not start an ungated turn
     // in Auto — resolve the posture before admission, explicitly refuse Auto (sharing the notice-dedup surface;
-    // the refusal must be observable); a get_mode_state failure is fail-open.
+    // the refusal must be observable); a get_mode_state failure is fail-closed
+    // (posture-unknown refusal, retryable — round-16 runtime arm; round-24 review
+    // corrected this comment).
     // While an admission owner is in flight, wait for it to settle first (review 5812242993 M-2, same as
     // acceptPlan): the edit rerun is an admission surface too and must not jump ahead of a head already shifted
     // off by the owner; after settling, if busy is already raised, the recheck inside admitted silently yields.
@@ -5867,7 +5910,14 @@ async function submitUserInput(itemId, toolCallId, answers, questions) { return 
       });
     } finally {
       releaseAdmission(sid, admissionToken);
-      flushQueued(sid);
+      // Round-24 review M1 containment (same rationale as acceptPlan's
+      // finally): the entry arm's park-and-rethrow must not replace this
+      // action's own settle.
+      try {
+        flushQueued(sid);
+      } catch (error) {
+        /* head parked by the entry arm; next trigger re-drives */
+      }
     }
   }
   async function editLastTurnAdmitted(sid, newText, admissionToken) {
