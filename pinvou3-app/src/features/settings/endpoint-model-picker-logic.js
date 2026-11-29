@@ -75,21 +75,20 @@ const normalizeBaseUrlKey = baseUrl => {
   // false already-exists guard would then survive the record's deletion for
   // the whole session (review P2: full-URL → canonical list → delete →
   // re-add). The suffix matches case-insensitively on a folded copy with the
-  // prefix case preserved, then the whole text lowercases as before — the
-  // same single strip, not a loop, byte-identical to the Rust arm.
-  if (text.toLowerCase().endsWith('/chat/completions')) {
+  // prefix case preserved. IDEMPOTENT fold (review P2, the triple-suffix
+  // witness): the native pipeline strips at several stages
+  // (normalize_model_record, upsert_model's record pass, the whole-list save
+  // pass), so a single strip let a `.../chat/completions/chat/completions/
+  // chat/completions` form key judge an INTERMEDIATE url while persistence
+  // landed at the bare /v1 identity — loop to the suffix-free form, the same
+  // contract as the Rust arm.
+  while (text.toLowerCase().endsWith('/chat/completions')) {
     text = text.slice(0, -'/chat/completions'.length);
+    // The strip exposes a fresh trailing slash (a repeated separator before
+    // the completion path, "/v1//chat/completions") — re-trim before the
+    // next suffix check so the key matches the canonical listed identity.
+    while (text.endsWith('/')) text = text.slice(0, -1);
   }
-  // The native store keeps normalizing across passes: a repeated separator
-  // immediately before the completion path ("/v1//chat/completions")
-  // exposes a fresh trailing slash after the suffix strip, and the save
-  // pass re-normalizes the whole list (normalize_saved_model_metadata →
-  // strip_chat_completions_suffix's trim-tail) so the listed key is "/v1"
-  // while an unstripped form key would stay "/v1/" — the successful refresh
-  // then appears to omit the submitted key and a later save can book a
-  // second record for the same endpoint. Strip again after the suffix fold
-  // so the booking key matches the canonical listed identity (review P2).
-  while (text.endsWith('/')) text = text.slice(0, -1);
   // Mirror the Rust persistence migration (migrated_minimax_base_url,
   // src-tauri/src/platform/prefs/model.rs): the deprecated api.minimax.chat
   // origin is rewritten to api.minimaxi.com at save AND load, so a

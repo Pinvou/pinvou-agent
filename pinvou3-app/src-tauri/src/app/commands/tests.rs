@@ -3027,6 +3027,51 @@ fn commit_failure_restores_the_previous_secret() {
     });
 }
 
+// ---- destination check judges the FINAL normalized identity (r9 review P2,
+// the triple-suffix witness: each pipeline stage strips one suffix, so the
+// locked check compared an intermediate url while persistence landed at the
+// bare identity) ----
+
+#[test]
+fn destination_check_rejects_a_triple_suffix_edit_at_the_final_identity() {
+    crate::platform::test_support::with_temp_home("save-dest-triple-suffix", || {
+        let mut a = model_deletion_test_model("m-a", false);
+        a.base_url = "https://example.test/other".to_string();
+        let mut b = model_deletion_test_model("m-b", false);
+        b.base_url = "https://example.test/v1".to_string();
+        seed_model_deletion_prefs(&[a, b]);
+
+        // Edit m-a onto B's identity spelled with THREE stacked suffixes:
+        // normalize_model_record strips one, destination_conflicts must fold
+        // the rest (canonical_url_key is idempotent) and land on B's /v1.
+        let mut edited = model_deletion_test_model("m-a", false);
+        edited.base_url =
+            "https://example.test/v1/chat/completions/chat/completions/chat/completions"
+                .to_string();
+        let store = crate::platform::credential_store::RecordingCredentialStore::new();
+
+        let error = super::settings::save_model_inner(edited, &store)
+            .expect_err("the triple-suffix edit must conflict at the final identity");
+
+        assert!(
+            error.contains("another model already exists"),
+            "the error must name the destination conflict: {error}"
+        );
+        let prefs = UserPrefs::load();
+        assert_eq!(prefs.advanced.saved_models.len(), 2, "no third record");
+        assert_eq!(
+            prefs.model_by_id("m-a").expect("m-a survives").base_url,
+            "https://example.test/other",
+            "the refused edit must not persist"
+        );
+        assert_eq!(
+            prefs.model_by_id("m-b").expect("m-b survives").base_url,
+            "https://example.test/v1",
+            "the occupied identity is untouched"
+        );
+    });
+}
+
 // ---- search credential deletion ordering (search settings save commits before the keyring) ----
 
 use crate::platform::prefs::{SearchCredential, SearchProvider};
