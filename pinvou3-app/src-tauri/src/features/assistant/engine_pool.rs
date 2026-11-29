@@ -3053,16 +3053,17 @@ impl EnginePool {
             let fresh_state = self.store.mode_state(session_id);
             let op = safety_change_mode_op(&fresh_state, self.bridge.allow_shell());
             if let Err(error) = engine.handle.try_send(op) {
+                // Keep the session id out of stderr (cleartext-logging
+                // discipline, same as the edit-resend arm; round-24 review O1).
                 log::warn!(
-                    "[engine_pool] spawn posture catch-up {session_id} change-mode send failed: {error:#}"
+                    "[engine_pool] spawn posture catch-up change-mode send failed: {error:#}"
                 );
             }
             if let Err(error) = engine.handle.try_send(Op::SetPermissionRuleset {
                 ruleset: self.session_scope_ruleset_for_engine(session_id, &engine),
             }) {
-                log::warn!(
-                    "[engine_pool] spawn posture catch-up {session_id} ruleset send failed: {error:#}"
-                );
+                // Keep the session id out of stderr (round-24 review O1).
+                log::warn!("[engine_pool] spawn posture catch-up ruleset send failed: {error:#}");
             }
         }
         crate::features::assistant::timing::record_engine_ready(
@@ -5430,9 +5431,8 @@ impl EnginePool {
         let mode_state = self.store.mode_state(session_id);
         let op = safety_change_mode_op(&mode_state, self.bridge.allow_shell());
         if let Err(error) = engine.handle.try_send(op) {
-            log::warn!(
-                "[engine_pool] spawn arming {session_id} change-mode send failed: {error:#}"
-            );
+            // Keep the session id out of stderr (round-24 review O1).
+            log::warn!("[engine_pool] spawn arming change-mode send failed: {error:#}");
         }
         if let Err(error) = engine.handle.try_send(Op::SetPermissionRuleset {
             // Engine-lane form: an unattended scheduled spawn armed from a
@@ -5440,7 +5440,8 @@ impl EnginePool {
             // clobber it with the mode-derived Floor.
             ruleset: self.session_scope_ruleset_for_engine(session_id, engine),
         }) {
-            log::warn!("[engine_pool] spawn arming {session_id} ruleset send failed: {error:#}");
+            // Keep the session id out of stderr (round-24 review O1).
+            log::warn!("[engine_pool] spawn arming ruleset send failed: {error:#}");
         }
     }
 

@@ -328,7 +328,16 @@ fn load_timestamped_id_map(
     }
     let content = match std::fs::read_to_string(&file) {
         Ok(c) => c,
-        Err(_) => return None,
+        // The exists() gate above passed: an unreadable existing sidecar
+        // must say so (silent skips are undebuggable, round-24 review
+        // L06-F3). Fail direction unchanged (treated as absent).
+        Err(e) => {
+            eprintln!(
+                "[sessions] {label} sidecar read failed ({}): {e}",
+                file.display()
+            );
+            return None;
+        }
     };
     parse_timestamped_id_map(&content, ts_key, label)
 }
@@ -538,7 +547,16 @@ impl SessionStore {
         }
         let content = match std::fs::read_to_string(&file) {
             Ok(c) => c,
-            Err(_) => return,
+            // The exists() gate above passed: an unreadable existing
+            // sidecar must say so (silent skips are undebuggable,
+            // round-24 review L06-F3). Fail direction unchanged.
+            Err(e) => {
+                eprintln!(
+                    "[sessions] load_session_models read failed ({}): {e}",
+                    file.display()
+                );
+                return;
+            }
         };
         match serde_json::from_str::<HashMap<String, String>>(&content) {
             Ok(map) => {

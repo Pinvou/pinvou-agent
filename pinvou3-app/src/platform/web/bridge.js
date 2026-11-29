@@ -1932,6 +1932,20 @@ async function createNewSession() { return pinvouSharedweb().createNewSession();
       // 多 session 并发:不预热 engine。新建空 session 的 buffer 由 switchActiveTo({fresh}) 起。
       try {
         const meta = await invoke("web_access_create_session");
+        // Round-24 review L07-F2 (desktop twin): read the CURRENT defaults
+        // from the backend for both materialization legs — the in-memory
+        // copy refreshes only at startup and has no change broadcast, so a
+        // second client's newer default could be overwritten with this
+        // client's stale value. Fail-soft to the cached copy.
+        let materializeDefaults = state.modeDefaults;
+        try {
+          const fresh = await invoke("get_mode_defaults");
+          // ModeDefaultsView shape guard ({work, code}): a null/wrong-shaped
+          // response (old backend, stubbed invoke) keeps the cached copy.
+          if (fresh && typeof fresh === "object" && ("work" in fresh || "code" in fresh)) {
+            materializeDefaults = fresh;
+          }
+        } catch { /* keep the cached copy */ }
         // create_session 等待期间用户可能已发送/清空输入，迁移当下的最新值。
         const composerDraft = state.composerDraft || "";
         // create_session 等待期间用户可能已退出草稿（切到既有会话或再进草稿）：
@@ -1954,8 +1968,8 @@ async function createNewSession() { return pinvouSharedweb().createNewSession();
           // converges on the next switch (get_mode_state). Fire-and-forget:
           // the abort leg must not hold the caller's send on a mode round
           // trip, and a failed application degrades to the Auto fallback.
-          const abortLaneDefault = state.modeDefaults
-            && state.modeDefaults[state.modeLane === "code" ? "code" : "work"];
+          const abortLaneDefault = materializeDefaults
+            && materializeDefaults[state.modeLane === "code" ? "code" : "work"];
           if (["plan", "yolo", "auto"].includes(abortLaneDefault)) {
             // Still fire-and-forget (the abort leg must not hold the
             // caller's send on a mode round trip), but the outcome is no
@@ -2000,8 +2014,8 @@ async function createNewSession() { return pinvouSharedweb().createNewSession();
         // here and an explicit yolo/auto work default was silently dropped — a verbatim mirror of the
         // desktop sessions.js materialization branch (yolo/auto go through set_session_mode; the
         // confirmation gate already passed when the draft picked that mode, no re-prompt at materialization).
-        const laneDefault = state.modeDefaults
-          && state.modeDefaults[state.modeLane === "code" ? "code" : "work"];
+        const laneDefault = materializeDefaults
+          && materializeDefaults[state.modeLane === "code" ? "code" : "work"];
         // Use the meta.id captured at materialization, not activeSessionId: the user may have
         // switched away during the awaits above, and a mode command against the current active session would target the wrong object.
         if (["plan", "yolo", "auto"].includes(laneDefault)) {
