@@ -1892,35 +1892,51 @@ impl UserPrefs {
         self.advanced.saved_models.iter().find(|m| m.id == id)
     }
 
-    /// 增或改(按 id)一条模型。
-    pub fn upsert_model(&mut self, mut m: SavedModel) {
+    /// 增或改(按 id)一条模型。返回实际保留的记录 id：身份对账（review P2）
+    /// 可能把新分配的 id 归并到既有记录上，调用方（凭据处理、CLI 输出、
+    /// active 设置）必须以返回值为准，不能用入参 id。
+    pub fn upsert_model(&mut self, mut m: SavedModel) -> String {
         m.normalize_alias();
         m.normalize_provider_metadata();
         m.normalize_route_limits();
         if let Some(existing) = self.advanced.saved_models.iter_mut().find(|x| x.id == m.id) {
+            let id = m.id.clone();
             *existing = m;
-            return;
+            return id;
         }
         // 身份对账（review P2）：表单可能在同一身份已持久化时分配出新记录
         // id（首次目录读降级时冻结镜像为空，守卫没有权威证据可冻结）——
         // 按 id 未命中就追加会落下同一存储端点+模型的第二条记录。新 id 的
         // 规范化身份与既有记录一致时改为原地更新该记录（保留其 id，引用与
         // active 指向稳定）；真正的新装（无一致身份）仍走追加。
+        //
+        // 规范线必须与前端 modelDuplicationKey 同一契约（review P2）：trim
+        // →小写→剥一个尾 `:latest` 的 model 折叠 + trim→strip suffix→trim
+        // 的端点折叠。两侧（存储记录可能早于归一化；m 的 strip 会在重复分
+        // 隔符处暴露一个只由 save pass 修剪的尾斜杠）都过完整线再比较。
+        let m_model = m.model.trim().to_lowercase();
+        let m_model = m_model
+            .strip_suffix(":latest")
+            .map(str::to_owned)
+            .unwrap_or(m_model);
+        let m_url = trim_url_tail(&strip_chat_completions_suffix(&m.base_url)).to_lowercase();
         if let Some(slot) = self.advanced.saved_models.iter_mut().find(|x| {
-            // Both sides through the same canonical line: the stored record
-            // may predate normalization, and m's own strip can leave a
-            // trailing slash (a repeated separator exposes one when the
-            // suffix comes off) that only the save pass trims — so both
-            // sides get the full trim+strip+trim line before comparing.
-            trim_url_tail(&strip_chat_completions_suffix(&x.base_url)) == trim_url_tail(&m.base_url)
-                && x.model == m.model
+            let x_model = x.model.trim().to_lowercase();
+            let x_model = x_model
+                .strip_suffix(":latest")
+                .map(str::to_owned)
+                .unwrap_or(x_model);
+            let x_url = trim_url_tail(&strip_chat_completions_suffix(&x.base_url)).to_lowercase();
+            x_model == m_model && x_url == m_url
         }) {
             let id = slot.id.clone();
             *slot = m;
-            slot.id = id;
-            return;
+            slot.id = id.clone();
+            return id;
         }
+        let id = m.id.clone();
         self.advanced.saved_models.push(m);
+        id
     }
 
     /// 删一条模型;若删的是当前 active,回退到列表首条。
@@ -1930,6 +1946,43 @@ impl UserPrefs {
             self.advanced.active_model_id =
                 self.advanced.saved_models.first().map(|m| m.id.clone());
         }
+    }
+
+    /// 身份解析（review P2）：返回与本记录规范化身份一致的既有记录 id（若
+    /// 存在），否则返回本记录自己的 id。供凭据处理前的 save_model 调用方
+    /// 使用——凭据 arm 必须把保留记录视为 old（keep-existing 键保住保留记
+    /// 录的密钥而非降级 Missing）。规范化线与 upsert_model/前端
+    /// modelDuplicationKey 同一契约：model trim+小写+剥一个尾 `:latest`，
+    /// 端点 trim→strip suffix→trim。
+    pub fn resolve_model_identity(&self, model: &str, base_url: &str) -> Option<String> {
+        let m_model = model.trim().to_lowercase();
+        let m_model = m_model
+            .strip_suffix(":latest")
+            .map(str::to_owned)
+            .unwrap_or(m_model);
+        let m_url = trim_url_tail(&strip_chat_completions_suffix(base_url)).to_lowercase();
+        self.advanced
+            .saved_models
+            .iter()
+            .find(|x| {
+                let x_model = x.model.trim().to_lowercase();
+                let x_model = x_model
+                    .strip_suffix(":latest")
+                    .map(str::to_owned)
+                    .unwrap_or(x_model);
+                let x_url =
+                    trim_url_tail(&strip_chat_completions_suffix(&x.base_url)).to_lowercase();
+                x_model == m_model && x_url == m_url
+            })
+            .map(|x| x.id.clone())
+    }
+
+    /// 归一化一条模型记录（upsert 与凭据解析的调用方共用）：别名/提供方
+    /// 元数据/路由限额。save pass 的整列表归一走 normalize_saved_model_metadata。
+    pub fn normalize_model_record(&self, m: &mut SavedModel) {
+        m.normalize_alias();
+        m.normalize_provider_metadata();
+        m.normalize_route_limits();
     }
 }
 
@@ -2149,6 +2202,50 @@ mod tests {
         // suffix strip exposed); the final trim to "/v1" happens in the
         // save pass — the identity match is what this test pins.
         assert_eq!(kept.base_url, "https://api.example.com/v1/");
+    }
+
+    /// Canonical-fold parity with the frontend key (review P2): host-case
+    /// variants and one trailing `:latest` are the SAME identity at the
+    /// locked write boundary, exactly as modelDuplicationKey folds them.
+    #[test]
+    fn upsert_reconciles_canonical_equivalents() {
+        let mut prefs = UserPrefs::default();
+        prefs.advanced.saved_models.clear();
+        prefs.upsert_model(saved_record("stored", "glm-5", "https://EXAMPLE.test/v1"));
+
+        // Host-case variant: one frontend key, so one native identity.
+        prefs.upsert_model(saved_record("fresh-1", "glm-5", "https://example.test/v1"));
+        assert_eq!(prefs.advanced.saved_models.len(), 1, "host case folds");
+        assert_eq!(prefs.model_by_id("stored").unwrap().name, "fresh-1 name");
+
+        // One trailing :latest on the model folds; a different tag or a
+        // deeper :latest is a different identity.
+        prefs.upsert_model(saved_record(
+            "fresh-2",
+            "glm-5:latest",
+            "https://example.test/v1",
+        ));
+        assert_eq!(prefs.advanced.saved_models.len(), 1, ":latest folds");
+        prefs.upsert_model(saved_record(
+            "fresh-3",
+            "glm-5:v1",
+            "https://example.test/v1",
+        ));
+        assert_eq!(
+            prefs.advanced.saved_models.len(),
+            2,
+            "a different tag is a different identity"
+        );
+        prefs.upsert_model(saved_record(
+            "fresh-4",
+            "glm-5:latest:latest",
+            "https://example.test/v1",
+        ));
+        assert_eq!(
+            prefs.advanced.saved_models.len(),
+            3,
+            "a deeper :latest never folds"
+        );
     }
 
     #[test]

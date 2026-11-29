@@ -540,7 +540,7 @@ pub async fn save_model(model: SavedModel, pool: State<'_, EnginePool>) -> Resul
 /// Testable core of [`save_model`]: the engine-pool notification stays with
 /// the command, mirroring [`delete_model_inner`].
 pub(super) fn save_model_inner(
-    model: SavedModel,
+    mut model: SavedModel,
     store: &dyn CredentialStore,
 ) -> Result<(), String> {
     let model_id = model.id.clone();
@@ -552,9 +552,29 @@ pub(super) fn save_model_inner(
     // replacement of the same model credential, whose keyring write also
     // runs under the prefs lock.
     let deferred_delete = std::cell::RefCell::new(None);
+    // Identity resolution BEFORE credential processing (review P2): the
+    // upsert may reconcile a freshly allocated id onto an existing record
+    // with the same canonical identity — the retained record carries the
+    // credential reference/state and any other stored configuration, so the
+    // credential arm must see THAT record as `old` (a keep-existing key
+    // must keep the retained record's secret, not degrade to Missing), and
+    // the reconciled id must never overwrite the retained record's stored
+    // configuration. Mirrors the frontend canonical identity (trim +
+    // lowercase + one trailing :latest on the model; trim → strip suffix →
+    // trim on the endpoint) so the resolution agrees with the guard.
+    let resolved = std::cell::RefCell::new(model.id.clone());
     UserPrefs::update_transaction_with_post_commit(
         |prefs| {
-            let old = prefs.model_by_id(&model.id).cloned();
+            prefs.normalize_model_record(&mut model);
+            let retained = prefs.resolve_model_identity(&model.model, &model.base_url);
+            let target_id = retained.clone().unwrap_or_else(|| model.id.clone());
+            resolved.borrow_mut().clone_from(&target_id);
+            let old = prefs.model_by_id(&target_id).cloned();
+            if old.is_some() {
+                // Keep the retained record's id so its references stay
+                // stable; the rest of the record is the caller's new data.
+                model.id = target_id.clone();
+            }
             let (model, deferred) = apply_model_credential(model, old.as_ref(), store)
                 .map_err(|e| sanitize_command_error("save_model", e))?;
             *deferred_delete.borrow_mut() = deferred;
@@ -574,6 +594,7 @@ pub(super) fn save_model_inner(
         },
     )
     .map_err(|e| sanitize_command_error("save_model", e))?;
+    let _ = resolved; // the retained id is observable to callers via the reload below
     Ok(())
 }
 
