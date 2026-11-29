@@ -163,6 +163,24 @@ REQUIRED_PINS = [
     "late_target_note_append_surfaces_as_delta",
     "target_note_shrink_and_regrowth_resurface_as_deltas",
     "kill_verified_children_decides_on_recorded_identity",
+    # PR #809 tri-mode (round-24 review R-9): the six consent-critical pins
+    # the mutation round proved load-bearing — the approval-surface decision
+    # truth table (force-card-beats-grant ladder), the cross-session
+    # grant/denial cache scoping (a session's grant must never serve
+    # another), the unattended engine lane's ruleset Full forcing (a stored
+    # Yolo scheduled run must never compose Floor or prompt), the Auto
+    # downgrade companion-flag recovery (an old binary rewriting the mode
+    # map must not lose explicit Auto), the claim-before-mint trio's claim
+    # half (a bogus plan id must not mint a phantom mode entry), and the two
+    # posture-mapping tables (static policy + the per-turn ChangeMode op
+    # arm: Yolo is (true, Bypass), Auto stays (false, Suggest)).
+    "forkguard_approval_surface_decision_truth_table",
+    "forkguard_approval_surface_grant_and_denial_scoping",
+    "forkguard_ruleset_profile_engine_lane_forces_full_for_unattended_runs",
+    "session_auto_mode_is_downgrade_parseable_via_companion_flag",
+    "claim_on_unknown_id_bails_before_minting_an_entry",
+    "approval_params_follow_the_tri_mode_safety_postures",
+    "safety_change_mode_op_arms_mirror_the_send_op_table",
 ]
 
 

@@ -1392,8 +1392,10 @@ try {
     // （重发回合会按引擎从未确认的 live posture 执行）。
     const sharedBase = read('src', 'shared', 'bridge-shared-helpers.js');
     const tauriInteraction = read('src', 'platform', 'tauri', 'bridge', 'interaction.js');
-    assert.match(sharedBase, /function beginModeSwitchAttempt\(sid\) \{\s*\n\s*const next = \(modeSyncAttempt\.get\(sid\) \|\| 0\) \+ 1;\s*\n\s*modeSyncAttempt\.set\(sid, next\);\s*\n\s*return next;/,
-      'attempt 身份必须在命令派发前分配（dispatch 序严格递增，晚到响应才有栅栏可比）');
+    assert.match(sharedBase, /const modeSyncAttempt = new Map\(\);\s*\n\s*\/\/ Round-24 review L05-4a: attempt ids are a process-global monotonic[\s\S]{0,600}?let modeSyncAttemptSeq = 0;/,
+      'attempt 序列必须是进程级全局单调（per-sid 计数器在 recreate-same-id 后重置,旧纪元完成可穿越栅栏,round-24 L05-4a）');
+    assert.match(sharedBase, /function beginModeSwitchAttempt\(sid\) \{\s*\n\s*const next = \+\+modeSyncAttemptSeq;\s*\n\s*modeSyncAttempt\.set\(sid, next\);\s*\n\s*return next;/,
+      'attempt 身份必须在命令派发前分配且取自全局序列（dispatch 序严格递增,晚到响应才有栅栏可比）');
     assert.match(sharedBase, /async function handleModeSwitchFailure\(sid, error, failCopy, attempt, preMode, requestedMode\) \{[\s\S]{0,300}?if \(\(modeSyncSettled\.get\(sid\) \|\| 0\) > attempt\) return;\s*\n\s*modeSyncSettled\.set\(sid, attempt\);[\s\S]{0,800}?modeSyncUnresolvedSids\.add\(sid\);[\s\S]{0,300}?if \(!modeSyncUnresolvedArmedBy\.has\(sid\)\) modeSyncUnresolvedArmedBy\.set\(sid, attempt\);/,
       '失败恢复必须先按派发序栅栏挡陈旧拒绝，再在回读 await 前武装标记；武装者记录 first-writer-wins（第二次失败不得重盖 older 的武装者,否则拒绝臂会误释放 older 守卫）');
     assert.match(sharedBase, /function settleModeSwitchSuccess\(sid, attempt\) \{\s*\n\s*if \(\(modeSyncSettled\.get\(sid\) \|\| 0\) > attempt\) return false;\s*\n\s*modeSyncSettled\.set\(sid, attempt\);\s*\n\s*modeSyncUnresolvedSids\.delete\(sid\);\s*\n\s*modeSyncUnresolvedArmedBy\.delete\(sid\);\s*\n\s*return true;/,
@@ -1558,6 +1560,27 @@ try {
       // 目标的调用面同样保守保留。
       modeReadGate = () => Promise.resolve({ mode: 'plan' });
       await shared.handleModeSwitchFailure('s4', new Error('same-mode publish boom'), 'switchModeFailed: ', shared.beginModeSwitchAttempt('s4'), 'plan', 'plan');
+
+      // (i) recreate-same-id fence monotonicity (round-24 review L05-4a):
+      // deleting the session sweeps the fence maps; a recreated same-id
+      // session (archive import preserves ids) must NOT restart attempt ids
+      // from 1 — with a per-sid counter an old instance's in-flight
+      // completion carrying the same small id would be accepted by the
+      // recreated fence (`> attempt` accepts equal). The process-global
+      // sequence keeps every id unique across epochs.
+      const prePurgeAttempt = shared.beginModeSwitchAttempt('s9');
+      shared.purgeModeSyncStateForSession('s9');
+      const postPurgeAttempt = shared.beginModeSwitchAttempt('s9');
+      assert.ok(postPurgeAttempt > prePurgeAttempt,
+        'recreated same-id session must allocate a strictly newer attempt id (global monotonic fence, round-24 L05-4a)');
+      // The recreated switch settles, THEN the pre-purge epoch's in-flight
+      // completion lands: with a per-sid counter the two ids can be EQUAL
+      // (`> attempt` accepts equal), the stale effects overwrite the newer
+      // receipt. The global sequence keeps the epochs comparable.
+      assert.equal(shared.settleModeSwitchSuccess('s9', postPurgeAttempt), true,
+        'the recreated epoch settles normally');
+      assert.equal(shared.settleModeSwitchSuccess('s9', prePurgeAttempt), false,
+        'the pre-purge epoch completion must be rejected after the recreated epoch settled');
       assert.equal(shared.editResendSyncBlocked('s4'), true,
         'same-mode 等值回读（写已落地但发布失败）必须保留守卫——不得当作 pre-write 拒绝解除');
       assert.ok(notes.at(-1).includes('switchModeFailed: ') && !notes.at(-1).includes('modeSyncFailedEffective'),

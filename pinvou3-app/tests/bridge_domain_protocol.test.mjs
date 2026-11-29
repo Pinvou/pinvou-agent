@@ -380,7 +380,13 @@ const expectedProtocolHashes = {
   // main's sidecar-helper wave (#596), aux-session surface and the
   // #713/#735/#701 lane merges; the pin below is the extractor's output on
   // the merged bridge/sessions.js (rebase onto main @ 88bff8582).
-  sessions: 'a75050c236a16c3100b76e3e51b3444be4c0a0704c2c9d620a3eb686119f004f',
+  // Recomputed for the round-24 fix wave: the materialization legs read the
+  // CURRENT get_mode_defaults from the backend at create time (round-24
+  // review L07-F2, stale-copy guard, fail-soft to the cached copy) — one new
+  // invoke entry in the sessions lane's call set; the abort-leg outcome
+  // notices (round-24 M2) reuse the existing set_plan_mode_next /
+  // exit_plan_to_yolo / set_session_mode commands, no other surface change.
+  sessions: '9963384442fa858e598f8e38249dc28740a9b00df4d4c59de433ad1fdfbf626d',
   // Recomputed for the dead-code cleanup: the dead saveSettingsAndRestart
   // wrapper (save_settings_and_restart invoke) was removed — no production
   // caller; the plain saveSettings + restart_app path stays the update route.
@@ -454,7 +460,12 @@ const expectedProtocolHashes = {
   // key registry cleared at the terminal bump), and the web-local per-sid
   // table sweep on applyDeletedSession — string/closure edits only, the
   // invoke/listen call surface is unchanged (no new command or event).
-  webWireSurface: '1ae3c087b480d2a590c62809f1969408188ff8abffbe78c8e0a1db1f2db9cc1d',};
+  // Recomputed for the round-24 fix wave: the four recursive top-up drain
+  // containment sites (round-24 review M1), the truthful abort-leg outcome
+  // notices (M2), the fresh get_mode_defaults read (L07-F2), and the
+  // corrected stale comments — the extracted invoke/listen call set gains the new get_mode_defaults invoke only
+  // get_mode_defaults invoke; whole-file hash, no new event surface.
+  webWireSurface: '59e817790a15d854eb8a045ea9474ec27c7746afd376d2b05c54eb6031aec4c5',};
 
 for (const [domain, files] of Object.entries(protocolSources)) {
   const signatures = files.flatMap(file => {

@@ -555,6 +555,22 @@ async function createNewSession() { return pinvouSharedtauriSessions().createNew
           workspaceRoots: payloadRoots,
           projectId: payloadProjectId,
         });
+        // Round-24 review L07-F2: the in-memory defaults copy refreshes only
+        // at startup and has no backend change broadcast — materializing an
+        // unbound session with the stale copy could overwrite a second
+        // client's newer default with this client's stale one (widened from
+        // Plan-only to the widest mode by tri-mode). Read the CURRENT
+        // defaults from the backend for both materialization legs; on
+        // failure fall back to the cached copy (fail-soft).
+        let materializeDefaults = state.modeDefaults;
+        try {
+          const fresh = await invoke("get_mode_defaults");
+          // ModeDefaultsView shape guard ({work, code}): a null/wrong-shaped
+          // response (old backend, stubbed invoke) keeps the cached copy.
+          if (fresh && typeof fresh === "object" && ("work" in fresh || "code" in fresh)) {
+            materializeDefaults = fresh;
+          }
+        } catch { /* keep the cached copy */ }
         // create_session 等待期间用户可能已发送/清空输入，必须读取最新值，
         // 不能把 await 前的已发送文本带入新 session。
         const composerDraft = state.composerDraft || "";
@@ -579,7 +595,7 @@ async function createNewSession() { return pinvouSharedtauriSessions().createNew
           state.pendingDraftMode = null;
           const abortLaneDefault = boundWorkspace
             ? null
-            : (state.modeDefaults && state.modeDefaults[state.modeLane === "code" ? "code" : "work"]);
+            : (materializeDefaults && materializeDefaults[state.modeLane === "code" ? "code" : "work"]);
           const abortMode = boundWorkspace
             ? (["plan", "yolo", "auto"].includes(abortStagedMode) ? abortStagedMode : null)
             : (["plan", "yolo", "auto"].includes(abortLaneDefault) ? abortLaneDefault : null);
@@ -734,8 +750,8 @@ async function createNewSession() { return pinvouSharedtauriSessions().createNew
         // per-session record (the global default is unaffected). Before the
         // tri-mode reconciliation only "plan" was applied here, silently
         // dropping an explicit yolo/auto work default.
-        const laneDefault = state.modeDefaults
-          && state.modeDefaults[state.modeLane === "code" ? "code" : "work"];
+        const laneDefault = materializeDefaults
+          && materializeDefaults[state.modeLane === "code" ? "code" : "work"];
         // Use the meta.id captured at materialization, not activeSessionId: the user
         // may have switched away during the awaits above, and a mode command against the current active session would target the wrong object.
         if (["plan", "yolo", "auto"].includes(laneDefault)) {

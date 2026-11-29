@@ -242,9 +242,15 @@ test('web 排队受理 FIFO：受理在途窗口的新输入必须入队，不�
   // D is queued behind B and no new query starts.
   const sendD = rt.flat.sendMessage('D');
   await tick(); await tick();
+  // Round-24 review R-3 deflake: the 50ms race bound was the suite's only
+  // flake candidate (a loaded CI runner can legitimately take longer than
+  // 50ms to settle D's enqueue microtasks, failing a correct
+  // implementation). The bound only guards against a REGRESSION hang (D
+  // stuck on a second posture query), so 2s keeps the hang-detection
+  // semantics with 40x scheduling headroom.
   const dLanded = await Promise.race([
     sendD.then(() => true, () => false),
-    new Promise(resolve => { setTimeout(() => resolve(false), 50); }),
+    new Promise(resolve => { setTimeout(() => resolve(false), 2000); }),
   ]);
   assert.equal(dLanded, true, 'D 必须走入队路径即时落定，而非挂在新姿态查询上');
   assert.equal(gateCalls, 2, '受理在途时新输入不得起第二条姿态查询');
