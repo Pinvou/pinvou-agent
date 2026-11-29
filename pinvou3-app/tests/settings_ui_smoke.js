@@ -854,9 +854,31 @@ assert.equal(
 // or a raw-form booking never matches its own canonical record.
 assert.match(
   fs.readFileSync(path.join(__dirname, '..', 'src', 'features', 'settings', 'endpoint-model-picker-logic.js'), 'utf8'),
-  /if \(text\.toLowerCase\(\)\.endsWith\('\/chat\/completions'\)\) \{\s*text = text\.slice\(0, -'\/chat\/completions'\.length\);\s*\}[\s\S]{0,900}const minimaxLegacyOrigin = 'https:\/\/api\.minimax\.chat';[\s\S]{0,700}return text\.toLowerCase\(\);/,
-  'normalizeBaseUrlKey must fold both Rust persistence rewrites: the /chat/completions suffix (strip_chat_completions_suffix) and the MiniMax legacy origin swap (migrated_minimax_base_url — api.minimax.chat to api.minimaxi.com, exact origin or legacy prefix plus a slash) — a raw/legacy-form URL and its canonical listed record must share one dedup key',
+  /if \(text\.toLowerCase\(\)\.endsWith\('\/chat\/completions'\)\) \{\s*text = text\.slice\(0, -'\/chat\/completions'\.length\);\s*\}/,
+  'normalizeBaseUrlKey must fold the /chat/completions suffix like the Rust persistence arm (strip_chat_completions_suffix)',
 );
+// The minimax-origin swap and the slash fold that follows the suffix strip
+// (a repeated separator exposes one — review P2) are asserted as ordered
+// standalone shapes instead of one source-distance window: comment growth
+// between the blocks must not reject a behaviorally correct helper.
+assert.match(
+  fs.readFileSync(path.join(__dirname, '..', 'src', 'features', 'settings', 'endpoint-model-picker-logic.js'), 'utf8'),
+  /const minimaxLegacyOrigin = 'https:\/\/api\.minimax\.chat';[\s\S]{0,700}return text\.toLowerCase\(\);/,
+  'normalizeBaseUrlKey must fold the MiniMax legacy origin swap (migrated_minimax_base_url — api.minimax.chat to api.minimaxi.com, exact origin or legacy prefix plus a slash)',
+);
+// The exposed-slash strip (review P2) must sit AFTER the suffix arm and
+// BEFORE the return: positioned by index, immune to comment size.
+{
+  const pickerSource = fs.readFileSync(path.join(__dirname, '..', 'src', 'features', 'settings', 'endpoint-model-picker-logic.js'), 'utf8');
+  const suffixArm = pickerSource.indexOf("if (text.toLowerCase().endsWith('/chat/completions')) {");
+  const reStrip = pickerSource.indexOf('while (text.endsWith', suffixArm);
+  const minimax = pickerSource.indexOf("const minimaxLegacyOrigin = 'https://api.minimax.chat';");
+  const ret = pickerSource.indexOf('return text.toLowerCase();');
+  assert.ok(
+    suffixArm >= 0 && reStrip > suffixArm && minimax > reStrip && ret > minimax,
+    'normalizeBaseUrlKey must keep the order suffix fold → exposed-slash strip → minimax swap → lowercase (the repeated-separator slash folds before the canonical key — review P2)',
+  );
+}
 assert.match(
   settingsViewSource,
   /for \(const key of inFlightModelCreates\.committed\) batchSavedKeys\.add\(key\);\s*for \(const key of pendingSavedKeys\) batchSavedKeys\.add\(key\);/,
