@@ -711,8 +711,20 @@ impl SessionStore {
 
     pub fn load_multi_agent_flags(&self) {
         let file = crate::platform::paths::sessions_root().join("_multi_agent.json");
-        let Ok(content) = std::fs::read_to_string(&file) else {
-            return;
+        let content = match std::fs::read_to_string(&file) {
+            Ok(c) => c,
+            // Absent file = no recorded flags: the normal quiet path.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            // Silent skips are undebuggable (round-24 review L06-F3): an
+            // unreadable existing sidecar must say so. Fail direction is
+            // unchanged (flags stay empty; multi-agent stays off).
+            Err(e) => {
+                eprintln!(
+                    "[sessions] load_multi_agent_flags read failed ({}): {e}",
+                    file.display()
+                );
+                return;
+            }
         };
         let ids: Vec<String> = match serde_json::from_str(&content) {
             Ok(ids) => ids,
@@ -1372,7 +1384,17 @@ impl SessionStore {
         match std::fs::read_to_string(&file) {
             // Absent file = no explicit Auto overrides recorded: the normal
             // quiet path, not a fault.
-            Err(_) => Default::default(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Default::default(),
+            // Unreadable existing companion: fail conservative (empty map,
+            // every recorded Auto degrades to Plan) but LOUD
+            // (round-24 review L06-F3).
+            Err(e) => {
+                eprintln!(
+                    "[sessions] read _session_auto_modes.json failed (Auto overrides degrade to Plan) ({}): {e}",
+                    file.display()
+                );
+                Default::default()
+            }
             Ok(content) => match serde_json::from_str(&content) {
                 Ok(parsed) => parsed,
                 // Corrupt companion: fail conservative (empty map, every
@@ -1455,7 +1477,18 @@ impl SessionStore {
         };
         let content = match std::fs::read_to_string(&source) {
             Ok(c) => c,
-            Err(_) => return,
+            // The exists() gate above passed, so this is an unreadable
+            // existing map, not an absent one. Silent skips are
+            // undebuggable (round-24 review L06-F3); fail direction is
+            // unchanged and disclosed (empty map → sessions resolve their
+            // mode via the default/last_mode path, see safety-modes §9).
+            Err(e) => {
+                eprintln!(
+                    "[sessions] load_session_mode_states read failed ({}): {e}",
+                    source.display()
+                );
+                return;
+            }
         };
         let mut modes: std::collections::HashMap<String, SerializableMode> =
             match serde_json::from_str(&content) {

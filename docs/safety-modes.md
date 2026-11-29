@@ -473,11 +473,28 @@ narrowing:` / `Authority transition:`）如实上报——它们既不触发 `(h
 - **`ask_on_guardrail_default` 无产品 UI**（round-16 评审补登记）：全局
   「守卫命中时询问」默认只能经 settings.json 手改或 IPC 设置（getter/setter
   命令与播种/镜像机制完整并有钉）；前端没有任何入口读写该偏好。
-- **多智能体引导期的默认解析先于 code 判定注册**：`_multi_agent.json` 的引导
-  装载在 store 构造期用 `resolved_default_mode` 铸条目，而 code-session
-  predicate 在 Tauri setup 后段才注册——从未切换过 mode 的多智能体 code 会话
-  重启后可能显示 Auto（而非 Plan）。条目一旦物化不再随偏好/predicate 重播种，
-  用户显式切换一次即矫正；修复需要引导顺序或解析迟绑定，属后续项。
+- **aux 会话的 ask 开关自父会话播种（round-24 L16-2 补登记）**：aux 无自有
+  模式控制，其「守卫命中时询问」开关在创建与复用两入口按父会话**当期有效武装
+  状态**播种（`seed_aux_ask_from_parent`），而非 §3.1 的全局
+  `ask_on_guardrail_default`；侧车覆盖只作用于尚无 mode 条目的会话。
+- **共享模式表读失败按空表处理（方向不变，round-24 L06-F3 补登记）**：
+  `load_session_mode_states` 对已存在但不可读的表文件按空表继续（现大声记
+  日志；五个引导装载臂的静默跳过已全部补齐日志）。空表意味着显式选择缺席——
+  各会话经伴随旗/`last_mode`/默认解析，持久化为 Plan 的会话可能回读为 Yolo
+  的 `last_mode`。常规损坏由写路径隔离，此窗仅覆盖「文件存在但不可读」。
+- **规则匹配器成本（上游边界，round-24 L09 量化）**：deny 规则匹配为逐规则
+  线性扫描（底座 `codewhale-execpolicy` 的 `check()` 每次调用重新解析前缀并
+  逐条比对）——Full 档实测 `exec_shell` 单调用 32ms（简单）/145ms（链式）；
+  Floor 4.5/19ms（三态 Floor 相对 Full 约 7× 收益）。成本随敏感拼写线性
+  增长；修复属底座边界（上游先行），本 PR 不引入回归。
+- **多智能体引导期的默认解析曾先于 code 判定注册（已闭合，round-24 勘误）**：
+  `_multi_agent.json` 的引导装载曾在 store 构造期用 `resolved_default_mode`
+  铸条目，而 code-session predicate 在 Tauri setup 后段才注册——从未切换过
+  mode 的多智能体 code 会话重启后可能显示 Auto（而非 Plan）。该缺口已由
+  `implicit_startup_default` 闭合（`reconcile_code_default_modes`：
+  store.rs/mode_state.rs，predicate 注册时统一重解析引导期条目，行为钉见
+  features/sessions/tests.rs）——本台账早期版本的「永不重播种/属后续项」
+  表述描述的是修复前状态，特此更正。
 - **辅助会话的父历史抓取曾因 Plan 钉不可用（消费端分类缺口，已随底座
   消耗闭合）**：aux 的 `mcp_session-reader_read_session`（scoped 父历史
   读取）曾被消费引擎的 MCP 适配器归类为非只读（child 的
@@ -486,8 +503,10 @@ narrowing:` / `Authority transition:`）如实上报——它们既不触发 `(h
   拉空。分类在消费端；host 规则集是 deny-only、开不出 allow 豁免，钉
   本身不可移（web 拒 Auto、Yolo-on-web 更差），持久修复只能落在 child
   侧：fork 的第一方只读 session-reader 读面已进入 child 的 read-helper
-  白名单（CodeWhale PR #157，squash `687358f7e`，随 `pinvou3-clean`
-  消耗），钉死的 Plan 姿态恢复放行 scoped 读；精确名匹配下其余 MCP
+  白名单（消费分类统一：CodeWhale `cc2adf8ef`，随 gitlink `44142616a`
+  交付；早期文本归因于 PR #157/`687358f7e`——那次消耗只扩了静态
+  白名单面、未达消费准备路径，归因有误已更正，见 §8 登记行），
+  钉死的 Plan 姿态恢复放行 scoped 读；精确名匹配下其余 MCP
   工具分类不变，通用门禁未放宽（store 侧 `pin_aux_mode_from_parent`
   源注同步改述）。
 - **Yolo Floor 的质量边界（「分族按语义」主张的三处已知偏差，方向均保守）**：

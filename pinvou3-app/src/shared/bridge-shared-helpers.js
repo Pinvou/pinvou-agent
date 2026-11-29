@@ -31,6 +31,15 @@
   // settle/failure functions close over this state.
   const modeSyncUnresolvedSids = new Set();
   const modeSyncAttempt = new Map();
+  // Round-24 review L05-4a: attempt ids are a process-global monotonic
+  // sequence, never a per-sid counter. A deleted session's fence maps are
+  // swept (purgeModeSyncStateForSession), so a per-sid counter restarts at 1
+  // for a recreated same-id session (archive import preserves ids) — an old
+  // instance's in-flight completion carrying the same small attempt id would
+  // then be accepted by the recreated fence (`> attempt` accepts equal). A
+  // global sequence makes every attempt id unique, so cross-epoch completions
+  // are always strictly stale; all `>` comparisons keep their meaning.
+  let modeSyncAttemptSeq = 0;
   const modeSyncSettled = new Map();
   const modeSyncUnresolvedArmedBy = new Map();
 
@@ -4395,7 +4404,7 @@
   // script load (the state itself lives at the top of this script; the
   // begin/settle/failure functions below close over it).
   function beginModeSwitchAttempt(sid) {
-    const next = (modeSyncAttempt.get(sid) || 0) + 1;
+    const next = ++modeSyncAttemptSeq;
     modeSyncAttempt.set(sid, next);
     return next;
   }

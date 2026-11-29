@@ -1782,6 +1782,26 @@ mod tests {
                 true,
                 Deny(SessionDenied),
             ),
+            // Plan × session-denied (round-22 open request, added round-24 R-1):
+            // the denial cache has top priority even over the Plan defensive
+            // arm — a cached denial stays cached in Plan, and conversely a Plan
+            // session's denial is remembered for the later return to Auto/Yolo.
+            (
+                SerializableMode::Plan,
+                true,
+                false,
+                true,
+                true,
+                Deny(SessionDenied),
+            ),
+            (
+                SerializableMode::Plan,
+                false,
+                true,
+                false,
+                true,
+                Deny(SessionDenied),
+            ),
             // Grant + non-force: silent approval (see the Plan exceptions in the next two rows).
             (
                 SerializableMode::Auto,
