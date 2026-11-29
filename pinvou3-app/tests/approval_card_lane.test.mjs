@@ -1044,8 +1044,8 @@ try {
   // （await 期间 chat:done 先到 → catch 恢复让位 resolved）。宿主 P2：
   // 同一恢复还必须让位已落地的 unknown 处置（卡已是 unknown 态时不得
   // 翻回 active，见 unknown 守卫的独立钉）。
-  assert.match(interaction, /card\.submitting = false;[\s\S]{0,1600}?if \(!card\.resolved\) \{[\s\S]{0,300}?card\.cardState = previous\.cardState;/,
-    'decide 失败恢复让位终态（不复活已取消卡）');
+  assert.match(interaction, /card\.submitting = false;[\s\S]{0,1600}?if \(card\.resolved\) \{[\s\S]{0,700}?card\.cardState = previous\.cardState;/,
+    'decide 失败恢复让位终态（不复活已取消卡；恢复臂现为 else 分支——lint 波翻转 no-negated-condition，行为不变）');
 
   // round-2 M1：聊天车道草稿态芯片切换必须落到 setDraftMode（绝不静默吞没），
   // 且草稿 Yolo 过同一一次性确认门（codex 车道 needsYoloConfirmation 对草稿
@@ -1140,8 +1140,8 @@ try {
       '原生车道收敛分支必须认 unknown 决策值');
     // decideApproval 失败恢复必须让位已落地的 unknown 处置（事件先落时
     // 不得把卡翻回 active）。
-    assert.match(interaction, /if \(card\.cardState === "unknown"\) return;[\s\S]{0,300}?card\.cardState = previous\.cardState;/,
-      '失败恢复必须让位已落地的 unknown 处置（事件先落时不翻回 active）');
+    assert.match(interaction, /if \(card\.cardState === "unknown"\) return;[\s\S]{0,700}?card\.cardState = previous\.cardState;/,
+      '失败恢复必须让位已落地的 unknown 处置（事件先落时不翻回 active；恢复臂现为 else 分支——lint 波翻转条件，行为不变）');
   }
 
   // composer chip：三档选项（Yolo→Auto→Plan，从最宽松到最严格）+ 仅非 Plan 档显示守卫开关。
@@ -1392,10 +1392,10 @@ try {
     // （重发回合会按引擎从未确认的 live posture 执行）。
     const sharedBase = read('src', 'shared', 'bridge-shared-helpers.js');
     const tauriInteraction = read('src', 'platform', 'tauri', 'bridge', 'interaction.js');
-    assert.match(sharedBase, /const modeSyncAttempt = new Map\(\);\s*\n\s*\/\/ Round-24 review L05-4a: attempt ids are a process-global monotonic[\s\S]{0,600}?let modeSyncAttemptSeq = 0;/,
-      'attempt 序列必须是进程级全局单调（per-sid 计数器在 recreate-same-id 后重置,旧纪元完成可穿越栅栏,round-24 L05-4a）');
-    assert.match(sharedBase, /function beginModeSwitchAttempt\(sid\) \{\s*\n\s*const next = \+\+modeSyncAttemptSeq;\s*\n\s*modeSyncAttempt\.set\(sid, next\);\s*\n\s*return next;/,
-      'attempt 身份必须在命令派发前分配且取自全局序列（dispatch 序严格递增,晚到响应才有栅栏可比）');
+    assert.match(sharedBase, /const modeSyncUnresolvedSids = new Set\(\);\s*\n\s*\/\/ Round-24 review L05-4a: attempt ids are a process-global monotonic[\s\S]{0,600}?let modeSyncAttemptSeq = 0;/,
+      'attempt 序列必须是进程级全局单调（per-sid 计数器在 recreate-same-id 后重置,旧纪元完成可穿越栅栏,round-24 L05-4a；曾有的 per-sid attempt Map 只写不读=死状态,lint 波移除）');
+    assert.match(sharedBase, /function beginModeSwitchAttempt\(\) \{\s*\n\s*\/\/ The returned seq id IS the attempt identity \(L05-4a\): the fence\s*\n\s*\/\/ comparisons run against modeSyncSettled, and the per-sid attempt map\s*\n\s*\/\/ this write used to feed was never read anywhere — removed \(sonarjs\s*\n\s*\/\/ no-unused-collection\), not disabled\.\s*\n\s*const next = \+\+modeSyncAttemptSeq;\s*\n\s*return next;/,
+      'attempt 身份必须在命令派发前分配且取自全局序列（dispatch 序严格递增,晚到响应才有栅栏可比；死 Map 移除后 sid 参数一并去除）');
     assert.match(sharedBase, /async function handleModeSwitchFailure\(sid, error, failCopy, attempt, preMode, requestedMode\) \{[\s\S]{0,300}?if \(\(modeSyncSettled\.get\(sid\) \|\| 0\) > attempt\) return;\s*\n\s*modeSyncSettled\.set\(sid, attempt\);[\s\S]{0,800}?modeSyncUnresolvedSids\.add\(sid\);[\s\S]{0,300}?if \(!modeSyncUnresolvedArmedBy\.has\(sid\)\) modeSyncUnresolvedArmedBy\.set\(sid, attempt\);/,
       '失败恢复必须先按派发序栅栏挡陈旧拒绝，再在回读 await 前武装标记；武装者记录 first-writer-wins（第二次失败不得重盖 older 的武装者,否则拒绝臂会误释放 older 守卫）');
     assert.match(sharedBase, /function settleModeSwitchSuccess\(sid, attempt\) \{\s*\n\s*if \(\(modeSyncSettled\.get\(sid\) \|\| 0\) > attempt\) return false;\s*\n\s*modeSyncSettled\.set\(sid, attempt\);\s*\n\s*modeSyncUnresolvedSids\.delete\(sid\);\s*\n\s*modeSyncUnresolvedArmedBy\.delete\(sid\);\s*\n\s*return true;/,
@@ -1431,8 +1431,8 @@ try {
     }
     assert.match(web, /\} catch \(laneModeError\) \{[\s\S]{0,400}?await pinvouSharedweb\(\)\.handleModeSwitchFailure\(meta\.id, laneModeError, bt\("switchModeFailed"\), laneAttempt, lanePreMode, laneDefault\);/,
       'web lane-default 物化的切换失败臂同样必须收敛并携带派发前模式与请求目标');
-    assert.match(sharedBase, /async function exitPlanToYolo\(targetSessionId\) \{[\s\S]{0,900}?const switchAttempt = beginModeSwitchAttempt\(sid\);[\s\S]{0,700}?if \(!settleModeSwitchSuccess\(sid, switchAttempt\)\) \{ notify\(\); return; \}[\s\S]{0,400}?await handleModeSwitchFailure\(sid, e, bt\("exitPlanFailed"\), switchAttempt, preSwitchMode, "yolo"\); \}/,
-      '共享 exitPlanToYolo（main 收编位置）必须携带完整派发序栅栏+结算受理门+pre-write 拒绝判别机器');
+    assert.match(sharedBase, /async function exitPlanToYolo\(targetSessionId\) \{[\s\S]{0,900}?const switchAttempt = beginModeSwitchAttempt\(\);[\s\S]{0,700}?if \(!settleModeSwitchSuccess\(sid, switchAttempt\)\) \{ notify\(\); return; \}[\s\S]{0,400}?await handleModeSwitchFailure\(sid, e, bt\("exitPlanFailed"\), switchAttempt, preSwitchMode, "yolo"\); \}/,
+      '共享 exitPlanToYolo（main 收编位置）必须携带完整派发序栅栏+结算受理门+pre-write 拒绝判别机器（attempt 分配不再收 sid——死 Map 移除）');
     assert.match(web, /lane 只保留转发壳[\s\S]{0,200}?async function discardPlan\(itemId, planId\) \{ return pinvouSharedweb\(\)\.discardPlan/,
       'web lane 对 discardPlan/exitPlanToYolo 只保留转发壳（实现统一在共享基座）');
     assert.match(tauriInteraction, /lane 只保留转发壳[\s\S]{0,200}?async function discardPlan\(itemId, planId\) \{ return pinvouSharedtauriInteraction\(\)\.discardPlan/,

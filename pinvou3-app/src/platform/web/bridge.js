@@ -1928,6 +1928,58 @@ async function createNewSession() { return pinvouSharedweb().createNewSession();
     const navToken = sessionSwitchRequestToken;
     const draftOutcome = { epoch: Number(state.draftEpoch || 0), createdSessionId: null };
     ensureSessionDraftOutcome = draftOutcome;
+    // Materialization-abort leg (navigation during the create_session await):
+    // extracted from the materialization body (sonarjs cognitive-complexity).
+    // Behavior identical: register the created session as a background buffer,
+    // apply the lane default server-side fire-and-forget, always return null
+    // (the caller must not send the pending message into the created session).
+    function registerAbortedMaterialization(meta, materializeDefaults, outcome) {
+      const bg = freshBuffer();
+      sessionStates[meta.id] = bg;
+      bg.loadedFromDisk = true;
+      bg.sessionRevision = String(meta.transcript_revision || meta.transcriptRevision || "");
+      outcome.createdSessionId = meta.id;
+      // Materialization-abort parity (review P2, background-default):
+      // the abort leg used to return BEFORE the lane-default block, so a
+      // background-registered session kept the backend Auto resolution
+      // even under an explicit work default — the same symptom as the
+      // tool-creation mirror. Apply the default to meta.id server-side
+      // (the per-session record); the background buffer's display state
+      // converges on the next switch (get_mode_state). Fire-and-forget:
+      // the abort leg must not hold the caller's send on a mode round
+      // trip, and a failed application degrades to the Auto fallback.
+      const abortLaneDefault = materializeDefaults
+        && materializeDefaults[state.modeLane === "code" ? "code" : "work"];
+      if (["plan", "yolo", "auto"].includes(abortLaneDefault)) {
+        // Still fire-and-forget (the abort leg must not hold the
+        // caller's send on a mode round trip), but the outcome is no
+        // longer dropped (round-24 review M2): persist_error means the
+        // mode IS effective engine-side while the durable record can
+        // reopen as the old value — surface the same truthful notice
+        // as the committed lane arm below, scoped to the created
+        // session; a rejected command surfaces the switch-failure
+        // notice (a failed application degrades to the Auto fallback).
+        const abortAttempt = (abortLaneDefault === "plan"
+          ? invoke("set_plan_mode_next", { sessionId: meta.id })
+          : invoke("set_session_mode", { sessionId: meta.id, mode: abortLaneDefault }));
+        abortAttempt
+          .then(function (abortOutcome) {
+            if (abortOutcome && abortOutcome.persist_error) {
+              runSyncOnSession(meta.id, function () {
+                addSystemItem(bt("modePersistFailed") + abortOutcome.persist_error);
+              });
+              notify();
+            }
+          })
+          .catch(function (abortError) {
+            runSyncOnSession(meta.id, function () {
+              addSystemItem(bt("switchModeFailed") + abortError);
+            });
+            notify();
+          });
+      }
+      return null;
+    }
     const p = (async function () {
       // 多 session 并发:不预热 engine。新建空 session 的 buffer 由 switchActiveTo({fresh}) 起。
       try {
@@ -1954,51 +2006,7 @@ async function createNewSession() { return pinvouSharedweb().createNewSession();
         // 非空；「再进草稿」→ activeSessionId 仍为 null 但导航 token 已前移——
         // 两种导航都中止物化（三审 P1）。
         if (state.activeSessionId || navToken !== sessionSwitchRequestToken) {
-          const bg = freshBuffer();
-          sessionStates[meta.id] = bg;
-          bg.loadedFromDisk = true;
-          bg.sessionRevision = String(meta.transcript_revision || meta.transcriptRevision || "");
-          draftOutcome.createdSessionId = meta.id;
-          // Materialization-abort parity (review P2, background-default):
-          // the abort leg used to return BEFORE the lane-default block, so a
-          // background-registered session kept the backend Auto resolution
-          // even under an explicit work default — the same symptom as the
-          // tool-creation mirror. Apply the default to meta.id server-side
-          // (the per-session record); the background buffer's display state
-          // converges on the next switch (get_mode_state). Fire-and-forget:
-          // the abort leg must not hold the caller's send on a mode round
-          // trip, and a failed application degrades to the Auto fallback.
-          const abortLaneDefault = materializeDefaults
-            && materializeDefaults[state.modeLane === "code" ? "code" : "work"];
-          if (["plan", "yolo", "auto"].includes(abortLaneDefault)) {
-            // Still fire-and-forget (the abort leg must not hold the
-            // caller's send on a mode round trip), but the outcome is no
-            // longer dropped (round-24 review M2): persist_error means the
-            // mode IS effective engine-side while the durable record can
-            // reopen as the old value — surface the same truthful notice
-            // as the committed lane arm below, scoped to the created
-            // session; a rejected command surfaces the switch-failure
-            // notice (a failed application degrades to the Auto fallback).
-            const abortAttempt = (abortLaneDefault === "plan"
-              ? invoke("set_plan_mode_next", { sessionId: meta.id })
-              : invoke("set_session_mode", { sessionId: meta.id, mode: abortLaneDefault }));
-            abortAttempt
-              .then(function (abortOutcome) {
-                if (abortOutcome && abortOutcome.persist_error) {
-                  runSyncOnSession(meta.id, function () {
-                    addSystemItem(bt("modePersistFailed") + abortOutcome.persist_error);
-                  });
-                  notify();
-                }
-              })
-              .catch(function (abortError) {
-                runSyncOnSession(meta.id, function () {
-                  addSystemItem(bt("switchModeFailed") + abortError);
-                });
-                notify();
-              });
-          }
-          return null;
+          return registerAbortedMaterialization(meta, materializeDefaults, draftOutcome);
         }
         switchActiveTo(meta.id, { fresh: true });
         draftOutcome.createdSessionId = meta.id;
@@ -2019,7 +2027,7 @@ async function createNewSession() { return pinvouSharedweb().createNewSession();
         // Use the meta.id captured at materialization, not activeSessionId: the user may have
         // switched away during the awaits above, and a mode command against the current active session would target the wrong object.
         if (["plan", "yolo", "auto"].includes(laneDefault)) {
-          const laneAttempt = pinvouSharedweb().beginModeSwitchAttempt(meta.id);
+          const laneAttempt = pinvouSharedweb().beginModeSwitchAttempt();
           let lanePreMode = null;
           runSyncOnSession(meta.id, function () { lanePreMode = state.modeState && state.modeState.mode; });
           try {
@@ -3059,7 +3067,7 @@ function rebuiltQueuedMetaPayload(item, userText) { return pinvouSharedweb().reb
         if (directAccepted && !isBusyFor(sid)) {
           try {
             flushQueued(sid);
-          } catch (error) {
+          } catch {
             /* head parked by the entry arm; next trigger re-drives */
           }
         }
@@ -3267,7 +3275,7 @@ function rebuiltQueuedMetaPayload(item, userText) { return pinvouSharedweb().reb
           // the next flush trigger, so the rethrow is contained here.
           try {
             flushQueued(sid);
-          } catch (error) {
+          } catch {
             /* head parked by the entry arm; next trigger re-drives */
           }
         }
@@ -5671,7 +5679,7 @@ function isActionablePlanCard(sid, itemId, planId) { return pinvouSharedweb().is
       // head stays parked for the next flush trigger.
       try {
         flushQueued(sid);
-      } catch (error) {
+      } catch {
         /* head parked by the entry arm; next trigger re-drives */
       }
     }
@@ -5804,7 +5812,7 @@ function isActionablePlanCard(sid, itemId, planId) { return pinvouSharedweb().is
       ? targetSessionId
       : state.activeSessionId;
     if (!sid) return;
-    const switchAttempt = pinvouSharedweb().beginModeSwitchAttempt(sid);
+    const switchAttempt = pinvouSharedweb().beginModeSwitchAttempt();
     let preSwitchMode = null;
     runSyncOnSession(sid, function () { preSwitchMode = state.modeState && state.modeState.mode; });
     try {
@@ -5862,7 +5870,7 @@ async function planStuckReplan(itemId) { return pinvouSharedweb().planStuckRepla
     });
     if (stuck && stuck.submitting) return;
     patchItemByIdFor(sid, itemId, { submitting: true }); notify();
-    const switchAttempt = pinvouSharedweb().beginModeSwitchAttempt(sid);
+    const switchAttempt = pinvouSharedweb().beginModeSwitchAttempt();
     let preSwitchMode = null;
     runSyncOnSession(sid, function () { preSwitchMode = state.modeState && state.modeState.mode; });
     try {
@@ -5951,7 +5959,7 @@ async function submitUserInput(itemId, toolCallId, answers, questions) { return 
       // action's own settle.
       try {
         flushQueued(sid);
-      } catch (error) {
+      } catch {
         /* head parked by the entry arm; next trigger re-drives */
       }
     }

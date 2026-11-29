@@ -465,7 +465,11 @@ const expectedProtocolHashes = {
   // notices (M2), the fresh get_mode_defaults read (L07-F2), and the
   // corrected stale comments — the extracted invoke/listen call set gains the new get_mode_defaults invoke only
   // get_mode_defaults invoke; whole-file hash, no new event surface.
-  webWireSurface: '59e817790a15d854eb8a045ea9474ec27c7746afd376d2b05c54eb6031aec4c5',};
+  // Recomputed for the CI lint wave: the materialization-abort leg moved
+  // into the registerAbortedMaterialization helper (sonarjs
+  // cognitive-complexity) — the SAME invoke set, reordered (the helper
+  // declares before the IIFE); no command or event added or removed.
+  webWireSurface: 'b4051e386402c104070853aad4c73d7e08e559d4e23baa055875049d9afbed39',};
 
 for (const [domain, files] of Object.entries(protocolSources)) {
   const signatures = files.flatMap(file => {
