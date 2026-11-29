@@ -80,6 +80,16 @@ const normalizeBaseUrlKey = baseUrl => {
   if (text.toLowerCase().endsWith('/chat/completions')) {
     text = text.slice(0, -'/chat/completions'.length);
   }
+  // The native store keeps normalizing across passes: a repeated separator
+  // immediately before the completion path ("/v1//chat/completions")
+  // exposes a fresh trailing slash after the suffix strip, and the save
+  // pass re-normalizes the whole list (normalize_saved_model_metadata →
+  // strip_chat_completions_suffix's trim-tail) so the listed key is "/v1"
+  // while an unstripped form key would stay "/v1/" — the successful refresh
+  // then appears to omit the submitted key and a later save can book a
+  // second record for the same endpoint. Strip again after the suffix fold
+  // so the booking key matches the canonical listed identity (review P2).
+  while (text.endsWith('/')) text = text.slice(0, -1);
   // Mirror the Rust persistence migration (migrated_minimax_base_url,
   // src-tauri/src/platform/prefs/model.rs): the deprecated api.minimax.chat
   // origin is rewritten to api.minimaxi.com at save AND load, so a

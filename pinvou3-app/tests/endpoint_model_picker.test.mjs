@@ -483,6 +483,30 @@ test('modelDuplicationKey strips the /chat/completions suffix exactly like the R
     'savedModelKeys hashes canonical records into the same key space as raw form input',
   );
 });
+
+test('modelDuplicationKey folds the slash the suffix strip exposes (repeated separator, review P2)', () => {
+  // "/v1//chat/completions": the first trailing-strip runs before the suffix
+  // fold, so the strip exposes a fresh trailing slash; the native save pass
+  // re-normalizes the whole list (trim-tail) and lists the key as "/v1" —
+  // the booking key must fold the same way or the successful refresh
+  // appears to omit the submitted key and a later save can book a second
+  // record for the same stored endpoint.
+  assert.equal(
+    modelDuplicationKey('glm-5', 'https://api.example.com/v1//chat/completions'),
+    modelDuplicationKey('glm-5', 'https://api.example.com/v1'),
+    'the exposed trailing slash folds after the suffix strip',
+  );
+  assert.equal(
+    modelDuplicationKey('glm-5', 'https://api.example.com/v1//chat/completions//'),
+    modelDuplicationKey('glm-5', 'https://api.example.com/v1'),
+    'trailing slashes composing with the suffix fold to one canonical key',
+  );
+  assert.notEqual(
+    modelDuplicationKey('glm-5', 'https://api.example.com//v1'),
+    modelDuplicationKey('glm-5', 'https://api.example.com/v1'),
+    'a mid-path double separator is a different endpoint (no fold; native keeps it too)',
+  );
+});
 test('splitBatchAdd treats saved llama3 vs discovery llama3:latest as already saved', () => {
   const baseUrl = 'https://x/v1';
   const saved = savedModelKeys([{ model: 'llama3', base_url: baseUrl }]);
