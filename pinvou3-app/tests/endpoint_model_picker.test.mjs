@@ -97,11 +97,25 @@ test('modelDuplicationKey is id-case-insensitive and trailing-slash-insensitive'
   assert.notEqual(modelDuplicationKey('glm-5', 'https://a.com/v1'), modelDuplicationKey('glm-5', 'https://b.com/v1'));
   assert.notEqual(modelDuplicationKey('glm-5', 'https://a.com/v1'), modelDuplicationKey('glm-6', 'https://a.com/v1'));
 });
-test('modelDuplicationKey folds base URL case too (round-1 review minor)', () => {
+test('modelDuplicationKey folds scheme+authority case, keeps path case (r7 review P2)', () => {
+  // scheme+host 大小写折叠(DNS 不区分大小写);路径段保持原大小写
+  // (RFC 3986 §3.3:路径区分大小写——网关路径段可能是租户/资源 id,
+  // 折叠会把两个不同端点并成一个身份)。
   assert.equal(modelDuplicationKey('glm-5', 'HTTPS://API.Example.COM/v1'), modelDuplicationKey('glm-5', 'https://api.example.com/v1'));
-  assert.equal(modelDuplicationKey('glm-5', 'https://a.com/V1/'), modelDuplicationKey('glm-5', 'https://a.com/v1'));
+  assert.equal(modelDuplicationKey('glm-5', 'https://GW.test/v1/TenantA'), modelDuplicationKey('glm-5', 'https://gw.test/v1/TenantA'));
+  assert.notEqual(modelDuplicationKey('glm-5', 'https://a.com/V1/'), modelDuplicationKey('glm-5', 'https://a.com/v1'));
+  assert.notEqual(modelDuplicationKey('glm-5', 'https://gw.test/v1/TenantA'), modelDuplicationKey('glm-5', 'https://gw.test/v1/tenanta'));
   // 大小写折叠不得吞掉真正不同的端点。
   assert.notEqual(modelDuplicationKey('glm-5', 'https://a.com/v1'), modelDuplicationKey('glm-5', 'https://a.com/v2'));
+});
+test('modelDuplicationKey carries the endpoint route as a third dimension (r7 review P2)', () => {
+  // 同一网关可以在同一 base URL 下同时以两种协议服务同一模型:生效路由
+  // 是持久化身份的一部分(Rust resolve/upsert/destination 的三参身份同线)。
+  assert.notEqual(modelDuplicationKey('glm-5', 'https://a.com/v1', ''), modelDuplicationKey('glm-5', 'https://a.com/v1', 'anthropic'));
+  assert.notEqual(modelDuplicationKey('glm-5', 'https://a.com/v1', 'anthropic'), modelDuplicationKey('glm-5', 'https://a.com/v1', 'full_chat_completions'));
+  // 路由缺省/空串折叠为同一路由;路由大小写归一。
+  assert.equal(modelDuplicationKey('glm-5', 'https://a.com/v1'), modelDuplicationKey('glm-5', 'https://a.com/v1', ''));
+  assert.equal(modelDuplicationKey('glm-5', 'https://a.com/v1', 'Anthropic'), modelDuplicationKey('glm-5', 'https://a.com/v1', 'anthropic'));
 });
 test('modelDuplicationKey folds the MiniMax legacy origin exactly like the Rust migration (r13 review P2)', () => {
   // migrated_minimax_base_url: api.minimax.chat → api.minimaxi.com(精确源,

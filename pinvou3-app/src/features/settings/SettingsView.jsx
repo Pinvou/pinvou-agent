@@ -1827,7 +1827,10 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
       // Not memoized, same as endpointSavedKeys (React Compiler constraint;
       // rebuilding the key set is sub-millisecond).
       const formSavedKeys = savedModelKeys((models || []).filter(saved => saved && saved.id !== initial.id));
-      const formIdentityKey = modelDuplicationKey(model.trim(), baseUrl.trim());
+      // The form's effective route is part of the identity (review P2): a
+      // gateway can serve the same model at the same base URL under both
+      // protocols, so the saved-key set and the form key must carry it.
+      const formIdentityKey = modelDuplicationKey(model.trim(), baseUrl.trim(), endpointMode);
       // Read-failure freeze (review P2): the empty list must not retract
       // confirmed identities — the effect above skips the mirror refresh,
       // and this form-level check folds the frozen mirror in so the same
@@ -1836,7 +1839,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
       // part excludes by id; the frozen mirror only carries keys, so the
       // exclusion uses initial's identity key). Create mode has no
       // initial.id, so nothing is excluded.
-      const editingSavedKey = initial && initial.id ? modelDuplicationKey(initial.model, initial.base_url) : null;
+      const editingSavedKey = initial && initial.id ? modelDuplicationKey(initial.model, initial.base_url, initial.endpoint_mode) : null;
       const frozenListed = inFlightModelCreates.listed;
       // Identity-unchanged edits are exempt from the saved-key arm (review
       // P2: a legacy duplicate pair blocked in-place edits): when the form

@@ -1466,28 +1466,37 @@ fn add<S: CredentialStore>(
         // un-normalized candidate misses an existing record stored under the
         // migrated URL — the GUI path already normalizes before resolving.
         prefs.normalize_model_record(&mut saved);
-        if saved.api_key.trim().is_empty() {
-            if let Some(hit) = prefs.resolve_model_identity(&saved.model, &saved.base_url) {
-                if let Some(existing) = prefs.model_by_id(&hit).cloned() {
-                    let mut merged = saved;
-                    merged.credential_ref = existing.credential_ref.clone();
-                    merged.credential_state = existing.credential_state;
-                    merged.has_secret = existing.has_secret;
-                    merged.api_key = existing.api_key.clone();
-                    credential_written.store(true, std::sync::atomic::Ordering::Release);
-                    let persisted = prefs.upsert_model(merged);
-                    retained_id.borrow_mut().clone_from(&persisted);
-                    if set_active {
-                        prefs.advanced.active_model_id = Some(persisted);
-                    }
-                    return Ok(());
+        // Occupied-identity collision (review P2): an Add to an identity a
+        // user did not select for editing must NOT replace that record.
+        // Resolve BEFORE any credential effect. A keyless add is idempotent:
+        // the retained record already carries its configuration, so report
+        // its id and touch nothing. An add with an explicit key is a
+        // conflict surfaced BEFORE any credential effect — silently
+        // reporting success with the key unused would leave the user
+        // believing they (re)configured a credential that was never stored.
+        if let Some(hit) = prefs.resolve_model_identity(
+            &saved.model,
+            &saved.base_url,
+            saved.endpoint_mode.as_deref(),
+        ) {
+            if saved.api_key.trim().is_empty() {
+                let persisted = hit;
+                retained_id.borrow_mut().clone_from(&persisted);
+                if set_active {
+                    prefs.advanced.active_model_id = Some(persisted);
                 }
+                return Ok(());
             }
+            return Err(format!(
+                "a model with the same name and endpoint already exists (id {hit}); edit that record to replace its credential"
+            ));
         }
         let stored = apply_new_model_credential(store, saved.clone())
             .map_err(|error| format!("credential store unavailable: {error}"))?;
         credential_written.store(true, std::sync::atomic::Ordering::Release);
-        let persisted = prefs.upsert_model(stored);
+        let persisted = prefs
+            .upsert_model(stored)
+            .map_err(|error| format!("{error}"))?;
         retained_id.borrow_mut().clone_from(&persisted);
         if set_active {
             prefs.advanced.active_model_id = Some(persisted);
@@ -1793,7 +1802,10 @@ fn edit<S: CredentialStore>(
             }
             // The plaintext key never reaches settings.json.
             updated.api_key = String::new();
-            prefs.upsert_model(updated);
+            // Conflict propagation (review P2): the id always matches here,
+            // so this only surfaces if the contract above changes — an
+            // occupied-identity conflict must not vanish silently.
+            prefs.upsert_model(updated)?;
             if set_active {
                 prefs.advanced.active_model_id = Some(id.to_owned());
             }
@@ -9748,6 +9760,69 @@ mod tests {
         );
     }
 
+    /// Occupied-identity conflict (r7 review P2): an `add` with an explicit
+    /// key that lands on an identity an existing record already holds is a
+    /// conflict — the stored record the caller did not select must keep its
+    /// name and record count, and the keyring must be untouched (the error
+    /// fires BEFORE any credential effect).
+    #[test]
+    fn keyed_add_to_an_occupied_identity_conflicts_without_side_effects() {
+        let _env_lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _home = TempHome::new("add-occupied-conflict");
+        let _first = TempEnv::set("MODELS_UNIT_TEST_KEY", "sk-original");
+        let store = RecordingStore::new();
+        let id = add_model(
+            &store,
+            "Keep",
+            "M",
+            "https://api.deepseek.com",
+            Some("MODELS_UNIT_TEST_KEY"),
+        );
+
+        let _second = TempEnv::set("MODELS_UNIT_TEST_KEY", "sk-intruder");
+        let outcome = add(
+            &store,
+            AddModel {
+                preset: ModelPreset::Deepseek,
+                name: "Intruder".to_owned(),
+                model: "M".to_owned(),
+                base_url: "https://api.deepseek.com".to_owned(),
+                api_key_env: Some("MODELS_UNIT_TEST_KEY".to_owned()),
+                api_key_stdin: false,
+                context_window: None,
+                max_output: None,
+                reasoning_effort: None,
+                metadata: ModelMetadata::default(),
+                set_active: false,
+            },
+            OutputMode::Human,
+        );
+        let error = outcome.expect_err("a keyed add onto an occupied identity must conflict");
+        assert!(
+            error.message.contains("already exists"),
+            "the error must name the conflict: {}",
+            error.message
+        );
+        let prefs = UserPrefs::load();
+        let kept = prefs.model_by_id(&id).expect("the stored record survives");
+        assert_eq!(kept.name, "Keep", "the stored record must be untouched");
+        assert_eq!(
+            prefs.advanced.saved_models.len(),
+            2,
+            "no second record appended (the suite default deepseek-flash is the other)"
+        );
+        assert!(
+            store
+                .operations()
+                .iter()
+                .filter(|op| op.starts_with("set:"))
+                .count()
+                == 1,
+            "exactly the first add's keyring write may exist: {:?}",
+            store.operations()
+        );
+    }
+
     /// The rollback `add` documents: a save that fails AFTER the secret was
     /// stored must delete the just-stored secret. The in-closure validations
     /// (`require_known_vision_model`, the store write itself) all run BEFORE
@@ -9954,7 +10029,10 @@ mod tests {
         let store = RecordingStore::new();
 
         // Two models: `remove`'s min-1 rule would reject a lone one before
-        // the transaction could ever reach its save.
+        // the transaction could ever reach its save. Distinct wire models
+        // (r7 review P2): a second keyed add onto the FIRST add's identity
+        // is now a conflict — it must not silently overwrite a record the
+        // caller did not select.
         let id = add_model(
             &store,
             "Keep",
@@ -9966,7 +10044,7 @@ mod tests {
         add_model(
             &store,
             "Bye",
-            "M",
+            "M2",
             "https://api.deepseek.com",
             Some("MODELS_UNIT_TEST_KEY"),
         );
