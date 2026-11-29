@@ -621,7 +621,7 @@ pub(super) fn save_model_inner(
             };
             resolved.borrow_mut().clone_from(&target_id);
             let old = prefs.model_by_id(&target_id).cloned();
-            if old.is_some() {
+            if let Some(old_ref) = old.as_ref() {
                 // Identity-CHANGING edit: the final normalized destination
                 // must not collide with ANOTHER record — the form key check
                 // ran against a possibly stale list, and a double trailing
@@ -629,7 +629,6 @@ pub(super) fn save_model_inner(
                 // occupied identity (review P2). Edits that keep the
                 // record's own legacy identity are exempt (the twin-edit
                 // case above).
-                let old_ref = old.as_ref().unwrap();
                 if prefs.destination_conflicts(
                     &target_id,
                     &old_ref.model,
