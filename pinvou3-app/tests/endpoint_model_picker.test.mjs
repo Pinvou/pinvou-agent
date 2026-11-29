@@ -28,6 +28,7 @@ vm.runInContext(
   `this.formatTokensCount = formatTokensCount;\n` +
   `this.factSourceLabelKey = factSourceLabelKey;\n` +
   `this.modelDuplicationKey = modelDuplicationKey;\n` +
+  `this.effectiveRouteKey = effectiveRouteKey;\n` +
   `this.savedModelKeys = savedModelKeys;\n` +
   `this.normalizeDiscoveredRows = normalizeDiscoveredRows;\n` +
   `this.filterModelRows = filterModelRows;\n` +
@@ -41,6 +42,7 @@ const {
   formatTokensCount,
   factSourceLabelKey,
   modelDuplicationKey,
+  effectiveRouteKey,
   savedModelKeys,
   normalizeDiscoveredRows,
   filterModelRows,
@@ -145,6 +147,28 @@ test('modelDuplicationKey folds the MiniMax legacy origin exactly like the Rust 
     modelDuplicationKey('glm-5', 'https://api.example.com/v1'),
     modelDuplicationKey('glm-5', 'https://api.example.com/v1'),
   );
+});
+
+test('effectiveRouteKey derives the wire from the preset at null endpoint_mode (r10 review P2)', () => {
+  // The two custom catalog choices both leave endpoint_mode empty; their
+  // presets select different runtime protocols (openai_responses_wire_model
+  // vs the Chat wire) — the route derives from endpoint_mode else preset.
+  assert.equal(effectiveRouteKey(null, 'openai_responses'), 'openai_responses');
+  assert.equal(effectiveRouteKey(null, 'openai_compatible'), '');
+  assert.equal(effectiveRouteKey('', 'openai_responses'), 'openai_responses');
+  assert.equal(effectiveRouteKey('  ', 'openai_compatible'), '');
+  assert.equal(effectiveRouteKey('Anthropic', 'openai_compatible'), 'anthropic', 'an explicit endpoint_mode stays authoritative');
+});
+test('savedModelKeys distinguishes the two custom presets at null endpoint_mode (r10 review P2)', () => {
+  // J's concrete false-collision witness: an existing openai_compatible
+  // record and a new openai_responses record for the same model at the same
+  // gateway, both endpoint_mode=null, used to produce exactly the same key —
+  // savedModelKeys blocked creating the valid Responses configuration.
+  const keys = savedModelKeys([
+    { id: 'c1', model: 'shared-model', base_url: 'https://gateway.test/v1', preset: 'openai_compatible', endpoint_mode: null },
+    { id: 'r1', model: 'shared-model', base_url: 'https://gateway.test/v1', preset: 'openai_responses', endpoint_mode: null },
+  ]);
+  assert.equal(keys.size, 2, 'the two wires are two identities: ' + [...keys].join(' | '));
 });
 
 test('savedModelKeys reads SavedModel wire ids and tolerates junk', () => {

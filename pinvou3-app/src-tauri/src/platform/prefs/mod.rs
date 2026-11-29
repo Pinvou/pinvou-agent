@@ -587,6 +587,27 @@ pub(crate) fn legacy_local_route_base_url(base_url: &str) -> bool {
 }
 
 impl SavedModel {
+    /// 生效路由=身份的协议维（review P2 r10）：endpoint_mode 显式时取之
+    /// （trim+小写）；否则按 preset 推导——`openai_responses` 跑 Responses
+    /// 线（openai_responses_wire_model），其余 preset（含 custom
+    /// `openai_compatible`）跑 Chat Completions 线。目录里两个自定义选择
+    /// 的 endpoint_mode 都为空，线由 preset 决定——不按 preset 推导的话，
+    /// 同一网关 URL+模型的 Chat 与 Responses 两条合法配置会被身份折叠成
+    /// 一条。与前端 effectiveRouteKey 同一契约。
+    pub fn effective_route(&self) -> String {
+        if let Some(mode) = self.endpoint_mode.as_deref() {
+            let mode = mode.trim();
+            if !mode.is_empty() {
+                return mode.to_lowercase();
+            }
+        }
+        if self.preset == ModelPreset::OpenaiResponses {
+            "openai_responses".to_string()
+        } else {
+            String::new()
+        }
+    }
+
     /// Operator-owned endpoint: locally self-hosted (LocalVllm) or a
     /// user-entered OpenAI-compatible / custom endpoint. The output ceiling
     /// of these endpoints is the deployer's own responsibility; the host
@@ -1967,9 +1988,7 @@ impl UserPrefs {
                 .map(str::to_owned)
                 .unwrap_or(x_model);
             let x_url = canonical_url_key(&x.base_url);
-            x_model == m_model
-                && x_url == m_url
-                && x.endpoint_mode.as_deref() == m.endpoint_mode.as_deref()
+            x_model == m_model && x_url == m_url && x.effective_route() == m.effective_route()
         }) {
             return Err(format!(
                 "a model with the same name and endpoint already exists: {} at {}",
@@ -2000,7 +2019,7 @@ impl UserPrefs {
         &self,
         model: &str,
         base_url: &str,
-        endpoint_mode: Option<&str>,
+        route: Option<&str>,
     ) -> Option<String> {
         let m_model = model.trim().to_lowercase();
         let m_model = m_model
@@ -2018,10 +2037,14 @@ impl UserPrefs {
                     .map(str::to_owned)
                     .unwrap_or(x_model);
                 let x_url = canonical_url_key(&x.base_url);
-                // The effective route is part of the identity (review P2): a
-                // gateway can serve the same model at the same base URL under
-                // both protocols.
-                x_model == m_model && x_url == m_url && x.endpoint_mode.as_deref() == endpoint_mode
+                // The effective WIRE route is part of the identity (review
+                // P2; preset-derived since r10): a gateway can serve the same
+                // model at the same base URL under Chat and Responses wires,
+                // and both custom presets leave endpoint_mode empty — the
+                // route derives from endpoint_mode else the preset.
+                x_model == m_model
+                    && x_url == m_url
+                    && x.effective_route().as_str() == route.unwrap_or("")
             })
             .map(|x| x.id.clone())
     }
@@ -2034,10 +2057,10 @@ impl UserPrefs {
         exclude_id: &str,
         old_model: &str,
         old_base_url: &str,
-        old_mode: Option<&str>,
+        old_route: Option<&str>,
         new_model: &str,
         new_base_url: &str,
-        new_mode: Option<&str>,
+        new_route: Option<&str>,
     ) -> bool {
         let canon = |m: &str, u: &str| {
             let mut model = m.trim().to_lowercase();
@@ -2049,7 +2072,7 @@ impl UserPrefs {
             (model, url)
         };
         let identity_changed = canon(old_model, old_base_url) != canon(new_model, new_base_url)
-            || old_mode != new_mode;
+            || old_route.unwrap_or("") != new_route.unwrap_or("");
         if !identity_changed {
             return false;
         }
@@ -2057,7 +2080,9 @@ impl UserPrefs {
         self.advanced.saved_models.iter().any(|x| {
             x.id != exclude_id && {
                 let (x_model, x_url) = canon(&x.model, &x.base_url);
-                x_model == new_model && x_url == new_url && x.endpoint_mode.as_deref() == new_mode
+                x_model == new_model
+                    && x_url == new_url
+                    && x.effective_route().as_str() == new_route.unwrap_or("")
             }
         })
     }
@@ -2363,6 +2388,40 @@ mod tests {
     /// genuinely distinct record — a gateway can serve both protocols —
     /// while the same mode still conflicts.
     #[test]
+    /// 生效路由按 preset 推导（review P2 r10 的实钉）：目录里两个自定义
+    /// preset（openai_compatible / openai_responses）的 endpoint_mode 都为
+    /// null，线由 preset 决定——同网关 URL+模型的 Chat 与 Responses 两条
+    /// 配置是两个身份，同 preset 仍冲突。不钉 preset 只钉两个不同
+    /// endpoint_mode 字符串，等于没钉这条真实场景。
+    #[test]
+    fn upsert_identity_spans_the_custom_presets_at_null_mode() {
+        let mut prefs = UserPrefs::default();
+        prefs.advanced.saved_models.clear();
+        let mut chat = saved_record("chat", "shared-model", "https://gateway.test/v1");
+        chat.preset = ModelPreset::OpenaiCompatible;
+        let _ = prefs.upsert_model(chat);
+
+        // Responses preset at the same gateway URL/model, endpoint_mode null:
+        // a genuinely distinct wire — a distinct identity, not a conflict.
+        let mut responses = saved_record("responses", "shared-model", "https://gateway.test/v1");
+        responses.preset = ModelPreset::OpenaiResponses;
+        let fresh = prefs.upsert_model(responses);
+        assert!(
+            fresh.is_ok(),
+            "the Responses wire is a distinct identity at null endpoint_mode: {fresh:?}"
+        );
+        assert_eq!(prefs.advanced.saved_models.len(), 2);
+
+        // The same wire again still conflicts.
+        let mut responses2 = saved_record("responses-2", "shared-model", "https://gateway.test/v1");
+        responses2.preset = ModelPreset::OpenaiResponses;
+        let error = prefs
+            .upsert_model(responses2)
+            .expect_err("the same Responses wire conflicts");
+        assert!(error.contains("already exists"), "{error}");
+        assert_eq!(prefs.advanced.saved_models.len(), 2);
+    }
+
     fn upsert_identity_spans_the_endpoint_mode() {
         let mut prefs = UserPrefs::default();
         prefs.advanced.saved_models.clear();

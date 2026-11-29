@@ -1477,7 +1477,7 @@ fn add<S: CredentialStore>(
         if let Some(hit) = prefs.resolve_model_identity(
             &saved.model,
             &saved.base_url,
-            saved.endpoint_mode.as_deref(),
+            Some(&saved.effective_route()),
         ) {
             if saved.api_key.trim().is_empty() {
                 let persisted = hit;
