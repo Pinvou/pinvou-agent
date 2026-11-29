@@ -524,7 +524,6 @@ pub async fn reveal_model_api_key(id: String) -> Result<Option<String>, String> 
 /// 需要确证时用户可在表单里手动「测试图片能力」。
 #[tauri::command]
 pub async fn save_model(model: SavedModel, pool: State<'_, EnginePool>) -> Result<(), String> {
-    let model_id = model.id.clone();
     // Round-51 review: the settings transaction holds the cross-process
     // settings.json.lock across keychain I/O (the CLI's models family writes
     // the same transaction from a second process), so the blocking body
@@ -532,8 +531,10 @@ pub async fn save_model(model: SavedModel, pool: State<'_, EnginePool>) -> Resul
     // codex.rs conversion: these runtime workers also drive the engine
     // session pumps.
     let store = SystemCredentialStore::new();
-    join_blocking("save_model", move || save_model_inner(model, &store)).await?;
-    pool.mark_model_updated(&model_id);
+    let persisted = join_blocking("save_model", move || save_model_inner(model, &store)).await?;
+    // Notify with the ACTUAL persisted id (review P2): the transaction may
+    // have reconciled the fresh allocation onto an existing record.
+    pool.mark_model_updated(&persisted);
     Ok(())
 }
 
@@ -542,7 +543,7 @@ pub async fn save_model(model: SavedModel, pool: State<'_, EnginePool>) -> Resul
 pub(super) fn save_model_inner(
     mut model: SavedModel,
     store: &dyn CredentialStore,
-) -> Result<(), String> {
+) -> Result<String, String> {
     let model_id = model.id.clone();
     // Same ordering contract as `delete_model`: the destructive keyring
     // delete returned by `apply_model_credential` runs in the post-commit
@@ -566,8 +567,19 @@ pub(super) fn save_model_inner(
     UserPrefs::update_transaction_with_post_commit(
         |prefs| {
             prefs.normalize_model_record(&mut model);
-            let retained = prefs.resolve_model_identity(&model.model, &model.base_url);
-            let target_id = retained.clone().unwrap_or_else(|| model.id.clone());
+            // An explicitly selected existing id takes precedence over the
+            // identity fallback (review P2): the SettingsView intentionally
+            // allows identity-unchanged edits of legacy twin records, and
+            // resolving B's identity to first-match A would overwrite A and
+            // never edit B. Canonical reconciliation applies only when the
+            // incoming id does not exist — a genuinely fresh allocation.
+            let target_id = if prefs.model_by_id(&model.id).is_some() {
+                model.id.clone()
+            } else {
+                prefs
+                    .resolve_model_identity(&model.model, &model.base_url)
+                    .unwrap_or_else(|| model.id.clone())
+            };
             resolved.borrow_mut().clone_from(&target_id);
             let old = prefs.model_by_id(&target_id).cloned();
             if old.is_some() {
@@ -578,7 +590,8 @@ pub(super) fn save_model_inner(
             let (model, deferred) = apply_model_credential(model, old.as_ref(), store)
                 .map_err(|e| sanitize_command_error("save_model", e))?;
             *deferred_delete.borrow_mut() = deferred;
-            prefs.upsert_model(model);
+            let persisted_id = prefs.upsert_model(model);
+            resolved.borrow_mut().clone_from(&persisted_id);
             Ok(())
         },
         || {
@@ -594,8 +607,13 @@ pub(super) fn save_model_inner(
         },
     )
     .map_err(|e| sanitize_command_error("save_model", e))?;
-    let _ = resolved; // the retained id is observable to callers via the reload below
-    Ok(())
+    // The ACTUAL persisted id (review P2): identity reconciliation can keep
+    // an existing record, and the pool notification must bump THAT record —
+    // a key replacement updates its credential reference without changing
+    // any sanitized SavedModel field, so a wrong-id bump leaves both the
+    // fields and the retained id's revision unchanged and a cached engine
+    // keeps running with its previously captured key.
+    Ok(resolved.into_inner())
 }
 
 /// 删一条模型。至少保留一条;删到当前 active 会自动回退列表首条。

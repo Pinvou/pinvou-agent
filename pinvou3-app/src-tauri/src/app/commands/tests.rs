@@ -2893,7 +2893,8 @@ fn save_model_inner_commits_prefs_before_the_deferred_delete() {
         // reachable when the prefs save landed BEFORE the delete attempt: a
         // delete-inside-the-transaction ordering would have failed the command
         // and left the stale credential reference in place.
-        super::settings::save_model_inner(model, &store).expect("the save must succeed");
+        let _persisted =
+            super::settings::save_model_inner(model, &store).expect("the save must succeed");
 
         let prefs = UserPrefs::load();
         let saved = prefs
