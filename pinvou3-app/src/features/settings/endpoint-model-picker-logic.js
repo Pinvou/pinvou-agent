@@ -61,10 +61,10 @@ export function factSourceLabelKey(source) {
 
 const normalizeBaseUrlKey = baseUrl => {
   // while + endsWith instead of a /\/+$/ regex: sonarjs/super-linear-regex
-  // flags the trailing-slash strip and the loop is just as clear. Lowercase
-  // folds the URL so SavedModel records and probe rows dedup case-blind
-  // (hosts are case-insensitive; a path-casing difference is never a
-  // different endpoint for dedup purposes).
+  // flags the trailing-slash strip and the loop is just as clear. The
+  // scheme+authority lowercases at the end of this function (hosts are
+  // case-insensitive); the path keeps its case — see the fold at the
+  // bottom for the RFC 3986 contract.
   let text = String(baseUrl || '').trim();
   while (text.endsWith('/')) text = text.slice(0, -1);
   // Mirror the Rust persistence normalization (strip_chat_completions_suffix,
@@ -110,7 +110,18 @@ const normalizeBaseUrlKey = baseUrl => {
       text = 'https://api.minimaxi.com' + text.slice(minimaxLegacyOrigin.length);
     }
   }
-  return text.toLowerCase();
+  // Hosts are case-insensitive (DNS), but paths are case-sensitive
+  // (RFC 3986 §6.2.2.1 / §3.3): a gateway path segment can be a
+  // tenant/resource id, so two case-variant paths are two distinct
+  // endpoints. Fold the scheme+authority only and keep the path's case —
+  // the same contract as the Rust canonical_url_key identity line
+  // (review P2: a path-casing difference must not merge two endpoints).
+  const schemeEnd = text.indexOf('://');
+  if (schemeEnd === -1) return text.toLowerCase();
+  const authorityStart = schemeEnd + 3;
+  const slash = text.indexOf('/', authorityStart);
+  const authorityEnd = slash === -1 ? text.length : slash;
+  return text.slice(0, authorityEnd).toLowerCase() + text.slice(authorityEnd);
 };
 
 /**
@@ -136,11 +147,16 @@ const normalizeBaseUrlKey = baseUrl => {
  * different model).
  * @param {string} modelId Wire model id.
  * @param {string} baseUrl Endpoint base URL the model was found on / saved with.
+ * @param {string} [endpointMode] Effective endpoint protocol ('' = default Chat
+ *   Completions; e.g. 'full_chat_completions' for the Responses-style route).
+ *   A gateway can serve the same model at the same base URL under both
+ *   protocols, so the route is part of the persisted identity (review P2).
  */
-export function modelDuplicationKey(modelId, baseUrl) {
+export function modelDuplicationKey(modelId, baseUrl, endpointMode) {
   let id = (modelId || '').trim().toLowerCase();
   if (id.endsWith(':latest')) id = id.slice(0, -':latest'.length);
-  return `${id}\n${normalizeBaseUrlKey(baseUrl)}`;
+  const route = (endpointMode || '').trim().toLowerCase();
+  return `${id}\n${normalizeBaseUrlKey(baseUrl)}\n${route}`;
 }
 
 /**
@@ -155,7 +171,7 @@ export function savedModelKeys(savedModels) {
     if (!model) continue;
     const wireId = model.model || model.id;
     if (!wireId) continue;
-    keys.add(modelDuplicationKey(wireId, model.base_url));
+    keys.add(modelDuplicationKey(wireId, model.base_url, model.endpoint_mode));
   }
   return keys;
 }

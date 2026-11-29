@@ -2857,7 +2857,7 @@ fn save_model_delete_action_defers_the_keyring_delete() {
         model.credential_action = Some(CredentialEditAction::Delete);
         let store = crate::platform::credential_store::RecordingCredentialStore::new();
 
-        let (model, deferred) = super::settings::apply_model_credential(model, None, &store)
+        let (model, deferred, _) = super::settings::apply_model_credential(model, None, &store)
             .expect("the delete action must not fail");
 
         assert!(

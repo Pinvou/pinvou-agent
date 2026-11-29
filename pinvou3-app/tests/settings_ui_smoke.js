@@ -851,7 +851,9 @@ assert.equal(
 // Canonical identity fold (review P2: full-URL → canonical list → delete →
 // re-add): the Rust persistence arm strips the /chat/completions suffix before
 // the record is ever listed, so the frontend dedup key must fold identically
-// or a raw-form booking never matches its own canonical record.
+// or a raw-form booking never matches its own canonical record. The case
+// fold covers the scheme+authority only — the path keeps its case, the same
+// contract as the Rust canonical_url_key identity line (r7 review P2).
 assert.match(
   fs.readFileSync(path.join(__dirname, '..', 'src', 'features', 'settings', 'endpoint-model-picker-logic.js'), 'utf8'),
   /if \(text\.toLowerCase\(\)\.endsWith\('\/chat\/completions'\)\) \{\s*text = text\.slice\(0, -'\/chat\/completions'\.length\);\s*\}/,
@@ -863,8 +865,8 @@ assert.match(
 // between the blocks must not reject a behaviorally correct helper.
 assert.match(
   fs.readFileSync(path.join(__dirname, '..', 'src', 'features', 'settings', 'endpoint-model-picker-logic.js'), 'utf8'),
-  /const minimaxLegacyOrigin = 'https:\/\/api\.minimax\.chat';[\s\S]{0,700}return text\.toLowerCase\(\);/,
-  'normalizeBaseUrlKey must fold the MiniMax legacy origin swap (migrated_minimax_base_url — api.minimax.chat to api.minimaxi.com, exact origin or legacy prefix plus a slash)',
+  /const minimaxLegacyOrigin = 'https:\/\/api\.minimax\.chat';[\s\S]{0,1600}return text\.slice\(0, authorityEnd\)\.toLowerCase\(\) \+ text\.slice\(authorityEnd\);/,
+  'normalizeBaseUrlKey must fold the MiniMax legacy origin swap (migrated_minimax_base_url — api.minimax.chat to api.minimaxi.com, exact origin or legacy prefix plus a slash); the case fold covers scheme+authority only — the path keeps its case, the same contract as the Rust canonical_url_key identity line (r7 review P2: paths are case-sensitive, RFC 3986)',
 );
 // The exposed-slash strip (review P2) must sit AFTER the suffix arm and
 // BEFORE the return: positioned by index, immune to comment size.
@@ -873,10 +875,10 @@ assert.match(
   const suffixArm = pickerSource.indexOf("if (text.toLowerCase().endsWith('/chat/completions')) {");
   const reStrip = pickerSource.indexOf('while (text.endsWith', suffixArm);
   const minimax = pickerSource.indexOf("const minimaxLegacyOrigin = 'https://api.minimax.chat';");
-  const ret = pickerSource.indexOf('return text.toLowerCase();');
+  const ret = pickerSource.indexOf('return text.slice(0, authorityEnd).toLowerCase() + text.slice(authorityEnd);');
   assert.ok(
     suffixArm >= 0 && reStrip > suffixArm && minimax > reStrip && ret > minimax,
-    'normalizeBaseUrlKey must keep the order suffix fold → exposed-slash strip → minimax swap → lowercase (the repeated-separator slash folds before the canonical key — review P2)',
+    'normalizeBaseUrlKey must keep the order suffix fold → exposed-slash strip → minimax swap → scheme+authority-only case fold (the repeated-separator slash folds before the canonical key — review P2)',
   );
 }
 assert.match(

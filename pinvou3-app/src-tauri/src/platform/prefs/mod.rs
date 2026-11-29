@@ -332,8 +332,8 @@ pub use model::{
     ModelPreset,
 };
 use model::{
-    identify_coding_plan_endpoint, migrated_minimax_base_url, strip_chat_completions_suffix,
-    trim_url_tail,
+    canonical_url_key, identify_coding_plan_endpoint, migrated_minimax_base_url,
+    strip_chat_completions_suffix,
 };
 
 /// 用户对某条 [`SavedModel`] 图片输入能力的显式覆盖(模型设置页「图片输入能力」,
@@ -1892,51 +1892,50 @@ impl UserPrefs {
         self.advanced.saved_models.iter().find(|m| m.id == id)
     }
 
-    /// 增或改(按 id)一条模型。返回实际保留的记录 id：身份对账（review P2）
-    /// 可能把新分配的 id 归并到既有记录上，调用方（凭据处理、CLI 输出、
-    /// active 设置）必须以返回值为准，不能用入参 id。
-    pub fn upsert_model(&mut self, mut m: SavedModel) -> String {
+    /// 增或改(按 id)一条模型。返回实际保留的记录 id。
+    ///
+    /// 冲突语义（review P2）：incoming id 命中=原地更新（用户显式选择的记
+    /// 录）；否则若规范化身份与其他 id 的记录一致 → Err 冲突（一个 Add 到
+    /// 达被占身份不得替换用户未选择的记录——CLI/表单的过时列表足以触达此
+    /// 路径，冲突让调用方报"已存在"或幂等返回既有 id）。规范线与前端
+    /// modelDuplicationKey 同一契约：model trim+小写+剥一个尾 `:latest`，
+    /// 端点 trim→strip suffix→trim+小写；生效路由（endpoint_mode）是身份
+    /// 的一部分——同一网关可在同一 base URL 下以两种协议服务同一模型，
+    /// 与 resolve_model_identity/destination_conflicts 的三参身份同一线。
+    pub fn upsert_model(&mut self, mut m: SavedModel) -> Result<String, String> {
         m.normalize_alias();
         m.normalize_provider_metadata();
         m.normalize_route_limits();
         if let Some(existing) = self.advanced.saved_models.iter_mut().find(|x| x.id == m.id) {
             let id = m.id.clone();
             *existing = m;
-            return id;
+            return Ok(id);
         }
-        // 身份对账（review P2）：表单可能在同一身份已持久化时分配出新记录
-        // id（首次目录读降级时冻结镜像为空，守卫没有权威证据可冻结）——
-        // 按 id 未命中就追加会落下同一存储端点+模型的第二条记录。新 id 的
-        // 规范化身份与既有记录一致时改为原地更新该记录（保留其 id，引用与
-        // active 指向稳定）；真正的新装（无一致身份）仍走追加。
-        //
-        // 规范线必须与前端 modelDuplicationKey 同一契约（review P2）：trim
-        // →小写→剥一个尾 `:latest` 的 model 折叠 + trim→strip suffix→trim
-        // 的端点折叠。两侧（存储记录可能早于归一化；m 的 strip 会在重复分
-        // 隔符处暴露一个只由 save pass 修剪的尾斜杠）都过完整线再比较。
         let m_model = m.model.trim().to_lowercase();
         let m_model = m_model
             .strip_suffix(":latest")
             .map(str::to_owned)
             .unwrap_or(m_model);
-        let m_url = trim_url_tail(&strip_chat_completions_suffix(&m.base_url)).to_lowercase();
-        if let Some(slot) = self.advanced.saved_models.iter_mut().find(|x| {
+        let m_url = canonical_url_key(&m.base_url);
+        if self.advanced.saved_models.iter().any(|x| {
             let x_model = x.model.trim().to_lowercase();
             let x_model = x_model
                 .strip_suffix(":latest")
                 .map(str::to_owned)
                 .unwrap_or(x_model);
-            let x_url = trim_url_tail(&strip_chat_completions_suffix(&x.base_url)).to_lowercase();
-            x_model == m_model && x_url == m_url
+            let x_url = canonical_url_key(&x.base_url);
+            x_model == m_model
+                && x_url == m_url
+                && x.endpoint_mode.as_deref() == m.endpoint_mode.as_deref()
         }) {
-            let id = slot.id.clone();
-            *slot = m;
-            slot.id = id.clone();
-            return id;
+            return Err(format!(
+                "a model with the same name and endpoint already exists: {} at {}",
+                m.model, m.base_url
+            ));
         }
         let id = m.id.clone();
         self.advanced.saved_models.push(m);
-        id
+        Ok(id)
     }
 
     /// 删一条模型;若删的是当前 active,回退到列表首条。
@@ -1954,13 +1953,18 @@ impl UserPrefs {
     /// 录的密钥而非降级 Missing）。规范化线与 upsert_model/前端
     /// modelDuplicationKey 同一契约：model trim+小写+剥一个尾 `:latest`，
     /// 端点 trim→strip suffix→trim。
-    pub fn resolve_model_identity(&self, model: &str, base_url: &str) -> Option<String> {
+    pub fn resolve_model_identity(
+        &self,
+        model: &str,
+        base_url: &str,
+        endpoint_mode: Option<&str>,
+    ) -> Option<String> {
         let m_model = model.trim().to_lowercase();
         let m_model = m_model
             .strip_suffix(":latest")
             .map(str::to_owned)
             .unwrap_or(m_model);
-        let m_url = trim_url_tail(&strip_chat_completions_suffix(base_url)).to_lowercase();
+        let m_url = canonical_url_key(base_url);
         self.advanced
             .saved_models
             .iter()
@@ -1970,11 +1974,49 @@ impl UserPrefs {
                     .strip_suffix(":latest")
                     .map(str::to_owned)
                     .unwrap_or(x_model);
-                let x_url =
-                    trim_url_tail(&strip_chat_completions_suffix(&x.base_url)).to_lowercase();
-                x_model == m_model && x_url == m_url
+                let x_url = canonical_url_key(&x.base_url);
+                // The effective route is part of the identity (review P2): a
+                // gateway can serve the same model at the same base URL under
+                // both protocols.
+                x_model == m_model && x_url == m_url && x.endpoint_mode.as_deref() == endpoint_mode
             })
             .map(|x| x.id.clone())
+    }
+
+    /// 终态目的地冲突检查（review P2）：排除 exclude_id 后，(new_model,
+    /// new_base_url, new_mode) 的规范化身份是否与另一记录一致。供身份变更
+    /// 编辑的锁内检查使用；规范化线与 resolve_model_identity/upsert 同一契约。
+    pub fn destination_conflicts(
+        &self,
+        exclude_id: &str,
+        old_model: &str,
+        old_base_url: &str,
+        old_mode: Option<&str>,
+        new_model: &str,
+        new_base_url: &str,
+        new_mode: Option<&str>,
+    ) -> bool {
+        let canon = |m: &str, u: &str| {
+            let mut model = m.trim().to_lowercase();
+            model = model
+                .strip_suffix(":latest")
+                .map(str::to_owned)
+                .unwrap_or(model);
+            let url = canonical_url_key(u);
+            (model, url)
+        };
+        let identity_changed = canon(old_model, old_base_url) != canon(new_model, new_base_url)
+            || old_mode != new_mode;
+        if !identity_changed {
+            return false;
+        }
+        let (new_model, new_url) = canon(new_model, new_base_url);
+        self.advanced.saved_models.iter().any(|x| {
+            x.id != exclude_id && {
+                let (x_model, x_url) = canon(&x.model, &x.base_url);
+                x_model == new_model && x_url == new_url && x.endpoint_mode.as_deref() == new_mode
+            }
+        })
     }
 
     /// 归一化一条模型记录（upsert 与凭据解析的调用方共用）：别名/提供方
@@ -2091,7 +2133,7 @@ mod tests {
 
         let mut prefs = UserPrefs::default();
         prefs.advanced.saved_models.clear();
-        prefs.upsert_model(SavedModel {
+        let _ = prefs.upsert_model(SavedModel {
             auth_mode: None,
             alias: Some("  Daily assistant  ".to_string()),
             ..legacy.clone()
@@ -2101,7 +2143,7 @@ mod tests {
             Some("Daily assistant")
         );
 
-        prefs.upsert_model(SavedModel {
+        let _ = prefs.upsert_model(SavedModel {
             auth_mode: None,
             alias: Some("   ".to_string()),
             ..legacy
@@ -2136,7 +2178,7 @@ mod tests {
         let mut prefs = UserPrefs::default();
         prefs.advanced.saved_models.clear();
 
-        prefs.upsert_model(local);
+        let _ = prefs.upsert_model(local);
         assert!(prefs.model_by_id("local-model").unwrap().alias.is_none());
 
         prefs.advanced.saved_models[0].alias = Some("Legacy local alias".into());
@@ -2170,63 +2212,88 @@ mod tests {
         }
     }
 
-    /// Identity reconcile (review P2): a fresh record id whose canonical
-    /// (normalized) identity already exists must update that record in place
-    /// — keeping the existing id — instead of appending a twin. Covers the
+    /// Occupied-identity conflict (review P2): a fresh record id whose
+    /// canonical (normalized) identity already exists must be REJECTED, not
+    /// reconciled onto the stored record and not appended as a twin — a
+    /// caller with a stale list must surface "already exists" (or resolve
+    /// the identity first, as the GUI/CLI save paths do) instead of
+    /// replacing a record the user did not select. Covers the
     /// degraded-first-read window where the form allocates a new id without
     /// authoritative identity evidence.
     #[test]
-    fn upsert_reconciles_a_fresh_id_whose_identity_already_exists() {
+    fn upsert_rejects_a_fresh_id_whose_identity_already_exists() {
         let mut prefs = UserPrefs::default();
         prefs.advanced.saved_models.clear();
         // A record whose stored spelling is the NOT-yet-canonical "/v1/"
         // (pre-normalization write); the incoming form URL is the raw
         // "/v1//chat/completions" that normalizes to "/v1" — the stored
         // record must be found through the same strip.
-        prefs.upsert_model(saved_record(
+        let _ = prefs.upsert_model(saved_record(
             "origin",
             "glm-5",
             "https://api.example.com/v1/",
         ));
 
-        prefs.upsert_model(saved_record(
-            "fresh-id",
-            "glm-5",
-            "https://api.example.com/v1//chat/completions",
-        ));
+        let error = prefs
+            .upsert_model(saved_record(
+                "fresh-id",
+                "glm-5",
+                "https://api.example.com/v1//chat/completions",
+            ))
+            .expect_err("an occupied identity must conflict");
 
+        assert!(
+            error.contains("already exists"),
+            "the error must name the conflict: {error}"
+        );
         assert_eq!(prefs.advanced.saved_models.len(), 1, "no twin appended");
-        let kept = prefs.model_by_id("origin").expect("existing id preserved");
-        assert_eq!(kept.name, "fresh-id name", "fields updated in place");
-        // upsert's own normalize stops at "/v1/" (the trailing slash the
-        // suffix strip exposed); the final trim to "/v1" happens in the
-        // save pass — the identity match is what this test pins.
-        assert_eq!(kept.base_url, "https://api.example.com/v1/");
+        let kept = prefs.model_by_id("origin").expect("existing id kept");
+        assert_eq!(kept.name, "origin name", "stored record untouched");
+        // The append arm normalized the stored spelling at push time (the
+        // trim the suffix strip runs); the CONFLICT upsert must not have
+        // touched either the fields or the identity — that is what this
+        // test pins.
+        assert_eq!(kept.base_url, "https://api.example.com/v1");
     }
 
     /// Canonical-fold parity with the frontend key (review P2): host-case
     /// variants and one trailing `:latest` are the SAME identity at the
-    /// locked write boundary, exactly as modelDuplicationKey folds them.
+    /// locked write boundary, exactly as modelDuplicationKey folds them —
+    /// a fresh id landing on one conflicts; a genuinely different
+    /// canonical identity appends.
     #[test]
-    fn upsert_reconciles_canonical_equivalents() {
+    fn upsert_folds_canonical_equivalents_consistently() {
         let mut prefs = UserPrefs::default();
         prefs.advanced.saved_models.clear();
-        prefs.upsert_model(saved_record("stored", "glm-5", "https://EXAMPLE.test/v1"));
+        let _ = prefs.upsert_model(saved_record("stored", "glm-5", "https://EXAMPLE.test/v1"));
 
         // Host-case variant: one frontend key, so one native identity.
-        prefs.upsert_model(saved_record("fresh-1", "glm-5", "https://example.test/v1"));
+        let error = prefs
+            .upsert_model(saved_record("fresh-1", "glm-5", "https://example.test/v1"))
+            .expect_err("host case folds to one identity");
+        assert!(error.contains("already exists"), "{error}");
         assert_eq!(prefs.advanced.saved_models.len(), 1, "host case folds");
-        assert_eq!(prefs.model_by_id("stored").unwrap().name, "fresh-1 name");
 
-        // One trailing :latest on the model folds; a different tag or a
-        // deeper :latest is a different identity.
-        prefs.upsert_model(saved_record(
-            "fresh-2",
+        // One trailing :latest on the model folds...
+        let error = prefs
+            .upsert_model(saved_record(
+                "fresh-2",
+                "glm-5:latest",
+                "https://example.test/v1",
+            ))
+            .expect_err(":latest folds to one identity");
+        assert!(error.contains("already exists"), "{error}");
+        assert_eq!(prefs.advanced.saved_models.len(), 1, ":latest folds");
+        // ...but the SAME id still updates in place through the fold.
+        let _ = prefs.upsert_model(saved_record(
+            "stored",
             "glm-5:latest",
             "https://example.test/v1",
         ));
-        assert_eq!(prefs.advanced.saved_models.len(), 1, ":latest folds");
-        prefs.upsert_model(saved_record(
+        assert_eq!(prefs.model_by_id("stored").unwrap().model, "glm-5:latest");
+
+        // A different tag or a deeper :latest is a different identity.
+        let _ = prefs.upsert_model(saved_record(
             "fresh-3",
             "glm-5:v1",
             "https://example.test/v1",
@@ -2236,7 +2303,7 @@ mod tests {
             2,
             "a different tag is a different identity"
         );
-        prefs.upsert_model(saved_record(
+        let _ = prefs.upsert_model(saved_record(
             "fresh-4",
             "glm-5:latest:latest",
             "https://example.test/v1",
@@ -2248,12 +2315,66 @@ mod tests {
         );
     }
 
+    /// The effective route is part of the identity (review P2): the same
+    /// model at the same base URL under a different endpoint_mode is a
+    /// genuinely distinct record — a gateway can serve both protocols —
+    /// while the same mode still conflicts.
+    #[test]
+    fn upsert_identity_spans_the_endpoint_mode() {
+        let mut prefs = UserPrefs::default();
+        prefs.advanced.saved_models.clear();
+        let mut anthived = saved_record("anthropic", "glm-5", "https://example.test/v1");
+        anthived.endpoint_mode = Some("anthropic".into());
+        let _ = prefs.upsert_model(anthived);
+
+        // Same model+URL under the default route: a distinct identity.
+        let fresh = prefs.upsert_model(saved_record("default", "glm-5", "https://example.test/v1"));
+        assert!(fresh.is_ok(), "a different route is a new identity");
+        assert_eq!(prefs.advanced.saved_models.len(), 2);
+
+        // The same route as an existing record still conflicts.
+        let mut second = saved_record("anthropic-2", "glm-5", "https://example.test/v1");
+        second.endpoint_mode = Some("anthropic".into());
+        let error = prefs
+            .upsert_model(second)
+            .expect_err("the same route conflicts");
+        assert!(error.contains("already exists"), "{error}");
+        assert_eq!(prefs.advanced.saved_models.len(), 2);
+    }
+
+    /// Path case is part of the identity (review P2): the scheme+authority
+    /// folds case-blind (DNS), but a case-variant path segment is a
+    /// different endpoint (RFC 3986 §3.3) — a gateway path can carry a
+    /// tenant/resource id, and folding them together would merge two
+    /// distinct endpoints into one identity.
+    #[test]
+    fn upsert_keeps_path_case_distinct() {
+        let mut prefs = UserPrefs::default();
+        prefs.advanced.saved_models.clear();
+        let _ = prefs.upsert_model(saved_record("a", "glm-5", "https://gw.test/v1/TenantA"));
+
+        // A host-case variant of the SAME path still folds to one identity.
+        let error = prefs
+            .upsert_model(saved_record("b", "glm-5", "https://GW.test/v1/TenantA"))
+            .expect_err("the host case folds");
+        assert!(error.contains("already exists"), "{error}");
+        assert_eq!(prefs.advanced.saved_models.len(), 1);
+
+        // A path-case variant is a genuinely distinct endpoint.
+        let _ = prefs.upsert_model(saved_record("c", "glm-5", "https://gw.test/v1/tenanta"));
+        assert_eq!(
+            prefs.advanced.saved_models.len(),
+            2,
+            "a path-casing difference is a different identity"
+        );
+    }
+
     #[test]
     fn upsert_still_appends_a_genuinely_new_identity() {
         let mut prefs = UserPrefs::default();
         prefs.advanced.saved_models.clear();
-        prefs.upsert_model(saved_record("a", "glm-5", "https://api.example.com/v1"));
-        prefs.upsert_model(saved_record("b", "glm-5", "https://other.example.com/v1"));
+        let _ = prefs.upsert_model(saved_record("a", "glm-5", "https://api.example.com/v1"));
+        let _ = prefs.upsert_model(saved_record("b", "glm-5", "https://other.example.com/v1"));
         assert_eq!(prefs.advanced.saved_models.len(), 2);
     }
 
@@ -2290,7 +2411,11 @@ mod tests {
         with_temp_home("prefs-first-run-allowed", || {
             // settings_path does not exist here: NotFound is not degraded.
             let result = UserPrefs::update_transaction(|prefs| {
-                prefs.upsert_model(saved_record("first", "glm-5", "https://api.example.com/v1"));
+                let _ = prefs.upsert_model(saved_record(
+                    "first",
+                    "glm-5",
+                    "https://api.example.com/v1",
+                ));
                 Ok(())
             });
             assert!(
@@ -3119,7 +3244,7 @@ mod tests {
     fn coding_plan_endpoint_alias_is_normalized_with_metadata() {
         let mut prefs = UserPrefs::default();
         prefs.migrate_models();
-        prefs.upsert_model(SavedModel {
+        let _ = prefs.upsert_model(SavedModel {
             auth_mode: None,
             id: "glm-coding".into(),
             name: "GLM-5-Turbo".into(),
@@ -3159,7 +3284,7 @@ mod tests {
     fn normal_glm_api_is_not_migrated_to_coding_plan() {
         let mut prefs = UserPrefs::default();
         prefs.migrate_models();
-        prefs.upsert_model(SavedModel {
+        let _ = prefs.upsert_model(SavedModel {
             auth_mode: None,
             id: "glm-api".into(),
             name: "GLM API".into(),
@@ -3204,7 +3329,7 @@ mod tests {
 
         let mut prefs = UserPrefs::default();
         prefs.migrate_models();
-        prefs.upsert_model(SavedModel {
+        let _ = prefs.upsert_model(SavedModel {
             auth_mode: None,
             id: "minimax-api".into(),
             name: "MiniMax".into(),
@@ -3262,7 +3387,7 @@ mod tests {
                 credential_action: None,
             };
             model.auth_mode = auth_mode.map(str::to_string);
-            prefs.upsert_model(model);
+            let _ = prefs.upsert_model(model);
             prefs
         };
 
@@ -3330,7 +3455,7 @@ mod tests {
                 credential_action: None,
             };
             model.auth_mode = auth_mode.map(str::to_string);
-            prefs.upsert_model(model);
+            let _ = prefs.upsert_model(model);
             prefs
         };
 
@@ -3385,7 +3510,7 @@ mod tests {
                 credential_action: None,
             };
             model.auth_mode = auth_mode.map(str::to_string);
-            prefs.upsert_model(model);
+            let _ = prefs.upsert_model(model);
             prefs
         };
 
@@ -4220,7 +4345,7 @@ mod tests {
     fn remove_active_model_falls_back_to_first() {
         let mut prefs = UserPrefs::default();
         prefs.migrate_models();
-        prefs.upsert_model(SavedModel {
+        let _ = prefs.upsert_model(SavedModel {
             auth_mode: None,
             id: "m2".into(),
             name: "Kimi".into(),
@@ -4887,7 +5012,7 @@ mod tests {
                 // model+endpoint, and this test exercises the concurrent
                 // save semantics, not identity dedup.
                 model.base_url = format!("{}/alt", model.base_url.trim_end_matches('/'));
-                prefs.upsert_model(model);
+                let _ = prefs.upsert_model(model);
                 Ok(())
             })
             .expect("model transaction should save");
@@ -5091,7 +5216,7 @@ mod tests {
     #[test]
     fn refresh_classifies_a_fallback_miss_as_unavailable_not_missing() {
         let mut prefs = UserPrefs::default();
-        prefs.upsert_model(SavedModel {
+        let _ = prefs.upsert_model(SavedModel {
             auth_mode: None,
             id: "m1".to_string(),
             name: "M1".to_string(),
@@ -5186,7 +5311,7 @@ mod tests {
             // A genuinely new identity (see the concurrent test): this test
             // exercises per-record credential state, not identity dedup.
             undeclared.base_url = format!("{}/env", undeclared.base_url.trim_end_matches('/'));
-            prefs.upsert_model(undeclared);
+            let _ = prefs.upsert_model(undeclared);
             for record in prefs.advanced.saved_models.iter_mut() {
                 record.credential_ref = Some(reference.clone());
                 record.credential_state = CredentialState::Configured;

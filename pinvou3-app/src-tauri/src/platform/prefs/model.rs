@@ -61,6 +61,27 @@ pub(crate) fn strip_chat_completions_suffix(value: &str) -> String {
     }
 }
 
+/// 身份键的端点规范线（review P2）：strip `/chat/completions` 后缀 → 去尾
+/// 斜杠 → 仅 scheme+authority 小写。host 不区分大小写（DNS），但路径区分
+/// 大小写（RFC 3986 §6.2.2.1/§3.3）——网关路径段可能是租户/资源 id，两个
+/// 仅路径大小写不同的 base URL 是两个端点，不得被折叠成同一身份。与前端
+/// `normalizeBaseUrlKey` 的折叠同一契约（路径大小写原样保留）。
+pub(crate) fn canonical_url_key(value: &str) -> String {
+    let trimmed = trim_url_tail(&strip_chat_completions_suffix(value));
+    let Some(scheme_end) = trimmed.find("://") else {
+        return trimmed.to_lowercase();
+    };
+    let authority_start = scheme_end + "://".len();
+    let authority_len = trimmed[authority_start..]
+        .find('/')
+        .unwrap_or(trimmed.len() - authority_start);
+    let authority_end = authority_start + authority_len;
+    let mut key = String::with_capacity(trimmed.len());
+    key.push_str(trimmed[..authority_end].to_lowercase().as_str());
+    key.push_str(&trimmed[authority_end..]);
+    key
+}
+
 pub(super) fn migrated_minimax_base_url(value: &str) -> Option<String> {
     const LEGACY_ORIGIN: &str = "https://api.minimax.chat";
     const CURRENT_ORIGIN: &str = "https://api.minimaxi.com";
