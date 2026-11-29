@@ -333,6 +333,7 @@ pub use model::{
 };
 use model::{
     identify_coding_plan_endpoint, migrated_minimax_base_url, strip_chat_completions_suffix,
+    trim_url_tail,
 };
 
 /// 用户对某条 [`SavedModel`] 图片输入能力的显式覆盖(模型设置页「图片输入能力」,
@@ -1515,13 +1516,23 @@ impl UserPrefs {
         let _guard = lock_user_prefs();
         let _file_lock = lock_settings_file()
             .map_err(|error| format!("acquire settings lock failed: {error}"))?;
-        let (mut prefs, migration, _read_degraded) = Self::load_unlocked_with_migration(false);
+        let (mut prefs, migration, read_degraded) = Self::load_unlocked_with_migration(false);
         // round-41 review M1：迁移失败时明文 key 只存在于内存，而 save_unlocked
         // 无条件 sanitize 后整文档落盘——凭据会从它唯一的持久位置被抹掉，写入方
         // 还报成功。与 GUI `prepare_prefs_for_save` 同一闸门：拒绝整个事务，
         // settings.json 保持原样，等用户修复凭据存储（或切 file 后端）再写。
         if migration.has_failures() {
             return Err(CREDENTIAL_STORE_UNAVAILABLE_ERROR.to_string());
+        }
+        // 读取降级闸门（review P2）：文件存在但读不出/不可解析 ≠ 首次运行的
+        // 文件缺失——降级读返回回退默认值，此处直接 mutate + 整文档落盘会用
+        // 默认值覆盖磁盘上现存的模型与无关偏好。必须在 mutate 前中止事务；
+        // NotFound 路径不置 degraded，真正的新装首写不受影响。
+        if read_degraded {
+            return Err(
+                "settings read degraded: the existing settings file could not be read or parsed; refusing a whole-document overwrite (fix or remove settings.json, then retry)"
+                    .to_string(),
+            );
         }
         mutate(&mut prefs)?;
         prefs
@@ -1888,9 +1899,28 @@ impl UserPrefs {
         m.normalize_route_limits();
         if let Some(existing) = self.advanced.saved_models.iter_mut().find(|x| x.id == m.id) {
             *existing = m;
-        } else {
-            self.advanced.saved_models.push(m);
+            return;
         }
+        // 身份对账（review P2）：表单可能在同一身份已持久化时分配出新记录
+        // id（首次目录读降级时冻结镜像为空，守卫没有权威证据可冻结）——
+        // 按 id 未命中就追加会落下同一存储端点+模型的第二条记录。新 id 的
+        // 规范化身份与既有记录一致时改为原地更新该记录（保留其 id，引用与
+        // active 指向稳定）；真正的新装（无一致身份）仍走追加。
+        if let Some(slot) = self.advanced.saved_models.iter_mut().find(|x| {
+            // Both sides through the same canonical line: the stored record
+            // may predate normalization, and m's own strip can leave a
+            // trailing slash (a repeated separator exposes one when the
+            // suffix comes off) that only the save pass trims — so both
+            // sides get the full trim+strip+trim line before comparing.
+            trim_url_tail(&strip_chat_completions_suffix(&x.base_url)) == trim_url_tail(&m.base_url)
+                && x.model == m.model
+        }) {
+            let id = slot.id.clone();
+            *slot = m;
+            slot.id = id;
+            return;
+        }
+        self.advanced.saved_models.push(m);
     }
 
     /// 删一条模型;若删的是当前 active,回退到列表首条。
@@ -2060,6 +2090,118 @@ mod tests {
         prefs.normalize_saved_model_metadata();
         assert!(prefs.model_by_id("local-model").unwrap().alias.is_none());
         assert!(!serde_json::to_string(&prefs).unwrap().contains("alias"));
+    }
+
+    fn saved_record(id: &str, model: &str, base_url: &str) -> SavedModel {
+        SavedModel {
+            auth_mode: None,
+            id: id.into(),
+            name: format!("{id} name"),
+            alias: None,
+            preset: ModelPreset::LocalVllm,
+            context_window_tokens: None,
+            max_output_tokens: None,
+            reasoning_effort: None,
+            model: model.into(),
+            base_url: base_url.into(),
+            provider_kind: None,
+            vendor: None,
+            endpoint_mode: None,
+            image_capability_override: ImageCapabilityOverride::default(),
+            vision_model_id: None,
+            api_key: String::new(),
+            credential_ref: None,
+            credential_state: CredentialState::Missing,
+            has_secret: false,
+            credential_action: None,
+        }
+    }
+
+    /// Identity reconcile (review P2): a fresh record id whose canonical
+    /// (normalized) identity already exists must update that record in place
+    /// — keeping the existing id — instead of appending a twin. Covers the
+    /// degraded-first-read window where the form allocates a new id without
+    /// authoritative identity evidence.
+    #[test]
+    fn upsert_reconciles_a_fresh_id_whose_identity_already_exists() {
+        let mut prefs = UserPrefs::default();
+        prefs.advanced.saved_models.clear();
+        // A record whose stored spelling is the NOT-yet-canonical "/v1/"
+        // (pre-normalization write); the incoming form URL is the raw
+        // "/v1//chat/completions" that normalizes to "/v1" — the stored
+        // record must be found through the same strip.
+        prefs.upsert_model(saved_record(
+            "origin",
+            "glm-5",
+            "https://api.example.com/v1/",
+        ));
+
+        prefs.upsert_model(saved_record(
+            "fresh-id",
+            "glm-5",
+            "https://api.example.com/v1//chat/completions",
+        ));
+
+        assert_eq!(prefs.advanced.saved_models.len(), 1, "no twin appended");
+        let kept = prefs.model_by_id("origin").expect("existing id preserved");
+        assert_eq!(kept.name, "fresh-id name", "fields updated in place");
+        // upsert's own normalize stops at "/v1/" (the trailing slash the
+        // suffix strip exposed); the final trim to "/v1" happens in the
+        // save pass — the identity match is what this test pins.
+        assert_eq!(kept.base_url, "https://api.example.com/v1/");
+    }
+
+    #[test]
+    fn upsert_still_appends_a_genuinely_new_identity() {
+        let mut prefs = UserPrefs::default();
+        prefs.advanced.saved_models.clear();
+        prefs.upsert_model(saved_record("a", "glm-5", "https://api.example.com/v1"));
+        prefs.upsert_model(saved_record("b", "glm-5", "https://other.example.com/v1"));
+        assert_eq!(prefs.advanced.saved_models.len(), 2);
+    }
+
+    /// Degraded-read gate (review P2): a settings file that exists but
+    /// cannot be parsed must abort the whole-document transaction instead
+    /// of mutating fallback defaults and overwriting everything on disk.
+    #[test]
+    fn transaction_refuses_to_write_over_a_degraded_read() {
+        // with_temp_home already holds ENV_LOCK for the closure.
+        with_temp_home("prefs-degraded-read-gate", || {
+            let path = crate::platform::paths::settings_path();
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "{ not valid json").unwrap();
+
+            let error = UserPrefs::update_transaction(|_prefs| {
+                unreachable!("mutate must not run on a degraded read");
+            })
+            .expect_err("degraded read must abort the transaction");
+            assert!(
+                error.contains("settings read degraded"),
+                "the error must name the degraded read: {error}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&path).unwrap(),
+                "{ not valid json",
+                "the on-disk file must stay byte-identical"
+            );
+        });
+    }
+
+    #[test]
+    fn transaction_allows_a_genuinely_missing_first_run_file() {
+        // with_temp_home already holds ENV_LOCK for the closure.
+        with_temp_home("prefs-first-run-allowed", || {
+            // settings_path does not exist here: NotFound is not degraded.
+            let result = UserPrefs::update_transaction(|prefs| {
+                prefs.upsert_model(saved_record("first", "glm-5", "https://api.example.com/v1"));
+                Ok(())
+            });
+            assert!(
+                result.is_ok(),
+                "first-run creation must succeed: {result:?}"
+            );
+            assert!(result.unwrap().model_by_id("first").is_some());
+        });
     }
 
     #[test]
@@ -4644,6 +4786,10 @@ mod tests {
                 let mut model = prefs.advanced.saved_models[0].clone();
                 model.id = "concurrent-model".to_string();
                 model.name = "Concurrent model".to_string();
+                // A genuinely new identity: the id-reconcile arm keys on
+                // model+endpoint, and this test exercises the concurrent
+                // save semantics, not identity dedup.
+                model.base_url = format!("{}/alt", model.base_url.trim_end_matches('/'));
                 prefs.upsert_model(model);
                 Ok(())
             })
@@ -4940,6 +5086,9 @@ mod tests {
             undeclared.id = "undeclared-record".into();
             undeclared.name = "Env".into();
             undeclared.auth_mode = None;
+            // A genuinely new identity (see the concurrent test): this test
+            // exercises per-record credential state, not identity dedup.
+            undeclared.base_url = format!("{}/env", undeclared.base_url.trim_end_matches('/'));
             prefs.upsert_model(undeclared);
             for record in prefs.advanced.saved_models.iter_mut() {
                 record.credential_ref = Some(reference.clone());
