@@ -48,6 +48,23 @@ for (const source of saveModelBridgeSources) {
     'the save_model bridge must send the edit intent under the camelCase command key',
   );
 }
+// 编辑意图迁移钉(review P2):每个对既有记录的 saveModel 调用方都必须
+// 显式传 editIntent——漏传时两桥发 false,native 把它当 Add(身份命中
+// 幂等返回会丢掉这次编辑,身份无命中会重建已删记录)。
+const composerSharedSource = fs.readFileSync(
+  path.join(__dirname, '..', 'src', 'features', 'settings', 'composer-shared.jsx'),
+  'utf8',
+);
+assert.match(
+  composerSharedSource,
+  /bridge\.models\.saveModel\(next, \{ editIntent: true \}\)/,
+  'the composer effort editor must declare its edit of the selected existing model',
+);
+assert.doesNotMatch(
+  composerSharedSource,
+  /bridge\.models\.saveModel\(next\)/,
+  'no bare saveModel(next) call may remain in the composer effort editor',
+);
 // test_model_connection always resolves a serialized result object (the Rust
 // side maps transport/HTTP failures into the struct, including the 402
 // 'billing' code consumed via connectionMessages below); the FE normalizer

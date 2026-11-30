@@ -145,7 +145,11 @@ window.addEventListener('pinvou:chat-round-committed', (event) => {
         if (!bridge.available) { setOpen(false); return; }
         // 保存成功才收弹层；失败保留弹层以便展示 effortSaveError（否则错误渲染
         // 在已关闭的 popover 内不可达）。
-        bridge.models.saveModel(next)
+        // 显式编辑意图（review P2）：这里改的是「已选中的既有模型」——不带
+        // editIntent 时两桥都发 false，native 写入方把它当 Add：选中的 A 被
+        // 删且身份被重建为 B 时，无键身份命中会幂等返回 B 而丢掉所选档位；
+        // 身份无命中时甚至会重建已删除的 A。
+        bridge.models.saveModel(next, { editIntent: true })
           .then(() => { setOpen(false); setEffortSaveError(''); })
           .catch((error) => {
             const message = (error && error.message) ? error.message : t.saveModelFailed;
