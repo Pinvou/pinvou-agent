@@ -980,39 +980,6 @@ impl BackendInner {
         }
     }
 
-    /// Control lane, ENQUEUE-only: performs exactly the control arm of
-    /// [`Self::request_inner`] minus the reply wait — the sweep-plus-send
-    /// runs under the same registry guard (a request registering in that
-    /// window would otherwise queue ahead of the control request with a
-    /// clear flag), the mpsc send cannot block, and the caller gets the
-    /// reply receiver to await elsewhere. This is what keeps an emergency
-    /// cleanup's queue position bound to the moment the cleanup was
-    /// requested (see [`BackendRegistry::emergency_release`]): the
-    /// serialized worker executes it before anything enqueued later.
-    /// Returns the receiver plus the request's cancel flag so the awaiting
-    /// thread can reproduce the timeout arm of `request_inner`.
-    fn enqueue_control(
-        &self,
-        kind: BackendRequestKind,
-    ) -> Result<(Receiver<BackendResult>, Arc<AtomicBool>), ComputerUseError> {
-        let (reply_tx, reply_rx) = channel::<BackendResult>();
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let tx = self.ensure_sender()?;
-        let live = self.cancel_live_requests();
-        let sent = tx.send(BackendRequest {
-            kind,
-            reply: reply_tx,
-            cancelled: Arc::clone(&cancelled),
-            control: true,
-        });
-        drop(live);
-        sent.map_err(|_| {
-            self.mark_thread_dead();
-            ComputerUseError::unavailable("computer use backend thread died")
-        })?;
-        Ok((reply_rx, cancelled))
-    }
-
     /// Synchronous, NON-BLOCKING enqueue probe for the emergency cleanup
     /// (#897 review P2 round 2): the Stop/revoke command thread must never
     /// wait on the startup state lock, so this takes the live-cancels guard
@@ -1095,6 +1062,77 @@ impl BackendInner {
             self.mark_thread_dead();
         }
         outcome
+    }
+
+    /// The DETACHED cleanup arm's enqueue (it runs on the emergency-cleanup
+    /// thread, never a command thread — the blocking `ensure_sender` is
+    /// exactly what [`Self::try_enqueue_emergency_cleanup`] exists to keep
+    /// off Stop/revoke). r10: ONE live-cancels guard across all four sends,
+    /// the same sweep discipline as the atomic probe. The per-step
+    /// `enqueue_control` loop this replaces re-swept between sends, so a
+    /// re-granted session's `open_app` registering in the gap ahead of the
+    /// final `ReleaseOsGrant` send was latched by THAT sweep and rejected
+    /// as cancelled once the cleanup gate opened — a spurious cancel the
+    /// single-guard arm never produces on the identical interleaving
+    /// (fail-closed and retry-recovers, but timing-dependent, and the two
+    /// lanes disagreed). A send failure still reports the honest
+    /// dead-thread error and marks the thread dead (after the guards drop
+    /// — `mark_thread_dead` takes the state lock), matching the per-step
+    /// loop's tolerance; the caller releases the reservation immediately
+    /// in that case (only MouseUps can be missing — `ReleaseOsGrant` is
+    /// the final send, so no release ordering is left unprotected).
+    fn enqueue_emergency_cleanup_locked(
+        &self,
+    ) -> Result<Vec<PendingEmergencyStep>, ComputerUseError> {
+        let tx = self.ensure_sender()?;
+        let live = self.cancel_live_requests();
+        let mut steps = Vec::new();
+        let mut dead = false;
+        for (kind, step) in [
+            (
+                BackendRequestKind::MouseUp {
+                    button: MouseButton::Left,
+                },
+                EmergencyCleanupStep::MouseUp,
+            ),
+            (
+                BackendRequestKind::MouseUp {
+                    button: MouseButton::Right,
+                },
+                EmergencyCleanupStep::MouseUp,
+            ),
+            (
+                BackendRequestKind::MouseUp {
+                    button: MouseButton::Middle,
+                },
+                EmergencyCleanupStep::MouseUp,
+            ),
+            (
+                BackendRequestKind::ReleaseOsGrant,
+                EmergencyCleanupStep::ReleaseOsGrant,
+            ),
+        ] {
+            let (reply_tx, reply_rx) = channel::<BackendResult>();
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let sent = tx.send(BackendRequest {
+                kind,
+                reply: reply_tx,
+                cancelled: Arc::clone(&cancelled),
+                control: true,
+            });
+            match sent {
+                Ok(()) => steps.push((step, reply_rx, cancelled)),
+                Err(_) => dead = true,
+            }
+        }
+        drop(live);
+        if dead {
+            self.mark_thread_dead();
+            return Err(ComputerUseError::unavailable(
+                "computer use backend thread died",
+            ));
+        }
+        Ok(steps)
     }
 
     /// Control lane: identical to [`Self::request`] but it deliberately
@@ -1335,40 +1373,12 @@ impl BackendHandle {
     /// [`spawn_emergency_cleanup`] for why the enqueue must happen at
     /// revoke/stop time instead of on the detached thread (#897 review P2).
     fn enqueue_emergency_cleanup(&self) -> Result<Vec<PendingEmergencyStep>, ComputerUseError> {
-        let mut steps = Vec::new();
-        let mut first_err = None;
-        for button in [MouseButton::Left, MouseButton::Right, MouseButton::Middle] {
-            match self
-                .inner
-                .enqueue_control(BackendRequestKind::MouseUp { button })
-            {
-                Ok((reply, cancelled)) => {
-                    steps.push((EmergencyCleanupStep::MouseUp, reply, cancelled));
-                }
-                Err(error) => {
-                    if first_err.is_none() {
-                        first_err = Some(error);
-                    }
-                }
-            }
-        }
-        match self
-            .inner
-            .enqueue_control(BackendRequestKind::ReleaseOsGrant)
-        {
-            Ok((reply, cancelled)) => {
-                steps.push((EmergencyCleanupStep::ReleaseOsGrant, reply, cancelled));
-            }
-            Err(error) => {
-                if first_err.is_none() {
-                    first_err = Some(error);
-                }
-            }
-        }
-        match first_err {
-            Some(error) => Err(error),
-            None => Ok(steps),
-        }
+        // r10: one live-cancels guard across all four sends — see
+        // `BackendInner::enqueue_emergency_cleanup_locked` for why the
+        // per-step `enqueue_control` loop this replaces could spuriously
+        // cancel a re-granted session's open that registered between two
+        // sweeps.
+        self.inner.enqueue_emergency_cleanup_locked()
     }
 
     /// Non-blocking probe variant of [`Self::enqueue_emergency_cleanup`]:
@@ -1746,6 +1756,15 @@ fn spawn_emergency_cleanup(handle: BackendHandle) {
 /// [`spawn_emergency_cleanup`] with a completion callback (the app-exit
 /// harvest's done signal). `done` runs once the replies resolved — or
 /// immediately when there is nothing to enqueue.
+///
+/// r10: `done` is carried by [`DoneOnceGuard`] and both detached waiters
+/// spawn via `thread::Builder` (whose `spawn` REPORTS failure instead of
+/// panicking like `thread::spawn`). A spawn failure (thread exhaustion /
+/// OOM) drops the closure with the guard inside, whose `Drop` fires
+/// `done` and whose arm releases the reservation — the old bare
+/// `thread::spawn` panicked AFTER the reservation was armed, wedging the
+/// handle (every later `open_app` of it parks until its 700 s budget)
+/// and aborting the caller's cleanup chain mid-loop.
 fn spawn_emergency_cleanup_with_done(handle: BackendHandle, done: impl FnOnce() + Send + 'static) {
     handle.cancel_all_registered_flags();
     // (#897 review P2 round 3) Arm the reservation BEFORE the probe: the
@@ -1758,10 +1777,11 @@ fn spawn_emergency_cleanup_with_done(handle: BackendHandle, done: impl FnOnce() 
     // parking loop; the release that reaches zero also wakes an idle
     // worker so parked opens drain without waiting for other traffic.
     handle.inner.acquire_cleanup_reservation();
+    let mut done = DoneOnceGuard::new(done);
     match handle.try_enqueue_emergency_cleanup() {
         EmergencyEnqueue::NeverStarted => {
             handle.inner.release_cleanup_reservation();
-            done();
+            done.fire();
         }
         EmergencyEnqueue::Enqueued(steps) => {
             // (r9 MAJOR) The reservation releases only AFTER the replies
@@ -1780,11 +1800,29 @@ fn spawn_emergency_cleanup_with_done(handle: BackendHandle, done: impl FnOnce() 
             // fast serialized ops in the healthy case; the parked caller's
             // own budget timeout still bounds the pathological one, and a
             // stop-swept open skips at dequeue either way).
-            std::thread::spawn(move || {
+            let inner = Arc::clone(&handle.inner);
+            let spawned = std::thread::Builder::new().spawn(move || {
                 await_emergency_steps(steps);
                 handle.inner.release_cleanup_reservation();
-                done();
+                done.fire();
             });
+            if let Err(error) = spawned {
+                // Thread exhaustion / OOM: the closure — with the done
+                // guard inside — was dropped, so `done` already fired.
+                // Nothing awaits the queued steps' replies now, but the
+                // worker answers every dequeued request regardless and a
+                // dropped reply sender resolves as Disconnected. Release
+                // the reservation rather than park this handle's opens
+                // forever: with no waiter, nobody would ever release it.
+                // This reopens the r9 ordering window (a parked open may
+                // resume before the queued `ReleaseOsGrant` is answered)
+                // in a process that cannot even spawn a thread — a
+                // permanently wedged handle is the worse outcome, and the
+                // kill-on-close job still ends the recorded apps at
+                // session teardown.
+                eprintln!("[computer_use] emergency cleanup waiter spawn failed: {error}");
+                inner.release_cleanup_reservation();
+            }
         }
         EmergencyEnqueue::Deferred => {
             // The state mutex is busy (an action or a startup holds it) or
@@ -1797,7 +1835,8 @@ fn spawn_emergency_cleanup_with_done(handle: BackendHandle, done: impl FnOnce() 
             // requests have been enqueued AND answered (same r9 release
             // discipline as the Enqueued arm — a release at enqueue time
             // alone does not order against the still-queued requests).
-            std::thread::spawn(move || {
+            let inner = Arc::clone(&handle.inner);
+            let spawned = std::thread::Builder::new().spawn(move || {
                 let enqueued = handle.enqueue_emergency_cleanup();
                 match enqueued {
                     Ok(steps) => {
@@ -1805,15 +1844,53 @@ fn spawn_emergency_cleanup_with_done(handle: BackendHandle, done: impl FnOnce() 
                         handle.inner.release_cleanup_reservation();
                     }
                     Err(error) => {
-                        // Nothing was enqueued, so there is no ordering to
-                        // carry — release immediately so parked opens drain.
+                        // Nothing was enqueued, so there is no ordering
+                        // to carry — release immediately so parked
+                        // opens drain.
                         eprintln!("[computer_use] emergency cleanup enqueue failed: {error}");
                         handle.inner.release_cleanup_reservation();
                     }
                 }
-                done();
+                done.fire();
             });
+            if let Err(error) = spawned {
+                // The enqueue lived inside the dropped closure: no cleanup
+                // request was sent, so the recorded apps are not wound
+                // down on this path — the kill-on-close job and the
+                // session-end Drop remain the backstops. Release so parked
+                // opens drain; `done` fired via the dropped guard.
+                eprintln!("[computer_use] emergency cleanup thread spawn failed: {error}");
+                inner.release_cleanup_reservation();
+            }
         }
+    }
+}
+
+/// Fire-once wrapper that fires on drop: the detached cleanup waiter owns
+/// it, so a thread-spawn failure (which drops the closure unrun) still
+/// signals the app-exit harvest instead of silently consuming one of its
+/// completions (r10).
+struct DoneOnceGuard {
+    done: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl DoneOnceGuard {
+    fn new(done: impl FnOnce() + Send + 'static) -> Self {
+        Self {
+            done: Some(Box::new(done)),
+        }
+    }
+
+    fn fire(&mut self) {
+        if let Some(done) = self.done.take() {
+            done();
+        }
+    }
+}
+
+impl Drop for DoneOnceGuard {
+    fn drop(&mut self) {
+        self.fire();
     }
 }
 
@@ -3599,15 +3676,16 @@ mod tests {
     /// still executing the queued control requests — lets a post-revoke
     /// open run BEFORE the queued-but-unconsumed `ReleaseOsGrant` is
     /// dequeued, and the stale grant's wind-down take() then terminates an
-    /// app the NEW grant opened. The reachable windows are the gaps after
-    /// the last cancel sweep and before the release (the Deferred
-    /// fallback's own enqueue_control sweeps cancel an earlier-parked
-    /// open, but the probe-sent Enqueued arm and the post-final-sweep gap
-    /// have no such net). This test pins the contract deterministically:
-    /// while the worker is provably blocked INSIDE the first queued
-    /// mouse_up, the count must still be armed, a mid-cleanup open must
-    /// not execute ahead of the release, and the drained open must trail
-    /// the release in the journal.
+    /// app the NEW grant opened. The reachable window is the gap after
+    /// the cancel sweep and before the release (r10 unified the Deferred
+    /// fallback's enqueue into the same one-sweep discipline as the
+    /// probe-sent Enqueued arm — the per-step `enqueue_control`
+    /// re-sweeps that used to also latch an open registering BETWEEN
+    /// sends are gone; that divergence was its own bug). This test pins
+    /// the contract deterministically: while the worker is provably
+    /// blocked INSIDE the first queued mouse_up, the count must still be
+    /// armed, a mid-cleanup open must not execute ahead of the release,
+    /// and the drained open must trail the release in the journal.
     #[test]
     fn released_reservation_cannot_let_a_parked_open_jump_the_queued_release() {
         let journal = Arc::new(Mutex::new(Vec::<String>::new()));

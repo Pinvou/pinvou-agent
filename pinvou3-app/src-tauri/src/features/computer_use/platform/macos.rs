@@ -1348,6 +1348,15 @@ struct TreeWriter {
     next_index: u32,
     remaining: u32,
     truncated: bool,
+    /// The walk returned at the depth limit (descendants at the limit were
+    /// not explored). The depth-limit return is free of attribute reads —
+    /// whether the unexplored subtree has children is unknown — so this
+    /// flags "not explored beyond max_depth" rather than a positive
+    /// omission, the same semantics the shared footer's depth line
+    /// reports for the Windows stacks (r10: without the flag a deep tree
+    /// was cut silently, the only truncation shape the macOS footer never
+    /// disclosed).
+    truncated_by_depth: bool,
     /// Overall traversal deadline (absolute instant). The per-call message
     /// timeout only bounds a single IPC; the total for hundreds of nodes
     /// needs its own bound, otherwise the worker thread can be pinned for a
@@ -1469,6 +1478,11 @@ fn write_tree_node(
         return Ok(());
     }
     if depth >= max_depth {
+        // Descendants beyond the caller's depth budget are not explored
+        // (reading their children would cost the attribute read this early
+        // return exists to skip); flag it so the payload's footer discloses
+        // the depth cut instead of ending silently (r10).
+        writer.truncated_by_depth = true;
         return Ok(());
     }
     match ax_array(element, &names.children) {
@@ -2192,6 +2206,7 @@ impl ComputerUseBackend for MacosComputerUseBackend {
             next_index: 0,
             remaining: max_nodes,
             truncated: false,
+            truncated_by_depth: false,
             // Aggregate deadline: hundreds of nodes × multiple attribute
             // reads have a worst-case total far beyond a single message
             // timeout.
@@ -2225,6 +2240,22 @@ impl ComputerUseBackend for MacosComputerUseBackend {
                 "... (truncated after {} nodes: {reason}; {advice})",
                 writer.next_index
             );
+        }
+        if writer.truncated_by_depth {
+            // The depth cut gets its own footer line — the r5-era shared
+            // footer's contract (helpers::append_tree_truncation_footers),
+            // which this stack's inline footer mirrors (its node line
+            // carries the reason triage the shared builder has no room
+            // for). Below the depth ceiling, raising max_depth is real
+            // advice; at the ceiling it is accepted-then-clamped, the
+            // same wording the shared builder uses (r10 — the depth cut
+            // used to end the payload silently).
+            let depth_advice = if max_depth >= super::helpers::MAX_TREE_DEPTH {
+                "this stack's hard ceiling; larger max_depth values are accepted but clamped to this same ceiling here"
+            } else {
+                "pass a larger max_depth to see more"
+            };
+            let _ = writeln!(out, "... (truncated by depth — {depth_advice})");
         }
         Ok(out)
     }
