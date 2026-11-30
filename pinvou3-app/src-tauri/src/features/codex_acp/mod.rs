@@ -5388,11 +5388,19 @@ impl AcpPool {
                 // the load-ERROR fallback or the fresh path, and the
                 // initialize-timeout arm, used to land here with a live
                 // bridge whose buffered events flushed only via Drop — those
-                // paths now settle through their own bridge and flush before
-                // returning Err (see `spawn_session` / `new_acp_session`),
-                // so this arm's bridgeless settle covers exactly the paths
-                // that fail before the EventBridge exists, where there is
-                // genuinely no journal/seq surface).
+                // paths now flush their journal through their own bridge
+                // before returning Err (see `spawn_session` /
+                // `new_acp_session`). r18 precision note: only the flush
+                // half is wired on the `session/new` arms — they do NOT
+                // settle pending cards through the live bridge (no
+                // permission_resolved/elicitation_resolved round-trips),
+                // so a peer that registered cards inside that window still
+                // settles via THIS bridgeless arm: maps are cleaned, but no
+                // journal entries are written and the card stays visible
+                // until the next info refresh. Wiring the settle there is
+                // the symmetry follow-up; this arm remains the honest
+                // backstop for every path that fails before the
+                // EventBridge exists.
                 self.cancel_runtime_pending_cards(session_id, None).await;
                 diagnostics::write(
                     &operation_id,

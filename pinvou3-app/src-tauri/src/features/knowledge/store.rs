@@ -508,11 +508,13 @@ impl Store {
                 ));
             }
             w.execute_batch("PRAGMA synchronous = NORMAL;")?;
-            // A steady-state store may still carry the old-shape files_au:
-            // any store stamped v5 by a binary built before the WHEN upgrade
-            // landed in this tree (the DDL batch it ran never contained the
-            // replacement, and this branch skips the batch, so nothing else
-            // reaches existing stores). Identify the old shape with a
+            // A steady-state store may still carry an old-shape files_au:
+            // in practice v5 is born with the replacement already in its DDL
+            // batch (the stamp and the column land in the same migration, so
+            // no binary can produce a v5 store that never ran the WHEN
+            // clause), which makes this probe defensive only — it exists so
+            // a future migration split that skips the batch cannot strand an
+            // old-shape trigger. Identify the old shape with a
             // read-only probe (sqlite_master.sql without the WHEN clause)
             // and run the replacement when the trigger is missing or
             // wrong-shaped —
