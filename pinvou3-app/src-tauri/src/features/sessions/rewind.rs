@@ -1223,8 +1223,11 @@ mod tests {
 
     /// 隔离家目录 + 已启动 store 的测试夹具（r18 评审：precheck 的行为
     /// 牙——此前只有装配位置钉，改值/删检查全绿穿过）。
-    fn isolated_home() -> (crate::platform::test_support::EnvRestore,
-                           std::sync::MutexGuard<'static, ()>, std::path::PathBuf) {
+    fn isolated_home() -> (
+        crate::platform::test_support::EnvRestore,
+        std::sync::MutexGuard<'static, ()>,
+        std::path::PathBuf,
+    ) {
         let (lock, env) = crate::platform::test_support::locked_env(&["PINVOU3_HOME"]);
         let tmp = std::env::temp_dir().join(format!(
             "pinvou3-rewind-precheck-test-{}",
@@ -1251,8 +1254,7 @@ mod tests {
     #[test]
     fn precheck_refuses_an_oversized_tail_before_any_disk_change() {
         let (_env, _lock, tmp) = isolated_home();
-        let store = SessionStore::boot_with_scheduled_root(tmp.join("scheduled"))
-            .expect("boot");
+        let store = SessionStore::boot_with_scheduled_root(tmp.join("scheduled")).expect("boot");
         let session = store
             .create_new("/model".into(), None, std::env::temp_dir())
             .expect("create");
@@ -1297,8 +1299,7 @@ mod tests {
     #[test]
     fn precheck_refuses_when_the_projected_map_exceeds_the_budget() {
         let (_env, _lock, tmp) = isolated_home();
-        let store = SessionStore::boot_with_scheduled_root(tmp.join("scheduled"))
-            .expect("boot");
+        let store = SessionStore::boot_with_scheduled_root(tmp.join("scheduled")).expect("boot");
         // 五条单记录填充会话：每条 ~6.9 MB 序列化 ×5 ≈ 34.5 MB > 32 MiB
         // 预算（33_554_432），且每条自身低于 8 MiB 单条上限。
         let path = rewound_turns_path();
