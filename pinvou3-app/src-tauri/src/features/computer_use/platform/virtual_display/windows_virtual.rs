@@ -162,7 +162,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, HTBOTTOM, HTBOTTOMLEFT,
     HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTCLOSE, HTERROR, HTHSCROLL, HTLEFT, HTMAXBUTTON, HTMENU,
     HTMINBUTTON, HTNOWHERE, HTRIGHT, HTSYSMENU, HTTOP, HTTOPLEFT, HTTOPRIGHT, HTTRANSPARENT,
-    HTVSCROLL, IsIconic, IsWindowVisible, MF_BYCOMMAND, MF_DISABLED, MF_GRAYED,
+    HTVSCROLL, IsIconic, IsWindow, IsWindowVisible, MF_BYCOMMAND, MF_DISABLED, MF_GRAYED,
     PW_RENDERFULLCONTENT, PostMessageW, SC_CLOSE, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE,
     SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SMTO_ABORTIFHUNG,
     SendMessageTimeoutW, SetForegroundWindow, WM_CHAR, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK,
@@ -3375,11 +3375,14 @@ impl WindowsVirtualDesktopBackend {
     /// r10 probe-miss cache: a probe that returns zero has demonstrated the
     /// target thread cannot answer within [`NC_HITTEST_TIMEOUT_MS`]. The
     /// result is memoized per target window for [`NC_PROBE_MISS_TTL_MS`]:
-    /// until it expires (or the window answers a later probe) the same
-    /// client degrade is returned WITHOUT re-paying the full wait — a
-    /// busy-but-alive app no longer taxes every action of a scripted
-    /// sequence. A successful probe clears the entry first, so a recovered
-    /// window regains NC routing on its very next action.
+    /// while an entry is fresh the same client degrade is returned WITHOUT
+    /// re-paying the full wait, and NO probe runs at all in that window —
+    /// so a window that recovers mid-TTL is re-probed on the first action
+    /// after the entry expires, not sooner. A probe that actually runs
+    /// (after expiry, or on a window with no fresh entry) records its
+    /// outcome in the entry's place, restoring NC routing immediately on
+    /// success — a busy-but-alive app no longer taxes every action of a
+    /// scripted sequence either way.
     unsafe fn nc_zone_of(&mut self, window: HWND, x: i32, y: i32) -> u32 {
         // The cached leg: routing and receipt behavior are identical to the
         // timeout arm below (client posts, no swallowed-click warning) —
@@ -3414,11 +3417,20 @@ impl WindowsVirtualDesktopBackend {
 
     /// Whether `window`'s last probe timed out inside the
     /// [`NC_PROBE_MISS_TTL_MS`] window; an expired entry is dropped so a
-    /// long-lived handle cannot pin a stale misroute forever.
+    /// long-lived handle cannot pin a stale misroute forever. A fresh
+    /// entry answers only while the HWND still names a live window: the
+    /// OS recycles HWND values, and a new window reusing the value inside
+    /// the TTL must not inherit a degrade it never earned (r11 — the
+    /// guard costs one non-blocking user32 lookup; a dead target fails
+    /// the follow-up probe immediately instead of waiting it out).
     fn nc_probe_recently_timed_out(&mut self, window: HWND) -> bool {
         let key = window.0 as isize;
         match self.nc_probe_misses.get(&key) {
-            Some(at) if at.elapsed() < Duration::from_millis(NC_PROBE_MISS_TTL_MS) => true,
+            Some(at) if at.elapsed() < Duration::from_millis(NC_PROBE_MISS_TTL_MS) => {
+                // SAFETY: read-only handle-validity query on a window from
+                // the attached worker's own hit-test walk; no state changes.
+                unsafe { IsWindow(window) }.as_bool()
+            }
             _ => {
                 self.nc_probe_misses.remove(&key);
                 false
@@ -3564,11 +3576,11 @@ impl WindowsVirtualDesktopBackend {
             }
             match nc_zone_delivery(zone) {
                 NcZoneDelivery::ChromeButton => {
-                    // The style gates run per press (like NC_DoButton, the
-                    // style was snapshotted before the loop — a multi-click
-                    // on a button whose window changed style mid-sequence
-                    // is churn the multi-click warning below already
-                    // discloses). None = the OS button tracking would
+                    // The style gates re-run on each press against a style
+                    // snapshot taken before the loop (like NC_DoButton): a
+                    // multi-click on a button whose window changed style
+                    // mid-sequence is churn the multi-click warning below
+                    // already discloses. None = the OS button tracking would
                     // ignore this press (missing WS_MINIMIZEBOX/
                     // WS_MAXIMIZEBOX/WS_SYSMENU): refuse, don't synthesize
                     // a command real input could never fire.
@@ -4782,8 +4794,10 @@ impl ComputerUseBackend for WindowsVirtualDesktopBackend {
         // drives the Linux stack's wind-down). What Stop must undo is the
         // apps the agent OPENED: each recorded spawn process is terminated
         // BY HANDLE (no pid-recycling ambiguity) with no grace period —
-        // unsaved work inside those apps is lost, the same group-kill
-        // honesty the Linux stack discloses. Only the recorded ROOT
+        // unsaved work inside those apps is lost, the same no-grace
+        // honesty the Linux stack's group kill discloses (the mechanisms
+        // differ: Linux kills each recorded child's tree, this stack
+        // terminates the recorded roots). Only the recorded ROOT
         // processes are terminated: `TerminateProcess` does not reach the
         // processes an opened app spawned on its own, so those keep running
         // until the session is torn down (the kill-on-close job reclaims
@@ -6225,6 +6239,55 @@ mod tests {
              SendMessageTimeoutW (the probe call; production-only cut): a \
              revert to unbounded SendMessageW stalls the action behind a \
              wedged app"
+        );
+        // The r10 probe-miss cache: the r11 review found it was the one
+        // fixwave behavior with NO pin — deleting the cached early return
+        // (or the bookkeeping) compiled clean and passed every gate, so a
+        // silent revert of the every-action 200ms tax was all-green. The
+        // needles below pin the whole cache shape (single-line tokens per
+        // the CRLF rule above).
+        assert_eq!(
+            src.matches("const NC_PROBE_MISS_TTL_MS").count(),
+            1,
+            "the cache TTL constant must exist exactly once (r10/r11)"
+        );
+        assert_eq!(
+            src.matches("const NC_PROBE_MISS_CACHE_CAP").count(),
+            1,
+            "the cache capacity constant must exist exactly once (r10/r11)"
+        );
+        assert_eq!(
+            src.matches("nc_probe_misses: HashMap<isize, Instant>")
+                .count(),
+            1,
+            "the worker-private miss map must exist exactly once (r10/r11)"
+        );
+        assert_eq!(
+            src.matches("nc_probe_recently_timed_out(").count(),
+            2,
+            "definition + the single cached-early-return consumer: deleting \
+             the call re-pays the full probe wait on EVERY action against a \
+             busy-but-alive window (the r10 performance regression) (r11)"
+        );
+        assert_eq!(
+            src.matches("nc_probe_note_timeout(").count(),
+            2,
+            "definition + the timeout bookkeeping call: without the record, \
+             the cache never fills and the TTL bound is dead code (r11)"
+        );
+        assert_eq!(
+            src.matches("nc_probe_note_success(").count(),
+            2,
+            "definition + the success bookkeeping call: a window that \
+             answers again must leave the miss cache immediately, or its \
+             next zone change waits out a stale client degrade (r11)"
+        );
+        assert_eq!(
+            src.matches("unsafe { IsWindow(window) }.as_bool()").count(),
+            1,
+            "the HWND-reuse guard on the cached leg (r11): the OS recycles \
+             HWND values, so a fresh entry must answer only while the \
+             handle still names a live window"
         );
         assert_eq!(
             src.matches("self.post(target, message, zone as usize, lparam)")
