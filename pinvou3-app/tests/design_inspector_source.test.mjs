@@ -33,10 +33,31 @@ assert.match(region, /id="design-changes-log-body"/, 'collapsible body id must m
 
 // Full-length values ride in title (CSS truncate alone leaves long edits
 // reachable-but-unreadable now the slices are gone).
+// r17 G-4 refactor: the full value is computed once as `fullValue` and
+// rides in both title and aria-label; the pin below holds each face.
 assert.match(
   region,
-  /title=\{`\$\{change\.oldValue \|\| ''\} -> \$\{change\.newValue \|\| ''\}`\}/,
+  /const fullValue = \`\$\{change\.oldValue \|\| ''\} -> \$\{change\.newValue \|\| ''\}\`;/,
+  'each row must compute the full old -> new values (clipping must not lose the payload)',
+);
+assert.match(
+  region,
+  /title=\{fullValue\}/,
   'each row must carry the full old -> new values in its title',
+);
+// Keyboard/screen-reader reachability of the clipped value (r17 review
+// G-4): a pointer-only title leaves a keyboard-only user the truncated
+// line; the row must be focusable and expose the full value as its
+// accessible name.
+assert.match(
+  region,
+  /tabIndex=\{0\}/,
+  'each change-log row must be keyboard-focusable',
+);
+assert.match(
+  region,
+  /aria-label=\{fullValue\}/,
+  'each row must expose the full old -> new values as its accessible name',
 );
 
 // --- The element snapshot's `text` must stay FULL: the inspector's editable

@@ -5,7 +5,7 @@
 
 import '../../shared/chunked-file-upload.js';
 
-// 附件 20 MB 线上限的前端镜像(后端 file_ingest::MAX_FILE_BYTES;chunked-file-upload.js
+// 附件 50 MB 线上限的前端镜像(后端 file_ingest::MAX_FILE_BYTES;chunked-file-upload.js
 // 的 MAX_FILE_BYTES 是同一常量,web_access 契约测试锁定该字面量)。粘贴图先比 file.size
 // 再 FileReader:超限大图不再物化成整份 number[] 字节副本后才被后端拒。
 const { MAX_FILE_BYTES: PASTE_IMAGE_MAX_BYTES } = globalThis.PinvouChunkedFileUpload;

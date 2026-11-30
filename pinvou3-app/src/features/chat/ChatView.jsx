@@ -3880,7 +3880,7 @@ const ToolWelcomeCard = ({ toolId, t, onSend }) => {
               }
             } catch (pasteError) {
               // Per-image contract unchanged: one failed read is dropped, the rest proceed.
-              // The shared reader's 20 MB size pre-check rejects oversized pastes before any
+              // The shared reader's 50 MB size pre-check rejects oversized pastes before any
               // byte is read (device_upload_too_large code); the localized limit copy goes to
               // the same inline system-item lane the addPasteImage backend path uses for its
               // own rejections (the declared notifyPasteRejected attachments method) — a

@@ -3,7 +3,7 @@ import '../../shared/chunked-file-upload.js';
 const { MAX_FILE_BYTES: ATTACHMENT_MAX_FILE_BYTES } = globalThis.PinvouChunkedFileUpload;
 
 // The localized fileTooLarge copy takes the MB figure as an argument (same
-// shape as the skill-store zipTooLarge copy) so the "20 MB" users see cannot
+// shape as the skill-store zipTooLarge copy) so the "50 MB" users see cannot
 // drift from the cap it describes — the browser preflight mirror of
 // file_ingest::MAX_FILE_BYTES, locked as a literal by the web_access contract
 // test. Derive it once here and inject it at render time.

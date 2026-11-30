@@ -46,6 +46,17 @@ assert.match(
   /if \(windowState\.changes !== changes\) \{\s*setWindowState\(\{ changes, count: REWIND_FILE_LIST_INITIAL_ROWS \}\);\s*\}/,
   'the window must reset to the initial batch when the change set changes',
 );
+// Reachability (r17 review G-3): gating the expander off the rendered
+// path (`{false && hidden > 0 && (...)}`) kept every shape pin above
+// green because they match dead source text — verified empirically.
+// The conditional must therefore hold the button element itself with
+// its batched updater: `{hidden > 0 && (<button ... EXPAND_STEP ...}`,
+// matched as one chain so a detached or gated-off control fails.
+assert.match(
+  source,
+  /\{\s*hidden\s*>\s*0\s*&&\s*\(\s*<button[\s\S]{0,400}?REWIND_FILE_LIST_EXPAND_STEP/,
+  'the expander button must be rendered by the hidden>0 conditional with its batched updater (a gated-off or detached control is unreachable)',
+);
 const resetPos = source.indexOf('if (windowState.changes !== changes)');
 const returnPos = source.indexOf('if (!changes.length) return null;');
 assert.ok(resetPos >= 0 && returnPos > resetPos, 'the reset must precede the early return');

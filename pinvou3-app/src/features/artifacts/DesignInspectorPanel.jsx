@@ -627,14 +627,26 @@ const DesignInspectorPanel = ({ t, selectedElement, changes = EMPTY_CHANGES, onA
                 {Object.values(groupedChanges).map((group) => (
                   <div key={group.key} className="rounded-[8px] p-2 bg-white dark:bg-white/[0.04]">
                     <div className="mb-1 truncate font-semibold">{group.label} · {group.items.length}</div>
-                    {group.items.map((change) => (
-                      // Full-length values ride in title: CSS truncate alone
-                      // leaves a long text edit reachable-but-unreadable now
-                      // the slices are gone.
-                      <div key={change.id} className="truncate" title={`${change.oldValue || ''} -> ${change.newValue || ''}`}>
-                        {change.type === 'text' ? L.diChangeTypeText : change.property}: {change.oldValue || L.diEmpty} -&gt; {change.newValue || L.diEmpty}
-                      </div>
-                    ))}
+                    {group.items.map((change) => {
+                      // Full-length values ride in title AND aria-label, and
+                      // the row is keyboard-focusable: CSS truncate alone left
+                      // a long text edit reachable-but-readable only to
+                      // pointer users (title shows on hover, not focus —
+                      // r17 review G-4). The outline marks focus for
+                      // keyboard users the way the kb collection card does.
+                      const fullValue = `${change.oldValue || ''} -> ${change.newValue || ''}`;
+                      return (
+                        <div
+                          key={change.id}
+                          className="truncate rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0B57D0]/60"
+                          tabIndex={0}
+                          aria-label={fullValue}
+                          title={fullValue}
+                        >
+                          {change.type === 'text' ? L.diChangeTypeText : change.property}: {change.oldValue || L.diEmpty} -&gt; {change.newValue || L.diEmpty}
+                        </div>
+                      );
+                    })}
                   </div>
                 ))}
               </div>
