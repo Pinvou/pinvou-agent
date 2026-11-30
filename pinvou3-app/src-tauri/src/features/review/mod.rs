@@ -449,7 +449,16 @@ fn read_prior_ledger(
     current_pos: u64,
 ) -> Option<Vec<PinvouIssue>> {
     let path = crate::platform::paths::session_pinvou_reviews(session_id);
-    let txt = std::fs::read_to_string(path).ok()?;
+    // Bounded like the module's other private-state reads (r17 review):
+    // the ledger grows one entry per settle and the frontend writer never
+    // trims it, so this was the summon lane's last unbounded read. The
+    // hardened primitive adds the regular-file/no-follow gate and re-checks
+    // the 16 MiB state-file cap past the open-time gate; over-cap or
+    // unreadable degrades to None per the documented silent-degrade
+    // semantics above (a wedged ledger cannot block the summon, and the
+    // next settle's overwrite still heals it).
+    let bytes = crate::platform::filesystem::read_private_data_file_bytes(&path).ok()?;
+    let txt = String::from_utf8(bytes).ok()?;
     let arr: Vec<Value> = serde_json::from_str(&txt).ok()?;
     ledger_from_entries(&arr, artifact_path, current_pos)
 }
@@ -3850,6 +3859,21 @@ mod tests {
             "the hard read cap must be wired into latest_artifact_file's \
              Take-limited read; deleting it re-opens the unbounded read \
              (r9 review m8, ported to the Take-limited successor)"
+        );
+    }
+
+    /// r17 审：召唤 lane 的账目 sidecar 读取必须有界（`pinvou_reviews.json`
+    /// 每 settle 增一条、前端写入侧不裁剪——本模块最后一个无界读）。钉在
+    /// 生产区的硬化读取调用上（删调用=红），与上一钉同一形态。
+    #[test]
+    fn prior_ledger_read_stays_capped() {
+        let source = include_str!("mod.rs");
+        let prod_end = source.find("mod tests {").expect("tests module present");
+        assert!(
+            source[..prod_end].contains("read_private_data_file_bytes(&path).ok()"),
+            "read_prior_ledger must go through the hardened capped read; \
+             reverting it to an unbounded read_to_string re-opens the \
+             summon lane's unbounded sidecar read (r17 review K-1)"
         );
     }
 
