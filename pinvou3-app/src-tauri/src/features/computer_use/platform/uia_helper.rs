@@ -62,7 +62,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use super::super::types::{ComputerUseError, ElementInfo, UiTreeOptions};
 use super::helpers::{MAX_TREE_DEPTH, MAX_TREE_NODES, append_tree_truncation_footers, tree_budget};
-use super::uia_helper_protocol::{Op, READY_LINE, Request, Response, WireElement, decode_line};
+use super::uia_helper_protocol::{
+    MAX_LINE_BYTES, Op, READY_LINE, Request, Response, WireElement, decode_line,
+};
 use super::virtual_display::windows_virtual::{
     TREE_TOP_LEVEL_CAP, deepest_window_at, desktop_target_path, is_shell_window_class,
     launch_suspended_in_job, walk_visible_toplevels, window_class_name,
@@ -93,26 +95,16 @@ const HELPER_ELEMENT_TIMEOUT_MS: u64 = 5_000;
 /// doc's residual note).
 const HELPER_TREE_WALK_CANCEL: Option<&std::sync::atomic::AtomicBool> = None;
 /// Framing containment on the NDJSON pipe, BOTH directions: one line is
-/// bounded by [`MAX_LINE_BYTES`]. The honest bound math (r7 correction —
-/// the old "~0.8 MiB / ~20%" assumed 3-byte CJK chars and no escaping): a
-/// worst-case tree row is ~480 bytes — depth-24 indent (48) + index (7) +
-/// quoted name where `sanitize_name`'s 80-CHAR cap admits up to 320 UTF-8
-/// bytes (4-byte astral chars) + Debug control-type (~15) + rect (~45) +
-/// flags (~36) — and JSON escaping can grow a row further (backslashes
-/// double; newlines fold). At the 2000-node ceiling that is ~0.9–0.96 MiB:
-/// the honest tree still fits under 1 MiB, but the headroom is
-/// single-digit percent, so raising `MAX_NAME_CHARS`, the depth cap, or
-/// the node cap REQUIRES re-deriving this bound (a silent bump starts
-/// classifying healthy helpers as framing corruption — kill + cooldown +
-/// degrade). A longer (or delimiter-less) line means the framing is
-/// corrupt or hostile: the reader stops and the client is torn down as a
-/// transport failure instead of streaming an unbounded allocation into
-/// memory. The limit re-arms PER LINE (a fresh `Take` per read, r6):
-/// `io::Take` bounds the TOTAL bytes across the reader it wraps, so a
-/// reader-lifetime `take` would kill a healthy helper once ~1 MiB of
-/// responses had crossed the pipe — several full-budget trees into a
-/// session.
-const MAX_LINE_BYTES: u64 = 1 << 20;
+/// bounded by [`MAX_LINE_BYTES`] (defined in the platform-independent
+/// protocol module next to the types it bounds, where its worst-case
+/// arithmetic is pinned by a Linux-runnable test). A longer (or
+/// delimiter-less) line means the framing is corrupt or hostile: the
+/// reader stops and the client is torn down as a transport failure
+/// instead of streaming an unbounded allocation into memory. The limit
+/// re-arms PER LINE (a fresh `Take` per read, r6): `io::Take` bounds the
+/// TOTAL bytes across the reader it wraps, so a reader-lifetime `take`
+/// would kill a healthy helper once ~1 MiB of responses had crossed the
+/// pipe — several full-budget trees into a session.
 
 // ── helper-side loop (runs in the re-spawned process on the hidden desktop) ──
 
@@ -283,10 +275,18 @@ fn helper_tree(
         // cross-process `element_from_handle` bind for a `write_tree_node`
         // that returns immediately — up to cap−1 wasted COM round trips
         // (~1-5 ms each) per query when a foreground window consumes the
-        // whole budget. Stop here; the footers below already declare the
-        // truncation (r9 perf: the fallback walk checks `remaining` before
-        // its first fetch, and this leg now matches it).
+        // whole budget. Stop here, but flag the truncation HERE: this root
+        // (and every root after it) is omitted without ever reaching
+        // `write_tree_node`, whose entry check is what normally marks the
+        // flag — at an exact budget boundary (budget spent by the last
+        // rendered node of the previous subtree, further roots queued) the
+        // break would otherwise emit no footer while bottom windows are
+        // missing from the payload, and the two answers the module doc
+        // requires to describe the same desktop would diverge (r10; the
+        // fallback walk gets this for free — it calls its writer for every
+        // root).
         if writer.remaining == 0 {
+            writer.truncated = true;
             break;
         }
         // A root that died between the Z-order enumeration and the handle
@@ -388,6 +388,19 @@ fn helper_focus(uia: &UIAutomation) -> Result<Option<WireElement>, ComputerUseEr
 
 /// ElementInfo fields as the wire shape — computed HERE where the raw cached
 /// name still exists (screening + binding), transported display-truncated.
+///
+/// The `binding` value deserves its own note (r10): `raw_binding` is keyed
+/// by `binding_key()`, a PER-PROCESS random value — on this leg it is the
+/// HELPER's key, not the parent's. An approval token minted from a
+/// helper-served answer therefore stops matching the moment the helper is
+/// respawned (transport death + cooldown) or the query degrades to the
+/// window-class walk (parent-keyed bindings): the spend-time re-screen
+/// computes different bindings and a fresh confirmation is raised. That is
+/// fail-safe (never fails open; a false match stays at ~2^-64), but unlike
+/// the in-process stacks — whose bindings are stable for the parent's
+/// lifetime — the stable window here is one helper incarnation. Behavior
+/// is intentional; do not "fix" by moving binding computation across the
+/// pipe (the raw name must never cross it).
 fn element_info_from_handle_cache(
     element: &uiautomation::UIElement,
     cache: &uiautomation::core::UICacheRequest,
