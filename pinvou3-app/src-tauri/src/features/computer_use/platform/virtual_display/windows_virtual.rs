@@ -3429,7 +3429,9 @@ impl WindowsVirtualDesktopBackend {
             Some(at) if at.elapsed() < Duration::from_millis(NC_PROBE_MISS_TTL_MS) => {
                 // SAFETY: read-only handle-validity query on a window from
                 // the attached worker's own hit-test walk; no state changes.
-                unsafe { IsWindow(window) }.as_bool()
+                // windows 0.62 spells the parameter Option<HWND>; the hit-test
+                // walk hands us a concrete handle, so wrap it (E0308).
+                unsafe { IsWindow(Some(window)) }.as_bool()
             }
             _ => {
                 self.nc_probe_misses.remove(&key);
