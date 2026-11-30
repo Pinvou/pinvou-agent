@@ -494,6 +494,42 @@ function rec(name, pass, detail = '') {
       JSON.stringify({ escaped: escaped && escaped.message, queued: state.queued, chatInvokes: chatInvokes.length }));
   }
 
+  {
+    // Queue arms accept the send despite a drain throw (round-33 review M1,
+    // VM-reproduced on the pre-fix source): a subscriber exception must not
+    // reject a send whose text is already queued — the caller's catch would
+    // restore that text while the queued copy dispatches on a later trigger,
+    // duplicating the turn. The arm resolves true, nothing dispatches, and
+    // the queue keeps every item at its FIFO position.
+    const notifyOptions = { throwNotify: true };
+    const { feature, state, invokes } = createFeature(notifyOptions);
+    state.queued.push({ id: 5, text: 'payload 5', displayText: '第五条', attachments: [], meta: null, restrictTools: false });
+    let rejected = null;
+    let resolved = null;
+    try { resolved = await feature.sendMessage('restored-text', {}); } catch (error) { rejected = error; }
+    const queuedTexts = state.queued.map(item => item.text);
+    const chatDispatches = invokes.filter(item => item.command === 'chat').length;
+    rec('队列臂 notify 抛错：已入队发送不得拒绝（queuePrepared 与两处 flushQueued 均收容）',
+      !rejected && resolved === true &&
+        queuedTexts.includes('payload 5') && queuedTexts.includes('restored-text') &&
+        chatDispatches === 0,
+      JSON.stringify({ rejected: rejected && rejected.message, resolved, queued: queuedTexts, chatDispatches }));
+    // After the subscriber heals, the drain resumes FIFO: the old head
+    // dispatches on the first trigger while the accepted text stays queued
+    // for its own trigger (one head per turn — the accepted copy really
+    // does go out later, which is exactly why an accepted send must never
+    // surface as a failure).
+    notifyOptions.throwNotify = false;
+    feature.flushQueued('s1');
+    await new Promise(resolve => setImmediate(resolve));
+    await new Promise(resolve => setImmediate(resolve));
+    const dispatched = invokes.filter(item => item.command === 'chat').map(item => item.args.message);
+    rec('订阅者恢复后旧队首先发、已受理文本留队等待后续触发（一轮一条）',
+      dispatched[0] === 'payload 5' && !dispatched.includes('restored-text') &&
+        state.queued.length === 1 && state.queued[0].text === 'restored-text',
+      JSON.stringify({ dispatched, queuedLeft: state.queued.map(item => item.text) }));
+  }
+
   const failed = results.filter(item => !item.pass);
   if (failed.length) {
     console.error(`\n❌ FAIL ${failed.length}/${results.length}`);

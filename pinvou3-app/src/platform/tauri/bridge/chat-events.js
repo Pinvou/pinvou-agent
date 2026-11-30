@@ -1271,7 +1271,17 @@ function finalizeStreamingReasoning(index) { return pinvouSharedtauriChatEvents(
       }
       notify();
       // 排队式:本轮跑完,若该 session 不忙且有待发消息 → 自动发下一条
-      if (reconciled) flushQueued(sid);
+      // Round-33 review M1 (family): the entry arm parks the head before
+      // rethrowing a subscriber exception; as the tail of a detached async
+      // IIFE that throw would surface as an unhandled rejection. The parked
+      // head waits for the next trigger.
+      if (reconciled) {
+        try {
+          flushQueued(sid);
+        } catch {
+          /* head parked by the entry arm; next trigger re-drives */
+        }
+      }
     })();
   });
 
