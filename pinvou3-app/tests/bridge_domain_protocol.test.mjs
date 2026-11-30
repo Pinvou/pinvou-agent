@@ -283,7 +283,11 @@ const expectedProtocolHashes = {
   // recomputations are combined below. Re-verified on the usage-meter
   // occupancy fix rebased on top: the per-request context_input_tokens
   // consumption rides in the shared payload body, so no lane signature moved.
-  chat: '135a1c4da09988899d0ed7c7510185b13f8fef5a6687db5b8f5f5fdd51f9075a',
+  // Recomputed for the round-33 M1 containment wave: the chat:done listener
+  // body gained the drain-containment comment inside the captured span (the
+  // extractor slices raw source, so in-body comments are part of the
+  // signature) — no invoke or listen entry added or removed.
+  chat: '35b7c03d23281251a26953fbbbfd75932c9362a528cff734d6f5d44b81c2947e',
   // Recomputed for the shared-helper dedup (see batch note above).
   dependencies: 'bcc3fb2ec60c5e80df5ac86bc8b4e14c810aa449d5ee5f4e3bc8ab1f32ffdff3',
   // Recomputed for #445 round-8: exitPlanToYolo accepts an explicit target
@@ -463,7 +467,12 @@ const expectedProtocolHashes = {
   // into the registerAbortedMaterialization helper (sonarjs
   // cognitive-complexity) — the SAME invoke set, reordered (the helper
   // declares before the IIFE); no command or event added or removed.
-  webWireSurface: 'b4051e386402c104070853aad4c73d7e08e559d4e23baa055875049d9afbed39',};
+  // Recomputed for the round-33 M1 containment wave: the chat:mode_changed
+  // and chat:done listener bodies gained the drain-containment comments
+  // inside the captured whole-file call spans (no command or event added or
+  // removed); queuePrepared/tokenless-requeue notify containment comments
+  // sit inside sendMessage's body, outside any captured call span.
+  webWireSurface: 'a23966cdfaefc14446b63984267e080c22cee48edff5e20575fe1be653032e47',};
 
 for (const [domain, files] of Object.entries(protocolSources)) {
   const signatures = files.flatMap(file => {
