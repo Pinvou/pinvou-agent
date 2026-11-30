@@ -138,7 +138,7 @@ Windows 下 `~/.pinvou3` 等价于 `%USERPROFILE%\.pinvou3`。主要数据包括
 | FILE-06 | PPTX/PPT/ODP/DPS | 条件可用 | 通过 LibreOffice 转 PDF 后提取或渲染 |
 | FILE-07 | XLSX/XLS/ODS/ET | 条件可用 | 提取所有工作表内容；部分格式需要 LibreOffice |
 | FILE-08 | 图片 | 可用 | PNG、JPG/JPEG、GIF、WEBP、BMP 可进入视觉或 OCR 链路 |
-| FILE-09 | 压缩包 | 可用 | ZIP、RAR、7Z 解压后递归识别，最多 50 个条目、解压后总量最多 100 MiB |
+| FILE-09 | 压缩包 | 可用 | ZIP、RAR、7Z 解压后递归识别，最多 200 个条目、解压后总量最多 100 MiB |
 | FILE-10 | 邮件 | 可用 | EML 和 MSG 提取标题、发件人、正文和附件名称；Windows 原生 MSG 解析无需 `msgconvert` |
 | FILE-11 | 音视频附件 | 降级可用 | 当前只登记元数据并提示未处理，不对附件自动转写 |
 | FILE-12 | 单附件大小限制 | 设计约束 | 超过 20 MiB 的文件拒绝进入解析链路（⚠️ 快照口径：现行单附件上限 50 MiB——2026-11-19 #894 将 `MAX_FILE_BYTES` 提至 50 MiB，20 MiB+1 现行可摄入；压缩包 50 条目/100 MiB 两条现行有效） |
