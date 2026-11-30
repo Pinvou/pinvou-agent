@@ -172,7 +172,7 @@ pub async fn set_plan_mode_next(
     .err();
     let state = publish_session_mode_change(&session_id, &store, &pool, &app)
         .await
-        .map_err(|sync_error| fold_persist_error(sync_error, &persist_error))?;
+        .map_err(|sync_error| fold_persist_error(sync_error, &persist_error, &None))?;
     Ok(SessionModeSwitchOutcome {
         state,
         persist_error,
@@ -211,7 +211,7 @@ pub async fn exit_plan_to_yolo(
     .err();
     let state = publish_session_mode_change(&session_id, &store, &pool, &app)
         .await
-        .map_err(|sync_error| fold_persist_error(sync_error, &persist_error))?;
+        .map_err(|sync_error| fold_persist_error(sync_error, &persist_error, &None))?;
     Ok(SessionModeSwitchOutcome {
         state,
         persist_error,
@@ -931,7 +931,7 @@ pub async fn set_session_mode(
     }
     let state = publish_session_mode_change(&session_id, &store, &pool, &app)
         .await
-        .map_err(|sync_error| fold_persist_error(sync_error, &mode_persist_error))?;
+        .map_err(|sync_error| fold_persist_error(sync_error, &mode_persist_error, &ask_error))?;
     // The ask-half failure rides the outcome instead of the Err lane (review
     // P2, receipt-equals-effective): returning Err after the broadcast made
     // the UI report "switch failed" while the mode was already effective and
@@ -1028,19 +1028,85 @@ async fn publish_session_mode_change(
     Ok(state)
 }
 
-/// Folds an already-computed persist failure into a publication (sync)
-/// failure instead of dropping it (review: the bare `?` on
+/// Folds already-computed write failures into a publication (sync) failure
+/// instead of dropping them (review: the bare `?` on
 /// `publish_session_mode_change` discarded `persist_error` exactly when both
-/// halves broke). Both halves ran, so the caller must see the full state:
-/// the sync error leads, the persist error rides as the suffix — the mode is
-/// effective (the in-memory switch landed; the next send assembles from it)
-/// but neither persisted nor synced.
-fn fold_persist_error(sync_error: String, persist_error: &Option<String>) -> String {
-    match persist_error {
+/// halves broke). All halves ran, so the caller must see the full state:
+/// the sync error leads, the mode persist error rides as the first suffix —
+/// the mode is effective (the in-memory switch landed; the next send
+/// assembles from it) but neither persisted nor synced — and the ask half
+/// (round-33 review MINOR 2) rides as the second suffix: its sidecar write
+/// is persist-first, so a failure there means the ask change was NEITHER
+/// saved NOR applied, and a double failure must not drop that fact just
+/// because the mode half also broke.
+fn fold_persist_error(
+    sync_error: String,
+    persist_error: &Option<String>,
+    ask_error: &Option<String>,
+) -> String {
+    let mut folded = match persist_error {
         Some(persist_error) => {
             format!("{sync_error}; mode is effective but not persisted: {persist_error}")
         }
         None => sync_error,
+    };
+    if let Some(ask_error) = ask_error {
+        folded.push_str("; the ask-on-guardrail change was not saved: ");
+        folded.push_str(ask_error);
+    }
+    folded
+}
+
+#[cfg(test)]
+mod switch_error_fold_tests {
+    //! Round-33 review MINOR 2: a double failure (sidecar persist broken AND
+    //! publication broken) must surface BOTH write halves' facts — the mode
+    //! persist suffix AND the ask suffix — instead of letting the ask half
+    //! vanish behind the mode half. The bare two-arg fold dropped `ask_error`
+    /// exactly when both halves broke; this pin holds all four shapes.
+
+    use super::*;
+
+    #[test]
+    fn persist_only_failure_keeps_the_effective_but_unsaved_suffix() {
+        let folded = fold_persist_error(
+            "publish boom".to_string(),
+            &Some("persist boom".to_string()),
+            &None,
+        );
+        assert!(folded.contains("mode is effective but not persisted: persist boom"));
+        assert!(!folded.contains("ask-on-guardrail"));
+    }
+
+    #[test]
+    fn ask_only_failure_rides_the_second_suffix() {
+        let folded = fold_persist_error(
+            "publish boom".to_string(),
+            &None,
+            &Some("ask boom".to_string()),
+        );
+        assert!(!folded.contains("mode is effective but not persisted"));
+        assert!(folded.contains("; the ask-on-guardrail change was not saved: ask boom"));
+    }
+
+    #[test]
+    fn double_failure_surfaces_both_halves() {
+        let folded = fold_persist_error(
+            "publish boom".to_string(),
+            &Some("mode persist boom".to_string()),
+            &Some("ask persist boom".to_string()),
+        );
+        assert!(folded.starts_with("publish boom"));
+        assert!(folded.contains("mode is effective but not persisted: mode persist boom"));
+        assert!(folded.contains("; the ask-on-guardrail change was not saved: ask persist boom"));
+    }
+
+    #[test]
+    fn clean_publication_passes_the_sync_error_through() {
+        assert_eq!(
+            fold_persist_error("publish boom".to_string(), &None, &None),
+            "publish boom"
+        );
     }
 }
 
