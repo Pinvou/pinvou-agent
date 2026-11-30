@@ -57,4 +57,18 @@ test('review P2 full enumeration: preparePublish pages kb_documents until a shor
     /invokeTauri\('kb_documents', \{\s*\n\s*collectionId: localCollection\.id,\s*\n\s*limit: 0,\s*\n\s*\}\)/,
     'the single-shot limit: 0 call must be gone (it silently omitted documents beyond the implicit page)',
   );
+
+  // r18 review: the enumeration values themselves had no pin (every shape
+  // assertion is written against the constants), so 200→2 / 100→1 shipped
+  // green. Pin the audited values.
+  assert.match(
+    remoteView,
+    /const KB_PUBLISH_PAGE_SIZE = 200;/,
+    'publish enumeration page size must stay at its audited 200-row value',
+  );
+  assert.match(
+    remoteView,
+    /const KB_PUBLISH_PAGE_CAP = 100;/,
+    'publish enumeration runaway cap must stay at its audited 100-page value',
+  );
 });

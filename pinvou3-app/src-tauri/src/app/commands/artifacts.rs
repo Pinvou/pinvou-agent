@@ -402,7 +402,6 @@ pub async fn read_artifact_image_b64(path: String) -> Result<String, String> {
     // Take-bounded (cap + 1) like `read_artifact_text_impl` and the visual
     // preview lane, so a file grown between the precheck and the read can
     // no longer balloon memory either (r5 review).
-    const MAX_ARTIFACT_IMAGE_BYTES: u64 = 25_000_000;
     // MB figure derived from the constant (same convention as the sibling
     // >50 MiB / 2 GiB / 4 GiB lanes; r8 review): a future resize cannot
     // leave the error string lying.
@@ -593,6 +592,10 @@ struct VisualCacheEntry {
 /// URIs / inline-image HTML), and keys embed mtime — every rewrite of the
 /// same artifact yields a new key. Without a cap, long sessions accumulate
 /// hundreds of MB.
+/// 25 MB pre-check/Take cap for the artifact image lane (r5 review; value
+/// pinned by `artifact_image_byte_cap_stays_at_25mb` — module scope so the
+/// tests module can see the constant it pins).
+const MAX_ARTIFACT_IMAGE_BYTES: u64 = 25_000_000;
 const MAX_VISUAL_CACHE_ENTRIES: usize = 16;
 const MAX_VISUAL_CACHE_BYTES: usize = 96 * 1024 * 1024;
 
@@ -1260,6 +1263,8 @@ mod visual_cache_tests {
 
 #[cfg(test)]
 mod artifact_read_cap_pins {
+    use super::MAX_ARTIFACT_IMAGE_BYTES;
+
     /// The command lane mirrors the review lane's Take-limited read
     /// (metadata pre-check → `Take(cap + 1)`) to close the pre-check→read
     /// TOCTOU; the review lane's own source pin scans only
@@ -1298,5 +1303,12 @@ mod artifact_read_cap_pins {
             "read_artifact_image_b64 must keep its Take-limited read; deleting \
              it re-opens the pre-check→read memory growth the r5 wave closed"
         );
+    }
+
+    /// 值钉（r18 评审 MAJOR-3）：上面的装配扫描对任何数值都成立，行为测试
+    /// 又以常数为输入，25 MB 的审计值没有别的牙——这里钉死字面量。
+    #[test]
+    fn artifact_image_byte_cap_stays_at_25mb() {
+        assert_eq!(MAX_ARTIFACT_IMAGE_BYTES, 25_000_000);
     }
 }
