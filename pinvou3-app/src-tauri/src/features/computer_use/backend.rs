@@ -1764,11 +1764,25 @@ fn spawn_emergency_cleanup_with_done(handle: BackendHandle, done: impl FnOnce() 
             done();
         }
         EmergencyEnqueue::Enqueued(steps) => {
-            // Both requests are already in the queue: release the
-            // reservation so parked opens resume BEHIND them.
-            handle.inner.release_cleanup_reservation();
+            // (r9 MAJOR) The reservation releases only AFTER the replies
+            // resolve, no longer at enqueue time. The loop-top drain runs
+            // whenever the count hits zero, so a release that landed while
+            // the worker was still mid-way through the queued control
+            // requests let a parked post-revoke open EXECUTE before the
+            // queued-but-unconsumed `ReleaseOsGrant` was dequeued — the
+            // stale grant's wind-down take() then terminated an app the
+            // NEW grant had opened, the exact ordering the queue-position
+            // binding was built to forbid. Holding the count through the
+            // reply waits makes the invariant structural: the count stays
+            // above zero until the worker has answered `ReleaseOsGrant`,
+            // so no parked open can resume ahead of it in any interleaving.
+            // Parked opens now wait out the cleanup's own execution (four
+            // fast serialized ops in the healthy case; the parked caller's
+            // own budget timeout still bounds the pathological one, and a
+            // stop-swept open skips at dequeue either way).
             std::thread::spawn(move || {
                 await_emergency_steps(steps);
+                handle.inner.release_cleanup_reservation();
                 done();
             });
         }
@@ -1780,14 +1794,21 @@ fn spawn_emergency_cleanup_with_done(handle: BackendHandle, done: impl FnOnce() 
             // the pre-binding shape absorbed these waits. Ordering across
             // the busy window is carried by the reservation set above: the
             // worker parks any OpenApp enqueued until this fallback's
-            // release is in the queue and the flag clears.
+            // requests have been enqueued AND answered (same r9 release
+            // discipline as the Enqueued arm — a release at enqueue time
+            // alone does not order against the still-queued requests).
             std::thread::spawn(move || {
                 let enqueued = handle.enqueue_emergency_cleanup();
-                handle.inner.release_cleanup_reservation();
                 match enqueued {
-                    Ok(steps) => await_emergency_steps(steps),
+                    Ok(steps) => {
+                        await_emergency_steps(steps);
+                        handle.inner.release_cleanup_reservation();
+                    }
                     Err(error) => {
+                        // Nothing was enqueued, so there is no ordering to
+                        // carry — release immediately so parked opens drain.
                         eprintln!("[computer_use] emergency cleanup enqueue failed: {error}");
+                        handle.inner.release_cleanup_reservation();
                     }
                 }
                 done();
@@ -2908,6 +2929,117 @@ mod tests {
         }
     }
 
+    /// [`OrderProbeBackend`] whose FIRST left mouse_up blocks the worker
+    /// inside the control request until the test opens the gate — the r9
+    /// regression needs the fallback's enqueue+release to provably overlap
+    /// a mid-flight control request, which instant mock ups cannot force.
+    struct BlockingUpProbeBackend {
+        state: Arc<Mutex<Vec<String>>>,
+        gate: Arc<Mutex<std::sync::mpsc::Receiver<()>>>,
+    }
+
+    impl ComputerUseBackend for BlockingUpProbeBackend {
+        fn capabilities(&self) -> Capabilities {
+            Capabilities {
+                screenshot: true,
+                input: true,
+                ui_tree: false,
+                notes: "blocking-up order-probe".to_string(),
+                target: DisplayTarget::Physical,
+                target_note: String::new(),
+            }
+        }
+
+        fn capture(&mut self) -> Result<Capture, ComputerUseError> {
+            Ok(Capture {
+                rgba: vec![0u8; 4 * 4 * 4],
+                width: 4,
+                height: 4,
+                origin_x: 0,
+                origin_y: 0,
+                input_scale_x: 1.0,
+                input_scale_y: 1.0,
+                input_aligned: true,
+            })
+        }
+
+        fn cursor_position(&mut self) -> Result<(i32, i32), ComputerUseError> {
+            Ok((0, 0))
+        }
+
+        fn move_to(&mut self, _x: i32, _y: i32) -> Result<(), ComputerUseError> {
+            Ok(())
+        }
+
+        fn click(&mut self, _button: MouseButton, _count: u8) -> Result<(), ComputerUseError> {
+            Ok(())
+        }
+
+        fn mouse_down(&mut self, _button: MouseButton) -> Result<(), ComputerUseError> {
+            Ok(())
+        }
+
+        fn mouse_up(&mut self, button: MouseButton) -> Result<(), ComputerUseError> {
+            self.state.lock().push(format!("up-{}", button.as_str()));
+            if matches!(button, MouseButton::Left) {
+                // Block INSIDE the first queued control request: the test
+                // opens the gate only after the fallback has enqueued and
+                // (under the pre-r9 shape) released the reservation.
+                let _ = self.gate.lock().recv();
+            }
+            Ok(())
+        }
+
+        fn drag(&mut self, _from: (i32, i32), _to: (i32, i32)) -> Result<(), ComputerUseError> {
+            Ok(())
+        }
+
+        fn scroll(
+            &mut self,
+            _direction: ScrollDirection,
+            _clicks: u32,
+        ) -> Result<(), ComputerUseError> {
+            Ok(())
+        }
+
+        fn type_text(&mut self, _text: &str) -> Result<(), ComputerUseError> {
+            Ok(())
+        }
+
+        fn key_chord(&mut self, _keys: &[Key]) -> Result<(), ComputerUseError> {
+            Ok(())
+        }
+
+        fn hold_key(&mut self, _keys: &[Key], _ms: u64) -> Result<(), ComputerUseError> {
+            Ok(())
+        }
+
+        fn ui_tree(&mut self, _opts: &UiTreeOptions) -> Result<String, ComputerUseError> {
+            Err(ComputerUseError::unsupported(
+                "ui_tree",
+                "probe has no tree",
+            ))
+        }
+
+        fn element_at_point(
+            &mut self,
+            _x: i32,
+            _y: i32,
+        ) -> Result<Option<ElementInfo>, ComputerUseError> {
+            Ok(None)
+        }
+
+        fn open_app(&mut self, program: &str, _args: &[String]) -> Result<u32, ComputerUseError> {
+            self.state.lock().push(format!("open {program}"));
+            Ok(4242)
+        }
+
+        fn release_os_grant(&mut self) -> Result<(), ComputerUseError> {
+            self.state.lock().push("release".to_string());
+            Ok(())
+        }
+    }
+
     /// Spins a slow capture on a helper thread and returns once it provably
     /// holds the in-flight flag. The capture's RESULT is returned by the
     /// thread: a control request racing the registration→dequeue window
@@ -3457,6 +3589,124 @@ mod tests {
         panic!(
             "the worker never executed the deferred release; journal: {:?}",
             journal.lock()
+        );
+    }
+
+    /// Regression (r9 MAJOR): the cleanup reservation must stay armed until
+    /// the cleanup's REPLIES resolve, not merely until its requests are
+    /// enqueued. The worker's loop-top drain runs whenever the count hits
+    /// zero, so an enqueue-time release — landing while the worker is
+    /// still executing the queued control requests — lets a post-revoke
+    /// open run BEFORE the queued-but-unconsumed `ReleaseOsGrant` is
+    /// dequeued, and the stale grant's wind-down take() then terminates an
+    /// app the NEW grant opened. The reachable windows are the gaps after
+    /// the last cancel sweep and before the release (the Deferred
+    /// fallback's own enqueue_control sweeps cancel an earlier-parked
+    /// open, but the probe-sent Enqueued arm and the post-final-sweep gap
+    /// have no such net). This test pins the contract deterministically:
+    /// while the worker is provably blocked INSIDE the first queued
+    /// mouse_up, the count must still be armed, a mid-cleanup open must
+    /// not execute ahead of the release, and the drained open must trail
+    /// the release in the journal.
+    #[test]
+    fn released_reservation_cannot_let_a_parked_open_jump_the_queued_release() {
+        let journal = Arc::new(Mutex::new(Vec::<String>::new()));
+        let journal_for_factory = Arc::clone(&journal);
+        let (unblock_tx, unblock_rx) = std::sync::mpsc::channel::<()>();
+        let gate = Arc::new(Mutex::new(unblock_rx));
+        let gate_for_factory = Arc::clone(&gate);
+        let handle = BackendHandle::lazy(move || {
+            Ok(Box::new(BlockingUpProbeBackend {
+                state: journal_for_factory,
+                gate: gate_for_factory,
+            }) as Box<dyn ComputerUseBackend>)
+        });
+        assert!(handle.capabilities().is_ok(), "the backend must start");
+        // A recorded app for the grant being revoked.
+        assert!(handle.open_app("first", &[]).is_ok());
+
+        // Uncontended Running backend: the probe takes the Enqueued arm.
+        // The worker dequeues up-L and blocks inside it, so the cleanup is
+        // provably mid-flight with all four replies pending.
+        let registry = BackendRegistry {
+            handles: Mutex::new(HashMap::new()),
+        };
+        registry.insert("s-jump", handle.clone());
+        registry.emergency_release("s-jump");
+        let mut inside_first_up = false;
+        for _ in 0..5000 {
+            if journal.lock().iter().any(|op| op == "up-left") {
+                inside_first_up = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            inside_first_up,
+            "the worker never entered the first queued mouse_up; journal: {:?}",
+            journal.lock()
+        );
+        // TIMING CONTRACT: the worker is still inside the first control
+        // request, so no reply has resolved — the reservation must still
+        // be armed. The enqueue-time shape already dropped it to zero
+        // HERE, while the queued-but-unconsumed ReleaseOsGrant can still
+        // be jumped by the loop-top drain.
+        assert!(
+            handle.inner.cleanup_pending.load(Ordering::SeqCst) >= 1,
+            "the reservation must stay armed until the cleanup replies \
+             resolve; the worker is still inside the first control request"
+        );
+        // The post-revoke open arrives mid-cleanup: under the armed count
+        // it PARKS; under the dropped count it would run at once — ahead
+        // of the queued release.
+        let (opened_tx, opened_rx) = std::sync::mpsc::channel();
+        {
+            let handle = handle.clone();
+            std::thread::spawn(move || {
+                let _ = opened_tx.send(handle.open_app("second", &[]));
+            });
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            !journal.lock().iter().any(|op| op == "open second"),
+            "the open must not execute while the cleanup's release is \
+             still queued unconsumed; journal: {:?}",
+            journal.lock()
+        );
+        // Complete the cleanup: the release executes, the replies resolve,
+        // the count drops, the Wake drains the parked open — AFTER the
+        // release in the journal.
+        let _ = unblock_tx.send(());
+        let opened = opened_rx
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap_or_else(|_| {
+                panic!(
+                    "the post-revoke open was stranded without any reply \
+                 (the parked slot never drained)"
+                )
+            });
+        assert!(
+            opened.is_ok(),
+            "the re-granted session's open must succeed: {opened:?}"
+        );
+        let state = journal.lock();
+        let release = state
+            .iter()
+            .position(|op| op == "release")
+            .unwrap_or_else(|| panic!("the release never executed; journal: {state:?}"));
+        let second = state
+            .iter()
+            .position(|op| op == "open second")
+            .unwrap_or_else(|| {
+                panic!(
+                    "the re-granted session's open replied success but never \
+                 executed; journal: {state:?}"
+                )
+            });
+        assert!(
+            release < second,
+            "the release must execute before the post-revoke open even \
+             when the open races the cleanup mid-flight; journal: {state:?}"
         );
     }
 

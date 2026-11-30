@@ -2910,9 +2910,10 @@ impl ToolSpec for ComputerUseTool {
         // Bounds parity: every parser-enforced cap is declared here so a
         // schema-validating client sees the same domain the parser enforces
         // (ms 1-30000 shared by wait/hold_key, amount 1-100, text ≤ 10000
-        // chars for type, max_depth ≤ 24, max_nodes ≤ 2000 — the parser
-        // constants ARE these maximums, and the same values are the
-        // backends' hard ceilings). The `text`
+        // chars for type, max_depth ≤ 64, max_nodes ≤ 10000 — the parser
+        // constants ARE these interface maximums; the macOS/Windows
+        // backends additionally clamp their own walks below them at
+        // 24/2000, disclosed in the description). The `text`
         // maxLength covers type; chord text for key/hold_key is capped
         // tighter (128) at parse time but shares this field, so the schema
         // declares only the common bound.

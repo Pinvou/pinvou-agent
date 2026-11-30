@@ -840,7 +840,11 @@ enum CaptionCompletion {
     /// LEFT down: the `SC_MOVE` modal move loop — exits on a client
     /// `WM_LBUTTONUP` at the same point (the loop's own exit arm, zero
     /// movement, activation preserved; the loop retrieves it via
-    /// `PM_REMOVE`, so the app never sees a stray client UP).
+    /// `PM_REMOVE`, so — when the DOWN reaches `DefWindowProc` and enters
+    /// the loop — the app never sees a stray client UP. An app whose own
+    /// `WM_NCLBUTTONDOWN` handler skips the loop leaves the posted UP to
+    /// dispatch with no matching DOWN; inert in practice, but not
+    /// consumed by a pump).
     MoveLoopExit,
     /// RIGHT down: the system-menu tracking loop — its capture pump
     /// exits on a `WM_RBUTTONUP` by message type alone (either mirror's
@@ -2309,8 +2313,15 @@ pub(crate) unsafe fn walk_visible_toplevels(
         let mut cap_bounded = false;
         loop {
             if IsWindowVisible(current).as_bool() && !is_cloaked(current) && !skip(current) {
-                out.push(current);
                 if out.len() >= cap {
+                    // The list is full AND a further includable window
+                    // exists: the bottom-most windows really are absent —
+                    // declare the bound. The old shape declared it at the
+                    // cap-th window WITHOUT probing, so a desktop with
+                    // exactly `cap` includable windows claimed an absence
+                    // that did not happen (r9: the footer is an honesty
+                    // surface — the same rule that caps the absence claim
+                    // to windows that would actually have been included).
                     cap_bounded = true;
                     // The cap binding is an absence path like the
                     // PrintWindow/BitBlt refusals: the bottom-most windows
@@ -2325,6 +2336,7 @@ pub(crate) unsafe fn walk_visible_toplevels(
                     );
                     break;
                 }
+                out.push(current);
             }
             match GetWindow(current, GW_HWNDNEXT) {
                 Ok(previous) => current = previous,
@@ -2415,11 +2427,15 @@ pub(crate) unsafe fn window_class_name(hwnd: HWND) -> String {
 const MAX_CAPTION_UNITS: usize = 4096;
 
 /// Window caption/text (length-bounded read; empty string on failure).
-/// `GetWindowTextW` reads the OS-cached caption — it never pumps the target
-/// thread, so it cannot wedge — which for controls means the static text or
-/// button label; the CONTENT of another process's edit control is NOT its
-/// caption and is not readable through this query (a disclosed degradation
-/// of the window-class tree).
+/// `GetWindowTextW` reads the OS-cached window text — it never pumps the
+/// target thread, so it cannot wedge. For another process's STANDARD
+/// controls that cached text is the control's own text (win32k keeps
+/// classic-control text where this read finds it — the same channel the
+/// classic edit-content extraction paths use), so a classic Edit's row can
+/// carry real control content, not just a label; password-flagged edits
+/// therefore erase their name at the row/label builders ([r9]). Static
+/// labels and button captions read as before. (The r3-era claim that edit
+/// content "is not readable through this query" was wrong.)
 ///
 /// SAFETY: bounded-buffer string query on a window handle obtained from
 /// desktop-relative enumeration on the attached calling thread.
@@ -2444,17 +2460,19 @@ unsafe fn window_text(hwnd: HWND) -> String {
 }
 
 /// Whether a window is a classic password field: the `ES_PASSWORD` style
-/// bit, checked ONLY for the classic edit classes (`Edit`, `RichEdit20W`,
-/// `RICHEDIT50W`) — `ES_PASSWORD` is defined in those classes' style space,
-/// and the same numeric bit names unrelated styles elsewhere (e.g.
-/// `BS_LEFTTEXT` on buttons), so an unguarded check would flag arbitrary
-/// controls. This covers classic Win32 password boxes including the rich
-/// edit family; a password field inside a UIA-only framework (UWP/WinUI)
+/// bit, checked ONLY for the classic edit classes (`Edit`, the rich-edit
+/// family `RICHEDIT`/`RichEdit20W`/`RICHEDIT50W`) — `ES_PASSWORD` is
+/// defined in those classes' style space, and the same numeric bit names
+/// unrelated styles elsewhere (e.g. `BS_LEFTTEXT` on buttons), so an
+/// unguarded check would flag arbitrary controls. This covers classic
+/// Win32 password boxes including the rich edit family (v1 `RICHEDIT`
+/// included, r9); a password field inside a UIA-only framework (UWP/WinUI)
 /// carries no classic style bit and answers false — the same secure=false a
 /// non-password box answers, disclosed in the notes as a degradation of
 /// the window-class tree. Pure; pinned.
 fn password_style_for_class(role: &str, style: isize) -> bool {
-    matches!(role, "Edit" | "RichEdit20W" | "RICHEDIT50W") && (style & ES_PASSWORD as isize) != 0
+    matches!(role, "Edit" | "RICHEDIT" | "RichEdit20W" | "RICHEDIT50W")
+        && (style & ES_PASSWORD as isize) != 0
 }
 
 /// The class-tree row's effective `disabled` flag: `IsWindowEnabled`
@@ -2581,7 +2599,8 @@ unsafe fn write_class_tree_node(
             // IsOffscreen.
             flags.push_str(" offscreen");
         }
-        if password_style_for_class(&role, style) {
+        let password_row = password_style_for_class(&role, style);
+        if password_row {
             // The physical row's trailing `password` flag (windows.rs pushes
             // it last): the fallback's secure signal must be visible at the
             // row level too, not only on element reads — the notes name the
@@ -2596,7 +2615,18 @@ unsafe fn write_class_tree_node(
             index,
             depth,
             &sanitize_name(&role, MAX_NAME_CHARS),
-            &sanitize_name(&raw_name, MAX_NAME_CHARS),
+            // A password-flagged row's name is ERASED (r9, the Linux
+            // writer's secure-row contract): `GetWindowTextW` on another
+            // process's classic edit control does NOT stop at captions —
+            // win32k keeps standard-control text where this read finds it,
+            // so the raw name of an ES_PASSWORD box can carry the very
+            // content the flag exists to protect. The `password` flag
+            // still marks the row; only the text is dropped.
+            &if password_row {
+                String::new()
+            } else {
+                sanitize_name(&raw_name, MAX_NAME_CHARS)
+            },
             rect.left,
             rect.top,
             rect.right.saturating_sub(rect.left).max(0),
@@ -2699,15 +2729,28 @@ unsafe fn window_element_info(hwnd: HWND, context: &str) -> Result<ElementInfo, 
                  may have closed): {error}"
             ))
         })?;
+        let secure = password_style_for_class(&role, GetWindowLongPtrW(hwnd, GWL_STYLE));
         Ok(ElementInfo {
             name_screening_hit: screening_hit(&raw_name),
             raw_binding: raw_element_binding(&raw_name, &role),
-            name: sanitize_name(&raw_name, MAX_NAME_CHARS),
+            // A password field's display name is ERASED (r9 — the Linux
+            // writer's secure-node contract): `GetWindowTextW` on another
+            // process's classic edit control does NOT stop at captions —
+            // win32k keeps standard-control text where this read finds it —
+            // so the label can carry the very content `secure` exists to
+            // protect. Screening and the raw binding still run on the raw
+            // text (both stay in-process; the tool layer masks the confirm
+            // preview for `secure` targets regardless).
+            name: if secure {
+                String::new()
+            } else {
+                sanitize_name(&raw_name, MAX_NAME_CHARS)
+            },
             x: rect.left,
             y: rect.top,
             width: rect.right.saturating_sub(rect.left).max(0),
             height: rect.bottom.saturating_sub(rect.top).max(0),
-            secure: password_style_for_class(&role, GetWindowLongPtrW(hwnd, GWL_STYLE)),
+            secure,
             role,
         })
     }
@@ -3217,6 +3260,22 @@ impl WindowsVirtualDesktopBackend {
     /// shell.
     fn ensure_uia_helper(&mut self) -> Option<&mut UiaHelperClient> {
         if self.uia_helper.is_some() {
+            // Re-wire the CURRENT request's cancel flag on every dispatch
+            // (r9 MAJOR): the backend rotates its flag per dispatched
+            // request (`set_cancel_flag` before dispatch, cleared after),
+            // so a flag captured once at spawn belongs to a request that
+            // has already completed — the poll loop would read a
+            // permanently-false flag, a Stop landing mid-walk would latch
+            // the live request's flag that nobody reads, and the tree wait
+            // would stall the serialized worker channel for the full
+            // scaled budget instead of returning `Cancelled`. Rewiring at
+            // this gate covers every dispatch site (all three go through
+            // here); the spawn path below wires the spawning request's
+            // flag, which at spawn time IS the current one.
+            let flag = self.cancel.clone();
+            if let Some(client) = self.uia_helper.as_mut() {
+                client.set_cancel(flag);
+            }
             return self.uia_helper.as_mut();
         }
         if let Some(until) = self.helper_cooldown_until {
@@ -3264,11 +3323,19 @@ impl WindowsVirtualDesktopBackend {
     /// [`NC_HITTEST_TIMEOUT_MS`] keeps a wedged app from stalling the
     /// click — a timeout/failure answers "client" ([`zone_is_client`]),
     /// the pre-routing behavior, instead of failing the action (a delivered
-    /// HTTRANSPARENT/HTNOWHERE/HTERROR answer degrades the same way: zones
-    /// that ask to be bypassed get the pre-routing client posts, not an NC
-    /// message with a zone code they never asked for — a transparent window
-    /// will usually swallow those posts, which [`Self::click`]'s receipt
-    /// warning discloses rather than hiding).
+    /// HTTRANSPARENT/HTERROR answer degrades the same way: zones that ask
+    /// to be bypassed get the pre-routing client posts, not an NC message
+    /// with a zone code they never asked for — a transparent window will
+    /// usually swallow those posts, which [`Self::click`]'s receipt warning
+    /// discloses rather than hiding. r9 disclosure: a DELIVERED HTNOWHERE
+    /// answer (0) is indistinguishable from the timeout/failure zero by
+    /// return value alone — the MSDN-prescribed `SetLastError`/
+    /// `GetLastError(ERROR_TIMEOUT)` disambiguation is not implemented, so
+    /// a custom handler that answers HTNOWHERE degrades silently exactly
+    /// like a timeout (routing identical; only the swallowed-click warning
+    /// is skipped). `DefWindowProc` effectively never answers HTNOWHERE
+    /// for a point the walk just found, so only custom hit-test handlers
+    /// can hit this).
     ///
     /// SAFETY: cross-desktop SendMessage with a timeout to a window handle
     /// from the attached worker's own hit test; the out-pointer is a valid
@@ -3370,9 +3437,12 @@ impl WindowsVirtualDesktopBackend {
         // routes no click to it, so no NC delivery may be synthesized here.
         // Least of all a system command: a posted `SC_CLOSE` would close a
         // window no real click could touch (the same over-delivery class
-        // the chrome style gates close; r7). The hit-test walk skips
-        // disabled CHILDREN but `WindowFromPoint` still answers a disabled
-        // top-level, so this gate is reachable.
+        // the chrome style gates close; r7). Reachability (r9 correction):
+        // `WindowFromPoint` does not answer a hidden or DISABLED window at
+        // all, so the walk above cannot normally produce a disabled target
+        // — this gate fires when the window is disabled BETWEEN the walk
+        // and this read (a mid-action style change). Defensive race guard,
+        // not the primary disabled-window behavior.
         if style & WS_DISABLED.0 as isize != 0 {
             return Err(ComputerUseError::unavailable(
                 "the window is disabled; the OS routes no real input to it, \
@@ -3451,8 +3521,10 @@ impl WindowsVirtualDesktopBackend {
                         // same point — the loop's own exit arm — ends the
                         // move mode with zero movement and keeps the
                         // activation. The loop retrieves the message via
-                        // PM_REMOVE, so the app never sees a stray client
-                        // UP.
+                        // PM_REMOVE, so — when the DOWN enters the loop —
+                        // the app never sees a stray client UP (an app with
+                        // its own NC DOWN handler that skips the loop lets
+                        // the UP dispatch unmatched; inert in practice).
                         let mut point = POINT {
                             x: screen_x,
                             y: screen_y,
@@ -3847,7 +3919,9 @@ fn capability_notes() -> String {
      window-class walk whose roles are window classes and names are \
      window captions (a helper that answers but cannot serve a query \
      surfaces its reason as that query's error instead of the walk; \
-     cross-process control content is not read, UIA-only properties are \
+     classic standard-control text (an edit's content included) can \
+     surface as a row name on this walk — password-flagged edits erase \
+     theirs — and UIA-only properties are \
      unavailable, and the fallback's only secure-field signal is the \
      classic edit-family ES_PASSWORD style (UIA-only password fields \
      answer secure=false); hidden panes appear flagged 'hidden' \
@@ -4034,7 +4108,10 @@ impl ComputerUseBackend for WindowsVirtualDesktopBackend {
             // no transparent skip) — attach the receipt so a silently-lost
             // click is a told-to-the-model fact instead of a bare success
             // (r4; r7 extended the warning to HTNOWHERE/HTERROR, which
-            // used to degrade silently).
+            // used to degrade silently — reachable for HTTRANSPARENT/
+            // HTERROR; a DELIVERED HTNOWHERE reads as a probe-timeout zero
+            // and degrades without this warning, see `nc_zone_of`'s r9
+            // disclosure).
             self.warnings.push(
                 "the click routed to the client messages without a drivable \
                  zone (transparent, nowhere, or error); the posted client \
@@ -4442,12 +4519,14 @@ impl ComputerUseBackend for WindowsVirtualDesktopBackend {
         // The degradation must be visible in the payload itself, not only in
         // the capability notes: the model that reads this tree must know the
         // roles are window CLASSES (not UIA control types), the names are
-        // window CAPTIONS, and cross-process control content is not read.
+        // window text (a classic edit's content included — password rows
+        // erase theirs), and UIA-only properties are unavailable.
         out.push_str(
             "window-class tree (Win32 HWND walk fallback — the UIA helper \
              process was unavailable; role is the window class, name is the \
-             window caption; control content is not read across processes, \
-             UIA-only properties are unavailable)\n",
+             window text (a classic edit's content can surface here; \
+             password-flagged rows erase their name); UIA-only properties \
+             are unavailable)\n",
         );
         let mut writer = HwndTreeWriter {
             next_index: 0,
@@ -5293,7 +5372,10 @@ mod tests {
             9,
             "the type path's character runs must ride WM_CHAR only — \
              re-wrapping them in KEYDOWN/UP pairs (TranslateMessage then \
-             doubles the WM_CHAR) changes this count"
+             doubles the WM_CHAR) changes this count. Composition (r9 \
+             disclosure): 9 = the import + the key path's message pair + \
+             7 comment mentions; the pin defends presence of the wiring, \
+             and a doc-only reword shifts it spuriously"
         );
         assert_eq!(
             src.matches("window_class_accepts_dblclk(").count(),
@@ -5305,16 +5387,16 @@ mod tests {
         assert_eq!(
             src.matches("self.held_press").count(),
             7,
-            "mouse_down stores the press target, mouse_up consumes (and \
-             restores on a button mismatch) it, move_pointer_to routes \
-             held-button moves to it (capture semantics) and advances its \
-             recorded point on a delivered move, and drag finishes a held \
-             LEFT press with its recorded up before its own assembly while \
-             restoring a held non-left record untouched — a re-hit-test \
-             mouse_up, a re-hit-test held move, an up at the stale press \
-             point, a drag that strands the manual press, or a drag that \
-             silently drops a non-left record loses the record or \
-             misplaces the release and fails this pin"
+            "the single-slot press record's wiring sites must all stay \
+             present: mouse_down stores, mouse_up consumes (and restores on \
+             a button mismatch), move_pointer_to routes held-button moves \
+             and advances the recorded point, drag finishes a held LEFT \
+             press and restores a held non-left record. Presence-only \
+             guard (r9 honesty note): the count proves each site still \
+             touches the record, not that every condition inside them is \
+             correct — a condition inversion that keeps all seven \
+             references stays green here (the interaction itself has no \
+             Linux-runnable seam; see the held-press follow-up)"
         );
     }
 
@@ -5535,10 +5617,12 @@ mod tests {
         assert!(
             notes.contains("attached helper process")
                 && notes.contains("fall back to a window-class walk")
-                && notes.contains("cross-process control")
+                && notes.contains("classic standard-control text")
+                && notes.contains("password-flagged edits erase")
                 && notes.contains("secure-field signal"),
             "the UIA-helper contract and its window-class fallback must be \
-             disclosed"
+             disclosed — including the r9 correction that classic-control \
+             text can surface as a row name and that password rows erase it"
         );
         assert!(
             notes.contains("cannot start or has died (a transport failure)")
@@ -6077,6 +6161,22 @@ mod tests {
                  degrades the answer to the window-class walk"
             );
         }
+        // (r9 MAJOR) The cancel flag must be RE-WIRED on every dispatch:
+        // the backend rotates its flag per dispatched request, so the
+        // spawn-time capture alone leaves the poll loop reading a
+        // permanently-false flag from request #2 onward (a mid-walk Stop
+        // would stall the serialized worker for the whole scaled budget
+        // instead of returning Cancelled). Exactly two wiring sites: the
+        // spawn capture (the spawning request IS current then) and the
+        // ensure-gate re-wire every dispatch passes through.
+        assert_eq!(
+            src.matches("set_cancel(").count(),
+            2,
+            "the cancel flag must be wired at spawn AND re-wired at the \
+             ensure gate on every dispatch; deleting the re-wire silently \
+             disables Stop-cancellation for every query after the one that \
+             spawned the helper"
+        );
         assert_eq!(
             src.matches("HELPER_RESPAWN_COOLDOWN_MS").count(),
             5,
@@ -6217,8 +6317,10 @@ mod tests {
             "RICHEDIT50W",
             ES_PASSWORD as isize
         ));
+        assert!(password_style_for_class("RICHEDIT", ES_PASSWORD as isize));
         assert!(!password_style_for_class("Edit", 0));
         assert!(!password_style_for_class("RichEdit20W", 0));
+        assert!(!password_style_for_class("RICHEDIT", 0));
         assert!(!password_style_for_class("Button", ES_PASSWORD as isize));
         // A window with no class name cannot be classified secure.
         assert!(!password_style_for_class("", ES_PASSWORD as isize));
@@ -6239,9 +6341,11 @@ mod tests {
         assert_eq!(depth, DEFAULT_TREE_MAX_DEPTH);
         assert_eq!(nodes, DEFAULT_TREE_MAX_NODES);
         // Caller values ride through until a hard cap: the tool schema's
-        // maximums equal these ceilings (24 / 2000 — r5 aligned them after
-        // they advertised 64/10000 the clamp silently overrode), and an
-        // over-cap request is clamped like the physical stack clamps it.
+        // interface maximums stay at 64/10000 (restored after the r5
+        // tightening — the Linux AT-SPI writer feeds them in unclamped),
+        // these 24/2000 ceilings are this stack's narrower EFFECTIVE cap
+        // beneath them, and an over-cap request is clamped like the
+        // physical stack clamps it.
         let (depth, nodes) = tree_budget(&UiTreeOptions {
             max_depth: Some(2),
             max_nodes: Some(5),
@@ -6483,7 +6587,12 @@ mod tests {
     /// classification (sign-extended u32 encoding), and the bypassed family
     /// — the zones degraded to client posts WITH the swallowed-click
     /// warning — is exactly {HTTRANSPARENT, HTNOWHERE, HTERROR} (r7
-    /// extended the warning to the latter two). Pure (r4/r7).
+    /// extended the warning to the latter two). Pure (r4/r7). Note (r9):
+    /// production can only OBSERVE HTTRANSPARENT/HTERROR here — a
+    /// delivered HTNOWHERE (0) is indistinguishable from the probe's
+    /// timeout zero (`nc_zone_of`'s disclosure); this predicate still
+    /// classifies it so the family stays complete if the MSDN
+    /// GetLastError disambiguation is ever wired in.
     #[test]
     fn transparent_zone_receipt_predicate_matches_the_zone_only() {
         assert!(zone_is_transparent(HTTRANSPARENT as u32));
@@ -6556,10 +6665,32 @@ mod tests {
              query: the no-focus-steal focus read must stay wired"
         );
         assert!(
-            src.contains("window-class tree (Win32 HWND walk fallback"),
+            src.contains("window-class tree (Win32 HWND walk fallback")
+                && src.contains("password-flagged rows erase their name"),
             "the fallback payload must name its own degradation (roles are \
-             window classes, captions are names, content is unread) — a tree \
-             that hides its semantics from the model fails here"
+             window classes, names are window text, classic edit content can \
+             surface, password rows erase theirs) — a tree that hides its \
+             semantics from the model fails here"
+        );
+        // (r9) The secure-name erasure must stay wired on BOTH fallback
+        // surfaces: a classic edit's window text IS its content (win32k
+        // keeps standard-control text where the caption read finds it), so
+        // a password-flagged row/label that carries its raw name leaks the
+        // very text the `password` flag exists to protect. The tree row
+        // carries two `if password_row` sites — the flag push and the
+        // erasure; deleting either (especially the erasure, which would
+        // keep the flag and leak the name) drops the count and fails here.
+        assert_eq!(
+            src.matches("if password_row {").count(),
+            2,
+            "the class-tree row must push the password flag AND erase the \
+             field's name (the Linux writer's secure-node contract)"
+        );
+        assert_eq!(
+            src.matches("name: if secure {").count(),
+            1,
+            "the fallback element label must erase a password field's name \
+             (the flag without the erasure protects nothing)"
         );
         assert!(
             src.contains("tree_budget("),

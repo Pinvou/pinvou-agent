@@ -611,6 +611,37 @@ fn benign_element(x: i32, y: i32, width: i32, height: i32) -> ElementInfo {
 // Parameter validation
 // ---------------------------------------------------------------------------
 
+/// (r9) The parser's range must carry the INTERFACE constants (64/10000)
+/// the schema declares, not the stacks' effective ceilings (24/2000):
+/// hardcoding the narrower clamp into `opt_u32_range`'s arguments would
+/// re-split parser from schema — the exact accept-vs-schema gap the parity
+/// test names — while staying green under every existing ui_tree test
+/// (they all parse small trees). Boundary-only behavioral coverage, no
+/// backend involved.
+#[test]
+fn ui_tree_parser_accepts_up_to_the_interface_maximums_and_rejects_above() {
+    for (depth, nodes) in [(24u32, 2000u32), (25, 2001), (64, 10_000)] {
+        let input = json!({"action": "ui_tree", "max_depth": depth, "max_nodes": nodes});
+        assert!(
+            parse_action(&input).is_ok(),
+            "the parser must accept the interface domain ({depth} depth / \
+             {nodes} nodes)"
+        );
+    }
+    for (depth, nodes) in [(65u32, 100u32), (24u32, 10_001u32), (65u32, 10_001u32)] {
+        let input = json!({"action": "ui_tree", "max_depth": depth, "max_nodes": nodes});
+        let err = parse_action(&input)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(
+            !err.is_empty(),
+            "the parser must reject above the interface maximums ({depth} \
+             depth / {nodes} nodes)"
+        );
+    }
+}
+
 #[test]
 fn rejects_coordinate_for_key() {
     let err = parse_action(&json!({"action": "key", "text": "ctrl+s", "x": 1, "y": 2}));
