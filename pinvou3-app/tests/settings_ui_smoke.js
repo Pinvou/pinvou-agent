@@ -34,6 +34,20 @@ const settingsI18nSources = ['zh', 'en', 'ja'].map((lang) => fs.readFileSync(
   path.join(__dirname, '..', 'src', 'shared', 'i18n', `${lang}.js`),
   'utf8',
 ));
+// save_model 桥面钉(review P2):Tauri 顶层命令参数按 camelCase 解码,
+// snake_case 键会解码成缺席——native 的 stale-editor 守卫永不触发。
+// 两条桥(tauri/web)必须同形发送 editIntent。
+const saveModelBridgeSources = [
+  fs.readFileSync(path.join(__dirname, '..', 'src', 'platform', 'tauri', 'bridge', 'settings.js'), 'utf8'),
+  fs.readFileSync(path.join(__dirname, '..', 'src', 'platform', 'web', 'bridge.js'), 'utf8'),
+];
+for (const source of saveModelBridgeSources) {
+  assert.match(
+    source,
+    /invoke\("save_model", \{ model, editIntent: !!\(options && options\.editIntent\) \}\)/,
+    'the save_model bridge must send the edit intent under the camelCase command key',
+  );
+}
 // test_model_connection always resolves a serialized result object (the Rust
 // side maps transport/HTTP failures into the struct, including the 402
 // 'billing' code consumed via connectionMessages below); the FE normalizer
