@@ -140,9 +140,11 @@ const normalizeBaseUrlKey = baseUrl => {
 export function effectiveRouteKey(endpointMode, preset) {
   const explicit = (endpointMode || '').trim().toLowerCase();
   if (explicit) return explicit;
-  // 协议三折（review P2）：Responses 走 Responses 线、anthropic 走 Messages
-  // 原生线、其余 preset 走 Chat Completions。同一 (model, base_url) 下
-  // Messages 与 Chat 是两条合法配置，身份必须区分实际生效协议。
+  // Three-protocol fold (review P2): the Responses preset runs the
+  // Responses wire, the anthropic preset runs the native Messages wire,
+  // and every other preset runs Chat Completions. Messages and Chat are
+  // two legal configurations for one (model, base_url), so the identity
+  // must carry the effective protocol.
   if (preset === 'openai_responses') return 'openai_responses';
   if (preset === 'anthropic') return 'anthropic_messages';
   return '';

@@ -34,9 +34,10 @@ const settingsI18nSources = ['zh', 'en', 'ja'].map((lang) => fs.readFileSync(
   path.join(__dirname, '..', 'src', 'shared', 'i18n', `${lang}.js`),
   'utf8',
 ));
-// save_model 桥面钉(review P2):Tauri 顶层命令参数按 camelCase 解码,
-// snake_case 键会解码成缺席——native 的 stale-editor 守卫永不触发。
-// 两条桥(tauri/web)必须同形发送 editIntent。
+// save_model bridge pins (review P2): Tauri decodes top-level command
+// arguments under their camelCase spelling — a snake_case key decodes as
+// absent and the native stale-editor guard never fires. Both bridges
+// (tauri/web) must send editIntent under the same shape.
 const saveModelBridgeSources = [
   fs.readFileSync(path.join(__dirname, '..', 'src', 'platform', 'tauri', 'bridge', 'settings.js'), 'utf8'),
   fs.readFileSync(path.join(__dirname, '..', 'src', 'platform', 'web', 'bridge.js'), 'utf8'),
@@ -48,9 +49,11 @@ for (const source of saveModelBridgeSources) {
     'the save_model bridge must send the edit intent under the camelCase command key',
   );
 }
-// 编辑意图迁移钉(review P2):每个对既有记录的 saveModel 调用方都必须
-// 显式传 editIntent——漏传时两桥发 false,native 把它当 Add(身份命中
-// 幂等返回会丢掉这次编辑,身份无命中会重建已删记录)。
+// Edit-intent migration pins (review P2): every saveModel caller that
+// mutates an existing record must pass editIntent explicitly — an omitted
+// flag makes both bridges send false and the native writer treats the
+// call as an Add (an identity hit folds idempotently and drops the edit;
+// no identity hit can recreate a deleted record).
 const composerSharedSource = fs.readFileSync(
   path.join(__dirname, '..', 'src', 'features', 'settings', 'composer-shared.jsx'),
   'utf8',
