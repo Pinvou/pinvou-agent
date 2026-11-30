@@ -44,6 +44,17 @@ pub fn decode_line(raw: &str) -> Option<String> {
         .map(|stripped| stripped.strip_suffix('\r').unwrap_or(stripped).to_string())
 }
 
+/// Framing containment on the NDJSON pipe, BOTH directions: one line is
+/// bounded by this many bytes. Lives here (the platform-independent half)
+/// so the worst-case-vs-cap arithmetic is pinned by a Linux-runnable test
+/// (`the_worst_case_honest_tree_fits_one_framing_line`) instead of prose:
+/// the honest full-budget tree sits at ~0.9–0.96 MiB under this 1 MiB cap
+/// (single-digit-percent headroom — see that test for the re-derivation),
+/// so raising `MAX_NAME_CHARS`, the depth cap, or the node cap REQUIRES
+/// re-deriving the bound (a silent bump starts classifying healthy
+/// helpers as framing corruption — kill + cooldown + degrade).
+pub(crate) const MAX_LINE_BYTES: u64 = 1 << 20;
+
 /// One query from the backend. `id` is echoed verbatim; the protocol is
 /// strictly serial (one outstanding request), so the id is a sanity check,
 /// not a demux key.
@@ -202,6 +213,50 @@ mod tests {
         // decoded line against the constant can never be fooled by an
         // unframed chunk that happens to equal the constant.
         assert_eq!(decode_line("{\"ready\":true}"), None);
+    }
+
+    /// The r7 framing bound, mechanically re-derived (r10 — it was guarded
+    /// by prose only, so a silent bump of the name/depth/node caps would
+    /// have surfaced only as healthy helpers being classified as framing
+    /// corruption on full-budget trees). Conservative component bound for
+    /// one worst-case tree row, mirroring the physical stack's
+    /// `[i] role "name" (x,y,w,h) flags` line: depth indent, bracketed
+    /// index, Debug control type, a quoted name at `sanitize_name`'s
+    /// 4-byte-per-char worst (the all-astral name — backslashes, the other
+    /// escape-inflating survivor of `sanitize_name`, cost 1 byte each and
+    /// only double, never reaching 4×/char), an i32-extreme rect, and the
+    /// flag run — plus JSON escape of the row's own template quotes and
+    /// the inter-row newline. Over-estimates on purpose; the row cap and
+    /// the line cap below are the two asserts a cap bump must re-derive.
+    #[test]
+    fn the_worst_case_honest_tree_fits_one_framing_line() {
+        use super::super::helpers::{MAX_NAME_CHARS, MAX_TREE_DEPTH, MAX_TREE_NODES};
+        let indent = MAX_TREE_DEPTH as usize * 2;
+        let index = 8; // "[1999] "
+        let role = 20; // longest Debug control type, with margin
+        let separators = 4;
+        let quoted_name = 2 + MAX_NAME_CHARS * 4;
+        let rect = 52; // four i32 extremes with signs and separators
+        let flags = 44; // disabled focused hidden …, with margin
+        let worst_row = indent + index + role + separators + quoted_name + rect + flags;
+        assert!(
+            worst_row <= 500,
+            "the worst-case row grew past its documented ~480-byte bound \
+             ({worst_row}): a cap was raised — re-derive the framing bound \
+             in MAX_LINE_BYTES' doc before trusting this test's silence"
+        );
+        // Escaping: the row template's own quotes double (+2) and the
+        // inter-row newline doubles (+1); the astral-worst name does not
+        // escape (serde_json passes non-control non-ASCII through).
+        let worst_row_escaped = worst_row + 3;
+        let total = worst_row_escaped * MAX_TREE_NODES as usize;
+        assert!(
+            (total as u64) < MAX_LINE_BYTES,
+            "a full-budget honest tree ({total} bytes) no longer fits one \
+             {MAX_LINE_BYTES}-byte framing line: raising a budget without \
+             re-deriving this bound kills healthy helpers as framing \
+             corruption"
+        );
     }
 
     #[test]

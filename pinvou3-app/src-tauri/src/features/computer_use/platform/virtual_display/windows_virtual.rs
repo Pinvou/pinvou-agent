@@ -89,9 +89,11 @@
 //! `focused_element` serve the real semantic UIA tree from that helper, and
 //! when the helper cannot start or has died (a transport failure) they
 //! degrade to a window-class
-//! walk (role is the window class, name is the caption, cross-process
-//! control content and UIA-only properties unavailable, the classic
-//! `ES_PASSWORD` style the one secure-field signal); programs that
+//! walk (role is the window class, name is the caption; classic
+//! standard-control text — an edit's content included — CAN surface as a
+//! row name here, so password-flagged edits erase theirs, and UIA-only
+//! properties are unavailable, with the classic `ES_PASSWORD` style the
+//! one secure-field signal); programs that
 //! resolve to a packaged-app activation (Paint on Windows 11 is the
 //! observed case)
 //! cannot join the session's kill-on-close job and fail the open with an
@@ -111,6 +113,7 @@
 // trait import the physical stack's writer carries (the Linux gates cannot
 // see this file's body, so an unimported `fmt::Write` would only fail on
 // the Windows leg).
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -935,6 +938,24 @@ fn zone_is_client(zone: u32) -> bool {
 /// route; the click itself is never blocked behind a wedged app for more
 /// than this budget.
 const NC_HITTEST_TIMEOUT_MS: u32 = 200;
+
+/// How long a window's timed-out [`NC_HITTEST_TIMEOUT_MS`] probe skips the
+/// wait and answers the timeout's own client degrade directly. The
+/// timeout proved the target thread cannot pump within the budget
+/// (`SMTO_ABORTIFHUNG` only covers the officially hung — >5s unpumped —
+/// band, so a busy-but-alive app re-pays the full wait on EVERY action:
+/// click, hover move, drag start — up to +4s over a 20-action script).
+/// Short by design: a window that recovered inside the window is routed
+/// client-side for at most this long, which is exactly the behavior its
+/// timed-out probe would have produced anyway. Worker-local state — no
+/// synchronization (the input/query paths are worker-confined).
+const NC_PROBE_MISS_TTL_MS: u64 = 2_000;
+
+/// Bound on the probe-miss cache. Windows close (HWND values get reused),
+/// and the working set of interacted windows per session is small; the
+/// cache prunes expired entries on insert and starts over when full
+/// rather than growing unbounded.
+const NC_PROBE_MISS_CACHE_CAP: usize = 64;
 
 /// Top-level windows enumerated per window-class tree (the composite
 /// capture walks the same Z-order with its own capture cap): the tree's
@@ -2858,6 +2879,13 @@ struct WindowsVirtualDesktopBackend {
     /// Earliest moment the helper may be re-spawned after a failure — a
     /// broken environment must not turn every query into a process storm.
     helper_cooldown_until: Option<Instant>,
+    /// Windows whose last `WM_NCHITTEST` probe timed out, with when
+    /// (HWND address → timeout instant). The input/query paths are
+    /// worker-confined, so this is plain worker-local state. See
+    /// [`NC_PROBE_MISS_TTL_MS`] for why the cache exists and
+    /// [`Self::nc_zone_of`] for how entries are read, written, and
+    /// cleared.
+    nc_probe_misses: HashMap<isize, Instant>,
 }
 
 // SAFETY: the raw OS handles (HDESK / HANDLE / HWND) are kernel objects that
@@ -2946,6 +2974,7 @@ impl WindowsVirtualDesktopBackend {
             opened_processes: Vec::new(),
             uia_helper: None,
             helper_cooldown_until: None,
+            nc_probe_misses: HashMap::new(),
             held_press: None,
             pointer: (0, 0),
             warnings: Vec::new(),
@@ -3144,7 +3173,7 @@ impl WindowsVirtualDesktopBackend {
         // the OS delivers for a real pointer over that zone (wParam is the
         // zone, lParam screen coordinates). A client-zone or an
         // undeliverable zone query falls through to the client move.
-        let zone = unsafe { Self::nc_zone_of(target, px, py) };
+        let zone = unsafe { self.nc_zone_of(target, px, py) };
         if !zone_is_client(zone) {
             return self.post(
                 target,
@@ -3327,20 +3356,37 @@ impl WindowsVirtualDesktopBackend {
     /// to be bypassed get the pre-routing client posts, not an NC message
     /// with a zone code they never asked for — a transparent window will
     /// usually swallow those posts, which [`Self::click`]'s receipt warning
-    /// discloses rather than hiding. r9 disclosure: a DELIVERED HTNOWHERE
-    /// answer (0) is indistinguishable from the timeout/failure zero by
-    /// return value alone — the MSDN-prescribed `SetLastError`/
-    /// `GetLastError(ERROR_TIMEOUT)` disambiguation is not implemented, so
-    /// a custom handler that answers HTNOWHERE degrades silently exactly
-    /// like a timeout (routing identical; only the swallowed-click warning
-    /// is skipped). `DefWindowProc` effectively never answers HTNOWHERE
+    /// discloses rather than hiding. Delivered HTNOWHERE (0) degrades the
+    /// same WITH the warning: the r9 note claiming it was indistinguishable
+    /// from the timeout zero was stale (r10) — this function translates the
+    /// timeout/failure to HTCLIENT, so the caller sees 1 vs 0, and a
+    /// delivered HTNOWHERE reaches [`zone_is_bypassed`]'s warning family
+    /// like HTTRANSPARENT/HTERROR; only the true timeout/failure degrades
+    /// without it. The MSDN-prescribed `SetLastError`/`GetLastError(
+    /// ERROR_TIMEOUT)` disambiguation is therefore unnecessary for this
+    /// contract. `DefWindowProc` effectively never answers HTNOWHERE
     /// for a point the walk just found, so only custom hit-test handlers
-    /// can hit this).
+    /// can hit the delivered case).
     ///
     /// SAFETY: cross-desktop SendMessage with a timeout to a window handle
     /// from the attached worker's own hit test; the out-pointer is a valid
     /// usize slot.
-    unsafe fn nc_zone_of(window: HWND, x: i32, y: i32) -> u32 {
+    ///
+    /// r10 probe-miss cache: a probe that returns zero has demonstrated the
+    /// target thread cannot answer within [`NC_HITTEST_TIMEOUT_MS`]. The
+    /// result is memoized per target window for [`NC_PROBE_MISS_TTL_MS`]:
+    /// until it expires (or the window answers a later probe) the same
+    /// client degrade is returned WITHOUT re-paying the full wait — a
+    /// busy-but-alive app no longer taxes every action of a scripted
+    /// sequence. A successful probe clears the entry first, so a recovered
+    /// window regains NC routing on its very next action.
+    unsafe fn nc_zone_of(&mut self, window: HWND, x: i32, y: i32) -> u32 {
+        // The cached leg: routing and receipt behavior are identical to the
+        // timeout arm below (client posts, no swallowed-click warning) —
+        // only the doomed wait is skipped.
+        if self.nc_probe_recently_timed_out(window) {
+            return HTCLIENT;
+        }
         let mut result: usize = 0;
         // SAFETY: see the fn contract.
         let delivered = unsafe {
@@ -3358,10 +3404,48 @@ impl WindowsVirtualDesktopBackend {
         // target, dying window): the safe answer is the client route, which
         // is what this backend posted before routing existed.
         if delivered.0 == 0 {
+            self.nc_probe_note_timeout(window);
             HTCLIENT
         } else {
+            self.nc_probe_note_success(window);
             result as u32
         }
+    }
+
+    /// Whether `window`'s last probe timed out inside the
+    /// [`NC_PROBE_MISS_TTL_MS`] window; an expired entry is dropped so a
+    /// long-lived handle cannot pin a stale misroute forever.
+    fn nc_probe_recently_timed_out(&mut self, window: HWND) -> bool {
+        let key = window.0 as isize;
+        match self.nc_probe_misses.get(&key) {
+            Some(at) if at.elapsed() < Duration::from_millis(NC_PROBE_MISS_TTL_MS) => true,
+            _ => {
+                self.nc_probe_misses.remove(&key);
+                false
+            }
+        }
+    }
+
+    /// Record a timed-out probe, pruning expired entries when the cache is
+    /// full ([`NC_PROBE_MISS_CACHE_CAP`]); if everything is still fresh
+    /// (pathological churn across many windows), start over rather than
+    /// grow.
+    fn nc_probe_note_timeout(&mut self, window: HWND) {
+        let key = window.0 as isize;
+        if self.nc_probe_misses.len() >= NC_PROBE_MISS_CACHE_CAP {
+            self.nc_probe_misses
+                .retain(|_, at| at.elapsed() < Duration::from_millis(NC_PROBE_MISS_TTL_MS));
+            if self.nc_probe_misses.len() >= NC_PROBE_MISS_CACHE_CAP {
+                self.nc_probe_misses.clear();
+            }
+        }
+        self.nc_probe_misses.insert(key, Instant::now());
+    }
+
+    /// A window that answered a probe is routable again: drop any miss
+    /// entry immediately instead of waiting out the TTL.
+    fn nc_probe_note_success(&mut self, window: HWND) {
+        self.nc_probe_misses.remove(&(window.0 as isize));
     }
 
     /// A click whose hit-test zone is a NON-CLIENT zone. wParam carries the
@@ -3532,7 +3616,19 @@ impl WindowsVirtualDesktopBackend {
                         // SAFETY: client translation of the posted point on
                         // the hit-tested desktop window.
                         let _ = unsafe { ScreenToClient(target, &mut point) };
-                        self.post(target, WM_LBUTTONUP, 0, pack_mouse_lparam(point.x, point.y))?;
+                        // Mirror the client route's stranded-button honesty
+                        // (and the NC plain-pair arm below): a failed
+                        // completion UP leaves the SC_MOVE loop the DOWN
+                        // opened still capturing — the honest error names
+                        // that state instead of the bare post failure.
+                        if let Err(error) =
+                            self.post(target, WM_LBUTTONUP, 0, pack_mouse_lparam(point.x, point.y))
+                        {
+                            return Err(ComputerUseError::failed(format!(
+                                "{error}; the title-bar move loop may still be \
+                                 capturing input (a later left-button up exits it)"
+                            )));
+                        }
                     }
                     if let CaptionCompletion::SystemMenuRelease = completion {
                         // The DOWN opened a capture pump filtered to
@@ -3888,7 +3984,11 @@ fn capability_notes() -> String {
      caption min/max/close buttons fire their system commands — a \
      disabled or absent Close is refused, not faked — and a menu-bar or \
      system-menu press opens the menu, whose items are then clicked with \
-     screen coordinates; while a menu's tracking loop is open it consumes \
+     screen coordinates; a system menu opened by a caption right-press \
+     opens wherever the real pointer currently rests (the OS takes the \
+     release point from the queue's cursor state, not the posted \
+     coordinates, and the hidden desktop is not the input desktop), so \
+     while a menu's tracking loop is open it consumes \
      clicks aimed elsewhere and dismisses on Escape, so drive menus \
      deliberately one step at a time); clicks on window edges, borders, and \
      scrollbars are refused (a press there enters a modal move/size/\
@@ -4096,7 +4196,7 @@ impl ComputerUseBackend for WindowsVirtualDesktopBackend {
         // ignored by every standard non-client handler). A client zone —
         // or a zone query that failed/timed out — stays on the client
         // route below.
-        let zone = unsafe { Self::nc_zone_of(target, x, y) };
+        let zone = unsafe { self.nc_zone_of(target, x, y) };
         if !zone_is_client(zone) {
             return self.nc_click(target, button, count, zone, x, y);
         }
@@ -4109,9 +4209,11 @@ impl ComputerUseBackend for WindowsVirtualDesktopBackend {
             // click is a told-to-the-model fact instead of a bare success
             // (r4; r7 extended the warning to HTNOWHERE/HTERROR, which
             // used to degrade silently — reachable for HTTRANSPARENT/
-            // HTERROR; a DELIVERED HTNOWHERE reads as a probe-timeout zero
-            // and degrades without this warning, see `nc_zone_of`'s r9
-            // disclosure).
+            // HTERROR/HTNOWHERE: the r10 correction retires the old note
+            // that a DELIVERED HTNOWHERE reads as a probe-timeout zero —
+            // the timeout is translated to HTCLIENT in `nc_zone_of`, so
+            // the caller sees 0 vs 1 and this warning branch IS the
+            // delivered-HTNOWHERE path).
             self.warnings.push(
                 "the click routed to the client messages without a drivable \
                  zone (transparent, nowhere, or error); the posted client \
@@ -4240,7 +4342,7 @@ impl ComputerUseBackend for WindowsVirtualDesktopBackend {
         // button) gets the likely-no-effect receipt instead of a bare
         // success (client-area drag simulation cannot move windows or press
         // non-client controls; the notes disclose the same limitation).
-        let start_zone = unsafe { Self::nc_zone_of(target, start_x, start_y) };
+        let start_zone = unsafe { self.nc_zone_of(target, start_x, start_y) };
         if matches!(nc_zone_delivery(start_zone), NcZoneDelivery::ModalLoop) {
             return Err(ComputerUseError::unavailable(
                 "the drag starts on a window edge, border, or scrollbar; \
@@ -5574,6 +5676,15 @@ mod tests {
                 && notes.contains("scrollbars are refused"),
             "the per-zone non-client delivery model must be disclosed"
         );
+        // A caption right-press's system menu opens at the real pointer's
+        // position (the OS reads the release point from the queue's cursor
+        // state, not the posted coordinates) — the model must know the
+        // menu's position is not the one it clicked (r10).
+        assert!(
+            notes.contains("opens wherever the real pointer currently rests"),
+            "the caption right-press menu's real-cursor placement must be \
+             disclosed"
+        );
         assert!(
             notes.contains("cannot be moved") && notes.contains("left_mouse_down/left_mouse_up"),
             "the caption-drag/border-drag/manual-primitive residuals must be \
@@ -6587,12 +6698,12 @@ mod tests {
     /// classification (sign-extended u32 encoding), and the bypassed family
     /// — the zones degraded to client posts WITH the swallowed-click
     /// warning — is exactly {HTTRANSPARENT, HTNOWHERE, HTERROR} (r7
-    /// extended the warning to the latter two). Pure (r4/r7). Note (r9):
-    /// production can only OBSERVE HTTRANSPARENT/HTERROR here — a
-    /// delivered HTNOWHERE (0) is indistinguishable from the probe's
-    /// timeout zero (`nc_zone_of`'s disclosure); this predicate still
-    /// classifies it so the family stays complete if the MSDN
-    /// GetLastError disambiguation is ever wired in.
+    /// extended the warning to the latter two). Pure (r4/r7). Note (r10,
+    /// correcting the r9 note): production DOES observe HTNOWHERE here —
+    /// `nc_zone_of` translates a probe timeout/failure to HTCLIENT, so a
+    /// delivered HTNOWHERE reaches the caller as zone 0 and this predicate
+    /// classifies it into the warning family; only the true timeout
+    /// degrades without the warning.
     #[test]
     fn transparent_zone_receipt_predicate_matches_the_zone_only() {
         assert!(zone_is_transparent(HTTRANSPARENT as u32));
