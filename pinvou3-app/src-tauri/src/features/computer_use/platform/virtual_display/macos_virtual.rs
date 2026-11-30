@@ -1856,8 +1856,10 @@ fn virtual_keycode(key: Key) -> Result<(u16, bool), ComputerUseError> {
             10 => (vk::F10, false),
             11 => (vk::F11, false),
             12 => (vk::F12, false),
-            // The parser (types.rs) already restricts f1..=f12; this arm is
-            // defense in depth only.
+            // The parser (types.rs) accepts f1..=f20 (the limits-audit
+            // widen); this arm is therefore this lane's REAL gate, not
+            // defense in depth: the macos virtual-display surface maps
+            // only F1..=F12, and above-F12 keys fail explicitly here.
             other => {
                 return Err(ComputerUseError::failed(format!(
                     "function key f{other} is outside the supported f1..=f12 range"
