@@ -512,7 +512,15 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
       const [providerKey, setProviderKey] = useState(initialProvider ? initialProvider.key : '');
       const [providerKind, setProviderKind] = useState(initial.provider_kind || (initialProvider && initialProvider.providerKind) || (modelScope === 'cloud' ? PROVIDER_KIND_OFFICIAL_API : ''));
       const [vendor, setVendor] = useState(initial.vendor || (initialProvider && initialProvider.vendor) || '');
-      const [endpointMode, setEndpointMode] = useState((initialProvider && initialProvider.endpointMode) || '');
+      // 端点模式（review P2）：编辑既有记录时从已存 endpoint_mode 初始化，
+      // 目录默认只属于新建记录——从目录初始化会让别名级编辑在 payload 里
+      // 静默改写（或清空）用户显式选过的线协议，还可能与默认档兄弟记录
+      // 撞重复键。已存模式保持到用户主动改线为止。
+      const [endpointMode, setEndpointMode] = useState(
+        initial.__new
+          ? ((initialProvider && initialProvider.endpointMode) || '')
+          : (initial.endpoint_mode || '')
+      );
       const [model, setModel] = useState(initial.model || '');
       const [baseUrl, setBaseUrl] = useState(initial.base_url || '');
       const [contextWindow, setContextWindow] = useState(initial.context_window_tokens ? String(initial.context_window_tokens) : '');
@@ -1254,6 +1262,10 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
         setSaveError('');
         inFlightModelCreates.add(formIdentity);
         try {
+          // 编辑意图随载荷下达（review P2）：`!initial.__new` = 用户在编辑
+          // 一条显式选中的既有记录。native 写入方据此区分「过时编辑器」与
+          // 「刻意的无键重复 Add」——前者在已选 id 消失时必须拒绝而不是被
+          // 身份命中分支静默吞掉。
           const outcome = await onSave({
             id, name: saveName, preset,
             alias: showAliasField ? (alias.trim() || null) : null,
@@ -1273,7 +1285,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
             // 图片能力/视觉模型(阶段 G):选了自身等同未配置。
             image_capability_override: imageCapability || 'pinvou',
             vision_model_id: visionModelId && visionModelId !== id ? visionModelId : null,
-          });
+          }, { editIntent: !initial.__new });
           // 已落库:进父层「已提交未确认」簿(r3 复审刷新失败分支)——桥内刷新链
           // 若吞掉 list_models 失败,身份仍被拦,直到列表真正确认它;链尾裁定
           // 说身份已被删(刷新尾窗内)则不入簿(复审 P2×2,见 bookSaveOutcome)。

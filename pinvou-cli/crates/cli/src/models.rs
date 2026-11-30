@@ -1733,8 +1733,15 @@ fn edit<S: CredentialStore>(
     // destroy a secret prefs still points at — a READ ERROR therefore stays
     // distinct from "no previous secret", the same three-way rollback
     // `search_set` documents.
-    let mut written: Option<(CredentialReference, Result<Option<String>, String>)> = None;
-    let transaction = UserPrefs::update_transaction_with_post_commit(
+    let written = std::cell::RefCell::new(
+        Option::<(CredentialReference, Result<Option<String>, String>)>::None,
+    );
+    // A clone of the replacement key for the in-lock rollback paths: both
+    // the mutate-error rollback and the commit-failure recovery hook need
+    // what the failed lane wrote, and the mutate closure still borrows
+    // `replacement` itself.
+    let rollback_replacement = replacement.clone();
+    let transaction = UserPrefs::update_transaction_with_recovery(
         |prefs| {
             let Some(existing) = prefs.model_by_id(&id) else {
                 return Err(format!("model not found: {id}"));
@@ -1749,6 +1756,29 @@ fn edit<S: CredentialStore>(
             // behavior: the dead fallback silently never fires.
             if changes.vision_model_id.is_some() {
                 require_known_vision_model(prefs, updated.vision_model_id.as_deref())?;
+            }
+            // Destination guard (review P2): an identity-changing edit
+            // (`--model` / `--base-url` / `--endpoint-mode`) must not land on
+            // ANOTHER record's identity — the desktop save arm runs the same
+            // locked check before replacing the row, and without it here the
+            // matched-id upsert below replaces in place and a duplicate is
+            // born while the command reports success. Checked BEFORE any
+            // credential effect so a refused edit leaves both the keyring
+            // and settings.json untouched.
+            if prefs.destination_conflicts(
+                &id,
+                &existing.model,
+                &existing.base_url,
+                Some(&existing.effective_route()),
+                &updated.model,
+                &updated.base_url,
+                Some(&updated.effective_route()),
+            ) {
+                return Err(
+                    "another model already exists at the target identity after normalization; \
+                     pick a distinct endpoint or model name"
+                        .to_string(),
+                );
             }
             match (&replacement, clear_api_key) {
                 // Replace: store first, then mark configured, all inside the
@@ -1774,7 +1804,7 @@ fn edit<S: CredentialStore>(
                     }
                     let reference = updated.credential_reference();
                     let previous = store.get(&reference).map_err(|error| error.user_message());
-                    written = Some((reference.clone(), previous));
+                    *written.borrow_mut() = Some((reference.clone(), previous));
                     store
                         .set(&reference, key)
                         .map_err(|error| format!("credential store unavailable: {error}"))?;
@@ -1804,8 +1834,23 @@ fn edit<S: CredentialStore>(
             updated.api_key = String::new();
             // Conflict propagation (review P2): the id always matches here,
             // so this only surfaces if the contract above changes — an
-            // occupied-identity conflict must not vanish silently.
-            prefs.upsert_model(updated)?;
+            // occupied-identity conflict must not vanish silently. This is
+            // the one mutate error that can fire AFTER the Replace arm
+            // already wrote the keyring: roll the write back here, BEFORE
+            // the error leaves the critical section — a restore executed
+            // after the locks released would race a concurrent writer that
+            // committed a newer secret for the same reference (the same
+            // delayed-restore witness the GUI lane pins).
+            prefs.upsert_model(updated).inspect_err(|_| {
+                if let Some((reference, previous)) = written.borrow_mut().take() {
+                    rollback_keyring_write(
+                        store,
+                        &reference,
+                        rollback_replacement.clone(),
+                        Some(previous.map_err(|_| ())),
+                    );
+                }
+            })?;
             if set_active {
                 prefs.advanced.active_model_id = Some(id.to_owned());
             }
@@ -1824,19 +1869,29 @@ fn edit<S: CredentialStore>(
                 ),
             );
         },
+        // Commit-failure rollback (review P2): runs INSIDE the transaction's
+        // critical section — the previous out-of-transaction rollback raced
+        // a concurrent writer that could commit a newer secret for the same
+        // reference between the failed save and the restore, and the stale
+        // restore would silently undo it. The three-way `previous` is
+        // preserved: a read error leaves the reference untouched (the
+        // `Some(Err)` arm in `rollback_keyring_write` never deletes a secret
+        // prefs may still point at). The mutate-error path rolls back at its
+        // own failure point (the upsert conflict arm above); what remains
+        // here is exactly the save_unlocked failure after a Replace write.
+        || {
+            if let Some((reference, previous)) = written.borrow_mut().take() {
+                rollback_keyring_write(
+                    store,
+                    &reference,
+                    rollback_replacement.clone(),
+                    Some(previous.map_err(|_| ())),
+                );
+            }
+            Ok(())
+        },
     );
     if let Err(error) = transaction {
-        if let Some((reference, previous)) = written {
-            // (The Replace arm only writes non-empty values, so `written`
-            // being Some implies `replacement` is Some and holds exactly
-            // what was stored.)
-            rollback_keyring_write(
-                store,
-                &reference,
-                replacement.clone(),
-                Some(previous.map_err(|_| ())),
-            );
-        }
         return Err(prefs_error(error));
     }
     let had_stored_reference = cleared_stored_reference.get();
@@ -9965,6 +10020,84 @@ mod tests {
             store.entries(),
             vec!["sk-old".to_owned()],
             "rollback must RESTORE the previous secret, not delete it"
+        );
+    }
+
+    /// An identity-changing edit must not land on ANOTHER record's identity:
+    /// the matched-id upsert replaces in place, so without the destination
+    /// guard `models edit --model/--base-url` moves A onto B's identity,
+    /// leaves a duplicate, and reports success (review P2). The guard fires
+    /// BEFORE any credential effect, so a refused edit is a total no-op.
+    #[test]
+    fn edit_to_an_occupied_identity_conflicts_before_credentials() {
+        let _env_lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _home = TempHome::new("edit-destination-guard");
+        let store = RecordingStore::new();
+
+        let a = add_model(&store, "Alpha", "M1", "https://gateway-a.test", None);
+        let b = add_model(&store, "Beta", "M2", "https://gateway-b.test", None);
+        assert_ne!(a, b, "two distinct records seeded");
+
+        // Move A onto B's identity via --model/--base-url (no key involved).
+        let result = edit(
+            &store,
+            EditModel {
+                id: a.clone(),
+                changes: Box::new(ModelEdit {
+                    model: Some("M2".to_owned()),
+                    base_url: Some("https://gateway-b.test".to_owned()),
+                    ..ModelEdit::default()
+                }),
+                api_key_env: None,
+                api_key_stdin: false,
+                clear_api_key: false,
+                yes: false,
+                set_active: false,
+            },
+            OutputMode::Human,
+        );
+
+        let error = result.expect_err("an edit onto an occupied identity must conflict");
+        assert_eq!(error.exit_code(), ExitCode::Failed);
+        assert!(
+            error.to_string().contains("another model already exists"),
+            "the error must name the destination conflict: {error}"
+        );
+        let prefs = UserPrefs::load();
+        let kept_a = prefs
+            .model_by_id(&a)
+            .expect("record A survives the refusal");
+        assert_eq!(
+            (kept_a.model.as_str(), kept_a.base_url.as_str()),
+            ("M1", "https://gateway-a.test"),
+            "record A keeps its own identity"
+        );
+        assert!(prefs.model_by_id(&b).is_some(), "record B is untouched");
+        // Three, not two: fresh CLI homes ship the default deepseek-flash
+        // record alongside the two seeded here — the refused edit must add
+        // no fourth record and no duplicate of either.
+        assert_eq!(
+            prefs.advanced.saved_models.len(),
+            3,
+            "the refused edit must not create or duplicate a record"
+        );
+        assert_eq!(
+            prefs
+                .advanced
+                .saved_models
+                .iter()
+                .filter(|m| m.model.trim().to_lowercase() == "m2"
+                    && m.base_url
+                        .trim()
+                        .eq_ignore_ascii_case("https://gateway-b.test"))
+                .count(),
+            1,
+            "exactly one record at B's identity"
+        );
+        assert!(
+            store.operations().iter().all(|op| !op.starts_with("set:")),
+            "the guard must fire BEFORE any credential effect: {:?}",
+            store.operations()
         );
     }
 

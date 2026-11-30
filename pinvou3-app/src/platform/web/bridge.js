@@ -4659,7 +4659,11 @@ function readPublishedModelsEvidence() { return pinvouSharedweb().readPublishedM
    // lane): the batch add-all loop skips the per-row reload tail and the
    // caller refreshes once via reloadSavedModels(). Default keeps the
    // save-then-refresh chain single-row callers rely on.
-   await invoke("save_model", { model });
+   // options.editIntent (review P2, same semantics as the tauri lane): the
+   // editor passes the edit-vs-add intent through to the native writer —
+   // an edit whose selected id has vanished must be rejected, not folded
+   // into an identity hit.
+   await invoke("save_model", { model, edit_intent: !!(options && options.editIntent) });
    if (options && options.deferRefresh) return { refresh: 'deferred' };
    // Chain-end verdict, same contract as the tauri lane (review P2, late
    // compound-save completion): an ACCEPTED reload-tail response is a

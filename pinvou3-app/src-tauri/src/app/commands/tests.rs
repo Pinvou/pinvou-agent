@@ -2894,7 +2894,7 @@ fn save_model_inner_commits_prefs_before_the_deferred_delete() {
         // delete-inside-the-transaction ordering would have failed the command
         // and left the stale credential reference in place.
         let _persisted =
-            super::settings::save_model_inner(model, &store).expect("the save must succeed");
+            super::settings::save_model_inner(model, None, &store).expect("the save must succeed");
 
         let prefs = UserPrefs::load();
         let saved = prefs
@@ -2930,7 +2930,7 @@ fn keyless_add_to_an_occupied_identity_is_idempotent() {
         let model = model_deletion_test_model("m-fresh", false);
         let store = crate::platform::credential_store::RecordingCredentialStore::new();
 
-        let persisted = super::settings::save_model_inner(model, &store)
+        let persisted = super::settings::save_model_inner(model, None, &store)
             .expect("a keyless add onto an occupied identity must succeed idempotently");
 
         assert_eq!(
@@ -2963,7 +2963,7 @@ fn keyed_add_to_an_occupied_identity_conflicts_before_credentials() {
         model.api_key = "sk-intruder".to_string();
         let store = crate::platform::credential_store::RecordingCredentialStore::new();
 
-        let error = super::settings::save_model_inner(model, &store)
+        let error = super::settings::save_model_inner(model, None, &store)
             .expect_err("a keyed add onto an occupied identity must conflict");
 
         assert!(
@@ -2980,6 +2980,172 @@ fn keyed_add_to_an_occupied_identity_conflicts_before_credentials() {
             store.ops().iter().all(|op| !op.starts_with("set:")),
             "the conflict must fire BEFORE any credential effect: {:?}",
             store.ops()
+        );
+    });
+}
+
+#[test]
+fn edit_intent_on_a_vanished_id_is_rejected_even_when_the_identity_is_occupied() {
+    crate::platform::test_support::with_temp_home("save-edit-intent-occupied", || {
+        seed_model_deletion_prefs(&[model_deletion_test_model("m-a", true)]);
+        // The editor was open on m-gone; m-gone was removed and its identity
+        // was recreated as m-a. The identity hit must NOT fold the edit into
+        // m-a (that would silently drop the user's changes) — the edit
+        // intent forces the rejection.
+        let model = model_deletion_test_model("m-gone", false);
+        let store = crate::platform::credential_store::RecordingCredentialStore::new();
+
+        let error = super::settings::save_model_inner(model, Some(true), &store)
+            .expect_err("an edit of a removed id must be rejected");
+
+        assert!(
+            error.contains("removed while this editor was open"),
+            "the error must name the stale edit: {error}"
+        );
+        let prefs = UserPrefs::load();
+        assert_eq!(prefs.advanced.saved_models.len(), 1, "no second record");
+        let kept = prefs
+            .model_by_id("m-a")
+            .expect("the occupied record survives untouched");
+        assert_eq!(kept.name, "Model m-a");
+        assert!(
+            store.ops().iter().all(|op| !op.starts_with("set:")),
+            "the rejection must fire BEFORE any credential effect: {:?}",
+            store.ops()
+        );
+    });
+}
+
+#[test]
+fn edit_intent_on_a_vanished_unoccupied_id_is_rejected_too() {
+    crate::platform::test_support::with_temp_home("save-edit-intent-unoccupied", || {
+        seed_model_deletion_prefs(&[model_deletion_test_model("m-a", true)]);
+        // Fresh id AND fresh identity (nothing to fold into) — an edit intent
+        // on a missing id is still a stale editor, not a deliberate add.
+        let mut model = model_deletion_test_model("m-gone", false);
+        model.model = "another-model".to_string();
+        model.base_url = "https://another-gateway.test".to_string();
+        let store = crate::platform::credential_store::RecordingCredentialStore::new();
+
+        let error = super::settings::save_model_inner(model, Some(true), &store)
+            .expect_err("an edit intent on an absent id must be rejected");
+
+        assert!(
+            error.contains("removed while this editor was open"),
+            "the error must name the stale edit: {error}"
+        );
+        let prefs = UserPrefs::load();
+        assert_eq!(
+            prefs.advanced.saved_models.len(),
+            1,
+            "the stale edit must not create a record"
+        );
+    });
+}
+
+#[test]
+fn anthropic_and_chat_presets_are_distinct_identities_at_null_mode() {
+    crate::platform::test_support::with_temp_home("save-protocol-identity", || {
+        seed_model_deletion_prefs(&[model_deletion_test_model("m-chat", true)]);
+        // Same (model, base_url), both endpoint_mode=null: the Messages
+        // preset dispatches the Anthropic Messages wire while the chat
+        // preset runs Chat Completions — two legal configurations for one
+        // gateway, so the keyless Add must land as a distinct record, not
+        // fold idempotently into the chat record (review P2).
+        let anthropic_json = serde_json::json!({
+            "id": "m-messages",
+            "name": "Model m-messages",
+            "preset": "anthropic",
+            "model": "deepseek-v4-pro",
+            "base_url": "https://api.deepseek.com"
+        });
+        let model: SavedModel =
+            serde_json::from_value(anthropic_json).expect("deserialize anthropic fixture");
+        let store = crate::platform::credential_store::RecordingCredentialStore::new();
+
+        let persisted = super::settings::save_model_inner(model, None, &store)
+            .expect("a keyless Messages add at a chat-occupied gateway must land distinctly");
+
+        assert_eq!(
+            persisted, "m-messages",
+            "the fresh Messages record is persisted, not the chat record's id"
+        );
+        let prefs = UserPrefs::load();
+        assert_eq!(prefs.advanced.saved_models.len(), 2, "both records exist");
+        let chat = prefs.model_by_id("m-chat").expect("chat record survives");
+        let messages = prefs
+            .model_by_id("m-messages")
+            .expect("messages record exists");
+        assert_ne!(
+            chat.effective_route(),
+            messages.effective_route(),
+            "the two protocols must carry distinct route keys"
+        );
+
+        // The same protocol again IS one identity: the second keyless
+        // Messages add folds idempotently onto m-messages.
+        let again: SavedModel = serde_json::from_value(serde_json::json!({
+            "id": "m-again",
+            "name": "Model m-again",
+            "preset": "anthropic",
+            "model": "deepseek-v4-pro",
+            "base_url": "https://api.deepseek.com"
+        }))
+        .expect("deserialize second anthropic fixture");
+        let persisted_again = super::settings::save_model_inner(again, None, &store)
+            .expect("a repeated keyless Messages add must stay idempotent");
+        assert_eq!(
+            persisted_again, "m-messages",
+            "same protocol, same identity"
+        );
+        let prefs = UserPrefs::load();
+        assert_eq!(
+            prefs.advanced.saved_models.len(),
+            2,
+            "the repeat must not create a third record"
+        );
+        assert!(
+            store.ops().iter().all(|op| !op.starts_with("set:")),
+            "no keyring write may run on any keyless lane: {:?}",
+            store.ops()
+        );
+    });
+}
+
+#[test]
+fn unreadable_previous_credential_refuses_the_replace() {
+    crate::platform::test_support::with_temp_home("save-replace-read-error", || {
+        seed_model_deletion_prefs(&[model_deletion_test_model("m-r", true)]);
+        let store = crate::platform::credential_store::RecordingCredentialStore::new();
+        store.seed("pinvou3-model-api-key:model:m-r", "sk-old");
+        store.fail_get();
+
+        // The Replace arm cannot capture the working secret — proceeding
+        // would overwrite it with no restore record for a failed commit.
+        // The save must be refused BEFORE any keyring effect (review P2).
+        let mut model = model_deletion_test_model("m-r", true);
+        model.api_key = "sk-new".to_string();
+
+        let error = super::settings::save_model_inner(model, Some(true), &store)
+            .expect_err("an unreadable previous secret must refuse the replace");
+
+        assert!(
+            error.contains("could not be read from the keyring"),
+            "the error must name the unreadable capture: {error}"
+        );
+        assert!(
+            store.ops().iter().all(|op| !op.starts_with("set:")),
+            "the refusal must precede the keyring overwrite: {:?}",
+            store.ops()
+        );
+        let prefs = UserPrefs::load();
+        let kept = prefs
+            .model_by_id("m-r")
+            .expect("the record survives the refusal");
+        assert_eq!(
+            kept.credential_ref.as_ref().map(|r| r.account.clone()),
+            Some("model:m-r".to_string()),
+            "the stored reference is untouched"
         );
     });
 }
@@ -3006,7 +3172,7 @@ fn commit_failure_restores_the_previous_secret() {
             std::fs::Permissions::from_mode(0o555),
         )
         .expect("make PINVOU3_HOME read-only");
-        let error = super::settings::save_model_inner(model, &store)
+        let error = super::settings::save_model_inner(model, None, &store)
             .expect_err("the failing disk write must fail the save");
         std::fs::set_permissions(
             crate::platform::paths::pinvou3_home(),
@@ -3050,7 +3216,7 @@ fn destination_check_rejects_a_triple_suffix_edit_at_the_final_identity() {
                 .to_string();
         let store = crate::platform::credential_store::RecordingCredentialStore::new();
 
-        let error = super::settings::save_model_inner(edited, &store)
+        let error = super::settings::save_model_inner(edited, None, &store)
             .expect_err("the triple-suffix edit must conflict at the final identity");
 
         assert!(

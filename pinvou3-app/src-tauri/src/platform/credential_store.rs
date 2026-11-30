@@ -1347,6 +1347,7 @@ pub struct RecordingCredentialStore {
     ops: std::sync::Mutex<Vec<String>>,
     fail_set: std::sync::Mutex<bool>,
     fail_delete: std::sync::Mutex<bool>,
+    fail_get: std::sync::Mutex<bool>,
     // Pre-existing keyring entries for `get` (label → value): lets a test
     // exercise the Replace arm's previous-secret capture without a real
     // keyring.
@@ -1360,6 +1361,7 @@ impl RecordingCredentialStore {
             ops: std::sync::Mutex::new(Vec::new()),
             fail_set: std::sync::Mutex::new(false),
             fail_delete: std::sync::Mutex::new(false),
+            fail_get: std::sync::Mutex::new(false),
             seeded: std::sync::Mutex::new(Vec::new()),
         }
     }
@@ -1384,6 +1386,13 @@ impl RecordingCredentialStore {
         *self.fail_set.lock().expect("recording fail lock") = true;
     }
 
+    /// Injects a `get` read failure (the Replace arm's previous-secret
+    /// capture lane must refuse the replacement instead of treating the
+    /// unreadable secret as absent).
+    pub fn fail_get(&self) {
+        *self.fail_get.lock().expect("recording fail lock") = true;
+    }
+
     pub fn fail_delete(&self) {
         *self.fail_delete.lock().expect("recording fail lock") = true;
     }
@@ -1400,6 +1409,9 @@ impl CredentialStore for RecordingCredentialStore {
             .lock()
             .expect("recording ops lock")
             .push("get".to_string());
+        if *self.fail_get.lock().expect("recording fail lock") {
+            return Err(CredentialError::new("injected get failure"));
+        }
         let label = Self::label(reference);
         Ok(self
             .seeded

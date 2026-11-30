@@ -165,9 +165,25 @@ pub(super) fn apply_model_credential(
                     // Capture the working secret before the overwrite (review
                     // P2): the commit may still fail after this set, and the
                     // caller must restore the old value so the saved model's
-                    // credential keeps working.
+                    // credential keeps working. Three-way read (review P2):
+                    // a keystore READ ERROR must not collapse into "no
+                    // previous secret" — the replacement would then proceed
+                    // without a restore record and a failed commit would
+                    // leave the working credential replaced by the key the
+                    // failed save wrote. Refuse the save here, before any
+                    // keyring effect: the working configuration is left
+                    // exactly as it was.
                     let previous = if old.is_some() {
-                        store.get(&reference).ok().flatten()
+                        match store.get(&reference) {
+                            Ok(value) => value,
+                            Err(e) => {
+                                return Err(format!(
+                                    "the previous credential could not be read from the keyring ({}); \
+                                     refusing to replace it — the saved configuration is left unchanged",
+                                    e.user_message()
+                                ));
+                            }
+                        }
                     } else {
                         None
                     };
@@ -559,7 +575,11 @@ pub async fn reveal_model_api_key(id: String) -> Result<Option<String>, String> 
 /// (pinvou 档,内置已验证能力表兜底,见 `effective_image_capability`);
 /// 需要确证时用户可在表单里手动「测试图片能力」。
 #[tauri::command]
-pub async fn save_model(model: SavedModel, pool: State<'_, EnginePool>) -> Result<(), String> {
+pub async fn save_model(
+    model: SavedModel,
+    edit_intent: Option<bool>,
+    pool: State<'_, EnginePool>,
+) -> Result<(), String> {
     // Round-51 review: the settings transaction holds the cross-process
     // settings.json.lock across keychain I/O (the CLI's models family writes
     // the same transaction from a second process), so the blocking body
@@ -567,7 +587,10 @@ pub async fn save_model(model: SavedModel, pool: State<'_, EnginePool>) -> Resul
     // codex.rs conversion: these runtime workers also drive the engine
     // session pumps.
     let store = SystemCredentialStore::new();
-    let persisted = join_blocking("save_model", move || save_model_inner(model, &store)).await?;
+    let persisted = join_blocking("save_model", move || {
+        save_model_inner(model, edit_intent, &store)
+    })
+    .await?;
     // Notify with the ACTUAL persisted id (review P2): the transaction may
     // have reconciled the fresh allocation onto an existing record.
     pool.mark_model_updated(&persisted);
@@ -578,6 +601,7 @@ pub async fn save_model(model: SavedModel, pool: State<'_, EnginePool>) -> Resul
 /// the command, mirroring [`delete_model_inner`].
 pub(super) fn save_model_inner(
     mut model: SavedModel,
+    edit_intent: Option<bool>,
     store: &dyn CredentialStore,
 ) -> Result<String, String> {
     let model_id = model.id.clone();
@@ -629,6 +653,17 @@ pub(super) fn save_model_inner(
             let (target_id, old) = if prefs.model_by_id(&model.id).is_some() {
                 let retained = prefs.model_by_id(&model.id).cloned();
                 (model.id.clone(), retained)
+            } else if edit_intent.unwrap_or(false) {
+                // 编辑意图 + 已选 id 消失（review P2）：表单在保存用户显式
+                // 选中的既有记录；id 已不在表（编辑期间被删，身份可能已
+                // 被重建或没有）时，把这次编辑折叠进撞身份的既有记录会静默
+                // 丢弃用户的修改。拒绝并让编辑器保持打开——无键 Add 的
+                // 幂等契约属于真正的 Add（edit_intent=false/None），在下一
+                // 分支原样保留。
+                return Err(sanitize_command_error(
+                    "save_model",
+                    "the selected model was removed while this editor was open; reopen the model list and edit the current record",
+                ));
             } else if let Some(hit) = prefs.resolve_model_identity(
                 &model.model,
                 &model.base_url,

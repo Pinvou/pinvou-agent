@@ -103,7 +103,10 @@ function readPublishedModelsEvidence() { return pinvouSharedtauriSettings().read
    // 100x IPC storm. The caller reloads once via reloadSavedModels() when the
    // loop finishes. Default (no options) keeps the save-then-refresh chain
    // every single-row caller relies on.
-   await invoke("save_model", { model });
+   // options.editIntent (review P2): the editor passes the edit-vs-add
+   // intent through to the native writer — an edit whose selected id has
+   // vanished must be rejected, not folded into an identity hit.
+   await invoke("save_model", { model, edit_intent: !!(options && options.editIntent) });
    if (options && options.deferRefresh) return { refresh: 'deferred' };
    // Chain-end verdict (review P2, late compound-save completion): loadModels
    // starts AFTER the upsert resolves, so an ACCEPTED response is a confirmed

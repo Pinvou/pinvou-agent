@@ -399,7 +399,11 @@ const expectedProtocolHashes = {
   // invoke payload gains `noAuth` (the form's keyless posture suppresses the
   // retained form key and the saved-credential fallback for the automatic
   // probe, same caliber as the two test commands).
-  settings: 'cded938320d66a29d605f1a3c2fb0f880f489409861bfc7c24d741f1c6e67fd1',
+  // Recomputed for the edit-intent parameter (review P2): save_model's
+  // invoke payload gains `edit_intent` (the editor's edit-vs-add intent —
+  // an edit whose selected id has vanished must be rejected by the native
+  // writer, not folded into an identity hit).
+  settings: '1c82e8e6781a1c71007c31e3497b2be314117772ce78d0cf527b72f6f403a609',
   // Recomputed for the reintroduced update:progress listener: the 200 ms
   // download-progress coalescing machinery (trailing throttle, completion
   // flush, cancel/failure cleanup) is back as the frontend contract for the
