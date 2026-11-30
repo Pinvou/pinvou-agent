@@ -54,10 +54,13 @@ assert.match(
   /tabIndex=\{0\}/,
   'each change-log row must be keyboard-focusable',
 );
+// Keyboard-only sighted users: focus lifts the whitespace clip so the
+// full value is visually present (title is pointer-only, the text
+// content already carries the full value for screen readers).
 assert.match(
   region,
-  /aria-label=\{fullValue\}/,
-  'each row must expose the full old -> new values as its accessible name',
+  /focus:whitespace-normal focus:break-all/,
+  'a focused row must lift the truncate clip so keyboard users read the full value',
 );
 
 // --- The element snapshot's `text` must stay FULL: the inspector's editable
