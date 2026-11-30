@@ -1501,7 +1501,7 @@ mod tests {
             .expect("rewind_to_turn must exist");
         let region = &source[start..];
         let precheck = region
-            .find("precheck_rewind_truncate(&session_id_precheck, keep_turns)")
+            .find("precheck_rewind_truncate(&session_id_precheck, keep_turns")
             .expect("the backup admission precheck must stay wired in rewind_to_turn");
         let restore = region
             .find("checkpoints::restore_checkpoint")

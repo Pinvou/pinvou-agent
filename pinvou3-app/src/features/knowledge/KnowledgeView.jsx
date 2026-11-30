@@ -881,7 +881,10 @@ const OutputLivePreview = ({ o, onOpen, outPreviewCache, runQueuedPreview, remem
       // 续页落地前校验,被取代即整体丢弃(与 failedPaginationRef 同一模式)。
       // 续页的代际取自产生这页 offset 的那次重置(docsPaging.gen),不是点击时刻的
       // 最新代际:重置在途时旧 footer 仍可见,点击会拿旧 offset 配新集发一条注定
-      // 作废的请求——旧代际在落地时必被校验丢弃,这里在点击时就直接拒发。
+      // 作废的请求——旧 offset 在落地时必被代际校验整体丢弃。注意与 search
+      // 表不同:loadDocs 在进入时即盖章新代际,重置在途时点击侧两侧代际相等、
+      // 点击时代际检查放行——此处的拦截面是 collId 身份检查与落地校验,
+      // 两者都过时落地的也是连贯状态(kb_docs_paging_stamp 钉住该形状)。
       // 代际之外还要盖章「这是哪个集的 offset」(docsPaging.collId):轮询曾以
       // 闭包旧集触发的重置落地后,它本身就是最新代际,代际守卫拦不住跨集续页
       // (r15 review)——身份不配在点击时直接拒发。

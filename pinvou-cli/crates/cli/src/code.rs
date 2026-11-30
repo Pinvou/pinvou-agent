@@ -6404,7 +6404,7 @@ max_context_size = 1000
             .expect("checkpoints_rewind must exist");
         let region = &source[start..];
         let precheck = region
-            .find("precheck_rewind_truncate(session, keep_turns)")
+            .find("precheck_rewind_truncate(session, keep_turns")
             .expect("the backup admission precheck must stay wired in checkpoints_rewind");
         let restore = region
             .find("checkpoints::restore_checkpoint")

@@ -68,7 +68,7 @@ test('renders every hard limit in all supported languages', () => {
     );
     assert.match(
       formatAttachmentLimitError(ATTACHMENT_LIMIT_ERROR_CODES.archiveExpandedTooLarge, dictionary.uiAttachments),
-      /100/,
+      /(^|\D)100(\D|$)/,
     );
     assert.equal(
       formatAttachmentLimitError(ATTACHMENT_LIMIT_ERROR_CODES.archiveUnsafeEntry, dictionary.uiAttachments),
@@ -136,6 +136,42 @@ test('ordinary chat and Codex paste entries use the shared limit formatter', () 
       copy,
       /(^|\D)200(\D|$)/,
       `the inline web copy must say 200 entries (the ingest_archive.rs cap), got: ${copy}`,
+    );
+  }
+  // The other two inline limit figures get the same treatment (r17
+  // review G-2): unlike fileTooLarge, whose figure derives from the
+  // shared constant at render time, these are literal strings in the
+  // bridge, so a backend cap move would silently leave them lying
+  // unless a pin names the value. Boundary-aware for the same reason
+  // as the 200 pin above.
+  const inlineDeviceCopies = [
+    ...webBridge.matchAll(/deviceUploadTooLarge:\s*name\s*=>\s*`([^`]*)`/g),
+  ].map(match => match[1]);
+  assert.equal(
+    inlineDeviceCopies.length,
+    3,
+    'the web bridge must define device-upload copy in all three inline languages',
+  );
+  for (const copy of inlineDeviceCopies) {
+    assert.match(
+      copy,
+      /(^|\D)50(\D|$)/,
+      `the inline web copy must say 50 MB (the file_ingest::MAX_FILE_BYTES mirror locked by web_access), got: ${copy}`,
+    );
+  }
+  const inlineExpandedCopies = [
+    ...webBridge.matchAll(/archiveExpandedTooLarge:\s*[`'"]([^`'"]*)[`'"]/g),
+  ].map(match => match[1]);
+  assert.equal(
+    inlineExpandedCopies.length,
+    3,
+    'the web bridge must define expanded-size copy in all three inline languages',
+  );
+  for (const copy of inlineExpandedCopies) {
+    assert.match(
+      copy,
+      /(^|\D)100(\D|$)/,
+      `the inline web copy must say 100 MB (the ingest_archive.rs MAX_ARCHIVE_EXPANDED_BYTES cap), got: ${copy}`,
     );
   }
 });
