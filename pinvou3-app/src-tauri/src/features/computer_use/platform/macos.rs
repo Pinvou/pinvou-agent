@@ -2712,6 +2712,7 @@ mod tests {
             next_index: 0,
             remaining: 2,
             truncated: false,
+            truncated_by_depth: false,
             deadline: Instant::now() + AX_TREE_TIME_LIMIT,
             errors: AttrErrors::new(),
         };
@@ -2727,6 +2728,7 @@ mod tests {
             next_index: 0,
             remaining: 10,
             truncated: false,
+            truncated_by_depth: false,
             // Instant subtraction panics on overflow instead of wrapping, so
             // checked_sub builds the past instant.
             deadline: Instant::now()

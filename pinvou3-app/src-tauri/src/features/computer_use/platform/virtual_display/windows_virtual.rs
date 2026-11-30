@@ -6870,13 +6870,15 @@ mod tests {
              tracking at a decoded point near the origin (r7)"
         );
         assert_eq!(
-            src.matches("self.post(target, WM_LBUTTONUP, 0, pack_mouse_lparam(point.x, point.y))?")
+            src.matches("self.post(target, WM_LBUTTONUP, 0, pack_mouse_lparam(point.x, point.y))")
                 .count(),
             1,
             "the LEFT completion post itself (a client WM_LBUTTONUP with no \
              button mark at the caption point) — deleting the post while \
              keeping the gate compiles and wedges caption presses in the \
-             OS's move loop"
+             OS's move loop (r10: the post now rides an if-let that appends \
+             the stranded-move-loop annotation on failure, so the needle no \
+             longer pins the bare `?` shape)"
         );
         assert_eq!(
             src.matches("pack_mouse_lparam(screen_x, screen_y)").count(),
