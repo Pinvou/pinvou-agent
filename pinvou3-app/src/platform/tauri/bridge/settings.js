@@ -105,8 +105,12 @@ function readPublishedModelsEvidence() { return pinvouSharedtauriSettings().read
    // every single-row caller relies on.
    // options.editIntent (review P2): the editor passes the edit-vs-add
    // intent through to the native writer — an edit whose selected id has
-   // vanished must be rejected, not folded into an identity hit.
-   await invoke("save_model", { model, edit_intent: !!(options && options.editIntent) });
+   // vanished must be rejected, not folded into an identity hit. The key
+   // is camelCase: Tauri's top-level command arguments decode under their
+   // camelCase spelling (the same convention probe_local_server_kind's
+   // baseUrl/modelId/noAuth payload uses); a snake_case key decodes as
+   // absent and the native guard would never fire.
+   await invoke("save_model", { model, editIntent: !!(options && options.editIntent) });
    if (options && options.deferRefresh) return { refresh: 'deferred' };
    // Chain-end verdict (review P2, late compound-save completion): loadModels
    // starts AFTER the upsert resolves, so an ACCEPTED response is a confirmed

@@ -1733,9 +1733,12 @@ fn edit<S: CredentialStore>(
     // destroy a secret prefs still points at — a READ ERROR therefore stays
     // distinct from "no previous secret", the same three-way rollback
     // `search_set` documents.
-    let written = std::cell::RefCell::new(
-        Option::<(CredentialReference, Result<Option<String>, String>)>::None,
-    );
+    // What the Replace arm wrote and the verified previous value it
+    // overwrote. A failed read refuses the replacement up front (review
+    // P2), so the stored previous state is always authoritative: Some =
+    // a value that must come back on rollback, None = verified absent
+    // (the failed save's key may be deleted outright).
+    let written = std::cell::RefCell::new(Option::<(CredentialReference, Option<String>)>::None);
     // A clone of the replacement key for the in-lock rollback paths: both
     // the mutate-error rollback and the commit-failure recovery hook need
     // what the failed lane wrote, and the mutate closure still borrows
@@ -1748,6 +1751,18 @@ fn edit<S: CredentialStore>(
             };
             let mut updated = existing.clone();
             apply_model_edit(&mut updated, &changes);
+            // Normalize the candidate BEFORE destination admission (review
+            // P2): `apply_model_edit` assigns raw flags, and the migration
+            // the matched-id upsert would later perform through
+            // `normalize_provider_metadata` (the retired MiniMax origin,
+            // coding_plan canonicalization) can move the raw destination
+            // ONTO another record's already-occupied identity — the guard
+            // below canonicalizes URL spelling but not that migration, so
+            // comparing raw values lets the duplicate through. The desktop
+            // writer normalizes at the top of its save arm for the same
+            // reason; the normalization trio is idempotent, so the later
+            // re-normalization inside upsert is a no-op.
+            prefs.normalize_model_record(&mut updated);
             // Validate only the reference this edit WRITES: a pre-existing
             // dangling `vision_model_id` (the referenced model was removed —
             // `remove_model` does not cascade) must not fail an unrelated edit,
@@ -1803,7 +1818,17 @@ fn edit<S: CredentialStore>(
                         updated.auth_mode = None;
                     }
                     let reference = updated.credential_reference();
-                    let previous = store.get(&reference).map_err(|error| error.user_message());
+                    // A failed previous-secret read refuses the replacement
+                    // BEFORE any keyring effect (review P2): proceeding with
+                    // the overwrite would strand the new key over a secret
+                    // the rollback cannot revert (its read-error arm leaves
+                    // the reference alone by design), and a later failed
+                    // commit would leave the committed model's working
+                    // credential replaced. Same fail-closed shape as the
+                    // desktop Replace arm.
+                    let previous = store
+                        .get(&reference)
+                        .map_err(|error| error.user_message())?;
                     *written.borrow_mut() = Some((reference.clone(), previous));
                     store
                         .set(&reference, key)
@@ -1847,7 +1872,7 @@ fn edit<S: CredentialStore>(
                         store,
                         &reference,
                         rollback_replacement.clone(),
-                        Some(previous.map_err(|_| ())),
+                        Some(Ok(previous)),
                     );
                 }
             })?;
@@ -1873,22 +1898,43 @@ fn edit<S: CredentialStore>(
         // critical section — the previous out-of-transaction rollback raced
         // a concurrent writer that could commit a newer secret for the same
         // reference between the failed save and the restore, and the stale
-        // restore would silently undo it. The three-way `previous` is
-        // preserved: a read error leaves the reference untouched (the
-        // `Some(Err)` arm in `rollback_keyring_write` never deletes a secret
-        // prefs may still point at). The mutate-error path rolls back at its
-        // own failure point (the upsert conflict arm above); what remains
-        // here is exactly the save_unlocked failure after a Replace write.
+        // restore would silently undo it. Unlike the mutate-error rollback
+        // above (best-effort: the primary upsert error is the surfaced
+        // failure), this hook PROPAGATES restore failures — a restore that
+        // cannot run leaves the retained record pointing at a reference
+        // that now holds the failed save's key, and the user must be told
+        // instead of reading a clean success shape.
+        // The peer guard matches `rollback_keyring_write`: only undo OUR
+        // write — a reference that no longer holds what this transaction
+        // stored was moved by a concurrent writer and must stay untouched.
         || {
-            if let Some((reference, previous)) = written.borrow_mut().take() {
-                rollback_keyring_write(
-                    store,
-                    &reference,
-                    rollback_replacement.clone(),
-                    Some(previous.map_err(|_| ())),
-                );
+            let Some((reference, previous)) = written.borrow_mut().take() else {
+                return Ok(());
+            };
+            let current = store.get(&reference).map_err(|error| {
+                format!(
+                    "restoring the previous credential failed: {}",
+                    error.user_message()
+                )
+            })?;
+            if current.as_deref() != rollback_replacement.as_deref() {
+                return Ok(());
             }
-            Ok(())
+            match previous {
+                Some(old_value) => store.set(&reference, &old_value).map_err(|error| {
+                    format!(
+                        "restoring the previous credential failed: {}",
+                        error.user_message()
+                    )
+                }),
+                // Verified absent before the overwrite: remove our write.
+                None => store.delete(&reference).map_err(|error| {
+                    format!(
+                        "removing the failed save's credential failed: {}",
+                        error.user_message()
+                    )
+                }),
+            }
         },
     );
     if let Err(error) = transaction {
@@ -9476,6 +9522,7 @@ mod tests {
         state: std::sync::Mutex<std::collections::HashMap<(String, String), String>>,
         log: std::sync::Mutex<Vec<String>>,
         fail_sets: bool,
+        fail_gets: bool,
         keyring_unreachable: bool,
     }
 
@@ -9485,7 +9532,19 @@ mod tests {
                 state: std::sync::Mutex::new(std::collections::HashMap::new()),
                 log: std::sync::Mutex::new(Vec::new()),
                 fail_sets: false,
+                fail_gets: false,
                 keyring_unreachable: false,
+            }
+        }
+
+        /// A `RecordingStore` whose `get` fails from the first `get` on. Used
+        /// to pin the Replace arm's previous-secret capture: a read error
+        /// must refuse the overwrite up front instead of proceeding without
+        /// a restore record.
+        fn failing_gets() -> Self {
+            Self {
+                fail_gets: true,
+                ..RecordingStore::new()
             }
         }
 
@@ -9531,6 +9590,9 @@ mod tests {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .push(format!("get:{}/{}", reference.service, reference.account));
+            if self.fail_gets {
+                return Err(CredentialError::new("keyring unavailable".to_owned()));
+            }
             Ok(self
                 .state
                 .lock()
@@ -10098,6 +10160,127 @@ mod tests {
             store.operations().iter().all(|op| !op.starts_with("set:")),
             "the guard must fire BEFORE any credential effect: {:?}",
             store.operations()
+        );
+    }
+
+    /// The normalization part of the destination guard (review P2): editing
+    /// A to a URL that `normalize_provider_metadata` migrates (the retired
+    /// MiniMax origin) must be judged by the FINAL normalized identity —
+    /// comparing raw spellings lets the edit pass the guard and then
+    /// normalize onto B's already-occupied identity inside the matched-id
+    /// upsert, saving a duplicate a direct edit to the current URL is
+    /// correctly refused.
+    #[test]
+    fn edit_to_a_legacy_origin_that_normalizes_onto_an_occupied_identity_conflicts() {
+        let _env_lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _home = TempHome::new("edit-destination-normalize");
+        let store = RecordingStore::new();
+
+        let a = add_model(&store, "Alpha", "M1", "https://gateway-a.test", None);
+        let _b = add_model(&store, "Beta", "M2", "https://api.minimaxi.com", None);
+
+        // Edit A onto the LEGACY origin for M2: raw comparison sees a
+        // different host, normalization migrates it onto B's identity.
+        let result = edit(
+            &store,
+            EditModel {
+                id: a.clone(),
+                changes: Box::new(ModelEdit {
+                    model: Some("M2".to_owned()),
+                    base_url: Some("https://api.minimax.chat".to_owned()),
+                    ..ModelEdit::default()
+                }),
+                api_key_env: None,
+                api_key_stdin: false,
+                clear_api_key: false,
+                yes: false,
+                set_active: false,
+            },
+            OutputMode::Human,
+        );
+
+        let error =
+            result.expect_err("an edit normalizing onto an occupied identity must conflict");
+        assert_eq!(error.exit_code(), ExitCode::Failed);
+        assert!(
+            error.to_string().contains("another model already exists"),
+            "the error must name the destination conflict: {error}"
+        );
+        let prefs = UserPrefs::load();
+        let kept_a = prefs
+            .model_by_id(&a)
+            .expect("record A survives the refusal");
+        assert_eq!(
+            (kept_a.model.as_str(), kept_a.base_url.as_str()),
+            ("M1", "https://gateway-a.test"),
+            "record A keeps its own identity"
+        );
+        assert_eq!(
+            prefs
+                .advanced
+                .saved_models
+                .iter()
+                .filter(|m| m.model.trim().to_lowercase() == "m2"
+                    && m.base_url
+                        .trim()
+                        .eq_ignore_ascii_case("https://api.minimaxi.com"))
+                .count(),
+            1,
+            "exactly one record at the normalized minimaxi identity"
+        );
+        assert!(
+            store.operations().iter().all(|op| !op.starts_with("set:")),
+            "the guard must fire BEFORE any credential effect: {:?}",
+            store.operations()
+        );
+    }
+
+    /// A Replace whose previous-secret read fails refuses BEFORE any keyring
+    /// effect (review P2): proceeding would strand the new key over a secret
+    /// the rollback cannot revert, and a later failed commit would leave the
+    /// committed model's working credential replaced. The in-lock rollback's
+    /// read-error arm intentionally leaves the reference alone, so the only
+    /// safe ordering is refusal up front — the same fail-closed shape as the
+    /// desktop Replace arm.
+    #[test]
+    fn edit_replace_refuses_when_the_previous_secret_cannot_be_read() {
+        let _env_lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _home = TempHome::new("edit-replace-read-error");
+        let _key = TempEnv::set("MODELS_UNIT_TEST_KEY", "sk-old");
+        let store = RecordingStore::new();
+
+        let id = add_model(
+            &store,
+            "Rot",
+            "M",
+            "https://api.deepseek.com",
+            Some("MODELS_UNIT_TEST_KEY"),
+        );
+        let _new = TempEnv::set("MODELS_UNIT_TEST_KEY", "sk-new");
+        // A keyring whose reads fail: the Replace arm cannot capture the
+        // working secret, so the save must be refused before the overwrite.
+        let unreadable = RecordingStore::failing_gets();
+
+        let result = edit_credential(&unreadable, &id, Some("MODELS_UNIT_TEST_KEY"), false);
+
+        let error = result.expect_err("an unreadable previous secret must refuse the replace");
+        assert_eq!(error.exit_code(), ExitCode::Failed);
+        assert!(
+            unreadable
+                .operations()
+                .iter()
+                .all(|op| !op.starts_with("set:")),
+            "the refusal must precede the keyring overwrite: {:?}",
+            unreadable.operations()
+        );
+        let prefs = UserPrefs::load();
+        let kept = prefs
+            .model_by_id(&id)
+            .expect("the record survives the refusal");
+        assert_eq!(
+            kept.credential_state,
+            CredentialState::Configured,
+            "the working credential posture is untouched"
         );
     }
 

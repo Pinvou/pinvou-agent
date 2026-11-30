@@ -4662,8 +4662,10 @@ function readPublishedModelsEvidence() { return pinvouSharedweb().readPublishedM
    // options.editIntent (review P2, same semantics as the tauri lane): the
    // editor passes the edit-vs-add intent through to the native writer —
    // an edit whose selected id has vanished must be rejected, not folded
-   // into an identity hit.
-   await invoke("save_model", { model, edit_intent: !!(options && options.editIntent) });
+   // into an identity hit. The key is camelCase per Tauri's top-level
+   // argument contract (TAURI.core.invoke does not rewrite keys); a
+   // snake_case key decodes as absent and the native guard never fires.
+   await invoke("save_model", { model, editIntent: !!(options && options.editIntent) });
    if (options && options.deferRefresh) return { refresh: 'deferred' };
    // Chain-end verdict, same contract as the tauri lane (review P2, late
    // compound-save completion): an ACCEPTED reload-tail response is a
