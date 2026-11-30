@@ -26,7 +26,10 @@ const MAX_WHEEL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// Cumulative extraction cap for the whole Python environment (overflow-safe
 /// checked-add in `extract_wheel`); a torch/numpy stack legitimately exceeds
 /// the former 512 MiB. The per-wheel entry count (MAX_WHEEL_ENTRIES) still
-/// guards the bomb shape independently.
+/// guards the bomb shape independently. Disclosed trust gap: the running
+/// total adds the zip DECLARED entry.size() before the copy, so understated
+/// headers can exceed the cap mid-copy; the sha256 pin on the wheel keeps
+/// the payload publisher-controlled, which is what makes that acceptable.
 const MAX_ENVIRONMENT_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const MAX_WHEEL_ENTRIES: usize = 50_000;
 const PYTHON_PROBE_TIMEOUT: Duration = Duration::from_secs(30);

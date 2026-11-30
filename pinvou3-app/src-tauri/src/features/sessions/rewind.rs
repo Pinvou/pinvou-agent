@@ -1220,4 +1220,142 @@ mod tests {
         second.try_lock().expect("released guard lets the peer in");
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    /// 隔离家目录 + 已启动 store 的测试夹具（r18 评审：precheck 的行为
+    /// 牙——此前只有装配位置钉，改值/删检查全绿穿过）。
+    fn isolated_home() -> (crate::platform::test_support::EnvRestore,
+                           std::sync::MutexGuard<'static, ()>, std::path::PathBuf) {
+        let (lock, env) = crate::platform::test_support::locked_env(&["PINVOU3_HOME"]);
+        let tmp = std::env::temp_dir().join(format!(
+            "pinvou3-rewind-precheck-test-{}",
+            crate::platform::paths::tests::unique_suffix()
+        ));
+        // SAFETY: locked_env holds the test ENV_LOCK; writes are serialized.
+        unsafe { std::env::set_var("PINVOU3_HOME", &tmp) };
+        (env, lock, tmp)
+    }
+
+    fn test_message(role: &str, text: String) -> Message {
+        Message {
+            role: role.into(),
+            content: vec![deepseek_tui::models::ContentBlock::Text {
+                text,
+                cache_control: None,
+            }],
+        }
+    }
+
+    /// 行为牙 A（r18 评审 MINOR-1）：预检必须复现权威落点的单条上限拒绝
+    /// ——尾部超过 8 MiB 的回退在预检处如实报错、transcript 原样、不落任何
+    /// 备份记录。删掉预检内的 per-record 检查会让本测试红。
+    #[test]
+    fn precheck_refuses_an_oversized_tail_before_any_disk_change() {
+        let (_env, _lock, tmp) = isolated_home();
+        let store = SessionStore::boot_with_scheduled_root(tmp.join("scheduled"))
+            .expect("boot");
+        let session = store
+            .create_new("/model".into(), None, std::env::temp_dir())
+            .expect("create");
+        let id = session.metadata.id.clone();
+        // 纯 ASCII 的超大尾部（>8 MiB），两轮对话保证 keep_turns=1 有可截面。
+        let messages = vec![
+            test_message("user", "第一轮".into()),
+            test_message("assistant", "答一".into()),
+            test_message("user", "第二轮".into()),
+            test_message("assistant", "x".repeat(8_600_000)),
+        ];
+        store.update_messages(&id, messages.clone()).expect("seed");
+        let error = store
+            .precheck_rewind_truncate(&id, 1)
+            .err()
+            .expect("an oversized tail must be refused by the precheck");
+        let detail = format!("{error:#}");
+        assert!(
+            detail.contains("单条上限"),
+            "the precheck refusal must name the per-record cap, got: {detail}"
+        );
+        assert_eq!(
+            store.load(&id).expect("load").messages,
+            messages,
+            "a refused precheck must leave the transcript byte-identical"
+        );
+        assert!(
+            store
+                .latest_rewound_turns_record(&id)
+                .expect("read")
+                .is_none(),
+            "a refused precheck must not stage a backup record"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// 行为牙 B（r18 评审 MINOR-1）：预算投影拒绝——侧车被五条不可淘汰的
+    /// 单记录会话（每会话仅一条，淘汰只发生在多记录会话）填到预算线上，
+    /// 新记录本身远低于单条上限，投影入簿仍超 32 MiB 预算 → 预检提前如实
+    /// 拒绝。删掉预检内的 enforce 调用或换成算术加法都会让本测试红；控制
+    /// 组（删除侧车后同一调用成功）保证只有预算逻辑能转红。
+    #[test]
+    fn precheck_refuses_when_the_projected_map_exceeds_the_budget() {
+        let (_env, _lock, tmp) = isolated_home();
+        let store = SessionStore::boot_with_scheduled_root(tmp.join("scheduled"))
+            .expect("boot");
+        // 五条单记录填充会话：每条 ~6.9 MB 序列化 ×5 ≈ 34.5 MB > 32 MiB
+        // 预算（33_554_432），且每条自身低于 8 MiB 单条上限。
+        let path = rewound_turns_path();
+        std::fs::create_dir_all(path.parent().expect("sessions root has a parent"))
+            .expect("create sessions root");
+        let mut seeded = HashMap::new();
+        for i in 0..5usize {
+            seeded.insert(
+                format!("sess-fill-{i}"),
+                vec![padded_rewound_record(
+                    &format!("2026-01-{:02}T00:00:00+00:00", i + 1),
+                    6_900_000,
+                )],
+            );
+        }
+        std::fs::write(
+            &path,
+            serde_json::to_vec_pretty(&seeded).expect("serialize seed"),
+        )
+        .expect("seed sidecar");
+        let session = store
+            .create_new("/model".into(), None, std::env::temp_dir())
+            .expect("create");
+        let id = session.metadata.id.clone();
+        let messages = vec![
+            test_message("user", "第一轮".into()),
+            test_message("assistant", "答一".into()),
+            test_message("user", "第二轮".into()),
+            test_message("assistant", "答二".into()),
+        ];
+        store.update_messages(&id, messages.clone()).expect("seed");
+        let error = store
+            .precheck_rewind_truncate(&id, 1)
+            .err()
+            .expect("a projected-over-budget precheck must be refused");
+        let detail = format!("{error:#}");
+        assert!(
+            detail.contains("预算不足"),
+            "the refusal must name the budget, got: {detail}"
+        );
+        assert_eq!(
+            store.load(&id).expect("load").messages,
+            messages,
+            "a refused precheck must leave the transcript byte-identical"
+        );
+        assert!(
+            store
+                .latest_rewound_turns_record(&id)
+                .expect("read")
+                .is_none(),
+            "a refused precheck must not stage a backup record"
+        );
+        // 控制组：侧车清空后同一调用必须成功——证明拒绝确实来自投影预算。
+        std::fs::remove_file(&path).expect("remove sidecar");
+        store
+            .precheck_rewind_truncate(&id, 1)
+            .expect("without the seeded sidecar the same precheck succeeds");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }
