@@ -37,7 +37,7 @@ assert.match(region, /id="design-changes-log-body"/, 'collapsible body id must m
 // rides in both title and aria-label; the pin below holds each face.
 assert.match(
   region,
-  /const fullValue = \`\$\{change\.oldValue \|\| ''\} -> \$\{change\.newValue \|\| ''\}\`;/,
+  /const fullValue = `\$\{change\.oldValue \|\| ''\} -> \$\{change\.newValue \|\| ''\}`;/,
   'each row must compute the full old -> new values (clipping must not lose the payload)',
 );
 assert.match(
