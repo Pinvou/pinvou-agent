@@ -512,10 +512,12 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
       const [providerKey, setProviderKey] = useState(initialProvider ? initialProvider.key : '');
       const [providerKind, setProviderKind] = useState(initial.provider_kind || (initialProvider && initialProvider.providerKind) || (modelScope === 'cloud' ? PROVIDER_KIND_OFFICIAL_API : ''));
       const [vendor, setVendor] = useState(initial.vendor || (initialProvider && initialProvider.vendor) || '');
-      // 端点模式（review P2）：编辑既有记录时从已存 endpoint_mode 初始化，
-      // 目录默认只属于新建记录——从目录初始化会让别名级编辑在 payload 里
-      // 静默改写（或清空）用户显式选过的线协议，还可能与默认档兄弟记录
-      // 撞重复键。已存模式保持到用户主动改线为止。
+      // Endpoint mode (review P2): an existing record initializes from its
+      // saved endpoint_mode; the catalog provider default belongs to new
+      // records only. Initializing from the catalog would let an alias-only
+      // edit silently rewrite (or clear) the wire the user explicitly chose,
+      // and could collide with a default-mode sibling in the duplicate
+      // check. The saved mode persists until the user changes the route.
       const [endpointMode, setEndpointMode] = useState(
         initial.__new
           ? ((initialProvider && initialProvider.endpointMode) || '')
@@ -1262,10 +1264,12 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
         setSaveError('');
         inFlightModelCreates.add(formIdentity);
         try {
-          // 编辑意图随载荷下达（review P2）：`!initial.__new` = 用户在编辑
-          // 一条显式选中的既有记录。native 写入方据此区分「过时编辑器」与
-          // 「刻意的无键重复 Add」——前者在已选 id 消失时必须拒绝而不是被
-          // 身份命中分支静默吞掉。
+          // Edit intent rides with the save (review P2): `!initial.__new`
+          // means the user is editing an explicitly selected existing
+          // record. The native writer uses it to tell a stale editor apart
+          // from a deliberate keyless re-Add — the former must be rejected
+          // when its selected id has vanished, not silently folded into an
+          // identity hit.
           const outcome = await onSave({
             id, name: saveName, preset,
             alias: showAliasField ? (alias.trim() || null) : null,
