@@ -94,17 +94,6 @@ const HELPER_ELEMENT_TIMEOUT_MS: u64 = 5_000;
 /// scaled timeout bounds the wait (see `helper_tree` below and the module
 /// doc's residual note).
 const HELPER_TREE_WALK_CANCEL: Option<&std::sync::atomic::AtomicBool> = None;
-/// Framing containment on the NDJSON pipe, BOTH directions: one line is
-/// bounded by [`MAX_LINE_BYTES`] (defined in the platform-independent
-/// protocol module next to the types it bounds, where its worst-case
-/// arithmetic is pinned by a Linux-runnable test). A longer (or
-/// delimiter-less) line means the framing is corrupt or hostile: the
-/// reader stops and the client is torn down as a transport failure
-/// instead of streaming an unbounded allocation into memory. The limit
-/// re-arms PER LINE (a fresh `Take` per read, r6): `io::Take` bounds the
-/// TOTAL bytes across the reader it wraps, so a reader-lifetime `take`
-/// would kill a healthy helper once ~1 MiB of responses had crossed the
-/// pipe — several full-budget trees into a session.
 
 // ── helper-side loop (runs in the re-spawned process on the hidden desktop) ──
 

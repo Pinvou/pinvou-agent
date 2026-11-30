@@ -2247,15 +2247,21 @@ impl ComputerUseBackend for MacosComputerUseBackend {
             // which this stack's inline footer mirrors (its node line
             // carries the reason triage the shared builder has no room
             // for). Below the depth ceiling, raising max_depth is real
-            // advice; at the ceiling it is accepted-then-clamped, the
-            // same wording the shared builder uses (r10 — the depth cut
-            // used to end the payload silently).
-            let depth_advice = if max_depth >= super::helpers::MAX_TREE_DEPTH {
-                "this stack's hard ceiling; larger max_depth values are accepted but clamped to this same ceiling here"
+            // advice; at the ceiling it is accepted-then-clamped. Both
+            // lines reuse the shared builder's exact bytes (r11 — the
+            // below-ceiling separator drifted from it before; the depth
+            // cut itself used to end the payload silently until r10).
+            if max_depth >= super::helpers::MAX_TREE_DEPTH {
+                let _ = writeln!(
+                    out,
+                    "... (truncated by depth — this stack's hard ceiling; larger max_depth values are accepted but clamped to this same ceiling here)"
+                );
             } else {
-                "pass a larger max_depth to see more"
-            };
-            let _ = writeln!(out, "... (truncated by depth — {depth_advice})");
+                let _ = writeln!(
+                    out,
+                    "... (truncated by depth; pass a larger max_depth to see more)"
+                );
+            }
         }
         Ok(out)
     }

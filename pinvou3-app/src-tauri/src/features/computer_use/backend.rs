@@ -1799,7 +1799,20 @@ fn spawn_emergency_cleanup_with_done(handle: BackendHandle, done: impl FnOnce() 
             // Parked opens now wait out the cleanup's own execution (four
             // fast serialized ops in the healthy case; the parked caller's
             // own budget timeout still bounds the pathological one, and a
-            // stop-swept open skips at dequeue either way).
+            // stop-swept open skips at dequeue either way). One residual
+            // the waiter shares with the thread-spawn-failure arm below:
+            // each step's wait gives up after BACKEND_CALL_TIMEOUT, so a
+            // worker wedged inside ONE OS call for longer than the whole
+            // four-step budget lets the reservation lapse while the
+            // queued `ReleaseOsGrant` is still unconsumed — a parked open
+            // that resumes mid-wedge can then dequeue ahead of the stale
+            // release, whose take() would terminate the NEW grant's app
+            // the moment it launches. The slip is fail-closed (nothing
+            // keeps running undisclosed), needs a single wedged call
+            // exceeding the full sequence budget plus a mid-wedge
+            // re-grant, and holding the reservation past the timeout
+            // unboundedly would strand this handle's opens in the same
+            // wedge — recorded as a follow-up, not silently accepted.
             let inner = Arc::clone(&handle.inner);
             let spawned = std::thread::Builder::new().spawn(move || {
                 await_emergency_steps(steps);

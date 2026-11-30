@@ -1230,6 +1230,26 @@ mod tests {
             out, "... (truncated by depth; pass a larger max_depth to see more)\n",
             "below-ceiling depth truncation keeps the raise-advice wording"
         );
+        // The macOS stack inlines its footers (its node line carries a
+        // reason triage the shared builder has no room for), so this
+        // Linux-runnable test can only hold its copy to the shared
+        // contract as SOURCE text: both inline depth-footer shapes must
+        // carry the shared builder's exact bytes (r11 — the below-ceiling
+        // separator had drifted from the builder's while the at-ceiling
+        // line already matched; before r10 the depth cut ended silently).
+        let macos_src = include_str!("macos.rs");
+        assert_eq!(
+            macos_src.matches("(truncated by depth — this stack's hard ceiling; larger max_depth values are accepted but clamped to this same ceiling here)").count(),
+            1,
+            "the macOS inline at-ceiling depth footer must reuse the shared builder's exact bytes"
+        );
+        assert_eq!(
+            macos_src
+                .matches("(truncated by depth; pass a larger max_depth to see more)")
+                .count(),
+            1,
+            "the macOS inline below-ceiling depth footer must reuse the shared builder's exact bytes (the r11 separator alignment)"
+        );
         // Below the stack's own ceiling, raising the caller's budget is
         // real advice and keeps the historical wording (the interface
         // admits up to 10000, so a walk that stopped under the 2000-node
