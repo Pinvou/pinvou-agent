@@ -698,7 +698,8 @@ jobs:
       - name: Setup Python
         uses: actions/setup-python@v7
         with:
-          python-version: "3.x"
+          # Keep the MCP document dependencies on a Python version with Linux wheels.
+          python-version: "3.13"
 
       - name: Prepare evaluation namespace controls
         run: |
