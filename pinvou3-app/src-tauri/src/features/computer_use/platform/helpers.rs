@@ -104,17 +104,21 @@ pub(crate) fn append_tree_truncation_footers(
     depth_budget: u32,
     out: &mut String,
 ) {
-    // Cap-aware advice (review P3): at the stack's own hard ceiling the old
-    // "pass a larger …" footer manufactured the exact raise-rejected loop the
-    // parser's explicit range check closes — a value above the effective cap
-    // is a hard parse error, so the footer now says the ceiling was reached.
-    // Below the cap, raising the caller's budget is real advice and keeps the
-    // historical wording.
+    // Cap-aware advice (review P3, wording updated r9): at the stack's own
+    // hard ceiling the old "pass a larger …" footer manufactured the exact
+    // raise-rejected loop the parser's explicit range check closed. Under
+    // the r5-era tightened parser "larger is rejected" was literally true;
+    // the interface restoration (parser/schema back to 64/10000) made a
+    // larger value an ACCEPTED one that this stack still clamps to the
+    // same ceiling — so the footer now says the ceiling was reached and
+    // that enlarging the request changes nothing here, without claiming a
+    // rejection that no longer happens. Below the cap, raising the
+    // caller's budget is real advice and keeps the historical wording.
     if truncated {
         if emitted_nodes >= MAX_TREE_NODES {
             let _ = writeln!(
                 out,
-                "... (truncated at {} nodes — this stack's hard ceiling; a larger max_nodes is rejected by the parser)",
+                "... (truncated at {} nodes — this stack's hard ceiling; larger max_nodes values are accepted but clamped to this same ceiling here)",
                 emitted_nodes
             );
         } else {
@@ -133,7 +137,7 @@ pub(crate) fn append_tree_truncation_footers(
         if depth_budget >= MAX_TREE_DEPTH {
             let _ = writeln!(
                 out,
-                "... (truncated by depth — this stack's hard ceiling; a larger max_depth is rejected by the parser)"
+                "... (truncated by depth — this stack's hard ceiling; larger max_depth values are accepted but clamped to this same ceiling here)"
             );
         } else {
             let _ = writeln!(
@@ -1204,16 +1208,16 @@ mod tests {
     #[test]
     fn tree_truncation_footers_are_byte_stable() {
         // At the stack's own hard ceiling (2000 nodes / 24 depth), the footer
-        // must NOT advise larger budgets — any value above the effective cap
-        // is a hard parse error now (review P3: the old advice manufactured
-        // the raise-rejected loop).
+        // must NOT advise larger budgets, and — since the interface
+        // restoration — must not claim a parser rejection either: larger
+        // values are accepted and clamped to the same ceiling here (r9).
         let mut out = String::new();
         append_tree_truncation_footers(true, true, true, MAX_TREE_NODES, MAX_TREE_DEPTH, &mut out);
         assert_eq!(
             out,
             format!(
-                "... (truncated at {} nodes — this stack's hard ceiling; a larger max_nodes is rejected by the parser)\n\
-                 ... (truncated by depth — this stack's hard ceiling; a larger max_depth is rejected by the parser)\n\
+                "... (truncated at {} nodes — this stack's hard ceiling; larger max_nodes values are accepted but clamped to this same ceiling here)\n\
+                 ... (truncated by depth — this stack's hard ceiling; larger max_depth values are accepted but clamped to this same ceiling here)\n\
                  ... (top-level window cap bound; bottom-most windows absent)\n",
                 MAX_TREE_NODES
             ),
@@ -1226,9 +1230,6 @@ mod tests {
             out, "... (truncated by depth; pass a larger max_depth to see more)\n",
             "below-ceiling depth truncation keeps the raise-advice wording"
         );
-        // Below the ceiling, raising the caller's budget is real advice and
-        // keeps the historical wording (byte-stable with the pre-change
-        // below-cap shape).
         // Below the stack's own ceiling, raising the caller's budget is
         // real advice and keeps the historical wording (the interface
         // admits up to 10000, so a walk that stopped under the 2000-node

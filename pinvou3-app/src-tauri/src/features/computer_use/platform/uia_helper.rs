@@ -68,7 +68,8 @@ use super::virtual_display::windows_virtual::{
     launch_suspended_in_job, walk_visible_toplevels, window_class_name,
 };
 use super::windows::{
-    TreeWriter, build_tree_cache, element_info_from_cache, map_uia_err, write_tree_node,
+    TreeWriter, build_element_cache, build_tree_cache, element_info_from_cache, map_uia_err,
+    write_tree_node,
 };
 use uiautomation::UIAutomation;
 
@@ -278,6 +279,16 @@ fn helper_tree(
     // direction and identical to the fallback walk's order (the two
     // answers must describe the same desktop, order included).
     for root in roots.into_iter().rev() {
+        // The node budget is spent: every later root would only pay its
+        // cross-process `element_from_handle` bind for a `write_tree_node`
+        // that returns immediately — up to cap−1 wasted COM round trips
+        // (~1-5 ms each) per query when a foreground window consumes the
+        // whole budget. Stop here; the footers below already declare the
+        // truncation (r9 perf: the fallback walk checks `remaining` before
+        // its first fetch, and this leg now matches it).
+        if writer.remaining == 0 {
+            break;
+        }
         // A root that died between the Z-order enumeration and the handle
         // bind is branch-end churn (the physical writer's rule): skip it
         // instead of failing the whole query — the walk fans in over up to
@@ -324,8 +335,11 @@ fn helper_at_point(
     let element = uia
         .element_from_handle(target.into())
         .map_err(|e| map_uia_err("element_at_point", e))?;
-    // SAFETY: cache request and element live for the call.
-    let cache = build_tree_cache(uia)?;
+    // SAFETY: cache request and element live for the call. Single-element
+    // read: the ELEMENT scope the physical stack's identical read builds
+    // (children are never read here — the ElementAndChildren enumeration
+    // would ride this query on every keystroke-path confirm for nothing).
+    let cache = build_element_cache(uia)?;
     let info = element_info_from_handle_cache(&element, &cache, "element_at_point")?;
     Ok(Some(info))
 }
@@ -363,7 +377,10 @@ fn helper_focus(uia: &UIAutomation) -> Result<Option<WireElement>, ComputerUseEr
         let element = uia
             .element_from_handle(info.hwndFocus.into())
             .map_err(|e| map_uia_err("focused_element", e))?;
-        let cache = build_tree_cache(uia)?;
+        // Single-element read: the ELEMENT scope the physical stack's
+        // identical read builds (see `helper_at_point` — cached children
+        // are never read on this path).
+        let cache = build_element_cache(uia)?;
         let wire = element_info_from_handle_cache(&element, &cache, "focused_element")?;
         Ok(Some(wire))
     }
@@ -655,8 +672,11 @@ impl UiaHelperClient {
     }
 
     /// Wire the caller's Stop/revoke flag (review P2): enables the
-    /// cancellable sliced wait in `tree`. Called once at client creation
-    /// from the backend that owns the flag.
+    /// cancellable sliced wait in `tree`. The backend RE-WIRES this on
+    /// every dispatch through its ensure gate (r9 MAJOR): the backend's
+    /// flag rotates per dispatched request, so a flag captured once at
+    /// client creation belongs to a request that has already completed and
+    /// the poll loop would never observe a mid-walk Stop.
     pub(crate) fn set_cancel(
         &mut self,
         flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
@@ -1077,6 +1097,22 @@ mod tests {
             1,
             "the helper tree must emit its truncation footers through the \
              shared builder — one format across the three stacks"
+        );
+        // (r9) Single-element reads must build the ELEMENT-scope cache the
+        // physical stack's identical reads build: the ElementAndChildren
+        // enumeration is never read on this path, so leaving it scoped to
+        // the tree request made every keystroke-path focus/at_point pay an
+        // extra bounded cross-process COM round trip for nothing.
+        assert_eq!(
+            production.matches("build_element_cache(uia)").count(),
+            2,
+            "element_at_point + focused_element must use the element-scope \
+             cache request (the physical stack's single-element shape)"
+        );
+        assert_eq!(
+            production.matches("build_tree_cache(uia)").count(),
+            1,
+            "only the tree walk may build the children-scoped cache"
         );
         // The focus "never fake None" invariant arm (r7 pin): the
         // ok:true-without-element response must stay a transport-corrupt

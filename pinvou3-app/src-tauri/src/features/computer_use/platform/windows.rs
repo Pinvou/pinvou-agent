@@ -763,6 +763,17 @@ pub(crate) fn build_tree_cache(
     WindowsComputerUseBackend::property_cache(uia, CacheScope::ElementAndChildren)
 }
 
+/// Free wrapper for the helper process (crate-internal): the SINGLE-ELEMENT
+/// cache request the physical stack's `element_at_point`/`focused_element`
+/// build (`CacheScope::Element` — the single-element serializer never reads
+/// cached children, so the ElementAndChildren enumeration would be pure
+/// per-query overhead riding every keystroke-path read).
+pub(crate) fn build_element_cache(
+    uia: &UIAutomation,
+) -> Result<uiautomation::core::UICacheRequest, ComputerUseError> {
+    WindowsComputerUseBackend::property_cache(uia, CacheScope::Element)
+}
+
 impl WindowsComputerUseBackend {
     fn new() -> Result<Self, ComputerUseError> {
         let enigo = Enigo::new(&Settings::default()).map_err(|err| {
