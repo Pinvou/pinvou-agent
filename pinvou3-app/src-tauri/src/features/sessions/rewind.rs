@@ -1222,10 +1222,14 @@ mod tests {
     }
 
     /// 隔离家目录 + 已启动 store 的测试夹具（r18 评审：precheck 的行为
-    /// 牙——此前只有装配位置钉，改值/删检查全绿穿过）。
+    /// 牙——此前只有装配位置钉，改值/删检查全绿穿过）。返回序沿用
+    /// `locked_env` 的 `(lock, env, …)` 契约：元组绑定按声明逆序 drop，
+    /// `env` 因此在 `lock` 仍持有时恢复——env/lock 反序会让
+    /// `EnvRestore::drop` 在锁外改 PINVOU3_HOME，另一个持锁测试装好的
+    /// 家目录会被旧的恢复值覆盖（review P2：drop-order 隔离缺陷）。
     fn isolated_home() -> (
-        crate::platform::test_support::EnvRestore,
         std::sync::MutexGuard<'static, ()>,
+        crate::platform::test_support::EnvRestore,
         std::path::PathBuf,
     ) {
         let (lock, env) = crate::platform::test_support::locked_env(&["PINVOU3_HOME"]);
@@ -1235,7 +1239,7 @@ mod tests {
         ));
         // SAFETY: locked_env holds the test ENV_LOCK; writes are serialized.
         unsafe { std::env::set_var("PINVOU3_HOME", &tmp) };
-        (env, lock, tmp)
+        (lock, env, tmp)
     }
 
     fn test_message(role: &str, text: String) -> Message {
@@ -1253,7 +1257,7 @@ mod tests {
     /// 备份记录。删掉预检内的 per-record 检查会让本测试红。
     #[test]
     fn precheck_refuses_an_oversized_tail_before_any_disk_change() {
-        let (_env, _lock, tmp) = isolated_home();
+        let (_lock, _env, tmp) = isolated_home();
         let store = SessionStore::boot_with_scheduled_root(tmp.join("scheduled")).expect("boot");
         let session = store
             .create_new("/model".into(), None, std::env::temp_dir())
@@ -1298,7 +1302,7 @@ mod tests {
     /// 组（删除侧车后同一调用成功）保证只有预算逻辑能转红。
     #[test]
     fn precheck_refuses_when_the_projected_map_exceeds_the_budget() {
-        let (_env, _lock, tmp) = isolated_home();
+        let (_lock, _env, tmp) = isolated_home();
         let store = SessionStore::boot_with_scheduled_root(tmp.join("scheduled")).expect("boot");
         // 五条单记录填充会话：每条 ~6.9 MB 序列化 ×5 ≈ 34.5 MB > 32 MiB
         // 预算（33_554_432），且每条自身低于 8 MiB 单条上限。

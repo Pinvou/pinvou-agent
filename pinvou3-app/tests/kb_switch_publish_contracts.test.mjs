@@ -11,8 +11,8 @@ const remoteView = read('src', 'features', 'remote-knowledge', 'RemoteKnowledgeV
 test('review P2 stale rows: loadDocs stamps the in-flight target at entry', () => {
   assert.match(
     knowledgeView,
-    /const loadDocs = async \(cid\) => \{\s*\n\s*const generation = \+\+docsGenerationRef\.current;\s*\n\s*\/\/ Stamp the in-flight target at entry[\s\S]{0,600}?setDocsPaging\(\(p\) => \(\{ \.\.\.p, gen: generation, collId: cid \}\)\);/,
-    'loadDocs must stamp gen+collId at entry so a failed switch cannot leave the previous collection\'s rows under the new heading',
+    /const loadDocs = async \(cid\) => \{\s*\n\s*const generation = \+\+docsGenerationRef\.current;\s*\n\s*\/\/ Stamp the in-flight target at entry[\s\S]{0,1600}?setDocsPaging\(\(p\) => \(\{ \.\.\.p, gen: generation, collId: cid, loading: true \}\)\);/,
+    'loadDocs must stamp gen+collId at entry (loading: true invalidates load-more for the refresh window) so a failed switch cannot leave the previous collection\'s rows under the new heading',
   );
 });
 

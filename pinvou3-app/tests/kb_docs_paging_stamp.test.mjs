@@ -27,6 +27,21 @@ assert.match(
   /setDocsPaging\(\{ gen: generation, collId: cid, offset: page\.length, hasMore: page\.length >= KB_DOCS_PAGE_SIZE, loading: false \}\);/,
   'loadDocs reset must stamp the collection id into docsPaging',
 );
+// r18+ review (paging race): the reset's ENTRY stamp marks the refresh
+// in-flight. The spread keeps the previous offset (say 400) while
+// upgrading the generation, so without `loading: true` a same-collection
+// refresh left a window where every load-more guard passed — generation
+// equal, collId equal, loading false — and the click fired the OLD offset
+// under the NEW generation. With the replacement page landing first, that
+// continuation appended 400.. onto the fresh 200 (rows 200..400 hidden,
+// hasMore later collapsed with them undisplayed). The entry flag
+// invalidates the footer for the whole window; the landed replacement
+// publishes the real next offset (pinned above).
+assert.match(
+  source,
+  /setDocsPaging\(\(p\) => \(\{ \.\.\.p, gen: generation, collId: cid, loading: true \}\)\);/,
+  'the reset entry stamp must mark the refresh in-flight so load-more is refused for the whole window',
+);
 assert.match(
   source,
   /if \(docsPaging\.collId !== cid\) return;/,
