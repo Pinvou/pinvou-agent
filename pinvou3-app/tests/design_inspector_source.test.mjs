@@ -54,13 +54,24 @@ assert.match(
   /tabIndex=\{0\}/,
   'each change-log row must be keyboard-focusable',
 );
-// Keyboard-only sighted users: focus lifts the whitespace clip so the
-// full value is visually present (title is pointer-only, the text
-// content already carries the full value for screen readers).
+// Keyboard-only sighted users: the row is a real reveal toggle (the kb
+// collection-card pattern — role/tabIndex/Enter/Space, aria-expanded),
+// expanding to full width when activated; title is pointer-only and the
+// text content already carries the full value for screen readers.
 assert.match(
   region,
-  /focus:whitespace-normal focus:break-all/,
-  'a focused row must lift the truncate clip so keyboard users read the full value',
+  /role="button"\s+tabIndex=\{0\}\s+aria-expanded=\{expanded\}/,
+  'each change-log row must be an operable reveal toggle exposing its expanded state',
+);
+assert.match(
+  region,
+  /expanded \? 'whitespace-normal break-all/,
+  'an expanded row must lift the truncate clip so the full value is visually present',
+);
+assert.match(
+  region,
+  /event\.key !== 'Enter' && event\.key !== ' '/,
+  'the toggle must be keyboard-activable via Enter/Space',
 );
 
 // --- The element snapshot's `text` must stay FULL: the inspector's editable

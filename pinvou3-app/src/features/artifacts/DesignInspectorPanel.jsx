@@ -123,6 +123,21 @@ const DesignInspectorPanel = ({ t, selectedElement, changes = EMPTY_CHANGES, onA
   const style = (selectedElement && selectedElement.computedStyle) || {};
   const [textDraft, setTextDraft] = useState('');
   const [changesExpanded, setChangesExpanded] = useState(false);
+  // r17 review G-4: rows whose CSS truncate clips a long value toggle to
+  // full-width on click/Enter/Space (pointer + keyboard parity); screen
+  // readers already read the full text content and the native title covers
+  // hover.
+  const [expandedValues, setExpandedValues] = useState(() => new Set());
+  const toggleValue = (id) =>
+    setExpandedValues((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) {
+        next.delete(id);
+      } else {
+        next.add(id);
+      }
+      return next;
+    });
   const [fontMenuOpen, setFontMenuOpen] = useState(false);
   const [colorMenu, setColorMenu] = useState(null);
   const [colorDraft, setColorDraft] = useState('');
@@ -637,13 +652,23 @@ const DesignInspectorPanel = ({ t, selectedElement, changes = EMPTY_CHANGES, onA
                       // collection-card pattern) and focus lifts the
                       // whitespace clip so the whole value is visually there.
                       const fullValue = `${change.oldValue || ''} -> ${change.newValue || ''}`;
+                      const expanded = expandedValues.has(change.id);
                       return (
-                        /* biome-ignore lint/a11y/noNoninteractiveTabindex: read-only reveal — focus is the keyboard affordance for a value that CSS truncates; there is no interactive semantic to declare */
+                        /* biome-ignore lint/a11y/useSemanticElements: a native <button> would force block layout on every locale's inline log row; the row is a real reveal toggle (click/Enter/Space), not an action button */
                         <div
                           key={change.id}
-                          className="truncate rounded-sm focus:whitespace-normal focus:break-all focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0B57D0]/60"
+                          role="button"
                           tabIndex={0}
+                          aria-expanded={expanded}
+                          className={expanded ? 'whitespace-normal break-all rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0B57D0]/60' : 'truncate rounded-sm cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0B57D0]/60'}
                           title={fullValue}
+                          onClick={() => toggleValue(change.id)}
+                          onKeyDown={(event) => {
+                            if (event.target !== event.currentTarget) return;
+                            if (event.key !== 'Enter' && event.key !== ' ') return;
+                            event.preventDefault();
+                            toggleValue(change.id);
+                          }}
                         >
                           {change.type === 'text' ? L.diChangeTypeText : change.property}: {change.oldValue || L.diEmpty} -&gt; {change.newValue || L.diEmpty}
                         </div>
