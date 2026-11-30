@@ -1486,4 +1486,29 @@ mod tests {
             session.messages.len() + 2
         );
     }
+    /// r17 review: the backup admission precheck had no pin on either
+    /// orchestrator — deleting the precheck block left the entire suite
+    /// green while re-arming the restored-then-refused deadlock the
+    /// precheck exists to close (the PR's own r12-M2 gap class). This pin
+    /// is scoped to the `rewind_to_turn` production region, so a call in
+    /// test code cannot satisfy it, and holds the orchestration order:
+    /// admission must run before the workspace restore.
+    #[test]
+    fn rewind_precheck_stays_wired_before_the_restore() {
+        let source = include_str!("checkpoints.rs");
+        let start = source
+            .find("pub async fn rewind_to_turn")
+            .expect("rewind_to_turn must exist");
+        let region = &source[start..];
+        let precheck = region
+            .find("precheck_rewind_truncate(&session_id_precheck, keep_turns)")
+            .expect("the backup admission precheck must stay wired in rewind_to_turn");
+        let restore = region
+            .find("checkpoints::restore_checkpoint")
+            .expect("the restore step must stay present");
+        assert!(
+            precheck < restore,
+            "the precheck must run before any workspace restore (orchestration order is the fix)"
+        );
+    }
 }
