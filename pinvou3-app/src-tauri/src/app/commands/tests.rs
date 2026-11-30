@@ -3648,9 +3648,12 @@ fn set_mode_reported_surfaces_persist_failure_while_memory_switch_lands() {
             .set_mode_reported(&sid, SerializableMode::Plan)
             .expect("the baseline persist lands");
         assert_eq!(store.mode_state(&sid).mode, SerializableMode::Plan);
+        // Round-33 review NIT: the second read re-asserts the persisted mode
+        // deterministically (the previous form compared an expression with
+        // itself and could never fail).
         assert_eq!(
             store.mode_state(&sid).mode,
-            store.mode_state(&sid).mode,
+            SerializableMode::Plan,
             "baseline read is stable"
         );
 

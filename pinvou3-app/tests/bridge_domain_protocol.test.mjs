@@ -303,7 +303,11 @@ const expectedProtocolHashes = {
   // moved verbatim into bridge-shared-helpers.js, taking their
   // discard_plan / get_mode_state / exit_plan_to_yolo invoke texts with them
   // (now hashed under the shared base). Same command surface.
-  interaction: '0ec1d46858c21ee6e63ca819ad1d4e3cc8d5d22b9cac21ce06058560b2369da1',
+  // Recomputed for the round-33 review: the edit_last_turn invoke carries
+  // the captured sid instead of the live-active projection (same value
+  // today — the re-check and the invoke sit in one synchronous block — but
+  // robust against a future await inserted between them).
+  interaction: '9374f357719678861469699fb54784955026d69d5bea0f05615268a0cb1322a4',
   // Recomputed for the shared-helper dedup (see batch note above).
   knowledge: 'f9e241acb18d04c8d5d7d71b18d3d0350c3264bbc50e896b0f21b0e036286868',
   // memory recomputed for the memory-maintenance feature: organize_memory +
@@ -462,8 +466,8 @@ const expectedProtocolHashes = {
   // Recomputed for the round-24 fix wave: the four recursive top-up drain
   // containment sites (round-24 review M1), the truthful abort-leg outcome
   // notices (M2), the fresh get_mode_defaults read (L07-F2), and the
-  // corrected stale comments — the extracted invoke/listen call set gains the new get_mode_defaults invoke only
-  // get_mode_defaults invoke; whole-file hash, no new event surface.
+  // corrected stale comments — the extracted invoke/listen call set gains
+  // the new get_mode_defaults invoke; whole-file hash, no new event surface.
   // Recomputed for the CI lint wave: the materialization-abort leg moved
   // into the registerAbortedMaterialization helper (sonarjs
   // cognitive-complexity) — the SAME invoke set, reordered (the helper

@@ -674,7 +674,7 @@ function rebuiltQueuedMetaPayload(item, userText) { return pinvouSharedtauriChat
       // rethrowing a subscriber exception; that rethrow must not escape the
       // failure handler — the steer settlement handle must never reject and
       // the failure notice above must stay the only verdict. The head waits
-flushQueuedContainingThrow(sid);
+      flushQueuedContainingThrow(sid);
     }
   }
 
@@ -948,7 +948,7 @@ function restoreUiTurnState(consumed) { return pinvouSharedtauriChatN31666().res
       // exception; that rethrow must not reject an accepted send — the
       // caller's catch would restore the very text that just queued, and the
       // queued copy still dispatches on a later trigger, duplicating the
-flushQueuedContainingThrow(sid);
+      flushQueuedContainingThrow(sid);
       settleAcceptedVoiceSubmission(meta, sid);
       return true;
     }
@@ -973,7 +973,7 @@ flushQueuedContainingThrow(sid);
       // throw (the entry arm parks the head first) must not reject an
       // already-queued send; the head waits for the next flush trigger.
       if (!isBusyFor(sid)) {
-flushQueuedContainingThrow(sid);
+        flushQueuedContainingThrow(sid);
       }
       settleAcceptedVoiceSubmission(meta, sid);
       return true;
@@ -1263,7 +1263,7 @@ function prefillComposer(text, append) { return pinvouSharedtauriChat().prefillC
       // mutation's true result with a rejection; the entry arm parks the
       // head, which waits for the next trigger.
       if (!isBusyFor(sid)) {
-flushQueuedContainingThrow(sid);
+        flushQueuedContainingThrow(sid);
       }
     }
   }
@@ -1481,7 +1481,7 @@ function persistPinvouReviews() { return pinvouSharedtauriChat().persistPinvouRe
       // tail of a detached withdrawal completion, so an escape would become
       // an unhandled rejection; the parked head waits for the next trigger.
       if (!isBusyFor(sid)) {
-flushQueuedContainingThrow(sid);
+        flushQueuedContainingThrow(sid);
       }
     });
   });
@@ -1856,7 +1856,7 @@ flushQueuedContainingThrow(sid);
       // entry-arm rethrow so the trailing notify below still runs — the
       // chip state changed above and the render must converge.
       if (!isBusyFor(sid)) {
-flushQueuedContainingThrow(sid);
+        flushQueuedContainingThrow(sid);
       }
     }
     notify();
@@ -2374,7 +2374,7 @@ flushQueuedContainingThrow(sid);
       // documented boolean contract holds; the parked head waits for the
       // next trigger.
       if (!isBusyFor(sid)) {
-flushQueuedContainingThrow(sid);
+        flushQueuedContainingThrow(sid);
       }
       return false;
     }

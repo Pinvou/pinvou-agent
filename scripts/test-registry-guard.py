@@ -163,7 +163,7 @@ REQUIRED_PINS = [
     "late_target_note_append_surfaces_as_delta",
     "target_note_shrink_and_regrowth_resurface_as_deltas",
     "kill_verified_children_decides_on_recorded_identity",
-    # PR #809 tri-mode (round-24 review R-9): the six consent-critical pins
+    # PR #809 tri-mode (round-24 review R-9): the seven consent-critical pins
     # the mutation round proved load-bearing — the approval-surface decision
     # truth table (force-card-beats-grant ladder), the cross-session
     # grant/denial cache scoping (a session's grant must never serve

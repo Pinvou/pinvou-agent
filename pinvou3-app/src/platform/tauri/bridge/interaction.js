@@ -737,7 +737,7 @@ async function submitUserInput(itemId, toolCallId, answers, questions) { return 
     notify();
     turnUsageDirty[sid] = false; // 编辑重跑=新一轮，同 doSendFor 重置口径保护（用捕获的 sid，web 对齐）
     try {
-      await invoke("edit_last_turn", { newMessage: newText, sessionId: state.activeSessionId });
+      await invoke("edit_last_turn", { newMessage: newText, sessionId: sid });
       // 编辑重跑 = 后端受理新一轮：未提交的「打开」转正锁死（同 doSendFor）。
       try { window.PinvouToolStoreEvents.notifyChatRoundCommitted(); } catch { /* silently ignored */ }
     } catch (e) {

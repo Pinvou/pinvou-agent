@@ -1344,7 +1344,9 @@ async function main() {
     seq: 4,
     payload: { session_id: 'webui-smoke', text: 'stream-event-smoke' },
   });
-  await mobilePage.waitForFunction(() => window.__webuiSmokeEvents?.length === 1);
+  // Round-33 review MINOR 9: every wait in this file fails loudly at an
+  // explicit budget — this one silently fell back to puppeteer's 30s default.
+  await mobilePage.waitForFunction(() => window.__webuiSmokeEvents?.length === 1, { timeout: 10000 });
   const cursor = await mobilePage.evaluate(id => (
     JSON.parse(sessionStorage.getItem(`pinvou.web.cursor.${id}`) || '{}')
   ), endpointId);
