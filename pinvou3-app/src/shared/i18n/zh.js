@@ -44,7 +44,7 @@ const codexZh = {
   branchSwitchCommitPlaceholder:'提交信息（必填）',
   branchSwitchCommitPrompt:(branch)=>`将全部未提交更改提交到当前分支，然后切换到「${branch}」：`,
   branchSwitchBusyError:'Agent 正在运行，请等待当前任务完成后再切换分支',
-  modePersistFailed:'模式已生效但未保存——重启后将恢复旧模式： ',
+  modePersistFailed:'模式已生效但未保存——重启后以已保存的部分为准： ',
   modeAskPersistFailed:'模式已生效，但「守卫命中时询问」设置未保存： ',
   modeSyncFailedEffective:'模式已生效，但引擎实时同步失败；重新切换一次可修复： ',
   recreatePrefix:'原项目目录已不存在，', recreate:'重新创建会话',

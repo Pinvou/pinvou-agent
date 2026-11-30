@@ -174,7 +174,7 @@ const tauriSessions = fs.readFileSync(tauriSessionsPath, 'utf8');
 // The switch commands return { state, persist_error }: `state` is the
 // authoritative post-switch mode (the switch IS effective), `persist_error`
 // means the sidecar write failed — the surface must show "unsaved: a reopen
-// restores the previous mode" instead of silently reporting a saved switch.
+// keeps whatever part was saved" instead of silently reporting a saved switch.
 // Pinned on both lanes: the unwrap + the modePersistFailed note (dropping
 // either turns the red), and the Rust side pins the command shape.
 // File-wide regexes pass while individual callers stay unadapted (the

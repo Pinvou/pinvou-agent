@@ -43,8 +43,8 @@ const codexJa = {
   branchSwitchCommitPlaceholder:'コミットメッセージ（必須）',
   branchSwitchCommitPrompt:(branch)=>`すべての未コミットの変更を現在のブランチにコミットしてから、「${branch}」に切り替えます：`,
   branchSwitchBusyError:'Agent が実行中です。現在のタスクが完了してからブランチを切り替えてください',
-  modePersistFailed:'モードは反映されましたが未保存です——再起動すると元に戻ります: ',
-  modeAskPersistFailed:'モードは有効になりましたが、ask-on-guardrail 設定の保存に失敗しました: ',
+  modePersistFailed:'モードは反映されましたが未保存です——再起動後は保存できた部分が維持されます: ',
+  modeAskPersistFailed:'モードは有効になりましたが、「ガードレール命中時に確認」の設定の保存に失敗しました: ',
   modeSyncFailedEffective:'モードは有効になりましたが、エンジンとの即時同期に失敗しました。再度切り替えると修復できます: ',
   recreatePrefix:'元のプロジェクトディレクトリが存在しません。', recreate:'セッションを再作成',
   welcomeTitle:'コード Agent でコーディングタスクを処理',
@@ -215,9 +215,9 @@ const jaBase = {
         kbMount: 'ナレッジ', kbMountTitle: 'このチャットのコレクションを管理', kbMountPick: 'コレクションを選択', kbMountNone: 'コレクションがありません — 「ナレッジ」で作成または接続してください', kbMountRemove: 'すべて解除', kbMountRemoveOne: 'このコレクションを解除', kbMountEnable: '有効化', kbMountDisable: '無効化', kbMountEnabled: '有効', kbMountDisabled: '無効', kbMountCount: n => `${n} 個のナレッジ`,  kbMountNoModel: 'まず「ナレッジ → ローカル知識」で Embedding モデルをインストールするとリンクできます', kbMountNotReady: 'Embedding モデルを読み込み中、または読み込みに失敗したため、まだリンクできません',
         modeYolo: 'YOLO', modePlan: 'Plan', modeSwitchTitle: 'モード切替', modeYoloDesc: 'すぐ実行', modePlanDesc: '計画してから実行',
         modeAuto: 'Auto', modeAutoDesc: '通常操作は都度確認、ワークスペース内のファイル書き込みは確認なし',
-        modeAutoUnsupportedHint: 'Web 面には承認判断面がないため、ドラフトのレーン既定と実体化済みセッションのどちらも Auto は利用できません',
+        modeAutoUnsupportedHint: 'Web 版には承認カードがないため、Auto は新規チャットの既定にも、作成済みチャットの切り替え先にも利用できません',
         modeAskOnGuardrail: 'ガードレール命中時に確認', modeAskOnGuardrailDesc: 'オフにするとガードレール命中時はカードを出さず直接拒否されます',
-        modeYoloConfirmTitle: 'YOLO モードに切り替えますか？', modeYoloConfirmBody: 'このモードでは、モデルがプロジェクトディレクトリを全自動で読み書きし、shell コマンドを実行できます。段階的な承認はありません。', modeYoloConfirmHint: '確認後はグローバルに記憶され、今後は表示されません。', modeYoloConfirmHintWeb: 'Web 版ではこの確認を保存できないため、Yolo に入るたびに再度表示されます。', modeYoloConfirmOk: '確認', modeYoloConfirmCancel: 'キャンセル',
+        modeYoloConfirmTitle: 'YOLO モードに切り替えますか？', modeYoloConfirmBody: 'このモードでは、モデルがプロジェクトディレクトリを全自動で読み書きし、shell コマンドを実行できます。段階的な承認はありません。', modeYoloConfirmHint: '確認後はグローバルに記憶され、今後は表示されません。', modeYoloConfirmHintWeb: 'Web 版ではこの確認を保存できないため、YOLO に入るたびに再度表示されます。', modeYoloConfirmOk: '確認', modeYoloConfirmCancel: 'キャンセル',
          
         kbRescan: '再スキャン', kbScanning: 'スキャン中',  kbScanNow: 'このPCをスキャン',
           
@@ -620,7 +620,7 @@ const jaBase = {
         stuckPlanPre: '⚠️ Plan モードで AI が', stuckPlanPost: 'を呼びましたがホワイトリストでブロックされました。Plan モードは議論専用です。選択肢は 2 つ:',
         handled: '処理済み',
         stuckReplan: '📋 AI にプランを出し直させる',
-        stuckGoAuto: '続行 (Auto)', stuckGoYolo: '続行 (Yolo)',
+        stuckGoAuto: '続行 (Auto)', stuckGoYolo: '続行 (YOLO)',
         approvalTitle: '承認が必要なツール呼び出し', approvalIntent: 'モデルの意図',
         approvalAllow: '許可', approvalAllowSession: 'このセッションでは許可', approvalDeny: '拒否',
         approvalAllowed: '✅ 許可済み', approvalAllowedSession: '✅ このセッションでは許可済み', approvalDenied: '🚫 拒否済み', approvalSubmitting: '送信中…',
@@ -1082,7 +1082,7 @@ dictJa.uiChatWorkspace = {
   // 「プロジェクトディレクトリ」ではなく「作業ディレクトリ」の表現のため別キー）。
   yoloConfirmTitle:'YOLO モードに切り替えますか？', yoloConfirmBody:'このモードでは、モデルが作業ディレクトリを全自動で読み書きし、shell コマンドを実行できます。段階的な承認はありません。',
   yoloConfirmHint:'確認後はグローバルに記憶され、今後は表示されません。',
-  yoloConfirmHintWeb:'Web 版ではこの確認を保存できないため、Yolo に入るたびに再度表示されます。', yoloConfirmOk:'確認', yoloConfirmCancel:'キャンセル',
+  yoloConfirmHintWeb:'Web 版ではこの確認を保存できないため、YOLO に入るたびに再度表示されます。', yoloConfirmOk:'確認', yoloConfirmCancel:'キャンセル',
 };
 
 // セッションの「その他」メニューにあるワークスペース表示ダイアログ
