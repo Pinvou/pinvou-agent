@@ -1384,15 +1384,15 @@ try {
       'Auto 拦截通告必须按 sid 去重（flushQueued 每 turn-end 重试,不去重会逐轮刷屏）');
     assert.match(web, /webAutoSendNoticeSids\.size > WEB_AUTO_SEND_NOTICE_CAP/,
       'Auto 拦截通告去重必须有界（512 最旧逐出,同 webApprovalNoticeIds 口径）');
-    assert.match(web, /if \(p\.mode !== "auto"\) \{\s*webAutoSendNoticeSids\.delete\(String\(p\.session_id\)\);[\s\S]{0,500}?flushQueued\(String\(p\.session_id\)\);/,
-      '会话离开 Auto（chat:mode_changed）必须清除该 sid 的拦截通告去重并冲队首（round-13：被拒队首在可发时立即重试）');
+    assert.match(web, /if \(p\.mode !== "auto"\) \{\s*webAutoSendNoticeSids\.delete\(String\(p\.session_id\)\);[\s\S]{0,900}?flushQueued\(String\(p\.session_id\)\);/,
+      '会话离开 Auto（chat:mode_changed）必须清除该 sid 的拦截通告去重并冲队首（round-13：被拒队首在可发时立即重试；round-33 M1 起补排空重抛就地收容，窗口放宽到收容注释+try）');
     // ===== review P2（receipt-equals-effective，回执=生效状态）=====
     // 切换命令在引擎热同步失败上 reject 时，内存模式已生效——回执必须
     // 收敛到生效状态而非停在点击前的旧档；未解决的失败必须扣住编辑重发
     // （重发回合会按引擎从未确认的 live posture 执行）。
     const sharedBase = read('src', 'shared', 'bridge-shared-helpers.js');
     const tauriInteraction = read('src', 'platform', 'tauri', 'bridge', 'interaction.js');
-    assert.match(sharedBase, /const modeSyncUnresolvedSids = new Set\(\);\s*\n\s*\/\/ Round-24 review L05-4a: attempt ids are a process-global monotonic[\s\S]{0,600}?let modeSyncAttemptSeq = 0;/,
+    assert.match(sharedBase, /const modeSyncUnresolvedSids = new Set\(\);\s*\n\s*\/\/ Round-24 review L05-4a: attempt ids are a process-global monotonic[\s\S]{0,900}?let modeSyncAttemptSeq = 0;/,
       'attempt 序列必须是进程级全局单调（per-sid 计数器在 recreate-same-id 后重置,旧纪元完成可穿越栅栏,round-24 L05-4a；曾有的 per-sid attempt Map 只写不读=死状态,lint 波移除）');
     assert.match(sharedBase, /function beginModeSwitchAttempt\(\) \{\s*\n\s*\/\/ The returned seq id IS the attempt identity \(L05-4a\): the fence\s*\n\s*\/\/ comparisons run against modeSyncSettled, and the per-sid attempt map\s*\n\s*\/\/ this write used to feed was never read anywhere — removed \(sonarjs\s*\n\s*\/\/ no-unused-collection\), not disabled\.\s*\n\s*const next = \+\+modeSyncAttemptSeq;\s*\n\s*return next;/,
       'attempt 身份必须在命令派发前分配且取自全局序列（dispatch 序严格递增,晚到响应才有栅栏可比；死 Map 移除后 sid 参数一并去除）');
