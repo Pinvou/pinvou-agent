@@ -28,9 +28,11 @@ use serde::{Deserialize, Serialize};
 ///
 /// v5: knowledge_import_jobs 增加 skipped_by_excluder（显式导入的 Excluder 拒绝
 /// 文件数披露，round-51 limits audit——白名单把整个根剪空时此前只有幸存数可见）。
-/// v4→v5 迁移在 open() 的迁移分支里先探测列存在再补 ALTER：迁移分支本身不
-/// 容错——包括列已存在的「duplicate column name」，那一次打开会响亮失败、
-/// 下次打开走 steady state（跨进程并发迁移的一次性竞态，注释见迁移分支）。
+/// v4→v5 迁移在 open() 的迁移分支里以单条 BEGIN IMMEDIATE 完成「探测列存在
+/// →补 ALTER→盖版本戳」（r15 review P2）：输家在锁上等待赢家提交后进锁，
+/// 在事务内读到的必然是已补列的 schema，走跳过 ALTER 的收敛臂——跨进程并发
+/// 迁移不产生「duplicate column name」响亮失败；剩余的响亮失败只有
+/// BEGIN IMMEDIATE 的 busy 超时（另一位写者持锁超 5s），下一次打开重试即收敛。
 const SCHEMA_VERSION: i64 = 5;
 
 /// Whether a store at `version` may be deleted and rebuilt on open.
@@ -1632,11 +1634,14 @@ mod tests {
     /// v4 → v5 migration pin (round-51 limits audit): a pre-v5 store's
     /// `knowledge_import_jobs` row lacks the `skipped_by_excluder` disclosure
     /// column, and the idempotent DDL batch cannot add it (CREATE TABLE IF
-    /// NOT EXISTS skips). `Store::open`'s tolerant ALTER must add the column
-    /// in place — keeping existing rows readable — and a fresh v5 database
-    /// (column already present) must take the duplicate-column arm without
-    /// surfacing an error. Without the migration every walk disclosure write
-    /// on an existing user store would fail.
+    /// NOT EXISTS skips). `Store::open`'s transactional migration must add
+    /// the column in place — keeping existing rows readable — and a fresh v5
+    /// database (column already present) must take the skip-ALTER convergence
+    /// arm without surfacing an error (the BEGIN IMMEDIATE probe sees the
+    /// winner's committed schema in-transaction, so the pre-transaction
+    /// "duplicate column name" failure mode no longer exists). Without the
+    /// migration every walk disclosure write on an existing user store
+    /// would fail.
     /// 迁移收敛（review P2，同时打开）：输家状态可静态复现——列已存在但
     /// user_version 仍钉在 v4（另一进程 ALTER 已提交、版本写尚未发生的
     /// 窗口，或输家在 BEGIN IMMEDIATE 上等到赢家提交后的情形）。重开必须
