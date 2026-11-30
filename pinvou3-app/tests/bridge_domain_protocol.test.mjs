@@ -283,12 +283,11 @@ const expectedProtocolHashes = {
   // recomputations are combined below. Re-verified on the usage-meter
   // occupancy fix rebased on top: the per-request context_input_tokens
   // consumption rides in the shared payload body, so no lane signature moved.
-  // Recomputed for this PR's recovery integration (now merged with main):
-  // recovery metadata settles at chat:done and notifies after transient
-  // updates; the transient error listener routes detached child recovery
-  // without claiming a foreground turn. Event names and payload shapes stay
-  // the same; recomputed again onto d588c5a4 for the rebase.
-  chat: 'a69dfe8d4e2f77ec0b42eeb33729a2cd101162e4633bd30ebc06f2202abfa3a8',
+  // Recomputed on the merged recovery-integration and round-33 containment
+  // source: recovery metadata settles at chat:done, detached child recovery
+  // keeps its routing, and the chat:done drain containment remains inside
+  // the captured listener span. Event names and payload shapes stay unchanged.
+  chat: '130e34cae6c3d85dbc536f6c1803057ebb7acc05fcbfc22233152de828e4e531',
 
   // Recomputed for the shared-helper dedup (see batch note above).
   dependencies: 'bcc3fb2ec60c5e80df5ac86bc8b4e14c810aa449d5ee5f4e3bc8ab1f32ffdff3',
@@ -469,7 +468,14 @@ const expectedProtocolHashes = {
   // into the registerAbortedMaterialization helper (sonarjs
   // cognitive-complexity) — the SAME invoke set, reordered (the helper
   // declares before the IIFE); no command or event added or removed.
-  webWireSurface: 'b4051e386402c104070853aad4c73d7e08e559d4e23baa055875049d9afbed39',};
+  // Recomputed for the round-33 M1 containment wave: the chat:mode_changed
+  // and chat:done listener bodies gained the drain-containment comments
+  // inside the captured whole-file call spans (no command or event added or
+  // removed); queuePrepared/tokenless-requeue notify containment comments
+  // sit inside sendMessage's body, outside any captured call span.
+  // Recomputed on the merged recovery-integration source as well; no command
+  // or event surface changed.
+  webWireSurface: '110ab8b3ff5b55c42d8215b110d903fcc22a963db6b3fd51751f20b8199578e0',};
 
 for (const [domain, files] of Object.entries(protocolSources)) {
   const signatures = files.flatMap(file => {

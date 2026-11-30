@@ -1000,7 +1000,10 @@ test('web 排队受理 FIFO：直发面改入队臂的 notify 抛出不得泄漏
   assert.equal(viewAfterThrow.queued[1].text, 'D', '改入队的是 D 本身');
   const completion = await toSession;
   assert.equal(completion.accepted, true, '直发面返回受理形状');
-  assert.equal(completion.completion && (await completion.completion).ok, false, 'notify 抛出让 D 的直发面如实报错');
+  // Round-33 review M1: D 已经改入队（queued[1] === D 断言在上方）——回执
+  // 必须按受理收尾（ok:true）。修复前的 ok:false 是同一谎言的直发面变体：
+  // 消息在队列里等待派发，回执却声称失败，调用方据此重试会造成 D 双入队。
+  assert.equal(completion.completion && (await completion.completion).ok, true, '已改入队的发送按受理收尾，不得谎报失败（round-33 M1）');
 
   // The owner has been released by finally: the next trigger starts the queue
   // head's posture query as usual (before the fix, flushQueued yielded
@@ -1070,8 +1073,14 @@ test('web 排队受理 FIFO：flush 入队臂 notify 抛出必须把队首放回
     }
   });
 
-  let caught = null;
   autoNow = false; // 让位后若重排，B 可正常受理（恢复阶段用）
+  // Round-33 review M1 (family): the mode_changed arm is a background
+  // auto-unlock drain with no receipt of its own — its rethrow is contained
+  // at the call site (the entry arm still parks B first), so the emit no
+  // longer escapes and the handler's trailing notify still converges the
+  // render. The direct flushQueued contract (park, then rethrow) is pinned
+  // separately and unchanged.
+  let caught = null;
   try {
     rt.emit('chat:mode_changed', { session_id: 'chat-a', mode: 'plan' });
   } catch (error) {
@@ -1080,8 +1089,7 @@ test('web 排队受理 FIFO：flush 入队臂 notify 抛出必须把队首放回
   await tick(); await tick();
   unsubscribe();
 
-  assert.ok(caught && String(caught.message).includes('subscriber boom on the flush-entry notify'),
-    '异常必须同步传播（fail-loud 契约不变）');
+  assert.equal(caught, null, 'mode_changed 臂的补排空重抛就地收容（入队臂 park 后重抛的 fail-loud 契约由直接 flushQueued 调用钉单独持有）');
   const viewAfterThrow = rt.view();
   assert.equal(viewAfterThrow.queued.length, 1,
     '队首 B 必须被 flush 入队臂放回队列（修复前：已 shift 且无引用，静默丢失）');
@@ -1097,6 +1105,57 @@ test('web 排队受理 FIFO：flush 入队臂 notify 抛出必须把队首放回
   await tick(); await tick();
 });
 
+
+// ── Round-33 review M1: 队列臂在订阅者异常下必须把已入队发送按受理收尾 ──
+// sendMessage 队列臂先 queuePrepared（chip 已入队）再补排空。修复前，订阅者
+// 异常从 queuePrepared 的 notify 或补排空的入队臂逃出，把已入队发送谎报为
+// 失败——composer 的 catch 会还原刚入队的文本，而队列中的副本照常在后续触发
+// 派发，必然重复用户回合（VM 在修复前源上复现：rejection + 双项在队）。
+// 修复 = queuePrepared 的 notify 与两处队列臂补排空就地收容。
+test('web 排队受理 FIFO：队列臂在订阅者异常下必须把已入队发送按受理收尾（round-33 M1）', async () => {
+  const rt = bootWebBridge();
+  await primeSessionA(rt);
+  rt.setHandler('get_mode_state', () => Promise.resolve({ mode: 'plan', multi_agent: false }));
+  const dispatchOrder = [];
+  rt.setHandler('web_access_chat', (args) => { dispatchOrder.push(args.message); return Promise.resolve({}); });
+  const sendA = rt.flat.sendMessage('A');
+  await tick(); await tick();
+  await sendA;
+  assert.equal(rt.view().busy, true, 'precondition: A 已受理');
+  await rt.flat.sendMessage('B');
+  assert.equal(rt.view().queued.length, 1, 'precondition: B 排队');
+
+  // 订阅者在 busy 期间的任何 notify 上抛错（C 的入队 chip 渲染订阅）。
+  const unsubscribe = rt.flat.subscribe(function (snapshot) {
+    if (snapshot && snapshot.busy === true) {
+      throw new Error('subscriber boom on the queue-arm notify');
+    }
+  });
+
+  let rejected = null;
+  let resolved = null;
+  try { resolved = await rt.flat.sendMessage('C'); } catch (error) { rejected = error; }
+  unsubscribe();
+  await tick(); await tick();
+
+  assert.equal(rejected, null, '已入队发送不得拒绝（queuePrepared 与队列臂补排空均收容订阅者异常）');
+  assert.equal(resolved, true, '队列臂按受理收尾返回 true');
+  const viewAfter = rt.view();
+  assert.deepEqual(viewAfter.queued.map(item => item.text), ['B', 'C'],
+    '队列按 FIFO 同时持有 B 与 C（C 未丢失、未派发）');
+  assert.equal(dispatchOrder.length, 1, 'busy 期间异常路径不得产生任何派发');
+
+  // 订阅者恢复：A 终态排水 B，B 终态后下一触发派发 C——入队文本确实会被
+  // 派出，这正是「受理不得谎报失败」的原因（composer 若还原文本会重复发送）。
+  rt.emit('chat:done', { session_id: 'chat-a', seq: 1401 });
+  await tick(); await tick();
+  assert.deepEqual(dispatchOrder, ['A', 'B'], 'B 在 A 终态后照常 FIFO 派发');
+  rt.emit('chat:done', { session_id: 'chat-a', seq: 1402 });
+  await tick(); await tick();
+  assert.deepEqual(dispatchOrder, ['A', 'B', 'C'], 'C 在下一终态后派出（入队文本必然派发）');
+  assert.equal(rt.view().queued.length, 0, '队列不冻结');
+  await tick(); await tick();
+});
 
 // ── Round-24 review M1: 补排空臂的重抛不得回队已终态的外层消息 ──
 // flush 链 success 臂的补排空是递归 flushQueued：后继队首的入队臂在 notify
@@ -1332,14 +1391,30 @@ assert.equal(
 // Round-24 review M1: the flush chain's success-arm top-up drain is a
 // recursive flushQueued call whose entry arm parks the head before
 // rethrowing a subscriber exception. The rethrow must be contained at every
-// recursive call site (flush-chain top-up + acceptPlan/editLastTurn
-// finallys + the direct-send finally) — the flush chain's own re-queue
-// catch unshifts the OUTER, already-terminal item, which would re-dispatch
-// a completed turn (VM-reproduced). Four containment blocks total.
+// call site. Round-24 covered the four recursive re-drain sites (flush-chain
+// top-up + acceptPlan/editLastTurn finallys + the direct-send finally) — the
+// flush chain's own re-queue catch unshifts the OUTER, already-terminal
+// item, which would re-dispatch a completed turn (VM-reproduced). Round-33
+// review M1 (VM-reproduced on the queue arms) extended containment to every
+// remaining re-drain caller: both sendMessage queue arms, prioritizeQueued,
+// editQueued, the chat:mode_changed Auto-unlock arm, the chat:done tail,
+// parkedQueueHoldsPriority, the editLastTurnAdmitted catch arm, and the
+// reconnect authority sweep — an escape there either rejects an
+// already-accepted enqueue/mutation (the composer would restore the queued
+// text and a re-send duplicates the turn) or aborts a multi-session sweep.
+// Two further round-33 sites contain a notify (not a drain) and carry the
+// "queued chip renders on the next notify" marker instead: queuePrepared
+// and doSendFor's tokenless requeue arm — both push-then-notify accepted
+// lanes where a subscriber exception must not reject the send.
 assert.equal(
   (bridgeSource.match(/\* head parked by the entry arm; next trigger re-drives \*/g) || []).length,
-  4,
-  '四处递归补排空调用点（flush 链/acceptPlan/editLastTurn/直发 finally）都必须收容入队臂重抛——缺一即可能重派已完成回合或谎报已受理消息失败（round-24 M1）'
+  13,
+  '全部 13 处 re-drain 调用点（round-24 四处 + round-33 九处）都必须收容入队臂重抛——缺一即可能重派已完成回合、把已受理入队/改动谎报为失败、或中断跨会话扫描（round-24/33 M1）'
+);
+assert.equal(
+  (bridgeSource.match(/\* queued chip renders on the next notify \*/g) || []).length,
+  2,
+  '两处入队后 notify（queuePrepared 与 tokenless requeue 臂）必须收容订阅者异常——已入队消息不得因渲染层异常被谎报为失败（round-33 M1）'
 );
 assert.equal(
   (bridgeSource.match(/releaseAdmission\(sid, admissionToken\);\s*if \(accepted === true && !isBusyFor\(sid\)\) \{[\s\S]{0,900}?try \{\s*flushQueued\(sid\);/g) || []).length,

@@ -3029,7 +3029,15 @@ function rebuiltQueuedMetaPayload(item, userText) { return pinvouSharedweb().reb
               meta || null,
               restrictTools === true,
             ));
-            notify();
+            // Round-33 review M1 (family): the message is queued and the
+            // dispatch will resolve true below — a subscriber exception in
+            // notify must not escape doSendFor as a send failure (the
+            // composer would restore the queued text and re-send it).
+            try {
+              notify();
+            } catch {
+              /* queued chip renders on the next notify */
+            }
           }
           // No queueable buffer (background session buffer not loaded):
           // keep the direct dispatch; the backend's in-flight rejection
@@ -3743,7 +3751,15 @@ function restoreUiTurnState(consumed) { return pinvouSharedwebN247496().restoreU
       state.attachments = state.attachments.filter(function (attachment) {
         return !readyAttachments.includes(attachment);
       });
-      notify();
+      // Round-33 review M1: the chip is already queued — a subscriber
+      // exception here must not reject an accepted send (the caller's catch
+      // would restore the very text that just queued, and a re-send would
+      // duplicate the turn). Render refresh happens on the next notify.
+      try {
+        notify();
+      } catch {
+        /* queued chip renders on the next notify */
+      }
     }
 
     // 排队式:当前 session 正在生成 → 这句进队列(不打断当前轮),本轮 chat:done 后自动发。
@@ -3754,7 +3770,19 @@ function restoreUiTurnState(consumed) { return pinvouSharedwebN247496().restoreU
     if (isBusyFor(sid) || state.queued.length > 0 || flushAdmissionSids.has(sid)) {
       const queuedPreparation = consumeUiTurnState();
       queuePrepared(queuedPreparation);
-      if (!isBusyFor(sid)) flushQueued(sid);
+      // Round-33 review M1: the send is ACCEPTED here (the text is queued).
+      // The drain's entry arm parks the head before rethrowing a subscriber
+      // exception; that rethrow must not reject an accepted send — the
+      // caller's catch would restore the very text that just queued, and the
+      // queued copy still dispatches on a later trigger, duplicating the
+      // turn. The head waits for the next flush trigger.
+      if (!isBusyFor(sid)) {
+        try {
+          flushQueued(sid);
+        } catch {
+          /* head parked by the entry arm; next trigger re-drives */
+        }
+      }
       settleAcceptedVoiceSubmission(meta, sid);
       return true;
     }
@@ -3781,7 +3809,16 @@ function restoreUiTurnState(consumed) { return pinvouSharedwebN247496().restoreU
     if (isBusyFor(sid) || state.queued.length > 0 || flushAdmissionSids.has(sid)) {
       const racedQueuePreparation = consumeUiTurnState();
       queuePrepared(racedQueuePreparation);
-      if (!isBusyFor(sid)) flushQueued(sid);
+      // Round-33 review M1 (family): accepted-lane containment — a drain
+      // throw (the entry arm parks the head first) must not reject an
+      // already-queued send; the head waits for the next flush trigger.
+      if (!isBusyFor(sid)) {
+        try {
+          flushQueued(sid);
+        } catch {
+          /* head parked by the entry arm; next trigger re-drives */
+        }
+      }
       settleAcceptedVoiceSubmission(meta, sid);
       return true;
     }
@@ -3983,7 +4020,16 @@ function prefillComposer(text, append) { return pinvouSharedweb().prefillCompose
     const item = queue.splice(index, 1)[0];
     queue.unshift(item);
     notify();
-    if (!isBusyFor(sid)) flushQueued(sid);
+    // Round-33 review M1 (family): the mutation landed — a drain throw (the
+    // entry arm parks the head first) must not replace the true result with
+    // a rejection; the head waits for the next trigger.
+    if (!isBusyFor(sid)) {
+      try {
+        flushQueued(sid);
+      } catch {
+        /* head parked by the entry arm; next trigger re-drives */
+      }
+    }
     return true;
   }
 
@@ -4012,7 +4058,16 @@ function prefillComposer(text, append) { return pinvouSharedweb().prefillCompose
     }
     notify();
     // Parity with the desktop bridge: both mutations drain an idle queue.
-    if (!isBusyFor(sid)) flushQueued(sid);
+    // Round-33 review M1 (family): the mutation landed — a drain throw (the
+    // entry arm parks the head first) must not replace the true result with
+    // a rejection; the head waits for the next trigger.
+    if (!isBusyFor(sid)) {
+      try {
+        flushQueued(sid);
+      } catch {
+        /* head parked by the entry arm; next trigger re-drives */
+      }
+    }
     return true;
   }
 
@@ -4572,7 +4627,14 @@ function presentArtifactAbsPath(toolResultContent, fallbackPath) { return pinvou
       // next turn-end; escaping Auto is exactly the moment it becomes
       // sendable, so flush now instead of waiting for an unrelated trigger.
       // flushQueued self-guards (busy/remote-turn) and re-gates each head.
-      flushQueued(String(p.session_id));
+      // Round-33 review M1 (family): contain the drain throw so the
+      // trailing notify below still runs — the Auto-unlock render must
+      // converge even when the subscriber crashed.
+      try {
+        flushQueued(String(p.session_id));
+      } catch {
+        /* head parked by the entry arm; next trigger re-drives */
+      }
     }
     notify();
   }); });
@@ -5104,7 +5166,17 @@ function presentArtifactAbsPath(toolResultContent, fallbackPath) { return pinvou
       }
       notify();
       // 排队式:本轮跑完,若该 session 不忙且有待发消息 → 自动发下一条
-      if (reconciled) flushQueued(sid);
+      // Round-33 review M1 (family): the entry arm parks the head before
+      // rethrowing a subscriber exception; as the tail of a detached async
+      // IIFE that throw would surface as an unhandled rejection. The parked
+      // head waits for the next trigger.
+      if (reconciled) {
+        try {
+          flushQueued(sid);
+        } catch {
+          /* head parked by the entry arm; next trigger re-drives */
+        }
+      }
     })();
   });
 
@@ -5706,7 +5778,17 @@ function isActionablePlanCard(sid, itemId, planId) { return pinvouSharedweb().is
     // claim a fresh owner. Token identity makes the caller's finally
     // release a no-op afterwards.
     if (heldToken != null) releaseAdmission(sid, heldToken);
-    if (!isBusyFor(sid)) flushQueued(sid);
+    // Round-33 review M1 (family): the caller (acceptPlan/editLastTurn)
+    // released its owner above and treats the parked head as this helper's
+    // settlement — a drain throw here would replace the action's own settle
+    // with a spurious rejection (the entry arm parks the head first).
+    if (!isBusyFor(sid)) {
+      try {
+        flushQueued(sid);
+      } catch {
+        /* head parked by the entry arm; next trigger re-drives */
+      }
+    }
     return true;
   }
   async function acceptPlanAdmitted(sid, itemId, planMarkdown, echo, planId, admissionToken) {
@@ -6058,7 +6140,14 @@ async function submitUserInput(itemId, toolCallId, answers, questions) { return 
       }
       runSyncOnSession(sid, function () { addSystemItem("⚠️ " + displayTurnError(e)); });
       notify();
-      flushQueued(sid);
+      // Round-33 review M1 (family): the failure notice above is the real
+      // receipt — a drain throw (the entry arm parks the head first) must
+      // not stack a second rejection on top of it.
+      try {
+        flushQueued(sid);
+      } catch {
+        /* head parked by the entry arm; next trigger re-drives */
+      }
     }
   }
 
@@ -7399,7 +7488,15 @@ function appendVoiceText(base, text) { return pinvouSharedweb().appendVoiceText(
           if (ready) flushQueued(sid);
         }).catch(function () {});
       } else if (!buf.busy && buf.queued && buf.queued.length) {
-        flushQueued(sid);
+        // Round-33 review M1 (family): one session's drain throw (the entry
+        // arm parks the head first) must not abort the reconnect sweep for
+        // the remaining sessions; the parked head waits for the next
+        // trigger of its own session.
+        try {
+          flushQueued(sid);
+        } catch {
+          /* head parked by the entry arm; next trigger re-drives */
+        }
       }
     });
   }
