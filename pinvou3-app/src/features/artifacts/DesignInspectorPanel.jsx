@@ -638,7 +638,7 @@ const DesignInspectorPanel = ({ t, selectedElement, changes = EMPTY_CHANGES, onA
                       // whitespace clip so the whole value is visually there.
                       const fullValue = `${change.oldValue || ''} -> ${change.newValue || ''}`;
                       return (
-                        // biome-ignore lint/a11y/noNoninteractiveTabindex: read-only reveal — focus is the keyboard affordance for a value that CSS truncates; there is no interactive semantic to declare
+                        /* biome-ignore lint/a11y/noNoninteractiveTabindex: read-only reveal — focus is the keyboard affordance for a value that CSS truncates; there is no interactive semantic to declare */
                         <div
                           key={change.id}
                           className="truncate rounded-sm focus:whitespace-normal focus:break-all focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0B57D0]/60"
