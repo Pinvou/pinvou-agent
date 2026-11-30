@@ -5383,16 +5383,16 @@ impl AcpPool {
                 // permission_resolved/elicitation_resolved + journal
                 // entries); this arm covers the failure paths that reach the
                 // Err arm without a journal flush — no bridge, or a bridge
-                // whose flush already ran (r12 review honesty note: a
-                // `session/new` timeout on the load-ERROR fallback, or on
-                // the fresh path, also lands here while a bridge may still
-                // exist; the r14 review adds the initialize-timeout arm to
-                // the same class — a request handler is live from connect,
-                // so a protocol-unusual agent can register a card in the
-                // pre-initialize window and its settle is likewise
-                // cancel-only here; the card lingers until the next info
-                // refresh — frontend-only, no journal/seq impact, accepted
-                // residual).
+                // whose flush already ran (r12 review honesty note,
+                // superseded by the r17 review: a `session/new` timeout on
+                // the load-ERROR fallback or the fresh path, and the
+                // initialize-timeout arm, used to land here with a live
+                // bridge whose buffered events flushed only via Drop — those
+                // paths now settle through their own bridge and flush before
+                // returning Err (see `spawn_session` / `new_acp_session`),
+                // so this arm's bridgeless settle covers exactly the paths
+                // that fail before the EventBridge exists, where there is
+                // genuinely no journal/seq surface).
                 self.cancel_runtime_pending_cards(session_id, None).await;
                 diagnostics::write(
                     &operation_id,
@@ -5802,6 +5802,18 @@ impl AcpPool {
                         "session_id={pinvou_session_id} exit_status={exit_status} stderr={stderr} error={error:#}"
                     ),
                 );
+                // A request handler is live from connect, so a
+                // protocol-unusual agent can register a card in the
+                // pre-initialize window; settle it through this
+                // generation's bridge like the load-timeout arm so it
+                // neither lingers nor loses its journal entry, and flush
+                // before the bridge is superseded (r17 review: this arm
+                // previously returned bridgelessly and the buffered
+                // events raced the next spawn's journal seeding via the
+                // last-clone Drop flush).
+                self.cancel_runtime_pending_cards(pinvou_session_id, Some(&event_bridge))
+                    .await;
+                event_bridge.flush_journal();
                 return Err(error);
             }
         };
@@ -5890,17 +5902,19 @@ impl AcpPool {
                             backend.display_name()
                         );
                         let (id, modes, options) =
-                            new_acp_session(&connection, &workspace, backend).await?;
+                            new_acp_session(&connection, &workspace, backend, &event_bridge)
+                                .await?;
                         (id, modes, options, false)
                     }
                 }
             } else {
                 let (id, modes, options) =
-                    new_acp_session(&connection, &workspace, backend).await?;
+                    new_acp_session(&connection, &workspace, backend, &event_bridge).await?;
                 (id, modes, options, false)
             }
         } else {
-            let (id, modes, options) = new_acp_session(&connection, &workspace, backend).await?;
+            let (id, modes, options) =
+                new_acp_session(&connection, &workspace, backend, &event_bridge).await?;
             (id, modes, options, false)
         };
         let restore_failed = restore_config_values(
@@ -6125,31 +6139,46 @@ async fn new_acp_session(
     connection: &ConnectionTo<Agent>,
     workspace: &Path,
     backend: AgentBackend,
+    event_bridge: &EventBridge,
 ) -> Result<(String, Option<SessionModeState>, Vec<SessionConfigOption>)> {
     // Bounded like session/load (see ACP_SESSION_NEW_TIMEOUT): every caller
     // runs inside the cold spawn while the pool-wide `sessions` lock is held,
     // so an unbounded request on a wedged peer would block every ACP session
     // entrypoint indefinitely.
-    let response = tokio::time::timeout(
+    let outcome = match tokio::time::timeout(
         ACP_SESSION_NEW_TIMEOUT,
         connection
             .send_request(NewSessionRequest::new(workspace))
             .block_task(),
     )
     .await
-    .map_err(|_| {
-        anyhow::anyhow!(
+    {
+        Err(_) => Err(anyhow::anyhow!(
             "{} ACP session/new 超时（{} 秒无响应）",
             backend.display_name(),
             ACP_SESSION_NEW_TIMEOUT.as_secs()
-        )
-    })?
-    .with_context(|| format!("{} ACP session/new 失败", backend.display_name()))?;
-    Ok((
-        response.session_id.to_string(),
-        response.modes,
-        response.config_options.unwrap_or_default(),
-    ))
+        )),
+        Ok(response) => response
+            .map(|response| {
+                (
+                    response.session_id.to_string(),
+                    response.modes,
+                    response.config_options.unwrap_or_default(),
+                )
+            })
+            .with_context(|| format!("{} ACP session/new 失败", backend.display_name())),
+    };
+    if outcome.is_err() {
+        // A failed bounded spawn supersedes this generation's bridge moments
+        // later; flush its buffered journal entries (runtime notices from
+        // the stderr task, notification-derived events) deterministically
+        // so the next spawn's bridge seeds after them instead of racing the
+        // last-clone Drop flush — the same durability invariant the
+        // load-timeout arm enforces explicitly (r17 review; the fresh and
+        // load-error-fallback paths previously propagated bridgelessly).
+        event_bridge.flush_journal();
+    }
+    Ok(outcome?)
 }
 
 fn config_option_supports(
