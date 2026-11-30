@@ -3257,8 +3257,10 @@ function rebuiltQueuedMetaPayload(item, userText) { return pinvouSharedweb().reb
     if (admissionToken == null) {
       // Unreachable today (no await sits between the owner guard above and
       // this claim), but the head is already shifted here — park it back
-      // instead of losing it.
+      // instead of losing it, and notify so the queued-chip render converges
+      // if the unreachable ever becomes reachable (round-33 review LOW).
       q.unshift(item);
+      notify();
       return;
     }
     doSendFor(sid, item.payloadText == null ? item.text : item.payloadText, displayText, attachments, item.meta || null, !!item.restrictTools, true, { token: admissionToken })

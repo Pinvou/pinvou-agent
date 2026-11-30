@@ -36,8 +36,11 @@
   // for a recreated same-id session (archive import preserves ids) — an old
   // instance's in-flight completion carrying the same small attempt id would
   // then be accepted by the recreated fence (`> attempt` accepts equal). A
-  // global sequence makes every attempt id unique, so cross-epoch completions
-  // are always strictly stale; all `>` comparisons keep their meaning.
+  // global sequence makes every attempt id unique, so once the recreated
+  // epoch has settled, every cross-epoch completion is strictly stale (an
+  // old-epoch completion arriving BEFORE any new-epoch settlement still
+  // lands once — settled was purged — and the newer receipt overwrites it,
+  // so the final state converges); all `>` comparisons keep their meaning.
   let modeSyncAttemptSeq = 0;
   const modeSyncSettled = new Map();
   const modeSyncUnresolvedArmedBy = new Map();
