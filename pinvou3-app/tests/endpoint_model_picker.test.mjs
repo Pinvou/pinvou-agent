@@ -159,6 +159,19 @@ test('effectiveRouteKey derives the wire from the preset at null endpoint_mode (
   assert.equal(effectiveRouteKey('  ', 'openai_compatible'), '');
   assert.equal(effectiveRouteKey('Anthropic', 'openai_compatible'), 'anthropic', 'an explicit endpoint_mode stays authoritative');
 });
+test('effectiveRouteKey distinguishes Messages from Chat at null endpoint_mode (review P2)', () => {
+  // The Anthropic Messages preset dispatches the foundation's native
+  // anthropic provider while the OpenAI-compatible Chat preset runs Chat
+  // Completions — two transports for one (model, base_url), so the
+  // identity route must carry the effective protocol.
+  assert.equal(effectiveRouteKey(null, 'anthropic'), 'anthropic_messages');
+  assert.equal(effectiveRouteKey(null, 'deepseek'), '', 'chat-family presets keep the default route');
+  assert.notEqual(
+    effectiveRouteKey(null, 'anthropic'),
+    effectiveRouteKey(null, 'openai_compatible'),
+    'Messages and Chat must not share the default identity key'
+  );
+});
 test('splitBatchAdd judges the route: a Chat record does not block a Responses row (r10/r11 review P2)', () => {
   // The read-side entry points (row saved/disabled tags, the batch prefilter)
   // must judge the same effective wire the mutation loop does — an existing
@@ -187,6 +200,19 @@ test('savedModelKeys distinguishes the two custom presets at null endpoint_mode 
     { id: 'r1', model: 'shared-model', base_url: 'https://gateway.test/v1', preset: 'openai_responses', endpoint_mode: null },
   ]);
   assert.equal(keys.size, 2, 'the two wires are two identities: ' + [...keys].join(' | '));
+});
+
+test('savedModelKeys distinguishes Messages from Chat records at null endpoint_mode (review P2)', () => {
+  // zhuowp's P2 witness: the normal Anthropic Messages and the OpenAI-
+  // compatible Chat presets both used to produce the default identity key —
+  // the picker disabled the Messages row for an existing Chat record and
+  // the batch prefilter rejected it before the route-aware loop ran.
+  const keys = savedModelKeys([
+    { id: 'c1', model: 'shared-model', base_url: 'https://gateway.test/v1', preset: 'openai_compatible', endpoint_mode: null },
+    { id: 'a1', model: 'shared-model', base_url: 'https://gateway.test/v1', preset: 'anthropic', endpoint_mode: null },
+    { id: 'a2', model: 'shared-model', base_url: 'https://gateway.test/v1', preset: 'anthropic', endpoint_mode: null },
+  ]);
+  assert.equal(keys.size, 2, 'Messages and Chat are distinct; the Messages pair folds together: ' + [...keys].join(' | '));
 });
 
 test('savedModelKeys reads SavedModel wire ids and tolerates junk', () => {

@@ -589,11 +589,14 @@ pub(crate) fn legacy_local_route_base_url(base_url: &str) -> bool {
 impl SavedModel {
     /// 生效路由=身份的协议维（review P2 r10）：endpoint_mode 显式时取之
     /// （trim+小写）；否则按 preset 推导——`openai_responses` 跑 Responses
-    /// 线（openai_responses_wire_model），其余 preset（含 custom
-    /// `openai_compatible`）跑 Chat Completions 线。目录里两个自定义选择
-    /// 的 endpoint_mode 都为空，线由 preset 决定——不按 preset 推导的话，
+    /// 线（openai_responses_wire_model），Anthropic preset 跑 Messages 原生
+    /// 线（bridge 派发到内建 anthropic provider），其余 preset（含 custom
+    /// `openai_compatible`）跑 Chat Completions 线。目录里自定义选择的
+    /// endpoint_mode 都为空，线由 preset 决定——不按 preset 推导的话，
     /// 同一网关 URL+模型的 Chat 与 Responses 两条合法配置会被身份折叠成
-    /// 一条。与前端 effectiveRouteKey 同一契约。
+    /// 一条，Messages 与 Chat 同理（review P2：两种协议对同一
+    /// (model, base_url) 是两条合法配置，身份必须区分实际生效协议）。
+    /// 与前端 effectiveRouteKey 同一契约。
     pub fn effective_route(&self) -> String {
         if let Some(mode) = self.endpoint_mode.as_deref() {
             let mode = mode.trim();
@@ -601,10 +604,10 @@ impl SavedModel {
                 return mode.to_lowercase();
             }
         }
-        if self.preset == ModelPreset::OpenaiResponses {
-            "openai_responses".to_string()
-        } else {
-            String::new()
+        match self.preset {
+            ModelPreset::OpenaiResponses => "openai_responses".to_string(),
+            ModelPreset::Anthropic => "anthropic_messages".to_string(),
+            _ => String::new(),
         }
     }
 
