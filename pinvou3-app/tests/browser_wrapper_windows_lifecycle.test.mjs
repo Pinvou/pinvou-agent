@@ -496,8 +496,11 @@ function createFakeHost(fixture) {
           raw = readFileSync(join(requestDirectory, name), 'utf8');
         } catch (error) {
           // The wrapper renames a request file (claim/cancel tombstone) between
-          // our readdir and read; a vanished file has nothing left to handle.
-          if (error?.code !== 'ENOENT') throw error;
+          // our readdir and read, and Windows can transiently lock a freshly
+          // written file (EPERM/EACCES/EBUSY, e.g. Defender scanning the temp
+          // directory). Both races settle on a later poll tick, so only treat
+          // them as "nothing to handle yet"; anything else is a real failure.
+          if (!['ENOENT', 'EPERM', 'EACCES', 'EBUSY'].includes(error?.code)) throw error;
           continue;
         }
         const request = JSON.parse(raw);
@@ -630,12 +633,19 @@ async function initializeWrapper(wrapper, clientName) {
 }
 
 async function cleanupFixture(fixture, host, ...wrappers) {
-  host.close();
+  // Stop the spawned children before host.close(): close rethrows a host
+  // failure captured by the poller (e.g. a transient Windows EPERM), and a
+  // throw here would leak live wrapper processes that keep this file's
+  // event loop alive long after every test has settled.
   for (const wrapper of wrappers.filter(Boolean)) {
     await stopNdjsonChild(wrapper.child);
   }
   await new Promise((resolve) => fixture.cdp.close(resolve));
-  rmSync(fixture.root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  try {
+    host.close();
+  } finally {
+    rmSync(fixture.root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
 }
 
 function processIsAlive(pid) {
