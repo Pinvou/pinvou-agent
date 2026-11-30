@@ -620,6 +620,26 @@ for (const language of ['zh', 'en', 'ja']) {
       );
     }
   }
+  // (#897 r9) The anchors above are positive-only: they cannot catch a
+  // regression that RE-ADDS the superseded claim alongside the new truth.
+  // The old Stop sentence's distinctive phrasing must stay gone from both
+  // Windows surfaces in every locale.
+  const supersededStopPhrases = [
+    ['Pressing Stop does not close', 'Pressing Stop does not close the apps opened in the display'],
+    ['「停止」を押しても', 'アプリは終了しません'],
+    ['按“停止”不会结束', '停止并不会结束'],
+  ];
+  for (const [noteKey, caveatKey] of [['virtualNoteWindows', 'grantWindowsCaveat']]) {
+    for (const [index, language] of ['en', 'ja', 'zh'].entries()) {
+      const text = `${dict[language].uiComputerUse[noteKey]}\n${dict[language].uiComputerUse[caveatKey]}`;
+      for (const phrase of supersededStopPhrases[index]) {
+        assert.ok(
+          !text.includes(phrase),
+          `${language}.${noteKey}/${caveatKey} must not reintroduce the superseded Stop claim "${phrase}"`,
+        );
+      }
+    }
+  }
   // The virtual grant description's device-reach sentence (audio/camera) is
   // a single key (no note/caveat pair) — anchor it per language too (R14).
   const deviceReachAnchors = ['audio and camera', 'オーディオ/カメラ', '音频/摄像头'];

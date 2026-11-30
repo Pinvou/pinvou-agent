@@ -2209,12 +2209,14 @@ impl ComputerUseBackend for MacosComputerUseBackend {
             } else {
                 "the node budget was exhausted"
             };
-            // Cap-aware advice (review P3, sibling of the shared footer):
-            // at the stack's own 2000-node clamp a larger max_nodes is a
-            // hard parse error — say the budget was exhausted at the
-            // ceiling instead of advising a rejected value.
+            // Cap-aware advice (review P3, sibling of the shared footer,
+            // wording updated r9 with it): at the stack's own 2000-node
+            // clamp a larger max_nodes is no longer a parse error — the
+            // interface maximums are 64/10000 and this stack still clamps
+            // them to the same ceiling — so name the clamp instead of
+            // advising a value that would change nothing here.
             let advice = if writer.next_index >= super::helpers::MAX_TREE_NODES {
-                "the node budget reached this stack's hard ceiling; a larger max_nodes is rejected by the parser"
+                "the node budget reached this stack's hard ceiling; larger max_nodes values are accepted but clamped to this same ceiling here"
             } else {
                 "pass a larger max_nodes to see more"
             };

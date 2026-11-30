@@ -293,9 +293,11 @@ mod tests {
     }
 
     #[test]
-    fn helper_arg_detection_scans_all_arguments() {
-        // The real check reads std::env::args; this pins the constant shape
-        // the detection and the spawner must agree on.
+    fn helper_arg_marker_shape_is_namespaced_and_not_an_executable_path() {
+        // The positional scanning itself is the next test's subject; this
+        // pins the constant's shape the detection and the spawner must
+        // agree on: a namespaced flag-like marker, never confusable with
+        // an argv[0] executable path.
         assert!(HELPER_ARG.starts_with("--pinvou-"));
         assert!(HELPER_ARG.len() > 24, "long namespaced marker");
         assert_ne!(HELPER_ARG, std::env::args().next().unwrap_or_default());
