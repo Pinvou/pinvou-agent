@@ -43,7 +43,7 @@ const codexEn = {
   branchSwitchCommitPlaceholder:'Commit message (required)',
   branchSwitchCommitPrompt:(branch)=>`Commit all uncommitted changes on the current branch, then switch to "${branch}":`,
   branchSwitchBusyError:'The Agent is running. Wait for the current task to finish before switching branches',
-  modePersistFailed:'Mode applied but NOT saved — a restart restores the previous mode: ',
+  modePersistFailed:'Mode applied but NOT saved — a restart keeps whatever part was saved: ',
   modeAskPersistFailed:'The switch is effective, but the ask-on-guardrail setting failed to save: ',
   modeSyncFailedEffective:'The switch is effective, but the live engine sync failed; toggle the mode again to repair it: ',
   recreatePrefix:'The original project directory no longer exists. ', recreate:'Recreate session',
