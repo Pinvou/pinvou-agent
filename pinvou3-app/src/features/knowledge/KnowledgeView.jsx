@@ -900,7 +900,18 @@ const OutputLivePreview = ({ o, onOpen, outPreviewCache, runQueuedPreview, remem
         // the render gate below holds the table empty until THIS
         // collection's page lands. Same-collection refresh failures keep the
         // stamp matching, so their rows survive.
-        setDocsPaging((p) => ({ ...p, gen: generation, collId: cid }));
+        // `loading: true` rides in the SAME stamp (review P2, paging race):
+        // the spread keeps the previous offset (say 400) while upgrading the
+        // generation, so a same-collection refresh previously left a window
+        // where every load-more guard passed — gen equal, collId equal,
+        // loading false — and the click fired offset 400 under the NEW
+        // generation. If the replacement page landed first, the continuation
+        // was no longer stale for any guard: it appended 400.. onto the
+        // fresh 200, hiding rows 200..400 while hasMore eventually collapsed
+        // with them undisplayed. Marking the refresh in-flight invalidates
+        // the footer for the whole window; the replacement page publishes
+        // the real next offset when it lands.
+        setDocsPaging((p) => ({ ...p, gen: generation, collId: cid, loading: true }));
         try {
           const page = await invokeTauri('kb_documents', { collectionId: cid, limit: KB_DOCS_PAGE_SIZE, offset: 0 }) || [];
           if (generation !== docsGenerationRef.current) return;
