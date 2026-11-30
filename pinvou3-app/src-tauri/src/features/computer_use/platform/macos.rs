@@ -2221,10 +2221,16 @@ impl ComputerUseBackend for MacosComputerUseBackend {
                     "retry with a smaller max_depth/max_nodes so the walk completes within the time budget",
                 )
             } else {
-                (
-                    "the node budget was exhausted",
-                    "pass a larger max_nodes to see more",
-                )
+                // Cap-aware advice (review P3, sibling of the shared footer):
+                // at the stack's own 2000-node clamp a larger max_nodes is a
+                // hard parse error — say the budget was exhausted at the
+                // ceiling instead of advising a rejected value.
+                let hint = if writer.next_index >= super::helpers::MAX_TREE_NODES {
+                    "the node budget reached this stack's hard ceiling; a larger max_nodes is rejected by the parser"
+                } else {
+                    "pass a larger max_nodes to see more"
+                };
+                ("the node budget was exhausted", hint)
             };
             let _ = writeln!(
                 out,
