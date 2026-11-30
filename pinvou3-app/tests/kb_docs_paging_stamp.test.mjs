@@ -42,6 +42,15 @@ assert.match(
   /setDocsPaging\(\{ gen: generation, collId, offset: docsPaging\.offset \+ page\.length, hasMore: page\.length >= KB_DOCS_PAGE_SIZE, loading: false \}\);/,
   'the landed continuation page must re-stamp the collection id',
 );
+
+// r18 review: the paging values themselves had no pin — 200→2 or any other
+// drift shipped green because every assertion above is written against the
+// constant. Pin the audited value (GUI docs page 200).
+assert.match(
+  source,
+  /const KB_DOCS_PAGE_SIZE = 200;/,
+  'the docs page size must stay at its audited 200-row value',
+);
 // The completion poll must refresh the REAL current selection (review
 // r6): index status is a global task — with B importing, the user can
 // switch to B while A's status request is pending; B's switch-path load

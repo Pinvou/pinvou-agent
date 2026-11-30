@@ -4809,4 +4809,14 @@ mod tests {
         let r = apply_guard(raw, "zh-Hans");
         assert_eq!(r.trace, "看过了，没问题。");
     }
+
+    /// 字面量钉（r18 评审 MAJOR-3）：投影/截断预算是行为测试的输入来源，
+    /// 行为测试全部随常数相对构造，删钉或改值都会全绿穿过——值钉是唯一的牙。
+    #[test]
+    fn review_feed_budgets_stay_at_their_audited_values() {
+        assert_eq!(FULL_FEED_CHAR_LIMIT, 96_000);
+        assert_eq!(ARTIFACT_CHAR_LIMIT, 100_000);
+        assert_eq!(FACT_PROJECTION_KEEP, 12);
+        assert_eq!(FACT_PROJECTION_CHARS, 500);
+    }
 }
