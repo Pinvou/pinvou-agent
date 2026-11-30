@@ -6285,11 +6285,13 @@ mod tests {
              next zone change waits out a stale client degrade (r11)"
         );
         assert_eq!(
-            src.matches("unsafe { IsWindow(window) }.as_bool()").count(),
+            src.matches("unsafe { IsWindow(Some(window)) }.as_bool()")
+                .count(),
             1,
             "the HWND-reuse guard on the cached leg (r11): the OS recycles \
              HWND values, so a fresh entry must answer only while the \
-             handle still names a live window"
+             handle still names a live window (windows 0.62 spells the \
+             parameter Option<HWND>, hence the Some wrapper)"
         );
         assert_eq!(
             src.matches("self.post(target, message, zone as usize, lparam)")
