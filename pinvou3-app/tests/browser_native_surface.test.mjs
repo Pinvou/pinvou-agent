@@ -718,12 +718,37 @@ test('user popups stay hidden until a page commit or a download settles', () => 
   );
   // Download admission marks the popup so its watchdog can never publish a
   // visible tab around a streaming transfer; settlement closes the surface.
+  // A label that names a registered browser page is authoritative and never
+  // falls through to URL matching (a published tab's download must not claim
+  // an unrelated same-URL popup); only events with no webview identity at all
+  // (Linux's context-level handler) match by URL, and then only inside the
+  // download's attributed session.
   assert.match(nativeHost, /pub fn note_staged_popup_download\(/);
   assert.match(nativeHost, /pub fn settle_staged_popup_download\(/);
+  const popupKeys = nativeHost.match(
+    /fn staged_popup_keys_for_download\(([\s\S]*?)\n\}\n/,
+  );
+  assert.ok(popupKeys, 'download popup matching exists');
+  assert.match(popupKeys[0], /if let Some\(label\) = label \{\s*let mut by_label[\s\S]*?by_label\.sort\(\);\s*return by_label;\s*\}/);
+  // The label branch must stay authoritative: no emptiness gate may fall
+  // through to URL matching for events that name a real webview.
+  assert.doesNotMatch(popupKeys[0], /if !by_label\.is_empty\(\)/);
+  assert.match(
+    popupKeys[0],
+    /session\.is_none_or\(\|session\| key\.0 == session\)/,
+  );
   assert.match(
     browserManager,
-    /pub\(crate\) fn note_staged_popup_download\(&self, label: &str, url: &str\) -> bool \{\s*self\.native_surface\s*\.lock\(\)\s*\.note_staged_popup_download\(Some\(label\), url\)\s*\}/,
+    /pub\(crate\) fn note_staged_popup_download\(\s*&self,\s*label: Option<&str>,\s*session: Option<&str>,\s*url: &str,\s*\) -> bool \{\s*self\.native_surface\s*\.lock\(\)\s*\.note_staged_popup_download\(label, session, url\)\s*\}/,
   );
+  const settlePopup = nativeHost.match(
+    /pub fn settle_staged_popup_download\(([\s\S]*?)\n    \}\n/,
+  );
+  assert.ok(settlePopup, 'popup settlement exists');
+  // A claimed popup settles before an unclaimed same-URL sibling, and the
+  // settled URL releases the sibling's claim.
+  assert.match(settlePopup[0], /claimed\(b\)\.cmp\(&claimed\(a\)\)\.then_with\(\|\| a\.cmp\(b\)\)/);
+  assert.match(settlePopup[0], /for sibling in matched\.iter\(\)\.skip\(1\)\s*\{\s*if let Some\(popup\) = self\.staged_popup_tabs\.get_mut\(sibling\)\s*\{\s*popup\.hosting_download = false;/);
 });
 
 test('every browser/mod.rs blank-tab marker references the shared const, never a hand-typed literal', () => {
@@ -1161,7 +1186,7 @@ test('embedded downloads stage privately and ask the user through a deferred OS 
   // holding it.
   assert.match(
     nativeHost,
-    /DownloadEvent::Requested \{ url, destination \} => \{[\s\S]*?let popup_app = app\.clone\(\);\s*let popup_url = url\.to_string\(\);\s*let popup_label = webview\.label\(\)\.to_string\(\);\s*tauri::async_runtime::spawn\(async move \{\s*popup_app\s*\.state::<super::super::BrowserManager>\(\)\s*\.note_staged_popup_download\(&popup_label, &popup_url\);\s*\}\);\s*match downloads\.page_for_request\(webview\.label\(\)\) \{\s*Some\(page\) => downloads\.requested\(app, page, &url, destination\),\s*\/\/ No shown workspace[\s\S]{0,340}?None => \{\s*eprintln!\("\[browser\] Download denied: no shown workspace to attribute it to"\);\s*downloads\.note_refusal\(&url\);\s*false\s*\}\s*\}\s*\}/,
+    /DownloadEvent::Requested \{ url, destination \} => \{[\s\S]*?let popup_app = app\.clone\(\);\s*let popup_url = url\.to_string\(\);\s*let popup_page = downloads\.page_for_request\(webview\.label\(\)\);\s*let popup_label = if downloads\.page_for_label\(webview\.label\(\)\)\.is_some\(\) \{\s*Some\(webview\.label\(\)\.to_string\(\)\)\s*\} else \{\s*None\s*\};\s*let popup_session = popup_page\.as_ref\(\)\.map\(\|page\| page\.session_id\.clone\(\)\);\s*tauri::async_runtime::spawn\(async move \{\s*popup_app\s*\.state::<super::super::BrowserManager>\(\)\s*\.note_staged_popup_download\(\s*popup_label\.as_deref\(\),\s*popup_session\.as_deref\(\),\s*&popup_url,\s*\);\s*\}\);\s*match popup_page \{\s*Some\(page\) => downloads\.requested\(app, page, &url, destination\),\s*\/\/ No shown workspace[\s\S]{0,340}?None => \{\s*eprintln!\("\[browser\] Download denied: no shown workspace to attribute it to"\);\s*downloads\.note_refusal\(&url\);\s*false\s*\}\s*\}\s*\}/,
   );
   assert.doesNotMatch(downloadCallback[1], /download_session_id|download_tab_token/);
   // The engine callback must not take the surface lock inline; the only
@@ -1170,7 +1195,7 @@ test('embedded downloads stage privately and ask the user through a deferred OS 
   assert.match(nativeHost, /app\.state::<super::super::BrowserDownloads>\(\)\.register_page\(\s*&label,\s*super::super::DownloadPage \{\s*session_id: session_id\.to_string\(\),\s*tab: tab_token\.to_string\(\),\s*\},\s*\);/);
   assert.match(
     nativeHost,
-    /DownloadEvent::Finished \{ url, path, success \} => \{\s*downloads\.finished\(app, &url, path\.as_deref\(\), success\);\s*\/\/ The transfer settled[\s\S]{0,700}?settle_staged_popup_download\(&popup_label, &popup_url\);\s*\}\);\s*false\s*\}/,
+    /DownloadEvent::Finished \{ url, path, success \} => \{\s*downloads\.finished\(app, &url, path\.as_deref\(\), success\);\s*\/\/ The transfer settled[\s\S]{0,1400}?settle_staged_popup_download\(\s*popup_label\.as_deref\(\),\s*popup_session\.as_deref\(\),\s*&popup_url,\s*\);\s*\}\);\s*false\s*\}/,
   );
 
   // Linux: one never-closed download surface owns the single context-level

@@ -4483,25 +4483,40 @@ impl BrowserManager {
     }
 
     /// Marks staged popups hosting a download so their verdict watchdog never
-    /// publishes a visible tab around a streaming transfer. See
+    /// publishes a visible tab around a streaming transfer. A label that
+    /// names a registered browser page is authoritative; only events with no
+    /// webview identity at all (Linux's context-level handler) may match by
+    /// URL, and then only inside the attributed session. See
     /// `DesktopBrowserSurface::note_staged_popup_download`. Spawned off the
     /// engine callback by the host's download handler — the surface lock must
     /// never be taken inside a wry delegate, where a parallel tab creation may
     /// be blocked on the UI thread holding it.
-    pub(crate) fn note_staged_popup_download(&self, label: &str, url: &str) -> bool {
+    pub(crate) fn note_staged_popup_download(
+        &self,
+        label: Option<&str>,
+        session: Option<&str>,
+        url: &str,
+    ) -> bool {
         self.native_surface
             .lock()
-            .note_staged_popup_download(Some(label), url)
+            .note_staged_popup_download(label, session, url)
     }
 
-    /// Closes the staged popup whose download settled. See
+    /// Closes the staged popup whose download settled, preferring the popup a
+    /// `Requested` mark claimed and releasing the claims of any same-URL
+    /// sibling so it can still publish by its verdict. See
     /// `DesktopBrowserSurface::settle_staged_popup_download`. Spawned off the
     /// engine callback for the same lock reason as the mark above.
-    pub(crate) fn settle_staged_popup_download(&self, label: &str, url: &str) -> bool {
+    pub(crate) fn settle_staged_popup_download(
+        &self,
+        label: Option<&str>,
+        session: Option<&str>,
+        url: &str,
+    ) -> bool {
         let app = self.app.lock().clone();
         self.native_surface
             .lock()
-            .settle_staged_popup_download(app.as_ref(), Some(label), url)
+            .settle_staged_popup_download(app.as_ref(), label, session, url)
     }
 
     /// Publishes a staged popup whose navigation the engine proved to be a

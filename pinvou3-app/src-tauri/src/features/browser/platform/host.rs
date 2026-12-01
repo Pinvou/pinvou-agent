@@ -2903,20 +2903,32 @@ impl<P: PlatformWebviewConfig> DesktopBrowserSurface<P> {
     }
 
     /// Marks every staged popup that this download event belongs to: the
-    /// popup whose surface label matches wins (macOS/Windows fire per-tab
-    /// handlers), otherwise every popup whose URL equals the event's (Linux
-    /// reports through one context-level handler that cannot name the
-    /// requesting webview). Runs at `DownloadEvent::Requested` — before the
-    /// admission verdict — so even a refused download (live cap, unusable
-    /// staging) keeps its popup unpublished instead of adopting a blank tab.
+    /// popup whose surface label matches when the event names a real webview
+    /// (macOS/Windows fire per-tab handlers), otherwise — only when the
+    /// engine cannot name the requesting webview at all (Linux reports
+    /// through one context-level handler) — every popup of the attributed
+    /// session whose URL equals the event's. Runs at
+    /// `DownloadEvent::Requested` — before the admission verdict — so even a
+    /// refused download (live cap, unusable staging) keeps its popup
+    /// unpublished instead of adopting a blank tab.
     ///
     /// Spawned off the engine callback by `handle_download_event`: the
     /// surface lock must never be taken inside a wry delegate, where a
     /// parallel tab creation may already be blocked on the UI thread holding
     /// it.
-    pub fn note_staged_popup_download(&mut self, label: Option<&str>, url: &str) -> bool {
-        let matched =
-            staged_popup_keys_for_download(&self.staged_tabs, &self.staged_popup_tabs, label, url);
+    pub fn note_staged_popup_download(
+        &mut self,
+        label: Option<&str>,
+        session: Option<&str>,
+        url: &str,
+    ) -> bool {
+        let matched = staged_popup_keys_for_download(
+            &self.staged_tabs,
+            &self.staged_popup_tabs,
+            label,
+            session,
+            url,
+        );
         let mut matched_any = false;
         for key in &matched {
             if let Some(popup) = self.staged_popup_tabs.get_mut(key) {
@@ -2930,20 +2942,41 @@ impl<P: PlatformWebviewConfig> DesktopBrowserSurface<P> {
     /// Closes the staged popup whose download just settled. The engine's
     /// `Finished` covers success and failure alike — including the
     /// cancellation report of a refused download — so every download popup
-    /// surface is torn down here and nothing is left hidden. Settlement does
-    /// not depend on the `Requested` mark having landed first: a Finished
-    /// naming this surface proves its navigation became a download. Spawned
-    /// off the engine callback for the same lock reason as the mark.
+    /// surface is torn down here and nothing is left hidden. Settlement
+    /// prefers a popup whose `Requested` mark landed; when the candidates
+    /// were matched only by URL (no webview identity), an unclaimed popup is
+    /// still settled so a late mark can never strand a finished transfer,
+    /// and every sibling the same URL claimed is released instead of staying
+    /// suppressed forever (its verdict watchdog can then still publish it as
+    /// a page, and no staging cap slot is held for a transfer that will
+    /// never report again). Spawned off the engine callback for the same
+    /// lock reason as the mark.
     pub fn settle_staged_popup_download(
         &mut self,
         app: Option<&tauri::AppHandle>,
         label: Option<&str>,
+        session: Option<&str>,
         url: &str,
     ) -> bool {
-        let mut matched =
-            staged_popup_keys_for_download(&self.staged_tabs, &self.staged_popup_tabs, label, url);
-        matched.sort();
-        let Some(key) = matched.into_iter().next() else {
+        let mut matched = staged_popup_keys_for_download(
+            &self.staged_tabs,
+            &self.staged_popup_tabs,
+            label,
+            session,
+            url,
+        );
+        // A claimed popup is the download the events belong to as far as
+        // anything observable says; prefer it over an unclaimed same-URL
+        // sibling (a pending page), then keep deterministic order.
+        matched.sort_by(|a, b| {
+            let claimed = |key: &(String, String)| {
+                self.staged_popup_tabs
+                    .get(key)
+                    .is_some_and(|popup| popup.hosting_download)
+            };
+            claimed(b).cmp(&claimed(a)).then_with(|| a.cmp(b))
+        });
+        let Some(key) = matched.first().cloned() else {
             return false;
         };
         let Some(entry) = self.staged_tabs.get(&key).cloned() else {
@@ -2955,6 +2988,13 @@ impl<P: PlatformWebviewConfig> DesktopBrowserSurface<P> {
         self.staged_popup_tabs.remove(&key);
         self.staged_user_tabs.remove(&key);
         self.staged_tabs.remove(&key);
+        // The settled URL is spent: release the claim of every sibling so a
+        // page popup the URL over-marked can still publish by its verdict.
+        for sibling in matched.iter().skip(1) {
+            if let Some(popup) = self.staged_popup_tabs.get_mut(sibling) {
+                popup.hosting_download = false;
+            }
+        }
         if let Some(webview) = app.and_then(|app| app.get_webview(&entry.label)) {
             if let Err(error) = webview.close() {
                 // The transfer is already settled, so an uncloseable child is
@@ -3430,15 +3470,31 @@ fn handle_download_event(webview: tauri::Webview<tauri::Wry>, event: DownloadEve
             // surface lock must not be taken inside a wry delegate (a parallel
             // tab creation may be blocked on the UI thread holding it), so the
             // mark is spawned like every other deferred effect.
+            //
+            // Only a label that names a registered browser page may claim
+            // popups by identity. Linux's context-level handler reports the
+            // never-registered download surface, so such an event carries no
+            // webview identity at all and may only ever match inside the
+            // session the download was attributed to.
             let popup_app = app.clone();
             let popup_url = url.to_string();
-            let popup_label = webview.label().to_string();
+            let popup_page = downloads.page_for_request(webview.label());
+            let popup_label = if downloads.page_for_label(webview.label()).is_some() {
+                Some(webview.label().to_string())
+            } else {
+                None
+            };
+            let popup_session = popup_page.as_ref().map(|page| page.session_id.clone());
             tauri::async_runtime::spawn(async move {
                 popup_app
                     .state::<super::super::BrowserManager>()
-                    .note_staged_popup_download(&popup_label, &popup_url);
+                    .note_staged_popup_download(
+                        popup_label.as_deref(),
+                        popup_session.as_deref(),
+                        &popup_url,
+                    );
             });
-            match downloads.page_for_request(webview.label()) {
+            match popup_page {
                 Some(page) => downloads.requested(app, page, &url, destination),
                 // No shown workspace (Linux): the download is refused, and
                 // the engine's cancellation report for it must be spent as
@@ -3456,14 +3512,27 @@ fn handle_download_event(webview: tauri::Webview<tauri::Wry>, event: DownloadEve
             // purpose and is closed off the engine callback (closing a webview
             // inside wry's borrowed handler is unsupported — the same
             // discipline as the save dialog). Finished does not depend on the
-            // Requested mark having landed first.
+            // Requested mark having landed first, and carries the same
+            // identity rules as the mark above: a real webview label is
+            // authoritative, an anonymous context-level event may only settle
+            // inside its attributed session.
             let popup_app = app.clone();
             let popup_url = url.to_string();
-            let popup_label = webview.label().to_string();
+            let popup_page = downloads.page_for_request(webview.label());
+            let popup_label = if downloads.page_for_label(webview.label()).is_some() {
+                Some(webview.label().to_string())
+            } else {
+                None
+            };
+            let popup_session = popup_page.as_ref().map(|page| page.session_id.clone());
             tauri::async_runtime::spawn(async move {
                 popup_app
                     .state::<super::super::BrowserManager>()
-                    .settle_staged_popup_download(&popup_label, &popup_url);
+                    .settle_staged_popup_download(
+                        popup_label.as_deref(),
+                        popup_session.as_deref(),
+                        &popup_url,
+                    );
             });
             false
         }
@@ -4295,16 +4364,23 @@ fn reconcile_workspace_close(
     }
 }
 
-/// Which staged popups a download event belongs to. The popup whose surface
-/// label matches wins (macOS/Windows attribute per tab); without a usable
-/// label (Linux's context-level handler) every staged popup whose URL equals
-/// the event's matches. Sorted for deterministic effect order. A staged popup
-/// is only matched while its surface record still exists, so a popup that was
+/// Which staged popups a download event belongs to. A label that names a
+/// registered browser page is authoritative: only the popup whose surface
+/// label matches may be claimed or closed by it, and an empty result must
+/// never fall through to URL matching — otherwise a download from an already
+/// published tab (whose label matches no staged popup) would mark and close
+/// an unrelated same-URL popup. Only an event with no webview identity at
+/// all (Linux's context-level handler reports the never-registered download
+/// surface) may match by URL, and then only inside the download's attributed
+/// session so one session's transfer can never reach another session's
+/// popup. Sorted for deterministic effect order. A staged popup is only
+/// matched while its surface record still exists, so a popup that was
 /// already published or rolled back can never be closed by a stray event.
 fn staged_popup_keys_for_download(
     staged_tabs: &HashMap<(String, String), SurfaceEntry>,
     staged_popups: &HashMap<(String, String), StagedPopup>,
     label: Option<&str>,
+    session: Option<&str>,
     url: &str,
 ) -> Vec<(String, String)> {
     if let Some(label) = label {
@@ -4317,14 +4393,12 @@ fn staged_popup_keys_for_download(
             })
             .cloned()
             .collect();
-        if !by_label.is_empty() {
-            by_label.sort();
-            return by_label;
-        }
+        by_label.sort();
+        return by_label;
     }
     let mut by_url: Vec<(String, String)> = staged_popups
         .iter()
-        .filter(|(_, popup)| popup.url == url)
+        .filter(|(key, popup)| popup.url == url && session.is_none_or(|session| key.0 == session))
         .map(|(key, _)| key.clone())
         .collect();
     by_url.sort();
@@ -6262,6 +6336,7 @@ mod tests {
         // The exact label wins even when other popups share the URL.
         assert!(surface.note_staged_popup_download(
             Some("agent-browser-1111111111111111"),
+            None,
             "https://files.invalid/a.zip"
         ));
         assert!(
@@ -6277,9 +6352,14 @@ mod tests {
                 .is_some_and(|popup| popup.hosting_download)
         );
 
-        // Without a usable label (Linux context handler), every same-URL
-        // popup is marked so no watchdog can publish a streaming transfer.
-        assert!(surface.note_staged_popup_download(None, "https://files.invalid/a.zip"));
+        // Without a webview identity at all (Linux context handler), only
+        // the attributed session's same-URL popups are marked so no watchdog
+        // can publish a streaming transfer.
+        assert!(surface.note_staged_popup_download(
+            None,
+            Some("session-a"),
+            "https://files.invalid/a.zip"
+        ));
         assert!(
             surface
                 .staged_popup_tabs
@@ -6293,7 +6373,104 @@ mod tests {
                 .get(&("session-a".to_string(), "3333333333333333".to_string()))
                 .is_some_and(|popup| popup.hosting_download)
         );
-        assert!(!surface.note_staged_popup_download(None, "https://files.invalid/none.zip"));
+        assert!(!surface.note_staged_popup_download(
+            None,
+            Some("session-a"),
+            "https://files.invalid/none.zip"
+        ));
+    }
+
+    #[test]
+    fn staged_popup_download_never_falls_through_a_real_label_to_url_matching() {
+        let mut surface = surface_with_workspace("session-a");
+        stage_popup_entry(
+            &mut surface,
+            "session-a",
+            "1111111111111111",
+            "https://files.invalid/a.zip",
+            false,
+        );
+        let key = ("session-a".to_string(), "1111111111111111".to_string());
+
+        // A label that names a real webview but no staged popup — a download
+        // from an already published tab — must not claim the same-URL staged
+        // popup: the URL fallback exists only for events with no webview
+        // identity at all.
+        assert!(!surface.note_staged_popup_download(
+            Some("agent-browser-published-tab"),
+            Some("session-a"),
+            "https://files.invalid/a.zip"
+        ));
+        assert!(
+            !surface
+                .staged_popup_tabs
+                .get(&key)
+                .is_some_and(|popup| popup.hosting_download)
+        );
+        // Its settlement must likewise leave the staged popup alone.
+        assert!(!surface.settle_staged_popup_download(
+            None,
+            Some("agent-browser-published-tab"),
+            Some("session-a"),
+            "https://files.invalid/a.zip"
+        ));
+        assert!(surface.staged_popup_tabs.contains_key(&key));
+        // The popup's own surface record is untouched.
+        assert!(surface.staged_tabs.contains_key(&key));
+    }
+
+    #[test]
+    fn staged_popup_url_matching_is_scoped_to_the_attributed_session() {
+        let mut surface = surface_with_workspace("session-a");
+        stage_popup_entry(
+            &mut surface,
+            "session-a",
+            "1111111111111111",
+            "https://files.invalid/a.zip",
+            false,
+        );
+        let key = ("session-a".to_string(), "1111111111111111".to_string());
+
+        // An anonymous context-level event attributed to another session can
+        // neither mark nor close this session's popup.
+        assert!(!surface.note_staged_popup_download(
+            None,
+            Some("session-b"),
+            "https://files.invalid/a.zip"
+        ));
+        assert!(
+            !surface
+                .staged_popup_tabs
+                .get(&key)
+                .is_some_and(|popup| popup.hosting_download)
+        );
+        assert!(!surface.settle_staged_popup_download(
+            None,
+            None,
+            Some("session-b"),
+            "https://files.invalid/a.zip"
+        ));
+        assert!(surface.staged_popup_tabs.contains_key(&key));
+
+        // The attributed session claims and settles it.
+        assert!(surface.note_staged_popup_download(
+            None,
+            Some("session-a"),
+            "https://files.invalid/a.zip"
+        ));
+        assert!(
+            surface
+                .staged_popup_tabs
+                .get(&key)
+                .is_some_and(|popup| popup.hosting_download)
+        );
+        assert!(surface.settle_staged_popup_download(
+            None,
+            None,
+            Some("session-a"),
+            "https://files.invalid/a.zip"
+        ));
+        assert!(!surface.staged_popup_tabs.contains_key(&key));
     }
 
     #[test]
@@ -6317,15 +6494,39 @@ mod tests {
         let key_b = ("session-a".to_string(), "2222222222222222".to_string());
 
         // No app handle: map-only settlement must still hold the invariant.
-        assert!(surface.settle_staged_popup_download(None, None, "https://files.invalid/a.zip"));
+        assert!(surface.settle_staged_popup_download(
+            None,
+            None,
+            Some("session-a"),
+            "https://files.invalid/a.zip"
+        ));
         assert!(!surface.staged_popup_tabs.contains_key(&key_a));
         assert!(!surface.staged_tabs.contains_key(&key_a));
         assert!(!surface.staged_user_tabs.contains_key(&key_a));
+        // The settled URL released the sibling's claim, so its verdict
+        // watchdog can still publish it as a page instead of holding a
+        // staging slot for a transfer that will never report again.
+        assert!(
+            !surface
+                .staged_popup_tabs
+                .get(&key_b)
+                .is_some_and(|popup| popup.hosting_download)
+        );
         // The second transfer's report settles the second popup.
-        assert!(surface.settle_staged_popup_download(None, None, "https://files.invalid/a.zip"));
+        assert!(surface.settle_staged_popup_download(
+            None,
+            None,
+            Some("session-a"),
+            "https://files.invalid/a.zip"
+        ));
         assert!(!surface.staged_popup_tabs.contains_key(&key_b));
         // A third report for the same URL has no staged popup left.
-        assert!(!surface.settle_staged_popup_download(None, None, "https://files.invalid/a.zip"));
+        assert!(!surface.settle_staged_popup_download(
+            None,
+            None,
+            Some("session-a"),
+            "https://files.invalid/a.zip"
+        ));
         assert!(surface.staged_popup_tabs.is_empty());
     }
 
@@ -6353,6 +6554,7 @@ mod tests {
         assert!(surface.settle_staged_popup_download(
             None,
             Some("agent-browser-2222222222222222"),
+            None,
             "https://files.invalid/a.zip"
         ));
         assert!(!surface.staged_popup_tabs.contains_key(&key_b));
@@ -6364,7 +6566,49 @@ mod tests {
     }
 
     #[test]
-    fn staged_popup_publication_requires_a_page_verdict_and_drops_every_staging_record() {
+    fn staged_popup_settlement_prefers_claimed_popups_over_unclaimed_same_url_siblings() {
+        let mut surface = surface_with_workspace("session-a");
+        // Popup A is a pending page (never claimed); popup B is the claimed
+        // download of the same URL.
+        stage_popup_entry(
+            &mut surface,
+            "session-a",
+            "1111111111111111",
+            "https://files.invalid/a.zip",
+            false,
+        );
+        stage_popup_entry(
+            &mut surface,
+            "session-a",
+            "2222222222222222",
+            "https://files.invalid/a.zip",
+            true,
+        );
+        let key_a = ("session-a".to_string(), "1111111111111111".to_string());
+        let key_b = ("session-a".to_string(), "2222222222222222".to_string());
+
+        // The claimed popup settles first even though the unclaimed sibling
+        // sorts before it lexicographically.
+        assert!(surface.settle_staged_popup_download(
+            None,
+            None,
+            Some("session-a"),
+            "https://files.invalid/a.zip"
+        ));
+        assert!(!surface.staged_popup_tabs.contains_key(&key_b));
+        assert!(surface.staged_popup_tabs.contains_key(&key_a));
+        // The unclaimed page popup is untouched and keeps publishing by its
+        // own verdict.
+        assert!(
+            !surface
+                .staged_popup_tabs
+                .get(&key_a)
+                .is_some_and(|popup| popup.hosting_download)
+        );
+    }
+
+    #[test]
+    fn staged_popup_publication_is_blocked_while_a_download_claims_the_surface() {
         let mut surface = surface_with_workspace("session-a");
         stage_popup_entry(
             &mut surface,
@@ -6378,6 +6622,7 @@ mod tests {
 
         // A download claimed the surface: no commit and no watchdog bound may
         // publish it — closing the surface would kill the streaming transfer.
+        // The guard short-circuits before the app handle check.
         assert_eq!(
             surface.publish_staged_popup_tab_if_page(app_none, "session-a", "1111111111111111"),
             Ok(false)
@@ -6385,8 +6630,11 @@ mod tests {
         assert!(surface.staged_popup_tabs.contains_key(&key));
 
         // With the mark cleared (a page popup that never downloaded), the
-        // verdict publishes: the workspace owns the tab, every staging record
-        // is gone, and the entry reports published.
+        // verdict proceeds toward publication — past the guard, it needs an
+        // app handle and fails loudly without one instead of silently
+        // staying hidden. The full publication shape (workspace insert, all
+        // three staging records dropped) is pinned in
+        // tests/browser_native_surface.test.mjs.
         surface
             .staged_popup_tabs
             .get_mut(&key)
@@ -6396,6 +6644,7 @@ mod tests {
             surface.publish_staged_popup_tab_if_page(app_none, "session-a", "1111111111111111"),
             Err("App handle is not ready".to_string())
         );
+        assert!(surface.staged_popup_tabs.contains_key(&key));
     }
 
     #[test]
@@ -6415,8 +6664,17 @@ mod tests {
         surface.staged_popup_tabs.remove(&key);
         surface.staged_user_tabs.remove(&key);
         surface.staged_tabs.remove(&key);
-        assert!(!surface.note_staged_popup_download(None, "https://files.invalid/a.zip"));
-        assert!(!surface.settle_staged_popup_download(None, None, "https://files.invalid/a.zip"));
+        assert!(!surface.note_staged_popup_download(
+            None,
+            Some("session-a"),
+            "https://files.invalid/a.zip"
+        ));
+        assert!(!surface.settle_staged_popup_download(
+            None,
+            None,
+            Some("session-a"),
+            "https://files.invalid/a.zip"
+        ));
 
         // A popup record without a surface entry is an invariant breach. A
         // URL match may still mark it (harmless), and settlement drops it so
@@ -6428,8 +6686,17 @@ mod tests {
                 hosting_download: false,
             },
         );
-        let _ = surface.note_staged_popup_download(None, "https://files.invalid/a.zip");
-        assert!(!surface.settle_staged_popup_download(None, None, "https://files.invalid/a.zip"));
+        let _ = surface.note_staged_popup_download(
+            None,
+            Some("session-a"),
+            "https://files.invalid/a.zip",
+        );
+        assert!(!surface.settle_staged_popup_download(
+            None,
+            None,
+            Some("session-a"),
+            "https://files.invalid/a.zip"
+        ));
         assert!(!surface.staged_popup_tabs.contains_key(&key));
     }
 }
