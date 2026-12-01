@@ -2439,6 +2439,80 @@ mod tests {
             .expect_err("the local family still folds :latest into the bare id");
     }
 
+    /// 精确大小写保留（review P2 round-34，FastChat 式精确匹配网关）：
+    /// custom preset 下 `Glm-5` 与 `glm-5` 在同一端点是两条合法配置——
+    /// 手工守卫与持久化比较都不得折叠大小写；本地家族保留自己的大小写
+    /// 折叠（别名等价只属于定义它的 provider 契约）。
+    #[test]
+    fn custom_presets_keep_case_distinct_ids_exact() {
+        assert_eq!(
+            canonical_model_id("Glm-5", ModelPreset::OpenaiCompatible),
+            "Glm-5",
+            "custom ids keep exact case (trim only)"
+        );
+        assert_eq!(
+            canonical_model_id("  GLM-5:latest  ", ModelPreset::OpenaiCompatible),
+            "GLM-5:latest",
+            "custom ids keep exact case and the :latest literal (no alias fold)"
+        );
+        assert_eq!(
+            canonical_model_id(" LLAMA3 ", ModelPreset::LocalVllm),
+            "llama3",
+            "the local family keeps its case fold"
+        );
+
+        let mut prefs = UserPrefs::default();
+        prefs.advanced.saved_models.clear();
+        let mut stored = saved_record("custom-case-a", "Glm-5", "https://registry.test/v1");
+        stored.preset = ModelPreset::OpenaiCompatible;
+        let _ = prefs
+            .upsert_model(stored)
+            .expect("the exact-case id lands as its own custom record");
+
+        let mut incoming = saved_record("custom-case-b", "glm-5", "https://registry.test/v1");
+        incoming.preset = ModelPreset::OpenaiCompatible;
+        assert!(
+            prefs
+                .resolve_model_identity(
+                    &incoming.model,
+                    incoming.preset,
+                    &incoming.base_url,
+                    Some(&incoming.effective_route()),
+                )
+                .is_none(),
+            "a case-twin custom id must not resolve onto the exact-case record"
+        );
+        let _ = prefs
+            .upsert_model(incoming)
+            .expect("the case-distinct id lands as a second custom record");
+        assert_eq!(
+            prefs.advanced.saved_models.len(),
+            2,
+            "custom case-distinct ids stay distinct at the write boundary"
+        );
+
+        // The local family still folds the case twin into one identity.
+        let mut local_stored = saved_record("local-case-a", "llama3", "https://ollama.test");
+        local_stored.preset = ModelPreset::LocalVllm;
+        let _ = prefs
+            .upsert_model(local_stored)
+            .expect("the local bare name lands");
+        let mut local_twin = saved_record("local-case-b", "LLAMA3", "https://ollama.test");
+        local_twin.preset = ModelPreset::LocalVllm;
+        assert_eq!(
+            prefs
+                .resolve_model_identity(
+                    &local_twin.model,
+                    local_twin.preset,
+                    &local_twin.base_url,
+                    Some(&local_twin.effective_route()),
+                )
+                .as_deref(),
+            Some("local-case-a"),
+            "the local family folds the case twin (alias comparison scoped to the provider contract)"
+        );
+    }
+
     /// 生效路由按 preset 推导（review P2 r10 的实钉）：目录里两个自定义
     /// preset（openai_compatible / openai_responses）的 endpoint_mode 都为
     /// null，线由 preset 决定——同网关 URL+模型的 Chat 与 Responses 两条

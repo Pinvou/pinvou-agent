@@ -94,8 +94,13 @@ test('factSourceLabelKey maps endpoint/catalog, rejects unknown', () => {
 });
 
 // --- modelDuplicationKey / savedModelKeys(model id + base_url 去重键) ---
-test('modelDuplicationKey is id-case-insensitive and trailing-slash-insensitive', () => {
-  assert.equal(modelDuplicationKey('GLM-5', 'https://api.example.com/v1'), modelDuplicationKey('glm-5', 'https://api.example.com/v1/'));
+test('modelDuplicationKey folds id case for the local family only, trailing-slash-insensitive', () => {
+  // round-34 review P2: id-case folding is scoped to the local family —
+  // exact-match custom gateways register `Foo`/`foo` as distinct ids, so
+  // the case fold below pins local_vllm; custom stays exact (see the
+  // scoped-fold test's case pins).
+  assert.equal(modelDuplicationKey('GLM-5', 'https://api.example.com/v1', '', 'local_vllm'), modelDuplicationKey('glm-5', 'https://api.example.com/v1/', '', 'local_vllm'));
+  assert.notEqual(modelDuplicationKey('GLM-5', 'https://api.example.com/v1', '', 'openai_compatible'), modelDuplicationKey('glm-5', 'https://api.example.com/v1/', '', 'openai_compatible'));
   assert.notEqual(modelDuplicationKey('glm-5', 'https://a.com/v1'), modelDuplicationKey('glm-5', 'https://b.com/v1'));
   assert.notEqual(modelDuplicationKey('glm-5', 'https://a.com/v1'), modelDuplicationKey('glm-6', 'https://a.com/v1'));
 });
@@ -224,7 +229,9 @@ test('savedModelKeys reads SavedModel wire ids and tolerates junk', () => {
     null,
   ])].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
   assert.deepEqual(keys, [
-    modelDuplicationKey('deepseek-v4', 'https://api.deepseek.com'),
+    // round-34 review P2: no preset field → exact id bytes (not the local
+    // family, so nothing folds).
+    modelDuplicationKey('DeepSeek-V4', 'https://api.deepseek.com'),
     modelDuplicationKey('qwen', ''),
     modelDuplicationKey('m3', 'https://x'),
   ].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)));
@@ -503,6 +510,19 @@ test('modelDuplicationKey folds exactly one trailing :latest for the local famil
     modelDuplicationKey('llama3:latest', 'https://x/v1', '', 'openai_compatible'),
     'custom gateways keep exact ids distinct from their :latest literal',
   );
+  // round-34 review P2 (case): exact-match gateways (FastChat) register
+  // `Foo` and `foo` as distinct ids and validate exact — custom presets
+  // keep case bytes; only the local family folds case.
+  assert.notEqual(
+    modelDuplicationKey('Foo', 'https://x/v1', '', 'openai_compatible'),
+    modelDuplicationKey('foo', 'https://x/v1', '', 'openai_compatible'),
+    'custom gateways keep case-distinct ids distinct',
+  );
+  assert.equal(
+    modelDuplicationKey('Foo ', 'https://x/v1', '', 'openai_compatible'),
+    modelDuplicationKey('Foo', 'https://x/v1', '', 'openai_compatible'),
+    'trim still applies to custom ids (no other folding)',
+  );
   // 只折一层 :latest:其余 tag 是不同模型,绝不折叠。
   assert.notEqual(
     modelDuplicationKey('llama3:latest:latest', 'https://x/v1', '', 'local_vllm'),
@@ -559,8 +579,13 @@ test('modelDuplicationKey strips the /chat/completions suffix exactly like the R
   );
   assert.equal(
     modelDuplicationKey('glm-5', 'https://api.example.com/v1/chat/completions'),
-    modelDuplicationKey('GLM-5', 'https://API.example.COM/v1/'),
-    'the suffix fold composes with the existing case/slash folds',
+    modelDuplicationKey('glm-5', 'https://API.example.COM/v1/'),
+    'the suffix fold composes with the URL case/slash folds (id case stays exact — round-34 scoped it to the local family)',
+  );
+  assert.equal(
+    modelDuplicationKey('GLM-5', 'https://api.example.com/v1/chat/completions', '', 'local_vllm'),
+    modelDuplicationKey('glm-5', 'https://API.example.COM/v1/', '', 'local_vllm'),
+    'the suffix fold composes with the id-case fold on the local family',
   );
   assert.notEqual(
     modelDuplicationKey('glm-5', 'https://api.example.com/v1/chat/completions'),

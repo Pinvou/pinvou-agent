@@ -196,16 +196,22 @@ export function savedModelEffectiveRoute(model) {
  * whose probe enricher resolves a bare name to the canonical
  * `{name}:latest`, matching `ollama_canonical_name`). Custom/cloud
  * gateways define their own ID semantics — a registry proxy can serve `x`
- * and `x:latest` as two different models — so exact IDs stay exact there.
+ * and `x:latest` as two different models, and exact-match gateways (e.g.
+ * FastChat) register `Foo` and `foo` as distinct ids and validate exact —
+ * so custom IDs keep their exact case bytes (round-34 review P2); only
+ * the local family folds.
  * @param {string} modelId Wire model id.
  * @param {string|null|undefined} preset SavedModel preset id.
- * @returns {string} Canonical id: trimmed + lowercased, one trailing
- *   `:latest` stripped only for the local family.
+ * @returns {string} Canonical id: trimmed; the local family additionally
+ *   lowercases and strips one trailing `:latest`; custom/cloud keep exact
+ *   case.
  */
 export function foldLatestForPreset(modelId, preset) {
-  let id = (modelId || '').trim().toLowerCase();
-  if (preset === 'local_vllm' && id.endsWith(':latest')) {
-    id = id.slice(0, -':latest'.length);
+  const raw = (modelId || '').trim();
+  if (preset !== 'local_vllm') return raw;
+  const id = raw.toLowerCase();
+  if (id.endsWith(':latest')) {
+    return id.slice(0, -':latest'.length);
   }
   return id;
 }
