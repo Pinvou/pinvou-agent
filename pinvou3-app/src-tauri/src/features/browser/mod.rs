@@ -4504,7 +4504,7 @@ impl BrowserManager {
 
     /// Closes the staged popup whose download settled, preferring the popup a
     /// `Requested` mark claimed and releasing the claims of any same-URL
-    /// sibling so it can still publish by its verdict. See
+    /// sibling once nothing of that URL still streams. See
     /// `DesktopBrowserSurface::settle_staged_popup_download`. Spawned off the
     /// engine callback for the same lock reason as the mark above.
     pub(crate) fn settle_staged_popup_download(
@@ -4512,11 +4512,34 @@ impl BrowserManager {
         label: Option<&str>,
         session: Option<&str>,
         url: &str,
+        release_siblings: bool,
     ) -> bool {
         let app = self.app.lock().clone();
+        self.native_surface.lock().settle_staged_popup_download(
+            app.as_ref(),
+            label,
+            session,
+            url,
+            release_siblings,
+        )
+    }
+
+    /// Compensates a failed deferred popup publication only while the popup
+    /// is still an unclaimed staged record. See
+    /// `DesktopBrowserSurface::rollback_staged_popup_publish_failure`.
+    /// Runs on the async runtime after the publication guard was dropped, so
+    /// a racing verdict may have resolved the popup in between — compensating
+    /// anyway would close a freshly published visible tab or a surface
+    /// streaming a claimed download.
+    pub(crate) fn rollback_staged_popup_publish_failure(
+        &self,
+        app: &tauri::AppHandle,
+        browser_session_id: &str,
+        tab_token: &str,
+    ) -> Result<bool, String> {
         self.native_surface
             .lock()
-            .settle_staged_popup_download(app.as_ref(), label, session, url)
+            .rollback_staged_popup_publish_failure(Some(app), browser_session_id, tab_token)
     }
 
     /// Publishes a staged popup whose navigation the engine proved to be a
@@ -4555,11 +4578,16 @@ impl BrowserManager {
                 // surface to the caller that owns the staged tab. Compensate
                 // like that path instead — close the hidden surface and drop
                 // every staging record — or the popup lingers hidden while
-                // holding a staging cap slot until session close.
+                // holding a staging cap slot until session close. The gate
+                // skips popups a racing verdict already resolved (publishing
+                // over them would close the user's visible tab) and claimed
+                // downloads (their settlement owns the surface).
                 if let Some(app) = app.as_ref() {
-                    if let Err(rollback_error) =
-                        self.rollback_staged_user_tab(app, browser_session_id, tab_token)
-                    {
+                    if let Err(rollback_error) = self.rollback_staged_popup_publish_failure(
+                        app,
+                        browser_session_id,
+                        tab_token,
+                    ) {
                         eprintln!(
                             "[browser] Failed to roll back unpublished page popup: {rollback_error}"
                         );

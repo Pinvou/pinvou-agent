@@ -957,6 +957,24 @@ impl BrowserDownloads {
         self.perform(app, effects);
     }
 
+    /// How many live transfers of this URL are still streaming. Called after
+    /// `finished` settled one report, so staged-popup settlement can tell
+    /// whether a same-URL sibling popup still hosts its own transfer: on
+    /// Linux one context-level handler marks every same-URL popup, and
+    /// releasing a sibling's claim while its transfer streams would let its
+    /// watchdog publish a visible tab around it — closing that tab would
+    /// kill the transfer (the defect this coordinator's popups exist to
+    /// avoid).
+    pub(crate) fn in_flight_for_url(&self, url: &Url) -> usize {
+        let url = url.as_str();
+        self.registry
+            .lock()
+            .downloads
+            .values()
+            .filter(|download| download.url == url && download.transfer == Transfer::InFlight)
+            .count()
+    }
+
     /// Asks again where a finished transfer should be saved.
     pub(crate) fn save_as(&self, app: &AppHandle, id: &str) -> Result<(), String> {
         let effects = self.registry.lock().ask_again(id).map_err(str::to_string)?;
