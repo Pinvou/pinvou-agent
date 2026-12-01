@@ -1,12 +1,13 @@
 // ACP Provider（第三方中转）新增/编辑弹窗。照 ModelFormModal 范式：
 // 预设填充 + 掩码 key（keep/replace/delete）+ 草稿-保存。
 
-import { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { ChevronDown, X } from '../../components/icons.jsx';
 import { ConfirmDialog } from '../../components/ConfirmDialog.jsx';
 import { invokeTauri } from '../../platform/tauri/client.js';
 import { isImeComposing } from '../../shared/ime-guard.mjs';
 import { bridge } from '../../hooks/useBridge.js';
+
 import {
   ACP_MODEL_1M_VARIANTS, ACP_MODEL_PRESETS, ACP_PROVIDER_PRESETS, CLAUDE_MODEL_SLOT_IDS,
 } from './acp-provider-catalog.js';
@@ -159,7 +160,7 @@ export function ProviderFormModal({ agent, copy, initial, onClose, onSaved, t })
   );
   // Claude Code 细化模型槽位：默认跟随主模型，可单独修改；必填（留空槽位
   // 会让 CC 子 agent 回落官方模型走官方流量）。
-  const [modelSlots, setModelSlots] = useState(() => ({ ...initial?.modelSlots }));
+  const [modelSlots, setModelSlots] = useState(() => ({ ...(initial?.modelSlots || {}) }));
   const [apiKey, setApiKey] = useState('');
   const [keyLoaded, setKeyLoaded] = useState(false);
   // 用户在密钥框操作过（输入/清空）后，迟到的回填不得覆盖用户输入
@@ -243,7 +244,7 @@ export function ProviderFormModal({ agent, copy, initial, onClose, onSaved, t })
   // 编辑有 key 的 Provider 时回填真实密钥：输入框 type=password 自然掩码，
   // 点「显示」切 text 变明文（密码管理器范式）。仅编辑时拉取，列表永不回传。
   useEffect(() => {
-    if (!initial || !initial.hasCredential) return;
+    if (!initial || !initial.hasCredential) return undefined;
     let alive = true;
     invokeTauri('get_acp_provider_key', { agent, providerId: initial.id })
       .then(key => {
@@ -422,11 +423,11 @@ export function ProviderFormModal({ agent, copy, initial, onClose, onSaved, t })
     // - 编辑 + 清空 key（有已存密钥）：= 删除密钥，确认防误触
     // 回填失败（keyLoaded=false）且有已存密钥时恒走 keep 且不弹确认：
     // 密钥实际存在，不得提示「未填写」，更不能删。
-    const apiKeyAction = initial
-      ? trimmedKey
+    const apiKeyAction = !initial
+      ? (trimmedKey ? 'replace' : 'keep')
+      : trimmedKey
         ? 'replace'
-        : (initial.hasCredential && keyLoaded ? 'delete' : 'keep')
-      : (trimmedKey ? 'replace' : 'keep');
+        : (!initial.hasCredential || !keyLoaded ? 'keep' : 'delete');
     if (!trimmedKey && (!initial || !initial.hasCredential)) {
       setConfirmStep('emptyKey');
       return;

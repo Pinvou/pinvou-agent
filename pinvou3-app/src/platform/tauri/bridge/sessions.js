@@ -1,6 +1,5 @@
 /** Session working sets, switching, hydration, and lifecycle operations. */
 (function (root) {
-  // biome-ignore lint/suspicious/noRedundantUseStrict: verbatim classic-script artifact; strict mode is part of the payload
   "use strict";
   // biome-ignore lint/suspicious/noAssignInExpressions: registry bootstrap of the verbatim payload; splitting statements would diverge from the artifact
   const registry = root.__PINVOU_TAURI_BRIDGE_FEATURES__ = root.__PINVOU_TAURI_BRIDGE_FEATURES__ || {};
@@ -22,19 +21,15 @@ function pinvouSharedtauriSessions() {
     const invoke = context.invoke;
     const listen = context.listen;
     const notify = context.notify;
-    // System directory picker dialog (injected by bridge.js as TAURI.dialog.open;
-    // React must not touch Tauri globals directly — draft workspace selection goes
-    // through this wrapper). undefined when unavailable; pickDraftWorkspace
-    // returns null early in that case.
+    // System directory picker dialog injected by bridge.js.
     const dialogOpen = context.dialogOpen || null;
-    // Shared normalized directory-picker scaffold (same bridge.js helper used
-    // by pickFolders); returns null when unavailable or cancelled.
-    const pickDirectory = context.pickDirectory;
     const sessionStates = context.sessionStates;
     const scheduledRunSessionOwners = context.scheduledRunSessionOwners;
     const personaPlaceholderTitles = context.personaPlaceholderTitles;
     const runSyncOnSession = context.runSyncOnSession;
+    const persistMessagesFor = context.persistMessagesFor;
     const resetPendingAssistant = context.resetPendingAssistant;
+    const stopThinking = context.stopThinking;
     const rerenderFromMessages = context.rerenderFromMessages;
     const syncModeState = context.syncModeState;
     const applyAuthoritativeModeState = context.applyAuthoritativeModeState;
@@ -43,10 +38,13 @@ function pinvouSharedtauriSessions() {
     const syncMountedCollection = context.syncMountedCollection;
     const reconcileArtifacts = context.reconcileArtifacts;
     const loadSessionModel = context.loadSessionModel;
+    const clearScheduledTaskSelection = context.clearScheduledTaskSelection;
     const invalidateScheduledRecentRunsForSession = context.invalidateScheduledRecentRunsForSession;
+    const refreshHistoryListForRun = context.refreshHistoryListForRun;
     const addSystemItem = context.addSystemItem;
     const turnUsageDirty = context.turnUsageDirty;
     const basename = context.basename;
+    const isAbsPath = context.isAbsPath;
     const filterSessionArtifacts = context.filterSessionArtifacts;
     const scheduleShellPoll = context.scheduleShellPoll;
     const bt = context.bt;
@@ -61,8 +59,10 @@ function pinvouSharedtauriSessions() {
     const syncPinvouSceneEventsForSession = context.syncPinvouSceneEventsForSession ||
       function (sid) { return Promise.resolve(loadPinvouSceneEventsForSession(sid)); };
     const loadSteeredMessagesForSession = context.loadSteeredMessagesForSession || function () { return []; };
+
     const syncSteeredMessagesForSession = context.syncSteeredMessagesForSession ||
       function (sid) { return Promise.resolve(loadSteeredMessagesForSession(sid)); };
+
     const reportSidecarReadFailure = context.reportSidecarReadFailure;
     // Persona events and pinvou reviews have no local migration cache, but the
     // backend now fails a corrupt sidecar explicitly (missing stays []). Degrade
@@ -83,44 +83,39 @@ function pinvouSharedtauriSessions() {
     // goes through load_session disk rehydration (already supported by
     // ensureSessionBufferLoaded/switchTo), costing one reload.
     const MAX_SESSION_BUFFERS = 32;
-    // Unsent composer drafts are the one piece of a working set that cannot be
-    // rebuilt from disk (transcripts hold committed content only), so eviction
-    // must never drop them: before a buffer is dropped, its draft moves to this
-    // side table and every rebuild path restores it. The table is bounded
-    // (256 entries, 1M chars per draft — 10x the composer input cap), and when
-    // a bound would be exceeded the eviction is refused instead: the buffer
-    // stays resident rather than silently losing user input. Real session
-    // deletion (purgeSessionBuffer) invalidates stashed drafts so they never
-    // flow back into a recycled session id.
-    const MAX_EVICTED_SESSION_DRAFTS = 256;
-    const MAX_EVICTED_SESSION_DRAFT_CHARS = 1000000;
-    let sessionBufferTouchClock = 0;
-    let scheduledRunOwnerTouchClock = 0;
-    const scheduledRunOpenInFlight = Object.create(null);
-    let sessionSwitchRequestToken = 0;
-    // Burst coalescing (review #463 round-20 R3): the rebind command emits one
-    // session:list_changed per affected id, and each undebounced refresh costs
-    // an IPC round trip + an O(n) backend list_sessions + a React commit — a
-    // large rebind burst translated into hundreds of full history refreshes
-    // exactly while the report dialog opens. Leading + trailing: the first
-    // event refreshes immediately (single-event semantics unchanged), events
-    // inside the window set a pending flag collapsed into ONE trailing
-    // refresh. Harnesses without timers fall back to the immediate refresh.
-    // Factory scope so the shared scheduleHistoryRefresh cell (deps literal)
-    // can close over them.
-    let historyRefreshTimer = null;
-    let historyRefreshPending = false;
-    const evictedSessionDrafts = Object.create(null);
-    // Returns true when the buffer's non-rehydratable state is safely retained
-    // (or empty) and the caller may drop the buffer; false means eviction must
-    // be skipped so the draft stays in the live buffer.
-    function stashEvictedSessionDraft(id, buf) { return pinvouSharedtauriSessions().stashEvictedSessionDraft(id, buf); }
-    function restoreEvictedSessionDraft(id, buf) {
-      if (!id || !buf || buf.composerDraft) return;
-      const draft = evictedSessionDrafts[id];
-      if (draft) buf.composerDraft = draft;
-    }
-function freshBuffer() { return pinvouSharedtauriSessions().freshBuffer(); }
+  // Unsent composer drafts are the one piece of a working set that cannot be
+  // rebuilt from disk (transcripts hold committed content only), so eviction
+  // must never drop them: before a buffer is dropped, its draft moves to this
+  // side table and every rebuild path restores it. The table is bounded
+  // (256 entries, 1M chars per draft — 10x the composer input cap), and when
+  // a bound would be exceeded the eviction is refused instead: the buffer
+  // stays resident rather than silently losing user input. Real session
+  // deletion (purgeSessionBuffer) invalidates stashed drafts so they never
+  // flow back into a recycled session id.
+  const MAX_EVICTED_SESSION_DRAFTS = 256;
+  const MAX_EVICTED_SESSION_DRAFT_CHARS = 1000000;
+  let sessionBufferTouchClock = 0;
+  let scheduledRunOwnerTouchClock = 0;
+  const scheduledRunOpenInFlight = Object.create(null);
+  const scheduledRunOpenOwners = Object.create(null);
+  let sessionSwitchRequestToken = 0;
+  // Navigation marker only: the record and transcript remain owned by
+  // SessionStore. This prevents local working-set persistence for a proxy.
+  const evictedSessionDrafts = Object.create(null);
+  // Factory scope so the shared scheduleHistoryRefresh cell (deps literal)
+  // can close over them.
+  let historyRefreshTimer = null;
+  let historyRefreshPending = false;
+  // Returns true when the buffer's non-rehydratable state is safely retained
+  // (or empty) and the caller may drop the buffer; false means eviction must
+  // be skipped so the draft stays in the live buffer.
+  function stashEvictedSessionDraft(id, buf) { return pinvouSharedtauriSessions().stashEvictedSessionDraft(id, buf); }
+  function restoreEvictedSessionDraft(id, buf) {
+    if (!id || !buf || buf.composerDraft) return;
+    const draft = evictedSessionDrafts[id];
+    if (draft) buf.composerDraft = draft;
+  }
+  function freshBuffer() { return pinvouSharedtauriSessions().freshBuffer(); }
 function getBuffer(id) { return pinvouSharedtauriSessions().getBuffer(id); }
 function isProtectedScheduledBuffer(id, buf) { return pinvouSharedtauriSessions().isProtectedScheduledBuffer(id, buf); }
   function pruneScheduledSessionBuffers(keepId) {
@@ -135,7 +130,7 @@ function isProtectedScheduledBuffer(id, buf) { return pinvouSharedtauriSessions(
     });
     for (let i = 0; i < scheduledIds.length && overflow > 0; i++) {
       const id = scheduledIds[i];
-      const buf = sessionStates[id];
+      let buf = sessionStates[id];
       if (!buf || id === keepId || isProtectedScheduledBuffer(id, buf)) continue;
       if (!stashEvictedSessionDraft(id, buf)) continue; // draft cannot be safely retained; keep the buffer
       delete sessionStates[id];
@@ -169,7 +164,7 @@ function touchSessionBuffer(id, buf, scheduled) { return pinvouSharedtauriSessio
     });
     for (let i = 0; i < ids.length && overflow > 0; i++) {
       const id = ids[i];
-      const buf = sessionStates[id];
+      let buf = sessionStates[id];
       if (!buf || id === keepId || isProtectedScheduledBuffer(id, buf)) continue;
       if (!stashEvictedSessionDraft(id, buf)) continue; // draft cannot be safely retained; keep the buffer
       delete sessionStates[id];
@@ -212,7 +207,7 @@ function scheduledRunOwnerPriority(id) { return pinvouSharedtauriSessions().sche
     return scheduledRunOwnerPriority(id) > 1;
   }
   function pruneScheduledRunSessionOwner(id) {
-    if (!scheduledRunSessionOwners[id] || isProtectedScheduledRunOwner(id)) return;
+    if (!scheduledRunSessionOwners[id] || isProtectedScheduledRunOwner(id, null)) return;
     delete scheduledRunSessionOwners[id];
   }
 function pruneScheduledRunSessionOwners() { return pinvouSharedtauriSessions().pruneScheduledRunSessionOwners(); }
@@ -223,9 +218,8 @@ function markScheduledInitialTurnActive(id) { return pinvouSharedtauriSessions()
 function markScheduledInitialTurnTerminal(id) { return pinvouSharedtauriSessions().markScheduledInitialTurnTerminal(id); }
 function beginScheduledOpenActivation(id) { return pinvouSharedtauriSessions().beginScheduledOpenActivation(id); }
 function rollbackScheduledOpenActivation(snapshot) { return pinvouSharedtauriSessions().rollbackScheduledOpenActivation(snapshot); }
-  // FE14 残余批：steered sidecar 是桌面 lane 独有的工作集字段（web 无此概念）；
-  // 共享 loadWorkingSetFrom/saveWorkingSetTo 经这两个可选钩子挂接，写入位置
-  // 与合并前逐行一致（pinvouSceneEvents 之后、其余字段之前）。
+  // steered sidecar 工作集字段经可选钩子挂回共享 loadWorkingSetFrom/saveWorkingSetTo
+  //（上游 ef98a715ee 同形；web lane 不传即跳过，桌面 lane 必传）。
   function restoreSteeredWorkingSet(buf) { state.steeredMessages = buf.steeredMessages || []; }
   function saveSteeredWorkingSet(buf) { buf.steeredMessages = state.steeredMessages; }
   function saveWorkingSetTo(buf) { return pinvouSharedtauriSessions().saveWorkingSetTo(buf); }
@@ -264,25 +258,60 @@ function rollbackScheduledOpenActivation(snapshot) { return pinvouSharedtauriSes
   async function ensureSessionBufferLoaded(sid) {
     if (!sid) return;
     if (sid === state.activeSessionId) return;
-    const buf = getBuffer(sid);
+    let buf = getBuffer(sid);
     const meta = state.sessions.find(function (s) { return s.id === sid; }) || {};
     const knownCount = Number(meta.message_count || 0);
     if (buf.busy) return;
     if (buf.loadedFromDisk && (!knownCount || buf.messages.length >= knownCount)) return;
     if (!buf.loadedFromDisk && buf.messages.length && (!knownCount || buf.messages.length >= knownCount)) return;
-    const saved = await invoke("load_session", { id: sid, setActive: false });
+    // 批次序写入资格(2026-11-28 review P2:迟到的后台读取):同一空闲会话可能
+    // 并发两次后台读取(会话事件与辅助链路各自触发)。两次读取各自的三段读取
+    // 都能通过版本核对,但先发起的快照更旧;旧结果在新结果之后返回并提交,
+    // 缓存正文和时间线整体回退。读取发起即取批次序,提交前确认仍是最新一次
+    // 发起的读取,否则放弃——写入资格归最新读取;读取在途期间会话转入前台
+    // (active)的,提交资格归前台路径。
+    buf.backgroundLoadSeq = (buf.backgroundLoadSeq || 0) + 1;
+    const loadSeq = buf.backgroundLoadSeq;
+    let saved = await invoke("load_session", { id: sid, setActive: false });
     const savedMessages = saved && Array.isArray(saved.messages) ? saved.messages : [];
     const savedMetadataCount = saved && saved.metadata ? Number(saved.metadata.message_count || 0) : 0;
     const savedCount = Math.max(Number.isFinite(savedMetadataCount) ? savedMetadataCount : 0, savedMessages.length);
     // Shell 轮询等后台展示项会先写入 chatItems，但不代表会话正文已经加载。
     // 只有内存里确有 transcript messages 且不短于磁盘版本时，才能跳过 hydration。
     if (buf.messages.length && savedCount <= buf.messages.length) {
-      buf.loadedFromDisk = true;
+      if (loadSeq === buf.backgroundLoadSeq) buf.loadedFromDisk = true;
       return;
     }
     // 下载挂起期间后台回合可能已开始（busy 置位、直播流写入中）：此时用磁盘
     // 快照 hydrate 会截断正在流式生成的内容，必须复检后放弃（审计）。
     if (buf.busy || buf.remoteTurnActive) return;
+    // 读取期间后台回合可能已开始:复检后放弃(hydrate 尚未发生,审计防线)。
+    if (buf.busy || buf.remoteTurnActive) return;
+    // 最后一次等待后的写入资格验收 + 一次提交完整快照(2026-11-28 review
+    // P2 批8:半成品发布与时间线退回):此前正文先 hydrate、展示先清空,再
+    // 逐个 await 辅助读取——窗口内前台快路径会把「有正文、无时间线」的
+    // 半成品缓存收进工作集,回调随后又把读取起点的旧 turnTimeline 盖到直播
+    // 状态上(已显示 Completed 的一轮退回运行中);原围栏只挡首次写入前的
+    // 迟到,挡不住写入后的辅助读取窗口。现在辅助读取全部提前取齐,最后
+    // 一次 await 之后才正式验收写入资格,并把 hydrate、辅助数据、时间线、
+    // 展示重建、loadedFromDisk 收进一段无 await 的同步提交——半成品窗口
+    // 不复存在;辅助读取在途期间转前台/开轮/被新读取取代的,此刻 hydrate
+    // 仍未发生,放弃即无痕。辅助读取窗口内后台回合已收尾的(正文计数已
+    // 不落后磁盘快照),按首读早退同一口径跳过 hydration,不用旧快照截断
+    // 直播状态。
+    const committedMessages = saved && Array.isArray(saved.messages) ? saved.messages : [];
+    const committedMetadataCount = saved && saved.metadata ? Number(saved.metadata.message_count || 0) : 0;
+    const committedCount = Math.max(Number.isFinite(committedMetadataCount) ? committedMetadataCount : 0, committedMessages.length);
+    const personaEvents = await loadPersonaEventsForSession(sid);
+    const pinvouReviews = await loadPinvouReviewsForSession(sid);
+    const pinvouSceneEvents = await syncPinvouSceneEventsForSession(sid);
+    const steeredMessages = await syncSteeredMessagesForSession(sid);
+    if (buf.busy || buf.remoteTurnActive) return;
+    if (buf.messages.length && committedCount <= buf.messages.length) {
+      if (loadSeq === buf.backgroundLoadSeq) buf.loadedFromDisk = true;
+      return;
+    }
+    if (loadSeq !== buf.backgroundLoadSeq || sid === state.activeSessionId) return;
     hydrateWorkingSetFromSaved(buf, saved);
     buf.personaEvents = await loadPersonaEventsForSession(sid);
     buf.pinvouReviews = await loadPinvouReviewsForSession(sid);
@@ -305,6 +334,7 @@ function rollbackScheduledOpenActivation(snapshot) { return pinvouSharedtauriSes
   function switchActiveTo(id, opts) {
     // 离开草稿（无论物化还是切去既有会话），未消费的开关寄存意图作废。
     state.pendingDraftMultiAgent = false;
+    state.pendingDraftModelRef = null;
     // Set the new active before touching the old buffer: the LRU
     // eviction triggered by touch relies on activeSessionId as the
     // backstop protecting the target session; touching the old one first
@@ -359,7 +389,7 @@ function rollbackScheduledOpenActivation(snapshot) { return pinvouSharedtauriSes
       const archivedSessions = await invoke("list_archived_sessions");
       if (seq !== historyListSeq) return;
       state.archivedSessions = archivedSessions;
-    } catch {
+    } catch (e) {
       if (seq !== historyListSeq) return;
       state.archivedSessions = state.archivedSessions || [];
     }
@@ -376,6 +406,12 @@ function rollbackScheduledOpenActivation(snapshot) { return pinvouSharedtauriSes
     state.scheduledTaskPendingGuide = null; // 换了对话,未发送的定时任务引导词作废
     // 新草稿从关闭状态开始：寄存意图作废，开关行显示同步复位。
     state.pendingDraftMultiAgent = false;
+    state.pendingDraftModelRef = null;
+    state.currentSessionModelId = null;
+    state.currentSessionModelRef = null;
+    if (state.modeState && state.modeState.multiAgent) {
+      state.modeState = { mode: state.modeState.mode || "yolo", multiAgent: false };
+    }
     // The staged explicit mode of a bound draft is registered intent too and is
     // invalidated together with the draft.
     state.pendingDraftMode = null;
@@ -389,23 +425,79 @@ function rollbackScheduledOpenActivation(snapshot) { return pinvouSharedtauriSes
     // 会背离(persona 气泡 / ensureSession 失败的 system 报错卡只进 chatItems),否则残留卡顶掉「你好」。
     if (!state.activeSessionId && state.messages.length === 0 && state.chatItems.length === 0) {
       state.composerDraft = "";
-      // Draft mode display = the current lane's global default (two-lane
-      // semantics).
+      // 草稿 mode 显示 = 当前 lane 全局默认（两分 lane 语义，design 并入 work）。
       state.modeState = currentDraftModeState();
       notify();
-      return;
+      return true;
     }
     if (state.activeSessionId) saveWorkingSetTo(getBuffer(state.activeSessionId));
     state.activeSessionId = null;
     loadWorkingSetFrom(freshBuffer());
-    // freshBuffer's modeState is the generic default (yolo); the draft
-    // display must be overridden with this lane's global default (the work
-    // lane's last_mode).
+    // freshBuffer 的 modeState 是通用缺省（yolo）；草稿显示须覆盖为本 lane
+    // 全局默认（work lane 的 last_mode）。
     state.modeState = currentDraftModeState();
     notify();
+    return true;
   }
   // 公开「新建对话」入口(侧边栏按钮)= 进草稿态。名字保留以兼容前端调用。
 async function createNewSession() { return pinvouSharedtauriSessions().createNewSession(); }
+
+  // 团队接力等显式工作入口需要立即获得稳定 session id 以建立本机关联；
+  // 这类用户动作已经确认要开始工作，不适用侧边栏空草稿的 lazy 语义。
+  // 前台物化的草稿内容保护（round-38 review P2，诊断直达）：protectUserDraft
+  // 供「等待窗口之后才晚到」的物化调用方（设备页排查动作在 prompt 采样
+  // resolve 后才物化）使用——窗口里用户新建对话并输入未发送文本 / 选了工作
+  // 目录时，下面 enterDraft 的工作集清空会把这份内容原地吞掉。此刻活动目标
+  // 仍是未物化草稿（activeSessionId 为空）且草稿带用户内容（输入文本或目录
+  // 绑定）时直接返回 null，调用方按守卫语义放弃发送、内容原地保留；无参
+  // 调用保持原语义（点击即时的显式工作入口，如团队接力，仍按「用户已确认
+  // 开始工作」覆盖旧草稿）。
+  //
+  // 后台物化（round-39 review P2，zhuowp：切到既有会话后不得前台物化）：
+  // prompt 窗口决算发现用户已切到既有会话 B 时，晚到的物化调用方改走
+  // background——B 非空使 protectUserDraft 拦不住，前台路径 enterDraft 的工作
+  // 集清空 + switchActiveTo 会把活动工作集切到新会话并 notify，订阅快照随之
+  // 携带诊断会话的 chatItems/activeSessionId，B 的正文在 ChatView 被顶掉。
+  // 本路径只做创建与登记：后端 create_session（无目录绑定的普通新会话，与
+  // 前台空草稿物化同参）+ 空 buffer 登记 sessionStates（sendMessageToSession
+  // 的存在性第二把尺子，与 ensureSession 导航中止分支同款）+
+  // refreshHistoryList 入侧栏历史（其 notify 只刷列表，不动
+  // activeSessionId/chatItems）；不 enterDraft、不切工作集、不抢活动会话，
+  // 返回真实 sid 供调用方后台发送。创建失败静默返回 null（addSystemItem 会
+  // 把报错卡写进用户当前会话的正文，后台路径不得污染），由调用方按发送失败
+  // 契约处理；materializeSession 无 background 选项的调用方不受影响。
+  async function createBackgroundSession() {
+    try {
+      const meta = await invoke("create_session", {
+        workspacePath: null,
+        workspaceRoots: null,
+        projectId: null,
+        // 后台诊断会话不得抢占后端活动会话（review P2，zhuowp）：前端工作集
+        // 已保持停在 B，但 create_session 的 set_active 后端缺省
+        // unwrap_or(true)，缺省调用会静默把 SessionStore.active 切到诊断会话
+        // ——按活动会话键控的后端操作（定时记忆压缩等）随之改道。显式
+        // setActive:false 与 Web 宿主 web_access_create_session（Some(false)）
+        // 契约对齐；前台物化路径保持缺省激活不变。
+        setActive: false,
+      });
+      sessionStates[meta.id] = freshBuffer();
+      sessionStates[meta.id].loadedFromDisk = true;
+      await refreshHistoryList();
+      return meta.id;
+    } catch (e) {
+      console.warn("background create_session failed", e);
+      return null;
+    }
+  }
+  async function materializeSession(options) {
+    if (options && options.protectUserDraft && !state.activeSessionId
+      && (String(state.composerDraft || "").length > 0 || state.draftWorkspacePath)) {
+      return null;
+    }
+    if (options && options.background) return createBackgroundSession();
+    if (!enterDraft()) return null;
+    return ensureSession();
+  }
 
   // ── Draft-state working directory selection (plain chat, mirroring the code
   // mode draft selector) ────────────────────────────────────────────────
@@ -423,6 +515,7 @@ async function createNewSession() { return pinvouSharedtauriSessions().createNew
   // draftWorkspacePath — if the user re-picks X2 while X1's creation is in
   // flight, X1 is the one that fails and the valid X2 must survive.
   function maybePruneFailedWorkspaceRecent(boundWorkspace, error) { return pinvouSharedtauriSessions().maybePruneFailedWorkspaceRecent(boundWorkspace, error); }
+
   // Effective in draft state only; path = null means back to the default
   // (session-private directory).
   // Returns whether the draft was staged: an active session owns the
@@ -452,8 +545,8 @@ async function createNewSession() { return pinvouSharedtauriSessions().createNew
   // without changing the current selection.
   async function pickDraftWorkspace() {
     if (state.activeSessionId || !dialogOpen) return null;
-    const selected = await pickDirectory({ directory: true, multiple: false, title: bt("pickFolderTitle") });
-    const path = (selected && selected[0]) || null;
+    const selected = await dialogOpen({ directory: true, multiple: false, title: bt("pickFolderTitle") });
+    const path = Array.isArray(selected) ? selected[0] : selected;
     if (!path) return null;
     rememberDraftWorkspaceRecent(path);
     setDraftWorkspace(path);
@@ -532,8 +625,10 @@ async function createNewSession() { return pinvouSharedtauriSessions().createNew
     // 捕获导航 token：仅判 activeSessionId 覆盖不了「再进草稿」——enterDraft
     // 只推进 token 不改 activeSessionId（仍为 null），在途 create_session 返回
     // 后必须连同 token 一起校验，否则会劫持用户新进的草稿（三审 P1）。
-    const navToken = sessionSwitchRequestToken;
-    const draftOutcome = { epoch: Number(state.draftEpoch || 0), createdSessionId: null };
+    // 物化当前草稿即一次本地导航意图：登记时前移 token，让仍在等待的
+    // load_session/旧物化结果同步失效（B enterDraft 同语义）。
+    const draftOutcome = { epoch: Number(state.draftEpoch || 0), createdSessionId: null,
+      navToken: ++sessionSwitchRequestToken };
     ensureSessionDraftOutcome = draftOutcome;
     // Capture the materialization payload synchronously, outside the try: the
     // catch-side rollback and the recents cleanup both need the values bound by
@@ -554,13 +649,13 @@ async function createNewSession() { return pinvouSharedtauriSessions().createNew
         });
         // create_session 等待期间用户可能已发送/清空输入，必须读取最新值，
         // 不能把 await 前的已发送文本带入新 session。
-        const composerDraft = state.composerDraft || "";
+        let composerDraft = state.composerDraft || "";
         // create_session 等待期间用户可能已退出草稿（切到既有会话或再进草稿）：
         // 物化不得劫持 active（审计 F1），新会话登记为后台 buffer 等下次切换，
         // 调用方按 null 处理不发送本条消息。离开草稿的寄存开关意图一并作废。
         // 「切到既有会话」→ activeSessionId 非空；「再进草稿」→ activeSessionId
         // 仍为 null 但导航 token 已前移——两种导航都中止物化（三审 P1）。
-        if (state.activeSessionId || navToken !== sessionSwitchRequestToken) {
+        if (state.activeSessionId || draftOutcome.navToken !== sessionSwitchRequestToken) {
           state.pendingDraftMultiAgent = false;
           state.pendingDraftMode = null;
           sessionStates[meta.id] = freshBuffer();
@@ -568,25 +663,77 @@ async function createNewSession() { return pinvouSharedtauriSessions().createNew
           draftOutcome.createdSessionId = meta.id;
           return null;
         }
-        // 草稿期开的多智能体开关此刻才落后端（开关本身不物化会话）。先取后
-        // 清：switchActiveTo 会把寄存意图当作已消费。
+        // Keep this session unpublished until its explicit model is confirmed.
+        // Otherwise a second send can bypass ensureSession and use the default
+        // model while selection is pending, then lose its session on rollback.
+        const pendingModelRef = state.pendingDraftModelRef;
+        if (pendingModelRef) {
+          try {
+            if (pendingModelRef.source === "LOCAL_CONFIG") {
+              await invoke("set_session_model", {
+                sessionId: meta.id,
+                modelId: pendingModelRef.saved_model_id,
+              });
+            } else {
+              throw new Error("unsupported model selection source");
+            }
+          } catch (modelError) {
+            if (!state.activeSessionId && draftOutcome.navToken === sessionSwitchRequestToken) {
+              draftOutcome.rollbackEpoch = Number(state.draftEpoch || 0);
+            }
+            // A newer navigation or model choice owns its own state. In
+            // particular, never delete a session adopted by a newer navigation.
+            if (state.activeSessionId || draftOutcome.navToken !== sessionSwitchRequestToken
+              || state.pendingDraftModelRef !== pendingModelRef) return null;
+            try {
+              await invoke("delete_session", { id: meta.id });
+            } catch (cleanupError) {
+              // 空会话残留可手动删除，不掩盖模型选择失败。
+            }
+            draftOutcome.createdSessionId = null;
+            if (state.activeSessionId || draftOutcome.navToken !== sessionSwitchRequestToken
+              || state.pendingDraftModelRef !== pendingModelRef) return null;
+            // Nothing was consumed or published: keep the current draft and
+            // retry ownership rather than resetting its epoch or newer edits.
+            draftOutcome.rollbackEpoch = Number(state.draftEpoch || 0);
+            addSystemItem(bt("newChatFailed"));
+            await refreshHistoryList();
+            notify();
+            return null;
+          }
+        }
+        const currentBinding = captureDraftWorkspaceBinding();
+        const workspaceChanged = pendingModelRef && (
+          currentBinding.boundWorkspace !== boundWorkspace
+          || currentBinding.boundProjectId !== boundProjectId
+          || JSON.stringify(currentBinding.boundRoots) !== JSON.stringify(boundRoots));
+        if (state.activeSessionId || draftOutcome.navToken !== sessionSwitchRequestToken
+          || state.pendingDraftModelRef !== pendingModelRef || workspaceChanged) {
+          if (!sessionStates[meta.id]) {
+            sessionStates[meta.id] = freshBuffer();
+            sessionStates[meta.id].loadedFromDisk = true;
+          }
+          // A navigation may recover its original message in the background
+          // session. A newer model choice in the same draft keeps that draft.
+          if (draftOutcome.navToken !== sessionSwitchRequestToken) draftOutcome.createdSessionId = meta.id;
+          else if (!state.activeSessionId) draftOutcome.rollbackEpoch = Number(state.draftEpoch || 0);
+          return null;
+        }
         const pendingMultiAgent = state.pendingDraftMultiAgent === true;
-        state.pendingDraftMultiAgent = false;
-        // The bound draft's staged explicit mode is read-then-cleared the
-        // same way (an explicit switch during the await is user intent too).
         const stagedDraftMode = state.pendingDraftMode;
         state.pendingDraftMode = null;
-        // Materialization committed: clear the draft directory; on
-        // create_session failure (outer catch) it is kept for retry.
         state.draftWorkspacePath = null;
         state.draftWorkspaceRoots = [];
         state.draftProjectId = null;
+        // Read after model confirmation: edits during the await belong to this
+        // draft and must follow it, not the pre-confirmation composer snapshot.
+        composerDraft = state.composerDraft || "";
         switchActiveTo(meta.id, { fresh: true });
         draftOutcome.createdSessionId = meta.id;
-        // 草稿态因首条消息/加卡等实质操作物化为 session 时，输入草稿也要
-        // 跟随迁移；这不是用户主动切换到另一个已有会话。
         state.composerDraft = composerDraft;
         sessionStates[meta.id].composerDraft = composerDraft;
+        if (pendingModelRef) state.currentSessionModelRef = pendingModelRef;
+        if (state.activeSessionId !== meta.id || draftOutcome.navToken !== sessionSwitchRequestToken) return null;
         if (pendingMultiAgent) {
           try {
             await invoke("set_multi_agent_mode", { sessionId: meta.id, enabled: true });
@@ -597,19 +744,17 @@ async function createNewSession() { return pinvouSharedtauriSessions().createNew
             // 中止，不发送本条消息。
             try {
               await invoke("delete_session", { id: meta.id });
-            } catch {
+            } catch (cleanupError) {
               // 空会话残留可手动删除，不掩盖主错误。
             }
             draftOutcome.createdSessionId = null;
-            // A real navigation during the toggle/cleanup awaits is not a
-            // rollback: never let it masquerade as the same draft.
-            if (navToken !== sessionSwitchRequestToken || state.activeSessionId !== meta.id) return null;
+            // A real navigation during the toggle/cleanup awaits is not a rollback.
+            if (draftOutcome.navToken !== sessionSwitchRequestToken || state.activeSessionId !== meta.id) return null;
             const rollbackComposerDraft = state.composerDraft || "";
             enterDraft();
             state.composerDraft = rollbackComposerDraft;
-            // This rollback is still the same logical draft, not user
-            // navigation: record the epoch transition for the voice retry
-            // association (restoreTaskDraft rebinds via rollbackFromDraftEpoch).
+            state.pendingDraftModelRef = pendingModelRef;
+            // This rollback is still the same logical draft, not user navigation.
             draftOutcome.rollbackEpoch = Number(state.draftEpoch || 0);
             // Restore the registered intent captured before the failure: the
             // retry must keep the user's explicit toggle.
@@ -683,7 +828,7 @@ async function createNewSession() { return pinvouSharedtauriSessions().createNew
         // 不得返回切走后的 active 让操作漂进新会话（二审 F1、三审 P1）。
         // 返回非 null 时 active 必等于 meta.id 且无任何新导航，调用方重读
         // state.activeSessionId 即为目标会话。
-        return navToken === sessionSwitchRequestToken
+        return draftOutcome.navToken === sessionSwitchRequestToken
           && state.activeSessionId === meta.id ? meta.id : null;
       } catch (e) {
         addSystemItem(bt("newChatFailed") + e);
@@ -696,24 +841,34 @@ async function createNewSession() { return pinvouSharedtauriSessions().createNew
       }
     })();
     ensureSessionInFlight = p;
-    try {
-      const result = await p;
-      applyDraftOutcome(draftOutcome);
-      return result;
-    } finally {
-      // Reset on every path: a lingering in-flight entry would make every
-      // future draft send await a dead promise forever.
-      if (ensureSessionInFlight === p) ensureSessionInFlight = null;
-    }
+    p.then(
+      function () { if (ensureSessionInFlight === p) ensureSessionInFlight = null; },
+      function () { if (ensureSessionInFlight === p) ensureSessionInFlight = null; }
+    );
+    const result = await p;
+    applyDraftOutcome(draftOutcome);
+    return result;
   }
 
 function reportSessionSwitchFailure(error, errorScope) { return pinvouSharedtauriSessions().reportSessionSwitchFailure(error, errorScope); }
 
-function hydratedMessageKey(message, hideInternalEnvelope) { return pinvouSharedtauriSessions().hydratedMessageKey(message, hideInternalEnvelope); }
+  function hydratedMessageKey(message, hideInternalEnvelope) { return pinvouSharedtauriSessions().hydratedMessageKey(message, hideInternalEnvelope); }
 
 function mergeHydratedMessages(durableMessages, liveMessages, hideInternalEnvelope) { return pinvouSharedtauriSessions().mergeHydratedMessages(durableMessages, liveMessages, hideInternalEnvelope); }
 
-function mergeHydratedArtifacts(durableArtifacts, liveArtifacts) { return pinvouSharedtauriSessions().mergeHydratedArtifacts(durableArtifacts, liveArtifacts); }
+// ESM 投影模块同名助手(deepseek-conversation.js 的 timelineReadConsistent)
+// 在经典脚本桥内的等价实现:经典桥无法 import ESM,两份经典桥(tauri
+// sessions / web bridge)与 ESM 版语义必须保持一致——任一侧 revision 缺席
+// (旧缓存、读取失败)按一致处理,两侧都在才比较。
+function timelineReadConsistent(snapshotRevision, readRevision) {
+  const snapshot = String(snapshotRevision || "");
+  const read = String(readRevision || "");
+  if (!snapshot || !read) return true;
+  return snapshot === read;
+}
+
+
+  function mergeHydratedArtifacts(durableArtifacts, liveArtifacts) { return pinvouSharedtauriSessions().mergeHydratedArtifacts(durableArtifacts, liveArtifacts); }
 
 function hydratedChatItemKey(item) { return pinvouSharedtauriSessions().hydratedChatItemKey(item); }
 
@@ -736,6 +891,13 @@ function interruptedDisplayRange(item) { return pinvouSharedtauriSessionsN47342(
     (liveChatItems || []).forEach(function (item) {
       const key = hydratedChatItemKey(item);
       const range = interruptedDisplayRange(item);
+      // start=-1 哨兵（interruptedDisplayRange 的轮次身份核验失败）：该保留
+      // 条目的归属轮确已不在权威重放中（典型：中断时锚在排队未准入的乐观
+      // 气泡上，其 messageIndex 永不落盘）。数字锚失配但身份核验通过的位置
+      // 变化（引擎前插运行时记录导致的下标漂移）已在 helper 内按新位置放行。
+      // 落盘 transcript 是权威，直接丢弃——绝不追加到会话末尾，否则旧轮文本
+      // 会出现在后续轮最终答复之后。
+      if (range && range.start < 0) return;
       let existingIndex = -1;
       if (range) {
         for (let rangeIndex = range.start; rangeIndex < range.end; rangeIndex++) {
@@ -772,8 +934,8 @@ function interruptedDisplayRange(item) { return pinvouSharedtauriSessionsN47342(
     return remappedCurrentStreamId;
   }
 
-  // eslint-disable-next-line sonarjs/cognitive-complexity -- legacy bridge; refactor tracked separately
   async function switchToSessionInternal(id, preserveScheduledRunContext, errorScope, options) {
+    try {
     const requestToken = ++sessionSwitchRequestToken;
     const forceDurableLoad = !!(options && options.forceDurableLoad);
     const hydrateLiveSession = !!(options && options.hydrateLiveSession);
@@ -789,7 +951,7 @@ function interruptedDisplayRange(item) { return pinvouSharedtauriSessionsN47342(
       if (!preserveScheduledRunContext) state.scheduledRunContext = null;
       state.scheduledTaskPendingGuide = null;
       notify();
-      return true;
+      return requestToken === sessionSwitchRequestToken && state.activeSessionId === id;
     }
     // 多 session 并发:切换【不再 cancel】旧 session —— 它在自己的 engine 上继续跑,
     // 工作集存进 sessionStates 后台累积。切回来能看到完整(含切走期间产生的)内容。
@@ -820,12 +982,13 @@ function interruptedDisplayRange(item) { return pinvouSharedtauriSessionsN47342(
       await loadMemoryOverview({ rehydratePending: true });
       if (requestToken !== sessionSwitchRequestToken || state.activeSessionId !== id) return false;
       notify();
+      if (requestToken !== sessionSwitchRequestToken || state.activeSessionId !== id) return false;
       reconcileArtifacts(id); // 对账磁盘产物(fire-and-forget)
       return true;
     }
     let saved;
     try {
-      saved = await invoke("load_session", { id });
+      saved = await invoke("load_session", { id: id });
     } catch (e) {
       if (requestToken === sessionSwitchRequestToken) reportSessionSwitchFailure(e, errorScope);
       return false;
@@ -857,9 +1020,9 @@ function interruptedDisplayRange(item) { return pinvouSharedtauriSessionsN47342(
     if (hydrateLiveSession) {
       const liveBuffer = cachedBuffer || freshBuffer();
       loadWorkingSetFrom(liveBuffer);
-      const liveMessages = Array.isArray(state.messages) ? [...state.messages] : [];
-      const liveChatItems = Array.isArray(state.chatItems) ? [...state.chatItems] : [];
-      const liveArtifacts = Array.isArray(state.artifacts) ? [...state.artifacts] : [];
+      const liveMessages = Array.isArray(state.messages) ? state.messages.slice() : [];
+      const liveChatItems = Array.isArray(state.chatItems) ? state.chatItems.slice() : [];
+      const liveArtifacts = Array.isArray(state.artifacts) ? state.artifacts.slice() : [];
       const liveCurrentStreamId = context.currentStreamId;
       const hasLivePresentation = !!state.busy || !!context.currentStreamText || !!context.pendingAssistantText ||
         (Array.isArray(context.pendingAssistantBlocks) && context.pendingAssistantBlocks.length > 0);
@@ -872,7 +1035,6 @@ function interruptedDisplayRange(item) { return pinvouSharedtauriSessionsN47342(
       state.pinvouReviews = pinvouReviews.length ? pinvouReviews : (liveBuffer.pinvouReviews || []);
       state.pinvouSceneEvents = pinvouSceneEvents.length ? pinvouSceneEvents : (liveBuffer.pinvouSceneEvents || []);
       state.steeredMessages = steeredMessages.length ? steeredMessages : (liveBuffer.steeredMessages || []);
-      state.turnTimeline = turnTimeline.length ? turnTimeline : (liveBuffer.turnTimeline || []);
       state.artifacts = filterSessionArtifacts(
         mergeHydratedArtifacts(saved.artifacts, liveArtifacts),
         state.activeSessionId
@@ -881,6 +1043,7 @@ function interruptedDisplayRange(item) { return pinvouSharedtauriSessionsN47342(
       // entries (tool_use not yet in messages); keep them for the later
       // chat:tool_end.
       rerenderFromMessages({ keepLiveToolMeta: true });
+      state.turnTimeline = turnTimeline.length ? turnTimeline : (liveBuffer.turnTimeline || []);
       if (hasLivePresentation) {
         context.currentStreamId = mergeHydratedChatItems(liveChatItems, liveCurrentStreamId);
       } else {
@@ -892,9 +1055,13 @@ function interruptedDisplayRange(item) { return pinvouSharedtauriSessionsN47342(
       sessionStates[id] = freshBuffer();
       // The slow-path disk rehydration bypasses getBuffer; the draft stashed at eviction time must be restored here.
       restoreEvictedSessionDraft(id, sessionStates[id]);
+      // 确认位必须先落缓冲、再经 loadWorkingSetFrom 镜像到 workingSetFromDisk：
+      // preserveInterruptedAssistantPresentation 按该镜像决定中断序号是否落账，
+      // 先镜像后确认会让活动工作集一直持有未确认标记——首载历史后立即中断，
+      // 已确认的序号永远记录不上（#2866 评审三轮冷加载时序）。
+      sessionStates[id].loadedFromDisk = true;
       loadWorkingSetFrom(sessionStates[id]);
       state.messages = Array.isArray(saved.messages) ? saved.messages : [];
-      sessionStates[id].loadedFromDisk = true;
       state.personaEvents = personaEvents;
       state.pinvouReviews = pinvouReviews;
       state.pinvouSceneEvents = pinvouSceneEvents;
@@ -913,11 +1080,14 @@ function interruptedDisplayRange(item) { return pinvouSharedtauriSessionsN47342(
     await loadMemoryOverview({ rehydratePending: true });
     if (requestToken !== sessionSwitchRequestToken || state.activeSessionId !== saved.metadata.id) return false;
     notify();
+    if (requestToken !== sessionSwitchRequestToken || state.activeSessionId !== saved.metadata.id) return false;
     reconcileArtifacts(id); // 对账磁盘产物(修重启/跟踪遗漏导致的面板缺文件)
     return true;
+    } catch (e) { console.error('[DBG switchToSessionInternal]', e && e.message, '| id=', id, '| typeof sessionStates=', typeof sessionStates, '| sessionStates[id]=', sessionStates ? String(sessionStates[id]) : 'N/A'); console.error(e && e.stack || e); return false; }
   }
 
 async function switchToSession(id) { return pinvouSharedtauriSessions().switchToSession(id); }
+
 
   async function openScheduledRunChatOnce(run, task) {
     const sessionId = run && typeof run.sessionId === "string" ? run.sessionId.trim() : "";
@@ -945,7 +1115,7 @@ async function switchToSession(id) { return pinvouSharedtauriSessions().switchTo
       (liveBuffer.queued && liveBuffer.queued.length) ||
       (liveBuffer.thinking && liveBuffer.thinking.active)
     ));
-    const isTerminalRun = ["completed", "failed", "canceled"].includes(runStatus);
+    const isTerminalRun = runStatus === "completed" || runStatus === "failed" || runStatus === "canceled";
     const forceDurableLoad = isTerminalRun && !hasLiveTurn;
     const switched = await switchToSessionInternal(sessionId, true, "scheduled", {
       forceDurableLoad,
@@ -961,10 +1131,10 @@ async function switchToSession(id) { return pinvouSharedtauriSessions().switchTo
     const automationId = (run && run.automationId) || (task && task.id) || null;
     const runId = (run && (run.runId || run.id)) || null;
     state.scheduledRunContext = {
-      sessionId,
-      returnSessionId,
-      automationId,
-      runId,
+      sessionId: sessionId,
+      returnSessionId: returnSessionId,
+      automationId: automationId,
+      runId: runId,
       taskName: (task && task.name) || (run && (run.taskName || run.name)) || "",
       model: (task && task.model) || (run && run.taskModel) || null,
       mode: "yolo",
@@ -974,8 +1144,8 @@ async function switchToSession(id) { return pinvouSharedtauriSessions().switchTo
     if (automationId && runId && runStatus === "completed") {
       try {
         const receipt = await invoke("mark_scheduled_run_viewed", {
-          automationId,
-          runId,
+          automationId: automationId,
+          runId: runId,
         });
         invalidateScheduledTaskReads(automationId);
         applyScheduledRunViewed(automationId, runId, receipt);
@@ -999,13 +1169,32 @@ function recentScheduledRunForSession(id) { return pinvouSharedtauriSessions().r
   // 才渲染返回按钮;只清 active 会卡在「定时路由下的空白页且没有返回按钮」。
   // 清掉之后 currentView 仍是 'scheduled',界面自然落回定时任务列表。
   // 不负责 buffer:删除要丢弃 buffer,收纳要保留 buffer,由调用方各自处理。
-function leaveSessionView(id) { return pinvouSharedtauriSessions().leaveSessionView(id); }
+  function leaveSessionView(id) { return pinvouSharedtauriSessions().leaveSessionView(id); }
 
-function applyDeletedSession(id) { return pinvouSharedtauriSessions().applyDeletedSession(id); }
+  // session:deleted fan-out: applyDeletedSession is the ONE path that
+  // observes every deleted id — list_sessions excludes code-mode sessions
+  // (they are listed by list_codex_acp_sessions), so a slice-diff consumer
+  // never learns a code task was deleted. Feature modules cannot reach into
+  // this module's scope, so the feature-layer consumer (the aux-chat purge
+  // wiring) registers a listener here instead of the sessions domain pushing.
+  const sessionDeletedListeners = new Set();
+  function onSessionDeleted(listener) { return pinvouSharedtauriSessions().onSessionDeleted(listener); }
+  function applyDeletedSession(id) { return pinvouSharedtauriSessions().applyDeletedSession(id); }
 
-function applyWorkspaceReboundMark(payload) { return pinvouSharedtauriSessions().applyWorkspaceReboundMark(payload); }
-
-function onSessionDeleted(listener) { return pinvouSharedtauriSessions().onSessionDeleted(listener); }
+  // Stamps the workspace_rebound mark the rebind command emits for the
+  // sessions whose persisted artifact paths its lanes rebased (rebound,
+  // failed AND post-busy ids — review #463 round-10 Major 2 + round-B
+  // Major 1). The mark carries the rebind geometry as an ordered SEGMENT
+  // CHAIN consumed by bridge/artifact-tracker.js (rebaseArtifactPathsForRebind
+  // / sessionRecentlyRebound): the reconcile's stale-absolute heal arm and
+  // the wholesale artifact saves are gated on it, so a chat turn's buffer
+  // save cannot durably revert the backend rebase. Chained rebinds APPEND a
+  // segment (A→B then B→C); an identical retry of the last segment only
+  // refreshes the view-heal window. Marks are memory-only and never pruned —
+  // the save transform is prefix-exact and must outlive the reconcile window
+  // for the whole process lifetime (a restart starts from the already-rebased
+  // JSON with no marks).
+  function applyWorkspaceReboundMark(payload) { return pinvouSharedtauriSessions().applyWorkspaceReboundMark(payload); }
 
   if (typeof listen === "function") {
     listen("session:deleted", function (event) {
@@ -1062,7 +1251,7 @@ function onSessionDeleted(listener) { return pinvouSharedtauriSessions().onSessi
     try {
       // 后端按 SessionKind 分发:定时运行会话在 delete_session 里联动删除
       // 该次 Session、Run 与底座 Task,任务定义与共享工作间保留。
-      await invoke("delete_session", { id });
+      await invoke("delete_session", { id: id });
       // 复用远端事件与本地操作的统一清理路径，并保留批量操作所需的结果语义。
       return applyDeletedSession(id);
     } catch (e) {
@@ -1071,9 +1260,57 @@ function onSessionDeleted(listener) { return pinvouSharedtauriSessions().onSessi
     }
   }
 
-async function renameSession(id, title) { return pinvouSharedtauriSessions().renameSession(id, title); }
+  async function renameSession(id, title) {
+    invalidateScheduledRecentRunsForSession(id);
+    try {
+      await invoke("rename_session", { id: id, title: title });
+      const s = state.sessions.find(function (s) { return s.id === id; });
+      if (s) s.title = title;
+      state.scheduledTaskRecentRuns = (state.scheduledTaskRecentRuns || []).map(function (run) {
+        return run && run.sessionId === id ? Object.assign({}, run, { sessionTitle: title }) : run;
+      });
+      delete personaPlaceholderTitles[id]; // 用户主动命名后不再算卡牌占位,不被对话覆盖
+      notify();
+    } catch (e) {
+      console.warn("rename failed", e);
+    }
+  }
 
-async function toggleSessionPinned(id, pinned) { return pinvouSharedtauriSessions().toggleSessionPinned(id, pinned); }
+
+  async function toggleSessionPinned(id, pinned) {
+    invalidateScheduledRecentRunsForSession(id);
+    const s = state.sessions.find(function (s) { return s.id === id; });
+    const scheduledRun = recentScheduledRunForSession(id);
+    const prev = s ? !!s.pinned : false;
+    const prevPinnedAt = s ? s.pinned_at : null;
+    const previousRunPinned = scheduledRun ? !!scheduledRun.pinned : false;
+    const previousRunPinnedAt = scheduledRun ? scheduledRun.pinnedAt : null;
+    if (s) {
+      s.pinned = !!pinned;
+      s.pinned_at = pinned ? new Date().toISOString() : null;
+    }
+    if (scheduledRun) {
+      scheduledRun.pinned = !!pinned;
+      scheduledRun.pinnedAt = pinned ? new Date().toISOString() : null;
+    }
+    notify();
+    try {
+      await invoke("set_session_pinned", { id: id, pinned: !!pinned });
+      await refreshHistoryList();
+    } catch (e) {
+      if (s) {
+        s.pinned = prev;
+        s.pinned_at = prevPinnedAt;
+      }
+      if (scheduledRun) {
+        scheduledRun.pinned = previousRunPinned;
+        scheduledRun.pinnedAt = previousRunPinnedAt;
+      }
+      console.warn("set_session_pinned failed", e);
+      await refreshHistoryList();
+    }
+  }
+
 
   // One-click full session log export: the backend opens the native save
   // dialog and packs the full-fidelity session record (system prompt, all
@@ -1086,62 +1323,150 @@ async function toggleSessionPinned(id, pinned) { return pinvouSharedtauriSession
     return invoke("export_session", { id, defaultName, includeArtifacts: true });
   }
 
-async function archiveSession(id) { return pinvouSharedtauriSessions().archiveSession(id); }
+  async function archiveSession(id) {
+    invalidateScheduledRecentRunsForSession(id);
+    const idx = state.sessions.findIndex(function (s) { return s.id === id; });
+    if (idx < 0) {
+      // 定时运行会话不在 state.sessions;收起 = 从侧边栏记录移除,进设置页归档列表。
+      const scheduledRun = recentScheduledRunForSession(id);
+      // Codex 等独立会话也不在 state.sessions；交给后端判定并刷新统一历史列表。
+      if (!scheduledRun) {
+        try {
+          await invoke("set_session_archived", { id: id, archived: true });
+          await refreshHistoryList();
+          return true;
+        } catch (e) {
+          console.warn("set_session_archived failed", e);
+          return false;
+        }
+      }
+      const previousRuns = state.scheduledTaskRecentRuns || [];
+      const wasViewingRun = state.activeSessionId === id;
+      const previousContext = state.scheduledRunContext;
+      // 归档等待期间的导航 token：失败回滚时「activeSessionId === null」不足以
+      // 证明无新导航——用户再进草稿也保持 null（enterDraft 只推进 token），
+      // 仅 token 未前移才允许把 active 拽回归档会话（三审 P1）。
+      const navToken = sessionSwitchRequestToken;
+      // 与普通会话收纳同语义:保留 buffer(还能从设置页还原后重开),但要离开当前视图。
+      if (wasViewingRun) saveWorkingSetTo(getBuffer(id));
+      state.scheduledTaskRecentRuns = previousRuns.filter(function (run) {
+        return !run || run.sessionId !== id;
+      });
+      leaveSessionView(id);
+      notify();
+      try {
+        await invoke("set_session_archived", { id: id, archived: true });
+        await refreshHistoryList();
+        return true;
+      } catch (e) {
+        state.scheduledTaskRecentRuns = previousRuns;
+        // 回滚 active 仅当用户没有新导航（leaveSessionView 已置 null）：
+        // await 期间切到别的会话/再进草稿都不得劫持 active（审计、三审 P1）。
+        if (wasViewingRun && state.activeSessionId === null
+            && navToken === sessionSwitchRequestToken) {
+          // active 与 scheduledRunContext 必须成对回滚,否则会落到
+          // 「active 有值但 context 空」的错位态(界面回任务列表却仍持有会话)。
+          state.activeSessionId = id;
+          state.scheduledRunContext = previousContext;
+          loadWorkingSetFrom(getBuffer(id));
+        }
+        console.warn("set_session_archived failed", e);
+        notify();
+        return false;
+      }
+    }
+    const s = state.sessions[idx];
+    const archived = Object.assign({}, s, { archived: true, archived_at: new Date().toISOString(), pinned: false, pinned_at: null });
+    const wasActive = state.activeSessionId === id;
+    // 与 scheduled 分支同源：失败回滚须以导航 token 证明「无新导航」——
+    // 归档等待期间再进草稿 activeSessionId 仍为 null（三审 P1）。
+    const navToken = sessionSwitchRequestToken;
+    if (wasActive) saveWorkingSetTo(getBuffer(id));
+    state.sessions.splice(idx, 1);
+    state.archivedSessions = [archived].concat((state.archivedSessions || []).filter(function (x) { return x.id !== id; }));
+    leaveSessionView(id);
+    notify();
+    try {
+      await invoke("set_session_archived", { id: id, archived: true });
+      await refreshHistoryList();
+      return true;
+    } catch (e) {
+      state.sessions.splice(idx, 0, s);
+      state.archivedSessions = (state.archivedSessions || []).filter(function (x) { return x.id !== id; });
+      // 回滚 active 仅当用户没有新导航（leaveSessionView 已置 null）：
+      // await 期间切到别的会话/再进草稿都不得劫持 active（审计、三审 P1）。
+      if (wasActive && state.activeSessionId === null
+          && navToken === sessionSwitchRequestToken) {
+        state.activeSessionId = id;
+        loadWorkingSetFrom(getBuffer(id));
+      }
+      console.warn("set_session_archived failed", e);
+      notify();
+      return false;
+    }
+  }
 
-async function restoreArchivedSession(id) { return pinvouSharedtauriSessions().restoreArchivedSession(id); }
+
+  async function restoreArchivedSession(id) { return pinvouSharedtauriSessions().restoreArchivedSession(id); }
 
     return {
-      freshBuffer,
-      getBuffer,
-      isProtectedScheduledBuffer,
-      pruneScheduledSessionBuffers,
-      touchSessionBuffer,
-      purgeSessionBuffer,
-      registerScheduledRunOwner,
-      scheduledRunOwnerVisibleRank,
-      scheduledRunOwnerPriority,
-      pruneScheduledRunSessionOwners,
-      isScheduledRunTerminal,
-      rememberScheduledRunOwner,
-      scheduledRunBuffer,
-      markScheduledInitialTurnActive,
-      markScheduledInitialTurnTerminal,
-      beginScheduledOpenActivation,
-      rollbackScheduledOpenActivation,
-      saveWorkingSetTo,
-      loadWorkingSetFrom,
-      hydrateWorkingSetFromSaved,
-      ensureSessionBufferLoaded,
-      switchActiveTo,
-      refreshHistoryList,
-      enterDraft,
-      createNewSession,
+      freshBuffer: freshBuffer,
+      getBuffer: getBuffer,
+      isProtectedScheduledBuffer: isProtectedScheduledBuffer,
+      pruneScheduledSessionBuffers: pruneScheduledSessionBuffers,
+      touchSessionBuffer: touchSessionBuffer,
+      purgeSessionBuffer: purgeSessionBuffer,
+      registerScheduledRunOwner: registerScheduledRunOwner,
+      scheduledRunOwnerVisibleRank: scheduledRunOwnerVisibleRank,
+      scheduledRunOwnerPriority: scheduledRunOwnerPriority,
+      isProtectedScheduledRunOwner: isProtectedScheduledRunOwner,
+      pruneScheduledRunSessionOwner: pruneScheduledRunSessionOwner,
+      pruneScheduledRunSessionOwners: pruneScheduledRunSessionOwners,
+      isScheduledRunTerminal: isScheduledRunTerminal,
+      rememberScheduledRunOwner: rememberScheduledRunOwner,
+      scheduledRunBuffer: scheduledRunBuffer,
+      markScheduledInitialTurnActive: markScheduledInitialTurnActive,
+      markScheduledInitialTurnTerminal: markScheduledInitialTurnTerminal,
+      beginScheduledOpenActivation: beginScheduledOpenActivation,
+      rollbackScheduledOpenActivation: rollbackScheduledOpenActivation,
+      saveWorkingSetTo: saveWorkingSetTo,
+      loadWorkingSetFrom: loadWorkingSetFrom,
+      hydrateWorkingSetFromSaved: hydrateWorkingSetFromSaved,
+      ensureSessionBufferLoaded: ensureSessionBufferLoaded,
+      switchActiveTo: switchActiveTo,
+      refreshHistoryList: refreshHistoryList,
+      enterDraft: enterDraft,
+      createNewSession: createNewSession,
+      materializeSession: materializeSession,
+      // #484 draft-workspace trio: shorthand pins the wiring contract
+      // (tests/workspace_picker_wiring.test.mjs round-18 M3).
       setDraftWorkspace,
       pickDraftWorkspace,
       rememberDraftWorkspaceRecent,
-      getSessionWorkspaceBinding,
-      ensureSession,
-      reportSessionSwitchFailure,
-      hydratedMessageKey,
-      mergeHydratedMessages,
-      mergeHydratedArtifacts,
-      hydratedChatItemKey,
-      mergeHydratedChatItems,
-      switchToSessionInternal,
-      switchToSession,
-      openScheduledRunChatOnce,
-      openScheduledRunChat,
-      exitScheduledRunChat,
-      recentScheduledRunForSession,
-      leaveSessionView,
-      applyDeletedSession,
-      onSessionDeleted,
-      deleteSession,
-      renameSession,
-      toggleSessionPinned,
-      archiveSession,
-      restoreArchivedSession,
-      exportSessionArchive
+      getSessionWorkspaceBinding: getSessionWorkspaceBinding,
+      ensureSession: ensureSession,
+      reportSessionSwitchFailure: reportSessionSwitchFailure,
+      hydratedMessageKey: hydratedMessageKey,
+      mergeHydratedMessages: mergeHydratedMessages,
+      mergeHydratedArtifacts: mergeHydratedArtifacts,
+      hydratedChatItemKey: hydratedChatItemKey,
+      mergeHydratedChatItems: mergeHydratedChatItems,
+      switchToSessionInternal: switchToSessionInternal,
+      switchToSession: switchToSession,
+      openScheduledRunChatOnce: openScheduledRunChatOnce,
+      openScheduledRunChat: openScheduledRunChat,
+      exitScheduledRunChat: exitScheduledRunChat,
+      recentScheduledRunForSession: recentScheduledRunForSession,
+      leaveSessionView: leaveSessionView,
+      applyDeletedSession: applyDeletedSession,
+      applyWorkspaceReboundMark: applyWorkspaceReboundMark,
+      onSessionDeleted: onSessionDeleted,
+      deleteSession: deleteSession,
+      renameSession: renameSession,
+      toggleSessionPinned: toggleSessionPinned,
+      archiveSession: archiveSession,
+      restoreArchivedSession: restoreArchivedSession,
+      exportSessionArchive: exportSessionArchive
     };
   };
 })(window);

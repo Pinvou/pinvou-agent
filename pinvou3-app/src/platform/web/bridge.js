@@ -1425,7 +1425,121 @@ function isScheduledRunSession(sid) { return pinvouSharedweb().isScheduledRunSes
 
   // Transcript persistence is authoritative in Rust. The UI only persists the
   // presentation-side artifact index and derives the optional auto-title.
-  async function persistMessagesFor(sid) { return pinvouSharedweb().persistMessagesFor(sid); }
+  async function persistMessagesFor(sid) {
+    if (!sid) return;
+    if (isScheduledRunSession(sid)) return;
+    // 代码会话（品悟原生/ACP）不在 list_sessions 里：它不是桥接聊天会话——
+    // 消息由后端 persist_chat_engine_state 持久化、标题由后端自动命名管理。
+    // 跳过产物索引与自动重命名：meta 缺失时 msgs 会错读 active 聊天 state 的
+    // 首条用户消息，把别的会话文本命名到代码会话上。正常聊天会话经
+    // ensureSession 创建后即 refreshHistoryList 入列，!meta 只会命中非桥接会话。
+    var meta = state.sessions.find(function (s) { return s.id === sid; });
+    if (!meta) return;
+    var buf = sid === state.activeSessionId ? null : sessionStates[sid];
+    var msgs = buf ? buf.messages : state.messages;
+    var arts = filterSessionArtifacts(buf ? buf.artifacts : state.artifacts, sid);
+    if (buf) buf.artifacts = arts;
+    else state.artifacts = arts;
+    try {
+      try { await invoke("save_session_artifacts", { id: sid, paths: rebaseArtifactPathsForRebind(sid, arts.map(function (a) { return a.path; })) }); } catch (_) {}
+      if (isDefaultChatTitle(meta.title) || personaPlaceholderTitles[sid] === meta.title) {
+        // 自动命名以持久状态为准（round-14 评审 P2）：缓存 meta 可能落后——
+        // 另一端已保存 composer 题名（或用户手工改名）而本端列表未刷新时，
+        // 按缓存默认名推导的标题会把已保存的正确题名覆盖回去（rename_session
+        // 会真正写回）。落笔前重读持久标题：权威非默认即同步缓存并跳过。
+        //
+        // 资格通过即固定比较基线（2026-11-28 评审 P2）：meta 与列表缓存是同一
+        // 对象——refreshHistoryList 失败时 catch 分支保留原数组（同一批对象），
+        // 等待窗口内落下的手工改名会把它原地更新（renameSession 直接写
+        // s.title）。收养判定与 CAS 期望值若继续读 meta.title，读到的是改名后
+        // 的新值：两边相等让自动命名继续，且新手工标题恰好成为条件写的期望
+        // 值，写入成功即覆盖用户刚保存的标题。改为快照资格检查时的标题，刷新
+        // 后按快照复核：快照≠刷新值即收养跳过；刷新失败退回快照做期望值，后
+        // 端已落下的改名必然让 CAS 失配，自动命名放弃并收养持久真值。
+        var cachedTitle = meta.title;
+        var persistedTitle = null;
+        try {
+          await refreshHistoryList();
+          var freshMeta = (state.sessions || []).find(function (s) { return s.id === sid; });
+          if (freshMeta) persistedTitle = freshMeta.title;
+        } catch (_) {}
+        // 占位名（卡牌/人格占位）本身要被首发正文替换（2026-11-27 评审 P2）：
+        // 持久标题若仍是本端占位名（无他端落笔），继续走占位转换；仅当持久
+        // 标题是另一端已保存的非占位题名（≠资格检查时的本地缓存）时才收养并
+        // 跳过。
+        if (persistedTitle != null && !isDefaultChatTitle(persistedTitle) && persistedTitle !== cachedTitle) {
+          meta.title = persistedTitle;
+          delete personaPlaceholderTitles[sid];
+          return;
+        }
+        // 自动标题复用展示层过滤：内部信封/子智能体交接不参与命名，避免 XML 痕迹进
+        // sidebar。hideInternalEnvelope=true 剥离 turn_meta/system-reminder 元数据块，
+        // 否则普通消息的标题会拼入尾随 turn_meta（引擎持久化为独立 text block）。
+        var titleText = "";
+        msgs.some(function (message) {
+          if (!message || message.role !== "user") return false;
+          // The session-mention injection block (the ## Referenced chats contract
+          // at the head of a message) is not user body text and never feeds
+          // auto-titling; the single source of the contract parsing is
+          // features/chat/session-mention.js (published via the window global —
+          // classic-script bridges do not import features back).
+          // The received cross-session message block (features/messaging
+          // delivery of send_message_to_session) is stripped OUTERMOST first —
+          // the sender block wraps the body and the body may itself start with
+          // a mention block; the order matches chat.rs's
+          // first_send_title_source and UserBubble's parse order.
+          titleText = userMessageDisplayText(message.content || [], true);
+          // 场景路由载荷是最外层包装（场景生产者包裹 composer 原文）：跨端占位
+          // 转换消费的持久消息是包装后的路由载荷，先解包取回 composer 原文，
+          // 否则提示词片段会进侧栏标题（2026-11-27 评审 P2，与 chat.rs
+          // auto_title_source 消费 title_text 同语义）。题名源解析同时剥掉
+          // 权威转写末尾的附件 JSON 行（载荷以其结尾会让逐字节互逆失败），
+          // 并带回首附件名：正文为空（纯附件/仅引用+附件）时标题取首附件名，
+          // 与 chat.rs 的 fallback 同语义（2026-11-27 评审 P2）。识别为场景
+          // 包装但解不开（旧版本文案、无场景提示）时本条不参与命名并停止
+          // 搜索——保留原标题，分隔线与指引残段不得存成标题。
+          var titleAttachmentName = "";
+          var sceneTitleParser = window.__PINVOU_SCENE_PAYLOAD__ && window.__PINVOU_SCENE_PAYLOAD__.sceneTitleSource;
+          if (sceneTitleParser) {
+            var sceneTitle = sceneTitleParser(titleText);
+            if (!sceneTitle) { titleText = ""; return true; }
+            titleAttachmentName = sceneTitle.attachmentNames[0] || "";
+            titleText = sceneTitle.text;
+          }
+          var splitMessage = window.__PINVOU_SESSION_MESSAGE__ && window.__PINVOU_SESSION_MESSAGE__.splitSessionMessageBlock;
+          if (splitMessage) titleText = splitMessage(titleText).text.trim();
+          var splitMention = window.__PINVOU_SESSION_MENTION__ && window.__PINVOU_SESSION_MENTION__.splitSessionMentionBlock;
+          if (splitMention) titleText = splitMention(titleText).text.trim();
+          if (!titleText && titleAttachmentName) titleText = titleAttachmentName;
+          return !!titleText;
+        });
+        if (titleText) {
+          var newTitle = titleText.slice(0, 20);
+          // 自动落笔走条件写（2026-11-27 评审 P2）：以最近读到的持久标题为期望值
+          // 做 CAS——列表刷新失败时退回资格检查时的快照名（2026-11-28 评审 P2：
+          // meta.title 可能已被等待窗口内的手工改名原地更新，不得作为期望值），
+          // 读取与落笔之间落下的手工改名/另一端题名不会被无条件覆盖；CAS 失败
+          // 即放弃本次写入并收养持久真值。
+          var landed = await invoke("rename_session", {
+            id: sid,
+            title: newTitle,
+            expectedTitle: persistedTitle != null ? persistedTitle : cachedTitle,
+          });
+          if (landed !== false) {
+            meta.title = newTitle;
+            delete personaPlaceholderTitles[sid]; // 已被对话内容命名,卸下占位标记
+          } else {
+            delete personaPlaceholderTitles[sid];
+            try {
+              await refreshHistoryList();
+              var fresh = (state.sessions || []).find(function (s) { return s.id === sid; });
+              if (fresh) meta.title = fresh.title;
+            } catch (_) {}
+          }
+        }
+      }
+    } catch (e) { console.warn("persist failed", e); }
+  }
 
   async function reconcileRemoteTurn(sid) {
     if (!sid) return true;
