@@ -110,6 +110,27 @@ pub struct WebAccessStatus {
     pub last_error_code: Option<String>,
 }
 
+/// 事件通道的瘦身视图(round-8 复审 P2):`web_access:status` 事件载荷剥掉
+/// token 载体字段——`url`(内嵌 `token=` 片段)、`qr_data_url`(同一配对 URL
+/// 的二维码)与 `endpoint_id`。事件分发是"发送端按 label 寻址"(emit_to),
+/// 接收方无法校验来源;配对凭据只保留在 `web_access_status` invoke 路径上
+/// ——那里有 `require_main_webview` 的调用方校验,只有主 WebView 拿得到
+/// 全量。事件只承担"状态有变化"的信号职责,前端收到后自行走 invoke 拉取。
+pub fn event_view(status: &WebAccessStatus) -> WebAccessStatus {
+    WebAccessStatus {
+        active: status.active,
+        endpoint_id: None,
+        url: None,
+        qr_data_url: None,
+        status: status.status.clone(),
+        relay_url: String::new(),
+        web_client_connected: status.web_client_connected,
+        host_workspace_authorized: status.host_workspace_authorized,
+        last_error: status.last_error.clone(),
+        last_error_code: status.last_error_code.clone(),
+    }
+}
+
 impl std::fmt::Debug for WebAccessStatus {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
@@ -176,6 +197,11 @@ mod tests {
     }
 
     #[test]
+    fn protocol_version_is_v2() {
+        assert_eq!(PROTOCOL_VERSION, 2);
+    }
+
+    #[test]
     fn config_debug_output_never_contains_plaintext_credentials() {
         let config = WebAccessConfig {
             relay_url: "wss://example.test/ws".into(),
@@ -236,5 +262,58 @@ mod tests {
             "status debug must redact url/qr: {rendered}"
         );
         assert!(rendered.contains("[redacted]"));
+    }
+
+    /// 事件瘦身视图钉(round-8 复审 P2):`event_view` 必须剥掉全部 token
+    /// 载体字段(url/qr_data_url/endpoint_id),且序列化结果不含配对 URL
+    /// 原文——事件分发接收方无法校验来源,凭据只允许留在
+    /// `require_main_webview` 门后的 invoke 路径。
+    #[test]
+    fn event_view_strips_every_pairing_credential() {
+        let token = "browser-token-secret-value";
+        let status = WebAccessStatus {
+            active: true,
+            endpoint_id: Some("ep_123".into()),
+            url: Some(format!("https://relay.test/pinvou3/remote/#token={token}")),
+            qr_data_url: Some(format!("data:image/png;base64,{token}")),
+            status: WebAccessStatusKind::WebClientConnected,
+            relay_url: "wss://relay.test/ws".into(),
+            web_client_connected: true,
+            host_workspace_authorized: true,
+            last_error: None,
+            last_error_code: None,
+        };
+        let view = event_view(&status);
+        assert!(
+            view.url.is_none(),
+            "event view must not carry the pairing URL"
+        );
+        assert!(
+            view.qr_data_url.is_none(),
+            "event view must not carry the QR"
+        );
+        assert!(
+            view.endpoint_id.is_none(),
+            "event view must not carry the endpoint id"
+        );
+        assert!(
+            view.relay_url.is_empty(),
+            "event view must not carry the relay url"
+        );
+        // 非敏感指示字段原样保留:前端据此维持桌面指示与远端状态同步。
+        assert!(view.active);
+        assert_eq!(view.status, WebAccessStatusKind::WebClientConnected);
+        assert!(view.web_client_connected);
+        assert!(view.host_workspace_authorized);
+        // 序列化层面的终验:载荷字符串不得含 token/配对 URL/中继地址原文。
+        let json = serde_json::to_string(&view).expect("serialize event view");
+        assert!(
+            !json.contains(token),
+            "event payload must not carry the token: {json}"
+        );
+        assert!(
+            !json.contains("relay.test"),
+            "event payload must not carry the pairing/relay origin: {json}"
+        );
     }
 }

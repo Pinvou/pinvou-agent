@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 
 use deepseek_tui::tools::spec::{ToolCapability, ToolContext, ToolError, ToolResult, ToolSpec};
 
+use crate::features::marketplace;
 use crate::features::marketplace::skill_marketplace::SkillMarketplaceManager;
 use crate::platform::credential_store::{
     CredentialReference, CredentialStore, SystemCredentialStore, redact_secret,
@@ -343,7 +344,7 @@ fn ima_connect_sync_with_store<S: CredentialStore>(
     // The sync itself skips known bundles, so a reconnect of the
     // already-installed ima skill never re-runs the consent write and
     // never needs the lock.
-    crate::features::marketplace::scope::sync_deny_all_scopes_after_install(IMA_SKILL_ID)?;
+    marketplace::scope::sync_deny_all_scopes_after_install(IMA_SKILL_ID)?;
 
     let previous_client_id = store.get(&client_id_ref()).map_err(|e| e.user_message())?;
     let previous_api_key = store.get(&api_key_ref()).map_err(|e| e.user_message())?;
@@ -467,7 +468,7 @@ mod tests {
     /// still works (the DenyAll sync then requires a real write). Routes onto
     /// the canonical seed helper in scope.rs.
     fn init_code_scope(ids: &[&str]) {
-        crate::features::marketplace::scope::seed_initialized_code_scope_for_test(ids);
+        marketplace::scope::seed_initialized_code_scope_for_test(ids);
     }
 
     #[test]
@@ -492,7 +493,7 @@ mod tests {
             // Initialize the code scope (makes the DenyAll sync a required
             // write), then make the lock file unopenable so the sync refuses.
             init_code_scope(&["seed-bundle"]);
-            crate::features::marketplace::scope::break_scope_lock_for_test();
+            marketplace::scope::break_scope_lock_for_test();
 
             let error =
                 ima_connect_sync_with_store("client-v2".to_string(), "key-v2".to_string(), &store)
@@ -543,7 +544,7 @@ mod tests {
             // Initialize the code scope (ima stays absent = enabled), then
             // break the lock to prove the reconnect needs no scope write.
             init_code_scope(&["seed-bundle"]);
-            crate::features::marketplace::scope::break_scope_lock_for_test();
+            marketplace::scope::break_scope_lock_for_test();
 
             ima_connect_sync_with_store("client-v2".to_string(), "key-v2".to_string(), &store)
                 .expect("a known bundle's reconnect must not need the consent-gate write");
@@ -562,11 +563,9 @@ mod tests {
                 "the reconnected skill must still be on disk"
             );
             assert!(
-                !crate::features::marketplace::load_disabled_bundles_for(
-                    crate::features::marketplace::ConnectorScope::Code
-                )
-                .iter()
-                .any(|id| id == "ima"),
+                !marketplace::load_disabled_bundles_for(marketplace::ConnectorScope::Code)
+                    .iter()
+                    .any(|id| id == "ima"),
                 "the reconnect must not re-deny the enabled skill"
             );
         });
@@ -653,17 +652,15 @@ mod tests {
             ima_logout_sync_with_store(&store).expect("a vacuous logout must succeed");
 
             assert!(
-                crate::features::marketplace::scope::load_disabled_bundles_for(
-                    crate::features::marketplace::ConnectorScope::Code
-                )
-                .contains(&"ima".to_string()),
+                marketplace::scope::load_disabled_bundles_for(marketplace::ConnectorScope::Code)
+                    .contains(&"ima".to_string()),
                 "a vacuous logout must not strip the deny-first entry"
             );
 
             // Phase 2: failed uninstall — make the bundle store unreadable
             // (bundles.json becomes a directory, so the uninstall's
             // fail-closed read refuses).
-            let bundles_json = crate::features::marketplace::store::BundleStore::new().file_path();
+            let bundles_json = marketplace::store::BundleStore::new().file_path();
             if bundles_json.is_file() {
                 std::fs::remove_file(&bundles_json).unwrap();
             }
@@ -673,10 +670,8 @@ mod tests {
                 .expect("logout must still succeed when only the skill teardown fails");
 
             assert!(
-                crate::features::marketplace::scope::load_disabled_bundles_for(
-                    crate::features::marketplace::ConnectorScope::Code
-                )
-                .contains(&"ima".to_string()),
+                marketplace::scope::load_disabled_bundles_for(marketplace::ConnectorScope::Code)
+                    .contains(&"ima".to_string()),
                 "a failed uninstall must keep the deny entries (fail-closed)"
             );
         });
@@ -696,10 +691,8 @@ mod tests {
                 .expect("a fresh connect must succeed while the lock works");
 
             assert!(
-                crate::features::marketplace::scope::load_disabled_bundles_for(
-                    crate::features::marketplace::ConnectorScope::Code,
-                )
-                .contains(&"ima".to_string()),
+                marketplace::scope::load_disabled_bundles_for(marketplace::ConnectorScope::Code,)
+                    .contains(&"ima".to_string()),
                 "the fresh connect must register the deny-first entry"
             );
             assert_eq!(

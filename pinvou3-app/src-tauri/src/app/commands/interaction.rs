@@ -103,6 +103,9 @@ pub async fn set_mode_default(
 
 // ===================== 卡片池: 专家面具 =====================
 
+/// 列出全部专家卡的**摘要**（不含 body，~200 卡）。前端进卡片池拉一次缓存。
+/// Side B: body 太大（~6K 字/张），不随 list 下发，加持/详情时按需取。
+
 /// 用户在 composer chip 选 Plan：设 mode=Plan。
 /// 下一条 chat 消息带 mode=Plan 发送，底座自动切只读工具集 + ReadOnly sandbox。
 #[tauri::command]
@@ -212,15 +215,80 @@ pub async fn accept_plan(
             .session_roots(&session_id)
             .map_err(|error| format!("解析会话根失败: {error:#}"))?;
         checkpoint_ledger_root = Some(roots.ledger.clone());
-        created_snapshot_id = super::checkpoints::create_turn_checkpoint(
-            store.inner(),
-            &session_id,
-            roots.ledger,
-            roots.execution,
-            display_content.clone(),
-            "accept_plan",
-        )
+        let store_count = store.inner().clone();
+        let sid_count = session_id.clone();
+        let checkpoint_ledger = roots.ledger.clone();
+        let checkpoint_execution = roots.execution.clone();
+        let label = display_content.clone();
+        let snapshot = tauri::async_runtime::spawn_blocking(move || {
+            if !crate::features::code_checkpoints::execution_root_within_snapshot_budget(
+                &checkpoint_execution,
+                &checkpoint_ledger,
+            ) {
+                return Ok(None);
+            }
+            // turn 序号用底座 era 口径计数（count_user_turns /
+            // user_turn_prompt_indices；tool_result 不计入），
+            // 计数失败（会话加载失败等）登记 None，前端按顺序兜底对齐。会话 JSON
+            // 读取是阻塞 IO，与快照同驻 spawn_blocking。
+            // 已知残留（mixed vintage）：turn 序号在落账时按**当时**的计数口径
+            // 盖戳且不随加载重算——本 PR 之前落账的旧戳按单消息口径计数，此后
+            // 按 era 口径计数。含「用户粘贴的压缩摘要头」的 post-provenance
+            // 历史里旧戳比 era 位置低一档：目标点查不到快照时退化为「仅回退
+            // 对话」（conversationOnly），undo 计数对不上时 fail-closed 禁用——
+            // 失败方向安全，但该场景的重放/回退体验有损；根治是快照重算或序号
+            // 下发，见 fork.rs 模块文档的残留清单。
+            //
+            // 第三条失败臂（review r2，同一残留家族）：前端跳过粘贴头轮次、
+            // 后端 era 计数包含它 → 检索表 first-wins 会把「点按粘贴头之后的
+            // 轮次」解析到**粘贴头那轮的快照**——恢复的代码与对话内部一致
+            // （同一边界），但比点击点早一轮：被静默丢弃的那轮可能含助手文件
+            // 编辑。此臂不 fail-closed、也不报错，只能靠这份文字披露；根治同上
+            // （后端下发序号后三臂同时消失）。
+            let turn_number = store_count
+                .load(&sid_count)
+                .map(|session| {
+                    crate::features::code_checkpoints::count_user_turns(&session.messages) + 1
+                })
+                .ok();
+            crate::features::code_checkpoints::create_checkpoint(
+                &checkpoint_ledger,
+                &checkpoint_execution,
+                turn_number,
+                crate::features::code_checkpoints::CheckpointKind::Turn,
+                &label,
+            )
+            .map(Some)
+        })
         .await;
+        created_snapshot_id = match snapshot {
+            Ok(Ok(Some(meta))) => Some(meta.id),
+            Ok(Ok(None)) => {
+                log::info!(
+                    "[pinvou3][accept_plan] checkpoint skipped sid={session_id}: execution root over snapshot size budget or not fully readable (see earlier checkpoint estimate log)"
+                );
+                None
+            }
+            Ok(Err(error)) => {
+                // git alias 冲突：与 chat.rs 同款 error 级显式上报（评审 M1）。
+                if format!("{error:#}").contains("alias") {
+                    log::error!(
+                        "[pinvou3][accept_plan] checkpoint failed (git alias conflict, session has no rewind entries) sid={session_id}: {error:#}"
+                    );
+                } else {
+                    log::warn!(
+                        "[pinvou3][accept_plan] checkpoint failed sid={session_id}: {error:#}"
+                    );
+                }
+                None
+            }
+            Err(error) => {
+                log::warn!(
+                    "[pinvou3][accept_plan] checkpoint task failed sid={session_id}: {error}"
+                );
+                None
+            }
+        };
     }
     let plan_claim = match store.claim_pending_plan(&session_id, &plan_id) {
         Ok(claim) => claim,
@@ -259,7 +327,22 @@ pub async fn accept_plan(
         accept_plan_instruction(&plan_markdown),
         super::multiagent::MatchSource(&plan_markdown),
     );
-    crate::features::assistant::timing::start_turn(&session_id);
+    // 接受计划是一条追加发送的用户消息:落在会话记录末尾,该下标作为在飞轮次的锚点。
+    let timing_turn_id = super::sessions::start_turn_anchored(
+        &store,
+        &session_id,
+        |messages| Some(messages.len()),
+        false,
+    );
+    // 预约 epoch 冻结在 reserve 时刻(reserve 在登记之前,见上方 reserve_turn
+    // 早退),紧跟登记绑定、不跨 await:未提交认领按同一 epoch 精确收口本条目,
+    // 提交令牌也按同一 epoch 反向绑定(与 chat.rs / memory.rs 同一口径,
+    // 2026-11-26 review 指控 3 二轮:接受计划的路径此前漏绑,收口只能落队尾)。
+    crate::features::assistant::timing::bind_turn_epoch(
+        &session_id,
+        &timing_turn_id,
+        reservation.generation(),
+    );
     if let Err(error) = pool
         .send_reserved_user_message(
             &session_id,
@@ -273,8 +356,9 @@ pub async fn accept_plan(
         )
         .await
     {
-        crate::features::assistant::timing::finish_turn(
+        crate::features::assistant::timing::finish_turn_by_id(
             &session_id,
+            &timing_turn_id,
             "send_error",
             Some(&format!("{error:#}")),
         );
@@ -373,6 +457,51 @@ pub async fn set_super_permission(
 // 修法 D 删除了 revise_plan 命令.
 // 用户点 [✏️ 改改] 时前端走 CodeWhale 底座做法:不切 phase, 仅 input 预填"修订方案:"前缀.
 // phase 保持 Ready, 下一条 chat 触发的 Ready reminder 已包含"用户发新消息=隐式修订"语义.
+
+#[cfg(test)]
+mod accept_plan_timing_tests {
+    /// 接受计划的登记必须紧跟预约 epoch 绑定(2026-11-26 review 指控 3 二轮):
+    /// 该路径此前漏绑,未提交认领与提交令牌都只能落队尾——并发登记窗口里
+    /// 队尾可能属于别的轮次。绑定必须位于登记之后、发送 await 之前。
+    #[test]
+    fn accept_plan_binds_the_reservation_epoch_right_after_registration() {
+        let source = include_str!("interaction.rs");
+        let start = source
+            .find("pub async fn accept_plan(")
+            .expect("accept_plan must exist");
+        let body = &source[start..];
+        let end = [
+            "\n#[tauri::command]",
+            "\n#[cfg(test)]",
+            "\npub async fn ",
+            "\npub fn ",
+        ]
+        .iter()
+        .filter_map(|delimiter| body.find(delimiter))
+        .min()
+        .map_or(body.len(), |offset| offset);
+        let counted = crate::platform::test_support::comment_filtered(&body[..end]);
+        let register_at = counted
+            .find("super::sessions::start_turn_anchored(")
+            .expect("accept_plan must register through start_turn_anchored");
+        let bind_at = counted[register_at..]
+            .find("crate::features::assistant::timing::bind_turn_epoch(")
+            .expect("accept_plan must bind the reservation epoch right after registering");
+        assert!(
+            counted[register_at + bind_at..]
+                .find("reservation.generation()")
+                .is_some(),
+            "the binding must carry the frozen reservation epoch"
+        );
+        let send_at = counted[register_at + bind_at..]
+            .find(".send_reserved_user_message(")
+            .expect("accept_plan must submit through the reserved send");
+        assert!(
+            bind_at < send_at,
+            "the epoch binding must precede the reserved send (no await in between)"
+        );
+    }
+}
 
 /// 用户点 plan_card [🚪 算了]：放弃这个方案,但**留在当前模式**(Plan 不踢回 Yolo)。
 /// "算了"= 这个方案不要了,不等于退出规划态;要换模式用户自己点 chip。
