@@ -385,8 +385,8 @@ test('rows pipeline is memoized and the render is capped with an "N more" footer
   );
   assert.match(
     componentSource,
-    /const addableCount = useMemo\(\(\) => \{[\s\S]*?const uniqueKeys = new Set\(\);[\s\S]*?for \(const row of rows\) uniqueKeys\.add\(modelDuplicationKey\(row\.id, baseUrl, route, preset\)\);[\s\S]*?if \(!savedSet\) return uniqueKeys\.size;[\s\S]*?\}, \[rows, savedSet, baseUrl, route, preset\]\);/,
-    'the addable count must be memoized on [rows, savedSet, baseUrl, route, preset] and counted over UNIQUE duplication keys — a per-row count advertised in-listing duplicates the confirmed batch collapses (round-3 review minor + round-4 review M4 follow-up; the route joins the memo with the r10 wire identity, the preset with the scoped :latest alias)',
+    /const addableCount = useMemo\(\(\) => \{[\s\S]*?for \(const key of modelDuplicationKeys\(row\.id, baseUrl, route, preset\)\) uniqueKeys\.add\(key\);[\s\S]*?if \(!savedSet\) return uniqueKeys\.size;[\s\S]*?\}, \[rows, savedSet, baseUrl, route, preset\]\);/,
+    'the addable count must be memoized on [rows, savedSet, baseUrl, route, preset] and counted over UNIQUE dual identity keys (round-35 J P2 read-side migration) — a per-row count advertised in-listing duplicates the confirmed batch collapses (round-3 review minor + round-4 review M4 follow-up; the route joins the memo with the r10 wire identity, the preset with the scoped :latest alias)',
   );
   assert.match(
     componentSource,
@@ -577,16 +577,37 @@ test('modelDuplicationKeys collide across forms on exact bytes, scoped folds pre
   );
 });
 
-test('savedModelKeys carries both identity keys per record', () => {
+test('savedModelKeys carries both lane-tagged keys per record', () => {
   const keys = savedModelKeys([
     { id: 'm1', model: 'MiXeD', base_url: 'https://x/v1', preset: 'local_vllm' },
   ]);
   assert.ok(keys.has(exactModelKey('MiXeD', 'https://x/v1', '')), 'exact key present');
   assert.ok(
-    keys.has(modelDuplicationKey('MiXeD', 'https://x/v1', '', 'local_vllm')),
-    'canonical key present',
+    keys.has(`L:${modelDuplicationKey('MiXeD', 'https://x/v1', '', 'local_vllm')}`),
+    'lane-tagged canonical key present',
   );
-  assert.equal(keys.size, 2, 'a local mixed-case record contributes two keys');
+  assert.equal(keys.size, 2, 'a local mixed-case record contributes two tagged keys');
+});
+
+test('saved Local Foo does not block custom foo (round-35 J P2 false-collision witness)', () => {
+  const saved = savedModelKeys([
+    { id: 'm1', model: 'Foo', base_url: 'https://x/v1', preset: 'local_vllm' },
+  ]);
+  const customFoo = modelDuplicationKeys('foo', 'https://x/v1', '', 'openai_compatible');
+  assert.ok(
+    !keysHit(customFoo, saved),
+    'one side is not local: the lane fold must not apply — two legal configurations',
+  );
+  const customFooExact = modelDuplicationKeys('Foo', 'https://x/v1', '', 'openai_compatible');
+  assert.ok(
+    keysHit(customFooExact, saved),
+    'the byte-equal custom Foo still collides across forms',
+  );
+  const localFooLatest = modelDuplicationKeys('foo:latest', 'https://x/v1', '', 'local_vllm');
+  assert.ok(
+    keysHit(localFooLatest, saved),
+    'the local lane still folds its own alias into the saved record',
+  );
 });
 // URL canonical fold (review P2: full-URL → canonical list → delete → re-add):
 // the Rust persistence arm (strip_chat_completions_suffix, prefs/model.rs)

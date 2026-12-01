@@ -1089,6 +1089,24 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
         // 行/表单保存)可能已把快照里的某行落库——命中在途或已保存身份的行
         // 跳过,不重复落库;批量互查与单行入口共用同一册。
         const batchBookings = [];
+        // 收尾读取的证据序号基线(round-35 review J P3):reloadSavedModels
+        // 以 void 结束,失败/作废读取无法从返回值区分。基线取自统一刷新前
+        // 的受理发布序号——刷新后序号前进即证明一次**已受理**的 upsert 后
+        // 读取落地,缺席地板才可授予;序号未动则保持 present-only(否则
+        // 一轮 pre-upsert 镜像就能把新鲜预订退休)。
+        const readPublishedEvidence = () => (typeof bridge.models?.readPublishedModelsEvidence === 'function'
+          ? bridge.models.readPublishedModelsEvidence()
+          : null);
+        const closingSeqBefore = readPublishedEvidence()?.seq ?? null;
+        const grantBatchClosingFloor = before => {
+          const after = readPublishedEvidence();
+          if (!after || before == null || after.seq == null || after.seq <= before) return;
+          for (const booking of batchBookings) {
+            if (inFlightModelCreates.committed.has(booking.primary)) {
+              inFlightModelCreates.absentRetirable.add(booking.primary);
+            }
+          }
+        };
         try {
           for (const row of addable) {
             // 快照 URL/preset(round-5 审 m1):循环期间改 URL 只影响下一轮,
@@ -1111,27 +1129,14 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
             added += 1;
           }
           if (batchReloadAvailable) await bridge.models.reloadSavedModels();
-          // 收尾刷新即缺席权威(round-35 review P2):统一刷新是本批所有
-          // upsert 之后的读取,此后任何成功列表缺席的预订键都是确认删除
-          // ——授予缺席地板(与保存链的 absentRetirable 同一不变式)。
-          // 刷新失败(下方 catch)时保持 present-only,结局不确定不授权。
-          for (const booking of batchBookings) {
-            if (inFlightModelCreates.committed.has(booking.primary)) {
-              inFlightModelCreates.absentRetirable.add(booking.primary);
-            }
-          }
+          grantBatchClosingFloor(closingSeqBefore);
           setEndpointAddResult({ ok: true, text: settingsCopy.addedCount(added) });
           setEndpointPickerOpen(false);
         } catch (e) {
           if (batchReloadAvailable) {
             try {
               await bridge.models.reloadSavedModels();
-              // 失败路径的补刷新同为 upsert 后读取,成功即授予缺席地板。
-              for (const booking of batchBookings) {
-                if (inFlightModelCreates.committed.has(booking.primary)) {
-                  inFlightModelCreates.absentRetirable.add(booking.primary);
-                }
-              }
+              grantBatchClosingFloor(closingSeqBefore);
             } catch { /* best-effort: keep the save error visible */ }
           }
           // 中途失败:已落库的前缀行保留,picker 保持打开并就地透传失败原因
