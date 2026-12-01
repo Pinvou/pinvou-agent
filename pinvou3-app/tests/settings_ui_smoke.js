@@ -655,8 +655,13 @@ assert.match(
 );
 assert.match(
   settingsViewSource,
-  /const editIdentityUnchanged = !!editingKeys && keySetsEqual\(formKeys, editingKeys\);\s*\n\s*const duplicateSaved = \(!editIdentityUnchanged && keysHit\(formKeys, formSavedKeys\)\) \|\| keysHit\(formKeys, pendingSavedKeys\)\s*\n\s*\|\| \(!editIdentityUnchanged && !!frozenListed && keysHit\(formKeys, frozenListed\)\);/,
-  'the form-save duplicate guard must reuse the picker dual keys (round-35 review P2: exact + lane-canonical, keysHit over modelDuplicationKeys) and fold the read-failure frozen mirror (review P2: an emptied list must not retract confirmed identities; the edit-mode own key set stays excluded) — the r13 edit exemption keeps identity-unchanged edits (credential rotation) saveable on a legacy duplicate pair, while identity-changing edits still hit the arm',
+  /const editingKeySet = editingKeys \? new Set\(\[\.\.\.editingKeys\]\) : null;\s*\n\s*const frozenOthers = editingKeySet && frozenListed\s*\n\s*\? new Set\(\[\.\.\.frozenListed\]\.filter\(key => !editingKeySet\.has\(key\)\)\)\s*\n\s*: frozenListed;/,
+  'the frozen mirror arm must exclude the edited record own tagged keys (round-36 zhuowp P2: an identity-CHANGING rename shared the old lane slot and disabled Save with a healthy list and no other saved model)',
+);
+assert.match(
+  settingsViewSource,
+  /const duplicateSaved = \(!editIdentityUnchanged && keysHit\(formKeys, formSavedKeys\)\) \|\| keysHit\(formKeys, pendingSavedKeys\)\s*\n\s*\|\| \(!editIdentityUnchanged && !!frozenOthers && keysHit\(formKeys, frozenOthers\)\);/,
+  'the form-save duplicate guard must reuse the picker dual keys (round-35 review P2: exact + lane-canonical, keysHit over modelDuplicationKeys) and fold the read-failure frozen mirror MINUS the edited record own tagged keys (round-36 zhuowp P2; review P2: an emptied list must not retract confirmed identities) — the r13 edit exemption keeps identity-unchanged edits (credential rotation) saveable on a legacy duplicate pair, while identity-changing edits still hit the arm for genuine twins of the NEW identity',
 );
 assert.match(
   settingsViewSource,
@@ -722,7 +727,7 @@ assert.match(
 );
 assert.match(
   settingsViewSource,
-  /inFlightModelCreates\.listed = listed;\s*if \(failed\) return;\s*let retired = false;\s*for \(const key of \[\.\.\.inFlightModelCreates\.committed\]\) \{[\s\S]{0,2400}const exactKey = inFlightModelCreates\.exactByKey\.get\(key\);\s*if \(!listed\.has\(key\) && !\(exactKey != null && listed\.has\(exactKey\)\) && !inFlightModelCreates\.absentRetirable\.has\(key\)\) \{[\s\S]{0,900}const bookedSeq = inFlightModelCreates\.requestSeqByKey\.get\(key\);[\s\S]{0,400}const liveEvidence = typeof bridge\.models\?\.readPublishedModelsEvidence === 'function'\s*\?\s*bridge\.models\.readPublishedModelsEvidence\(\)\s*:\s*null;\s*if \(!\(liveEvidence && bookedSeq != null && liveEvidence\.seq > bookedSeq\)\) continue;\s*\}\s*inFlightModelCreates\.committed\.delete\(key\);\s*if \(exactKey != null\) \{\s*inFlightModelCreates\.committedExact\.delete\(exactKey\);\s*inFlightModelCreates\.exactByKey\.delete\(key\);\s*\}\s*inFlightModelCreates\.absentRetirable\.delete\(key\);\s*inFlightModelCreates\.requestSeqByKey\.delete\(key\);\s*retired = true;\s*\}[\s\S]{0,700}if \(retired\) setJustSavedKeys\(prev => new Set\(prev\)\);\s*\}\);/,
+  /inFlightModelCreates\.listed = listed;\s*if \(failed\) return;\s*\/\/ Round-36 review \(zhuowp P2\): a successful list presenting a[\s\S]{0,220}for \(const key of \[\.\.\.inFlightModelCreates\.acceptedAbsence\]\) \{\s*if \(listed\.has\(key\)\) inFlightModelCreates\.acceptedAbsence\.delete\(key\);\s*\}\s*let retired = false;\s*for \(const key of \[\.\.\.inFlightModelCreates\.committed\]\) \{[\s\S]{0,2400}const exactKey = inFlightModelCreates\.exactByKey\.get\(key\);\s*if \(!listed\.has\(key\) && !\(exactKey != null && listed\.has\(exactKey\)\) && !inFlightModelCreates\.absentRetirable\.has\(key\)\) \{[\s\S]{0,900}const bookedSeq = inFlightModelCreates\.requestSeqByKey\.get\(key\);[\s\S]{0,400}const liveEvidence = typeof bridge\.models\?\.readPublishedModelsEvidence === 'function'\s*\?\s*bridge\.models\.readPublishedModelsEvidence\(\)\s*:\s*null;\s*if \(!\(liveEvidence && bookedSeq != null && liveEvidence\.seq > bookedSeq\)\) continue;\s*\}\s*inFlightModelCreates\.committed\.delete\(key\);\s*if \(exactKey != null\) \{\s*inFlightModelCreates\.committedExact\.delete\(exactKey\);\s*inFlightModelCreates\.exactByKey\.delete\(key\);\s*\}\s*inFlightModelCreates\.absentRetirable\.delete\(key\);\s*inFlightModelCreates\.requestSeqByKey\.delete\(key\);\s*retired = true;\s*\}[\s\S]{0,700}if \(retired\) setJustSavedKeys\(prev => new Set\(prev\)\);\s*\}\);/,
   'the SettingsView effect must refresh the live listed mirror and retire committed keys on a successful list — present (confirmed, ⑦.8) or absent with the floor (deleted mid-tail, review P2×2: the save chain refresh is a post-upsert read under last-write-wins, so a later successful list lacking the identity means deletion; a stranded reservation would block the legitimate re-add until reload) — with the failed-read freeze preceding both; a retirement must flush one bounded re-render (the retiring commit\'s derived pendingSavedKeys still carries the pre-retirement book, so without the flush the consuming rows stay disabled forever — the r10 absent+floor path proved this live) — and a present-only booking carrying its superseded request seq releases when a NEWER accepted publication (live seq greater than the booked seq) confirms the absence (r13 late-deletion release; observations at or below the booked seq stay without evidence)',
 );
 assert.match(
@@ -835,7 +840,7 @@ assert.match(
 );
 assert.match(
   settingsViewSource,
-  /const bookSaveOutcome = \(keys, outcome\) => \{\s*if \(outcome && outcome\.refresh === 'ok' && outcome\.models\s*&& keysHit\(keys, savedModelKeys\(outcome\.models\)\)\) return;\s*\/\/ Primary = the lane-canonical key[\s\S]{0,160}const \[primary, exactKey\] = \[\.\.\.keys\];\s*onSaveCommitted\(primary, \{\s*exactKey: exactKey != null && exactKey === primary \? null : exactKey,[\s\S]{0,700}absentRetirable: !!\(outcome && \(outcome\.refresh === 'ok' \|\| outcome\.refresh === 'failed'\)\),[\s\S]{0,600}requestSeq: outcome && outcome\.refresh === 'superseded' && outcome\.requestedSeq != null\s*\?\s*outcome\.requestedSeq\s*:\s*null,\s*\}\);\s*\};/,
+  /const bookSaveOutcome = \(keys, outcome\) => \{\s*\/\/ Round-36 review \(zhuowp P2\): an accepted tail list proves deletion[\s\S]{0,320}if \(outcome && outcome\.refresh === 'ok' && outcome\.models\) \{[\s\S]{0,700}if \(keysHit\(keys, inFlightModelCreates\.acceptedAbsence\)\) \{[\s\S]{0,300}return;\s*\}\s*\/\/ Primary = the lane-canonical key[\s\S]{0,160}const \[primary, exactKey\] = \[\.\.\.keys\];\s*onSaveCommitted\(primary, \{\s*exactKey: exactKey != null && exactKey === primary \? null : exactKey,[\s\S]{0,700}absentRetirable: !!\(outcome && \(outcome\.refresh === 'ok' \|\| outcome\.refresh === 'failed'\)\),[\s\S]{0,600}requestSeq: outcome && outcome\.refresh === 'superseded' && outcome\.requestedSeq != null\s*\?\s*outcome\.requestedSeq\s*:\s*null,\s*\}\);\s*\};/,
   'the verdict gate must skip booking exactly when the successful accepted tail list lacks the identity (deleted mid-tail; either identity key — round-35 review P2) and grant the absence floor for every chain that ran the reload tail including superseded ones — the chain read handed its seq after the upsert completed, so any later accepted read reflects a post-upsert world and absence there is deletion; only deferred batches and verdict-less legacy bridges book present-only; the r13 superseded arm additionally carries its accepted request seq for the mirror generation release; the exact companion travels with the booking so cross-form byte-equal ids hit the registry',
 );
 // r13 wave guard pins (each fix keeps a source pin; behavioral coverage in ⑦.9k-⑦.9o):
@@ -934,6 +939,26 @@ assert.match(
     'normalizeBaseUrlKey must keep the order idempotent suffix fold → exposed-slash re-trim → minimax swap → scheme+authority-only case fold (the repeated-separator slash folds before the canonical key — review P2)',
   );
 }
+assert.match(
+  settingsViewSource,
+  /inFlightModelCreates\.acceptedAbsence = new Set\(\);/,
+  'the accepted-absence evidence set must live on the registry (round-36 zhuowp P2: an accepted tail list that omits the identity proves the deletion)',
+);
+assert.match(
+  settingsViewSource,
+  /for \(const key of keys\) inFlightModelCreates\.acceptedAbsence\.add\(key\);\s*return;/,
+  'a save chain whose accepted tail list omits the identity must record the accepted absence AND skip booking (round-36 zhuowp P2: a late failed sibling chain otherwise books a floor-backed reservation blocking the legitimate re-add)',
+);
+assert.match(
+  settingsViewSource,
+  /if \(keysHit\(keys, inFlightModelCreates\.acceptedAbsence\)\) \{\s*\/\/ Deletion already proven by an earlier accepted read\.\s*return;\s*\}/,
+  'bookings against recorded accepted absence must be refused (round-36 zhuowp P2)',
+);
+assert.match(
+  settingsViewSource,
+  /for \(const key of \[\.\.\.inFlightModelCreates\.acceptedAbsence\]\) \{\s*if \(listed\.has\(key\)\) inFlightModelCreates\.acceptedAbsence\.delete\(key\);\s*\}/,
+  'a successful list presenting a previously-deleted identity invalidates the deletion evidence (the legitimate re-add path)',
+);
 assert.match(
   settingsViewSource,
   /for \(const key of inFlightModelCreates\.committed\) batchSavedKeys\.add\(key\);\s*for \(const key of pendingSavedKeys\) batchSavedKeys\.add\(key\);/,

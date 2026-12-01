@@ -2038,41 +2038,34 @@ impl UserPrefs {
             .map(|x| x.id.clone())
     }
 
-    /// 终态目的地冲突检查（review P2）：排除 exclude_id 后，new 记录的规范
-    /// 化身份是否与另一记录一致。供身份变更编辑的锁内检查使用；规范化线
-    /// 与 resolve_model_identity/upsert 同一契约（`:latest` 别名按 preset
-    /// 作用域折叠——review P2）。
+    /// 终态目的地冲突检查（review P2；round-36 改为引入语义）：排除
+    /// exclude_id 后，**本次编辑是否引入新的身份冲突**——proposed 身份与
+    /// 某条既有记录同槽，而 old 身份与该记录不同槽。legacy 重复对的未变
+    /// 身份编辑照常放行（对 x 的同槽关系 old/new 相同，不构成引入）；
+    /// 规范化线与 resolve_model_identity/upsert 同一契约。
     pub fn destination_conflicts(
         &self,
         exclude_id: &str,
         old_record: &SavedModel,
         new_record: &SavedModel,
     ) -> bool {
-        let identity_changed = {
-            // Round-35 dual line: the edit changes identity iff the two
-            // records do NOT conflict (same triple ⇒ unchanged, whether by
-            // exact bytes or by a local-family fold).
-            !identity_ids_conflict(
-                &old_record.model,
-                old_record.preset,
-                &new_record.model,
-                new_record.preset,
-            ) || canonical_url_key(&old_record.base_url) != canonical_url_key(&new_record.base_url)
-                || old_record.effective_route() != new_record.effective_route()
+        // Round-36 review (zhuowp P2): the edit blocks only when it
+        // INTRODUCES a conflict — the proposed identity collides with
+        // another record that the OLD identity did not. Comparing old and
+        // proposed against every other id separately keeps ordinary edits
+        // to legacy duplicates proceeding (their conflict relation is
+        // identical), while a lane switch that lands on a third record's
+        // identity is refused instead of silently persisting two
+        // conflicting rows.
+        let same_slot = |a: &SavedModel, b: &SavedModel| {
+            identity_ids_conflict(&a.model, a.preset, &b.model, b.preset)
+                && canonical_url_key(&a.base_url) == canonical_url_key(&b.base_url)
+                && a.effective_route().as_str() == b.effective_route().as_str()
         };
-        if !identity_changed {
-            return false;
-        }
-        let new_url = canonical_url_key(&new_record.base_url);
-        let new_route = new_record.effective_route();
-        self.advanced.saved_models.iter().any(|x| {
-            x.id != exclude_id && {
-                let x_url = canonical_url_key(&x.base_url);
-                identity_ids_conflict(&new_record.model, new_record.preset, &x.model, x.preset)
-                    && x_url == new_url
-                    && x.effective_route().as_str() == new_route
-            }
-        })
+        self.advanced
+            .saved_models
+            .iter()
+            .any(|x| x.id != exclude_id && !same_slot(old_record, x) && same_slot(new_record, x))
     }
 
     /// 归一化一条模型记录（upsert 与凭据解析的调用方共用）：别名/提供方
@@ -2585,6 +2578,54 @@ mod tests {
         assert!(
             prefs.upsert_model(custom_variant).is_ok(),
             "custom case variants keep exact bytes"
+        );
+    }
+
+    /// 引入语义（round-36 review zhuowp P2）：编辑只有在**引入**新冲突时
+    /// 才受阻——zhuowp 见证=同端点存 Local `demo` 与 custom `Demo`（字节
+    /// 不同、单侧本地=合法并存），`models edit` 把 custom 记录切成 Local
+    /// （ID 不变）会撞上 Local `demo` 的身份：旧实现 old-vs-new 同槽提前
+    /// 返回 false，锁定写入后两条冲突行并存；引入语义下必须拒绝。同槽
+    /// 未变身份的 legacy 对编辑照常放行。
+    #[test]
+    fn destination_conflicts_introduced_semantics() {
+        let mut prefs = UserPrefs::default();
+        prefs.advanced.saved_models.clear();
+        let mut local_demo = saved_record("local-demo", "demo", "https://registry.test/v1");
+        local_demo.preset = ModelPreset::LocalVllm;
+        let _ = prefs.upsert_model(local_demo);
+        let mut custom_demo = saved_record("custom-demo", "Demo", "https://registry.test/v1");
+        custom_demo.preset = ModelPreset::OpenaiCompatible;
+        let _ = prefs.upsert_model(custom_demo);
+
+        // The lane switch (custom Demo → local Demo, id unchanged) lands on
+        // the Local demo slot — a NEW conflict the old identity did not
+        // have: refused.
+        let mut switched = saved_record("custom-demo", "Demo", "https://registry.test/v1");
+        switched.preset = ModelPreset::LocalVllm;
+        let old_ref = prefs
+            .model_by_id("custom-demo")
+            .expect("custom record present");
+        assert!(
+            prefs.destination_conflicts("custom-demo", &old_ref, &switched),
+            "the edit introduces a conflict with the Local demo record"
+        );
+
+        // An ordinary identity-preserving edit of one half of a legacy pair
+        // proceeds (the conflict relation to the twin is identical).
+        let mut local_twin = saved_record("local-twin", "demo2", "https://registry.test/v1");
+        local_twin.preset = ModelPreset::LocalVllm;
+        let _ = prefs.upsert_model(local_twin);
+        let mut twin_b = saved_record("twin-b", "demo2", "https://registry.test/v1");
+        twin_b.preset = ModelPreset::LocalVllm;
+        twin_b.alias = Some("twin alias".into());
+        let _ = prefs.upsert_model(twin_b);
+        let old_twin = prefs.model_by_id("local-twin").expect("twin present");
+        let mut renamed = old_twin.clone();
+        renamed.name = "renamed twin".into();
+        assert!(
+            !prefs.destination_conflicts("local-twin", &old_twin, &renamed),
+            "an identity-preserving edit of a legacy duplicate proceeds"
         );
     }
 

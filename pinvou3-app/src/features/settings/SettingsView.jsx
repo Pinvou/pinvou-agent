@@ -93,6 +93,12 @@ inFlightModelCreates.requestSeqByKey = new Map();
 // maps committed canonical key → exact companion for retirement cleanup.
 inFlightModelCreates.committedExact = new Set();
 inFlightModelCreates.exactByKey = new Map();
+// Round-36 review (zhuowp P2, accepted absence): an accepted tail list that
+// already OMITS the identity proves the deletion — a later chain whose tail
+// read merely FAILED must not book a floor-backed reservation that blocks
+// the legitimate re-add until a successful refresh. Cleared when a
+// successful list presents the identity again.
+inFlightModelCreates.acceptedAbsence = new Set();
 // Dual-key candidates (modelDuplicationKeys) register/release/check as a set.
 const registerInFlightKeys = keys => { for (const k of keys) inFlightModelCreates.add(k); };
 const releaseInFlightKeys = keys => { for (const k of keys) inFlightModelCreates.delete(k); };
@@ -489,8 +495,25 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
       // 跳过刷新尾)与旧桥无裁定 = 照旧入簿只认 present。四个创建入口共用:
       // 表单保存、本地行、端点单行、批量循环。
       const bookSaveOutcome = (keys, outcome) => {
-        if (outcome && outcome.refresh === 'ok' && outcome.models
-          && keysHit(keys, savedModelKeys(outcome.models))) return;
+        // Round-36 review (zhuowp P2): an accepted tail list proves deletion
+        // (post-upsert read under last-write-wins) — remember it, and refuse
+        // bookings against it so a late/failed sibling chain cannot block
+        // the legitimate re-add until a successful refresh.
+        if (outcome && outcome.refresh === 'ok' && outcome.models) {
+          const acceptedKeys = savedModelKeys(outcome.models);
+          if (keysHit(keys, acceptedKeys)) {
+            // The accepted list presents the identity again — prior
+            // deletion evidence is invalidated.
+            for (const key of keys) inFlightModelCreates.acceptedAbsence.delete(key);
+          } else {
+            for (const key of keys) inFlightModelCreates.acceptedAbsence.add(key);
+            return;
+          }
+        }
+        if (keysHit(keys, inFlightModelCreates.acceptedAbsence)) {
+          // Deletion already proven by an earlier accepted read.
+          return;
+        }
         // Primary = the lane-canonical key (modelDuplicationKeys inserts it
         // first); the exact companion travels along for cross-form hits.
         const [primary, exactKey] = [...keys];
@@ -1914,8 +1937,19 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
       // hint. Identity-CHANGING edits on a twin still hit the arm (the
       // resulting key would join the twin's slot = a new duplicate).
       const editIdentityUnchanged = !!editingKeys && keySetsEqual(formKeys, editingKeys);
+      // Round-36 review (zhuowp P2, edit self-exclusion on the confirmed
+      // mirror): the frozen mirror carries the SELECTED record's own keys —
+      // an identity-CHANGING rename (mixed → MiXeD / mixed:latest) shared
+      // the old lane slot and disabled Save with a healthy list and no
+      // other saved model. The mirror arm now filters out the edited
+      // record's own tagged keys before hitting; a genuine twin of the NEW
+      // identity still blocks through the direct saved-key arm.
+      const editingKeySet = editingKeys ? new Set([...editingKeys]) : null;
+      const frozenOthers = editingKeySet && frozenListed
+        ? new Set([...frozenListed].filter(key => !editingKeySet.has(key)))
+        : frozenListed;
       const duplicateSaved = (!editIdentityUnchanged && keysHit(formKeys, formSavedKeys)) || keysHit(formKeys, pendingSavedKeys)
-        || (!editIdentityUnchanged && !!frozenListed && keysHit(formKeys, frozenListed));
+        || (!editIdentityUnchanged && !!frozenOthers && keysHit(formKeys, frozenOthers));
       // 按钮态与 doSave 的守卫同口径(r4 复审 MINOR):同身份在途(注册表,
       // 跨弹窗重开存活)或本地行添加挂起时守卫会静默吞掉点击——按钮不得在
       // 这些窗口里看起来可点。
@@ -3493,6 +3527,12 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
         const listed = savedModelKeys(source);
         inFlightModelCreates.listed = listed;
         if (failed) return;
+        // Round-36 review (zhuowp P2): a successful list presenting a
+        // previously-deleted identity invalidates the deletion evidence —
+        // a deliberate re-add must book normally from here on.
+        for (const key of [...inFlightModelCreates.acceptedAbsence]) {
+          if (listed.has(key)) inFlightModelCreates.acceptedAbsence.delete(key);
+        }
         let retired = false;
         for (const key of [...inFlightModelCreates.committed]) {
           // Two exits on a successful list (review P2×2): present retires as
