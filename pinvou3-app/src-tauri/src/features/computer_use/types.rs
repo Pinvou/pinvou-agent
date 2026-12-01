@@ -490,7 +490,7 @@ pub enum ComputerUseAction {
     /// backends only; physical backends keep the explicit-unsupported
     /// default). No shell ever interprets the program string: `.app`
     /// bundles launch through the OS's app-launch channel (`open -a` on
-    /// macOS) so their window can be relocated into the virtual display,
+    /// macOS) so their window can be relocated into the virtual display;
     /// plain executables are spawned directly. On macOS the two known trap
     /// shapes — the `open` launcher itself and executables inside a `.app`
     /// bundle — are rejected before spawn with an error naming the valid

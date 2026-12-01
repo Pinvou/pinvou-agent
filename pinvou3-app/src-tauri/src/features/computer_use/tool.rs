@@ -2812,7 +2812,7 @@ impl ToolSpec for ComputerUseTool {
          When the app reports an isolated virtual display is in use (see the \
          [target: …] line on every screenshot), everything you do happens on that \
          isolated display and the user's real desktop is untouched — launch apps \
-         there with `open` and work freely; this isolation is subject to the \
+         there with the `open` action and work freely; this isolation is subject to the \
          platform residuals the target note discloses (e.g. on macOS an app \
          you just opened passes through the user's desktop while it is being \
          moved in), and per-action screening cannot read the isolated \
@@ -2888,7 +2888,7 @@ impl ToolSpec for ComputerUseTool {
                 "amount": { "type": "integer", "minimum": 1, "maximum": 100, "description": "Scroll wheel clicks, 1-100 (scroll)" },
                 "max_depth": { "type": "integer", "minimum": 1, "maximum": 64, "description": "Max accessibility tree depth (ui_tree)" },
                 "max_nodes": { "type": "integer", "minimum": 1, "maximum": 10000, "description": "Max accessibility tree nodes (ui_tree)" },
-                "program": { "type": "string", "maxLength": 1024, "description": format!("Program to launch (the `open` action): {OPEN_LAUNCH_FORM_RULE}. On macOS it launches via LaunchServices and the launch flow relocates its window into the virtual display. Elsewhere: a bare executable name (resolved by the platform's usual search order) or an absolute path, spawned directly without a shell") },
+                "program": { "type": "string", "maxLength": 1024, "description": format!("Program to launch (the `open` action): {OPEN_LAUNCH_FORM_RULE}. On macOS it launches via LaunchServices and the launch flow relocates its window into the virtual display on a best-effort basis. Elsewhere: a bare executable name (resolved by the platform's usual search order) or an absolute path, spawned directly without a shell") },
                 "args": { "type": "array", "items": { "type": "string", "maxLength": 4096 }, "maxItems": 64, "description": "Arguments passed verbatim to the program (open)" },
                 "confirm_id": { "type": "string", "description": "Single-use user-confirmation token for a blocked consequential action" }
             },
