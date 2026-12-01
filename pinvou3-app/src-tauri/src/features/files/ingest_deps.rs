@@ -370,24 +370,28 @@ mod tests {
 
     /// soffice 转换命令必须携带平台字体枚举环境：macOS 注入 `FONTCONFIG_FILE`
     ///（headless fontconfig 定位不到默认配置前缀时的修复通道），其他平台不加
-    /// 任何环境。误删注入会让 CJK 预览退回整段丢字状态。
+    /// 任何环境。误删注入会让 CJK 预览退回整段丢字状态。构建器与断言基准都在
+    /// `with_temp_home` 内求值——macOS 的生产写入路径落到重定向的临时 home，
+    /// 不触碰真实 `~/.pinvou3`。
     #[test]
     fn libreoffice_command_carries_platform_fontconfig_env() {
-        let command = libreoffice_tool_command();
-        let mut injected: Vec<(String, String)> = command
-            .get_envs()
-            .filter_map(|(key, value)| {
-                value.map(|value| {
-                    (
-                        key.to_string_lossy().into_owned(),
-                        value.to_string_lossy().into_owned(),
-                    )
+        crate::platform::test_support::with_temp_home("files-fontconfig-env-wiring", || {
+            let command = libreoffice_tool_command();
+            let mut injected: Vec<(String, String)> = command
+                .get_envs()
+                .filter_map(|(key, value)| {
+                    value.map(|value| {
+                        (
+                            key.to_string_lossy().into_owned(),
+                            value.to_string_lossy().into_owned(),
+                        )
+                    })
                 })
-            })
-            .collect();
-        injected.sort();
-        let expected = crate::platform::os::libreoffice_fontconfig_env();
-        assert_eq!(injected, expected, "soffice 命令环境必须与平台适配器一致");
+                .collect();
+            injected.sort();
+            let expected = crate::platform::os::libreoffice_fontconfig_env();
+            assert_eq!(injected, expected, "soffice 命令环境必须与平台适配器一致");
+        });
     }
 
     /// 端到端红绿（需要本机安装 LibreOffice，CI 跳过）：经生产命令构建器把一份

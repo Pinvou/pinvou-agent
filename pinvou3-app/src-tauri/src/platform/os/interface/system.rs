@@ -55,8 +55,10 @@ pub fn libreoffice_tool_path() -> PathBuf {
 
 /// Env-var pairs applied to every headless LibreOffice conversion process
 /// (`soffice --convert-to …`). macOS returns `FONTCONFIG_FILE` pointing at the
-/// adapter-generated config (see the macOS adapter for the root cause); the
-/// other platforms return an empty vec and the caller adds nothing.
+/// adapter-generated config (see the macOS adapter for the root cause), or an
+/// empty vec when the adapter cannot write the config (degrade to the pre-fix
+/// behavior instead of failing conversions); the other platforms always return
+/// an empty vec and the caller adds nothing.
 pub fn libreoffice_fontconfig_env() -> Vec<(String, String)> {
     super::super::platform::libreoffice_fontconfig_env()
 }
@@ -238,25 +240,29 @@ mod tests {
     /// Platform contract: on macOS the env must carry `FONTCONFIG_FILE` at a
     /// written config path (this call is the production one, so the file must
     /// exist on disk); elsewhere the injection must stay empty so soffice
-    /// keeps its platform-native font enumeration.
+    /// keeps its platform-native font enumeration. Runs under `with_temp_home`
+    /// so the macOS arm exercises the real writer against the relocated home
+    /// instead of creating `~/.pinvou3/cache/` on the developer's machine.
     #[test]
     fn libreoffice_fontconfig_env_matches_platform_contract() {
-        let env = libreoffice_fontconfig_env();
-        #[cfg(target_os = "macos")]
-        {
-            assert_eq!(env.len(), 1, "macOS must inject exactly FONTCONFIG_FILE");
-            assert_eq!(env[0].0, "FONTCONFIG_FILE");
+        crate::platform::test_support::with_temp_home("platform-fontconfig-env-contract", || {
+            let env = libreoffice_fontconfig_env();
+            #[cfg(target_os = "macos")]
+            {
+                assert_eq!(env.len(), 1, "macOS must inject exactly FONTCONFIG_FILE");
+                assert_eq!(env[0].0, "FONTCONFIG_FILE");
+                assert!(
+                    std::path::Path::new(&env[0].1).is_file(),
+                    "injected config must exist on disk: {}",
+                    env[0].1
+                );
+            }
+            #[cfg(not(target_os = "macos"))]
             assert!(
-                std::path::Path::new(&env[0].1).is_file(),
-                "injected config must exist on disk: {}",
-                env[0].1
+                env.is_empty(),
+                "non-macOS platforms must not inject a fontconfig env: {env:?}"
             );
-        }
-        #[cfg(not(target_os = "macos"))]
-        assert!(
-            env.is_empty(),
-            "non-macOS platforms must not inject a fontconfig env: {env:?}"
-        );
+        });
     }
 
     #[test]
