@@ -231,7 +231,12 @@ const EXPECTED_SURFACE = {
   // setPlanModeNext; no cluster literal gains a dep — count only.
   // bumpModeSyncAttempt (review P2 ordering fence) is a base-local helper
   // over the same closure Maps — pure, count only.
-  sharedFnCount: 335,
+  // notifyContained + flushQueuedContainingThrow (round-34 review M2: the
+  // shared sendMessageToSession queued arms) read only `notify` and
+  // `flushQueued` — both already destructured deps the consuming clusters
+  // (web, tauriChat) pass for the arms' previous bare calls; no cluster
+  // literal gains a dep — count only (+2 → 337).
+  sharedFnCount: 337,
   // Rebase reconciliation (+9 vs the pre-rebase pin): main moved
   // discardPlan / exitPlanToYolo into the shared base (lane shells), and
   // the shared exitPlanToYolo now carries the tri-mode settlement
