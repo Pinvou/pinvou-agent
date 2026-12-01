@@ -744,6 +744,17 @@ test('user popups stay hidden until a page commit or a download settles', () => 
     browserManager,
     /pub\(crate\) fn note_staged_popup_download\(\s*&self,\s*label: Option<&str>,\s*session: Option<&str>,\s*url: &str,\s*\) -> bool \{\s*self\.native_surface\s*\.lock\(\)\s*\.note_staged_popup_download\(label, session, url\)\s*\}/,
   );
+  // A failed deferred publication is compensated like the synchronous
+  // create path (close the hidden surface, drop the staging records) — the
+  // watchdog is one-shot, so nothing else would ever clean it up. The
+  // surface guard is scoped so the rollback can re-enter the lock.
+  const publishManager = browserManager.match(
+    /pub\(crate\) fn publish_staged_popup_tab_if_page\(([\s\S]*?)\n    \}\n/,
+  );
+  assert.ok(publishManager, 'manager publishes staged popups');
+  assert.match(publishManager[0], /let verdict = \{\s*let mut surface = self\.native_surface\.lock\(\);/);
+  assert.match(publishManager[0], /Failed to publish page popup after commit/);
+  assert.match(publishManager[0], /rollback_staged_user_tab\(app, browser_session_id, tab_token\)/);
   const settlePopup = nativeHost.match(
     /pub fn settle_staged_popup_download\(([\s\S]*?)\n    \}\n/,
   );

@@ -4530,9 +4530,13 @@ impl BrowserManager {
         tab_token: &str,
     ) -> bool {
         let app = self.app.lock().clone();
-        let mut surface = self.native_surface.lock();
-        match surface.publish_staged_popup_tab_if_page(app.as_ref(), browser_session_id, tab_token)
-        {
+        // The surface guard is scoped: a failed publication is compensated
+        // below without holding it, and the rollback re-enters the lock.
+        let verdict = {
+            let mut surface = self.native_surface.lock();
+            surface.publish_staged_popup_tab_if_page(app.as_ref(), browser_session_id, tab_token)
+        };
+        match verdict {
             Ok(true) => {
                 if let Some(app) = app {
                     let _ = app.emit(
@@ -4545,6 +4549,22 @@ impl BrowserManager {
             Ok(false) => false,
             Err(error) => {
                 eprintln!("[browser] Failed to publish page popup after commit: {error}");
+                // A deferred publication has no second attempt: the watchdog
+                // is one-shot and the page-load delegate has already fired,
+                // so unlike the synchronous create path the failure cannot
+                // surface to the caller that owns the staged tab. Compensate
+                // like that path instead — close the hidden surface and drop
+                // every staging record — or the popup lingers hidden while
+                // holding a staging cap slot until session close.
+                if let Some(app) = app.as_ref() {
+                    if let Err(rollback_error) =
+                        self.rollback_staged_user_tab(app, browser_session_id, tab_token)
+                    {
+                        eprintln!(
+                            "[browser] Failed to roll back unpublished page popup: {rollback_error}"
+                        );
+                    }
+                }
                 false
             }
         }
