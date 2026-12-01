@@ -160,7 +160,7 @@
   }
 
   function containsOnlyInternalRuntimeMetadata(value) {
-    const remainder = String(value || "").trim();
+    let remainder = String(value || "").trim();
     let foundEnvelope = false;
     while (remainder) {
       const afterEnvelope = consumeLeadingInternalRuntimeEnvelope(remainder);

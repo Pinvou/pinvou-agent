@@ -2579,6 +2579,9 @@ function toolResultDisplayContent(content) { return pinvouSharedweb().toolResult
   // 原始 blocks 必须保留给模型续聊；展示层只隐藏该内部消息，避免伪装成用户气泡/新 Turn。
   // 定时会话还会过滤送模 envelope，只投影真实任务正文。
   function userMessageDisplayText(blocks, hideInternalEnvelope) { return pinvouSharedweb().userMessageDisplayText(blocks, hideInternalEnvelope); }
+  // T4a lane 本体的自动命名资格判定依赖本委托（A web/bridge.js:922 同形）；
+  // sync 合并取 A 形 persist 本体时须随行，缺它则 persist 自动命名静默跳过。
+  function isDefaultChatTitle(title) { return pinvouSharedweb().isDefaultChatTitle(title); }
 
   // ── Rerender from messages (session restore) ─────────────────────
   // opts.keepLiveToolMeta: passed when hydrating a live session
@@ -3711,6 +3714,9 @@ async function resolvePinvouReview(resolutions, actions) { return pinvouSharedwe
   // 整卡跳过:Boss 看了不处理这次检阅 → 直接关窗(sidecar entry 留着、无 resolution,无害)。
 function dismissPinvouReview() { return pinvouSharedweb().dismissPinvouReview(); }
 function applyWorkspaceReboundMark(payload) { return pinvouSharedweb().applyWorkspaceReboundMark(payload); }
+// 官方 persistMessagesFor(T4a lane 本体)落盘产物索引前经 rebase 重定向;
+// sync 合并取 A 形 persist 本体时须随行本委托（A web/bridge.js 同形）。
+function rebaseArtifactPathsForRebind(sid, paths) { return pinvouSharedweb().rebaseArtifactPathsForRebind(sid, paths); }
   // 把当前 session 的审查时间线(含勾选写回的 resolution)重新落盘。返回 promise 供 await。
 
   // Same transport timeout as the Tauri bridge's stop/interrupt cancels
@@ -5266,6 +5272,8 @@ async function submitUserInput(itemId, toolCallId, answers, questions) { return 
   }
 
   // ── 产物面板 ─────────────────────────────────────────────────────
+  async function compactNow() { return pinvouSharedweb().compactNow(); }
+
   function invokeArtifact(nativeCommand, webCommand, path, sessionId, extra) {
     const args = Object.assign({ path }, extra || {});
     if (IS_WEB) {
@@ -6505,7 +6513,9 @@ function appendVoiceText(base, text) { return pinvouSharedweb().appendVoiceText(
     discardPlan,
     exitPlanToYolo,
     setPlanModeNext,
+    setDraftMode,
     setModeLane,
+    refreshModeDefaults,
     // Web stubs for desktop-only capabilities (bound-workspace sessions / YOLO
     // confirmation gate; API symmetric on both sides)
     getSessionWorkspaceBinding,
@@ -6522,6 +6532,7 @@ function appendVoiceText(base, text) { return pinvouSharedweb().appendVoiceText(
     dismissPinvouReview,
     // 编辑/压缩
     editLastTurn,
+    compactNow,
     // 产物
     artifactInfo,
     readArtifactText,
