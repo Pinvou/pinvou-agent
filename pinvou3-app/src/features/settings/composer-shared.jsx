@@ -3,13 +3,14 @@
 // 留在 SettingsView.jsx 里,SettingsView(3389 行)就永远进不了独立懒加载
 // chunk。抽到本模块后 SettingsView 可整体懒加载,共享件随主 chunk 常驻。
 // 组件实现与 SettingsView.jsx 原版逐字节一致。
-import { useCallback, useEffect, useReducer, useRef, useState } from 'react';
+import React, { useEffect, useReducer, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Check, ChevronDown, Cpu, Plus, Store, Users, Wrench, X } from '../../components/icons.jsx';
 import { ComposerPopover } from '../../components/ComposerPopover.jsx';
 import { Toggle } from '../../components/Toggle.jsx';
 import { bridge, useBridgeState } from '../../hooks/useBridge.js';
-import { visibleUserModels } from '../../shared/model-options.js';
+import { selectableModels } from '../../shared/model-options.js';
+import { LOCAL_CONFIG_SOURCE, sameModelSelectionRef } from '../account-platform/model-catalog-selection.js';
 import { can } from '../../shared/platform.js';
 import { buildComposerToolMenuState, createToggleWriteGate, TOGGLE_WRITE_KEY_PROJECT_SKILLS } from './composer-tool-menu-logic.js';
 import { invokeTauri } from '../../platform/tauri/client.js';
@@ -64,25 +65,32 @@ window.addEventListener('pinvou:chat-round-committed', (event) => {
       compact,
       sessionId: sessionIdProp,
       sessionModelId: sessionModelIdProp,
+      sessionModelRef: sessionModelRefProp,
       busy: busyProp,
       onSwitchModel,
+      onSwitchModelRef,
       multiAgentEnabled: multiAgentEnabledProp,
       multiAgentAvailable: multiAgentAvailableProp,
       onToggleMultiAgent,
       // eslint-disable-next-line sonarjs/cognitive-complexity -- the composer selector aggregates model/menu/multi-agent branches; splitting needs a dedicated design like the SettingsView suppression
     }) => {
       const [open, setOpen] = useState(false);
+      const [modelSwitchError, setModelSwitchError] = useState(false);
+      const modelSwitchPending = useRef(false);
       const triggerRef = useRef(null);
       const canManageModels = can('modelManagement');
       const canSwitchModels = can('sessionModelSwitch');
+      const activeSessionId = sessionIdProp !== undefined ? sessionIdProp : (bs ? bs.activeSessionId : null);
+      const modelSelectionOwner = useRef(activeSessionId);
+      modelSelectionOwner.current = activeSessionId;
       // 多智能体模式 = 模型列表下方的会话级开关（ADR-0006）。状态权威在
       // 后端 mode_state，这里只读 bs 镜像；翻转后 bridge 回写权威状态。
       // 可用性由调用方以 multiAgentAvailable 显式传入（定时会话在后端被
       // swarm_mode_available 排除：引擎永远按普通配置装配，开关必须隐藏）。
       const canMultiAgent = can('multiAgent') && multiAgentAvailableProp !== false;
-      const multiAgentOn = multiAgentEnabledProp === undefined
-        ? !!(bs && bs.modeState && bs.modeState.multiAgent)
-        : Boolean(multiAgentEnabledProp);
+      const multiAgentOn = multiAgentEnabledProp !== undefined
+        ? Boolean(multiAgentEnabledProp)
+        : !!(bs && bs.modeState && bs.modeState.multiAgent);
       const multiAgentCopy = (t && t.uiMultiAgent) || {};
       // 防重入（复核点名）：后端事务完成前再点会带着旧状态重复提交，
       // 其中一次名册推送失败的回滚还会覆盖另一次已开启的状态。切换期间
@@ -109,13 +117,22 @@ window.addEventListener('pinvou:chat-round-committed', (event) => {
           setMultiAgentBusy(false);
         }
       }
-      const savedModels = visibleUserModels((bs && bs.savedModels) || []);
-      const activeSessionId = sessionIdProp === undefined ? (bs ? bs.activeSessionId : null) : sessionIdProp;
+      const savedModels = selectableModels((bs && bs.savedModels) || []);
+
       const activeModelId = bs && bs.activeModelId;
-      const currentSessionModelId = sessionModelIdProp === undefined ? (bs && bs.currentSessionModelId) : sessionModelIdProp;
-      const busy = busyProp === undefined ? (bs ? bs.busy : false) : busyProp;
-      const effectiveId = currentSessionModelId || activeModelId;
-      const current = savedModels.find(m => m.id === effectiveId);
+      const currentSessionModelId = sessionModelIdProp !== undefined ? sessionModelIdProp : (bs && bs.currentSessionModelId);
+      const busy = busyProp !== undefined ? busyProp : (bs ? bs.busy : false);
+      const legacyRef = { source: LOCAL_CONFIG_SOURCE, saved_model_id: currentSessionModelId || activeModelId };
+      // Explicit host bindings (e.g. Code mode) must not borrow the chat session's model.
+      const effectiveRef = sessionModelRefProp !== undefined
+        ? (sessionModelRefProp || legacyRef)
+        : ((sessionModelIdProp !== undefined ? legacyRef : null)
+          || (activeSessionId ? bs?.currentSessionModelRef : bs?.pendingDraftModelRef)
+          || bs?.defaultModelRef
+          || legacyRef);
+      const effectiveLocalId = effectiveRef?.source === LOCAL_CONFIG_SOURCE ? effectiveRef.saved_model_id : null;
+      const current = savedModels.find(m => m.id === effectiveLocalId);
+      const currentLabel = current ? selectorMainLabel(current, t) : t.modelNonePick;
       // 本地/私网 openai_compatible 端点：探测服务类型，按探测结果下发真实档位
       // (vllm → four tiers, ollama → off/high, lmstudio/generic → unsupported hint). Credentials are saved values
       // that do not change per keystroke, so no debounce is needed (only the form entry needs 400ms, see the hook comment).
@@ -141,7 +158,9 @@ window.addEventListener('pinvou:chat-round-committed', (event) => {
         if (!current) return;
         if (tier === reasoningEffortValue) return;
         setEffortSaveError('');
-        const next = { ...current, reasoning_effort: tier };
+        // The bridge may await telemetry while another editor or store refresh
+        // updates this row. Commit only this field against the latest settings.
+        const next = { ...current, reasoning_effort: tier, reasoning_effort_only: true };
         if (!bridge.available) { setOpen(false); return; }
         // 保存成功才收弹层；失败保留弹层以便展示 effortSaveError（否则错误渲染
         // 在已关闭的 popover 内不可达）。
@@ -152,18 +171,30 @@ window.addEventListener('pinvou:chat-round-committed', (event) => {
             setEffortSaveError(message);
           });
       }
-      if (!savedModels.length) return null;
-      function pick(id) {
-        setOpen(false);
-        setEffortSaveError('');
-        if (id === effectiveId) return;
-        if (onSwitchModel) { onSwitchModel(activeSessionId, id); return; }
-        if (bridge.available) bridge.models.switchModel(activeSessionId, id);
+      async function pick(modelRef) {
+        if (busy || !canSwitchModels || modelSwitchPending.current) return;
+        const owner = activeSessionId;
+        setModelSwitchError(false);
+        const alreadySelected = sameModelSelectionRef(modelRef, effectiveRef);
+        if (alreadySelected) { setOpen(false); return; }
+        modelSwitchPending.current = true;
+        try {
+          if (onSwitchModelRef) {
+            await onSwitchModelRef(activeSessionId, modelRef);
+          } else if (onSwitchModel && modelRef.source === LOCAL_CONFIG_SOURCE) {
+            await onSwitchModel(activeSessionId, modelRef.saved_model_id);
+          }
+          if (owner === modelSelectionOwner.current) setOpen(false);
+        } catch (_) {
+          if (owner === modelSelectionOwner.current) setModelSwitchError(true);
+        } finally {
+          modelSwitchPending.current = false;
+        }
       }
       return (
         <div className="relative min-w-0">
           <button type="button" ref={triggerRef} onClick={() => { if (!busy && canSwitchModels) setOpen(o => !o); }} disabled={busy || !canSwitchModels}
-            title={(current ? selectorMainLabel(current, t) : t.modelNonePick) + (busy ? ' · ' + t.modelSwitchBusy : '')}
+            title={currentLabel + (busy ? ' · ' + t.modelSwitchBusy : '')}
             className={`relative shrink-0 flex items-center justify-center ${multiAgentOn ? 'text-[#6d28d9] dark:text-[#c4b5fd]' : 'text-gray-700 dark:text-gray-200'} transition-colors border disabled:opacity-50 ${compact ? 'w-9 h-9 rounded-full bg-transparent hover:bg-black/5 dark:hover:bg-white/10 border-transparent' : 'h-8 gap-1.5 rounded-[12px] px-2.5 text-[12px] font-semibold min-w-0 max-w-full bg-black/[0.045] dark:bg-white/[0.055] hover:bg-black/[0.07] dark:hover:bg-white/[0.09] border-black/[0.045] dark:border-white/[0.06]'}`}>
             {compact ? (
               <>
@@ -173,7 +204,7 @@ window.addEventListener('pinvou:chat-round-committed', (event) => {
             ) : (
               <>
                 <span className="w-1.5 h-1.5 shrink-0 rounded-full bg-[#34C759]"></span>
-                <span className="max-w-[116px] truncate">{t.composerModelLabel(current ? selectorMainLabel(current, t) : t.modelNonePick)}</span>
+                <span className="max-w-[116px] truncate">{t.composerModelLabel(currentLabel)}</span>
                 <ChevronDown size={13} className="opacity-50 shrink-0" />
               </>
             )}
@@ -187,7 +218,7 @@ window.addEventListener('pinvou:chat-round-committed', (event) => {
                       {withDivider && <div className="h-px bg-black/5 dark:bg-white/10 my-1.5 mx-2" />}
                       <div className="px-3 pt-1.5 pb-1 text-[11px] font-semibold text-gray-400 dark:text-gray-500">{label}</div>
                       {items.map(m => (
-                        <button type="button" key={m.id} onClick={() => pick(m.id)}
+                        <button type="button" key={m.id} onClick={() => pick({ source: LOCAL_CONFIG_SOURCE, saved_model_id: m.id })}
                           className="w-full flex items-center justify-between gap-2 px-3 py-2 text-left rounded-xl transition-colors group hover:bg-[#007AFF] hover:text-white">
                           <span className="flex items-center gap-2.5 min-w-0">
                             <Cpu size={15} className="shrink-0 text-gray-400 group-hover:text-white/90" />
@@ -196,7 +227,7 @@ window.addEventListener('pinvou:chat-round-committed', (event) => {
                               <span className="block text-[11px] truncate text-gray-400 dark:text-gray-500 group-hover:text-white/80">{selectorSubLabel(m, t)}</span>
                             </span>
                           </span>
-                          {m.id === effectiveId && <Check size={15} className="shrink-0 text-[#007AFF] group-hover:text-white" />}
+                          {m.id === effectiveLocalId && <Check size={15} className="shrink-0 text-[#007AFF] group-hover:text-white" />}
                         </button>
                       ))}
                     </>
@@ -205,6 +236,8 @@ window.addEventListener('pinvou:chat-round-committed', (event) => {
                     <>
                       {renderGroup(t.modelGroupPreset, preset, false)}
                       {renderGroup(t.modelGroupCustom, custom, preset.length > 0)}
+
+                      {modelSwitchError && <div role="alert" className="px-3 py-2 text-[12px] text-[#FF3B30]">{t.uiSettingsDetail.modelSwitchFailed}</div>}
                     </>
                   );
                 })()}
@@ -279,7 +312,7 @@ window.addEventListener('pinvou:chat-round-committed', (event) => {
       const [ready, setReady] = useState(false);
       const managedZoom = zoomMode !== 'auto-width';
       const canvasW = managedZoom ? 1440 : null;
-      const measure = useCallback(() => {
+      const measure = () => {
         try {
           const wrap = wrapRef.current;
           if (!wrap) return;
@@ -309,7 +342,7 @@ window.addEventListener('pinvou:chat-round-committed', (event) => {
             scale = (w > panelW && w > 0) ? panelW / w : 1;
           }
           scale = clampPreviewScale(scale);
-          const nextBox = { w, h, scale, panelW, panelH };
+          var nextBox = { w, h, scale, panelW, panelH };
           setBox(prev => (
             prev &&
             Math.abs(prev.w - nextBox.w) < 0.5 &&
@@ -321,15 +354,9 @@ window.addEventListener('pinvou:chat-round-committed', (event) => {
               : nextBox
           ));
           if (onScaleChange) onScaleChange(scale);
-        } catch { /* not ready/cross-origin; ignore */ }
-      }, [managedZoom, canvasW, zoomMode, customScale, onScaleChange]);
+        } catch (e) { /* 未就绪/跨域，忽略 */ }
+      };
       useEffect(() => { setReady(false); setBox(null); naturalRef.current = null; }, [html]); // eslint-disable-line react-hooks/set-state-in-effect -- an html switch means a different artifact; synchronously clear measurement state
-      // 这两个 effect 刻意沿用参数列表而不是 measure 身份：今天唯一的
-      // onScaleChange 是稳定 setter（ArtifactsPanel 的 setHtmlScale），identity
-      // 驱动并不会多跑；真正每渲染换身份的是 onCustomScaleChange（不进 measure
-      // 依赖）。若将来调用方改传 inline onScaleChange，identity 驱动会让它们
-      // 每渲染重跑（重挂 observer/re-measure），churn 大于收益。消息监听器
-      // 一侧才需要 identity 驱动（见下）。
       // eslint-disable-next-line react-hooks/exhaustive-deps -- measure is an in-component closure; re-measure only when the zoom parameters change
       useEffect(() => { measure(); }, [zoomMode, customScale]);
       useEffect(() => {
@@ -339,11 +366,11 @@ window.addEventListener('pinvou:chat-round-committed', (event) => {
         return () => ro.disconnect();
       // eslint-disable-next-line react-hooks/exhaustive-deps -- measure is an in-component closure; rebuild the observer only when the zoom parameters change
       }, [zoomMode, customScale]);
-      const applyWheelZoom = useCallback(deltaY => {
+      const applyWheelZoom = deltaY => {
         const base = box ? box.scale : customScale;
         const next = clampPreviewScale(base + (deltaY < 0 ? 0.1 : -0.1));
         if (onCustomScaleChange) onCustomScaleChange(next);
-      }, [box, customScale, onCustomScaleChange]);
+      };
       const handleWheel = event => {
         if (!managedZoom || !event.ctrlKey) return;
         event.preventDefault();
@@ -386,13 +413,8 @@ window.addEventListener('pinvou:chat-round-committed', (event) => {
         };
         window.addEventListener('message', handlePreviewMessage);
         return () => window.removeEventListener('message', handlePreviewMessage);
-      // applyWheelZoom/measure 是 useCallback 化的组件内闭包：列入依赖让
-      // 监听器闭包始终新鲜（zoomMode/customScale 变化 → applyWheelZoom/
-      // measure 身份变化 → 重挂）。此前只依赖 onOpenExternal，注释称
-      // 「mounts once / forwards via refs」并不成立——stable onOpenExternal
-      // 的调用方一旦切换 zoomMode，ctrl+滚轮转发与缩放步进就会用到过期
-      // 闭包（重挂成本与既有调用点的每渲染重挂相同）。
-      }, [onOpenExternal, managedZoom, applyWheelZoom, measure]);
+      // eslint-disable-next-line react-hooks/exhaustive-deps -- applyWheelZoom/measure are in-component closures; the listener mounts once and forwards via refs
+      }, [onOpenExternal]);
       const scaled = box && box.scale !== 1;
       const scaledW = box ? Math.max(1, Math.ceil(box.w * box.scale)) : 0;
       const scaledH = box ? Math.max(1, Math.ceil(box.h * box.scale)) : 0;
@@ -499,7 +521,15 @@ window.addEventListener('pinvou:chat-round-committed', (event) => {
       // init-once above guarantees non-null; the alias cast only restores that for tsc.
       const writeGate = /** @type {ReturnType<typeof createToggleWriteGate>} */ (writeGateRef.current);
       // CLI 连接器连接/技能状态：key → { on: 是否已连接, enabled: 技能是否启用(未手动停用) }。
-      const [connectorStates, setConnectorStates] = useState(initialConnectorStates);
+      const [feishuOn, setFeishuOn] = useState(false); // 飞书是否已连接(CLI 路线)
+      const [feishuEnabled, setFeishuEnabled] = useState(true); // 飞书技能是否启用(未手动停用)
+      const [wecomOn, setWecomOn] = useState(false); // 企微是否已连接(CLI 路线)
+      const [wecomEnabled, setWecomEnabled] = useState(true); // 企微技能是否启用(未手动停用)
+      const [dingtalkOn, setDingtalkOn] = useState(false); // 钉钉是否已连接(CLI 路线)
+      const [dingtalkEnabled, setDingtalkEnabled] = useState(true); // 钉钉技能是否启用(未手动停用)
+      const [tmeetOn, setTmeetOn] = useState(false); // 腾讯会议是否已连接(CLI 路线)
+      const [tmeetEnabled, setTmeetEnabled] = useState(true); // 腾讯会议技能是否启用(未手动停用)
+      // 启动时加载已装工具 + 全局持久的禁用列表(持久语义:新窗口/新对话都继承)
       // Round-38 刷新序号门（round-2 review m9）：连接/开关会在授权写入落定后
       // 触发工具刷新，快速连续操作可能背靠背发起多次读取。桌面端 invoke 应答
       // 有序，按 key 的 setState 本就按服务次序落盘；此序号门额外覆盖不保序
@@ -511,36 +541,39 @@ window.addEventListener('pinvou:chat-round-committed', (event) => {
         try {
           const list = await invokeTauri('list_marketplace_tools');
           if (isCurrent()) setMarketplaceTools(Array.isArray(list) ? list : []);
-        } catch { /* ignore */ }
+        } catch (e) { /* ignore */ }
         try {
           const skills = await invokeTauri('list_marketplace_skills');
           if (isCurrent()) setMarketplaceSkills(Array.isArray(skills) ? skills : []);
-        } catch { /* ignore */ }
+        } catch (e) { /* ignore */ }
         try {
           const dis = await invokeTauri('get_disabled_connectors', { scope: toolScope });
           if (isCurrent()) setDisabled(new Set(dis || []));
-        } catch { /* ignore */ }
+        } catch (e) { /* ignore */ }
         try {
           const hid = await invokeTauri('get_bundle_visibility', { scope: toolScope });
           if (isCurrent()) setHidden(new Set(hid || []));
-        } catch { /* ignore */ }
+        } catch (e) { /* ignore */ }
         try {
           const proj = await invokeTauri('get_project_skills_enabled');
           if (isCurrent()) setProjectSkillsEnabled(!!proj);
-        } catch { /* ignore */ }
-        // 逐 CLI 连接器探测连接/技能启用态（`<key>_skills_state`）：顺序 await，
-        // 与原先四段展开实现一致；单个失败不影响其余连接器。
-        for (const { key } of COMPOSER_CONNECTORS) {
-          try {
-            const state = await invokeTauri(`${key}_skills_state`);
-            if (isCurrent()) {
-              setConnectorStates(prev => ({
-                ...prev,
-                [key]: { on: !!(state && state.connected), enabled: !state || state.enabled !== false },
-              }));
-            }
-          } catch { /* ignore */ }
-        }
+        } catch (e) { /* ignore */ }
+        try {
+          const fs = await invokeTauri('feishu_skills_state');
+          if (isCurrent()) { setFeishuOn(!!(fs && fs.connected)); setFeishuEnabled(!fs || fs.enabled !== false); }
+        } catch (e) { /* ignore */ }
+        try {
+          const ws = await invokeTauri('wecom_skills_state');
+          if (isCurrent()) { setWecomOn(!!(ws && ws.connected)); setWecomEnabled(!ws || ws.enabled !== false); }
+        } catch (e) { /* ignore */ }
+        try {
+          const ds = await invokeTauri('dingtalk_skills_state');
+          if (isCurrent()) { setDingtalkOn(!!(ds && ds.connected)); setDingtalkEnabled(!ds || ds.enabled !== false); }
+        } catch (e) { /* ignore */ }
+        try {
+          const ts = await invokeTauri('tmeet_skills_state');
+          if (isCurrent()) { setTmeetOn(!!(ts && ts.connected)); setTmeetEnabled(!ts || ts.enabled !== false); }
+        } catch (e) { /* ignore */ }
       }
       useEffect(() => {
         let alive = true;
@@ -566,7 +599,7 @@ window.addEventListener('pinvou:chat-round-committed', (event) => {
       }, [toolScope]);
       // 项目技能帮助弹窗 Esc 关闭（与项目其他 modal 惯例一致，仅弹窗打开时挂监听）
       useEffect(() => {
-        if (!projectSkillsHelp) return;
+        if (!projectSkillsHelp) return undefined;
         const onKey = event => { if (event.key === 'Escape') setProjectSkillsHelp(false); };
         window.addEventListener('keydown', onKey);
         return () => window.removeEventListener('keydown', onKey);
@@ -643,16 +676,16 @@ window.addEventListener('pinvou:chat-round-committed', (event) => {
       const menuState = buildComposerToolMenuState({
         marketplaceTools,
         marketplaceSkills,
-        disabledIds: [...disabled],
-        hiddenIds: [...hidden],
+        disabledIds: Array.from(disabled),
+        hiddenIds: Array.from(hidden),
         activeSkill,
         scope: toolScope,
-        serviceStates: COMPOSER_CONNECTORS.map(({ key, titleKey }) => ({
-          id: key,
-          title: t.uiSettingsView[titleKey],
-          connected: connectorStates[key].on,
-          enabled: connectorStates[key].enabled,
-        })),
+        serviceStates: [
+          { id: 'feishu', title: t.uiSettingsView.serviceFeishu, connected: feishuOn, enabled: feishuEnabled },
+          { id: 'wecom', title: t.uiSettingsView.serviceWecom, connected: wecomOn, enabled: wecomEnabled },
+          { id: 'dingtalk', title: t.uiSettingsView.serviceDingtalk, connected: dingtalkOn, enabled: dingtalkEnabled },
+          { id: 'tmeet', title: t.uiSettingsView.serviceTmeet, connected: tmeetOn, enabled: tmeetEnabled },
+        ],
       });
       const { connectedServices, toolRows, skillRows, enabledCount, allSkillsDisabled } = menuState;
       // 内置技能名称由 composer-tool-menu-logic.js 数据提供，在 UI 边界按当前语言覆盖

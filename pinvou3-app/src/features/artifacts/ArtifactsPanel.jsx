@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { FileTypeIcon } from '../../components/files/FileTypeIcon.jsx';
-import { Edit2, ExternalLink, FolderOpen, Maximize2, Minimize2, XCircle } from '../../components/icons.jsx';
+import { Download, Edit2, ExternalLink, FolderOpen, Maximize2, Minimize2, XCircle } from '../../components/icons.jsx';
 import { bridge } from '../../hooks/useBridge.js';
 import { formatLocalDateTime } from '../../shared/date-utils.js';
 import { formatBytes } from '../../shared/format-number.js';
@@ -13,6 +13,9 @@ import { DESIGN_MESSAGE_TYPES, buildDesignRuntimeScript } from './design-runtime
 import { artifactPreviewInstallRuntimeMessage } from './artifact-preview-navigation.js';
 import { DesignInspectorPanel } from './DesignInspectorPanel.jsx';
 import { EditableMarkdownPreview } from './EditableMarkdownPreview.jsx';
+import { peekRestorableMarkdownDraft } from './markdown-draft-cache.mjs';
+import { isOwnedByCurrentEditor } from './markdown-callback-ownership.mjs';
+import { mapMarkdownReloadResult } from './markdown-reload-result.mjs';
 import { loadArtifactPreview } from './artifact-preview.js';
 import { localizedVisualWarning, visualWarningNeedsDependencyCheck } from './visual-warning.js';
 
@@ -30,7 +33,7 @@ const ArtifactTileIcon = ({ name, tileCls = 'w-9 h-9 rounded-[10px]', glyphCls =
       const ext = ((name || '').split('.').pop() || '').toUpperCase();
       return ext || (kind || 'FILE');
     };
-    const normalizeArtifactPath = (path) => String(path || '').replaceAll('\\', '/').toLowerCase();
+    const normalizeArtifactPath = (path) => String(path || '').replace(/\\/g, '/').toLowerCase();
     const sameArtifactPath = (left, right) => {
       const a = normalizeArtifactPath(left);
       const b = normalizeArtifactPath(right);
@@ -58,6 +61,9 @@ const ArtifactTileIcon = ({ name, tileCls = 'w-9 h-9 rounded-[10px]', glyphCls =
       const [designEditMode, setDesignEditMode] = useState(false);
       const canOpenContainingFolder = can('externalSystemOpen');
       const canDownloadArtifacts = can('artifactDownload');
+      // 下载/打开入口的平台口径:Web 需能力位,桌面恒可用(与 meta footer、
+      // 兜底卡的既有内联条件一致,抽出来给全屏头部复用)。
+      const downloadSupported = !isWeb || canDownloadArtifacts;
       const artifacts = (bs && bs.artifacts) || [];
       const activeSessionId = bs && bs.activeSessionId;
       const initialPreviewArtifact = preferredArtifactPath
@@ -74,6 +80,7 @@ const ArtifactTileIcon = ({ name, tileCls = 'w-9 h-9 rounded-[10px]', glyphCls =
       const [htmlCustomScale, setHtmlCustomScale] = useState(1);
       const [htmlZoomMenuOpen, setHtmlZoomMenuOpen] = useState(false);
       const [artifactMenuOpen, setArtifactMenuOpen] = useState(false);
+      const fullscreenDownloadReady = isFullscreen && tab === 'preview' && sel && downloadSupported;
       const showDesignWorkbench = isFullscreen && designEditMode && pv.kind === 'html';
       const mdPreviewRef = useRef(null);
       const designFrameRef = useRef(null);
@@ -82,6 +89,24 @@ const ArtifactTileIcon = ({ name, tileCls = 'w-9 h-9 rounded-[10px]', glyphCls =
       const designChangesRef = useRef(designChanges);
       // eslint-disable-next-line react-hooks/refs -- latest-ref sync: read only in callbacks/events (publishing design changes); render output does not depend on it
       designChangesRef.current = designChanges;
+      // 当前选中文件的实时引用：重读/保存在途结果的提交点用它核对「发起方
+      // 是否仍是当前选择」——异步等待结束后 effect/回调闭包里的 sel 已可能
+      // 过期（2026-11-28 评审 P2-①）。
+      const selRef = useRef(sel);
+      selRef.current = sel;
+      // Markdown 编辑器会话号（2026-11-28 评审 P2-① 第三轮）：每次装载预览
+      // （preview() 触发 loading 重挂）自增一次。会话号在编辑器挂载期间稳
+      // 定——普通重渲染不改号（useImperativeHandle 会随渲染重建句柄对象，
+      // ref 对象判据因此失真）；同文件重开与换文件都开新会话。保存/重读的
+      // 提交点用它区分「同一会话的迟到结果」与「新会话」。
+      const mdEditorSessionRef = useRef(1);
+      // 命中当前 Markdown 预览的最新磁盘更新通知序号（2026-11-28 评审 P2）：
+      // 命中当前文件的通知都推进序号——更新（无论是否真的发起了新一轮读取，
+      // 编辑器脏稿会让重读在入口早退、不推进代际）与删除（删除分支不发起新
+      // 读取，登记后直接呈现警告/占位）。在途重读的提交点据此核对「等待窗口
+      // 内有无更新的文件通知」，使已取得旧正文、还在等元信息的读取过期作废，
+      // 不再用旧正文覆盖磁盘更新、清掉较新的横幅。
+      const mdNotifySeqRef = useRef(0);
 
       const currentZoomOption = HTML_ZOOM_OPTIONS.find((option) => option.key === htmlZoomMode) || HTML_ZOOM_OPTIONS[0];
       const setPresetZoomMode = (mode) => {
@@ -109,7 +134,7 @@ const ArtifactTileIcon = ({ name, tileCls = 'w-9 h-9 rounded-[10px]', glyphCls =
         const apply = (prev) => {
           const base = prev || { text: '', status: 'idle', lastPrompt: '', pendingPath: '', startedAt: 0 };
           const patch = typeof patchOrUpdater === 'function' ? patchOrUpdater(base) : patchOrUpdater;
-          return { ...base, ...patch };
+          return { ...base, ...(patch || {}) };
         };
         onDesignAiStateChange(apply);
       };
@@ -164,7 +189,7 @@ const ArtifactTileIcon = ({ name, tileCls = 'w-9 h-9 rounded-[10px]', glyphCls =
         if (!frame || !frame.contentWindow) return;
         try {
           frame.contentWindow.postMessage({ type: DESIGN_MESSAGE_TYPES.DESTROY }, '*');
-        } catch {
+        } catch (_) {
           // ignore
         }
       }
@@ -175,7 +200,7 @@ const ArtifactTileIcon = ({ name, tileCls = 'w-9 h-9 rounded-[10px]', glyphCls =
         try {
           frame.contentWindow.postMessage(message, '*');
           return true;
-        } catch {
+        } catch (_) {
           return false;
         }
       }
@@ -216,6 +241,10 @@ const ArtifactTileIcon = ({ name, tileCls = 'w-9 h-9 rounded-[10px]', glyphCls =
         }
       }
 
+      const handlePreviewFrameLoad = (frame) => {
+        injectDesignRuntime(frame);
+      };
+
       // Exit-edit-mode boundary: destroy the iframe runtime and reset the
       // AI-adjustment state and the selected element (the main session's
       // generation is not cancelled — AI file edits may continue, just
@@ -231,9 +260,10 @@ const ArtifactTileIcon = ({ name, tileCls = 'w-9 h-9 rounded-[10px]', glyphCls =
       useEffect(() => {
         if (!showDesignWorkbench) {
           destroyDesignRuntime();
-          return;
+          return undefined;
         }
         injectDesignRuntime(designFrameRef.current);
+        return undefined;
         // eslint-disable-next-line react-hooks/exhaustive-deps -- re-inject only when the preview document identity changes; depending on the inject function itself would break that trigger timing
       }, [showDesignWorkbench, tab, pv.kind, pv.text, pv.visual && pv.visual.html]);
 
@@ -245,10 +275,11 @@ const ArtifactTileIcon = ({ name, tileCls = 'w-9 h-9 rounded-[10px]', glyphCls =
       const designEditScopeKey = sel && sel.path ? `${tab}:${sel.path}` : null;
       const designEditEnteredScopeRef = useRef(null);
       useEffect(() => {
-        if (!designEditMode) return;
+        if (!designEditMode) return undefined;
         if (tab !== 'preview' || designEditEnteredScopeRef.current !== designEditScopeKey) {
           exitDesignEditMode();
         }
+        return undefined;
         // eslint-disable-next-line react-hooks/exhaustive-deps -- reset only on scope switches; designEditMode itself is set by user action
       }, [designEditScopeKey]);
 
@@ -286,7 +317,9 @@ const ArtifactTileIcon = ({ name, tileCls = 'w-9 h-9 rounded-[10px]', glyphCls =
             console.warn('[pinvou3][artifacts] design runtime error', data.payload && data.payload.error);
           } else if (data.type === DESIGN_MESSAGE_TYPES.CHANGE_APPLIED) {
             if (onDesignChangeApplied) onDesignChangeApplied(data.payload || {});
-          } else if (data.type === DESIGN_MESSAGE_TYPES.ELEMENT_MUTATED && onDesignMutation) onDesignMutation(data.payload || {});
+          } else if (data.type === DESIGN_MESSAGE_TYPES.ELEMENT_MUTATED) {
+            if (onDesignMutation) onDesignMutation(data.payload || {});
+          }
         };
         window.addEventListener('message', onMessage);
         return () => {
@@ -298,11 +331,20 @@ const ArtifactTileIcon = ({ name, tileCls = 'w-9 h-9 rounded-[10px]', glyphCls =
 
       async function flushMarkdownPreview() {
         if (tab !== 'preview' || pv.kind !== 'md' || !mdPreviewRef.current) return true;
-        return mdPreviewRef.current.flush();
+        return await mdPreviewRef.current.flush();
       }
 
       function hasDirtyMarkdownPreview() {
         return tab === 'preview' && pv.kind === 'md' && !!mdPreviewRef.current?.hasDirty();
+      }
+
+      // 重读结果 → 横幅(2026-11-27 评审 P2-2):成功清横幅、编辑冲突呈现
+      // 「外部更新未应用」、读取故障呈现重试入口;'stale'(等待窗口内已
+      // 切换文件)保持横幅原状。映射逐值比较,禁止真值短路。
+      function applyMarkdownReloadOutcome(result) {
+        const outcome = mapMarkdownReloadResult(result);
+        if (outcome === 'keep') return;
+        setExternalUpdateBlocked(outcome === 'clear' ? false : outcome);
       }
 
       // 进面板 / artifacts 变化 → 批量拉元信息(给列表行的「最后修改」+ 类型)
@@ -312,7 +354,7 @@ const ArtifactTileIcon = ({ name, tileCls = 'w-9 h-9 rounded-[10px]', glyphCls =
         (async () => {
           const entries = await Promise.all(artifacts.map(async (a) => {
             try { return [a.path, await bridge.artifacts.artifactInfo(a.path)]; }
-            catch { return [a.path, null]; }
+            catch (_) { return [a.path, null]; }
           }));
           if (cancelled) return;
           const m = {};
@@ -326,7 +368,7 @@ const ArtifactTileIcon = ({ name, tileCls = 'w-9 h-9 rounded-[10px]', glyphCls =
       // 切 session(artifacts 整批换了)→ 选中文件已不在新列表 → 清预览、退回列表。
       // 路径含 session id,故「不在列表」可靠区分换 session vs 同 session 内新增文件。
       useEffect(() => {
-        if (sel && artifacts.every((a) => a.path !== sel.path)) {
+        if (sel && !artifacts.some((a) => a.path === sel.path)) {
           const change = bs && bs.artifactChange;
           if (
             changeMatchesSession(change, bs) &&
@@ -334,7 +376,6 @@ const ArtifactTileIcon = ({ name, tileCls = 'w-9 h-9 rounded-[10px]', glyphCls =
             sameArtifactPath(change.path, sel.path)
           ) {
             if (hasDirtyMarkdownPreview()) {
-              // eslint-disable-next-line react-hooks/set-state-in-effect -- deleted externally while local unsaved edits exist: synchronously flag the interception so dirty data is not overwritten
               setExternalUpdateBlocked('removed');
               setTab('preview');
               return;
@@ -362,6 +403,9 @@ const ArtifactTileIcon = ({ name, tileCls = 'w-9 h-9 rounded-[10px]', glyphCls =
         setSel(selected);
         onPreviewArtifact?.(selected);
         setTab('preview');
+        // 每次装载预览都是新编辑器会话（P2-① 第三轮）：编辑器随 loading
+        // 重挂，同文件重开与换文件都换会话；旧会话的在途回调在提交点作废。
+        mdEditorSessionRef.current += 1;
         setPv({ loading: true });
         setExternalUpdateBlocked(false);
       }
@@ -383,7 +427,7 @@ const ArtifactTileIcon = ({ name, tileCls = 'w-9 h-9 rounded-[10px]', glyphCls =
           ? artifacts.find((a) => sameArtifactPath(a.path, preferredArtifactPath))
           : null;
         const fallback = artifacts[artifacts.length - 1] || null;
-        const target = preferred || (sel ? null : fallback);
+        const target = preferred || (!sel ? fallback : null);
         if (!target) return;
         if (sel && sameArtifactPath(sel.path, target.path)) return;
         // eslint-disable-next-line react-hooks/set-state-in-effect -- auto-select the newest artifact when entering the panel; a one-off sync of the external list into local selection state
@@ -391,11 +435,10 @@ const ArtifactTileIcon = ({ name, tileCls = 'w-9 h-9 rounded-[10px]', glyphCls =
         // eslint-disable-next-line react-hooks/exhaustive-deps -- auto-select only needs evaluating on candidate-set/selected-path change edges; depending on the preview function would retrigger it repeatedly
       }, [preferredArtifactPath, pathsKey, activeSessionId, sel && sel.path, pv.loading]);
 
-      const selectedArtifactPath = sel && sel.path;
       useEffect(() => {
         // eslint-disable-next-line react-hooks/set-state-in-effect -- synchronously collapse the menu on selection/tab switch; no cascading render risk
         setArtifactMenuOpen(false);
-      }, [selectedArtifactPath, tab]);
+      }, [sel && sel.path, tab]);
 
       async function handleTabSelect(key) {
         if (key === tab) return;
@@ -409,11 +452,32 @@ const ArtifactTileIcon = ({ name, tileCls = 'w-9 h-9 rounded-[10px]', glyphCls =
         if (ok) onClose?.();
       }
 
-      function updateMarkdownPreview(text, info) {
+      // 布局切换（侧栏↔全屏）即卸载重挂面板与编辑器（2026-11-28 评审 P2-②
+      // 第三轮）：旧实例的在途保存若拖到新实例装载、用户续写之后才结算，
+      // 按路径清缓存就会清掉新稿。与 handleClose 同一纪律——先走 flush 的
+      // 落定口径（写入确成且草稿已落定，含转换器未就绪、只存在于编辑区的
+      // 未投影输入），未落定不交出控制权：编辑器保持打开呈现未保存/保存
+      // 失败状态，草稿交给防抖保存与就地重试，而不是被迟到结算清掉。
+      // ChatView 的 onToggleFullscreen 按布尔直设目标态，等待窗口内的重复
+      // 点击是幂等的。
+      async function handleToggleFullscreen() {
+        const ok = await flushMarkdownPreview();
+        if (!ok) return;
+        onToggleFullscreen?.();
+      }
+
+      // 编辑器保存/重读成功 → 更新预览与元信息（2026-11-27 评审 P2-2）。
+      // 2026-11-28 评审 P2-① 第三轮：提交前核对会话号 + 原始路径两把钥匙。
+      // 旧口径只按归一化路径核对——同文件重开后旧编辑器的迟到回调仍被当成
+      // 当前结果（改正文、mtime 并清掉当前横幅）；大小写敏感文件系统上两份
+      // 仅大小写不同的文件也会互相认账。会话核对同时修正 ref 对象判据的误伤：
+      // 普通重渲染不再被误判成换了实例，首次失败横幅与重试入口得以保留。
+      function updateMarkdownPreview(text, info, forPath, forSession) {
+        if (!isOwnedByCurrentEditor({ callbackSession: forSession, liveSession: mdEditorSessionRef.current, callbackPath: forPath, livePath: selRef.current?.path })) return;
         setPv((prev) => ({ ...prev, text, info: info || prev.info }));
         setExternalUpdateBlocked(false);
-        if (sel?.path && info) {
-          setInfos((prev) => ({ ...prev, [sel.path]: info }));
+        if (selRef.current?.path && info) {
+          setInfos((prev) => ({ ...prev, [selRef.current.path]: info }));
         }
       }
 
@@ -428,6 +492,13 @@ const ArtifactTileIcon = ({ name, tileCls = 'w-9 h-9 rounded-[10px]', glyphCls =
           resetDesignAiStatusSoon();
         }
         if (change.event === 'removed') {
+          // 登记通知序号（2026-11-28 评审 P2 删除分支）：删除通知与更新通知
+          // 同权推进——先使该文件的在途读取失效，再处理删除分支。删除不发起新
+          // 一轮读取（本分支登记后即早退），若不推进序号，较早拿到旧正文、
+          // 还在等元信息的读取对删除不可见：用户把脏稿撤销回旧基线后旧读取
+          // 照常提交，删除前正文被当成当前已保存内容，并把刚呈现的删除警告
+          // 清掉。脏稿保护（保留编辑器 + 删除警告）在此之后原样执行。
+          mdNotifySeqRef.current = change.seq;
           if (hasDirtyMarkdownPreview()) {
             // eslint-disable-next-line react-hooks/set-state-in-effect -- deleted externally while local unsaved edits exist: synchronously flag the interception so dirty data is not overwritten
             setExternalUpdateBlocked('removed');
@@ -440,11 +511,27 @@ const ArtifactTileIcon = ({ name, tileCls = 'w-9 h-9 rounded-[10px]', glyphCls =
         let cancelled = false;
         (async () => {
           if (pv.kind === 'md' && mdPreviewRef.current) {
-            const ok = await mdPreviewRef.current.reloadFromDisk({ force: false });
-            if (!cancelled) setExternalUpdateBlocked(ok ? false : 'modified');
+            // 登记通知序号（2026-11-28 评审 P2）：先于本轮重读推进——即使
+            // 下面这次重读因脏稿在入口早退（没有读取、不推进代际），通知
+            // 本身也已使更早 in-flight 读取的正文过期。
+            mdNotifySeqRef.current = change.seq;
+            // 2026-11-28 评审 P2-①：提交重读结果前核对「编辑器会话」与
+            // 「当前选择」。等待窗口内切换产物会卸载重挂编辑器，在途的旧
+            // 重读若照常回调，就会把旧产物正文（或其横幅）投给新产物名下的
+            // 预览；会话已开新（含同文件重开、已卸载）或选中文件已变时，
+            // 本轮结果整体作废。普通重渲染不改会话号——首次失败横幅与
+            // 重试入口不会被等待窗口内的重渲染误伤。
+            const reloadedPath = sel?.path;
+            const session = mdEditorSessionRef.current;
+            const result = await mdPreviewRef.current.reloadFromDisk({ force: false });
+            if (cancelled || mdEditorSessionRef.current !== session) return;
+            if (selRef.current?.path !== reloadedPath) return;
+            // 2026-11-27 评审 P2：读取故障（'read_failed'）与编辑冲突（false）
+            // 分开呈现——干净编辑器的重读失败不是「未保存编辑冲突」；
+            // 'read_failed' 是真值字符串，必须经逐值映射，不能真假短路。
+            applyMarkdownReloadOutcome(result);
             return;
           }
-          if (cancelled) return;
           if (sel) await preview(sel);
         })();
         return () => { cancelled = true; };
@@ -590,25 +677,69 @@ const ArtifactTileIcon = ({ name, tileCls = 'w-9 h-9 rounded-[10px]', glyphCls =
       const renderContent = () => {
         if (pv.loading) return <div className={`text-[13px] ${muted}`}>{t.apConverting}</div>;
         if (pv.missing) return <div className={`text-[13px] ${muted}`}>{t.apMissing}</div>;
-        if (pv.error) return <div className={`text-[13px] text-[#C5221F] dark:text-[#F28B82]`}>{t.apReadFail(pv.error)}</div>;
+        // Web 稳定码命中时用共享 i18n 本地化指引(artifactPreview.*),裸码不再直显;
+        // 其它错误维持原有 `读取失败: ${e}` 兜底。
+        if (pv.error) return <div className={`text-[13px] text-[#C5221F] dark:text-[#F28B82]`}>{(pv.errorCode && t.artifactPreview?.[pv.errorCode]) || t.apReadFail(pv.error)}</div>;
         if (pv.kind === 'md') {
+          // 全屏↔侧栏是 ChatView 的双实例条件渲染,切换即卸载重挂本面板与
+          // 编辑器;持续保存失败(如大小拒绝)时卸载兜底保存救不回草稿。
+          // 优先采用编辑器登记的未落盘草稿(markdown-draft-cache 模块缓存,
+          // 基线与当前磁盘一致才可恢复),没有或已落盘时回落磁盘读取结果。
+          const unsavedDraft = sel ? peekRestorableMarkdownDraft(sel.path, pv.text || '') : undefined;
+          const mdInitialText = unsavedDraft ?? (pv.text || '');
+          // 2026-11-28 评审 P2-①（第四轮）：发起时固定身份。旧写法在回调执
+          // 行时才读 mdEditorSessionRef.current——等待元信息期间同路径重开
+          // （切换菜单重选当前项）会重挂编辑器并推进会话号，旧编辑器迟到的
+          // 保存/重读结果执行时读到的已是新会话号，归属核对自我认证通过，
+          // 旧结果仍会覆盖当前预览基线与元信息，并清掉读取失败/重试横幅。
+          // 闭包改为携带发起时固定下来的会话号与路径：会话号在编辑器挂载
+          // 期间稳定，普通重渲染（不改会话号）的合法结果照常通过。
+          const mdEditorPath = sel.path;
+          const mdEditorSession = mdEditorSessionRef.current;
           return (
             <div className="flex flex-col gap-2">
               {externalUpdateBlocked && (
                 <div className={`rounded-lg px-3 py-2 text-[12px] bg-[#FFF7E0] text-[#8A5A00] dark:bg-[#3A2F16] dark:text-[#FDD663]`}>
                   {externalUpdateBlocked === 'removed'
                     ? t.apMdExternalRemovalBlocked
-                    : t.apMdExternalUpdateBlocked}
+                    : externalUpdateBlocked === 'read_failed'
+                      ? t.apMdExternalReloadFailed
+                      : t.apMdExternalUpdateBlocked}
+                  {externalUpdateBlocked === 'read_failed' && (
+                    <button
+                      type="button"
+                      className="ml-2 underline hover:opacity-80"
+                      onClick={() => {
+                        (async () => {
+                          if (!mdPreviewRef.current) return;
+                          const reloadedPath = sel?.path;
+                          const session = mdEditorSessionRef.current;
+                          // force：读取失败期间落地的未保存编辑只挡「应用」，
+                          // 不该挡「重试读取」——否则重试被入口脏检查拒绝、
+                          // 读故障横幅被冲突提示顶掉（2026-11-28 评审 P2-⑤）；
+                          // 读成功但草稿已脏时控制器仍以冲突（false）收场。
+                          const result = await mdPreviewRef.current.reloadFromDisk({ force: true });
+                          // 同 P2-① 第三轮：等待窗口内同文件重开/换文件（新
+                          // 会话）或选择已变后，旧结果不投给当前预览。
+                          if (mdEditorSessionRef.current !== session) return;
+                          if (selRef.current?.path !== reloadedPath) return;
+                          applyMarkdownReloadOutcome(result);
+                        })();
+                      }}
+                    >{t.apMdReloadRetry}</button>
+                  )}
                 </div>
               )}
               <EditableMarkdownPreview
                 ref={mdPreviewRef}
                 artifact={sel}
-                initialText={pv.text || ''}
+                initialText={mdInitialText}
+                initialSavedText={pv.text || ''}
                 initialInfo={pv.info}
+                notifySeqRef={mdNotifySeqRef}
                 t={t}
-                onSaved={updateMarkdownPreview}
-                onReloaded={updateMarkdownPreview}
+                onSaved={(text, info) => updateMarkdownPreview(text, info, mdEditorPath, mdEditorSession)}
+                onReloaded={(text, info) => updateMarkdownPreview(text, info, mdEditorPath, mdEditorSession)}
               />
             </div>
           );
@@ -620,7 +751,7 @@ const ArtifactTileIcon = ({ name, tileCls = 'w-9 h-9 rounded-[10px]', glyphCls =
             <ScaledHtmlPreview
               html={pv.text || ''}
               title={(sel && sel.path) || t.apTabPreview}
-              onFrameLoad={injectDesignRuntime}
+              onFrameLoad={handlePreviewFrameLoad}
               onOpenExternal={(url) => bridge.artifacts.openUserExternalUrl(url)}
               zoomMode={showDesignWorkbench ? htmlZoomMode : 'auto-width'}
               customScale={htmlCustomScale}
@@ -705,9 +836,22 @@ const ArtifactTileIcon = ({ name, tileCls = 'w-9 h-9 rounded-[10px]', glyphCls =
                     <span>{designEditMode ? uiA.fsExitEditShort : uiA.fsEditMode}</span>
                   </button>
                 )}
+                {/* 全屏视图此前没有就地打开/下载入口(侧栏 meta footer 仅
+                    !isFullscreen 渲染):持续保存失败(如大小拒绝)时,用户在
+                    全屏里也应能就地取用磁盘上已保存的版本(2026-11-27 评审)。 */}
+                {fullscreenDownloadReady && (
+                  <button type="button"
+                    onClick={() => bridge.artifacts.openArtifactExternal(sel.path, sel.sessionId)}
+                    data-testid="artifact-fullscreen-download"
+                    aria-label={t.apBtnOpen}
+                    title={t.apBtnOpen}
+                    className={`w-8 h-8 rounded-full flex items-center justify-center hover:bg-[#F0F4F9] text-[#444746] dark:hover:bg-[#333537] dark:text-[#C4C7C5]`}>
+                    <ExternalLink size={17} />
+                  </button>
+                )}
                 {onToggleFullscreen && (
                   <button type="button"
-                    onClick={onToggleFullscreen}
+                    onClick={handleToggleFullscreen}
                     data-testid="artifact-fullscreen-toggle"
                     aria-label={isFullscreen ? uiA.fsExitFullBack : uiA.fsEnterPreview}
                     title={isFullscreen ? uiA.fsExit : uiA.fsEnter}
@@ -735,6 +879,8 @@ const ArtifactTileIcon = ({ name, tileCls = 'w-9 h-9 rounded-[10px]', glyphCls =
                   ) : artifacts.map((a) => {
                     const info = infos[a.path];
                     return (
+                      // The list row has multiple nested layouts and inline buttons; a
+                      // <button type="button"> would break existing styles, so keep the div keyboard-usable.
                       // biome-ignore lint/a11y/useSemanticElements: the list row has multiple nested layouts and inline buttons; a button would break existing styles
                       <div key={a.path} role="button" tabIndex={0} onClick={() => preview(a)}
                         onKeyDown={(e) => {
@@ -764,7 +910,9 @@ const ArtifactTileIcon = ({ name, tileCls = 'w-9 h-9 rounded-[10px]', glyphCls =
                     );
                   })}
                 </div>
-              ) : sel ? (
+              ) : !sel ? (
+                <div className={`flex-1 flex items-center justify-center text-[13px] ${muted}`}>{t.apPreviewHint}</div>
+              ) : (
                 <>
                   {/* preview content */}
                   <div className={`flex-1 min-h-0 flex min-w-0 ${showDesignWorkbench ? 'flex-row' : 'flex-col xl:flex-row'}`}>
@@ -948,8 +1096,6 @@ const ArtifactTileIcon = ({ name, tileCls = 'w-9 h-9 rounded-[10px]', glyphCls =
                     </div>
                   </div>}
                 </>
-              ) : (
-                <div className={`flex-1 flex items-center justify-center text-[13px] ${muted}`}>{t.apPreviewHint}</div>
               )}
             </div>
           </div>
@@ -958,3 +1104,7 @@ const ArtifactTileIcon = ({ name, tileCls = 'w-9 h-9 rounded-[10px]', glyphCls =
     };
 
 export { ArtifactsPanel };
+
+// Re-export for the pre-existing KnowledgeView import path; KnowledgeView should
+// import from shared/artifact-utils.js directly when that file changes next.
+export { OFFICE_HTML_STYLE } from '../../shared/artifact-utils.js';

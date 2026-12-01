@@ -23,9 +23,11 @@ function pinvouSharedtauriSettings() {
   // 这里同步进内存副本，保证设置界面立即反映专用命令返回的桌宠状态。
   listen("pet:enabled_changed", function (e) {
     if (state.settings) {
-      state.settings.pet = Object.assign({}, state.settings.pet || {}, {
-        enabled: !!(e.payload && e.payload.enabled),
-      });
+      window.PinvouBridgeShared.publishSettings(state, Object.assign({}, state.settings, {
+        pet: Object.assign({}, state.settings.pet || {}, {
+          enabled: !!(e.payload && e.payload.enabled),
+        }),
+      }));
       notify();
     }
   });
@@ -47,7 +49,8 @@ function enqueueSettingsWrite(write) { return pinvouSharedtauriSettings().enqueu
   async function saveSettings(patch) {
     return enqueueSettingsWrite(async function () {
       try {
-        state.settings = await invoke("update_settings", { patch });
+        const settings = await invoke("update_settings", { patch });
+        window.PinvouBridgeShared.publishSettings(state, settings);
         await loadEffectiveModelConfig();
         notify();
         return true;
@@ -60,7 +63,8 @@ function enqueueSettingsWrite(write) { return pinvouSharedtauriSettings().enqueu
   async function saveSearchSettings(search) {
     return enqueueSettingsWrite(async function () {
       try {
-        state.settings = await invoke("update_search_settings", { search });
+        const settings = await invoke("update_search_settings", { search });
+        window.PinvouBridgeShared.publishSettings(state, settings);
         await loadEffectiveModelConfig();
         notify();
         return true;
@@ -93,6 +97,28 @@ async function getImageInputCapability(...args) { return pinvouSharedtauriSettin
   // overwrite a newer one (audit b). The last request sequence wins.
   let modelsLoadSeq = 0;
 async function loadModels() { return pinvouSharedtauriSettings().loadModels(); }
+  // Store tasks finish independently of the visible page. Reload all model
+  // consumers after a route commit without changing global/session selection.
+  let modelsRefreshPromise = null;
+  let modelsRefreshPending = false;
+  function refreshChangedModels() {
+    modelsRefreshPending = true;
+    if (modelsRefreshPromise) return modelsRefreshPromise;
+    modelsRefreshPromise = (async () => {
+      do {
+        modelsRefreshPending = false;
+        await loadModels();
+        await loadSettings();
+        await loadEffectiveModelConfig();
+      } while (modelsRefreshPending);
+    })().finally(() => { modelsRefreshPromise = null; });
+    return modelsRefreshPromise;
+  }
+  listen("models:changed", () => {
+    return refreshChangedModels().catch(() => {
+      console.warn("[models] linked model refresh failed");
+    });
+  });
   // model 对象字段须与 Rust 侧 SavedModel 的 serde 契约逐字段一致(snake_case):
   // 字段清单以 src-tauri/src/platform/prefs/mod.rs 的 SavedModel 定义为准,此处
   // 不逐一列举以免两处漂移。
@@ -216,7 +242,7 @@ async function probeEndpointModels(request) { return pinvouSharedtauriSettings()
       if (typeof result.accelerator === "string" && result.accelerator) {
         mirror.global_shortcut_accelerator = result.accelerator;
       }
-      state.settings = Object.assign({}, state.settings, mirror);
+      window.PinvouBridgeShared.publishSettings(state, Object.assign({}, state.settings, mirror));
       notify();
     }
     return result;

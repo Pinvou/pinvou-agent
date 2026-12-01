@@ -181,6 +181,7 @@ import {
 import { SceneCardGrid, TemplateCardGrid } from './scene-cards.jsx';
 import { createDesignChange, createDesignChangeScopeKey, reduceScopedDesignChanges, sameDesignChange, uniqueDesignChanges } from './design-changes.js';
 import { createVisualPosterMessageMeta, shouldUseVisualPosterScene } from './visual-poster-scene.js';
+import { markSceneComposerBody } from '../../shared/scene-attachment-prompt-copy.js';
 import {
   createDataVisualizationMessageMeta,
   createDocumentWritingMessageMeta,
@@ -271,6 +272,17 @@ const manualCompactAdmissionStore = { map: {} };
 // Shift+Enter still inserts a newline; Enter during IME composition confirms the candidate text
 // and must not also trigger submit — otherwise one Enter both commits and sends. Matches PetWindow.
 const isPlainEnter = (e) => e.key === 'Enter' && !e.shiftKey && !isImeComposing(e);
+
+// Presentation for the canonical scene registry (scene-registry.js owns the
+// key order and the lane tags); this table only adds the UI label key + icon.
+const SCENE_TAB_PRESENTATION = {
+  [PERSONAL_WORKBENCH_SCENE_KEY]: { labelKey: 'personalWorkbench', Icon: Briefcase },
+  [DOCUMENT_WRITING_SCENE_KEY]: { labelKey: 'documentWriting', Icon: FileText },
+  [POSTER_SCENE_KEY]: { labelKey: 'poster', Icon: ImageIcon },
+  [DATA_VISUALIZATION_SCENE_KEY]: { labelKey: 'dataVisualization', Icon: BarChart2 },
+  [PPT_DESIGN_SCENE_KEY]: { labelKey: 'pptDesign', Icon: Presentation },
+};
+const SCENE_TABS = PINVOU_SCENE_KEYS.map((key) => ({ key, ...SCENE_TAB_PRESENTATION[key] }));
 
 // Chips that survive a truly-accepted send: exactly the refs the send
 // serialized are consumed; chips picked during the send await were never sent
@@ -481,17 +493,6 @@ const recordSendMaterialization = (draftKey, meta) => {
   // stash entry so nothing double-holds them.
   if (carried.length) stashSessionMentionDraft(draftKey, []);
 };
-
-// Presentation for the canonical scene registry (scene-registry.js owns the
-// key order and the lane tags); this table only adds the UI label key + icon.
-const SCENE_TAB_PRESENTATION = {
-  [PERSONAL_WORKBENCH_SCENE_KEY]: { labelKey: 'personalWorkbench', Icon: Briefcase },
-  [DOCUMENT_WRITING_SCENE_KEY]: { labelKey: 'documentWriting', Icon: FileText },
-  [POSTER_SCENE_KEY]: { labelKey: 'poster', Icon: ImageIcon },
-  [DATA_VISUALIZATION_SCENE_KEY]: { labelKey: 'dataVisualization', Icon: BarChart2 },
-  [PPT_DESIGN_SCENE_KEY]: { labelKey: 'pptDesign', Icon: Presentation },
-};
-const SCENE_TABS = PINVOU_SCENE_KEYS.map((key) => ({ key, ...SCENE_TAB_PRESENTATION[key] }));
 
 // legacy assistant 气泡由 item.text 现算 markdown(懒语言注册后恢复高亮所必需),
 // 但 ChatBubble 未 memo 化:输入框每个按键、流式每个 delta、秒级 tick 都会全量
@@ -2637,7 +2638,12 @@ const ToolWelcomeCard = ({ toolId, t, onSend }) => {
         const visibleOutgoing = outgoing;
         let meta;
         if (visibleOutgoing || hasReadyAttachment) {
-          const scenePrompt = sceneBody || t.uiChatScenes.attachmentPrompt;
+          // 来源标记随载荷进转写（2026-11-28 评审 P3 后半）：composer 有手输
+          // 正文带 composer 标记（即使逐字等于附件提示句，回放也不得判空），
+          // 为空补 i18n 提示句并带 auto-attachment-prompt 标记（回放按空原文
+          // 处理、首附件名兜底）。文案与标记单一来源见
+          // shared/scene-attachment-prompt-copy.js。
+          const scenePrompt = markSceneComposerBody(sceneBody, t.uiChatScenes.attachmentPrompt);
           if (visualPosterSceneActive) meta = createVisualPosterMessageMeta(scenePrompt);
           else if (documentWritingSceneActive) meta = createDocumentWritingMessageMeta(scenePrompt);
           else if (personalWorkbenchSceneActive) meta = createPersonalWorkbenchMessageMeta(scenePrompt, templateId);

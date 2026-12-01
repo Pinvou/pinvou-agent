@@ -106,7 +106,7 @@ export function toolWorkspaceResources(tool) {
   const visit = (value) => {
     if (!value || typeof value !== 'object') return;
     if (value.type === 'resource_link') add(value.uri, value.name);
-    else if (value.type === 'diff') add(value.path);
+    if (value.type === 'diff') add(value.path);
     if (Array.isArray(value)) value.forEach(visit);
     else Object.values(value).forEach(visit);
   };
@@ -152,7 +152,7 @@ export function isShrinkClampedToBottom(element, lastScrollHeight, epsilon = 1) 
 export function captureConversationScrollPosition(element, stickToBottom = false) {
   if (!element) return null;
   return {
-    stickToBottom,
+    stickToBottom: Boolean(stickToBottom),
     bottomGap: Math.max(0, element.scrollHeight - element.scrollTop - element.clientHeight),
   };
 }
@@ -172,9 +172,9 @@ export function restoreConversationScrollPosition(element, snapshot) {
  */
 export function stripTerminalControlSequences(value) {
   return String(value ?? '')
-    .replaceAll(OSC_SEQUENCE, '')
-    .replaceAll(CSI_SEQUENCE, '')
-    .replaceAll(SINGLE_ESCAPE_SEQUENCE, '');
+    .replace(OSC_SEQUENCE, '')
+    .replace(CSI_SEQUENCE, '')
+    .replace(SINGLE_ESCAPE_SEQUENCE, '');
 }
 
 function searchToolName(tool) {
@@ -206,10 +206,10 @@ export function isFetchTool(tool) {
 
 function decodeSearchFragment(value) {
   return String(value || '')
-    .replaceAll(String.raw`\r`, '')
-    .replaceAll(String.raw`\n`, '\n')
-    .replaceAll(String.raw`\"`, '"')
-    .replaceAll('\\\\', '\\')
+    .replace(/\\r/g, '')
+    .replace(/\\n/g, '\n')
+    .replace(/\\"/g, '"')
+    .replace(/\\\\/g, '\\')
     .trim();
 }
 
@@ -231,7 +231,7 @@ function collectSearchResults(rawOutput) {
   const results = [];
   const seen = new Set();
   function add(titleValue, urlValue) {
-    const title = decodeSearchFragment(titleValue).replaceAll(/\s+/g, ' ');
+    const title = decodeSearchFragment(titleValue).replace(/\s+/g, ' ');
     const url = validSearchUrl(urlValue);
     if (!title || !url || seen.has(url)) return;
     seen.add(url);
@@ -255,7 +255,7 @@ function toolRawIO(tool) {
   const rawInput = tool && tool.rawInput && typeof tool.rawInput === 'object'
     ? tool.rawInput
     : {};
-  const rawOutputValue = tool && (tool.rawOutput == null ? tool.content : tool.rawOutput);
+  const rawOutputValue = tool && (tool.rawOutput != null ? tool.rawOutput : tool.content);
   const rawOutput = typeof rawOutputValue === 'string'
     ? rawOutputValue
     : rawOutputValue == null
@@ -307,12 +307,12 @@ export function fetchToolDetails(tool) {
     const parsed = new URL(url);
     hostname = parsed.hostname.replace(/^www\./, '');
     const path = parsed.pathname === '/' ? '' : parsed.pathname;
-    target = path.length > 36 ? `${hostname}${path.slice(0, 36)}…` : `${hostname}${path}`;
-  } catch { /* invalid URL: show the original text as-is */ }
+    target = `${hostname}${path.length > 36 ? `${path.slice(0, 36)}…` : path}`;
+  } catch (_) {}
   const statusValue = payload.status;
   const status = statusValue == null || statusValue === '' ? null : Number(statusValue);
   const content = typeof payload.content === 'string' ? payload.content : '';
-  const preview = content.replaceAll(/\s+/g, ' ').trim().slice(0, 320);
+  const preview = content.replace(/\s+/g, ' ').trim().slice(0, 320);
   const contentType = String(payload.content_type
     || (payload.headers && (payload.headers['content-type'] || payload.headers['Content-Type']))
     || '');
