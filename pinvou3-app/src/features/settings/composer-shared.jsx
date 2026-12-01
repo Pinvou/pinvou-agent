@@ -183,6 +183,11 @@ window.addEventListener('pinvou:chat-round-committed', (event) => {
             await onSwitchModelRef(activeSessionId, modelRef);
           } else if (onSwitchModel && modelRef.source === LOCAL_CONFIG_SOURCE) {
             await onSwitchModel(activeSessionId, modelRef.saved_model_id);
+          } else if (bridge.available) {
+            // 默认 bridge 路径（B 形 facade 调用，A 弹层结构的兜底臂）：闭源 A 版
+            // 此处走 switchModelRef（模型商店 ref 面，开源剥离），开源按 B 的
+            // switchModel(id) 兜底，行参 modelRef 携带 saved_model_id。
+            await bridge.models.switchModel(activeSessionId, modelRef.saved_model_id);
           }
           if (owner === modelSelectionOwner.current) setOpen(false);
         } catch (_) {
