@@ -820,8 +820,8 @@ assert.match(
 );
 assert.match(
   settingsViewSource,
-  /const grantBatchClosingFloor = before => \{[\s\S]{0,400}if \(!after \|\| before == null \|\| after\.seq == null \|\| after\.seq <= before\) \{[\s\S]{0,900}return;\s*\n\s*\}\s*\n\s*for \(const booking of batchBookings\) \{\s*\n\s*if \(inFlightModelCreates\.committed\.has\(booking\.primary\)\) \{\s*\n\s*inFlightModelCreates\.absentRetirable\.add\(booking\.primary\);/,
-  'the floor gate must refuse when the evidence seq did not advance (failed/superseded closing read) and record the accepted seq as each booking generation boundary — those bookings settle via a newer accepted list confirming the absence instead of staying stranded (round-36 review J P2-2)',
+  /const grantBatchClosingFloor = before => \{[\s\S]{0,400}if \(!after \|\| before == null \|\| after\.seq == null \|\| after\.seq <= before\) \{[\s\S]{0,900}return;\s*\n\s*\}\s*\n\s*\/\/ Round-36 review \(zhuowp P2-2, round two\): the closing read is a[\s\S]{0,1000}if \(closingExact\.has\(booking\.primary\)\) \{\s*\n\s*inFlightModelCreates\.absentRetirable\.add\(booking\.primary\);/,
+  'the floor gate must refuse when the evidence seq did not advance AND split the grant branch: bookings ABSENT from the post-write closing read are confirmed deletions (retired immediately + tombstoned — a later display failure can no longer strand them), present bookings keep the floor delegation (round-36 review zhuowp P2-2, round two)',
 );
 assert.match(
   settingsViewSource,
