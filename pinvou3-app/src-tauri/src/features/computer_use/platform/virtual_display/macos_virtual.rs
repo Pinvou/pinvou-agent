@@ -1973,8 +1973,11 @@ fn is_app_bundle(program: &str) -> bool {
 /// channel is the only legitimate caller of `/usr/bin/open`) and
 /// executables inside a `.app` bundle (macOS launch constraints kill them
 /// with SIGKILL). Each rejection names the valid form, so the failing call
-/// itself carries the launch-form contract. There is deliberately NO name
-/// normalization here: a bare app name is still not resolved to a bundle.
+/// itself carries the launch-form contract. A trailing slash on a bundle
+/// path (`/Applications/X.app/`) names the bundle, not an executable
+/// inside it, and is stripped so the launch classifies as the bundle it
+/// is. There is deliberately NO name normalization here: a bare app name
+/// is still not resolved to a bundle.
 fn validate_program(program: &str) -> Result<&str, ComputerUseError> {
     let program = program.trim();
     if program.is_empty() {
@@ -1997,7 +2000,12 @@ fn validate_program(program: &str) -> Result<&str, ComputerUseError> {
              /Applications)",
         ));
     }
-    if lowered.contains(".app/") {
+    let program = if lowered.ends_with(".app/") {
+        &program[..program.len() - 1]
+    } else {
+        program
+    };
+    if program.to_ascii_lowercase().contains(".app/") {
         return Err(ComputerUseError::failed(
             "open: executables inside a .app bundle are killed by macOS \
              launch constraints — pass the full .app bundle path as \
@@ -5857,6 +5865,17 @@ mod tests {
         assert!(validate_program("/Applications/Open.app").is_ok());
         assert!(validate_program("openbeta").is_ok());
         assert!(validate_program("/usr/bin/ffmpeg").is_ok());
+        // A trailing slash names the bundle itself, not an executable
+        // inside it — it classifies as the bundle it is (case-insensitive)
+        // instead of being rejected with the inner-executable trap error.
+        assert_eq!(
+            validate_program("/Applications/Safari.app/").unwrap(),
+            "/Applications/Safari.app"
+        );
+        assert_eq!(
+            validate_program("/tmp/thing.APP/").unwrap(),
+            "/tmp/thing.APP"
+        );
     }
 
     /// The two remaining direct-exec launch failures carry the launch-form
