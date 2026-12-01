@@ -1816,6 +1816,17 @@ pub struct EnginePool {
     /// [`SessionTurnLocks`], but a SEPARATE map — sharing the turn-lock map
     /// would serialize hot posture syncs behind live turns.
     safety_sync_locks: SessionTurnLocks,
+    /// Monotonic count of live-engine ruleset refresh broadcasts (round-34
+    /// review J P2, missed-refresh race): every refresh_permission_rulesets
+    /// call bumps this at entry. The spawn posture catch-up composes its
+    /// ruleset OUTSIDE the entries lock while the engine is still absent
+    /// from the refresh targets — a connector/skill/sudo toggle whose
+    /// broadcast completes during that composition window would otherwise
+    /// be missed by the accepted pre-composed ruleset until the next
+    /// refresh or respawn. Comparing the epoch before composing and inside
+    /// the publication hold (retrying the composition on drift) makes the
+    /// catch-up as fresh as the post-publication state.
+    ruleset_refresh_epoch: std::sync::Arc<std::sync::atomic::AtomicU64>,
     turn_lifecycles: SessionTurnLifecycles,
     shell_managers: SessionShellManagers,
     turn_shell_tasks: SessionTurnShellTasks,
@@ -2157,6 +2168,7 @@ impl EnginePool {
             eval_model_snapshots: EvalModelSnapshots::default(),
             turn_locks: SessionTurnLocks::default(),
             safety_sync_locks: SessionTurnLocks::default(),
+            ruleset_refresh_epoch: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             turn_lifecycles: SessionTurnLifecycles::default(),
             shell_managers: SessionShellManagers::default(),
             turn_shell_tasks: SessionTurnShellTasks::default(),
@@ -3058,6 +3070,16 @@ impl EnginePool {
             // posture+ruleset pair, and a gated sync landing in the retry
             // window finds the published entry and live-syncs as before.
             let mut snapshot_mode = self.store.mode_state(session_id).mode;
+            // Missed-refresh race (round-34 review J P2): the engine is
+            // absent from refresh target discovery until it is published,
+            // so a broadcast completing during the composition below would
+            // never reach it. Snapshot the epoch before composing and
+            // re-check it inside the hold; drift means a refresh ran (and
+            // missed this engine) while the pre-composed ruleset was being
+            // built — drop the lock and re-compose outside it.
+            let mut epoch_snapshot = self
+                .ruleset_refresh_epoch
+                .load(std::sync::atomic::Ordering::Acquire);
             let mut ruleset = self.scope_ruleset_for_lane_mode(session_id, snapshot_mode, &engine);
             // The entry is built once and inserted on the first hold only
             // (take()); the retry path re-derives the catch-up pair, never
@@ -3078,11 +3100,19 @@ impl EnginePool {
                     entries.insert(session_id.to_string(), entry);
                 }
                 let fresh_state = self.store.mode_state(session_id);
-                if fresh_state.mode != snapshot_mode {
+                let epoch_now = self
+                    .ruleset_refresh_epoch
+                    .load(std::sync::atomic::Ordering::Acquire);
+                if fresh_state.mode != snapshot_mode || epoch_now != epoch_snapshot {
                     // Mode raced the composition (the ruleset's profile
-                    // input): release the lock and re-derive outside it.
+                    // input), or a ruleset refresh broadcast ran and missed
+                    // this still-unpublished engine: release the lock and
+                    // re-derive outside it.
                     drop(entries);
                     snapshot_mode = self.store.mode_state(session_id).mode;
+                    epoch_snapshot = self
+                        .ruleset_refresh_epoch
+                        .load(std::sync::atomic::Ordering::Acquire);
                     ruleset = self.scope_ruleset_for_lane_mode(session_id, snapshot_mode, &engine);
                     continue;
                 }
@@ -5291,6 +5321,11 @@ impl EnginePool {
     /// a failed engine keeps its previous ruleset until the next refresh
     /// trigger or respawn (the documented round-8 L4-4 residual).
     pub async fn refresh_permission_rulesets(&self) -> Result<()> {
+        // Round-34 review (J P2): bump BEFORE target discovery so a spawn
+        // catch-up composing concurrently (engine still absent from the
+        // targets) always observes the drift and re-composes post-refresh.
+        self.ruleset_refresh_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
         let targets = self.live_engine_targets().await;
         let mut failures = Vec::new();
         for (sid, engine) in targets {
@@ -10805,10 +10840,41 @@ mod scheduled_model_tests {
              not delay unrelated sessions' handle_for)"
         );
         assert!(
-            hold.contains("if fresh_state.mode != snapshot_mode {"),
-            "the staleness gate must sit inside the hold so a raced mode \
-             re-derives the ruleset outside the lock (round-5 P2 preserved)"
+            hold.contains("if fresh_state.mode != snapshot_mode || epoch_now != epoch_snapshot {",),
+            "the staleness gate must sit inside the hold so a raced mode OR a \
+             missed ruleset refresh re-derives the ruleset outside the lock \
+             (round-5 P2 preserved; round-34 J P2 missed-refresh race)"
         );
+        // Barrier pin for the missed-refresh interleaving (round-34 J P2):
+        // the epoch is snapshotted BEFORE the composition and re-checked
+        // inside the hold, and every refresh broadcast bumps the epoch at
+        // entry (before target discovery) — so any broadcast completing
+        // while the still-unpublished engine composes is always observed.
+        let epoch_snap_at = hold
+            .find("let mut epoch_snapshot = self")
+            .expect("the epoch snapshot must precede the composition");
+        assert!(
+            epoch_snap_at < compose_at,
+            "the epoch must be snapshotted before the ruleset composition"
+        );
+        assert!(
+            hold.contains(".ruleset_refresh_epoch"),
+            "the hold must re-read the refresh epoch alongside the posture"
+        );
+        let refresh_body = production_body(src, "pub async fn refresh_permission_rulesets(");
+        {
+            let bump_at = refresh_body
+                .find("fetch_add(1, std::sync::atomic::Ordering::Release)")
+                .expect("the refresh must bump the broadcast epoch");
+            let targets_at = refresh_body
+                .find("self.live_engine_targets()")
+                .expect("the refresh target discovery must exist");
+            assert!(
+                bump_at < targets_at,
+                "the epoch bump must precede target discovery so a concurrent \
+                 spawn catch-up always sees the refresh"
+            );
+        }
         let drop_at = hold
             .find("drop(entries);")
             .expect("the stale retry must drop the lock before recomposing");
