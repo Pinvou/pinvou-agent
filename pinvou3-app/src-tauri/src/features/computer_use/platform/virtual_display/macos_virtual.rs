@@ -5846,6 +5846,10 @@ mod tests {
                 error.contains("/System/Applications") && error.contains("/Applications"),
                 "{trap}: the rejection must disclose both install locations: {error}"
             );
+            assert!(
+                error.contains("/System/Applications/Utilities"),
+                "{trap}: the rejection must disclose the Utilities subfolder: {error}"
+            );
         }
         for trap in [
             "TextEdit.app/Contents/MacOS/TextEdit",
