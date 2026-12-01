@@ -1064,7 +1064,6 @@ mod switch_error_fold_tests {
     //! persist suffix AND the ask suffix — instead of letting the ask half
     //! vanish behind the mode half. The bare two-arg fold dropped `ask_error`
     /// exactly when both halves broke; this pin holds all four shapes.
-
     use super::*;
 
     #[test]
