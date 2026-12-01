@@ -50,10 +50,13 @@ import EndpointModelPicker from './endpoint-model-picker.jsx';
 import {
   ADD_ALL_BATCH_LIMIT,
   effectiveRouteKey,
+  identityPair,
   keysHit,
   modelDuplicationKeys,
   normalizeDiscoveredRows,
+  pairConflict,
   savedModelEffectiveRoute,
+  savedIdentityPairs,
   savedModelKeys,
   splitBatchAdd,
 } from './endpoint-model-picker-logic.js';
@@ -1134,7 +1137,22 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
         let closingSeqBefore = readPublishedEvidence()?.seq ?? null;
         const grantBatchClosingFloor = before => {
           const after = readPublishedEvidence();
-          if (!after || before == null || after.seq == null || after.seq <= before) return;
+          if (!after || before == null || after.seq == null || after.seq <= before) {
+            // Discarded/superseded closing read (round-36 review J P2-2):
+            // no floor — but record the current accepted seq as each
+            // booking's generation boundary, so a LATER accepted list
+            // confirming the absence settles the reservation through the
+            // mirror's generation-release arm instead of stranding it
+            // until application reload.
+            for (const booking of batchBookings) {
+              if (!inFlightModelCreates.committed.has(booking.primary)) continue;
+              const existing = inFlightModelCreates.requestSeqByKey.get(booking.primary);
+              if (existing == null || (after && after.seq != null && after.seq > existing)) {
+                inFlightModelCreates.requestSeqByKey.set(booking.primary, after ? after.seq : null);
+              }
+            }
+            return;
+          }
           for (const booking of batchBookings) {
             if (inFlightModelCreates.committed.has(booking.primary)) {
               inFlightModelCreates.absentRetirable.add(booking.primary);
@@ -1927,49 +1945,54 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
       // from the 1.0.2 bug), so the hint switches to the edit-mode copy
       // (dedupe first, then edit). Local candidate row adds run the same
       // contract via handleLocalModelAdd.
-      // Not memoized, same as endpointSavedKeys (React Compiler constraint;
-      // rebuilding the key set is sub-millisecond).
-      const formSavedKeys = savedModelKeys((models || []).filter(saved => saved && saved.id !== initial.id));
       // The form's effective route is part of the identity (review P2): a
       // gateway can serve the same model at the same base URL under both
       // protocols, so the saved-key set and the form key must carry it.
       const formKeys = modelDuplicationKeys(model.trim(), baseUrl.trim(), effectiveRouteKey(endpointMode, preset), preset);
-      const keySetsEqual = (a, b) => a.size === b.size && [...a].every(k => b.has(k));
+      // Round-36 review (J+zhuowp P2, pairwise introduced conflict): the
+      // guard compares the OLD and PROPOSED identities against EVERY other
+      // record — the edit blocks only when the proposed identity conflicts
+      // with a record the old identity did NOT (the native introduced
+      // semantics). This subsumes every earlier special case: an
+      // identity-unchanged edit conflicts with exactly the same records
+      // (never introduced), a legacy-pair rename keeps its conflict
+      // relation to the twin (never introduced), a fresh duplicate with no
+      // old identity is always introduced (blocked), and the edited
+      // record's own confirmed entry cannot mask or be masked — the
+      // pairwise test never sees it.
+      const formPair = identityPair(model.trim(), baseUrl.trim(), effectiveRouteKey(endpointMode, preset), preset);
+      // The record BEING edited is excluded from the conflict universe by
+      // its exact identity key — round-36 browser evidence showed the id
+      // filter alone can leave the edited record itself inside `others`
+      // (the detector-row edit path passes a draft whose id differs), and
+      // the record then conflicts with ITSELF, defeating the introduced
+      // test. An exact byte-twin of the edited record is excluded too —
+      // native introduced semantics for that twin is identical either way
+      // (conflict(new,x) === conflict(old,x) === true).
+      const editingPair = initial && initial.id
+        ? identityPair(initial.model, initial.base_url, savedModelEffectiveRoute(initial), initial.preset)
+        : null;
+      const savedOthers = savedIdentityPairs((models || []).filter(saved => saved && saved.id !== initial.id))
+        .filter(other => !editingPair || other.exact !== editingPair.exact);
+      const editingConflicted = editingPair
+        ? savedOthers.some(other => editingPair && pairConflict(editingPair, other))
+        : false;
+      const introducedSaved = savedOthers.some(other => pairConflict(formPair, other)) && !editingConflicted;
       // Read-failure freeze (review P2): the empty list must not retract
       // confirmed identities — the effect above skips the mirror refresh,
-      // and this form-level check folds the frozen mirror in so the same
-      // identity cannot land a second new id inside the failed-read window.
-      // Edit mode excludes the edited record's own identity key (the direct
-      // part excludes by id; the frozen mirror only carries keys, so the
-      // exclusion uses initial's identity key). Create mode has no
-      // initial.id, so nothing is excluded.
-      const editingKeys = initial && initial.id ? modelDuplicationKeys(initial.model, initial.base_url, savedModelEffectiveRoute(initial), initial.preset) : null;
-      const frozenListed = inFlightModelCreates.listed;
-      // Identity-unchanged edits are exempt from the saved-key arm (review
-      // P2: a legacy duplicate pair blocked in-place edits): when the form
-      // identity equals the edited record's own stored key — credential
-      // rotation, name/alias touch-ups — the edit cannot change the
-      // duplicate topology (the native writer updates the selected record
-      // id in place), so a pre-existing twin must not force the dedupe
-      // hint. Identity-CHANGING edits on a twin still hit the arm (the
-      // resulting key would join the twin's slot = a new duplicate).
-      const editIdentityUnchanged = !!editingKeys && keySetsEqual(formKeys, editingKeys);
-      // Round-36 review (zhuowp P2, edit self-exclusion on the confirmed
-      // mirror): the frozen mirror carries the SELECTED record's own keys —
-      // an identity-CHANGING rename (mixed → MiXeD / mixed:latest) shared
-      // the old lane slot and disabled Save with a healthy list and no
-      // other saved model. The mirror arm now filters out the edited
-      // record's own tagged keys before hitting; a genuine twin of the NEW
-      // identity still blocks through the direct saved-key arm.
-      const editingKeySet = editingKeys ? new Set([...editingKeys]) : null;
-      const frozenOthers = editingKeySet && frozenListed
-        ? new Set([...frozenListed].filter(key => !editingKeySet.has(key)))
-        : frozenListed;
-      const legacyPairEdit = !!editingKeys && keysHit(editingKeys, formSavedKeys);
-      const mirrorAlreadyConflicted = !!editingKeys && !!frozenOthers && keysHit(editingKeys, frozenOthers);
-      const duplicateSaved = (!editIdentityUnchanged && keysHit(formKeys, formSavedKeys) && !legacyPairEdit)
+      // and this form-level check folds the frozen mirror in (pairwise,
+      // the edited record excluded by its exact key) so the same identity
+      // cannot land a second new id inside the failed-read window.
+      const frozenListed = (inFlightModelCreates.listedPairs || [])
+        .filter(other => !editingPair || other.exact !== editingPair.exact);
+      const editingConflictedMirror = editingPair
+        ? frozenListed.some(other => editingPair && pairConflict(editingPair, other))
+        : false;
+      const introducedMirror = frozenListed.some(other => pairConflict(formPair, other)) && !editingConflictedMirror;
+      const duplicateSaved = introducedSaved
         || keysHit(formKeys, pendingSavedKeys)
-        || (!editIdentityUnchanged && !!frozenOthers && keysHit(formKeys, frozenOthers) && !mirrorAlreadyConflicted);
+        || introducedMirror;
+
       // 按钮态与 doSave 的守卫同口径(r4 复审 MINOR):同身份在途(注册表,
       // 跨弹窗重开存活)或本地行添加挂起时守卫会静默吞掉点击——按钮不得在
       // 这些窗口里看起来可点。
@@ -3546,6 +3569,12 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
           : userModels;
         const listed = savedModelKeys(source);
         inFlightModelCreates.listed = listed;
+        // Round-36 review (J+zhuowp P2): the pairwise mirror arm reads
+        // record pairs, not string keys — a flat set cannot tell WHICH
+        // record a shared key belongs to (the legacy-pair allowance
+        // erasure bug).
+        const listedPairs = savedIdentityPairs(source);
+        inFlightModelCreates.listedPairs = listedPairs;
         if (failed) return;
         // Round-36 review (zhuowp P2): a successful list presenting a
         // previously-deleted identity invalidates the deletion evidence —

@@ -303,6 +303,54 @@ export function savedModelKeys(savedModels) {
 }
 
 /**
+ * The identity PAIR of one candidate/record: both collision lines (exact
+ * bytes + lane-canonical) plus the lane flag and the key triple parts, so a
+ * PAIRWISE conflict test can apply the fold exclusively between two
+ * local-family sides (round-36 review J+zhuowp P2, legacy edits).
+ * @returns {{exact: string, canonical: string, local: boolean}}
+ */
+export function identityPair(modelId, baseUrl, route, preset) {
+  const exact = exactModelKey(modelId, baseUrl, route);
+  return {
+    exact,
+    canonical: modelDuplicationKey(modelId, baseUrl, route, preset),
+    local: preset === 'local_vllm',
+    url: normalizeBaseUrlKey(baseUrl),
+    route: (route || '').trim().toLowerCase(),
+    dbg: exact,
+  };
+}
+
+/**
+ * Pairwise conflict: same endpoint+route AND (byte-equal ids OR both sides
+ * local with folded-equal canonical ids) — the exact JS mirror of the
+ * native identity_ids_conflict.
+ */
+export function pairConflict(a, b) {
+  return (a.exact === b.exact)
+    || (a.local && b.local && a.canonical === b.canonical);
+}
+
+/**
+ * Identity pairs of already-saved models (round-36 review J+zhuowp P2):
+ * per-record pairs let the form guard run the pairwise introduced-conflict
+ * test against every other record instead of a flat string-key set that
+ * cannot tell WHICH record a shared key belongs to.
+ * @param {Array<{model?: string, id?: string, base_url?: string, endpoint_mode?: string|null, preset?: string|null}>} savedModels SavedModel records.
+ * @returns {Array<{exact: string, canonical: string, local: boolean}>}
+ */
+export function savedIdentityPairs(savedModels) {
+  const pairs = [];
+  for (const model of Array.isArray(savedModels) ? savedModels : []) {
+    if (!model) continue;
+    const wireId = model.model || model.id;
+    if (!wireId) continue;
+    pairs.push(identityPair(wireId, model.base_url, savedModelEffectiveRoute(model), model.preset));
+  }
+  return pairs;
+}
+
+/**
  * Normalize an `EndpointModelsListing` into render rows. Tolerates a missing
  * listing (returns []), legacy string-only model entries, and keeps the
  * optional per-fact source discriminants so rows can tag 端点/目录 origins.

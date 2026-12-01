@@ -650,18 +650,28 @@ assert.match(addAllDialogSource, /onCancel=\{\(\) => setAddAllModelsConfirm\(nul
 // 双条目)。守卫禁用保存 + 行内提示 + doSave 早退;编辑态必须排除自身 id。
 assert.match(
   settingsViewSource,
-  /const formSavedKeys = savedModelKeys\(\(models \|\| \[\]\)\.filter\(saved => saved && saved\.id !== initial\.id\)\);/,
+  /const savedOthers = savedIdentityPairs\(\(models \|\| \[\]\)\.filter\(saved => saved && saved\.id !== initial\.id\)\)\s*\n\s*\.filter\(other => !editingPair \|\| other\.exact !== editingPair\.exact\);/,
   'the form-save duplicate guard must fold the saved list minus the record being edited (self-exclusion keeps the edit flow saveable) — removing the id filter must go red',
 );
 assert.match(
   settingsViewSource,
-  /const editingKeySet = editingKeys \? new Set\(\[\.\.\.editingKeys\]\) : null;\s*\n\s*const frozenOthers = editingKeySet && frozenListed\s*\n\s*\? new Set\(\[\.\.\.frozenListed\]\.filter\(key => !editingKeySet\.has\(key\)\)\)\s*\n\s*: frozenListed;/,
-  'the frozen mirror arm must exclude the edited record own tagged keys (round-36 zhuowp P2: an identity-CHANGING rename shared the old lane slot and disabled Save with a healthy list and no other saved model)',
+  /const formPair = identityPair\(model\.trim\(\), baseUrl\.trim\(\), effectiveRouteKey\(endpointMode, preset\), preset\);[\s\S]{0,700}const editingPair = initial && initial\.id\s*\n\s*\? identityPair\(initial\.model, initial\.base_url, savedModelEffectiveRoute\(initial\), initial\.preset\)\s*\n\s*: null;\s*\n\s*const savedOthers = savedIdentityPairs\(\(models \|\| \[\]\)\.filter\(saved => saved && saved\.id !== initial\.id\)\)\s*\n\s*\.filter\(other => !editingPair \|\| other\.exact !== editingPair\.exact\);/,
+  'the form guard must build identity PAIRS over the saved list minus the edited record, then drop any pair sharing the edited record exact key (round-36 browser evidence: the detector-row edit path passes a draft id, so the record itself stayed in others and conflicted with itself, defeating the introduced test)',
 );
 assert.match(
   settingsViewSource,
-  /const legacyPairEdit = !!editingKeys && keysHit\(editingKeys, formSavedKeys\);\s*\n\s*const mirrorAlreadyConflicted = !!editingKeys && !!frozenOthers && keysHit\(editingKeys, frozenOthers\);\s*\n\s*const duplicateSaved = \(!editIdentityUnchanged && keysHit\(formKeys, formSavedKeys\) && !legacyPairEdit\)\s*\n\s*\|\| keysHit\(formKeys, pendingSavedKeys\)\s*\n\s*\|\| \(!editIdentityUnchanged && !!frozenOthers && keysHit\(formKeys, frozenOthers\) && !mirrorAlreadyConflicted\);/,
-  'the form-save duplicate guard must reuse the picker dual keys (round-35 review P2) with the round-36 legacy-pair allowance: an edit that PRESERVES the existing conflict (the proposed identity hits a record the OLD identity already hit) proceeds — only an INTRODUCED conflict blocks, mirroring the native introduced semantics (zhuowp round-36 P2-2). The frozen mirror arm folds the read-failure freeze the same way (round-35 review P2: an emptied list must not retract confirmed identities)',
+  /const editingConflicted = editingPair\s*\n\s*\? savedOthers\.some\(other => editingPair && pairConflict\(editingPair, other\)\)\s*\n\s*: false;\s*\n\s*const introducedSaved = savedOthers\.some\(other => pairConflict\(formPair, other\)\) && !editingConflicted;/,
+  'the saved-key arm must use the pairwise INTRODUCED rule (round-36 J+zhuowp P2: legacy-pair renames preserve their conflict relation and proceed; fresh duplicates block)',
+);
+assert.match(
+  settingsViewSource,
+  /const frozenListed = \(inFlightModelCreates\.listedPairs \|\| \[\]\)\s*\n\s*\.filter\(other => !editingPair \|\| other\.exact !== editingPair\.exact\);\s*\n\s*const editingConflictedMirror = editingPair\s*\n\s*\? frozenListed\.some\(other => editingPair && pairConflict\(editingPair, other\)\)\s*\n\s*: false;\s*\n\s*const introducedMirror = frozenListed\.some\(other => pairConflict\(formPair, other\)\) && !editingConflictedMirror;/,
+  'the frozen mirror arm must use the same pairwise INTRODUCED rule over pairs minus the edited record exact key (round-36 J+zhuowp P2: per-record pairs make the legacy allowance erasure bug structurally impossible)',
+);
+assert.match(
+  settingsViewSource,
+  /const duplicateSaved = introducedSaved\s*\n\s*\|\| keysHit\(formKeys, pendingSavedKeys\)\s*\n\s*\|\| introducedMirror;/,
+  'the duplicate guard resolves to pairwise introduced evidence OR the in-flight pending reservation',
 );
 assert.match(
   settingsViewSource,
@@ -727,7 +737,7 @@ assert.match(
 );
 assert.match(
   settingsViewSource,
-  /inFlightModelCreates\.listed = listed;\s*if \(failed\) return;\s*\/\/ Round-36 review \(zhuowp P2\): a successful list presenting a[\s\S]{0,220}for \(const key of \[\.\.\.inFlightModelCreates\.acceptedAbsence\]\) \{\s*if \(listed\.has\(key\)\) inFlightModelCreates\.acceptedAbsence\.delete\(key\);\s*\}\s*let retired = false;\s*for \(const key of \[\.\.\.inFlightModelCreates\.committed\]\) \{[\s\S]{0,2400}const exactKey = inFlightModelCreates\.exactByKey\.get\(key\);\s*if \(!listed\.has\(key\) && !\(exactKey != null && listed\.has\(exactKey\)\) && !inFlightModelCreates\.absentRetirable\.has\(key\)\) \{[\s\S]{0,900}const bookedSeq = inFlightModelCreates\.requestSeqByKey\.get\(key\);[\s\S]{0,400}const liveEvidence = typeof bridge\.models\?\.readPublishedModelsEvidence === 'function'\s*\?\s*bridge\.models\.readPublishedModelsEvidence\(\)\s*:\s*null;\s*if \(!\(liveEvidence && bookedSeq != null && liveEvidence\.seq > bookedSeq\)\) continue;\s*\}\s*inFlightModelCreates\.committed\.delete\(key\);\s*if \(exactKey != null\) \{\s*inFlightModelCreates\.committedExact\.delete\(exactKey\);\s*inFlightModelCreates\.exactByKey\.delete\(key\);\s*\}\s*inFlightModelCreates\.absentRetirable\.delete\(key\);\s*inFlightModelCreates\.requestSeqByKey\.delete\(key\);\s*retired = true;\s*\}[\s\S]{0,700}if \(retired\) setJustSavedKeys\(prev => new Set\(prev\)\);\s*\}\);/,
+  /inFlightModelCreates\.listed = listed;\s*\/\/ Round-36 review \(J\+zhuowp P2\): the pairwise mirror arm reads[\s\S]{0,400}inFlightModelCreates\.listedPairs = listedPairs;\s*if \(failed\) return;\s*\/\/ Round-36 review \(zhuowp P2\): a successful list presenting a[\s\S]{0,220}for \(const key of \[\.\.\.inFlightModelCreates\.acceptedAbsence\]\) \{\s*if \(listed\.has\(key\)\) inFlightModelCreates\.acceptedAbsence\.delete\(key\);\s*\}\s*let retired = false;\s*for \(const key of \[\.\.\.inFlightModelCreates\.committed\]\) \{[\s\S]{0,2400}const exactKey = inFlightModelCreates\.exactByKey\.get\(key\);\s*if \(!listed\.has\(key\) && !\(exactKey != null && listed\.has\(exactKey\)\) && !inFlightModelCreates\.absentRetirable\.has\(key\)\) \{[\s\S]{0,900}const bookedSeq = inFlightModelCreates\.requestSeqByKey\.get\(key\);[\s\S]{0,400}const liveEvidence = typeof bridge\.models\?\.readPublishedModelsEvidence === 'function'\s*\?\s*bridge\.models\.readPublishedModelsEvidence\(\)\s*:\s*null;\s*if \(!\(liveEvidence && bookedSeq != null && liveEvidence\.seq > bookedSeq\)\) continue;\s*\}\s*inFlightModelCreates\.committed\.delete\(key\);\s*if \(exactKey != null\) \{\s*inFlightModelCreates\.committedExact\.delete\(exactKey\);\s*inFlightModelCreates\.exactByKey\.delete\(key\);\s*\}\s*inFlightModelCreates\.absentRetirable\.delete\(key\);\s*inFlightModelCreates\.requestSeqByKey\.delete\(key\);\s*retired = true;\s*\}[\s\S]{0,700}if \(retired\) setJustSavedKeys\(prev => new Set\(prev\)\);\s*\}\);/,
   'the SettingsView effect must refresh the live listed mirror and retire committed keys on a successful list — present (confirmed, ⑦.8) or absent with the floor (deleted mid-tail, review P2×2: the save chain refresh is a post-upsert read under last-write-wins, so a later successful list lacking the identity means deletion; a stranded reservation would block the legitimate re-add until reload) — with the failed-read freeze preceding both; a retirement must flush one bounded re-render (the retiring commit\'s derived pendingSavedKeys still carries the pre-retirement book, so without the flush the consuming rows stay disabled forever — the r10 absent+floor path proved this live) — and a present-only booking carrying its superseded request seq releases when a NEWER accepted publication (live seq greater than the booked seq) confirms the absence (r13 late-deletion release; observations at or below the booked seq stay without evidence)',
 );
 assert.match(
@@ -810,8 +820,34 @@ assert.match(
 );
 assert.match(
   settingsViewSource,
-  /const grantBatchClosingFloor = before => \{[\s\S]{0,700}if \(!after \|\| before == null \|\| after\.seq == null \|\| after\.seq <= before\) return;/,
-  'the floor gate must refuse when the evidence seq did not advance (failed/superseded closing read) — those bookings stay present-only until a NEWER accepted list confirms the absence',
+  /const grantBatchClosingFloor = before => \{[\s\S]{0,400}if \(!after \|\| before == null \|\| after\.seq == null \|\| after\.seq <= before\) \{[\s\S]{0,900}return;\s*\n\s*\}\s*\n\s*for \(const booking of batchBookings\) \{\s*\n\s*if \(inFlightModelCreates\.committed\.has\(booking\.primary\)\) \{\s*\n\s*inFlightModelCreates\.absentRetirable\.add\(booking\.primary\);/,
+  'the floor gate must refuse when the evidence seq did not advance (failed/superseded closing read) and record the accepted seq as each booking generation boundary — those bookings settle via a newer accepted list confirming the absence instead of staying stranded (round-36 review J P2-2)',
+);
+assert.match(
+  settingsViewSource,
+  /await bridge\.models\.reloadSavedModels\(\);\s*grantBatchClosingFloor\(closingSeqBefore\);/,
+  'the failure path best-effort reload grants the floor through the same evidence gate (round-35 review J P3)',
+);
+// Round-36 review (zhuowp P2-3): BOTH bridge lanes snapshot the accepted
+// evidence before the tail read and classify against the newest accepted
+// state at completion (a confirmed deletion outranks a stale tail row even
+// when a later display refresh fails).
+for (const source of saveModelBridgeSources) {
+  assert.match(
+    source,
+    /const evidenceBeforeTail = readPublishedModelsEvidence\(\);\s*\n\s*const tail = await loadModels\(\);/,
+    'the save chain snapshots the accepted evidence BEFORE its tail read (round-36 zhuowp P2-3: the accepted tail list can be an earlier present row when a newer accepted read confirms a deletion during the remaining refresh)',
+  );
+  assert.match(
+    source,
+    /const evidenceAfter = readPublishedModelsEvidence\(\);\s*\n\s*if \(evidenceAfter\.seq > evidenceBeforeTail\.seq\) \{\s*\n\s*return listFailed \? \{ refresh: 'failed' \} : \{ refresh: 'ok', models: evidenceAfter\.models \};/,
+    'the chain must classify against the newest accepted state at completion (round-36 zhuowp P2-3: a confirmed deletion outranks the stale tail row even when a later display refresh fails)',
+  );
+}
+assert.match(
+  settingsViewSource,
+  /const existing = inFlightModelCreates\.requestSeqByKey\.get\(booking\.primary\);\s*\n\s*if \(existing == null \|\| \(after && after\.seq != null && after\.seq > existing\)\) \{\s*\n\s*inFlightModelCreates\.requestSeqByKey\.set\(booking\.primary, after \? after\.seq : null\);/,
+  'a discarded closing read records the accepted seq as each booking generation boundary (round-36 review J P2-2: a later accepted list confirming the absence settles the reservation through the mirror generation-release arm instead of stranding it until reload)',
 );
 assert.match(
   settingsViewSource,
@@ -901,7 +937,7 @@ assert.match(
 // return's published* snapshot cannot see publications accepted during the
 // remaining refresh, and the original schedule — N discarded first, N+1 and
 // the delete publishing inside the tail — still stranded the reservation).
-const verdictArmPin = src => /if \(options && options\.deferRefresh\) return \{ refresh: 'deferred' \};[\s\S]{0,3200}const tail = await loadModels\(\);\s*const superseded = !tail \|\| !tail\.accepted;\s*const listFailed = !superseded && tail\.failed === true;[\s\S]{0,700}if \(superseded\) \{\s*const live = readPublishedModelsEvidence\(\);\s*if \(live\.seq > tail\.requestedSeq && !live\.failed\) \{\s*return \{ refresh: 'ok', models: live\.models \};\s*\}\s*return \{ refresh: 'superseded', requestedSeq: tail\.requestedSeq \};\s*\}\s*return listFailed \? \{ refresh: 'failed' \} : \{ refresh: 'ok', models: tail\.models \};/.test(src);
+const verdictArmPin = src => /if \(options && options\.deferRefresh\) return \{ refresh: 'deferred' \};[\s\S]{0,3800}const evidenceBeforeTail = readPublishedModelsEvidence\(\);\s*const tail = await loadModels\(\);\s*const superseded = !tail \|\| !tail\.accepted;\s*const listFailed = !superseded && tail\.failed === true;[\s\S]{0,700}if \(superseded\) \{\s*const live = readPublishedModelsEvidence\(\);\s*if \(live\.seq > tail\.requestedSeq && !live\.failed\) \{\s*return \{ refresh: 'ok', models: live\.models \};\s*\}\s*return \{ refresh: 'superseded', requestedSeq: tail\.requestedSeq \};\s*\}\s*const evidenceAfter = readPublishedModelsEvidence\(\);\s*if \(evidenceAfter\.seq > evidenceBeforeTail\.seq\) \{\s*return listFailed \? \{ refresh: 'failed' \} : \{ refresh: 'ok', models: evidenceAfter\.models \};\s*\}\s*return listFailed \? \{ refresh: 'failed' \} : \{ refresh: 'ok', models: tail\.models \};/.test(src);
 assert.equal(
   verdictArmPin(fs.readFileSync(path.join(__dirname, '..', 'src', 'platform', 'tauri', 'bridge', 'settings.js'), 'utf8')),
   true,
@@ -4116,10 +4152,13 @@ async function modalWidth(page, headingText) {
     const root = document.querySelector('[data-testid="model-form-dialog"]');
     const save = root.querySelector('[data-testid="model-form-save"]');
     const hint = root.querySelector('[data-testid="model-form-duplicate-hint"]');
+    const models = window.__SETTINGS_TEST__.models();
     return {
       saveDisabled: !!save && save.disabled,
       hintShown: !!hint,
       hintText: hint ? (hint.textContent || '').trim() : '',
+      dbg: save ? save.getAttribute('data-dbg') : null,
+      dbgModels: models.filter(m => m && (m.model || '').includes('deepseek')).map(m => ({ model: m.model, base_url: m.base_url, preset: m.preset, id: m.id })),
     };
   });
   rec('⑦.2c 身份改向另一已存条目仍拦:保存禁用且编辑态文案保留(豁免边界)',
