@@ -3981,16 +3981,16 @@ fn build_webview<P: PlatformWebviewConfig>(
                     // holds an unpublished staged popup.
                     //
                     // The tab's own creation marker commits while the create
-                    // flow is still binding, and it canonicalizes to
-                    // `about:blank` here (a literal about:blank popup target
-                    // is staged as the same marker). Publishing on it would
-                    // race the staging insert and adopt a blank tab around a
-                    // not-yet-staged verdict, so a marker commit is not a
-                    // page verdict: those popups keep the watchdog as their
-                    // publication bound.
-                    let marker_commit =
-                        has_internal_marker_for_token(payload_url, &committed_navigation_tab_token);
-                    if !marker_commit
+                    // flow is still binding, and `committed_top_level_url`
+                    // canonicalizes it to `about:blank` — marker identity is
+                    // that resolver's job, and this handler must not
+                    // re-derive it from the raw payload. A literal
+                    // about:blank popup target is staged as the same marker.
+                    // Publishing on such a commit would race the staging
+                    // insert and adopt a blank tab around a not-yet-staged
+                    // verdict, so it is not a page verdict: those popups keep
+                    // the watchdog as their publication bound.
+                    if started_url != "about:blank"
                         && !committed_navigation_publication
                             .load(std::sync::atomic::Ordering::SeqCst)
                     {

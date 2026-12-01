@@ -731,10 +731,12 @@ test('user popups stay hidden until a page commit or a download settles', () => 
   assert.ok(startedPin, 'page commit publishes staged popups');
   // The tab's own creation marker canonicalizes to about:blank and commits
   // while the create flow is still binding; it is not a page verdict and
-  // must never race the staging insert into an early publication.
+  // must never race the staging insert into an early publication. Marker
+  // identity is read from the canonicalized started URL — the raw-payload
+  // marker check stays banned in this handler.
   assert.match(
     nativeHost,
-    /let marker_commit =\s*has_internal_marker_for_token\(payload_url, &committed_navigation_tab_token\);\s*if !marker_commit\s*&& !committed_navigation_publication\s*\.load\(std::sync::atomic::Ordering::SeqCst\)\s*\{\s*let popup_app = committed_navigation_app\.clone\(\);/,
+    /if started_url != "about:blank"\s*&& !committed_navigation_publication\s*\.load\(std::sync::atomic::Ordering::SeqCst\)\s*\{\s*let popup_app = committed_navigation_app\.clone\(\);/,
   );
   // Download admission marks the popup so its watchdog can never publish a
   // visible tab around a streaming transfer; settlement closes the surface.
