@@ -232,11 +232,12 @@ test('savedModelKeys reads SavedModel wire ids and tolerates junk', () => {
     null,
   ])].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
   assert.deepEqual(keys, [
-    // round-34 review P2: no preset field → exact id bytes (not the local
-    // family, so nothing folds).
-    modelDuplicationKey('DeepSeek-V4', 'https://api.deepseek.com'),
-    modelDuplicationKey('qwen', ''),
-    modelDuplicationKey('m3', 'https://x'),
+    // round-34 review P2: no preset field → exact id bytes only (not the
+    // local family, so nothing folds). round-36 review J P2: the exact
+    // channel is E:-tagged.
+    exactModelKey('DeepSeek-V4', 'https://api.deepseek.com', ''),
+    exactModelKey('qwen', '', ''),
+    exactModelKey('m3', 'https://x', ''),
   ].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)));
   assert.deepEqual([...savedModelKeys(null)], []);
   assert.deepEqual([...savedModelKeys('nope')], []);
@@ -347,7 +348,7 @@ test('component treats non-Set savedKeys as "nothing saved" and onAddAll as opti
   );
   assert.match(
     componentSource,
-    /if \(!savedSet\) return uniqueKeys\.size;/,
+    /if \(!savedSet\) \{\s*\n\s*addable \+= 1;\s*\n\s*continue;\s*\n\s*\}/,
     'with no saved set every (unique) row must stay addable (ACP line has no saved-model dedup)',
   );
   assert.match(
@@ -385,8 +386,8 @@ test('rows pipeline is memoized and the render is capped with an "N more" footer
   );
   assert.match(
     componentSource,
-    /const addableCount = useMemo\(\(\) => \{[\s\S]*?for \(const key of modelDuplicationKeys\(row\.id, baseUrl, route, preset\)\) uniqueKeys\.add\(key\);[\s\S]*?if \(!savedSet\) return uniqueKeys\.size;[\s\S]*?\}, \[rows, savedSet, baseUrl, route, preset\]\);/,
-    'the addable count must be memoized on [rows, savedSet, baseUrl, route, preset] and counted over UNIQUE dual identity keys (round-35 J P2 read-side migration) — a per-row count advertised in-listing duplicates the confirmed batch collapses (round-3 review minor + round-4 review M4 follow-up; the route joins the memo with the r10 wire identity, the preset with the scoped :latest alias)',
+    /const addableCount = useMemo\(\(\) => \{[\s\S]*?const rowKeys = modelDuplicationKeys\(row\.id, baseUrl, route, preset\);[\s\S]*?if \(keysHit\(rowKeys, seenKeys\)\) continue;[\s\S]*?if \(!savedSet\) \{\s*\n\s*addable \+= 1;[\s\S]*?\}, \[rows, savedSet, baseUrl, route, preset\]\);/,
+    'the addable count must be memoized on [rows, savedSet, baseUrl, route, preset] and counted over CONFIGURATIONS (rows), not key strings — one unsaved local row contributes a dual-key set and must not advertise itself twice (round-36 J P3); the route joins the memo with the r10 wire identity, the preset with the scoped :latest alias',
   );
   assert.match(
     componentSource,
@@ -618,6 +619,46 @@ test('round-36 zhuowp witnesses: lane-tag separation holds for alias and stacked
   );
 });
 
+test('round-36 zhuowp witnesses: lane-tag separation holds for alias and stacked-tag pairs', () => {
+  // saved Local MiXeD must NOT block custom mixed (canonical slot only
+  // exists on the local side).
+  const savedMixed = savedModelKeys([
+    { id: 'm1', model: 'MiXeD', base_url: 'https://x/v1', preset: 'local_vllm' },
+  ]);
+  assert.ok(
+    !keysHit(modelDuplicationKeys('mixed', 'https://x/v1', '', 'openai_compatible'), savedMixed),
+    'custom mixed stays addable next to saved Local MiXeD',
+  );
+  // saved Local mixer:latest must NOT block custom mixer.
+  const savedLatest = savedModelKeys([
+    { id: 'm1', model: 'mixer:latest', base_url: 'https://x/v1', preset: 'local_vllm' },
+  ]);
+  assert.ok(
+    !keysHit(modelDuplicationKeys('mixer', 'https://x/v1', '', 'openai_compatible'), savedLatest),
+    'custom mixer stays addable next to saved Local mixer:latest',
+  );
+  // two distinct Local ids, mixer:latest vs mixer:latest:latest, stay distinct.
+  assert.ok(
+    !keysHit(modelDuplicationKeys('mixer:latest:latest', 'https://x/v1', '', 'local_vllm'), savedLatest),
+    'a stacked :latest tag is a different local id (one strip, not two)',
+  );
+  assert.ok(
+    keysHit(modelDuplicationKeys('MiXeD', 'https://x/v1', '', 'openai_compatible'), savedMixed),
+    'the byte-equal cross-form duplicate still collides',
+  );
+  // Round-36 review (J inline): a custom id literally named `L:foo` shares
+  // raw bytes with the local lane tag — the E: prefix on the exact channel
+  // must keep them separate.
+  const literalTag = modelDuplicationKeys('L:foo', 'https://x/v1', '', 'openai_compatible');
+  const savedLocalFoo = savedModelKeys([
+    { id: 'm1', model: 'Foo', base_url: 'https://x/v1', preset: 'local_vllm' },
+  ]);
+  assert.ok(
+    !keysHit(literalTag, savedLocalFoo),
+    'a custom literal L:foo must not collide with the saved local Foo lane tag',
+  );
+});
+
 test('saved Local Foo does not block custom foo (round-35 J P2 false-collision witness)', () => {
   const saved = savedModelKeys([
     { id: 'm1', model: 'Foo', base_url: 'https://x/v1', preset: 'local_vllm' },
@@ -696,11 +737,23 @@ test('modelDuplicationKey strips the /chat/completions suffix exactly like the R
     modelDuplicationKey('glm-5', 'https://api.example.com/v1/chat/completions'),
     'only a trailing suffix strips; a deeper path is a different endpoint',
   );
-  assert.equal(
-    savedModelKeys([{ model: 'glm-5', base_url: 'https://api.example.com/v1' }]).has(modelDuplicationKey('glm-5', 'https://api.example.com/v1/chat/completions')),
-    true,
-    'savedModelKeys hashes canonical records into the same key space as raw form input',
-  );
+  {
+    // Round-36 review J P2: the cross-channel probe now runs on the
+    // lane-tagged key space (candidate canonical against a saved record's
+    // tagged keys) instead of a raw string membership test.
+    const savedKeys = savedModelKeys([{ model: 'glm-5', base_url: 'https://api.example.com/v1', preset: 'local_vllm' }]);
+    const candidate = `L:${modelDuplicationKey('glm-5', 'https://api.example.com/v1/chat/completions', '', 'local_vllm')}`;
+    assert.equal(
+      savedKeys.has(candidate),
+      true,
+      'savedModelKeys hashes canonical records into the same lane-tagged key space as raw form input',
+    );
+    assert.equal(
+      savedKeys.has(exactModelKey('glm-5', 'https://api.example.com/v1/chat/completions', '')),
+      true,
+      'the raw-form URL also folds onto the saved record exact line',
+    );
+  }
 });
 
 test('modelDuplicationKey folds the slash the suffix strip exposes (repeated separator, review P2)', () => {

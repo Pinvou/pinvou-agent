@@ -660,8 +660,8 @@ assert.match(
 );
 assert.match(
   settingsViewSource,
-  /const duplicateSaved = \(!editIdentityUnchanged && keysHit\(formKeys, formSavedKeys\)\) \|\| keysHit\(formKeys, pendingSavedKeys\)\s*\n\s*\|\| \(!editIdentityUnchanged && !!frozenOthers && keysHit\(formKeys, frozenOthers\)\);/,
-  'the form-save duplicate guard must reuse the picker dual keys (round-35 review P2: exact + lane-canonical, keysHit over modelDuplicationKeys) and fold the read-failure frozen mirror MINUS the edited record own tagged keys (round-36 zhuowp P2; review P2: an emptied list must not retract confirmed identities) — the r13 edit exemption keeps identity-unchanged edits (credential rotation) saveable on a legacy duplicate pair, while identity-changing edits still hit the arm for genuine twins of the NEW identity',
+  /const legacyPairEdit = !!editingKeys && keysHit\(editingKeys, formSavedKeys\);\s*\n\s*const mirrorAlreadyConflicted = !!editingKeys && !!frozenOthers && keysHit\(editingKeys, frozenOthers\);\s*\n\s*const duplicateSaved = \(!editIdentityUnchanged && keysHit\(formKeys, formSavedKeys\) && !legacyPairEdit\)\s*\n\s*\|\| keysHit\(formKeys, pendingSavedKeys\)\s*\n\s*\|\| \(!editIdentityUnchanged && !!frozenOthers && keysHit\(formKeys, frozenOthers\) && !mirrorAlreadyConflicted\);/,
+  'the form-save duplicate guard must reuse the picker dual keys (round-35 review P2) with the round-36 legacy-pair allowance: an edit that PRESERVES the existing conflict (the proposed identity hits a record the OLD identity already hit) proceeds — only an INTRODUCED conflict blocks, mirroring the native introduced semantics (zhuowp round-36 P2-2). The frozen mirror arm folds the read-failure freeze the same way (round-35 review P2: an emptied list must not retract confirmed identities)',
 );
 assert.match(
   settingsViewSource,
@@ -796,7 +796,17 @@ assert.match(
 assert.match(
   settingsViewSource,
   /grantBatchClosingFloor\(closingSeqBefore\);\s*setEndpointAddResult/,
-  'the batch closing reload grants the absence floor ONLY through the accepted-read evidence gate (round-35 review J P3: reloadSavedModels resolves void even for failed/superseded reads — an unconditional floor retired reservations against a pre-upsert mirror; the floor now requires the published evidence seq to ADVANCE, i.e. an accepted post-batch read landed)',
+  'the batch closing reload grants the absence floor ONLY through the accepted-read evidence gate (round-35 review P2 / round-36 J P3)',
+);
+assert.match(
+  settingsViewSource,
+  /const evidenceNow = readPublishedEvidence\(\);\s*\n\s*if \(evidenceNow && evidenceNow\.seq != null\) closingSeqBefore = evidenceNow\.seq;/,
+  'the batch baseline must track the LAST write accepted seq per row (round-36 review J P2-4: a mid-batch A-only publication is pre-write evidence for B and must not floor B when the closing read is discarded)',
+);
+assert.match(
+  settingsViewSource,
+  /inFlightModelCreates\.acceptedAbsence\.delete\(k\);\s*\}\s*\};/,
+  'registration of a NEW deliberate write invalidates recorded absence tombstones (round-36 review J+zhuowp P2-3 write-generation scoping: a fresh re-add books normally even with a failed tail; a late OLD completion stays tombstone-blocked)',
 );
 assert.match(
   settingsViewSource,
