@@ -223,6 +223,7 @@ export function modelDuplicationKey(modelId, baseUrl, route, preset) {
 }
 
 /**
+/**
  * EXACT key: byte-equal wire id at the same endpoint and route. Cross-form
  * guarantee (round-35 review P2): the SAME wire id spelled identically is
  * ONE configuration even across forms — a Local `MiXeD` and an OpenAI
@@ -248,9 +249,16 @@ export function exactModelKey(modelId, baseUrl, route) {
  * @returns {Set<string>} One or two keys (deduped when they coincide).
  */
 export function modelDuplicationKeys(modelId, baseUrl, route, preset) {
-  const canonical = modelDuplicationKey(modelId, baseUrl, route, preset);
-  const exact = exactModelKey(modelId, baseUrl, route);
-  return new Set(exact === canonical ? [canonical] : [canonical, exact]);
+  // Round-35 review J P2: the canonical line is LANE-TAGGED (`L:`) — the
+  // fold applies exclusively between two local-family sides. A blind
+  // untagged intersection made saved Local `Foo` (canonical `foo`) falsely
+  // block a custom `foo` whose exact bytes differ; with the tag, a
+  // non-local candidate simply has no `L:` line to meet.
+  const keys = new Set([exactModelKey(modelId, baseUrl, route)]);
+  if (preset === 'local_vllm') {
+    keys.add(`L:${modelDuplicationKey(modelId, baseUrl, route, preset)}`);
+  }
+  return keys;
 }
 
 /**

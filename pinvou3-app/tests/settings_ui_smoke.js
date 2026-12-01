@@ -790,13 +790,18 @@ assert.match(
 );
 assert.match(
   settingsViewSource,
-  /if \(batchReloadAvailable\) await bridge\.models\.reloadSavedModels\(\);\s*\/\/ 收尾刷新即缺席权威[\s\S]{0,420}for \(const booking of batchBookings\) \{\s*if \(inFlightModelCreates\.committed\.has\(booking\.primary\)\) \{\s*inFlightModelCreates\.absentRetirable\.add\(booking\.primary\);\s*\}\s*\}\s*setEndpointAddResult/,
-  'the batch closing reload grants the absence floor to surviving committed bookings (round-35 review P2): the unified reload reads AFTER every batch upsert, so any later successful list omitting a reserved identity is a confirmed deletion — without this boundary an early row deleted externally keeps its reservation (and the Save block) forever',
+  /grantBatchClosingFloor\(closingSeqBefore\);\s*setEndpointAddResult/,
+  'the batch closing reload grants the absence floor ONLY through the accepted-read evidence gate (round-35 review J P3: reloadSavedModels resolves void even for failed/superseded reads — an unconditional floor retired reservations against a pre-upsert mirror; the floor now requires the published evidence seq to ADVANCE, i.e. an accepted post-batch read landed)',
 );
 assert.match(
   settingsViewSource,
-  /await bridge\.models\.reloadSavedModels\(\);\s*\/\/ 失败路径的补刷新同为 upsert 后读取[\s\S]{0,300}inFlightModelCreates\.absentRetirable\.add\(booking\.primary\);/,
-  'the failure path best-effort reload grants the same absence floor when it succeeds (round-35 review P2)',
+  /const grantBatchClosingFloor = before => \{[\s\S]{0,700}if \(!after \|\| before == null \|\| after\.seq == null \|\| after\.seq <= before\) return;/,
+  'the floor gate must refuse when the evidence seq did not advance (failed/superseded closing read) — those bookings stay present-only until a NEWER accepted list confirms the absence',
+);
+assert.match(
+  settingsViewSource,
+  /await bridge\.models\.reloadSavedModels\(\);\s*grantBatchClosingFloor\(closingSeqBefore\);/,
+  'the failure path best-effort reload grants the floor through the same evidence gate (round-35 review J P3)',
 );
 assert.match(
   settingsViewSource,

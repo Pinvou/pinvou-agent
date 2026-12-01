@@ -5,7 +5,8 @@ import {
   factSourceLabelKey,
   filterModelRows,
   formatTokensCount,
-  modelDuplicationKey,
+  keysHit,
+  modelDuplicationKeys,
   normalizeDiscoveredRows,
 } from './endpoint-model-picker-logic.js';
 
@@ -83,15 +84,20 @@ const EndpointModelPicker = ({ open, onClose, listing, loading, onPick, filterab
   // confirmed batch collapses in-listing duplicate ids (splitBatchAdd), so a
   // listing carrying the same id twice must not advertise two addable rows.
   const addableCount = useMemo(() => {
+    // Read side carries the SAME dual-key relation as the write guards
+    // (round-35 review J P3: the singular-key display could show Add for a
+    // byte-equal cross-form twin the handler then silently refuses).
     const uniqueKeys = new Set();
-    for (const row of rows) uniqueKeys.add(modelDuplicationKey(row.id, baseUrl, route, preset));
+    for (const row of rows) {
+      for (const key of modelDuplicationKeys(row.id, baseUrl, route, preset)) uniqueKeys.add(key);
+    }
     if (!savedSet) return uniqueKeys.size;
     let addable = 0;
     for (const key of uniqueKeys) if (!savedSet.has(key)) addable += 1;
     return addable;
   }, [rows, savedSet, baseUrl, route, preset]);
   if (!open) return null;
-  const dupKeyOf = row => modelDuplicationKey(row.id, baseUrl, route, preset);
+  const dupKeyOf = row => modelDuplicationKeys(row.id, baseUrl, route, preset);
   // Status copy: map the serde ListingStatus onto the tri-lingual hints;
   // transport errors reuse the existing connectionMessages voices so a
   // timeout/DNS failure reads like the connection test next to the button.
@@ -201,7 +207,7 @@ const EndpointModelPicker = ({ open, onClose, listing, loading, onPick, filterab
                   </div>
                 )}
                 {renderedRows.map(row => {
-                  const alreadySaved = !!savedSet && savedSet.has(dupKeyOf(row));
+                  const alreadySaved = !!savedSet && keysHit(dupKeyOf(row), savedSet);
                   return (
                     <div key={row.key} data-testid="endpoint-model-row" className={`min-h-[58px] px-3.5 py-2.5 flex items-center gap-3 text-left ${ROW_DIVIDER}`}>
                       <span className="min-w-0 flex-1">
