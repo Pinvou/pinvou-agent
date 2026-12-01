@@ -603,6 +603,29 @@ fn refuse_non_regular_file(file: &std::fs::File, path: &Path) -> io::Result<std:
     Ok(metadata)
 }
 
+/// 有界读取错误的路径上下文包装:Display 保持 "{path}: {source}" 的既有
+/// 文案,同时把原始 [`io::Error`] 挂在 `source()` 上——用裸 `String` 做
+/// context 的 `io::Error::new` 会剥掉 `raw_os_error`,Windows 锁违例
+/// (32/33,kind=Uncategorized)在 memory 的 `is_transient_windows_lock`
+/// 按 source 链取码时会失配,仍有效的权威文件被误判走恢复分支。
+#[derive(Debug)]
+struct PathedIoError {
+    path: String,
+    source: io::Error,
+}
+
+impl std::fmt::Display for PathedIoError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.path, self.source)
+    }
+}
+
+impl std::error::Error for PathedIoError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
 /// Upper bound for one private-state data read. The regular-file gate
 /// exists because `/dev/zero` is an unbounded read; a planted huge REGULAR
 /// file is the same shape (a full allocation per read on hot per-turn
@@ -643,8 +666,15 @@ pub(crate) fn read_private_data_file_bytes_within(
     max_bytes: u64,
 ) -> io::Result<Vec<u8>> {
     let mut file = open_private_data_file_within(path, max_bytes)?;
-    read_capped(&mut file, max_bytes)
-        .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))
+    read_capped(&mut file, max_bytes).map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            PathedIoError {
+                path: path.display().to_string(),
+                source: e,
+            },
+        )
+    })
 }
 
 /// One bounded read: at most `cap` bytes, with a one-byte overshoot window
@@ -2388,13 +2418,17 @@ fn windows_file_identity(file: &File) -> io::Result<(u32, u64)> {
     Ok((information.dwVolumeSerialNumber, file_index))
 }
 
-#[cfg(windows)]
 fn metadata_is_plain_file(metadata: &std::fs::Metadata) -> bool {
     if !metadata.file_type().is_file() || metadata.file_type().is_symlink() {
         return false;
     }
-    use std::os::windows::fs::MetadataExt as _;
-    windows_attributes_are_not_reparse(metadata.file_attributes())
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        return windows_attributes_are_not_reparse(metadata.file_attributes());
+    }
+    #[cfg(not(windows))]
+    true
 }
 
 #[cfg(any(
@@ -2440,11 +2474,8 @@ fn system_replace_file(target: &Path, replacement: &Path, backup: &Path) -> io::
     let target_wide = wide(target);
     let tmp_wide = wide(replacement);
     let backup_wide = wide(backup);
-    // SAFETY: target_wide, tmp_wide, and backup_wide are Vec<u16>s built by
-    // appending an explicit NUL terminator, so each as_ptr() yields a valid
-    // NUL-terminated wide string for the duration of the call, and the vectors
-    // outlive it; lpExclude and lpReserved are passed as null as documented for
-    // ReplaceFileW; failure is reported via the zero return checked below.
+    // SAFETY: all three path buffers are NUL-terminated and remain live for the synchronous call;
+    // the two reserved arguments are required to be null.
     let replaced = unsafe {
         ReplaceFileW(
             target_wide.as_ptr(),
@@ -3255,12 +3286,17 @@ pub(crate) mod tests {
             0o600
         );
 
-        let atomic = dir.join("state.json");
-        atomic_write_private(&atomic, b"private").unwrap();
+        let secret = dir.join("secret.json");
+        std::fs::write(&secret, b"existing\n").unwrap();
+        std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o644)).unwrap();
+        drop(create_secret_file(&secret).unwrap());
         assert_eq!(
-            std::fs::metadata(&atomic).unwrap().permissions().mode() & 0o777,
+            std::fs::metadata(&secret).unwrap().permissions().mode() & 0o777,
             0o600
         );
+
+        let atomic = dir.join("state.json");
+        atomic_write_private(&atomic, b"private").unwrap();
 
         // create_secret_file truncate-opens the final path in place, so a
         // legacy world-readable file must also be repaired on open.
@@ -3270,6 +3306,10 @@ pub(crate) mod tests {
         drop(create_secret_file(&secret).unwrap());
         assert_eq!(
             std::fs::metadata(&secret).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            std::fs::metadata(&atomic).unwrap().permissions().mode() & 0o777,
             0o600
         );
         std::fs::remove_dir_all(dir).unwrap();

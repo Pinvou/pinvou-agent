@@ -1468,15 +1468,12 @@ impl RequestLedger {
     /// Callers must first drain hosted request scanners and finish all native
     /// teardown; otherwise removing a pending compensation record would make a
     /// retry unable to close the resource it created.
-    // request_key(session_id, "purge") always ends with the fixed suffix just
-    // passed to it, so strip_suffix always succeeds.
-    #[allow(clippy::expect_used)]
     pub(super) fn purge_session(&mut self, session_id: &str) -> Result<usize, String> {
         // Reuse the request-key validator so purge cannot turn an invalid,
         // attacker-controlled prefix into a cross-session deletion.
         let prefix = request_key(session_id, "purge")?
             .strip_suffix("purge")
-            .expect("fixed request id suffix")
+            .ok_or_else(|| "Browser request key is missing its fixed suffix".to_string())?
             .to_string();
         let before = self.records.len();
         self.records.retain(|key, _| !key.starts_with(&prefix));
@@ -1637,6 +1634,36 @@ mod tests {
             entry.user_navigation.lock().finish("https://example.com/b"),
             NavigationCommitDecision::Current {
                 request_id: Some("request-b".to_string())
+            }
+        );
+    }
+
+    #[test]
+    fn current_user_navigation_redirect_keeps_its_request_identity() {
+        let entry = entry("tab-a", "view-a");
+        entry
+            .begin_user_navigation("request-http", "http://example.com/start", true)
+            .unwrap();
+        entry
+            .user_navigation
+            .lock()
+            .observe_requested_target("http://example.com/start");
+        entry
+            .user_navigation
+            .lock()
+            .observe_started("http://example.com/start");
+        entry
+            .user_navigation
+            .lock()
+            .observe_started("https://example.com/final");
+
+        assert_eq!(
+            entry
+                .user_navigation
+                .lock()
+                .finish("https://example.com/final"),
+            NavigationCommitDecision::Current {
+                request_id: Some("request-http".to_string())
             }
         );
     }

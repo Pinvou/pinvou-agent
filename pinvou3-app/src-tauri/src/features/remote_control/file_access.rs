@@ -284,14 +284,204 @@ fn path_after_segment(path: &str, segment: &str) -> Option<PathBuf> {
 mod tests {
     use super::*;
 
+    /// 整组主页环境快照的一次性恢复守卫（2026-11-27 评审 P2）：快照恢复
+    /// 只发生一次——手动恢复 + Drop 双恢复会把已还原的有值变量当成缺失
+    /// 删除（take() 消费后第二次恢复走 None 臂）。内层子场景快照与外层
+    /// 真实快照（2026-11-27 评审 P3）都用这一型：还原与清理都在 Drop
+    /// 完成，正常返回与 unwind（含断言 panic）同路，随后才随作用域释放
+    /// 共享 ENV_LOCK。
+    struct HostHomeEnvGuard {
+        previous_home: Option<std::ffi::OsString>,
+        previous_pinvou_home: Option<std::ffi::OsString>,
+        previous_userprofile: Option<std::ffi::OsString>,
+        cleanup_dir: std::path::PathBuf,
+    }
+
+    impl Drop for HostHomeEnvGuard {
+        fn drop(&mut self) {
+            // SAFETY: 用例全程持有共享 ENV_LOCK，Drop 先于锁释放运行。
+            unsafe {
+                match self.previous_home.take() {
+                    Some(value) => std::env::set_var("HOME", value),
+                    None => std::env::remove_var("HOME"),
+                }
+                match self.previous_pinvou_home.take() {
+                    Some(value) => std::env::set_var("PINVOU3_HOME", value),
+                    None => std::env::remove_var("PINVOU3_HOME"),
+                }
+                match self.previous_userprofile.take() {
+                    Some(value) => std::env::set_var("USERPROFILE", value),
+                    None => std::env::remove_var("USERPROFILE"),
+                }
+            }
+            let _ = std::fs::remove_dir_all(&self.cleanup_dir);
+        }
+    }
+
+    #[test]
+    fn host_home_env_guard_restores_value_and_missing_states() {
+        // 2026-11-27 评审 P2：恢复的两种初态都要核验——「原本有值」恢复回
+        // 原值；「原本缺失」保持缺失，不得被守卫写成别的值。
+        let _lock = crate::platform::paths::tests::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let throwaway = std::env::temp_dir().join(format!(
+            "pinvou3-file-access-guard-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&throwaway).unwrap();
+        // 外层真实快照也交给同一型守卫（2026-11-27 评审 P3）：任何一条内层
+        // 断言先失败时，unwind 仍先还原真实初值，随后才随作用域释放
+        // ENV_LOCK——原来的手动恢复块只活在正常路径上，失败即被跳过，污染
+        // 后续用例。声明序（_lock 在前）保证这里的 Drop 先于锁释放运行；
+        // throwaway 目录也随同清掉，与内层守卫的重复删除无害（let _ =）。
+        let _outer = HostHomeEnvGuard {
+            previous_home: std::env::var_os("HOME"),
+            previous_pinvou_home: std::env::var_os("PINVOU3_HOME"),
+            previous_userprofile: std::env::var_os("USERPROFILE"),
+            cleanup_dir: throwaway.clone(),
+        };
+        // 原本有值：初值 → 守卫改写 → drop → 恢复回初值。
+        // SAFETY: 全程持锁。
+        unsafe {
+            std::env::set_var("HOME", "guard-was-set-home");
+            std::env::set_var("PINVOU3_HOME", "guard-was-set-pinvou");
+            std::env::set_var("USERPROFILE", "guard-was-set-profile");
+        }
+        {
+            let _guard = HostHomeEnvGuard {
+                previous_home: Some("original-home".into()),
+                previous_pinvou_home: Some("original-pinvou".into()),
+                previous_userprofile: Some("original-profile".into()),
+                cleanup_dir: throwaway.clone(),
+            };
+            // 守卫存续期间环境是夹具值（改写生效）。
+            // SAFETY: 同上。
+            unsafe {
+                std::env::set_var("HOME", "fixture-home");
+            }
+            assert_eq!(
+                std::env::var_os("HOME").as_deref(),
+                Some(std::ffi::OsStr::new("fixture-home"))
+            );
+        }
+        assert_eq!(
+            std::env::var_os("HOME").as_deref(),
+            Some(std::ffi::OsStr::new("original-home"))
+        );
+        assert_eq!(
+            std::env::var_os("PINVOU3_HOME").as_deref(),
+            Some(std::ffi::OsStr::new("original-pinvou"))
+        );
+        assert_eq!(
+            std::env::var_os("USERPROFILE").as_deref(),
+            Some(std::ffi::OsStr::new("original-profile"))
+        );
+        // 原本缺失：清空初值 → 守卫快照 None → 三个变量**都先设值**（只设
+        // HOME 的话，另外两条 None 臂根本没被走到——守卫存续期它们始终
+        // 缺失，「把有值删掉」的路径形同虚设；2026-11-27 评审 P3）→ drop
+        // → 逐一检查恢复为缺失。
+        // SAFETY: 同上。
+        unsafe {
+            std::env::remove_var("HOME");
+            std::env::remove_var("PINVOU3_HOME");
+            std::env::remove_var("USERPROFILE");
+        }
+        {
+            let _guard = HostHomeEnvGuard {
+                previous_home: None,
+                previous_pinvou_home: None,
+                previous_userprofile: None,
+                cleanup_dir: throwaway.clone(),
+            };
+            // 三个都在守卫存续期设值，把「快照 None → 恢复为缺失」真正走一遍。
+            // SAFETY: 同上。
+            unsafe {
+                std::env::set_var("HOME", "fixture-home");
+                std::env::set_var("PINVOU3_HOME", "fixture-pinvou");
+                std::env::set_var("USERPROFILE", "fixture-profile");
+            }
+            assert_eq!(
+                std::env::var_os("HOME").as_deref(),
+                Some(std::ffi::OsStr::new("fixture-home"))
+            );
+            assert_eq!(
+                std::env::var_os("PINVOU3_HOME").as_deref(),
+                Some(std::ffi::OsStr::new("fixture-pinvou"))
+            );
+            assert_eq!(
+                std::env::var_os("USERPROFILE").as_deref(),
+                Some(std::ffi::OsStr::new("fixture-profile"))
+            );
+        }
+        assert_eq!(
+            std::env::var_os("HOME"),
+            None,
+            "原本缺失的 HOME 必须保持缺失"
+        );
+        assert_eq!(std::env::var_os("PINVOU3_HOME"), None);
+        assert_eq!(std::env::var_os("USERPROFILE"), None);
+        // 外层真实初值由 _outer 的 Drop 还原（先于 ENV_LOCK 释放），不再有
+        // 手动恢复块。
+    }
+
     #[test]
     fn host_file_listing_accepts_the_default_home_directory() {
-        let listing = list_host_files(None).expect("default home directory should be browsable");
+        // 两次读 HOME(初始目录 :55 与根列表 :105)隔着 validate/read_dir/
+        // metadata,持锁写方(TempHome)在窗口内还原/删除临时目录会让两次读
+        // 不一致——整只用例握共享 ENV_LOCK 并把 HOME 钉到本用例自己的稳定
+        // 目录,读写窗口不再观察切换中的 HOME(2026-11-26 review 指控 2)。
+        let _guard = crate::platform::paths::tests::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let stable_home = std::env::temp_dir().join(format!(
+            "pinvou3-file-access-home-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&stable_home).unwrap();
+        // macOS 的 temp_dir 走符号链接(/var/folders → /private/var/...),而
+        // validate_browsable_path 会规范化路径——HOME 钉成 canonical 形态,
+        // 否则初始目录与根列表的展示路径失配。
+        let stable_home = std::fs::canonicalize(&stable_home).unwrap_or(stable_home);
+        // round-14 评审 P2-3/P3-5：Windows 的实际用户目录输入是 USERPROFILE
+        // （windows_path.rs:11 优先于 HOME），一并钉入夹具。守卫在修改环境
+        // 之前建立：还原与清理只在 Drop 一次性完成（2026-11-27 评审 P2——
+        // 手动恢复+Drop 双恢复会把已还原的有值变量当成缺失删除），正常返回
+        // 与 unwind 同路，随后才随作用域释放 ENV_LOCK。
+        let _env_guard = HostHomeEnvGuard {
+            previous_home: std::env::var_os("HOME"),
+            previous_pinvou_home: std::env::var_os("PINVOU3_HOME"),
+            previous_userprofile: std::env::var_os("USERPROFILE"),
+            cleanup_dir: stable_home.clone(),
+        };
+        // SAFETY: 同上，锁仍在握。
+        unsafe {
+            std::env::set_var("HOME", &stable_home);
+            std::env::set_var("PINVOU3_HOME", &stable_home);
+            std::env::set_var("USERPROFILE", &stable_home);
+        }
+        let listing = match list_host_files(None) {
+            Ok(listing) => listing,
+            Err(error) => panic!("default home directory should be browsable: {error}"),
+        };
 
-        assert!(!listing.path.is_empty());
+        let expected_home = platform::display_path(&stable_home);
+        assert_eq!(
+            listing.path, expected_home,
+            "初始目录必须等于夹具 HOME（不得随宿主用户目录漂移）",
+        );
         assert!(
-            listing.roots.iter().any(|root| root.path == listing.path),
-            "home root should match the initial listing path"
+            listing.roots.iter().any(|root| root.path == expected_home),
+            "home root 应等于夹具 HOME：{:?}",
+            listing.roots,
         );
     }
 

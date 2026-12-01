@@ -2,7 +2,7 @@ use super::prelude::*;
 use crate::platform::credential_store::{
     CREDENTIAL_STORE_UNAVAILABLE_ERROR, CredentialReference, CredentialStore,
 };
-use crate::platform::prefs::MODEL_API_KEY_ENV_OVERRIDE;
+use crate::platform::prefs::{MODEL_API_KEY_ENV_OVERRIDE, ModelSelectionRef};
 
 /// Round-51 review: the settings transaction holds the cross-process
 /// settings.json.lock across keychain I/O (the CLI's models family writes
@@ -272,9 +272,30 @@ pub struct EffectiveModelConfig {
     pub vendor: Option<String>,
     pub endpoint_mode: Option<String>,
     pub requires_user_api_key: bool,
+    pub model_ref: Option<ModelSelectionRef>,
     /// 被环境变量覆盖的字段名列表（如 `["model", "base_url"]`）。
     /// 空列表表示全部走 settings.json，用户修改会生效。
     pub env_overrides: Vec<String>,
+}
+
+fn resolve_effective_model_selection(
+    prefs: &UserPrefs,
+    selection: Option<&ModelSelectionRef>,
+) -> Result<Option<SavedModel>, String> {
+    match selection {
+        Some(selection) => prefs.resolve_model_ref(selection).map(Some).ok_or_else(|| {
+            "model_selection_unavailable: the selected model no longer exists".to_string()
+        }),
+        // A cleared typed default is an explicit absence. Do not turn the
+        // legacy active-model fallback into a new session binding: that would
+        // bypass the same selection-required state the send path enforces.
+        None if prefs.model_selection_schema_version >= 1
+            && prefs.advanced.default_model_ref.is_none() =>
+        {
+            Ok(None)
+        }
+        None => Ok(prefs.active_model().cloned()),
+    }
 }
 
 /// Effective-credential-state display. A keyless declaration is the endpoint
@@ -304,6 +325,18 @@ fn build_effective_model_config(
     bridge: &crate::features::assistant::platform::bridge::Pinvou3Bridge,
     env_api_key: bool,
 ) -> EffectiveModelConfig {
+    build_effective_model_config_for_ref(
+        bridge,
+        env_api_key,
+        bridge.prefs.advanced.default_model_ref.clone(),
+    )
+}
+
+fn build_effective_model_config_for_ref(
+    bridge: &crate::features::assistant::platform::bridge::Pinvou3Bridge,
+    env_api_key: bool,
+    model_ref: Option<ModelSelectionRef>,
+) -> EffectiveModelConfig {
     let mut env_overrides = Vec::new();
     if std::env::var("DEEPSEEK_MODEL").is_ok() {
         env_overrides.push("model".to_string());
@@ -318,43 +351,7 @@ fn build_effective_model_config(
     if std::env::var("DEEPSEEK_PROVIDER").is_ok_and(|provider| provider == bridge.provider()) {
         env_overrides.push("provider".to_string());
     }
-    let effective = bridge.effective_model_owned();
-    let preset = effective
-        .as_ref()
-        .map(|model| model.preset)
-        .unwrap_or_default()
-        .as_str();
-    // 运行时模型准备固定 passthrough（无后台托管凭据），是否要求用户 Key
-    // 完全由 bridge 的鉴权判定（provider + base_url）决定。
-    let requires_user_api_key = bridge.api_key_required();
-    EffectiveModelConfig {
-        preset: preset.to_string(),
-        model: bridge.model(),
-        base_url: bridge.base_url(),
-        api_key: String::new(),
-        credential_state: credential_state_for_display(
-            env_api_key,
-            declares_no_auth,
-            effective
-                .as_ref()
-                .map(|model| model.credential_state)
-                .unwrap_or(CredentialState::Missing),
-        ),
-        has_secret: effective
-            .as_ref()
-            .map(|model| model.has_secret)
-            .unwrap_or(false),
-        provider: bridge.provider(),
-        provider_kind: effective
-            .as_ref()
-            .and_then(|model| model.provider_kind.clone()),
-        vendor: effective.as_ref().and_then(|model| model.vendor.clone()),
-        endpoint_mode: effective
-            .as_ref()
-            .and_then(|model| model.endpoint_mode.clone()),
-        requires_user_api_key,
-        env_overrides,
-    }
+    effective_model_config_snapshot(bridge, env_api_key, env_overrides, model_ref)
 }
 
 #[tauri::command]
@@ -366,16 +363,112 @@ pub async fn get_effective_model_config(
     // 读 disk 最新 prefs，并按当前会话解析真正绑定的模型。
     let mut bridge = pool.bridge.clone();
     bridge.prefs = refresh_safe_prefs(UserPrefs::load());
-    let session_model_id = session_id
+    let session_model_ref = session_id
         .as_deref()
-        .and_then(|id| store.session_model_id(id));
-    bridge.session_model = session_model_id
-        .as_deref()
-        .and_then(|id| bridge.prefs.model_by_id(id).cloned());
+        .and_then(|id| store.session_model_ref(id));
+    effective_model_config_for_selection(&mut bridge, session_model_ref)
+}
+
+/// The command's read-only projection pipeline, shared with its regression
+/// tests so reference resolution and bridge binding cannot diverge from the
+/// final credential/selection snapshot.
+fn effective_model_config_for_selection(
+    bridge: &mut crate::features::assistant::platform::bridge::Pinvou3Bridge,
+    session_model_ref: Option<ModelSelectionRef>,
+) -> Result<EffectiveModelConfig, String> {
+    let model_ref = session_model_ref.or_else(|| bridge.prefs.advanced.default_model_ref.clone());
+    bridge.session_model = resolve_effective_model_selection(&bridge.prefs, model_ref.as_ref())?;
     let env_api_key = std::env::var(MODEL_API_KEY_ENV_OVERRIDE)
         .map(|value| !value.trim().is_empty())
         .unwrap_or(false);
-    Ok(build_effective_model_config(&bridge, env_api_key))
+    Ok(build_effective_model_config_for_ref(
+        bridge,
+        env_api_key,
+        model_ref,
+    ))
+}
+
+/// 展示层快照：从已绑定会话/默认引用的 bridge 解析 EffectiveModelConfig。
+/// 与发送路径（engine_pool 的 model_selection_required 门）同一判定：没有会话
+/// 绑定、typed 默认引用已被清空（schema≥1）时，发送会被拒绝，展示层必须如实
+/// 回空配置，而不是靠 active_model() 的列表首条回退继续报告一个不会真正生效
+/// 的模型（评审第 7 轮 P2：删除默认商店模型后“不自动另选”要在展示层成立）。
+pub(super) fn effective_model_config_snapshot(
+    bridge: &crate::features::assistant::platform::bridge::Pinvou3Bridge,
+    env_api_key: bool,
+    mut env_overrides: Vec<String>,
+    model_ref: Option<ModelSelectionRef>,
+) -> EffectiveModelConfig {
+    let selection_required = bridge.session_model.is_none()
+        && bridge.prefs.model_selection_schema_version >= 1
+        && bridge.prefs.advanced.default_model_ref.is_none();
+    let effective = if selection_required {
+        None
+    } else {
+        bridge.effective_model_owned()
+    };
+    let preset = if selection_required {
+        ""
+    } else {
+        effective
+            .as_ref()
+            .map(|model| model.preset)
+            .unwrap_or_default()
+            .as_str()
+    };
+    // 开源侧无后台托管凭据（无 Account Gateway）：是否要求用户 Key 完全由
+    // bridge 的鉴权判定（provider + base_url）决定；未选中端点时没有
+    // API-key 要求，恢复动作是先选模型。
+    let requires_user_api_key = !selection_required && bridge.api_key_required();
+    let declares_no_auth = bridge.effective_model_declares_no_auth();
+    if selection_required {
+        env_overrides.clear();
+    }
+    EffectiveModelConfig {
+        preset: preset.to_string(),
+        model: if selection_required {
+            String::new()
+        } else {
+            bridge.model()
+        },
+        base_url: if selection_required {
+            String::new()
+        } else {
+            bridge.base_url()
+        },
+        api_key: String::new(),
+        credential_state: if selection_required {
+            CredentialState::Missing
+        } else {
+            credential_state_for_display(
+                env_api_key,
+                declares_no_auth,
+                effective
+                    .as_ref()
+                    .map(|model| model.credential_state)
+                    .unwrap_or(CredentialState::Missing),
+            )
+        },
+        has_secret: effective
+            .as_ref()
+            .map(|model| model.has_secret)
+            .unwrap_or(false),
+        provider: if selection_required {
+            String::new()
+        } else {
+            bridge.provider()
+        },
+        provider_kind: effective
+            .as_ref()
+            .and_then(|model| model.provider_kind.clone()),
+        vendor: effective.as_ref().and_then(|model| model.vendor.clone()),
+        endpoint_mode: effective
+            .as_ref()
+            .and_then(|model| model.endpoint_mode.clone()),
+        requires_user_api_key,
+        model_ref,
+        env_overrides,
+    }
 }
 
 /// 「添加模型」方案:列出已保存模型 + 当前全局默认 id(前端高亮)。
@@ -404,6 +497,7 @@ impl From<SavedModel> for ModelListItem {
 pub struct ModelsView {
     pub models: Vec<ModelListItem>,
     pub active_model_id: Option<String>,
+    pub default_model_ref: Option<ModelSelectionRef>,
 }
 
 #[tauri::command]
@@ -418,6 +512,7 @@ pub async fn list_models() -> Result<ModelsView, String> {
             .map(ModelListItem::from)
             .collect(),
         active_model_id: prefs.advanced.active_model_id.clone(),
+        default_model_ref: prefs.advanced.default_model_ref.clone(),
     })
 }
 
@@ -532,7 +627,7 @@ pub async fn save_model(model: SavedModel, pool: State<'_, EnginePool>) -> Resul
 /// Testable core of [`save_model`]: the engine-pool notification stays with
 /// the command, mirroring [`delete_model_inner`].
 pub(super) fn save_model_inner(
-    model: SavedModel,
+    mut model: SavedModel,
     store: &dyn CredentialStore,
 ) -> Result<(), String> {
     let model_id = model.id.clone();
@@ -547,10 +642,38 @@ pub(super) fn save_model_inner(
     UserPrefs::update_transaction_with_post_commit(
         |prefs| {
             let old = prefs.model_by_id(&model.id).cloned();
+            // Only a new client's explicit context-field edit records a user
+            // choice. Untouched-field and reasoning-only intent take precedence
+            // over inconsistent payloads; legacy/machine defaults do not opt out.
+            let explicit_context_selection = model.context_window_edit_requested
+                && !model.preserve_context_window_tokens
+                && !model.reasoning_effort_only;
+            model.context_window_edit_requested = false;
+            if std::mem::take(&mut model.reasoning_effort_only) {
+                let mut latest = old
+                    .clone()
+                    .ok_or_else(|| format!("model not found: {}", model.id))?;
+                latest.reasoning_effort = model.reasoning_effort.take();
+                model = latest;
+            }
+            // Editor intent: the context-window field was not edited, so a
+            // background store refresh (e.g. the verified 256K repair, which a
+            // one-time marker then protects) must survive the whole-row save.
+            // An edited field keeps its explicit value, including a deliberate
+            // downgrade or clear.
+            if model.preserve_context_window_tokens {
+                if let Some(old) = old.as_ref() {
+                    model.context_window_tokens = old.context_window_tokens;
+                }
+            }
+            model.preserve_context_window_tokens = false;
             let (model, deferred) = apply_model_credential(model, old.as_ref(), store)
                 .map_err(|e| sanitize_command_error("save_model", e))?;
             *deferred_delete.borrow_mut() = deferred;
             prefs.upsert_model(model);
+            if explicit_context_selection {
+                prefs.record_explicit_model_context_selection(&model_id);
+            }
             Ok(())
         },
         || {
@@ -569,7 +692,7 @@ pub(super) fn save_model_inner(
     Ok(())
 }
 
-/// 删一条模型。至少保留一条;删到当前 active 会自动回退列表首条。
+/// 删一条用户模型。
 #[tauri::command]
 pub async fn delete_model(id: String) -> Result<(), String> {
     // Round-51 review: same cross-process settings-lock rationale as
@@ -615,24 +738,35 @@ pub(super) fn delete_model_inner(id: &str, store: &dyn CredentialStore) -> Resul
     Ok(())
 }
 
+// Local selections must name a user configuration, not the platform runtime
+// carrier. Catalog selections keep their separate, source-aware command path.
+pub(super) fn require_local_model_selection<'a>(
+    model: Option<&'a SavedModel>,
+    id: &str,
+) -> Result<&'a SavedModel, String> {
+    let model = model.ok_or_else(|| format!("model not found: {id}"))?;
+    Ok(model)
+}
+
 /// 设全局默认模型(新建会话继承它)。不打断已在用的会话——它们各自保持 spawn
 /// 时的模型,想换在该会话的 chip 里切。
 #[tauri::command]
 pub async fn set_active_model(id: String) -> Result<(), String> {
     // Round-51 review: same cross-process settings-lock rationale as
     // [`save_model`] — join the blocking transaction on a worker.
-    join_blocking("set_active_model", move || {
-        UserPrefs::update_transaction(|prefs| {
-            if prefs.model_by_id(&id).is_none() {
-                return Err(format!("model not found: {id}"));
-            }
-            prefs.advanced.active_model_id = Some(id);
-            Ok(())
-        })
-        .map(|_| ())
-        .map_err(|e| sanitize_command_error("set_active_model", e))
+    join_blocking("set_active_model", {
+        let id = id.clone();
+        move || {
+            UserPrefs::update_transaction(|prefs| {
+                require_local_model_selection(prefs.model_by_id(&id), &id)?;
+                prefs.set_default_model_ref(ModelSelectionRef::local(&id))
+            })
+            .map(|_| ())
+            .map_err(|e| sanitize_command_error("set_active_model", e))
+        }
     })
-    .await
+    .await?;
+    Ok(())
 }
 
 /// 切某会话当前模型(聊天 chip 热切):写 per-session 绑定 + evict 该会话 engine,
@@ -642,6 +776,9 @@ pub async fn set_active_model(id: String) -> Result<(), String> {
 pub async fn set_session_model(
     session_id: String,
     model_id: Option<String>,
+    if_idle: Option<bool>,
+    expected_model_id: Option<String>,
+    expected_default_model_id: Option<String>,
     app: AppHandle,
     pool: State<'_, EnginePool>,
 ) -> Result<(), String> {
@@ -654,14 +791,22 @@ pub async fn set_session_model(
                 .to_string(),
         );
     }
+    let prefs = UserPrefs::load();
     if let Some(mid) = &model_id {
-        if UserPrefs::load().model_by_id(mid).is_none() {
-            return Err(format!("model not found: {mid}"));
-        }
+        require_local_model_selection(prefs.model_by_id(mid), mid)?;
     }
-    pool.switch_session_model(&session_id, model_id)
+    let result = if if_idle == Some(true) {
+        pool.switch_idle_session_model(
+            &session_id,
+            model_id,
+            expected_model_id,
+            expected_default_model_id,
+        )
         .await
-        .map_err(|error| format!("set_session_model({session_id}): {error:#}"))?;
+    } else {
+        pool.switch_session_model(&session_id, model_id).await
+    };
+    result.map_err(|error| format!("set_session_model({session_id}): {error:#}"))?;
     super::sessions::emit_session_event(&app, "session:model_changed", &session_id, "model");
     Ok(())
 }
@@ -674,6 +819,16 @@ pub async fn get_session_model_id(
     store: State<'_, SessionStore>,
 ) -> Result<Option<String>, String> {
     Ok(store.session_model_id(&session_id))
+}
+
+/// Source-aware selection frozen for this session. Legacy callers can keep
+/// using `get_session_model_id`, which exposes the runtime SavedModel carrier.
+#[tauri::command]
+pub async fn get_session_model_ref(
+    session_id: String,
+    store: State<'_, SessionStore>,
+) -> Result<Option<ModelSelectionRef>, String> {
+    Ok(store.session_model_ref(&session_id))
 }
 
 /// 当前有效模型的图片输入能力(设计 §6.3/§9.2,阶段 G)。前端选图即时警告据此
@@ -697,12 +852,13 @@ pub struct ImageInputCapabilityInfo {
 pub async fn get_image_input_capability(
     session_id: Option<String>,
     pool: State<'_, EnginePool>,
-    store: State<'_, SessionStore>,
 ) -> Result<ImageInputCapabilityInfo, String> {
     // 与 chat 命令的图片路由同一套解析:fresh bridge 按 session 绑定模型(含本地
     // vLLM served name 探测与运行时凭据准备)。尚无会话(全新草稿)时退化为
     // get_effective_model_config 同款 prefs 直读,按全局默认模型解析。
-    let bridge = match session_id.or_else(|| store.active_id()) {
+    // A missing ID is the caller's draft, even when another window/session
+    // remains active in the backend. Never borrow that unrelated binding.
+    let bridge = match session_id {
         Some(sid) => pool.fresh_bridge_for(&sid).await.map_err(|error| {
             sanitize_command_error(
                 &format!("resolve image input capability for {sid}"),
@@ -712,16 +868,112 @@ pub async fn get_image_input_capability(
         None => {
             let mut bridge = pool.bridge.clone();
             bridge.prefs = refresh_safe_prefs(UserPrefs::load());
-            bridge.session_model = None;
-            bridge
+            return draft_image_input_capability(&mut bridge);
         }
     };
-    Ok(ImageInputCapabilityInfo {
+    Ok(image_input_capability_snapshot(&bridge))
+}
+
+fn draft_image_input_capability(
+    bridge: &mut crate::features::assistant::platform::bridge::Pinvou3Bridge,
+) -> Result<ImageInputCapabilityInfo, String> {
+    // Resolve the typed default just like the effective-config projection.
+    // A stale pool binding or the legacy first-model fallback must not report
+    // an image route after the user has cleared the default selection.
+    bridge.session_model = resolve_effective_model_selection(
+        &bridge.prefs,
+        bridge.prefs.advanced.default_model_ref.as_ref(),
+    )?;
+    if bridge.session_model.is_none()
+        && bridge.prefs.model_selection_schema_version >= 1
+        && bridge.prefs.advanced.default_model_ref.is_none()
+    {
+        return Err("model_selection_required: choose a model before sending".into());
+    }
+    Ok(image_input_capability_snapshot(bridge))
+}
+
+fn image_input_capability_snapshot(
+    bridge: &crate::features::assistant::platform::bridge::Pinvou3Bridge,
+) -> ImageInputCapabilityInfo {
+    ImageInputCapabilityInfo {
         capability: bridge.effective_image_capability().as_str().to_string(),
         image_mode: bridge.image_input_mode().as_str().to_string(),
         is_local_endpoint: bridge.is_local_endpoint(),
         vision_is_local_endpoint: bridge.vision_uses_local_endpoint(),
-    })
+    }
+}
+
+fn parse_search_provider(raw: &str) -> Result<SearchProvider, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "bing" => Ok(SearchProvider::Bing),
+        "metaso" => Ok(SearchProvider::Metaso),
+        "bocha" => Ok(SearchProvider::Bocha),
+        "baidu" => Ok(SearchProvider::Baidu),
+        "tavily" => Ok(SearchProvider::Tavily),
+        other => Err(format!("不支持的搜索源: {other}")),
+    }
+}
+
+fn resolve_saved_search_key(provider: SearchProvider) -> Result<Option<String>, String> {
+    for name in provider.env_key_names() {
+        if let Ok(value) = std::env::var(name) {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                return Ok(Some(trimmed.to_string()));
+            }
+        }
+    }
+    let mut prefs = UserPrefs::load();
+    prefs.refresh_credential_states_with_store(&SystemCredentialStore::new());
+    let Some(credential) = prefs.search.credentials.get(&provider) else {
+        return Ok(None);
+    };
+    let Some(reference) = &credential.credential_ref else {
+        return Ok(None);
+    };
+    SystemCredentialStore::new()
+        .get(reference)
+        .map_err(|error| error.user_message())
+        .map(|value| {
+            value
+                .map(|key| key.trim().to_string())
+                .filter(|key| !key.is_empty())
+        })
+}
+
+#[tauri::command]
+pub async fn test_search_provider(
+    provider: String,
+    api_key: Option<String>,
+) -> Result<String, String> {
+    let provider = parse_search_provider(&provider)?;
+    if provider == SearchProvider::Bing {
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(8))
+            .build()
+            .map_err(|e| format!("client: {e}"))?;
+        return match client
+            .get("https://www.bing.com/search")
+            .query(&[("q", "pinvou")])
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => Ok("Bing 搜索可用".to_string()),
+            Ok(resp) => Err(format!("Bing HTTP {}", resp.status().as_u16())),
+            Err(e) => Err(format!("Bing 搜索不可达: {e}")),
+        };
+    }
+    let provided_key = api_key.unwrap_or_default().trim().to_string();
+    let key = if provided_key.is_empty() {
+        resolve_saved_search_key(provider)?.unwrap_or_default()
+    } else {
+        provided_key
+    };
+    if key.trim().is_empty() {
+        return Err("请先填写并保存该搜索源的 API Key".to_string());
+    }
+    Ok("搜索源凭据已配置".to_string())
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1642,9 +1894,8 @@ pub struct NotificationPrefsPatch {
     pub needs_input: Option<bool>,
 }
 
-/// General settings field patch. Search, pet, the model list and the active model are managed by dedicated
-/// commands and stay out of this protocol, so a caller holding an old full snapshot cannot overwrite values
-/// another operation just wrote.
+/// 通用设置字段补丁。搜索、桌宠、模型列表和激活项由专用命令管理，
+/// 不进入这个协议，避免调用方携带旧的完整快照覆盖其他操作刚写入的值。
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct GeneralSettingsPatch {
@@ -1720,10 +1971,12 @@ fn apply_general_settings_patch(current: &mut UserPrefs, patch: GeneralSettingsP
         current.chat = chat;
     }
     if let Some(mut advanced) = patch.advanced {
-        // The model list and active model have dedicated write commands; an advanced-settings patch built from a
-        // stale snapshot must not overwrite them.
+        // 模型列表和激活项有各自的专用写命令。即使高级设置来自旧快照，也无权覆盖它们。
         advanced.saved_models = current.advanced.saved_models.clone();
         advanced.active_model_id = current.advanced.active_model_id.clone();
+        advanced.default_model_ref = current.advanced.default_model_ref.clone();
+        advanced.default_model_selection_revision =
+            current.advanced.default_model_selection_revision.clone();
         current.advanced = advanced;
     }
 }
@@ -1851,6 +2104,19 @@ async fn restart_after_save(app: tauri::AppHandle, saved_label: &str) -> Result<
     app.restart();
 }
 
+/// Restart the app immediately after saving settings (model/backend switches need a restart to take effect).
+#[tauri::command]
+pub async fn save_settings_and_restart(
+    patch: GeneralSettingsPatch,
+    app: tauri::AppHandle,
+) -> Result<(), String> {
+    // Same cross-process settings-lock discipline as the search twin below:
+    // persist joins the transaction on a blocking worker, and the restart
+    // runs only once the persist has succeeded.
+    join_blocking("save_settings", move || persist_general_settings(patch)).await?;
+    restart_after_save(app, "settings").await
+}
+
 /// 仅保存搜索配置后重启，避免搜索设置覆盖同时发生变化的模型列表。
 #[tauri::command]
 pub async fn save_search_settings_and_restart(
@@ -1873,6 +2139,16 @@ use crate::platform::prefs::CredentialStateOps;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::platform::credential_store::MemoryCredentialStore;
+
+    #[test]
+    fn local_model_selection_keeps_missing_id_error() {
+        assert_eq!(
+            require_local_model_selection(None, "missing").unwrap_err(),
+            "model not found: missing"
+        );
+    }
+
     use crate::platform::paths::tests::ENV_LOCK;
     // SearchProvider 已从 commands prelude 收窄（lib 侧仅测试仍引用）。
     use crate::platform::prefs::SearchProvider;
@@ -2406,6 +2682,9 @@ mod tests {
             max_output_tokens: None,
             reasoning_effort: None,
             model: "active-model".to_string(),
+            preserve_context_window_tokens: false,
+            context_window_edit_requested: false,
+            reasoning_effort_only: false,
             base_url: "https://active.example/v1".to_string(),
             provider_kind: None,
             vendor: None,
@@ -2490,6 +2769,9 @@ mod tests {
             reasoning_effort: None,
             model: "wiring-model-name".to_string(),
             base_url: "https://wiring.example/v1".to_string(),
+            preserve_context_window_tokens: false,
+            context_window_edit_requested: false,
+            reasoning_effort_only: false,
             provider_kind: None,
             vendor: None,
             endpoint_mode: None,
@@ -2500,6 +2782,423 @@ mod tests {
             credential_state: Default::default(),
             has_secret: false,
             credential_action: None,
+        }];
+        bridge.prefs.advanced.active_model_id = Some("wiring-model".to_string());
+        let config = build(&bridge, true);
+        assert_eq!(
+            config.credential_state,
+            CredentialState::Missing,
+            "免鉴权声明生效时 env key 不得把显示状态改写为 EnvOverride(wiring)"
+        );
+        assert!(
+            !config.env_overrides.contains(&"api_key".to_string()),
+            "免鉴权声明生效时 env_overrides 不得列出 api_key: {:?}",
+            config.env_overrides
+        );
+        // 反方向:同一构造在无声明时保持 env 覆盖的既有显示语义。
+        bridge.prefs.advanced.saved_models[0].auth_mode = None;
+        let config = build(&bridge, true);
+        assert_eq!(
+            config.credential_state,
+            CredentialState::EnvOverride,
+            "无声明记录的 env 覆盖显示语义不变(wiring)"
+        );
+        assert!(config.env_overrides.contains(&"api_key".to_string()));
+        if let Some(value) = old_model {
+            // SAFETY: same ENV_LOCK guard as above.
+            unsafe { std::env::set_var("DEEPSEEK_MODEL", value) };
+        } else {
+            // SAFETY: same ENV_LOCK guard as above.
+            unsafe { std::env::remove_var("DEEPSEEK_MODEL") };
+        }
+        if let Some(value) = old_base {
+            // SAFETY: same ENV_LOCK guard as above.
+            unsafe { std::env::set_var("DEEPSEEK_BASE_URL", value) };
+        } else {
+            // SAFETY: same ENV_LOCK guard as above.
+            unsafe { std::env::remove_var("DEEPSEEK_BASE_URL") };
+        }
+        if let Some(value) = old_provider {
+            // SAFETY: same ENV_LOCK guard as above.
+            unsafe { std::env::set_var("DEEPSEEK_PROVIDER", value) };
+        } else {
+            // SAFETY: same ENV_LOCK guard as above.
+            unsafe { std::env::remove_var("DEEPSEEK_PROVIDER") };
+        }
+        if let Some(value) = old_key {
+            // SAFETY: same ENV_LOCK guard as above.
+            unsafe { std::env::set_var("DEEPSEEK_API_KEY", value) };
+        } else {
+            // SAFETY: same ENV_LOCK guard as above.
+            unsafe { std::env::remove_var("DEEPSEEK_API_KEY") };
+        }
+    }
+
+    #[test]
+    fn credential_state_display_respects_keyless_declaration() {
+        use super::credential_state_for_display as display;
+        // 免鉴权声明是端点契约:任何代码路径都不会为该路由读取凭据,env 覆盖
+        // 不得伪装成记录的凭据状态(无凭据可覆盖),记录自身状态才是真实显示。
+        assert_eq!(
+            display(true, true, CredentialState::Missing),
+            CredentialState::Missing,
+            "声明免鉴权时 env key 不得显示为 EnvOverride"
+        );
+        // 反方向矩阵:未声明记录保持 env 覆盖优先;无 env 时一律记录状态。
+        assert_eq!(
+            display(true, false, CredentialState::Missing),
+            CredentialState::EnvOverride,
+            "未声明记录的 env 覆盖显示语义不变"
+        );
+        assert_eq!(
+            display(true, false, CredentialState::Configured),
+            CredentialState::EnvOverride
+        );
+        assert_eq!(
+            display(false, true, CredentialState::Missing),
+            CredentialState::Missing
+        );
+        assert_eq!(
+            display(false, false, CredentialState::Configured),
+            CredentialState::Configured
+        );
+    }
+
+    #[test]
+    fn keyless_record_suppresses_saved_credential_in_probe_ladder() {
+        // 服务端兜底:记录自身声明免鉴权时,resolve_saved_model_key 不得返回已存
+        // 凭据 —— 无论哪个调用方/客户端版本询问。手改 settings.json 可以同时携带
+        // 声明与活着的 credential_ref(load 归一化只清 local/managed 记录的声明,
+        // 从不清凭据),视觉模型选择器探测的还是「另一条」表单姿态覆盖不到的记录,
+        // 所以防线必须落在 ladder 里而不是前端口径上。
+        use super::resolve_saved_model_key_with as ladder;
+        use crate::platform::credential_store::CredentialError;
+        struct SeededStore;
+        impl CredentialStore for SeededStore {
+            fn get(
+                &self,
+                reference: &CredentialReference,
+            ) -> Result<Option<String>, CredentialError> {
+                // Exact match, not a suffix test: the unseeded fixture arm
+                // uses "ladder-unseeded", which a `ends_with("seeded")`
+                // predicate would silently seed too (round-7 review); the
+                // seeded arm's full account is `model:ladder-seeded`
+                // (`CredentialReference::for_model`).
+                let seeded = reference.account == "model:ladder-seeded";
+                if seeded {
+                    Ok(Some("sk-residual-stored-key".to_string()))
+                } else {
+                    Ok(None)
+                }
+            }
+            fn set(
+                &self,
+                _reference: &CredentialReference,
+                _value: &str,
+            ) -> Result<(), CredentialError> {
+                Ok(())
+            }
+            fn delete(&self, _reference: &CredentialReference) -> Result<(), CredentialError> {
+                Ok(())
+            }
+        }
+        let record = |auth_mode: Option<&str>, ref_seeded: bool| SavedModel {
+            auth_mode: auth_mode.map(str::to_string),
+            id: "ladder-fixtured".to_string(),
+            name: "fixture".to_string(),
+            alias: None,
+            // Cloud preset on purpose: the declaration only survives
+            // normalization on non-local, non-managed records (local_vllm
+            // clears it on save by design, which would mute this fixture).
+            preset: crate::platform::prefs::ModelPreset::OpenaiCompatible,
+            context_window_tokens: None,
+            max_output_tokens: None,
+            reasoning_effort: None,
+            model: "fixture-model".to_string(),
+            base_url: "https://fixture.example/v1".to_string(),
+            preserve_context_window_tokens: false,
+            context_window_edit_requested: false,
+            reasoning_effort_only: false,
+            provider_kind: None,
+            vendor: None,
+            endpoint_mode: None,
+            image_capability_override: Default::default(),
+            vision_model_id: None,
+            api_key: String::new(),
+            credential_ref: Some(CredentialReference::for_model(if ref_seeded {
+                "ladder-seeded"
+            } else {
+                "ladder-unseeded"
+            })),
+            credential_state: Default::default(),
+            has_secret: ref_seeded,
+            credential_action: None,
+        };
+        let _env_guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let old_home = std::env::var_os("PINVOU3_HOME");
+        let tmp = std::env::temp_dir().join(format!(
+            "pinvou3-probe-ladder-keyless-guard-{}-{}",
+            std::process::id(),
+            crate::platform::paths::tests::unique_suffix()
+        ));
+        // SAFETY: holding the crate-level ENV_LOCK (acquired on this test's first line); env writes are serialized.
+        unsafe { std::env::set_var("PINVOU3_HOME", &tmp) };
+
+        let persist = |model: SavedModel| {
+            UserPrefs::update_transaction(|initial| {
+                initial.migrate_models();
+                initial.advanced.saved_models = vec![model];
+                initial.advanced.active_model_id = Some("ladder-fixtured".to_string());
+                Ok(())
+            })
+            .expect("ladder fixture should save");
+        };
+        // 同义词档位("DISABLED ")与裸声明同一口径:守卫在 store 读取之前命中,
+        // 残留 credential_ref 不得外发(ladder 从磁盘加载,落盘的声明才生效)。
+        persist(record(Some("DISABLED "), true));
+        assert_eq!(
+            ladder(&SeededStore, Some("ladder-fixtured")).unwrap(),
+            None,
+            "免鉴权声明必须服务端抑制已存凭据(防前端口径回退)"
+        );
+        // 反方向:无声明时既有行为不变 —— 已存凭据照常解析,防守卫过度短路。
+        persist(record(None, true));
+        assert_eq!(
+            ladder(&SeededStore, Some("ladder-fixtured"))
+                .unwrap()
+                .as_deref(),
+            Some("sk-residual-stored-key"),
+            "无声明记录的已存凭据解析语义不变"
+        );
+
+        if let Some(value) = old_home {
+            // SAFETY: same ENV_LOCK guard as above.
+            unsafe { std::env::set_var("PINVOU3_HOME", value) };
+        } else {
+            // SAFETY: same ENV_LOCK guard as above.
+            unsafe { std::env::remove_var("PINVOU3_HOME") };
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn keyless_save_forces_residual_credential_deletion() {
+        // 服务端纵深防御:记录声明免鉴权时,save 的凭据动作必须收敛为「删除」——
+        // 旧客户端/其他写入方可以在声明 auth_mode="none" 的同时送 keep_existing
+        // 或带类型化 key(GUI 的 delete/replace 已与开关同口径,不会走到这里),
+        // 「声明+活凭据」双态不得落盘(读侧 ladder 只能把双态变惰性,写侧必须
+        // 收敛)。删除仍走 post-commit 延迟通道,这里只断言返回的引用与状态;
+        // 干净记录(无引用、无 key)保持原形态,完全不触碰 keyring。
+        struct RecordingStore {
+            ops: std::sync::Mutex<Vec<String>>,
+        }
+        impl RecordingStore {
+            fn new() -> Self {
+                Self {
+                    ops: std::sync::Mutex::new(Vec::new()),
+                }
+            }
+        }
+        impl CredentialStore for RecordingStore {
+            fn get(
+                &self,
+                _reference: &CredentialReference,
+            ) -> Result<Option<String>, crate::platform::credential_store::CredentialError>
+            {
+                Ok(None)
+            }
+            fn set(
+                &self,
+                reference: &CredentialReference,
+                _value: &str,
+            ) -> Result<(), crate::platform::credential_store::CredentialError> {
+                self.ops
+                    .lock()
+                    .unwrap()
+                    .push(format!("set:{}", reference.account));
+                Ok(())
+            }
+            fn delete(
+                &self,
+                reference: &CredentialReference,
+            ) -> Result<(), crate::platform::credential_store::CredentialError> {
+                self.ops
+                    .lock()
+                    .unwrap()
+                    .push(format!("delete:{}", reference.account));
+                Ok(())
+            }
+        }
+        let record = |auth_mode: Option<&str>, api_key: &str, ref_id: Option<&str>| SavedModel {
+            auth_mode: auth_mode.map(str::to_string),
+            id: "save-fixtured".to_string(),
+            name: "fixture".to_string(),
+            alias: None,
+            preset: crate::platform::prefs::ModelPreset::OpenaiCompatible,
+            context_window_tokens: None,
+            max_output_tokens: None,
+            reasoning_effort: None,
+            model: "fixture-model".to_string(),
+            base_url: "https://fixture.example/v1".to_string(),
+            preserve_context_window_tokens: false,
+            context_window_edit_requested: false,
+            reasoning_effort_only: false,
+            provider_kind: None,
+            vendor: None,
+            endpoint_mode: None,
+            image_capability_override: Default::default(),
+            vision_model_id: None,
+            api_key: api_key.to_string(),
+            credential_ref: ref_id.map(CredentialReference::for_model),
+            credential_state: Default::default(),
+            has_secret: false,
+            credential_action: None,
+        };
+        let store = RecordingStore::new();
+        // 旧写入方送 keep_existing(缺省动作)但记录带声明:残留引用必须收敛为
+        // missing + 延迟删除,且不落任何新 keyring 写。
+        let old = record(None, "", Some("old-fixtured"));
+        let (saved, deferred) = apply_model_credential(
+            record(Some("none"), "", Some("stale-on-record")),
+            Some(&old),
+            &store,
+        )
+        .unwrap();
+        assert!(
+            saved.credential_ref.is_none(),
+            "声明免鉴权的记录不得携带活引用"
+        );
+        assert_eq!(
+            deferred.map(|r| r.account),
+            // 与显式 Delete 臂同一优先级:记录自身的引用先于旧记录的引用。
+            Some("model:stale-on-record".to_string()),
+            "残留引用必须进 post-commit 延迟删除"
+        );
+        assert!(
+            saved.has_secret == false && matches!(saved.credential_state, CredentialState::Missing)
+        );
+        assert!(
+            store
+                .ops
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|op| !op.starts_with("set:")),
+            "免鉴权声明下不得物化任何凭据: {:?}",
+            store.ops.lock().unwrap()
+        );
+        // 带类型化 key 的声明记录:不得落 store,连同确定性引用一起延迟删除。
+        let (saved, deferred) =
+            apply_model_credential(record(Some("none"), "sk-typed-legacy", None), None, &store)
+                .unwrap();
+        assert!(saved.credential_ref.is_none());
+        assert_eq!(
+            deferred.map(|r| r.account),
+            Some("model:save-fixtured".to_string()),
+            "类型化 key 也不得物化;确定性引用进延迟删除"
+        );
+        assert!(
+            store
+                .ops
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|op| !op.starts_with("set:"))
+        );
+        // 反方向:GUI 的干净免鉴权保存(replace 空 key)不触碰 keyring,原形态不变。
+        let mut clean = record(Some("none"), "", None);
+        clean.credential_action = Some(CredentialEditAction::Replace);
+        let (saved, deferred) = apply_model_credential(clean, None, &store).unwrap();
+        assert!(deferred.is_none(), "干净免鉴权保存不得产生 keyring 删除");
+        assert!(matches!(saved.credential_state, CredentialState::Missing));
+        // 过度抑制守卫:无声明记录的 keep_existing 语义原样保留。
+        let old = record(None, "", Some("kept-on-record"));
+        let (saved, deferred) =
+            apply_model_credential(record(None, "", Some("kept-on-record")), Some(&old), &store)
+                .unwrap();
+        assert_eq!(
+            saved.credential_ref.map(|r| r.account),
+            Some("model:kept-on-record".to_string()),
+            "无声明记录的 keep_existing 不得被免鉴权分支吞掉"
+        );
+        assert!(deferred.is_none());
+        assert!(
+            store
+                .ops
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|op| !op.starts_with("set:"))
+        );
+    }
+
+    #[test]
+    fn keyless_posture_suppresses_probe_key_fallback() {
+        // 免鉴权声明生效的表单,探测必须与保存后的鉴权形态一致:类型化 key 与
+        // 已保存凭据都不得外发(no_auth 短路整个 ladder,先于任何凭据读取)。
+        // 两条腿都不触 UserPrefs / 钥匙串 —— 短路发生在 load 之前。
+        assert_eq!(
+            resolve_probe_key("typed-key", Some("unused-id"), true).unwrap(),
+            None,
+            "no_auth 生效时类型化 key 也不得外发(防前端口径回退)"
+        );
+        assert_eq!(
+            resolve_probe_key("", Some("unused-id"), true).unwrap(),
+            None,
+            "no_auth 生效时已保存凭据回退必须被抑制(残留 key 不得发往新 URL)"
+        );
+        // 反方向:无声明的表单保持既有 ladder(类型化 key 优先),防过度短路。
+        assert_eq!(
+            resolve_probe_key("typed-key", None, false).unwrap(),
+            Some("typed-key".to_string()),
+            "无声明时类型化 key 优先的既有语义不变"
+        );
+    }
+
+    #[test]
+    fn effective_model_config_wiring_is_keyless_aware() {
+        // wiring 钉:纯函数钉守不住命令侧构造 —— 把 declaration 停止接入构造
+        // (调用点改传 false)的重构必须在这里变红,而不是靠评审肉眼。
+        use super::build_effective_model_config as build;
+        use crate::features::assistant::platform::bridge::Pinvou3Bridge;
+        let _env_guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let old_model = std::env::var_os("DEEPSEEK_MODEL");
+        let old_base = std::env::var_os("DEEPSEEK_BASE_URL");
+        let old_provider = std::env::var_os("DEEPSEEK_PROVIDER");
+        let old_key = std::env::var_os("DEEPSEEK_API_KEY");
+        // SAFETY: holding the crate-level ENV_LOCK (acquired on this test's first line); env writes are serialized.
+        unsafe {
+            std::env::remove_var("DEEPSEEK_MODEL");
+            std::env::remove_var("DEEPSEEK_BASE_URL");
+            std::env::remove_var("DEEPSEEK_PROVIDER");
+            std::env::remove_var("DEEPSEEK_API_KEY");
+            std::env::set_var("DEEPSEEK_API_KEY", "env-injected-key");
+        }
+        let mut bridge = Pinvou3Bridge::test_fixture(None);
+        bridge.prefs.advanced.saved_models = vec![SavedModel {
+            auth_mode: Some("none".to_string()),
+            id: "wiring-model".to_string(),
+            name: "wiring".to_string(),
+            alias: None,
+            preset: crate::platform::prefs::ModelPreset::OpenaiCompatible,
+            context_window_tokens: None,
+            max_output_tokens: None,
+            reasoning_effort: None,
+            model: "wiring-model-name".to_string(),
+            base_url: "https://wiring.example/v1".to_string(),
+            provider_kind: None,
+            vendor: None,
+            endpoint_mode: None,
+            image_capability_override: Default::default(),
+            vision_model_id: None,
+            api_key: String::new(),
+            credential_ref: None,
+            credential_state: Default::default(),
+            has_secret: false,
+            credential_action: None,
+            preserve_context_window_tokens: false,
+            context_window_edit_requested: false,
+            reasoning_effort_only: false,
         }];
         bridge.prefs.advanced.active_model_id = Some("wiring-model".to_string());
         let config = build(&bridge, true);
@@ -2648,6 +3347,9 @@ mod tests {
             credential_state: Default::default(),
             has_secret: ref_seeded,
             credential_action: None,
+            preserve_context_window_tokens: false,
+            context_window_edit_requested: false,
+            reasoning_effort_only: false,
         };
         let _env_guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let old_home = std::env::var_os("PINVOU3_HOME");
@@ -2763,6 +3465,9 @@ mod tests {
             credential_state: Default::default(),
             has_secret: false,
             credential_action: None,
+            preserve_context_window_tokens: false,
+            context_window_edit_requested: false,
+            reasoning_effort_only: false,
         };
         let store = RecordingStore::new();
         // 旧写入方送 keep_existing(缺省动作)但记录带声明:残留引用必须收敛为
@@ -2836,6 +3541,7 @@ mod tests {
             &mut current,
             GeneralSettingsPatch {
                 language: Some(Language::En),
+                advanced: Some(Default::default()),
                 ..Default::default()
             },
         );
@@ -2846,6 +3552,123 @@ mod tests {
         assert!(current.pet.enabled);
         assert_eq!(current.advanced.saved_models, saved_models);
         assert_eq!(current.advanced.active_model_id, active_model_id);
+    }
+
+    #[test]
+    fn general_settings_patch_cannot_replace_default_selection_revision() {
+        let mut current = UserPrefs::default();
+        // 开源侧 set_default_model_ref 按引用可解析性校验（闭源的
+        // ACCOUNT_PLATFORM 臂会自动物化目录模型），先落一条可解析的本地记录。
+        let selection = ModelSelectionRef::local("0199a100-0001-7000-8000-000000000106");
+        current.upsert_model(SavedModel {
+            id: "0199a100-0001-7000-8000-000000000106".to_string(),
+            name: "fixture".to_string(),
+            alias: None,
+            preset: crate::platform::prefs::ModelPreset::OpenaiCompatible,
+            context_window_tokens: None,
+            max_output_tokens: None,
+            reasoning_effort: None,
+            model: "fixture-model".to_string(),
+            base_url: "https://fixture.example/v1".to_string(),
+            preserve_context_window_tokens: false,
+            context_window_edit_requested: false,
+            reasoning_effort_only: false,
+            provider_kind: None,
+            vendor: None,
+            endpoint_mode: None,
+            image_capability_override: Default::default(),
+            vision_model_id: None,
+            api_key: String::new(),
+            credential_ref: None,
+            credential_state: Default::default(),
+            has_secret: false,
+            credential_action: None,
+            auth_mode: None,
+        });
+        current.set_default_model_ref(selection.clone()).unwrap();
+        let revision = current.advanced.default_model_selection_revision.clone();
+        apply_general_settings_patch(
+            &mut current,
+            GeneralSettingsPatch {
+                advanced: Some(Default::default()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(current.advanced.default_model_selection_revision, revision);
+        assert_eq!(current.advanced.default_model_ref, Some(selection));
+    }
+
+    #[test]
+    fn notification_patch_updates_only_carried_switches() {
+        // Seed every switch to the OPPOSITE of its platform default: a
+        // mutation that rebuilds the table from `NotificationPrefs::default()`
+        // and overwrites only the carried fields must then differ from the
+        // seed on every platform, not just where the platform default
+        // happens to disagree with the seed (fresh review 2026-11-12).
+        let defaults = crate::platform::prefs::NotificationPrefs::default();
+        let mut current = UserPrefs::default();
+        current.notifications.enabled = !defaults.enabled;
+        current.notifications.task_completed = !defaults.task_completed;
+        current.notifications.needs_input = !defaults.needs_input;
+
+        apply_general_settings_patch(
+            &mut current,
+            GeneralSettingsPatch {
+                notifications: Some(NotificationPrefsPatch {
+                    needs_input: Some(defaults.needs_input),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+
+        assert_eq!(current.notifications.needs_input, defaults.needs_input);
+        assert_eq!(
+            current.notifications.enabled, !defaults.enabled,
+            "an uncarried switch must survive as seeded, not reset to the platform default",
+        );
+        assert_eq!(
+            current.notifications.task_completed, !defaults.task_completed,
+            "an uncarried switch must survive as seeded, not reset to the platform default",
+        );
+    }
+
+    #[test]
+    fn notification_patch_preserves_needs_input_across_master_patch() {
+        // The inverse patch (the {enabled, task_completed} shape sent by the
+        // master switch) likewise merges only carried fields: the persisted
+        // needs_input intent must not reset with the master patch, or
+        // switching the master off->on silently loses the persisted
+        // input-notice intent. Same opposite-of-default seeding as the
+        // needs_input-only test above, so a Default-rebuild mutation fails
+        // on every platform.
+        let defaults = crate::platform::prefs::NotificationPrefs::default();
+        let mut current = UserPrefs::default();
+        current.notifications.enabled = !defaults.enabled;
+        current.notifications.task_completed = !defaults.task_completed;
+        current.notifications.needs_input = !defaults.needs_input;
+
+        apply_general_settings_patch(
+            &mut current,
+            GeneralSettingsPatch {
+                notifications: Some(NotificationPrefsPatch {
+                    enabled: Some(defaults.enabled),
+                    task_completed: Some(defaults.task_completed),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+
+        assert_eq!(current.notifications.enabled, defaults.enabled);
+        assert_eq!(
+            current.notifications.task_completed,
+            defaults.task_completed
+        );
+        assert_eq!(
+            current.notifications.needs_input, !defaults.needs_input,
+            "an uncarried needs_input must survive as seeded, not reset to the platform default",
+        );
     }
 
     #[test]
@@ -3242,6 +4065,8 @@ mod tests {
                 provider_kind: None,
                 vendor: None,
                 endpoint_mode: None,
+                // 免鉴权声明缺省 None(此夹具只验端点事实回填,与鉴权无关)。
+                auth_mode: None,
                 image_capability_override: Default::default(),
                 vision_model_id: None,
                 api_key: String::new(),
@@ -3249,7 +4074,10 @@ mod tests {
                 credential_state: Default::default(),
                 has_secret: false,
                 credential_action: None,
-                auth_mode: None,
+                // Official SavedModel 字段(社区 #870 回流补齐;社区侧无这些字段):
+                preserve_context_window_tokens: false,
+                context_window_edit_requested: false,
+                reasoning_effort_only: false,
             });
             prefs.upsert_model(SavedModel {
                 id: "m-miss".to_string(),
@@ -3264,6 +4092,7 @@ mod tests {
                 provider_kind: None,
                 vendor: None,
                 endpoint_mode: None,
+                auth_mode: None,
                 image_capability_override: Default::default(),
                 vision_model_id: None,
                 api_key: String::new(),
@@ -3271,7 +4100,9 @@ mod tests {
                 credential_state: Default::default(),
                 has_secret: false,
                 credential_action: None,
-                auth_mode: None,
+                preserve_context_window_tokens: false,
+                context_window_edit_requested: false,
+                reasoning_effort_only: false,
             });
             Ok(())
         })

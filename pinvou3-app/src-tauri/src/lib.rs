@@ -829,6 +829,7 @@ pub(crate) async fn prepare_app_restart(app: &tauri::AppHandle) {
         browser.shutdown_before_restart().await;
     }
     harvest_child_processes(app).await;
+    startup::mark_lifecycle_clean_exit("restart");
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -932,6 +933,7 @@ pub fn run() {
     tauri::async_runtime::set(async_runtime.handle().clone());
     startup::init();
     startup::mark("environment:ready");
+    features::updater::observe_pending_update_health();
     // 必须早于 Tauri Builder/WebView 创建：避免升级后 WebKit 复用旧 index.html，
     // 却在新包内找不到旧 CSS，退化成裸 HTML 页面。
     crate::platform::ui_cache::migrate_before_webview();
@@ -1781,7 +1783,9 @@ pub fn run() {
             commands::settings::get_effective_model_config,
             commands::settings::update_settings,
             commands::settings::update_search_settings,
+            commands::settings::save_settings_and_restart,
             commands::settings::save_search_settings_and_restart,
+            commands::sessions::clear_session,
             commands::monitor::get_monitor_snapshot,
             commands::monitor::get_backend_status,
             commands::monitor::discover_local_vllm,
@@ -1793,7 +1797,9 @@ pub fn run() {
             commands::settings::set_active_model,
             commands::settings::set_session_model,
             commands::settings::get_session_model_id,
+            commands::settings::get_session_model_ref,
             commands::settings::get_image_input_capability,
+            commands::settings::test_search_provider,
             commands::codex::list_acp_agents,
             commands::codex::get_acp_agent_status,
             commands::codex::install_acp_agent,
@@ -1865,6 +1871,7 @@ pub fn run() {
             commands::sessions::fork_session,
             commands::sessions::get_session_workspace_binding,
             commands::sessions::load_session,
+            commands::sessions::get_session_transcript_revision,
             commands::sessions::delete_session,
             commands::sessions::rename_session,
             commands::sessions::export_session,
@@ -1874,6 +1881,7 @@ pub fn run() {
             commands::sessions::set_session_archived,
             commands::sessions::get_or_create_aux_session,
             commands::sessions::reset_aux_session,
+            commands::sessions::discard_aux_session,
             commands::timeline::get_session_timeline,
             commands::timeline::get_session_stats,
             commands::scheduled::list_scheduled_tasks,
@@ -1889,6 +1897,8 @@ pub fn run() {
             commands::scheduled::run_scheduled_task_now,
             commands::scheduled::mark_scheduled_run_viewed,
             commands::scheduled::scheduled_task_chat_prompt,
+            commands::sessions::get_active_session,
+            commands::sessions::save_session_messages,
             commands::sessions::save_session_artifacts,
             commands::sessions::save_session_pinvou_scene_events,
             commands::sessions::get_session_pinvou_scene_events,
@@ -1912,6 +1922,7 @@ pub fn run() {
             commands::remote_control::web_access_list_archived_sessions,
             commands::remote_control::web_access_create_session,
             commands::remote_control::web_access_create_session_and_chat,
+            commands::remote_control::web_access_create_session_and_chat_with_model,
             commands::remote_control::web_access_cancel_session_download,
             commands::remote_control::web_access_load_session_chunk,
             commands::remote_control::web_access_ingest_file,
@@ -1956,13 +1967,20 @@ pub fn run() {
             commands::connectors::get_bundle_visibility,
             commands::connectors::set_project_skills_enabled,
             commands::connectors::get_project_skills_enabled,
+            commands::memory::get_memory_profile,
             commands::memory::update_memory_profile,
+            commands::memory::clear_memory_profile,
             commands::memory::get_memory_overview,
+            commands::memory::list_pending_memory,
+            commands::memory::suggest_memory,
             commands::memory::organize_memory,
             commands::memory::get_memory_organize_history,
             commands::memory::confirm_pending_memory,
             commands::memory::ignore_pending_memory,
             commands::memory::never_pending_memory,
+            commands::memory::list_recent_work_memory,
+            commands::memory::upsert_recent_work_memory,
+            commands::memory::archive_recent_work_memory,
             commands::memory::delete_memory_preference,
             commands::memory::update_memory_preference,
             commands::memory::update_work_context_memory,
@@ -1985,6 +2003,7 @@ pub fn run() {
             commands::artifacts::open_artifact_window,
             commands::pet::begin_detach_drag,
             commands::pet::set_pet_enabled,
+            commands::pet::get_pet_scale,
             commands::pet::set_pet_scale,
             commands::pet::set_pet_activity_visible,
             commands::pet::save_pet_position,
@@ -2006,6 +2025,7 @@ pub fn run() {
             commands::files::open_conversation_attachment,
             commands::files::reveal_conversation_attachment,
             commands::files::save_paste_image,
+            commands::files::verify_upload,
             commands::files::paste_clipboard_image,
             commands::interaction::compact_now,
             commands::interaction::get_mode_state,
@@ -2171,10 +2191,14 @@ pub fn run() {
         .build(context)
         .expect("error while building tauri application");
     startup::mark("tauri:build:done");
+    startup::begin_lifecycle();
     startup::mark("tauri:event_loop:run_enter");
     let mut resumed_reported = false;
     app.run(move |app, event| match event {
-        tauri::RunEvent::Ready => startup::mark("tauri:event_loop:ready"),
+        tauri::RunEvent::Ready => {
+            startup::mark("tauri:event_loop:ready");
+            startup::mark_lifecycle_ready();
+        }
         tauri::RunEvent::Exit => {
             startup::mark("tauri:event_loop:exit");
             features::system_tray::on_exit();
@@ -2194,6 +2218,7 @@ pub fn run() {
             startup::mark("exit:cleanup:start");
             tauri::async_runtime::block_on(harvest_child_processes(app));
             startup::mark("exit:cleanup:done");
+            startup::mark_lifecycle_clean_exit("exit_event");
         }
         tauri::RunEvent::Resumed if !resumed_reported => {
             resumed_reported = true;
@@ -2201,6 +2226,9 @@ pub fn run() {
         }
         _ => {}
     });
+    // Defensive fallback if a future runtime/platform lets the event loop return
+    // without an observable Exit callback. Current desktop event loops do not return.
+    startup::mark_lifecycle_clean_exit("event_loop_returned");
     startup::mark("process:exit");
 }
 

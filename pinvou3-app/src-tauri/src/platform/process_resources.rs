@@ -24,8 +24,8 @@ impl Default for ProcessResourceSampler {
         static CONFIGURE_SYSINFO: Once = Once::new();
         CONFIGURE_SYSINFO.call_once(|| {
             // Linux sysinfo otherwise retains up to half the process FD limit
-            // as cached /proc stat handles. A periodic sampler should trade
-            // that cache for a bounded descriptor footprint.
+            // as cached /proc stat handles. A once-per-minute sampler should
+            // trade that cache for a bounded descriptor footprint.
             let _ = sysinfo::set_open_files_limit(0);
         });
         Self {

@@ -679,7 +679,7 @@ async fn model_review(
     // A keyless-declared endpoint receives no Authorization header at all —
     // an empty `Bearer ` would contradict the toggle's "no credentials are
     // sent" contract (keyed records keep the bearer; undeclared empty-key
-    // records keep the historical empty-bearer shape).
+    // records keep the historical empty-bearer shape). (community #851)
     let mut request = client.post(url);
     if !bridge.effective_model_declares_no_auth() {
         request = request.bearer_auth(bridge.api_key());

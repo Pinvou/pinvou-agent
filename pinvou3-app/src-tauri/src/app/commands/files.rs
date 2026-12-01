@@ -194,6 +194,63 @@ pub async fn save_paste_image(filename: String, bytes: Vec<u8>) -> Result<String
     Ok(path.to_string_lossy().to_string())
 }
 
+/// Web-remote E2E-only command that verifies the persisted upload digest.
+#[tauri::command]
+pub async fn verify_upload(upload_id: String) -> Result<VerifyUploadOutput, String> {
+    if !matches!(std::env::var("PINVOU3_E2E").as_deref(), Ok("1")) {
+        return Err("verify_upload is disabled: e2e-only command (set PINVOU3_E2E=1)".to_string());
+    }
+    crate::features::sessions::validate_session_id(&upload_id)
+        .map_err(|_| "invalid upload_id".to_string())?;
+    let upload_dir = crate::platform::paths::pinvou3_home()
+        .join("uploads")
+        .join(&upload_id);
+    let file_path = match std::fs::read_dir(&upload_dir).ok().and_then(|entries| {
+        entries
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| {
+                entry
+                    .file_type()
+                    .map(|kind| kind.is_file())
+                    .unwrap_or(false)
+            })
+            .next()
+            .map(|entry| entry.path())
+    }) {
+        Some(path) => path,
+        None => return Err("upload not available".to_string()),
+    };
+    const VERIFY_UPLOAD_MAX_BYTES: usize = 20 * 1024 * 1024;
+    let mut file = tokio::fs::File::open(&file_path)
+        .await
+        .map_err(|_| "upload not available".to_string())?;
+    let metadata_len = file
+        .metadata()
+        .await
+        .map(|metadata| metadata.len())
+        .unwrap_or(VERIFY_UPLOAD_MAX_BYTES as u64);
+    if metadata_len as usize > VERIFY_UPLOAD_MAX_BYTES {
+        return Err("upload not available".to_string());
+    }
+    let mut bytes = Vec::new();
+    tokio::io::AsyncReadExt::read_to_end(&mut file, &mut bytes)
+        .await
+        .map_err(|_| "upload not available".to_string())?;
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(&bytes);
+    Ok(VerifyUploadOutput {
+        sha256: crate::platform::encoding::hex_lower(&hasher.finalize()),
+        byte_size: bytes.len() as u64,
+    })
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct VerifyUploadOutput {
+    pub sha256: String,
+    pub byte_size: u64,
+}
+
 /// Linux 输入框粘贴图片的原生兜底：WebKitGTK 的 paste 事件不向页面携带图像数据
 /// （剪贴板为图像时 clipboardData 为空，见 features/attachments/paste-image.js），
 /// 由原生层读剪贴板图像 → PNG bytes → 复用 `save_paste_image` 落盘 → 返回路径。

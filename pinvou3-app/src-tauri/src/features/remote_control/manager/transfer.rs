@@ -97,8 +97,8 @@ pub(crate) const WEB_ATTACHMENT_DIGEST_INVALID: &str = "web_attachment_digest_in
 pub(crate) const WEB_ATTACHMENT_INTEGRITY_MISMATCH: &str = "web_attachment_integrity_mismatch";
 
 /// Stable wire codes for the size-bound rejections of the browser upload /
-/// Web-attachment-cache lane. At the raised per-file cap (50 MiB, issue
-/// #842) a single in-flight upload can occupy most of the 64 MiB aggregate
+/// Web-attachment-cache lane. At the raised per-file cap (50 MiB, community
+/// PR #894) a single in-flight upload can occupy most of the 64 MiB aggregate
 /// buffer, a text-heavy upload can overflow the serialized-result cache
 /// after a full transfer, and two ~30 MiB parsed results (or entries pinned
 /// by in-flight submissions, which eviction must skip) can fill the 64 MiB
@@ -242,9 +242,8 @@ pub(super) fn discard_web_attachment_upload(inner: &mut Inner, upload_id: &str) 
         .retain(|id| id != upload_id);
 }
 
-/// Desktop staging root for browser-native uploads. The directory layout
-/// `uploads/webup_<token>/<file>` matches the legacy remote-control upload
-/// layout.
+/// 浏览器本机上传的桌面暂存根目录。目录布局 `uploads/webup_<token>/<file>`
+/// 与旧版远控上传一致，`verify_upload` E2E 命令可直接校验。
 pub(crate) fn web_attachment_uploads_base() -> PathBuf {
     paths::pinvou3_home().join("uploads")
 }

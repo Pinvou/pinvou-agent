@@ -46,10 +46,10 @@ pub(crate) fn should_reap_idle(
 /// `None`，调用方不得回收。复核与移除原子完成，消除快照→回收的 TOCTOU。
 ///
 /// 返回时仍持有 sessions 锁（与被移除的条目一起交还调用方）：回收的收尾
-/// 动作（预算/披露清理、卡片结算、flush）都以 session id 为键，必须与移除
-/// 处在同一临界区内，否则多线程调度下并发的 `get_or_spawn` 可在移除之后、
-/// 清理之前重建该会话并被无条件的按 id 清理抹掉新状态。调用方收尾后自行
-/// 释放锁。
+/// 动作（按 session id 记账的清理、卡片结算、flush）都以 session id 为键，
+/// 必须与移除处在同一临界区内，否则多线程调度下并发的 `get_or_spawn` 可在
+/// 移除之后、清理之前重建该会话并被无条件的按 id 清理抹掉新状态。调用方
+/// 收尾后自行释放锁。
 pub(crate) async fn take_session_if_still_idle<'a, T>(
     sessions: &'a Mutex<HashMap<String, T>>,
     session_id: &str,
