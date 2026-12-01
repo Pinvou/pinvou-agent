@@ -74,7 +74,17 @@ function setComposerDraft(value) { return pinvouSharedtauriChat().setComposerDra
       const current = String(state.composerDraft || "");
       setComposerDraft(current ? current + "\n" + value : value);
       state.draftEpoch = (state.draftEpoch || 0) + 1;
-      notify();
+      // Round-34 review (steer containment, M1 family): the draft is already
+      // written when this fires — a subscriber exception must not escape the
+      // recovery/settlement caller. The steer failure callback would reject
+      // the handle whose contract is never to reject, and the sendMessage
+      // restore leg would double-restore through its own catch. Render
+      // converges on the next notify.
+      try {
+        notify();
+      } catch {
+        /* restored draft renders on the next notify */
+      }
       return true;
     }
     const buffer = sessionStates[sid];
@@ -657,11 +667,28 @@ function rebuiltQueuedMetaPayload(item, userText) { return pinvouSharedtauriChat
       const steerFailedKey = steerTimedOut
         ? (steerFailureNoticeRestored ? "steerFailedTimedOut" : "steerFailedQueuedTimedOut")
         : (steerFailureNoticeRestored ? "steerFailed" : "steerFailedQueued");
+      // Round-34 review (steer containment, M1 family): the notice is the
+      // failure verdict — addSystemItem notifies after adding the item, and
+      // that exception must not escape the settlement callback either. The
+      // item itself already landed; render converges on the next notify.
       runSyncOnSession(sid, function () {
-        addSystemItem("⚠️ " + bt(steerFailedKey));
+        try {
+          addSystemItem("⚠️ " + bt(steerFailedKey));
+        } catch {
+          /* notice item already added; renders on the next notify */
+        }
       });
     }
-    notify();
+    // Round-34 review (steer containment, M1 family): this handler IS the
+    // settlement rejection path — a subscriber exception here escapes before
+    // the {ok:false} verdict and rejects the handle whose documented contract
+    // is never to reject (it doubles as the zap gate), skipping the
+    // compensating drain below. Render refresh happens on the next notify.
+    try {
+      notify();
+    } catch {
+      /* failure render happens on the next notify */
+    }
     // The turn may have ended inside the 25s wait window: its chat:done flush
     // was yielded by the then-steered queue head (flushQueued's q[0].steered
     // check) and nothing will retrigger after the chip is degraded/removed —
@@ -904,7 +931,17 @@ function restoreUiTurnState(consumed) { return pinvouSharedtauriChatN31666().res
           cancelled: false,
         });
         state.queued.push(queuedItem);
-        notify();
+        // Round-34 review (steer containment, M1 family): the steered chip is
+        // retained and the settlement handle registers right below — a
+        // subscriber exception here must not reject the accepted send while
+        // the unregistered chip stays parked (flushQueued skips steered
+        // chips, so nothing would ever deliver it, and the zap gate has no
+        // handle to await). Render refresh happens on the next notify.
+        try {
+          notify();
+        } catch {
+          /* steered chip renders on the next notify */
+        }
         // Backfill/failure recovery are extracted into module-level functions
         // (explicit parameters), also keeping sendMessage's cognitive
         // complexity under the lint threshold. The settlement handle doubles
