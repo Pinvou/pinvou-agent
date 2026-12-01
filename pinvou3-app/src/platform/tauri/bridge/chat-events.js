@@ -1694,6 +1694,10 @@ function normalizeMountedCollections(value) { return pinvouSharedtauriChatEvents
       cancelStreamRenderTimers,
       refreshActiveStreamRender,
       purgeApprovalReplayTerminalSeq,
+      // Called from the chat lane's admission-reject reset: the surviving
+      // post-tool bubble must keep its full html before the stream state
+      // reset (mirrors the web bridge's explicit flush pairing).
+      flushPendingStreamRender,
     };
   };
 })();
