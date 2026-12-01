@@ -1920,7 +1920,30 @@ const OutputLivePreview = ({ o, onOpen, outPreviewCache, runQueuedPreview, remem
                       const rows = activeColl
                         ? (docsLoadedCollId === activeColl.id ? docs : [])
                         : allDocs;
-                      if (rows.length === 0) return <div className={`text-center py-12 ${muted} text-[14px]`}>{activeColl ? t.kbCollEmpty : t.kbNoCollFiles}</div>;
+                      if (rows.length === 0) {
+                        // 空态也保留失败重试(review P2, 空态可达):空列表早退
+                        // 在 footer 之前——首选失败(切换后未落地/刷新零残留)
+                        // 时 docsLoadError 已置位但 rows=[],只画空态文案的话
+                        // 错误提示与首页重试永远渲染不到。经 activeCollRef 取
+                        // 实时选中集(r6 同口径),与 footer 重试同款按钮。
+                        if (activeColl && docsLoadError) {
+                          return (
+                            <div className={`text-center py-12 ${muted} text-[14px]`}>
+                              <div>{t.kbCollEmpty}</div>
+                              <div className="mt-3 flex items-center justify-center gap-3">
+                                <span className={`text-[12px] ${muted}`}>{t.kbDocsRefreshFailed}</span>
+                                <button type="button" data-testid="kb-docs-retry-refresh" disabled={docsPaging.loading}
+                                  onClick={() => { const id = activeCollRef.current && activeCollRef.current.id; if (id) loadDocs(id); }}
+                                  className={`flex items-center gap-1.5 px-4 py-2.5 text-[12px] font-medium transition-colors text-[#0B57D0] hover:bg-[#0B57D0]/[0.06] disabled:cursor-default disabled:opacity-60 dark:text-[#A8C7FA] dark:hover:bg-white/[0.06]`}>
+                                  {docsPaging.loading ? <RefreshCw size={13} className="animate-spin" /> : <ChevronDown size={13} className="opacity-70" />}
+                                  {t.kbDocsRetryRefresh}
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        }
+                        return <div className={`text-center py-12 ${muted} text-[14px]`}>{activeColl ? t.kbCollEmpty : t.kbNoCollFiles}</div>;
+                      }
                       return (
                       <div className={`rounded-2xl overflow-hidden ${panel}`} style={panelShadow}>
                         <div className={`flex items-center gap-3 px-5 py-3 text-[11.5px] font-semibold ${muted} border-b border-gray-400/15 bg-[#fbfbfd] dark:bg-white/5`}>
