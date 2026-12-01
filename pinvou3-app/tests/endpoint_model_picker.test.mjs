@@ -589,6 +589,35 @@ test('savedModelKeys carries both lane-tagged keys per record', () => {
   assert.equal(keys.size, 2, 'a local mixed-case record contributes two tagged keys');
 });
 
+test('round-36 zhuowp witnesses: lane-tag separation holds for alias and stacked-tag pairs', () => {
+  // saved Local MiXeD must NOT block custom mixed (canonical slot only
+  // exists on the local side).
+  const savedMixed = savedModelKeys([
+    { id: 'm1', model: 'MiXeD', base_url: 'https://x/v1', preset: 'local_vllm' },
+  ]);
+  assert.ok(
+    !keysHit(modelDuplicationKeys('mixed', 'https://x/v1', '', 'openai_compatible'), savedMixed),
+    'custom mixed stays addable next to saved Local MiXeD',
+  );
+  // saved Local mixer:latest must NOT block custom mixer.
+  const savedLatest = savedModelKeys([
+    { id: 'm1', model: 'mixer:latest', base_url: 'https://x/v1', preset: 'local_vllm' },
+  ]);
+  assert.ok(
+    !keysHit(modelDuplicationKeys('mixer', 'https://x/v1', '', 'openai_compatible'), savedLatest),
+    'custom mixer stays addable next to saved Local mixer:latest',
+  );
+  // two distinct Local ids, mixer:latest vs mixer:latest:latest, stay distinct.
+  assert.ok(
+    !keysHit(modelDuplicationKeys('mixer:latest:latest', 'https://x/v1', '', 'local_vllm'), savedLatest),
+    'a stacked :latest tag is a different local id (one strip, not two)',
+  );
+  assert.ok(
+    keysHit(modelDuplicationKeys('MiXeD', 'https://x/v1', '', 'openai_compatible'), savedMixed),
+    'the byte-equal cross-form duplicate still collides',
+  );
+});
+
 test('saved Local Foo does not block custom foo (round-35 J P2 false-collision witness)', () => {
   const saved = savedModelKeys([
     { id: 'm1', model: 'Foo', base_url: 'https://x/v1', preset: 'local_vllm' },
