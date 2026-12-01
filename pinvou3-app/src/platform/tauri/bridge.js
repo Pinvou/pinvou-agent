@@ -886,9 +886,9 @@ function loadPinvouSceneEventsForSession(sid) { return pinvouSharedtauriMain().l
     console.warn(`[sidecar] ${kind} migration write failed for session ${sid}; keeping the local cache`, error);
   }
   async function syncPinvouSceneEventsForSession(sid) {
-    var cached = loadPinvouSceneEventsForSession(sid);
+    const cached = loadPinvouSceneEventsForSession(sid);
     if (!sid) return cached;
-    var remote;
+    let remote;
     try {
       remote = normalizePinvouSceneEvents(
         await invoke("get_session_pinvou_scene_events", { sessionId: sid })
@@ -900,7 +900,7 @@ function loadPinvouSceneEventsForSession(sid) { return pinvouSharedtauriMain().l
     if (remote.length) {
       try {
         window.localStorage.setItem(pinvouSceneStorageKey(sid), JSON.stringify(remote));
-      } catch (_) { /* fall back to the remote data when the localStorage write fails */ }
+      } catch { /* fall back to the remote data when the localStorage write fails */ }
       return remote;
     }
     if (cached.length) {
@@ -1046,6 +1046,9 @@ function pinvouSceneForMessagePos(pos) { return pinvouSharedtauriMain().pinvouSc
     },
     voice: function () { return voiceFeature; },
     state: state, invoke: invoke, TAURI: TAURI,
+    // sessionStates（B/A 共有字段）：chat.js 的后台工作集/队列读它；A 版与
+    // remoteProxyDrafts 同行，剥离远控键时勿随行丢失（sync 修复）。
+    sessionStates: sessionStates,
     turnUsageDirty: turnUsageDirty,
     personaPlaceholderTitles: personaPlaceholderTitles,
     renderMarkdown: renderMarkdown, safeConsoleInfo: safeConsoleInfo,
@@ -1802,15 +1805,12 @@ function subscriptionStateValue(value, previous, ancestors) { return pinvouShare
   const parseScheduledTaskDraftFromText = scheduledFeature.parseScheduledTaskDraftFromText;
   const autoCreateScheduledTaskDraft = scheduledFeature.autoCreateScheduledTaskDraft;
   const loadScheduledTasks = scheduledFeature.loadScheduledTasks;
-  const readScheduledTask = scheduledFeature.readScheduledTask;
-  const loadScheduledTaskRuns = scheduledFeature.loadScheduledTaskRuns;
   const loadScheduledTaskRecentRuns = scheduledFeature.loadScheduledTaskRecentRuns;
   const refreshScheduledTaskData = scheduledFeature.refreshScheduledTaskData;
   const createScheduledTask = scheduledFeature.createScheduledTask;
   const updateScheduledTask = scheduledFeature.updateScheduledTask;
   const pauseScheduledTask = scheduledFeature.pauseScheduledTask;
   const resumeScheduledTask = scheduledFeature.resumeScheduledTask;
-  const toggleScheduledTaskPinned = scheduledFeature.toggleScheduledTaskPinned;
   const deleteScheduledTask = scheduledFeature.deleteScheduledTask;
   const runScheduledTaskNow = scheduledFeature.runScheduledTaskNow;
   const startScheduledTaskChat = scheduledFeature.startScheduledTaskChat;
@@ -2520,18 +2520,14 @@ function composePlanMarkdown(snapshots) { return pinvouSharedtauriMain().compose
     },
     scheduled: {
       loadScheduledTasks,
-      readScheduledTask,
-      loadScheduledTaskRuns,
       loadScheduledTaskRecentRuns,
       selectScheduledTask,
       refreshScheduledTaskData,
-      clearScheduledTaskSelection,
       dismissScheduledTaskError,
       createScheduledTask,
       updateScheduledTask,
       pauseScheduledTask,
       resumeScheduledTask,
-      toggleScheduledTaskPinned,
       deleteScheduledTask,
       runScheduledTaskNow,
       startScheduledTaskChat,
@@ -2598,12 +2594,6 @@ function composePlanMarkdown(snapshots) { return pinvouSharedtauriMain().compose
     },
     feedback: {
       submitFeedback: submitFeedback,
-      pickDiagnosticFiles: async function (filterName) {
-        if (!dialogOpen) throw new Error("diagnostic_picker_unsupported");
-        if (typeof filterName !== "string" || !filterName.trim()) throw new Error("diagnostic_picker_unsupported");
-        var selected = await dialogOpen({ multiple: true, filters: [{ name: filterName, extensions: ["png", "jpg", "jpeg", "txt", "log"] }] });
-        return selected ? (Array.isArray(selected) ? selected : [selected]) : [];
-      },
     },
     vllm: {
       discoverLocalVllm: discoverLocalVllm,
