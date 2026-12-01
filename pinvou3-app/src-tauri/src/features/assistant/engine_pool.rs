@@ -3056,8 +3056,11 @@ impl EnginePool {
             // the pool-global lock across it delayed every unrelated
             // session's handle_for (cancel / steer / submit_user_input)
             // behind one spawn's catalog reads. The composer's only
-            // cross-session input is the in-memory mode state (mode_state is
-            // a lock-read), so the section snapshots the mode ONCE and feeds
+            // cross-session input is the mode state (an RwLock read whose
+            // fallback resolution can still stat the absent workspace
+            // sidecar for unbound plain sessions — round-34 review J:
+            // much smaller than the removed catalog walk, but not zero), so
+            // the section snapshots the mode ONCE and feeds
             // that snapshot to the profile — the staleness check below is
             // then exact, not heuristic: if a concurrent set_mode shifted
             // the mode between the snapshot and the lock, drop the lock,
