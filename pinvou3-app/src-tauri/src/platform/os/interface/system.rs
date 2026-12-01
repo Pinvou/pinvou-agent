@@ -58,7 +58,11 @@ pub fn libreoffice_tool_path() -> PathBuf {
 /// adapter-generated config (see the macOS adapter for the root cause), or an
 /// empty vec when the adapter cannot write the config (degrade to the pre-fix
 /// behavior instead of failing conversions); the other platforms always return
-/// an empty vec and the caller adds nothing.
+/// an empty vec and the caller adds nothing. The injection deliberately
+/// overrides any ambient `FONTCONFIG_FILE`: an app process has no meaningful
+/// inherited fontconfig choice and the adapter's config is the self-healing
+/// authoritative one (the bundled skill lane instead defers to a pre-set
+/// value; see NOTICE-wecom.md).
 pub fn libreoffice_fontconfig_env() -> Vec<(String, String)> {
     super::super::platform::libreoffice_fontconfig_env()
 }

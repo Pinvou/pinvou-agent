@@ -1,6 +1,7 @@
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::macos_path;
 use objc2_foundation::NSLocale;
@@ -220,7 +221,10 @@ pub fn libreoffice_open_fallback_needed(_path: &Path) -> bool {
 /// 这里把系统字体目录（含三代按需资产目录——Big Sur=Font6、Monterey…Sequoia
 /// =Font7（苹方自 Sequoia 起按需资产化）、Tahoe 26+=Font8；缺失目录被
 /// fontconfig 静默跳过，全代际列出零成本）写进一份自包含配置，经
-/// `FONTCONFIG_FILE` 注入每次 soffice 调用；缓存目录收敛到
+/// `FONTCONFIG_FILE` 注入每次 soffice 调用（注入是有意覆盖环境里已有的
+/// `FONTCONFIG_FILE`：应用进程不存在有意义的继承选择，适配器配置是自愈的
+/// 权威版本；技能脚本一侧则尊重现值不覆盖，见 NOTICE-wecom.md 台账）；
+/// 缓存目录收敛到
 /// `~/.pinvou3/cache/fontconfig`（跨运行复用字体扫描缓存）。写入失败时返回
 /// 空 Vec——退化为既有行为（转换仍成功、只是字体缺失），预览链路不因配置
 /// 失败而报错，但退化必须留痕（eprintln，release 构建无 logger 时的平台层
@@ -246,9 +250,14 @@ pub fn libreoffice_fontconfig_env() -> Vec<(String, String)> {
 /// 生成（或按需刷新）fontconfig 配置并确保缓存目录存在；失败返回携带失败
 /// 阶段与 io 原因的 `Err`（退化 eprintln 带上可诊断的错误——ENOSPC/EACCES/
 /// EISDIR 在现场日志里可区分，对齐 posix.rs 的平台层错误透传口径）。
-/// 仅在内容变化时重写：临时文件名混入 pid + 纳秒时间戳（跨进程同纳秒的纯
-/// 时间戳命名会让后者 rename 落空，见 paths.rs 对该碰撞的说明），以同目录
-/// 临时文件 + 原子 rename 落盘——并发 soffice 转换的读者要么看到旧完整版、
+/// 仅在内容变化时重写：读取前先做常规文件门控（FIFO/设备等特殊文件会让无
+/// 门控的 read 直接阻塞——命令构建期在转换超时窗外，卡死的是调用线程本身；
+/// 非常规文件一律视为漂移，rename 会整体替换该目录项，异常状态自愈）。
+/// 临时文件名混入 pid + 进程内单调序号 + 纳秒时间戳：同进程两个转换线程的
+/// 时钟读数可能落在同一纳秒（热缓存加线程调度抖动，仓库在 paths.rs 的
+/// `unique_suffix` 与 scheduled/tasks.rs 的 temp_home 已为同类碰撞引入进程内
+/// 计数器，此处沿用同一经验），纯 pid+时间戳命名会让后者截断重写前者的临时
+/// 文件、前者的 rename 落空成伪失败。写入走同目录临时文件 + 原子 rename——并发 soffice 转换的读者要么看到旧完整版、
 /// 要么新完整版，不会读到半截配置；任一步失败尽力清理临时文件，缓存目录
 /// 不随持久失败的反复重试堆积碎片。缓存目录取配置同级的 `fontconfig/`
 /// （生产布局 = `~/.pinvou3/cache/` 下两者同源；测试落临时目录时也自然隔离，
@@ -261,12 +270,19 @@ fn ensure_libreoffice_fontconfig_config(config_path: &Path) -> Result<(), String
     std::fs::create_dir_all(&cache_dir)
         .map_err(|error| format!("create {}: {error}", cache_dir.display()))?;
     let content = libreoffice_fontconfig_config_content(&cache_dir);
-    if std::fs::read(config_path).ok().as_deref() != Some(content.as_bytes()) {
+    let existing = if config_path.is_file() {
+        std::fs::read(config_path).ok()
+    } else {
+        None
+    };
+    if existing.as_deref() != Some(content.as_bytes()) {
+        static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let ts = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let tmp = config_path.with_extension(format!("conf.tmp-{}-{ts}", std::process::id()));
+        let tmp = config_path.with_extension(format!("conf.tmp-{}-{seq}-{ts}", std::process::id()));
         if let Err(error) = std::fs::write(&tmp, &content) {
             let _ = std::fs::remove_file(&tmp);
             return Err(format!("write {}: {error}", tmp.display()));
@@ -522,6 +538,73 @@ mod tests {
         assert!(
             tmp_residue(&dir.path().join("cache")).is_empty(),
             "失败路径不得残留临时文件"
+        );
+    }
+
+    /// 两侧模板必须逐字节一致（同 cachedir 渲染相等）：两写方都以「内容比较 +
+    /// 漂移重写」维护同一份配置文件，任何字节漂移（注释措辞/空白/标点）都会
+    /// 让每侧把对方刚写的文件判为漂移、每次转换互相来回重写，复用快路径永久
+    /// 失效。目录列表/env 键/转义顺序由上面的 needle 钉单独守护（针在字节对比
+    /// 之外保留，是因为它钉的是脚本源码里的转义顺序实现而非渲染产物）；这里
+    /// 钉整体字节：从技能脚本源码提取 Python 模板、按同一转义顺序渲染后比对。
+    #[test]
+    fn fontconfig_config_python_template_byte_matches_rust() {
+        let script = include_str!(
+            "../../../../resources/common/bundle/wecom-skills/wecomcli-pptx/scripts/pptx2image.py"
+        );
+        let marker = "_FONTCONFIG_CONFIG_TEMPLATE = \"\"\"";
+        let start = script
+            .find(marker)
+            .expect("技能脚本必须含 _FONTCONFIG_CONFIG_TEMPLATE 模板起点")
+            + marker.len();
+        let end = start
+            + script[start..]
+                .find("\"\"\"")
+                .expect("技能脚本模板必须以 \"\"\" 收尾");
+        let py_template = &script[start..end];
+        let probe = "/tmp/fc-cache-byte-probe";
+        assert_eq!(
+            py_template.replace("{cachedir}", &xml_escape(probe)),
+            libreoffice_fontconfig_config_content(Path::new(probe)),
+            "技能脚本模板渲染结果必须与 Rust 适配器逐字节一致（字节漂移会让两写方互相覆写）"
+        );
+    }
+
+    /// 配置路径被非常规文件（FIFO）占位时不得阻塞：无门控的 read 会在 FIFO 的
+    /// open 上挂死（命令构建期发生在转换超时窗外，卡死的是调用线程本身）。
+    /// 门控把非常规文件视为漂移，rename 整体替换该目录项完成自愈。ensure 在
+    /// 带超时的独立线程里跑——若门控被回退，本测试以超时红收场而非拖死整套。
+    #[test]
+    fn fontconfig_config_heals_non_regular_config_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("cache").join("libreoffice-fonts.conf");
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&config)
+                .status()
+                .expect("mkfifo 可用")
+                .success(),
+            "测试前置：FIFO 占位失败"
+        );
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let config_for_thread = config.clone();
+        std::thread::spawn(move || {
+            tx.send(ensure_libreoffice_fontconfig_config(&config_for_thread).is_ok())
+                .ok();
+        });
+        assert_eq!(
+            rx.recv_timeout(std::time::Duration::from_secs(10)),
+            Ok(true),
+            "FIFO 占位必须被门控并按漂移自愈（无门控的 read 会挂在 open 上）"
+        );
+        assert!(config.is_file(), "自愈后配置路径必须是常规文件");
+        assert_eq!(
+            std::fs::read(&config).unwrap(),
+            libreoffice_fontconfig_config_content(&dir.path().join("cache").join("fontconfig"))
+                .into_bytes(),
+            "自愈后必须是权威内容"
         );
     }
 }

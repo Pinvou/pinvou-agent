@@ -464,7 +464,8 @@ Font6/Font7/Font8 三代按需资产目录；同 `~/.pinvou3/cache/fontconfig` c
 同 XML 转义顺序），内容漂移（陈旧/损坏）时重写、一致时复用，同目录
 `.tmp-<pid>` 临时文件 + `os.replace` 原子落盘，失败路径清理临时文件并打印
 WARN 退化为无注入（转换照常）。两侧内容一致性由 `macos_system.rs` 的
-`fontconfig_config_python_skill_lists_same_dirs` 源码钉测试守护（改技能脚本目录
-列表/环境键/转义顺序即红）；skill 树不在 bundle 内容哈希内，交付靠
+`fontconfig_config_python_skill_lists_same_dirs` 源码钉（目录列表/环境键/
+转义顺序）与 `fontconfig_config_python_template_byte_matches_rust` 逐字节钉
+共同守护（任一侧模板漂移即红）；skill 树不在 bundle 内容哈希内，交付靠
 `BUNDLE_VERSION` 0.36 → 0.37 槽位升级（见
 `runtime_bundle/platform/mod.rs`）。此为本地修改，下次上游 sync 需重放。

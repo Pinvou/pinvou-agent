@@ -99,6 +99,9 @@ def _prepare_macos_fontconfig_env() -> dict:
     """
     if sys.platform != "darwin":
         return {}
+    # 已设置且指向现存文件时尊重现值不覆盖（技能进程运行在任意 shell 环境里，
+    # 覆盖用户刻意设置的 FONTCONFIG_FILE 是敌意行为；悬空路径则视为损坏环境，
+    # 走下方自愈写入并覆盖）。与 Rust 适配器「注入即覆盖」的有意差异。
     existing = os.environ.get("FONTCONFIG_FILE")
     if existing and os.path.isfile(existing):
         return {}
@@ -108,13 +111,19 @@ def _prepare_macos_fontconfig_env() -> dict:
     content = _FONTCONFIG_CONFIG_TEMPLATE.format(cachedir=cachedir)
     tmp = conf.with_name(f"{conf.name}.tmp-{os.getpid()}")
     try:
-        drifted = not conf.is_file() or conf.read_text(encoding="utf-8") != content
+        # 字节级比较（对齐 Rust 侧 fs::read 的口径）：read_text 会把无效 UTF-8
+        # 的损坏文件抛成 UnicodeDecodeError（ValueError 家族，非 OSError），
+        # 字节比较则把它归为漂移、走同一条自愈重写路径。
+        drifted = not conf.is_file() or conf.read_bytes() != content.encode("utf-8")
         if drifted:
             (cache_root / "fontconfig").mkdir(parents=True, exist_ok=True)
-            tmp.write_text(content, encoding="utf-8")
+            tmp.write_bytes(content.encode("utf-8"))
             os.replace(tmp, conf)
     except OSError as exc:
-        tmp.unlink(missing_ok=True)
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass  # 清理自身失败也按退化处理：转换照常，不因清理打断技能进程
         print(
             f"[pptx-style] WARN: cannot write fontconfig config {conf}: {exc}",
             file=sys.stderr,
