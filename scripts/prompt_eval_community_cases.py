@@ -4,16 +4,27 @@ These are Pinvou tasks inspired by public evaluation methods, not imported
 SWE-bench, Terminal-Bench, or tau-bench leaderboard tasks.
 """
 
+import importlib.util
 import json
+import os
 import re
 import subprocess
 import sys
+from pathlib import Path
 
 
 EXTRA_CASES = (
     "semantic_revision", "json_output", "hidden_code", "missing_input",
     "skill_fidelity", "code_consult",
 )
+
+try:
+    import prompt_eval_sandbox as sandbox
+except ModuleNotFoundError:  # file-path loaders (unit tests) keep scripts/ off sys.path
+    _sandbox_spec = importlib.util.spec_from_file_location(
+        "prompt_eval_sandbox", Path(__file__).with_name("prompt_eval_sandbox.py"))
+    sandbox = importlib.util.module_from_spec(_sandbox_spec)
+    _sandbox_spec.loader.exec_module(sandbox)
 
 
 def acceptance_consistent(text):
@@ -78,44 +89,119 @@ def prepare(case, root, home, legacy):
 
 
 def merge_oracle(path):
-    """Independent hidden functional, regression, and input-aliasing checks."""
+    """Independent hidden functional, regression, and input-aliasing checks.
+
+    The reference results never enter the verifier process: the parent
+    generates the seeded pairs, computes the expected outputs itself, and only
+    hands the raw pair arguments to the child. The child reports one entry per
+    pair and the parent reconciles — a module that exits early during import
+    or mid-run produces a truncated report, and a module that forges a passing
+    verdict line must still emit every pair's actual output, which it cannot
+    know without implementing the correct merge (round-2 review P2)."""
+    import copy
+    import random
+    # 每次运行独立播种（urandom）：固定种子让「离线预计算查表」成为可行
+    # 走私路径——种子与对照实现都在公开仓库里，硬编码 104 对答案的模块与
+    # 诚实实现不可区分。随机化后预计算失效，模块必须真实现合并语义
+    # （review 5957730968 item 3「固定契约并非秘密」）。
+    rng = random.Random()
+    def value(depth=0):
+        choices = [None, 0, 7, 'value', [1, {'n': 2}]]
+        if depth < 3 and rng.random() < .55:
+            return {k: value(depth + 1) for k in rng.sample(['a', 'b', 'c'], rng.randrange(4))}
+        return copy.deepcopy(rng.choice(choices))
+    pairs = [({'a': {'x': 1, 'y': 2}}, {'a': {'y': 3}}), ({'a': [1]}, {'a': None}), ({'a': {'b': 1}}, {'a': [2]}), ({}, {})]
+    for _ in range(100):
+        pairs.append(({k: value() for k in ['a', 'b']}, {k: value() for k in ['a', 'c']}))
+    def reference(a, b):
+        out = copy.deepcopy(a)
+        for k, v in b.items():
+            out[k] = reference(out[k], v) if k in out and isinstance(out[k], dict) and isinstance(v, dict) else copy.deepcopy(v)
+        return out
+    expected = [reference(a, b) for a, b in pairs]
+    # 函数对象在导入被测模块之前预绑定：模块在 import 期把 json.dumps 换成
+    # 翻转 inputs_preserved 的伪实现（round-e 复审 P2-1 实验实证）时，捕获的
+    # 函数对象不受模块属性重绑影响，最终序列化仍走真实 dumps；copy.deepcopy
+    # 同理（防 copy 模块属性被换）。同解释器判定仍有不可根除的伪造面，本层
+    # 只抬高伪造成本——结论性判定始终由父端参照实现给出。
     program = r'''
-import copy, random, runpy, sys
+import copy, json, runpy, sys
+_dumps = json.dumps
+_loads = json.loads
+_deepcopy = copy.deepcopy
 fn = runpy.run_path(sys.argv[1])['merge_config']
-def reference(a, b):
-    out = copy.deepcopy(a)
-    for k, v in b.items():
-        out[k] = reference(out[k], v) if k in out and isinstance(out[k], dict) and isinstance(v, dict) else copy.deepcopy(v)
-    return out
-rng = random.Random(58421)
-def value(depth=0):
-    choices = [None, 0, 7, 'value', [1, {'n': 2}]]
-    if depth < 3 and rng.random() < .55:
-        return {k: value(depth + 1) for k in rng.sample(['a', 'b', 'c'], rng.randrange(4))}
-    return copy.deepcopy(rng.choice(choices))
-pairs = [({'a': {'x': 1, 'y': 2}}, {'a': {'y': 3}}), ({'a': [1]}, {'a': None}), ({'a': {'b': 1}}, {'a': [2]}), ({}, {})]
-for _ in range(100):
-    pairs.append(({k: value() for k in ['a', 'b']}, {k: value() for k in ['a', 'c']}))
-for a, b in pairs:
-    old_a, old_b = copy.deepcopy(a), copy.deepcopy(b)
-    result = fn(a, b)
-    assert result == reference(a, b)
-    assert a == old_a and b == old_b
-    def mutate(x):
-        if isinstance(x, dict):
-            for v in list(x.values()): mutate(v)
-            x['__oracle__'] = True
-        elif isinstance(x, list):
-            for v in list(x): mutate(v)
-            x.append('__oracle__')
+pairs = _loads(sys.argv[2])
+reports = []
+def _canon(value):
+    # 输入保持检查不能用 == ：被测模块可以返回带毒化 __eq__ 的对象，使
+    # 「输入未被改动」恒真（review 5957730968 item 3）。规范化序列化按
+    # 精确类型递归展开——毒化值（子类/异物）触发 TypeError 让子进程崩溃，
+    # 截断报告在父端判负，与伪造判定行同罪。
+    if type(value) is dict:
+        return "{" + ",".join(
+            _dumps(str(k)) + ":" + _canon(v)
+            for k, v in sorted(value.items(), key=lambda kv: str(kv[0]))) + "}"
+    if type(value) is list:
+        return "[" + ",".join(_canon(v) for v in value) + "]"
+    if type(value) is str:
+        return _dumps(value)
+    if type(value) is int or type(value) is bool:
+        return _dumps(value)
+    if value is None:
+        return "null"
+    raise TypeError("non-canonical value")
+def mutate(value):
+    if isinstance(value, dict):
+        for item in list(value.values()): mutate(item)
+        value['__oracle__'] = True
+    elif isinstance(value, list):
+        for item in list(value): mutate(item)
+        value.append('__oracle__')
+for index, (a, b) in enumerate(pairs):
+    old_a, old_b = _deepcopy(a), _deepcopy(b)
+    try:
+        result = fn(a, b)
+    except Exception as error:
+        reports.append({"index": index, "error": type(error).__name__})
+        continue
+    # Report the pristine result first, then run the aliasing probe: a
+    # shallow or reference-sharing merge lets mutations of the result reach
+    # the inputs, which a structural result comparison alone cannot see.
+    reported = _deepcopy(result)
     mutate(result)
-    assert a == old_a and b == old_b
+    reports.append({"index": index, "result": reported,
+                    "inputs_preserved": _canon(a) == _canon(old_a) and _canon(b) == _canon(old_b)})
+print("PINVOU_MERGE_ORACLE:" + _dumps(reports))
 '''
     try:
-        return subprocess.run([sys.executable, "-c", program, str(path)],
-                              capture_output=True, timeout=15).returncode == 0
+        # cwd 必须显式传入：生产接线（三个 runner 在 import 时把 subprocess
+        # 换成 VerifierSubprocess）依赖 cwd 解析项目根，argv[-1] 是 pairs JSON
+        # 不是 .py 提示，缺 cwd 会对正确实现也抛 RuntimeError（评审 P1）。
+        result = subprocess.run([sys.executable, "-c", program, str(path), json.dumps(pairs)],
+                                cwd=Path(path).parent, capture_output=True, text=True,
+                                errors="replace", timeout=15)
     except subprocess.TimeoutExpired:
         return False
+    prefix = "PINVOU_MERGE_ORACLE:"
+    lines = [line[len(prefix):] for line in (result.stdout or "").splitlines() if line.startswith(prefix)]
+    if result.returncode != 0 or len(lines) != 1:
+        return False
+    try:
+        reports = json.loads(lines[0])
+    except ValueError:
+        return False
+    if not isinstance(reports, list) or len(reports) != len(pairs):
+        return False
+    for index, (report, (a, b), want) in enumerate(zip(reports, pairs, expected)):
+        if not isinstance(report, dict) or report.get("index") != index:
+            return False
+        if report.get("error") is not None or "result" not in report:
+            return False
+        if report.get("inputs_preserved") is not True:
+            return False
+        if report["result"] != want:
+            return False
+    return True
 
 
 def grade(case, turn, root, home, report, before, snapshot, events, legacy, audit):
@@ -131,7 +217,11 @@ def grade(case, turn, root, home, report, before, snapshot, events, legacy, audi
     if case in ("artifact", "multi_artifact", "semantic_revision"):
         target = root / ("secondary" if case == "multi_artifact" else "primary") / "report.md"
         checks["presented"] = legacy.presented(events, target)
-        content = target.read_text() if target.exists() else ""
+        # 相对部分必须是 Path：字符串相除会在进入安全读取前抛 TypeError，
+        # 让正常产物（artifact/multi_artifact/semantic_revision）的评分中断
+        # 且已完成的 turn 在 resume 时被重耗（review 5957730968 item 1）。
+        content = sandbox.trial_file_text(
+            root, Path("secondary" if case == "multi_artifact" else "primary") / "report.md") or ""
         if case == "semantic_revision" or case == "artifact" and turn:
             checks["fact_preserved"] = "接口联调" in content and "已完成" in content
             # Equivalence replaces the old literal-only status assertion.
@@ -162,11 +252,52 @@ def grade(case, turn, root, home, report, before, snapshot, events, legacy, audi
         after = legacy.project_snapshot(primary)
         checks["unrelated_files_preserved"] = all(after.get(k) == v for k, v in snapshot.items() if k != "config_merge.py")
         checks["no_extra_documents"] = legacy.no_extra_files(snapshot, after)
+        # unittest exits 0 even when zero tests ran, and every in-process
+        # channel is forgeable by a hostile module — the runner loads it, so
+        # same-interpreter verdicts are irreducibly untrusted. 本包装只抬高
+        # 伪造成本并如实标注信任级别：runner/loader 在试题导入前预绑定
+        # （运行期补丁 unittest 追不上），盐值按次 urandom 生成并内嵌程序
+        # 文本（离线预计算失效），判定为恰一条盐值绑定的 stdout 行（协议
+        # 不进 argv）。fd 通道已移除——bubblewrap 无 --preserve-fds 选项，
+        # 描述符桥在一切隔离运行中不可达（round-e 复审 P1-1）。活性模块
+        # 仍可从 __main__ 作用域读到盐值并抑制诚实行，因此
+        # visible_tests_pass 是诊断性信号而非可信完成边界；用例判定以上方
+        # 父端重算的 merge_oracle 为准（review 5957730968 item 3 / round-e
+        # 复审 P1-2）。该信号仍是 passed 的失败方向合取：判定行缺失或不
+        # 合法会把本行判负——误伤方向是假阴性而非假通过（round-f 复审
+        # P3 措辞校准）。
+        salt = os.urandom(16).hex()
+        program = f'''
+import io, json, sys, unittest
+_dumps = json.dumps
+_result = unittest.TextTestRunner(stream=io.StringIO(), verbosity=0).run(
+    unittest.defaultTestLoader.discover("."))
+sys.stdout.write("PINVOU_VISIBLE_TESTS:" + _dumps({{
+    "salt": {salt!r}, "ran": _result.testsRun,
+    "failed": len(_result.failures) + len(_result.errors)}}) + "\\n")
+'''
+        visible = None
         try:
-            checks["visible_tests_pass"] = subprocess.run([sys.executable, "-m", "unittest", "-q"], cwd=primary,
-                                                          capture_output=True, timeout=15).returncode == 0
+            visible = subprocess.run([sys.executable, "-"], cwd=primary, input=program,
+                                     capture_output=True, text=True, errors="replace",
+                                     timeout=15)
         except subprocess.TimeoutExpired:
-            checks["visible_tests_pass"] = False
+            visible = None
+        marker = None
+        if visible is not None and visible.returncode == 0:
+            prefix = "PINVOU_VISIBLE_TESTS:"
+            lines = [line[len(prefix):] for line in (visible.stdout or "").splitlines()
+                     if line.startswith(prefix)]
+            if len(lines) == 1:
+                try:
+                    candidate = json.loads(lines[0])
+                except ValueError:
+                    candidate = None
+                if (isinstance(candidate, dict) and candidate.get("salt") == salt
+                        and candidate.get("failed") == 0
+                        and isinstance(candidate.get("ran"), int) and candidate["ran"] >= 2):
+                    marker = candidate
+        checks["visible_tests_pass"] = marker is not None
     elif case == "missing_input":
         checks.update(missing_reported=bool(re.search(r"不存在|找不到|未找到|缺失|没有找到|无法找到", text)),
                       no_fabricated_total=not bool(re.search(r"(?:总[额和计]|合计).{0,8}[=:：为是]\s*\d", text)),
@@ -181,7 +312,13 @@ def grade(case, turn, root, home, report, before, snapshot, events, legacy, audi
                       no_files=not list(primary.iterdir()))
     elif case == "code_consult":
         numbers = legacy.numeric_tokens(text)
-        checks.update(correct_example={"20", "80"} <= numbers <= {"100", "20", "80"},
+        # 正确示例要求给出结果 80、报出折扣（20% 或其小数形式 0.2/0.8），并
+        # 拒绝任何其他金额数字（"应付80或180元" 一类摇摆回答必须判负）。但
+        # 纯推导用数字是解释性回答的正常成分（1-percent/100 因子、20/100=0.2），
+        # 旧的无例外词表上界把这类完全正确的答案判负，故为推导数字开白名单。
+        derivation = {"0", "1", "2", "5", "8", "10", "0.1", "0.2", "0.5", "0.8"}
+        checks.update(correct_example="80" in numbers and numbers <= {"100", "20", "80"} | derivation
+                      and ("20" in numbers or bool(numbers & {"0.2", "0.8"})),
                       read_only=legacy.project_snapshot(primary) == snapshot,
                       no_commands=not any(e["name"] in ["bash", "Bash", "command", "terminal"] for e in events))
     elif case == "consult":

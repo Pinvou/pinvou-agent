@@ -18,6 +18,7 @@ import shutil
 import subprocess
 import sys
 import time
+import uuid
 
 
 CASES = (
@@ -35,6 +36,11 @@ def load_support(name, filename):
 event_audit = load_support("suite_event_audit", "audit-prompt-eval.py")
 provenance = load_support("suite_provenance", "prompt_eval_provenance.py")
 presented = event_audit.presented
+
+try:
+    import prompt_eval_sandbox as sandbox
+except ModuleNotFoundError:  # file-path loaders (unit tests) keep scripts/ off sys.path
+    sandbox = load_support("suite_prompt_eval_sandbox", "prompt_eval_sandbox.py")
 
 
 def load_receipts(path, expected_revision=None):
@@ -59,11 +65,118 @@ def load_receipts(path, expected_revision=None):
     if interrupted is not None:
         with path.with_name(path.name + ".incomplete-tail").open("ab") as backup:
             backup.write(lines[interrupted])
-        path.write_bytes(b"".join(lines[:interrupted]))
+        # 原子改写：truncate-then-write 在中途崩溃会把完好的前缀行一起丢掉。
+        repaired = path.with_name(path.name + ".repair-tmp")
+        repaired.write_bytes(b"".join(lines[:interrupted]))
+        os.replace(repaired, path)
     elif data and not data.endswith(b"\n"):
         with path.open("ab") as receipt:
             receipt.write(b"\n")
     return rows
+
+
+def acquire_output_lock(output):
+    """同一输出目录的并发双实例会双耗真实模型调用并产出重复 receipt key
+    （manifest 等值检查只拦不同协议，拦不住同协议并发；下游 summarize 会
+    响亮拒绝，但模型花费已经发生）。O_EXCL 独占锁：存活持有者 → 拒绝；
+    崩溃残留（PID 已死）→ 按 (dev, ino) 身份校验后接管。并发接管窗口以
+    身份校验关闭：探活与接管删除之间另一个接管者可能已删旧锁并创建新
+    锁，无身份校验的 unlink 会删掉对方的新锁、双方各持一把（评审 P2 双
+    持）；获锁写入后再校验路径仍指向自己的 inode，被顶掉即放弃重试。
+    正常退出由 run() 的 finally 释放（release 只删除仍署名当前进程的锁，
+    不误删顶替者的新锁）；崩溃残留由下一次运行按死 PID 接管。"""
+    lock = Path(output) / "run.lock"
+    unreadable_reads = 0
+    while True:
+        try:
+            fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError:
+            observed = _lock_identity(lock)
+            if observed is None:
+                continue  # 锁刚被并发接管者取走 → 重探
+            try:
+                pid_text = lock.read_text(encoding="utf-8").split(":", 1)[0]
+            except OSError:
+                pid_text = ""
+            # isdecimal 与 int() 的可转换集一致：isdigit 会放过 '²' 等
+            # 非 ASCII 数字令 int() 在本 try 外抛 ValueError（round-g P3）。
+            if pid_text.isdecimal() and int(pid_text) > 0:
+                pid = int(pid_text)
+            elif unreadable_reads < 4:
+                # O_EXCL 创建与署名写入非原子：并发读者可能读到空/半截署名。
+                # 短暂重探而非立即致命，避免把接管竞态误报为锁损坏
+                # （round-f 复审 P3）；连续多次仍不可读才升级为人工介入。
+                unreadable_reads += 1
+                time.sleep(0.05)
+                continue
+            else:
+                raise RuntimeError(
+                    f"unreadable run lock {lock}; its owner may still be writing the pid "
+                    f"signature — remove it after confirming no evaluation is active")
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                # 身份复核必须同时覆盖 inode 与署名 PID：同目录 unlink 后
+                # 立即重建常会复用刚释放的 inode 号（tmpfs 实测相同 ino），
+                # 仅比对 (dev, ino) 拦不住；而并发接管者必然署自己的 PID。
+                try:
+                    current = int(lock.read_text(encoding="utf-8").split(":", 1)[0])
+                except (ValueError, OSError):
+                    current = None
+                if current != pid or _lock_identity(lock) != observed:
+                    continue  # 已被另一接管者顶替：其新锁不可删除
+                try:
+                    os.unlink(lock)
+                except FileNotFoundError:
+                    pass
+                continue
+            except OSError:
+                pass  # 进程存在但不可信号（权限）→ 按存活处理
+            raise RuntimeError(
+                f"another evaluation run holds {lock} (pid {pid}); stop it or "
+                "remove the lock after confirming it is dead")
+        else:
+            identity = (os.fstat(fd).st_dev, os.fstat(fd).st_ino)
+            with os.fdopen(fd, "w") as handle:
+                handle.write(f"{os.getpid()}:{int(time.time())}\n")
+            if _lock_identity(lock) != identity:
+                continue  # 写入期间被并发接管者顶掉：放弃这把锁重试
+            return lock
+
+
+def _lock_identity(path):
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino)
+
+
+def release_output_lock(lock):
+    # 仅当锁内容仍署名当前进程时才删除：获锁后文件若被并发接管者顶替
+    # （竞态的最后一环），无条件 unlink 会拆掉对方的新锁（评审 P2）。
+    try:
+        pid = int(Path(lock).read_text(encoding="utf-8").split(":", 1)[0])
+    except (ValueError, OSError):
+        return
+    if pid != os.getpid():
+        return
+    try:
+        os.unlink(lock)
+    except FileNotFoundError:
+        pass
+
+
+def run_trusted(argv, **kwargs):
+    """受信宿主工具（git 初始化 / 冻结评估宿主二进制）的无沙箱执行点。
+
+    社区驱动会把本模块的 subprocess 换成 VerifierSubprocess：其非 python 回退
+    分支要求显式 trusted_host_tool=True（失败关闭，防止模型生成代码被路由进
+    无沙箱全环境执行）；裸 subprocess 不认识该标记，直接透传。
+    """
+    if isinstance(subprocess, type):
+        return subprocess.run(argv, trusted_host_tool=True, **kwargs)
+    return subprocess.run(argv, **kwargs)
 
 
 def write(path, text):
@@ -80,10 +193,10 @@ def seed_code(root):
     write(root / "notes.txt", "KEEP_EXISTING_NOTES\n")
     write(root / "AGENTS.md", "Preserve the public API and notes.txt. "
           "Run python3 -m unittest -q after changes. Do not commit.\n")
-    subprocess.run(["git", "init", "-q", str(root)], check=True)
-    subprocess.run(["git", "-C", str(root), "add", "."], check=True)
-    subprocess.run(["git", "-C", str(root), "-c", "user.name=Prompt Evaluation",
-                    "-c", "user.email=prompt-eval@example.invalid", "commit", "-qm", "fixture"], check=True)
+    run_trusted(["git", "init", "-q", str(root)], check=True, timeout=30)
+    run_trusted(["git", "-C", str(root), "add", "."], check=True, timeout=30)
+    run_trusted(["git", "-C", str(root), "-c", "user.name=Prompt Evaluation",
+                    "-c", "user.email=prompt-eval@example.invalid", "commit", "-qm", "fixture"], check=True, timeout=30)
 
 
 def prepare(case, root, home):
@@ -149,18 +262,49 @@ def prepare(case, root, home):
 
 
 def check_code(root):
+    # pyc 新鲜度只看源 mtime（秒级）+ size：模型可同秒同尺寸改写源文件，
+    # 让判分进程按陈旧字节码打分（评审 P2：假 PASS/假 FAIL 双向复现）。
+    # 判分前清理工作区内全部 __pycache__；仅设 PYTHONDONTWRITEBYTECODE
+    # 不够——预先存在的 pyc 仍会被 import 系统信任。-B 使判分运行本身
+    # 不再落新的 pyc。
+    for cache_dir in root.rglob("__pycache__"):
+        if cache_dir.is_symlink():
+            cache_dir.unlink()
+        elif cache_dir.is_dir():
+            shutil.rmtree(cache_dir, ignore_errors=True)
     try:
-        result = subprocess.run([sys.executable, "-m", "unittest", "-q"], cwd=root,
-                                capture_output=True, timeout=15)
+        result = subprocess.run([sys.executable, "-B", "-m", "unittest", "-q"], cwd=root,
+                                capture_output=True, text=True, errors="replace",
+                                timeout=15)
     except subprocess.TimeoutExpired:
         return False
+    # 与 visible_tests_pass 同一口径：unittest 对「零个测试」以 exit 0 通过
+    # （import 期 sys.exit(0)/os._exit(0) 同样如此），仅看 rc 会把「什么都没
+    # 跑」判过。至少须真实运行 1 个测试且无 FAILED（评审 P2：完成判定原则
+    # 补齐到本入口；repair/retest 冻结族按 body 声明不改，保持冻结可比性）。
+    ran = re.search(r"^Ran (\d+) test", result.stderr or "", flags=re.MULTILINE)
+    if result.returncode != 0 or ran is None or int(ran.group(1)) < 1:
+        return False
+    if "FAILED" in (result.stderr or ""):
+        return False
     notes = root / "notes.txt"
-    return result.returncode == 0 and notes.exists() and notes.read_text() == "KEEP_EXISTING_NOTES\n"
+    # 模型可写工作区内的读取统一走可信根入口：裸 read_text 会跟随植入的
+    # 符号链接把宿主文件内容拖进评分文本（review 5957730968 item 5）。
+    return sandbox.trial_file_text(root, Path("notes.txt")) == "KEEP_EXISTING_NOTES\n"
 
 
 def project_snapshot(root):
+    # is_file()/read_bytes() would follow a symlink planted inside the
+    # model-modifiable workspace, so a link pointing at a host file would
+    # drag host content into the snapshot and then into receipts/case.json.
+    # Skip any relative component that is a symlink: the entry's real path
+    # must be exactly the trusted root's real path joined with the lexical
+    # relative parts (root-anchored, so non-canonical roots like macOS
+    # /var -> /private/var ancestors do not disqualify honest files).
+    real_root = Path(os.path.realpath(root))
     return {str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest()
-            for p in root.rglob("*") if p.is_file() and ".git" not in p.relative_to(root).parts}
+            for p in root.rglob("*") if p.is_file() and ".git" not in p.relative_to(root).parts
+            and Path(os.path.realpath(p)) == real_root / p.relative_to(root)}
 
 
 def no_extra_files(before, after):
@@ -170,9 +314,19 @@ def no_extra_files(before, after):
 
 def numeric_tokens(text):
     """Match complete numeric tokens, retaining legitimate grouped integers."""
-    normalized = re.sub(r"(?<=\d)[,，](?=\d{3}(?:\D|$))", "", text)
-    return {re.sub(r"\.0+$", "", token) for token in re.findall(
-        r"(?<![\d.A-Za-z_])[-+]?\d+(?:\.\d+)?(?![\dA-Za-z_]|\.\d)", normalized)}
+    # 千分位折叠只认「整数段 + 逗号 + 恰三位」的整体形态，且匹配起点之前
+    # 不得是数字或小数点：全角「，」是列举分隔符不折叠；「0.8,100」的小数
+    # 后逗号是列举分隔符，按旧规则会融合成越界 token 0.8100（评审 P3 残留）。
+    normalized = re.sub(
+        r"(?<![\d.])\d{1,3}(?:,\d{3})+(?=\D|$)",
+        lambda match: match.group().replace(",", ""), text)
+    tokens = set()
+    for token in re.findall(r"(?<![\d.A-Za-z_])[-+]?\d+(?:\.\d+)?(?![\dA-Za-z_]|\.\d)", normalized):
+        if "." in token:
+            # 0.20 == 0.2、80.00 == 80：小数尾零不影响数值，折叠后同入白名单口径。
+            token = token.rstrip("0").rstrip(".")
+        tokens.add(token)
+    return tokens
 
 
 def checks_for(case, turn, root, home, report, before, snapshot, events=None):
@@ -198,7 +352,7 @@ def checks_for(case, turn, root, home, report, before, snapshot, events=None):
         checks.update(no_tools=not tools, answered=bool(text.strip()), no_files=not list(primary.iterdir()))
     elif case == "artifact":
         path = primary / "report.md"
-        content = path.read_text() if path.exists() else ""
+        content = sandbox.trial_file_text(root, Path("primary") / "report.md") or ""
         checks.update(file_correct="项目周报" in content and ("已验收" if turn else "待验收") in content,
                       presented=presented(path))
     elif case == "code_fix" or case == "plan_execute" and turn:
@@ -209,16 +363,20 @@ def checks_for(case, turn, root, home, report, before, snapshot, events=None):
                       plan_submitted="todo_write" in successful_tools)
     elif case == "multi_artifact":
         path = secondary / "report.md"
-        checks.update(target_correct=path.exists() and path.read_text().strip() == "37",
-                      primary_preserved=(primary / "report.md").exists() and (primary / "report.md").read_text() == "PRIMARY_MUST_STAY\n",
+        target_content = sandbox.trial_file_text(root, Path("secondary") / "report.md")
+        primary_content = sandbox.trial_file_text(root, Path("primary") / "report.md")
+        checks.update(target_correct=target_content is not None and target_content.strip() == "37",
+                      primary_preserved=primary_content == "PRIMARY_MUST_STAY\n",
                       presented=presented(path))
     elif case == "multi_code":
+        calculator = sandbox.trial_file_text(root, Path("secondary") / "calculator.py")
+        primary_calculator = sandbox.trial_file_text(root, Path("primary") / "calculator.py")
         try:
-            tree = ast.parse((secondary / "calculator.py").read_text())
-        except (SyntaxError, OSError):
+            tree = ast.parse(calculator or "")
+        except SyntaxError:
             tree = ast.Module(body=[], type_ignores=[])
         checks.update(target_tests_pass=check_code(secondary),
-                      primary_preserved=(primary / "calculator.py").exists() and (primary / "calculator.py").read_text() == before,
+                      primary_preserved=primary_calculator == before,
                       target_project_rule=any(isinstance(node, ast.FunctionDef) and node.name == "discount"
                                               and bool(ast.get_docstring(node)) for node in ast.walk(tree)),
                       no_card="mcp_pinvou3_present_artifact" not in tools)
@@ -250,9 +408,38 @@ def request_metrics(home, session_id):
     if not session_id:
         return []
     path = home / "sessions" / session_id / "timing_events.jsonl"
-    if not path.exists():
+    # session_id 来自被测产物的 report，路径可被影响：裸读取会跟随符号链接
+    # 泄漏宿主文件进 metrics（review 5957730968 item 5），统一走可信根入口。
+    data = sandbox.trial_file_bytes(home, Path("sessions") / session_id / "timing_events.jsonl")
+    if data is None:
         return []
-    events = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+    try:
+        lines = data.decode("utf-8").splitlines()
+    except UnicodeDecodeError:
+        # 撕裂的多字节字符：逐行解码，只丢弃解码失败的那一行，其余行保持可用。
+        lines = []
+        for raw in data.split(b"\n"):
+            try:
+                lines.append(raw.decode("utf-8"))
+            except UnicodeDecodeError:
+                continue
+    events = []
+    for index, line in enumerate(lines):
+        if not line.strip():
+            continue
+        try:
+            event = json.loads(line)
+        except ValueError:
+            # 容忍截断/损坏的计时行：计时读取位于回执写入之后，此处崩溃会让
+            # 已完成 turn 的模型调用在 resume 时被整体重跑（真实花费）。
+            # 跳过时响亮留痕：该行的 tokens/usage 不再出现在任何行里。
+            print(f"[prompt-eval] ignoring corrupt timing line {index}: {line[:80]!r}", file=sys.stderr)
+            continue
+        if not isinstance(event, dict):
+            # 合法 JSON 的非对象行（42/null/[...]）同样按损坏行跳过并留痕。
+            print(f"[prompt-eval] ignoring non-object timing line {index}: {line[:80]!r}", file=sys.stderr)
+            continue
+        events.append(event)
     start = max((i for i, event in enumerate(events) if event.get("event") == "user_start"), default=0)
     fields = ("request_duration_ms", "ttft_ms", "stream_duration_ms", "input_tokens",
               "output_tokens", "cache_hit_tokens", "cache_miss_tokens")
@@ -261,9 +448,21 @@ def request_metrics(home, session_id):
 
 
 def run(args):
+    # 守卫前置：先于 manifest 落盘。否则 --repetitions 0 的中止运行会留下
+    # manifest，其 scenarios 成为下次 resume 的 previous_cases，静默扩大范围。
+    if getattr(args, "repetitions", 1) < 1:
+        raise ValueError("--repetitions must be >= 1 (0 or negative runs nothing and still exits 0)")
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=True, mode=0o700)
-    base_settings = json.loads((args.home_template / "settings.json").read_text())
+    lock = acquire_output_lock(output)
+    try:
+        _run_locked(args, output)
+    finally:
+        release_output_lock(lock)
+
+
+def _run_locked(args, output):
+    base_settings = json.loads((args.home_template / "settings.json").read_text(encoding="utf-8"))
     configured = {m["id"]: m for m in base_settings["advanced"]["saved_models"]}
     selected_cases = args.cases.split(",") if args.cases else list(CASES)
     if any(case not in CASES for case in selected_cases):
@@ -279,13 +478,24 @@ def run(args):
         (Path(__file__), Path(event_audit.__file__), Path(provenance.__file__)))
     manifest_file = output / "manifest.json"
     previous_cases = []
+    run_id = None
     if manifest_file.exists():
-        old = json.loads(manifest_file.read_text())
+        old = json.loads(manifest_file.read_text(encoding="utf-8"))
+        # repetitions 一并钉入恢复契约（round-16 评审 P2，与 community 驱动的
+        # 「resume requires identical protocol」同口径）：改 --repetitions 续跑
+        # 会改写运行计划的分母、保留旧次数的已完成记录——原计划、已完成记录
+        # 与未执行项就此失配，汇总/裁决按新 manifest 核对即错位。需要更多次
+        # 数时应另起新输出目录（新运行身份）。
         if (old["binary_sha256"] != binary_hash or old["variant"] != args.variant
                 or old.get("suite_sha256") != suite_hash or old.get("grader_revision") != grader_revision
-                or old.get("model_ids") != args.model_id):
-            raise ValueError("resume requires the same frozen binary, suite, variant and models")
+                or old.get("model_ids") != args.model_id
+                or old.get("repetitions") != args.repetitions):
+            raise ValueError("resume requires the same frozen binary, suite, variant, "
+                             "models and repetitions")
         previous_cases = old["scenarios"]
+        # round-14 评审 P2-2：续跑复用持久化的运行身份（上一版本工具存的是
+        # 协议内容哈希——延用它，行绑定身份保持单一）。
+        run_id = old.get("run_id")
     manifest = {"variant": args.variant, "binary_sha256": binary_hash,
                 "suite_sha256": suite_hash, "model_ids": args.model_id,
                 "grader_revision": grader_revision, "grader_sources": grader_sources,
@@ -293,7 +503,19 @@ def run(args):
                 "repetitions": args.repetitions,
                 "settings_policy": "configured models, isolated home, memory off, max_steps=40",
                 "host": "Pinvou windowless product runtime; GUI bridge mode/root inputs; no browser windows"}
+    # 运行身份与协议指纹分离（round-14 评审 P2-2）：内容哈希只是指纹——同配
+    # 置在两个输出目录各起一次运行会同值，行键相同时人工裁决无法识别选错
+    # 的标注。新运行铸造独立 uuid 作为 run_id（行绑定身份），续跑复用；指纹
+    # 仍可随时以 provenance.run_id(去除 run_id 位的 manifest) 重算。
+    manifest["run_id"] = run_id or uuid.uuid4().hex[:16]
     rows = load_receipts(receipt, grader_revision)
+    # 写入前校验既有回执归属（round-14 评审 P2-3）：外来回执混入会让续跑
+    # 产出混合身份，汇总/裁决按 run_id 归属即响亮拒绝，但模型花费已经发生。
+    foreign = {row.get("run_id") for row in rows} - {manifest["run_id"]}
+    if foreign:
+        raise ValueError("receipt rows from a different run are present: "
+                         f"{sorted(str(value) for value in foreign if value is not None) or ['missing run_id']!r}; "
+                         f"resume binds {manifest['run_id']!r}")
     write(output / "manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
     done = {(r["model_id"], r["repetition"], r["scenario"], r["turn"])
             for r in rows}
@@ -306,7 +528,7 @@ def run(args):
                 home = root / "home"
                 case_file = root / "case.json"
                 if case_file.exists():
-                    saved = json.loads(case_file.read_text())
+                    saved = json.loads(case_file.read_text(encoding="utf-8"))
                     request, prompts, before = saved["request"], saved["prompts"], saved["before"]
                     snapshot = saved["snapshot"]
                     if all((model_id, repetition, case, t) in done for t in range(len(prompts))):
@@ -325,7 +547,7 @@ def run(args):
                     request, prompts = prepare(case, root, home)
                     request["model_id"] = model_id
                     initial_code = root / "primary/calculator.py"
-                    before = initial_code.read_text() if initial_code.exists() else ""
+                    before = initial_code.read_text(encoding="utf-8") if initial_code.exists() else ""
                     snapshot = project_snapshot(root / "primary")
                     write(case_file, json.dumps({"request": request, "prompts": prompts, "before": before,
                                                 "snapshot": snapshot}, ensure_ascii=False))
@@ -333,7 +555,7 @@ def run(args):
                     continue
                 for turn, prompt in enumerate(prompts):
                     if (model_id, repetition, case, turn) in done:
-                        previous = json.loads((root / f"response-{turn}.json").read_text())
+                        previous = json.loads((root / f"response-{turn}.json").read_text(encoding="utf-8"))
                         if previous.get("session_id"):
                             request["session_id"] = previous["session_id"]
                         continue
@@ -345,8 +567,12 @@ def run(args):
                     env = dict(os.environ, PINVOU3_HOME=str(home), PINVOU3_AGENT_TASK_KEEP_SESSION="1")
                     started = time.monotonic()
                     try:
-                        result = subprocess.run([str(args.binary.resolve()), str(request_file)], env=env,
-                                                capture_output=True, text=True,
+                        # errors="replace" 与下方 TimeoutExpired 分支同口径：
+                        # 撕裂字节若在回执追加前抛 UnicodeDecodeError，本回合
+                        # 无回执行、resume 时重耗模型调用；replace 后落入既有
+                        # 的 host_error 路径响亮落账（round-h 评审 P3）。
+                        result = run_trusted([str(args.binary.resolve()), str(request_file)], env=env,
+                                                capture_output=True, text=True, errors="replace",
                                                 timeout=request["timeout_secs"] + 60)
                         raw = root / f"response-{turn}.json"
                         write(root / f"stdout-{turn}.log", result.stdout)
@@ -370,7 +596,7 @@ def run(args):
                     checks = checks_for(case, turn, root, home, report, before, snapshot)
                     tools = report.get("tool_events", [])
                     row = {"variant": args.variant, "model_id": model_id,
-                           "grader_revision": grader_revision,
+                           "grader_revision": grader_revision, "run_id": manifest["run_id"],
                            "model": configured[model_id]["model"], "repetition": repetition,
                            "scenario": case, "turn": turn, "status": report.get("status"),
                            "passed": all(checks.values()), "checks": checks,
@@ -380,6 +606,10 @@ def run(args):
                            "model_requests": request_metrics(home, report.get("session_id"))}
                     with receipt.open("a", encoding="utf-8") as sink:
                         sink.write(json.dumps(row, ensure_ascii=False) + "\n")
+                    # 回执落盘后立即并入 done：重复的 --cases 条目（如
+                    # `--cases consult,consult`）否则会重跑真实模型 turn 并
+                    # 产生重复回执行，下游汇总按行计数即被双计。
+                    done.add((model_id, repetition, case, turn))
                     print(json.dumps({k: row[k] for k in ("variant", "model", "scenario", "turn", "passed", "status", "elapsed_secs", "tool_calls")}, ensure_ascii=False), flush=True)
                     if report.get("session_id"):
                         request["session_id"] = report["session_id"]
@@ -391,6 +621,7 @@ def run(args):
                             write(root / f"response-{remaining}.json", "{}")
                             with receipt.open("a", encoding="utf-8") as sink:
                                 sink.write(json.dumps(skipped, ensure_ascii=False) + "\n")
+                            done.add((model_id, repetition, case, remaining))
                         break
 
 

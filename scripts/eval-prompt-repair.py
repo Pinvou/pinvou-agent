@@ -45,15 +45,17 @@ if __name__ == "__main__":
     parser.add_argument("--repetitions", type=int, default=5)
     parser.add_argument("--cases")
     args = parser.parse_args()
-    args.output.mkdir(parents=True, exist_ok=True, mode=0o700)
+    # 与 community.run 的守卫同口径，但前置到任何产物落盘之前：守卫拒绝后
+    # 不得残留任何运行产物（round-h 评审 P3）。
+    if args.repetitions < 1:
+        raise SystemExit("--repetitions must be >= 1 (0 or negative runs nothing and still exits 0)")
     sources = (Path(__file__), Path(cases.__file__), Path(cases.previous.__file__), Path(cases.api.__file__))
     extension = {"suite": "pinvou-v2.4-repair", "fresh_holdouts": [],
                  "known_regression_cases": [*community.legacy.CASES, *cases.EXTRA_CASES],
                  "api_contract": "original names/kinds/defaults and correct keyword calls for six implemented-code families",
                  "fidelity_format": "one nonempty progress line with at most one of 。！？!?",
                  "source_hashes": {path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in sources}}
-    manifest = args.output / "extension-manifest.json"
-    if manifest.exists() and json.loads(manifest.read_text()) != extension:
-        raise ValueError("resume requires identical repair extension")
-    manifest.write_text(json.dumps(extension, indent=2))
-    community.run(args)
+    # extension-manifest 的检查+写入在 run() 取锁之后执行（round-i 评审）：
+    # 包装器不再于锁外落盘运行产物，与持有 run.lock 的并发实例互斥失守、
+    # 守卫拒绝后残留 manifest 误报 resume 冲突两个问题一并消除。
+    community.run(args, extension=extension, extension_kind="repair")

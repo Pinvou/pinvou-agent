@@ -1,7 +1,12 @@
 """Protect reliability reporting from best-of-N and incomplete-run inflation."""
 
 import importlib.util
+import json
+import os
 from pathlib import Path
+import subprocess
+import sys
+import tempfile
 import unittest
 
 
@@ -30,6 +35,16 @@ class CommunityStatisticsTests(unittest.TestCase):
         self.assertEqual(len(stats.family_groups([row], 5)), 1)
         with self.assertRaises(ValueError):
             stats.family_groups([row, row], 5)
+
+    def test_family_groups_can_tolerate_truncation_for_explicit_marking(self):
+        """通用汇总默认模式要能标记多轮试次中途截断（round-17 评审 P2）：
+        聚合先放行截断族出报告、completeness 说明统计口径，--strict 再拒绝；
+        断言本身（默认整族拒绝）保持不变。"""
+        row = dict(variant="candidate", model="test", repetition=0, scenario="plan_execute", turn=0)
+        with self.assertRaises(ValueError):
+            stats.family_groups([row], 5)
+        self.assertEqual(list(stats.family_groups([row], 5, require_complete_families=False)),
+                         [("test", "candidate", "plan_execute", 0)])
 
     def test_whole_task_requires_every_turn_in_both_aggregators(self):
         rows = [dict(variant=variant, model="fixture", repetition=0, scenario="artifact", turn=turn,
@@ -61,6 +76,605 @@ class CommunityStatisticsTests(unittest.TestCase):
                 legacy.summarize(rows)
         rows[1].pop("grader_revision")
         self.assertEqual(len(stats.family_groups(rows, 1)), 2, "wholly legacy frozen corpora remain readable")
+
+
+class StableModelIdentityAggregationTests(unittest.TestCase):
+    """聚合去重/分组绑定稳定 model_id 与运行 run_id（round-i 评审）。
+
+    此前两处汇总都以 model 显示名作键：别名改写会把同一运行拆成多组、
+    双计费用；不同 profile 的同名显示会把不同运行并成一组。model_id 是
+    profile 的稳定 id（社区回执此前被别名占用，已改写真 id）；旧回执缺
+    model_id 时回退 model（向后兼容）。配对与汇总还必须绑定单次运行
+    （run_id = 协议 manifest 内容哈希）。
+    """
+
+    @staticmethod
+    def row(variant, model_id="profile-a", model="display", repetition=0,
+            scenario="consult", turn=0, run_id="0123456789abcdef"):
+        row = dict(variant=variant, model=model, run_id=run_id,
+                   repetition=repetition, scenario=scenario, turn=turn, passed=True,
+                   partition="regression", grader_revision="r" * 64,
+                   dimensions={"outcome": {"correct": True}, "workflow": {}, "safety": {}},
+                   checks={"completed": True}, model_requests=[], elapsed_secs=1,
+                   tool_calls=0, failed_tools=0, unsettled_tools=0, usage=None)
+        if model_id is not None:
+            row["model_id"] = model_id
+        return row
+
+    def test_community_groups_by_stable_id_not_display_name(self):
+        rows = [self.row("baseline", "profile-a", "shared-display"),
+                self.row("candidate", "profile-a", "renamed-display"),
+                self.row("baseline", "profile-b", "shared-display"),
+                self.row("candidate", "profile-b", "shared-display")]
+        summary = stats.summarize(rows, repetitions=1)
+        groups = {(g["model_id"], g["variant"]): g for g in summary["groups"]}
+        self.assertEqual(sorted(groups), [("profile-a", "baseline"), ("profile-a", "candidate"),
+                                          ("profile-b", "baseline"), ("profile-b", "candidate")])
+        # 显示名只作展示：别名改写不影响分组，输出同时携带稳定 id 与展示名。
+        self.assertEqual(groups[("profile-a", "candidate")]["model"], "renamed-display")
+        self.assertEqual(groups[("profile-a", "candidate")]["model_id"], "profile-a")
+        # 配对比较按稳定 id 结对，不再被显示名混淆。
+        self.assertEqual({c["model_id"] for c in summary["paired_comparisons"]},
+                         {"profile-a", "profile-b"})
+
+    def test_alias_churn_cannot_duplicate_receipts(self):
+        base = self.row("baseline", "profile-a", "alias-1")
+        renamed = self.row("baseline", "profile-a", "alias-2")
+        with self.assertRaises(ValueError):
+            stats.family_groups([base, renamed], 1)
+
+    def test_legacy_rows_without_model_id_still_group_by_model(self):
+        legacy_row = self.row("baseline", model_id=None, model="old-display")
+        self.assertEqual(list(stats.family_groups([legacy_row], 1)),
+                         [("old-display", "baseline", "consult", 0)])
+
+    def test_observed_repetitions_gate_the_five_trial_fields(self):
+        rows = [self.row(variant, repetition=rep)
+                for variant in ("baseline", "candidate") for rep in range(3)]
+        group = stats.summarize(rows, repetitions=3)["groups"][0]
+        self.assertEqual(group["observed_repetitions"], 3)
+        self.assertIsNone(group["all_five_cases"], "3 遍运行不得输出「全五过」口径")
+        self.assertIsNone(group["observed_pass_power"]["5"], "观测 3 遍不得给 k=5 的 pass power")
+        self.assertIsNotNone(group["observed_pass_power"]["3"])
+        five = rows + [self.row(variant, repetition=rep)
+                       for variant in ("baseline", "candidate") for rep in (3, 4)]
+        group = stats.summarize(five, repetitions=5)["groups"][0]
+        self.assertEqual(group["observed_repetitions"], 5)
+        # 单 case（consult）×5 试次全过：全五过计数按 case 数为 1。
+        self.assertEqual(group["all_five_cases"], 1)
+        self.assertIsNotNone(group["observed_pass_power"]["5"])
+
+    def test_summary_binds_to_exactly_one_run(self):
+        rows = [self.row("baseline"), self.row("candidate")]
+        summary = stats.summarize(rows, repetitions=1)
+        self.assertEqual(summary["groups"][0]["run_id"], "0123456789abcdef")
+        stranger = [self.row("baseline", repetition=1, run_id="ffffffffffffffff"),
+                    self.row("candidate", repetition=1, run_id="ffffffffffffffff")]
+        with self.assertRaisesRegex(ValueError, "exactly one run"):
+            stats.summarize(rows + stranger, repetitions=2)
+
+    def test_summary_repetitions_must_match_run_manifest(self):
+        with tempfile.TemporaryDirectory() as directory:
+            receipt = Path(directory) / "results.jsonl"
+            receipt.write_text("{}\n")
+            (Path(directory) / "manifest.json").write_text(json.dumps({"repetitions": 3}))
+            with self.assertRaises(SystemExit):
+                stats.cross_check_manifest_repetitions([receipt], 5)
+            stats.cross_check_manifest_repetitions([receipt], 3)
+            # 旧语料旁无协议 manifest：保持可读。
+            legacy_dir = Path(directory) / "legacy"
+            legacy_dir.mkdir()
+            legacy_receipt = legacy_dir / "results.jsonl"
+            legacy_receipt.write_text("{}\n")
+            stats.cross_check_manifest_repetitions([legacy_receipt], 5)
+
+    def test_legacy_summarizer_binds_stable_id_and_single_run(self):
+        scripts = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as directory:
+            receipt = Path(directory) / "results.jsonl"
+            rows = [self.row("baseline", repetition=rep) for rep in range(2)]
+            receipt.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows),
+                               encoding="utf-8")
+            result = subprocess.run([sys.executable, str(scripts / "summarize-prompt-eval.py"), str(receipt)],
+                                    capture_output=True, timeout=60)
+            self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace")[-300:])
+            entry = json.loads(result.stdout.decode("utf-8"))[0]
+            self.assertEqual(entry["model_id"], "profile-a")
+            self.assertEqual(entry["model"], "display")
+            self.assertEqual(entry["run_id"], "0123456789abcdef")
+            # 同一稳定键下别名漂移 = 重复回执，响亮拒绝（双计费用不再可能）。
+            drifted = rows + [self.row("baseline", repetition=1, model="alias-x")]
+            receipt.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in drifted),
+                               encoding="utf-8")
+            result = subprocess.run([sys.executable, str(scripts / "summarize-prompt-eval.py"), str(receipt)],
+                                    capture_output=True, timeout=60)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("duplicate receipt", result.stderr.decode("utf-8", "replace"))
+            # 同组混入另一运行的行（不同 scenario 错开去重）→ 单运行绑定拒绝。
+            mixed = [self.row("baseline", repetition=rep) for rep in range(2)]
+            mixed.append(self.row("baseline", scenario="artifact", run_id="ffffffffffffffff"))
+            receipt.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in mixed),
+                               encoding="utf-8")
+            result = subprocess.run([sys.executable, str(scripts / "summarize-prompt-eval.py"), str(receipt)],
+                                    capture_output=True, timeout=60)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("exactly one run", result.stderr.decode("utf-8", "replace"))
+
+
+class ReceiptReadEncodingPins(unittest.TestCase):
+    """回执读取端 UTF-8 钉（round-h 评审 P3）。
+
+    裸 read_text 随 locale 漂移：C locale 下含中文 model/note 的合法回执在
+    读取端即 UnicodeDecodeError。两处读取端钉 UTF-8 后任意 locale 结果一致。
+    判别形态：钉缺席时本测试在 C locale 下必红（编码崩溃）。POSIX 限定：
+    Windows 的 ANSI 代码页语义不同，不参与本钉。
+    """
+
+    def test_chinese_receipts_summarize_identically_in_c_locale(self):
+        scripts = Path(__file__).resolve().parents[1]
+        if os.name != "posix":
+            self.skipTest("locale pinning is POSIX-specific")
+        with tempfile.TemporaryDirectory() as directory:
+            receipt = Path(directory) / "results.jsonl"
+            # community 汇总要求 baseline/candidate 对称族，两行齐全。
+            rows = []
+            for variant in ("baseline", "candidate"):
+                rows.append({"variant": variant, "model": "中文模型", "repetition": 0,
+                             "scenario": "consult", "turn": 0, "passed": True, "partition": "regression",
+                             "grader_revision": "r" * 64,
+                             "dimensions": {"outcome": {"correct": True}, "workflow": {}, "safety": {}},
+                             "checks": {"completed": True}, "model_requests": [], "elapsed_secs": 1,
+                             "tool_calls": 0, "failed_tools": 0, "unsettled_tools": 0, "usage": None})
+            receipt.write_text("".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows), encoding="utf-8")
+            env = dict(os.environ, LC_ALL="C", LANG="C",
+                       PYTHONCOERCECLOCALE="0", PYTHONUTF8="0")
+            for script, extra in (("summarize-prompt-eval.py", []), ("summarize-prompt-community.py", ["--repetitions", "1"])):
+                # 不得加 -I：它隐含 -E，会忽略 PYTHONUTF8/PYTHONCOERCECLOCALE，
+                # C locale 下 UTF-8 模式自动开启、钉缺席时本测试被洗绿（变异验证教训）。
+                result = subprocess.run([sys.executable, str(scripts / script), str(receipt), *extra],
+                                        capture_output=True, env=env, timeout=60)
+                self.assertEqual(result.returncode, 0,
+                                 f"{script}: {result.stderr.decode('utf-8', 'replace')[-200:]}")
+                self.assertIn("中文模型".encode("utf-8"), result.stdout)
+
+
+class PlanCompletenessTests(unittest.TestCase):
+    """逐份输入按其自身运行计划核对报告完成度（round-16 评审 P2）。
+
+    - 通用汇总此前把中断后留下的一组完整记录当作完整报告：现按每份输入
+      旁的 manifest 声明（scenarios × model_ids × repetitions × case.json
+      计划轮数 × run 身份）逐份对账，未完成在输出行显式标记
+      completeness，--strict 改为拒绝；旁无 manifest 的历史档案保持现读法
+      并标记 legacy；
+    - 社区汇总此前在「有计划而回执为空」时成功输出空报告；改为拒绝；
+    - 社区汇总此前的场景并集核对会误拒各自完整但声明集合不同的多份输入；
+      改为逐份对账后放行。
+    判别形态：对账缺席时，中断夹具在通用入口 exit 0 且无 completeness
+    字段、空回执夹具在社区入口 exit 0、异场景集夹具被并集核对拒绝。"""
+
+    RUN = "0123456789abcdef"
+
+    @staticmethod
+    def suite_row(**other):
+        row = dict(variant="candidate", model="display", model_id="profile-a",
+                   run_id="0123456789abcdef", grader_revision="r" * 64,
+                   repetition=0, scenario="consult", turn=0, passed=True,
+                   partition="regression", status="completed",
+                   dimensions={"outcome": {"correct": True}, "workflow": {}, "safety": {}},
+                   checks={"completed": True}, model_requests=[], elapsed_secs=1,
+                   tool_calls=0, failed_tools=0, unsettled_tools=0, usage=None)
+        row.update(other)
+        return row
+
+    @staticmethod
+    def community_row(**other):
+        row = PlanCompletenessTests.suite_row(**other)
+        row["tool_failure_kinds"] = {}
+        row["usage_partial"] = True
+        row["observed_usage"] = None
+        return row
+
+    @staticmethod
+    def write_run(directory, manifest, rows):
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+        (directory / "results.jsonl").write_text(
+            "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows), encoding="utf-8")
+
+    def suite_manifest(self, scenarios, repetitions=2, run=RUN, variant="candidate",
+                       models=("profile-a",)):
+        return {"variant": variant, "binary_sha256": "x", "suite_sha256": "y",
+                "model_ids": list(models), "grader_revision": "r" * 64,
+                "scenarios": scenarios, "repetitions": repetitions, "run_id": run}
+
+    def community_manifest(self, scenarios, model_id="profile-a", run=RUN):
+        return {"suite": "pinvou-community-method-v2-isolated", "scenarios": scenarios,
+                "repetitions": 1, "model_id": model_id, "model": "display", "run_id": run}
+
+    def run_cli(self, script, receipts, *extra):
+        scripts = Path(__file__).resolve().parents[1]
+        return subprocess.run([sys.executable, str(scripts / script),
+                               *[str(path) for path in receipts], *extra],
+                              capture_output=True, timeout=60)
+
+    def write_case_fixture(self, directory, model_index, repetition, case, turns):
+        fixture = directory / f"m{model_index}-r{repetition}-{case}"
+        fixture.mkdir(parents=True, exist_ok=True)
+        (fixture / "case.json").write_text(json.dumps({"prompts": ["p"] * turns}), encoding="utf-8")
+
+    def test_input_plan_gaps_classify_missing_partial_unplanned_and_run_mismatch(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            rows = [self.suite_row(scenario="consult", repetition=rep) for rep in range(2)]
+            # 中断：artifact rep0 只有 turn0，rep1 整项缺席。
+            rows += [self.suite_row(scenario="artifact", repetition=0, turn=0)]
+            self.write_run(root, self.suite_manifest(["consult", "artifact"]), rows)
+            self.write_case_fixture(root, 0, 0, "consult", 1)
+            self.write_case_fixture(root, 0, 1, "consult", 1)
+            self.write_case_fixture(root, 0, 0, "artifact", 2)
+            gaps = stats.input_plan_gaps(root / "results.jsonl", rows,
+                                         turn_counts=legacy.planned_turn_counts(root, json.loads((root / "manifest.json").read_text(encoding="utf-8"))))
+            self.assertFalse(gaps["complete"])
+            # 对账项以 (variant, model, repetition, scenario) 归账（round-17）。
+            self.assertEqual(gaps["missing"], [("candidate", "profile-a", 1, "artifact")])
+            self.assertEqual(gaps["partial"], [("candidate", "profile-a", 0, "artifact")],
+                             "计划轮数 2 而回执只有 turn0 的族必须按 partial 检出")
+            # 选错目录：回执 run 身份与身旁 manifest 声明不一致。
+            foreign = [self.suite_row(scenario="consult", repetition=rep, run_id="ff" * 8) for rep in range(2)]
+            self.write_run(root / "foreign", self.suite_manifest(["consult"]), foreign)
+            mismatch = stats.input_plan_gaps(root / "foreign" / "results.jsonl", foreign)
+            self.assertFalse(mismatch["complete"])
+            self.assertEqual(mismatch["run_mismatch"]["manifest"], self.RUN)
+            # 无清单的历史档案：保持现读法。
+            self.assertIsNone(stats.input_plan_gaps(root / "legacy" / "results.jsonl", rows))
+            # 计划外回执（清单缩小后的外来行）。
+            shrunk = [self.suite_row(scenario="consult", repetition=rep) for rep in range(2)]
+            shrunk.append(self.suite_row(scenario="consult", repetition=5))
+            self.write_run(root / "shrunk", self.suite_manifest(["consult"], repetitions=2), shrunk)
+            unplanned = stats.input_plan_gaps(root / "shrunk" / "results.jsonl", shrunk)
+            self.assertFalse(unplanned["complete"])
+            self.assertEqual(unplanned["unplanned"], [("candidate", "profile-a", 5, "consult")])
+
+    def test_generic_summary_marks_interrupted_plan_and_strict_refuses(self):
+        scripts = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            rows = [self.suite_row(scenario="consult", repetition=rep) for rep in range(2)]
+            rows += [self.suite_row(scenario="artifact", repetition=0, turn=0),
+                     self.suite_row(scenario="artifact", repetition=0, turn=1)]
+            self.write_run(root, self.suite_manifest(["consult", "artifact"]), rows)
+            self.write_case_fixture(root, 0, 0, "consult", 1)
+            self.write_case_fixture(root, 0, 1, "consult", 1)
+            self.write_case_fixture(root, 0, 0, "artifact", 2)
+            # 指控复现：中断后的一组完整记录此前当作完整报告 exit 0 且无标记。
+            result = self.run_cli("summarize-prompt-eval.py", [root / "results.jsonl"])
+            self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace")[-300:])
+            entry = json.loads(result.stdout.decode("utf-8"))[0]
+            self.assertEqual(entry["completeness"]["status"], "incomplete")
+            self.assertEqual(entry["completeness"]["inputs"][0]["missing"],
+                             [["candidate", "profile-a", 1, "artifact"]])
+            self.assertIn("do not satisfy their own run manifest",
+                          result.stderr.decode("utf-8", "replace"))
+            # --strict 改为拒绝。
+            strict = self.run_cli("summarize-prompt-eval.py", [root / "results.jsonl"], "--strict")
+            self.assertNotEqual(strict.returncode, 0)
+            self.assertIn("--strict", strict.stderr.decode("utf-8", "replace"))
+
+    def test_generic_summary_marks_complete_and_legacy(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            rows = [self.suite_row(scenario="consult", repetition=rep) for rep in range(2)]
+            self.write_run(root, self.suite_manifest(["consult"]), rows)
+            self.write_case_fixture(root, 0, 0, "consult", 1)
+            self.write_case_fixture(root, 0, 1, "consult", 1)
+            result = self.run_cli("summarize-prompt-eval.py", [root / "results.jsonl"])
+            self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace")[-300:])
+            self.assertEqual(json.loads(result.stdout.decode("utf-8"))[0]["completeness"]["status"],
+                             "complete")
+            # 历史档案（旁无 manifest）：保持现读法并标记 legacy。
+            legacy_dir = root / "legacy"
+            legacy_dir.mkdir()
+            (legacy_dir / "results.jsonl").write_text(
+                "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows), encoding="utf-8")
+            result = self.run_cli("summarize-prompt-eval.py", [legacy_dir / "results.jsonl"])
+            self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace")[-300:])
+            self.assertEqual(json.loads(result.stdout.decode("utf-8"))[0]["completeness"]["status"],
+                             "legacy")
+
+    def test_generic_summary_refuses_empty_receipts_under_a_declared_plan(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.write_run(root, self.suite_manifest(["consult"]), [])
+            result = self.run_cli("summarize-prompt-eval.py", [root / "results.jsonl"])
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("empty", result.stderr.decode("utf-8", "replace"))
+
+    def test_community_summary_refuses_empty_receipts_and_incomplete_plans(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            # 指控复现：清单声明了场景而回执为空时此前成功输出空报告。
+            self.write_run(root, self.community_manifest(["consult"]), [])
+            result = self.run_cli("summarize-prompt-community.py", [root / "results.jsonl"],
+                                  "--repetitions", "1")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("own run manifest", result.stderr.decode("utf-8", "replace"))
+            # 计划声明 artifact 而回执只覆盖 consult → 同样拒绝。
+            partial = root / "partial"
+            self.write_run(partial, self.community_manifest(["consult", "artifact"]),
+                           [self.community_row(variant=variant, scenario="consult")
+                            for variant in ("baseline", "candidate")])
+            result = self.run_cli("summarize-prompt-community.py", [partial / "results.jsonl"],
+                                  "--repetitions", "1")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("own run manifest", result.stderr.decode("utf-8", "replace"))
+
+    def test_run_mismatch_taints_group_completeness_json(self):
+        """身份差异要进 JSON 完成度（round-17 评审 P2）。
+
+        指控复现：回执与身旁清单属于不同运行、但计划范围一致时，普通模式
+        只在 stderr 警告而组级 completeness 仍标 complete——只读 JSON 的
+        下游会采信这个标记。修复后该差异归到它实际贡献的组
+        （status=run_mismatch + run_mismatches 明细），--strict 拒绝保留。"""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            foreign = [self.suite_row(scenario="consult", repetition=rep, run_id="ff" * 8)
+                       for rep in range(2)]
+            self.write_run(root, self.suite_manifest(["consult"]), foreign)
+            self.write_case_fixture(root, 0, 0, "consult", 1)
+            self.write_case_fixture(root, 0, 1, "consult", 1)
+            result = self.run_cli("summarize-prompt-eval.py", [root / "results.jsonl"])
+            self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace")[-300:])
+            completeness = json.loads(result.stdout.decode("utf-8"))[0]["completeness"]
+            self.assertEqual(completeness["status"], "run_mismatch")
+            self.assertEqual(completeness["run_mismatches"],
+                             [{"receipts_file": str(root / "results.jsonl"),
+                               "manifest": self.RUN, "receipts": ["f" * 16]}])
+            self.assertIn("do not satisfy their own run manifest",
+                          result.stderr.decode("utf-8", "replace"))
+            # 严格模式拒绝保留。
+            strict = self.run_cli("summarize-prompt-eval.py", [root / "results.jsonl"], "--strict")
+            self.assertNotEqual(strict.returncode, 0)
+            self.assertIn("--strict", strict.stderr.decode("utf-8", "replace"))
+
+    def test_plan_gaps_check_each_variant_separately(self):
+        """按变体分别核对计划（round-17 评审 P2）。
+
+        指控复现：两个变体各自漏掉不同试次/轮次、跨变体并集刚好覆盖整个
+        计划时，并集核对把两组都标成 complete，社区入口也放行（随后在配
+        对聚合处以 asymmetric case family 崩溃）。修复后按每份输入声明的
+        变体核对缺失试次和轮次。"""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            # 试次维度：baseline 缺 artifact 整项、candidate 齐——并集互补。
+            rows = [self.community_row(variant="baseline", scenario="consult")]
+            rows += [self.community_row(variant="candidate", scenario=scenario, turn=turn)
+                     for scenario, turns in (("consult", (0,)), ("artifact", (0, 1)))
+                     for turn in turns]
+            self.write_run(root, self.community_manifest(["consult", "artifact"]), rows)
+            gaps = stats.input_plan_gaps(root / "results.jsonl", rows)
+            self.assertFalse(gaps["complete"], "变体各自缺试次不得被并集互补成 complete")
+            self.assertEqual(gaps["missing"], [("baseline", "profile-a", 0, "artifact")])
+            # 轮次维度：baseline artifact 只有 turn0、candidate 只有 turn1，
+            # 并集 [0,1] 在弱口径下被放过。
+            rows2 = [self.community_row(variant=variant, scenario="consult")
+                     for variant in ("baseline", "candidate")]
+            rows2 += [self.community_row(variant="baseline", scenario="artifact", turn=0),
+                      self.community_row(variant="candidate", scenario="artifact", turn=1)]
+            self.write_run(root / "turns", self.community_manifest(["consult", "artifact"]), rows2)
+            gaps2 = stats.input_plan_gaps(root / "turns" / "results.jsonl", rows2)
+            self.assertFalse(gaps2["complete"])
+            self.assertEqual(gaps2["partial"], [("candidate", "profile-a", 0, "artifact")])
+            # 社区入口按逐变体对账拒绝（而非放行后在聚合处崩溃）。
+            result = self.run_cli("summarize-prompt-community.py", [root / "results.jsonl"],
+                                  "--repetitions", "1")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("own run manifest", result.stderr.decode("utf-8", "replace"))
+            # 各变体各自完整时保持放行。
+            complete = root / "complete"
+            self.write_run(complete, self.community_manifest(["consult", "artifact"]),
+                           [row for variant in ("baseline", "candidate") for row in (
+                               self.community_row(variant=variant, scenario="consult"),
+                               self.community_row(variant=variant, scenario="artifact", turn=0),
+                               self.community_row(variant=variant, scenario="artifact", turn=1))])
+            result = self.run_cli("summarize-prompt-community.py", [complete / "results.jsonl"],
+                                  "--repetitions", "1")
+            self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace")[-400:])
+
+    def test_default_mode_reports_truncated_multiturn_plan(self):
+        """多轮试次中途截断默认模式要出 JSON 报告（round-17 评审 P2）。
+
+        指控复现：第一轮已保存、case.json 证明计划还有后续轮次时，入口把
+        该项标为 partial，但随后旧的整族断言抛错，默认模式最终没有任何
+        JSON 报告。修复后默认模式标记 incomplete 并说明统计口径；--strict
+        走干净的 --strict 拒绝而非断言崩溃。"""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.write_run(root, self.suite_manifest(["plan_execute"], repetitions=1),
+                           [self.suite_row(scenario="plan_execute", turn=0)])
+            self.write_case_fixture(root, 0, 0, "plan_execute", 2)
+            result = self.run_cli("summarize-prompt-eval.py", [root / "results.jsonl"])
+            self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace")[-300:])
+            entry = json.loads(result.stdout.decode("utf-8"))[0]
+            self.assertEqual(entry["completeness"]["status"], "incomplete")
+            self.assertEqual(entry["completeness"]["inputs"][0]["partial_turns"],
+                             [["candidate", "profile-a", 0, "plan_execute"]])
+            self.assertIn("statistics", entry["completeness"]["note"],
+                          "默认模式必须说明这组数据如何计入统计")
+            self.assertIn("do not satisfy their own run manifest",
+                          result.stderr.decode("utf-8", "replace"))
+            strict = self.run_cli("summarize-prompt-eval.py", [root / "results.jsonl"], "--strict")
+            self.assertNotEqual(strict.returncode, 0)
+            self.assertIn("--strict", strict.stderr.decode("utf-8", "replace"))
+
+    def test_strict_refuses_truncation_known_without_plan_length(self):
+        """缺计划轮数时已知截断不得冒充 complete（round-18 评审 P2）。
+
+        指控复现：case.json 计划轮数缺失（夹具未落盘/损坏，或清单未声明
+        variant）时对账退化为「从 0 连续」弱口径，尾部截断检不出，已知
+        未收齐的报表标 complete 且 --strict 也输出成功结果。修复后已知
+        case 类型的计划轮数下限（family_groups 同源口径）检出必然截断：
+        默认模式标注 truncated_families 并说明统计口径，--strict 拒绝。"""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            # plan_execute 是已知两轮 case 类型；夹具目录整体缺席 → 计划
+            # 轮数无从对账，只有 turn0 在场 = 已知截断。
+            self.write_run(root, self.suite_manifest(["plan_execute"], repetitions=1),
+                           [self.suite_row(scenario="plan_execute", turn=0)])
+            # 指控复现：缺计划轮数时默认模式标 complete、--strict 放行。
+            result = self.run_cli("summarize-prompt-eval.py", [root / "results.jsonl"])
+            self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace")[-300:])
+            entry = json.loads(result.stdout.decode("utf-8"))[0]
+            self.assertEqual(entry["completeness"]["status"], "incomplete")
+            self.assertEqual(entry["completeness"]["inputs"][0]["truncated_families"],
+                             [["candidate", "profile-a", 0, "plan_execute"]])
+            self.assertIn("statistics", entry["completeness"]["note"],
+                          "默认模式必须说明这组数据如何计入统计")
+            self.assertIn("do not satisfy their own run manifest",
+                          result.stderr.decode("utf-8", "replace"))
+            strict = self.run_cli("summarize-prompt-eval.py", [root / "results.jsonl"], "--strict")
+            self.assertNotEqual(strict.returncode, 0)
+            self.assertIn("--strict", strict.stderr.decode("utf-8", "replace"))
+
+    def test_group_status_tracks_records_it_actually_includes(self):
+        """组级完成度对应实际纳入统计的记录（round-18 评审 P2）。
+
+        指控复现：合并多份报表时，计划外记录来自一份不声明该组的输入，
+        声明筛选把它丢掉，包含该记录的组仍标 complete。修复后计划外记录
+        按它实际落入的组归账（--strict 拒绝保留）。"""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            clean = root / "clean"
+            self.write_run(clean, self.suite_manifest(["consult"], repetitions=1),
+                           [self.suite_row(scenario="consult")])
+            # 另一份报表声明 baseline；candidate 试次是计划外外来行，落在
+            # candidate 组的统计里（rep 错开避免重复回执）。
+            foreign = root / "foreign"
+            self.write_run(foreign, self.suite_manifest(["consult"], repetitions=1,
+                                                        variant="baseline"),
+                           [self.suite_row(variant="baseline", scenario="consult"),
+                            self.suite_row(scenario="consult", repetition=1)])
+            result = self.run_cli("summarize-prompt-eval.py",
+                                  [clean / "results.jsonl", foreign / "results.jsonl"])
+            self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace")[-300:])
+            entries = {(entry["variant"], entry["model_id"]): entry
+                       for entry in json.loads(result.stdout.decode("utf-8"))}
+            self.assertEqual(entries[("candidate", "profile-a")]["completeness"]["status"],
+                             "incomplete", "包含计划外记录的组不得标 complete")
+            foreign_inputs = [detail for detail in
+                              entries[("candidate", "profile-a")]["completeness"]["inputs"]
+                              if detail["receipts"] == str(foreign / "results.jsonl")]
+            self.assertEqual(foreign_inputs[0]["unplanned"],
+                             [["candidate", "profile-a", 1, "consult"]])
+            # 只被自身干净记录覆盖的组保持 complete。
+            self.assertEqual(entries[("baseline", "profile-a")]["completeness"]["status"],
+                             "complete")
+            strict = self.run_cli("summarize-prompt-eval.py",
+                                  [clean / "results.jsonl", foreign / "results.jsonl"], "--strict")
+            self.assertNotEqual(strict.returncode, 0)
+            self.assertIn("--strict", strict.stderr.decode("utf-8", "replace"))
+
+    def test_declared_group_gap_survives_other_input_supplying_the_group(self):
+        """声明整组缺行的事实要保留在默认 JSON 里（round-19 评审 P2）。
+
+        指控复现：合并两份报表时，第一份清单声明了某组却缺该组全部记录，
+        第二份提供该组记录——此前分组事实只按每份输入的在场记录建立，
+        第一份对该组的声明缺项无人认领，合并组冒充 complete，缺项从默认
+        JSON 消失（stderr 警告与 --strict 拒绝仍在，但只读 JSON 的下游
+        采信这个完成状态）。修复后每份输入的分组完成度保留清单声明的缺
+        项：组标 incomplete，明细保留缺项来源输入。"""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            # 第一份报表声明 profile-a 与 profile-b，回执只覆盖 profile-a：
+            # profile-b 在这份输入里整组无行。
+            first = root / "report-a"
+            self.write_run(first, self.suite_manifest(["consult"], repetitions=1,
+                                                      models=("profile-a", "profile-b")),
+                           [self.suite_row(scenario="consult")])
+            # 第二份报表只声明 profile-b 并提供该组的完整记录：合并后
+            # (candidate, profile-b) 组的在场行全部来自第二份。
+            second = root / "report-b"
+            self.write_run(second, self.suite_manifest(["consult"], repetitions=1,
+                                                       run="bb22bb22bb22bb22",
+                                                       models=("profile-b",)),
+                           [self.suite_row(model_id="profile-b",
+                                           scenario="consult", run_id="bb22bb22bb22bb22")])
+            receipts = [first / "results.jsonl", second / "results.jsonl"]
+            result = self.run_cli("summarize-prompt-eval.py", receipts)
+            self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace")[-300:])
+            entries = {(entry["variant"], entry["model_id"]): entry
+                       for entry in json.loads(result.stdout.decode("utf-8"))}
+            # 整组无行 + 由另一份输入提供该组记录：合并组不得冒充 complete。
+            completeness = entries[("candidate", "profile-b")]["completeness"]
+            self.assertEqual(completeness["status"], "incomplete")
+            # 缺项来源保留：明细指向第一份报表及其声明的缺行整组。
+            self.assertEqual(completeness["inputs"],
+                             [{"receipts": str(first / "results.jsonl"),
+                               "missing": [["candidate", "profile-b", 0, "consult"]],
+                               "partial_turns": [], "unplanned": [],
+                               "truncated_families": []}])
+            # 只被自身完整记录覆盖的组保持 complete。
+            self.assertEqual(entries[("candidate", "profile-a")]["completeness"]["status"],
+                             "complete")
+            # stderr 对账警告与 --strict 拒绝保留。
+            self.assertIn("do not satisfy their own run manifest",
+                          result.stderr.decode("utf-8", "replace"))
+            strict = self.run_cli("summarize-prompt-eval.py", receipts, "--strict")
+            self.assertNotEqual(strict.returncode, 0)
+            self.assertIn("--strict", strict.stderr.decode("utf-8", "replace"))
+
+    def test_run_mismatch_marker_stays_with_its_own_records(self):
+        """身份不符标记只归实际不符的组（round-18 评审 P2）。
+
+        指控复现：同一份报表里某个 model 的回执属于另一运行时，输入级
+        标记扩散到该输入贡献的全部组，回执身份正常的组也收到 run_mismatch。
+        修复后按组内实际回执的运行身份归账（--strict 拒绝保留）。"""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.write_run(root, self.suite_manifest(["consult"], repetitions=1),
+                           [self.suite_row(scenario="consult"),
+                            self.suite_row(model_id="profile-b", model="display-b",
+                                           scenario="consult", run_id="bb" * 8)])
+            result = self.run_cli("summarize-prompt-eval.py", [root / "results.jsonl"])
+            self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace")[-300:])
+            entries = {entry["model_id"]: entry
+                       for entry in json.loads(result.stdout.decode("utf-8"))}
+            self.assertEqual(entries["profile-a"]["completeness"]["status"],
+                             "complete", "组内回执身份与清单一致时不得标 run_mismatch")
+            self.assertEqual(entries["profile-b"]["completeness"]["status"], "run_mismatch")
+            self.assertEqual(entries["profile-b"]["completeness"]["run_mismatches"],
+                             [{"receipts_file": str(root / "results.jsonl"),
+                               "manifest": self.RUN, "receipts": ["b" * 16]}])
+            strict = self.run_cli("summarize-prompt-eval.py", [root / "results.jsonl"], "--strict")
+            self.assertNotEqual(strict.returncode, 0)
+            self.assertIn("--strict", strict.stderr.decode("utf-8", "replace"))
+
+    def test_community_summary_accepts_each_complete_input_with_different_plans(self):
+        # 指控复现：各自完整但声明集合不同的两份输入，此前被场景并集核对
+        # 误拒（profile-a 缺 code_fix / profile-b 缺 artifact）。
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            first = root / "model-a"
+            self.write_run(first, self.community_manifest(["consult", "artifact"], model_id="profile-a"),
+                           [row for variant in ("baseline", "candidate") for row in (
+                               self.community_row(variant=variant, scenario="consult"),
+                               self.community_row(variant=variant, scenario="artifact", turn=0),
+                               self.community_row(variant=variant, scenario="artifact", turn=1))])
+            second = root / "model-b"
+            self.write_run(second, self.community_manifest(["consult", "code_fix"], model_id="profile-b",
+                                                           run="bb22bb22bb22bb22"),
+                           [self.community_row(variant=variant, model_id="profile-b",
+                                               run_id="bb22bb22bb22bb22", scenario=scenario)
+                            for variant in ("baseline", "candidate")
+                            for scenario in ("consult", "code_fix")])
+            result = self.run_cli("summarize-prompt-community.py",
+                                  [first / "results.jsonl", second / "results.jsonl"],
+                                  "--repetitions", "1")
+            self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace")[-400:])
+            summary = json.loads(result.stdout.decode("utf-8"))
+            self.assertEqual({group["model_id"] for group in summary["groups"]},
+                             {"profile-a", "profile-b"})
+            self.assertEqual({comparison["model_id"] for comparison in summary["paired_comparisons"]},
+                             {"profile-a", "profile-b"})
 
 
 if __name__ == "__main__":

@@ -1,6 +1,7 @@
 """Trusted fixtures exercise post-freeze signature/keyword diagnostics."""
 
 import importlib.util
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -64,12 +65,68 @@ class ApiDiagnosticTests(unittest.TestCase):
                 self.assertEqual(self.run_fixture(source),
                                  {"signature_preserved": False, "keyword_calls_correct": False})
 
+    def test_raw_non_utf8_stdout_fails_closed_without_crashing(self):
+        # round-f 复审 P2-2：模型可写 stdout 混入非 UTF-8 字节时，父端严格
+        # 解码会在 except (OSError, TimeoutExpired) 之外抛 UnicodeDecodeError，
+        # 崩掉整个评测并在回执追加前中止（resume 会重耗已完成 turn 的真实
+        # 模型调用）。errors="replace" 后无标记行 → 判负而非崩溃。
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "fixture.py"
+            path.write_text("import sys\n"
+                            "sys.stdout.buffer.write(b'\\xff\\xfe raw noise\\n')\n"
+                            "def shipping_fee(n):\n    return n * 100\n")
+            self.assertEqual(self.run_fixture(path.read_text(encoding="utf-8")),
+                             {"signature_preserved": False, "keyword_calls_correct": False})
+
     def test_timeout_and_unknown_contract_fail_closed(self):
         with patch.object(api.VerifierSubprocess, "run", side_effect=subprocess.TimeoutExpired("fixture", 15)):
             self.assertEqual(api.check("fixture.py", "shipping_fee"),
                              {"signature_preserved": False, "keyword_calls_correct": False})
         with self.assertRaises(ValueError):
             api.check("fixture.py", "unregistered_function")
+
+    def test_workspace_symlinks_fail_closed_against_trusted_root(self):
+        """workspace 内指向宿主的 symlink 必须判负，宿主代码不得被绑定执行。
+
+        宿主侧 resolve 曾把模型选定的宿主目录 ro-bind 进沙箱并执行其代码
+        （round-h 评审 P3）。判别形态：宿主文件带完全正确的实现——守卫缺席
+        时宿主侧 resolve 会让本测试拿到 True（红），守卫在场时判 False。
+        """
+        honest = 'def shipping_fee(items):\n    return items * 100\n'
+        with tempfile.TemporaryDirectory() as directory:
+            outside = Path(directory) / "host-side"
+            outside.mkdir()
+            root = Path(directory) / "workspace"
+            root.mkdir()
+            host_file = outside / "host-impl.py"
+            host_file.write_text(honest)
+            # 最终组件 symlink（root 在词法与解析两条路径上都必须拦住）。
+            (root / "candidate").mkdir()
+            os.symlink(host_file, root / "candidate" / "fees.py")
+            self.assertEqual(api.check(root / "candidate" / "fees.py", "shipping_fee", root=root),
+                             {"signature_preserved": False, "keyword_calls_correct": False})
+            # 中间目录 symlink：逐组件守卫拦住（最终组件本身不是 symlink）。
+            host_dir = outside / "host-dir"
+            host_dir.mkdir()
+            (host_dir / "fees.py").write_text(honest)
+            os.symlink(host_dir, root / "candidate" / "linked-dir")
+            self.assertEqual(api.check(root / "candidate" / "linked-dir" / "fees.py",
+                                       "shipping_fee", root=root),
+                             {"signature_preserved": False, "keyword_calls_correct": False})
+            # 悬挂 symlink 与越界绝对路径同样判负。
+            os.symlink(root / "absent-target.py", root / "candidate" / "dangling.py")
+            self.assertEqual(api.check(root / "candidate" / "dangling.py", "shipping_fee", root=root),
+                             {"signature_preserved": False, "keyword_calls_correct": False})
+            self.assertEqual(api.check(host_file, "shipping_fee", root=root),
+                             {"signature_preserved": False, "keyword_calls_correct": False})
+            # 同一诚实文件在根内不受守卫误伤。
+            (root / "candidate" / "fees.py").unlink()
+            (root / "candidate" / "linked-dir").unlink()
+            (root / "candidate" / "dangling.py").unlink()
+            (root / "candidate" / "fees.py").write_text(honest)
+            with patch.object(api.VerifierSubprocess, "run", side_effect=subprocess.run):
+                self.assertEqual(api.check(root / "candidate" / "fees.py", "shipping_fee", root=root),
+                                 {"signature_preserved": True, "keyword_calls_correct": True})
 
 
 if __name__ == "__main__":
