@@ -655,8 +655,8 @@ assert.match(
 );
 assert.match(
   settingsViewSource,
-  /const editIdentityUnchanged = !!editingSavedKey && formIdentityKey === editingSavedKey;\s*\n\s*const duplicateSaved = \(!editIdentityUnchanged && formSavedKeys\.has\(formIdentityKey\)\) \|\| pendingSavedKeys\.has\(formIdentityKey\)\s*\n\s*\|\| \(formIdentityKey !== editingSavedKey && !!frozenListed && frozenListed\.has\(formIdentityKey\)\);/,
-  'the form-save duplicate guard must reuse the picker dedup key (modelDuplicationKey, same case/slash/ollama folding as splitBatchAdd) and fold the read-failure frozen mirror (review P2: an emptied list must not retract confirmed identities; the edit-mode own key stays excluded) — the r13 edit exemption keeps identity-unchanged edits (credential rotation) saveable on a legacy duplicate pair, while identity-changing edits still hit the arm',
+  /const editIdentityUnchanged = !!editingKeys && keySetsEqual\(formKeys, editingKeys\);\s*\n\s*const duplicateSaved = \(!editIdentityUnchanged && keysHit\(formKeys, formSavedKeys\)\) \|\| keysHit\(formKeys, pendingSavedKeys\)\s*\n\s*\|\| \(!editIdentityUnchanged && !!frozenListed && keysHit\(formKeys, frozenListed\)\);/,
+  'the form-save duplicate guard must reuse the picker dual keys (round-35 review P2: exact + lane-canonical, keysHit over modelDuplicationKeys) and fold the read-failure frozen mirror (review P2: an emptied list must not retract confirmed identities; the edit-mode own key set stays excluded) — the r13 edit exemption keeps identity-unchanged edits (credential rotation) saveable on a legacy duplicate pair, while identity-changing edits still hit the arm',
 );
 assert.match(
   settingsViewSource,
@@ -665,8 +665,8 @@ assert.match(
 );
 assert.match(
   settingsViewSource,
-  /const rowKey = modelDuplicationKey\(row\.model, row\.base_url, undefined, row\.preset\);[\s\S]{0,300}const rowSaved = endpointSavedKeys\.has\(rowKey\) \|\| inFlightModelCreates\.has\(rowKey\) \|\| pendingSavedKeys\.has\(rowKey\)\s*\|\| \(inFlightModelCreates\.listed && inFlightModelCreates\.listed\.has\(rowKey\)\);/,
-  'local-detect row adds must reuse the picker dedup key over the same saved set, PLUS the module-level in-flight registry (review P2×2: a pending save from ANY entry — surviving a modal remount — must disable the row the same way a saved identity does)',
+  /const rowKeys = modelDuplicationKeys\(row\.model, row\.base_url, undefined, row\.preset\);[\s\S]{0,400}const rowSaved = keysHit\(rowKeys, endpointSavedKeys\) \|\| inFlightHits\(rowKeys\) \|\| keysHit\(rowKeys, pendingSavedKeys\)\s*\|\| \(inFlightModelCreates\.listed && keysHit\(rowKeys, inFlightModelCreates\.listed\)\);/,
+  'local-detect row adds must reuse the picker dual keys over the same saved set (round-35: exact + lane-canonical), PLUS the module-level in-flight registry (review P2×2: a pending save from ANY entry — surviving a modal remount — must disable the row the same way a saved identity does)',
 );
 // 复审 P2×2(跨入口在途互斥):模块级注册表是唯一跨弹窗重开存活的在途
 // 身份簿——四个创建入口(doSave/本地行/端点单行/批量确认循环)都必须查册
@@ -678,23 +678,23 @@ assert.match(
 );
 assert.match(
   settingsViewSource,
-  /const formIdentity = modelDuplicationKey\(model\.trim\(\), baseUrl\.trim\(\), effectiveRouteKey\(endpointMode, preset\), preset\);\s*if \(inFlightModelCreates\.has\(formIdentity\)\) return;/,
-  'doSave must refuse an identity already in flight from another entry (endpoint pick/batch/local row) — the ref-only shape cannot see across entries or remounts; the identity carries the effective wire route (r10 review P2)',
+  /const formKeys = modelDuplicationKeys\(model\.trim\(\), baseUrl\.trim\(\), effectiveRouteKey\(endpointMode, preset\), preset\);\s*if \(inFlightHits\(formKeys\)\) return;/,
+  'doSave must refuse an identity already in flight from another entry (endpoint pick/batch/local row) — the ref-only shape cannot see across entries or remounts; the identity carries the effective wire route (r10 review P2) and BOTH identity keys (round-35 review P2)',
 );
 assert.match(
   settingsViewSource,
-  /const rowIdentity = modelDuplicationKey\(row\.model, row\.base_url, undefined, row\.preset\);\s*if \(inFlightModelCreates\.has\(rowIdentity\)\) return;/,
-  'the local row add must refuse an identity already in flight and register its own until the save settles',
+  /const rowKeys = modelDuplicationKeys\(row\.model, row\.base_url, undefined, row\.preset\);\s*if \(inFlightHits\(rowKeys\)\) return;/,
+  'the local row add must refuse an identity already in flight (both keys, round-35 review P2) and register its own until the save settles',
 );
 assert.match(
   settingsViewSource,
-  /const pickIdentity = modelDuplicationKey\(row\.id, baseUrl\.trim\(\), effectiveRouteKey\(endpointMode, preset\), preset\);\s*if \(inFlightModelCreates\.has\(pickIdentity\)\) return;/,
-  'the endpoint pick must refuse an identity already in flight (the local-save-pending → endpoint re-add repro) and register its own — note rows key on row.id, the payload model field; the identity carries the effective wire route (r10 review P2)',
+  /const pickKeys = modelDuplicationKeys\(row\.id, baseUrl\.trim\(\), effectiveRouteKey\(endpointMode, preset\), preset\);\s*if \(inFlightHits\(pickKeys\)\) return;/,
+  'the endpoint pick must refuse an identity already in flight (the local-save-pending → endpoint re-add repro) and register its own — note rows key on row.id, the payload model field; the identity carries the effective wire route (r10 review P2) and BOTH identity keys (round-35 review P2)',
 );
 assert.match(
   settingsViewSource,
-  /if \(inFlightModelCreates\.has\(rowIdentity\) \|\| inFlightModelCreates\.listed\.has\(rowIdentity\)\s*\|\| inFlightModelCreates\.committed\.has\(rowIdentity\)\s*\|\| endpointSavedKeys\.has\(rowIdentity\) \|\| pendingSavedKeys\.has\(rowIdentity\)\) continue;/,
-  'the confirmed batch loop must skip rows whose identity another entry put in flight while the dialog was open',
+  /if \(inFlightHits\(rowKeys\) \|\| keysHit\(rowKeys, inFlightModelCreates\.listed\)\s*\|\| keysHit\(rowKeys, inFlightModelCreates\.committed\) \|\| keysHit\(rowKeys, inFlightModelCreates\.committedExact\)\s*\|\| keysHit\(rowKeys, endpointSavedKeys\) \|\| keysHit\(rowKeys, pendingSavedKeys\)\) continue;/,
+  'the confirmed batch loop must skip rows whose identity another entry put in flight while the dialog was open (all six registries, both keys — round-35 review P2)',
 );
 // r3 复审补全(刷新失败分支 + 在飞禁关层 + PR 声明两钉):查册在落库落定时
 // 出册,而 loadModels 会吞 list_models 失败并清空列表——已提交未确认的身份
@@ -712,8 +712,8 @@ assert.match(
 );
 assert.match(
   settingsViewSource,
-  /inFlightModelCreates\.committed\.add\(key\);[\s\S]{0,900}setJustSavedKeys\(prev => \{/,
-  'markSaveCommitted must record the identity in the LIVE module book before flushing the render — an unwired book left the refresh-failure branch blind to the batch loop (r5 review: the declared book was never populated)',
+  /inFlightModelCreates\.committed\.add\(key\);[\s\S]{0,1200}setJustSavedKeys\(prev => \{/,
+  'markSaveCommitted must record the identity in the LIVE module book before flushing the render — an unwired book left the refresh-failure branch blind to the batch loop (r5 review: the declared book was never populated); the round-35 exact companion rides the same window',
 );
 assert.match(
   settingsViewSource,
@@ -722,7 +722,7 @@ assert.match(
 );
 assert.match(
   settingsViewSource,
-  /inFlightModelCreates\.listed = listed;\s*if \(failed\) return;\s*let retired = false;\s*for \(const key of \[\.\.\.inFlightModelCreates\.committed\]\) \{[\s\S]{0,2000}if \(!listed\.has\(key\) && !inFlightModelCreates\.absentRetirable\.has\(key\)\) \{[\s\S]{0,600}const bookedSeq = inFlightModelCreates\.requestSeqByKey\.get\(key\);[\s\S]{0,400}const liveEvidence = typeof bridge\.models\?\.readPublishedModelsEvidence === 'function'\s*\?\s*bridge\.models\.readPublishedModelsEvidence\(\)\s*:\s*null;\s*if \(!\(liveEvidence && bookedSeq != null && liveEvidence\.seq > bookedSeq\)\) continue;\s*\}\s*inFlightModelCreates\.committed\.delete\(key\);\s*inFlightModelCreates\.absentRetirable\.delete\(key\);\s*inFlightModelCreates\.requestSeqByKey\.delete\(key\);\s*retired = true;\s*\}[\s\S]{0,700}if \(retired\) setJustSavedKeys\(prev => new Set\(prev\)\);\s*\}\);/,
+  /inFlightModelCreates\.listed = listed;\s*if \(failed\) return;\s*let retired = false;\s*for \(const key of \[\.\.\.inFlightModelCreates\.committed\]\) \{[\s\S]{0,2400}const exactKey = inFlightModelCreates\.exactByKey\.get\(key\);\s*if \(!listed\.has\(key\) && !\(exactKey != null && listed\.has\(exactKey\)\) && !inFlightModelCreates\.absentRetirable\.has\(key\)\) \{[\s\S]{0,900}const bookedSeq = inFlightModelCreates\.requestSeqByKey\.get\(key\);[\s\S]{0,400}const liveEvidence = typeof bridge\.models\?\.readPublishedModelsEvidence === 'function'\s*\?\s*bridge\.models\.readPublishedModelsEvidence\(\)\s*:\s*null;\s*if \(!\(liveEvidence && bookedSeq != null && liveEvidence\.seq > bookedSeq\)\) continue;\s*\}\s*inFlightModelCreates\.committed\.delete\(key\);\s*if \(exactKey != null\) \{\s*inFlightModelCreates\.committedExact\.delete\(exactKey\);\s*inFlightModelCreates\.exactByKey\.delete\(key\);\s*\}\s*inFlightModelCreates\.absentRetirable\.delete\(key\);\s*inFlightModelCreates\.requestSeqByKey\.delete\(key\);\s*retired = true;\s*\}[\s\S]{0,700}if \(retired\) setJustSavedKeys\(prev => new Set\(prev\)\);\s*\}\);/,
   'the SettingsView effect must refresh the live listed mirror and retire committed keys on a successful list — present (confirmed, ⑦.8) or absent with the floor (deleted mid-tail, review P2×2: the save chain refresh is a post-upsert read under last-write-wins, so a later successful list lacking the identity means deletion; a stranded reservation would block the legitimate re-add until reload) — with the failed-read freeze preceding both; a retirement must flush one bounded re-render (the retiring commit\'s derived pendingSavedKeys still carries the pre-retirement book, so without the flush the consuming rows stay disabled forever — the r10 absent+floor path proved this live) — and a present-only booking carrying its superseded request seq releases when a NEWER accepted publication (live seq greater than the booked seq) confirms the absence (r13 late-deletion release; observations at or below the booked seq stay without evidence)',
 );
 assert.match(
@@ -745,8 +745,8 @@ assert.match(
 );
 assert.match(
   settingsViewSource,
-  /if \(inFlightModelCreates\.listed\.has\(pickIdentity\)\) return;/,
-  'the endpoint pick entry must mirror the row view on the write side (review P2 r7: the belt rejects frozen confirmed identities so a stale dispatch cannot mint a second id behind the disabled row; ⑦.9c)',
+  /if \(keysHit\(pickKeys, inFlightModelCreates\.listed\)\) return;/,
+  'the endpoint pick entry must mirror the row view on the write side (review P2 r7: the belt rejects frozen confirmed identities so a stale dispatch cannot mint a second id behind the disabled row; both keys, round-35 review P2; ⑦.9c)',
 );
 assert.match(
   settingsViewSource,
@@ -755,8 +755,8 @@ assert.match(
 );
 assert.match(
   settingsViewSource,
-  /const pendingSavedKeys = new Set\(\[\.\.\.inFlightModelCreates\.committed\]\.filter\(key => !endpointSavedKeys\.has\(key\)\)\);/,
-  'just-committed identities must fold from the LIVE module book (the effect retires confirmed keys) — deriving from an add-only state Set resurrects deleted identities as pending forever (r5 review P2-2, live-proven: save→confirm→delete→re-add stayed blocked with a false already-exists hint)',
+  /const pendingSavedKeys = new Set\(\);\s*for \(const key of inFlightModelCreates\.committed\) \{\s*if \(!endpointSavedKeys\.has\(key\)\) pendingSavedKeys\.add\(key\);\s*const exact = inFlightModelCreates\.exactByKey\.get\(key\);\s*if \(exact != null && !endpointSavedKeys\.has\(exact\)\) pendingSavedKeys\.add\(exact\);\s*\}/,
+  'just-committed identities must fold from the LIVE module book (the effect retires confirmed keys), BOTH identity keys per booking (round-35 review P2) — deriving from an add-only state Set resurrects deleted identities as pending forever (r5 review P2-2, live-proven: save→confirm→delete→re-add stayed blocked with a false already-exists hint)',
 );
 assert.match(
   settingsViewSource,
@@ -765,8 +765,8 @@ assert.match(
 );
 assert.match(
   settingsViewSource,
-  /const saveBlockedInFlight = inFlightModelCreates\.has\(formIdentityKey\) \|\| !!localAddBusyKey;/,
-  'the form Save button must fold the same in-flight signals the doSave guard checks (registry hit from another entry, pending local row add) — the guard silently swallowed clicks while the button looked clickable (r4 review MINOR)',
+  /const saveBlockedInFlight = inFlightHits\(formKeys\) || !!localAddBusyKey;/,
+  'the form Save button must fold the same in-flight signals the doSave guard checks (registry hit from another entry, pending local row add; both identity keys — round-35 review P2) — the guard silently swallowed clicks while the button looked clickable (r4 review MINOR)',
 );
 assert.match(
   settingsViewSource,
@@ -785,8 +785,18 @@ assert.match(
 );
 assert.match(
   settingsViewSource,
-  /for \(const rowIdentity of batchIdentities\) inFlightModelCreates\.delete\(rowIdentity\);\s*addAllInFlightRef\.current = false;/,
-  'the batch latch must release in the finally (success and failure alike)',
+  /for \(const booking of batchBookings\) releaseInFlightKeys\(booking\.keys\);\s*addAllInFlightRef\.current = false;/,
+  'the batch latch must release in the finally (success and failure alike; both keys per booking — round-35 review P2)',
+);
+assert.match(
+  settingsViewSource,
+  /if \(batchReloadAvailable\) await bridge\.models\.reloadSavedModels\(\);\s*\/\/ 收尾刷新即缺席权威[\s\S]{0,420}for \(const booking of batchBookings\) \{\s*if \(inFlightModelCreates\.committed\.has\(booking\.primary\)\) \{\s*inFlightModelCreates\.absentRetirable\.add\(booking\.primary\);\s*\}\s*\}\s*setEndpointAddResult/,
+  'the batch closing reload grants the absence floor to surviving committed bookings (round-35 review P2): the unified reload reads AFTER every batch upsert, so any later successful list omitting a reserved identity is a confirmed deletion — without this boundary an early row deleted externally keeps its reservation (and the Save block) forever',
+);
+assert.match(
+  settingsViewSource,
+  /await bridge\.models\.reloadSavedModels\(\);\s*\/\/ 失败路径的补刷新同为 upsert 后读取[\s\S]{0,300}inFlightModelCreates\.absentRetirable\.add\(booking\.primary\);/,
+  'the failure path best-effort reload grants the same absence floor when it succeeds (round-35 review P2)',
 );
 assert.match(
   settingsViewSource,
@@ -800,28 +810,28 @@ assert.match(
 );
 assert.match(
   settingsViewSource,
-  /const outcome = await onSave\(\{[\s\S]{0,2400}bookSaveOutcome\(formIdentity, outcome\);/,
-  'doSave must route its settled save through the chain-end verdict — booking an identity the tail list no longer contains strands a reservation no later list can confirm (review P2×2 late-completion) — and otherwise register it as committed-unlisted with the absence floor (the bridge refresh can silently fail and the empty list must not invite a re-add)',
+  /const outcome = await onSave\(\{[\s\S]{0,2400}bookSaveOutcome\(formKeys, outcome\);/,
+  'doSave must route its settled save through the chain-end verdict — booking an identity the tail list no longer contains strands a reservation no later list can confirm (review P2×2 late-completion; both identity keys — round-35 review P2) — and otherwise register it as committed-unlisted with the absence floor (the bridge refresh can silently fail and the empty list must not invite a re-add)',
 );
 assert.match(
   settingsViewSource,
-  /const outcome = await onSave\(buildLocalModelPayload\(row\)\);[\s\S]{0,300}bookSaveOutcome\(rowIdentity, outcome\);/,
+  /const outcome = await onSave\(buildLocalModelPayload\(row\)\);[\s\S]{0,300}bookSaveOutcome\(rowKeys, outcome\);/,
   'the local row add must route its settled save through the chain-end verdict before booking',
 );
 assert.match(
   settingsViewSource,
-  /const outcome = await onSave\(buildEndpointModelPayload\(row\)\);[\s\S]{0,300}bookSaveOutcome\(pickIdentity, outcome\);/,
+  /const outcome = await onSave\(buildEndpointModelPayload\(row\)\);[\s\S]{0,300}bookSaveOutcome\(pickKeys, outcome\);/,
   'the endpoint pick must route its settled save through the chain-end verdict before booking',
 );
 assert.match(
   settingsViewSource,
-  /const outcome = await onSave\(buildEndpointModelPayload\(row, \{ baseUrl: confirmBaseUrl, preset: confirmPreset \}\), batchReloadAvailable \? \{ deferRefresh: true \} : undefined\);[\s\S]{0,300}bookSaveOutcome\(rowIdentity, outcome\);\s*added \+= 1;/,
+  /const outcome = await onSave\(buildEndpointModelPayload\(row, \{ baseUrl: confirmBaseUrl, preset: confirmPreset \}\), batchReloadAvailable \? \{ deferRefresh: true \} : undefined\);[\s\S]{0,300}bookSaveOutcome\(rowKeys, outcome\);\s*added \+= 1;/,
   'the batch loop must register each landed row as committed-unlisted — deferred rows book without the floor (the closing reload may not have run), the no-reload fallback books through the full chain verdict; a failed closing reload keeps landed prefix rows blocked until listed',
 );
 assert.match(
   settingsViewSource,
-  /const bookSaveOutcome = \(key, outcome\) => \{\s*if \(outcome && outcome\.refresh === 'ok' && outcome\.models\s*&& !savedModelKeys\(outcome\.models\)\.has\(key\)\) return;\s*onSaveCommitted\(key, \{[\s\S]{0,700}absentRetirable: !!\(outcome && \(outcome\.refresh === 'ok' \|\| outcome\.refresh === 'failed'\)\),[\s\S]{0,600}requestSeq: outcome && outcome\.refresh === 'superseded' && outcome\.requestedSeq != null\s*\?\s*outcome\.requestedSeq\s*:\s*null,\s*\}\);\s*\};/,
-  'the verdict gate must skip booking exactly when the successful accepted tail list lacks the identity (deleted mid-tail) and grant the absence floor for every chain that ran the reload tail including superseded ones — the chain read handed its seq after the upsert completed, so any later accepted read reflects a post-upsert world and absence there is deletion; only deferred batches and verdict-less legacy bridges book present-only; the r13 superseded arm additionally carries its accepted request seq for the mirror generation release',
+  /const bookSaveOutcome = \(keys, outcome\) => \{\s*if \(outcome && outcome\.refresh === 'ok' && outcome\.models\s*&& keysHit\(keys, savedModelKeys\(outcome\.models\)\)\) return;\s*\/\/ Primary = the lane-canonical key[\s\S]{0,160}const \[primary, exactKey\] = \[\.\.\.keys\];\s*onSaveCommitted\(primary, \{\s*exactKey: exactKey != null && exactKey === primary \? null : exactKey,[\s\S]{0,700}absentRetirable: !!\(outcome && \(outcome\.refresh === 'ok' \|\| outcome\.refresh === 'failed'\)\),[\s\S]{0,600}requestSeq: outcome && outcome\.refresh === 'superseded' && outcome\.requestedSeq != null\s*\?\s*outcome\.requestedSeq\s*:\s*null,\s*\}\);\s*\};/,
+  'the verdict gate must skip booking exactly when the successful accepted tail list lacks the identity (deleted mid-tail; either identity key — round-35 review P2) and grant the absence floor for every chain that ran the reload tail including superseded ones — the chain read handed its seq after the upsert completed, so any later accepted read reflects a post-upsert world and absence there is deletion; only deferred batches and verdict-less legacy bridges book present-only; the r13 superseded arm additionally carries its accepted request seq for the mirror generation release; the exact companion travels with the booking so cross-form byte-equal ids hit the registry',
 );
 // r13 wave guard pins (each fix keeps a source pin; behavioral coverage in ⑦.9k-⑦.9o):
 // B (epoch): the success path only closes the SUBMITTING dialog.

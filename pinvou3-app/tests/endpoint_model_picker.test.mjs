@@ -41,7 +41,10 @@ vm.runInContext(
 const {
   formatTokensCount,
   factSourceLabelKey,
+  exactModelKey,
+  keysHit,
   modelDuplicationKey,
+  modelDuplicationKeys,
   effectiveRouteKey,
   savedModelKeys,
   normalizeDiscoveredRows,
@@ -538,6 +541,52 @@ test('modelDuplicationKey folds exactly one trailing :latest for the local famil
     modelDuplicationKey('bar:latest', 'https://x/v1', '', 'local_vllm'),
     'the fold must not collapse distinct ids that both carry :latest',
   );
+});
+
+// --- round-35 review P2 (zhuowp/J, cross-form exact identity): the SAME
+// wire id spelled identically is ONE configuration even across forms —
+// Local `MiXeD` folds canonically to `mixed`, custom `MiXeD` stays exact,
+// and the shared EXACT key is what collides them; custom case variants and
+// local aliases keep their scoped folds. ---
+test('modelDuplicationKeys collide across forms on exact bytes, scoped folds preserved', () => {
+  const localKeys = modelDuplicationKeys('MiXeD', 'https://x/v1', '', 'local_vllm');
+  const customKeys = modelDuplicationKeys('MiXeD', 'https://x/v1', '', 'openai_compatible');
+  assert.ok(
+    keysHit(localKeys, customKeys),
+    'byte-equal ids across forms share the exact key and must collide',
+  );
+  const fooKeys = modelDuplicationKeys('Foo', 'https://x/v1', '', 'openai_compatible');
+  const fooLowerKeys = modelDuplicationKeys('foo', 'https://x/v1', '', 'openai_compatible');
+  assert.ok(
+    !keysHit(fooKeys, fooLowerKeys),
+    'custom case twins stay two configurations (round-34 contract)',
+  );
+  const llamaKeys = modelDuplicationKeys('llama3', 'https://x/v1', '', 'local_vllm');
+  const llamaLatestKeys = modelDuplicationKeys('llama3:latest', 'https://x/v1', '', 'local_vllm');
+  assert.ok(
+    keysHit(llamaKeys, llamaLatestKeys),
+    'local lane aliases still fold through the canonical key',
+  );
+  assert.ok(
+    !keysHit(modelDuplicationKeys('MiXeD', 'https://x/v1', '', 'local_vllm'), modelDuplicationKeys('MiXeD', 'https://y/v1', '', 'openai_compatible')),
+    'a different endpoint never collides',
+  );
+  assert.ok(
+    exactModelKey('MiXeD ', 'https://x/v1', '') === exactModelKey('MiXeD', 'https://x/v1', ''),
+    'trim still applies to the exact line',
+  );
+});
+
+test('savedModelKeys carries both identity keys per record', () => {
+  const keys = savedModelKeys([
+    { id: 'm1', model: 'MiXeD', base_url: 'https://x/v1', preset: 'local_vllm' },
+  ]);
+  assert.ok(keys.has(exactModelKey('MiXeD', 'https://x/v1', '')), 'exact key present');
+  assert.ok(
+    keys.has(modelDuplicationKey('MiXeD', 'https://x/v1', '', 'local_vllm')),
+    'canonical key present',
+  );
+  assert.equal(keys.size, 2, 'a local mixed-case record contributes two keys');
 });
 // URL canonical fold (review P2: full-URL → canonical list → delete → re-add):
 // the Rust persistence arm (strip_chat_completions_suffix, prefs/model.rs)
