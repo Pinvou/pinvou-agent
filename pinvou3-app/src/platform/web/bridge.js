@@ -4650,6 +4650,7 @@ async function getImageInputCapability(...args) { return pinvouSharedweb().getIm
   let modelsLoadSeq = 0;
 async function loadModels() { return pinvouSharedweb().loadModels(); }
 function readPublishedModelsEvidence() { return pinvouSharedweb().readPublishedModelsEvidence(); }
+function readLastSuccessfulModelsEvidence() { return pinvouSharedweb().readLastSuccessfulModelsEvidence(); }
   // model 对象字段须是 snake_case(SavedModel serde):
   // {id,name,preset,context_window_tokens,max_output_tokens,reasoning_effort,model,base_url,api_key,credential_action,provider_kind,vendor,endpoint_mode,auth_mode,image_capability_override,vision_model_id,alias}
   // （round-7 review：这 17 个是保存载荷的字段集——credential_ref /
@@ -4697,7 +4698,7 @@ function readPublishedModelsEvidence() { return pinvouSharedweb().readPublishedM
    // the tail and classify against the retained evidence at completion:
    // whenever the newest accepted publication moved past our pre-tail
    // read, its list outranks the stale tail row.
-   const evidenceBeforeTail = readPublishedModelsEvidence();
+   const evidenceBeforeTail = readLastSuccessfulModelsEvidence();
    const tail = await loadModels();
    const superseded = !tail || !tail.accepted;
    const listFailed = !superseded && tail.failed === true;
@@ -4705,15 +4706,26 @@ function readPublishedModelsEvidence() { return pinvouSharedweb().readPublishedM
    // restored after the mutation verification)
    await loadEffectiveModelConfig();
    if (superseded) {
-     const live = readPublishedModelsEvidence();
-     if (live.seq > tail.requestedSeq && !live.failed) {
+     // Round-36 review (J+zhuowp P2, round two): a FAILED display read
+     // (fallback/catch) clears the display list yet still advances the
+     // published seq — the published evidence cannot distinguish a
+     // confirmed deletion from a swallowed display failure. Reconcile the
+     // superseded completion against the last SUCCESSFUL read (kept with
+     // its own request order, independently of the display failure): if it
+     // covers our request (newer seq) and omits the identity, the deletion
+     // is confirmed even though the latest display read failed.
+     const live = readLastSuccessfulModelsEvidence();
+     if (live.seq > tail.requestedSeq) {
        return { refresh: 'ok', models: live.models };
      }
      return { refresh: 'superseded', requestedSeq: tail.requestedSeq };
    }
-   const evidenceAfter = readPublishedModelsEvidence();
+   // Round-36 review (zhuowp P2-3): the same reconciliation for accepted
+   // completions — if a successful read newer than our pre-tail snapshot
+   // already classified the identity, its list outranks our tail outcome.
+   const evidenceAfter = readLastSuccessfulModelsEvidence();
    if (evidenceAfter.seq > evidenceBeforeTail.seq) {
-     return listFailed ? { refresh: 'failed' } : { refresh: 'ok', models: evidenceAfter.models };
+     return { refresh: 'ok', models: evidenceAfter.models };
    }
    return listFailed ? { refresh: 'failed' } : { refresh: 'ok', models: tail.models };
  }
@@ -6426,6 +6438,7 @@ function appendVoiceText(base, text) { return pinvouSharedweb().appendVoiceText(
     submitFeedback,
    saveModel,
    readPublishedModelsEvidence,
+   readLastSuccessfulModelsEvidence,
    reloadSavedModels,
    revealModelApiKey,
    deleteModel,

@@ -94,6 +94,7 @@ async function getImageInputCapability(...args) { return pinvouSharedtauriSettin
   let modelsLoadSeq = 0;
 async function loadModels() { return pinvouSharedtauriSettings().loadModels(); }
 function readPublishedModelsEvidence() { return pinvouSharedtauriSettings().readPublishedModelsEvidence(); }
+function readLastSuccessfulModelsEvidence() { return pinvouSharedtauriSettings().readLastSuccessfulModelsEvidence(); }
   // model 对象字段须与 Rust 侧 SavedModel 的 serde 契约逐字段一致(snake_case):
   // 字段清单以 src-tauri/src/platform/prefs/mod.rs 的 SavedModel 定义为准,此处
   // 不逐一列举以免两处漂移。
@@ -158,7 +159,7 @@ function readPublishedModelsEvidence() { return pinvouSharedtauriSettings().read
    // the tail and classify against the retained evidence at completion:
    // whenever the newest accepted publication moved past our pre-tail
    // read, its list outranks the stale tail row.
-   const evidenceBeforeTail = readPublishedModelsEvidence();
+   const evidenceBeforeTail = readLastSuccessfulModelsEvidence();
    const tail = await loadModels();
    const superseded = !tail || !tail.accepted;
    const listFailed = !superseded && tail.failed === true;
@@ -167,15 +168,26 @@ function readPublishedModelsEvidence() { return pinvouSharedtauriSettings().read
    await loadSettings();
    await loadEffectiveModelConfig();
    if (superseded) {
-     const live = readPublishedModelsEvidence();
-     if (live.seq > tail.requestedSeq && !live.failed) {
+     // Round-36 review (J+zhuowp P2, round two): a FAILED display read
+     // (fallback/catch) clears the display list yet still advances the
+     // published seq — the published evidence cannot distinguish a
+     // confirmed deletion from a swallowed display failure. Reconcile the
+     // superseded completion against the last SUCCESSFUL read (kept with
+     // its own request order, independently of the display failure): if it
+     // covers our request (newer seq) and omits the identity, the deletion
+     // is confirmed even though the latest display read failed.
+     const live = readLastSuccessfulModelsEvidence();
+     if (live.seq > tail.requestedSeq) {
        return { refresh: 'ok', models: live.models };
      }
      return { refresh: 'superseded', requestedSeq: tail.requestedSeq };
    }
-   const evidenceAfter = readPublishedModelsEvidence();
+   // Round-36 review (zhuowp P2-3): the same reconciliation for accepted
+   // completions — if a successful read newer than our pre-tail snapshot
+   // already classified the identity, its list outranks our tail outcome.
+   const evidenceAfter = readLastSuccessfulModelsEvidence();
    if (evidenceAfter.seq > evidenceBeforeTail.seq) {
-     return listFailed ? { refresh: 'failed' } : { refresh: 'ok', models: evidenceAfter.models };
+     return { refresh: 'ok', models: evidenceAfter.models };
    }
    return listFailed ? { refresh: 'failed' } : { refresh: 'ok', models: tail.models };
  }
@@ -320,6 +332,7 @@ async function probeEndpointModels(request) { return pinvouSharedtauriSettings()
       getImageInputCapability,
       loadModels,
       readPublishedModelsEvidence,
+      readLastSuccessfulModelsEvidence,
       saveModel,
       reloadSavedModels,
       revealModelApiKey,
