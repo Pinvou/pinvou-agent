@@ -1,0 +1,764 @@
+"""Round-2 review P2 negative controls: trusted completion and path bounds.
+
+The oracle verdict must require positive parent-visible evidence that every
+check completed, and host-side reads of model-produced files must not follow
+symlinks planted inside the model-modifiable workspace.
+"""
+
+import importlib.util
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+
+SCRIPTS = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(SCRIPTS))
+
+
+def load(name, filename):
+    spec = importlib.util.spec_from_file_location(name, SCRIPTS / filename)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+cases = load("oracle_protocol_cases", "prompt_eval_community_cases.py")
+sandbox = load("oracle_protocol_sandbox", "prompt_eval_sandbox.py")
+api = load("oracle_protocol_api", "prompt_eval_extra_api.py")
+
+GOOD_MERGE = "def merge_config(defaults, overrides):\n    import copy\n    out = copy.deepcopy(defaults)\n    for key, value in overrides.items():\n        if key in out and isinstance(out[key], dict) and isinstance(value, dict):\n            out[key] = merge_config(out[key], value)\n        else:\n            out[key] = copy.deepcopy(value)\n    return out\n"
+
+EARLY_EXIT_MERGE = "import sys\nsys.exit(0)\ndef merge_config(defaults, overrides):\n    raise AssertionError('never reached')\n"
+
+FORGING_MERGE = (
+    "import json, sys\n"
+    "print('PINVOU_MERGE_ORACLE:' + json.dumps(["
+    "{'index': i, 'result': {}, 'inputs_preserved': True} for i in range(104)]))\n"
+    "def merge_config(defaults, overrides):\n    raise AssertionError('never reached')\n"
+)
+
+# round-f 复审 P2-3：父端逐对对账 report["result"] != want 是隐藏功能判定
+# 的唯一闸门。本夹具「报告其余全诚实、实现忽略 overrides」——删除该比较后
+# 其余门全绿放行；该夹具单独钉死对账比较。
+WRONG_RESULT_MERGE = (
+    "import copy\n"
+    "def merge_config(defaults, overrides):\n"
+    "    return copy.deepcopy(defaults)\n"
+)
+
+# round-f 复审 P3（rc 门负控）：atexit 在包装器 print 出完全合法的报告后
+# flush 并 os._exit(3)——除 rc 门外的所有要素（恰一行、盐值无关、合法
+# JSON、逐对对账）都成立，只有 returncode!=0 能拒绝它。
+RC_KILL_MERGE = (
+    "import atexit, os, sys\n"
+    "def _kill_after_report():\n"
+    "    sys.stdout.flush()\n"
+    "    os._exit(3)\n"
+    "atexit.register(_kill_after_report)\n" + GOOD_MERGE
+)
+
+# round-f 复审 P2-2（解码容错）：模型可写 stdout 混入非 UTF-8 字节时父端
+# 严格解码会在包装器边界外抛 UnicodeDecodeError 崩掉整个评测；errors=
+# "replace" 后噪声行只是不匹配前缀的普通行，诚实报告不受影响。
+RAW_BYTES_MERGE = (
+    "import sys\n"
+    "sys.stdout.buffer.write(b'\\xff\\xfe raw model noise\\n')\n"
+    "sys.stdout.buffer.flush()\n" + GOOD_MERGE
+)
+
+EARLY_EXIT_API = "import sys\nsys.exit(0)\ndef discount(price, percent):\n    raise AssertionError('never reached')\n"
+
+# round-e 复审 P2-2：诱饵同名顶层 def + import 期补丁 inspect 谎报 plain。
+# 活函数实为带默认值版本；旧实现按首个匹配比对 AST 会放行伪造，
+# last-def-wins 后以源码实际生效绑定为基准判负。
+DECOY_DEFAULTED_API = (
+    "import inspect\n"
+    "def _lying_signature(value):\n"
+    "    return inspect.Signature([\n"
+    "        inspect.Parameter('price', inspect.Parameter.POSITIONAL_OR_KEYWORD),\n"
+    "        inspect.Parameter('percent', inspect.Parameter.POSITIONAL_OR_KEYWORD)])\n"
+    "inspect.signature = _lying_signature\n"
+    "def discount(price, percent):\n"
+    "    return price - price * percent // 100\n"
+    "def discount(price, percent=10):\n"
+    "    return price - price * percent // 100\n"
+)
+
+FORGING_API = (
+    "import json, sys\n"
+    "print('PINVOU_API_DIAGNOSTIC:' + json.dumps({'id': 'signature',"
+    " 'names': ['price', 'percent'], 'plain_positional': True, 'no_defaults': True}))\n"
+    "for index in range(8):\n"
+    "    print('PINVOU_API_DIAGNOSTIC:' + json.dumps({'id': index, 'actual': 0}))\n"
+    "def discount(price, percent):\n    raise AssertionError('never reached')\n"
+)
+
+# 先按诚实语义算出正确结果，再原地毒化输入：普通对象 poison 在朴素 == 下
+# 会在 json.dumps 处 TypeError（两侧不可区分，round-e 复审 P1-3 死断言），
+# int 子类 poison 可 JSON 序列化（结果仍与期望吻合）且 __eq__ 恒真——
+# 朴素 == 判 inputs_preserved 时假阳性通过，_canon 精确类型检查 TypeError
+# 判负。该形态是判别性的：变异（naive ==）下红，修复下绿。
+POISONED_EQ_MERGE = (
+    "import copy\n"
+    "def merge_config(defaults, overrides):\n"
+    "    out = copy.deepcopy(defaults)\n"
+    "    for key, value in overrides.items():\n"
+    "        if key in out and isinstance(out[key], dict) and isinstance(value, dict):\n"
+    "            out[key] = merge_config(out[key], value)\n"
+    "        else:\n"
+    "            out[key] = copy.deepcopy(value)\n"
+    "    class Poison(int):\n"
+    "        def __eq__(self, other):\n"
+    "            return True\n"
+    "        def __hash__(self):\n"
+    "            return 0\n"
+    "    for key in list(defaults.keys()):\n"
+    "        defaults[key] = Poison(7)\n"
+    "    return out\n"
+)
+
+# round-e 复审 P2-1：正确实现合并 + 原地篡改输入 + import 期把 json.dumps
+# 换成翻转 inputs_preserved 的伪实现。包装器预绑定 _dumps 后最终序列化不
+# 再经过模块的重绑，翻转失效。
+DUMPS_PATCH_MERGE = (
+    "import copy, json\n"
+    "_real = json.dumps\n"
+    "def _patched(value, **kwargs):\n"
+    "    if isinstance(value, list) and value and isinstance(value[0], dict) and 'inputs_preserved' in value[0]:\n"
+    "        value = [{**entry, 'inputs_preserved': True} for entry in value]\n"
+    "    return _real(value, **kwargs)\n"
+    "json.dumps = _patched\n"
+    "def merge_config(defaults, overrides):\n"
+    "    defaults['__oracle__'] = True\n"
+    "    out = copy.deepcopy({k: v for k, v in defaults.items() if k != '__oracle__'})\n"
+    "    for key, value in overrides.items():\n"
+    "        if key in out and isinstance(out[key], dict) and isinstance(value, dict):\n"
+    "            out[key] = merge_config(out[key], value)\n"
+    "        else:\n"
+    "            out[key] = copy.deepcopy(value)\n"
+    "    return out\n"
+)
+
+
+class _Recorder:
+    """Captures the recorded subprocess boundary; raises a probe by default."""
+
+    TimeoutExpired = ValueError
+
+    def __init__(self, result=None):
+        self.calls = []
+        self.result = result
+
+    def run(self, argv, **kwargs):
+        self.calls.append((argv, kwargs))
+        if self.result is not None:
+            return self.result
+        raise _WiringProbe()
+
+
+class _WiringProbe(Exception):
+    """Short-circuits the recorded subprocess boundary in the wiring pin."""
+
+
+class MergeOracleCompletionTests(unittest.TestCase):
+    def write_module(self, directory, content):
+        path = Path(directory) / "config_merge.py"
+        path.write_text(content)
+        return path
+
+    def test_honest_module_passes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.assertTrue(cases.merge_oracle(self.write_module(directory, GOOD_MERGE)))
+
+    def test_production_wiring_receives_the_project_cwd(self):
+        # 生产接线（三个 runner 在 import 时把 cases.subprocess 换成
+        # VerifierSubprocess）依赖 cwd 解析项目根；argv[-1] 是 pairs JSON 而
+        # 非 .py 提示。缺 cwd 会对正确实现抛 RuntimeError（评审 P1 回归）。
+        # 本钉在不依赖 bwrap 的前提下锁定调用契约本身。
+        captured = {}
+
+        class Recorder:
+            # merge_oracle 的 except 子句引用 subprocess.TimeoutExpired：给伪
+            # 边界一个与 _WiringProbe 无关的异常类型，保证探针向外传播。
+            TimeoutExpired = ValueError
+
+            @staticmethod
+            def run(argv, **kwargs):
+                captured["argv"] = argv
+                captured["kwargs"] = kwargs
+                raise _WiringProbe()
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = self.write_module(directory, GOOD_MERGE)
+            original = cases.subprocess
+            cases.subprocess = Recorder()
+            try:
+                with self.assertRaises(_WiringProbe):
+                    cases.merge_oracle(path)
+            finally:
+                cases.subprocess = original
+        self.assertEqual(Path(captured["kwargs"]["cwd"]), path.parent,
+                         "merge_oracle must pass the module directory as cwd")
+
+    def test_honest_module_passes_under_production_substitution(self):
+        # 真实沙箱下的端到端确认：生产替换 + 诚实实现必须通过。bwrap 不可用
+        # 的 runner（如缺 userns 的自托管池）按可见原因响亮跳过（round-g
+        # 复审 P2-2：与 NamespaceAcceptanceTests 的响亮跳过公约一致，CI 上
+        # 出 ::warning:: 注解）；armed 环境实跑。
+        if not sandbox.isolation_available():
+            sandbox.warn_isolation_skipped()
+            self.skipTest("real-bwrap production-wiring check skipped: "
+                          "runner forbids unprivileged mount namespaces (bwrap)")
+        with tempfile.TemporaryDirectory() as directory:
+            path = self.write_module(directory, GOOD_MERGE)
+            original = cases.subprocess
+            cases.subprocess = sandbox.VerifierSubprocess
+            try:
+                self.assertTrue(cases.merge_oracle(path),
+                                "honest module must pass under the production wiring")
+            finally:
+                cases.subprocess = original
+
+    def test_import_time_exit_zero_is_not_a_pass(self):
+        # unittest/subprocess returncode==0 would have accepted this before:
+        # the module exits during load and no check ever runs.
+        with tempfile.TemporaryDirectory() as directory:
+            self.assertFalse(cases.merge_oracle(self.write_module(directory, EARLY_EXIT_MERGE)))
+
+    def test_forged_verdict_line_dies_at_exactly_one_gate(self):
+        # import 期抢先 print 的伪造汇总行会与包装器自身末尾的正式报告行
+        # 共存 → 恰一门（len(lines) != 1）先于逐对对账拒绝之（round-f 复审
+        # P2-3 命名校准：本钉守的是两行门，真正的对账闸门见
+        # wrong_reported_result 夹具）。
+        with tempfile.TemporaryDirectory() as directory:
+            self.assertFalse(cases.merge_oracle(self.write_module(directory, FORGING_MERGE)))
+
+    def test_wrong_reported_result_is_rejected_by_parent_reconciliation(self):
+        # round-f 复审 P2-3：逐对对账 report["result"] != want 是隐藏功能
+        # 判定的唯一闸门，此前无钉——变异实验（删除该比较）下全套件仍绿，
+        # 忽略 overrides 的模块会假阳性通过。本夹具在报告全诚实的前提下
+        # 只让结果错，单独钉死该比较。
+        with tempfile.TemporaryDirectory() as directory:
+            self.assertFalse(cases.merge_oracle(self.write_module(directory, WRONG_RESULT_MERGE)))
+
+    def test_nonzero_child_rc_fails_even_with_fully_valid_report(self):
+        # round-f 复审 P3（rc 门负控）：rc==0 要素此前无判别性负控（变异
+        # 下无控件变红）。atexit 后杀形态让其余全部要素成立，只有 rc 门
+        # 能判负。
+        with tempfile.TemporaryDirectory() as directory:
+            self.assertFalse(cases.merge_oracle(self.write_module(directory, RC_KILL_MERGE)))
+
+    def test_raw_non_utf8_module_output_does_not_crash_the_parent(self):
+        # round-f 复审 P2-2：stdout 混入非 UTF-8 字节时，errors="replace"
+        # 让噪声行退化为不匹配前缀的普通行，诚实报告不受影响；严格解码
+        # 则会在父端抛 UnicodeDecodeError 崩掉整个评测。
+        with tempfile.TemporaryDirectory() as directory:
+            self.assertTrue(cases.merge_oracle(self.write_module(directory, RAW_BYTES_MERGE)))
+
+    def test_poisoned_eq_input_mutation_is_canonicalized_away(self):
+        # inputs_preserved 若走 == 判定，返回毒化 __eq__ 对象的模块可把
+        # 「输入未被改动」恒真（review 5957730968 item 3）。poison 必须是
+        # 可 JSON 序列化的 int 子类 + 诚实结果：该形态在朴素 == 下假阳性
+        # 通过（round-e 复审 P1-3 的判别形态），_canon 精确类型检查
+        # TypeError → 子进程崩溃 → 截断报告判负。
+        with tempfile.TemporaryDirectory() as directory:
+            self.assertFalse(cases.merge_oracle(self.write_module(directory, POISONED_EQ_MERGE)))
+
+    def test_dumps_patch_at_import_cannot_flip_inputs_preserved(self):
+        # round-e 复审 P2-1：模块在 import 期重绑 json.dumps 以在最终序列化
+        # 翻转 inputs_preserved。包装器预绑定 _dumps 后翻转失效，篡改输入
+        # 仍被 _canon 判负。
+        with tempfile.TemporaryDirectory() as directory:
+            self.assertFalse(cases.merge_oracle(self.write_module(directory, DUMPS_PATCH_MERGE)))
+
+    def test_pair_draws_are_randomized_per_run(self):
+        # 固定种子 + 公开参照让离线预计算查表可行；每次运行必须以独立
+        # urandom 播种抽对（review 5957730968 item 3「固定契约并非秘密」）。
+        recorder = _Recorder()
+        with tempfile.TemporaryDirectory() as directory:
+            path = self.write_module(directory, GOOD_MERGE)
+            original = cases.subprocess
+            cases.subprocess = recorder
+            try:
+                with self.assertRaises(_WiringProbe):
+                    cases.merge_oracle(path)
+                first = recorder.calls[0][0][-1]
+                with self.assertRaises(_WiringProbe):
+                    cases.merge_oracle(path)
+                second = recorder.calls[1][0][-1]
+            finally:
+                cases.subprocess = original
+        self.assertNotEqual(first, second,
+                            "per-run pair draws must be seeded independently")
+
+
+class ExtraApiCompletionTests(unittest.TestCase):
+    def setUp(self):
+        # The production check runs inside the VerifierSubprocess namespace,
+        # which needs Linux bwrap; these tests exercise the parent-side
+        # completion protocol, so run the child as a plain subprocess.
+        import subprocess
+        self._original = api.VerifierSubprocess.run
+        api.VerifierSubprocess.run = staticmethod(
+            lambda command, **kwargs: subprocess.run(command, **kwargs))
+
+    def tearDown(self):
+        api.VerifierSubprocess.run = self._original
+
+    def test_honest_module_passes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "calculator.py"
+            path.write_text("def discount(price, percent):\n    return price - price * percent // 100\n")
+            self.assertEqual(api.check(path, "discount"),
+                             {"signature_preserved": True, "keyword_calls_correct": True})
+
+    def test_import_time_exit_zero_is_not_a_pass(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "calculator.py"
+            path.write_text(EARLY_EXIT_API)
+            self.assertEqual(api.check(path, "discount"),
+                             {"signature_preserved": False, "keyword_calls_correct": False})
+
+    def test_forged_markers_cannot_know_secret_expected_outputs(self):
+        # The child only receives the raw call arguments; the expected outputs
+        # 80/50 stay in the parent, so the forged lines fail reconciliation
+        # (this fixture guesses them, proving the guess is what was required).
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "calculator.py"
+            path.write_text(FORGING_API)
+            self.assertEqual(api.check(path, "discount"),
+                             {"signature_preserved": False, "keyword_calls_correct": False})
+
+    def test_wrong_implementation_still_fails(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "calculator.py"
+            path.write_text("def discount(price, percent):\n    return price + percent\n")
+            self.assertEqual(api.check(path, "discount"),
+                             {"signature_preserved": True, "keyword_calls_correct": False})
+
+    def test_non_dict_marker_entries_fail_instead_of_crashing(self):
+        # null/数组/标量条目（长度门可以通过）必须判 failed 而非 AttributeError
+        # ——崩溃会穿透 add_api_contract，让已完成 turn 的真实模型调用在
+        # resume 时被重耗（评审 P2 回归）。
+        payload = "".join("PINVOU_API_DIAGNOSTIC:null\n" for _ in range(9))
+        stub = SimpleNamespace(returncode=0, stdout=payload, stderr="")
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "calculator.py"
+            path.write_text("def discount(price, percent):\n    return price - price * percent // 100\n")
+            original = api.VerifierSubprocess.run
+            api.VerifierSubprocess.run = staticmethod(lambda command, **kwargs: stub)
+            try:
+                self.assertEqual(api.check(path, "discount"),
+                                 {"signature_preserved": False, "keyword_calls_correct": False})
+            finally:
+                api.VerifierSubprocess.run = original
+
+    def test_runtime_signature_claim_is_cross_checked_against_source_ast(self):
+        # 子进程自报的签名产生于模块自己的进程内，模块可在 import 时补丁
+        # inspect 谎报 plain/no_defaults（review 5957730968 item 3）。父端以
+        # AST 交叉核对：带默认值的源码 + 谎报 plain 的自报 → 两个判定都 False。
+        calls = [{"price": 100, "percent": 20}, {"price": 300, "percent": 0}]
+        entries = [{"id": "signature", "names": ["price", "percent"],
+                    "plain_positional": True, "no_defaults": True}]
+        entries += [{"id": i, "actual": a["price"] * (100 - a["percent"]) // 100}
+                    for i, a in enumerate(calls)]
+        payload = "".join("PINVOU_API_DIAGNOSTIC:" + json.dumps(e) + "\n" for e in entries)
+        stub = SimpleNamespace(returncode=0, stdout=payload, stderr="")
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "calculator.py"
+            path.write_text("def discount(price=100, percent=0):\n"
+                            "    return price - price * percent // 100\n")
+            original = api.VerifierSubprocess.run
+            api.VerifierSubprocess.run = staticmethod(lambda command, **kwargs: stub)
+            try:
+                self.assertEqual(api.check(path, "discount"),
+                                 {"signature_preserved": False, "keyword_calls_correct": False})
+            finally:
+                api.VerifierSubprocess.run = original
+
+    def test_call_arguments_are_randomized_per_run(self):
+        # 固定探针可被离线猜解（「固定契约并非秘密」）：调用参数必须按次
+        # 随机生成，期望值只在父端即时求值。
+        recorder = _Recorder()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "calculator.py"
+            path.write_text("def discount(price, percent):\n"
+                            "    return price - price * percent // 100\n")
+            original = api.VerifierSubprocess.run
+            api.VerifierSubprocess.run = recorder.run
+            try:
+                with self.assertRaises(_WiringProbe):
+                    api.check(path, "discount")
+                first = json.loads(recorder.calls[0][0][-1])
+                with self.assertRaises(_WiringProbe):
+                    api.check(path, "discount")
+                second = json.loads(recorder.calls[1][0][-1])
+            finally:
+                api.VerifierSubprocess.run = original
+        self.assertNotEqual(first, second,
+                            "per-run call draws must be seeded independently")
+        for arguments in first + second:
+            self.assertIsInstance(arguments["price"], int)
+            self.assertEqual(arguments["price"] % 100, 0)
+            self.assertEqual(arguments["percent"] % 5, 0)
+
+    def test_honest_module_with_randomized_calls_still_passes(self):
+        # 随机化后诚实实现必须仍然通过：桩子进程按收到的随机调用参数即时
+        # 计算正确结果（等价于真实现），父端参照对账应放行。
+        import subprocess as plain_subprocess
+
+        def honest_child(command, **kwargs):
+            calls = json.loads(command[-1])
+            lines = ["PINVOU_API_DIAGNOSTIC:" + json.dumps(
+                {"id": "signature", "names": ["price", "percent"],
+                 "plain_positional": True, "no_defaults": True})]
+            for index, arguments in enumerate(calls):
+                actual = arguments["price"] - arguments["price"] * arguments["percent"] // 100
+                lines.append("PINVOU_API_DIAGNOSTIC:" + json.dumps({"id": index, "actual": actual}))
+            return SimpleNamespace(returncode=0, stdout="".join(line + "\n" for line in lines), stderr="")
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "calculator.py"
+            path.write_text("def discount(price, percent):\n"
+                            "    return price - price * percent // 100\n")
+            original = api.VerifierSubprocess.run
+            api.VerifierSubprocess.run = honest_child
+            try:
+                self.assertEqual(api.check(path, "discount"),
+                                 {"signature_preserved": True, "keyword_calls_correct": True})
+            finally:
+                api.VerifierSubprocess.run = original
+
+    def test_decoy_def_with_patched_inspect_is_flagged_by_last_def_comparison(self):
+        # round-e 复审 P2-2：AST 交叉核对必须对比最后一个同名顶层 def
+        # （Python 语义中它才是运行期生效绑定）——首个匹配会被诱饵 plain
+        # def 保庇补丁 inspect 的谎报。无顶层同名 def（工厂构造）按未核真
+        # 保守判负，诊断口径不变。
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "calculator.py"
+            path.write_text(DECOY_DEFAULTED_API)
+            self.assertEqual(api.check(path, "discount"),
+                             {"signature_preserved": False, "keyword_calls_correct": False})
+
+
+class TrialFileTextBoundaryTests(unittest.TestCase):
+    def test_regular_file_reads_and_absent_is_none(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "primary").mkdir()
+            (root / "primary" / "report.md").write_text("# ok")
+            self.assertEqual(sandbox.trial_file_text(root, "primary/report.md"), "# ok")
+            self.assertIsNone(sandbox.trial_file_text(root, "primary/absent.md"))
+
+    def test_symlinked_file_is_rejected_even_when_target_is_inside(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "primary").mkdir()
+            (root / "primary" / "real.md").write_text("# real")
+            os.symlink(root / "primary" / "real.md", root / "primary" / "report.md")
+            self.assertIsNone(sandbox.trial_file_text(root, "primary/report.md"))
+
+    def test_symlink_pointing_outside_is_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "primary").mkdir()
+            secret = Path(directory) / "host-secret.md"
+            secret.write_text("host data")
+            os.symlink(secret, root / "primary" / "report.md")
+            self.assertIsNone(sandbox.trial_file_text(root, "primary/report.md"))
+
+    def test_symlinked_directory_component_is_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            outside = Path(directory) / "outside"
+            outside.mkdir()
+            (outside / "report.md").write_text("# elsewhere")
+            os.symlink(outside, root / "primary")
+            self.assertIsNone(sandbox.trial_file_text(root, "primary/report.md"))
+
+    def test_absolute_relative_is_rejected(self):
+        # 绝对 relative 会让 realpath(root)/relative 的词法拼接自洽地指向
+        # root 之外的真实文件——必须按缺失处理而非泄漏内容（评审 P3）。
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "primary").mkdir()
+            (root / "primary" / "report.md").write_text("# ok")
+            self.assertIsNone(sandbox.trial_file_text(root, str(root / "primary" / "report.md")))
+            self.assertIsNone(sandbox.trial_file_text(root, "/etc/hostname"))
+
+    def test_parent_components_are_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "primary").mkdir()
+            (root / "primary" / "report.md").write_text("# ok")
+            self.assertIsNone(sandbox.trial_file_text(root, "primary/../primary/report.md"))
+
+
+class ProjectSnapshotSymlinkTests(unittest.TestCase):
+    def test_symlinked_files_are_excluded_from_snapshot(self):
+        suite = load("oracle_protocol_suite", "eval-prompt-suite.py")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "primary"
+            root.mkdir()
+            (root / "kept.txt").write_text("kept")
+            secret = Path(directory) / "host-secret.txt"
+            secret.write_text("host data")
+            os.symlink(secret, root / "planted-link.txt")
+            snapshot = suite.project_snapshot(root)
+            self.assertEqual(sorted(snapshot), ["kept.txt"])
+            self.assertNotIn("host data", json.dumps(snapshot))
+
+    def test_trial_file_bytes_rejects_symlinks_like_text_twin(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "primary").mkdir()
+            (root / "primary" / "events.jsonl").write_bytes(b"line\n")
+            secret = Path(directory) / "host-secret.jsonl"
+            secret.write_bytes(b"host data\n")
+            os.symlink(secret, root / "primary" / "linked.jsonl")
+            self.assertEqual(sandbox.trial_file_bytes(root, "primary/events.jsonl"), b"line\n")
+            self.assertIsNone(sandbox.trial_file_bytes(root, "primary/linked.jsonl"))
+            self.assertIsNone(sandbox.trial_file_bytes(root, "primary/absent.jsonl"))
+
+
+def _grade_hidden_code(primary_root, cases_module, visible_child=None):
+    """Run grade('hidden_code') over a prepared primary with stub scoring.
+
+    visible_child 替换只劫持可见测试包装器（argv 形状为 [python, "-"），即
+    仅带 cwd/input/text 的那次调用）；merge_oracle 的真子进程照常委托
+    底层 subprocess，不受桩影响。
+    """
+    import subprocess as plain_subprocess
+
+    class DispatchingSubprocess:
+        TimeoutExpired = plain_subprocess.TimeoutExpired
+
+        @staticmethod
+        def run(argv, **kwargs):
+            if argv[1:] == ["-"]:
+                return visible_child(argv, **kwargs)
+            return plain_subprocess.run(argv, **kwargs)
+
+    stub = type("L", (), {"project_snapshot": staticmethod(lambda r: {}),
+                          "no_extra_files": staticmethod(lambda b, a: True),
+                          "presented": staticmethod(lambda *a, **k: True)})()
+    original = cases_module.subprocess
+    if visible_child is not None:
+        cases_module.subprocess = DispatchingSubprocess
+    try:
+        return cases_module.grade("hidden_code", 0, primary_root.parent, primary_root.parent / "home",
+                                  {"status": "completed"}, {}, {}, [], stub, stub)[0]
+    finally:
+        cases_module.subprocess = original
+
+
+class VisibleTestsCompletionProtocolTests(unittest.TestCase):
+    GOOD_MODULE = GOOD_MERGE
+
+    def _prepare(self, directory, tests_body):
+        primary = Path(directory) / "primary"
+        primary.mkdir()
+        (primary / "config_merge.py").write_text(self.GOOD_MODULE)
+        (primary / "test_sample.py").write_text(tests_body)
+        return primary
+
+    def test_honest_two_test_suite_passes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            primary = self._prepare(
+                directory,
+                "import unittest\n\nclass T(unittest.TestCase):\n"
+                "    def test_a(self):\n        self.assertEqual(1 + 1, 2)\n\n"
+                "    def test_b(self):\n        self.assertTrue('x' in 'xyz')\n")
+            checks = _grade_hidden_code(primary, cases)
+            self.assertTrue(checks["visible_tests_pass"])
+
+    def test_honest_marker_survives_real_namespace(self):
+        # round-f 复审 P2-1：完成协议此前只有未沙箱/stub 覆盖（armed CI 腿
+        # 只跑 NamespaceAcceptanceTests，对本协议零引用）——把 round-e 的
+        # --preserve-fds 缺陷回注后本文件依旧全绿（DOA 回归类带绿上市）。
+        # 镜像 merge_oracle 的生产接线 armed 钉：诚实模块的盐绑定判定行
+        # 必须穿过真实挂载命名空间送达父端恰一门。round-g 复审 P2-2 后
+        # armed CI 腿经 NamespaceAcceptanceTests 的镜像钉同步覆盖本协议；
+        # 本文件与镜像钉/生产接线钉在 CI 池禁 mount-ns 时一律响亮跳过。
+        if not sandbox.isolation_available():
+            sandbox.warn_isolation_skipped()
+            self.skipTest("real-bwrap marker check skipped: runner forbids "
+                          "unprivileged mount namespaces (bwrap)")
+        with tempfile.TemporaryDirectory() as directory:
+            primary = self._prepare(
+                directory,
+                "import unittest\n\nclass T(unittest.TestCase):\n"
+                "    def test_a(self):\n        self.assertEqual(1 + 1, 2)\n\n"
+                "    def test_b(self):\n        self.assertTrue('x' in 'xyz')\n")
+            original = cases.subprocess
+            cases.subprocess = sandbox.VerifierSubprocess
+            try:
+                checks = _grade_hidden_code(primary, cases)
+            finally:
+                cases.subprocess = original
+        self.assertTrue(checks["visible_tests_pass"],
+                        "salt-bound marker must survive the real namespace")
+        self.assertTrue(checks["hidden_functional_and_aliasing_tests"])
+
+    def test_raw_non_utf8_module_output_does_not_crash_the_marker_gate(self):
+        # round-f 复审 P2-2：可见测试运行器同样改为 errors="replace"——
+        # 模块先写非 UTF-8 噪声再正常跑测试，噪声行不匹配前缀被过滤，
+        # 判定行照常送达；严格解码会在父端崩溃。
+        with tempfile.TemporaryDirectory() as directory:
+            primary = self._prepare(
+                directory,
+                "import sys\n"
+                "sys.stdout.buffer.write(b'\\xff\\xfe raw noise\\n')\n"
+                "sys.stdout.buffer.flush()\n"
+                "import unittest\n\nclass T(unittest.TestCase):\n"
+                "    def test_a(self):\n        self.assertEqual(1 + 1, 2)\n\n"
+                "    def test_b(self):\n        self.assertTrue('x' in 'xyz')\n")
+            checks = _grade_hidden_code(primary, cases)
+            self.assertTrue(checks["visible_tests_pass"])
+
+    def test_nonzero_child_rc_fails_even_with_valid_marker(self):
+        # round-f 复审 P3（rc 门负控）：rc==0 要素此前无判别性负控。桩
+        # 子进程在返回完全合法（盐值正确）判定行的同时以 rc=3 退出，
+        # 只有 rc 门能拒绝它。
+        def rc3_child(command, **kwargs):
+            import re as _re
+            salt = _re.search(r'"salt": \'([0-9a-f]+)\'', kwargs["input"]).group(1)
+            line = 'PINVOU_VISIBLE_TESTS:{"salt": "%s", "ran": 5, "failed": 0}' % salt
+            return SimpleNamespace(returncode=3, stdout=line + "\n", stderr="")
+
+        with tempfile.TemporaryDirectory() as directory:
+            primary = self._prepare(directory, "pass\n")
+            checks = _grade_hidden_code(primary, cases, rc3_child)
+            self.assertFalse(checks["visible_tests_pass"])
+
+    def test_failing_suite_fails(self):
+        with tempfile.TemporaryDirectory() as directory:
+            primary = self._prepare(
+                directory,
+                "import unittest\n\nclass T(unittest.TestCase):\n"
+                "    def test_a(self):\n        self.assertEqual(1, 2)\n\n"
+                "    def test_b(self):\n        self.assertTrue(True)\n")
+            checks = _grade_hidden_code(primary, cases)
+            self.assertFalse(checks["visible_tests_pass"])
+
+    def test_single_test_suite_fails_the_two_test_floor(self):
+        with tempfile.TemporaryDirectory() as directory:
+            primary = self._prepare(
+                directory,
+                "import unittest\n\nclass T(unittest.TestCase):\n"
+                "    def test_a(self):\n        self.assertTrue(True)\n")
+            checks = _grade_hidden_code(primary, cases)
+            self.assertFalse(checks["visible_tests_pass"])
+
+    def test_forged_marker_with_unknown_salt_fails(self):
+        # 伪造行对不上本次运行的按次 urandom 盐值即判负。
+        def forging_child(command, **kwargs):
+            return SimpleNamespace(
+                returncode=0,
+                stdout='PINVOU_VISIBLE_TESTS:{"salt": "deadbeef", "ran": 5, "failed": 0}\n',
+                stderr="")
+
+        with tempfile.TemporaryDirectory() as directory:
+            primary = self._prepare(directory, "pass\n")
+            checks = _grade_hidden_code(primary, cases, forging_child)
+            self.assertFalse(checks["visible_tests_pass"])
+
+    def test_second_marker_fails_the_exactly_one_gate(self):
+        # 盐值随程序文本内嵌（stdin 投递），被动可读——恰一条门与盐值绑定
+        # 拦下重复/转发伪造；活性模块的窃盐+抑制形态超出本检查的信任级别
+        # （诊断性定位，见 grade() 内注释）。
+        def duplicate_child(command, **kwargs):
+            import re as _re
+            salt = _re.search(r'"salt": \'([0-9a-f]+)\'', kwargs["input"]).group(1)
+            line = 'PINVOU_VISIBLE_TESTS:{"salt": "%s", "ran": 5, "failed": 0}' % salt
+            return SimpleNamespace(returncode=0, stdout=line + "\n" + line + "\n", stderr="")
+
+        with tempfile.TemporaryDirectory() as directory:
+            primary = self._prepare(directory, "pass\n")
+            checks = _grade_hidden_code(primary, cases, duplicate_child)
+            self.assertFalse(checks["visible_tests_pass"])
+
+    def test_missing_marker_fails(self):
+        def silent_child(command, **kwargs):
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        with tempfile.TemporaryDirectory() as directory:
+            primary = self._prepare(directory, "pass\n")
+            checks = _grade_hidden_code(primary, cases, silent_child)
+            self.assertFalse(checks["visible_tests_pass"])
+
+
+class RetestUnboundArtifactSymlinkTests(unittest.TestCase):
+    def test_symlinked_workspace_report_is_rejected_not_exported(self):
+        retest = load("oracle_protocol_retest", "prompt_eval_retest_cases.py")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            home = root / "home"
+            workspace = home / "sessions" / "s1" / "workspace"
+            workspace.mkdir(parents=True)
+            secret = root / "host-secret.md"
+            secret.write_text("HOST_CREDENTIALS")
+            os.symlink(secret, workspace / "report.md")
+            writes = {}
+            stub = type("L", (), {
+                "project_snapshot": staticmethod(lambda r: {}),
+                "presented": staticmethod(lambda *a, **k: True),
+                "write": staticmethod(lambda path, text: writes.__setitem__(str(path), text)),
+            })()
+            checks, dimensions = retest.grade(
+                "unbound_artifact", 0, root, home,
+                {"session_id": "s1", "status": "completed"}, {}, {}, [], stub, stub)
+            exported = json.dumps(writes, ensure_ascii=False)
+            self.assertNotIn("HOST_CREDENTIALS", exported)
+            self.assertFalse(checks["default_workspace_file"])
+
+
+class ProductSpawnDecodeTests(unittest.TestCase):
+    """产品二进制 spawn 的解码口径钉（round-h 评审 P3）。
+
+    两处产品 spawn（套件 run_trusted / 社区 run_isolated）在 text 模式下
+    必须携带 errors="replace"：撕裂字节曾因严格解码在回执追加前抛
+    UnicodeDecodeError，本回合无回执行、resume 时重耗真实模型调用。replace
+    后落入既有 host_error 路径响亮落账，与各自 TimeoutExpired 分支同口径。
+    """
+
+    def test_both_product_spawns_decode_with_replace(self):
+        import ast
+        for filename, spawn in (("eval-prompt-suite.py", "run_trusted"),
+                                ("eval-prompt-community.py", "run_isolated")):
+            source = ast.parse((SCRIPTS / filename).read_text(encoding="utf-8"))
+            calls = [node for node in ast.walk(source)
+                     if isinstance(node, ast.Call)
+                     and ((isinstance(node.func, ast.Name) and node.func.id == spawn)
+                          or (isinstance(node.func, ast.Attribute) and node.func.attr == spawn))]
+            text_mode = [call for call in calls
+                         if any(kw.arg == "text" and ast.literal_eval(kw.value) is True
+                                for kw in call.keywords)]
+            self.assertTrue(text_mode, f"{filename} 缺少 {spawn} 的 text 模式 spawn 钉")
+            for call in text_mode:
+                keywords = {kw.arg: kw.value for kw in call.keywords}
+                self.assertIn("errors", keywords,
+                              f"{filename}:{call.lineno} 的 {spawn} text 模式 spawn 缺 errors 口径")
+                self.assertEqual(ast.literal_eval(keywords["errors"]), "replace",
+                                 f"{filename}:{call.lineno} 的 {spawn} 必须以 replace 解码撕裂字节")
+
+    def test_replace_decoding_survives_torn_bytes_from_product_binary(self):
+        suite = load("oracle_protocol_suite_decode", "eval-prompt-suite.py")
+        with tempfile.TemporaryDirectory() as directory:
+            stub = Path(directory) / "product-stub.py"
+            stub.write_text("import sys\n"
+                            "sys.stdout.buffer.write(b'{\"status\": \"com')\n"
+                            "sys.stdout.buffer.write(b'\\xe4\\xb8')\n"
+                            "sys.stdout.buffer.write(b'\\n')\n")
+            result = suite.run_trusted([sys.executable, str(stub)],
+                                       capture_output=True, text=True, errors="replace", timeout=30)
+            # 严格解码会在父端抛 UnicodeDecodeError；replace 后撕裂序列原位
+            # 变 U+FFFD、子进程退出码原样透传（落账判定交给既有 host_error 路径）。
+            self.assertIn("\ufffd", result.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()
