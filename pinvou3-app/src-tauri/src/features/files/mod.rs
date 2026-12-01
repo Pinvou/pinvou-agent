@@ -1,6 +1,7 @@
 pub mod attachment_upload;
 pub mod file_ingest;
 pub(crate) mod file_watcher;
+pub(crate) mod limits;
 mod platform;
 
 /// Hard read bound for artifact TEXT files, shared by the viewer lane

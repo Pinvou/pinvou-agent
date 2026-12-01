@@ -24,6 +24,12 @@ pub use search::{SearchCredential, SearchPrefs, SearchProvider};
 /// `models show --reveal-key` placeholder) cannot drift apart.
 pub const MODEL_API_KEY_ENV_OVERRIDE: &str = "DEEPSEEK_API_KEY";
 
+/// Receipt value stamped by [`UserPrefs::record_explicit_model_context_selection`]:
+/// marks the entry as a deliberate user context-field choice (as opposed to a
+/// background repair receipt), so a later capability probe can never silently
+/// overwrite a freshly confirmed limit.
+const EXPLICIT_MODEL_CONTEXT_SELECTION: &str = "user-context-choice-v1";
+
 /// 密封的凭据状态机字段访问:`SavedModel` 与 `SearchCredential` 的凭据字段
 /// 同构(`api_key` / `credential_ref` / `credential_state` / `has_secret` /
 /// `credential_action`),字段访问由各结构体提供,状态迁移逻辑见
@@ -415,6 +421,66 @@ impl<'de> Deserialize<'de> for ImageCapabilityOverride {
     }
 }
 
+/// Stable, source-aware model selection used by global defaults and session
+/// bindings. The saved-model id is deliberately a stable [`SavedModel`] id:
+/// a runtime route carrier must never be conflated with the user's choice
+/// record, so the reference survives rename/reorder of the list.
+///
+/// 闭源同步注记:闭源侧另有 `ACCOUNT_PLATFORM` 源(账户平台目录模型),开源侧
+/// 不存在账户平台,故仅保留 `LOCAL_CONFIG` 一臂;旧字符串(裸 SavedModel id)
+/// 经兼容反序列化层统一折叠为 `LOCAL_CONFIG`。
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(tag = "source", rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ModelSelectionRef {
+    LocalConfig { saved_model_id: String },
+}
+
+impl<'de> Deserialize<'de> for ModelSelectionRef {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(tag = "source", rename_all = "SCREAMING_SNAKE_CASE")]
+        enum CurrentRef {
+            LocalConfig { saved_model_id: String },
+        }
+
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum CompatibleRef {
+            Current(CurrentRef),
+            /// Legacy settings/session files store the plain saved-model id.
+            LegacySavedModelId(String),
+        }
+
+        Ok(match CompatibleRef::deserialize(deserializer)? {
+            CompatibleRef::Current(CurrentRef::LocalConfig { saved_model_id }) => {
+                Self::LocalConfig { saved_model_id }
+            }
+            CompatibleRef::LegacySavedModelId(saved_model_id) => {
+                Self::LocalConfig { saved_model_id }
+            }
+        })
+    }
+}
+
+impl ModelSelectionRef {
+    pub fn local(saved_model_id: impl Into<String>) -> Self {
+        Self::LocalConfig {
+            saved_model_id: saved_model_id.into(),
+        }
+    }
+
+    /// The concrete [`SavedModel`] id this reference resolves against.
+    /// Session sidecars use it to keep the legacy string shape on disk.
+    pub fn runtime_saved_model_id(&self) -> &str {
+        match self {
+            Self::LocalConfig { saved_model_id } => saved_model_id,
+        }
+    }
+}
+
 /// `auth_mode` 手改容错:非字符串 JSON 值(数字/布尔/数组/对象/null)一律按
 /// 未声明(None)处理,而不是让整份 settings.json 解析失败——解析失败会退化到
 /// 默认快照,下一次 `update_transaction` 落盘时会把默认快照+本次改动写回磁盘,
@@ -501,6 +567,20 @@ pub struct SavedModel {
     /// 替换。serde 默认 false 且 false 不落盘，存量文件零扰动。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub first_run_synthesized: bool,
+    /// Incoming editor intent only: the context-window field was not edited,
+    /// so the persisted value (possibly raised by a verified background
+    /// repair) wins over the stale editor snapshot. An edited field keeps its
+    /// explicit value, including a deliberate downgrade. Cleared before
+    /// persisting.
+    #[serde(default, skip_serializing)]
+    pub preserve_context_window_tokens: bool,
+    /// Incoming explicit context-field edit. Distinct from an omitted legacy
+    /// field or a machine-created default; never persisted or returned to clients.
+    #[serde(default, skip_serializing)]
+    pub context_window_edit_requested: bool,
+    /// Incoming composer intent: update only reasoning effort on the latest row.
+    #[serde(default, skip_serializing)]
+    pub reasoning_effort_only: bool,
 }
 
 /// Frozen snapshot of the pre-#622 route predicates for the one-time
@@ -987,9 +1067,26 @@ pub struct AdvancedPrefs {
     /// (见 `UserPrefs::migrate_models`),把旧 model_preset+custom_* 合成一条。
     #[serde(default)]
     pub saved_models: Vec<SavedModel>,
+    /// 一次性修正确认回执（历史键名沿闭源 settings.json 布局）：既承载后台
+    /// 对 32K 陈旧默认的已验证修复，也承载用户显式上下文字段选择回执
+    /// （[`record_explicit_model_context_selection`]）。与模型列表同区存放，
+    /// 让有意的上下文窗限制在重启/升级后仍然存活。
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub model_store_context_repairs: std::collections::BTreeMap<String, String>,
     /// 全局默认/当前激活模型 id(新建会话继承它)。None = 回退列表首条。
     #[serde(default)]
     pub active_model_id: Option<String>,
+    /// Source-aware default inherited by blank new sessions. This is the
+    /// authority; `active_model_id` remains a compatibility mirror for older
+    /// clients and scheduled-task code.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model_ref: Option<ModelSelectionRef>,
+    /// Opaque per-save identity of the current typed default: even
+    /// reselecting the same default is a new intent, so a stale snapshot
+    /// carrying an older revision must never be treated as describing the
+    /// live default. 开源侧无账户平台目录退休守卫，仅作设置补丁的携带字段。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub(crate) default_model_selection_revision: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1241,6 +1338,11 @@ fn default_global_shortcut_accelerator() -> String {
 pub struct UserPrefs {
     /// Native model-call recovery limits; old settings retain bounded defaults.
     pub model_rate_limit_retry: deepseek_tui::config::RateLimitRetryPolicy,
+    /// Version 1 stores source-aware global and per-session model references
+    /// ([`ModelSelectionRef`]). 0 = pre-typed-selection file where the bare
+    /// `advanced.active_model_id` string is the only default carrier; the
+    /// one-time `migrate_model_selection_ref` stamps it to 1 on first load.
+    pub model_selection_schema_version: u32,
     pub theme: Theme,
     /// Color-scheme preference: `system` follows the OS (decided by the
     /// frontend, light when undeterminable), light/dark are explicit picks.
@@ -1545,6 +1647,7 @@ impl UserPrefs {
         let local_thinking_default_migrated = !prefs.local_thinking_default_migrated;
         prefs.migrate_legacy_local_thinking_default();
         prefs.migrate_models();
+        let model_selection_migration_changed = prefs.migrate_model_selection_ref();
         prefs.normalize_saved_model_metadata();
         // deferred_search_deletes is intentionally ignored here: a Delete
         // action never reaches disk through the app's own flows
@@ -1560,6 +1663,7 @@ impl UserPrefs {
         // `pre_normalize_saved_models`).
         let saved_models_changed = prefs.advanced.saved_models != pre_normalize_saved_models;
         let normalization_changed = minimax_endpoint_changed
+            || model_selection_migration_changed
             || local_model_alias_changed
             || local_output_sentinel_changed
             || saved_models_changed
@@ -1927,6 +2031,9 @@ impl UserPrefs {
             has_secret: false,
             credential_action: None,
             first_run_synthesized: !legacy_custom,
+            preserve_context_window_tokens: false,
+            context_window_edit_requested: false,
+            reasoning_effort_only: false,
         });
         self.advanced.saved_models[0].normalize_alias();
         self.advanced.saved_models[0].normalize_route_limits();
@@ -2202,6 +2309,54 @@ impl UserPrefs {
         self.advanced.saved_models.iter().find(|m| m.id == id)
     }
 
+    /// Resolves a typed selection into the concrete runtime SavedModel without
+    /// mutating the global built-in route carrier.
+    pub fn resolve_model_ref(&self, selection: &ModelSelectionRef) -> Option<SavedModel> {
+        match selection {
+            ModelSelectionRef::LocalConfig { saved_model_id } => {
+                self.model_by_id(saved_model_id).cloned()
+            }
+        }
+    }
+
+    /// Updates the source-aware default and its legacy `active_model_id`
+    /// mirror atomically in the caller's settings transaction.
+    pub fn set_default_model_ref(&mut self, selection: ModelSelectionRef) -> Result<(), String> {
+        if self.resolve_model_ref(&selection).is_none() {
+            return Err("model selection reference is invalid".to_string());
+        }
+        match &selection {
+            ModelSelectionRef::LocalConfig { saved_model_id } => {
+                self.advanced.active_model_id = Some(saved_model_id.clone());
+            }
+        }
+        self.advanced.default_model_ref = Some(selection);
+        self.advanced.default_model_selection_revision = uuid::Uuid::new_v4().to_string();
+        self.model_selection_schema_version = 1;
+        Ok(())
+    }
+
+    /// One-time migration from the legacy bare-string default
+    /// (`advanced.active_model_id`) to the source-aware
+    /// [`AdvancedPrefs::default_model_ref`]. Existing SavedModels are never
+    /// rewritten or removed; an active id that no longer resolves migrates to
+    /// "no typed default" (the legacy first-record fallback keeps applying).
+    pub(crate) fn migrate_model_selection_ref(&mut self) -> bool {
+        if self.model_selection_schema_version >= 1 {
+            return false;
+        }
+        if self.advanced.default_model_ref.is_none() {
+            self.advanced.default_model_ref = self
+                .advanced
+                .active_model_id
+                .clone()
+                .filter(|active_id| self.model_by_id(active_id).is_some())
+                .map(ModelSelectionRef::local);
+        }
+        self.model_selection_schema_version = 1;
+        true
+    }
+
     /// 增或改(按 id)一条模型。返回实际保留的记录 id。
     ///
     /// 冲突语义（review P2）：incoming id 命中=原地更新（用户显式选择的记
@@ -2246,9 +2401,35 @@ impl UserPrefs {
         Ok(id)
     }
 
-    /// 删一条模型;若删的是当前 active,回退到列表首条。
+    /// New clients identify actual context-field edits explicitly. Remember the
+    /// choice even before a legacy store route has acquired its card association,
+    /// so an in-flight capability probe cannot replace a freshly confirmed 32K.
+    pub fn record_explicit_model_context_selection(&mut self, id: &str) {
+        self.advanced
+            .model_store_context_repairs
+            .insert(id.to_owned(), EXPLICIT_MODEL_CONTEXT_SELECTION.to_owned());
+    }
+
+    pub fn has_explicit_model_context_selection(&self, id: &str) -> bool {
+        self.advanced
+            .model_store_context_repairs
+            .get(id)
+            .is_some_and(|receipt| receipt == EXPLICIT_MODEL_CONTEXT_SELECTION)
+    }
+
+    /// 删除用户模型；删除当前 typed 默认配置时清空默认引用，不自动另选。
     pub fn remove_model(&mut self, id: &str) {
         self.advanced.saved_models.retain(|m| m.id != id);
+        self.advanced.model_store_context_repairs.remove(id);
+        let removed_default = matches!(
+            self.advanced.default_model_ref.as_ref(),
+            Some(ModelSelectionRef::LocalConfig { saved_model_id }) if saved_model_id == id
+        );
+        if removed_default {
+            self.advanced.default_model_ref = None;
+            self.advanced.active_model_id = None;
+            return;
+        }
         if self.advanced.active_model_id.as_deref() == Some(id) {
             self.advanced.active_model_id =
                 self.advanced.saved_models.first().map(|m| m.id.clone());
@@ -2525,6 +2706,9 @@ mod tests {
             has_secret: false,
             credential_action: None,
             first_run_synthesized: false,
+            preserve_context_window_tokens: false,
+            context_window_edit_requested: false,
+            reasoning_effort_only: false,
         };
         let mut prefs = UserPrefs::default();
         prefs.advanced.saved_models.clear();
@@ -3923,6 +4107,9 @@ mod tests {
             has_secret: false,
             credential_action: None,
             first_run_synthesized: false,
+            preserve_context_window_tokens: false,
+            context_window_edit_requested: false,
+            reasoning_effort_only: false,
         });
         prefs.advanced.active_model_id = Some("local-model".into());
         let settings_path = super::super::paths::settings_path();
@@ -4281,6 +4468,9 @@ mod tests {
             has_secret: false,
             credential_action: None,
             first_run_synthesized: false,
+            preserve_context_window_tokens: false,
+            context_window_edit_requested: false,
+            reasoning_effort_only: false,
         };
 
         for spelling in [
@@ -4412,6 +4602,9 @@ mod tests {
             has_secret: false,
             credential_action: None,
             first_run_synthesized: false,
+            preserve_context_window_tokens: false,
+            context_window_edit_requested: false,
+            reasoning_effort_only: false,
         };
         local.normalize_route_limits();
         assert_eq!(
@@ -4514,6 +4707,9 @@ mod tests {
             has_secret: false,
             credential_action: None,
             first_run_synthesized: false,
+            preserve_context_window_tokens: false,
+            context_window_edit_requested: false,
+            reasoning_effort_only: false,
         };
         let mut invalid = base.clone();
         invalid.reasoning_effort = Some("turbo".into());
@@ -4723,6 +4919,9 @@ mod tests {
             has_secret: false,
             credential_action: None,
             first_run_synthesized: false,
+            preserve_context_window_tokens: false,
+            context_window_edit_requested: false,
+            reasoning_effort_only: false,
         });
 
         let model = prefs.model_by_id("glm-coding").expect("coding model");
@@ -4764,6 +4963,9 @@ mod tests {
             has_secret: false,
             credential_action: None,
             first_run_synthesized: false,
+            preserve_context_window_tokens: false,
+            context_window_edit_requested: false,
+            reasoning_effort_only: false,
         });
 
         let model = prefs.model_by_id("glm-api").expect("glm model");
@@ -4810,6 +5012,9 @@ mod tests {
             has_secret: false,
             credential_action: None,
             first_run_synthesized: false,
+            preserve_context_window_tokens: false,
+            context_window_edit_requested: false,
+            reasoning_effort_only: false,
         });
 
         let model = prefs.model_by_id("minimax-api").expect("minimax model");
@@ -4846,6 +5051,9 @@ mod tests {
                 has_secret: false,
                 credential_action: None,
                 first_run_synthesized: false,
+                preserve_context_window_tokens: false,
+                context_window_edit_requested: false,
+                reasoning_effort_only: false,
             };
             model.auth_mode = auth_mode.map(str::to_string);
             let _ = prefs.upsert_model(model);
@@ -4915,6 +5123,9 @@ mod tests {
                 has_secret: false,
                 credential_action: None,
                 first_run_synthesized: false,
+                preserve_context_window_tokens: false,
+                context_window_edit_requested: false,
+                reasoning_effort_only: false,
             };
             model.auth_mode = auth_mode.map(str::to_string);
             let _ = prefs.upsert_model(model);
@@ -4971,6 +5182,9 @@ mod tests {
                 has_secret: false,
                 credential_action: None,
                 first_run_synthesized: false,
+                preserve_context_window_tokens: false,
+                context_window_edit_requested: false,
+                reasoning_effort_only: false,
             };
             model.auth_mode = auth_mode.map(str::to_string);
             let _ = prefs.upsert_model(model);
@@ -5029,6 +5243,9 @@ mod tests {
                 has_secret: false,
                 credential_action: None,
                 first_run_synthesized: false,
+                preserve_context_window_tokens: false,
+                context_window_edit_requested: false,
+                reasoning_effort_only: false,
             };
             model.auth_mode = Some(" No-Auth ".into());
             prefs.advanced.saved_models.push(model);
@@ -5090,6 +5307,9 @@ mod tests {
                 has_secret: false,
                 credential_action: None,
                 first_run_synthesized: false,
+                preserve_context_window_tokens: false,
+                context_window_edit_requested: false,
+                reasoning_effort_only: false,
             };
             prefs.advanced.saved_models.push(model);
             prefs.advanced.active_model_id = None;
@@ -5188,6 +5408,9 @@ mod tests {
             has_secret: false,
             credential_action: None,
             first_run_synthesized: false,
+            preserve_context_window_tokens: false,
+            context_window_edit_requested: false,
+            reasoning_effort_only: false,
         });
         prefs.advanced.active_model_id = Some("minimax-api".into());
         let path = super::super::paths::settings_path();
@@ -5248,6 +5471,9 @@ mod tests {
                 has_secret: false,
                 credential_action: None,
                 first_run_synthesized: false,
+                preserve_context_window_tokens: false,
+                context_window_edit_requested: false,
+                reasoning_effort_only: false,
             });
             prefs.advanced.saved_models.push(SavedModel {
                 auth_mode: None,
@@ -5273,6 +5499,9 @@ mod tests {
                 has_secret: false,
                 credential_action: None,
                 first_run_synthesized: false,
+                preserve_context_window_tokens: false,
+                context_window_edit_requested: false,
+                reasoning_effort_only: false,
             });
             prefs.advanced.active_model_id = Some("legacy-local".into());
             let path = super::super::paths::settings_path();
@@ -5366,6 +5595,9 @@ mod tests {
                 has_secret: false,
                 credential_action: None,
                 first_run_synthesized: false,
+                preserve_context_window_tokens: false,
+                context_window_edit_requested: false,
+                reasoning_effort_only: false,
             });
             prefs.advanced.saved_models.push(SavedModel {
                 auth_mode: None,
@@ -5391,6 +5623,9 @@ mod tests {
                 has_secret: false,
                 credential_action: None,
                 first_run_synthesized: false,
+                preserve_context_window_tokens: false,
+                context_window_edit_requested: false,
+                reasoning_effort_only: false,
             });
             prefs.advanced.saved_models.push(SavedModel {
                 auth_mode: None,
@@ -5421,6 +5656,9 @@ mod tests {
                 has_secret: false,
                 credential_action: None,
                 first_run_synthesized: false,
+                preserve_context_window_tokens: false,
+                context_window_edit_requested: false,
+                reasoning_effort_only: false,
             });
             prefs.advanced.active_model_id = Some("k31-official".into());
             let path = super::super::paths::settings_path();
@@ -5521,6 +5759,9 @@ mod tests {
             has_secret: false,
             credential_action: None,
             first_run_synthesized: false,
+            preserve_context_window_tokens: false,
+            context_window_edit_requested: false,
+            reasoning_effort_only: false,
         });
         prefs.advanced.active_model_id = Some("local-model".into());
         prefs
@@ -5563,6 +5804,9 @@ mod tests {
             has_secret: false,
             credential_action: None,
             first_run_synthesized: false,
+            preserve_context_window_tokens: false,
+            context_window_edit_requested: false,
+            reasoning_effort_only: false,
         }
     }
 
@@ -5840,6 +6084,9 @@ mod tests {
             has_secret: false,
             credential_action: None,
             first_run_synthesized: false,
+            preserve_context_window_tokens: false,
+            context_window_edit_requested: false,
+            reasoning_effort_only: false,
         });
         prefs.advanced.active_model_id = Some("m2".into());
         prefs.remove_model("m2");
@@ -6871,6 +7118,9 @@ mod tests {
             has_secret: false,
             credential_action: None,
             first_run_synthesized: false,
+            preserve_context_window_tokens: false,
+            context_window_edit_requested: false,
+            reasoning_effort_only: false,
         });
         prefs.refresh_credential_states_with_store(&FallbackStore);
         assert_eq!(

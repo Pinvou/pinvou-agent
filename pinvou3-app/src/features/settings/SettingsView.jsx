@@ -667,8 +667,6 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
       // 让已显示的结果不再描述当前输入,清掉避免误读。
       // eslint-disable-next-line react-hooks/set-state-in-effect -- 失效清空是这条 effect 的全部目的;依赖即输入本身,不构成级联循环
       useEffect(() => { setTestResult(null); }, [apiKey, noAuth, keyAction]);
-      const [detecting, setDetecting] = useState(false);
-      const [detectResult, setDetectResult] = useState(null); // { candidates } | { error } | null
       const [localDetecting, setLocalDetecting] = useState(false);
       const [localDetectResult, setLocalDetectResult] = useState(null);
       // In-flight row key (row.key) for local candidate row adds: drives the
@@ -1101,7 +1099,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
           provider_kind: providerKind || null,
           vendor: vendor || null,
           endpoint_mode: endpointMode || null,
-          auth_mode: noAuthActive ? 'none' : null,
+          auth_mode: !isLocalPreset && !isCodingPlan && noAuth ? 'none' : null,
           image_capability_override: imageCapability || 'pinvou',
           vision_model_id: null,
           reasoning_effort: null,
@@ -1398,61 +1396,6 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
           setImageTestResult({ status: 'error', verified: false, summary: String(e && e.message ? e.message : e), httpStatus: null });
         }
         finally { setImageTesting(false); }
-      }
-      // 探测本机 vLLM：只扫 127.0.0.1/localhost 的 8000-8002，探到唯一可用实例直接自动填充。
-      function applyCandidate(c) {
-        if (!c) return;
-        // 优先填充已加载的模型：Ollama/LM Studio 的列表含全部已下载模型，
-        // 选未加载的模型 = 首次推理时由框架 JIT 静默载入内存（可能几十 GB）。
-        const entries = Array.isArray(c.models) && c.models.length
-          ? c.models.map(m => (typeof m === 'string' ? { id: m, loaded: null } : m))
-          : [];
-        const preferred = entries.find(e => e && e.id && e.loaded === true)
-          || entries.find(e => e && e.id && e.loaded == null);
-        const modelId = preferred ? preferred.id : (c.model || '');
-        if (c.base_url) setBaseUrl(c.base_url);
-        if (modelId) { setModel(modelId); if (!name.trim()) setName(modelId); }
-        // 与手输模型 ID 同口径:检测回填是显式换模型,未手动改过档位时按标注预填。
-        if (!imageCapabilityTouched) setImageCapability(imageCapabilityForCatalogModel(modelId || ''));
-        setApiKey('');
-        setKeyAction(initial.__new ? 'replace' : 'keep_existing');
-      }
-      async function handleDetect() {
-        if (!canSetUpLocalModel || !bridge.available || detecting) return;
-        // macOS/Windows 后端无 discover_local_vllm 命令(已 cfg linux),
-        // 此处非 Linux 直接返回,避免 invoke 不存在的命令 reject 报错。
-        if (!bridge.available || detecting) return;
-        if (!localVllmSupported) return;
-        setDetecting(true); setDetectResult(null); setTestResult(null);
-        try {
-          const result = await bridge.vllm.discoverLocalVllm({
-            currentBaseUrl: baseUrl.trim() || null,
-            savedBaseUrl: initial.base_url || null,
-          });
-          const online = ((result && result.candidates) || []).filter(c => c.status !== 'offline');
-          setDetectResult({ candidates: online });
-          // 唯一可用实例直接填充——但只自动填充"已加载"的模型。Ollama/LM Studio
-          // 的列表接口返回全部已下载模型，JIT 机制下选未加载模型 = 首次推理时
-          // 静默载入内存（可能是几十 GB），必须交给用户显式选择。
-          if (online.length === 1) {
-            const c = online[0];
-            const entries = Array.isArray(c.models) && c.models.length
-              ? c.models.map(m => (typeof m === 'string' ? { id: m, loaded: null } : m))
-              : (c.model ? [{ id: c.model, loaded: null }] : []);
-            const loadedEntry = entries.find(e => e && e.id && e.loaded === true);
-            if (loadedEntry) applyCandidate({ base_url: c.base_url, model: loadedEntry.id });
-          }
-        } catch (e) {
-          setDetectResult({ error: String(e) });
-        } finally {
-          setDetecting(false);
-        }
-      }
-      function vllmStatusLabel(status) {
-        if (status === 'busy') return t.vllmDetectBusy;
-        if (status === 'ready') return t.vllmDetectReady;
-        if (status === 'mismatch') return t.vllmDetectMismatch;
-        return t.vllmDetectOffline;
       }
       const isLocalPreset = preset === 'local_vllm';
       const showCodingPlanModelField = !isLocalPreset && isCodingPlan;
@@ -2623,31 +2566,6 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
                     </div>
                   )}
                 </section>
-              )}
-              {preset === 'local_vllm' && detectResult && (
-                <div className={`rounded-xl border p-3 space-y-2 border-[#E0E3E7] bg-[#F8F9FB] dark:border-[#333537] dark:bg-[#131314]`}>
-                  {detectResult.error ? (
-                    <span className={`text-[12px] text-[#C5221F] dark:text-[#F28B82]`}>{t.vllmDetectError(detectResult.error)}</span>
-                  ) : detectResult.candidates.length === 0 ? (
-                    <span className={`text-[12px] text-[#5F6368] dark:text-[#9AA0A6]`}>{t.vllmDetectNone}</span>
-                  ) : (
-                    <>
-                      <span className={`text-[12px] text-[#137333] dark:text-[#93D5A6]`}>{t.vllmDetectFound(detectResult.candidates.length)}</span>
-                      {detectResult.candidates.map(c => (
-                        <button type="button" key={c.base_url} onClick={() => applyCandidate(c)}
-                          className={`w-full text-left rounded-lg border px-3 py-2 transition-colors border-[#E0E3E7] hover:bg-[#F0F4F9] dark:border-[#333537] dark:hover:bg-[#2A2B2D]`}>
-                          <div className={`text-[13px] truncate text-[#1F1F1F] dark:text-[#E3E3E3]`}>{c.base_url}</div>
-                          <div className={`text-[11px] truncate text-[#5F6368] dark:text-[#9AA0A6]`}>
-                            {vllmStatusLabel(c.status)}
-                            {c.model ? ` · ${t.vllmDetectedModel}: ${c.model}` : ''}
-                            {c.max_model_len ? ` · ${t.vllmDetectedContext}: ${c.max_model_len}` : ''}
-                          </div>
-                        </button>
-                      ))}
-                    </>
-                  )}
-                  <span className={`text-[11px] block text-[#9AA0A6] dark:text-[#5F6368]`}>{t.vllmDetectHint}</span>
-                </div>
               )}
             </div>
             {/* 保存失败行内提示:弹窗保持,交用户修正后重试。 */}

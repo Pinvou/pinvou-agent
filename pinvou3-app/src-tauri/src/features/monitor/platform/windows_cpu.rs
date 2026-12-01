@@ -307,6 +307,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn clamp_usage_pct_clamps_range() {
+        assert_eq!(clamp_pct(-1.0), 0.0);
+        assert_eq!(clamp_pct(42.5), 42.5);
+        assert_eq!(clamp_pct(120.0), 100.0);
+    }
+
+    #[test]
     fn system_usage_from_deltas_returns_expected() {
         let prev = SystemTimes {
             idle_100ns: 100,

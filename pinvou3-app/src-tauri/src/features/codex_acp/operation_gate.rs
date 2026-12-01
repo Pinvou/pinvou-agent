@@ -1,6 +1,10 @@
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::ops::Deref;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use serde_json::json;
 
 use super::{AcpPool, AcpSession, CodexAcpSessionInfo, events::patch_acp_state};
@@ -8,21 +12,21 @@ use super::{AcpPool, AcpSession, CodexAcpSessionInfo, events::patch_acp_state};
 /// Owns the session's configuration slot until the operation finishes. Drop
 /// based release keeps cancellation and early-return paths from leaving the
 /// session permanently stuck in `configuring`.
-pub(super) struct ConfigurationGuard<'a> {
-    configuring: &'a AtomicBool,
+pub(super) struct ConfigurationGuard<T: Deref<Target = AtomicBool>> {
+    configuring: T,
 }
 
-impl Drop for ConfigurationGuard<'_> {
+impl<T: Deref<Target = AtomicBool>> Drop for ConfigurationGuard<T> {
     fn drop(&mut self) {
         self.configuring.store(false, Ordering::Release);
     }
 }
 
-pub(super) fn begin_configuration<'a>(
+pub(super) fn begin_configuration<T: Deref<Target = AtomicBool>>(
     busy: &AtomicBool,
-    configuring: &'a AtomicBool,
+    configuring: T,
     busy_error: &str,
-) -> Result<ConfigurationGuard<'a>> {
+) -> Result<ConfigurationGuard<T>> {
     if busy.load(Ordering::Acquire) {
         bail!("{busy_error}");
     }
@@ -53,6 +57,20 @@ pub(super) fn begin_prompt(busy: &AtomicBool, configuring: &AtomicBool) -> Resul
     Ok(())
 }
 
+/// Keep the configuration admission until a non-cancellable worker finishes,
+/// even if its caller stops awaiting it. Other instances keep their own slot.
+async fn persist_with_configuration<T: Send + 'static>(
+    configuration: Arc<ConfigurationGuard<Arc<AtomicBool>>>,
+    action: impl FnOnce() -> T + Send + 'static,
+) -> Result<T> {
+    tokio::task::spawn_blocking(move || {
+        let _configuration = configuration;
+        action()
+    })
+    .await
+    .context("ACP 配置持久化任务失败")
+}
+
 /// Admit a prompt turn atomically across the fallible activity touch.
 ///
 /// The sequence — busy admission, activity touch, timing registration — must
@@ -80,6 +98,14 @@ pub(super) fn admit_prompt_turn(
     touch_activity: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
     begin_prompt(busy, configuring)?;
+    finish_prompt_admission(busy, session_id, touch_activity)
+}
+
+pub(super) fn finish_prompt_admission(
+    busy: &AtomicBool,
+    session_id: &str,
+    touch_activity: impl FnOnce() -> Result<()>,
+) -> Result<()> {
     if let Err(error) = touch_activity() {
         busy.store(false, Ordering::Release);
         return Err(error);
@@ -134,7 +160,14 @@ impl SessionConfigChange<'_> {
 }
 
 impl AcpPool {
-    async fn remember_config_choice(&self, session_id: &str, config_id: &str, value_id: &str) {
+    async fn remember_config_choice(
+        &self,
+        runtime: &AcpSession,
+        configuration: Arc<ConfigurationGuard<Arc<AtomicBool>>>,
+        session_id: &str,
+        config_id: &str,
+        value_id: &str,
+    ) -> Result<()> {
         let backend = self.backend(session_id);
         // Round-49 review: both store writes poll the cross-process section
         // lock (up to SECTION_LOCK_TIMEOUT) and rewrite their whole JSON
@@ -145,7 +178,7 @@ impl AcpPool {
         let session_owned = session_id.to_string();
         let config_owned = config_id.to_string();
         let value_owned = value_id.to_string();
-        let errors = tokio::task::spawn_blocking(move || {
+        let errors = persist_with_configuration(configuration, move || {
             let mut errors = Vec::new();
             if let Err(error) =
                 agents.set_acp_config_value(&session_owned, &config_owned, &value_owned)
@@ -157,8 +190,7 @@ impl AcpPool {
             }
             errors
         })
-        .await
-        .unwrap_or_else(|error| vec![format!("配置持久化任务: {error}")]);
+        .await?;
         if !errors.is_empty() {
             let message = errors.join("；");
             eprintln!(
@@ -169,6 +201,7 @@ impl AcpPool {
                 message
             );
         }
+        Ok(())
     }
 
     async fn apply_config_change(
@@ -177,20 +210,31 @@ impl AcpPool {
         change: SessionConfigChange<'_>,
     ) -> Result<CodexAcpSessionInfo> {
         let runtime = self.get_or_spawn(session_id).await?;
-        let _configuration =
-            begin_configuration(&runtime.busy, &runtime.configuring, change.busy_error())?;
+        let configuration = Arc::new(begin_configuration(
+            &runtime.busy,
+            runtime.configuring.clone(),
+            change.busy_error(),
+        )?);
         let config_id = change.config_id();
         let value_id = change.value_id();
         if let Err(error) = change.apply(&runtime).await {
             return Err(error);
         }
-        self.remember_config_choice(session_id, config_id, value_id)
-            .await;
-        let info = runtime.info(
-            &self.agents,
-            self.pending_permissions_for(session_id).await,
-            self.pending_elicitations_for(session_id).await,
+        self.remember_config_choice(
+            &runtime,
+            configuration.clone(),
+            session_id,
+            config_id,
+            value_id,
+        )
+        .await?;
+        let pending_permissions = self.pending_permissions_for(session_id).await;
+        let pending_elicitations = self.pending_elicitations_for(session_id).await;
+        runtime.bridge.emit(
+            "config_change_applied",
+            json!({ "configId": config_id, "valueId": value_id }),
         );
+        let info = runtime.info(&self.agents, pending_permissions, pending_elicitations);
         patch_acp_state(session_id, json!({ "session": &info }))?;
         Ok(info)
     }
