@@ -695,6 +695,18 @@ test('user popups stay hidden until a page commit or a download settles', () => 
   // after the bound (the pre-deferral behavior).
   assert.match(stagePopup[0], /tokio::time::sleep\(STAGED_POPUP_VERDICT_TIMEOUT\)/);
   assert.match(stagePopup[0], /publish_staged_popup_tab_if_page/);
+  // The staging cap is denied loudly: the click surfaces the same
+  // blocked-navigation notice as an untrackable URL instead of doing
+  // nothing.
+  assert.match(stagePopup[0], /browser:navigation-blocked/);
+  assert.match(stagePopup[0], /Too many page windows are still resolving/);
+  // A hidden popup must not emit tabs-changed from staging — the deferred
+  // publication owns the only user-visible signal for it.
+  const boundTab = browserManager.match(
+    /async fn create_native_bound_tab\(([\s\S]*?)\n    \}\n/,
+  );
+  assert.ok(boundTab, 'native bound tab create exists');
+  assert.match(boundTab[0], /if !from_popup \{\s*let _ = app\.emit\(\s*"browser:tabs-changed",/);
   // Publication requires a page verdict: a download-claimed popup never
   // publishes, and the shared publication block drops every staging record.
   assert.match(nativeHost, /pub fn publish_staged_popup_tab_if_page\(/);

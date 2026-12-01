@@ -4830,10 +4830,14 @@ impl BrowserManager {
                 error,
             ));
         }
-        let _ = app.emit(
-            "browser:tabs-changed",
-            json!({ "sessionId": browser_session_id, "tab": created }),
-        );
+        // A user popup publishes later, from its verdict; emitting here would
+        // only trigger a frontend refresh that observes an unchanged list.
+        if !from_popup {
+            let _ = app.emit(
+                "browser:tabs-changed",
+                json!({ "sessionId": browser_session_id, "tab": created }),
+            );
+        }
         self.persist_native_restore_best_effort(browser_session_id);
         Ok(created)
     }

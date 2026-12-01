@@ -49,7 +49,9 @@ const MAX_WORKSPACE_TABS: usize = 64;
 /// hidden until the engine proves the navigation is a page (commit) or a
 /// download (Requested), so a page that fires window.open in a tight loop
 /// could otherwise grow hidden child WebViews without bound. The watchdog
-/// bound below keeps every entry transient on top of this cap.
+/// bound below keeps every entry transient on top of this cap; a claimed
+/// download keeps its slot for the whole streaming lifetime, and settlement
+/// releases the claims of the same-URL siblings it did not close.
 const MAX_STAGED_POPUPS: usize = 8;
 /// How long a staged popup may wait for its commit-or-download verdict before
 /// it is published as a plain tab after all (the pre-deferral behavior). Slow
@@ -2832,6 +2834,19 @@ impl<P: PlatformWebviewConfig> DesktopBrowserSurface<P> {
         // A popup loop (window.open per animation frame) must not accumulate
         // hidden verdict-pending surfaces without bound.
         if self.staged_popup_tabs.len() >= MAX_STAGED_POPUPS {
+            // The click would otherwise silently do nothing: surface the
+            // denial like the untrackable-URL rejection does, so the
+            // frontend can show its blocked-navigation notice.
+            let _ = app.emit(
+                "browser:navigation-blocked",
+                json!({
+                    "sessionId": session_id,
+                    "scheme": url
+                        .parse::<tauri::Url>()
+                        .map(|url| url.scheme().to_string())
+                        .unwrap_or_default(),
+                }),
+            );
             return Err("Too many page windows are still resolving".to_string());
         }
         let webview = app
