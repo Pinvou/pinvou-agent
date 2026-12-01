@@ -51,18 +51,20 @@ pub(super) fn trim_url_tail(value: &str) -> String {
     value.trim().trim_end_matches('/').to_string()
 }
 
-/// 身份键的模型规范线（review P2，作用域化别名）：trim + 小写；仅当
-/// preset 属于本地家族（`local_vllm`——唯一会跑 Ollama 命名约定的 lane，
-/// 其探测丰富器把裸名解析为规范 `{name}:latest`）时剥一个尾 `:latest`。
-/// custom/云网关对精确 ID 定义各自语义（注册表代理可同时服务 `x` 与
-/// `x:latest` 两个不同模型），不做别名折叠——同一网关的精确 ID 与带
-/// `:latest` 字面量后缀的 ID 是两条合法配置。
+/// 身份键的模型规范线（review P2，作用域化别名）：trim；仅当 preset 属于
+/// 本地家族（`local_vllm`——唯一会跑 Ollama 命名约定的 lane，其探测丰富
+/// 器把裸名解析为规范 `{name}:latest`）时再小写并剥一个尾 `:latest`。
+/// custom/云网关对精确 ID 定义各自语义——精确匹配网关（如 FastChat 可同
+/// 时注册 `Foo` 与 `foo` 两个不同 ID 并按精确匹配校验）要求保留精确大小
+/// 写，不做任何别名折叠——同一网关的精确 ID 与带 `:latest` 字面量后缀
+/// 的 ID 是两条合法配置。
 pub(crate) fn canonical_model_id(model: &str, preset: ModelPreset) -> String {
-    let id = model.trim().to_lowercase();
+    let trimmed = model.trim();
     if preset == ModelPreset::LocalVllm {
+        let id = trimmed.to_lowercase();
         return id.strip_suffix(":latest").map(str::to_owned).unwrap_or(id);
     }
-    id
+    trimmed.to_owned()
 }
 
 pub(crate) fn strip_chat_completions_suffix(value: &str) -> String {
