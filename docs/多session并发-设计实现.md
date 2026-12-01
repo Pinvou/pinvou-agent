@@ -36,7 +36,7 @@
 
 ### 3.1 后端
 
-（现状：instructions 已改为 Inline 直嵌，见文末补注）
+（现状：instructions 已改为 Inline 直嵌，见本节末补注）
 
 **引擎专属 config**（`bridge/mod.rs`、`bridge/paths.rs`）
 - 每 session 一份 `~/.pinvou3/sessions/<id>/instructions.md`（`session_instructions_path` + `write_session_instructions`），渲染时把 `{{PINVOU3_WORKSPACE}}` 占位符替换成该 session 的 workspace。

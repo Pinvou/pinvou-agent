@@ -38,7 +38,7 @@ One-PR fallback: if review load prefers it, PR 1's files ride the same PR with a
 | Feature gating (v1) | No independent switch; the scoped instance rides `read_session`'s existing `session-mention`+`long-memory` union (both off → structured `feature_disabled`) | Union semantics are instance-global in the manifest; an independent `aux-context` switch needs an instance-scoped mapping override — reserved (§5 R3), not built |
 | Scoped `list_sessions` | Returns exactly the one scoped session's metadata entry (empty list if the record is absent) | Graceful if the allowlist ever widens; a cheap parent-exists probe; zero secret surface |
 | Write-family exclusion (#627 interplay) | Scoped instances neither list nor execute `send_message_to_session`: `tools/list` filters to the read surface (`SCOPED_SURFACE_TOOLS`) and an out-of-surface call answers the structured read-only refusal | Reads can be data-scoped server-side (membership filters the payload); a cross-session write cannot. The engine allowlist remains the first boundary; the server's own scoped contract is now the second, so the advertised and executable surfaces stay in lockstep |
-| Server version | `manifest.json` 1.0.0 → 1.1.0 (post-#627 main already ships 1.1.0 with the send tool; the rebased branch keeps that manifest wholesale) | Behavior addition; builtin packages re-release by byte comparison (`ensure_package_released`) |
+| Server version | `manifest.json` 1.0.0 → 1.1.0 (1.1.0 landed with the #627 messaging port — this stack's base already ships it; #673 itself does not touch the manifest; the smoke's E6 pin tracks the shipped version) | Behavior addition; builtin packages re-release by byte comparison (`ensure_package_released`) |
 
 ## 4. Components and data flow
 

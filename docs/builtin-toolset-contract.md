@@ -274,19 +274,22 @@ a plugin-center plugin, carried mainly over MCP (mirroring the Codex desktop app
   fully compliant 10-page deck, at +6% bytes, against an
   all-fields-required control falsified at +76% tokens with `strict:false`
   having no effect) is an observation recorded alongside, not the shipping
-  basis. The resource budgets stopped bounding the union when the T11
-  batch landed: they are aligned to the walle conf.go source defaults
-  (2026-11-05 — 500 branches / 3000 properties / depth 30), and the
-  2026-11-24 close-out re-pin carried that batch onto this repository's
-  gitlink, so the union's ceiling is the layout count and an 11th layout
-  is an ordinary branch addition. (Before the re-pin the pinned engine
-  ran the pre-T11 sanitizer whose anyOf cap was 10, and a new layout
-  omitted the make_pptx tool from the request as per-tool degradation,
-  warn-logged; that window is closed.) The nested union itself is legal
-  on the shipped engine: it keeps nested multi-branch anyOf verbatim
-  (flattening is a root-composition-only pass) and its validator accepts
-  the union. The schema guard mirrors the T11 engine pipeline; its rules
-  and the shipped pipeline changed in lockstep at the re-pin, not
+  basis. The resource budgets are aligned to the walle conf.go source
+  defaults (2026-11-05 — 500 branches / 3000 properties / depth 30), and
+  since the close-out re-pin (2026-11-24, cc2adf8ef9) the pinned engine
+  runs the T11 sanitizer with those budgets: the union's ceiling is the
+  layout count and an 11th layout is an ordinary branch addition. The
+  historical pre-T11 window (anyOf cap 10, an added layout silently
+  omitted make_pptx from the request — per-tool degradation, warn-logged;
+  an emptied tool set omitted the `tools` key; the build failed outright
+  only when an explicit `tool_choice` forced the omitted tool, verified
+  against the pinned child's `sanitize_moonshot_chat_tools` and its chat
+  request builder, 2026-11-14) is closed; the guard's unit tests keep the
+  pinned face loud for future advances. The nested union itself stays
+  legal: the engine keeps nested multi-branch anyOf verbatim (flattening
+  is a root-composition-only pass) and its validator accepts the union.
+  The schema guard mirrors the T11 engine pipeline; its rules converge
+  with that pipeline at the consciously re-blessed gitlink pin, not
   independently.
 - **Request-shape strips carry their own documentation** (2026-11-05
   posture): the engine's fixed-sampling strip on the Kimi Code membership
