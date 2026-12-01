@@ -835,6 +835,10 @@ const OutputLivePreview = ({ o, onOpen, outPreviewCache, runQueuedPreview, remem
       // kb_documents 分页状态(offset 续页):hasMore 以「整页返回」推断,
       // hasMore=false 表示后面没有更多页。刷新路径(loadDocs/loadColls)重置回第 0 页。
       const [docsPaging, setDocsPaging] = useState({ gen: 0, collId: null, offset: 0, hasMore: false, loading: false });
+      // 选中集刷新失败的可见错误态(review P2):失败收起 hasMore 后 footer
+      // 会返回 null,残留行看似"已耗尽"——置位后 footer 渲染不完整提示 +
+      // 首页重试入口;新尝试/成功即清除。
+      const [docsLoadError, setDocsLoadError] = useState(false);
       // Which collection's rows `docs` actually HOLDS (review P2, loaded
       // identity distinct from the in-flight stamp): updated only when a
       // reset page lands. The entry stamp alone could not gate the render —
@@ -912,6 +916,9 @@ const OutputLivePreview = ({ o, onOpen, outPreviewCache, runQueuedPreview, remem
         // the footer for the whole window; the replacement page publishes
         // the real next offset when it lands.
         setDocsPaging((p) => ({ ...p, gen: generation, collId: cid, loading: true }));
+        // A new attempt clears the previous refresh's error banner (review
+        // P2: the failed-refresh retry path below re-enters through here).
+        setDocsLoadError(false);
         try {
           const page = await invokeTauri('kb_documents', { collectionId: cid, limit: KB_DOCS_PAGE_SIZE, offset: 0 }) || [];
           if (generation !== docsGenerationRef.current) return;
@@ -930,8 +937,14 @@ const OutputLivePreview = ({ o, onOpen, outPreviewCache, runQueuedPreview, remem
           // 误导(r4 review)。失败本身也要按代际校验:陈旧重置的失败落在新重置
           // 落地之后时,无守卫的收起会把新状态的 footer 拆掉,第 0 页之后的行
           // 变成不可达,直到下一次重置才自愈(r6 review)。
+          // 收起 ≠ 无声(review P2):hasMore=false 让旧 offset 的续页路径保持
+          // 作废,但 footer 随之返回 null,残留行会看起来"已耗尽",剩余文档
+          // 在该视图里不可达(removeDocument 成功后的链式刷新失败即触发)。
+          // 置错误态:footer 渲染可见的不完整提示 + 首页重试按钮(重试走
+          // loadDocs 本体,代际守卫原样生效),直到下一次成功或新尝试。
           if (generation === docsGenerationRef.current) {
             setDocsPaging((p) => ({ ...p, loading: false, hasMore: false }));
+            setDocsLoadError(true);
           }
         }
       };
@@ -1935,6 +1948,23 @@ const OutputLivePreview = ({ o, onOpen, outPreviewCache, runQueuedPreview, remem
                         );})}
                         {(() => {
                           const paging = activeColl ? docsPaging : allDocsPaging;
+                          // 刷新失败的可见恢复路径(review P2):hasMore 已收起,
+                          // 但残留行此时是"不完整列表"——渲染错误提示 + 首页
+                          // 重试(经 activeCollRef 取实时选中集,r6 同口径),
+                          // 而不是静默返回 null 让剩余文档在该视图不可达。
+                          if (activeColl && docsLoadError) {
+                            return (
+                              <div className="flex items-center justify-center gap-3 border-t border-gray-400/10">
+                                <span className={`text-[12px] ${muted}`}>{t.kbDocsRefreshFailed}</span>
+                                <button type="button" data-testid="kb-docs-retry-refresh" disabled={docsPaging.loading}
+                                  onClick={() => { const id = activeCollRef.current && activeCollRef.current.id; if (id) loadDocs(id); }}
+                                  className={`flex items-center gap-1.5 px-4 py-2.5 text-[12px] font-medium transition-colors text-[#0B57D0] hover:bg-[#0B57D0]/[0.06] disabled:cursor-default disabled:opacity-60 dark:text-[#A8C7FA] dark:hover:bg-white/[0.06]`}>
+                                  {docsPaging.loading ? <RefreshCw size={13} className="animate-spin" /> : <ChevronDown size={13} className="opacity-70" />}
+                                  {t.kbDocsRetryRefresh}
+                                </button>
+                              </div>
+                            );
+                          }
                           if (!paging.hasMore) return null;
                           const shown = activeColl ? docs : allDocs;
                           return (
