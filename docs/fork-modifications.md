@@ -1,8 +1,32 @@
 # CodeWhale Fork 修改清单
 
+## T1：临时模型沿用宿主 HTTP 策略
+
+- [Pinvou/CodeWhale#151](https://github.com/Pinvou/CodeWhale/pull/151) 提供内存专用的宿主策略。PR #2472 使用冻结路线的 `Config.model_http_policy`，主模型、HTTP/1 回退和独立视觉都继承同一策略。视觉模型配置保留原有三个字段。
+- 临时模型公网分类、DNS 工作预算、地址快照及代理、重定向限制留在 App。详见[临时模型的推理出口](remote-control-model-egress.md)。
+
+
+## 已集成底座契约与宿主接入：终态错误来源（T1，2026-11-11）
+
+- 同一 `TurnComplete.error` 可来自模型请求/流，也可来自本地 REPL、预算或 panic；宿主不能从采集点、路由、advisory 错误或文字还原来源。最小来源契约已由 CodeWhale [Pinvou/CodeWhale#142](https://github.com/Pinvou/CodeWhale/pull/142) 并入公开维护分支；本 PR 在现有 `TurnErrorSource` 契约上接入宿主诊断，不替换真实模型 client 或改变预检/路由生命周期。
+- `run_turn` 内的选中错误与 `TurnErrorSource` 成对保留、清空和覆盖；只在终态失败选定时写入本轮 `TurnContext`，随同一 `TurnComplete` 交付。实际 client 请求/流错误为 Model，本地请求准备、REPL、预算等为 Runtime；其他终态及未知来源为 None。panic、取消、重试、错误文本和既有结果状态保持原契约，无跨轮错误缓存。
+- 仅内部 Engine 事件增加可选来源，不扩展 wire/遥测字段；现有 protocol projection 明确忽略它。宿主保留模型原错误后才合并本地持久化错误，ACP 只在当前 prompt 失败边界赋予来源，普通终态保守降级；诊断写入按任务→诊断锁顺序验证当前已接纳 attempt、turn、租约及同源上下文；历史消息观察不能为待接纳提交选择 turn，匹配 attempt 的接纳事件才建立或校正归属。新增私有 attempt 缓存字段缺省兼容旧缓存，不扩展遥测字段。本地受控模型 transport 经真实 Engine，验证初始请求错误、流读取错误、provider error frame、真实 Python REPL CSV EOF 及下一用户回合恢复；默认 bash 工具增加实际 shell 语法错误与非零退出事实，退出码由宿主 shell 决定（Windows 默认 PowerShell 不是 Bash）。测试边界不是 live provider/Linux 原事故或发布构建。
+- 父仓 gitlink 对齐公开维护提交 `6f7a3a748f408568468ace45aa5cdbb34f882d73`，保留 [Pinvou/CodeWhale#142](https://github.com/Pinvou/CodeWhale/pull/142) 的终态来源契约以及之后的维护修复。原本地候选仅为历史审核来源；未移动任何 CodeWhale 维护分支或标签，`verify-public-submodule.sh` 的公开可达性门禁保持不变。
+- 完整 fork guard 显式选择带 `behavior-telemetry-test` 的独立 `behavior_telemetry` 测试目标，并以完整测试路径和恰好一次执行校验生产者来源回归；普通 `--lib forkguard_` 不包含该目标，`--fast` 仅检查指纹。严格终态校验仍编入真实 lib 测试目标；来源与采集点断言同时覆盖模型、ACP prompt 及两类本地运行时。
+
+## 本轮同步接线：冷启动所有权与有界拆除（2026-10-13）
+
+- 按用户最新确认，本轮为远控 v1 接入主模型 Responses（含原生图片输入），不扩视觉兜底协议。显式 openai_responses 与官方 OpenAI GPT 目录路线均导出正确 wire，B 与 Relay 独立复算；伪造 Chat/Responses 标签拒绝，不改写原 SavedModel 预设，不改 CodeWhale 源码。视觉兜底仅接受 Chat；远程 Responses 主模型不会被 Chat-only image_analyze 自动复用，原生图片路径不受影响。普通本地 Responses 行为保留。
+- 独立审核发现的协议劈叉由纯 core/model_wire.rs 收敛：既有 host/prefix 规则原样提取，传输路线的 host/vendor/preset/model 协议判定与 bridge 实际落点一致；DeepSeek host 与 vendor 优先级纳入校验。锁定任务不再读取 B 宿主的 PROVIDER/MODEL 环境钉来压制 wire，普通本地环境优先级保留。覆盖主模型接纳/运行时物化、伪造 wire/vendor、Chat 视觉兜底、原生图片、环境隔离及跨 JS/Rust 共享正负向夹具；未发布协议直接同批更新 allowlist 与固定合同摘要，不留开发协议兼容分支。
+
+- main #1808 的有界提交、终态落盘 join 和 Shutdown 拆除，与远控栈的冷启动守卫共存。会话加载仍在 spawn 前；新引擎以 `ColdEngineCustody` 托管，非阻塞 SyncSession 入队后才公开 entry。加载失败不生成引擎；同步失败、取消或公开冲突不得发布不完整引擎。
+- 不复用 main 原来的 load-after-spawn 错误分支：其 wrapper 已无调用前提，改由守卫覆盖全部未公开退出路径。Drop 同步 cancel、abort forwarder、按 CancelSubAgents→Shutdown 尝试入队；仅 Shutdown 未送达时，在不持 turn gate 的后台接入 main 的 `bounded_teardown_shutdown`（首发最多 5s，后续重试最多 60s）。含 CancelSubAgents 的剩余操作仍按原 FIFO 有界重试；闭包持有旧 AppEngine，保留其 bridge/私有 Skills，不引用 pool 或新实例。
+- 保留 main 两个 Shutdown 通道结果测试；将旧“两处 hydration wrapper 调用”静态钉迁到 preload→spawn→custody→try_sync→publish 顺序和守卫实际有界接线，并补充真实 AppEngine mailbox 满载/单剩 Shutdown、资源托管及不误伤 resident 回归。无 runtime 时继续同步 best effort、不 panic；入队不等于 provider 已 join，持续卡死仍可能留下旧引擎任务。
+
 ## 已合入维护分支：压缩检查点角色兼容性
 
 - T7：将带类型的 Agent 拓扑检查点放到最近一次真实用户输入之后、该轮 assistant/tool 链之前，包括压缩摘要位于链尾的情况。Chat Completions 发送前把结构化识别的当前格式摘要移到其保留轮次之前，并把该摘要与拓扑检查点合并进这条 user 出站消息；普通用户引用摘要标记不会触发重排。修复范围是压缩流程自身产生的尾部 `tool -> user`，客户报错原文为 `SSE stream request failed: HTTP 400 Bad Request: response_role: "user"`（SSE 载体）；存储历史及工具调用/结果 ID 不变，会话固定的系统前缀也不变。
+- T7 后续批次（2026-09-22/23，[Pinvou/CodeWhale#63](https://github.com/Pinvou/CodeWhale/pull/63)–[Pinvou/CodeWhale#76](https://github.com/Pinvou/CodeWhale/pull/76)）：[Pinvou/CodeWhale#73](https://github.com/Pinvou/CodeWhale/pull/73) 把检查点识别族迁至 `history_recognition` 叶模块（行为不变，识别族与 `compaction/last_round.rs` keep/recompact 过滤的关联已注明）；[Pinvou/CodeWhale#65](https://github.com/Pinvou/CodeWhale/pull/65) roster 列举宿主 profiles；restore 载体 provenance 锚定（原 [Pinvou/CodeWhale#74](https://github.com/Pinvou/CodeWhale/pull/74) 已批准，因服务端分支丢失事故脱绑）由 [Pinvou/CodeWhale#76](https://github.com/Pinvou/CodeWhale/pull/76) 按同一内容重建并经确认随本批合入（`61cb769be`）。
 - 未覆盖的相邻真实 user：多次压缩后保留的**真实**用户消息之间因中间轮次被裁掉而在出站线上相邻（`retained_user_messages` 默认保留 20k token 的用户消息，测试 `compaction_does_not_merge_unrelated_adjacent_user_messages` 固定 `[user, user(summary+prompt), assistant, tool]`）。本修复刻意不合并真实用户轮次——那会改变模型看到的轮次边界——因此若某路由的模板同样拒绝相邻 `user -> user`，该路由在多次压缩后仍会 400。现有证据只有上面那条尾部形态的报错原文，未做客户服务重放，无法判定模板对相邻**真实** user 的容忍度；该场景需要路由相关的出站测试与修复，属本 PR 范围外。
 - 父仓配套：`pinvou3-app` 的模型服务错误分类把两种载体的 role/模板 400 都归为请求格式卡片且不提示重试——SSE 包装的 `HTTP 400 ... response_role: "user"` 与流式之外的 `Invalid request (400): ...`（`LlmError::InvalidRequest` 的 Display 文本）。卡片文案只说明请求格式被拒，不声称具体线形已修复，因此上述未覆盖场景不会误导用户。分类器按文本形态匹配、刻意保持宽松：含 `server error` 字样的 400 体仍归可重试的 `server` 类，带引号的 JSON-KV 形态 `{"response_role":"user"}` 不命中 `response_role\s*:` 分支而落回未分类。这两处宽度已登记，如需收紧另开改动。
 - 父仓配套（pinvou-agent#911，2026-11-25）：`pinvou3-app` 的展示层现在按结构识别带 provenance 戳的压缩检查点载体（恰好两个文本块：首块以摘要头开头、次块逐字节等于出处戳），在历史重放、codex 原生 lane 水合、`/edit` 切片边界与子代理转录投影处把它们还原为系统通知或跳过（自动标题与 steer 匹配消费同一展示文本分类器）。识别族在 `shared/bridge-messages.js`（classic）与 `shared/internal-message.mjs`（ESM）逐语义孪生，`features/conversation/deepseek-conversation.js` 的序号跳过口径同步对齐；8 组 parity 矩阵（1 个 stamped 正例 + 7 个对抗形态：裸摘要头、旧版标记、伪造戳、多余块、非文本首块、cache_control、正文引用）由 `tests/code_native_lane.test.mjs` 双侧钉住，历史重放（`tests/history_replay_model_facing_text.test.mjs`）、原生 lane 水合与 `/edit` 边界（`tests/interaction_write_routing.test.mjs`）各有专属行为测试。远程准入只间接消费该族：stamped 载体的展示文本读为空，末条用户文本去重不再把它当作用户轮次，该处没有专属检查点测试。识别阈值刻意收窄到 stamped 形态：裸载体（用户粘贴摘要头）保持上屏，与同 PR 引入的场景载荷还原「宁可少剥也不吞用户内容」口径一致；display-only，落盘消息、模型上下文与导出归档不受影响。
@@ -16,13 +40,13 @@
 > 维护策略见 [`fork-policy.md`](fork-policy.md)，升级证据见 [`codewhale-upgrade-0.9.5-to-0.9.12.md`](codewhale-upgrade-0.9.5-to-0.9.12.md)。
 > English: [`fork-modifications.en.md`](fork-modifications.en.md)
 
-## T2: shell environment guidance (integrated upstream as CodeWhale #50)
+## T2: shell environment guidance (integrated upstream as CodeWhale [Pinvou/CodeWhale#50](https://github.com/Pinvou/CodeWhale/pull/50))
 
-- Integration status: resolved by the 2026-09-11 backlog batch. [CodeWhale PR #50](https://github.com/Pinvou/CodeWhale/pull/50) merged the re-ported candidate as `1d9ee26e6` (a re-port of [fork PR #42](https://github.com/Pinvou/CodeWhale/pull/42) onto v0.9.12 r1), and parent PR #482 advanced the parent gitlink to `ae7e3fb36f89486f30d41b28ae0eaaa516ae4740`, which includes it. The public-submodule gate passes in transition mode: the immutable `pinvou-v0.9.12-r1` tag stays at `1fafee7e26b60a59457a43bce50c63aa2ad9dbaf` while the gitlink rides the public maintenance branch ahead of it, so this PR no longer pins a separate candidate ref.
+- Integration status: resolved by the 2026-09-11 backlog batch. [CodeWhale PR #50](https://github.com/Pinvou/CodeWhale/pull/50) merged the re-ported candidate as `1d9ee26e6` (a re-port of [fork PR #42](https://github.com/Pinvou/CodeWhale/pull/42) onto v0.9.12 r1), and parent PR [pinvou-agent#482](https://github.com/Pinvou/pinvou-agent/pull/482) advanced the parent gitlink to `ae7e3fb36f89486f30d41b28ae0eaaa516ae4740`, which includes it. The public-submodule gate passes in transition mode: the immutable `pinvou-v0.9.12-r1` tag stays at `1fafee7e26b60a59457a43bce50c63aa2ad9dbaf` while the gitlink rides the public maintenance branch ahead of it, so this PR no longer pins a separate candidate ref.
 - Review: [Pinvou/CodeWhale#42](https://github.com/Pinvou/CodeWhale/pull/42), from `zhuowp/CodeWhale:fix/shell-environment-guidance`. The reusable upstream contribution is [Hmbown/CodeWhale#5900](https://github.com/Hmbown/CodeWhale/pull/5900); its source review and compiled verification are separate from the fork integration that has now landed.
 
 - The `Bash` tool description and `command` parameter now share guidance from the existing execution dispatcher. PowerShell, cmd, POSIX sh, Bash, zsh, and other custom shells receive matching syntax guidance. Tool names, permissions, execution, aliases, and read-only argv behavior remain compatible. On the v0.9.12 re-port, the model-visible lowercase `bash` contract surface is unchanged; extending the aligned guidance to that surface is a separate scope decision for review.
-- The shell guidance fix is one of the registered post-r1 commits (CodeWhale PR #50, `1d9ee26e6`) inside parent gitlink `ae7e3fb36f89486f30d41b28ae0eaaa516ae4740`; at review time the candidate drifted 3 files, +207/-2 above the r1 head. Upstream main still contained the login-shell-only description when inspected on 2026-09-05.
+- The shell guidance fix is one of the registered post-r1 commits (CodeWhale PR [Pinvou/CodeWhale#50](https://github.com/Pinvou/CodeWhale/pull/50), `1d9ee26e6`) inside parent gitlink `ae7e3fb36f89486f30d41b28ae0eaaa516ae4740`; at review time the candidate drifted 3 files, +207/-2 above the r1 head. Upstream main still contained the login-shell-only description when inspected on 2026-09-05.
 - Coverage: `shell_guidance_matches_each_interpreter`, `forkguard_shell_catalog_guidance_matches_execution`, and the opt-in `export_shell_guidance_eval_fixture` for live model comparisons. The application removes Unix-specific default examples from shared instructions, browser HTTP verification, and attachment analysis guidance.
 - Live-model methodology, measured results, and verification limits: [shell guidance evaluation](shell-guidance-evaluation.md).
 - Review follow-up: preserve zsh's `=command` warning and provide Bash/POSIX quoting, pipelines, heredocs or syntax exclusions, and utility-portability guidance. Unix `$SHELL` paths represented as `Custom` receive the same guidance as built-in Bash/sh variants; cmd and fish have their own syntax notes. Covered by `shell_guidance_preserves_unix_shell_contracts`.
@@ -32,7 +56,7 @@
 
 ## Web JSONPath upstream backport (integrated; historical candidate evidence, #756)
 
-- [上游 #7046](https://github.com/codewhale-hq/Codewhale/pull/7046) 于 2026-10-22 以 `b9619942905ac4b62752a579ca8937467d0486fc` 合入。`4164aa6fd` 在公开维护提交 `083cebfd9` 上通过 `git cherry-pick -x` 保留原补丁、消息及贡献者署名；包含该 pick 的候选分支 tip `4bf5e0894` 保留在 `integration/jsonpath-upstream-7046`，用于历史溯源。实际维护分支通过 CodeWhale#117 的 squash `ea9fdc90f` 集成，父仓已由 #750 消费此基线。此项属于既有 T2，不新增 fork 主题。
+- [上游 #7046](https://github.com/codewhale-hq/Codewhale/pull/7046) 于 2026-10-22 以 `b9619942905ac4b62752a579ca8937467d0486fc` 合入。`4164aa6fd` 在公开维护提交 `083cebfd9` 上通过 `git cherry-pick -x` 保留原补丁、消息及贡献者署名；包含该 pick 的候选分支 tip `4bf5e0894` 保留在 `integration/jsonpath-upstream-7046`，用于历史溯源。实际维护分支通过 CodeWhale#117 的 squash `ea9fdc90f` 集成，父仓已由 Official #2087（community#750 的回流 PR）消费此基线。此项属于既有 T2，不新增 fork 主题。
 - 边界：本次回移只对齐上游 Web schema 文案和真实 parser 契约，不改变 parser、网络策略或执行。更完整的双引号键/非负索引/ASCII 点字段/对象通配符说明及既有带引号键内 `]` 扫描限制留作后续；当前状态、计数和测试由既有基线登记负责。
 
 ## T3 增补：技能索引幻影工具修复（#56 已合入为 `72e98fd89`）
@@ -43,26 +67,35 @@
 - 覆盖：`forkguard_skill_index_usage_names_tool_search_activation`、`forkguard_subagent_skill_catalog_uses_tool_search_discovery`、`forkguard_mcp_discovery_skill_conditions_registry_commands`、`forkguard_registry_first_instruction_names_registered_tool_specs`、`forkguard_bundled_skills_cite_no_hidden_or_retired_tool_names`、`forkguard_best_of_n_goal_tool_is_availability_gated`、`forkguard_subagent_context_hint_names_active_tools`（由既有 `subagent_results_are_summarized_before_parent_context_insertion` 反转钉入 forkguard 集）、`forkguard_goal_continuation_names_tool_search_activation`（第五轮）。省略尾行兜底随去重并入 Usage 单点教学，`forkguard_omitted_skills_line_carries_tool_search_fallback` 随之退役，第五轮以 `forkguard_omitted_skills_line_stays_short` 重建守护（防去重静默回潮）；第六轮新增 `forkguard_registry_first_prompt_teaches_start_tool_activation`、`forkguard_worker_record_hints_teach_handle_read_activation`、`forkguard_slash_agent_dispatch_teaches_handle_read_activation`（另为 registry-first、目标续轮、父上下文提示、bare `/goal` 与 web 溢出测试补断言）；第七轮新增 `forkguard_phantom_denylist_covers_canonical_lists`（slash-agent 与 bare `/goal` 两钉补直呼断言）；fork-guard T3 指纹相应为 33 条（新增 34、随去重退役 1）。
 - 搭车披露（已剥离）：PR 首个提交（`c34c3a430`）曾同时携带基线门禁修复（engine/tests.rs clippy `map(Ok)`、CHANGELOG 切片重同步、v0.9.11→v0.9.12 事实文件刷新）。按 CONTRIBUTING 的 changelog 政策（PR 携带 changelog hunk 会被要求剥离）与车道核查（facts/web 检查只在 master/main 触发），候选第四提交已将其整体剥离，移入专门的 [CodeWhale#60](https://github.com/Pinvou/CodeWhale/pull/60)；#56 净 diff 现为纯主题。已知遗留（第四轮订正描述）：`workflows/stopship.workflow.js` 侦察简报仍引用隐藏别名 `File` 的 `search_content` 动作。实证现状比此前登记的更严重：真实子代理会话的执行入口 `execute_from_surface` 对不在该子代理 policy-filtered 目录中的名字直接失败，而 `File` 因 `model_visible=false` 进不了任何模型可见目录，故该调用在活会话中会被目录闸拒绝（explore gate 首步必失效）；「按别名可分派」仅在绕过目录闸的直接 `registry.resolve` 层（如回放测试）成立。它属仓内发布验收 fixture 而非随附模型文本，修复需协议级重做（教 `tool_search`→`grep_files` 两步激活并重测角色响应预算），已按该口径落地并合入为 `92427bd8d`（[CodeWhale#61](https://github.com/Pinvou/CodeWhale/pull/61)）：侦察轮改为三响应（`tool_search` 激活 → `grep_files` 同 alternation 搜索 → verdict），步数与 token 上限不变，并以两条 forkguard 测试分别钉住 scout 表面的两步激活路径（活动 `tool_search` + deferred 可搜索 `grep_files` + 无 `File`）与 fixture 文本只引用目录可见工具名。
 
-## T9：Custom 路线的配置 wire 直达运行时（父仓 #625 × CodeWhale #79）
 
-- 状态：已随 2026-10-08/09 批次收口。底座侧 [Pinvou/CodeWhale#79](https://github.com/Pinvou/CodeWhale/pull/79) 以 squash `3035a022e`（`fix(route): honor custom table wire on runtime routes`，2026-10-08）合入 `pinvou3-clean`，并随该批次把登记头推进至 `0bc868ff0`（当时上游 v0.9.12 之上 57 个提交；现值见第 0 节）；候选期结束——父仓 gitlink 即公开维护分支头，`scripts/fork-guard.sh` 的 `EXPECTED_HEAD`/`EXPECTED_COMMITS=57` 即登记值，候选重钉义务解除。候选评审史：round-5 收口于 `86dd8e8d2`（方言别名单点解析、身份 scope 读取、app-server ingress 关门、preflight 按表方言校验、捕获/回放边角与 fixture/helper 整理，别名表共享与方言警告收窄）；round-6 十一路从零复审再收口于 `842c4a4bb`（authority-glued query URL 指纹碰撞闭合、wire 绑定客户端内部重解析钉、方言警告表名与发射钉、/provider 行协议钉、endpoint 指纹降级方向文档）；本节登记随父仓 #625 落地。
-- 问题：命名 `[providers.<name>]` 表的 `wire = "responses"` 从不到达真正服务轮次的客户端。`RouteRequest` 没有 wire 通道，`candidate.protocol()` 恒为 Custom 的向后兼容静态策略（`Fixed(ChatCompletions)`），而 #3384 宿主解析路线架构下每个 `Op::SendMessage` 都携带宿主解析的路线、`install_resolved_runtime_route` 经 `DeepSeekClient::from_candidate`（绑定 `candidate.protocol()`）重建客户端——配置写着 Responses、实际 POST `{base}/chat/completions`。认得该覆盖的只有环境性 spawn 客户端（`DeepSeekClient::new` 经 `provider_wire_format_for_config`）与 `provider_capability_with_wire`，二者都不在逐轮传输路径上。品悟父仓 PR #625 以命名表把 GPT 目录模型改走 Responses 线，三轮评审未察觉，正因运行时路径零测试钉（评审第四轮以可执行探针实证 `candidate.protocol() == ChatCompletions`）。
+## T9：Custom 路线的配置 wire 直达运行时（父仓 [pinvou-agent#625](https://github.com/Pinvou/pinvou-agent/pull/625) × CodeWhale [Pinvou/CodeWhale#79](https://github.com/Pinvou/CodeWhale/pull/79)）
+
+- 状态：已随 2026-10-08/09 批次收口。底座侧 [Pinvou/CodeWhale#79](https://github.com/Pinvou/CodeWhale/pull/79) 以 squash `3035a022e`（`fix(route): honor custom table wire on runtime routes`，2026-10-08）合入 `pinvou3-clean`，并随该批次把登记头推进至 `0bc868ff0`（当时上游 v0.9.12 之上 57 个提交；现值见第 0 节）；候选期结束——该批次父仓 gitlink 即公开维护分支头，当时 `scripts/fork-guard.sh` 的 `EXPECTED_HEAD`/`EXPECTED_COMMITS=57` 为该历史批次登记值，候选重钉义务解除。候选评审史：round-5 收口于 `86dd8e8d2`（方言别名单点解析、身份 scope 读取、app-server ingress 关门、preflight 按表方言校验、捕获/回放边角与 fixture/helper 整理，别名表共享与方言警告收窄）；round-6 十一路从零复审再收口于 `842c4a4bb`（authority-glued query URL 指纹碰撞闭合、wire 绑定客户端内部重解析钉、方言警告表名与发射钉、/provider 行协议钉、endpoint 指纹降级方向文档）；本节登记随父仓 [pinvou-agent#625](https://github.com/Pinvou/pinvou-agent/pull/625) 落地。
+- 问题：命名 `[providers.<name>]` 表的 `wire = "responses"` 从不到达真正服务轮次的客户端。`RouteRequest` 没有 wire 通道，`candidate.protocol()` 恒为 Custom 的向后兼容静态策略（`Fixed(ChatCompletions)`），而 [上游 #3384](https://github.com/codewhale-hq/Codewhale/issues/3384) 宿主解析路线架构下每个 `Op::SendMessage` 都携带宿主解析的路线、`install_resolved_runtime_route` 经 `DeepSeekClient::from_candidate`（绑定 `candidate.protocol()`）重建客户端——配置写着 Responses、实际 POST `{base}/chat/completions`。认得该覆盖的只有环境性 spawn 客户端（`DeepSeekClient::new` 经 `provider_wire_format_for_config`）与 `provider_capability_with_wire`，二者都不在逐轮传输路径上。品悟父仓 PR [pinvou-agent#625](https://github.com/Pinvou/pinvou-agent/pull/625) 以命名表把 GPT 目录模型改走 Responses 线，三轮评审未察觉，正因运行时路径零测试钉（评审第四轮以可执行探针实证 `candidate.protocol() == ChatCompletions`）。
 - 修复：`RouteRequest.wire_override`（仅 `ProviderKind::Custom` 认，内建保持描述符策略）；tui 路线层 `custom_wire_override_for` 读活动表方言（与 `provider_wire_format_for_config` 同一 `provider_wire_dialect` 来源，三处构造性一致），客户端内 `rebound_for_model_protocol`/逐请求路由/限额查找钉传输自身 wire，端点域客户端不因引擎内换模型被降级。加密推理捕获从 Codex 专属放宽到所有发送 `include: ["reasoning.encrypted_content"]` 的 Responses 路线（Codex + Custom 表；DeepSeek 明文 `reasoning_text` 与 Concentrate 契约不变）；回放门按捕获 provider 串匹配，并收窄到提供方身份（命名表为 `custom/<table>`，一张表的加密推理不再回放到另一张表）；捕获随之放宽到所有发送该 include 的 Responses 路线（OpenCode Zen 花名册一并纳入，include 与捕获按构造覆盖同一路线集）。round-5 评审跟进收口剩余缝隙：方言别名表在 config crate 单点解析（`wire_dialect_override`；拼错的方言保持降级到旧 Chat 策略，已钉），运行时路线从身份 scope 后的配置读覆盖（非当前 custom 身份不再借用全局选中表的 wire），app-server `/v1/chat/completions` 入口线程同一方言使其 Chat-only 守卫对 `wire = "responses"` 表关门而非把 chat body 打向 Responses-only 端点，preflight（`route_is_valid_for_model`）按表自身方言校验，捕获/回放边角（Chat wire 不捕获；缺失或空 `encrypted_content` 跳过且流不断）均为突变验证过的钉。消费者普查：环境客户端、capability 报告、运行时候选三者对同一表方言构造性一致；config-free 的 `resolve_route_candidate*` 包装保持静态策略（仅校验/展示，不建客户端）。
 - 覆盖：config 侧 `custom_wire_override_mints_a_wire_true_candidate`、`wire_override_is_ignored_for_builtin_kinds`、`custom_wire_override_edges_stay_fail_closed`；tui 侧 `forkguard_named_table_wire_responses_reaches_the_runtime_candidate`、`forkguard_named_table_wire_anthropic_reaches_the_runtime_candidate`、`forkguard_named_table_without_wire_keeps_the_chat_default`、`forkguard_named_table_unrecognized_wire_keeps_the_chat_default`、`forkguard_identity_pinned_route_reads_the_pinned_tables_wire`、`forkguard_ambient_wire_override_does_not_leak_onto_pinned_chat_tables`、`forkguard_custom_responses_route_turn_client_posts_to_the_responses_endpoint`（wiremock 断言 POST 路径 `/v1/responses` 与 `store:false`/`include`/逐字模型）、`forkguard_custom_anthropic_route_turn_client_posts_to_the_messages_endpoint`、`forkguard_custom_responses_stream_captures_encrypted_reasoning_as_opaque_state`、`forkguard_custom_responses_captured_state_replays_on_the_next_turn`、`forkguard_custom_responses_replays_only_exact_model_opaque_reasoning_state`、`forkguard_fixed_endpoint_legacy_state_without_fingerprint_keeps_replaying`、`forkguard_repointed_builtin_legacy_state_without_fingerprint_fails_closed`、`forkguard_custom_chat_stream_does_not_capture_encrypted_reasoning`、`forkguard_custom_responses_capture_tolerates_missing_or_empty_encrypted_content`。guard 指纹 14 条（T9）。
 - 父仓配套（同 PR）：`uses_responses_wire` 增加 `DEEPSEEK_MODEL` 环境钉让位与官方 OpenAI 端点边界（非官方宿主保持 Chat，`openai_responses` 预设组是任意端点的显式 opt-in）；`findCloudProviderForModel` 自定义组仅匹配同 preset 记录（vm 实证回归钉）；`RESPONSES_ROUTE_PROVIDER` 注释改述真实引擎落点。round-5 评审收口 gate/落地劈叉：`provider()` 的 `OpenaiResponses` 臂施加与 wire 门相同的操作员压制（裸 `DEEPSEEK_MODEL` 钉把该组落回 vendor "openai" Chat 路线，gate 成为唯一裁决者，双向钉死）；官方宿主判定先小写再剥 `/v1` 后缀（`https://api.openai.com/V1` 计为官方）；新增测试钉 chat 时代存储的 `off` 仍逐字上线（引擎映射为 low）。app 侧无法直读候选协议（`ResolvedRuntimeRoute.candidate` 为 `pub(crate)`），wire 真值由底座测试与 guard 指纹承载。
 
-## T10：Tachyon（驭光）本地引擎思考强度方言（CodeWhale #113，随 2026-10-20 批次收口）
+## 2026-10-15：引擎自起轮次保留同模型宿主限额（CodeWhale [Pinvou/CodeWhale#108](https://github.com/Pinvou/CodeWhale/pull/108)）
 
-- 状态：已随 2026-10-20 批次收口。[Pinvou/CodeWhale#113](https://github.com/Pinvou/CodeWhale/pull/113) 以 squash `083cebfd9`（`feat(provider): add Tachyon reasoning controls`，2026-10-20）合入 `pinvou3-clean`，登记头随之推进至 `083cebfd9`（当时上游 v0.9.12 之上 76 个提交；现值见第 0 节）。同批次 #112（`fix(tui): align model-facing text with actual behavior`）为模型面文本与实现对齐的修复批次（RLM 元数据只教真实 REPL 面、工具描述失实声明逐项更正），不单列主题。
+- [Pinvou/CodeWhale#108](https://github.com/Pinvou/CodeWhale/pull/108) 已合入公开维护提交 `13ee4dfd2349f8ece3d2b7169031d09189cc9ec7`；候选 `d2ad2895497f898f5801b74acf85a24244aa2416` 与合入提交同树 `06f4b017cb9cff784268a30906a07aa31c9d1736`，不把候选 SHA 用作父仓 gitlink。
+- 在既有 [Pinvou/CodeWhale#107](https://github.com/Pinvou/CodeWhale/pull/107) 客户端修复之上，`current_runtime_route` 为 `/edit` 重发、subagent 完成恢复、空闲 shell 唤醒和 goal 续跑重新推导路由时保留已安装的宿主限额。仅当限额绑定当前 session model、重新解析的 wire model 相同且新旧限额确有差异时重申；模型漂移、wire 漂移与值相同路径保持原有解析。未新增 App 侧限额状态或替代底座能力。
+- `active_route_limits_model` 随每个限额写点同步；identity-keyed resolver 仅向 crate 内开放。该修复不改变 [Pinvou/CodeWhale#54](https://github.com/Pinvou/CodeWhale/pull/54) 的多根 `workspace_roots` 授权，也不替代 [Pinvou/CodeWhale#107](https://github.com/Pinvou/CodeWhale/pull/107)；既有能力与指纹全部保留。`Cargo.lock` 相对 `803e672bb` 同 blob `ea9bd73310d193445f6d7852b3b383e6f551b29b`，没有依赖升级。
+- 四条原结果测试：`current_runtime_route_carries_installed_host_limits`、`current_runtime_route_does_not_carry_limits_across_wire_drift`、`current_runtime_route_does_not_carry_limits_across_model_drift`、`current_runtime_route_leaves_matching_limits_unstamped`。父仓补充这些测试的源码指纹；源码存在、同树 CI 和本轮实际运行结果须分别披露，静态计数不能当作执行通过。
+- 合入前公开 review/inline 列表为空；PR 作者提供了测试与突变验证说明，后续评论同时披露既有全套并发 flaky。不能据此声称本轮重跑完整 Rust 或已获独立外审批准。当前适用门禁和父仓完整原生 CI 仍以对应精确 head 的实际结果为准。
+
+## T10：Tachyon（驭光）本地引擎思考强度方言（CodeWhale [Pinvou/CodeWhale#113](https://github.com/Pinvou/CodeWhale/pull/113)，随 2026-10-20 批次收口）
+
+- 状态：已随 2026-10-20 批次收口。[Pinvou/CodeWhale#113](https://github.com/Pinvou/CodeWhale/pull/113) 以 squash `083cebfd9`（`feat(provider): add Tachyon reasoning controls`，2026-10-20）合入 `pinvou3-clean`，登记头随之推进至 `083cebfd9`（当时上游 v0.9.12 之上 76 个提交；现值见第 0 节）。同批次 [Pinvou/CodeWhale#112](https://github.com/Pinvou/CodeWhale/pull/112)（`fix(tui): align model-facing text with actual behavior`）为模型面文本与实现对齐的修复批次（RLM 元数据只教真实 REPL 面、工具描述失实声明逐项更正），不单列主题。
 - 问题：引擎团队《思考强度对接》通知（2026-10）：Tachyon 本地引擎 wire 与 vLLM 同族（`chat_template_kwargs.enable_thinking` + `reasoning_effort`），但有效档为 none/low/medium/xhigh——`high` 会被产物模板 400 拒绝，最深档是 `xhigh`。复用 vllm 方言会把 max/xhigh 硬降级为 `high`（不可上线），未识别 provider 名又兜底 DeepSeek 方言，任何取值都变不出 `xhigh`。
 - 修复（Pinvou 私有方言，不回馈上游）：config 侧注册 `ProviderKind::Tachyon` 与 provider 元数据（registered-only，不进 ALL 可选目录；`[providers.tachyon]` 表、`TACHYON_BASE_URL` 环境钉、keyless CredentialHelp、golden route ids/export 同步，登记数 49）；设置序列化统计 registered-only 表，内建上下文窗口校验纳入 Tachyon，inventory 仅认活跃/显式配置的路线（registered-only 身份与免密默认不推断可运行服务）。tui 侧 `ApiProvider::Tachyon` 查表/槽位/免密/持久化全链；`apply_reasoning_effort` 三档位族：off 族 `enable_thinking=false`，low~high 族 low/medium 透传且 `high` 防御性映射 medium（永不发 high），xhigh/max 族直发 `reasoning_effort=xhigh`（不复用 vllm 的 max→high 降级）；`provider_accepts_reasoning_content` 纳入 Tachyon——目录内推理 id 回放为 ON（与 vllm 的刻意差异，本条即 T10 登记），目录未知 id 解码依赖宿主显式 `separate_field` 配置；`TransportKind::for_kind` 补 Tachyon→LocalRuntime；`should_skip_secret_store_for_provider`、`route_declares_unknown_output_ceiling`、pricing/scorecard/route_billing 本地免计费与输出天花板名单、`providers_sorted_for_display` 过滤（registered-only 意图）、provider_picker 价格标签与流可见性、model_inventory 本地标签与默认模型、doctor 鉴权标签均补臂；round-2 加固：`root_deepseek_model_is_foreign_to_direct_provider` 的"可宿主 DeepSeek 模型 id"组在 tui 与 config 两处镜像名单补 Tachyon，route_billing 本地免计费回归循环补 Tachyon，workspace `.env` 凭据白名单排除 `TACHYON_API_KEY`（keyless 默认；shell 环境与 provider 表仍可用，取舍加注）；评审后段加固：`normalize_for_route` 补 Tachyon 臂（High→Medium、Max→XHigh、其余恒等——未编目 Tachyon 不再落入通用收缩），回执/档位别名（minimal/ultra）归一到生效线上档。
-- 覆盖：当时登记头处 8 个 `forkguard_tachyon_*` 测试——tui 侧 `forkguard_tachyon_effort_ladder_never_emits_high`、`forkguard_tachyon_max_maps_to_xhigh`、`forkguard_tachyon_stream_separates_reasoning_for_unknown_model_ids`、`forkguard_tachyon_picker_preserves_normalized_effort_on_reopen`、`forkguard_tachyon_thinking_capability_is_route_scoped`、`forkguard_tachyon_fleet_accepts_explicit_reasoning_for_served_ids`、`forkguard_tachyon_inventory_requires_an_active_or_configured_route`（inventory 仅认活跃/显式配置路线），config 侧 `forkguard_tachyon_only_provider_table_survives_config_store_save`（仅配置 Tachyon 的设置经 ConfigStore save/reload 与二次重写存活；复退旧实现四测失败）；config 侧零上下文窗口拒绝参数化；route_billing 本地免计费回归。forkguard 门禁命令（`cargo test -p codewhale-tui --lib --locked forkguard_ -- --test-threads=1`）在登记头 `083cebfd9`（Linux）实测 214 过/0 挂；#113 合并评审记录为 212。
+- 覆盖：当时登记头处 8 个 `forkguard_tachyon_*` 测试——tui 侧 `forkguard_tachyon_effort_ladder_never_emits_high`、`forkguard_tachyon_max_maps_to_xhigh`、`forkguard_tachyon_stream_separates_reasoning_for_unknown_model_ids`、`forkguard_tachyon_picker_preserves_normalized_effort_on_reopen`、`forkguard_tachyon_thinking_capability_is_route_scoped`、`forkguard_tachyon_fleet_accepts_explicit_reasoning_for_served_ids`、`forkguard_tachyon_inventory_requires_an_active_or_configured_route`（inventory 仅认活跃/显式配置路线），config 侧 `forkguard_tachyon_only_provider_table_survives_config_store_save`（仅配置 Tachyon 的设置经 ConfigStore save/reload 与二次重写存活；复退旧实现四测失败）；config 侧零上下文窗口拒绝参数化；route_billing 本地免计费回归。forkguard 门禁命令（`cargo test -p codewhale-tui --lib --locked forkguard_ -- --test-threads=1`）在登记头 `083cebfd9`（Linux）实测 214 过/0 挂；[Pinvou/CodeWhale#113](https://github.com/Pinvou/CodeWhale/pull/113) 合并评审记录为 212。guard 指纹 2 条（T10）：`forkguard_tachyon_effort_ladder_never_emits_high`（tui `client.rs`）、`forkguard_tachyon_only_provider_table_survives_config_store_save`（config `tests.rs`），随 2026-10-25 parity 批次补入 `fork-guard.sh` 指纹层（目标行为均已在同一 gitlink `ea9fdc90f1` 中，仅补登记）。
 
 ## T2：保留 Windows Python 标准流默认编码（已合入；原候选验证记录，CodeWhale#115）
 
 - 每次普通 shell 执行都会叠加 hook/task 环境（包括空映射）。旧 `CommandSpec::with_env` 会替换整个构造器映射，丢弃 `PYTHONIOENCODING=utf-8`，导致 Python 回退到 Windows 本地编码，而 PowerShell 和工具输出读取器仍期望 UTF-8。修复改为合并叠加值，并按 Windows 大小写不敏感规则处理显式覆盖；环境清理器、显式覆盖值及 Python 文件/默认文本编码策略不变。
 - 共用 shell 构造器覆盖前台、后台/PTY、交互式和编码 PowerShell 重试。既有直接 `CommandSpec::program` 消费方（只读命令的直接 argv 路径及 `codew sandbox run`）从未设置此 shell 默认值，不在本修复的覆盖声明内。
-- 已合入：当前 gitlink 为公开维护头 `8e8d52fdb`，包含 #115–#122、#114/#125、#123/#124/#129/#131/#133/#134/#135、#136/#142/#148/#150/#152 与 #156；原候选提交的测试证据仍按下述执行边界保留。
+- 已合入：公开维护头 `11cba403d` 已包含 [Pinvou/CodeWhale#115](https://github.com/Pinvou/CodeWhale/pull/115)–[Pinvou/CodeWhale#122](https://github.com/Pinvou/CodeWhale/pull/122)、[Pinvou/CodeWhale#114](https://github.com/Pinvou/CodeWhale/pull/114)/[Pinvou/CodeWhale#125](https://github.com/Pinvou/CodeWhale/pull/125) 与 [Pinvou/CodeWhale#123](https://github.com/Pinvou/CodeWhale/pull/123)/[Pinvou/CodeWhale#124](https://github.com/Pinvou/CodeWhale/pull/124)/[Pinvou/CodeWhale#129](https://github.com/Pinvou/CodeWhale/pull/129)/[Pinvou/CodeWhale#131](https://github.com/Pinvou/CodeWhale/pull/131)/[Pinvou/CodeWhale#133](https://github.com/Pinvou/CodeWhale/pull/133)/[Pinvou/CodeWhale#134](https://github.com/Pinvou/CodeWhale/pull/134)/[Pinvou/CodeWhale#135](https://github.com/Pinvou/CodeWhale/pull/135)，当前 gitlink 见第 0 节；原候选提交的测试证据仍按下述执行边界保留。
 - 父仓祖先门禁回归同时隔离 fixture Git 命令与门禁子进程的继承 `GIT_*` 变量；污染环境指向独立临时仓库时，三种真实拓扑条件仍得到预期结果，外部仓库、工作区和索引逐字节不变。明确断言拓扑/指纹分界，避免静默跳过新插入的层。
 - 默认 Windows 子进程环境回归持有进程环境锁，在空/无关叠加测试前设置 GBK 哨兵，防止继承 UTF-8 设置而掩盖缺陷。探测使用实际 shell 语法，仅 PowerShell 执行编码命令，并强制 30 秒超时及子进程清理。此前作者在外层 `PYTHONIOENCODING=utf-8` 下恢复旧替换逻辑，强化回归失败（0 通过、1 失败），恢复最终源码后通过。
 - 原生端到端回归覆盖实际小写 `bash` 工具和后台 ShellManager，在 GBK 父环境下检查 Python stdout/stderr 及 64 KiB 前置输出。需 PATH 中的 Windows Python 和 PowerShell dispatcher；从 PowerShell 或 cmd 运行且取消 `SHELL` 设置。显式命令：`cargo test -p codewhale-tui --lib --locked forkguard_windows_python_stdio -- --ignored --test-threads=1`，可用 `CODEWHALE_TEST_PYTHON` 选择解释器。
@@ -71,25 +104,92 @@
 
 ## 0. 当前状态（2026-11-28）
 
-- 当前公开维护头与父仓 gitlink：`44142616aa4aeeb1332c1f4496ea502baf880a29`（2026-11-28）。在 2026-11-24 基线 `cc2adf8ef` 上消费 7 个带 DCO 签署的公开维护提交（[CodeWhale #172](https://github.com/Pinvou/CodeWhale/pull/172), [#173](https://github.com/Pinvou/CodeWhale/pull/173), [#174](https://github.com/Pinvou/CodeWhale/pull/174), [#175](https://github.com/Pinvou/CodeWhale/pull/175), [#177](https://github.com/Pinvou/CodeWhale/pull/177), [#178](https://github.com/Pinvou/CodeWhale/pull/178), [#180](https://github.com/Pinvou/CodeWhale/pull/180)）。
-- 实测历史：上游 v0.9.12 `dcd4c200f` 之上 128 个提交，r1 `1fafee7e2` 之上 113 个；125 个带 DCO sign-off。未签名的提交仍为 #107 `f27672935`、#116 `e9a7f48da1` 与 #157 `687358f7e`（CodeWhale 仓 squash 合入未携带签署；父仓侧跟进提交带签署），2026-11-24 批的 21 个提交全部带签署，未签名集合不变。保留已发布历史，不改写维护分支。
+- 当前公开维护头与父仓 gitlink：`44142616aa4aeeb1332c1f4496ea502baf880a29`（2026-11-28）。在 2026-11 批次基线 `cc2adf8ef9` 之上消费已合入的 2026-11-28 批次 7 个提交（Pinvou/CodeWhale #172/#173/#174/#175/#177/#178/#180）。父仓只消费已公开提交，不推进维护分支、不移动标签。
+- 实测历史：上游 v0.9.12 `dcd4c200f` 之上 128 个提交，r1 `1fafee7e2` 之上 113 个；125 个带 DCO sign-off。未签名的提交为 [Pinvou/CodeWhale#107](https://github.com/Pinvou/CodeWhale/pull/107) `f27672935`、[Pinvou/CodeWhale#116](https://github.com/Pinvou/CodeWhale/pull/116) `e9a7f48da1` 与 [Pinvou/CodeWhale#157](https://github.com/Pinvou/CodeWhale/pull/157) `687358f7e`（CodeWhale 仓 squash 合入未携带签署）。保留已发布历史，不改写维护分支。
 - 不可变 tag `pinvou-v0.9.12-r3` 仍在 `61cb769be5b33abc64f64da4272f5b39a8b6c1fd`；r1 仍在 `1fafee7e26b60a59457a43bce50c63aa2ad9dbaf`。公开门禁仍要求 gitlink 等于维护头并验证 r3 标签，未放宽任何条件。
 - 实测 drift：585 files, +151334/-54626，净增 96708；384 个独立 `forkguard_*` 行为名（登记下限仍为 64）。原生 Windows 证据仅适用于原记录的执行提交，不扩展为本次集成树已执行；当前父仓 CI 和最终集成树审核仍须独立确认。
 
-### 2026-10-23 批次维护集成（#115/#116/#117）
+### 2026-11-28 公开维护头对齐（2026-11-28 批次 7 提交，`cc2adf8`→`44142616`；来源 PR [pinvou-agent#926](https://github.com/Pinvou/pinvou-agent/pull/926)）
 
-- 父仓适配（沿用既有登记）：v0.9.12 EngineConfig、Agent/Plan 模式、逐轮 reasoning/安全、ExtraTools、owner 事件隔离、Automation v3/v4 数据兼容、rusqlite 0.40.2、Shell 任务来源对账；消费方 PR #396（execpolicy）、#408（轮次取消）、#444（蜂群）、#468（computer-use）、#472（一键导出）依赖已登记底座能力
-- #115 保留 shell 默认环境并合并叠加，Windows 显式变量名按大小写不敏感覆盖；#116 已以 [`e9a7f48da1`](https://github.com/Pinvou/CodeWhale/commit/e9a7f48da1) 合入，将返回的失败结果标志写入实际历史并验证会话往返。两项均在 T2 内，不增加主题。
-- #116 选择性前移上游 `2ae7460e4` 的 `is_error` 映射；该映射不在 v0.9.12 基线内，上游同一提交的取消 metadata 与 shell receipt 改动未纳入。成功返回但 `success=false` 的结果以及中断且未执行的标记记为失败，正文保留；原有执行错误、成功及 schema 加载但未执行的成功语义不变。
-- 影响面为持久化历史的 `is_error`、恢复后 Anthropic 请求中的失败标志、CLI failure 计数、会话选择器预览、runtime API 会话 JSON/工具回执，以及 Pinvou 应用恢复工具卡片时由 `!is_error` 回填的成功状态（`bridge-shared-helpers.js`）。实时工具卡片与 ACP Failed 状态原已依据 `ToolResult.success`，不因这次历史标志映射而改变；CodeWhale TUI 恢复历史的渲染器不生成 ToolResult 卡片。子 Agent 记录器（`tools/subagent/mod.rs`）与 TUI `SyncSession` 镜像（`tui/ui/event_loop.rs`）原有的标志丢失仍是后续项，不声称 #116 已覆盖。
+- 公共门禁仍要求父仓 gitlink 等于公开维护头；公开维护分支沿 7 个带 DCO 签署的提交从 `cc2adf8` 推进到 `44142616`，本批按既定过渡规则只更新消费点，保留 r3 标签及全部门禁；基线 `cc2adf8` 仍是新头祖先。
+- 批次内容（全部归既有主题）：web Node 下限对齐 lint 工具链（[#172](https://github.com/Pinvou/CodeWhale/pull/172)）；印尼语指南携带 fork 注记（[#173](https://github.com/Pinvou/CodeWhale/pull/173)）；MSRV 注释与 advisory 豁免清单对齐 lock（[#174](https://github.com/Pinvou/CodeWhale/pull/174)）；TUI k3.1 上限行大小写不敏感匹配（[#175](https://github.com/Pinvou/CodeWhale/pull/175)）；schema-less MCP 工具空对象 schema 各 lane 恢复（[#177](https://github.com/Pinvou/CodeWhale/pull/177)，落点在 Anthropic Messages 适配器，不触及镜像钉住的 schema_sanitize 面）；本地默认测试栈对齐 CI 16 MiB 下限（[#178](https://github.com/Pinvou/CodeWhale/pull/178)，子模块内新增 `.cargo/config.toml`）；host 事件保留工具取消（[#180](https://github.com/Pinvou/CodeWhale/pull/180)，新增 `TOOL_CALL_CANCELLED_METADATA_KEY` 元数据常量并在 `ToolCallComplete` 事件结果携带取消标记，不修改模型工具结果）。
+- guard 同步：登记头 `cc2adf8`→`44142616`、提交数 121→128、批次注释补齐；源码指纹钉点不变（fork-guard 指纹层全过）。MCP schema 契约钉重祝：`_PINNED_CODEWHALE_GITLINK` 翻转为 `44142616`，第 2 层源码面断言（anyOf cap 500、advisory strip、空 items 修复）在新物化树全过——`44142616` 保留镜像钉住的 Moonshot MFJS 规则。
+- 父仓适配：无。`core/events.rs` 仅新增公开常量与文档注释，未新增或变更 `Event` 变体，forwarder 穷举 match 不受影响；`Cargo.toml` 仅注释变化，依赖要求与父仓 lock 不变。
+- 验证：`git diff --check`、architecture-guard、sync-version `--check`、fork-guard 指纹层全过（384 个独立 `forkguard_*` 行为名）、MCP schema 契约测试 83/83（提交后 gitlink tripwire 转绿）、父仓 `cargo check --locked`（pinvou3-tauri + pinvou-knowledge）通过；来源 7 提交的原仓回归由其各自 PR 证据覆盖，完整集成验证由父仓 CI 与合入后最新 `main` 承担。
+
+### 2026-11-24 公开维护头对齐（2026-11 批次 21 提交，`687358f7`→`cc2adf8`；父仓 PR build/codewhale-gitlink-cc2adf8）
+
+- 公共 CI 的 `verify-public-submodule.sh` 仍严格要求父仓 gitlink 等于 `pinvou3-clean`。公开维护分支沿 21 个已签署提交推进到 `cc2adf8` 后，本批按既定过渡规则只更新消费点，保留 r3 标签及全部门禁；维护基线 `687358f7` 仍是新头祖先，公开维护头门禁继续生效。
+- 批次内容（全部归既有主题）：T1 性与可靠性——[Pinvou/CodeWhale#127](https://github.com/Pinvou/CodeWhale/pull/127) session 元数据回退缓冲复用、[#141](https://github.com/Pinvou/CodeWhale/pull/141) 有界模型限流恢复（429 退避后按上限自行重试，`DynamicGate` 抽至 `core/capacity.rs` 共享容量模块，引擎新增 `Event::ModelRecovery` 回执事件）、[#149](https://github.com/Pinvou/CodeWhale/pull/149) 空闲引擎退役不丢工作、[#155](https://github.com/Pinvou/CodeWhale/pull/155) 路由输出预算组合共享并钉输入；T1 路由兼容——[#151](https://github.com/Pinvou/CodeWhale/pull/151) host model HTTP policies、[#143](https://github.com/Pinvou/CodeWhale/pull/143)/[#144](https://github.com/Pinvou/CodeWhale/pull/144)/[#145](https://github.com/Pinvou/CodeWhale/pull/145)/[#146](https://github.com/Pinvou/CodeWhale/pull/146) TUI schema/union 修复（Moonshot schema 按 MFJS 文档持有、Anthropic 输入 schema 原样、xAI 根联合、MiniMax reasoning_details 仅网关镜像、kimi k3.1 族识别）；T2 工具面——[#160](https://github.com/Pinvou/CodeWhale/pull/160) MCP 只读分类器清单统一（session-reader 精确名匹配迁至 `core/engine/tool_preparation.rs`）；T2 依赖卫生——[#165](https://github.com/Pinvou/CodeWhale/pull/165)/[#167](https://github.com/Pinvou/CodeWhale/pull/167)/[#168](https://github.com/Pinvou/CodeWhale/pull/168)/[#170](https://github.com/Pinvou/CodeWhale/pull/170)/[#171](https://github.com/Pinvou/CodeWhale/pull/171)（rusqlite 0.43 线及其 soundness 修复、eslint 10、MSRV 感知 sweep）；其余为 T3 文档与夹具（[#139](https://github.com/Pinvou/CodeWhale/pull/139) shell stdin EOF、[#158](https://github.com/Pinvou/CodeWhale/pull/158) Unix 超时夹具子进程泄漏、[#164](https://github.com/Pinvou/CodeWhale/pull/164)、[#166](https://github.com/Pinvou/CodeWhale/pull/166)）。
+- guard 同步：登记头 `687358f7`→`cc2adf8`、提交数 100→121、注释更新；三条源码指纹随迁——`"mcp_session-reader_read_session"` 与 `"mcp_session-reader_list_sessions"` 钉点 `registry.rs`→`core/engine/tool_preparation.rs`（[#160](https://github.com/Pinvou/CodeWhale/pull/160) 清单统一），`pub(crate) struct DynamicGate` 钉点 `tools/subagent/governor.rs`→`core/capacity.rs`（[#141](https://github.com/Pinvou/CodeWhale/pull/141) 模块抽取）；串不变、只随代码搬家。第 2 层 pinned runner 对应既有测试仍按名通过（[#160](https://github.com/Pinvou/CodeWhale/pull/160) 保留测试名）。
+- 父仓适配（[#170](https://github.com/Pinvou/CodeWhale/pull/170) 下游契约）：`libsqlite3-sys` 声明 `links="sqlite3"` 全图唯一，`pinvou3-tauri` 与 `pinvou-knowledge` 的 rusqlite 声明 0.41→0.43（bundled）同窗口跟进，双 lock 重解析（`libsqlite3-sys` 0.39.1→0.40.0、`rsqlite-vfs`/`sqlite-wasm-rs` 随版本域内前移；bundled SQLite 引擎字节不变，[#170](https://github.com/Pinvou/CodeWhale/pull/170) 已核）；rusqlite 0.43 新增空/纯注释 SQL 拒绝（`Error::Empty`）经审计不触达父仓调用面——父仓 SQL 为静态字面量或编译期选择的字面量分支，`execute_batch` 在两版均跳过空段。宿主事件适配：forwarder 穷举 match 补 `Event::ModelRecovery` 显式臂（诊断日志，暂不向前端投影恢复进度；终态仍由既有 turn/error 事件承载，[#141](https://github.com/Pinvou/CodeWhale/pull/141)）。不修改底座源码、公开维护分支或不可变 r3 标签。
+- 验证按父仓门禁与原仓测试证据分开记录：父仓侧 `cargo check --locked`（src-tauri + pinvou-knowledge）、fork-guard 全层（指纹层全过、第 2/3 层 forkguard 回归执行）、fmt/architecture/sync-version 通过；21 个来源提交的原仓回归由其各自 PR 证据覆盖，不代表本批次已重跑父仓 Rust 全量集成测试，完整编译验证由父仓 CI 与合入后最新 `main` 承担。
+
+### 2026-11-15 公开维护头对齐（[Pinvou/CodeWhale#157](https://github.com/Pinvou/CodeWhale/pull/157)，随来源 PR [pinvou-agent#875](https://github.com/Pinvou/pinvou-agent/pull/875) 合入主线；父仓 PR #2395 同步消费同一头）
+
+- 公共 CI 的 `verify-public-submodule.sh` 仍严格要求父仓 gitlink 等于 `pinvou3-clean`。公开维护分支以一个未签署 squash 提交推进到 `687358f7`（[Pinvou/CodeWhale#157](https://github.com/Pinvou/CodeWhale/pull/157)）后，按既定过渡规则只更新消费点，保留 r3 标签及全部门禁；维护基线 `8e8d52fdb` 仍是新头祖先，公开维护头门禁继续生效。
+- [Pinvou/CodeWhale#157](https://github.com/Pinvou/CodeWhale/pull/157) `687358f7e` 归入 T2：一方 session-reader 只读读取面分类修复——`mcp_session-reader_read_session` 与 `mcp_session-reader_list_sessions` 以精确工具名加入引擎只读辅助名单（`is_mcp_read_helper`），按 ReadOnly/Auto/eager 分类而非保守的 `[Network, RequiresApproval]` 默认。服务端契约（游标分页、仅已完成回合、逐条截断、跨 session 前缀拒绝）使其真只读；此前被误分类为需审批的网络工具，导致 Plan 钉死的 aux lane 唯一工具即此读取时在执行前死锁。前缀冒名（如 `mcp_session-reader_read_session_export`）与其余 MCP 工具仍留在需审批侧。回归由 `registry/tests.rs` 扩展两个既有测试（`mcp_read_helpers_remain_auto_and_eagerly_loaded`、`mcp_actions_require_approval_with_exact_helper_matching`）的表驱动数据条目覆盖（+23 行，无既有行为改写，无新增 `forkguard_*` 行为名，登记数仍 301）。
+- guard 同步：登记头 `8e8d52fdb`→`687358f7`、提交数 99→100、注释更新（随来源 PR [pinvou-agent#875](https://github.com/Pinvou/pinvou-agent/pull/875) 落地）；父仓 PR #2395 同步批补强：第 1 层新增两条源码指纹（`"mcp_session-reader_read_session"` 与 `"mcp_session-reader_list_sessions"`，钉 `registry.rs` 的精确名匹配分支）；第 2 层新增按名执行上述两个既有测试的 pinned runner（要求恰 1 passed，改名或删除即响红而非静默 no-op）。[Pinvou/CodeWhale#157](https://github.com/Pinvou/CodeWhale/pull/157) 无 DCO 签署，并入未签署 squash 例外清单。
+- 父仓同步 gitlink 与 guard 登记及补强条目；不触及 Cargo manifest 或锁文件，无需重生成依赖锁；不修改底座源码、公开维护分支或不可变 r3 标签。
+- 验证按父仓门禁与原仓测试证据分开记录；[Pinvou/CodeWhale#157](https://github.com/Pinvou/CodeWhale/pull/157) 的回归由其自带表驱动条目覆盖（fork-guard pinned runner 裁决），原仓已合入和已有回归不代表本批次已重跑父仓 Rust 集成测试，完整编译验证由父仓 CI 与合入后最新 `main` 承担。
+
+### 2026-11-14 公开维护头对齐（[Pinvou/CodeWhale#156](https://github.com/Pinvou/CodeWhale/pull/156)，随来源 PR [pinvou-agent#850](https://github.com/Pinvou/pinvou-agent/pull/850)）
+
+- 公共 CI 的 `verify-public-submodule.sh` 仍严格要求父仓 gitlink 等于 `pinvou3-clean`。公开维护分支以一个已签署提交推进后，本批只按既定过渡规则更新消费点，保留 r3 标签及全部门禁；维护基线 `6f7a3a748` 仍是新头祖先，公开维护头门禁继续生效。
+- [Pinvou/CodeWhale#156](https://github.com/Pinvou/CodeWhale/pull/156) `8e8d52fdb` 归入 T2：rustc/clippy 1.100 stable（2026-11-09 发布）新 lint 的五处等价改写，无行为变化——terminal 探针测试的 `map_err(|err| io::Error::other(err.to_string()))` 在 never 类型稳定后对 `Infallible`（ratatui 0.30 `with_options` 返回 `Result<_, B::Error>`、`TestBackend::Error` 不可 inhabitable）被 `unreachable_code` 证明为死代码，改为 `map_err(io::Error::other)` 直传（类型转换 load-bearing，保留）；`fleet/manager.rs`、subagent coord ledger 与 `tui/auto_review.rs` 三处 needless_bool 收尾表达式化；`tui/transcript/tests.rs` 两处 needless_range_loop 改 `per_cell[..3].iter().enumerate()`。对照纯净 `6f7a3a748` 以 1.99.1 复跑同款命令确认五处恰为 1.100 新增；all-targets 严格面遗留的既有债务（2 处 collapsible_if 与 `cargo doc -Dwarnings` 的 rustdoc 私有链接）在 1.99.1 下同样存在，本批未触碰。首次由父仓 Windows 回归腿（codewhale-tui lib test 编译）暴露。
+- 随来源 PR [pinvou-agent#850](https://github.com/Pinvou/pinvou-agent/pull/850) 补强 [Pinvou/CodeWhale#148](https://github.com/Pinvou/CodeWhale/pull/148) todo schema 的守护：在既有两条测试名指纹（仅钉源文本）之上，新增两条 schema 字面量指纹（`"required": ["content"]` 与 Defaults to pending 描述行），guard 第 2 层新增按名执行 `todo_item_status_is_optional_with_a_pending_default` 与 `work_update_treats_a_missing_status_as_pending` 的 pinned runner（要求恰 1 passed，改名或删除即响红而非静默 no-op）。
+- 父仓同步 gitlink、guard 登记头/提交数（98→99）与注释；不触及 Cargo manifest 或锁文件（[Pinvou/CodeWhale#152](https://github.com/Pinvou/CodeWhale/pull/152) 批的依赖升级与 renormalization 已随 2026-11-10 对齐消费），无需重生成依赖锁；不修改底座源码、公开维护分支或不可变 r3 标签。
+- 验证按父仓门禁与原仓测试证据分开记录；原仓已合入和已有回归（来源 PR [pinvou-agent#850](https://github.com/Pinvou/pinvou-agent/pull/850) 报告五个触及模块 181 项测试通过）不代表本批次已重跑父仓 Rust 集成测试，完整编译验证由父仓 CI 与合入后最新 `main` 承担。
+
+### 2026-11-10 公开维护头对齐（[Pinvou/CodeWhale#136](https://github.com/Pinvou/CodeWhale/pull/136)/[Pinvou/CodeWhale#142](https://github.com/Pinvou/CodeWhale/pull/142)/[Pinvou/CodeWhale#148](https://github.com/Pinvou/CodeWhale/pull/148)/[Pinvou/CodeWhale#150](https://github.com/Pinvou/CodeWhale/pull/150)/[Pinvou/CodeWhale#152](https://github.com/Pinvou/CodeWhale/pull/152)）
+
+- 公共 CI 的 `verify-public-submodule.sh` 仍严格要求父仓 gitlink 等于 `pinvou3-clean`。外部维护操作推进公开分支后，旧 `11cba403d` 引用导致 fast-gate / merge-authored-audit 失败；本批只按既定过渡规则更新消费点，保留 r3 标签及全部门禁。
+- [Pinvou/CodeWhale#136](https://github.com/Pinvou/CodeWhale/pull/136) 归入既有 T2/T3：对齐模型可见工具/提示与实际执行边界，迁移内置 Skill 文案并保留用户改动，补充 FIM、媒体、Shell、任务及 Skill 结果式回归。该公开提交包含行为和测试，不能表述为父仓行为完全不变或单纯改注释。
+- [Pinvou/CodeWhale#142](https://github.com/Pinvou/CodeWhale/pull/142) 归入 T1：终态选中错误携带 Model/Runtime 来源，局部恢复后不把旧模型错误当最终失败，普通路由的本地准备错误有独立类型。内部 `TurnComplete` 新增可选来源字段。父仓 forwarder 显式忽略此元数据以保持既有归类，两条 strict-mode 构造填 `None`；没有借公共引用更新混入遥测分类功能。
+- [Pinvou/CodeWhale#148](https://github.com/Pinvou/CodeWhale/pull/148) 归入 T2：`work_update` 的 todo 项 schema 不再强制 status，省略时仍由既有执行器产生 pending；content 保持必填。随公开提交消费 `todo_item_status_is_optional_with_a_pending_default` 与 `work_update_treats_a_missing_status_as_pending` 两条既有结果回归，并登记指纹，不修改底座源码来重命名测试或放宽契约。
+- [Pinvou/CodeWhale#150](https://github.com/Pinvou/CodeWhale/pull/150) 归入 T1：公开导出 `route_effective_max_output_tokens`，委托既有预算组合路径供宿主一次性请求复用；父仓本批不新增调用。消费 `route_effective_max_output_tokens_matches_the_transport_composition` 的精确输入/输出回归并登记导出指纹。
+- [Pinvou/CodeWhale#152](https://github.com/Pinvou/CodeWhale/pull/152) 已以 `6f7a3a748` 合入公开维护分支：rusqlite 0.41.1 / libsqlite3-sys 0.39.1、rmcp 3.9.0 与 rio-vt 0.5.29 修复相应安全通告，底座 rust-version 声明对齐锁图已有的 1.89 下限。继续使用本 PR #2519 已有的父仓 manifest 与五份锁文件，不将旧候选 `a4c83ad12` 误作 squash 后公开头。公开合入同时包含 [Pinvou/CodeWhale#136](https://github.com/Pinvou/CodeWhale/pull/136)/[Pinvou/CodeWhale#142](https://github.com/Pinvou/CodeWhale/pull/142)/[Pinvou/CodeWhale#148](https://github.com/Pinvou/CodeWhale/pull/148)/[Pinvou/CodeWhale#150](https://github.com/Pinvou/CodeWhale/pull/150)，父仓补齐 Event 编译适配与行为登记；没有重新实现依赖升级或放宽 advisories 门禁。验证记录和当前对应 CI 另行验收；CodeWhale 已合入与静态指纹通过不代表本批宿主全平台编译、真实模型或发布验收完成。
+
+### 2026-10-29 公开维护头对齐（[Pinvou/CodeWhale#114](https://github.com/Pinvou/CodeWhale/pull/114)/[Pinvou/CodeWhale#125](https://github.com/Pinvou/CodeWhale/pull/125)）
+
+- [Pinvou/CodeWhale#114](https://github.com/Pinvou/CodeWhale/pull/114) `fe90f72f9` 在 T1 内复用未变化的流式工具参数解析结果，保持 parser disposition、输入镜像、错误和终态失效语义；已有差分测试与真实引擎的交错、取消、网络失败和恢复回归随提交消费，不新增主题。
+- [Pinvou/CodeWhale#125](https://github.com/Pinvou/CodeWhale/pull/125) `f1eb10efc` 在 T2/T3 内对齐 Skill、宿主工具发现与 deferred-tool 指引，升级内置 MCP discovery Skill 时仍保留用户修改；配置的 Skill 根保持稳定。已有 `forkguard_skill_upgrade_refreshes_shipped_mcp_discovery_and_preserves_user_edits` 与 `configured_skill_prompt_uses_a_stable_root_in_entries_and_warnings` 等结果式回归随提交消费。
+- 父仓同步 gitlink、guard 登记头/提交数及四条既有行为回归指纹，并将八条旧文案指纹更新为 [Pinvou/CodeWhale#125](https://github.com/Pinvou/CodeWhale/pull/125) 的等价契约：发现入口可用时优先使用、未被拒绝时仅按确切名称有界探测、schema 回执不代表执行或记录证据、不可用或拒绝时停止并披露限制。两个公开提交未修改 Cargo manifest 或锁文件，父仓无需重生成依赖锁；不修改底座源码、公开维护分支或不可变 r3 标签。
+- 验证按父仓门禁与原仓测试证据分开记录；原仓已合入和已有回归不代表本批次已重跑父仓 Rust 集成测试。
+
+### 2026-11-05 公开维护头对齐（[Pinvou/CodeWhale#123](https://github.com/Pinvou/CodeWhale/pull/123)/[Pinvou/CodeWhale#124](https://github.com/Pinvou/CodeWhale/pull/124)/[Pinvou/CodeWhale#129](https://github.com/Pinvou/CodeWhale/pull/129)/[Pinvou/CodeWhale#131](https://github.com/Pinvou/CodeWhale/pull/131)/[Pinvou/CodeWhale#133](https://github.com/Pinvou/CodeWhale/pull/133)/[Pinvou/CodeWhale#134](https://github.com/Pinvou/CodeWhale/pull/134)/[Pinvou/CodeWhale#135](https://github.com/Pinvou/CodeWhale/pull/135)）
+
+- [Pinvou/CodeWhale#123](https://github.com/Pinvou/CodeWhale/pull/123) `e5a8af221` 在 T2 内释放被中断子任务永久滞留的写 claim（会话级写锁死锁根因），并让续接 spawn 继承 worktree 隔离路径规则；与 [Pinvou/CodeWhale#119](https://github.com/Pinvou/CodeWhale/pull/119) 六文件共享且 hunk 范围不相交，每项修复带红绿测试，F1 经变异验证。
+- [Pinvou/CodeWhale#124](https://github.com/Pinvou/CodeWhale/pull/124) `449edbf0b` 在 T2 内固定子任务身份与完整输出恢复：精确及历史 ID 不回退同名任务，resume/mail/wait/inspect 保留捕获身份与真实结果并如实报告 gone；typed tool_call_id 与默认 artifact 命名空间分离。结构化摘要恢复 footer 收敛到共享 helper `model_context_recovery_footer`（指纹随迁至 truncate.rs）。
+- [Pinvou/CodeWhale#129](https://github.com/Pinvou/CodeWhale/pull/129) `4e560354c` 在 T1/T2 内回移上游 run-completion API 与 Windows GNU LLVM bindings：两处 fork engine factory 暴露 cancel-safe 的精确 run 完成发布，exec 消费方在 Shutdown 投递与等待间共享两秒预算；rquickjs bindgen 仅对 Windows GNU LLVM 启用，无依赖版本或 lockfile 变更。
+- [Pinvou/CodeWhale#131](https://github.com/Pinvou/CodeWhale/pull/131) `e2a0e14fd` 在 T3 内登记 tri-mode 安全模型引擎侧行为契约：host-armed guardrail prompts 与 authority-transition notice，含武装发布粘滞、preview 计划姿态、runtime pump 尊重 force_prompt、status 后缀只报真实翻转、窄化 provenance 轮次不误报 "(host)" 转换行等；`forkguard_*` 行为名随本批次显著净增。
+- [Pinvou/CodeWhale#133](https://github.com/Pinvou/CodeWhale/pull/133) `4e75c6a07` 在 T3 内移除 fetch_url 工具描述失实的 "sandboxed" 声明，改写为注明 Bash 沙箱策略可能拒绝出站网络而 fetch_url 是进程内 HTTP 客户端；citation 与 login-wall 句保持不变。
+- [Pinvou/CodeWhale#134](https://github.com/Pinvou/CodeWhale/pull/134) `8a4719fd4` 在 T3 内清扫 locale 包过时模式文案：补完 rail→workbar 改名的非英文一半，全部 value-only 替换，`en.json` 与基线逐字节一致。
+- [Pinvou/CodeWhale#135](https://github.com/Pinvou/CodeWhale/pull/135) `11cba403d` 为 deps：undici 7.30.1 与 msal-node 7.1.2 的 CodeWhale 自带 npm lock 内刷新，父仓无依赖或锁文件变更。
+- 父仓同步 gitlink、guard 登记头/提交数（86→93），并按 [Pinvou/CodeWhale#124](https://github.com/Pinvou/CodeWhale/pull/124) 的真实迁移把 "Engine recovery names the complete returned result" 指纹从 `context.rs` 内联文案重钉到共享 helper `model_context_recovery_footer`（`truncate.rs`）；主题声明不变。两个依赖/本地化提交不触及 Cargo manifest 或锁文件，父仓无需重生成依赖锁；不修改底座源码、公开维护分支或不可变 r3 标签。
+- 验证按父仓门禁与原仓测试证据分开记录；原仓已合入和已有回归不代表本批次已重跑父仓 Rust 集成测试。
+
+### 2026-10-23 批次维护集成（[Pinvou/CodeWhale#115](https://github.com/Pinvou/CodeWhale/pull/115)/[Pinvou/CodeWhale#116](https://github.com/Pinvou/CodeWhale/pull/116)/[Pinvou/CodeWhale#117](https://github.com/Pinvou/CodeWhale/pull/117)）
+
+- Official 既有父仓回归继续保留：Community [pinvou-agent#709](https://github.com/Pinvou/pinvou-agent/pull/709) 对引擎自起 `EditLastTurn` 重发轮保留宿主申报限额的端到端覆盖，以及 `edit_last_turn` 注释与 ADR 0006 对齐，不由本轮替换。
+
+- 父仓适配（沿用既有登记）：v0.9.12 EngineConfig、Agent/Plan 模式、逐轮 reasoning/安全、ExtraTools、owner 事件隔离、Automation v3/v4 数据兼容、rusqlite 0.40.2、Shell 任务来源对账；消费方 PR [pinvou-agent#396](https://github.com/Pinvou/pinvou-agent/pull/396)（execpolicy）、[pinvou-agent#408](https://github.com/Pinvou/pinvou-agent/pull/408)（轮次取消）、[pinvou-agent#444](https://github.com/Pinvou/pinvou-agent/pull/444)（蜂群）、[pinvou-agent#468](https://github.com/Pinvou/pinvou-agent/pull/468)（computer-use）、[pinvou-agent#472](https://github.com/Pinvou/pinvou-agent/pull/472)（一键导出）依赖已登记底座能力
+- [Pinvou/CodeWhale#115](https://github.com/Pinvou/CodeWhale/pull/115) 保留 shell 默认环境并合并叠加，Windows 显式变量名按大小写不敏感覆盖；[Pinvou/CodeWhale#116](https://github.com/Pinvou/CodeWhale/pull/116) 已以 [`e9a7f48da1`](https://github.com/Pinvou/CodeWhale/commit/e9a7f48da1) 合入，将返回的失败结果标志写入实际历史并验证会话往返。两项均在 T2 内，不增加主题。
+- [Pinvou/CodeWhale#116](https://github.com/Pinvou/CodeWhale/pull/116) 选择性前移上游 `2ae7460e4` 的 `is_error` 映射；该映射不在 v0.9.12 基线内，上游同一提交的取消 metadata 与 shell receipt 改动未纳入。成功返回但 `success=false` 的结果以及中断且未执行的标记记为失败，正文保留；原有执行错误、成功及 schema 加载但未执行的成功语义不变。
+- 影响面为持久化历史的 `is_error`、恢复后 Anthropic 请求中的失败标志、CLI failure 计数、会话选择器预览、runtime API 会话 JSON/工具回执，以及 Pinvou 应用恢复工具卡片时由 `!is_error` 回填的成功状态（`bridge-shared-helpers.js`）。实时工具卡片与 ACP Failed 状态原已依据 `ToolResult.success`，不因这次历史标志映射而改变；CodeWhale TUI 恢复历史的渲染器不生成 ToolResult 卡片。子 Agent 记录器（`tools/subagent/mod.rs`）与 TUI `SyncSession` 镜像（`tui/ui/event_loop.rs`）原有的标志丢失仍是后续项，不声称 [Pinvou/CodeWhale#116](https://github.com/Pinvou/CodeWhale/pull/116) 已覆盖。
 - 指纹同时登记 Windows 默认值/构造器/显式覆盖/原生工具测试及 `forkguard_tool_failure_flag_survives_recording_and_round_trip`。底座合入不等于客户环境或发布验证通过。
 
 ### 轮次绑定取消：宿主 stop 按轮身份分派（父仓适配，本 PR）
 
-- 底座半边已并入登记批次：CodeWhale PR #38（squash `f5c68cab8`，见第 3 节提交序列与 T1 保留内容）把共享 cancel 槽升级为 `TurnCancelSlot { turn_id, token }`，并提供宿主入口 `EngineHandle::cancel_turn(turn_id, reason, mode) -> bool`（身份校验、steer 处置与 token 克隆在同一把槽锁内完成）与收口期 `EngineHandle::publish_stop_disposition(reason, mode)`（只发布 stop 处置、绝不触发任何 token）。
-- 底座候选半边（复审轮新增，封闭边界 ③）：`Op::SendMessage` / `Op::EditLastTurn` 增加宿主提交关联字段 `submission_id`，由该轮的 `TurnStarted` 逐字回显；全部运行时自启路径（idle 子代理完成、后台 shell 唤醒、goal 延续、composer shell 命令）恒回显 `None`；线协议 `EventMsg::TurnStarted` 携带同一增量字段（`serde(default)` 缺省缺席，向后兼容）。回归 `forkguard_turn_started_echoes_submission_id_self_starts_stay_none` 钉死回显契约：宿主提交轮的 `TurnStarted` 回显自身令牌、自启轮恒 `None`。该提交已随 #58 以 squash `f05b9acfa` 合入（2026-09-17），并随 2026-09-17 批次把公开 `pinvou3-clean` 推进至 `92427bd8d`。
-- 父仓配套（本 PR，与底座共同封闭 pinvou-agent#254）：`EnginePool::cancel` 的取消闭包在 `arm_pending_cancel_and_cancel` 的同一 state 锁临界区内领取 (epoch、已观察 turn_id、收口期) 同源身份快照，经 `turn_bound_cancel_action` 纯函数分派——绑定命中走 `cancel_turn_with_mode`（槽已切换时底座整体跳过、不发布处置）；目标轮尚未被 forwarder 观察到（submit→TurnStarted 窗口）与终态收口期收敛为仅 `publish_stop_disposition`、绝不开火——窗口内引擎槽可能已是延迟观察到的自主续跑轮活 token，无差别开火即 #254，真正在途的目标轮由同临界区内 arm 的 `pending_cancel` 在 TurnStarted 后按 turn 绑定重放取消（槽已切走则底座身份校验把重放整体丢弃）；forwarder 的 `pending_cancel` 重放改为 turn 绑定，且仅当事件回显的提交令牌与武装时记录的一致才消费重放：宿主提交路径（用户发送、多智能体、评测重放、编辑上一轮）经 `Pinvou3Bridge::next_submission_id` 统一铸造 `sub-<uuid>` 令牌并在武装时记入 lifecycle，超越自启轮的 `TurnStarted`（无令牌或异令牌）既不能消费重放、也不能把取消引到自身，宿主提交轮自身的回显到达时重放按 turn 绑定精确落地（app 回归 `overtaking_self_started_turn_started_cannot_consume_the_replay`）。消费闸门仅由提交令牌构成：武装时记录的 epoch 仅作溯源、不参与消费判定——窗口内无关自主轮可以完整跑完 start→terminal 生命周期，使目标轮自身的 `TurnStarted` 以 newly-active 身份推进 epoch，若以 epoch 为消费闸门会在回显精确匹配时误拒、静默丢失用户 stop（app 回归 `pending_stop_replay_survives_an_autonomous_lifecycle_before_the_target_starts` 按 started→terminal→目标 started 的 forwarder 顺序钉死该时序）。武装缺令牌今日不可达（全部宿主提交路径均铸造令牌），arm 站点会发出 `log::warn`，且无令牌重放与任何回显（包括 `None`）都不匹配、永不可消费（回归 `pending_cancel_armed_without_submission_id_is_never_consumed`），消费闸门因此不可能被静默重开。已知边界：① 级联取消（`Op::CancelSubAgents`）未随裁决收敛，绑定跳过时仍取消引擎当前全部子智能体（N 的遗留清理是停止契约，与 N+1 刚派生的子智能体在 app 侧不可区分）；② 入口即 idle 的 backstop（stop=clear 契约）刻意保留无绑定开火——该路径无目标轮可裁决，若引擎已自主续跑，命中其活 token 是 clear 契约的预期语义，瞄准已结束轮的 stop 入口快照为 Some、不会走到该分支；③ 原登记的追击超越窗口（自启后续轮的 `TurnStarted` 抢先消费重放并把取消引到自身、宿主 stop 静默丢失）已由本轮底座提交关联回显 + 父仓回显匹配消费闸门封闭（见上两条），该边界不再保留；④ 计划轮监督器（`wait_for_scheduled_terminal`）保留其先于 turn 绑定契约的无绑定 `cancel_with_reason(External)` 开火（自动化到期/停止权威，语义即整体叫停引擎当前活动）：开火点在观察到计划轮自身 `Started` 信号之后；先于该观察到达的取消请求会先闩锁，待 `Started` 观察到时才开火（等待超 30 秒则按 Timed out 放弃），落在该观察间隙内的自启续跑会承受这次无绑定命中——非本 PR 引入，保留原状；改走 turn 绑定 `cancel_turn` 属自动化契约变更，留作后续工作；⑤ 引擎回收（`reclaim_engine_entry` 经 `engine.cancel_current()`，删除/换模型/闲置收割）保留无绑定开火：回收即引擎拆除——条目已先行摘除、forwarder 随即中止并按需补发 Interrupted 终态、`Op::CancelSubAgents`+`Op::Shutdown` 按同通道 FIFO 收尾，轮次随引擎消亡，不存在「错误轮幸存」，若引擎已自主续跑而 forwarder 未观察，命中其活 token 属回收契约的预期语义。另一处已知有损角落：stop 武装后，若一条超越的自主续跑先跑完 start→terminal 重开 reserve 闸门、用户又在目标轮自身 `TurnStarted` 被处理前发送新消息，`reserve()` 的整体清理会丢弃该武装（重放无回显可匹配、静默失效）；窗口极窄且可恢复——目标轮真正开跑后再次 stop 即按 BoundTurn 精确命中。
-- 候选登记已回收：#58 落地后父仓 gitlink 随登记批次重钉（回收时为 `92427bd8d`，`EXPECTED_COMMITS` 相应推进），`CANDIDATE_HEAD`/`CANDIDATE_COMMITS=29` 机制移除；其后 #552 批次已把登记头推进至 `7fc36e587`（`EXPECTED_COMMITS` 36，历史登记值）；指纹层保留底座回显契约回归与父仓超越序回归两条锚点；`verify-public-submodule.sh` 恢复绿（过渡期断言 gitlink = `pinvou3-clean` 分支头）。
+- 底座半边已并入登记批次：CodeWhale PR [Pinvou/CodeWhale#38](https://github.com/Pinvou/CodeWhale/pull/38)（squash `f5c68cab8`，见第 3 节提交序列与 T1 保留内容）把共享 cancel 槽升级为 `TurnCancelSlot { turn_id, token }`，并提供宿主入口 `EngineHandle::cancel_turn(turn_id, reason, mode) -> bool`（身份校验、steer 处置与 token 克隆在同一把槽锁内完成）与收口期 `EngineHandle::publish_stop_disposition(reason, mode)`（只发布 stop 处置、绝不触发任何 token）。
+- 底座候选半边（复审轮新增，封闭边界 ③）：`Op::SendMessage` / `Op::EditLastTurn` 增加宿主提交关联字段 `submission_id`，由该轮的 `TurnStarted` 逐字回显；全部运行时自启路径（idle 子代理完成、后台 shell 唤醒、goal 延续、composer shell 命令）恒回显 `None`；线协议 `EventMsg::TurnStarted` 携带同一增量字段（`serde(default)` 缺省缺席，向后兼容）。回归 `forkguard_turn_started_echoes_submission_id_self_starts_stay_none` 钉死回显契约：宿主提交轮的 `TurnStarted` 回显自身令牌、自启轮恒 `None`。该提交已随 [Pinvou/CodeWhale#58](https://github.com/Pinvou/CodeWhale/pull/58) 以 squash `f05b9acfa` 合入（2026-09-17），并随 2026-09-17 批次把公开 `pinvou3-clean` 推进至 `92427bd8d`。
+- 父仓配套（本 PR，与底座共同封闭 pinvou-agent#254）：`EnginePool::cancel` 的取消闭包在 `arm_pending_cancel_and_cancel` 的同一 state 锁临界区内领取 (epoch、已观察 turn_id、收口期) 同源身份快照，经 `turn_bound_cancel_action` 纯函数分派——绑定命中走 `cancel_turn_with_mode`（槽已切换时底座整体跳过、不发布处置）；目标轮尚未被 forwarder 观察到（submit→TurnStarted 窗口）与终态收口期收敛为仅 `publish_stop_disposition`、绝不开火——窗口内引擎槽可能已是延迟观察到的自主续跑轮活 token，无差别开火即 [pinvou-agent#254](https://github.com/Pinvou/pinvou-agent/issues/254)，真正在途的目标轮由同临界区内 arm 的 `pending_cancel` 在 TurnStarted 后按 turn 绑定重放取消（槽已切走则底座身份校验把重放整体丢弃）；forwarder 的 `pending_cancel` 重放改为 turn 绑定，且仅当事件回显的提交令牌与武装时记录的一致才消费重放：宿主提交路径（用户发送、多智能体、评测重放、编辑上一轮）经 `Pinvou3Bridge::next_submission_id` 统一铸造 `sub-<uuid>` 令牌并在武装时记入 lifecycle，超越自启轮的 `TurnStarted`（无令牌或异令牌）既不能消费重放、也不能把取消引到自身，宿主提交轮自身的回显到达时重放按 turn 绑定精确落地（app 回归 `overtaking_self_started_turn_started_cannot_consume_the_replay`）。消费闸门仅由提交令牌构成：武装时记录的 epoch 仅作溯源、不参与消费判定——窗口内无关自主轮可以完整跑完 start→terminal 生命周期，使目标轮自身的 `TurnStarted` 以 newly-active 身份推进 epoch，若以 epoch 为消费闸门会在回显精确匹配时误拒、静默丢失用户 stop（app 回归 `pending_stop_replay_survives_an_autonomous_lifecycle_before_the_target_starts` 按 started→terminal→目标 started 的 forwarder 顺序钉死该时序）。武装缺令牌今日不可达（全部宿主提交路径均铸造令牌），arm 站点会发出 `log::warn`，且无令牌重放与任何回显（包括 `None`）都不匹配、永不可消费（回归 `pending_cancel_armed_without_submission_id_is_never_consumed`），消费闸门因此不可能被静默重开。已知边界：① 级联取消（`Op::CancelSubAgents`）未随裁决收敛，绑定跳过时仍取消引擎当前全部子智能体（N 的遗留清理是停止契约，与 N+1 刚派生的子智能体在 app 侧不可区分）；② 入口即 idle 的 backstop（stop=clear 契约）刻意保留无绑定开火——该路径无目标轮可裁决，若引擎已自主续跑，命中其活 token 是 clear 契约的预期语义，瞄准已结束轮的 stop 入口快照为 Some、不会走到该分支；③ 原登记的追击超越窗口（自启后续轮的 `TurnStarted` 抢先消费重放并把取消引到自身、宿主 stop 静默丢失）已由本轮底座提交关联回显 + 父仓回显匹配消费闸门封闭（见上两条），该边界不再保留；④ 计划轮监督器（`wait_for_scheduled_terminal`）保留其先于 turn 绑定契约的无绑定 `cancel_with_reason(External)` 开火（自动化到期/停止权威，语义即整体叫停引擎当前活动）：开火点在观察到计划轮自身 `Started` 信号之后；先于该观察到达的取消请求会先闩锁，待 `Started` 观察到时才开火（等待超 30 秒则按 Timed out 放弃），落在该观察间隙内的自启续跑会承受这次无绑定命中——非本 PR 引入，保留原状；改走 turn 绑定 `cancel_turn` 属自动化契约变更，留作后续工作；⑤ 引擎回收（`reclaim_engine_entry` 经 `engine.cancel_current()`，删除/换模型/闲置收割）保留无绑定开火：回收即引擎拆除——条目已先行摘除、forwarder 随即中止并按需补发 Interrupted 终态、`Op::CancelSubAgents`+`Op::Shutdown` 按同通道 FIFO 收尾，轮次随引擎消亡，不存在「错误轮幸存」，若引擎已自主续跑而 forwarder 未观察，命中其活 token 属回收契约的预期语义。另一处已知有损角落：stop 武装后，若一条超越的自主续跑先跑完 start→terminal 重开 reserve 闸门、用户又在目标轮自身 `TurnStarted` 被处理前发送新消息，`reserve()` 的整体清理会丢弃该武装（重放无回显可匹配、静默失效）；窗口极窄且可恢复——目标轮真正开跑后再次 stop 即按 BoundTurn 精确命中。
+- 候选登记已回收：[Pinvou/CodeWhale#58](https://github.com/Pinvou/CodeWhale/pull/58) 落地后父仓 gitlink 随登记批次重钉（回收时为 `92427bd8d`，`EXPECTED_COMMITS` 相应推进），`CANDIDATE_HEAD`/`CANDIDATE_COMMITS=29` 机制移除；其后 [pinvou-agent#552](https://github.com/Pinvou/pinvou-agent/pull/552) 批次已把登记头推进至 `7fc36e587`（`EXPECTED_COMMITS` 36，历史登记值）；指纹层保留底座回显契约回归与父仓超越序回归两条锚点；`verify-public-submodule.sh` 恢复绿（过渡期断言 gitlink = `pinvou3-clean` 分支头）。
+
+
+### 本轮维护头对齐
+
+固定维护提交 `803e672bb` 已包含 CodeWhale [Pinvou/CodeWhale#92](https://github.com/Pinvou/CodeWhale/pull/92) 的逻辑调用幂等身份契约：同一逻辑调用的重试复用 ID，不同工具循环调用生成独立 ID，沿现有 T1 宿主与模型调用边界登记。[Pinvou/CodeWhale#92](https://github.com/Pinvou/CodeWhale/pull/92) 最终 PR 树与维护合入 `0cb1aec47` 的树完全相同，25 个操作身份测试声明及已有指纹在当前维护头保留；这是源码保全证据，实际测试执行结果单独记录。主线 `3118c36b8` 尚无该能力，旧内容分支 `8b5a86390` 也不是维护头，不作为最终 gitlink。后续 [Pinvou/CodeWhale#102](https://github.com/Pinvou/CodeWhale/pull/102) 测试与未用 API 清理、[Pinvou/CodeWhale#96](https://github.com/Pinvou/CodeWhale/pull/96) 会话导出、[Pinvou/CodeWhale#103](https://github.com/Pinvou/CodeWhale/pull/103) checkpoint 与 [Pinvou/CodeWhale#104](https://github.com/Pinvou/CodeWhale/pull/104) toolbox 变更沿既有主题维护；不能仅以维护头身份代替回归验证。
 
 ## 1. 为什么本次使用 clean re-fork
 
@@ -104,9 +204,9 @@
 | 上游已有，删除 fork | 会话 snapshot/recovery、edit-last-turn、post-compaction tokens、route budget、严格直连模型大小写、JSON 容器修复、厂商原生搜索、Windows UTF-8、provider pin 等 | 采用上游实现和测试，不复制旧代码 |
 | 语义迁移 | `Yolo`/`Auto` 模式、全局 reasoning、旧 custom-tools/disabled-skills 接口 | 映射到 `Agent` + approval/trust、逐轮 `Op::SendMessage` reasoning、`ExtraTools` 与显式 Skills 根 |
 | 继续保留 | 宿主 facade/route limits、可靠 steer 与批量取消、MCP secret resolver、raw worker ledger、逐轮最终分发安全、64 KiB File 上限、prompt ownership（含 locale bookend 瘦身接线，只约束回复语言、不约束思考语言）、Automation conversation/schema/lifecycle | 重写到 v0.9.12 当前 Engine/Task/Prompt 结构并增加结果式测试 |
-| 继续保留但默认关闭 | r13 benchmark eval controls | 在 v0.9.12 架构上恢复无歧义 missing-read-action repair；仅由 benchmark feature 显式启用，桌面默认路径关闭，父仓 `benchmark-hooks` 负责编排与观测。final-only-after-tool-budget 自 `450fb08a3`（2026-09-29，#504）起宿主不再 arm（工具调用轮数上限已整体移除，budget 永不耗尽，arm 是死代码），底座侧机制与其 forkguard 测试保留，作为未来上游化/删除决策的候选 |
-| 继续保留 | #35 API 搜索链直接以 Bing 收尾的覆盖 | 配置型 API backend 失败后直接落到免密 Bing。DuckDuckGo 的内部 Bing fallback 只覆盖空结果/challenge，不覆盖连接失败；在 DuckDuckGo 不可达的网络中把它作为外层尾部会提前返回错误，因此恢复直接 Bing 尾部并以结果式测试锁定全部 API provider |
-| 采用上游删除 | stuck/read-repeat/coaching guards | 接受上游 `b39cf5650` 的处置：旧 stuck 指纹不含结果摘要，会把活跃 job 的重复 poll 误判为无进展；不恢复旧 guard 或相关环境开关，继续依靠有限 `max_steps`、每轮墙钟和取消边界（宿主自 `450fb08a3` 起不设工具调用轮数预算） |
+| 继续保留但默认关闭 | r13 benchmark eval controls | 在 v0.9.12 架构上恢复无歧义 missing-read-action repair；仅由 benchmark feature 显式启用，桌面默认路径关闭，父仓 `benchmark-hooks` 负责编排与观测。final-only-after-tool-budget 自 2026-09-11 起宿主不再 arm（工具调用轮数上限已整体移除，budget 永不耗尽，arm 是死代码），底座侧机制与其 forkguard 测试保留，作为未来上游化/删除决策的候选 |
+| 继续保留 | [Pinvou/CodeWhale#35](https://github.com/Pinvou/CodeWhale/pull/35) API 搜索链直接以 Bing 收尾的覆盖 | 配置型 API backend 失败后直接落到免密 Bing。DuckDuckGo 的内部 Bing fallback 只覆盖空结果/challenge，不覆盖连接失败；在 DuckDuckGo 不可达的网络中把它作为外层尾部会提前返回错误，因此恢复直接 Bing 尾部并以结果式测试锁定全部 API provider |
+| 采用上游删除 | stuck/read-repeat/coaching guards | 接受上游 `b39cf5650` 的处置：旧 stuck 指纹不含结果摘要，会把活跃 job 的重复 poll 误判为无进展；不恢复旧 guard 或相关环境开关，继续依靠有限 `max_steps`、每轮墙钟和取消边界（宿主自 2026-09-11 起不设工具调用轮数预算） |
 
 ### 上游测试处置注记
 
@@ -122,41 +222,6 @@
 
 | Commit | 主题 | 说明 |
 |---|---|---|
-| `cc2adf8ef` | T2修复 | T11 收口：Moonshot 工具 schema 按已发布 MFJS 文档精确重写——advisory 关键字剥离（`strip_mfjs_advisory_keywords`）、空 items 修复（`remove_empty_mfjs_items_schemas`）、scalar const→enum 转换（string/number/integer 含类型推断；bool/null/object/array 仍失败关闭）、预算对齐 walle conf.go 默认值（anyOf 10→500 等），嵌套多分支 allOf 保持失败关闭（`UnsupportedNestedAllOf`）；pptx schema fixture 与 engine 测试随附。父仓同 PR 完成 close-out re-pin：guard 登记头/census、镜像与单元测试注记、gitlink 钉一并翻转至已发布面；#147（DeepSeek 面）仍上游开放，不在本镜像范围 (#143) |
-| `e14f25733` | T2修复 | Anthropic 输入 schema 原样下发（verbatim），Anthropic wire 不再经 Moonshot 面改写；provider 面收尾之一 (#146) |
-| `d39ebb862` | deps | rusqlite 0.43.0（soundness fixes 线；rust-version 1.89 地板同步）；父仓同 PR 抬 pinvou3-app/pinvou-knowledge 声明并重锁（bundled libsqlite3-sys 带 links 键，双 major 不能共存）(#170) |
-| `78e7b7227` | deps | #165/#167 之后的依赖卫生收尾 (#168) |
-| `9ef9e7d26` | perf | session 元数据回退缓冲复用（session_manager 内部，省重复分配）(#127) |
-| `a665e7296` | T1/T2 | 宿主模型 HTTP 策略：引擎 Config 增 `model_http_policy`/`vision_model_http_policy`，以 in-memory trusted capabilities 在配置快照重载后存活回放；引擎内部接线，宿主结构体无新必填字段，父仓无适配 (#151) |
-| `582b3adb5` | T9修复 | MiniMax `reasoning_details` 仅在网关 wire 镜像 (#145) |
-| `d2ab9650b` | T2修复 | shell stdin EOF：无 payload 的前台与 sync 运行正确收流（shell.rs 扩展 + 大量回归）(#139) |
-| `e0ba28a8e` | deps | web linting 迁至 eslint 10 (#169) |
-| `4712e8a91` | T2修复 | xAI：object 分支的根 union 直通（根组合扁平化对 typed object 分支放行）(#144) |
-| `062840b27` | T9修复 | vendor routes 识别 kimi k3.1 家族（agent/config/provider 判定面）(#137) |
-| `d309dcc3e` | T2修复 | 统一 MCP 只读分类器名单：dispatch/tool_preparation 等多处名单收敛单源，只读判定不再漂移 (#160) |
-| `6f7ef960e` | CI同步 | Unix 超时夹具子进程泄漏修复（hooks/executor、mcp stdio_client；测试稳定性）(#158) |
-| `6ca7ed618` | T1/T2 | 路线输出预算组合共享并钉住输入（context/route_budget/client；#150 宿主暴露面的内部收口）(#155) |
-| `e352de6e6` | T4修复 | idle 引擎退役不丢工作（`idle_shutdown` 新模块；subagent/shell 协同面与回归扩展）(#149) |
-| `1998eec4b` | 文档 | contributing 指向 fork 贡献分支 pinvou3-clean (#166) |
-| `69a00277e` | T2fix | 嵌套 if 收拢与 rustdoc 链接修复（等价改写无行为变化）(#164) |
-| `77d411d06` | deps | 清理 dependabot 遗留安全通告 (#171) |
-| `809f88b8c` | deps | 维护线 node 卫生与范围内升级 (#167) |
-| `4656c0a21` | T6新增 | 有界模型限流恢复：client 重试/退避与 `core/capacity` 新模块（T6 launch gate `DynamicGate` 自 governor.rs 迁入此处，guard T6 指纹随之迁移）；config.example.toml 增限流恢复段；新增 `Event::ModelRecovery` 事件（含 `RecoveryReceipt`），父仓 assistant forwarder 穷尽 match 同 PR 补臂（info 日志，对齐 parity 的 Status 面；UI 面留作后续产品决策） (#141) |
-| `534d1f47e` | deps | 依赖分节如实化与 MSRV 门控锁清扫 (#165) |
-| `687358f7e` | T2 | 一方 session-reader 只读读取面分类修复：`mcp_session-reader_read_session` 与 `mcp_session-reader_list_sessions` 加入引擎只读辅助名单——服务端契约（游标分页、仅已完成回合、逐条截断、跨 session 前缀拒绝）使其真只读，此前被误分类为需审批的网络工具，Plan 钉死的 aux lane 唯一工具即此读取时在执行前即死锁；名单精确匹配使前缀伪装（`mcp_session-reader_read_session_export`）仍留在需审批侧。registry/tests.rs 以数据条目扩展既有只读面测试（无新增 `forkguard_*` 行为名，登记数仍 301）；父仓无镜像分类，透明 (#157) |
-| `8e8d52fdb` | T2 | rustc/clippy 1.100 stable（2026-11-09）新 lint 适配五处，等价改写无行为变化：terminal 探针测试的 `map_err(|err| io::Error::other(err.to_string()))` 对 `Infallible`（ratatui 0.30 `with_options` 返回 `B::Error`、`TestBackend::Error` 为 uninhabited）调用 `to_string()` 被稳定 never 类型后的 `unreachable_code` 证明为死代码，改为 `map_err(io::Error::other)` 直传（转换 load-bearing 保留）；`fleet/manager.rs` needless_bool 化简为 `Ok(started)`；subagent coord ledger 与 `tui/auto_review.rs` needless_bool 收尾表达式化；`tui/transcript/tests.rs` ×2 needless_range_loop 改 `per_cell[..3].iter().enumerate()`。对照纯净 `6f7a3a748` 以 1.99.1 复跑同款命令确认五处恰为 1.100 新增；all-targets 严格面遗留 2 处 collapsible_if 与 `cargo doc -Dwarnings` 的 4 处 rustdoc 私有链接错误在 1.99.1 下同样存在（既有债务，未触碰，留待后续）。首次由父仓 Windows 回归腿（codewhale-tui lib test 编译）暴露 (#156) |
-| `6f7a3a748` | deps | 升级 rusqlite 0.41.1 / libsqlite3-sys 0.39.1（捆绑 SQLite 3.54.1，关 RUSTSEC-2026-0459）、rmcp 3.9.0（关 RUSTSEC-2026-0462）、rio-vt 0.5.29（关 RUSTSEC-2026-0430）；子模块 MSRV 声明抬至 rust-version 1.89（低于父仓 1.90 下限，父仓无需动作）(#152) |
-| `e972a9a05` | T1/T2 | 引擎 route 输出预算对宿主暴露：新增公共只读包装供宿主查询各路线输出预算；纯增量、父仓透明 (#150) |
-| `5f15cce57` | T2 | todo 工具条目 status 默认值移出 required schema，恢复端可省略 status；相对上游的显式 fork-distinct schema 偏差，随本行登记；fork-guard 以 schema 指纹×2（`"required": ["content"]` 与含 Defaults to pending 的描述行）加两条 #148 测试的按名 pinned 执行钉守护（二者不以 `forkguard_` 命名，改名/删除即响红）(评审 JensenChen28 5871983071) (#148) |
-| `78804c83e` | T2 | 保留终态错误的真实来源：内部 `TurnComplete` 增 `error_source: Option<TurnErrorSource>`（Model/Runtime 产方证据；不进线协议，parity 测试钉死 wire JSON 无该键）；父仓 forwarder 以 `error_source: _` 吸收 (#142) |
-| `37be2844f` | T3 | 残余模型面文案修复（2026-10-07 审计批次）：TUI 文案/工具描述/skills/fixtures 失实声明逐项更正；另携带三处行为变更——fim_edit 锚点歧义由静默取首选改为拒绝并报出现次数（新增 Prefix/SuffixAmbiguous 错误）、bundled skill 代际 12→13 强制刷新（legacy v4 正文按摘要退役）、commands 条目 schema 收紧 `additionalProperties: false`；父仓透明 (#136) |
-| `11cba403d` | deps | undici 7.30.1 与 msal-node 7.1.2 的 npm lock 内刷新，关闭 `pinvou3-clean` 当时全部 4 条 open Dependabot 高危告警；仅 lockfile，无 manifest 或源码改动（#135） |
-| `8a4719fd4` | T3 本地化 | 清扫 locale 包过时模式文案：补完 rail→workbar 改名的非英文一半（11 个语言包 88 个 rail 词键），补齐多月未随英文发布的 must-translate 键并新增缺失门禁；全部 value-only 替换，`en.json` 与基线逐字节一致（#134） |
-| `4e75c6a07` | T3 | fetch_url 工具描述移除失实的 "sandboxed" 声明：改写为注明 Bash 工具的沙箱策略可能拒绝出站网络，fetch_url 本身是进程内 HTTP 客户端；citation 与 login-wall 句保持不变（#133） |
-| `e2a0e14fd` | T3 底座登记批次 | tri-mode 安全模型（Plan/Auto/YOLO + 会话级 ask-on-guardrail 开关）引擎侧行为契约：host-armed guardrail prompts 与 authority-transition notice。武装发布粘滞、preview 计划姿态、runtime pump 尊重 force_prompt、status 后缀只报真实翻转、窄化 provenance 轮次不误报 "(host)" 转换行、Auto-Review 窄化降级结构化回执、协议 crate ChangeMode 载荷 serde 钉与隔离运行时诚实姿态回执等，经逐轮评审收敛；`forkguard_*` 行为名随本批次显著净增（#131） |
-| `4e560354c` | T1/T2 | 回移上游 run-completion API 与 Windows GNU LLVM bindings：两处 fork engine factory 暴露 cancel-safe 的精确 run 完成发布（正常/异常完成在自有 run future drop 后发布，直接构造器报告 NotObserved），exec 消费方在 Shutdown 投递与等待间共享两秒预算，替代原无界 Shutdown send 并保留原任务结果；rquickjs bindgen 仅对 Windows GNU LLVM 启用。无依赖版本或 lockfile 变更（#129） |
-| `449edbf0b` | T2 | 固定子任务身份与完整输出恢复：精确及历史 ID 不回退同名任务，resume/mail/wait/inspect 保留捕获身份与真实结果并如实报告 gone；typed tool_call_id 与默认 artifact 命名空间分离，classic session 输出复用不可变写入防规范化碰撞；partial FIFO 投递以仅测试编译的确定性钩子验证。结构化摘要恢复 footer 收敛到共享 helper `model_context_recovery_footer`（指纹随迁至 truncate.rs）（#124） |
-| `e5a8af221` | T2 | 释放被中断子任务永久滞留的写 claim（会话级写锁死锁根因）并让续接 spawn 继承 worktree 隔离路径规则；与 #119 六文件共享且 hunk 范围不相交，每项修复带红绿测试，F1 经变异验证（#123） |
 | `38dd961ea` | T1 | 重建 v0.9.12 宿主 facade、路由与嵌入边界 |
 | `a5c12e203` | T2 | 保留工具兼容、MCP secret 与执行期安全入口 |
 | `7dc1a429a` | T3 | 恢复宿主静态 prompt 所有权 |
@@ -172,61 +237,68 @@
 | `881cf4444` | 精确 SHA CI 收口 | macOS npm wrapper 在可选 sccache 丢失后的冷启动 release build 可使用 60 分钟上限，并以 wiring 回归锁定例外只作用于该 job |
 | `baa87f4de` | T4 复审修复 | offline-misfire skip 只作用于 recurring，使过期一次性任务仍精确持久入队一次后暂停 |
 | `1fafee7e2` | T2 复审修复 | 所有搜索后端不可用时恢复可操作且脱敏的 provider/config 配置提示 |
-| `a7215d3c4` | 门禁修复 | 恢复 pinvou3-clean 分支保护的必需合并检查（#49） |
-| `bf435e5e8` | T4 修复 | artifact 清理失败时保持终端任务内存一致（#47） |
-| `c3a35216e` | T2 文档 | 模型面工具描述与提示词对齐实际行为，36 个工具文件（#41） |
-| `a89048184` | T2 修复 | finance 工具接入网络策略闸门（fail-closed）、verifier 不再教退役工具名、notify 配置方法合同钉、fleet-manager 技能补 `resume`/`stop --all`（#31） |
-| `ff4add43e` | T2 增强 | execpolicy phase-2：cmd.exe 单字母斜杠旗标跳过、deny 中段通配符、`.exe` 后缀折叠、绝对路径规则精确匹配、规则集跨克隆活共享、subagent 工具调用过同一 execpolicy 门（#37） |
-| `f5c68cab8` | T1 修复 | 共享取消槽绑定轮次身份：`TurnCancelSlot` 原子换装、`cancel_turn(turn_id)` 身份校验+处置+令牌同锁、`publish_stop_disposition` 收口期只发处置不开火（#38，修 #254 底座半边） |
-| `3f8a25eef` | 文档 | CHANGELOG 补记 API 搜索链直接无 key Bing 尾部与大陆网络成因（#39） |
-| `dd7b7785f` | T6 新增 | subagent 自适应限流：`DynamicGate` 可缩容 launch gate + `RateLimitGovernor` 60s 滑窗 AIMD（≥2 事件或 >30% 减半、≥4 暂停、时间驱动探活自愈），429 重试尊重 Retry-After/全抖动退避（#43） |
-| `1d9ee26e6` | T2 修复 | Bash 工具指引与执行同一 shell dispatcher 派生（Windows PowerShell 不再收到 login-shell 指引）（#50，取代 r13 线 #42） |
-| `68461e84e` | T2 增强 | 工具结果经 `metadata.images` 携带图片：与用户附件同路径的 `<image>` 三元组、单结果上限 2 张、坏图降级不失败轮次（#48，computer-use 截图回传基础） |
-| `09ebba3fa` | T5 新增 | 会话全保真 tar.xz 导出：`session_export` 模块 + `codewhale sessions export` CLI，liblzma 静态压缩，刻意不脱敏与 `/export` 互补（#51） |
-| `6ae5b1734` | T1 修复 | GLM-5.3/5.3-Flash forced-thinking：`disabled` 改写为 `enabled`+`low`，effort 别名映射到 low/high/max（#52，默认 Z.ai 模型 `off` 档必现报错的修复） |
-| `ae7e3fb36` | T1 修复 | BigModel 通用端点 `open.bigmodel.cn/api/paas/v4` 纳入第一方 Chat 路由谓词，推理控制在两 host 统一（#53） |
-| `72e98fd89` | T3 修复 | 模型面文本停指不存在的工具：技能索引 Usage 与子代理 `## Skills` 头教 `tool_search` 两段激活与直呼注水兜底、mcp-discovery 注册命令按可用性自条件并停引退役 `exec_shell`、best-of-n `create_goal` 存在性门控、父上下文提示改引首轮必活 `read`/`bash`、捆绑技能退役/隐藏名清单清扫、web/fetch 工件元数据补 `evidence_available: true`（web_run 溢出、fetch_url 全部落盘工件）使 `retrieve_tool_result` 次轮自动激活、`MAX_REGISTRY_MATCHES` 与「eight」文案编译期互钉（#56） |
-| `f05b9acfa` | T1 新增 | `TurnStarted` 回显 host 提交的 `submission_id`（SendMessage/EditLastTurn 携带、全部自启续轮路径一律 `None`、wire 事件同步加字段），主机侧可区分在途提交与越前自启（#58，#254 回放越窗收口的底座半边） |
-| `102da17a1` | T3 修复 | `<project_instructions>` 与 repo constitution 来源标签相对化：共享渲染助手统一系统提示与上下文报告，未变更内容的大小写重读不再产生伪 `<context_update>` 追加，绝对路径退出 provider 边界标签（#59，自 #54 拆出；祖先链/项目规则标签维持绝对路径，遗留见父仓 #514） |
-| `889fc2f99` | 门禁修复 | 基线重同步（自 #56 剥离的搭车修复）：TUI CHANGELOG 切片补 DDG→Bing 记录、v0.9.12 事实文件与生成页刷新、engine/tests.rs clippy 冗余闭包、telemetry 信任文案改钉 0.9.11 历史 ask-first 先例并以契约测试锚定（#60） |
-| `92427bd8d` | T3 修复 | stopship 发布验收侦察轮改走两段激活：一次 `tool_search` 激活 deferred `grep_files` 后按原证据契约检索、第三响应出 verdict，简报停引隐藏别名 `File` 与退役 `search_content`，表面/fixture 文本/行为三条 forkguard 互钉（#61） |
-| `2ab5e64b5` | T7 修复 | 压缩交接保持工具轮边界：chat wire 角色合法性校验（压缩轮保持合法 assistant/tool 序列）、重压缩保真实用户边界、压缩轮跨恢复保留、生成式压缩摘要识别、restored 拓扑合并限域，7 条 forkguard 互钉（#62） |
-| `ce783728c` | T2 修复 | computer-use 插件：zoom 后按裁剪区在父尺度重绑 raster 帧偏移（子栅格坐标不再错配全图）、ssh 下元素状态宿主侧记忆与 `state_wrong_computer` 校验、recording 与 switch_display/left_mouse_down 在 ssh 显式 fail-closed 并给出可操作原因、zoom 在 ssh 可用（远端裁剪源注入+宿主侧几何重绑）（#57） |
-| `7fc36e587` | T6 重构 | DynamicGate 重建于 tokio `Semaphore`（取消授权重派、陈旧等待者跳过不漏槽、缩容低于在途后续再准入），抽取 `is_governor_reported_rate_limit` 谓词并以 forkguard 钉 QuotaExhausted 不进治理窗，删除按成功/限流比例缩门的 ratio 启发式（治理窗缩容只认绝对阈值）、清理失实注释与死分支（#55，#43 评审收尾） |
-| `c4e6caf94` | T2 修复 | Windows PowerShell 执行策略兼容：所有 dispatcher 构造的 PowerShell 调用统一携带进程级 `-ExecutionPolicy Bypass`，10 条行为回归迁入 `forkguard_` 前缀；`-EncodedCommand` 内联重跑当前仅引擎同步内部分支可达、尚无生产调用方，组策略/AppLocker 场景待重试门接入前台执行车道后覆盖（与插件 `.ps1` 车道同类的后续改动）。父仓 Windows Rust 门禁执行两个 PowerShell 回归过滤器并拒绝零匹配，`fork-guard` 以 15 条源码/行为指纹固定该主题（#66） |
-| `8e5988119` | CI 同步 | CNB 镜像在 `CNB_GIT_TOKEN` 未配置的仓库探针跳过而非红检（#64） |
-| `6f780290f` | T1/T2/T3 修复 | agent/search/vision 工具面与运行时对齐，MCP boot 失败/恢复简报区分处理，直呼兜底话术并入 `HANDLE_READ_ACTIVATION_HINT` 共享常量（#67），fork-guard 两条指纹随之更新 |
-| `d349f2537` | T4 修复 | 有限超时治理（21 面审计高影响集）：外部工具审批与 `request_user_input` 人工等待不再 300s 自动拒绝并移出轮墙钟预算，后台空闲判定把运行中工具视为进展，MCP `tools/call` 预算 60s→1800s 且 `read_timeout` 继续约束快速请求，OAuth 回调 300s→900s，审批取消发 `approval.decided{interrupted:true}`（#63） |
-| `c5fadb86d6` | T7 新增 | subagent roster 动作列出宿主呈报的 profile：roster `profile_query` 支持过滤宿主 profiles，修复 `get()` 混同 host id 的去重（#65） |
-| `594860ce9` | T1/T3 修复 | 评估 #67 与上游重叠面并采纳上游四处做法：恢复历史隐藏内部运行时 handoff（保留 MCP system cell 显式例外）、read 结果按预算自限后免二次压缩（metadata 记实际字节为对上游的有意偏离）、行摘要器输出有界 child 路由回执（#68） |
-| `37c658da7` | T1 修复 | MCP boot 流式就绪：pending 连接逐个 settle 即时上架、boot 窗口内 turn catalog `tool_search` 重查、空结果与未配置区分并给 boot-aware 提示，收窄 boot 追加与 pool 诊断（#69） |
-| `7a7f65e8fd` | T3 修复 | fresh-review 残差收口：rlm `handle_read` 配对描述教激活路径（stdout 预览与截断标记同范），registry 上限 pin 列出第四个 eight 侧并加编译期+运行时双钉，submission 回显 forkguard 补齐全部四条自启路径（#71） |
-| `7f04c907d1` | T3 修复 | 祖先链与项目规则来源标签仓库相对化（git root 相对、正斜杠），checkout 移动/大小写改变不再扰动 pinned 系统提示前缀，双 checkout 字节一致回归（#70） |
-| `ba2243edd5` | T2 修复 | computer-use `screenshot(region)` 按裁剪区在返回 raster 上绑定原点：darwin/linux/win32 三后端坐标映射修正，zoom 契约延伸到截图路径（#72） |
-| `ba2a07768f` | T7 重构 | 压缩检查点识别族（摘要标记、provenance 常量、header 谓词、checkpoint 识别）原样迁至 `history_recognition` 叶模块，解除 `compaction`⇄`runtime_handoff` 依赖环，`compaction` re-export 保持路径兼容（#73） |
-| `684a93101c` | T2 修复 | Windows cfg(test) 门控：`tools/process.rs` 的 unix 专属测试 helper（`use super::*` 与 `shell_command`）随唯一 `#[cfg(unix)]` 测试一起门控，修复父仓 windows-rust-test 的 `-D warnings` 编译失败（#77） |
-| `61cb769be` | T7 修复 | restore 载体 provenance 锚定：带戳载体存在时仅锚定/删除真实载体，无戳遗留历史保留松散替换，粘贴摘要不再被误删或窃锚；镜像 wire 侧双序回归测试（#76，替换因服务端分支丢失事故无法合并的 #74） |
-| `44921cf02` | T2 修复 | 浮动 stable 工具链（1.99.0，2026-10-01 滚出）编译与 lint 复绿：`mark_taken` 的 `Atomic::fetch_update` 已更名 `try_update` 并弃用，MSRV 1.88 无新名，唯一调用点 `#[allow(deprecated)]` 并注明缘由（对旧工具链惰性）；顺带清掉 1.99 clippy 对存量代码的三处新发现（`agent_plugin` 单元素 `for key in ["args"]` 循环展开、错误串逐字节不变；`workflow_panel` 两处非捕获 Copy 闭包的多余 `&bounded` 借用）；首证于父仓 windows-rust-test `codewhale-tui` 编译红（#80） |
-| `3035a022e` | T1 修复 | 逐轮路由解析尊重自定义 wire：`RouteRequest` 增加 `wire_override`（仅 Custom 生效，内建保持 descriptor 策略），tui 路由层从活动 provider 表带出 dialect，客户端内部 rebind/请求/限额解析钉住传输自身 wire，receipts/preflight/逐轮客户端读同一协议；此前具名 `[providers.<name>]` 表配 `wire = "responses"/"anthropic"` 会被逐轮路径静默降级为 Chat Completions（#79） |
-| `41a039268` | T7 修复 | restore 无检查点不得删史：`restore_compaction_checkpoint` 的载体删除扫描改为仅在存在 provenance 带戳载体时运行，无戳历史的松散匹配不再把以摘要头开头的真实用户轮误删（#88） |
-| `3788c4161` | T5 修复 | 会话归档导出封闭在会话存储内：`session_artifacts_dir` 不再信任拼接后的 `<sessions>/<id>/artifacts` 路径（`is_dir` 跟随符号链接会把归档遍历重定向出会话存储），目录级收口先于成员级符号链接跳过生效（#89） |
-| `182f85411` | T4 修复 | #63 超时审计复审收口（十轮评审）：snapshot restore/history 解析器拒绝截断 git 捕获、plugin 面 drain 上限记为截断证据、app-server 流失败写回 consumed seq、任务初始化失败先做陈旧锁清扫、丢弃的 forced-approval publish 记日志不再吞掉、尾部 drain 跳过活性心跳、超时 gate 不伪造 exit code、陈旧 ref-update 锁清扫，及 mcp/runtime/tasks/subagents 十余处文档如实披露（#75） |
-| `0bc868ff0` | T4 修复 | drain-cap 测试的四个名字（`drain_pipe`/`DRAIN_CAPTURE_CAP`/`DRAIN_CAP_TRUNCATED_NOTE`/`Arc`/`Mutex`）不再经 tests mod 的 unix 门控 glob（#77 同形）解析，改为显式导入：测试本身平台无关（tokio duplex），Windows lib test 编译此前 7 处 E0425/E0433（#95） |
-| `906ffa979` | T5 修复 | Windows 硬链接计数改走稳定句柄 API：`number_of_links` 仍 unstable（`windows_by_handle`），父仓 Windows 腿 E0658；以 `GetFileInformationByHandle` 读取（与 Runtime store 身份检查同机制），无法打开/查询按单链接放行、由归档写入端的流式读取大声暴露真实问题；unix/fallback 臂仅增加未用 path 参数保持单一调用点（#94） |
-| `7624cd3db` | T4 特性 | human-wait 墙钟暂停（自主 #75 剥离，按 12-agent 对抗复审重建）：可交付决策面（runtime API 的 `decide_approval`/`submit_user_input`）上的审批/用户输入等待窗暂停任务墙钟并让 idle 时钟窗闭后全新重计，TUI 私有任务运行时无投递通道故不武装该窗、墙钟照常到期；聚合 24h fail-safe 上限跨整任务求和，超限以 `HumanWaitTimeout` 终态；parked 轮询自 200ms 捕获节奏倍退至 2s 上限、决策到达广播提前唤醒；逐 claim 突变验证红绿互钉（#78） |
-| `f27672935` | T1 修复 | 同 wire model/protocol 的 model-aware 请求及 subagent/fleet rebind 保留宿主冻结 route limits，避免无宿主 overrides 的静态重解析将声明输出额度降回未知模型 8192 默认钳制；跨模型/协议继续重建（#107，公开提交未含 DCO trailer） |
+| `a7215d3c4` | 门禁修复 | 恢复 pinvou3-clean 分支保护的必需合并检查（[Pinvou/CodeWhale#49](https://github.com/Pinvou/CodeWhale/pull/49)） |
+| `bf435e5e8` | T4 修复 | artifact 清理失败时保持终端任务内存一致（[Pinvou/CodeWhale#47](https://github.com/Pinvou/CodeWhale/pull/47)） |
+| `c3a35216e` | T2 文档 | 模型面工具描述与提示词对齐实际行为，36 个工具文件（[Pinvou/CodeWhale#41](https://github.com/Pinvou/CodeWhale/pull/41)） |
+| `a89048184` | T2 修复 | finance 工具接入网络策略闸门（fail-closed）、verifier 不再教退役工具名、notify 配置方法合同钉、fleet-manager 技能补 `resume`/`stop --all`（[Pinvou/CodeWhale#31](https://github.com/Pinvou/CodeWhale/pull/31)） |
+| `ff4add43e` | T2 增强 | execpolicy phase-2：cmd.exe 单字母斜杠旗标跳过、deny 中段通配符、`.exe` 后缀折叠、绝对路径规则精确匹配、规则集跨克隆活共享、subagent 工具调用过同一 execpolicy 门（[Pinvou/CodeWhale#37](https://github.com/Pinvou/CodeWhale/pull/37)） |
+| `f5c68cab8` | T1 修复 | 共享取消槽绑定轮次身份：`TurnCancelSlot` 原子换装、`cancel_turn(turn_id)` 身份校验+处置+令牌同锁、`publish_stop_disposition` 收口期只发处置不开火（[Pinvou/CodeWhale#38](https://github.com/Pinvou/CodeWhale/pull/38)，修 [pinvou-agent#254](https://github.com/Pinvou/pinvou-agent/issues/254) 底座半边） |
+| `3f8a25eef` | 文档 | CHANGELOG 补记 API 搜索链直接无 key Bing 尾部与大陆网络成因（[Pinvou/CodeWhale#39](https://github.com/Pinvou/CodeWhale/pull/39)） |
+| `dd7b7785f` | T6 新增 | subagent 自适应限流：`DynamicGate` 可缩容 launch gate + `RateLimitGovernor` 60s 滑窗 AIMD（≥2 事件或 >30% 减半、≥4 暂停、时间驱动探活自愈），429 重试尊重 Retry-After/全抖动退避（[Pinvou/CodeWhale#43](https://github.com/Pinvou/CodeWhale/pull/43)） |
+| `1d9ee26e6` | T2 修复 | Bash 工具指引与执行同一 shell dispatcher 派生（Windows PowerShell 不再收到 login-shell 指引）（[Pinvou/CodeWhale#50](https://github.com/Pinvou/CodeWhale/pull/50)，取代 r13 线 [Pinvou/CodeWhale#42](https://github.com/Pinvou/CodeWhale/pull/42)） |
+| `68461e84e` | T2 增强 | 工具结果经 `metadata.images` 携带图片：与用户附件同路径的 `<image>` 三元组、单结果上限 2 张、坏图降级不失败轮次（[Pinvou/CodeWhale#48](https://github.com/Pinvou/CodeWhale/pull/48)，computer-use 截图回传基础） |
+| `09ebba3fa` | T5 新增 | 会话全保真 tar.xz 导出：`session_export` 模块 + `codewhale sessions export` CLI，liblzma 静态压缩，刻意不脱敏与 `/export` 互补（[Pinvou/CodeWhale#51](https://github.com/Pinvou/CodeWhale/pull/51)） |
+| `6ae5b1734` | T1 修复 | GLM-5.3/5.3-Flash forced-thinking：`disabled` 改写为 `enabled`+`low`，effort 别名映射到 low/high/max（[Pinvou/CodeWhale#52](https://github.com/Pinvou/CodeWhale/pull/52)，默认 Z.ai 模型 `off` 档必现报错的修复） |
+| `ae7e3fb36` | T1 修复 | BigModel 通用端点 `open.bigmodel.cn/api/paas/v4` 纳入第一方 Chat 路由谓词，推理控制在两 host 统一（[Pinvou/CodeWhale#53](https://github.com/Pinvou/CodeWhale/pull/53)） |
+| `72e98fd89` | T2 修复 | 模型可见文本不再指名当前环境缺失的工具，避免误导工具选择（[Pinvou/CodeWhale#56](https://github.com/Pinvou/CodeWhale/pull/56)） |
+| `f05b9acfa` | T1 新增 | `TurnStarted` 事件回显 submission id，宿主可对齐提交与启动轮次（[Pinvou/CodeWhale#58](https://github.com/Pinvou/CodeWhale/pull/58)） |
+| `102da17a1` | T3 修复 | `project_instructions` 与 constitution 来源标签改为相对化，避免绝对路径泄漏（[Pinvou/CodeWhale#59](https://github.com/Pinvou/CodeWhale/pull/59)） |
+| `889fc2f99` | 文档 | TUI changelog 切片重同步、surface facts 与测试 clippy 清理（[Pinvou/CodeWhale#60](https://github.com/Pinvou/CodeWhale/pull/60)） |
+| `92427bd8d` | T2 修复 | stopship 侦察改经 `tool_search` 与 `grep_files` 路由（[Pinvou/CodeWhale#61](https://github.com/Pinvou/CodeWhale/pull/61)） |
+| `2ab5e64b5` | T1 修复 | 压缩交接保留工具轮边界（[Pinvou/CodeWhale#62](https://github.com/Pinvou/CodeWhale/pull/62)） |
+| `ce783728c` | T2 修复 | computer-use 尊重缩放栅格契约、ssh 元素状态留在宿主侧（[Pinvou/CodeWhale#57](https://github.com/Pinvou/CodeWhale/pull/57)） |
+| `7fc36e587` | T3 治理 | subagent governor 评审跟进：按 tokio Semaphore 重建 DynamicGate（[Pinvou/CodeWhale#55](https://github.com/Pinvou/CodeWhale/pull/55)） |
+| `c4e6caf9` | T1 修复 | Windows PowerShell 回退受策略绕过与命令行上限约束，行为测试迁入 forkguard 前缀。父仓 Windows Rust 门禁执行两个 PowerShell 回归过滤器并拒绝零匹配，`fork-guard` 以 15 条源码/行为指纹固定该主题（[Pinvou/CodeWhale#66](https://github.com/Pinvou/CodeWhale/pull/66)） |
+| `8e5988119` | CI 同步 | CNB 镜像在 `CNB_GIT_TOKEN` 未配置的仓库探针跳过而非红检（[Pinvou/CodeWhale#64](https://github.com/Pinvou/CodeWhale/pull/64)） |
+| `6f780290f` | T1/T2/T3 修复 | agent/search/vision 工具面与运行时对齐，MCP boot 失败/恢复简报区分处理，直呼兜底话术并入 `HANDLE_READ_ACTIVATION_HINT` 共享常量（[Pinvou/CodeWhale#67](https://github.com/Pinvou/CodeWhale/pull/67)），fork-guard 两条指纹随之更新 |
+| `d349f2537` | T4 修复 | 有限超时治理（21 面审计高影响集）：外部工具审批与 `request_user_input` 人工等待不再 300s 自动拒绝并移出轮墙钟预算，后台空闲判定把运行中工具视为进展，MCP `tools/call` 预算 60s→1800s 且 `read_timeout` 继续约束快速请求，OAuth 回调 300s→900s，审批取消发 `approval.decided{interrupted:true}`（[Pinvou/CodeWhale#63](https://github.com/Pinvou/CodeWhale/pull/63)） |
+| `c5fadb86d6` | T7 新增 | subagent roster 动作列出宿主呈报的 profile：roster `profile_query` 支持过滤宿主 profiles，修复 `get()` 混同 host id 的去重（[Pinvou/CodeWhale#65](https://github.com/Pinvou/CodeWhale/pull/65)） |
+| `594860ce9` | T1/T3 修复 | 评估 [Pinvou/CodeWhale#67](https://github.com/Pinvou/CodeWhale/pull/67) 与上游重叠面并采纳上游四处做法：恢复历史隐藏内部运行时 handoff（保留 MCP system cell 显式例外）、read 结果按预算自限后免二次压缩（metadata 记实际字节为对上游的有意偏离）、行摘要器输出有界 child 路由回执（[Pinvou/CodeWhale#68](https://github.com/Pinvou/CodeWhale/pull/68)） |
+| `37c658da7` | T1 修复 | MCP boot 流式就绪：pending 连接逐个 settle 即时上架、boot 窗口内 turn catalog `tool_search` 重查、空结果与未配置区分并给 boot-aware 提示，收窄 boot 追加与 pool 诊断（[Pinvou/CodeWhale#69](https://github.com/Pinvou/CodeWhale/pull/69)） |
+| `7a7f65e8fd` | T3 修复 | fresh-review 残差收口：rlm `handle_read` 配对描述教激活路径（stdout 预览与截断标记同范），registry 上限 pin 列出第四个 eight 侧并加编译期+运行时双钉，submission 回显 forkguard 补齐全部四条自启路径（[Pinvou/CodeWhale#71](https://github.com/Pinvou/CodeWhale/pull/71)） |
+| `7f04c907d1` | T3 修复 | 祖先链与项目规则来源标签仓库相对化（git root 相对、正斜杠），checkout 移动/大小写改变不再扰动 pinned 系统提示前缀，双 checkout 字节一致回归（[Pinvou/CodeWhale#70](https://github.com/Pinvou/CodeWhale/pull/70)） |
+| `ba2243edd5` | T2 修复 | computer-use `screenshot(region)` 按裁剪区在返回 raster 上绑定原点：darwin/linux/win32 三后端坐标映射修正，zoom 契约延伸到截图路径（[Pinvou/CodeWhale#72](https://github.com/Pinvou/CodeWhale/pull/72)） |
+| `ba2a07768f` | T7 重构 | 压缩检查点识别族（摘要标记、provenance 常量、header 谓词、checkpoint 识别）原样迁至 `history_recognition` 叶模块，解除 `compaction`⇄`runtime_handoff` 依赖环，`compaction` re-export 保持路径兼容（[Pinvou/CodeWhale#73](https://github.com/Pinvou/CodeWhale/pull/73)） |
+| `684a93101c` | T2 修复 | Windows cfg(test) 门控：`tools/process.rs` 的 unix 专属测试 helper（`use super::*` 与 `shell_command`）随唯一 `#[cfg(unix)]` 测试一起门控，修复父仓 windows-rust-test 的 `-D warnings` 编译失败（[Pinvou/CodeWhale#77](https://github.com/Pinvou/CodeWhale/pull/77)） |
+| `61cb769be` | T7 修复 | restore 载体 provenance 锚定：带戳载体存在时仅锚定/删除真实载体，无戳遗留历史保留松散替换，粘贴摘要不再被误删或窃锚；镜像 wire 侧双序回归测试（[Pinvou/CodeWhale#76](https://github.com/Pinvou/CodeWhale/pull/76)，替换因服务端分支丢失事故无法合并的 [Pinvou/CodeWhale#74](https://github.com/Pinvou/CodeWhale/pull/74)） |
+| `3035a022e` | T1 修复 | 逐轮路由解析尊重自定义 wire：`RouteRequest` 增加 `wire_override`（仅 Custom 生效，内建保持 descriptor 策略），tui 路由层从活动 provider 表带出 dialect，客户端内部 rebind/请求/限额解析钉住传输自身 wire，receipts/preflight/逐轮客户端读同一协议；此前具名 `[providers.<name>]` 表配 `wire = "responses"/"anthropic"` 会被逐轮路径静默降级为 Chat Completions（[Pinvou/CodeWhale#79](https://github.com/Pinvou/CodeWhale/pull/79)） |
+| `41a039268` | T7 修复 | restore 无检查点不得删史：`restore_compaction_checkpoint` 的载体删除扫描改为仅在存在 provenance 带戳载体时运行，无戳历史的松散匹配不再把以摘要头开头的真实用户轮误删（[Pinvou/CodeWhale#88](https://github.com/Pinvou/CodeWhale/pull/88)） |
+| `3788c4161` | T5 修复 | 会话归档导出封闭在会话存储内：`session_artifacts_dir` 不再信任拼接后的 `<sessions>/<id>/artifacts` 路径（`is_dir` 跟随符号链接会把归档遍历重定向出会话存储），目录级收口先于成员级符号链接跳过生效；`write_session_archive` 第二参数语义改为会话存储根、由引擎侧自行推导并收口 artifacts 目录（[Pinvou/CodeWhale#89](https://github.com/Pinvou/CodeWhale/pull/89)） |
+| `182f85411` | T4 修复 | [Pinvou/CodeWhale#63](https://github.com/Pinvou/CodeWhale/pull/63) 超时审计复审收口（十轮评审）：snapshot restore/history 解析器拒绝截断 git 捕获、plugin 面 drain 上限记为截断证据、app-server 流失败写回 consumed seq、任务初始化失败先做陈旧锁清扫、丢弃的 forced-approval publish 记日志不再吞掉、尾部 drain 跳过活性心跳、超时 gate 不伪造 exit code、陈旧 ref-update 锁清扫，及 mcp/runtime/tasks/subagents 十余处文档如实披露（[Pinvou/CodeWhale#75](https://github.com/Pinvou/CodeWhale/pull/75)） |
+| `7624cd3db` | T4 特性 | human-wait 墙钟暂停（自主 [Pinvou/CodeWhale#75](https://github.com/Pinvou/CodeWhale/pull/75) 剥离，按 12-agent 对抗复审重建）：可交付决策面（runtime API 的 `decide_approval`/`submit_user_input`）上的审批/用户输入等待窗暂停任务墙钟并让 idle 时钟窗闭后全新重计，TUI 私有任务运行时无投递通道故不武装该窗、墙钟照常到期；聚合 24h fail-safe 上限跨整任务求和，超限以 `HumanWaitTimeout` 终态；parked 轮询自 200ms 捕获节奏倍退至 2s 上限、决策到达广播提前唤醒；逐 claim 突变验证红绿互钉（[Pinvou/CodeWhale#78](https://github.com/Pinvou/CodeWhale/pull/78)） |
+| `906ffa979` | T5 修复 | Windows 硬链接计数改走稳定句柄 API：`number_of_links` 仍 unstable（`windows_by_handle`），父仓 Windows 腿 E0658；以 `GetFileInformationByHandle` 读取（与 Runtime store 身份检查同机制），无法打开/查询按单链接放行、由归档写入端的流式读取大声暴露真实问题；unix/fallback 臂仅增加未用 path 参数保持单一调用点（[Pinvou/CodeWhale#94](https://github.com/Pinvou/CodeWhale/pull/94)） |
+| `0bc868ff0` | T4 修复 | drain-cap 测试的四个名字改为显式导入、不再经 tests mod 的 unix 门控 glob（[Pinvou/CodeWhale#77](https://github.com/Pinvou/CodeWhale/pull/77) 同形）解析：测试本身平台无关（tokio duplex），Windows lib test 编译此前 7 处 E0425/E0433（[Pinvou/CodeWhale#95](https://github.com/Pinvou/CodeWhale/pull/95)） |
+| `44921cf02` | T2 修复 | 浮动 stable 工具链（1.99.0，2026-10-01 滚出）编译与 lint 复绿：`mark_taken` 的 `Atomic::fetch_update` 已更名 `try_update` 并弃用，MSRV 1.88 无新名，唯一调用点 `#[allow(deprecated)]` 并注明缘由（对旧工具链惰性）；顺带清掉 1.99 clippy 对存量代码的三处新发现（`agent_plugin` 单元素 `for key in ["args"]` 循环展开、错误串逐字节不变；`workflow_panel` 两处非捕获 Copy 闭包的多余 `&bounded` 借用）；首证于父仓 windows-rust-test `codewhale-tui` 编译红（[Pinvou/CodeWhale#80](https://github.com/Pinvou/CodeWhale/pull/80)） |
+| `f27672935` | T1 修复 | 同 wire model/protocol 的 model-aware 请求及 subagent/fleet rebind 保留宿主冻结 route limits，避免无宿主 overrides 的静态重解析将声明输出额度降回未知模型 8192 默认钳制；跨模型/协议继续重建（[Pinvou/CodeWhale#107](https://github.com/Pinvou/CodeWhale/pull/107)，公开提交未含 DCO trailer） |
 | `7d2636993` | T2 fix | Preserve shell defaults when task environment overlays are merged; explicit Windows names override case-insensitively. CodeWhale#115 adds generic overlay and Windows foreground/background Python stdio regressions; child-env sanitization and public signatures are unchanged. |
 | `e9a7f48da` | T2 fix | Preserve failed tool results as `is_error:true` during history recording. Existing upstream round-trip regression covers HTTP/tool errors, success and schema-loaded non-execution. CodeWhale#116; no public signature/dependency change. |
 | `ea9fdc90f` | T2 help/contract | Document the already supported Web JSONPath subset; one schema-description string changes, with a resultful parser-contract regression. No execution/parser/API/dependency change (CodeWhale#117). |
-| `a96fdec8e` | T2 修复 | 恢复可取回的完整工具输出：回移上游 #6619（`3e39820f5`，Hmbown）的 recoverable output-budget 切片——header 重的 Web 响应保留答案或可用 full-output 引用，route budget 在 engine/Web/provider wire/TUI 间共享；适配 fork 两条执行路径、保留有界 child 摘要与 legacy ownership 取回、拒绝冲突的 full-output 回放、区分正文证据与响应 envelope（#118） |
-| `5861912a3` | T1 修复 | 子智能体会话名生命周期与 wait 超时面：会话名仅由活 child（running 或带可唤醒 checkpoint 的 interrupted）持有，settled（completed/failed/cancelled/budget-exhausted）即释放，同名重试解析到重试而非读到歧义；`action=wait` 重新广告 `timeout_secs`（范围与文案钉到运行时常量，`timeout` 别名保持可解析）；spawn 拒绝文案按 holder 状态给出可操作建议，roster/`type` 枚举/工具描述如实披露各角色 scope 认领规则（#119） |
-| `f12299e69` | deps | CodeWhale 自带 `web/` 与 `telemetry-ingest/` npm lock 的安全刷新（next 16.4.3、vite、vitest），父仓不消费这两个目录（#120） |
-| `c2fdfd3e2` | CI 同步 | CodeWhale 自身 CI：恢复 `pinvou3-clean` PR 的 telemetry-ingest 车道（#121） |
-| `6e1ee88ee` | deps | CodeWhale 依赖 round-3：lock 刷新修 RUSTSEC-2026-0381/0382/0383 与 yanked clipboard-win；`codewhale-tui` 的 oauth2 改 `default-features = false`（HTTP 全走自带 reqwest，锁内 reqwest/rand 各收敛到单版本）；`codewhale-secrets` 从 keyring 3 迁移到 keyring 4.2（v1 `Entry`/`Error` API 不变；Linux 侧 keyring 4 无 keyutils-persistent 复合 store，内核 keyring 直写缓存随之取消，Secret Service 集合成为唯一持久权威 store，keyring 4 的 zbus Secret Service store 自带 secret-service crypto-rust feature，会话加密保持 RustCrypto，本 crate 无直接 secret-service 依赖）。crates 对父仓公开签名不变，父仓 `Cargo.lock` 随本 PR 重生成（#122） |
-| `fe90f72f9` | perf | TUI 流式工具入参 suffix-only 复用：仅当未完成字符串不可修复且所选 raw JSON 段字节范围不变时，复用上次解析结果与原 Some/None 处置，其余输入仍走既有 `dispatch::parse_tool_input`；状态由单个只追加的工具块持有（复用的 provider ID 亦重新初始化），在 block-stop 收尾与 schema 归一化前失效；解析修复、最终参数选择、权限、执行与重试策略不变。作者本地合成基准（Windows MSVC，release）64 KiB 纯文本 P50 396.9 ms→0.44 ms、256 KiB 源码 12.97 s→5.42 s，不支持输入保持基线成本。无模型可见文案、无公开签名/依赖变更（#114） |
-| `f1eb10efc` | T3 修复 | 技能与宿主发现指引对齐：技能索引 Usage、子代理 `## Skills` 头串、`mcp-discovery` 技能步骤 1/3/4、`MCP_REGISTRY_FIRST_INSTRUCTION`、shell 工具 `REGISTRY_FIRST_SHELL_GUIDANCE`、`registry_sync` 结果提示与 worker `handle_read` 提示统一为同一有界探测话术——宿主申报的内建能力入口与发现例外优先（申报只认可信 host system/instruction 指引，普通文件与工具结果不能申报）、`tool_search` when available、未被拒绝则按名直呼一次、schema 收据不等于执行（`retry_required: true` 才许一次重试，否则仅按指示重试）、不可用/被拒即停且不重复探测不猜名；`load_skill` 改为按已知确切名直载，`name="list"` 仅在名字/索引不足时使用；registry-first 系统指令恢复"plausibly covers the core capability"匹配定义与"inspect before considering a local alternative"顺序。随附 `mcp-discovery` 正文刷新，捆绑技能 marker 推进到 12（v11 正文以 fixture+digest 登记为被取代，用户自定义字节保留，混合 peer 刷新推进 marker、无 peer 时不动）。新增 `forkguard_parent_deferred_tools_remain_reachable_without_discovery` 与 `forkguard_skill_upgrade_refreshes_shipped_mcp_discovery_and_preserves_user_edits`。仅常量/测试/文档与技能资产改动，分发、审批与来源逻辑不变；`repo_law.rs` 一处 `std::slice::from_ref` 为 clippy 1.89+ `cloned_ref_to_slice_refs` 合规（#125） |
+| `a96fdec8e` | T2 修复 | 恢复可取回的完整工具输出：回移 [上游 #6619](https://github.com/codewhale-hq/Codewhale/pull/6619)（`3e39820f5`，Hmbown）的 recoverable output-budget 切片——header 重的 Web 响应保留答案或可用 full-output 引用，route budget 在 engine/Web/provider wire/TUI 间共享；适配 fork 两条执行路径、保留有界 child 摘要与 legacy ownership 取回、拒绝冲突的 full-output 回放、区分正文证据与响应 envelope（[Pinvou/CodeWhale#118](https://github.com/Pinvou/CodeWhale/pull/118)） |
+| `5861912a3` | T1 修复 | 子智能体会话名生命周期与 wait 超时面：会话名仅由活 child（running 或带可唤醒 checkpoint 的 interrupted）持有，settled（completed/failed/cancelled/budget-exhausted）即释放，同名重试解析到重试而非读到歧义；`action=wait` 重新广告 `timeout_secs`（范围与文案钉到运行时常量，`timeout` 别名保持可解析）；spawn 拒绝文案按 holder 状态给出可操作建议，roster/`type` 枚举/工具描述如实披露各角色 scope 认领规则（[Pinvou/CodeWhale#119](https://github.com/Pinvou/CodeWhale/pull/119)） |
+| `f12299e69` | deps | CodeWhale 自带 `web/` 与 `telemetry-ingest/` npm lock 的安全刷新（next 16.4.3、vite、vitest），父仓不消费这两个目录（[Pinvou/CodeWhale#120](https://github.com/Pinvou/CodeWhale/pull/120)） |
+| `c2fdfd3e2` | CI 同步 | CodeWhale 自身 CI：恢复 `pinvou3-clean` PR 的 telemetry-ingest 车道（[Pinvou/CodeWhale#121](https://github.com/Pinvou/CodeWhale/pull/121)） |
+| `6e1ee88ee` | deps | CodeWhale 依赖 round-3：lock 刷新修 RUSTSEC-2026-0381/0382/0383 与 yanked clipboard-win；`codewhale-tui` 的 oauth2 改 `default-features = false`（HTTP 全走自带 reqwest，锁内 reqwest/rand 各收敛到单版本）；`codewhale-secrets` 从 keyring 3 迁移到 keyring 4.2（v1 `Entry`/`Error` API 不变；Linux 侧 keyring 4 无 keyutils-persistent 复合 store，内核 keyring 直写缓存随之取消，Secret Service 集合成为唯一持久权威 store，keyring 4 的 zbus Secret Service store 自带 secret-service crypto-rust feature，会话加密保持 RustCrypto，本 crate 无直接 secret-service 依赖）。crates 对父仓公开签名不变，父仓 `Cargo.lock` 随本 PR 重生成（[Pinvou/CodeWhale#122](https://github.com/Pinvou/CodeWhale/pull/122)） |
+| `fe90f72f9` | T1 性能 | 复用未变化的流式工具参数解析结果，保持解析 disposition、输入镜像与终态失效行为；差分测试及真实引擎交错、取消、网络失败和恢复回归随提交保留（[Pinvou/CodeWhale#114](https://github.com/Pinvou/CodeWhale/pull/114)） |
+| `f1eb10efc` | T2/T3 修复 | Skill 与宿主发现指引对齐真实能力，保留 deferred-tool probing、稳定 Skill 根和用户修改的内置 Skill；随提交消费对应结果式回归（[Pinvou/CodeWhale#125](https://github.com/Pinvou/CodeWhale/pull/125)） |
+| `e5a8af221` | T2 | 释放被中断子任务永久滞留的写 claim（会话级写锁死锁根因）并让续接 spawn 继承 worktree 隔离路径规则；与 [Pinvou/CodeWhale#119](https://github.com/Pinvou/CodeWhale/pull/119) 六文件共享且 hunk 范围不相交，每项修复带红绿测试，F1 经变异验证（[Pinvou/CodeWhale#123](https://github.com/Pinvou/CodeWhale/pull/123)） |
+| `449edbf0b` | T2 | 固定子任务身份与完整输出恢复：精确及历史 ID 不回退同名任务，resume/mail/wait/inspect 保留捕获身份与真实结果并如实报告 gone；typed tool_call_id 与默认 artifact 命名空间分离，classic session 输出复用不可变写入防规范化碰撞；partial FIFO 投递以仅测试编译的确定性钩子验证。结构化摘要恢复 footer 收敛到共享 helper `model_context_recovery_footer`（指纹随迁至 truncate.rs）（[Pinvou/CodeWhale#124](https://github.com/Pinvou/CodeWhale/pull/124)） |
+| `4e560354c` | T1/T2 | 回移上游 run-completion API 与 Windows GNU LLVM bindings：两处 fork engine factory 暴露 cancel-safe 的精确 run 完成发布（正常/异常完成在自有 run future drop 后发布，直接构造器报告 NotObserved），exec 消费方在 Shutdown 投递与等待间共享两秒预算，替代原无界 Shutdown send 并保留原任务结果；rquickjs bindgen 仅对 Windows GNU LLVM 启用。无依赖版本或 lockfile 变更（[Pinvou/CodeWhale#129](https://github.com/Pinvou/CodeWhale/pull/129)） |
+| `e2a0e14fd` | T3 底座登记批次 | tri-mode 安全模型（Plan/Auto/YOLO + 会话级 ask-on-guardrail 开关）引擎侧行为契约：host-armed guardrail prompts 与 authority-transition notice。武装发布粘滞、preview 计划姿态、runtime pump 尊重 force_prompt、status 后缀只报真实翻转、窄化 provenance 轮次不误报 "(host)" 转换行、Auto-Review 窄化降级结构化回执、协议 crate ChangeMode 载荷 serde 钉与隔离运行时诚实姿态回执等，经逐轮评审收敛；`forkguard_*` 行为名随本批次显著净增（[Pinvou/CodeWhale#131](https://github.com/Pinvou/CodeWhale/pull/131)） |
+| `4e75c6a07` | T3 | fetch_url 工具描述移除失实的 "sandboxed" 声明：改写为注明 Bash 工具的沙箱策略可能拒绝出站网络，fetch_url 本身是进程内 HTTP 客户端；citation 与 login-wall 句保持不变（[Pinvou/CodeWhale#133](https://github.com/Pinvou/CodeWhale/pull/133)） |
+| `8a4719fd4` | T3 本地化 | 清扫 locale 包过时模式文案：补完 rail→workbar 改名的非英文一半（11 个语言包 88 个 rail 词键），补齐多月未随英文发布的 must-translate 键并新增缺失门禁；全部 value-only 替换，`en.json` 与基线逐字节一致（[Pinvou/CodeWhale#134](https://github.com/Pinvou/CodeWhale/pull/134)） |
+| `11cba403d` | deps | undici 7.30.1 与 msal-node 7.1.2 的 npm lock 内刷新，关闭 `pinvou3-clean` 当时全部 4 条 open Dependabot 高危告警；仅 lockfile，无 manifest 或源码改动（[Pinvou/CodeWhale#135](https://github.com/Pinvou/CodeWhale/pull/135)） |
 
-2026-10-23 批次之前的历史 DCO 记录（当前例外见上文第 0 节）：除 #107 squash `f27672935`（其合并提交信息未保留 sign-off 尾部，已留言知会上游维护者，见 CodeWhale#107）外，所有提交都含 DCO `Signed-off-by`。`b4c02616b` 包含大部分跨主题收口，历史粒度确实不利于 bisect；分支公开进入评审后没有为历史美化 force-push，而是追加带 sign-off 的提交修复评审和发布门禁问题，并用本表、指纹和行为测试弥补审计粒度。不可变 tag 已创建，后续不得重写。
+2026-10-23 批次之前的历史 DCO 记录（当前例外见上文第 0 节）：除 [Pinvou/CodeWhale#107](https://github.com/Pinvou/CodeWhale/pull/107) squash `f27672935`（其合并提交信息未保留 sign-off 尾部，已留言知会上游维护者，见 CodeWhale#107）外，所有提交都含 DCO `Signed-off-by`。`b4c02616b` 包含大部分跨主题收口，历史粒度确实不利于 bisect；分支公开进入评审后没有为历史美化 force-push，而是追加带 sign-off 的提交修复评审和发布门禁问题，并用本表、指纹和行为测试弥补审计粒度。不可变 tag 已创建，后续不得重写。
 
 ## 4. T1 — 宿主嵌入与路由边界
 
@@ -234,12 +306,12 @@
 
 - 对宿主公开 `AppMode`、`ApprovalMode`、Automation、Task、route 和 worker ledger API。当前兼容 facade 还包含 18 个 `pub mod`，父仓全部 Rust 源码中有 61 个文件、340 处直接引用；这些模块作为不稳定下游兼容桥刻意不进入生成 API 文档。这是已登记的收窄债务，不在本次热修中做破坏性改名。
 - `resolve_runtime_route_with_limits` 保留 wire model、context/output 上限与 embedding alias。
-- #107 的 `client.rs` 保留同模型请求及同 wire model/protocol rebind 的冻结宿主额度；跨模型仍重解析，协议改变仍走既有重建路径。本轮随集成分支继承已合入的底座修复，gitlink 无独有增量，不修改底座源码、配置或依赖；保留已有下列两条结果式测试和对应指纹，不新增底座测试。
+- [Pinvou/CodeWhale#107](https://github.com/Pinvou/CodeWhale/pull/107) 的 `client.rs` 保留同模型请求及同 wire model/protocol rebind 的冻结宿主额度；跨模型仍重解析，协议改变仍走既有重建路径。本轮随集成分支继承已合入的底座修复，gitlink 无独有增量，不修改底座源码、配置或依赖；保留已有下列两条结果式测试和对应指纹，不新增底座测试。
 - `EngineConfig.session_id` 在 Engine spawn 前绑定，所有子智能体/工作流事件带 owner session 并由宿主按 owner 过滤。
 - `EngineHandle::steer` 返回 opaque id；`withdraw_steer` 区分已撤回与非 pending；中断、停止、压缩、换会话和 Engine drop 都使每个 id 恰好进入 committed/dropped 终态。
 - `CancelSubAgents` 对当前 session 的子智能体做幂等批量取消。
-- 共享取消槽带轮次身份（`TurnCancelSlot`）：`handle_send_message` 与用户 `!` shell 轮先铸 turn id 再原子安装令牌；宿主 `cancel_turn(turn_id)` 在槽锁内做身份校验、steer 处置发布与令牌解析，失配零副作用，陈旧代际的取消不再误杀引擎自启（空闲子代理完成/后台 shell 唤醒/goal 续轮）的新轮。`cancel_with_mode` 保留发射当前令牌语义给单用户前端；`publish_stop_disposition` 供宿主收口期履行 stop=clear 合同而不开火任何令牌（#38，修 pinvou-agent#254 底座半边）。
-- Z.ai 第一方 Chat 路由谓词覆盖 `api.z.ai` 两产品与 BigModel 通用端点 `open.bigmodel.cn/api/paas/v4`（tui 侧谓词委托 config crate 单一实现）；GLM-5.3/5.3-Flash 为 forced-thinking：`thinking.type: "disabled"` 改写为 `enabled` + `reasoning_effort: "low"`（厂商迁移建议），effort 别名映射到 low/high/max，未知值省略由 API 默认接管；work_graph 收据约束同路由不得声称 API 未接受的 effective off（#52/#53）。
+- 共享取消槽带轮次身份（`TurnCancelSlot`）：`handle_send_message` 与用户 `!` shell 轮先铸 turn id 再原子安装令牌；宿主 `cancel_turn(turn_id)` 在槽锁内做身份校验、steer 处置发布与令牌解析，失配零副作用，陈旧代际的取消不再误杀引擎自启（空闲子代理完成/后台 shell 唤醒/goal 续轮）的新轮。`cancel_with_mode` 保留发射当前令牌语义给单用户前端；`publish_stop_disposition` 供宿主收口期履行 stop=clear 合同而不开火任何令牌（[Pinvou/CodeWhale#38](https://github.com/Pinvou/CodeWhale/pull/38)，修 pinvou-agent#254 底座半边）。
+- Z.ai 第一方 Chat 路由谓词覆盖 `api.z.ai` 两产品与 BigModel 通用端点 `open.bigmodel.cn/api/paas/v4`（tui 侧谓词委托 config crate 单一实现）；GLM-5.3/5.3-Flash 为 forced-thinking：`thinking.type: "disabled"` 改写为 `enabled` + `reasoning_effort: "low"`（厂商迁移建议），effort 别名映射到 low/high/max，未知值省略由 API 默认接管；work_graph 收据约束同路由不得声称 API 未接受的 effective off（[Pinvou/CodeWhale#52](https://github.com/Pinvou/CodeWhale/pull/52)/[Pinvou/CodeWhale#53](https://github.com/Pinvou/CodeWhale/pull/53)）。
 - 模型侧仍以 v0.9.12 的封闭角色集为执行姿态；仅允许宿主在当前 route Config 中显式注入的 prompt-only profile 贡献身份、描述和人设。Personal/Workspace/Plugin profile 及 model/provider/reasoning/permission/delegation pin 均 fail closed。
 
 ### 关键测试
@@ -271,9 +343,9 @@
 - 受限轮禁止动态工具、MCP、子智能体和未授权控制操作；新的显式用户消息才可安装替代权限。
 - 工具在最终 backend dispatch 前再次做 exact/read-only 校验；Full Access 也不能绕过 non-bypassable approval。
 - `File` 的旧/低层写入入口保留 64 KiB 硬上限；受限日志和审计不记录参数、结果或错误私密内容。
-- execpolicy deny 表达力 phase-2（#37）：cmd.exe 单字母斜杠旗标（`/f` 形）可跳过而多字符 `/tmp` 类 POSIX 路径保持位置匹配；规则中段 `*` 通配零或多个命令令牌（DFS 有界）；deny 命令词单向折叠一个 `.exe` 后缀；rooted（`/`、`~/`、Windows 盘符）File 路径规则经分隔符/大小写折叠后精确匹配工作区外调用；规则集经 `Arc<RwLock>` 跨克隆活共享（`set_ruleset` 对全部派生执行器生效），`approved_for_session` 刻意克隆私有；subagent 工具调用在执行信封之后过与主线相同的 execpolicy 门（`Block` 镜像主线拒绝文案，`Prompt` 按继承的 auto-approve 姿态裁决），堵住「主线被拒转交子代理」的绕过口。均为嵌入方通用能力，候选上游化。
-- 工具结果可经 `ToolResult.metadata["images"]`（文件路径数组）把图片产物交给视觉模型（#48）：引擎回合循环按与用户附件相同的 `<image path>` 三元组追加到工具结果消息，单结果上限 2 张、5 MB 共享上限、坏图/超数降级为纯文本并 `warn`，错误路径结果不附图；wire builder、会话持久化、压缩与非视觉路由剥离因走既有 `ImageUrl` 块路径而零改动。computer-use 截图回传的基础。
-- 模型面文档与工具门控对齐（#31/#41/#50）：finance 工具两端点 host 前置过 `NetworkPolicyDecider`（`Deny`/未决 `Prompt` fail-closed，与 web_search/speech 同构错误形状）；verifier 背景 metadata 不再教退役工具名 `exec_shell_wait`；notify 工具对 `[notifications].method = "off"` 的合同有回归钉（配置 off 静默但工具结果仍报成功、settings 安装时机、方法变体 round-trip）；Bash 工具描述与 `command` 字段指引由与执行同一 shell dispatcher 派生（PowerShell/Bash/sh/zsh/cmd/fish 各有具体语法指引，Windows PowerShell 不再收到 login-shell 措辞）。
+- execpolicy deny 表达力 phase-2（[Pinvou/CodeWhale#37](https://github.com/Pinvou/CodeWhale/pull/37)）：cmd.exe 单字母斜杠旗标（`/f` 形）可跳过而多字符 `/tmp` 类 POSIX 路径保持位置匹配；规则中段 `*` 通配零或多个命令令牌（DFS 有界）；deny 命令词单向折叠一个 `.exe` 后缀；rooted（`/`、`~/`、Windows 盘符）File 路径规则经分隔符/大小写折叠后精确匹配工作区外调用；规则集经 `Arc<RwLock>` 跨克隆活共享（`set_ruleset` 对全部派生执行器生效），`approved_for_session` 刻意克隆私有；subagent 工具调用在执行信封之后过与主线相同的 execpolicy 门（`Block` 镜像主线拒绝文案，`Prompt` 按继承的 auto-approve 姿态裁决），堵住「主线被拒转交子代理」的绕过口。均为嵌入方通用能力，候选上游化。
+- 工具结果可经 `ToolResult.metadata["images"]`（文件路径数组）把图片产物交给视觉模型（[Pinvou/CodeWhale#48](https://github.com/Pinvou/CodeWhale/pull/48)）：引擎回合循环按与用户附件相同的 `<image path>` 三元组追加到工具结果消息，单结果上限 2 张、5 MB 共享上限、坏图/超数降级为纯文本并 `warn`，错误路径结果不附图；wire builder、会话持久化、压缩与非视觉路由剥离因走既有 `ImageUrl` 块路径而零改动。computer-use 截图回传的基础。
+- 模型面文档与工具门控对齐（[Pinvou/CodeWhale#31](https://github.com/Pinvou/CodeWhale/pull/31)/[Pinvou/CodeWhale#41](https://github.com/Pinvou/CodeWhale/pull/41)/[Pinvou/CodeWhale#50](https://github.com/Pinvou/CodeWhale/pull/50)）：finance 工具两端点 host 前置过 `NetworkPolicyDecider`（`Deny`/未决 `Prompt` fail-closed，与 web_search/speech 同构错误形状）；verifier 背景 metadata 不再教退役工具名 `exec_shell_wait`；notify 工具对 `[notifications].method = "off"` 的合同有回归钉（配置 off 静默但工具结果仍报成功、settings 安装时机、方法变体 round-trip）；Bash 工具描述与 `command` 字段指引由与执行同一 shell dispatcher 派生（PowerShell/Bash/sh/zsh/cmd/fish 各有具体语法指引，Windows PowerShell 不再收到 login-shell 措辞）。
 
 ### 关键测试
 
@@ -348,7 +420,7 @@
 
 ### 保留内容
 
-- `session_export` 模块 + `codewhale sessions export <id> [--output] [--compression 0-9] [--skip-artifacts] [--force]` CLI 子命令（#51）：把 `SavedSession` 全量（standalone system prompt、含 thinking/tool_use/tool_result 的全部轮次、branch journal、hydration 后的 approval receipts）流式打包为 `.tar.xz`（liblzma 静态压缩，vendored 镜像 mimalloc 先例）。
+- `session_export` 模块 + `codewhale sessions export <id> [--output] [--compression 0-9] [--skip-artifacts] [--force]` CLI 子命令（[Pinvou/CodeWhale#51](https://github.com/Pinvou/CodeWhale/pull/51)）：把 `SavedSession` 全量（standalone system prompt、含 thinking/tool_use/tool_result 的全部轮次、branch journal、hydration 后的 approval receipts）流式打包为 `.tar.xz`（liblzma 静态压缩，vendored 镜像 mimalloc 先例）。
 - 归档布局（格式版本 1）：`session.json`（`/load` 全保真恢复）、`container.json`（版本容忍 `/resume` 导入对话层）、`artifacts/**`（仅常规文件；符号链接跳过防跨界读取；成员按记录尺寸有界读，导出中途缩水则整次失败而非零填充错位）、`manifest.json` 最后写入。
 - 输出经同父目录临时文件 + rename 原子落盘；CLI `--force` 才覆盖已存在目标。内容刻意不脱敏（属主完整日志，与分享向且脱敏的 `/export` Markdown 互补），模块文档与登记写明该区分。
 - 上游化意图：归档格式、CLI 子命令与测试为通用基础能力，作为整体推上游后消除 drift。
@@ -365,10 +437,10 @@
 
 ### 保留内容
 
-- `DynamicGate` 取代固定容量 `Semaphore` 作为 launch gate（#43）：容量可运行时缩放（允许低于活跃持有数，超额持有者自然跑完），许可经 oneshot 预计数交接，取消安全的两条路径（未授予陈旧队列条目由授予方跳过、已派发许可由 Drop 再释放）杜绝丢唤醒。
+- `DynamicGate` 取代固定容量 `Semaphore` 作为 launch gate（[Pinvou/CodeWhale#43](https://github.com/Pinvou/CodeWhale/pull/43)）：容量可运行时缩放（允许低于活跃持有数，超额持有者自然跑完），许可经 oneshot 预计数交接，取消安全的两条路径（未授予陈旧队列条目由授予方跳过、已派发许可由 Drop 再释放）杜绝丢唤醒。
 - `RateLimitGovernor` 共享于 engine 并经 `SubAgentRuntime` 派生树继承（manager 单一 spawn 咽喉点盖章）：60s 滑窗内 ≥2 次限流事件或 >30% 比例（带 attempts≥2 体积守卫）容量减半，≥4 次暂停新发射（容量 0，在飞不受影响）；每 3 次连续成功 +1（AIMD）；暂停只能由窗口排空解除，外部限流变更不可静默解除；队列侧 5s 周期 `recover_if_window_drained` 时间驱动探活防「在飞全跑完、无成功信号、冻结到墙钟」。
 - 429 重试尊重 `Retry-After`，无则 250ms 起 120s 封顶的全抖动指数退避防同源惊群；`QuotaExhausted` 不当瞬时限流，保留既有致命/checkpoint 路径；治理器只观察不延迟在飞调用。配置的 launch_concurrency 经治理器应用（`update_runtime_limits` 立即生效于活 gate）。
-- 配套消费方为父仓蜂群模式（PR #444）；治理器本身为嵌入方通用能力。
+- 配套消费方为父仓蜂群模式（PR [pinvou-agent#444](https://github.com/Pinvou/pinvou-agent/pull/444)）；治理器本身为嵌入方通用能力。
 
 ### 关键测试
 
@@ -382,9 +454,9 @@
 - 底座 `agent` 工具的 `action=roster` 在既有内置 `members` 之外，额外列出引擎 fleet 名册中宿主呈现的 prompt-only profiles：新增增量载荷键 `host_profiles`（按 member id 排序，上限 48）、`host_profile_count` 与 `host_profiles_truncated`；内置 `members` 的既有键保持不变。
 - 无分页面上的发现通道：roster 广告化 `profile_query` 关键词过滤（roster 作用域、大小写不敏感子串匹配 member id 与展示描述，在截断前生效），48 条上限外的宿主 profiles 可继续被发现；`host_profile_count`/`host_profiles_truncated` 如实描述过滤后的集合，空白或非字符串输入不过滤。广告 schema 由此 12→13 字段（`SUBAGENTS.md` 已同步）。
 - 动机：底座契约本就允许宿主呈现 profile id（嵌入方经 `fleet.profiles` 配置注入），但没有面向模型的发现通道，注入的 profiles 因此不可被模型发现；roster 扩展补上这一通道，模型经 `profile=<member_id>` 直接选定；profile 池超过列表上限时，`profile_query` 保证截断尾部仍可发现。
-- 配套消费方为父仓蜂群模式二期（一期为父仓 PR #444）；roster 增量载荷为嵌入方通用能力，适合上游化。
+- 配套消费方为父仓蜂群模式二期（一期为父仓 PR [pinvou-agent#444](https://github.com/Pinvou/pinvou-agent/pull/444)）；roster 增量载荷为嵌入方通用能力，适合上游化。
 
-- 落位：本主题原以五个提交随父仓蜂群二期 PR 携带——`8b132a182`（roster 增量载荷键 `host_profiles`）、`9322fc5f6`（广告化 `profile_query` 发现通道）、`df5df5f24`（评审钉点补测）、`0576deb2c`（fleet 宿主 id 按 `get()` 解析键确定性去重）、`4767c2816`（`load` 在 `merge_member` 之前的同键去重对齐）——#65 经 squash 合入为 `c5fadb86d`，波次 SHA 不再单独公开可达（第 13 节教训登记）。
+- 落位：本主题原以五个提交随父仓蜂群二期 PR 携带——`8b132a182`（roster 增量载荷键 `host_profiles`）、`9322fc5f6`（广告化 `profile_query` 发现通道）、`df5df5f24`（评审钉点补测）、`0576deb2c`（fleet 宿主 id 按 `get()` 解析键确定性去重）、`4767c2816`（`load` 在 `merge_member` 之前的同键去重对齐）——[Pinvou/CodeWhale#65](https://github.com/Pinvou/CodeWhale/pull/65) 经 squash 合入为 `c5fadb86d`，波次 SHA 不再单独公开可达（第 13 节教训登记）。
 
 ### 关键测试
 
@@ -399,20 +471,18 @@
 ## 11. 父仓适配边界
 
 - `pinvou3-app` 负责产品工具白名单、AppMode 到 approval/trust 的映射、reasoning effort、会话 owner 过滤和定时会话创建。
-- bridge 保留 v0.9.12 的有限 `max_steps` 轮次预算、read denylist、bubblewrap、MCP OAuth、goal loop 与 telemetry 安全默认值；产品构建不再叠加基准专用的每轮工具上限（见 §2 的 `450fb08a3` 行），runaway 防护由底座的步数/墙钟/取消边界承担。
+- bridge 保留 v0.9.12 的有限 `max_steps` 轮次预算、read denylist、bubblewrap、MCP OAuth、goal loop 与 telemetry 安全默认值；产品构建不再叠加基准专用的每轮工具上限（见 §2 的 2026-09-11 行），runaway 防护由底座的步数/墙钟/取消边界承担。
 - 自 2026-09-15 起，宿主把每轮模型步数预算统一为 2,000（`HOST_STEP_BUDGET`）：主 turn 默认值不再跟随底座 `EngineConfig::default()` 的 200；`build_dt_config` 向 `[subagents] default_max_steps` 注入 2,000（等于底座 `MAX_SUBAGENT_STEPS` 硬上限，显式正值亦被钳制到同一上限；显式 `max_steps: 0` 仍是底座的无界哨兵，宿主不改写工具参数）。`advanced.max_steps` 仍可显式覆盖主 turn。GUI、CLI 与 benchmark 共用 `build_engine_config`/`build_dt_config`，由 `engine_config_defaults_to_unified_step_budget_and_respects_override` 锁定。这是 fork 侧默认值（非宿主强制的硬上限），属登记的 fork 独立行为。
 - `session_id` 必须在 `Engine::spawn` 前进入 `EngineConfig`；不得事后依赖事件猜归属。
 - 旧的全局 disabled-skills 调用已删除；包开关通过显式 bundle/registry 和每会话 disallowed tools 生效。
-- Shell 任务对账优先使用快照与完成事件携带的稳定 `origin_tool_call_id`（上游 v0.9.12 行为，Hmbown/CodeWhale #5869）：host monitor 与 Tauri/Web 桥优先回写来源工具卡，仅对无来源旧任务按命令文本回退；来源卡被压缩或重载清除的已识别终态根任务不追加到当前时间线尾部，运行中任务保持合成状态卡可见（`shell_task_projection.test.mjs`、`forkguard_shell_monitor_assigns_identical_commands_by_stable_origin`）。
+- Shell 任务对账优先使用快照与完成事件携带的稳定 `origin_tool_call_id`（上游 v0.9.12 行为，Hmbown/CodeWhale [Hmbown/CodeWhale#5869](https://github.com/Hmbown/CodeWhale/pull/5869)）：host monitor 与 Tauri/Web 桥优先回写来源工具卡，仅对无来源旧任务按命令文本回退；来源卡被压缩或重载清除的已识别终态根任务不追加到当前时间线尾部，运行中任务保持合成状态卡可见（`shell_task_projection.test.mjs`、`forkguard_shell_monitor_assigns_identical_commands_by_stable_origin`）。
 - 来源范围语义：shell 任务的 `origin_tool_call_id` 是产生它的唯一 root 轮内工具调用；子智能体任务只携带 `owner_agent_id`、来源为空，走无来源对账路径。只读 `multi_tool_use.parallel` 子调用虽共享包装调用的来源，但 shell 工具带 `ExecutesCode`、不能进入只读并行，该共享对 shell 任务不会发生。消费方必须保留 owner 区分，且不得让一个任务抢占已绑定另一任务的卡片。
-- 持锁副作用 await 上界：会话 turn gate 持有期间的四类副作用 await 以 `TURN_GATE_AWAIT_TIMEOUT`（5s）为上界（issue #255）——取消阶段二级联 send、shell 清理 join、回收 shutdown send 与 shell reclaim finalize。超时放弃该次副作用并记日志：被放弃的级联 send 因 tokio mpsc send 的取消安全语义未入队，且所有持锁发送方与下一轮 `SendMessage` 串行于同一把 turn gate，不会迟到误杀经 gate 提交的新轮（引擎自治轮不经 gate 启动、由 forwarder 在 `TurnStarted` 时认领，属既有窗口）；超时的 reclaim finalize 转入后台继续收尾并保守预置 cleanup_failed，不会永久卡死会话的 active scope（rebind 与 delete 重置 registry 可解）；panic 的 finalize 如实判为「未结算」并以一次全新的 detached 收尾重试替代（finalize 幂等），终态绝不因收尾中途死亡而谎报已验证的干净 shell 状态——detached 收尾落定前，会话的下一发可能以 scope 未关瞬态失败、落定后重发即成功（rebind 与 delete 会重置 registry，天然免疫）。清理调用不再经 turn gate 串行，重叠的击杀梯次与后台 worker 清扫一律由 registry 级 cleanup gate 串行——否则并发的 `cleanup_scope_once` 会对 `PendingKill.attempts` 双计数、在任务尚在退出时耗尽 `MAX_KILL_ATTEMPTS` 永久停止重试。回收 shutdown send 超时后，未送达的收尾 op 由不持 gate 的 detached 任务按原 FIFO 顺序重试补投（每个 op 以 60s 为上界）：engine 自持有 tx_op 克隆、entry 摘除不会关闭其 ops 通道，run loop 只能经正常 `Shutdown` 路径退出，不补投则引擎任务存活到进程退出；重试亦超时则放弃并记日志，此时引擎任务滞留是持续卡死本身的结果，delete/evict 已先行返回时，滞留引擎迟到的终态落盘会在已删除的会话目录下留下孤儿文件（无害：会话列表只读顶层 `<id>.json`，不会出现幽灵会话）。提交侧的持锁等待亦已上界（issue #525，#255 残余的发送半边）：用户/评测/重发消息的提交 send 以 `TURN_GATE_AWAIT_TIMEOUT` 为上界，超时即以干净错误令预约失败（tokio 有界 reserve/send 的取消安全语义保证超时的 op 未入队、轮次确定未启动；transcript 规则随预约 Drop 回滚，已准备的 shell scope 由其自身 Drop 弃置），向已卡死引擎发新消息不再经 gate 重新阻塞 evict/delete；spawn 失败拆除的 Shutdown send 同受上界，未送达的 op 交由不持 gate 的 detached 重试补投；reclaim 终态落盘 join 受上界，超时终态如实预置 Failed（未经核实的落盘不得谎报干净，detached 落盘仍可稍后落定）；forwarder abort-join 受上界，超时 detach 放任（forwarder 不持 gate/pool/会话表状态，无法再阻塞 evict/delete）。仍无界的持锁等待不止 scheduled 轮的整轮 gate 持有与其无界 send（既有设计，#525 明示不在范围内）：冷 spawn 时在 gate 下物化会话 skill 的 spawn_blocking join、以及每次提交经 `prepare_turn` 读取 shell 基线任务清单的 spawn_blocking join 同样不经引擎通道，暂依赖磁盘/互斥锁健康假设（后者仅对锁健康敏感），后续可按同一上界收口。行为测试 `forkguard_cancel_holds_turn_lock_boundedly`、`forkguard_bounded_join_reports_panicked_task_as_not_settled`、`forkguard_bounded_join_detaches_task_that_outlives_budget`、`forkguard_reclaim_shutdown_sends_bounded_and_retried`、`forkguard_reclaim_shutdown_retry_gives_up_within_patience`、`forkguard_reclaim_cleanup_failed_preset_clears_on_success`、`forkguard_background_cleanup_sweep_takes_cleanup_gate`、`forkguard_reserved_submit_send_fails_cleanly_on_wedged_engine`、`forkguard_spawn_failure_teardown_shutdown_bounded_and_retried`、`forkguard_reclaimed_persistence_join_detaches_task_that_outlives_budget` 由 fork-guard 第 3 层执行。
-- 转写提交生命周期（对齐官方 fork 的 transcript-commit 修复的本仓移植版，详见 `docs/chat-transcript-commit-lifecycle.md`）：普通对话的引擎快照写入与乐观准入显示消息回退写入，连同版本计算和 `chat:transcript_committed` 提交通知，都在 `SessionStore::persist_chat_engine_state_with_commit` / `persist_admitted_chat_display_with_commit` 的同一 `scheduled_mutation` 事务内完成，中止等待中的 forwarder 不会再拆散落盘与标记；每个引擎代际持有独立的 `AppEngine::transcript_writer_active` 存活标记，回收与失败 spawn 拆除都先 `store(false)`（Release）再 Shutdown send / `forwarder.abort()`，被拒写入方在 mutation 锁内得到 `Ok(None)` 静默跳过；冷 spawn 的基线读经 `SessionStore::load_for_engine_spawn` 在同一门下进行，保证排在新代际接替之前。次序由 `forkguard_failed_spawn_teardown_retires_writers_before_abort`（fork-guard 第 3 层执行）与 `transcript_persist_pins`、`transcript_commit_tests` 锁定。
-- 可链 panic 钩子的载荷脱敏作用域（对齐官方 fork 的 chainable panic-hook 设计的本仓移植版，`core::panic_hooks::chain`）：`features/computer_use/backend.rs` 的脱敏作用域改经互斥串行化的注册器安装——进程钩子只安装一次，经不可变快照分发（后注册的属主作用域优先：逆注册顺序、首个返回 `true` 的处理器获胜，否则回落到安装前的钩子），后续注册既不会在活动作用域上打开 default-hook 窗口，也不会静默替换前一作用域。仅存的首装 take/set 窗口在属主 worker 线程上的任何请求（即任何可脱敏载荷）出现之前运行。由 `late_registration_preserves_active_redaction_without_a_default_hook_gap`（在途注册窗口、逆序分发、无属主回落）与 `worker_thread_panics_are_redacted_and_other_panics_forwarded` 锁定，二者均已登记为 fork-guard 的 APP 指纹。
+- 持锁副作用 await 上界：会话 turn gate 持有期间的四类副作用 await 以 `TURN_GATE_AWAIT_TIMEOUT`（5s）为上界（issue [pinvou-agent#255](https://github.com/Pinvou/pinvou-agent/issues/255)）——取消阶段二级联 send、shell 清理 join、回收 shutdown send 与 shell reclaim finalize。超时放弃该次副作用并记日志：被放弃的级联 send 因 tokio mpsc send 的取消安全语义未入队，且所有持锁发送方与下一轮 `SendMessage` 串行于同一把 turn gate，不会迟到误杀经 gate 提交的新轮（引擎自治轮不经 gate 启动、由 forwarder 在 `TurnStarted` 时认领，属既有窗口）；超时的 reclaim finalize 转入后台继续收尾并保守预置 cleanup_failed，不会永久卡死会话的 active scope（rebind 与 delete 重置 registry 可解）；panic 的 finalize 如实判为「未结算」并以一次全新的 detached 收尾重试替代（finalize 幂等），终态绝不因收尾中途死亡而谎报已验证的干净 shell 状态——detached 收尾落定前，会话的下一发可能以 scope 未关瞬态失败、落定后重发即成功（rebind 与 delete 会重置 registry，天然免疫）。清理调用不再经 turn gate 串行，重叠的击杀梯次与后台 worker 清扫一律由 registry 级 cleanup gate 串行——否则并发的 `cleanup_scope_once` 会对 `PendingKill.attempts` 双计数、在任务尚在退出时耗尽 `MAX_KILL_ATTEMPTS` 永久停止重试。回收 shutdown send 超时后，未送达的收尾 op 由不持 gate 的 detached 任务按原 FIFO 顺序重试补投（每个 op 以 60s 为上界）：engine 自持有 tx_op 克隆、entry 摘除不会关闭其 ops 通道，run loop 只能经正常 `Shutdown` 路径退出，不补投则引擎任务存活到进程退出；重试亦超时则放弃并记日志，此时引擎任务滞留是持续卡死本身的结果，delete/evict 已先行返回时，滞留引擎迟到的终态落盘会在已删除的会话目录下留下孤儿文件（无害：会话列表只读顶层 `<id>.json`，不会出现幽灵会话）。提交侧的持锁等待亦已上界（issue [pinvou-agent#525](https://github.com/Pinvou/pinvou-agent/issues/525)，[pinvou-agent#255](https://github.com/Pinvou/pinvou-agent/issues/255) 残余的发送半边）：用户/评测/重发消息的提交 send 以 `TURN_GATE_AWAIT_TIMEOUT` 为上界，超时即以干净错误令预约失败（tokio 有界 reserve/send 的取消安全语义保证超时的 op 未入队、轮次确定未启动；transcript 规则随预约 Drop 回滚，已准备的 shell scope 由其自身 Drop 弃置），向已卡死引擎发新消息不再经 gate 重新阻塞 evict/delete；spawn 失败拆除的 Shutdown send 同受上界，未送达的 op 交由不持 gate 的 detached 重试补投；reclaim 终态落盘 join 受上界，超时终态如实预置 Failed（未经核实的落盘不得谎报干净，detached 落盘仍可稍后落定）；forwarder abort-join 受上界，超时 detach 放任（forwarder 不持 gate/pool/会话表状态，无法再阻塞 evict/delete）。仍无界的持锁等待不止 scheduled 轮的整轮 gate 持有与其无界 send（既有设计，[pinvou-agent#525](https://github.com/Pinvou/pinvou-agent/issues/525) 明示不在范围内）：冷 spawn 时在 gate 下物化会话 skill 的 spawn_blocking join、以及每次提交经 `prepare_turn` 读取 shell 基线任务清单的 spawn_blocking join 同样不经引擎通道，暂依赖磁盘/互斥锁健康假设（后者仅对锁健康敏感），后续可按同一上界收口。行为测试 `forkguard_cancel_holds_turn_lock_boundedly`、`forkguard_bounded_join_reports_panicked_task_as_not_settled`、`forkguard_bounded_join_detaches_task_that_outlives_budget`、`forkguard_reclaim_shutdown_sends_bounded_and_retried`、`forkguard_reclaim_shutdown_retry_gives_up_within_patience`、`forkguard_reclaim_cleanup_failed_preset_clears_on_success`、`forkguard_background_cleanup_sweep_takes_cleanup_gate`、`forkguard_reserved_submit_send_fails_cleanly_on_wedged_engine`、`forkguard_spawn_failure_teardown_shutdown_bounded_and_retried`、`forkguard_reclaimed_persistence_join_detaches_task_that_outlives_budget` 由 fork-guard 第 3 层执行。
 - 定时会话 `EngineCumulative` 令牌核算内核（对齐官方构建 `624c384941` 会话侧改动的本仓移植版，详见 `docs/scheduled-token-accounting.md`）：`ScheduledTokenAccounting` 增补 `EngineCumulative { base_total_tokens, engine_total_tokens }` 变体，由 `persist_scheduled_engine_state` 的配对匹配消费。编码合同：base + engine 经 `scheduled_lifetime_total` 饱和相加后**替换**（不累加、也不取 max）持久化总额；过期 base 允许把总额调低，因此每次重 spawn 必须从持久化总额重读基线。生产 `SessionUpdated` 路径维持 `PreservePersisted`（与主支行为一致），该变体在本树与官方构建都仅由测试构造。本仓超出上游块的加固：两条持久化路径共享同一 `scheduled_lifetime_total` 编码（上游为两处裸 `saturating_add`），以及上游没有的回归钉（跨重启重读、首落 125、同引擎不双计 140、过期基线 105、`u64::MAX` 饱和——含 `persist_scheduled_token_total` 直写路径的两条腿）；官方构建同批被判定破坏性的 workspace 字段半块改动刻意不取。登记动机：主支 `60dba2f64` 死代码清扫曾把单变体枚举整体删除一次；在生产者接线（应用侧后续 PR，#856–#868 系列不含）落地之前，本条与 APP 指纹防止清扫轮或未来对齐同步再次无声移除内核。由 `scheduled_engine_token_accounting_preserves_persisted_totals_across_restarts` 锁定，枚举与共享编码登记为 fork-guard 的 APP 指纹。
 
 ## 12. 软上限评估与后续减量
 
-本节为 2026-09-27（#549）登记时点的快照评估：当时净增 17336 行，超过 1500 行软上限；当前实测净增见 §0 的 drift 登记。`engine.rs`、`turn_loop.rs` 和 `engine/tests.rs` 也超过单文件 200 行提示线。原因是状态机、最终分发安全、“完整专家人设仅进入被选子智能体”的 spawn 边界、bundle Skills 排除 ambient 文件源的权限边界，以及评审要求的结果式生命周期/评测回归必须和 v0.9.12 原生 Engine 同步，拆成 app 侧镜像会形成更危险的双状态源。当时 Rust/Clippy/rustdoc 兼容只包含等价重写、`Default` 补全、窄 lint 说明、文档可达性修复和无调用测试 helper 清理，不改变公开函数签名或新增运行语义。
+历史净增 17336 行（该数字测量于 2026-09-22/23 批次波次头 `4767c2816`——该波次头现已不在公开 refs 上，沿开源仓同文口径沿用；登记头 drift 现值为 `445 files, +67393/-21049`、净增 46344（`13ee4dfd2`，见 §0），`252 files, +36785/-5754`、净增 31031 为 `0bc868ff0` 时点值）；当前净增以第 0 节登记为准，超过 1500 行软上限；`engine.rs`、`turn_loop.rs` 和 `engine/tests.rs` 也超过单文件 200 行提示线。原因是状态机、最终分发安全、“完整专家人设仅进入被选子智能体”的 spawn 边界、bundle Skills 排除 ambient 文件源的权限边界，以及评审要求的结果式生命周期/评测回归必须和 v0.9.12 原生 Engine 同步，拆成 app 侧镜像会形成更危险的双状态源。当前 Rust/Clippy/rustdoc 兼容只包含等价重写、`Default` 补全、窄 lint 说明、文档可达性修复和无调用测试 helper 清理，不改变公开函数签名或新增运行语义。
 
 后续减量顺序：
 
@@ -427,368 +497,146 @@
 9. 上游提供完整 static-composer/explicit-skills-root 契约后删除 T3 patch。
 10. 每次上游 release 重新核对已吸收项，不保留兼容壳。
 
+### 有意分歧登记
+
+以下各项是父仓（闭源仓）相对开源仓的有意行为分歧：双方可共存、不构成同步缺陷，也不进入上述减量顺序；每项登记分歧内容、取舍口径与钉定位置，避免后续同步或回流时被当作漂移“修复”。
+
+1. 行为/设备遥测：开源仓经社区决议（Pinvou/pinvou-agent#616）移除 opt-in telemetry client；闭源仓按企业口径保留该客户端与设备运营统计链路（`pinvou3-app/src-tauri/src/features/behavior_telemetry.rs` 为 [pinvou-agent#616](https://github.com/Pinvou/pinvou-agent/pull/616) 对应的 opt-in client，`pinvou3-app/src-tauri/src/platform/telemetry.rs` 为设备登记/用量统计，设计见 `docs/设备运营统计-初版.md`），随行的 access-policy 差异一并保留。此分歧属发布面差异，不回流、不上游化。本轮在父仓扩展双端远控观测：`features/behavior_telemetry/remote_execution.rs` 保留受授权代际约束的本地上下文，以实际执行回合绑定模型/工具观测；启动恢复、关闭和删除沿用原采集边界。Relay 的 `remote-control-relay/remote-telemetry.js` 按匿名任务键归并 A/B 事实，并复用已有贡献裁剪与被动端活跃排除，详见 `docs/remote-control-telemetry.md`。这些改动均在 app/Relay 层，不新增 CodeWhale 底座分歧，不改变 gitlink 或引擎指纹；行为覆盖由独立遥测测试及 Relay 聚合回归承载。
+2. 语音 closeVoice/dismissVoice 语义分化：闭源对完成态语音通知的 dismiss 保留草稿 provenance、仅进行中录音视为显式取消，与开源的 dismissal-sweep 时序不同；该时序适配由 `pinvou3-app/tests/voice_operation_lifecycle.test.mjs` 钉定，不随开源实现回移。
+3. （已退役，2026-10-23 [pinvou-agent#701](https://github.com/Pinvou/pinvou-agent/pull/701) 对齐 T4b 改写）原登记「开源 bridge shared-cluster 机制本仓无此文件、闭源有意不采纳」已与现状不符：本仓自 #2040 起持有 `pinvou3-app/src/shared/bridge-shared-helpers.js`，[pinvou-agent#701](https://github.com/Pinvou/pinvou-agent/pull/701) 对齐（T0–T4b）后桥接面已全面对齐上游 shared-cluster 形态——共享函数以 helpers 单源 + 两 lane 委托壳为准，不再按「逐 lane 内联镜像」口径同步。该条不再作为分歧保留，同步以共享簇为准；仅 §12 其余条目登记的 lane 级 F 面（遥测、llmApi 闭源服务面、桥消息谓词等）继续按各条口径保留。
+4. wire DTO 闭源超集：闭源 wire DTO 字段为开源面的超集，以本条登记为准，此处不展开字段清单（原引 Pinvou/pinvou3#463 与本条无关，已移除）。
+5. settings 簇 llmApi/行为遥测/分析供给 39 函数为闭源服务面（[pinvou-agent#701](https://github.com/Pinvou/pinvou-agent/pull/701) 对齐 F 登记补录，原 docs 全树无账）：`tauri/bridge/settings.js` 的 llmApi 账号/供给/管理面（`web/bridge.js` 原同持此面，[pinvou-agent#701](https://github.com/Pinvou/pinvou-agent/pull/701) 对齐 T4a/T4b 后 web 桥收敛为委托壳、不再承载 llmApi 符号——anchor 按 settings.js 现行归属登记）（`refreshLlmApi`/`refreshLlmApiOnStartup`/`prepareBackendManagedModel`/`loginLlmApiUser`/`saveLlmApiUserSession`/`retryLlmApiProvisioning`/`setLlmApiUserEnabled`/`getLlmApiAdminOverview`/`llmApiBackendUserState`/`applyAuthoritativeLlmApiError`/`selectedModelIdForSession`/`modelAvailabilityError`/`observeInvokeError` 等 ~22 函数）、行为遥测 5 函数（`loadBehaviorTelemetryStatus`/`setBehaviorTelemetryEnabled`/`behaviorTelemetryControlPending`/`behaviorTelemetryStatusNeedsPoll`/`scheduleBehaviorTelemetryStatusPoll`）、分析/提供商面（`analyticsOperationId`/`analyticsProviderKey`/`hasConfiguredUserModel`/`trackProviderSetup`/`testSearchProvider`/`getEffectiveModelConfig`）及 `saveSettingsAndRestart`/`saveSearchSettingsAndRestart`。上游无对应物（配套 Rust `features/llmapi_hub/`、`features/behavior_telemetry.rs` 同属此面），对齐批次不得跟删；tauri lane `loadEffectiveModelConfig` 的 `modelAvailabilityError` 熔断属本面（web lane 不加熔断，两 lane 本就分叉）。
+6. web access/relay、remote proxy 会话视图、materializeSession 为闭源必须保留面（函数级点名，防对齐批次误删）：web access/relay 6 函数 `refreshWebAccessStatus`/`enableWebAccess`/`disableWebAccess`/`rotateWebAccessLink`/`getWebRelaySettings`/`setWebRelayAddress`（上游曾两轮删除：[pinvou-agent#684](https://github.com/Pinvou/pinvou-agent/pull/684)/[pinvou-agent#701](https://github.com/Pinvou/pinvou-agent/pull/701)）；remote proxy 会话视图 9 函数 `isKnownRemoteProxy`/`isRemoteProxyView`/`isListedRemoteProxy`/`readRemoteProxyHistory`/`isRemoteProxyReadCurrent`/`selectRemoteProxyHistory`/`deleteRemoteProxyHistory` 及同域 2 函数（随 Windows 双端远控文档族）。读取按 navigation/background/view 隔离意图，采用前通过 `isRemoteProxyReadCurrent` 必需接线复核；同 epoch cursor 防回退，不以请求序判断快照新旧，真实模块回归见 `remote_proxy_navigation.test.mjs`；`materializeSession`（`tauri/bridge/sessions.js`，团队接力等显式工作入口依赖的稳定 session id 物化）。
+   remote proxy 的显式安全放弃属于本地持久处置：history 中经后端证明从未发送的任务在离线或连接恢复中仍可放弃，保留动作 busy 互斥及精确身份；unknown 不提供放弃或重发入口。`tests/remote_offline_abandon_smoke.mjs` 从完整 ChatView 的实际点击经过真实桌面 JS bridge 验证成功刷新、失败再试与互斥，native IPC 使用受控 mock，不替代后端持久证明或真实远控发布验收。此行为留在 app 层，不新增 CodeWhale 主题或改变 gitlink。
+7. `src/shared/bridge-messages.js` 两谓词为闭源语义必须保留面：`isContextUpdateRuntimeMessage`（CodeWhale prompt-cache delta 以 user-role 持久化的识别，`bridge-messages.js` 与 `shared/internal-message.mjs` 镜像）、`isKnownInternalMetadataBlock`（`<turn_meta_unchanged/>`/turn_meta 块识别；官方两 lane `userMessageDisplayText` 以它就地过滤元数据块，helpers/上游版无此过滤——这是 persistMessagesFor/userMessageDisplayText 官方 lane 本体不壳化的原因之一）。上游全史无此两符号，T7 压缩检查点主题不覆盖其点名保留。
+8. #2030 披露的 Rust/前端保留面（原仅存 PR 正文，现落 docs 为持久 registry）：①`discard_aux_session` 全链（Rust 命令+RPC opcode+allowlist；JS facade `auxChatDiscard` 已随 [pinvou-agent#701](https://github.com/Pinvou/pinvou-agent/pull/701) X 清理删除，Rust 命令面属后端批次）；②`UserPrefs::save`；③`run_captured_with_timeout`/`CLI_RUN_TIMEOUT`（连接器超时钳制，闭源连接器面不回流）；④engine_pool send 门 + reserved 包装、`load_for_engine_spawn`；⑤`pet_window` 再导出；⑥SettingsView reasoningEffort；⑦icons.jsx 既有导出面；⑧AcpRuntimeNotices i18n 回退；⑨ChatView 工作台引用；⑩`test_ci_gate_policy.py` helpers（main #1973 重写后有新消费）；⑪ima 同意门测试定位（#2605 起 ima 测试迁至 features/connectors/ima.rs、skill-gate 测试迁至 features/connectors/skill_gate.rs，grant_revoke_commit_tests 仍在 app/connector_consent_tests.rs；上游在 ima.rs/skill_gate.rs）；⑫extraction 内联 `__pycache__` 判定（避免 runtime_bundle→marketplace 环边）；⑬`tests/team_relay_avatar.test.mjs`（官方独有测试，reduced-motion 钉）；⑭acp_providers_contract/protocol_tests 两断言按官方保留面适配；⑮remote-control Web chat 预准入折叠面（fork 专有通道，open 无对应；本 PR 修饰）：`web_access_first_turn`/`web_access_create_session_and_chat_with_model` 的模型选择失败改走 `web_session_result(CreateSession)` 稳定码折叠、busy 锚点仅保留在真正的 turn 准入臂（`web_command_bodies_fold_errors_at_the_boundary` + `web_access_first_turn_model_selection_folds_as_create_session` 双源钉），附件句柄经 `attachment_handle_is_well_formed` 形状门（open 三件套采纳）后才进错误链。以上均为语义映射保留面、非遗漏。
+
 ## 13. 发布与回退
 
 - 公开回退点是不可变 tag `pinvou-v0.9.5-r13`；本地 `backup/pre-v0.9.12-sync` 不是发布前提。
-- r3 已收口（2026-09-23）：不可变 `pinvou-v0.9.12-r3` 切在合并头 `61cb769be5b33abc64f64da4272f5b39a8b6c1fd`，`pinvou3-clean` 与父仓 gitlink 与 tag 三方相等；回退点 `pinvou-v0.9.12-r2` 仍钉在其收口 `6f780290f1c35e8a3c5dff86b4f76da142744b0c`；r3 tag 在父仓引用前因 #77 修复自 `ba2a07768f` 重切。
-- r2 已收口：不可变 `pinvou-v0.9.12-r2` 切在合并头 `6f780290f1c35e8a3c5dff86b4f76da142744b0c`，`pinvou3-clean` 与父仓 gitlink 与 tag 三方相等；回退点 `pinvou-v0.9.12-r1` 仍钉在 r1 收口 `1fafee7e26b60a59457a43bce50c63aa2ad9dbaf`。
-- 教训登记（2026-09-23）：#65 原计划随父仓蜂群二期 PR 保持提交落位合入（不 squash），实际经 squash 合入——曾钉定的波次头 `4767c2816` 自公共 refs 悬空、fast-gate 可达性校验红，蜂群二期分支当日重钉到维护分支头恢复 gitlink=公开分支头相等。后续底座合入一律在合入后立即把 gitlink 重钉到公开分支头，不得钉定合入前的波次 SHA；r3 收口已恢复三方相等，公开可达性继续以 `scripts/verify-public-submodule.sh` 验证。
-- 教训登记（2026-10-15）：gh squash 合并自定义 body 只保留主题列表、丢失 sign-off 尾部，使 #107 squash `f27672935` 成为 71 个登记提交中唯一未签者；「全部带签」的失实由 #705 写入、经 #712 延续，跨两个登记批才在 #706 订正。squash 合并必须把 `Signed-off-by:` 尾部写进提交信息；每个登记批必须按 `git rev-list --grep=^Signed-off-by:` 实数签数，不得沿用上一批的计数叙述。
+- r3 已收口（2026-09-23）：不可变 `pinvou-v0.9.12-r3` 切在合并头 `61cb769be5b33abc64f64da4272f5b39a8b6c1fd`，`pinvou3-clean` 分支头、tag 与父仓 gitlink 三方相等，以 `scripts/verify-public-submodule.sh` 验证公开可达性；回退点保持 `pinvou-v0.9.12-r2`（钉在其收口 `6f780290f1c35e8a3c5dff86b4f76da142744b0c`）；r3 tag 在父仓引用前因 [Pinvou/CodeWhale#77](https://github.com/Pinvou/CodeWhale/pull/77) 修复自 `ba2a07768f` 重切；下次过渡期自 r3 起，按 `docs/fork-policy.md` 第 0 节豁免执行。
+- r2 已收口：不可变 `pinvou-v0.9.12-r2` 切在合并头 `6f780290f1c35e8a3c5dff86b4f76da142744b0c`，`pinvou3-clean` 分支头、tag 与父仓 gitlink 三方相等，以 `scripts/verify-public-submodule.sh` 验证公开可达性；回退点保持 `pinvou-v0.9.12-r1`（钉在 r1 收口 `1fafee7e2`）；下次过渡期自 r2 起，按 `docs/fork-policy.md` 第 0 节豁免执行。
+- 教训登记（2026-10-15）：gh squash 合并自定义 body 只保留主题列表、丢失 sign-off 尾部，使 [Pinvou/CodeWhale#107](https://github.com/Pinvou/CodeWhale/pull/107) squash `f27672935` 成为 71 个登记提交中唯一未签者；「全部带签」的失实由 [pinvou-agent#705](https://github.com/Pinvou/pinvou-agent/pull/705) 写入、经 [pinvou-agent#712](https://github.com/Pinvou/pinvou-agent/pull/712) 延续，跨两个登记批才在 [pinvou-agent#706](https://github.com/Pinvou/pinvou-agent/pull/706) 订正。squash 合并必须把 `Signed-off-by:` 尾部写进提交信息；每个登记批必须按 `git rev-list --grep=^Signed-off-by:` 实数签数，不得沿用上一批的计数叙述。
 - 发布过程中只为精确 head 的受保护分支更新临时移除无法在该维护分支触发的 required status contexts，完成快进后立即恢复原保护配置；未关闭 force-push 防护，也未重写已发布 tag。
+- 教训登记（2026-09-23）：[Pinvou/CodeWhale#65](https://github.com/Pinvou/CodeWhale/pull/65) 原计划随父仓蜂群二期 PR 保持提交落位合入（不 squash），实际经 squash 合入——曾钉定的波次头 `4767c2816` 自公共 refs 悬空、fast-gate 可达性校验红，蜂群二期分支当日重钉到维护分支头恢复 gitlink=公开分支头相等。后续底座合入一律在合入后立即把 gitlink 重钉到公开分支头，不得钉定合入前的波次 SHA；r3 收口已恢复三方相等，公开可达性继续以 `scripts/verify-public-submodule.sh` 验证。
 - 后续发布仍不得降低公开校验或把本地 object 当成发布成功。
+## 14. 2026-10-22 [pinvou-agent#701](https://github.com/Pinvou/pinvou-agent/pull/701) 桥接面对齐（T0）
+
+- T0-a（纯搬运，本批）：官方 `pinvou3-app/src/shared/bridge-shared-helpers.js` 以下游缺失的 community 合并面对齐。搬运基准取 community `ef98a715ee`（[pinvou-agent#746](https://github.com/Pinvou/pinvou-agent/pull/746) `0baf7fa6c` 的父提交，即 [pinvou-agent#701](https://github.com/Pinvou/pinvou-agent/pull/701) 落定、[pinvou-agent#746](https://github.com/Pinvou/pinvou-agent/pull/746)/[pinvou-agent#749](https://github.com/Pinvou/pinvou-agent/pull/749) 未入的版本）；[pinvou-agent#746](https://github.com/Pinvou/pinvou-agent/pull/746)（tool 卡重放索引/toolMeta LRU）与 [pinvou-agent#749](https://github.com/Pinvou/pinvou-agent/pull/749)（artifact replay 查找快路径）对 helpers 的全部 hunk 本批不搬运，分别留待 T2/T3 行为 PR。共搬入 77 个共享函数（a1 清单 73 个 C1 + auxChat 簇依赖 + 4 个 C1 消费者强依赖的小函数：`upsertRecentRunRow`、`readDraftWorkspaceRecents`、`writeDraftWorkspaceRecents`、`sessionMentionSplitter`），新增 `auxChat` cluster、`STATE_SLICE_FIELDS` IIFE 静态导出，cluster 导出名单补齐至上游口径；sharedBridgeBase 作用域随搬运补入上游常量 `DRAFT_WORKSPACE_RECENTS_KEY`、`REBIND_RECONCILE_WINDOW_MS`、`PinvouFU`+`fmtMiB`/`fmtKiB`/`fmtDuration`/`fmtTok`。共享函数计数 238 → 315。官方 lane 文件与 index.html 本批零改动（内联残留壳化、lane deps 接线与 `STATE_SLICE_FIELDS` 消费方改指留待 T0-c/T0-d/T0-e）；`FORWARDER_DEP_NAMES` 补 9 个 lane 前向器名，官方 lane 传入的同名 deps 继续覆盖共享实现，运行时行为不因本批改变。
+- 同名 body 漂移按 a1 处置：6 处以官方 lane 新版语义修正 helpers 陈旧副本（`isAbsPath` UNC 分支、`queuedPayloadEnvelope` block-aware fallback、`rebuiltQueuedPayload`/`rebuiltQueuedMetaPayload` 委托 `rebuiltQueuedFromEnvelope`、`applyDeletedSession` listener fan-out、`clearVoiceInput` 补 `abandonCompletedVoiceResult("recognition")` 并保留 cell `.value` 形态）；`mergeScheduledTaskRecentRuns`、`loadScheduledTaskRecentRuns`、`loadSettings`（[pinvou-agent#468](https://github.com/Pinvou/pinvou-agent/pull/468) computer_use 主开关冷启动回填，`state.computerUse` 判空守卫）以上游为准。
+- F 保留（裁决项，T0 期间一律保守保留）：① `personaName` 的 `cn_name` 兜底保留官方版，不随上游删除；② tauri lane `loadEffectiveModelConfig` 的 `modelAvailabilityError` 熔断（`tauri/bridge/settings.js` 与 `settings.js` 可变槽位）零触碰，helpers 新增的是上游状态写版，T0-c 壳化时必须作为 lane 差异保留，否则官方设置页熔断回归。官方独有 12 符号（X/F：compactNow、markResolved、dismissVllmSetup、getEffectiveModelConfig、clearVoiceInput 及 7 个导出面残差）本批不删，清理留待 T0-c。
+- 测试面：`bridge_domain_protocol.test.mjs` 的 `expectedSharedBaseHash` 随 helpers 扩容重算（`4e63e15a…` → `96fda42a…`，仅换期望常量并注明新增 10 个 invoke 命令面）；`scheduled_tasks_unit.test.js` 的 `scheduledTaskBackendInput(input)` 计数钉 helpers 1 → 2（createScheduledTask/updateScheduledTask 均入 helpers，官方两 lane 本地副本壳化前保留）。全量 `npm run test:node` 与基线持平无新增失败；helpers 文件 eslint 0 error（warning 621 → 1003，+382 全部为上游正文逐字带入的风格/复杂度告警，T0-c 壳化后预计回落）。
+
+### 14.1 T0-b（合并簇抽取，本批）
+
+- 抽取基准与 T0-a 一致（community `ef98a715ee`，[pinvou-agent#746](https://github.com/Pinvou/pinvou-agent/pull/746)/[pinvou-agent#749](https://github.com/Pinvou/pinvou-agent/pull/749) 未入）。11 个 C2 合并簇中 6 个符号随本批进 helpers（全部与上游正文逐字一致，函数级 diff 校验通过）：`rerenderFromMessagesCore(lane, opts)`、`liveChatItemKeptForHydration`、`resolveMemoryCandidate(command,args,…)`、`loadPersonaEventsForSession`、`loadPinvouReviewsForSession`、静态面 `buildAssistantDoneTimelineRecord`（挂在 `root.PinvouBridgeShared`，与 `STATE_SLICE_FIELDS` 同模式）；共享函数计数 315 → 320（另 +1 静态面）。
+- `rerenderFromMessagesCore`：web/bridge.js 与 tauri/bridge.js 两份 237/279 行镜像合并为参数化 Core，lane 差异（steer 标记、toolMeta 重建/清理策略、careful_blocked 卡形状、未决工具 sweep）按上游样板经 lane hooks 注入，两 lane 的 `rerenderFromMessages` 改为薄包装（保留 `pe` 快照嵌套工厂 `web:189622`/`tauriMain:99856`）。**不带** [pinvou-agent#746](https://github.com/Pinvou/pinvou-agent/pull/746) tool 卡索引、**不带** [pinvou-agent#749](https://github.com/Pinvou/pinvou-agent/pull/749) 产物快路径。随合并对齐一项 web lane 既有行为：web 重放时 `userMessageDisplayText` 第二参由 `isScheduledRunSession(activeSessionId)` 收敛为恒 `true`（上游 [pinvou-agent#701](https://github.com/Pinvou/pinvou-agent/pull/701) 形态，内部信封重放时始终剥离；桌面 lane 原已如此）。
+- 其余委托化：web/tauri 的 `liveChatItemKeptForHydration` 过滤内联改委托（web 随之对齐桌面的“后台 Shell 运行卡在权威重载时保留”语义）；web ×3 + tauri memory ×3 的 confirm/ignore/never MemoryCandidate 合并为 `resolveMemoryCandidate` 薄包装（`candidateCardPatcher` = lane `patchItemByIdFor` 以非碰撞名注入 web 与 tauriMemory cluster）；`buildAssistantDoneTimelineRecord` 统一后 tauri chat-events.js 与 web turn-terminal.js 只留转发；侧车读失败上报 `reportSidecarReadFailure` 随 loaders 引入（web/tauriMain/tauriSessions cluster 各注入，官方 loaders 由静默吞错变为 console.warn 后降级 []）；`tauri/bridge/sessions.js` 的 workspace-recents 经典脚本镜像（remember/maybePrune/forget + 本地 storage key）改为 tauriSessions cluster 前向器，双真相源在桥侧合一（`shared/workspace-recents.js` ES 模块按上游保留）。deps 解构补回 `candidateCardPatcher`、`reportSidecarReadFailure`（T0-a 按 C2 面剔除，本批随抽取回补）。
+- 显式不做：`applyToolItemResult`（[pinvou-agent#746](https://github.com/Pinvou/pinvou-agent/pull/746) 抽取，留 T2）；`sessionMentionSplitter`（helpers 内部消费 T0-a 已就位，上游无导出无 lane 委托点；三份 lane 函数副本内的 window-global 内联查找随 T0-c 壳化收敛；`persistMessagesFor` 标题提取两处内联上游亦保留）；`upsertRecentRunRow`（helpers 符号 T0-a 已入、web cluster 已导出，web/tauri scheduled 的 lane 本地 `mergeScheduledTaskRecentRuns` 副本壳化属 T0-c）；`reportSidecarWriteFailure`（上游 scene 迁移写路径专用，官方 scene sync 形态不同，不在本批簇内）。两处 F（`personaName` cn_name 兜底、tauri `modelAvailabilityError` 熔断）零接触；官方独有 12 符号未动。
+- 测试面：`bridge_domain_protocol.test.mjs` 重算三钉——`expectedSharedBaseHash`（`96fda42a…` → `67958905…`，74 签名：helpers 新增 `get_session_persona_events`/`get_session_pinvou_reviews`/`invoke(command, args)` 参数化入口）、memory 域摘要（三支 pending-memory invoke 移入 helpers）、sessions 域摘要（两支 sidecar invoke 移入 helpers）；`chat_turn_error_isolation.test.mjs`（terminalSandbox 补载 helpers、live 过滤钉改“lane 委托 + helpers 谓词体”双钉）、`artifact_deliverable_logic.test.js`（isDeliverable 门控钉改 helpers + lane 委托钉）、`web_access_contract.test.mjs`（plan_card 分支钉同款改法）——均为实现移位引发的钉点适配，测试逻辑未改写。全量 `npm run test:node` 与基线持平（1769 pass / 0 fail / 19 skipped）；全部改动文件 eslint 0 error，warning 7300 → 7110（净 −190，lane 镜像删除抵消 helpers 新增）。
+
+### 14.2 T0-d（tool-store-events 搬迁 FFE4-1，本批）
+
+- 新增 `src/shared/tool-store-events.js`（与上游 `ef98a715ee` 逐字一致）：`window.PinvouToolStoreEvents = Object.freeze({notifyComposerToolsChanged, notifyChatRoundCommitted})`，事件名 `pinvou:tools-changed` / `pinvou:chat-round-committed` 为跨层契约；`src/index.html` 在 bridge-messages 与 bridge-shared-helpers 之间装载（脚本相对序与上游 index.html:225 一致）；`knip.json` entry 同步。旧位 `src/features/tools/tool-events.js` 收缩为 re-export（上游逐字 + 1 条 organizeImports 抑制，导出序被 web_access_contract 钉定），feature 侧消费面（ToolStoreView、CodexAcpView、composer-shared）经 re-export 零改动。web/bridge.js ×5、tauri interaction.js ×2、chat.js ×1、chat-events.js ×1 共 9 处桥接裸 `CustomEvent` 内联派发改指 helper（#2030 因缺载该脚本白屏的前科，载入序为硬约束）。
+- 官方独有消费语义保留：ChatView 对 `pinvou:web-connection` 的额外补刷监听（round-13 minor 3）；web 首轮提交处 `notifyChatRoundCommitted()` 之后的内联语音遥测收尾；web_access_contract 的双 lane `>=7/>=1` 计数钉。
+- 测试同步：chat 域摘要 `2d422ec1…→9f3c8bdd…`（chat-events 监听体改经 helper，invoke/listen 命令面无增删）；session_mention 中继腿钉改双端钉（上游逐字）；web_access_contract tools-changed 重派发正则改 helper 形态 + FFE4-1 shared 钉。
+
+### 14.3 T0-e（测试换装 + lane 依赖门，本批）
+
+- **换装（9）**：`session_nav_race_web`（上游整版，+3 个 web 权威重载/后台 shell 卡保留/discardPlan 回写行为测试，分块下载桩与 bridge-messages vm 装载随迁）、`chat_usage_context_window`（includes 现代化 + tauri monitor 钉落点迁 helpers）、`bridge_state_domains`（上游版 + 官方 RemoteProxy 惰性镜像测试回填）、`tauri_bridge_state_identity`（[pinvou-agent#701](https://github.com/Pinvou/pinvou-agent/pull/701) `loadSessionModel(null)` 驱动段换装，保留官方 L47 正则适配、remote-control 微任务沉降与 [pinvou-agent#727](https://github.com/Pinvou/pinvou-agent/pull/727) 单修订发布块）、`pinvou_scene_sidecar`（官方基座 + 上游 persona/review 共享装载器段：委托钉 + helpers 本体执行；上游 scene/steered 字节对比段因官方 bridge.js 核心壳化 defer 于 T4 不采纳）、`send_draft_restore_logic`（上游 voice override + 语音任务受理块，受理断言按官方双冻结形态展开）、`multiagent_plan_normalize`（spawned_at_ms 间距钉放宽至上游 4800）、`monitor_bridge_format`（上游结构 + web 侧 pollBackendStatus 重入守卫钉；桌面守卫属 #2030 F8 skipped 面，随行为批移植后补钉）、`markdown_bridge_fallback_safety`（includes 现代化；Case 4 官方双 lane 内联 escapeHtml 钉保留至 T4 壳化）。
+- **语义合并已完成确认（5）**：`zap_withdraw_window`、`turn_error_display_contract`、`chat_turn_error_isolation`、`rebind_artifact_reconcile`、`session_mention`、`session_message_block`、`voice_input_error_logic`（官方版已含上游全部可适用钉 + fork 适配，逐文件比对确认无缺）；`chat_draft_workspace_logic` 与上游逐字一致。**换装 defer（1）**：`voice_operation_lifecycle` 上游 harness 以上游形沙箱直驱 lane 本体，官方 voice lane 保留 completeVoiceSubmission/trackVoiceTerminal 遥测调用点与双受理冻结（F 面），27/29 红为大面积 harness 重铺，defer 至语音 lane F reconcile 批。
+- **移植（2+1 defer）**：`voice_mode_parity.test.mjs` 整版移植（web lane `normalizeVoiceMode` 携带上游 round-9 别名修复——官方 web 副本正是该测试要防的漂移体，`voice_input_error_logic` 同名钉同步改别名形态）；`bridge_lane_deps.test.mjs`（836 行 AST 门）整版移植后按官方现状重 derive：`sharedFnCount` 312→313（+官方基座 `clearVoiceInput` 合并体）、`tauriArtifacts` 无 `hasCommand`（官方 legacy listDeliverableIndex 不经 v2 协商，共享体带 typeof 守卫）、`tauriScheduled` +`createScheduledTask`（遥测 F 面）、`tauriMain` +`reportSidecarReadFailure`（官方独有）、`web` 簇 86 键官方集（+9 路由前向器/createScheduledTask，−上游 24 个官方未消费键）、`web:247496`（nestedRestoreUiTurnState）官方无装载点、随 web C 面批次补，`EXPECTED_FORWARDER_DEP_NAMES` 32 = 上游 23 + 官方 9 路由名（收缩与 web create 瘦身同批）。偏移别名 key（`tauriChat:31666`/`tauriMain:99856`/`tauriSessions:47342`/`web:158313`/`web:189622`）两仓逐字相同——数字为随代码携带的历史标签，无需重算；fork lane 文件 team-relay.js/desktop-remote-control.js 无 create( 装载点（25 个站点扫描实证），不入簇表。`deliverable_index_scan_error.test.mjs` defer 至 TB（官方 v2 命令面随 T0-fix 决议延后，先行移植必红）。
+- **src 对齐（3 处，均为上游既有行为/结构，上游 web/状态表面缺口）**：web/bridge.js `discardPlan` 成功路径补 `planResolutionConfirmed` 回写一行（桌面 interaction.js 已有，上游 [pinvou-agent#701](https://github.com/Pinvou/pinvou-agent/pull/701) 同形）；web/bridge.js `normalizeVoiceMode` 补 voice_edit/draft_edit 别名（上游 round-9 修复，桌面/策略已在位）；`STATE_SLICE_FIELDS` 消费方改指——tauri/bridge.js 与 web/bridge/domain-adapter.js 删本地表改消费 `window.PinvouBridgeShared.STATE_SLICE_FIELDS`（闭源仓在其共享表另补 5 个闭源域条目：chat.remoteProxyDraftError、settings.behaviorTelemetry、llmapi、teamRelay、desktopRemoteControl，属其 fork-distinct 面，开源共享表不含）。
+- **X 残差收口**：helpers 7 个零消费导出面残差（isTmpPath/memoryWriteLabel/memoryWriteStatusLabel/normalizeMemoryCandidateText/refreshPersonas/stripInternalToolRuntimeSuffix/upsertPendingMemoryCandidate）从 web/tauriMain/tauriArtifactTracker/tauriMemory/tauriPersonas 五簇导出名单移除（基座定义与内部消费保留，与上游导出面一致）；`tests/helpers/native-tool-output-harness.mjs` 脚本清单正则补 `shared/tool-store-events.js`（index.html 载入序）。协议摘要与 expectedSharedBaseHash 为 invoke/listen 命令签名面，本批无命令增删，实测全量协议测试通过、无需重算。
+- 测试结果：全量 `npm run test:node` 1857 tests / 1840 pass / 0 fail / 17 skipped（较 T0-d 基线 1835 净增 5：voice_mode_parity +1、bridge_lane_deps +1、session_nav_race_web +3）；ui_smoke 58/58、kb_smoke 55/55（build:ui 后）；biome 改动文件 0 error；architecture-guard passed。
+### 14.4 T2（community#746 tool 卡重放索引回流，本批）
+
+下列 T2 说明与计数保留 main #2076 当时的历史语境，包括当时的 llmapi 启动桩差异；它们不是当前 Account 组合的新增验收，也不恢复已退休的旧模型权威。当前组合另见末尾 2026-10-23 记录。
+
+- 移植基准 community `0baf7fa6c`（[pinvou-agent#746](https://github.com/Pinvou/pinvou-agent/pull/746) 合并版）对 helpers 的全部 4 个 hunk，落到 T0 之后的树（helpers 簇即 [pinvou-agent#746](https://github.com/Pinvou/pinvou-agent/pull/746) 前夜 `ef98a715ee` 形态，逐字落位、零冲突）：① `updateToolItem` 的结果写入器抽为共享私有函数 `applyToolItemResult`（web+tauriTerminal 簇内）；② `rerenderFromMessagesCore` 重放期建 `firstToolItemById` Map 并经 `backfillToolItem` 回填——普通 string toolId 走 Map 首卡匹配（与 `updateToolItem` 语义一致，不再全量扫描 chatItems），legacy 非 string ID 委托 lane.updateToolItem 保留严格相等扫描；③ 重放工具卡 `addChatItem` 时登记首卡；④ careful 拦截与 load_skill 两处结果回填改走 `backfillToolItem`。官方挂起回流项 #2044（community#746）由此解锁。无 invoke/listen 命令面增删，`bridge_domain_protocol` 全量实测通过，expectedSharedBaseHash 无需重算。
+- 测试移植（3 文件 + 1 新文件）：`conversation_replay_tool_backfill.test.mjs` 上游逐字新文件（tauri/web ×7 共 14 tests，真实 helpers + host hooks vm 装载：完整卡保序/首重复卡/工具卡 meta 生命周期、legacy ID 严格相等、结构化输出身份、专用卡排除、重放/renderer 失败后索引重建、string 回填不回扫先序卡、host 特有未决 sweep）；`session_nav_race_web` +1（web 冷重放重复 ID 首卡匹配 + 缓存会话导航往返）；`tauri_bridge_state_identity` 追加重放段（桌面公开冷载路径 + 重复 ID + 不可变订阅 + 旧发布工具卡不被后续导航变异）。
+- 官方 F 面适配（本批唯一 fork 差异点）：官方 tauri 启动链独有 llmapi 刷新循环（上游无 `refreshLlmApiOnStartup`），且 vm 沙箱注入的是真 `setTimeout`——追加段逐字桩对 `get_llmapi_status` 返 `null` 时该循环以 2s/5s/10s/30s 封顶间隔永不退出，钉死 `node --test` 子进程（全套件挂死）。桩对该命令改应答 `{}`（`llmApiBackendUserState` 兜底判 `not_exists` 已知终态，循环即退出），与本文件既有段"未接管命令返 `{}`"的桩约定一致；其余逐字保持。
+- lane 依赖门：`bridge_lane_deps` `sharedFnCount` 313→314（上游 [pinvou-agent#746](https://github.com/Pinvou/pinvou-agent/pull/746) 后 312→313 + 官方基座 `clearVoiceInput`；新增 `applyToolItemResult` 为私有、仅参数依赖——AST 范围审计 `updateToolItem` 只新增该 helper、replay 另加标准 Map，无新簇依赖/导出/转发，REQUIRED 不变）。官方 F 面与 T0 固化形态零回退：cn_name 兜底、modelAvailabilityError 熔断、clearVoiceInput 门注释均保持；[pinvou-agent#749](https://github.com/Pinvou/pinvou-agent/pull/749) artifact 快路径仍按拆批边界留 T3。
+- 测试结果：全量 `npm run test:node` 1872 tests / 1855 pass / 0 fail / 17 skipped（较 T0-e 基线 1857/1840/0/17 净增 15 且全过：conversation_replay_tool_backfill +14、session_nav_race_web +1；build 产物就位后 skip 数持平）；build:ui 后 ui_smoke 58/58、kb_smoke 55/55；biome 改动文件 0 error（tests 目录在 biome 忽略域，helpers 实测通过）。
+
+### 14.5 T3（community#749 重放期 artifact 查找跳过回流，本批）
+
+- 移植基准 community `fa00cc870`（[pinvou-agent#749](https://github.com/Pinvou/pinvou-agent/pull/749) perf: skip absent artifact lookups during replay 合并版，父提交即 T2 基准 `0baf7fa6c`）对 helpers 的全部 4 个 hunk（35+/7−，与上游逐字一致仅行号偏移）：`rerenderFromMessagesCore` 开建 `artifactBasenames` membership 集合（惰性分配、单次重放生命周期、失败重放不留索引），配 `mayHavePresentedArtifact`/`appendReplayedArtifact`/`findReplayedArtifact`/`updateReplayedArtifact` 四个私有包装——membership 只证明 miss，可能命中仍走 live helpers 的精确路径优先/basename 兜底/更新边界；5 处 artifact append 位点全部登记，restore/gap-fallback/write 兜底的 7 处查找与追加改走包装。官方挂起回流项 #2058（community#749）由此解锁。[pinvou-agent#749](https://github.com/Pinvou/pinvou-agent/pull/749) 提交面其余为纯新增，无 lane/协议面改动；无 invoke/listen 增删，`bridge_domain_protocol` 全量实测通过，expectedSharedBaseHash 无需重算；`bridge_lane_deps` 新增 4 函数均为 `rerenderFromMessagesCore` 内嵌私有，sharedFnCount 门不受影响（实测通过）。
+- 测试与文档移植（2 新文件，上游逐字）：`tests/artifact_replay_lookup.test.mjs`（tauri/web ×18 共 36 tests：membership 惰性分配、负查找不回扫普通卡、显式卡保序/稳定 ID/绝对路径升级、user 边界与 output 续卡语义、unsupported 路径强转与过滤禁用、跨重放/renderer 失败不残留索引；harness 以 `.rerenderFromMessagesCore({`…`}, opts);` 字面量切片装载真实 host lane hooks——实测本树 tauri/web lane 钩子对象与上游 `fa00cc870` 逐字一致，零适配）；`docs/artifact-replay-performance.md` 随迁。
+- 官方 F 面与 T0/T2 固化形态零回退：cn_name 兜底、modelAvailabilityError 熔断、clearVoiceInput 门注释、tool-store-events 载入序（含 native-tool-output-harness 正则已含 `tool-store-events.js` 的 #2061 适配形态）均未触碰。
+- 测试结果：全量 `npm run test:node` 1908 tests / 1891 pass / 0 fail / 17 skipped（较 T2 基线 1872/1855/0/17 净增 36 且全过：artifact_replay_lookup 新文件；build:ui/build:web 产物就位后 skip 持平）；build:ui 后 ui_smoke 58/58、kb_smoke 55/55；biome 改动文件 0 error（tests 目录在 biome 忽略域，helpers 实测通过）。
+### 14.6 T4b（tauri 桥核心壳化 + 定案裁决清理，本批）
+
+- 上游参照 community `349569ac6`。tauri/bridge.js 核心壳化（T0-c defer 清偿）：`escapeHtml` 内联体删除（安全原语单源进 helpers，注释改写为上游转发形态）、`renderMarkdown`/`onSessionEvent`/`subscriptionStateValue` 换簇委托壳（与上游 `return pinvouSharedtauriMain().x(...)` 形态逐字对齐）；桌面 `listDeliverableIndex` 恢复壳化（T0-fix defer 清偿：官方 v2 命令已随 TB 入主线 `src-tauri/src/app/commands/artifacts.rs`，KnowledgeView 已是 accept-both 双形状，lane 委托 helpers v2 协商核，version-locked 桌面不传 `hasCommand` 按 v2 可用处理）。三个 lane 本体按 F 保留并加登记注释：`bt`（官方叠 uiDictionary 懒载兜底，zap_withdraw_window 钉住）、`persistMessagesFor`（官方按 user 轮次顺延命名，scheduled_tasks_unit 场景 1b 钉住，与 T4a web lane 同判）、`userMessageDisplayText`（isKnownInternalMetadataBlock 桥消息 F 面，见 §12 分歧 7）。
+- 定案裁决落地（a7-f-registry §6）：裁决③ helpers 合并体 `clearVoiceInput` 整删（定义+web/tauriMain/tauriVoice 三簇导出+deps 解构 `abandonCompletedVoiceResult` 回收；两 lane 本地覆盖与 facade、voice domain 契约面按上游原意保留——features/voice-composer 活消费，上游同形）；`dismissVllmSetup`/`markResolved` 经 T0-c 已清零，本批复核无残留。裁决⑤ `openExternalUrl`/`openInSystem`/`clearAttachments` 全桥面删除（tauri artifacts.js、tauri facade、web bridge.js、domain-adapter artifacts/attachments 域、`bridge_domain_contract` 两清单；clearAttachments 的 `finishAttachmentTelemetry` 包装位随迁，遥测函数本体因 removeAttachment/上传路径仍消费而保留）；Rust `open_in_system`/`open_external_url` 命令有 features 层活消费（main.jsx/ToolStoreView/KnowledgeView/team-relay），按"只删 JS 面"执行、Rust 零改动。
+- 测试钉点同步（实现移位适配，逻辑未改写）：`bridge_domain_protocol` artifacts 域摘要重算（`fc915765…`→`e4cd72cc…`：list_deliverable_index/list_workspace_files 回 helpers 共享基座、open_in_system/open_external_url 包装位删除）；`bridge_lane_deps` `sharedFnCount` 314→313（=上游 [pinvou-agent#746](https://github.com/Pinvou/pinvou-agent/pull/746) 后值，clearVoiceInput 删除）+ tauriArtifacts 注释更新；`markdown_bridge_fallback_safety` Case 4 改上游双 lane 转发钉；`markdown_syntax_highlight` 渲染器钉改 helpers+桌面转发钉。
+- M1/M3/M4/M5 补登记随本 PR 落 §12（分歧 5-8）；分歧 3 同 PR 改写退役。M6 以最小存在性门禁落地：`scripts/fork-guard.sh` APP 指纹层补 F-A1/F-A2/F-A3/F-B1/F-B2/F-B3/F-B4/F-C1 及裁决①②保留面的 grep -F 存在性钉（--fast 层即生效）。
+- voice harness 重铺实测：上游 `voice_operation_lifecycle.test.mjs` 直驱官方语音 lane = 2/29（红全部为 harness 级：官方 lane 保留 completeVoiceSubmission/trackVoiceTerminal 遥测调用点、双受理冻结、本地 clearVoiceInput 覆盖等 F 面，上游 harness 以上游语音结构切片）——官方 83/83 版本保持，结论登记为"上游 harness 依赖上游语音结构，官方语义等价保留"，非失败项。
+- 测试结果：全量 `npm run test:node` 1890 tests / 1871 pass / 0 fail / 19 skipped（与 T4b 前 HEAD 基线 1871/0/19 持平，无新增失败）；build:ui 后 ui_smoke 58/58、kb_smoke 55/55；biome 改动文件 0 error；architecture-guard passed。
 
 ## 2026-10-23 consumed baseline: Python stdio environment defaults (T2)
 
 CI public-baseline verification detected maintenance head `7d2636993` replacing `083cebfd9`. This parent consumes the already merged CodeWhale#115; it does not create another foundation patch or behavior topic. `CommandSpec::with_env` now merges through `with_env_var` so shell defaults survive empty/nonempty task overlays. On Windows, explicit environment names override earlier spellings case-insensitively; child environment sanitization still applies. Public signatures and dependency files are unchanged, so no app API adapter is needed.
 
-Existing upstream regressions cover generic overlays, Windows shell defaults and both Python execution lanes. Fingerprints pin those tests. Native Windows execution belongs to the corresponding upstream/parent CI; local Linux checks do not claim to exercise those cfg(windows) tests. The immutable r3 closure tag remains `61cb769be`. Recount:77 registered commits /76 commits with a signoff (the historical #107 exception is unchanged).
+Existing upstream regressions cover generic overlays, Windows shell defaults and both Python execution lanes. Fingerprints pin those tests. Native Windows execution belongs to the corresponding upstream/parent CI; local Linux checks do not claim to exercise those cfg(windows) tests. The immutable r3 closure tag remains `61cb769be`. Recount:77 registered commits /76 commits with a signoff (the historical [Pinvou/CodeWhale#107](https://github.com/Pinvou/CodeWhale/pull/107) exception is unchanged).
 
 ## 2026-10-23 consumed baseline: failed tool result flags (T2)
 
-The live maintenance head advanced again to `e9a7f48da` (CodeWhale#116) while #115 validation was running. The only production change passes `(!output.success).then_some(true)` into the existing history-content builder instead of discarding the failure flag. The added upstream regression persists/restores HTTP failures, execution errors, success and schema-loaded non-execution. Public signatures, stored schema and dependencies are unchanged; no app adapter or new fork patch is needed. The existing T2 tool-result boundary owns this fix.
+The live maintenance head advanced again to `e9a7f48da` (CodeWhale#116) while [Pinvou/CodeWhale#115](https://github.com/Pinvou/CodeWhale/pull/115) validation was running. The only production change passes `(!output.success).then_some(true)` into the existing history-content builder instead of discarding the failure flag. The added upstream regression persists/restores HTTP failures, execution errors, success and schema-loaded non-execution. Public signatures, stored schema and dependencies are unchanged; no app adapter or new fork patch is needed. The existing T2 tool-result boundary owns this fix.
 
-Recount at this head:78 registered commits,76 with a signoff; #116's squash message introduces a second missing-footer exception alongside historical #107. This inventory records the public commit as observed; it does not claim an upstream report or rewrite. The parent repository's own commits remain signed. The immutable closure tag is unchanged.
+Recount at this head:78 registered commits,76 with a signoff; [Pinvou/CodeWhale#116](https://github.com/Pinvou/CodeWhale/pull/116)'s squash message introduces a second missing-footer exception alongside historical [Pinvou/CodeWhale#107](https://github.com/Pinvou/CodeWhale/pull/107). This inventory records the public commit as observed; it does not claim an upstream report or rewrite. The parent repository's own commits remain signed. The immutable closure tag is unchanged.
 
 ## 2026-10-23 consumed help-only baseline: JSONPath subset (T2)
 
-The public verifier advanced to `ea9fdc90f` (CodeWhale#117) between the parent and child pushes. The entire production delta from `e9a7f48da` is one Web `fields.description` string; execution, parsing, public signatures, dependencies and persisted schema are unchanged. The added resultful test drives advertised selectors through the real parser and verifies unsupported recursive descent/filters. The new fingerprint is under existing T2; no new fork patch/topic is introduced. Recount79 registered/77 signed commits; #107/#116 remain the only missing-footer exceptions.
+The public verifier advanced to `ea9fdc90f` (CodeWhale#117) between the parent and child pushes. The entire production delta from `e9a7f48da` is one Web `fields.description` string; execution, parsing, public signatures, dependencies and persisted schema are unchanged. The added resultful test drives advertised selectors through the real parser and verifies unsupported recursive descent/filters. The new fingerprint is under existing T2; no new fork patch/topic is introduced. Recount79 registered/77 signed commits; [Pinvou/CodeWhale#107](https://github.com/Pinvou/CodeWhale/pull/107)/[Pinvou/CodeWhale#116](https://github.com/Pinvou/CodeWhale/pull/116) remain the only missing-footer exceptions.
 
 The preceding e9 execution regressions are retained as such. This help-only update is checked through current consumer compilation, Clippy and the current foundation schema/fork contracts; retained prior full-suite counts must not be presented as fresh runs at this documentation-only head.
-
 ## 2026-10-26 consumed baseline: tool-output recovery, subagent name lifecycle, deps round-3 (T2/T1)
 
-The public maintenance branch advanced by five reviewed squashes — #118 `a96fdec8e`, #119 `5861912a3`, #120 `f12299e69`, #121 `c2fdfd3e2`, #122 `6e1ee88ee` — and this parent consumes them with reference and lock updates only; it creates no new fork topic.
+The public maintenance branch advanced by five reviewed squashes — [Pinvou/CodeWhale#118](https://github.com/Pinvou/CodeWhale/pull/118) `a96fdec8e`, [Pinvou/CodeWhale#119](https://github.com/Pinvou/CodeWhale/pull/119) `5861912a3`, [Pinvou/CodeWhale#120](https://github.com/Pinvou/CodeWhale/pull/120) `f12299e69`, [Pinvou/CodeWhale#121](https://github.com/Pinvou/CodeWhale/pull/121) `c2fdfd3e2`, [Pinvou/CodeWhale#122](https://github.com/Pinvou/CodeWhale/pull/122) `6e1ee88ee` — and this parent consumes them with reference and lock updates only; it creates no new fork topic.
 
-- #118 (T2) backports the recoverable output-budget slice of upstream #6619 (`3e39820f`, Hmbown): header-heavy Web responses keep their answers or a usable full-output ref, the route budget is shared across engine/Web/provider wire/TUI, conflicting full-output replays are rejected, and body evidence is distinguished from response envelopes. The parent-side consumer work for this slice is tracked separately and is not part of this bump.
-- #119 (T1) releases session names when their child settles (completed/failed/cancelled/budget-exhausted), resolves a retried name to the live holder then the newest settled record, re-advertises `timeout_secs` for `action=wait` with the `timeout` alias still parse-accepted, and aligns spawn-refusal guidance and roster/tool text with the actual scope-claim rules. The subagent worker-ledger surface consumed by the parent keeps its shape; the roster gains no new field (the 14-field surface count was already current).
-- #120/#121 are CodeWhale-internal (its own `web/`/`telemetry-ingest/` npm locks and its CI lane); the parent consumes neither directory.
-- #122 (deps) fixes RUSTSEC-2026-0381/0382/0383 via an in-range lock refresh, drops oauth2's bundled reqwest client from `codewhale-tui` (`default-features = false`; all HTTP still goes through the tui's own client), and migrates `codewhale-secrets` from keyring 3 to keyring 4.2. The v1 `Entry`/`Error` API is unchanged, so no parent adapter is needed; on Linux the keyutils-persistent write-through cache is dropped and the Secret Service collection becomes the single durable store (keyring 4's zbus Secret Service store enables secret-service's crypto-rust feature itself, so session encryption stays RustCrypto with no direct secret-service dependency in the crate). The parent `Cargo.lock` is regenerated in the same PR because the oauth2 feature set and the keyring major both move inside the parent's dependency graph.
+- [Pinvou/CodeWhale#118](https://github.com/Pinvou/CodeWhale/pull/118) (T2) backports the recoverable output-budget slice of [Upstream #6619](https://github.com/codewhale-hq/Codewhale/pull/6619) (`3e39820f`, Hmbown): header-heavy Web responses keep their answers or a usable full-output ref, the route budget is shared across engine/Web/provider wire/TUI, conflicting full-output replays are rejected, and body evidence is distinguished from response envelopes. The parent-side consumer work for this slice is tracked separately and is not part of this bump.
+- [Pinvou/CodeWhale#119](https://github.com/Pinvou/CodeWhale/pull/119) (T1) releases session names when their child settles (completed/failed/cancelled/budget-exhausted), resolves a retried name to the live holder then the newest settled record, re-advertises `timeout_secs` for `action=wait` with the `timeout` alias still parse-accepted, and aligns spawn-refusal guidance and roster/tool text with the actual scope-claim rules. The subagent worker-ledger surface consumed by the parent keeps its shape; the roster gains no new field (the 14-field surface count was already current).
+- [Pinvou/CodeWhale#120](https://github.com/Pinvou/CodeWhale/pull/120)/[Pinvou/CodeWhale#121](https://github.com/Pinvou/CodeWhale/pull/121) are CodeWhale-internal (its own `web/`/`telemetry-ingest/` npm locks and its CI lane); the parent consumes neither directory.
+- [Pinvou/CodeWhale#122](https://github.com/Pinvou/CodeWhale/pull/122) (deps) fixes RUSTSEC-2026-0381/0382/0383 via an in-range lock refresh, drops oauth2's bundled reqwest client from `codewhale-tui` (`default-features = false`; all HTTP still goes through the tui's own client), and migrates `codewhale-secrets` from keyring 3 to keyring 4.2. The v1 `Entry`/`Error` API is unchanged, so no parent adapter is needed; on Linux the keyutils-persistent write-through cache is dropped and the Secret Service collection becomes the single durable store (keyring 4's zbus Secret Service store enables secret-service's crypto-rust feature itself, so session encryption stays RustCrypto with no direct secret-service dependency in the crate). The parent `Cargo.lock` is regenerated in the same PR because the oauth2 feature set and the keyring major both move inside the parent's dependency graph.
 
-Recount: 84 registered commits above v0.9.12, 82 with a sign-off; #107 `f27672935` and #116 `e9a7f48da1` remain the only missing-footer exceptions. Measured drift at this head: 520 files, +89901/-39349, net +50552; 253 distinct `forkguard_*` names (floor 64). The immutable r3 closure tag remains `61cb769be`. CodeWhale-side review receipts for #118/#119/#122 live in their CodeWhale PRs; this register records the consumed public state and does not re-claim those execution boundaries for the parent tree beyond the parent gates run in this PR.
+Recount: 84 registered commits above v0.9.12, 82 with a sign-off; [Pinvou/CodeWhale#107](https://github.com/Pinvou/CodeWhale/pull/107) `f27672935` and [Pinvou/CodeWhale#116](https://github.com/Pinvou/CodeWhale/pull/116) `e9a7f48da1` remain the only missing-footer exceptions. Measured drift at this head: 520 files, +89901/-39349, net +50552; 253 distinct `forkguard_*` names (floor 64). The immutable r3 closure tag remains `61cb769be`. CodeWhale-side review receipts for [Pinvou/CodeWhale#118](https://github.com/Pinvou/CodeWhale/pull/118)/[Pinvou/CodeWhale#119](https://github.com/Pinvou/CodeWhale/pull/119)/[Pinvou/CodeWhale#122](https://github.com/Pinvou/CodeWhale/pull/122) live in their CodeWhale PRs; this register records the consumed public state and does not re-claim those execution boundaries for the parent tree beyond the parent gates run in this PR.
 
-### #118 已集成输出恢复的范围与守护（#757）
+Official 父仓集成边界：三套产品锁文件继续服从 `docs/webpki-roots-exception.md` 的已审核 `webpki-roots 0.26.11 → 1.0.10` 精确图，保留原 `webpki-root-certs 1.0.10`；不以底座自身 lock 的 1.0.11 解析替代父仓证书变更控制。本次仅消费底座公开维护实现及必要依赖迁移，不扩大证书图守卫。
 
-- 本节描述父仓 #796 已消费的公开 #118 squash `a96fdec8e`（由当前 `6e1ee88ee` 包含），不是候选引用升级。只恢复到达引擎的返回正文；生产端上限继续保留：`git.rs`/`git_history.rs` 各为 40,000 字符，`test_runner.rs` 每流 40,000 字符，`verifier.rs` 每 gate 的 stdout/stderr 各为 16,000 字符，`shell_output.rs` 的 `MAX_OUTPUT_SIZE` 为 30,000 字节；`tasks.rs` 构造 gate DTO 前将每流 summary 限制为 900 字符。无 active task 时 `log_path` 为空，不保存完整命令日志；引擎 artifact 只保全返回 DTO，不能恢复生产端此前丢弃的尾部。有 `log_path` 时，该路径才是单独的命令日志。
+## 2026-10-26 普通对话提交事务补齐（Community [pinvou-agent#785](https://github.com/Pinvou/pinvou-agent/pull/785)）
+
+Official 已有引擎快照写入/通知的同事务提交、代际写入存活标记、mutation 门内启动基线和 ColdEngineCustody 未公开引擎回收，本次保留这些实现与远控生产 CAS。仅补齐乐观准入显示消息回退：`persist_admitted_chat_display_with_commit` 在同一 mutation 门内检查代际、落盘并通知，版本不匹配时通知现有 durable 版本而不覆盖。转发器三条保存路径均使用原引擎存活标记，退休回退不再写入或发布。既有无回调接口保留。
+
+行为回归：`display_fallback_publishes_in_transaction_and_refuses_retired_writers`、`queued_engine_snapshot_checks_retirement_under_the_mutation_gate` 与 `transcript_persist_pins`；生命周期及已有回收方 5 秒兜底边界见 `docs/chat-transcript-commit-lifecycle.md`。不修改底座 gitlink 或底座行为。
+
+## 2026-10-28 可链 panic 钩子收尾（Community [pinvou-agent#780](https://github.com/Pinvou/pinvou-agent/pull/780)）
+
+Official 已有 `core::panic_hooks::chain` 互斥注册器本体与远控/computer_use 三个消费方（`pub(crate) mod panic_hooks`、`install_worker_panic_redaction` 走 `chain`），本次补齐来源 PR 的收尾件：模块头补记消费者契约（互斥注册 + `Once` 单次安装、逆注册顺序快照分发、无属主回落安装前钩子、panic 路径零分配、append-only 语义、双 panic 即中止）；`HANDLERS` 从 `OnceLock` + 访问器收敛为 `LazyLock` 静态（等价，少一层间接）；`late_registration_preserves_active_redaction_without_a_default_hook_gap` 按来源强化为属主线程作用域处理器 + `run_isolated_child` 60s 看门狗，并补第二/第三阶段断言（后注册属主赢第二个 panic、无属主 panic 仍达默认钩子）；`computer_use/backend.rs` 新增 `worker_thread_panics_are_redacted_and_other_panics_forwarded`（隔离子进程内验证 worker 线程 panic 载荷被脱敏且恰好一次、无属主 panic 转发默认钩子），并把两处 `panic_payload_summary(&panic)` 修正为 `&*panic`（Box 先解引用，避免把 Box 本体 unsize 成 `&dyn Any` 导致 downcast 全失败）。远控 `panic_scope.rs` 两个作用域的既有注册与行为不变。
+
+行为回归：`late_registration_preserves_active_redaction_without_a_default_hook_gap`、`worker_thread_panics_are_redacted_and_other_panics_forwarded`，二者登记为 fork-guard APP 指纹。不修改底座 gitlink 或底座行为。
+
+### [Pinvou/CodeWhale#118](https://github.com/Pinvou/CodeWhale/pull/118) 已集成输出恢复的范围与守护（pinvou-agent#757）
+
+- 本节描述公开仓 pinvou-agent#796 已消费的公开 [Pinvou/CodeWhale#118](https://github.com/Pinvou/CodeWhale/pull/118) squash `a96fdec8e`（由当前父仓 gitlink `6e1ee88ee` 包含），不是候选引用升级。只恢复到达引擎的返回正文；生产端上限继续保留：`git.rs`/`git_history.rs` 各为 40,000 字符，`test_runner.rs` 每流 40,000 字符，`verifier.rs` 每 gate 的 stdout/stderr 各为 16,000 字符，`shell_output.rs` 的 `MAX_OUTPUT_SIZE` 为 30,000 字节；`tasks.rs` 构造 gate DTO 前将每流 summary 限制为 900 字符。无 active task 时 `log_path` 为空，不保存完整命令日志；引擎 artifact 只保全返回 DTO，不能恢复生产端此前丢弃的尾部。有 `log_path` 时，该路径才是单独的命令日志。
 - 已集成的不可变 artifact 私有创建覆盖全引擎保全路径，不限于 Web：Unix 临时 inode 在写入正文和通过硬链接发布之前以 `0600` 创建（umask 仍可进一步收紧）；不追溯修改既有文件权限，Windows 沿用继承 ACL。本 PR 记录现有行为，不新增权限变更。
 - 已集成实现有意保留的上游差异：`evidence_available` 预览仅在当前路由预算内原样透传，超限时复用原引用重新缩放，上游 `3e39820f5` 为无条件透传；子代理逐行摘要（含 route/handle 投影）保留固定边界；`run_verifiers` 最多保留 12 项 gate、每项 600 字符 detail，不采用上游缩放，也不输出 parsed 级或逐 gate 的 `log_path`；`run_tests` 按剩余预算分配输出流，不设上游逐流 600 字符下限。既有 `task_gate_run` 的 `log_path` 保留。
 - 原生搜索回答链仍为 2,048/4,096 token 上限，本切片未增加 provider length-stop 标记。Responses 新执行使用引擎视图，但没有新增旧历史 wire 兜底；Chat Completions 旧历史兜底与路由无关。历史 `tool_result_max_bytes` 配置在内联预算中按 Unicode 标量解释，不是 UTF-8 字节上限；兼容迁移尚未完成。
-- 后续边界分别由 #769（可选检索摘要校验）、#770（极小预算尾行、字符/字节及恢复后 route/wire）、#771（artifact 配额、transcript 重复、保留/七天检索到期）、#772（生产端上限、planner 可达性、上游差异，以及 composer-bang 保存失败、相对路径大小观测、旧行数回退和 /status 指标）跟踪；没有把这些后续项冒称已完成。native_memory、handle、lsp 和子代理协调在引擎前丢弃的尾部也不能恢复；完整首次 fetch 信封不保证后续路由缩小时所有 Web 信封重新发布引用。
-- 本 PR 只在父仓 main 已有指纹之外补充 24 项 T2 检查；旧候选新增的 26 项中已有两项进入父仓 main，其余仍能匹配当前公开树。它们覆盖结构化结果遗漏、恢复提示、真实 gate/子代理 DTO、完整 fetch 信封、不可变 artifact、检索激活及串行/并行/聚合派发合同；不改生产代码、gitlink、维护计数、已有谓词或执行层。既有底座原生测试/变异证据仍只属于其原提交；本轮指纹检查不等于重新执行这些原生测试，也不构成发布验证。
+- 后续边界分别由公开仓 pinvou-agent#769（可选检索摘要校验）、pinvou-agent#770（极小预算尾行、字符/字节及恢复后 route/wire）、pinvou-agent#771（artifact 配额、transcript 重复、保留/七天检索到期）、pinvou-agent#772（生产端上限、planner 可达性、上游差异，以及 composer-bang 保存失败、相对路径大小观测、旧行数回退和 /status 指标）跟踪；没有把这些后续项冒称已完成。native_memory、handle、lsp 和子代理协调在引擎前丢弃的尾部也不能恢复；完整首次 fetch 信封不保证后续路由缩小时所有 Web 信封重新发布引用。
+- 本节回流只在 Official main 已有指纹之外补充 24 项 T2 检查，均与当前 gitlink `6e1ee88ee` 匹配。它们覆盖结构化结果遗漏、恢复提示、真实 gate/子代理 DTO、完整 fetch 信封、不可变 artifact、检索激活及串行/并行/聚合派发合同；不改生产代码、gitlink、维护计数、已有谓词或执行层。既有底座原生测试/变异证据仍只属于其原提交；本轮指纹检查不等于重新执行这些原生测试，也不构成发布验证。
 - 历史变异验证工作流保留在 CodeWhale 的验证专用分支 `validation/returned-result-20261024`，提交为 `b4eb108335a99556429b11191b9a2dabadbd23c8`（六项指定测试 × 正常分支及三个反例）。它相对当时源码提交只改验证工作流，不属于已合入的生产 CI，也不在本 PR 引入；本次核实该公开分支仍指向此提交，不将旧执行回执扩展为当前底座重新执行。
 
-> Historical candidate review record (pre-integration). The counts and heads below
-> belong to their dated checkpoints. They are superseded for current consumption by
-> the [2026-10-28 consumed baseline](#current-consumed-baseline) below (`f1eb10efc`, CodeWhale#125 merged).
-> The former draft/dependency instructions no longer apply.
+## PR #1995 的补充指纹门禁
 
-## 2026-10-23 local prompt candidate (T3; unpublished)
+- 本轮真实冲突整合消费独立主线回流 #2385 已登记的 CodeWhale `11cba403`；整合目标为 main `ad87467c`。本 PR 不另行推进维护分支、创建或移动标签，也不在底座追加源码。公开头、祖先、不可变 r3 与行为名下限沿用目标主线契约；新组合的实际验证另记，不能沿用旧 `f1eb10ef` 冻结树的执行结论。
+- 目标 main 的 `fingerprints` 真实 Bash 数组包含 353 条（261 条 CodeWhale + 92 条 APP），全部保留；补充 8 条目标尚未登记的存在性门禁后为 361 条（269 条 CodeWhale + 92 条 APP）。主线这 353 条包含 15 对重复文件/固定串，唯一检查为 338 项；追加 8 项后为 346 项。本轮不顺手整理主线重复，不把历史去重记录表述为当前数组无重复。
+- 最终组合同步快照（2026-11-12）：main `6600dfde525398992a8cf58cf8c85d412da9372f` 的实际数组为 360 条（267 条 CodeWhale + 93 条 APP）、345 项唯一文件/固定串检查；评审 head `0e3cca1e1fd3a4fdf32fe3a430f7d30bfe28d0b5` 保留全部主线条目并补充上述 8 条后为 368 条（275 条 CodeWhale + 93 条 APP）、353 项唯一检查。上一条的计数仍准确对应历史目标 `ad87467c`，不代表本次最终组合；本次仅补同步登记说明，不新增或修改 CodeWhale 源码。
+- 8 项仍覆盖结构化恢复尾行及路由预算、Web 正文 artifact 与完整信封、ID 形会话名选择、活动/终态名称优先级、中断子 agent 名称保留、OAuth issuer 不匹配与缺 issuer 兼容、各 wait 入口的非法超时拒绝。主线 CodeWhale [Pinvou/CodeWhale#124](https://github.com/Pinvou/CodeWhale/pull/124) 已改变 ID 形名称的选择契约：裸持久 ID 保持原对象，复用名称须使用显式 `name` 选择；相应的旧测试锚点重钉到现有 `id_shaped_session_name_requires_an_explicit_name_selector`。这是消费主线已合入语义的登记，不能称为旧行为等价改名，不恢复旧歧义解析。
+- 除上述明确重钉，其余 7 项保留原路径和固定串；不通过删除失败项来让守卫通过。存在性指纹不等于重新执行底座原生行为测试；隔离平台、宿主新组合、外部 runner 信任证明与原生 Windows 验收仍须按各自范围确认。
+## 2026-11-02 模式与交付提示词对齐（Community [pinvou-agent#799](https://github.com/Pinvou/pinvou-agent/pull/799)）
 
-The prompt-optimization worktree now consumes the registered `6e1ee88ee` gitlink
-and keeps the published topology intact; prior frozen measurements used `ea9fdc90f`. Its local CodeWhale diff updates model guidance only:
-known Skills load by exact name; missing tools require discovery and an honest
-unavailable fallback; transcript hints no longer recommend calling absent tools.
-Registry-first guidance and the bundled discovery Skill now respect a host's
-explicit built-in entry points before applying the Registry default. Ordinary
-repository work and the existing external-capability discovery flow are retained.
-No tool registry, allowlist, approval rule, Skill source validation, or execution
-loop is changed. The existing Skill-index, child-catalog, transcript-hint and
-Registry instruction tests cover the guidance; corresponding fingerprints track
-these contracts. This is a local candidate, not a published fork baseline.
+Official 的骨架拆分 composer、受限 AGENTS.md 注入链、无人值守 shield 与 `mcp_pinvou3_present_artifact` 交付通道均已自持，本次按来源 PR 的语义移植行为核心；来源的评测基建（`docs/prompt-optimization-evaluation/`、`scripts/prompt_eval_*`、`eval-prompt-*`、`pinvou-cli` 的 prompt_eval 示例及配套 CI/secret-scan 改动）不移植。bundle prompt 五文件按来源 head 整文件覆盖（来源 base 与 Official pre-image 逐字节同基线）：共享骨架新增「验证与交付」「最终回复」两节并把成品条位移入「验证与交付」；work 段确立「普通模式文件任务的完成条件：写入并核对成品 → 调用 `mcp_pinvou3_present_artifact` 交付 → 最终回复」；work-bound 改为绑定目录语义；code 段改为按请求决定是否修改文件、不调用产物卡；`present_artifact_server.py` 措辞随新语义；visual-design 内置技能与 government-writing/pptx/visualizer 市场技能文案同步更新。
 
-Author: Codex; model: GPT-6 (exact variant and reasoning level unavailable).
+Rust 行为按 Official 现状手工落位：`tool_policy::PINVOU3_ALWAYS_LOADED_TOOLS` 增加 `mcp_pinvou3_present_artifact`（deny 仍优先；code 模式由 `SessionPolicy::unavailable_tools` 隐藏，不扩权）；`engine.rs` 的 `SCHEDULED_TURN_REMINDER` 换为三行无人值守契约（目标不改写、授权范围内直接推进且不发起等待用户确认的操作、缺条件或授权时如实报告阻塞后结束本轮），`unattended_disallowed_tools` 与对应 shield 测试增加 `request_user_input`（保留 Official 既有 MESSAGING/registry 条目）；`session_policy.rs` 的 `PLAN_REMINDER` 换为 todo_write 提交方案步骤契约并补三处文案断言；`bridge.rs` 在 project rules 注入后、execution root 已绑定时追加 `pinvou3:project-rule-scopes` inline 注入（已加载规则按来源路径作用域生效 + 附加根与更深层规则按需发现的 caveat，中英双语），新增 `project_rules_keep_additional_roots_for_on_demand_discovery` 并按来源改写 symlink/多根断言；`runtime_bundle/platform/mod.rs` 的 `MODE_EXECUTE_MD` 改为跟随本轮 `<turn_meta>` 权限/沙箱姿态、拒绝后仅在授权或运行时条件实际变化时重议且不换通道绕过，`MEMORY_SECTION_MD`/`MEMORY_OFF_NOTICE_MD` 改为「未取得保存结果前不断言已持久保存」，composer/canonical 测试随新语义改写（骨架占位顺序含「验证与交付」节、code 模式不再携带 auto-approval 宿主注、canonical 断言按新骨架）。
 
-The same candidate advances the bundled Skill catalog from generation 11 to 12
-and records the exact superseded discovery-body digest. Existing unmodified
-installs receive the host-aware discovery guidance; user edits and intentional
-deletions retain the installer's existing protection. A regression fixture and
-upgrade test cover the old shipped body and a user-customized body. This install
-migration does not alter the prompt text used by the frozen fresh-home model
-comparison. Author: Codex; model: GPT-6 (exact variant and reasoning level unavailable).
-
-## 2026-10-27 prompt guidance review candidate (T3; CodeWhale#125)
-
-The parent review gitlink is `50a42c38edf81e45019403d33ac05ef87da77555`; public maintenance then remained
-`6e1ee88ee8f8ea28eec7be3d8add3a591468412a`. This adds one DCO-signed commit
-(14 files, +173/-47) in T3. It advances bundled Skills from generation 11 to 12,
-records the exact old discovery-body digest, and keeps existing user-edit/deletion
-protection. An old-body fixture and installer regression fail without the fix
-and pass restored. The one-line `repo_law.rs` borrow cleanup is test-only, made
-after model timing to satisfy all-target Clippy; its existing behavior test passes.
-
-Upstream already implements [exact-name Skill guidance](https://github.com/codewhale-hq/Codewhale/blob/7fe0cc2b4f41e45a71e833ffa302d60c4dc52613/crates/tui/src/skills/mod.rs#L1996)
-and [available-capability-first discovery](https://github.com/codewhale-hq/Codewhale/blob/7fe0cc2b4f41e45a71e833ffa302d60c4dc52613/crates/tui/src/core/engine.rs#L149);
-this is a narrow maintenance adaptation, not a duplicate upstream proposal.
-Model comparisons use the combined Pinvou candidate and cannot isolate this
-foundation patch. See [V2.4.5 evaluation](prompt-optimization-evaluation/report-v2.4.5.md)
-and [verification provenance](prompt-optimization-evaluation/verification-v2.4.5.json).
-The public-head verifier is unchanged and is expected to reject this pending
-review gitlink. After foundation integration, update the parent to the actual
-squash SHA, recount/fingerprint it, and rerun the gates before marking ready.
-
-Author: Codex (OpenAI); model: GPT-6 (exact variant/reasoning level unavailable).
-
-### Parent adaptations for the prompt review candidate
-
-The existing T3 candidate also has application-side adaptations: eager ordinary-mode
-artifact presentation with code-mode denial still winning, unattended question-tool
-exclusion, and target-root rule discovery with pinned scope labels. Behavior checks:
-`artifact_delivery_is_loaded_without_widening_code_mode_tools`,
-`unattended_shield_tests::unattended_turn_denies_scheduled_task_write_family` (and the existing
-unattended shield tests), and
-`project_rules_keep_additional_roots_for_on_demand_discovery`. The latter also
-checks that an unbound session does not receive a rule-scope label. These app
-changes reuse foundation policy/session mechanisms; they do not add a turn loop.
-
-Author: Codex (OpenAI) / GPT-6 (exact variant/reasoning level unavailable).
-
-## 2026-10-27 review revision R1 (T3; CodeWhale#125)
-
-R1 review gitlink: `e4ef5570bc26e73df8b82c4ffca7200da3c8765b`; public maintenance then stayed `6e1ee88ee`.
-The two review commits total 17 files, +296/-49. Candidate topology is 86 commits
-above v0.9.12, 71 above r1, 84 signed; only the two registered historical squashes
-lack a footer. Drift: 522 files, +90219/-39420, net +50799; 255 distinct guard names.
-
-R1 restores a bounded documented-name probe when discovery is unavailable and
-access has not been denied. It preserves the exact-allowlist embedding path and
-again agrees with the existing Goal-family fallback. Schema receipts do not
-establish execution/transcript evidence. The new
-`forkguard_parent_deferred_tools_remain_reachable_without_discovery` exercises
-real catalog narrowing/hydration and denial controls. Host declaration channels
-and the standalone default are documented; Registry-result guidance now respects
-the same carve-out. Historical bundled-body coverage and peer-marker limits are
-documented without a blanket overwrite. No dispatch/approval loop is changed.
-
-The parent fixes browser error-code and evidence-authority wording, strict Plan
-and unattended constraints, and additional-root labels. The original model matrix
-remains the immutable pre-review V2.4.5 measurement, not a score for R1. See
-[review verification](prompt-optimization-evaluation/review-r1-verification.json).
-At this checkpoint the app PR remained draft pending the actual maintenance squash.
-The consumed baseline below records the subsequent repin and public-head verification.
-
-Author: Codex (OpenAI) / GPT-6 (exact variant/reasoning level unavailable).
-
-
-## 2026-10-28 review revision R2 (T3; CodeWhale#125)
-
-Historical review gitlink: `643e5e1b3ea6667f5c2ceb8eb70b06241c6cdda6`; public maintenance then remained
-`6e1ee88ee`. The three review commits total 18 files, +376/-60. Recounted
-candidate history: 87 commits above v0.9.12, 72 above r1, 85 signed; only
-the registered #107/#116 squashes lack a footer. Drift: 522 files,
-+90147/-39279, net +50868; 255 distinct guard names.
-
-The bundled discovery Skill now applies discovery, one permitted exact-name
-probe, and schema-receipt/refusal rules in steps 1, 3 and 4. Shell and Registry
-result guidance agree. A receipt with `retry_required: true` explicitly licenses
-one retry with its schema; it is not execution or transcript evidence. The
-primary instruction restores must-call wording, local/custom/manual execution
-coverage, scored snapshot and full-catalog boundaries. The tool description
-now agrees with exact-name-first Skill loading. Goal-family wording remains
-outside this alignment and is disclosed without claiming the new probe bounds.
-
-The denial regression removes only the two deferred targets and verifies eager
-`read` remains permitted and active. Existing Skill/Registry/shell pins cover the
-restored guidance. The unreleased generation stays 12, and the exact generation-11
-fixture/digest and customized-body protections are unchanged. Historical R1 and
-V2.4.5 sources/measurements remain frozen; no fresh live-model score is claimed.
-
-Fresh checks and source boundaries are recorded in
-[review-r2-verification.json](prompt-optimization-evaluation/review-r2-verification.json)
-and [source-manifest-review-r2.json](prompt-optimization-evaluation/source-manifest-review-r2.json).
-At this checkpoint the unchanged public verifier still required an actual maintenance
-squash. That repin and verification are recorded in the consumed baseline below.
-
-Author: Codex (OpenAI) / GPT-6 (exact variant/reasoning level unavailable).
-
-## 2026-10-28 review revision R3 (application guards and evidence)
-
-The foundation review gitlink remains `643e5e1b3`; no foundation behavior or
-inventory changes in this revision. Correct the R1 historical drift to 522 files,
-+90219/-39420, net +50799; R2 remains +90147/-39279, net +50868. Restore the
-English historical local-candidate section and synchronize the current-state date.
-
-The parent restores stable read-before-edit, write-verification and foreground
-bash guidance, distinguishes user home from the primary execution root, and pins
-the guidance in bundle/Node contracts. Browser error documentation now requires
-production error constructions rather than test-fixture literals. Symlink-rule
-controls reject both the link and its resolved target and retain a primary-file
-positive control. The opt-in evaluation example rejects empty home configuration
-and malformed mode/root options; its isolation guard is runtime-only. All eight
-exact digest paths receive real positive/negative Gitleaks controls; the allowance
-is unchanged. Report indexes, alias-diagnostic boundaries, current artifact hashes
-and review history are reconciled without changing frozen model data/manifests.
-
-See [R3 verification](prompt-optimization-evaluation/review-r3-verification.json)
-and [R3 source manifest](prompt-optimization-evaluation/source-manifest-review-r3.json)
-for fresh checks and their limits. Prior measured scores are not R3 results.
-At this checkpoint CodeWhale#125 was open and the app stayed draft. The actual
-maintenance squash has since been consumed and public verification passes, as recorded below.
-
-Author: Codex (OpenAI) / GPT-6 (exact variant/reasoning level unavailable).
-
-## 2026-10-28 approval-review follow-up R4 (T3; CodeWhale#125)
-
-The approval [at `643e5e1b3`](https://github.com/Pinvou/CodeWhale/pull/125#pullrequestreview-5677804087)
-confirmed all prior requested changes. The small follow-up candidate is `0af53af6c0648b544e4b79194acc9e4f408ef7a4`;
-public `pinvou3-clean` then remained `6e1ee88ee`. It restores the system-level core-capability
-match definition and inspect-before-local ordering, qualifies discovery on availability,
-clarifies shell query/receipt flow, and independently pins host declarations and the
-exact-name-first tool description. The installer is unchanged; its existing regression
-now also covers a preserved custom body beside an unchanged peer whose refresh advances
-the marker. The disclosed historical-body, Goal-wording and strict release-Clippy
-exclusions remain outside this follow-up.
-
-Candidate history: 88 commits above v0.9.12, 73 above r1, 86 signed;
-the same two historical squashes lack footers. Drift: 522 files, +90186/-39279,
-net +50907; 255 distinct guard names. Fresh checks and deletion controls are in
-[R4 verification](prompt-optimization-evaluation/review-r4-verification.json), with a
-separate [R4 source manifest](prompt-optimization-evaluation/source-manifest-review-r4.json).
-No new model result or fresh full application/native-platform regression is claimed.
-At this checkpoint the app stayed draft pending integration. The consumed-baseline
-record below supersedes that dependency; the actual squash is now pinned and verified.
-
-Author: Codex (OpenAI) / GPT-6 (exact variant/reasoning level unavailable).
-
-<a id="current-consumed-baseline"></a>
-
-## 2026-10-28 消费基线：流式工具入参复用与发现指引对齐（T2/T3）
-
-公开维护分支以两次评审 squash 前进——#114 `fe90f72f9`、#125 `f1eb10efc`——父仓仅以引用与登记更新消费；不新增 fork 主题，也不改父仓 `Cargo.lock`（两次 squash 均不改 fork 的 `Cargo.toml`/lock，crates 对父仓公开签名不变）。
-
-- #114（T2）为流式工具入参引入 suffix-only 复用：每次 JSON delta 只做后缀证明，在未完成字符串不可修复且所选 raw 段字节范围稳定时复用上次解析结果；其余不确定/不支持输入保持既有解析路径。作者本地合成基准为 64 KiB 纯文本 P50 396.9 ms→0.44 ms 等参数处理收益；非整轮或模型延迟声明。
-- #125（T3）把七处发现/技能指引统一为同一有界探测话术（宿主申报优先 → `tool_search` when available → 未拒绝按名直呼一次 → schema 收据不等于执行 → 不可用/被拒即停），`load_skill` 改为按已知确切名直载；随附 `mcp-discovery` 正文刷新（marker 推进到 12，v11 登记为被取代，用户自定义字节保留）。`pub(crate)`/`pub(super)` 面与公开签名不变，父仓无需适配代码。
-- 父仓登记：`fork-guard.sh` 的 8 条 T3 文案指纹随 #125 真实措辞重钉（技能索引 Usage ×2、子代理 `## Skills` 头串、mcp-discovery 步骤 1/3、registry-first 指令 ×2、worker `handle_read` 提示），并新增 2 条 T3 可执行回归指纹（父级 deferred 工具可达、技能升级刷新保留用户编辑）与 2 条 #114 T2 指纹（suffix-only 模块意图、交错工具端到端回归）。
-
-重算：上游 v0.9.12 `dcd4c200f` 之上 86 个登记提交，84 个带 sign-off；#107 `f27672935` 与 #116 `e9a7f48da1` 仍是仅有的缺 footer 例外。本头实测 drift：525 files, +91397/-39288，净增 52109；255 个独立 `forkguard_*` 行为名（下限 64）。不可变 r3 收口 tag 仍为 `61cb769be`。#114/#125 的 CodeWhale 侧评审证据在各自 CodeWhale PR；本登记只记录消费的公开状态，不在父仓树上重新声称那些执行边界，超出本 PR 父仓门禁的执行一概不声称。
-
-## 2026-10-29 review revision R5 (evaluation correctness and integrated state)
-
-The consumed foundation remains `f1eb10efc`; its candidate/squash patch identity
-and all 164 unaffected parent-file patches were independently verified before
-following the maintainer's `1aac7942c` replay. No foundation source changes.
-Current public verification and fork inventory replace the old candidate dependency.
-
-The app pins eager ordinary-mode delivery with code denial, unattended exclusion,
-bound-root discovery including an empty primary rule chain, canonical Plan submission
-and exact browser error-code boundaries. The scope label remains fixed at spawn.
-The evaluator shares ID-paired settled presentation events and exact numeric tokens;
-new rows carry a grader revision covering the delegated source chain. Existing
-suite-specific acceptance/browser policies remain versioned rather than silently
-regrading historical rows. Bytecode-cache exceptions use path components.
-
-Current CI runs the exact digest allowance controls and provider-free namespace
-acceptance explicitly. Report binaries/figures are retained, with generated assets
-excluded from textual diffs. Frozen model receipts, scores and grader copies retain
-their original source boundary; there are no new model results. See
-[R5 verification](prompt-optimization-evaluation/review-r5-verification.json) and
-[R5 sources](prompt-optimization-evaluation/source-manifest-review-r5.json).
-
-Author: Codex (OpenAI) / GPT-6 (exact variant/reasoning level unavailable).
-
-## PR799 review R6 follow-up (2026-10-29)
-
-Foundation inventory and gitlink remain at consumed public squash `f1eb10efc`;
-this follow-up changes only the parent application, evaluation tools and CI.
-
-- Secret-scan explicitly prepares Python 3.x before importing the exact digest
-  controls (`tomllib` requires Python 3.11+). The CLI regression lane executes
-  the `prompt_eval` example's two unit tests explicitly. Namespace preparation
-  precedes discovery and retries package downloads; exhausted failures remain red.
-- Grader identity includes lateral `prompt_eval_*` imports and the selected runner
-  adapter. Resume validates existing rows before tail repair or manifest creation.
-  Both aggregators and adjudication reject mixed revisions and legacy/current
-  mixtures; wholly legacy frozen corpora remain readable.
-- Numeric controls reject alternative totals and code-consult substrings, allow
-  whole-number decimal notation, and retain disclosed semantic-review limits.
-  Ambiguous overlapping IDs remain unsettled; missing turn prompts and deleted
-  preservation sentinels fail checks rather than crashing the auditor.
-- Restore explicit protected-directory, unavailable-browser, scheduling-lifetime,
-  memory-UI and authorization wording. Align five shipped Skill files with ordinary
-  presenter exposure when the backend is healthy. No permission, dispatch, engine
-  loader, foundation or frozen-score behavior is changed.
-- Three additional APP fingerprints pin the restored authorization and browser
-  boundaries. The short zh/en commit inventories now both list #114/#125; the
-  detailed Chinese section 3 already listed both squashes before R6.
-
-Current verification and source boundaries are recorded in
-[prompt-optimization-evaluation/review-r6-verification.json](prompt-optimization-evaluation/review-r6-verification.json)
-and [source-manifest-review-r6.json](prompt-optimization-evaluation/source-manifest-review-r6.json).
-Earlier receipts retain their original sources and execution counts. No fresh
-model run, per-request token measurement or native-platform CI result is implied.
-
-## PR799 approved-review follow-up R7 (2026-10-30)
-
-The provenance unit fixture stubs namespace command construction and restores
-shared grader imports, including the prepare wrapper, on success or failure.
-The real Linux namespace opt-in remains separate. Forward/reverse fixture order
-and a bwrap-unavailable control cover the two approved-review infrastructure nits.
-
-The evidence README distinguishes the approved R6 checkpoint from the historical
-replay, parallel scoring branches, receipt-derived request counts from proxy-side
-attempt totals, and the separate scheduled-origin follow-up. The visual-design
-Skill explicitly describes healthy ordinary-mode presenter exposure and retains
-the Code-mode deny boundary. The presenter receipt verifies existence/size and
-handoff, not content correctness or a visible native card.
-
-Foundation gitlink/inventory and the 283 fingerprint entries / 255 distinct
-foundation guard names are unchanged in R7. The PR's overall additions are 8 APP
-and 11 T3 entries; R6's three APP entries were a per-round count. Evidence-retention
-policy remains a maintainer decision; no new retention threshold is inferred.
-See [R7 verification](prompt-optimization-evaluation/review-r7-verification.json)
-and [R7 sources](prompt-optimization-evaluation/source-manifest-review-r7.json).
-
-## CodeWhale baseline follow to 6f7a3a748（2026-11-12 快照，已被第 0 节取代）
-
-> 历史记录：本节保留 #850 评审期间的中间状态；当前头与 census 以第 0 节为准。
-
-该次跟进曾把子模块 gitlink 移至 6f7a3a748（CodeWhale#136 的残余模型面文案修复、#142 的终态错误来源字段、#148 的 todo 条目 status 默认值、#150 的引擎路线输出预算对宿主暴露，以及 #152 的安全依赖升级：rusqlite 0.41.1 / libsqlite3-sys 0.39.1 捆绑 SQLite 3.54.1 关 RUSTSEC-2026-0459、rmcp 3.9.0 关 RUSTSEC-2026-0462、rio-vt 0.5.29 关 RUSTSEC-2026-0430；#152 同时把子模块声明 MSRV 抬至 rust-version 1.89，低于父仓 1.90 下限）。当时的 fork-guard 登记评审头为 6f7a3a748、census（上游 v0.9.12 `dcd4c200f` 之上的提交数）为 98；维护基（11cba403d）、官方 v0.9.12 根（dcd4c200）与不可变 r1 闭合保持为未变的祖先；公开头迁移契约不变：gitlink == 分支头，r3 tag 钉在其闭合点（61cb769be）。
-
-## CodeWhale baseline follow to 687358f7e (2026-11-15)
-
-The submodule gitlink follows pinvou3-clean to 687358f7e (CodeWhale#157's
-session-reader read-only classification: the host's first-party
-session-reader read surface joins the engine's read-only helper list by
-exact tool name, and prefixed impostors stay approval-gated). The fork
-line grows by one commit (99→100); 687358f7e itself landed in the
-CodeWhale repository as an unsigned squash, so the documented unsigned
-set is now three commits (see §0). fork-guard re-registers the review
-head (687358f7e) and the commits-above-v0.9.12 census (100); the
-maintenance base (11cba403d), the official v0.9.12 root (dcd4c200) and
-the immutable r1 closure are unchanged ancestors, and the public-head
-transition contract stays gitlink == branch head with the r3 tag pinned
-at its closure (61cb769be). The parent carries no mirrored
-classification and no other source change in this follow.
-
-## CodeWhale baseline follow to cc2adf8ef (2026-11-24)
-
-The submodule gitlink follows pinvou3-clean to cc2adf8ef, a 21-commit
-batch (#127/#137/#139/#141/#143/#144/#145/#146/#149/#151/#155/#158/#160/
-#164/#165/#166/#167/#168/#169/#170/#171): the T11 close-out faces (the
-document-precise Moonshot sanitizer #143 with the provider faces
-#144/#145/#146), engine features (bounded model rate-limit recovery
-#141 whose new core/capacity module now hosts the T6 DynamicGate, host
-model HTTP policies #151, idle engine retirement #149, shared route
-output budget composition #155), provider/wire fixes (kimi k3.1 family
-#137, shell stdin EOF #139, MiniMax reasoning_details mirroring #145,
-unified MCP read-only classifier lists #160), a session metadata perf
-follow (#127), the rusqlite 0.43 line (#170), and the maintenance-line
-deps/docs/chore commits (#164/#165/#166/#167/#168/#169/#171 plus the
-Unix fixture leak test fix #158). All 21 carry DCO sign-offs, so the
-documented unsigned set stays at three commits (see §0). The parent
-side carries the coupled updates in the same PR: the rusqlite 0.41→0.43
-follow (pinvou3-app and pinvou-knowledge declarations plus lock
-regeneration; a single rusqlite major is mandatory because bundled
-libsqlite3-sys carries a links key), the assistant-forwarder arm for
-the new Event::ModelRecovery event (the app's engine-event match is
-exhaustive by design, so #141's new event required conscious adoption;
-the arm logs the recovery receipt, mirroring the parity Status face),
-and the T11 close-out re-pin the
-schema-contract tripwire was designed for (guard head/census/T6
-fingerprint relocation, mirror notes flipped from the interim window to
-the shipped face, the gitlink pin re-blessed to cc2adf8ef; the DeepSeek
-face #147 remains open upstream and outside that mirror's scope).
-fork-guard re-registers the review head (cc2adf8ef) and the
-commits-above-v0.9.12 census (121); the maintenance base (11cba403d),
-the official v0.9.12 root (dcd4c200) and the immutable r1 closure are
-unchanged ancestors, and the public-head transition contract stays
-gitlink == branch head with the r3 tag pinned at its closure
-(61cb769be).
+行为回归：`artifact_delivery_is_loaded_without_widening_code_mode_tools`、`unattended_turn_denies_scheduled_task_write_family`（含 `request_user_input`）、`plan_reminder_is_same_text_for_both_modes_for_now`、`project_rules_keep_additional_roots_for_on_demand_discovery`、`code_session_project_rules_rejects_symlinked_agents_md`（含附加根不注入）、`shared_skeleton_keeps_mode_placeholder_rows_in_place`、`code_instructions_preserve_core_permissions_without_a_host_override`、`mode_execute_defers_to_read_only_turn_reminders`、`work_instructions_use_canonical_tools_without_hidden_bash_surface`、`work_instructions_include_browser_capability_section`。fork-guard 指纹层新增 10 条 T3（钉 CodeWhale 字符串，gitlink `f1eb10ef` 已含全部目标串）与 8 条 APP 指纹；来源的「Registry start preserves bounded fallback」needle Official 已有等价登记，未重复添加。不修改底座 gitlink 或底座行为。bundle 版本处置：instructions 四文件受 `BUNDLE_INSTRUCTIONS_HASH` 覆盖，`BUNDLE_VERSION` 哈希位随内容自动变化，已装机启动即整包刷新；`present_artifact_server.py` 与内置技能内容不参与哈希，但前者每次启动按 `write_if_changed` 内容比对重写（同 0.35 登记），后者随本次版本变化一并刷新，故不 bump 语义版本槽位（与来源 PR 及 mod.rs 版本登记惯例一致）。

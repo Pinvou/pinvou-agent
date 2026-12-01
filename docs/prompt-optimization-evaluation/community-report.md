@@ -278,12 +278,16 @@ frozen binaries, a private configured home template, the credential CLI, Xvfb,
 one configured model ID and a private output directory. Those inputs and Linux
 namespace support are required to rerun; sanitized receipts alone cannot recreate
 the remote service, caches or installed model weights. Raw settings and trajectories
-must remain private. Public aggregates can be replayed without model access:
+must remain private. Public aggregates can be replayed without model access.
+The frozen archive predates run binding, so the replay binds both files to
+the declared archive identity `community-report-2026-11` via
+`--archive-run-id` (reproducing the same command reproduces the identity):
 
 ```bash
 python3 scripts/apply-prompt-adjudication.py \
   docs/prompt-optimization-evaluation/results-community-raw.jsonl \
   --annotations docs/prompt-optimization-evaluation/community-annotations.jsonl \
+  --archive-run-id community-report-2026-11 \
   > /tmp/pinvou-objective-replay.jsonl
 python3 scripts/summarize-prompt-community.py \
   /tmp/pinvou-objective-replay.jsonl --repetitions 5

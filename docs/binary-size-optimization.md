@@ -31,11 +31,10 @@ The macOS 27 dyld added an 8-byte LINKEDIT string-pool alignment check, and
 the strip output of rustc 1.96/1.97 was misaligned (proc-macro dylib dlopen
 rejected → E0463), so CI injected `strip=none` on macOS 27+ runners. The bug
 was fixed in LLVM and backported into **rustc 1.98.0**
-(rust-lang/rust#157750, #158410; every stable toolchain since 1.98 carries the
-fix — `pinvou3-app/src-tauri/rust-toolchain.toml` floats `stable` and can
-never roll back below it). The workaround steps in both
-workflows are removed and macOS artifacts return to the same
-zero-symbol-table state as Linux/Windows.
+(rust-lang/rust#157750, #158410; the repo's stable toolchain tracked in
+`pinvou3-app/src-tauri/rust-toolchain.toml` includes it). The workaround
+steps in both workflows and `scripts/release-macos.sh` are removed and macOS
+artifacts return to the same zero-symbol-table state as Linux/Windows.
 
 ## When debug symbols are needed (crash symbolization)
 
@@ -62,10 +61,11 @@ artifacts for symbolization (none of them enter any release artifact):
 
 ## Known boundaries
 
-- A Developer-ID-signed DMG (private release pipeline) must be re-signed if
-  the container is converted **after** signing; the community path in this
-  repo (ad-hoc, `signingIdentity="-"`) does not sign the dmg and is
-  unaffected.
+- A Developer-ID-signed DMG (the optional signing/notarization path in
+  `scripts/release-macos.sh`) must be re-signed/re-notarized if the container
+  is converted **after** signing; the helper is therefore invoked before the
+  notarization step, and the CI path (ad-hoc, `signingIdentity="-"`) does not
+  sign the dmg at all, so it is unaffected.
 - The `RUSTFLAGS` env takes priority over the rustflags of
   `.cargo/config.toml`: the Linux/macOS release jobs inject all flags through
   the env, and `.cargo/config.toml` deliberately hardcodes nothing
