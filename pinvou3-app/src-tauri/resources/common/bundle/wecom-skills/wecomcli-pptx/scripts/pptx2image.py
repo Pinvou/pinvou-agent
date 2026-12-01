@@ -89,8 +89,10 @@ _FONTCONFIG_CONFIG_TEMPLATE = """<?xml version="1.0"?>
 def _prepare_macos_fontconfig_env() -> dict:
     """macOS headless soffice 携带的 fontconfig 以 /usr/local/etc/fonts 为编译期
     默认配置前缀，该目录不存在 → 枚举不到任何系统字体，PDF 导出整段丢 CJK
-    字形。指向一份自包含配置：应用预览管线已生成时直接复用，缺失时生成同样
-    内容（同 cachedir）。失败退化为既有行为：转换照常进行，只是字体可能缺失。
+    字形。指向一份自包含配置：内容一致时复用应用预览管线已生成的文件，漂移
+    （陈旧/损坏，含读不出来）时重写同样内容（同 cachedir，与 Rust 侧同口径：
+    两个写方都会自愈，不会互相覆写）。失败退化为既有行为：转换照常进行，
+    只是字体可能缺失；失败路径尽力清理临时文件，不留 *.tmp-<pid> 碎片。
 
     Keep the config content in sync with
     pinvou3-app/src-tauri/src/platform/os/macos/macos_system.rs.
@@ -102,21 +104,22 @@ def _prepare_macos_fontconfig_env() -> dict:
         return {}
     cache_root = Path.home() / ".pinvou3" / "cache"
     conf = cache_root / "libreoffice-fonts.conf"
-    if not conf.is_file():
-        try:
+    cachedir = _xml_escape(str(cache_root / "fontconfig"))
+    content = _FONTCONFIG_CONFIG_TEMPLATE.format(cachedir=cachedir)
+    tmp = conf.with_name(f"{conf.name}.tmp-{os.getpid()}")
+    try:
+        drifted = not conf.is_file() or conf.read_text(encoding="utf-8") != content
+        if drifted:
             (cache_root / "fontconfig").mkdir(parents=True, exist_ok=True)
-            cachedir = _xml_escape(str(cache_root / "fontconfig"))
-            tmp = conf.with_name(f"{conf.name}.tmp-{os.getpid()}")
-            tmp.write_text(
-                _FONTCONFIG_CONFIG_TEMPLATE.format(cachedir=cachedir), encoding="utf-8"
-            )
+            tmp.write_text(content, encoding="utf-8")
             os.replace(tmp, conf)
-        except OSError as exc:
-            print(
-                f"[pptx-style] WARN: cannot write fontconfig config {conf}: {exc}",
-                file=sys.stderr,
-            )
-            return {}
+    except OSError as exc:
+        tmp.unlink(missing_ok=True)
+        print(
+            f"[pptx-style] WARN: cannot write fontconfig config {conf}: {exc}",
+            file=sys.stderr,
+        )
+        return {}
     return {"FONTCONFIG_FILE": str(conf)}
 
 
