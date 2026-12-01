@@ -692,7 +692,6 @@ fn install_work_mode_browser_server(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bridge::paths::tests::ENV_LOCK;
 
     fn tempdir() -> String {
         // 叠加 pid + 进程内原子计数器:pid 保证跨进程唯一(双终端 cargo test),
@@ -1953,7 +1952,7 @@ mod tests {
             || {
                 let bundle = Pinvou3Bundle::paths();
 
-                bundle.write_builtin_skills(false).unwrap();
+                bundle.write_builtin_skills().unwrap();
 
                 let skill_path = bundle.skills_dir.join("visual-design").join("SKILL.md");
                 let content = std::fs::read_to_string(&skill_path).unwrap();

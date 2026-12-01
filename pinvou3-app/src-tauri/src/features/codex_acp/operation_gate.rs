@@ -162,7 +162,6 @@ impl SessionConfigChange<'_> {
 impl AcpPool {
     async fn remember_config_choice(
         &self,
-        runtime: &AcpSession,
         configuration: Arc<ConfigurationGuard<Arc<AtomicBool>>>,
         session_id: &str,
         config_id: &str,
@@ -220,14 +219,8 @@ impl AcpPool {
         if let Err(error) = change.apply(&runtime).await {
             return Err(error);
         }
-        self.remember_config_choice(
-            &runtime,
-            configuration.clone(),
-            session_id,
-            config_id,
-            value_id,
-        )
-        .await?;
+        self.remember_config_choice(configuration.clone(), session_id, config_id, value_id)
+            .await?;
         let pending_permissions = self.pending_permissions_for(session_id).await;
         let pending_elicitations = self.pending_elicitations_for(session_id).await;
         runtime.bridge.emit(

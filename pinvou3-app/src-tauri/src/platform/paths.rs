@@ -648,6 +648,13 @@ fn sanitize_memory_runtime_id(raw: &str) -> String {
     }
 }
 
+/// `~/.pinvou3/updates/` — the app-local update staging directory (download
+/// and install handoff files live here rather than in tmpfs, so a staged
+/// update survives a reboot).
+pub fn updates_dir() -> PathBuf {
+    pinvou3_home().join("updates")
+}
+
 /// `~/.pinvou3/feedback/`.
 fn feedback_root() -> PathBuf {
     pinvou3_home().join("feedback")
