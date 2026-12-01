@@ -105,7 +105,7 @@ cryptographic Git signatures are distinct.
 
 ## Scheduled-origin follow-up
 
-Status: fixed (round-1 sweep review wave, 2026-11-12). This was the actionable
+Status: fixed (round-1 sweep review wave, 2026-11-12; landed 2026-11-16).
 follow-up for the R5 exclusion, not a claim that PR799 repaired it. At the
 approved R6 checkpoint, `build_engine_config_for_session_roots` in
 [`bridge.rs`](../../pinvou3-app/src-tauri/src/features/assistant/platform/bridge.rs)

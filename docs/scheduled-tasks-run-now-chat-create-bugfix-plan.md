@@ -323,7 +323,7 @@ pinvou3-app/src/platform/tauri/bridge/scheduled.js
 #### 3. 工具权限约束
 
 （时点注：本小节工具名已按现行工具面更新为 `bash`/`write`/`edit`
-（2026-07 前的旧拼写已彻底退役，见 `docs/tool-governance.md` §3）；
+（`exec_shell`/`write_file`/`edit_file` 旧拼写已彻底退役，见 `docs/tool-governance.md` §3）；
 实际落地采取了更强的路线——创建会话的 prompt 直接禁止调用任何工具，
 见已落地的 `SCHEDULED_TASK_CHAT_PROMPT`。）
 

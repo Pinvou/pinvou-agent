@@ -3,7 +3,7 @@
 > **历史快照：** 本文为 2026-06 时点的实施记录，非现行操作指南，文中路径与做法以写作时点为准。与当前源码的主要差异：
 >
 > - 前端已迁移 Vite 模块构建（React 入口 `pinvou3-app/src/app/main.jsx`，不再是单文件 `index.html` + 浏览器内 Babel）；Rust 侧撕离实现现位于 `pinvou3-app/src-tauri/src/features/pet/platform/detach.rs`（原 `src-tauri/src/detach.rs`）。
-> - 交互已从「⧉ 按钮撕离」改为长按浮起拖拽（历史提交 `aaba16380` 等）；全局鼠标钩子 `device_query` 已改为直连 x11 方案（#286），`examples/tearoff_spike.rs` 已删除。
+> - 交互已从「⧉ 按钮撕离」改为长按浮起拖拽（历史提交 `aaba16380` 等）；全局鼠标钩子 `device_query` 已改为按平台直连输入（Linux 直连 x11，另落 macOS/Windows 分支，历史提交 `7629abcb9c`、`6ae62ec8cb` 等），`examples/tearoff_spike.rs` 已删除。
 > - 文中引用的 `tests/tearoff_buttons_smoke.js`、`tests/ghost_boot_smoke.js` 已删除，由 `tests/detached_boot_smoke.js` 与 `tests/drag_gesture_smoke.js` 接替。
 > - 可撕离窗口种类以 `pinvou3-app/src/app/DetachedShell.jsx` 现行注册表为准（persona/workflow/localenv 未上线，实际含 session/codex-session/monitor/cardpool/toolstore/knowledge/outputs）。
 > - Rust 侧引擎与并发模块已随目录重组迁移（`engine_pool.rs` 现位于 `features/assistant/`）；Tauri `capabilities` 配置的窗口键已由 `windows` 数组改为 `webviews`。
@@ -22,11 +22,11 @@
 - 前端是**单文件** `pinvou3-app/src/index.html`，React 经 `<script type="text/babel">` 浏览器内编译，**无打包步骤**；所有依赖 vendor 离线，不得引 CDN。
 - Tauri window label 字符集仅允许 `a-zA-Z0-9-_`（见现有 `open_artifact_window` 注释）。非法字符必须转义/哈希。
 - 撕离窗口必须被 capability 覆盖，否则其 webview 无法 invoke——`capabilities/default.json` 的 `windows` 数组要包含 `detached-*` glob。
-- 窗口间**不做 live 数据同步**（设计已与贡献者确认强独立）；真相源在 Rust 后端，每窗各自拉。
+- 窗口间**不做 live 数据同步**（贡献者确认强独立）；真相源在 Rust 后端，每窗各自拉。
 - 文案中英日三语：新增任何用户可见文案要在 `t` 字典三处（zh ~L215 / en ~L428 / ja ~L641）都补。
 - 对外文档用中文（与本项目既有约定一致）；本计划内代码注释保持与周围一致风格。
 - 提交粒度：每个 Task 末尾 commit 一次，message 用 `feat(multi-window): …` / `test(multi-window): …` / `chore(multi-window): …`。
-- 工作目录：worktree 为贡献者本地 worktree（已归档，路径已匿名化），分支 `feat/multi-window`。所有路径相对 `pinvou3-app/`。
+- 工作目录：贡献者本地 worktree（已归档，路径已匿名化），分支 `feat/multi-window`。所有路径相对 `pinvou3-app/`。
 
 ---
 
@@ -118,7 +118,7 @@ Expected：
 - [ ] **Step 4: Commit**
 
 ```bash
-# （在已归档的贡献者本地 worktree 中执行，路径已匿名化）
+cd <worktree>
 git add pinvou3-app/src-tauri/examples/tearoff_spike.rs pinvou3-app/src-tauri/Cargo.toml
 git commit -m "chore(multi-window): Phase0 spike 验证 X11 全局鼠标(device_query)"
 ```
@@ -174,7 +174,7 @@ Expected：打印 `JSON OK`；`cargo check` 成功（capabilities 在编译期�
 - [ ] **Step 3: Commit**
 
 ```bash
-# （在已归档的贡献者本地 worktree 中执行，路径已匿名化）
+cd <worktree>
 git add pinvou3-app/src-tauri/capabilities/default.json
 git commit -m "chore(multi-window): capabilities 放行 detached-* 建窗"
 ```
@@ -344,7 +344,7 @@ Expected：detach 下 4 个测试全 PASS；`cargo check` 成功（handler 注�
 - [ ] **Step 6: Commit**
 
 ```bash
-# （在已归档的贡献者本地 worktree 中执行，路径已匿名化）
+cd <worktree>
 git add pinvou3-app/src-tauri/src/detach.rs pinvou3-app/src-tauri/src/lib.rs
 git commit -m "feat(multi-window): open_detached_window command(label 去重+聚焦)"
 ```
@@ -534,7 +534,7 @@ cd pinvou3-app && ./run-dev.sh
 - [ ] **Step 8: Commit**
 
 ```bash
-# （在已归档的贡献者本地 worktree 中执行，路径已匿名化）
+cd <worktree>
 git add pinvou3-app/src/index.html pinvou3-app/tests/detached_boot_smoke.js
 git commit -m "feat(multi-window): detached 启动分支 + DetachedShell/ViewRegistry"
 ```
@@ -711,7 +711,7 @@ Run `cd pinvou3-app && ./run-dev.sh`，逐项验：
 - [ ] **Step 9: Commit**
 
 ```bash
-# （在已归档的贡献者本地 worktree 中执行，路径已匿名化）
+cd <worktree>
 git add pinvou3-app/src/index.html pinvou3-app/tests/tearoff_buttons_smoke.js
 git commit -m "feat(multi-window): 侧边栏 ⧉ 弹出入口 + 角标 + 去重聚焦/回坞"
 ```
