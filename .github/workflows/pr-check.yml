@@ -230,6 +230,9 @@ jobs:
               - '**/Cargo.toml'
               - '**/Cargo.lock'
               - '**/build.rs'
+              # Shared Linux memory preparation must reach real dependency
+              # installation and compilation when edited on its own.
+              - 'scripts/ci-memory-setup.sh'
               - 'scripts/ci-libpipewire-build.sh'
               - 'CodeWhale'
               - '.gitmodules'
@@ -247,6 +250,7 @@ jobs:
             # isolated leaf-feature boundaries are explicitly low risk; changes
             # to their registration or app command surface still run full tests.
             rust_full:
+              - 'scripts/ci-memory-setup.sh'
               # Round-1 fix wave (PR #715 review): the loong64 cross-pipeline
               # scripts are build inputs of the rust legs — the pr-check
               # rust-loongarch64-check leg executes the toolchain/sysroot
@@ -266,11 +270,23 @@ jobs:
               - '.gitmodules'
               - 'CodeWhale'
               - 'pinvou3-app/src-tauri/rust-toolchain.toml'
+              # Round-1518 review: this guard script is executed by the
+              # rust-test leg, so a change confined to it must run that leg —
+              # without this entry the guard is never exercised on the
+              # PR/MQ paths (same class as scripts/ci-libpipewire-build.sh
+              # below; the push leg is compile-only and never runs the guard
+              # regardless of path filters).
+              - 'scripts/test-registry-guard.py'
+              # The guard's behavior regression suite (module-aware ignore
+              # attribution positive control); a change confined to it must
+              # run the leg that executes the guard it pins.
+              - 'scripts/tests/test_registry_guard.py'
               - 'pinvou3-app/src-tauri/**/*.rs'
               - '!pinvou3-app/src-tauri/src/features/feedback/**'
               - '!pinvou3-app/src-tauri/src/features/personas/**'
               - '!pinvou3-app/src-tauri/src/features/pet/**'
             cli_rust:
+              - 'scripts/ci-memory-setup.sh'
               - 'pinvou-cli/**/*.rs'
               - 'pinvou-cli/**/Cargo.toml'
               - 'pinvou-cli/**/Cargo.lock'
@@ -658,6 +674,12 @@ jobs:
           base_ref="${{ github.event_name == 'merge_group' && github.event.merge_group.base_ref || github.base_ref }}"
           base_ref="${base_ref#refs/heads/}"
           python3 scripts/architecture-guard.py --base-ref "origin/$base_ref"
+
+      - name: 文档锚点门禁
+        # 文档里的「某文件的某符号」引用必须指得到真东西，并且不许把行号写回去。
+        # 行号漂掉之后不会有任何东西报错——读者点过去看到一行不相干的代码，只会
+        # 以为自己读错了。这道门禁就是那个「会报错的东西」。
+        run: python3 scripts/check-doc-anchors.py
 
       - name: 公开底座 gitlink 可达性
         # Fail closed: the gitlink must equal the public maintenance head,
@@ -1333,6 +1355,14 @@ jobs:
       # rustc,codegen 仍会溢出。必须用 ${{ github.workspace }} 绝对路径(Cargo 按
       # 进程 cwd 解析 RUSTC_WRAPPER 相对路径会双拼成不存在的路径)。
       RUSTC_WRAPPER: ${{ github.workspace }}/pinvou3-app/src-tauri/scripts/rustc-stack-wrapper
+      # 测试线程栈与生产形状对齐:lib.rs 的 GUI async runtime 显式
+      # thread_stack_size(16 MiB)(勿优化回默认),libtest 测试线程默认 2 MiB。
+      # 底座 cc2adf8(2026-11 批次)后,真实引擎 spawn 组合 future 在 2 MiB
+      # 测试线程上栈溢出(multiagent_regression_tests::
+      # code_session_real_spawn_refresh... CI 实证,本地 arm64/x86_64 双复现;
+      # RUST_MIN_STACK=16 MiB 即过)——生产 worker 本就在 16 MiB 上运行同一
+      # future,测试对齐生产形状,并非放宽门禁;超过 16 MiB 的真回归仍会红。
+      RUST_MIN_STACK: 16777216
       # codewhale-tui 恢复依赖级 O2 后,test binary 变大,link 阶段在 ubuntu 16GB
       # runner 上内存峰值越线被 SIGTERM(merge_group run 实证,exit 143)。
       # 实测(CI 对照):thin LTO + lld 能 Finished + 全量通过;
@@ -1667,12 +1697,17 @@ jobs:
           # and appindicator (tray) must be kept.
           # pipewire/drm/gbm/egl are the computer_use capture-backends headers the
           # webkit-dev chain does not pull in.
-          sudo apt-get install -y --no-install-recommends \
+          # libclang-dev: libspa-sys uses bindgen at build time — install its
+          # shared library explicitly rather than relying on the runner image.
+          # Named-zone DST contracts need tzdata even when the runner defaults
+          # to UTC; chrono otherwise falls back to UTC for a missing zone file.
+          sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
             libwebkit2gtk-4.1-dev \
             libssl-dev \
             libayatana-appindicator3-dev \
-            build-essential pkg-config cmake \
+            build-essential pkg-config cmake libclang-dev tzdata \
             libpipewire-0.3-dev libdrm-dev libgbm-dev libegl-dev
+          test -r /usr/share/zoneinfo/America/New_York
           # Keep this package list byte-identical with the cli-lint job's
           # setup block below (round-45 review: the two blocks are copies;
           # an entry that goes stale in one hides which are load-bearing).
@@ -1846,12 +1881,16 @@ jobs:
           # input path is pure-Rust x11rb and needs no C XTest/XInput headers); librsvg2-dev
           # is not needed for the build; libssl-dev (openssl-sys is not vendored)
           # and appindicator (tray) must be kept.
-          sudo apt-get install -y --no-install-recommends \
+          # libclang-dev: libspa-sys uses bindgen at build time — install its
+          # shared library explicitly rather than relying on the runner image.
+          # Keep named-zone data available for the matching CLI test contract.
+          sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
             libwebkit2gtk-4.1-dev \
             libssl-dev \
             libayatana-appindicator3-dev \
-            build-essential pkg-config cmake \
+            build-essential pkg-config cmake libclang-dev tzdata \
             libpipewire-0.3-dev libdrm-dev libgbm-dev libegl-dev
+          test -r /usr/share/zoneinfo/America/New_York
           # Reduce footprint at the source: orphan dependencies, apt cache packages, and index lists do not stay on the build disk.
           sudo apt-get autoremove -y --purge
           sudo apt-get clean
@@ -1997,6 +2036,11 @@ jobs:
       # client、到不了 server 派生的 rustc,codegen 仍会溢出。必须用
       # ${{ github.workspace }} 绝对路径(避免按 cwd 双拼解析)。
       RUSTC_WRAPPER: ${{ github.workspace }}/pinvou3-app/src-tauri/scripts/rustc-stack-wrapper.exe
+      # 测试线程栈与生产形状对齐(同 linux rust-test 腿):生产 runtime 显式
+      # thread_stack_size(16 MiB);底座 cc2adf8(2026-11 批次)后真实引擎
+      # spawn 组合 future 在 libtest 默认 2 MiB 测试线程上栈溢出。RUST_MIN_STACK
+      # 由 libtest 读取、只作用于测试线程,超过 16 MiB 的真回归仍会红。
+      RUST_MIN_STACK: 16777216
       # 2026-10 stable 1.99: the cold `cargo test --lib --no-run` OOM'd the
       # 16 GB hosted runner in the final test-binary link (730 dep crates
       # compile in ~25 minutes, then the link pagefile-thrashes silently for
@@ -2871,6 +2915,25 @@ jobs:
           cargo test --lib --features benchmark-hooks --locked computer_use -- --test-threads=1 2>&1 | tee /tmp/macos_computer_use.log
           grep -qE 'running [1-9][0-9]* tests?' /tmp/macos_computer_use.log || {
             echo "FAIL: the computer_use filter matched 0 tests (silent no-op guard)" >&2
+            exit 1
+          }
+
+      # #2166: the affected scheduled-creation regression previously ran only
+      # after merge. Exercise the exact case on PR macOS before main can inherit
+      # a filesystem-specific failure; a zero-match filter is a hard failure.
+      - name: macOS scheduled spool filename regression
+        if: ${{ github.event_name == 'pull_request' }}
+        env:
+          CARGO_PROFILE_DEV_LTO: "thin"
+          RUSTFLAGS: ${{ steps.mac_lld_probe.outputs.flags }}
+        run: |
+          set -euo pipefail
+          cd pinvou3-app/src-tauri
+          cargo test --lib --features benchmark-hooks --locked \
+            features::scheduled::tasks::creation_requests::tests::non_utf8_squatters_do_not_starve_legitimate_records \
+            -- --exact --test-threads=1 2>&1 | tee /tmp/macos_scheduled_spool.log
+          grep -qF 'test result: ok. 1 passed; 0 failed;' /tmp/macos_scheduled_spool.log || {
+            echo "FAIL: the scheduled spool regression did not run exactly once" >&2
             exit 1
           }
 
