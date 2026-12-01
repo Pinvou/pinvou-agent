@@ -12,7 +12,7 @@
 // plan_card 的终态文案存 statusKey（approved/discarded/superseded/historical），
 // 三语文案在渲染层按 key 组装（与 compactPhase 同一约定）。
 
-import { projectDeepSeekConversation, conversationItemsForMode, timelineDisplayError } from '../conversation/deepseek-conversation.js';
+import { projectDeepSeekConversation, conversationItemsForMode, timelineDisplayError, timelineReadConsistent } from '../conversation/deepseek-conversation.js';
 import { annotateAgentSpawnGroups } from '../multiagent/spawn-aggregation.mjs';
 import {
   isGeneratedCompactionCheckpointBlocks,
@@ -35,6 +35,12 @@ export function createNativeLane() {
     hydrated: false,
     items: [],
     busy: false,
+    // busy 是从后端状态恢复的(get_pending_user_inputs 的 busy),不是本通道
+    // 自己的发送:编辑重发的「待替换」记录在置位期间不得经 busy 通道配对
+    // (投影侧 restoredBusy,2026-11-26 review 冷读窗口 b)。lane 自己的发送
+    // /turn 事件(hadLiveTurn、appendLocalUserMessage、chat:user_message、
+    // chat:turn_started)都会把它清回 false。
+    busyRestored: false,
     thinking: null,
     tokens: { input: 0, max: 0 },
     timeline: [],
@@ -54,6 +60,10 @@ export function createNativeLane() {
 function nextId(lane) {
   lane.seq += 1;
   return lane.seq;
+}
+
+function timeStr() {
+  return new Date().toTimeString().slice(0, 5);
 }
 
 // ── Plan 审批（语义镜像 bridge chat-events.js 的 plan_snapshot/plan_ready）─────
@@ -92,17 +102,12 @@ function parseNativeUserAnswers(content, questions) {
   // 用无原型对象：question id 仅被后端校验非空，constructor/toString/__proto__ 是合法输入，
   // 普通 {} 会让这些键命中 Object.prototype 继承属性，.push 抛 TypeError（复核 P1）。
   const byId = Object.create(null);
-  ans.forEach(a => {
-    if (a && a.id != null) {
-      byId[a.id] = byId[a.id] || [];
-      byId[a.id].push(a);
-    }
-  });
+  ans.forEach(a => { if (a && a.id != null) (byId[a.id] = byId[a.id] || []).push(a); });
   const out = [];
   for (const q of questions) {
     const matches = byId[q.id];
     if (!matches || !matches.length) { out.push(null); continue; }
-    matches.forEach(a => { out.push({ id: q.id, label: a.label, value: a.value }); });
+    matches.forEach(a => out.push({ id: q.id, label: a.label, value: a.value }));
   }
   return out;
 }
@@ -117,19 +122,19 @@ export function composeNativePlanMarkdown(snapshots) {
   if (plan && Array.isArray(plan.items)) {
     if (plan.explanation) lines.push('**方案：**', plan.explanation, '');
     lines.push('**步骤：**');
-    plan.items.forEach((item, index) => { lines.push(`${index + 1}. ${sym(item.status)} ${item.step}`); });
+    plan.items.forEach((item, index) => lines.push(`${index + 1}. ${sym(item.status)} ${item.step}`));
     lines.push('');
   }
   if (todos && Array.isArray(todos.items)) {
     lines.push('**细分待办：**');
-    todos.items.forEach((item, index) => { lines.push(`${index + 1}. ${sym(item.status)} ${item.content}`); });
+    todos.items.forEach((item, index) => lines.push(`${index + 1}. ${sym(item.status)} ${item.content}`));
   }
   return lines.length > 0 ? lines.join('\n') : '（plan 为空）';
 }
 
 /// 渲染层往 lane 追加系统提示项（accept/discard 失败等），对齐 bridge addSystemItem。
 export function appendNativeSystemItem(lane, text) {
-  lane.items.push({ id: nextId(lane), type: 'system', text: String(text || '') });
+  lane.items.push({ id: nextId(lane), type: 'system', text: String(text || ''), time: timeStr() });
 }
 
 /// Index where the current turn starts (right after the last user item).
@@ -167,6 +172,7 @@ function upsertNativeModelServiceNotice(lane, payload, terminal, options, termin
   const language = options && options.language;
   const userError = helper.build(error, {
     language,
+    modelServiceState: options && options.modelServiceState,
     terminal,
     providerLabel: typeof helper.providerLabelFromState === 'function'
       ? helper.providerLabelFromState(options && options.modelServiceState, language)
@@ -192,7 +198,7 @@ function upsertNativeModelServiceNotice(lane, payload, terminal, options, termin
     target.userError = userError;
     if (hideForTimeline) target.legacyConversationOnly = true;
   } else {
-    target = { id: nextId(lane), type: 'system', text: notice, userError };
+    target = { id: nextId(lane), type: 'system', text: notice, time: timeStr(), userError };
     if (hideForTimeline) target.legacyConversationOnly = true;
     lane.items.push(target);
   }
@@ -228,21 +234,26 @@ function openTimelineStart(lane, withinMs = 0) {
   const open = [...lane.timeline]
     .reverse()
     .find(event => event.event === 'user_start'
-      && lane.timeline.every(other => !(other.event === 'assistant_done' && other.turn_id === event.turn_id)));
+      && !lane.timeline.some(other => other.event === 'assistant_done' && other.turn_id === event.turn_id));
   if (!open) return null;
   if (withinMs > 0 && Math.abs(Date.now() - Number(open.timestamp || 0)) > withinMs) return null;
   return open;
 }
 
-function recordTurnStarted(lane, turnId) {
+function recordTurnStarted(lane, turnId, submittedAt = null) {
   // Two turns within the same millisecond (automation / rapid-fire)
   // collide on Date.now() ids: the second user_start would be mistaken by
   // openTimelineStart for an already-completed turn, breaking the terminal
   // record and the error card entirely. A per-lane turn sequence keeps ids
   // unique (same idea as the bridge side's turnIndex).
   lane.turnSeq = (lane.turnSeq || 0) + 1;
+  const localTurnId = turnId || `ui_native_${Date.now()}_${lane.turnSeq}`;
+  lane.timelineTurnAnchor = {
+    knownStartIds: lane.timeline.filter(event => event?.event === 'user_start').map(event => event.turn_id),
+    submittedAt, localTurnId,
+  };
   lane.timeline.push({
-    turn_id: turnId || `ui_native_${Date.now()}_${lane.turnSeq}`,
+    turn_id: localTurnId,
     event: 'user_start',
     timestamp: Date.now(),
     ui_turn_index: visibleUserTurnIndex(lane),
@@ -250,6 +261,19 @@ function recordTurnStarted(lane, turnId) {
 }
 
 function recordTurnCompleted(lane, payload) {
+  // 同轮终态优先于旧读取(2026-11-27 review 指控 3):普通重开期间,重开时
+  // 发起的会话/时间线读取仍在途,此刻到达的完成/停止终态必须让那些读取作废
+  // ——hydrateNativeLane 靠 timelineReadEpoch 比较决定保留直播时间线还是
+  // 换成读取快照,终态此前不 bump epoch,迟到的读取会用不含终态的快照覆盖
+  // lane.timeline,撤销刚写入的同轮完成时间/错误。
+  // 无本地开行也要撤销旧读取(2026-11-28 review P2:冷打开旧首读压终态):
+  // 页面未收到本轮开始事件(冷打开,首读在途)时终态先到,此刻 timeline 里
+  // 没有可归属的开行,此前直接放弃——在途首读不被作废,随后把读取时刻仍
+  // 「活动」的时间线提交,已结束的一轮持续显示处理中(忙碌查询已返回空闲也
+  // 如此,直到下次有效刷新)。终态是时间线写入:无论能否落到具体开行,先
+  // 作废在途读取,让旧快照服从更新的终态;终态记录本身随 chat:done 触发的
+  // 权威时间线刷新补齐(开行存在时保持既有路径:写入终态记录)。
+  lane.timelineReadEpoch = (lane.timelineReadEpoch || 0) + 1;
   const open = openTimelineStart(lane);
   if (!open) return null;
   const record = {
@@ -258,6 +282,7 @@ function recordTurnCompleted(lane, payload) {
     timestamp: Date.now(),
     status: payload && payload.status || (payload && payload.error ? 'Failed' : 'Completed'),
     error: payload && payload.error || null,
+    user_error: payload && (payload.user_error || payload.userError) || null,
     ui_turn_index: open.ui_turn_index,
   };
   lane.timeline.push(record);
@@ -279,47 +304,53 @@ function finalizeStream(lane) {
 function finalizeReasoning(lane) {
   const completedAt = Date.now();
   for (const item of lane.items) {
-    if (!(item && item.type === 'reasoning' && item.streaming)) {
-      continue;
+    if (item && item.type === 'reasoning' && item.streaming) {
+      item.streaming = false;
+      item.completedAt = completedAt;
     }
-
-    item.streaming = false;
-    item.completedAt = completedAt;
   }
 }
 
 /// 发送前乐观插入用户气泡并记录 turn 起点；chat 命令同步失败时用
 /// removeLocalUserMessage 回滚。返回临时 item id。
 export function appendLocalUserMessage(lane, text) {
+  lane.timelineReadEpoch = (lane.timelineReadEpoch || 0) + 1;
   const id = nextId(lane);
-  lane.items.push({ id, type: 'user', text: String(text || ''), localEchoTs: Date.now() });
-  recordTurnStarted(lane);
+  lane.items.push({ id, type: 'user', text: String(text || ''), time: timeStr(), localEchoTs: Date.now() });
+  recordTurnStarted(lane, undefined, Date.now());
+  lane.timelineTurnAnchor.userItemId = id;
   lane.busy = true;
+  lane.busyRestored = false;
   lane.thinking = { active: true, startedAt: Date.now(), phase: 'thinking', toolName: null };
   return id;
 }
 
-export function removeLocalUserMessage(lane, id) {
+export function removeLocalUserMessage(lane, id, { preserveFailedTurn = false } = {}) {
   lane.items = lane.items.filter(item => item.id !== id);
-  // 该 turn 未被 engine 接纳（不会有 assistant_done），把乐观记录的 user_start 一并回滚。
+  // The default helper contract still rolls back an unaccepted optimistic turn.
+  // The IPC catch opts in to retaining UI-only failure timing, since prepare
+  // can already have written a real send_error despite no chat:turn_started.
+  const anchor = lane.timelineTurnAnchor;
+  if (preserveFailedTurn && (!anchor || anchor.userItemId !== id)) return;
   const open = openTimelineStart(lane);
-  if (open) lane.timeline = lane.timeline.filter(event => event !== open);
+  if (preserveFailedTurn && open && open.turn_id !== anchor.localTurnId) return;
+  if (open && preserveFailedTurn && open.turn_id === anchor.localTurnId) {
+    recordTurnCompleted(lane, { status: 'send_error' });
+  } else if (open) lane.timeline = lane.timeline.filter(event => event !== open);
   lane.busy = false;
   lane.thinking = null;
 }
 
 /// chat:* 事件 → lane 状态。payload 一律带 session_id（后端 forwarder 打 tag）。
 /// 返回是否有可视变化；无变化时 React 侧不必 bump 渲染。
-// eslint-disable-next-line sonarjs/cognitive-complexity -- chat:* event dispatch: each event maps to one lane state transition; the switch branches are the event contract
 export function applyNativeChatEvent(lane, name, payload, options = {}) {
   const p = payload || {};
   switch (name) {
     case 'chat:user_message': {
       const content = String(p.content || '');
       if (!content) return false;
-      // Internal runtime messages (subagent handoff / background shell
-      // completion / context update): match the bridge live path and never
-      // render; the transcript reload hydrate filter keeps both paths aligned.
+      // 内部运行时消息（subagent handoff / background shell 完成 / context update 等）：与 bridge 实时
+      // 路径一致不上屏；后续 transcript 重载同样会被 hydrate 过滤，两条路径行为对齐。
       if (isInternalUserMessage([{ type: 'text', text: content }])) return false;
       // accept_plan 的用户回声（本地/远端批准都会广播）：先把命中的 active 方案卡
       // 置为已批准（对齐 bridge chat-events.js 的 action === "accept_plan" 处理），
@@ -336,21 +367,26 @@ export function applyNativeChatEvent(lane, name, payload, options = {}) {
         });
       }
       const lastUser = [...lane.items].reverse().find(item => item && item.type === 'user');
-      // 本地乐观插入已覆盖：文本一致，或刚发送（本地气泡带 📎 附件名等展示
+      if (lastUser) {
+        // 本地乐观插入已覆盖：文本一致，或刚发送（本地气泡带 📎 附件名等展示
         // 修饰，与后端回声文本不同）30 秒内视为同一消息的回声。
-        if (lastUser && (lastUser.text === content
-          || (lastUser.localEchoTs && Date.now() - lastUser.localEchoTs < 30000))) {
+        if (lastUser.text === content
+          || (lastUser.localEchoTs && Date.now() - lastUser.localEchoTs < 30000)) {
           delete lastUser.localEchoTs;
           return changed;
         }
-      lane.items.push({ id: nextId(lane), type: 'user', text: content });
+      }
+      lane.items.push({ id: nextId(lane), type: 'user', text: content, time: timeStr() });
       recordTurnStarted(lane);
       lane.busy = true;
+      lane.busyRestored = false;
       lane.thinking = { active: true, startedAt: Date.now(), phase: 'thinking', toolName: null };
       return true;
     }
     case 'chat:turn_started': {
+      lane.timelineReadEpoch = (lane.timelineReadEpoch || 0) + 1;
       lane.busy = true;
+      lane.busyRestored = false;
       if (!lane.thinking || !lane.thinking.active) {
         lane.thinking = { active: true, startedAt: Date.now(), phase: 'thinking', toolName: null };
       }
@@ -406,6 +442,7 @@ export function applyNativeChatEvent(lane, name, payload, options = {}) {
           id: lane.streamId,
           type: 'assistant',
           text: lane.streamText,
+          time: timeStr(),
           streaming: true,
         });
       }
@@ -470,7 +507,7 @@ export function applyNativeChatEvent(lane, name, payload, options = {}) {
       // Careful 拦截：metadata.safety_level==='dangerous' 且 blocked → 拦截提示卡。
       const md = p.metadata;
       if (md && md.safety_level === 'dangerous' && md.blocked) {
-        lane.items.push({ id: nextId(lane), type: 'careful_blocked', args: meta && meta.args, metadata: md });
+        lane.items.push({ id: nextId(lane), type: 'careful_blocked', args: meta && meta.args, metadata: md, time: timeStr() });
       }
       return true;
     }
@@ -508,6 +545,7 @@ export function applyNativeChatEvent(lane, name, payload, options = {}) {
         questions,
         resolved: false,
         cardState: 'active',
+        time: timeStr(),
       });
       return true;
     }
@@ -530,7 +568,7 @@ export function applyNativeChatEvent(lane, name, payload, options = {}) {
         if (item && item.type === 'system' && item.text === notice) { duplicate = true; break; }
       }
       if (duplicate) return false;
-      lane.items.push({ id: nextId(lane), type: 'system', text: notice });
+      lane.items.push({ id: nextId(lane), type: 'system', text: notice, time: timeStr() });
       return true;
     }
     case 'chat:shell_task_status': {
@@ -566,6 +604,7 @@ export function applyNativeChatEvent(lane, name, payload, options = {}) {
         type: 'system',
         compactPhase: phase,
         text: String(p.message || ''),
+        time: timeStr(),
       });
       return true;
     }
@@ -580,6 +619,7 @@ export function applyNativeChatEvent(lane, name, payload, options = {}) {
         reason: String(p.reason || ''),
         risk: String(p.risk || ''),
         agentId: String(p.agent_id || ''),
+        time: timeStr(),
       });
       return true;
     }
@@ -627,6 +667,7 @@ export function applyNativeChatEvent(lane, name, payload, options = {}) {
         cardState: planId ? 'active' : 'frozen',
         resolved: !planId,
         statusKey: planId ? '' : 'historical',
+        time: timeStr(),
       });
       return true;
     }
@@ -642,6 +683,17 @@ export function applyNativeChatEvent(lane, name, payload, options = {}) {
       // exclusions do not apply because the native lane has no such
       // synthetic card kinds. Happy-path turns are a no-op (every tool
       // already settled via tool_end).
+      // 忙碌恢复的元数据限定属于未结束的轮次(2026-11-28 review P2 批8:停止
+      // 工具后切回复活已中断轮次的忙碌):执行工具时停止,轮次终态先到、对应
+      // 的 tool_end 永不再来,toolMeta 里残留的在飞条目会让 hydrate 的
+      // hadLiveTurn 把已中断(Interrupted)的一轮重新显示为处理中,且
+      // busyRestored 走发送通道(false),挡住下一次正常发送。终态到达即清空
+      // 全部工具元数据——转发器按会话顺序投递,done 之后本轮不再有 tool_end
+      // (下一轮工具用新 id),此刻残留的条目必属已结束的本轮;已收尾的工具
+      // 元数据早在 tool_end 就已删除,故无需按配对挑选。与桌面桥
+      // sweepUnpairedToolMeta 同语义(迟到的 tool_end 兜底走 payload 自带
+      // name 的分支,元数据缺失无害)。
+      Object.keys(lane.toolMeta).forEach(id => { delete lane.toolMeta[id]; });
       for (const item of lane.items) {
         // Aligned with the main lane's chat:done sweep predicate
         // (chat-events.js): only cards still pending/running are in-flight;
@@ -676,7 +728,7 @@ export function applyNativeChatEvent(lane, name, payload, options = {}) {
         if (existing) {
           if (timelineTakesOver) existing.legacyConversationOnly = true;
         } else {
-          const item = { id: nextId(lane), type: 'system', text: notice };
+          const item = { id: nextId(lane), type: 'system', text: notice, time: timeStr() };
           if (timelineTakesOver) item.legacyConversationOnly = true;
           lane.items.push(item);
         }
@@ -729,11 +781,10 @@ function userMessageText(blocks) {
   )));
 }
 
-// Same classifier family as src/shared/internal-message.mjs (the classic
-// bridge equivalent lives in src/shared/bridge-messages.js): CodeWhale's
-// internal runtime messages (sub-agent handoff / background shell completion /
-// context update) are persisted as role=user for the parent model's context
-// and must never render as user bubbles.
+// 与 src/shared/internal-message.mjs 的内部运行时消息判定同源（classic bridge
+// 的等价实现见 src/shared/bridge-messages.js）：CodeWhale 内部运行时信封
+// （subagent handoff / background shell 完成等）以 role=user 持久化供父模型
+// 上下文使用，展示层不得渲染为用户气泡。
 
 /// SavedSession messages → lane.items（hydration 是 rerenderFromMessages 的精简版：
 /// 覆盖 user / assistant text / thinking / tool_use+tool_result / request_user_input /
@@ -741,17 +792,28 @@ function userMessageText(blocks) {
 /// 方案卡降级语义与 work 冷启动对齐：只还原**只读历史卡**（planId 为空、不可批准）——
 /// 后端没有按会话查询待批方案快照的接口（mode_state 只有 pending_plan_id，work 侧也不读），
 /// 待批方案跨 remount 不再可点批准，用户让 AI 重出方案即可。
-// eslint-disable-next-line sonarjs/cognitive-complexity -- session message hydration: restore each persisted shape by category; splitting would lose paired-state semantics
 export function hydrateNativeLane(lane, saved, timelineEvents = []) {
+  // 只有真正换入新时间线才作废在途读取(2026-11-28 review P2:冷打开旧首读
+  // 压终态):读取过期时调用方传入 lane.timeline 本身(discard 通道),lane 的
+  // 权威时间线并未改变——无条件 bump 会把 chat:done 触发、读取在途的权威
+  // 终态刷新一并作废(终态刷新在 hydrate 期间返回即被丢弃),已结束的一轮
+  // 便停留在旧首读的「处理中」。同一引用 = 未换时间线 = 不动他人读取资格;
+  // 换入读取快照(或空时间线)仍是时间线写入,照旧作废。
+  if (timelineEvents !== lane.timeline) {
+    lane.timelineReadEpoch = (lane.timelineReadEpoch || 0) + 1;
+  }
   // 同窗口切回正在跑的会话时，lane 已被 chat:* 事件推进过：磁盘快照（只落已提交
   // 内容）会滞后于实时状态，hydration 后保留 busy，由后续事件继续推进；冷启动
-  // 首次 hydration 时 lane 无任何 live 痕迹，未配对的 user_start 只能按中断展示。
+  // 首次 hydration 读权威时间线时，在飞轮次带 Rust 的 live 标记按处理中展示，
+  // 无标记的未配对 user_start（真孤儿）才按中断展示。
   const hadLiveTurn = Boolean(
     lane.busy
       || lane.streamId
       || (lane.thinking && lane.thinking.active)
       || Object.keys(lane.toolMeta).length > 0,
   );
+  // 暖重开的在飞流式正文须在下面的重建清空之前摘出(2026-11-28 review P2)。
+  const liveStreamText = lane.streamText || '';
   const messages = saved && Array.isArray(saved.messages) ? saved.messages : [];
   // Tool-gate decisions are host-visible audit records rather than model
   // messages. Keep them across an authoritative SavedSession rehydrate just
@@ -775,7 +837,7 @@ export function hydrateNativeLane(lane, saved, timelineEvents = []) {
   lane.toolMeta = {};
   // planSnapshot 是 live 进度（磁盘无对应物），随全量重载清空；历史方案由下方卡片还原。
   lane.planSnapshot = { plan: null, todos: null };
-  for (const message of messages) {
+  for (const [messageIndex, message] of messages.entries()) {
     const role = message && message.role;
     const raw = message && message.content;
     const blocks = Array.isArray(raw)
@@ -791,19 +853,20 @@ export function hydrateNativeLane(lane, saved, timelineEvents = []) {
       }
       if (isInternalUserMessage(blocks)) continue; // 内部运行时信封/交接：保留在模型上下文，不上屏
       const text = userMessageText(blocks);
-      if (text) lane.items.push({ id: nextId(lane), type: 'user', text });
+      // messageIndex = 这条消息在 SavedSession.messages 里的下标：时间线 live 记录
+      // 随 Rust 的锚点(message_index)按它对上自己的 Turn，与 work/web 的
+      // rerenderFromMessages 同一个键。
+      if (text) lane.items.push({ id: nextId(lane), type: 'user', text, time: '', messageIndex });
       for (const block of blocks) {
         if (!block || block.type !== 'tool_result') continue;
         const item = [...lane.items].reverse().find(candidate => (
           candidate && candidate.type === 'tool' && candidate.toolId === block.tool_use_id
         ));
-        if (!item) {
-          continue;
+        if (item) {
+          item.output = typeof block.content === 'string' ? block.content : JSON.stringify(block.content);
+          item.success = !block.is_error;
+          item.state = 'done';
         }
-
-        item.output = typeof block.content === 'string' ? block.content : JSON.stringify(block.content);
-        item.success = !block.is_error;
-        item.state = 'done';
       }
       continue;
     }
@@ -814,7 +877,7 @@ export function hydrateNativeLane(lane, saved, timelineEvents = []) {
     let sawPlanTool = false;
     const flushText = () => {
       if (!textBuf) return;
-      lane.items.push({ id: nextId(lane), type: 'assistant', text: textBuf, streaming: false });
+      lane.items.push({ id: nextId(lane), type: 'assistant', text: textBuf, time: '', streaming: false });
       textBuf = '';
     };
     for (const block of blocks) {
@@ -851,9 +914,10 @@ export function hydrateNativeLane(lane, saved, timelineEvents = []) {
               cardState: result.is_error ? 'cancelled' : 'submitted',
               // 还原用户曾提交的答案：历史卡切走再切回后仍能看到自己选了啥。
               // （#226 已保证走到这里 result 存在，无需 result && 守卫）
-              restoredAnswers: result.is_error
-                ? null
-                : parseNativeUserAnswers(result.content, questions),
+              restoredAnswers: !result.is_error
+                ? parseNativeUserAnswers(result.content, questions)
+                : null,
+              time: '',
             });
           }
           continue;
@@ -883,28 +947,28 @@ export function hydrateNativeLane(lane, saved, timelineEvents = []) {
     }
     flushText();
     // 本条 assistant 消息用过 plan 工具 → 还原一张只读历史方案卡。
-    if (!sawPlanTool || (!planSnap && !todosSnap)) continue;
-    const snaps = { plan: planSnap, todos: todosSnap };
-    lane.items.push({
-      id: nextId(lane),
-      type: 'plan_card',
-      plan: planSnap,
-      todos: todosSnap,
-      planMarkdown: composeNativePlanMarkdown(snaps),
-      planId: null,
-      cardState: 'frozen',
-      resolved: true,
-      statusKey: 'historical',
-    });
+    if (sawPlanTool && (planSnap || todosSnap)) {
+      const snaps = { plan: planSnap, todos: todosSnap };
+      lane.items.push({
+        id: nextId(lane),
+        type: 'plan_card',
+        plan: planSnap,
+        todos: todosSnap,
+        planMarkdown: composeNativePlanMarkdown(snaps),
+        planId: null,
+        cardState: 'frozen',
+        resolved: true,
+        statusKey: 'historical',
+        time: '',
+      });
+    }
   }
   // 未被 tool_result 回填的工具卡按失败收尾，避免历史里残留"执行中"。
   for (const item of lane.items) {
-    if (!(item && item.type === 'tool' && item.state !== 'done')) {
-      continue;
+    if (item && item.type === 'tool' && item.state !== 'done') {
+      item.state = 'done';
+      item.success = item.success === null ? false : item.success;
     }
-
-    item.state = 'done';
-    item.success = item.success === null ? false : item.success;
   }
   for (const notice of liveToolGateNotices) {
     const duplicate = lane.items.some(item => (
@@ -912,6 +976,69 @@ export function hydrateNativeLane(lane, saved, timelineEvents = []) {
         && item.toolId === notice.toolId && item.decision === notice.decision
     ));
     if (!duplicate) lane.items.push({ ...notice, id: nextId(lane) });
+  }
+  // 暖重开保留在飞回答的已收前缀(2026-11-28 review P2:切回正在生成的会话
+  // 丢失回答前缀):切走再切回仍在流式返回普通文本的会话时,磁盘快照只落已
+  // 提交内容,流式中的正文还不在其中;上面的重建把它连同流式缓冲一起清空,
+  // 后续 chat:delta 会从空缓冲重新起条目,回答只剩切回之后的后半截。
+  // hadLiveTurn 且重开前确有在飞流式正文时,把该轮较新的正文接回。
+  // 归属检查(2026-11-28 review P2:先确认轮次再合并/去重):直播缓冲属于
+  // 最后一条 user 消息开启的轮次——底座在轮次开始时即提交用户消息(先于
+  // 任何 delta),同会话第二问的快照已含其 user 气泡。只有位于该 user 气泡
+  // 之后的快照 assistant 才可能是同一消息的已提交残段;其前的 assistant
+  // (上一轮回答恰与本轮缓冲同文或互为前缀)不得被改写,缓冲也不得因与之
+  // 同文被当作已提交丢弃。快照还没有本轮 user 气泡时(读取早于轮次提交的
+  // 极端时序)无从证明跨轮,维持"末条 assistant 同轮"的既有比较,与批5 行为
+  // 一致。
+  // 归属粒度细化到最后一个 content 段(2026-11-28 review P2:同轮跨工具):
+  // 同一问的两段回复隔着一次工具调用,tool_use 前后由 flushText 拆成两条
+  // assistant 条目。「assistant 位于最后一条 user 之后」会把工具前的第一段
+  // 也算进来——后段(工具后、尚未落盘)与前段同文/前缀时,前段气泡被改写
+  // 或缓冲被当作已提交丢弃。工具卡(含 request_user_input 还原的选择卡)是
+  // 同轮内回复片段的边界:候选残段必须位于最后一个工具之后,否则置空——
+  // 工具后的新段一律在尾部重建,不并入工具前的段。
+  // 方案卡与普通工具卡同待遇(2026-11-28 review P2 批8:暖切回在方案卡前后
+  // 合并不同回复段):hydrate 把 update_plan 等方案工具还原成 plan_card 而
+  // 不是工具卡,只数 tool/user_input 时,方案卡前的第一段仍被当成直播缓冲
+  // 的已提交残段——后段与前段同文时缓冲被当作已提交丢弃(后段只剩之后收到
+  // 的续文),共享前缀时后段重写前段。片段边界因此必须包含 plan_card。
+  //   - 同轮快照 assistant 已含同文(最后一次 delta 与读取之间恰好提交完成)
+  //     → 保留快照条目、丢弃直播缓冲,不重复上屏;
+  //   - 快照文本是该正文的陈旧前缀(提交滞后于流式) → 并入快照条目继续增量;
+  //   - 其余(同轮尚无已提交回答或残段不是前缀) → 在尾部重建流式条目,
+  //     streamId/streamText 一并恢复,后续增量续在同一缓冲上。
+  // 比较按压缩空白:重建把相邻文本块以空行连接并 trim,直播缓冲是原始增量
+  // 串联,分隔差异不构成分叉证据。无法证明同一条消息的分叉文本保持既有
+  // 行为(丢弃直播缓冲)。
+  if (hadLiveTurn && liveStreamText) {
+    let lastUserIndex = -1;
+    let lastToolIndex = -1;
+    let turnAssistant = null;
+    let turnAssistantIndex = -1;
+    lane.items.forEach((item, index) => {
+      if (!item) return;
+      if (item.type === 'user') lastUserIndex = index;
+      if (item.type === 'tool' || item.type === 'user_input' || item.type === 'plan_card') lastToolIndex = index;
+      if (item.type === 'assistant') { turnAssistant = item; turnAssistantIndex = index; }
+    });
+    // turnAssistant 仅在它位于最后一条 user 与最后一个工具/方案卡之后时才是
+    // 本轮的已提交残段;否则(上一轮的回答、工具或方案卡前段,或无 assistant)
+    // 置空,走尾部重建。
+    if (turnAssistantIndex <= lastUserIndex || turnAssistantIndex <= lastToolIndex) turnAssistant = null;
+    const savedNorm = String((turnAssistant && turnAssistant.text) || '').replaceAll(/\s+/g, ' ').trim();
+    const liveNorm = liveStreamText.replaceAll(/\s+/g, ' ').trim();
+    if (savedNorm !== liveNorm) {
+      if (turnAssistant && savedNorm && liveNorm.startsWith(savedNorm)) {
+        turnAssistant.text = liveStreamText;
+        turnAssistant.streaming = true;
+        lane.streamId = turnAssistant.id;
+      } else {
+        const item = { id: nextId(lane), type: 'assistant', text: liveStreamText, time: timeStr(), streaming: true };
+        lane.items.push(item);
+        lane.streamId = item.id;
+      }
+      lane.streamText = liveStreamText;
+    }
   }
   lane.timeline = Array.isArray(timelineEvents) ? [...timelineEvents] : [];
   // Restore the newest usage-bearing turn or compaction snapshot after the mutable lane is
@@ -929,6 +1056,15 @@ export function hydrateNativeLane(lane, saved, timelineEvents = []) {
     lane.tokens = { input: Number(lastUsage.usage.input_tokens), max: max > 0 ? max : lane.tokens.max };
   }
   lane.busy = hadLiveTurn;
+  // 保留忙碌的恢复来源(2026-11-27 review P2:重复加载清掉来源标志):
+  // hadLiveTurn 是 lane 自己的直播状态(发送/流式/工具在飞),切走再切回同一
+  // 会话时它保留的这份忙碌,可能本就是上一轮 loadSession 从后端恢复的
+  // (busyRestored=true)。无条件清掉后,loadSession 的 pending 分支见 lane
+  // 已忙便跳过重置,投影退回发送方通道——旧问答被当成当前轮,完成时间与
+  // 错误被清掉,待替换记录也绕过恢复通道的跳过保护。恢复来源随忙碌保留;
+  // lane 自己的发送/turn 事件(appendLocalUserMessage / chat:user_message /
+  // chat:turn_started)会把标志翻回 false,之后重复加载仍保持发送方通道。
+  lane.busyRestored = hadLiveTurn && lane.busyRestored === true;
   if (!lane.busy) lane.thinking = null;
   lane.hydrated = true;
   return lane;
@@ -945,6 +1081,7 @@ export function projectNativeLane(lane, sessionId, options = {}) {
   return projectDeepSeekConversation({
     chatItems: conversationItemsForMode(annotateAgentSpawnGroups(lane ? lane.items : [])),
     busy: Boolean(lane && lane.busy),
+    restoredBusy: Boolean(lane && lane.busyRestored),
     thinking: lane ? lane.thinking : null,
     tokens: lane ? lane.tokens : null,
     sessionId,
@@ -952,4 +1089,189 @@ export function projectNativeLane(lane, sessionId, options = {}) {
     language: options.language,
     modelServiceState: options.modelServiceState || null,
   });
+}
+
+/// loadSession 的 pending 查询忙碌恢复验收(2026-11-27 review P2:迟到的会话
+/// 状态可以在本轮结束后恢复忙碌;2026-11-28 review P2:会话级忙碌决定停止/
+/// 发送,轮次徽章单独归属;同日 review P2:同版本明确空闲清除查询恢复的
+/// 忙碌)。`get_pending_user_inputs` 返回的 busy 是查询采样
+/// 时刻的快照,完成事件与查询返回的先后不受约束——采样在本轮仍在飞、完成
+/// 事件先于查询返回时,迟到结果不得把同一会话再次设为忙碌(重新显
+/// 示「处理中」并阻挡下一次发送)。时间线读取有终态保护(timelineReadEpoch),
+/// 这份状态走独立写入路径,按状态版本验收:
+///   - 发起查询时的 `queryEpoch` 与当前 timelineReadEpoch 不一致:查询在途
+///     期间处理过 turn 生命周期事件(本/新轮终态、turn_started、本页发送),
+///     采样已过期;
+///   - 版本未前进的采样是后端对「会话仍在运行」的权威陈述,直接恢复会话级
+///     忙碌(停止入口/发送禁用),不要求 lane 时间线存在未配对开行——两次
+///     版本核对不一致时 loadConsistentNativeSession 省略时间线(空),此前按
+///     开行验收会让运行中的会话误显空闲并开放发送入口;
+///   - 轮次徽章的归属由投影侧时间线记录单独核对(restoredBusy 通道只在记录
+///     配到具体轮次时给该轮 running,projectDeepSeekConversation 的发送方
+///     覆盖对它关闭):时间线省略/读取失败时不给任何轮次套运行状态,旧问答
+///     的完成时间与错误原样保留;
+///   - 明确的空闲响应同样按版本验收(2026-11-28 review P2:查询恢复的忙碌
+///     在重开后无人清除):上一轮 loadSession 从查询恢复了忙碌、结束事件
+///     此后未到(事件丢失/投递缺口)时,重开的 pending 查询返回 busy=false
+///     却在函数入口被直接丢弃——查询恢复的忙碌没有结束事件可等,永远占着
+///     停止入口并拒绝发送。同一会话、同一状态版本(非迟到)的明确空闲是
+///     后端对「会话已结束」的权威陈述,清掉此前由查询恢复的忙碌
+///     (busyRestored=true 通道);状态版本已前进的空闲采样仍是过期快照,
+///     继续拦截。本地主动发起的忙碌(busyRestored=false 发送方通道)不受
+///     空闲响应清除——刚发送的轮次可能尚未登记进后端忙碌账目,采样无害
+///     假空闲不得掐断在飞发送;它的清除只归轮次终态事件。
+/// 返回是否恢复了忙碌(测试钉;空闲清除路径返回 false,状态以 lane 字段为准)。
+/// 挂起确认卡的还原与忙碌无关,调用方先行处理。
+export function restoreBusyFromPendingQuery(lane, pendingState, queryEpoch) {
+  if (!pendingState || !pendingState.busy) {
+    // 明确空闲:版本一致才清除查询恢复的忙碌(发送方通道与迟到采样除外)。
+    if (!pendingState || (lane.timelineReadEpoch || 0) !== queryEpoch) return false;
+    if (!lane.busy || lane.busyRestored !== true) return false;
+    lane.busy = false;
+    lane.busyRestored = false;
+    lane.thinking = null;
+    return false;
+  }
+  // 发送方通道的忙碌(本页发送/事件推进)不被迟到的查询改写来源标志。
+  if (lane.busy) return false;
+  if ((lane.timelineReadEpoch || 0) !== queryEpoch) return false;
+  lane.busy = true;
+  // 从后端恢复的忙碌不是发送方自己的通道:lane 的内容快照仍来自磁盘,
+  // 编辑重发的「待替换」记录在置位期间不得经 busy 通道配对(投影侧以
+  // restoredBusy 区分,2026-11-26 review 冷读窗口 b)。lane 自己的
+  // 发送/turn 事件会把本标记清回 false。
+  lane.busyRestored = true;
+  if (!lane.thinking || !lane.thinking.active) {
+    lane.thinking = { active: true, startedAt: Date.now(), phase: 'thinking', toolName: null };
+  }
+  return true;
+}
+
+// Completion/submit-failure refresh changes timeline only: live bubbles, composer
+// drafts, pending requests and control state remain owned by their original paths.
+function authoritativeTimelineCoversCurrentTurn(local, authoritative, turnAnchor) {
+  const localStarts = local.filter(event => event?.event === 'user_start');
+  const current = localStarts.at(-1);
+  if (!current && !turnAnchor) return true;
+  const incoming = authoritative.filter(event => event?.event === 'user_start').at(-1);
+  if (!incoming?.turn_id) return false;
+  const priorIds = new Set([...(turnAnchor?.knownStartIds || []), ...localStarts.slice(0, -1).map(event => event.turn_id)]);
+  if (priorIds.has(incoming.turn_id)) return false;
+  // submittedAt is captured before IPC. Event receipt time is deliberately not
+  // used: backend timing can precede a received native chat:turn_started event.
+  if (Number.isFinite(turnAnchor?.submittedAt)
+      && (!Number.isFinite(Number(incoming.timestamp)) || Number(incoming.timestamp) < turnAnchor.submittedAt)) return false;
+  const incomingTerminal = [...authoritative].reverse().find(event => event?.event === 'assistant_done' && event.turn_id === incoming.turn_id);
+  if (incomingTerminal?.model_rejection && (!current || current.turn_id !== incoming.turn_id)) {
+    // Local UI ids are generated here; persisted Rust ids are not ui_* ids.
+    // Unknown remote identity and a same-ms lower bound are insufficient.
+    const predecessors = [...priorIds].filter(id => id && !/^ui(?:_|-)/.test(String(id)));
+    const predecessor = predecessors.at(-1);
+    const starts = authoritative.filter(event => event?.event === 'user_start');
+    const positions = starts.map((event, index) => event.turn_id === predecessor ? index : -1).filter(index => index >= 0);
+    const orderedIdentity = Boolean(predecessor && positions.length === 1 && positions[0] < starts.length - 1);
+    const laterThanSubmission = Number.isFinite(turnAnchor?.submittedAt) && Number(incoming.timestamp) > turnAnchor.submittedAt;
+    if (!orderedIdentity && !laterThanSubmission) return false;
+  }
+  if (current && !priorIds.has(current.turn_id)
+      && local.some(event => event?.event === 'assistant_done' && event.turn_id === current.turn_id)
+      && !authoritative.some(event => event?.event === 'assistant_done' && event.turn_id === incoming.turn_id)) return false;
+  return true;
+}
+
+export async function refreshNativeTurnTimeline(lane, readTimeline, ownsLane) {
+  const token = lane.timelineReadToken = (lane.timelineReadToken || 0) + 1;
+  const epoch = lane.timelineReadEpoch || 0;
+  const latestStart = events => [...(events || [])].reverse().find(event => event?.event === 'user_start')?.turn_id || null;
+  const anchor = latestStart(lane.timeline);
+  let authoritative;
+  try { authoritative = await readTimeline(); } catch { return false; }
+  if (!ownsLane() || lane.timelineReadToken !== token || (lane.timelineReadEpoch || 0) !== epoch
+      || latestStart(lane.timeline) !== anchor || !Array.isArray(authoritative) || !authoritative.length) return false;
+  if (!authoritativeTimelineCoversCurrentTurn(lane.timeline, authoritative, lane.timelineTurnAnchor)) return false;
+  const terminals = new Map(authoritative.filter(event => event?.event === 'assistant_done').map(event => [event.turn_id, event]));
+  const starts = new Set(authoritative.filter(event => event?.event === 'user_start').map(event => event.turn_id));
+  if (lane.timeline.some(event => event?.event === 'assistant_done' && starts.has(event.turn_id) && !terminals.has(event.turn_id))) return false;
+  const latestCompletion = events => Math.max(0, ...events.filter(event => event?.event === 'assistant_done').map(event => Number(event.timestamp) || 0));
+  if (latestCompletion(lane.timeline) > latestCompletion(authoritative) + 5000) return false;
+  const local = new Map(lane.timeline.filter(event => event?.event === 'assistant_done').map(event => [event.turn_id, event]));
+  lane.timeline = authoritative.map(event => {
+    const previous = event?.event === 'assistant_done' && local.get(event.turn_id);
+    return previous ? { ...event, user_error: event.user_error || previous.user_error || null,
+      billing_notice: event.billing_notice || previous.billing_notice || null } : { ...event };
+  });
+  lane.timelineReadEpoch = (lane.timelineReadEpoch || 0) + 1;
+  return true;
+}
+
+// 代码页 loadSession 的快照选择(2026-11-28 review P2:读回旧正文时当前问题
+// 会消失,回答挂到上一问)。三段读取(正文 → 时间线 → 当时 revision)各自
+// 一致才构成投影依据;核对不一致时重读,两次都不可证时保留最新成功读取的
+// 正文(重读至少与首读一样新),省略无法核对的时间线——否则首份(更旧)快照
+// 重建条目会弄丢当前问题,当前回复的后续增量随之归到旧问题。
+// 正文带修订号而版本读取失败(命令抛错 → null)是「无法核对」而非「确实
+// 一致」,同样走重读管线;重读版本也失败时正文保留重读(最新成功读取),
+// 时间线省略。正文没有修订号(旧版后端,升级窗口)时保持既有放行——不因
+// 诊断缺席而丢配对。readRetry 只在需要重读时被调用。
+// 返回 { saved, timeline }(无法核对时 timeline 为空数组)。
+export async function loadConsistentNativeSession(saved, sessionTimeline, timelineRevision, readRetry) {
+  const savedRevision = saved && saved.transcript_revision;
+  const firstUsable = !savedRevision
+    || (timelineRevision != null && timelineReadConsistent(savedRevision, timelineRevision));
+  if (firstUsable) return { saved, timeline: Array.isArray(sessionTimeline) ? sessionTimeline : [] };
+  const retry = typeof readRetry === 'function' ? await readRetry() : null;
+  const retrySaved = retry && retry.saved;
+  const retryRevision = retry ? retry.revision : null;
+  const retryTimeline = Array.isArray(retry && retry.timeline) ? retry.timeline : [];
+  const retrySavedRevision = retrySaved && retrySaved.transcript_revision;
+  // 重读正文的修订号只可能 ≥ 首读(读取更晚):首读有而重读没有 = 重读的
+  // 版本读取失败,时间线无法核对 → 省略;正文仍取重读。重读正文没有修订号
+  // (旧版后端)时按缺修订号放行,时间线保留。
+  const retryUsable = !retrySavedRevision
+    || (retryRevision != null && timelineReadConsistent(retrySavedRevision, retryRevision));
+  if (retryUsable) return { saved: retrySaved || saved, timeline: retryTimeline };
+  return { saved: retrySaved || saved, timeline: [] };
+}
+
+/// loadSession 的正文提交(adopt)验收(2026-11-28 review P2:暖切回擦掉完整
+/// 回答)。正文读取在途期间轮次生命周期事件先到(chat:user_message /
+/// turn_started / 本地发送 / 终态,终态 bump 见 recordTurnCompleted,与批7
+/// 项2 同源)时,时间线通道已按 epoch 走 discard,但首读快照不含刚收到的
+/// 回答,直接重建条目仍会把它擦掉——正文提交也要服从较新的轮次状态:
+///   - 读取发起后 epoch 未变:直播状态没有推进,直接采用核对过的首读快照
+///     (不补读,不加 IPC);
+///   - epoch 已变:补读一次正文再验收。补读成功且期间无新推进 → 采用补读
+///     快照(至少与首读一样新,含已落盘的回答);
+///   - 补读期间又有推进(再次 bump):暖车道(已 hydrate,直播条目含完整
+///     历史)放弃重建——任何在途时点的快照都不得覆盖严格更新的直播条目;
+///     冷车道仍采用最新可得快照(展示层需要历史,sessionReady 依赖
+///     hydrated,后续权威刷新自愈);
+///   - 补读失败:如实上报(onRereadFailure),暖车道放弃重建(保留直播条目),
+///     冷车道退回首读快照(P3 登记:该次切换以错误提示收场,内容为最近
+///     一次成功读取)。
+/// 返回 { saved, skip, aborted }:aborted=true 时调用方整单作废;skip=true
+/// 时跳过 hydrateNativeLane(时间线通道本就是 discard,直播状态原样保留)。
+export async function resolveNativeHydrationSnapshot(lane, laneEpochAtReadStart, consistentSaved, io) {
+  const epochAtAdopt = lane.timelineReadEpoch || 0;
+  if (epochAtAdopt === laneEpochAtReadStart) {
+    return { saved: consistentSaved, skip: false, aborted: false };
+  }
+  let rereadSaved = null;
+  let rereadError = null;
+  try {
+    rereadSaved = await io.reread();
+  } catch (err) {
+    rereadError = err;
+  }
+  if (!io.isCurrent()) return { saved: null, skip: true, aborted: true };
+  if (rereadError) {
+    if (typeof io.onRereadFailure === 'function') io.onRereadFailure(rereadError);
+    if (lane.hydrated === true) return { saved: null, skip: true, aborted: false };
+    return { saved: consistentSaved, skip: false, aborted: false };
+  }
+  if ((lane.timelineReadEpoch || 0) !== epochAtAdopt) {
+    if (lane.hydrated === true) return { saved: null, skip: true, aborted: false };
+    return { saved: rereadSaved || consistentSaved, skip: false, aborted: false };
+  }
+  return { saved: rereadSaved || consistentSaved, skip: false, aborted: false };
 }

@@ -1,4 +1,4 @@
-import React, { useCallback, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import React, { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import { FileTypeIcon } from '../../components/files/FileTypeIcon.jsx';
 import { StatusDot } from '../../components/StatusDot.jsx';
@@ -211,18 +211,18 @@ function turnWaitingAttention(turn) {
   return { waitingPermission, waitingInput, waitingAttention: waitingPermission || waitingInput };
 }
 
-// Internal-only: the only consumer is LiveConversationActivityIndicator below.
-function ConversationActivityIndicator({
+// ChatView 与 CodexAcpView 的 LiveConversationActivityIndicator 仍跨文件消费此
+// 组件,保持模块表面导出(Community 端为文件内私有)。
+export function ConversationActivityIndicator({
   turn,
-  now = 0,
+  now,
   onRequestAttention,
   className = '',
   copy,
 }) {
   const c = conversationCopy(copy);
-  // elapsedMs falls back to Date.now() when now=0; reading the current time during render only displays elapsed time and does not feed state derivation.
   // eslint-disable-next-line react-hooks/purity -- elapsed time is a display value that naturally drifts over time; re-rendering is driven by the parent's polling of now
-  const nowMs = now || Date.now();
+  const activityNow = now ?? Date.now();
   if (!turn || turn.status !== 'running') return null;
   const { waitingPermission, waitingInput, waitingAttention } = turnWaitingAttention(turn);
   const label = waitingPermission
@@ -235,7 +235,7 @@ function ConversationActivityIndicator({
       {waitingAttention
         ? <span className="w-2 h-2 rounded-full bg-amber-500 animate-pulse" />
         : <span className="w-3 h-3 rounded-full border-2 border-current/20 border-t-current animate-spin" />}
-      <span>{label} · {c.elapsed(elapsedMs(turn.startedAt, null, nowMs))}</span>
+      <span>{label} · {c.elapsed(elapsedMs(turn.startedAt, null, activityNow))}</span>
     </>
   );
   const sharedClass = `h-6 flex items-center gap-2 px-1 text-[12px] ${
@@ -366,12 +366,11 @@ function CommandExecutionItem({ item, now, copy }) {
   const detailsId = useId();
   const countHint = details.commandCount > 1 ? ` · ${c.segments(details.commandCount)}` : '';
   const duration = c.elapsed(elapsedMs(item.startedAt, item.completedAt, now));
-  const exitHint = details.exitCode == null ? '' : ` · exit ${details.exitCode}`;
   const outcome = state === 'running'
     ? `${c.running} · ${duration}`
     : state === 'failed'
-      ? `${c.executionFailed}${exitHint}`
-      : `${c.executionFinished}${exitHint} · ${duration}`;
+      ? `${c.executionFailed}${details.exitCode == null ? '' : ` · exit ${details.exitCode}`}`
+      : `${c.executionFinished}${details.exitCode == null ? '' : ` · exit ${details.exitCode}`} · ${duration}`;
   return (
     <div className={`rounded-xl border ${state === 'failed' ? 'border-red-500/20' : 'border-black/[0.05] dark:border-white/[0.07]'} bg-white/45 dark:bg-white/[0.015]`}>
       <CompactItemRow icon={<Terminal size={13} />} title={localizedSemanticLabel(details.summary, c)}
@@ -407,11 +406,11 @@ function SearchToolItem({ item, now, onOpenExternal, copy }) {
   const query = details.query || tool.title || c.webContent;
   const toolName = String(tool.name || '').trim() || 'web_search';
   const queryLabel = query.length > 48 ? `${query.slice(0, 48)}…` : query;
-  const resultLabel = details.count == null
-    ? details.results.length
+  const resultLabel = details.count != null
+    ? c.results(details.count)
+    : details.results.length
       ? c.recognizedResults(details.results.length)
-      : c.returnedResults
-    : c.results(details.count);
+      : c.returnedResults;
   const sourceLabel = localizedSemanticLabel(details.source, c);
   const meta = state === 'running'
     ? `${queryLabel} · ${sourceLabel} · ${c.inProgress} · ${duration}`
@@ -429,7 +428,7 @@ function SearchToolItem({ item, now, onOpenExternal, copy }) {
             <div className="mt-2 divide-y divide-black/[0.05] dark:divide-white/[0.06]">
               {details.results.slice(0, 5).map((result, index) => {
                 let domain = '';
-                try { domain = new URL(result.url).hostname.replace(/^www\./, ''); } catch { /* invalid URL: don't show the domain */ }
+                try { domain = new URL(result.url).hostname.replace(/^www\./, ''); } catch (_) {}
                 return (
                   <button
                     key={result.url}
@@ -479,17 +478,16 @@ function FetchToolItem({ item, now, onOpenExternal, copy }) {
   const visualState = responseWarning && state !== 'failed' ? 'warning' : state;
   const duration = c.elapsed(elapsedMs(item.startedAt, item.completedAt, now));
   const toolName = String(tool.name || '').trim() || 'fetch_url';
-  const statusLabel = details.status == null
-    ? state === 'failed'
+  const statusLabel = details.status != null
+    ? `HTTP ${details.status}`
+    : state === 'failed'
       ? c.requestFailed
-      : c.returned
-    : `HTTP ${details.status}`;
+      : c.returned;
   const targetLabel = localizedSemanticLabel(details.target, c);
   const contentTypeLabel = localizedSemanticLabel(details.contentTypeLabel, c);
-  const truncatedHint = details.truncated ? ` · ${c.contentTruncated}` : '';
   const meta = state === 'running'
     ? `${targetLabel} · ${c.inProgress} · ${duration}`
-    : `${targetLabel} · ${statusLabel} · ${contentTypeLabel}${truncatedHint}`;
+    : `${targetLabel} · ${statusLabel} · ${contentTypeLabel}${details.truncated ? ` · ${c.contentTruncated}` : ''}`;
   return (
     <div className={`rounded-xl border ${
       state === 'failed'
@@ -555,23 +553,18 @@ function GenericToolItem({ item, now, onOpenResource, copy }) {
   const detailsId = useId();
   const duration = c.elapsed(elapsedMs(item.startedAt, item.completedAt, now));
   const label = item.type === 'file_change' ? c.fileChange : (tool.kind || c.tool);
-  const stateLabel = state === 'running'
-    ? `${c.inProgress} · ${duration}`
-    : state === 'failed'
-      ? c.failed
-      : `${c.executionFinished} · ${duration}`;
   const resources = toolWorkspaceResources(tool);
   return (
     <div className="rounded-xl border border-black/[0.05] dark:border-white/[0.07] bg-white/45 dark:bg-white/[0.015]">
       <CompactItemRow icon={<Wrench size={13} />} title={localizedSemanticLabel(tool.title || label, c)}
-        meta={`${label} · ${stateLabel}`}
+        meta={`${label} · ${state === 'running' ? `${c.inProgress} · ${duration}` : state === 'failed' ? c.failed : `${c.executionFinished} · ${duration}`}`}
         status={state} open={open} controlsId={detailsId}
         onToggle={() => setOpen(value => !value)} />
       <WorkspaceResourceButtons resources={resources} onOpenResource={onOpenResource} />
       {open && (
         <div id={detailsId} data-testid="conversation-compact-item-content" className="px-3 pb-3 border-t border-black/[0.05] dark:border-white/[0.06]">
           <StructuredValue label={c.arguments} value={tool.rawInput} />
-          <StructuredValue label={c.result} value={tool.rawOutput == null ? tool.content : tool.rawOutput} />
+          <StructuredValue label={c.result} value={tool.rawOutput != null ? tool.rawOutput : tool.content} />
         </div>
       )}
     </div>
@@ -621,12 +614,13 @@ function ToolGroup({ group, now, renderToolItem, onOpenExternal, onOpenResource,
   }
   const failed = failedCount > 0;
   const runningLabel = runningToolLabel(runningItem, c);
-  const runningSuffix = runningLabel ? ` · ${runningLabel}` : '';
-  const leadLabel = running ? `${c.executing}${runningSuffix}` : c.executionSteps;
-  const failedSuffix = failedCount ? ` · ${c.failedItems(failedCount)}` : '';
-  const summary = `${leadLabel} · ${c.items(items.length)}${failedSuffix}`;
+  const summary = `${running ? `${c.executing}${runningLabel ? ` · ${runningLabel}` : ''}` : c.executionSteps} · ${c.items(items.length)}${
+    failedCount ? ` · ${c.failedItems(failedCount)}` : ''
+  }`;
   const [open, setOpen] = useState(running);
-  const expanded = running || open;
+  useEffect(() => {
+    if (running) setOpen(true);
+  }, [running]);
   const detailsId = useId();
   const hasDetails = items.length > 0;
   const resources = collectToolWorkspaceResources(items);
@@ -634,15 +628,15 @@ function ToolGroup({ group, now, renderToolItem, onOpenExternal, onOpenResource,
     <div className="min-w-0 max-w-full">
       <button type="button" onClick={() => setOpen(value => !value)}
         data-testid="conversation-tool-group-summary"
-        aria-expanded={hasDetails ? Boolean(expanded) : undefined}
-        aria-controls={hasDetails && expanded ? detailsId : undefined}
+        aria-expanded={hasDetails ? Boolean(open) : undefined}
+        aria-controls={hasDetails && open ? detailsId : undefined}
         className="w-full min-w-0 h-9 overflow-hidden px-1 flex items-center gap-2 text-left text-[12px] text-gray-500 dark:text-gray-400 hover:text-gray-800 dark:hover:text-gray-200">
         <StatusDot tone={failed ? 'fail' : running ? 'run' : 'idle'} />
         <span className="min-w-0 flex-1 truncate">{summary}</span>
-        <ChevronDown size={13} className={`shrink-0 transition-transform ${expanded ? 'rotate-180' : ''}`} />
+        <ChevronDown size={13} className={`shrink-0 transition-transform ${open ? 'rotate-180' : ''}`} />
       </button>
       <WorkspaceResourceButtons resources={resources} onOpenResource={onOpenResource} />
-      {expanded && hasDetails && (
+      {open && hasDetails && (
         <div id={detailsId} data-testid="conversation-tool-group-content" className="min-w-0 max-w-full ml-3 pl-3 border-l border-black/[0.06] dark:border-white/[0.08] space-y-1.5 pb-1">
           {items.map(item => (
             <ToolItem
@@ -865,17 +859,6 @@ function isEqualConversationValue(left, right) {
   return true;
 }
 
-// Regenerate re-sends the raw turn text through editLastTurn, which has no
-// attachments surface: a turn carrying an attachment marker line would drop
-// its files and resend the marker as literal body text, and empty text has
-// nothing to re-send. Neither renders a retry control.
-function retryHandlerForTurn(onRetry, turn) {
-  const userText = String(turn.userText || '');
-  const retryable = typeof onRetry === 'function' && !!userText.trim()
-    && splitAttachmentLine(userText).attachments.length === 0;
-  return retryable ? () => onRetry(turn) : undefined;
-}
-
 /**
  * @param {Record<string, unknown>} prev - previous props
  * @param {Record<string, unknown>} next - next props
@@ -893,6 +876,17 @@ function areConversationTurnPropsEqual(prev, next) {
     if (!Object.is(prev[key], next[key])) return false;
   }
   return true;
+}
+
+// Regenerate re-sends the raw turn text through editLastTurn, which has no
+// attachments surface: a turn carrying an attachment marker line would drop
+// its files and resend the marker as literal body text, and empty text has
+// nothing to re-send. Neither renders a retry control.
+function retryHandlerForTurn(onRetry, turn) {
+  const userText = String(turn.userText || '');
+  const retryable = typeof onRetry === 'function' && !!userText.trim()
+    && splitAttachmentLine(userText).attachments.length === 0;
+  return retryable ? () => onRetry(turn) : undefined;
 }
 
 // Aux-chat quote chips inside a user bubble (selected-text quoting).
@@ -918,6 +912,7 @@ function ConversationUserQuotes({ quotes, hasBody }) {
 function ConversationTurnView({
   turn,
   virtualized = false,
+  sessionId,
   onRetry,
   now,
   pendingByTool = EMPTY_PENDING_BY_TOOL,
@@ -960,6 +955,8 @@ function ConversationTurnView({
   // field, so this stays dead code for them.
   const userQuotes = Array.isArray(turn.userQuotes) ? turn.userQuotes : [];
   const assistantAvailable = assistantResponseAvailable(turn);
+  const userErrorTitle = turn.userError?.title;
+  const userErrorMessage = turn.userError?.message;
   // Footer/visibility: a turn with no assistant content must not render an
   // avatar-only row. Live repro: a steered message sandwiched between two
   // consecutive injections has no items of its own — the unconditional avatar
@@ -1060,6 +1057,8 @@ function ConversationTurnView({
               <AssistantMessageActions
                 resolveText={() => assistantResponseText(turn)}
                 copy={c}
+                sessionId={sessionId}
+                turnId={turn.lifecycleKnown ? turn.id : null}
                 onRetry={retryHandler}
               />
             )}
@@ -1078,12 +1077,12 @@ function ConversationTurnView({
                   {/* Dual theme: light uses a white card with gray text; dark: keeps the dark glass style. */}
                   <div className="w-fit max-w-[640px] rounded-[22px] bg-white/85 ring-1 ring-black/5 dark:bg-[rgba(38,38,42,0.78)] dark:ring-0 px-4 py-3 text-[13px] shadow-[0_16px_48px_rgba(0,0,0,0.10),inset_0_1px_0_rgba(255,255,255,0.06)] dark:shadow-[0_16px_48px_rgba(0,0,0,0.24),inset_0_1px_0_rgba(255,255,255,0.06)] backdrop-blur-2xl">
                     <div className="flex items-start gap-3">
-                      <span className="mt-0.5 inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-red-500/10 text-red-600 dark:bg-[rgba(255,105,97,0.16)] dark:text-[#ff9f9a]">
+                      <span className={`mt-0.5 inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full ${walletTurnCompleted ? 'bg-amber-500/10 text-amber-600 dark:bg-amber-400/15 dark:text-amber-300' : 'bg-red-500/10 text-red-600 dark:bg-[rgba(255,105,97,0.16)] dark:text-[#ff9f9a]'}`}>
                         <AlertTriangle className="h-4 w-4" />
                       </span>
                       <div className="min-w-0 flex-1">
-                        <div className="leading-5 font-semibold text-gray-900 dark:text-[rgba(255,255,255,0.94)]">{turn.userError.title}</div>
-                        <div className="mt-1.5 leading-5 text-gray-600 dark:text-[rgba(255,255,255,0.72)]">{turn.userError.message}</div>
+                        <div className="leading-5 font-semibold text-gray-900 dark:text-[rgba(255,255,255,0.94)]">{userErrorTitle}</div>
+                        <div className="mt-1.5 leading-5 text-gray-600 dark:text-[rgba(255,255,255,0.72)]">{userErrorMessage}</div>
                       </div>
                     </div>
                     {turn.userError.technicalDetail && (
@@ -1095,6 +1094,7 @@ function ConversationTurnView({
                   </div>
                 </div>
               ) : turn.error && <span className="text-[11px] text-red-500">{turn.error}</span>}
+
             </>}
           </AssistantMessageFooter>}
         </div>
@@ -1118,9 +1118,8 @@ function ConversationTurnView({
 export const ConversationTurn = React.memo(ConversationTurnView, areConversationTurnPropsEqual);
 
 /**
- * @param {HTMLElement | null} timelineElement - the virtual timeline container
- * @param {HTMLElement | null} scrollElement - the caller-owned scroll viewport
- * @returns {number} the timeline's offset from the top of the scroll content
+ * @param {HTMLElement | null} timelineElement
+ * @param {HTMLElement | null} scrollElement
  */
 function conversationTimelineScrollMargin(timelineElement, scrollElement) {
   if (!timelineElement || !scrollElement) return 0;
@@ -1129,14 +1128,8 @@ function conversationTimelineScrollMargin(timelineElement, scrollElement) {
   return Math.max(0, timelineRect.top - scrollRect.top + scrollElement.scrollTop);
 }
 
-// `sessionId` only scopes virtual row keys and re-measurement; it is not a
-// ConversationTurn prop. `scrollElementRef` opts a caller into virtualization,
-// `followOutputRef` is the caller's "stick to bottom" flag, and
-// `renderBeforeTurn` renders boundary chrome (e.g. rewind chips) inside the
-// same row as the turn it precedes so measurement stays consistent.
 export function ConversationTimeline({
   turns = EMPTY_TURNS,
-  sessionId,
   scrollElementRef,
   busy = false,
   turnGapPx = DEFAULT_CONVERSATION_ROW_GAP_PX,
@@ -1158,26 +1151,25 @@ export function ConversationTimeline({
   const measuredLiveTailRef = useRef({ key: '', height: 0 });
   const timelineRef = useRef(null);
   const [scrollMargin, setScrollMargin] = useState(0);
-  const conversationKey = sessionId || turns[0]?.id || 'conversation';
+  const conversationKey = props.sessionId || turns[0]?.id || 'conversation';
   const getScrollElement = useCallback(
     () => scrollElementRef?.current || null,
     [scrollElementRef],
   );
   const getItemKey = useCallback(
-    /** @param {number} index - virtual history row index */
+    /** @param {number} index */
     index => `${conversationKey}:${historyTurns[index]?.id || index}`,
     [conversationKey, historyTurns],
   );
   const estimateRowSize = useCallback(
-    /** @param {number} index - virtual history row index */
+    /** @param {number} index */
     index => {
       const measured = measuredLiveTailRef.current;
       return measured.key === getItemKey(index) ? measured.height : CONVERSATION_ROW_ESTIMATE_PX;
     },
     [getItemKey],
   );
-  // TanStack Virtual owns row memoization and measurement; the "use no memo"
-  // directive above keeps React Compiler from compiling this timeline.
+  // oxlint-disable-next-line react/incompatible-library -- TanStack Virtual owns row memoization and measurement; React Compiler must leave this timeline uncompiled.
   // eslint-disable-next-line react-hooks/incompatible-library -- see the note above
   const virtualizer = useVirtualizer({
     enabled: virtualized,
@@ -1195,14 +1187,11 @@ export function ConversationTimeline({
     initialOffset: () => getScrollElement()?.scrollTop ?? 0,
   });
 
-  // The live tail and its later history row share one React key, so when the
-  // running turn completes React keeps the same DOM element and subtree. Its
-  // last measured height seeds the row estimate to avoid a scroll jump.
   const liveTailKey = liveTurn ? `${conversationKey}:${liveTurn.id || liveTurnIndex}` : '';
   useLayoutEffect(() => {
-    if (!virtualized || !liveTailKey) return;
+    if (!virtualized || !liveTailKey) return undefined;
     const element = liveTailElementRef.current;
-    if (!element) return;
+    if (!element) return undefined;
     const rememberSize = () => {
       const height = element.getBoundingClientRect().height;
       if (height > 0) measuredLiveTailRef.current = { key: liveTailKey, height };
@@ -1216,10 +1205,10 @@ export function ConversationTimeline({
   }, [liveTailKey, virtualized]);
 
   useLayoutEffect(() => {
-    if (!virtualized) return;
+    if (!virtualized) return undefined;
     const scrollElement = getScrollElement();
     const timelineElement = timelineRef.current;
-    if (!scrollElement || !timelineElement) return;
+    if (!scrollElement || !timelineElement) return undefined;
     const refreshScrollMargin = () => {
       const nextMargin = conversationTimelineScrollMargin(timelineElement, scrollElement);
       setScrollMargin(current => Math.abs(current - nextMargin) < 0.5 ? current : nextMargin);
@@ -1239,12 +1228,12 @@ export function ConversationTimeline({
       layoutObserver?.disconnect();
       window.removeEventListener('resize', refreshScrollMargin);
     };
-  }, [getScrollElement, sessionId, virtualized, virtualizer]);
+  }, [getScrollElement, props.sessionId, virtualized, virtualizer]);
 
   useLayoutEffect(() => {
-    if (!virtualized) return;
+    if (!virtualized) return undefined;
     const scrollElement = getScrollElement();
-    if (!scrollElement || followOutputRef?.current !== true) return;
+    if (!scrollElement || followOutputRef?.current !== true) return undefined;
     // A long session initially has estimated rows only. Re-stick during the first two layout
     // frames while the bottom range mounts and is measured; otherwise the first estimated
     // scrollHeight can expose the middle of the transcript before the caller's follower runs.
@@ -1266,7 +1255,7 @@ export function ConversationTimeline({
       window.cancelAnimationFrame(firstFrame);
       window.cancelAnimationFrame(secondFrame);
     };
-  }, [followOutputRef, getScrollElement, historyTurns.length, sessionId, virtualized]);
+  }, [followOutputRef, getScrollElement, historyTurns.length, props.sessionId, virtualized]);
 
   // Switching conversations reuses the virtualizer instance while row keys are
   // sessionId-prefixed, so measured sizes from the previous conversation would
@@ -1289,7 +1278,6 @@ export function ConversationTimeline({
         {turns.map((turn, index) => (
           <React.Fragment key={turn.id}>
             {renderBeforeTurn?.(turn, index)}
-            {/* Regenerate targets the newest turn only, so older turns never render a retry control. */}
             <ConversationTurn
               turn={turn}
               {...turnProps}

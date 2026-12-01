@@ -107,8 +107,8 @@ function emptyTurn(id) {
 function normalizeTurnStatus(status, completed) {
   const normalized = String(status || '').toLowerCase();
   if (normalized === 'completed') return 'Completed';
-  if (['failed', 'send_error', 'refused'].includes(normalized)) return 'Failed';
-  if (['interrupted', 'cancelled', 'canceled'].includes(normalized)) return 'Interrupted';
+  if (normalized === 'failed' || normalized === 'send_error' || normalized === 'refused') return 'Failed';
+  if (normalized === 'interrupted' || normalized === 'cancelled' || normalized === 'canceled') return 'Interrupted';
   if (normalized === 'limitreached' || normalized === 'limit_reached') return 'LimitReached';
   return completed ? String(status || 'Completed') : 'incomplete';
 }
@@ -136,6 +136,7 @@ export function timelineUserError(event, options = {}) {
     : '';
   return helper.build(error, {
     language: options.language,
+    modelServiceState: options.modelServiceState,
     providerLabel,
   });
 }
@@ -172,7 +173,7 @@ export function pairDeepSeekTimeline(events = [], options = {}) {
     if (!record) {
       record = {
         id,
-        turnIndex: Number.isSafeInteger(event.ui_turn_index) ? event.ui_turn_index : null,
+        turnIndex: Number.isInteger(event.ui_turn_index) ? event.ui_turn_index : null,
         startedAt: null,
         completedAt: null,
         status: 'incomplete',
@@ -180,13 +181,42 @@ export function pairDeepSeekTimeline(events = [], options = {}) {
         error: null,
         userError: null,
         usage: null,
+            liveTurn: false,
+        messageIndex: null,
+        anchorPendingReplacement: false,
       };
       byId.set(id, record);
       records.push(record);
     }
     if (event.event === 'user_start') {
       record.startedAt = Number(event.timestamp || 0) || event.ts || null;
-      if (Number.isSafeInteger(event.ui_turn_index)) record.turnIndex = event.ui_turn_index;
+      if (Number.isInteger(event.ui_turn_index)) record.turnIndex = event.ui_turn_index;
+      // Rust 读取接口在引擎 turn 仍在飞时打的传输层标记:无终态 ≠ 已中断。
+      // 重载后的客户端 / 未亲见 turn 开始的查看方 busy=false,没有这个标记
+      // 就会把在飞轮次误渲染成「已中断」徽章(2026-11-23 实证:浏览器后台
+      // 标签被卸载,回前台重载后假中断,turn 实际还在跑)。
+      record.liveTurn = event.live === true;
+      // 随 live 标记一起下发的锚点:本轮用户消息在会话记录里的下标,与用户
+      // 气泡的 messageIndex、附件账本的 message_index 是同一个键。Rust 侧是
+      // u64,负数只会来自畸形输入——按没有锚点处理,否则下界匹配会命中第一条
+      // 带下标的气泡。已在 assistant_done 采纳过持久化锚点的记录不回退:
+      // 事件按时间戳排序,迟到写入的 user_start(落盘晚于 done)不得抹掉
+      // 已成立的锚点。
+      if (record.messageIndex == null) {
+        record.messageIndex = Number.isSafeInteger(event.message_index) && event.message_index >= 0
+          ? event.message_index
+          : null;
+      }
+      // 编辑重发的「待替换」标志:锚点指向被替换的旧消息,替换内容尚未落盘
+      // (登记→快照保存窗口)。置位期间冷加载读取方的内容快照仍是旧问题,
+      // 锚点/位置配对都会把旧问答套上新轮次的 running 状态——配对在下方
+      // assign 阶段被禁用,替换落盘后(Rust 在提交发布处清除标志)恢复。
+      // 只增不减(2026-11-28 review 低):事件按时间戳排序,时钟回拨时同一
+      // 轮的失败终态行(带持久化标志)先于不带该键的开始行到达,此前的赋值
+      // 会把已读到的正向标记清掉,记录经终态锚点把失败/错误/完成时间套到
+      // 旧问答上。开始行读取面只在在飞 live 行携带该键,对已收口记录不可能
+      // 合法地证伪终态行已证实的状态。
+      if (event.anchor_pending_replacement === true) record.anchorPendingReplacement = true;
     } else {
       record.completedAt = Number(event.timestamp || 0) || event.ts || null;
       record.rawStatus = String(event.status || '');
@@ -194,35 +224,215 @@ export function pairDeepSeekTimeline(events = [], options = {}) {
       record.error = timelineDisplayError(event.error, options);
       record.userError = timelineUserError(event, options);
       record.usage = timelineUsage(event.usage);
+      // 终态行持久化的锚点(2026-11-26 review 指控 1):live 行的锚点是传输层
+      // 标记,终态一到就消失;Rust 侧现在把绑定过的下标写进 assistant_done,
+      // 已收口记录——包括被编辑重发替换的旧尝试——重载后仍按锚点精确配对,
+      // 不再跌进尾部对齐把历史徽章整体错位。live 行已带同值时以它为准。
+      if (record.messageIndex == null) {
+        record.messageIndex = Number.isSafeInteger(event.message_index) && event.message_index >= 0
+          ? event.message_index
+          : null;
+      }
+      // 终态行持久化的「待替换」标志(2026-11-27 review P2:重开会话把未保存
+      // 编辑的失败归到旧问答):收口时标志仍在,说明替换从未被确认保存——该
+      // 记录的锚点指向的槽位仍是旧问答。开始记录此时已收口、不再是 live 行,
+      // 其读取行不带该键(Rust 解析丢弃 user_start 行的磁盘键,注册表推导只
+      // 作用于在飞 live 行),只从开始记录读取会漏掉失败终态上的信号,冷打开
+      // 把失败/错误/完成时间经锚点套到旧问答上。只增不减:事件按时间戳排序,
+      // 迟到写入的开始行不得抹掉终态已证实的待替换状态。
+      if (event.anchor_pending_replacement === true) {
+        record.anchorPendingReplacement = true;
+      }
     }
   }
   // send_error 发生在消息被 engine 接纳之前，不对应可见的用户 Turn。
   return records.filter(record => record.startedAt && record.rawStatus.toLowerCase() !== 'send_error');
 }
 
+/**
+ * 冷打开的两段读取(会话内容 / timing 时间线)一致性判定。
+ *
+ * 桌面先 load_session 再 get_session_timeline,Web 与原生代码页各自并行读
+ * 两份数据;两读之间若正好保存了内容(编辑重发的替换落盘、追加保存),时间
+ * 线记录的锚点/位置配对会命中旧内容快照——旧问答收到新轮次的 live 标记
+ * (2026-11-26 review 冷读窗口)。两段读取各带读取时刻的 transcript
+ * revision(load_session 回传 `transcript_revision` / 时间线读取后经
+ * 版本核对命令取当时值——开源树无此命令,核对回路已退为单读),不一致即该对读取不构成一致
+ * 的投影依据。任一侧缺 revision(旧缓存、读取失败)时按一致处理:守门只在
+ * 两侧都能证明时生效,不因诊断数据缺席而丢配对。
+ */
+export function timelineReadConsistent(snapshotRevision, readRevision) {
+  const snapshot = String(snapshotRevision || '');
+  const read = String(readRevision || '');
+  if (!snapshot || !read) return true;
+  return snapshot === read;
+}
+
+// Where a record's own turn sits in `userTurns`, or -1 when the record does
+// not name one. The frontend-synthesized `ui_turn_index` (the sender's bridge
+// stamps it on turns it witnessed) wins. A record without a usable one falls
+// back to its transport anchor — the transcript message index Rust sends on
+// the read surface, the same key the user bubbles carry as `messageIndex`
+// (today only live records carry one). It is what makes a reloaded viewer
+// work: it has no indexes at all, and the timeline can hold more records than
+// visible turns (an edit-resend, a retry or a rewind all leave stale pairs
+// behind), which is exactly where the positional fallback below would drop
+// the live record as surplus.
+//
+// The anchor is a lower bound, not an exact position: the sender binds the
+// transcript length it sees BEFORE the send, and the engine may append
+// runtime-owned user-role messages ahead of the user message (a shell
+// completion flush, a `<context_update>`, the Operate contract ahead of a
+// session's first Operate turn); they are persisted but never projected, so
+// the user bubble lands at anchor + k. The first bubble at or past the
+// anchor is the turn's own — the sender's optimistic bubble sits exactly on
+// it, a reloaded transcript k slots later. An anchor past every loaded
+// bubble means the live message is not in the transcript snapshot yet (the
+// transcript is read before the timeline): nothing to pair here.
+function indexedTurnIndex(record, userTurns) {
+  return Number.isSafeInteger(record.turnIndex) && userTurns[record.turnIndex]
+    ? record.turnIndex
+    : -1;
+}
+
+function pairedTurnIndex(record, userTurns) {
+  const indexed = indexedTurnIndex(record, userTurns);
+  if (indexed >= 0) {
+    return indexed;
+  }
+  if (Number.isSafeInteger(record.messageIndex)) {
+    return userTurns.findIndex(turn => (
+      turn.userItem
+      && Number.isSafeInteger(turn.userItem.messageIndex)
+      && turn.userItem.messageIndex >= record.messageIndex
+    ));
+  }
+  return -1;
+}
+
+// A turn whose record is open and still in flight: running, with the record's
+// real start time and no terminal. Whatever an earlier record left on the
+// same turn (an edit-resend re-stamps the same index) must not survive as a
+// stale completion, error or usage under a running badge.
+function markTurnRunning(turn, record) {
+  Object.assign(turn, {
+    id: record.id,
+    status: 'running',
+    startedAt: record.startedAt,
+    completedAt: null,
+    error: null,
+    userError: null,
+    usage: null,
+    lifecycleKnown: true,
+  });
+}
+
 // Attach timing-record lifecycles to the projected turns. Kept standalone so
 // the projection itself stays under the cognitive-complexity budget.
-//   - Primary pairing matches record.turnIndex against admitted user turns
-//     (steered mid-turn injections are excluded upstream: they logged no
-//     user_start of their own and must not consume a record). While the
-//     session is busy, a record without a terminal is merely in flight — skip
-//     it AND consume it so the trailing fallback cannot re-attach it (live
-//     repro: a steered continuation badged the admitted turn "interrupted"
-//     although its own response segment had already finished).
+//   - Primary pairing puts a record on its own turn (`pairedTurnIndex`: the
+//     frontend-synthesized index, else the record's message-index anchor).
+//     Steered mid-turn injections are excluded upstream: they logged no
+//     user_start of their own and must not consume a record. While the session
+//     is busy — or the record carries the authoritative live flag (Rust marks
+//     the open user_start while the engine turn is still running) — a record
+//     without a terminal is merely in flight: skip the terminal assignment AND
+//     consume it so the trailing fallback cannot re-attach it (live repro: a
+//     steered continuation badged the admitted turn "interrupted" although its
+//     own response segment had already finished). For a non-busy viewer (web
+//     page reloaded mid-turn, or the message was sent from another client)
+//     there is no busy override, so the live turn is explicitly rendered
+//     running — never as the interrupted orphan badge.
+//   - An anchor-matched live turn is never offered to the positional fallback
+//     a second time. While busy the claimed turn keeps `lifecycleKnown: false`
+//     (the busy override owns its status), so it is tracked separately:
+//     `unassignedTurns` alone would hand it to the fallback, and with
+//     unindexed closed rows present the tail-aligned pairing would shift every
+//     history badge one turn late (a viewer that reloaded mid-turn and then
+//     turned busy). An INDEX-matched open row deliberately keeps the
+//     long-standing behavior — see the claim site below.
 //   - The trailing fallback pairs leftovers positionally; with more records
 //     than turns the surplus is record noise (a parked-steer resume
 //     continuation whose assistant_done attached to the original turn id), so
 //     prefer records that actually carry a terminal.
 function assignDeepSeekTimelines(userTurns, timelineEvents, busy, options) {
   const timeline = pairDeepSeekTimeline(timelineEvents, options);
+  // 恢复的忙碌(从后端 pending 状态还原的 lane.busy)不是发送方自己的通道:
+  // 它的内容快照仍来自磁盘,编辑重发的「待替换」记录若照常走 busy 通道,
+  // 会绕过非 busy 冷加载已有的跳过保护,把旧问答套上新轮次的身份
+  // (2026-11-26 review 指控冷读窗口 b)。发送方自己的通道(乐观气泡已替换
+  // 该槽位内容)不受影响——调用方以 restoredBusy 区分两种忙碌。
+  const pendingReplacementGated = !busy || options.restoredBusy === true;
   const assigned = new Set();
+  const claimedTurns = new Set();
+  // 锚点(持久化 message_index)在主配对命中的最大 Turn 下标:锚定主张落在
+  // 未认领池之外(更靠后的槽位)时,池内多出的记录按「紧邻其替换者的被替换
+  // 尝试」取 surplus(见下方 surplusAtTail,2026-11-26 review 指控混合历史 a)。
+  let anchoredClaimMaxTurn = -1;
+  // 池外带锚且已收口的主张(2026-11-28 review 指控 4):冗余沉向是否可证由此
+  // 判定(见下方 surplusAtTail 取向处)。
+  let anchoredClosedClaimMaxTurn = -1;
   for (const record of timeline) {
-    if (!Number.isSafeInteger(record.turnIndex) || !userTurns[record.turnIndex]) continue;
-    if (busy && record.status === 'incomplete') {
+    // 编辑重发的「待替换」记录(2026-11-26 review 指控 2):锚点指向的位置在
+    // 读取方的内容快照里仍是旧问题——非 busy 的冷加载按锚点命中旧问答后会把
+    // 它套上新轮次的 running 状态。置位期间不参与主配对,也不进位置回退
+    // (见下方 provablyUnplaceable);替换落盘后 Rust 在提交发布处清除标志,
+    // 下一次读取恢复配对。busy 通道不受影响:发送方的乐观气泡本来就替换了
+    // 该槽位的内容;恢复的忙碌(非发送方通道)同样跳过(见 pendingReplacementGated)。
+    if (record.anchorPendingReplacement && pendingReplacementGated) continue;
+    const turnIndex = pairedTurnIndex(record, userTurns);
+    if (turnIndex < 0) continue;
+    // 锚点命中的主张(非 ui_turn_index 通道)记录最大落点,供回退池判向;
+    // 已收口主张另记(冗余沉向判定,见下方 surplusAtTail)。
+    if (indexedTurnIndex(record, userTurns) < 0 && Number.isSafeInteger(record.messageIndex)
+      && turnIndex > anchoredClaimMaxTurn) {
+      anchoredClaimMaxTurn = turnIndex;
+      if (record.status !== 'incomplete' && turnIndex > anchoredClosedClaimMaxTurn) {
+        anchoredClosedClaimMaxTurn = turnIndex;
+      }
+    }
+    if (record.status === 'incomplete' && (busy || record.liveTurn)) {
+      if (busy && options.restoredBusy !== true) {
+        // The busy override owns this turn's status and the turn stays
+        // lifecycleKnown:false (an in-flight run head renders no badge). A
+        // terminal an older record left on the same slot — a retry re-stamps
+        // the index — must not outlive the claim: back to the no-evidence
+        // default, carrying only the in-flight record's id.
+        Object.assign(userTurns[turnIndex], {
+          id: record.id,
+          status: 'completed',
+          startedAt: null,
+          completedAt: null,
+          error: null,
+          userError: null,
+          usage: null,
+                lifecycleKnown: false,
+        });
+        // Only a row that was found through its ANCHOR takes the turn out of
+        // the positional pool. An indexed open row is the bridge's own, and
+        // its slot may carry a previous attempt's unindexed closed record
+        // right in front of it (a retry / edit-resend: the authoritative
+        // re-read at chat:done strips indexes). With the active slot out of
+        // the pool that stale record passes for surplus history and shifts
+        // every badge one turn EARLY; inside the pool the active slot absorbs
+        // exactly its own previous attempt. Telling that record apart from
+        // real history needs the superseded attempt's identity, not position.
+        if (record.liveTurn && indexedTurnIndex(record, userTurns) < 0) {
+          claimedTurns.add(turnIndex);
+        }
+      } else {
+        // Fresh viewer of a live engine turn — or a restored-busy viewer
+        // (2026-11-27 review 指控 3:恢复的忙碌不是发送方通道,其内容快照
+        // 仍是替换前的问题,下面的尾部 running 改写对它关闭):no busy
+        // override will set the status, so mark it running with the real
+        // start time. lifecycleKnown keeps this turn out of the trailing
+        // fallback pairing.
+        markTurnRunning(userTurns[turnIndex], record);
+      }
       assigned.add(record.id);
       continue;
     }
-    Object.assign(userTurns[record.turnIndex], {
+    Object.assign(userTurns[turnIndex], {
+      id: record.id,
       status: record.status,
       error: record.error,
       userError: record.userError,
@@ -233,17 +443,104 @@ function assignDeepSeekTimelines(userTurns, timelineEvents, busy, options) {
     });
     assigned.add(record.id);
   }
-  const unassignedRecords = timeline.filter(record => !assigned.has(record.id));
-  const unassignedTurns = userTurns.filter(turn => !turn.lifecycleKnown);
+  // An anchored live record that named no loaded turn is not a leftover
+  // either: its message is simply not in the transcript snapshot yet. Its
+  // identity is known, so proximity says nothing about it — paired by
+  // position it would badge the previous turn running whenever records do
+  // not outnumber turns, and push that turn's own closed record one slot up.
+  // That reading is only sound when every bubble carries its transcript
+  // slot: a bubble without one (the engine's chat:user_message echo) hides
+  // the live turn from the anchor, and the record must keep falling through
+  // to the positional rules as it always did.
+  const slotsKnown = userTurns.every(
+    turn => Number.isSafeInteger(turn.userItem.messageIndex),
+  );
+  const lastSlotIndex = slotsKnown && userTurns.length
+    ? userTurns[userTurns.length - 1].userItem.messageIndex
+    : null;
+  // 可证明异轮的记录退出位置回退(2026-11-26 review 指控混合历史 b):
+  //   - 待替换记录的内容不在读取方快照里,位置配对同样不可信——无论气泡是否
+  //     都带下标,位置落点都会命中旧问答(编辑重发的锚点=被替换条目下标,旧问答
+  //     就在那儿)。下一读替换落盘后标志清除,恢复既有规则。
+  //   - 带明确锚点却没有任何落点的记录(锚点越过快照最后一个槽位):其消息
+  //     可证明不在本快照里。live 行是「消息尚未写进读取方快照」(读取在写入
+  //     之前);终态行则是「轮次被截去」——回退把截去轮次的终态保存在盘上,
+  //     位置落点只会砸中保留下来的旧轮次。两类都不许进池;锚点在范围内的
+  //     记录在主配对已被下界匹配收走,不会出现在这里。无 live 标记的开行
+  //     不在此列(读取面从不给 user_start 行锚点,该形状只能来自畸形输入,
+  //     保持既有位置行为)。
+  const provablyUnplaceable = record => (record.anchorPendingReplacement
+    || (slotsKnown
+      && Number.isSafeInteger(record.messageIndex)
+      && record.messageIndex > lastSlotIndex
+      && (record.status !== 'incomplete' || record.liveTurn)));
+  const unassignedRecords = timeline.filter(
+    record => !assigned.has(record.id) && !provablyUnplaceable(record),
+  );
+  const unassignedTurnEntries = [];
+  userTurns.forEach((turn, index) => {
+    if (!turn.lifecycleKnown && !claimedTurns.has(index)) unassignedTurnEntries.push(index);
+  });
+  const unassignedTurns = unassignedTurnEntries.map(index => userTurns[index]);
   const trailingSource = unassignedRecords.length > unassignedTurns.length
     ? unassignedRecords.filter(record => record.status !== 'incomplete')
     : unassignedRecords;
   const trailingPairCount = Math.min(trailingSource.length, unassignedTurns.length);
   if (trailingPairCount <= 0) return;
-  const trailingRecords = trailingSource.slice(-trailingPairCount);
-  const trailingTurns = unassignedTurns.slice(-trailingPairCount);
+  // surplus 取向:锚定主张落在池外(更靠后的槽位)时,池的尾部槽位不再吸收
+  // 冗余——被替换尝试(无持久锚点的升级前记录)总是紧邻其替换者、按时间序
+  // 位于真实历史之后,所以按 FIFO 从池首配对,surplus 从池尾(紧邻锚定主张
+  // 的一端)退出。旧会话残留的已闭合尝试由此挂不到前一轮:历史 1:1 保序,
+  // 尝试本身退出。锚定主张都在池内时保持既有尾部对齐(重试/编辑重发的
+  // 未索引闭合记录由活动槽位就地吸收,见上方 claimedTurns 注释)。
+  // 已知残留:池首一侧的孤立记录(升级前崩溃残留)在 FIFO 下会整体前移一位——
+  // 记录自身没有任何可证明异轮的信号,只能按更常见的形状(替换紧邻替换者)
+  // 取向,并如实披露。
+  const poolMaxTurn = unassignedTurnEntries.length
+    ? unassignedTurnEntries[unassignedTurnEntries.length - 1]
+    : -1;
+  const surplusAtTail = anchoredClaimMaxTurn > poolMaxTurn;
+  // 池不可信时省略(2026-11-27 review 指控 4):surplusAtTail(FIFO 从池首)
+  // 模式的前提是池内每个轮次各自持有自己的记录、冗余按时间序沉在池尾退出。
+  // 池内记录少于轮次 = 可证明至少一轮无记录可配,头部对齐必然错位——历史
+  // 保留回退撤掉无锚点尝试后,「无记录的保留历史 + 残留异轮记录」正是这个
+  // 形状,此时强配会把异轮的中断/错误/用量挂到保留轮次、顶掉它的真实终态。
+  // 按指控语义省略不可靠的状态(诚实无徽章),不进入配对。
+  // 已知残留(与下方 surplusAtTail 取向披露同类,如实记录):池内记录数恰好
+  // 等于轮次数、其中混有异轮记录且某轮次无记录时,计数形状与「普通会话全员
+  // 有自己的记录」完全一致(批2 attribution 钉守的正形状),投影输入不含任何
+  // 可证明异轮的信号——该子形状不可判,保持既有配对并在此披露;根治需读取面
+  // 为升级前历史补锚点或接受该场景整体无徽章。
+  if (surplusAtTail && unassignedRecords.length < unassignedTurns.length) return;
+  // 池内记录多于轮次(surplus 存在)且池外带锚主张已收口时,冗余的沉向不可证
+  // (2026-11-28 review 指控 4):FIFO「冗余沉尾」的前提是被替换尝试紧邻其
+  // 替换者、替换者是池外的带锚在飞主张(live 行)。升级前失败 → 编辑重发成功
+  // → 升级后追加并完成带锚一轮的会话里,两条无锚点闭合记录(旧失败尝试 +
+  // 成功重发)同属被重发替换的槽位而先后落在池首,替换发生在重发当时;锚定
+  // 主张已收口时该形状与「历史 1:1 + 池尾冗余」不可区分,FIFO 会把被替换的
+  // 旧失败套到已成功的轮次上,并错移后续历史状态。按指控语义只展示能可靠
+  // 归属的终态——带锚轮次已在主配对收走(带锚点的轮次优先于位置配对),
+  // 不可证的位置池整体省略(诚实无徽章)。
+  // 已知残留(如实披露):升级前失败+编辑重发成功、且替换轮仍在飞(live 主张)
+  // 的复合形状不可与既有 FIFO 形状区分,保持既有取向,池首冗余可能前移一位
+  // ——与下方 surplus 取向披露同一不可判形状,根治需读取面为升级前历史补锚点。
+  if (surplusAtTail && anchoredClosedClaimMaxTurn > poolMaxTurn
+    && unassignedRecords.length > unassignedTurns.length) return;
+  const trailingRecords = surplusAtTail
+    ? trailingSource.slice(0, trailingPairCount)
+    : trailingSource.slice(-trailingPairCount);
+  const trailingTurns = surplusAtTail
+    ? unassignedTurns.slice(0, trailingPairCount)
+    : unassignedTurns.slice(-trailingPairCount);
   trailingRecords.forEach((record, index) => {
+    if (record.status === 'incomplete' && record.liveTurn) {
+      // Same live contract as the primary pairing: a fresh viewer of a live
+      // engine turn renders running, never the interrupted orphan badge.
+      markTurnRunning(trailingTurns[index], record);
+      return;
+    }
     Object.assign(trailingTurns[index], {
+      id: record.id,
       status: record.status,
       error: record.error,
       userError: record.userError,
@@ -344,6 +641,7 @@ export function turnHasUserText(turn) {
 export function projectDeepSeekConversation({
   chatItems = [],
   busy = false,
+  restoredBusy = false,
   thinking = null,
   tokens = null,
   sessionId = null,
@@ -368,7 +666,7 @@ export function projectDeepSeekConversation({
     const item = chatItems[index];
     if (!item) continue;
     if (item.type === 'user') {
-      current = emptyTurn(`deepseek-${sessionId || 'session'}-turn-${item.id == null ? index : item.id}`);
+      current = emptyTurn(`deepseek-${sessionId || 'session'}-turn-${item.id != null ? item.id : index}`);
       current.userItem = item;
       current.userText = String(item.text || '');
       turns.push(current);
@@ -400,11 +698,16 @@ export function projectDeepSeekConversation({
     ));
   }
 
-  assignDeepSeekTimelines(userTurns, timelineEvents, busy, { language, modelServiceState });
+  assignDeepSeekTimelines(userTurns, timelineEvents, busy, { language, modelServiceState, restoredBusy });
   if (!busy) transferSteeredRunTerminals(turns);
 
   const activeTurn = turns[turns.length - 1];
-  if (activeTurn && busy) {
+  // 会话忙碌与气泡所属轮次要分开(2026-11-27 review 指控 3):restoredBusy
+  // 是从后端 pending 状态还原的忙碌,不是发送方自己的通道——此刻内容快照里
+  // 的最后一个气泡可能仍是替换前的旧问答,把「会话在忙」盖成「最后一个气泡
+  // 在跑」会清掉旧问答的完成时间与错误。恢复通道的在飞轮次改由时间线记录
+  // 自证(上方 markTurnRunning 分支),记录无法归属时宁可没有 running 徽章。
+  if (activeTurn && busy && restoredBusy !== true) {
     activeTurn.status = 'running';
     activeTurn.startedAt = thinking && thinking.startedAt || Date.now();
     activeTurn.completedAt = null;
@@ -418,7 +721,7 @@ export function projectDeepSeekConversation({
       ? thinking.toolName
       : null;
   }
-  if (activeTurn && busy && tokens && tokens.max > 0) {
+  if (activeTurn && busy && restoredBusy !== true && tokens && tokens.max > 0) {
     activeTurn.usage = {
       used: Number(tokens.input || 0),
       size: Number(tokens.max || 0),
