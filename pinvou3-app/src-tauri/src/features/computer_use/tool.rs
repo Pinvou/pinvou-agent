@@ -712,11 +712,14 @@ fn parse_action(input: &Value) -> Result<ParsedCall, ToolError> {
         }
         "open" => {
             reject_unexpected(input, action_name, &["program", "args"])?;
-            // The program is spawned directly (no shell), so a bare name or
-            // absolute path is the legitimate shape — the OS resolves bare
-            // names through the platform's usual search order at spawn time
-            // (on Windows that search is not a plain PATH walk; the model-
-            // facing schema says the same).
+            // The program is never passed through a shell. On macOS the
+            // launch-form contract applies: the model-facing schema names
+            // the full .app bundle path as the form and the backend
+            // rejects the trap shapes before spawn; elsewhere a bare name
+            // or absolute path is the legitimate shape — the OS resolves
+            // bare names through the platform's usual search order at
+            // spawn time (on Windows that search is not a plain PATH
+            // walk).
             let program = match input.get("program") {
                 Some(Value::String(program)) if !program.is_empty() => program.clone(),
                 Some(Value::String(_)) => {
@@ -2885,7 +2888,7 @@ impl ToolSpec for ComputerUseTool {
                 "amount": { "type": "integer", "minimum": 1, "maximum": 100, "description": "Scroll wheel clicks, 1-100 (scroll)" },
                 "max_depth": { "type": "integer", "minimum": 1, "maximum": 64, "description": "Max accessibility tree depth (ui_tree)" },
                 "max_nodes": { "type": "integer", "minimum": 1, "maximum": 10000, "description": "Max accessibility tree nodes (ui_tree)" },
-                "program": { "type": "string", "maxLength": 1024, "description": format!("Program to launch (the `open` action): {OPEN_LAUNCH_FORM_RULE}. It launches via LaunchServices and the launch flow relocates its window into the virtual display. Elsewhere: a bare executable name (resolved by the platform's usual search order) or an absolute path, spawned directly without a shell") },
+                "program": { "type": "string", "maxLength": 1024, "description": format!("Program to launch (the `open` action): {OPEN_LAUNCH_FORM_RULE}. On macOS it launches via LaunchServices and the launch flow relocates its window into the virtual display. Elsewhere: a bare executable name (resolved by the platform's usual search order) or an absolute path, spawned directly without a shell") },
                 "args": { "type": "array", "items": { "type": "string", "maxLength": 4096 }, "maxItems": 64, "description": "Arguments passed verbatim to the program (open)" },
                 "confirm_id": { "type": "string", "description": "Single-use user-confirmation token for a blocked consequential action" }
             },

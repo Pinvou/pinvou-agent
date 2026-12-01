@@ -3296,10 +3296,11 @@ fn capability_notes() -> String {
      not pass an executable inside a bundle such as its Contents/MacOS \
      binary (macOS launch constraints kill inner executables with SIGKILL) — \
      the tool rejects both trap shapes up front with an explicit error, so \
-     neither can partially succeed; apps \
-     launched with open take a moment before their windows appear, arguments \
-     passed with open apply only on a fresh launch (opening an already-running \
-     app just activates it and drops the arguments), an opened app shares \
+     neither can partially succeed; apps launched \
+     through the app-launch channel take a moment before their windows \
+     appear, arguments passed on a launch apply only on a fresh launch \
+     (launching an already-running app just activates it and drops the \
+     arguments), a launched app shares \
      the account's clipboard with the user's real one (copies and pastes \
      cross over in both directions — the pasteboard is per login session, \
      not per display), and the pid \
@@ -3313,7 +3314,7 @@ fn capability_notes() -> String {
      running with a window fully inside the display (an activate-only \
      re-open, owner-name match preferred): then that window's owner pid is \
      reported and the app stays drivable — a launch that crashed after \
-     `open` exited 0 cannot be told apart from such a re-open and can be \
+     the launcher exited 0 cannot be told apart from such a re-open and can be \
      attributed to a pre-existing app. A pid-0 app cannot be driven at \
      all (even clicks only reach windows fully inside the display or this \
      session's apps), and its window stays wherever it opened — on the \
