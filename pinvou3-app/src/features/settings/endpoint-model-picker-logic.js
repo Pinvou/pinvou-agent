@@ -317,7 +317,6 @@ export function identityPair(modelId, baseUrl, route, preset) {
     local: preset === 'local_vllm',
     url: normalizeBaseUrlKey(baseUrl),
     route: (route || '').trim().toLowerCase(),
-    dbg: exact,
   };
 }
 
@@ -345,7 +344,13 @@ export function savedIdentityPairs(savedModels) {
     if (!model) continue;
     const wireId = model.model || model.id;
     if (!wireId) continue;
-    pairs.push(identityPair(wireId, model.base_url, savedModelEffectiveRoute(model), model.preset));
+    const pair = identityPair(wireId, model.base_url, savedModelEffectiveRoute(model), model.preset);
+    // Round-36 review (zhuowp P2-1): the PERSISTED record id rides the pair
+    // — a rename keeps its id across the list refresh, so excluding the
+    // edited record by id (not by its opening identity) works in both the
+    // live list and the confirmed mirror.
+    pair.id = model.id;
+    pairs.push(pair);
   }
   return pairs;
 }

@@ -1131,8 +1131,12 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
         // 的受理发布序号——刷新后序号前进即证明一次**已受理**的 upsert 后
         // 读取落地,缺席地板才可授予;序号未动则保持 present-only(否则
         // 一轮 pre-upsert 镜像就能把新鲜预订退休)。
-        const readPublishedEvidence = () => (typeof bridge.models?.readPublishedModelsEvidence === 'function'
-          ? bridge.models.readPublishedModelsEvidence()
+        // Round-36 review (J+zhuowp P2, round two): the boundary evidence is
+        // the LAST SUCCESSFUL read (independent of the display failure) —
+        // the fallback/catch path clears the display list yet advances the
+        // published seq, so the published evidence cannot certify writes.
+        const readPublishedEvidence = () => (typeof bridge.models?.readLastSuccessfulModelsEvidence === 'function'
+          ? bridge.models.readLastSuccessfulModelsEvidence()
           : null);
         let closingSeqBefore = readPublishedEvidence()?.seq ?? null;
         const grantBatchClosingFloor = before => {
@@ -1984,7 +1988,12 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
       // the edited record excluded by its exact key) so the same identity
       // cannot land a second new id inside the failed-read window.
       const frozenListed = (inFlightModelCreates.listedPairs || [])
-        .filter(other => !editingPair || other.exact !== editingPair.exact);
+        // Round-36 review (zhuowp P2-1): exclude the edited record by its
+        // PERSISTED id — a rename keeps the id across the list refresh, so
+        // the refreshed version of the same record must not re-enter the
+        // conflict universe through its new exact key (the opening-identity
+        // exact filter alone missed it).
+        .filter(other => !editingPair || (other.id !== initial.id && other.exact !== editingPair.exact));
       const editingConflictedMirror = editingPair
         ? frozenListed.some(other => editingPair && pairConflict(editingPair, other))
         : false;

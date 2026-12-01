@@ -665,7 +665,7 @@ assert.match(
 );
 assert.match(
   settingsViewSource,
-  /const frozenListed = \(inFlightModelCreates\.listedPairs \|\| \[\]\)\s*\n\s*\.filter\(other => !editingPair \|\| other\.exact !== editingPair\.exact\);\s*\n\s*const editingConflictedMirror = editingPair\s*\n\s*\? frozenListed\.some\(other => editingPair && pairConflict\(editingPair, other\)\)\s*\n\s*: false;\s*\n\s*const introducedMirror = frozenListed\.some\(other => pairConflict\(formPair, other\)\) && !editingConflictedMirror;/,
+  /const frozenListed = \(inFlightModelCreates\.listedPairs \|\| \[\]\)\s*\n\s*\/\/ Round-36 review \(zhuowp P2-1\): exclude the edited record by its[\s\S]{0,420}\.filter\(other => !editingPair \|\| \(other\.id !== initial\.id && other\.exact !== editingPair\.exact\)\);\s*\n\s*const editingConflictedMirror = editingPair\s*\n\s*\? frozenListed\.some\(other => editingPair && pairConflict\(editingPair, other\)\)\s*\n\s*: false;\s*\n\s*const introducedMirror = frozenListed\.some\(other => pairConflict\(formPair, other\)\) && !editingConflictedMirror;/,
   'the frozen mirror arm must use the same pairwise INTRODUCED rule over pairs minus the edited record exact key (round-36 J+zhuowp P2: per-record pairs make the legacy allowance erasure bug structurally impossible)',
 );
 assert.match(
@@ -835,12 +835,12 @@ assert.match(
 for (const source of saveModelBridgeSources) {
   assert.match(
     source,
-    /const evidenceBeforeTail = readPublishedModelsEvidence\(\);\s*\n\s*const tail = await loadModels\(\);/,
+    /const evidenceBeforeTail = readLastSuccessfulModelsEvidence\(\);\s*\n\s*const tail = await loadModels\(\);/,
     'the save chain snapshots the accepted evidence BEFORE its tail read (round-36 zhuowp P2-3: the accepted tail list can be an earlier present row when a newer accepted read confirms a deletion during the remaining refresh)',
   );
   assert.match(
     source,
-    /const evidenceAfter = readPublishedModelsEvidence\(\);\s*\n\s*if \(evidenceAfter\.seq > evidenceBeforeTail\.seq\) \{\s*\n\s*return listFailed \? \{ refresh: 'failed' \} : \{ refresh: 'ok', models: evidenceAfter\.models \};/,
+    /const evidenceAfter = readLastSuccessfulModelsEvidence\(\);\s*\n\s*if \(evidenceAfter\.seq > evidenceBeforeTail\.seq\) \{[\s\S]{0,400}return \{ refresh: 'ok', models: evidenceAfter\.models \};\s*\n\s*\}\s*\n\s*return listFailed \? \{ refresh: 'failed' \} : \{ refresh: 'ok', models: tail\.models \};/,
     'the chain must classify against the newest accepted state at completion (round-36 zhuowp P2-3: a confirmed deletion outranks the stale tail row even when a later display refresh fails)',
   );
 }
@@ -937,7 +937,7 @@ assert.match(
 // return's published* snapshot cannot see publications accepted during the
 // remaining refresh, and the original schedule — N discarded first, N+1 and
 // the delete publishing inside the tail — still stranded the reservation).
-const verdictArmPin = src => /if \(options && options\.deferRefresh\) return \{ refresh: 'deferred' \};[\s\S]{0,3800}const evidenceBeforeTail = readPublishedModelsEvidence\(\);\s*const tail = await loadModels\(\);\s*const superseded = !tail \|\| !tail\.accepted;\s*const listFailed = !superseded && tail\.failed === true;[\s\S]{0,700}if \(superseded\) \{\s*const live = readPublishedModelsEvidence\(\);\s*if \(live\.seq > tail\.requestedSeq && !live\.failed\) \{\s*return \{ refresh: 'ok', models: live\.models \};\s*\}\s*return \{ refresh: 'superseded', requestedSeq: tail\.requestedSeq \};\s*\}\s*const evidenceAfter = readPublishedModelsEvidence\(\);\s*if \(evidenceAfter\.seq > evidenceBeforeTail\.seq\) \{\s*return listFailed \? \{ refresh: 'failed' \} : \{ refresh: 'ok', models: evidenceAfter\.models \};\s*\}\s*return listFailed \? \{ refresh: 'failed' \} : \{ refresh: 'ok', models: tail\.models \};/.test(src);
+const verdictArmPin = src => /if \(options && options\.deferRefresh\) return \{ refresh: 'deferred' \};[\s\S]{0,4400}const evidenceBeforeTail = readLastSuccessfulModelsEvidence\(\);\s*const tail = await loadModels\(\);\s*const superseded = !tail \|\| !tail\.accepted;\s*const listFailed = !superseded && tail\.failed === true;[\s\S]{0,700}if \(superseded\) \{[\s\S]{0,600}const live = readLastSuccessfulModelsEvidence\(\);\s*if \(live\.seq > tail\.requestedSeq\) \{\s*return \{ refresh: 'ok', models: live\.models \};\s*\}\s*return \{ refresh: 'superseded', requestedSeq: tail\.requestedSeq \};\s*\}[\s\S]{0,400}const evidenceAfter = readLastSuccessfulModelsEvidence\(\);\s*if \(evidenceAfter\.seq > evidenceBeforeTail\.seq\) \{[\s\S]{0,400}return \{ refresh: 'ok', models: evidenceAfter\.models \};\s*\}\s*return listFailed \? \{ refresh: 'failed' \} : \{ refresh: 'ok', models: tail\.models \};/.test(src);
 assert.equal(
   verdictArmPin(fs.readFileSync(path.join(__dirname, '..', 'src', 'platform', 'tauri', 'bridge', 'settings.js'), 'utf8')),
   true,
