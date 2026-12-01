@@ -2007,6 +2007,31 @@ fn validate_program(program: &str) -> Result<&str, ComputerUseError> {
     Ok(program)
 }
 
+/// The launch-form guidance appended to the two remaining direct-exec
+/// launch failures: a failed action drains its warnings, so the capability
+/// notes only surface with the NEXT successful action — the failing call
+/// itself must carry the contract. The two failure errors below are built
+/// through [`open_spawn_error`] / [`open_no_window_error`], which the
+/// validation test pins, so a reword that drops the guidance breaks the
+/// suite instead of silently reopening the unguided-failure gap.
+const OPEN_LAUNCH_FORM_TAIL: &str = "to launch an app, pass the full .app bundle path as `program`";
+
+/// The direct-exec spawn failure, with the launch-form tail.
+fn open_spawn_error(error: &std::io::Error) -> ComputerUseError {
+    ComputerUseError::unavailable(format!(
+        "open: cannot launch the program: {error} — {OPEN_LAUNCH_FORM_TAIL}"
+    ))
+}
+
+/// The direct-exec "exited without showing a window" failure, with the
+/// same launch-form tail.
+fn open_no_window_error(status: std::process::ExitStatus) -> ComputerUseError {
+    ComputerUseError::unavailable(format!(
+        "open: the program exited without showing a window ({status}) — a \
+         bad binary or a purely CLI tool fails here; {OPEN_LAUNCH_FORM_TAIL}"
+    ))
+}
+
 /// The comparable stem of a launched program: its final path component with
 /// a trailing `.app` removed, lowercased (e.g. `/Applications/Things.app` →
 /// "things"). Input is the already-validated program string; compared only
@@ -2797,16 +2822,11 @@ impl MacosVirtualDisplayBackend {
                 .stdout(Stdio::null())
                 .stderr(Stdio::null());
             std_process_group_leader(&mut command);
-            let mut child = command.spawn().map_err(|error| {
-                // The tail carries the launch-form contract: the capability
-                // notes surface with the next successful action, never with
-                // this failing one (failed actions drain their warnings), so
-                // the error itself must point at the valid form.
-                ComputerUseError::unavailable(format!(
-                    "open: cannot launch the program: {error} — to launch an \
-                     app, pass the full .app bundle path as `program`"
-                ))
-            })?;
+            // The tail carries the launch-form contract: the capability
+            // notes surface with the next successful action, never with
+            // this failing one (failed actions drain their warnings), so
+            // the error itself must point at the valid form.
+            let mut child = command.spawn().map_err(|error| open_spawn_error(&error))?;
             let pid = child.id();
             // Wait (bounded) for the app's first window BEFORE the AX move
             // below: the window is created asynchronously after spawn, and
@@ -2854,11 +2874,7 @@ impl MacosVirtualDisplayBackend {
             }
             match (window_seen, exit_status) {
                 (false, Some(status)) => {
-                    return Err(ComputerUseError::unavailable(format!(
-                        "open: the program exited without showing a window ({status}) — a \
-                         bad binary or a purely CLI tool fails here; to launch \
-                         an app, pass the full .app bundle path as `program`"
-                    )));
+                    return Err(open_no_window_error(status));
                 }
                 (false, None) => {
                     log::warn!(
@@ -5805,11 +5821,22 @@ mod tests {
         assert!(validate_program("a\0b").is_err());
         assert_eq!(validate_program(" /usr/bin/top ").unwrap(), "/usr/bin/top");
         // Trap shapes (both stranded a live session) — rejected pre-spawn,
-        // and every rejection names the valid launch form so the failing
-        // call itself carries the contract:
-        for trap in ["open", "/usr/bin/open", "/usr/bin/OPEN", "bin/open "] {
+        // and every rejection names the valid launch form (with both
+        // install locations) so the failing call itself carries the
+        // contract:
+        for trap in [
+            "open",
+            "/usr/bin/open",
+            "/usr/bin/OPEN",
+            "bin/open ",
+            "Open",
+        ] {
             let error = validate_program(trap).unwrap_err().to_string();
             assert!(error.contains("full .app bundle path"), "{trap}: {error}");
+            assert!(
+                error.contains("/System/Applications") && error.contains("/Applications"),
+                "{trap}: the rejection must disclose both install locations: {error}"
+            );
         }
         for trap in [
             "TextEdit.app/Contents/MacOS/TextEdit",
@@ -5818,6 +5845,11 @@ mod tests {
         ] {
             let error = validate_program(trap).unwrap_err().to_string();
             assert!(error.contains("full .app bundle path"), "{trap}: {error}");
+            assert!(
+                error.contains("e.g. /System/Applications/Calculator.app"),
+                "{trap}: the rejection must cite the same stock-macOS \
+                 example as the rule: {error}"
+            );
         }
         // Shapes that merely resemble a trap stay valid: an app literally
         // named "Open" (final component "open.app"), a bare name starting
@@ -5825,6 +5857,33 @@ mod tests {
         assert!(validate_program("/Applications/Open.app").is_ok());
         assert!(validate_program("openbeta").is_ok());
         assert!(validate_program("/usr/bin/ffmpeg").is_ok());
+    }
+
+    /// The two remaining direct-exec launch failures carry the launch-form
+    /// contract themselves (a failed action drains its warnings, so the
+    /// capability notes only surface with the NEXT successful action): the
+    /// guidance tail is pinned through the real error constructors, so a
+    /// reword that drops it breaks the suite instead of silently reopening
+    /// the unguided-failure gap.
+    #[test]
+    fn launch_failure_errors_carry_the_form_tail() {
+        use std::os::unix::process::ExitStatusExt;
+        let spawn = open_spawn_error(&std::io::Error::from_raw_os_error(2)).to_string();
+        assert!(
+            spawn.contains("pass the full .app bundle path as `program`"),
+            "the spawn failure must carry the launch-form tail: {spawn}"
+        );
+        assert!(spawn.contains("cannot launch the program"), "{spawn}");
+        let no_window = open_no_window_error(std::process::ExitStatus::from_raw(0)).to_string();
+        assert!(
+            no_window.contains("pass the full .app bundle path as `program`"),
+            "the exited-without-window failure must carry the launch-form \
+             tail: {no_window}"
+        );
+        assert!(
+            no_window.contains("exited without showing a window"),
+            "{no_window}"
+        );
     }
 
     /// Pid-discovery name preference: the program stem is the final path
