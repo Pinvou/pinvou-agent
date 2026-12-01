@@ -85,11 +85,13 @@ assert.match(
 // r18+ review (retry path): a FAILED selected-collection refresh collapses
 // hasMore — the footer then returns null, leaving the retained rows looking
 // exhausted with the remaining documents unreachable until a reselect.
-// Three shapes hold the recovery: the catch marks the current generation's
-// failure, the footer renders a visible incomplete-list notice with a
-// FIRST-PAGE retry (through loadDocs itself, so the generation guards stay
-// in force; the live ref picks the real current selection), and the copy is
-// localized in all three languages.
+// Round-34 review extends the reachability: the empty-list early return sat
+// BEFORE the footer, so a failed page-zero read (fresh selection with zero
+// owned rows, or a refresh that retained nothing) rendered only the empty
+// copy and never reached the error notice or retry. The empty branch now
+// renders the same visible notice + FIRST-PAGE retry (through loadDocs
+// itself, so the generation guards stay in force; the live ref picks the
+// real current selection), and the copy is localized in all three languages.
 const retryTestSource = readFileSync(
   path.join(here, '..', 'src', 'features', 'knowledge', 'KnowledgeView.jsx'),
   'utf8',
@@ -99,11 +101,27 @@ assert.match(
   /if \(generation === docsGenerationRef\.current\) \{\s*\n\s*setDocsPaging\(\(p\) => \(\{ \.\.\.p, loading: false, hasMore: false \}\)\);\s*\n\s*setDocsLoadError\(true\);/,
   'a current-generation refresh failure must mark the visible error state',
 );
-assert.match(
-  retryTestSource,
-  /if \(activeColl && docsLoadError\) \{[\s\S]*?data-testid="kb-docs-retry-refresh"[\s\S]*?const id = activeCollRef\.current && activeCollRef\.current\.id; if \(id\) loadDocs\(id\);/,
-  'the footer must render a visible retry that re-enters loadDocs for the live selection',
-);
+{
+  const emptyStart = retryTestSource.indexOf('if (rows.length === 0) {');
+  assert.ok(emptyStart >= 0, 'the empty-list early return must exist');
+  const window = retryTestSource.slice(emptyStart, emptyStart + 1600);
+  assert.match(
+    window,
+    /data-testid="kb-docs-retry-refresh"[\s\S]*?const id = activeCollRef\.current && activeCollRef\.current\.id; if \(id\) loadDocs\(id\);/,
+    'the EMPTY-LIST branch must render a visible retry that re-enters loadDocs for the live selection (failed first page stays recoverable at zero rows)',
+  );
+  assert.match(window, /kbDocsRefreshFailed/, 'the empty-branch retry must carry the incomplete-list notice');
+}
+{
+  const footerStart = retryTestSource.indexOf('const paging = activeColl ? docsPaging : allDocsPaging;');
+  assert.ok(footerStart >= 0, 'the row footer paging gate must exist');
+  const footerWindow = retryTestSource.slice(footerStart, footerStart + 1200);
+  assert.match(
+    footerWindow,
+    /if \(activeColl && docsLoadError\) \{[\s\S]*?data-testid="kb-docs-retry-refresh"[\s\S]*?const id = activeCollRef\.current && activeCollRef\.current\.id; if \(id\) loadDocs\(id\);/,
+    'the footer must render a visible retry over retained rows that re-enters loadDocs for the live selection',
+  );
+}
 assert.match(
   retryTestSource,
   /setDocsLoadError\(false\);/,
