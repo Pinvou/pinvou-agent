@@ -135,7 +135,7 @@ use std::sync::atomic::AtomicU64;
 pub use self::import::{SessionImportFailure, SessionImportSummary};
 pub use crate::core::mode_state::SerializableMode;
 use crate::platform::paths;
-use crate::platform::prefs::{CodePermissionPrefs, ModeDefaultPrefs};
+use crate::platform::prefs::{CodePermissionPrefs, ModeDefaultPrefs, ModelSelectionRef};
 use parking_lot::{Mutex, RwLock};
 #[cfg(feature = "benchmark-hooks")]
 pub(crate) use retention::RetentionEvictionRecord;
@@ -275,12 +275,13 @@ pub struct SessionStore {
     pub(crate) active: Arc<RwLock<Option<String>>>,
     /// Per-session runtime mode state (mode, plan, persona, ...).
     pub(crate) mode_states: Arc<RwLock<HashMap<String, SessionModeState>>>,
-    /// Per-session model binding: session_id → SavedModel.id. An entry exists
-    /// only for a session that has explicitly chosen a model; the rest fall
-    /// back to the global active_model_id. Persisted to
-    /// `_session_models.json`; the upstream SavedSession cannot gain fields, so
-    /// this lives in an independent sidecar.
-    pub(crate) session_models: Arc<RwLock<HashMap<String, String>>>,
+    /// Per-session model binding: session_id → source-aware model selection
+    /// (the composer's typed carrier, not a bare SavedModel.id). An entry
+    /// exists only for a session that has explicitly chosen a model; the rest
+    /// fall back to the global default. Persisted to `_session_models.json`;
+    /// the upstream SavedSession cannot gain fields, so this lives in an
+    /// independent sidecar.
+    pub(crate) session_models: Arc<RwLock<HashMap<String, ModelSelectionRef>>>,
     /// Pin table for conversation history: session_id -> pinned_at. Persisted
     /// independently to `_pinned_sessions.json` without changing the
     /// SavedSession structure.
