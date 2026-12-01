@@ -236,6 +236,16 @@ pub fn execute(command: FeedbackCommand, output: OutputMode) -> Result<CliOutcom
     let receipt_path = receipts_dir.join(format!("{feedback_id}.json"));
     let request_value = serde_json::to_value(&request)
         .map_err(|error| CliError::failed(format!("feedback submit: serialize: {error}")))?;
+    // The receipt target must be writable BEFORE anything is staged: a
+    // submission whose receipt cannot land fails here with zero side effects
+    // (the feature's own package staging runs the same `create_dir_all` and
+    // would otherwise fail one step later, after already creating its bundle
+    // under `feedback/pending/`).
+    std::fs::create_dir_all(&receipts_dir).map_err(|error| {
+        CliError::failed(format!(
+            "feedback submit: the receipt directory is not writable: {error}"
+        ))
+    })?;
     // Stage the request under `feedback/pending/` before the (consuming)
     // feature call, so the submitted content survives a crash or an error
     // between here and the receipt. That directory means "packages that failed

@@ -1258,6 +1258,15 @@ fn artifacts_read_rejects_escape_outside_the_session() {
 /// (`platform::path_policy::check_sensitive_components`) refuses exactly those
 /// names — the CLI must too, in both directions, or it becomes the way to lift
 /// a credential the other surface will not touch.
+///
+/// Round-8 review: the resolved-target lane (`resolve_session_artifact`) has
+/// component chain — exact components, `.`-component PREFIX
+/// (`.env.production`), `env`-component SUFFIX (`production.env`), and the
+/// directory-scoped TAILS (`.config/gh/hosts.yml`) — one `.or_else` leg each.
+/// The full-gate pins (check_sensitive_path) cannot see these: deleting any
+/// single leg of the inline chain keeps them green. Each leg here is pinned
+/// end-to-end through the binary, with a benign sibling that must keep
+/// reading (component anchoring, not substring matching).
 #[test]
 fn artifacts_refuses_credential_components_inside_the_session_workspace() {
     let _env_guard = env_lock();
@@ -1295,12 +1304,29 @@ fn artifacts_refuses_credential_components_inside_the_session_workspace() {
         "TOKEN=prod\n",
     )
     .unwrap();
+    // Round-8: the prefix, suffix, and tail legs of the resolved-target gate.
+    std::fs::write(workspace_dir.join(".env.production"), "TOKEN=secret\n").unwrap();
+    std::fs::write(workspace_dir.join("production.env"), "TOKEN=secret\n").unwrap();
+    std::fs::create_dir_all(workspace_dir.join(".config").join("gh")).unwrap();
+    std::fs::write(
+        workspace_dir.join(".config").join("gh").join("hosts.yml"),
+        "github.com:\n    oauth_token: ghp_x\n",
+    )
+    .unwrap();
+    // Ordinary deliverables whose names merely contain or extend a
+    // blacklisted string must keep working: the policy is about path
+    // components, not substrings.
+    std::fs::write(workspace_dir.join("env.production"), "# notes\n").unwrap();
+    std::fs::write(workspace_dir.join("hosts.yml.bak"), "# notes\n").unwrap();
 
     for relative in [
         ".ssh/id_rsa",
         ".env",
         ".env.local",
         ".m2/settings.xml",
+        ".env.production",
+        "production.env",
+        ".config/gh/hosts.yml",
         "deploy/production.env",
     ] {
         let error = expect_failed(&["pinvou", "artifacts", "read", &id, relative]);
@@ -1351,6 +1377,81 @@ fn artifacts_refuses_credential_components_inside_the_session_workspace() {
         std::fs::read_to_string(workspace_dir.join(".env")).unwrap(),
         "TOKEN=secret\n"
     );
+    // The write direction of the new legs goes through the same
+    // prefix/suffix/tail legs of the gate (refusal happens on
+    // `resolve_session_artifact`, before any content write, and the files are
+    // untouched). Each leg is pinned with the same starts_with assertion as
+    // the loop above — deleting the gate turns red instead of staying green
+    // under the markdown suffix check. The full error Display is not
+    // interpolated here (cleartext-logging convention; reason as in the loop
+    // above).
+    let error = expect_failed(&[
+        "pinvou",
+        "artifacts",
+        "write",
+        &id,
+        ".env.production",
+        "--stdin",
+    ]);
+    assert!(
+        error
+            .to_string()
+            .starts_with("artifact_crosses_sensitive_component: "),
+        "write to .env.production must be refused by the sensitive gate, not \
+         the markdown suffix check (the full error Display is not interpolated \
+         here — a CliError Display can carry oauth login material, and \
+         formatting it into the panic payload trips the cleartext-logging \
+         scanner)"
+    );
+    let error = expect_failed(&[
+        "pinvou",
+        "artifacts",
+        "write",
+        &id,
+        "production.env",
+        "--stdin",
+    ]);
+    assert!(
+        error
+            .to_string()
+            .starts_with("artifact_crosses_sensitive_component: "),
+        "write to production.env must be refused by the sensitive gate, not \
+         the markdown suffix check (the full error Display is not interpolated \
+         here — a CliError Display can carry oauth login material, and \
+         formatting it into the panic payload trips the cleartext-logging \
+         scanner)"
+    );
+    let error = expect_failed(&[
+        "pinvou",
+        "artifacts",
+        "write",
+        &id,
+        ".config/gh/hosts.yml",
+        "--stdin",
+    ]);
+    assert!(
+        error
+            .to_string()
+            .starts_with("artifact_crosses_sensitive_component: "),
+        "write to .config/gh/hosts.yml must be refused by the sensitive gate, \
+         not the markdown suffix check (the full error Display is not \
+         interpolated here — a CliError Display can carry oauth login \
+         material, and formatting it into the panic payload trips the \
+         cleartext-logging scanner)"
+    );
+    assert_eq!(
+        std::fs::read_to_string(workspace_dir.join(".env.production")).unwrap(),
+        "TOKEN=secret\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(workspace_dir.join("production.env")).unwrap(),
+        "TOKEN=secret\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(workspace_dir.join(".config").join("gh").join("hosts.yml"))
+            .unwrap(),
+        "github.com:\n    oauth_token: ghp_x\n"
+    );
     assert_eq!(
         std::fs::read_to_string(workspace_dir.join(".m2").join("settings.xml")).unwrap(),
         "<server/>"
@@ -1358,6 +1459,31 @@ fn artifacts_refuses_credential_components_inside_the_session_workspace() {
 
     let outcome =
         run(&["pinvou", "artifacts", "read", &id, "environment.md"]).expect("benign name reads");
+    assert_eq!(outcome.stdout, "# notes\n");
+    // Benign siblings for the new legs: anchored components only. If the
+    // match ever degrades from component anchoring to substring containment,
+    // these three probes turn red via the prefix family (`.env.` mid-name),
+    // a doubled suffix, and a renamed first tail component respectively.
+    std::fs::write(workspace_dir.join("x.env.md"), "# notes\n").unwrap();
+    std::fs::write(workspace_dir.join("production.env.bak"), "# notes\n").unwrap();
+    std::fs::create_dir_all(workspace_dir.join("a.config").join("gh")).unwrap();
+    std::fs::write(
+        workspace_dir.join("a.config").join("gh").join("hosts.yml"),
+        "# notes\n",
+    )
+    .unwrap();
+    for benign in [
+        "env.production",
+        "hosts.yml.bak",
+        "x.env.md",
+        "production.env.bak",
+    ] {
+        let outcome = run(&["pinvou", "artifacts", "read", &id, benign])
+            .unwrap_or_else(|error| panic!("{benign} must read: {error}"));
+        assert_eq!(outcome.stdout, "# notes\n");
+    }
+    let outcome = run(&["pinvou", "artifacts", "read", &id, "a.config/gh/hosts.yml"])
+        .unwrap_or_else(|error| panic!("a.config/gh/hosts.yml must read: {error}"));
     assert_eq!(outcome.stdout, "# notes\n");
 }
 
