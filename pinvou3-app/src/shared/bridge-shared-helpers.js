@@ -1673,6 +1673,30 @@
     return messageHasToolBlock("tool_use", toolCallId);
   }
 
+  // web+tauriChat 共享（round-34 review M2，与两条 lane 的 queuePrepared /
+  // flushQueuedContainingThrow 同族）：sendMessageToSession 的两个 queued 臂
+  // 在 notify/drain 之前已经受理（accepted）——订阅者异常不得把已受理的发送
+  // 变成失败回执（调用方的 catch 会把刚入队的文本塞回输入框，重发即重复
+  // 一轮；队首副本仍会在下一个触发点派发）。
+  function notifyContained() {
+    try {
+      notify();
+    } catch {
+      /* queued chip renders on the next notify */
+    }
+  }
+
+  // Round-33 review M1 family: the drain's entry arm parks the head before
+  // rethrowing a subscriber exception; that rethrow must not escape an
+  // accepted enqueue. The parked head waits for the next flush trigger.
+  function flushQueuedContainingThrow(targetSid) {
+    try {
+      flushQueued(targetSid);
+    } catch {
+      /* head parked by the entry arm; next trigger re-drives */
+    }
+  }
+
   // web+tauriChat 共享（DI：itemIdSeq 由两条 lane 以 get/set 单元格传入）
   async function sendMessageToSession(sessionId, text, meta) {
     const sid = String(sessionId || "").trim();
@@ -1691,8 +1715,8 @@
           ++itemIdSeq.value, content, content, content, [], meta || null, false
         ));
       });
-      notify();
-      if (!isBusyFor(sid)) flushQueued(sid);
+      notifyContained();
+      if (!isBusyFor(sid)) flushQueuedContainingThrow(sid);
       return { accepted: true, queued: true };
     }
     if (targetBuffer && targetBuffer.remoteTurnActive && !(await reconcileRemoteTurn(sid))) {
@@ -1708,8 +1732,8 @@
           ++itemIdSeq.value, content, content, content, [], meta || null, false
         ));
       });
-      notify();
-      if (!isBusyFor(sid)) flushQueued(sid);
+      notifyContained();
+      if (!isBusyFor(sid)) flushQueuedContainingThrow(sid);
       return { accepted: true, queued: true };
     }
     const completion = doSendFor(sid, content, content, [], meta || null, false, true)
