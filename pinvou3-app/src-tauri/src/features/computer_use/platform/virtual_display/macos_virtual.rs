@@ -1992,7 +1992,8 @@ fn validate_program(program: &str) -> Result<&str, ComputerUseError> {
         return Err(ComputerUseError::failed(
             "open: `open` is the macOS launcher, not a launchable program — \
              pass the full .app bundle path as `program` instead (in-box \
-             apps live in /System/Applications, user-installed apps in \
+             apps live in /System/Applications, the system tools in \
+             /System/Applications/Utilities, user-installed apps in \
              /Applications)",
         ));
     }
@@ -2000,7 +2001,7 @@ fn validate_program(program: &str) -> Result<&str, ComputerUseError> {
         return Err(ComputerUseError::failed(
             "open: executables inside a .app bundle are killed by macOS \
              launch constraints — pass the full .app bundle path as \
-             `program` instead (e.g. /System/Applications/TextEdit.app)",
+             `program` instead (e.g. /System/Applications/Calculator.app)",
         ));
     }
     Ok(program)
@@ -2692,9 +2693,17 @@ impl MacosVirtualDisplayBackend {
             }
             match exit_status {
                 Some(status) if !status.success() => {
+                    // The location hint rides the error itself (the notes
+                    // only surface with the next successful action), so a
+                    // misrouted bundle path — a model following the
+                    // /System/Applications rule to Terminal, which lives in
+                    // its Utilities subfolder — can self-correct in-band.
                     return Err(ComputerUseError::unavailable(format!(
                         "open: the launcher exited with {status} — a bad app name or a \
-                         missing bundle fails here"
+                         missing bundle fails here; in-box apps live in \
+                         /System/Applications, the system tools in \
+                         /System/Applications/Utilities, user-installed apps in \
+                         /Applications"
                     )));
                 }
                 Some(_) => {} // exited successfully; already reaped
@@ -3254,7 +3263,8 @@ fn capability_notes() -> String {
      sits behind the periodic keep-allowing-screen-recording confirmation; \
      the launch form matters: pass the FULL path to the app's .app bundle as \
      `program` (not just the app name — a bare name would be spawned as an \
-     executable and fail; in-box apps live in /System/Applications, \
+     executable and fail; in-box apps live in /System/Applications, the \
+     system tools in /System/Applications/Utilities, \
      user-installed apps in /Applications); do not pass the `open` launcher \
      itself as the program (its exit 0 says nothing about the launched app's \
      window: a launch through it would report `exited without showing a \
@@ -6038,6 +6048,11 @@ mod tests {
             notes.contains("in-box apps live in /System/Applications"),
             "the notes must disclose where in-box apps actually live (the \
              sealed system volume, not /Applications)"
+        );
+        assert!(
+            notes.contains("the system tools in /System/Applications/Utilities"),
+            "the Utilities subfolder must be disclosed (Terminal, Activity \
+             Monitor & co. live one level below /System/Applications): {notes}"
         );
         assert!(
             notes.contains("do not pass the `open` launcher itself as the program"),

@@ -2774,12 +2774,15 @@ fn execute_action(
 /// always-sent surfaces carry: the schema's `program` description embeds
 /// it, and `description()` is built from it — one substance source, so the
 /// two surfaces cannot drift and the text pins track a single string. The
-/// example is a path that EXISTS on stock macOS (in-box apps live on the
-/// sealed system volume since Catalina; `/Applications/<inbox-app>.app`
-/// does not).
+/// example is a path that EXISTS on stock macOS: most in-box apps live on
+/// the sealed system volume since Catalina (the system tools one level
+/// down, in /System/Applications/Utilities), and the few exceptions —
+/// Safari is one — are served from /Applications, so no inbox location is
+/// claimed to be exclusive.
 const OPEN_LAUNCH_FORM_RULE: &str = "on macOS pass the FULL path to a .app bundle as \
 `program` (not just the app name — a bare name would be spawned as an executable and \
-fail; in-box apps live in /System/Applications, user-installed apps in /Applications, \
+fail; in-box apps live in /System/Applications, the system tools in \
+/System/Applications/Utilities, user-installed apps in /Applications, \
 e.g. /System/Applications/Calculator.app), and never pass the `open` launcher itself \
 (its exit 0 says nothing about the app) or an executable inside a bundle such as a \
 Contents/MacOS binary (macOS kills inner executables with SIGKILL) — the tool rejects \
