@@ -3254,12 +3254,15 @@ fn capability_notes() -> String {
      sits behind the periodic keep-allowing-screen-recording confirmation; \
      the launch form matters: pass the FULL path to the app's .app bundle as \
      `program` (not just the app name — a bare name would be spawned as an \
-     executable and fail); do not pass the `open` launcher itself as the \
-     program (its exit 0 says nothing about the launched app's window, so \
-     the launch reports `exited without showing a window` while the app \
-     actually starts on the user's desktop), and do not pass a bundle's \
-     inner Contents/MacOS binary (macOS launch constraints kill it with \
-     SIGKILL — both are explicit failures, never partial success); apps \
+     executable and fail; in-box apps live in /System/Applications, \
+     user-installed apps in /Applications); do not pass the `open` launcher \
+     itself as the program (its exit 0 says nothing about the launched app's \
+     window: a launch through it would report `exited without showing a \
+     window` while the app actually starts on the user's desktop), and do \
+     not pass an executable inside a bundle such as its Contents/MacOS \
+     binary (macOS launch constraints kill inner executables with SIGKILL) — \
+     the tool rejects both trap shapes up front with an explicit error, so \
+     neither can partially succeed; apps \
      launched with open take a moment before their windows appear, arguments \
      passed with open apply only on a fresh launch (opening an already-running \
      app just activates it and drops the arguments), an opened app shares \
@@ -6013,9 +6016,11 @@ mod tests {
         assert!(notes.contains("watching for a new window on the virtual display"));
         assert!(notes.contains("only when their window already overlaps the display's bounds"));
         // The launch-form contract (the two live-session trap shapes): the
-        // FULL bundle path is the named form, and both trap shapes are
-        // forbidden BY TEXT with their failure modes stated — there is no
-        // code-level normalization, so this text is the only guard.
+        // FULL bundle path is the named form, both trap shapes are
+        // forbidden BY TEXT with their failure modes stated, the notes name
+        // where in-box apps actually live, and the code-level up-front
+        // rejection is disclosed so the text and `validate_program` tell
+        // one story.
         assert!(
             notes.contains("pass the FULL path to the app's .app bundle as `program`"),
             "the notes must name the full bundle path as the launch form"
@@ -6026,6 +6031,15 @@ mod tests {
              must say so"
         );
         assert!(
+            notes.contains("a bare name would be spawned as an executable and fail"),
+            "the bare-name consequence must be stated in the notes"
+        );
+        assert!(
+            notes.contains("in-box apps live in /System/Applications"),
+            "the notes must disclose where in-box apps actually live (the \
+             sealed system volume, not /Applications)"
+        );
+        assert!(
             notes.contains("do not pass the `open` launcher itself as the program"),
             "the launcher-as-program trap must be forbidden in the notes"
         );
@@ -6034,16 +6048,23 @@ mod tests {
             "the launcher's misleading no-window failure must be named"
         );
         assert!(
-            notes.contains("do not pass a bundle's inner Contents/MacOS binary"),
-            "the inner-binary trap must be forbidden in the notes"
+            notes.contains(
+                "do not pass an executable inside a bundle such as its \
+                            Contents/MacOS binary"
+            ),
+            "the inner-executable trap must be forbidden in the notes"
         );
         assert!(
-            notes.contains("launch constraints kill it with"),
-            "the inner-binary direct-exec failure mode must be disclosed"
+            notes.contains("launch constraints kill inner executables"),
+            "the inner-executable direct-exec failure mode must be disclosed"
         );
         assert!(
-            notes.contains("SIGKILL — both are explicit failures"),
-            "both trap shapes fail explicitly, never partial success"
+            notes.contains("rejects both trap shapes up front"),
+            "the code-level pre-spawn rejection must be disclosed in the notes"
+        );
+        assert!(
+            notes.contains("neither can partially succeed"),
+            "neither trap shape can yield a partial success"
         );
         assert!(
             notes.contains("the USER opens during the brief search"),

@@ -1748,13 +1748,16 @@ async fn schema_actions_match_parser() {
 }
 
 /// The `open` launch-form contract is model-facing TEXT — the schema and
-/// description are the ONLY guard against the two live-session trap shapes
-/// (the `open` launcher as the program, a bundle's inner binary), so the
-/// guidance must be present and pinned: a reword that drops the bundle
-/// form or softens the prohibition breaks here instead of silently
-/// re-opening the trap (a live session stranded its whole input flow
-/// behind those shapes when the schema said "a bare name … or an absolute
-/// path").
+/// description are the first guard against the two live-session trap shapes
+/// (the `open` launcher as the program, executables inside a bundle;
+/// `validate_program` rejects them in code as the second), so the guidance
+/// must be present and pinned: a reword that drops the bundle form or
+/// softens the prohibition breaks here instead of silently re-opening the
+/// trap (a live session stranded its whole input flow behind those shapes
+/// when the schema said "a bare name … or an absolute path"). The wording
+/// has ONE substance source, [`OPEN_LAUNCH_FORM_RULE`]: the schema embeds
+/// it and this test pins the description to it verbatim, so the two
+/// always-sent surfaces cannot drift apart.
 #[tokio::test]
 async fn launch_form_contract_is_pinned_in_the_text() {
     let (fixture, _restore) = fixture();
@@ -1762,6 +1765,13 @@ async fn launch_form_contract_is_pinned_in_the_text() {
     let program = schema["properties"]["program"]["description"]
         .as_str()
         .expect("program description");
+    // The shared rule, verbatim in the schema:
+    assert!(
+        program.contains(super::OPEN_LAUNCH_FORM_RULE),
+        "the schema must carry the shared launch-form rule: {program}"
+    );
+    // The load-bearing phrases, pinned against the schema surface itself
+    // (a const-only edit cannot silently drop one):
     assert!(
         program.contains("FULL path to a .app bundle"),
         "the schema must name the full bundle path as the macOS form: {program}"
@@ -1771,25 +1781,49 @@ async fn launch_form_contract_is_pinned_in_the_text() {
         "a bare app name spawns as an executable and fails — must be said: {program}"
     );
     assert!(
-        program.contains("do NOT pass the `open` launcher itself"),
+        program.contains("/System/Applications/Calculator.app"),
+        "the example must be a path that EXISTS on stock macOS (in-box apps \
+         live on the sealed system volume, not /Applications): {program}"
+    );
+    assert!(
+        program.contains("never pass the `open` launcher itself"),
         "the launcher-as-program trap must be forbidden in the schema: {program}"
     );
     assert!(
+        program.contains("exit 0 says nothing about the app"),
+        "the launcher's misleading exit code must be explained: {program}"
+    );
+    assert!(
         program.contains("Contents/MacOS binary"),
-        "the inner-binary trap must be forbidden in the schema: {program}"
+        "the inner-executable trap must be forbidden in the schema: {program}"
     );
     assert!(
         program.contains("SIGKILL"),
-        "the inner-binary failure mode must be named in the schema: {program}"
+        "the inner-executable failure mode must be named in the schema: {program}"
+    );
+    assert!(
+        program.contains("the launch flow relocates its window into the virtual display"),
+        "the schema must attribute the relocation to the launch flow (a \
+         best-effort move, not an unconditional outcome): {program}"
+    );
+    assert!(
+        program.contains("Elsewhere: a bare executable name"),
+        "the non-macOS fallback form must be stated: {program}"
     );
     let description = fixture.tool.description();
     assert!(
-        description.contains("the FULL path to a .app bundle as program"),
-        "the tool description must carry the bundle-form rule: {description}"
+        description.contains(super::OPEN_LAUNCH_FORM_RULE),
+        "the tool description must carry the shared launch-form rule verbatim \
+         (single substance source with the schema): {description}"
     );
     assert!(
-        description.contains("never the `open` launcher"),
-        "the tool description must forbid the launcher: {description}"
+        description.contains("the `open` action —"),
+        "the description must name the action unambiguously, so the \
+         parenthetical cannot be read as the launcher: {description}"
+    );
+    assert!(
+        description.contains("elsewhere an executable is spawned directly"),
+        "the description must keep the non-macOS spawn rule: {description}"
     );
 }
 
