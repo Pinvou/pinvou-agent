@@ -1966,7 +1966,15 @@ fn is_app_bundle(program: &str) -> bool {
 }
 
 /// Reject empty programs and interior NULs (std Command panics on interior
-/// NULs — an explicit error instead of a worker-thread panic).
+/// NULs — an explicit error instead of a worker-thread panic), and reject
+/// the two known trap shapes BEFORE they can spawn (both stranded a live
+/// session): the `open` launcher itself (a direct exec of it exits 0 while
+/// the launched app starts on the user's desktop — the backend's own bundle
+/// channel is the only legitimate caller of `/usr/bin/open`) and
+/// executables inside a `.app` bundle (macOS launch constraints kill them
+/// with SIGKILL). Each rejection names the valid form, so the failing call
+/// itself carries the launch-form contract. There is deliberately NO name
+/// normalization here: a bare app name is still not resolved to a bundle.
 fn validate_program(program: &str) -> Result<&str, ComputerUseError> {
     let program = program.trim();
     if program.is_empty() {
@@ -1977,6 +1985,22 @@ fn validate_program(program: &str) -> Result<&str, ComputerUseError> {
     if program.contains('\0') {
         return Err(ComputerUseError::failed(
             "open: program must not contain NUL bytes",
+        ));
+    }
+    let lowered = program.to_ascii_lowercase();
+    if lowered.rsplit('/').next() == Some("open") {
+        return Err(ComputerUseError::failed(
+            "open: `open` is the macOS launcher, not a launchable program — \
+             pass the full .app bundle path as `program` instead (in-box \
+             apps live in /System/Applications, user-installed apps in \
+             /Applications)",
+        ));
+    }
+    if lowered.contains(".app/") {
+        return Err(ComputerUseError::failed(
+            "open: executables inside a .app bundle are killed by macOS \
+             launch constraints — pass the full .app bundle path as \
+             `program` instead (e.g. /System/Applications/TextEdit.app)",
         ));
     }
     Ok(program)
@@ -2765,7 +2789,14 @@ impl MacosVirtualDisplayBackend {
                 .stderr(Stdio::null());
             std_process_group_leader(&mut command);
             let mut child = command.spawn().map_err(|error| {
-                ComputerUseError::unavailable(format!("open: cannot launch the program: {error}"))
+                // The tail carries the launch-form contract: the capability
+                // notes surface with the next successful action, never with
+                // this failing one (failed actions drain their warnings), so
+                // the error itself must point at the valid form.
+                ComputerUseError::unavailable(format!(
+                    "open: cannot launch the program: {error} — to launch an \
+                     app, pass the full .app bundle path as `program`"
+                ))
             })?;
             let pid = child.id();
             // Wait (bounded) for the app's first window BEFORE the AX move
@@ -2816,7 +2847,8 @@ impl MacosVirtualDisplayBackend {
                 (false, Some(status)) => {
                     return Err(ComputerUseError::unavailable(format!(
                         "open: the program exited without showing a window ({status}) — a \
-                         bad binary or a purely CLI tool fails here"
+                         bad binary or a purely CLI tool fails here; to launch \
+                         an app, pass the full .app bundle path as `program`"
                     )));
                 }
                 (false, None) => {
@@ -3193,11 +3225,13 @@ fn capability_target_note_with(park_failed: bool, park_failures: u32) -> String 
 /// The model-facing operational notes (same pin-the-real-text rationale as
 /// [`capability_target_note`]). Discloses the cursor_position semantics (a
 /// virtual display has no cursor of its own), the open LAUNCH FORM (the
-/// full .app bundle path is the valid program; the `open` launcher and a
-/// bundle's inner binary are forbidden text, both failing explicitly —
-/// there is no code-level normalization, so this text is the guard), and
-/// the open-pid discovery residual (a rare unrelated window inside the
-/// discovery budget can be attributed to the wrong app).
+/// full .app bundle path is the valid program; the `open` launcher and
+/// executables inside a bundle are forbidden — the text explains why and
+/// [`validate_program`] rejects both shapes before spawn, though there is
+/// deliberately no NAME normalization: a bare app name is still not
+/// resolved to a bundle), and the open-pid discovery residual (a rare
+/// unrelated window inside the discovery budget can be attributed to the
+/// wrong app).
 fn capability_notes() -> String {
     "macos virtual display: coordinates are CGEvent global points relative to the \
      virtual display's own bounds; mouse events target the targetable app at \
@@ -5743,7 +5777,9 @@ mod tests {
 
     /// Launch-program classification: `.app` bundles (case-insensitive) go
     /// to `open -a`, plain executables exec directly, empties and NULs are
-    /// rejected before they can panic std::process::Command.
+    /// rejected before they can panic std::process::Command, and the two
+    /// trap shapes (the `open` launcher, executables inside a bundle) are
+    /// rejected BEFORE spawn with an error naming the valid form.
     #[test]
     fn open_program_classification_and_validation() {
         assert!(is_app_bundle("/Applications/Safari.app"));
@@ -5755,6 +5791,27 @@ mod tests {
         assert!(validate_program("   ").is_err());
         assert!(validate_program("a\0b").is_err());
         assert_eq!(validate_program(" /usr/bin/top ").unwrap(), "/usr/bin/top");
+        // Trap shapes (both stranded a live session) — rejected pre-spawn,
+        // and every rejection names the valid launch form so the failing
+        // call itself carries the contract:
+        for trap in ["open", "/usr/bin/open", "/usr/bin/OPEN", "bin/open "] {
+            let error = validate_program(trap).unwrap_err().to_string();
+            assert!(error.contains("full .app bundle path"), "{trap}: {error}");
+        }
+        for trap in [
+            "TextEdit.app/Contents/MacOS/TextEdit",
+            "/System/Applications/TextEdit.APP/Contents/MacOS/TextEdit",
+            "my.app/binary",
+        ] {
+            let error = validate_program(trap).unwrap_err().to_string();
+            assert!(error.contains("full .app bundle path"), "{trap}: {error}");
+        }
+        // Shapes that merely resemble a trap stay valid: an app literally
+        // named "Open" (final component "open.app"), a bare name starting
+        // with "open", and plain executables.
+        assert!(validate_program("/Applications/Open.app").is_ok());
+        assert!(validate_program("openbeta").is_ok());
+        assert!(validate_program("/usr/bin/ffmpeg").is_ok());
     }
 
     /// Pid-discovery name preference: the program stem is the final path
