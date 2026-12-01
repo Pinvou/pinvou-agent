@@ -1172,9 +1172,18 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
               inFlightModelCreates.absentRetirable.add(booking.primary);
               continue;
             }
+            // Round-36 review (J P2, round three): retire through the
+            // registry's OWN companion bookkeeping (committedExact +
+            // exactByKey) — the registry has no `companions` map; deleting
+            // through a nonexistent property threw and turned the successful
+            // batch into an error result.
             for (const key of booking.keys) {
               inFlightModelCreates.committed.delete(key);
-              inFlightModelCreates.companions.delete(key);
+              const companion = inFlightModelCreates.exactByKey.get(key);
+              if (companion != null) {
+                inFlightModelCreates.committedExact.delete(companion);
+                inFlightModelCreates.exactByKey.delete(key);
+              }
               inFlightModelCreates.absentRetirable.delete(key);
               inFlightModelCreates.requestSeqByKey.delete(key);
               inFlightModelCreates.acceptedAbsence.add(key);

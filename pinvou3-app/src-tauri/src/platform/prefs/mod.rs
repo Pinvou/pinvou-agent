@@ -1990,6 +1990,41 @@ impl UserPrefs {
         }
     }
 
+    /// 合成默认行的引入语义（round-36 review zhuowp P2-3）：全新安装经
+    /// `migrate_models` 合成的 stock 首运行行（id 固定 `"default"`、无凭据
+    /// 签名）不是用户的权威选择——解析命中它的 add **替换**该行（行被移除、
+    /// active 迁出），而不是按幂等报告 stock id 或按占用冲突拒绝。任何带
+    /// 凭据/非缺省凭据状态的 `"default"` 行都是权威数据，不受影响。返回是
+    /// 否移除了该行。
+    pub fn remove_synthesized_default_row(&mut self, id: &str) -> bool {
+        if id != "default" {
+            return false;
+        }
+        let Some(idx) = self
+            .advanced
+            .saved_models
+            .iter()
+            .position(|model| model.id == id)
+        else {
+            return false;
+        };
+        let authoritative = {
+            let row = &self.advanced.saved_models[idx];
+            row.has_secret
+                || row.credential_ref.is_some()
+                || !row.api_key.trim().is_empty()
+                || row.credential_state != CredentialState::Missing
+        };
+        if authoritative {
+            return false;
+        }
+        self.advanced.saved_models.remove(idx);
+        if self.advanced.active_model_id.as_deref() == Some(id) {
+            self.advanced.active_model_id = None;
+        }
+        true
+    }
+
     /// 身份解析（review P2）：返回与本记录规范化身份一致的既有记录 id（若
     /// 存在），否则返回本记录自己的 id。供凭据处理前的 save_model 调用方
     /// 使用——凭据 arm 必须把保留记录视为 old（keep-existing 键保住保留记
@@ -2564,6 +2599,63 @@ mod tests {
         assert!(
             prefs.upsert_model(custom_variant).is_ok(),
             "custom case variants keep exact bytes"
+        );
+    }
+
+    /// 合成默认行替换（round-36 review zhuowp P2-3）：全新安装合成的
+    /// stock 首运行行（id "default"、无凭据）被 add 命中时按**替换**处理
+    /// ——行被移除、active 迁出到新记录、请求的名称/限额落在新 id 上；
+    /// 带 key 的 add 同样成功（不再按占用拒绝）。带凭据的 "default" 行是
+    /// 权威数据，不受影响。
+    #[test]
+    fn add_replaces_the_synthesized_default_row() {
+        let mut prefs = UserPrefs::default();
+        prefs.migrate_models();
+        assert_eq!(
+            prefs.model_by_id("default").map(|m| m.model.as_str()),
+            Some("deepseek-flash"),
+            "the stock first-run row is synthesized with the default model"
+        );
+        assert_eq!(prefs.advanced.active_model_id.as_deref(), Some("default"));
+
+        let mut requested = saved_record("fresh-1", "mixer-14b", "http://127.0.0.1:8100/v1");
+        requested.preset = ModelPreset::LocalVllm;
+        requested.api_key = "sk-test".into();
+        requested.has_secret = true;
+        requested.credential_state = CredentialState::Configured;
+        let landed = prefs
+            .remove_synthesized_default_row("default")
+            .then(|| {
+                prefs.advanced.saved_models.push(requested);
+                prefs.advanced.active_model_id = Some("fresh-1".into());
+            })
+            .is_some();
+        assert!(landed, "the synthesized row is removed");
+        assert_eq!(
+            prefs.advanced.saved_models.len(),
+            1,
+            "only the requested record remains"
+        );
+        assert_eq!(
+            prefs.advanced.active_model_id.as_deref(),
+            Some("fresh-1"),
+            "active migrates to the fresh id"
+        );
+        assert_eq!(
+            prefs.advanced.saved_models[0].model, "mixer-14b",
+            "the requested name and limits land on the fresh id"
+        );
+
+        // An authoritative "default" row (carries a credential) is NOT
+        // removed by the synthesized-row replacement path.
+        let mut authoritative = saved_record("default", "deepseek-flash", "http://127.0.0.1:11434");
+        authoritative.preset = ModelPreset::LocalVllm;
+        authoritative.has_secret = true;
+        authoritative.credential_state = CredentialState::Configured;
+        prefs.advanced.saved_models.push(authoritative);
+        assert!(
+            !prefs.remove_synthesized_default_row("default"),
+            "an authoritative default row is never synthesized-replaceable"
         );
     }
 

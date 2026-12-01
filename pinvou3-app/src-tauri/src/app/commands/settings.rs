@@ -675,16 +675,24 @@ pub(super) fn save_model_inner(
                 &model.base_url,
                 Some(&model.effective_route()),
             ) {
-                if model.api_key.trim().is_empty() {
+                // Round-36 review (zhuowp P2-3): a fresh install synthesizes
+                // the stock first-run row (id "default", keyless). An add
+                // resolving onto it REPLACES that row — proceed as a fresh
+                // add instead of idempotent-reporting the stock id or
+                // conflicting on an identity the user never chose.
+                if prefs.remove_synthesized_default_row(&hit) {
+                    (model.id.clone(), None)
+                } else if model.api_key.trim().is_empty() {
                     resolved.borrow_mut().clone_from(&hit);
                     return Ok(());
+                } else {
+                    return Err(sanitize_command_error(
+                        "save_model",
+                        format!(
+                            "a model with the same name and endpoint already exists (id {hit}); edit that record to replace its credential"
+                        ),
+                    ));
                 }
-                return Err(sanitize_command_error(
-                    "save_model",
-                    format!(
-                        "a model with the same name and endpoint already exists (id {hit}); edit that record to replace its credential"
-                    ),
-                ));
             } else {
                 // Genuinely new identity: keep the fresh allocation; there
                 // is no retained record, so no destination check (the
