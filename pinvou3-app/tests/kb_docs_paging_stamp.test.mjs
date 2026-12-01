@@ -81,3 +81,39 @@ assert.match(
   /const currentId = activeCollRef\.current\?\.id;\s*if \(currentId\) loadDocs\(currentId\);/,
   'the completion poll must refresh whatever the real current selection is after the await (never the tick-captured stale one)',
 );
+
+// r18+ review (retry path): a FAILED selected-collection refresh collapses
+// hasMore — the footer then returns null, leaving the retained rows looking
+// exhausted with the remaining documents unreachable until a reselect.
+// Three shapes hold the recovery: the catch marks the current generation's
+// failure, the footer renders a visible incomplete-list notice with a
+// FIRST-PAGE retry (through loadDocs itself, so the generation guards stay
+// in force; the live ref picks the real current selection), and the copy is
+// localized in all three languages.
+const retryTestSource = readFileSync(
+  path.join(here, '..', 'src', 'features', 'knowledge', 'KnowledgeView.jsx'),
+  'utf8',
+);
+assert.match(
+  retryTestSource,
+  /if \(generation === docsGenerationRef\.current\) \{\s*\n\s*setDocsPaging\(\(p\) => \(\{ \.\.\.p, loading: false, hasMore: false \}\)\);\s*\n\s*setDocsLoadError\(true\);/,
+  'a current-generation refresh failure must mark the visible error state',
+);
+assert.match(
+  retryTestSource,
+  /if \(activeColl && docsLoadError\) \{[\s\S]*?data-testid="kb-docs-retry-refresh"[\s\S]*?const id = activeCollRef\.current && activeCollRef\.current\.id; if \(id\) loadDocs\(id\);/,
+  'the footer must render a visible retry that re-enters loadDocs for the live selection',
+);
+assert.match(
+  retryTestSource,
+  /setDocsLoadError\(false\);/,
+  'a new attempt must clear the previous refresh error state',
+);
+for (const lang of ['zh', 'en', 'ja']) {
+  const copy = readFileSync(
+    path.join(here, '..', 'src', 'shared', 'i18n', `${lang}.js`),
+    'utf8',
+  );
+  assert.match(copy, /kbDocsRefreshFailed:/, `${lang} must carry the refresh-failure copy`);
+  assert.match(copy, /kbDocsRetryRefresh:/, `${lang} must carry the retry copy`);
+}
