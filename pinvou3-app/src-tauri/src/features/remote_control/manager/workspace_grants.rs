@@ -182,10 +182,10 @@ impl WebWorkspaceGrantStore {
         allow_host_workspace: bool,
     ) -> bool {
         self.remove_expired(now);
-        // Round-8 复审 minor:restore 此前只校验 endpoint/TTL/不存在——
-        // reserve → revoke → 会话创建失败 → restore 会把 grant 放回已
-        // 撤销授权的映射里(不变量只靠 bind-time 复查兜底)。撤销后拒绝
-        // 复活,与「已发出的 grant 也随之立刻作废」的文档契约一致。
+        // restore 此前只校验 endpoint/TTL/不存在——reserve → revoke → 会话
+        // 创建失败 → restore 会把 grant 放回已撤销授权的映射里(不变量只靠
+        // bind-time 复查兜底)。撤销后拒绝复活,与「已发出的 grant 也随之
+        // 立刻作废」的文档契约一致。
         // P3 review (generation fence): re-authorization after a revocation
         // flips the flag back to true, and the flag alone cannot distinguish
         // "freshly minted after re-authorization" from a "pre-revocation
@@ -330,8 +330,8 @@ mod tests {
             .reserve(&handle, "endpoint-one", now + Duration::from_secs(1))
             .unwrap();
         assert!(!store.contains(&handle));
-        // Round-8 复审 minor:撤销授权后 restore 必须拒绝复活 grant
-        // (reserve → revoke → 创建失败 → restore 不再把授权放回映射)。
+        // 撤销授权后 restore 必须拒绝复活 grant(reserve → revoke → 创建
+        // 失败 → restore 不再把授权放回映射)。
         assert!(
             !store.restore(
                 reservation,

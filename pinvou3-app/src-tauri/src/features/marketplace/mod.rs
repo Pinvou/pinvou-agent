@@ -35,6 +35,7 @@ pub mod mcp_catalog;
 pub mod package_export;
 pub mod plugin_import;
 pub mod recycle_bin;
+pub(crate) mod retirement;
 pub mod scope;
 pub mod skill_marketplace;
 pub mod store;
@@ -72,7 +73,7 @@ use crate::platform::paths;
 /// cleanup), while `restore_plugin` holds import_lock across `install_upload`
 /// → TRANSACTION (round-21 minor 4: `import_plugin_package` in plugin_import.rs
 /// is a second import_lock → TRANSACTION crossing of the same shape; round-32
-/// minor 4 adds a third, same-direction crossing in this PR — extraction.rs's
+/// minor 4 adds a third, same-direction crossing — retirement.rs's
 /// retired-tool cleanup holds import_lock(id) across its residue
 /// `uninstall(id)`, so the family is no longer exclusively pre-existing). A
 /// theoretical same-instance inversion exists at their cross (review R14
@@ -986,6 +987,20 @@ pub struct MarketplaceManager<S: CredentialStore = SystemCredentialStore> {
     pub(super) credential_store: S,
 }
 
+fn tool_operation_lock(tool_id: &str) -> std::sync::Arc<std::sync::Mutex<()>> {
+    static LOCKS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::BTreeMap<String, std::sync::Arc<std::sync::Mutex<()>>>>,
+    > = std::sync::OnceLock::new();
+    let locks = LOCKS.get_or_init(|| std::sync::Mutex::new(std::collections::BTreeMap::new()));
+    let mut locks = locks
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    locks
+        .entry(tool_id.to_string())
+        .or_insert_with(|| std::sync::Arc::new(std::sync::Mutex::new(())))
+        .clone()
+}
+
 /// Withdraw a builtin CLI connector's materialized pack dir during uninstall.
 /// Every removal error propagates: the caller runs inside
 /// the uninstall transaction, so a failure rolls the whole uninstall back and
@@ -1437,6 +1452,10 @@ impl<S: CredentialStore> MarketplaceManager<S> {
         tool_id: &str,
         user_config: &std::collections::HashMap<String, String>,
     ) -> Result<(), String> {
+        let operation_lock = tool_operation_lock(tool_id);
+        let _operation = operation_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         self.install_inner(tool_id, user_config, store::BundleSource::Preset, None)
     }
 
@@ -1451,6 +1470,10 @@ impl<S: CredentialStore> MarketplaceManager<S> {
         tool_id: &str,
         source: store::BundleSource,
     ) -> Result<(), String> {
+        let operation_lock = tool_operation_lock(tool_id);
+        let _operation = operation_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         self.install_inner(tool_id, &std::collections::HashMap::new(), source, None)
     }
 
@@ -1681,6 +1704,14 @@ impl<S: CredentialStore> MarketplaceManager<S> {
         tool_id: &str,
         upload_preflight: impl FnOnce() -> Result<G, String>,
     ) -> Result<bool, String> {
+        // Official 增补：同 id 进程内操作锁（与 install/install_upload 同口径）。
+        // 放在 landing lease 之后取，保持与导入管线一致的
+        // lease → operation lock → transaction lock 加锁顺序，
+        // 避免与「先 lease 再 operation lock」的导入路径形成 ABBA 死锁。
+        let operation_lock = tool_operation_lock(tool_id);
+        let _operation = operation_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         // 并发守护（M2）由事务锁承担：卸载全程持 MARKETPLACE_TRANSACTION_LOCK，
         // 同 id 并发卸载时后到者等先到者卸完再重读登记，看到的是「已回收」终态，
         // 回收失败回滚不会把先删的记录复活成幽灵 installed；顺带串行化跨 id 的
@@ -3445,10 +3476,14 @@ pub(crate) mod tests {
     /// platform: POSIX spellings ("/x/w.py") are rooted but not absolute on
     /// Windows (no drive prefix), so `dead_local_entry_target` would correctly
     /// never judge them and every dead-target rebuild pin would no-op there.
-    /// Derived from the temp dir, so it is absolute everywhere, and the
+    /// Derived from the isolated test home (`with_temp_home` swaps
+    /// `PINVOU3_HOME` to a fresh temp dir wiped at the start of every case),
+    /// so the path is absolute everywhere AND isolated: it is per-process
+    /// (`pinvou3-mkt-test-{pid}`) and cannot collide with concurrent runs or
+    /// leak state across tests the way a fixed shared-temp path would. The
     /// reserved directory component keeps the target nonexistent.
     fn dead_target_fixture(file_name: &str) -> String {
-        std::env::temp_dir()
+        paths::pinvou3_home()
             .join("pinvou3-reconcile-dead-target")
             .join(file_name)
             .to_string_lossy()
@@ -3457,15 +3492,17 @@ pub(crate) mod tests {
 
     #[test]
     fn reconcile_dead_target_fixture_is_absolute_and_never_exists() {
-        let dead = dead_target_fixture("w.py");
-        assert!(
-            Path::new(&dead).is_absolute(),
-            "the fixture must be an absolute dead-target candidate on every platform: {dead}"
-        );
-        assert!(
-            !Path::new(&dead).exists(),
-            "the fixture must stay nonexistent for the dead-target judgment: {dead}"
-        );
+        with_temp_home(|| {
+            let dead = dead_target_fixture("w.py");
+            assert!(
+                Path::new(&dead).is_absolute(),
+                "the fixture must be an absolute dead-target candidate on every platform: {dead}"
+            );
+            assert!(
+                !Path::new(&dead).exists(),
+                "the fixture must stay nonexistent for the dead-target judgment: {dead}"
+            );
+        });
     }
 
     /// Shared tail of the reconcile tests: a converged reconcile reports no

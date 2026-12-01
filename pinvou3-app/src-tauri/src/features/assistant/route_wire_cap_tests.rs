@@ -189,6 +189,11 @@ async fn boot_wire_cap_engine(
         has_secret: false,
         credential_action: None,
         first_run_synthesized: false,
+        preserve_context_window_tokens: false,
+
+        context_window_edit_requested: false,
+
+        reasoning_effort_only: false,
     };
     customize_model(&mut saved_model);
     bridge.prefs.advanced.saved_models = vec![saved_model];

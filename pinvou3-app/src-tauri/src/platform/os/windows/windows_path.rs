@@ -252,14 +252,12 @@ pub fn path_component_prefix(component: &OsStr, prefix: &str) -> bool {
     super::super::interface::volume_fold_prefix(component, prefix)
 }
 
-/// NTFS is case-insensitive by default: component-suffix comparison uses the
-/// same fold primitive as `path_component_eq`.
+/// NTFS 默认大小写不敏感:组件后缀比较与 `path_component_eq` 同用折叠原语。
 pub fn path_component_suffix(component: &OsStr, suffix: &str) -> bool {
     super::super::interface::volume_fold_suffix(component, suffix)
 }
 
-/// The Windows null device name (the "read empty config" input for git and
-/// other external tools).
+/// Windows 空设备名（git 等外部工具的「读空配置」入参）。
 pub fn null_device() -> &'static str {
     "NUL"
 }
