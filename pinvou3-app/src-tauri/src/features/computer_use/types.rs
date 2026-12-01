@@ -488,8 +488,11 @@ pub enum ComputerUseAction {
     },
     /// Launch an application inside the backend's display target (virtual
     /// backends only; physical backends keep the explicit-unsupported
-    /// default). The program is spawned directly (no shell); `args` are
-    /// passed verbatim.
+    /// default). No shell ever interprets the program string: `.app`
+    /// bundles launch through the OS's app-launch channel (`open -a` on
+    /// macOS) so their window can be relocated into the virtual display,
+    /// plain executables are spawned directly. `args` are passed
+    /// verbatim.
     Open {
         program: String,
         args: Vec<String>,

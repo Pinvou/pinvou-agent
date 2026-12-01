@@ -2778,8 +2778,10 @@ impl ToolSpec for ComputerUseTool {
 
     fn description(&self) -> &str {
         "Control a desktop: take screenshots, move/click the mouse, type text, \
-         press key chords, scroll, open applications (`open`, spawns a program \
-         directly — no shell — virtual-display targets only), and inspect the accessibility tree. \
+         press key chords, scroll, open applications (`open` — on macOS pass \
+         the FULL path to a .app bundle as program, never the `open` launcher \
+         or a bundle's inner binary; elsewhere an executable is spawned \
+         directly, no shell — virtual-display targets only), and inspect the accessibility tree. \
          When the app reports an isolated virtual display is in use (see the \
          [target: …] line on every screenshot), everything you do happens on that \
          isolated display and the user's real desktop is untouched — launch apps \
@@ -2804,7 +2806,7 @@ impl ToolSpec for ComputerUseTool {
          best-effort category detection over the accessibility tree: when the target \
          cannot be read or screening is unavailable, the action still executes without \
          confirmation (open is not screened at all: nothing is on screen yet — its \
-         arguments are spawned directly, never through a shell). Know the limits before relying on the screen: the category terms \
+         arguments are never passed through a shell). Know the limits before relying on the screen: the category terms \
          match English, Chinese (Simplified/Traditional), and Japanese labels only — in \
          other UI languages only the language-independent password-field screen applies. \
          The target is located by a point lookup with no window identity, so a \
@@ -2857,7 +2859,7 @@ impl ToolSpec for ComputerUseTool {
                 "amount": { "type": "integer", "minimum": 1, "maximum": 100, "description": "Scroll wheel clicks, 1-100 (scroll)" },
                 "max_depth": { "type": "integer", "minimum": 1, "maximum": 64, "description": "Max accessibility tree depth (ui_tree)" },
                 "max_nodes": { "type": "integer", "minimum": 1, "maximum": 10000, "description": "Max accessibility tree nodes (ui_tree)" },
-                "program": { "type": "string", "maxLength": 1024, "description": "Program to launch, spawned directly without a shell (open): a bare name resolved by the platform's usual search order, or an absolute path" },
+                "program": { "type": "string", "maxLength": 1024, "description": "Program to launch (open): on macOS pass the FULL path to a .app bundle (e.g. /Applications/Calculator.app, not just the app name) — it launches via LaunchServices and its window is moved into the virtual display; do NOT pass the `open` launcher itself or a bundle's inner Contents/MacOS binary (the launcher's exit 0 says nothing about the app and macOS kills inner binaries with SIGKILL). Elsewhere: a bare executable name (resolved by the platform's usual search order) or an absolute path, spawned directly without a shell" },
                 "args": { "type": "array", "items": { "type": "string", "maxLength": 4096 }, "maxItems": 64, "description": "Arguments passed verbatim to the program (open)" },
                 "confirm_id": { "type": "string", "description": "Single-use user-confirmation token for a blocked consequential action" }
             },

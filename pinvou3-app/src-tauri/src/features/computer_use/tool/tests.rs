@@ -1747,6 +1747,52 @@ async fn schema_actions_match_parser() {
     }
 }
 
+/// The `open` launch-form contract is model-facing TEXT — the schema and
+/// description are the ONLY guard against the two live-session trap shapes
+/// (the `open` launcher as the program, a bundle's inner binary), so the
+/// guidance must be present and pinned: a reword that drops the bundle
+/// form or softens the prohibition breaks here instead of silently
+/// re-opening the trap (a live session stranded its whole input flow
+/// behind those shapes when the schema said "a bare name … or an absolute
+/// path").
+#[tokio::test]
+async fn launch_form_contract_is_pinned_in_the_text() {
+    let (fixture, _restore) = fixture();
+    let schema = fixture.tool.input_schema();
+    let program = schema["properties"]["program"]["description"]
+        .as_str()
+        .expect("program description");
+    assert!(
+        program.contains("FULL path to a .app bundle"),
+        "the schema must name the full bundle path as the macOS form: {program}"
+    );
+    assert!(
+        program.contains("not just the app name"),
+        "a bare app name spawns as an executable and fails — must be said: {program}"
+    );
+    assert!(
+        program.contains("do NOT pass the `open` launcher itself"),
+        "the launcher-as-program trap must be forbidden in the schema: {program}"
+    );
+    assert!(
+        program.contains("Contents/MacOS binary"),
+        "the inner-binary trap must be forbidden in the schema: {program}"
+    );
+    assert!(
+        program.contains("SIGKILL"),
+        "the inner-binary failure mode must be named in the schema: {program}"
+    );
+    let description = fixture.tool.description();
+    assert!(
+        description.contains("the FULL path to a .app bundle as program"),
+        "the tool description must carry the bundle-form rule: {description}"
+    );
+    assert!(
+        description.contains("never the `open` launcher"),
+        "the tool description must forbid the launcher: {description}"
+    );
+}
+
 /// The minimal valid arguments for each action (used by the parity test).
 fn minimal_input(action: &str) -> Value {
     match action {

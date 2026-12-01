@@ -3192,9 +3192,12 @@ fn capability_target_note_with(park_failed: bool, park_failures: u32) -> String 
 
 /// The model-facing operational notes (same pin-the-real-text rationale as
 /// [`capability_target_note`]). Discloses the cursor_position semantics (a
-/// virtual display has no cursor of its own) and the open-pid discovery
-/// residual (a rare unrelated window inside the discovery budget can be
-/// attributed to the wrong app).
+/// virtual display has no cursor of its own), the open LAUNCH FORM (the
+/// full .app bundle path is the valid program; the `open` launcher and a
+/// bundle's inner binary are forbidden text, both failing explicitly —
+/// there is no code-level normalization, so this text is the guard), and
+/// the open-pid discovery residual (a rare unrelated window inside the
+/// discovery budget can be attributed to the wrong app).
 fn capability_notes() -> String {
     "macos virtual display: coordinates are CGEvent global points relative to the \
      virtual display's own bounds; mouse events target the targetable app at \
@@ -3214,7 +3217,15 @@ fn capability_notes() -> String {
      the key sitting at that US position (e.g. Cmd+A may act as Cmd+Q on AZERTY), \
      so prefer named keys (Enter, arrows, F-keys) or typed text where possible; \
      the capture uses the CGWindowList path, which on Sequoia+ \
-     sits behind the periodic keep-allowing-screen-recording confirmation; apps \
+     sits behind the periodic keep-allowing-screen-recording confirmation; \
+     the launch form matters: pass the FULL path to the app's .app bundle as \
+     `program` (not just the app name — a bare name would be spawned as an \
+     executable and fail); do not pass the `open` launcher itself as the \
+     program (its exit 0 says nothing about the launched app's window, so \
+     the launch reports `exited without showing a window` while the app \
+     actually starts on the user's desktop), and do not pass a bundle's \
+     inner Contents/MacOS binary (macOS launch constraints kill it with \
+     SIGKILL — both are explicit failures, never partial success); apps \
      launched with open take a moment before their windows appear, arguments \
      passed with open apply only on a fresh launch (opening an already-running \
      app just activates it and drops the arguments), an opened app shares \
@@ -5944,6 +5955,39 @@ mod tests {
         // pid 0 when nothing matches.
         assert!(notes.contains("watching for a new window on the virtual display"));
         assert!(notes.contains("only when their window already overlaps the display's bounds"));
+        // The launch-form contract (the two live-session trap shapes): the
+        // FULL bundle path is the named form, and both trap shapes are
+        // forbidden BY TEXT with their failure modes stated — there is no
+        // code-level normalization, so this text is the only guard.
+        assert!(
+            notes.contains("pass the FULL path to the app's .app bundle as `program`"),
+            "the notes must name the full bundle path as the launch form"
+        );
+        assert!(
+            notes.contains("not just the app name"),
+            "a bare app name is spawned as an executable and fails — the notes \
+             must say so"
+        );
+        assert!(
+            notes.contains("do not pass the `open` launcher itself as the program"),
+            "the launcher-as-program trap must be forbidden in the notes"
+        );
+        assert!(
+            notes.contains("exited without showing a window"),
+            "the launcher's misleading no-window failure must be named"
+        );
+        assert!(
+            notes.contains("do not pass a bundle's inner Contents/MacOS binary"),
+            "the inner-binary trap must be forbidden in the notes"
+        );
+        assert!(
+            notes.contains("launch constraints kill it with"),
+            "the inner-binary direct-exec failure mode must be disclosed"
+        );
+        assert!(
+            notes.contains("SIGKILL — both are explicit failures"),
+            "both trap shapes fail explicitly, never partial success"
+        );
         assert!(
             notes.contains("the USER opens during the brief search"),
             "the name-match residual (a user window can be claimed) must be disclosed"
