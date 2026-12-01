@@ -686,11 +686,16 @@ test('user popups stay hidden until a page commit or a download settles', () => 
   assert.match(nativeHost, /const MAX_STAGED_POPUPS: usize = 8;/);
   assert.match(nativeHost, /const STAGED_POPUP_VERDICT_TIMEOUT: Duration = Duration::from_secs\(15\);/);
   const stagePopup = nativeHost.match(
-    /pub fn stage_popup_without_publication\([\s\S]*?\n    \}\n/,
+    /pub fn stage_popup_without_publication\([\s\S]*?\n {4}\}\n/,
   );
   assert.ok(stagePopup, 'host stages user popups without publication');
   assert.match(stagePopup[0], /entry\.begin_external_navigation\(true\)/);
   assert.match(stagePopup[0], /self\.staged_popup_tabs\.len\(\) >= MAX_STAGED_POPUPS/);
+  // The staging insert is the feature's central state transition: without
+  // it nothing ever publishes and the cap counts nothing, and no Rust unit
+  // test can catch its deletion (the unit tests manipulate the map
+  // directly), so pin the insert itself.
+  assert.match(stagePopup[0], /self\.staged_popup_tabs\.insert\(\s*staged_key,\s*StagedPopup \{/);
   // Verdict watchdog: a popup without a verdict still becomes a plain tab
   // after the bound (the pre-deferral behavior).
   assert.match(stagePopup[0], /tokio::time::sleep\(STAGED_POPUP_VERDICT_TIMEOUT\)/);
@@ -703,14 +708,14 @@ test('user popups stay hidden until a page commit or a download settles', () => 
   // A hidden popup must not emit tabs-changed from staging — the deferred
   // publication owns the only user-visible signal for it.
   const boundTab = browserManager.match(
-    /async fn create_native_bound_tab\(([\s\S]*?)\n    \}\n/,
+    /async fn create_native_bound_tab\(([\s\S]*?)\n {4}\}\n/,
   );
   assert.ok(boundTab, 'native bound tab create exists');
   assert.match(boundTab[0], /if !from_popup \{\s*let _ = app\.emit\(\s*"browser:tabs-changed",/);
   // Publication requires a page verdict: a download-claimed popup never
   // publishes, and the shared publication block drops every staging record.
   assert.match(nativeHost, /pub fn publish_staged_popup_tab_if_page\(/);
-  const publishPopup = nativeHost.match(/pub fn publish_staged_popup_tab_if_page\(([\s\S]*?)\n    \}\n/);
+  const publishPopup = nativeHost.match(/pub fn publish_staged_popup_tab_if_page\(([\s\S]*?)\n {4}\}\n/);
   assert.match(publishPopup[0], /popup\.hosting_download\)/);
   assert.match(nativeHost, /fn publish_staged_user_tab\(/);
   const publishShared = nativeHost.slice(
@@ -761,14 +766,14 @@ test('user popups stay hidden until a page commit or a download settles', () => 
   // watchdog is one-shot, so nothing else would ever clean it up. The
   // surface guard is scoped so the rollback can re-enter the lock.
   const publishManager = browserManager.match(
-    /pub\(crate\) fn publish_staged_popup_tab_if_page\(([\s\S]*?)\n    \}\n/,
+    /pub\(crate\) fn publish_staged_popup_tab_if_page\(([\s\S]*?)\n {4}\}\n/,
   );
   assert.ok(publishManager, 'manager publishes staged popups');
   assert.match(publishManager[0], /let verdict = \{\s*let mut surface = self\.native_surface\.lock\(\);/);
   assert.match(publishManager[0], /Failed to publish page popup after commit/);
   assert.match(publishManager[0], /rollback_staged_user_tab\(app, browser_session_id, tab_token\)/);
   const settlePopup = nativeHost.match(
-    /pub fn settle_staged_popup_download\(([\s\S]*?)\n    \}\n/,
+    /pub fn settle_staged_popup_download\(([\s\S]*?)\n {4}\}\n/,
   );
   assert.ok(settlePopup, 'popup settlement exists');
   // A claimed popup settles before an unclaimed same-URL sibling, and the
