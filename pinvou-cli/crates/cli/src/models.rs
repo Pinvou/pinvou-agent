@@ -1437,6 +1437,7 @@ fn add<S: CredentialStore>(
         credential_action: None,
     };
     let active_id = id.clone();
+    // (retained below for the pre-existing idempotent arm's report)
     // Captured before the move into the transaction closure (review P2):
     // the rollback must address the credential that was actually written,
     // and the deterministic reference is a pure function of the saved
@@ -1480,17 +1481,26 @@ fn add<S: CredentialStore>(
             &saved.base_url,
             Some(&saved.effective_route()),
         ) {
-            if saved.api_key.trim().is_empty() {
+            // Round-36 review (zhuowp P2-3): a fresh install synthesizes the
+            // stock first-run row (id "default", keyless). An add resolving
+            // onto it REPLACES that row — proceed as a fresh add (the
+            // requested name/limits/credential land on the fresh id; active
+            // migrates per set_active) instead of idempotent-reporting the
+            // stock id or conflicting on an identity the user never chose.
+            if prefs.remove_synthesized_default_row(&hit) {
+                retained_id.borrow_mut().clone_from(&id);
+            } else if saved.api_key.trim().is_empty() {
                 let persisted = hit;
                 retained_id.borrow_mut().clone_from(&persisted);
                 if set_active {
                     prefs.advanced.active_model_id = Some(persisted);
                 }
                 return Ok(());
+            } else {
+                return Err(format!(
+                    "a model with the same name and endpoint already exists (id {hit}); edit that record to replace its credential"
+                ));
             }
-            return Err(format!(
-                "a model with the same name and endpoint already exists (id {hit}); edit that record to replace its credential"
-            ));
         }
         let stored = apply_new_model_credential(store, saved.clone())
             .map_err(|error| format!("credential store unavailable: {error}"))?;

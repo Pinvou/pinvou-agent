@@ -1157,9 +1157,27 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
             }
             return;
           }
+          // Round-36 review (zhuowp P2-2, round two): the closing read is a
+          // post-write successful observation — a booking ABSENT from its
+          // list is a confirmed deletion: retire it NOW and tombstone the
+          // identity, instead of delegating to a later mirror pass that a
+          // display failure would freeze (Add stayed disabled for the rest
+          // of the session). Present bookings keep the floor delegation
+          // (the mirror retires them via the normal present hit).
+          const closingPairs = savedIdentityPairs(after.models);
+          const closingExact = new Set(closingPairs.map(pair => pair.exact));
           for (const booking of batchBookings) {
-            if (inFlightModelCreates.committed.has(booking.primary)) {
+            if (!inFlightModelCreates.committed.has(booking.primary)) continue;
+            if (closingExact.has(booking.primary)) {
               inFlightModelCreates.absentRetirable.add(booking.primary);
+              continue;
+            }
+            for (const key of booking.keys) {
+              inFlightModelCreates.committed.delete(key);
+              inFlightModelCreates.companions.delete(key);
+              inFlightModelCreates.absentRetirable.delete(key);
+              inFlightModelCreates.requestSeqByKey.delete(key);
+              inFlightModelCreates.acceptedAbsence.add(key);
             }
           }
         };

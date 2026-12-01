@@ -235,7 +235,11 @@ const EXPECTED_SURFACE = {
   // and state — no invoke, no cluster-visible dependency. The consuming
   // clusters (web + tauriSettings, already loadModels consumers) pass state
   // in their literals, so none gains a dep — count only.
-  sharedFnCount: 331,
+  // readLastSuccessfulModelsEvidence (round-36 review J+zhuowp P2, round
+  // two: the batch/reservation reconciliation evidence source) reads only
+  // the shared closure's lastSuccessfulModelsRead — no invoke, no
+  // cluster-visible dependency. Count only.
+  sharedFnCount: 332,
 };
 
 assert.equal(
