@@ -1157,6 +1157,93 @@ test('web 排队受理 FIFO：队列臂在订阅者异常下必须把已入队�
   await tick(); await tick();
 });
 
+// ── Round-34 review M2: 共享体 sendMessageToSession 的两个 queued 臂是受理面 ──
+// sendMessage 队列臂的收容（上一用例）只覆盖 composer 车道；共享体自己的
+// sendMessageToSession（plan_stuck 补充指令 / pet 回路 / 远程控制走它）在
+// 2e32c9c6c8 仍是裸 notify + 裸补排空——VM 在修复前源上复现：订阅者异常把
+// 已入队发送变成失败回执（调用方按失败处理/重试 → 重复回合），或补排空
+// park-and-rethrow 直接拒绝已受理发送。修复 = notify 与补排空就地收容
+// （notifyContained / flushQueuedContainingThrow，与两条 lane 同族）。
+// 两相位分别命中：①busy 期间 arm notify 抛出；②终态后 !isBusyFor 的就地
+// 补排空在入队臂 park 后重抛（Auto 拒绝先让 M2-q 稳定在队首，触发形状与
+// round-32 用例一致）。
+test('web 排队受理 FIFO：sendMessageToSession 入队臂与补排空的订阅者异常不得拒绝已受理发送（round-34 M2）', async () => {
+  const rt = bootWebBridge();
+  await primeSessionA(rt);
+
+  let autoNow = false;
+  rt.setHandler('get_mode_state', () => Promise.resolve({ mode: autoNow ? 'auto' : 'plan', multi_agent: false }));
+  const dispatchOrder = [];
+  rt.setHandler('web_access_chat', (args) => { dispatchOrder.push(args.message); return Promise.resolve({}); });
+  const sendA = rt.flat.sendMessage('A');
+  await tick(); await tick();
+  await sendA;
+  assert.equal(rt.view().busy, true, 'precondition: A 已受理（busy 面）');
+
+  // 相位①：busy 期间排队——arm notify（M2-q 刚入队）抛出，异常必须就地
+  // 收容，调用方拿到 accepted 回执。
+  const unsubscribeArm = rt.flat.subscribe(function (snapshot) {
+    const queued = (snapshot && snapshot.queued) || [];
+    if (snapshot && snapshot.busy === true &&
+        queued.some(item => item && item.text === 'M2-q')) {
+      throw new Error('subscriber boom on the sendMessageToSession arm notify');
+    }
+  });
+  let resolved1 = null; let rejected1 = null;
+  try { resolved1 = await rt.flat.sendMessageToSession('chat-a', 'M2-q'); }
+  catch (error) { rejected1 = error; }
+  unsubscribeArm();
+  await tick(); await tick();
+  assert.equal(rejected1, null, 'arm notify 抛出不得拒绝已入队发送（round-34 M2）');
+  assert.equal(resolved1 && resolved1.accepted, true, '回执是受理形状（accepted）');
+  assert.equal(resolved1 && resolved1.queued, true, '回执是受理形状（queued）');
+  assert.deepEqual(rt.view().queued.map(item => item.text), ['M2-q'], '排队副本保留');
+
+  // 相位②：A 终态（auto=true → M2-q 的 flush 撞 Auto 被拒回队，稳定在队首，
+  // busy 落）→ !isBusyFor 时 sendMessageToSession 的就地补排空把 M2-q shift
+  // 出队，入队臂 notify 抛出 → park M2-q 后重抛——重抛必须就地收容，不得
+  // 把第二次已受理发送变成失败回执。
+  autoNow = true;
+  rt.emit('chat:done', { session_id: 'chat-a', seq: 1501 });
+  await tick(); await tick();
+  assert.equal(rt.view().busy, false, 'precondition: 终态后 busy 落下');
+  assert.deepEqual(rt.view().queued.map(item => item.text), ['M2-q'], 'precondition: M2-q 被 Auto 拒后回到队首');
+
+  const unsubscribeDrain = rt.flat.subscribe(function (snapshot) {
+    const queued = (snapshot && snapshot.queued) || [];
+    // 仅命中补排空入队臂的 notify（shift 之后：busy=false 且 M2-q 已离队）；
+    // 第二次 sendMessageToSession 的 arm notify（M2-q 仍在队）不命中。
+    if (snapshot && snapshot.busy === false &&
+        !queued.some(item => item && item.text === 'M2-q')) {
+      throw new Error('subscriber boom on the sendMessageToSession re-drain');
+    }
+  });
+  let resolved2 = null; let rejected2 = null;
+  try { resolved2 = await rt.flat.sendMessageToSession('chat-a', 'M2-r'); }
+  catch (error) { rejected2 = error; }
+  unsubscribeDrain();
+  await tick(); await tick();
+  assert.equal(rejected2, null, '补排空的 park-and-rethrow 不得拒绝已入队发送（round-34 M2）');
+  assert.equal(resolved2 && resolved2.accepted, true, '回执是受理形状（accepted）');
+  assert.equal(resolved2 && resolved2.queued, true, '回执是受理形状（queued）');
+  assert.deepEqual(rt.view().queued.map(item => item.text), ['M2-q', 'M2-r'],
+    'M2-q 被 park 放回队首，M2-r 尾随入队（FIFO 不变）');
+
+  // 订阅者痊愈 + Auto 恢复：两份入队文本各派发一次（这正是「受理不得谎报
+  // 失败」的原因——调用方按失败重试会重复回合）。M2-q 从未开过回合（Auto
+  // 拒绝），补排空用 mode_changed 直触（与 round-32 用例的恢复触发一致）；
+  // M2-q 受理后的回合终态再排水 M2-r。
+  autoNow = false;
+  rt.emit('chat:mode_changed', { session_id: 'chat-a', mode: 'plan' });
+  await tick(); await tick();
+  assert.deepEqual(dispatchOrder, ['A', 'M2-q'], 'M2-q 在痊愈后照常 FIFO 派发');
+  rt.emit('chat:done', { session_id: 'chat-a', seq: 1503 });
+  await tick(); await tick();
+  assert.deepEqual(dispatchOrder, ['A', 'M2-q', 'M2-r'], 'M2-r 在下一终态后派出，各恰一次');
+  assert.equal(rt.view().queued.length, 0, '队列不冻结');
+  await tick(); await tick();
+});
+
 // ── Round-24 review M1: 补排空臂的重抛不得回队已终态的外层消息 ──
 // flush 链 success 臂的补排空是递归 flushQueued：后继队首的入队臂在 notify
 // 抛出时 park 自己再重抛（round-32 P2）。该重抛若落进外层链的 .catch，
@@ -1406,15 +1493,41 @@ assert.equal(
 // "queued chip renders on the next notify" marker instead: queuePrepared
 // and doSendFor's tokenless requeue arm — both push-then-notify accepted
 // lanes where a subscriber exception must not reject the send.
+// Round-34 review M3: 旧钉数的是收容 catch 块里的标记「注释」——突变把
+// try/catch 拆掉、注释挪成尾注释后 19/19 全绿（注释计数对构造剥离免疫）。
+// 改为在注释剥离后的源上按「构造」计数：catch 块直接包裹 flush 重排空 /
+// 入队后 notify。共享体 sendMessageToSession 的收容（round-34 M2）在另一
+// 个文件里，bridgeSource 够不到——同构造纪律单独钉 + 上方用例行为验证。
+const bridgeStripped = bridgeSource
+  .replace(/\/\*[\s\S]*?\*\//g, ' ')
+  .replace(/\/\/[^\n]*/g, ' ');
 assert.equal(
-  (bridgeSource.match(/\* head parked by the entry arm; next trigger re-drives \*/g) || []).length,
+  (bridgeStripped.match(/try \{\s*flushQueued\([^;{}]{0,80}\);\s*\} catch \{/g) || []).length,
   13,
-  '全部 13 处 re-drain 调用点（round-24 四处 + round-33 九处）都必须收容入队臂重抛——缺一即可能重派已完成回合、把已受理入队/改动谎报为失败、或中断跨会话扫描（round-24/33 M1）'
+  '全部 13 处 re-drain 调用点（round-24 四处 + round-33 九处）的入队臂重抛都必须被就地 try/catch 收容——缺一即可能重派已完成回合、把已受理入队/改动谎报为失败、或中断跨会话扫描（round-24/33 M1；round-34 M3 起按构造计数，注释计数可被挪动注释伪造）'
 );
 assert.equal(
-  (bridgeSource.match(/\* queued chip renders on the next notify \*/g) || []).length,
+  (bridgeStripped.match(/try \{\s*notify\(\);\s*\} catch \{/g) || []).length,
   2,
-  '两处入队后 notify（queuePrepared 与 tokenless requeue 臂）必须收容订阅者异常——已入队消息不得因渲染层异常被谎报为失败（round-33 M1）'
+  '两处入队后 notify（queuePrepared 与 tokenless requeue 臂）必须收容订阅者异常——已入队消息不得因渲染层异常被谎报为失败（round-33 M1；round-34 M3 起按构造计数）'
+);
+const sharedStripped = readSharedHelpers()
+  .replace(/\/\*[\s\S]*?\*\//g, ' ')
+  .replace(/\/\/[^\n]*/g, ' ');
+assert.equal(
+  (sharedStripped.match(/try \{\s*notify\(\);\s*\} catch \{/g) || []).length,
+  1,
+  '共享体 notifyContained 必须以 try/catch 收容订阅者异常（round-34 M2）'
+);
+assert.equal(
+  (sharedStripped.match(/try \{\s*flushQueued\([^;{}]{0,80}\);\s*\} catch \{/g) || []).length,
+  1,
+  '共享体 flushQueuedContainingThrow 必须以 try/catch 收容入队臂重抛（round-34 M2）'
+);
+assert.equal(
+  (sharedStripped.match(/notifyContained\(\);\s*if \(!isBusyFor\(sid\)\) flushQueuedContainingThrow\(sid\);\s*return \{ accepted: true, queued: true \};/g) || []).length,
+  2,
+  'sendMessageToSession 的两个 queued 臂都必须是 notify 收容 + 补排空收容 + accepted 回执（round-34 M2，两臂缺一即红）'
 );
 assert.equal(
   (bridgeSource.match(/releaseAdmission\(sid, admissionToken\);\s*if \(accepted === true && !isBusyFor\(sid\)\) \{[\s\S]{0,900}?try \{\s*flushQueued\(sid\);/g) || []).length,
