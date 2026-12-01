@@ -22,6 +22,8 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use tauri::AppHandle;
 
+mod platform;
+
 // S10 PORT of the upstream update-health ledger (update-health.json, local
 // file, no network): the observe/record/commit API is upstream's shared
 // update lifecycle surface. The community updater below is a static-HTTP

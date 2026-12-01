@@ -13,13 +13,61 @@
 //! (`#[cfg(test)] pub(crate) mod test_support;`) and never ships in release
 //! artifacts.
 
-#[cfg(test)]
-mod filesystem;
-
-#[cfg(all(test, unix))]
-pub(crate) use filesystem::plant_fifo;
-
 use std::ffi::OsString;
+
+/// POSIX mode bits of `path`, or `None` where the platform has none.
+///
+/// Permission assertions belong to the platform layer: a feature test that
+/// writes its own `#[cfg(unix)]` block puts an OS conditional outside an
+/// adapter (architecture guard `rust_target_cfg_outside_adapter`), and every
+/// such copy drifts on its own. Callers assert `Some(0o600)` and skip on
+/// `None`.
+#[cfg(test)]
+pub(crate) fn permission_bits(path: &std::path::Path) -> Option<u32> {
+    crate::platform::filesystem::permission_bits(path)
+        .ok()
+        .flatten()
+}
+
+/// Loosens `path` to 0644 the way a pre-hardening build's umask left it, so a
+/// test can prove the next write tightens it. No-op (and reports `false`)
+/// where the platform has no mode bits.
+#[cfg(test)]
+pub(crate) fn loosen_to_world_readable_for_test(path: &std::path::Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).is_ok()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+/// Bounded-refusal assertion for an operation that must fail fast on a
+/// planted non-regular target (FIFO/device) instead of hanging: runs `f` on
+/// a worker thread and requires it to report `true` within 5 seconds. On
+/// timeout the test panics while the abandoned worker (holding no lock) is
+/// left to finish or die on its own, so the red does not cascade; a `false`
+/// result within the bound is a plain refusal-assertion failure. The repo
+/// convention for the hardened private-data primitives.
+#[cfg(test)]
+pub(crate) fn assert_refused_without_hanging(
+    label: &str,
+    f: impl FnOnce() -> bool + Send + 'static,
+) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let _ = tx.send(f());
+    });
+    let refused = rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap_or_else(|_| panic!("{label} must refuse without hanging (5s bound)"));
+    worker.join().unwrap();
+    assert!(refused, "{label} must be refused");
+}
 
 /// Runs the closure with PINVOU3_HOME pointed at a clean temp dir, then
 /// restores and removes the dir. The caller supplies the dir-name prefix
@@ -278,35 +326,6 @@ pub(crate) fn dir_read_only_or_skip(dir: &std::path::Path, test: &str) -> bool {
     }
     true
 }
-
-/// POSIX mode bits of `path`, or `None` where the platform has none.
-///
-/// Permission assertions belong to the platform layer: a feature test that
-/// writes its own `#[cfg(unix)]` block puts an OS conditional outside an
-/// adapter (architecture guard `rust_target_cfg_outside_adapter`), and every
-/// such copy drifts on its own. Callers assert `Some(0o600)` and skip on
-/// `None`.
-#[cfg(test)]
-pub(crate) use filesystem::permission_bits;
-
-#[cfg(test)]
-pub(crate) use filesystem::with_read_permission_denied;
-
-/// Loosens `path` to 0644 the way a pre-hardening build's umask left it, so a
-/// test can prove the next write tightens it. No-op (and reports `false`)
-/// where the platform has no mode bits.
-#[cfg(test)]
-pub(crate) use filesystem::loosen_to_world_readable_for_test;
-
-/// Bounded-refusal assertion for an operation that must fail fast on a
-/// planted non-regular target (FIFO/device) instead of hanging: runs `f` on
-/// a worker thread and requires it to report `true` within 5 seconds. On
-/// timeout the test panics while the abandoned worker (holding no lock) is
-/// left to finish or die on its own, so the red does not cascade; a `false`
-/// result within the bound is a plain refusal-assertion failure. The repo
-/// convention for the hardened private-data primitives.
-#[cfg(test)]
-pub(crate) use filesystem::assert_refused_without_hanging;
 
 /// Bounded-run containment for a worker that may hold a cross-process lock
 /// (mcp.lock, a scope/transaction lock, the landing lease): spawns `worker`

@@ -766,16 +766,6 @@ impl TurnLifecycle {
         }
     }
 
-    /// 当前轮的引擎 turn id(TurnStarted 到达时的 behavior 身份)快照,认领前
-    /// 调用:reclaim 终态按同一 id 精确收口 timing 注册条目,避免并发登记窗口
-    /// 里队尾属于更晚登记的轮次(2026-11-26 review 指控 3)。认领路径会把
-    /// `state.turn_id` 置空,所以必须在 `claim_reclaimed_with_admission` 之前
-    /// 捕获。TurnStarted 未到的轮次返回 None,收口回退队尾。
-    pub(crate) fn active_engine_turn_id(&self) -> Option<String> {
-        let state = self.state.lock();
-        state.turn_id.clone()
-    }
-
     pub(crate) fn current_runtime_turn_generation(&self) -> Option<u64> {
         let state = self.state.lock();
         if state.active && !state.terminal_closing {
@@ -887,7 +877,6 @@ impl TurnLifecycle {
             state.submission_id = None;
             (reservation_id, state.turn_epoch)
         };
-        crate::features::connectors::visibility::turn_submitted();
         Ok(TurnReservation::new(
             self.clone(),
             reservation_id,
@@ -1007,7 +996,6 @@ impl TurnLifecycle {
         state.submitted = false;
         state.active_reservation_id = None;
         drop(state);
-        crate::features::connectors::visibility::turn_finished();
     }
 
     /// Replace every engine-only user prompt registered during this engine's
@@ -1142,7 +1130,6 @@ impl TurnLifecycle {
             // pending_cancel is intentionally left untouched: consumption is
             // echo-gated, so a stale arm can never fire onto this new turn;
             // reserve() (or the next arm) clears it.
-            crate::features::connectors::visibility::turn_submitted();
             true
         } else {
             false
@@ -1159,7 +1146,6 @@ impl TurnLifecycle {
             state.submitted = false;
             state.active_reservation_id = None;
             drop(state);
-            crate::features::connectors::visibility::turn_finished();
         }
     }
 
@@ -1194,9 +1180,6 @@ impl TurnLifecycle {
             newly_active,
         };
         drop(state);
-        if newly_active {
-            crate::features::connectors::visibility::turn_submitted();
-        }
         Some(transition)
     }
 
@@ -1243,7 +1226,6 @@ impl TurnLifecycle {
                 fallback,
             }
         };
-        crate::features::connectors::visibility::turn_finished();
         Some(transition)
     }
 
@@ -1275,7 +1257,6 @@ impl TurnLifecycle {
                 fallback,
             })
         };
-        crate::features::connectors::visibility::turn_finished();
         transition
     }
 
@@ -1380,7 +1361,6 @@ impl TurnLifecycle {
         state.active = false;
         state.turn_id = None;
         drop(state);
-        crate::features::connectors::visibility::turn_finished();
         true
     }
 
@@ -1421,7 +1401,6 @@ impl TurnLifecycle {
         state.terminal_emitted = true;
         state.terminal_closing = true;
         drop(state);
-        crate::features::connectors::visibility::turn_finished();
         true
     }
 
@@ -1773,8 +1752,6 @@ async fn finish_reclaimed_lifecycle_turn(
     shell_cleanup_failed: bool,
     operation_rejected: bool,
 ) -> Option<EmittedTerminal> {
-    // timing 收口的身份必须在认领前捕获:认领路径把 state.turn_id 置空。
-    let timing_behavior_turn_id = lifecycle.active_engine_turn_id();
     let transition = lifecycle.claim_reclaimed_with_admission(app, session_id)?;
     let mut terminal_status = status;
     let mut terminal_error = error;
@@ -1840,16 +1817,11 @@ async fn finish_reclaimed_lifecycle_turn(
     }
     // 时间线必须先于 chat:done 落盘。前端收到终态后会重新读取权威时间线；
     // 若先 emit 再写文件，后台/恢复会话会读到旧快照并漏掉完成状态与耗时。
-    // 按 TurnStarted 绑定的 behavior id 精确收口(认领前已捕获):并发登记窗口
-    // 里队尾可能属于更晚登记的轮次,按会话弹队尾会把终态记错条目
-    // (2026-11-26 review 指控 3);TurnStarted 未到的轮次回退队尾。
     let status_text = format!("{terminal_status:?}");
-    crate::features::assistant::timing::finish_turn_by_behavior(
+    crate::features::assistant::timing::finish_turn(
         session_id,
-        timing_behavior_turn_id.as_deref(),
         &status_text,
         terminal_error.as_deref(),
-        None,
     );
     // P0-B: reopen the gate before emitting the terminal — by the time
     // chat:done arrives the slot is released and the frontend's

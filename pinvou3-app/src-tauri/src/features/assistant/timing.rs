@@ -2493,8 +2493,6 @@ mod tests {
         // 模拟当前 forwarder 的单次 observation 收尾(带 usage 与目录摘要)。
         finish_turn_with_observation(
             sid,
-            None,
-            None,
             "Completed",
             None,
             Some(TurnUsage::default()),
@@ -2530,7 +2528,7 @@ mod tests {
         assert_eq!(done_events[1].tool_calls, None, "no observation re-fire");
 
         // Queue drained: further session-keyed finishes are no-ops.
-        finish_turn_with_observation(sid, None, None, "Completed", None, None, None);
+        finish_turn_with_observation(sid, "Completed", None, None, None);
         assert_eq!(
             read_timeline(sid)
                 .unwrap()
@@ -2661,8 +2659,6 @@ mod tests {
         let catalog = ToolCatalogSummary::from_serialized_catalog(2, catalog_json);
         finish_turn_with_observation(
             sid,
-            None,
-            None,
             "Completed",
             None,
             Some(TurnUsage::default()),
@@ -3670,7 +3666,6 @@ mod tests {
 
         finish_turn_by_event(
             sid,
-            None,
             Some("sub-rejected"),
             "Failed",
             Some("engine preflight"),
@@ -3692,7 +3687,7 @@ mod tests {
         );
 
         // 令牌未命中:携带提交绑定的队尾不得被兜底收走。
-        finish_turn_by_event(sid, None, Some("sub-unknown"), "Failed", None, None);
+        finish_turn_by_event(sid, Some("sub-unknown"), "Failed", None, None);
         assert!(
             !read_timeline(sid)
                 .unwrap()
@@ -3701,7 +3696,7 @@ mod tests {
             "an unknown token must not claim the newer bound registration"
         );
         // 它自己的令牌仍能精确收口。
-        finish_turn_by_event(sid, None, Some("sub-newer"), "Completed", None, None);
+        finish_turn_by_event(sid, Some("sub-newer"), "Completed", None, None);
         assert!(!has_active_turn(sid));
 
         clear_session(sid);
