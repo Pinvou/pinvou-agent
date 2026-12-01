@@ -232,9 +232,14 @@ export function modelDuplicationKey(modelId, baseUrl, route, preset) {
  * guard must block the second save even though the lane folds differ.
  */
 export function exactModelKey(modelId, baseUrl, route) {
+  // Round-36 review (J P2, namespace): the exact channel carries its own
+  // `E:` tag — a custom id literally named `L:foo` would otherwise produce
+  // the byte-identical string as a saved local Foo's tagged canonical key
+  // (zhuowp: the same witness with `L:mixer`). Both channels are
+  // unreachable from raw id bytes.
   const id = (modelId || '').trim();
   const routeKey = (route || '').trim().toLowerCase();
-  return `${id}\n${normalizeBaseUrlKey(baseUrl)}\n${routeKey}`;
+  return `E:${id}\n${normalizeBaseUrlKey(baseUrl)}\n${routeKey}`;
 }
 
 /**
@@ -254,6 +259,8 @@ export function modelDuplicationKeys(modelId, baseUrl, route, preset) {
   // untagged intersection made saved Local `Foo` (canonical `foo`) falsely
   // block a custom `foo` whose exact bytes differ; with the tag, a
   // non-local candidate simply has no `L:` line to meet.
+  // Both channels are tag-prefixed (`E:`/`L:`), so raw id bytes can never
+  // cross from one domain into the other.
   const keys = new Set([exactModelKey(modelId, baseUrl, route)]);
   if (preset === 'local_vllm') {
     keys.add(`L:${modelDuplicationKey(modelId, baseUrl, route, preset)}`);

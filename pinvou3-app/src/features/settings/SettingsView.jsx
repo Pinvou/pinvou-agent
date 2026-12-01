@@ -100,7 +100,18 @@ inFlightModelCreates.exactByKey = new Map();
 // successful list presents the identity again.
 inFlightModelCreates.acceptedAbsence = new Set();
 // Dual-key candidates (modelDuplicationKeys) register/release/check as a set.
-const registerInFlightKeys = keys => { for (const k of keys) inFlightModelCreates.add(k); };
+const registerInFlightKeys = keys => {
+  for (const k of keys) {
+    inFlightModelCreates.add(k);
+    // Round-36 review (J+zhuowp P2, write generations): a NEW deliberate
+    // write invalidates any recorded accepted-absence tombstone at
+    // registration — a fresh re-add after a proven deletion must book
+    // normally even when its own tail read fails. A late OLD completion
+    // registered long ago carries no registration here and stays
+    // tombstone-blocked.
+    inFlightModelCreates.acceptedAbsence.delete(k);
+  }
+};
 const releaseInFlightKeys = keys => { for (const k of keys) inFlightModelCreates.delete(k); };
 const inFlightHits = keys => keysHit(keys, inFlightModelCreates);
 // 表单弹窗代数(复审 P2 r13:完成的保存关闭新弹窗):每次挂载自增,提交时
@@ -1120,7 +1131,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
         const readPublishedEvidence = () => (typeof bridge.models?.readPublishedModelsEvidence === 'function'
           ? bridge.models.readPublishedModelsEvidence()
           : null);
-        const closingSeqBefore = readPublishedEvidence()?.seq ?? null;
+        let closingSeqBefore = readPublishedEvidence()?.seq ?? null;
         const grantBatchClosingFloor = before => {
           const after = readPublishedEvidence();
           if (!after || before == null || after.seq == null || after.seq <= before) return;
@@ -1150,6 +1161,12 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
             // 跑全链,裁定照常生效(复审 P2×2,见 bookSaveOutcome)。
             bookSaveOutcome(rowKeys, outcome);
             added += 1;
+            // 逐写基线(round-36 review J P2 + zhuowp P2-4):基线跟踪**最后
+            // 一次写入**之后的受理序号——批量中途的已受理发布(如 A 落库后
+            // 的 A-only 列表)对后续行 B 是"写入前"证据,不得作为 B 的缺席
+            // 地板凭据;被弃的收尾读取因此不再清掉 B 的预订。
+            const evidenceNow = readPublishedEvidence();
+            if (evidenceNow && evidenceNow.seq != null) closingSeqBefore = evidenceNow.seq;
           }
           if (batchReloadAvailable) await bridge.models.reloadSavedModels();
           grantBatchClosingFloor(closingSeqBefore);
@@ -1948,8 +1965,11 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
       const frozenOthers = editingKeySet && frozenListed
         ? new Set([...frozenListed].filter(key => !editingKeySet.has(key)))
         : frozenListed;
-      const duplicateSaved = (!editIdentityUnchanged && keysHit(formKeys, formSavedKeys)) || keysHit(formKeys, pendingSavedKeys)
-        || (!editIdentityUnchanged && !!frozenOthers && keysHit(formKeys, frozenOthers));
+      const legacyPairEdit = !!editingKeys && keysHit(editingKeys, formSavedKeys);
+      const mirrorAlreadyConflicted = !!editingKeys && !!frozenOthers && keysHit(editingKeys, frozenOthers);
+      const duplicateSaved = (!editIdentityUnchanged && keysHit(formKeys, formSavedKeys) && !legacyPairEdit)
+        || keysHit(formKeys, pendingSavedKeys)
+        || (!editIdentityUnchanged && !!frozenOthers && keysHit(formKeys, frozenOthers) && !mirrorAlreadyConflicted);
       // 按钮态与 doSave 的守卫同口径(r4 复审 MINOR):同身份在途(注册表,
       // 跨弹窗重开存活)或本地行添加挂起时守卫会静默吞掉点击——按钮不得在
       // 这些窗口里看起来可点。

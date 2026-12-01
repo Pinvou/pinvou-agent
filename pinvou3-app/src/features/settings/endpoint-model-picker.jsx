@@ -87,13 +87,22 @@ const EndpointModelPicker = ({ open, onClose, listing, loading, onPick, filterab
     // Read side carries the SAME dual-key relation as the write guards
     // (round-35 review J P3: the singular-key display could show Add for a
     // byte-equal cross-form twin the handler then silently refuses).
-    const uniqueKeys = new Set();
-    for (const row of rows) {
-      for (const key of modelDuplicationKeys(row.id, baseUrl, route, preset)) uniqueKeys.add(key);
-    }
-    if (!savedSet) return uniqueKeys.size;
+    // Round-36 review (J P3): count CONFIGURATIONS, not key strings — one
+    // unsaved local row contributes a dual-key set and must not advertise
+    // itself twice. A row is counted once, in discovery order, when its
+    // identity hits neither the saved set nor an earlier counted row.
+    const seenKeys = new Set();
     let addable = 0;
-    for (const key of uniqueKeys) if (!savedSet.has(key)) addable += 1;
+    for (const row of rows) {
+      const rowKeys = modelDuplicationKeys(row.id, baseUrl, route, preset);
+      if (keysHit(rowKeys, seenKeys)) continue;
+      for (const key of rowKeys) seenKeys.add(key);
+      if (!savedSet) {
+        addable += 1;
+        continue;
+      }
+      if (!keysHit(rowKeys, savedSet)) addable += 1;
+    }
     return addable;
   }, [rows, savedSet, baseUrl, route, preset]);
   if (!open) return null;
