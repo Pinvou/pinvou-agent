@@ -51,7 +51,7 @@ const documentStatusBatchSize = 500;
 const uploadIndexPollIntervalMs = 1000;
 const uploadIndexPollTimeoutMs = 60000;
 
-const wait = duration => new Promise(resolve => { window.setTimeout(resolve, duration); });
+const wait = duration => new Promise(resolve => window.setTimeout(resolve, duration));
 
 function uploadPollSetting(name, fallback) {
   const value = Number(window[name]);
@@ -95,6 +95,7 @@ function NoticeBanner({ notice, onClose, role, owner = false, closeLabel }) {
   if (!notice) return null;
   const error = notice.type === 'error';
   return (
+    // biome-ignore lint/a11y/noStaticElementInteractions: backdrop click-to-close layer; the keyboard path is handled by the dialog's top-right close button
     <div
       role={role || (error ? 'alert' : 'status')}
       className={`flex items-start gap-2 rounded-xl border px-3.5 py-3 text-[13px] ${error ? 'border-[#d63a3a]/20 bg-[#d63a3a]/[0.08] text-[#b72f2f] dark:text-[#ff8a80]' : 'border-[#18a957]/20 bg-[#18a957]/[0.08] text-[#0F7A40] dark:text-[#7DD3A8]'}`}
@@ -119,7 +120,6 @@ function OverlayDialog({
   children,
 }) {
   const dialog = (
-    // biome-ignore lint/a11y/noStaticElementInteractions: backdrop click-to-close layer; the keyboard path is handled by the dialog's top-right close button
     <div
       className="fixed inset-0 z-[80] flex items-center justify-center bg-[#17181b]/35 p-4 backdrop-blur-[2px] animate-in fade-in duration-150 motion-reduce:animate-none"
       onMouseDown={() => { if (!closeDisabled) onClose(); }}
@@ -258,10 +258,10 @@ function RemoteKnowledgeView({ t, localEmbedSupported }) {
     });
   }, []);
   const connecting = isBusy('connect');
-  const invitationIsShareLink = invitation.trimStart().startsWith('pinvou-knowledge://share');
+  const invitationIsShareLink = invitation.trim().startsWith('pinvou-knowledge://share');
   const connectionDetailsReady = Boolean(deviceName.trim() && invitation.trim());
   const visibleNearbyHosts = useMemo(
-    () => nearbyHosts.filter(item => connections.every(connection => connection.serverId !== item.serverId)),
+    () => nearbyHosts.filter(item => !connections.some(connection => connection.serverId === item.serverId)),
     [connections, nearbyHosts],
   );
   const pendingOwnerJoinRequests = useMemo(
@@ -271,9 +271,9 @@ function RemoteKnowledgeView({ t, localEmbedSupported }) {
   const totalDocuments = collections.reduce((total, collection) => total + (collection.docCount || 0), 0);
   const totalChunks = collections.reduce((total, collection) => total + (collection.chunkCount || 0), 0);
   const uploadHasStarted = uploadQueue.some(item => item.status !== 'queued');
-  const uploadCloseLabel = uploadHasStarted
-    ? (uploadInProgress ? t.remoteKbCollapse : t.remoteKbDone)
-    : t.remoteKbCancel;
+  const uploadCloseLabel = !uploadHasStarted
+    ? t.remoteKbCancel
+    : (uploadInProgress ? t.remoteKbCollapse : t.remoteKbDone);
 
   const closeUploadDialog = useCallback(() => {
     if (!uploadHasStarted) setPublishDraft(null);
@@ -303,7 +303,7 @@ function RemoteKnowledgeView({ t, localEmbedSupported }) {
       return value;
     } catch (error) {
       setNotice({ type: 'error', text: String(error) });
-      return;
+      return undefined;
     } finally {
       releaseBusy(key);
     }
@@ -322,8 +322,9 @@ function RemoteKnowledgeView({ t, localEmbedSupported }) {
     else setNotice(feedback);
   }
 
+  /* eslint-disable react-hooks/immutability, react-hooks/exhaustive-deps -- existing structure: download polling is only rebuilt when download state flips; adding loadConnections would cause cyclic rebuilds */
   useEffect(() => {
-    if (!isTauriAvailable()) return;
+    if (!isTauriAvailable()) return undefined;
     let disposed = false;
     let unlisten = null;
     listenTauri('shared-knowledge-host-progress', event => {
@@ -343,9 +344,8 @@ function RemoteKnowledgeView({ t, localEmbedSupported }) {
     };
   }, []);
 
-  /* eslint-disable react-hooks/immutability, react-hooks/exhaustive-deps -- existing structure: download polling is only rebuilt when download state flips; adding loadConnections would cause cyclic rebuilds */
   useEffect(() => {
-    if (!showOwnerPanel || !ownerModelStatus?.downloading || !selectedServerId) return;
+    if (!showOwnerPanel || !ownerModelStatus?.downloading || !selectedServerId) return undefined;
     const serverId = selectedServerId;
     const requestId = ownerPanelRequestRef.current;
     const timer = window.setInterval(async () => {
@@ -360,7 +360,6 @@ function RemoteKnowledgeView({ t, localEmbedSupported }) {
     }, 2000);
     return () => window.clearInterval(timer);
   }, [showOwnerPanel, ownerModelStatus?.downloading, selectedServerId]);
-  /* eslint-enable react-hooks/immutability, react-hooks/exhaustive-deps */
 
   const closeOwnerPanel = useCallback(() => {
     ownerPanelRequestRef.current += 1;
@@ -393,7 +392,7 @@ function RemoteKnowledgeView({ t, localEmbedSupported }) {
   }, []);
 
   useEffect(() => {
-    if (!showOwnerPanel || showRecoveryCode || showRestoreDialog || confirmation) return;
+    if (!showOwnerPanel || showRecoveryCode || showRestoreDialog || confirmation) return undefined;
     const frame = window.requestAnimationFrame(() => {
       (ownerPanelTab === 'host' ? ownerHostTabRef : ownerPeopleTabRef).current?.focus();
     });
@@ -603,7 +602,7 @@ function RemoteKnowledgeView({ t, localEmbedSupported }) {
   useEffect(() => {
     if (!isOwner || !selectedServerId) {
       setOwnerJoinRequests([]);
-      return;
+      return undefined;
     }
     let disposed = false;
     const serverId = selectedServerId;
@@ -628,16 +627,14 @@ function RemoteKnowledgeView({ t, localEmbedSupported }) {
       window.clearInterval(timer);
     };
   }, [isOwner, selectedServerId]);
-  /* eslint-enable react-hooks/set-state-in-effect */
   /* eslint-disable react-hooks/set-state-in-effect -- existing structure: on selected collection/server change, synchronously fetch lists and converge the recycle-bin toggle; run-once semantics */
   useEffect(() => { loadCollections(selectedServerId); }, [loadCollections, selectedServerId]);
   useEffect(() => { loadDocuments(selectedServerId, selectedCollectionId, true); }, [loadDocuments, selectedCollectionId, selectedServerId]);
   useEffect(() => {
     if (selectedConnection && !canManage && includeTrash) setIncludeTrash(false);
   }, [canManage, includeTrash, selectedConnection]);
-  /* eslint-enable react-hooks/set-state-in-effect */
   useEffect(() => {
-    if (!showConnector && !showOwnerPanel && !showCollectionCreator && !showPublishDialog && !showUploadDialog && !showRecoveryCode && !showRestoreDialog && !documentToTrash && !confirmation) return;
+    if (!showConnector && !showOwnerPanel && !showCollectionCreator && !showPublishDialog && !showUploadDialog && !showRecoveryCode && !showRestoreDialog && !documentToTrash && !confirmation) return undefined;
     const closeOnEscape = event => {
       if (event.key !== 'Escape') return;
       if (confirmation) finishConfirmation(false);
@@ -939,7 +936,7 @@ function RemoteKnowledgeView({ t, localEmbedSupported }) {
     const confirmed = await requestConfirmation({
       testId: 'remote-remove-member-confirm',
       title: t.remoteKbRemoveMemberAction,
-      description: t.remoteKbRemoveMemberConfirm.replace('{name}', () => device.name),
+      description: t.remoteKbRemoveMemberConfirm.replace('{name}', device.name),
       confirmLabel: t.remoteKbRemoveMemberAction,
       dangerous: true,
     });
@@ -953,7 +950,7 @@ function RemoteKnowledgeView({ t, localEmbedSupported }) {
     const confirmed = await requestConfirmation({
       testId: 'remote-owner-change-confirm',
       title: owner ? t.remoteKbPromoteOwner : t.remoteKbDemoteOwner,
-      description: (owner ? t.remoteKbPromoteOwnerConfirm : t.remoteKbDemoteOwnerConfirm).replace('{name}', () => device.name),
+      description: (owner ? t.remoteKbPromoteOwnerConfirm : t.remoteKbDemoteOwnerConfirm).replace('{name}', device.name),
       confirmLabel: owner ? t.remoteKbPromoteOwner : t.remoteKbDemoteOwner,
     });
     if (!confirmed) return;
@@ -1039,7 +1036,7 @@ function RemoteKnowledgeView({ t, localEmbedSupported }) {
     const confirmed = await requestConfirmation({
       testId: 'remote-permanent-delete-confirm',
       title: t.remoteKbPermanentDelete,
-      description: t.remoteKbPermanentDeleteConfirm.replace('{name}', () => name),
+      description: t.remoteKbPermanentDeleteConfirm.replace('{name}', name),
       confirmLabel: t.remoteKbPermanentDelete,
       dangerous: true,
     });
@@ -1300,14 +1297,14 @@ function RemoteKnowledgeView({ t, localEmbedSupported }) {
     const processing = (counts.pending_index || 0) + (counts.duplicate_pending || 0);
     const failed = (counts.index_failed || 0) + (counts.duplicate_failed || 0) + (counts.failed || 0);
     const summary = [
-      completed ? t.remoteKbUploadSuccess.replace('{count}', () => String(completed)) : '',
-      existing ? t.remoteKbUploadExistingSummary.replace('{count}', () => String(existing)) : '',
-      processing ? t.remoteKbUploadProcessingSummary.replace('{count}', () => String(processing)) : '',
-      failed ? t.remoteKbUploadFailedSummary.replace('{count}', () => String(failed)) : '',
+      completed ? t.remoteKbUploadSuccess.replace('{count}', String(completed)) : '',
+      existing ? t.remoteKbUploadExistingSummary.replace('{count}', String(existing)) : '',
+      processing ? t.remoteKbUploadProcessingSummary.replace('{count}', String(processing)) : '',
+      failed ? t.remoteKbUploadFailedSummary.replace('{count}', String(failed)) : '',
     ].filter(Boolean).join(' · ');
     setNotice({
       type: failed || refreshError ? 'error' : 'success',
-      text: refreshError ? `${summary} ${t.remoteKbUploadRefreshFailed.replace('{error}', () => refreshError)}` : summary,
+      text: refreshError ? `${summary} ${t.remoteKbUploadRefreshFailed.replace('{error}', refreshError)}` : summary,
     });
   }
 
@@ -1519,8 +1516,8 @@ function RemoteKnowledgeView({ t, localEmbedSupported }) {
               <p className="text-[13px] font-semibold">{t.remoteKbClientOutdatedTitle}</p>
               <p className="mt-0.5 text-[12px] leading-5 opacity-85">
                 {t.remoteKbClientOutdatedDesc
-                  .replace('{appVersion}', () => hostStatus.appVersion || '—')
-                  .replace('{serviceVersion}', () => hostStatus.serviceVersion || '—')}
+                  .replace('{appVersion}', hostStatus.appVersion || '—')
+                  .replace('{serviceVersion}', hostStatus.serviceVersion || '—')}
               </p>
             </div>
           </div>
@@ -1644,7 +1641,9 @@ function RemoteKnowledgeView({ t, localEmbedSupported }) {
                 )}
               </div>
 
-              {collections.length ? (
+              {!collections.length ? (
+                <div className={`rounded-2xl border border-dashed border-[#d4d8e2] py-12 text-center text-[13px] dark:border-white/15 ${muted}`}>{t.remoteKbNoCollections}</div>
+              ) : (
                 <div data-testid="remote-collections-grid" className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
                   {collections.map(collection => {
                     const color = stableAccentColor(collection.name);
@@ -1688,8 +1687,6 @@ function RemoteKnowledgeView({ t, localEmbedSupported }) {
                     );
                   })}
                 </div>
-              ) : (
-                <div className={`rounded-2xl border border-dashed border-[#d4d8e2] py-12 text-center text-[13px] dark:border-white/15 ${muted}`}>{t.remoteKbNoCollections}</div>
               )}
             </section>
 
@@ -1823,7 +1820,7 @@ function RemoteKnowledgeView({ t, localEmbedSupported }) {
                 className="h-2 overflow-hidden rounded-full bg-[#e8ebf0] dark:bg-white/10"
               >
                 <div
-                  className={`h-full rounded-full transition-[width] duration-500 ${hostProgress.phase === 'failed' ? 'bg-[#d63a3a]' : 'bg-[#0B57D0] dark:bg-[#A8C7FA]'} ${['complete', 'failed'].includes(hostProgress.phase) ? '' : 'animate-pulse'}`}
+                  className={`h-full rounded-full transition-[width] duration-500 ${hostProgress.phase === 'failed' ? 'bg-[#d63a3a]' : 'bg-[#0B57D0] dark:bg-[#A8C7FA]'} ${!['complete', 'failed'].includes(hostProgress.phase) ? 'animate-pulse' : ''}`}
                   style={{ width: `${Math.max(5, Math.min(100, hostProgress.percent || 0))}%` }}
                 />
               </div>
@@ -2115,7 +2112,7 @@ function RemoteKnowledgeView({ t, localEmbedSupported }) {
                               )}
                               {!device.scope?.includes('owner') && <button type="button" className={quiet} disabled={busy} onClick={() => updateMember(device, { revoked: !device.revoked })}>{device.revoked ? t.remoteKbRestoreAccess : t.remoteKbRevokeAccess}</button>}
                               {isLocalHostOwner && !current && !device.revoked && <button type="button" className={quiet} disabled={busy} onClick={() => changeOwner(device, device.scope !== 'owner')}>{device.scope === 'owner' ? t.remoteKbDemoteOwner : t.remoteKbPromoteOwner}</button>}
-                              {!current && device.scope !== 'owner' && <button type="button" className={danger} disabled={busy} onClick={() => removeMember(device)} aria-label={t.remoteKbRemoveMember.replace('{name}', () => device.name)} title={t.remoteKbRemoveMember.replace('{name}', () => device.name)}><Trash2 size={13} /></button>}
+                              {!current && device.scope !== 'owner' && <button type="button" className={danger} disabled={busy} onClick={() => removeMember(device)} aria-label={t.remoteKbRemoveMember.replace('{name}', device.name)} title={t.remoteKbRemoveMember.replace('{name}', device.name)}><Trash2 size={13} /></button>}
                             </div>
                           </div>
                         );
@@ -2262,6 +2259,7 @@ function RemoteKnowledgeView({ t, localEmbedSupported }) {
             {localCollections.length ? (
               <select
                 // biome-ignore lint/a11y/noAutofocus: focus the collection selector as soon as the dialog opens; focus is the selection intent
+                // biome-ignore lint/a11y/noAutofocus: confirmation dialog focuses the cancel button by default; existing protection against accidental dangerous actions
                 autoFocus
                 className={field}
                 value={publishCollectionId}
@@ -2297,8 +2295,8 @@ function RemoteKnowledgeView({ t, localEmbedSupported }) {
           >
             {uploadDiscovery && (
               <p data-testid="remote-folder-discovery-summary" className={`mb-3 text-[12px] ${muted}`}>
-                {t.remoteKbFolderSummary.replace('{count}', () => String(uploadDiscovery.count))}
-                {uploadDiscovery.skipped ? ` · ${t.remoteKbFolderSkipped.replace('{count}', () => String(uploadDiscovery.skipped))}` : ''}
+                {t.remoteKbFolderSummary.replace('{count}', String(uploadDiscovery.count))}
+                {uploadDiscovery.skipped ? ` · ${t.remoteKbFolderSkipped.replace('{count}', String(uploadDiscovery.skipped))}` : ''}
               </p>
             )}
             <div className="max-h-[360px] overflow-y-auto rounded-2xl border border-[#ececf1] dark:border-white/10">
@@ -2312,10 +2310,10 @@ function RemoteKnowledgeView({ t, localEmbedSupported }) {
                     {item.error && <p className="mt-0.5 truncate text-[11px] text-[#d63a3a] dark:text-[#ff8a80]" title={item.error}>{item.error}</p>}
                   </div>
                   {item.status !== 'queued' && (
-                      <span className={`inline-flex shrink-0 items-center gap-1.5 text-[11.5px] ${['success', 'duplicate'].includes(item.status) ? 'text-[#0F7A40] dark:text-[#7DD3A8]' : ['failed', 'index_failed', 'duplicate_failed'].includes(item.status) ? 'text-[#d63a3a] dark:text-[#ff8a80]' : ['pending_index', 'duplicate_pending'].includes(item.status) ? 'text-[#96600F] dark:text-[#eab66f]' : muted}`}>
+                      <span className={`inline-flex shrink-0 items-center gap-1.5 text-[11.5px] ${item.status === 'success' || item.status === 'duplicate' ? 'text-[#0F7A40] dark:text-[#7DD3A8]' : item.status === 'failed' || item.status === 'index_failed' || item.status === 'duplicate_failed' ? 'text-[#d63a3a] dark:text-[#ff8a80]' : item.status === 'pending_index' || item.status === 'duplicate_pending' ? 'text-[#96600F] dark:text-[#eab66f]' : muted}`}>
                       {item.status === 'uploading' && <RefreshCw size={13} className="animate-spin" />}
-                      {['success', 'duplicate'].includes(item.status) && <CheckCircle2 size={13} />}
-                      {['failed', 'index_failed', 'duplicate_failed'].includes(item.status) && <AlertTriangle size={13} />}
+                      {(item.status === 'success' || item.status === 'duplicate') && <CheckCircle2 size={13} />}
+                      {(item.status === 'failed' || item.status === 'index_failed' || item.status === 'duplicate_failed') && <AlertTriangle size={13} />}
                       {(item.status === 'pending_index' || item.status === 'duplicate_pending') && !item.pollTimedOut && <RefreshCw size={13} className="animate-spin" />}
                       {(item.status === 'pending_index' || item.status === 'duplicate_pending') && item.pollTimedOut
                         ? (item.status === 'duplicate_pending' ? t.remoteKbUploadExistingStillIndexing : t.remoteKbUploadStillIndexing)
@@ -2353,7 +2351,6 @@ function RemoteKnowledgeView({ t, localEmbedSupported }) {
           >
             <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
               <button
-                // biome-ignore lint/a11y/noAutofocus: confirmation dialog focuses the cancel button by default; existing protection against accidental dangerous actions
                 autoFocus
                 type="button"
                 data-testid={`${confirmation.testId || 'remote-action-confirm'}-cancel`}
@@ -2377,7 +2374,7 @@ function RemoteKnowledgeView({ t, localEmbedSupported }) {
         {documentToTrash && !confirmation && (
           <OverlayDialog
             testId="remote-document-trash-confirm"
-            title={t.remoteKbDocumentTrashConfirm.replace('{name}', () => documentToTrash.name)}
+            title={t.remoteKbDocumentTrashConfirm.replace('{name}', documentToTrash.name)}
             description={t.remoteKbDocumentTrashHint}
             icon={Trash2}
             onClose={() => setDocumentToTrash(null)}

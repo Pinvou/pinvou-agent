@@ -10,11 +10,17 @@ const DESIGN_MESSAGE_TYPES = {
 };
 
 function buildDesignRuntimeScript() {
-  // Message types are injected verbatim from DESIGN_MESSAGE_TYPES as the IIFE
-  // argument (the function body is itself a template interpolation, so a
-  // nested ${...} would not parse) and the 8 'pinvou:design-*' strings exist
-  // only once in the source tree.
-  return `(${function designRuntime(TYPES) {
+  return `(${function designRuntime() {
+    const TYPES = {
+      READY: 'pinvou:design-runtime-ready',
+      ELEMENT_SELECTED: 'pinvou:design-element-selected',
+      APPLY_CHANGE: 'pinvou:design-apply-change',
+      CHANGE_APPLIED: 'pinvou:design-change-applied',
+      ELEMENT_MUTATED: 'pinvou:design-element-mutated',
+      CLEAR_CHANGES: 'pinvou:design-clear-changes',
+      ERROR: 'pinvou:design-runtime-error',
+      DESTROY: 'pinvou:design-runtime-destroy',
+    };
     const STYLE_FIELDS = ['color','backgroundColor','fontSize','fontWeight','width','height','minWidth','maxWidth','minHeight','maxHeight','display','position','top','right','bottom','left','zIndex','opacity','lineHeight','letterSpacing','textAlign','fontFamily','backgroundImage','backgroundSize','backgroundPosition','backgroundRepeat','marginTop','marginRight','marginBottom','marginLeft','paddingTop','paddingRight','paddingBottom','paddingLeft','gap','rowGap','columnGap','flexDirection','justifyContent','alignItems','overflow','borderTopColor','borderTopLeftRadius','borderRadius','visibility','cursor'];
     const DATA_ID = 'data-pinvou-design-id';
     let nextId = 1;
@@ -30,14 +36,14 @@ function buildDesignRuntimeScript() {
 
     function post(type, payload) {
       try {
-        window.parent.postMessage({ source: 'pinvou-design-runtime', type, payload: payload || {} }, '*');
-      } catch {
+        window.parent.postMessage({ source: 'pinvou-design-runtime', type: type, payload: payload || {} }, '*');
+      } catch (error) {
         /* noop */
       }
     }
 
     function escapeIdent(value) {
-      return String(value || '').replaceAll(/[^a-zA-Z0-9_-]/g, function (ch) { return '\\\\' + ch; });
+      return String(value || '').replace(/[^a-zA-Z0-9_-]/g, function (ch) { return '\\\\' + ch; });
     }
 
     function selectorPart(element) {
@@ -49,7 +55,7 @@ function buildDesignRuntimeScript() {
         .slice(0, 2)
         .map(function (name) { return '.' + escapeIdent(name); })
         .join('');
-      let nth = '';
+      const nth = '';
       const parent = element.parentElement;
       if (parent) {
         const siblings = Array.prototype.slice.call(parent.children || [])
@@ -80,9 +86,19 @@ function buildDesignRuntimeScript() {
         const cls = element.className.trim().split(/\s+/).filter(Boolean)[0];
         if (cls) return tag + '.' + cls;
       }
-      const text = String(element.textContent || '').trim().replaceAll(/\s+/g, ' ');
+      const text = String(element.textContent || '').trim().replace(/\s+/g, ' ');
       if (text) return tag + ' "' + (text.length > 24 ? text.slice(0, 23) + '...' : text) + '"';
       return tag;
+    }
+
+    function breadcrumbs(element) {
+      const items = [];
+      let current = element;
+      while (current && current.nodeType === 1 && current !== document.documentElement && items.length < 8) {
+        items.unshift(selectorPart(current));
+        current = current.parentElement;
+      }
+      return items;
     }
 
     function elementId(element) {
@@ -108,7 +124,7 @@ function buildDesignRuntimeScript() {
         'box-shadow:0 0 0 1px rgba(255,255,255,.85),0 10px 30px rgba(0,0,0,.18)',
         'display:none'
       ].join(';');
-      document.documentElement.append(box);
+      document.documentElement.appendChild(box);
       return box;
     }
 
@@ -124,7 +140,7 @@ function buildDesignRuntimeScript() {
         'border-style:solid',
         'display:none'
       ].join(';');
-      document.documentElement.append(band);
+      document.documentElement.appendChild(band);
       return band;
     }
 
@@ -143,7 +159,7 @@ function buildDesignRuntimeScript() {
         'font:600 10px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace',
         'box-shadow:0 2px 8px rgba(0,0,0,.18)'
       ].join(';');
-      document.documentElement.append(label);
+      document.documentElement.appendChild(label);
       return label;
     }
 
@@ -152,7 +168,7 @@ function buildDesignRuntimeScript() {
       layer.dataset.pinvouDesignHandles = 'true';
       // No inset shorthand: the string reaches the bundle verbatim, Safari 14.0 cannot parse it, and the handle layer would lose its full-screen base.
       layer.style.cssText = 'position:fixed;top:0;right:0;bottom:0;left:0;z-index:2147483647;pointer-events:none;display:none';
-      document.documentElement.append(layer);
+      document.documentElement.appendChild(layer);
       return layer;
     }
 
@@ -188,7 +204,7 @@ function buildDesignRuntimeScript() {
 
     function px(value) {
       // eslint-disable-next-line unicorn/prefer-number-coercion -- parseFloat parses values with a px unit suffix; Number() would yield NaN
-      const parsed = Number.parseFloat(String(value || ''));
+      const parsed = parseFloat(String(value || ''));
       return Number.isFinite(parsed) ? parsed : 0;
     }
 
@@ -237,8 +253,8 @@ function buildDesignRuntimeScript() {
       const midX = rect.left + rect.width / 2;
       const midY = rect.top + rect.height / 2;
       return {
-        x: dir.includes('w') ? rect.left : dir.includes('e') ? rect.right : midX,
-        y: dir.includes('n') ? rect.top : dir.includes('s') ? rect.bottom : midY,
+        x: dir.indexOf('w') >= 0 ? rect.left : dir.indexOf('e') >= 0 ? rect.right : midX,
+        y: dir.indexOf('n') >= 0 ? rect.top : dir.indexOf('s') >= 0 ? rect.bottom : midY,
       };
     }
 
@@ -271,7 +287,7 @@ function buildDesignRuntimeScript() {
           'pointer-events:auto'
         ].join(';');
         dot.addEventListener('mousedown', function (event) { startResize(element, dir, event); }, true);
-        handleLayer.append(dot);
+        handleLayer.appendChild(dot);
       });
     }
 
@@ -317,7 +333,7 @@ function buildDesignRuntimeScript() {
         if (!selection) return;
         selection.removeAllRanges();
         selection.addRange(range);
-      } catch { /* ignore */ }
+      } catch (e) { /* ignore */ }
     }
 
     function snapshot(element) {
@@ -331,6 +347,7 @@ function buildDesignRuntimeScript() {
         label: elementLabel(element),
         tagName: element.tagName.toLowerCase(),
         className: element.className && typeof element.className === 'string' ? element.className : '',
+        breadcrumbs: breadcrumbs(element),
         // eslint-disable-next-line unicorn/prefer-dom-node-text-content -- innerText takes the rendered text (<br>/block line breaks); textContent is only the fallback for detached nodes
         text: String(element.innerText || element.textContent || '').trim().slice(0, 240),
         rect: {
@@ -339,7 +356,7 @@ function buildDesignRuntimeScript() {
           width: Math.round(rect.width),
           height: Math.round(rect.height),
         },
-        computedStyle,
+        computedStyle: computedStyle,
       };
     }
 
@@ -350,8 +367,7 @@ function buildDesignRuntimeScript() {
 
     function rememberOriginal(selector, element, type, property, originalValue, hasOriginalValue) {
       if (!selector || !element) return;
-      if (!originals[selector]) originals[selector] = { text: null, styles: Object.create(null) };
-      const bucket = originals[selector];
+      const bucket = originals[selector] || (originals[selector] = { text: null, styles: Object.create(null) });
       if (type === 'text' && bucket.text == null) {
         bucket.text = hasOriginalValue ? String(originalValue == null ? '' : originalValue) : (element.textContent || '');
       }
@@ -386,9 +402,9 @@ function buildDesignRuntimeScript() {
         }
         if (currentSelected === element) drawSelected();
         if (currentHover === element) draw(hoverBox, currentHover);
-        post(TYPES.CHANGE_APPLIED, { changeId, selector, ok: true });
+        post(TYPES.CHANGE_APPLIED, { changeId: changeId, selector: selector, ok: true });
       } catch (error) {
-        post(TYPES.CHANGE_APPLIED, { changeId, selector, ok: false, error: String(error && error.message || error) });
+        post(TYPES.CHANGE_APPLIED, { changeId: changeId, selector: selector, ok: false, error: String(error && error.message || error) });
       }
     }
 
@@ -415,7 +431,7 @@ function buildDesignRuntimeScript() {
       post(TYPES.ELEMENT_MUTATED, {
         element: snapshot(element),
         groupLabel: groupLabel || 'Edit',
-        changes,
+        changes: changes,
       });
     }
 
@@ -431,7 +447,7 @@ function buildDesignRuntimeScript() {
       try {
         const selection = window.getSelection();
         if (selection) selection.removeAllRanges();
-      } catch { /* ignore */ }
+      } catch (e) { /* ignore */ }
       if (!commit) {
         element.textContent = oldText;
         drawSelected();
@@ -439,11 +455,11 @@ function buildDesignRuntimeScript() {
         return;
       }
       rememberOriginal(selectorFor(element), element, 'text', null, oldText, true);
-      if (oldText === nextText) {
+      if (oldText !== nextText) {
+        commitMutations(element, [{ type: 'text', oldValue: oldText, newValue: nextText }], 'Text Edit');
+      } else {
         drawSelected();
         postSelection(element);
-      } else {
-        commitMutations(element, [{ type: 'text', oldValue: oldText, newValue: nextText }], 'Text Edit');
       }
       suppressClick = true;
       setTimeout(function () { suppressClick = false; }, 0);
@@ -485,16 +501,16 @@ function buildDesignRuntimeScript() {
       selectedBox.style.transition = 'none';
       dimensionLabel.style.transition = 'none';
       function onMove(ev) {
-        const dx = ev.clientX - startX;
-        const dy = ev.clientY - startY;
+        let dx = ev.clientX - startX;
+        let dy = ev.clientY - startY;
         let w = start.width;
         let h = start.height;
-        if (dir.includes('e')) w = start.width + dx;
-        if (dir.includes('w')) w = start.width - dx;
-        if (dir.includes('s')) h = start.height + dy;
-        if (dir.includes('n')) h = start.height - dy;
-        if (dir.includes('e') || dir.includes('w')) element.style.setProperty('width', Math.max(MIN_SIZE, w - extraX) + 'px', 'important');
-        if (dir.includes('n') || dir.includes('s')) element.style.setProperty('height', Math.max(MIN_SIZE, h - extraY) + 'px', 'important');
+        if (dir.indexOf('e') >= 0) w = start.width + dx;
+        if (dir.indexOf('w') >= 0) w = start.width - dx;
+        if (dir.indexOf('s') >= 0) h = start.height + dy;
+        if (dir.indexOf('n') >= 0) h = start.height - dy;
+        if (dir.indexOf('e') >= 0 || dir.indexOf('w') >= 0) element.style.setProperty('width', Math.max(MIN_SIZE, w - extraX) + 'px', 'important');
+        if (dir.indexOf('n') >= 0 || dir.indexOf('s') >= 0) element.style.setProperty('height', Math.max(MIN_SIZE, h - extraY) + 'px', 'important');
         drawSelected();
       }
       function onUp() {
@@ -670,12 +686,12 @@ function buildDesignRuntimeScript() {
       window.removeEventListener('scroll', onScrollOrResize, true);
       window.removeEventListener('resize', onScrollOrResize, true);
       window.removeEventListener('message', onMessage, true);
-      if (hoverBox && hoverBox.parentNode) hoverBox.remove();
-      if (selectedBox && selectedBox.parentNode) selectedBox.remove();
-      if (marginBand && marginBand.parentNode) marginBand.remove();
-      if (paddingBand && paddingBand.parentNode) paddingBand.remove();
-      if (dimensionLabel && dimensionLabel.parentNode) dimensionLabel.remove();
-      if (handleLayer && handleLayer.parentNode) handleLayer.remove();
+      if (hoverBox && hoverBox.parentNode) hoverBox.parentNode.removeChild(hoverBox);
+      if (selectedBox && selectedBox.parentNode) selectedBox.parentNode.removeChild(selectedBox);
+      if (marginBand && marginBand.parentNode) marginBand.parentNode.removeChild(marginBand);
+      if (paddingBand && paddingBand.parentNode) paddingBand.parentNode.removeChild(paddingBand);
+      if (dimensionLabel && dimensionLabel.parentNode) dimensionLabel.parentNode.removeChild(dimensionLabel);
+      if (handleLayer && handleLayer.parentNode) handleLayer.parentNode.removeChild(handleLayer);
       currentHover = null;
       currentSelected = null;
       window.__PINVOU_DESIGN_RUNTIME__ = null;
@@ -691,7 +707,7 @@ function buildDesignRuntimeScript() {
       window.addEventListener('scroll', onScrollOrResize, true);
       window.addEventListener('resize', onScrollOrResize, true);
       window.addEventListener('message', onMessage, true);
-      window.__PINVOU_DESIGN_RUNTIME__ = { destroy };
+      window.__PINVOU_DESIGN_RUNTIME__ = { destroy: destroy };
       post(TYPES.READY);
     } catch (error) {
       post(TYPES.ERROR, { error: String(error && error.message || error) });

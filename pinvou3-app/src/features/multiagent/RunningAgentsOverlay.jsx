@@ -12,8 +12,14 @@ import {
   statusPresentation,
 } from './overlay-model.mjs';
 import { useSubagentLedgerPoll } from './useSubagentLedgerPoll.js';
+import { resolveSubagentIdentity } from './subagent-conversation.mjs';
 import { dispatchOpenSubagent } from './subagent-panel-event.mjs';
-import { roleKeyOf } from './subagent-conversation.mjs';
+
+// Same role localization as the transcript panel: built-in aliases fold back into roleCards copy; custom roles
+// are shown as-is, falling back to agentId when there is no role.
+const overlayRoleName = (entry, copy) => (copy.roleCards
+  && copy.roleCards[resolveSubagentIdentity(entry.role, null, entry.agentId, entry.agentType).roleKey])
+  || entry.role || entry.agentId;
 
 /**
  * Swarm running overlay (top-right, ADR-0006 swarm rework): shown while the
@@ -80,9 +86,7 @@ function OverlayAgentRow({ entry, recent, isDark, copy, onOpen }) {
       >
         <span className={`inline-block h-1.5 w-1.5 shrink-0 rounded-full ${dotClass[status.dot]}`} />
         <span className={`min-w-0 flex-1 truncate font-medium ${recent ? 'opacity-70' : ''}`}>
-          {/* Same role localization as the transcript panel: built-in aliases fold back into roleCards copy; custom roles
-              are shown as-is, falling back to agentId when there is no role. */}
-          {(copy.roleCards && copy.roleCards[roleKeyOf(entry.role, entry.agentType)]) || entry.role || entry.agentId}
+          {overlayRoleName(entry, copy)}
         </span>
         <span
           className={recent

@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { isImeComposing } from '../../shared/ime-guard.mjs';
 import { useAutoResizeTextarea } from '../../hooks/useAutoResizeTextarea.js';
 import {
   Brain, Check, ChevronDown, FileText, FolderOpen, GitBranch, MessageSquare, Monitor, Paperclip,
-  RefreshCw, Send, Sparkles, StopCircle, Upload, User,
+  Plus, RefreshCw, Send, Sparkles, StopCircle, Upload, User,
 } from '../../components/icons.jsx';
 import { AcpAgentLogo } from './AcpAgentLogo.jsx';
 import { CodexWorkspacePanel } from './CodexWorkspacePanel.jsx';
@@ -21,6 +22,7 @@ import {
   classifyAcpServiceFailure,
   isAcpAuthenticationFailure,
   latestAgentRuntimeNotice,
+  runtimeOperationFor,
 } from './runtimeNoticeState.js';
 import {
   AgentRuntimeNotice,
@@ -57,9 +59,13 @@ import {
   appendNativeSystemItem,
   createNativeLane,
   hydrateNativeLane,
+  loadConsistentNativeSession,
+  refreshNativeTurnTimeline,
+  restoreBusyFromPendingQuery,
   nativeModelServiceContext,
   projectNativeLane,
   removeLocalUserMessage,
+  resolveNativeHydrationSnapshot,
 } from './code-native-lane.js';
 import {
   CODE_MODE_FALLBACK,
@@ -72,6 +78,8 @@ import {
   claimNativeControlsRefreshId,
   finalizePreparedSessionCreation,
   resolveNativeModelId,
+  resolveNativeModelRef,
+  persistNativeSessionModelRef,
 } from './native-session-handoff.js';
 import {
   checkpointRefreshKey,
@@ -94,6 +102,7 @@ import {
   ConversationTimeline,
   LiveConversationActivityIndicator,
 } from '../conversation/ConversationTimeline.jsx';
+import { useConversationSecondClock } from '../../hooks/useConversationSecondClock.js';
 import { shouldVirtualizeConversationTurns } from '../conversation/conversation-virtualization.js';
 import {
   transitionConversationScrollState,
@@ -117,7 +126,7 @@ import {
   normalizeVoiceMode,
 } from '../voice-composer/voice-ui-policy.mjs';
 import { useComposerVoiceInput } from '../voice-composer/useComposerVoiceInput.js';
-import { visibleUserModels } from '../../shared/model-options.js';
+import { selectableModels } from '../../shared/model-options.js';
 import { formatCompactCount } from '../../shared/format-number.js';
 import { pathBasename } from '../../shared/path-utils.js';
 import { selectorMainLabel } from '../settings/model-catalog.js';
@@ -130,11 +139,7 @@ import {
 import { QuestionChoiceCard } from '../conversation/QuestionChoiceCard.jsx';
 import { hasRichTextSelection } from '../conversation/rich-text-selection.js';
 import { buildUserInputAnswers, normalizeElicitationQuestions, normalizeUserInputQuestions } from '../../shared/user-input-shared.js';
-import {
-  PlanLayer,
-  ToolCard,
-  cardBoxCls,
-} from '../tools/tool-renderers.jsx';
+import { PlanLayer, ToolCard, cardBoxCls } from '../tools/tool-renderers.jsx';
 import { cardBtnCls } from '../../shared/card-buttons.mjs';
 import { YoloConfirmCard } from '../../shared/yolo-confirm-card.jsx';
 import { notifyChatRoundCommitted } from '../tools/tool-events.js';
@@ -192,6 +197,7 @@ import {
 } from '../../shared/workspace-recents.js';
 const invoke = invokeTauri;
 const DRAFT_ATTACHMENT_KEY = '__codex_draft__';
+
 
 // 草稿配置快照缓存已抽到 ./acp-draft-controls.js（供设置页共用，避免与
 // SettingsView 的循环引用）。
@@ -361,6 +367,7 @@ function CodexComposerConfigSelect({
   title,
   unsetLabel,
   testId,
+  footerAction,
 }) {
   const [open, setOpen] = useState(false);
   const triggerRef = useRef(null);
@@ -428,6 +435,19 @@ function CodexComposerConfigSelect({
             </button>
           );
         })}
+        {footerAction && (
+          <>
+            <div className="my-1 mx-2 h-px bg-black/5 dark:bg-white/10" />
+            <button
+              type="button"
+              onClick={() => { setOpen(false); footerAction.onClick(); }}
+              className="group flex w-full items-center gap-2.5 rounded-xl px-3 py-2.5 text-left text-[13px] text-gray-700 transition-colors hover:bg-[#007AFF] hover:text-white dark:text-gray-200"
+            >
+              <Plus size={15} className="shrink-0 text-gray-400 group-hover:text-white/90" />
+              <span className="min-w-0 truncate">{footerAction.label}</span>
+            </button>
+          </>
+        )}
       </ComposerPopover>
     </div>
   );
@@ -468,11 +488,11 @@ function ElicitationCard({ elicitation, pending, onRespond, responding, copy, co
       cancelLabel={copy.cancel}
       otherAnswerLabel={conversationCopy && conversationCopy.otherAnswer}
       inputPlaceholder={conversationCopy && conversationCopy.inputPlaceholder}
-      statusText={actionable
-        ? ''
-        : elicitation.resolved
+      statusText={!actionable
+        ? elicitation.resolved
           ? (elicitation.action === 'accept' ? copy.submitted : copy.canceled)
-          : copy.inputExpired}
+          : copy.inputExpired
+        : ''}
       onSubmit={submit}
       onCancel={actionable
         ? () => onRespond(elicitation.elicitationId, 'cancel', {})
@@ -531,9 +551,9 @@ function NativeUserInputCard({ item, responding, onSubmitAnswers, onCancelInput,
       otherPlaceholder={conversationCopy && conversationCopy.otherAnswer}
       otherAnswerLabel={conversationCopy && conversationCopy.otherAnswer}
       inputPlaceholder={conversationCopy && conversationCopy.inputPlaceholder}
-      statusText={actionable
-        ? ''
-        : (item.cardState === 'cancelled' ? copy.canceled : copy.submitted)}
+      statusText={!actionable
+        ? (item.cardState === 'cancelled' ? copy.canceled : copy.submitted)
+        : ''}
       onSubmit={submit}
       onCancel={actionable ? () => onCancelInput(item.toolCallId) : undefined}
     />
@@ -557,12 +577,12 @@ function NativePlanCard({ item, theme, t, copy, modePlan, busy, onAccept, onDisc
   return (
     <div className={cardBoxCls('border-[#0B57D0]/20 dark:border-[#A8C7FA]/30')}>
       <div className={`text-[14px] font-semibold mb-3 ${isDark ? 'text-[#E3E3E3]' : 'text-[#1F1F1F]'}`}>{t.planReady}</div>
-      {(item.plan || item.todos)
-        ? <>
+      {(!item.plan && !item.todos)
+        ? <div className={`text-[13px] ${isDark ? 'text-[#C4C7C5]' : 'text-[#444746]'}`}>{t.planEmpty}</div>
+        : <>
             <PlanLayer label={t.planLabel} explanation={item.plan && item.plan.explanation} items={item.plan && item.plan.items} field="step" />
             <PlanLayer label={t.planTodos} items={item.todos && item.todos.items} field="content" />
-          </>
-        : <div className={`text-[13px] ${isDark ? 'text-[#C4C7C5]' : 'text-[#444746]'}`}>{t.planEmpty}</div>}
+          </>}
       <div className={`h-px my-3 ${isDark ? 'bg-white/10' : 'bg-black/10'}`}></div>
       {active ? (
         <div className="flex items-center gap-2 flex-wrap">
@@ -604,6 +624,7 @@ export function CodexAcpView({
   sessions = EMPTY_SESSIONS,
   activeId = null,
   draftEpoch = 0,
+  relayLaunch = null,
   onActiveSessionChange,
   onSessionsChange,
   onSwitchHomeMode,
@@ -749,6 +770,9 @@ export function CodexAcpView({
     try {
       const next = await checkoutAcpWorkspaceBranch({
         sessionId: activeId || null,
+    modelId: isNativeAgent ? (activeId
+      ? (nativeControlsSessionRef.current === activeId ? nativeControls.modelId : null)
+      : nativeDraftControls.modelId) : null,
         workspacePath: branchWorkspacePath,
         branch,
         mode: mode || 'carry',
@@ -837,10 +861,6 @@ export function CodexAcpView({
   const [draftControlsCache, setDraftControlsCache] = useState(loadDraftControlsCache);
   const [voiceAsrPopoverOpen, setVoiceAsrPopoverOpen] = useState(false);
   const voiceAsrPopoverRef = useRef(null);
-  const voiceComposerTextareaRef = useRef(null);
-  // Auto-grow the composer with its content, clamped to the code page's 48-192px band;
-  // the textarea keeps overflow scrolling once the clamp height is reached.
-  useAutoResizeTextarea(voiceComposerTextareaRef, draft, { min: 48, max: 192 });
   // Mounted-state ref: after unmount/view switch, reject in-flight ASR/LLM callbacks from
   // writing back (the hook's isStillActive defense line).
   const composerMountedRef = useRef(true);
@@ -857,11 +877,17 @@ export function CodexAcpView({
   const autoScrollRef = useRef(true);
   const lastScrollTopRef = useRef(0);
   const lastScrollHeightRef = useRef(0);
+  const composerRef = useRef(null);
+  const voiceComposerTextareaRef = composerRef;
+  // Auto-grow the composer with its content, clamped to the code page's 48-192px band;
+  // the textarea keeps overflow scrolling once the clamp height is reached.
+  useAutoResizeTextarea(voiceComposerTextareaRef, draft, { min: 48, max: 192 });
   const attachmentIdRef = useRef(0);
   const attachmentMenuTriggerRef = useRef(null);
   const deviceFileInputRef = useRef(null);
   const cancelledAttachmentIdsRef = useRef(new Set());
   const skipNextActiveLoadRef = useRef(null);
+  const relayLaunchConsumedRef = useRef('');
   const sessionLoadRequestRef = useRef(0);
   /** @type {import('react').MutableRefObject<ReturnType<typeof createAcpEventSeqTracker> | null>} */
   const acpEventSeqTrackerRef = useRef(null);
@@ -890,6 +916,14 @@ export function CodexAcpView({
   const draftEpochRef = useRef(draftEpoch);
   const activeIdRef = useRef(activeId);
   const lastActiveSessionIdRef = useRef(activeId);
+  useLayoutEffect(() => {
+    const element = composerRef.current;
+    if (!element) return;
+    element.style.height = 'auto';
+    const nextHeight = Math.min(Math.max(element.scrollHeight, 48), 192);
+    element.style.height = `${nextHeight}px`;
+    element.style.overflowY = element.scrollHeight > 192 ? 'auto' : 'hidden';
+  }, [activeId, draft, sessionLoading]);
   if (activeId) lastActiveSessionIdRef.current = activeId;
   // The native-lane event subscription mounts once, and the friendly
   // error notice copy needs the current UI language and model config;
@@ -913,7 +947,7 @@ export function CodexAcpView({
     [events, acpModelServiceLanguage, projectAcpTimeline],
   );
   // 草稿态（!activeId）没有会话，退回使用该 agent 缓存的配置快照来预展示选项。
-  const draftControlsInfo = activeId ? null : draftControlsCache[draftAgentId] || null;
+  const draftControlsInfo = !activeId ? draftControlsCache[draftAgentId] || null : null;
   const sessionControlsInfo = sessionInfoSessionId === activeId ? sessionInfo : null;
   const controls = useMemo(
     () => resolveAcpSessionControls(sessionControlsInfo || draftControlsInfo),
@@ -939,7 +973,7 @@ export function CodexAcpView({
     const staged = draftConfigSelection && draftConfigSelection.configs
       ? draftConfigSelection.configs[option.id]
       : undefined;
-    return staged === undefined ? (option.currentValue || '') : String(staged);
+    return staged !== undefined ? String(staged) : (option.currentValue || '');
   }
   const availableCommands = useMemo(() => {
     const event = [...projection.global].reverse().find(item => item.event && item.event.type === 'available_commands');
@@ -967,6 +1001,28 @@ export function CodexAcpView({
   // session 缓存在 lane Map 里（后台会话的 turn 也能继续推进，切回不丢流式内容）。
   const isNativeAgent = activeAgentId === 'pinvou';
   const nativeLanesRef = useRef(new Map());
+  const nativeTimelineMountedRef = useRef(true);
+  useEffect(() => {
+    nativeTimelineMountedRef.current = true;
+    const unsubscribe = bridge.sessions?.onSessionDeleted?.(id => {
+      nativeSessionIdsRef.current.delete(id);
+      nativeLanesRef.current.delete(id);
+    });
+    return () => {
+      nativeTimelineMountedRef.current = false;
+      unsubscribe?.();
+      nativeLanesRef.current.clear();
+    };
+  }, []);
+
+  async function refreshNativeAuthoritativeTimeline(sessionId, lane) {
+    const changed = await refreshNativeTurnTimeline(lane,
+      () => invoke('get_session_timeline', { sessionId }),
+      () => nativeTimelineMountedRef.current && nativeSessionIdsRef.current.has(sessionId)
+        && nativeLanesRef.current.get(sessionId) === lane,
+    );
+    if (changed && sessionId === activeIdRef.current) setNativeLaneTick(tick => tick + 1);
+  }
   const [nativeLaneTick, setNativeLaneTick] = useState(0);
   const nativeSessionIdsRef = useRef(new Set());
   useEffect(() => {
@@ -1012,6 +1068,7 @@ export function CodexAcpView({
   // mode 由后端 get_mode_state 驱动（code 会话首次默认 Plan），不写死初值。
   const [nativeControls, setNativeControls] = useState({
     modelId: null,
+    modelRef: null,
     mountedId: null,
     mode: CODE_MODE_FALLBACK,
     multiAgent: false,
@@ -1059,11 +1116,8 @@ export function CodexAcpView({
   // （kb_collection_list / kb_model_status，全局只读、不带会话）自行加载，代码页
   // 不再重复拉取（PR #214 统一底栏控件时移除 nativeKb* 本地变量）。
   // Only the native session's authoritative controls identify its model.
-  // bs belongs to the chat workspace: reuse its shared model catalog, never
-  // its active/effective model or provider, which describe a different
-  // session. A stale controls owner or an unloaded model yields no context
-  // (the error text's own provider signal still applies). Deps are the
-  // consumed references only, so streaming notifies do not re-project.
+  // bs belongs to chat; reuse its shared catalog, never its active/effective
+  // model. A stale controls owner or an unloaded model yields no context.
   const nativeModelServiceLanguage = bs && bs.settings && bs.settings.language;
   const nativeControlsOwner = nativeControlsSessionRef.current;
   const nativeSavedModels = bs && bs.savedModels;
@@ -1164,7 +1218,7 @@ export function CodexAcpView({
     handoffMode: nativeDraftControlsHandoff?.mode,
     prefs: codePermPrefs,
   });
-  const nativeModelChoices = visibleUserModels((bs && bs.savedModels) || [])
+  const nativeModelChoices = selectableModels((bs && bs.savedModels) || [], bs && bs.llmApiStatus)
     .map(model => ({ value: model.id, name: selectorMainLabel(model, t) || model.id }));
   const nativeSessionModelId = resolveNativeModelId({
     activeId,
@@ -1172,6 +1226,13 @@ export function CodexAcpView({
     controlsModelId: nativeControls.modelId,
     draftModelId: nativeDraftControls.modelId,
     handoffModelId: nativeDraftControlsHandoff?.modelId,
+  });
+  const nativeSessionModelRef = resolveNativeModelRef({
+    activeId,
+    controlsSessionId: nativeControlsSessionRef.current,
+    controlsModelRef: nativeControls.modelRef,
+    draftModelRef: nativeDraftControls.modelRef,
+    handoffModelRef: nativeDraftControlsHandoff?.modelRef,
   });
   const nativeMountedId = activeId
     ? (nativeControlsSessionRef.current === activeId
@@ -1203,6 +1264,7 @@ export function CodexAcpView({
   }, []);
   const closeSubagentPanel = useCallback(() => {
     rememberScrollBeforeRightPanelChange();
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- synchronously collapse the subagent panel on session switch; one-shot mirror
     setSubagentPanel(null);
   }, [rememberScrollBeforeRightPanelChange]);
   const toggleWorkspacePanel = useCallback(() => {
@@ -1269,7 +1331,6 @@ export function CodexAcpView({
     }
   }, [auxChatPanel, subagentPanel, workspaceDockActivation, workspaceOpen]);
   useEffect(() => {
-    // eslint-disable-next-line react-hooks/set-state-in-effect -- synchronously collapse the subagent panel on session switch; one-shot mirror
     setSubagentPanel(null);
     setRewindTarget(null);
     setRewindError('');
@@ -1281,7 +1342,7 @@ export function CodexAcpView({
     setRewindUndoing(false);
   }, [activeId]);
   useEffect(() => {
-    if (typeof window === 'undefined' || !isNativeAgent) return;
+    if (typeof window === 'undefined' || !isNativeAgent) return undefined;
     const onOpen = (event) => {
       const detail = event && event.detail;
       const sessionId = detail && detail.sessionId;
@@ -1298,10 +1359,7 @@ export function CodexAcpView({
   }, [isNativeAgent, rememberScrollBeforeRightPanelChange]);
   const { acceptStatus, refreshStatus } = useAcpAgentStatus(activeAgentIdRef, setStatus);
   const activeStatus = status?.agent_id === activeAgentId ? status : null;
-  // Runtime-source suffix in the account menu: computed once per render; the
-  // JSX call sites null-check and reuse this value.
-  const activeRuntimeSourceLabel = runtimeSourceLabel(activeStatus, codexCopy);
-  const activeRuntimeOperation = (activeAgentId && runtimeOperations && runtimeOperations[activeAgentId]) || '';
+  const activeRuntimeOperation = runtimeOperationFor(runtimeOperations, activeAgentId);
   const activeRuntimeBusy = Boolean(activeRuntimeOperation);
   const activeRuntimeError = runtimeErrors[activeAgentId] || '';
   const serviceFailure = useMemo(() => {
@@ -1331,34 +1389,12 @@ export function CodexAcpView({
       && activeSession.workspace_available === false,
   );
   const attachmentKey = activeId || DRAFT_ATTACHMENT_KEY;
-  // Stable identity across renders keeps composerSendBlockers' useMemo deps
-  // from churning in the no-draft state.
-  const attachments = useMemo(
-    () => attachmentDrafts[attachmentKey] || [],
-    [attachmentDrafts, attachmentKey],
-  );
+  const attachments = attachmentDrafts[attachmentKey] || [];
   const workspaceReferences = workspaceReferenceDrafts[attachmentKey] || [];
   const sessionReady = isNativeAgent
     ? (!activeId || Boolean(activeNativeLane && activeNativeLane.hydrated))
     : (!activeId || (sessionInfoSessionId === activeId && Boolean(sessionInfo)));
   const sessionSyncing = Boolean(activeId && !sessionReady && sessionLoading);
-  // Unified derivation of the send-blocking factors: the send-button disabled state, the native voice send guard
-  // (canSendNativeVoiceTask), and the send() guard are three entries each reading the subset they need; the predicate
-  // is written only here, avoiding three-way drift (the voice channel originally missing 'uploading' attachments
-  // was exactly such drift).
-  // Additional per-entry rules (the button's editPreview/empty-content disabling, send's error copy, etc.) remain in their own channels.
-  const composerSendBlockers = useMemo(() => ({
-    busy,
-    working: working || activeRuntimeBusy,
-    configApplying: Boolean(configApplying),
-    sessionNotReady: Boolean(activeId && !sessionReady),
-    sessionSyncing,
-    noSendTarget: !activeId && !draftWorkspacePath,
-    workspaceUnavailable,
-    pendingAttachment: attachments.some(isPendingAcpAttachment),
-    authMissing: !isNativeAgent && (!activeStatus || !activeStatus.authenticated),
-    setupMissing: !isNativeAgent && (!activeStatus || !activeStatus.installed || !activeStatus.authenticated),
-  }), [activeId, activeRuntimeBusy, activeStatus, attachments, busy, configApplying, draftWorkspacePath, isNativeAgent, sessionReady, sessionSyncing, working, workspaceUnavailable]);
   const deviceFileUploadAvailable = can('deviceFileUpload');
   const runtimeManagementAvailable = [
     'install_acp_agent',
@@ -1418,9 +1454,9 @@ export function CodexAcpView({
     setDraftConfigSelections(current => {
       const prev = current[draftAgentId] || {};
       const next = {
-        model: patch.model === undefined ? prev.model : patch.model,
-        mode: patch.mode === undefined ? prev.mode : patch.mode,
-        configs: { ...prev.configs, ...patch.configs },
+        model: patch.model !== undefined ? patch.model : prev.model,
+        mode: patch.mode !== undefined ? patch.mode : prev.mode,
+        configs: { ...(prev.configs || {}), ...(patch.configs || {}) },
       };
       return { ...current, [draftAgentId]: next };
     });
@@ -1537,10 +1573,12 @@ export function CodexAcpView({
   async function persistNativeDraftControls(sessionId, staged) {
     // biome-ignore lint/suspicious/noPrototypeBuiltins: Safari 14 floor: Object.hasOwn is unavailable; this call is already the safe form
     const hasMultiAgentSelection = Object.prototype.hasOwnProperty.call(staged, 'multiAgent');
-    const hasStaged = staged.modelId || staged.mountedId != null || staged.mode || hasMultiAgentSelection;
+    const hasStaged = staged.modelRef || staged.modelId || staged.mountedId != null || staged.mode || hasMultiAgentSelection;
     if (!hasStaged) return false;
     try {
-      if (staged.modelId) {
+      if (staged.modelRef) {
+        await persistNativeSessionModelRef(invoke, sessionId, staged.modelRef);
+      } else if (staged.modelId) {
         await invoke('set_session_model', { sessionId, modelId: staged.modelId });
       }
       if (staged.mountedId != null) {
@@ -1580,7 +1618,27 @@ export function CodexAcpView({
     try {
       await invoke(command, { sessionId, ...args });
       await refreshNativeControls(sessionId);
-    } catch (err) { showError(err); }
+    } catch (err) {
+      showError(err);
+    }
+  }
+
+  // Keep the selection target fixed to Code's session, including draft materialization.
+  async function switchNativeModelRef(sessionId, modelRef) {
+    if (busy || working || sessionId !== activeIdRef.current) return;
+    if (!sessionId) {
+      const modelId = modelRef.source === 'ACCOUNT_PLATFORM' ? 'builtin_account_platform' : modelRef.saved_model_id;
+      setNativeDraftControls(current => ({ ...current, modelId, modelRef: { ...modelRef } }));
+      return;
+    }
+    setError('');
+    try {
+      await persistNativeSessionModelRef(invoke, sessionId, modelRef);
+      await refreshNativeControls(sessionId);
+    } catch (err) {
+      showError(err);
+      throw err;
+    }
   }
 
   async function switchNativeModel(sessionId, modelId) {
@@ -1739,26 +1797,23 @@ export function CodexAcpView({
     // eslint-disable-next-line react-hooks/exhaustive-deps -- refresh only on the agent switch edge; refreshProviders reference changes must not retrigger fetching
   }, [activeAgentId]);
   const activeProvidersView = providersViews[activeAgentId] || null;
-  // Relay activation: an explicit session-level override (sessionControlsInfo
-  // .provider) wins; otherwise the agent's current global provider applies.
-  // The Rust side restarts an agent's sessions whenever the global provider
-  // switches, so active sessions without an explicit override do follow the
-  // global provider and must keep the relay filtering. Drafts have no session
-  // snapshot and use the same global fallback. The kimi and codex relay
-  // branches both derive from this single relayProviderId.
+  // Kimi 中转激活时（会话覆盖 > 全局当前 Provider），模型列表只保留受管
+  // pv-* 条目：writer 按设计保留官方登录的模型表，CLI 会一并上报，全列出
+  // 会让用户误以为还在走官方。
+  const kimiRelayActive = activeAgentId === 'kimi' && Boolean(
+    (sessionControlsInfo && sessionControlsInfo.provider)
+    || (activeProvidersView && activeProvidersView.currentProviderId)
+  );
+  // Codex 中转激活时同理：CLI 的 model/list 会暴露官方内置模型（gpt 系列），
+  // 中转商并不提供它们，用户选中会 404——只保留当前 Provider 的模型
+  // （Codex 的模型选项 id 是模型名，无 pv- 前缀，按名字匹配）。
   const relayProviderId = (sessionControlsInfo && sessionControlsInfo.provider)
     || (activeProvidersView && activeProvidersView.currentProviderId)
     || null;
-  // When the Kimi relay is active, keep only the managed pv-* entries in the model list: the writer keeps
-  // the official login model table by design and the CLI reports it anyway; listing everything would make users think they are still on the official route.
-  const kimiRelayActive = activeAgentId === 'kimi' && Boolean(relayProviderId);
   const relayProviderRecord = relayProviderId
     ? (((activeProvidersView && activeProvidersView.providers) || [])
         .find(provider => provider.id === relayProviderId)) || null
     : null;
-  // Same for the Codex relay: the CLI's model/list exposes the official built-in models (gpt series),
-  // which the relay provider does not offer — selecting one 404s. Keep only the current Provider's models
-  // (a Codex model option id is the model name, with no pv- prefix, matched by name).
   const codexRelayModel = activeAgentId === 'codex' && relayProviderRecord && relayProviderRecord.model
     ? relayProviderRecord.model
     : null;
@@ -1827,16 +1882,37 @@ export function CodexAcpView({
       // 原生（品悟）会话：历史与 turn timeline 来自 SavedSession / timing_events，
       // 不走 ACP 的 timeline / pending / session_info 命令。
       if (nativeSessionIdsRef.current.has(id)) {
-        const [saved, sessionTimeline] = await Promise.all([
-          invoke('load_session', { id, setActive: false }),
-          invoke('get_session_timeline', { sessionId: id }).catch(() => []),
-        ]);
-        if (sessionLoadRequestRef.current !== requestId) return null;
         const lane = getNativeLane(id);
-        hydrateNativeLane(lane, saved, sessionTimeline || []);
+        const laneEpoch = lane.timelineReadEpoch || 0;
+        const saved = await invoke('load_session', { id, setActive: false });
+        if (sessionLoadRequestRef.current !== requestId) return null;
+        const sessionTimeline = await invoke('get_session_timeline', { sessionId: id }).catch(() => []);
+        if (sessionLoadRequestRef.current !== requestId) return null;
+        if (!nativeTimelineMountedRef.current || !nativeSessionIdsRef.current.has(id)
+            || nativeLanesRef.current.get(id) !== lane) return null;
+        // 快照选择(2026-11-28 review P2:读回旧正文时当前问题消失,回答挂到
+        // 上一问)的 revision 核对回路依赖的开源树缺失的版本核对命令
+        // 命令,开源侧退为快照+时间线单读（B/A 共有形态）。
+        const consistentSaved = saved;
+        const consistentTimeline = sessionTimeline;
+        const hydration = await resolveNativeHydrationSnapshot(lane, laneEpoch, consistentSaved, {
+          reread: () => invoke('load_session', { id, setActive: false }),
+          isCurrent: () => sessionLoadRequestRef.current === requestId
+            && nativeTimelineMountedRef.current
+            && nativeSessionIdsRef.current.has(id)
+            && nativeLanesRef.current.get(id) === lane,
+          onRereadFailure: err => showError(err),
+        });
+        if (hydration.aborted) return null;
+        if (!hydration.skip) {
+          // A newer live turn/read keeps its timeline while the original SavedSession hydrate proceeds.
+          hydrateNativeLane(lane, hydration.saved, (lane.timelineReadEpoch || 0) === laneEpoch
+            ? consistentTimeline : lane.timeline);
+        }
         // lane 随组件卸载销毁，chat:user_input_required 不重发：经后端 pending
         // 登记还原挂起的确认卡（applyNativeChatEvent 按 toolCallId 幂等去重），
         // 并顺带恢复 turn 进行中的 busy 展示。
+        const pendingQueryEpoch = lane.timelineReadEpoch || 0;
         const pendingState = await invoke('get_pending_user_inputs', { sessionId: id })
           .catch(() => null);
         if (sessionLoadRequestRef.current !== requestId) return null;
@@ -1848,10 +1924,10 @@ export function CodexAcpView({
               questions: request.questions,
             });
           });
-          if (pendingState.busy && !lane.busy) {
-            lane.busy = true;
-            lane.thinking = { active: true, startedAt: Date.now(), phase: 'thinking', toolName: null };
-          }
+          // 迟到的会话状态验收(2026-11-27 review P2):busy 是查询采样时刻的
+          // 快照,完成事件先于查询返回时不得把本轮已结束的会话再设回忙碌;
+          // 恢复忙碌的来源标志(busyRestored)也由验收函数统一落位。
+          restoreBusyFromPendingQuery(lane, pendingState, pendingQueryEpoch);
         }
         await refreshNativeControls(id);
         if (sessionLoadRequestRef.current !== requestId) return null;
@@ -2286,6 +2362,13 @@ export function CodexAcpView({
     });
   }
 
+  useEffect(() => {
+    if (!relayLaunch || relayLaunch.sessionId !== activeId || relayLaunchConsumedRef.current === relayLaunch.key) return;
+    relayLaunchConsumedRef.current = relayLaunch.key;
+    setDraft(String(relayLaunch.prompt || ''));
+    Promise.all((relayLaunch.materialPaths || []).map(path => addAttachmentByPath(path, activeId))).catch(showError);
+  }, [activeId, relayLaunch]);
+
   async function pickAttachments() {
     setAttachmentMenuOpen(false);
     const selected = await openTauriDialog({
@@ -2306,7 +2389,6 @@ export function CodexAcpView({
   }
 
   async function uploadDeviceFiles(files, sessionId = attachmentKey) {
-    // callers pass a FileList (input.files); WebKit's FileList has no Symbol.iterator, so spreading throws TypeError.
     // eslint-disable-next-line unicorn/prefer-spread -- FileList is not iterable on any Safari/WKWebView version
     const selected = Array.from(files || []).filter(Boolean);
     for (const file of selected) {
@@ -2434,26 +2516,29 @@ export function CodexAcpView({
 
   function canSendNativeVoiceTask(outgoing) {
     if (!String(outgoing || '').trim()) return false;
-    if (composerSendBlockers.busy || composerSendBlockers.working
-      || composerSendBlockers.workspaceUnavailable || composerSendBlockers.sessionSyncing) return false;
-    if (composerSendBlockers.noSendTarget) return false;
-    // Pending (parsing/uploading) attachments are deliberately NOT gated here:
-    // this hook's gate path has no failure feedback, so blocking here would
-    // report a fake "task sent" success. Fall through to send(), which shows
-    // the inline attachments error and fails the voice task for real.
-    if (composerSendBlockers.sessionNotReady) return false;
-    if (composerSendBlockers.authMissing) return false;
+    if (busy || working || activeRuntimeBusy || workspaceUnavailable || sessionSyncing) return false;
+    if (!activeId && !draftWorkspacePath) return false;
+    // Pending attachments (parsing — and uploading, which was never gated
+    // here) deliberately fall through: this gate has no failure feedback, so
+    // blocking would report a fake "task sent" success. send() rejects both
+    // statuses with the inline attachments error and fails the voice task for real.
+    if (activeId && !sessionReady) return false;
+    if (!isNativeAgent && !activeStatus?.authenticated) return false;
     return true;
   }
 
   const nativeVoice = useComposerVoiceInput({
     targetId: 'codex-composer',
-    ownerKind: 'codex',
+    ownerKind: isNativeAgent ? 'native' : 'acp',
     bridge,
     voiceInput: nativeVoiceInput,
     voiceBusy: nativeVoiceBusy || working || activeRuntimeBusy,
     workspaceId: draftWorkspacePath || activeId || 'temporary',
     sessionId: activeId || null,
+    modelId: isNativeAgent ? (activeId
+      ? (nativeControlsSessionRef.current === activeId ? nativeControls.modelId : null)
+      : nativeDraftControls.modelId) : null,
+    modelRef: isNativeAgent && !activeId ? nativeDraftControls.modelRef : null,
     getDraft: () => draft,
     setDraft,
     appendDraft: bridge.voice.appendVoiceText,
@@ -2475,8 +2560,9 @@ export function CodexAcpView({
     nativeVoice.cancelVoice();
   }
   function handleNativeVoiceClose() {
-    // Dismiss without ending the unsent operation (an in-flight recording
-    // still cancels); closeVoice would abandon it.
+    // 保留未发送的操作与转写草稿（进行中的录音仍会被取消）。本仓 hook 的
+    // closeVoice 与 dismissVoice 同为 bridge.voice.dismissVoiceInput，这里
+    // 沿用上游的 dismissVoice 拼写以减少后续回流冲突。
     nativeVoice.dismissVoice();
   }
 
@@ -2493,6 +2579,7 @@ export function CodexAcpView({
         bridge.voice.cancelVoiceInput();
       }
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- ACP event subscription mounts once; depending on refresh functions would repeatedly unbind/resubscribe
   }, []);
 
   function handlePaste(event) {
@@ -2615,7 +2702,6 @@ export function CodexAcpView({
       acpGapResyncRef.current?.cancel();
       if (unlisten) unlisten();
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- ACP event subscription mounts once; depending on refresh functions would repeatedly unbind/resubscribe
   }, []);
 
   useEffect(() => () => {
@@ -2661,13 +2747,14 @@ export function CodexAcpView({
       if (!sessionId || !nativeSessionIdsRef.current.has(sessionId)) return;
       const lane = getNativeLane(sessionId);
       const eventContext = nativeEventContextRef.current;
-      // Background lanes must not inherit the foreground session's model or
-      // provider. Their explicit error evidence remains sufficient; the
-      // owning model context applies once that session is opened.
+      // Background lanes must not inherit the foreground session's managed
+      // model or provider. Their explicit error evidence remains sufficient;
+      // the owning model context is available when that session is opened.
       const changed = applyNativeChatEvent(lane, name, payload, {
         language: eventContext.language,
         modelServiceState: sessionId === activeIdRef.current ? eventContext.modelServiceState : null,
       });
+      if (name === 'chat:done') void refreshNativeAuthoritativeTimeline(sessionId, lane);
       if (name === 'chat:turn_started' || name === 'chat:done') {
         refreshSessions().catch(() => {});
       }
@@ -2675,12 +2762,12 @@ export function CodexAcpView({
         setNativeLaneTick(tick => tick + 1);
       }
     }))).then(fns => {
-      if (disposed) fns.forEach(fn => { fn(); });
+      if (disposed) fns.forEach(fn => fn());
       else unlisteners = fns;
     }).catch(error => console.warn('[codex] native chat events unavailable', error));
     return () => {
       disposed = true;
-      unlisteners.forEach(fn => { fn(); });
+      unlisteners.forEach(fn => fn());
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps -- native event subscription mounts once; depending on refresh functions would repeatedly unbind/resubscribe
   }, []);
@@ -2715,9 +2802,9 @@ export function CodexAcpView({
   // 的真实 session/new 上报覆盖 reseed 的占位快照，之后恢复懒加载。标记先清
   // 再探（一次性、防重入）；失败静默，保留占位快照不影响使用。
   useEffect(() => {
-    if (activeId || isNativeAgent) return;
-    if (!activeStatus?.installed || !activeStatus?.authenticated) return;
-    if (!consumeAcpModelsProbePending(draftAgentId)) return;
+    if (activeId || isNativeAgent) return undefined;
+    if (!activeStatus?.installed || !activeStatus?.authenticated) return undefined;
+    if (!consumeAcpModelsProbePending(draftAgentId)) return undefined;
     let alive = true;
     invoke('probe_acp_agent_models', { agent: draftAgentId })
       .then(info => {
@@ -2782,7 +2869,7 @@ export function CodexAcpView({
 
   useEffect(() => {
     const element = scroller.current;
-    if (!element) return;
+    if (!element) return undefined;
     const onScroll = () => {
       const transition = transitionConversationScrollState({
         scrollElement: element,
@@ -2945,11 +3032,6 @@ export function CodexAcpView({
     }
   }
 
-  /// send 与 sendNative 共用的草稿交接/收尾管线：把发送操作绑定到当前（或即将
-  /// 创建的）会话，首次物化会话时转移草稿附件/工作区引用，随后执行调用方差异
-  /// 部分（materializeDraft：建会话后的准备；sendBody：实际发送），最后统一收尾
-  /// （updateAttachments 过滤 + removeAcpDraftItems）与 catch 分流（仍持有操作
-  /// → 上屏错误并恢复输入框；已切会话 → 只记日志不吞错）与 finally。
   async function runAcpSendPipeline({
     message,
     readyAttachments,
@@ -2966,16 +3048,10 @@ export function CodexAcpView({
     const materializingDraft = !targetId;
     let operation = beginAcpSendOperation(targetId);
     if (!operation) return false;
+    if (voiceOperationId) bridge.voice.beginVoiceSubmission(voiceOperationId);
     setError('');
     try {
       if (!targetId) {
-        // Park before materialization too: a cancel during createSession
-        // must wait for the admission result instead of recording
-        // voice_cancelled for a message that is then delivered (begin is
-        // idempotent; the begin after creation binds the created session).
-        if (voiceOperationId && bridge.voice && typeof bridge.voice.beginVoiceSubmission === 'function') {
-          bridge.voice.beginVoiceSubmission(voiceOperationId);
-        }
         const created = await createSession({
           shouldActivate: () => canApplyAcpSendOperation(operation),
           prepareSession,
@@ -3006,14 +3082,9 @@ export function CodexAcpView({
           workspaceReferencesAtSend,
           reference => reference,
         ));
-      } else if (voiceOperationId && bridge.voice && typeof bridge.voice.beginVoiceSubmission === 'function') {
-        // Existing-session send: park the operation before dispatch too, so a
-        // cancel during the in-flight send waits for the admission result
-        // instead of recording voice_cancelled for a message that was
-        // delivered (same contract as the first-turn branch above).
-        bridge.voice.beginVoiceSubmission(voiceOperationId, targetId);
       }
       await sendBody({ targetId, operation });
+      if (voiceOperationId) bridge.voice.completeVoiceSubmission(voiceOperationId, targetId, true);
       updateAttachments(targetId, current => current.filter(
         attachment => readyAttachments.every(ready => ready.id !== attachment.id),
       ));
@@ -3023,20 +3094,13 @@ export function CodexAcpView({
         workspaceReferencesAtSend,
         reference => reference,
       ));
-      // A dispatched ACP send ends its voice operation; without this the
-      // accepted record would sit pending forever (leaking its audio chunks).
-      if (voiceOperationId && bridge.voice?.completeVoiceSubmission) {
-        bridge.voice.completeVoiceSubmission(voiceOperationId, targetId, true);
-      }
       // Voice sendTask treats === false as failure: a real acceptance must explicitly report success.
       return true;
     } catch (err) {
-      if (materializingDraft && draftFailureCleanup) draftFailureCleanup();
-      // A failed ACP send un-parks its voice operation and keeps the
-      // retryable association (same contract as the chat lane's rejections).
       if (voiceOperationId && bridge.voice?.completeVoiceSubmission) {
         bridge.voice.completeVoiceSubmission(voiceOperationId, targetId || null, false);
       }
+      if (materializingDraft && draftFailureCleanup) draftFailureCleanup();
       if (canApplyAcpSendOperation(operation)) {
         showError(err);
         setDraft(message);
@@ -3052,7 +3116,7 @@ export function CodexAcpView({
     }
   }
 
-  async function send(messageOverride, sendOptions) {
+  async function send(messageOverride, voiceContext) {
     const hasMessageOverride = typeof messageOverride === 'string';
     if (!hasMessageOverride && nativeVoice && nativeVoice.editPreview) {
       return nativeVoice.applyVoiceEditPreview({ send: true });
@@ -3065,19 +3129,20 @@ export function CodexAcpView({
     const workspaceReferencesAtSend = workspaceReferences;
     const draftAgentAtSend = draftAgentId;
     const draftConfigAtSend = draftConfigSelections[draftAgentAtSend];
-    const voiceOperationId = sendOptions && sendOptions.voiceOperationId;
     if ((!message && !readyAttachments.length && !workspaceReferences.length)
-      || composerSendBlockers.busy || composerSendBlockers.working || composerSendBlockers.configApplying) return false;
-    if (composerSendBlockers.authMissing) {
+      || busy || working || activeRuntimeBusy || configApplying) return false;
+    if (!isNativeAgent && !activeStatus?.authenticated) {
       setError(codexCopy.loginRequiredBeforeSend);
       return false;
     }
-    if (composerSendBlockers.pendingAttachment) {
+    if (attachments.some(attachment => ['parsing', 'uploading'].includes(attachment.status))) {
       setError(codexCopy.attachmentsParsing);
       return false;
     }
-    if (composerSendBlockers.workspaceUnavailable) return false;
-    if (composerSendBlockers.sessionNotReady) return false;
+    if (workspaceUnavailable) return false;
+    if (activeId && !sessionReady) return false;
+    const voiceOperationId = voiceContext?.operationId
+      || bridge.voice.getVoiceOperationId(activeId || null, isNativeAgent ? 'native' : 'acp');
     if (isNativeAgent) {
       return sendNative(message, readyAttachments, voiceOperationId);
     }
@@ -3184,8 +3249,9 @@ export function CodexAcpView({
           // 发送成功 = 新一轮已受理：code scope 未提交的「打开」转正锁死。
           notifyChatRoundCommitted('code');
         } catch (sendError) {
-          removeLocalUserMessage(lane, optimisticId);
+          removeLocalUserMessage(lane, optimisticId, { preserveFailedTurn: true });
           setNativeLaneTick(tick => tick + 1);
+          void refreshNativeAuthoritativeTimeline(targetId, lane);
           throw sendError;
         }
       },
@@ -3311,7 +3377,7 @@ export function CodexAcpView({
       notifyChatRoundCommitted('code');
     } catch (err) {
       const errorText = String(err && err.message ? err.message : err || '');
-      const planNotActive = errorText.includes('plan_not_active');
+      const planNotActive = errorText.indexOf('plan_not_active') >= 0;
       if (planNotActive) {
         card.cardState = 'frozen';
         card.resolved = true;
@@ -3348,7 +3414,7 @@ export function CodexAcpView({
       await invoke('discard_plan', { sessionId: sid, planId });
     } catch (err) {
       const errorText = String(err && err.message ? err.message : err || '');
-      const planNotActive = errorText.includes('plan_not_active');
+      const planNotActive = errorText.indexOf('plan_not_active') >= 0;
       if (planNotActive) {
         card.statusKey = 'historical';
         refreshNativeControls(sid).catch(() => {});
@@ -3720,11 +3786,7 @@ export function CodexAcpView({
 
         <div className="flex-1 min-h-0 flex">
         <div className="relative min-w-0 flex-1 min-h-0 flex flex-col">
-        <div ref={scroller} className="flex-1 min-h-0 overflow-y-auto custom-scrollbar" style={{
-          // Must match the timeline's own virtualization decision: anchoring off
-          // only while absolute virtual rows own the positioning.
-          overflowAnchor: shouldVirtualizeConversationTurns(visibleTurns.length, scroller) ? 'none' : undefined,
-        }}>
+        <div ref={scroller} className="flex-1 min-h-0 overflow-y-auto custom-scrollbar" style={{ overflowAnchor: shouldVirtualizeConversationTurns(visibleTurns.length, scroller) ? 'none' : undefined }}>
           {/* relative: the AuxQuoteSelection chip is absolutely positioned inside this column, clamped to its rect. */}
           <div ref={conversationContentRef} className="relative w-full max-w-[920px] min-h-full mx-auto px-6 py-6 flex flex-col gap-7">
             {workspaceUnavailable ? (
@@ -4028,18 +4090,19 @@ export function CodexAcpView({
                   ))}
                 </div>
               )}
-              <textarea ref={voiceComposerTextareaRef} value={draft} onChange={event => {
+              <textarea ref={composerRef} value={draft} onChange={event => {
                 const value = event.target.value;
                 // Emptying the composer abandons this page's pending voice result —
                 // in-flight through the bridge's live voice state, completed-but-
-                // adoptable through the operation registry ('codex' owner, as booked
-                // at start) — so the transcription can neither land in the cleared
-                // draft (terminal operations skip the write-back) nor be adopted by
-                // an unrelated later send.
+                // adoptable through the operation registry (this page books the
+                // native/acp ownerKinds on useComposerVoiceInput) — so the
+                // transcription can neither land in the cleared draft (terminal
+                // operations skip the write-back) nor be adopted by an unrelated
+                // later send.
                 if (!value.trim() && bridge.voice && typeof bridge.voice.abandonVoiceResult === 'function') {
                   const pendingOperationId = (nativeVoiceActive && nativeVoiceInput.operationId)
                     || (typeof bridge.voice.getVoiceOperationId === 'function'
-                      ? bridge.voice.getVoiceOperationId(activeId || null, 'codex')
+                      ? bridge.voice.getVoiceOperationId(activeId || null, isNativeAgent ? 'native' : 'acp')
                       : null);
                   if (pendingOperationId) bridge.voice.abandonVoiceResult(pendingOperationId);
                 }
@@ -4222,8 +4285,9 @@ export function CodexAcpView({
                           onGotoSettings={onGotoModelSettings}
                           sessionId={activeId}
                           sessionModelId={nativeSessionModelId}
+                          sessionModelRef={nativeSessionModelRef}
                           busy={busy || working}
-                          onSwitchModel={(sessionId, modelId) => switchNativeModel(sessionId, String(modelId))}
+                          onSwitchModelRef={switchNativeModelRef}
                           multiAgentEnabled={nativeMultiAgentEnabled}
                           multiAgentAvailable={nativeMultiAgentAvailable}
                           onToggleMultiAgent={switchNativeMultiAgent}
@@ -4342,7 +4406,7 @@ export function CodexAcpView({
                                   : activeStatus?.authenticated
                                     ? codexCopy.accountAuthorized
                                     : codexCopy.accountNotAuthorized}
-                                {activeRuntimeSourceLabel ? ` · ${activeRuntimeSourceLabel}` : ''}
+                                {runtimeSourceLabel(activeStatus, codexCopy) ? ` · ${runtimeSourceLabel(activeStatus, codexCopy)}` : ''}
                               </div>
                             </div>
                           </div>
@@ -4484,7 +4548,7 @@ export function CodexAcpView({
                     {/* While a voice rewrite preview is open, disable the primary send: sending is
                         funneled into the preview card (apply and send), so buttons based on draft
                         cannot send the raw text or double-send during the preview. */}
-                    <button type="button" onClick={() => send()} disabled={!!nativeVoice.editPreview || composerSendBlockers.sessionNotReady || (!draft.trim() && attachments.every(attachment => attachment.status !== 'ready') && !workspaceReferences.length) || composerSendBlockers.working || composerSendBlockers.configApplying || composerSendBlockers.setupMissing}
+                    <button type="button" onClick={() => send()} disabled={!!nativeVoice.editPreview || !sessionReady || (!draft.trim() && attachments.every(attachment => attachment.status !== 'ready') && !workspaceReferences.length) || working || activeRuntimeBusy || Boolean(configApplying) || (!isNativeAgent && (!activeStatus || !activeStatus.installed || !activeStatus.authenticated))}
                       className="w-9 h-9 rounded-full flex items-center justify-center bg-[#007AFF] text-white shadow-sm hover:bg-[#006EE6] disabled:bg-black/[0.06] dark:disabled:bg-white/10 disabled:text-gray-400 disabled:shadow-none">
                       <Send size={16} />
                     </button>
@@ -4680,6 +4744,7 @@ export function CodexAcpView({
             initialAgentId={subagentPanel.agentId}
             selectionRequestId={subagentPanel.selectionRequestId}
             t={t}
+            theme={theme}
             language={nativeModelServiceLanguage}
             modelServiceState={nativeModelServiceState}
             onClose={closeSubagentPanel}

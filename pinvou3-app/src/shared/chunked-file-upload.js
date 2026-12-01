@@ -77,8 +77,15 @@
   }
 
   async function uploadFile(options) {
+    function observePhase(phase) {
+      // Optional, content-free observers must never change upload semantics.
+      try {
+        if (options && typeof options.onPhase === "function") options.onPhase(phase);
+      } catch (_) {}
+    }
+    observePhase("validation");
     const file = options && options.file;
-    if (!file || !isValidUploadSize(file.size)) {
+    if (!file || !Number.isSafeInteger(file.size) || file.size < 0) {
       const invalid = new Error("invalid device attachment");
       invalid.code = "device_upload_invalid";
       throw invalid;
@@ -113,17 +120,20 @@
     }
 
     try {
+      observePhase("read");
       if (integrity) {
         sha256Hex = await fileSha256Hex(file);
       }
       while (offset < file.size) {
         const end = Math.min(offset + CHUNK_BYTES, file.size);
+        observePhase("read");
         const bytes = new Uint8Array(await file.slice(offset, end).arrayBuffer());
         assertActive();
+        observePhase(end === file.size ? "commit" : "upload");
         result = await options.sendChunk({
           uploadId: id,
           fileName: file.name || "attachment",
-          offset,
+          offset: offset,
           total: file.size,
           dataBase64: bytesToBase64(bytes),
           commit: end === file.size,
@@ -136,23 +146,24 @@
         }
       }
       assertActive();
+      observePhase("result");
       if (typeof options.validateResult === "function" && !options.validateResult(result)) {
         const invalidResult = new Error("upload did not return a valid attachment");
         invalidResult.code = "device_upload_invalid_result";
         throw invalidResult;
       }
       if (typeof options.onProgress === "function") options.onProgress(100);
-      return { result, uploadId: id };
+      return { result: result, uploadId: id };
     } catch (error) {
       if (typeof options.cleanup === "function") {
         try {
           await options.cleanup({
-            error,
+            error: error,
             uploadId: id,
-            result,
-            commitAcknowledged,
+            result: result,
+            commitAcknowledged: commitAcknowledged,
           });
-        } catch { /* cleanup failure must not mask the original upload error */ }
+        } catch (_) {}
       }
       throw error;
     }
@@ -165,4 +176,4 @@
     uploadFile,
     uploadId,
   });
-})(typeof window === "undefined" ? globalThis : window);
+})(typeof window !== "undefined" ? window : globalThis);

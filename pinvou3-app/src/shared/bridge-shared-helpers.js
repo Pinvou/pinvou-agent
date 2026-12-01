@@ -3,8 +3,9 @@
  *
  * 背景：platform/{web,tauri}/bridge*.js 是以 <script src> 加载的普通脚本（非 ES module）。
  * 此前数百个逐字相同（byte-identical）的桥接工具函数在两条 lane 里各存一份，维护时必须双改；
- * 现已合并：308 个共享函数只在 sharedBridgeBase 定义一次（正文取自某一侧原
- * 镜像，或由两侧正文按 lane 差异参数化合并，如 rerenderFromMessagesCore），
+ * 现已合并：320 个共享函数只在 sharedBridgeBase 定义一次（正文取自原 web 侧逐字镜像，
+ * 或由两侧正文按 lane 差异参数化合并，如 rerenderFromMessagesCore），
+ * 另有 STATE_SLICE_FIELDS / buildAssistantDoneTimelineRecord 两个静态面导出，
  * 每个 cluster 只是薄包装：
  *   - web / tauriMain: 两条 lane 主 IIFE 的共享函数；
  *   - tauri<X>:        tauri/bridge/<feature>.js feature 工厂的共享函数；
@@ -15,8 +16,7 @@
      统一补齐为只读单元格，合并后的函数体统一按 .value 读取，lane 侧 deps 字面量零改动；
  *   - FORWARDER_DEP_NAMES：部分 lane 会把其它 cluster 的共享函数以同名 deps（lane 内转发函数）传入；
  *     有传入时优先使用传入值，保持与合并前完全一致的跨 cluster 解析路径。
- * 每个 cluster 的导出名单与合并前逐一同名同序；除上述参数化合并的函数外，
- * 导出的函数正文与某一侧原镜像逐字一致。
+ * 每个 cluster 的导出名单与合并前逐一同名同序，导出的函数正文与某一侧原镜像逐字一致。
  * 与 markdown-bridge-fallback.js 相同：必须随 index.html 在两条 bridge 之前以普通脚本加载。
  */
 (function (root) {
@@ -45,31 +45,10 @@
     return !!candidate && typeof candidate === "object" && "value" in candidate;
   }
 
-  // FE14 wave 5：桥接状态切片字段注册表——tauri/bridge.js（桌面订阅快照）与
-  // web/bridge/domain-adapter.js（Web 端 getMany/stablePick）共用同一份常量，
-  // 由 root.PinvouBridgeShared.STATE_SLICE_FIELDS 静态导出（无 deps、两 lane 只读）。
-  // projects 由 projects feature (bridge/projects.js) 注册；必须与 main.jsx 的
-  // APP_BRIDGE_STATE_DOMAINS 保持同步 —— tests/bridge_state_domains.test.mjs 锁定。
-  const STATE_SLICE_FIELDS = {
-    platform: ["appVersion", "backendOnline", "platformCapabilities"],
-    sessions: ["sessions", "archivedSessions", "activeSessionId", "sessionBusy", "draftEpoch", "draftWorkspacePath"],
-    chat: ["activeSkill", "artifacts", "artifactChange", "attachments", "busy", "chatItems", "compactionSeq", "compactionStarts", "compactingSessions", "composerDraft", "composerPrefill", "messages", "modeState", "planSnapshot", "queued", "thinking", "tokens", "turnDirtyArtifacts", "turnPresentedArtifacts", "turnTimeline"],
-    voice: ["voiceInput", "voiceAsrSetup"],
-    knowledge: ["kbModelSetup", "mountedCollection", "mountedCollections", "mountedRemoteCollections", "mountedCollectionsRevision"],
-    scheduled: ["scheduledRunContext", "scheduledTaskAutoOpenId", "scheduledTaskBusyAction", "scheduledTaskCreationSessionId", "scheduledTaskDetail", "scheduledTaskError", "scheduledTaskErrorKind", "scheduledTaskLoading", "scheduledTaskPendingGuide", "scheduledTaskRecentRuns", "scheduledTaskRuns", "scheduledTasks", "scheduledTaskSelectionGeneration", "selectedScheduledTaskId"],
-    monitor: ["monitor", "monitorError"],
-    settings: ["settings", "selectedPet"],
-    models: ["activeModelId", "currentSessionModelId", "effectiveModelConfig", "savedModels"],
-    vllm: [],
-    interaction: ["pinvouModal", "pinvouReviews", "pinvouSummoning", "superPermEnabled"],
-    computerUse: ["computerUse"],
-    personas: ["activePersona", "personaEvents", "personaPool"],
-    memory: ["memory"],
-    remoteControl: ["webAccess"],
-    updater: ["updateCancelling", "updateCheckError", "updateChecking", "updateDownloading", "updateError", "updateInfo", "updateProgress", "updateReady"],
-    dependencies: ["deps", "depsChecking", "depsInstallError", "depsInstallProgress", "depsInstalling"],
-    projects: ["projectsList", "projectsAssignmentDegradedAt"],
-  };
+  // Official removed the shared STATE_SLICE_FIELDS registry from this file
+  // (it lives locally in tauri/bridge.js and web/bridge/domain-adapter.js —
+  // locked by tests/bridge_state_domains.test.mjs); theirs' copy has no
+  // consumer on this tree, so it stays removed.
 
   // 稳定语音错误码 → 三语文案键（原 tauri voice.js 与 web bridge.js 逐字同表，随
   // normalizeVoiceError 一并上收为模块级常量；两 lane 只读，无 deps）。
@@ -101,6 +80,66 @@
       if (!isValueCell(wrapped[name])) wrapped[name] = { get value() { return deps[name]; } };
     }
     return wrapped;
+  }
+  // FE14 wave 5：桥接状态切片字段注册表——tauri/bridge.js（桌面订阅快照）与
+  // web/bridge/domain-adapter.js（Web 端 getMany/stablePick）共用同一份常量，
+  // 由 root.PinvouBridgeShared.STATE_SLICE_FIELDS 静态导出（无 deps、两 lane 只读）。
+  // projects 由 projects feature (bridge/projects.js) 注册；必须与 main.jsx 的
+  // APP_BRIDGE_STATE_DOMAINS 保持同步 —— tests/bridge_state_domains.test.mjs 锁定。
+  const STATE_SLICE_FIELDS = {
+    platform: ["appVersion", "backendOnline", "platformCapabilities"],
+    sessions: ["sessions", "archivedSessions", "activeSessionId", "sessionBusy", "draftEpoch", "draftWorkspacePath"],
+    chat: ["activeSkill", "artifacts", "artifactChange", "attachments", "busy", "chatItems", "compactionSeq", "compactionStarts", "compactingSessions", "composerDraft", "composerPrefill", "messages", "modeState", "planSnapshot", "queued", "thinking", "tokens", "turnDirtyArtifacts", "turnPresentedArtifacts", "turnTimeline"],
+    voice: ["voiceInput", "voiceAsrSetup"],
+    knowledge: ["kbModelSetup", "mountedCollection", "mountedCollections", "mountedRemoteCollections", "mountedCollectionsRevision"],
+    scheduled: ["scheduledRunContext", "scheduledTaskAutoOpenId", "scheduledTaskBusyAction", "scheduledTaskCreationSessionId", "scheduledTaskDetail", "scheduledTaskError", "scheduledTaskErrorKind", "scheduledTaskLoading", "scheduledTaskPendingGuide", "scheduledTaskRecentRuns", "scheduledTaskRuns", "scheduledTasks", "scheduledTaskSelectionGeneration", "selectedScheduledTaskId"],
+    monitor: ["monitor", "monitorError"],
+    settings: ["settings", "selectedPet"],
+    models: ["activeModelId", "currentSessionModelId", "currentSessionModelRef", "pendingDraftModelRef", "defaultModelRef", "effectiveModelConfig", "savedModels", "modelsLoaded"],
+    vllm: [],
+    interaction: ["pinvouModal", "pinvouReviews", "pinvouSummoning", "superPermEnabled"],
+    computerUse: ["computerUse"],
+    personas: ["activePersona", "personaEvents", "personaPool"],
+    memory: ["memory"],
+    remoteControl: ["webAccess"],
+    updater: ["updateCancelling", "updateCheckError", "updateChecking", "updateDownloading", "updateError", "updateInfo", "updateProgress", "updateReady"],
+    dependencies: ["deps", "depsChecking", "depsInstallError", "depsInstallProgress", "depsInstalling"],
+    projects: ["projectsList", "projectsAssignmentDegradedAt"],
+  };
+
+  // Config-only refreshes and selection reads share config ordering, while
+  // a later background refresh must not discard a pending selection ID.
+  const modelReadTokens = new WeakMap();
+  function beginModelRead(state, sessionId, includesSelection = false) {
+    let tokens = modelReadTokens.get(state);
+    if (!tokens) {
+      tokens = {};
+      modelReadTokens.set(state, tokens);
+    }
+    const token = {};
+    const sameSession = () => (state.activeSessionId || null) === sessionId;
+    if (sameSession()) {
+      tokens.config = token;
+      if (includesSelection) tokens.selection = token;
+    }
+    return {
+      configIsCurrent: () => sameSession() && tokens.config === token,
+      selectionIsCurrent: () => sameSession() && tokens.selection === token,
+    };
+  }
+
+  // All clusters sharing this state also share settings read ordering. A
+  // successful write or event publication invalidates older reads without
+  // making user writes wait for a slow background get_settings request.
+  const settingsReadTokens = new WeakMap();
+  function beginSettingsRead(state) {
+    const token = {};
+    settingsReadTokens.set(state, token);
+    return () => settingsReadTokens.get(state) === token;
+  }
+  function publishSettings(state, settings) {
+    settingsReadTokens.set(state, {});
+    state.settings = settings;
   }
 
   // 共享基础工厂：所有 cluster 的函数体只在这里定义一次。
@@ -141,7 +180,7 @@
   }
 
   // web+tauriMain 共享
-  // biome-ignore lint/suspicious/noFunctionAssign: forwarder-dep routing reassigns the shared impl when the lane passes its own (see FORWARDER_DEP_NAMES)
+// biome-ignore lint/suspicious/noFunctionAssign: forwarder-dep routing reassigns the shared impl when the lane passes its own (see FORWARDER_DEP_NAMES)
   function isDefaultChatTitle(title) {
     return [BT_TABLE.value.zh.newChatFallbackTitle, BT_TABLE.value.en.newChatFallbackTitle, BT_TABLE.value.ja.newChatFallbackTitle]
       .includes(title);
@@ -256,72 +295,6 @@
     return touchSessionBuffer(id, sessionStates.value[id], id.indexOf("sched-") === 0);
   }
 
-  // web+tauriSessions 共享（FE14 残余批：原 tauri sessions.js / web bridge.js 逐字镜像；
-  // steered sidecar 是桌面 lane 独有的工作集字段，经可选钩子 restoreSteeredWorkingSet /
-  // saveSteeredWorkingSet 挂接，web 不传即跳过，写入位置与合并前逐行一致）
-  function loadWorkingSetFrom(buf) {
-    if (!buf) return;
-    state.messages = buf.messages; state.chatItems = buf.chatItems; state.artifacts = buf.artifacts;
-    state.composerDraft = buf.composerDraft || "";
-    state.turnTimeline = buf.turnTimeline || [];
-    state.activeTurnTimelineId = buf.activeTurnTimelineId || null;
-    state.personaEvents = buf.personaEvents || [];
-    state.pinvouReviews = buf.pinvouReviews || [];
-    state.pinvouSceneEvents = buf.pinvouSceneEvents || [];
-    if (restoreSteeredWorkingSet) restoreSteeredWorkingSet(buf);
-    state.pinvouModal = null; // 切 session 关掉检阅弹窗
-    // 同步解召唤守卫:守卫是全局单飞闸,旧 session 的在途 settle 凭所有权令牌
-    // (pinvouSummonTicket,见 summonPinvou)只入账不写 UI(r3 审 m-minor:否则
-    // 新会话里品/悟最长被静默吞 180s)。旧 settle 的 finally 命中同令牌时再赋
-    // false 也幂等。
-    // 注意:本函数不止切 session 时跑——runSyncOnSession 后台同步(定时任务/记忆
-    // 运行等)也会借它临时换缓冲,守卫随之被放,等于"在途也允许再召唤"。后果只是
-    // 已接受的两次并发付费调用(dismiss 同代价);序号门保证无泄漏、无错窗注入
-    // (r4 审 m6 核过)。若要收紧成严格 session-switch 语义,在切走时 bump
-    // pinvouSummonTicket 即可让旧 settle 永不匹配。
-    state.pinvouSummoning = false;
-    state.turnDirtyArtifacts = []; // turn 临时态,切 session 清空,别串到新 session
-    state.turnPresentedArtifacts = [];
-    state.busy = buf.scheduledInitialTurnPhase === "active" ? true : buf.busy;
-    state.planSnapshot = buf.planSnapshot; state.modeState = buf.modeState;
-    state.thinking = buf.thinking; state.tokens = buf.tokens; state.queued = buf.queued || [];
-    state.activePersona = buf.activePersona || null;
-    state.mountedCollection = buf.mountedCollection || null;
-    state.mountedCollections = Array.isArray(buf.mountedCollections)
-      ? buf.mountedCollections
-      : (state.mountedCollection == null ? [] : [{ collectionId: state.mountedCollection, enabled: true }]);
-    state.mountedCollectionsRevision = Number(buf.mountedCollectionsRevision || 0);
-    const s = buf.stream || {};
-    currentStreamText.value = s.currentStreamText || ""; currentStreamId.value = s.currentStreamId || 0;
-    pendingAssistantText.value = s.pendingAssistantText || ""; pendingAssistantBlocks.value = s.pendingAssistantBlocks || [];
-    itemIdSeq.value = s.itemIdSeq || 0; toolMeta.value = s.toolMeta || {};
-  }
-
-  // web+tauriSessions 共享（FE14 残余批：DI 同 loadWorkingSetFrom）
-  function saveWorkingSetTo(buf) {
-    if (!buf) return;
-    buf.messages = state.messages; buf.chatItems = state.chatItems; buf.artifacts = state.artifacts;
-    buf.composerDraft = state.composerDraft || "";
-    buf.turnTimeline = state.turnTimeline;
-    buf.activeTurnTimelineId = state.activeTurnTimelineId;
-    buf.personaEvents = state.personaEvents;
-    buf.pinvouReviews = state.pinvouReviews;
-    buf.pinvouSceneEvents = state.pinvouSceneEvents;
-    if (saveSteeredWorkingSet) saveSteeredWorkingSet(buf);
-    buf.busy = buf.scheduledInitialTurnPhase === "active" ? true : state.busy;
-    buf.planSnapshot = state.planSnapshot; buf.modeState = state.modeState;
-    buf.thinking = state.thinking; buf.tokens = state.tokens; buf.queued = state.queued;
-    buf.activePersona = state.activePersona;
-    buf.mountedCollection = state.mountedCollection;
-    buf.mountedCollections = state.mountedCollections;
-    buf.mountedCollectionsRevision = state.mountedCollectionsRevision;
-    buf.stream = {
-      currentStreamText: currentStreamText.value, currentStreamId: currentStreamId.value,
-      pendingAssistantText: pendingAssistantText.value, pendingAssistantBlocks: pendingAssistantBlocks.value,
-      itemIdSeq: itemIdSeq.value, toolMeta: toolMeta.value,
-    };
-  }
-
   // web+tauriSessions 共享
   function isProtectedScheduledBuffer(id, buf) {
     return id === state.activeSessionId ||
@@ -344,7 +317,7 @@
   }
 
   // web+tauriSessions 共享
-  // biome-ignore lint/suspicious/noFunctionAssign: forwarder-dep routing reassigns the shared impl when the lane passes its own (see FORWARDER_DEP_NAMES)
+// biome-ignore lint/suspicious/noFunctionAssign: forwarder-dep routing reassigns the shared impl when the lane passes its own (see FORWARDER_DEP_NAMES)
   function touchSessionBuffer(id, buf, scheduled) {
     if (!buf) return null;
     if (scheduled) buf.scheduledRunSession = true;
@@ -549,7 +522,7 @@
   }
 
   // web+tauriMain 共享
-  // biome-ignore lint/suspicious/noFunctionAssign: forwarder-dep routing reassigns the shared impl when the lane passes its own (see FORWARDER_DEP_NAMES)
+// biome-ignore lint/suspicious/noFunctionAssign: forwarder-dep routing reassigns the shared impl when the lane passes its own (see FORWARDER_DEP_NAMES)
   function isScheduledRunSession(sid) {
     return !!sid && (
       sid.indexOf("sched-") === 0 ||
@@ -576,200 +549,6 @@
       defineSubscriptionStateProperty(result, key, source[key]);
     });
     return result;
-  }
-
-  // web+tauriMain 共享（FE14 wave 5）
-  // eslint-disable-next-line sonarjs/cognitive-complexity -- verbatim structural-sharing reconciler; splitting it would obscure the allocation invariants
-  function subscriptionStateValue(value, previous, ancestors) {
-    const valueType = typeof value;
-    if (!value || valueType !== "object") {
-      if (["function", "symbol", "bigint"].includes(valueType)) {
-        throw new TypeError("Subscription state only supports JSON-like scalar values");
-      }
-      return value;
-    }
-    const isArray = Array.isArray(value);
-    if (!isArray) {
-      const prototype = Object.getPrototypeOf(value);
-      const isPlainObject = prototype === null || (
-        Object.getPrototypeOf(prototype) === null &&
-        // biome-ignore lint/suspicious/noPrototypeBuiltins: Safari 14 floor; Object.hasOwn is unavailable and this call is already the safe form
-        Object.prototype.hasOwnProperty.call(prototype, "constructor") &&
-        prototype.constructor && prototype.constructor.name === "Object"
-      );
-      if (!isPlainObject) {
-        throw new TypeError("Subscription state only supports arrays and plain objects");
-      }
-    }
-    ancestors = ancestors || new WeakSet();
-    if (ancestors.has(value)) throw new TypeError("Subscription state must not contain cycles");
-    ancestors.add(value);
-    try {
-      if (isArray) {
-        const previousArray = Array.isArray(previous) ? previous : null;
-        if (!previousArray) {
-          return Object.freeze(value.map(function (item) {
-            return subscriptionStateValue(item, undefined, ancestors);
-          }));
-        }
-        let nextArray = value.length === previousArray.length ? null : previousArray.slice(0, value.length);
-        for (let arrayIndex = 0; arrayIndex < value.length; arrayIndex++) {
-          const nextItem = subscriptionStateValue(value[arrayIndex], previousArray[arrayIndex], ancestors);
-          if (Object.is(nextItem, previousArray[arrayIndex])) continue;
-          if (!nextArray) nextArray = [...previousArray];
-          nextArray[arrayIndex] = nextItem;
-        }
-        return nextArray ? Object.freeze(nextArray) : previousArray;
-      }
-
-      const keys = Object.keys(value);
-      const previousObject = previous && typeof previous === "object" && !Array.isArray(previous)
-        ? previous
-        : null;
-      const previousKeys = previousObject ? Object.keys(previousObject) : [];
-      const sameShape = !!previousObject && keys.length === previousKeys.length && keys.every(function (key) {
-        // biome-ignore lint/suspicious/noPrototypeBuiltins: Safari 14 floor; Object.hasOwn is unavailable and this call is already the safe form
-        return Object.prototype.hasOwnProperty.call(previousObject, key);
-      });
-      let nextObject = sameShape ? null : {};
-      for (let objectIndex = 0; objectIndex < keys.length; objectIndex++) {
-        const key = keys[objectIndex];
-        const nextValue = subscriptionStateValue(value[key], previousObject && previousObject[key], ancestors);
-        if (!(!sameShape || !Object.is(nextValue, previousObject[key]))) continue;
-        if (!nextObject) nextObject = copySubscriptionStateObject(previousObject);
-        defineSubscriptionStateProperty(nextObject, key, nextValue);
-      }
-      return nextObject ? Object.freeze(nextObject) : previousObject;
-    } finally {
-      ancestors.delete(value);
-    }
-  }
-
-  // web+tauriMain 共享（FE14 wave 6）
-  function escapeHtml(s) {
-    return String(s).replaceAll(/[&<>"']/g, function (c) {
-      return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c];
-    });
-  }
-
-  // web+tauriMain 共享（FE14 wave 6）
-  function renderMarkdown(text) {
-    if (window.PinvouMarkdownRenderer && typeof window.PinvouMarkdownRenderer.renderMarkdown === "function") {
-      return window.PinvouMarkdownRenderer.renderMarkdown(text);
-    }
-    if (window.PinvouMarkdownBridgeFallback && typeof window.PinvouMarkdownBridgeFallback.renderMarkdown === "function") {
-      return window.PinvouMarkdownBridgeFallback.renderMarkdown(text);
-    }
-    return escapeHtml(text || "");
-  }
-
-  // web+tauriSessions 共享（FE14 wave 6）
-  function stashEvictedSessionDraft(id, buf) {
-    if (!id || !buf) return true;
-    const draft = String(buf.composerDraft || "");
-    if (!draft) {
-      delete evictedSessionDrafts.value[id]; // input was cleared; a stale stash must not resurrect it
-      return true;
-    }
-    if (draft.length > MAX_EVICTED_SESSION_DRAFT_CHARS.value) return false;
-    if (!evictedSessionDrafts.value[id]
-        && Object.keys(evictedSessionDrafts.value).length >= MAX_EVICTED_SESSION_DRAFTS.value) return false;
-    delete evictedSessionDrafts.value[id]; // re-stashing moves the entry to the table tail
-    evictedSessionDrafts.value[id] = draft;
-    return true;
-  }
-
-  // web+tauriSessions 共享（FE14 wave 6）
-  function freshBuffer() {
-    return {
-      messages: [], chatItems: [], composerDraft: "", turnTimeline: [], activeTurnTimelineId: null, personaEvents: [], pinvouReviews: [], pinvouSceneEvents: [], artifacts: [], busy: false, queued: [],
-      loadedFromDisk: false,
-      localTurnOwned: false,
-      remoteTurnActive: false,
-      remoteTerminalSeen: false,
-      remoteAdmissionKeys: [],
-      deferredRemoteUserEvent: null,
-      remoteBaselineMessageCount: null,
-      remoteBaselineTrusted: false,
-      remoteExpectedAssistantKey: "",
-      remoteCommittedRevision: "",
-      sessionRevision: "",
-      planSnapshot: { plan: null, todos: null },
-      modeState: { mode: "yolo" },
-      thinking: { active: false, phase: "thinking", toolName: "", startedAt: 0 },
-      tokens: { input: 0, max: state.tokens.max },
-      activePersona: null, // 卡片池: 该 session 加持的专家面具(挂件用)
-      mountedCollection: null, // 知识库: 该 session 挂载的知识集 id 或 null
-      mountedCollections: [], // 多知识库挂载项 [{ collectionId, enabled }]
-      mountedCollectionsRevision: 0,
-      scheduledRunSession: false,
-      scheduledInitialTurnPhase: null,
-      lastTouched: 0,
-
-      stream: {
-        currentStreamText: "", currentStreamId: 0, pendingAssistantText: "",
-        pendingAssistantBlocks: [], itemIdSeq: 0, toolMeta: {},
-      },
-    };
-  }
-
-  // web+tauriSessions 共享（FE14 wave 6）
-  function hydratedMessageKey(message, hideInternalEnvelope) {
-    let blocks = message && Array.isArray(message.content) ? message.content : [];
-    if (message && message.role === "user") {
-      const resultIds = blocks.filter(function (block) {
-        return block && block.type === "tool_result" && block.tool_use_id;
-      }).map(function (block) { return block.tool_use_id; }).sort(function (a, b) { return a < b ? -1 : a > b ? 1 : 0; }); // key normalization needs lexicographic order; declare the semantics explicitly
-      if (resultIds.length) return "user:tool_results:" + resultIds.join("|");
-      return "user:text:" + userMessageDisplayText(blocks, hideInternalEnvelope);
-    }
-    if (message && message.role === "assistant") {
-      const toolIds = blocks.filter(function (block) {
-        return block && block.type === "tool_use" && block.id;
-      }).map(function (block) { return block.id; }).sort(function (a, b) { return a < b ? -1 : a > b ? 1 : 0; }); // key normalization needs lexicographic order; declare the semantics explicitly
-      if (toolIds.length) return "assistant:tool_uses:" + toolIds.join("|");
-      blocks = blocks.filter(function (block) { return !block || block.type !== "thinking"; });
-      try { return "assistant:" + JSON.stringify(blocks); } catch { /* persist the raw text on serialization failure */ }
-    }
-    try { return JSON.stringify(message); } catch { return String(message); }
-  }
-
-  // web+tauriSessions 共享（FE14 wave 6）
-  function mergeHydratedArtifacts(durableArtifacts, liveArtifacts) {
-    const merged = [];
-    const seen = Object.create(null);
-    [...(durableArtifacts || []), ...(liveArtifacts || [])].forEach(function (artifact) {
-      const path = typeof artifact === "string" ? artifact : (artifact && (artifact.path || artifact.storage_path)) || "";
-      const identity = basename(path);
-      if (!path || !identity) return;
-      if (seen[identity] !== undefined) {
-        const existingIndex = seen[identity];
-        if (isAbsPath(path) && !isAbsPath(merged[existingIndex].path)) {
-          merged[existingIndex] = { path, basename: identity };
-        }
-        return;
-      }
-      seen[identity] = merged.length;
-      merged.push({ path, basename: identity });
-    });
-    return merged;
-  }
-
-  // web+tauriArtifactTracker 共享（FE14 wave 6）
-  function parseToolResultPayload(toolResultContent) {
-    try {
-      const raw = typeof toolResultContent === "string" ? toolResultContent : JSON.stringify(toolResultContent || {});
-      const obj = JSON.parse(raw);
-      if (obj && obj.content && obj.content[0] && typeof obj.content[0].text === "string") {
-        try {
-          const inner = JSON.parse(obj.content[0].text);
-          if (inner && typeof inner === "object") return inner;
-        } catch { /* use the outer object when the inner value is not JSON */ }
-      }
-      return obj;
-    } catch {
-      return null;
-    }
   }
 
   // web+tauriScheduled 共享
@@ -1057,185 +836,6 @@
   }
 
   // web+tauriScheduled 共享
-  // The engine accepts the full cron vocabulary, so a CRON draft is the one
-  // schedule shape a chat-created task can slip past the product subset
-  // with no backstop: the watcher gate and server.py both reject
-  // minute-granular CRON, and the auto-created task would run the rule
-  // verbatim (issue #821). The bundled editor validates via
-  // schedule-cron-expr.js, but this classic script cannot import it, so
-  // mirror only the structural subset here — shapes the engine rejects on
-  // its own can stay engine errors, which surface through the same catch.
-  // Returns a rejection reason string, or null when the draft may create.
-  // (#900 review P3, round 2) JS trim() misses U+0085, which the engine
-  // trims, so `"\u0085FREQ=CRON;…"` used to parse under an orphaned key and
-  // dodge the classification entirely. Every trim here uses the editor's
-  // Unicode White_Space set (schedule-cron-expr.js) instead — the same set
-  // the engine's str::trim applies.
-  const CRON_WS_CLASS = "[\\t\\n\\v\\f\\r \u0085\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000]";
-  const CRON_WS_TRIM = new RegExp(`^${CRON_WS_CLASS}+|${CRON_WS_CLASS}+$`, "g");
-  const CRON_WS_SPLIT = new RegExp(`${CRON_WS_CLASS}+`);
-  function cronWsTrim(text) {
-    return String(text || "").replaceAll(CRON_WS_TRIM, "");
-  }
-  function scheduledTaskDraftCronReject(rrule) {
-    const text = cronWsTrim(rrule).toUpperCase();
-    // (#900 review P2) Classify AFTER parsing the fields, never by a raw
-    // prefix: the engine parses trimmed KEY=VALUE segments in arbitrary
-    // order with last-wins duplicates, so `EXPR=…;FREQ=CRON`, `FREQ = CRON`
-    // and `FREQ=WEEKLY;FREQ=CRON` are all engine-valid CRON drafts a raw
-    // startsWith("FREQ=CRON") check would wave through without the product
-    // fence. Parse first; decide on the effective (last-wins) FREQ, and
-    // reject duplicate fields consistently with the product validator.
-    const parts = {};
-    const duplicateKeys = [];
-    for (const raw of text.split(";")) {
-      const segment = cronWsTrim(raw);
-      if (!segment) continue;
-      const eq = segment.indexOf("=");
-      if (eq <= 0) return "invalid rrule: segment '" + segment.slice(0, 32) + "' is not KEY=VALUE";
-      const key = cronWsTrim(segment.slice(0, eq));
-      if (key in parts && !duplicateKeys.includes(key)) duplicateKeys.push(key);
-      parts[key] = cronWsTrim(segment.slice(eq + 1));
-    }
-    if ((parts.FREQ || "") !== "CRON") return null;
-    if (duplicateKeys.length) {
-      return "invalid rrule: duplicate field(s) " + duplicateKeys.join(",") + " for FREQ=CRON";
-    }
-    if (!parts.EXPR) return "invalid rrule: FREQ=CRON requires EXPR";
-    const unknown = Object.keys(parts).filter(function (key) { return key !== "FREQ" && key !== "EXPR"; });
-    if (unknown.length) return "invalid rrule: unsupported field(s) " + unknown.join(",") + " for FREQ=CRON";
-    // Same whitespace definition as the bundled editor (schedule-cron-expr.js):
-    // exactly the Unicode White_Space set — JS \s additionally matches U+FEFF,
-    // which neither the engine's split_whitespace nor the editor treats as
-    // whitespace, and JS \s misses U+0085, which both accept (#900 review
-    // P3). Trim the edges with the same set: JS trim() misses U+0085, so a
-    // padded edge used to leave a phantom empty first field here while the
-    // editor's parseCronExprFields accepted the expression.
-    const fields = cronWsTrim(parts.EXPR).split(CRON_WS_SPLIT);
-    if (fields.length !== 5) return "invalid rrule: CRON EXPR must have exactly 5 fields";
-    const minute = fields[0];
-    if (!/^\d+$/.test(minute) || Number(minute) > 59) {
-      return "invalid rrule: CRON EXPR minute field must be a fixed value between 0 and 59";
-    }
-    for (const field of fields.slice(1)) {
-      if (!/^[0-9A-Za-z*,\-/]+$/.test(field)) {
-        return "invalid rrule: CRON EXPR field '" + field.slice(0, 32) + "' is not valid cron syntax";
-      }
-      if (field.split(",").some(function (item) { return !item; })) {
-        return "invalid rrule: CRON EXPR field '" + field.slice(0, 32) + "' contains an empty list item";
-      }
-    }
-    return null;
-  }
-
-  // web+tauriScheduled 共享
-  function parseLooseJsonObject(text) {
-    try { return JSON.parse(text); } catch { /* invalid JSON: the caller falls back to the raw text */ }
-    try { return JSON.parse(String(text || "").replaceAll(/,(\s*[}\]])/g, "$1")); } catch { /* invalid JSON: the caller falls back to the raw text */ }
-    const balanced = extractBalancedJsonObject(String(text || ""));
-    if (!balanced) return null;
-    try { return JSON.parse(balanced); } catch { /* invalid JSON: the caller falls back to the raw text */ }
-    try { return JSON.parse(balanced.replaceAll(/,(\s*[}\]])/g, "$1")); } catch { /* invalid JSON: the caller falls back to the raw text */ }
-    return null;
-  }
-
-  // web+tauriScheduled 共享
-  function parseScheduledTaskDraftFromText(text) {
-    if (!text || !text.includes("{")) return null;
-    let preferred = null;
-    let fallback = null;
-    const re = /```([^\n`]*)\n([\s\S]*?)```/g;
-    let match;
-    // biome-ignore lint/suspicious/noAssignInExpressions: the assignment doubles as the loop condition; refactoring would hurt readability
-    while ((match = re.exec(text))) {
-      const label = String(match[1] || "").trim().toLowerCase();
-      const raw = String(match[2] || "").trim();
-      if (!raw || raw.charAt(0) !== "{") continue;
-      const candidate = normalizeScheduledTaskDraft(parseLooseJsonObject(raw));
-      if (!candidate) continue;
-      if (label === "scheduled-task-draft") return candidate;
-      if ((label === "json" || !label) && !fallback) fallback = candidate;
-      if (!preferred) preferred = candidate;
-    }
-    return fallback || preferred;
-  }
-
-  // web+tauriScheduled 共享
-  // 聊天创建拿到合法参数后立即落成任务。草稿不会进入可渲染 state，避免再出现一层确认卡。
-  // autoOpenId 全局 last-writer：两会话并发创建时后完成者覆盖，且
-  // startScheduledTaskChat 清空后陈旧 completion 会复活 auto-open（审计 f）。
-  // 全局单调创建序号，仅最新意图可写。
-  // biome-ignore lint/suspicious/noFunctionAssign: forwarder-dep routing reassigns the shared impl when the lane passes its own (see FORWARDER_DEP_NAMES)
-  function autoCreateScheduledTaskDraft(draft, creationSessionId) {
-    if (!draft || !creationSessionId || scheduledTaskAutoCreateInFlight.value[creationSessionId]) return;
-    const lockedDraft = lockScheduledTaskDraftModel(draft);
-    const creationSeq = ++scheduledTaskAutoCreateSeq.value;
-    const creation = Promise.resolve()
-      .then(function () {
-        // Chat auto-create is the only free-form-rrule surface left; the
-        // CRON product subset must hold here too, or a draft like
-        // `*/5 * * * *` becomes a running minute-granular task that every
-        // other gate rejects (issue #821 / round-3 review M2).
-        const cronReject = scheduledTaskDraftCronReject(lockedDraft.rrule);
-        if (cronReject) throw new Error(cronReject);
-        return createScheduledTask(scheduledTaskInputFromDraft(lockedDraft));
-      })
-      .then(function (created) {
-        if (state.scheduledTaskCreationSessionId === creationSessionId) {
-          state.scheduledTaskCreationSessionId = null;
-        }
-        if (created && created.id && creationSeq === scheduledTaskAutoCreateSeq.value) state.scheduledTaskAutoOpenId = created.id;
-        notify();
-        return created;
-      })
-      .catch(function (error) {
-        // createScheduledTask 通常已记录错误；忙锁在进入 action 前抛出时在这里补记，且不产生未处理 Promise。
-        if (!state.scheduledTaskError) setScheduledTaskError(error, "action");
-        runSyncOnSession(creationSessionId, function () {
-          addSystemItem(bt("scheduledCreateFailed") + scheduledTaskErrorText(error), {
-            scheduledTaskCreationError: true,
-          });
-        });
-        notify();
-        return null;
-      })
-      .finally(function () {
-        if (scheduledTaskAutoCreateInFlight.value[creationSessionId] === creation) {
-          delete scheduledTaskAutoCreateInFlight.value[creationSessionId];
-        }
-      });
-    scheduledTaskAutoCreateInFlight.value[creationSessionId] = creation;
-  }
-
-  // web+tauriScheduled 共享
-  async function createScheduledTask(input) {
-    return runScheduledTaskAction("create", async function () {
-      const templateId = input && typeof input.templateId === "string" ? input.templateId.trim() : "";
-      // kind is create-time task metadata (currently only "memory_organize"; the
-      // backend rejects anything else). It deliberately stays out of
-      // SCHEDULED_TASK_WRITABLE_FIELDS so edit flows can never resend it.
-      const kind = input && typeof input.kind === "string" ? input.kind.trim() : "";
-      const selectAfterCreate = !input || input.selectAfterCreate !== false;
-      const backendInput = scheduledTaskBackendInput(input);
-      if (kind) backendInput.kind = kind;
-      const created = await invoke("create_scheduled_task", { input: backendInput });
-      if (!created || !created.id) {
-        throw new Error(bt("scheduledCreateNoId"));
-      }
-      if (templateId) rememberScheduledTaskTemplateSource(created.id, templateId);
-      attachScheduledTaskTemplateSource(created);
-      // 立即重拉任务列表:新 stamp 会使创建前仍在途的 list_scheduled_tasks 响应失效,
-      // 防止旧结果落地时把刚创建的任务从列表里覆盖掉。
-      await loadScheduledTasks();
-      upsertScheduledTask(created);
-      if (selectAfterCreate) selectScheduledTask(created.id);
-      if (selectAfterCreate) state.scheduledTaskDetail = created;
-      notify();
-      return created;
-    });
-  }
-
-  // web+tauriScheduled 共享
   async function loadScheduledTasks() {
     const stamp = scheduledTaskRequestStamp("tasks", null);
     beginScheduledTaskLoad(stamp);
@@ -1279,22 +879,6 @@
       endScheduledTaskLoad(stamp);
     }
     return state.scheduledTaskDetail;
-  }
-
-  // web+tauriScheduled shared
-  // Upsert one run row into the recent-runs working set: replace by id or
-  // append, then drop invalid rows (no session / archived) and keep the list
-  // sorted by scheduledFor (fallback createdAt) descending. Returns a new array.
-  function upsertRecentRunRow(rows, run) {
-    const next = [...(rows || [])];
-    const index = next.findIndex(function (row) { return row && row.id === run.id; });
-    if (index >= 0) next[index] = run;
-    else next.push(run);
-    next.sort(function (a, b) {
-      return new Date(b.scheduledFor || b.createdAt || 0).getTime() -
-        new Date(a.scheduledFor || a.createdAt || 0).getTime();
-    });
-    return next.filter(function (row) { return row && row.sessionId && !row.archived; });
   }
 
   // web+tauriScheduled 共享
@@ -1607,23 +1191,6 @@
     });
   }
 
-  // web+tauriChat 共享（FE14 残余批：原 tauri chat.js / web bridge.js 逐字镜像，正文取自 web 侧）
-  // Replayed events belong to the current tail in practice. Scan backwards so
-  // long-running Sessions do not pay a full-history walk on every tool frame.
-  function messageHasToolBlock(type, toolCallId) {
-    if (!toolCallId) return false;
-    for (let i = state.messages.length - 1; i >= 0; i--) {
-      const blocks = state.messages[i] && state.messages[i].content;
-      if (!Array.isArray(blocks)) continue;
-      for (let j = blocks.length - 1; j >= 0; j--) {
-        const block = blocks[j];
-        if (!block || block.type !== type) continue;
-        if ((type === "tool_use" ? block.id : block.tool_use_id) === toolCallId) return true;
-      }
-    }
-    return false;
-  }
-
   // web+tauriChat 共享
   function toolCallAlreadyFinished(toolCallId) {
     return messageHasToolBlock("tool_result", toolCallId);
@@ -1634,65 +1201,6 @@
     return !!toolCallId && state.chatItems.some(function (item) {
       return item && item.type === type && item.toolCallId === toolCallId;
     });
-  }
-
-  // web+tauriChat 共享（DI：pendingAssistantBlocks 由两条 lane 以 get/set 单元格传入）
-  function toolCallAlreadyStarted(toolCallId) {
-    if (!toolCallId) return false;
-    if ((pendingAssistantBlocks.value || []).some(function (block) {
-      return block && block.type === "tool_use" && block.id === toolCallId;
-    })) return true;
-    if (state.chatItems.some(function (item) {
-      return item && item.type === "tool" && item.toolId === toolCallId;
-    })) return true;
-    return messageHasToolBlock("tool_use", toolCallId);
-  }
-
-  // web+tauriChat 共享（DI：itemIdSeq 由两条 lane 以 get/set 单元格传入）
-  async function sendMessageToSession(sessionId, text, meta) {
-    const sid = String(sessionId || "").trim();
-    const content = String(text || "").trim();
-    if (!sid) throw new Error(bt("targetSessionMissing"));
-    if (!content) throw new Error(bt("replyContentEmpty"));
-    const exists = state.sessions.some(function (session) { return String(session.id) === sid; });
-    if (!exists) throw new Error(bt("targetSessionMissing"));
-
-    await ensureSessionBufferLoaded(sid);
-    let targetBuffer = getBuffer(sid);
-    const targetQueue = targetBuffer && targetBuffer.queued;
-    if (isBusyFor(sid) || (targetQueue && targetQueue.length > 0)) {
-      runSyncOnSession(sid, function () {
-        state.queued.push(makeQueuedMessage(
-          ++itemIdSeq.value, content, content, content, [], meta || null, false
-        ));
-      });
-      notify();
-      if (!isBusyFor(sid)) flushQueued(sid);
-      return { accepted: true, queued: true };
-    }
-    if (targetBuffer && targetBuffer.remoteTurnActive && !(await reconcileRemoteTurn(sid))) {
-      recordAuthoritySyncDiagnostic("remote_sync_blocked_action", Object.assign({
-        operation: "send_to_session",
-      }, authoritySyncBufferSnapshot(sid, targetBuffer)));
-      throw new Error(bt("targetSessionSyncing"));
-    }
-    targetBuffer = getBuffer(sid);
-    if (isBusyFor(sid) || (targetBuffer.queued && targetBuffer.queued.length > 0)) {
-      runSyncOnSession(sid, function () {
-        state.queued.push(makeQueuedMessage(
-          ++itemIdSeq.value, content, content, content, [], meta || null, false
-        ));
-      });
-      notify();
-      if (!isBusyFor(sid)) flushQueued(sid);
-      return { accepted: true, queued: true };
-    }
-    const completion = doSendFor(sid, content, content, [], meta || null, false, true)
-      .then(
-        function () { return { ok: true }; },
-        function (error) { return { ok: false, error }; }
-      );
-    return { accepted: true, queued: false, completion };
   }
 
   // web+tauriChat 共享
@@ -1947,126 +1455,6 @@
     addSystemItem(bt("loadChatFailed") + error);
   }
 
-  // web+tauriMain 共享（FE14 残余批：原 tauri bridge.js / web bridge.js 逐字镜像，正文取自 tauri 侧）
-  async function persistMessagesFor(sid) {
-    if (!sid) return;
-    if (isScheduledRunSession(sid)) return;
-    // 代码会话（品悟原生/ACP）不在 list_sessions 里：它不是桥接聊天会话——
-    // 消息由后端 persist_chat_engine_state_with_commit 持久化、标题由后端自动命名管理。
-    // 跳过产物索引与自动重命名：meta 缺失时 msgs 会错读 active 聊天 state 的
-    // 首条用户消息，把别的会话文本命名到代码会话上。正常聊天会话经
-    // ensureSession 创建后即 refreshHistoryList 入列，!meta 只会命中非桥接会话。
-    const meta = state.sessions.find(function (s) { return s.id === sid; });
-    if (!meta) return;
-    const buf = sid === state.activeSessionId ? null : sessionStates.value[sid];
-    const msgs = buf ? buf.messages : state.messages;
-    const arts = filterSessionArtifacts(buf ? buf.artifacts : state.artifacts, sid);
-    if (buf) buf.artifacts = arts;
-    else state.artifacts = arts;
-    try {
-      try { await invoke("save_session_artifacts", { id: sid, paths: rebaseArtifactPathsForRebind(sid, arts.map(function (a) { return a.path; })) }); } catch { /* disk-write failure must not block session switching */ }
-      if (isDefaultChatTitle(meta.title) || personaPlaceholderTitles.value[sid]) {
-        // Auto-titling reuses the display-layer filter: internal runtime
-        // messages (envelopes / sub-agent handoffs / context updates) never
-        // name a session; hideInternalEnvelope=true also strips
-        // turn_meta/system-reminder metadata blocks so no XML trace reaches
-        // the sidebar title. Pick the first user message with visible body
-        // text: the first user turn may be internal runtime output only.
-        let titleText = "";
-        msgs.some(function (message) {
-          if (!message || message.role !== "user") return false;
-          titleText = userMessageDisplayText(message.content || [], true);
-          return !!titleText;
-        });
-        // The session-mention injection block (the ## Referenced chats contract
-        // at the head of a message) is not user body text and never feeds
-        // auto-titling; the single source of the contract parsing is
-        // features/chat/session-mention.js (published via the window global —
-        // classic-script bridges do not import features back).
-        // The received cross-session message block (features/messaging
-        // delivery of send_message_to_session) is stripped OUTERMOST first —
-        // the sender block wraps the body and the body may itself start with
-        // a mention block; the order matches chat.rs's
-        // first_send_title_source and UserBubble's parse order.
-        const splitMessage = window.__PINVOU_SESSION_MESSAGE__ && window.__PINVOU_SESSION_MESSAGE__.splitSessionMessageBlock;
-        if (splitMessage) titleText = splitMessage(titleText).text.trim();
-        const splitMention = window.__PINVOU_SESSION_MENTION__ && window.__PINVOU_SESSION_MENTION__.splitSessionMentionBlock;
-        if (splitMention) titleText = splitMention(titleText).text.trim();
-        if (titleText) {
-          const newTitle = titleText.slice(0, 20);
-          await invoke("rename_session", { id: sid, title: newTitle });
-          meta.title = newTitle;
-          delete personaPlaceholderTitles.value[sid]; // 已被对话内容命名,卸下占位标记
-        }
-      }
-    } catch (e) { console.warn("persist failed", e); }
-  }
-
-  // web+tauriSessions 共享（FE14 残余批：原 tauri sessions.js / web bridge.js 逐字镜像）
-  async function loadPersonaEventsForSession(sid) {
-    try {
-      return await invoke("get_session_persona_events", { sessionId: sid }) || [];
-    } catch (error) {
-      reportSidecarReadFailure("persona events", sid, error);
-      return [];
-    }
-  }
-
-  // web+tauriSessions 共享（FE14 残余批：原 tauri sessions.js / web bridge.js 逐字镜像）
-  // 只读不抬底：抬底拆到 raisePinvouSummonHighwater，且只在装载被验收后调用。
-  // 所有权已拆到 pinvouSummonTicket（summonPinvou），抬 seq 毒不死在途 settle
-  // 的门了；但被拒装载仍不得抬账目底——副作用只跟验收走（JensenChen28 审 P2）。
-  async function loadPinvouReviewsForSession(sid) {
-    try {
-      return (await invoke("get_session_pinvou_reviews", { sessionId: sid })) || [];
-    } catch (error) {
-      reportSidecarReadFailure("pinvou reviews", sid, error);
-      return [];
-    }
-  }
-
-  // 召唤序号抬底（r5 审 M1）：召唤序号是内存计数器（summonPinvou 里 +1），重启
-  // 清零；sidecar 里的 seq 却持久。装载被验收后抬到全局 max，否则重启后新召唤
-  // seq 从 1 起、永远排在旧 entry 之下——Rust 端 max_by_key(seq) 把旧 pass 当
-  // 最近一轮，`passed && pos>` 守门每次点击都返回 None → 每次都全量重审、核账
-  // 永不回归。每条 hydrate 路径在验收点（导航令牌通过 / 后台缓冲提交）调用。
-  // 只抬 seq（账目序）；在途 settle 的所有权门在 pinvouSummonTicket 上，本函数
-  // 碰不到（JensenChen28 审 P2 解耦）。
-  function raisePinvouSummonHighwater(reviews) {
-    if (!Array.isArray(reviews)) return;
-    for (const entry of reviews) {
-      if (typeof entry?.seq === "number" && entry.seq > (state.pinvouSummonSeq || 0)) {
-        state.pinvouSummonSeq = entry.seq;
-      }
-    }
-  }
-
-  // web+tauriSessions 共享（FE14 残余批：historyRefreshTimer/historyRefreshPending
-  // 由两条 lane 以 get/set 单元格传入）
-  function scheduleHistoryRefresh() {
-    function runRefresh() {
-      refreshHistoryList().catch(function (error) {
-        console.error("[sessions] session:list_changed refresh failed", error);
-      });
-    }
-    if (typeof setTimeout !== "function") {
-      runRefresh();
-      return;
-    }
-    if (historyRefreshTimer.value) {
-      historyRefreshPending.value = true;
-      return;
-    }
-    runRefresh();
-    historyRefreshTimer.value = setTimeout(function () {
-      historyRefreshTimer.value = null;
-      if (historyRefreshPending.value) {
-        historyRefreshPending.value = false;
-        scheduleHistoryRefresh();
-      }
-    }, 200);
-  }
-
   // web+tauriSessions 共享
   function mergeHydratedMessages(durableMessages, liveMessages, hideInternalEnvelope) {
     const durable = Array.isArray(durableMessages) ? [...durableMessages] : [];
@@ -2161,18 +1549,6 @@
   }
 
   // web+tauriSessions 共享
-  // session:deleted fan-out: applyDeletedSession is the ONE path that
-  // observes every deleted id — list_sessions excludes code-mode sessions
-  // (they are listed by list_codex_acp_sessions), so a slice-diff consumer
-  // never learns a code task was deleted. Shared code cannot import feature
-  // modules, so the feature-layer consumer (the aux-chat purge wiring)
-  // registers a listener here instead of the shared side pushing.
-  const sessionDeletedListeners = new Set();
-  function onSessionDeleted(listener) {
-    if (typeof listener !== "function") return function () {};
-    sessionDeletedListeners.add(listener);
-    return function () { sessionDeletedListeners.delete(listener); };
-  }
   function applyDeletedSession(id) {
     if (typeof id !== "string" || !id) return false;
     invalidateScheduledRecentRunsForSession(id);
@@ -2355,49 +1731,6 @@
     }
   }
 
-  // tauriSessions shared: recent draft-state workspace directory choices (a mirror of
-  // shared/workspace-recents.js on the classic-script side; the two cannot import each other, changes must be synced).
-  const DRAFT_WORKSPACE_RECENTS_KEY = "pinvou_codex_recent_workspaces";
-  function readDraftWorkspaceRecents() {
-    try {
-      const value = JSON.parse(localStorage.getItem(DRAFT_WORKSPACE_RECENTS_KEY) || "[]");
-      return Array.isArray(value) ? value.filter(function (item) { return typeof item === "string"; }) : [];
-    } catch {
-      return [];
-    }
-  }
-  function writeDraftWorkspaceRecents(list) {
-    try {
-      localStorage.setItem(DRAFT_WORKSPACE_RECENTS_KEY, JSON.stringify(list));
-    } catch {
-      // When localStorage is unavailable, skip recording just this one entry;
-      // the directory selection itself is unaffected.
-    }
-  }
-  function rememberDraftWorkspaceRecent(path) {
-    const list = readDraftWorkspaceRecents().slice(0, 6);
-    const next = [path, ...list.filter(function (item) { return item !== path; })].slice(0, 6);
-    writeDraftWorkspaceRecents(next);
-  }
-  // Remove a single directory from the recents list (mirror of
-  // workspace-recents.js forgetWorkspace): called from the ensureSession failure
-  // path when materialization fails (directory deleted/renamed) so a bad entry
-  // no longer lingers forever.
-  function forgetDraftWorkspaceRecent(path) {
-    writeDraftWorkspaceRecents(readDraftWorkspaceRecents().filter(function (item) { return item !== path; }));
-  }
-  // Recents-list cleanup policy after create_session fails: prune only when the
-  // backend explicitly rejected the path (invalid workspace_path — the directory
-  // is stale or deleted); transient errors must not remove valid entries. Prune
-  // by the boundWorkspace captured at materialization, not the live
-  // draftWorkspacePath — if the user re-picks X2 while X1's creation is in
-  // flight, X1 is the one that fails and the valid X2 must survive.
-  function maybePruneFailedWorkspaceRecent(boundWorkspace, error) {
-    if (!boundWorkspace) return;
-    if (!/invalid workspace_path/.test(String((error && error.message) || error || ''))) return;
-    forgetDraftWorkspaceRecent(boundWorkspace);
-  }
-
   // web+tauriMain 共享
   function toolResultText(content) {
     if (typeof content === "string") return content;
@@ -2487,41 +1820,6 @@
   // web+tauriMain 共享
   function isInternalUserMessageProvenance(provenance) {
     return window.PinvouBridgeMessages.isInternalUserMessageProvenance(provenance);
-  }
-
-  // web+tauriMain shared
-  function isInternalUserMessage(blocks) {
-    return window.PinvouBridgeMessages.isInternalUserMessage(blocks);
-  }
-
-  function isKnownInternalMetadataBlock(value) {
-    return window.PinvouBridgeMessages.isKnownInternalMetadataBlock(value);
-  }
-
-  // web+tauriMain 共享（FE14 残余批：原 tauri bridge.js / web bridge.js 逐字镜像；
-  // 信封判定直接取 window.PinvouBridgeMessages.isInternalRuntimeUserMessage——
-  // 两侧原别名 isInternalRuntimeEnvelopeText / isInternalRuntimeUserMessage 同指此判定）
-  // biome-ignore lint/suspicious/noFunctionAssign: forwarder-dep routing reassigns the shared impl when the lane passes its own (see FORWARDER_DEP_NAMES)
-  function userMessageDisplayText(blocks, hideInternalEnvelope) {
-    let textParts = (Array.isArray(blocks) ? blocks : [])
-      .filter(function (block) { return block && block.type === "text"; })
-      .map(function (block) { return String(block.text || ""); });
-    if (isInternalUserMessage(blocks)) return "";
-    // Engine's canonical prompt-cache delta (context_update) and the known
-    // turn metadata blocks are runtime metadata, never user body text: strip
-    // them from the displayed text while the raw blocks stay in model context.
-    textParts = textParts.filter(function (text) { return !isKnownInternalMetadataBlock(text); });
-    if (!hideInternalEnvelope) return textParts.join("");
-
-    return textParts.filter(function (text) {
-      const trimmed = text.trim();
-      return !(
-        (trimmed.indexOf("<turn_meta>") === 0 && trimmed.endsWith("</turn_meta>")) ||
-        trimmed === "<turn_meta_unchanged />"
-      );
-    }).map(function (text) {
-      return text.replace(/^\s*<system-reminder>[\s\S]*?<\/system-reminder>\s*/, "");
-    }).join("");
   }
 
   // web+tauriTerminal 共享
@@ -2750,25 +2048,6 @@
     return state.chatItems.some(function (it) { return it.type === type && !it.resolved; });
   }
 
-  // web+tauriTerminal 共享（FE14 残余批：原 tauri terminal.js / web bridge.js 逐字镜像，
-  // 正文取自 tauri 侧（含 _terminalParser 释放；web 从不挂该字段，delete 为无操作））
-  function applyToolItemResult(item, output, success) {
-    item.output = output;
-    item.success = success;
-    item.state = success ? "done" : "failed";
-    delete item._terminalParser;
-    return item;
-  }
-
-  function updateToolItem(toolId, output, success) {
-    for (let i = 0; i < state.chatItems.length; i++) {
-      if (state.chatItems[i].type === "tool" && state.chatItems[i].toolId === toolId) {
-        return applyToolItemResult(state.chatItems[i], output, success);
-      }
-    }
-    return null;
-  }
-
   // web+tauriArtifactTracker 共享
   // biome-ignore lint/suspicious/noFunctionAssign: forwarder-dep routing reassigns the shared impl when the lane passes its own (see FORWARDER_DEP_NAMES)
   function basename(p) {
@@ -2792,166 +2071,6 @@
   // web+tauriArtifactTracker 共享
   function normalizedPath(p) {
     return String(p || "").replaceAll('\\', "/");
-  }
-
-  // Shared by web + tauriSessions (review #463 round-13: the block used to be
-  // byte-duplicated between the two session:list_changed listeners, and the
-  // round-D chain fix had to land twice). Stamps the workspace_rebound mark
-  // the rebind command emits for the sessions whose persisted artifact paths
-  // its lanes rebased (rebound, failed AND post-busy ids — review #463
-  // round-10 Major 2 + round-B Major 1). The mark carries the rebind geometry
-  // as an ordered SEGMENT CHAIN: the artifact reconcile's stale-absolute
-  // rebase arm is gated on it (view healing, freshness window), and the
-  // wholesale artifact saves rebase along the chain while the mark exists — a
-  // chat turn's buffer save must not durably revert the backend rebase.
-  // Chained rebinds APPEND a segment (A→B then B→C): the transform resolves
-  // in order, so an A-era path maps A→B→C while a buffer re-vintaged from the
-  // durable JSON between the two rebinds (B-era) still maps B→C — a composed
-  // single segment {A→C} would strand the B-era vintage (review #463 round-D
-  // Major 1). Marks are memory-only and never pruned: the save transform is
-  // prefix-exact and must outlive the reconcile window for the whole process
-  // lifetime (a restart starts from the already-rebased JSON with no marks).
-  // Consumed by rebaseArtifactPathsForRebind / sessionRecentlyRebound below.
-  function applyWorkspaceReboundMark(payload) {
-    if (!payload || payload.action !== "workspace_rebound" || !payload.id || !payload.from || !payload.to) {
-      return;
-    }
-    state.reboundSessionIds = state.reboundSessionIds || {};
-    const existing = state.reboundSessionIds[payload.id];
-    const last = existing && existing.chain && existing.chain[existing.chain.length - 1];
-    if (existing && last && last.from === payload.from && last.to === payload.to) {
-      // Identical retry of the last segment: refresh the view-heal window
-      // only (an older vintage may still be buffered; the chain must
-      // survive).
-      existing.at = Date.now();
-    } else if (existing) {
-      // Chained (last.to === payload.from) or non-contiguous: append. A
-      // non-matching segment is inert for the ordered prefix transform, and
-      // appending keeps every older vintage resolvable (review #463 round-E
-      // minor — the previous replace branch dropped them).
-      existing.chain.push({ from: payload.from, to: payload.to });
-      existing.at = Date.now();
-    } else {
-      state.reboundSessionIds[payload.id] = {
-        at: Date.now(),
-        chain: [{ from: payload.from, to: payload.to }],
-      };
-    }
-  }
-
-  // Shared by web + tauriArtifactTracker. Freshness window for the workspace_rebound
-  // mark's VIEW heal (the basename-based reconcile arm): generous enough to
-  // cover the rebind dialog's retry flow, short enough that an old mark
-  // cannot misfire the arm on an unrelated later basename collision.
-  // Deliberately does NOT delete the mark on expiry (review #463 round-C
-  // Major 2): the save-path transform (rebaseArtifactPathsForRebind) is
-  // prefix-exact and shares the mark, and its "whole process lifetime"
-  // contract requires the mark to survive while the session's buffer may
-  // still hold stale paths — pruning here re-armed the durable revert the
-  // transform exists to prevent.
-  const REBIND_RECONCILE_WINDOW_MS = 10 * 60 * 1000;
-  function sessionRecentlyRebound(sid) {
-    const marks = state.reboundSessionIds;
-    if (!marks || !sid) return false;
-    const mark = marks[sid];
-    if (!mark || !mark.at) return false;
-    return Date.now() - mark.at <= REBIND_RECONCILE_WINDOW_MS;
-  }
-  // Rebases absolute artifact paths along the session's rebind SEGMENT CHAIN
-  // while a workspace_rebound mark exists (review #463 round-B Major 1 + the
-  // round-D vintage fix): a post-rebind wholesale save of a chat turn's
-  // buffer would otherwise durably revert the backend lane's rebase of
-  // SavedSession.artifacts[].storage_path. Segments apply in order — an
-  // A-era path resolves A→B→C, a buffer re-vintaged from the durable JSON
-  // between chained rebinds (B-era) resolves B→C, a C-era path matches
-  // nothing. Prefix-exact on the folded normalized form; the suffix keeps
-  // the original casing. Relative paths already resolve against the CURRENT
-  // workspace and are untouched; marks are memory-only, so a restart starts
-  // from the already-rebased JSON with no marks and this is a no-op. Strips
-  // trailing separators without a regex (the ESLint deny gate flags the
-  // previous /\/+$/ form as super-linear).
-  function trimTrailingSlashes(p) {
-    let s = normalizedPath(p);
-    while (s.endsWith("/")) s = s.slice(0, -1);
-    return s;
-  }
-  // Locates the folded prefix match in the ORIGINAL string and returns the
-  // code-unit length to cut there, or -1 when no prefix of `original` folds
-  // to `foldedKey`. The fold is for the comparison only — the cut must NOT
-  // use the folded prefix's length: expanding case mappings (U+0130 "İ"
-  // lowercases to "i" + U+0307, two code units for one) make the folded form
-  // longer than the original prefix, and slicing the original at the folded
-  // length eats a character of the saved suffix (review #463 round-13:
-  // "/data/İstanbul/a.txt" used to save as "<to>a.txt"). Lowercasing never
-  // shrinks a string, so the scan can stop once the folded prefix outgrows
-  // the key.
-  function foldedPrefixCutLength(original, foldedKey) {
-    for (let cut = 0; cut <= original.length; cut++) {
-      const folded = original.slice(0, cut).toLowerCase();
-      if (folded === foldedKey) return cut;
-      if (folded.length >= foldedKey.length) return -1;
-    }
-    return -1;
-  }
-  function rebaseArtifactPathsForRebind(sid, paths) {
-    const marks = state.reboundSessionIds;
-    const mark = marks && sid ? marks[sid] : null;
-    if (!mark || !Array.isArray(mark.chain) || !mark.chain.length || !Array.isArray(paths)) {
-      return paths;
-    }
-    const segments = mark.chain
-      .map(function (segment) {
-        return {
-          // The case fold is unconditional (review #463 round-13): the
-          // bridges have no filesystem-case-sensitivity capability to gate
-          // it on — adding one would span the Rust capability surface, both
-          // lanes' platform wiring and this factory's deps, which is not a
-          // small change. On a case-sensitive filesystem two roots differing
-          // only in case are indistinguishable HERE while the POSIX backend
-          // identity key stays case-sensitive — the fold is this transform's
-          // own trade-off (the backend folds unconditionally only on
-          // Windows); reworded per round-24 minor 15, capability-gating
-          // stays the recorded later option.
-          fromKey: trimTrailingSlashes(segment.from).toLowerCase(),
-          toKey: trimTrailingSlashes(segment.to),
-        };
-      })
-      .filter(function (segment) { return segment.fromKey; });
-    if (!segments.length) return paths;
-    return paths.map(function (p) {
-      if (typeof p !== "string" || !isAbsPath(p)) return p;
-      let norm = normalizedPath(p);
-      let mapped = false;
-      for (let i = 0; i < segments.length; i++) {
-        const cut = foldedPrefixCutLength(norm, segments[i].fromKey);
-        if (!(cut >= 0 && (cut === norm.length || norm.charAt(cut) === "/"))) {
-          continue;
-        }
-
-        norm = segments[i].toKey + norm.slice(cut);
-        mapped = true;
-      }
-      return mapped ? norm : p;
-    });
-  }
-  // Round-24 minor 3: the view-heal take-over is basename-keyed, so inside
-  // the freshness window an unrelated LIVE absolute entry whose basename
-  // collides with a workspace deliverable would be taken over and the wrong
-  // path persisted. An entry may only be healed when its stored path is
-  // actually stale rebind geometry — i.e. the session's segment chain maps
-  // it somewhere else (the same prefix test rebaseArtifactPathsForRebind
-  // applies on save). Relative paths are never stale geometry here: they
-  // resolve against the current workspace and are owned by the
-  // relative→absolute escape hatch.
-  function pathIsRebindStale(sid, path) {
-    if (typeof path !== "string" || !isAbsPath(path)) return false;
-    const mapped = rebaseArtifactPathsForRebind(sid, [path]);
-    // Round-24 minor 14: the transform returns separator-NORMALIZED paths,
-    // so compare in the normalized domain — a raw entry with mixed or
-    // backslash separators would otherwise differ as a string and classify
-    // stale, letting a live same-basename entry take over inside the
-    // freshness window.
-    return Array.isArray(mapped) && normalizedPath(mapped[0]) !== normalizedPath(path);
   }
 
   // web+tauriArtifactTracker 共享
@@ -3080,76 +2199,6 @@
     return extractArtifactPaths(args)[0] || null;
   }
 
-  // web+tauriArtifactTracker 共享（FE14 残余批：原 tauri artifact-tracker.js（经
-  // extractPatchHeaderPaths 助手）与 web bridge.js（内联同循环）逐字等价，正文取自
-  // web 内联形状；tauri 的助手随合并移除）
-  // biome-ignore lint/suspicious/noFunctionAssign: forwarder-dep routing reassigns the shared impl when the lane passes its own (see FORWARDER_DEP_NAMES)
-  function extractArtifactPaths(args) {
-    if (!args) return [];
-    if (typeof args === "string") {
-      try { args = JSON.parse(args); } catch { return []; }
-    }
-    const paths = [];
-    pushArtifactPath(paths, args.path || args.file_path || args.filename);
-    [args.replace, args.changes].forEach(function (changes) {
-      if (!Array.isArray(changes)) return;
-      changes.forEach(function (change) {
-        if (change && typeof change === "object") pushArtifactPath(paths, change.path || change.file_path || change.filename);
-      });
-    });
-    String(args.patch || "").split(/\r?\n/).forEach(function (line) {
-      // eslint-disable-next-line sonarjs/super-linear-regex -- input is split by line and line length is bounded by the patch header, so the backtracking upper bound is negligible
-      const custom = /^\*\*\* (?:Add|Update|Delete) File:\s*(.+?)\s*$/.exec(line);
-      if (custom) { pushArtifactPath(paths, custom[1]); return; }
-      // eslint-disable-next-line sonarjs/super-linear-regex -- input is split by line and line length is bounded by the patch header, so the backtracking upper bound is negligible
-      const unified = /^\+\+\+\s+(?:b\/)?(.+?)\s*$/.exec(line);
-      if (unified && unified[1] !== "/dev/null") pushArtifactPath(paths, unified[1]);
-    });
-    return paths;
-  }
-
-  // web+tauriArtifactTracker 共享（FE14 残余批：原 tauri artifact-tracker.js / web
-  // bridge.js 逐字等价（仅注释/换行差异），正文取自 tauri 侧注释版）
-  async function reconcileArtifacts(sid) {
-    if (!sid) return;
-    if (isScheduledRunSession(sid)) return;
-    try {
-      const files = await invoke("list_workspace_files", { sessionId: sid });
-      if (sid !== state.activeSessionId) return; // 已切走,放弃(避免写错 session)
-      const byName = {};
-      state.artifacts.forEach(function (a) { byName[basename(a.path)] = a; });
-      let added = false;
-      files.forEach(function (p) {
-        const bn = basename(p);
-        const ex = byName[bn];
-        // 已 present_artifact 过的成品在 saved.artifacts(ex 命中);扫盘只「新增」成品型文件,
-        // 不再把所有过程文件全扫进面板(修「飞书 CLI scratch 全暴露成产物」)。
-        if (!ex) {
-          if (!isDeliverable(p)) return;
-          const na = { path: p, basename: bn }; state.artifacts.push(na); byName[bn] = na; added = true;
-        }
-        else if (isAbsPath(p) && (!isAbsPath(ex.path) || (normalizedPath(ex.path) !== normalizedPath(p) && sessionRecentlyRebound(sid) && pathIsRebindStale(sid, ex.path)))) {
-          // Relative→absolute opens reliably; or stale absolute → live
-          // workspace file, matched by basename — ONLY for a session the
-          // rebind command just moved (the workspace_rebound mark, review
-          // #463 round-10 Major 2) AND only when the stored entry is real
-          // stale rebind geometry (its path sits under a chain from-prefix;
-          // round-24 minor 3: the mark alone let an unrelated live absolute
-          // entry whose basename collides be taken over and the wrong path
-          // persisted). After a folder rebind the persisted entry keeps the
-          // vanished root, and the relative→absolute escape hatch never
-          // fires for an already-absolute stale entry, so the
-          // freshness-windowed mark is what lets the reconcile heal it.
-          ex.path = p; added = true;
-        }
-      });
-      if (added) {
-        notify();
-        try { await invoke("save_session_artifacts", { id: sid, paths: rebaseArtifactPathsForRebind(sid, state.artifacts.map(function (a) { return a.path; })) }); } catch { /* disk-write failure must not block the frontend update */ }
-      }
-    } catch { /* workspace 不存在(新 session)等,忽略 */ }
-  }
-
   // web+tauriArtifactTracker 共享
   function fileMutationAction(name, args) {
     if (typeof args === "string") {
@@ -3184,7 +2233,7 @@
   }
 
   // web+tauriChat 共享
-  // biome-ignore lint/suspicious/noFunctionAssign: forwarder-dep routing reassigns the shared impl when the lane passes its own (see FORWARDER_DEP_NAMES)
+// biome-ignore lint/suspicious/noFunctionAssign: forwarder-dep routing reassigns the shared impl when the lane passes its own (see FORWARDER_DEP_NAMES)
   function isBusyFor(sid) {
     return sid === state.activeSessionId ? state.busy : !!(sessionStates.value[sid] && sessionStates.value[sid].busy);
   }
@@ -3219,6 +2268,15 @@
   function scenePayloadSplitter() {
     return (typeof window !== "undefined") && window.__PINVOU_SCENE_PAYLOAD__ &&
       window.__PINVOU_SCENE_PAYLOAD__.splitScenePayload;
+  }
+
+  // Same publisher, display half: stripSceneProvenanceMark removes the
+  // machine provenance marks the send path writes into scene payload bodies
+  // (shared/scene-attachment-prompt-copy.js) from bubble text. Null when no
+  // publisher is loaded: the caller then keeps the unwrapped text as-is.
+  function sceneProvenanceMarkStripper() {
+    return (typeof window !== "undefined") && window.__PINVOU_SCENE_PAYLOAD__ &&
+      window.__PINVOU_SCENE_PAYLOAD__.stripSceneProvenanceMark;
   }
 
   // Shared by web + tauriChat. Composer restores (steer-failure, session-switch
@@ -3263,6 +2321,24 @@
     // back to the legacy refusal instead of a corrupt envelope.
     const body = split.text.trim();
     if (!body || !payload.startsWith(blockText)) return null;
+    // Provenance mark first (round-28 P2): scene sends wrap the body with the
+    // machine mark right after the block, so the body no longer follows the
+    // block directly and a short body that also occurs in the scene template
+    // fails the uniqueness check below. The mark pins the body boundary —
+    // anchor deterministically right after it and keep the mark in `before`
+    // so the rebuild re-wraps the edited body like the production entry.
+    const markedRest = payload.slice(blockText.length);
+    const strippedRest = sceneProvenanceMarkStripper();
+    const bareRest = typeof strippedRest === "function" ? strippedRest(markedRest) : markedRest;
+    if (bareRest !== markedRest && bareRest.startsWith(body)) {
+      const bodyStart = blockText.length + (markedRest.length - bareRest.length);
+      return {
+        blockPrefix: blockText,
+        before: payload.slice(blockText.length, bodyStart),
+        after: payload.slice(bodyStart + body.length),
+        blockAware: true,
+      };
+    }
     // Anchor on the FIRST occurrence after the block, and only when it
     // is unique — the legacy exact-match path refused ambiguous
     // payloads, and a body string that also occurs inside the template
@@ -3277,6 +2353,96 @@
     };
   }
 
+  // Shared by web + tauriChat. Provenance-mark-aware part of
+  // queuedPayloadEnvelope. Scene sends wrap the composer body with a machine
+  // provenance mark (markSceneComposerBody,
+  // shared/scene-attachment-prompt-copy.js): the mark sits between the scene
+  // wrapper and the body, so the legacy head/tail anchoring below can no
+  // longer see the body head — a short queued text that also occurs in the
+  // route copy loses its unique-substring anchor, the envelope refused, and
+  // the queued edit could not be saved (the stale text stayed queued and was
+  // sent after the turn). The mark IS the reliable body boundary: anchor the
+  // body right after it and keep the mark in `before`, so the rebuild
+  // re-wraps the edited body exactly like the production entry (rebuilt
+  // payload === wrapper around markSceneComposerBody(newText)). Unmarked
+  // payloads fall through to the legacy anchoring untouched.
+  function provenanceAwarePayloadEnvelope(userText, payload, requested) {
+    const stripMark = sceneProvenanceMarkStripper();
+    if (typeof stripMark !== "function" || !requested) return null;
+    const raw = String(userText || "");
+    const body = raw.trim();
+    if (!body) return null;
+    const requestedIndex = payload.indexOf(requested);
+    if (requestedIndex < 0) return null;
+    const anchors = [];
+    const bare = stripMark(requested);
+    if (bare !== requested) {
+      // Bare marked body: suffix scenes put the mark at the head of the
+      // wrapped payload; the workbench prefix shape still ends with it.
+      const markLength = requested.length - bare.length;
+      if (bare.startsWith(body)) anchors.push([markLength, body]);
+      if (bare.endsWith(body)) anchors.push([requested.length - body.length, body]);
+    } else {
+      // <block><mark><body> shape: the send path re-prepends the canonical
+      // mention block onto pinvouPayloadText ahead of the marked body, so
+      // the mark cannot be stripped off the whole requested text — read it
+      // from the remainder after the block instead (same skip the
+      // block-aware fallback below applies to the payload). The anchor body
+      // is the post-block trimmed text, not the whole queued text. The
+      // envelope stays block-aware — the rebuild swaps the block and the
+      // body separately, so a plain before/after pair would re-embed the
+      // stale block ahead of the new one — and carries the payload segment
+      // ahead of the block (scheduled-task guide prefix) as `head` so the
+      // rebuild keeps it in place.
+      const splitMention = sessionMentionSplitter();
+      const split = typeof splitMention === "function" ? splitMention(raw) : null;
+      const blockText = split && split.refs.length && split.text
+        ? raw.slice(0, raw.length - split.text.length)
+        : "";
+      if (blockText && requested.startsWith(blockText)) {
+        const rest = requested.slice(blockText.length);
+        const strippedRest = stripMark(rest);
+        const innerBody = split.text.trim();
+        if (innerBody && strippedRest !== rest) {
+          const markLength = rest.length - strippedRest.length;
+          const head = payload.slice(0, requestedIndex);
+          const offsets = [];
+          if (strippedRest.startsWith(innerBody)) offsets.push(markLength);
+          if (strippedRest.endsWith(innerBody)) offsets.push(rest.length - innerBody.length);
+          for (const offset of offsets) {
+            const bodyStart = requestedIndex + blockText.length + offset;
+            // Byte-exact guard: the anchor must land on the stored body, not
+            // on a boilerplate look-alike (the legacy uniqueness heuristic,
+            // made unnecessary by the mark-pinned boundary).
+            if (payload.startsWith(innerBody, bodyStart)) {
+              return {
+                head,
+                blockPrefix: blockText,
+                before: payload.slice(requestedIndex + blockText.length, bodyStart),
+                after: payload.slice(bodyStart + innerBody.length),
+                blockAware: true,
+              };
+            }
+          }
+        }
+      }
+      return null;
+    }
+    for (const [anchor, candidate] of anchors) {
+      const bodyStart = requestedIndex + anchor;
+      // Byte-exact guard: the anchor must land on the stored body, not on a
+      // boilerplate look-alike (the legacy uniqueness heuristic, made
+      // unnecessary by the mark-pinned boundary).
+      if (payload.startsWith(candidate, bodyStart)) {
+        return {
+          before: payload.slice(0, bodyStart),
+          after: payload.slice(bodyStart + candidate.length),
+        };
+      }
+    }
+    return null;
+  }
+
   function queuedPayloadEnvelope(userText, payloadText, meta) {
     const user = String(userText || "");
     const payload = String(payloadText == null ? user : payloadText);
@@ -3284,6 +2450,11 @@
     const requested = meta && meta.pinvouPayloadText
       ? String(meta.pinvouPayloadText).trim()
       : "";
+    // Marked scene payloads anchor on the provenance mark first: the legacy
+    // heuristics below were written for the unmarked body-at-head shape and
+    // refuse (or mis-anchor) once the mark separates the body from the wrap.
+    const provenanceEnvelope = provenanceAwarePayloadEnvelope(user, payload, requested);
+    if (provenanceEnvelope) return provenanceEnvelope;
     let index = -1;
     if (requested) {
       const requestedIndex = payload.indexOf(requested);
@@ -3335,22 +2506,6 @@
   }
 
   // web+tauriChat 共享
-  function rebuiltQueuedFromEnvelope(envelope, userText) {
-    const raw = String(userText == null ? "" : userText);
-    if (envelope.blockAware) {
-      const splitMention = sessionMentionSplitter();
-      const split = typeof splitMention === "function" ? splitMention(raw) : null;
-      let block = "";
-      let body = raw;
-      if (split && split.matched) {
-        block = raw.slice(0, raw.length - split.text.length);
-        body = split.text;
-      }
-      return block + envelope.before + body + envelope.after;
-    }
-    return envelope.before + raw + envelope.after;
-  }
-
   function rebuiltQueuedPayload(item, userText) {
     const envelope = item && item.payloadEnvelope;
     if (!envelope || typeof envelope.before !== "string" || typeof envelope.after !== "string") return null;
@@ -3406,9 +2561,14 @@
   // 丢失窗口，核账退化成对旧账多核一轮（r8 审 minor 记载；修法=快照移到
   // fire 时刻，但那会在切 session 后写错 sid，两害相权取记录不改形状）。
   let pinvouSaveChain = Promise.resolve();
+  /**
+   * @param {any} review
+   * @param {number} [seq]
+   */
   function recordPinvouReview(review, seq) {
     if (!state.activeSessionId || !review) return null;
     const pos = state.messages.length;
+    /** @type {{ pos: number, review: any, seq?: number }} */
     const entry = { pos, review };
     // 记召唤序号:r4 审 m5——被顶掉的旧 settle(序号 < 当前)也照入账(r3 定的
     // 幂等设计),Rust 核账按 seq 最大的当最近一轮(纯数组序会让并发窗口里
@@ -3594,196 +2754,13 @@
     }
   }
 
-  // web+tauriMonitor 共享
-  // The shared format-utils script is loaded statically; the inline fallbacks
-  // are verbatim copies of its bodies so the monitor never falls back to raw
-  // numbers when the shared script is missing.
-  const PinvouFU = window.PinvouFormatUtils || {};
-  const fmtMiB = PinvouFU.fmtMiB || function (mib) {
-    if (mib == null) return "—";
-    return mib >= 1024 ? (mib / 1024).toFixed(1) + " GB" : mib + " MB";
-  };
-  const fmtKiB = PinvouFU.fmtKiB || function (kib) {
-    if (kib == null) return "—";
-    if (kib >= 1024 * 1024) return (kib / 1024 / 1024).toFixed(1) + " GB";
-    if (kib >= 1024) return (kib / 1024).toFixed(0) + " MB";
-    return kib + " KB";
-  };
-  const fmtDuration = PinvouFU.fmtDuration || function (secs) { return secs == null ? "—" : String(secs); };
-  const fmtTok = PinvouFU.fmtTok || function (n) { return n == null ? "—" : String(n); };
-
-  // web+tauriMonitor 共享
-  function appQueueSnapshot() {
-    let waiting = state.queued ? state.queued.length : 0;
-    const busyMap = {};
-    for (const id in sessionStates.value) {
-      // biome-ignore lint/suspicious/noPrototypeBuiltins: Safari 14 is the floor and Object.hasOwn is unavailable; this call is already the safe form
-      if (!Object.prototype.hasOwnProperty.call(sessionStates.value, id)) continue;
-      if (id === state.activeSessionId) continue;
-      const buf = sessionStates.value[id] || {};
-      if (buf.busy) busyMap[id] = true;
-      if (Array.isArray(buf.queued)) waiting += buf.queued.length;
-    }
-    if (state.activeSessionId && state.busy) busyMap[state.activeSessionId] = true;
-    const running = Object.keys(busyMap).length;
-    return { running, waiting };
-  }
-
-  // web+tauriMonitor 共享
-  // MonitorView only consumes state.monitor._fmt (plus one level of vllmRaw
-  // nesting), so shallow equality means display equivalence. The poll runs
-  // once per second; when a snapshot is display-equivalent, skip the
-  // assignment + notify to avoid a full App re-render every second while the
-  // monitor page is open. Numeric values jitter naturally (cpu/gpu
-  // percentages etc.), so comparisons allow a 0.5 tolerance (prefer one
-  // extra notify over ever getting stuck); counters are mostly strings after
-  // toFixed/round and compare exactly. The page clock is driven by
-  // MonitorView's local 1s timer and does not depend on any poll-tick marker.
-  function monitorFmtEqual(prev, next) {
-    if (prev === next) return true;
-    if (!prev || !next) return false;
-    const numEq = function (a, b) {
-      if (a === b) return true;
-      return typeof a === "number" && typeof b === "number"
-        && Number.isFinite(a) && Number.isFinite(b)
-        && Math.abs(a - b) <= 0.5;
-    };
-    const keys = Object.keys(next);
-    if (keys.length !== Object.keys(prev).length) return false;
-    for (let i = 0; i < keys.length; i++) {
-      const key = keys[i];
-      const a = prev[key];
-      const b = next[key];
-      if (a && b && typeof a === "object" && typeof b === "object") {
-        const inner = Object.keys(b);
-        if (inner.length !== Object.keys(a).length) return false;
-        let same = true;
-        for (let j = 0; j < inner.length; j++) {
-          if (!numEq(a[inner[j]], b[inner[j]])) { same = false; break; }
-        }
-        if (!same) return false;
-        continue;
-      }
-      if (!numEq(a, b)) return false;
-    }
-    return true;
-  }
-
-  // web+tauriMonitor 共享
-  // eslint-disable-next-line sonarjs/cognitive-complexity -- legacy bridge; refactor tracked separately
-  async function pollMonitor() {
-    if (monitorPollInFlight.value) return;
-    monitorPollInFlight.value = true;
-    try {
-      const snap = await invoke("get_monitor_snapshot");
-      // The previous round errored → this round must notify once so the
-      // "read failed" banner switches back to the normal panel.
-      const hadMonitorError = !!state.monitorError;
-      state.monitorError = null;
-      // GPU util sliding window
-      if (snap.gpu) {
-        gpuUtilHistory.value.push(snap.gpu.utilization_pct);
-        if (gpuUtilHistory.value.length > 5) gpuUtilHistory.value.shift();
-        snap.gpu._utilMax = Math.max(...[0, ...gpuUtilHistory.value]);
-      }
-      // 监控页「后 4 项」累计指标：TTFT/TPS/tokens 来自 app 侧自测(snap.self_perf,
-      // 任何后端都有);KV 混合(本地 vLLM prefix_cache 优先,否则 usage 口径)。
-      // 按「清除统计」基准点换算成区间值后再格式化。
-      const sadj = adjustCounters(snap.self_perf, snap.vllm);
-      // KV 显示值:本地 vLLM 的 /metrics prefix_cache 优先,拿不到用 usage cache 口径(云端)。
-      const kvShown = sadj ? (sadj.vllmKvPct == null ? (sadj.selfKvPct == null ? null : sadj.selfKvPct)
-        : sadj.vllmKvPct) : null;
-      // Format values for display
-      const vllm = snap.vllm || null;
-      const metricsApplicable = vllm ? vllm.metrics_applicable !== false : false;
-      const metricUnavailableText = bt("metricUnavailable");
-      const targetKind = vllm && vllm.target_kind ? vllm.target_kind : "invalid";
-      const vllmDisplayModel = vllm ? (vllm.model || vllm.configured_model || "—") : "—";
-      const healthStatus = vllm && vllm.health_status ? vllm.health_status : (vllm ? "verified" : "offline");
-      const appQueue = appQueueSnapshot();
-      const cpu = snap.cpu || null;
-      const cpuUsage = cpu && typeof cpu.total_usage_pct === "number" && Number.isFinite(cpu.total_usage_pct)
-        ? Math.round(Math.max(0, Math.min(100, cpu.total_usage_pct)))
-        : null;
-      const computeName = snap.gpu ? snap.gpu.name : (cpu && cpu.name ? cpu.name : bt("gpuUnavailable"));
-      snap._fmt = {
-        gpuName: computeName,
-        cpuName: cpu && cpu.name ? cpu.name : "",
-        cpuAvailable: !!cpu,
-        computeAvailable: !!(snap.gpu || cpu),
-        computeName,
-        gpuVramPct: snap.gpu && snap.gpu.vram_total_mib > 0
-          ? Math.round(snap.gpu.vram_used_mib / snap.gpu.vram_total_mib * 100) : 0,
-        gpuUtilPct: snap.gpu ? snap.gpu._utilMax : 0,
-        processorUtilPct: cpuUsage == null
-          ? (snap.gpu && snap.gpu.processor_utilization_pct != null ? snap.gpu.processor_utilization_pct : 0)
-          : cpuUsage,
-        gpuSharedMemory: snap.gpu && snap.gpu.shared_memory_used_mib != null ? fmtMiB(snap.gpu.shared_memory_used_mib) : "—",
-        gpuTemp: snap.gpu && snap.gpu.temperature_c != null ? snap.gpu.temperature_c + "°C" : null,
-        gpuPower: snap.gpu && snap.gpu.power_w != null ? snap.gpu.power_w.toFixed(1) + " W" : null,
-        gpuAvailable: !!snap.gpu,
-        gpuHasVram: !!(snap.gpu && snap.gpu.vram_total_mib > 0),
-        ramTotal: snap.ram ? fmtKiB(snap.ram.total_kib) : "—",
-        ramPct: snap.ram && snap.ram.total_kib > 0 ? Math.round(snap.ram.used_kib / snap.ram.total_kib * 100) : 0,
-        ramUsedGiB: snap.ram ? (snap.ram.used_kib / 1024 / 1024).toFixed(1) : "—",
-        swapUsed: snap.ram ? fmtKiB(snap.ram.swap_used_kib) : "—",
-        swapTotal: snap.ram ? fmtKiB(snap.ram.swap_total_kib) : "—",
-        swapPct: snap.ram && snap.ram.swap_total_kib > 0 ? Math.round(snap.ram.swap_used_kib / snap.ram.swap_total_kib * 100) : 0,
-        vllmModel: vllmDisplayModel,
-        vllmHealthStatus: healthStatus,
-        vllmOnline: vllm ? (healthStatus === "verified" && (vllm.status === "ready" || vllm.status === "busy")) : false,
-        // 云端(remote)不做健康探测(无 auth 的 /v1/models 必 401)→ 不显示 OFFLINE。
-        // 暴露原始 kind 供前端判定(别比本地化 label)。
-        vllmIsRemote: targetKind === "remote",
-        vllmMaxLen: vllm ? (metricsApplicable ? (vllm.max_model_len || "—") : (vllm.max_model_len || metricUnavailableText)) : "—",
-        // 本地推理引擎(target_kind=local)且探测窗口 < 128k(131072):监控卡给告警。
-        // 云端(remote)/v1/models 不返回 max_model_len,自然不触发。传原始值供前端拼文案。
-        vllmQueue: appQueue.running + " / " + appQueue.waiting,
-        // TTFT/TPS/tokens 一律用 app 侧自测——任何后端(vLLM/LM Studio/Ollama/云端)都有值,
-        // 不再受 metricsApplicable 门控。KV 见 kvShown(本地 prefix_cache / 云端 usage 口径),
-        // 拿不到则 "—"。队列仍归 vLLM(见 vllmQueue)。
-        vllmKv: kvShown == null ? "0%" : kvShown.toFixed(1) + "%",
-        vllmKvHasData: kvShown != null,
-        vllmTtft: sadj && sadj.ttft_count > 0
-          ? (sadj.ttft_sum_s / sadj.ttft_count).toFixed(2) + " s" : "—",
-        vllmTps: sadj && sadj.tps_time_s > 0
-          ? (sadj.tps_tokens / sadj.tps_time_s).toFixed(1) + " tok/s" : "—",
-        vllmTokTotal: sadj
-          ? fmtTok(sadj.gen) + " / " + fmtTok(sadj.prompt) : "—",
-        // 区间原始数值（已扣基准），供前端「长按清除」的数字归零插值动画用。
-        vllmRaw: sadj ? {
-          kvPct: kvShown,
-          ttftS: sadj.ttft_count > 0 ? sadj.ttft_sum_s / sadj.ttft_count : null,
-          tps: sadj.tps_time_s > 0 ? sadj.tps_tokens / sadj.tps_time_s : null,
-          gen: sadj.gen == null ? null : sadj.gen,
-          prompt: sadj.prompt == null ? null : sadj.prompt,
-        } : null,
-        appVersion: snap.app ? snap.app.pinvou3_version : "—",
-        uptime: snap.app ? fmtDuration(snap.app.session_uptime_secs) : "—",
-      };
-      if (snap.vllm && snap.vllm.max_model_len) {
-        state.tokens.max = snap.vllm.max_model_len;
-      }
-      // Display-equivalent snapshots neither overwrite state.monitor nor
-      // notify (must send on the first frame or after an errored round).
-      const prevFmt = state.monitor && state.monitor._fmt;
-      if (hadMonitorError || !prevFmt || !monitorFmtEqual(prevFmt, snap._fmt)) {
-        state.monitor = snap;
-        notify();
-      }
-    } catch (e) {
-      state.monitorError = e && e.message ? e.message : String(e || "monitor poll failed");
-      console.warn("monitor poll failed", e);
-      notify();
-    } finally {
-      monitorPollInFlight.value = false;
-    }
-  }
-
   // web+tauriSettings 共享
   async function loadSettings() {
+    const isCurrent = beginSettingsRead(state);
     try {
-      state.settings = await invoke("get_settings");
+      const settings = await invoke("get_settings");
+      if (!isCurrent()) return;
+      publishSettings(state, settings);
       // The computer_use master switch is persisted via the dedicated command through
       // prefs (not the update_settings patch); at cold start with no session yet, the
       // persisted value lands first (a session-less computer_use_get_status read fills
@@ -3799,24 +2776,10 @@
         state.computerUse = Object.assign({}, state.computerUse, { enabled: persistedEnabled });
       }
     } catch {
+      if (!isCurrent()) return;
       // Backend unreachable = nothing to judge; fall back to following the
       // system for the color scheme (color_scheme: system).
-      state.settings = { theme: "genesis", color_scheme: "system", language: "zh-Hans" };
-    }
-    notify();
-  }
-
-  // web+tauriSettings 共享
-  async function loadEffectiveModelConfig(sessionId) {
-    const requestedSessionId = arguments.length ? (sessionId || null) : (state.activeSessionId || null);
-    try {
-      const config = await invoke("get_effective_model_config", { sessionId: requestedSessionId });
-      // When switching sessions quickly, an older request may return after the new one; never let the old session's config overwrite the current overlay state.
-      if ((state.activeSessionId || null) !== requestedSessionId) return;
-      state.effectiveModelConfig = config;
-    } catch {
-      if ((state.activeSessionId || null) !== requestedSessionId) return;
-      state.effectiveModelConfig = null;
+      publishSettings(state, { theme: "genesis", color_scheme: "system", language: "zh-Hans" });
     }
     notify();
   }
@@ -3865,14 +2828,18 @@
     const seq = ++modelsLoadSeq.value;
     try {
       const v = await invoke("list_models");
-      if (seq !== modelsLoadSeq.value) return;
+      if (seq !== modelsLoadSeq.value) return false;
       state.savedModels = (v && v.models) || [];
       state.activeModelId = (v && v.active_model_id) || null;
+      state.defaultModelRef = (v && v.default_model_ref) || null;
+      state.modelsLoaded = true;
     } catch {
-      if (seq !== modelsLoadSeq.value) return;
-      state.savedModels = []; state.activeModelId = null;
+      if (seq !== modelsLoadSeq.value) return false;
+      // A failed transport is not an authoritative empty catalog.
+      return false;
     }
     notify();
+    return true;
   }
 
   // web+tauriSettings 共享
@@ -3927,25 +2894,6 @@
       state.superPermEnabled = false;
     }
     notify();
-  }
-
-  // web+tauriInteraction 共享（FE14 残余批：原 tauri interaction.js / web bridge.js
-  // 逐字镜像，正文取自 web 侧）
-  async function toggleSuperPerm() {
-    const target = !state.superPermEnabled;
-    try {
-      state.superPermEnabled = !!(await invoke("set_super_permission", { enabled: target }));
-      addSystemItem(state.superPermEnabled
-        ? bt("superOn")
-        : bt("superOff"));
-      notify();
-      return { ok: state.superPermEnabled === target, enabled: state.superPermEnabled };
-    } catch (e) {
-      addSystemItem("⚠️ " + e);
-      try { state.superPermEnabled = !!(await invoke("get_super_permission_status")); } catch { /* on query failure, treat as not enabled */ }
-      notify();
-      return { ok: false, enabled: state.superPermEnabled, error: String(e) };
-    }
   }
 
   // web+tauriInteraction 共享
@@ -4174,153 +3122,6 @@
     return invoke("get_memory_organize_history");
   }
 
-  // web+tauriMemory 共享
-  function applyMemoryOverview(overview) {
-    const previous = state.memory || {};
-    const sourceStates = overview && overview.sources || {};
-    // stateKey:后端 source 名与前端 state 字段名通常一致,但 snapshot 源对应
-    // state.memory.snapshot_path,两者不同;保留上次值时按 state 字段名查找。
-    function sourceValue(source, value, fallback, stateKey) {
-      const status = sourceStates[source];
-      if (status && status.available === false) {
-        const key = stateKey || source;
-        // biome-ignore lint/suspicious/noPrototypeBuiltins: Safari 14 is the floor and Object.hasOwn is unavailable; this call is already the safe form
-        return Object.prototype.hasOwnProperty.call(previous, key) ? previous[key] : fallback;
-      }
-      return value;
-    }
-    state.memory = {
-      loading: false,
-      error: null,
-      profile: sourceValue("profile", overview && overview.profile || null, null),
-      preferences: sourceValue("preferences", overview && Array.isArray(overview.preferences) ? overview.preferences : [], []),
-      work_context: sourceValue("work_context", overview && Array.isArray(overview.work_context) ? overview.work_context : [], []),
-      current_focus: sourceValue("current_focus", overview && Array.isArray(overview.current_focus) ? overview.current_focus : [], []),
-      recent_activity: sourceValue("recent_activity", overview && Array.isArray(overview.recent_activity) ? overview.recent_activity : [], []),
-      pending: sourceValue("pending", overview && Array.isArray(overview.pending) ? overview.pending : [], []),
-      runtime: sourceValue("runtime", overview && overview.runtime || null, null),
-      snapshot_path: sourceValue("snapshot", overview && overview.snapshot_path || "", "", "snapshot_path"),
-      warnings: orderedMemoryWarnings(overview && overview.warnings),
-      sources: sourceStates,
-    };
-  }
-
-  // web+tauriMemory 共享
-  // 记忆面板混合两类数据：runtime 按 session 分文件，profile/preferences/
-  // pending 等为全局单文件(见后端 paths.rs)。加载仍必须带归属+序号校验：
-  // await 挂起期间切会话或再次加载，旧响应返回后不得覆盖当前显示(尤其
-  // runtime 属于别的会话)，也不得把候选卡 rehydrate 进当前对话流(串台)。
-  // 任何新加载都会递增序号使在途读取作废(审计)。
-  async function loadMemoryOverview(options) {
-    if (!invoke) return null;
-    options = options || {};
-    const sid = state.activeSessionId;
-    const seq = ++memoryOverviewSeq.value;
-    state.memory = Object.assign({}, state.memory, { loading: true, error: null });
-    notify();
-    try {
-      // invoke 形状保持原样（协议指纹按文本计算）；发起瞬间 activeSessionId === sid。
-      const overview = await invoke("get_memory_overview", { sessionId: state.activeSessionId });
-      if (sid !== state.activeSessionId || seq !== memoryOverviewSeq.value) return discardStaleLoad(seq);
-      applyMemoryOverview(overview);
-      if (options.rehydratePending) rehydratePendingMemoryCandidates(overview);
-      notify();
-      return overview;
-    } catch (e) {
-      if (sid !== state.activeSessionId || seq !== memoryOverviewSeq.value) return discardStaleLoad(seq);
-      state.memory = Object.assign({}, state.memory, { loading: false, error: String(e) });
-      notify();
-      return null;
-    }
-  }
-
-  // web+tauriMemory 共享
-  async function updateMemoryItem(kind, id, patch) {
-    if (!id || !invoke) return null;
-    const sid = state.activeSessionId; // same as saveMemoryProfilePatch: after switching away, never write to B's panel (audit follow-up)
-    try {
-      const command = kind === "preference" ? "update_memory_preference"
-        : kind === "work_context" ? "update_work_context_memory"
-        : (kind === "current_focus" || kind === "recent_activity") ? "update_timed_memory"
-        : null;
-      if (!command) return null;
-      const args = { id, patch: patch || {}, sessionId: state.activeSessionId };
-      if (command === "update_timed_memory") args.kind = kind;
-      const res = await invoke(command, args);
-      if (sid === state.activeSessionId) {
-        applyMemoryWriteState(res, function (next, value) {
-          if (!value) return;
-          const source = kind === "preference" ? "preferences" : kind;
-          next[source] = upsertMemoryValue(next[source], value, id);
-        });
-      }
-      await loadMemoryOverview();
-      return res && res.value;
-    } catch (e) {
-      if (sid === state.activeSessionId) {
-        state.memory = Object.assign({}, state.memory, { error: String(e) });
-        notify();
-      }
-      throw e;
-    }
-  }
-
-  // web+tauriMemory 共享
-  async function deleteMemoryItem(kind, id) {
-    if (!id || !invoke) return false;
-    const sid = state.activeSessionId; // same as saveMemoryProfilePatch: after switching away, never write to B's panel (audit follow-up)
-    try {
-      const command = kind === "preference" ? "delete_memory_preference"
-        : kind === "work_context" ? "delete_work_context_memory"
-        : (kind === "current_focus" || kind === "recent_activity") ? "delete_timed_memory"
-        : null;
-      if (!command) return false;
-      const args = { id, sessionId: state.activeSessionId };
-      if (command === "delete_timed_memory") args.kind = kind;
-      const res = await invoke(command, args);
-      if (sid === state.activeSessionId) {
-        applyMemoryWriteState(res, function (next, changed) {
-          if (!changed) return;
-          const source = kind === "preference" ? "preferences" : kind;
-          next[source] = (next[source] || []).filter(function (item) { return item.id !== id; });
-        });
-      }
-      await loadMemoryOverview();
-      return !!(res && res.value);
-    } catch (e) {
-      if (sid === state.activeSessionId) {
-        state.memory = Object.assign({}, state.memory, { error: String(e) });
-        notify();
-      }
-      throw e;
-    }
-  }
-
-  // candidateCardPatcher = lane 的 patchItemByIdFor（deps 以非碰撞名注入，
-  // 生产路径两侧分别是 tauriInteraction/web 的原实现——与 auxChatDispatch 同一
-  // 注入范式，测试桩也得以保留观测点）。
-  // web+tauriMemory 共享（F-XT7-6：confirm/ignore/never 是同一个可参数化流程，
-  // 两侧各留三个 2 行包装；bodies 原为 ×3×2 lanes 近逐字副本）。
-  async function resolveMemoryCandidate(command, args, chatItemId, statusLabel, errorKey) {
-    if (!args || !args.id) return;
-    const sid = state.activeSessionId; // captured at entry: both the candidate-card patch and panel writes route back to the originating session (audit follow-up)
-    try {
-      const result = await invoke(command, args);
-      if (sid === state.activeSessionId) {
-        applyMemoryWriteState(result, function (next) {
-          next.pending = (next.pending || []).filter(function (item) { return item.id !== args.id; });
-        });
-      }
-      // patch 必须按发起会话路由(而非当前显示)：切走后写 B 的 chatItems 是
-      // no-op，A 的候选卡会永远停留在"可点击未决"态，切回再点会二次提交。
-      if (chatItemId) candidateCardPatcher(sid, chatItemId, { resolved: true, statusLabel });
-      await loadMemoryOverview();
-      notify();
-    } catch (e) {
-      if (sid === state.activeSessionId) addSystemItem(bt(errorKey) + e);
-    }
-  }
-
   // web+tauriInteraction 共享
   // biome-ignore lint/suspicious/noFunctionAssign: forwarder-dep routing reassigns the shared impl when the lane passes its own (see FORWARDER_DEP_NAMES)
   function startThinking() { state.thinking = { active: true, phase: "thinking", toolName: "", startedAt: Date.now() }; }
@@ -4478,6 +3279,15 @@
   }
 
   // web+tauriArtifacts 共享
+  async function compactNow() {
+    const sid = state.activeSessionId;
+    if (!sid) return;
+    try { await invoke("compact_now", { sessionId: state.activeSessionId }); } catch (e) {
+      const compactErr = String(e || "");
+      addSystemItemFor(sid, bt("compactFail") + ": " + (compactErr.includes("session_engine_not_running") ? bt("compactInactive") : compactErr));
+    }
+  }
+
   function openContainingFolder(path) { return invoke("open_containing_folder", { path }).catch(function (e) { addSystemItem(bt("openFailed") + e); }); }
 
   // web+tauriArtifacts 共享
@@ -4514,67 +3324,6 @@
     addFrom(state.activeSessionId, state.artifacts);
     Object.keys(sessionStates.value).forEach(function (sid) { addFrom(sid, sessionStates.value[sid] && sessionStates.value[sid].artifacts); });
     return rows;
-  }
-
-  // web+tauriArtifacts 共享（FE14 残余批：原 tauri artifacts.js / web bridge.js 逐字镜像；
-  // artifactInfo 由两条 lane 传入各自实现——web 的签名多一个 sessionId 定位参数，
-  // tauri 的实现忽略多余实参，故共享正文统一用双参调用形态）
-  async function listDeliverableIndex() {
-    // Wire-shape compatibility (round-9 review): the rich
-    // DeliverableIndex { rows, skipped } lives on the separately negotiated
-    // list_deliverable_index_v2 (round-4 review), advertised to web
-    // clients through the desktop capability snapshot — the remote-control
-    // web dist is deployed independently of the installed desktop, so the
-    // unversioned command must keep its legacy bare-array contract for
-    // dists that predate v2. Lanes without a negotiated command set (the
-    // version-locked desktop webview) bind no hasCommand and read as
-    // v2-capable; the web lane passes its canInvoke so an older desktop is
-    // served the legacy command instead. A rejected invoke on v2 is the
-    // TOTAL-failure signal (sessions root unreadable, transport down) and
-    // must propagate to the caller: the Knowledge panel renders an error
-    // over its last successful table — swallowing it into
-    // { rows: [], skipped: [] } made an unreadable root read as a clean
-    // empty index (round-7 review P2). The accept-both normalization below
-    // keeps the merge correct even if the capability snapshot and the
-    // desktop disagree (the legacy-array side degrades skipped to []).
-    const wantsSkipped =
-      typeof hasCommand !== "function" || hasCommand("list_deliverable_index_v2");
-    const raw = await invoke(wantsSkipped ? "list_deliverable_index_v2" : "list_deliverable_index");
-    const legacyArray = Array.isArray(raw);
-    const disk = legacyArray ? raw : (raw && Array.isArray(raw.rows) ? raw.rows : []);
-    const skipped = legacyArray ? [] : (raw && Array.isArray(raw.skipped) ? raw.skipped : []);
-    const byPath = {};
-    disk.forEach(function (x) { if (x && x.path) byPath[x.path] = x; });
-    const mem = currentMemoryArtifacts().filter(function (x) { return x.path && !byPath[x.path]; });
-    const hydrated = await Promise.all(mem.map(async function (x) {
-      let path = x.path;
-      if (!isAbsPath(path) && x.sessionId) {
-        try {
-          const ws = await invoke("list_workspace_files", { sessionId: x.sessionId });
-          const bn = basename(path);
-          const resolved = (ws || []).find(function (p) { return basename(p) === bn; });
-          if (resolved) path = resolved;
-        } catch { /* on parse failure, keep the original path */ }
-      }
-      let info = null;
-      try { info = await artifactInfo(path, x.sessionId); } catch { /* missing info degrades to no-details */ }
-      const ext = (String(path).split(".").pop() || "").toLowerCase();
-      return {
-        name: x.name || basename(path),
-        path,
-        ext,
-        category: deliverableCategory(path),
-        sessionId: x.sessionId || "",
-        source: x.source || sessionTitleById(x.sessionId) || "",
-        mtime: info && info.modified ? info.modified : 0,
-        size: info && info.size ? info.size : 0,
-      };
-    }));
-    hydrated.forEach(function (x) { if (x && x.path) byPath[x.path] = x; });
-    const rows = Object.keys(byPath).map(function (p) { return byPath[p]; }).sort(function (a, b) {
-      return (b.mtime || 0) - (a.mtime || 0) || String(a.name || "").localeCompare(String(b.name || ""));
-    });
-    return { rows, skipped };
   }
 
   // web+tauriArtifacts 共享
@@ -4659,7 +3408,7 @@
     const L = lang === "en" ? "en" : lang === "ja" ? "ja" : null;
     const tr = L && p.source !== "user" && window.PERSONA_I18N && window.PERSONA_I18N[p.id] && window.PERSONA_I18N[p.id][L];
     if (tr && tr.name) return tr.name;
-    return p.name || "";
+    return (p.name || p.cn_name) || "";
   }
 
   // web+tauriPersonas 共享
@@ -4670,65 +3419,6 @@
     const sid = state.activeSessionId;
     const snapshot = JSON.parse(JSON.stringify(state.personaEvents));
     invoke("save_session_persona_events", { sessionId: sid, events: snapshot }).catch(function () {});
-  }
-
-  // web+tauriPersonas 共享
-  // 给当前 session 加持一张专家面具。后端存 persona_id + 每 turn 注入人设;
-  // 前端记 activePersona(挂件) + 发一条系统消息播报。
-  async function equipPersona(personaId) {
-    if (!state.activeSessionId) {
-      // 草稿态加卡 → 先物化 session(lazy session)。用返回值判空：切走场景
-      // ensureSession 返回 null 但 activeSessionId 非空，会把卡加进新会话。
-      const materialized = await ensureSession();
-      if (!materialized) return; // 物化失败/切走,放弃
-    }
-    // 入口捕获触发会话：await 期间用户可能切走，UI 写入不得落进别的会话
-    // （错误会话被重命名/插卡是持久化污染，不可自愈）。后端已按发起会话
-    // 定向；切走后放弃前端播报，挂件靠 syncActivePersona 恢复（审计）。
-    const sid = state.activeSessionId;
-    try {
-      // invoke 形状保持原样（协议指纹按文本计算）；发起瞬间 activeSessionId === sid。
-      const card = await invoke("equip_persona", { sessionId: state.activeSessionId, personaId });
-      if (deletedPersonaIds.value.has(personaId)) return null;
-      lastEquippedSid.value = sid; // 成功加持的目标会话(即使已切走)：供紧随其后的引导卡定向(审计补充)
-      if (sid !== state.activeSessionId) return card; // 已切走：不写当前显示
-      // 标题仍是默认占位(三语哨兵,见 isDefaultChatTitle)→ 用卡牌名命名(无论草稿态物化还是遗留空会话;
-      // 用户已主动改名 / 已被首条消息命名的会话不动)。决策:卡牌优先于首条消息。
-      const m = state.sessions.find(function (s) { return s.id === sid; });
-      // 标题还是默认值 / 仍是卡牌占位(换卡场景)→ 用(新)卡牌名命名,并标记为占位。
-      // 占位名会被首条用户消息覆盖(见 persistMessages*),让同卡会话靠对话内容区分。
-      if (m && (isDefaultChatTitle(m.title) || personaPlaceholderTitles.value[sid])) {
-        const newTitle = personaName(card);
-        if (newTitle) {
-          try { await invoke("rename_session", { id: sid, title: newTitle }); } catch { /* rename failure does not affect local display */ }
-          if (sid !== state.activeSessionId) return card; // rename 挂起期间切走:放弃后续 UI 写入(审计补充)
-          m.title = newTitle;
-          personaPlaceholderTitles.value[sid] = true;
-        }
-      }
-      // 同 session 换了一张不同的卡 → 先弹一条"已卸下旧专家",再弹新加持。
-      // 旧专家在写点复核而非入口捕获：同会话快速连续换卡时,入口值可能已被
-      // 上一次 equip 的权威写覆盖,陈旧值会播报错误的"已卸下"(二审补充)。
-      if (deletedPersonaIds.value.has(personaId)) return null;
-      const prev = state.activePersona;
-      if (prev && prev.id !== card.id) {
-        addChatItem({ type: "system", text: bt("personaUnequipped") + personaName(prev), time: timeStr() });
-        recordPersonaEvent({ kind: "unequip", name: personaName(prev) });
-      }
-      personaSyncSeq.value++; // 权威写前 bump：作废在途 syncActivePersona 的旧快照(审计补充)
-      state.activePersona = card;
-      addChatItem({ type: "persona_equip", card, time: timeStr() });
-      recordPersonaEvent({ kind: "equip", card });
-      notify();
-      return card;
-    } catch (e) {
-      // 失败也守住归属：失败气泡只落发起会话,不得插进 await 窗口内切到的
-      // 会话(addSystemItem 随消息流持久化);同时作废 lastEquippedSid——失败
-      // equip 后紧随的引导卡不得回退定向到历史成功 equip 的无关会话(二审补充)。
-      lastEquippedSid.value = null;
-      if (sid === state.activeSessionId) addSystemItem(bt("equipFailed") + e);
-      return null;
-    }
   }
 
   // web+tauriPersonas 共享
@@ -5098,6 +3788,1814 @@
     return left + (/[。！？.!?，,;；:]$/.test(left) ? " " : "\n") + right;
   }
 
+  // web:158313+tauriSessions:47342 共享
+  // 锚点解析规则（#2866 评审三轮）：发送侧给用户气泡编号用的是「客户端消息数组
+  // 下标」（doSendFor 的 messageIndex = state.messages.length），权威重放给的
+  // 是「持久消息数组下标」（rerenderFromMessagesCore 的 messageIndex = mi）。
+  // 引擎在历史前部插入不显示的运行时记录（<context_update> 等）后，同一条
+  // 用户消息的持久下标整体后移：数字锚失配 ≠ 所属轮失效。因此失配后先做
+  // 「轮次身份核验」再定去留，区分三种结果（绝对优先级：不错归 > 保留率）：
+  //   1. 位置未变（保留）：数字锚命中原下标，且该气泡文本与锚文本一致（锚
+  //      文本可用时；无锚文本字段的历史条目沿用原数字锚语义），且与已落账的
+  //      可信 ordinal 指向同一条气泡——原下标处的内容关系佐证同一轮。保存
+  //      时刻下标与序号必然指同一条气泡（都是当时最后一条用户气泡），重放中
+  //      两者分开即证据冲突（见 3c）。
+  //   2. 位置变化（保留）：原下标在重放中已无用户气泡（下标漂移），且可信
+  //      ordinal + 锚文本双校验命中，按新位置锚定。ordinal 只在记录端确认
+  //      工作集含完整历史前缀时才落账（见 preserveInterruptedAssistantPresentation
+  //      的 workingSetFromDisk 门控）——后台局部缓冲的「第 0 个用户气泡」在
+  //      完整重放后指向最早的历史轮，裸序号绝不能直接比对。
+  //   3. 所属轮失效（丢弃）：核验失败——
+  //      a. 原下标被不同文本的用户气泡占用 = 轮次更替：下标证据已被反驳，
+  //         保存文本即使恰与别轮同文也不构成同一轮证据（评审三轮反例①），
+  //         不回退到序号/文本腿，直接丢弃；
+  //      b. ordinal 不可用（局部缓冲/未落账/越界）或对不上：只剩锚文本——
+  //         唯一文本命中无法区分「同一轮」与「原轮已消失 + 更早同文历史轮」，
+  //         快照无邻位上下文可佐证命中处身份（评审三轮反例②），纯文本单独
+  //         不再构成定位依据，保守丢弃；
+  //      c. 数字锚命中且文本一致，但可信 ordinal 指向另一条气泡或已越界
+  //         （评审四轮反例③：两轮同发「继续」、第二轮中断，引擎前插运行时
+  //         记录使重放用户下标整体后移，旧下标被第一轮同文气泡占用——文本
+  //         一致不再能佐证下标命中处就是原轮）。下标与序号两路证据指向不同
+  //         轮 = 冲突，无法核实原轮 → 丢弃；无序号（-1/历史条目）时无冲突
+  //         可言，沿用原数字锚语义。
+  //      另有中断时锚在「排队未准入」乐观气泡上（messageIndex 永不落盘）、
+  //      锚文本在重放中已不存在（被编辑/分叉/压缩重写）等形态，同归此类。
+  //      返回 start=-1 哨兵供两个 lane 的 mergeHydratedChatItems 丢弃该条目：
+  //      落盘 transcript 是权威，保留显示只为「未被持久化的尾部」服务，锚点
+  //      不可信时保留即重复，且绝不落到「追加到会话末尾」（旧进度文本出现
+  //      在后续轮最终答复之后）。
+  function interruptedDisplayRange(item) {
+      if (!item || item.interruptedDisplayOnly !== true) return null;
+      let anchorIndex = -1;
+      let nextUserIndex = -1;
+      const afterMessageIndex = Number(item.afterMessageIndex);
+      const hasNumericAnchor = Number.isFinite(afterMessageIndex) && afterMessageIndex >= 0;
+      const anchorText = String(item.afterUserText || "").trim();
+      const afterUserOrdinal = Number(item.afterUserOrdinal);
+      const hasTrustedOrdinal = Number.isSafeInteger(afterUserOrdinal) && afterUserOrdinal >= 0;
+      if (hasNumericAnchor) {
+        // 命中气泡的用户序号（重放中全部用户气泡的 0 基序号），用于与可信
+        // ordinal 交叉核验（规则 1/3c）。
+        let anchorUserOrdinal = -1;
+        let scannedUserOrdinal = -1;
+        for (let index = 0; index < state.chatItems.length; index++) {
+          const candidate = state.chatItems[index];
+          if (!candidate || candidate.type !== "user") continue;
+          scannedUserOrdinal += 1;
+          const candidateMessageIndex = Number(candidate.messageIndex);
+          if (candidateMessageIndex === afterMessageIndex) {
+            // 原下标处的内容关系佐证（规则 1/3a）：锚文本可用时气泡文本必须
+            // 一致才算同一轮；被不同文本的气泡占用 = 轮次更替 → 丢弃，绝不
+            // 回退到序号/文本腿。锚文本为空 = 未带锚文本字段的历史条目，
+            // 沿用原数字锚语义（无文本证据可反驳下标命中）。
+            if (anchorText && String(candidate.text || candidate.html || "").trim() !== anchorText) {
+              return { start: -1, end: -1 };
+            }
+            anchorIndex = index;
+            anchorUserOrdinal = scannedUserOrdinal;
+          }
+          else if (anchorIndex >= 0 && candidateMessageIndex > afterMessageIndex) {
+            nextUserIndex = index;
+            break;
+          }
+        }
+        // 规则 1/3c：ordinal 只在记录端确认完整历史前缀时才落账（>= 0 即
+        // 可信），且保存时刻与数字锚指同一条气泡。重放中可信序号落在别的
+        // 气泡（含越界——找不到同序号气泡）= 两路证据指向不同轮 → 文本一致
+        // 不足以化解冲突，无法核实原轮 → 丢弃。
+        if (anchorIndex >= 0 && hasTrustedOrdinal && anchorUserOrdinal !== afterUserOrdinal) {
+          return { start: -1, end: -1 };
+        }
+        // 数字锚点失配不立即哨兵：下标漂移（位置变化）与轮次失效在此不可
+        // 区分，交给下面的轮次身份核验定去留。
+      }
+      if (anchorIndex < 0) {
+        // 可核验的轮次身份 = ordinal（前缀确认时才落账）+ 锚点用户气泡的展示
+        // 文本（发送气泡与重放气泡对同一条消息产出同一展示文本，
+        // hydratedChatItemKey 的 user 分支同约定）。
+        if (anchorText) {
+          const userEntries = [];
+          for (let index = 0; index < state.chatItems.length; index++) {
+            const candidate = state.chatItems[index];
+            if (!candidate || candidate.type !== "user") continue;
+            userEntries.push({ index, text: String(candidate.text || candidate.html || "").trim() });
+          }
+          if (hasTrustedOrdinal && afterUserOrdinal < userEntries.length &&
+              userEntries[afterUserOrdinal].text === anchorText) {
+            // 位置变化：序号 + 文本双校验通过 → 同一轮，按新位置锚定。
+            anchorIndex = userEntries[afterUserOrdinal].index;
+          }
+          // ordinal 不可用或对不上时不再按锚文本唯一定位（规则 3b，评审三轮
+          // 反例②）：文本相同 ≠ 同一轮，直接落到底部哨兵丢弃。
+        }
+        if (anchorIndex < 0) {
+          // 身份核验失败 = 所属轮失效（宁弃保留、不猜序号，见上方规则 3）。
+          return { start: -1, end: -1 };
+        }
+        for (let index = anchorIndex + 1; index < state.chatItems.length; index++) {
+          const candidate = state.chatItems[index];
+          if (candidate && candidate.type === "user") {
+            nextUserIndex = index;
+            break;
+          }
+        }
+      }
+      return {
+        start: anchorIndex + 1,
+        end: nextUserIndex >= 0 ? nextUserIndex : state.chatItems.length,
+      };
+    }
+
+  // web:189622+tauriMain:99856 共享
+  function emitPersonaAt(atOrAfter, isTail) {
+      for (let k = 0; k < pe.length; k++) {
+        const ev = pe[k];
+        if (isTail ? (ev.pos < atOrAfter) : (ev.pos !== atOrAfter)) continue;
+        if (ev.kind === "equip" && ev.card) addChatItem({ type: "persona_equip", card: ev.card, time: "" });
+        else if (ev.kind === "unequip") addChatItem({ type: "system", text: bt("personaUnequipped") + (ev.name || ""), time: "" });
+        else if (ev.kind === "card_creator_intro") addChatItem({ type: "card_creator_intro", time: "" });
+      }
+    }
+
+  // web:247496+tauriChat:31666 共享
+  function restoreUiTurnState(consumed) {
+      if (!consumed || state.activeSessionId !== sid.value) return;
+      state.scheduledTaskPendingGuide = consumed.scheduledTaskPendingGuide;
+      state.scheduledTaskCreationSessionId = consumed.scheduledTaskCreationSessionId;
+      state.activeSkill = consumed.activeSkill;
+    }
+
+  // web+tauriSessions 共享
+  // session:deleted fan-out: applyDeletedSession is the ONE path that
+  // observes every deleted id — list_sessions excludes code-mode sessions
+  // (they are listed by list_codex_acp_sessions), so a slice-diff consumer
+  // never learns a code task was deleted. Shared code cannot import feature
+  // modules, so the feature-layer consumer (the aux-chat purge wiring)
+  // registers a listener here instead of the shared side pushing.
+  const sessionDeletedListeners = new Set();
+
+  // web+tauriSessions 共享（FE14 残余批：原 tauri sessions.js / web bridge.js 逐字镜像；
+  // steered sidecar 是桌面 lane 独有的工作集字段，经可选钩子 restoreSteeredWorkingSet /
+  // saveSteeredWorkingSet 挂接，web 不传即跳过，写入位置与合并前逐行一致）
+// biome-ignore lint/suspicious/noFunctionAssign: late-binding forwarder wiring reassigns the shared impl after lane wiring
+  function loadWorkingSetFrom(buf) {
+    if (!buf) return;
+    state.messages = buf.messages; state.chatItems = buf.chatItems; state.artifacts = buf.artifacts;
+    // 完整历史前缀确认位的工作集镜像：中断保留条目的 afterUserOrdinal 只在
+    // 该位打开时落账（preserveInterruptedAssistantPresentation），后台局部
+    // 缓冲的局部序号不得跨权威重放比对（#2866 评审二轮 P2-2）。只读不回写：
+    // loadedFromDisk 的所有权在 hydration 链路上。
+    state.workingSetFromDisk = !!buf.loadedFromDisk;
+    state.composerDraft = buf.composerDraft || "";
+    state.turnTimeline = buf.turnTimeline || [];
+    state.activeTurnTimelineId = buf.activeTurnTimelineId || null;
+    state.personaEvents = buf.personaEvents || [];
+    state.pinvouReviews = buf.pinvouReviews || [];
+    state.pinvouSceneEvents = buf.pinvouSceneEvents || [];
+    if (restoreSteeredWorkingSet) restoreSteeredWorkingSet(buf);
+    state.pinvouModal = null; // 切 session 关掉检阅弹窗
+    // 同步解召唤守卫:守卫是全局单飞闸,旧 session 的在途 settle 凭所有权令牌
+    // (pinvouSummonTicket,见 summonPinvou)只入账不写 UI(r3 审 m-minor:否则
+    // 新会话里品/悟最长被静默吞 180s)。旧 settle 的 finally 命中同令牌时再赋
+    // false 也幂等。
+    // 注意:本函数不止切 session 时跑——runSyncOnSession 后台同步(定时任务/记忆
+    // 运行等)也会借它临时换缓冲,守卫随之被放,等于"在途也允许再召唤"。后果只是
+    // 已接受的两次并发付费调用(dismiss 同代价);序号门保证无泄漏、无错窗注入
+    // (r4 审 m6 核过)。若要收紧成严格 session-switch 语义,在切走时 bump
+    // pinvouSummonTicket 即可让旧 settle 永不匹配。
+    state.pinvouSummoning = false;
+    state.turnDirtyArtifacts = []; // turn 临时态,切 session 清空,别串到新 session
+    state.turnPresentedArtifacts = [];
+    state.busy = buf.scheduledInitialTurnPhase === "active" ? true : buf.busy;
+    state.planSnapshot = buf.planSnapshot; state.modeState = buf.modeState;
+    state.thinking = buf.thinking; state.tokens = buf.tokens; state.queued = buf.queued || [];
+    state.activePersona = buf.activePersona || null;
+    state.mountedCollection = buf.mountedCollection || null;
+    state.mountedCollections = Array.isArray(buf.mountedCollections)
+      ? buf.mountedCollections
+      : (state.mountedCollection == null ? [] : [{ collectionId: state.mountedCollection, enabled: true }]);
+    state.mountedCollectionsRevision = Number(buf.mountedCollectionsRevision || 0);
+    const s = buf.stream || {};
+    currentStreamText.value = s.currentStreamText || ""; currentStreamId.value = s.currentStreamId || 0;
+    pendingAssistantText.value = s.pendingAssistantText || ""; pendingAssistantBlocks.value = s.pendingAssistantBlocks || [];
+    itemIdSeq.value = s.itemIdSeq || 0; toolMeta.value = s.toolMeta || {};
+  }
+
+  // web+tauriSessions 共享（FE14 残余批：DI 同 loadWorkingSetFrom）
+// biome-ignore lint/suspicious/noFunctionAssign: late-binding forwarder wiring reassigns the shared impl after lane wiring
+  function saveWorkingSetTo(buf) {
+    if (!buf) return;
+    buf.messages = state.messages; buf.chatItems = state.chatItems; buf.artifacts = state.artifacts;
+    buf.composerDraft = state.composerDraft || "";
+    buf.turnTimeline = state.turnTimeline;
+    buf.activeTurnTimelineId = state.activeTurnTimelineId;
+    buf.personaEvents = state.personaEvents;
+    buf.pinvouReviews = state.pinvouReviews;
+    buf.pinvouSceneEvents = state.pinvouSceneEvents;
+    if (saveSteeredWorkingSet) saveSteeredWorkingSet(buf);
+    buf.busy = buf.scheduledInitialTurnPhase === "active" ? true : state.busy;
+    buf.planSnapshot = state.planSnapshot; buf.modeState = state.modeState;
+    buf.thinking = state.thinking; buf.tokens = state.tokens; buf.queued = state.queued;
+    buf.activePersona = state.activePersona;
+    buf.mountedCollection = state.mountedCollection;
+    buf.mountedCollections = state.mountedCollections;
+    buf.mountedCollectionsRevision = state.mountedCollectionsRevision;
+    buf.stream = {
+      currentStreamText: currentStreamText.value, currentStreamId: currentStreamId.value,
+      pendingAssistantText: pendingAssistantText.value, pendingAssistantBlocks: pendingAssistantBlocks.value,
+      itemIdSeq: itemIdSeq.value, toolMeta: toolMeta.value,
+    };
+  }
+
+  // web+tauriMain 共享（FE14 wave 5）
+  // eslint-disable-next-line sonarjs/cognitive-complexity -- verbatim structural-sharing reconciler; splitting it would obscure the allocation invariants
+  function subscriptionStateValue(value, previous, ancestors) {
+    const valueType = typeof value;
+    if (!value || valueType !== "object") {
+      if (["function", "symbol", "bigint"].includes(valueType)) {
+        throw new TypeError("Subscription state only supports JSON-like scalar values");
+      }
+      return value;
+    }
+    const isArray = Array.isArray(value);
+    if (!isArray) {
+      const prototype = Object.getPrototypeOf(value);
+      const isPlainObject = prototype === null || (
+        Object.getPrototypeOf(prototype) === null &&
+        // biome-ignore lint/suspicious/noPrototypeBuiltins: Safari 14 floor; Object.hasOwn is unavailable and this call is already the safe form
+        Object.prototype.hasOwnProperty.call(prototype, "constructor") &&
+        prototype.constructor && prototype.constructor.name === "Object"
+      );
+      if (!isPlainObject) {
+        throw new TypeError("Subscription state only supports arrays and plain objects");
+      }
+    }
+    ancestors = ancestors || new WeakSet();
+    if (ancestors.has(value)) throw new TypeError("Subscription state must not contain cycles");
+    ancestors.add(value);
+    try {
+      if (isArray) {
+        const previousArray = Array.isArray(previous) ? previous : null;
+        if (!previousArray) {
+          return Object.freeze(value.map(function (item) {
+            return subscriptionStateValue(item, undefined, ancestors);
+          }));
+        }
+        let nextArray = value.length === previousArray.length ? null : previousArray.slice(0, value.length);
+        for (let arrayIndex = 0; arrayIndex < value.length; arrayIndex++) {
+          const nextItem = subscriptionStateValue(value[arrayIndex], previousArray[arrayIndex], ancestors);
+          if (!Object.is(nextItem, previousArray[arrayIndex])) {
+            if (!nextArray) nextArray = [...previousArray];
+            nextArray[arrayIndex] = nextItem;
+          }
+        }
+        return nextArray ? Object.freeze(nextArray) : previousArray;
+      }
+
+      const keys = Object.keys(value);
+      const previousObject = previous && typeof previous === "object" && !Array.isArray(previous)
+        ? previous
+        : null;
+      const previousKeys = previousObject ? Object.keys(previousObject) : [];
+      const sameShape = !!previousObject && keys.length === previousKeys.length && keys.every(function (key) {
+        // biome-ignore lint/suspicious/noPrototypeBuiltins: Safari 14 floor; Object.hasOwn is unavailable and this call is already the safe form
+        return Object.prototype.hasOwnProperty.call(previousObject, key);
+      });
+      let nextObject = sameShape ? null : {};
+      for (let objectIndex = 0; objectIndex < keys.length; objectIndex++) {
+        const key = keys[objectIndex];
+        const nextValue = subscriptionStateValue(value[key], previousObject && previousObject[key], ancestors);
+        if (!sameShape || !Object.is(nextValue, previousObject[key])) {
+          if (!nextObject) nextObject = copySubscriptionStateObject(previousObject);
+          defineSubscriptionStateProperty(nextObject, key, nextValue);
+        }
+      }
+      return nextObject ? Object.freeze(nextObject) : previousObject;
+    } finally {
+      ancestors.delete(value);
+    }
+  }
+
+  // web+tauriMain 共享（FE14 wave 6）
+  function escapeHtml(s) {
+    return String(s).replaceAll(/[&<>"']/g, function (c) {
+      return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c];
+    });
+  }
+
+  // web+tauriMain 共享（FE14 wave 6）
+  function renderMarkdown(text) {
+    try {
+      if (window.PinvouMarkdownRenderer && typeof window.PinvouMarkdownRenderer.renderMarkdown === "function") {
+        return window.PinvouMarkdownRenderer.renderMarkdown(text);
+      }
+      if (window.PinvouMarkdownBridgeFallback && typeof window.PinvouMarkdownBridgeFallback.renderMarkdown === "function") {
+        return window.PinvouMarkdownBridgeFallback.renderMarkdown(text);
+      }
+    } catch (_) {
+      // A failed renderer must not escape into stream/timeline cleanup or
+      // retry another parser. Never expose partially rendered, unsanitized HTML.
+    }
+    return escapeHtml(text || "");
+  }
+
+  // web+tauriSessions 共享（FE14 wave 6）
+  function stashEvictedSessionDraft(id, buf) {
+    if (!id || !buf) return true;
+    const draft = String(buf.composerDraft || "");
+    if (!draft) {
+      delete evictedSessionDrafts.value[id]; // input was cleared; a stale stash must not resurrect it
+      return true;
+    }
+    if (draft.length > MAX_EVICTED_SESSION_DRAFT_CHARS.value) return false;
+    if (!evictedSessionDrafts.value[id]
+        && Object.keys(evictedSessionDrafts.value).length >= MAX_EVICTED_SESSION_DRAFTS.value) return false;
+    delete evictedSessionDrafts.value[id]; // re-stashing moves the entry to the table tail
+    evictedSessionDrafts.value[id] = draft;
+    return true;
+  }
+
+  // web+tauriSessions 共享（FE14 wave 6）
+// biome-ignore lint/suspicious/noFunctionAssign: late-binding forwarder wiring reassigns the shared impl after lane wiring
+  function freshBuffer() {
+    return {
+      messages: [], chatItems: [], composerDraft: "", turnTimeline: [], activeTurnTimelineId: null, personaEvents: [], pinvouReviews: [], pinvouSceneEvents: [], artifacts: [], busy: false, queued: [],
+      loadedFromDisk: false,
+      localTurnOwned: false,
+      remoteTurnActive: false,
+      remoteTerminalSeen: false,
+      remoteAdmissionKeys: [],
+      deferredRemoteUserEvent: null,
+      remoteBaselineMessageCount: null,
+      remoteBaselineTrusted: false,
+      remoteExpectedAssistantKey: "",
+      remoteCommittedRevision: "",
+      sessionRevision: "",
+      planSnapshot: { plan: null, todos: null },
+      modeState: { mode: "yolo" },
+      thinking: { active: false, phase: "thinking", toolName: "", startedAt: 0 },
+      tokens: { input: 0, max: state.tokens.max },
+      activePersona: null, // 卡片池: 该 session 加持的专家面具(挂件用)
+      mountedCollection: null, // 知识库: 该 session 挂载的知识集 id 或 null
+      mountedCollections: [], // 多知识库挂载项 [{ collectionId, enabled }]
+      mountedCollectionsRevision: 0,
+      scheduledRunSession: false,
+      scheduledInitialTurnPhase: null,
+      lastTouched: 0,
+
+      stream: {
+        currentStreamText: "", currentStreamId: 0, pendingAssistantText: "",
+        pendingAssistantBlocks: [], itemIdSeq: 0, toolMeta: {},
+      },
+    };
+  }
+
+  // web+tauriSessions 共享（FE14 wave 6）
+// biome-ignore lint/suspicious/noFunctionAssign: late-binding forwarder wiring reassigns the shared impl after lane wiring
+  function hydratedMessageKey(message, hideInternalEnvelope) {
+    let blocks = message && Array.isArray(message.content) ? message.content : [];
+    if (message && message.role === "user") {
+      const resultIds = blocks.filter(function (block) {
+        return block && block.type === "tool_result" && block.tool_use_id;
+      }).map(function (block) { return block.tool_use_id; }).sort(function (a, b) { return a < b ? -1 : a > b ? 1 : 0; }); // key normalization needs lexicographic order; declare the semantics explicitly
+      if (resultIds.length) return "user:tool_results:" + resultIds.join("|");
+      return "user:text:" + userMessageDisplayText(blocks, hideInternalEnvelope);
+    }
+    if (message && message.role === "assistant") {
+      const toolIds = blocks.filter(function (block) {
+        return block && block.type === "tool_use" && block.id;
+      }).map(function (block) { return block.id; }).sort(function (a, b) { return a < b ? -1 : a > b ? 1 : 0; }); // key normalization needs lexicographic order; declare the semantics explicitly
+      if (toolIds.length) return "assistant:tool_uses:" + toolIds.join("|");
+      blocks = blocks.filter(function (block) { return !block || block.type !== "thinking"; });
+      try { return "assistant:" + JSON.stringify(blocks); } catch { /* persist the raw text on serialization failure */ }
+    }
+    try { return JSON.stringify(message); } catch { return String(message); }
+  }
+
+  // web+tauriSessions 共享（FE14 wave 6）
+  function mergeHydratedArtifacts(durableArtifacts, liveArtifacts) {
+    const merged = [];
+    const seen = Object.create(null);
+    [...(durableArtifacts || []), ...(liveArtifacts || [])].forEach(function (artifact) {
+      const path = typeof artifact === "string" ? artifact : (artifact && (artifact.path || artifact.storage_path)) || "";
+      const identity = basename(path);
+      if (!path || !identity) return;
+      if (seen[identity] !== undefined) {
+        const existingIndex = seen[identity];
+        if (isAbsPath(path) && !isAbsPath(merged[existingIndex].path)) {
+          merged[existingIndex] = { path, basename: identity };
+        }
+        return;
+      }
+      seen[identity] = merged.length;
+      merged.push({ path, basename: identity });
+    });
+    return merged;
+  }
+
+  // web+tauriArtifactTracker 共享（FE14 wave 6）
+// biome-ignore lint/suspicious/noFunctionAssign: late-binding forwarder wiring reassigns the shared impl after lane wiring
+  function parseToolResultPayload(toolResultContent) {
+    try {
+      const raw = typeof toolResultContent === "string" ? toolResultContent : JSON.stringify(toolResultContent || {});
+      const obj = JSON.parse(raw);
+      if (obj && obj.content && obj.content[0] && typeof obj.content[0].text === "string") {
+        try {
+          const inner = JSON.parse(obj.content[0].text);
+          if (inner && typeof inner === "object") return inner;
+        } catch { /* use the outer object when the inner value is not JSON */ }
+      }
+      return obj;
+    } catch {
+      return null;
+    }
+  }
+
+  // The engine accepts the full cron vocabulary, so a CRON draft is the one
+  // schedule shape a chat-created task can slip past the product subset
+  // with no backstop: the watcher gate and server.py both reject
+  // minute-granular CRON, and the auto-created task would run the rule
+  // verbatim (issue #821). The bundled editor validates via
+  // schedule-cron-expr.js, but this classic script cannot import it, so
+  // mirror only the structural subset here — shapes the engine rejects on
+  // its own can stay engine errors, which surface through the same catch.
+  // Returns a rejection reason string, or null when the draft may create.
+  // (#900 review P3, round 2) JS trim() misses U+0085, which the engine
+  // trims, so `"\u0085FREQ=CRON;…"` used to parse under an orphaned key and
+  // dodge the classification entirely. Every trim here uses the editor's
+  // Unicode White_Space set (schedule-cron-expr.js) instead — the same set
+  // the engine's str::trim applies.
+  const CRON_WS_CLASS = "[\\t\\n\\v\\f\\r \u0085\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000]";
+  const CRON_WS_TRIM = new RegExp(`^${CRON_WS_CLASS}+|${CRON_WS_CLASS}+$`, "g");
+  const CRON_WS_SPLIT = new RegExp(`${CRON_WS_CLASS}+`);
+  function cronWsTrim(text) {
+    return String(text || "").replaceAll(CRON_WS_TRIM, "");
+  }
+  function scheduledTaskDraftCronReject(rrule) {
+    const text = cronWsTrim(rrule).toUpperCase();
+    // (#900 review P2) Classify AFTER parsing the fields, never by a raw
+    // prefix: the engine parses trimmed KEY=VALUE segments in arbitrary
+    // order with last-wins duplicates, so `EXPR=…;FREQ=CRON`, `FREQ = CRON`
+    // and `FREQ=WEEKLY;FREQ=CRON` are all engine-valid CRON drafts a raw
+    // startsWith("FREQ=CRON") check would wave through without the product
+    // fence. Parse first; decide on the effective (last-wins) FREQ, and
+    // reject duplicate fields consistently with the product validator.
+    const parts = {};
+    const duplicateKeys = [];
+    for (const raw of text.split(";")) {
+      const segment = cronWsTrim(raw);
+      if (!segment) continue;
+      const eq = segment.indexOf("=");
+      if (eq <= 0) return "invalid rrule: segment '" + segment.slice(0, 32) + "' is not KEY=VALUE";
+      const key = cronWsTrim(segment.slice(0, eq));
+      if (key in parts && !duplicateKeys.includes(key)) duplicateKeys.push(key);
+      parts[key] = cronWsTrim(segment.slice(eq + 1));
+    }
+    if ((parts.FREQ || "") !== "CRON") return null;
+    if (duplicateKeys.length) {
+      return "invalid rrule: duplicate field(s) " + duplicateKeys.join(",") + " for FREQ=CRON";
+    }
+    if (!parts.EXPR) return "invalid rrule: FREQ=CRON requires EXPR";
+    const unknown = Object.keys(parts).filter(function (key) { return key !== "FREQ" && key !== "EXPR"; });
+    if (unknown.length) return "invalid rrule: unsupported field(s) " + unknown.join(",") + " for FREQ=CRON";
+    // Same whitespace definition as the bundled editor (schedule-cron-expr.js):
+    // exactly the Unicode White_Space set — JS \s additionally matches U+FEFF,
+    // which neither the engine's split_whitespace nor the editor treats as
+    // whitespace, and JS \s misses U+0085, which both accept (#900 review
+    // P3). Trim the edges with the same set: JS trim() misses U+0085, so a
+    // padded edge used to leave a phantom empty first field here while the
+    // editor's parseCronExprFields accepted the expression.
+    const fields = cronWsTrim(parts.EXPR).split(CRON_WS_SPLIT);
+    if (fields.length !== 5) return "invalid rrule: CRON EXPR must have exactly 5 fields";
+    const minute = fields[0];
+    if (!/^\d+$/.test(minute) || Number(minute) > 59) {
+      return "invalid rrule: CRON EXPR minute field must be a fixed value between 0 and 59";
+    }
+    for (const field of fields.slice(1)) {
+      if (!/^[0-9A-Za-z*,\-/]+$/.test(field)) {
+        return "invalid rrule: CRON EXPR field '" + field.slice(0, 32) + "' is not valid cron syntax";
+      }
+      if (field.split(",").some(function (item) { return !item; })) {
+        return "invalid rrule: CRON EXPR field '" + field.slice(0, 32) + "' contains an empty list item";
+      }
+    }
+    return null;
+  }
+
+  // web+tauriScheduled 共享
+  function parseLooseJsonObject(text) {
+    try { return JSON.parse(text); } catch { /* invalid JSON: the caller falls back to the raw text */ }
+    try { return JSON.parse(String(text || "").replaceAll(/,(\s*[}\]])/g, "$1")); } catch { /* invalid JSON: the caller falls back to the raw text */ }
+    const balanced = extractBalancedJsonObject(String(text || ""));
+    if (!balanced) return null;
+    try { return JSON.parse(balanced); } catch { /* invalid JSON: the caller falls back to the raw text */ }
+    try { return JSON.parse(balanced.replaceAll(/,(\s*[}\]])/g, "$1")); } catch { /* invalid JSON: the caller falls back to the raw text */ }
+    return null;
+  }
+
+  // web+tauriScheduled 共享
+  function parseScheduledTaskDraftFromText(text) {
+    if (!text || !text.includes("{")) return null;
+    let preferred = null;
+    let fallback = null;
+    const re = /```([^\n`]*)\n([\s\S]*?)```/g;
+    let match;
+    // biome-ignore lint/suspicious/noAssignInExpressions: the assignment doubles as the loop condition; refactoring would hurt readability
+    while ((match = re.exec(text))) {
+      const label = String(match[1] || "").trim().toLowerCase();
+      const raw = String(match[2] || "").trim();
+      if (!raw || raw.charAt(0) !== "{") continue;
+      const candidate = normalizeScheduledTaskDraft(parseLooseJsonObject(raw));
+      if (!candidate) continue;
+      if (label === "scheduled-task-draft") return candidate;
+      if ((label === "json" || !label) && !fallback) fallback = candidate;
+      if (!preferred) preferred = candidate;
+    }
+    return fallback || preferred;
+  }
+
+  // web+tauriScheduled 共享
+  // 聊天创建拿到合法参数后立即落成任务。草稿不会进入可渲染 state，避免再出现一层确认卡。
+  // autoOpenId 全局 last-writer：两会话并发创建时后完成者覆盖，且
+  // startScheduledTaskChat 清空后陈旧 completion 会复活 auto-open（审计 f）。
+  // 全局单调创建序号，仅最新意图可写。
+  // biome-ignore lint/suspicious/noFunctionAssign: forwarder-dep routing reassigns the shared impl when the lane passes its own (see FORWARDER_DEP_NAMES)
+  function autoCreateScheduledTaskDraft(draft, creationSessionId) {
+    if (!draft || !creationSessionId || scheduledTaskAutoCreateInFlight.value[creationSessionId]) return;
+    const lockedDraft = lockScheduledTaskDraftModel(draft);
+    const creationSeq = ++scheduledTaskAutoCreateSeq.value;
+    const creation = Promise.resolve()
+      .then(function () {
+        // Chat auto-create is the only free-form-rrule surface left; the
+        // CRON product subset must hold here too, or a draft like
+        // `*/5 * * * *` becomes a running minute-granular task that every
+        // other gate rejects (issue #821 / round-3 review M2).
+        const cronReject = scheduledTaskDraftCronReject(lockedDraft.rrule);
+        if (cronReject) throw new Error(cronReject);
+        return createScheduledTask(scheduledTaskInputFromDraft(lockedDraft));
+      })
+      .then(function (created) {
+        if (state.scheduledTaskCreationSessionId === creationSessionId) {
+          state.scheduledTaskCreationSessionId = null;
+        }
+        if (created && created.id && creationSeq === scheduledTaskAutoCreateSeq.value) state.scheduledTaskAutoOpenId = created.id;
+        notify();
+        return created;
+      })
+      .catch(function (error) {
+        // createScheduledTask 通常已记录错误；忙锁在进入 action 前抛出时在这里补记，且不产生未处理 Promise。
+        if (!state.scheduledTaskError) setScheduledTaskError(error, "action");
+        runSyncOnSession(creationSessionId, function () {
+          addSystemItem(bt("scheduledCreateFailed") + scheduledTaskErrorText(error), {
+            scheduledTaskCreationError: true,
+          });
+        });
+        notify();
+        return null;
+      })
+      .finally(function () {
+        if (scheduledTaskAutoCreateInFlight.value[creationSessionId] === creation) {
+          delete scheduledTaskAutoCreateInFlight.value[creationSessionId];
+        }
+      });
+    scheduledTaskAutoCreateInFlight.value[creationSessionId] = creation;
+  }
+
+  // web+tauriScheduled 共享
+  async function createScheduledTask(input) {
+    return runScheduledTaskAction("create", async function () {
+      const templateId = input && typeof input.templateId === "string" ? input.templateId.trim() : "";
+      // kind is create-time task metadata (currently only "memory_organize"; the
+      // backend rejects anything else). It deliberately stays out of
+      // SCHEDULED_TASK_WRITABLE_FIELDS so edit flows can never resend it.
+      const kind = input && typeof input.kind === "string" ? input.kind.trim() : "";
+      const selectAfterCreate = !input || input.selectAfterCreate !== false;
+      const backendInput = scheduledTaskBackendInput(input);
+      if (kind) backendInput.kind = kind;
+      const created = await invoke("create_scheduled_task", { input: backendInput });
+      if (!created || !created.id) {
+        throw new Error(bt("scheduledCreateNoId"));
+      }
+      if (templateId) rememberScheduledTaskTemplateSource(created.id, templateId);
+      attachScheduledTaskTemplateSource(created);
+      // 立即重拉任务列表:新 stamp 会使创建前仍在途的 list_scheduled_tasks 响应失效,
+      // 防止旧结果落地时把刚创建的任务从列表里覆盖掉。
+      await loadScheduledTasks();
+      upsertScheduledTask(created);
+      if (selectAfterCreate) selectScheduledTask(created.id);
+      if (selectAfterCreate) state.scheduledTaskDetail = created;
+      notify();
+      return created;
+    });
+  }
+
+  // web+tauriScheduled shared
+  // Upsert one run row into the recent-runs working set: replace by id or
+  // append, then drop invalid rows (no session / archived) and keep the list
+  // sorted by scheduledFor (fallback createdAt) descending. Returns a new array.
+  function upsertRecentRunRow(rows, run) {
+    const next = [...(rows || [])];
+    const index = next.findIndex(function (row) { return row && row.id === run.id; });
+    if (index >= 0) next[index] = run;
+    else next.push(run);
+    next.sort(function (a, b) {
+      return new Date(b.scheduledFor || b.createdAt || 0).getTime() -
+        new Date(a.scheduledFor || a.createdAt || 0).getTime();
+    });
+    return next.filter(function (row) { return row && row.sessionId && !row.archived; });
+  }
+
+  // web+tauriChat 共享（FE14 残余批：原 tauri chat.js / web bridge.js 逐字镜像，正文取自 web 侧）
+  // Replayed events belong to the current tail in practice. Scan backwards so
+  // long-running Sessions do not pay a full-history walk on every tool frame.
+// biome-ignore lint/suspicious/noFunctionAssign: late-binding forwarder wiring reassigns the shared impl after lane wiring
+  function messageHasToolBlock(type, toolCallId) {
+    if (!toolCallId) return false;
+    for (let i = state.messages.length - 1; i >= 0; i--) {
+      const blocks = state.messages[i] && state.messages[i].content;
+      if (!Array.isArray(blocks)) continue;
+      for (let j = blocks.length - 1; j >= 0; j--) {
+        const block = blocks[j];
+        if (!block || block.type !== type) continue;
+        if ((type === "tool_use" ? block.id : block.tool_use_id) === toolCallId) return true;
+      }
+    }
+    return false;
+  }
+
+  // web+tauriChat 共享（DI：pendingAssistantBlocks 由两条 lane 以 get/set 单元格传入）
+  function toolCallAlreadyStarted(toolCallId) {
+    if (!toolCallId) return false;
+    if ((pendingAssistantBlocks.value || []).some(function (block) {
+      return block && block.type === "tool_use" && block.id === toolCallId;
+    })) return true;
+    if (state.chatItems.some(function (item) {
+      return item && item.type === "tool" && item.toolId === toolCallId;
+    })) return true;
+    return messageHasToolBlock("tool_use", toolCallId);
+  }
+
+  // web+tauriChat 共享（DI：itemIdSeq 由两条 lane 以 get/set 单元格传入）
+  async function sendMessageToSession(sessionId, text, meta) {
+    const sid = String(sessionId || "").trim();
+    const content = String(text || "").trim();
+    if (!sid) throw new Error(bt("targetSessionMissing"));
+    if (!content) throw new Error(bt("replyContentEmpty"));
+    // 存在性校验双尺子（第七轮评审 P3）：常规路径的目标会话来自后端列表（pet
+    // 回复等），列表命中即可；但**本端刚物化**的会话由 switchActiveTo 直接建
+    // buffer，state.sessions 只在 list_sessions 刷新时更新——物化完立刻发送
+    // （设备管理排查直达）会撞上"列表里还没有它"的窗口而误报目标不存在。
+    // 本地 buffer 即物化事实，放行；下游 getBuffer/排队机制本就按
+    // sessionStates 工作，后端拒绝仍由 doSendFor 的 completion 上报。
+    const exists = state.sessions.some(function (session) { return String(session.id) === sid; })
+      // aux 会话就住 sessionStates（后端刻意把它们过滤在 list_sessions 之外），
+      // 第二把尺子若无条件放行就把 aux-chat 赖以成立的隔离不变量打穿了——
+      // 全工具链的普通发送通道会绕过 auxChatSend 的 restrictTools 直进 aux
+      // 会话（第二十轮评审 P2）。今天没有调用方传 aux id，这里把防线钉回去。
+      || (!auxChatIsAuxSession(sid)
+          && Object.prototype.hasOwnProperty.call(sessionStates.value, sid));
+    if (!exists) throw new Error(bt("targetSessionMissing"));
+
+    await ensureSessionBufferLoaded(sid);
+    let targetBuffer = getBuffer(sid);
+    const targetQueue = targetBuffer && targetBuffer.queued;
+    if (isBusyFor(sid) || (targetQueue && targetQueue.length > 0)) {
+      runSyncOnSession(sid, function () {
+        state.queued.push(makeQueuedMessage(
+          ++itemIdSeq.value, content, content, content, [], meta || null, false
+        ));
+      });
+      notify();
+      if (!isBusyFor(sid)) flushQueued(sid);
+      return { accepted: true, queued: true };
+    }
+    if (targetBuffer && targetBuffer.remoteTurnActive && !(await reconcileRemoteTurn(sid))) {
+      recordAuthoritySyncDiagnostic("remote_sync_blocked_action", Object.assign({
+        operation: "send_to_session",
+      }, authoritySyncBufferSnapshot(sid, targetBuffer)));
+      throw new Error(bt("targetSessionSyncing"));
+    }
+    targetBuffer = getBuffer(sid);
+    if (isBusyFor(sid) || (targetBuffer.queued && targetBuffer.queued.length > 0)) {
+      runSyncOnSession(sid, function () {
+        state.queued.push(makeQueuedMessage(
+          ++itemIdSeq.value, content, content, content, [], meta || null, false
+        ));
+      });
+      notify();
+      if (!isBusyFor(sid)) flushQueued(sid);
+      return { accepted: true, queued: true };
+    }
+    const completion = doSendFor(sid, content, content, [], meta || null, false, true)
+      .then(
+        function () { return { ok: true }; },
+        function (error) { return { ok: false, error }; }
+      );
+    return { accepted: true, queued: false, completion };
+  }
+
+  // web+tauriMain 共享（FE14 残余批：原 tauri bridge.js / web bridge.js 逐字镜像，正文取自 tauri 侧）
+  async function persistMessagesFor(sid) {
+    if (!sid) return;
+    if (isScheduledRunSession(sid)) return;
+    // 代码会话（品悟原生/ACP）不在 list_sessions 里：它不是桥接聊天会话——
+    // 消息由后端 persist_chat_engine_state 持久化、标题由后端自动命名管理。
+    // 跳过产物索引与自动重命名：meta 缺失时 msgs 会错读 active 聊天 state 的
+    // 首条用户消息，把别的会话文本命名到代码会话上。正常聊天会话经
+    // ensureSession 创建后即 refreshHistoryList 入列，!meta 只会命中非桥接会话。
+    const meta = state.sessions.find(function (s) { return s.id === sid; });
+    if (!meta) return;
+    const buf = sid === state.activeSessionId ? null : sessionStates.value[sid];
+    const msgs = buf ? buf.messages : state.messages;
+    const arts = filterSessionArtifacts(buf ? buf.artifacts : state.artifacts, sid);
+    if (buf) buf.artifacts = arts;
+    else state.artifacts = arts;
+    try {
+      try { await invoke("save_session_artifacts", { id: sid, paths: rebaseArtifactPathsForRebind(sid, arts.map(function (a) { return a.path; })) }); } catch { /* disk-write failure must not block session switching */ }
+      if (isDefaultChatTitle(meta.title) || personaPlaceholderTitles.value[sid] === meta.title) {
+        // 自动标题复用展示层过滤（与 web 侧一致）：内部运行时消息（信封 / 子智能体
+        // 交接 / context update）不参与命名；hideInternalEnvelope=true 同时剥离
+        // turn_meta/system-reminder 元数据块，避免 XML 痕迹进 sidebar 标题。
+        // 取第一条有可见正文用户的 user 消息：首条 user 轮可能只是内部运行时输出。
+        // 场景路由载荷先解包取回 composer 原文（跨端占位转换，2026-11-27 评审 P2）。
+        // 题名源解析同时剥掉权威转写末尾的附件 JSON 行并带回首附件名：正文为空
+        // （纯附件/仅引用+附件）时标题取首附件名，与 chat.rs 的 fallback 同语义；
+        // 识别为场景包装但解不开（旧版本文案、无场景提示）时停止搜索保留原标题，
+        // 分隔线与指引残段不得存成标题（2026-11-27 评审 P2）。
+        let titleText = "";
+        let titleAttachmentName = "";
+        msgs.some(function (message) {
+          if (!message || message.role !== "user") return false;
+          titleText = userMessageDisplayText(message.content || [], true);
+          titleAttachmentName = "";
+          const sceneTitleParser = window.__PINVOU_SCENE_PAYLOAD__ && window.__PINVOU_SCENE_PAYLOAD__.sceneTitleSource;
+          if (sceneTitleParser) {
+            const sceneFirst = sceneTitleParser(titleText);
+            if (!sceneFirst) { titleText = ""; return true; }
+            titleAttachmentName = sceneFirst.attachmentNames[0] || "";
+            titleText = sceneFirst.text;
+          }
+          return !!titleText;
+        });
+        // The session-mention injection block (the ## Referenced chats contract
+        // at the head of a message) is not user body text and never feeds
+        // auto-titling; the single source of the contract parsing is
+        // features/chat/session-mention.js (published via the window global —
+        // classic-script bridges do not import features back).
+        // The received cross-session message block (features/messaging
+        // delivery of send_message_to_session) is stripped OUTERMOST first —
+        // the sender block wraps the body and the body may itself start with
+        // a mention block; the order matches chat.rs's
+        // first_send_title_source and UserBubble's parse order.
+        const splitMessage = window.__PINVOU_SESSION_MESSAGE__ && window.__PINVOU_SESSION_MESSAGE__.splitSessionMessageBlock;
+        if (splitMessage) titleText = splitMessage(titleText).text.trim();
+        const splitMention = window.__PINVOU_SESSION_MENTION__ && window.__PINVOU_SESSION_MENTION__.splitSessionMentionBlock;
+        if (splitMention) titleText = splitMention(titleText).text.trim();
+        if (!titleText && titleAttachmentName) titleText = titleAttachmentName;
+        if (titleText) {
+          const newTitle = titleText.slice(0, 20);
+          // 自动落笔走条件写（2026-11-27 评审 P2）：以入口检查时的标题为期望值做
+          // CAS——读取与落笔之间落下的手工改名/另一端题名不会被无条件覆盖；
+          // CAS 失败即放弃本次写入，持久真值待下一次列表刷新同步缓存。
+          const landed = await invoke("rename_session", {
+            id: sid,
+            title: newTitle,
+            expectedTitle: meta.title,
+          });
+          if (landed !== false) {
+            meta.title = newTitle;
+            delete personaPlaceholderTitles.value[sid]; // 已被对话内容命名,卸下占位标记
+          } else {
+            delete personaPlaceholderTitles.value[sid];
+          }
+        }
+      }
+    } catch (e) { console.warn("persist failed", e); }
+  }
+
+  // web+tauriSessions 共享（FE14 残余批：原 tauri sessions.js / web bridge.js 逐字镜像）
+  async function loadPersonaEventsForSession(sid) {
+    try {
+      return await invoke("get_session_persona_events", { sessionId: sid }) || [];
+    } catch (error) {
+      reportSidecarReadFailure("persona events", sid, error);
+      return [];
+    }
+  }
+
+  // web+tauriSessions 共享（FE14 残余批：原 tauri sessions.js / web bridge.js 逐字镜像）
+  // 只读不抬底：抬底拆到 raisePinvouSummonHighwater，且只在装载被验收后调用。
+  // 所有权已拆到 pinvouSummonTicket（summonPinvou），抬 seq 毒不死在途 settle
+  // 的门了；但被拒装载仍不得抬账目底——副作用只跟验收走（JensenChen28 审 P2）。
+  async function loadPinvouReviewsForSession(sid) {
+    try {
+      return (await invoke("get_session_pinvou_reviews", { sessionId: sid })) || [];
+    } catch (error) {
+      reportSidecarReadFailure("pinvou reviews", sid, error);
+      return [];
+    }
+  }
+
+  // 召唤序号抬底（r5 审 M1）：召唤序号是内存计数器（summonPinvou 里 +1），重启
+  // 清零；sidecar 里的 seq 却持久。装载被验收后抬到全局 max，否则重启后新召唤
+  // seq 从 1 起、永远排在旧 entry 之下——Rust 端 max_by_key(seq) 把旧 pass 当
+  // 最近一轮，`passed && pos>` 守门每次点击都返回 None → 每次都全量重审、核账
+  // 永不回归。每条 hydrate 路径在验收点（导航令牌通过 / 后台缓冲提交）调用。
+  // 只抬 seq（账目序）；在途 settle 的所有权门在 pinvouSummonTicket 上，本函数
+  // 碰不到（JensenChen28 审 P2 解耦）。
+  /** @param {any[]} reviews */
+  function raisePinvouSummonHighwater(reviews) {
+    if (!Array.isArray(reviews)) return;
+    for (const entry of reviews) {
+      if (typeof entry?.seq === "number" && entry.seq > (state.pinvouSummonSeq || 0)) {
+        state.pinvouSummonSeq = entry.seq;
+      }
+    }
+  }
+
+  // web+tauriSessions 共享（FE14 残余批：historyRefreshTimer/historyRefreshPending
+  // 由两条 lane 以 get/set 单元格传入）
+  function scheduleHistoryRefresh() {
+    function runRefresh() {
+      refreshHistoryList().catch(function (error) {
+        console.error("[sessions] session:list_changed refresh failed", error);
+      });
+    }
+    if (typeof setTimeout !== "function") {
+      runRefresh();
+      return;
+    }
+    if (historyRefreshTimer.value) {
+      historyRefreshPending.value = true;
+      return;
+    }
+    runRefresh();
+    historyRefreshTimer.value = setTimeout(function () {
+      historyRefreshTimer.value = null;
+      if (historyRefreshPending.value) {
+        historyRefreshPending.value = false;
+        scheduleHistoryRefresh();
+      }
+    }, 200);
+  }
+
+  function onSessionDeleted(listener) {
+    if (typeof listener !== "function") return function () {};
+    sessionDeletedListeners.add(listener);
+    return function () { sessionDeletedListeners.delete(listener); };
+  }
+
+  // tauriSessions shared: recent draft-state workspace directory choices (a mirror of
+  // shared/workspace-recents.js on the classic-script side; the two cannot import each other, changes must be synced).
+  const DRAFT_WORKSPACE_RECENTS_KEY = "pinvou_codex_recent_workspaces";
+  function readDraftWorkspaceRecents() {
+    try {
+      const value = JSON.parse(localStorage.getItem(DRAFT_WORKSPACE_RECENTS_KEY) || "[]");
+      return Array.isArray(value) ? value.filter(function (item) { return typeof item === "string"; }) : [];
+    } catch {
+      return [];
+    }
+  }
+
+  function writeDraftWorkspaceRecents(list) {
+    try {
+      localStorage.setItem(DRAFT_WORKSPACE_RECENTS_KEY, JSON.stringify(list));
+    } catch {
+      // When localStorage is unavailable, skip recording just this one entry;
+      // the directory selection itself is unaffected.
+    }
+  }
+
+  function rememberDraftWorkspaceRecent(path) {
+    const list = readDraftWorkspaceRecents().slice(0, 6);
+    const next = [path, ...list.filter(function (item) { return item !== path; })].slice(0, 6);
+    writeDraftWorkspaceRecents(next);
+  }
+
+  // Remove a single directory from the recents list (mirror of
+  // workspace-recents.js forgetWorkspace): called from the ensureSession failure
+  // path when materialization fails (directory deleted/renamed) so a bad entry
+  // no longer lingers forever.
+  function forgetDraftWorkspaceRecent(path) {
+    writeDraftWorkspaceRecents(readDraftWorkspaceRecents().filter(function (item) { return item !== path; }));
+  }
+
+  // Recents-list cleanup policy after create_session fails: prune only when the
+  // backend explicitly rejected the path (invalid workspace_path — the directory
+  // is stale or deleted); transient errors must not remove valid entries. Prune
+  // by the boundWorkspace captured at materialization, not the live
+  // draftWorkspacePath — if the user re-picks X2 while X1's creation is in
+  // flight, X1 is the one that fails and the valid X2 must survive.
+  function maybePruneFailedWorkspaceRecent(boundWorkspace, error) {
+    if (!boundWorkspace) return;
+    if (!/invalid workspace_path/.test(String((error && error.message) || error || ''))) return;
+    forgetDraftWorkspaceRecent(boundWorkspace);
+  }
+
+  // web+tauriMain shared
+  function isInternalUserMessage(blocks) {
+    return window.PinvouBridgeMessages.isInternalUserMessage(blocks);
+  }
+
+  function isKnownInternalMetadataBlock(value) {
+    return window.PinvouBridgeMessages.isKnownInternalMetadataBlock(value);
+  }
+
+  // web+tauriMain 共享（FE14 残余批：原 tauri bridge.js / web bridge.js 逐字镜像；
+  // 信封判定直接取 window.PinvouBridgeMessages.isInternalRuntimeUserMessage——
+  // 两侧原别名 isInternalRuntimeEnvelopeText / isInternalRuntimeUserMessage 同指此判定）
+  // biome-ignore lint/suspicious/noFunctionAssign: forwarder-dep routing reassigns the shared impl when the lane passes its own (see FORWARDER_DEP_NAMES)
+  function userMessageDisplayText(blocks, hideInternalEnvelope) {
+    let textParts = (Array.isArray(blocks) ? blocks : [])
+      .filter(function (block) { return block && block.type === "text"; })
+      .map(function (block) { return String(block.text || ""); });
+    if (isInternalUserMessage(blocks)) return "";
+    // Engine's canonical prompt-cache delta (context_update) and the known
+    // turn metadata blocks are runtime metadata, never user body text: strip
+    // them from the displayed text while the raw blocks stay in model context.
+    textParts = textParts.filter(function (text) { return !isKnownInternalMetadataBlock(text); });
+    if (!hideInternalEnvelope) return textParts.join("");
+
+    return textParts.filter(function (text) {
+      const trimmed = text.trim();
+      return !(
+        (trimmed.indexOf("<turn_meta>") === 0 && trimmed.endsWith("</turn_meta>")) ||
+        trimmed === "<turn_meta_unchanged />"
+      );
+    }).map(function (text) {
+      return text.replace(/^\s*<system-reminder>[\s\S]*?<\/system-reminder>\s*/, "");
+    }).join("");
+  }
+
+  // web+tauriTerminal 共享（FE14 残余批：原 tauri terminal.js / web bridge.js 逐字镜像，
+  // 正文取自 tauri 侧（含 _terminalParser 释放；web 从不挂该字段，delete 为无操作））
+  function applyToolItemResult(item, output, success) {
+    item.output = output;
+    item.success = success;
+    item.state = success ? "done" : "failed";
+    delete item._terminalParser;
+    return item;
+  }
+
+  function updateToolItem(toolId, output, success) {
+    for (let i = 0; i < state.chatItems.length; i++) {
+      if (state.chatItems[i].type === "tool" && state.chatItems[i].toolId === toolId) {
+        return applyToolItemResult(state.chatItems[i], output, success);
+      }
+    }
+    return null;
+  }
+
+  // Shared by web + tauriSessions (review #463 round-13: the block used to be
+  // byte-duplicated between the two session:list_changed listeners, and the
+  // round-D chain fix had to land twice). Stamps the workspace_rebound mark
+  // the rebind command emits for the sessions whose persisted artifact paths
+  // its lanes rebased (rebound, failed AND post-busy ids — review #463
+  // round-10 Major 2 + round-B Major 1). The mark carries the rebind geometry
+  // as an ordered SEGMENT CHAIN: the artifact reconcile's stale-absolute
+  // rebase arm is gated on it (view healing, freshness window), and the
+  // wholesale artifact saves rebase along the chain while the mark exists — a
+  // chat turn's buffer save must not durably revert the backend rebase.
+  // Chained rebinds APPEND a segment (A→B then B→C): the transform resolves
+  // in order, so an A-era path maps A→B→C while a buffer re-vintaged from the
+  // durable JSON between the two rebinds (B-era) still maps B→C — a composed
+  // single segment {A→C} would strand the B-era vintage (review #463 round-D
+  // Major 1). Marks are memory-only and never pruned: the save transform is
+  // prefix-exact and must outlive the reconcile window for the whole process
+  // lifetime (a restart starts from the already-rebased JSON with no marks).
+  // Consumed by rebaseArtifactPathsForRebind / sessionRecentlyRebound below.
+  function applyWorkspaceReboundMark(payload) {
+    if (!payload || payload.action !== "workspace_rebound" || !payload.id || !payload.from || !payload.to) {
+      return;
+    }
+    state.reboundSessionIds = state.reboundSessionIds || {};
+    const existing = state.reboundSessionIds[payload.id];
+    const last = existing && existing.chain && existing.chain[existing.chain.length - 1];
+    if (existing && last && last.from === payload.from && last.to === payload.to) {
+      // Identical retry of the last segment: refresh the view-heal window
+      // only (an older vintage may still be buffered; the chain must
+      // survive).
+      existing.at = Date.now();
+    } else if (existing) {
+      // Chained (last.to === payload.from) or non-contiguous: append. A
+      // non-matching segment is inert for the ordered prefix transform, and
+      // appending keeps every older vintage resolvable (review #463 round-E
+      // minor — the previous replace branch dropped them).
+      existing.chain.push({ from: payload.from, to: payload.to });
+      existing.at = Date.now();
+    } else {
+      state.reboundSessionIds[payload.id] = {
+        at: Date.now(),
+        chain: [{ from: payload.from, to: payload.to }],
+      };
+    }
+  }
+
+  // Shared by web + tauriArtifactTracker. Freshness window for the workspace_rebound
+  // mark's VIEW heal (the basename-based reconcile arm): generous enough to
+  // cover the rebind dialog's retry flow, short enough that an old mark
+  // cannot misfire the arm on an unrelated later basename collision.
+  // Deliberately does NOT delete the mark on expiry (review #463 round-C
+  // Major 2): the save-path transform (rebaseArtifactPathsForRebind) is
+  // prefix-exact and shares the mark, and its "whole process lifetime"
+  // contract requires the mark to survive while the session's buffer may
+  // still hold stale paths — pruning here re-armed the durable revert the
+  // transform exists to prevent.
+  const REBIND_RECONCILE_WINDOW_MS = 10 * 60 * 1000;
+  function sessionRecentlyRebound(sid) {
+    const marks = state.reboundSessionIds;
+    if (!marks || !sid) return false;
+    const mark = marks[sid];
+    if (!mark || !mark.at) return false;
+    return Date.now() - mark.at <= REBIND_RECONCILE_WINDOW_MS;
+  }
+
+  // Rebases absolute artifact paths along the session's rebind SEGMENT CHAIN
+  // while a workspace_rebound mark exists (review #463 round-B Major 1 + the
+  // round-D vintage fix): a post-rebind wholesale save of a chat turn's
+  // buffer would otherwise durably revert the backend lane's rebase of
+  // SavedSession.artifacts[].storage_path. Segments apply in order — an
+  // A-era path resolves A→B→C, a buffer re-vintaged from the durable JSON
+  // between chained rebinds (B-era) resolves B→C, a C-era path matches
+  // nothing. Prefix-exact on the folded normalized form; the suffix keeps
+  // the original casing. Relative paths already resolve against the CURRENT
+  // workspace and are untouched; marks are memory-only, so a restart starts
+  // from the already-rebased JSON with no marks and this is a no-op. Strips
+  // trailing separators without a regex (the ESLint deny gate flags the
+  // previous /\/+$/ form as super-linear).
+  function trimTrailingSlashes(p) {
+    let s = normalizedPath(p);
+    while (s.endsWith("/")) s = s.slice(0, -1);
+    return s;
+  }
+
+  // Locates the folded prefix match in the ORIGINAL string and returns the
+  // code-unit length to cut there, or -1 when no prefix of `original` folds
+  // to `foldedKey`. The fold is for the comparison only — the cut must NOT
+  // use the folded prefix's length: expanding case mappings (U+0130 "İ"
+  // lowercases to "i" + U+0307, two code units for one) make the folded form
+  // longer than the original prefix, and slicing the original at the folded
+  // length eats a character of the saved suffix (review #463 round-13:
+  // "/data/İstanbul/a.txt" used to save as "<to>a.txt"). Lowercasing never
+  // shrinks a string, so the scan can stop once the folded prefix outgrows
+  // the key.
+  function foldedPrefixCutLength(original, foldedKey) {
+    for (let cut = 0; cut <= original.length; cut++) {
+      const folded = original.slice(0, cut).toLowerCase();
+      if (folded === foldedKey) return cut;
+      if (folded.length >= foldedKey.length) return -1;
+    }
+    return -1;
+  }
+
+  function rebaseArtifactPathsForRebind(sid, paths) {
+    const marks = state.reboundSessionIds;
+    const mark = marks && sid ? marks[sid] : null;
+    if (!mark || !Array.isArray(mark.chain) || !mark.chain.length || !Array.isArray(paths)) {
+      return paths;
+    }
+    const segments = mark.chain
+      .map(function (segment) {
+        return {
+          // The case fold is unconditional (review #463 round-13): the
+          // bridges have no filesystem-case-sensitivity capability to gate
+          // it on — adding one would span the Rust capability surface, both
+          // lanes' platform wiring and this factory's deps, which is not a
+          // small change. On a case-sensitive filesystem two roots differing
+          // only in case are indistinguishable HERE while the POSIX backend
+          // identity key stays case-sensitive — the fold is this transform's
+          // own trade-off (the backend folds unconditionally only on
+          // Windows); reworded per round-24 minor 15, capability-gating
+          // stays the recorded later option.
+          fromKey: trimTrailingSlashes(segment.from).toLowerCase(),
+          toKey: trimTrailingSlashes(segment.to),
+        };
+      })
+      .filter(function (segment) { return segment.fromKey; });
+    if (!segments.length) return paths;
+    return paths.map(function (p) {
+      if (typeof p !== "string" || !isAbsPath(p)) return p;
+      let norm = normalizedPath(p);
+      let mapped = false;
+      for (let i = 0; i < segments.length; i++) {
+        const cut = foldedPrefixCutLength(norm, segments[i].fromKey);
+        if (cut >= 0 && (cut === norm.length || norm.charAt(cut) === "/")) {
+          norm = segments[i].toKey + norm.slice(cut);
+          mapped = true;
+        }
+      }
+      return mapped ? norm : p;
+    });
+  }
+
+  // Round-24 minor 3: the view-heal take-over is basename-keyed, so inside
+  // the freshness window an unrelated LIVE absolute entry whose basename
+  // collides with a workspace deliverable would be taken over and the wrong
+  // path persisted. An entry may only be healed when its stored path is
+  // actually stale rebind geometry — i.e. the session's segment chain maps
+  // it somewhere else (the same prefix test rebaseArtifactPathsForRebind
+  // applies on save). Relative paths are never stale geometry here: they
+  // resolve against the current workspace and are owned by the
+  // relative→absolute escape hatch.
+  function pathIsRebindStale(sid, path) {
+    if (typeof path !== "string" || !isAbsPath(path)) return false;
+    const mapped = rebaseArtifactPathsForRebind(sid, [path]);
+    // Round-24 minor 14: the transform returns separator-NORMALIZED paths,
+    // so compare in the normalized domain — a raw entry with mixed or
+    // backslash separators would otherwise differ as a string and classify
+    // stale, letting a live same-basename entry take over inside the
+    // freshness window.
+    return Array.isArray(mapped) && normalizedPath(mapped[0]) !== normalizedPath(path);
+  }
+
+  // web+tauriArtifactTracker 共享（FE14 残余批：原 tauri artifact-tracker.js（经
+  // extractPatchHeaderPaths 助手）与 web bridge.js（内联同循环）逐字等价，正文取自
+  // web 内联形状；tauri 的助手随合并移除）
+  // biome-ignore lint/suspicious/noFunctionAssign: forwarder-dep routing reassigns the shared impl when the lane passes its own (see FORWARDER_DEP_NAMES)
+  function extractArtifactPaths(args) {
+    if (!args) return [];
+    if (typeof args === "string") {
+      try { args = JSON.parse(args); } catch { return []; }
+    }
+    const paths = [];
+    pushArtifactPath(paths, args.path || args.file_path || args.filename);
+    [args.replace, args.changes].forEach(function (changes) {
+      if (!Array.isArray(changes)) return;
+      changes.forEach(function (change) {
+        if (change && typeof change === "object") pushArtifactPath(paths, change.path || change.file_path || change.filename);
+      });
+    });
+    String(args.patch || "").split(/\r?\n/).forEach(function (line) {
+      // eslint-disable-next-line sonarjs/super-linear-regex -- input is split by line and line length is bounded by the patch header, so the backtracking upper bound is negligible
+      const custom = /^\*\*\* (?:Add|Update|Delete) File:\s*(.+?)\s*$/.exec(line);
+      if (custom) { pushArtifactPath(paths, custom[1]); return; }
+      // eslint-disable-next-line sonarjs/super-linear-regex -- input is split by line and line length is bounded by the patch header, so the backtracking upper bound is negligible
+      const unified = /^\+\+\+\s+(?:b\/)?(.+?)\s*$/.exec(line);
+      if (unified && unified[1] !== "/dev/null") pushArtifactPath(paths, unified[1]);
+    });
+    return paths;
+  }
+
+  // web+tauriArtifactTracker 共享（FE14 残余批：原 tauri artifact-tracker.js / web
+  // bridge.js 逐字等价（仅注释/换行差异），正文取自 tauri 侧注释版）
+  async function reconcileArtifacts(sid) {
+    if (!sid) return;
+    if (isScheduledRunSession(sid)) return;
+    try {
+      const files = await invoke("list_workspace_files", { sessionId: sid });
+      if (sid !== state.activeSessionId) return; // 已切走,放弃(避免写错 session)
+      const byName = {};
+      state.artifacts.forEach(function (a) { byName[basename(a.path)] = a; });
+      let added = false;
+      files.forEach(function (p) {
+        const bn = basename(p);
+        const ex = byName[bn];
+        // 已 present_artifact 过的成品在 saved.artifacts(ex 命中);扫盘只「新增」成品型文件,
+        // 不再把所有过程文件全扫进面板(修「飞书 CLI scratch 全暴露成产物」)。
+        if (!ex) {
+          if (!isDeliverable(p)) return;
+          const na = { path: p, basename: bn }; state.artifacts.push(na); byName[bn] = na; added = true;
+        }
+        else if (isAbsPath(p) && (!isAbsPath(ex.path) || (normalizedPath(ex.path) !== normalizedPath(p) && sessionRecentlyRebound(sid) && pathIsRebindStale(sid, ex.path)))) {
+          // Relative→absolute opens reliably; or stale absolute → live
+          // workspace file, matched by basename — ONLY for a session the
+          // rebind command just moved (the workspace_rebound mark, review
+          // #463 round-10 Major 2) AND only when the stored entry is real
+          // stale rebind geometry (its path sits under a chain from-prefix;
+          // round-24 minor 3: the mark alone let an unrelated live absolute
+          // entry whose basename collides be taken over and the wrong path
+          // persisted). After a folder rebind the persisted entry keeps the
+          // vanished root, and the relative→absolute escape hatch never
+          // fires for an already-absolute stale entry, so the
+          // freshness-windowed mark is what lets the reconcile heal it.
+          ex.path = p; added = true;
+        }
+      });
+      if (added) {
+        notify();
+        try { await invoke("save_session_artifacts", { id: sid, paths: rebaseArtifactPathsForRebind(sid, state.artifacts.map(function (a) { return a.path; })) }); } catch { /* disk-write failure must not block the frontend update */ }
+      }
+    } catch { /* workspace 不存在(新 session)等,忽略 */ }
+  }
+
+  // web+tauriChat 共享
+  function sessionMentionSplitter() {
+    return (typeof window !== "undefined") && window.__PINVOU_SESSION_MENTION__ &&
+      window.__PINVOU_SESSION_MENTION__.splitSessionMentionBlock;
+  }
+
+  // Shared by web + tauriChat. Composer restores (steer-failure, session-switch
+  // mid-send, materialize abort) hand text back to the user: the
+  // session-mention injection block is a machine contract and the chips were
+  // consumed by the send attempt, so the block is stripped on restore instead
+  // of leaking raw JSON into the input. One shared implementation for both
+  // platform lanes (round-8 minor 10 — the strip-on-restore rule used to live
+  // as two verbatim lane copies behind the window global); the splitter is
+  // still read lazily at call time because features publish it after the
+  // bridge scripts boot.
+  function stripMentionBlockForComposerRestore(text) {
+    const raw = String(text || "");
+    const splitMention = sessionMentionSplitter();
+    if (typeof splitMention !== "function") return raw;
+    const split = splitMention(raw);
+    // Gate on `matched`, not refs.length: a structurally valid block that
+    // parses to zero refs is still a block (the Rust titler and the bubble
+    // strip both treat it as one) — the restores must not hand the raw JSON
+    // contract back for it.
+    return split && split.matched ? split.text.trim() : raw;
+  }
+
+  // Shared by web + tauriChat. Block-aware part of queuedPayloadEnvelope: splits
+  // <block><body> user text against a payload that really carries the block
+  // at its head. Returns null when the shape does not apply (no parser,
+  // no refs, refs-only text, prefixed payload, ambiguous body anchor).
+  function blockAwarePayloadEnvelope(user, payload) {
+    const splitMention = sessionMentionSplitter();
+    if (typeof splitMention !== "function") return null;
+    const split = splitMention(user);
+    if (!split || !split.refs.length || !split.text) return null;
+    const blockText = user.slice(0, user.length - split.text.length);
+    // The block-aware shape only exists when the queued payload really
+    // carries the block at its head: a guide/scaffold-prefixed payload
+    // anchors the block later, and slicing from blockText.length then
+    // cuts into the middle of the original block's JSON (round-8 M2).
+    // The body anchor is the TRIMMED body — interior leading whitespace
+    // in the stored body survives the whole-string trim, so the
+    // untrimmed form never matched the payload's embed and made the
+    // queued edit deterministically impossible. Anything else falls
+    // back to the legacy refusal instead of a corrupt envelope.
+    const body = split.text.trim();
+    if (!body || !payload.startsWith(blockText)) return null;
+    // Provenance mark first (round-28 P2): scene sends wrap the body with the
+    // machine mark right after the block, so the body no longer follows the
+    // block directly and a short body that also occurs in the scene template
+    // fails the uniqueness check below. The mark pins the body boundary —
+    // anchor deterministically right after it and keep the mark in `before`
+    // so the rebuild re-wraps the edited body like the production entry.
+    const markedRest = payload.slice(blockText.length);
+    const strippedRest = sceneProvenanceMarkStripper();
+    const bareRest = typeof strippedRest === "function" ? strippedRest(markedRest) : markedRest;
+    if (bareRest !== markedRest && bareRest.startsWith(body)) {
+      const bodyStart = blockText.length + (markedRest.length - bareRest.length);
+      return {
+        blockPrefix: blockText,
+        before: payload.slice(blockText.length, bodyStart),
+        after: payload.slice(bodyStart + body.length),
+        blockAware: true,
+      };
+    }
+    // Anchor on the FIRST occurrence after the block, and only when it
+    // is unique — the legacy exact-match path refused ambiguous
+    // payloads, and a body string that also occurs inside the template
+    // scaffold would silently land the edit at the boilerplate spot.
+    const bodyIndex = payload.indexOf(body, blockText.length);
+    if (bodyIndex < blockText.length || payload.includes(body, bodyIndex + 1)) return null;
+    return {
+      blockPrefix: blockText,
+      before: payload.slice(blockText.length, bodyIndex),
+      after: payload.slice(bodyIndex + body.length),
+      blockAware: true,
+    };
+  }
+
+  // web+tauriChat 共享
+  // `head`（来源标记感知信封，见 provenanceAwarePayloadEnvelope）：载荷里排在
+  // 引用块之前的机器前缀（定时任务创建引导等），重建时原位保留。
+  function rebuiltQueuedFromEnvelope(envelope, userText) {
+    const raw = String(userText == null ? "" : userText);
+    if (envelope.blockAware) {
+      const splitMention = sessionMentionSplitter();
+      const split = typeof splitMention === "function" ? splitMention(raw) : null;
+      let block = "";
+      let body = raw;
+      if (split && split.matched) {
+        block = raw.slice(0, raw.length - split.text.length);
+        body = split.text;
+      }
+      return (envelope.head || "") + block + envelope.before + body + envelope.after;
+    }
+    return envelope.before + raw + envelope.after;
+  }
+
+  // web+tauriMonitor 共享
+  // The shared format-utils script is loaded statically; the inline fallbacks
+  // are verbatim copies of its bodies so the monitor never falls back to raw
+  // numbers when the shared script is missing.
+  const PinvouFU = window.PinvouFormatUtils || {};
+  const fmtMiB = PinvouFU.fmtMiB || function (mib) {
+    if (mib == null) return "—";
+    return mib >= 1024 ? (mib / 1024).toFixed(1) + " GB" : mib + " MB";
+  };
+  const fmtKiB = PinvouFU.fmtKiB || function (kib) {
+    if (kib == null) return "—";
+    if (kib >= 1024 * 1024) return (kib / 1024 / 1024).toFixed(1) + " GB";
+    if (kib >= 1024) return (kib / 1024).toFixed(0) + " MB";
+    return kib + " KB";
+  };
+  const fmtDuration = PinvouFU.fmtDuration || function (secs) { return secs == null ? "—" : String(secs); };
+  const fmtTok = PinvouFU.fmtTok || function (n) { return n == null ? "—" : String(n); };
+
+  // web+tauriMonitor 共享
+  function appQueueSnapshot() {
+    let waiting = state.queued ? state.queued.length : 0;
+    const busyMap = {};
+    for (const id in sessionStates.value) {
+      // biome-ignore lint/suspicious/noPrototypeBuiltins: Safari 14 is the floor and Object.hasOwn is unavailable; this call is already the safe form
+      if (!Object.prototype.hasOwnProperty.call(sessionStates.value, id)) continue;
+      if (id === state.activeSessionId) continue;
+      const buf = sessionStates.value[id] || {};
+      if (buf.busy) busyMap[id] = true;
+      if (Array.isArray(buf.queued)) waiting += buf.queued.length;
+    }
+    if (state.activeSessionId && state.busy) busyMap[state.activeSessionId] = true;
+    const running = Object.keys(busyMap).length;
+    return { running, waiting };
+  }
+
+  // web+tauriMonitor 共享
+  // MonitorView only consumes state.monitor._fmt (plus one level of vllmRaw
+  // nesting), so shallow equality means display equivalence. The poll runs
+  // once per second; when a snapshot is display-equivalent, skip the
+  // assignment + notify to avoid a full App re-render every second while the
+  // monitor page is open. Numeric values jitter naturally (cpu/gpu
+  // percentages etc.), so comparisons allow a 0.5 tolerance (prefer one
+  // extra notify over ever getting stuck); counters are mostly strings after
+  // toFixed/round and compare exactly. The page clock is driven by
+  // MonitorView's local 1s timer and does not depend on any poll-tick marker.
+  function monitorFmtEqual(prev, next) {
+    if (prev === next) return true;
+    if (!prev || !next) return false;
+    const numEq = function (a, b) {
+      if (a === b) return true;
+      return typeof a === "number" && typeof b === "number"
+        && Number.isFinite(a) && Number.isFinite(b)
+        && Math.abs(a - b) <= 0.5;
+    };
+    const keys = Object.keys(next);
+    if (keys.length !== Object.keys(prev).length) return false;
+    for (let i = 0; i < keys.length; i++) {
+      const key = keys[i];
+      const a = prev[key];
+      const b = next[key];
+      if (a && b && typeof a === "object" && typeof b === "object") {
+        const inner = Object.keys(b);
+        if (inner.length !== Object.keys(a).length) return false;
+        let same = true;
+        for (let j = 0; j < inner.length; j++) {
+          if (!numEq(a[inner[j]], b[inner[j]])) { same = false; break; }
+        }
+        if (!same) return false;
+        continue;
+      }
+      if (!numEq(a, b)) return false;
+    }
+    return true;
+  }
+
+  // web+tauriMonitor 共享
+  // eslint-disable-next-line sonarjs/cognitive-complexity -- legacy bridge; refactor tracked separately
+// biome-ignore lint/suspicious/noFunctionAssign: late-binding forwarder wiring reassigns the shared impl after lane wiring
+  async function pollMonitor() {
+    if (monitorPollInFlight.value) return;
+    monitorPollInFlight.value = true;
+    try {
+      const snap = await invoke("get_monitor_snapshot");
+      // The previous round errored → this round must notify once so the
+      // "read failed" banner switches back to the normal panel.
+      const hadMonitorError = !!state.monitorError;
+      state.monitorError = null;
+      // GPU util sliding window
+      if (snap.gpu) {
+        gpuUtilHistory.value.push(snap.gpu.utilization_pct);
+        if (gpuUtilHistory.value.length > 5) gpuUtilHistory.value.shift();
+        snap.gpu._utilMax = Math.max(...[0, ...gpuUtilHistory.value]);
+      }
+      // 监控页「后 4 项」累计指标：TTFT/TPS/tokens 来自 app 侧自测(snap.self_perf,
+      // 任何后端都有);KV 混合(本地 vLLM prefix_cache 优先,否则 usage 口径)。
+      // 按「清除统计」基准点换算成区间值后再格式化。
+      const sadj = adjustCounters(snap.self_perf, snap.vllm);
+      // KV 显示值:本地 vLLM 的 /metrics prefix_cache 优先,拿不到用 usage cache 口径(云端)。
+      const kvShown = sadj ? (sadj.vllmKvPct == null ? (sadj.selfKvPct == null ? null : sadj.selfKvPct)
+        : sadj.vllmKvPct) : null;
+      // Format values for display
+      const vllm = snap.vllm || null;
+      const metricsApplicable = vllm ? vllm.metrics_applicable !== false : false;
+      const metricUnavailableText = bt("metricUnavailable");
+      const targetKind = vllm && vllm.target_kind ? vllm.target_kind : "invalid";
+      const vllmDisplayModel = vllm ? (vllm.model || vllm.configured_model || "—") : "—";
+      const healthStatus = vllm && vllm.health_status ? vllm.health_status : (vllm ? "verified" : "offline");
+      const appQueue = appQueueSnapshot();
+      const cpu = snap.cpu || null;
+      const cpuUsage = cpu && typeof cpu.total_usage_pct === "number" && Number.isFinite(cpu.total_usage_pct)
+        ? Math.round(Math.max(0, Math.min(100, cpu.total_usage_pct)))
+        : null;
+      const computeName = snap.gpu ? snap.gpu.name : (cpu && cpu.name ? cpu.name : bt("gpuUnavailable"));
+      snap._fmt = {
+        gpuName: computeName,
+        cpuName: cpu && cpu.name ? cpu.name : "",
+        cpuAvailable: !!cpu,
+        computeAvailable: !!(snap.gpu || cpu),
+        computeName,
+        gpuVramPct: snap.gpu && snap.gpu.vram_total_mib > 0
+          ? Math.round(snap.gpu.vram_used_mib / snap.gpu.vram_total_mib * 100) : 0,
+        gpuUtilPct: snap.gpu ? snap.gpu._utilMax : 0,
+        processorUtilPct: cpuUsage == null
+          ? (snap.gpu && snap.gpu.processor_utilization_pct != null ? snap.gpu.processor_utilization_pct : 0)
+          : cpuUsage,
+        gpuSharedMemory: snap.gpu && snap.gpu.shared_memory_used_mib != null ? fmtMiB(snap.gpu.shared_memory_used_mib) : "—",
+        gpuTemp: snap.gpu && snap.gpu.temperature_c != null ? snap.gpu.temperature_c + "°C" : null,
+        gpuPower: snap.gpu && snap.gpu.power_w != null ? snap.gpu.power_w.toFixed(1) + " W" : null,
+        gpuAvailable: !!snap.gpu,
+        gpuHasVram: !!(snap.gpu && snap.gpu.vram_total_mib > 0),
+        ramTotal: snap.ram ? fmtKiB(snap.ram.total_kib) : "—",
+        ramPct: snap.ram && snap.ram.total_kib > 0 ? Math.round(snap.ram.used_kib / snap.ram.total_kib * 100) : 0,
+        ramUsedGiB: snap.ram ? (snap.ram.used_kib / 1024 / 1024).toFixed(1) : "—",
+        swapUsed: snap.ram ? fmtKiB(snap.ram.swap_used_kib) : "—",
+        swapTotal: snap.ram ? fmtKiB(snap.ram.swap_total_kib) : "—",
+        swapPct: snap.ram && snap.ram.swap_total_kib > 0 ? Math.round(snap.ram.swap_used_kib / snap.ram.swap_total_kib * 100) : 0,
+        vllmModel: vllmDisplayModel,
+        vllmHealthStatus: healthStatus,
+        vllmOnline: vllm ? ((targetKind === "local" || targetKind === "remote") && healthStatus === "verified" && (vllm.status === "ready" || vllm.status === "busy")) : false,
+        // 云端(remote)不做健康探测(无 auth 的 /v1/models 必 401)→ 不显示 OFFLINE。
+        // 暴露原始 kind 供前端判定(别比本地化 label)。
+        vllmIsRemote: targetKind === "remote",
+        vllmMaxLen: vllm ? (metricsApplicable ? (vllm.max_model_len || "—") : (vllm.max_model_len || metricUnavailableText)) : "—",
+        // 本地推理引擎(target_kind=local)且探测窗口 < 128k(131072):监控卡给告警。
+        // 云端(remote)/v1/models 不返回 max_model_len,自然不触发。传原始值供前端拼文案。
+        vllmQueue: appQueue.running + " / " + appQueue.waiting,
+        // TTFT/TPS/tokens 一律用 app 侧自测——任何后端(vLLM/LM Studio/Ollama/云端)都有值,
+        // 不再受 metricsApplicable 门控。KV 见 kvShown(本地 prefix_cache / 云端 usage 口径),
+        // 拿不到则 "—"。队列仍归 vLLM(见 vllmQueue)。
+        vllmKv: kvShown == null ? "0%" : kvShown.toFixed(1) + "%",
+        vllmKvHasData: kvShown != null,
+        vllmTtft: sadj && sadj.ttft_count > 0
+          ? (sadj.ttft_sum_s / sadj.ttft_count).toFixed(2) + " s" : "—",
+        vllmTps: sadj && sadj.tps_time_s > 0
+          ? (sadj.tps_tokens / sadj.tps_time_s).toFixed(1) + " tok/s" : "—",
+        vllmTokTotal: sadj
+          ? fmtTok(sadj.gen) + " / " + fmtTok(sadj.prompt) : "—",
+        // 区间原始数值（已扣基准），供前端「长按清除」的数字归零插值动画用。
+        vllmRaw: sadj ? {
+          kvPct: kvShown,
+          ttftS: sadj.ttft_count > 0 ? sadj.ttft_sum_s / sadj.ttft_count : null,
+          tps: sadj.tps_time_s > 0 ? sadj.tps_tokens / sadj.tps_time_s : null,
+          gen: sadj.gen == null ? null : sadj.gen,
+          prompt: sadj.prompt == null ? null : sadj.prompt,
+        } : null,
+        appVersion: snap.app ? snap.app.pinvou3_version + bt("betaVersionSuffix") : "—",
+        uptime: snap.app ? fmtDuration(snap.app.session_uptime_secs) : "—",
+      };
+      if (snap.vllm && snap.vllm.max_model_len) {
+        state.tokens.max = snap.vllm.max_model_len;
+      }
+      // Display-equivalent snapshots neither overwrite state.monitor nor
+      // notify (must send on the first frame or after an errored round).
+      const prevFmt = state.monitor && state.monitor._fmt;
+      if (hadMonitorError || !prevFmt || !monitorFmtEqual(prevFmt, snap._fmt)) {
+        state.monitor = snap;
+        notify();
+      }
+    } catch (e) {
+      const message = e && e.message ? e.message : String(e || "monitor poll failed");
+      // Same-message guard: the monitor channel polls at 1 Hz, so re-writing
+      // state + notify on every failed tick re-renders the whole App tree each
+      // second while the failure persists (console.warn spams likewise). Mirror
+      // the device channel's discipline: identical consecutive failures stay
+      // silent; only the first failure or a changed message notifies.
+      if (state.monitorError !== message) {
+        state.monitorError = message;
+        console.warn("monitor poll failed", e);
+        notify();
+      }
+    } finally {
+      monitorPollInFlight.value = false;
+    }
+  }
+
+  // web+tauriSettings 共享
+  let modelConfigurationReadSequence = 0;
+  async function loadEffectiveModelConfig(sessionId) {
+    const seq = ++modelConfigurationReadSequence;
+    const requestedSessionId = arguments.length ? (sessionId || null) : (state.activeSessionId || null);
+    const read = beginModelRead(state, requestedSessionId);
+    try {
+      const config = await invoke("get_effective_model_config", { sessionId: requestedSessionId });
+      // 双守卫并存（合并保全双方）：main #2495 的读取序号拦住同会话内的
+      // 迟到响应；本 PR 的 beginModelRead 纪元进一步覆盖会话切换与选择
+      // 变化。任一失配都不得覆盖当前覆盖层状态。
+      if (seq !== modelConfigurationReadSequence || !read.configIsCurrent()) return false;
+      state.effectiveModelConfig = config;
+    } catch {
+      if (seq !== modelConfigurationReadSequence || !read.configIsCurrent()) return false;
+      // A transport failure does not replace an authoritative config snapshot.
+      return false;
+    }
+    notify();
+    return true;
+  }
+
+  // web+tauriInteraction 共享（FE14 残余批：原 tauri interaction.js / web bridge.js
+  // 逐字镜像，正文取自 web 侧）
+  async function toggleSuperPerm() {
+    const target = !state.superPermEnabled;
+    try {
+      state.superPermEnabled = !!(await invoke("set_super_permission", { enabled: target }));
+      addSystemItem(state.superPermEnabled
+        ? bt("superOn")
+        : bt("superOff"));
+      notify();
+      return { ok: state.superPermEnabled === target, enabled: state.superPermEnabled };
+    } catch (e) {
+      addSystemItem("⚠️ " + e);
+      try { state.superPermEnabled = !!(await invoke("get_super_permission_status")); } catch { /* on query failure, treat as not enabled */ }
+      notify();
+      return { ok: false, enabled: state.superPermEnabled, error: String(e) };
+    }
+  }
+
+  // web+tauriMemory 共享
+  function applyMemoryOverview(overview) {
+    const previous = state.memory || {};
+    const sourceStates = overview && overview.sources || {};
+    // stateKey:后端 source 名与前端 state 字段名通常一致,但 snapshot 源对应
+    // state.memory.snapshot_path,两者不同;保留上次值时按 state 字段名查找。
+    function sourceValue(source, value, fallback, stateKey) {
+      const status = sourceStates[source];
+      if (status && status.available === false) {
+        const key = stateKey || source;
+        // biome-ignore lint/suspicious/noPrototypeBuiltins: Safari 14 is the floor and Object.hasOwn is unavailable; this call is already the safe form
+        return Object.prototype.hasOwnProperty.call(previous, key) ? previous[key] : fallback;
+      }
+      return value;
+    }
+    state.memory = {
+      loading: false,
+      error: null,
+      profile: sourceValue("profile", overview && overview.profile || null, null),
+      preferences: sourceValue("preferences", overview && Array.isArray(overview.preferences) ? overview.preferences : [], []),
+      work_context: sourceValue("work_context", overview && Array.isArray(overview.work_context) ? overview.work_context : [], []),
+      current_focus: sourceValue("current_focus", overview && Array.isArray(overview.current_focus) ? overview.current_focus : [], []),
+      recent_activity: sourceValue("recent_activity", overview && Array.isArray(overview.recent_activity) ? overview.recent_activity : [], []),
+      pending: sourceValue("pending", overview && Array.isArray(overview.pending) ? overview.pending : [], []),
+      runtime: sourceValue("runtime", overview && overview.runtime || null, null),
+      snapshot_path: sourceValue("snapshot", overview && overview.snapshot_path || "", "", "snapshot_path"),
+      warnings: orderedMemoryWarnings(overview && overview.warnings),
+      sources: sourceStates,
+    };
+  }
+
+  // web+tauriMemory 共享
+  // 记忆面板混合两类数据：runtime 按 session 分文件，profile/preferences/
+  // pending 等为全局单文件(见后端 paths.rs)。加载仍必须带归属+序号校验：
+  // await 挂起期间切会话或再次加载，旧响应返回后不得覆盖当前显示(尤其
+  // runtime 属于别的会话)，也不得把候选卡 rehydrate 进当前对话流(串台)。
+  // 任何新加载都会递增序号使在途读取作废(审计)。
+// biome-ignore lint/suspicious/noFunctionAssign: late-binding forwarder wiring reassigns the shared impl after lane wiring
+  async function loadMemoryOverview(options) {
+    if (!invoke) return null;
+    options = options || {};
+    const sid = state.activeSessionId;
+    const seq = ++memoryOverviewSeq.value;
+    state.memory = Object.assign({}, state.memory, { loading: true, error: null });
+    notify();
+    try {
+      // invoke 形状保持原样（协议指纹按文本计算）；发起瞬间 activeSessionId === sid。
+      const overview = await invoke("get_memory_overview", { sessionId: state.activeSessionId });
+      if (sid !== state.activeSessionId || seq !== memoryOverviewSeq.value) return discardStaleLoad(seq);
+      applyMemoryOverview(overview);
+      if (options.rehydratePending) rehydratePendingMemoryCandidates(overview);
+      notify();
+      return overview;
+    } catch (e) {
+      if (sid !== state.activeSessionId || seq !== memoryOverviewSeq.value) return discardStaleLoad(seq);
+      state.memory = Object.assign({}, state.memory, { loading: false, error: String(e) });
+      notify();
+      return null;
+    }
+  }
+
+  // web+tauriMemory 共享
+  async function updateMemoryItem(kind, id, patch) {
+    if (!id || !invoke) return null;
+    const sid = state.activeSessionId; // same as saveMemoryProfilePatch: after switching away, never write to B's panel (audit follow-up)
+    try {
+      const command = kind === "preference" ? "update_memory_preference"
+        : kind === "work_context" ? "update_work_context_memory"
+        : (kind === "current_focus" || kind === "recent_activity") ? "update_timed_memory"
+        : null;
+      if (!command) return null;
+      const args = { id, patch: patch || {}, sessionId: state.activeSessionId };
+      if (command === "update_timed_memory") args.kind = kind;
+      const res = await invoke(command, args);
+      if (sid === state.activeSessionId) {
+        applyMemoryWriteState(res, function (next, value) {
+          if (!value) return;
+          const source = kind === "preference" ? "preferences" : kind;
+          next[source] = upsertMemoryValue(next[source], value, id);
+        });
+      }
+      await loadMemoryOverview();
+      return res && res.value;
+    } catch (e) {
+      if (sid === state.activeSessionId) {
+        state.memory = Object.assign({}, state.memory, { error: String(e) });
+        notify();
+      }
+      throw e;
+    }
+  }
+
+  // web+tauriMemory 共享
+  async function deleteMemoryItem(kind, id) {
+    if (!id || !invoke) return false;
+    const sid = state.activeSessionId; // same as saveMemoryProfilePatch: after switching away, never write to B's panel (audit follow-up)
+    try {
+      const command = kind === "preference" ? "delete_memory_preference"
+        : kind === "work_context" ? "delete_work_context_memory"
+        : (kind === "current_focus" || kind === "recent_activity") ? "delete_timed_memory"
+        : null;
+      if (!command) return false;
+      const args = { id, sessionId: state.activeSessionId };
+      if (command === "delete_timed_memory") args.kind = kind;
+      const res = await invoke(command, args);
+      if (sid === state.activeSessionId) {
+        applyMemoryWriteState(res, function (next, changed) {
+          if (!changed) return;
+          const source = kind === "preference" ? "preferences" : kind;
+          next[source] = (next[source] || []).filter(function (item) { return item.id !== id; });
+        });
+      }
+      await loadMemoryOverview();
+      return !!(res && res.value);
+    } catch (e) {
+      if (sid === state.activeSessionId) {
+        state.memory = Object.assign({}, state.memory, { error: String(e) });
+        notify();
+      }
+      throw e;
+    }
+  }
+
+  // candidateCardPatcher = lane 的 patchItemByIdFor（deps 以非碰撞名注入，
+  // 生产路径两侧分别是 tauriInteraction/web 的原实现——与 auxChatDispatch 同一
+  // 注入范式，测试桩也得以保留观测点）。
+  // web+tauriMemory 共享（F-XT7-6：confirm/ignore/never 是同一个可参数化流程，
+  // 两侧各留三个 2 行包装；bodies 原为 ×3×2 lanes 近逐字副本）。
+  async function resolveMemoryCandidate(command, args, chatItemId, statusLabel, errorKey) {
+    if (!args || !args.id) return;
+    const sid = state.activeSessionId; // captured at entry: both the candidate-card patch and panel writes route back to the originating session (audit follow-up)
+    try {
+      const result = await invoke(command, args);
+      if (sid === state.activeSessionId) {
+        applyMemoryWriteState(result, function (next) {
+          next.pending = (next.pending || []).filter(function (item) { return item.id !== args.id; });
+        });
+      }
+      // patch 必须按发起会话路由(而非当前显示)：切走后写 B 的 chatItems 是
+      // no-op，A 的候选卡会永远停留在"可点击未决"态，切回再点会二次提交。
+      if (chatItemId) candidateCardPatcher(sid, chatItemId, { resolved: true, statusLabel });
+      await loadMemoryOverview();
+      notify();
+    } catch (e) {
+      if (sid === state.activeSessionId) addSystemItem(bt(errorKey) + e);
+    }
+  }
+
+  // web+tauriArtifacts 共享（FE14 残余批：原 tauri artifacts.js / web bridge.js 逐字镜像；
+  // artifactInfo 由两条 lane 传入各自实现——web 的签名多一个 sessionId 定位参数，
+  // tauri 的实现忽略多余实参，故共享正文统一用双参调用形态）
+  async function listDeliverableIndex() {
+    // Wire-shape compatibility (round-9 review): the rich
+    // DeliverableIndex { rows, skipped } lives on the separately negotiated
+    // list_deliverable_index_v2 (round-4 review), advertised to web
+    // clients through the desktop capability snapshot — the remote-control
+    // web dist is deployed independently of the installed desktop, so the
+    // unversioned command must keep its legacy bare-array contract for
+    // dists that predate v2. Lanes without a negotiated command set (the
+    // version-locked desktop webview) bind no hasCommand and read as
+    // v2-capable; the web lane passes its canInvoke so an older desktop is
+    // served the legacy command instead. A rejected invoke on v2 is the
+    // TOTAL-failure signal (sessions root unreadable, transport down) and
+    // must propagate to the caller: the Knowledge panel renders an error
+    // over its last successful table — swallowing it into
+    // { rows: [], skipped: [] } made an unreadable root read as a clean
+    // empty index (round-7 review P2). The accept-both normalization below
+    // keeps the merge correct even if the capability snapshot and the
+    // desktop disagree (the legacy-array side degrades skipped to []).
+    const wantsSkipped =
+      typeof hasCommand !== "function" || hasCommand("list_deliverable_index_v2");
+    const raw = await invoke(wantsSkipped ? "list_deliverable_index_v2" : "list_deliverable_index");
+    const legacyArray = Array.isArray(raw);
+    const disk = legacyArray ? raw : (raw && Array.isArray(raw.rows) ? raw.rows : []);
+    const skipped = legacyArray ? [] : (raw && Array.isArray(raw.skipped) ? raw.skipped : []);
+    const byPath = {};
+    disk.forEach(function (x) { if (x && x.path) byPath[x.path] = x; });
+    const mem = currentMemoryArtifacts().filter(function (x) { return x.path && !byPath[x.path]; });
+    const hydrated = await Promise.all(mem.map(async function (x) {
+      let path = x.path;
+      if (!isAbsPath(path) && x.sessionId) {
+        try {
+          const ws = await invoke("list_workspace_files", { sessionId: x.sessionId });
+          const bn = basename(path);
+          const resolved = (ws || []).find(function (p) { return basename(p) === bn; });
+          if (resolved) path = resolved;
+        } catch { /* on parse failure, keep the original path */ }
+      }
+      let info = null;
+      try { info = await artifactInfo(path, x.sessionId); } catch { /* missing info degrades to no-details */ }
+      const ext = (String(path).split(".").pop() || "").toLowerCase();
+      return {
+        name: x.name || basename(path),
+        path,
+        ext,
+        category: deliverableCategory(path),
+        sessionId: x.sessionId || "",
+        source: x.source || sessionTitleById(x.sessionId) || "",
+        mtime: info && info.modified ? info.modified : 0,
+        size: info && info.size ? info.size : 0,
+      };
+    }));
+    hydrated.forEach(function (x) { if (x && x.path) byPath[x.path] = x; });
+    const rows = Object.keys(byPath).map(function (p) { return byPath[p]; }).sort(function (a, b) {
+      return (b.mtime || 0) - (a.mtime || 0) || String(a.name || "").localeCompare(String(b.name || ""));
+    });
+    return { rows, skipped };
+  }
+
+  // web+tauriPersonas 共享
+  // 给当前 session 加持一张专家面具。后端存 persona_id + 每 turn 注入人设;
+  // 前端记 activePersona(挂件) + 发一条系统消息播报。
+  async function equipPersona(personaId) {
+    if (!state.activeSessionId) {
+      // 草稿态加卡 → 先物化 session(lazy session)。用返回值判空：切走场景
+      // ensureSession 返回 null 但 activeSessionId 非空，会把卡加进新会话。
+      const materialized = await ensureSession();
+      if (!materialized) return; // 物化失败/切走,放弃
+    }
+    // 入口捕获触发会话：await 期间用户可能切走，UI 写入不得落进别的会话
+    // （错误会话被重命名/插卡是持久化污染，不可自愈）。后端已按发起会话
+    // 定向；切走后放弃前端播报，挂件靠 syncActivePersona 恢复（审计）。
+    const sid = state.activeSessionId;
+    try {
+      // invoke 形状保持原样（协议指纹按文本计算）；发起瞬间 activeSessionId === sid。
+      const card = await invoke("equip_persona", { sessionId: state.activeSessionId, personaId });
+      if (deletedPersonaIds.value.has(personaId)) return null;
+      lastEquippedSid.value = sid; // 成功加持的目标会话(即使已切走)：供紧随其后的引导卡定向(审计补充)
+      if (sid !== state.activeSessionId) return card; // 已切走：不写当前显示
+      // 标题仍是默认占位(三语哨兵,见 isDefaultChatTitle)→ 用卡牌名命名(无论草稿态物化还是遗留空会话;
+      // 用户已主动改名 / 已被首条消息命名的会话不动)。决策:卡牌优先于首条消息。
+      const m = state.sessions.find(function (s) { return s.id === sid; });
+      // 标题还是默认值 / 仍是有效卡牌占位(换卡场景)→ 用(新)卡牌名命名,并标记为占位。
+      // 占位名会被首条用户消息覆盖(见 persistMessages*)。占位资格绑定实际写入的
+      // 卡牌标题（2026-11-27 评审 P2）：布尔标记无法区分「仍是本端卡牌占位」与
+      // 「他端已手工改名后遗留的陈旧标记」——换卡会把手工命名顶回卡名。只有
+      // 缓存标题仍等于标记值时才视为有效占位。
+      if (m && (isDefaultChatTitle(m.title) || personaPlaceholderTitles.value[sid] === m.title)) {
+        const newTitle = personaName(card);
+        if (newTitle) {
+          // 条件写（2026-11-27 评审 P2）：以入口检查到的标题为期望值做 CAS——
+          // 检查与落笔之间另一端的手工改名/已保存题名不被卡名覆盖；CAS 失败
+          // 不落卡名、不标占位（持久真值优先）。
+          let landed = true;
+          try { landed = await invoke("rename_session", { id: sid, title: newTitle, expectedTitle: m.title }); } catch { landed = false; /* rename failure does not affect local display */ }
+          if (landed !== false) {
+            if (sid !== state.activeSessionId) return card; // rename 挂起期间切走:放弃后续 UI 写入(审计补充)
+            m.title = newTitle;
+            personaPlaceholderTitles.value[sid] = newTitle; // 记录卡名值,占位资格凭它判定
+          }
+        }
+      }
+      // 2026-11-27 评审 P2：改名 CAS 等待期间切走时，false/异常路径绕过了上方
+      // 的发起会话复核——所有结果在继续 UI/事件写入前统一复核，卡牌播报与
+      // 时间线事件只落发起会话（切走后放弃前端写入，挂件靠 syncActivePersona
+      // 恢复，与入口审计口径一致）。
+      if (sid !== state.activeSessionId) return card;
+      // 同 session 换了一张不同的卡 → 先弹一条"已卸下旧专家",再弹新加持。
+      // 旧专家在写点复核而非入口捕获：同会话快速连续换卡时,入口值可能已被
+      // 上一次 equip 的权威写覆盖,陈旧值会播报错误的"已卸下"(二审补充)。
+      if (deletedPersonaIds.value.has(personaId)) return null;
+      const prev = state.activePersona;
+      if (prev && prev.id !== card.id) {
+        addChatItem({ type: "system", text: bt("personaUnequipped") + personaName(prev), time: timeStr() });
+        recordPersonaEvent({ kind: "unequip", name: personaName(prev) });
+      }
+      personaSyncSeq.value++; // 权威写前 bump：作废在途 syncActivePersona 的旧快照(审计补充)
+      state.activePersona = card;
+      addChatItem({ type: "persona_equip", card, time: timeStr() });
+      recordPersonaEvent({ kind: "equip", card });
+      notify();
+      return card;
+    } catch (e) {
+      // 失败也守住归属：失败气泡只落发起会话,不得插进 await 窗口内切到的
+      // 会话(addSystemItem 随消息流持久化);同时作废 lastEquippedSid——失败
+      // equip 后紧随的引导卡不得回退定向到历史成功 equip 的无关会话(二审补充)。
+      lastEquippedSid.value = null;
+      if (sid === state.activeSessionId) addSystemItem(bt("equipFailed") + e);
+      return null;
+    }
+  }
+
   // web+tauriVoice 共享（FE14 wave 4：voice-operation 状态机块；voiceOperations
   // Map 由各 lane 持有、以 deps 注入，Map 方法可变引用共享、从不整体重赋值）
   // Operation ownership outlives the recording/UI. Async writeback and chat admission
@@ -5251,6 +5749,7 @@
   // ── Pinvou v4 召唤式检阅:Boss 主动呼叫,审当前 session 前面的工作 ──
   // 纯召唤、不替 Boss 决策。
   // 审查卡进 chatItems(当前会话可见);跨会话持久化(进 messages/独立存储)是后续增强。
+// biome-ignore lint/suspicious/noFunctionAssign: late-binding forwarder wiring reassigns the shared impl after lane wiring
   async function summonPinvou(focus, mode) {
     if (!state.activeSessionId) { addSystemItem(bt("summonNeedsSession")); return; }
     if (state.pinvouSummoning) return;
@@ -5343,66 +5842,6 @@
     if (parts.length && reviewSid && state.activeSessionId === reviewSid) sendMessage(parts.join("\n"), { pinvouTransfer: isWu ? "悟" : "品" });
   }
 
-  // web:158313+tauriSessions:47342 共享
-  function interruptedDisplayRange(item) {
-      if (!item || item.interruptedDisplayOnly !== true) return null;
-      let anchorIndex = -1;
-      let nextUserIndex = -1;
-      const afterMessageIndex = Number(item.afterMessageIndex);
-      if (Number.isFinite(afterMessageIndex) && afterMessageIndex >= 0) {
-        for (let index = 0; index < state.chatItems.length; index++) {
-          const candidate = state.chatItems[index];
-          if (!candidate || candidate.type !== "user") continue;
-          const candidateMessageIndex = Number(candidate.messageIndex);
-          if (candidateMessageIndex === afterMessageIndex) anchorIndex = index;
-          else if (anchorIndex >= 0 && candidateMessageIndex > afterMessageIndex) {
-            nextUserIndex = index;
-            break;
-          }
-        }
-      }
-      const afterUserOrdinal = Number(item.afterUserOrdinal);
-      if (anchorIndex < 0 && Number.isSafeInteger(afterUserOrdinal) && afterUserOrdinal >= 0) {
-        let userOrdinal = -1;
-        for (let fallbackIndex = 0; fallbackIndex < state.chatItems.length; fallbackIndex++) {
-          const fallback = state.chatItems[fallbackIndex];
-          if (!fallback || fallback.type !== "user") continue;
-          userOrdinal += 1;
-          if (userOrdinal === afterUserOrdinal) anchorIndex = fallbackIndex;
-          else if (userOrdinal > afterUserOrdinal) {
-            nextUserIndex = fallbackIndex;
-            break;
-          }
-        }
-      }
-      if (anchorIndex < 0) {
-        return { start: state.chatItems.length, end: state.chatItems.length };
-      }
-      return {
-        start: anchorIndex + 1,
-        end: nextUserIndex >= 0 ? nextUserIndex : state.chatItems.length,
-      };
-    }
-
-  // web:189622+tauriMain:99856 共享
-  function emitPersonaAt(atOrAfter, isTail) {
-      for (let k = 0; k < pe.length; k++) {
-        const ev = pe[k];
-        if (isTail ? (ev.pos < atOrAfter) : (ev.pos !== atOrAfter)) continue;
-        if (ev.kind === "equip" && ev.card) addChatItem({ type: "persona_equip", card: ev.card, time: "" });
-        else if (ev.kind === "unequip") addChatItem({ type: "system", text: bt("personaUnequipped") + (ev.name || ""), time: "" });
-        else if (ev.kind === "card_creator_intro") addChatItem({ type: "card_creator_intro", time: "" });
-      }
-    }
-
-  // web:247496+tauriChat:31666 共享
-  function restoreUiTurnState(consumed) {
-      if (!consumed || state.activeSessionId !== sid.value) return;
-      state.scheduledTaskPendingGuide = consumed.scheduledTaskPendingGuide;
-      state.scheduledTaskCreationSessionId = consumed.scheduledTaskCreationSessionId;
-      state.activeSkill = consumed.activeSkill;
-    }
-
   // auxChat cluster (round-31 M7): the aux bridge domain previously existed
   // twice — platform/tauri/bridge/aux-chat.js and platform/web/bridge.js
   // (~60 logic lines with only ~3 differing). The function bodies come from
@@ -5422,9 +5861,11 @@
   function auxChatIsAuxSession(id) {
     return typeof id === "string" && id.indexOf("aux-") === 0;
   }
+
   function auxChatEmptySnapshot() {
     return { chatItems: [], busy: false, queued: [] };
   }
+
   async function auxChatEnsure(taskId) {
     const task = String(taskId || "").trim();
     if (!task) throw new Error(bt("targetSessionMissing"));
@@ -5436,6 +5877,7 @@
     await ensureSessionBufferLoaded(auxId);
     return auxId;
   }
+
   async function auxChatSend(auxId, text) {
     const sid = String(auxId || "").trim();
     const message = String(text || "").trim();
@@ -5452,6 +5894,7 @@
     // web_access_chat + attachmentHandles),lane 以 auxChatDispatch 传入。
     return auxChatDispatch(sid, message);
   }
+
   // Synchronous snapshot: when not loaded (no buffer) returns an empty
   // structure — never throws and never triggers a load. Items are shallow-
   // copied one by one: streaming deltas mutate buffer items in place (the
@@ -5464,6 +5907,7 @@
       return item && typeof item === "object" ? Object.assign({}, item) : item;
     });
   }
+
   function auxChatSnapshot(auxId) {
     const sid = String(auxId || "").trim();
     if (!sid) return auxChatEmptySnapshot();
@@ -5487,6 +5931,7 @@
       queued: auxChatSnapshotItems(buf.queued),
     };
   }
+
   // Atomic restart (M6): one backend command discards the old aux session
   // (gated against its turns) and creates the fresh one — no two-invoke
   // window for an orphaned discard to land in. The aux id is derived
@@ -5568,6 +6013,7 @@
     let userItemIndex = -1;
     let afterMessageIndex = -1;
     let afterUserOrdinal = -1;
+    let afterUserText = "";
     for (let index = 0; index < state.chatItems.length; index++) {
       const candidate = state.chatItems[index];
       if (!candidate || candidate.type !== "user") continue;
@@ -5577,6 +6023,7 @@
       if (Number.isFinite(Number(candidate.messageIndex))) {
         afterMessageIndex = Number(candidate.messageIndex);
       }
+      afterUserText = String(candidate.text || candidate.html || "");
     }
     // 没有任何 user 气泡时无法锚定轮次;若把全部历史 assistant 项都标记为
     // 仅展示,下次权威重载会在末尾追加整段历史的重复副本。此时放弃保留,
@@ -5586,12 +6033,22 @@
       pendingAssistantBlocks.value = [];
       return;
     }
+    // ordinal 只有当前工作集确认含完整历史前缀（loadedFromDisk 经
+    // loadWorkingSetFrom 镜像到 workingSetFromDisk）才可跨权威重放比较：
+    // 后台局部缓冲（典型：Web 尚未加载会话历史就收到远端准入，缓冲里唯一
+    // 的用户气泡序号为 0）的序号是局部视图序号，完整重放后同一序号指向
+    // 最早的历史轮——落账会把中断尾部解析进旧轮。未确认前缀时记 -1：
+    // 重放对账（interruptedDisplayRange）失去序号核验腿后只剩锚文本，
+    // 而纯文本不构成定位依据（#2866 评审三轮反例②），保留条目将被整体
+    // 丢弃——宁可丢尾部，不可错归轮次。
+    const ordinalCrossReplayTrustworthy = state.workingSetFromDisk === true;
     for (let itemIndex = userItemIndex + 1; itemIndex < state.chatItems.length; itemIndex++) {
       const item = state.chatItems[itemIndex];
       if (!item || item.type !== "assistant" || !item.html) continue;
       item.interruptedDisplayOnly = true;
       item.afterMessageIndex = afterMessageIndex;
-      item.afterUserOrdinal = afterUserOrdinal;
+      item.afterUserOrdinal = ordinalCrossReplayTrustworthy ? afterUserOrdinal : -1;
+      item.afterUserText = afterUserText;
     }
     pendingAssistantText.value = "";
     pendingAssistantBlocks.value = [];
@@ -5646,6 +6103,7 @@
       pendingAssistantBlocks.value = [];
     }
   }
+
 
   // web+tauriMain 共享（FE14 wave 5：rerenderFromMessages 共享核心）。
   // 重放主体两侧逐字一致；仅剩的 lane 差异点全部经 lane hooks 注入：
@@ -5774,6 +6232,9 @@
     // window.__PINVOU_SCENE_PAYLOAD__，见 scenePayloadSplitter）；features 未装载时
     // 为 null，落盘文本照旧。
     const splitScenePayload = scenePayloadSplitter();
+    // 解包正文头部的来源标记是机器契约（发送路径写入，2026-11-28 评审 P3），
+    // 气泡只显示原文；features 未装载时按未剥处理（与未装载解包器一致）。
+    const stripSceneProvenanceMark = sceneProvenanceMarkStripper();
     for (let mi = 0; mi < state.messages.length; mi++) {
       lane.emitPersonaAt(mi, false); // 该消息之前发生的卡牌事件先插
       const m = state.messages[mi];
@@ -5797,7 +6258,8 @@
         // 整段场景提示词（载荷互逆解析见 scenePayloadSplitter）。
         const sidecarScene = pinvouSceneForMessagePos(mi);
         const sceneSplit = utext && splitScenePayload ? splitScenePayload(utext, sidecarScene) : null;
-        const userText = sceneSplit ? sceneSplit.text : utext;
+        const sceneText = sceneSplit ? sceneSplit.text : utext;
+        const userText = sceneSplit && stripSceneProvenanceMark ? stripSceneProvenanceMark(sceneText) : sceneText;
         if (userText) {
           // pinvouTransfer 是展示层标记、不在 messages → rerender 从转交固定措辞还原品/悟样式
           // 引擎 <context_update> 运行时消息（pinned 上下文漂移）按底座 era
@@ -5984,13 +6446,14 @@
         addChatItem({ type: "assistant", text: textBuf, html: lane.renderMarkdown(textBuf), time: "", streaming: false });
       }
       // 本条 assistant 消息用过 plan 工具 → 还原一张只读历史方案卡
-      if (!(sawPlanTool && (planSnap || todosSnap))) continue;
-      const snaps = { plan: planSnap, todos: todosSnap };
-      addChatItem({
-        type: "plan_card", plan: planSnap, todos: todosSnap,
-        planMarkdown: composePlanMarkdown(snaps),
-        cardState: "frozen", resolved: true, statusLabel: bt("planHistorical"), time: "",
-      });
+      if (sawPlanTool && (planSnap || todosSnap)) {
+        const snaps = { plan: planSnap, todos: todosSnap };
+        addChatItem({
+          type: "plan_card", plan: planSnap, todos: todosSnap,
+          planMarkdown: composePlanMarkdown(snaps),
+          cardState: "frozen", resolved: true, statusLabel: bt("planHistorical"), time: "",
+        });
+      }
     }
     // 尾随余数回种（tauri lane 实现；web lane 未实现钩子时保持原状——
     // web 车道不提供 fork 入口，序号不下发无消费方）。
@@ -6005,6 +6468,9 @@
   function liveChatItemKeptForHydration(item) {
     if (!item || item.type === "user") return false;
     if (item.type === "assistant") return item.interruptedDisplayOnly === true;
+    // 空 reasoning（流式起始边界落下的空壳）在权威重放里没有对应物
+    // （重放跳过空 thinking），保留只会在末尾多出一张「思考完成 0秒」空壳卡。
+    if (item.type === "reasoning") return !!String(item.text || "").trim();
     if (item.turnErrorNotice && !item.legacyConversationOnly) return false;
     // 后台 Shell 在 chat:done 后仍继续运行；持久化 transcript 只有工具结果文本，
     // 没有 taskId/background/liveOutput，权威重载时必须保留实时卡片并按 toolId 合并。
@@ -6102,6 +6568,8 @@
 
   // lane 转发优先：以下名字在部分 lane 会以 deps（lane 内转发函数）传入；
   // 有传入时保持合并前的解析路径（转发到原 cluster 实例），未传入时用上方共享实现。
+  // 注：freshBuffer 等 9 个名字是 T0-a 保守扩展——官方 lane 仍以 deps 传入这些 lane 本地实现，
+  // 先按 forwarder 保持合并前解析路径；T0-c lane 壳化后可收缩回上游 23 名单。
   const FORWARDER_DEP_NAMES = [
     "startThinking",
     "getBuffer",
@@ -6127,6 +6595,15 @@
     "userMessageDisplayText",
     "extractArtifactPaths",
     "isScheduledRunSession",
+    "freshBuffer",
+    "messageHasToolBlock",
+    "hydratedMessageKey",
+    "loadWorkingSetFrom",
+    "saveWorkingSetTo",
+    "summonPinvou",
+    "parseToolResultPayload",
+    "pollMonitor",
+    "loadMemoryOverview",
   ];
   /* eslint-disable no-func-assign -- 转发函数优先：按 lane 传入值重新指向函数声明绑定，保持合并前解析路径 */
   const forwarderSetters = {
@@ -6154,13 +6631,22 @@
     userMessageDisplayText(v) { userMessageDisplayText = v; },
     extractArtifactPaths(v) { extractArtifactPaths = v; },
     isScheduledRunSession(v) { isScheduledRunSession = v; },
+    freshBuffer(v) { freshBuffer = v; },
+    messageHasToolBlock(v) { messageHasToolBlock = v; },
+    hydratedMessageKey(v) { hydratedMessageKey = v; },
+    loadWorkingSetFrom(v) { loadWorkingSetFrom = v; },
+    saveWorkingSetTo(v) { saveWorkingSetTo = v; },
+    summonPinvou(v) { summonPinvou = v; },
+    parseToolResultPayload(v) { parseToolResultPayload = v; },
+    pollMonitor(v) { pollMonitor = v; },
+    loadMemoryOverview(v) { loadMemoryOverview = v; },
   };
   /* eslint-enable no-func-assign */
   for (const name of FORWARDER_DEP_NAMES) {
     if (deps[name] !== undefined) forwarderSetters[name](deps[name]);
   }
 
-    return {bt, textMatchesBtKey, isDefaultChatTitle, authoritySyncBufferSnapshot, normalizePinvouScene, pinvouSceneStorageKey, normalizePinvouSceneEvents, loadPinvouSceneEventsForSession, savePinvouSceneEventsForSession, recordPinvouSceneForMessage, pinvouSceneForMessagePos, getBuffer, freshBuffer, stashEvictedSessionDraft, hydratedMessageKey, mergeHydratedArtifacts, isProtectedScheduledBuffer, touchSessionBuffer, registerScheduledRunOwner, scheduledRunOwnerVisibleRank, scheduledRunOwnerPriority, pruneScheduledRunSessionOwners, isScheduledRunTerminal, rememberScheduledRunOwner, scheduledRunBuffer, markScheduledInitialTurnActive, markScheduledInitialTurnTerminal, beginScheduledOpenActivation, rollbackScheduledOpenActivation, markRemoteTurn, onSessionEvent, isScheduledRunSession, defineSubscriptionStateProperty, copySubscriptionStateObject, subscriptionStateValue, loadScheduledTaskTemplateSources, rememberScheduledTaskTemplateSource, attachScheduledTaskTemplateSource, attachAndPruneScheduledTaskTemplateSources, upsertScheduledTask, applyScheduledRunViewed, invalidateScheduledTaskReads, invalidateScheduledRecentRuns, invalidateScheduledRecentRunsForSession, scheduleScheduledRunRefresh, scheduledTaskErrorText, setScheduledTaskError, dismissScheduledTaskError, clearScheduledTaskLoadError, beginScheduledTaskLoad, endScheduledTaskLoad, scheduledTaskRequestStamp, isCurrentScheduledTaskRequest, selectScheduledTask, clearScheduledTaskSelection, extractBalancedJsonObject, parseLooseJsonObject, parseScheduledTaskDraftFromText, normalizeScheduledTaskDraft, activeScheduledTaskModelConfig, lockScheduledTaskDraftModel, scheduledTaskInputFromDraft, autoCreateScheduledTaskDraft, createScheduledTask, loadScheduledTasks, readScheduledTask, mergeScheduledTaskRecentRuns, loadScheduledTaskRuns, upsertRecentRunRow, loadScheduledTaskRecentRuns, refreshScheduledTaskData, refreshScheduledRunShortcutUntilLinked, upsertScheduledTaskRun, runScheduledTaskAction, updateScheduledTask, pauseScheduledTask, resumeScheduledTask, toggleScheduledTaskPinned, deleteScheduledTask, runScheduledTaskNow, startScheduledTaskChat, messageHasToolBlock, toolCallAlreadyStarted, sendMessageToSession, toolCallAlreadyFinished, hasChatItemForTool, addSystemItem, addAuthoritySyncNotice, compactPruneRollupText, removeCompactionStartItem, addOrMergePruneCompaction, handleChatUsageEvent, handleChatCompactionEvent, handleChatPlanSnapshotEvent, handleChatPlanReadyEvent, handleChatPlanResolvedEvent, timeStr, createNewSession, reportSessionSwitchFailure, loadWorkingSetFrom, saveWorkingSetTo, loadPersonaEventsForSession, loadPinvouReviewsForSession, raisePinvouSummonHighwater, scheduleHistoryRefresh, mergeHydratedMessages, hydratedChatItemKey, switchToSession, openScheduledRunChat, exitScheduledRunChat, recentScheduledRunForSession, leaveSessionView, applyDeletedSession, onSessionDeleted, renameSession, toggleSessionPinned, archiveSession, restoreArchivedSession, toolResultText, stripInternalToolRuntimeSuffix, toolResultDisplayContent, escapeHtml, renderMarkdown, parsePlanSnapshot, parseUserAnswers, parseCarefulBlocked, userMessageInputProvenance, isInternalUserMessageProvenance, userMessageDisplayText, persistMessagesFor, isShellExecutionTool, utf8Length, formatShellSnapshot, shellCommandForItem, shellSnapshotKey, terminalShellHistoryMatch, applyShellSnapshots, scheduleShellPoll, runShellPoll, patchLastItem, hasUnresolvedItem, updateToolItem, basename, isAbsPath, normalizedPath, applyWorkspaceReboundMark, sessionRecentlyRebound, rebaseArtifactPathsForRebind, pathIsRebindStale, noteArtifactChange, isSharedMcpArtifactPath, artifactBelongsToSession, filterSessionArtifacts, isTmpPath, isDeliverable, markTurnDirtyArtifact, untrackArtifact, findPresentedArtifact, updatePresentedArtifact, pushArtifactPath, extractArtifactPath, extractArtifactPaths, reconcileArtifacts, fileMutationAction, composePlanMarkdown, isBusyFor, formatAttachmentDisplayText, queuedPayloadEnvelope, stripMentionBlockForComposerRestore, makeQueuedMessage, rebuiltQueuedPayload, rebuiltQueuedMetaPayload, getComposerDraft, setComposerDraft, prefillComposer, inspectPinvou, recordPinvouReview, dismissPinvouReview, summonPinvou, resolvePinvouReview, persistPinvouReviews, planCardHydrationKey, reasoningEventIndex, streamingReasoningItem, finalizeStreamingReasoning, visibleUserTurnIndex, latestOpenTimelineStart, recordTurnStarted, cancelPendingStreamNotify, preserveInterruptedAssistantPresentation, startReasoningBlock, appendReasoningBlock, flushAssistantMessageToHistory, isPresentArtifactTool, artifactPathFromToolOutput, shouldUseToolOutputAsArtifact, presentArtifactAbsPath, parseToolResultPayload, numOr0, adjustCounters, startMonitorPolling, stopMonitorPolling, pollMonitor, loadSettings, loadSelectedPet, setSelectedPet, enqueueSettingsWrite, submitFeedback, discoverLocalVllm, loadEffectiveModelConfig, getImageInputCapability, loadModels, revealModelApiKey, switchModel, testModelConnection, testImageInputCapability, probeEndpointModels, refreshSuperPerm, toggleSuperPerm, setModeLane, patchItemById, runOnSession, addSystemItemFor, patchItemByIdFor, candidateCardPatcher, memoryWriteLabel, memoryWriteStatusLabel, normalizeMemoryCandidateText, handleMemoryWrite, orderedMemoryWarnings, applyMemoryProfileState, applyMemoryWriteState, upsertMemoryValue, upsertPendingMemoryCandidate, rehydratePendingMemoryCandidates, discardStaleLoad, loadOrganizeHistory, applyMemoryOverview, loadMemoryOverview, updateMemoryItem, deleteMemoryItem, resolveMemoryCandidate, startThinking, thinkingTool, thinkingIdle, stopThinking, isActionablePlanCard, setPlanModeNext, discardPlan, exitPlanToYolo, planStuckReplan, submitUserInput, openContainingFolder, revealSessionFolder, openScheduledTaskFolder, deliverableCategory, sessionTitleById, currentMemoryArtifacts, listDeliverableIndex, conversationAttachmentArgs, pickAndAttach, loadPersonas, refreshPersonas, createPersona, updatePersona, deletePersona, personaName, recordPersonaEvent, equipPersona, postCardCreatorIntro, normalizeMountedCollections, applyMountedCollections, mountedCollectionTargetAtEnqueue, updateMountedCollections, mountCollection, setCollectionEnabled, removeCollection, checkForUpdate, checkDependencies, setVoiceInputStatus, emitVoiceDiagnostic, voiceFlowError, normalizeVoiceError, requestVoiceMedia, mergeFloatChunks, downsamplePcm, closeVoiceAsrSetup, downloadKbModel, cancelKbModel, cancelVoiceInput, appendVoiceText, trackVoiceTerminal, rememberVoiceOperation, getVoiceOperationId, beginVoiceSubmission, voiceOperationSessionId, hasVoiceSubmissionPending, rebindVoiceOperationToDraft, completeVoiceSubmission, encodeWav, interruptedDisplayRange, emitPersonaAt, rerenderFromMessagesCore, liveChatItemKeptForHydration, commitReconciledWorkingSet, restoreUiTurnState, rememberDraftWorkspaceRecent, maybePruneFailedWorkspaceRecent, forgetDraftWorkspaceRecent, auxChatEnsure, auxChatSend, auxChatSnapshot, auxChatReset,scheduledTaskDraftCronReject };}
+    return { bt, textMatchesBtKey, isDefaultChatTitle, authoritySyncBufferSnapshot, normalizePinvouScene, pinvouSceneStorageKey, normalizePinvouSceneEvents, loadPinvouSceneEventsForSession, savePinvouSceneEventsForSession, recordPinvouSceneForMessage, pinvouSceneForMessagePos, getBuffer, freshBuffer, stashEvictedSessionDraft, hydratedMessageKey, mergeHydratedArtifacts, isProtectedScheduledBuffer, touchSessionBuffer, registerScheduledRunOwner, scheduledRunOwnerVisibleRank, scheduledRunOwnerPriority, pruneScheduledRunSessionOwners, isScheduledRunTerminal, rememberScheduledRunOwner, scheduledRunBuffer, markScheduledInitialTurnActive, markScheduledInitialTurnTerminal, beginScheduledOpenActivation, rollbackScheduledOpenActivation, markRemoteTurn, onSessionEvent, isScheduledRunSession, defineSubscriptionStateProperty, copySubscriptionStateObject, subscriptionStateValue, loadScheduledTaskTemplateSources, rememberScheduledTaskTemplateSource, attachScheduledTaskTemplateSource, attachAndPruneScheduledTaskTemplateSources, upsertScheduledTask, applyScheduledRunViewed, invalidateScheduledTaskReads, invalidateScheduledRecentRuns, invalidateScheduledRecentRunsForSession, scheduleScheduledRunRefresh, scheduledTaskErrorText, setScheduledTaskError, dismissScheduledTaskError, clearScheduledTaskLoadError, beginScheduledTaskLoad, endScheduledTaskLoad, scheduledTaskRequestStamp, isCurrentScheduledTaskRequest, selectScheduledTask, clearScheduledTaskSelection, extractBalancedJsonObject, parseLooseJsonObject, parseScheduledTaskDraftFromText, normalizeScheduledTaskDraft, scheduledTaskDraftCronReject, activeScheduledTaskModelConfig, lockScheduledTaskDraftModel, scheduledTaskInputFromDraft, autoCreateScheduledTaskDraft, createScheduledTask, loadScheduledTasks, readScheduledTask, mergeScheduledTaskRecentRuns, loadScheduledTaskRuns, upsertRecentRunRow, loadScheduledTaskRecentRuns, refreshScheduledTaskData, refreshScheduledRunShortcutUntilLinked, upsertScheduledTaskRun, runScheduledTaskAction, updateScheduledTask, pauseScheduledTask, resumeScheduledTask, toggleScheduledTaskPinned, deleteScheduledTask, runScheduledTaskNow, startScheduledTaskChat, messageHasToolBlock, toolCallAlreadyStarted, sendMessageToSession, toolCallAlreadyFinished, hasChatItemForTool, addSystemItem, addAuthoritySyncNotice, compactPruneRollupText, removeCompactionStartItem, addOrMergePruneCompaction, handleChatUsageEvent, handleChatCompactionEvent, handleChatPlanSnapshotEvent, handleChatPlanReadyEvent, handleChatPlanResolvedEvent, timeStr, createNewSession, reportSessionSwitchFailure, loadWorkingSetFrom, saveWorkingSetTo, loadPersonaEventsForSession, loadPinvouReviewsForSession, raisePinvouSummonHighwater, scheduleHistoryRefresh, mergeHydratedMessages, hydratedChatItemKey, switchToSession, openScheduledRunChat, exitScheduledRunChat, recentScheduledRunForSession, leaveSessionView, applyDeletedSession, onSessionDeleted, renameSession, toggleSessionPinned, archiveSession, restoreArchivedSession, toolResultText, stripInternalToolRuntimeSuffix, toolResultDisplayContent, escapeHtml, renderMarkdown, parsePlanSnapshot, parseUserAnswers, parseCarefulBlocked, userMessageInputProvenance, isInternalUserMessageProvenance, userMessageDisplayText, persistMessagesFor, isShellExecutionTool, utf8Length, formatShellSnapshot, shellCommandForItem, shellSnapshotKey, terminalShellHistoryMatch, applyShellSnapshots, scheduleShellPoll, runShellPoll, patchLastItem, hasUnresolvedItem, updateToolItem, basename, isAbsPath, normalizedPath, applyWorkspaceReboundMark, sessionRecentlyRebound, rebaseArtifactPathsForRebind, pathIsRebindStale, noteArtifactChange, isSharedMcpArtifactPath, artifactBelongsToSession, filterSessionArtifacts, isTmpPath, isDeliverable, markTurnDirtyArtifact, untrackArtifact, findPresentedArtifact, updatePresentedArtifact, pushArtifactPath, extractArtifactPath, extractArtifactPaths, reconcileArtifacts, fileMutationAction, composePlanMarkdown, isBusyFor, formatAttachmentDisplayText, queuedPayloadEnvelope, stripMentionBlockForComposerRestore, makeQueuedMessage, rebuiltQueuedPayload, rebuiltQueuedMetaPayload, getComposerDraft, setComposerDraft, prefillComposer, inspectPinvou, recordPinvouReview, dismissPinvouReview, summonPinvou, resolvePinvouReview, persistPinvouReviews, planCardHydrationKey, reasoningEventIndex, streamingReasoningItem, finalizeStreamingReasoning, visibleUserTurnIndex, latestOpenTimelineStart, recordTurnStarted, cancelPendingStreamNotify, preserveInterruptedAssistantPresentation, startReasoningBlock, appendReasoningBlock, flushAssistantMessageToHistory, isPresentArtifactTool, artifactPathFromToolOutput, shouldUseToolOutputAsArtifact, presentArtifactAbsPath, parseToolResultPayload, numOr0, adjustCounters, startMonitorPolling, stopMonitorPolling, pollMonitor, loadSettings, loadSelectedPet, setSelectedPet, enqueueSettingsWrite, submitFeedback, discoverLocalVllm, loadEffectiveModelConfig, getImageInputCapability, loadModels, revealModelApiKey, switchModel, testModelConnection, testImageInputCapability, probeEndpointModels, refreshSuperPerm, toggleSuperPerm, setModeLane, patchItemById, runOnSession, addSystemItemFor, patchItemByIdFor, candidateCardPatcher, memoryWriteLabel, memoryWriteStatusLabel, normalizeMemoryCandidateText, handleMemoryWrite, orderedMemoryWarnings, applyMemoryProfileState, applyMemoryWriteState, upsertMemoryValue, upsertPendingMemoryCandidate, rehydratePendingMemoryCandidates, discardStaleLoad, loadOrganizeHistory, applyMemoryOverview, loadMemoryOverview, updateMemoryItem, deleteMemoryItem, resolveMemoryCandidate, startThinking, thinkingTool, thinkingIdle, stopThinking, isActionablePlanCard, setPlanModeNext, discardPlan, exitPlanToYolo, planStuckReplan, submitUserInput, openContainingFolder, revealSessionFolder, openScheduledTaskFolder, deliverableCategory, sessionTitleById, currentMemoryArtifacts, listDeliverableIndex, conversationAttachmentArgs, pickAndAttach, loadPersonas, refreshPersonas, createPersona, updatePersona, deletePersona, personaName, recordPersonaEvent, equipPersona, postCardCreatorIntro, normalizeMountedCollections, applyMountedCollections, mountedCollectionTargetAtEnqueue, updateMountedCollections, mountCollection, setCollectionEnabled, removeCollection, checkForUpdate, checkDependencies, setVoiceInputStatus, emitVoiceDiagnostic, voiceFlowError, normalizeVoiceError, requestVoiceMedia, mergeFloatChunks, downsamplePcm, closeVoiceAsrSetup, downloadKbModel, cancelKbModel, cancelVoiceInput, appendVoiceText, trackVoiceTerminal, rememberVoiceOperation, getVoiceOperationId, beginVoiceSubmission, voiceOperationSessionId, hasVoiceSubmissionPending, rebindVoiceOperationToDraft, completeVoiceSubmission, encodeWav, interruptedDisplayRange, emitPersonaAt, rerenderFromMessagesCore, liveChatItemKeptForHydration, commitReconciledWorkingSet, restoreUiTurnState, rememberDraftWorkspaceRecent, maybePruneFailedWorkspaceRecent, forgetDraftWorkspaceRecent, auxChatEnsure, auxChatSend, auxChatSnapshot, auxChatReset, compactNow };  }
   // 嵌套 cluster（<base>:<offset>）：web/tauri 两侧正文逐字相同，每对共用一个工厂并注册在两个 key 下。
   const nestedInterruptedDisplayRange = function (deps) {
     const b = sharedBridgeBase(ensureCells(deps));
@@ -6180,8 +6666,7 @@
   const CLUSTERS = {
     "web": function (deps) {
       const b = sharedBridgeBase(ensureCells(deps));
-
-      return Object.freeze({bt: b.bt, textMatchesBtKey: b.textMatchesBtKey, isDefaultChatTitle: b.isDefaultChatTitle, authoritySyncBufferSnapshot: b.authoritySyncBufferSnapshot, normalizePinvouScene: b.normalizePinvouScene, pinvouSceneStorageKey: b.pinvouSceneStorageKey, normalizePinvouSceneEvents: b.normalizePinvouSceneEvents, loadPinvouSceneEventsForSession: b.loadPinvouSceneEventsForSession, savePinvouSceneEventsForSession: b.savePinvouSceneEventsForSession, recordPinvouSceneForMessage: b.recordPinvouSceneForMessage, pinvouSceneForMessagePos: b.pinvouSceneForMessagePos, getBuffer: b.getBuffer, freshBuffer: b.freshBuffer, stashEvictedSessionDraft: b.stashEvictedSessionDraft, hydratedMessageKey: b.hydratedMessageKey, mergeHydratedArtifacts: b.mergeHydratedArtifacts, isProtectedScheduledBuffer: b.isProtectedScheduledBuffer, touchSessionBuffer: b.touchSessionBuffer, registerScheduledRunOwner: b.registerScheduledRunOwner, scheduledRunOwnerVisibleRank: b.scheduledRunOwnerVisibleRank, scheduledRunOwnerPriority: b.scheduledRunOwnerPriority, pruneScheduledRunSessionOwners: b.pruneScheduledRunSessionOwners, isScheduledRunTerminal: b.isScheduledRunTerminal, rememberScheduledRunOwner: b.rememberScheduledRunOwner, scheduledRunBuffer: b.scheduledRunBuffer, markScheduledInitialTurnActive: b.markScheduledInitialTurnActive, markScheduledInitialTurnTerminal: b.markScheduledInitialTurnTerminal, beginScheduledOpenActivation: b.beginScheduledOpenActivation, rollbackScheduledOpenActivation: b.rollbackScheduledOpenActivation, markRemoteTurn: b.markRemoteTurn, onSessionEvent: b.onSessionEvent, isScheduledRunSession: b.isScheduledRunSession, defineSubscriptionStateProperty: b.defineSubscriptionStateProperty, copySubscriptionStateObject: b.copySubscriptionStateObject, subscriptionStateValue: b.subscriptionStateValue, rerenderFromMessagesCore: b.rerenderFromMessagesCore, liveChatItemKeptForHydration: b.liveChatItemKeptForHydration, commitReconciledWorkingSet: b.commitReconciledWorkingSet, loadScheduledTaskTemplateSources: b.loadScheduledTaskTemplateSources, rememberScheduledTaskTemplateSource: b.rememberScheduledTaskTemplateSource, attachScheduledTaskTemplateSource: b.attachScheduledTaskTemplateSource, attachAndPruneScheduledTaskTemplateSources: b.attachAndPruneScheduledTaskTemplateSources, upsertScheduledTask: b.upsertScheduledTask, applyScheduledRunViewed: b.applyScheduledRunViewed, invalidateScheduledTaskReads: b.invalidateScheduledTaskReads, invalidateScheduledRecentRuns: b.invalidateScheduledRecentRuns, invalidateScheduledRecentRunsForSession: b.invalidateScheduledRecentRunsForSession, scheduleScheduledRunRefresh: b.scheduleScheduledRunRefresh, scheduledTaskErrorText: b.scheduledTaskErrorText, setScheduledTaskError: b.setScheduledTaskError, dismissScheduledTaskError: b.dismissScheduledTaskError, clearScheduledTaskLoadError: b.clearScheduledTaskLoadError, beginScheduledTaskLoad: b.beginScheduledTaskLoad, endScheduledTaskLoad: b.endScheduledTaskLoad, scheduledTaskRequestStamp: b.scheduledTaskRequestStamp, isCurrentScheduledTaskRequest: b.isCurrentScheduledTaskRequest, selectScheduledTask: b.selectScheduledTask, clearScheduledTaskSelection: b.clearScheduledTaskSelection, extractBalancedJsonObject: b.extractBalancedJsonObject, parseLooseJsonObject: b.parseLooseJsonObject, parseScheduledTaskDraftFromText: b.parseScheduledTaskDraftFromText, normalizeScheduledTaskDraft: b.normalizeScheduledTaskDraft, activeScheduledTaskModelConfig: b.activeScheduledTaskModelConfig, lockScheduledTaskDraftModel: b.lockScheduledTaskDraftModel, scheduledTaskInputFromDraft: b.scheduledTaskInputFromDraft, autoCreateScheduledTaskDraft: b.autoCreateScheduledTaskDraft, createScheduledTask: b.createScheduledTask, loadScheduledTasks: b.loadScheduledTasks, readScheduledTask: b.readScheduledTask, mergeScheduledTaskRecentRuns: b.mergeScheduledTaskRecentRuns, loadScheduledTaskRuns: b.loadScheduledTaskRuns, loadScheduledTaskRecentRuns: b.loadScheduledTaskRecentRuns, refreshScheduledTaskData: b.refreshScheduledTaskData, refreshScheduledRunShortcutUntilLinked: b.refreshScheduledRunShortcutUntilLinked, upsertScheduledTaskRun: b.upsertScheduledTaskRun, runScheduledTaskAction: b.runScheduledTaskAction, updateScheduledTask: b.updateScheduledTask, pauseScheduledTask: b.pauseScheduledTask, resumeScheduledTask: b.resumeScheduledTask, toggleScheduledTaskPinned: b.toggleScheduledTaskPinned, deleteScheduledTask: b.deleteScheduledTask, runScheduledTaskNow: b.runScheduledTaskNow, startScheduledTaskChat: b.startScheduledTaskChat, toolCallAlreadyFinished: b.toolCallAlreadyFinished, hasChatItemForTool: b.hasChatItemForTool, toolCallAlreadyStarted: b.toolCallAlreadyStarted, sendMessageToSession: b.sendMessageToSession, addSystemItem: b.addSystemItem, addAuthoritySyncNotice: b.addAuthoritySyncNotice, compactPruneRollupText: b.compactPruneRollupText, removeCompactionStartItem: b.removeCompactionStartItem, addOrMergePruneCompaction: b.addOrMergePruneCompaction, handleChatUsageEvent: b.handleChatUsageEvent, handleChatCompactionEvent: b.handleChatCompactionEvent, handleChatPlanSnapshotEvent: b.handleChatPlanSnapshotEvent, handleChatPlanReadyEvent: b.handleChatPlanReadyEvent, handleChatPlanResolvedEvent: b.handleChatPlanResolvedEvent, timeStr: b.timeStr, createNewSession: b.createNewSession, reportSessionSwitchFailure: b.reportSessionSwitchFailure, loadWorkingSetFrom: b.loadWorkingSetFrom, saveWorkingSetTo: b.saveWorkingSetTo, loadPersonaEventsForSession: b.loadPersonaEventsForSession, loadPinvouReviewsForSession: b.loadPinvouReviewsForSession, raisePinvouSummonHighwater: b.raisePinvouSummonHighwater, scheduleHistoryRefresh: b.scheduleHistoryRefresh, mergeHydratedMessages: b.mergeHydratedMessages, hydratedChatItemKey: b.hydratedChatItemKey, switchToSession: b.switchToSession, openScheduledRunChat: b.openScheduledRunChat, exitScheduledRunChat: b.exitScheduledRunChat, recentScheduledRunForSession: b.recentScheduledRunForSession, leaveSessionView: b.leaveSessionView, applyDeletedSession: b.applyDeletedSession, onSessionDeleted: b.onSessionDeleted, renameSession: b.renameSession, toggleSessionPinned: b.toggleSessionPinned, archiveSession: b.archiveSession, restoreArchivedSession: b.restoreArchivedSession, toolResultText: b.toolResultText, toolResultDisplayContent: b.toolResultDisplayContent, escapeHtml: b.escapeHtml, renderMarkdown: b.renderMarkdown, parsePlanSnapshot: b.parsePlanSnapshot, parseUserAnswers: b.parseUserAnswers, parseCarefulBlocked: b.parseCarefulBlocked, userMessageInputProvenance: b.userMessageInputProvenance, isInternalUserMessageProvenance: b.isInternalUserMessageProvenance, userMessageDisplayText: b.userMessageDisplayText, persistMessagesFor: b.persistMessagesFor, isShellExecutionTool: b.isShellExecutionTool, utf8Length: b.utf8Length, updateToolItem: b.updateToolItem, formatShellSnapshot: b.formatShellSnapshot, shellCommandForItem: b.shellCommandForItem, shellSnapshotKey: b.shellSnapshotKey, terminalShellHistoryMatch: b.terminalShellHistoryMatch, applyShellSnapshots: b.applyShellSnapshots, scheduleShellPoll: b.scheduleShellPoll, runShellPoll: b.runShellPoll, patchLastItem: b.patchLastItem, hasUnresolvedItem: b.hasUnresolvedItem, basename: b.basename, isAbsPath: b.isAbsPath, normalizedPath: b.normalizedPath, applyWorkspaceReboundMark: b.applyWorkspaceReboundMark, sessionRecentlyRebound: b.sessionRecentlyRebound, rebaseArtifactPathsForRebind: b.rebaseArtifactPathsForRebind, pathIsRebindStale: b.pathIsRebindStale, noteArtifactChange: b.noteArtifactChange, isSharedMcpArtifactPath: b.isSharedMcpArtifactPath, artifactBelongsToSession: b.artifactBelongsToSession, filterSessionArtifacts: b.filterSessionArtifacts, isDeliverable: b.isDeliverable, markTurnDirtyArtifact: b.markTurnDirtyArtifact, untrackArtifact: b.untrackArtifact, findPresentedArtifact: b.findPresentedArtifact, updatePresentedArtifact: b.updatePresentedArtifact, pushArtifactPath: b.pushArtifactPath, extractArtifactPath: b.extractArtifactPath, extractArtifactPaths: b.extractArtifactPaths, reconcileArtifacts: b.reconcileArtifacts, fileMutationAction: b.fileMutationAction, composePlanMarkdown: b.composePlanMarkdown, isBusyFor: b.isBusyFor, formatAttachmentDisplayText: b.formatAttachmentDisplayText, queuedPayloadEnvelope: b.queuedPayloadEnvelope, stripMentionBlockForComposerRestore: b.stripMentionBlockForComposerRestore, makeQueuedMessage: b.makeQueuedMessage, rebuiltQueuedPayload: b.rebuiltQueuedPayload, rebuiltQueuedMetaPayload: b.rebuiltQueuedMetaPayload, getComposerDraft: b.getComposerDraft, setComposerDraft: b.setComposerDraft, prefillComposer: b.prefillComposer, inspectPinvou: b.inspectPinvou, recordPinvouReview: b.recordPinvouReview, dismissPinvouReview: b.dismissPinvouReview, summonPinvou: b.summonPinvou, resolvePinvouReview: b.resolvePinvouReview, persistPinvouReviews: b.persistPinvouReviews, planCardHydrationKey: b.planCardHydrationKey, reasoningEventIndex: b.reasoningEventIndex, streamingReasoningItem: b.streamingReasoningItem, finalizeStreamingReasoning: b.finalizeStreamingReasoning, visibleUserTurnIndex: b.visibleUserTurnIndex, latestOpenTimelineStart: b.latestOpenTimelineStart, recordTurnStarted: b.recordTurnStarted, cancelPendingStreamNotify: b.cancelPendingStreamNotify, preserveInterruptedAssistantPresentation: b.preserveInterruptedAssistantPresentation, startReasoningBlock: b.startReasoningBlock, appendReasoningBlock: b.appendReasoningBlock, flushAssistantMessageToHistory: b.flushAssistantMessageToHistory, isPresentArtifactTool: b.isPresentArtifactTool, artifactPathFromToolOutput: b.artifactPathFromToolOutput, shouldUseToolOutputAsArtifact: b.shouldUseToolOutputAsArtifact, presentArtifactAbsPath: b.presentArtifactAbsPath, parseToolResultPayload: b.parseToolResultPayload, numOr0: b.numOr0, adjustCounters: b.adjustCounters, startMonitorPolling: b.startMonitorPolling, stopMonitorPolling: b.stopMonitorPolling, pollMonitor: b.pollMonitor, loadSettings: b.loadSettings, loadSelectedPet: b.loadSelectedPet, setSelectedPet: b.setSelectedPet, enqueueSettingsWrite: b.enqueueSettingsWrite, submitFeedback: b.submitFeedback, discoverLocalVllm: b.discoverLocalVllm, getImageInputCapability: b.getImageInputCapability, loadModels: b.loadModels, revealModelApiKey: b.revealModelApiKey, switchModel: b.switchModel, testModelConnection: b.testModelConnection, testImageInputCapability: b.testImageInputCapability, probeEndpointModels: b.probeEndpointModels, refreshSuperPerm: b.refreshSuperPerm, toggleSuperPerm: b.toggleSuperPerm, setModeLane: b.setModeLane, patchItemById: b.patchItemById, runOnSession: b.runOnSession, addSystemItemFor: b.addSystemItemFor, patchItemByIdFor: b.patchItemByIdFor, handleMemoryWrite: b.handleMemoryWrite, orderedMemoryWarnings: b.orderedMemoryWarnings, applyMemoryProfileState: b.applyMemoryProfileState, applyMemoryWriteState: b.applyMemoryWriteState, upsertMemoryValue: b.upsertMemoryValue, rehydratePendingMemoryCandidates: b.rehydratePendingMemoryCandidates, discardStaleLoad: b.discardStaleLoad, loadOrganizeHistory: b.loadOrganizeHistory, applyMemoryOverview: b.applyMemoryOverview, loadMemoryOverview: b.loadMemoryOverview, updateMemoryItem: b.updateMemoryItem, deleteMemoryItem: b.deleteMemoryItem, resolveMemoryCandidate: b.resolveMemoryCandidate, startThinking: b.startThinking, thinkingTool: b.thinkingTool, thinkingIdle: b.thinkingIdle, stopThinking: b.stopThinking, isActionablePlanCard: b.isActionablePlanCard, setPlanModeNext: b.setPlanModeNext, discardPlan: b.discardPlan, exitPlanToYolo: b.exitPlanToYolo, planStuckReplan: b.planStuckReplan, submitUserInput: b.submitUserInput, openContainingFolder: b.openContainingFolder, revealSessionFolder: b.revealSessionFolder, openScheduledTaskFolder: b.openScheduledTaskFolder, deliverableCategory: b.deliverableCategory, sessionTitleById: b.sessionTitleById, currentMemoryArtifacts: b.currentMemoryArtifacts, listDeliverableIndex: b.listDeliverableIndex, conversationAttachmentArgs: b.conversationAttachmentArgs, pickAndAttach: b.pickAndAttach, loadPersonas: b.loadPersonas, createPersona: b.createPersona, updatePersona: b.updatePersona, deletePersona: b.deletePersona, personaName: b.personaName, recordPersonaEvent: b.recordPersonaEvent, equipPersona: b.equipPersona, postCardCreatorIntro: b.postCardCreatorIntro, normalizeMountedCollections: b.normalizeMountedCollections, applyMountedCollections: b.applyMountedCollections, mountedCollectionTargetAtEnqueue: b.mountedCollectionTargetAtEnqueue, updateMountedCollections: b.updateMountedCollections, mountCollection: b.mountCollection, setCollectionEnabled: b.setCollectionEnabled, removeCollection: b.removeCollection, checkForUpdate: b.checkForUpdate, checkDependencies: b.checkDependencies, setVoiceInputStatus: b.setVoiceInputStatus, emitVoiceDiagnostic: b.emitVoiceDiagnostic, voiceFlowError: b.voiceFlowError, normalizeVoiceError: b.normalizeVoiceError, requestVoiceMedia: b.requestVoiceMedia, mergeFloatChunks: b.mergeFloatChunks, downsamplePcm: b.downsamplePcm, closeVoiceAsrSetup: b.closeVoiceAsrSetup, downloadKbModel: b.downloadKbModel, cancelVoiceInput: b.cancelVoiceInput, appendVoiceText: b.appendVoiceText, trackVoiceTerminal: b.trackVoiceTerminal, rememberVoiceOperation: b.rememberVoiceOperation, getVoiceOperationId: b.getVoiceOperationId, beginVoiceSubmission: b.beginVoiceSubmission, voiceOperationSessionId: b.voiceOperationSessionId, hasVoiceSubmissionPending: b.hasVoiceSubmissionPending, rebindVoiceOperationToDraft: b.rebindVoiceOperationToDraft, completeVoiceSubmission: b.completeVoiceSubmission, encodeWav: b.encodeWav, loadEffectiveModelConfig: b.loadEffectiveModelConfig,scheduledTaskDraftCronReject: b.scheduledTaskDraftCronReject });},
+      return Object.freeze({ bt: b.bt, textMatchesBtKey: b.textMatchesBtKey, isDefaultChatTitle: b.isDefaultChatTitle, authoritySyncBufferSnapshot: b.authoritySyncBufferSnapshot, normalizePinvouScene: b.normalizePinvouScene, pinvouSceneStorageKey: b.pinvouSceneStorageKey, normalizePinvouSceneEvents: b.normalizePinvouSceneEvents, loadPinvouSceneEventsForSession: b.loadPinvouSceneEventsForSession, savePinvouSceneEventsForSession: b.savePinvouSceneEventsForSession, recordPinvouSceneForMessage: b.recordPinvouSceneForMessage, pinvouSceneForMessagePos: b.pinvouSceneForMessagePos, getBuffer: b.getBuffer, freshBuffer: b.freshBuffer, stashEvictedSessionDraft: b.stashEvictedSessionDraft, hydratedMessageKey: b.hydratedMessageKey, mergeHydratedArtifacts: b.mergeHydratedArtifacts, isProtectedScheduledBuffer: b.isProtectedScheduledBuffer, touchSessionBuffer: b.touchSessionBuffer, registerScheduledRunOwner: b.registerScheduledRunOwner, scheduledRunOwnerVisibleRank: b.scheduledRunOwnerVisibleRank, scheduledRunOwnerPriority: b.scheduledRunOwnerPriority, pruneScheduledRunSessionOwners: b.pruneScheduledRunSessionOwners, isScheduledRunTerminal: b.isScheduledRunTerminal, rememberScheduledRunOwner: b.rememberScheduledRunOwner, scheduledRunBuffer: b.scheduledRunBuffer, markScheduledInitialTurnActive: b.markScheduledInitialTurnActive, markScheduledInitialTurnTerminal: b.markScheduledInitialTurnTerminal, beginScheduledOpenActivation: b.beginScheduledOpenActivation, rollbackScheduledOpenActivation: b.rollbackScheduledOpenActivation, markRemoteTurn: b.markRemoteTurn, onSessionEvent: b.onSessionEvent, isScheduledRunSession: b.isScheduledRunSession, rerenderFromMessagesCore: b.rerenderFromMessagesCore, liveChatItemKeptForHydration: b.liveChatItemKeptForHydration, commitReconciledWorkingSet: b.commitReconciledWorkingSet, defineSubscriptionStateProperty: b.defineSubscriptionStateProperty, copySubscriptionStateObject: b.copySubscriptionStateObject, subscriptionStateValue: b.subscriptionStateValue, loadScheduledTaskTemplateSources: b.loadScheduledTaskTemplateSources, rememberScheduledTaskTemplateSource: b.rememberScheduledTaskTemplateSource, attachScheduledTaskTemplateSource: b.attachScheduledTaskTemplateSource, attachAndPruneScheduledTaskTemplateSources: b.attachAndPruneScheduledTaskTemplateSources, upsertScheduledTask: b.upsertScheduledTask, applyScheduledRunViewed: b.applyScheduledRunViewed, invalidateScheduledTaskReads: b.invalidateScheduledTaskReads, invalidateScheduledRecentRuns: b.invalidateScheduledRecentRuns, invalidateScheduledRecentRunsForSession: b.invalidateScheduledRecentRunsForSession, scheduleScheduledRunRefresh: b.scheduleScheduledRunRefresh, scheduledTaskErrorText: b.scheduledTaskErrorText, setScheduledTaskError: b.setScheduledTaskError, dismissScheduledTaskError: b.dismissScheduledTaskError, clearScheduledTaskLoadError: b.clearScheduledTaskLoadError, beginScheduledTaskLoad: b.beginScheduledTaskLoad, endScheduledTaskLoad: b.endScheduledTaskLoad, scheduledTaskRequestStamp: b.scheduledTaskRequestStamp, isCurrentScheduledTaskRequest: b.isCurrentScheduledTaskRequest, selectScheduledTask: b.selectScheduledTask, clearScheduledTaskSelection: b.clearScheduledTaskSelection, extractBalancedJsonObject: b.extractBalancedJsonObject, parseLooseJsonObject: b.parseLooseJsonObject, parseScheduledTaskDraftFromText: b.parseScheduledTaskDraftFromText, normalizeScheduledTaskDraft: b.normalizeScheduledTaskDraft, scheduledTaskDraftCronReject: b.scheduledTaskDraftCronReject, activeScheduledTaskModelConfig: b.activeScheduledTaskModelConfig, lockScheduledTaskDraftModel: b.lockScheduledTaskDraftModel, scheduledTaskInputFromDraft: b.scheduledTaskInputFromDraft, autoCreateScheduledTaskDraft: b.autoCreateScheduledTaskDraft, createScheduledTask: b.createScheduledTask, loadScheduledTasks: b.loadScheduledTasks, readScheduledTask: b.readScheduledTask, mergeScheduledTaskRecentRuns: b.mergeScheduledTaskRecentRuns, loadScheduledTaskRuns: b.loadScheduledTaskRuns, loadScheduledTaskRecentRuns: b.loadScheduledTaskRecentRuns, refreshScheduledTaskData: b.refreshScheduledTaskData, refreshScheduledRunShortcutUntilLinked: b.refreshScheduledRunShortcutUntilLinked, upsertScheduledTaskRun: b.upsertScheduledTaskRun, runScheduledTaskAction: b.runScheduledTaskAction, updateScheduledTask: b.updateScheduledTask, pauseScheduledTask: b.pauseScheduledTask, resumeScheduledTask: b.resumeScheduledTask, toggleScheduledTaskPinned: b.toggleScheduledTaskPinned, deleteScheduledTask: b.deleteScheduledTask, runScheduledTaskNow: b.runScheduledTaskNow, startScheduledTaskChat: b.startScheduledTaskChat, toolCallAlreadyFinished: b.toolCallAlreadyFinished, hasChatItemForTool: b.hasChatItemForTool, toolCallAlreadyStarted: b.toolCallAlreadyStarted, sendMessageToSession: b.sendMessageToSession, addSystemItem: b.addSystemItem, addAuthoritySyncNotice: b.addAuthoritySyncNotice, compactPruneRollupText: b.compactPruneRollupText, removeCompactionStartItem: b.removeCompactionStartItem, addOrMergePruneCompaction: b.addOrMergePruneCompaction, handleChatUsageEvent: b.handleChatUsageEvent, handleChatCompactionEvent: b.handleChatCompactionEvent, handleChatPlanSnapshotEvent: b.handleChatPlanSnapshotEvent, handleChatPlanReadyEvent: b.handleChatPlanReadyEvent, handleChatPlanResolvedEvent: b.handleChatPlanResolvedEvent, timeStr: b.timeStr, createNewSession: b.createNewSession, reportSessionSwitchFailure: b.reportSessionSwitchFailure, loadWorkingSetFrom: b.loadWorkingSetFrom, saveWorkingSetTo: b.saveWorkingSetTo, loadPersonaEventsForSession: b.loadPersonaEventsForSession, loadPinvouReviewsForSession: b.loadPinvouReviewsForSession, raisePinvouSummonHighwater: b.raisePinvouSummonHighwater, scheduleHistoryRefresh: b.scheduleHistoryRefresh, mergeHydratedMessages: b.mergeHydratedMessages, hydratedChatItemKey: b.hydratedChatItemKey, switchToSession: b.switchToSession, openScheduledRunChat: b.openScheduledRunChat, exitScheduledRunChat: b.exitScheduledRunChat, recentScheduledRunForSession: b.recentScheduledRunForSession, leaveSessionView: b.leaveSessionView, applyDeletedSession: b.applyDeletedSession, onSessionDeleted: b.onSessionDeleted, renameSession: b.renameSession, toggleSessionPinned: b.toggleSessionPinned, archiveSession: b.archiveSession, restoreArchivedSession: b.restoreArchivedSession, toolResultText: b.toolResultText, toolResultDisplayContent: b.toolResultDisplayContent, escapeHtml: b.escapeHtml, renderMarkdown: b.renderMarkdown, parsePlanSnapshot: b.parsePlanSnapshot, parseUserAnswers: b.parseUserAnswers, parseCarefulBlocked: b.parseCarefulBlocked, userMessageInputProvenance: b.userMessageInputProvenance, isInternalUserMessageProvenance: b.isInternalUserMessageProvenance, userMessageDisplayText: b.userMessageDisplayText, persistMessagesFor: b.persistMessagesFor, isShellExecutionTool: b.isShellExecutionTool, utf8Length: b.utf8Length, updateToolItem: b.updateToolItem, formatShellSnapshot: b.formatShellSnapshot, shellCommandForItem: b.shellCommandForItem, shellSnapshotKey: b.shellSnapshotKey, terminalShellHistoryMatch: b.terminalShellHistoryMatch, applyShellSnapshots: b.applyShellSnapshots, scheduleShellPoll: b.scheduleShellPoll, runShellPoll: b.runShellPoll, patchLastItem: b.patchLastItem, hasUnresolvedItem: b.hasUnresolvedItem, basename: b.basename, isAbsPath: b.isAbsPath, normalizedPath: b.normalizedPath, applyWorkspaceReboundMark: b.applyWorkspaceReboundMark, sessionRecentlyRebound: b.sessionRecentlyRebound, rebaseArtifactPathsForRebind: b.rebaseArtifactPathsForRebind, pathIsRebindStale: b.pathIsRebindStale, noteArtifactChange: b.noteArtifactChange, isSharedMcpArtifactPath: b.isSharedMcpArtifactPath, artifactBelongsToSession: b.artifactBelongsToSession, filterSessionArtifacts: b.filterSessionArtifacts, isDeliverable: b.isDeliverable, markTurnDirtyArtifact: b.markTurnDirtyArtifact, untrackArtifact: b.untrackArtifact, findPresentedArtifact: b.findPresentedArtifact, updatePresentedArtifact: b.updatePresentedArtifact, pushArtifactPath: b.pushArtifactPath, extractArtifactPath: b.extractArtifactPath, extractArtifactPaths: b.extractArtifactPaths, reconcileArtifacts: b.reconcileArtifacts, fileMutationAction: b.fileMutationAction, composePlanMarkdown: b.composePlanMarkdown, isBusyFor: b.isBusyFor, formatAttachmentDisplayText: b.formatAttachmentDisplayText, queuedPayloadEnvelope: b.queuedPayloadEnvelope, stripMentionBlockForComposerRestore: b.stripMentionBlockForComposerRestore, makeQueuedMessage: b.makeQueuedMessage, rebuiltQueuedPayload: b.rebuiltQueuedPayload, rebuiltQueuedMetaPayload: b.rebuiltQueuedMetaPayload, getComposerDraft: b.getComposerDraft, setComposerDraft: b.setComposerDraft, prefillComposer: b.prefillComposer, inspectPinvou: b.inspectPinvou, recordPinvouReview: b.recordPinvouReview, dismissPinvouReview: b.dismissPinvouReview, summonPinvou: b.summonPinvou, resolvePinvouReview: b.resolvePinvouReview, persistPinvouReviews: b.persistPinvouReviews, planCardHydrationKey: b.planCardHydrationKey, reasoningEventIndex: b.reasoningEventIndex, streamingReasoningItem: b.streamingReasoningItem, finalizeStreamingReasoning: b.finalizeStreamingReasoning, visibleUserTurnIndex: b.visibleUserTurnIndex, latestOpenTimelineStart: b.latestOpenTimelineStart, recordTurnStarted: b.recordTurnStarted, cancelPendingStreamNotify: b.cancelPendingStreamNotify, preserveInterruptedAssistantPresentation: b.preserveInterruptedAssistantPresentation, startReasoningBlock: b.startReasoningBlock, appendReasoningBlock: b.appendReasoningBlock, flushAssistantMessageToHistory: b.flushAssistantMessageToHistory, isPresentArtifactTool: b.isPresentArtifactTool, artifactPathFromToolOutput: b.artifactPathFromToolOutput, shouldUseToolOutputAsArtifact: b.shouldUseToolOutputAsArtifact, presentArtifactAbsPath: b.presentArtifactAbsPath, parseToolResultPayload: b.parseToolResultPayload, numOr0: b.numOr0, adjustCounters: b.adjustCounters, startMonitorPolling: b.startMonitorPolling, stopMonitorPolling: b.stopMonitorPolling, pollMonitor: b.pollMonitor, loadSettings: b.loadSettings, loadSelectedPet: b.loadSelectedPet, setSelectedPet: b.setSelectedPet, enqueueSettingsWrite: b.enqueueSettingsWrite, submitFeedback: b.submitFeedback, discoverLocalVllm: b.discoverLocalVllm, getImageInputCapability: b.getImageInputCapability, loadModels: b.loadModels, revealModelApiKey: b.revealModelApiKey, switchModel: b.switchModel, testModelConnection: b.testModelConnection, testImageInputCapability: b.testImageInputCapability, probeEndpointModels: b.probeEndpointModels, refreshSuperPerm: b.refreshSuperPerm, toggleSuperPerm: b.toggleSuperPerm, setModeLane: b.setModeLane, patchItemById: b.patchItemById, runOnSession: b.runOnSession, addSystemItemFor: b.addSystemItemFor, patchItemByIdFor: b.patchItemByIdFor, handleMemoryWrite: b.handleMemoryWrite, orderedMemoryWarnings: b.orderedMemoryWarnings, applyMemoryProfileState: b.applyMemoryProfileState, applyMemoryWriteState: b.applyMemoryWriteState, upsertMemoryValue: b.upsertMemoryValue, rehydratePendingMemoryCandidates: b.rehydratePendingMemoryCandidates, discardStaleLoad: b.discardStaleLoad, loadOrganizeHistory: b.loadOrganizeHistory, applyMemoryOverview: b.applyMemoryOverview, loadMemoryOverview: b.loadMemoryOverview, updateMemoryItem: b.updateMemoryItem, deleteMemoryItem: b.deleteMemoryItem, resolveMemoryCandidate: b.resolveMemoryCandidate, startThinking: b.startThinking, thinkingTool: b.thinkingTool, thinkingIdle: b.thinkingIdle, stopThinking: b.stopThinking, isActionablePlanCard: b.isActionablePlanCard, setPlanModeNext: b.setPlanModeNext, discardPlan: b.discardPlan, exitPlanToYolo: b.exitPlanToYolo, planStuckReplan: b.planStuckReplan, submitUserInput: b.submitUserInput, openContainingFolder: b.openContainingFolder, revealSessionFolder: b.revealSessionFolder, openScheduledTaskFolder: b.openScheduledTaskFolder, deliverableCategory: b.deliverableCategory, sessionTitleById: b.sessionTitleById, currentMemoryArtifacts: b.currentMemoryArtifacts, listDeliverableIndex: b.listDeliverableIndex, conversationAttachmentArgs: b.conversationAttachmentArgs, pickAndAttach: b.pickAndAttach, loadPersonas: b.loadPersonas, createPersona: b.createPersona, updatePersona: b.updatePersona, deletePersona: b.deletePersona, personaName: b.personaName, recordPersonaEvent: b.recordPersonaEvent, equipPersona: b.equipPersona, postCardCreatorIntro: b.postCardCreatorIntro, normalizeMountedCollections: b.normalizeMountedCollections, applyMountedCollections: b.applyMountedCollections, mountedCollectionTargetAtEnqueue: b.mountedCollectionTargetAtEnqueue, updateMountedCollections: b.updateMountedCollections, mountCollection: b.mountCollection, setCollectionEnabled: b.setCollectionEnabled, removeCollection: b.removeCollection, checkForUpdate: b.checkForUpdate, checkDependencies: b.checkDependencies, setVoiceInputStatus: b.setVoiceInputStatus, emitVoiceDiagnostic: b.emitVoiceDiagnostic, voiceFlowError: b.voiceFlowError, normalizeVoiceError: b.normalizeVoiceError, requestVoiceMedia: b.requestVoiceMedia, mergeFloatChunks: b.mergeFloatChunks, downsamplePcm: b.downsamplePcm, closeVoiceAsrSetup: b.closeVoiceAsrSetup, downloadKbModel: b.downloadKbModel, cancelVoiceInput: b.cancelVoiceInput, appendVoiceText: b.appendVoiceText, trackVoiceTerminal: b.trackVoiceTerminal, rememberVoiceOperation: b.rememberVoiceOperation, getVoiceOperationId: b.getVoiceOperationId, beginVoiceSubmission: b.beginVoiceSubmission, voiceOperationSessionId: b.voiceOperationSessionId, hasVoiceSubmissionPending: b.hasVoiceSubmissionPending, rebindVoiceOperationToDraft: b.rebindVoiceOperationToDraft, completeVoiceSubmission: b.completeVoiceSubmission, encodeWav: b.encodeWav, loadEffectiveModelConfig: b.loadEffectiveModelConfig, compactNow: b.compactNow });    },
     "tauriMain": function (deps) {
       const b = sharedBridgeBase(ensureCells(deps));
       return Object.freeze({ authoritySyncBufferSnapshot: b.authoritySyncBufferSnapshot, bt: b.bt, textMatchesBtKey: b.textMatchesBtKey, isDefaultChatTitle: b.isDefaultChatTitle, normalizePinvouScene: b.normalizePinvouScene, pinvouSceneStorageKey: b.pinvouSceneStorageKey, normalizePinvouSceneEvents: b.normalizePinvouSceneEvents, loadPinvouSceneEventsForSession: b.loadPinvouSceneEventsForSession, savePinvouSceneEventsForSession: b.savePinvouSceneEventsForSession, recordPinvouSceneForMessage: b.recordPinvouSceneForMessage, pinvouSceneForMessagePos: b.pinvouSceneForMessagePos, markRemoteTurn: b.markRemoteTurn, onSessionEvent: b.onSessionEvent, isScheduledRunSession: b.isScheduledRunSession, rerenderFromMessagesCore: b.rerenderFromMessagesCore, liveChatItemKeptForHydration: b.liveChatItemKeptForHydration, planCardHydrationKey: b.planCardHydrationKey, defineSubscriptionStateProperty: b.defineSubscriptionStateProperty, copySubscriptionStateObject: b.copySubscriptionStateObject, subscriptionStateValue: b.subscriptionStateValue, userMessageDisplayText: b.userMessageDisplayText, persistMessagesFor: b.persistMessagesFor, toolResultText: b.toolResultText, toolResultDisplayContent: b.toolResultDisplayContent, escapeHtml: b.escapeHtml, renderMarkdown: b.renderMarkdown, parsePlanSnapshot: b.parsePlanSnapshot, parseUserAnswers: b.parseUserAnswers, parseCarefulBlocked: b.parseCarefulBlocked, userMessageInputProvenance: b.userMessageInputProvenance, isInternalUserMessageProvenance: b.isInternalUserMessageProvenance, patchLastItem: b.patchLastItem, hasUnresolvedItem: b.hasUnresolvedItem, composePlanMarkdown: b.composePlanMarkdown, commitReconciledWorkingSet: b.commitReconciledWorkingSet });
@@ -6196,7 +6681,7 @@
     },
     "tauriChat": function (deps) {
       const b = sharedBridgeBase(ensureCells(deps));
-      return Object.freeze({getComposerDraft: b.getComposerDraft, setComposerDraft: b.setComposerDraft, summonPinvou: b.summonPinvou, resolvePinvouReview: b.resolvePinvouReview, flushAssistantMessageToHistory: b.flushAssistantMessageToHistory, toolCallAlreadyStarted: b.toolCallAlreadyStarted, sendMessageToSession: b.sendMessageToSession, toolCallAlreadyFinished: b.toolCallAlreadyFinished, hasChatItemForTool: b.hasChatItemForTool, addSystemItem: b.addSystemItem, addAuthoritySyncNotice: b.addAuthoritySyncNotice, compactPruneRollupText: b.compactPruneRollupText, removeCompactionStartItem: b.removeCompactionStartItem, addOrMergePruneCompaction: b.addOrMergePruneCompaction, timeStr: b.timeStr, isBusyFor: b.isBusyFor, formatAttachmentDisplayText: b.formatAttachmentDisplayText, queuedPayloadEnvelope: b.queuedPayloadEnvelope, stripMentionBlockForComposerRestore: b.stripMentionBlockForComposerRestore, makeQueuedMessage: b.makeQueuedMessage, rebuiltQueuedPayload: b.rebuiltQueuedPayload, rebuiltQueuedMetaPayload: b.rebuiltQueuedMetaPayload, prefillComposer: b.prefillComposer, inspectPinvou: b.inspectPinvou, recordPinvouReview: b.recordPinvouReview, dismissPinvouReview: b.dismissPinvouReview, persistPinvouReviews: b.persistPinvouReviews});
+      return Object.freeze({ getComposerDraft: b.getComposerDraft, setComposerDraft: b.setComposerDraft, summonPinvou: b.summonPinvou, resolvePinvouReview: b.resolvePinvouReview, flushAssistantMessageToHistory: b.flushAssistantMessageToHistory, toolCallAlreadyStarted: b.toolCallAlreadyStarted, sendMessageToSession: b.sendMessageToSession, toolCallAlreadyFinished: b.toolCallAlreadyFinished, hasChatItemForTool: b.hasChatItemForTool, addSystemItem: b.addSystemItem, addAuthoritySyncNotice: b.addAuthoritySyncNotice, compactPruneRollupText: b.compactPruneRollupText, removeCompactionStartItem: b.removeCompactionStartItem, addOrMergePruneCompaction: b.addOrMergePruneCompaction, timeStr: b.timeStr, isBusyFor: b.isBusyFor, formatAttachmentDisplayText: b.formatAttachmentDisplayText, queuedPayloadEnvelope: b.queuedPayloadEnvelope, stripMentionBlockForComposerRestore: b.stripMentionBlockForComposerRestore, makeQueuedMessage: b.makeQueuedMessage, rebuiltQueuedPayload: b.rebuiltQueuedPayload, rebuiltQueuedMetaPayload: b.rebuiltQueuedMetaPayload, prefillComposer: b.prefillComposer, inspectPinvou: b.inspectPinvou, recordPinvouReview: b.recordPinvouReview, dismissPinvouReview: b.dismissPinvouReview, persistPinvouReviews: b.persistPinvouReviews });
     },
     "web:158313": nestedInterruptedDisplayRange,
     "tauriSessions:47342": nestedInterruptedDisplayRange,
@@ -6226,7 +6711,7 @@
     },
     "tauriInteraction": function (deps) {
       const b = sharedBridgeBase(ensureCells(deps));
-      return Object.freeze({ refreshSuperPerm: b.refreshSuperPerm, toggleSuperPerm: b.toggleSuperPerm, setModeLane: b.setModeLane, patchItemById: b.patchItemById, runOnSession: b.runOnSession, addSystemItemFor: b.addSystemItemFor, patchItemByIdFor: b.patchItemByIdFor, flushAssistantMessageToHistory: b.flushAssistantMessageToHistory, startThinking: b.startThinking, thinkingTool: b.thinkingTool, thinkingIdle: b.thinkingIdle, stopThinking: b.stopThinking, isActionablePlanCard: b.isActionablePlanCard, setPlanModeNext: b.setPlanModeNext, discardPlan: b.discardPlan, exitPlanToYolo: b.exitPlanToYolo, planStuckReplan: b.planStuckReplan, submitUserInput: b.submitUserInput });
+      return Object.freeze({ refreshSuperPerm: b.refreshSuperPerm, toggleSuperPerm: b.toggleSuperPerm, setModeLane: b.setModeLane, patchItemById: b.patchItemById, runOnSession: b.runOnSession, addSystemItemFor: b.addSystemItemFor, patchItemByIdFor: b.patchItemByIdFor, flushAssistantMessageToHistory: b.flushAssistantMessageToHistory, startThinking: b.startThinking, thinkingTool: b.thinkingTool, thinkingIdle: b.thinkingIdle, stopThinking: b.stopThinking, isActionablePlanCard: b.isActionablePlanCard, setPlanModeNext: b.setPlanModeNext, discardPlan: b.discardPlan, exitPlanToYolo: b.exitPlanToYolo, planStuckReplan: b.planStuckReplan, submitUserInput: b.submitUserInput, compactNow: b.compactNow });
     },
     "tauriMemory": function (deps) {
       const b = sharedBridgeBase(ensureCells(deps));
@@ -6290,6 +6775,7 @@
       status: payload && payload.status || (payload && payload.error ? "Failed" : "Completed"),
       error: payload && payload.error || null,
       user_error: payload && (payload.user_error || payload.userError) || null,
+      billing_notice: payload && payload.billing_notice || null,
       ui_turn_index: start && start.ui_turn_index,
     };
     state.turnTimeline = [...(state.turnTimeline || []), record];
@@ -6309,6 +6795,8 @@
     },
     // FE14 wave 5：双 lane 共享的桥接状态切片字段注册表（见上方注释）。
     STATE_SLICE_FIELDS,
+    beginModelRead,
+    publishSettings,
     // F-FE13-2：assistant_done 时间线记录构建器（无 deps，静态共享）。
     buildAssistantDoneTimelineRecord,
   });

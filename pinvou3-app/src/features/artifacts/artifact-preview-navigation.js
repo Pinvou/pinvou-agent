@@ -17,7 +17,7 @@ export function normalizeUserExternalUrl(value) {
     if (!['http:', 'https:'].includes(parsed.protocol)) return '';
     if (!parsed.hostname || parsed.username || parsed.password) return '';
     return parsed.href;
-  } catch {
+  } catch (_) {
     return '';
   }
 }
@@ -67,7 +67,7 @@ export function buildArtifactPreviewDocument(html) {
     'var h=(a.getAttribute("href")||"").trim();',
     'e.preventDefault();',
     'if(h.charAt(0)==="#"&&h.length>1){var el=document.getElementById(h.slice(1));if(el)el.scrollIntoView({behavior:"smooth"});return;}',
-    String.raw`if(/^https?:\/\//i.test(h)){window.parent.postMessage({type:` + messageType + ',url:h},"*");}',
+    'if(/^https?:\\/\\//i.test(h)){window.parent.postMessage({type:' + messageType + ',url:h},"*");}',
     '},true);',
     'document.addEventListener("submit",function(e){e.preventDefault();},true);',
     // 内容自然尺寸上报：跨源 iframe 无法被父窗口测量（contentDocument 抛错），

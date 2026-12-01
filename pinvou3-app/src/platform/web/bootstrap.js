@@ -15,6 +15,9 @@
     interruptSend: false,
     deviceFileUpload: true,
     acpCodeMode: true,
+    // Windows-only desktop dual-end remote control: the browser lane owns the
+    // WebUI v2 wire and must never expose the desktop controller surface.
+    desktopRemoteControl: false,
     // Mouse/keyboard control is desktop-only by design; the web bridge only
     // exposes rejecting stubs (review finding: state the polarity explicitly).
     computerUse: false,
@@ -87,7 +90,7 @@
 
   function errorText(key, arg) {
     const custom = (window.PinvouWebClientStrings || {})[key];
-    const entry = custom === undefined ? FALLBACK_ERRORS[key] : custom;
+    const entry = custom !== undefined ? custom : FALLBACK_ERRORS[key];
     return typeof entry === "function" ? entry(arg) : entry;
   }
 
@@ -211,10 +214,6 @@
       this.negotiatedEvents = new Set();
       this.webAllowedCommands = new Set();
       this.webAllowedEvents = new Set();
-      // allowedCommands/allowedEvents are only assigned after policy/capability negotiation; declared null first
-      // (same falsy as the previously dynamic undefined; the consumer existence checks are unchanged).
-      this.allowedCommands = null;
-      this.allowedEvents = null;
       this.pendingListenerRegistrations = 0;
       this.connectionListeners = new Set();
       this.eventDispatch = Promise.resolve();
@@ -239,7 +238,7 @@
       this.cursorKey = endpointId ? `pinvou.web.cursor.${endpointId}` : "";
       let cursor = {};
       if (this.cursorKey) {
-        try { cursor = JSON.parse(sessionStorage.getItem(this.cursorKey) || "{}"); } catch { /* treat a corrupted cursor as empty */ }
+        try { cursor = JSON.parse(sessionStorage.getItem(this.cursorKey) || "{}"); } catch (_) {}
       }
       this.streamEpoch = typeof cursor.stream_epoch === "string" ? cursor.stream_epoch : "";
       this.lastSeq = Number.isFinite(Number(cursor.after_seq)) ? Number(cursor.after_seq) : 0;
@@ -267,7 +266,7 @@
       this.connectionState = detail;
       window.dispatchEvent(new CustomEvent("pinvou:web-connection", { detail }));
       this.connectionListeners.forEach((listener) => {
-        try { listener(detail); } catch { /* a failing listener must not block the broadcast */ }
+        try { listener(detail); } catch (_) {}
       });
     }
 
@@ -625,6 +624,35 @@
       });
     }
 
+    scheduleReconnect(message) {
+      if (this.closedPermanently || this.reconnectTimer) return;
+      // desktop_offline 的专属文案(「桌面端离线,保持页面打开」)会被紧随
+      // 其后的 close→scheduleReconnect 的 connecting 覆盖,用户在最长 60s
+      // 的退避窗口里只看得到「连接中」。桌面离线类失败保持该状态度过整个
+      // 退避窗口,由重连发起(connect)或 join ack 推进。
+      if (!this.speculativeReconnect && this.connectionState.status !== "desktop_offline") {
+        this.setConnection("connecting", message);
+      }
+      // Desktop-gone failures keep the fast pace only for the first attempts;
+      // any other failure class resets the streak (a successful join resets it
+      // in the join handler).
+      this.desktopGoneRetries = this.reconnectForDesktopGone ? this.desktopGoneRetries + 1 : 0;
+      this.reconnectForDesktopGone = false;
+      let base = Math.min(10_000, 500 * (2 ** Math.min(this.reconnectAttempt, 5)));
+      if (this.desktopGoneRetries > DESKTOP_GONE_FAST_RETRIES) {
+        base = Math.min(
+          DESKTOP_GONE_MAX_DELAY_MS,
+          10_000 * 2 ** (this.desktopGoneRetries - DESKTOP_GONE_FAST_RETRIES),
+        );
+      }
+      const delay = Math.round(base * (0.8 + Math.random() * 0.4));
+      this.reconnectAttempt += 1;
+      this.reconnectTimer = window.setTimeout(() => {
+        this.reconnectTimer = null;
+        this.connect();
+      }, delay);
+    }
+
     sendRaw(value) {
       if (!this.socket || this.socket.readyState !== WebSocket.OPEN) return false;
       this.socket.send(JSON.stringify(value));
@@ -640,7 +668,7 @@
     handleMessage(raw, sourceSocket) {
       if (typeof raw !== "string") return;
       let message;
-      try { message = JSON.parse(raw); } catch { return; }
+      try { message = JSON.parse(raw); } catch (_) { return; }
       // Round-18 review: the same identity contract as the close/error event
       // gates. Cycle-state frames (join ack / desktop_connection_state /
       // desktop_snapshot /
@@ -793,7 +821,7 @@
             this.desktopOnline = false;
             this.reconnectForDesktopGone = true;
             this.setConnection("desktop_offline", "等待桌面端重新连接…");
-            try { this.socket && this.socket.close(); } catch { /* socket already closed */ }
+            try { this.socket && this.socket.close(); } catch (_) {}
           } else {
             this.setConnection("error", message.message || "远程控制连接异常。");
           }
@@ -818,7 +846,7 @@
         window.clearInterval(this.livenessTimer);
         this.livenessTimer = null;
       }
-      try { this.socket && this.socket.close(); } catch { /* socket already closed */ }
+      try { this.socket && this.socket.close(); } catch (_) {}
       this.socket = null;
       const error = new Error(message);
       this.pending.forEach((entry) => {
@@ -839,7 +867,7 @@
           stream_epoch: this.streamEpoch,
           after_seq: this.lastSeq,
         }));
-      } catch { /* keep the cursor in memory only when sessionStorage is unavailable */ }
+      } catch (_) {}
     }
 
     handleRemoteEvent(message, sourceSocket = this.socket) {
@@ -968,10 +996,10 @@
         return;
       }
       this.allowedCommands = new Set(
-        [...this.webAllowedCommands].filter((command) => commands.has(command)),
+        Array.from(this.webAllowedCommands).filter((command) => commands.has(command)),
       );
       this.allowedEvents = new Set(
-        [...this.webAllowedEvents].filter((eventName) => events.has(eventName)),
+        Array.from(this.webAllowedEvents).filter((eventName) => events.has(eventName)),
       );
       this.negotiatedCommands = new Set(this.allowedCommands);
       this.negotiatedEvents = new Set(this.allowedEvents);
@@ -985,7 +1013,7 @@
       // the join ack, which a frameless relay could mint every cycle).
       this.speculativeFailures = 0;
       window.dispatchEvent(new CustomEvent("pinvou:web-capabilities", {
-        detail: { commands: [...this.allowedCommands], events: [...this.allowedEvents] },
+        detail: { commands: Array.from(this.allowedCommands), events: Array.from(this.allowedEvents) },
       }));
       this.pending.forEach((entry, id) => {
         if (this.allowedCommands?.has(entry.command)) return;
@@ -1073,7 +1101,7 @@
       });
     }
 
-    flushPending() { this.pending.forEach((entry) => { this.sendRpc(entry); }); }
+    flushPending() { this.pending.forEach((entry) => this.sendRpc(entry)); }
 
     async listen(eventName, callback) {
       this.pendingListenerRegistrations += 1;
@@ -1112,7 +1140,7 @@
 
     flushSubscriptions() {
       this.subscribed.clear();
-      this.listeners.forEach((_callbacks, eventName) => { this.subscribeEvent(eventName); });
+      this.listeners.forEach((_callbacks, eventName) => this.subscribeEvent(eventName));
     }
 
     markFrontendReady() {
