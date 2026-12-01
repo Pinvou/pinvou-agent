@@ -3,8 +3,10 @@
 // tool-renderers / SubagentTranscriptPanel) were extracted from
 // Personas.jsx so the card-pool views (CardPoolView/PersonaEditorModal) can
 // be a standalone lazy chunk instead of pinning them into the main entry.
+// 本仓差异:AppIcon 头像映射统一走 shared/expert-avatar.mjs 的 expertAvatarSrc。
 import { useState } from 'react';
 import { AppWindow, Award, Briefcase, Cpu, Feather, Globe, Lock, Navigation, Palette, Radio, Terminal, TrendingUp, User } from '../../components/icons.jsx';
+import { expertAvatarSrc } from '../../shared/expert-avatar.mjs';
 import { zhDict } from '../../shared/i18n.js';
 import { personaOverlayFor } from '../../shared/persona-overlay.js';
     // iOS-style font stack shared by the Persona surfaces (5 call sites in
@@ -16,6 +18,7 @@ export const IOS_FONT_STACK = '-apple-system, BlinkMacSystemFont, "SF Pro Text",
 export function deptLabelFor(t, k) { return (t && t.depts && t.depts[k]) || (zhDict().depts && zhDict().depts[k]) || k; }
     // Built-in card name/bio render per UI language (personas-i18n.js overlay,
     // keyed by id) with zh fallback; user-made cards are never translated.
+    // (内置卡名称/简介按 UI 语言显示,中文兜底;自制卡不翻)
 export function personaText(c, t) {
       const tr = personaOverlayFor(c, t && t.langTag);
       if (!tr) return c || {};
@@ -27,14 +30,8 @@ const DEPT_COLOR = { academic:'#8B5CF6', design:'#EC4899', engineering:'#06B6D4'
     // 可在编辑器下拉选的部门(排除 tool —— 那是内置工具卡专用)
 export const DEPT_OPTIONS = DEPT_ORDER.filter(function(d){ return d !== 'tool'; });
 export const deptColor = (d) => DEPT_COLOR[d] || '#9aa0a6';
-    // 本地内置头像(50 张 Micah,src/avatars/),按卡 id 哈希固定分配
-    const AVATAR_N = 50;
-function avatarSrc(id) {
-      let h = 0; const s = String(id || '');
-      for (let i = 0; i < s.length; i++) h = (h * 31 + (s.codePointAt(i) || 0)) >>> 0;
-      const n = (h % AVATAR_N) + 1;
-      return 'avatars/avatar-' + (n < 10 ? '0' + n : n) + '.svg';
-    }
+    // 复用 Official 的统一专家头像映射，避免跨功能头像种子算法漂移。
+export const avatarSrc = expertAvatarSrc;
     // 头像加载失败时按部门降级到本地图标
     const DEPT_ICON = { engineering: Terminal, design: Palette, product: AppWindow, marketing: TrendingUp, finance: Briefcase, sales: TrendingUp, testing: Cpu, 'project-management': Briefcase, 'paid-media': Radio, support: User, academic: Award, 'game-development': Cpu, 'spatial-computing': Globe, gis: Navigation, security: Lock, 'supply-chain': Briefcase, hr: User, legal: Award, specialized: Feather, tool: Cpu };
     // App Store 风头像块:本地头像图,失败降级图标(绝不显示文字)
@@ -43,9 +40,9 @@ export const AppIcon = ({ card, cls = 'w-14 h-14 rounded-[14px]', fb = 26 }) => 
       const Fallback = DEPT_ICON[(card && card.dept)] || User;
       return (
         <div className={cls + ' shrink-0 overflow-hidden flex items-center justify-center bg-[#F2F2F7] dark:bg-[#2C2C2E]'}>
-          {err
-            ? <Fallback size={fb} style={{ color: '#8E8E93' }} strokeWidth={1.5} />
-            : <img src={avatarSrc(card && (card.id || card.name))} alt="" loading="lazy" decoding="async" className="w-full h-full object-cover" onError={() => setErr(true)} />}
+          {!err
+            ? <img src={avatarSrc(card && (card.id || card.name))} alt="" loading="lazy" decoding="async" className="w-full h-full object-cover" onError={() => setErr(true)} />
+            : <Fallback size={fb} style={{ color: '#8E8E93' }} strokeWidth={1.5} />}
         </div>
       );
     };

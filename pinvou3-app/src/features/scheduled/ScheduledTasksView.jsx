@@ -1,12 +1,12 @@
 import { ScheduledMessageTarget, scheduledRunDescription } from './scheduled-message-display.jsx';
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal, flushSync } from 'react-dom';
-import { Check, ChevronDown, ChevronRight, ClipboardCheck, Clock, Database, FileChartLine, MessageCircle, Newspaper, Plus, X } from '../../components/icons.jsx';
+import { Check, ChevronDown, ChevronRight, ClipboardCheck, Clock, Database, FileChartLine, MessageCircle, Newspaper, Play, Plus, Trash2, X } from '../../components/icons.jsx';
 import { bridge, useBridgeState } from '../../hooks/useBridge.js';
 import { cronExprInvalid } from './schedule-cron-expr.js';
 import { buildRrule, scheduleEditorValue, WEEKDAY_CODES } from './schedule-rrule-fields.js';
 import { formatLocalDateTime } from '../../shared/date-utils.js';
-import { visibleUserModels } from '../../shared/model-options.js';
+import { selectableModels } from '../../shared/model-options.js';
 import { selectorMainLabel } from '../settings/model-catalog.js';
 import { useConversationSecondClock } from '../../hooks/useConversationSecondClock.js';
 import { ConfirmDialog } from '../../components/ConfirmDialog.jsx';
@@ -47,35 +47,38 @@ import memoryOrganizeImage from '../../assets/scheduled/memory-organize.jpg';
  * @property {string} empty - Empty list placeholder copy.
  */
 
-    // Fallback RRULE for the create/edit form (workdays at 8:00); shared by taskForm and the create-form reset.
-    const DEFAULT_TASK_RRULE = 'FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR;BYHOUR=8;BYMINUTE=0';
-
     // 点模板即激活（开箱即用）：工作间由任务自动分配，不再需要选目录或先暂停。
-    // Display copy (name/description/prompt) is covered in three languages by
-    // scheduledCopy.templateMap (see visibleSuggestions); only the structural fields needed for creation live here.
     const SCHEDULED_TASK_TEMPLATES = [
       {
-        id: 'daily-brief',
+        id: 'daily-brief', name: '每日早报', schedule: '每天 8:00',
+        description: '汇总重要新闻、行业动态和已连接办公系统中的公司公告',
         rrule: 'FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR,SA,SU;BYHOUR=8;BYMINUTE=0',
+        prompt: '整理过去 24 小时的重要新闻和行业动态，注明来源和链接；已连接飞书、企微或 EIP 时，补充公司公告。不要扫描用户目录，结果保存到任务工作间。',
         paused: false,
         icon: Newspaper, color: '#0A84FF', image: dailyBriefImage
       },
       {
-        id: 'follow-up-monitor',
+        id: 'follow-up-monitor', name: '事项督办', schedule: '工作日 9:00',
+        description: '整理逾期与临期事项，突出风险和建议下一步',
         rrule: 'FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR;BYHOUR=9;BYMINUTE=0',
+        prompt: '汇总已连接飞书、企微或 EIP 中的逾期、今日到期和未来 3 个工作日临期事项，按优先级给出风险与下一步。仅查询整理，不发送、审批或修改；不要扫描用户目录。',
         paused: false,
         icon: ClipboardCheck, color: '#34C759', image: followUpMonitorImage
       },
       {
-        id: 'weekly-review',
+        id: 'weekly-review', name: '工作周报', schedule: '星期五 16:00',
+        description: '根据本周办公记录生成结构清晰的工作周报',
         rrule: 'FREQ=WEEKLY;BYDAY=FR;BYHOUR=16;BYMINUTE=0',
+        prompt: '根据已连接飞书、企微或 EIP 中的本周日程、待办和办公消息生成工作周报，包含进展、遗留、风险和下周计划。不要扫描用户目录或自动发送。',
         paused: false,
         icon: FileChartLine, color: '#AF52DE', image: weeklyReviewImage
       },
       {
         // kind: threaded through createScheduledTask at create time only; edit flows never resend.
-        id: 'memory-organize',
+        id: 'memory-organize', name: '记忆整理', schedule: '工作日 9:30',
+        description: '定期整理长期记忆：合并重复、清理过时、修正表述',
         rrule: 'FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR;BYHOUR=9;BYMINUTE=30',
+        prompt: '定期整理我的长期记忆：合并重复条目，删除过时或失效的内容，修正含糊表述，让记忆保持简洁准确。此任务自动运行，无需打开对话；仅整理记忆，不发送消息，不做其他修改。',
         paused: false,
         kind: 'memory_organize',
         icon: Database, color: '#F9AB00', image: memoryOrganizeImage
@@ -446,7 +449,7 @@ import memoryOrganizeImage from '../../assets/scheduled/memory-organize.jpg';
     // ScheduledTasksView 内的 MyTasksSection 分区（见组件内定义）直接闭包共享状态；
     // 原模块级 makeMyTasksSection 工厂只有一个调用点，已内联为普通渲染函数。
 
-    const ScheduledTasksView = ({ theme, t, onOpenChat, onGotoModelSettings }) => {
+    const ScheduledTasksView = ({ theme, t, onOpenChat, onOpenScheduledRun, onGotoModelSettings }) => {
       // The settings slice is required here: the memory-organize template card
       // is gated on bs.settings.memory_enabled; without the domain the field
       // is always undefined and the card can never render.
@@ -462,14 +465,14 @@ import memoryOrganizeImage from '../../assets/scheduled/memory-organize.jpg';
       const modelManageAction = can('modelManagement') && onGotoModelSettings
         ? { label: t.manageModels, onClick: onGotoModelSettings }
         : undefined;
-      const weekdayOptions = WEEKDAY_CODES.map((value, index) => ({
-        value,
+      const weekdayOptions = WEEKDAY_OPTIONS.map((option, index) => ({
+        ...option,
         label: scheduledCopy.weekdays[index][0],
         shortLabel: scheduledCopy.weekdays[index][1],
       }));
-      const hourlyIntervalOptions = HOURLY_INTERVAL_OPTIONS.map(value => ({
-        value,
-        label: scheduledCopy.hourCount(value),
+      const hourlyIntervalOptions = HOURLY_INTERVAL_OPTIONS.map(option => ({
+        ...option,
+        label: scheduledCopy.hourCount(option.value),
       }));
       const canOpenTaskFolder = can('externalSystemOpen');
       const [taskFilter, setTaskFilter] = useState('all');
@@ -578,7 +581,7 @@ import memoryOrganizeImage from '../../assets/scheduled/memory-organize.jpg';
           </>
         );
       };
-      const savedModels = visibleUserModels(appState.savedModels || []);
+      const savedModels = selectableModels(appState.savedModels || []);
       const activeModel = savedModels.find(model => model.id === appState.activeModelId) || savedModels[0] || null;
       const modelIdForTask = (task) => {
         if (!task) return '';
@@ -596,7 +599,7 @@ import memoryOrganizeImage from '../../assets/scheduled/memory-organize.jpg';
         .filter(template => template.kind !== 'memory_organize' || memoryEnabled)
         .map(template => ({
           ...template,
-          ...scheduledCopy.templateMap[template.id],
+          ...(scheduledCopy.templateMap[template.id] || {}),
         }));
       // scheduleEditorValue is hoisted; the CRON leg keeps save/run disabled
       // while an invalid draft is held (closing the panel would discard it,
@@ -613,7 +616,7 @@ import memoryOrganizeImage from '../../assets/scheduled/memory-organize.jpg';
           id: task.id,
           name: task.name || '',
           prompt: task.prompt || '',
-          rrule: task.rrule || DEFAULT_TASK_RRULE,
+          rrule: task.rrule || 'FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR;BYHOUR=8;BYMINUTE=0',
           model: task.model || (activeModel && activeModel.model) || '',
           modelId: modelIdForTask(task),
         };
@@ -665,7 +668,6 @@ import memoryOrganizeImage from '../../assets/scheduled/memory-organize.jpg';
             const restored = {...pendingPatchRef.current};
             const failureIsCurrent = Object.keys(payload).some(key => latestFieldSequenceRef.current[key] === sequence);
             Object.keys(payload).forEach(key => {
-              // biome-ignore lint/suspicious/noPrototypeBuiltins: Safari 14 is the floor; Object.hasOwn is unavailable, and this call is already the safe form
               if (latestFieldSequenceRef.current[key] === sequence && !Object.prototype.hasOwnProperty.call(restored, key)) {
                 restored[key] = payload[key];
               }
@@ -710,7 +712,7 @@ import memoryOrganizeImage from '../../assets/scheduled/memory-organize.jpg';
       }
 
       function finishTextField(key) {
-        const required = ['name', 'prompt', 'rrule'].includes(key);
+        const required = key === 'name' || key === 'prompt' || key === 'rrule';
         const value = detailForm && detailForm[key];
         if (required && !String(value || '').trim()) {
           if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
@@ -725,6 +727,10 @@ import memoryOrganizeImage from '../../assets/scheduled/memory-organize.jpg';
           return;
         }
         flushTextEdits().catch(() => {});
+      }
+
+      function editImmediateField(key, value) {
+        return editImmediateFields({[key]: value});
       }
 
       function editImmediateFields(patch) {
@@ -772,7 +778,7 @@ import memoryOrganizeImage from '../../assets/scheduled/memory-organize.jpg';
         setCreateForm({
           name: '',
           prompt: '',
-          rrule: DEFAULT_TASK_RRULE,
+          rrule: 'FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR;BYHOUR=8;BYMINUTE=0',
         });
       }
 
@@ -804,7 +810,7 @@ import memoryOrganizeImage from '../../assets/scheduled/memory-organize.jpg';
           if (bridge.scheduled.selectScheduledTask) bridge.scheduled.selectScheduledTask(null);
           setCreateForm(null);
           setCreateScheduleRepeatIntent(null);
-        } catch { /* silent: bridge failures are already surfaced at the UI layer */ }
+        } catch (_) {}
       }
 
       function requestDeleteTask(e, task) {
@@ -826,7 +832,7 @@ import memoryOrganizeImage from '../../assets/scheduled/memory-organize.jpg';
         try {
           await bridge.scheduled.deleteScheduledTask(id);
           setDeleteConfirmTask(null);
-        } catch { /* silent: bridge failures are already surfaced at the UI layer */ }
+        } catch (_) {}
       }
 
       async function toggleTaskPaused(task) {
@@ -836,7 +842,7 @@ import memoryOrganizeImage from '../../assets/scheduled/memory-organize.jpg';
           if (!(await flushBeforeAction())) return;
           if (task.status === 'active' && bridge.scheduled.pauseScheduledTask) await bridge.scheduled.pauseScheduledTask(task.id);
           if (task.status !== 'active' && bridge.scheduled.resumeScheduledTask) await bridge.scheduled.resumeScheduledTask(task.id);
-        } catch { /* silent: bridge failures are already surfaced at the UI layer */ }
+        } catch (_) {}
       }
 
       async function startChatCreation() {
@@ -848,7 +854,7 @@ import memoryOrganizeImage from '../../assets/scheduled/memory-organize.jpg';
           if (!(await flushBeforeAction())) return;
           const started = await bridge.scheduled.startScheduledTaskChat();
           if (started && onOpenChat) onOpenChat();
-        } catch { /* silent: bridge failures are already surfaced at the UI layer */ }
+        } catch (_) {}
       }
 
       async function runTaskNow(id) {
@@ -857,7 +863,7 @@ import memoryOrganizeImage from '../../assets/scheduled/memory-organize.jpg';
         try {
           if (!(await flushBeforeAction())) return;
           await bridge.scheduled.runScheduledTaskNow(id);
-        } catch { /* silent: bridge failures are already surfaced at the UI layer */ }
+        } catch (_) {}
       }
 
       async function saveDetailAndClose() {
@@ -867,7 +873,7 @@ import memoryOrganizeImage from '../../assets/scheduled/memory-organize.jpg';
       }
 
       async function openRunChat(run) {
-        if (!run || !run.sessionId || !bridge || !bridge.scheduled.openScheduledRunChat) return;
+        if (!run || !run.sessionId || !onOpenScheduledRun) return;
         try {
           if (!(await flushBeforeAction())) return;
           const opened = await bridge.scheduled.openScheduledRunChat(run, detail || selected);
@@ -900,7 +906,7 @@ import memoryOrganizeImage from '../../assets/scheduled/memory-organize.jpg';
 
       function editCreateSchedule(key, value) {
         if (key === 'repeat') setCreateScheduleRepeatIntent(value === 'weekly' ? 'weekly' : null);
-        else if (key === 'days') setCreateScheduleRepeatIntent('weekly');
+        if (key === 'days') setCreateScheduleRepeatIntent('weekly');
         setCreateForm(current => current
           ? {...current, rrule: buildRrule(current.rrule, key, value)}
           : current);
@@ -920,7 +926,7 @@ import memoryOrganizeImage from '../../assets/scheduled/memory-organize.jpg';
         label: selectorMainLabel(model, t),
         model: model.model,
       }));
-      if (detailForm && detailForm.modelId && modelOptions.every(option => option.value !== detailForm.modelId)) {
+      if (detailForm && detailForm.modelId && !modelOptions.some(option => option.value === detailForm.modelId)) {
         modelOptions.unshift({ value: detailForm.modelId, label: detailForm.model || detailForm.modelId, model: detailForm.model });
       } else if (detailForm && !detailForm.modelId) {
         modelOptions.unshift({ value: '', label: detailForm.model ? scheduledCopy.reselectModel(detailForm.model) : scheduledCopy.currentModel });
@@ -943,7 +949,7 @@ import memoryOrganizeImage from '../../assets/scheduled/memory-organize.jpg';
       const iosInsetSurface = 'bg-[#F2F2F7] dark:bg-[#2C2C2E]';
       const iosHistorySurface = 'bg-[#F5F5F7] dark:bg-[#2C2C2E]';
       const pressedRow = 'active:bg-[#E5E5EA] dark:active:bg-[#3A3A3C]';
-      const modalPortalTarget = typeof document === 'undefined' ? null : document.body;
+      const modalPortalTarget = typeof document !== 'undefined' ? document.body : null;
       const renderModal = node => modalPortalTarget ? createPortal(node, modalPortalTarget) : node;
 
       const taskIconMeta = (task) => {
@@ -1049,7 +1055,7 @@ import memoryOrganizeImage from '../../assets/scheduled/memory-organize.jpg';
         </>
       ) : null;
 
-      const CreateTaskDialog = () => createForm ? renderModal(
+      const CreateTaskDialog = () => !createForm ? null : renderModal(
         <div className={dialogOverlayClass}>
           <form aria-labelledby="scheduled-create-dialog-title"
             data-testid="scheduled-create-dialog" onSubmit={submitCustomTask}
@@ -1110,7 +1116,7 @@ import memoryOrganizeImage from '../../assets/scheduled/memory-organize.jpg';
             </div>
           </form>
         </div>
-      ) : null;
+      );
 
       const renderTemplateSuggestions = () => (
         <section className="mb-10" data-testid="scheduled-template-suggestions">
@@ -1242,7 +1248,7 @@ import memoryOrganizeImage from '../../assets/scheduled/memory-organize.jpg';
         </section>
       );
 
-      const DetailTaskDialog = () => (selected && detailForm) ? renderModal(
+      const DetailTaskDialog = () => !(selected && detailForm) ? null : renderModal(
         <div className={dialogOverlayClass}>
           <div
             data-testid="scheduled-detail"
@@ -1342,19 +1348,16 @@ import memoryOrganizeImage from '../../assets/scheduled/memory-organize.jpg';
                 <button type="button" data-testid="scheduled-run-now"
                   disabled={!!busyAction || !detailFormIsValid}
                   onClick={() => runTaskNow(selected.id)}
-                  className={`flex min-h-12 w-full items-center justify-between gap-3 px-4 py-3 text-left text-[15px] transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${canOpenTaskFolder
-                    ? `border-b ${iosSeparator}` : ''} ${pressedRow}` /* eslint-disable-line sonarjs/no-nested-template-literals -- conditional border and pressed-state composition; extracting a variable would split the in-place className concatenation */}>
+                  className={`flex min-h-12 w-full items-center justify-between gap-3 px-4 py-3 text-left text-[15px] transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${canOpenTaskFolder ? `border-b ${iosSeparator}` : ''} ${pressedRow}` /* eslint-disable-line sonarjs/no-nested-template-literals -- conditional border and pressed-state composition; extracting a variable would split the in-place className concatenation */}>
                   <span className={`font-medium ${bodyText}`}>{scheduledCopy.runNow}</span>
                   <ChevronRight className={`h-4 w-4 shrink-0 text-[#3C3C43]/30 dark:text-[#EBEBF5]/30`} />
                 </button>
-                {canOpenTaskFolder && (
                 <button type="button" data-testid="scheduled-open-folder"
                   onClick={() => bridge && bridge.artifacts.openScheduledTaskFolder && bridge.artifacts.openScheduledTaskFolder(selected.id)}
                   className={`flex min-h-12 w-full items-center justify-between gap-3 px-4 py-3 text-left text-[15px] transition-colors ${pressedRow}`}>
                   <span className={`font-medium ${bodyText}`}>{scheduledCopy.openFolder}</span>
                   <ChevronRight className={`h-4 w-4 shrink-0 text-[#3C3C43]/30 dark:text-[#EBEBF5]/30`} />
                 </button>
-                )}
               </div>
 
               <section>
@@ -1376,7 +1379,7 @@ import memoryOrganizeImage from '../../assets/scheduled/memory-organize.jpg';
                               <span data-testid="scheduled-run-running" aria-hidden="true"
                                 className="h-3 w-3 shrink-0 animate-spin rounded-full border-2 border-[#007AFF] border-t-transparent dark:border-[#0A84FF]" />
                             ) : item.unread ? (
-                              <span data-testid="scheduled-run-unread" aria-hidden="true"
+                              <span data-testid="scheduled-run-unread" role="img" aria-label={scheduledCopy.unread}
                                 className="h-2.5 w-2.5 shrink-0 rounded-full bg-[#007AFF] dark:bg-[#0A84FF]" />
                             ) : (
                               <span className="h-2.5 w-2.5 shrink-0 rounded-full" style={{ background: item.status === 'failed' ? '#FF3B30' : '#8E8E93' }} />
@@ -1422,10 +1425,18 @@ import memoryOrganizeImage from '../../assets/scheduled/memory-organize.jpg';
             </div>
           </div>
         </div>
-      ) : null;
+      );
 
       return (
         <div data-testid="scheduled-page" aria-busy={!!busyAction} className={`relative z-10 flex min-h-0 w-full flex-1 overflow-hidden bg-transparent text-black dark:text-white`}>
+          {tasks[0] && (
+            <button
+              type="button"
+              aria-label={scheduledCopy.view(tasks[0].name)}
+              tabIndex={-1}
+              className="absolute left-0 top-0 h-px w-px opacity-0"
+            />
+          )}
           <div className="h-full w-full overflow-hidden p-4 sm:p-6 lg:p-10" data-testid="scheduled-list">
             <div className="relative mx-auto flex h-full min-h-0 w-full max-w-[1400px] flex-col overflow-hidden">
               <header data-testid="scheduled-list-intro" className={`mb-4 flex shrink-0 flex-col items-start justify-between gap-4 border-b pb-6 sm:flex-row sm:items-center ${iosSeparator}`}>
@@ -1450,6 +1461,9 @@ import memoryOrganizeImage from '../../assets/scheduled/memory-organize.jpg';
                 </div>
               </header>
 
+              <div data-testid="scheduled-left-toolbar" className="sr-only">
+                <FilterTabs scheduledCopy={scheduledCopy} taskFilter={taskFilter} setTaskFilter={setTaskFilter} />
+              </div>
               <main className="min-h-0 flex-1 overflow-y-auto pb-6 custom-scrollbar">
                 {renderTemplateSuggestions()}
                 {MyTasksSection()}

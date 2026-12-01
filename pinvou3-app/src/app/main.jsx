@@ -171,6 +171,9 @@ const APP_BRIDGE_STATE_DOMAINS = [
 function emitPetEvent(ev, name, payload) {
   if (!ev) return Promise.resolve(false);
   try {
+    if (typeof ev.emitTo === 'function') {
+      return Promise.resolve(ev.emitTo('pet', name, payload));
+    }
     if (typeof ev.emit === 'function') {
       return Promise.resolve(ev.emit(name, payload));
     }

@@ -11,7 +11,7 @@ import {
   sessionTitlePresentation,
 } from '../attachments/attachment-message.js';
 import { formatDateGroupLabel, formatSessionDate, localDateKey } from '../../shared/date-utils.js';
-import { sessionRoute } from '../../shared/session-management.js';
+import { runSessionBatch, sessionRoute } from '../../shared/session-management.js';
 import { compareSessionsByRecentUpdate, filterSessionsByTab, groupSessionsByLocalDate, sessionListComparator } from '../../shared/session-list-pipeline.js';
 import { isDefaultChatTitle } from '../../shared/i18n.js';
 
@@ -89,9 +89,11 @@ export const SearchView = ({ theme, history, t, language, archived = EMPTY_ARCHI
     { id: 'pinned_first', label: t.sidebarTaskSortPinnedFirst },
     { id: 'recent', label: t.sidebarTaskSortRecent },
   ];
-  const sourceHistory = (showArchived
-    ? [...archivedHistory].sort(compareSessionsByRecentUpdate)
-    : filterSessionsByTab(history || [], listFilter).sort(sessionListComparator(listSort)));
+  const rawList = showArchived ? archivedHistory : (history || []);
+  // 筛选/排序走 shared/session-list-pipeline(与 main.jsx 侧栏任务列表同一条管线);
+  // 已收纳面板无 tab 过滤,恒按最近更新排。
+  const sourceHistory = (showArchived ? rawList : filterSessionsByTab(rawList, listFilter))
+    .sort(showArchived ? compareSessionsByRecentUpdate : sessionListComparator(listSort));
 
   // 筛选菜单:点外部/Escape 关闭(与侧栏筛选菜单同款交互)
   useOutsidePointerClose(filterOpen, () => setFilterOpen(false), [filterRef], {
@@ -100,9 +102,9 @@ export const SearchView = ({ theme, history, t, language, archived = EMPTY_ARCHI
     preventEscapeDefault: true,
   });
 
-  // 按本地日历日分组:组内时间倒序(sourceHistory 已按当前面板排好序,组内顺序即排序结果),
-  // 组间日期倒序,无时间戳落 'unknown' 沉底
-  const dateGroups = groupSessionsByLocalDate(sourceHistory, (chat) => localDateKey(chat.updatedAt));
+  // 按本地日历日分组:组内时间倒序,组间日期倒序,无时间戳落 'unknown' 沉底
+  // (sourceHistory 已按当前面板排好序,组内顺序即排序结果)
+  const dateGroups = groupSessionsByLocalDate(sourceHistory, chat => localDateKey(chat.updatedAt));
   // 'all' = 全部日期;未选或所选日期已不存在时,默认落在最近一天
   const activeDate = selectedDate === 'all'
     ? 'all'
@@ -135,9 +137,9 @@ export const SearchView = ({ theme, history, t, language, archived = EMPTY_ARCHI
   });
   const toggleSelectAll = () => setSelectedIds(allVisibleSelected ? new Set() : new Set(visibleIds));
   const switchPanel = (toArchived) => { setShowArchived(toArchived); exitBatch(); };
-  const runBatchArchive = () => { if (onArchiveMany) { onArchiveMany([...selectedIds]); } exitBatch(); };
-  const runBatchDelete = () => { if (onDeleteMany) { onDeleteMany([...selectedIds]); } exitBatch(); };
-  const runBatchRestore = () => { if (onRestoreMany) { onRestoreMany([...selectedIds]); } exitBatch(); };
+  const runBatchArchive = () => { if (onArchiveMany) onArchiveMany(Array.from(selectedIds), runSessionBatch); exitBatch(); };
+  const runBatchDelete = () => { if (onDeleteMany) onDeleteMany(Array.from(selectedIds), runSessionBatch); exitBatch(); };
+  const runBatchRestore = () => { if (onRestoreMany) onRestoreMany(Array.from(selectedIds), runSessionBatch); exitBatch(); };
 
   const handlePickDate = (key) => {
     setSelectedDate(key);
@@ -159,8 +161,17 @@ export const SearchView = ({ theme, history, t, language, archived = EMPTY_ARCHI
           key={chat.id}
           role="button"
           tabIndex={0}
+          aria-pressed={selected}
           onClick={() => toggleSelect(chat.id)}
-          onKeyDown={(event) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); toggleSelect(chat.id); } }}
+          onKeyDown={(event) => {
+            // 与 BrowserView 标签行/tool-renderers 先例同款守卫：行内未来若嵌
+            // 真控件，先判来源避免吞掉其原生 Enter/Space 激活；role=button 不
+            // 会从 keydown 合成 click，event.repeat 需显式拦截长按连发。
+            if (event.target !== event.currentTarget || event.repeat) return;
+            if (event.key !== 'Enter' && event.key !== ' ') return;
+            event.preventDefault();
+            toggleSelect(chat.id);
+          }}
           className="flex items-center gap-3 px-4 py-[10px] cursor-pointer rounded-[16px] transition-colors hover:bg-[#F0F4F9] dark:hover:bg-[#1E1F20]"
         >
           <CircleCheck checked={selected} />

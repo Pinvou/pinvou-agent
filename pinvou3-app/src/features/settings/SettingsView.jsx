@@ -1,12 +1,13 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { Check, ChevronDown, Code, Cpu, Database, Globe, MessageSquare, Plus, RefreshCw, Search, Sparkles, Users, Wrench, X } from '../../components/icons.jsx';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
+import { Check, ChevronDown, ChevronLeft, ChevronRight, Code, Cpu, Database, Globe, MessageSquare, Plus, RefreshCw, Search, Sparkles, User, Users, Wrench, X } from '../../components/icons.jsx';
 import { Toggle } from '../../components/Toggle.jsx';
 import { ConfirmDialog } from '../../components/ConfirmDialog.jsx';
 import PetSettingsSection from '../pet/PetSettingsSection.jsx';
 import { DEFAULT_PET_ID } from '../pet/pet-registry.js';
 import { bridge, isLocalModel, useBridgeState } from '../../hooks/useBridge.js';
-import { can, isWeb } from '../../shared/platform.js';
 import { copyClipboardText } from '../../shared/clipboard.js';
+import { can, isWeb } from '../../shared/platform.js';
 import { isImeComposing } from '../../shared/ime-guard.mjs';
 import { pathBasename } from '../../shared/path-utils.js';
 import { invokeTauri } from '../../platform/tauri/client.js';
@@ -15,7 +16,7 @@ import {
   MODEL_PRESET_DEFS, PROVIDER_KIND_CODING_PLAN, PROVIDER_KIND_OFFICIAL_API, PROVIDER_KIND_CUSTOM,
   MODEL_CATALOG, CLOUD_MODEL_PROVIDERS,
   BRAND_ICON_BY_PRESET, BRAND_ICON_BY_VENDOR,
-  presetProviderLabel,
+  presetOptionsI18n, presetProviderLabel,
   normalizedProviderBaseUrl, findCloudProviderForModel, providerLabelForModel, isCodingPlanModel, catalogItemMatchesModel,
   catalogImageCapableForModel,
   groupModelsForSelector,
@@ -23,7 +24,11 @@ import {
   reasoningEffortForModelSwitch, normalizeStoredReasoningEffort,
 } from './model-catalog.js';
 import { CommunityPanel } from './CommunityPanel.jsx';
-import { COMMUNITY_DISCUSSIONS_URL } from './community-config.js';
+import {
+  COMMUNITY_DISCUSSIONS_URL,
+  COMMUNITY_QQ_GROUP_NUMBER,
+  COMMUNITY_QQ_QR_IMAGE_SRC,
+} from './community-config.js';
 import { ProvidersSection } from './ProvidersSection.jsx';
 import {
   VOICE_POSTPROCESS_ENABLED_KEY,
@@ -224,6 +229,7 @@ function imageCapabilityForCatalogModel(model) {
 // Stable default: avoid creating a fresh array literal on every render (react/no-unstable-default-props).
 /** @type {SettingsModelEntry[]} */
 const EMPTY_MODELS = [];
+const DEFAULT_ENABLED_SEARCH_PROVIDERS = ['bing'];
 
 /**
  * @param {MemoryItem} item - Memory item with timestamps.
@@ -241,8 +247,7 @@ const formatMemoryTime = (item, copy) => {
   return copy.memoryTimeDate(date.getMonth() + 1, date.getDate());
 };
 
-// Keychain credential check (shared by the model form and the search-source list): credentials exist, or
-// credential_state is explicitly marked configured / env_override.
+// Keychain credential check: credentials exist, or credential_state is explicitly configured / env_override.
 function hasStoredCredential(record) {
   const state = (record && record.credential_state) || ((record && record.has_secret) ? 'configured' : 'missing');
   return !!(record && record.has_secret) || state === 'configured' || state === 'env_override';
@@ -346,8 +351,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
       );
     };
 
-
-    const WebAccessModal = ({ bs, t, onClose }) => {
+    const WebAccessModal = ({ theme, bs, t, onClose }) => {
       const canManageWebAccess = can('webAccessAdmin');
       const [refreshConfirmOpen, setRefreshConfirmOpen] = useState(false);
       const [actionBusy, setActionBusy] = useState(false);
@@ -382,7 +386,8 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
         try {
           await bridge.remoteControl.refreshRemoteControlQr(null);
           setRefreshConfirmOpen(false);
-        } catch { /* ignore close failure */ } finally {
+        } catch (_) {
+        } finally {
           setActionBusy(false);
         }
       }
@@ -431,19 +436,6 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
         catch { /* revoke failure surfaced by the banner */ }
         finally { setActionBusy(false); }
       }
-
-      // Escape closes the layered dialog: the rotate-confirm overlay first, then the
-      // modal itself. Skipped while an action is in flight so an in-progress call is
-      // never discarded mid-flight.
-      useEffect(() => {
-        const onModalKeyDown = (e) => {
-          if (e.key !== 'Escape' || actionBusy) return;
-          if (refreshConfirmOpen) setRefreshConfirmOpen(false);
-          else onClose();
-        };
-        window.addEventListener('keydown', onModalKeyDown);
-        return () => window.removeEventListener('keydown', onModalKeyDown);
-      }, [actionBusy, refreshConfirmOpen, onClose]);
 
       if (!canManageWebAccess) return null;
 
@@ -494,9 +486,8 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
               </div>
             ) : (
               <div className={`text-[13px] px-3 py-4 rounded-xl bg-[#F1F3F4] text-[#3C4043] dark:bg-white/5 dark:text-[#C4C7C5]`}>
-                {/* Round-11 复审 minor:错误文本已由状态行 detail 与红色横幅
-                    各渲染一次;占位盒退回「未开启」缺省,同一句恢复提示不再
-                    在 420px 弹窗里连排三遍。 */}
+                {/* 错误文本已由状态行 detail 与红色横幅各渲染一次;占位盒退回
+                    「未开启」缺省,同一句恢复提示不再在弹窗里连排三遍。 */}
                 {webAccess.starting
                   ? remoteCopy.generating
                   : (statusKey === 'error' ? remoteCopy.notStarted : (webAccessErrorText || remoteCopy.notStarted))}
@@ -530,10 +521,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
             </div>
             {refreshConfirmOpen && (
               // biome-ignore lint/a11y/useKeyWithClickEvents: background click-to-close layer; keyboard path handled by the Escape listener and the cancel button
-              // biome-ignore lint/a11y/noStaticElementInteractions: background click-to-close layer; non-interactive container
               <div className="absolute inset-0 z-10 flex items-center justify-center p-4 rounded-[22px] bg-black/55" onClick={() => !actionBusy && setRefreshConfirmOpen(false)}>
-                {/* biome-ignore lint/a11y/useKeyWithClickEvents: click-bubbling stop layer; keyboard events need no bubbling */}
-                {/* biome-ignore lint/a11y/noStaticElementInteractions: click-bubbling stop layer; non-interactive container */}
                 <div onClick={e => e.stopPropagation()} className={`w-full max-w-[330px] rounded-[18px] p-5 shadow-2xl bg-white dark:bg-[#2A2B2D]`}>
                   <div className="text-[16px] font-semibold">{remoteCopy.refreshTitle}</div>
                   <div className={`text-[13px] leading-relaxed mt-2 text-[#5F6368] dark:text-[#B7BBC0]`}>{remoteCopy.refreshDesc}</div>
@@ -614,6 +602,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
         && (!initialProvider || group.key === initialProvider.key)
         && group.items.some(item => !item.custom && catalogItemMatchesModel(item, initial.model))
       );
+      const canSetUpLocalModel = can('localModelSetup');
       const [name, setName] = useState(initial.name || '');
       const [alias, setAlias] = useState(initial.alias || '');
       const [nameTouched, setNameTouched] = useState(!initial.__new && !!initial.name);
@@ -635,6 +624,12 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
       const [model, setModel] = useState(initial.model || '');
       const [baseUrl, setBaseUrl] = useState(initial.base_url || '');
       const [contextWindow, setContextWindow] = useState(initial.context_window_tokens ? String(initial.context_window_tokens) : '');
+      // 上下文字段的编辑意图:表单挂载时的快照可能是旧值(后台商店同步可能已
+      // 把旧 32K 修复为 256K 并落盘一次性迁移标记)。未编辑时保存带
+      // preserve_context_window_tokens,后端保留库内最新值;用户编辑过(含目录
+      // 切换等显式重置)才提交表单值,显式改回 32K/清空仍然有效。
+      // 独立的编辑意图也保护首次探测期间刚确认的选择，即使仍为原来的 32K。
+      const [contextWindowTouched, setContextWindowTouched] = useState(false);
       const [maxOutput, setMaxOutput] = useState(initial.max_output_tokens ? String(initial.max_output_tokens) : '');
       // Thinking effort: initialize from the stored value (normalize first —
       // legacy records may carry pre-normalization values such as deepseek's
@@ -653,6 +648,12 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
       const [noAuth, setNoAuth] = useState(!initial.__new && initial.preset !== 'local_vllm' && initial.provider_kind !== PROVIDER_KIND_CODING_PLAN && initial.auth_mode === 'none');
       // 端口输入框（base_url 行内）的行内校验错误；与 localPortError（检测框）独立。
       const [baseUrlPortError, setBaseUrlPortError] = useState(null);
+      // 端口框编辑草稿：null = 未在编辑（回显 base_url 派生值）。编辑期间逐键只更新
+      // 草稿并即时校验，blur/Enter 才提交到 base_url —— WHATWG 默认端口归一化会把
+      // 中间输入（http 下打到 "80"、https 下打到 "443"）瞬间归一成空串再回显，逐键
+      // 改写 base_url 会让 8080/4430 这类常用端口无法连续键入（review zhuowp
+      // 2026-11-18 P2：端口框无法逐键输入常用端口）。
+      const [baseUrlPortDraft, setBaseUrlPortDraft] = useState(null);
       const [localKeyEnabled, setLocalKeyEnabled] = useState(!initial.__new && initial.preset === 'local_vllm' && !!initial.has_secret);
       const [pickerOpen, setPickerOpen] = useState(!!initial.__new && initial.preset !== 'local_vllm');
       const [pickerTab, setPickerTab] = useState(initial.__scope === 'local' ? 'local' : 'cloud');
@@ -666,6 +667,8 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
       // 让已显示的结果不再描述当前输入,清掉避免误读。
       // eslint-disable-next-line react-hooks/set-state-in-effect -- 失效清空是这条 effect 的全部目的;依赖即输入本身,不构成级联循环
       useEffect(() => { setTestResult(null); }, [apiKey, noAuth, keyAction]);
+      const [detecting, setDetecting] = useState(false);
+      const [detectResult, setDetectResult] = useState(null); // { candidates } | { error } | null
       const [localDetecting, setLocalDetecting] = useState(false);
       const [localDetectResult, setLocalDetectResult] = useState(null);
       // In-flight row key (row.key) for local candidate row adds: drives the
@@ -774,7 +777,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
       const [imageTesting, setImageTesting] = useState(false);
       const [imageTestResult, setImageTestResult] = useState(null); // { status, verified, summary } | null
       const localizeProvider = group => group
-        ? { ...group, ...settingsCopy.providerCatalog[group.key] }
+        ? { ...group, ...(settingsCopy.providerCatalog[group.key] || {}) }
         : null;
       const baseCatalogGroups = (MODEL_CATALOG[modelScope] || MODEL_CATALOG.cloud).map(localizeProvider);
       const catalogGroups = !initial.__new && modelScope === 'cloud'
@@ -807,6 +810,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
         trimInputs: true,
         noAuth,
       });
+      // eslint-disable-next-line sonarjs/cognitive-complexity -- settings page aggregates many form branches; splitting needs a dedicated design; tracked via this suppression for now
       function normalizeConnectionTestResult(value, isCodingPlanProvider) {
         if (value && typeof value === 'object' && !Array.isArray(value)) {
           const code = String(value.code || (value.ok ? 'ok' : 'unknown'));
@@ -842,6 +846,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
         if (!imageCapabilityTouched) setImageCapability(imageCapabilityForCatalogModel(nextModel));
         if (!nameTouched) setName(p === 'local_vllm' ? settingsCopy.localModelName(nextModel) : (item.custom ? group.title : (item.title || presetProviderLabel(p, t))));
         setContextWindow(p === 'local_vllm' ? '262144' : '');
+        setContextWindowTouched(true);
         // The output cap is no longer prefilled with 24K: left empty like
         // cloud/custom, declared uniformly by the runtime window tiers.
         setMaxOutput('');
@@ -919,31 +924,40 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
         }
       }
       // base_url 的显式端口（无显式端口 = ''，即走 scheme 默认）。
-      // 端口框输入 → 原位改写 base_url 的端口（保留 scheme/host/path）。
-      // 校验口径与本地检测端口框一致：空串 = 移除显式端口（走 scheme 默认）；
-      // 非纯数字或超出 1-65535（含 0）只报错不改 URL，输入框值始终由 base_url
-      // 派生，因此非法输入会被弹回上一个合法值。
-      function handleBaseUrlPortChange(raw) {
+      // 编辑期（草稿非空）：逐键只更新草稿并按同一口径即时校验（空串合法 =
+      // 移除显式端口走 scheme 默认；非纯数字或超出 1-65535 含 0 报错），不触碰
+      // base_url。提交期（blur/Enter）：草稿合法才原位改写 base_url 的端口
+      // （保留 scheme/host/path）；非法提交保留草稿文本与错误提示等待修正，
+      // 不把输入弹回旧值 —— 逐键改写会被 WHATWG 默认端口归一化破坏中间输入
+      // （review zhuowp 2026-11-18 P2）。
+      function validateBaseUrlPortDraft(raw) {
         const trimmed = raw.trim();
         if (trimmed === '') {
-          const parsed = parseHttpUrl(baseUrl);
-          if (!parsed) return;
-          parsed.port = '';
           setBaseUrlPortError(null);
-          handleBaseUrlChange(serializeParsedBaseUrl(parsed));
-          return;
+          return true;
         }
-        const port = /^\d+$/.test(trimmed) ? Number(trimmed) : NaN;
+        const port = /^\d+$/.test(trimmed) ? Number(trimmed) : NaN; // eslint-disable-line sonarjs/concise-regex -- keep [^0-9] literal instead of \D; readability first
         if (!Number.isSafeInteger(port) || port < 1 || port > 65535) {
           setBaseUrlPortError(settingsCopy.localPortInvalid);
-          return;
+          return false;
         }
+        setBaseUrlPortError(null);
+        return true;
+      }
+      function commitBaseUrlPortDraft() {
+        if (baseUrlPortDraft === null) return;
+        const raw = baseUrlPortDraft;
+        if (!validateBaseUrlPortDraft(raw)) return;
+        setBaseUrlPortDraft(null);
         const parsed = parseHttpUrl(baseUrl);
         if (!parsed) return;
-        parsed.port = String(port);
-        setBaseUrlPortError(null);
+        const trimmed = raw.trim();
+        parsed.port = trimmed === '' ? '' : String(Number(trimmed));
         handleBaseUrlChange(serializeParsedBaseUrl(parsed));
       }
+      // base_url 在编辑之外被改动（预设切换、表单重置等）时，草稿失去意义，
+      // 丢弃并回到派生回显。
+      useEffect(() => { setBaseUrlPortDraft(null); }, [baseUrl, preset]);
       // URL API 的 toString 在空路径时补一个尾斜杠；只剥这个补出来的斜杠，
       // 不顺手动用户自己写的路径尾斜杠（如 .../v1/ —— 与直接编辑 URL 行的
       // 行为一致，手动输入不归一化）。裸主机（pathname === '/'）上用户自己
@@ -966,13 +980,13 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
         if (!latestFieldsRef.current.maxOutput && Number.isFinite(probedOutput) && probedOutput > 0) { setMaxOutput(String(probedOutput)); filled = true; }
         if (filled) setFilledFromEndpoint(true);
       }
+
       async function handleTest() {
         if (!bridge.available) return;
         setTesting(true); setTestResult(null);
-        const enteredAuthKey = keyAction === 'replace' || (isLocalPreset && localKeyEnabled) ? apiKey.trim() : '';
-        // 测试连接要与保存后的鉴权形态一致：免鉴权声明生效时不携带已输入
-        // 的 key（开关开着时 key 行隐藏，但已输入的 key 仍残留 state）。
-        const testKey = !isLocalPreset && !isCodingPlan && noAuth ? '' : enteredAuthKey;
+        const testKey = !isLocalPreset && !isCodingPlan && noAuth
+          ? ''
+          : keyAction === 'replace' || (isLocalPreset && localKeyEnabled) ? apiKey.trim() : '';
         // resolve 时刻守卫(复审 M5):点击瞬间快照 base URL,resolve 时发现
         // 表单已改走就整份丢弃——结果(含失败结果)属于旧端点,静默丢弃,
         // 不打扰用户。同 URL 的生效输入(r14 P3:pending 测试不得在凭据变化
@@ -982,8 +996,6 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
         const probedBaseUrl = baseUrl.trim();
         const probedInputs = { key: apiKey.trim(), noAuth, keyAction };
         try {
-          // noAuth 随请求下发：后端据此跳过已保存凭据回退（残留 key 不得
-          // 在保存前发往新填的 URL，与保存后的鉴权形态完全一致）。
           const result = await bridge.models.testModelConnection(baseUrl.trim(), testKey, initial.__new ? null : initial.id, !isLocalPreset && !isCodingPlan && noAuth);
           if (baseUrlRef.current.trim() !== probedBaseUrl) return;
           const liveInputs = testInputsRef.current;
@@ -1012,8 +1024,8 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
         if (!bridge.available || typeof bridge.models.probeEndpointModels !== 'function' || fetchingModels || savingModel) return;
         const probedBaseUrl = baseUrl.trim();
         if (!probedBaseUrl) return;
-        const enteredAuthKey = keyAction === 'replace' || (isLocalPreset && localKeyEnabled) ? apiKey.trim() : '';
-        const probedAuth = !isLocalPreset && !isCodingPlan && noAuth ? '' : enteredAuthKey;
+        const probedNoAuth = !isLocalPreset && !isCodingPlan && noAuth;
+        const probedAuth = probedNoAuth ? '' : keyAction === 'replace' || (isLocalPreset && localKeyEnabled) ? apiKey.trim() : '';
         const probedPreset = preset;
         // 探测序号递增:picker 以此为 key 重挂,新列表的 filter/滚动干净复位。
         setEndpointFetchSeq(seq => seq + 1);
@@ -1038,6 +1050,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
           // 切免鉴权或换 preset,旧凭证探得的列表不得在新凭证下打开
           // (picker 的 Add 会按当前凭证落库,旧列表的模型可能无权访问)。
           if (probeAuthRef.current !== probedAuth) return;
+          if (probeNoAuthRef.current !== probedNoAuth) return;
           if (probePresetRef.current !== probedPreset) return;
           setEndpointListing(listing && typeof listing === 'object' ? listing : { status: 'error', models: [] });
           setEndpointPickerOpen(true);
@@ -1049,6 +1062,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
           // reject 路径同键(review P2 2026-11-17):旧凭证的探测失败同样不得
           // 以提示挂在新凭证表单下。
           if (probeAuthRef.current !== probedAuth) return;
+          if (probeNoAuthRef.current !== probedNoAuth) return;
           if (probePresetRef.current !== probedPreset) return;
           setFetchModelsMessage(normalizeConnectionTestResult(e, isCodingPlan));
         }
@@ -1087,7 +1101,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
           provider_kind: providerKind || null,
           vendor: vendor || null,
           endpoint_mode: endpointMode || null,
-          auth_mode: !isLocalPreset && !isCodingPlan && noAuth ? 'none' : null,
+          auth_mode: noAuthActive ? 'none' : null,
           image_capability_override: imageCapability || 'pinvou',
           vision_model_id: null,
           reasoning_effort: null,
@@ -1385,20 +1399,77 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
         }
         finally { setImageTesting(false); }
       }
+      // 探测本机 vLLM：只扫 127.0.0.1/localhost 的 8000-8002，探到唯一可用实例直接自动填充。
+      function applyCandidate(c) {
+        if (!c) return;
+        // 优先填充已加载的模型：Ollama/LM Studio 的列表含全部已下载模型，
+        // 选未加载的模型 = 首次推理时由框架 JIT 静默载入内存（可能几十 GB）。
+        const entries = Array.isArray(c.models) && c.models.length
+          ? c.models.map(m => (typeof m === 'string' ? { id: m, loaded: null } : m))
+          : [];
+        const preferred = entries.find(e => e && e.id && e.loaded === true)
+          || entries.find(e => e && e.id && e.loaded == null);
+        const modelId = preferred ? preferred.id : (c.model || '');
+        if (c.base_url) setBaseUrl(c.base_url);
+        if (modelId) { setModel(modelId); if (!name.trim()) setName(modelId); }
+        // 与手输模型 ID 同口径:检测回填是显式换模型,未手动改过档位时按标注预填。
+        if (!imageCapabilityTouched) setImageCapability(imageCapabilityForCatalogModel(modelId || ''));
+        setApiKey('');
+        setKeyAction(initial.__new ? 'replace' : 'keep_existing');
+      }
+      async function handleDetect() {
+        if (!canSetUpLocalModel || !bridge.available || detecting) return;
+        // macOS/Windows 后端无 discover_local_vllm 命令(已 cfg linux),
+        // 此处非 Linux 直接返回,避免 invoke 不存在的命令 reject 报错。
+        if (!bridge.available || detecting) return;
+        if (!localVllmSupported) return;
+        setDetecting(true); setDetectResult(null); setTestResult(null);
+        try {
+          const result = await bridge.vllm.discoverLocalVllm({
+            currentBaseUrl: baseUrl.trim() || null,
+            savedBaseUrl: initial.base_url || null,
+          });
+          const online = ((result && result.candidates) || []).filter(c => c.status !== 'offline');
+          setDetectResult({ candidates: online });
+          // 唯一可用实例直接填充——但只自动填充"已加载"的模型。Ollama/LM Studio
+          // 的列表接口返回全部已下载模型，JIT 机制下选未加载模型 = 首次推理时
+          // 静默载入内存（可能是几十 GB），必须交给用户显式选择。
+          if (online.length === 1) {
+            const c = online[0];
+            const entries = Array.isArray(c.models) && c.models.length
+              ? c.models.map(m => (typeof m === 'string' ? { id: m, loaded: null } : m))
+              : (c.model ? [{ id: c.model, loaded: null }] : []);
+            const loadedEntry = entries.find(e => e && e.id && e.loaded === true);
+            if (loadedEntry) applyCandidate({ base_url: c.base_url, model: loadedEntry.id });
+          }
+        } catch (e) {
+          setDetectResult({ error: String(e) });
+        } finally {
+          setDetecting(false);
+        }
+      }
+      function vllmStatusLabel(status) {
+        if (status === 'busy') return t.vllmDetectBusy;
+        if (status === 'ready') return t.vllmDetectReady;
+        if (status === 'mismatch') return t.vllmDetectMismatch;
+        return t.vllmDetectOffline;
+      }
       const isLocalPreset = preset === 'local_vllm';
-      const enteredAuthKey = keyAction === 'replace' || (isLocalPreset && localKeyEnabled) ? apiKey.trim() : '';
+      const showCodingPlanModelField = !isLocalPreset && isCodingPlan;
+      // base_url 的解析结果：端口框的回显值与只读态都由它派生（URL 不可解析
+      // 时端口框只读置空）。
+      const parsedBaseUrl = parseHttpUrl(baseUrl);
       // 端点探测的有效鉴权载荷同款镜像(review P2 2026-11-17):探测在飞时换 key
       // 或切免鉴权姿态,旧账号的列表不得在新凭证下打开——凭据维度并入失效键。
       // (镜像必须位于 isLocalPreset/isCodingPlan 声明之后:render 路径在此处
       // 直读它们,声明前直读是 TDZ 崩溃——noInvalidUseBeforeDeclaration。)
       const probeAuthRef = useRef('');
-      probeAuthRef.current = !isLocalPreset && !isCodingPlan && noAuth ? '' : enteredAuthKey; // eslint-disable-line react-hooks/refs -- synchronously mirror the effective auth payload
+      probeAuthRef.current = !isLocalPreset && !isCodingPlan && noAuth ? '' : keyAction === 'replace' || (isLocalPreset && localKeyEnabled) ? apiKey.trim() : ''; // eslint-disable-line react-hooks/refs -- synchronously mirror the effective auth payload
+      const probeNoAuthRef = useRef(false);
+      probeNoAuthRef.current = !isLocalPreset && !isCodingPlan && noAuth; // eslint-disable-line react-hooks/refs -- mirror the effective keyless posture
       // 协议 preset 同款镜像:同 URL 同凭证但 preset 切换,列表语义同样属于旧协议。
       const probePresetRef = useRef(preset);
       probePresetRef.current = preset; // eslint-disable-line react-hooks/refs -- synchronously mirror the live protocol preset
-      // base_url 的解析结果：端口框的回显值与只读态都由它派生（URL 不可解析
-      // 时端口框只读置空）。
-      const parsedBaseUrl = parseHttpUrl(baseUrl);
       const showProviderModelField = !isLocalPreset && !!activeProvider && Array.isArray(activeProvider.items) && activeProvider.items.length > 0;
       const showModelIdField = isLocalPreset || customModel || showProviderModelField;
       // API 地址字段：本地预设始终可见（端口写在 URL 里）；云端预设全部可见
@@ -1424,9 +1495,15 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
       const modalTitle = initial.__new
         ? (isCodingPlan ? settingsCopy.addProvider(selectedProvider) : t.modelFormAddTitle)
         : (isCodingPlan ? settingsCopy.editProvider(selectedProvider) : t.modelFormEditTitle);
-      const saveName = showDisplayNameField || isLocalPreset ? (name.trim() || settingsCopy.localModelName(model.trim())) : (model.trim() || selectedProvider);
+      const saveName = showDisplayNameField
+        ? (name.trim() || settingsCopy.localModelName(model.trim()))
+        : (isLocalPreset ? (name.trim() || settingsCopy.localModelName(model.trim())) : (model.trim() || selectedProvider));
       const credentialState = initial.credential_state || (initial.has_secret ? 'configured' : 'missing');
       const hasSavedKey = hasStoredCredential(initial);
+      const keyStatusText = credentialState === 'env_override' ? t.credEnvOverride
+        : credentialState === 'unavailable' ? t.credUnavailable
+        : hasSavedKey ? t.credConfigured
+        : t.credNotConfigured;
       const hasUsableApiKey = isLocalPreset || noAuthActive || hasSavedKey || !!apiKey.trim();
       const canSave = !!(saveName && model.trim() && baseUrl.trim() && hasUsableApiKey);
       async function toggleApiKeyVisibility() {
@@ -1490,6 +1567,8 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
             id, name: saveName, preset,
             alias: showAliasField ? (alias.trim() || null) : null,
             context_window_tokens: Number.isFinite(contextTokens) && contextTokens > 0 ? contextTokens : null,
+            preserve_context_window_tokens: !contextWindowTouched,
+            context_window_edit_requested: contextWindowTouched,
             max_output_tokens: Number.isFinite(outputTokens) && outputTokens > 0 ? outputTokens : null,
             // 仅当前表单模型支持档位时保存；手输 model 变为无档位模型时置 null(#209)。
             reasoning_effort: reasoningEffortTiers.length > 0 ? (reasoningEffort || null) : null,
@@ -1699,6 +1778,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
         setBaseUrl(defs.baseUrl);
         setName(settingsCopy.localModelName(''));
         setContextWindow('');
+        setContextWindowTouched(true);
         setMaxOutput('');
         setApiKey('');
         setKeyAction('keep_existing');
@@ -1729,6 +1809,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
       }
       const catalogSectionTitleClass = `px-1 mb-2 text-[12px] leading-4 font-semibold text-[#8A8A8E] dark:text-[#8E8E93]`;
       const catalogGroupClass = `overflow-hidden rounded-[16px] bg-[#F2F2F7] dark:bg-[#2C2C2E]`;
+      const formSectionTitle = `px-1 mb-1.5 text-[12px] leading-4 font-semibold text-[#8A8A8E] dark:text-[#8E8E93]`;
       const formGroup = `overflow-hidden rounded-[16px] bg-[#F2F2F7] dark:bg-[#2C2C2E]`;
       const formDivider = 'border-black/[0.10] dark:border-white/[0.10]';
       // 「获取模型列表」与「测试连接」共用同一颗蓝色胶囊按钮(样式去重)。
@@ -1815,14 +1896,15 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
           </>
         );
       };
-      const renderInlineField = ({ label, value, onChange, placeholder, type = 'text', trailing, readOnly = false, testId, inputMode, spellCheck }) => (
+      const renderInlineField = ({ label, value, onChange, placeholder, type = 'text', trailing, readOnly = false, testId, inputMode, spellCheck, onBlur, onKeyDown }) => (
         <div className={`min-h-[54px] flex items-center gap-3 px-4 py-2.5 border-b last:border-b-0 ${formDivider}`}>
-          {/* biome-ignore lint/a11y/noLabelWithoutControl: field label and input are siblings; the label has no htmlFor association, switching to span would deviate from the existing structure */}
           <label className={`shrink-0 text-[14px] leading-5 text-[#1C1C1E] dark:text-[#F2F2F7]`}>{label}</label>
           <input
             type={type}
             value={value}
             onChange={onChange}
+            onBlur={onBlur}
+            onKeyDown={onKeyDown}
             readOnly={readOnly}
             placeholder={placeholder}
             data-testid={testId}
@@ -2169,10 +2251,8 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
       // 老版本桌面/被拒 web 白名单下 bridge.models.probeEndpointModels 不存在:
       // 探活禁用按钮并给 title 提示(与 testImageInputCapability 同款惯例)。
       const probeEndpointModelsAvailable = !!(bridge.available && typeof bridge.models.probeEndpointModels === 'function');
-      const visionOptions = [
-        { key: '', label: settingsCopy.visionModelNone },
-        ...visionCandidates.map(item => ({ key: item.id, label: selectorMainLabel(item, t) || item.model })),
-      ];
+      const visionOptions = [{ key: '', label: settingsCopy.visionModelNone }]
+        .concat(visionCandidates.map(item => ({ key: item.id, label: selectorMainLabel(item, t) || item.model })));
       const renderPickerRow = ({ testId, label, value, options, currentKey, open, onToggle, onChoose, probingKey, probeError }) => (
         <>
           <button
@@ -2219,14 +2299,14 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
           )}
         </>
       );
-      // eslint-disable-next-line sonarjs/cognitive-complexity -- settings page aggregates many form branches; splitting needs a dedicated design; tracked via this suppression for now
       const renderImageInputSection = () => {
         const capabilityLabel = (imageCapabilityOptions.find(option => option.key === imageCapability) || imageCapabilityOptions[0]).label;
         const visionLabel = (visionOptions.find(option => option.key === visionModelId) || visionOptions[0]).label;
         // 结果文案:supported 附模型回复摘要;仅当结果为 supported 且档位为「自动处理」时提示可设「支持图片」。
         // unverified(未识别出测试色 / 400 非图片拒绝)统一「原因未知」,不得宣称支持或不支持。
-        const imageTestText = imageTestResult
-          ? imageTestResult.status === 'supported'
+        const imageTestText = !imageTestResult
+          ? settingsCopy.imageCapabilityTestHint
+          : imageTestResult.status === 'supported'
             ? settingsCopy.imageCapabilityTestSupported
               + (imageTestResult.summary ? ` · ${settingsCopy.imageCapabilityTestReply(imageTestResult.summary)}` : '')
               + (imageCapability === 'pinvou' ? ` · ${settingsCopy.imageCapabilityTestEnableHint}` : '')
@@ -2241,17 +2321,16 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
                 // never a single-language guidance string.
                 : imageTestResult.httpStatus === 402
                   ? settingsCopy.connectionMessages.billing + (imageTestResult.summary ? ` · ${imageTestResult.summary}` : '')
-                  : settingsCopy.imageCapabilityTestError + (imageTestResult.summary ? ` · ${imageTestResult.summary}` : '')
-          : settingsCopy.imageCapabilityTestHint;
-        const imageTestColor = imageTestResult
-          ? imageTestResult.status === 'supported'
+                  : settingsCopy.imageCapabilityTestError + (imageTestResult.summary ? ` · ${imageTestResult.summary}` : '');
+        const imageTestColor = !imageTestResult
+          ? (isDark ? 'text-[#98989D]' : 'text-[#8A8A8E]')
+          : imageTestResult.status === 'supported'
             ? (isDark ? 'text-[#93D5A6]' : 'text-[#137333]')
             : imageTestResult.status === 'unsupported'
               ? (isDark ? 'text-[#FFD60A]' : 'text-[#FF9500]')
               : imageTestResult.status === 'unverified'
                 ? (isDark ? 'text-[#FFD60A]' : 'text-[#B25E00]')
-                : 'text-[#FF3B30]'
-          : (isDark ? 'text-[#98989D]' : 'text-[#8A8A8E]');
+                : 'text-[#FF3B30]';
         return (
           <section>
             <div className={formGroup}>
@@ -2390,6 +2469,25 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
                   {!noAuthActive && keyRevealError && <div className="px-1 mt-1.5 text-[12px] leading-4 text-[#FF3B30]">{keyRevealError}</div>}
                 </section>
               )}
+              {(showConfigFields && (reasoningEffortTiers.length > 0 || isLocalCompatible || localNoControlThinking)) && (
+                <section>
+                  <div className={formGroup}>
+                    <div className="min-h-[54px] flex items-center gap-3 px-4 py-2.5">
+                      <span className={`shrink-0 text-[14px] leading-5 text-[#1C1C1E] dark:text-[#F2F2F7]`}>{settingsCopy.reasoningEffort}</span>
+                      <ReasoningTierPicker
+                        t={t}
+                        variant="form"
+                        tiers={reasoningEffortTiers}
+                        selected={reasoningEffortDisplay}
+                        onSelect={setReasoningEffort}
+                        pending={probePending}
+                        noControlThinking={localNoControlThinking}
+                      />
+                    </div>
+                  </div>
+                  {!noAuthActive && keyRevealError && <div className="px-1 mt-1.5 text-[12px] leading-4 text-[#FF3B30]">{keyRevealError}</div>}
+                </section>
+              )}
               {showConfigFields && (
                 <section>
                   <div className={formGroup}>
@@ -2472,7 +2570,6 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
                     })}
                     {isLocalPreset && (
                       <div className={`min-h-[54px] flex items-center gap-3 px-4 py-2.5 border-b last:border-b-0 ${formDivider}`}>
-                        {/* biome-ignore lint/a11y/noLabelWithoutControl: field label and toggle button are siblings; the toggle carries aria-pressed itself */}
                         <label className={`shrink-0 text-[14px] leading-5 text-[#1C1C1E] dark:text-[#F2F2F7]`}>{settingsCopy.apiKeyRequired}</label>
                         <button type="button" onClick={() => setLocalKeyEnabled(v => !v)}
                           className={`ml-auto h-8 min-w-[52px] rounded-full px-1 flex items-center transition-colors ${localKeyEnabled ? 'bg-[#007AFF]' : ('bg-[#D1D1D6] dark:bg-[#3A3A3C]')}`}
@@ -2493,27 +2590,10 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
                       )}
                     </>
                   )}
+                  {keyRevealError && <div className="px-1 mt-1.5 text-[12px] leading-4 text-[#FF3B30]">{keyRevealError}</div>}
                 </section>
               )}
               {renderImageInputSection()}
-              {(showConfigFields && (reasoningEffortTiers.length > 0 || isLocalCompatible || localNoControlThinking)) && (
-                <section>
-                  <div className={formGroup}>
-                    <div className="min-h-[54px] flex items-center gap-3 px-4 py-2.5">
-                      <span className={`shrink-0 text-[14px] leading-5 text-[#1C1C1E] dark:text-[#F2F2F7]`}>{settingsCopy.reasoningEffort}</span>
-                      <ReasoningTierPicker
-                        t={t}
-                        variant="form"
-                        tiers={reasoningEffortTiers}
-                        selected={reasoningEffortDisplay}
-                        onSelect={setReasoningEffort}
-                        pending={probePending}
-                        noControlThinking={localNoControlThinking}
-                      />
-                    </div>
-                  </div>
-                </section>
-              )}
               {showConfigFields && (
                 <section>
                   <div className={formGroup}>
@@ -2543,6 +2623,31 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
                     </div>
                   )}
                 </section>
+              )}
+              {preset === 'local_vllm' && detectResult && (
+                <div className={`rounded-xl border p-3 space-y-2 border-[#E0E3E7] bg-[#F8F9FB] dark:border-[#333537] dark:bg-[#131314]`}>
+                  {detectResult.error ? (
+                    <span className={`text-[12px] text-[#C5221F] dark:text-[#F28B82]`}>{t.vllmDetectError(detectResult.error)}</span>
+                  ) : detectResult.candidates.length === 0 ? (
+                    <span className={`text-[12px] text-[#5F6368] dark:text-[#9AA0A6]`}>{t.vllmDetectNone}</span>
+                  ) : (
+                    <>
+                      <span className={`text-[12px] text-[#137333] dark:text-[#93D5A6]`}>{t.vllmDetectFound(detectResult.candidates.length)}</span>
+                      {detectResult.candidates.map(c => (
+                        <button type="button" key={c.base_url} onClick={() => applyCandidate(c)}
+                          className={`w-full text-left rounded-lg border px-3 py-2 transition-colors border-[#E0E3E7] hover:bg-[#F0F4F9] dark:border-[#333537] dark:hover:bg-[#2A2B2D]`}>
+                          <div className={`text-[13px] truncate text-[#1F1F1F] dark:text-[#E3E3E3]`}>{c.base_url}</div>
+                          <div className={`text-[11px] truncate text-[#5F6368] dark:text-[#9AA0A6]`}>
+                            {vllmStatusLabel(c.status)}
+                            {c.model ? ` · ${t.vllmDetectedModel}: ${c.model}` : ''}
+                            {c.max_model_len ? ` · ${t.vllmDetectedContext}: ${c.max_model_len}` : ''}
+                          </div>
+                        </button>
+                      ))}
+                    </>
+                  )}
+                  <span className={`text-[11px] block text-[#9AA0A6] dark:text-[#5F6368]`}>{t.vllmDetectHint}</span>
+                </div>
               )}
             </div>
             {/* 保存失败行内提示:弹窗保持,交用户修正后重试。 */}
@@ -2653,13 +2758,14 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
         {footer && <div className={`px-3 mt-2 text-[12px] leading-relaxed text-[#8A8A8E] dark:text-[#8E8E93]`}>{footer}</div>}
       </section>
     );
-    /** @param {{ label: string, desc?: string, value?: string, children?: import('react').ReactNode, onClick?: () => void, danger?: boolean }} props - Row content and optional click behavior. */
-    const IOSRow = ({ label, desc, value, children, onClick, danger }) => {
+    /** @param {{ label: string, desc?: string, value?: string, children?: import('react').ReactNode, onClick?: () => void, danger?: boolean, testId?: string }} props - Row content and optional click behavior. */
+    const IOSRow = ({ label, desc, value, children, onClick, danger, testId }) => {
       const RowTag = onClick ? 'button' : 'div';
       return (
       <RowTag
         type={onClick ? 'button' : undefined}
         onClick={onClick}
+        data-testid={testId}
         className={`w-full min-h-[58px] flex flex-wrap items-center gap-3 px-4 py-2.5 text-left border-b last:border-b-0 max-sm:flex-col max-sm:items-stretch ${
           'border-black/[0.12] text-[#1C1C1E] dark:border-white/[0.10] dark:text-[#F2F2F7]'
         } ${onClick ? ('hover:bg-black/[0.035] dark:hover:bg-white/[0.05]') : ''}`}
@@ -2673,8 +2779,8 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
       </RowTag>
       );
     };
-    /** @param {{ checked: boolean, onChange: (checked: boolean) => void }} props - Switch state. */
-    const IOSSwitch = ({ checked, onChange, disabled, 'aria-label': ariaLabel }) => <Toggle checked={checked} onChange={onChange} disabled={disabled} size="md" aria-label={ariaLabel} />;
+    /** @param {{ checked: boolean, onChange: (checked: boolean) => void, disabled?: boolean, ariaLabel?: string }} props - Switch state. */
+    const IOSSwitch = ({ checked, onChange, disabled, ariaLabel }) => <Toggle checked={checked} onChange={onChange} disabled={disabled} aria-label={ariaLabel} size="md" />;
     /** @param {{ id: string, icon: import('react').ReactNode, label: string, dot?: boolean, active: boolean, onSelect: (id: string) => void }} props - Sidebar section entry. */
     const SectionButton = ({ id, icon, label, dot, active, onSelect }) => (
       <button
@@ -2722,7 +2828,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
       const [showSearchKey, setShowSearchKey] = useState(false);
       const [draftKey, setDraftKey] = useState('');
       const hasSavedKey = searchHasKey(provider);
-      const canSaveSearch = !!String(draftKey || '').trim();
+      const canSaveSearch = (provider === 'bing' && isNew) || !!String(draftKey || '').trim();
       useEffect(() => {
         // eslint-disable-next-line react-hooks/set-state-in-effect -- reset the in-progress draft when switching search providers while the modal is open; controlled mirror of the provider prop
         setDraftKey('');
@@ -2791,7 +2897,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
               }
               setRestartDialog(null);
             }} className={`h-12 text-[17px] font-semibold border-r border-black/[0.12] text-[#007AFF] dark:border-white/[0.12] dark:text-[#0A84FF]`}>{settingsCopy.later}</button>
-            <button type="button" onClick={() => { setRestartDialog(null); type === 'search' ? onConfirmSearchConfig() : (bridge.available && bridge.updater.restartApp?.()); }} className="h-12 text-[17px] font-semibold text-[#007AFF]">{settingsCopy.restartNow}</button>
+            <button type="button" onClick={() => { setRestartDialog(null); type === 'search' ? onConfirmSearchConfig() : (bridge.available && bridge.updater.restartApp()); }} className="h-12 text-[17px] font-semibold text-[#007AFF]">{settingsCopy.restartNow}</button>
           </div>
         </div>
       </div>
@@ -3416,8 +3522,9 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
     };
 
     // eslint-disable-next-line sonarjs/cognitive-complexity -- settings page aggregates many form branches; splitting needs a dedicated design; tracked via this suppression for now
-    const SettingsView = ({ activeTheme, colorScheme, onColorSchemeChange, language, setLanguage, superPerm, setSuperPerm, taskCompletedNotif, setTaskCompletedNotif, inputNeededNotif, setInputNeededNotif, setSettingsToast, searchProvider, setSearchProvider, enabledSearchProviders, onAddSearchProvider, onDeleteSearchProvider, setSearchApiKey, savedModels, activeModelId, onSaveModel, onDeleteModel, onSetActiveModel, onSaveSearchConfig, onConfirmSearchConfig, onMemoryEnabledChange, onPetEnabledChange, bs, t, sidebarDateGrouping = true, onSidebarDateGroupingChange, chatStreamingAnimation = true, onChatStreamingAnimationChange, updateFocusTick, onCloseSettings, initialSection = 'general' }) => {
-      const settingsCopy = t.uiSettingsDetail;
+        // eslint-disable-next-line no-unused-vars, sonarjs/cognitive-complexity -- contract slot parameters kept; the settings page aggregates many form branches, splitting needs a dedicated design
+    const SettingsView = ({ activeTheme, colorScheme, onColorSchemeChange, language, setLanguage, superPerm, setSuperPerm, taskCompletedNotif, setTaskCompletedNotif, inputNeededNotif, setInputNeededNotif, setSettingsToast, searchProvider, setSearchProvider, enabledSearchProviders = DEFAULT_ENABLED_SEARCH_PROVIDERS, onAddSearchProvider, onDeleteSearchProvider, searchApiKey: _searchApiKey, setSearchApiKey, searchHasSavedKey: _searchHasSavedKey, savedModels, activeModelId, onSaveModel, onDeleteModel, onSetActiveModel, onSaveSearchConfig, onConfirmSearchConfig, onMemoryEnabledChange, onPetEnabledChange, searchNeedsRestart: _searchNeedsRestart, languageNeedsRestart: _languageNeedsRestart, bs, t, sidebarDateGrouping = true, onSidebarDateGroupingChange, chatStreamingAnimation = true, onChatStreamingAnimationChange, updateFocusTick, onCloseSettings, initialSection = 'general' }) => {
+      const settingsCopy = /** @type {typeof t.uiSettingsDetail} */ (t.uiSettingsDetail);
       // 会话备份导入（export_session 的逆操作）：命令侧自开文件对话框，用户
       // 取消返回 null；结果按 imported/skipped_existing/failed 组 toast。
       // 处理器住在懒加载的 SettingsView 里（不再占主入口 chunk）。
@@ -3476,6 +3583,8 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
       const canUpdateApp = can('appUpdate');
       const canInstallDependencies = can('dependencyInstall');
       const canConfigureDesktopNotifications = can('desktopNotifications');
+      // 双端远程控制（Windows 桌面互联）既需要平台能力，也在 Web 端被 allowlist 关闭：
+      // 能力为假时不注册该二级页面，避免出现点开即空的设置分区。
       const canManageModels = can('modelManagement');
       const acpProvidersTabVisible = !!platformCapabilities.codexAcpSupported;
       // The native hook for the global Alt voice shortcut only works on Windows; grey the
@@ -3497,7 +3606,9 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
       const [feedbackNotice, setFeedbackNotice] = useState('');
       const [feedbackCloseConfirm, setFeedbackCloseConfirm] = useState(false);
       const versionUpdateRef = useRef(null);
+      const settingsContentRef = useRef(null);
       const hasUpdate = !!(bs && bs.updateInfo && bs.updateInfo.available);
+      const archivedSessions = (bs && bs.archivedSessions) || [];
       const memorySettingsVisible = !!(bs && bs.settings && bs.settings.language === 'zh-Hans');
       const [voiceShortcutsEnabled, setVoiceShortcutsEnabled] = useState(() => voiceShortcutEnabled());
       const [voiceShortcutIntroOpen, setVoiceShortcutIntroOpen] = useState(false);
@@ -3538,6 +3649,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
         if (!canUseComputerUse || !bridge.available || !bridge.computerUse) return;
         bridge.computerUse.refreshStatus(bs && bs.activeSessionId).catch(() => {});
         // eslint-disable-next-line react-hooks/exhaustive-deps -- mount-only: the read is idempotent and must not refire on every bs change
+      // eslint-disable-next-line react-hooks/exhaustive-deps -- dependency list manually reviewed: completing it would cause duplicate requests or polling loops
       }, []);
       useEffect(() => {
         if (!feedbackNotice) return;
@@ -3605,7 +3717,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
       };
       const closeFeedback = () => {
         const dirty = feedbackDraft.title.trim() || feedbackDraft.description.trim() || feedbackDraft.attachments.length > 0;
-        if (dirty && !feedbackCloseConfirm) {
+        if (dirty && feedbackStatus.state !== 'submitted' && !feedbackCloseConfirm) {
           // The native window.confirm does not render in Tauri WebView2; in-app
           // dialogs do (same as ProviderFormModal / MemoryDeleteDialog). Show the
           // in-app confirm layer first and close only after confirmation.
@@ -3614,6 +3726,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
         }
         setFeedbackCloseConfirm(false);
         setFeedbackOpen(false);
+        if (feedbackStatus.state === 'submitted') resetFeedback();
       };
       const pickFeedbackAttachments = async () => {
         if (!bridge.available || !bridge.files.pickFeedbackFiles) {
@@ -3623,7 +3736,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
         const paths = await bridge.files.pickFeedbackFiles();
         if (!paths || paths.length === 0) return;
         setFeedbackDraft(prev => {
-          const next = [...prev.attachments];
+          const next = prev.attachments.slice();
           for (const path of paths) {
             if (next.length >= 5) {
               setFeedbackStatus({ state: 'failed_validation', message: t.feedbackTooManyFiles });
@@ -3663,7 +3776,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
             privacy_notice_version: '2026-06-24',
           });
           if (receipt && receipt.status === 'submitted') {
-            setFeedbackNotice(receipt.message || t.feedbackSubmitted);
+            setFeedbackNotice((receipt && receipt.message) || t.feedbackSubmitted);
             resetFeedback();
             // The submit-success path bypasses the closeFeedback exit; without this
             // reset a stale confirm layer would linger over a reopened panel.
@@ -3696,14 +3809,12 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
           cancelled = true;
           window.clearTimeout(timerId);
         };
-      // eslint-disable-next-line react-hooks/exhaustive-deps -- dependency list manually reviewed: completing it would cause duplicate requests or polling loops
       }, []);
       const actionButton = (tone = 'blue') => {
         if (tone === 'green') return 'text-[#34C759] hover:bg-[#34C759]/10';
         if (tone === 'red') return 'text-[#FF3B30] hover:bg-[#FF3B30]/10';
         return 'text-[#007AFF] hover:bg-[#007AFF]/10';
       };
-      // filter already returns a fresh array; no extra spread needed.
       const userModels = (savedModels || []).filter(model => model && model.id);
       // 已保存身份的**实时镜像**+committed 簿清理(复审 P2 r5,zhuowp「检查
       // 与提交共享实时身份状态」):两者都必须活在 **SettingsView 层**——
@@ -3924,7 +4035,12 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
         const credentials = (bs && bs.settings && bs.settings.search && bs.settings.search.credentials) || {};
         return credentials[provider] || {};
       };
-      const searchHasKey = provider => hasStoredCredential(searchCredentialFor(provider));
+      const searchHasKey = provider => {
+        if (provider === 'bing') return true;
+        const credential = searchCredentialFor(provider);
+        const state = credential.credential_state || (credential.has_secret ? 'configured' : 'missing');
+        return !!credential.has_secret || state === 'configured' || state === 'env_override';
+      };
       const newModelDraft = preset => {
         const defs = MODEL_PRESET_DEFS[preset] || MODEL_PRESET_DEFS.deepseek;
         return {
@@ -4122,18 +4238,19 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
           multiline: false,
         });
       };
-      const renderModelRows = (models, totalCount) => models.length ? models.map(m => {
-        const total = totalCount == null ? models.length : totalCount;
-        const isActive = m.id === activeModelId;
+      const renderModelRows = models => models.length ? models.map(m => {
+        const isActive = m.id === activeLocalModelId;
         const isLocal = isLocalModel(m);
         const isReadonly = isReadonlyModel(m);
         const codingPlan = isCodingPlanModel(m);
         const providerLabel = providerLabelForModel(m, t);
-        // Alias gating is preset-only, matching the form, selector labels, and
-        // Rust `normalize_alias`; `isLocal`'s extra loopback check applies to
-        // icon/tag/scope only, so a loopback custom endpoint keeps its alias here.
-        const alias = m.preset === 'local_vllm' ? '' : String(m.alias || '').trim();
-        const title = alias || m.model || m.name;
+        // 标题与聊天页选择器用同一把尺（selectorMainLabel：别名 → 商店接入行
+        // 显示名 → 预设/自定义回退），不再 m.model 优先——否则引擎自报的容器内
+        // 路径（真机实测 mtp 卡 /models/target）会顶掉用户看得懂的显示名，设置页
+        // 和聊天页同一个模型两个名字（用户实测 2026-10-15）。alias 的 preset 门槛
+        // 在 selectorMainLabel 里与表单/Rust normalize_alias 一致；wire 用的 model
+        // 字段不动，副标题仍展示它。
+        const title = selectorMainLabel(m, t) || m.model || m.name;
         return (
           <div key={m.id} className={`min-h-[60px] grid grid-cols-[24px_32px_minmax(0,1fr)_auto] items-center gap-3 px-4 py-3 border-b last:border-b-0 border-black/[0.12] dark:border-white/[0.10]`}>
             <button type="button" onClick={() => !isActive && onSetActiveModel(m.id)} className="shrink-0" title={t.setActiveModel}>
@@ -4147,11 +4264,11 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
                 {codingPlan && <Tag tone="gray">Coding Plan</Tag>}
                 {isActive && <Tag>{settingsCopy.defaultTag}</Tag>}
               </div>
-              <div className={`mt-0.5 text-[12px] leading-[17px] truncate text-[#8A8A8E] dark:text-[#98989D]`}>{providerLabel} · {m.model}</div>
+              <div className="mt-0.5 text-[12px] leading-[17px] truncate text-[#8A8A8E] dark:text-[#98989D]">{providerLabel} · {m.model}</div>
             </div>
             <div className="shrink-0 flex items-center gap-2">
               {!isReadonly && <button type="button" onClick={() => setEditingModel({ ...m, __scope: isLocal ? 'local' : 'cloud' })} className={`min-h-8 px-3 rounded-full text-[14px] font-medium ${actionButton('blue')}`}>{settingsCopy.edit}</button>}
-              {!isReadonly && total > 1 && <button type="button" onClick={() => setModelDeleteConfirm(m)} className={`min-h-8 px-3 rounded-full text-[14px] font-medium ${actionButton('red')}`}>{settingsCopy.delete}</button>}
+              {!isReadonly && <button type="button" onClick={() => setModelDeleteConfirm(m)} className={`min-h-8 px-3 rounded-full text-[14px] font-medium ${actionButton('red')}`}>{settingsCopy.delete}</button>}
             </div>
           </div>
         );
@@ -4304,7 +4421,8 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
         </>
         );
       };
-      const renderModels = () => (
+
+
         <>
           {acpProvidersTabVisible && (
             // 左上角小胶囊切换：模型 / ACP 管理（替代原列表上方「模型」小字标题；
@@ -4324,6 +4442,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
           {modelTab === 'acp' && acpProvidersTabVisible ? (
             <ProvidersSection t={t} />
           ) : (
+          <>
           <section className="mb-6">
             {/* 有 ACP 子页时顶端胶囊切换已承担「模型」标题语义，不再重复小字标题 */}
             {!acpProvidersTabVisible && <SectionTitle>{settingsCopy.modelSection}</SectionTitle>}
@@ -4333,17 +4452,17 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
                 const any = preset.length > 0 || custom.length > 0;
                 return (
                   <>
-                    {!any && renderModelRows([], userModels.length)}
+                    {!any && renderModelRows([])}
                     {preset.length > 0 && (
                       <>
                         <div className="px-4 pt-2 pb-1 text-[12px] font-semibold text-[#8A8A8E] dark:text-[#8E8E93]">{t.modelGroupPreset}</div>
-                        {renderModelRows(preset, userModels.length)}
+                        {renderModelRows(preset)}
                       </>
                     )}
                     {custom.length > 0 && (
                       <>
                         <div className={`px-4 pt-2 pb-1 text-[12px] font-semibold text-[#8A8A8E] dark:text-[#8E8E93]${preset.length > 0 ? ' border-t border-black/[0.12] dark:border-white/[0.10]' : ''}`}>{t.modelGroupCustom}</div>
-                        {renderModelRows(custom, userModels.length)}
+                        {renderModelRows(custom)}
                       </>
                     )}
                   </>
@@ -4357,6 +4476,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
             </Group>
             {modelEnvLocked.length > 0 && <div className={`px-3 mt-2 text-[12px] leading-relaxed text-[#8A8A8E] dark:text-[#8E8E93]`}>{settingsCopy.envManaged}</div>}
           </section>
+          </>
           )}
         </>
       );
@@ -4459,7 +4579,6 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
           )}
         </>
       );
-      // eslint-disable-next-line sonarjs/cognitive-complexity -- settings page aggregates many form branches; splitting needs a dedicated design; tracked via this suppression for now
       const renderUpdate = () => {
         const upd = bs && bs.updateInfo;
         const currentVersion = (bs && bs.appVersion) || (upd && upd.current_version) || '—';
@@ -4551,7 +4670,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
                 footer={usesHomebrewDependencyInstaller ? t.depInstallNoteMac : (usesBundledDependencyInstaller ? t.depInstallNoteWindows : t.depInstallNote)}
               >
                 <IOSRow
-                  label={checking ? t.depChecking : (checked ? (missing.length ? `${missing.length}${t.depMissingSuffix}` : t.depAllOk) : t.depCheckTitle)}
+                  label={checking ? t.depChecking : (!checked ? t.depCheckTitle : (missing.length ? `${missing.length}${t.depMissingSuffix}` : t.depAllOk))}
                   desc={progressText || (installing ? t.depInstalling : (installError ? String(installError) : ''))}
                 >
                   <button type="button"
@@ -4568,7 +4687,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
                 {hasInstallableMissing && (
                   <IOSRow label={usesBundledDependencyInstaller ? settingsCopy.installMissing : t.depGoInstall}>
                     <button type="button"
-                      onClick={() => bridge.available && bridge.dependencies.installDependencies?.()}
+                      onClick={() => bridge.available && bridge.dependencies.installDependencies()}
                       disabled={!bridge.available || busy}
                       className="h-9 px-4 rounded-full bg-[#007AFF] text-white text-[14px] font-semibold disabled:opacity-50"
                     >{installing ? (progressText || t.depInstalling) : t.depInstallBtn}</button>
@@ -4579,6 +4698,15 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
           </>
         );
       };
+      const renderHelp = () => (
+        <>
+          <IOSSection>
+            <IOSRow label={settingsCopy.feedbackTitle} desc={settingsCopy.feedbackDesc}>
+              <button type="button" onClick={() => setFeedbackOpen(true)} className="h-9 px-4 rounded-full bg-[#007AFF] text-white text-[14px] font-semibold">{settingsCopy.submitFeedback}</button>
+            </IOSRow>
+          </IOSSection>
+        </>
+      );
       const renderCommunity = () => (
         <CommunityPanel
           copy={t}
@@ -4588,21 +4716,14 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
           }}
         />
       );
-      const renderHelp = () => (
-        <IOSSection>
-          <IOSRow label={settingsCopy.feedbackTitle} desc={settingsCopy.feedbackDesc}>
-            <button type="button" onClick={() => setFeedbackOpen(true)} className="h-9 px-4 rounded-full bg-[#007AFF] text-white text-[14px] font-semibold">{settingsCopy.submitFeedback}</button>
-          </IOSRow>
-        </IOSSection>
-      );
       const renderContent = () => {
         if (activeSection === 'model') return renderModels();
         if (activeSection === 'search') return renderSearch();
         if (activeSection === 'memory') return renderMemory();
-        if (activeSection === 'community') return renderCommunity();
         if (activeSection === 'permissions') return renderPermissions();
         if (activeSection === 'update') return renderUpdate();
         if (activeSection === 'help') return renderHelp();
+        if (activeSection === 'community') return renderCommunity();
         return renderGeneral();
       };
       const sectionTitle = (activeSection === 'model' && modelTab === 'acp' && acpProvidersTabVisible)
@@ -4612,14 +4733,13 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
             model: t.uiSettings.model,
             search: t.uiSettings.search,
             memory: t.uiSettings.memory,
-            community: t.uiSettings.community,
             permissions: t.uiSettings.permissions,
             update: t.uiSettings.update,
             help: t.uiSettings.help,
+            community: t.uiSettings.community,
           }[activeSection] || t.uiSettings.general);
       return (
         // biome-ignore lint/a11y/useKeyWithClickEvents: background click-to-close layer; keyboard path handled by the close button inside the settings window
-        // biome-ignore lint/a11y/noStaticElementInteractions: background click-to-close layer; non-interactive container
         <div
           className="fixed inset-0 z-[80] flex items-center justify-center px-3 py-3 sm:px-5 sm:py-5 bg-black/45 backdrop-blur-[14px] animate-in fade-in duration-200"
           onClick={(event) => {
@@ -4628,8 +4748,6 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
             }
           }}
         >
-          {/* biome-ignore lint/a11y/useKeyWithClickEvents: click-bubbling stop layer; keyboard events need no bubbling */}
-          {/* biome-ignore lint/a11y/noStaticElementInteractions: click-bubbling stop layer; non-interactive container */}
           <div
             data-testid="settings-dialog"
             style={{ width: 'min(920px, calc(100vw - 24px))', height: 'min(620px, calc(100vh - 24px))' }}
@@ -4664,7 +4782,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
               </button>
             )}
             </div>
-            <main data-testid="settings-content" className="w-full flex-1 min-w-0 min-h-0 overflow-y-auto custom-scrollbar px-4 sm:px-6 md:px-8 py-4 sm:py-7">
+            <main ref={settingsContentRef} data-testid="settings-content" className="w-full flex-1 min-w-0 min-h-0 overflow-y-auto custom-scrollbar px-4 sm:px-6 md:px-8 py-4 sm:py-7">
               <div className="max-w-[680px]">
                 <div className="mb-5 sm:mb-6">
                   <h1 className="text-[22px] sm:text-[24px] leading-tight font-semibold tracking-normal">{sectionTitle}</h1>
@@ -4695,10 +4813,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
           )}
           {searchPickerOpen && (
             // biome-ignore lint/a11y/useKeyWithClickEvents: background click-to-close layer; keyboard path handled by the in-modal cancel button
-            // biome-ignore lint/a11y/noStaticElementInteractions: background click-to-close layer; non-interactive container
             <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/45 px-4 animate-in fade-in duration-150" onClick={() => setSearchPickerOpen(false)}>
-              {/* biome-ignore lint/a11y/useKeyWithClickEvents: click-bubbling stop layer; keyboard events need no bubbling */}
-              {/* biome-ignore lint/a11y/noStaticElementInteractions: click-bubbling stop layer; non-interactive container */}
               <div onClick={e => e.stopPropagation()}
                 className={`w-[440px] max-w-[90vw] max-h-[76vh] overflow-y-auto custom-scrollbar rounded-[22px] shadow-2xl bg-white text-[#1C1C1E] dark:bg-[#1C1C1E] dark:text-[#F2F2F7]`}>
                 <div className={`px-5 py-4 flex items-start justify-between gap-4 border-b border-black/[0.10] dark:border-white/[0.10]`}>
@@ -4713,12 +4828,12 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
                     {searchOptions.filter(item => !enabledSearchSet.has(item.key)).map(item => (
                       <button key={item.key} type="button" onClick={() => {
                           setSearchPickerOpen(false);
-                          if (item.key === 'bing') {
-                            onAddSearchProvider && onAddSearchProvider(item.key);
-                            setRestartDialog('search');
-                          } else {
+                          if (item.key !== 'bing') {
                             setPendingSearchProvider(item.key);
                             setEditingSearch(item.key);
+                          } else {
+                            onAddSearchProvider && onAddSearchProvider(item.key);
+                            setRestartDialog('search');
                           }
                         }}
                         className={`w-full min-h-[56px] px-3.5 py-2.5 flex items-center gap-3 text-left border-b last:border-b-0 border-black/[0.10] hover:bg-black/[0.035] dark:border-white/[0.10] dark:hover:bg-white/[0.06]`}>
@@ -4736,11 +4851,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
           )}
           {editingSearch && <SearchSourceModal provider={editingSearch} isNew={pendingSearchProvider === editingSearch} onClose={() => { setEditingSearch(null); setPendingSearchProvider(null); }} searchOptions={searchOptions} searchHasKey={searchHasKey} settingsCopy={settingsCopy} onAddSearchProvider={onAddSearchProvider} setSearchApiKey={setSearchApiKey} setRestartDialog={setRestartDialog} />}
           {memoryEditor && (
-            // biome-ignore lint/a11y/useKeyWithClickEvents: background click-to-close layer; keyboard path handled by the close button at the modal top-right
-            // biome-ignore lint/a11y/noStaticElementInteractions: background click-to-close layer; non-interactive container
             <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/45 px-4" onClick={() => { if (!memorySaving) setMemoryEditor(null); }}>
-              {/* biome-ignore lint/a11y/useKeyWithClickEvents: click-bubbling stop layer; keyboard events need no bubbling */}
-              {/* biome-ignore lint/a11y/noStaticElementInteractions: click-bubbling stop layer; non-interactive container */}
               <div onClick={e => e.stopPropagation()} className={`w-full max-w-[500px] rounded-[24px] shadow-2xl bg-white text-[#1C1C1E] dark:bg-[#1C1C1E] dark:text-[#F2F2F7]`}>
                 <div className={`px-6 py-4 flex items-start justify-between border-b border-black/[0.12] dark:border-white/[0.12]`}>
                   <div>
@@ -4781,10 +4892,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
           {restartDialog && <RestartDialog type={restartDialog} settingsCopy={settingsCopy} onSaveSearchConfig={onSaveSearchConfig} onConfirmSearchConfig={onConfirmSearchConfig} setRestartDialog={setRestartDialog} />}
           {feedbackOpen && (
             // biome-ignore lint/a11y/useKeyWithClickEvents: background click-to-close layer; keyboard path handled by the in-modal close button
-            // biome-ignore lint/a11y/noStaticElementInteractions: background click-to-close layer; non-interactive container
             <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/45 px-4 animate-in fade-in duration-150" onClick={closeFeedback}>
-              {/* biome-ignore lint/a11y/useKeyWithClickEvents: click-bubbling stop layer; keyboard events need no bubbling */}
-              {/* biome-ignore lint/a11y/noStaticElementInteractions: click-bubbling stop layer; non-interactive container */}
               <div
                 onClick={e => e.stopPropagation()}
                 data-feedback-dialog="true"
@@ -4810,7 +4918,6 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
                   <section>
                     <div className={`overflow-hidden rounded-[16px] bg-[#F2F2F7] dark:bg-[#2C2C2E]`}>
                       <div className={`min-h-[54px] flex items-center gap-3 px-4 py-2.5 border-b border-black/[0.10] dark:border-white/[0.10]`}>
-                        {/* biome-ignore lint/a11y/noLabelWithoutControl: field label and input are siblings; the label has no htmlFor association, switching to span would deviate from the existing structure */}
                         <label className="shrink-0 text-[14px] leading-5">{t.feedbackSubject}</label>
                         <input value={feedbackDraft.title} maxLength={120} onChange={e => setFeedbackDraft(prev => ({ ...prev, title: e.target.value }))}
                         placeholder={t.feedbackSubjectPh}
@@ -4850,9 +4957,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
                   </section>
                   <div className={`px-1 text-[12px] leading-5 text-[#8A8A8E] dark:text-[#98989D]`}>{t.feedbackPrivacy}</div>
                   {feedbackStatus.message && (
-                    // Failure banner: the success path toasts, closes the window, and resets state directly; the state machine
-                    // has no 'submitted' state carrying a message, so the green banner is unreachable.
-                    <div className={`rounded-[14px] px-4 py-3 text-[14px] bg-[#FF3B30]/15 text-[#FF3B30]`}>
+                    <div className={`rounded-[14px] px-4 py-3 text-[14px] ${feedbackStatus.state === 'submitted' ? 'bg-[#34C759]/15 text-[#248A3D]' : 'bg-[#FF3B30]/15 text-[#FF3B30]'}`}>
                       {feedbackStatus.message}
                     </div>
                   )}
@@ -4898,4 +5003,4 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
     // ==========================================
     // 安装工具后新建会话弹出的介绍卡片（纯前端，不发 LLM query，点 chip 才发消息）
 
-export { WebAccessModal, SettingsView };
+export { SSegmented, MODEL_PRESET_DEFS, presetOptionsI18n, presetProviderLabel, WebAccessModal, ModelFormModal, SettingsView };
