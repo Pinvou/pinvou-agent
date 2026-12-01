@@ -155,6 +155,12 @@ function createFeature(options = {}) {
   const sandbox = {
     window: { __PINVOU_TAURI_BRIDGE_FEATURES__: {} },
     console,
+    // steer()'s timeout race arms a real timer and clears it when the invoke
+    // settles first — the sandbox needs the host timers to do that.
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
   };
   vm.runInNewContext(fs.readFileSync(path.join(__dirname, '..', 'src', 'shared', 'bridge-shared-helpers.js'), 'utf8'), sandbox, { filename: 'shared/bridge-shared-helpers.js' });
   vm.runInNewContext(source, sandbox, { filename: 'bridge/chat.js' });
@@ -172,17 +178,22 @@ function createFeature(options = {}) {
   const sessionStates = {
     s1: { queued: state.queued, busy: false, remoteTurnActive: false },
   };
-  const invokes = [];
-  const sceneEvents = [];
-  const context = {
-    state,
-    invoke(command, args) {
-      invokes.push({ command, args });
-      if (options.failChat && command === 'chat') {
-        return Promise.reject(new Error('admission failed'));
-      }
-      return Promise.resolve(null);
-    },
+    const invokes = [];
+    const sceneEvents = [];
+    const context = {
+      state,
+      invoke(command, args) {
+        invokes.push({ command, args });
+        if (options.failChat && command === 'chat') {
+          return Promise.reject(new Error('admission failed'));
+        }
+        if (options.failSteer && command === 'steer_chat') {
+          // The test rejects manually (options.rejectSteer) after flipping its
+          // notify flag — a timer-based rejection would race the assertions.
+          return new Promise((resolve, reject) => { options.rejectSteer = reject; });
+        }
+        return Promise.resolve(null);
+      },
     notify() {
       if (options.throwNotify) throw new Error('subscriber boom');
     },
@@ -521,13 +532,108 @@ function rec(name, pass, detail = '') {
     // surface as a failure).
     notifyOptions.throwNotify = false;
     feature.flushQueued('s1');
-    await new Promise(resolve => setImmediate(resolve));
-    await new Promise(resolve => setImmediate(resolve));
+    await new Promise(resolve => { setImmediate(resolve); });
+    await new Promise(resolve => { setImmediate(resolve); });
     const dispatched = invokes.filter(item => item.command === 'chat').map(item => item.args.message);
     rec('订阅者恢复后旧队首先发、已受理文本留队等待后续触发（一轮一条）',
       dispatched[0] === 'payload 5' && !dispatched.includes('restored-text') &&
         state.queued.length === 1 && state.queued[0].text === 'restored-text',
       JSON.stringify({ dispatched, queuedLeft: state.queued.map(item => item.text) }));
+  }
+
+  {
+    // Busy-steer accepts the send despite a subscriber throw (round-34
+    // review J P2, entry site): the steered chip is pushed before the entry
+    // notify and the steer settlement registers immediately after — a
+    // throwing subscriber must not reject the accepted send while the
+    // unregistered chip stays parked (flushQueued skips steered chips, so
+    // nothing would ever deliver it and the zap gate has no handle to
+    // await). The send resolves true, the chip is retained, and the steer
+    // invoke still dispatched.
+    const { feature, state, invokes } = createFeature({ throwNotify: true });
+    state.busy = true;
+    let rejected = null;
+    let resolved = null;
+    try { resolved = await feature.sendMessage('steer text', {}); } catch (error) { rejected = error; }
+    const steerDispatches = invokes.filter(item => item.command === 'steer_chat').length;
+    const chip = state.queued[0];
+    rec('busy-steer 入口 notify 抛错：受理发送不拒绝且 steer 注入仍登记（入口收容）',
+      !rejected && resolved === true &&
+        !!chip && chip.steered === true && chip.text === 'steer text' &&
+        steerDispatches === 1,
+      JSON.stringify({ rejected: rejected && rejected.message, resolved,
+        chip: chip && { steered: chip.steered, text: chip.text }, steerDispatches }));
+  }
+
+  {
+    // Steer failure with an empty composer (round-34 review J P2, restore
+    // leg): the settlement rejection callback must survive a subscriber
+    // throw inside restoreSteerText's render notify — the handle's contract
+    // is never to reject and the failure notice must stay the only verdict.
+    // The text lands back in the composer, the chip is spliced, and the
+    // notice is added.
+    const notifyOptions = { throwNotify: false };
+    const { feature, state } = createFeature(Object.assign(notifyOptions, { failSteer: true }));
+    state.busy = true;
+    const unhandled = [];
+    const onUnhandled = (error) => unhandled.push(error);
+    process.on('unhandledRejection', onUnhandled);
+    let resolved;
+    try { resolved = await feature.sendMessage('steer text', {}); } catch { resolved = undefined; }
+    notifyOptions.throwNotify = true; // the subscriber starts throwing before the failure settles
+    notifyOptions.rejectSteer(new Error('steer inject failed'));
+    for (let i = 0; i < 6; i += 1) await new Promise(resolve => { setImmediate(resolve); });
+    process.off('unhandledRejection', onUnhandled);
+    const notice = state.chatItems.some(item => item.type === 'system' && String(item.text).includes('steerFailed'));
+    rec('steer 失败恢复腿 notify 抛错：草案回填、chip 移除、通知落地且句柄不拒绝（restoreSteerText 收容）',
+      resolved === true && unhandled.length === 0 &&
+        state.queued.length === 0 &&
+        String(state.composerDraft || '').includes('steer text') && notice,
+      JSON.stringify({ resolved, unhandled: unhandled.map(error => String(error && error.message)),
+        queued: state.queued.length, composerDraft: state.composerDraft,
+        items: state.chatItems.map(item => item.text).slice(-3) }));
+  }
+
+  {
+    // Steer failure with an occupied composer (round-34 review J P2,
+    // degrade leg): the chip degrades in place (flushQueued re-sends it)
+    // and the failure notice still lands — the notice's addSystemItem
+    // notify and the handler's explicit notify must not escape the
+    // settlement callback either, and the compensating drain must still
+    // run so a session that went idle is not left with an undelivered
+    // degraded head.
+    const notifyOptions = { throwNotify: false };
+    const { feature, state, invokes } = createFeature(Object.assign(notifyOptions, { failSteer: true }));
+    state.busy = true;
+    const unhandled = [];
+    const onUnhandled = (error) => unhandled.push(error);
+    process.on('unhandledRejection', onUnhandled);
+    let resolved;
+    try { resolved = await feature.sendMessage('steer text', {}); } catch { resolved = undefined; }
+    notifyOptions.throwNotify = true;
+    state.composerDraft = 'occupied draft'; // the restore leg is skipped; degrade-in-place
+    state.busy = false; // the compensating drain may run at settlement
+    state.queued.push({ id: 6, text: 'plain 6', displayText: 'plain 6', attachments: [], meta: null, restrictTools: false });
+    notifyOptions.rejectSteer(new Error('steer inject failed'));
+    for (let i = 0; i < 8; i += 1) await new Promise(resolve => { setImmediate(resolve); });
+    process.off('unhandledRejection', onUnhandled);
+    const degraded = state.queued.some(item => item.text === 'steer text' && item.steered === false);
+    const notice = state.chatItems.some(item => item.type === 'system' && String(item.text).includes('steerFailedQueued'));
+    // The compensating drain ran (an escaped throw would have skipped it),
+    // but with the subscriber still throwing the pinned FIFO entry-arm
+    // contract parks the head for the next trigger — nothing is lost.
+    // After the subscriber heals, the next trigger delivers the degraded
+    // head (flushQueued skips only steered:true chips).
+    notifyOptions.throwNotify = false;
+    feature.flushQueued('s1');
+    await new Promise(resolve => { setImmediate(resolve); });
+    await new Promise(resolve => { setImmediate(resolve); });
+    const drained = invokes.some(item => item.command === 'chat' && item.args.message === 'steer text');
+    rec('steer 失败降级腿 notify 抛错：chip 原位降级、通知落地、补偿 drain 已跑且句柄不拒绝（通知与出口收容）',
+      resolved === true && unhandled.length === 0 && degraded && notice && drained,
+      JSON.stringify({ resolved, unhandled: unhandled.map(error => String(error && error.message)),
+        queued: state.queued.map(item => ({ text: item.text, steered: item.steered })),
+        items: state.chatItems.map(item => item.text).slice(-3), drained }));
   }
 
   const failed = results.filter(item => !item.pass);

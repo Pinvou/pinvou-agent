@@ -628,7 +628,7 @@ export const dictZh = {
         approvalAllow: '允许', approvalAllowSession: '本会话允许', approvalDeny: '拒绝',
         approvalAllowed: '✅ 已允许', approvalAllowedSession: '✅ 本会话允许', approvalDenied: '🚫 已拒绝', approvalSubmitting: '提交中…',
         approvalShowFullInput: '查看完整输入',
-        approvalOutcomeUnknown: '⚠️ 决策结果未知——引擎可能稍后才应用这次决策；请稍后在会话中核对该步骤是否实际执行',
+        approvalOutcomeUnknown: '⚠️ 决策结果未知——引擎可能稍后才应用这次决策；请稍后在会话中核对这次决策的实际结果',
         // 品悟检阅卡(PinvouSummonCard/Rows/Loading)。品/悟 字形是品牌、保留;周边文案随语言。
         pvLoadingPin: 'Pinvou 品·查错检阅', pvLoadingWu: 'Pinvou 悟·发散补全',
         pvLoadingPinSub: '正在逐条核对、揪问题', pvLoadingWuSub: '正在比对完整性维度、发散补点',
