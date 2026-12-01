@@ -1992,13 +1992,11 @@ fn validate_program(program: &str) -> Result<&str, ComputerUseError> {
     }
     let lowered = program.to_ascii_lowercase();
     if lowered.rsplit('/').next() == Some("open") {
-        return Err(ComputerUseError::failed(
+        return Err(ComputerUseError::failed(format!(
             "open: `open` is the macOS launcher, not a launchable program — \
-             pass the full .app bundle path as `program` instead (in-box \
-             apps live in /System/Applications, the system tools in \
-             /System/Applications/Utilities, user-installed apps in \
-             /Applications)",
-        ));
+             pass the full .app bundle path as `program` instead \
+             ({OPEN_APP_LOCATIONS})"
+        )));
     }
     let program = if lowered.ends_with(".app/") {
         &program[..program.len() - 1]
@@ -2037,6 +2035,26 @@ fn open_no_window_error(status: std::process::ExitStatus) -> ComputerUseError {
     ComputerUseError::unavailable(format!(
         "open: the program exited without showing a window ({status}) — a \
          bad binary or a purely CLI tool fails here; {OPEN_LAUNCH_FORM_TAIL}"
+    ))
+}
+
+/// Where to find installed apps on macOS, in the exact wording the
+/// rejection and launch-failure errors carry (the capability notes carry
+/// the same disclosure in their own prose). Shared so the launcher
+/// rejection, the launcher-exit failure, and their pins cannot drift.
+const OPEN_APP_LOCATIONS: &str = "in-box apps live in /System/Applications, \
+the system tools in /System/Applications/Utilities, user-installed apps in \
+/Applications";
+
+/// The bundle-channel launcher failure, with the location disclosure: a
+/// misrouted bundle path (a model following the /System/Applications rule
+/// to Terminal, which lives in its Utilities subfolder) must be able to
+/// self-correct in-band, because the failing call is the only surface this
+/// launch gets.
+fn open_launcher_exit_error(status: std::process::ExitStatus) -> ComputerUseError {
+    ComputerUseError::unavailable(format!(
+        "open: the launcher exited with {status} — a bad app name or a \
+         missing bundle fails here; {OPEN_APP_LOCATIONS}"
     ))
 }
 
@@ -2728,16 +2746,8 @@ impl MacosVirtualDisplayBackend {
                 Some(status) if !status.success() => {
                     // The location hint rides the error itself (the notes
                     // only surface with the next successful action), so a
-                    // misrouted bundle path — a model following the
-                    // /System/Applications rule to Terminal, which lives in
-                    // its Utilities subfolder — can self-correct in-band.
-                    return Err(ComputerUseError::unavailable(format!(
-                        "open: the launcher exited with {status} — a bad app name or a \
-                         missing bundle fails here; in-box apps live in \
-                         /System/Applications, the system tools in \
-                         /System/Applications/Utilities, user-installed apps in \
-                         /Applications"
-                    )));
+                    // misrouted bundle path can self-correct in-band.
+                    return Err(open_launcher_exit_error(status));
                 }
                 Some(_) => {} // exited successfully; already reaped
                 None => {
@@ -5883,12 +5893,13 @@ mod tests {
         );
     }
 
-    /// The two remaining direct-exec launch failures carry the launch-form
-    /// contract themselves (a failed action drains its warnings, so the
-    /// capability notes only surface with the NEXT successful action): the
-    /// guidance tail is pinned through the real error constructors, so a
-    /// reword that drops it breaks the suite instead of silently reopening
-    /// the unguided-failure gap.
+    /// The two remaining direct-exec launch failures AND the bundle
+    /// channel's launcher-exit failure carry the launch-form contract
+    /// themselves (a failed action drains its warnings, so the capability
+    /// notes only surface with the NEXT successful action): the guidance
+    /// is pinned through the real error constructors, so a reword that
+    /// drops it breaks the suite instead of silently reopening the
+    /// unguided-failure gap.
     #[test]
     fn launch_failure_errors_carry_the_form_tail() {
         use std::os::unix::process::ExitStatusExt;
@@ -5907,6 +5918,18 @@ mod tests {
         assert!(
             no_window.contains("exited without showing a window"),
             "{no_window}"
+        );
+        let launcher_exit =
+            open_launcher_exit_error(std::process::ExitStatus::from_raw(1)).to_string();
+        assert!(
+            launcher_exit.contains("/System/Applications/Utilities"),
+            "the launcher-exit failure must disclose the install locations \
+             so a misrouted bundle path can self-correct in-band: \
+             {launcher_exit}"
+        );
+        assert!(
+            launcher_exit.contains("the launcher exited with"),
+            "{launcher_exit}"
         );
     }
 
