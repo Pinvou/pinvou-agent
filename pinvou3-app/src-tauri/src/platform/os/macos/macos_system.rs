@@ -229,13 +229,13 @@ pub fn libreoffice_open_fallback_needed(_path: &Path) -> bool {
 pub fn libreoffice_fontconfig_env() -> Vec<(String, String)> {
     let config_path = crate::platform::paths::libreoffice_fontconfig_config();
     match ensure_libreoffice_fontconfig_config(&config_path) {
-        Some(()) => vec![(
+        Ok(()) => vec![(
             "FONTCONFIG_FILE".to_string(),
             config_path.display().to_string(),
         )],
-        None => {
+        Err(error) => {
             eprintln!(
-                "[platform] failed to write LibreOffice fontconfig config at {}; headless soffice degrades to no system font enumeration",
+                "[platform] failed to write LibreOffice fontconfig config at {}: {error}; headless soffice degrades to no system font enumeration",
                 config_path.display()
             );
             Vec::new()
@@ -243,7 +243,9 @@ pub fn libreoffice_fontconfig_env() -> Vec<(String, String)> {
     }
 }
 
-/// 生成（或按需刷新）fontconfig 配置并确保缓存目录存在；失败返回 `None`。
+/// 生成（或按需刷新）fontconfig 配置并确保缓存目录存在；失败返回携带失败
+/// 阶段与 io 原因的 `Err`（退化 eprintln 带上可诊断的错误——ENOSPC/EACCES/
+/// EISDIR 在现场日志里可区分，对齐 posix.rs 的平台层错误透传口径）。
 /// 仅在内容变化时重写：临时文件名混入 pid + 纳秒时间戳（跨进程同纳秒的纯
 /// 时间戳命名会让后者 rename 落空，见 paths.rs 对该碰撞的说明），以同目录
 /// 临时文件 + 原子 rename 落盘——并发 soffice 转换的读者要么看到旧完整版、
@@ -251,9 +253,13 @@ pub fn libreoffice_fontconfig_env() -> Vec<(String, String)> {
 /// 不随持久失败的反复重试堆积碎片。缓存目录取配置同级的 `fontconfig/`
 /// （生产布局 = `~/.pinvou3/cache/` 下两者同源；测试落临时目录时也自然隔离，
 /// 不触碰真实 `~/.pinvou3`）。
-fn ensure_libreoffice_fontconfig_config(config_path: &Path) -> Option<()> {
-    let cache_dir = config_path.parent()?.join("fontconfig");
-    std::fs::create_dir_all(&cache_dir).ok()?;
+fn ensure_libreoffice_fontconfig_config(config_path: &Path) -> Result<(), String> {
+    let cache_dir = match config_path.parent() {
+        Some(parent) => parent.join("fontconfig"),
+        None => return Err("config path has no parent directory".to_string()),
+    };
+    std::fs::create_dir_all(&cache_dir)
+        .map_err(|error| format!("create {}: {error}", cache_dir.display()))?;
     let content = libreoffice_fontconfig_config_content(&cache_dir);
     if std::fs::read(config_path).ok().as_deref() != Some(content.as_bytes()) {
         let ts = std::time::SystemTime::now()
@@ -261,14 +267,20 @@ fn ensure_libreoffice_fontconfig_config(config_path: &Path) -> Option<()> {
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         let tmp = config_path.with_extension(format!("conf.tmp-{}-{ts}", std::process::id()));
-        let written =
-            std::fs::write(&tmp, &content).is_ok() && std::fs::rename(&tmp, config_path).is_ok();
-        if !written {
+        if let Err(error) = std::fs::write(&tmp, &content) {
             let _ = std::fs::remove_file(&tmp);
-            return None;
+            return Err(format!("write {}: {error}", tmp.display()));
+        }
+        if let Err(error) = std::fs::rename(&tmp, config_path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!(
+                "rename {} -> {}: {error}",
+                tmp.display(),
+                config_path.display()
+            ));
         }
     }
-    Some(())
+    Ok(())
 }
 
 /// 配置正文（目录列表是唯一事实来源，单测钉住；`~/Library/Fonts` 的 `~` 交由
@@ -378,6 +390,42 @@ mod tests {
         );
     }
 
+    /// 技能进程（`resources/common/bundle/wecom-skills/wecomcli-pptx/scripts/
+    /// pptx2image.py`）不经本适配器、自行落同一份配置，而仓内没有 Python 测试
+    /// 基建——两侧「必须保持同步」的契约不能只靠注释：用源码钉替代（改技能
+    /// 脚本的目录列表、环境键或转义顺序即红）。include_str! 在编译期物化打包
+    /// 资源源码，路径与 include_dir! 的打包布局同源。
+    #[test]
+    fn fontconfig_config_python_skill_lists_same_dirs() {
+        let script = include_str!(
+            "../../../../resources/common/bundle/wecom-skills/wecomcli-pptx/scripts/pptx2image.py"
+        );
+        for needle in [
+            "<dir>/System/Library/Fonts</dir>",
+            "<dir>/Library/Fonts</dir>",
+            "<dir>~/Library/Fonts</dir>",
+            "<dir>/Network/Library/Fonts</dir>",
+            "<dir>/System/Library/AssetsV2/com_apple_MobileAsset_Font6</dir>",
+            "<dir>/System/Library/AssetsV2/com_apple_MobileAsset_Font7</dir>",
+            "<dir>/System/Library/AssetsV2/com_apple_MobileAsset_Font8</dir>",
+        ] {
+            assert!(
+                script.contains(needle),
+                "技能脚本 fontconfig 目录漂移: {needle}"
+            );
+        }
+        assert!(
+            script.contains("FONTCONFIG_FILE"),
+            "技能脚本必须注入 FONTCONFIG_FILE"
+        );
+        let amp = script.find("&amp;").expect("技能脚本必须含 &amp; 转义");
+        let lt = script.find("&lt;").expect("技能脚本必须含 &lt; 转义");
+        assert!(
+            amp < lt,
+            "技能脚本转义必须 & 最先替换（避免二次转义），与适配器口径一致"
+        );
+    }
+
     /// cachedir 插值必须过 XML 转义：APFS/HFS+ 允许目录名含 `& < > " '` 等字符，
     /// fontconfig 用 expat 解析、不会替调用方转义，裸插值会产生非法 XML →
     /// 配置解析失败 → 静默退回修复前状态（普通 ASCII 路径的等价类由幂等与
@@ -464,12 +512,12 @@ mod tests {
             "成功路径不得残留临时文件"
         );
 
-        // 失败路径：配置路径被目录占位时 rename 必失败 → 返回 None 且不留碎片。
+        // 失败路径：配置路径被目录占位时 rename 必失败 → 返回 Err 且不留碎片。
         let blocked = dir.path().join("cache").join("blocked.conf");
         std::fs::create_dir_all(&blocked).unwrap();
         assert!(
-            ensure_libreoffice_fontconfig_config(&blocked).is_none(),
-            "rename 落空时必须报 None（退化为既有行为）"
+            ensure_libreoffice_fontconfig_config(&blocked).is_err(),
+            "rename 落空时必须报 Err（退化为既有行为）"
         );
         assert!(
             tmp_residue(&dir.path().join("cache")).is_empty(),
