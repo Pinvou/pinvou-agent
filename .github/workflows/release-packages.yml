@@ -9,6 +9,16 @@ name: release-packages
 #   Environment 只是发布边界,不含分支保护规则),非 main ref 手动触发时产出 4/5 平台。
 # 普通 PR 不进入本工作流；版本/打包脚本的轻量契约由 pr-check.yml 验证。
 #
+# 资产命名 = 全平台统一前缀 pinvou-agent_<version>- + 平台各自生态的传统架构名:
+#   linux-{amd64,arm64,loong64}.deb — 架构段用 dpkg 架构名(deb 的消费方是 apt/dpkg
+#     世界,x86-64 在 Debian 系的传统名是 amd64;"x64" 只属于 Windows 生态);
+#   windows-x64-setup.exe — 微软生态的传统名 x64(.NET RID win-x64 同源) + NSIS
+#     安装器惯例 -setup 后缀;
+#   macos-universal.dmg — Apple 对 Intel+Apple Silicon 通用二进制的官方称呼
+#     Universal(Universal 2)。
+# CI artifact zip 名与资产名同源:资产名去扩展名、并把版本后的 `_` 换成 `-`
+# (pinvou-agent-<version>-<platform-token>)。
+#
 # 版本号单一事实来源 = 根目录 VERSION 文件。gate job 先跑
 # scripts/sync-version.mjs --check,把该脚本登记的每个版本文件逐一与 VERSION 比对
 # (打进安装包的是 pinvou3-app 的 tauri.conf.json / Cargo.toml / Cargo.lock /
@@ -91,9 +101,9 @@ jobs:
           echo "build_required=true" >> "$GITHUB_OUTPUT"
           echo "version=$V" >> "$GITHUB_OUTPUT"
 
-  # ── Job 2: Linux x86_64 deb ─────────────────────────────────────────
+  # ── Job 2: Linux amd64 deb ──────────────────────────────────────────
   build-linux-x64:
-    name: 构建 Linux x86_64 deb
+    name: 构建 Linux amd64 deb
     needs: check-version-bump
     if: needs.check-version-bump.outputs.build_required == 'true'
     # Linux 发布基线是 Ubuntu 22.04 (glibc 2.35)。发布二进制链接构建机的 glibc,
@@ -247,13 +257,13 @@ jobs:
         run: bash "$GITHUB_WORKSPACE/scripts/repack-deb-xz.sh" "pinvou3_${VERSION}_amd64.deb"
 
       # tauri deb 产物默认名 pinvou3_<version>_amd64.deb,重命名为统一全平台命名
-      # pinvou-agent_<version>-linux-x64.deb(与制品 zip 名对齐)。
+      # pinvou-agent_<version>-linux-amd64.deb(与制品 zip 名对齐)。
       - name: 校验产物 + 统一命名 + sha256
         working-directory: pinvou3-app/src-tauri/target/release/bundle/deb
         run: |
           set -euo pipefail
           SRC="pinvou3_${VERSION}_amd64.deb"
-          DST="pinvou-agent_${VERSION}-linux-x64.deb"
+          DST="pinvou-agent_${VERSION}-linux-amd64.deb"
           test -f "$SRC" || { echo "❌ deb 产物不存在: $SRC"; ls -la; exit 1; }
           mv "$SRC" "$DST"
           SHA=$(sha256sum "$DST" | awk '{print $1}')
@@ -267,15 +277,15 @@ jobs:
       # 的 node + knowledge-host 的 pinvou-knowledge-server + ASR 引擎
       # sense-voice-main(knowledge-host 的 helper 是 shell、连接器 CLI 首用下载)。
       - name: glibc 下限守护 (Ubuntu 22.04 = glibc 2.35)
-        run: ./scripts/check-linux-glibc-floor.sh "pinvou3-app/src-tauri/target/release/bundle/deb/pinvou-agent_${VERSION}-linux-x64.deb" amd64
+        run: ./scripts/check-linux-glibc-floor.sh "pinvou3-app/src-tauri/target/release/bundle/deb/pinvou-agent_${VERSION}-linux-amd64.deb" amd64
 
       - name: 上传 deb artifact
         uses: actions/upload-artifact@v7
         with:
-          name: pinvou-agent-${{ needs.check-version-bump.outputs.version }}-linux-x64
+          name: pinvou-agent-${{ needs.check-version-bump.outputs.version }}-linux-amd64
           path: |
-            pinvou3-app/src-tauri/target/release/bundle/deb/pinvou-agent_${{ needs.check-version-bump.outputs.version }}-linux-x64.deb
-            pinvou3-app/src-tauri/target/release/bundle/deb/pinvou-agent_${{ needs.check-version-bump.outputs.version }}-linux-x64.deb.sha256
+            pinvou3-app/src-tauri/target/release/bundle/deb/pinvou-agent_${{ needs.check-version-bump.outputs.version }}-linux-amd64.deb
+            pinvou3-app/src-tauri/target/release/bundle/deb/pinvou-agent_${{ needs.check-version-bump.outputs.version }}-linux-amd64.deb.sha256
           retention-days: 90
           if-no-files-found: error
 
@@ -429,9 +439,9 @@ jobs:
           retention-days: 90
           if-no-files-found: error
 
-  # ── Job 4: Linux loongarch64 deb(x86_64 runner 全程交叉,GitHub 无 loong64 runner) ──
+  # ── Job 4: Linux loong64 deb(x86_64 runner 全程交叉,GitHub 无 loong64 runner) ──
   build-linux-loongarch64:
-    name: 构建 Linux loongarch64 deb
+    name: 构建 Linux loong64 deb
     needs: check-version-bump
     # 触发合同:只有手动触发或 push 到 main 才进入这个重交叉构建。
     # gate 无条件置 build_required=true;一旦本 workflow 的触发面扩大
@@ -630,9 +640,9 @@ jobs:
           retention-days: 90
           if-no-files-found: error
 
-  # ── Job 5: Windows x86_64 nsis(仅受保护的 main 上下文) ─────────────
+  # ── Job 5: Windows x64 nsis(仅受保护的 main 上下文) ────────────────
   build-windows-x64:
-    name: 构建 Windows x86_64 nsis
+    name: 构建 Windows x64 nsis
     needs: check-version-bump
     if: github.ref == 'refs/heads/main' && needs.check-version-bump.outputs.build_required == 'true'
     runs-on: windows-latest
