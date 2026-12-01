@@ -3964,8 +3964,20 @@ fn build_webview<P: PlatformWebviewConfig>(
                     // persist step below, publication locks the surface off
                     // the delegate thread; it no-ops unless this label still
                     // holds an unpublished staged popup.
-                    if !committed_navigation_publication
-                        .load(std::sync::atomic::Ordering::SeqCst)
+                    //
+                    // The tab's own creation marker commits while the create
+                    // flow is still binding, and it canonicalizes to
+                    // `about:blank` here (a literal about:blank popup target
+                    // is staged as the same marker). Publishing on it would
+                    // race the staging insert and adopt a blank tab around a
+                    // not-yet-staged verdict, so a marker commit is not a
+                    // page verdict: those popups keep the watchdog as their
+                    // publication bound.
+                    let marker_commit =
+                        has_internal_marker_for_token(payload_url, &committed_navigation_tab_token);
+                    if !marker_commit
+                        && !committed_navigation_publication
+                            .load(std::sync::atomic::Ordering::SeqCst)
                     {
                         let popup_app = committed_navigation_app.clone();
                         let popup_session_id = committed_navigation_session_id.clone();
