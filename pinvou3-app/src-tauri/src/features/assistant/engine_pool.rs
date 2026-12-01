@@ -3036,34 +3036,71 @@ impl EnginePool {
             // face); refresh_session_permission_ruleset_locked is not usable
             // here — its handle_for would deadlock on the entries lock this
             // block holds.
-            let mut entries = self.entries.lock().await;
-            entries.insert(
-                session_id.to_string(),
-                EngineEntry {
-                    engine: engine.clone(),
-                    forwarder,
-                    runtime_model: prepared,
-                    mcp_config_revision,
-                    native_window_pending,
-                    spawned_at_ms,
-                    steer_incarnation,
-                    last_active_epoch_ms: AtomicU64::new(Self::now_epoch_ms()),
-                },
-            );
-            let fresh_state = self.store.mode_state(session_id);
-            let op = safety_change_mode_op(&fresh_state, self.bridge.allow_shell());
-            if let Err(error) = engine.handle.try_send(op) {
-                // Keep the session id out of stderr (cleartext-logging
-                // discipline, same as the edit-resend arm; round-24 review O1).
-                log::warn!(
-                    "[engine_pool] spawn posture catch-up change-mode send failed: {error:#}"
-                );
-            }
-            if let Err(error) = engine.handle.try_send(Op::SetPermissionRuleset {
-                ruleset: self.session_scope_ruleset_for_engine(session_id, &engine),
-            }) {
-                // Keep the session id out of stderr (round-24 review O1).
-                log::warn!("[engine_pool] spawn posture catch-up ruleset send failed: {error:#}");
+            //
+            // The filesystem-derived composition runs OUTSIDE the entries
+            // lock (round-34 review JensenChen28 P2, contention):
+            // scope_deny_ruleset_for_mode walks bundle manifests, disabled
+            // skill scripts and connector scopes synchronously, and holding
+            // the pool-global lock across it delayed every unrelated
+            // session's handle_for (cancel / steer / submit_user_input)
+            // behind one spawn's catalog reads. The composer's only
+            // cross-session input is the in-memory mode state (mode_state is
+            // a lock-read), so the section snapshots the mode ONCE and feeds
+            // that snapshot to the profile — the staleness check below is
+            // then exact, not heuristic: if a concurrent set_mode shifted
+            // the mode between the snapshot and the lock, drop the lock,
+            // re-compose OUTSIDE, and retry, so the published pair can never
+            // pair a fresh posture with a stale-face ruleset (round-5 P2).
+            // The entry is inserted exactly once; the retry re-derives only
+            // the catch-up pair. The ordering guarantee is unchanged: the
+            // final hold still spans the fresh re-read and both sends, so
+            // every later handle_for queues its ops AFTER a reconciled
+            // posture+ruleset pair, and a gated sync landing in the retry
+            // window finds the published entry and live-syncs as before.
+            let mut snapshot_mode = self.store.mode_state(session_id).mode;
+            let mut ruleset = self.scope_ruleset_for_lane_mode(session_id, snapshot_mode, &engine);
+            // The entry is built once and inserted on the first hold only
+            // (take()); the retry path re-derives the catch-up pair, never
+            // re-publishes the entry or re-stamps its activity clock.
+            let mut entry = Some(EngineEntry {
+                engine: engine.clone(),
+                forwarder,
+                runtime_model: prepared,
+                mcp_config_revision,
+                native_window_pending,
+                spawned_at_ms,
+                steer_incarnation,
+                last_active_epoch_ms: AtomicU64::new(Self::now_epoch_ms()),
+            });
+            loop {
+                let mut entries = self.entries.lock().await;
+                if let Some(entry) = entry.take() {
+                    entries.insert(session_id.to_string(), entry);
+                }
+                let fresh_state = self.store.mode_state(session_id);
+                if fresh_state.mode != snapshot_mode {
+                    // Mode raced the composition (the ruleset's profile
+                    // input): release the lock and re-derive outside it.
+                    drop(entries);
+                    snapshot_mode = self.store.mode_state(session_id).mode;
+                    ruleset = self.scope_ruleset_for_lane_mode(session_id, snapshot_mode, &engine);
+                    continue;
+                }
+                let op = safety_change_mode_op(&fresh_state, self.bridge.allow_shell());
+                if let Err(error) = engine.handle.try_send(op) {
+                    // Keep the session id out of stderr (cleartext-logging
+                    // discipline, same as the edit-resend arm; round-24 review O1).
+                    log::warn!(
+                        "[engine_pool] spawn posture catch-up change-mode send failed: {error:#}"
+                    );
+                }
+                if let Err(error) = engine.handle.try_send(Op::SetPermissionRuleset { ruleset }) {
+                    // Keep the session id out of stderr (round-24 review O1).
+                    log::warn!(
+                        "[engine_pool] spawn posture catch-up ruleset send failed: {error:#}"
+                    );
+                }
+                break;
             }
         }
         crate::features::assistant::timing::record_engine_ready(
@@ -5210,8 +5247,24 @@ impl EnginePool {
         session_id: &str,
         engine: &AppEngine,
     ) -> codewhale_execpolicy::Ruleset {
+        let mode = self.store.mode_state(session_id).mode;
+        self.scope_ruleset_for_lane_mode(session_id, mode, engine)
+    }
+
+    /// The ruleset for an EXPLICIT mode snapshot (round-34 review
+    /// JensenChen28 P2): the spawn posture catch-up composes this outside
+    /// the entries lock and validates the snapshot against a fresh read
+    /// under the lock, so the staleness check is exact — the profile provably
+    /// corresponds to the compared mode instead of a second, later in-memory
+    /// read the composer would otherwise take internally.
+    fn scope_ruleset_for_lane_mode(
+        &self,
+        session_id: &str,
+        mode: crate::core::mode_state::SerializableMode,
+        engine: &AppEngine,
+    ) -> codewhale_execpolicy::Ruleset {
         let profile = SafetyRuleProfile::for_engine_lane(
-            self.store.mode_state(session_id).mode,
+            mode,
             engine.scheduled_run_engine
                 || crate::features::assistant::windowless_host::is_windowless_host(),
         );
@@ -10655,8 +10708,9 @@ mod scheduled_model_tests {
             "the spawn catch-up must send a reconciled ruleset, not only the posture"
         );
         assert!(
-            catch_up.contains("session_scope_ruleset_for_engine(session_id, &engine)"),
-            "the catch-up ruleset must compose through the engine-lane form"
+            catch_up.contains("scope_ruleset_for_lane_mode(session_id, snapshot_mode, &engine)"),
+            "the catch-up ruleset must compose through the engine-lane form from \
+             the compared mode snapshot (round-34: the staleness check is exact)"
         );
     }
 
@@ -10732,9 +10786,46 @@ mod scheduled_model_tests {
             hold.contains("Op::SetPermissionRuleset {"),
             "the reconciled ruleset must be queued inside the lock hold (round-5 P2)"
         );
+        // Round-34 review (JensenChen28 P2, contention): the
+        // filesystem-derived composition moved OUTSIDE the lock — the hold
+        // keeps the send and the exact staleness gate only.
+        let snap_at = hold
+            .find("let mut snapshot_mode = self.store.mode_state(session_id).mode;")
+            .expect("the posture snapshot must exist for the exact staleness check");
+        let compose_at = hold
+            .find("let mut ruleset =")
+            .expect("the pre-lock composition must exist");
+        let lock_at = hold
+            .find("let mut entries = self.entries.lock().await;")
+            .expect("the publication lock acquisition must exist in the hold");
         assert!(
-            hold.contains("session_scope_ruleset_for_engine(session_id, &engine)"),
-            "the catch-up ruleset must compose through the engine-lane form"
+            snap_at < compose_at && compose_at < lock_at,
+            "snapshot → compose → lock: the catalog-walking composition must \
+             complete BEFORE the entries lock is taken (one spawn's reads must \
+             not delay unrelated sessions' handle_for)"
+        );
+        assert!(
+            hold.contains("if fresh_state.mode != snapshot_mode {"),
+            "the staleness gate must sit inside the hold so a raced mode \
+             re-derives the ruleset outside the lock (round-5 P2 preserved)"
+        );
+        let drop_at = hold
+            .find("drop(entries);")
+            .expect("the stale retry must drop the lock before recomposing");
+        let held = &hold[lock_at..drop_at];
+        assert!(
+            !held.contains("scope_ruleset_for_lane_mode("),
+            "no filesystem-derived composition may run between the lock \
+             acquisition and its release"
+        );
+        let tail = &hold[drop_at..];
+        assert!(
+            tail.contains("scope_ruleset_for_lane_mode("),
+            "the retry must re-derive the ruleset only after dropping the lock"
+        );
+        assert!(
+            tail.contains("continue;"),
+            "the stale retry must re-lock via continue, never send a stale pair"
         );
     }
 
@@ -12490,7 +12581,10 @@ mod tests {
     fn ruleset_refresh_lane_includes_the_windowless_host_marker() {
         let source = include_str!("engine_pool.rs");
         let span = source
-            .split("fn session_scope_ruleset_for_engine")
+            // Round-34 review: the lane legs moved into the explicit-snapshot
+            // helper (the spawn catch-up composes from a compared mode
+            // snapshot outside the entries lock); the delegate only reads.
+            .split("fn scope_ruleset_for_lane_mode")
             .nth(1)
             .expect("the ruleset-lane helper present")
             .split("fn ")
