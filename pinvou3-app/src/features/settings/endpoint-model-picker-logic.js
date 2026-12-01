@@ -173,25 +173,45 @@ export function savedModelEffectiveRoute(model) {
  * in-flight bookings, and the settled-book retirement all compare the same
  * identity space Rust persists.
  *
- * Ollama fold (round-2 review minor-17): the Rust enrichment matcher resolves
- * a bare name to its canonical `{name}:latest` (ollama_canonical_name), so a
- * saved `llama3` and a discovery row `llama3:latest` are the SAME model and
- * must dedup as one — exactly one trailing `:latest` is stripped on BOTH
- * sides (this same function hashes saved keys and row keys, so the fold is
- * symmetric). Tradeoff: a literal non-Ollama pair `x` vs `x:latest` now
- * over-dedupes into one entry — accepted, mirroring the Rust matcher; any
- * other tag (`x:v1`) or a deeper `:latest` never folds (a different tag is a
- * different model).
- * @param {string} modelId Wire model id.
+ * Ollama fold (round-2 review minor-17, scoped by review P2): the alias is
+ * defined by the LOCAL lane only — its probe enricher resolves a bare name
+ * to the canonical `{name}:latest` (ollama_canonical_name), so a saved
+ * local `llama3` and a discovery row `llama3:latest` dedup as one. The
+ * fold runs through `foldLatestForPreset` with the id's OWN preset:
+ * custom/cloud gateways keep exact IDs (a registry proxy may serve `x`
+ * and `x:latest` as two different models), and any other tag (`x:v1`) or
+ * a deeper `:latest` never folds (a different tag is a different model).
+ * @param {string} modelId Wire model id (folded here per the preset).
  * @param {string} baseUrl Endpoint base URL the model was found on / saved with.
  * @param {string} [route] Effective wire route (see effectiveRouteKey; ''
  *   = default Chat Completions). A gateway can serve the same model at the
  *   same base URL under different protocols, so the route is part of the
  *   persisted identity (review P2; preset-derived since r10).
+ * @param {string|null|undefined} [preset] Preset the id belongs to — the
+ *   caller passes its own record's/selection's preset.
  */
-export function modelDuplicationKey(modelId, baseUrl, route) {
+/**
+ * Scope the Ollama `:latest` alias to the lane that defines the
+ * equivalence (review P2): the local family (`local_vllm` — the only lane
+ * whose probe enricher resolves a bare name to the canonical
+ * `{name}:latest`, matching `ollama_canonical_name`). Custom/cloud
+ * gateways define their own ID semantics — a registry proxy can serve `x`
+ * and `x:latest` as two different models — so exact IDs stay exact there.
+ * @param {string} modelId Wire model id.
+ * @param {string|null|undefined} preset SavedModel preset id.
+ * @returns {string} Canonical id: trimmed + lowercased, one trailing
+ *   `:latest` stripped only for the local family.
+ */
+export function foldLatestForPreset(modelId, preset) {
   let id = (modelId || '').trim().toLowerCase();
-  if (id.endsWith(':latest')) id = id.slice(0, -':latest'.length);
+  if (preset === 'local_vllm' && id.endsWith(':latest')) {
+    id = id.slice(0, -':latest'.length);
+  }
+  return id;
+}
+
+export function modelDuplicationKey(modelId, baseUrl, route, preset) {
+  const id = foldLatestForPreset(modelId, preset);
   const routeKey = (route || '').trim().toLowerCase();
   return `${id}\n${normalizeBaseUrlKey(baseUrl)}\n${routeKey}`;
 }
@@ -208,7 +228,7 @@ export function savedModelKeys(savedModels) {
     if (!model) continue;
     const wireId = model.model || model.id;
     if (!wireId) continue;
-    keys.add(modelDuplicationKey(wireId, model.base_url, savedModelEffectiveRoute(model)));
+    keys.add(modelDuplicationKey(wireId, model.base_url, savedModelEffectiveRoute(model), model.preset));
   }
   return keys;
 }
@@ -270,10 +290,12 @@ export function filterModelRows(rows, query) {
  * @param {string} baseUrl - The base URL the batch would be saved with.
  * @param {string} [route] - Effective wire route of the save (see
  *   effectiveRouteKey; '' = default Chat Completions).
+ * @param {string} [preset] - Preset the batch would be saved under (drives
+ *   the scoped :latest fold; review P2).
  * @param {number} [limit] - Batch cap (default ADD_ALL_BATCH_LIMIT).
  * @returns {{addable: Array, truncated: boolean, duplicates: number}} Batch plan; duplicates counts skipped rows.
  */
-export function splitBatchAdd(rows, savedKeys, baseUrl, route = '', limit = ADD_ALL_BATCH_LIMIT) {
+export function splitBatchAdd(rows, savedKeys, baseUrl, route = '', preset = '', limit = ADD_ALL_BATCH_LIMIT) {
   const all = Array.isArray(rows) ? rows : [];
   const saved = savedKeys instanceof Set ? savedKeys : new Set();
   const seenInBatch = new Set();
@@ -281,7 +303,7 @@ export function splitBatchAdd(rows, savedKeys, baseUrl, route = '', limit = ADD_
   let duplicates = 0;
   for (const row of all) {
     if (!row || !row.id) continue;
-    const key = modelDuplicationKey(row.id, baseUrl, route);
+    const key = modelDuplicationKey(row.id, baseUrl, route, preset);
     if (saved.has(key) || seenInBatch.has(key)) {
       duplicates += 1;
       continue;

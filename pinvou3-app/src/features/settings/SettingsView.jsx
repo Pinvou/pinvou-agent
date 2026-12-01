@@ -996,7 +996,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
         // 与本地行/表单保存互斥(复审 P2×2):本地保存待定时经正常界面操作
         // 切到端点行,同一 (model, base_url) 不得再落一次;注册表跨弹窗重开
         // 存活,重开后同样拒发。
-        const pickIdentity = modelDuplicationKey(row.id, baseUrl.trim(), effectiveRouteKey(endpointMode, preset));
+        const pickIdentity = modelDuplicationKey(row.id, baseUrl.trim(), effectiveRouteKey(endpointMode, preset), preset);
         if (inFlightModelCreates.has(pickIdentity)) return;
         // Write-side mirror of the row's savedKeys (review P2 r7): the
         // frozen confirmed identities block the add too, so a stale or
@@ -1049,7 +1049,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
         // addable in the confirm dialog (the loop's own book check would
         // skip it, but the dialog's addable count has to agree).
         for (const key of inFlightModelCreates.listed) batchSavedKeys.add(key);
-        const { addable, truncated } = splitBatchAdd(normalizeDiscoveredRows(endpointListing), batchSavedKeys, baseUrl.trim(), effectiveRouteKey(endpointMode, preset), ADD_ALL_BATCH_LIMIT);
+        const { addable, truncated } = splitBatchAdd(normalizeDiscoveredRows(endpointListing), batchSavedKeys, baseUrl.trim(), effectiveRouteKey(endpointMode, preset), preset, ADD_ALL_BATCH_LIMIT);
         if (addable.length === 0) return;
         // round-5 审 m1(键盘可达的拆批):确认弹窗没有焦点陷阱,键盘用户可
         // 以在批量保存循环进行中改 URL(URL 变更清扫只摘弹窗,已开跑的循环
@@ -1077,7 +1077,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
           for (const row of addable) {
             // 快照 URL/preset(round-5 审 m1):循环期间改 URL 只影响下一轮,
             // 本批行永远落在确认时刻的端点上。
-            const rowIdentity = modelDuplicationKey(row.id, confirmBaseUrl, effectiveRouteKey(endpointMode, preset));
+            const rowIdentity = modelDuplicationKey(row.id, confirmBaseUrl, effectiveRouteKey(endpointMode, preset), preset);
             // 复审 P2 r5:实时镜像(模块级 live listed set)是本行的权威——
             // 闭包三源停在首次 await 前,重开弹窗在本行等待期间落库的同一
             // 身份只出现在实时镜像里。
@@ -1246,7 +1246,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
         // 在途身份互斥(复审 P2×2):端点单行/批量或本地行添加在飞且身份相同
         // 时,本入口直接拒发——弹窗重开后 ref 全部清零,只有模块级注册表还
         // 记得这笔在途创建。
-        const formIdentity = modelDuplicationKey(model.trim(), baseUrl.trim(), effectiveRouteKey(endpointMode, preset));
+        const formIdentity = modelDuplicationKey(model.trim(), baseUrl.trim(), effectiveRouteKey(endpointMode, preset), preset);
         if (inFlightModelCreates.has(formIdentity)) return;
         const id = initial.__new ? makeModelId() : initial.id;
         const contextTokens = Number(contextWindow);
@@ -1411,7 +1411,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
         if (localAddInFlightRef.current || savingModel || pickInFlightRef.current || addingAllModels || addAllModelsConfirm) return;
         // 同一身份的创建已在途(端点单行/批量/表单保存,或弹窗重开前的旧
         // 入口)时拒发——模块级注册表跨重开存活(复审 P2×2)。
-        const rowIdentity = modelDuplicationKey(row.model, row.base_url);
+        const rowIdentity = modelDuplicationKey(row.model, row.base_url, undefined, row.preset);
         if (inFlightModelCreates.has(rowIdentity)) return;
         localAddInFlightRef.current = true;
         inFlightModelCreates.add(rowIdentity);
@@ -1770,7 +1770,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
                   // deliberately not memoized (React Compiler early-return
                   // structure constraint; rebuilding the key set is
                   // sub-millisecond).
-                  const rowKey = modelDuplicationKey(row.model, row.base_url);
+                  const rowKey = modelDuplicationKey(row.model, row.base_url, undefined, row.preset);
                   // 在途身份(任一入口,跨弹窗重开)与已保存同等禁行(复审 P2×2):
                   // 保存待定时旧列表不得把同一身份显示成可添加。
                   const rowSaved = endpointSavedKeys.has(rowKey) || inFlightModelCreates.has(rowKey) || pendingSavedKeys.has(rowKey)
@@ -1848,7 +1848,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
       // The form's effective route is part of the identity (review P2): a
       // gateway can serve the same model at the same base URL under both
       // protocols, so the saved-key set and the form key must carry it.
-      const formIdentityKey = modelDuplicationKey(model.trim(), baseUrl.trim(), effectiveRouteKey(endpointMode, preset));
+      const formIdentityKey = modelDuplicationKey(model.trim(), baseUrl.trim(), effectiveRouteKey(endpointMode, preset), preset);
       // Read-failure freeze (review P2): the empty list must not retract
       // confirmed identities — the effect above skips the mirror refresh,
       // and this form-level check folds the frozen mirror in so the same
@@ -1857,7 +1857,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
       // part excludes by id; the frozen mirror only carries keys, so the
       // exclusion uses initial's identity key). Create mode has no
       // initial.id, so nothing is excluded.
-      const editingSavedKey = initial && initial.id ? modelDuplicationKey(initial.model, initial.base_url, savedModelEffectiveRoute(initial)) : null;
+      const editingSavedKey = initial && initial.id ? modelDuplicationKey(initial.model, initial.base_url, savedModelEffectiveRoute(initial), initial.preset) : null;
       const frozenListed = inFlightModelCreates.listed;
       // Identity-unchanged edits are exempt from the saved-key arm (review
       // P2: a legacy duplicate pair blocked in-place edits): when the form
@@ -2294,6 +2294,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
             onAddAll={handleAddAllEndpointModels}
             baseUrl={baseUrl.trim()}
             route={effectiveRouteKey(endpointMode, preset)}
+            preset={preset}
             savedKeys={(() => {
               const keys = new Set(endpointSavedKeys);
               for (const k of inFlightModelCreates) keys.add(k);
