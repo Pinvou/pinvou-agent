@@ -157,7 +157,10 @@ fn linux_session_allows_global_shortcuts(env: &dyn Fn(&str) -> Option<String>) -
 /// only available-resolution where a registration can be partially dead
 /// (X11 grabs fire only while an X11 window has focus). Pure, so tests can
 /// pin it.
-fn global_shortcut_session_is_ambiguous(env: &dyn Fn(&str) -> Option<String>, os: &str) -> bool {
+pub(crate) fn global_shortcut_session_is_ambiguous(
+    env: &dyn Fn(&str) -> Option<String>,
+    os: &str,
+) -> bool {
     os == "linux"
         && global_shortcuts_available_with(env, os)
         && session_env(env, "WAYLAND_DISPLAY").is_some()
