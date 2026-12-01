@@ -267,6 +267,17 @@ mod tests {
     use super::*;
     use crate::features::codex_acp::providers::{ProviderWireApi, fixture_target, writer_test_dir};
 
+    fn tmp_dir() -> PathBuf {
+        let test = std::thread::current()
+            .name()
+            .unwrap_or_default()
+            .replace(['/', '\\', ':'], "_");
+        let dir = std::env::temp_dir().join(format!("kimi-writer-test-{test}"));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
     fn target(provider_id: &str) -> ProviderTarget {
         fixture_target(
             provider_id,
@@ -303,7 +314,7 @@ mod tests {
 
     #[test]
     fn apply_without_key_writes_entry_without_api_key() {
-        let dir = writer_test_dir("kimi-writer-test");
+        let dir = tmp_dir();
         let writer = KimiConfigWriter::new(&dir);
         writer.apply(&target("pv-aaaaaaaaaaaa")).unwrap();
         // Deleting the key (api_key=None) rewrites the entry from scratch, so

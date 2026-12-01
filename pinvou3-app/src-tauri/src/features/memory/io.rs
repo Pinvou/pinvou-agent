@@ -25,7 +25,7 @@ use super::types::{
     PENDING_STATUS_IGNORED, PENDING_STATUS_PENDING, PROFILE_VERSION, PendingMemoryItem,
     PreferenceFile, ProfilePatch, RECENT_ACTIVITY_ACTIVE_MAX_STORED,
     RECENT_ACTIVITY_DEFAULT_TTL_DAYS, RECENT_WORK_ACTIVE_MAX_STORED,
-    RECENT_WORK_ARCHIVED_MAX_STORED, RECENT_WORK_DEFAULT_TTL_DAYS, RecentWorkItem,
+    RECENT_WORK_ARCHIVED_MAX_STORED, RECENT_WORK_DEFAULT_TTL_DAYS, RecentWorkItem, RecentWorkPatch,
     RuntimeMemorySnapshot, TIMED_MEMORY_ARCHIVED_MAX_STORED, TimedMemoryItem,
     TopicMigrationJournal, TopicMutation, TopicRead, TopicReconciliation, TurnMemoryCapture,
     WorkContextFile, looks_like_profile_preference_text, normalize_preference_topic,
@@ -36,7 +36,8 @@ use super::util::{
     clean_candidate_sentence, clean_id, clean_scalar, clean_text, file_lifecycle_lock,
     invalid_data, json_lines_are_valid, looks_sensitive, looks_sensitive_or_task_like, parse_time,
     read_text_recovering, read_text_recovering_unlocked, recover_directory_json_files_unlocked,
-    stable_id_with_prefix, write_json_atomic, write_json_atomic_unlocked, write_text_atomic,
+    stable_id_from_text, stable_id_with_prefix, write_json_atomic, write_json_atomic_unlocked,
+    write_text_atomic,
 };
 
 pub(super) fn write_lock() -> &'static Mutex<()> {
@@ -304,7 +305,12 @@ pub fn take_turn_capture(session_id: &str) -> Option<TurnMemoryCapture> {
     if capture.user.trim().is_empty() {
         return None;
     }
-    Some(capture)
+    Some(TurnMemoryCapture {
+        user: capture.user,
+        assistant: capture.assistant,
+        tool_summaries: capture.tool_summaries,
+        delivery_complete: capture.delivery_complete,
+    })
 }
 
 /// 中断/会话回收时丢弃该 session 的进行中 turn capture，避免进程级 store 永久驻留。
@@ -363,11 +369,105 @@ pub fn update_profile(patch: ProfilePatch) -> io::Result<MemoryProfile> {
     Ok(profile)
 }
 
+pub fn save_profile(profile: &MemoryProfile) -> io::Result<()> {
+    let _guard = write_lock().lock();
+    let mut normalized = profile.clone();
+    normalized.normalize();
+    let path = profile_path();
+    write_json_atomic(&path, &normalized)
+}
+
+pub fn clear_profile() -> io::Result<MemoryProfile> {
+    let profile = MemoryProfile {
+        version: PROFILE_VERSION,
+        updated_at: Utc::now().to_rfc3339(),
+        ..MemoryProfile::default()
+    };
+    save_profile(&profile)?;
+    Ok(profile)
+}
+
+pub fn capture_deterministic_memory(message: &str) -> io::Result<Vec<MemoryWriteEvent>> {
+    let _ = message;
+    Ok(Vec::new())
+}
+
 pub fn load_recent_work() -> io::Result<Vec<RecentWorkItem>> {
     load_jsonl_recovering(&recent_work_path(), |item| {
         normalize_recent_work(item);
         !item.id.is_empty() && !item.title.is_empty()
     })
+}
+
+pub fn upsert_recent_work(patch: RecentWorkPatch) -> io::Result<RecentWorkItem> {
+    let _guard = write_lock().lock();
+    upsert_recent_work_unlocked(patch)
+}
+
+pub(super) fn upsert_recent_work_unlocked(patch: RecentWorkPatch) -> io::Result<RecentWorkItem> {
+    let now = Utc::now();
+    let now_s = now.to_rfc3339();
+    let ttl_days = patch
+        .ttl_days
+        .unwrap_or(RECENT_WORK_DEFAULT_TTL_DAYS)
+        .clamp(1, 90);
+    let mut items = load_recent_work()?;
+    let title = clean_text(&patch.title, 50);
+    if title.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "recent work title is empty",
+        ));
+    }
+    let id = patch
+        .id
+        .map(|s| clean_id(&s))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| stable_id_from_text(&title));
+
+    let mut item = if let Some(existing) = items.iter_mut().find(|item| item.id == id) {
+        existing.title = title;
+        existing.summary = patch
+            .summary
+            .as_deref()
+            .map(|s| clean_text(s, 80))
+            .unwrap_or_default();
+        existing.source = patch
+            .source
+            .as_deref()
+            .map(|s| clean_text(s, 40))
+            .unwrap_or_default();
+        existing.status = "active".to_string();
+        existing.updated_at = now_s.clone();
+        existing.last_hit = now_s.clone();
+        existing.expires_at = (now + Duration::days(ttl_days)).to_rfc3339();
+        existing.clone()
+    } else {
+        let item = RecentWorkItem {
+            id,
+            title,
+            summary: patch
+                .summary
+                .as_deref()
+                .map(|s| clean_text(s, 80))
+                .unwrap_or_default(),
+            status: "active".to_string(),
+            source: patch
+                .source
+                .as_deref()
+                .map(|s| clean_text(s, 40))
+                .unwrap_or_default(),
+            created_at: now_s.clone(),
+            updated_at: now_s.clone(),
+            last_hit: now_s.clone(),
+            expires_at: (now + Duration::days(ttl_days)).to_rfc3339(),
+        };
+        items.push(item.clone());
+        item
+    };
+    normalize_recent_work(&mut item);
+    write_recent_work_unlocked(&items)?;
+    Ok(item)
 }
 
 /// Archive `id` wherever it appears: the legacy recent-work store and both
@@ -395,6 +495,9 @@ pub fn archive_recent_work(id: &str) -> io::Result<bool> {
     if archived_work {
         write_recent_work_unlocked(&items)?;
     }
+    // Unconditional fan-out: a match in one store must not short-circuit the
+    // others, or an id shared by the legacy store and a timed store would
+    // stay active in the latter.
     let archived_focus = archive_timed_memory_unlocked("current_focus", &id)?;
     let archived_activity = archive_timed_memory_unlocked("recent_activity", &id)?;
     Ok(archived_work || archived_focus || archived_activity)
@@ -689,9 +792,10 @@ pub(super) fn reconcile_topic_migration_journals_unlocked<T: serde::de::Deserial
     })
 }
 
-/// Round-5 复审:移除动作注入缝(同 commit 车道的
-/// `commit_topic_migration_unlocked_with`),让 journal 移除失败这个脱敏点
-/// 能被跨平台确定性测试直接驱动,而不必依赖平台特定语义。
+/// 回流必要支撑（community #876）：移除动作注入缝（同 commit 车道的
+/// `commit_topic_migration_unlocked_with`），让 journal 移除失败这个脱敏点
+/// 能被跨平台确定性测试直接驱动，而不必依赖平台特定语义。函数体保持
+/// Official 现状的语义不变。
 pub(super) fn reconcile_topic_migration_journals_unlocked_with<T, F>(
     dir: &Path,
     remove_file: F,
@@ -1130,9 +1234,30 @@ pub fn delete_timed_memory(kind: &str, id: &str) -> io::Result<bool> {
     delete_timed_memory_unlocked(kind, id)
 }
 
-/// Caller must hold [`write_lock`]: archives every matching non-archived
-/// timed-memory item in place (status → "archived").
-fn archive_timed_memory_unlocked(kind: &str, id: &str) -> io::Result<bool> {
+/// Caller must hold [`write_lock`] (see [`update_timed_memory_unlocked`]).
+pub(super) fn delete_timed_memory_unlocked(kind: &str, id: &str) -> io::Result<bool> {
+    let kind = normalize_timed_memory_kind(kind);
+    let id = clean_id(id);
+    if id.is_empty() {
+        return Ok(false);
+    }
+    let path = timed_memory_path(&kind);
+    let mut items = load_timed_memory_file(&path, &kind)?;
+    let before = items.len();
+    items.retain(|item| clean_id(&item.id) != id);
+    if items.len() == before {
+        return Ok(false);
+    }
+    write_timed_memory_file(&path, &items, &kind)?;
+    Ok(true)
+}
+
+/// Archive every active row of one timed store (`current_focus` /
+/// `recent_activity`): the organize flow archives expired items while the
+/// legacy recent-work sweep archives an id across all stores at once.
+/// Caller must hold [`write_lock`] (same invariant as
+/// [`delete_timed_memory_unlocked`]).
+pub(super) fn archive_timed_memory_unlocked(kind: &str, id: &str) -> io::Result<bool> {
     let kind = normalize_timed_memory_kind(kind);
     let id = clean_id(id);
     let path = timed_memory_path(&kind);
@@ -1150,24 +1275,6 @@ fn archive_timed_memory_unlocked(kind: &str, id: &str) -> io::Result<bool> {
         write_timed_memory_file(&path, &items, &kind)?;
     }
     Ok(changed)
-}
-
-/// Caller must hold [`write_lock`] (see [`update_timed_memory_unlocked`]).
-pub(super) fn delete_timed_memory_unlocked(kind: &str, id: &str) -> io::Result<bool> {
-    let kind = normalize_timed_memory_kind(kind);
-    let id = clean_id(id);
-    if id.is_empty() {
-        return Ok(false);
-    }
-    let path = timed_memory_path(&kind);
-    let mut items = load_timed_memory_file(&path, &kind)?;
-    let before = items.len();
-    items.retain(|item| clean_id(&item.id) != id);
-    if items.len() == before {
-        return Ok(false);
-    }
-    write_timed_memory_file(&path, &items, &kind)?;
-    Ok(true)
 }
 
 fn load_timed_memory_file(path: &std::path::Path, kind: &str) -> io::Result<Vec<TimedMemoryItem>> {
@@ -1362,6 +1469,7 @@ pub fn enqueue_memory_candidate(suggestion: MemorySuggestion) -> io::Result<Pend
         if existing.status != PENDING_STATUS_CONFIRMED
             || !confirmed_pending_memory_is_materialized(existing)
         {
+            existing.seen_count = existing.seen_count.saturating_add(1);
             existing.status = PENDING_STATUS_PENDING.to_string();
             if !item.topic.is_empty() {
                 existing.topic = item.topic.clone();
@@ -1381,6 +1489,7 @@ pub fn enqueue_memory_candidate(suggestion: MemorySuggestion) -> io::Result<Pend
         existing.status == PENDING_STATUS_PENDING
             && pending_content_key(existing) == item_content_key
     }) {
+        existing.seen_count = existing.seen_count.saturating_add(1);
         existing.status = PENDING_STATUS_PENDING.to_string();
         if existing.topic.is_empty() && !item.topic.is_empty() {
             existing.topic = item.topic.clone();
@@ -1493,6 +1602,23 @@ pub fn confirm_pending_memory(id: &str) -> io::Result<Option<MemoryWriteEvent>> 
             profile.updated_at = now.clone();
             profile.normalize();
             write_json_atomic(&profile_path(), &profile)?;
+        }
+        "recent_work" => {
+            let _ = upsert_recent_work_unlocked(RecentWorkPatch {
+                id: None,
+                title: item.content.clone(),
+                summary: if item.topic.is_empty() {
+                    None
+                } else {
+                    Some(item.topic.clone())
+                },
+                source: Some(if item.source.is_empty() {
+                    "memory_candidate".to_string()
+                } else {
+                    item.source.clone()
+                }),
+                ttl_days: None,
+            })?;
         }
         "current_focus" | "recent_activity" => {
             let _ = upsert_timed_memory_unlocked(
@@ -2239,6 +2365,7 @@ pub(super) fn pending_item_from_suggestion(
         content,
         source,
         status: PENDING_STATUS_PENDING.to_string(),
+        seen_count: 1,
         created_at: String::new(),
         updated_at: String::new(),
     })

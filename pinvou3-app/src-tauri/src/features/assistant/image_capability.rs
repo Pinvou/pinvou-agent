@@ -516,6 +516,11 @@ mod tests {
             credential_state: CredentialState::Missing,
             has_secret: false,
             credential_action: None,
+            preserve_context_window_tokens: false,
+
+            context_window_edit_requested: false,
+
+            reasoning_effort_only: false,
         }
     }
 

@@ -2498,7 +2498,7 @@ impl Pinvou3Bridge {
             // v0.9.12 workspace_roots foundation field: this stage only
             // enumerates the default shape; the real per-session keychain is
             // assigned in `build_engine_config_for_session_roots`.
-            workspace_roots: _,
+            workspace_roots: _, // host exposes one execution root, not SDK attachments
         } = EngineConfig::default();
 
         // Hooks have two consumption paths: turn_loop runs ToolCallBefore
@@ -4422,6 +4422,41 @@ mod tests {
         );
     }
 
+    /// SDK attachments are not exposed by the current host. The execution
+    /// directory and delegated-agent ledger are separate authority domains.
+    #[test]
+    fn forkguard_engine_config_keeps_only_execution_root() {
+        let (_lock, _env) = locked_env(&["PINVOU3_HOME"]);
+        let root = std::env::temp_dir().join(format!(
+            "pinvou3-single-execution-root-{}-{}",
+            std::process::id(),
+            crate::bridge::paths::tests::unique_suffix()
+        ));
+        std::fs::create_dir_all(&root).expect("create hermetic test home");
+        // SAFETY: platform::paths::tests::ENV_LOCK held; env writes are serialized.
+        unsafe { std::env::set_var("PINVOU3_HOME", &root) };
+        let bridge = fixture_bridge();
+        assert!(bridge.build_engine_config().workspace_roots.is_empty());
+
+        let execution = root.join("project");
+        let ledger = root.join("session-ledger");
+        let cfg = bridge.build_engine_config_for_session_roots(
+            "single-execution-root",
+            SessionRoots {
+                execution: execution.clone(),
+                ledger: ledger.clone(),
+                bound: true,
+            },
+        );
+        assert_eq!(cfg.workspace, execution);
+        assert_eq!(cfg.subagent_state_root.as_deref(), Some(ledger.as_path()));
+        assert!(
+            cfg.workspace_roots.is_empty(),
+            "ledger must not become a writable attachment"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[test]
     fn multi_agent_availability_combines_product_mode_and_native_runtime() {
         let mut bridge = fixture_bridge();
@@ -6044,6 +6079,9 @@ mod tests {
             credential_state: crate::platform::credential_store::CredentialState::Missing,
             has_secret: false,
             credential_action: None,
+            preserve_context_window_tokens: false,
+            context_window_edit_requested: false,
+            reasoning_effort_only: false,
         }];
         bridge.prefs.advanced.active_model_id = Some("test-model".to_string());
     }
@@ -6072,6 +6110,9 @@ mod tests {
             credential_state: crate::platform::credential_store::CredentialState::Missing,
             has_secret: false,
             credential_action: None,
+            preserve_context_window_tokens: false,
+            context_window_edit_requested: false,
+            reasoning_effort_only: false,
         });
     }
 

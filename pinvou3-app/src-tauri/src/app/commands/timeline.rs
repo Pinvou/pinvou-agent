@@ -9,6 +9,13 @@
 /// 读取 session 的全部 timeline 事件(user_start / assistant_done 对 + usage),
 /// 按 timestamp 升序。空 session / 无 timing 文件返回空数组(诊断面板按空态渲染)。
 ///
+/// turn 在飞时给它的 user_start 打 live 标记并带出锚点(`message_index`:该轮
+/// 用户消息在会话记录里的下标):web 端整页重载 / 未亲见 turn 开始的客户端
+/// busy=false,若无标记前端会把在飞轮次误渲染成「已中断」(2026-11-23 升级
+/// turn 实证);若没有锚点,前端只能按记录条数做位置配对,时间线里一旦有
+/// 冗余记录(编辑重发、重试、回退都不清理 sidecar)live 记录就会被当冗余
+/// 丢掉。孤儿轮次(turn 已死)不打标记,保持已中断。
+///
 /// 读面登记(ADR-0024):本命令只做字符集校验、**不做 id 类别拒绝**——辅助会话
 /// (`aux-<parent_id>`)的读取确实发生(辅助面板的水合/发送按 id 重读,桌面
 /// `chat:done` 亦做权威时间线重读;两条路径都不经排除 aux 的侧栏列表),但并非
@@ -17,16 +24,46 @@
 #[tauri::command]
 pub async fn get_session_timeline(
     session_id: String,
+    pool: tauri::State<'_, crate::features::assistant::engine_pool::EnginePool>,
 ) -> Result<Vec<crate::features::assistant::timing::TimelineEvent>, String> {
     // 防路径穿越:timing reader 内部走 sessions_root().join(session_id),
     // 必须先校验 session_id 字符集(只允许 [A-Za-z0-9_-]),否则可构造 ../ 越界。
     crate::features::sessions::validate_session_id(&session_id).map_err(|e| format!("{e:#}"))?;
-    tokio::task::spawn_blocking(move || {
-        crate::features::assistant::timing::read_timeline(&session_id)
+    // 会话当前预约 epoch(有效预约):迟登记的作废条目(普通取消后再次发送,
+    // 旧请求可能迟于新轮登记)不得按「最后一条开行」遮住仍在飞的有效轮
+    // (2026-11-27 review 指控 6)。epoch 在进入阻塞读之前解析一次;池查询
+    // 失败按无偏好处理,回落既有「最后一条开行」规则。
+    let preferred_epoch = pool.current_turn_generation(&session_id);
+    // 注册表快照在读完文件之后再取：start_turn 先登记再写行,若快照早于读文件,
+    // 夹在两者之间登记的轮次会读到一条没有 live 标记的在飞行,直到下次刷新
+    // 才自愈。先读文件后快照不会漏掉这一种;读文件期间刚收口的轮次只是这一次
+    // 不带 live,终态到达后前端本来就会重读。快照是一次 map 查找,不阻塞。
+    tokio::task::spawn_blocking(move || session_timeline_events(&session_id, preferred_epoch))
+        .await
+        .map_err(|error| format!("读取 session timeline 任务失败: {error}"))?
+        .map_err(|error| format!("读取 session timeline 失败: {error}"))
+}
+
+/// `get_session_timeline` 的可测主体:命令包装它(解析有效预约 epoch 并在
+/// `spawn_blocking` 中调用,与 `delete_chat_session_cascade` 的注入形状一致
+/// —— Tauri `State` 无法在单测中构造;测试传 None 走既有「最后一条开行」
+/// 规则)。
+fn session_timeline_events(
+    session_id: &str,
+    preferred_epoch: Option<u64>,
+) -> std::io::Result<Vec<crate::features::assistant::timing::TimelineEvent>> {
+    crate::features::assistant::timing::read_timeline(session_id).map(|mut events| {
+        let in_flight = crate::features::assistant::timing::in_flight_turns(session_id);
+        let preferred_turn_id = preferred_epoch.and_then(|epoch| {
+            crate::features::assistant::timing::preferred_live_turn_id(session_id, Some(epoch))
+        });
+        crate::features::assistant::timing::mark_live_open_turn(
+            &mut events,
+            &in_flight,
+            preferred_turn_id.as_deref(),
+        );
+        events
     })
-    .await
-    .map_err(|error| format!("读取 session timeline 任务失败: {error}"))?
-    .map_err(|error| format!("读取 session timeline 失败: {error}"))
 }
 
 /// 聚合 session 级 stats:轮数 / token 累计 / cache 命中 / 成功失败数 / 首末时间。
@@ -58,8 +95,31 @@ pub async fn get_session_stats(
 #[allow(clippy::await_holding_lock)]
 mod tests {
     use crate::features::assistant::timing::{
-        TurnUsage, finish_turn, finish_turn_with_usage, start_turn,
+        TurnUsage, bind_turn_epoch, bind_turn_message_index, clear_session, finish_turn,
+        finish_turn_with_usage, has_active_turn as timing_has_active_turn, start_turn,
     };
+
+    /// 把 PINVOU3_HOME 指到一个空的临时目录并持有 ENV_LOCK(见 mod 级注释),
+    /// 让每个用例的 timing sidecar 互不串扰。
+    fn timing_home(
+        tag: &str,
+    ) -> (
+        std::sync::MutexGuard<'static, ()>,
+        crate::platform::test_support::EnvRestore,
+        std::path::PathBuf,
+    ) {
+        let (env_guard, env_restore) = crate::platform::test_support::locked_env(&["PINVOU3_HOME"]);
+        let tmp = std::env::temp_dir().join(format!(
+            "pinvou3-timeline-cmd-{tag}-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        // SAFETY: platform::paths::tests::ENV_LOCK held via env_guard.
+        unsafe { std::env::set_var("PINVOU3_HOME", &tmp) };
+        (env_guard, env_restore, tmp)
+    }
 
     /// ADR-0024 read-surface register, command-layer pin (round-2 m3): the
     /// registered surface is THIS command fn, not only the timing reader
@@ -69,12 +129,6 @@ mod tests {
     /// `features/assistant/timing.rs` tests.
     #[tokio::test]
     async fn get_session_timeline_reads_aux_ids() {
-        // locked_env snapshots PINVOU3_HOME before the fixture overwrites it
-        // and restores that value on scope exit (panic paths included) while
-        // the lock is still held - a hand-rolled lock + set_var with no
-        // restore leaked the deleted temp root into every later
-        // env-participating test (review JensenChen28 2026-11-16 P3). The
-        // lock is deliberately held across the await below.
         let (_env_guard, _env_restore) =
             crate::platform::test_support::locked_env(&["PINVOU3_HOME"]);
         let tmp = std::env::temp_dir().join(format!(
@@ -91,9 +145,24 @@ mod tests {
         start_turn(sid);
         finish_turn(sid, "Completed", None);
 
-        let timeline = super::get_session_timeline(sid.to_string())
-            .await
-            .expect("command-layer aux timeline read");
+        // 2026-11-27 review 指控 6:命令注入 EnginePool(解析有效预约 epoch)
+        // 后 Tauri `State` 无法在单测构造,读取行为经可测主体
+        // `session_timeline_events` 驱动;命令层的字符集校验仍以源码形状钉住
+        // ——校验语句必须先于 spawn_blocking,(aux-)id 的读面才不走拒绝。
+        let command_source = include_str!("timeline.rs");
+        let command_body = &command_source[command_source
+            .find("pub async fn get_session_timeline(")
+            .expect("get_session_timeline must exist")..];
+        let spawn_at = command_body
+            .find("tokio::task::spawn_blocking")
+            .expect("command must read via spawn_blocking");
+        assert!(
+            command_body[..spawn_at].contains("validate_session_id"),
+            "command must keep its charset validation before the blocking read"
+        );
+
+        let timeline =
+            super::session_timeline_events(sid, None).expect("command-layer aux timeline read");
         assert_eq!(timeline.len(), 2, "aux timing events must stay readable");
         assert_eq!(timeline[0].event, "user_start");
         assert_eq!(timeline[1].event, "assistant_done");
@@ -106,11 +175,6 @@ mod tests {
     /// 字符集的 id 必须在命令层被拒而不是落盘读取。
     #[tokio::test]
     async fn get_session_stats_aggregates_and_rejects_bad_ids() {
-        // locked_env snapshots PINVOU3_HOME before the fixture overwrites
-        // it and restores that value on scope exit (panic paths included)
-        // while the lock is still held - a hand-rolled lock + set_var with
-        // no restore leaked the deleted temp root into every later
-        // env-participating test (review JensenChen28 2026-11-16 P3).
         let (_env_guard, _env_restore) =
             crate::platform::test_support::locked_env(&["PINVOU3_HOME"]);
         let tmp = std::env::temp_dir().join(format!(
@@ -162,5 +226,139 @@ mod tests {
             lib.contains("commands::timeline::get_session_stats,"),
             "get_session_stats 必须保留在 generate_handler 注册表"
         );
+    }
+
+    /// live 门控 + 锚点的命令层 pin(round-1 评审 P2-3):在飞轮次必须带
+    /// live 标记和自己绑定的 message_index;补上终态后 live 标记消失。
+    /// 2026-11-26 review(指控 1)修订锚点契约:绑定的下标随 assistant_done
+    /// 持久化——已收口记录(含被编辑重发替换的旧尝试)重载后仍按锚点精确
+    /// 配对,不再跌进尾部对齐把历史徽章整体错位;user_start 行的传输层锚点
+    /// 依旧只在 live 行出现。
+    /// 门控的反向(孤儿不标记)由下一个用例钉住——这里终态补上后本就没有
+    /// 无终态记录可标,单靠这一条钉不住门控。
+    #[tokio::test]
+    async fn get_session_timeline_flags_only_in_flight_turn() {
+        let (_env_guard, _env_restore, tmp) = timing_home("live");
+
+        let sid = "session-live-cmd-gate";
+        let turn_id = start_turn(sid);
+        assert!(bind_turn_message_index(sid, &turn_id, 4));
+
+        let in_flight = super::session_timeline_events(sid, None).expect("in-flight timeline read");
+        assert_eq!(in_flight.len(), 1, "open turn has only the user_start row");
+        assert!(in_flight[0].live, "the gate must flag the open turn");
+        assert_eq!(
+            in_flight[0].message_index,
+            Some(4),
+            "the flag must carry the in-flight turn's own anchor"
+        );
+        assert!(
+            !in_flight[0].anchor_pending_replacement,
+            "append-sends never set the pending-replacement flag"
+        );
+        assert!(timing_has_active_turn(sid), "precondition: turn in flight");
+
+        // 终态落盘后 live 标记消失;持久化锚点随 assistant_done 留存。
+        finish_turn(sid, "Interrupted", None);
+
+        let closed = super::session_timeline_events(sid, None).expect("closed timeline read");
+        assert_eq!(closed.len(), 2, "user_start + Interrupted assistant_done");
+        assert!(
+            closed.iter().all(|event| !event.live),
+            "no live flag once every turn has a terminal"
+        );
+        assert!(
+            closed[0].message_index.is_none(),
+            "the user_start row never persists an anchor"
+        );
+        assert_eq!(
+            closed[1].message_index,
+            Some(4),
+            "the done row persists the bound anchor for closed-record pairing"
+        );
+        assert_eq!(closed[1].status.as_deref(), Some("Interrupted"));
+        assert!(
+            !timing_has_active_turn(sid),
+            "queue must be empty after finish"
+        );
+
+        let _ = std::fs::remove_dir_all(tmp);
+    }
+
+    /// 有效预约 epoch 的接线(2026-11-27 review 指控 6):命令从 EnginePool
+    /// 解析当前预约 epoch 传入可测主体,有效轮被优先标记,迟登记的作废条目
+    /// 不遮蔽。可测主体收 epoch(非 turn id),解析在 timing 侧
+    /// (`preferred_live_turn_id`)完成——与生产形状一致。
+    #[test]
+    fn session_timeline_events_prefers_the_valid_reservation_epoch() {
+        let (_env_guard, _env_restore) =
+            crate::platform::test_support::locked_env(&["PINVOU3_HOME"]);
+        let tmp = std::env::temp_dir().join(format!(
+            "pinvou3-timeline-preferred-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        // SAFETY: platform::paths::tests::ENV_LOCK held via env_guard.
+        unsafe { std::env::set_var("PINVOU3_HOME", &tmp) };
+
+        let sid = "session-preferred-epoch";
+        let working = start_turn(sid);
+        assert!(bind_turn_epoch(sid, &working, 7));
+        let voided = start_turn(sid);
+        assert!(bind_turn_epoch(sid, &voided, 3));
+
+        let events =
+            super::session_timeline_events(sid, Some(7)).expect("preferred-epoch timeline read");
+        let flagged: Vec<&str> = events
+            .iter()
+            .filter(|event| event.live)
+            .map(|event| event.turn_id.as_str())
+            .collect();
+        assert_eq!(
+            flagged,
+            vec![working.as_str()],
+            "the valid reservation wins over the later-registered void entry"
+        );
+        assert_eq!(events.len(), 2);
+
+        clear_session(sid);
+        let _ = std::fs::remove_dir_all(tmp);
+    }
+
+    /// 门控的反向 pin(round-2 评审):注册表里没有这一轮时,无终态的
+    /// user_start 是进程崩溃留下的孤儿,必须保持无标记——否则晚到的查看方
+    /// 会把一个早已死掉的轮次渲染成「处理中」。这里不经 start_turn、直接
+    /// 落一条无终态记录,注册表为空。
+    #[tokio::test]
+    async fn get_session_timeline_never_flags_an_orphan_open_turn() {
+        let (_env_guard, _env_restore, tmp) = timing_home("orphan");
+
+        let sid = "session-orphan-cmd-gate";
+        let path = crate::platform::paths::session_timing_events(sid);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            concat!(
+                r#"{"turn_id":"t-orphan","event":"user_start","timestamp":1,"ts":"1970-01-01T00:00:01Z"}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+        assert!(
+            !timing_has_active_turn(sid),
+            "precondition: nothing is registered for this session"
+        );
+
+        let events = super::session_timeline_events(sid, None).expect("orphan timeline read");
+        assert_eq!(events.len(), 1);
+        assert!(
+            !events[0].live,
+            "an orphan open turn must NOT be flagged live"
+        );
+        assert_eq!(events[0].message_index, None);
+
+        let _ = std::fs::remove_dir_all(tmp);
     }
 }

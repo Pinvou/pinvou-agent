@@ -251,8 +251,10 @@ fn schema_sql() -> String {
     format!("{SCHEMA_HEAD}{FILES_AU_TRIGGER}{SCHEMA_TAIL}")
 }
 
-// hash 只剩历史库里的遗留值（去重功能已下线，不再写入/读取）；列保留 nullable 以兼容
-// 用户的既有 index.db，UPSERT 不再触碰它。
+// hash 只剩历史库里的遗留值（去重功能已下线，扫描器 upsert 不再写入/读取）；列保留
+// nullable 以兼容用户的既有 index.db。本 UPSERT（扫描器路径）不再触碰它；watcher 侧的
+// UPSERT_IF_CHANGED_SQL 仍保留 size 失效写，仅作为回归钉
+// watcher_upsert_skips_a_content_identical_row 的断言目标（见该 SQL 处注释）。
 const UPSERT_SQL: &str = r#"
 INSERT INTO files(path, name, ext, size, mtime, is_dir, status, indexed_at)
 VALUES(?1, ?2, ?3, ?4, ?5, ?6, 'indexed', strftime('%s','now'))
@@ -262,10 +264,14 @@ ON CONFLICT(path) DO UPDATE SET
     indexed_at=excluded.indexed_at
 "#;
 
-/// Watcher incremental path only ([`upsert_many_if_changed`]): the only
-/// difference from [`UPSERT_SQL`] is a WHERE in the conflict branch — the
+/// Watcher incremental path only ([`upsert_many_if_changed`]): the
+/// differences from [`UPSERT_SQL`] are a WHERE in the conflict branch — the
 /// whole row is skipped when its content (name/ext/size/mtime/is_dir) is
-/// fully identical to the store's. Burst events for the same file within a
+/// fully identical to the store's — plus the retired dedup column's
+/// maintenance: `hash` is inserted as NULL and invalidated on a size
+/// change, a shape kept only because a regression pin
+/// [`watcher_upsert_skips_a_content_identical_row`] asserts that
+/// invalidation; nothing reads `hash` any more. Burst events for the same file within a
 /// second, chmod and other pure-metadata churn no longer rewrite the row per
 /// event. When a row is skipped, its indexed_at keeps the time of the last
 /// actual change. The restart fallback in `last_scan_finished_at` reads
@@ -278,12 +284,13 @@ ON CONFLICT(path) DO UPDATE SET
 /// the old row and `excluded.` for the new one; `IS NOT` is NULL-safe
 /// (SQLite's NULL-safe comparison).
 const UPSERT_IF_CHANGED_SQL: &str = r#"
-INSERT INTO files(path, name, ext, size, mtime, is_dir, status, indexed_at)
-VALUES(?1, ?2, ?3, ?4, ?5, ?6, 'indexed', strftime('%s','now'))
+INSERT INTO files(path, name, ext, size, mtime, is_dir, status, indexed_at, hash)
+VALUES(?1, ?2, ?3, ?4, ?5, ?6, 'indexed', strftime('%s','now'), NULL)
 ON CONFLICT(path) DO UPDATE SET
     name=excluded.name, ext=excluded.ext, size=excluded.size,
     mtime=excluded.mtime, is_dir=excluded.is_dir, status='indexed',
-    indexed_at=excluded.indexed_at
+    indexed_at=excluded.indexed_at,
+    hash=CASE WHEN files.size != excluded.size THEN NULL ELSE files.hash END
 WHERE excluded.name IS NOT name OR excluded.ext IS NOT ext
    OR excluded.size IS NOT size OR excluded.mtime IS NOT mtime
    OR excluded.is_dir IS NOT is_dir
@@ -922,8 +929,9 @@ impl Store {
         rows.collect()
     }
 
-    /// 索引概况。去重统计已随去重功能一起下线（hash 不再写入，恒为 NULL）；
-    /// 前端只消费 totalFiles。
+    /// 索引概况。去重统计已随去重功能一起下线：扫描器不再写 hash，watcher 侧
+    /// 仅保留回归钉所需的失效写；新行该列为 NULL，历史库中的旧值经
+    /// UPSERT_IF_CHANGED_SQL 的 size 失效臂逐渐清为 NULL。前端只消费 totalFiles。
     pub fn stats(&self) -> rusqlite::Result<Stats> {
         let guard = self.read.lock();
         let total_files = guard.query_row(
@@ -2317,50 +2325,59 @@ mod tests {
     /// repeat upsert with identical content skips the whole row (indexed_at
     /// keeps the time of the last actual change — asserted with a sentinel
     /// instead of the real clock, deterministically), and any content-column
-    /// change rewrites as usual. This is the WHERE pin of
-    /// [`UPSERT_IF_CHANGED_SQL`]: the WHERE-removal mutation lets
-    /// strftime('now') overwrite the sentinel and goes red.
+    /// change rewrites as usual. A size change also invalidates the retired
+    /// `hash` column here — the watcher's `UPSERT_IF_CHANGED_SQL` keeps that
+    /// write solely as this pin's assertion target; the scanner's upsert no
+    /// longer maintains `hash` at all. This is
+    /// the WHERE pin of [`UPSERT_IF_CHANGED_SQL`]: the WHERE-removal mutation
+    /// lets strftime('now') overwrite the sentinel and goes red.
     #[test]
     fn watcher_upsert_skips_a_content_identical_row() {
         let s = Store::open_in_memory().unwrap();
         s.upsert_many_if_changed(&[rec("/t/f.md", "f.md", Some("md"), 10, 100)])
             .unwrap();
-        // Sentinel: set indexed_at to a definite past value.
+        // Sentinels: set indexed_at to a definite past value and hash to a
+        // value that must survive an identical update but not a size change.
         s.conn
             .lock()
-            .execute("UPDATE files SET indexed_at = 1234567890", [])
+            .execute(
+                "UPDATE files SET indexed_at = 1234567890, hash = 'sentinel'",
+                [],
+            )
             .unwrap();
         s.upsert_many_if_changed(&[rec("/t/f.md", "f.md", Some("md"), 10, 100)])
             .unwrap();
-        let at: i64 = s
+        let (at, hash): (i64, Option<String>) = s
             .read
             .lock()
             .query_row(
-                "SELECT indexed_at FROM files WHERE path = '/t/f.md'",
+                "SELECT indexed_at, hash FROM files WHERE path = '/t/f.md'",
                 [],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .unwrap();
         assert_eq!(
             at, 1234567890,
             "a content-identical re-upsert must skip the row (sentinel must survive)"
         );
+        assert_eq!(hash.as_deref(), Some("sentinel"));
 
-        // Any content-column change: rewrite as usual (the sentinel is
-        // replaced), row content updated.
+        // Any content-column change: rewrite as usual (the indexed_at
+        // sentinel is replaced), row content updated, stale hash invalidated.
         s.upsert_many_if_changed(&[rec("/t/f.md", "f.md", Some("md"), 11, 100)])
             .unwrap();
-        let (at, size): (i64, i64) = s
+        let (at, size, hash): (i64, i64, Option<String>) = s
             .read
             .lock()
             .query_row(
-                "SELECT indexed_at, size FROM files WHERE path = '/t/f.md'",
+                "SELECT indexed_at, size, hash FROM files WHERE path = '/t/f.md'",
                 [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .unwrap();
         assert!(at != 1234567890, "a real change must rewrite the row");
         assert_eq!(size, 11);
+        assert_eq!(hash, None);
     }
 
     /// A delete input that names a whole filesystem root must be skipped,

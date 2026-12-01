@@ -185,6 +185,9 @@ fn project_acp_event_data_for_web(event_type: &str, value: Value) -> Value {
         "elicitation_resolved" => {
             project_allowed_fields(value, &["elicitationId", "action", "reason"])
         }
+        "config_change_applied" => {
+            project_allowed_fields(value, &["configId", "valueId", "message"])
+        }
         "turn_started" | "turn_completed" => {
             project_allowed_fields(value, &["status", "error", "message", "recoveryReason"])
         }

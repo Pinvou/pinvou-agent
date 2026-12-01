@@ -191,7 +191,7 @@ pub const MAX_STAGED_ATTACHMENT_BYTES: u64 = crate::features::files::file_ingest
 ///
 /// The copy is bounded by `features::files::file_ingest::MAX_FILE_BYTES`
 /// (the cap `file_ingest::ingest` enforces), which by value equals
-/// [`MAX_STAGED_ATTACHMENT_BYTES`] (the cap `validate_attachments`
+/// `MAX_STAGED_ATTACHMENT_BYTES` (the cap `validate_attachments`
 /// hard-fails on) — now one single definition instead of two constants
 /// pinned equal, so the staging copy can never be bounded tighter or looser
 /// than the validate gate. The bound exists because a

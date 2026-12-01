@@ -106,7 +106,7 @@ struct TurnLifecycleState {
     turn_epoch: u64,
     active_reservation_id: Option<u64>,
     transcript_rules: Vec<TranscriptSanitizationRule>,
-    /// 用户在 turn 已 submit 但尚未收到 TurnStarted 时点了停止。
+    /// 用户在 turn 已提交但尚未收到 `TurnStarted` 时请求了取消。
     ///
     /// At every new-turn entry the CodeWhale engine unconditionally calls
     /// `install_turn_cancel_token()` (before `TurnStarted`), swapping the
@@ -268,6 +268,7 @@ struct TranscriptFallback {
 pub(crate) struct TurnReservation {
     lifecycle: Arc<TurnLifecycle>,
     reservation_id: u64,
+    generation: u64,
     base_transcript_revision: Option<String>,
     transcript: Option<ReservedTranscript>,
     admission_metadata: Option<TurnAdmissionMetadata>,
@@ -275,10 +276,11 @@ pub(crate) struct TurnReservation {
 }
 
 impl TurnReservation {
-    fn new(lifecycle: Arc<TurnLifecycle>, reservation_id: u64) -> Self {
+    fn new(lifecycle: Arc<TurnLifecycle>, reservation_id: u64, generation: u64) -> Self {
         Self {
             lifecycle,
             reservation_id,
+            generation,
             base_transcript_revision: None,
             transcript: None,
             admission_metadata: None,
@@ -292,6 +294,12 @@ impl TurnReservation {
 
     pub(crate) fn base_transcript_revision(&self) -> Option<&str> {
         self.base_transcript_revision.as_deref()
+    }
+
+    /// Stable identity of the reserved session turn. Unlike transcript indices,
+    /// this survives persistence compaction and is unique for the session.
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
     }
 
     pub(crate) fn set_transcript(
@@ -519,6 +527,19 @@ pub(crate) fn dispatch_turn_bound_cancel<E: TurnBoundCancelOps + ?Sized>(
     }
 }
 
+/// A remote deadline is not the user's session-wide Stop action. Never latch
+/// a disposition on an unobserved/replaced slot, or cancel unrelated children.
+/// The foundation settles the exact cancelled turn's owned child mailbox.
+pub(crate) fn dispatch_remote_turn_cancel<E: TurnBoundCancelOps + ?Sized>(
+    engine: &E,
+    identity: Option<&TurnIdentity>,
+    mode: deepseek_tui::core::engine::CancelMode,
+) {
+    if let TurnBoundCancelAction::BoundTurn(turn_id) = turn_bound_cancel_action(identity) {
+        engine.cancel_bound_turn(&turn_id, mode);
+    }
+}
+
 /// Session-scoped turn state shared by the command path and the event
 /// forwarder. Every terminal path competes here, so the frontend receives
 /// exactly one `chat:done` for a submitted turn.
@@ -701,6 +722,11 @@ pub(crate) fn emit_transcript_committed(
     let payload = transcript_committed_payload(session_id, &revision, context_updates_total);
     let _ = app.emit("chat:transcript_committed", payload.clone());
     crate::features::remote_control::forward_app_event(app, "chat:transcript_committed", payload);
+    // 提交发布即替换内容落盘:清除该会话已 admitted 条目的「待替换锚点」
+    // 标志(2026-11-26 review 指控 2)。清除只影响 behavior 已绑定的条目——
+    // 绑定即引擎 TurnStarted 已到、gate 由本轮持有,此窗口内的提交必然包含
+    // 替换内容;刚登记未绑定的新条目不受上一轮收尾保存的影响。
+    crate::features::assistant::timing::clear_admitted_anchor_pending_replacement(session_id);
 }
 
 fn emit_turn_started(app: &AppHandle, session_id: &str) {
@@ -738,6 +764,59 @@ impl TurnLifecycle {
         } else {
             None
         }
+    }
+
+    /// 当前轮的引擎 turn id(TurnStarted 到达时的 behavior 身份)快照,认领前
+    /// 调用:reclaim 终态按同一 id 精确收口 timing 注册条目,避免并发登记窗口
+    /// 里队尾属于更晚登记的轮次(2026-11-26 review 指控 3)。认领路径会把
+    /// `state.turn_id` 置空,所以必须在 `claim_reclaimed_with_admission` 之前
+    /// 捕获。TurnStarted 未到的轮次返回 None,收口回退队尾。
+    pub(crate) fn active_engine_turn_id(&self) -> Option<String> {
+        let state = self.state.lock();
+        state.turn_id.clone()
+    }
+
+    pub(crate) fn current_runtime_turn_generation(&self) -> Option<u64> {
+        let state = self.state.lock();
+        if state.active && !state.terminal_closing {
+            Some(state.turn_epoch)
+        } else {
+            None
+        }
+    }
+
+    /// Match and publish a bounded turn-local observation atomically. The
+    /// callback may take the timing-map lock but cannot re-enter this lifecycle.
+    pub(crate) fn with_current_turn_generation(
+        &self,
+        generation: u64,
+        callback: &mut dyn FnMut(),
+    ) -> bool {
+        let state = self.state.lock();
+        if generation == 0
+            || !(state.active || state.terminal_closing)
+            || state.turn_epoch != generation
+        {
+            return false;
+        }
+        callback();
+        true
+    }
+
+    /// Run a synchronous side effect only for this still-active generation.
+    /// The callback must not re-enter this lifecycle or await. Holding the
+    /// state lock prevents a forwarder-created successor between validation
+    /// and capturing the old turn's shell scope.
+    pub(crate) fn with_active_generation<T>(
+        &self,
+        generation: u64,
+        action: impl FnOnce() -> T,
+    ) -> Option<T> {
+        let state = self.state.lock();
+        if state.turn_epoch != generation || (!state.active && !state.terminal_closing) {
+            return None;
+        }
+        Some(action())
     }
 
     /// 当前活动轮是否已提交（`SendMessage` 已入队 / `TurnStarted` 已抵达）。
@@ -788,7 +867,7 @@ impl TurnLifecycle {
     }
 
     pub(crate) fn reserve(self: &Arc<Self>) -> Result<TurnReservation> {
-        let reservation_id = {
+        let (reservation_id, generation) = {
             let mut state = self.state.lock();
             if state.active || state.terminal_closing {
                 anyhow::bail!("session_turn_in_progress");
@@ -806,9 +885,14 @@ impl TurnLifecycle {
             state.active_reservation_id = Some(reservation_id);
             state.pending_cancel = None;
             state.submission_id = None;
-            reservation_id
+            (reservation_id, state.turn_epoch)
         };
-        Ok(TurnReservation::new(self.clone(), reservation_id))
+        crate::features::connectors::visibility::turn_submitted();
+        Ok(TurnReservation::new(
+            self.clone(),
+            reservation_id,
+            generation,
+        ))
     }
 
     fn install_transcript_rule(
@@ -923,6 +1007,7 @@ impl TurnLifecycle {
         state.submitted = false;
         state.active_reservation_id = None;
         drop(state);
+        crate::features::connectors::visibility::turn_finished();
     }
 
     /// Replace every engine-only user prompt registered during this engine's
@@ -1057,6 +1142,7 @@ impl TurnLifecycle {
             // pending_cancel is intentionally left untouched: consumption is
             // echo-gated, so a stale arm can never fire onto this new turn;
             // reserve() (or the next arm) clears it.
+            crate::features::connectors::visibility::turn_submitted();
             true
         } else {
             false
@@ -1073,6 +1159,7 @@ impl TurnLifecycle {
             state.submitted = false;
             state.active_reservation_id = None;
             drop(state);
+            crate::features::connectors::visibility::turn_finished();
         }
     }
 
@@ -1107,6 +1194,9 @@ impl TurnLifecycle {
             newly_active,
         };
         drop(state);
+        if newly_active {
+            crate::features::connectors::visibility::turn_submitted();
+        }
         Some(transition)
     }
 
@@ -1153,6 +1243,7 @@ impl TurnLifecycle {
                 fallback,
             }
         };
+        crate::features::connectors::visibility::turn_finished();
         Some(transition)
     }
 
@@ -1184,6 +1275,7 @@ impl TurnLifecycle {
                 fallback,
             })
         };
+        crate::features::connectors::visibility::turn_finished();
         transition
     }
 
@@ -1194,8 +1286,9 @@ impl TurnLifecycle {
     }
 
     /// 测试专用：认领一个未提交 turn 的终态并立即重开闸门，等价于
-    /// `emit_unsubmitted_interrupted_terminal_for_epoch` with the epoch check and the
-    /// `chat:done` side effect removed, letting cross-module tests (engine_pool's cancel
+    /// `emit_unsubmitted_interrupted_terminal_for_epoch` with the epoch check, the
+    /// timing release (`claim_unsubmitted_and_release_timing`) and the `chat:done`
+    /// side effect removed, letting cross-module tests (engine_pool's cancel
     /// concurrency tests) drive turn finalization without an AppHandle. No terminal
     /// signals are emitted — these tests only care about lifecycle turn transitions, not emit verification.
     #[cfg(test)]
@@ -1230,8 +1323,10 @@ impl TurnLifecycle {
     }
 
     /// Crate-visible so the engine-pool wiring tests can drive the closing
-    /// window end to end; the authoritative forwarder path (engine's own
-    /// child module) remains the only production caller.
+    /// window end to end. Production callers: the authoritative forwarder
+    /// path (engine's own child module), the reclaim terminal, and the
+    /// unsubmitted claim entry (`finish_unsubmitted_with`) — each reopens
+    /// the gate before its `chat:done` goes out.
     pub(crate) fn finish_terminal_emission(&self) {
         self.state.lock().terminal_closing = false;
         self.last_terminal_epoch_ms.store(
@@ -1285,31 +1380,12 @@ impl TurnLifecycle {
         state.active = false;
         state.turn_id = None;
         drop(state);
+        crate::features::connectors::visibility::turn_finished();
         true
     }
 
-    /// 原子认领一个「reserved 未 submitted」turn 的终态并设置 `terminal_closing`
-    /// 闸门，供需要补发 `chat:done` 的路径（cancel 在 engine 未 spawn 时）使用。
-    ///
-    /// 与 [`invalidate_unsubmitted_reservation`] 的关键区别：本方法认领成功后立即
-    /// 置 `terminal_emitted = true` 与 `terminal_closing = true`，使随后抵达的
-    /// [`reserve`](Self::reserve) 被拒（`active || terminal_closing` → 闸门关闭），
-    /// 直至调用方在发完 `chat:done` 后调用 [`finish_terminal_emission`] 重新打开
-    /// 闸门。这样就消除了「invalidate 返回与 chat:done 发出之间，新一轮 reserve
-    /// 成功，迟到的 chat:done 错误清除新一轮 busy 状态」的跨轮竞态——权威终态路径
-    /// （[`claim_terminal_transition`] / [`claim_reclaimed_transition`]）同样靠这一对
-    /// 字段防止重入。
-    ///
-    /// [`invalidate_unsubmitted_reservation`]: Self::invalidate_unsubmitted_reservation
-    /// [`finish_terminal_emission`]: Self::finish_terminal_emission
-    /// [`claim_terminal_transition`]: Self::claim_terminal_transition
-    /// [`claim_reclaimed_transition`]: Self::claim_reclaimed_transition
-    ///
-    /// Test-sustained: production cancel paths claim through
-    /// [`Self::claim_unsubmitted_terminal_for_epoch`]; the epoch-free variant
-    /// only exists so cross-module tests (engine_pool's cancel concurrency
-    /// tests) can drive the real claim path without an `AppHandle`.
-    #[cfg(test)]
+    /// 原子认领一个尚未提交给 Engine 的 reservation，并在终态发出期间关闭
+    /// admission 闸门，避免上一轮迟到的 `chat:done` 清掉新一轮 busy 状态。
     pub(crate) fn claim_unsubmitted_terminal(&self) -> bool {
         self.claim_unsubmitted_terminal_impl(None)
     }
@@ -1339,20 +1415,20 @@ impl TurnLifecycle {
         if let Some(reservation_id) = state.active_reservation_id.take() {
             Self::remove_unsubmitted_rule_locked(&mut state, reservation_id);
         }
-        // 与权威终态路径一致：先发信号期间 `terminal_closing` 关闸，
-        // `terminal_emitted` 保证本轮不会再被任何路径二次认领。
         state.active = false;
         state.submitted = false;
         state.turn_id = None;
         state.terminal_emitted = true;
         state.terminal_closing = true;
         drop(state);
+        crate::features::connectors::visibility::turn_finished();
         true
     }
 
     /// 带目标 epoch 的未提交认领 + 补发 `chat:done`：认领在 state 锁内与
     /// `turn_epoch == target` 校验原子完成，目标轮已结束（新轮已 reserve）时
     /// 返回 `false` 且无副作用，避免把新轮 reservation 误认领为 Interrupted。
+    /// timing 注册的收口见 [`Self::claim_unsubmitted_and_release_timing`]。
     ///
     /// **Emit-last**: the gate is reopened before emitting the terminal
     /// (P0-B: chat:done ⇒ slot released), so when `chat:done` arrives the
@@ -1366,18 +1442,70 @@ impl TurnLifecycle {
         session_id: &str,
         target: u64,
     ) -> bool {
+        self.finish_unsubmitted_with(session_id, target, || {
+            emit_chat_terminal(
+                app,
+                session_id,
+                target,
+                TurnOutcomeStatus::Interrupted,
+                None,
+                false,
+                false,
+            );
+        })
+    }
+
+    /// [`Self::emit_unsubmitted_interrupted_terminal_for_epoch`] 的主体,事件
+    /// 下发由调用方注入:认领 → 收口 timing 登记 → 重开闸门 → 发终态。
+    /// 生产入口只负责把 `chat:done` 接上;时序本身不依赖 `AppHandle`,单测直接
+    /// 驱动这一层(此前只有收口 seam 有测试,入口里的接线没有)。
+    fn finish_unsubmitted_with(
+        &self,
+        session_id: &str,
+        target: u64,
+        emit_terminal: impl FnOnce(),
+    ) -> bool {
+        if !self.claim_unsubmitted_and_release_timing(session_id, target) {
+            return false;
+        }
+        // 时间线必须先于 chat:done 落盘,理由同正常终态路径(前端收到终态后
+        // 会重读权威时间线,先 emit 后写会读到旧快照漏掉终态)。
+        self.finish_terminal_emission();
+        emit_terminal();
+        true
+    }
+
+    /// 带目标 epoch 的未提交认领 + 收口 timing 注册(不发终态)。
+    ///
+    /// 被认领的轮次从未提交给 engine,forwarder 不会替它写终态;发送方的
+    /// future 若被丢弃,这里是它唯一的收口点。不收口则 ACTIVE_TURNS 残留死
+    /// 条目,`has_active_turn` 恒真——死条目会让读取接口把这条无终态记录当成
+    /// 在飞轮次打上 live 标记,晚到的查看方会把这个已被打断的轮次徽成
+    /// 「处理中」;同工作区的 Git 分支切换守卫也会被死轮次卡住。
+    ///
+    /// 落盘用 `send_error` 而非 `Interrupted`:这条消息没有进会话记录,前端
+    /// 没有与它对应的可见 Turn(`send_error` 记录正是因此被投影丢弃);写成
+    /// 可见的 `Interrupted` 会在重载后的查看方上按位置错配到前一轮,把已经
+    /// 完成的前一轮徽成「已中断」。认领先于发送方登记时这里没有条目可收,
+    /// 由发送方随后的失败分支落同款终态。发送方若还在跑,它稍后的收口按
+    /// timing id 只取自己那一轮(`timing::finish_turn_by_id`):已被这里收掉时
+    /// 是 no-op,也不会碰此后新一轮的登记。
+    pub(crate) fn claim_unsubmitted_and_release_timing(
+        &self,
+        session_id: &str,
+        target: u64,
+    ) -> bool {
         if !self.claim_unsubmitted_terminal_for_epoch(target) {
             return false;
         }
-        self.finish_terminal_emission();
-        emit_chat_terminal(
-            app,
+        // 生命周期认领已按 epoch 原子完成;timing 侧条目登记后由发送方绑定
+        // 同一 epoch(`bind_turn_epoch`),按 epoch 精确收口,不再按会话弹队尾
+        // ——晚登记的后续轮次不会被这次取消顺手抹掉(2026-11-26 review 指控 3)。
+        crate::features::assistant::timing::finish_turn_by_epoch(
             session_id,
             target,
-            TurnOutcomeStatus::Interrupted,
+            "send_error",
             None,
-            false,
-            false,
         );
         true
     }
@@ -1645,6 +1773,8 @@ async fn finish_reclaimed_lifecycle_turn(
     shell_cleanup_failed: bool,
     operation_rejected: bool,
 ) -> Option<EmittedTerminal> {
+    // timing 收口的身份必须在认领前捕获:认领路径把 state.turn_id 置空。
+    let timing_behavior_turn_id = lifecycle.active_engine_turn_id();
     let transition = lifecycle.claim_reclaimed_with_admission(app, session_id)?;
     let mut terminal_status = status;
     let mut terminal_error = error;
@@ -1710,11 +1840,16 @@ async fn finish_reclaimed_lifecycle_turn(
     }
     // 时间线必须先于 chat:done 落盘。前端收到终态后会重新读取权威时间线；
     // 若先 emit 再写文件，后台/恢复会话会读到旧快照并漏掉完成状态与耗时。
+    // 按 TurnStarted 绑定的 behavior id 精确收口(认领前已捕获):并发登记窗口
+    // 里队尾可能属于更晚登记的轮次,按会话弹队尾会把终态记错条目
+    // (2026-11-26 review 指控 3);TurnStarted 未到的轮次回退队尾。
     let status_text = format!("{terminal_status:?}");
-    crate::features::assistant::timing::finish_turn(
+    crate::features::assistant::timing::finish_turn_by_behavior(
         session_id,
+        timing_behavior_turn_id.as_deref(),
         &status_text,
         terminal_error.as_deref(),
+        None,
     );
     // P0-B: reopen the gate before emitting the terminal — by the time
     // chat:done arrives the slot is released and the frontend's
@@ -1747,6 +1882,20 @@ async fn finish_reclaimed_lifecycle_turn(
 /// evict/delete/reclaim. A timed-out send was never enqueued (tokio's
 /// bounded `reserve`/`send` is cancel-safe), so the turn verifiably never
 /// started and the surfaced failure is truthful.
+#[derive(Debug)]
+pub(crate) struct TurnSubmissionTimeout;
+
+impl std::fmt::Display for TurnSubmissionTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the engine did not accept the submitted turn within {TURN_GATE_AWAIT_TIMEOUT:?}; the turn was not started, please retry"
+        )
+    }
+}
+
+impl std::error::Error for TurnSubmissionTimeout {}
+
 async fn bounded_reserved_submit_send<Fut>(send: Fut) -> Result<()>
 where
     Fut: Future<Output = Result<()>>,
@@ -1757,9 +1906,7 @@ where
             eprintln!(
                 "[pinvou3-app] reserved turn submit did not settle within {TURN_GATE_AWAIT_TIMEOUT:?}; the engine may be wedged - failing the turn instead of holding the gate (issue #525)"
             );
-            anyhow::bail!(
-                "the engine did not accept the submitted turn within {TURN_GATE_AWAIT_TIMEOUT:?}; the turn was not started, please retry"
-            );
+            Err(TurnSubmissionTimeout.into())
         }
     }
 }
@@ -1836,7 +1983,7 @@ impl AppEngine {
     ///
     /// [`build_engine_config_for_session`]: crate::features::assistant::platform::bridge::Pinvou3Bridge::build_engine_config_for_session
     /// [`EnginePool`]: crate::features::assistant::engine_pool::EnginePool
-    pub(crate) async fn spawn_for_session(
+    pub(crate) fn spawn_for_session(
         app: AppHandle,
         store: SessionStore,
         bridge: Pinvou3Bridge,
@@ -1926,6 +2073,15 @@ impl AppEngine {
             }
             None => bridge.build_engine_config_for_session_roots(session_id, roots),
         };
+        if engine_config
+            .features
+            .enabled(deepseek_tui::features::Feature::Mcp)
+            && let Some(profile) = bridge
+                .resolve_work_mode_mcp_fallback(session_id, &engine_config.mcp_config_path)
+                .map_err(anyhow::Error::msg)?
+        {
+            engine_config.mcp_config_path = profile;
+        }
         if scheduled_unattended_spawn {
             engine_config.subagents_enabled = false;
         }
@@ -2077,6 +2233,12 @@ impl AppEngine {
             scheduled_disallowed_tools,
             transcript_writer_active: Arc::new(AtomicBool::new(true)),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bind_test_session(&mut self, session_id: &str, lifecycle: Arc<TurnLifecycle>) {
+        self.session_id = session_id.to_owned();
+        self.turn_lifecycle = lifecycle;
     }
 
     /// Turn submission for headless harnesses (L1 integration harness, live
@@ -2250,12 +2412,25 @@ impl AppEngine {
 
     /// Submit the initial prompt for one scheduled run using the immutable
     /// policy captured when its hidden session was created.
+    ///
+    /// `timing_turn_id` 是本轮发送方在 engine_pool 里登记的 timing id:计划
+    /// 发送没有预约(无 epoch),提交令牌按登记 id 直绑进条目,让引擎
+    /// `TurnStarted` 的回声仍能沿令牌精确绑定引擎身份(与有预约的发送同一
+    /// 链路,2026-11-26 review 指控 3 二轮)。绑定在 submit 前完成,无抢跑窗口。
     pub(crate) async fn send_scheduled_message(
         &self,
         content: String,
         profile: &ScheduledRunProfile,
+        timing_turn_id: &str,
     ) -> Result<()> {
         let op = self.profiled_send_op(content, profile)?;
+        if let Some(token) = op_submission_id(&op).as_deref() {
+            crate::features::assistant::timing::bind_turn_submission_id(
+                &self.session_id,
+                timing_turn_id,
+                token,
+            );
+        }
         self.handle
             .send(Op::SetDisallowedTools {
                 tools: Some(self.scheduled_disallowed_tools.clone()),
@@ -2372,10 +2547,24 @@ impl AppEngine {
         let submission_id = op_submission_id(&op);
         let actual_user_content = match &op {
             Op::SendMessage { content, .. } => content.clone(),
-            Op::EditLastTurn { new_message, .. } => new_message.clone(),
+            Op::EditLastTurn {
+                new_message,
+                submission_id: _,
+            } => new_message.clone(),
             _ => anyhow::bail!("reserved turn requires a user-message operation"),
         };
         reservation.prepare_actual_user_content(actual_user_content)?;
+        // 提交令牌沿预约 epoch 反向绑进 timing 登记(发送方在登记后绑定同一
+        // epoch):此后引擎 TurnStarted 回声该令牌时,forwarder 能把引擎轮 id
+        // 精确绑到这条登记上,终态与 usage 按身份认领,不再依赖队尾(2026-11-26
+        // review 指控 3 二轮)。绑定发生在 submit 之前,TurnStarted 不可能抢跑。
+        if let Some(token) = submission_id.as_deref() {
+            crate::features::assistant::timing::bind_turn_submission_for_epoch(
+                &self.session_id,
+                reservation.generation(),
+                token,
+            );
+        }
         let shell_scope = match self.turn_shell_tasks.as_ref() {
             Some(registry) => Some(
                 registry
@@ -2393,7 +2582,7 @@ impl AppEngine {
                 reservation.mark_submitted(submission_id);
                 Ok(())
             }
-            Err(error) => Err(error),
+            Err(error) => Err(error.into()),
         }
     }
 
@@ -2504,6 +2693,39 @@ impl AppEngine {
         Ok(())
     }
 
+    /// Queue a remote preference only while this exact turn is still running.
+    /// The foundation send has a single bounded-mpsc await and no post-send
+    /// await: Pending means no capacity was acquired and dropping it is safe.
+    /// Ready proves mailbox acceptance, not that a model/tool has executed.
+    pub(crate) fn try_remote_user_input(
+        &self,
+        generation: u64,
+        id: &str,
+        response: Option<UserInputResponse>,
+        check_budget: impl FnOnce() -> std::result::Result<(), String>,
+    ) -> std::result::Result<(), String> {
+        use futures_util::FutureExt as _;
+        let state = self.turn_lifecycle.state.lock();
+        if generation == 0
+            || state.turn_epoch != generation
+            || !state.active
+            || state.terminal_closing
+            || self.handle.is_cancelled()
+        {
+            return Err("user_input_stale".into());
+        }
+        check_budget()?;
+        let send = async {
+            match response {
+                Some(response) => self.handle.submit_user_input(id.to_owned(), response).await,
+                None => self.handle.cancel_user_input(id.to_owned()).await,
+            }
+        };
+        send.now_or_never()
+            .ok_or_else(|| "user_input_busy".to_owned())?
+            .map_err(|_| "user_input_unavailable".to_owned())
+    }
+
     /// 切换 engine 内部 session 状态：替换 messages + 切到 session-specific
     /// workspace。
     ///
@@ -2517,11 +2739,8 @@ impl AppEngine {
         // engine through the hydration/align push either; all in-repo
         // writers are aux-guarded, this is the backstop the bridge comment
         // has claimed all along.
-        let roots = if crate::features::sessions::is_aux_session_id(&session_id) {
-            Vec::new()
-        } else {
-            self.bridge.session_workspace_roots(&session_id)
-        };
+        let roots =
+            sync_session_workspace_roots(&session_id, |id| self.bridge.session_workspace_roots(id));
         let op = Self::sync_session_op(
             &session_id,
             messages,
@@ -2534,6 +2753,29 @@ impl AppEngine {
         );
         self.handle.send(op).await?;
         Ok(())
+    }
+
+    /// Queue mandatory identity/history in a fresh mailbox before publication.
+    /// (fork send 门：发布前冷同步走 try_send，不阻塞不丢令牌；调用点
+    /// engine_pool 的 PreparedRuntimeModel 供给链依赖本入口。)
+    pub(crate) fn try_sync_new_session(
+        &self,
+        session_id: String,
+        messages: Vec<Message>,
+    ) -> Result<()> {
+        let roots =
+            sync_session_workspace_roots(&session_id, |id| self.bridge.session_workspace_roots(id));
+        let op = Self::sync_session_op(
+            &session_id,
+            messages,
+            self.bridge.model(),
+            self.workspace.clone(),
+            // SyncSession replaces the foundation's roots even immediately
+            // after spawn. Carry the same frozen keychain as the awaited sync;
+            // an empty legacy/aux snapshot still normalizes to the primary root.
+            roots,
+        );
+        self.handle.try_send(op)
     }
 
     /// Payload construction for `sync_session` (review #484 round-13 M4 extracted
@@ -2562,6 +2804,17 @@ impl AppEngine {
     }
 }
 
+fn sync_session_workspace_roots(
+    session_id: &str,
+    resolve: impl FnOnce(&str) -> Vec<std::path::PathBuf>,
+) -> Vec<std::path::PathBuf> {
+    if crate::features::sessions::is_aux_session_id(session_id) {
+        Vec::new()
+    } else {
+        resolve(session_id)
+    }
+}
+
 fn format_instructions(sources: &[deepseek_tui::prompts::InstructionSource]) -> String {
     use deepseek_tui::prompts::InstructionSource;
     if sources.is_empty() {
@@ -2582,7 +2835,6 @@ fn format_instructions(sources: &[deepseek_tui::prompts::InstructionSource]) -> 
 /// 底座两层 plan 结构：
 ///   - `update_plan`         → strategy 层（`plan_snapshot`）
 ///   - `checklist_write` / `todo_write` → leaf task 层（`todos_snapshot`）
-///
 /// 任一调过 + 会话处于 Plan 模式（`SerializableMode::Plan`）→ TurnComplete 时
 /// emit `chat:plan_ready`（PlanPhase 已移除，触发判据为 forwarder 的
 /// `plan_used && state.mode == Plan`）。
@@ -2905,24 +3157,17 @@ mod turn_lifecycle_tests {
         // 失败、消息不再提交给 engine，前端 busy 因补发的 chat:done 复位。
         let lifecycle = Arc::new(TurnLifecycle::default());
         let reservation = lifecycle.reserve().expect("reserve");
-
-        // 认领前 reservation 有效。
         assert!(reservation.ensure_active().is_ok());
 
-        // 认领未提交终态（cancel 第二阶段会走这里）。
+        assert!(lifecycle.claim_unsubmitted_terminal());
+        assert!(reservation.ensure_active().is_err());
         assert!(
-            lifecycle.claim_unsubmitted_terminal(),
-            "unsubmitted reservation must be claimable"
-        );
-        // claim 已把 active=false，reservation 不再有效——消息不会迟到提交。
-        assert!(
-            reservation.ensure_active().is_err(),
-            "claimed reservation must be invalidated so the pending send fails"
+            lifecycle.reserve().is_err(),
+            "terminal emission must keep admission closed"
         );
         // 防 Drop 二次清理：claim 已收尾，标记 submitted 阻止 on_reservation_failed。
         reservation.mark_submitted(None);
 
-        // 终态发完后重开闸门，下一轮可正常 reserve（与权威终态路径一致）。
         lifecycle.finish_terminal_emission();
         assert!(lifecycle.reserve().is_ok());
     }
@@ -3063,6 +3308,28 @@ mod turn_lifecycle_tests {
 
         // 防 Drop 副作用。
         reservation2.mark_submitted(None);
+    }
+
+    #[test]
+    fn generation_guard_holds_state_lock_and_rejects_a_successor() {
+        let lifecycle = Arc::new(TurnLifecycle::default());
+        let old = lifecycle.reserve().unwrap();
+        let old_generation = old.generation();
+        assert_eq!(
+            lifecycle.with_active_generation(old_generation, || {
+                assert!(lifecycle.state.try_lock().is_none());
+                "captured under lock"
+            }),
+            Some("captured under lock")
+        );
+        drop(old);
+        let successor = lifecycle.reserve().unwrap();
+        assert!(
+            lifecycle
+                .with_active_generation(old_generation, || panic!("must not cancel new scope"))
+                .is_none()
+        );
+        assert!(successor.ensure_active().is_ok());
     }
 
     #[test]
@@ -3382,6 +3649,167 @@ mod turn_lifecycle_tests {
         drop(reservation2);
     }
 
+    /// 未提交认领必须收口 timing 注册（round-2 评审）：被认领的轮次从未提交给
+    /// engine，没有 forwarder 替它写终态，不收口则注册表残留死条目——晚到的
+    /// 查看方会把这个已被打断的轮次徽成「处理中」。落盘形态是 send_error（前端
+    /// 不投影），不能是可见的 Interrupted：这条消息没有进会话记录，可见终态
+    /// 会在重载后的查看方上按位置错配到前一轮。stale epoch 的认领不碰 timing。
+    #[test]
+    fn claiming_an_unsubmitted_turn_releases_its_timing_entry_as_send_error() {
+        let (_env_guard, _env_restore) =
+            crate::platform::test_support::locked_env(&["PINVOU3_HOME"]);
+        let tmp = std::env::temp_dir().join(format!(
+            "pinvou3-unsubmitted-claim-timing-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        // SAFETY: ENV_LOCK held via _env_guard.
+        unsafe { std::env::set_var("PINVOU3_HOME", &tmp) };
+
+        use crate::features::assistant::timing;
+        let sid = "unsubmitted-claim-releases-timing";
+        let lifecycle = Arc::new(TurnLifecycle::default());
+
+        // 已登记、尚未提交的轮次：start_turn 已跑，发送方还卡在提交之前。
+        let reservation = lifecycle.reserve().expect("reserve");
+        let target = lifecycle.current_turn_generation().expect("active epoch");
+        timing::start_turn(sid);
+        assert!(
+            timing::has_active_turn(sid),
+            "precondition: turn registered"
+        );
+
+        // stale epoch：整体 no-op，timing 不受影响。
+        assert!(!lifecycle.claim_unsubmitted_and_release_timing(sid, target + 1));
+        assert!(
+            timing::has_active_turn(sid),
+            "a stale claim must not release timing"
+        );
+        assert_eq!(
+            timing::read_timeline(sid).unwrap().len(),
+            1,
+            "a stale claim must not write a terminal"
+        );
+
+        assert!(lifecycle.claim_unsubmitted_and_release_timing(sid, target));
+        assert!(
+            !timing::has_active_turn(sid),
+            "the claim must release the timing entry: no forwarder will finish this turn"
+        );
+        let timeline = timing::read_timeline(sid).unwrap();
+        assert_eq!(timeline.len(), 2);
+        assert_eq!(timeline[1].event, "assistant_done");
+        assert_eq!(
+            timeline[1].turn_id, timeline[0].turn_id,
+            "the terminal must pair with the claimed turn"
+        );
+        assert_eq!(
+            timeline[1].status.as_deref(),
+            Some("send_error"),
+            "an unsubmitted message has no visible Turn: its terminal must stay hidden"
+        );
+
+        // 发送方若还在跑，它稍后的收口落在空队列上：不再写第二条终态。
+        timing::finish_turn(sid, "send_error", Some("reservation reclaimed"));
+        assert_eq!(timing::read_timeline(sid).unwrap().len(), 2);
+
+        lifecycle.finish_terminal_emission();
+        drop(reservation);
+
+        let _ = std::fs::remove_dir_all(tmp);
+    }
+
+    /// 生产入口的时序本身（round-3 评审补钉）：认领 → 收口 timing → 先重开
+    /// 闸门 → 再发终态。此前只有收口 seam 有用例，入口改回「只认领、不收口」
+    /// 全套照绿。两步顺序都是用户可见的：终态先于收口落盘，前端收到
+    /// chat:done 后的重读会漏掉终态；终态先于闸门重开发出，interruptAndSend
+    /// 会撞上 session_turn_in_progress。
+    #[test]
+    fn unsubmitted_terminal_is_emitted_after_the_timing_release_and_the_gate_reopen() {
+        let (_env_guard, _env_restore) =
+            crate::platform::test_support::locked_env(&["PINVOU3_HOME"]);
+        let tmp = std::env::temp_dir().join(format!(
+            "pinvou3-unsubmitted-terminal-order-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        // SAFETY: ENV_LOCK held via _env_guard.
+        unsafe { std::env::set_var("PINVOU3_HOME", &tmp) };
+
+        use crate::features::assistant::timing;
+        let sid = "unsubmitted-terminal-order";
+        let lifecycle = Arc::new(TurnLifecycle::default());
+        let reservation = lifecycle.reserve().expect("reserve");
+        let target = lifecycle.current_turn_generation().expect("active epoch");
+        timing::start_turn(sid);
+        let mut emitted = Vec::new();
+        let mut gate_open_at_emit = None;
+
+        // stale epoch：整体 no-op——timing 不动、闸门仍关、不发终态。
+        assert!(
+            !lifecycle.finish_unsubmitted_with(sid, target + 1, || {
+                gate_open_at_emit = Some(lifecycle.is_reserve_gate_open_for(Some(target + 1)));
+                emitted.push("chat:done".to_string());
+            }),
+            "a stale claim must be a no-op"
+        );
+        assert!(
+            timing::has_active_turn(sid),
+            "a stale claim must leave the timing entry alone"
+        );
+        assert_eq!(
+            timing::read_timeline(sid).unwrap().len(),
+            1,
+            "a stale claim must not write a terminal"
+        );
+        assert!(
+            !lifecycle.is_reserve_gate_open_for(Some(target)),
+            "a stale claim must leave the gate held"
+        );
+        assert!(
+            emitted.is_empty() && gate_open_at_emit.is_none(),
+            "a stale claim must emit nothing"
+        );
+
+        assert!(lifecycle.finish_unsubmitted_with(sid, target, || {
+            // 终态发出这一刻：前端收到 chat:done 就重读权威时间线,并可能紧接
+            // 着发下一轮（interruptAndSend）。
+            gate_open_at_emit = Some(lifecycle.is_reserve_gate_open_for(Some(target)));
+            let on_disk = timing::read_timeline(sid).unwrap();
+            emitted.push(
+                on_disk
+                    .last()
+                    .and_then(|event| event.status.clone())
+                    .unwrap_or_else(|| "no terminal on disk".to_string()),
+            );
+        }));
+        assert_eq!(
+            emitted,
+            ["send_error"],
+            "the timing terminal must be on disk before the terminal event goes out"
+        );
+        assert_eq!(
+            gate_open_at_emit,
+            Some(true),
+            "Emit-last: the reserve gate must be open before chat:done is emitted"
+        );
+        assert!(!timing::has_active_turn(sid));
+
+        // 已认领过：再次收口是 no-op，不补发第二个终态。
+        assert!(
+            !lifecycle
+                .finish_unsubmitted_with(sid, target, || { emitted.push("again".to_string()) })
+        );
+        assert_eq!(emitted, ["send_error"]);
+
+        drop(reservation);
+        let _ = std::fs::remove_dir_all(tmp);
+    }
+
     #[test]
     fn pending_cancel_survives_until_turn_started_consumes_it() {
         // 端到端时序模拟：cancel 在 submit 后、TurnStarted 前 arm →
@@ -3474,6 +3902,7 @@ mod turn_lifecycle_tests {
         drop(reservation);
         assert_eq!(lifecycle.current_turn_generation(), None);
 
+        // finish 释放闸门后回到空闲 → None。
         assert_eq!(lifecycle.current_turn_generation(), None);
 
         // on_submitted（定时任务路径，非 reservation）推进到 epoch=2。
@@ -3554,9 +3983,10 @@ mod turn_lifecycle_tests {
     }
 
     #[test]
-    fn concurrent_rejection_happens_before_admission_is_consumed() {
+    fn concurrent_rejection_happens_before_one_shot_state_is_consumed() {
         let lifecycle = Arc::new(TurnLifecycle::default());
         let first = lifecycle.reserve().expect("first admission");
+        let mut one_shot = Some("skill body".to_string());
 
         let rejected = lifecycle.reserve();
         assert!(
@@ -3564,7 +3994,10 @@ mod turn_lifecycle_tests {
                 .as_ref()
                 .is_err_and(|error| error.to_string().contains("session_turn_in_progress"))
         );
+        assert_eq!(one_shot.as_deref(), Some("skill body"));
 
+        let consumed_after_admission = one_shot.take();
+        assert_eq!(consumed_after_admission.as_deref(), Some("skill body"));
         drop(first);
         assert!(lifecycle.reserve().is_ok(), "drop restores admission");
     }
@@ -4439,6 +4872,44 @@ mod expert_turn_invariant_tests {
 }
 
 #[cfg(test)]
+mod runtime_turn_observation_tests {
+    use super::TurnLifecycle;
+    use std::sync::Arc;
+    #[test]
+    fn local_then_platform_turn_uses_lifecycle_epoch_and_rejects_retired_epoch() {
+        let lifecycle = Arc::new(TurnLifecycle::default());
+        assert!(lifecycle.current_runtime_turn_generation().is_none());
+        assert!(lifecycle.on_submitted(None));
+        let first = lifecycle.current_runtime_turn_generation().unwrap();
+        assert!(lifecycle.claim_terminal().is_some());
+        assert!(lifecycle.current_runtime_turn_generation().is_none());
+        let mut closing_notice = false;
+        assert!(lifecycle.with_current_turn_generation(first, &mut || closing_notice = true));
+        assert!(
+            closing_notice,
+            "already admitted response remains owned during terminal close"
+        );
+        lifecycle.finish_terminal_emission();
+        let reservation = lifecycle.reserve().unwrap();
+        let second = lifecycle.current_runtime_turn_generation().unwrap();
+        assert!(second > first);
+        assert!(
+            !lifecycle.with_current_turn_generation(first, &mut || panic!("retired local turn"))
+        );
+        let mut count = 0;
+        assert!(lifecycle.with_current_turn_generation(second, &mut || count += 1));
+        assert!(lifecycle.with_current_turn_generation(second, &mut || count += 1));
+        assert_eq!(count, 2, "tool loop and retry retain the active epoch");
+        drop(reservation);
+        assert!(lifecycle.current_runtime_turn_generation().is_none());
+        assert!(
+            !lifecycle.with_current_turn_generation(second, &mut || panic!("aborted reservation"))
+        );
+        assert!(!lifecycle.with_current_turn_generation(0, &mut || panic!("zero sentinel")));
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -4477,6 +4948,53 @@ mod tests {
             "the unattended spawn must disable subagents — the deterministic \
              delegation-disable leg of the recursion shield (round-34 M4)"
         );
+    }
+
+    #[test]
+    fn session_sync_root_selection_preserves_the_frozen_non_aux_keychain() {
+        let expected = vec![
+            std::path::PathBuf::from("/primary"),
+            std::path::PathBuf::from("/attached"),
+        ];
+        let roots = sync_session_workspace_roots("session-keyed", |id| {
+            assert_eq!(id, "session-keyed");
+            expected.clone()
+        });
+        let op = AppEngine::sync_session_op(
+            "session-keyed",
+            Vec::new(),
+            "model".into(),
+            std::path::PathBuf::from("/primary"),
+            roots,
+        );
+        match op {
+            Op::SyncSession {
+                workspace_roots, ..
+            } => assert_eq!(workspace_roots, expected),
+            other => panic!("unexpected op: {other:?}"),
+        }
+        assert!(sync_session_workspace_roots("legacy", |_| Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn session_sync_root_selection_never_resolves_aux_keychains() {
+        for id in ["aux-session", "AUX-session", "aUx-session"] {
+            let roots =
+                sync_session_workspace_roots(id, |_| panic!("aux must not resolve attachments"));
+            let op = AppEngine::sync_session_op(
+                id,
+                Vec::new(),
+                "model".into(),
+                std::path::PathBuf::from("/primary"),
+                roots,
+            );
+            match op {
+                Op::SyncSession {
+                    workspace_roots, ..
+                } => assert!(workspace_roots.is_empty()),
+                other => panic!("unexpected op: {other:?}"),
+            }
+        }
     }
 
     #[test]
@@ -4566,6 +5084,7 @@ mod submit_gate_bound_tests {
             "the submit must wait the full budget"
         );
         let error = result.expect_err("a wedged engine must fail the reserved submit cleanly");
+        assert!(error.is::<super::TurnSubmissionTimeout>());
         assert!(
             error.to_string().contains("the turn was not started"),
             "the failure must state that the turn never started: {error:#}"
@@ -4679,6 +5198,79 @@ mod submit_gate_bound_wiring_tests {
             !body.contains("self.handle.send(op).await"),
             "no direct unbounded ops send may remain in the reserved submit path"
         );
+    }
+
+    /// 预约发送必须在 submit 前把提交令牌按预约 epoch 反向绑进 timing 登记
+    /// (2026-11-26 review 指控 3 二轮):没有这一步,引擎 TurnStarted 的令牌
+    /// 回声在注册表里找不到条目,引擎身份退回队尾盲绑——终态与 usage 会精准
+    /// 写到并发窗口里更晚提交的轮次上。
+    #[test]
+    fn reserved_submit_stamps_the_submission_token_into_the_timing_registry() {
+        let src = production_source();
+        let body = production_body(
+            &src,
+            "async fn send_reserved_turn_op(&self, op: Op, reservation: TurnReservation) -> Result<()> {",
+        );
+        assert!(
+            body.contains(
+                "crate::features::assistant::timing::bind_turn_submission_for_epoch(\n                &self.session_id,\n                reservation.generation(),\n                token,\n            );"
+            ),
+            "the reserved submit must bind the op's correlation token by the reservation epoch before submitting\n{body}"
+        );
+    }
+
+    /// 计划执行的发送(无预约)必须按登记 id 把令牌绑进条目,绑定先于 submit。
+    #[test]
+    fn scheduled_send_stamps_the_submission_token_before_submit() {
+        let src = production_source();
+        let body = production_body(
+            &src,
+            "pub(crate) async fn send_scheduled_message(\n        &self,\n        content: String,\n        profile: &ScheduledRunProfile,\n        timing_turn_id: &str,\n    ) -> Result<()> {",
+        );
+        assert!(
+            body.contains(
+                "crate::features::assistant::timing::bind_turn_submission_id(\n                &self.session_id,\n                timing_turn_id,\n                token,\n            );"
+            ),
+            "the scheduled send must bind its correlation token by the caller's timing id before submitting\n{body}"
+        );
+        let bind_at = body
+            .find("bind_turn_submission_id(")
+            .expect("binding call must exist");
+        assert!(
+            body[bind_at..].find("self.send_turn_op(op)").is_some(),
+            "the binding must precede the op submission"
+        );
+    }
+
+    /// 未提交认领的生产入口必须经由 `finish_unsubmitted_with`（round-3 评审）：
+    /// 认领 → 收口 timing → 重开闸门 → 发终态的时序由它统一持有，时序用例
+    /// 驱动的也是它。入口若绕开它自己认领，时序用例照绿而生产路径丢掉收口——
+    /// 注册表残留死条目，读取接口把被打断的轮次当成在飞打上 live 标记。
+    #[test]
+    fn unsubmitted_terminal_entry_runs_the_shared_sequence() {
+        let src = production_source();
+        let body = production_body(
+            src.as_str(),
+            "fn emit_unsubmitted_interrupted_terminal_for_epoch(",
+        );
+        assert!(
+            body.contains(
+                ") -> bool {\n        self.finish_unsubmitted_with(session_id, target, || {"
+            ),
+            "the entry must delegate to the shared sequence and return its verdict unchanged\n{body}"
+        );
+        assert!(
+            body.contains(
+                "emit_chat_terminal(\n                app,\n                session_id,\n                target,\n                TurnOutcomeStatus::Interrupted,\n                None,\n                false,\n                false,\n            );"
+            ),
+            "the entry must emit exactly the interrupted terminal of the claimed epoch\n{body}"
+        );
+        for bypass in ["claim_unsubmitted", "finish_terminal_emission", "timing::"] {
+            assert!(
+                !body.contains(bypass),
+                "the entry must not run `{bypass}` on its own\n{body}"
+            );
+        }
     }
 
     #[test]
