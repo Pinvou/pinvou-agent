@@ -3134,6 +3134,11 @@ fn unreadable_previous_credential_refuses_the_replace() {
             "the error must name the unreadable capture: {error}"
         );
         assert!(
+            store.ops().iter().any(|op| op == "get_authoritative"),
+            "the transactional capture must go through the authoritative read (cache bypass): {:?}",
+            store.ops()
+        );
+        assert!(
             store.ops().iter().all(|op| !op.starts_with("set:")),
             "the refusal must precede the keyring overwrite: {:?}",
             store.ops()

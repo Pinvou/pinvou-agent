@@ -1476,6 +1476,7 @@ fn add<S: CredentialStore>(
         // believing they (re)configured a credential that was never stored.
         if let Some(hit) = prefs.resolve_model_identity(
             &saved.model,
+            saved.preset,
             &saved.base_url,
             Some(&saved.effective_route()),
         ) {
@@ -1780,15 +1781,7 @@ fn edit<S: CredentialStore>(
             // born while the command reports success. Checked BEFORE any
             // credential effect so a refused edit leaves both the keyring
             // and settings.json untouched.
-            if prefs.destination_conflicts(
-                &id,
-                &existing.model,
-                &existing.base_url,
-                Some(&existing.effective_route()),
-                &updated.model,
-                &updated.base_url,
-                Some(&updated.effective_route()),
-            ) {
+            if prefs.destination_conflicts(&id, existing, &updated) {
                 return Err(
                     "another model already exists at the target identity after normalization; \
                      pick a distinct endpoint or model name"
@@ -1825,9 +1818,14 @@ fn edit<S: CredentialStore>(
                     // the reference alone by design), and a later failed
                     // commit would leave the committed model's working
                     // credential replaced. Same fail-closed shape as the
-                    // desktop Replace arm.
+                    // desktop Replace arm, and the read is AUTHORITATIVE
+                    // (review P2): the process-local VALUE_CACHE survives
+                    // other processes' committed writes for the same
+                    // reference, so a cached capture would restore a stale
+                    // locally observed value over the last committed one on
+                    // rollback.
                     let previous = store
-                        .get(&reference)
+                        .get_authoritative(&reference)
                         .map_err(|error| error.user_message())?;
                     *written.borrow_mut() = Some((reference.clone(), previous));
                     store

@@ -332,8 +332,8 @@ pub use model::{
     ModelPreset,
 };
 use model::{
-    canonical_url_key, identify_coding_plan_endpoint, migrated_minimax_base_url,
-    strip_chat_completions_suffix,
+    canonical_model_id, canonical_url_key, identify_coding_plan_endpoint,
+    migrated_minimax_base_url, strip_chat_completions_suffix,
 };
 
 /// 用户对某条 [`SavedModel`] 图片输入能力的显式覆盖(模型设置页「图片输入能力」,
@@ -1978,18 +1978,10 @@ impl UserPrefs {
             *existing = m;
             return Ok(id);
         }
-        let m_model = m.model.trim().to_lowercase();
-        let m_model = m_model
-            .strip_suffix(":latest")
-            .map(str::to_owned)
-            .unwrap_or(m_model);
+        let m_model = canonical_model_id(&m.model, m.preset);
         let m_url = canonical_url_key(&m.base_url);
         if self.advanced.saved_models.iter().any(|x| {
-            let x_model = x.model.trim().to_lowercase();
-            let x_model = x_model
-                .strip_suffix(":latest")
-                .map(str::to_owned)
-                .unwrap_or(x_model);
+            let x_model = canonical_model_id(&x.model, x.preset);
             let x_url = canonical_url_key(&x.base_url);
             x_model == m_model && x_url == m_url && x.effective_route() == m.effective_route()
         }) {
@@ -2016,29 +2008,23 @@ impl UserPrefs {
     /// 存在），否则返回本记录自己的 id。供凭据处理前的 save_model 调用方
     /// 使用——凭据 arm 必须把保留记录视为 old（keep-existing 键保住保留记
     /// 录的密钥而非降级 Missing）。规范化线与 upsert_model/前端
-    /// modelDuplicationKey 同一契约：model trim+小写+剥一个尾 `:latest`，
-    /// 端点 trim→strip suffix→trim。
+    /// modelDuplicationKey 同一契约：model trim+小写，`:latest` 别名仅按
+    /// preset 作用域折叠（本地家族剥一个尾 `:latest`，custom/云保持精确
+    /// ID——review P2），端点 trim→strip suffix→trim。
     pub fn resolve_model_identity(
         &self,
         model: &str,
+        preset: ModelPreset,
         base_url: &str,
         route: Option<&str>,
     ) -> Option<String> {
-        let m_model = model.trim().to_lowercase();
-        let m_model = m_model
-            .strip_suffix(":latest")
-            .map(str::to_owned)
-            .unwrap_or(m_model);
+        let m_model = canonical_model_id(model, preset);
         let m_url = canonical_url_key(base_url);
         self.advanced
             .saved_models
             .iter()
             .find(|x| {
-                let x_model = x.model.trim().to_lowercase();
-                let x_model = x_model
-                    .strip_suffix(":latest")
-                    .map(str::to_owned)
-                    .unwrap_or(x_model);
+                let x_model = canonical_model_id(&x.model, x.preset);
                 let x_url = canonical_url_key(&x.base_url);
                 // The effective WIRE route is part of the identity (review
                 // P2; preset-derived since r10): a gateway can serve the same
@@ -2052,40 +2038,37 @@ impl UserPrefs {
             .map(|x| x.id.clone())
     }
 
-    /// 终态目的地冲突检查（review P2）：排除 exclude_id 后，(new_model,
-    /// new_base_url, new_mode) 的规范化身份是否与另一记录一致。供身份变更
-    /// 编辑的锁内检查使用；规范化线与 resolve_model_identity/upsert 同一契约。
+    /// 终态目的地冲突检查（review P2）：排除 exclude_id 后，new 记录的规范
+    /// 化身份是否与另一记录一致。供身份变更编辑的锁内检查使用；规范化线
+    /// 与 resolve_model_identity/upsert 同一契约（`:latest` 别名按 preset
+    /// 作用域折叠——review P2）。
     pub fn destination_conflicts(
         &self,
         exclude_id: &str,
-        old_model: &str,
-        old_base_url: &str,
-        old_route: Option<&str>,
-        new_model: &str,
-        new_base_url: &str,
-        new_route: Option<&str>,
+        old_record: &SavedModel,
+        new_record: &SavedModel,
     ) -> bool {
-        let canon = |m: &str, u: &str| {
-            let mut model = m.trim().to_lowercase();
-            model = model
-                .strip_suffix(":latest")
-                .map(str::to_owned)
-                .unwrap_or(model);
-            let url = canonical_url_key(u);
-            (model, url)
+        let identity_changed = {
+            let old_model = canonical_model_id(&old_record.model, old_record.preset);
+            let new_model = canonical_model_id(&new_record.model, new_record.preset);
+            old_model != new_model
+                || canonical_url_key(&old_record.base_url)
+                    != canonical_url_key(&new_record.base_url)
+                || old_record.effective_route() != new_record.effective_route()
         };
-        let identity_changed = canon(old_model, old_base_url) != canon(new_model, new_base_url)
-            || old_route.unwrap_or("") != new_route.unwrap_or("");
         if !identity_changed {
             return false;
         }
-        let (new_model, new_url) = canon(new_model, new_base_url);
+        let new_model = canonical_model_id(&new_record.model, new_record.preset);
+        let new_url = canonical_url_key(&new_record.base_url);
+        let new_route = new_record.effective_route();
         self.advanced.saved_models.iter().any(|x| {
             x.id != exclude_id && {
-                let (x_model, x_url) = canon(&x.model, &x.base_url);
+                let x_model = canonical_model_id(&x.model, x.preset);
+                let x_url = canonical_url_key(&x.base_url);
                 x_model == new_model
                     && x_url == new_url
-                    && x.effective_route().as_str() == new_route.unwrap_or("")
+                    && x.effective_route().as_str() == new_route
             }
         })
     }
@@ -2384,6 +2367,76 @@ mod tests {
             3,
             "a deeper :latest never folds"
         );
+    }
+
+    /// 作用域化别名（review P2）：custom/云 preset 对精确 ID 定义各自语义
+    /// ——注册表代理可同时服务 `x` 与 `x:latest` 两个不同模型，别名折叠
+    /// 只属于定义了该等价关系的本地家族（local_vllm 的探测丰富器）。同
+    /// preset 的精确 ID 与 `:latest` 字面量后缀必须落成两条记录，且解析
+    /// 层不把 custom 的新 Add 折进 custom 的 `:latest` 记录。
+    #[test]
+    fn custom_presets_keep_exact_ids_distinct_from_latest_suffix() {
+        let mut prefs = UserPrefs {
+            advanced: Default::default(),
+            ..Default::default()
+        };
+        let mut suffixed = saved_record("custom-b", "glm-5:latest", "https://registry.test/v1");
+        suffixed.preset = ModelPreset::OpenaiCompatible;
+        let _ = prefs
+            .upsert_model(suffixed)
+            .expect("the :latest id lands as the only custom record");
+
+        // A custom add of the bare id must NOT fold into the :latest
+        // record — it is a distinct configuration for custom gateways.
+        let mut incoming = saved_record("custom-a", "glm-5", "https://registry.test/v1");
+        incoming.preset = ModelPreset::OpenaiCompatible;
+        assert!(
+            prefs
+                .resolve_model_identity(
+                    &incoming.model,
+                    incoming.preset,
+                    &incoming.base_url,
+                    Some(&incoming.effective_route()),
+                )
+                .is_none(),
+            "a custom bare id must not resolve onto the custom :latest record"
+        );
+        let _ = prefs
+            .upsert_model(incoming)
+            .expect("the bare id lands as a distinct custom record");
+        assert_eq!(
+            prefs.advanced.saved_models.len(),
+            2,
+            "custom exact ID and its :latest literal stay distinct"
+        );
+
+        // The resolver agrees in the other direction too.
+        let mut suffixed_incoming = saved_record(
+            "custom-incoming",
+            "glm-5:latest",
+            "https://registry.test/v1",
+        );
+        suffixed_incoming.preset = ModelPreset::OpenaiCompatible;
+        let hit = prefs.resolve_model_identity(
+            &suffixed_incoming.model,
+            suffixed_incoming.preset,
+            &suffixed_incoming.base_url,
+            Some(&suffixed_incoming.effective_route()),
+        );
+        assert_eq!(
+            hit.as_deref(),
+            Some("custom-b"),
+            "the :latest add resolves onto its own exact record (keyless idempotence)"
+        );
+
+        // The local family keeps its fold: the same pair under local_vllm
+        // collapses to one identity (the r2 matcher-alignment contract).
+        let mut local_suffixed =
+            saved_record("local-b", "glm-5:latest", "https://registry.test/v1");
+        local_suffixed.preset = ModelPreset::LocalVllm;
+        prefs
+            .upsert_model(local_suffixed)
+            .expect_err("the local family still folds :latest into the bare id");
     }
 
     /// 生效路由按 preset 推导（review P2 r10 的实钉）：目录里两个自定义

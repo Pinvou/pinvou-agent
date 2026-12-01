@@ -60,7 +60,7 @@ const PICKER_RENDER_CAP = 200;
  * - `t` the i18n dictionary prop passed down the SettingsView tree (same
  *   pattern as ReasoningTierPicker; no direct i18n import here).
  */
-const EndpointModelPicker = ({ open, onClose, listing, loading, onPick, filterable = true, onAddAll, baseUrl, savedKeys, addNotice, pickBusy = false, route = '', t }) => {
+const EndpointModelPicker = ({ open, onClose, listing, loading, onPick, filterable = true, onAddAll, baseUrl, savedKeys, addNotice, pickBusy = false, route = '', preset = '', t }) => {
   const settingsCopy = t.uiSettingsDetail;
   const [filterDraft, setFilterDraft] = useState('');
   // Rows pipeline memoized on [listing, filterDraft] (round-1 review M7):
@@ -84,14 +84,14 @@ const EndpointModelPicker = ({ open, onClose, listing, loading, onPick, filterab
   // listing carrying the same id twice must not advertise two addable rows.
   const addableCount = useMemo(() => {
     const uniqueKeys = new Set();
-    for (const row of rows) uniqueKeys.add(modelDuplicationKey(row.id, baseUrl, route));
+    for (const row of rows) uniqueKeys.add(modelDuplicationKey(row.id, baseUrl, route, preset));
     if (!savedSet) return uniqueKeys.size;
     let addable = 0;
     for (const key of uniqueKeys) if (!savedSet.has(key)) addable += 1;
     return addable;
-  }, [rows, savedSet, baseUrl, route]);
+  }, [rows, savedSet, baseUrl, route, preset]);
   if (!open) return null;
-  const dupKeyOf = row => modelDuplicationKey(row.id, baseUrl, route);
+  const dupKeyOf = row => modelDuplicationKey(row.id, baseUrl, route, preset);
   // Status copy: map the serde ListingStatus onto the tri-lingual hints;
   // transport errors reuse the existing connectionMessages voices so a
   // timeout/DNS failure reads like the connection test next to the button.

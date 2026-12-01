@@ -375,8 +375,8 @@ test('rows pipeline is memoized and the render is capped with an "N more" footer
   );
   assert.match(
     componentSource,
-    /const addableCount = useMemo\(\(\) => \{[\s\S]*?const uniqueKeys = new Set\(\);[\s\S]*?for \(const row of rows\) uniqueKeys\.add\(modelDuplicationKey\(row\.id, baseUrl, route\)\);[\s\S]*?if \(!savedSet\) return uniqueKeys\.size;[\s\S]*?\}, \[rows, savedSet, baseUrl, route\]\);/,
-    'the addable count must be memoized on [rows, savedSet, baseUrl, route] and counted over UNIQUE duplication keys — a per-row count advertised in-listing duplicates the confirmed batch collapses (round-3 review minor + round-4 review M4 follow-up; the route joins the memo with the r10 wire identity)',
+    /const addableCount = useMemo\(\(\) => \{[\s\S]*?const uniqueKeys = new Set\(\);[\s\S]*?for \(const row of rows\) uniqueKeys\.add\(modelDuplicationKey\(row\.id, baseUrl, route, preset\)\);[\s\S]*?if \(!savedSet\) return uniqueKeys\.size;[\s\S]*?\}, \[rows, savedSet, baseUrl, route, preset\]\);/,
+    'the addable count must be memoized on [rows, savedSet, baseUrl, route, preset] and counted over UNIQUE duplication keys — a per-row count advertised in-listing duplicates the confirmed batch collapses (round-3 review minor + round-4 review M4 follow-up; the route joins the memo with the r10 wire identity, the preset with the scoped :latest alias)',
   );
   assert.match(
     componentSource,
@@ -483,31 +483,39 @@ test('fact badges key with a role prefix and the picker renders the addNotice ba
   );
 });
 
-// --- 复审 minor-17:Ollama 裸名 :latest 折叠(与 Rust ollama_canonical_name 同口径) ---
-test('modelDuplicationKey folds exactly one trailing :latest (saved llama3 vs discovery llama3:latest)', () => {
+// --- 复审 minor-17:Ollama 裸名 :latest 折叠,作用域化到本地家族(review P2:
+// custom/云网关对精确 ID 定义各自语义——注册表代理可同时服务 `x` 与
+// `x:latest`;别名折叠只属于定义了该等价关系的 local_vllm 探测丰富器) ---
+test('modelDuplicationKey folds exactly one trailing :latest for the local family (saved llama3 vs discovery llama3:latest)', () => {
   assert.equal(
-    modelDuplicationKey('llama3', 'https://x/v1'),
-    modelDuplicationKey('llama3:latest', 'https://x/v1'),
-    'a saved bare name and its Ollama-canonical :latest form must dedup as one model',
+    modelDuplicationKey('llama3', 'https://x/v1', '', 'local_vllm'),
+    modelDuplicationKey('llama3:latest', 'https://x/v1', '', 'local_vllm'),
+    'a saved local bare name and its Ollama-canonical :latest form must dedup as one model',
   );
   assert.equal(
-    modelDuplicationKey('LLAMA3', 'https://x/v1'),
-    modelDuplicationKey('llama3:latest', 'https://x/v1'),
+    modelDuplicationKey('LLAMA3', 'https://x/v1', '', 'local_vllm'),
+    modelDuplicationKey('llama3:latest', 'https://x/v1', '', 'local_vllm'),
     'the fold composes with the existing case-insensitive id fold',
+  );
+  // custom/云保持精确 ID:同一网关的 `x` 与 `x:latest` 是两条配置。
+  assert.notEqual(
+    modelDuplicationKey('llama3', 'https://x/v1', '', 'openai_compatible'),
+    modelDuplicationKey('llama3:latest', 'https://x/v1', '', 'openai_compatible'),
+    'custom gateways keep exact ids distinct from their :latest literal',
   );
   // 只折一层 :latest:其余 tag 是不同模型,绝不折叠。
   assert.notEqual(
-    modelDuplicationKey('llama3:latest:latest', 'https://x/v1'),
-    modelDuplicationKey('llama3:latest', 'https://x/v1'),
+    modelDuplicationKey('llama3:latest:latest', 'https://x/v1', '', 'local_vllm'),
+    modelDuplicationKey('llama3:latest', 'https://x/v1', '', 'local_vllm'),
   );
   assert.notEqual(
-    modelDuplicationKey('llama3:v1', 'https://x/v1'),
-    modelDuplicationKey('llama3', 'https://x/v1'),
+    modelDuplicationKey('llama3:v1', 'https://x/v1', '', 'local_vllm'),
+    modelDuplicationKey('llama3', 'https://x/v1', '', 'local_vllm'),
     'a different tag is a different model; only :latest folds',
   );
   assert.notEqual(
-    modelDuplicationKey('foo:latest', 'https://x/v1'),
-    modelDuplicationKey('bar:latest', 'https://x/v1'),
+    modelDuplicationKey('foo:latest', 'https://x/v1', '', 'local_vllm'),
+    modelDuplicationKey('bar:latest', 'https://x/v1', '', 'local_vllm'),
     'the fold must not collapse distinct ids that both carry :latest',
   );
 });
@@ -594,10 +602,17 @@ test('modelDuplicationKey folds the slash the suffix strip exposes (repeated sep
     'a mid-path double separator is a different endpoint (no fold; native keeps it too)',
   );
 });
-test('splitBatchAdd treats saved llama3 vs discovery llama3:latest as already saved', () => {
+test('splitBatchAdd treats saved llama3 vs discovery llama3:latest as already saved (local family)', () => {
   const baseUrl = 'https://x/v1';
-  const saved = savedModelKeys([{ model: 'llama3', base_url: baseUrl }]);
-  const result = splitBatchAdd([{ id: 'llama3:latest' }, { id: 'llama3' }], saved, baseUrl);
-  assert.deepEqual(toHost(result.addable), [], 'both spellings must dedup against the saved bare name');
+  const saved = savedModelKeys([{ model: 'llama3', base_url: baseUrl, preset: 'local_vllm' }]);
+  const result = splitBatchAdd([{ id: 'llama3:latest' }, { id: 'llama3' }], saved, baseUrl, '', 'local_vllm');
+  assert.deepEqual(toHost(result.addable), [], 'both spellings must dedup against the saved bare name (the local lane defines the alias)');
   assert.equal(result.duplicates, 2);
+});
+test('splitBatchAdd keeps exact ids distinct from the :latest literal for custom gateways', () => {
+  const baseUrl = 'https://x/v1';
+  const saved = savedModelKeys([{ model: 'llama3', base_url: baseUrl, preset: 'openai_compatible' }]);
+  const result = splitBatchAdd([{ id: 'llama3:latest' }, { id: 'llama3' }], saved, baseUrl, '', 'openai_compatible');
+  assert.deepEqual(toHost(result.addable), [{ id: 'llama3:latest' }], 'the :latest literal is addable next to the saved bare id');
+  assert.equal(result.duplicates, 1, 'the exact id itself is already saved');
 });

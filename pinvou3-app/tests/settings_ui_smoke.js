@@ -665,7 +665,7 @@ assert.match(
 );
 assert.match(
   settingsViewSource,
-  /const rowKey = modelDuplicationKey\(row\.model, row\.base_url\);[\s\S]{0,300}const rowSaved = endpointSavedKeys\.has\(rowKey\) \|\| inFlightModelCreates\.has\(rowKey\) \|\| pendingSavedKeys\.has\(rowKey\)\s*\|\| \(inFlightModelCreates\.listed && inFlightModelCreates\.listed\.has\(rowKey\)\);/,
+  /const rowKey = modelDuplicationKey\(row\.model, row\.base_url, undefined, row\.preset\);[\s\S]{0,300}const rowSaved = endpointSavedKeys\.has\(rowKey\) \|\| inFlightModelCreates\.has\(rowKey\) \|\| pendingSavedKeys\.has\(rowKey\)\s*\|\| \(inFlightModelCreates\.listed && inFlightModelCreates\.listed\.has\(rowKey\)\);/,
   'local-detect row adds must reuse the picker dedup key over the same saved set, PLUS the module-level in-flight registry (review P2×2: a pending save from ANY entry — surviving a modal remount — must disable the row the same way a saved identity does)',
 );
 // 复审 P2×2(跨入口在途互斥):模块级注册表是唯一跨弹窗重开存活的在途
@@ -678,17 +678,17 @@ assert.match(
 );
 assert.match(
   settingsViewSource,
-  /const formIdentity = modelDuplicationKey\(model\.trim\(\), baseUrl\.trim\(\), effectiveRouteKey\(endpointMode, preset\)\);\s*if \(inFlightModelCreates\.has\(formIdentity\)\) return;/,
+  /const formIdentity = modelDuplicationKey\(model\.trim\(\), baseUrl\.trim\(\), effectiveRouteKey\(endpointMode, preset\), preset\);\s*if \(inFlightModelCreates\.has\(formIdentity\)\) return;/,
   'doSave must refuse an identity already in flight from another entry (endpoint pick/batch/local row) — the ref-only shape cannot see across entries or remounts; the identity carries the effective wire route (r10 review P2)',
 );
 assert.match(
   settingsViewSource,
-  /const rowIdentity = modelDuplicationKey\(row\.model, row\.base_url\);\s*if \(inFlightModelCreates\.has\(rowIdentity\)\) return;/,
+  /const rowIdentity = modelDuplicationKey\(row\.model, row\.base_url, undefined, row\.preset\);\s*if \(inFlightModelCreates\.has\(rowIdentity\)\) return;/,
   'the local row add must refuse an identity already in flight and register its own until the save settles',
 );
 assert.match(
   settingsViewSource,
-  /const pickIdentity = modelDuplicationKey\(row\.id, baseUrl\.trim\(\), effectiveRouteKey\(endpointMode, preset\)\);\s*if \(inFlightModelCreates\.has\(pickIdentity\)\) return;/,
+  /const pickIdentity = modelDuplicationKey\(row\.id, baseUrl\.trim\(\), effectiveRouteKey\(endpointMode, preset\), preset\);\s*if \(inFlightModelCreates\.has\(pickIdentity\)\) return;/,
   'the endpoint pick must refuse an identity already in flight (the local-save-pending → endpoint re-add repro) and register its own — note rows key on row.id, the payload model field; the identity carries the effective wire route (r10 review P2)',
 );
 assert.match(

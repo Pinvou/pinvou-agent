@@ -51,6 +51,20 @@ pub(super) fn trim_url_tail(value: &str) -> String {
     value.trim().trim_end_matches('/').to_string()
 }
 
+/// 身份键的模型规范线（review P2，作用域化别名）：trim + 小写；仅当
+/// preset 属于本地家族（`local_vllm`——唯一会跑 Ollama 命名约定的 lane，
+/// 其探测丰富器把裸名解析为规范 `{name}:latest`）时剥一个尾 `:latest`。
+/// custom/云网关对精确 ID 定义各自语义（注册表代理可同时服务 `x` 与
+/// `x:latest` 两个不同模型），不做别名折叠——同一网关的精确 ID 与带
+/// `:latest` 字面量后缀的 ID 是两条合法配置。
+pub(crate) fn canonical_model_id(model: &str, preset: ModelPreset) -> String {
+    let id = model.trim().to_lowercase();
+    if preset == ModelPreset::LocalVllm {
+        return id.strip_suffix(":latest").map(str::to_owned).unwrap_or(id);
+    }
+    id
+}
+
 pub(crate) fn strip_chat_completions_suffix(value: &str) -> String {
     // 幂等折叠（review P2，三重后缀证人）：归一化在多个阶段各跑一次
     // （save_model_inner 的 normalize_model_record、upsert_model 的记录

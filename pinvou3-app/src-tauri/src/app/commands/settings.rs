@@ -172,9 +172,14 @@ pub(super) fn apply_model_credential(
                     // leave the working credential replaced by the key the
                     // failed save wrote. Refuse the save here, before any
                     // keyring effect: the working configuration is left
-                    // exactly as it was.
+                    // exactly as it was. The read is AUTHORITATIVE (review
+                    // P2): the process-local VALUE_CACHE survives other
+                    // processes' committed writes for the same reference, so
+                    // a cached capture would restore a stale locally
+                    // observed value over the last committed one on
+                    // rollback.
                     let previous = if old.is_some() {
-                        match store.get(&reference) {
+                        match store.get_authoritative(&reference) {
                             Ok(value) => value,
                             Err(e) => {
                                 return Err(format!(
@@ -666,6 +671,7 @@ pub(super) fn save_model_inner(
                 ));
             } else if let Some(hit) = prefs.resolve_model_identity(
                 &model.model,
+                model.preset,
                 &model.base_url,
                 Some(&model.effective_route()),
             ) {
@@ -695,15 +701,7 @@ pub(super) fn save_model_inner(
                 // occupied identity (review P2). Edits that keep the
                 // record's own legacy identity are exempt (the twin-edit
                 // case above).
-                if prefs.destination_conflicts(
-                    &target_id,
-                    &old_ref.model,
-                    &old_ref.base_url,
-                    Some(&old_ref.effective_route()),
-                    &model.model,
-                    &model.base_url,
-                    Some(&model.effective_route()),
-                ) {
+                if prefs.destination_conflicts(&target_id, old_ref, &model) {
                     return Err(sanitize_command_error(
                         "save_model",
                         "another model already exists at the target identity after normalization; pick a distinct endpoint or model name",
