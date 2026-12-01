@@ -33,7 +33,9 @@ fi
 lipo "$APP_BIN" -verify_arch arm64 x86_64
 
 SOURCE="$APP_DIR/src-tauri/target/universal-apple-darwin/release/bundle/dmg/pinvou3_${VERSION}_universal.dmg"
-ASSET="$APP_DIR/src-tauri/target/universal-apple-darwin/release/bundle/dmg/pinvou-agent_${VERSION}_macos-universal-community.dmg"
+# 资产名与 release-packages.yml 的官方命名同构(macos-universal 为 Apple 官方
+# 对双架构通用二进制的称呼),仅多一个 -community 后缀。
+ASSET="$APP_DIR/src-tauri/target/universal-apple-darwin/release/bundle/dmg/pinvou-agent_${VERSION}-macos-universal-community.dmg"
 if [ ! -f "$SOURCE" ]; then
   echo "Community dmg not found: $SOURCE" >&2
   exit 1

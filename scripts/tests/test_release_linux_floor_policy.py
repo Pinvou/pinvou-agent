@@ -155,7 +155,7 @@ class ReleaseLinuxFloorPolicyTests(unittest.TestCase):
         # 上传用 needs 输出表达式);失配只能在 90 分钟构建后的发布 run 末尾
         # 暴露(guard usage exit 2 或 upload 找不到文件),契约层直接钉住。
         for job, arch in (
-            (self.x64_job, "x64"),
+            (self.x64_job, "amd64"),
             (self.arm64_job, "arm64"),
             (self.loong64_job, "loong64"),
         ):
