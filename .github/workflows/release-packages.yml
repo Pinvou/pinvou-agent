@@ -9,14 +9,15 @@ name: release-packages
 #   Environment 只是发布边界,不含分支保护规则),非 main ref 手动触发时产出 4/5 平台。
 # 普通 PR 不进入本工作流；版本/打包脚本的轻量契约由 pr-check.yml 验证。
 #
-# 资产命名 = 全平台统一前缀 pinvoy-agent_<version>- + 平台各自生态的传统架构名:
+# 资产命名 = 全平台统一前缀 pinvou-agent_<version>- + 平台各自生态的传统架构名:
 #   linux-{amd64,arm64,loong64}.deb — 架构段用 dpkg 架构名(deb 的消费方是 apt/dpkg
 #     世界,x86-64 在 Debian 系的传统名是 amd64;"x64" 只属于 Windows 生态);
 #   windows-x64-setup.exe — 微软生态的传统名 x64(.NET RID win-x64 同源) + NSIS
 #     安装器惯例 -setup 后缀;
 #   macos-universal.dmg — Apple 对 Intel+Apple Silicon 通用二进制的官方称呼
 #     Universal(Universal 2)。
-# CI artifact zip 名与资产名同源(pinvou-agent-<version>-<platform-token>)。
+# CI artifact zip 名与资产名同源:资产名去扩展名、并把版本后的 `_` 换成 `-`
+# (pinvou-agent-<version>-<platform-token>)。
 #
 # 版本号单一事实来源 = 根目录 VERSION 文件。gate job 先跑
 # scripts/sync-version.mjs --check,把该脚本登记的每个版本文件逐一与 VERSION 比对
@@ -256,7 +257,7 @@ jobs:
         run: bash "$GITHUB_WORKSPACE/scripts/repack-deb-xz.sh" "pinvou3_${VERSION}_amd64.deb"
 
       # tauri deb 产物默认名 pinvou3_<version>_amd64.deb,重命名为统一全平台命名
-      # pinvoy-agent_<version>-linux-amd64.deb(与制品 zip 名对齐)。
+      # pinvou-agent_<version>-linux-amd64.deb(与制品 zip 名对齐)。
       - name: 校验产物 + 统一命名 + sha256
         working-directory: pinvou3-app/src-tauri/target/release/bundle/deb
         run: |
