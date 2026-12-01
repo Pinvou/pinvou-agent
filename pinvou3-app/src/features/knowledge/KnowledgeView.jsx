@@ -839,6 +839,12 @@ const OutputLivePreview = ({ o, onOpen, outPreviewCache, runQueuedPreview, remem
       // 会返回 null,残留行看似"已耗尽"——置位后 footer 渲染不完整提示 +
       // 首页重试入口;新尝试/成功即清除。
       const [docsLoadError, setDocsLoadError] = useState(false);
+      // 跨库总表(All Documents)刷新失败的可见错误态(review P2 round-34,
+      // 与 docsLoadError 同族):removeDocument 成功后的链式 loadColls 失败
+      // 会收起 allDocsPaging.hasMore 且保留残留行——两个重试渲染都要求
+      // activeColl,总表泳道永远到不了错误提示/首页重试。置位后空态分支
+      // 与 footer 都渲染不完整提示 + loadColls 首页重试;新尝试/成功即清除。
+      const [allDocsLoadError, setAllDocsLoadError] = useState(false);
       // Which collection's rows `docs` actually HOLDS (review P2, loaded
       // identity distinct from the in-flight stamp): updated only when a
       // reset page lands. The entry stamp alone could not gate the render —
@@ -984,6 +990,9 @@ const OutputLivePreview = ({ o, onOpen, outPreviewCache, runQueuedPreview, remem
         // 代际提升到 try 外声明,catch 的代际校验才拿得到它(loadDocs 同款;
         // try 内声明的 const 在 catch 不可见,失败路径会直接 ReferenceError)。
         const generation = ++allDocsGenerationRef.current;
+        // 新尝试即清除上一次的总表失败态(与 loadDocs 入口清除同口径);
+        // 成功重置也会经由正常路径落回干净分页。
+        setAllDocsLoadError(false);
         try {
           const d = await invokeTauri('kb_documents', { collectionId: 0, limit: KB_DOCS_PAGE_SIZE, offset: 0 }) || [];
           if (generation !== allDocsGenerationRef.current) return;
@@ -993,9 +1002,12 @@ const OutputLivePreview = ({ o, onOpen, outPreviewCache, runQueuedPreview, remem
         } catch {
           // 整表重置失败:清掉在途「加载更多」的 loading,理由同 loadDocs;
           // hasMore 一并收起(死按钮,理由同 loadDocs 的 catch 注)。失败同受
-          // 代际校验,理由同 loadDocs 的 r6 注。
+          // 代际校验,理由同 loadDocs 的 r6 注。总表失败态置位(review P2
+          // round-34):残留行此时是"不完整列表",空态分支与 footer 据此
+          // 渲染不完整提示 + loadColls 首页重试。
           if (generation === allDocsGenerationRef.current) {
             setAllDocsPaging((p) => ({ ...p, loading: false, hasMore: false }));
+            setAllDocsLoadError(true);
           }
         }
         try { const ei = await invokeTauri('kb_embed_info'); setEmbedInfo(ei); kbCache.embedInfo = ei; } catch { /* silently degrade */ }
@@ -1942,6 +1954,26 @@ const OutputLivePreview = ({ o, onOpen, outPreviewCache, runQueuedPreview, remem
                             </div>
                           );
                         }
+                        // 跨库总表泳道(review P2 round-34):未选中集时
+                        // rows=allDocs——loadColls 整表重置失败置位
+                        // allDocsLoadError,空总表也必须能看见失败并从首页重试
+                        //(重试经 loadColls 整表重置,代际守卫不变)。
+                        if (!activeColl && allDocsLoadError) {
+                          return (
+                            <div className={`text-center py-12 ${muted} text-[14px]`}>
+                              <div>{t.kbNoCollFiles}</div>
+                              <div className="mt-3 flex items-center justify-center gap-3">
+                                <span className={`text-[12px] ${muted}`}>{t.kbDocsRefreshFailed}</span>
+                                <button type="button" data-testid="kb-docs-retry-refresh" disabled={allDocsPaging.loading}
+                                  onClick={() => loadColls()}
+                                  className={`flex items-center gap-1.5 px-4 py-2.5 text-[12px] font-medium transition-colors text-[#0B57D0] hover:bg-[#0B57D0]/[0.06] disabled:cursor-default disabled:opacity-60 dark:text-[#A8C7FA] dark:hover:bg-white/[0.06]`}>
+                                  {allDocsPaging.loading ? <RefreshCw size={13} className="animate-spin" /> : <ChevronDown size={13} className="opacity-70" />}
+                                  {t.kbDocsRetryRefresh}
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        }
                         return <div className={`text-center py-12 ${muted} text-[14px]`}>{activeColl ? t.kbCollEmpty : t.kbNoCollFiles}</div>;
                       }
                       return (
@@ -1983,6 +2015,23 @@ const OutputLivePreview = ({ o, onOpen, outPreviewCache, runQueuedPreview, remem
                                   onClick={() => { const id = activeCollRef.current && activeCollRef.current.id; if (id) loadDocs(id); }}
                                   className={`flex items-center gap-1.5 px-4 py-2.5 text-[12px] font-medium transition-colors text-[#0B57D0] hover:bg-[#0B57D0]/[0.06] disabled:cursor-default disabled:opacity-60 dark:text-[#A8C7FA] dark:hover:bg-white/[0.06]`}>
                                   {docsPaging.loading ? <RefreshCw size={13} className="animate-spin" /> : <ChevronDown size={13} className="opacity-70" />}
+                                  {t.kbDocsRetryRefresh}
+                                </button>
+                              </div>
+                            );
+                          }
+                          // 跨库总表泳道(review P2 round-34):loadColls 整表
+                          // 重置失败收起 hasMore 且保留残留行——总表也要有
+                          // 不完整提示 + loadColls 首页重试,否则删除成功后的
+                          // 链式刷新失败让残留行看似完整、Load More 消失。
+                          if (!activeColl && allDocsLoadError) {
+                            return (
+                              <div className="flex items-center justify-center gap-3 border-t border-gray-400/10">
+                                <span className={`text-[12px] ${muted}`}>{t.kbDocsRefreshFailed}</span>
+                                <button type="button" data-testid="kb-docs-retry-refresh" disabled={allDocsPaging.loading}
+                                  onClick={() => loadColls()}
+                                  className={`flex items-center gap-1.5 px-4 py-2.5 text-[12px] font-medium transition-colors text-[#0B57D0] hover:bg-[#0B57D0]/[0.06] disabled:cursor-default disabled:opacity-60 dark:text-[#A8C7FA] dark:hover:bg-white/[0.06]`}>
+                                  {allDocsPaging.loading ? <RefreshCw size={13} className="animate-spin" /> : <ChevronDown size={13} className="opacity-70" />}
                                   {t.kbDocsRetryRefresh}
                                 </button>
                               </div>

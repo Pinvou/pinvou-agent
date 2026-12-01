@@ -124,6 +124,35 @@ assert.match(
 }
 assert.match(
   retryTestSource,
+  /setAllDocsPaging\(\(p\) => \(\{ \.\.\.p, loading: false, hasMore: false \}\)\);\s*\n\s*setAllDocsLoadError\(true\);/,
+  'a current-generation All Documents reset failure must mark the all-docs error state (round-34 review P2)',
+);
+assert.match(
+  retryTestSource,
+  /setAllDocsLoadError\(false\);/,
+  'a new loadColls attempt must clear the previous all-docs error state',
+);
+{
+  const emptyStart = retryTestSource.indexOf('if (rows.length === 0) {');
+  assert.ok(emptyStart >= 0, 'the empty-list early return must exist');
+  const emptyAllWindow = retryTestSource.slice(emptyStart, emptyStart + 3600);
+  assert.match(
+    emptyAllWindow,
+    /!activeColl && allDocsLoadError[\s\S]*?data-testid="kb-docs-retry-refresh"[\s\S]*?onClick=\{\(\) => loadColls\(\)\}/,
+    'the EMPTY-LIST branch must render the all-docs failure notice and a loadColls page-zero retry',
+  );
+}
+{
+  const footerStart = retryTestSource.indexOf('const paging = activeColl ? docsPaging : allDocsPaging;');
+  const footerAllWindow = retryTestSource.slice(footerStart, footerStart + 2600);
+  assert.match(
+    footerAllWindow,
+    /!activeColl && allDocsLoadError[\s\S]*?data-testid="kb-docs-retry-refresh"[\s\S]*?onClick=\{\(\) => loadColls\(\)\}/,
+    'the footer must render the all-docs failure notice and retry over retained rows',
+  );
+}
+assert.match(
+  retryTestSource,
   /setDocsLoadError\(false\);/,
   'a new attempt must clear the previous refresh error state',
 );
