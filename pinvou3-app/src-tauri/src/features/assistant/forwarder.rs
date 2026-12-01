@@ -505,16 +505,6 @@ pub(crate) fn spawn_event_forwarder(
                     if !admitted {
                         continue;
                     }
-                    // 引擎轮 id 沿提交令牌绑定:只写携带同一 submission_id 的
-                    // 登记。自主轮次(令牌 None)与令牌未命中的回声都不绑——
-                    // 队尾的登记可能属于更晚提交的轮次,盲绑队尾会把引擎身份
-                    // (进而终态与 usage)精准写到别的条目上(2026-11-26 review
-                    // 指控 3 二轮)。绑不上时该登记由自身的收口路径处理。
-                    crate::features::assistant::timing::bind_behavior_turn_id_for_submission(
-                        &session_id,
-                        submission_id.as_deref(),
-                        &turn_id,
-                    );
                     crate::features::assistant::timing::record_engine_turn_started_at(
                         &session_id,
                         created_at.timestamp_millis(),
@@ -803,12 +793,6 @@ pub(crate) fn spawn_event_forwarder(
                     });
                     // request_user_input 收口：submit/cancel 已由底座转为工具结果。
                     if name == "request_user_input" {
-                        crate::features::assistant::remote_user_input::finish_question(
-                            &session_id,
-                            turn_lifecycle.current_turn_generation().unwrap_or(0),
-                            current_turn_id.as_deref().unwrap_or(""),
-                            &id,
-                        );
                         crate::features::assistant::pending_user_input::clear(&session_id, &id);
                     }
                     let _ = app.emit("chat:tool_end", payload.clone());
@@ -819,24 +803,6 @@ pub(crate) fn spawn_event_forwarder(
                     );
                 }
                 Event::UserInputRequired { id, request } => {
-                    let question_record =
-                        crate::features::assistant::remote_user_input::record_for_turn(
-                            &session_id,
-                            turn_lifecycle.current_turn_generation().unwrap_or(0),
-                            current_turn_id.as_deref().unwrap_or(""),
-                            &id,
-                            json!(request.questions),
-                        );
-                    if question_record.is_err() {
-                        // Never strand an unrepresentable remote question. This
-                        // rejects the question, not the protected tool operation.
-                        let handle = approve_handle.clone();
-                        let id = id.clone();
-                        tokio::spawn(async move {
-                            let _ = handle.cancel_user_input(id).await;
-                        });
-                        continue;
-                    }
                     if scheduled_profile.is_some() && scheduled_unattended.load(Ordering::Acquire) {
                         // 定时任务没有前台操作者；不能把底座卡在等待输入的超时上。
                         let h = approve_handle.clone();
@@ -1279,7 +1245,7 @@ pub(crate) fn spawn_event_forwarder(
                     status,
                     error,
                     tool_catalog,
-                    turn_id: completed_turn_id,
+                    turn_id: _,
                     submission_id: completed_submission_id,
                     compaction_id: _,
                     base_url: _,
@@ -1598,8 +1564,6 @@ pub(crate) fn spawn_event_forwarder(
                     if crate::features::assistant::timing::eval_observation_enabled(&session_id) {
                         crate::features::assistant::timing::finish_turn_with_observation(
                             &session_id,
-                            shell_turn_id.as_deref(),
-                            completed_submission_id.as_deref(),
                             &status_text,
                             terminal_error.as_deref(),
                             timing_usage,
@@ -1608,7 +1572,6 @@ pub(crate) fn spawn_event_forwarder(
                     } else {
                         crate::features::assistant::timing::finish_turn_by_event(
                             &session_id,
-                            shell_turn_id.as_deref(),
                             completed_submission_id.as_deref(),
                             &status_text,
                             terminal_error.as_deref(),
@@ -1618,7 +1581,6 @@ pub(crate) fn spawn_event_forwarder(
                     #[cfg(not(feature = "benchmark-hooks"))]
                     crate::features::assistant::timing::finish_turn_by_event(
                         &session_id,
-                        shell_turn_id.as_deref(),
                         completed_submission_id.as_deref(),
                         &status_text,
                         terminal_error.as_deref(),

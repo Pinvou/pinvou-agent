@@ -729,7 +729,7 @@ impl SessionStore {
     /// fail-closed: an invalid id or an unreadable path is never interpreted as
     /// a committed deletion.
     pub(crate) fn delete_session_record(&self, id: &str) -> (bool, std::io::Result<()>) {
-        let mut result = self.invoke_session_manager_delete(id);
+        let result = self.invoke_session_manager_delete(id);
         let committed = result.is_ok() || self.durable_session_record_is_absent(id);
         if committed {
             self.notify_session_deleted(id);

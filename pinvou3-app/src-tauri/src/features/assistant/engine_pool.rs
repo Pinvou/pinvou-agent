@@ -1387,6 +1387,29 @@ pub struct CancelOutcome {
     pub terminal: bool,
 }
 
+/// Shared cancel-guard entry: schedule the session's shell-task cancel only
+/// when the caller's snapshot `requested_generation` is still the lifecycle's
+/// active generation (the check→schedule window — a forwarder may advance the
+/// lifecycle between the caller's snapshot and this request). `None`
+/// generation means idle: cancel unconditionally.
+pub(super) fn request_turn_shell_cancel(
+    turn_shell_tasks: &SessionTurnShellTasks,
+    lifecycle: Option<&TurnLifecycle>,
+    session_id: &str,
+    requested_generation: Option<u64>,
+) -> Option<super::turn_shell_tasks::TurnShellCancellation> {
+    match requested_generation {
+        Some(generation) => lifecycle
+            .and_then(|lc| {
+                lc.with_active_generation(generation, || {
+                    turn_shell_tasks.request_cancel(session_id)
+                })
+            })
+            .flatten(),
+        None => turn_shell_tasks.request_cancel(session_id),
+    }
+}
+
 /// Returns `(target_generation, claimed_unsubmitted)`:
 /// - `target_generation`: the target turn epoch snapshotted when the cancel
 ///   was initiated (None when idle).
@@ -1979,6 +2002,40 @@ impl Drop for WatcherShieldDropGuard {
             pool.send_ordinary_disallowed_tools(&session_id).await;
         });
     }
+}
+
+/// r3 评审 P2-3：空闲会话换模 CAS 的语义核心，独立于 EnginePool 的
+/// AppHandle——headless CI 无显示环境不能初始化 GTK/事件循环，核心与
+/// 其三个协作者（生命周期预留、回合锁、会话库）抽出后可直接测试。
+/// 锁序与池方法此前实现逐行一致：预留 → try_lock → 存在性/期望校验 →
+/// 写入 → 锁内回收（evict_future 在写入成功后才被 await，全程持锁）。
+async fn switch_idle_session_model_core<E>(
+    turn_lifecycles: &SessionTurnLifecycles,
+    turn_locks: &SessionTurnLocks,
+    store: &SessionStore,
+    session_id: &str,
+    model_id: Option<String>,
+    expected_model_id: Option<String>,
+    expected_default_model_id: Option<String>,
+    evict_future: impl std::future::Future<Output = E>,
+) -> Result<()> {
+    let _reservation = turn_lifecycles.for_session(session_id).reserve()?;
+    let turn_lock = turn_locks.for_session(session_id).await;
+    let _turn = turn_lock
+        .try_lock()
+        .map_err(|_| anyhow::anyhow!("session_turn_in_progress"))?;
+    // A persisted handoff must not resurrect a conversation deleted while
+    // the desktop was closed.
+    store.load(session_id)?;
+    if store.session_model_id(session_id) != expected_model_id
+        || (expected_model_id.is_none()
+            && UserPrefs::load().advanced.active_model_id != expected_default_model_id)
+    {
+        anyhow::bail!("session_model_changed");
+    }
+    store.set_session_model_id(session_id, model_id)?;
+    let _ = evict_future.await;
+    Ok(())
 }
 
 impl EnginePool {
@@ -2824,8 +2881,7 @@ impl EnginePool {
             turn_shell_tasks,
             steer_incarnation,
             scheduled_unattended,
-        )
-        .await?;
+        )?;
         self.marketplace_uninstall.track(&engine.handle);
         let spawn_engine_ms = elapsed_ms(spawn_engine_started);
 
@@ -3755,6 +3811,30 @@ impl EnginePool {
         Ok(())
     }
 
+    /// Idle-session model switch with the compare-and-set guards of the
+    /// persisted handoff acceptance path: refuses when the session's current
+    /// binding (or, for a clearing switch, the global default) moved since
+    /// the caller observed it, or when a turn is in flight.
+    pub async fn switch_idle_session_model(
+        &self,
+        session_id: &str,
+        model_id: Option<String>,
+        expected_model_id: Option<String>,
+        expected_default_model_id: Option<String>,
+    ) -> Result<()> {
+        switch_idle_session_model_core(
+            &self.turn_lifecycles,
+            &self.turn_locks,
+            &self.store,
+            session_id,
+            model_id,
+            expected_model_id,
+            expected_default_model_id,
+            self.evict_locked(session_id),
+        )
+        .await
+    }
+
     // ── High-level routing (called by app/commands) ──────────────────────
 
     /// Atomically switch the multi-agent resource policy: first occupy the
@@ -4091,6 +4171,68 @@ impl EnginePool {
             .await?
             .send_reserved_eval_message(content, policy, reservation)
             .await
+    }
+
+    /// 评测策略轮刻意不带专家快照/候选：评测度量的是被测策略本身，候选
+    /// 匹配属产品行为，混入会让评测结果与产品行为互相污染。预约由调用方
+    /// 持有:product runtime 要先预约成功、再登记 timing(turn 登记之后才有
+    /// 「登记了就必须收口」的义务),所以这里没有自带预约的入口。
+    #[cfg(any(feature = "benchmark-hooks", test))]
+    pub(crate) async fn send_admitted_eval_user_message(
+        &self,
+        session_id: &str,
+        content: String,
+        policy: &crate::features::assistant::product_runtime::eval_tool_policy::EvalTurnPolicy,
+        reservation: TurnReservation,
+    ) -> Result<()> {
+        let display_message = user_display_message(content.clone());
+        self.send_reserved_eval_user_message(
+            session_id,
+            content,
+            display_message,
+            policy,
+            reservation,
+        )
+        .await
+    }
+
+    /// Submit a turn whose slot the caller already reserved via
+    /// [`Self::reserve_turn`] (product runtime: reserve first, register the
+    /// timing turn second, then submit — an entry without its own reservation,
+    /// since the reservation must already exist when the timing turn is
+    /// registered).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn send_admitted_user_message(
+        &self,
+        session_id: &str,
+        content: String,
+        mode: AppMode,
+        restrict_tools_for_turn: bool,
+        reservation: TurnReservation,
+    ) -> Result<()> {
+        let display_message = user_display_message(content.clone());
+        let expert_snapshot = (self.store.mode_state(session_id).multi_agent
+            && self.swarm_mode_available(session_id))
+        .then(ExpertRosterSnapshot::capture);
+        // 基准轮与生产发送走同一匹配通道：这里 `content` 就是用户原文，
+        // 与生产 match_source 同源。传空候选会让模型在真实有匹配时收到
+        // 「无相关候选」的假话（候选行是快照的唯一下游）。评测策略轮
+        // 刻意不带专家材料，见 `send_admitted_eval_user_message`。
+        let expert_candidates = expert_snapshot
+            .as_ref()
+            .map(|snapshot| snapshot.available_role_lines(&content))
+            .unwrap_or_default();
+        self.send_reserved_user_message(
+            session_id,
+            content,
+            display_message,
+            mode,
+            restrict_tools_for_turn,
+            expert_snapshot,
+            expert_candidates,
+            reservation,
+        )
+        .await
     }
 
     /// Submit a previously admitted append operation. This is the entry point
@@ -4586,7 +4728,7 @@ impl EnginePool {
             // The window is ms-scale after create_session; every run owns a
             // fresh session, so nothing propagates to the next run.
             self.evict_locked(session_id).await;
-            crate::features::assistant::timing::start_turn(session_id);
+            let timing_turn_id = crate::features::assistant::timing::start_turn(session_id);
             let engine = match self
                 .get_or_spawn_with_policy(session_id, true, None)
                 .await
@@ -4624,7 +4766,9 @@ impl EnginePool {
                     cancel_requested: true,
                 });
             }
-            engine.send_scheduled_message(content, &profile).await?;
+            engine
+                .send_scheduled_message(content, &profile, &timing_turn_id)
+                .await?;
             wait_for_scheduled_terminal(
                 &mut turn_events,
                 &engine,
