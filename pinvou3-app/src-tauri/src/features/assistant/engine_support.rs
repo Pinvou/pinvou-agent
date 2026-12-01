@@ -649,6 +649,24 @@ mod desktop_notification_wiring_pins {
             arm.contains("deny_tool_call("),
             "the windowless arm must resolve the ask deterministically with a decline"
         );
+        // Round-34 review M5: the decline's id integrity was unobserved — a
+        // mutant decorating the captured id (`format!("{id}#bogus")`) passed
+        // every filtered run byte-identical, and a nacked decline parks the
+        // ask to the whole-task deadline (engine-side a stale id has no
+        // waiter). Pin the capture and the send VERBATIM so the decline can
+        // only carry the ask's own event id. A loop-level behavioral oracle
+        // (real pending ask + deny-ack differential) needs an upstream
+        // arming seam in CodeWhale (request_tool_approval is pub(super));
+        // until then these two lines are the strongest executable guard.
+        assert!(
+            arm.contains("let id_clone = id.clone();"),
+            "the decline must capture the ask's own event id verbatim — no \
+             re-derivation or decoration at the capture point (round-34 M5)"
+        );
+        assert!(
+            arm.contains("h.deny_tool_call(id_clone).await"),
+            "the decline send must pass the captured id verbatim (round-34 M5)"
+        );
         assert!(
             arm.contains("windowless host has no approval consumer"),
             "the decline must name its reason in the boot-lane log line"
@@ -694,6 +712,13 @@ mod desktop_notification_wiring_pins {
         assert!(
             arm.contains("cancel_user_input("),
             "the windowless typed-ask arm must resolve the ask deterministically with a cancel"
+        );
+        // Round-34 review M5: same id-integrity guard as the ApprovalRequired
+        // arm — the cancel must pass the event's own id verbatim; a decorated
+        // id nacks engine-side and the ask parks to the whole-task deadline.
+        assert!(
+            arm.contains("h.cancel_user_input(id).await"),
+            "the typed-ask cancel must pass the event id verbatim (round-34 M5)"
         );
         assert!(
             arm.contains("windowless host has no input consumer"),
