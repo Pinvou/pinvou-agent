@@ -669,11 +669,61 @@ test('BrowserCore tab commits marker, WebDriver bind, initial navigation, then p
   );
   assert.match(
     userCreate,
-    /\{HOST_BLANK_MARKER_TAB_PREFIX\}\{tab_token\}[\s\S]{0,900}bind_staged_native_target\([\s\S]{0,900}bind_target\([\s\S]{0,900}navigate_tab_after_bind\(/,
+    /\{HOST_BLANK_MARKER_TAB_PREFIX\}\{tab_token\}[\s\S]{0,900}bind_staged_native_target\([\s\S]{0,900}bind_target\([\s\S]{0,900}if from_popup \{[\s\S]{0,500}stage_popup_without_publication\([\s\S]{0,500}\} else \{\s*self\.native_surface\.lock\(\)\.navigate_tab_after_bind\(/,
   );
   assert.match(nativeHost, /staged_user_tabs: HashMap/);
   assert.match(nativeHost, /requires_automation_binding[\s\S]{0,240}capabilities\(\)\.agent_automation/);
   assert.match(nativeHost, /candidate\.publish\(\)/);
+});
+
+test('user popups stay hidden until a page commit or a download settles', () => {
+  // A direct file download never commits (PageLoadEvent::Started maps to
+  // didCommitNavigation / ContentLoading / LoadEvent::Committed on the three
+  // engines, none of which fire for a navigation converted to a download), so
+  // a download popup must never adopt a visible tab: it streams inside the
+  // hidden staged surface and the surface closes when the transfer settles.
+  assert.match(nativeHost, /staged_popup_tabs: HashMap<\(String, String\), StagedPopup>/);
+  assert.match(nativeHost, /const MAX_STAGED_POPUPS: usize = 8;/);
+  assert.match(nativeHost, /const STAGED_POPUP_VERDICT_TIMEOUT: Duration = Duration::from_secs\(15\);/);
+  const stagePopup = nativeHost.match(
+    /pub fn stage_popup_without_publication\([\s\S]*?\n    \}\n/,
+  );
+  assert.ok(stagePopup, 'host stages user popups without publication');
+  assert.match(stagePopup[0], /entry\.begin_external_navigation\(true\)/);
+  assert.match(stagePopup[0], /self\.staged_popup_tabs\.len\(\) >= MAX_STAGED_POPUPS/);
+  // Verdict watchdog: a popup without a verdict still becomes a plain tab
+  // after the bound (the pre-deferral behavior).
+  assert.match(stagePopup[0], /tokio::time::sleep\(STAGED_POPUP_VERDICT_TIMEOUT\)/);
+  assert.match(stagePopup[0], /publish_staged_popup_tab_if_page/);
+  // Publication requires a page verdict: a download-claimed popup never
+  // publishes, and the shared publication block drops every staging record.
+  assert.match(nativeHost, /pub fn publish_staged_popup_tab_if_page\(/);
+  const publishPopup = nativeHost.match(/pub fn publish_staged_popup_tab_if_page\(([\s\S]*?)\n    \}\n/);
+  assert.match(publishPopup[0], /popup\.hosting_download\)/);
+  assert.match(nativeHost, /fn publish_staged_user_tab\(/);
+  const publishShared = nativeHost.slice(
+    nativeHost.indexOf('fn publish_staged_user_tab('),
+    nativeHost.indexOf('pub fn stage_popup_without_publication('),
+  );
+  assert.match(publishShared, /self\.staged_tabs\.remove\(&staged_key\);\s*self\.staged_user_tabs\.remove\(&staged_key\);\s*self\.staged_popup_tabs\.remove\(&staged_key\);/);
+  assert.match(publishShared, /workspace\.tabs\.insert\(entry\.clone\(\)\)\?/);
+  // A page popup publishes on its first real commit, off the delegate thread.
+  const startedPin = nativeHost.match(
+    /PageLoadEvent::Started \{[\s\S]{0,2000}?publish_staged_popup_tab_if_page\(/,
+  );
+  assert.ok(startedPin, 'page commit publishes staged popups');
+  assert.match(
+    nativeHost,
+    /if !committed_navigation_publication\s*\.load\(std::sync::atomic::Ordering::SeqCst\)\s*\{\s*let popup_app = committed_navigation_app\.clone\(\);/,
+  );
+  // Download admission marks the popup so its watchdog can never publish a
+  // visible tab around a streaming transfer; settlement closes the surface.
+  assert.match(nativeHost, /pub fn note_staged_popup_download\(/);
+  assert.match(nativeHost, /pub fn settle_staged_popup_download\(/);
+  assert.match(
+    browserManager,
+    /pub\(crate\) fn note_staged_popup_download\(&self, label: &str, url: &str\) -> bool \{\s*self\.native_surface\s*\.lock\(\)\s*\.note_staged_popup_download\(Some\(label\), url\)\s*\}/,
+  );
 });
 
 test('every browser/mod.rs blank-tab marker references the shared const, never a hand-typed literal', () => {
@@ -960,7 +1010,10 @@ test('popup reuses only a fully begun lease and other popups become User-control
   assert.match(agentPopup, /ensure_hosted_caller_epoch_live\(/);
   assert.match(agentPopup, /authorize_popup_agent_operation\(retained\)/);
   assert.match(agentPopup, /commit_created_tab_for_agent\(/);
-  assert.match(browserManager, /create_native_bound_tab\(&app, browser_session_id, url, false\)/);
+  // User popups defer publication to the page-or-download verdict (from_popup
+  // flag); the toolbar path keeps immediate publication.
+  assert.match(browserManager, /create_native_bound_tab\(&app, browser_session_id, url, false, true\)/);
+  assert.match(browserManager, /create_native_bound_tab\(&app, browser_session_id, url, background, false\)/);
 });
 
 test('restore cancellation and orphan cleanup preserve data for existing sessions', () => {
@@ -1099,16 +1152,25 @@ test('embedded downloads stage privately and ask the user through a deferred OS 
   // The owning page is resolved from the webview label at event time and
   // falls back to the shown workspace: on Linux every download arrives
   // through the always-live download surface, so the label there is the
-  // surface's own and cannot name the requesting tab.
+  // surface's own and cannot name the requesting tab. Before the admission
+  // verdict, a staged page popup that turned out to be a download is marked
+  // (so its verdict watchdog can never publish a visible tab around a
+  // streaming transfer); both popup bookkeeping effects are spawned off the
+  // delegate — the native surface lock must never be taken inside a wry
+  // callback, where a parallel tab creation may be blocked on the UI thread
+  // holding it.
   assert.match(
     nativeHost,
-    /DownloadEvent::Requested \{ url, destination \} => \{\s*match downloads\.page_for_request\(webview\.label\(\)\) \{\s*Some\(page\) => downloads\.requested\(app, page, &url, destination\),\s*\/\/ No shown workspace[\s\S]{0,340}?None => \{\s*eprintln!\("\[browser\] Download denied: no shown workspace to attribute it to"\);\s*downloads\.note_refusal\(&url\);\s*false\s*\}\s*\}\s*\}/,
+    /DownloadEvent::Requested \{ url, destination \} => \{[\s\S]*?let popup_app = app\.clone\(\);\s*let popup_url = url\.to_string\(\);\s*let popup_label = webview\.label\(\)\.to_string\(\);\s*tauri::async_runtime::spawn\(async move \{\s*popup_app\s*\.state::<super::super::BrowserManager>\(\)\s*\.note_staged_popup_download\(&popup_label, &popup_url\);\s*\}\);\s*match downloads\.page_for_request\(webview\.label\(\)\) \{\s*Some\(page\) => downloads\.requested\(app, page, &url, destination\),\s*\/\/ No shown workspace[\s\S]{0,340}?None => \{\s*eprintln!\("\[browser\] Download denied: no shown workspace to attribute it to"\);\s*downloads\.note_refusal\(&url\);\s*false\s*\}\s*\}\s*\}/,
   );
   assert.doesNotMatch(downloadCallback[1], /download_session_id|download_tab_token/);
+  // The engine callback must not take the surface lock inline; the only
+  // BrowserManager access is inside the spawned effects above.
+  assert.doesNotMatch(downloadCallback[1], /native_surface/);
   assert.match(nativeHost, /app\.state::<super::super::BrowserDownloads>\(\)\.register_page\(\s*&label,\s*super::super::DownloadPage \{\s*session_id: session_id\.to_string\(\),\s*tab: tab_token\.to_string\(\),\s*\},\s*\);/);
   assert.match(
     nativeHost,
-    /DownloadEvent::Finished \{ url, path, success \} => \{\s*downloads\.finished\(app, &url, path\.as_deref\(\), success\);/,
+    /DownloadEvent::Finished \{ url, path, success \} => \{\s*downloads\.finished\(app, &url, path\.as_deref\(\), success\);\s*\/\/ The transfer settled[\s\S]{0,700}?settle_staged_popup_download\(&popup_label, &popup_url\);\s*\}\);\s*false\s*\}/,
   );
 
   // Linux: one never-closed download surface owns the single context-level
