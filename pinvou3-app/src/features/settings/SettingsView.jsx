@@ -50,7 +50,8 @@ import EndpointModelPicker from './endpoint-model-picker.jsx';
 import {
   ADD_ALL_BATCH_LIMIT,
   effectiveRouteKey,
-  modelDuplicationKey,
+  keysHit,
+  modelDuplicationKeys,
   normalizeDiscoveredRows,
   savedModelEffectiveRoute,
   savedModelKeys,
@@ -85,6 +86,17 @@ inFlightModelCreates.listed = new Set();
 // 裁定的交错(r11 对 stale 窗口镜像的否决在此不复发:代际 ≤ requestedSeq
 // 的观察仍不退休)。
 inFlightModelCreates.requestSeqByKey = new Map();
+// Round-35 review P2 (cross-form exact identity): committed bookings carry
+// their EXACT companion key so a byte-equal id from another form hits the
+// registry too (the local lane folds `MiXeD` to `mixed` — canonical-only
+// registry keys would let a custom `MiXeD` twin slip through). exactByKey
+// maps committed canonical key → exact companion for retirement cleanup.
+inFlightModelCreates.committedExact = new Set();
+inFlightModelCreates.exactByKey = new Map();
+// Dual-key candidates (modelDuplicationKeys) register/release/check as a set.
+const registerInFlightKeys = keys => { for (const k of keys) inFlightModelCreates.add(k); };
+const releaseInFlightKeys = keys => { for (const k of keys) inFlightModelCreates.delete(k); };
+const inFlightHits = keys => keysHit(keys, inFlightModelCreates);
 // 表单弹窗代数(复审 P2 r13:完成的保存关闭新弹窗):每次挂载自增,提交时
 // 捕获,完成时比对——被作废/取消的保存链的迟到成功不得关闭**当前**弹窗
 // (模块计数跨实例存活,实例级 ref做不到)。
@@ -476,10 +488,14 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
       // (链内 loadModels 是 upsert 后的读取,序号后发者胜);deferred(批量
       // 跳过刷新尾)与旧桥无裁定 = 照旧入簿只认 present。四个创建入口共用:
       // 表单保存、本地行、端点单行、批量循环。
-      const bookSaveOutcome = (key, outcome) => {
+      const bookSaveOutcome = (keys, outcome) => {
         if (outcome && outcome.refresh === 'ok' && outcome.models
-          && !savedModelKeys(outcome.models).has(key)) return;
-        onSaveCommitted(key, {
+          && keysHit(keys, savedModelKeys(outcome.models))) return;
+        // Primary = the lane-canonical key (modelDuplicationKeys inserts it
+        // first); the exact companion travels along for cross-form hits.
+        const [primary, exactKey] = [...keys];
+        onSaveCommitted(primary, {
+          exactKey: exactKey != null && exactKey === primary ? null : exactKey,
           // 缺席地板只给裁定 ok/failed(链跑过刷新尾);superseded(r10 复审
           // P2)与 deferred/旧桥一样 present-only——**地板授予 superseded 被
           // 活体证伪**:被作废窗口内镜像本身就是 upsert 前的旧世界,booking
@@ -996,29 +1012,29 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
         // 与本地行/表单保存互斥(复审 P2×2):本地保存待定时经正常界面操作
         // 切到端点行,同一 (model, base_url) 不得再落一次;注册表跨弹窗重开
         // 存活,重开后同样拒发。
-        const pickIdentity = modelDuplicationKey(row.id, baseUrl.trim(), effectiveRouteKey(endpointMode, preset), preset);
-        if (inFlightModelCreates.has(pickIdentity)) return;
+        const pickKeys = modelDuplicationKeys(row.id, baseUrl.trim(), effectiveRouteKey(endpointMode, preset), preset);
+        if (inFlightHits(pickKeys)) return;
         // Write-side mirror of the row's savedKeys (review P2 r7): the
         // frozen confirmed identities block the add too, so a stale or
         // programmatic dispatch cannot mint a second id behind the
         // disabled row. A real deletion thaws the mirror via its own
         // successful refresh and the identity becomes addable again.
-        if (inFlightModelCreates.listed.has(pickIdentity)) return;
+        if (keysHit(pickKeys, inFlightModelCreates.listed)) return;
         pickInFlightRef.current = true;
         setPickSavingModel(true);
-        inFlightModelCreates.add(pickIdentity);
+        registerInFlightKeys(pickKeys);
         try {
           const outcome = await onSave(buildEndpointModelPayload(row));
           // 已落库:进父层「已提交未确认」簿(r3 复审刷新失败分支);链尾裁定
           // 说身份已被删(刷新尾窗内)则不入簿(复审 P2×2,见 bookSaveOutcome)。
-          bookSaveOutcome(pickIdentity, outcome);
+          bookSaveOutcome(pickKeys, outcome);
           setEndpointAddResult({ ok: true, text: settingsCopy.addedCount(1) });
         } catch (e) {
           // 失败:picker 保持打开供重试,提示以 addNotice 就地透传(复审 M4)。
           setEndpointAddResult({ ok: false, text: settingsCopy.imageCapabilitySaveFailed(String(e && e.message ? e.message : e)) });
         }
         finally {
-          inFlightModelCreates.delete(pickIdentity);
+          releaseInFlightKeys(pickKeys);
           pickInFlightRef.current = false;
           setPickSavingModel(false);
           if (onInFlightRelease) onInFlightRelease();
@@ -1072,40 +1088,58 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
         // 循环内逐行查册+入册(复审 P2×2):确认弹窗挂着期间,另一入口(本地
         // 行/表单保存)可能已把快照里的某行落库——命中在途或已保存身份的行
         // 跳过,不重复落库;批量互查与单行入口共用同一册。
-        const batchIdentities = [];
+        const batchBookings = [];
         try {
           for (const row of addable) {
             // 快照 URL/preset(round-5 审 m1):循环期间改 URL 只影响下一轮,
             // 本批行永远落在确认时刻的端点上。
-            const rowIdentity = modelDuplicationKey(row.id, confirmBaseUrl, effectiveRouteKey(endpointMode, preset), preset);
+            const rowKeys = modelDuplicationKeys(row.id, confirmBaseUrl, effectiveRouteKey(endpointMode, preset), preset);
             // 复审 P2 r5:实时镜像(模块级 live listed set)是本行的权威——
             // 闭包三源停在首次 await 前,重开弹窗在本行等待期间落库的同一
-            // 身份只出现在实时镜像里。
-            if (inFlightModelCreates.has(rowIdentity) || inFlightModelCreates.listed.has(rowIdentity)
-              || inFlightModelCreates.committed.has(rowIdentity)
-              || endpointSavedKeys.has(rowIdentity) || pendingSavedKeys.has(rowIdentity)) continue;
-            inFlightModelCreates.add(rowIdentity);
-            batchIdentities.push(rowIdentity);
+            // 身份只出现在实时镜像里。双键查册(round-35 review P2):exact
+            // 与 lane-canonical 任一命中即跳过。
+            if (inFlightHits(rowKeys) || keysHit(rowKeys, inFlightModelCreates.listed)
+              || keysHit(rowKeys, inFlightModelCreates.committed) || keysHit(rowKeys, inFlightModelCreates.committedExact)
+              || keysHit(rowKeys, endpointSavedKeys) || keysHit(rowKeys, pendingSavedKeys)) continue;
+            registerInFlightKeys(rowKeys);
+            batchBookings.push({ keys: rowKeys, primary: [...rowKeys][0] });
             const outcome = await onSave(buildEndpointModelPayload(row, { baseUrl: confirmBaseUrl, preset: confirmPreset }), batchReloadAvailable ? { deferRefresh: true } : undefined);
             // 已落库:进父层「已提交未确认」簿——若收尾的统一刷新失败,身份仍被拦。
             // deferred 簿键无缺席地板只认 present;回退路径(老桥无统一刷新)
             // 跑全链,裁定照常生效(复审 P2×2,见 bookSaveOutcome)。
-            bookSaveOutcome(rowIdentity, outcome);
+            bookSaveOutcome(rowKeys, outcome);
             added += 1;
           }
           if (batchReloadAvailable) await bridge.models.reloadSavedModels();
+          // 收尾刷新即缺席权威(round-35 review P2):统一刷新是本批所有
+          // upsert 之后的读取,此后任何成功列表缺席的预订键都是确认删除
+          // ——授予缺席地板(与保存链的 absentRetirable 同一不变式)。
+          // 刷新失败(下方 catch)时保持 present-only,结局不确定不授权。
+          for (const booking of batchBookings) {
+            if (inFlightModelCreates.committed.has(booking.primary)) {
+              inFlightModelCreates.absentRetirable.add(booking.primary);
+            }
+          }
           setEndpointAddResult({ ok: true, text: settingsCopy.addedCount(added) });
           setEndpointPickerOpen(false);
         } catch (e) {
           if (batchReloadAvailable) {
-            try { await bridge.models.reloadSavedModels(); } catch { /* best-effort: keep the save error visible */ }
+            try {
+              await bridge.models.reloadSavedModels();
+              // 失败路径的补刷新同为 upsert 后读取,成功即授予缺席地板。
+              for (const booking of batchBookings) {
+                if (inFlightModelCreates.committed.has(booking.primary)) {
+                  inFlightModelCreates.absentRetirable.add(booking.primary);
+                }
+              }
+            } catch { /* best-effort: keep the save error visible */ }
           }
           // 中途失败:已落库的前缀行保留,picker 保持打开并就地透传失败原因
           // (表单状态行在遮罩下方不可见,复审 M4)。
           setEndpointAddResult({ ok: false, text: settingsCopy.imageCapabilitySaveFailed(String(e && e.message ? e.message : e)) });
         }
         finally {
-          for (const rowIdentity of batchIdentities) inFlightModelCreates.delete(rowIdentity);
+          for (const booking of batchBookings) releaseInFlightKeys(booking.keys);
           addAllInFlightRef.current = false;
           setAddingAllModels(false); setAddAllModelsConfirm(null);
           if (onInFlightRelease) onInFlightRelease();
@@ -1246,8 +1280,8 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
         // 在途身份互斥(复审 P2×2):端点单行/批量或本地行添加在飞且身份相同
         // 时,本入口直接拒发——弹窗重开后 ref 全部清零,只有模块级注册表还
         // 记得这笔在途创建。
-        const formIdentity = modelDuplicationKey(model.trim(), baseUrl.trim(), effectiveRouteKey(endpointMode, preset), preset);
-        if (inFlightModelCreates.has(formIdentity)) return;
+        const formKeys = modelDuplicationKeys(model.trim(), baseUrl.trim(), effectiveRouteKey(endpointMode, preset), preset);
+        if (inFlightHits(formKeys)) return;
         const id = initial.__new ? makeModelId() : initial.id;
         const contextTokens = Number(contextWindow);
         const outputTokens = Number(maxOutput);
@@ -1262,7 +1296,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
           : (!noAuthActive && apiKey.trim() ? apiKey.trim() : '');
         setSavingModel(true);
         setSaveError('');
-        inFlightModelCreates.add(formIdentity);
+        registerInFlightKeys(formKeys);
         try {
           // Edit intent rides with the save (review P2): `!initial.__new`
           // means the user is editing an explicitly selected existing
@@ -1293,7 +1327,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
           // 已落库:进父层「已提交未确认」簿(r3 复审刷新失败分支)——桥内刷新链
           // 若吞掉 list_models 失败,身份仍被拦,直到列表真正确认它;链尾裁定
           // 说身份已被删(刷新尾窗内)则不入簿(复审 P2×2,见 bookSaveOutcome)。
-          bookSaveOutcome(formIdentity, outcome);
+          bookSaveOutcome(formKeys, outcome);
           // 关闭绑定到提交弹窗(复审 P2 r13):保存链可以比弹窗活得长(用户
           // 可在在飞窗口取消/重开另一个模型)——只有本弹窗仍是当前弹窗时
           // 才收起;迟到的成功不得清掉当前编辑器的草稿。簿记(bookSaveOutcome)
@@ -1303,7 +1337,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
           // 保存失败(连接/写盘错误):保持弹窗并给行内提示,不丢弃表单输入。
           setSaveError(String(e && e.message ? e.message : e));
         } finally {
-          inFlightModelCreates.delete(formIdentity);
+          releaseInFlightKeys(formKeys);
           setSavingModel(false);
           // 释放可见性(r13 复审 P3):提交实例可能已卸载(在飞窗口取消),
           // setSavingModel 是死实例上的空操作——模块簿的释放必须借父层
@@ -1411,17 +1445,17 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
         if (localAddInFlightRef.current || savingModel || pickInFlightRef.current || addingAllModels || addAllModelsConfirm) return;
         // 同一身份的创建已在途(端点单行/批量/表单保存,或弹窗重开前的旧
         // 入口)时拒发——模块级注册表跨重开存活(复审 P2×2)。
-        const rowIdentity = modelDuplicationKey(row.model, row.base_url, undefined, row.preset);
-        if (inFlightModelCreates.has(rowIdentity)) return;
+        const rowKeys = modelDuplicationKeys(row.model, row.base_url, undefined, row.preset);
+        if (inFlightHits(rowKeys)) return;
         localAddInFlightRef.current = true;
-        inFlightModelCreates.add(rowIdentity);
+        registerInFlightKeys(rowKeys);
         setLocalAddBusyKey(row.key);
         setLocalAddError('');
         try {
           const outcome = await onSave(buildLocalModelPayload(row));
           // 已落库:进父层「已提交未确认」簿(r3 复审刷新失败分支);链尾裁定
           // 说身份已被删(刷新尾窗内)则不入簿(复审 P2×2,见 bookSaveOutcome)。
-          bookSaveOutcome(rowIdentity, outcome);
+          bookSaveOutcome(rowKeys, outcome);
         } catch (error) {
           // Same shape as doSave (keep the modal open, drop nothing), but the
           // message goes to THIS picker view: saveError renders only in the
@@ -1430,7 +1464,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
           setLocalAddError(String(error && error.message ? error.message : error));
         } finally {
           localAddInFlightRef.current = false;
-          inFlightModelCreates.delete(rowIdentity);
+          releaseInFlightKeys(rowKeys);
           setLocalAddBusyKey(null);
           if (onInFlightRelease) onInFlightRelease();
         }
@@ -1770,11 +1804,12 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
                   // deliberately not memoized (React Compiler early-return
                   // structure constraint; rebuilding the key set is
                   // sub-millisecond).
-                  const rowKey = modelDuplicationKey(row.model, row.base_url, undefined, row.preset);
+                  const rowKeys = modelDuplicationKeys(row.model, row.base_url, undefined, row.preset);
                   // 在途身份(任一入口,跨弹窗重开)与已保存同等禁行(复审 P2×2):
-                  // 保存待定时旧列表不得把同一身份显示成可添加。
-                  const rowSaved = endpointSavedKeys.has(rowKey) || inFlightModelCreates.has(rowKey) || pendingSavedKeys.has(rowKey)
-                    || (inFlightModelCreates.listed && inFlightModelCreates.listed.has(rowKey));
+                  // 保存待定时旧列表不得把同一身份显示成可添加。双键查册
+                  // (round-35 review P2):exact 与 lane-canonical 任一命中即禁行。
+                  const rowSaved = keysHit(rowKeys, endpointSavedKeys) || inFlightHits(rowKeys) || keysHit(rowKeys, pendingSavedKeys)
+                    || (inFlightModelCreates.listed && keysHit(rowKeys, inFlightModelCreates.listed));
                   return (
                     <LocalModelRow key={row.key} row={row} saved={rowSaved} busyAny={localAddBusyKey}
                       settingsCopy={settingsCopy} actionClass={actionClass} mutedText={mutedText}
@@ -1830,7 +1865,12 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
       // effect 出册已列身份)。旧实现读只增不减的 justSavedKeys,列表确认后
       // 用户删除身份,过滤器把旧键复活成 pending——同身份从此加不回,提示还
       // 谎称"已存在"(活体复现见 ⑦.8)。模块簿在确认时出册,删除后无从复活。
-      const pendingSavedKeys = new Set([...inFlightModelCreates.committed].filter(key => !endpointSavedKeys.has(key)));
+      const pendingSavedKeys = new Set();
+      for (const key of inFlightModelCreates.committed) {
+        if (!endpointSavedKeys.has(key)) pendingSavedKeys.add(key);
+        const exact = inFlightModelCreates.exactByKey.get(key);
+        if (exact != null && !endpointSavedKeys.has(exact)) pendingSavedKeys.add(exact);
+      }
       // The save button joins the same identity contract (spec §2.6: model id
       // + base_url). The endpoint list's per-row and add-all adds already
       // dedupe by it; the form save was the one path that never checked —
@@ -1848,7 +1888,8 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
       // The form's effective route is part of the identity (review P2): a
       // gateway can serve the same model at the same base URL under both
       // protocols, so the saved-key set and the form key must carry it.
-      const formIdentityKey = modelDuplicationKey(model.trim(), baseUrl.trim(), effectiveRouteKey(endpointMode, preset), preset);
+      const formKeys = modelDuplicationKeys(model.trim(), baseUrl.trim(), effectiveRouteKey(endpointMode, preset), preset);
+      const keySetsEqual = (a, b) => a.size === b.size && [...a].every(k => b.has(k));
       // Read-failure freeze (review P2): the empty list must not retract
       // confirmed identities — the effect above skips the mirror refresh,
       // and this form-level check folds the frozen mirror in so the same
@@ -1857,7 +1898,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
       // part excludes by id; the frozen mirror only carries keys, so the
       // exclusion uses initial's identity key). Create mode has no
       // initial.id, so nothing is excluded.
-      const editingSavedKey = initial && initial.id ? modelDuplicationKey(initial.model, initial.base_url, savedModelEffectiveRoute(initial), initial.preset) : null;
+      const editingKeys = initial && initial.id ? modelDuplicationKeys(initial.model, initial.base_url, savedModelEffectiveRoute(initial), initial.preset) : null;
       const frozenListed = inFlightModelCreates.listed;
       // Identity-unchanged edits are exempt from the saved-key arm (review
       // P2: a legacy duplicate pair blocked in-place edits): when the form
@@ -1867,13 +1908,13 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
       // id in place), so a pre-existing twin must not force the dedupe
       // hint. Identity-CHANGING edits on a twin still hit the arm (the
       // resulting key would join the twin's slot = a new duplicate).
-      const editIdentityUnchanged = !!editingSavedKey && formIdentityKey === editingSavedKey;
-      const duplicateSaved = (!editIdentityUnchanged && formSavedKeys.has(formIdentityKey)) || pendingSavedKeys.has(formIdentityKey)
-        || (formIdentityKey !== editingSavedKey && !!frozenListed && frozenListed.has(formIdentityKey));
+      const editIdentityUnchanged = !!editingKeys && keySetsEqual(formKeys, editingKeys);
+      const duplicateSaved = (!editIdentityUnchanged && keysHit(formKeys, formSavedKeys)) || keysHit(formKeys, pendingSavedKeys)
+        || (!editIdentityUnchanged && !!frozenListed && keysHit(formKeys, frozenListed));
       // 按钮态与 doSave 的守卫同口径(r4 复审 MINOR):同身份在途(注册表,
       // 跨弹窗重开存活)或本地行添加挂起时守卫会静默吞掉点击——按钮不得在
       // 这些窗口里看起来可点。
-      const saveBlockedInFlight = inFlightModelCreates.has(formIdentityKey) || !!localAddBusyKey;
+      const saveBlockedInFlight = inFlightHits(formKeys) || !!localAddBusyKey;
       // 老版本桌面/被拒 web 白名单下 bridge.models.probeEndpointModels 不存在:
       // 探活禁用按钮并给 title 提示(与 testImageInputCapability 同款惯例)。
       const probeEndpointModelsAvailable = !!(bridge.available && typeof bridge.models.probeEndpointModels === 'function');
@@ -3470,7 +3511,8 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
           // absence is a confirmed deletion and the reservation releases.
           // Observations at or below the booked seq stay without evidence —
           // the r11 stale-window objection does not recur.
-          if (!listed.has(key) && !inFlightModelCreates.absentRetirable.has(key)) {
+          const exactKey = inFlightModelCreates.exactByKey.get(key);
+          if (!listed.has(key) && !(exactKey != null && listed.has(exactKey)) && !inFlightModelCreates.absentRetirable.has(key)) {
             const bookedSeq = inFlightModelCreates.requestSeqByKey.get(key);
             // 活体证据从 bridge facade 读(bs.models 是状态切片,不含函数);
             // bridge 与 saveModel 的裁定同源(共享闭包),读到的就是链尾升级
@@ -3481,6 +3523,10 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
             if (!(liveEvidence && bookedSeq != null && liveEvidence.seq > bookedSeq)) continue;
           }
           inFlightModelCreates.committed.delete(key);
+          if (exactKey != null) {
+            inFlightModelCreates.committedExact.delete(exactKey);
+            inFlightModelCreates.exactByKey.delete(key);
+          }
           inFlightModelCreates.absentRetirable.delete(key);
           inFlightModelCreates.requestSeqByKey.delete(key);
           retired = true;
@@ -3499,6 +3545,13 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
         // committed——刷新失败(loadModels 吞错清列表)时实时镜像与冻结快照
         // 里都没有该身份,这里不记,循环就会对同一身份再落一个 id。
         inFlightModelCreates.committed.add(key);
+        // Round-35 review P2: the exact companion joins the registry so a
+        // byte-equal id from another form hits the committed guard too
+        // (the local lane's canonical key folds the case away).
+        if (opts && opts.exactKey) {
+          inFlightModelCreates.committedExact.add(opts.exactKey);
+          inFlightModelCreates.exactByKey.set(key, opts.exactKey);
+        }
         // 缺席退休地板只给链跑过刷新尾的簿键(裁定 ok/failed);deferred
         // 批量簿键无地板,只认 present(见镜像 effect 注释)。
         if (opts && opts.absentRetirable) inFlightModelCreates.absentRetirable.add(key);

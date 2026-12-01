@@ -67,6 +67,26 @@ pub(crate) fn canonical_model_id(model: &str, preset: ModelPreset) -> String {
     trimmed.to_owned()
 }
 
+/// 双线身份比较（review P2 round-35，跨表单精确同一性）：端点+路由一致
+/// 的前提下，精确字节相等即同一配置——Local `MiXeD` 与 custom `MiXeD` 是
+/// 同一 wire ID 的同一落点（同 URL 同路由），无论表单都算一条；否则仅当
+/// 两侧都是本地家族时按 lane 规范线（大小写 + 一层 `:latest`）折叠——
+/// custom 的 `Foo`/`foo` 大小写变体与跨表单的 `llama3`(local)/`LLAMA3`
+/// (custom) 保持各自独立。
+pub(crate) fn identity_ids_conflict(
+    a_model: &str,
+    a_preset: ModelPreset,
+    b_model: &str,
+    b_preset: ModelPreset,
+) -> bool {
+    if a_model.trim() == b_model.trim() {
+        return true;
+    }
+    a_preset == ModelPreset::LocalVllm
+        && b_preset == ModelPreset::LocalVllm
+        && canonical_model_id(a_model, a_preset) == canonical_model_id(b_model, b_preset)
+}
+
 pub(crate) fn strip_chat_completions_suffix(value: &str) -> String {
     // 幂等折叠（review P2，三重后缀证人）：归一化在多个阶段各跑一次
     // （save_model_inner 的 normalize_model_record、upsert_model 的记录

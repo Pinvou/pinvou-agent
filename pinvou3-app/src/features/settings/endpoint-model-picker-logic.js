@@ -223,10 +223,56 @@ export function modelDuplicationKey(modelId, baseUrl, route, preset) {
 }
 
 /**
+ * EXACT key: byte-equal wire id at the same endpoint and route. Cross-form
+ * guarantee (round-35 review P2): the SAME wire id spelled identically is
+ * ONE configuration even across forms — a Local `MiXeD` and an OpenAI
+ * Compatible `MiXeD` at the same endpoint/route are the same model+route
+ * identity (the native resolver/upsert treat them as one), so the manual
+ * guard must block the second save even though the lane folds differ.
+ */
+export function exactModelKey(modelId, baseUrl, route) {
+  const id = (modelId || '').trim();
+  const routeKey = (route || '').trim().toLowerCase();
+  return `${id}\n${normalizeBaseUrlKey(baseUrl)}\n${routeKey}`;
+}
+
+/**
+ * BOTH identity keys for one candidate/record (round-35 review P2): the
+ * lane-canonical key (modelDuplicationKey — local case/:latest aliases fold,
+ * custom stays exact) AND the exact key. Two configurations collide iff
+ * their endpoint+route match AND (ids are byte-equal OR both sides are the
+ * local family and their canonical ids fold together) — expressed as: the
+ * key sets intersect. This preserves the scoped custom case variants
+ * (`Foo` vs `foo` custom stays two records) while closing the cross-form
+ * exact duplicate.
+ * @returns {Set<string>} One or two keys (deduped when they coincide).
+ */
+export function modelDuplicationKeys(modelId, baseUrl, route, preset) {
+  const canonical = modelDuplicationKey(modelId, baseUrl, route, preset);
+  const exact = exactModelKey(modelId, baseUrl, route);
+  return new Set(exact === canonical ? [canonical] : [canonical, exact]);
+}
+
+/**
+ * Whether ANY of the candidate's identity keys is present in the key set.
+ * @param {Set<string>} keys Keys from modelDuplicationKeys.
+ * @param {Set<string>} keySet Saved/registered key set (carries both keys per record).
+ * @returns {boolean}
+ */
+export function keysHit(keys, keySet) {
+  if (!(keys instanceof Set) || !(keySet instanceof Set)) return false;
+  for (const key of keys) {
+    if (keySet.has(key)) return true;
+  }
+  return false;
+}
+
+/**
  * Key set of already-saved models, used to tag/disable picker rows and to
  * dedupe the "add all" batch.
  * @param {Array<{model?: string, id?: string, base_url?: string, endpoint_mode?: string|null, preset?: string|null}>} savedModels SavedModel records.
- * @returns {Set<string>} Keys as produced by modelDuplicationKey.
+ * @returns {Set<string>} BOTH keys per record (exact + lane-canonical,
+ *   round-35 review P2) as produced by modelDuplicationKeys.
  */
 export function savedModelKeys(savedModels) {
   const keys = new Set();
@@ -234,7 +280,9 @@ export function savedModelKeys(savedModels) {
     if (!model) continue;
     const wireId = model.model || model.id;
     if (!wireId) continue;
-    keys.add(modelDuplicationKey(wireId, model.base_url, savedModelEffectiveRoute(model), model.preset));
+    for (const key of modelDuplicationKeys(wireId, model.base_url, savedModelEffectiveRoute(model), model.preset)) {
+      keys.add(key);
+    }
   }
   return keys;
 }
@@ -309,12 +357,12 @@ export function splitBatchAdd(rows, savedKeys, baseUrl, route = '', preset = '',
   let duplicates = 0;
   for (const row of all) {
     if (!row || !row.id) continue;
-    const key = modelDuplicationKey(row.id, baseUrl, route, preset);
-    if (saved.has(key) || seenInBatch.has(key)) {
+    const keys = modelDuplicationKeys(row.id, baseUrl, route, preset);
+    if (keysHit(keys, saved) || keysHit(keys, seenInBatch)) {
       duplicates += 1;
       continue;
     }
-    seenInBatch.add(key);
+    for (const key of keys) seenInBatch.add(key);
     unique.push(row);
   }
   return {

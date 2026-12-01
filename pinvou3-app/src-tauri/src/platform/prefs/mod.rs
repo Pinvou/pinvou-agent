@@ -332,7 +332,7 @@ pub use model::{
     ModelPreset,
 };
 use model::{
-    canonical_model_id, canonical_url_key, identify_coding_plan_endpoint,
+    canonical_url_key, identify_coding_plan_endpoint, identity_ids_conflict,
     migrated_minimax_base_url, strip_chat_completions_suffix,
 };
 
@@ -1978,12 +1978,12 @@ impl UserPrefs {
             *existing = m;
             return Ok(id);
         }
-        let m_model = canonical_model_id(&m.model, m.preset);
         let m_url = canonical_url_key(&m.base_url);
         if self.advanced.saved_models.iter().any(|x| {
-            let x_model = canonical_model_id(&x.model, x.preset);
             let x_url = canonical_url_key(&x.base_url);
-            x_model == m_model && x_url == m_url && x.effective_route() == m.effective_route()
+            identity_ids_conflict(&m.model, m.preset, &x.model, x.preset)
+                && x_url == m_url
+                && x.effective_route() == m.effective_route()
         }) {
             return Err(format!(
                 "a model with the same name and endpoint already exists: {} at {}",
@@ -2018,20 +2018,20 @@ impl UserPrefs {
         base_url: &str,
         route: Option<&str>,
     ) -> Option<String> {
-        let m_model = canonical_model_id(model, preset);
         let m_url = canonical_url_key(base_url);
         self.advanced
             .saved_models
             .iter()
             .find(|x| {
-                let x_model = canonical_model_id(&x.model, x.preset);
                 let x_url = canonical_url_key(&x.base_url);
                 // The effective WIRE route is part of the identity (review
                 // P2; preset-derived since r10): a gateway can serve the same
                 // model at the same base URL under Chat and Responses wires,
                 // and both custom presets leave endpoint_mode empty — the
-                // route derives from endpoint_mode else the preset.
-                x_model == m_model
+                // route derives from endpoint_mode else the preset. The id
+                // comparison is the round-35 dual line: exact bytes across
+                // forms, lane fold within the local family.
+                identity_ids_conflict(model, preset, &x.model, x.preset)
                     && x_url == m_url
                     && x.effective_route().as_str() == route.unwrap_or("")
             })
@@ -2049,24 +2049,26 @@ impl UserPrefs {
         new_record: &SavedModel,
     ) -> bool {
         let identity_changed = {
-            let old_model = canonical_model_id(&old_record.model, old_record.preset);
-            let new_model = canonical_model_id(&new_record.model, new_record.preset);
-            old_model != new_model
-                || canonical_url_key(&old_record.base_url)
-                    != canonical_url_key(&new_record.base_url)
+            // Round-35 dual line: the edit changes identity iff the two
+            // records do NOT conflict (same triple ⇒ unchanged, whether by
+            // exact bytes or by a local-family fold).
+            !identity_ids_conflict(
+                &old_record.model,
+                old_record.preset,
+                &new_record.model,
+                new_record.preset,
+            ) || canonical_url_key(&old_record.base_url) != canonical_url_key(&new_record.base_url)
                 || old_record.effective_route() != new_record.effective_route()
         };
         if !identity_changed {
             return false;
         }
-        let new_model = canonical_model_id(&new_record.model, new_record.preset);
         let new_url = canonical_url_key(&new_record.base_url);
         let new_route = new_record.effective_route();
         self.advanced.saved_models.iter().any(|x| {
             x.id != exclude_id && {
-                let x_model = canonical_model_id(&x.model, x.preset);
                 let x_url = canonical_url_key(&x.base_url);
-                x_model == new_model
+                identity_ids_conflict(&new_record.model, new_record.preset, &x.model, x.preset)
                     && x_url == new_url
                     && x.effective_route().as_str() == new_route
             }
@@ -2087,6 +2089,7 @@ mod tests {
     use super::*;
     use crate::platform::credential_store::MemoryCredentialStore;
     use crate::platform::paths::tests::ENV_LOCK;
+    use crate::platform::prefs::model::canonical_model_id;
     use crate::platform::test_support::with_temp_home;
 
     /// Keyring stand-in shared by the fallback-miss pins below: `get` always
@@ -2510,6 +2513,78 @@ mod tests {
                 .as_deref(),
             Some("local-case-a"),
             "the local family folds the case twin (alias comparison scoped to the provider contract)"
+        );
+    }
+
+    /// 跨表单精确同一性（review P2 round-35，zhuowp/J 双重确认）：Local
+    /// `MiXeD` 与 custom `MiXeD` 在同端点同路由是同一 wire ID 的同一落点
+    /// ——resolve 必须命中、upsert 必须拒绝；custom 大小写变体与跨表单的
+    /// local/custom 大小写不同对保持各自独立（fix17 契约不回退）。
+    #[test]
+    fn cross_form_exact_ids_conflict_but_case_variants_stay_distinct() {
+        let mut prefs = UserPrefs::default();
+        prefs.advanced.saved_models.clear();
+        let mut local = saved_record("form-local", "MiXeD", "https://registry.test/v1");
+        local.preset = ModelPreset::LocalVllm;
+        let _ = prefs
+            .upsert_model(local)
+            .expect("the local mixed-case id lands");
+
+        // Custom form, SAME exact bytes, same endpoint, default Chat route:
+        // the resolver must cross the forms (the local lane folds the case
+        // away; the exact line does not) and the upsert must refuse.
+        let mut custom = saved_record("form-custom", "MiXeD", "https://registry.test/v1");
+        custom.preset = ModelPreset::OpenaiCompatible;
+        assert_eq!(
+            prefs
+                .resolve_model_identity(
+                    &custom.model,
+                    custom.preset,
+                    &custom.base_url,
+                    Some(&custom.effective_route()),
+                )
+                .as_deref(),
+            Some("form-local"),
+            "the exact same wire id resolves across forms"
+        );
+        assert!(
+            prefs.upsert_model(custom).is_err(),
+            "the exact same wire id at the same endpoint/route cannot persist twice"
+        );
+
+        // Case-DISTINCT across forms stays distinct (fix17 contract): local
+        // llama3 vs custom LLAMA3 do not cross.
+        let mut local_bare = saved_record("form-local-2", "llama3", "https://registry.test/v1");
+        local_bare.preset = ModelPreset::LocalVllm;
+        let _ = prefs.upsert_model(local_bare);
+        let mut custom_case = saved_record("form-custom-2", "LLAMA3", "https://registry.test/v1");
+        custom_case.preset = ModelPreset::OpenaiCompatible;
+        assert!(
+            prefs
+                .resolve_model_identity(
+                    &custom_case.model,
+                    custom_case.preset,
+                    &custom_case.base_url,
+                    Some(&custom_case.effective_route()),
+                )
+                .is_none(),
+            "a case-distinct custom id must not resolve onto the local record"
+        );
+        assert!(prefs.upsert_model(custom_case).is_ok());
+
+        // Custom case twins stay distinct through the dual line.
+        let mut custom_twin = saved_record("form-custom-3", "llama3", "https://registry.test/v1");
+        custom_twin.preset = ModelPreset::OpenaiCompatible;
+        assert!(
+            prefs.upsert_model(custom_twin).is_err(),
+            "exact twin conflicts"
+        );
+        let mut custom_variant =
+            saved_record("form-custom-4", "LLaMA3", "https://registry.test/v1");
+        custom_variant.preset = ModelPreset::OpenaiCompatible;
+        assert!(
+            prefs.upsert_model(custom_variant).is_ok(),
+            "custom case variants keep exact bytes"
         );
     }
 
