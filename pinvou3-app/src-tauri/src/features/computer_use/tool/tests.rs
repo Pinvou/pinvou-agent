@@ -1785,6 +1785,26 @@ async fn launch_form_contract_is_pinned_in_the_text() {
         "the example must be a path that EXISTS on stock macOS (in-box apps \
          live on the sealed system volume, not /Applications): {program}"
     );
+    // Each location clause pinned as a distinct phrase ("/Applications" is
+    // a substring of "/System/Applications", so a combined contains-check
+    // could never catch a dropped clause):
+    assert!(
+        program.contains("in-box apps live in /System/Applications"),
+        "the schema must disclose where in-box apps actually live: {program}"
+    );
+    assert!(
+        program.contains("the system tools in /System/Applications/Utilities"),
+        "the schema must disclose the Utilities subfolder: {program}"
+    );
+    assert!(
+        program.contains("user-installed apps in /Applications"),
+        "the schema must disclose the user install location: {program}"
+    );
+    assert!(
+        program.contains("on macOS pass the FULL path to a .app bundle"),
+        "the rule must scope the bundle form to macOS (elsewhere a bare \
+         name is the legitimate form): {program}"
+    );
     assert!(
         program.contains("never pass the `open` launcher itself"),
         "the launcher-as-program trap must be forbidden in the schema: {program}"
@@ -1805,6 +1825,12 @@ async fn launch_form_contract_is_pinned_in_the_text() {
         program.contains("the launch flow relocates its window into the virtual display"),
         "the schema must attribute the relocation to the launch flow (a \
          best-effort move, not an unconditional outcome): {program}"
+    );
+    assert!(
+        program.contains("on a best-effort basis"),
+        "the relocation must be disclosed as best-effort, not an \
+         unconditional outcome (the AX move can fail and leave the window \
+         on the user's desktop): {program}"
     );
     assert!(
         program.contains("Elsewhere: a bare executable name"),
