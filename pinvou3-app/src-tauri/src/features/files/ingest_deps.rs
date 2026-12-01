@@ -205,7 +205,13 @@ pub(super) fn archive_tool_command() -> Command {
 }
 
 pub(super) fn libreoffice_tool_command() -> Command {
-    crate::platform::process::HiddenCommand::new(crate::platform::os::libreoffice_tool_path())
+    let mut command =
+        crate::platform::process::HiddenCommand::new(crate::platform::os::libreoffice_tool_path());
+    // macOS: soffice 携带的 fontconfig 定位不到默认配置前缀（/usr/local/etc/fonts
+    // 不存在），只能看到自带西文字体，CJK 字形在 PDF 导出里整段丢失。平台适配器
+    // 生成自包含配置并经 FONTCONFIG_FILE 注入；其他平台返回空、不加任何环境。
+    command.envs(crate::platform::os::libreoffice_fontconfig_env());
+    command
 }
 
 pub(super) fn libreoffice_user_installation_arg(profile_dir: &Path) -> Result<String, String> {
@@ -360,6 +366,108 @@ mod tests {
             .expect("file URL");
         assert!(arg.starts_with("-env:UserInstallation=file://"));
         assert!(arg.ends_with("profile%20dir"));
+    }
+
+    /// soffice 转换命令必须携带平台字体枚举环境：macOS 注入 `FONTCONFIG_FILE`
+    ///（headless fontconfig 定位不到默认配置前缀时的修复通道），其他平台不加
+    /// 任何环境。误删注入会让 CJK 预览退回整段丢字状态。
+    #[test]
+    fn libreoffice_command_carries_platform_fontconfig_env() {
+        let command = libreoffice_tool_command();
+        let mut injected: Vec<(String, String)> = command
+            .get_envs()
+            .filter_map(|(key, value)| {
+                value.map(|value| {
+                    (
+                        key.to_string_lossy().into_owned(),
+                        value.to_string_lossy().into_owned(),
+                    )
+                })
+            })
+            .collect();
+        injected.sort();
+        let expected = crate::platform::os::libreoffice_fontconfig_env();
+        assert_eq!(injected, expected, "soffice 命令环境必须与平台适配器一致");
+    }
+
+    /// 端到端红绿（需要本机安装 LibreOffice，CI 跳过）：经生产命令构建器把一份
+    /// 指定中文字体的 fodt 转 PDF，嵌入字体必须出现 CJK 家族。fontconfig 注入
+    /// 被移除时此测试变红（只嵌入自带西文字体、CJK 字形整段丢失）。
+    #[test]
+    #[ignore = "需要 libreoffice"]
+    fn libreoffice_pdf_export_embeds_cjk_font_for_cjk_text() {
+        if !system_tools().libreoffice {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let fodt = dir.path().join("cjk-probe.fodt");
+        std::fs::write(
+            &fodt,
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<office:document xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:fo="urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0" xmlns:svg="urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0" office:version="1.2" office:mimetype="application/vnd.oasis.opendocument.text">
+  <office:font-face-decls>
+    <style:font-face style:name="PingFang SC" svg:font-family="'PingFang SC'"/>
+  </office:font-face-decls>
+  <office:automatic-styles>
+    <style:style style:name="P1" style:family="paragraph">
+      <style:text-properties style:font-name="PingFang SC" fo:font-size="36pt"/>
+    </style:style>
+  </office:automatic-styles>
+  <office:body>
+    <office:text>
+      <text:p text:style-name="P1">中文渲染回归测试</text:p>
+    </office:text>
+  </office:body>
+</office:document>
+"#,
+        )
+        .unwrap();
+        let pdf_bytes =
+            run_libreoffice_convert(&fodt, "pdf", "pinvou3-cjk-probe", "转换失败", |tmpdir| {
+                let pdf = std::fs::read_dir(tmpdir)
+                    .unwrap()
+                    .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+                    .find(|path| path.extension().and_then(|ext| ext.to_str()) == Some("pdf"))
+                    .expect("LibreOffice 未产出 PDF");
+                Ok(std::fs::read(pdf).expect("读取 PDF"))
+            })
+            .expect("soffice 转换应成功");
+        // 嵌入字体的 BaseFont 名以 ASCII 出现在 PDF 字节里；白名单覆盖 macOS
+        // 系统中文字体与常见 Linux CJK 字体。字体名（如 STSongti）不必与请求的
+        // PingFang 一致——修复点是「能枚举到任意系统 CJK 字体」。
+        const CJK_FONT_MARKERS: &[&str] = &[
+            "PingFang",
+            "Hiragino",
+            "Heiti",
+            "STHeiti",
+            "Songti",
+            "STSong",
+            "Kaiti",
+            "STKaiti",
+            "SimSun",
+            "SimHei",
+            "NSimSun",
+            "Microsoft YaHei",
+            "NotoSansCJK",
+            "NotoSerifCJK",
+            "Noto Sans CJK",
+            "Noto Serif CJK",
+            "SourceHan",
+            "Source Han",
+            "WenQuanYi",
+            "Arial Unicode",
+            "HeiseiMin",
+            "HeiseiKaku",
+        ];
+        assert!(
+            CJK_FONT_MARKERS.iter().any(|marker| {
+                let marker = marker.as_bytes();
+                pdf_bytes
+                    .windows(marker.len())
+                    .any(|window| window == marker)
+            }),
+            "PDF 嵌入字体里必须出现 CJK 家族（fontconfig 注入失效时只会嵌入自带西文字体）"
+        );
     }
 
     /// Program paths for the four external tool commands must come from the

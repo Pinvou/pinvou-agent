@@ -207,6 +207,19 @@ pub fn memory_review_log() -> PathBuf {
     pinvou3_home().join("logs").join("memory-review.log")
 }
 
+/// `~/.pinvou3/cache/` — root for regenerable local caches (nothing here is
+/// state; the app recreates every file on demand).
+pub fn cache_root() -> PathBuf {
+    pinvou3_home().join("cache")
+}
+
+/// `~/.pinvou3/cache/libreoffice-fonts.conf` — the fontconfig configuration the
+/// macOS adapter generates for headless LibreOffice conversions (consumed via
+/// `FONTCONFIG_FILE`; see `platform::os::libreoffice_fontconfig_env`).
+pub fn libreoffice_fontconfig_config() -> PathBuf {
+    cache_root().join("libreoffice-fonts.conf")
+}
+
 pub fn bundle_root() -> PathBuf {
     pinvou3_home().join("bundle")
 }

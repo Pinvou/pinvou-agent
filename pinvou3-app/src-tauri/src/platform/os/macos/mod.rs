@@ -25,7 +25,7 @@ pub use macos_permission::{
 pub use macos_system::{
     archive_dependency_packages, archive_tool_exists, archive_tool_path, bundled_node,
     command_exists, create_private_dir, current_system_locale, email_dependency_packages,
-    email_manual_hint, email_tool_exists, libreoffice_missing_message,
+    email_manual_hint, email_tool_exists, libreoffice_fontconfig_env, libreoffice_missing_message,
     libreoffice_open_fallback_needed, libreoffice_tool_path, make_private_dir,
     msg_converter_required, nvidia_smi_candidates, ocr_dependency_packages, ocr_tessdata_dir,
     ocr_tool_exists, ocr_tool_path, open_target, pandoc_dependency_packages,

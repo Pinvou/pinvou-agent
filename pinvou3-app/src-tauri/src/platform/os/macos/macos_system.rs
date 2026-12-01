@@ -212,6 +212,78 @@ pub fn libreoffice_open_fallback_needed(_path: &Path) -> bool {
     false
 }
 
+/// Headless LibreOffice 转换的字体枚举环境（`FONTCONFIG_FILE` → 适配器生成的
+/// 自包含配置）。macOS 上 soffice 携带的 fontconfig 以 `/usr/local/etc/fonts`
+/// 为编译期默认配置路径，标准 Homebrew/官网安装下该目录不存在 → fontconfig
+/// 回退到内置空配置：没有任何字体目录 → soffice 只看得到自带西文字体，
+/// office→PDF 逐页 PNG 预览里 CJK 字形整段丢失（文本层仍在但页面空白）。
+/// 这里把系统字体目录（含 Font8 按需资产目录——苹方自 macOS 15 起按需资产化）
+/// 写进一份自包含配置，经 `FONTCONFIG_FILE` 注入每次 soffice 调用；缓存目录
+/// 收敛到 `~/.pinvou3/cache/fontconfig`（跨运行复用字体扫描缓存）。写入失败
+/// 时返回空 Vec——退化为既有行为（转换仍成功、只是字体缺失），预览链路不因
+/// 配置失败而报错。Linux（发行版 fontconfig 自带 /etc/fonts）与 Windows
+/// （LibreOffice 走系统 DirectWrite/GDI 枚举）返回空。
+pub fn libreoffice_fontconfig_env() -> Vec<(String, String)> {
+    let config_path = crate::platform::paths::libreoffice_fontconfig_config();
+    ensure_libreoffice_fontconfig_config(&config_path)
+        .map(|()| {
+            vec![(
+                "FONTCONFIG_FILE".to_string(),
+                config_path.display().to_string(),
+            )]
+        })
+        .unwrap_or_default()
+}
+
+/// 生成（或按需刷新）fontconfig 配置并确保缓存目录存在；失败返回 `None`。
+/// 仅在内容变化时重写，并以同目录临时文件 + 原子 rename 落盘：并发 soffice
+/// 转换的读者要么看到旧完整版、要么新完整版，不会读到半截配置。缓存目录取
+/// 配置同级的 `fontconfig/`（生产布局 = `~/.pinvou3/cache/` 下两者同源；测试
+/// 落临时目录时也自然隔离，不触碰真实 `~/.pinvou3`）。
+fn ensure_libreoffice_fontconfig_config(config_path: &Path) -> Option<()> {
+    let cache_dir = config_path.parent()?.join("fontconfig");
+    std::fs::create_dir_all(&cache_dir).ok()?;
+    let content = libreoffice_fontconfig_config_content(&cache_dir);
+    if std::fs::read(config_path).ok().as_deref() != Some(content.as_bytes()) {
+        if let Some(parent) = config_path.parent() {
+            std::fs::create_dir_all(parent).ok()?;
+        }
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp = config_path.with_extension(format!("conf.tmp-{ts}"));
+        std::fs::write(&tmp, content).ok()?;
+        std::fs::rename(&tmp, config_path).ok()?;
+    }
+    Some(())
+}
+
+/// 配置正文（目录列表是唯一事实来源，单测钉住；`~/Library/Fonts` 的 `~` 交由
+/// fontconfig 展开）。配置自包含，不 include 用户/发行版 fontconfig 片段——
+/// soffice 看到的字体集合因此是确定性的，且与系统 GUI 行为解耦。
+fn libreoffice_fontconfig_config_content(cache_dir: &Path) -> String {
+    format!(
+        r#"<?xml version="1.0"?>
+<!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">
+<fontconfig>
+  <!-- Pinvou Agent: headless soffice cannot locate its compiled-in default
+       config prefix (/usr/local/etc/fonts), so without this file it sees no
+       system fonts — only its bundled Latin set — and drops CJK glyphs from
+       PDF export. Self-contained on purpose; do not include external conf. -->
+  <dir>/System/Library/Fonts</dir>
+  <dir>/Library/Fonts</dir>
+  <dir>~/Library/Fonts</dir>
+  <!-- Font8 on-demand asset fonts (PingFang since macOS 15). A missing dir
+       is harmless: fontconfig skips absent directories. -->
+  <dir>/System/Library/AssetsV2/com_apple_MobileAsset_Font8</dir>
+  <cachedir>{}</cachedir>
+</fontconfig>
+"#,
+        cache_dir.display()
+    )
+}
+
 /// command_exists 补查的目录列表(Homebrew bin + cask 应用 MacOS 目录)。
 /// GUI 进程不继承 shell PATH,brew 装的 CLI 与 cask 应用(LibreOffice 装在
 /// /Applications/*.app/Contents/MacOS/)都查不到 → 收敛为单一来源,
@@ -246,5 +318,50 @@ mod tests {
             dirs.contains(&"/usr/local/bin"),
             "Intel Mac Homebrew 路径必须在补查目录列表内"
         );
+    }
+
+    /// 配置正文必须列出系统字体目录（含 Font8 按需资产目录）：任一目录被误删，
+    /// headless soffice 就重新退回「只见自带西文字体」状态，CJK 预览整段丢字。
+    /// Font8 目录在旧系统不存在是有意为之（fontconfig 跳过缺失目录），这里钉
+    /// 的是「配置里必须声明」而非「磁盘上必须存在」。
+    #[test]
+    fn fontconfig_config_content_pins_system_font_dirs() {
+        let content = libreoffice_fontconfig_config_content(Path::new("/tmp/fc-cache-probe"));
+        for needle in [
+            "<dir>/System/Library/Fonts</dir>",
+            "<dir>/Library/Fonts</dir>",
+            "<dir>~/Library/Fonts</dir>",
+            "<dir>/System/Library/AssetsV2/com_apple_MobileAsset_Font8</dir>",
+        ] {
+            assert!(content.contains(needle), "fontconfig 配置缺少 {needle}");
+        }
+        assert!(
+            content.contains("<cachedir>/tmp/fc-cache-probe</cachedir>"),
+            "缓存目录必须落进配置（跨运行复用扫描缓存）"
+        );
+    }
+
+    /// 配置落盘：内容确定、幂等（重复调用不产生差异写）、并返回可用状态。
+    /// 用临时目录而非生产路径，避免单测写真实 `~/.pinvou3`。
+    #[test]
+    fn fontconfig_config_writes_idempotently() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("cache").join("libreoffice-fonts.conf");
+        ensure_libreoffice_fontconfig_config(&config).expect("首次写入应成功");
+        let written = std::fs::read_to_string(&config).expect("配置已落盘");
+        let stamp = std::fs::metadata(&config).unwrap().modified().unwrap();
+        ensure_libreoffice_fontconfig_config(&config).expect("幂等重跑应成功");
+        assert_eq!(
+            std::fs::read_to_string(&config).unwrap(),
+            written,
+            "内容未变化时不得重写配置"
+        );
+        assert_eq!(
+            std::fs::metadata(&config).unwrap().modified().unwrap(),
+            stamp,
+            "幂等路径不得触碰配置文件"
+        );
+        // 缓存目录由写入器负责创建（fontconfig 不自建 cachedir）。
+        assert!(dir.path().join("cache").join("fontconfig").is_dir());
     }
 }

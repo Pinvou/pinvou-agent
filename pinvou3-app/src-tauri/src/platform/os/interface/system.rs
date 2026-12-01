@@ -53,6 +53,14 @@ pub fn libreoffice_tool_path() -> PathBuf {
     super::super::platform::libreoffice_tool_path()
 }
 
+/// Env-var pairs applied to every headless LibreOffice conversion process
+/// (`soffice --convert-to …`). macOS returns `FONTCONFIG_FILE` pointing at the
+/// adapter-generated config (see the macOS adapter for the root cause); the
+/// other platforms return an empty vec and the caller adds nothing.
+pub fn libreoffice_fontconfig_env() -> Vec<(String, String)> {
+    super::super::platform::libreoffice_fontconfig_env()
+}
+
 pub fn libreoffice_missing_message() -> &'static str {
     super::super::platform::libreoffice_missing_message()
 }
@@ -225,6 +233,30 @@ mod tests {
     #[test]
     fn libreoffice_tool_path_returns_non_empty_program() {
         assert!(!libreoffice_tool_path().as_os_str().is_empty());
+    }
+
+    /// Platform contract: on macOS the env must carry `FONTCONFIG_FILE` at a
+    /// written config path (this call is the production one, so the file must
+    /// exist on disk); elsewhere the injection must stay empty so soffice
+    /// keeps its platform-native font enumeration.
+    #[test]
+    fn libreoffice_fontconfig_env_matches_platform_contract() {
+        let env = libreoffice_fontconfig_env();
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(env.len(), 1, "macOS must inject exactly FONTCONFIG_FILE");
+            assert_eq!(env[0].0, "FONTCONFIG_FILE");
+            assert!(
+                std::path::Path::new(&env[0].1).is_file(),
+                "injected config must exist on disk: {}",
+                env[0].1
+            );
+        }
+        #[cfg(not(target_os = "macos"))]
+        assert!(
+            env.is_empty(),
+            "non-macOS platforms must not inject a fontconfig env: {env:?}"
+        );
     }
 
     #[test]

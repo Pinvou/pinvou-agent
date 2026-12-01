@@ -66,6 +66,12 @@ pub fn libreoffice_tool_path() -> std::path::PathBuf {
     std::path::PathBuf::from("soffice")
 }
 
+/// Linux soffice uses the distro fontconfig with a present /etc/fonts, so no
+/// injected fontconfig environment is needed (see the macOS adapter).
+pub fn libreoffice_fontconfig_env() -> Vec<(String, String)> {
+    Vec::new()
+}
+
 pub fn ocr_tool_path() -> std::path::PathBuf {
     std::path::PathBuf::from("tesseract")
 }
