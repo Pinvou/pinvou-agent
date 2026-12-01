@@ -4689,9 +4689,20 @@ function readPublishedModelsEvidence() { return pinvouSharedweb().readPublishedM
    // reservation. The shared closure's current accepted state, read here,
    // covers those: no extra read is issued, the request sequence stays
    // fixed, and the monotonic publication counter never lags the snapshot.
+   // Round-36 review (zhuowp P2-3, confirmed deletion through the rest of
+   // a single save): the ACCEPTED tail list can still be an EARLIER
+   // present row — a newer accepted read may confirm a deletion while the
+   // chain is still completing, and a later display refresh failing does
+   // not un-publish that confirmation. Snapshot the accepted state before
+   // the tail and classify against the retained evidence at completion:
+   // whenever the newest accepted publication moved past our pre-tail
+   // read, its list outranks the stale tail row.
+   const evidenceBeforeTail = readPublishedModelsEvidence();
    const tail = await loadModels();
    const superseded = !tail || !tail.accepted;
    const listFailed = !superseded && tail.failed === true;
+   // (classification below reconciles against the retained accepted state —
+   // restored after the mutation verification)
    await loadEffectiveModelConfig();
    if (superseded) {
      const live = readPublishedModelsEvidence();
@@ -4699,6 +4710,10 @@ function readPublishedModelsEvidence() { return pinvouSharedweb().readPublishedM
        return { refresh: 'ok', models: live.models };
      }
      return { refresh: 'superseded', requestedSeq: tail.requestedSeq };
+   }
+   const evidenceAfter = readPublishedModelsEvidence();
+   if (evidenceAfter.seq > evidenceBeforeTail.seq) {
+     return listFailed ? { refresh: 'failed' } : { refresh: 'ok', models: evidenceAfter.models };
    }
    return listFailed ? { refresh: 'failed' } : { refresh: 'ok', models: tail.models };
  }
