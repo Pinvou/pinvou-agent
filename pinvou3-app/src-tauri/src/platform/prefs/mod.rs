@@ -1491,6 +1491,27 @@ impl UserPrefs {
             model.normalize_route_limits();
         }
         normalized.sanitize_plaintext_api_keys();
+        // Tri-mode (round-34 L25): a hand-edited (or dev-build-written) "auto"
+        // literal in the legacy lane fields must not survive a whole-document
+        // round-trip — a pre-tri-mode binary fails the WHOLE settings.json
+        // parse on that variant and falls back to system-locale defaults for
+        // every unrelated preference (the failure mode the companion-flag
+        // contract exists to prevent). First-party setters never write the
+        // literal, so the fold only fires on foreign input; it preserves the
+        // effective choice by moving it into the canonical companion pair
+        // (the exact shape `set_mode_default` writes). The legacy `design`
+        // fold source is deliberately untouched — it has no companion and
+        // dropping it would silently lose an explicitly chosen default (see
+        // its field doc); the hand-edit caveat is documented in
+        // docs/safety-modes §3.1.
+        if normalized.mode_defaults.work == Some(SerializableMode::Auto) {
+            normalized.mode_defaults.work = None;
+            normalized.mode_defaults.work_auto = true;
+        }
+        if normalized.code_permission.last_mode == Some(SerializableMode::Auto) {
+            normalized.code_permission.last_mode = None;
+            normalized.code_permission.last_mode_auto = true;
+        }
         // UserPrefs is plain data (no map keys or custom Serialize failure
         // paths), so serialization should never fail; still fall back to
         // error propagation instead of panicking.
@@ -4386,6 +4407,90 @@ mod tests {
             serde_json::from_str(&serde_json::to_string(&(cp, md)).expect("serialize"))
                 .expect("round-trip");
         assert!(cp.last_mode_auto && md.work_auto);
+    }
+
+    /// Round-34 review L25: a hand-edited "auto" literal in the legacy lane
+    /// fields must not survive a whole-document round-trip. First-party
+    /// setters never write the literal, but any unrelated settings write
+    /// re-persists the whole document — and a pre-tri-mode binary fails the
+    /// WHOLE settings.json parse on that variant, falling back to locale
+    /// defaults for every unrelated preference. The save-time fold moves the
+    /// literal into the canonical companion pair (effective Auto preserved)
+    /// while untouched fields — including the legacy `design` fold source —
+    /// round-trip verbatim.
+    #[test]
+    fn hand_edited_auto_literal_folds_into_the_companion_pair_on_save() {
+        let _env_guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let old_home = std::env::var_os("PINVOU3_HOME");
+        let tmp = std::env::temp_dir().join(format!(
+            "pinvou3-prefs-auto-literal-fold-{}-{}",
+            std::process::id(),
+            crate::platform::paths::tests::unique_suffix()
+        ));
+        // SAFETY: holding the crate-level ENV_LOCK (acquired on this test's first line); env writes are serialized.
+        unsafe { std::env::set_var("PINVOU3_HOME", &tmp) };
+
+        // Hand-edit shape: the literal in both legacy fields, companion flags
+        // absent (exactly what a pre-fix dev build or a manual edit writes).
+        std::fs::create_dir_all(
+            super::super::paths::settings_path()
+                .parent()
+                .expect("settings dir"),
+        )
+        .expect("create settings dir");
+        std::fs::write(
+            super::super::paths::settings_path(),
+            r#"{"language":"en","mode_defaults":{"work":"auto","design":"plan"},"code_permission":{"last_mode":"auto","yolo_confirmed":true}}"#,
+        )
+        .expect("seed hand-edited settings");
+
+        // An unrelated write (the CLI `settings set …` shape) —
+        // the round-trip that used to re-persist the literal. Search prefs
+        // are inert under the save-time normalizations (memory state is
+        // locale-policy-managed).
+        UserPrefs::update_transaction(|prefs| {
+            prefs.search.provider = SearchProvider::Tavily;
+            Ok(())
+        })
+        .expect("unrelated transaction should save");
+
+        let saved = std::fs::read_to_string(super::super::paths::settings_path())
+            .expect("settings should exist");
+        assert!(
+            !saved.contains("\"auto\""),
+            "the hand-edited literal must not survive a round-trip: {saved}"
+        );
+        let parsed = UserPrefs::load();
+        assert!(
+            parsed.mode_defaults.work.is_none() && parsed.mode_defaults.work_auto,
+            "work must fold into the canonical companion pair"
+        );
+        assert!(
+            parsed.code_permission.last_mode.is_none() && parsed.code_permission.last_mode_auto,
+            "last_mode must fold into the canonical companion pair"
+        );
+        assert_eq!(
+            parsed.mode_defaults.design,
+            Some(crate::core::mode_state::SerializableMode::Plan),
+            "the untouched design fold source must round-trip verbatim"
+        );
+        assert!(
+            parsed.code_permission.yolo_confirmed,
+            "unrelated fields must survive the whole-document write"
+        );
+        assert_eq!(
+            parsed.search.provider,
+            SearchProvider::Tavily,
+            "the transaction's own change must land"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+        match old_home {
+            // SAFETY: holding the crate-level ENV_LOCK (acquired on this test's first line); env writes are serialized.
+            Some(value) => unsafe { std::env::set_var("PINVOU3_HOME", value) },
+            // SAFETY: same as above; removal serialized under ENV_LOCK.
+            None => unsafe { std::env::remove_var("PINVOU3_HOME") },
+        }
     }
 
     #[test]

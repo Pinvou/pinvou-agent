@@ -80,6 +80,13 @@ OFF）」列描述的是这一新增面的 OFF 行为，不是 Auto 档的总体
   Plan（更严方向的陈旧）；work 车道 `work` 保持 None → 未绑定 plain 会话落
   旧默认 **Yolo 全自动（更宽方向）**：一次显式 Auto 全局默认在降级运行的
   窗口内被静默放宽，恢复新二进制即复原，无持久丢失。
+  **手改文件告警（round-34）**：一方 setter 永不写字面量，但手工编辑（或
+  pre-fix 开发版）写入的 `"auto"` 残留会被任一次全文档保存（任意
+  `settings set` / GUI 写）在保存时规范化折回伴随旗对（有效选择不变，
+  字面量落盘即消除，`hand_edited_auto_literal_folds_into_the_companion_pair_on_save`）。
+  唯一例外是 legacy `design` 折回源：它无伴随旗、丢弃会静默丢失显式默认，
+  故保持原样——手改文件含 `"design":"auto"` 时，仍需手动清除才能让
+  pre-tri-mode 二进制解析整文件。
 - 写路径统一过存在性门（id 形状 + 会话存在，`ensure_mode_target_session`：
   `set_plan_mode_next`/`exit_plan_to_yolo`/`set_session_mode`/`set_ask_on_guardrail`/
   `discard_plan` 五条命令），防 IPC 直调给任意 id 铸条目/写侧车；`accept_plan`
