@@ -699,6 +699,15 @@ pub use crate::features::marketplace::scope::{
     save_disabled_bundles_for, save_disabled_bundles_for_with_toggled_ids, save_hidden_bundles_for,
     sync_deny_all_scopes_after_install, unavailable_bundles_for,
 };
+// 兼容旧名（原「连接器开关」调用方）：语义已收敛为包 id，旧名仅作别名过渡。
+// `load_disabled_connectors` 指向的 plain 快捷读在 scope.rs 已随 517 收敛为
+// test-only（生产无调用方），该别名同步 test-only；`save_disabled_bundles`
+// 同为 plain 快捷写（写入一律走 `save_disabled_bundles_for` 显式给 scope），
+// 随实现一并 cfg(test)，别名同步 test-only。
+#[cfg(test)]
+pub use crate::features::marketplace::scope::load_disabled_bundles as load_disabled_connectors;
+#[cfg(test)]
+pub use crate::features::marketplace::scope::save_disabled_bundles as save_disabled_connectors;
 // The bare grant/revoke/refresh writers stay crate-internal: every connect
 // consent write must reach them through `deny_first_register_connector` /
 // `deny_first_register_connector_refresh` (owner-claim refusal + ledger gate
