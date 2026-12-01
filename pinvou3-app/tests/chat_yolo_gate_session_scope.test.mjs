@@ -14,6 +14,10 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+// 真实模块注入（round-34 M4 liveness harness）：needsYoloConfirmation 与
+// 未知绑定哨兵用生产体，不用桩复制。
+import { needsYoloConfirmation } from '../src/features/codex/code-permission-state.js';
+import { CHAT_YOLO_GATE_UNKNOWN_BINDING } from '../src/features/chat/chat-workspace-binding.js';
 import vm from 'node:vm';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -650,3 +654,156 @@ assert.match(
 );
 
 console.log('chat_yolo_gate_session_scope: ok (incl. bridge-layer no-arg ban + fallback-posture pins)');
+
+// ── Round-34 review M4: 门要有 liveness 行为测试（放行路径必须真的放行）──
+// 上面的源钉只证明「门存在且形状正确」，不证明「允许时真的放行」：两个独立
+// 的锁死突变（门内一律拒绝；chip-switch 的 await 之后一律拒绝）都让全文件
+// 绿灯通过——全库也无任何行为覆盖执行 ChatView 的放行路径。这里把三个真实
+// 函数体（resolveBindingForGate / chatYoloGateAllows / handleModeChipSwitch）
+// 从 ChatView.jsx 按锚点提取，放进 VM 上下文（自由标识符全部打桩，
+// needsYoloConfirmation 与哨兵值用真实模块），断言：
+//   S1 门级放行：已确认 prefs → 门返回 true（杀「一律拒绝」突变）；
+//   S2 端到端放行：confirmed prefs 下 chip 切 Yolo → 命令以 adjudicated sid
+//      发出（Auto→set_session_mode；Plan→exit_plan_to_yolo）（杀「await 后
+//      一律拒绝」突变）；
+//   S3 卡片方向：未确认 → 开卡（refs 置位 + 代际自增）并返回 false，不发命令；
+//   S4 失败关闭方向：await 途中切走 → 返回 false，命令不得发出（行为化钉
+//      post-await staleness 复查，删除复查的 fail-open 突变也红）。
+function extractGateFunction(source, signature) {
+  const start = source.indexOf(signature);
+  assert.notStrictEqual(start, -1, `${signature} must exist in ChatView`);
+  const open = source.indexOf('{', start + signature.length - 1);
+  assert.notStrictEqual(open, -1, `${signature} must have a body`);
+  let depth = 0;
+  for (let i = open; i < source.length; i++) {
+    const ch = source[i];
+    if (ch === '{') depth += 1;
+    else if (ch === '}') {
+      depth -= 1;
+      if (depth === 0) return source.slice(start, i + 1);
+    }
+  }
+  assert.fail(`${signature} body must close`);
+}
+
+function bootGateHarness() {
+  const invocations = [];
+  let prefs = { yolo_confirmed: true, last_mode: 'plan' };
+  const refs = {
+    activeSessionIdRef: { current: 'chat-a' },
+    pendingChatYoloDialogGenRef: { current: 0 },
+    pendingChatYoloSwitchSidRef: { current: null },
+    pendingChatYoloActionRef: { current: null },
+    bindingSidRef: { current: null },
+    workspaceBindingCacheRef: { current: Object.create(null) },
+    workspaceBindingEpochRef: { current: 0 },
+  };
+  let cardOpened = 0;
+  let bindingResolve = null;
+  const sandbox = {
+    bridge: {
+      available: true,
+      interaction: {
+        getCodePermissionPrefs: () => Promise.resolve(prefs),
+        setSessionMode: (sid, mode) => { invocations.push({ cmd: 'set_session_mode', sid, mode }); return Promise.resolve({}); },
+        exitPlanToYolo: (sid) => { invocations.push({ cmd: 'exit_plan_to_yolo', sid }); return Promise.resolve({}); },
+        setPlanModeNext: () => { invocations.push({ cmd: 'set_plan_mode_next' }); return Promise.resolve({}); },
+        setDraftMode: (mode) => { invocations.push({ cmd: 'set_draft_mode', mode }); return Promise.resolve({}); },
+      },
+      sessions: {
+        // Deferred: the host resolves it, so the staleness scenarios can
+        // switch the active session mid-await deterministically.
+        getSessionWorkspaceBinding: () => new Promise(resolve => { bindingResolve = resolve; }),
+      },
+    },
+    activeSessionId: 'chat-a',
+    isWeb: false,
+    sessionWorkspaceBinding: null,
+    needsYoloConfirmation,
+    CHAT_YOLO_GATE_UNKNOWN_BINDING,
+    setPendingChatYoloSwitch: () => { cardOpened += 1; },
+    setSessionWorkspaceBinding: () => {},
+    ...refs,
+    invocations,
+  };
+  const context = vm.createContext(sandbox);
+  const script = [
+    extractGateFunction(src, 'async function resolveBindingForGate(sid)'),
+    extractGateFunction(src, 'async function chatYoloGateAllows(gateSid, action)'),
+    extractGateFunction(src, 'async function handleModeChipSwitch(target, { isPlan } = {})'),
+    'globalThis.__gate = { chatYoloGateAllows, handleModeChipSwitch };',
+  ].join('\n');
+  vm.runInContext(script, context, { filename: 'ChatView.jsx#yolo-gate' });
+  return {
+    gate: sandbox.__gate,
+    invocations,
+    cardOpenedWasCalled: () => cardOpened,
+    refs,
+    setPrefs(next) { prefs = next; },
+    releaseBinding(binding) { const r = bindingResolve; bindingResolve = null; r(binding); },
+  };
+}
+
+async function gateLivenessScenarios() {
+  // S1 门级放行：已确认 prefs（needsYoloConfirmation=false）→ true，不开卡。
+  {
+    const rt = bootGateHarness();
+    const pending = rt.gate.chatYoloGateAllows('chat-a', { kind: 'modeChip', via: 'sessionMode' });
+    rt.releaseBinding(null);
+    const verdict = await pending;
+    assert.equal(verdict, true, 'confirmed prefs 下门必须放行（liveness：锁死突变在此红）');
+    assert.equal(rt.cardOpenedWasCalled(), 0, '放行路径不得开确认卡');
+    assert.equal(rt.invocations.length, 0, '门自身不发命令');
+  }
+
+  // S2 端到端放行：Auto→Yolo 走 set_session_mode(adjudicated sid)；Plan→Yolo
+  // 走 exit_plan_to_yolo(adjudicated sid)。任何「await 后一律拒绝」的突变都
+  // 使命令不发 → 红。
+  {
+    const rt = bootGateHarness();
+    const pending = rt.gate.handleModeChipSwitch('yolo', { isPlan: false });
+    rt.releaseBinding(null);
+    await pending;
+    assert.deepEqual(rt.invocations, [{ cmd: 'set_session_mode', sid: 'chat-a', mode: 'yolo' }],
+      'confirmed prefs 下 Auto→Yolo 必须以 adjudicated sid 发出 set_session_mode');
+  }
+  {
+    const rt = bootGateHarness();
+    const pending = rt.gate.handleModeChipSwitch('yolo', { isPlan: true });
+    rt.releaseBinding(null);
+    await pending;
+    assert.deepEqual(rt.invocations, [{ cmd: 'exit_plan_to_yolo', sid: 'chat-a' }],
+      'confirmed prefs 下 Plan→Yolo 必须以 adjudicated sid 发出 exit_plan_to_yolo');
+  }
+
+  // S3 卡片方向：未确认 → 开卡、refs 置位、代际自增、返回 false，不发命令。
+  {
+    const rt = bootGateHarness();
+    rt.setPrefs({ yolo_confirmed: false });
+    const genBefore = rt.refs.pendingChatYoloDialogGenRef.current;
+    const action = { kind: 'modeChip', via: 'sessionMode' };
+    const pending = rt.gate.chatYoloGateAllows('chat-a', action);
+    rt.releaseBinding(null);
+    const verdict = await pending;
+    assert.equal(verdict, false, '未确认 prefs 必须开卡并拒绝本次点击');
+    assert.equal(rt.cardOpenedWasCalled(), 1, '确认卡打开一次');
+    assert.equal(rt.refs.pendingChatYoloSwitchSidRef.current, 'chat-a', '卡持有点击时会话');
+    assert.equal(rt.refs.pendingChatYoloActionRef.current === action, true, '卡持有调用方动作');
+    assert.notEqual(rt.refs.pendingChatYoloDialogGenRef.current, genBefore, '开卡自增代际');
+    assert.equal(rt.invocations.length, 0, '开卡路径不得发命令');
+  }
+
+  // S4 失败关闭：binding 查询在途时用户切走 → 返回 false，命令不得发出
+  // （行为化钉 post-await staleness 复查；删除复查的 fail-open 突变在此红）。
+  {
+    const rt = bootGateHarness();
+    const pending = rt.gate.handleModeChipSwitch('yolo', { isPlan: false });
+    rt.refs.activeSessionIdRef.current = 'chat-b'; // 在途窗口内切走
+    rt.releaseBinding(null);
+    await pending;
+    assert.equal(rt.invocations.length, 0, '切走后原点击的命令不得发出（fail-closed）');
+  }
+}
+
+await gateLivenessScenarios();
+console.log('chat_yolo_gate liveness: ok (allow path executes — round-34 M4 lockout mutants killed)');
