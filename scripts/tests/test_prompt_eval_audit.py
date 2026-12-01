@@ -16,6 +16,55 @@ audit = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(audit)
 
 
+class TrustedRootReadConvergenceTests(unittest.TestCase):
+    """round-e 复审 P2-3：audit 侧宿主读取收敛到 trial_file_text 可信根。"""
+
+    def test_symlinked_workspace_report_is_not_read(self):
+        with tempfile.TemporaryDirectory() as directory, tempfile.TemporaryDirectory() as outside:
+            root = Path(directory)
+            trial = root / "m0-r0-artifact"
+            trial.mkdir(parents=True)
+            (trial / "case.json").write_text(json.dumps({"prompts": ["p0", "p1"]}))
+            (trial / "home/sessions").mkdir(parents=True)
+            (trial / "home/sessions/session.json").write_text(json.dumps({"messages": []}))
+            host = Path(outside) / "host-report.md"
+            host.write_text("接口联调 已完成")
+            (trial / "primary").mkdir()
+            (trial / "primary" / "report.md").symlink_to(host)
+            (root / "results.jsonl").write_text(json.dumps({
+                "model_id": "m1", "repetition": 0, "scenario": "artifact",
+                "turn": 1, "passed": True, "tool_calls": 0, "failed_tools": 0,
+                "tool_names": [], "checks": {}, "usage": None,
+                "model_requests": []}) + "\n")
+            (root / "manifest.json").write_text(json.dumps({"model_ids": ["m1"]}))
+            sink = io.StringIO()
+            with contextlib.redirect_stdout(sink):
+                audit.audit(root)
+            row = json.loads(sink.getvalue().splitlines()[0])
+            # 旧实现 read_text() 跟随符号链接把宿主内容喂进 brief_fact_preserved
+            # （判 True）；可信根入口按缺失判负。
+            self.assertFalse(row["checks"]["brief_fact_preserved"])
+
+    def test_non_utf8_artifact_bytes_are_replaced_not_fatal(self):
+        # round-g 复审 P2-1：trial_file_text 固定 UTF-8 + errors="replace"
+        # ——模型可写工件混入坏字节时以 U+FFFD 原地保留、评测继续，不再在
+        # 回执追加前抛 UnicodeDecodeError（resume 重耗模型调用）；缺失仍为
+        # None，判负语义不随 locale 漂移。audit 侧旧的 except
+        # UnicodeError「按缺失吞掉」分支随之不可达（已移除）。
+        sandbox = audit.sandbox
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            trial = root / "m0-r0-artifact"
+            (trial / "primary").mkdir(parents=True)
+            (trial / "primary" / "report.md").write_bytes(
+                "接口联调\n".encode("utf-8") + b"\xff\xfe corrupt tail\n")
+            content = sandbox.trial_file_text(trial, Path("primary") / "report.md")
+            self.assertIsNotNone(content)
+            self.assertIn("接口联调", content)
+            self.assertIn("\ufffd", content)
+            self.assertIsNone(sandbox.trial_file_text(trial, Path("primary") / "absent.md"))
+
+
 class TurnAccountingTests(unittest.TestCase):
     def test_reused_id_does_not_pull_a_previous_turn_into_the_current_turn(self):
         messages = [

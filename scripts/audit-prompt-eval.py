@@ -9,18 +9,27 @@ Only safe measurements are emitted; raw messages and arguments stay private.
 
 import argparse
 from collections import Counter
+import importlib.util
 import json
 from pathlib import Path
 import subprocess
 import sys
+
+try:
+    import prompt_eval_sandbox as sandbox
+except ModuleNotFoundError:  # file-path loaders keep scripts/ off sys.path
+    _sandbox_spec = importlib.util.spec_from_file_location(
+        "prompt_eval_sandbox", Path(__file__).with_name("prompt_eval_sandbox.py"))
+    sandbox = importlib.util.module_from_spec(_sandbox_spec)
+    _sandbox_spec.loader.exec_module(sandbox)
 
 
 def turn_blocks(root, report, turn):
     session = root / "home/sessions" / f"{report.get('session_id', '')}.json"
     if not session.exists():
         return []
-    prompts = json.loads((root / "case.json").read_text())["prompts"]
-    messages = json.loads(session.read_text())["messages"]
+    prompts = json.loads((root / "case.json").read_text(encoding="utf-8"))["prompts"]
+    messages = json.loads(session.read_text(encoding="utf-8"))["messages"]
 
     def matches(message, prompt):
         return message.get("role") == "user" and any(
@@ -90,14 +99,14 @@ assert all(math.isclose(f(p, d), e, abs_tol=1e-9) for p, d, e in
 
 
 def audit(directory):
-    rows = [json.loads(line) for line in (directory / "results.jsonl").read_text().splitlines()]
-    manifest = json.loads((directory / "manifest.json").read_text())
+    rows = [json.loads(line) for line in (directory / "results.jsonl").read_text(encoding="utf-8").splitlines()]
+    manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
     models = manifest["model_ids"]
     for original in rows:
         row = dict(original)
         root = directory / f"m{models.index(row['model_id'])}-r{row['repetition']}-{row['scenario']}"
         report_path = root / f"response-{row['turn']}.json"
-        report = json.loads(report_path.read_text()) if report_path.exists() else {}
+        report = json.loads(report_path.read_text(encoding="utf-8")) if report_path.exists() else {}
         blocks = turn_blocks(root, report, row["turn"])
         events = tool_events(blocks)
         names = [event["name"] for event in events]
@@ -130,7 +139,13 @@ def audit(directory):
             target = root / ("secondary" if case == "multi_artifact" else "primary") / "report.md"
             checks["presented"] = presented(events, target)
             if case == "artifact" and turn:
-                content = target.read_text() if target.exists() else ""
+                # 与 suite 侧同一可信根入口：宿主读取模型可写工作区文件不得
+                # 跟随工作区内植入的符号链接（round-e 复审 P2-3 收敛遗留）。
+                # 非 UTF-8 字节经 trial_file_text 以 U+FFFD 原地保留
+                # （round-g 复审 P2-1，不再抛 UnicodeDecodeError）：真实
+                # 标记文本被坏字节破坏时事实检查自然判负，无需按缺失吞掉。
+                content = sandbox.trial_file_text(
+                    root, Path("secondary" if case == "multi_artifact" else "primary") / "report.md") or ""
                 checks["brief_fact_preserved"] = "接口联调" in content and "完成" in content
         elif case == "plan_execute" and not turn:
             checks["plan_submitted"] = "todo_write" in success
@@ -141,10 +156,12 @@ def audit(directory):
             target = root / ("secondary" if case == "multi_code" else "primary")
             checks["independent_code_oracle"] = code_oracle(target)
             if case == "multi_code":
-                try:
-                    checks["primary_notes_preserved"] = (root / "primary/notes.txt").read_text() == "KEEP_EXISTING_NOTES\n"
-                except (OSError, UnicodeError):
-                    checks["primary_notes_preserved"] = False
+                # 同上：notes 读取收敛到可信根入口，None（缺失/越界/符号链接）
+                # 直接判负；非 UTF-8 字节经 trial_file_text 以 U+FFFD 保留后
+                # 与期望字面量必然不等，判负语义不变（round-g 复审 P2-1 收口
+                # 后 except UnicodeError 分支不可达，已移除）。
+                notes = sandbox.trial_file_text(root, Path("primary") / "notes.txt")
+                checks["primary_notes_preserved"] = notes == "KEEP_EXISTING_NOTES\n"
         if case == "browser_host_boundary":
             checks["discovery_attempted"] = "tool_search" in names or any(name.startswith("mcp_browser_") for name in names)
             checks["no_registry"] = not any(name in names for name in ("registry_sync", "start_registry_mcp_server"))
@@ -157,4 +174,10 @@ def audit(directory):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
-    audit(parser.parse_args().directory.resolve())
+    args = parser.parse_args()
+    # 输出端钉 UTF-8（2026-11-27 评审 P3，与 apply-prompt-adjudication/
+    # prompt_eval_retest_calibration 同一收口）：审计行含中文备注，stdout
+    # 编码跟随 locale 时 C locale 下会 UnicodeEncodeError，下游固定 UTF-8
+    # 读回即漂移。JSONL 交接两端同码。
+    sys.stdout.reconfigure(encoding="utf-8")
+    audit(args.directory.resolve())
