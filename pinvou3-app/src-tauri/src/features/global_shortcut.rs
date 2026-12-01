@@ -400,6 +400,29 @@ pub(crate) fn apply_saved_settings(enabled: bool, accelerator: &str) {
     }
 }
 
+/// Warn once when the Linux session resolves available-but-degraded (X11
+/// session type with a Wayland socket: grabs fire only while an X11 window
+/// has focus). Called from `lib.rs` setup AFTER the log plugin attaches —
+/// the builder-time `capabilities::current()` happens before any logger
+/// exists, so warning there would burn the once-guard into the void. The
+/// pure session predicate stays in `platform::capabilities` (that file must
+/// remain standalone-compilable for the desktop-controller build-gate
+/// contract test); only this log-emitting wrapper lives here.
+pub(crate) fn warn_if_ambiguous_session() {
+    static AMBIGUOUS_SESSION_WARNED: std::sync::Once = std::sync::Once::new();
+    if crate::platform::capabilities::global_shortcut_session_is_ambiguous(
+        &|key| std::env::var(key).ok(),
+        std::env::consts::OS,
+    ) {
+        AMBIGUOUS_SESSION_WARNED.call_once(|| {
+            log::warn!(
+                "XDG_SESSION_TYPE=x11 with WAYLAND_DISPLAY set: global shortcuts will \
+                 only fire while an X11 window has focus"
+            );
+        });
+    }
+}
+
 /// Per-shortcut handler entry (bound by [`register_shortcut`]): the
 /// registered accelerator was pressed. Only fires while our shortcut is
 /// registered; a missing main window (mid-teardown) is logged and ignored,
@@ -634,7 +657,7 @@ mod tests {
         // EMITTED from setup (after the logger attaches) — the Once-guarded
         // warn function is dead machinery without this call (review round 5).
         assert!(
-            lib.contains("warn_if_global_shortcut_session_is_ambiguous()"),
+            lib.contains("warn_if_ambiguous_session()"),
             "the ambiguous-session warning must be emitted from lib.rs setup"
         );
         // The invoke-handler registration is repo-wide unpinned (dropping the

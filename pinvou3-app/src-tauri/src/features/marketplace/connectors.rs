@@ -1,10 +1,9 @@
 //! Connector(连接器)的注册/注销:把工具写进 `mcp.json`(`servers` 表)或从中移除,
 //! 以及装 Python 依赖等"让 connector 跑起来"的前置准备。
 //!
-//! `add_to_mcp_json` writes entries through two inline branches depending on whether the manifest has a remote server:
-//! remote (url/headers/oauth) goes through `build_remote_server_entry`, local
-//! (command/args/env) through `build_local_server_entry` — both serializations are reused by the
-//! startup reconciliation, so installs and self-healing write entries of the same shape.
+//! 原 god-method `add_to_mcp_json`(198 行)在此拆为 remote/local 两条路径:
+//! facade `add_to_mcp_json` 负责加载 mcp.json + 取出 `servers` map,再按 manifest
+//! 是否含远程 server 委托给 `add_remote_to_mcp_json` / `add_local_to_mcp_json`。
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -43,7 +42,6 @@ static NEXT_PIP_INSTALL_RESULT: std::sync::atomic::AtomicU8 = std::sync::atomic:
 pub(super) fn set_next_pip_install_result_for_test(result: u8) {
     NEXT_PIP_INSTALL_RESULT.store(result, std::sync::atomic::Ordering::SeqCst);
 }
-
 #[cfg(test)]
 pub(super) fn take_pending_pip_install_result_for_test() -> u8 {
     NEXT_PIP_INSTALL_RESULT.swap(0, std::sync::atomic::Ordering::SeqCst)
@@ -79,6 +77,10 @@ fn default_mcp_json() -> serde_json::Value {
     serde_json::json!({"servers": {}})
 }
 
+/// Embeddable Python 的 `._pth` 会忽略 PYTHONPATH，因此不能靠环境变量暴露
+/// 用户目录依赖。用隔离模式启动一段固定 bootstrap，显式把已验证的锁目录插到
+/// sys.path，再以原始 argv 执行 MCP server。`-I` 同时隔离了 server 所在目录，
+/// bootstrap 一并补入（锁目录保持最高优先级），避免未来含 sibling 模块的
 /// Load mcp.json for any read-modify-write that must never reset a file it
 /// cannot read (reconcile restores, rebuilt entries, and the UI install /
 /// uninstall writers all go through here). A file that exists but cannot be
@@ -262,16 +264,7 @@ impl<S: crate::platform::credential_store::CredentialStore> MarketplaceManager<S
             round_errors.join("; ")
         ))
     }
-
-    /// 把 manifest 注册进 `mcp.json`(`servers` 表)。
-    ///
-    /// Depending on whether the manifest has a remote server, entries go through two inline branches:
-    /// - Remote tool path: iterate `manifest.servers[]`, writing url/headers/oauth/
-    ///   env_headers/bearer. Secrets are never written in plaintext, only as `${ENV}` placeholders + process env vars
-    ///   (the base does not expand header literals), via `build_remote_server_entry`.
-    /// - Local tool path: command/args/env. Python tools use the bundled python (Windows) or
-    ///   system python3; sensitive fields go through `${ENV}` placeholders, non-sensitive fields are written verbatim, via
-    ///   `build_local_server_entry`。
+    /// `add_local_to_mcp_json`(本地:command/args/env)→ 落盘。
     pub(super) fn add_to_mcp_json(
         &self,
         manifest: &ToolManifest,
@@ -293,24 +286,34 @@ impl<S: crate::platform::credential_store::CredentialStore> MarketplaceManager<S
                 .ok_or("mcp.json 格式错误")?;
 
             if !manifest.servers.is_empty() {
-                for server in &manifest.servers {
-                    let entry =
-                        self.build_remote_server_entry(manifest, server, user_config, false)?;
-                    servers.insert(server.name.clone(), entry);
-                }
+                self.add_remote_to_mcp_json(manifest, user_config, servers)?;
             } else {
-                let entry = self.build_local_server_entry(
+                self.add_local_to_mcp_json(
                     manifest,
                     user_config,
                     server_dir,
                     python_environment,
-                    false,
+                    servers,
                 )?;
-                servers.insert(manifest.id.clone(), entry);
             }
 
             write_json_pretty(&mcp_path, &mcp)
         })
+    }
+
+    /// 远程工具路径:遍历 manifest.servers[],写 url/headers/oauth/env_headers/bearer。
+    /// 密钥不落明文,只写 `${ENV}` 占位 + 进程环境变量(底座不展开 headers 字面量)。
+    fn add_remote_to_mcp_json(
+        &self,
+        manifest: &ToolManifest,
+        user_config: &HashMap<String, String>,
+        servers: &mut serde_json::Map<String, serde_json::Value>,
+    ) -> Result<(), String> {
+        for server in &manifest.servers {
+            let entry = self.build_remote_server_entry(manifest, server, user_config, false)?;
+            servers.insert(server.name.clone(), entry);
+        }
+        Ok(())
     }
 
     /// Shared arm of the mcp.json entry builders for one secret placeholder.
@@ -348,9 +351,8 @@ impl<S: crate::platform::credential_store::CredentialStore> MarketplaceManager<S
     }
 
     /// Build the fresh-install mcp.json entry for one remote server (url/headers/oauth).
-    /// Shared by the install writer (`add_to_mcp_json` remote branch) and the
-    /// startup reconciliation
-    /// (`reconcile_remote_mcp_entries`), which reuses the exact same serialization as a UI
+    /// Extracted from `add_remote_to_mcp_json` so the startup reconciliation
+    /// (`reconcile_remote_mcp_entries`) reuses the exact same serialization as a UI
     /// install instead of maintaining a second writer. One deliberate addition over
     /// the pre-extraction install writer: the `field.secret` bearer fallback below
     /// also re-derives wiring from the credential store when `user_config` omits
@@ -677,10 +679,29 @@ impl<S: crate::platform::credential_store::CredentialStore> MarketplaceManager<S
         })
     }
 
+    /// Local tool layout: command/args/env. Python tools use the bundled python (Windows)
+    /// or the system python3; sensitive fields go through `${ENV}` placeholders, non-sensitive ones verbatim.
+    fn add_local_to_mcp_json(
+        &self,
+        manifest: &ToolManifest,
+        user_config: &HashMap<String, String>,
+        server_dir: &std::path::Path,
+        python_environment: Option<&python_dependencies::InstalledPythonEnvironment>,
+        servers: &mut serde_json::Map<String, serde_json::Value>,
+    ) -> Result<(), String> {
+        let entry = self.build_local_server_entry(
+            manifest,
+            user_config,
+            server_dir,
+            python_environment,
+            false,
+        )?;
+        servers.insert(manifest.id.clone(), entry);
+        Ok(())
+    }
+
     /// Build the fresh-install mcp.json entry for one local tool (command/args/env).
-    /// The install writer (`add_to_mcp_json` local branch) and the startup rebuild
-    /// (`write_rebuilt_local_entry`) share this serialization. Extracted so the
-    /// startup rebuild can merge the
+    /// Extracted from `add_local_to_mcp_json` so the startup rebuild can merge the
     /// preserved user fields in memory and land them in the same single atomic write
     /// as a fresh install (`write_rebuilt_local_entry`) instead of a
     /// rebuild-then-reapply write pair.
@@ -880,6 +901,9 @@ impl<S: crate::platform::credential_store::CredentialStore> MarketplaceManager<S
         Ok(missing_secrets)
     }
 
+    /// 升级迁移：为已安装的内置 Python MCP 刷新依赖 bootstrap。只改 command/args，
+    /// 保留既有 env/凭据占位及未知字段，避免用空 user_config 重建条目时丢用户配置。
+    /// 返回是否实际改写了 mcp.json：条目已是目标形态时不写盘（Ok(false)），避免每次
     pub(super) fn remove_from_mcp_json(&self, tool_id: &str) -> Result<(), String> {
         with_mcp_json_lock(|| {
             let mcp_path = paths::mcp_config_path();

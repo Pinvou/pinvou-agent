@@ -2099,6 +2099,17 @@ impl EnginePool {
         submitted_side.max(terminal_side)
     }
 
+    /// 会话当前活动轮的预约 epoch(turn generation),timeline 读取面按它认
+    /// 「有效预约」的在飞条目:迟登记的作废条目(普通取消后再次发送)不得
+    /// 按「最后一条开行」遮住仍在飞的有效轮(2026-11-27 review 指控 6)。
+    /// 与 cancel 绑定发起时刻身份用的是同一个值;空闲返回 None(读取面
+    /// 回落既有规则)。
+    pub fn current_turn_generation(&self, session_id: &str) -> Option<u64> {
+        self.turn_lifecycles
+            .get(session_id)
+            .and_then(|lifecycle| lifecycle.current_turn_generation())
+    }
+
     /// Called after a model config or user-hosted credential save succeeds.
     /// Only bumps the non-sensitive in-memory revision; already-spawned engines
     /// are not interrupted, and the next turn safely reclaims and rebuilds
@@ -3609,8 +3620,20 @@ impl EnginePool {
     /// global active model. Read fresh from disk (the GUI may have just
     /// changed the default); falls back to the boot snapshot on failure.
     pub fn default_model_for_new_session(&self) -> (String, Option<String>) {
+        let (model, model_id, _) = self.default_model_for_new_session_with_origin();
+        (model, model_id)
+    }
+
+    /// Same resolution with the inherited-default provenance. 闭源侧出处是
+    /// 账户平台目录默认的 revision；开源侧无账户平台目录，出处恒为 None，
+    /// 第三槽位仅维持命令层/存储层契约（见 store 的
+    /// `create_new_inheriting_default` 注记）。
+    pub(crate) fn default_model_for_new_session_with_origin(
+        &self,
+    ) -> (String, Option<String>, Option<String>) {
         let prefs = UserPrefs::load();
-        default_model_for_new_session_from(&prefs, &self.bridge)
+        let (model, model_id) = default_model_for_new_session_from(&prefs, &self.bridge);
+        (model, model_id, None)
     }
 
     #[cfg(any(feature = "benchmark-hooks", test))]
@@ -6070,6 +6093,11 @@ mod scheduled_model_tests {
             credential_state: CredentialState::Missing,
             has_secret: false,
             credential_action: None,
+            preserve_context_window_tokens: false,
+
+            context_window_edit_requested: false,
+
+            reasoning_effort_only: false,
         };
         let bridge = Pinvou3Bridge::test_fixture(Some(model));
         let (prepared, _prepared_model, _pins) = super::EnginePool::prepare_runtime_model_with(
@@ -6675,6 +6703,11 @@ mod scheduled_model_tests {
             credential_state: CredentialState::Missing,
             has_secret: false,
             credential_action: None::<CredentialEditAction>,
+            preserve_context_window_tokens: false,
+
+            context_window_edit_requested: false,
+
+            reasoning_effort_only: false,
         }
     }
 
@@ -10392,6 +10425,11 @@ mod probed_facts_wiring_tests {
             credential_state: CredentialState::Missing,
             has_secret: false,
             credential_action: None,
+            preserve_context_window_tokens: false,
+
+            context_window_edit_requested: false,
+
+            reasoning_effort_only: false,
         }
     }
 

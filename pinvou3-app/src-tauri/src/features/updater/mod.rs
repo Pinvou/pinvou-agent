@@ -22,7 +22,18 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use tauri::AppHandle;
 
-mod platform;
+// S10 PORT of the upstream update-health ledger (update-health.json, local
+// file, no network): the observe/record/commit API is upstream's shared
+// update lifecycle surface. The community updater below is a static-HTTP
+// stub (no download/install legs yet), so only the boot-time observe half
+// is consumed today; the record/commit legs stay compiled for the pending
+// updater work that will call them.
+#[allow(dead_code)]
+mod health;
+
+pub(crate) fn observe_pending_update_health() {
+    health::observe_pending_update(env!("CARGO_PKG_VERSION"), std::env::consts::OS);
+}
 
 pub(crate) fn cleanup_stale_backup() {
     platform::cleanup_stale_backup();

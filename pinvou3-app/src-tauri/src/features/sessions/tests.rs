@@ -9,8 +9,8 @@
 use super::*;
 use crate::core::mode_state::ModeLane;
 use crate::platform::paths;
-use crate::platform::paths::tests::ENV_LOCK;
-use crate::platform::prefs::UserPrefs;
+use crate::platform::paths::tests::{ENV_LOCK, EnvVarGuard};
+use crate::platform::prefs::{ModelSelectionRef, UserPrefs};
 use anyhow::Result;
 use chrono::Utc;
 use deepseek_tui::models::{ContentBlock, ImageUrlContent, Message, SystemPrompt};
@@ -28,10 +28,9 @@ use super::store::{
 };
 use super::validators::generate_session_id;
 
-/// RAII teardown for `isolated_store`. Field order is drop order: env is
-/// restored while the lock is still held → ENV_LOCK is released → the
-/// temporary home is deleted last (the store leaves the tuple before the
-/// guard does).
+/// RAII teardown for `isolated_store`: Drop removes the temporary home while
+/// the environment lock is held; field order then restores the environment
+/// before releasing that lock.
 struct TestHomeGuard {
     _env: crate::platform::test_support::EnvRestore,
     _lock: std::sync::MutexGuard<'static, ()>,
@@ -44,14 +43,29 @@ impl Drop for TestHomeGuard {
     }
 }
 
-/// Use `platform::test_support::locked_env` to take ENV_LOCK and snapshot the
-/// env in one step — avoids racing tests that mutate PINVOU3_HOME in
-/// parallel. Returns the store plus a guard; only after the guard drops are
-/// the lock released, the env restored, and the temporary home deleted: the
-/// test neither leaks a whole seeded repo into /tmp nor leaves PINVOU3_HOME
-/// dangling on a deleted directory.
+/// Take the process-level environment lock and restore both the prior home
+/// and temporary-directory cleanup on every exit, including panics.
 fn isolated_store() -> (SessionStore, TestHomeGuard) {
     let (lock, env) = crate::platform::test_support::locked_env(&["PINVOU3_HOME"]);
+    let tmp = std::env::temp_dir().join(format!(
+        "pinvou3-sessions-test-{}-{}",
+        std::process::id(),
+        paths::tests::unique_suffix()
+    ));
+    // SAFETY: platform::paths::tests::ENV_LOCK held; env writes are serialized.
+    unsafe { std::env::set_var("PINVOU3_HOME", &tmp) };
+    let store = SessionStore::boot_with_scheduled_root(tmp.join("scheduled")).expect("boot");
+    (
+        store,
+        TestHomeGuard {
+            _env: env,
+            _lock: lock,
+            home: tmp,
+        },
+    )
+}
+
+fn boot_isolated_store_locked() -> SessionStore {
     // pid + in-process counter: paths::tests::ENV_LOCK doc warns nanos-only
     // names can collide across two concurrent cargo test processes (the
     // lock only serializes in-process) — a collision shares the dir, and
@@ -64,32 +78,63 @@ fn isolated_store() -> (SessionStore, TestHomeGuard) {
     // SAFETY: platform::paths::tests::ENV_LOCK held; env writes are serialized.
     unsafe { std::env::set_var("PINVOU3_HOME", &tmp) };
     let store = SessionStore::boot_with_scheduled_root(tmp.join("scheduled")).expect("boot");
-    // The lock is held in the guard until the test ends: the assertions below
-    // need PINVOU3_HOME to still be this value for their whole run.
-    (
-        store,
-        TestHomeGuard {
-            _env: env,
-            _lock: lock,
-            home: tmp,
-        },
-    )
+    // Note: no remove_var — the lock has not dropped yet, and the assertions
+    // below need PINVOU3_HOME to still be this value.
+    store
 }
 
-/// Assert that the sessions root contains a quarantine evidence file whose
-/// name contains `needle` and whose bytes are preserved verbatim. Shared by
-/// the three quarantine-refusal tests: quarantine naming changes only here.
-fn assert_quarantine_evidence(needle: &str, expected: &[u8]) {
-    let evidence = std::fs::read_dir(crate::platform::paths::sessions_root())
-        .expect("list sessions root")
-        .filter_map(|entry| entry.ok())
-        .find(|entry| entry.file_name().to_string_lossy().contains(needle))
-        .unwrap_or_else(|| panic!("quarantine evidence file matching {needle}"));
-    assert_eq!(
-        std::fs::read(evidence.path()).expect("read quarantine evidence"),
-        expected,
-        "the quarantined bytes must be preserved verbatim"
-    );
+/// A synchronous test scope: restore HOME after dropping the store and before
+/// releasing ENV_LOCK. The historical isolated_store contract stays unchanged.
+pub(crate) fn with_isolated_store_restoring_home<R>(action: impl FnOnce(&SessionStore) -> R) -> R {
+    let guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    with_isolated_store_restoring_home_locked(&guard, action)
+}
+
+fn with_isolated_store_restoring_home_locked<R>(
+    _guard: &std::sync::MutexGuard<'static, ()>,
+    action: impl FnOnce(&SessionStore) -> R,
+) -> R {
+    let previous = std::env::var_os("PINVOU3_HOME");
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _home = EnvVarGuard::capture(&["PINVOU3_HOME"]);
+        let store = boot_isolated_store_locked();
+        action(&store)
+    }));
+    // Both normal and unwinding exits restore the exact Option<OsString>
+    // while the caller still holds the same process-level environment lock.
+    assert_eq!(std::env::var_os("PINVOU3_HOME"), previous);
+    match outcome {
+        Ok(value) => value,
+        Err(payload) => std::panic::resume_unwind(payload),
+    }
+}
+
+#[test]
+fn isolated_store_scope_restores_existing_and_absent_home_on_success_and_panic() {
+    let guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let _outer = EnvVarGuard::capture(&["PINVOU3_HOME"]);
+    let owned_home = tempfile::tempdir().unwrap();
+    for initial in [None, Some(owned_home.path().as_os_str().to_owned())] {
+        // SAFETY: ENV_LOCK is held until the outer restore guard has dropped.
+        match &initial {
+            // SAFETY: ENV_LOCK is held; env writes are serialized in-process.
+            Some(value) => unsafe { std::env::set_var("PINVOU3_HOME", value) },
+            // SAFETY: ENV_LOCK is held; env writes are serialized in-process.
+            None => unsafe { std::env::remove_var("PINVOU3_HOME") },
+        }
+        for panic in [false, true] {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                with_isolated_store_restoring_home_locked(&guard, |store| {
+                    assert_eq!(store.manager.sessions_dir(), paths::sessions_root());
+                    if panic {
+                        std::panic::panic_any("owned-test-scope-unwind");
+                    }
+                });
+            }));
+            assert_eq!(result.is_err(), panic);
+            assert_eq!(std::env::var_os("PINVOU3_HOME"), initial);
+        }
+    }
 }
 
 fn record_session_deletions(store: &SessionStore) -> Arc<std::sync::Mutex<Vec<String>>> {
@@ -190,6 +235,16 @@ fn task_workspace(store: &SessionStore, task_id: &str) -> PathBuf {
 }
 
 #[test]
+fn create_new_persists_and_lists() {
+    let (store, _g) = isolated_store();
+    let s = store
+        .create_new("/model".into(), None, std::env::temp_dir())
+        .expect("create");
+    let list = store.list().expect("list");
+    assert!(list.iter().any(|m| m.id == s.metadata.id));
+}
+
+#[test]
 fn list_cache_shares_snapshot_and_invalidates_on_write() {
     let (store, _g) = isolated_store();
     let s1 = store
@@ -281,64 +336,6 @@ fn list_cache_stale_generation_snapshot_is_never_served() {
         title.as_deref(),
         Some("OLD-STALE"),
         "a stale-generation snapshot must never be served"
-    );
-}
-
-#[test]
-fn foreign_write_invalidates_the_list_cache() {
-    // Cross-process motivation (the reason headless persistence works at
-    // all): headless `agent run` and the GUI share one PINVOU3_HOME, and a
-    // create/delete by the other process does not move this process's
-    // list_cache generation counter — only the second-dimension token of the
-    // sessions directory entry-name set (sorted entry names, see
-    // `sessions_dir_change_token`) can pierce the cache; the mtime shape was
-    // already replaced (a create+delete within one tick would miss the
-    // invalidation). A second store instance simulates the "other process"
-    // write path.
-    let (store_a, _g) = isolated_store();
-    let s1 = store_a
-        .create_new("/model".into(), None, std::env::temp_dir())
-        .expect("create in process A");
-    // Warm process A's cache.
-    let warm = store_a.list_sessions_cached().expect("warm cache");
-    assert!(warm.iter().any(|m| m.id == s1.metadata.id));
-
-    // Another process boots the same sessions directory and creates a new
-    // session (this process performs no writes).
-    let store_b = SessionStore::boot_with_scheduled_root(
-        crate::platform::paths::sessions_root()
-            .parent()
-            .expect("sessions root has a parent")
-            .join("scheduled"),
-    )
-    .expect("boot process B");
-    let s2 = store_b
-        .create_new("/model".into(), None, std::env::temp_dir())
-        .expect("foreign create");
-
-    let after_create = store_a
-        .list_sessions_cached()
-        .expect("read after foreign create");
-    assert!(
-        after_create.iter().any(|m| m.id == s2.metadata.id),
-        "a foreign create must invalidate the list cache: the headless run's \
-         session has to appear in the GUI list"
-    );
-    assert!(
-        !std::sync::Arc::ptr_eq(&warm, &after_create),
-        "the foreign write must not be served from the warm snapshot"
-    );
-
-    // External deletes must be visible too: an evicted/deleted session must
-    // not linger in the list.
-    store_b.delete(&s2.metadata.id).expect("foreign delete");
-    let after_delete = store_a
-        .list_sessions_cached()
-        .expect("read after foreign delete");
-    assert!(
-        !after_delete.iter().any(|m| m.id == s2.metadata.id),
-        "a foreign delete must invalidate the list cache: an evicted session \
-         must disappear from the GUI list"
     );
 }
 
@@ -533,198 +530,6 @@ fn session_workspace_binding_survives_reload() {
     let _ = std::fs::remove_dir_all(&bound_dir);
 }
 
-/// Round-12 review: the binding sidecars carry the user's workspace absolute
-/// paths, so every production write path must land 0600 like the transcript
-/// beside them (89f621e42's stated intent). Covers all three: the first
-/// bind, the rebind phase-3 sidecar rewrite, and the legacy-table rewrite
-/// (seeded 0644 the way an old build wrote it — the rewrite must replace the
-/// file, not keep its loose mode).
-#[cfg(unix)]
-#[test]
-fn workspace_binding_writes_are_private() {
-    use std::os::unix::fs::PermissionsExt;
-    let (store, _g) = isolated_store();
-    let s = store
-        .create_new("/model".into(), None, std::env::temp_dir())
-        .expect("create");
-    let from = unique_temp_dir("binding-private-from");
-    std::fs::create_dir_all(&from).expect("create bound dir");
-    store
-        .bind_session_workspace(&s.metadata.id, from.clone())
-        .expect("bind");
-
-    let sessions_dir = store.manager.sessions_dir();
-    let sidecar = sessions_dir
-        .join(&s.metadata.id)
-        .join("workspace-binding.json");
-    let mode = std::fs::metadata(&sidecar)
-        .expect("binding sidecar exists")
-        .permissions()
-        .mode();
-    assert_eq!(mode & 0o777, 0o600, "binding sidecar must be 0600");
-
-    // Round-40 M10: the two KEYCHAIN setters (the SF3 carriers — a plain
-    // atomic_write demotes an existing 0600 sidecar to umask-default 0644)
-    // must keep the private mode through a full replacement write.
-    store
-        .set_session_workspace_roots(&s.metadata.id, vec![from.clone()])
-        .expect("keychain setter");
-    let mode = std::fs::metadata(&sidecar)
-        .expect("keychain setter rewrote the sidecar")
-        .permissions()
-        .mode();
-    assert_eq!(
-        mode & 0o777,
-        0o600,
-        "set_session_workspace_roots must keep the sidecar 0600"
-    );
-    store
-        .set_session_workspace_roots_with_explicit_ancestors(
-            &s.metadata.id,
-            vec![from.clone()],
-            vec![from.clone()],
-        )
-        .expect("provenance keychain setter");
-    let mode = std::fs::metadata(&sidecar)
-        .expect("the provenance setter rewrote the sidecar")
-        .permissions()
-        .mode();
-    assert_eq!(
-        mode & 0o777,
-        0o600,
-        "set_session_workspace_roots_with_explicit_ancestors must keep the sidecar 0600"
-    );
-
-    // Seed the legacy table the way a pre-sidecar build left it (umask
-    // 0644), so the rebind's legacy-table rewrite fires and must land
-    // private too.
-    let legacy = sessions_dir.join("_session_workspaces.json");
-    std::fs::write(
-        &legacy,
-        serde_json::to_vec(&serde_json::json!({
-            s.metadata.id.clone(): from.display().to_string()
-        }))
-        .expect("serialize legacy table"),
-    )
-    .expect("seed legacy table");
-
-    let to = unique_temp_dir("binding-private-to");
-    std::fs::create_dir_all(&to).expect("create target dir");
-    // The legacy-table rewrite failure aborts the whole rebind on this
-    // branch (REBIND_LEGACY_TABLE_UNWRITABLE, round-12 B1) instead of
-    // reporting a `legacy_sync_failed` flag, so the successful return below
-    // already proves the rewrite landed and the mode checks are meaningful.
-    store.rebind_workspace_bindings(&from, &to).expect("rebind");
-
-    let mode = std::fs::metadata(&sidecar)
-        .expect("rewritten sidecar exists")
-        .permissions()
-        .mode();
-    assert_eq!(mode & 0o777, 0o600, "rewritten sidecar must stay 0600");
-    let mode = std::fs::metadata(&legacy)
-        .expect("rewritten legacy table exists")
-        .permissions()
-        .mode();
-    assert_eq!(mode & 0o777, 0o600, "rewritten legacy table must be 0600");
-
-    let _ = std::fs::remove_dir_all(&from);
-    let _ = std::fs::remove_dir_all(&to);
-}
-
-/// Every session sidecar carries user data (which sessions exist, which are
-/// pinned, which model and mode each uses) and must be written 0600 like the
-/// transcript beside it — on creation AND when rewriting a world-readable
-/// file an older build left behind (the rename must replace the inode, not
-/// inherit its mode).
-///
-/// Table-driven over all five: the binding sidecar above had assertions, the
-/// other five had none, so reverting any one of them to a non-private write
-/// helper left the suite green.
-#[cfg(unix)]
-#[test]
-fn every_session_sidecar_is_written_private() {
-    use std::os::unix::fs::PermissionsExt;
-    let (store, _g) = isolated_store();
-    let sessions_dir = store.manager.sessions_dir();
-
-    // (file name, first write, second write). The two writes must differ:
-    // every mutator short-circuits when the map is unchanged, so repeating
-    // one write would skip the rewrite this test is here to observe.
-    type Write<'a> = Box<dyn Fn() + 'a>;
-    let writes: Vec<(&str, Write<'_>, Write<'_>)> = vec![
-        (
-            "_pinned_sessions.json",
-            Box::new(|| store.set_pinned("perm-a", true).expect("pin a")),
-            Box::new(|| store.set_pinned("perm-b", true).expect("pin b")),
-        ),
-        (
-            "_hidden_sessions.json",
-            Box::new(|| store.set_hidden("perm-a", true).expect("archive a")),
-            Box::new(|| store.set_hidden("perm-b", true).expect("archive b")),
-        ),
-        (
-            "_session_mode_states.json",
-            Box::new(|| {
-                store
-                    .set_mode_and_persist("perm-a", SerializableMode::Plan)
-                    .expect("mode plan")
-            }),
-            Box::new(|| {
-                store
-                    .set_mode_and_persist("perm-a", SerializableMode::Yolo)
-                    .expect("mode yolo")
-            }),
-        ),
-        (
-            "_session_models.json",
-            Box::new(|| {
-                store
-                    .set_session_model_id("perm-a", Some("gpt-x".to_string()))
-                    .expect("model x")
-            }),
-            Box::new(|| {
-                store
-                    .set_session_model_id("perm-a", Some("gpt-y".to_string()))
-                    .expect("model y")
-            }),
-        ),
-        (
-            "_multi_agent.json",
-            Box::new(|| {
-                store
-                    .set_multi_agent("perm-a", true)
-                    .expect("multi-agent a")
-            }),
-            Box::new(|| {
-                store
-                    .set_multi_agent("perm-b", true)
-                    .expect("multi-agent b")
-            }),
-        ),
-    ];
-
-    for (name, first, second) in &writes {
-        let path = sessions_dir.join(name);
-        first();
-        let mode = std::fs::metadata(&path)
-            .unwrap_or_else(|e| panic!("{name} must exist after its write: {e}"))
-            .permissions()
-            .mode();
-        assert_eq!(mode & 0o777, 0o600, "{name} must be created private");
-
-        // Now the upgrade shape: an old build's world-readable file, which a
-        // later write must replace rather than inherit the mode of.
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))
-            .unwrap_or_else(|e| panic!("loosen {name}: {e}"));
-        second();
-        let mode = std::fs::metadata(&path)
-            .unwrap_or_else(|e| panic!("{name} must exist after the rewrite: {e}"))
-            .permissions()
-            .mode();
-        assert_eq!(mode & 0o777, 0o600, "{name} must be tightened on rewrite");
-    }
-}
-
 /// Directory rebind candidate scan for the plain-chat lane (review #463
 /// round-8 B1): a chat bound through `create_session` carries only the
 /// round-10 Major 2: artifacts[].storage_path persists absolute workspace
@@ -872,6 +677,54 @@ fn rebound_plain_chat_bindings_are_scanned_and_rewritten() {
     let _ = std::fs::remove_dir_all(&from);
     let _ = std::fs::remove_dir_all(&elsewhere);
     let _ = std::fs::remove_dir_all(&sibling_prefix);
+    let _ = std::fs::remove_dir_all(&to);
+}
+
+/// A failed binding rewrite must not advance the cache (same all-or-nothing
+/// convention as `bind_session_workspace`) and must leave the sidecar matching
+/// the old prefix, so the next rebind scan finds it again and converges.
+#[test]
+fn rebound_plain_chat_binding_failure_keeps_old_path_and_reports() {
+    let (store, _g) = isolated_store();
+    let from = unique_temp_dir("rebind-bindings-fail-from");
+    let bound = from.join("nested");
+    std::fs::create_dir_all(&bound).expect("create bound dir");
+    let session = store
+        .create_new("/model".into(), None, std::env::temp_dir())
+        .expect("create");
+    store
+        .bind_session_workspace(&session.metadata.id, bound.clone())
+        .expect("bind");
+
+    // Occupy the sidecar path itself with a directory: the atomic replacement
+    // cannot commit and reports RecoveryRequired (the codex sidecar tests use
+    // the sibling `.tmp` occupation, which does not apply here because
+    // `atomic_write` stages under a unique temp name).
+    let sidecar = paths::sessions_root()
+        .join(&session.metadata.id)
+        .join("workspace-binding.json");
+    std::fs::remove_file(&sidecar).expect("remove bound sidecar");
+    std::fs::create_dir_all(&sidecar).expect("occupy sidecar path");
+
+    let to = unique_temp_dir("rebind-bindings-fail-to");
+    std::fs::create_dir_all(&to).expect("create target dir");
+    assert!(
+        !store.rebind_workspace_binding(&session.metadata.id, to.join("nested")),
+        "a failed sidecar write must be reported, never silently counted as rebound"
+    );
+    assert_eq!(
+        store.session_workspace_binding(&session.metadata.id),
+        Some(bound.clone()),
+        "the cache must not claim a move disk does not have"
+    );
+    assert_eq!(
+        store.workspace_bindings_under(&from),
+        vec![(session.metadata.id.clone(), bound.clone())],
+        "the stale sidecar still matches the old prefix, so a rerun retries it"
+    );
+
+    let _ = std::fs::remove_dir_all(&sidecar);
+    let _ = std::fs::remove_dir_all(&from);
     let _ = std::fs::remove_dir_all(&to);
 }
 
@@ -1359,19 +1212,6 @@ fn chat_engine_state(messages: Vec<Message>) -> ChatEngineState {
     }
 }
 
-/// Persist an engine snapshot the way an always-admitted forwarder would,
-/// without a commit hook.
-fn persist_engine_state(
-    store: &SessionStore,
-    id: &str,
-    state: &ChatEngineState,
-) -> deepseek_tui::session_manager::SavedSession {
-    store
-        .persist_chat_engine_state_with_commit(id, state, || true, |_| {})
-        .expect("persist engine snapshot")
-        .expect("an always-true admit gate admits")
-}
-
 #[test]
 fn ordinary_session_updated_snapshot_is_persisted_authoritatively() {
     let (store, _g) = isolated_store();
@@ -1389,11 +1229,12 @@ fn ordinary_session_updated_snapshot_is_persisted_authoritatively() {
         user_text("visible user prompt"),
         assistant_text("authoritative answer"),
     ];
-    let saved = persist_engine_state(
-        &store,
-        &session.metadata.id,
-        &chat_engine_state(authoritative.clone()),
-    );
+    let saved = store
+        .persist_chat_engine_state(
+            &session.metadata.id,
+            &chat_engine_state(authoritative.clone()),
+        )
+        .expect("persist ordinary SessionUpdated");
 
     assert_eq!(saved.messages, authoritative);
     assert_eq!(saved.metadata.message_count, 2);
@@ -1462,131 +1303,6 @@ fn create_empty_with_id_carries_the_localizable_new_chat_placeholder() {
             .title,
         super::store::NEW_CHAT_TITLE,
         "the persisted record is what the GUI list renders"
-    );
-}
-
-/// Headless session ids persist for good now, so a second create with the
-/// same caller-chosen id must fail loud instead of silently replacing the
-/// kept record (transcript loss, and the old pin would transfer to the new
-/// stub).
-#[test]
-fn create_empty_with_id_refuses_to_overwrite_an_existing_record() {
-    let (store, _g) = isolated_store();
-    let requested_id = "eval_collision_guard";
-
-    store
-        .create_empty_with_id(
-            requested_id.to_string(),
-            "/model".into(),
-            None,
-            std::env::temp_dir(),
-        )
-        .expect("first create");
-
-    assert!(store.chat_session_record_exists(requested_id));
-    assert!(
-        !store
-            .chat_session_has_messages(requested_id)
-            .expect("classify the fresh stub"),
-        "a freshly created session is a zero-message stub"
-    );
-
-    let second = store.create_empty_with_id(
-        requested_id.to_string(),
-        "/model".into(),
-        None,
-        std::env::temp_dir(),
-    );
-    assert!(
-        second.is_err(),
-        "a second create with the same id must not overwrite the record"
-    );
-    assert!(store.chat_session_record_exists(requested_id));
-}
-
-#[test]
-fn create_empty_with_id_refusal_leaves_the_retained_transcript_and_pin_untouched() {
-    let (store, _g) = isolated_store();
-    let retained = "eval_collision_survivor";
-
-    // Seed the record a PID-reused fresh id would collide with: a started
-    // transcript plus a durable pin — exactly what a silent overwrite would
-    // destroy or inherit onto the new stub.
-    store
-        .create_empty_with_id(
-            retained.to_string(),
-            "/model".into(),
-            None,
-            std::env::temp_dir(),
-        )
-        .expect("seed the retained record");
-    store
-        .update_messages(&retained, vec![user_text("real work")])
-        .expect("start the transcript");
-    store.set_pinned(retained, true).expect("pin the session");
-    let pin_file = paths::sessions_root().join("_pinned_sessions.json");
-
-    let colliding = store.create_empty_with_id(
-        retained.to_string(),
-        "/model".into(),
-        None,
-        std::env::temp_dir(),
-    );
-    assert!(
-        colliding.is_err(),
-        "the collision must be refused instead of replacing the record"
-    );
-
-    // The retained transcript survives verbatim, asserted against a reopened
-    // store so the check reads the durable record rather than this process's
-    // caches; the pin file is parsed for the same reason.
-    let reopened = reopen_store(&store).expect("reopen the store");
-    let survived = reopened
-        .load(&retained)
-        .expect("the retained record must survive the refused create");
-    assert_eq!(
-        survived.messages,
-        vec![user_text("real work")],
-        "the refused create must not truncate or replace the transcript"
-    );
-    let durable = parse_pin_file(&pin_file);
-    assert!(
-        durable.contains_key(retained),
-        "the refused create must not drop the retained session's pin: {durable:?}"
-    );
-}
-
-#[test]
-fn chat_session_has_messages_reflects_the_durable_transcript() {
-    let (store, _g) = isolated_store();
-    let session = store
-        .create_new("/model".into(), None, std::env::temp_dir())
-        .expect("create chat");
-    assert!(
-        !store
-            .chat_session_has_messages(&session.metadata.id)
-            .expect("classify the empty transcript"),
-        "a session without messages is a stub"
-    );
-
-    store
-        .update_messages(&session.metadata.id, vec![user_text("hello")])
-        .expect("append the first message");
-    assert!(
-        store
-            .chat_session_has_messages(&session.metadata.id)
-            .expect("classify the started transcript"),
-        "a session with admitted messages has started"
-    );
-    // The classifier's promise is the DURABLE transcript: a fresh store over
-    // the same home must read the same classification from disk, not from
-    // this process's caches.
-    let reopened = reopen_store(&store).expect("reopen the store");
-    assert!(
-        reopened
-            .chat_session_has_messages(&session.metadata.id)
-            .expect("classify the reopened transcript"),
-        "a session with admitted messages is still started after a reopen"
     );
 }
 
@@ -1943,7 +1659,7 @@ fn scheduled_conversation_model_override_precedes_profile_fallback() {
     store
         .session_models
         .write()
-        .insert(id.clone(), "legacy-model-id".to_string());
+        .insert(id.clone(), ModelSelectionRef::local("legacy-model-id"));
 
     assert_eq!(
         store.session_model_id(&id).as_deref(),
@@ -2059,7 +1775,28 @@ fn scheduled_spawn_base_reads_through_the_mutation_gate() {
 
 #[test]
 fn scheduled_engine_token_accounting_preserves_persisted_totals_across_restarts() {
-    let (store, _g) = isolated_store();
+    with_isolated_store_restoring_home(|store| {
+        struct FixtureCleanup(PathBuf);
+
+        impl Drop for FixtureCleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let _fixture = FixtureCleanup(
+            store
+                .manager
+                .sessions_dir()
+                .parent()
+                .expect("fixture home")
+                .to_path_buf(),
+        );
+        scheduled_engine_token_accounting_contract(store);
+    });
+}
+
+fn scheduled_engine_token_accounting_contract(store: &SessionStore) {
     let scheduled = store
         .create_scheduled_run(scheduled_profile("task-token-accounting"))
         .expect("create scheduled run");
@@ -2091,15 +1828,27 @@ fn scheduled_engine_token_accounting_preserves_persisted_totals_across_restarts(
     );
 
     let reloaded = reopen_store(&store).expect("restart before later turn");
+    reloaded
+        .persist_scheduled_engine_state(
+            &id,
+            scheduled_engine_state(
+                vec![text_message("assistant", "later turn")],
+                ScheduledRunMode::Yolo,
+                ScheduledTokenAccounting::PreservePersisted,
+            ),
+        )
+        .expect("persist later engine snapshot");
+
     assert_eq!(
         reloaded
             .load(&id)
-            .expect("load persisted total after restart")
+            .expect("load preserved total")
             .metadata
             .total_tokens,
         100,
-        "the durable total must survive the restart before cumulative writes"
+        "engine-state persistence must keep the durable token total"
     );
+
     reloaded
         .persist_scheduled_engine_state(
             &id,
@@ -2511,8 +2260,8 @@ fn checked_scheduled_delete_removes_profile_json_and_runtime_directory() {
     store
         .set_session_model_id(&id, Some("override-model".to_string()))
         .expect("scheduled conversation model override");
-    store.set_hidden(&id, true).expect("archive");
-    store.set_pinned(&id, true).expect("pin");
+    store.set_hidden(&id, true).unwrap();
+    store.set_pinned(&id, true).unwrap();
 
     let err = store
         .delete(&id)
@@ -2567,8 +2316,8 @@ fn scheduled_delete_notifies_hook_when_record_commit_precedes_cleanup_error() {
     store
         .set_session_model_id(&id, Some("partial-delete-model".to_string()))
         .expect("set scheduled model override");
-    store.set_hidden(&id, true).expect("archive");
-    store.set_pinned(&id, true).expect("pin");
+    store.set_hidden(&id, true).unwrap();
+    store.set_pinned(&id, true).unwrap();
     let deletions = record_session_deletions(&store);
     store
         .inject_post_record_delete_fault(&id, ErrorKind::PermissionDenied)
@@ -2623,8 +2372,8 @@ fn scheduled_delete_retry_finishes_runtime_cleanup_after_profile_removal() {
     store
         .set_session_model_id(&id, Some("stale-model".to_string()))
         .expect("set scheduled model override");
-    store.set_hidden(&id, true).expect("archive");
-    store.set_pinned(&id, true).expect("pin");
+    store.set_hidden(&id, true).unwrap();
+    store.set_pinned(&id, true).unwrap();
     store
         .inject_post_record_delete_fault(&id, ErrorKind::PermissionDenied)
         .expect("leave the runtime directory after durable record deletion");
@@ -2743,18 +2492,7 @@ fn scheduled_delete_profile_persistence_failure_remains_retryable_after_record_c
 
 #[test]
 fn scheduled_creation_rolls_back_when_profile_write_fails() {
-    // This test deliberately bypasses isolated_store (which brings its own
-    // root and does not depend on PINVOU3_HOME), but its
-    // create_new/create_scheduled_run calls drain the process-global
-    // candidate queue (store.rs TEST_GENERATED_ID_QUEUE) — the default
-    // `cargo test` run is multi-threaded, so it must hold ENV_LOCK to
-    // serialize against the wiring-pin tests; otherwise it could steal the
-    // whole queue between a wiring test's push and its consume and turn an
-    // expect_err spuriously red (R2 REQUIRED-2; CI's --test-threads=1
-    // masks this race window).
-    let _env_lock = ENV_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _env = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let root = std::env::temp_dir().join(format!(
         "pinvou3-scheduled-rollback-{}",
         std::time::SystemTime::now()
@@ -2847,10 +2585,10 @@ fn scheduled_sessions_wait_for_coordinated_run_retention() {
             .mode_states
             .write()
             .insert(scheduled.metadata.id.clone(), SessionModeState::default());
-        store
-            .session_models
-            .write()
-            .insert(scheduled.metadata.id.clone(), "stale-model".to_string());
+        store.session_models.write().insert(
+            scheduled.metadata.id.clone(),
+            ModelSelectionRef::local("stale-model"),
+        );
         store
             .pinned_sessions
             .write()
@@ -2961,367 +2699,6 @@ fn chat_retention_does_not_evict_scheduled_conversation() {
     );
 }
 
-/// Pinned sessions are the user's explicit "keep forever" mark: excluded from
-/// the 50 cap and from eviction. A headless `agent run` shares the same store
-/// by default; without the exemption a single batch run would silently delete
-/// the user's pinned GUI sessions.
-#[test]
-fn chat_retention_exempts_pinned_sessions_from_cap_and_eviction() {
-    let (store, _g) = isolated_store();
-    let now = Utc::now();
-    let mut ids = Vec::new();
-    for index in 0..MAX_SESSIONS_PER_KIND {
-        let mut session = chat_model_session(format!("pinned-exempt-{index}"));
-        session.metadata.updated_at = now - chrono::Duration::seconds(index as i64);
-        store.save(&session).expect("seed session");
-        ids.push(session.metadata.id);
-    }
-    // updated_at decreases with index: ids[MAX-1] is the oldest. Pinning it
-    // moves it out of the budget; two fresh unpinned sessions then push the
-    // unpinned count to 51, and eviction must skip the pinned oldest session
-    // and land on the oldest unpinned one (ids[MAX-2]).
-    let pinned_id = ids[MAX_SESSIONS_PER_KIND - 1].clone();
-    store.set_pinned(&pinned_id, true).expect("pin");
-    for suffix in ["fresh-a", "fresh-b"] {
-        let fresh = chat_model_session(format!("pinned-exempt-{suffix}"));
-        store.save(&fresh).expect("persist fresh session");
-    }
-
-    assert!(
-        store.load(&pinned_id).is_ok(),
-        "pinned sessions must survive retention eviction"
-    );
-    assert!(
-        store.load(&ids[MAX_SESSIONS_PER_KIND - 2]).is_err(),
-        "the oldest unpinned session is evicted first"
-    );
-    assert!(store.is_pinned(&pinned_id));
-    assert_eq!(
-        store.list().expect("chat list").len(),
-        MAX_SESSIONS_PER_KIND + 1,
-        "unpinned stays capped at 50 while the pinned session adds one extra"
-    );
-}
-
-/// With every session pinned, retention must fully disengage: pinned sessions
-/// neither count nor serve as eviction candidates (the sweep continues past
-/// each pinned entry), and an over-cap save must not delete anything.
-#[test]
-fn chat_retention_with_all_sessions_pinned_deletes_nothing() {
-    let (store, _g) = isolated_store();
-    let now = Utc::now();
-    for index in 0..MAX_SESSIONS_PER_KIND {
-        let mut session = chat_model_session(format!("all-pinned-{index}"));
-        session.metadata.updated_at = now - chrono::Duration::seconds(index as i64);
-        store.save(&session).expect("seed session");
-        store.set_pinned(&session.metadata.id, true).expect("pin");
-    }
-    // The 51st session is unpinned: the unpinned count 1 <= 50, so the whole
-    // sweep must produce no deletion.
-    let extra = chat_model_session("all-pinned-extra".to_string());
-    store.save(&extra).expect("persist the over-cap session");
-
-    assert_eq!(
-        store.list().expect("chat list").len(),
-        MAX_SESSIONS_PER_KIND + 1,
-        "all-pinned stores are exempt from the cap: nothing may be deleted"
-    );
-}
-
-/// A pin written to the durable pin file after this process booted (the
-/// cross-process GUI case: the user pins a session while a headless batch run
-/// is live) must still protect the session — the sweep consults the file, not
-/// the boot-time map.
-#[test]
-fn chat_retention_honors_pins_written_after_boot() {
-    let (store, _g) = isolated_store();
-    let now = Utc::now();
-    let mut ids = Vec::new();
-    for index in 0..MAX_SESSIONS_PER_KIND {
-        let mut session = chat_model_session(format!("durable-pin-{index}"));
-        session.metadata.updated_at = now - chrono::Duration::seconds(index as i64);
-        store.save(&session).expect("seed session");
-        ids.push(session.metadata.id);
-    }
-    // Simulate the GUI process pinning the oldest session through the durable
-    // file only: this store's in-memory map never learns about it.
-    let pinned_id = ids[MAX_SESSIONS_PER_KIND - 1].clone();
-    let pin_file = crate::platform::paths::sessions_root().join("_pinned_sessions.json");
-    let payload = format!(r#"[{{"id":"{pinned_id}","pinned_at":"2026-09-17T00:00:00+00:00"}}]"#);
-    std::fs::write(&pin_file, payload).expect("write the durable pin");
-
-    // updated_at decreases with index, so the two fresh 51st/52nd sessions
-    // push the sweep past the cap with the externally pinned session as the
-    // natural (oldest) victim.
-    for suffix in ["fresh-a", "fresh-b"] {
-        let fresh = chat_model_session(format!("durable-pin-{suffix}"));
-        store.save(&fresh).expect("persist the over-cap session");
-    }
-
-    assert!(
-        store.load(&pinned_id).is_ok(),
-        "a pin written after boot must protect the session from this sweep"
-    );
-    assert!(
-        store.load(&ids[MAX_SESSIONS_PER_KIND - 2]).is_err(),
-        "the oldest unpinned session is evicted instead"
-    );
-    assert!(
-        !store.is_pinned(&pinned_id),
-        "the sweep reads the durable file without adopting it into the boot-time map"
-    );
-}
-
-/// A torn or unreadable pin file must not widen the eviction set: the sweep
-/// falls back to the boot-time map, which still protects the pinned session.
-#[test]
-fn chat_retention_falls_back_to_boot_pins_when_pin_file_is_unreadable() {
-    let (store, _g) = isolated_store();
-    let now = Utc::now();
-    let mut ids = Vec::new();
-    for index in 0..MAX_SESSIONS_PER_KIND {
-        let mut session = chat_model_session(format!("torn-pin-{index}"));
-        session.metadata.updated_at = now - chrono::Duration::seconds(index as i64);
-        store.save(&session).expect("seed session");
-        ids.push(session.metadata.id);
-    }
-    let pinned_id = ids[MAX_SESSIONS_PER_KIND - 1].clone();
-    store.set_pinned(&pinned_id, true).expect("pin");
-    // Corrupt the durable file (a torn write shape): parsing fails, so the
-    // sweep must keep the boot-time map instead of treating every session as
-    // unpinned.
-    let pin_file = crate::platform::paths::sessions_root().join("_pinned_sessions.json");
-    std::fs::write(&pin_file, "{ not json").expect("corrupt the pin file");
-
-    // updated_at decreases with index, so the two fresh 51st/52nd sessions
-    // push the sweep past the cap with the pinned session as the natural
-    // (oldest) victim.
-    for suffix in ["fresh-a", "fresh-b"] {
-        let fresh = chat_model_session(format!("torn-pin-{suffix}"));
-        store.save(&fresh).expect("persist the over-cap session");
-    }
-
-    assert!(
-        store.load(&pinned_id).is_ok(),
-        "a torn pin file must not widen the eviction set"
-    );
-    assert!(
-        store.load(&ids[MAX_SESSIONS_PER_KIND - 2]).is_err(),
-        "the oldest unpinned session is evicted instead"
-    );
-}
-
-/// A pin file that is ALREADY corrupt when the process boots must stop the
-/// sweep, not run it with an empty exemption set.
-///
-/// The sibling test above seeds the boot map through `set_pinned` *before*
-/// corrupting the file, so the in-memory fallback is populated and the sweep
-/// is safe. The dangerous ordering is the reverse: `load_pinned_sessions` is a
-/// no-op on a parse failure, so the boot map ends up empty for exactly the
-/// same reason the file is unusable — and `SessionStore::boot` sweeps
-/// immediately afterwards, which would delete every pinned session.
-#[test]
-fn a_pin_file_corrupt_at_boot_stops_the_sweep_instead_of_evicting() {
-    let (store, _g) = isolated_store();
-    let now = Utc::now();
-    let mut ids = Vec::new();
-    // Exactly at the cap, so seeding itself evicts nothing.
-    for index in 0..MAX_SESSIONS_PER_KIND {
-        let mut session = chat_model_session(format!("boot-corrupt-pin-{index}"));
-        session.metadata.updated_at = now - chrono::Duration::seconds(index as i64);
-        store.save(&session).expect("seed session");
-        ids.push(session.metadata.id);
-    }
-
-    // Corrupt the file, then boot a second store over the same home: its load
-    // fails and leaves the in-memory map empty — the state the old fallback
-    // could not tell apart from "there are no pins".
-    let pin_file = crate::platform::paths::sessions_root().join("_pinned_sessions.json");
-    std::fs::write(&pin_file, "{ not json").expect("corrupt the pin file");
-    let rebooted = SessionStore::boot_with_scheduled_root(
-        crate::platform::paths::pinvou3_home().join("scheduled"),
-    )
-    .expect("re-boot against the corrupt pin file");
-
-    // Push past the cap through the rebooted store: this save runs the sweep,
-    // which is where an empty exemption set does its damage.
-    let mut overflow = chat_model_session("boot-corrupt-pin-overflow".to_string());
-    overflow.metadata.updated_at = now + chrono::Duration::seconds(1);
-    rebooted.save(&overflow).expect("push past the cap");
-
-    for id in &ids {
-        assert!(
-            rebooted.load(id).is_ok(),
-            "{id} was deleted while the keep-forever set was unknown; sitting over the cap is \
-             recoverable, deleting a session the user may have pinned is not"
-        );
-    }
-}
-
-/// A pin mutation against a corrupt pin file quarantines the file, and the
-/// quarantine must NOT disarm the sweep's fail-safe.
-///
-/// The save path deletes the pin file exactly when the in-memory map empties,
-/// so "no file" used to be read as authoritative "no pins" — but quarantine
-/// is a second remover: after the boot load failed on a corrupt file, the
-/// first mutation moves that file aside and returns `Err`, and the next sweep
-/// then saw a legitimately-looking absence and evicted every session whose
-/// keep-forever mark sat in the quarantined bytes. This is the sweep-side
-/// twin of `a_pin_file_corrupt_at_boot_stops_the_sweep_instead_of_evicting`:
-/// that test stops at the corrupt file, this one joins the mutation that
-/// quarantines it.
-#[test]
-fn a_quarantined_pin_file_keeps_the_sweep_refusing() {
-    let (store, _g) = isolated_store();
-    let now = Utc::now();
-    let mut ids = Vec::new();
-    // Exactly at the cap, so seeding itself evicts nothing.
-    for index in 0..MAX_SESSIONS_PER_KIND {
-        let mut session = chat_model_session(format!("quarantined-pin-{index}"));
-        session.metadata.updated_at = now - chrono::Duration::seconds(index as i64);
-        store.save(&session).expect("seed session");
-        ids.push(session.metadata.id);
-    }
-
-    // Corrupt the file, then boot a second store over the same home: its load
-    // fails and leaves both the boot map empty and the loaded flag unset.
-    let pin_file = crate::platform::paths::sessions_root().join("_pinned_sessions.json");
-    std::fs::write(&pin_file, "{ not json").expect("corrupt the pin file");
-    let rebooted = SessionStore::boot_with_scheduled_root(
-        crate::platform::paths::pinvou3_home().join("scheduled"),
-    )
-    .expect("re-boot against the corrupt pin file");
-
-    // The first mutation refuses AND quarantines the corrupt bytes aside.
-    let refusal = rebooted
-        .set_pinned("quarantined-pin-0", true)
-        .expect_err("a mutation over a corrupt pin file is refused");
-    assert!(
-        format!("{refusal:#}").contains("_pinned_sessions.json"),
-        "the refusal must name the sidecar it protected: {refusal:#}"
-    );
-    assert!(
-        !pin_file.exists(),
-        "the corrupt file is quarantined aside, so the sweep now sees an absence"
-    );
-
-    // Push past the cap through the same store: this save runs the sweep over
-    // a pin file that is now ABSENT while the boot load had failed — the
-    // sweep must still refuse, because the quarantined bytes may have held
-    // pins no surviving map knows about.
-    let mut overflow = chat_model_session("quarantined-pin-overflow".to_string());
-    overflow.metadata.updated_at = now + chrono::Duration::seconds(1);
-    rebooted.save(&overflow).expect("push past the cap");
-
-    for id in &ids {
-        assert!(
-            rebooted.load(id).is_ok(),
-            "{id} was deleted after its pin file was merely quarantined; an unknown \
-             keep-forever set must stop the sweep, not widen it to everything"
-        );
-    }
-}
-
-/// Quarantine falls back to the boot pin map when the boot load succeeded.
-///
-/// The corrupting order matters: the boot map is populated through
-/// `set_pinned` BEFORE the file corrupts, so the fallback is the honest boot
-/// truth. The mutation that quarantines the corrupt file must not cost the
-/// session its protection, and the sweep must still run — protection must not
-/// wedge retention.
-#[test]
-fn a_quarantine_falls_back_to_the_boot_pin_map() {
-    let (store, _g) = isolated_store();
-    let now = Utc::now();
-
-    // The pinned session is the OLDEST record, so under the old
-    // absence-is-authoritative reading it was the first eviction victim.
-    let mut pinned_session = chat_model_session("quarantine-fallback-pinned".to_string());
-    pinned_session.metadata.updated_at = now - chrono::Duration::seconds(100);
-    store
-        .save(&pinned_session)
-        .expect("seed the pinned session");
-    store
-        .set_pinned("quarantine-fallback-pinned", true)
-        .expect("pin the oldest session");
-
-    let mut next_ids = Vec::new();
-    for index in 0..MAX_SESSIONS_PER_KIND {
-        let mut session = chat_model_session(format!("quarantine-fallback-{index}"));
-        session.metadata.updated_at = now - chrono::Duration::seconds(index as i64);
-        store.save(&session).expect("seed session");
-        next_ids.push(session.metadata.id);
-    }
-
-    // Corrupt the file, then attempt one more pin: the mutation refuses and
-    // quarantines the corrupt bytes aside, leaving an absence the sweep must
-    // read through the boot map, not as "no pins".
-    let pin_file = crate::platform::paths::sessions_root().join("_pinned_sessions.json");
-    std::fs::write(&pin_file, "{ not json").expect("corrupt the pin file");
-    store
-        .set_pinned("quarantine-fallback-not-pinned", true)
-        .expect_err("a mutation over a corrupt pin file is refused");
-    assert!(
-        !pin_file.exists(),
-        "the corrupt file is quarantined aside, so the sweep now sees an absence"
-    );
-
-    // Push past the cap: the sweep runs, protects the pinned oldest session
-    // out of the boot map, and evicts the next-oldest instead — the fallback
-    // must protect without wedging retention.
-    let mut overflow = chat_model_session("quarantine-fallback-overflow".to_string());
-    overflow.metadata.updated_at = now + chrono::Duration::seconds(1);
-    store.save(&overflow).expect("push past the cap");
-
-    assert!(
-        store.load("quarantine-fallback-pinned").is_ok(),
-        "the pinned session was evicted even though the boot map holds its pin; a \
-         quarantine must not cost the session its protection"
-    );
-    // Newest-first sweep: with the pinned oldest protected, the victim is the
-    // oldest UNPINNED record, not the newest.
-    assert!(
-        store.load(&next_ids[MAX_SESSIONS_PER_KIND - 1]).is_err(),
-        "the sweep must still run after a quarantine: the oldest unpinned over-cap \
-         session should have been evicted"
-    );
-}
-
-/// Headless `agent run` sessions are evicted against their own budget.
-///
-/// Sharing the chat budget made every default-keep run permanently consume one
-/// of the user's 50 slots and delete their oldest conversation — transcript,
-/// workspace and checkpoints — with the only notice going to a stderr the
-/// desktop user never reads.
-#[test]
-fn headless_sessions_do_not_evict_gui_chats() {
-    let (store, _g) = isolated_store();
-    let now = Utc::now();
-    let mut chat_ids = Vec::new();
-    for index in 0..MAX_SESSIONS_PER_KIND {
-        let mut session = chat_model_session(format!("gui-chat-{index}"));
-        // Oldest first, so a shared budget would take `gui-chat-0` next.
-        session.metadata.updated_at = now - chrono::Duration::seconds(1_000 - index as i64);
-        store.save(&session).expect("seed chat session");
-        chat_ids.push(session.metadata.id);
-    }
-
-    // Two headless runs against a chat store sitting exactly at the cap.
-    for index in 0..2 {
-        let mut headless = chat_model_session(format!("{HEADLESS_SESSION_PREFIX}4242_{index}"));
-        headless.metadata.updated_at = now + chrono::Duration::seconds(index as i64);
-        store.save(&headless).expect("persist the headless session");
-    }
-
-    for id in &chat_ids {
-        assert!(
-            store.load(id).is_ok(),
-            "{id} was evicted by a headless run; a CLI invocation must not be a destructive \
-             operation on the desktop user's conversations"
-        );
-    }
-}
-
 #[test]
 fn retention_notifies_hook_when_record_commit_precedes_cleanup_error() {
     let (store, _g) = isolated_store();
@@ -3339,10 +2716,10 @@ fn retention_notifies_hook_when_record_commit_precedes_cleanup_error() {
             .save_session_atomic(&session)
             .expect("seed session without eager retention");
     }
-    store
-        .session_models
-        .write()
-        .insert(oldest_id.to_string(), "stale-model".to_string());
+    store.session_models.write().insert(
+        oldest_id.to_string(),
+        ModelSelectionRef::local("stale-model"),
+    );
     let deletions = record_session_deletions(&store);
     store
         .inject_post_record_delete_fault(oldest_id, ErrorKind::PermissionDenied)
@@ -3394,10 +2771,10 @@ fn boot_prunes_only_stale_scheduled_runtime_sidecars() {
         .metadata
         .id;
     for (id, suffix) in [(&live, "live"), (&stale, "stale")] {
-        store
-            .session_models
-            .write()
-            .insert(id.clone(), format!("{suffix}-model"));
+        store.session_models.write().insert(
+            id.clone(),
+            ModelSelectionRef::local(format!("{suffix}-model")),
+        );
         store
             .pinned_sessions
             .write()
@@ -3643,8 +3020,8 @@ fn stamp_resolved_provider_records_vendor_route_over_engine_default() {
 /// the next resume (review #713 round 2: ("moonshot", Some("openai")) —
 /// "declares built-in kind 'moonshot' but exact provider id 'openai' names
 /// a different route") even with both providers configured, and
-/// persist_chat_engine_state_with_commit preserves the metadata fields
-/// verbatim, so nothing downstream heals it.
+/// persist_chat_engine_state preserves the metadata fields verbatim, so
+/// nothing downstream heals it.
 #[test]
 fn stamp_resolved_provider_rewrites_stale_exact_id_on_route_switch() {
     let (store, _g) = isolated_store();
@@ -3744,6 +3121,26 @@ fn update_messages_rejects_unrelated_short_overwrite() {
 }
 
 #[test]
+fn transcript_cas_commits_and_returns_content_revision() {
+    let (store, _g) = isolated_store();
+    let session = store
+        .create_new("/model".into(), None, std::env::temp_dir())
+        .expect("create");
+    let expected = transcript_revision(&session.messages).expect("empty revision");
+    let messages = vec![user_text("hello")];
+
+    let committed = store
+        .compare_and_swap_messages(&session.metadata.id, &expected, messages.clone())
+        .expect("CAS commit");
+
+    assert_eq!(committed, transcript_revision(&messages).expect("revision"));
+    assert_eq!(
+        store.load(&session.metadata.id).expect("load").messages,
+        messages
+    );
+}
+
+#[test]
 fn forkguard_runtime_snapshot_load_does_not_repair_in_flight_tool_call() {
     let (store, _guard) = isolated_store();
     let session = store
@@ -3817,6 +3214,33 @@ fn forkguard_boot_repairs_interrupted_tool_call_once() {
 }
 
 #[test]
+fn transcript_cas_rejects_stale_revision_without_overwrite() {
+    let (store, _g) = isolated_store();
+    let session = store
+        .create_new("/model".into(), None, std::env::temp_dir())
+        .expect("create");
+    let stale = transcript_revision(&session.messages).expect("empty revision");
+    let winner = vec![user_text("winner")];
+    store
+        .compare_and_swap_messages(&session.metadata.id, &stale, winner.clone())
+        .expect("first commit");
+
+    let error = store
+        .compare_and_swap_messages(
+            &session.metadata.id,
+            &stale,
+            vec![user_text("stale overwrite")],
+        )
+        .expect_err("stale CAS must fail");
+
+    assert!(format!("{error:#}").contains("session_revision_conflict"));
+    assert_eq!(
+        store.load(&session.metadata.id).expect("load").messages,
+        winner
+    );
+}
+
+#[test]
 fn metadata_and_artifacts_do_not_change_transcript_revision() {
     let (store, _g) = isolated_store();
     let session = store
@@ -3854,6 +3278,48 @@ fn metadata_and_artifacts_do_not_change_transcript_revision() {
 }
 
 #[test]
+fn concurrent_stale_transcript_write_cannot_overwrite_winner() {
+    let (store, _g) = isolated_store();
+    let session = store
+        .create_new("/model".into(), None, std::env::temp_dir())
+        .expect("create");
+    let expected = transcript_revision(&session.messages).expect("empty revision");
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+
+    let mut handles = Vec::new();
+    for text in ["writer one", "writer two"] {
+        let thread_store = store.clone();
+        let thread_id = session.metadata.id.clone();
+        let thread_expected = expected.clone();
+        let thread_barrier = barrier.clone();
+        handles.push(std::thread::spawn(move || {
+            thread_barrier.wait();
+            thread_store.compare_and_swap_messages(
+                &thread_id,
+                &thread_expected,
+                vec![user_text(text)],
+            )
+        }));
+    }
+
+    let outcomes: Vec<_> = handles
+        .into_iter()
+        .map(|handle| handle.join().expect("writer thread"))
+        .collect();
+    assert_eq!(outcomes.iter().filter(|result| result.is_ok()).count(), 1);
+    assert_eq!(outcomes.iter().filter(|result| result.is_err()).count(), 1);
+
+    let durable = store.load(&session.metadata.id).expect("load winner");
+    let durable_revision = transcript_revision(&durable.messages).expect("durable revision");
+    assert!(
+        outcomes
+            .iter()
+            .filter_map(|result| result.as_ref().ok())
+            .any(|revision| revision == &durable_revision)
+    );
+}
+
+#[test]
 fn delete_removes_session() {
     let (store, _g) = isolated_store();
     let s = store
@@ -3861,6 +3327,16 @@ fn delete_removes_session() {
         .expect("create");
     store.delete(&s.metadata.id).expect("delete");
     assert!(store.load(&s.metadata.id).is_err(), "load after delete");
+}
+
+#[test]
+fn active_id_tracks_set_active() {
+    let (store, _g) = isolated_store();
+    assert!(store.active_id().is_none());
+    store.set_active(Some("abc".into()));
+    assert_eq!(store.active_id().as_deref(), Some("abc"));
+    store.set_active(None);
+    assert!(store.active_id().is_none());
 }
 
 #[test]
@@ -4022,15 +3498,6 @@ fn invalid_precommit_delete_does_not_emit_durable_deletion_hook() {
 #[test]
 fn delete_active_clears_active_id() {
     let (store, _g) = isolated_store();
-    // set_active/active_id tracking semantics (assertions of the original
-    // active_id_tracks_set_active):
-    // initially None → readable after setting Some → reset by setting None.
-    assert!(store.active_id().is_none());
-    store.set_active(Some("abc".into()));
-    assert_eq!(store.active_id().as_deref(), Some("abc"));
-    store.set_active(None);
-    assert!(store.active_id().is_none());
-
     let s = store
         .create_new("/model".into(), None, std::env::temp_dir())
         .expect("create");
@@ -4053,7 +3520,7 @@ fn delete_missing_session_file_is_idempotent() {
     std::fs::create_dir_all(&session_dir).expect("session dir");
     std::fs::remove_file(&session_file).expect("remove session file");
     store.set_active(Some(s.metadata.id.clone()));
-    store.set_pinned(&s.metadata.id, true).expect("pin");
+    store.set_pinned(&s.metadata.id, true).unwrap();
 
     store.delete(&s.metadata.id).expect("delete missing file");
 
@@ -4073,7 +3540,7 @@ fn pinned_sessions_persist_and_delete_cleans() {
         .create_new("/model".into(), None, std::env::temp_dir())
         .expect("create");
 
-    store.set_pinned(&s.metadata.id, true).expect("pin");
+    store.set_pinned(&s.metadata.id, true).unwrap();
     assert!(store.is_pinned(&s.metadata.id));
     assert!(
         store.pinned_at(&s.metadata.id).is_some(),
@@ -4116,7 +3583,7 @@ fn hidden_sessions_persist_restore_and_delete_cleans() {
         .create_new("/model".into(), None, std::env::temp_dir())
         .expect("create");
 
-    store.set_hidden(&s.metadata.id, true).expect("archive");
+    store.set_hidden(&s.metadata.id, true).unwrap();
     assert!(store.is_hidden(&s.metadata.id));
     assert!(
         store.hidden_at(&s.metadata.id).is_some(),
@@ -4131,11 +3598,11 @@ fn hidden_sessions_persist_restore_and_delete_cleans() {
         "hidden_at survives reload"
     );
 
-    reloaded.set_hidden(&s.metadata.id, false).expect("archive");
+    reloaded.set_hidden(&s.metadata.id, false).unwrap();
     assert!(!reloaded.is_hidden(&s.metadata.id));
     assert!(reloaded.hidden_at(&s.metadata.id).is_none());
 
-    reloaded.set_hidden(&s.metadata.id, true).expect("archive");
+    reloaded.set_hidden(&s.metadata.id, true).unwrap();
     reloaded.delete(&s.metadata.id).expect("delete");
     assert!(!reloaded.is_hidden(&s.metadata.id));
     assert!(reloaded.hidden_at(&s.metadata.id).is_none());
@@ -4164,10 +3631,10 @@ fn hiding_session_clears_pinned_state() {
         .create_new("/model".into(), None, std::env::temp_dir())
         .expect("create");
 
-    store.set_pinned(&s.metadata.id, true).expect("pin");
+    store.set_pinned(&s.metadata.id, true).unwrap();
     assert!(store.is_pinned(&s.metadata.id));
 
-    store.set_hidden(&s.metadata.id, true).expect("archive");
+    store.set_hidden(&s.metadata.id, true).unwrap();
     assert!(store.is_hidden(&s.metadata.id));
     assert!(!store.is_pinned(&s.metadata.id));
     assert!(store.pinned_at(&s.metadata.id).is_none());
@@ -4391,82 +3858,6 @@ fn mounted_collections_are_ordered_deduplicated_and_legacy_compatible() {
 }
 
 #[test]
-fn remote_and_local_collections_can_be_mounted_together() {
-    let (store, _g) = isolated_store();
-    let sid = "s-mixed-kb";
-    store.set_mounted_collection(sid, Some(7));
-    store.add_mounted_remote_collection(sid, "cube".to_string(), 7);
-    store.add_mounted_remote_collection(sid, "cube".to_string(), 7);
-    store.add_mounted_remote_collection(sid, "other".to_string(), 7);
-    assert_eq!(store.mounted_collection_ids(sid), vec![7]);
-    assert_eq!(
-        store.mounted_remote_collections(sid),
-        vec![
-            MountedRemoteCollection {
-                server_id: "cube".to_string(),
-                collection_id: 7,
-                enabled: true,
-            },
-            MountedRemoteCollection {
-                server_id: "other".to_string(),
-                collection_id: 7,
-                enabled: true,
-            },
-        ]
-    );
-    store.set_mounted_remote_collection_enabled(sid, "cube", 7, false);
-    assert!(!store.mounted_remote_collections(sid)[0].enabled);
-    let changed = store.remove_remote_server_mounts("cube");
-    assert_eq!(changed.len(), 1);
-    assert_eq!(changed[0].0, sid);
-    assert_eq!(store.mounted_remote_collections(sid).len(), 1);
-}
-
-#[test]
-fn disconnecting_remote_server_removes_its_mounts_from_every_affected_session() {
-    let (store, _g) = isolated_store();
-    store.set_mounted_collection("session-a", Some(7));
-    store.add_mounted_remote_collection("session-a", "cube".to_string(), 7);
-    store.add_mounted_remote_collection("session-a", "cube".to_string(), 8);
-    store.add_mounted_remote_collection("session-a", "other".to_string(), 7);
-    store.add_mounted_remote_collection("session-b", "cube".to_string(), 9);
-    store.add_mounted_remote_collection("session-unaffected", "other".to_string(), 10);
-
-    let changed = store.remove_remote_server_mounts("cube");
-
-    assert_eq!(
-        changed
-            .iter()
-            .map(|(session_id, _)| session_id.as_str())
-            .collect::<Vec<_>>(),
-        vec!["session-a", "session-b"]
-    );
-    assert_eq!(
-        changed[0].1,
-        vec![MountedRemoteCollection {
-            server_id: "other".to_string(),
-            collection_id: 7,
-            enabled: true,
-        }],
-        "events must receive the authoritative post-disconnect mount list"
-    );
-    assert!(store.mounted_remote_collections("session-b").is_empty());
-    assert_eq!(
-        store.mounted_remote_collections("session-unaffected"),
-        vec![MountedRemoteCollection {
-            server_id: "other".to_string(),
-            collection_id: 10,
-            enabled: true,
-        }]
-    );
-    assert_eq!(
-        store.mounted_collection("session-a"),
-        Some(7),
-        "disconnecting a remote server must not disturb local mounts"
-    );
-}
-
-#[test]
 fn mounted_collection_item_updates_merge_across_concurrent_clients() {
     let (store, _g) = isolated_store();
     let sid = "s-concurrent-multi-kb";
@@ -4570,57 +3961,6 @@ fn deleting_collection_removes_mount_from_every_affected_session() {
             .revision,
         unaffected_revision,
         "unaffected sessions must not receive a spurious revision"
-    );
-}
-
-#[test]
-fn deleting_remote_collection_removes_only_the_exact_mount_from_every_session() {
-    let (store, _g) = isolated_store();
-    store.set_mounted_collection("session-a", Some(7));
-    store.add_mounted_remote_collection("session-a", "cube".to_string(), 7);
-    store.add_mounted_remote_collection("session-a", "cube".to_string(), 8);
-    store.add_mounted_remote_collection("session-a", "other".to_string(), 7);
-    store.add_mounted_remote_collection("session-b", "cube".to_string(), 7);
-    store.set_mounted_remote_collection_enabled("session-b", "cube", 7, false);
-    store.add_mounted_remote_collection("session-unaffected", "cube".to_string(), 9);
-
-    let changed = store.remove_mounted_remote_collection_from_all("cube", 7);
-
-    assert_eq!(
-        changed
-            .iter()
-            .map(|(session_id, _)| session_id.as_str())
-            .collect::<Vec<_>>(),
-        vec!["session-a", "session-b"]
-    );
-    assert_eq!(
-        store.mounted_remote_collections("session-a"),
-        vec![
-            MountedRemoteCollection {
-                server_id: "cube".to_string(),
-                collection_id: 8,
-                enabled: true,
-            },
-            MountedRemoteCollection {
-                server_id: "other".to_string(),
-                collection_id: 7,
-                enabled: true,
-            },
-        ]
-    );
-    assert!(store.mounted_remote_collections("session-b").is_empty());
-    assert_eq!(
-        store.mounted_remote_collections("session-unaffected"),
-        vec![MountedRemoteCollection {
-            server_id: "cube".to_string(),
-            collection_id: 9,
-            enabled: true,
-        }]
-    );
-    assert_eq!(
-        store.mounted_collection("session-a"),
-        Some(7),
-        "remote deletion must not disturb local mounts with the same numeric id"
     );
 }
 
@@ -4861,6 +4201,21 @@ fn code_session_first_use_defaults_to_plan() {
     assert_eq!(store.mode_state("code-1").mode, SerializableMode::Plan);
     // plain sessions keep the Yolo status quo.
     assert_eq!(store.mode_state("plain-1").mode, SerializableMode::Yolo);
+}
+
+/// With no predicate injected (early startup/tests), everything follows
+/// plain semantics with no misjudgment. Kept as its own test:
+/// `isolated_store` holds the process-level `ENV_LOCK` until the guard
+/// drops, so a second call on the same thread would self-deadlock
+/// (`std::sync::Mutex` is not reentrant). Call `isolated_store` only once
+/// per test.
+#[test]
+fn code_session_without_predicate_defaults_to_yolo() {
+    let (no_predicate, _g) = isolated_store();
+    assert_eq!(
+        no_predicate.mode_state("code-1").mode,
+        SerializableMode::Yolo
+    );
 }
 
 #[test]
@@ -5194,61 +4549,6 @@ fn legacy_code_mode_states_file_is_loaded_as_fallback() {
     let _ = std::fs::remove_file(&legacy);
 }
 
-/// Loading the legacy file must MATERIALIZE it into the new one, not just
-/// read it into memory.
-///
-/// Every durable mode write is an id-level read-modify-write against
-/// `_session_mode_states.json`, and an absent file starts that RMW from an
-/// empty map. So a boot that only reads the legacy file leaves the first
-/// later mode switch writing a single-entry file — after which the legacy
-/// fallback (keyed on the new file being absent) is never consulted again and
-/// every pre-upgrade per-session mode is gone. A session the user had pinned
-/// to Plan then reopens under the resolved default.
-#[test]
-fn legacy_mode_states_survive_a_later_unrelated_mode_write() {
-    let (store, _g) = isolated_store();
-    let legacy = paths::sessions_root().join("_code_mode_states.json");
-    std::fs::write(
-        &legacy,
-        serde_json::to_string(&HashMap::from([
-            ("legacy-plan".to_string(), SerializableMode::Plan),
-            ("legacy-yolo".to_string(), SerializableMode::Yolo),
-        ]))
-        .expect("serialize legacy"),
-    )
-    .expect("write legacy sidecar");
-
-    store.load_session_mode_states();
-    // A mode write for a DIFFERENT session, the way any later GUI toggle
-    // would arrive.
-    store
-        .set_mode_and_persist("fresh-session", SerializableMode::Plan)
-        .expect("persist an unrelated mode");
-
-    let durable: HashMap<String, SerializableMode> = serde_json::from_str(
-        &std::fs::read_to_string(paths::sessions_root().join("_session_mode_states.json"))
-            .expect("the migrated file must exist"),
-    )
-    .expect("parse migrated file");
-    assert_eq!(
-        durable.get("legacy-plan"),
-        Some(&SerializableMode::Plan),
-        "the legacy Plan entry must survive the migration, got {durable:?}"
-    );
-    assert_eq!(durable.get("legacy-yolo"), Some(&SerializableMode::Yolo));
-    assert_eq!(durable.get("fresh-session"), Some(&SerializableMode::Plan));
-
-    // And it survives the reboot that the lost-migration bug made fatal.
-    let reopened = reopen_store(&store).expect("reboot");
-    reopened.load_session_mode_states();
-    assert_eq!(
-        reopened.durable_mode_entry("legacy-plan"),
-        Some(SerializableMode::Plan),
-        "a session explicitly pinned to Plan must not reopen on the resolved default"
-    );
-    let _ = std::fs::remove_file(&legacy);
-}
-
 #[test]
 fn confirm_code_yolo_persists_globally() {
     let (store, _g) = isolated_store();
@@ -5261,6 +4561,28 @@ fn confirm_code_yolo_persists_globally() {
     assert!(UserPrefs::load().code_permission.yolo_confirmed);
     let reopened = reopen_store(&store).expect("reboot");
     assert!(reopened.code_permission_prefs().yolo_confirmed);
+}
+
+/// reconcile only fixes code sessions without a persisted record; an
+/// explicitly switched mode must be preserved verbatim.
+/// Kept as its own test: `isolated_store` holds the process-level ENV_LOCK
+/// until the guard drops, so a second call on the same thread would
+/// self-deadlock (`std::sync::Mutex` is not reentrant) — call it only once
+/// per test.
+#[test]
+fn reconcile_does_not_overwrite_explicitly_persisted_mode() {
+    let (store, _g) = isolated_store();
+    with_code_sessions(&store, &["code-2"]);
+    store
+        .set_mode("code-2", SerializableMode::Yolo)
+        .expect("code-2 explicit yolo");
+    let reopened = reopen_store(&store).expect("reboot");
+    with_code_sessions(&reopened, &["code-2"]);
+    assert_eq!(
+        reopened.mode_state("code-2").mode,
+        SerializableMode::Yolo,
+        "显式切过的 mode 不应被 reconcile 改写"
+    );
 }
 
 #[test]
@@ -5278,6 +4600,8 @@ fn fresh_code_session_default_plan_registers_pending_plan() {
     assert_eq!(registered.pending_plan_id.as_deref(), Some("plan-1"));
 }
 
+/// A workflow run's workspace derives from the run id and does not land
+/// under sessions/.
 #[test]
 fn session_model_update_rolls_back_memory_when_sidecar_write_fails() {
     let (store, _guard) = isolated_store();
@@ -5383,87 +4707,6 @@ fn rewind_truncates_at_turn_boundary_with_interleaved_tool_results() {
     assert_eq!(record.removed_messages, messages[4..]);
 }
 
-/// New-writer/old-reader compatibility (round-7 review P2): older binaries
-/// define `RewoundTurnsRecord` with a REQUIRED `originalRevision` (no serde
-/// default), and the CLI shares this sidecar with the desktop app. A map
-/// written without the field used to fail deserialization as a whole and get
-/// quarantined, taking every session's undo backups down with it. The field
-/// must therefore keep being written per record, and legacy values must
-/// survive a rewrite performed while backing up another session.
-#[test]
-fn rewound_sidecar_stays_readable_by_older_readers() {
-    let (store, _g) = isolated_store();
-    let session_a = store
-        .create_new("/model".into(), None, std::env::temp_dir())
-        .expect("create a");
-    let id_a = session_a.metadata.id.clone();
-    let session_b = store
-        .create_new("/model".into(), None, std::env::temp_dir())
-        .expect("create b");
-    let id_b = session_b.metadata.id.clone();
-
-    // Session A keeps a record as an OLDER binary wrote it (required field,
-    // no truncatedRevision yet); session B gets truncated by THIS build, so
-    // the read-modify-write re-persists the whole map.
-    let legacy_removed: Vec<Message> = vec![user_text("旧第二轮"), assistant_text("旧答二")];
-    let legacy = serde_json::json!({
-        id_a.clone(): [{
-            "rewoundAt": "2026-10-19T00:00:00Z",
-            "originalRevision": "legacy-sha",
-            "keptTurns": 1,
-            "removedMessages": legacy_removed,
-        }]
-    });
-    let sidecar = paths::sessions_root().join("_rewound_turns.json");
-    std::fs::write(&sidecar, serde_json::to_vec_pretty(&legacy).expect("json"))
-        .expect("write legacy sidecar");
-
-    let messages_b = vec![
-        user_text("第一轮"),
-        assistant_text("答一"),
-        user_text("第二轮"),
-        assistant_text("答二"),
-    ];
-    store
-        .update_messages(&id_b, messages_b.clone())
-        .expect("seed transcript b");
-    store
-        .truncate_to_user_turn(&id_b, 1, None)
-        .expect("rewind b to turn 1");
-
-    // The exact reader shape of an older binary: originalRevision REQUIRED.
-    #[derive(serde::Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct OldReaderRecord {
-        #[allow(dead_code)]
-        rewound_at: String,
-        #[allow(dead_code)]
-        original_revision: String,
-        #[allow(dead_code)]
-        kept_turns: u32,
-        #[allow(dead_code)]
-        removed_messages: Vec<Message>,
-    }
-    let bytes = std::fs::read(&sidecar).expect("read rewritten sidecar");
-    let old_reader_map: std::collections::HashMap<String, Vec<OldReaderRecord>> =
-        serde_json::from_slice(&bytes).expect("old reader parses the whole map");
-
-    assert_eq!(old_reader_map.len(), 2, "both sessions stay in the map");
-    // A missing originalRevision here is exactly the regression: the old
-    // reader would have rejected the map above instead of returning it.
-    assert_eq!(
-        old_reader_map[&id_a][0].original_revision, "legacy-sha",
-        "a legacy record's value must survive the rewrite verbatim"
-    );
-    let new_record = rewound_records(&id_b);
-    assert_eq!(new_record.len(), 1);
-    assert_eq!(
-        new_record[0].original_revision,
-        transcript_revision(&messages_b).expect("pre-truncation revision"),
-        "original_revision must be the full pre-truncation transcript revision"
-    );
-}
-
 /// N=0 = rewind to before the first turn; the transcript is fully truncated.
 #[test]
 fn rewind_to_zero_turns_empties_transcript() {
@@ -5549,6 +4792,34 @@ fn rewind_bypasses_guard_while_update_messages_stays_protected() {
     // too).
     store.truncate_to_user_turn(&id, 0, None).expect("rewind");
     assert!(store.load(&id).expect("load").messages.is_empty());
+}
+
+/// revision/CAS: the revision changes naturally after truncation, so a CAS
+/// holding the old revision must fail.
+#[test]
+fn stale_revision_cas_fails_after_rewind() {
+    let (store, _g) = isolated_store();
+    let session = store
+        .create_new("/model".into(), None, std::env::temp_dir())
+        .expect("create");
+    let id = session.metadata.id.clone();
+    let messages = vec![
+        user_text("第一轮"),
+        assistant_text("答一"),
+        user_text("第二轮"),
+        assistant_text("答二"),
+    ];
+    store
+        .update_messages(&id, messages.clone())
+        .expect("seed transcript");
+    let stale_revision = transcript_revision(&messages).expect("revision");
+
+    store.truncate_to_user_turn(&id, 1, None).expect("rewind");
+
+    let error = store
+        .compare_and_swap_messages(&id, &stale_revision, messages)
+        .expect_err("stale revision CAS must fail after rewind");
+    assert!(error.to_string().contains("session_revision_conflict"));
 }
 
 /// Multiple rewinds append to the sidecar; past the per-session capacity
@@ -5729,7 +5000,9 @@ fn truncate_reports_compaction_summary_residue_in_system_prompt() {
     state.system_prompt = Some(SystemPrompt::Text(
         "前文摘要：Conversation Summary (Auto-Generated)\n……".to_string(),
     ));
-    persist_engine_state(&store, &with_marker.metadata.id, &state);
+    store
+        .persist_chat_engine_state(&with_marker.metadata.id, &state)
+        .expect("persist with marker");
     store
         .update_messages(&without_marker.metadata.id, messages())
         .expect("seed plain");
@@ -6267,6 +5540,14 @@ fn delete_refuses_case_variant_sched_ids_without_a_record() {
         );
     }
 }
+
+/// The case-variant legs of the remote-namespace gates: ids resolve to file
+/// names without case canonicalization, so on NTFS/APFS a `REMOTE-…` alias
+/// resolves to the same file as the reserved namespace. Every remote gate
+/// (save, delete, session_kind) must therefore classify the alias exactly
+/// like the canonical spelling — otherwise a hand-copied alias file both
+/// escapes the namespace guard and bricks the remote-control subsystem at
+/// startup via the collision probe.
 
 /// get-or-create must fail closed on a load error that is not NotFound: a
 /// transient IO failure must never be conflated with "the record is gone" —
@@ -7402,12 +6683,10 @@ fn forkguard_session_archive_export_via_store_keeps_full_context() {
     std::fs::create_dir_all(&artifacts_dir).expect("artifacts dir");
     std::fs::write(artifacts_dir.join("note.txt"), b"artifact").expect("artifact file");
 
-    let output_dir = std::env::temp_dir().join(format!(
-        "pinvou3-session-export-test-{}",
-        std::process::id()
-    ));
-    std::fs::create_dir_all(&output_dir).expect("output dir");
-    let output = output_dir.join(format!("{}.tar.xz", session.metadata.id));
+    let output_dir = tempfile::tempdir().expect("output dir");
+    let output = output_dir
+        .path()
+        .join(format!("{}.tar.xz", session.metadata.id));
 
     let summary = store
         .export_archive(&session.metadata.id, &output, true)
@@ -7427,7 +6706,7 @@ fn forkguard_session_archive_export_via_store_keeps_full_context() {
         .expect("artifact member");
     assert_eq!(stored.bytes, "artifact".len() as u64);
 
-    let lean = output_dir.join("lean.tar.xz");
+    let lean = output_dir.path().join("lean.tar.xz");
     let transcript_only = store
         .export_archive(&session.metadata.id, &lean, false)
         .expect("export transcript only");
@@ -7441,11 +6720,9 @@ fn forkguard_session_archive_export_via_store_keeps_full_context() {
 
     // An invalid session id is rejected at the store entry without writing
     // any file to disk.
-    let escape = output_dir.join("escape.tar.xz");
+    let escape = output_dir.path().join("escape.tar.xz");
     assert!(store.export_archive("../escape", &escape, true).is_err());
     assert!(!escape.exists());
-
-    let _ = std::fs::remove_dir_all(&output_dir);
 }
 
 /// ADR-0024 read-surface register: `export_session` keeps its deliberate
@@ -7472,10 +6749,10 @@ fn aux_session_archive_export_reads_any_id_class() {
         )
         .expect("seed aux transcript");
 
-    let output_dir =
-        std::env::temp_dir().join(format!("pinvou3-aux-export-test-{}", std::process::id()));
-    std::fs::create_dir_all(&output_dir).expect("output dir");
-    let output = output_dir.join("aux.tar.xz");
+    let output_dir = tempfile::tempdir().expect("output dir");
+    // AUX remains a reserved Windows device name even with an extension.
+    // Exercise the auxiliary session id, using a portable archive filename.
+    let output = output_dir.path().join("aux-session.tar.xz");
     let summary = store
         .export_archive(&aux.id, &output, false)
         .expect("aux id must export like any persisted session");
@@ -7485,8 +6762,6 @@ fn aux_session_archive_export_reads_any_id_class() {
         "the aux transcript member must land in the archive"
     );
     assert!(output.is_file(), "archive must be written");
-
-    let _ = std::fs::remove_dir_all(&output_dir);
 }
 
 /// Metadata write path for directory rebind (review #463): set_workspace
@@ -7957,205 +7232,6 @@ fn apply_rebind_workspace_bindings_skips_owner_deleted_after_plan() {
 
     let _ = std::fs::remove_dir_all(&from);
     let _ = std::fs::remove_dir_all(&to);
-}
-
-#[test]
-fn keychain_roots_round_trip_through_the_plain_binding_store() {
-    // Review #484 round-2 checklist: write the keychain at bind time,
-    // read it back, replace it wholesale (the align path), and read that
-    // back — the binding store is the snapshot's persistence contract.
-    let (store, _g) = isolated_store();
-    let session = store
-        .create_new("model".to_string(), None, std::env::temp_dir())
-        .expect("create session");
-    let id = session.metadata.id.clone();
-    let base = unique_temp_dir("keychain-roundtrip");
-    let primary = base.join("primary");
-    let extra = base.join("extra");
-    std::fs::create_dir_all(&primary).expect("create primary");
-    std::fs::create_dir_all(&extra).expect("create extra");
-
-    store
-        .bind_session_workspace_with_roots(
-            &id,
-            primary.clone(),
-            vec![primary.clone(), extra.clone()],
-        )
-        .expect("bind with keychain");
-    let snapshot = store.session_workspace_roots(&id);
-    assert_eq!(snapshot.len(), 2, "bind persists the full root set");
-    assert!(
-        snapshot.iter().any(|root| root.ends_with("primary")),
-        "the primary root rides in the snapshot: {snapshot:?}"
-    );
-    assert!(
-        snapshot.iter().any(|root| root.ends_with("extra")),
-        "the attached root rides in the snapshot: {snapshot:?}"
-    );
-
-    // Wholesale replacement (align §9.7 shape): primary first, project
-    // roots after.
-    let next = vec![primary.clone(), extra.clone(), base.join("third")];
-    std::fs::create_dir_all(base.join("third")).expect("create third");
-    store
-        .set_session_workspace_roots(&id, next.clone())
-        .expect("replace keychain");
-    assert_eq!(store.session_workspace_roots(&id), next);
-
-    let _ = std::fs::remove_dir_all(&base);
-}
-
-#[test]
-fn bind_persists_keychain_cwd_first_and_deduped() {
-    // Review #484 round-5 M2: the create channel hands over storage-order
-    // roots plus a separate cwd; the persist point must normalize to the
-    // base's `normalize_workspace_roots` shape (cwd first, the rest in
-    // order, duplicates removed) so the stored order matches the effective
-    // order and the chip marks the true primary root.
-    let (store, _g) = isolated_store();
-    let session = store
-        .create_new("model".to_string(), None, std::env::temp_dir())
-        .expect("create session");
-    let id = session.metadata.id.clone();
-    let base = unique_temp_dir("keychain-cwd-first");
-    let a = base.join("a");
-    let b = base.join("b");
-    std::fs::create_dir_all(&a).expect("create a");
-    std::fs::create_dir_all(&b).expect("create b");
-
-    // Storage order [a, b] with cwd = b persists as [b, a].
-    store
-        .bind_session_workspace_with_roots(&id, b.clone(), vec![a.clone(), b.clone()])
-        .expect("bind");
-    assert_eq!(
-        store.session_workspace_roots(&id),
-        vec![b.clone(), a.clone()],
-        "cwd is promoted to the primary slot, remaining roots keep order"
-    );
-
-    // cwd already in slot 0 stays unchanged; duplicate roots collapse.
-    let session2 = store
-        .create_new("model".to_string(), None, std::env::temp_dir())
-        .expect("create session 2");
-    let id2 = session2.metadata.id.clone();
-    store
-        .bind_session_workspace_with_roots(
-            &id2,
-            b.clone(),
-            vec![b.clone(), a.clone(), a.clone(), b.clone()],
-        )
-        .expect("bind 2");
-    assert_eq!(
-        store.session_workspace_roots(&id2),
-        vec![b.clone(), a.clone()],
-        "cwd-first order is stable and duplicates are removed"
-    );
-
-    // Empty stays empty: the documented single-root contract, not [cwd].
-    let session3 = store
-        .create_new("model".to_string(), None, std::env::temp_dir())
-        .expect("create session 3");
-    let id3 = session3.metadata.id.clone();
-    store
-        .bind_session_workspace_with_roots(&id3, b.clone(), Vec::new())
-        .expect("bind 3");
-    assert!(
-        store.session_workspace_roots(&id3).is_empty(),
-        "empty keychain keeps single-root semantics"
-    );
-
-    let _ = std::fs::remove_dir_all(&base);
-}
-
-#[test]
-fn rebind_workspace_bindings_translates_keychain_roots() {
-    // Review #484 M3 (plain lane): the keychain snapshot migrates with
-    // the binding — roots under the `from` prefix shift onto `to`, roots
-    // outside it stay.
-    let (store, _g) = isolated_store();
-    let session = store
-        .create_new("model".to_string(), None, std::env::temp_dir())
-        .expect("create session");
-    let id = session.metadata.id.clone();
-    let from = unique_temp_dir("keychain-rebind-from");
-    std::fs::create_dir_all(&from).expect("create from");
-    let to = unique_temp_dir("keychain-rebind-to");
-    std::fs::create_dir_all(&to).expect("create to");
-    let elsewhere = unique_temp_dir("keychain-rebind-elsewhere");
-    std::fs::create_dir_all(&elsewhere).expect("create elsewhere");
-
-    store
-        .bind_session_workspace_with_roots(
-            &id,
-            from.clone(),
-            vec![from.clone(), from.join("extra"), elsewhere.clone()],
-        )
-        .expect("bind");
-
-    let outcome = store.rebind_workspace_bindings(&from, &to).expect("rebind");
-    assert!(outcome.rebound.iter().any(|(sid, _)| sid == &id));
-
-    let snapshot = store.session_workspace_roots(&id);
-    assert_eq!(
-        snapshot,
-        vec![to.clone(), to.join("extra"), elsewhere.clone()],
-        "prefix roots shift onto `to`, outside roots stay"
-    );
-
-    let _ = std::fs::remove_dir_all(&from);
-    let _ = std::fs::remove_dir_all(&to);
-    let _ = std::fs::remove_dir_all(&elsewhere);
-}
-
-#[test]
-fn rebind_workspace_bindings_translates_keychain_against_the_prefix_not_the_binding() {
-    // Review #484 B1 regression: the binding sits in a SUBDIRECTORY of `from`,
-    // so its translated path `to/deep` differs from `to`. The keychain snapshot
-    // must still be translated against the rebind prefix (`from` → `to`) —
-    // joining the suffix onto the binding's new path would strand `from` and
-    // `from/x` at `to/deep` / `to/deep/x` and persist the skew.
-    let (store, _g) = isolated_store();
-    let session = store
-        .create_new("model".to_string(), None, std::env::temp_dir())
-        .expect("create session");
-    let id = session.metadata.id.clone();
-    let from = unique_temp_dir("keychain-rebind-deep-from");
-    let deep = from.join("deep");
-    std::fs::create_dir_all(&deep).expect("create from/deep");
-    let to = unique_temp_dir("keychain-rebind-deep-to");
-    std::fs::create_dir_all(&to).expect("create to");
-    let elsewhere = unique_temp_dir("keychain-rebind-deep-elsewhere");
-    std::fs::create_dir_all(&elsewhere).expect("create elsewhere");
-
-    // Keychain payload: the rebound root itself, a SIBLING root under `from`,
-    // and an unrelated root outside the prefix. Bind-time normalization
-    // (review #484 round-5 M2) promotes the session's own cwd to the primary
-    // slot, so the persisted snapshot is [from/deep, from, from/x, elsewhere]
-    // and the rebind translates all four against the `from` prefix.
-    store
-        .bind_session_workspace_with_roots(
-            &id,
-            deep.clone(),
-            vec![from.clone(), from.join("x"), elsewhere.clone()],
-        )
-        .expect("bind");
-
-    let outcome = store.rebind_workspace_bindings(&from, &to).expect("rebind");
-    assert_eq!(
-        outcome.rebound,
-        vec![(id.clone(), to.join("deep"))],
-        "the binding itself moves with its own suffix"
-    );
-    assert_eq!(store.session_workspace_binding(&id), Some(to.join("deep")));
-    assert_eq!(
-        store.session_workspace_roots(&id),
-        vec![to.join("deep"), to.clone(), to.join("x"), elsewhere.clone()],
-        "keychain roots translate against `from` → `to`, not against the binding's new path"
-    );
-
-    let _ = std::fs::remove_dir_all(&from);
-    let _ = std::fs::remove_dir_all(&to);
-    let _ = std::fs::remove_dir_all(&elsewhere);
 }
 
 /// Round-6 finding 4: an unreadable legacy table (invalid UTF-8 — `read_to_string`
@@ -9211,11 +8287,1275 @@ fn rebind_translates_an_entry_absent_from_both_disk_shapes() {
     let _ = std::fs::remove_dir_all(&from);
     let _ = std::fs::remove_dir_all(&to);
 }
-// ---------------------------------------------------------------------------
-// Cross-process sidecar persistence: a pin/mode/model write from this process
-// must never rewrite entries another process persisted after this one booted
-// (the in-memory maps are boot-time snapshots, not live shared state).
-// ---------------------------------------------------------------------------
+
+#[test]
+fn keychain_roots_round_trip_through_the_plain_binding_store() {
+    // Review #484 round-2 checklist: write the keychain at bind time,
+    // read it back, replace it wholesale (the align path), and read that
+    // back — the binding store is the snapshot's persistence contract.
+    let (store, _g) = isolated_store();
+    let session = store
+        .create_new("model".to_string(), None, std::env::temp_dir())
+        .expect("create session");
+    let id = session.metadata.id.clone();
+    let base = unique_temp_dir("keychain-roundtrip");
+    let primary = base.join("primary");
+    let extra = base.join("extra");
+    std::fs::create_dir_all(&primary).expect("create primary");
+    std::fs::create_dir_all(&extra).expect("create extra");
+
+    store
+        .bind_session_workspace_with_roots(
+            &id,
+            primary.clone(),
+            vec![primary.clone(), extra.clone()],
+        )
+        .expect("bind with keychain");
+    let snapshot = store.session_workspace_roots(&id);
+    assert_eq!(snapshot.len(), 2, "bind persists the full root set");
+    assert!(
+        snapshot.iter().any(|root| root.ends_with("primary")),
+        "the primary root rides in the snapshot: {snapshot:?}"
+    );
+    assert!(
+        snapshot.iter().any(|root| root.ends_with("extra")),
+        "the attached root rides in the snapshot: {snapshot:?}"
+    );
+
+    // Wholesale replacement (align §9.7 shape): primary first, project
+    // roots after.
+    let next = vec![primary.clone(), extra.clone(), base.join("third")];
+    std::fs::create_dir_all(base.join("third")).expect("create third");
+    store
+        .set_session_workspace_roots(&id, next.clone())
+        .expect("replace keychain");
+    assert_eq!(store.session_workspace_roots(&id), next);
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn bind_persists_keychain_cwd_first_and_deduped() {
+    // Review #484 round-5 M2: the create channel hands over storage-order
+    // roots plus a separate cwd; the persist point must normalize to the
+    // base's `normalize_workspace_roots` shape (cwd first, the rest in
+    // order, duplicates removed) so the stored order matches the effective
+    // order and the chip marks the true primary root.
+    let (store, _g) = isolated_store();
+    let session = store
+        .create_new("model".to_string(), None, std::env::temp_dir())
+        .expect("create session");
+    let id = session.metadata.id.clone();
+    let base = unique_temp_dir("keychain-cwd-first");
+    let a = base.join("a");
+    let b = base.join("b");
+    std::fs::create_dir_all(&a).expect("create a");
+    std::fs::create_dir_all(&b).expect("create b");
+
+    // Storage order [a, b] with cwd = b persists as [b, a].
+    store
+        .bind_session_workspace_with_roots(&id, b.clone(), vec![a.clone(), b.clone()])
+        .expect("bind");
+    assert_eq!(
+        store.session_workspace_roots(&id),
+        vec![b.clone(), a.clone()],
+        "cwd is promoted to the primary slot, remaining roots keep order"
+    );
+
+    // cwd already in slot 0 stays unchanged; duplicate roots collapse.
+    let session2 = store
+        .create_new("model".to_string(), None, std::env::temp_dir())
+        .expect("create session 2");
+    let id2 = session2.metadata.id.clone();
+    store
+        .bind_session_workspace_with_roots(
+            &id2,
+            b.clone(),
+            vec![b.clone(), a.clone(), a.clone(), b.clone()],
+        )
+        .expect("bind 2");
+    assert_eq!(
+        store.session_workspace_roots(&id2),
+        vec![b.clone(), a.clone()],
+        "cwd-first order is stable and duplicates are removed"
+    );
+
+    // Empty stays empty: the documented single-root contract, not [cwd].
+    let session3 = store
+        .create_new("model".to_string(), None, std::env::temp_dir())
+        .expect("create session 3");
+    let id3 = session3.metadata.id.clone();
+    store
+        .bind_session_workspace_with_roots(&id3, b.clone(), Vec::new())
+        .expect("bind 3");
+    assert!(
+        store.session_workspace_roots(&id3).is_empty(),
+        "empty keychain keeps single-root semantics"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn rebind_workspace_bindings_translates_keychain_roots() {
+    // Review #484 M3 (plain lane): the keychain snapshot migrates with
+    // the binding — roots under the `from` prefix shift onto `to`, roots
+    // outside it stay.
+    let (store, _g) = isolated_store();
+    let session = store
+        .create_new("model".to_string(), None, std::env::temp_dir())
+        .expect("create session");
+    let id = session.metadata.id.clone();
+    let from = unique_temp_dir("keychain-rebind-from");
+    std::fs::create_dir_all(&from).expect("create from");
+    let to = unique_temp_dir("keychain-rebind-to");
+    std::fs::create_dir_all(&to).expect("create to");
+    let elsewhere = unique_temp_dir("keychain-rebind-elsewhere");
+    std::fs::create_dir_all(&elsewhere).expect("create elsewhere");
+
+    store
+        .bind_session_workspace_with_roots(
+            &id,
+            from.clone(),
+            vec![from.clone(), from.join("extra"), elsewhere.clone()],
+        )
+        .expect("bind");
+
+    let outcome = store.rebind_workspace_bindings(&from, &to).expect("rebind");
+    assert!(outcome.rebound.iter().any(|(sid, _)| sid == &id));
+
+    let snapshot = store.session_workspace_roots(&id);
+    assert_eq!(
+        snapshot,
+        vec![to.clone(), to.join("extra"), elsewhere.clone()],
+        "prefix roots shift onto `to`, outside roots stay"
+    );
+
+    let _ = std::fs::remove_dir_all(&from);
+    let _ = std::fs::remove_dir_all(&to);
+    let _ = std::fs::remove_dir_all(&elsewhere);
+}
+
+#[test]
+fn rebind_workspace_bindings_translates_keychain_against_the_prefix_not_the_binding() {
+    // Review #484 B1 regression: the binding sits in a SUBDIRECTORY of `from`,
+    // so its translated path `to/deep` differs from `to`. The keychain snapshot
+    // must still be translated against the rebind prefix (`from` → `to`) —
+    // joining the suffix onto the binding's new path would strand `from` and
+    // `from/x` at `to/deep` / `to/deep/x` and persist the skew.
+    let (store, _g) = isolated_store();
+    let session = store
+        .create_new("model".to_string(), None, std::env::temp_dir())
+        .expect("create session");
+    let id = session.metadata.id.clone();
+    let from = unique_temp_dir("keychain-rebind-deep-from");
+    let deep = from.join("deep");
+    std::fs::create_dir_all(&deep).expect("create from/deep");
+    let to = unique_temp_dir("keychain-rebind-deep-to");
+    std::fs::create_dir_all(&to).expect("create to");
+    let elsewhere = unique_temp_dir("keychain-rebind-deep-elsewhere");
+    std::fs::create_dir_all(&elsewhere).expect("create elsewhere");
+
+    // Keychain payload: the rebound root itself, a SIBLING root under `from`,
+    // and an unrelated root outside the prefix. Bind-time normalization
+    // (review #484 round-5 M2) promotes the session's own cwd to the primary
+    // slot, so the persisted snapshot is [from/deep, from, from/x, elsewhere]
+    // and the rebind translates all four against the `from` prefix.
+    store
+        .bind_session_workspace_with_roots(
+            &id,
+            deep.clone(),
+            vec![from.clone(), from.join("x"), elsewhere.clone()],
+        )
+        .expect("bind");
+
+    let outcome = store.rebind_workspace_bindings(&from, &to).expect("rebind");
+    assert_eq!(
+        outcome.rebound,
+        vec![(id.clone(), to.join("deep"))],
+        "the binding itself moves with its own suffix"
+    );
+    assert_eq!(store.session_workspace_binding(&id), Some(to.join("deep")));
+    assert_eq!(
+        store.session_workspace_roots(&id),
+        vec![to.join("deep"), to.clone(), to.join("x"), elsewhere.clone()],
+        "keychain roots translate against `from` → `to`, not against the binding's new path"
+    );
+
+    let _ = std::fs::remove_dir_all(&from);
+    let _ = std::fs::remove_dir_all(&to);
+    let _ = std::fs::remove_dir_all(&elsewhere);
+}
+
+fn assert_quarantine_evidence(needle: &str, expected: &[u8]) {
+    let evidence = std::fs::read_dir(crate::platform::paths::sessions_root())
+        .expect("list sessions root")
+        .filter_map(|entry| entry.ok())
+        .find(|entry| entry.file_name().to_string_lossy().contains(needle))
+        .unwrap_or_else(|| panic!("quarantine evidence file matching {needle}"));
+    assert_eq!(
+        std::fs::read(evidence.path()).expect("read quarantine evidence"),
+        expected,
+        "the quarantined bytes must be preserved verbatim"
+    );
+}
+
+#[test]
+fn foreign_write_invalidates_the_list_cache() {
+    // Cross-process motivation (the reason headless persistence works at
+    // all): headless `agent run` and the GUI share one PINVOU3_HOME, and a
+    // create/delete by the other process does not move this process's
+    // list_cache generation counter — only the second-dimension token of the
+    // sessions directory entry-name set (sorted entry names, see
+    // `sessions_dir_change_token`) can pierce the cache; the mtime shape was
+    // already replaced (a create+delete within one tick would miss the
+    // invalidation). A second store instance simulates the "other process"
+    // write path.
+    let (store_a, _g) = isolated_store();
+    let s1 = store_a
+        .create_new("/model".into(), None, std::env::temp_dir())
+        .expect("create in process A");
+    // Warm process A's cache.
+    let warm = store_a.list_sessions_cached().expect("warm cache");
+    assert!(warm.iter().any(|m| m.id == s1.metadata.id));
+
+    // Another process boots the same sessions directory and creates a new
+    // session (this process performs no writes).
+    let store_b = SessionStore::boot_with_scheduled_root(
+        crate::platform::paths::sessions_root()
+            .parent()
+            .expect("sessions root has a parent")
+            .join("scheduled"),
+    )
+    .expect("boot process B");
+    let s2 = store_b
+        .create_new("/model".into(), None, std::env::temp_dir())
+        .expect("foreign create");
+
+    let after_create = store_a
+        .list_sessions_cached()
+        .expect("read after foreign create");
+    assert!(
+        after_create.iter().any(|m| m.id == s2.metadata.id),
+        "a foreign create must invalidate the list cache: the headless run's \
+         session has to appear in the GUI list"
+    );
+    assert!(
+        !std::sync::Arc::ptr_eq(&warm, &after_create),
+        "the foreign write must not be served from the warm snapshot"
+    );
+
+    // External deletes must be visible too: an evicted/deleted session must
+    // not linger in the list.
+    store_b.delete(&s2.metadata.id).expect("foreign delete");
+    let after_delete = store_a
+        .list_sessions_cached()
+        .expect("read after foreign delete");
+    assert!(
+        !after_delete.iter().any(|m| m.id == s2.metadata.id),
+        "a foreign delete must invalidate the list cache: an evicted session \
+         must disappear from the GUI list"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn workspace_binding_writes_are_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let (store, _g) = isolated_store();
+    let s = store
+        .create_new("/model".into(), None, std::env::temp_dir())
+        .expect("create");
+    let from = unique_temp_dir("binding-private-from");
+    std::fs::create_dir_all(&from).expect("create bound dir");
+    store
+        .bind_session_workspace(&s.metadata.id, from.clone())
+        .expect("bind");
+
+    let sessions_dir = store.manager.sessions_dir();
+    let sidecar = sessions_dir
+        .join(&s.metadata.id)
+        .join("workspace-binding.json");
+    let mode = std::fs::metadata(&sidecar)
+        .expect("binding sidecar exists")
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600, "binding sidecar must be 0600");
+
+    // Round-40 M10: the two KEYCHAIN setters (the SF3 carriers — a plain
+    // atomic_write demotes an existing 0600 sidecar to umask-default 0644)
+    // must keep the private mode through a full replacement write.
+    store
+        .set_session_workspace_roots(&s.metadata.id, vec![from.clone()])
+        .expect("keychain setter");
+    let mode = std::fs::metadata(&sidecar)
+        .expect("keychain setter rewrote the sidecar")
+        .permissions()
+        .mode();
+    assert_eq!(
+        mode & 0o777,
+        0o600,
+        "set_session_workspace_roots must keep the sidecar 0600"
+    );
+    store
+        .set_session_workspace_roots_with_explicit_ancestors(
+            &s.metadata.id,
+            vec![from.clone()],
+            vec![from.clone()],
+        )
+        .expect("provenance keychain setter");
+    let mode = std::fs::metadata(&sidecar)
+        .expect("the provenance setter rewrote the sidecar")
+        .permissions()
+        .mode();
+    assert_eq!(
+        mode & 0o777,
+        0o600,
+        "set_session_workspace_roots_with_explicit_ancestors must keep the sidecar 0600"
+    );
+
+    // Seed the legacy table the way a pre-sidecar build left it (umask
+    // 0644), so the rebind's legacy-table rewrite fires and must land
+    // private too.
+    let legacy = sessions_dir.join("_session_workspaces.json");
+    std::fs::write(
+        &legacy,
+        serde_json::to_vec(&serde_json::json!({
+            s.metadata.id.clone(): from.display().to_string()
+        }))
+        .expect("serialize legacy table"),
+    )
+    .expect("seed legacy table");
+
+    let to = unique_temp_dir("binding-private-to");
+    std::fs::create_dir_all(&to).expect("create target dir");
+    // The legacy-table rewrite failure aborts the whole rebind on this
+    // branch (REBIND_LEGACY_TABLE_UNWRITABLE, round-12 B1) instead of
+    // reporting a `legacy_sync_failed` flag, so the successful return below
+    // already proves the rewrite landed and the mode checks are meaningful.
+    store.rebind_workspace_bindings(&from, &to).expect("rebind");
+
+    let mode = std::fs::metadata(&sidecar)
+        .expect("rewritten sidecar exists")
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600, "rewritten sidecar must stay 0600");
+    let mode = std::fs::metadata(&legacy)
+        .expect("rewritten legacy table exists")
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600, "rewritten legacy table must be 0600");
+
+    let _ = std::fs::remove_dir_all(&from);
+    let _ = std::fs::remove_dir_all(&to);
+}
+
+/// Every session sidecar carries user data (which sessions exist, which are
+/// pinned, which model and mode each uses) and must be written 0600 like the
+/// transcript beside it — on creation AND when rewriting a world-readable
+/// file an older build left behind (the rename must replace the inode, not
+/// inherit its mode).
+///
+/// Table-driven over all five: the binding sidecar above had assertions, the
+/// other five had none, so reverting any one of them to a non-private write
+/// helper left the suite green.
+
+#[cfg(unix)]
+#[test]
+fn every_session_sidecar_is_written_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let (store, _g) = isolated_store();
+    let sessions_dir = store.manager.sessions_dir();
+
+    // (file name, first write, second write). The two writes must differ:
+    // every mutator short-circuits when the map is unchanged, so repeating
+    // one write would skip the rewrite this test is here to observe.
+    type Write<'a> = Box<dyn Fn() + 'a>;
+    let writes: Vec<(&str, Write<'_>, Write<'_>)> = vec![
+        (
+            "_pinned_sessions.json",
+            Box::new(|| store.set_pinned("perm-a", true).expect("pin a")),
+            Box::new(|| store.set_pinned("perm-b", true).expect("pin b")),
+        ),
+        (
+            "_hidden_sessions.json",
+            Box::new(|| store.set_hidden("perm-a", true).expect("archive a")),
+            Box::new(|| store.set_hidden("perm-b", true).expect("archive b")),
+        ),
+        (
+            "_session_mode_states.json",
+            Box::new(|| {
+                store
+                    .set_mode_and_persist("perm-a", SerializableMode::Plan)
+                    .expect("mode plan")
+            }),
+            Box::new(|| {
+                store
+                    .set_mode_and_persist("perm-a", SerializableMode::Yolo)
+                    .expect("mode yolo")
+            }),
+        ),
+        (
+            "_session_models.json",
+            Box::new(|| {
+                store
+                    .set_session_model_id("perm-a", Some("gpt-x".to_string()))
+                    .expect("model x")
+            }),
+            Box::new(|| {
+                store
+                    .set_session_model_id("perm-a", Some("gpt-y".to_string()))
+                    .expect("model y")
+            }),
+        ),
+        (
+            "_multi_agent.json",
+            Box::new(|| {
+                store
+                    .set_multi_agent("perm-a", true)
+                    .expect("multi-agent a")
+            }),
+            Box::new(|| {
+                store
+                    .set_multi_agent("perm-b", true)
+                    .expect("multi-agent b")
+            }),
+        ),
+    ];
+
+    for (name, first, second) in &writes {
+        let path = sessions_dir.join(name);
+        first();
+        let mode = std::fs::metadata(&path)
+            .unwrap_or_else(|e| panic!("{name} must exist after its write: {e}"))
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600, "{name} must be created private");
+
+        // Now the upgrade shape: an old build's world-readable file, which a
+        // later write must replace rather than inherit the mode of.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))
+            .unwrap_or_else(|e| panic!("loosen {name}: {e}"));
+        second();
+        let mode = std::fs::metadata(&path)
+            .unwrap_or_else(|e| panic!("{name} must exist after the rewrite: {e}"))
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600, "{name} must be tightened on rewrite");
+    }
+}
+
+/// Directory rebind candidate scan for the plain-chat lane (review #463
+/// round-8 B1): a chat bound through `create_session` carries only the
+/// workspace-binding sidecar, so the codex index/sidecar scan is structurally
+/// blind to it while its execution root resolves from exactly that binding.
+
+#[test]
+fn create_empty_with_id_refuses_to_overwrite_an_existing_record() {
+    let (store, _g) = isolated_store();
+    let requested_id = "eval_collision_guard";
+
+    store
+        .create_empty_with_id(
+            requested_id.to_string(),
+            "/model".into(),
+            None,
+            std::env::temp_dir(),
+        )
+        .expect("first create");
+
+    assert!(store.chat_session_record_exists(requested_id));
+    assert!(
+        !store
+            .chat_session_has_messages(requested_id)
+            .expect("classify the fresh stub"),
+        "a freshly created session is a zero-message stub"
+    );
+
+    let second = store.create_empty_with_id(
+        requested_id.to_string(),
+        "/model".into(),
+        None,
+        std::env::temp_dir(),
+    );
+    assert!(
+        second.is_err(),
+        "a second create with the same id must not overwrite the record"
+    );
+    assert!(store.chat_session_record_exists(requested_id));
+}
+
+#[test]
+fn create_empty_with_id_refusal_leaves_the_retained_transcript_and_pin_untouched() {
+    let (store, _g) = isolated_store();
+    let retained = "eval_collision_survivor";
+
+    // Seed the record a PID-reused fresh id would collide with: a started
+    // transcript plus a durable pin — exactly what a silent overwrite would
+    // destroy or inherit onto the new stub.
+    store
+        .create_empty_with_id(
+            retained.to_string(),
+            "/model".into(),
+            None,
+            std::env::temp_dir(),
+        )
+        .expect("seed the retained record");
+    store
+        .update_messages(&retained, vec![user_text("real work")])
+        .expect("start the transcript");
+    store.set_pinned(retained, true).expect("pin the session");
+    let pin_file = paths::sessions_root().join("_pinned_sessions.json");
+
+    let colliding = store.create_empty_with_id(
+        retained.to_string(),
+        "/model".into(),
+        None,
+        std::env::temp_dir(),
+    );
+    assert!(
+        colliding.is_err(),
+        "the collision must be refused instead of replacing the record"
+    );
+
+    // The retained transcript survives verbatim, asserted against a reopened
+    // store so the check reads the durable record rather than this process's
+    // caches; the pin file is parsed for the same reason.
+    let reopened = reopen_store(&store).expect("reopen the store");
+    let survived = reopened
+        .load(&retained)
+        .expect("the retained record must survive the refused create");
+    assert_eq!(
+        survived.messages,
+        vec![user_text("real work")],
+        "the refused create must not truncate or replace the transcript"
+    );
+    let durable = parse_pin_file(&pin_file);
+    assert!(
+        durable.contains_key(retained),
+        "the refused create must not drop the retained session's pin: {durable:?}"
+    );
+}
+
+#[test]
+fn chat_session_has_messages_reflects_the_durable_transcript() {
+    let (store, _g) = isolated_store();
+    let session = store
+        .create_new("/model".into(), None, std::env::temp_dir())
+        .expect("create chat");
+    assert!(
+        !store
+            .chat_session_has_messages(&session.metadata.id)
+            .expect("classify the empty transcript"),
+        "a session without messages is a stub"
+    );
+
+    store
+        .update_messages(&session.metadata.id, vec![user_text("hello")])
+        .expect("append the first message");
+    assert!(
+        store
+            .chat_session_has_messages(&session.metadata.id)
+            .expect("classify the started transcript"),
+        "a session with admitted messages has started"
+    );
+    // The classifier's promise is the DURABLE transcript: a fresh store over
+    // the same home must read the same classification from disk, not from
+    // this process's caches.
+    let reopened = reopen_store(&store).expect("reopen the store");
+    assert!(
+        reopened
+            .chat_session_has_messages(&session.metadata.id)
+            .expect("classify the reopened transcript"),
+        "a session with admitted messages is still started after a reopen"
+    );
+}
+
+#[test]
+fn chat_retention_exempts_pinned_sessions_from_cap_and_eviction() {
+    let (store, _g) = isolated_store();
+    let now = Utc::now();
+    let mut ids = Vec::new();
+    for index in 0..MAX_SESSIONS_PER_KIND {
+        let mut session = create_saved_session_with_id_and_mode(
+            format!("pinned-exempt-{index}"),
+            &[],
+            "/chat-model",
+            &std::env::temp_dir(),
+            0,
+            None,
+            None,
+        );
+        session.metadata.updated_at = now - chrono::Duration::seconds(index as i64);
+        store.save(&session).expect("seed session");
+        ids.push(session.metadata.id);
+    }
+    // updated_at decreases with index: ids[MAX-1] is the oldest. Pinning it
+    // moves it out of the budget; two fresh unpinned sessions then push the
+    // unpinned count to 51, and eviction must skip the pinned oldest session
+    // and land on the oldest unpinned one (ids[MAX-2]).
+    let pinned_id = ids[MAX_SESSIONS_PER_KIND - 1].clone();
+    store.set_pinned(&pinned_id, true).expect("pin");
+    for suffix in ["fresh-a", "fresh-b"] {
+        let fresh = create_saved_session_with_id_and_mode(
+            format!("pinned-exempt-{suffix}"),
+            &[],
+            "/chat-model",
+            &std::env::temp_dir(),
+            0,
+            None,
+            None,
+        );
+        store.save(&fresh).expect("persist fresh session");
+    }
+
+    assert!(
+        store.load(&pinned_id).is_ok(),
+        "pinned sessions must survive retention eviction"
+    );
+    assert!(
+        store.load(&ids[MAX_SESSIONS_PER_KIND - 2]).is_err(),
+        "the oldest unpinned session is evicted first"
+    );
+    assert!(store.is_pinned(&pinned_id));
+    assert_eq!(
+        store.list().expect("chat list").len(),
+        MAX_SESSIONS_PER_KIND + 1,
+        "unpinned stays capped at 50 while the pinned session adds one extra"
+    );
+}
+
+/// With every session pinned, retention must fully disengage: pinned sessions
+/// neither count nor serve as eviction candidates (the sweep continues past
+/// each pinned entry), and an over-cap save must not delete anything.
+
+#[test]
+fn chat_retention_with_all_sessions_pinned_deletes_nothing() {
+    let (store, _g) = isolated_store();
+    let now = Utc::now();
+    for index in 0..MAX_SESSIONS_PER_KIND {
+        let mut session = create_saved_session_with_id_and_mode(
+            format!("all-pinned-{index}"),
+            &[],
+            "/chat-model",
+            &std::env::temp_dir(),
+            0,
+            None,
+            None,
+        );
+        session.metadata.updated_at = now - chrono::Duration::seconds(index as i64);
+        store.save(&session).expect("seed session");
+        store.set_pinned(&session.metadata.id, true).expect("pin");
+    }
+    // The 51st session is unpinned: the unpinned count 1 <= 50, so the whole
+    // sweep must produce no deletion.
+    let extra = create_saved_session_with_id_and_mode(
+        "all-pinned-extra".to_string(),
+        &[],
+        "/chat-model",
+        &std::env::temp_dir(),
+        0,
+        None,
+        None,
+    );
+    store.save(&extra).expect("persist the over-cap session");
+
+    assert_eq!(
+        store.list().expect("chat list").len(),
+        MAX_SESSIONS_PER_KIND + 1,
+        "all-pinned stores are exempt from the cap: nothing may be deleted"
+    );
+}
+
+/// A pin written to the durable pin file after this process booted (the
+/// cross-process GUI case: the user pins a session while a headless batch run
+/// is live) must still protect the session — the sweep consults the file, not
+/// the boot-time map.
+
+#[test]
+fn chat_retention_honors_pins_written_after_boot() {
+    let (store, _g) = isolated_store();
+    let now = Utc::now();
+    let mut ids = Vec::new();
+    for index in 0..MAX_SESSIONS_PER_KIND {
+        let mut session = create_saved_session_with_id_and_mode(
+            format!("durable-pin-{index}"),
+            &[],
+            "/chat-model",
+            &std::env::temp_dir(),
+            0,
+            None,
+            None,
+        );
+        session.metadata.updated_at = now - chrono::Duration::seconds(index as i64);
+        store.save(&session).expect("seed session");
+        ids.push(session.metadata.id);
+    }
+    // Simulate the GUI process pinning the oldest session through the durable
+    // file only: this store's in-memory map never learns about it.
+    let pinned_id = ids[MAX_SESSIONS_PER_KIND - 1].clone();
+    let pin_file = crate::platform::paths::sessions_root().join("_pinned_sessions.json");
+    let payload = format!(r#"[{{"id":"{pinned_id}","pinned_at":"2026-09-17T00:00:00+00:00"}}]"#);
+    std::fs::write(&pin_file, payload).expect("write the durable pin");
+
+    // updated_at decreases with index, so the two fresh 51st/52nd sessions
+    // push the sweep past the cap with the externally pinned session as the
+    // natural (oldest) victim.
+    for suffix in ["fresh-a", "fresh-b"] {
+        let fresh = create_saved_session_with_id_and_mode(
+            format!("durable-pin-{suffix}"),
+            &[],
+            "/chat-model",
+            &std::env::temp_dir(),
+            0,
+            None,
+            None,
+        );
+        store.save(&fresh).expect("persist the over-cap session");
+    }
+
+    assert!(
+        store.load(&pinned_id).is_ok(),
+        "a pin written after boot must protect the session from this sweep"
+    );
+    assert!(
+        store.load(&ids[MAX_SESSIONS_PER_KIND - 2]).is_err(),
+        "the oldest unpinned session is evicted instead"
+    );
+    assert!(
+        !store.is_pinned(&pinned_id),
+        "the sweep reads the durable file without adopting it into the boot-time map"
+    );
+}
+
+/// A torn or unreadable pin file must not widen the eviction set: the sweep
+/// falls back to the boot-time map, which still protects the pinned session.
+
+#[test]
+fn chat_retention_falls_back_to_boot_pins_when_pin_file_is_unreadable() {
+    let (store, _g) = isolated_store();
+    let now = Utc::now();
+    let mut ids = Vec::new();
+    for index in 0..MAX_SESSIONS_PER_KIND {
+        let mut session = create_saved_session_with_id_and_mode(
+            format!("torn-pin-{index}"),
+            &[],
+            "/chat-model",
+            &std::env::temp_dir(),
+            0,
+            None,
+            None,
+        );
+        session.metadata.updated_at = now - chrono::Duration::seconds(index as i64);
+        store.save(&session).expect("seed session");
+        ids.push(session.metadata.id);
+    }
+    let pinned_id = ids[MAX_SESSIONS_PER_KIND - 1].clone();
+    store.set_pinned(&pinned_id, true).expect("pin");
+    // Corrupt the durable file (a torn write shape): parsing fails, so the
+    // sweep must keep the boot-time map instead of treating every session as
+    // unpinned.
+    let pin_file = crate::platform::paths::sessions_root().join("_pinned_sessions.json");
+    std::fs::write(&pin_file, "{ not json").expect("corrupt the pin file");
+
+    // updated_at decreases with index, so the two fresh 51st/52nd sessions
+    // push the sweep past the cap with the pinned session as the natural
+    // (oldest) victim.
+    for suffix in ["fresh-a", "fresh-b"] {
+        let fresh = create_saved_session_with_id_and_mode(
+            format!("torn-pin-{suffix}"),
+            &[],
+            "/chat-model",
+            &std::env::temp_dir(),
+            0,
+            None,
+            None,
+        );
+        store.save(&fresh).expect("persist the over-cap session");
+    }
+
+    assert!(
+        store.load(&pinned_id).is_ok(),
+        "a torn pin file must not widen the eviction set"
+    );
+    assert!(
+        store.load(&ids[MAX_SESSIONS_PER_KIND - 2]).is_err(),
+        "the oldest unpinned session is evicted instead"
+    );
+}
+
+/// A pin file that is ALREADY corrupt when the process boots must stop the
+/// sweep, not run it with an empty exemption set.
+///
+/// The sibling test above seeds the boot map through `set_pinned` *before*
+/// corrupting the file, so the in-memory fallback is populated and the sweep
+/// is safe. The dangerous ordering is the reverse: `load_pinned_sessions` is a
+/// no-op on a parse failure, so the boot map ends up empty for exactly the
+/// same reason the file is unusable — and `SessionStore::boot` sweeps
+/// immediately afterwards, which would delete every pinned session.
+
+#[test]
+fn a_pin_file_corrupt_at_boot_stops_the_sweep_instead_of_evicting() {
+    let (store, _g) = isolated_store();
+    let now = Utc::now();
+    let mut ids = Vec::new();
+    // Exactly at the cap, so seeding itself evicts nothing.
+    for index in 0..MAX_SESSIONS_PER_KIND {
+        let mut session = create_saved_session_with_id_and_mode(
+            format!("boot-corrupt-pin-{index}"),
+            &[],
+            "/chat-model",
+            &std::env::temp_dir(),
+            0,
+            None,
+            None,
+        );
+        session.metadata.updated_at = now - chrono::Duration::seconds(index as i64);
+        store.save(&session).expect("seed session");
+        ids.push(session.metadata.id);
+    }
+
+    // Corrupt the file, then boot a second store over the same home: its load
+    // fails and leaves the in-memory map empty — the state the old fallback
+    // could not tell apart from "there are no pins".
+    let pin_file = crate::platform::paths::sessions_root().join("_pinned_sessions.json");
+    std::fs::write(&pin_file, "{ not json").expect("corrupt the pin file");
+    let rebooted = SessionStore::boot_with_scheduled_root(
+        crate::platform::paths::pinvou3_home().join("scheduled"),
+    )
+    .expect("re-boot against the corrupt pin file");
+
+    // Push past the cap through the rebooted store: this save runs the sweep,
+    // which is where an empty exemption set does its damage.
+    let mut overflow = create_saved_session_with_id_and_mode(
+        "boot-corrupt-pin-overflow".to_string(),
+        &[],
+        "/chat-model",
+        &std::env::temp_dir(),
+        0,
+        None,
+        None,
+    );
+    overflow.metadata.updated_at = now + chrono::Duration::seconds(1);
+    rebooted.save(&overflow).expect("push past the cap");
+
+    for id in &ids {
+        assert!(
+            rebooted.load(id).is_ok(),
+            "{id} was deleted while the keep-forever set was unknown; sitting over the cap is \
+             recoverable, deleting a session the user may have pinned is not"
+        );
+    }
+}
+
+/// A pin mutation against a corrupt pin file quarantines the file, and the
+/// quarantine must NOT disarm the sweep's fail-safe.
+///
+/// The save path deletes the pin file exactly when the in-memory map empties,
+/// so "no file" used to be read as authoritative "no pins" — but quarantine
+/// is a second remover: after the boot load failed on a corrupt file, the
+/// first mutation moves that file aside and returns `Err`, and the next sweep
+/// then saw a legitimately-looking absence and evicted every session whose
+/// keep-forever mark sat in the quarantined bytes. This is the sweep-side
+/// twin of `a_pin_file_corrupt_at_boot_stops_the_sweep_instead_of_evicting`:
+/// that test stops at the corrupt file, this one joins the mutation that
+/// quarantines it.
+
+#[test]
+fn a_quarantined_pin_file_keeps_the_sweep_refusing() {
+    let (store, _g) = isolated_store();
+    let now = Utc::now();
+    let mut ids = Vec::new();
+    // Exactly at the cap, so seeding itself evicts nothing.
+    for index in 0..MAX_SESSIONS_PER_KIND {
+        let mut session = create_saved_session_with_id_and_mode(
+            format!("quarantined-pin-{index}"),
+            &[],
+            "/chat-model",
+            &std::env::temp_dir(),
+            0,
+            None,
+            None,
+        );
+        session.metadata.updated_at = now - chrono::Duration::seconds(index as i64);
+        store.save(&session).expect("seed session");
+        ids.push(session.metadata.id);
+    }
+
+    // Corrupt the file, then boot a second store over the same home: its load
+    // fails and leaves both the boot map empty and the loaded flag unset.
+    let pin_file = crate::platform::paths::sessions_root().join("_pinned_sessions.json");
+    std::fs::write(&pin_file, "{ not json").expect("corrupt the pin file");
+    let rebooted = SessionStore::boot_with_scheduled_root(
+        crate::platform::paths::pinvou3_home().join("scheduled"),
+    )
+    .expect("re-boot against the corrupt pin file");
+
+    // The first mutation refuses AND quarantines the corrupt bytes aside.
+    let refusal = rebooted
+        .set_pinned("quarantined-pin-0", true)
+        .expect_err("a mutation over a corrupt pin file is refused");
+    assert!(
+        format!("{refusal:#}").contains("_pinned_sessions.json"),
+        "the refusal must name the sidecar it protected: {refusal:#}"
+    );
+    assert!(
+        !pin_file.exists(),
+        "the corrupt file is quarantined aside, so the sweep now sees an absence"
+    );
+
+    // Push past the cap through the same store: this save runs the sweep over
+    // a pin file that is now ABSENT while the boot load had failed — the
+    // sweep must still refuse, because the quarantined bytes may have held
+    // pins no surviving map knows about.
+    let mut overflow = create_saved_session_with_id_and_mode(
+        "quarantined-pin-overflow".to_string(),
+        &[],
+        "/chat-model",
+        &std::env::temp_dir(),
+        0,
+        None,
+        None,
+    );
+    overflow.metadata.updated_at = now + chrono::Duration::seconds(1);
+    rebooted.save(&overflow).expect("push past the cap");
+
+    for id in &ids {
+        assert!(
+            rebooted.load(id).is_ok(),
+            "{id} was deleted after its pin file was merely quarantined; an unknown \
+             keep-forever set must stop the sweep, not widen it to everything"
+        );
+    }
+}
+
+/// Quarantine falls back to the boot pin map when the boot load succeeded.
+///
+/// The corrupting order matters: the boot map is populated through
+/// `set_pinned` BEFORE the file corrupts, so the fallback is the honest boot
+/// truth. The mutation that quarantines the corrupt file must not cost the
+/// session its protection, and the sweep must still run — protection must not
+/// wedge retention.
+
+#[test]
+fn a_quarantine_falls_back_to_the_boot_pin_map() {
+    let (store, _g) = isolated_store();
+    let now = Utc::now();
+
+    // The pinned session is the OLDEST record, so under the old
+    // absence-is-authoritative reading it was the first eviction victim.
+    let mut pinned_session = create_saved_session_with_id_and_mode(
+        "quarantine-fallback-pinned".to_string(),
+        &[],
+        "/chat-model",
+        &std::env::temp_dir(),
+        0,
+        None,
+        None,
+    );
+    pinned_session.metadata.updated_at = now - chrono::Duration::seconds(100);
+    store
+        .save(&pinned_session)
+        .expect("seed the pinned session");
+    store
+        .set_pinned("quarantine-fallback-pinned", true)
+        .expect("pin the oldest session");
+
+    let mut next_ids = Vec::new();
+    for index in 0..MAX_SESSIONS_PER_KIND {
+        let mut session = create_saved_session_with_id_and_mode(
+            format!("quarantine-fallback-{index}"),
+            &[],
+            "/chat-model",
+            &std::env::temp_dir(),
+            0,
+            None,
+            None,
+        );
+        session.metadata.updated_at = now - chrono::Duration::seconds(index as i64);
+        store.save(&session).expect("seed session");
+        next_ids.push(session.metadata.id);
+    }
+
+    // Corrupt the file, then attempt one more pin: the mutation refuses and
+    // quarantines the corrupt bytes aside, leaving an absence the sweep must
+    // read through the boot map, not as "no pins".
+    let pin_file = crate::platform::paths::sessions_root().join("_pinned_sessions.json");
+    std::fs::write(&pin_file, "{ not json").expect("corrupt the pin file");
+    store
+        .set_pinned("quarantine-fallback-not-pinned", true)
+        .expect_err("a mutation over a corrupt pin file is refused");
+    assert!(
+        !pin_file.exists(),
+        "the corrupt file is quarantined aside, so the sweep now sees an absence"
+    );
+
+    // Push past the cap: the sweep runs, protects the pinned oldest session
+    // out of the boot map, and evicts the next-oldest instead — the fallback
+    // must protect without wedging retention.
+    let mut overflow = create_saved_session_with_id_and_mode(
+        "quarantine-fallback-overflow".to_string(),
+        &[],
+        "/chat-model",
+        &std::env::temp_dir(),
+        0,
+        None,
+        None,
+    );
+    overflow.metadata.updated_at = now + chrono::Duration::seconds(1);
+    store.save(&overflow).expect("push past the cap");
+
+    assert!(
+        store.load("quarantine-fallback-pinned").is_ok(),
+        "the pinned session was evicted even though the boot map holds its pin; a \
+         quarantine must not cost the session its protection"
+    );
+    // Newest-first sweep: with the pinned oldest protected, the victim is the
+    // oldest UNPINNED record, not the newest.
+    assert!(
+        store.load(&next_ids[MAX_SESSIONS_PER_KIND - 1]).is_err(),
+        "the sweep must still run after a quarantine: the oldest unpinned over-cap \
+         session should have been evicted"
+    );
+}
+
+/// Headless `agent run` sessions are evicted against their own budget.
+///
+/// Sharing the chat budget made every default-keep run permanently consume one
+/// of the user's 50 slots and delete their oldest conversation — transcript,
+/// workspace and checkpoints — with the only notice going to a stderr the
+/// desktop user never reads.
+
+#[test]
+fn headless_sessions_do_not_evict_gui_chats() {
+    let (store, _g) = isolated_store();
+    let now = Utc::now();
+    let mut chat_ids = Vec::new();
+    for index in 0..MAX_SESSIONS_PER_KIND {
+        let mut session = create_saved_session_with_id_and_mode(
+            format!("gui-chat-{index}"),
+            &[],
+            "/chat-model",
+            &std::env::temp_dir(),
+            0,
+            None,
+            None,
+        );
+        // Oldest first, so a shared budget would take `gui-chat-0` next.
+        session.metadata.updated_at = now - chrono::Duration::seconds(1_000 - index as i64);
+        store.save(&session).expect("seed chat session");
+        chat_ids.push(session.metadata.id);
+    }
+
+    // Two headless runs against a chat store sitting exactly at the cap.
+    for index in 0..2 {
+        let mut headless = create_saved_session_with_id_and_mode(
+            format!("{HEADLESS_SESSION_PREFIX}4242_{index}"),
+            &[],
+            "/chat-model",
+            &std::env::temp_dir(),
+            0,
+            None,
+            None,
+        );
+        headless.metadata.updated_at = now + chrono::Duration::seconds(index as i64);
+        store.save(&headless).expect("persist the headless session");
+    }
+
+    for id in &chat_ids {
+        assert!(
+            store.load(id).is_ok(),
+            "{id} was evicted by a headless run; a CLI invocation must not be a destructive \
+             operation on the desktop user's conversations"
+        );
+    }
+}
+
+#[test]
+fn remote_and_local_collections_can_be_mounted_together() {
+    let (store, _g) = isolated_store();
+    let sid = "s-mixed-kb";
+    store.set_mounted_collection(sid, Some(7));
+    store.add_mounted_remote_collection(sid, "cube".to_string(), 7);
+    store.add_mounted_remote_collection(sid, "cube".to_string(), 7);
+    store.add_mounted_remote_collection(sid, "other".to_string(), 7);
+    assert_eq!(store.mounted_collection_ids(sid), vec![7]);
+    assert_eq!(
+        store.mounted_remote_collections(sid),
+        vec![
+            MountedRemoteCollection {
+                server_id: "cube".to_string(),
+                collection_id: 7,
+                enabled: true,
+            },
+            MountedRemoteCollection {
+                server_id: "other".to_string(),
+                collection_id: 7,
+                enabled: true,
+            },
+        ]
+    );
+    store.set_mounted_remote_collection_enabled(sid, "cube", 7, false);
+    assert!(!store.mounted_remote_collections(sid)[0].enabled);
+    let changed = store.remove_remote_server_mounts("cube");
+    assert_eq!(changed.len(), 1);
+    assert_eq!(changed[0].0, sid);
+    assert_eq!(store.mounted_remote_collections(sid).len(), 1);
+}
+
+#[test]
+fn disconnecting_remote_server_removes_its_mounts_from_every_affected_session() {
+    let (store, _g) = isolated_store();
+    store.set_mounted_collection("session-a", Some(7));
+    store.add_mounted_remote_collection("session-a", "cube".to_string(), 7);
+    store.add_mounted_remote_collection("session-a", "cube".to_string(), 8);
+    store.add_mounted_remote_collection("session-a", "other".to_string(), 7);
+    store.add_mounted_remote_collection("session-b", "cube".to_string(), 9);
+    store.add_mounted_remote_collection("session-unaffected", "other".to_string(), 10);
+
+    let changed = store.remove_remote_server_mounts("cube");
+
+    assert_eq!(
+        changed
+            .iter()
+            .map(|(session_id, _)| session_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["session-a", "session-b"]
+    );
+    assert_eq!(
+        changed[0].1,
+        vec![MountedRemoteCollection {
+            server_id: "other".to_string(),
+            collection_id: 7,
+            enabled: true,
+        }],
+        "events must receive the authoritative post-disconnect mount list"
+    );
+    assert!(store.mounted_remote_collections("session-b").is_empty());
+    assert_eq!(
+        store.mounted_remote_collections("session-unaffected"),
+        vec![MountedRemoteCollection {
+            server_id: "other".to_string(),
+            collection_id: 10,
+            enabled: true,
+        }]
+    );
+    assert_eq!(
+        store.mounted_collection("session-a"),
+        Some(7),
+        "disconnecting a remote server must not disturb local mounts"
+    );
+}
+
+#[test]
+fn deleting_remote_collection_removes_only_the_exact_mount_from_every_session() {
+    let (store, _g) = isolated_store();
+    store.set_mounted_collection("session-a", Some(7));
+    store.add_mounted_remote_collection("session-a", "cube".to_string(), 7);
+    store.add_mounted_remote_collection("session-a", "cube".to_string(), 8);
+    store.add_mounted_remote_collection("session-a", "other".to_string(), 7);
+    store.add_mounted_remote_collection("session-b", "cube".to_string(), 7);
+    store.set_mounted_remote_collection_enabled("session-b", "cube", 7, false);
+    store.add_mounted_remote_collection("session-unaffected", "cube".to_string(), 9);
+
+    let changed = store.remove_mounted_remote_collection_from_all("cube", 7);
+
+    assert_eq!(
+        changed
+            .iter()
+            .map(|(session_id, _)| session_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["session-a", "session-b"]
+    );
+    assert_eq!(
+        store.mounted_remote_collections("session-a"),
+        vec![
+            MountedRemoteCollection {
+                server_id: "cube".to_string(),
+                collection_id: 8,
+                enabled: true,
+            },
+            MountedRemoteCollection {
+                server_id: "other".to_string(),
+                collection_id: 7,
+                enabled: true,
+            },
+        ]
+    );
+    assert!(store.mounted_remote_collections("session-b").is_empty());
+    assert_eq!(
+        store.mounted_remote_collections("session-unaffected"),
+        vec![MountedRemoteCollection {
+            server_id: "cube".to_string(),
+            collection_id: 9,
+            enabled: true,
+        }]
+    );
+    assert_eq!(
+        store.mounted_collection("session-a"),
+        Some(7),
+        "remote deletion must not disturb local mounts with the same numeric id"
+    );
+}
+
+// ============================================================================
+// Regression tests brought back: the 17 cases lost from the god-module
+// `mod tests` during the wave2 split.
+// Covers #162 (multi-agent flag persistence/ghost cleanup/write
+// convergence), #190 (code session two-layer persistence/default
+// resolution), #263 (three-lane defaults and plan-claim semantics).
+// Taken byte-for-byte from the pre-split baseline, with no semantic changes.
+// ============================================================================
+
+/// Real-behavior regression of flag persistence: persist → new store
+/// restores → delete/cleanup syncs.
+/// (A re-review pointed out the old tests only grepped the source for the
+/// call sites and never covered the real restart and cleanup paths.)
+
+#[test]
+fn legacy_mode_states_survive_a_later_unrelated_mode_write() {
+    let (store, _g) = isolated_store();
+    let legacy = paths::sessions_root().join("_code_mode_states.json");
+    std::fs::write(
+        &legacy,
+        serde_json::to_string(&HashMap::from([
+            ("legacy-plan".to_string(), SerializableMode::Plan),
+            ("legacy-yolo".to_string(), SerializableMode::Yolo),
+        ]))
+        .expect("serialize legacy"),
+    )
+    .expect("write legacy sidecar");
+
+    store.load_session_mode_states();
+    // A mode write for a DIFFERENT session, the way any later GUI toggle
+    // would arrive.
+    store
+        .set_mode_and_persist("fresh-session", SerializableMode::Plan)
+        .expect("persist an unrelated mode");
+
+    let durable: HashMap<String, SerializableMode> = serde_json::from_str(
+        &std::fs::read_to_string(paths::sessions_root().join("_session_mode_states.json"))
+            .expect("the migrated file must exist"),
+    )
+    .expect("parse migrated file");
+    assert_eq!(
+        durable.get("legacy-plan"),
+        Some(&SerializableMode::Plan),
+        "the legacy Plan entry must survive the migration, got {durable:?}"
+    );
+    assert_eq!(durable.get("legacy-yolo"), Some(&SerializableMode::Yolo));
+    assert_eq!(durable.get("fresh-session"), Some(&SerializableMode::Plan));
+
+    // And it survives the reboot that the lost-migration bug made fatal.
+    let reopened = reopen_store(&store).expect("reboot");
+    reopened.load_session_mode_states();
+    assert_eq!(
+        reopened.durable_mode_entry("legacy-plan"),
+        Some(SerializableMode::Plan),
+        "a session explicitly pinned to Plan must not reopen on the resolved default"
+    );
+    let _ = std::fs::remove_file(&legacy);
+}
 
 fn seed_session(store: &SessionStore, id: &str, older_by_seconds: i64) {
     let mut session = create_saved_session_with_id_and_mode(
@@ -9236,12 +9576,14 @@ fn seed_session(store: &SessionStore, id: &str, older_by_seconds: i64) {
 /// Parse the durable pin file into an id → timestamp map (the file is a JSON
 /// array of `{id, pinned_at}` entries). Parsing (instead of substring
 /// matching) makes value corruption and dropped entries visible to the tests.
+
 fn parse_pin_file(file: &std::path::Path) -> std::collections::BTreeMap<String, String> {
     parse_timestamped_sidecar(file, "pinned_at")
 }
 
 /// Same shape as [`parse_pin_file`] for the other timestamped id sidecars —
 /// the ts key is the only difference between the pin and hidden files.
+
 fn parse_timestamped_sidecar(
     file: &std::path::Path,
     ts_key: &str,
@@ -9428,14 +9770,17 @@ fn model_persist_keeps_entries_written_after_boot() {
     store
         .set_session_model_id("headless-c", Some("headless-model".to_string()))
         .expect("persist headless model");
-    let durable: std::collections::HashMap<String, String> =
+    let durable: std::collections::HashMap<String, ModelSelectionRef> =
         serde_json::from_str(&std::fs::read_to_string(&file).expect("read model file"))
             .expect("durable model file must stay valid JSON");
     assert_eq!(
         durable,
         std::collections::HashMap::from([
-            ("gui-a".to_string(), "gui-model".to_string()),
-            ("headless-c".to_string(), "headless-model".to_string()),
+            ("gui-a".to_string(), ModelSelectionRef::local("gui-model")),
+            (
+                "headless-c".to_string(),
+                ModelSelectionRef::local("headless-model"),
+            ),
         ]),
         "a model persist from this process must not revert entries persisted after boot"
     );
@@ -9944,6 +10289,7 @@ fn set_mode_and_persist_fails_loud_on_a_corrupt_mode_file() {
 /// same-thread `try_lock` on the guard from the hook observing the lock as
 /// held is the structural pin: reverting `delete` to an unguarded
 /// `delete_locked` call makes the probe see the lock free and the test red.
+
 #[test]
 fn delete_holds_the_scheduled_mutation_guard() {
     let (store, _g) = isolated_store();
@@ -10196,12 +10542,18 @@ fn strip_session_message_block_impl_rejects_lookalikes_and_preserves_nesting() {
     }
 }
 
+struct ClearGeneratedIdQueueOnDrop;
+
+impl Drop for ClearGeneratedIdQueueOnDrop {
+    fn drop(&mut self) {
+        clear_generated_id_queue_for_test();
+    }
+}
+
 #[test]
 fn generate_unused_session_id_retries_past_an_occupied_candidate() {
     let (store, _env) = isolated_store();
-    // Placeholder candidate: the probe only checks <id>.json existence, so a
-    // minimal file is enough.
-    std::fs::write(store.sessions_dir().join("occupied.json"), b"{}")
+    std::fs::write(store.manager.sessions_dir().join("occupied.json"), b"{}")
         .expect("plant occupied record file");
 
     let mut calls = 0u32;
@@ -10226,23 +10578,16 @@ fn generate_unused_session_id_retries_past_an_occupied_candidate() {
     assert_eq!(id, "fresh");
 }
 
-/// A metadata fault (0o000 dir) rides the same path as occupancy: any
-/// non-NotFound probe verdict counts as unavailable, and exhausted retries
-/// fail loudly — an unconfirmed id is never persisted (this closes the
-/// silent-overwrite surface of fork/create_new).
 #[cfg(unix)]
 #[test]
 fn generate_unused_session_id_fails_loud_on_stat_fault() {
     use std::os::unix::fs::PermissionsExt;
     let (store, _env) = isolated_store();
-    let sessions_dir = store.sessions_dir();
+    let sessions_dir = store.manager.sessions_dir();
     let original = std::fs::metadata(&sessions_dir)
         .expect("stat sessions dir")
         .permissions()
         .mode();
-    // The 0o000 restore goes through a Drop guard: an asserting panic must
-    // not leave the dir at 0o000 — TestHomeGuard's remove_dir_all would
-    // wedge on 0o000 and leak the whole temp home.
     struct RestorePermissions<'a>(&'a std::path::Path, u32);
     impl Drop for RestorePermissions<'_> {
         fn drop(&mut self) {
@@ -10253,9 +10598,6 @@ fn generate_unused_session_id_fails_loud_on_stat_fault() {
             }
         }
     }
-    // Root detection can only rely on "can an existing file be stat'd":
-    // NotFound looks identical for root and non-root, and stat'ing a file
-    // that was never created cannot tell whether the precondition holds.
     let probe = sessions_dir.join("probe.json");
     std::fs::write(&probe, b"{}").expect("plant probe file");
     std::fs::set_permissions(&sessions_dir, std::fs::Permissions::from_mode(0o000))
@@ -10276,14 +10618,141 @@ fn generate_unused_session_id_fails_loud_on_stat_fault() {
             .contains("could not allocate an unused session id"),
         "{error}"
     );
-    // Explicitly restore and verify on the happy path (the Drop guard only
-    // covers the panic window; same shape as the sister test
-    // import_reports_stat_fault…): a failed restore turns the test red
-    // instead of silently leaking the whole temp home (TestHomeGuard's
-    // remove_dir_all would wedge on 0o000).
     std::fs::set_permissions(&sessions_dir, std::fs::Permissions::from_mode(original))
         .expect("restore the sessions dir permissions");
 }
+
+#[test]
+fn create_new_fails_loud_when_every_generated_candidate_is_occupied() {
+    let (store, _env) = isolated_store();
+    let _queue_guard = ClearGeneratedIdQueueOnDrop;
+    std::fs::write(store.manager.sessions_dir().join("occupied.json"), b"{}")
+        .expect("plant occupied record file");
+    push_generated_id_candidates_for_test(&["occupied"; 8]);
+    let error = store
+        .create_new("/model".into(), None, std::env::temp_dir())
+        .expect_err("an always-occupied candidate source must fail create_new loudly");
+    assert!(
+        error
+            .to_string()
+            .contains("could not allocate an unused session id"),
+        "{error:#}"
+    );
+    let json_names: Vec<String> = std::fs::read_dir(store.manager.sessions_dir())
+        .expect("list sessions")
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.ends_with(".json"))
+        .collect();
+    assert_eq!(
+        json_names,
+        vec!["occupied.json".to_string()],
+        "no record may land past create_new exhaustion: {json_names:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn save_persist_failure_reasons_fold_the_storage_prefix() {
+    use std::os::unix::fs::PermissionsExt;
+    let (store, _env) = isolated_store();
+    let created = store
+        .create_new("/model".into(), None, std::env::temp_dir())
+        .expect("create");
+    let mut session = store.load(&created.metadata.id).expect("load");
+    session.messages = vec![user_text("hi"), assistant_text("ok")];
+
+    let sessions_dir = store.manager.sessions_dir();
+    let original = std::fs::metadata(&sessions_dir)
+        .expect("stat sessions dir")
+        .permissions()
+        .mode();
+    struct RestorePermissions<'a>(&'a std::path::Path, u32);
+    impl Drop for RestorePermissions<'_> {
+        fn drop(&mut self) {
+            if std::fs::set_permissions(self.0, std::fs::Permissions::from_mode(self.1)).is_err() {
+                eprintln!(
+                    "PERM-RESTORE-FAILED[save_persist_failure_reasons_fold_the_storage_prefix]: the sessions dir may be left 0o000"
+                );
+            }
+        }
+    }
+    let probe = sessions_dir.join("probe-save.json");
+    std::fs::write(&probe, b"{}").expect("plant probe file");
+    std::fs::set_permissions(&sessions_dir, std::fs::Permissions::from_mode(0o000))
+        .expect("chmod sessions dir");
+    let _restore = RestorePermissions(&sessions_dir, original);
+    if std::fs::metadata(&probe).is_ok() {
+        eprintln!(
+            "ROOT-SKIP[save_persist_failure_reasons_fold_the_storage_prefix]: running as root, the 0o000 precondition does not hold; NOT exercised"
+        );
+        return;
+    }
+    let error = store
+        .save(&session)
+        .expect_err("a 0o000 sessions dir must fail the persist loudly");
+    let text = format!("{error:#}");
+    assert!(
+        text.contains("write session ~/.pinvou3/sessions/"),
+        "the persist reason must be storage-prefix folded: {text}"
+    );
+    assert!(
+        !text.contains("pinvou3-sessions-test-"),
+        "the persist reason must not leak the raw home prefix: {text}"
+    );
+    std::fs::set_permissions(&sessions_dir, std::fs::Permissions::from_mode(original))
+        .expect("restore the sessions dir permissions");
+}
+
+#[test]
+fn create_scheduled_run_draws_candidates_through_the_occupancy_probe() {
+    let (store, _env) = isolated_store();
+    let _queue_guard = ClearGeneratedIdQueueOnDrop;
+    std::fs::write(
+        store.manager.sessions_dir().join("sched-occupied.json"),
+        b"{}",
+    )
+    .expect("plant occupied record file");
+
+    push_generated_id_candidates_for_test(&["sched-occupied"; 8]);
+    let error = store
+        .create_scheduled_run(scheduled_profile("task-sched-pin"))
+        .expect_err("an always-occupied candidate source must fail the sched run loudly");
+    assert!(
+        error
+            .to_string()
+            .contains("could not allocate an unused session id"),
+        "{error:#}"
+    );
+    let json_names: Vec<String> = std::fs::read_dir(store.manager.sessions_dir())
+        .expect("list sessions")
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.ends_with(".json"))
+        .collect();
+    assert_eq!(
+        json_names,
+        vec!["sched-occupied.json".to_string()],
+        "no sched record may land past exhaustion: {json_names:?}"
+    );
+    assert!(
+        !store
+            .scheduled_workspace_for_task("task-sched-pin")
+            .expect("derive task workspace")
+            .exists(),
+        "id exhaustion must not create the task workspace dir"
+    );
+
+    push_generated_id_candidates_for_test(&["sched-occupied", "sched-fresh"]);
+    let session = store
+        .create_scheduled_run(scheduled_profile("task-sched-pin2"))
+        .expect("the fresh second candidate must land");
+    assert_eq!(session.metadata.id, "sched-fresh");
+    assert!(store.load("sched-fresh").is_ok());
+    assert!(store.scheduled_profile("sched-fresh").is_some());
+}
+
+// ===================== 社区版(B)独有回归钉：fork 候选队列 / 旧版 sidecar 兼容 =====================
 
 /// Wiring pin: the test candidate queue drives the collision sequence
 /// through `fork_session_record`'s real call site — a mutation that reverts
@@ -10353,178 +10822,94 @@ fn fork_session_record_draws_candidates_through_the_occupancy_probe() {
     );
 }
 
-/// The same wiring pin for [`SessionStore::create_new`]: budget exhaustion
-/// must fail loudly and land no record.
+/// New-writer/old-reader compatibility (round-7 review P2): older binaries
+/// define `RewoundTurnsRecord` with a REQUIRED `originalRevision` (no serde
+/// default), and the CLI shares this sidecar with the desktop app. A map
+/// written without the field used to fail deserialization as a whole and get
+/// quarantined, taking every session's undo backups down with it. The field
+/// must therefore keep being written per record, and legacy values must
+/// survive a rewrite performed while backing up another session.
 #[test]
-fn create_new_fails_loud_when_every_generated_candidate_is_occupied() {
-    let (store, _env) = isolated_store();
-    std::fs::write(store.sessions_dir().join("occupied.json"), b"{}")
-        .expect("plant occupied record file");
-    struct ClearIdQueueOnDrop;
-    impl Drop for ClearIdQueueOnDrop {
-        fn drop(&mut self) {
-            clear_generated_id_queue_for_test();
-        }
-    }
-    let _queue_guard = ClearIdQueueOnDrop;
-    push_generated_id_candidates_for_test(&["occupied"; 8]);
-    let error = store
+fn rewound_sidecar_stays_readable_by_older_readers() {
+    let (store, _g) = isolated_store();
+    let session_a = store
         .create_new("/model".into(), None, std::env::temp_dir())
-        .expect_err("an always-occupied candidate source must fail create_new loudly");
-    assert!(
-        error
-            .to_string()
-            .contains("could not allocate an unused session id"),
-        "{error:#}"
-    );
-    // The exhausted path must not land any record (the doc's "no record"
-    // claim is pinned here: the sessions dir holds only the planted
-    // occupied.json).
-    let json_names: Vec<String> = std::fs::read_dir(store.sessions_dir())
-        .expect("list sessions")
-        .filter_map(Result::ok)
-        .map(|entry| entry.file_name().to_string_lossy().into_owned())
-        .filter(|name| name.ends_with(".json"))
-        .collect();
+        .expect("create a");
+    let id_a = session_a.metadata.id.clone();
+    let session_b = store
+        .create_new("/model".into(), None, std::env::temp_dir())
+        .expect("create b");
+    let id_b = session_b.metadata.id.clone();
+
+    // Session A keeps a record as an OLDER binary wrote it (required field,
+    // no truncatedRevision yet); session B gets truncated by THIS build, so
+    // the read-modify-write re-persists the whole map.
+    let legacy_removed: Vec<Message> = vec![user_text("旧第二轮"), assistant_text("旧答二")];
+    let legacy = serde_json::json!({
+        id_a.clone(): [{
+            "rewoundAt": "2026-10-19T00:00:00Z",
+            "originalRevision": "legacy-sha",
+            "keptTurns": 1,
+            "removedMessages": legacy_removed,
+        }]
+    });
+    let sidecar = paths::sessions_root().join("_rewound_turns.json");
+    std::fs::write(&sidecar, serde_json::to_vec_pretty(&legacy).expect("json"))
+        .expect("write legacy sidecar");
+
+    let messages_b = vec![
+        user_text("第一轮"),
+        assistant_text("答一"),
+        user_text("第二轮"),
+        assistant_text("答二"),
+    ];
+    store
+        .update_messages(&id_b, messages_b.clone())
+        .expect("seed transcript b");
+    store
+        .truncate_to_user_turn(&id_b, 1, None)
+        .expect("rewind b to turn 1");
+
+    // The exact reader shape of an older binary: originalRevision REQUIRED.
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct OldReaderRecord {
+        #[allow(dead_code)]
+        rewound_at: String,
+        #[allow(dead_code)]
+        original_revision: String,
+        #[allow(dead_code)]
+        kept_turns: u32,
+        #[allow(dead_code)]
+        removed_messages: Vec<Message>,
+    }
+    let bytes = std::fs::read(&sidecar).expect("read rewritten sidecar");
+    let old_reader_map: std::collections::HashMap<String, Vec<OldReaderRecord>> =
+        serde_json::from_slice(&bytes).expect("old reader parses the whole map");
+
+    assert_eq!(old_reader_map.len(), 2, "both sessions stay in the map");
+    // A missing originalRevision here is exactly the regression: the old
+    // reader would have rejected the map above instead of returning it.
     assert_eq!(
-        json_names,
-        vec!["occupied.json".to_string()],
-        "no record may land past create_new exhaustion: {json_names:?}"
+        old_reader_map[&id_a][0].original_revision, "legacy-sha",
+        "a legacy record's value must survive the rewrite verbatim"
+    );
+    let new_record = rewound_records(&id_b);
+    assert_eq!(new_record.len(), 1);
+    assert_eq!(
+        new_record[0].original_revision,
+        transcript_revision(&messages_b).expect("pre-truncation revision"),
+        "original_revision must be the full pre-truncation transcript revision"
     );
 }
 
-/// Persist failure reasons fold at the formation point (R2 SHOULD-2): the
-/// fork / create_new / import / aux command wrappers forward
-/// `write session {path}` verbatim into toasts — the fold must happen once
-/// inside `save_session_atomic`, and no caller may leak past it.
-#[cfg(unix)]
-#[test]
-fn save_persist_failure_reasons_fold_the_storage_prefix() {
-    use std::os::unix::fs::PermissionsExt;
-    let (store, _env) = isolated_store();
-    let created = store
-        .create_new("/model".into(), None, std::env::temp_dir())
-        .expect("create");
-    let mut session = store.load(&created.metadata.id).expect("load");
-    session.messages = vec![user_text("hi"), assistant_text("ok")];
-
-    let sessions_dir = store.sessions_dir();
-    let original = std::fs::metadata(&sessions_dir)
-        .expect("stat sessions dir")
-        .permissions()
-        .mode();
-    // The 0o000 restore goes through a Drop guard: an asserting panic must
-    // not leave the dir at 0o000 (same shape as
-    // generate_unused_session_id_fails_loud_on_stat_fault).
-    struct RestorePermissions<'a>(&'a std::path::Path, u32);
-    impl Drop for RestorePermissions<'_> {
-        fn drop(&mut self) {
-            if std::fs::set_permissions(self.0, std::fs::Permissions::from_mode(self.1)).is_err() {
-                eprintln!(
-                    "PERM-RESTORE-FAILED[save_persist_failure_reasons_fold_the_storage_prefix]: the sessions dir may be left 0o000"
-                );
-            }
-        }
-    }
-    // Root detection relies on whether an existing file can be stat'd (the
-    // precondition must hold identically for root and non-root).
-    let probe = sessions_dir.join("probe-save.json");
-    std::fs::write(&probe, b"{}").expect("plant probe file");
-    std::fs::set_permissions(&sessions_dir, std::fs::Permissions::from_mode(0o000))
-        .expect("chmod sessions dir");
-    let _restore = RestorePermissions(&sessions_dir, original);
-    if std::fs::metadata(&probe).is_ok() {
-        eprintln!(
-            "ROOT-SKIP[save_persist_failure_reasons_fold_the_storage_prefix]: running as root, the 0o000 precondition does not hold; NOT exercised"
-        );
-        return;
-    }
-    let error = store
-        .save(&session)
-        .expect_err("a 0o000 sessions dir must fail the persist loudly");
-    let text = format!("{error:#}");
-    assert!(
-        text.contains("write session ~/.pinvou3/sessions/"),
-        "the persist reason must be storage-prefix folded: {text}"
-    );
-    assert!(
-        !text.contains("pinvou3-sessions-test-"),
-        "the persist reason must not leak the raw home prefix: {text}"
-    );
-    // Explicitly restore and verify on the happy path (the Drop guard only
-    // covers the panic window): a failed restore turns the test red instead
-    // of silently leaking the whole temp home.
-    std::fs::set_permissions(&sessions_dir, std::fs::Permissions::from_mode(original))
-        .expect("restore the sessions dir permissions");
-}
-
-/// Wiring pin: the sched- namespace rides the same occupancy probe
-/// (retention's allocation closure goes through
-/// `generate_unused_session_id_with`'s candidate queue) — a mutation that
-/// reverts the sched site to bare `format!("sched-{}",
-/// generate_session_id())` turns red here (R2 SHOULD-1/M2R: that revert
-/// previously stayed byte-identically green against the baseline, no
-/// signal anywhere in the suite).
-#[test]
-fn create_scheduled_run_draws_candidates_through_the_occupancy_probe() {
-    let (store, _env) = isolated_store();
-    struct ClearIdQueueOnDrop;
-    impl Drop for ClearIdQueueOnDrop {
-        fn drop(&mut self) {
-            clear_generated_id_queue_for_test();
-        }
-    }
-    let _queue_guard = ClearIdQueueOnDrop;
-    std::fs::write(store.sessions_dir().join("sched-occupied.json"), b"{}")
-        .expect("plant occupied record file");
-
-    // Fill the whole candidate budget → create_scheduled_run must fail
-    // loudly and land no sched record.
-    push_generated_id_candidates_for_test(&["sched-occupied"; 8]);
-    let error = store
-        .create_scheduled_run(scheduled_profile("task-sched-pin"))
-        .expect_err("an always-occupied candidate source must fail the sched run loudly");
-    assert!(
-        error
-            .to_string()
-            .contains("could not allocate an unused session id"),
-        "{error:#}"
-    );
-    let json_names: Vec<String> = std::fs::read_dir(store.sessions_dir())
-        .expect("list sessions")
-        .filter_map(Result::ok)
-        .map(|entry| entry.file_name().to_string_lossy().into_owned())
-        .filter(|name| name.ends_with(".json"))
-        .collect();
-    assert_eq!(
-        json_names,
-        vec!["sched-occupied.json".to_string()],
-        "no sched record may land past exhaustion: {json_names:?}"
-    );
-    // The id allocation runs before any side effect: exhaustion must not
-    // leave an orphan empty task-workspace dir behind.
-    assert!(
-        !store
-            .scheduled_workspace_for_task("task-sched-pin")
-            .expect("derive task workspace")
-            .exists(),
-        "id exhaustion must not create the task workspace dir"
-    );
-
-    // An occupied candidate followed by a fresh one → the run lands on the
-    // injected sched- prefixed id: only wiring through the probe can
-    // produce this id (bare generation yields a clock value).
-    push_generated_id_candidates_for_test(&["sched-occupied", "sched-fresh"]);
-    let session = store
-        .create_scheduled_run(scheduled_profile("task-sched-pin2"))
-        .expect("the fresh second candidate must land");
-    assert_eq!(session.metadata.id, "sched-fresh");
-    assert!(
-        store.load("sched-fresh").is_ok(),
-        "the sched record must land under the injected id"
-    );
-    assert!(
-        store.scheduled_profile("sched-fresh").is_some(),
-        "the in-memory ownership metadata must exist for the injected id"
-    );
+fn persist_engine_state(
+    store: &SessionStore,
+    id: &str,
+    state: &ChatEngineState,
+) -> deepseek_tui::session_manager::SavedSession {
+    store
+        .persist_chat_engine_state_with_commit(id, state, || true, |_| {})
+        .expect("persist engine snapshot")
+        .expect("an always-true admit gate admits")
 }

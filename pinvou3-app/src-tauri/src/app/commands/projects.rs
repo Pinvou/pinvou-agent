@@ -3075,6 +3075,19 @@ mod tests {
         ))
     }
 
+    /// Wire-shape locks: the CLI consumes `delete_project`'s return value
+    /// and the move outcome's `project_id` verbatim; a serde rename or a
+    /// dropped field would silently change that cross-process contract.
+    #[test]
+    fn delete_project_report_wire_keys_are_stable() {
+        let value = serde_json::to_value(DeleteProjectReport {
+            affected_session_ids: vec!["s1".to_string()],
+        })
+        .expect("serialize DeleteProjectReport");
+        let object = value.as_object().expect("report serializes as an object");
+        assert!(object.contains_key("affected_session_ids"));
+    }
+
     /// Same shape as sessions/tests.rs's isolated_store: point PINVOU3_HOME
     /// at a dedicated directory inside the process-wide env lock, then boot.
     /// The home directory is deliberately not deleted (the directory must
@@ -4331,19 +4344,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&existing);
     }
 
-    /// Wire-shape locks: the CLI consumes `delete_project`'s return value
-    /// and the move outcome's `project_id` verbatim; a serde rename or a
-    /// dropped field would silently change that cross-process contract.
-    #[test]
-    fn delete_project_report_wire_keys_are_stable() {
-        let value = serde_json::to_value(DeleteProjectReport {
-            affected_session_ids: vec!["s1".to_string()],
-        })
-        .expect("serialize DeleteProjectReport");
-        let object = value.as_object().expect("report serializes as an object");
-        assert!(object.contains_key("affected_session_ids"));
-    }
-
     #[test]
     fn move_session_outcome_wire_keys_are_stable() {
         let value = serde_json::to_value(MoveSessionOutcome {
@@ -5504,11 +5504,14 @@ mod tests {
         // known-busy `format!` return must be an unconditional predecessor
         // of the starting-up fallback, and the fallback's guard must test
         // the known set for emptiness.
-        let window = production_source();
+        // Source-level anchors must see the same newlines on Windows and Unix.
+        let window = production_source()
+            .replace("\r\n", "\n")
+            .replace('\r', "\n");
         let start = window
             .find("if acp_busy_unknown {")
             .expect("the unknown-ACP-state arm must exist");
-        let arm = window_upto(window, start, 1800);
+        let arm = window_upto(&window, start, 1800);
         let busy_return_at = arm
             .find("return Err(format!(\"REBIND_SESSIONS_BUSY: {}\", busy_ids.join(\", \")))")
             .expect("known busy ids must ride the id-bearing REBIND_SESSIONS_BUSY return");

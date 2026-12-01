@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use super::super::voice_asr;
 use super::voice_asr_speech;
@@ -6,6 +6,11 @@ use super::voice_asr_speech;
 pub fn engine_binary_name() -> &'static str {
     // macOS 不再打包引擎；该名称仅保留给显式配置的兼容 CLI 路径。
     "pinvou-asr"
+}
+
+pub fn bundled_engine_intact(_path: &Path, _bundled_dir: Option<&Path>) -> bool {
+    // macOS 二期没有打包 ASR 引擎。
+    true
 }
 
 pub fn asr_tool_path() -> PathBuf {
