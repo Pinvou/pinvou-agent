@@ -101,6 +101,11 @@ assert.deepStrictEqual(
   { type: 'trigger', mode: 'edit' },
 );
 assert.deepStrictEqual(
+  voiceShortcutActionForKeyUp(alt(), { status: 'recording', mode: 'structured', pendingAlt: true }),
+  { type: 'trigger', mode: 'dictation' },
+  'legacy structured recordings should stop through the dictation main path',
+);
+assert.deepStrictEqual(
   voiceShortcutActionForKeyDown({ key: 'Escape' }, { status: 'recording', mode: 'task' }),
   { type: 'cancel' },
 );

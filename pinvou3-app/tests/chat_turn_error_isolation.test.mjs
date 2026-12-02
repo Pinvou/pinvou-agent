@@ -16,7 +16,6 @@ const webTurnTerminalSource = read('src', 'platform', 'web', 'bridge', 'turn-ter
 const chatViewSource = read('src', 'features', 'chat', 'ChatView.jsx');
 const modelServiceErrorsSource = read('src', 'shared', 'model-service-errors.js');
 const bridgeMessagesSource = read('src', 'shared', 'bridge-messages.js');
-const bridgeSharedSource = read('src', 'shared', 'bridge-shared-helpers.js');
 const { conversationItemsForMode } = await import(
   '../src/features/conversation/deepseek-conversation.js'
 );
@@ -872,14 +871,9 @@ assert.equal('errorCode' in uncodedState.chatItems[0].userError, false, 'no code
 const terminalSandbox = { window: {}, Date };
 vm.runInNewContext(modelServiceErrorsSource, terminalSandbox, { filename: 'model-service-errors.js' });
 vm.runInNewContext(bridgeMessagesSource, terminalSandbox, { filename: 'bridge-messages.js' });
-// F-FE13-2 moved the assistant_done builder into the shared base
-// (window.PinvouBridgeShared.buildAssistantDoneTimelineRecord); load it the
-// same way index.html does before turn-terminal.js.
-vm.runInNewContext(
-  read('src', 'shared', 'bridge-shared-helpers.js'),
-  terminalSandbox,
-  { filename: 'bridge-shared-helpers.js' },
-);
+// T0-b: turn-terminal.js now forwards to the shared builder, so the helpers
+// payload must be resident in this sandbox too (upstream harness parity).
+vm.runInNewContext(read('src', 'shared', 'bridge-shared-helpers.js'), terminalSandbox, { filename: 'shared/bridge-shared-helpers.js' });
 vm.runInNewContext(webTurnTerminalSource, terminalSandbox, { filename: 'turn-terminal.js' });
 const timelineState = {
   activeTurnTimelineId: 'turn-1',
@@ -920,10 +914,11 @@ const buffer = {
   deferredRemoteUserEvent: null,
 };
 let rejectChat = true;
+let submitFailureTimelineRefreshes = 0;
 const context = {
+  refreshAuthoritativeTurnTimeline(sid) { assert.equal(sid, "session-1"); submitFailureTimelineRefreshes += 1; return Promise.resolve(true); },
   state,
-  // eslint-disable-next-line no-unused-vars -- stub keeps the full call signature
-  invoke(command) {
+  invoke() {
     return rejectChat ? Promise.reject(new Error('当前模型不可用')) : Promise.resolve();
   },
   notify() {},
@@ -957,6 +952,11 @@ const context = {
 const chat = installChat(context);
 
 await chat.doSendFor('session-1', '第一次', '第一次', [], null, false, false);
+assert.equal(submitFailureTimelineRefreshes, 1, 'IPC submit error must read persisted send_error without chat:done');
+assert.equal(state.turnTimeline.at(-1).status, 'send_error');
+assert.equal(state.turnTimeline.at(-1).model_rejection, undefined);
+assert.equal(state.turnTimeline.at(-1).turn_id, buffer.timelineTurnAnchor.localTurnId);
+assert.ok(Number.isFinite(buffer.timelineTurnAnchor.submittedAt));
 assert.equal(
   state.chatItems.filter(item => item.turnErrorNotice).length,
   1,
@@ -1018,15 +1018,23 @@ assert.match(
 );
 assert.match(
   chatEventsSource,
+  // chat-events.js 判决取 B 形态（D2/D6）：invoke 参数为 shorthand
+  // `{ sessionId }`；容差正则同 B 版测试（全形/简写皆可）。
   /invoke\("get_session_timeline", \{ (?:sessionId: sessionId|sessionId) \}\)/,
   '时间线补偿必须读取当前完成会话，而不是依赖全局 active session',
 );
 assert.match(chatEventsSource, /turnErrorNotice && item\.text === notice/);
 assert.match(chatEventsSource, /addSystemItem\(notice, \{ turnErrorNotice: true \}\)/);
-// Wave 5 moved the hydration live-card filter into the shared base
-// (liveChatItemKeptForHydration); pin the shared body instead of the lane call site.
+// T0-b: the live-hydration filter moved into the shared payload; the
+// debtsweep L4 backflow further moved the whole reconcile body there, so the
+// lane delegation is now the shared commitReconciledWorkingSet call — pin
+// that plus the shared predicate body instead of any inline copy.
 assert.match(
-  bridgeSharedSource,
+  desktopBridgeSource,
+  /commitReconciledWorkingSet\(sid, buf, saved\)/,
+);
+assert.match(
+  read('src', 'shared', 'bridge-shared-helpers.js'),
   /if \(item\.turnErrorNotice && !item\.legacyConversationOnly\) return false/,
 );
 // Swarm rework: the projection input first goes through the spawn aggregation
@@ -1069,7 +1077,11 @@ assert.match(chatEventsSource, /sweepUnpairedToolMeta\(\);/);
 
 assert.match(webBridgeSource, /turnErrorNotice && item\.text === notice/);
 assert.match(
-  bridgeSharedSource,
+  webBridgeSource,
+  /commitReconciledWorkingSet\(sid, buf, saved\)/,
+);
+assert.match(
+  read('src', 'shared', 'bridge-shared-helpers.js'),
   /if \(item\.turnErrorNotice && !item\.legacyConversationOnly\) return false/,
 );
 assert.match(
@@ -1158,6 +1170,7 @@ const recoveredTimelineState = {
 };
 let timelineNotifyCount = 0;
 const chatEvents = installChatEvents({
+  sessionStates: { "session-recovered": recoveredTimelineState },
   state: recoveredTimelineState,
   listen() {},
   invoke(command, args) {

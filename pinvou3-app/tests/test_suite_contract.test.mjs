@@ -15,6 +15,7 @@ const packageJson = JSON.parse(
 
 const helperFiles = new Set([
   "bridge_domain_contract.mjs",
+  "bridge_slice_fields.mjs",
   "ui_test_server.js",
 ]);
 const platformRuntimeSmokes = new Set([

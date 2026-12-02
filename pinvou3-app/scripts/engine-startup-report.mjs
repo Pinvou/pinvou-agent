@@ -72,6 +72,7 @@ function ingestFile(text, source, turns) {
     if (event.event === 'user_start') turn.userStart = Number(event.timestamp);
     if (event.event === 'assistant_done' && event.engine_startup?.engine_acquire) {
       turn.engineReady = optionalNumber(event.engine_startup.engine_ready_timestamp);
+      turn.engineTurnStarted = optionalNumber(event.engine_startup.engine_turn_started_timestamp);
       turn.firstOutput = optionalNumber(event.engine_startup.first_output_timestamp);
       turn.acquire = event.engine_startup.engine_acquire;
     }
@@ -98,6 +99,12 @@ export async function collectEngineStartupSamples(input) {
       ready_to_first_output_ms: Number.isFinite(turn.engineReady) && Number.isFinite(turn.firstOutput)
         ? Math.max(0, turn.firstOutput - turn.engineReady)
         : null,
+      ready_to_turn_started_ms: Number.isFinite(turn.engineReady) && Number.isFinite(turn.engineTurnStarted)
+        ? Math.max(0, turn.engineTurnStarted - turn.engineReady)
+        : null,
+      turn_started_to_first_output_ms: Number.isFinite(turn.engineTurnStarted) && Number.isFinite(turn.firstOutput)
+        ? Math.max(0, turn.firstOutput - turn.engineTurnStarted)
+        : null,
       send_to_first_output_ms: Number.isFinite(turn.userStart) && Number.isFinite(turn.firstOutput)
         ? Math.max(0, turn.firstOutput - turn.userStart)
         : null,
@@ -119,6 +126,8 @@ export function summarizeEngineStartup(samples, {
       acquisition: distribution(selected.map(sample => sample.total_ms)),
       send_to_ready: distribution(selected.map(sample => sample.send_to_ready_ms)),
       ready_to_first_output: distribution(selected.map(sample => sample.ready_to_first_output_ms)),
+      ready_to_turn_started: distribution(selected.map(sample => sample.ready_to_turn_started_ms)),
+      turn_started_to_first_output: distribution(selected.map(sample => sample.turn_started_to_first_output_ms)),
       send_to_first_output: distribution(selected.map(sample => sample.send_to_first_output_ms)),
       stages: Object.fromEntries(STAGES.map(stage => [stage, distribution(selected.map(sample => sample.stages[stage]))])),
     };
@@ -154,8 +163,8 @@ function cell(value) {
 
 export function formatEngineStartupReport(report) {
   const lines = [
-    'Engine startup observation (ms)',
-    'kind\tsamples\tacquire P50\tacquire P95\tsend→ready P95\tsend→first output P95',
+    'Engine 启动观测（毫秒）',
+    '类型\t样本\t获取 P50\t获取 P95\t发送→就绪 P95\t就绪→启动 P95\t启动→首输出 P95\t发送→首输出 P95',
   ];
   for (const kind of KINDS) {
     const group = report.groups[kind];
@@ -165,14 +174,16 @@ export function formatEngineStartupReport(report) {
       cell(group.acquisition.p50_ms),
       cell(group.acquisition.p95_ms),
       cell(group.send_to_ready.p95_ms),
+      cell(group.ready_to_turn_started.p95_ms),
+      cell(group.turn_started_to_first_output.p95_ms),
       cell(group.send_to_first_output.p95_ms),
     ].join('\t'));
   }
   const verdicts = {
-    insufficient_samples: `Insufficient evidence: cold and reused each need at least ${report.criteria.min_samples_per_group} samples.`,
-    cold_start_issue_confirmed: `Issue confirmed: cold acquire P95 exceeds ${report.criteria.cold_p95_threshold_ms} ms and the theoretical improvement relative to reused reaches ${report.criteria.min_potential_improvement_percent}%.`,
-    cold_start_within_threshold: `No change needed: cold acquire P95 does not exceed ${report.criteria.cold_p95_threshold_ms} ms.`,
-    prewarm_ceiling_below_target: `Prewarming not recommended: even reaching reused P95 would improve by less than ${report.criteria.min_potential_improvement_percent}%.`,
+    insufficient_samples: `证据不足：cold 与 reused 各需要至少 ${report.criteria.min_samples_per_group} 个样本。`,
+    cold_start_issue_confirmed: `问题成立：cold 获取 P95 超过 ${report.criteria.cold_p95_threshold_ms} ms，且相对 reused 的理论改善空间达到 ${report.criteria.min_potential_improvement_percent}%。`,
+    cold_start_within_threshold: `无需改动：cold 获取 P95 未超过 ${report.criteria.cold_p95_threshold_ms} ms。`,
+    prewarm_ceiling_below_target: `不建议预热：即使达到 reused P95，理论改善也不足 ${report.criteria.min_potential_improvement_percent}%。`,
   };
   lines.push(verdicts[report.verdict]);
   return lines.join('\n');
@@ -184,9 +195,9 @@ function requiredNumber(argv, index, flag, { integer = false, minimum = 0, maxim
   if (raw == null || !Number.isFinite(value) || value < minimum || value > maximum
     || (integer && !Number.isInteger(value))) {
     const range = Number.isFinite(maximum)
-      ? `in the range ${minimum} to ${maximum}`
-      : `not less than ${minimum}`;
-    throw new Error(`${flag} requires ${integer ? 'an integer' : 'a number'} ${range}`);
+      ? `范围为 ${minimum} 到 ${maximum}`
+      : `不得小于 ${minimum}`;
+    throw new Error(`${flag} 需要${integer ? '整数' : '数字'}，且${range}`);
   }
   return value;
 }
@@ -203,7 +214,7 @@ export function parseArgs(argv) {
     const arg = argv[index];
     if (arg === '--input') {
       if (argv[index + 1] == null || argv[index + 1].startsWith('--')) {
-        throw new Error('--input requires a path');
+        throw new Error('--input 需要路径');
       }
       options.input = argv[++index];
     } else if (arg === '--min-samples') {
@@ -217,7 +228,7 @@ export function parseArgs(argv) {
       index += 1;
     }
     else if (arg === '--json') options.json = true;
-    else throw new Error(`Unknown argument: ${arg}`);
+    else throw new Error(`未知参数: ${arg}`);
   }
   return options;
 }
@@ -230,10 +241,9 @@ async function main() {
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1]).href) {
-  try {
-    await main();
-  } catch (error) {
-    process.stderr.write(`Failed to generate the Engine startup report: ${error.message}\n`);
+  // eslint-disable-next-line unicorn/prefer-top-level-await -- 保持 main().catch 的定向错误文案与 exitCode 语义；改为顶层 await 会把失败变成未捕获的模块级异常
+  main().catch(error => {
+    process.stderr.write(`Engine 启动报告生成失败: ${error.message}\n`);
     process.exitCode = 1;
-  }
+  });
 }
