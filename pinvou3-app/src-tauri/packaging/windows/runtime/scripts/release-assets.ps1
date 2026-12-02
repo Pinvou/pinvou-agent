@@ -247,7 +247,9 @@ function Sync-RuntimeReleaseAssets {
         }
         Move-RuntimeReleaseFile -Temporary $temporary -Destination $cached
       } finally {
-        if (Test-Path -LiteralPath $temporary) { Remove-Item -LiteralPath $temporary -Force }
+        # A temp held by a scanner must not replace the in-flight failure with
+        # a cleanup error (same policy as resolve-runtime's cleanup paths).
+        if (Test-Path -LiteralPath $temporary) { Remove-Item -LiteralPath $temporary -Force -ErrorAction SilentlyContinue }
       }
     }
     New-Item -ItemType Directory -Path (Split-Path -Parent $target) -Force | Out-Null
@@ -257,7 +259,7 @@ function Sync-RuntimeReleaseAssets {
       if (-not (Test-RuntimeReleaseFile -Path $temporary -Entry $entry)) { throw 'Runtime cache changed while copying.' }
       Move-RuntimeReleaseFile -Temporary $temporary -Destination $target
     } finally {
-      if (Test-Path -LiteralPath $temporary) { Remove-Item -LiteralPath $temporary -Force }
+      if (Test-Path -LiteralPath $temporary) { Remove-Item -LiteralPath $temporary -Force -ErrorAction SilentlyContinue }
     }
   }
   Write-Host ("Verified Windows runtime Release assets: {0}; tag: {1}" -f $entries.Count, $tag)
