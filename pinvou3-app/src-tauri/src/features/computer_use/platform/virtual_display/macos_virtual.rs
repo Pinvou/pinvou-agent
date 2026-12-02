@@ -1976,6 +1976,8 @@ fn is_app_bundle(program: &str) -> bool {
 /// call itself carries the launch-form contract. Trailing slashes carry no
 /// path information (`open/` still names the launcher; `/Applications/X.app//`
 /// still names the bundle), so ALL of them are trimmed before the checks —
+/// along with any whitespace hiding behind them (`open /` still names the
+/// launcher), which the initial `trim()` cannot reach —
 /// a bundle path with redundant separators classifies as the bundle it is
 /// instead of being rejected with the inner-executable rationale. The
 /// rejections deliberately err conservative on lookalikes: any executable
@@ -1996,7 +1998,7 @@ fn validate_program(program: &str) -> Result<&str, ComputerUseError> {
             "open: program must not contain NUL bytes",
         ));
     }
-    let program = program.trim_end_matches('/');
+    let program = program.trim_end_matches([' ', '\t', '\n', '\r', '/']);
     if program.is_empty() {
         return Err(ComputerUseError::failed(
             "open: program must be a non-empty executable or .app path",
@@ -5857,6 +5859,9 @@ mod tests {
         assert!(validate_program("/").is_err());
         assert!(validate_program("///").is_err());
         assert_eq!(validate_program(" /usr/bin/top ").unwrap(), "/usr/bin/top");
+        // The trailing separator/whitespace run is normalized off the
+        // accepted value too: "bin/tool /" names "bin/tool".
+        assert_eq!(validate_program("bin/tool /").unwrap(), "bin/tool");
         // NUL precedence: the NUL check runs before the trap checks, so a
         // NUL in a trap-shaped program gets the NUL error.
         let nul = validate_program("open\0").unwrap_err().to_string();
@@ -5872,10 +5877,16 @@ mod tests {
             "bin/open ",
             "Open",
             // Trailing slashes are trimmed before the launcher test, so a
-            // trailing-slash launcher cannot slip past as an executable.
+            // trailing-slash launcher cannot slip past as an executable —
+            // not even when whitespace hides behind the separators (the
+            // final component would otherwise be "open " and dodge the
+            // launcher test into a doomed exec).
             "open/",
             "/usr/bin/open/",
             "OPEN//",
+            "open /",
+            "open\t/",
+            "open // /",
         ] {
             let error = validate_program(trap).unwrap_err().to_string();
             assert!(error.contains("full .app bundle path"), "{trap}: {error}");
