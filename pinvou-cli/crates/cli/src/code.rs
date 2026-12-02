@@ -5883,6 +5883,19 @@ fn checkpoints_rewind(
     }
     let checkpoint = resolve_rewind_plan(&entries, keep_turns)?;
 
+    // Backup admission precheck (review P2, orchestration order): run the
+    // transcript backup's full admission (per-record cap + global budget
+    // headroom) BEFORE the workspace restore, mirroring the desktop
+    // orchestrator. Previously an oversized rewind restored the files
+    // first, then failed deterministically in the truncation backup —
+    // workspace and conversation out of sync, no Undo entry, retry
+    // reproducing the same refusal.
+    store
+        .precheck_rewind_truncate(session, keep_turns)
+        .map_err(|error| {
+            CliError::failed(format!("code checkpoints rewind: backup precheck failed, aborting before any change: {error:#}"))
+        })?;
+
     // 1) Restore the code snapshot (restore_checkpoint forces a PreRestore
     //    rollback point and returns it for the undo bookkeeping).
     let undo =
@@ -6375,5 +6388,30 @@ max_context_size = 1000
                 "an unrecognized message must pass through unchanged: {case:?}"
             );
         }
+    }
+    /// r17 review: the backup admission precheck had no pin on either
+    /// orchestrator — deleting the precheck call left the entire suite
+    /// green while re-arming the restored-then-refused deadlock it exists
+    /// to close (the PR's own r12-M2 gap class). Scoped to the
+    /// `checkpoints_rewind` production region so a test-site call cannot
+    /// satisfy the pin, and holds the orchestration order: admission must
+    /// run before the workspace restore.
+    #[test]
+    fn rewind_precheck_stays_wired_before_the_restore() {
+        let source = include_str!("code.rs");
+        let start = source
+            .find("fn checkpoints_rewind")
+            .expect("checkpoints_rewind must exist");
+        let region = &source[start..];
+        let precheck = region
+            .find("precheck_rewind_truncate(session, keep_turns")
+            .expect("the backup admission precheck must stay wired in checkpoints_rewind");
+        let restore = region
+            .find("checkpoints::restore_checkpoint")
+            .expect("the restore step must stay present");
+        assert!(
+            precheck < restore,
+            "the precheck must run before any workspace restore (orchestration order is the fix)"
+        );
     }
 }

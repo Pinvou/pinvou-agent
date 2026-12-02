@@ -444,6 +444,24 @@ pub async fn rewind_to_turn(
     }
     let plan = resolve_rewind_plan(entries, keep_turns, conversation_only)?;
 
+    // 备份准入预检（review P2，编排次序）：恢复工作区之前按截断落点的同一
+    // 口径跑全部备份准入（单条上限 + 全局预算余量）。先前「先恢复代码、
+    // 后发现超限被拒」会留下工作区已回滚、对话未动、无 Undo 条目、且重试
+    // 必然复现同一拒绝的死锁形态——预检让拒绝发生在任何不可逆变更之前。
+    // 预检与截断落点之间的窗口内另一位写者可能改变条件，落点处的权威检查
+    // 保持不变（同口径，拒绝语义一致）。
+    {
+        let store_precheck = store.inner().clone();
+        let session_id_precheck = session_id.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            store_precheck
+                .precheck_rewind_truncate(&session_id_precheck, keep_turns)
+                .map_err(|error| format!("回退备份预检失败，已中止回退: {error:#}"))
+        })
+        .await
+        .map_err(|error| format!("回退预检任务失败: {error}"))??;
+    }
+
     // 1) 恢复代码（内部强制 PreRestore，失败则中止）；降级模式跳过本步。
     let mut restored_checkpoint = None;
     if let Some(checkpoint) = plan.checkpoint {
@@ -1466,6 +1484,31 @@ mod tests {
         assert_eq!(
             store.load(&id).expect("load").messages.len(),
             session.messages.len() + 2
+        );
+    }
+    /// r17 review: the backup admission precheck had no pin on either
+    /// orchestrator — deleting the precheck block left the entire suite
+    /// green while re-arming the restored-then-refused deadlock the
+    /// precheck exists to close (the PR's own r12-M2 gap class). This pin
+    /// is scoped to the `rewind_to_turn` production region, so a call in
+    /// test code cannot satisfy it, and holds the orchestration order:
+    /// admission must run before the workspace restore.
+    #[test]
+    fn rewind_precheck_stays_wired_before_the_restore() {
+        let source = include_str!("checkpoints.rs");
+        let start = source
+            .find("pub async fn rewind_to_turn")
+            .expect("rewind_to_turn must exist");
+        let region = &source[start..];
+        let precheck = region
+            .find("precheck_rewind_truncate(&session_id_precheck, keep_turns")
+            .expect("the backup admission precheck must stay wired in rewind_to_turn");
+        let restore = region
+            .find("checkpoints::restore_checkpoint")
+            .expect("the restore step must stay present");
+        assert!(
+            precheck < restore,
+            "the precheck must run before any workspace restore (orchestration order is the fix)"
         );
     }
 }
