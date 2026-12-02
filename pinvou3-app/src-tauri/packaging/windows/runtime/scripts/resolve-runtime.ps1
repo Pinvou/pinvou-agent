@@ -515,6 +515,10 @@ function Get-VerifiedOnnxManifest {
     throw "Windows runtime submodule manifest SHA-256 does not match the main-repository lock."
   }
   $manifest = Read-CompatibleRuntimeManifest -ManifestPath $manifestPath
+  # ONNX Runtime archive selector (path glob). Keep in sync with
+  # release-assets.ps1's -OnnxOnly selector, which instead requires exactly
+  # one entry whose component tag equals "onnxruntime"; a manifest satisfying
+  # only one selector passes init and fails staging with a confusing error.
   $entries = @($manifest.files | Where-Object { [string]$_.path -like "*/onnxruntime-win-x64-*-runtime.zip" })
   if ($entries.Count -ne 1) {
     throw "Windows runtime manifest must contain exactly one ONNX Runtime archive."
