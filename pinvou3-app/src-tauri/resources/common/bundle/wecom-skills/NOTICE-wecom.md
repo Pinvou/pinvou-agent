@@ -480,4 +480,7 @@ component-codeblock/create-from-material/create-from-scratch（行尾双空格�
 sheet/SKILL.md（空行行内空格 + 3 处 markdown 行尾双空格）、smartpage 的
 formula/math.md 与 mdx-syntax.md、smartsheet 的 smart-sheet-view-types.md。
 其中 markdown 行尾双空格在渲染层表示硬换行,移除后为软换行——按快照内容
-为准;下次上游 sync 若快照仍带这些空白,照常重放移除。
+为准;下次上游 sync 若快照仍带这些空白,照常重放移除。勘误 2026-12-03:「随快照
+b7a814bc8b」与「按快照内容为准」经逐字节核查不成立——快照在这些文件仍带这些
+空白;本轮空白清理的实际依据是本仓库 diff 审计（10 文件行尾空白清零）,快照为
+对齐基线引用,非逐字节来源;「下次 sync 照常重放移除」的口径不变。
