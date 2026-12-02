@@ -222,6 +222,28 @@ assert.doesNotMatch(
   /schemaVersion -notin/u,
   "the resolver must reject schema-1 manifests outright (the lock pins the manifest by SHA-256, so dual-schema acceptance is dead tolerance)",
 );
+// The release-manifest schema gate must stay a single literal comparison: no
+// secondary version, no disjunctive escape hatch. (Scoped to this reader —
+// other manifest types in the resolver legitimately pin their own versions.)
+const releaseManifestReader = runtimeScript.slice(
+  runtimeScript.indexOf("function Read-CompatibleRuntimeManifest"),
+  runtimeScript.indexOf("function Test-LfsPointer"),
+);
+assert.match(
+  releaseManifestReader,
+  /\[int\]\$manifest\.schemaVersion -ne 2/u,
+  "the resolver's release-manifest gate must reject any other schema version",
+);
+assert.doesNotMatch(
+  releaseManifestReader,
+  /schemaVersion\s*-\w+\s*1\b/u,
+  "the resolver's release-manifest gate must not gain a secondary literal version",
+);
+assert.doesNotMatch(
+  releaseAssetsScript,
+  /schemaVersion\s*-\w+\s*1\b/u,
+  "the transport's schema gate must not gain a secondary literal version either",
+);
 assert.match(runtimeManifestContract, /Manifest\.stagedFiles/u);
 assert.match(runtimeScript, /runtime-manifest-contract\.ps1/u);
 assert.match(
@@ -516,6 +538,27 @@ assert.match(
   /Pinned runtime Release asset size\/SHA256 mismatch/u,
   "downloaded assets must re-verify against the locked size and SHA-256",
 );
+// The per-asset verification is the transport's central integrity check: pin
+// its body so voiding the comparison (returning a constant) or dropping one
+// of its legs is caught, not just its call sites and throw message.
+const verifyFnStart = releaseAssetsScript.indexOf("function Test-RuntimeReleaseFile");
+const verifyFnEnd = releaseAssetsScript.indexOf("function Move-RuntimeReleaseFile", verifyFnStart);
+const verifyBody = releaseAssetsScript.slice(verifyFnStart, verifyFnEnd);
+assert.match(
+  verifyBody,
+  /Test-Path -LiteralPath \$Path -PathType Leaf/u,
+  "the per-asset verifier must start from a leaf-existence gate",
+);
+assert.match(
+  verifyBody,
+  /Length -ne \[long\]\$Entry\.bytes/u,
+  "the per-asset verifier must compare the file size against the locked byte count",
+);
+assert.match(
+  verifyBody,
+  /return \(Get-FileHash -LiteralPath \$Path -Algorithm SHA256\)\.Hash\.ToLowerInvariant\(\) -ceq \[string\]\$Entry\.sha256/u,
+  "the per-asset verifier's final decision must be the SHA-256 comparison against the locked manifest hash",
+);
 assert.match(
   releaseAssetsScript,
   /'runtime-' \+ \$Commit/u,
@@ -574,6 +617,32 @@ const downloadCall = releaseAssetsScript.indexOf("& $Download ");
 assert.ok(
   entryValidationLoop >= 0 && entryValidationLoop < downloadCall,
   "manifest entry validation must run before the first asset request is issued",
+);
+// The loop header alone does not pin the validations: require the body
+// between the header and the download loop to keep the load-bearing checks.
+const validationBody = releaseAssetsScript.slice(
+  entryValidationLoop,
+  releaseAssetsScript.indexOf("$tag = 'runtime-' + $Commit"),
+);
+assert.match(
+  validationBody,
+  /\[string\]\$entry\.path -cnotmatch '\^payload\//u,
+  "every validated entry must be confined to the payload/ prefix",
+);
+assert.match(
+  validationBody,
+  /\[long\]\$entry\.bytes -le 0 -or \[long\]\$entry\.bytes -ge 2GB/u,
+  "every validated entry must bound its byte count (non-empty, under the 2GiB cap)",
+);
+assert.match(
+  validationBody,
+  /Get-RuntimeReleaseChildPath -Root \$RuntimeRoot -Relative \(\[string\]\$entry\.path\)/u,
+  "every validated entry must be resolved through the containment-checked child-path helper",
+);
+assert.match(
+  validationBody,
+  /Runtime Release asset names must be unique/u,
+  "the validation loop must reject duplicate asset names",
 );
 assert.match(
   releaseAssetsScript,
