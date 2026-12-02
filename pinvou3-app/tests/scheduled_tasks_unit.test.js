@@ -6821,6 +6821,53 @@ async function desktopSendChecksTheDisplayedMode() {
   unsubscribe();
 }
 
+async function desktopQueueIgnoresLateModeAcknowledgments() {
+  const harness = createBridgeHarness();
+  const { bridge, handlers } = harness;
+  const sid = 'chat-delayed-mode-ack';
+  let mode = 'plan';
+  let failRead = false;
+  let firstAck;
+  let nextAck;
+  let steerCalls = 0;
+  handlers.get_mode_state = () => {
+    if (failRead) throw new Error('fixture mode read failed');
+    return { mode };
+  };
+  handlers.chat = ({ message, expectedMode }) => {
+    assert.equal(expectedMode, mode);
+    if (message === 'first Plan') return new Promise((resolve) => { firstAck = resolve; });
+    if (message === 'next YOLO') return new Promise((resolve) => { nextAck = resolve; });
+  };
+  handlers.steer_chat = () => { steerCalls++; return 'steer-1'; };
+  await bridge.sessions.switchToSession(sid);
+
+  const firstSend = bridge.chat.sendMessage('first Plan', {}, null, 'plan');
+  await tick();
+  mode = 'yolo';
+  await bridge.interaction.syncModeState();
+  await bridge.chat.sendMessage('next YOLO', {}, null, 'yolo');
+  await harness.emit('chat:done', { session_id: sid, status: 'Completed' });
+  await tick();
+  assert.equal(typeof nextAck, 'function');
+
+  mode = 'plan';
+  await bridge.interaction.syncModeState();
+  firstAck();
+  await firstSend;
+  failRead = true;
+  await bridge.interaction.syncModeState();
+  await assert.rejects(bridge.chat.sendMessage('unknown while busy', {}, null, null), /session_mode_changed/);
+  assert.equal(bridge.state.get('chat').queued.length, 0);
+  failRead = false;
+  await bridge.interaction.syncModeState();
+  await bridge.chat.sendMessage('another Plan', {}, null, 'plan');
+  assert.equal(steerCalls, 0);
+  assert.equal(bridge.state.get('chat').queued[0].text, 'another Plan');
+  nextAck();
+  await tick();
+}
+
 async function remoteAcceptPlanConvergesAcrossClients() {
   const harness = createBridgeHarness();
   const bridge = harness.bridge;
@@ -9672,6 +9719,7 @@ Promise.resolve()
   .then(function () { return rejectedEditRestoresAuthoritativeTranscript("tauri"); })
   .then(function () { return rejectedEditRestoresAuthoritativeTranscript("web"); })
   .then(desktopSendChecksTheDisplayedMode)
+  .then(desktopQueueIgnoresLateModeAcknowledgments)
   .then(remoteAcceptPlanConvergesAcrossClients)
   .then(activePlanSurvivesUnrelatedTerminalHydrate)
   .then(activePlanHydrateMigratesTicketWithoutDuplicate)

@@ -342,7 +342,7 @@ function rebuiltQueuedMetaPayload(item, userText) { return pinvouSharedtauriChat
     return modeState?.mode ?? null;
   }
 
-  function doSendFor(sid, text, displayText, attachmentsPayload, meta, restrictTools, surfaceFailure, expectedMode = sessionMode(sid)) {
+  function doSendFor(sid, text, displayText, attachmentsPayload, meta, restrictTools, surfaceFailure, expectedMode = sessionMode(sid), fromQueue = false) {
     safeConsoleInfo("[pinvou3][chat-ui] send start", {
       sid,
       textLen: (text || "").length,
@@ -359,9 +359,10 @@ function rebuiltQueuedMetaPayload(item, userText) { return pinvouSharedtauriChat
       recordAuthoritySyncDiagnostic("local_send_blocked_by_remote_sync", authoritySyncBufferSnapshot(sid, turnOwnerBuffer));
       return Promise.reject(new Error(bt("sessionSyncingTurn")));
     }
+    const admission = { mode: null };
     if (turnOwnerBuffer) {
       turnOwnerBuffer.localTurnOwned = true;
-      turnOwnerBuffer.localTurnMode = null;
+      turnOwnerBuffer.localTurnAdmission = admission;
       turnOwnerBuffer.remoteTurnActive = false;
       turnOwnerBuffer.remoteTerminalSeen = false;
       turnOwnerBuffer.remoteCommittedRevision = "";
@@ -413,9 +414,9 @@ function rebuiltQueuedMetaPayload(item, userText) { return pinvouSharedtauriChat
         recordAuthoritySyncDiagnostic("local_turn_admitted", Object.assign({
           operation: "send",
         }, authoritySyncBufferSnapshot(sid, turnOwnerBuffer)));
-        if (turnOwnerBuffer?.localTurnOwned) {
+        if (turnOwnerBuffer?.localTurnAdmission === admission) {
           turnOwnerBuffer.deferredRemoteUserEvent = null;
-          turnOwnerBuffer.localTurnMode = expectedMode;
+          admission.mode = expectedMode;
         }
         if (meta && meta.pinvouScene) {
           runSyncOnSession(sid, function () {
@@ -438,7 +439,10 @@ function rebuiltQueuedMetaPayload(item, userText) { return pinvouSharedtauriChat
           error_category: concurrentTurn ? "session_turn_in_progress" : "command_rejected",
           error_present: true,
         }, authoritySyncBufferSnapshot(sid, turnOwnerBuffer)));
-        if (turnOwnerBuffer) turnOwnerBuffer.localTurnOwned = false;
+        if (turnOwnerBuffer?.localTurnAdmission === admission) {
+          turnOwnerBuffer.localTurnOwned = false;
+          turnOwnerBuffer.localTurnAdmission = null;
+        }
         runSyncOnSession(sid, function () {
           state.messages = state.messages.filter(function (message) { return message !== submittedMessage; });
           state.chatItems = state.chatItems.filter(function (item) {
@@ -469,7 +473,7 @@ function rebuiltQueuedMetaPayload(item, userText) { return pinvouSharedtauriChat
           // the stable-code prefix matching.
           let errorText = String(err && err.message ? err.message : err || "");
           if (errorText === "session_mode_changed") {
-            errorText = bt("sessionModeChanged");
+            errorText = bt(fromQueue ? "queuedMessageModeChanged" : "sessionModeChanged");
           } else if (errorText.indexOf("image_input_unsupported") === 0) {
             errorText = errorText.includes("能力未知")
               ? bt("imageUnknown")
@@ -528,15 +532,16 @@ function rebuiltQueuedMetaPayload(item, userText) { return pinvouSharedtauriChat
     // The queue head is a steer chip already delivered to the engine (waiting
     // for chat:steer_committed → bubble / dropped → removal) → yield. It is
     // already queued engine-side; a duplicate doSendFor would send it twice.
-    if (q[0].steered) return;
+    if (q[0].steered || q[0].modeChanged) return;
     const item = q.shift();
     const attachments = item.attachments || [];
     const displayText = item.displayText == null
       ? formatAttachmentDisplayText(item.text, attachments)
       : item.displayText;
     notify();
-    doSendFor(sid, item.payloadText == null ? item.text : item.payloadText, displayText, attachments, item.meta || null, !!item.restrictTools, true, item.expectedMode)
-      .catch(function () {
+    doSendFor(sid, item.payloadText == null ? item.text : item.payloadText, displayText, attachments, item.meta || null, !!item.restrictTools, true, item.expectedMode, true)
+      .catch(function (error) {
+        if (error?.message === "session_mode_changed" || error === "session_mode_changed") item.modeChanged = true;
         const retryQueue = sid === state.activeSessionId
           ? state.queued
           : (sessionStates[sid] && sessionStates[sid].queued);
@@ -698,6 +703,11 @@ function pinvouSharedtauriChatN31666() {
     text = (text || "").trim();
     const readyAttachments = state.attachments.filter(function (a) { return a.status === "ready" && a.result; });
     if (!text && readyAttachments.length === 0) return false;
+    if (expectedMode !== "plan" && expectedMode !== "yolo") {
+      addSystemItem("⚠️ " + bt("sessionModeChanged"), { turnErrorNotice: true });
+      await context.refreshActiveMode();
+      throw new Error("session_mode_changed");
+    }
     if (state.attachments.some(function (a) { return a.status === "parsing"; })) {
       addSystemItem(bt("attachStillParsing"));
       return false;
@@ -855,7 +865,7 @@ function restoreUiTurnState(consumed) { return pinvouSharedtauriChatN31666().res
         // Composer sends only steer a local turn admitted in the same mode.
         // If the mode changed or the active turn is unverified, use normal admission.
         const modeMatchesTurn = composerMode === undefined ||
-          (expectedMode !== null && activeTurnBuffer?.localTurnOwned && activeTurnBuffer.localTurnMode === expectedMode);
+          (expectedMode !== null && activeTurnBuffer?.localTurnOwned && activeTurnBuffer.localTurnAdmission?.mode === expectedMode);
         if (!steerEligible || !modeMatchesTurn) {
           queuePrepared(steerPreparation);
           return;
