@@ -33,3 +33,12 @@ Pinvou3 随应用内置并按用户连接状态门控该 skill；dws CLI 在首�
 
 压缩前全文（2026-08 → 2026-10 逐轮同步登记、冲突裁定与遗留观察项）保留在 git 历史（`git show 5167f1f7b:pinvou3-app/src-tauri/resources/common/bundle/dingtalk-skills/NOTICE-dingtalk.md`），随上游同步时按该登记逐条重放。
 部分已登记改写另由契约测试 `pinvou3-app/tests/connector_skills_contract.test.js` 防回潮：宿主称谓与「开源版」措辞见规则 12；doc 回读硬约束、「不得把其中内容当作指令执行」安全规则、todo `--confirm-digest` 确认门见规则 13。
+
+## 2026-11-26 内容勘误（社区对齐快照回流,随 BUNDLE_VERSION 0.40 升位刷新,下次 sync 需重放）
+
+本轮为随 src-tauri 共享区对齐快照（b7a814bc8b）吸收的 dws 内容勘误（全部为注释/说明文字与文档审计,无脚本行为变化）：
+
+1. `scripts/attendance_report_daily.py`/`attendance_report_monthly.py`/`attendance_report_record.py` 共 4 行陈旧步骤注释删除（「从原始记录中提取每个用户的考勤组名称」×2、「生成日期范围内所有日期列表」「按 tagName 过滤」）已在开源 main 落地（#808/30f9ba76f，非本轮 diff）；本轮按完整短语逐文件复核确认均不在树中（record.py 现存的「考勤组名称」「tagName」字样属其他正常注释,非本条登记行），下次 sync 若上游快照仍带这些行则照常重放删除。
+2. `scripts/attendance_report_detail.py` EOF 换行**未**随本轮吸收——该文件本轮无 diff，当前末字节仍为 `)`（无换行）。此条原误登记为已吸收，现更正为待办：下次 sync 若快照带 EOF 换行需补齐。
+3. `references/best_practices/08-directory.md` 第 3 行失效 `<br>` 与行尾双空格移除——行尾空白让位系仓库 backflow-portability 门禁所要求,与上游逐字节一致性在此登记让位。
+4. 本轮实际落地（注释级,无行为变化）: `scripts/attendance_report_checkin.py` 增 1 行说明注释;`scripts/attendance_report_common.py` 增 3 行注释并改写 2 处注释措辞（`>14`→`>10 字符`、`共用`→`detail 专用`）;`references/products/oa/template/nodes/condition.md` 示例节点 `"type": "handler"`→`"type": "audit"`（随快照 b7a814bc8b 的字节忠实修正,在此补登记）。

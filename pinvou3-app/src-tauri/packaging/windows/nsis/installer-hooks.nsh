@@ -234,4 +234,11 @@ pinvou_vc_redist_ready:
     DetailPrint "Removing the bundled runtime environment (PINVOU3_PYTHON)..."
     !insertmacro PinvouRunRuntimeEnv Uninstall false
   !endif
+
+  ; 社区 #873 回流后,opt-in delete-app-data 的全部目录删除统一由
+  ; PinvouDeleteInteractiveUserData 宏承担(模板 checkbox 分支调用):
+  ; over-the-shoulder 提权下 shell 常量跟随提权 token,必须经
+  ; pinvou-user-profile.ps1 解析交互会话属主后按解析路径删除;本 hook
+  ; 不再用 shell 常量删除。checkbox 条件仍与 MSI PINVOU_REMOVE_USER_DATA
+  ; opt-in 契约一致。
 !macroend

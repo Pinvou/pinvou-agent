@@ -11,23 +11,17 @@ edition = "2024"
 # this crate"; the actual toolchain is pinned to an exact version by
 # rust-toolchain.toml (reproducible). The two are complementary.
 # 1.90 is the floor required by the Tauri 2.12 line (tauri 2.12 / tauri-build
-# 2.7 and the 2.12-era plugins declare rust-version 1.90; wry 0.57 itself
-# declares 1.85, so tauri sets the floor);
-# above the 1.85 floor of edition 2024.
+# 2.7 / muda 0.20), above the 1.85 floor of edition 2024.
 rust-version = "1.90"
 # The main binary is the Tauri app (src/main.rs); src/bin/dump_system_prompt.rs
 # is a dev tool. This key makes `cargo run` (without --bin) default to the
-# main app instead of erroring out due to multiple bins. Must live directly in
-# [package]: below the [package.metadata.*] header these keys are swallowed
-# into the metadata table and silently ignored (dev run failed on this).
+# main app instead of erroring out due to multiple bins. These keys must live
+# directly in [package], before the [package.metadata.*] table.
 default-run = "pinvou3-tauri"
 autobins = false
-# cargo-shear (unused-dependency / unlinked-file check) exemption:
-# rustc-stack-wrapper.rs is not a compilation target of this crate; it is
-# source code that scripts/rustc-stack-wrapper-select.sh compiles on demand
-# into rustc-stack-wrapper.exe on Windows (direct CreateProcess launch to
-# bypass the cmd 8191-char limit) — see the RUSTC_WRAPPER notes in
-# .cargo/config.toml. Do NOT delete it per shear's advice.
+# cargo-shear (unused-dependency / unlinked-file check) exemptions:
+# - rustc-stack-wrapper.rs is compiled on demand by
+#   scripts/rustc-stack-wrapper-select.sh rather than by Cargo.
 [package.metadata.cargo-shear]
 ignored-paths = ["scripts/rustc-stack-wrapper.rs"]
 
@@ -157,7 +151,7 @@ sha2 = "0.11"
 # standard annex. Already in the graph transitively, so this direct edge adds
 # no package to either lockfile.
 unicode-normalization = "0.1"
-# 9.x：退役 8.6.0（命中 RUSTSEC-2026-0367/0368/0369 解包族通告）；calamine 0.37 要求
+# 9.x：退役 8.6.0（命中 RUSTSEC-2026-0367/0368/0369 解包族通告）；calamine 0.38 要求
 # zip ^9,全图收敛为单一 zip 9.x。
 # 仅 deflate（读 .pptx / 写技能 zip 包），关默认 feature 去掉 bzip2/lzma/zstd 等。
 zip = { version = "9", default-features = false, features = ["deflate"] }
@@ -189,6 +183,9 @@ notify = "8"
 # 本地知识底座 L0：全系统元数据索引 + 秒搜 + 去重
 # rusqlite bundled —— 自带 SQLite + FTS5（名/路径秒搜），不依赖系统 libsqlite，
 # 对 .deb 离线分发友好（与 file_ingest 二进制依赖降 recommends 的思路一致）。
+# CodeWhale cc2adf8 起 rusqlite 0.43（libsqlite3-sys 0.40，0.42+0.43 带 4 处
+# UAF soundness 修复）；libsqlite3-sys 声明 links="sqlite3"，全图只允许一份，
+# 父仓必须同窗口跟进，避免双版本把 bundled SQLite 编两份。
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 # 全盘遍历：容错(权限不足跳过)、防 symlink 环。L0 扫描器用。
 walkdir = "2"
@@ -327,6 +324,7 @@ tray-icon = { version = "=0.25.1", default-features = false }
 # call (DeleteObject runs while the bitmap is still selected into the memory
 # DC) and its selection is never restored.
 windows-sys = { version = "0.61", features = ["Wdk_Storage_FileSystem", "Win32_Foundation", "Win32_Globalization", "Win32_Graphics_Gdi", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Performance", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+# 收敛到 wry/tauri 栈已解析的同一 webview2-com（0.39, wry 0.57），避免双实例。
 webview2-com = "0.39"
 # Native Outlook .msg parsing (ingest_email.rs; same gating the retired
 # os::msg_native_supported() predicate provided). Windows-only compile:
@@ -335,10 +333,8 @@ msg_parser = "0.3.0"
 # voice/platform/windows.rs 仅用 COM 基础类型(Interface/HSTRING/Result),它们源自
 # windows-core——不必拉入完整 windows crate。windows-core 已由 webview2-com 传递引入,
 # 此处显式声明只为把 app 直接依赖收敛到更轻的 windows-core(windows::core::* 即其 re-export)。
-# 0.62 与 codewhale-tui 的 windows 0.62.2、uiautomation 0.25 及 webview2-com 0.39
-# 收敛 app 直接依赖为单一版本；enigo 0.6.1（0.6 线暂无更新）在 Windows target 仍拉
-# windows 0.61.3/windows-core 0.61.2，该副本保留到 enigo 发版；不跳 0.100——那会新增
-# 第三份拷贝。
+# 0.62：与 webview2-com 0.39（wry 0.57）解析到的 windows-core 0.62 统一单实例,
+# 否则 Interface trait 跨实例不实现,voice 的 cast::<ICoreWebView2_13> 编译失败。
 windows-core = "0.62"
 # Computer Use accessibility tree (features/computer_use): Windows UI Automation.
 uiautomation = "0.25"
@@ -570,7 +566,7 @@ get_unwrap = "deny"
 #     belong in a dedicated tool (e.g. cargo-spellcheck), not clippy.
 
 # =============================================================================
-# 构建优化 Profile —— release 开启「安全范围内最大优化」
+# 构建优化 Profile —— release 用 Thin LTO(避免 fat 的构建期内存峰值)
 # =============================================================================
 # panic="unwind"(非 abort):底座 CodeWhale 用 catch_unwind 做工具调用 panic 隔离,
 # 改 abort 会破坏「单次工具 panic 不拖垮整个会话」的设计。
@@ -610,14 +606,16 @@ opt-level = 3
 # large binaries with poor memory efficiency (proven OOM) and has no --icf,
 # so it cannot do identical-code folding (see the ICF comment).
 lto = "thin"
+# codegen-units=1(crate 内不拆分,最大化单 crate 内优化):crate 间并行编译已由
+# cargo 调度,crate 内再拆 unit 不提升编译并行度;1 配合 thin LTO 产出最优代码。
 codegen-units = 1
 # Zero-debug-info set for shipped artifacts: debug=false (rustc emits no
 # DWARF/line tables) + strip="symbols" (link-time --strip-all on ELF; a no-op
 # on MSVC, where the debug info lives in the PDB that is never packaged).
-# 1.98.0 already contains the Mach-O __LINKEDIT 8-byte alignment fix
-# (rust#157750, LLVM backport #158410), so macOS is back to the same strip
-# policy as Linux/Windows and no longer needs the macOS 27+ strip=none
-# injection (the workflow step was removed).
+# The repo's stable toolchain tracks ≥ 1.98.0, which contains the Mach-O
+# __LINKEDIT 8-byte alignment fix (rust#157750, LLVM backport #158410), so
+# macOS is back to the same strip policy as Linux/Windows and no longer
+# needs the macOS 27+ strip=none injection (the workflow step was removed).
 # When symbolized crashes are needed: macOS can emit a dSYM via
 # split-debuginfo="packed", Linux a .dwp, Windows the PDB under target/ — all
 # are separate debug artifacts and never enter any shipped package.

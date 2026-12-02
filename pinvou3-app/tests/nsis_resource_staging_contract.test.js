@@ -134,7 +134,11 @@ assert.match(stageScript, /Delete \/REBOOTOK/u);
 assert.match(stageScript, /RMDir \/REBOOTOK/u);
 assert.doesNotMatch(stageScript, /RMDir \/r/u);
 assert.match(stageScript, /NSIS staging installer hooks changed after collection/u);
-assert.match(stageScript, /schemaVersion = 2/u);
+// Schema 3 adds the per-mapping file inventory (mappings[].files) that the
+// mapping-coverage assertions below consume; keep the literal pinned so a
+// bump is a conscious, reviewed edit.
+assert.match(stageScript, /schemaVersion = 3/u);
+assert.match(stageScript, /schemaVersion -ne 3/u);
 assert.match(
   stageScript,
   /NSIS staging config must only remove the original Tauri resource mappings/u,
