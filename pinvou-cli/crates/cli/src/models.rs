@@ -1435,6 +1435,13 @@ fn add<S: CredentialStore>(
         credential_state: CredentialState::Missing,
         has_secret: false,
         credential_action: None,
+        // Editor-intent flags are incoming GUI-request markers, never row
+        // semantics: a machine-created `models add` row is a fresh record, not
+        // an editor round-trip on an existing one (the same posture every
+        // programmatic constructor in src-tauri uses).
+        preserve_context_window_tokens: false,
+        context_window_edit_requested: false,
+        reasoning_effort_only: false,
     };
     let active_id = id.clone();
     // Whether the keyring write actually happened inside the closure: a

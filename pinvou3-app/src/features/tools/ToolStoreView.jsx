@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { createPortal } from 'react-dom';
 import { BookOpen, Check, ChevronLeft, Download, Globe, Package, Server, Settings, Trash2, Upload, XIcon, Zap } from '../../components/icons.jsx';
 import { IosSearchField } from '../../components/IosControls.jsx';
@@ -12,7 +12,7 @@ import { isBuiltinPlugin } from './builtin-plugin-logic.js';
 import { uninstallErrorCopy } from './uninstall-logic.js';
 import { MAX_SKILL_ZIP_BYTES, pickSkillDrop, fileToBase64 } from './skill-import-logic.js';
 import { invokeTauri, isTauriAvailable, tauriEvents } from '../../platform/tauri/client.js';
-import { can, isWeb } from '../../shared/platform.js';
+import { can } from '../../shared/platform.js';
 import { applyConnectorFailure, CONNECT_CONSENT_SYNC_FAILURE_MARKER, CONNECT_GRANT_COMMIT_FAILURE_MARKER, CONSENT_SYNC_FAILURE_MARKER, connectorErrorCopy, connectorFailure, connectorUiStep, localizeConnectorAlert, releaseBusy } from './connector-ui-state.js';
 import { isImeComposing } from '../../shared/ime-guard.mjs';
 import { pathBasename } from '../../shared/path-utils.js';
@@ -31,6 +31,12 @@ const MAX_REPORTED_TOOLS = 8;
 const MAX_REPORTED_TOOL_NAME_CHARS = 64;
 
 const canStartExternalAuth = () => can('oauth') && can('externalAuth');
+
+// 配置尝试的操作令牌（写进 attempt 元数据，供日志/追踪对齐一次配置流程）。
+// 生成口径与 shared/chunked-file-upload.js、shared/authority-sync-diagnostics.js
+// 的前缀令牌一致：前缀 + 时间戳(base36) + 随机尾。只在事件回调里调用，不在渲染期。
+// eslint-disable-next-line sonarjs/pseudo-random -- not security-sensitive: attempt token, uniqueness only (same as reconnect backoff jitter)
+const createBehaviorToken = (prefix) => prefix + '_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2);
 
 
 
@@ -129,8 +135,10 @@ const TsToolIcon = ({ tool, className = '', imageClassName = 'h-8 w-8', fallback
   const Icon = tool.icon;
   const isFullTileLogo = tool.logoSrc && FULL_TILE_LOGOS.has(tool.logoSrc);
   const cropTileLogo = tool.logoSrc && CROPPED_TILE_LOGOS.has(tool.logoSrc);
+  const logoBg = isFullTileLogo ? 'bg-transparent' : 'bg-white dark:bg-white';
+  const logoShell = tool.logoSrc ? `${logoBg} text-slate-900` : `${tool.color} text-white`;
   return (
-    <div className={`relative flex items-center justify-center overflow-hidden ${tool.logoSrc ? `${isFullTileLogo ? 'bg-transparent' : 'bg-white dark:bg-white'} text-slate-900` : `${tool.color} text-white`} ${className}`}>
+    <div className={`relative flex items-center justify-center overflow-hidden ${logoShell} ${className}`}>
       {tool.logoSrc ? (
         <img
           src={tool.logoSrc}
@@ -305,11 +313,11 @@ const withUiTimeout = (promise, timeoutMs, fallbackResult) => {
       listenersReady: false,
       subs: new Set(),
       subscribe(fn) { this.subs.add(fn); return () => { this.subs.delete(fn); }; },
-      setFlow(u) { this.flow = (typeof u === 'function') ? u(this.flow) : u; this.subs.forEach(fn => { try { fn(this.flow); } catch (_) {} }); },
+      setFlow(u) { this.flow = (typeof u === 'function') ? u(this.flow) : u; this.subs.forEach(fn => { try { fn(this.flow); } catch { /* no-op by design; see surrounding context */ } }); },
       // Same broadcast discipline as setFlow: subscribers re-mirror both fields, so a latch-only
       // change (the failure can land after the card was closed, where the flow write null-guards
       // to a no-op) still wakes mounted components.
-      setConsentSyncFailed(v) { this.consentSyncFailed = !!v; this.subs.forEach(fn => { try { fn(this.flow); } catch (_) {} }); },
+      setConsentSyncFailed(v) { this.consentSyncFailed = !!v; this.subs.forEach(fn => { try { fn(this.flow); } catch { /* no-op by design; see surrounding context */ } }); },
       startTick() {
         this.stopTick();
         this.tick = setInterval(() => this.setFlow(f => {
@@ -786,7 +794,7 @@ const withUiTimeout = (promise, timeoutMs, fallbackResult) => {
     };
 
     // API Key 配置弹窗（需要 config_fields 的工具安装前弹出）
-    const TsConfigDialog = ({ config, theme, onConfirm, onCancel, copy, onOpenError }) => {
+    const TsConfigDialog = ({ config, onConfirm, onCancel, copy, onOpenError }) => {
       const [values, setValues] = useState({});
       if (!config) return null;
       const fields = config.fields || [];
@@ -1007,7 +1015,7 @@ const withUiTimeout = (promise, timeoutMs, fallbackResult) => {
     };
 
     // Obsidian 连接前探测引导卡：未安装 → 引导下载；没库 / 库丢失 → 引导建库/重开
-    const TsObsidianGuide = ({ guide, theme, onCancel, onDownload, onRetry, allowDownload = true, copy }) => {
+    const TsObsidianGuide = ({ guide, onCancel, onDownload, onRetry, allowDownload = true, copy }) => {
       if (!guide) return null;
       const COPY = copy.obsidianGuide;
       const c = COPY[guide.state] || COPY.not_installed;
@@ -1073,7 +1081,7 @@ const withUiTimeout = (promise, timeoutMs, fallbackResult) => {
       // (见 attachment-drop-controller.js;canAccept 经 busyRef 读最新值)。
       useEffect(() => {
         const ctrl = window.PinvouAttachmentDropController;
-        if (!ctrl) return undefined;
+        if (!ctrl) return;
         return ctrl.install({
           document,
           capture: true,
@@ -1089,6 +1097,9 @@ const withUiTimeout = (promise, timeoutMs, fallbackResult) => {
       const storeRootRef = useRef(null);
       const configurationAttemptsRef = useRef(new Map());
       const configurationAttemptCountsRef = useRef(new Map());
+      // entryPoint keeps the call convention (all callers pass 'marketplace');
+      // the upstream attempt-provenance read is stripped in the open tree.
+      // eslint-disable-next-line no-unused-vars -- call-compat param
       const beginToolConfiguration = (tool, entryPoint = 'marketplace') => {
         if (!tool?.backendId) return null;
         const existing = configurationAttemptsRef.current.get(tool.backendId);
@@ -1099,22 +1110,26 @@ const withUiTimeout = (promise, timeoutMs, fallbackResult) => {
           tool,
           operationId: createBehaviorToken('tool-config'),
           attemptIndex,
+          // eslint-disable-next-line react-hooks/purity -- timestamped only from install/config event handlers, never during render
           startedAt: Date.now(),
         };
         configurationAttemptsRef.current.set(tool.backendId, attempt);
         return attempt;
       };
+      // success keeps the flow callback convention (connector flows and the
+      // unmount cleanup pass it); per-success tool-state refresh is stripped
+      // in the open tree, so the value is intentionally unread.
+      // eslint-disable-next-line no-unused-vars -- call-compat param
       const finishToolConfiguration = (backendId, success) => {
         const attempt = configurationAttemptsRef.current.get(backendId);
         if (!attempt) return;
         configurationAttemptsRef.current.delete(backendId);
-
       };
       const openToolDetail = (tool) => {
         setSelectedTool(tool);
       };
       useEffect(() => () => {
-        Array.from(configurationAttemptsRef.current.keys())
+        [...configurationAttemptsRef.current.keys()]
           .forEach(backendId => finishToolConfiguration(backendId, false));
       }, []);
       const [obsidianGuide, setObsidianGuide] = useState(null); // {backendId,name,state,vault_path} 未安装/没库引导
@@ -1306,7 +1321,7 @@ const withUiTimeout = (promise, timeoutMs, fallbackResult) => {
         const nextState = { ...prev, [mode]: next };
         hiddenByModeRef.current = nextState;
         setHiddenByMode(nextState);
-        invokeTauri('set_bundle_visibility', { bundleIds: Array.from(next), scope: mode })
+        invokeTauri('set_bundle_visibility', { bundleIds: [...next], scope: mode })
           .catch((e) => {
             // 写失败：回滚本地勾选态（重读后端为基准）并提示，不静默吞错（三轮评审）。
             loadHiddenByMode();
@@ -1424,6 +1439,7 @@ const withUiTimeout = (promise, timeoutMs, fallbackResult) => {
 
       useEffect(() => {
         loadBackendState();
+      }, []);
 
       // 订阅跨视图 store：把 store 状态镜像进本组件渲染，并在完成/失败时做组件级收尾
       // (alert dialog, connection-state refresh). The real listeners/stopwatch live in the module-level conn singleton, surviving view switches.
@@ -1720,7 +1736,7 @@ const withUiTimeout = (promise, timeoutMs, fallbackResult) => {
           if (buckets.has(key)) listSections.push({ id: key, label: sectionLabelOf(key), items: buckets.get(key) });
           buckets.delete(key);
         });
-        buckets.forEach((items, key) => listSections.push({ id: key, label: sectionLabelOf(key), items }));
+        buckets.forEach((items, key) => { listSections.push({ id: key, label: sectionLabelOf(key), items }); });
         if (upcomingTools.length) {
           listSections.push({ id: 'upcoming', label: typeLabel('upcoming'), items: upcomingTools });
         }
@@ -1728,7 +1744,10 @@ const withUiTimeout = (promise, timeoutMs, fallbackResult) => {
       // 左侧二级分类快速导航 = 分区列表（含「即将上线」独立栏）。
       const navSections = sectioned ? listSections : [];
       const scrollToSection = (id) => {
-        document.getElementById(`store-section-${id}`)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        // getElementById matches the raw id literally; querySelector('#...') would need CSS
+      // escaping for generated keys — unicorn/prefer-query-selector.
+      // eslint-disable-next-line unicorn/prefer-query-selector
+      document.getElementById(`store-section-${id}`)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
       };
       useEffect(() => {
         if (!installedOnly && !searching && activeCategory !== 'all' && groupChips.every(chip => chip.id !== activeCategory)) {
@@ -2264,7 +2283,7 @@ const withUiTimeout = (promise, timeoutMs, fallbackResult) => {
           if (isInstalled && !mcpInstalled) return handleSkillAction(backendId, isInstalled);
           backendId = companionMcpId;
         }
-        else if (skillCards.some(s => s.backendId === backendId) && !tsToolsData.some(t => t.backendId === backendId)) return handleSkillAction(backendId, isInstalled);
+        else if (skillCards.some(s => s.backendId === backendId) && tsToolsData.every(t => t.backendId !== backendId)) return handleSkillAction(backendId, isInstalled);
         const requestedTool = findLocalizedTool(backendId);
         if (!externalAuthAvailable && isRestrictedExternalAuthTool(requestedTool)) return;
         // feishu/wecom/dingtalk/tmeet use the CLI connection flow, not marketplace install:
@@ -2305,7 +2324,7 @@ const withUiTimeout = (promise, timeoutMs, fallbackResult) => {
           // Obsidian：连接前先探测本机状态——没装/没库就引导，不默默装个用不了的连接器
           if (backendId === 'obsidian') {
             let st = null;
-            try { st = await invokeTauri('detect_obsidian'); } catch (e) {}
+            try { st = await invokeTauri('detect_obsidian'); } catch { /* no-op by design; see surrounding context */ }
             if (st && st.state && st.state !== 'ok') { setObsidianGuide({ backendId, name, ...st }); return; }
             return doInstall(backendId, {});
           }
@@ -2431,7 +2450,7 @@ const withUiTimeout = (promise, timeoutMs, fallbackResult) => {
             config={externalAuthAvailable ? configDialog : null}
             copy={storeCopy}
             onOpenError={browserOpenFailed}
-            onCancel={() => { if (configDialog?.backendId) finishToolConfiguration(configDialog.backendId, false); setConfigDialog(null); }}
+            onCancel={() => { if (configDialog?.backendId) { finishToolConfiguration(configDialog.backendId, false); } setConfigDialog(null); }}
             onConfirm={(values) => { const bid = configDialog?.backendId; setConfigDialog(null); if (bid === 'ima') connectIma(values); else doInstall(bid, values); }}
           />, document.body)}
           {createPortal(<TsObsidianGuide
@@ -2714,7 +2733,7 @@ const withUiTimeout = (promise, timeoutMs, fallbackResult) => {
 
                 {/* Category filter + tool list */}
                 <section className="flex-1 min-w-0">
-                  <div className={`flex flex-col gap-4 mb-6 pb-5 ${!searching ? '' : 'sm:flex-row sm:items-end justify-between'}`}>
+                  <div className={`flex flex-col gap-4 mb-6 pb-5 ${searching ? 'sm:flex-row sm:items-end justify-between' : ''}`}>
                     {searching && (
                       <div className="flex items-center gap-3">
                         <button type="button" onClick={() => setSearchQuery('')} title={storeCopy.back}

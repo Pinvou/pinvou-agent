@@ -7,7 +7,7 @@ import { timelineDisplayError } from '../conversation/deepseek-conversation.js';
 
 export function updateAcpAttachmentDraft(drafts, attachmentId, update) {
   for (const [owner, attachments] of Object.entries(drafts || {})) {
-    if (!attachments.some(attachment => attachment.id === attachmentId)) continue;
+    if (attachments.every(attachment => attachment.id !== attachmentId)) continue;
     return {
       ...drafts,
       [owner]: attachments.map(attachment => (
@@ -36,10 +36,10 @@ function mergeTool(current, update) {
   return {
     ...current,
     ...update,
-    content: update.content !== undefined ? update.content : current.content,
-    locations: update.locations !== undefined ? update.locations : current.locations,
-    rawInput: update.rawInput !== undefined ? update.rawInput : current.rawInput,
-    rawOutput: update.rawOutput !== undefined ? update.rawOutput : current.rawOutput,
+    content: update.content === undefined ? current.content : update.content,
+    locations: update.locations === undefined ? current.locations : update.locations,
+    rawInput: update.rawInput === undefined ? current.rawInput : update.rawInput,
+    rawOutput: update.rawOutput === undefined ? current.rawOutput : update.rawOutput,
   };
 }
 
@@ -163,6 +163,7 @@ function normalizeTurnItems(turn) {
  * 把不可变 ACP event log 投影成 Codex 的 Thread → Turn → Item 模型。
  * 原始 event log 仍是事实源；tool update 只更新同一个 tool_call_id。
  */
+// eslint-disable-next-line sonarjs/cognitive-complexity -- legacy view/state aggregator; splitting needs a dedicated design (complexity measured on the merged port, not a regression introduced by this branch)
 export function projectAcpTimeline(input, options = {}) {
   const language = options && options.language;
   const seen = new Set();

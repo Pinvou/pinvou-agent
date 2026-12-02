@@ -72,7 +72,7 @@ export const createMarkdownReload = ({
       let info = fallbackInfo;
       try {
         info = (await fetchInfo(before.path)) || fallbackInfo;
-      } catch (_) {
+      } catch {
         info = fallbackInfo;
       }
       // 两个异步等待都结束后、替换内容前的最后核对：当前文件已切换 → 本次
@@ -97,7 +97,7 @@ export const createMarkdownReload = ({
       if (now.domPending || now.dirty) return false;
       adopt(text || '', info);
       return true;
-    } catch (_) {
+    } catch {
       // 读取故障（P2-⑤）：统一按 'read_failed' 交调用方呈现重试入口，不再
       // 按编辑器是否脏分流。作废代际、已切换文件与窗口内保存提交同样静默
       // 让位——这轮读取已与编辑器持有的内容无关。

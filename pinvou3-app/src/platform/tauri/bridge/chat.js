@@ -11,38 +11,33 @@ function pinvouSharedtauriChat() {
 }
 
 
-    var state = context.state;
-    var voice = context.voice || function () { return {}; };
-    var invoke = context.invoke;
-    var notify = context.notify;
-    var TAURI = context.TAURI;
-    var sessionStates = context.sessionStates;
-    var turnUsageDirty = context.turnUsageDirty;
-    var personaPlaceholderTitles = context.personaPlaceholderTitles;
-    var renderMarkdown = context.renderMarkdown;
-    var safeConsoleInfo = context.safeConsoleInfo;
-    var recordAuthoritySyncDiagnostic = context.recordAuthoritySyncDiagnostic || function () {};
-    var authoritySyncBufferSnapshot = context.authoritySyncBufferSnapshot || function () { return {}; };
-    var bt = context.bt;
-    var isDefaultChatTitle = context.isDefaultChatTitle;
-    var runSyncOnSession = context.runSyncOnSession;
-    var flushPendingStreamRender = context.flushPendingStreamRender || function () {};
-    var startThinking = context.startThinking;
-    var stopThinking = context.stopThinking;
-    var ensureSessionBufferLoaded = context.ensureSessionBufferLoaded;
-    var ensureSession = context.ensureSession;
-    var getBuffer = context.getBuffer;
-    var touchSessionBuffer = context.touchSessionBuffer;
-    var recordPinvouSceneForMessage = context.recordPinvouSceneForMessage || function () {};
-    var recordSteeredMessages = context.recordSteeredMessages || function () {};
-    var reconcileRemoteTurn = context.reconcileRemoteTurn;
-    var markRemoteTurn = context.markRemoteTurn;
-    var adoptManagedAttachments = context.adoptManagedAttachments || function () { return Promise.resolve(); };
-    var discardManagedAttachment = context.discardManagedAttachment || function () { return Promise.resolve(); };
-    var isScheduledRunSession = context.isScheduledRunSession;
-    var userMessageDisplayText = context.userMessageDisplayText;
-    var parseScheduledTaskDraftFromText = context.parseScheduledTaskDraftFromText;
-    var autoCreateScheduledTaskDraft = context.autoCreateScheduledTaskDraft;
+    const state = context.state;
+    const voice = context.voice || function () { return {}; };
+    const invoke = context.invoke;
+    const notify = context.notify;
+    const TAURI = context.TAURI;
+    const sessionStates = context.sessionStates;
+    const turnUsageDirty = context.turnUsageDirty;
+    const safeConsoleInfo = context.safeConsoleInfo;
+    const recordAuthoritySyncDiagnostic = context.recordAuthoritySyncDiagnostic || function () {};
+    const authoritySyncBufferSnapshot = context.authoritySyncBufferSnapshot || function () { return {}; };
+    const bt = context.bt;
+    const runSyncOnSession = context.runSyncOnSession;
+    const flushPendingStreamRender = context.flushPendingStreamRender || function () {};
+    const startThinking = context.startThinking;
+    const stopThinking = context.stopThinking;
+    const ensureSessionBufferLoaded = context.ensureSessionBufferLoaded;
+    const ensureSession = context.ensureSession;
+    const getBuffer = context.getBuffer;
+    const touchSessionBuffer = context.touchSessionBuffer;
+    const recordPinvouSceneForMessage = context.recordPinvouSceneForMessage || function () {};
+    const recordSteeredMessages = context.recordSteeredMessages || function () {};
+    const reconcileRemoteTurn = context.reconcileRemoteTurn;
+    const markRemoteTurn = context.markRemoteTurn;
+    const adoptManagedAttachments = context.adoptManagedAttachments || function () { return Promise.resolve(); };
+    const discardManagedAttachment = context.discardManagedAttachment || function () { return Promise.resolve(); };
+    const userMessageDisplayText = context.userMessageDisplayText;
+    const autoCreateScheduledTaskDraft = context.autoCreateScheduledTaskDraft;
 
   // Composer 草稿是纯前端短期状态：写入时不 notify，避免每次按键都克隆
   // 整个 chat slice 并触发 App 重渲染。会话切换本身会 notify，ChatView 会在
@@ -72,9 +67,9 @@ function pinvouSharedtauriChat() {
     return String(state.composerDraft || "");
   }
   function setComposerDraft(value) {
-    var text = value == null ? "" : String(value);
+    const text = value == null ? "" : String(value);
     state.composerDraft = text;
-    var activeBuffer = state.activeSessionId && sessionStates[state.activeSessionId];
+    const activeBuffer = state.activeSessionId && sessionStates[state.activeSessionId];
     if (activeBuffer) activeBuffer.composerDraft = text;
     return text;
   }
@@ -265,14 +260,14 @@ function timeStr() { return pinvouSharedtauriChat().timeStr(); }
   function emitPetEvent(name, sid) {
     try {
       if (TAURI && TAURI.event && TAURI.event.emit) TAURI.event.emit(name, { session_id: sid });
-    } catch (_) { /* 桌宠是纯装饰,广播失败不影响对话 */ }
+    } catch { /* 桌宠是纯装饰,广播失败不影响对话 */ }
   }
 
   // 真正发送:在 sid 的工作集上加 user 气泡 + 流式占位 + busy,然后 invoke chat。
   // active/后台通用(后台走 runSyncOnSession 临时切工作集)。
   function doSendFor(sid, text, displayText, attachmentsPayload, meta, restrictTools, surfaceFailure, titleText) {
     safeConsoleInfo("[pinvou3][chat-ui] send start", {
-      sid: sid,
+      sid,
       textLen: (text || "").length,
       attachments: attachmentsPayload ? attachmentsPayload.length : 0,
     });
@@ -302,7 +297,7 @@ function timeStr() { return pinvouSharedtauriChat().timeStr(); }
       state.chatItems = state.chatItems.filter(function (item) {
         return !item.turnErrorNotice && !item.authoritySyncNotice;
       });
-      var uitem = {
+      const uitem = {
         type: "user",
         text: displayText,
         time: timeStr(),
@@ -322,22 +317,22 @@ function timeStr() { return pinvouSharedtauriChat().timeStr(); }
       submittedMessagePos = state.messages.length;
       state.messages.push(submittedMessage);
       if (turnOwnerBuffer) {
-        var timeline = state.turnTimeline || [];
-        var submittedAt = Date.now();
+        const timeline = state.turnTimeline || [];
+        const submittedAt = Date.now();
         turnOwnerBuffer.timelineTurnSeq = (turnOwnerBuffer.timelineTurnSeq || 0) + 1;
-        var localTurnId = "ui_" + sid + "_" + submittedAt + "_" + turnOwnerBuffer.timelineTurnSeq;
+        const localTurnId = "ui_" + sid + "_" + submittedAt + "_" + turnOwnerBuffer.timelineTurnSeq;
         submittedTimelineAnchor = {
           knownStartIds: timeline.filter(function (event) { return event && event.event === "user_start"; })
             .map(function (event) { return event.turn_id; }),
-          submittedAt: submittedAt,
-          localTurnId: localTurnId,
+          submittedAt,
+          localTurnId,
         };
         turnOwnerBuffer.timelineTurnAnchor = submittedTimelineAnchor;
-        state.turnTimeline = timeline.concat([{
+        state.turnTimeline = [...timeline, {
           event: "user_start", turn_id: localTurnId, timestamp: submittedAt,
           ts: new Date(submittedAt).toISOString(),
           ui_turn_index: Math.max(0, state.chatItems.filter(function (item) { return item && item.type === "user"; }).length - 1),
-        }]);
+        }];
         state.activeTurnTimelineId = localTurnId;
       }
       state.busy = true;
@@ -374,12 +369,12 @@ function timeStr() { return pinvouSharedtauriChat().timeStr(); }
       .catch(function (err) {
         if (meta && meta.voiceOperationId) voice().completeVoiceSubmission(meta.voiceOperationId, sid, false);
         console.warn("[pinvou3][chat-ui] send failed", {
-          sid: sid,
+          sid,
           error: err && err.toString ? err.toString() : err,
         });
         emitPetEvent("pet:turn_end", sid);
-        var errorText = String(err && err.message ? err.message : err || "");
-        var concurrentTurn = errorText.indexOf("session_turn_in_progress") >= 0;
+        const errorText = String(err && err.message ? err.message : err || "");
+        const concurrentTurn = errorText.includes("session_turn_in_progress");
         recordAuthoritySyncDiagnostic("local_turn_admission_failed", Object.assign({
           operation: "send",
           concurrent_turn: concurrentTurn,
@@ -394,14 +389,14 @@ function timeStr() { return pinvouSharedtauriChat().timeStr(); }
           });
           flushPendingStreamRender(); // admission reject mid-stream: emit final html before the reset
           if (sessionStates[sid] === turnOwnerBuffer && turnOwnerBuffer && turnOwnerBuffer.timelineTurnAnchor === submittedTimelineAnchor && submittedTimelineAnchor) {
-            var localId = submittedTimelineAnchor.localTurnId;
+            const localId = submittedTimelineAnchor.localTurnId;
             if ((state.turnTimeline || []).some(function (event) { return event && event.event === "user_start" && event.turn_id === localId; })
-                && !(state.turnTimeline || []).some(function (event) { return event && event.event === "assistant_done" && event.turn_id === localId; })) {
-              var timestamp = Date.now();
-              state.turnTimeline = (state.turnTimeline || []).concat([{
-                event: "assistant_done", turn_id: localId, timestamp: timestamp,
+                && (state.turnTimeline || []).every(function (event) { return !(event && event.event === "assistant_done" && event.turn_id === localId); })) {
+              const timestamp = Date.now();
+              state.turnTimeline = [...(state.turnTimeline || []), {
+                event: "assistant_done", turn_id: localId, timestamp,
                 ts: new Date(timestamp).toISOString(), status: "send_error", error: null,
-              }]);
+              }];
             }
             if (state.activeTurnTimelineId === localId) state.activeTurnTimelineId = null;
           }
@@ -427,9 +422,9 @@ function timeStr() { return pinvouSharedtauriChat().timeStr(); }
           // 同一口径(chat.rs IMAGE_INPUT_*_ERROR)。
           // Prefer Error.message: toString() adds "Error: " and prevents
           // stable-code matching before the model-service redaction fallback.
-          var errorText = String(err && err.message ? err.message : err || "");
+          let errorText = String(err && err.message ? err.message : err || "");
           if (errorText.indexOf("image_input_unsupported") === 0) {
-            errorText = errorText.indexOf("能力未知") >= 0
+            errorText = errorText.includes("能力未知")
               ? bt("imageUnknown")
               : bt("imageUnsupported");
           } else if (errorText.indexOf("session_model_binding_stale:") === 0) {
@@ -475,7 +470,7 @@ function timeStr() { return pinvouSharedtauriChat().timeStr(); }
     // first (otherwise flush would reserve the turn and the interrupt itself
     // would be lost to turn_in_progress).
     if (interruptInFlight[sid] || queueMutationInFlight[sid]) return;
-    var pendingBuffer = sessionStates[sid];
+    const pendingBuffer = sessionStates[sid];
     if (pendingBuffer && pendingBuffer.remoteTurnActive) {
       reconcileRemoteTurn(sid).then(function (ready) {
         if (ready) flushQueued(sid);
@@ -483,21 +478,21 @@ function timeStr() { return pinvouSharedtauriChat().timeStr(); }
       return;
     }
     if (isBusyFor(sid)) return;            // doFinal 等又起了新 turn → 留给那轮的 done 再 flush
-    var q = sid === state.activeSessionId ? state.queued : (sessionStates[sid] && sessionStates[sid].queued);
+    const q = sid === state.activeSessionId ? state.queued : (sessionStates[sid] && sessionStates[sid].queued);
     if (!q || q.length === 0) return;
     // The queue head is a steer chip already delivered to the engine (waiting
     // for chat:steer_committed → bubble / dropped → removal) → yield. It is
     // already queued engine-side; a duplicate doSendFor would send it twice.
     if (q[0].steered) return;
-    var item = q.shift();
-    var attachments = item.attachments || [];
-    var displayText = item.displayText == null
+    const item = q.shift();
+    const attachments = item.attachments || [];
+    const displayText = item.displayText == null
       ? formatAttachmentDisplayText(item.text, attachments)
       : item.displayText;
     notify();
     doSendFor(sid, item.payloadText == null ? item.text : item.payloadText, displayText, attachments, item.meta || null, !!item.restrictTools, true, item.payloadText == null ? null : item.text)
       .catch(function () {
-        var retryQueue = sid === state.activeSessionId
+        const retryQueue = sid === state.activeSessionId
           ? state.queued
           : (sessionStates[sid] && sessionStates[sid].queued);
         if (!retryQueue) return;
@@ -645,8 +640,8 @@ function timeStr() { return pinvouSharedtauriChat().timeStr(); }
     if (voiceOwner && ((state.activeSessionId || null) !== voiceOwner.sessionId
       || (!voiceOwner.sessionId && Number(state.draftEpoch || 0) !== voiceOwner.draftEpoch))) return false;
     if (!meta || !meta.voiceOperationId) {
-      var voiceOperationId = voice().getVoiceOperationId && voice().getVoiceOperationId(state.activeSessionId, "chat");
-      if (voiceOperationId) meta = Object.assign({}, meta || {}, { voiceOperationId: voiceOperationId });
+      const voiceOperationId = voice().getVoiceOperationId && voice().getVoiceOperationId(state.activeSessionId, "chat");
+      if (voiceOperationId) meta = Object.assign({}, meta || {}, { voiceOperationId });
     }
 let pinvouSharedtauriChatN31666Cache = null;
 function pinvouSharedtauriChatN31666() {
@@ -654,7 +649,7 @@ function pinvouSharedtauriChatN31666() {
   return pinvouSharedtauriChatN31666Cache;
 }
     text = (text || "").trim();
-    var readyAttachments = state.attachments.filter(function (a) { return a.status === "ready" && a.result; });
+    const readyAttachments = state.attachments.filter(function (a) { return a.status === "ready" && a.result; });
     if (!text && readyAttachments.length === 0) return false;
     // 还有解析中的附件 → 等
     if (state.attachments.some(function (a) { return a.status === "parsing"; })) {
@@ -662,14 +657,17 @@ function pinvouSharedtauriChatN31666() {
       return false;
     }
 
+    // draftOwner 物化归属在下方非草稿路径（setComposerDraft 清理）也要读：
+    // 未物化时保持 null（与旧 var 提升的 undefined 同为 falsy，判空口径不变）。
+    let draftOwner = null;
     if (!state.activeSessionId) {
       // 草稿态首条消息 → 物化 session(命名靠下方 persistSession auto-title)。
       // 必须用返回值判空：切走场景 ensureSession 返回 null 但 activeSessionId
       // 非空（用户已切到别的会话），按 activeSessionId 继续会把本条消息发进
       // 错误会话（审计 #257）。
-      var draftOwner = { sessionId: null, draftEpoch: Number(state.draftEpoch || 0),
+      draftOwner = { sessionId: null, draftEpoch: Number(state.draftEpoch || 0),
         operationId: meta && meta.voiceOperationId, restored: false };
-      var materialized = await ensureSession(draftOwner);
+      const materialized = await ensureSession(draftOwner);
       if (!materialized || state.activeSessionId !== materialized) {
         if (materialized) draftOwner.createdSessionId = materialized;
         // Round-26 asto m2(a): ensureSession's commit-then-navigate tail
@@ -709,11 +707,11 @@ function pinvouSharedtauriChatN31666() {
       // the ledger mapping itself.
       if (meta) meta.materializedSessionId = materialized;
     }
-    var sid = state.activeSessionId;
+    const sid = state.activeSessionId;
     if (meta && meta.voiceOperationId) voice().beginVoiceSubmission(meta.voiceOperationId, sid);
     function abandonPreparedAttachments() {
       state.attachments = state.attachments.filter(function (attachment) {
-        return readyAttachments.indexOf(attachment) < 0;
+        return !readyAttachments.includes(attachment);
       });
       readyAttachments.forEach(function (attachment) {
         if (attachment && attachment.result) discardManagedAttachment(attachment.result);
@@ -742,21 +740,21 @@ function pinvouSharedtauriChatN31666() {
     if (state.activeSessionId !== sid) {
       return abandonToOwnSession();
     }
-    var activeTurnBuffer = getBuffer(sid);
+    const activeTurnBuffer = getBuffer(sid);
     // 展示文本：把附件 chip 名附在用户消息末尾
-    var displayText = formatAttachmentDisplayText(text, readyAttachments);
-    var attachmentsPayload = readyAttachments.map(function (a) { return a.result; });
+    const displayText = formatAttachmentDisplayText(text, readyAttachments);
+    const attachmentsPayload = readyAttachments.map(function (a) { return a.result; });
     function consumeUiTurnState() {
-      var consumed = {
+      const consumed = {
         scheduledTaskPendingGuide: state.scheduledTaskPendingGuide,
         scheduledTaskCreationSessionId: state.scheduledTaskCreationSessionId,
         activeSkill: state.activeSkill,
       };
-      var requestedPayloadText = meta && meta.pinvouPayloadText
+      const requestedPayloadText = meta && meta.pinvouPayloadText
         ? String(meta.pinvouPayloadText || "").trim()
         : "";
-      var payloadText = requestedPayloadText || text;
-      var restrictTools = false;
+      let payloadText = requestedPayloadText || text;
+      let restrictTools = false;
       if (state.scheduledTaskPendingGuide) {
         payloadText = state.scheduledTaskPendingGuide + "\n\n" + text;
         if (requestedPayloadText) payloadText = state.scheduledTaskPendingGuide + "\n\n" + requestedPayloadText;
@@ -765,7 +763,7 @@ function pinvouSharedtauriChatN31666() {
         state.scheduledTaskCreationSessionId = sid;
       }
       state.activeSkill = null;
-      return { snapshot: consumed, payloadText: payloadText, originalText: text, restrictTools: restrictTools };
+      return { snapshot: consumed, payloadText, originalText: text, restrictTools };
     }
 function restoreUiTurnState(consumed) { return pinvouSharedtauriChatN31666().restoreUiTurnState(consumed); }
     function queuePrepared(prepared) {
@@ -779,7 +777,7 @@ function restoreUiTurnState(consumed) { return pinvouSharedtauriChatN31666().res
         prepared.restrictTools,
       ));
       state.attachments = state.attachments.filter(function (attachment) {
-        return readyAttachments.indexOf(attachment) < 0;
+        return !readyAttachments.includes(attachment);
       });
       notify();
     }
@@ -898,7 +896,7 @@ function restoreUiTurnState(consumed) { return pinvouSharedtauriChatN31666().res
       return abandonToOwnSession();
     }
     if (isBusyFor(sid) || state.queued.length > 0) {
-      var racedQueuePreparation = consumeUiTurnState();
+      const racedQueuePreparation = consumeUiTurnState();
       queuePrepared(racedQueuePreparation);
       if (!isBusyFor(sid)) flushQueued(sid);
       return true;
@@ -1033,7 +1031,7 @@ function restoreUiTurnState(consumed) { return pinvouSharedtauriChatN31666().res
   // by chat:steer_dropped; if it lands too late, committed renders the
   // bubble — see the race notes on settleSteerCommitted).
   function removeQueued(id) {
-    var removed = state.queued.find(function (q) { return q.id === id; });
+    const removed = state.queued.find(function (q) { return q.id === id; });
     if (removed && removed.meta && removed.meta.voiceOperationId) {
       voice().abandonVoiceResult(removed.meta.voiceOperationId);
       voice().completeVoiceSubmission(removed.meta.voiceOperationId, state.activeSessionId, false);
@@ -2040,6 +2038,7 @@ function persistPinvouReviews() { return pinvouSharedtauriChat().persistPinvouRe
     }
   }
 
+  // eslint-disable-next-line sonarjs/cognitive-complexity -- legacy view/state aggregator; splitting needs a dedicated design (complexity measured on the merged port, not a regression introduced by this branch)
   async function interruptAndSend(sid, text, displayText, attachments, meta, restrictTools, titleText) {
     safeConsoleInfo("[pinvou3][chat-ui] interrupt-and-send start", { sid });
     interruptInFlight[sid] = true;
@@ -2405,55 +2404,55 @@ function persistPinvouReviews() { return pinvouSharedtauriChat().persistPinvouRe
 
 
     return {
-      addChatItem: addChatItem,
-      toolCallAlreadyStarted: toolCallAlreadyStarted,
-      toolCallAlreadyFinished: toolCallAlreadyFinished,
-      hasChatItemForTool: hasChatItemForTool,
-      addSystemItem: addSystemItem,
-      addAuthoritySyncNotice: addAuthoritySyncNotice,
-      compactPruneRollupText: compactPruneRollupText,
-      removeCompactionStartItem: removeCompactionStartItem,
-      addOrMergePruneCompaction: addOrMergePruneCompaction,
-      timeStr: timeStr,
-      flushPendingTextBlock: flushPendingTextBlock,
-      flushAssistantMessageToHistory: flushAssistantMessageToHistory,
-      resetPendingAssistant: resetPendingAssistant,
-      isBusyFor: isBusyFor,
-      emitPetEvent: emitPetEvent,
-      doSendFor: doSendFor,
-      flushQueued: flushQueued,
-      sendMessageToSession: sendMessageToSession,
-      sendMessage: sendMessage,
-      getComposerDraft: getComposerDraft,
-      setComposerDraft: setComposerDraft,
-      retryFirstTurn: retryFirstTurn,
-      prefillComposer: prefillComposer,
-      restoreTaskDraft: restoreTaskDraft,
-      removeQueued: removeQueued,
-      prioritizeQueued: prioritizeQueued,
-      editQueued: editQueued,
-      summonPinvou: summonPinvou,
-      inspectPinvou: inspectPinvou,
-      recordPinvouReview: recordPinvouReview,
-      resolvePinvouReview: resolvePinvouReview,
-      dismissPinvouReview: dismissPinvouReview,
-      persistPinvouReviews: persistPinvouReviews,
-      cancelGeneration: cancelGeneration,
-      interruptAndSend: interruptAndSend,
-      interruptAndSendQueued: interruptAndSendQueued,
-      steer: steer,
-      settleSteerCommitted: settleSteerCommitted,
-      settleSteerDropped: settleSteerDropped,
-      onSteerFailure: onSteerFailure,
+      addChatItem,
+      toolCallAlreadyStarted,
+      toolCallAlreadyFinished,
+      hasChatItemForTool,
+      addSystemItem,
+      addAuthoritySyncNotice,
+      compactPruneRollupText,
+      removeCompactionStartItem,
+      addOrMergePruneCompaction,
+      timeStr,
+      flushPendingTextBlock,
+      flushAssistantMessageToHistory,
+      resetPendingAssistant,
+      isBusyFor,
+      emitPetEvent,
+      doSendFor,
+      flushQueued,
+      sendMessageToSession,
+      sendMessage,
+      getComposerDraft,
+      setComposerDraft,
+      retryFirstTurn,
+      prefillComposer,
+      restoreTaskDraft,
+      removeQueued,
+      prioritizeQueued,
+      editQueued,
+      summonPinvou,
+      inspectPinvou,
+      recordPinvouReview,
+      resolvePinvouReview,
+      dismissPinvouReview,
+      persistPinvouReviews,
+      cancelGeneration,
+      interruptAndSend,
+      interruptAndSendQueued,
+      steer,
+      settleSteerCommitted,
+      settleSteerDropped,
+      onSteerFailure,
       // T0-c 壳化：本体在 helpers（tauriChat 簇），保留 facade 导出名供官方测试消费。
       queuedPayloadEnvelope: function (userText, payloadText, meta) { return pinvouSharedtauriChat().queuedPayloadEnvelope(userText, payloadText, meta); },
-      makeQueuedMessage: makeQueuedMessage,
-      rebuiltQueuedPayload: rebuiltQueuedPayload,
-      rebuiltQueuedMetaPayload: rebuiltQueuedMetaPayload,
-      stripMentionBlockForComposerRestore: stripMentionBlockForComposerRestore,
-      clearOutcomeReconcileWatchdog: clearOutcomeReconcileWatchdog,
-      captureSteerPositions: captureSteerPositions,
-      purgeSteerState: purgeSteerState,
+      makeQueuedMessage,
+      rebuiltQueuedPayload,
+      rebuiltQueuedMetaPayload,
+      stripMentionBlockForComposerRestore,
+      clearOutcomeReconcileWatchdog,
+      captureSteerPositions,
+      purgeSteerState,
     };
   };
 })();

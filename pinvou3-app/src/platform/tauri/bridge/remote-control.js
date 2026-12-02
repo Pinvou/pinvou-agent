@@ -18,9 +18,9 @@
     const bridgeGeneration = (function () {
       try {
         if (root.crypto && typeof root.crypto.randomUUID === "function") {
-          return "webview_" + root.crypto.randomUUID().replace(/-/g, "_"); // safari14-ok: guarded above
+          return "webview_" + root.crypto.randomUUID().replaceAll('-', "_"); // safari14-ok: guarded above
         }
-      } catch (_) {}
+      } catch { /* no-op by design; see surrounding context */ }
       // eslint-disable-next-line sonarjs/pseudo-random -- non-security use: webview dedup ID; the timestamp prefix already guarantees basic uniqueness
       return "webview_" + Date.now().toString(36) + "_" + Math.random().toString(36).slice(2);
     })();
@@ -47,7 +47,7 @@
 
     function respondToWebAccess(requestId, ok, result, error, errorCode, errorCategory) {
       return invoke("web_access_rpc_respond", {
-        requestId: requestId,
+        requestId,
         generation: bridgeGeneration,
         ok: !!ok,
         result: result === undefined ? null : result,
@@ -70,7 +70,7 @@
       // Install every allowlisted desktop-side forwarder before the bridge
       // readiness ACK so browser subscriptions cannot miss early events.
       const eventForwardersReady = policyReady.then(function (policy) {
-        return Promise.all(Array.from(policy.events).map(function (name) {
+        return Promise.all([...policy.events].map(function (name) {
           if (eventForwarders[name]) return Promise.resolve();
           return listen(name, function (appEvent) {
             invoke("web_access_publish_event", {
@@ -89,10 +89,10 @@
         const requestGeneration = request.bridge_generation || request.bridgeGeneration;
         if (!requestId || requestGeneration !== bridgeGeneration) return;
 
-        let mayExecute = false;
+        let mayExecute;
         try {
           mayExecute = await invoke("web_access_rpc_begin", {
-            requestId: requestId,
+            requestId,
             generation: bridgeGeneration,
           });
         } catch (error) {
@@ -214,7 +214,7 @@
       const endpointGone = !!payload && payload.active === false;
       WEB_ACCESS_TOKEN_KEYS.forEach(function (key) {
         const value = payload ? payload[key] : undefined;
-        if (value === undefined || value === null || value === "") {
+        if (value == null || value === "") {
           merged[key] = endpointGone ? null : (current ? current[key] : null);
         }
       });

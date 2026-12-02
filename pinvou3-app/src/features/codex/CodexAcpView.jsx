@@ -1,5 +1,4 @@
-import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { createPortal } from 'react-dom';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { isImeComposing } from '../../shared/ime-guard.mjs';
 import { useAutoResizeTextarea } from '../../hooks/useAutoResizeTextarea.js';
 import {
@@ -59,7 +58,6 @@ import {
   appendNativeSystemItem,
   createNativeLane,
   hydrateNativeLane,
-  loadConsistentNativeSession,
   refreshNativeTurnTimeline,
   restoreBusyFromPendingQuery,
   nativeModelServiceContext,
@@ -102,7 +100,6 @@ import {
   ConversationTimeline,
   LiveConversationActivityIndicator,
 } from '../conversation/ConversationTimeline.jsx';
-import { useConversationSecondClock } from '../../hooks/useConversationSecondClock.js';
 import { shouldVirtualizeConversationTurns } from '../conversation/conversation-virtualization.js';
 import {
   transitionConversationScrollState,
@@ -488,11 +485,11 @@ function ElicitationCard({ elicitation, pending, onRespond, responding, copy, co
       cancelLabel={copy.cancel}
       otherAnswerLabel={conversationCopy && conversationCopy.otherAnswer}
       inputPlaceholder={conversationCopy && conversationCopy.inputPlaceholder}
-      statusText={!actionable
-        ? elicitation.resolved
+      statusText={actionable
+        ? ''
+        : elicitation.resolved
           ? (elicitation.action === 'accept' ? copy.submitted : copy.canceled)
-          : copy.inputExpired
-        : ''}
+          : copy.inputExpired}
       onSubmit={submit}
       onCancel={actionable
         ? () => onRespond(elicitation.elicitationId, 'cancel', {})
@@ -551,9 +548,9 @@ function NativeUserInputCard({ item, responding, onSubmitAnswers, onCancelInput,
       otherPlaceholder={conversationCopy && conversationCopy.otherAnswer}
       otherAnswerLabel={conversationCopy && conversationCopy.otherAnswer}
       inputPlaceholder={conversationCopy && conversationCopy.inputPlaceholder}
-      statusText={!actionable
-        ? (item.cardState === 'cancelled' ? copy.canceled : copy.submitted)
-        : ''}
+      statusText={actionable
+        ? ''
+        : (item.cardState === 'cancelled' ? copy.canceled : copy.submitted)}
       onSubmit={submit}
       onCancel={actionable ? () => onCancelInput(item.toolCallId) : undefined}
     />
@@ -577,12 +574,12 @@ function NativePlanCard({ item, theme, t, copy, modePlan, busy, onAccept, onDisc
   return (
     <div className={cardBoxCls('border-[#0B57D0]/20 dark:border-[#A8C7FA]/30')}>
       <div className={`text-[14px] font-semibold mb-3 ${isDark ? 'text-[#E3E3E3]' : 'text-[#1F1F1F]'}`}>{t.planReady}</div>
-      {(!item.plan && !item.todos)
-        ? <div className={`text-[13px] ${isDark ? 'text-[#C4C7C5]' : 'text-[#444746]'}`}>{t.planEmpty}</div>
-        : <>
+      {(item.plan || item.todos)
+        ? <>
             <PlanLayer label={t.planLabel} explanation={item.plan && item.plan.explanation} items={item.plan && item.plan.items} field="step" />
             <PlanLayer label={t.planTodos} items={item.todos && item.todos.items} field="content" />
-          </>}
+          </>
+        : <div className={`text-[13px] ${isDark ? 'text-[#C4C7C5]' : 'text-[#444746]'}`}>{t.planEmpty}</div>}
       <div className={`h-px my-3 ${isDark ? 'bg-white/10' : 'bg-black/10'}`}></div>
       {active ? (
         <div className="flex items-center gap-2 flex-wrap">
@@ -947,7 +944,7 @@ export function CodexAcpView({
     [events, acpModelServiceLanguage, projectAcpTimeline],
   );
   // 草稿态（!activeId）没有会话，退回使用该 agent 缓存的配置快照来预展示选项。
-  const draftControlsInfo = !activeId ? draftControlsCache[draftAgentId] || null : null;
+  const draftControlsInfo = activeId ? null : draftControlsCache[draftAgentId] || null;
   const sessionControlsInfo = sessionInfoSessionId === activeId ? sessionInfo : null;
   const controls = useMemo(
     () => resolveAcpSessionControls(sessionControlsInfo || draftControlsInfo),
@@ -973,7 +970,7 @@ export function CodexAcpView({
     const staged = draftConfigSelection && draftConfigSelection.configs
       ? draftConfigSelection.configs[option.id]
       : undefined;
-    return staged !== undefined ? String(staged) : (option.currentValue || '');
+    return staged === undefined ? (option.currentValue || '') : String(staged);
   }
   const availableCommands = useMemo(() => {
     const event = [...projection.global].reverse().find(item => item.event && item.event.type === 'available_commands');
@@ -1003,15 +1000,18 @@ export function CodexAcpView({
   const nativeLanesRef = useRef(new Map());
   const nativeTimelineMountedRef = useRef(true);
   useEffect(() => {
+    // 捕获实例（ref 从未重新赋值，Map 恒同一对象）：cleanup 里不再读 ref，
+    // 清理的就是本 effect 挂载时的那一份（react-hooks/refs）。
+    const lanes = nativeLanesRef.current;
     nativeTimelineMountedRef.current = true;
     const unsubscribe = bridge.sessions?.onSessionDeleted?.(id => {
       nativeSessionIdsRef.current.delete(id);
-      nativeLanesRef.current.delete(id);
+      lanes.delete(id);
     });
     return () => {
       nativeTimelineMountedRef.current = false;
       unsubscribe?.();
-      nativeLanesRef.current.clear();
+      lanes.clear();
     };
   }, []);
 
@@ -1264,7 +1264,7 @@ export function CodexAcpView({
   }, []);
   const closeSubagentPanel = useCallback(() => {
     rememberScrollBeforeRightPanelChange();
-    // eslint-disable-next-line react-hooks/set-state-in-effect -- synchronously collapse the subagent panel on session switch; one-shot mirror
+     
     setSubagentPanel(null);
   }, [rememberScrollBeforeRightPanelChange]);
   const toggleWorkspacePanel = useCallback(() => {
@@ -1331,6 +1331,7 @@ export function CodexAcpView({
     }
   }, [auxChatPanel, subagentPanel, workspaceDockActivation, workspaceOpen]);
   useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- synchronously collapse the subagent panel on session switch; one-shot mirror
     setSubagentPanel(null);
     setRewindTarget(null);
     setRewindError('');
@@ -1342,7 +1343,7 @@ export function CodexAcpView({
     setRewindUndoing(false);
   }, [activeId]);
   useEffect(() => {
-    if (typeof window === 'undefined' || !isNativeAgent) return undefined;
+    if (typeof window === 'undefined' || !isNativeAgent) return;
     const onOpen = (event) => {
       const detail = event && event.detail;
       const sessionId = detail && detail.sessionId;
@@ -1454,9 +1455,9 @@ export function CodexAcpView({
     setDraftConfigSelections(current => {
       const prev = current[draftAgentId] || {};
       const next = {
-        model: patch.model !== undefined ? patch.model : prev.model,
-        mode: patch.mode !== undefined ? patch.mode : prev.mode,
-        configs: { ...(prev.configs || {}), ...(patch.configs || {}) },
+        model: patch.model === undefined ? prev.model : patch.model,
+        mode: patch.mode === undefined ? prev.mode : patch.mode,
+        configs: { ...prev.configs, ...patch.configs },
       };
       return { ...current, [draftAgentId]: next };
     });
@@ -1639,15 +1640,6 @@ export function CodexAcpView({
       showError(err);
       throw err;
     }
-  }
-
-  async function switchNativeModel(sessionId, modelId) {
-    return applyNativeControlChange({
-      sessionId,
-      draftControls: { modelId },
-      command: 'set_session_model',
-      args: { modelId },
-    });
   }
 
   async function switchNativeMultiAgent(enabled) {
@@ -1870,6 +1862,7 @@ export function CodexAcpView({
     setError('');
   }
 
+  // eslint-disable-next-line sonarjs/cognitive-complexity -- legacy view/state aggregator; splitting needs a dedicated design (complexity measured on the merged port, not a regression introduced by this branch)
   async function loadSession(id) {
     const requestId = sessionLoadRequestRef.current + 1;
     sessionLoadRequestRef.current = requestId;
@@ -2367,6 +2360,7 @@ export function CodexAcpView({
     relayLaunchConsumedRef.current = relayLaunch.key;
     setDraft(String(relayLaunch.prompt || ''));
     Promise.all((relayLaunch.materialPaths || []).map(path => addAttachmentByPath(path, activeId))).catch(showError);
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- relay-launch edge only: addAttachmentByPath/showError identities churn every render and completing them would retrigger the launch ingest; the consumed-key guard owns re-run suppression
   }, [activeId, relayLaunch]);
 
   async function pickAttachments() {
@@ -2512,7 +2506,7 @@ export function CodexAcpView({
     if (wasActive && !nativeVoiceActive && voiceComposerTextareaRef.current) {
       voiceComposerTextareaRef.current.focus();
     }
-  }, [nativeVoiceActive]);
+  }, [nativeVoiceActive, voiceComposerTextareaRef]);
 
   function canSendNativeVoiceTask(outgoing) {
     if (!String(outgoing || '').trim()) return false;
@@ -2579,7 +2573,7 @@ export function CodexAcpView({
         bridge.voice.cancelVoiceInput();
       }
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- ACP event subscription mounts once; depending on refresh functions would repeatedly unbind/resubscribe
+     
   }, []);
 
   function handlePaste(event) {
@@ -2702,6 +2696,7 @@ export function CodexAcpView({
       acpGapResyncRef.current?.cancel();
       if (unlisten) unlisten();
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- mount-only bootstrap: re-subscribing on callback identity churn would cancel an in-flight gap resync (observable)
   }, []);
 
   useEffect(() => () => {
@@ -2802,9 +2797,9 @@ export function CodexAcpView({
   // 的真实 session/new 上报覆盖 reseed 的占位快照，之后恢复懒加载。标记先清
   // 再探（一次性、防重入）；失败静默，保留占位快照不影响使用。
   useEffect(() => {
-    if (activeId || isNativeAgent) return undefined;
-    if (!activeStatus?.installed || !activeStatus?.authenticated) return undefined;
-    if (!consumeAcpModelsProbePending(draftAgentId)) return undefined;
+    if (activeId || isNativeAgent) return;
+    if (!activeStatus?.installed || !activeStatus?.authenticated) return;
+    if (!consumeAcpModelsProbePending(draftAgentId)) return;
     let alive = true;
     invoke('probe_acp_agent_models', { agent: draftAgentId })
       .then(info => {
@@ -2869,7 +2864,7 @@ export function CodexAcpView({
 
   useEffect(() => {
     const element = scroller.current;
-    if (!element) return undefined;
+    if (!element) return;
     const onScroll = () => {
       const transition = transitionConversationScrollState({
         scrollElement: element,
@@ -3377,7 +3372,7 @@ export function CodexAcpView({
       notifyChatRoundCommitted('code');
     } catch (err) {
       const errorText = String(err && err.message ? err.message : err || '');
-      const planNotActive = errorText.indexOf('plan_not_active') >= 0;
+      const planNotActive = errorText.includes('plan_not_active');
       if (planNotActive) {
         card.cardState = 'frozen';
         card.resolved = true;
@@ -3414,7 +3409,7 @@ export function CodexAcpView({
       await invoke('discard_plan', { sessionId: sid, planId });
     } catch (err) {
       const errorText = String(err && err.message ? err.message : err || '');
-      const planNotActive = errorText.indexOf('plan_not_active') >= 0;
+      const planNotActive = errorText.includes('plan_not_active');
       if (planNotActive) {
         card.statusKey = 'historical';
         refreshNativeControls(sid).catch(() => {});

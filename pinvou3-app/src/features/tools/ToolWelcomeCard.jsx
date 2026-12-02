@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { ChevronRight, Sparkles } from '../../components/icons.jsx';
 import { localizeTool, tsToolsData, tsToolWelcomeData } from './tool-common.jsx';
 
-const ToolWelcomeCard = ({ toolId, theme, t, onSend }) => {
+const ToolWelcomeCard = ({ toolId, t, onSend }) => {
       const [hovered, setHovered] = useState(null);
       // 组合包化的本地能力(pptx)已无商店连接器卡,欢迎卡数据回退 tsToolWelcomeData
       const tool = localizeTool(tsToolsData.find(item => item.backendId === toolId) || tsToolWelcomeData.find(item => item.backendId === toolId), t);
