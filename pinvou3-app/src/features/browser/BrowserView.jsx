@@ -94,7 +94,7 @@ function BrowserIconButton({ title, icon, onClick, disabled = false, className }
 
 // This component coordinates lifecycle events and toolbar state. Process-wide native-surface
 // ownership stays in native-surface-coordinator.js so it remains available while this view is lazy.
-// eslint-disable-next-line sonarjs/cognitive-complexity -- keep the view lifecycle in one audited component
+ 
 // eslint-disable-next-line sonarjs/cognitive-complexity -- keep the cross-process lifecycle in one audited component for this change
 export function BrowserView({
   theme,
