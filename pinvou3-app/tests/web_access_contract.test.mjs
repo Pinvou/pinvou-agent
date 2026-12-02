@@ -94,6 +94,7 @@ function walkRustSources(rootDir) {
 const commands = walkRustSources(commandsRoot)
   .map(fullPath => readSource(fullPath, 'utf8'))
   .join('\n');
+const turnsSource = readSource(path.join(root, 'src-tauri', 'src', 'features', 'code_checkpoints', 'turns.rs'), 'utf8');
 const remoteControlCommands = readSource(path.join(commandsRoot, 'remote_control.rs'), 'utf8');
 const remoteControlManagerRoot = path.join(
   root,
@@ -826,6 +827,9 @@ assert.match(commands,
 assert.match(rustCommandBlock(commands, 'chat'),
   /require_active_sid[\s\S]{0,80}if acp_pool\.is_acp\(&sid\) \{\s*return Err\(ACP_CHAT_LANE_REJECTED\.to_string\(\)\);/,
   'chat() must reject ACP sessions at its own entry (after require_active_sid)');
+assert.match(turnsSource,
+  /fn user_turn_prompt_cut_indices[\s\S]{0,220}?!is_step_budget_notification\(&messages\[idx\]\)/,
+  'user_turn_prompt_cut_indices must exclude step-budget notifications');
 assert.match(rustCommandBlock(commands, 'accept_plan'),
   /if acp_pool\.is_acp\(&session_id\) \{\s*return Err\(super::chat::ACP_CHAT_LANE_REJECTED\.to_string\(\)\);/,
   'accept_plan() must reject ACP sessions with the shared lane-rejected literal');
