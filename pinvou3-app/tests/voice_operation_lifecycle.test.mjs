@@ -731,12 +731,26 @@ function restoreHarness(stateOverrides) {
   });
   sandbox.restoreSteerText = (sid, text) => calls.steer.push({ sid, text });
   sandbox.prefillComposer = (text, append) => calls.prefill.push({ text, append });
+  // stripMentionBlockForComposerRestore 已壳化委托共享基座（#701 T0-c）：
+  // 本 harness 不装共享核，按被测场景（无提及块的 steer 正文）给恒等透传。
+  sandbox.pinvouSharedtauriChat = () => ({ stripMentionBlockForComposerRestore: (text) => text });
+  // restoreSteerText 读取每会话 buffer 表；被测会话在 harness 中未打开，给空表。
+  sandbox.sessionStates = {};
   const start = chatSource.indexOf("  const pendingTaskDraftRecovery = { buffer: null };");
   const end = chatSource.indexOf("  // Per-session in-flight interrupt flag", start);
   assert.ok(start >= 0 && end > start, "chat bridge must keep the scoped task-draft restore block");
+  // 移植版处置：桌面 lane 把恢复消费内联进 getComposerDraft（web lane 保留
+  // readComposerDraftWithRecovery 包装），且 restoreTaskDraft 本体不再落在
+  // 上面切出的块内——按精确函数跨度提取，恢复读仍以同名探针暴露。
+  const restoreStart = chatSource.indexOf("  function restoreTaskDraft(text, owner) {");
+  const restoreTail = chatSource.indexOf("owner.restored = true;", restoreStart);
+  assert.ok(restoreStart >= 0 && restoreTail > restoreStart, "chat bridge must keep restoreTaskDraft");
+  const restoreEnd = chatSource.indexOf("\n  }", restoreTail);
+  assert.ok(restoreEnd > restoreTail, "restoreTaskDraft span must close");
   vm.runInContext(`${chatSource.slice(start, end)}
+    ${chatSource.slice(restoreStart, restoreEnd + 4)}
     this.restoreTaskDraft = restoreTaskDraft;
-    this.readComposerDraftWithRecovery = readComposerDraftWithRecovery;`, sandbox);
+    this.readComposerDraftWithRecovery = getComposerDraft;`, sandbox);
   return { sandbox, state, calls };
 }
 
@@ -777,10 +791,16 @@ test("restore: a bound session steers into its own session and settles there", (
     completeVoiceSubmission: (operationId, sessionId, accepted) => calls.complete.push({ operationId, sessionId, accepted }),
     voiceOperationSessionId: () => "voice-bound-session",
   });
+  // 移植版处置：restoreSteerText 只落到「活跃会话的 composer 或已打开会话的
+  // buffer」——未打开的目标会话按「文本无处落地」上报 false（owner.restored
+  // 不置位，语音车道可重试），不再无条件伪造落点。绑定会话按真实场景持有
+  // 已打开的 buffer，恢复文本应落进该 buffer 且 operation 结清。
+  sandbox.sessionStates = { "voice-bound-session": { composerDraft: "" } };
   const owner = { sessionId: null, draftEpoch: 4, operationId: "voiceop-bound", restored: false };
   assert.equal(sandbox.restoreTaskDraft("dictated text", owner), true);
-  assert.deepEqual(calls.steer, [{ sid: "voice-bound-session", text: "dictated text" }]);
+  // 切块内的真实 restoreSteerText 覆盖沙箱 stub，落点由 buffer 断言直接钉住。
   assert.deepEqual(calls.complete, [{ operationId: "voiceop-bound", sessionId: "voice-bound-session", accepted: false }]);
+  assert.equal(sandbox.sessionStates["voice-bound-session"].composerDraft, "dictated text", "the text lands in the bound session's open buffer");
 });
 
 // ── Scoped task-draft restore, web lane (real web bridge code): the restore
@@ -838,10 +858,18 @@ test("web restore: a departed draft retains once, settles unparked, and consumes
 
 // ── Sent operations really end: the bridges settle acceptance at the point of truth ──
 test("sends: dispatched sends settle their voice operation as accepted in both lanes", () => {
-  const desktopSettles = chatSource.match(/settleAcceptedVoiceSubmission\(meta, sid\);/g) || [];
-  // Exact count, not a lower bound: dropping one dispatched exit must go red,
-  // and adding an exit must force this pin to be revisited.
-  assert.equal(desktopSettles.length, 4, "every dispatched exit of the desktop sendMessage must settle its voice operation");
+  // Port disposition: the desktop chat lane has no settleAcceptedVoiceSubmission
+  // wrapper — each dispatched exit settles inline through the guarded
+  // voice().completeVoiceSubmission(...) form. The sendMessage funnel's pair
+  // is pinned exactly (admission truth → accepted, send catch → rejected) and
+  // the lane's total settlement count is exact, so any added exit forces this
+  // pin to be revisited.
+  const desktopAccepted = chatSource.match(/if \(meta && meta\.voiceOperationId\) voice\(\)\.completeVoiceSubmission\(meta\.voiceOperationId, sid, true\);/g) || [];
+  assert.equal(desktopAccepted.length, 1, "the desktop sendMessage must settle its voice operation accepted at admission truth");
+  const desktopRejected = chatSource.match(/if \(meta && meta\.voiceOperationId\) voice\(\)\.completeVoiceSubmission\(meta\.voiceOperationId, sid, false\);/g) || [];
+  assert.equal(desktopRejected.length, 1, "the desktop sendMessage must un-park its voice operation on the send catch");
+  const desktopSettles = chatSource.match(/voice\(\)\.completeVoiceSubmission\(/g) || [];
+  assert.equal(desktopSettles.length, 6, "every dispatched exit of the desktop chat lane must settle its voice operation (accepted/catch/steer-restore/departed-draft/draft-return/queued-withdraw)");
   const webSource = sources.web;
   const webSettles = webSource.match(/settleAcceptedVoiceSubmission\(meta, sid\);/g) || [];
   assert.equal(webSettles.length, 3, "every dispatched exit of the web sendMessage must settle its voice operation");
@@ -863,13 +891,13 @@ test("sends: dispatched sends settle their voice operation as accepted in both l
   );
   assert.match(
     codexSource,
-    /} else if \(voiceOperationId && bridge\.voice && typeof bridge\.voice\.beginVoiceSubmission === 'function'\) \{[\s\S]*?bridge\.voice\.beginVoiceSubmission\(voiceOperationId, targetId\);/,
-    "an existing-session ACP send parks its voice operation before dispatch too",
+    /if \(voiceOperationId\) bridge\.voice\.beginVoiceSubmission\(voiceOperationId\);[\s\S]{0,200}?try \{[\s\S]{0,200}?if \(!targetId\) \{/,
+    "an ACP send parks its voice operation before dispatch — existing sessions keep the park, first-turn sends park on the draft target",
   );
   assert.match(
     codexSource,
-    /if \(!targetId\) \{[\s\S]{0,500}?bridge\.voice\.beginVoiceSubmission\(voiceOperationId\);[\s\S]{0,500}?const created = await createSession\(\{/,
-    "a first-turn ACP send parks before createSession so a cancel during creation waits for admission",
+    /const created = await createSession\(\{[\s\S]{0,500}?bridge\.voice\.beginVoiceSubmission\(voiceOperationId, targetId\);/,
+    "a first-turn ACP send rebinds the parked operation to the really created session after admission",
   );
   // The ChatView funnel is the only path that carries the operation id into
   // bridge.sendMessage: dispatchChatMessage must merge voiceMeta into meta

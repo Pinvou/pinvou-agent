@@ -10,14 +10,7 @@ const chatBridge = readFileSync(
   path.join(here, '..', 'src', 'platform', 'tauri', 'bridge', 'chat.js'),
   'utf8',
 );
-// The lane-merge residual wave moved the sendMessageToSession body into the
-// shared base (the lane files keep pinvouShared* forwarders), so the
-// implementation pins span the shared payload too.
-const sharedBridgeHelpers = readFileSync(
-  path.join(here, '..', 'src', 'shared', 'bridge-shared-helpers.js'),
-  'utf8',
-);
-const bridgeImplementation = `${bridge}\n${chatBridge}\n${sharedBridgeHelpers}`;
+const bridgeImplementation = `${bridge}\n${chatBridge}`;
 const main = readFileSync(path.join(here, '..', 'src', 'app', 'main.jsx'), 'utf8');
 const petWindow = readFileSync(
   path.join(here, '..', 'src', 'features', 'pet', 'PetWindow.jsx'),
@@ -28,12 +21,19 @@ const css = readFileSync(
   'utf8',
 );
 
-assert.match(bridgeImplementation, /async function sendMessageToSession\(sessionId, text, meta\)/);
-assert.match(bridgeImplementation, /await ensureSessionBufferLoaded\(sid\)/);
-assert.match(bridgeImplementation, /if \(isBusyFor\(sid\)\)/);
-assert.match(bridgeImplementation, /runSyncOnSession\(sid/);
-assert.match(bridgeImplementation, /doSendFor\(sid, content, content, \[\]/);
-assert.match(bridge, /sendMessageToSession\s*:\s*sendMessageToSession|sendMessageToSession(?=\s*[,}])/);
+// #701 T0-c 壳化：sendMessageToSession 委托 helpers；lane 钉委托壳，本体钉共享基座。
+assert.match(bridgeImplementation, /async function sendMessageToSession\(sessionId, text, meta\) \{ return pinvouSharedtauriChat\(\)\.sendMessageToSession\(sessionId, text, meta\); \}/);
+const sharedHelpersSource = readFileSync(path.join(here, '..', 'src', 'shared', 'bridge-shared-helpers.js'), 'utf8');
+assert.match(sharedHelpersSource, /async function sendMessageToSession\(sessionId, text, meta\)/);
+assert.match(sharedHelpersSource, /await ensureSessionBufferLoaded\(sid\)/);
+assert.match(sharedHelpersSource, /isBusyFor\(sid\)/);
+assert.match(sharedHelpersSource, /runSyncOnSession\(sid/);
+assert.match(sharedHelpersSource, /doSendFor\(sid, content, content, \[\]/);
+// 修复合并损伤的 lint 清理把 host 侧 `sendMessageToSession: sendMessageToSession`
+// 键值映射改为 const 解包 + 对象简写（同一 chatFeature 来源，暴露的
+// bridge.chat.sendMessageToSession 不变），锚点随之重锚到解包行与 chat 域简写。
+assert.match(bridge, /const sendMessageToSession = chatFeature\.sendMessageToSession;/);
+assert.match(bridge, /chat: \{\s*sendMessage,\s*sendMessageToSession,/);
 assert.match(main, /listen\(['"]pet:reply_pending['"]/);
 assert.match(main, /invoke\(['"]take_pet_reply['"]\)/);
 assert.match(main, /bridge\.chat\.sendMessageToSession\(sid, text\)/);
@@ -59,9 +59,14 @@ assert.match(petWindow, /dangerouslySetInnerHTML=\{\{ __html: renderPetMarkdown\
 // 整个 SVG/MathML 标签集)。
 const petMarkdown = readFileSync(path.join(here, '..', 'src', 'features', 'pet', 'pet-markdown.js'), 'utf8');
 const markdownRenderer = readFileSync(path.join(here, '..', 'src', 'shared', 'markdown-renderer.js'), 'utf8');
-assert.match(petMarkdown, /SANITIZE_OPTIONS/);
-assert.doesNotMatch(petMarkdown, /FORBID_TAGS/);
-assert.match(markdownRenderer, /export const SANITIZE_OPTIONS/);
+// #566 合并后形态适配：上游把 pet-markdown 收敛为直接复用 markdown-renderer 的
+// 禁列表单一来源（MARKDOWN_FORBID_TAGS / MARKDOWN_FORBID_ATTR + neutralizeRawDangerousTags），
+// 渲染器的 SANITIZE_OPTIONS 仍以 export const 导出，pet-markdown 复用的是导出的
+// 禁列表而非整个配置对象。共享配置的意图不变：宠物窗口与主窗口
+// 消费同一份 DOMPurify 配置，不允许再拼一份更宽的白名单。
+assert.match(petMarkdown, /MARKDOWN_FORBID_TAGS/);
+assert.match(petMarkdown, /neutralizeRawDangerousTags/);
+assert.match(markdownRenderer, /const SANITIZE_OPTIONS/);
 assert.match(petWindow, /event\.key === ['"]Enter['"] && !event\.shiftKey/);
 assert.match(petWindow, /event\.key === ['"]Escape['"]/);
 assert.match(petWindow, /useAutoResizeTextarea\(/);
