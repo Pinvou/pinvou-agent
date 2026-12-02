@@ -337,6 +337,10 @@ function rebuiltQueuedMetaPayload(item, userText) { return pinvouSharedtauriChat
   }
   // 真正发送:在 sid 的工作集上加 user 气泡 + 流式占位 + busy,然后 invoke chat。
   // active/后台通用(后台走 runSyncOnSession 临时切工作集)。
+  function sessionModeChanged(error) {
+    return error === "session_mode_changed" || error?.message === "session_mode_changed";
+  }
+
   function sessionMode(sid) {
     const modeState = sid === state.activeSessionId ? state.modeState : sessionStates[sid]?.modeState;
     return modeState?.mode ?? null;
@@ -428,7 +432,7 @@ function rebuiltQueuedMetaPayload(item, userText) { return pinvouSharedtauriChat
         }
         return true;
       })
-      .catch(async function (err) {
+      .catch(function (err) {
         console.warn("[pinvou3][chat-ui] send failed", {
           sid,
           error: err && err.toString ? err.toString() : err,
@@ -504,7 +508,7 @@ function rebuiltQueuedMetaPayload(item, userText) { return pinvouSharedtauriChat
         });
         notify();
         if (!fromQueue && errorText === "session_mode_changed" && state.activeSessionId === sid) {
-          await context.refreshActiveMode();
+          void context.refreshActiveMode();
         }
         if (surfaceFailure) throw err;
         return false;
@@ -544,7 +548,7 @@ function rebuiltQueuedMetaPayload(item, userText) { return pinvouSharedtauriChat
     notify();
     doSendFor(sid, item.payloadText == null ? item.text : item.payloadText, displayText, attachments, item.meta || null, !!item.restrictTools, true, item.expectedMode, true)
       .catch(function (error) {
-        if (error?.message === "session_mode_changed" || error === "session_mode_changed") item.modeChanged = true;
+        if (sessionModeChanged(error)) item.modeChanged = true;
         const retryQueue = sid === state.activeSessionId
           ? state.queued
           : (sessionStates[sid] && sessionStates[sid].queued);
@@ -709,7 +713,7 @@ function pinvouSharedtauriChatN31666() {
     if (!text && readyAttachments.length === 0) return false;
     if (expectedMode !== undefined && expectedMode !== "plan" && expectedMode !== "yolo") {
       addSystemItem("⚠️ " + bt("sessionModeChanged"), { turnErrorNotice: true });
-      await context.refreshActiveMode();
+      void context.refreshActiveMode();
       throw new Error("session_mode_changed");
     }
     if (state.attachments.some(function (a) { return a.status === "parsing"; })) {
@@ -991,6 +995,8 @@ function restoreUiTurnState(consumed) { return pinvouSharedtauriChatN31666().res
       if (state.activeSessionId === sid) {
         restoreUiTurnState(preparation.snapshot);
         notify();
+      } else if (sessionModeChanged(err)) {
+        return abandonToOwnSession();
       } else {
         abandonPreparedAttachments();
       }
@@ -2135,7 +2141,7 @@ function persistPinvouReviews() { return pinvouSharedtauriChat().persistPinvouRe
       const attachmentPayload = attachments || [];
       // 4) Actually send the new message; on failure the caller owns
       //    recovery (chip zap restores back into the queue overlay).
-      const result = await doSendFor(sid, text, displayText, attachmentPayload, meta, restrictTools, true, expectedMode);
+      const result = await doSendFor(sid, text, displayText, attachmentPayload, meta, restrictTools, true, expectedMode, expectedMode !== undefined);
       return result;
     } finally {
       interruptInFlight[sid] = false;
@@ -2348,8 +2354,15 @@ function persistPinvouReviews() { return pinvouSharedtauriChat().persistPinvouRe
         item.steerId = null;
         item.cancelled = false;
       }
+      const modeChanged = sessionModeChanged(e);
+      if (modeChanged) item.modeChanged = true;
       const retryQueue = steeredQueueFor(sid);
       if (retryQueue) retryQueue.splice(Math.min(index, retryQueue.length), 0, item);
+      if (modeChanged) {
+        notify();
+        if (state.activeSessionId === sid) void context.refreshActiveMode();
+        return false;
+      }
       runSyncOnSession(sid, function () {
         addSystemItem("⚠️ " + bt("interruptQueuedFailed"));
       });

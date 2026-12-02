@@ -6933,6 +6933,52 @@ async function desktopBackgroundReplyUsesNativeSessionMode() {
   assert.equal(submissions[0].sessionId, sid);
 }
 
+async function desktopModeRejectionRestoresItsOwningDraft() {
+  const harness = createBridgeHarness();
+  const { bridge, handlers } = harness;
+  const original = 'chat-origin-mode-mismatch';
+  const active = 'chat-active-other-draft';
+  let rejectSubmission;
+  handlers.get_mode_state = () => ({ mode: 'plan' });
+  handlers.chat = () => new Promise((_, reject) => { rejectSubmission = reject; });
+  await bridge.sessions.switchToSession(original);
+  const submission = bridge.chat.sendMessage('original draft', {}, null, 'plan');
+  await tick();
+  await bridge.sessions.switchToSession(active);
+  bridge.chat.setComposerDraft('separate draft');
+  rejectSubmission(new Error('session_mode_changed'));
+  assert.equal(await submission, 'restored');
+  assert.equal(bridge.chat.getComposerDraft(), 'separate draft');
+  await bridge.sessions.switchToSession(original);
+  assert.equal(bridge.chat.getComposerDraft(), 'original draft');
+}
+
+async function desktopLightningDoesNotFallBackToItsOldMode() {
+  const harness = createBridgeHarness();
+  const { bridge, handlers } = harness;
+  const sid = 'chat-zap-mode-mismatch';
+  let mode = 'plan';
+  const submittedModes = [];
+  handlers.get_mode_state = () => ({ mode });
+  handlers.chat = ({ expectedMode }) => {
+    submittedModes.push(expectedMode);
+    if (expectedMode !== mode) throw new Error('session_mode_changed');
+    return String(submittedModes.length);
+  };
+  handlers.cancel_generation = () => ({ terminal: true, generation: 1 });
+  await bridge.sessions.switchToSession(sid);
+  await bridge.chat.sendMessage('current turn', {}, null, 'plan');
+  mode = 'yolo';
+  await bridge.interaction.syncModeState();
+  await bridge.chat.sendMessage('queued command', {}, null, 'yolo');
+  const queued = bridge.state.get('chat').queued[0];
+  assert.equal(await bridge.chat.interruptAndSendQueued(sid, queued.id, 'plan'), false);
+  await tick();
+  assert.deepEqual(submittedModes, ['plan', 'plan']);
+  assert.equal(bridge.state.get('chat').queued[0].id, queued.id);
+  assert.equal(bridge.state.get('chat').queued[0].modeChanged, true);
+}
+
 async function remoteAcceptPlanConvergesAcrossClients() {
   const harness = createBridgeHarness();
   const bridge = harness.bridge;
@@ -9787,6 +9833,8 @@ Promise.resolve()
   .then(desktopQueueIgnoresLateModeAcknowledgments)
   .then(desktopQueueKeepsStaleHeadDuringModeRefresh)
   .then(desktopBackgroundReplyUsesNativeSessionMode)
+  .then(desktopModeRejectionRestoresItsOwningDraft)
+  .then(desktopLightningDoesNotFallBackToItsOldMode)
   .then(remoteAcceptPlanConvergesAcrossClients)
   .then(activePlanSurvivesUnrelatedTerminalHydrate)
   .then(activePlanHydrateMigratesTicketWithoutDuplicate)
