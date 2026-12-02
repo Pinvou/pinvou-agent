@@ -7,7 +7,7 @@ OS_NAME="$(uname -s)"
 
 # ── 自托管 vLLM 连接(明文 HTTP,仅可信内网)────────────────────────
 # 底座默认拒绝对非 loopback 的明文 http:// 发请求(client.rs validate_base_url_security),
-# 且 reqwest 默认协议协商在某些网关下会 502。连接可信内网端点时
+# 且 reqwest 默认协议协商在某些网关下会 502。开发机的私有服务地址仅由本地配置提供。
 # 必须显式放行明文 HTTP + 钉死 HTTP/1.1。可在外部 export 覆盖。
 # macOS 走远程 HTTPS API,不需要这两项,跳过。
 if [ "$OS_NAME" = "Linux" ]; then
