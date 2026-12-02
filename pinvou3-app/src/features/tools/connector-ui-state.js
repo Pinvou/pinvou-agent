@@ -102,7 +102,7 @@ function applyConnectorFailure(flow, value, phase) {
  * `busyId === tool.backendId` 判断禁用，于是正在跑的安装/卸载/导入会提前放闸，
  * 可以被重复触发。
  *
- * 用法：`setBusyId(current => releaseBusy(current, 'eip'))`。
+ * 用法：`setBusyId(busy => releaseBusy(busy, 'wecom'))`。
  */
 function releaseBusy(busyId, toolId) {
   return busyId === toolId ? null : busyId;

@@ -220,7 +220,10 @@ pub async fn verify_upload(upload_id: String) -> Result<VerifyUploadOutput, Stri
         Some(path) => path,
         None => return Err("upload not available".to_string()),
     };
-    const VERIFY_UPLOAD_MAX_BYTES: usize = 20 * 1024 * 1024;
+    // Mirror the upload admission cap (file_ingest::MAX_FILE_BYTES): a
+    // legitimately uploaded (20, 50] MiB file must stay verifiable.
+    const VERIFY_UPLOAD_MAX_BYTES: usize =
+        crate::features::files::file_ingest::MAX_FILE_BYTES as usize;
     let mut file = tokio::fs::File::open(&file_path)
         .await
         .map_err(|_| "upload not available".to_string())?;
