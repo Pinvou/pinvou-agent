@@ -957,6 +957,26 @@ impl BrowserDownloads {
         self.perform(app, effects);
     }
 
+    /// How many live transfers of this URL are still streaming. Called after
+    /// `finished` settled one report, so staged-popup settlement can tell
+    /// whether a same-URL sibling popup still hosts its own transfer: on
+    /// Linux one context-level handler marks every same-URL popup, and
+    /// releasing a sibling's claim while its transfer streams would let its
+    /// watchdog publish a visible tab around it. That stray tab is not the
+    /// old kill coupling — Linux completions arrive through the never-closed
+    /// download surface and survive tab close — but it is the pre-deferral
+    /// failure shape this fix removes, so the gate keeps the count honest
+    /// until nothing of the URL streams.
+    pub(crate) fn in_flight_for_url(&self, url: &Url) -> usize {
+        let url = url.as_str();
+        self.registry
+            .lock()
+            .downloads
+            .values()
+            .filter(|download| download.url == url && download.transfer == Transfer::InFlight)
+            .count()
+    }
+
     /// Asks again where a finished transfer should be saved.
     pub(crate) fn save_as(&self, app: &AppHandle, id: &str) -> Result<(), String> {
         let effects = self.registry.lock().ask_again(id).map_err(str::to_string)?;
@@ -1834,6 +1854,54 @@ mod tests {
             Vec::<Effect>::new()
         );
         assert!(registry.refusal_credits.is_empty());
+    }
+
+    /// `settle_staged_popup_download` takes `release_siblings` from the
+    /// post-report `in_flight_for_url` count, and the staged-popup tests
+    /// inject that flag as a boolean — the counting logic itself has no
+    /// other test. Pin it: the count covers only live transfers of the same
+    /// URL, and the transfer that just reported leaves InFlight
+    /// synchronously inside `finished`, before the caller's post-report
+    /// count runs.
+    #[test]
+    fn in_flight_for_url_counts_only_live_transfers_of_the_same_url() {
+        let temp = tempfile::tempdir().unwrap();
+        let downloads = BrowserDownloads::new(temp.path().join("staging"));
+        let url_a = Url::parse(&url("a")).unwrap();
+        let url_b = Url::parse(&url("b")).unwrap();
+        {
+            let mut registry = downloads.registry.lock();
+            for id in ["a", "a2"] {
+                registry
+                    .begin(record(id, &url("a")))
+                    .expect("within the live cap");
+            }
+            registry
+                .begin(record("b", &url("b")))
+                .expect("within the live cap");
+        }
+        assert_eq!(downloads.in_flight_for_url(&url_a), 2);
+        assert_eq!(downloads.in_flight_for_url(&url_b), 1);
+        // A URL with no record at all counts nothing.
+        assert_eq!(
+            downloads.in_flight_for_url(&Url::parse(&url("zz")).unwrap()),
+            0
+        );
+        // The path-matched report retires its transfer synchronously: the
+        // same-URL sibling is still live, so the count is exactly one.
+        downloads
+            .registry
+            .lock()
+            .transfer_finished(&url("a"), Some(&staged_path("a")), true);
+        assert_eq!(downloads.in_flight_for_url(&url_a), 1);
+        // The macOS-style pathless report retires the last one the same way.
+        downloads
+            .registry
+            .lock()
+            .vote_pathless_finish(&url("a"), true);
+        assert_eq!(downloads.in_flight_for_url(&url_a), 0);
+        // The unrelated URL keeps its live transfer throughout.
+        assert_eq!(downloads.in_flight_for_url(&url_b), 1);
     }
 
     #[test]
