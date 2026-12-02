@@ -5,6 +5,8 @@ pptx 工具(make_pptx)测试用例 —— 覆盖本次 PR 的可确定性核心�
 跑法(用自带 python-pptx 的解释器):
     python test_make_pptx.py
 全过 → 退出码 0;有失败 → 打印 [FAIL] 明细并退出码 1。
+门禁必须用本文件自带 runner 判定:@case 只记录 [FAIL] 不重新抛出,pytest 下
+失败用例也会显示通过,不可作为门禁。
 
 覆盖范围(对应本次 PR 的功能点):
   1. 主题名中→英归一(_resolve_theme):中文/英文/大小写/长串/未知兜底
