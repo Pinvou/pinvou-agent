@@ -74,6 +74,11 @@ const ACTION_COMMIT_UNKNOWN_NAVIGATION_DISPATCH: &str =
 static NATIVE_PAGE_ID_INCARNATION: LazyLock<u64> =
     LazyLock::new(|| rand::random::<u64>() % NATIVE_PAGE_ID_INCARNATION_LIMIT);
 static NEXT_NATIVE_PAGE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+/// Monotone staging generation for popup records: the delegate reads it
+/// lock-free to fence a deferred download mark against popups staged after
+/// its event (round-2 review J P2: an old Requested effect must not claim a
+/// later popup generation).
+static NEXT_STAGED_POPUP_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug)]
 struct WebviewBuildError {
@@ -197,6 +202,10 @@ struct StagedPopup {
     /// so publication stays suppressed for the whole streaming lifetime and
     /// the surface is closed when the transfer settles.
     hosting_download: bool,
+    /// The staging generation at insert time. A deferred download mark
+    /// carrying an older watermark must not claim this record: it was staged
+    /// after the event it would be claimed for (round-2 review J P2).
+    staged_generation: u64,
 }
 
 /// The only native browser surface: desktop (Windows/macOS/Linux) via
@@ -2868,6 +2877,7 @@ impl<P: PlatformWebviewConfig> DesktopBrowserSurface<P> {
             StagedPopup {
                 url: url.to_string(),
                 hosting_download: false,
+                staged_generation: NEXT_STAGED_POPUP_GENERATION.fetch_add(1, Ordering::Relaxed) + 1,
             },
         );
         // Verdict watchdog. Live tokens are unique (`fresh_tab_token` dedupes
@@ -2991,6 +3001,7 @@ impl<P: PlatformWebviewConfig> DesktopBrowserSurface<P> {
         label: Option<&str>,
         session: Option<&str>,
         url: &str,
+        max_generation: u64,
     ) -> bool {
         let matched = staged_popup_keys_for_download(
             &self.staged_tabs,
@@ -3002,8 +3013,16 @@ impl<P: PlatformWebviewConfig> DesktopBrowserSurface<P> {
         let mut matched_any = false;
         for key in &matched {
             if let Some(popup) = self.staged_popup_tabs.get_mut(key) {
-                popup.hosting_download = true;
-                matched_any = true;
+                // Round-2 review (J P2): the mark is spawned off the wry
+                // delegate and may run after its popup settled. A same-URL
+                // popup staged since the event carries a NEWER generation —
+                // claiming it would hide an unrelated page behind a claim no
+                // Finished will ever release. Only records staged at or
+                // before the event's watermark are the event's own.
+                if popup.staged_generation <= max_generation {
+                    popup.hosting_download = true;
+                    matched_any = true;
+                }
             }
         }
         matched_any
@@ -3572,6 +3591,10 @@ fn handle_download_event(webview: tauri::Webview<tauri::Wry>, event: DownloadEve
                 None
             };
             let popup_session = popup_page.as_ref().map(|page| page.session_id.clone());
+            // The watermark is read on the delegate thread lock-free (an
+            // atomic load, not the surface lock): every popup staged before
+            // this event has a generation at or below it.
+            let popup_generation = NEXT_STAGED_POPUP_GENERATION.load(Ordering::Relaxed);
             tauri::async_runtime::spawn(async move {
                 popup_app
                     .state::<super::super::BrowserManager>()
@@ -3579,6 +3602,7 @@ fn handle_download_event(webview: tauri::Webview<tauri::Wry>, event: DownloadEve
                         popup_label.as_deref(),
                         popup_session.as_deref(),
                         &popup_url,
+                        popup_generation,
                     );
             });
             match popup_page {
@@ -6418,6 +6442,7 @@ mod tests {
             StagedPopup {
                 url: url.to_string(),
                 hosting_download,
+                staged_generation: NEXT_STAGED_POPUP_GENERATION.fetch_add(1, Ordering::Relaxed) + 1,
             },
         );
     }
@@ -6453,7 +6478,8 @@ mod tests {
         assert!(surface.note_staged_popup_download(
             Some("agent-browser-1111111111111111"),
             None,
-            "https://files.invalid/a.zip"
+            "https://files.invalid/a.zip",
+            u64::MAX,
         ));
         assert!(
             surface
@@ -6474,7 +6500,8 @@ mod tests {
         assert!(surface.note_staged_popup_download(
             None,
             Some("session-a"),
-            "https://files.invalid/a.zip"
+            "https://files.invalid/a.zip",
+            u64::MAX,
         ));
         assert!(
             surface
@@ -6492,8 +6519,73 @@ mod tests {
         assert!(!surface.note_staged_popup_download(
             None,
             Some("session-a"),
-            "https://files.invalid/none.zip"
+            "https://files.invalid/none.zip",
+            u64::MAX,
         ));
+    }
+
+    /// Round-2 review (J P2): a deferred Requested mark may run after its own
+    /// popup settled. A same-URL popup staged since the event carries a newer
+    /// generation and must never be claimed — no Finished will ever release
+    /// it and its watchdog would refuse publication until session close. The
+    /// watermark is read lock-free by the delegate at event time.
+    #[test]
+    fn stale_mark_cannot_claim_a_later_same_url_popup() {
+        let mut surface = surface_with_workspace("session-a");
+        stage_popup_entry(
+            &mut surface,
+            "session-a",
+            "1111111111111111",
+            "https://files.invalid/a.zip",
+            false,
+        );
+        // The delegate's watermark: everything staged so far is at or below it.
+        let watermark = NEXT_STAGED_POPUP_GENERATION.load(Ordering::Relaxed);
+        // The popup settles (its Finished ran first), then an unrelated page
+        // popup of the same URL is staged before the delayed mark runs.
+        assert!(surface.settle_staged_popup_download(
+            None,
+            None,
+            Some("session-a"),
+            "https://files.invalid/a.zip",
+            true,
+        ));
+        stage_popup_entry(
+            &mut surface,
+            "session-a",
+            "2222222222222222",
+            "https://files.invalid/a.zip",
+            false,
+        );
+        // The stale mark must be a no-op: the surviving popup is not the
+        // event's own, and claiming it would hide a normal page forever.
+        assert!(!surface.note_staged_popup_download(
+            None,
+            Some("session-a"),
+            "https://files.invalid/a.zip",
+            watermark,
+        ));
+        assert!(
+            !surface
+                .staged_popup_tabs
+                .get(&("session-a".to_string(), "2222222222222222".to_string()))
+                .is_some_and(|popup| popup.hosting_download)
+        );
+        // A mark captured after the later staging still claims it (the
+        // healthy direction is unchanged).
+        let fresh = NEXT_STAGED_POPUP_GENERATION.load(Ordering::Relaxed);
+        assert!(surface.note_staged_popup_download(
+            None,
+            Some("session-a"),
+            "https://files.invalid/a.zip",
+            fresh,
+        ));
+        assert!(
+            surface
+                .staged_popup_tabs
+                .get(&("session-a".to_string(), "2222222222222222".to_string()))
+                .is_some_and(|popup| popup.hosting_download)
+        );
     }
 
     #[test]
@@ -6515,7 +6607,8 @@ mod tests {
         assert!(!surface.note_staged_popup_download(
             Some("agent-browser-published-tab"),
             Some("session-a"),
-            "https://files.invalid/a.zip"
+            "https://files.invalid/a.zip",
+            u64::MAX,
         ));
         assert!(
             !surface
@@ -6553,7 +6646,8 @@ mod tests {
         assert!(!surface.note_staged_popup_download(
             None,
             Some("session-b"),
-            "https://files.invalid/a.zip"
+            "https://files.invalid/a.zip",
+            u64::MAX,
         ));
         assert!(
             !surface
@@ -6574,7 +6668,8 @@ mod tests {
         assert!(surface.note_staged_popup_download(
             None,
             Some("session-a"),
-            "https://files.invalid/a.zip"
+            "https://files.invalid/a.zip",
+            u64::MAX,
         ));
         assert!(
             surface
@@ -6791,7 +6886,8 @@ mod tests {
         assert!(!surface.note_staged_popup_download(
             None,
             Some("session-a"),
-            "https://files.invalid/a.zip"
+            "https://files.invalid/a.zip",
+            u64::MAX,
         ));
         assert!(!surface.settle_staged_popup_download(
             None,
@@ -6809,12 +6905,14 @@ mod tests {
             StagedPopup {
                 url: "https://files.invalid/a.zip".to_string(),
                 hosting_download: false,
+                staged_generation: NEXT_STAGED_POPUP_GENERATION.fetch_add(1, Ordering::Relaxed) + 1,
             },
         );
         let _ = surface.note_staged_popup_download(
             None,
             Some("session-a"),
             "https://files.invalid/a.zip",
+            u64::MAX,
         );
         assert!(!surface.settle_staged_popup_download(
             None,

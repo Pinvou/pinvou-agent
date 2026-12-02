@@ -4496,10 +4496,11 @@ impl BrowserManager {
         label: Option<&str>,
         session: Option<&str>,
         url: &str,
+        max_generation: u64,
     ) -> bool {
         self.native_surface
             .lock()
-            .note_staged_popup_download(label, session, url)
+            .note_staged_popup_download(label, session, url, max_generation)
     }
 
     /// Closes the staged popup whose download settled, preferring the popup a

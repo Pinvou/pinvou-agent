@@ -771,7 +771,27 @@ test('user popups stay hidden until a page commit or a download settles', () => 
   );
   assert.match(
     browserManager,
-    /pub\(crate\) fn note_staged_popup_download\(\s*&self,\s*label: Option<&str>,\s*session: Option<&str>,\s*url: &str,\s*\) -> bool \{\s*self\.native_surface\s*\.lock\(\)\s*\.note_staged_popup_download\(label, session, url\)\s*\}/,
+    /pub\(crate\) fn note_staged_popup_download\(\s*&self,\s*label: Option<&str>,\s*session: Option<&str>,\s*url: &str,\s*max_generation: u64,\s*\) -> bool \{\s*self\.native_surface\s*\.lock\(\)\s*\.note_staged_popup_download\(label, session, url, max_generation\)\s*\}/,
+  );
+  // Round-2 review (J P2, generation fence): a deferred Requested mark may
+  // run after its own popup settled; a same-URL popup staged since the
+  // event carries a NEWER staging generation and must never be claimed —
+  // no Finished will ever release it and its watchdog would refuse
+  // publication until session close. The delegate reads the lock-free
+  // generation watermark (an atomic load, not the surface lock) at event
+  // time; the mark claims only records staged at or below it.
+  assert.match(nativeHost, /static NEXT_STAGED_POPUP_GENERATION: AtomicU64 = AtomicU64::new\(0\);/);
+  assert.match(
+    nativeHost,
+    /let popup_generation = NEXT_STAGED_POPUP_GENERATION\.load\(Ordering::Relaxed\);\s*tauri::async_runtime::spawn/,
+  );
+  assert.match(
+    nativeHost,
+    /if popup\.staged_generation <= max_generation \{\s*popup\.hosting_download = true;\s*matched_any = true;\s*\}/,
+  );
+  assert.match(
+    nativeHost,
+    /staged_generation: NEXT_STAGED_POPUP_GENERATION\s*\.fetch_add\(1, Ordering::Relaxed\)\s*\+ 1,/,
   );
   // A failed deferred publication is compensated like the synchronous
   // create path (close the hidden surface, drop the staging records) — the
@@ -1256,7 +1276,7 @@ test('embedded downloads stage privately and ask the user through a deferred OS 
   // holding it.
   assert.match(
     nativeHost,
-    /DownloadEvent::Requested \{ url, destination \} => \{[\s\S]{0,900}?let popup_app = app\.clone\(\);\s*let popup_url = url\.to_string\(\);\s*let popup_page = downloads\.page_for_request\(webview\.label\(\)\);\s*let popup_label = if downloads\.page_for_label\(webview\.label\(\)\)\.is_some\(\) \{\s*Some\(webview\.label\(\)\.to_string\(\)\)\s*\} else \{\s*None\s*\};\s*let popup_session = popup_page\.as_ref\(\)\.map\(\|page\| page\.session_id\.clone\(\)\);\s*tauri::async_runtime::spawn\(async move \{\s*popup_app\s*\.state::<super::super::BrowserManager>\(\)\s*\.note_staged_popup_download\(\s*popup_label\.as_deref\(\),\s*popup_session\.as_deref\(\),\s*&popup_url,\s*\);\s*\}\);\s*match popup_page \{\s*Some\(page\) => downloads\.requested\(app, page, &url, destination\),\s*\/\/ No shown workspace[\s\S]{0,340}?None => \{\s*eprintln!\("\[browser\] Download denied: no shown workspace to attribute it to"\);\s*downloads\.note_refusal\(&url\);\s*false\s*\}\s*\}\s*\}/,
+    /DownloadEvent::Requested \{ url, destination \} => \{[\s\S]{0,900}?let popup_app = app\.clone\(\);\s*let popup_url = url\.to_string\(\);\s*let popup_page = downloads\.page_for_request\(webview\.label\(\)\);\s*let popup_label = if downloads\.page_for_label\(webview\.label\(\)\)\.is_some\(\) \{\s*Some\(webview\.label\(\)\.to_string\(\)\)\s*\} else \{\s*None\s*\};\s*let popup_session = popup_page\.as_ref\(\)\.map\(\|page\| page\.session_id\.clone\(\)\);\s*\/\/ The watermark is read on the delegate thread lock-free \(an\s*\/\/ atomic load, not the surface lock\): every popup staged before\s*\/\/ this event has a generation at or below it\.\s*let popup_generation = NEXT_STAGED_POPUP_GENERATION\.load\(Ordering::Relaxed\);\s*tauri::async_runtime::spawn\(async move \{\s*popup_app\s*\.state::<super::super::BrowserManager>\(\)\s*\.note_staged_popup_download\(\s*popup_label\.as_deref\(\),\s*popup_session\.as_deref\(\),\s*&popup_url,\s*popup_generation,\s*\);\s*\}\);\s*match popup_page \{\s*Some\(page\) => downloads\.requested\(app, page, &url, destination\),\s*\/\/ No shown workspace[\s\S]{0,340}?None => \{\s*eprintln!\("\[browser\] Download denied: no shown workspace to attribute it to"\);\s*downloads\.note_refusal\(&url\);\s*false\s*\}\s*\}\s*\}/,
   );
   assert.doesNotMatch(downloadCallback[1], /download_session_id|download_tab_token/);
   // The engine callback must not take the surface lock inline; the only
