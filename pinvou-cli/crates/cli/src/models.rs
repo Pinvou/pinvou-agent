@@ -1440,8 +1440,9 @@ fn add<S: CredentialStore>(
     // Captured before the move into the transaction closure (review P2):
     // the rollback must address the credential that was actually written,
     // and the deterministic reference is a pure function of the saved
-    // record's identity — identical for the fresh id and for any id the
-    // reconcile retains.
+    // record's id — the conversion branch REPOINTS this cell when it
+    // retains the stock id, because the reference the write creates then
+    // differs from the fresh id's (round-36 review J P2, round five).
     let rollback_reference = std::cell::RefCell::new(saved.credential_reference());
     // Whether the keyring write actually happened inside the closure: a
     // failure BEFORE it (the vision-model gate below) must not delete a
@@ -1497,6 +1498,15 @@ fn add<S: CredentialStore>(
                 // active carries forward instead of silently falling to an
                 // unrelated earlier model.
                 saved.id = hit.clone();
+                // Round-36 review (J P2, round five): the credential
+                // reference derives from the record's id, and the conversion
+                // just changed it — repoint the rollback at the reference
+                // the write below will actually create, or a failed prefs
+                // commit deletes the never-written fresh-id reference and
+                // leaves the converted id's entry orphaned on the keyring.
+                rollback_reference
+                    .borrow_mut()
+                    .clone_from(&saved.credential_reference());
                 retired_stock_was_active.set(stock_was_active);
             } else if saved.api_key.trim().is_empty() {
                 let persisted = hit;
@@ -10145,6 +10155,71 @@ mod tests {
     /// undiffable-file test; the portable variant of commit failure is pinned
     /// by `add_rollback_deletes_the_orphaned_secret` (EISDIR needs no
     /// permissions).
+    /// Round-36 review (J P2, round five): a stock conversion carrying an
+    /// explicit key writes the credential under the CONVERTED id's
+    /// reference; a failed prefs commit must roll that reference back, not
+    /// the fresh incoming id's never-written one (the pre-fix rollback
+    /// target left `model:default` orphaned on the keyring). Commit failure
+    /// is forced by the read-only data dir (same pattern as the
+    /// edit-rotation fixture; unix-only for chmod).
+    #[cfg(unix)]
+    #[test]
+    fn stock_conversion_rollback_deletes_the_converted_reference() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let _env_lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let home = TempHome::new("add-stock-conversion-rollback");
+        let _key = TempEnv::set("MODELS_UNIT_TEST_KEY", "sk-stock-conversion");
+        let store = RecordingStore::new();
+        let _ = &store;
+
+        // Seed the synthesized stock row + an earlier model, stock active.
+        let preset = ModelPreset::default();
+        UserPrefs::load();
+        let _earlier = add_model(
+            &store,
+            "Earlier",
+            "earlier-model",
+            "http://127.0.0.1:9/v1",
+            None,
+        );
+        assert_eq!(
+            UserPrefs::load().advanced.active_model_id.as_deref(),
+            Some("default"),
+            "fixture: the synthesized stock row starts active"
+        );
+
+        // The commit fails after the closure's store.set: read-only data dir.
+        std::fs::set_permissions(&*home, std::fs::Permissions::from_mode(0o555))
+            .expect("make the data dir read-only");
+        let result = add(
+            &store,
+            AddModel {
+                preset,
+                name: "Stock conversion".to_owned(),
+                model: preset.default_model().to_owned(),
+                base_url: preset.default_base_url().to_owned(),
+                api_key_env: Some("MODELS_UNIT_TEST_KEY".to_owned()),
+                api_key_stdin: false,
+                context_window: None,
+                max_output: None,
+                reasoning_effort: None,
+                metadata: ModelMetadata::default(),
+                set_active: false,
+            },
+            OutputMode::Human,
+        );
+        std::fs::set_permissions(&*home, std::fs::Permissions::from_mode(0o755))
+            .expect("restore the data dir");
+        let error = result.expect_err("must fail: the settings commit fails");
+        assert_eq!(error.exit_code(), ExitCode::Failed);
+        assert!(
+            store.entries().is_empty(),
+            "the rollback must delete the CONVERTED id's reference, not orphan it: {:?}",
+            store.entries()
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn edit_rotation_rollback_restores_the_previous_secret() {
