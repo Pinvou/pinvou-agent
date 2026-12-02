@@ -2264,7 +2264,7 @@ impl MacosVirtualDisplayBackend {
         let pid = self.focus_pid.ok_or_else(|| {
             ComputerUseError::unavailable(
                 "no application is available on the virtual display yet; \
-                 open an app first — with the open action, pass the full \
+                 open an app first — with the `open` action, pass the full \
                  .app bundle path as `program` — or click inside an \
                  existing app window first",
             )
@@ -6033,9 +6033,14 @@ mod tests {
             "the exited-without-window failure must carry the tail"
         );
         assert!(
-            prod.contains("open an app first — with the open action"),
-            "the no-app pivot error must name the open action and the \
-             launch form (it is the error a stranded session pivots on)"
+            prod.contains("open an app first — with the `open` action, pass the full"),
+            "the no-app pivot error must name the open action and lead into \
+             the form clause"
+        );
+        assert!(
+            prod.contains(".app bundle path as `program` — or click inside an"),
+            "the no-app pivot error must carry the launch form (it is the \
+             error a stranded session pivots on)"
         );
     }
 
