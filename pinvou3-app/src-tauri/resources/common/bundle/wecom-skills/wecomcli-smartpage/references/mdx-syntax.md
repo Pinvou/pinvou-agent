@@ -29,7 +29,7 @@
 - 除非用户特意要求，使用单页面来承载内容
 - 智能文档和子页面的标题应该符合对应内容的语义
 - 如果使用嵌套页面，要满足总-分的结构
-- **<page> 标签使用规范**: 
+- **<page> 标签使用规范**:
   - **新建智能文档场景**（使用 `wecom-cli smartpage import` 完成 Markdown 导入时）：使用 `<page title="xxx">` 控制首页标题，此时 title 必填
   - **追加/覆盖已有页面场景**（`wecom-cli smartpage pages append` / `wecom-cli smartpage pages overwrite`）：当前已存在页面结构，markdown 不需要再包含 `<page>` 标签，否则会作为普通文本插入到页面中
 - **title 属性不要 HTML 转义**：`<page title="...">` 中的 title 值是纯文本标题，`&`、`<`、`>` 等字符**直接书写即可**，不要转义为 `&amp;`、`&lt;`、`&gt;`。
@@ -236,7 +236,7 @@ _斜体文本_
 
 ```markdown
 <input name="姓名输入框" placeholder="请输入姓名" defaultValue="纯文本预填值" defaultValueFormula="">
-  <style size="large"></style> 
+  <style size="large"></style>
 </input>
 ```
 

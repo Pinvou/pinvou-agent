@@ -69,7 +69,7 @@
 
 ## 模板结构说明
 
-**字段说明**: 
+**字段说明**:
 schema: 模板结构，其中：`structure`=标签名, `required`=必需, `multiple`=可多次匹配, `pattern`=正则匹配, `description`=语义
 examples: 对应模板的输入/输出示例，可以参考
 effects: 额外效果配置，其中：`name`=效果名, `description`=效果描述, `matchRules`=识别规则, `applicableTags`=可应用的标签列表

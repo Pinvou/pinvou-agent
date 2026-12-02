@@ -23,8 +23,9 @@ Windows NSIS 构建流水线(`npm run build:nsis`):
 1. `nsis:clean-staging` → `clean-staging.ps1` 清理 `target/release` 中的运行时残留与 dev 辅助二进制
    (命名刻意避开 `prebuild:*`,避免 npm 生命周期钩子把清理执行两次);
 2. `build:nsis:stage` → `build.js build --no-bundle` 编译主程序(期间生成 runtime overlay),`stage-resources.ps1`
-   把预签名 runtime 资源复制到 `target/release/nsis-stage/`,生成 `installer-hooks.nsh`(安装/卸载宏)与
-   `tauri.nsis-stage.conf.json`(以 null 移除原 Tauri 资源映射,绕过其资源枚举与校验);
+   把预签名 runtime 资源复制到 `target/release/nsis-stage/`,生成 `installer-hooks.nsh`(安装/卸载宏)、
+   `manifest.json`(schema 3,含逐映射文件清单)与 `tauri.nsis-stage.conf.json`(以 null 移除原 Tauri 资源映射,
+   绕过其资源枚举与校验);
 3. `bundle:nsis` → `stage-resources.ps1 -ValidateOnly` 校验 stage 与 hooks 一致后,`build.js bundle --bundles nsis`
    以 staged 配置驱动 Tauri 使用自定义 NSIS 模板与生成的 hooks。
 

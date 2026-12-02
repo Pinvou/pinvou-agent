@@ -714,7 +714,7 @@ lark-shared-identity-and-permissions.md 规定 agent 发起的增量授权必须
 
 ## 2026-10-30 本地修改（PR #808 文案清扫,下次 sync 需重放）
 
-1. **lark-sheets/references/lark-sheets-workbook.md 覆盖数更正**：「本 reference 覆盖 14 个 shortcut」→「16 个」。v1.0.98 上游重写 sheets 套件新增 `+filter-view-create`/`+history-list` 等 shortcut 后,本文件的引用清单已含 16 项而总述句仍写旧值 14,自相矛盾（逐一清点与下方列表一致）。下次 sync 需重放。
+1. **lark-sheets/references/lark-sheets-workbook.md 覆盖数更正**：「本 reference 覆盖 14 个 shortcut」→「16 个」。v1.0.98 上游重写 sheets 套件新增 shortcut 后,本文件的引用清单已含 16 项而总述句仍写旧值 14,自相矛盾（逐一清点与下方列表一致）。下次 sync 需重放。
 
 ### 同步记录(2026-10-18 → v1.0.98)
 
