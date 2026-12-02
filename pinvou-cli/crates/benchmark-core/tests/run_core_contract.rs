@@ -1339,12 +1339,7 @@ impl BenchmarkAdapter for ResumeProbeAdapter {
     }
 
     fn score(&self, _run: &CompletedRun) -> benchmark_core::Result<OfficialScoreReport> {
-        Ok(OfficialScoreReport::partial(
-            1,
-            1,
-            "unspecified",
-            "unspecified",
-        ))
+        Ok(OfficialScoreReport::new(1, 1))
     }
 
     fn write_submission(
