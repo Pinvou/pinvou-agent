@@ -33,6 +33,9 @@ function Get-RuntimeReleaseProxy {
     $entry = $value.Trim()
     if (-not $entry) { continue }
     if ($entry -eq '*') { $bypass += '.*'; continue }
+    # NO_PROXY entries may carry a scheme prefix ("https://host"); strip it so
+    # such entries still bypass, matching what the Git/Node transports accept.
+    $entry = $entry -replace '^[A-Za-z][A-Za-z0-9+.-]://', ''
     if ($entry -match '^(?<host>\*?\.?[A-Za-z0-9_.-]+)(?::(?<port>[0-9]+))?$') {
       $hostName = $Matches['host'].TrimStart('*', '.')
       $scheme = 'https?://'
@@ -43,7 +46,17 @@ function Get-RuntimeReleaseProxy {
         elseif ($number -eq 80) { $scheme = 'http://'; $port = '(?::80)?' }
         else { $port = ':' + [Regex]::Escape($Matches['port']) }
       }
-      $bypass += '^' + $scheme + '(?:[^/:]+\.)*' + [Regex]::Escape($hostName) + $port + '$'
+      # Windows PowerShell 5.1 (System.Net.WebProxy) matches each bypass
+      # pattern against the request URL — "<scheme>://<authority>/<path>" —
+      # not the bare authority. A trailing $ anchor therefore never matches
+      # and every NO_PROXY host would silently ride the proxy. Anchor only
+      # the scheme at the start and let the tail accept the path's first
+      # slash or end-of-string.
+      $bypass += '^' + $scheme + '(?:[^/:]+\.)*' + [Regex]::Escape($hostName) + $port + '(?:/|$)'
+    } else {
+      # Report instead of silently proxying an entry the operator asked to
+      # bypass (bare IPv6 literals are not supported by this bypass list).
+      Write-Host "NO_PROXY entry '$entry' was ignored: unsupported format for the Windows runtime bypass list."
     }
   }
   $proxy.BypassList = [string[]]$bypass
@@ -59,6 +72,12 @@ function New-RuntimeReleaseHttpClient {
   $proxy = Get-RuntimeReleaseProxy
   if ($null -ne $proxy) { $handler.Proxy = $proxy; $handler.UseProxy = $true }
   $client = New-Object System.Net.Http.HttpClient($handler)
+  # Single-attempt, no resume: each redirect hop and its body copy share one
+  # 10-minute budget (Write-RuntimeReleaseDownload's $deadline), and any
+  # transient drop restarts only that file — completed files stay in the
+  # sha256-keyed cache. Current asset sizes need ~100 KB/s; revisit with a
+  # Range-resume design before an asset class approaches the 2 GiB cap
+  # (2 GiB over 10 minutes needs ~29 Mbps sustained).
   $client.Timeout = [TimeSpan]::FromMinutes(10)
   $client.DefaultRequestHeaders.UserAgent.ParseAdd('pinvou-windows-runtime/1')
   # HttpClient owns the handler and releases it when the caller disposes it.
@@ -88,7 +107,7 @@ function Write-RuntimeReleaseDownload {
           $Uri = [Uri]::new($Uri, $response.Headers.Location)
           continue
         }
-        if ($status -ne 200) { throw "Runtime Release download failed with HTTP $status." }
+        if ($status -ne 200) { throw "Runtime Release download failed with HTTP $status for $Uri." }
         $length = $response.Content.Headers.ContentLength
         if ($null -ne $length -and $length -ne $ExpectedBytes) { throw 'Runtime Release Content-Length differs from the locked size.' }
         $pendingStream = $response.Content.ReadAsStreamAsync()
@@ -193,6 +212,11 @@ function Sync-RuntimeReleaseAssets {
     $names[$name] = $true
   }
   if ($OnnxOnly) {
+    # Keep this selector in sync with the staging consumer: resolve-runtime's
+    # Get-VerifiedOnnxManifest selects the ONNX archive by the path glob
+    # "*/onnxruntime-win-x64-*-runtime.zip" instead of the component tag. A
+    # manifest satisfying one selector but not the other passes init and then
+    # fails staging with a confusing error.
     $entries = @($entries | Where-Object { [string]$_.component -ceq 'onnxruntime' })
     if ($entries.Count -ne 1) { throw 'The runtime manifest must declare exactly one ONNX asset.' }
   }
