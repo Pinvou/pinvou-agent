@@ -2969,7 +2969,14 @@ impl<P: PlatformWebviewConfig> DesktopBrowserSurface<P> {
     /// of a background session is attributed to the shown session's
     /// downloads (the context-level handler reports the always-live download
     /// surface, and `page_for_request` falls back to it), so its mark can
-    /// miss the same way. On macOS, whether a refused download always
+    /// miss the same way — and because the shown workspace is read per
+    /// event, switching the shown session between `Requested` and `Finished`
+    /// can leave a marked popup with no settle that can ever reach it: it
+    /// stays claimed until session close (bounded by the staging cap). A
+    /// same-session published-tab download of the identical URL can also be
+    /// mistaken for the popup's own transfer, and a same-URL page popup is
+    /// then marked — and at settlement closed — with it. On macOS, whether a
+    /// refused download always
     /// produces the cancellation report that settles its popup rests on
     /// WebKit's documented download lifecycle, not on an engine test; a
     /// popup whose report never arrives stays hidden, claimed, until session
@@ -3014,7 +3021,10 @@ impl<P: PlatformWebviewConfig> DesktopBrowserSurface<P> {
     /// when it does, the same-URL siblings keep their claims — two genuine
     /// same-URL downloads on Linux are marked wholesale, and releasing the
     /// surviving claim would let the sibling's watchdog publish a visible
-    /// tab around its own streaming transfer, whose close would kill it.
+    /// tab around its own streaming transfer. On Linux that tab's close
+    /// cannot kill the transfer (completions arrive through the never-closed
+    /// download surface), but the stray visible tab is the pre-deferral
+    /// failure shape this fix removes.
     /// Once nothing of the URL streams, every sibling's claim is released so
     /// a page popup the URL over-marked can still publish by its verdict,
     /// and no staging cap slot is held for a transfer that will never report
@@ -4055,7 +4065,11 @@ fn build_webview<P: PlatformWebviewConfig>(
                     // Publishing on such a commit would race the staging
                     // insert and adopt a blank tab around a not-yet-staged
                     // verdict, so it is not a page verdict: those popups keep
-                    // the watchdog as their publication bound.
+                    // the watchdog as their publication bound. That bound is
+                    // also their only bound — a document.write-style popup
+                    // built in the blank document fires no further commit,
+                    // so it appears with the full 15s delay instead of the
+                    // instant adoption the pre-deferral behavior gave it.
                     if started_url != "about:blank"
                         && !committed_navigation_publication
                             .load(std::sync::atomic::Ordering::SeqCst)
@@ -4469,8 +4483,12 @@ fn reconcile_workspace_close(
 /// popup. When even the session is unknown (a download surface exists but no
 /// workspace is shown to attribute the event to), the URL branch matches
 /// same-URL popups of every session: the event carries no attribution at
-/// all, and a staged popup of that URL is navigating exactly what the
-/// download reported. Sorted for deterministic effect order. A staged popup
+/// all, and a same-URL popup is the closest available owner for it. The
+/// engine gives no way to do better there — a same-session page popup that
+/// happens to share the exact URL string can be mistaken for the download's
+/// own popup (marked, and at settlement closed), the price of a handler
+/// that cannot name the requesting webview. Sorted for deterministic effect
+/// order. A staged popup
 /// is only matched while its surface record still exists, so a popup that
 /// was already published or rolled back can never be closed by a stray
 /// event.
