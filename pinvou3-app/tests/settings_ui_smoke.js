@@ -18,6 +18,12 @@ const settingsViewSource = fs.readFileSync(
   path.join(__dirname, '..', 'src', 'features', 'settings', 'SettingsView.jsx'),
   'utf8',
 );
+// Rust-side save_model rollback lives in the Tauri command, not in the JSX —
+// pins asserting CredentialRestore arms must target this source.
+const tauriSaveCommandSource = fs.readFileSync(
+  path.join(__dirname, '..', 'src-tauri', 'src', 'app', 'commands', 'settings.rs'),
+  'utf8',
+);
 const localServerTiersSource = fs.readFileSync(
   path.join(__dirname, '..', 'src', 'features', 'settings', 'local-server-tiers.jsx'),
   'utf8',
@@ -665,7 +671,7 @@ assert.match(
 );
 assert.match(
   settingsViewSource,
-  /const frozenListed = \(inFlightModelCreates\.listedPairs \|\| \[\]\)\s*\n\s*\/\/ Round-36 review \(zhuowp P2-1\): exclude the edited record by its[\s\S]{0,420}\.filter\(other => !editingPair \|\| \(other\.id !== initial\.id && other\.exact !== editingPair\.exact\)\);\s*\n\s*const editingConflictedMirror = editingPair\s*\n\s*\? frozenListed\.some\(other => editingPair && pairConflict\(editingPair, other\)\)\s*\n\s*: false;\s*\n\s*const introducedMirror = frozenListed\.some\(other => pairConflict\(formPair, other\)\) && !editingConflictedMirror;/,
+  /const frozenListed = \(inFlightModelCreates\.listedPairs \|\| \[\]\)\s*\n\s*\/\/ Round-36 review \(zhuowp P2-1\): exclude the edited record by its[\s\S]{0,420}\.filter\(other => !editingPair \|\| \(other\.id !== initial\.id && other\.exact !== editingPair\.exact\)\);\s*\n\s*const editingConflictedMirror = editingPair\s*\n\s*\? frozenListed\.some\(other => editingPair && pairConflict\(editingPair, other\)\)\s*\n\s*: false;\s*\n\s*const introducedMirror = frozenListed\.some\(other => pairConflict\(formPair, other\) && !other\.firstRun\) && !editingConflictedMirror;/,
   'the frozen mirror arm must use the same pairwise INTRODUCED rule over pairs minus the edited record exact key (round-36 J+zhuowp P2: per-record pairs make the legacy allowance erasure bug structurally impossible)',
 );
 assert.match(
@@ -817,6 +823,11 @@ assert.match(
   settingsViewSource,
   /inFlightModelCreates\.acceptedAbsence\.delete\(k\);\s*\}\s*\};/,
   'registration of a NEW deliberate write invalidates recorded absence tombstones (round-36 review J+zhuowp P2-3 write-generation scoping: a fresh re-add books normally even with a failed tail; a late OLD completion stays tombstone-blocked)',
+);
+assert.match(
+  tauriSaveCommandSource,
+  /Some\(CredentialRestore::Absent \{ reference \}\) => \{\s*\n\s*\/\/ Round-36 review \(zhuowp P2 \/ J P2\): the prior absence\s*\n\s*\/\/ was VERIFIED before the save wrote the new entry[\s\S]{0,300}store\.delete\(&reference\)\.map_err\(\|e\| e\.user_message\(\)\)/,
+  'the rollback must DELETE the newly written entry when the prior absence was verified (round-36 zhuowp P2 / J P2: a failed commit otherwise leaves the resolved credential working despite the reported failure, including the prior-empty-configuration case)',
 );
 assert.match(
   settingsViewSource,
