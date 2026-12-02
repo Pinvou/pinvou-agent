@@ -7,6 +7,7 @@ import { createServer } from 'vite';
 import { dictEn } from '../src/shared/i18n/en.js';
 import { dictJa } from '../src/shared/i18n/ja.js';
 import { dictZh } from '../src/shared/i18n/zh.js';
+import { commandExecutionDetails } from '../src/features/conversation/conversation-model.js';
 
 const hadWindow = Object.hasOwn(globalThis, 'window');
 globalThis.window ||= {};
@@ -53,4 +54,14 @@ test('unrelated tools retain their names', () => {
   }));
   assert.match(html, />file_search<\/span>/);
   assert.doesNotMatch(html, />Terminal command<\/span>/);
+});
+
+test('a shell alias is not fabricated as the missing command', () => {
+  const record = { name: 'bash', title: 'bash', rawInput: {} };
+  const missing = commandExecutionDetails(record);
+  assert.equal(missing.command, '');
+  assert.equal(missing.summary, '');
+  const explicit = commandExecutionDetails({ ...record, rawInput: { command: 'bash' } });
+  assert.equal(explicit.command, 'bash');
+  assert.equal(explicit.summary, 'bash');
 });
