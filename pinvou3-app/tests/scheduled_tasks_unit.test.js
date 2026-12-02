@@ -6979,6 +6979,26 @@ async function desktopLightningDoesNotFallBackToItsOldMode() {
   assert.equal(bridge.state.get('chat').queued[0].modeChanged, true);
 }
 
+async function desktopMaterializedDraftDoesNotPublishAnUnconfirmedMode() {
+  const harness = createBridgeHarness();
+  const { bridge, handlers } = harness;
+  const submitted = [];
+  let confirmMode;
+  handlers.create_session = () => ({ id: 'chat-bound-draft-mode' });
+  handlers.get_mode_state = () => new Promise((resolve) => { confirmMode = resolve; });
+  handlers.chat = ({ expectedMode }) => { submitted.push(expectedMode); };
+  bridge.sessions.setDraftWorkspace('D:/fixture-bound');
+  assert.equal(bridge.state.get('chat').modeState.mode, 'plan');
+  const send = bridge.chat.sendMessage('first bound message', {}, null, 'plan');
+  await tick();
+  assert.equal(typeof confirmMode, 'function');
+  assert.equal(bridge.state.get('chat').modeState.mode, null);
+  assert.deepEqual(submitted, []);
+  confirmMode({ mode: 'plan' });
+  assert.equal(await send, true);
+  assert.deepEqual(submitted, ['plan']);
+}
+
 async function remoteAcceptPlanConvergesAcrossClients() {
   const harness = createBridgeHarness();
   const bridge = harness.bridge;
@@ -9835,6 +9855,7 @@ Promise.resolve()
   .then(desktopBackgroundReplyUsesNativeSessionMode)
   .then(desktopModeRejectionRestoresItsOwningDraft)
   .then(desktopLightningDoesNotFallBackToItsOldMode)
+  .then(desktopMaterializedDraftDoesNotPublishAnUnconfirmedMode)
   .then(remoteAcceptPlanConvergesAcrossClients)
   .then(activePlanSurvivesUnrelatedTerminalHydrate)
   .then(activePlanHydrateMigratesTicketWithoutDuplicate)
