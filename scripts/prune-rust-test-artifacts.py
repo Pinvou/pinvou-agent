@@ -46,21 +46,22 @@ def artifact_directories(root):
                         yield out
 
 
-def prune_directory(target):
+def prune_directory(target, *, dry_run=False):
     removed = 0
     for entry in target.iterdir():
         if entry.name.startswith(('pinvou3_lib-', 'libpinvou3_lib-')) and stat.S_ISREG(entry.lstat().st_mode):
-            entry.unlink()
+            if not dry_run:
+                entry.unlink()
             removed += 1
     return removed
 
 
-def prune_root_test_artifacts(workspace, *, report=None):
+def prune_root_test_artifacts(workspace, *, report=None, dry_run=False):
     root = Path(workspace).resolve(strict=True)
     removed, found = 0, False
     for target in artifact_directories(root):
         found = True
-        count = prune_directory(target)
+        count = prune_directory(target, dry_run=dry_run)
         removed += count
         if report is not None:
             report(target.relative_to(root).as_posix(), count)
@@ -68,10 +69,21 @@ def prune_root_test_artifacts(workspace, *, report=None):
 
 
 def main():
+    # r2 review minor: --dry-run lists what would be reclaimed without
+    # deleting — the utility is unwired here by design, but the flag lets a
+    # maintainer preview the selection before wiring it into a later part.
+    arguments = sys.argv[1:]
+    if arguments and arguments != ['--dry-run']:
+        print(f'unknown argument: {arguments}', file=sys.stderr)
+        return 2
+    dry_run = bool(arguments)
+    verb = 'Would reclaim' if dry_run else 'Reclaimed'
     try:
         removed = prune_root_test_artifacts(
             Path(__file__).resolve().parents[1],
-            report=lambda location, count: print(f'Selected {location}; reclaimed {count} artifact files.'),
+            report=lambda location, count: print(
+                f'Selected {location}; {verb.lower()} {count} artifact files.'),
+            dry_run=dry_run,
         )
     except (OSError, ValueError, RuntimeError):
         print('Root test artifact cleanup failed; no later harness is authorized by this step.', file=sys.stderr)
@@ -79,7 +91,7 @@ def main():
     if removed is None:
         print(f'No configured artifact directory found ({LOCATIONS}); no files reclaimed.')
     else:
-        print(f'Reclaimed {removed} completed root-package artifact files.')
+        print(f'{verb} {removed} completed root-package artifact files.')
         if removed == 0:
             print(f'No matching regular files in {LOCATIONS}; custom targets are not searched.')
     return 0

@@ -7,6 +7,7 @@ import importlib.util
 import io
 import json
 import os
+import shutil
 from pathlib import Path
 import tempfile
 import select
@@ -267,6 +268,11 @@ class IsolationGateTests(unittest.TestCase):
         # 逐项出现，且不存在整个 /etc/ssl 的绑定对。
         if not Path("/etc/ssl/certs").exists():
             self.skipTest("/etc/ssl/certs unavailable on this host")
+        if shutil.which("bwrap") is None:
+            # r2 评审 minor：base_args() 在无 bwrap 宿主上抛 RuntimeError——
+            # 该用例钉的是 argv 形状，缺 bwrap 应当 skip 而不是 error。
+            # CI 车道安装 bwrap（pr-check fast-gate），车道内不受影响。
+            self.skipTest("bwrap unavailable on this host")
         argv = sandbox.base_args()
         self.assertIn("--ro-bind", argv)
         self.assertIn("/etc/ssl/certs", argv)

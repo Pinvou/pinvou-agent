@@ -102,27 +102,39 @@ def planned_turn_counts(directory, manifest):
     进行，turn_counts 必须与 (variant, model, repetition, scenario) 对账
     键同形。未启动的 trial 无此文件，不计入——其对账项由 gaps 的 missing
     覆盖。清单未声明 variant（community 驱动的 trials/ 布局）返回空表，
-    保持弱口径。"""
+    保持弱口径。
+
+    返回 (counts, degraded)（r2 评审 M2）：在场而不可核对的 trial——
+    case.json 损坏（JSON/OSError）或 prompts 缺失/为空——计入 degraded，
+    其计划轮数不可判定；调用方必须把对账标为不可判定而不是让它跌进
+    「从 0 连续」弱口径冒充 complete。"""
     variant = manifest.get("variant")
     if not variant:
-        return {}
+        return {}, []
     counts = {}
+    degraded = []
     for index, model in enumerate(manifest.get("model_ids") or []):
         for repetition in range(manifest.get("repetitions") or 0):
             for case in manifest.get("scenarios") or []:
+                key = (variant, model, repetition, case)
                 fixture = directory / f"m{index}-r{repetition}-{case}" / "case.json"
                 if not fixture.is_file():
                     continue
                 try:
                     prompts = json.loads(fixture.read_text(encoding="utf-8")).get("prompts")
                 except (ValueError, OSError):
+                    degraded.append(key)
                     continue
                 if isinstance(prompts, list) and prompts:
-                    counts[(variant, model, repetition, case)] = len(prompts)
-    return counts
+                    counts[key] = len(prompts)
+                else:
+                    # 在场但结构损坏（无 prompts / 空列表）：计划轮数同样
+                    # 不可核对，与解析失败同入 degraded。
+                    degraded.append(key)
+    return counts, degraded
 
 
-def group_completeness(variant, model, plans):
+def group_completeness(variant, model, plans, unstructured=()):
     """单组的完成度标记（round-16 评审 P2，round-17/18 评审深化）。组的
     状态对应它实际纳入统计的记录（round-18 评审 P2）：
     - legacy：输入都没有运行清单——历史档案保持现读法，完成度不可核对；
@@ -138,8 +150,17 @@ def group_completeness(variant, model, plans):
     - run_mismatch：按组内实际回执的运行身份与身旁清单比对（round-18
       评审 P2）——同一份报表里其他组的身份差异不得扩散到回执身份正常
       的组；与覆盖缺口并存时优先标记身份问题，缺口明细仍并列输出。
+      计划轮数不可核对（degraded_plan_counts，r2 评审 M2）与缺口同类：
+      在场而 case.json 损坏的试次关掉弱口径假绿，组按 incomplete 标注。
     非 complete/legacy 的组在 --strict 下一律拒绝。"""
     if not plans:
+        # r2 评审 minor：区分「旁无清单」与「清单在而缺计划结构」——后者
+        # 的注必须如实说明缺的是结构，不是清单文件。
+        if unstructured:
+            return {"status": "legacy",
+                    "note": ("manifest%s beside the receipts lack plan structure "
+                             "(scenarios/model_ids); completeness not verifiable"
+                             % ("s" if len(unstructured) > 1 else ""))}
         return {"status": "legacy",
                 "note": "no manifest beside any receipt; completeness not verifiable"}
     details = []
@@ -152,12 +173,14 @@ def group_completeness(variant, model, plans):
         declares_group = declares_group or facts["declares"]
         if facts["run_mismatch"]:
             mismatches.append({"receipts_file": str(path), **facts["run_mismatch"]})
-        if facts["missing"] or facts["partial"] or facts["unplanned"] or facts["truncated"]:
+        if (facts["missing"] or facts["partial"] or facts["unplanned"]
+                or facts["truncated"] or facts.get("degraded")):
             details.append({"receipts": str(path),
                             "missing": [list(entry) for entry in facts["missing"]],
                             "partial_turns": [list(entry) for entry in facts["partial"]],
                             "unplanned": [list(entry) for entry in facts["unplanned"]],
-                            "truncated_families": [list(entry) for entry in facts["truncated"]]})
+                            "truncated_families": [list(entry) for entry in facts["truncated"]],
+                            "degraded_plan_counts": [list(entry) for entry in facts.get("degraded", [])]})
     completeness = {}
     if mismatches:
         completeness["status"] = "run_mismatch"
@@ -194,6 +217,9 @@ def main():
     groups = defaultdict(list)
     keys = set()
     plans = []
+    # 旁有 manifest.json 但缺计划结构（无 scenarios/model_ids，r2 评审
+    # minor）：完成度同样不可核对，但 legacy 的「旁无清单」注不该冤枉它。
+    unstructured = []
     for path in args.receipts:
         part = []
         # 回执读取端钉 UTF-8：回执含中文 model/note，裸 read_text 在 C locale
@@ -216,10 +242,19 @@ def main():
             # completeness 字段 + stderr 警告），--strict 改为拒绝。声明了
             # 计划而回执为空时没有可标记的输出行，一律拒绝。manifest 缺
             # scenarios/model_ids 时 gaps 为 None：按无清单输入处理。
+            turn_counts, degraded_plans = planned_turn_counts(path.parent, manifest)
             gaps = family_stats.input_plan_gaps(
-                path, part, turn_counts=planned_turn_counts(path.parent, manifest))
+                path, part, turn_counts=turn_counts)
             if gaps is None:
+                unstructured.append(path)
                 continue
+            if degraded_plans:
+                # r2 评审 M2：在场而不可核对的计划轮数（case.json 损坏）关闭
+                # 弱口径假绿——对账不可判定即不完整：默认标注明细（输出行
+                # completeness + stderr 警告携带 degraded_plan_counts），
+                # --strict 拒绝。
+                gaps["degraded_plan_counts"] = [list(entry) for entry in degraded_plans]
+                gaps["complete"] = False
             if not part:
                 raise SystemExit(f"{path}: the run manifest declares a plan but the "
                                  "receipt set is empty; refusing to emit an empty report")
@@ -263,6 +298,8 @@ def main():
                                         if (entry[0], entry[1]) == group),
                     "truncated": sorted(entry for entry in truncated
                                         if (entry[0], entry[1]) == group),
+                    "degraded": sorted(entry for entry in degraded_plans
+                                       if (entry[0], entry[1]) == group) if declares else [],
                     "run_mismatch": ({"manifest": declared_run,
                                       "receipts": sorted(str(value) for value in runs_of_group)}
                                      if declared_run and runs_of_group != {declared_run}
@@ -285,6 +322,8 @@ def main():
                     "partial": [],
                     "unplanned": [],
                     "truncated": [],
+                    "degraded": sorted(entry for entry in degraded_plans
+                                       if (entry[0], entry[1]) == group),
                     "run_mismatch": None,
                 }
             plans.append((path, manifest, gaps, per_group))
@@ -302,7 +341,7 @@ def main():
         display = next((row.get("model") for row in rows if row.get("model")), None) or model
         summarized.append(dict(variant=variant, model_id=model, model=display,
                                run_id=next(iter(runs)),
-                               completeness=group_completeness(variant, model, plans),
+                               completeness=group_completeness(variant, model, plans, unstructured),
                                # 默认模式放行多轮试次中途截断的组：不再让整族断言
                                # 抛掉整份报告（round-17 评审 P2），截断由
                                # completeness 标记 incomplete 并说明统计口径；

@@ -2706,6 +2706,12 @@ jobs:
       # Must use the ${{ github.workspace }} absolute path so Cargo does not double-join
       # the per-process cwd when resolving it.
       RUSTC_WRAPPER: ${{ github.workspace }}/pinvou3-app/src-tauri/scripts/rustc-stack-wrapper
+      # r2 review minor: parity with rust-test/windows-rust-test — the
+      # push-only full `cargo test --lib` runs the same multiagent spawn
+      # futures whose libtest threads overflow the 2 MiB default on Linux
+      # and Windows; pin the 16 MiB shape here too so the native macOS
+      # regression leg cannot be the first place a stack-shape change shows.
+      RUST_MIN_STACK: 16777216
       # Same as mac-build / release-packages: pin the declared minimum so the
       # folded push legs compile against the same deployment target the
       # release artifacts do.

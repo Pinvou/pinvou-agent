@@ -168,6 +168,43 @@ def _raw_parents(commit: str) -> list[str]:
     return [line.split()[1] for line in header.splitlines() if line.startswith("parent ")]
 
 
+def _batch_records(commit_log: str) -> list[tuple[str, str, str, str, str]] | None:
+    """Split the batched log stream into record tuples, or None when any
+    record is malformed. A message embedding the \x1e record separator
+    splits its own record (r2 review minor: the batched stream then raised a
+    bare RuntimeError instead of reporting the message fault)."""
+    records: list[tuple[str, str, str, str, str]] = []
+    for record in commit_log.split("\x1e"):
+        record = record.strip("\r\n")
+        if not record:
+            continue
+        fields = record.split("\x00", 4)
+        if len(fields) != 5:
+            return None
+        records.append((fields[0], fields[1], fields[2], fields[3], fields[4]))
+    return records
+
+
+def _records_per_commit(revision: str, cutoff_known: bool) -> list[tuple[str, str, str, str, str]]:
+    """Structural fallback for separator-embedding messages: the commit list
+    comes from a message-free format and each body is read from the raw
+    object, so no in-message byte can corrupt the framing. Same commits, same
+    fields as the batched path."""
+    args = ["log", "--format=%H", revision]
+    if cutoff_known:
+        args.extend(("--not", LEGACY_HISTORY_CUTOFF))
+    records: list[tuple[str, str, str, str, str]] = []
+    for commit in git(*args).split():
+        meta = git("log", "-1", "--format=%H%x00%P%x00%an%x00%ae", commit).split("\x00")
+        if len(meta) != 4:
+            raise RuntimeError("unable to parse git log output for commit validation")
+        raw = subprocess.check_output(
+            ("git", "cat-file", "commit", commit), text=True, encoding="utf-8"
+        ).partition("\n\n")[2]
+        records.append((meta[0], meta[1], meta[2], meta[3], raw))
+    return records
+
+
 def validate_range(base: str, head: str) -> list[str]:
     # Shallow clones may not have the base or the legacy cutoff object; fall
     # back to the `head^!` revision (head with all parents excluded — exactly
@@ -178,25 +215,27 @@ def validate_range(base: str, head: str) -> list[str]:
     # subcases. `^!` also works on a parentless root commit (verified:
     # selects the root alone).
     revision = f"{base}..{head}" if git_commit_exists(base) else f"{head}^!"
+    cutoff_known = git_commit_exists(LEGACY_HISTORY_CUTOFF)
     log_args = [
         "log",
         "--format=%H%x00%P%x00%an%x00%ae%x00%B%x1e",
         revision,
     ]
-    if git_commit_exists(LEGACY_HISTORY_CUTOFF):
+    if cutoff_known:
         log_args.extend(("--not", LEGACY_HISTORY_CUTOFF))
     commit_log = git(*log_args)
     errors: list[str] = []
     shallow = _in_shallow_clone()
 
-    for record in commit_log.split("\x1e"):
-        record = record.strip("\r\n")
-        if not record:
-            continue
-        fields = record.split("\x00", 4)
-        if len(fields) != 5:
-            raise RuntimeError("unable to parse git log output for commit validation")
-        commit, parents, author_name, author_email, raw = fields
+    records = _batch_records(commit_log)
+    if records is None:
+        # A message embedding the \x1e separator corrupts the batched
+        # framing; re-read structurally (fail-closed both ways — the
+        # fallback validates the same commits and surfaces the real
+        # message fault instead of a parse RuntimeError).
+        records = _records_per_commit(revision, cutoff_known)
+
+    for commit, parents, author_name, author_email, raw in records:
         if len(parents.split()) > 1:
             continue
         if shallow and len(_raw_parents(commit)) > 1:

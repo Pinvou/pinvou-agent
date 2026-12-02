@@ -540,8 +540,24 @@ fi
 echo
 bold "── 第 2 层：CodeWhale forkguard 回归 ──"
 ( cd "$CODEWHALE" && cargo test -p codewhale-tui --lib --locked forkguard_ -- --test-threads=1 ) || fail=1
-( cd "$CODEWHALE" && cargo test -p codewhale-tui --lib --locked client::tests::model_aware_same_model_request_keeps_host_declared_route_limits -- --exact --test-threads=1 ) || fail=1
-( cd "$CODEWHALE" && cargo test -p codewhale-tui --lib --locked client::tests::rebinding_the_same_model_keeps_host_declared_route_limits -- --exact --test-threads=1 ) || fail=1
+# `cargo test --exact` exits 0 on zero matches, so a renamed or deleted
+# pinned test would pass this layer silently — pin both with the "1 passed"
+# discipline (r2 review minor), same as run_pinned_session_reader_tests.
+run_pinned_client_route_tests() {
+  local test output
+  for test in \
+    client::tests::model_aware_same_model_request_keeps_host_declared_route_limits \
+    client::tests::rebinding_the_same_model_keeps_host_declared_route_limits; do
+    output=$( cd "$CODEWHALE" && cargo test -p codewhale-tui --lib --locked \
+      "$test" -- --exact --test-threads=1 2>&1 ) || { printf '%s\n' "$output"; return 1; }
+    if ! grep -q '1 passed' <<<"$output"; then
+      printf '%s\n' "$output"
+      red "❌ pinned test $test did not run (renamed or deleted?)"
+      return 1
+    fi
+  done
+}
+run_pinned_client_route_tests || fail=1
 ( cd "$CODEWHALE" && cargo test -p codewhale-tui --lib --locked --features benchmark-eval-controls forkguard_benchmark_ -- --test-threads=1 ) || fail=1
 # The #148 todo schema tests are not forkguard_-named, so the filters
 # above never select them; `cargo test <filter>` also exits 0 on zero
