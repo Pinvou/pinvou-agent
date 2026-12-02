@@ -141,7 +141,13 @@ def verify_manifest_binding(receipts, row_runs):
         manifest = path.parent / "manifest.json"
         if not manifest.is_file():
             continue
-        declared = json.loads(manifest.read_text(encoding="utf-8")).get("run_id")
+        try:
+            declared = json.loads(manifest.read_text(encoding="utf-8")).get("run_id")
+        except (OSError, ValueError, AttributeError) as error:
+            # manifest 存在但不可读/非 JSON/非对象：绑定核验无法进行，与其
+            # 让校准带着裸 traceback 死掉，不如指名道姓地失败（缺 run_id
+            # 的历史档案仍按 docstring 语义跳过）。
+            raise SystemExit(f"unreadable run manifest beside receipts: {manifest}: {error}") from error
         if declared:
             manifest_runs.add(declared)
     bound_rows = {value for value in row_runs if value is not None}

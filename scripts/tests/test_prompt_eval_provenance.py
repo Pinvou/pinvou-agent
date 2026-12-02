@@ -25,6 +25,8 @@ def load(name, filename):
 community = load("provenance_community", "eval-prompt-community.py")
 repair = load("provenance_repair", "eval-prompt-repair.py")
 suite = load("provenance_suite", "eval-prompt-suite.py")
+model_proxy = load("provenance_model_proxy", "prompt_eval_model_proxy.py")
+provenance = community.provenance
 
 
 def adapter_bindings():
@@ -78,7 +80,10 @@ class RepairGenerationTests(unittest.TestCase):
                                    baseline=binary, candidate=binary, credential_cli=binary,
                                    xvfb=binary, model_id="fixture", model_alias="fixture",
                                    repetitions=1, cases="code_consult")
-            proxy = SimpleNamespace(settings=settings, wire_shapes=[], close=Mock())
+            proxy = SimpleNamespace(settings=settings, wire_shapes=[], close=Mock(),
+                                    model_identity={"id": "fixture", "model": "no-provider",
+                                                    "preset": None, "base_url": "http://127.0.0.1:1",
+                                                    "endpoint_mode": None, "credential_ref": None})
             process = SimpleNamespace(stdout=json.dumps({"status": "Completed",
                                       "assistant_text": "100元折扣20%，应付80元"}), stderr="", returncode=0)
             with patch.object(repair.cases.api, "__file__", str(api)), \
@@ -123,7 +128,7 @@ class RunBindingAndSettingsFreezeTests(unittest.TestCase):
     - wrapper 的 extension-manifest 检查+写入发生在 run.lock 所有权段内。
     """
 
-    def fixture(self, root):
+    def fixture(self, root, model_identity=None):
         template = root / "template"
         template.mkdir()
         profile = {"id": "fixture", "model": "no-provider", "base_url": "http://127.0.0.1:1"}
@@ -137,7 +142,12 @@ class RunBindingAndSettingsFreezeTests(unittest.TestCase):
                                baseline=binary, candidate=binary, credential_cli=binary,
                                xvfb=binary, model_id="fixture", model_alias="fixture",
                                repetitions=1, cases="code_consult")
-        proxy = SimpleNamespace(settings=settings, wire_shapes=[], close=Mock())
+        if model_identity is None:
+            model_identity = {"id": "fixture", "model": "no-provider",
+                              "preset": None, "base_url": "http://127.0.0.1:1",
+                              "endpoint_mode": None, "credential_ref": None}
+        proxy = SimpleNamespace(settings=settings, wire_shapes=[], close=Mock(),
+                                model_identity=model_identity)
         process = SimpleNamespace(stdout=json.dumps({"status": "Completed",
                                   "assistant_text": "100元折扣20%，应付80元"}), stderr="", returncode=0)
         return args, proxy, process, api
@@ -189,12 +199,36 @@ class RunBindingAndSettingsFreezeTests(unittest.TestCase):
             first, rows = self.manifest_and_rows(args.output)
             receipt_bytes = (args.output / "results.jsonl").read_bytes()
             # profile 经 credential CLI 活设置解析（非 home 模板）：端点漂移后
-            # resume 静默混行是真实花费风险。manifest 等值核对必须拒绝。
-            proxy.settings["advanced"]["saved_models"][0]["base_url"] = "http://127.0.0.1:9"
+            # resume 静默混行是真实花费风险。指纹只吃代理解析出的稳定身份
+            # （路由口径字段），身份漂移必须被 manifest 等值核对拒绝——而
+            # 代理运行期的 api_key/base_url 覆写不得影响指纹。
+            proxy.model_identity["base_url"] = "http://127.0.0.1:9"
             with self.assertRaisesRegex(ValueError, "resume requires identical protocol"):
                 self.run_stubbed(args, proxy, process, api)
             self.assertEqual((args.output / "results.jsonl").read_bytes(), receipt_bytes,
                              "被拒绝的 resume 不得追加任何回执行")
+
+    def test_resume_accepts_a_fresh_proxy_with_the_same_identity(self):
+        # r1 修复（评审 M1）：指纹此前包含代理每进程铸造的能力令牌，任何
+        # 跨进程 resume 都必然失败。真实缺陷面即「新进程重建代理」：此处以
+        # 一个全新的 ModelProxy 桩（不同 settings 对象、相同身份）续跑，
+        # manifest 等值核对必须通过并复用已铸 run_id。
+        with isolated_repair_adapter(), tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            args, proxy, process, api = self.fixture(root)
+            self.run_stubbed(args, proxy, process, api)
+            first, rows = self.manifest_and_rows(args.output)
+            fresh_proxy = SimpleNamespace(
+                settings=json.loads(json.dumps(proxy.settings)),
+                wire_shapes=[], close=Mock(),
+                model_identity=dict(proxy.model_identity))
+            self.assertIsNot(fresh_proxy, proxy)
+            self.assertIsNot(fresh_proxy.settings, proxy.settings)
+            self.assertEqual(fresh_proxy.model_identity, proxy.model_identity)
+            self.run_stubbed(args, fresh_proxy, process, api)
+            second, second_rows = self.manifest_and_rows(args.output)
+            self.assertEqual(second["run_id"], first["run_id"])
+            self.assertEqual({row["run_id"] for row in second_rows}, {first["run_id"]})
 
     def test_extension_manifest_is_registered_inside_the_run_lock(self):
         # A) 登记时序（round-14 评审 P3）：登记移入 _run_locked 全部核验之后——
@@ -310,6 +344,72 @@ class RunBindingAndSettingsFreezeTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "missing run_id"):
                 self.run_stubbed(args, proxy, process, api)
             self.assertEqual((args.output / "manifest.json").read_bytes(), manifest_bytes)
+
+
+class ModelIdentityStabilityTests(unittest.TestCase):
+    """真实 ModelProxy 双实例身份稳定性（评审 r1 M1 的缺陷面即「新进程重建
+    代理」）：身份只含活设置的路由口径字段，不含每进程能力令牌，因此同配
+    置跨实例（≈跨进程）同指纹；上游 base_url 漂移改变指纹；凭据值绝不入
+    指纹。"""
+
+    def _template(self, root, base_url="http://127.0.0.1:9"):
+        template = root / "template"
+        template.mkdir(parents=True, exist_ok=True)
+        profile = {"id": "m", "model": "test-model", "preset": "custom",
+                   "base_url": base_url,
+                   "credential_ref": {"kind": "keyring", "id": "k1"}}
+        settings = {"advanced": {"saved_models": [profile]}}
+        (template / "settings.json").write_text(json.dumps(settings), encoding="utf-8")
+        cli = root / "credential-cli"
+        cli.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json\nprint(json.dumps({'api_key': 'secret-do-not-hash'}))\n",
+            encoding="utf-8")
+        cli.chmod(0o755)
+        return template, cli
+
+    def test_two_fresh_proxies_share_one_identity_and_hash(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            template, cli = self._template(root)
+            first = model_proxy.ModelProxy(cli, template, "m")
+            try:
+                second = model_proxy.ModelProxy(cli, template, "m")
+                try:
+                    self.assertEqual(second.model_identity, first.model_identity)
+                    self.assertEqual(
+                        provenance.model_profile_hash(first.model_identity),
+                        provenance.model_profile_hash(second.model_identity))
+                finally:
+                    second.close()
+            finally:
+                first.close()
+            # The identity captures the upstream routing fields and neither
+            # the credential value the CLI returned nor any per-instance
+            # runtime state (the capability token minted per proxy).
+            identity = first.model_identity
+            self.assertEqual(identity["id"], "m")
+            self.assertEqual(identity["base_url"], "http://127.0.0.1:9")
+            self.assertNotIn("secret-do-not-hash", json.dumps(identity))
+            capability = getattr(first, "_capability")
+            self.assertNotIn(capability, json.dumps(identity))
+
+    def test_upstream_endpoint_drift_changes_the_fingerprint(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            template, cli = self._template(root)
+            first = model_proxy.ModelProxy(cli, template, "m")
+            try:
+                before = provenance.model_profile_hash(first.model_identity)
+            finally:
+                first.close()
+            self._template(root, base_url="http://127.0.0.1:10")
+            second = model_proxy.ModelProxy(cli, template, "m")
+            try:
+                after = provenance.model_profile_hash(second.model_identity)
+            finally:
+                second.close()
+            self.assertNotEqual(before, after)
 
 
 if __name__ == "__main__":

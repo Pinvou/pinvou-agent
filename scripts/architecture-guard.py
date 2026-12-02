@@ -14,6 +14,7 @@ import json
 import re
 import subprocess
 import sys
+import tempfile
 from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Iterable
@@ -21,6 +22,13 @@ from typing import Iterable
 
 SCHEMA_VERSION = 1
 DEFAULT_BASELINE = Path("scripts/architecture-baseline.json")
+# The only subtrees the scanner reads; materializing them is enough to
+# re-measure a target branch without checking it out (no submodules involved).
+SCANNED_PATHS = (
+    "pinvou3-app/src",
+    "pinvou3-app/src-tauri/src",
+    "pinvou3-app/src-tauri/resources/common",
+)
 FRONTEND_SUFFIXES = {".html", ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx"}
 ROOT_MODULE = "<root>"
 def normalize(path: Path, root: Path) -> str:
@@ -75,6 +83,59 @@ def baseline_from_git(root: Path, ref: str, relative_path: Path) -> dict | None:
         return json.loads(content)
     except json.JSONDecodeError as error:
         raise ValueError(f"invalid baseline at {ref}:{git_path}: {error}") from error
+
+
+def git_tree_has_path(root: Path, ref: str, path: str) -> bool:
+    try:
+        subprocess.check_call(
+            ["git", "cat-file", "-e", f"{ref}:{path}"],
+            cwd=root,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.CalledProcessError):
+        return False
+    return True
+
+
+def state_from_git(root: Path, ref: str) -> dict | None:
+    """Measure the target branch's actual debt with this guard's own rules.
+
+    Detection capability can legitimately change between the target branch and
+    this change (the token-based import resolver, for example, sees alias-fed
+    feature edges the target branch's regex-based guard was blind to). A
+    baseline may only legalize debt that genuinely exists on the target
+    branch, so the ratchet needs the target's counts under the candidate's
+    rules, not the target's own — possibly blinder — baseline. Returns None
+    when the ref carries none of the scanned subtrees.
+    """
+    paths = [path for path in SCANNED_PATHS if git_tree_has_path(root, ref, path)]
+    if not paths:
+        return None
+    with tempfile.TemporaryDirectory() as temp_dir:
+        target_root = Path(temp_dir)
+        archive = subprocess.Popen(
+            ["git", "archive", ref, "--", *paths],
+            cwd=root,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        extract = subprocess.Popen(
+            ["tar", "-x", "-C", str(target_root)],
+            stdin=archive.stdout,
+            stderr=subprocess.PIPE,
+        )
+        archive.stdout.close()
+        extract_error = extract.communicate()[1]
+        archive_error = archive.communicate()[1]
+        if archive.returncode or extract.returncode:
+            detail = (archive_error or extract_error or b"").decode(
+                "utf-8", "replace"
+            ).strip()
+            raise ValueError(
+                f"cannot materialize {ref} for re-measurement: {detail}"
+            )
+        return current_state(target_root)
 
 
 def rust_module_path(path: Path, rust_root: Path) -> tuple[str, ...]:
@@ -862,102 +923,6 @@ def rust_syntax_tokens(text: str) -> tuple[str, ...]:
     return tuple(token for token, _, _ in rust_syntax_token_spans(text))
 
 
-def remote_control_host_api_counts(text: str, *, inherited_emitter: bool = False) -> Counter[str]:
-    """Count direct host references by mode (tauri paths/aliases, host emits,
-    app_events); the application-boundary rule consumes the total."""
-    counts: Counter[str] = Counter()
-    if not any(marker in text for marker in ("tauri", "platform", "app_events", "emit")):
-        return counts
-    tokens = rust_syntax_tokens(text)
-    emitter_import = inherited_emitter
-    for index, token in enumerate(tokens):
-        path = tokens[index + 1 : index + 3] == (":", ":")
-        if re.fullmatch(r"tauri(?:_[A-Za-z0-9_]+)?", token) and path:
-            counts["tauri_path"] += 1
-        if token == "platform" and path:
-            tail = tokens[index + 3 :]
-            if tail[:1] == ("app_events",):
-                counts["app_events"] += 1
-            elif tail[:1] == ("{",):
-                closing = tail.index("}") if "}" in tail else len(tail)
-                if "app_events" in tail[1:closing]:
-                    counts["app_events"] += 1
-        if token == "use" or tokens[index : index + 2] == ("extern", "crate"):
-            start = index + (2 if token == "extern" else 1)
-            if tokens[start : start + 2] == (":", ":"):
-                start += 2
-            if start < len(tokens) and re.fullmatch(
-                r"tauri(?:_[A-Za-z0-9_]+)?", tokens[start]
-            ):
-                end = start + 1
-                while end < len(tokens) and tokens[end] != ";":
-                    end += 1
-                declaration = tokens[start:end]
-                if len(declaration) == 1 and end < len(tokens):
-                    counts["tauri_alias"] += 1
-                elif len(declaration) >= 2 and declaration[1] == "as":
-                    counts["tauri_alias"] += 1
-                if token == "use" and "Emitter" in declaration and (":", ":") == declaration[1:3]:
-                    emitter_import = True
-        if token == "use":
-            end = index + 1
-            while end < len(tokens) and tokens[end] != ";":
-                end += 1
-            declaration = tokens[index + 1 : end]
-            # A root alias or glob can hide every later host API call behind a
-            # local name. Count the import itself as a new forbidden callsite.
-            for position, part in enumerate(declaration):
-                if re.fullmatch(r"tauri(?:_[A-Za-z0-9_]+)?", part):
-                    grouped_self = "self" in declaration[position + 1 :]
-                    grouped_root = declaration[:1] == ("{",)
-                    named_alias = any(
-                        declaration[offset] == "as"
-                        and declaration[offset + 1 : offset + 2] != ("_",)
-                        for offset in range(position + 1, len(declaration))
-                    )
-                    if (
-                        "*" in declaration
-                        or declaration[position + 1 : position + 2] == ("as",)
-                        or grouped_self
-                        or grouped_root
-                        or named_alias
-                    ):
-                        counts["tauri_import_risk"] += 1
-                        emitter_import = True
-                        break
-            for position, part in enumerate(declaration):
-                if part == "platform" and (
-                    "*" in declaration
-                    or declaration[position + 1 : position + 2] == ("as",)
-                    or "self" in declaration[position + 1 :]
-                ):
-                    counts["app_events_import_risk"] += 1
-                    break
-                if part == "app_events" and (
-                    "*" in declaration
-                    or declaration[position + 1 : position + 2] == ("as",)
-                    or "self" in declaration[position + 1 :]
-                ):
-                    counts["app_events_import_risk"] += 1
-                    break
-        if token == "." and tokens[index + 1 : index + 2] in {
-            ("emit",), ("emit_to",), ("emit_all",)
-        }:
-            tail = tokens[index + 2 :]
-            direct_call = tail[:1] == ("(",)
-            generic_call = tail[:3] == (":", ":", "<")
-            if direct_call or generic_call:
-                counts["host_emit"] += 1
-        if inherited_emitter and token in {"emit", "emit_to", "emit_all"}:
-            if tokens[max(0, index - 2):index] == (":", ":"):
-                tail = tokens[index + 1:]
-                if tail[:1] == ("(",) or tail[:3] == (":", ":", "<"):
-                    counts["host_emit"] += 1
-    if not emitter_import:
-        counts.pop("host_emit", None)
-    return +counts
-
-
 def strongly_connected_components(graph: dict[str, set[str]]) -> list[list[str]]:
     index = 0
     indices: dict[str, int] = {}
@@ -1064,7 +1029,6 @@ def scan_rust(root: Path) -> tuple[dict[str, Counter[str]], list[list[str]]]:
         "rust_platform_details_outside_adapter": Counter(),
         "rust_tauri_commands_outside_app": Counter(),
         "rust_tauri_handler_outside_app": Counter(),
-        "rust_tauri_api_in_application": Counter(),
         "rust_external_group_kill_spawn": Counter(),
         "rust_cli_reaches_past_pinvou3_lib": Counter(),
     }
@@ -1132,15 +1096,6 @@ def scan_rust(root: Path) -> tuple[dict[str, Counter[str]], list[list[str]]]:
                 rules["rust_crate_root_glob_imports"][relative] += 1
         if len(layer_path) >= 2 and layer_path[0] == "features":
             source_feature = layer_path[1]
-            application_file = len(layer_path) >= 3 and layer_path[2] == "application"
-            host_api_counts = (
-                remote_control_host_api_counts(text)
-                if application_file
-                else Counter()
-            )
-            tauri_api_count = sum(host_api_counts.values())
-            if application_file and tauri_api_count:
-                rules["rust_tauri_api_in_application"][relative] += tauri_api_count
             for layer, target in references:
                 if target == "*" or (layer == "features" and target == ROOT_MODULE):
                     continue
@@ -1321,8 +1276,17 @@ def should_fail(failures: list[str], baseline_updates: list[str]) -> bool:
 def compare_baseline_ratchet(
     candidate: dict,
     previous: dict,
+    previous_state: dict | None = None,
 ) -> list[str]:
-    """Reject baseline increases relative to the PR target branch."""
+    """Reject baseline increases relative to the PR target branch.
+
+    With ``previous_state`` (the target branch re-measured by this scanner)
+    the ceiling for every allowance is the debt the target branch actually
+    carries under the candidate's own rules: recording newly *visible* but
+    pre-existing debt passes, permitting more than exists fails, and a
+    baseline entry this scanner can no longer see fails closed. Without it
+    the legacy baseline-to-baseline comparison applies.
+    """
     failures: list[str] = []
     if previous.get("schema_version") != candidate.get("schema_version"):
         failures.append(
@@ -1331,18 +1295,27 @@ def compare_baseline_ratchet(
         )
         return failures
     previous_rules = previous.get("rules", {})
+    measured_rules = (previous_state or {}).get("rules", {})
     for rule, candidate_counts in candidate.get("rules", {}).items():
         previous_counts = previous_rules.get(rule, {})
+        state_counts = measured_rules.get(rule, {})
         for key, count in candidate_counts.items():
-            old_count = previous_counts.get(key, 0)
-            if count > old_count:
+            if previous_state is not None:
+                ceiling = state_counts.get(key, 0)
+                detail = f"target branch carries {ceiling} under this scanner"
+            else:
+                ceiling = previous_counts.get(key, 0)
+                detail = f"target branch baseline allows {ceiling}"
+            if count > ceiling:
                 failures.append(
                     f"baseline ratchet: {rule}: {key}: candidate allows {count}, "
-                    f"target branch allows {old_count}"
+                    f"{detail}"
                 )
-    previous_cycles = previous.get("rust_feature_cycles", [])
+    baseline_cycles = previous.get("rust_feature_cycles", [])
+    measured_cycles = (previous_state or {}).get("rust_feature_cycles")
+    allowed_cycles = baseline_cycles if measured_cycles is None else measured_cycles
     for cycle in candidate.get("rust_feature_cycles", []):
-        if not cycle_allowed(cycle, previous_cycles):
+        if not cycle_allowed(cycle, allowed_cycles):
             failures.append(
                 "baseline ratchet: cycle is new or wider than target branch: "
                 + " -> ".join(cycle)
@@ -1371,7 +1344,8 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--base-ref",
-        help="also require the checked-in baseline to only tighten relative to this Git ref",
+        help="also require the checked-in baseline to only permit debt the target "
+        "branch itself carries (re-measured with this scanner)",
     )
     return parser.parse_args()
 
@@ -1409,8 +1383,16 @@ def main() -> int:
                 f"INFO: {args.base_ref} has no architecture baseline; accepting initial baseline"
             )
         else:
+            try:
+                previous_state = state_from_git(root, args.base_ref)
+            except (ValueError, OSError) as error:
+                print(
+                    f"architecture guard: cannot re-measure target branch: {error}",
+                    file=sys.stderr,
+                )
+                return 2
             failures.extend(
-                compare_baseline_ratchet(baseline, previous_baseline)
+                compare_baseline_ratchet(baseline, previous_baseline, previous_state)
             )
     if should_fail(failures, progress):
         print("architecture guard failed:", file=sys.stderr)

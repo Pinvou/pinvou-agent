@@ -109,7 +109,8 @@ The Linux Rust jobs prepare disk with `scripts/ci-rust-disk.py`, which removes
 only the unused preinstalled SDK directories (Android, .NET, Haskell/ghcup,
 Julia by default; optionally the hostedtoolcache and browser bundles with
 `--aggressive`) on disposable GitHub-hosted Linux runners; it refuses
-self-hosted runners, redirected paths, and an undersized disk
+deletion on self-hosted runners (which may pass a read-only floor check with
+`--check-only`), redirected paths, and an undersized disk
 (`--min-free-gib`, default 12). The pr-check rust-test job calls it before the
 swap file and caches land with a 24 GiB floor, again before the cache restore,
 and again after it (12 GiB floor); the release build jobs run the same
