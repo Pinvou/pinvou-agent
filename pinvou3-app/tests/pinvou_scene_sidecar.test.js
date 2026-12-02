@@ -11,24 +11,18 @@ const webBridgeSource = fs.readFileSync(path.join(__dirname, '..', 'src', 'platf
   // normalizePinvouScene 已随 dead-code dedup 移入共享 payload；正则 pin 需把 payload 一并纳入。
   fs.readFileSync(path.join(__dirname, '..', 'src', 'shared', 'bridge-shared-helpers.js'), 'utf8');
 const sessionsRustSource = fs.readFileSync(path.join(__dirname, '..', 'src-tauri', 'src', 'app', 'commands', 'sessions.rs'), 'utf8');
-// The tauri persona/review loaders live in the shared base since the
-// lane-merge residual wave (the protocol map still pins those invokes to the
-// sessions domain).
+
+// #701 T0-e 换装（上游 ef98a715e 同面）：persona/review 旁路装载器已合并进共享
+// 基座（T0-b），两个宿主经簇前向器委托；本段按上游形态钉委托 + 执行共享本体。
 const tauriSessionsSource = fs.readFileSync(path.join(__dirname, '..', 'src', 'platform', 'tauri', 'bridge', 'sessions.js'), 'utf8');
 const sharedBaseSource = fs.readFileSync(path.join(__dirname, '..', 'src', 'shared', 'bridge-shared-helpers.js'), 'utf8');
 
-// 提取两个 bridge 里真实的 normalizePinvouScene 白名单正则源码，供测试复用，
-// 保证 sidecar 记录路径走的是源码里的白名单，而不是各自 mock 的宽松实现。
-function extractNormalizeSceneRegex(source) {
-  const match = source.match(/return\s*(\/\^.*?\/)\.test\(scene\)/);
-  if (!match) throw new Error('normalizePinvouScene 正则未找到');
-  return match[1];
+function extractSidecarReporters(source) {
+  const match = source.match(
+    /function reportSidecarReadFailure\(kind, sid, error\) \{[\s\S]*?function reportSidecarWriteFailure\(kind, sid, error\) \{[\s\S]*?\n {2}\}\n/,
+  );
+  return match ? match[0] : '';
 }
-const tauriNormalizeSceneRegexSource = extractNormalizeSceneRegex(tauriBridgeSource);
-const webNormalizeSceneRegexSource = extractNormalizeSceneRegex(webBridgeSource);
-// eval 出真正的 RegExp 对象（源码里就是字面量正则）
-const tauriNormalizeSceneRegex = eval(tauriNormalizeSceneRegexSource);
-
 // The scene sidecar sync block (the two reporting helpers plus the sync function) is
 // extracted verbatim from the source: it is used both for a byte-for-byte comparison
 // across the two hosts and for actually executing the failure paths in a sandbox.
@@ -76,15 +70,9 @@ async function runSceneSync(block, { readFails = false, saveFails = false } = {}
 // across the bare await in the session-switch path. The reporting helpers live
 // before the scene block, outside the steered span, so they are extracted too and
 // the sandbox executes the real reporter wording rather than mirrored stubs.
-function extractSidecarReporters(source) {
-  const match = source.match(
-    /function reportSidecarReadFailure\(kind, sid, error\) \{[\s\S]*?function reportSidecarWriteFailure\(kind, sid, error\) \{[\s\S]*?\n {2}\}\n/,
-  );
-  return match ? match[0] : '';
-}
 function extractSteeredSyncBlock(source) {
   const match = source.match(
-    /const STEERED_MESSAGES_STORAGE_PREFIX[\s\S]*?async function syncSteeredMessagesForSession\(sid\) \{[\s\S]*?\n {2}\}\n/,
+    /(?:const|var) STEERED_MESSAGES_STORAGE_PREFIX[\s\S]*?async function syncSteeredMessagesForSession\(sid\) \{[\s\S]*?\n {2}\}\n/,
   );
   return match ? match[0] : '';
 }
@@ -114,16 +102,8 @@ async function runSteeredSync(reporters, block, { readFails = false, saveFails =
     return { value: null, warnings, threw: String(error) };
   }
 }
-
-// Persona events and pinvou reviews have no local migration cache, but the
-// backend now fails a corrupt sidecar explicitly (missing stays []). The
-// loaders must degrade to [] exactly as before, just not silently. The
-// lane-merge residual wave relocated both loader bodies into the shared base
-// (bridge-shared-helpers.js) and both hosts delegate; extract and execute the
-// shared bodies verbatim like the scene/steered blocks, with the real tauri
-// reporters, and pin the two hosts' delegation to their cluster instances.
-function extractSharedPersonaReviewLoaders(source) {
-  const match = source.match(
+function extractSharedPersonaReviewLoaders(src) {
+  const match = src.match(
     /async function loadPersonaEventsForSession\(sid\) \{[\s\S]*?async function loadPinvouReviewsForSession\(sid\) \{[\s\S]*?return \[\];\n *\}\n *\}\n/,
   );
   return match ? match[0] : '';
@@ -150,6 +130,40 @@ async function runPersonaReviewLoaders(reporters, block, { readFails = false } =
     warnings,
   };
 }
+
+
+function callbackDependencyList(sourceText, callbackName) {
+  const start = sourceText.indexOf(`const ${callbackName} = useCallback(`);
+  if (start < 0) return null;
+  const tail = sourceText.slice(start);
+  const match = tail.match(/\}, \[([^\]]*)\]\);/);
+  return match ? match[1].split(',').map(value => value.trim()).filter(Boolean) : null;
+}
+
+const dispatchChatMessageDependencies = callbackDependencyList(chatViewSource, 'dispatchChatMessage');
+const requiredDispatchChatMessageDependencies = [
+  'activeSessionId',
+  'dataVisualizationSceneActive',
+  'documentWritingSceneActive',
+  'hasReadyAttachment',
+  'personalWorkbenchSceneActive',
+  'pptDesignSceneActive',
+  'sessionMentionEnabled',
+  't',
+  'visualPosterSceneActive',
+];
+
+// 提取两个 bridge 里真实的 normalizePinvouScene 白名单正则源码，供测试复用，
+// 保证 sidecar 记录路径走的是源码里的白名单，而不是各自 mock 的宽松实现。
+function extractNormalizeSceneRegex(source) {
+  const match = source.match(/return\s*(\/\^.*?\/)\.test\(scene\)/);
+  if (!match) throw new Error('normalizePinvouScene 正则未找到');
+  return match[1];
+}
+const tauriNormalizeSceneRegexSource = extractNormalizeSceneRegex(tauriBridgeSource);
+const webNormalizeSceneRegexSource = extractNormalizeSceneRegex(webBridgeSource);
+// eval 出真正的 RegExp 对象（源码里就是字面量正则）
+const tauriNormalizeSceneRegex = eval(tauriNormalizeSceneRegexSource);
 
 function createFeature(options = {}) {
   const sandbox = {
@@ -229,8 +243,24 @@ function rec(name, pass, detail = '') {
   console.log(`${pass ? '✅' : '❌'} ${name}${detail ? '  ' + detail : ''}`);
 }
 
-// eslint-disable-next-line unicorn/prefer-top-level-await -- smoke script keeps its existing async main() structure
+// eslint-disable-next-line unicorn/prefer-top-level-await -- CommonJS 脚本直跑（package.json 无 type:module），无法使用顶层 await；catch 兜底承担清理与退出码语义
 (async () => {
+  for (const failChat of [false, true]) {
+    const { feature, state, sceneEvents } = createFeature({ failChat });
+    let rejected = false;
+    try {
+      await feature.doSendFor('s1', 'PPT payload', '季度汇报', [], { pinvouScene: 'design:ppt' }, false, true);
+    } catch {
+      rejected = true;
+    }
+    rec(`PPT 发送${failChat ? '准入失败不写入' : '成功保留'}场景 sidecar`,
+      rejected === failChat && (failChat
+        ? sceneEvents.length === 0 && state.messages.length === 0
+        : sceneEvents.length === 1 && sceneEvents[0].scene === 'design:ppt' &&
+          state.chatItems.some(item => item.type === 'user' && item.pinvouScene === 'design:ppt')),
+      JSON.stringify({ rejected, sceneEvents }));
+  }
+
   {
     const { feature, state, invokes, sceneEvents } = createFeature();
     await feature.doSendFor('s1', '模型 payload', '用户可见文本', [], { pinvouScene: 'work:document-writing' }, false, true);
@@ -380,55 +410,17 @@ function rec(name, pass, detail = '') {
       // The scene prompt is built from the mention-stripped body (the
       // injection block is a machine contract, re-prepended onto
       // pinvouPayloadText instead of sandwiching inside scene boilerplate).
-      /const scenePrompt = sceneBody \|\| t\.uiChatScenes\.attachmentPrompt;/.test(chatViewSource) &&
-      /\}, \[activeSessionId, dataVisualizationSceneActive, documentWritingSceneActive, hasReadyAttachment, personalWorkbenchSceneActive, pptDesignSceneActive, sessionMentionEnabled, t, visualPosterSceneActive\]\);/.test(chatViewSource),
-    'ChatView sendChatMessage contract');
-
-  // The real source of both bridges is extracted and executed rather than shape-matching
-  // the catch: shape assertions cannot tell "migration write inside the try" from
-  // "outside the try", and the latter would let a write failure escape to the bare-await
-  // switchToSessionInternal, escalating a decorative tag's write failure into the whole
-  // session failing to open.
-  const tauriSceneSync = extractSceneSyncBlock(tauriBridgeSource);
-  const webSceneSync = extractSceneSyncBlock(webBridgeSource);
-  rec('scene sidecar 同步在两个宿主上逐字节同一，避免二次漂移',
-    tauriSceneSync !== '' && tauriSceneSync === webSceneSync,
-    'tauri/web scene sidecar sync must stay byte-identical');
-
-  for (const [host, block] of [['tauri', tauriSceneSync], ['web', webSceneSync]]) {
-    const read = await runSceneSync(block, { readFails: true });
-    rec(`${host}: scene sidecar 读失败时上报后降级到本地缓存`,
-      !read.threw && JSON.stringify(read.value) === JSON.stringify(CACHED_SCENE_EVENTS) &&
-        read.warnings.some(text => text.includes('read failed')),
-      JSON.stringify(read));
-    const write = await runSceneSync(block, { saveFails: true });
-    rec(`${host}: scene sidecar 迁移写失败时上报后降级，绝不抛给会话切换`,
-      !write.threw && JSON.stringify(write.value) === JSON.stringify(CACHED_SCENE_EVENTS) &&
-        write.warnings.some(text => text.includes('migration write failed')),
-      JSON.stringify(write));
-  }
-
-  const tauriSteeredSync = extractSteeredSyncBlock(tauriBridgeSource);
-  const tauriSidecarReporters = extractSidecarReporters(tauriBridgeSource);
-  rec('steered sidecar 同步块与上报助手存在于 tauri 桥源码',
-    tauriSteeredSync !== '' && tauriSidecarReporters !== '',
-    'tauri steered sidecar block + reporters');
-  {
-    const cached = [{ pos: 3, text: '调整一下' }];
-    const read = await runSteeredSync(tauriSidecarReporters, tauriSteeredSync, { readFails: true, cachedEvents: cached });
-    rec('tauri: steered 读失败时上报后降级到本地缓存',
-      !read.threw && JSON.stringify(read.value) === JSON.stringify(cached) &&
-        read.warnings.some(text => text.includes('read failed')),
-      JSON.stringify(read));
-    const write = await runSteeredSync(tauriSidecarReporters, tauriSteeredSync, { saveFails: true, cachedEvents: cached });
-    rec('tauri: steered 迁移写失败时上报后降级，绝不抛给会话切换',
-      !write.threw && JSON.stringify(write.value) === JSON.stringify(cached) &&
-        write.warnings.some(text => text.includes('migration write failed')),
-      JSON.stringify(write));
-  }
+      /const scenePrompt = markSceneComposerBody\(sceneBody, t\.uiChatScenes\.attachmentPrompt\);/.test(chatViewSource) &&
+      requiredDispatchChatMessageDependencies.every(value => dispatchChatMessageDependencies?.includes(value)),
+    JSON.stringify({
+      contract: 'ChatView sendChatMessage dependencies',
+      actual: dispatchChatMessageDependencies,
+      required: requiredDispatchChatMessageDependencies,
+    }));
 
   // Persona/review sidecars have no local cache: read failure must report and
   // degrade to [] (never throw across the bare await in the switch path).
+  const tauriSidecarReporters = extractSidecarReporters(tauriBridgeSource);
   const sharedPersonaReviewLoaders = extractSharedPersonaReviewLoaders(sharedBaseSource);
   rec('persona/review sidecar 读取助手已合并进共享基座，两个宿主均委托同一实现',
     sharedPersonaReviewLoaders !== '' &&
@@ -461,6 +453,52 @@ function rec(name, pass, detail = '') {
       /pub async fn save_session_pinvou_scene_events/.test(sessionsRustSource) &&
       /pub async fn get_session_pinvou_scene_events/.test(sessionsRustSource),
     'shared session scene sidecar contract');
+
+  // The real source of both bridges is extracted and executed rather than shape-matching
+  // the catch: shape assertions cannot tell "migration write inside the try" from
+  // "outside the try", and the latter would let a write failure escape to the bare-await
+  // switchToSessionInternal, escalating a decorative tag's write failure into the whole
+  // session failing to open.
+  const tauriSceneSync = extractSceneSyncBlock(tauriBridgeSource);
+  const webSceneSync = extractSceneSyncBlock(webBridgeSource);
+  rec('scene sidecar 同步在两个宿主上逐字节同一，避免二次漂移',
+    tauriSceneSync !== '' && tauriSceneSync === webSceneSync,
+    'tauri/web scene sidecar sync must stay byte-identical');
+
+  for (const [host, block] of [['tauri', tauriSceneSync], ['web', webSceneSync]]) {
+    const read = await runSceneSync(block, { readFails: true });
+    rec(`${host}: scene sidecar 读失败时上报后降级到本地缓存`,
+      !read.threw && JSON.stringify(read.value) === JSON.stringify(CACHED_SCENE_EVENTS) &&
+        read.warnings.some(text => text.includes('read failed')),
+      JSON.stringify(read));
+    const write = await runSceneSync(block, { saveFails: true });
+    rec(`${host}: scene sidecar 迁移写失败时上报后降级，绝不抛给会话切换`,
+      !write.threw && JSON.stringify(write.value) === JSON.stringify(CACHED_SCENE_EVENTS) &&
+        write.warnings.some(text => text.includes('migration write failed')),
+      JSON.stringify(write));
+  }
+
+  {
+    // Steered sidecar（仅 tauri 宿主）走同一套读/迁移写失败路径：执行真实源码块
+    // 而不是镜像桩，钉住上报措辞与「绝不抛给会话切换」的降级契约。
+    const steeredReporters = extractSidecarReporters(tauriBridgeSource);
+    const steeredBlock = extractSteeredSyncBlock(tauriBridgeSource);
+    const cached = [{ pos: 2, text: 'steered-2' }];
+    const ok = await runSteeredSync(steeredReporters, steeredBlock, { cachedEvents: cached });
+    rec('tauri: steered sidecar 远端为空时保留本地迁移缓存且不上报',
+      !ok.threw && JSON.stringify(ok.value) === JSON.stringify(cached) && ok.warnings.length === 0,
+      JSON.stringify(ok));
+    const read = await runSteeredSync(steeredReporters, steeredBlock, { readFails: true, cachedEvents: cached });
+    rec('tauri: steered sidecar 读失败时上报后降级到本地缓存',
+      !read.threw && JSON.stringify(read.value) === JSON.stringify(cached) &&
+        read.warnings.some(text => text.includes('steered messages read failed')),
+      JSON.stringify(read));
+    const write = await runSteeredSync(steeredReporters, steeredBlock, { saveFails: true, cachedEvents: cached });
+    rec('tauri: steered sidecar 迁移写失败时上报后降级，绝不抛给会话切换',
+      !write.threw && JSON.stringify(write.value) === JSON.stringify(cached) &&
+        write.warnings.some(text => text.includes('steered messages migration write failed')),
+      JSON.stringify(write));
+  }
 
   rec('三个场景白名单(Tauri/Web/Rust)必须同时登记 work:personal-workbench，否则 sidecar 重载后会丢标签',
     tauriNormalizeSceneRegexSource.includes('work:personal-workbench') &&

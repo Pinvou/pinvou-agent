@@ -316,6 +316,10 @@ const chatViewSource = read('src', 'features', 'chat', 'ChatView.jsx');
   // case builds meta itself, so a ChatView merge-drop stays green here. The
   // funnel hop above the merge (resolve → begin → dispatch argument) is
   // pinned by source anchors in voice_operation_lifecycle.test.mjs.
+  // Official 适配：桌面 chat 对带 voiceOperationId 的发送有两处受理冻结
+  // （sendMessage 入口带 sid 预冻结 + doSendFor 派发受理单参再冻结；上游
+  // #701 已收敛为单调用点，双调用属 T4 reconcile 面），断言按官方双冻结
+  // 形态展开。
   const begins = [];
   const completes = [];
   const { feature, state } = createTauriChat({
@@ -331,7 +335,10 @@ const chatViewSource = read('src', 'features', 'chat', 'ChatView.jsx');
   assert.equal(state.messages.length, 1, 'user 消息必须进入 transcript');
   assert.deepEqual(
     begins,
-    [{ operationId: 'voiceop-e2e', sessionId: 's1' }],
+    [
+      { operationId: 'voiceop-e2e', sessionId: 's1' },
+      { operationId: 'voiceop-e2e', sessionId: undefined },
+    ],
     '桥接层受理门槛必须先冻结语音操作',
   );
   assert.deepEqual(
@@ -460,9 +467,8 @@ const chatViewSource = read('src', 'features', 'chat', 'ChatView.jsx');
 }
 
 // ── ChatView 源码契约 ─────────────────────────────────────────────────
-// dispatch must preserve the three-state protocol: handleSend restores
-// only on false, while the voice task lane distinguishes "restored" (text
-// returned, not accepted) from a genuine acceptance.
+// dispatch 必须保留三态，让语音任务区分已恢复和真正受理；
+// handleSend 仍仅 false 触发恢复，"restored" 不重复恢复。
 assert.match(
   chatViewSource,
   /dispatchResult = await bridge\.chat\.sendMessage\(visibleOutgoing, meta, voiceOwner\);[\s\S]*?return dispatchResult;/,

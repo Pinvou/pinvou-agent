@@ -149,7 +149,16 @@ const expectedProtocolHashes = {
   // shared payload, not in bridge.js's invoke/listen surface.
   // Recomputed for the lane-merge residual wave: persistMessagesFor (the
   // save_session_artifacts + rename_session invokes) joined the shared base.
-  orchestration: '921bb6314f6bfaf67b2d52d9b049055382c134aea391b2109b9ae159aa65c014',
+  // Recomputed for the sync merge (D2 MERGE-3WAY): the A-form sessions facade
+  // extension brings the save_session_artifacts (rebind artifact rebase) and
+  // rename_session (set_title_if_current CAS) invokes into bridge.js; both
+  // commands are registered in the open Rust backend (D1b/D2).
+  // Recomputed for the port-repair lint wave: bridge.js bodies were cleaned up
+  // (var → const/let, shorthand payload keys, binding-less catch, replaceAll,
+  // dead duplicate delegating wrappers removed — the shared base still owns
+  // the implementations via pinvouSharedtauriMain()), so the raw invoke/listen
+  // call text digest shifts; command surface and payload semantics unchanged.
+  orchestration: '1e2608db9b0a4e84238b45335bf280579680975542a52cffd5eea7bd5336d2e9',
   // Recomputed for the shared-helper dedup (see batch note above).
   // Recomputed for the dead-code cleanup: the caller-less openInSystem /
   // openExternalUrl wrappers (open_in_system / open_external_url invokes) were
@@ -278,7 +287,10 @@ const expectedProtocolHashes = {
   // recomputations are combined below. Re-verified on the usage-meter
   // occupancy fix rebased on top: the per-request context_input_tokens
   // consumption rides in the shared payload body, so no lane signature moved.
-  chat: 'ff28e11c9e8a17c95a5425ab18b992517e13411a0553f4577f49dd0e2d2b4705',
+  // Recomputed for the sync merge (D2 MERGE-3WAY): the chat invoke gains the
+  // optional titleText argument (scene-title naming chain adopted from A;
+  // open Rust chat.rs registers title_text per D1b).
+  chat: 'acadd0504d5c9b8324cf4f6e333081daa26b848d551dd1defc0dfcda294794a4',
   // Recomputed for the shared-helper dedup (see batch note above).
   dependencies: 'bcc3fb2ec60c5e80df5ac86bc8b4e14c810aa449d5ee5f4e3bc8ab1f32ffdff3',
   // Recomputed for #445 round-8: exitPlanToYolo accepts an explicit target
@@ -293,7 +305,16 @@ const expectedProtocolHashes = {
   // moved verbatim into bridge-shared-helpers.js, taking their
   // discard_plan / get_mode_state / exit_plan_to_yolo invoke texts with them
   // (now hashed under the shared base). Same command surface.
-  interaction: '89d53712e66ea8577052281a37915a092a58b1763765d4ebccd55ee800920440',
+  // Recomputed for the sync merge (D2 interaction.js PORT-TO-OPEN): the
+  // A-form file lands get_super_permission_status / set_super_permission
+  // (open Rust registered, official-side wiring stripped per disposition) and the
+  // edit_last_turn retryReason metadata field (Rust command ignores unknown
+  // args); shorthand payload keys were normalized, same command set.
+  // Recomputed for the port-repair lint wave: shorthand payload keys
+  // ({ lane: lane } → { lane }, etc.), binding-less catch blocks and
+  // indexOf/includes rewrites inside captured invoke spans shift the raw
+  // digest; command surface unchanged.
+  interaction: '138897068a28079724790c130b91f35038ded2e23cf6396f5caaaa4b1cc76268',
   // Recomputed for the shared-helper dedup (see batch note above).
   knowledge: 'f9e241acb18d04c8d5d7d71b18d3d0350c3264bbc50e896b0f21b0e036286868',
   // memory recomputed for the memory-maintenance feature: organize_memory +
@@ -332,7 +353,15 @@ const expectedProtocolHashes = {
   // Recomputed for the folder-consent revoke: the desktop-only
   // web_access_revoke_host_workspace invoke joined remote-control.js
   // (main-WebView gated, absent from the Web access policy).
-  remoteControl: '13375be842a5dd9a595f120c8b078573d061329d5b44cff7e1eaa271e7d39b0d',
+  // Recomputed for the sync merge (D2 remote-control.js MERGE-3WAY): the
+  // adopted A-form web_access:status listener body (mergeWebAccessEventStatus
+  // + refreshRemoteControlStatus) and normalized payload keys — the
+  // official-side web_access_relay_settings/web_access_set_relay invokes stay stripped.
+  // Recomputed for the port-repair lint wave: shorthand payload keys
+  // ({ requestId: requestId } → { requestId }), binding-less catch and
+  // Array.from/[...]-style rewrites inside the captured listener/invoke spans
+  // shift the raw digest; command surface unchanged.
+  remoteControl: 'fc7ce300cf2a3e961dab31fc8cc927b4ecd8ad5e0e1c334c6756d6f26d17deaf',
   // Recomputed for the shared-helper dedup (see batch note above).
   // Recomputed for the lane-merge wave 3: createScheduledTask
   // (create_scheduled_task), autoCreateScheduledTaskDraft,
@@ -369,7 +398,17 @@ const expectedProtocolHashes = {
   // main's sidecar-helper wave (#596), aux-session surface and the
   // #713/#735/#701 lane merges; the pin below is the extractor's output on
   // the merged bridge/sessions.js (rebase onto main @ 88bff8582).
-  sessions: 'acee7f6975f19302026d6619618aadf8619e51684b271d024aa705e6c1efcd17',
+  // Recomputed for the sync merge (D2 sessions.js MERGE-3WAY): the adopted
+  // A-form hardening lands the rename_session / set_session_pinned /
+  // set_session_archived / set_session_model invokes plus the diagnostic
+  // create_session(setActive:false) — all registered in the open Rust backend;
+  // account_platform_select_session_model and get_session_transcript_revision
+  // stay stripped per disposition.
+  // Recomputed for the port-repair lint wave: shorthand payload keys
+  // ({ id: id } → { id }), .slice() → spread, binding-less catch and the
+  // removal of the byte-duplicate delegating wrappers (implementations stay
+  // in the shared base) shift the raw digest; command surface unchanged.
+  sessions: '3752a3a72dcfa7a53ea10f66ef4e2623e96d6428182212af3091fe6e03caf0c3',
   // Recomputed for the dead-code cleanup: the dead saveSettingsAndRestart
   // wrapper (save_settings_and_restart invoke) was removed — no production
   // caller; the plain saveSettings + restart_app path stays the update route.
@@ -393,7 +432,12 @@ const expectedProtocolHashes = {
   // invoke payload gains `noAuth` (the form's keyless posture suppresses the
   // retained form key and the saved-credential fallback for the automatic
   // probe, same caliber as the two test commands).
-  settings: 'cded938320d66a29d605f1a3c2fb0f880f489409861bfc7c24d741f1c6e67fd1',
+  // Recomputed for the sync merge (D2 settings.js MERGE-3WAY): the
+  // pet:enabled_changed listener routes through the publishSettings write
+  // guard and the models-domain refresh listener (models:changed →
+  // refreshChangedModels) lands per D6 tauri-lane adoption (frontend
+  // contract; the open backend emits no models:changed today).
+  settings: '797074a9e720135f2f1fb8eef62e1bf43bdd0a70ec1c84d9a7dc9cdfa210d55b',
   // Recomputed for the reintroduced update:progress listener: the 200 ms
   // download-progress coalescing machinery (trailing throttle, completion
   // flush, cancel/failure cleanup) is back as the frontend contract for the
@@ -488,7 +532,12 @@ for (const [domain, files] of Object.entries(protocolSources)) {
 // wave rebased on top: the probeEndpointModels shared facade joined the
 // settings cluster of the shared base (invoke-only; the usage-meter
 // occupancy fix's per-request consumption carries no signatures).
-const expectedSharedBaseHash = '0f07e50533c4249489dafc58df1dadb5f1c82a589a07b5bb3b746c81f4727851';
+// Recomputed for the sync merge (D2 bridge-shared-helpers.js MERGE-3WAY,
+// "其余逐 hunk 取 A"): the merged shared base's invoke/listen surface equals
+// the A form (rename_session expectedTitle CAS arg per D1b, second
+// compact_now call site — open Rust lib.rs registers compact_now; the
+// official-side remoteProxy/controlledTasks state-key registrations stay stripped).
+const expectedSharedBaseHash = '80d0ae9f7aa678060195913afd1a604dc308daf72f6ecb202ca8e1f3a7fb4a42';
 const sharedBaseSource = fs.readFileSync(path.join(root, 'src', 'shared', 'bridge-shared-helpers.js'), 'utf8');
 const sharedBaseSignatures = [
   ...extractCalls(sharedBaseSource, 'invoke').map(call => `shared/bridge-shared-helpers.js:invoke:${call}`),

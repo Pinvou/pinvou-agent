@@ -46,11 +46,15 @@ assert.match(bridge, /["']pet:selected_changed["']/);
 assert.match(bridge, /selectedPet:\s*["']lingling["']/);
 assert.match(bridge, /listen\(["']pet:selected_changed["']/);
 assert.match(bridge, /async function setSelectedPet\(id\)/);
-assert.match(bridge, /invoke\(["']set_selected_pet["'],\s*\{\s*(?:id:\s*id|id)\s*\}\)/);
-assert.match(bridge, /setSelectedPet\s*:\s*setSelectedPet|setSelectedPet(?=\s*[,}])/);
+assert.match(bridge, /invoke\(["']set_selected_pet["'],\s*\{\s*(id:\s*id|id)\s*\}\)/);
+// 修复合并损伤的 lint 清理把 host 侧 `setSelectedPet: setSelectedPet` 键值映射
+// 改为 const 解包 + settings 域对象简写（同一 settingsFeature 来源，暴露的
+// bridge.settings.setSelectedPet 不变），锚点随之重锚到解包行与域内简写。
+assert.match(bridge, /const setSelectedPet = settingsFeature\.setSelectedPet;/);
+assert.match(bridge, /settings: \{\s*setSelectedPet,/);
 assert.match(
   bridge,
-  /state\.settings\.pet\s*=\s*Object\.assign\(\{\},\s*state\.settings\.pet\s*\|\|\s*\{\}/,
+  /publishSettings\(state,\s*Object\.assign\(\{\},\s*state\.settings,\s*\{\s*pet:\s*Object\.assign\(\{\},\s*state\.settings\.pet\s*\|\|\s*\{\}/,
 );
 assert.doesNotMatch(
   bridge,
