@@ -54,7 +54,7 @@ pub(crate) use crate::platform::connector_skills::{
 /// 改其他 bundle 资源（mcp.json 默认 / skills 模板等）才需要手动 bump base。
 ///
 /// 0.4: 加 Pinvou Review 内置 skills(pinvou-review-plan / pinvou-review-final)
-/// 0.5: 下线 h3c-ppt workflow skill(workflow 功能转"开发中"),phase 协议随之停渲
+/// 0.5: 下线旧版演示工作流，phase 协议随之停渲
 /// 0.6: 加 present_artifact 内置 MCP server(成品卡):mcp.json 注册 + server 脚本解包
 /// 0.7: 下线 Pinvou Review v2(EXIT GATE 评审被推翻,等新方案):两个 review skill
 ///      不再解包,既有装机的残留目录启动时清理

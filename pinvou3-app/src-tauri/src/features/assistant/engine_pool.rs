@@ -1518,8 +1518,13 @@ where
     }
 
     // generation matches, the target turn is still the one from initiation:
-    // clean up its shell tasks.
-    let shell_cancellation = turn_shell_tasks.request_cancel(session_id);
+    // clean up its shell tasks. The shared cancel-guard keeps the
+    // check→schedule window closed: reserve_turn does not take the turn
+    // lock, so a concurrent reserve could land between the generation
+    // recheck above and this request — the guard re-validates the snapshot
+    // generation inside the lifecycle's state lock before scheduling.
+    let shell_cancellation =
+        request_turn_shell_cancel(turn_shell_tasks, lifecycle.as_deref(), session_id, target);
     // claim_unsubmitted atomically checks against the target epoch inside the
     // lifecycle state lock before claiming: between this line and the
     // generation recheck above another worker may already have ended the old
@@ -4711,6 +4716,11 @@ impl EnginePool {
             slots: &self.scheduled_running_sessions,
             session_id,
         };
+        // The fallback arms below must close this run's registration by
+        // timing id; the block's early exits (spawn failure, pre-send cancel)
+        // leave the buffer empty so nothing is closed for a run that never
+        // registered.
+        let mut timing_turn_id = String::new();
         let result = async {
             self.touch_engine_activity(session_id).await;
             let profile = self
@@ -4728,7 +4738,7 @@ impl EnginePool {
             // The window is ms-scale after create_session; every run owns a
             // fresh session, so nothing propagates to the next run.
             self.evict_locked(session_id).await;
-            let timing_turn_id = crate::features::assistant::timing::start_turn(session_id);
+            timing_turn_id = crate::features::assistant::timing::start_turn(session_id);
             let engine = match self
                 .get_or_spawn_with_policy(session_id, true, None)
                 .await
@@ -4786,14 +4796,30 @@ impl EnginePool {
         // and consumes this timing turn while eviction cancels it. The calls
         // below are idempotent fallbacks for failures before submission and
         // cancellation before send.
+        // 按 timing id 只收自己那一轮:定时通道不经预约登记,用户在同一
+        // sched- 会话上的消息可能排在它之后,按会话收口会错杀队尾的别人
+        // 登记并把本轮留成永久 busy。登记之前失败的运行 timing_turn_id
+        // 为空,什么都不收(fallback 的 idempotent 语义见 forwarder)。
         match &result {
-            Err(error) => crate::features::assistant::timing::finish_turn(
-                session_id,
-                "send_error",
-                Some(&format!("{error:#}")),
-            ),
+            Err(error) => {
+                if !timing_turn_id.is_empty() {
+                    crate::features::assistant::timing::finish_turn_by_id(
+                        session_id,
+                        &timing_turn_id,
+                        "send_error",
+                        Some(&format!("{error:#}")),
+                    );
+                }
+            }
             Ok(completion) if completion.turn_id.is_empty() => {
-                crate::features::assistant::timing::finish_turn(session_id, "Interrupted", None);
+                if !timing_turn_id.is_empty() {
+                    crate::features::assistant::timing::finish_turn_by_id(
+                        session_id,
+                        &timing_turn_id,
+                        "Interrupted",
+                        None,
+                    );
+                }
             }
             Ok(_) => {}
         }

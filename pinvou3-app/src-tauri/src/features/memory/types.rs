@@ -234,6 +234,7 @@ pub struct PendingMemoryItem {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub source: String,
     pub status: String,
+    #[serde(default)]
     pub seen_count: u32,
     pub created_at: String,
     pub updated_at: String,

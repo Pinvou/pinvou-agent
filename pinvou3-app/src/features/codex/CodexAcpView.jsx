@@ -1628,7 +1628,9 @@ export function CodexAcpView({
   async function switchNativeModelRef(sessionId, modelRef) {
     if (busy || working || sessionId !== activeIdRef.current) return;
     if (!sessionId) {
-      const modelId = modelRef.source === 'ACCOUNT_PLATFORM' ? 'builtin_account_platform' : modelRef.saved_model_id;
+      // Rust ModelSelectionRef folds every legacy source into LOCAL_CONFIG; the
+      // account-platform arm has no producer in the open tree.
+      const modelId = modelRef.saved_model_id;
       setNativeDraftControls(current => ({ ...current, modelId, modelRef: { ...modelRef } }));
       return;
     }
