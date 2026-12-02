@@ -150,10 +150,11 @@ assert.match(
   /NSIS resource mappings must exactly cover every staged file\./u,
   "the writer must require exact mapping coverage before publishing the manifest",
 );
-assert.match(
-  stageScript,
-  /Compare-Object -CaseSensitive -ReferenceObject/u,
-  "both mapping-coverage checks must compare case-sensitively",
+// Counts occurrences, not mere presence: dropping -CaseSensitive from one of
+// the two mapping-coverage compares must turn this red on its own.
+assert.ok(
+  (stageScript.match(/Compare-Object -CaseSensitive -ReferenceObject/gu) || []).length >= 2,
+  "both mapping-coverage checks must compare case-sensitively (counts occurrences, not mere presence)",
 );
 assert.match(
   stageScript,

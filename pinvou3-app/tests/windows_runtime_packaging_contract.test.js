@@ -710,13 +710,23 @@ assert.match(
 );
 assert.match(
   releaseAssetsScript,
-  /release-assets\.githubusercontent\.com/u,
-  "the asset host allowlist must cover the GitHub release asset CDN",
-);
-assert.match(
-  releaseAssetsScript,
   /approved GitHub HTTPS endpoint/u,
   "every hop must be rejected unless it is an approved GitHub HTTPS endpoint",
+);
+const allowlistFn = releaseAssetsScript.slice(
+  releaseAssetsScript.indexOf("function Assert-RuntimeReleaseUri"),
+  releaseAssetsScript.indexOf("throw 'Windows runtime downloads require an approved GitHub HTTPS endpoint.'"),
+);
+assert.ok(
+  allowlistFn.includes("-cne 'https'") &&
+    allowlistFn.includes("-not $Uri.IsDefaultPort") &&
+    allowlistFn.includes("$Uri.UserInfo"),
+  "the allowlist must keep rejecting non-HTTPS, non-default-port, and userinfo-bearing URLs",
+);
+assert.match(
+  allowlistFn,
+  /-notin @\('github\.com', 'release-assets\.githubusercontent\.com', 'objects\.githubusercontent\.com', 'github-releases\.githubusercontent\.com'\)/u,
+  "the endpoint allowlist must stay exactly the four approved GitHub hosts (a silently added host would be accepted as a redirect target)",
 );
 assert.match(
   releaseAssetsScript,
@@ -737,6 +747,15 @@ assert.match(
   releaseAssetsScript,
   /Invalid locked runtime asset size/u,
   "0-byte and over-2GiB asset sizes must fail closed",
+);
+const downloadFnHead = releaseAssetsScript.slice(
+  releaseAssetsScript.indexOf("function Write-RuntimeReleaseDownload"),
+  releaseAssetsScript.indexOf("Add-Type -Path"),
+);
+assert.match(
+  downloadFnHead,
+  /if \(\$ExpectedBytes -le 0 -or \$ExpectedBytes -ge 2GB\) \{ throw 'Invalid locked runtime asset size\.' \}/u,
+  "the request guard itself must reject 0-byte and >=2GiB expected sizes before any request is issued (an occurrence count cannot attribute which guard mutated)",
 );
 assert.match(
   releaseAssetsScript,
