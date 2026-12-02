@@ -42,7 +42,7 @@ pub fn apply_and_verify(path: &Path, directory: bool) -> Result<(), ()> {
         system.as_bytes().to_vec(),
         administrators.as_bytes().to_vec(),
     ];
-    let acl = build_acl(&sids, ace_flags(directory))?;
+    let acl = build_acl(&sids, ace_flags(directory), FILE_ALL_ACCESS)?;
     let previous = SecuritySnapshot::read(&wide)?;
     // An owner can rewrite its DACL without WRITE_OWNER. Requesting ownership
     // again would reject ordinary owned files that inherit only Modify access.
@@ -360,7 +360,7 @@ impl AclBuffer {
     }
 }
 
-fn build_acl(sids: &[PSID; 3], flags: u32) -> Result<AclBuffer, ()> {
+fn build_acl(sids: &[PSID; 3], flags: u32, mask: u32) -> Result<AclBuffer, ()> {
     let fixed_ace = size_of::<ACCESS_ALLOWED_ACE>() - size_of::<u32>();
     let bytes = size_of::<ACL>()
         + sids
@@ -374,10 +374,7 @@ fn build_acl(sids: &[PSID; 3], flags: u32) -> Result<AclBuffer, ()> {
         return Err(());
     }
     for sid in sids {
-        if unsafe {
-            AddAccessAllowedAceEx(acl.as_acl(), ACL_REVISION, flags, FILE_ALL_ACCESS, *sid)
-        } == 0
-        {
+        if unsafe { AddAccessAllowedAceEx(acl.as_acl(), ACL_REVISION, flags, mask, *sid) } == 0 {
             return Err(());
         }
     }
@@ -394,7 +391,6 @@ fn wide_path(path: &Path) -> Vec<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows_sys::Win32::Security::GetAce;
     use windows_sys::Win32::Storage::FileSystem::WRITE_OWNER;
 
     struct OwnedFixture {
@@ -422,6 +418,12 @@ mod tests {
             let current = current_user_sid().unwrap();
             let system = well_known_sid(WinLocalSystemSid).unwrap();
             let administrators = well_known_sid(WinBuiltinAdministratorsSid).unwrap();
+            // The DACL denies WRITE_OWNER to every granted trustee; only the
+            // current user's right is load-bearing for the owner-skip
+            // decision, and the SYSTEM/Administrators masks are irrelevant on
+            // a throwaway fixture. Building directly with the reduced mask
+            // keeps the fixture free of raw ACE-pointer derefs (round-3
+            // CodeQL remediation).
             let acl = build_acl(
                 &[
                     current.as_psid(),
@@ -429,14 +431,9 @@ mod tests {
                     administrators.as_psid(),
                 ],
                 ace_flags(directory),
+                FILE_ALL_ACCESS & !WRITE_OWNER,
             )
             .unwrap();
-            let mut first = std::ptr::null_mut();
-            assert_ne!(unsafe { GetAce(acl.as_acl(), 0, &mut first) }, 0);
-            assert!(!first.is_null(), "GetAce must yield the first ACE");
-            let first = first.cast::<ACCESS_ALLOWED_ACE>();
-            unsafe { (*first).Mask &= !WRITE_OWNER };
-            assert_eq!(unsafe { (*first).Mask } & WRITE_OWNER, 0);
 
             let wide = wide_path(&fixture.path);
             let previous = SecuritySnapshot::read(&wide).unwrap();
