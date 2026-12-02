@@ -239,7 +239,11 @@ const EXPECTED_SURFACE = {
   // two: the batch/reservation reconciliation evidence source) reads only
   // the shared closure's lastSuccessfulModelsRead — no invoke, no
   // cluster-visible dependency. Count only.
-  sharedFnCount: 332,
+  // readModelsReadGeneration (round-36 review zhuowp P2-3, round three: the
+  // read START boundary for absence proofs) reads only the shared closure's
+  // modelsLoadSeq counter — no invoke, no cluster-visible dependency. Count
+  // only.
+  sharedFnCount: 333,
 };
 
 assert.equal(

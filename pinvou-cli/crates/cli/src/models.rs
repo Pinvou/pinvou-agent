@@ -1437,8 +1437,6 @@ fn add<S: CredentialStore>(
         credential_action: None,
         first_run_synthesized: false,
     };
-    let active_id = id.clone();
-    // (retained below for the pre-existing idempotent arm's report)
     // Captured before the move into the transaction closure (review P2):
     // the rollback must address the credential that was actually written,
     // and the deterministic reference is a pure function of the saved
@@ -1506,9 +1504,7 @@ fn add<S: CredentialStore>(
         let stored = apply_new_model_credential(store, saved.clone())
             .map_err(|error| format!("credential store unavailable: {error}"))?;
         credential_written.store(true, std::sync::atomic::Ordering::Release);
-        let persisted = prefs
-            .upsert_model(stored)
-            .map_err(|error| format!("{error}"))?;
+        let persisted = prefs.upsert_model(stored)?;
         retained_id.borrow_mut().clone_from(&persisted);
         if set_active {
             prefs.advanced.active_model_id = Some(persisted);

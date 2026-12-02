@@ -1138,10 +1138,23 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
         const readPublishedEvidence = () => (typeof bridge.models?.readLastSuccessfulModelsEvidence === 'function'
           ? bridge.models.readLastSuccessfulModelsEvidence()
           : null);
+        // Round-36 review (zhuowp P2-3, round three): absence needs a read
+        // that STARTED after the write's ack. Evidence seq IS the accepted
+        // read's start number (loadModels takes its number at entry), so the
+        // ack boundary is the live read counter captured at ack time.
+        const readModelsReadGeneration = () => (typeof bridge.models?.readModelsReadGeneration === 'function'
+          ? bridge.models.readModelsReadGeneration()
+          : null);
         let closingSeqBefore = readPublishedEvidence()?.seq ?? null;
+        let closingGenBefore = readModelsReadGeneration();
         const grantBatchClosingFloor = before => {
           const after = readPublishedEvidence();
-          if (!after || before == null || after.seq == null || after.seq <= before) {
+          // A stale-started success (started before some ack, published after
+          // it) carries a list that pre-dates the write behind an advanced
+          // seq — its absence is NOT deletion evidence.
+          const staleStart = after == null || after.seq == null
+            || closingGenBefore == null || after.seq <= closingGenBefore;
+          if (!after || before == null || after.seq == null || after.seq <= before || staleStart) {
             // Discarded/superseded closing read (round-36 review J P2-2):
             // no floor — but record the current accepted seq as each
             // booking's generation boundary, so a LATER accepted list
@@ -1216,6 +1229,12 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
             // 地板凭据;被弃的收尾读取因此不再清掉 B 的预订。
             const evidenceNow = readPublishedEvidence();
             if (evidenceNow && evidenceNow.seq != null) closingSeqBefore = evidenceNow.seq;
+            // Round-36 review (zhuowp P2-3, round three): the ack boundary
+            // tracks the LAST ack — any read that started at or before this
+            // moment can never prove this row's deletion, however late it
+            // publishes.
+            const genNow = readModelsReadGeneration();
+            if (genNow != null) closingGenBefore = genNow;
           }
           if (batchReloadAvailable) await bridge.models.reloadSavedModels();
           grantBatchClosingFloor(closingSeqBefore);
