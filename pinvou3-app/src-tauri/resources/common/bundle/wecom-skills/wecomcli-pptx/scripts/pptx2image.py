@@ -50,7 +50,8 @@ def _run(cmd: Sequence[str], cwd: Path | None = None, env: dict | None = None) -
 
 
 def _xml_escape(value: str) -> str:
-    # & 必须最先替换，避免二次转义（与 Rust 侧 xml_escape 一致）。
+    # "&" must be replaced first to avoid double escaping (matches the Rust
+    # xml_escape order).
     return (
         value.replace("&", "&amp;")
         .replace("<", "&lt;")
@@ -60,9 +61,10 @@ def _xml_escape(value: str) -> str:
     )
 
 
-# 与 pinvou3-app/src-tauri/src/platform/os/macos/macos_system.rs 的
-# libreoffice_fontconfig_config_content 保持同步：本技能进程不经该适配器，
-# 在 macOS 上自行落同一份配置（复用其 cachedir，字体扫描缓存共享）。
+# Keep in sync with libreoffice_fontconfig_config_content in
+# pinvou3-app/src-tauri/src/platform/os/macos/macos_system.rs: this skill
+# process never goes through that adapter and writes the same config itself
+# on macOS (reusing its cachedir, so the fontconfig scan cache is shared).
 _FONTCONFIG_CONFIG_TEMPLATE = """<?xml version="1.0"?>
 <!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">
 <fontconfig>
@@ -87,21 +89,32 @@ _FONTCONFIG_CONFIG_TEMPLATE = """<?xml version="1.0"?>
 
 
 def _prepare_macos_fontconfig_env() -> dict:
-    """macOS headless soffice 携带的 fontconfig 以 /usr/local/etc/fonts 为编译期
-    默认配置前缀，该目录不存在 → 枚举不到任何系统字体，PDF 导出整段丢 CJK
-    字形。指向一份自包含配置：内容一致时复用应用预览管线已生成的文件，漂移
-    （陈旧/损坏，含读不出来）时重写同样内容（同 cachedir，与 Rust 侧同口径：
-    两个写方都会自愈，不会互相覆写）。失败退化为既有行为：转换照常进行，
-    只是字体可能缺失；失败路径尽力清理临时文件，不留 *.tmp-<pid> 碎片。
+    """macOS headless soffice ships a fontconfig whose compiled-in default
+    config prefix is /usr/local/etc/fonts; that directory does not exist on
+    standard installs, so fontconfig enumerates no system fonts and the PDF
+    export drops every CJK glyph. Point soffice at a self-contained config:
+    reuse the file the app preview pipeline already wrote when the content
+    matches, rewrite the same content on drift. Drift is byte-level
+    stale/corrupted content only — an unreadable file is never rewritten:
+    the shared config lands on the degrade path below, and a pre-set
+    FONTCONFIG_FILE is honored as-is. Same cachedir as the Rust side, same
+    contract: both writers self-heal, identical content means neither
+    rewrites the other's file. Failures degrade to the previous behavior:
+    the conversion proceeds as usual, only fonts may be missing; failure
+    paths clean up the tmp file best-effort and leave no *.tmp-<pid>
+    fragments.
 
     Keep the config content in sync with
     pinvou3-app/src-tauri/src/platform/os/macos/macos_system.rs.
     """
     if sys.platform != "darwin":
         return {}
-    # 已设置且指向现存文件时尊重现值不覆盖（技能进程运行在任意 shell 环境里，
-    # 覆盖用户刻意设置的 FONTCONFIG_FILE 是敌意行为；悬空路径则视为损坏环境，
-    # 走下方自愈写入并覆盖）。与 Rust 适配器「注入即覆盖」的有意差异。
+    # Respect a pre-set FONTCONFIG_FILE that points at an existing file (the
+    # skill process runs inside arbitrary shell environments; overriding a
+    # value the user set deliberately would be hostile; a dangling path is
+    # treated as a broken environment and falls through to the self-healing
+    # write below, which overwrites it). A deliberate asymmetry with the Rust
+    # adapter, which always overrides on injection.
     existing = os.environ.get("FONTCONFIG_FILE")
     if existing and os.path.isfile(existing):
         return {}
@@ -111,9 +124,11 @@ def _prepare_macos_fontconfig_env() -> dict:
     content = _FONTCONFIG_CONFIG_TEMPLATE.format(cachedir=cachedir)
     tmp = conf.with_name(f"{conf.name}.tmp-{os.getpid()}")
     try:
-        # 字节级比较（对齐 Rust 侧 fs::read 的口径）：read_text 会把无效 UTF-8
-        # 的损坏文件抛成 UnicodeDecodeError（ValueError 家族，非 OSError），
-        # 字节比较则把它归为漂移、走同一条自愈重写路径。
+        # Byte-level comparison (aligning with the Rust side's fs::read
+        # semantics): read_text would raise UnicodeDecodeError (ValueError
+        # family, not OSError) on an invalid-UTF-8 corrupted file, while a
+        # byte comparison classifies it as drift and takes the same
+        # self-healing rewrite path.
         drifted = not conf.is_file() or conf.read_bytes() != content.encode("utf-8")
         if drifted:
             (cache_root / "fontconfig").mkdir(parents=True, exist_ok=True)
@@ -123,7 +138,9 @@ def _prepare_macos_fontconfig_env() -> dict:
         try:
             tmp.unlink(missing_ok=True)
         except OSError:
-            pass  # 清理自身失败也按退化处理：转换照常，不因清理打断技能进程
+            # A failing cleanup degrades too: the conversion proceeds as
+            # usual and the skill process is not interrupted over cleanup.
+            pass
         print(
             f"[pptx-style] WARN: cannot write fontconfig config {conf}: {exc}",
             file=sys.stderr,
