@@ -792,3 +792,48 @@ the official v0.9.12 root (dcd4c200) and the immutable r1 closure are
 unchanged ancestors, and the public-head transition contract stays
 gitlink == branch head with the r3 tag pinned at its closure
 (61cb769be).
+
+## 2026-12-01 app regression corpus port (parent #941, stacked on #939/#940)
+
+Part 7/7 of the 2026-12-01 closed-to-open sync ports the app-level
+regression corpus onto the merged tree: 180 files under
+`pinvou3-app/tests` and 8 under `pinvou3-app/scripts`. Dispositions
+registered here so the shared-content asymmetries stay documented as
+the sync lands:
+
+- Behavioral suites are reconciled, not copied: closed-only legs
+  (controlled/local navigation machines, transcript two-read loops,
+  voice telemetry chains, web-lane `models:changed`, model-selection
+  refs) are removed (~91 legs) and the surviving legs re-anchored to
+  the merged shapes, with the disposition noted in-file.
+- Contract pins are recomputed against this tree: the 19 bridge
+  domain-protocol hashes plus the shared-base hash
+  (`bridge_domain_protocol.test.mjs`), the updater 99-cap semantics
+  (`updater_progress_state.test.mjs`), the ACP timeline restructure
+  pins, the linux deb `depends` list (this tree is rustls-only, so
+  the closed-tree `libssl3` audit item does not apply), and the
+  windows runtime packaging contract
+  (`windows_runtime_packaging_contract.test.js`, re-pinned to the
+  ported `resolve-runtime.ps1` Stage-Submodule layout — the earlier
+  "dedicated port pending" registration is closed by this port).
+- Environment-dependent suites (vite, dompurify, puppeteer, acorn)
+  stay unchanged from upstream and are not ported.
+- Web-lane narrowings are disclosed in-file: the open web bridge
+  keeps the B-form merge and carries no `models:changed` listener,
+  so the affected suites loop over the tauri runtime only.
+- The 21 corpus files whose contracts parent #940's commits moved
+  (plus two helper deps) landed directly in #940's reconciliation
+  commit per the same-PR test obligation; this delta carries the
+  remaining corpus plus the windows runtime packaging contract that
+  belongs to this commit's build.js NSIS validated-staging gate.
+- Review wave (2026-12-02) corrections are folded into this port:
+  the wrong-tree pins above, phantom `assistant-feedback` testid
+  legs, six stale windows-runtime anchors, a ReDoS-flagged regex,
+  corpus hygiene (stray absolute-path helpers symlink removed,
+  closed-source terminology neutralized), and lint conformance to
+  this tree's eslint rules.
+
+Known parent-owned remainder: `bridge_lane_deps.test.mjs` still pins
+`sharedFnCount: 330` while the stacked shared base declares 336;
+bumping that pin is parent #940's obligation because it owns the
+shared-base growth.
