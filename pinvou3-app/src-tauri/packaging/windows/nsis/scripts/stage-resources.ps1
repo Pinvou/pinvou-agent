@@ -43,7 +43,7 @@ function Write-Utf8WithoutBom {
   [System.IO.File]::WriteAllText($Path, $Content, $encoding)
 }
 
-function Get-StagedRelativeFiles {
+function Get-NsisStagedRelativeFiles {
   if (-not (Test-Path -LiteralPath $stagingResourcesRoot -PathType Container)) {
     return @()
   }
@@ -111,7 +111,7 @@ function New-StagingInstallerHooksContent {
   $generatedLines.Add("")
   $generatedLines.Add("!macro PINVOU_UNINSTALL_STAGED_RESOURCES")
 
-  foreach ($relativeFile in Get-StagedRelativeFiles) {
+  foreach ($relativeFile in Get-NsisStagedRelativeFiles) {
     $targetPath = ConvertTo-NsisQuotedLiteral -Value $relativeFile.Replace('/', '\')
     $generatedLines.Add(('  Delete /REBOOTOK "$INSTDIR\{0}"' -f $targetPath))
   }
@@ -171,7 +171,7 @@ if ($ValidateOnly) {
   if (@($mappedFiles).Count -ne @($expectedFiles).Count -or @(Compare-Object -CaseSensitive -ReferenceObject $expectedFiles -DifferenceObject $mappedFiles).Count -ne 0) {
     throw "NSIS staging mapping inventory does not exactly cover the staged file set."
   }
-  $actualFiles = @(Get-StagedRelativeFiles)
+  $actualFiles = @(Get-NsisStagedRelativeFiles)
   $difference = @(Compare-Object -ReferenceObject $expectedFiles -DifferenceObject $actualFiles)
   if ($difference.Count -ne 0) {
     $preview = ($difference | Select-Object -First 10 | ForEach-Object { "$($_.SideIndicator) $($_.InputObject)" }) -join "; "
@@ -276,7 +276,7 @@ foreach ($property in $resourceProperties) {
   }
 }
 
-$stagedFiles = @(Get-StagedRelativeFiles)
+$stagedFiles = @(Get-NsisStagedRelativeFiles)
 $stagedBytes = Get-StagedResourceBytes
 
 $stagingInstallerHooks = New-StagingInstallerHooksContent -StagedResourceBytes $stagedBytes

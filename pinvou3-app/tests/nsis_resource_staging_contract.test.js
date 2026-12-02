@@ -135,10 +135,26 @@ assert.match(stageScript, /RMDir \/REBOOTOK/u);
 assert.doesNotMatch(stageScript, /RMDir \/r/u);
 assert.match(stageScript, /NSIS staging installer hooks changed after collection/u);
 // Schema 3 adds the per-mapping file inventory (mappings[].files) that the
-// mapping-coverage assertions below consume; keep the literal pinned so a
-// bump is a conscious, reviewed edit.
+// exact-coverage guards consume: the -ValidateOnly reader and the writer both
+// require the mappings to cover the staged file set exactly. Keep the literal
+// pinned so a bump is a conscious, reviewed edit.
 assert.match(stageScript, /schemaVersion = 3/u);
 assert.match(stageScript, /schemaVersion -ne 3/u);
+assert.match(
+  stageScript,
+  /NSIS staging mapping inventory does not exactly cover the staged file set\./u,
+  "the -ValidateOnly reader must reject mappings that do not exactly cover the staged set",
+);
+assert.match(
+  stageScript,
+  /NSIS resource mappings must exactly cover every staged file\./u,
+  "the writer must require exact mapping coverage before publishing the manifest",
+);
+assert.match(
+  stageScript,
+  /Compare-Object -CaseSensitive -ReferenceObject/u,
+  "both mapping-coverage checks must compare case-sensitively",
+);
 assert.match(
   stageScript,
   /NSIS staging config must only remove the original Tauri resource mappings/u,
