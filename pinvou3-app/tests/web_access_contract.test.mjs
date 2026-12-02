@@ -833,12 +833,21 @@ assert.match(turnsSource,
 assert.match(rustCommandBlock(commands, 'accept_plan'),
   /if acp_pool\.is_acp\(&session_id\) \{\s*return Err\(super::chat::ACP_CHAT_LANE_REJECTED\.to_string\(\)\);/,
   'accept_plan() must reject ACP sessions with the shared lane-rejected literal');
+assert.match(rustCommandBlock(commands, 'rewind_to_turn'),
+  /reject_if_acp_peer_busy_before_apply\(/,
+  'rewind_to_turn must recheck ACP peer busy state before apply_restore');
+assert.match(rustCommandBlock(commands, 'undo_last_rewind'),
+  /reject_if_acp_peer_busy_before_apply\(/,
+  'undo_last_rewind must recheck ACP peer busy state before restore');
 assert.match(rustCommandBlock(remoteControlCommands, 'web_access_chat_for_session'),
   /if acp_pool\.is_acp\(&session_id\) \{\s*return Err\(super::chat::ACP_CHAT_LANE_REJECTED\.to_string\(\)\);/,
   'web_access_chat_for_session must reject ACP sessions before reserving a native-engine turn');
 assert.match(rustCommandBlock(commands, 'compact_now'),
   /if acp_pool\.is_acp\(&sid\) \{\s*return Err\(super::chat::ACP_CHAT_LANE_REJECTED\.to_string\(\)\);/,
   'compact_now must reject ACP sessions before EnginePool rewrites their history');
+assert.match(rustCommandBlock(commands, 'compact_now'),
+  /is_execution_root_rewinding\(&roots\.execution\)/,
+  'compact_now must refuse while the execution root is being rewound');
 assert.match(rustCommandBlock(commands, 'edit_last_turn'),
   /if acp_pool\.is_acp\(&sid\) \{\s*return Err\(super::chat::ACP_CHAT_LANE_REJECTED\.to_string\(\)\);/,
   'edit_last_turn must reject ACP sessions before the reserve-truncate-resend path runs');

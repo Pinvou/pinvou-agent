@@ -18,6 +18,23 @@ pub async fn compact_now(
     if acp_pool.is_acp(&sid) {
         return Err(super::chat::ACP_CHAT_LANE_REJECTED.to_string());
     }
+    // Fence compaction against in-flight rewinds and persistent crashed-rewind
+    // markers so compaction cannot overwrite a truncated transcript or evict a
+    // live pending rewind's targets.
+    if let Ok(roots) = store.session_roots(&sid) {
+        if pool.is_execution_root_rewinding(&roots.execution) {
+            return Err("会话绑定的项目目录正在回退/回滚，请稍后再压缩".to_string());
+        }
+        if crate::features::code_checkpoints::peek_pending_rewind(&roots.ledger)
+            .map(|pending| pending.is_some())
+            .unwrap_or(false)
+        {
+            return Err(
+                "存在未完成的回退暂记，请先完成该回退（重试同一回退、撤销，或发送一条新消息自动对账）再压缩上下文"
+                    .to_string(),
+            );
+        }
+    }
     pool.compact_now(&sid)
         .await
         .map_err(|e| format!("compact_now: {e:#}"))
@@ -224,6 +241,10 @@ pub async fn accept_plan(
             .session_roots(&session_id)
             .map_err(|error| format!("解析会话根失败: {error:#}"))?;
         checkpoint_ledger_root = Some(roots.ledger.clone());
+        let reconcile_gates = super::checkpoints::ReconcileGates {
+            compaction_in_flight: pool.is_compaction_in_flight(&session_id),
+            pools: Some((&pool, &acp_pool)),
+        };
         created_snapshot_id = super::checkpoints::create_turn_checkpoint(
             store.inner(),
             &session_id,
@@ -231,6 +252,7 @@ pub async fn accept_plan(
             roots.execution,
             display_content.clone(),
             "accept_plan",
+            reconcile_gates,
         )
         .await;
     }
