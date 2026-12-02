@@ -831,7 +831,18 @@ assert.match(
 );
 assert.match(
   settingsViewSource,
-  /const grantBatchClosingFloor = before => \{[\s\S]{0,400}if \(!after \|\| before == null \|\| after\.seq == null \|\| after\.seq <= before\) \{[\s\S]{0,900}return;\s*\n\s*\}\s*\n\s*\/\/ Round-36 review \(zhuowp P2-2, round two\): the closing read is a[\s\S]{0,1000}if \(closingExact\.has\(booking\.primary\)\) \{\s*\n\s*inFlightModelCreates\.absentRetirable\.add\(booking\.primary\);/,
+  /const readModelsReadGeneration = \(\) => \(typeof bridge\.models\?\.readModelsReadGeneration === 'function'[\s\S]{0,200}let closingGenBefore = readModelsReadGeneration\(\);\s*\n\s*const grantBatchClosingFloor = before => \{[\s\S]{0,500}const staleStart = after == null \|\| after\.seq == null\s*\n\s*\|\| closingGenBefore == null \|\| after\.seq <= closingGenBefore;[\s\S]{0,300}if \(!after \|\| before == null \|\| after\.seq == null \|\| after\.seq <= before \|\| staleStart\) \{[\s\S]{0,900}return;\s*\n\s*\}\s*\n\s*\/\/ Round-36 review \(zhuowp P2-2, round two\): the closing read is a[\s\S]{0,1000}if \(closingExact\.has\(booking\.primary\)\) \{\s*\n\s*inFlightModelCreates\.absentRetirable\.add\(booking\.primary\);/,
+  'the floor gate must refuse when the evidence seq did not advance OR the closing read STALE-STARTED (started at or before the last ack — its list pre-dates the write behind an advanced seq and its absence is not deletion evidence), AND split the grant branch: bookings ABSENT from a certified post-ack closing read are confirmed deletions (retired immediately + tombstoned — a later display failure can no longer strand them), present bookings keep the floor delegation (round-36 review zhuowp P2-2 round two + P2-3 round three)',
+);
+assert.match(
+  settingsViewSource,
+  /const genNow = readModelsReadGeneration\(\);\s*\n\s*if \(genNow != null\) closingGenBefore = genNow;/,
+  'the per-write baseline must advance the ack boundary to the live read counter at EACH ack (round-36 review zhuowp P2-3 round three: a read that started at or before any row ack can never prove that row deleted, however late it publishes)',
+);
+assert.match(
+  fs.readFileSync(path.join(__dirname, '..', 'src', 'shared', 'bridge-shared-helpers.js'), 'utf8'),
+  /function readModelsReadGeneration\(\) \{\s*\n\s*return modelsLoadSeq\.value;\s*\n\s*\}/,
+  'the shared helpers must expose the read START boundary counter (round-36 review zhuowp P2-3: evidence seq is the accepted read own start number, so the live counter at ack time is the stale-start fence)',
   'the floor gate must refuse when the evidence seq did not advance AND split the grant branch: bookings ABSENT from the post-write closing read are confirmed deletions (retired immediately + tombstoned — a later display failure can no longer strand them), present bookings keep the floor delegation (round-36 review zhuowp P2-2, round two)',
 );
 assert.match(

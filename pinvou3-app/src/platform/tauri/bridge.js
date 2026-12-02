@@ -1819,6 +1819,7 @@ function composePlanMarkdown(snapshots) { return pinvouSharedtauriMain().compose
   // release of superseded bookings).
   const readPublishedModelsEvidence = settingsFeature.readPublishedModelsEvidence;
   const readLastSuccessfulModelsEvidence = settingsFeature.readLastSuccessfulModelsEvidence;
+  const readModelsReadGeneration = settingsFeature.readModelsReadGeneration;
   // Batch add-all post-loop refresh (round-1 review M9): one reload burst for
   // up to 100 deferred saves instead of three loaders per row.
   const reloadSavedModels = settingsFeature.reloadSavedModels;
@@ -2291,6 +2292,7 @@ function composePlanMarkdown(snapshots) { return pinvouSharedtauriMain().compose
     models: {
       saveModel,
       readLastSuccessfulModelsEvidence,
+      readModelsReadGeneration,
       readPublishedModelsEvidence,
       reloadSavedModels,
       revealModelApiKey,
