@@ -1473,6 +1473,43 @@ pub fn run() {
                     // sessions feature 自己的 code 判定（mode 默认值解析 + 仅 code
                     // 持久化），与 bridge 共用同一份 SessionAgentStore 闭包。
                     store_for_engine.set_code_session_predicate(code_session_predicate.clone());
+                    // Invalidate truncated-branch turn checkpoints when compaction
+                    // shrinks the persisted transcript so ledger-derived counts
+                    // stay transcript-honest in the idle-after-compaction window.
+                    // Runs asynchronously on its own thread per hook discipline,
+                    // capturing `fired_at` inside the persist lock to avoid racing
+                    // a subsequent turn's snapshot.
+                    store_for_engine.register_messages_shrunk_hook(std::sync::Arc::new({
+                        let store = store_for_engine.clone();
+                        move |session_id: &str, messages: &[deepseek_tui::models::Message]| {
+                            let sid = session_id.to_string();
+                            let messages = messages.to_vec();
+                            let store = store.clone();
+                            let fired_at = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|value| value.as_secs() as i64)
+                                .unwrap_or_default();
+                            std::thread::spawn(move || {
+                                let Ok(roots) = store.session_roots(&sid) else {
+                                    eprintln!(
+                                        "[pinvou3] rewind invalidate hook skipped for {sid}: session_roots resolution failed"
+                                    );
+                                    return;
+                                };
+                                let kept =
+                                    crate::features::code_checkpoints::count_user_turns(&messages);
+                                if let Err(error) = crate::features::code_checkpoints::invalidate_turn_checkpoints_after_created_until(
+                                    &roots.ledger,
+                                    kept,
+                                    fired_at,
+                                ) {
+                                    log::warn!(
+                                        "[pinvou3][checkpoints] compaction invalidation failed sid={sid}: {error:#}"
+                                    );
+                                }
+                            });
+                        }
+                    }));
                     // SessionStore::delete and deep deletion paths without
                     // an app handle (retention policy/scheduled cleanup)
                     // clear process-level per-session keys uniformly via

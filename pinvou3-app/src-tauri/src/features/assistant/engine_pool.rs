@@ -3532,6 +3532,17 @@ impl EnginePool {
     }
 
     async fn evict_locked(&self, session_id: &str) {
+        self.evict_locked_inner(session_id, true).await;
+    }
+
+    /// Evict a resident engine entry only, without invalidating an unsubmitted
+    /// turn reservation when no engine is resident (used during pre-send
+    /// checkpoint reconciliation where the caller owns the reservation).
+    pub async fn evict_if_present(&self, session_id: &str) {
+        self.evict_locked_inner(session_id, false).await;
+    }
+
+    async fn evict_locked_inner(&self, session_id: &str, invalidate_absent_reservation: bool) {
         let runtime_lock = self.runtime_model_locks.for_session(session_id).await;
         let _runtime = runtime_lock.lock().await;
         // Round-12 (#657) MINOR 11 / round-13 MINOR 6: the shield mark dies
@@ -3552,11 +3563,13 @@ impl EnginePool {
                 self.reclaim_engine_entry(session_id, entry).await;
             }
             _ => {
-                if let Some(lifecycle) = self.turn_lifecycles.get(session_id) {
-                    // A caller can reserve before lazy spawn. Reclaim that Reserved
-                    // phase without fabricating chat:done; the guard's eventual send
-                    // will observe that its reservation was invalidated.
-                    lifecycle.invalidate_unsubmitted_reservation();
+                if invalidate_absent_reservation {
+                    if let Some(lifecycle) = self.turn_lifecycles.get(session_id) {
+                        // A caller can reserve before lazy spawn. Reclaim that Reserved
+                        // phase without fabricating chat:done; the guard's eventual send
+                        // will observe that its reservation was invalidated.
+                        lifecycle.invalidate_unsubmitted_reservation();
+                    }
                 }
             }
         }
@@ -3836,6 +3849,15 @@ impl EnginePool {
     /// M2). The pool sets it when compact_now enqueues `Op::CompactContext`
     /// (closing the enqueue→CompactionStarted window) and the forwarder's
     /// compaction terminal events clear it.
+    /// Read-only probe of the execution-root rewind flag so compaction cannot
+    /// be enqueued inside a rewind critical section and overwrite a truncated
+    /// transcript with stale in-memory history.
+    pub fn is_execution_root_rewinding(&self, execution_root: &std::path::Path) -> bool {
+        self.execution_root_rewind_flag(execution_root)
+            .lock()
+            .clone()
+    }
+
     pub(crate) fn set_compaction_in_flight(&self, session_id: &str, in_flight: bool) {
         if in_flight {
             // Round-35 M1: re-set refreshes the timestamp — the forwarder's
@@ -4328,6 +4350,11 @@ impl EnginePool {
     /// is a first-class turn, not a bare send); the session's own mode
     /// governs the turn. (Round-18 minor 20: the old "mirrors" wording
     /// overstate the equivalence.)
+    ///
+    /// Note: this dispatch path delivers a real turn to a work-mode session
+    /// without producing a checkpoint snapshot (snapshots live at `chat.rs`
+    /// and `interaction.rs::accept_plan`); the delivered turn counts in
+    /// `count_user_turns` and degrades to conversation-only rewind.
     pub(crate) async fn deliver_messaging_turn(
         &self,
         session_id: &str,
