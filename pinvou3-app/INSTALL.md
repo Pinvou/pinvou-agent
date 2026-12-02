@@ -17,7 +17,7 @@
 | 架构 | 发布资产名 | 系统基线 |
 |------|------------|----------|
 | arm64 (aarch64) | `pinvou-agent_<版本>-linux-arm64.deb` | Ubuntu 22.04+（glibc 2.35+） |
-| LoongArch64 (loong64) | `pinvou-agent_<版本>-linux-loong64.deb`（由 release-packages.yml 的 build-linux-loongarch64 job 交叉构建并在 CI 内重命名上传；`scripts/release-deb.sh` 不适用于 loong64） | UOS V25 / deepin 23+（glibc 2.38+） |
+| LoongArch64 (loong64) | `pinvou-agent_<版本>-linux-loong64.deb`（由 release-packages.yml 的 build-linux-loongarch64 job 交叉构建；tauri-bundler 无法处理 loongarch64，deb 由 `scripts/package-deb-loongarch64.sh` 按 bundler 布局手工组装，`scripts/release-deb.sh` 不适用于 loong64） | UOS V25 / deepin 23+（glibc 2.38+） |
 
 ```bash
 # <arch> 按下载的安装包替换为 arm64 或 loong64
@@ -26,7 +26,10 @@ sudo dpkg -i pinvou-agent_<版本>-linux-<arch>.deb
 sudo apt-get install -f
 ```
 
-安装包会声明 Tauri UI 运行时依赖（`libwebkit2gtk-4.1-0` ≥ 2.40 等），并推荐以下文档处理工具：
+应用内 OTA 覆盖安装仅安装 Pinvou 的必需依赖，不会因缺少 LibreOffice、OCR 等推荐工具而阻断升级。若 Ubuntu 软件源索引过期导致依赖下载出现 404、哈希不一致等仓库错误，安装器会自动刷新索引并重试一次；不会执行系统升级，也不会自动修复与 Pinvou 无关的软件包。
+
+安装包会声明 Tauri UI 运行时依赖，并推荐以下文档处理工具：
+- `libwebkit2gtk-4.1-0`、`webkit2gtk-driver`、`libpipewire-0.3-0`、`libgbm1`、`libegl1`（Tauri UI 运行时；`libgtk-3-0` 等其余依赖随依赖链自动安装）
 - 推荐（非强制）：`poppler-utils`、`tesseract-ocr`、`tesseract-ocr-chi-sim`、`pandoc`、`p7zip-full`、`python3`（文档/图片处理工具）、`libreoffice`、`libemail-outlook-message-perl`
 
 ### UOS（统信）注意事项
