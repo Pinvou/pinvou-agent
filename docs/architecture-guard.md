@@ -16,28 +16,6 @@ python scripts/architecture-guard.py
 - Rust feature 不得反向依赖 `app`。
 - Rust `platform` 不得反向依赖 `app` 或 `features`。
 - Rust feature 不得新增或扩大循环依赖，也不得增加现有循环内部的依赖边和引用。
-  `use crate::app as host`、`use crate::features as domains` 等根模块别名
-  （含分组、`self` / `super` 别名链和 `extern crate self`）按原始层级解析；
-  crate 根真实顶层的私有或公开 `use`（含无 `crate::` 前缀）及
-  `extern crate self as ...` 导出的别名也会跨文件追踪；函数、内联模块和
-  未调用的宏定义体不作为根别名，无法静态展开的根宏调用会明确报不确定项。
-  raw identifier 也归一到同一模块名；`self` / `super` 按真实模块路径
-  （`mod.rs`、普通 `.rs`、`#[path] mod` 与内联模块）解析，`as _` 仍计入
-  导入路径的依赖。仅导入 `app` / `features` 等根模块本身也算依赖；
-  feature 根模块导入和解析到 crate 层级根的 glob 导入因无法静态确定具体依赖而拒绝，
-  普通测试子模块的 `use super::*` 不在此列。`cfg_attr` 中所有可能的 `path`
-  分支均检查；无法唯一定位的内联 `#[path]`、动态或扫描树外的 `include!` / `path`
-  会按不确定模块路径报错，不会退回到磁盘目录猜测。经 `include!` / `#[path]`
-  映射的文件按声明所在的模块归属计算依赖边，而非按其磁盘父目录。
-  修正导入解析后识别出的既有环按引用次数登记；测试源码依赖也纳入图，
-  增加同一依赖的引用或扩大环会失败，等价移动导入不改变架构债计数。
-- `features/*/application/**/*.rs` 会被递归枚举；其中的用例签名和实现不得
-  导入或调用 Tauri API，也不得直接依赖具体 `platform::app_events` 实现。
-  宿主通知必须通过所属 feature 定义的窄端口由组合根注入。
-- 整个 `features/remote_control/**/*.rs` 禁止新增直接 Tauri API 或宿主事件调用。
-  `scripts/architecture-baseline.json` 按文件、调用模式和数量记录已有依赖，
-  新文件与现有文件的增长均失败；宿主根路径别名、glob 导入及泛型 `emit` 调用
-  也计入守卫。清除旧调用时须同步下调基线。
 - 平台 `target_os` 分支应位于 platform adapter 或组合根；PowerShell、注册表、
   `xdg-open` 等实现细节应位于 platform adapter。合理例外按下文显式登记。
 - `#[tauri::command]` 必须位于 `app/commands/` 路径下，`generate_handler!` 条目以
@@ -54,8 +32,7 @@ python scripts/architecture-guard.py
   `platform::os::kill_pid_tree`）。背景：procps-ng 4.0.4 会把 `kill -9 -<pgid>` 的
   合法负 pid 错解析成 `kill(-1)`，杀光当前用户全部进程（2026-09-04 实际事故）。
   此规则对所有 Rust 文件生效、无文件级例外：`kill_pid_tree` 的 Unix 实现收敛在
-  `platform/os/unsupported.rs`（`cfg(unix)` 分支直调 `kill(2)`，macOS 走该实现）与
-  `platform/os/linux/linux_path.rs`（Linux 独立实现），
+  `platform/os/posix.rs`（macOS 经 `unsupported.rs` 的 `cfg(unix)` re-export 使用），
   不得因「合约存根」豁免整个文件。
 
 门禁只约束可以稳定、客观检测的架构边界，不以文件行数或仓库总代码量作为模块化
@@ -77,15 +54,6 @@ python scripts/architecture-guard.py
 合理由实际职责、依赖方向和生成代码边界判断。
 
 ## 历史基线
-
-crate/layer root 的 use 别名按真实词法块隔离：块内 item use 不依赖声明顺序，
-普通块可继承所属模块的导入，子模块不能用裸名继承父模块导入；显式 self/super
-按模块解析。父、子、兄弟块同名别名互不覆盖；同一作用域冲突或别名循环按
-rust_crate_root_alias_ambiguous 失败关闭，不允许用后置测试模块隐去 feature → app 引用。
-根 extern crate self 别名单独作为 extern prelude 解析，不与普通 use 的可见性混用。
-具体模块/条目别名的成员引用由原始 import 记录依赖，不重复增加调用计数；
-cfg 选出的多个具体模块若属于同一门禁目的地（同一 layer/feature），仅按该目的地
-归类，不替代 Rust 编译器的名字解析或条件互斥检查。跨目的地冲突仍失败关闭。
 
 `scripts/architecture-baseline.json` 记录启用门禁时已经存在的架构债务。门禁不允许：
 
