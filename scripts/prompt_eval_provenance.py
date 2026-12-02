@@ -29,12 +29,13 @@ def source_identity(paths):
 
 
 def run_id(manifest):
-    """一次运行的不可变标识：协议 manifest 的内容哈希前 16 位。
+    """协议指纹：manifest 内容（排除 run_id 位）的哈希前 16 位。
 
-    grader_revision 只钉判分器代次（源码不变则跨运行同值），钉不住单次
-    运行。跨运行的裁决/配对误配需要运行级标识：协议 manifest 落盘前以
-    自身内容（排除 run_id 位）计算并写入，resume 重建的 manifest 内容
-    一致则 run_id 一致。"""
+    这不是运行标识——运行标识由运行器铸造（uuid，eval-prompt-suite.py /
+    eval-prompt-community.py 落盘前写入 manifest，贯穿每条回执），resume
+    复用既有 run_id。本函数保留为可重算的协议指纹（测试用它断言 run_id
+    位被排除）；把它的返回值当运行身份会造成跨运行的裁决/配对误配
+    （r2 评审 minor：旧 docstring 仍描述已被取代的内容哈希机制）。"""
     payload = {name: value for name, value in manifest.items() if name != "run_id"}
     return hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False)
                           .encode("utf-8")).hexdigest()[:16]

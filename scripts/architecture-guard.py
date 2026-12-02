@@ -28,6 +28,12 @@ SCANNED_PATHS = (
     "pinvou3-app/src",
     "pinvou3-app/src-tauri/src",
     "pinvou3-app/src-tauri/resources/common",
+    # The CLI rule (rust_cli_reaches_past_pinvou3_lib) reads this subtree on
+    # the candidate tree; archiving it here lets the state_from_git ratchet
+    # measure a real ceiling for it on the target branch too (r2 review
+    # minor: without it the ceiling stayed 0 and any future legalization of
+    # genuinely pre-existing CLI debt false-failed).
+    "pinvou-cli/crates",
 )
 FRONTEND_SUFFIXES = {".html", ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx"}
 ROOT_MODULE = "<root>"

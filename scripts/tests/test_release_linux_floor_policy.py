@@ -221,6 +221,17 @@ class ReleaseLinuxFloorPolicyTests(unittest.TestCase):
         self.assertIn('normalize_arch() { case "$1" in loongarch64) echo loong64 ;; *) echo "$1" ;; esac; }', source)
         self.assertIn('[ "$(normalize_arch "$package_arch")" = "$(normalize_arch "$expected_arch")" ] || {', source)
         self.assertIn('dpkg-deb -x "$deb_path" "$extract_dir"', source)
+        # Pre-extraction ordering is the point of the gate (r2 review
+        # minor): presence pins alone pass even if the extraction moved
+        # above the equality check, so pin the index order explicitly.
+        ordering = [
+            source.index('package_arch="$(dpkg-deb -f "$deb_path" Architecture)"'),
+            source.index('normalize_arch() { case "$1" in loongarch64) echo loong64 ;; *) echo "$1" ;; esac; }'),
+            source.index('[ "$(normalize_arch "$package_arch")" = "$(normalize_arch "$expected_arch")" ] || {'),
+            source.index('dpkg-deb -x "$deb_path" "$extract_dir"'),
+        ]
+        self.assertEqual(ordering, sorted(ordering),
+                         "arch equality gate must run before dpkg-deb -x")
         policy = ELF_POLICY_SCRIPT.read_text(encoding="utf-8")
         self.assertIn('default_glibc_floor="2.35"', policy)
         self.assertIn('loongarch64) expected_machine="LoongArch";', policy)

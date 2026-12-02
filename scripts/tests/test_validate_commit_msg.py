@@ -231,6 +231,42 @@ class ValidateCommitRangeTests(unittest.TestCase):
             validate_commit_msg.LEGACY_HISTORY_CUTOFF,
         )
 
+    def test_separator_embedding_message_falls_back_to_structural_reads(self) -> None:
+        """r2 评审 minor：正文嵌入 \x1e 记录分隔符的提交此前把批式流撕成
+        坏记录并抛裸 RuntimeError（掩盖真实诊断）；现在回退到逐提交结构化
+        读取——同一批提交仍被校验，坏主题仍被点名。"""
+        raw_object = (
+            "tree 0000000000000000000000000000000000000000\n"
+            "author Test User <test@example.com> 0 +0000\n"
+            "committer Test User <test@example.com> 0 +0000\n"
+            "\n"
+            "not-a-type: separator in body\x1eembedded\n\ntrailer section\n"
+        )
+        with (
+            patch.object(
+                validate_commit_msg, "git_commit_exists", side_effect=[True, True]
+            ),
+            patch.object(validate_commit_msg, "git") as git_mock,
+            patch.object(
+                validate_commit_msg.subprocess, "check_output", return_value=raw_object
+            ),
+        ):
+            git_mock.side_effect = [
+                # batched stream: the embedded \x1e splits the record
+                "\0".join(("0123456789abcdef", "", "Test User", "test@example.com",
+                            "not-a-type: separator in body"))
+                + "\x1eembedded\n\ntrailer section\n\x1e",
+                # structural fallback commit list
+                "0123456789abcdef\n",
+                # structural fallback per-commit metadata
+                "0123456789abcdef\x00\x00Test User\x00test@example.com\n",
+            ]
+            errors = validate_commit_msg.validate_range("base", "head")
+        # 同一批提交仍被校验：坏主题按标准多行格式点名（前缀带提交短哈希）。
+        self.assertEqual(len(errors), 4, errors)
+        self.assertTrue(errors[0].startswith("0123456789ab "), errors[0])
+        self.assertIn("not-a-type", errors[0])
+
     def test_range_rejects_new_nonconforming_commit(self) -> None:
         with (
             patch.object(

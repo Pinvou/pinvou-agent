@@ -71,6 +71,10 @@ jobs:
                 `PR has ${pr.data.commits} commits but the REST API returns at most 250; ` +
                 "squash or split the PR so DCO coverage is complete.",
               );
+              // Fail without running the signoff filter over the truncated
+              // 250-item prefix — a second, confusing failure message would
+              // otherwise shadow the real diagnosis (r2 review minor).
+              return;
             }
 
             const signoff = /^Signed-off-by:\s+.+\s+<[^<>@\s]+@[^<>\s]+>$/im;

@@ -65,10 +65,11 @@ def apply(rows, annotations, include_semantic_checks=False, archive_run_id=None)
         raise ValueError("input rows already carry adjudication markers; "
                          "adjudication applies to raw automatic receipts only "
                          "(re-application would silently re-baseline the automatic record)")
-    # 运行绑定（round-i 评审）：注与回执必须同属一次运行。run_id 是协议
-    # manifest 的内容哈希（prompt_eval_provenance.run_id，回执行与 manifest
-    # 均携带）；跨运行的注-回执误配会把 A 运行的裁决写到 B 运行的原始记录
-    # 上，而逐行 KEY_FIELDS 相等在两次独立运行间完全可能成立，拦不住。
+    # 运行绑定（round-i 评审）：注与回执必须同属一次运行。run_id 是运行器
+    # 铸造并贯穿 manifest/回执/注的单次运行标识（uuid；prompt_eval_provenance
+    # .run_id 只是可重算的协议指纹，不是运行身份）；跨运行的注-回执误配会把
+    # A 运行的裁决写到 B 运行的原始记录上，而逐行 KEY_FIELDS 相等在两次独立
+    # 运行间完全可能成立，拦不住。
     receipt_runs = {row.get("run_id") for row in rows}
     note_runs = {annotation.get("run_id") for annotation in indexed.values()}
     if archive_run_id is not None:
@@ -88,7 +89,7 @@ def apply(rows, annotations, include_semantic_checks=False, archive_run_id=None)
                          "--archive-run-id for the frozen in-tree archives)")
     if len(note_runs) != 1 or None in note_runs:
         raise ValueError("adjudication note must carry exactly one run_id "
-                         "(the protocol manifest's content-hash run identity; use "
+                         "(the run identity stamped on the receipts' manifest; use "
                          "--archive-run-id for the frozen in-tree archives)")
     if note_runs != receipt_runs:
         raise ValueError(f"cross-run adjudication rejected: note run_id {next(iter(note_runs))!r} "
@@ -132,8 +133,10 @@ def apply(rows, annotations, include_semantic_checks=False, archive_run_id=None)
         # 出处字段缺一即失败（与 boolean 同风格响亮拒绝）：packet_id/note/
         # reviewer 是裁决的溯源身份，静默回填 archive_run_id 会让下游无法
         # 区分「真字段」与「档案绑定兜底」。
+        # None 与缺字段同判（r2 评审 minor）：显式 null 会静默落进输出
+        # 裁决身份，下游无从分辨「真字段」与「占位空值」。
         missing = [name for name in ("packet_id", "note", "reviewer")
-                   if name not in annotation]
+                   if annotation.get(name) is None]
         if missing:
             raise ValueError(f"adjudication is missing provenance fields: {missing}")
         row["adjudication"] = {name: annotation.get(name, archive_run_id)

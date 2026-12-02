@@ -3,6 +3,7 @@
 import importlib.util
 import json
 import os
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -312,8 +313,9 @@ class PlanCompletenessTests(unittest.TestCase):
             self.write_case_fixture(root, 0, 0, "consult", 1)
             self.write_case_fixture(root, 0, 1, "consult", 1)
             self.write_case_fixture(root, 0, 0, "artifact", 2)
-            gaps = stats.input_plan_gaps(root / "results.jsonl", rows,
-                                         turn_counts=legacy.planned_turn_counts(root, json.loads((root / "manifest.json").read_text(encoding="utf-8"))))
+            turn_counts, _degraded = legacy.planned_turn_counts(
+                root, json.loads((root / "manifest.json").read_text(encoding="utf-8")))
+            gaps = stats.input_plan_gaps(root / "results.jsonl", rows, turn_counts=turn_counts)
             self.assertFalse(gaps["complete"])
             # 对账项以 (variant, model, repetition, scenario) 归账（round-17）。
             self.assertEqual(gaps["missing"], [("candidate", "profile-a", 1, "artifact")])
@@ -611,7 +613,7 @@ class PlanCompletenessTests(unittest.TestCase):
                              [{"receipts": str(first / "results.jsonl"),
                                "missing": [["candidate", "profile-b", 0, "consult"]],
                                "partial_turns": [], "unplanned": [],
-                               "truncated_families": []}])
+                               "truncated_families": [], "degraded_plan_counts": []}])
             # 只被自身完整记录覆盖的组保持 complete。
             self.assertEqual(entries[("candidate", "profile-a")]["completeness"]["status"],
                              "complete")
@@ -675,6 +677,59 @@ class PlanCompletenessTests(unittest.TestCase):
                              {"profile-a", "profile-b"})
             self.assertEqual({comparison["model_id"] for comparison in summary["paired_comparisons"]},
                              {"profile-a", "profile-b"})
+
+
+class CorruptPlanFixtureDegradationTests(PlanCompletenessTests):
+    """r2 评审 M2：在场而不可核对的计划轮数（case.json 损坏/结构损坏）不得
+    跌进「从 0 连续」弱口径冒充 complete。turns {0,1} 恰好从 0 连续：case.json
+    完好时对账按声明轮数判 complete；损坏后弱口径同样判 complete——degraded
+    必须把组标回 incomplete、给出明细，--strict 拒绝。"""
+
+    def corrupt_layout(self, case_json_text):
+        directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, directory, True)
+        root = Path(directory)
+        rows = [self.suite_row(scenario="artifact", repetition=0, turn=turn)
+                for turn in range(2)]
+        self.write_run(root, self.suite_manifest(["artifact"], repetitions=1), rows)
+        trial = root / "m0-r0-artifact"
+        trial.mkdir()
+        (trial / "case.json").write_text(case_json_text, encoding="utf-8")
+        return root, rows
+
+    def test_corrupt_case_json_cannot_masquerade_as_complete(self):
+        root, _ = self.corrupt_layout("{ not json")
+        manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
+        counts, degraded = legacy.planned_turn_counts(root, manifest)
+        self.assertEqual(counts, {})
+        self.assertEqual(degraded, [("candidate", "profile-a", 0, "artifact")])
+        result = self.run_cli("summarize-prompt-eval.py", [root / "results.jsonl"])
+        self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace")[-300:])
+        completeness = json.loads(result.stdout.decode("utf-8"))[0]["completeness"]
+        self.assertEqual(completeness["status"], "incomplete",
+                         "corrupt case.json must not fall back to a complete verdict")
+        self.assertEqual(completeness["inputs"][0]["degraded_plan_counts"],
+                         [["candidate", "profile-a", 0, "artifact"]])
+        strict = self.run_cli("summarize-prompt-eval.py", [root / "results.jsonl"], "--strict")
+        self.assertNotEqual(strict.returncode, 0, "--strict must refuse degraded completeness")
+
+    def test_intact_case_json_still_reconciles_to_complete(self):
+        root, _ = self.corrupt_layout(json.dumps({"prompts": ["p", "p"]}))
+        manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
+        counts, degraded = legacy.planned_turn_counts(root, manifest)
+        self.assertEqual(counts, {("candidate", "profile-a", 0, "artifact"): 2})
+        self.assertEqual(degraded, [])
+        result = self.run_cli("summarize-prompt-eval.py", [root / "results.jsonl"])
+        self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace")[-300:])
+        completeness = json.loads(result.stdout.decode("utf-8"))[0]["completeness"]
+        self.assertEqual(completeness["status"], "complete",
+                         "an intact plan fixture must keep reconciling to complete")
+
+    def test_structurally_broken_case_json_counts_as_degraded_too(self):
+        root, _ = self.corrupt_layout(json.dumps({"prompts": []}))
+        counts, degraded = legacy.planned_turn_counts(root, json.loads((root / "manifest.json").read_text(encoding="utf-8")))
+        self.assertEqual(counts, {})
+        self.assertEqual(degraded, [("candidate", "profile-a", 0, "artifact")])
 
 
 if __name__ == "__main__":

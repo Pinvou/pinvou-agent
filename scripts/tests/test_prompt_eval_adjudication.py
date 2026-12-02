@@ -109,6 +109,21 @@ class TranscriptAdjudicationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "already carry adjudication markers"):
             adjudication.apply([dict(adjudicated[0])], [annotation])
 
+    def test_provenance_fields_are_required_and_null_counts_as_missing(self):
+        # r2 评审 minor：packet_id/note/reviewer 缺一即响亮拒绝，且该拒绝
+        # 路径此前没有单测；显式 null 与缺字段同判——null 落进输出裁决
+        # 身份会让下游无法分辨真字段与占位空值。
+        for drop in ("packet_id", "note", "reviewer"):
+            row, annotation = self.fixture()
+            annotation.pop(drop)
+            with self.assertRaisesRegex(ValueError, "provenance fields"):
+                adjudication.apply([row], [annotation])
+        for null in ("packet_id", "note", "reviewer"):
+            row, annotation = self.fixture()
+            annotation[null] = None
+            with self.assertRaisesRegex(ValueError, "provenance fields"):
+                adjudication.apply([row], [annotation])
+
     def test_partial_or_duplicate_review_is_rejected(self):
         row, annotation = self.fixture()
         for annotations in [[], [annotation, annotation]]:

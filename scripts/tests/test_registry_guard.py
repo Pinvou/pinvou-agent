@@ -1131,6 +1131,23 @@ class DuplicateRegistrationTests(unittest.TestCase):
         self.assertIn("outside the scanned lib module graph", err)
         self.assertIn("wired::tests::critical_pin", err)
 
+    def test_main_fails_closed_on_macro_generated_pin_shape(self):
+        # r2 review minor: a pin whose fn carries no attribute run in source
+        # (a proc-macro generates #[test]; cargo lists the test, the lexer
+        # sees no run) lands an EMPTY entry in unattributable. The bare
+        # key-presence net treated that as attribution and stayed green,
+        # defeating the round-12 fail-closed contract; the net now requires
+        # recorded locations before an unattributable hit suppresses it.
+        source = "#[cfg(test)]\nmod real;\n"
+        code, err = self._run_main(
+            ["real::tests::critical_pin"],
+            source=source,
+            required=["real::tests::critical_pin"],
+            files={"real/mod.rs": "mod tests {\n    fn critical_pin() {}\n}\n"},
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("outside the scanned lib module graph", err)
+
     def test_main_rejects_arguments(self):
         import sys
 

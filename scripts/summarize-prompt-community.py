@@ -75,7 +75,12 @@ def manifest_of(path):
     manifest = path.parent / "manifest.json"
     if not manifest.is_file():
         return None
-    return json.loads(manifest.read_text(encoding="utf-8"))
+    try:
+        return json.loads(manifest.read_text(encoding="utf-8"))
+    except ValueError as error:
+        # r2 评审 minor：损坏 manifest 的报错必须带路径——裸 JSONDecodeError
+        # 让用户在多目录汇总时无从定位坏文件。
+        raise ValueError(f"{manifest}: unreadable run manifest JSON ({error})") from error
 
 
 def input_plan_gaps(path, rows, turn_counts=None):
@@ -149,7 +154,10 @@ def cross_check_manifest_repetitions(receipts, repetitions):
         manifest = path.parent / "manifest.json"
         if not manifest.is_file():
             continue
-        observed = json.loads(manifest.read_text(encoding="utf-8")).get("repetitions")
+        try:
+            observed = json.loads(manifest.read_text(encoding="utf-8")).get("repetitions")
+        except ValueError as error:
+            raise ValueError(f"{manifest}: unreadable run manifest JSON ({error})") from error
         if observed != repetitions:
             raise SystemExit(f"run manifest {manifest} declares repetitions={observed!r}; "
                              f"refusing to summarize with --repetitions {repetitions}")

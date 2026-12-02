@@ -352,12 +352,12 @@ class ModelIdentityStabilityTests(unittest.TestCase):
     置跨实例（≈跨进程）同指纹；上游 base_url 漂移改变指纹；凭据值绝不入
     指纹。"""
 
-    def _template(self, root, base_url="http://127.0.0.1:9"):
+    def _template(self, root, base_url="http://127.0.0.1:9", credential="k1"):
         template = root / "template"
         template.mkdir(parents=True, exist_ok=True)
         profile = {"id": "m", "model": "test-model", "preset": "custom",
                    "base_url": base_url,
-                   "credential_ref": {"kind": "keyring", "id": "k1"}}
+                   "credential_ref": {"kind": "keyring", "id": credential}}
         settings = {"advanced": {"saved_models": [profile]}}
         (template / "settings.json").write_text(json.dumps(settings), encoding="utf-8")
         cli = root / "credential-cli"
@@ -404,6 +404,25 @@ class ModelIdentityStabilityTests(unittest.TestCase):
             finally:
                 first.close()
             self._template(root, base_url="http://127.0.0.1:10")
+            second = model_proxy.ModelProxy(cli, template, "m")
+            try:
+                after = provenance.model_profile_hash(second.model_identity)
+            finally:
+                second.close()
+            self.assertNotEqual(before, after)
+
+    def test_credential_ref_drift_changes_the_fingerprint(self):
+        # r2 评审 minor（覆盖缺口）：credential_ref 在身份内，换凭据条目
+        # 必须改变指纹——resume 才能拒绝「同端点、换凭据」的漂移。
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            template, cli = self._template(root, credential="k1")
+            first = model_proxy.ModelProxy(cli, template, "m")
+            try:
+                before = provenance.model_profile_hash(first.model_identity)
+            finally:
+                first.close()
+            self._template(root, credential="k2")
             second = model_proxy.ModelProxy(cli, template, "m")
             try:
                 after = provenance.model_profile_hash(second.model_identity)

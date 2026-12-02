@@ -100,7 +100,11 @@ assert all(math.isclose(f(p, d), e, abs_tol=1e-9) for p, d, e in
 
 def audit(directory):
     rows = [json.loads(line) for line in (directory / "results.jsonl").read_text(encoding="utf-8").splitlines()]
-    manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
+    try:
+        manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
+    except ValueError as error:
+        raise ValueError(f"{directory / 'manifest.json'}: unreadable run manifest "
+                         f"JSON ({error})") from error
     models = manifest["model_ids"]
     for original in rows:
         row = dict(original)
