@@ -2,7 +2,7 @@
 // strings the Rust emitters pin:
 // - scope::CONSENT_SYNC_FAILURE_MARKER — the INSTALL channels (tool/skill/
 //   import post-landing consent + the defensive ima matcher), asserted on the
-//   Rust side by the value legs in skill_gate.rs;
+//   Rust side by the value legs in features/connectors/skill_gate.rs;
 // - scope::CONNECT_CONSENT_SYNC_FAILURE_MARKER — the CONNECT channel
 //   (feat/connector-connect-grants-enable: the CLI connector connect flow
 //   records an ENABLE grant, so its persist failure is fail-closed and gets
@@ -205,14 +205,17 @@ assert.ok(
   'the install channels keep the install helper — the connect helper is the connector gate channel only',
 );
 
-// (c) The skill-gate channel's Rust leg (the connect channel).
+// (c) The skill-gate channel's Rust leg (the connect channel). On the
+// Official trait design the channel's emit sites are the grant-tail and
+// completion helpers in skill_gate.rs itself.
 const skillGateSrc = readFileSync(join(rustDir, 'connectors/skill_gate.rs'), 'utf8');
 // Pin the Rust-side VALUE test by name — a rename or
 // rewrite that left the constant referenced only from a comment would
-// otherwise hollow this leg silently.
+// otherwise hollow this leg silently. (The value legs moved with the
+// skill-gate tests into the connectors gate module's tests mod.)
 assert.ok(
   skillGateSrc.includes('fn skill_gate_consent_failure_message_keeps_the_frontend_marker'),
-  'skill_gate.rs must keep the Rust-side value contract test this leg leans on (fn skill_gate_consent_failure_message_keeps_the_frontend_marker)',
+  'skill_gate tests must keep the Rust-side value contract test this leg leans on (fn skill_gate_consent_failure_message_keeps_the_frontend_marker)',
 );
 assertRoutesThroughSharedHelper('skill_gate', skillGateSrc, 'connect_consent_sync_failure_message', CONNECT_TAIL);
 
@@ -390,7 +393,7 @@ assert.ok(
 // outlives the dismissed card, and clearing here re-arms the enabled-by-default
 // connected banner (the P2 scenario's final step).
 {
-  const resetFlow = store.match(/const resetFlow = \(\{ setBusyId \}\) => \{[\s\S]*?\n {6}\};/);
+  const resetFlow = store.match(/const resetFlow = \(\{ setBusyId[^}]*\}\) => \{[\s\S]*?\n {6}\};/);
   assert.ok(resetFlow, 'resetFlow must stay recognizable');
   assert.ok(
     !resetFlow[0].includes('setConsentSyncFailed'),

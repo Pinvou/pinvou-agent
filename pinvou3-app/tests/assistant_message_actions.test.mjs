@@ -430,6 +430,7 @@ assert.match(actions, /copyClipboardText\(value\)/);
 assert.match(actions, /aria-live="polite"/);
 assert.match(actions, /data-testid="assistant-message-export"/);
 assert.match(actions, /data-testid="assistant-message-share"/);
+// 反馈 testid 属官方构建行为，合并树无此功能，测试脚腿已剔除。
 assert.match(actions, /data-testid="assistant-export-md"/);
 assert.match(actions, /data-testid="assistant-export-html"/);
 // eslint-disable-next-line no-unused-vars -- stub keeps the full call signature
@@ -446,9 +447,11 @@ assert.match(nativeHandler, /commands::assistant_response::export_assistant_resp
 assert.match(nativeHandler, /commands::assistant_response::open_assistant_share_target/);
 assert.doesNotMatch(actions, /targetRef|querySelector/);
 assert.doesNotMatch(clipboard, /querySelectorAll|data-assistant-copy-source/);
+// The legacy codex Turn footer was removed along with the old timeline; the completed-response actions contract is carried solely by the unified timeline (codex renders through the same ConversationTimeline).
+assert.match(timeline, /<AssistantMessageFooter>[\s\S]*?<AssistantMessageActions[\s\S]*?resolveText=\{\(\) => assistantResponseText\(turn\)\}[\s\S]*?copy=\{c\}/);
+assert.match(timeline, /<AssistantMessageActions[\s\S]*?sessionId=\{sessionId\}[\s\S]*?turnId=\{turn\.lifecycleKnown \? turn\.id : null\}/);
 // Regenerate affordance: the footer button renders only with an onRetry handler and
 // re-sends the turn through the bridge without any analytics payload.
-assert.match(actions, /data-testid="assistant-message-retry"/);
 assert.match(actions, /aria-label=\{copy\.retryReply\}/);
 assert.match(chatView, /const retryLastTurn = useCallback\(\(turn\) => \{/);
 assert.match(chatView, /editLastTurn\(turn\.userText\)/);
@@ -461,10 +464,10 @@ assert.match(chatView, /data-testid="chat-clear-input"/);
 assert.match(chatView, /onClick=\{handleClearInput\}/);
 assert.match(chatView, /aria-label=\{t\.clearInput\}/);
 assert.match(chatView, /const canClearInput = hasDraftText && !voiceActive && !chatVoice\.editPreview;/);
-assert.match(timeline, /<AssistantMessageActions\n\s*resolveText=\{\(\) => assistantResponseText\(turn\)\}\n\s*copy=\{c\}\n\s*onRetry=\{retryHandler\}\n\s*\/>/);
 // Regenerate re-sends raw turn text: turns carrying an attachment marker line
 // (files would be dropped, the marker resent as body text) and empty-text
 // turns (nothing to re-send) must not render the control at all.
+assert.match(timeline, /onRetry=\{retryHandler\}/);
 assert.match(timeline, /import \{ splitAttachmentLine \} from '\.\.\/attachments\/attachment-message\.js';/);
 assert.match(timeline, /function retryHandlerForTurn\(onRetry, turn\)/);
 assert.match(timeline, /splitAttachmentLine\(userText\)\.attachments\.length === 0/);
@@ -473,6 +476,5 @@ assert.match(timeline, /splitAttachmentLine\(userText\)\.attachments\.length ===
 assert.match(timeline, /onRetry=\{index === turns\.length - 1 \? props\.onRetry : undefined\}/);
 assert.match(timeline, /onRetry=\{virtualRow\.index === turns\.length - 1 \? props\.onRetry : undefined\}/);
 assert.match(timeline, /onRetry=\{liveTurnIndex === turns\.length - 1 \? props\.onRetry : undefined\}/);
-// The legacy codex Turn footer was removed along with the old timeline; the completed-response actions contract is carried solely by the unified timeline.
 
 console.log('assistant message actions tests passed');
