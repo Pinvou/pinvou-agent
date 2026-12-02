@@ -746,7 +746,7 @@ test('user popups stay hidden until a page commit or a download settles', () => 
   // though a marker commit never publishes.
   assert.match(
     nativeHost,
-    /\.observe_started\(&started_url\);[\s\S]{0,1400}if started_url != "about:blank"\s*&& !committed_navigation_publication/,
+    /\.observe_started\(&started_url\);[\s\S]{0,1700}if started_url != "about:blank"\s*&& !committed_navigation_publication/,
   );
   // Download admission marks the popup so its watchdog can never publish a
   // visible tab around a streaming transfer; settlement closes the surface.
@@ -788,6 +788,13 @@ test('user popups stay hidden until a page commit or a download settles', () => 
   assert.match(publishManager[0], /let verdict = \{\s*let mut surface = self\.native_surface\.lock\(\);/);
   assert.match(publishManager[0], /Failed to publish page popup after commit/);
   assert.match(publishManager[0], /rollback_staged_popup_publish_failure\(\s*app,\s*browser_session_id,\s*tab_token,?\s*\)/);
+  // The deferred publication owns the only user-visible signal for a page
+  // popup: its success arm must emit browser:tabs-changed, or the popup
+  // stays off the frontend tab list until an unrelated tabs event.
+  assert.match(
+    publishManager[0],
+    /Ok\(true\) => \{\s*if let Some\(app\) = app \{\s*let _ = app\.emit\(\s*"browser:tabs-changed",\s*json!\(\{ "sessionId": browser_session_id, "tab": tab_token \}\),\s*\);\s*\}\s*true\s*\}/,
+  );
   const settlePopup = nativeHost.match(
     /pub fn settle_staged_popup_download\(([\s\S]*?)\n {4}\}\n/,
   );
