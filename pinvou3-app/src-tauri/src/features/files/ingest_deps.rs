@@ -207,9 +207,12 @@ pub(super) fn archive_tool_command() -> Command {
 pub(super) fn libreoffice_tool_command() -> Command {
     let mut command =
         crate::platform::process::HiddenCommand::new(crate::platform::os::libreoffice_tool_path());
-    // macOS: soffice 携带的 fontconfig 定位不到默认配置前缀（/usr/local/etc/fonts
-    // 不存在），只能看到自带西文字体，CJK 字形在 PDF 导出里整段丢失。平台适配器
-    // 生成自包含配置并经 FONTCONFIG_FILE 注入；其他平台返回空、不加任何环境。
+    // macOS: soffice's bundled fontconfig cannot locate its default config
+    // prefix (/usr/local/etc/fonts does not exist), so it sees only its
+    // bundled Latin fonts and CJK glyphs are dropped wholesale from PDF
+    // export. The platform adapter generates a self-contained config and
+    // injects it via FONTCONFIG_FILE; other platforms return empty and add
+    // no environment.
     command.envs(crate::platform::os::libreoffice_fontconfig_env());
     command
 }
@@ -368,11 +371,14 @@ mod tests {
         assert!(arg.ends_with("profile%20dir"));
     }
 
-    /// soffice 转换命令必须携带平台字体枚举环境：macOS 注入 `FONTCONFIG_FILE`
-    ///（headless fontconfig 定位不到默认配置前缀时的修复通道），其他平台不加
-    /// 任何环境。误删注入会让 CJK 预览退回整段丢字状态。构建器与断言基准都在
-    /// `with_temp_home` 内求值——macOS 的生产写入路径落到重定向的临时 home，
-    /// 不触碰真实 `~/.pinvou3`。
+    /// The soffice conversion command must carry the platform font
+    /// enumeration environment: macOS injects `FONTCONFIG_FILE` (the repair
+    /// channel for a headless fontconfig that cannot locate its default
+    /// config prefix), other platforms add nothing. Deleting the injection
+    /// silently returns the CJK preview to wholesale glyph loss. The builder
+    /// and the assertion baseline are both evaluated inside `with_temp_home`
+    /// — the macOS production write path lands in the redirected temp home
+    /// and never touches the real `~/.pinvou3`.
     #[test]
     fn libreoffice_command_carries_platform_fontconfig_env() {
         crate::platform::test_support::with_temp_home("files-fontconfig-env-wiring", || {
@@ -390,15 +396,20 @@ mod tests {
                 .collect();
             injected.sort();
             let expected = crate::platform::os::libreoffice_fontconfig_env();
-            assert_eq!(injected, expected, "soffice 命令环境必须与平台适配器一致");
+            assert_eq!(
+                injected, expected,
+                "soffice command env must equal the platform adapter's"
+            );
         });
     }
 
-    /// 端到端红绿（需要本机安装 LibreOffice，CI 跳过）：经生产命令构建器把一份
-    /// 指定中文字体的 fodt 转 PDF，嵌入字体必须出现 CJK 家族。fontconfig 注入
-    /// 被移除时此测试变红（只嵌入自带西文字体、CJK 字形整段丢失）。
+    /// End-to-end red/green (needs a local LibreOffice install; skipped on
+    /// CI): convert a fodt specifying a Chinese font through the production
+    /// command builder to PDF; the embedded fonts must include a CJK family.
+    /// Removing the fontconfig injection turns this test red (only the
+    /// bundled Latin fonts get embedded, CJK glyphs are lost wholesale).
     #[test]
-    #[ignore = "需要 libreoffice"]
+    #[ignore = "needs libreoffice"]
     fn libreoffice_pdf_export_embeds_cjk_font_for_cjk_text() {
         if !system_tools().libreoffice {
             return;
