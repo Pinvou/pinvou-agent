@@ -24,7 +24,7 @@
 > 编辑前推荐先调用 `doc.get_outline` 获取文档大纲结构，了解各标题和正文的可操作位置。
 >
 > 当用户要求「在文档开头插入」时，需向用户确认是在「文档标题之前」（使用 `HEADING_LEVEL_TITLE` 的 `title_start`）还是「正文开头/标题之后」（使用 `HEADING_LEVEL_TITLE` 的 `content_start`）插入，未明确时应主动询问。
-> 
+>
 > 当用户要求将结果写入 Word 文档时，推荐组合使用：1. 用 `manage.create_file`（`file_type=doc`）创建一个空白 Word 文档 2. 调用 `doc.get_last_operable_pos` 获取可操作位置 3. 调用 `doc.insert_markdown` 将 Markdown 内容写入文档。
 
 ---
@@ -822,7 +822,7 @@
 > ⚠️ **关于「在文档开头插入」的位置说明**：文档大纲的根节点通常是 `HEADING_LEVEL_TITLE`（文档标题），其 `title_start` 表示文档标题之前的位置，`content_start` 表示标题之后、正文开头的位置。当用户要求"在文档开头插入内容"时，需要向用户确认具体含义：
 > - **在文档标题之前插入**：使用 `HEADING_LEVEL_TITLE` 节点的 `title_start`
 > - **在正文开头插入（标题之后）**：使用 `HEADING_LEVEL_TITLE` 节点的 `content_start`
-> 
+>
 > 如果用户未明确说明，应主动询问用户确认具体插入位置。
 
 ### 调用示例

@@ -401,6 +401,7 @@ def main() -> int:
     if not all_records:
         stats.add_warning("查询完成，但未得到任何签到记录")
 
+    # 转换为报表行
     rows = transform_records_to_rows(all_records, user_info_map)
 
     # 按日期时间排序（日期列索引=3，时间列索引=4）

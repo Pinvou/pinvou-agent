@@ -1,6 +1,6 @@
 # 通讯录（组织架构）
 
-> #8 的 **lite**（`get-contact-self`、`search-person`、`search-user` 三节）见 [lite-recipes.md](./lite-recipes.md)「#8 通讯录」。下列 recipe、专用规则与消歧请在命中 #8 且**超出**上述 lite 时阅读本文。  
+> #8 的 **lite**（`get-contact-self`、`search-person`、`search-user` 三节）见 [lite-recipes.md](./lite-recipes.md)「#8 通讯录」。下列 recipe、专用规则与消歧请在命中 #8 且**超出**上述 lite 时阅读本文。
 > 产品命令见 [contact.md](../products/contact.md)。通用批量与串行查询约定见 [conventions.md](_common/conventions.md)。
 
 ## 专用规则（#8 非 lite 步骤必守）

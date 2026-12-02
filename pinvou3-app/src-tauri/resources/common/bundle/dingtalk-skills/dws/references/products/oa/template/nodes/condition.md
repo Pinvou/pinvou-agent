@@ -208,7 +208,7 @@
         "childNode": {
           "name": "办理人",
           "isDefaultName": true,
-          "type": "handler",
+          "type": "audit",
           "prevId": "13e5_6934",
           "nodeId": "4be9_e43d",
           "properties": {

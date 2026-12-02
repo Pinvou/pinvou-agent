@@ -14,7 +14,7 @@
 ## 命令示例
 
 ```bash
-# 查询 woxxx 和 woyyy 在 2026-04-07 09:00:00 和 2026-04-07 18:00:00 之间的空闲时段，并且必须是60分钟整块的 
+# 查询 woxxx 和 woyyy 在 2026-04-07 09:00:00 和 2026-04-07 18:00:00 之间的空闲时段，并且必须是60分钟整块的
 wecom-cli calendar schedules free list --json '{
   "userids": [{"userid": "woxxx"}, {"userid": "woyyy"}],
   "begin_time": "2026-04-07 09:00:00",

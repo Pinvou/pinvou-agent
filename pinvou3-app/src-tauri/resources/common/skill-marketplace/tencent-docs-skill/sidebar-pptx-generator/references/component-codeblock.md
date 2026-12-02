@@ -62,7 +62,7 @@ console.log(fibonacci(10)); // 55`}
 
 class UserService {
   private users: Map<string, User> = new Map();
-  
+
   addUser(user: User): void {
     this.users.set(user.id, user);
   }
