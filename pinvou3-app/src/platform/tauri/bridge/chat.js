@@ -345,6 +345,7 @@ function rebuiltQueuedMetaPayload(item, userText) { return pinvouSharedtauriChat
     });
     turnUsageDirty[sid] = false; // 新一轮开始，重置口径保护
     const turnOwnerBuffer = getBuffer(sid);
+    const expectedMode = sid === state.activeSessionId ? state.modeState?.mode : turnOwnerBuffer?.modeState?.mode;
     let submittedMessage = null;
     let submittedMessagePos = -1;
     let submittedUserItemId = 0;
@@ -395,7 +396,10 @@ function rebuiltQueuedMetaPayload(item, userText) { return pinvouSharedtauriChat
     });
     notify();
     emitPetEvent("pet:turn_start", sid);
-    return invoke("chat", { message: text, attachments: attachmentsPayload, sessionId: sid, restrictTools: !!restrictTools })
+    const submission = expectedMode === "plan" || expectedMode === "yolo"
+      ? invoke("chat", { message: text, attachments: attachmentsPayload, sessionId: sid, restrictTools: !!restrictTools, expectedMode })
+      : Promise.reject(new Error("session_mode_changed"));
+    return submission
       .then(function () {
         // 新一轮已被后端受理：会话中未提交的「打开」（pending enable）自此进入
         // 上下文并锁死（ComposerToolMenu 监听）。bridge 层不反向依赖 features，
@@ -412,7 +416,7 @@ function rebuiltQueuedMetaPayload(item, userText) { return pinvouSharedtauriChat
         }
         return true;
       })
-      .catch(function (err) {
+      .catch(async function (err) {
         console.warn("[pinvou3][chat-ui] send failed", {
           sid,
           error: err && err.toString ? err.toString() : err,
@@ -456,7 +460,9 @@ function rebuiltQueuedMetaPayload(item, userText) { return pinvouSharedtauriChat
           // the web bridge: toString() prepends "Error: " and would defeat
           // the stable-code prefix matching.
           let errorText = String(err && err.message ? err.message : err || "");
-          if (errorText.indexOf("image_input_unsupported") === 0) {
+          if (errorText === "session_mode_changed") {
+            errorText = bt("sessionModeChanged");
+          } else if (errorText.indexOf("image_input_unsupported") === 0) {
             errorText = errorText.includes("能力未知")
               ? bt("imageUnknown")
               : bt("imageUnsupported");
@@ -482,6 +488,9 @@ function rebuiltQueuedMetaPayload(item, userText) { return pinvouSharedtauriChat
           });
         });
         notify();
+        if (errorText === "session_mode_changed" && state.activeSessionId === sid) {
+          await context.refreshActiveMode();
+        }
         if (surfaceFailure) throw err;
         return false;
       });

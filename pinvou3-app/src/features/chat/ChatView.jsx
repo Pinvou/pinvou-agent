@@ -3311,7 +3311,7 @@ const ToolWelcomeCard = ({ toolId, t, onSend }) => {
           await bridge.interaction.setPlanModeNext();
           return;
         }
-        if (target !== 'yolo' || !isPlan) return;
+        if (target !== 'yolo') return;
         const gateSid = activeSessionId;
         // Post-await re-checks live inside chatYoloGateAllows: the
         // adjudication is for the session captured at click time, and the
