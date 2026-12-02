@@ -213,7 +213,7 @@ function isActionablePlanCard(sid, itemId, planId) { return pinvouSharedtauriInt
     if (isBusyFor(sid) || !isActionablePlanCard(sid, itemId, planTicket)) return;
     if (planBuffer) {
       planBuffer.localTurnOwned = true;
-      planBuffer.localTurnMode = null;
+      planBuffer.localTurnAdmission = null;
       planBuffer.remoteTurnActive = false;
       planBuffer.remoteTerminalSeen = false;
       planBuffer.remoteCommittedRevision = "";
@@ -389,7 +389,7 @@ async function submitUserInput(itemId, toolCallId, answers, questions) { return 
     // 状态下跨回合串用(与 web bridge 的 editLastTurn 对齐)。
     if (editBuffer) {
       editBuffer.localTurnOwned = true;
-      editBuffer.localTurnMode = null;
+      editBuffer.localTurnAdmission = null;
       editBuffer.remoteTurnActive = false;
       editBuffer.remoteTerminalSeen = false;
       editBuffer.remoteCommittedRevision = "";
