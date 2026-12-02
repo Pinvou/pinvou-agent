@@ -660,8 +660,8 @@ assert.match(
 );
 assert.match(
   settingsViewSource,
-  /const editingConflicted = editingPair\s*\n\s*\? savedOthers\.some\(other => editingPair && pairConflict\(editingPair, other\)\)\s*\n\s*: false;\s*\n\s*const introducedSaved = savedOthers\.some\(other => pairConflict\(formPair, other\)\) && !editingConflicted;/,
-  'the saved-key arm must use the pairwise INTRODUCED rule (round-36 J+zhuowp P2: legacy-pair renames preserve their conflict relation and proceed; fresh duplicates block)',
+  /const editingConflicted = editingPair\s*\n\s*\? savedOthers\.some\(other => editingPair && pairConflict\(editingPair, other\)\)\s*\n\s*: false;[\s\S]{0,400}const introducedSaved = savedOthers\.some\(other => pairConflict\(formPair, other\) && !other\.firstRun\) && !editingConflicted;/,
+  'the saved-key arm must use the pairwise INTRODUCED rule (round-36 J+zhuowp P2: legacy-pair renames preserve their conflict relation and proceed; fresh duplicates block; synthesized stock rows are exempt — the native first-run replacement absorbs them, round-36 zhuowp P2-2)',
 );
 assert.match(
   settingsViewSource,

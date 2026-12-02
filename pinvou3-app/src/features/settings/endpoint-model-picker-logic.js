@@ -350,6 +350,10 @@ export function savedIdentityPairs(savedModels) {
     // edited record by id (not by its opening identity) works in both the
     // live list and the confirmed mirror.
     pair.id = model.id;
+    // Round-36 review (zhuowp P2-2): the stock first-run row rides its
+    // migration provenance — the form guard exempts a conflict whose only
+    // source is this row (the native first-run add replaces it).
+    pair.firstRun = model.first_run_synthesized === true;
     pairs.push(pair);
   }
   return pairs;

@@ -2008,7 +2008,10 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
       const editingConflicted = editingPair
         ? savedOthers.some(other => editingPair && pairConflict(editingPair, other))
         : false;
-      const introducedSaved = savedOthers.some(other => pairConflict(formPair, other)) && !editingConflicted;
+      // Round-36 review (zhuowp P2-2): a conflict whose only source is the
+      // stock first-run row does not block the add — the native first-run
+      // replacement path absorbs it. firstRun rows ride the pair flag.
+      const introducedSaved = savedOthers.some(other => pairConflict(formPair, other) && !other.firstRun) && !editingConflicted;
       // Read-failure freeze (review P2): the empty list must not retract
       // confirmed identities — the effect above skips the mirror refresh,
       // and this form-level check folds the frozen mirror in (pairwise,
