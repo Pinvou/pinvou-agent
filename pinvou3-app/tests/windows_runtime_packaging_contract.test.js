@@ -325,6 +325,20 @@ assert.match(
   /\$files = @\(if \(@\(\$KnownFiles\)\.Count -gt 0\)/u,
   "the stage manifest must coerce its files value through @() — an if-statement assignment unrolls a single-element result into a scalar",
 );
+assert.ok(
+  [...runtimeScript.matchAll(/Where-Object \{ \$_ -is \[string\] \}/gu)].length >= 2,
+  "resolver git value readers must strip stderr ErrorRecords from the parsed value while keeping them for throw diagnostics",
+);
+assert.match(
+  initScript,
+  /return @\(\$output \| Where-Object \{ \$_ -is \[string\] \}\)/u,
+  "init-submodule's git value reader must strip stderr ErrorRecords the same way",
+);
+assert.match(
+  initScript,
+  /\$ErrorActionPreference = 'Continue'\r?\n {4}\$output = @\(& git -C \$runtimeRoot rev-parse HEAD 2>\$null\)/u,
+  "the current-commit probe must run inside a Continue window so benign git stderr cannot abort the empty-commit fallback",
+);
 assert.match(runtimeScript, /vcRedist\.minimumVersion/u);
 assert.match(runtimeScript, /System\.Diagnostics\.FileVersionInfo/u);
 assert.match(runtimeScript, /\$vcActualVersion -lt \$vcMinimumVersion/u);
