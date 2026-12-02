@@ -342,7 +342,7 @@ function rebuiltQueuedMetaPayload(item, userText) { return pinvouSharedtauriChat
     return modeState?.mode ?? null;
   }
 
-  function doSendFor(sid, text, displayText, attachmentsPayload, meta, restrictTools, surfaceFailure, expectedMode = sessionMode(sid), fromQueue = false) {
+  function doSendFor(sid, text, displayText, attachmentsPayload, meta, restrictTools, surfaceFailure, expectedMode, fromQueue = false) {
     safeConsoleInfo("[pinvou3][chat-ui] send start", {
       sid,
       textLen: (text || "").length,
@@ -402,8 +402,10 @@ function rebuiltQueuedMetaPayload(item, userText) { return pinvouSharedtauriChat
     });
     notify();
     emitPetEvent("pet:turn_start", sid);
-    const submission = expectedMode === "plan" || expectedMode === "yolo"
-      ? invoke("chat", { message: text, attachments: attachmentsPayload, sessionId: sid, restrictTools: !!restrictTools, expectedMode })
+    const payload = { message: text, attachments: attachmentsPayload, sessionId: sid, restrictTools: !!restrictTools };
+    if (expectedMode !== undefined) payload.expectedMode = expectedMode;
+    const submission = expectedMode === undefined || expectedMode === "plan" || expectedMode === "yolo"
+      ? invoke("chat", payload)
       : Promise.reject(new Error("session_mode_changed"));
     return submission
       .then(function (turnGeneration) {

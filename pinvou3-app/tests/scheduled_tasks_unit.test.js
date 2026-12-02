@@ -6911,6 +6911,24 @@ async function desktopQueueKeepsStaleHeadDuringModeRefresh() {
   finishRefresh({ mode });
 }
 
+async function desktopBackgroundReplyUsesNativeSessionMode() {
+  const harness = createBridgeHarness();
+  const { bridge, handlers } = harness;
+  const sid = 'chat-unopened-plan';
+  const submissions = [];
+  handlers.list_sessions = () => [{ id: sid, title: 'Plan conversation' }];
+  handlers.get_mode_state = () => ({ mode: 'plan' });
+  handlers.chat = (args) => {
+    submissions.push(args);
+    if (Object.hasOwn(args, 'expectedMode')) throw new Error('session_mode_changed');
+  };
+  await bridge.lifecycle.init();
+  const result = await bridge.chat.sendMessageToSession(sid, 'reply to the Plan session');
+  assert.equal(result.queued, false);
+  assert.equal((await result.completion).ok, true);
+  assert.equal(submissions[0].sessionId, sid);
+}
+
 async function remoteAcceptPlanConvergesAcrossClients() {
   const harness = createBridgeHarness();
   const bridge = harness.bridge;
@@ -9764,6 +9782,7 @@ Promise.resolve()
   .then(desktopSendChecksTheDisplayedMode)
   .then(desktopQueueIgnoresLateModeAcknowledgments)
   .then(desktopQueueKeepsStaleHeadDuringModeRefresh)
+  .then(desktopBackgroundReplyUsesNativeSessionMode)
   .then(remoteAcceptPlanConvergesAcrossClients)
   .then(activePlanSurvivesUnrelatedTerminalHydrate)
   .then(activePlanHydrateMigratesTicketWithoutDuplicate)
