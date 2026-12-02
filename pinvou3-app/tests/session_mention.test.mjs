@@ -28,6 +28,9 @@ import {
   buildSessionMessageBlock,
   splitSessionMessageBlock,
 } from '../src/features/chat/session-message-block.js';
+// 场景发送载荷的生产入口（2026-11-28 评审 P3 后半）：ChatView 发送路径经它写
+// 来源标记，行为沙箱注入真实现而不是 stub，标记/提示句契约随场景断言一并覆盖。
+import { markSceneComposerBody } from '../src/shared/scene-attachment-prompt-copy.js';
 
 // Windows-CRLF portability (round-20 zhuowp): multi-line extraction and
 // contract compares are LF-anchored; normalize at the read boundary so the
@@ -330,17 +333,26 @@ test('auto-title contract: both bridges name the session from the stripped body 
     'the unattributed sender header never feeds auto-naming either',
   );
   assert.deepEqual(await runTitle(BODY), [BODY], 'plain bodies pass through');
-  // Both bridges reach the shared body: each lane forwards its persist
-  // entrypoint through the shared cluster, so the behavior above covers
-  // both lanes by construction.
-  for (const [rel, forwarder] of [
-    ['../src/platform/tauri/bridge.js', 'async function persistMessagesFor(sid) { return pinvouSharedtauriMain().persistMessagesFor(sid); }'],
-    ['../src/platform/web/bridge.js', 'async function persistMessagesFor(sid) { return pinvouSharedweb().persistMessagesFor(sid); }'],
+  // 移植版处置（T4a/T4b，fork-modifications §12 登记的分歧）：persistMessagesFor
+  // 的 lane 本体不再壳化转发共享基座——官方 lane 本体的自动标题按 user 轮次
+  // 落空顺延，helpers/upstream 版只取首条 user，上游采纳前两侧 lane 各自保留
+  // 本体。单一来源契约因此收敛到发布到 window 全局的解析器上：两个 lane 本体
+  // 都必须消费 __PINVOU_SCENE_PAYLOAD__.sceneTitleSource 与
+  // __PINVOU_SESSION_MESSAGE__.splitSessionMessageBlock（上方行为测试钉住的
+  // 正是这两个解析器），题名剥离仍只有一处真相。
+  for (const rel of [
+    '../src/platform/tauri/bridge.js',
+    '../src/platform/web/bridge.js',
   ]) {
     const laneSource = readFileSync(new URL(rel, import.meta.url), 'utf8').replace(/\r\n/g, '\n');
     assert.ok(
-      laneSource.includes(forwarder),
-      `${rel}: persistMessagesFor must forward to the shared body`,
+      laneSource.includes('async function persistMessagesFor(sid) {'),
+      `${rel}: persistMessagesFor must keep the T4 lane body`,
+    );
+    assert.ok(
+      laneSource.includes('window.__PINVOU_SCENE_PAYLOAD__.sceneTitleSource')
+        && laneSource.includes('window.__PINVOU_SESSION_MESSAGE__.splitSessionMessageBlock'),
+      `${rel}: the lane title path must consume the published parsers`,
     );
   }
   // The global publishes exactly this pair of contract functions (bridges
@@ -3302,6 +3314,7 @@ test('the plain send lane carries a real meta object through the whole funnel: t
       // dispatchChatMessage's plain-path surface
       sceneStatusKey: () => 'scene-status-key',
       setSceneCapabilityStatus: () => {},
+      markSceneComposerBody,
       t: { uiChatScenes: { attachmentPrompt: '(附件)' }, uiChat: {} },
       welcomeOptInAttemptRef: { current: null },
       runSharedWelcomeOptIn: async () => ({}),
@@ -3604,6 +3617,7 @@ test('an accepted send settling while unmounted keeps the carry in the stash (ro
     setPersonalWorkbenchTemplateId: () => {},
     sceneStatusKey: () => 'scene-status-key',
     setSceneCapabilityStatus: () => {},
+    markSceneComposerBody,
     welcomeOptInAttemptRef: { current: null },
     runSharedWelcomeOptIn: async () => ({}),
     welcomeToolIdRef: { current: null },
@@ -3895,6 +3909,7 @@ test('mid-await navigation then a committed create re-records the ledger target;
     setPersonalWorkbenchTemplateId: () => {},
     sceneStatusKey: () => 'scene-status-key',
     setSceneCapabilityStatus: () => {},
+    markSceneComposerBody,
     welcomeOptInAttemptRef: { current: null },
     runSharedWelcomeOptIn: async () => ({}),
     welcomeToolIdRef: { current: null },
@@ -4047,6 +4062,7 @@ test('a reported-less failure after mid-await navigation keeps the chips on the 
     setPersonalWorkbenchTemplateId: () => {},
     sceneStatusKey: () => 'scene-status-key',
     setSceneCapabilityStatus: () => {},
+    markSceneComposerBody,
     welcomeOptInAttemptRef: { current: null },
     runSharedWelcomeOptIn: async () => ({}),
     welcomeToolIdRef: { current: null },

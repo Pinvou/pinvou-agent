@@ -253,7 +253,10 @@ test('the lost-message notice copy is non-empty and language-specific in every l
   // bare key echoed back, and distinct per language (a copied fallback would
   // silently show one locale's sentence in the other two).
   const bridgeSource = fs.readFileSync(path.join(appRoot, 'src', 'platform', 'tauri', 'bridge.js'), 'utf8');
-  const tableStart = bridgeSource.indexOf('const BT_TABLE = {');
+  // 移植版处置（T4b 保留 lane 本体）：桌面 bt 在 BT_TABLE 之外叠加 uiDictionary
+  // 词典层，而该声明位于 BT_TABLE 之前——切片起点随之带上声明的真实位置，
+  // 否则 bt 体引用 uiDictionary 会直接 ReferenceError。
+  const tableStart = bridgeSource.indexOf('let uiDictionary = null;');
   // The slice carries the shipped BT_TABLE plus the shipped bt forwarder;
   // the forwarder delegates through the shared-base cluster accessor.
   const sliceEnd = bridgeSource.indexOf('function isDefaultChatTitle', tableStart);

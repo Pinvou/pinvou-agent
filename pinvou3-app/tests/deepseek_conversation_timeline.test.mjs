@@ -451,9 +451,11 @@ try {
   // when a turn re-runs, a leftover userError card would show the previous
   // turn's "has stopped" wording while the turn claims to be running.
   const deepseekSource = readFileSync(path.join(root, 'src', 'features', 'conversation', 'deepseek-conversation.js'), 'utf8');
+  // 2026-11-27 review 指控 3:busy 改写按通道收窄(restoredBusy 时关闭),钉
+  // 随之对齐——锁步清 error/userError 的要求本身不变。
   const busyBlock = deepseekSource.slice(
-    deepseekSource.indexOf('if (activeTurn && busy) {'),
-    deepseekSource.indexOf('if (activeTurn && busy && tokens'),
+    deepseekSource.indexOf('if (activeTurn && busy && restoredBusy !== true) {'),
+    deepseekSource.indexOf('if (activeTurn && busy && restoredBusy !== true && tokens'),
   );
   assert.ok(
     busyBlock.includes('activeTurn.error = null') && busyBlock.includes('activeTurn.userError = null'),
@@ -487,9 +489,9 @@ try {
   assert.ok(chatView.includes('variant="timeline"'),
     'legacy DeepSeek tool details must use the shared timeline visual shell');
   assert.ok(toolRenderers.includes('data-tool-card-variant="timeline"')
-    && toolRenderers.includes('const displayExpanded = hasLiveShellOutput || expanded')
-    && conversationView.includes('const expanded = running || open;'),
-  'timeline tool cards must stay compact except while a live shell operation needs visible output and controls');
+    && toolRenderers.includes('const hasLiveShellOutput = isShellExecutionTool(item.name)')
+    && toolRenderers.includes('const shouldAutoExpand = hasLiveShellOutput || hasCard'),
+  'timeline tool cards must auto-expand live shell output while other status changes stay compact');
   assert.ok(toolRenderers.includes('<QuestionChoiceCard'),
     'DeepSeek request_user_input must use the shared Codex-style choice card');
   assert.ok(toolRenderers.includes('isFreeTextPlaceholderOption')

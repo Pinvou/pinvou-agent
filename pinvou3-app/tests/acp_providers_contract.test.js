@@ -19,7 +19,7 @@ const PROVIDERS = path.join(TAU, 'features', 'codex_acp', 'providers');
 const MOD = fs
   .readdirSync(path.join(TAU, 'features', 'codex_acp'))
   .filter((f) => f.endsWith('.rs'))
-  .sort() // eslint-disable-line unicorn/require-array-sort-compare -- lexicographic string order is the assertion's expectation
+  .sort(((a, b) => (a < b ? -1 : a > b ? 1 : 0)))
   .map((f) => fs.readFileSync(path.join(TAU, 'features', 'codex_acp', f), 'utf8'))
   .join('\n');
 const PROVIDERS_MOD = fs.readFileSync(path.join(PROVIDERS, 'mod.rs'), 'utf8');
@@ -483,9 +483,11 @@ assert.match(
 // ---------------------------------------------------------------- 8.1 安装可靠性：进行中状态恢复 + 取消安装
 
 // 后端：安装子进程 pid 注册表 + 取消标记 + 取消入口
+// 本仓把取消标记与安装锁同放 install_operations（InstallOperationState），
+// 进程树注册表为 ManagedProcessTree（内核归属 guard），语义与上游 pid 注册表+独立标记一致。
 assert.ok(
-  MOD.includes('install_children') && MOD.includes('install_cancelled'),
-  'mod.rs 必须实现安装子进程 pid 注册表与取消标记'
+  MOD.includes('install_children') && MOD.includes('install_operations'),
+  'mod.rs 必须实现安装子进程注册表与取消标记（本仓形态：install_children + install_operations.cancelled）'
 );
 assert.ok(
   MOD.includes('pub async fn cancel_agent_install'),
@@ -610,9 +612,11 @@ assert.ok(
   MOD.includes('!guard_held && !self.install_active.read().contains(&backend)'),
   'cancel must cover the preflight active window instead of rejecting with "no install in progress"'
 );
+// 本仓取消费拼写为 install_operations.lock().take_cancelled（标记存于 InstallOperationState），
+// 消费点数量与位置契约不变：仅入口清理与落账时消费两处。
 assert.ok(
-  modCount('self.install_cancelled.lock().remove(&backend)') === 2
-    && MOD.includes('let cancel_pending = self.install_cancelled.lock().remove(&backend)'),
+  modCount('self.install_operations.lock().take_cancelled(backend)') === 2
+    && MOD.includes('let cancel_pending = self.install_operations.lock().take_cancelled(backend);'),
   'the cancel marker must be consumed at install entry (stale marker) and at record time (unraced preflight cancel), and nowhere after guard acquisition'
 );
 assert.ok(

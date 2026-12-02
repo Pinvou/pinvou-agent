@@ -185,6 +185,11 @@ const desktopOnlyWebAccessCommands = [
   'web_access_bridge_ready',
   'web_access_rpc_begin',
   'web_access_rpc_respond',
+  // 同步合并（D1 3921 采纳 A 的 remote_control.rs web_access_* 共享加固）带入了
+  // saved-model 路由命令：官方侧由 web bridge 的 modelRef 选择路由消费并列入
+  // 官方 policy；开源 web 桥维持 B 形态（无 modelRef 路由消费方），policy 剥离
+  // （D2 4934）即防线——反钉为桌面专属，防止未来静默进入 web 面。
+  'web_access_create_session_and_chat_with_model',
 ];
 
 for (const command of [
@@ -800,7 +805,7 @@ assert.match(webBridge, /web_access_abort_attachment_upload/,
   'cancelled or failed uploads must release the desktop buffer');
 assert.match(webBridge, /web_access_discard_attachment/,
   'removed or late-cancelled attachments must release their opaque desktop handle');
-assert.match(remoteControlCommands, /stage_uploaded_attachments\(attachments, session_id, &?store\)/,
+assert.match(remoteControlCommands, /stage_uploaded_attachments\(attachments, &?session_id, &?store\)/,
   'uploaded attachments must be staged into the Session workspace before the engine sees their paths');
 // Agent install command lines/output may contain internal mirror sources or
 // host paths; the Web status projection must strip them. The install-outcome
@@ -829,7 +834,7 @@ assert.match(webBridge,
   /invoke\("web_access_list_sessions"\)[\s\S]*?"web_access_list_archived_sessions"/,
   'Web history refreshes must use path-redacted session list commands');
 assert.match(remoteControlCommands,
-  /fn web_operation_result[\s\S]*?format!\("\{prefix\}_\{operation\}_failed"\)[\s\S]*?fn web_workspace_result[\s\S]*?web_operation_result\([\s\S]*?"web_workspace"[\s\S]*?web_access_list_codex_workspace[\s\S]*?web_workspace_result\(WebWorkspaceOperation::Listing, result\)[\s\S]*?web_access_search_codex_workspace[\s\S]*?web_workspace_result\(WebWorkspaceOperation::Search, result\)[\s\S]*?web_access_preview_codex_workspace_file[\s\S]*?web_workspace_result\(WebWorkspaceOperation::Preview, result\)[\s\S]*?web_access_get_codex_workspace_changes[\s\S]*?web_workspace_result\(WebWorkspaceOperation::Changes, result\)[\s\S]*?web_access_get_codex_workspace_diff[\s\S]*?web_workspace_result\(WebWorkspaceOperation::Diff, result\)/,
+  /fn web_workspace_result[\s\S]*?format!\("web_workspace_\{\}_failed", operation\.as_str\(\)\)[\s\S]*?web_access_list_codex_workspace[\s\S]*?web_workspace_result\(WebWorkspaceOperation::Listing, result\)[\s\S]*?web_access_search_codex_workspace[\s\S]*?web_workspace_result\(WebWorkspaceOperation::Search, result\)[\s\S]*?web_access_preview_codex_workspace_file[\s\S]*?web_workspace_result\(WebWorkspaceOperation::Preview, result\)[\s\S]*?web_access_get_codex_workspace_changes[\s\S]*?web_workspace_result\(WebWorkspaceOperation::Changes, result\)[\s\S]*?web_access_get_codex_workspace_diff[\s\S]*?web_workspace_result\(WebWorkspaceOperation::Diff, result\)/,
   'Web workspace RPC failures must not return host paths embedded in native errors');
 assert.match(remoteControlCommands,
   /web_access_get_codex_acp_timeline[\s\S]*?web_acp_result\(WebAcpOperation::Timeline/,
@@ -1576,7 +1581,7 @@ assert.ok(
 );
 const toolEvents = readSource(path.join(root, 'src', 'features', 'tools', 'tool-events.js'), 'utf8');
 assert.match(toolEvents, /export \{ notifyComposerToolsChanged, notifyChatRoundCommitted \};/);
-assert.match(composerShared, /bridge\.models\.switchModel\(activeSessionId, id\)/);
+assert.match(composerShared, /bridge\.models\.switchModel\(activeSessionId, modelRef\.saved_model_id\)/);
 assert.match(settingsView, /\{canManageModels && editingModel && \(/);
 assert.match(toolStoreView, /if \(!can\('toolStoreMutations'\)\) \{/);
 assert.match(toolStoreView, /const canMutateToolStore = can\('toolStoreMutations'\);/);
