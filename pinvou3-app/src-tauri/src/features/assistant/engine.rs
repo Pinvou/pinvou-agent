@@ -25,6 +25,7 @@ use deepseek_tui::core::ops::Op;
 use deepseek_tui::models::Message;
 use deepseek_tui::tools::shell::{SharedShellManager, new_shared_shell_manager};
 use deepseek_tui::tools::user_input::UserInputResponse;
+use futures_util::FutureExt;
 use parking_lot::Mutex;
 use serde_json::json;
 use tauri::{AppHandle, Emitter, Manager};
@@ -74,6 +75,7 @@ pub struct AppEngine {
     pub(crate) scheduled_unattended: Arc<AtomicBool>,
     pub(crate) scheduled_run_engine: bool,
     turn_lifecycle: Arc<TurnLifecycle>,
+    checked_steer_ids: Arc<Mutex<Vec<String>>>,
     turn_shell_tasks: Option<TurnShellTaskRegistry>,
     scheduled_disallowed_tools: Vec<String>,
     /// Reclaim retires queued transcript writers before aborting the forwarder.
@@ -2032,6 +2034,7 @@ impl AppEngine {
                 scheduled_unattended,
                 scheduled_run_engine: scheduled_unattended_spawn,
                 turn_lifecycle,
+                checked_steer_ids: Arc::default(),
                 turn_shell_tasks: Some(turn_shell_tasks),
                 scheduled_disallowed_tools,
                 transcript_writer_active,
@@ -2077,6 +2080,7 @@ impl AppEngine {
             scheduled_unattended: Arc::new(AtomicBool::new(false)),
             scheduled_run_engine: false,
             turn_lifecycle: Arc::new(TurnLifecycle::default()),
+            checked_steer_ids: Arc::default(),
             turn_shell_tasks: None,
             scheduled_disallowed_tools,
             transcript_writer_active: Arc::new(AtomicBool::new(true)),
@@ -2338,6 +2342,30 @@ impl AppEngine {
             .publish_stop_disposition(deepseek_tui::core::engine::CancelReason::User, mode);
     }
 
+    pub(crate) fn try_steer_for_turn(&self, generation: u64, content: String) -> Result<String> {
+        let mut checked = self.checked_steer_ids.lock();
+        if self.turn_lifecycle.current_turn_generation() != Some(generation) {
+            anyhow::bail!("steer target changed");
+        }
+        // CodeWhale binds the target at its first poll. Check capacity now
+        // so dispatch and tracking both finish before the session gate opens.
+        let id = self
+            .handle
+            .steer(content)
+            .now_or_never()
+            .context("steer queue is busy")??;
+        checked.push(id.clone());
+        Ok(id)
+    }
+
+    fn retire_checked_steers(&self) {
+        // Unchecked steering may carry forward by contract. A desktop steer
+        // admitted for a named turn must never join a successor's inbox.
+        for id in self.checked_steer_ids.lock().drain(..) {
+            self.handle.withdraw_steer(&id);
+        }
+    }
+
     async fn send_turn_op(&self, op: Op) -> Result<()> {
         let submission_id = op_submission_id(&op);
         let activated = self.turn_lifecycle.on_submitted(submission_id);
@@ -2354,6 +2382,7 @@ impl AppEngine {
             },
             None => None,
         };
+        self.retire_checked_steers();
         match self.handle.send(op).await {
             Ok(()) => {
                 if let Some(scope) = shell_scope {
@@ -2389,6 +2418,7 @@ impl AppEngine {
             ),
             None => None,
         };
+        self.retire_checked_steers();
         match bounded_reserved_submit_send(self.handle.send(op)).await {
             Ok(()) => {
                 if let Some(scope) = shell_scope {
