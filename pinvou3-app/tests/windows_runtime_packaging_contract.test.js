@@ -615,14 +615,15 @@ assert.ok(
     perHopAllowlist < redirectLoopEnd,
   "the endpoint allowlist must be re-asserted inside the redirect loop, so every hop (not just the first URL) is validated",
 );
-// .NET Framework's WebProxy (Windows PowerShell 5.1) matches bypass patterns
-// against scheme://authority[:port] with no path; pwsh 7 (.NET Core) appends
-// the request path to that match string. The unanchored (?:/|$) tail accepts
-// both shapes, keeping one bypass pattern correct on both runtimes.
+// Every shipped .NET generation (Framework, Core, modern) builds the WebProxy
+// bypass match string as scheme://host[:port] with no path — neither runtime
+// appends the request path, so a bare-authority $ anchor would match today.
+// The unanchored (?:/|$) tail is kept as belt-and-braces: it also matches
+// should a future runtime ever match the full request URI.
 assert.match(
   releaseAssetsScript,
   /\(\?:\/\|\$\)'/u,
-  "NO_PROXY bypass patterns must accept the request path after the authority, not a bare-authority end anchor",
+  "NO_PROXY bypass patterns must keep the unanchored (?:/|$) tail as belt-and-braces (it also matches if a runtime ever matches the full request URI)",
 );
 assert.ok(
   releaseAssetsScript.includes("-replace '^[A-Za-z][A-Za-z0-9+.-]+://', ''"),
