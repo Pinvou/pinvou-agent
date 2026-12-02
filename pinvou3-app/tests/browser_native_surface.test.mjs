@@ -696,6 +696,26 @@ test('user popups stay hidden until a page commit or a download settles', () => 
   // test can catch its deletion (the unit tests manipulate the map
   // directly), so pin the insert itself.
   assert.match(stagePopup[0], /self\.staged_popup_tabs\.insert\(\s*staged_key,\s*StagedPopup \{/);
+  // Round-2 review (J P2, round two — Requested-before-stamp): the
+  // generation is RESERVED before the navigation is exposed to the engine.
+  // webview.navigate proxies to the UI thread, so this popup's own download
+  // Requested can fire while the worker is still between navigate and the
+  // record insert; a watermark captured there must already cover this
+  // popup, or the deferred mark rejects the record its own event belongs
+  // to and the watchdog publishes the blank visible tab.
+  const reserveAt = stagePopup[0].indexOf(
+    'NEXT_STAGED_POPUP_GENERATION.fetch_add(1, Ordering::Relaxed) + 1',
+  );
+  const navigateAt = stagePopup[0].indexOf('webview.navigate(target_url)');
+  const insertAt = stagePopup[0].indexOf('self.staged_popup_tabs.insert(');
+  assert.ok(
+    reserveAt !== -1 &&
+      navigateAt !== -1 &&
+      insertAt !== -1 &&
+      reserveAt < navigateAt &&
+      navigateAt < insertAt,
+    'the staging generation is reserved before navigation and recorded at insert (a Requested fired mid-navigation must already be covered by the delegate watermark)',
+  );
   // Verdict watchdog: a popup without a verdict still becomes a plain tab
   // after the bound (the pre-deferral behavior).
   assert.match(stagePopup[0], /tokio::time::sleep\(STAGED_POPUP_VERDICT_TIMEOUT\)/);

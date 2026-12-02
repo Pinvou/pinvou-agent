@@ -2866,6 +2866,16 @@ impl<P: PlatformWebviewConfig> DesktopBrowserSurface<P> {
             .parse()
             .map_err(|error| format!("Browser URL is invalid: {error}"))?;
         entry.begin_external_navigation(true);
+        // Round-2 review (J P2, round two): the generation is RESERVED before
+        // the navigation is exposed to the engine. `webview.navigate` proxies
+        // to the UI thread, so this popup's own download Requested can fire
+        // while the worker is still between navigate and the record insert —
+        // a watermark captured there must already cover this popup, or the
+        // deferred mark rejects the very record the event belongs to and its
+        // watchdog publishes the blank visible tab. A failed navigation
+        // merely burns one generation (the sequence is monotone; gaps are
+        // meaningless).
+        let staged_generation = NEXT_STAGED_POPUP_GENERATION.fetch_add(1, Ordering::Relaxed) + 1;
         if let Err(error) = webview.navigate(target_url) {
             entry.cancel_active_navigation();
             return Err(format!(
@@ -2877,7 +2887,7 @@ impl<P: PlatformWebviewConfig> DesktopBrowserSurface<P> {
             StagedPopup {
                 url: url.to_string(),
                 hosting_download: false,
-                staged_generation: NEXT_STAGED_POPUP_GENERATION.fetch_add(1, Ordering::Relaxed) + 1,
+                staged_generation,
             },
         );
         // Verdict watchdog. Live tokens are unique (`fresh_tab_token` dedupes
