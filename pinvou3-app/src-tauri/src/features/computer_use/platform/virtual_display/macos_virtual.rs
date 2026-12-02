@@ -7,8 +7,8 @@
 //! `CGEventPostToPid` — never a global `CGEventPost` at `kCGHIDEventTap`,
 //! which would move the user's real cursor (forbidden for this target).
 //! The user's physical session is never DRIVEN (input is pid-posted, capture
-//! is display-id-pinned); apps opened with `open` launch into the user's
-//! graphics session first and are AX-moved in best-effort. Teardown releases
+//! is display-id-pinned); apps launched through the app-launch channel start
+//! in the user's graphics session first and are AX-moved in best-effort. Teardown releases
 //! the display object and the display disappears asynchronously — opened
 //! apps are NOT terminated: they keep running, and their windows relocate to
 //! the remaining displays when the virtual display disappears.
@@ -3177,9 +3177,9 @@ fn released_modifier_key(flag: CGEventFlags) -> Key {
 /// display's bounds before every post), screenshots are captured from the
 /// display's own bounds (a window overhanging into them contributes its
 /// pixels — window-level straddle is disclosed, display-level overlap is
-/// verified away at park time), and apps opened with `open` launch into the
-/// user's graphics session first and are AX-moved into the display
-/// best-effort — without the Accessibility grant an opened app's window can
+/// verified away at park time), and apps launched through the app-launch
+/// channel start in the user's graphics session first and are AX-moved into
+/// the display best-effort — without the Accessibility grant an opened app's window can
 /// stay visible on the user's desktop. Apps opened into the virtual display
 /// are not wound down this round: neither Stop nor dropping the backend
 /// (which removes the display) terminates them — they keep running, and
@@ -3211,8 +3211,9 @@ fn capability_target_note() -> String {
      cleanly surfaces as the overlap disclosure below); events are delivered \
      directly to the target app \
      and may not reach every app (e.g. WebKit content processes on recent \
-     macOS may ignore them); apps opened with open launch into the user's \
-     graphics session and their FRONT window is moved into the virtual display \
+     macOS may ignore them); apps launched through the app-launch channel \
+     start in the user's graphics session and their FRONT window is moved \
+     into the virtual display \
      best-effort — an app's other windows may stay outside, a window larger \
      than the display cannot sit fully inside it (such an app becomes \
      undrivable once its one-minute ownership grace expires), and \
@@ -3223,8 +3224,8 @@ fn capability_target_note() -> String {
      binary that keeps running without a window reports its real pid and \
      is equally undrivable; re-opening an already-running app attributes \
      its existing in-display window's owner so the app stays drivable \
-     (owner-name match preferred; a crashed `open` launch can be \
-     attributed to a pre-existing app)); \
+     (owner-name match preferred; a launch that crashed after the launcher \
+     exited 0 can be attributed to a pre-existing app)); \
      the session shares the \
      user account's clipboard with their real desktop (the general \
      pasteboard is per login session, not per display) — what the agent \
@@ -6198,7 +6199,7 @@ mod tests {
         // ...and the honest open residual: launchd starts the app in the
         // user's session; the AX move is best-effort and FRONT-WINDOW-ONLY
         // (an app's other windows may stay outside).
-        assert!(note.contains("launch into the user's graphics session"));
+        assert!(note.contains("start in the user's graphics session"));
         assert!(note.contains("moved into the virtual display best-effort"));
         assert!(
             note.contains("FRONT window"),
