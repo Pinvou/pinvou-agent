@@ -661,6 +661,9 @@ function Test-StagedFilesAgainstTrustedManifest {
     }
 
     $expectedByPath = [System.Collections.Generic.Dictionary[string, object]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    # Entries verified below are handed back so the caller can build the
+    # stage manifest from them without a second full hash pass of the tree.
+    $verifiedEntries = @()
     foreach ($entry in $entries) {
       $relativePath = ([string]$entry.path).Replace('\', '/')
       $sha256 = ([string]$entry.sha256).ToLowerInvariant()
@@ -686,12 +689,20 @@ function Test-StagedFilesAgainstTrustedManifest {
       $extendedPath = Get-ExtendedPath $fullPath
       if (
         -not [System.IO.File]::Exists($extendedPath) -or
-        [long]([System.IO.FileInfo]::new($extendedPath)).Length -ne [long]$entry.bytes -or
-        (Get-Sha256 -Path $fullPath) -ne $sha256
+        [long]([System.IO.FileInfo]::new($extendedPath)).Length -ne [long]$entry.bytes
       ) {
         return $false
       }
+      $actualSha256 = Get-Sha256 -Path $fullPath
+      if ($actualSha256 -ne $sha256) {
+        return $false
+      }
       $expectedByPath.Add($relativePath, $entry)
+      $verifiedEntries += [pscustomobject]@{
+        path = $relativePath
+        bytes = [long]$entry.bytes
+        sha256 = $sha256
+      }
     }
 
     $actualPaths = @(Get-StagedRelativePaths -Root $Root)
@@ -703,32 +714,38 @@ function Test-StagedFilesAgainstTrustedManifest {
         return $false
       }
     }
-    return $true
+    # Success: non-empty (the entries.Count guard above rejects empty sets),
+    # so callers may keep using the result as a boolean.
+    return $verifiedEntries
   } catch {
     return $false
   }
 }
 
 function Get-StageManifestContent {
-  param([string]$Root)
+  param([string]$Root, [object[]]$KnownFiles = @())
 
   $identity = Get-VerificationMarkerState
+  # On the fresh-stage path the caller passes the entries the trusted-manifest
+  # verification just hashed, so building the manifest needs no second full
+  # hash pass; other callers enumerate and hash the tree here.
+  $files = if (@($KnownFiles).Count -gt 0) { @($KnownFiles) } else { @(Get-StagedRelativeFiles -Root $Root) }
   $manifest = [ordered]@{
     schemaVersion = $stageManifestSchemaVersion
     sourceCommit = $identity.sourceCommit
     manifestSha256 = $identity.manifestSha256
     lockFileSha256 = $identity.lockFileSha256
     target = $identity.target
-    files = @(Get-StagedRelativeFiles -Root $Root)
+    files = $files
   }
   return (($manifest | ConvertTo-Json -Depth 6) + "`n")
 }
 
 function Write-StageManifest {
-  param([string]$Root)
+  param([string]$Root, [object[]]$KnownFiles = @())
 
   $path = Join-Path $Root ".stage-manifest.json"
-  Write-Utf8WithoutBom -Path $path -Content (Get-StageManifestContent -Root $Root)
+  Write-Utf8WithoutBom -Path $path -Content (Get-StageManifestContent -Root $Root -KnownFiles $KnownFiles)
   return $path
 }
 
@@ -1298,10 +1315,13 @@ function Stage-Submodule {
       Expand-FlattenedRuntime -ZipPath (Find-ComponentArchive -PayloadRoot $payloadRoot -Pattern "node-*-win-x64.zip" -Label "Node.js") -Destination (Join-Path $expandedRoot "node") -RequiredFile "node.exe"
       Expand-FlattenedRuntime -ZipPath (Find-ComponentArchive -PayloadRoot $payloadRoot -Pattern "pandoc-*-windows-x86_64.zip" -Label "Pandoc") -Destination (Join-Path $expandedRoot "pandoc") -RequiredFile "pandoc.exe"
       Expand-FlattenedRuntime -ZipPath (Find-ComponentArchive -PayloadRoot $payloadRoot -Pattern "onnxruntime-win-x64-*-runtime.zip" -Label "ONNX Runtime") -Destination (Join-Path $expandedRoot "onnxruntime") -RequiredFile "onnxruntime.dll" -OnnxOnly
-      if (-not (Test-StagedFilesAgainstTrustedManifest -Root $temporaryRoot -TrustedEntries $Manifest.stagedFiles)) {
+      # The trust-anchor verification hashes every staged file; hand its
+      # result to the manifest writer so the tree is not hashed a second time.
+      $verifiedStagedFiles = Test-StagedFilesAgainstTrustedManifest -Root $temporaryRoot -TrustedEntries $Manifest.stagedFiles
+      if (-not $verifiedStagedFiles) {
         throw "Generated Windows runtime staging does not match the locked private-runtime stagedFiles manifest."
       }
-      $temporaryStageManifestPath = Write-StageManifest -Root $temporaryRoot
+      $temporaryStageManifestPath = Write-StageManifest -Root $temporaryRoot -KnownFiles $verifiedStagedFiles
       $temporaryStageManifestSha256 = Get-Sha256 -Path $temporaryStageManifestPath
       Write-Utf8WithoutBom -Path (Join-Path $temporaryRoot ".verified-lock") -Content (Get-VerificationMarkerContent -StageManifestSha256 $temporaryStageManifestSha256)
 
