@@ -104,7 +104,8 @@ use super::super::super::types::{
 use super::super::helpers::{
     DRAG_PRESS_SETTLE_MS, DRAG_STEP_DELAY_MS, DRAG_STEPS, HOLD_CANCEL_POLL_MS, MAX_OPEN_CHILDREN,
     MAX_SCROLL_CLICKS, TypeRun, combine_drag_errors, combine_hold_errors, drag_waypoints,
-    logged_program, normalize_typed_newlines, open_capacity_rejected, split_type_runs,
+    is_invisible_formatting, is_line_breaking, logged_program, normalize_typed_newlines,
+    open_capacity_rejected, split_type_runs,
 };
 use super::VirtualAvailability;
 use crate::platform::os::{kill_pid_tree, try_make_private_dir};
@@ -148,11 +149,12 @@ const AUTHORITY_FILE_NAME: &str = "Xauthority";
 /// session dir's own name follows it). `$XDG_RUNTIME_DIR` is the one place
 /// both plain and snap-confined X clients may read the cookie from: the
 /// session dir is a dot-directory of `$HOME` (denied by the snap `home`
-/// interface), the snap `x11` interface grants exactly
+/// interface), the snap `x11` interface grants
 /// `owner /run/user/[0-9]*/xauth_* r` under the runtime dir (KDE's Xwayland
-/// auth naming) and nothing else there, and `snap run` relocates an
-/// unreadable XAUTHORITY only when it sits under `/tmp`. The prefix is that
-/// glob; the session name keeps concurrent sessions apart.
+/// auth naming — the one rule this relocation rides; the same plug snippet
+/// also grants `.Xauthority` and mutter patterns), and `snap run` relocates
+/// an unreadable XAUTHORITY only when it sits under `/tmp`. The prefix is
+/// that glob; the session name keeps concurrent sessions apart.
 const RELOCATED_AUTHORITY_PREFIX: &str = "xauth_pinvou3-";
 const PIDFILE_NAME: &str = "pidfile.json";
 const VD_ROOT_SUBPATH: [&str; 2] = ["computer-use", "vd"];
@@ -941,8 +943,10 @@ impl VirtualX11Backend {
     /// or the pid number was recycled and no longer matches the recorded
     /// identity — unverifiable, hence unsafely killable). A server respawn
     /// implicitly kills every X client of the dead server; pruning keeps the
-    /// pidfile's children list truthful. Called on the respawn path and at
-    /// the open gate (the cap counts LIVE records only).
+    /// recorded children truthful, and the pidfile catches up at the next
+    /// write (record_child, the respawn spawn, the reaper-failure fallback).
+    /// Called on the respawn path and at the open gate (the cap counts LIVE
+    /// records only).
     fn prune_dead_children(&mut self) {
         let before = self.children.len();
         self.children.retain(child_identity_matches);
@@ -1340,9 +1344,20 @@ impl Drop for VirtualX11Backend {
         // pidfile behind so sweep_orphans can finish the job.
         self.kill_recorded_processes();
         // A cookie relocated out of the session dir is ours alone to
-        // remove; the dir removal below covers the in-dir one.
+        // remove; the dir removal below covers the in-dir one. If that
+        // removal FAILS, keep the pidfile (inside the session dir) — same
+        // contract as the crash-mid-teardown note above — so sweep_orphans
+        // retries the cookie and the dir instead of this teardown deleting
+        // the only record that names the stranded 0600 secret.
         if self.authority_relocated {
-            let _ = std::fs::remove_file(&self.auth_path);
+            if let Err(error) = std::fs::remove_file(&self.auth_path) {
+                log::warn!(
+                    "[computer_use] virtual display: cannot remove the relocated cookie {} \
+                     ({error}); leaving the session dir for the sweep to retry",
+                    self.auth_path.display()
+                );
+                return;
+            }
         }
         let _ = std::fs::remove_dir_all(&self.session_dir);
     }
@@ -1415,22 +1430,31 @@ fn apply_open_env_without_bus(command: &mut Command, display: &str, auth_path: &
     command.env_remove("XDG_SESSION_TYPE");
 }
 
-/// The directory `snap` populates with one launcher per installed snap.
-const SNAP_BIN_DIR: &str = "/snap/bin";
+/// The directories `snap` populates with one launcher per installed snap:
+/// Ubuntu's `/snap/bin`, and the snapd package layout used on Fedora/Arch
+/// (whose PATH entries resolve `/var/lib/snapd/snap/bin` first).
+const SNAP_BIN_DIRS: [&str; 2] = ["/snap/bin", "/var/lib/snapd/snap/bin"];
 
 /// The snap a resolved `open_app` program is, named the way `snap run`
 /// names it: `(instance, app)` → the security tag `snap.<instance>.<app>`.
 ///
-/// `/snap/bin/<name>` entries are symlinks to `/usr/bin/snap`; the multicall
-/// wrapper hands `<name>` to `snap run`, which splits it at the FIRST `.`
-/// (`snap.SplitSnapApp`) and defaults the app to the instance name
+/// `<launcher-dir>/<name>` entries are symlinks to `/usr/bin/snap`; the
+/// multicall wrapper hands `<name>` to `snap run`, which splits it at the
+/// FIRST `.` (`snap.SplitSnapApp`) and defaults the app to the instance name
 /// (`chromium` → `snap.chromium.chromium`, `chromium.chromedriver` →
 /// `snap.chromium.chromedriver`). The caller resolves a bare program name through
 /// the same PATH walk the availability probe uses, and takes a path as given.
-/// Anything not directly under `/snap/bin` answers `None` — it is not
-/// launched through `snap run`, so it needs no tracking scope.
+/// Anything not directly under one of [`SNAP_BIN_DIRS`] answers `None` — it
+/// is not launched through `snap run`, so it needs no tracking scope.
+///
+/// Known gap, kept out of scope on purpose: a parallel-installed snap
+/// (`firefox_roger`) would need `SplitSnapApp`'s `InstanceSnap` instance-key
+/// stripping, which is not reimplemented here — such a snap derives a
+/// mismatched tag, the scope-skip fails, and the launch dies at the launcher
+/// with the early-exit note reporting it.
 fn snap_launch_tag(resolved: &Path) -> Option<(String, String)> {
-    if resolved.parent() != Some(Path::new(SNAP_BIN_DIR)) {
+    let parent = resolved.parent()?;
+    if !SNAP_BIN_DIRS.iter().any(|dir| parent == Path::new(dir)) {
         return None;
     }
     let name = resolved.file_name().and_then(std::ffi::OsStr::to_str)?;
@@ -1449,8 +1473,10 @@ fn snap_launch_tag(resolved: &Path) -> Option<(String, String)> {
 ///
 /// Why the scope: `snap run` (non-root) tracks every app in a transient
 /// user scope it creates over the D-Bus SESSION bus before exec'ing the app
-/// (`sandbox/cgroup.CreateTransientScopeForTracking`), and for core26+ snaps
-/// a tracking failure is fatal — `snap run` exits 46 "cannot track
+/// (`sandbox/cgroup.CreateTransientScopeForTracking`), and on newer snap
+/// bases a tracking failure is fatal (the upstream gate sends `core26` and
+/// any unlisted base to the fatal branch; the `core22`/`core24` desktop
+/// bases log it best-effort) — `snap run` exits 46 "cannot track
 /// application process" without ever starting the app. The redirected bus
 /// the app must see ([`apply_open_env`]) is dead by design, so a snap handed
 /// that environment died at the launcher: Ubuntu's default `chromium` and
@@ -1463,9 +1489,13 @@ fn snap_launch_tag(resolved: &Path) -> Option<(String, String)> {
 /// app all go through in place — `systemd-run --scope` moves its own process
 /// into the new scope and execs rather than forking, so the app keeps the
 /// one pid `open_app` records, reaps, watches and group-kills like any
-/// direct launch. The isolation promise holds: the app still cannot reach
-/// the user's bus (the live `xvfb_live_snap_app_*` test checks that no
-/// process of the opened app holds a socket to the real one).
+/// direct launch. The app is not pointed at the user's bus — the only
+/// address in its environment is the dead one — and the live
+/// `xvfb_live_snap_app_*` test observes no socket to the real one across
+/// the opened app's whole process tree. (A same-uid app that defies the
+/// redirect and opens `$XDG_RUNTIME_DIR/bus` itself stays a pre-existing
+/// exposure: the runtime dir is inherited by design, as `apply_open_env`
+/// already discloses for the direct-spawn path.)
 ///
 /// `None` when `systemd-run` or `env` is not on PATH: the caller then spawns
 /// the program directly (the snap dies at its launcher as before, now with
@@ -1815,11 +1845,16 @@ fn read_display_number(mut stream: &UnixStream) -> Result<u16, ComputerUseError>
 /// `$HOME`, which the snap `home` interface denies, and `snap run` copies an
 /// unreadable XAUTHORITY to a readable place only when it sits under `/tmp`
 /// (`cmd_run.go` `migrateXauthority`). Under the runtime dir the snap `x11`
-/// interface allows exactly the `xauth_*` name family, so the same 0600
+/// interface allows the `xauth_*` name family, so the same 0600
 /// file in the same 0700-protected directory class serves plain and
 /// confined clients alike. Without a usable runtime dir (no systemd session)
 /// the in-dir file stays: plain apps work as before, confined ones fail
 /// with the early-exit note instead of a silent black screen.
+///
+/// Residue windows (bounded): a crash before the first pidfile write, or a
+/// runtime-dir change before a crash sweep, can strand such a cookie where
+/// no sweep names it; `/run/user/<uid>` is a tmpfs wiped at logout, which
+/// caps the residue's lifetime.
 fn authority_file_path(session_dir: &Path) -> PathBuf {
     let in_session_dir = session_dir.join(AUTHORITY_FILE_NAME);
     let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR") else {
@@ -1831,7 +1866,10 @@ fn authority_file_path(session_dir: &Path) -> PathBuf {
     // cookie files from anyone else's. And only one this process can write:
     // an unwritable runtime dir would fail the cookie write, and with it the
     // whole display stack — the in-dir cookie keeps plain apps working there.
-    if !runtime_dir.is_dir() || !dir_is_writable(&runtime_dir) {
+    // XDG also requires an absolute path: a relative one would make every
+    // consumer (cookie write, `-auth`, Drop, the sweep's parent compare)
+    // resolve against the engine's CWD, which is nobody's contract.
+    if !runtime_dir.is_absolute() || !runtime_dir.is_dir() || !dir_is_writable(&runtime_dir) {
         return in_session_dir;
     }
     // The dir name is `vd-<millis>-<counter>` by construction (a valid file
@@ -2333,10 +2371,13 @@ impl ComputerUseBackend for VirtualX11Backend {
         validate_open_program(program)?;
         validate_open_args(args)?;
         self.ensure_open_capacity()?;
-        // A fresh action never inherits the previous one's advisory (the
-        // tool layer drains on success; an action that failed after the
-        // push would otherwise carry it over).
-        self.warnings.clear();
+        // Deliberately no clearing of a stranded advisory at this gate: the
+        // tool layer drains the pocket after every executed action (renders
+        // on success, discards on error), so a leftover can only exist when
+        // a drain was skipped — and the take_warnings contract for that
+        // residual is that it rides the NEXT executed action's receipt.
+        // Clearing here would turn that documented misattribution into a
+        // silent loss.
         let mut command = open_command(
             program,
             args,
@@ -2486,6 +2527,7 @@ impl ComputerUseBackend for VirtualX11Backend {
             // The record written above is dead weight now: drop it and
             // rewrite the pidfile, as if the app had never been recorded.
             self.prune_dead_children();
+            self.write_pidfile_warn();
         }
         if killed_by_fallback {
             // The reaper-failure path just killed this app: nothing of it
@@ -2601,16 +2643,29 @@ fn set_fd_blocking(fd: std::os::unix::io::RawFd) {
 /// The model-facing note for an app that exited inside the watch window:
 /// when, with what status, and the tail of what it wrote to stderr — the
 /// launcher's own words are what make the failure actionable ("cannot track
-/// application process", "Authorization required", an unknown flag). The
-/// excerpt is whitespace-collapsed, control-character-free and capped at
+/// application process", "Authorization required", an unknown flag). A
+/// non-zero exit claims the display is empty; an exit-0 claims nothing — it
+/// is just as likely a wrapper that handed off (`sh -c 'app &'`, a daemon
+/// launcher) as a legitimate quick exit, so the note only reports the exit
+/// and defers the verdict to the follow-up screenshot. The excerpt is
+/// whitespace-collapsed, control-character-free and capped at
 /// [`STDERR_EXCERPT_CHARS`]; it rides the success receipt only (see
 /// `open_app`).
 fn early_exit_note(elapsed: Duration, status: ExitStatus, tail: &[u8]) -> String {
-    let head = format!(
-        "the program exited {} ms after launch ({status}) and is not running on the \
-         display",
-        elapsed.as_millis()
-    );
+    let head = if status.success() {
+        format!(
+            "the program exited {} ms after launch (exit status: 0); if it was a \
+             launcher or wrapper, what it started may still be running, so use the \
+             follow-up screenshot to confirm the desktop state",
+            elapsed.as_millis()
+        )
+    } else {
+        format!(
+            "the program exited {} ms after launch ({status}) and is not running on the \
+             display",
+            elapsed.as_millis()
+        )
+    };
     match stderr_excerpt(tail) {
         Some(excerpt) => format!("{head}. Its last output: {excerpt}"),
         None => format!("{head} (it printed nothing)"),
@@ -2620,24 +2675,50 @@ fn early_exit_note(elapsed: Duration, status: ExitStatus, tail: &[u8]) -> String
 /// `text` without its ANSI escape sequences: CSI (`ESC [ … final byte
 /// 0x40-0x7E`), OSC (`ESC ] … BEL` or `ESC \\`) and the two-character
 /// escapes. Anything malformed is dropped up to the point it is recognised
-/// in — this only feeds a capped excerpt, it is not a terminal.
+/// in — this only feeds a capped excerpt, it is not a terminal. An ESC that
+/// does not terminate an OSC (no ST backslash follows) starts the next
+/// sequence, so the outer loop re-reads it instead of letting the ST
+/// backslash or the next introducer leak through as text.
 fn strip_ansi_escapes(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
     let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch != '\x1b' {
-            out.push(ch);
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] != '\x1b' {
+            out.push(chars[i]);
+            i += 1;
             continue;
         }
-        match chars.next() {
-            Some('[') => chars
-                .by_ref()
-                .take_while(|next| !('\x40'..='\x7e').contains(next))
-                .for_each(drop),
-            Some(']') => chars
-                .by_ref()
-                .take_while(|next| *next != '\x07' && *next != '\x1b')
-                .for_each(drop),
+        i += 1;
+        match chars.get(i) {
+            Some('[') => {
+                i += 1;
+                while i < chars.len() && !('\x40'..='\x7e').contains(&chars[i]) {
+                    i += 1;
+                }
+                // Consume the final byte; at EOF there is nothing left.
+                i += 1;
+            }
+            Some(']') => {
+                i += 1;
+                while i < chars.len() {
+                    match chars[i] {
+                        '\x07' => {
+                            i += 1;
+                            break;
+                        }
+                        '\x1b' if chars.get(i + 1) == Some(&'\\') => {
+                            i += 2;
+                            break;
+                        }
+                        // An ESC that is not an ST belongs to the next
+                        // sequence: leave it for the outer loop.
+                        '\x1b' => break,
+                        _ => i += 1,
+                    }
+                }
+            }
+            // Two-character escape: the ESC is consumed above.
             _ => {}
         }
     }
@@ -2646,16 +2727,23 @@ fn strip_ansi_escapes(text: &str) -> String {
 
 /// The last [`STDERR_EXCERPT_CHARS`] of `tail` as one line: newlines, tabs
 /// and control characters collapse to single spaces (a control character
-/// must not forge structure in the receipt), ANSI colour codes vanish whole
-/// (a colourising launcher must not spend the cap on them), as do bytes that
-/// are not valid UTF-8 (lossy-decoded to U+FFFD — a binary writer has
-/// nothing quotable); a leading ellipsis marks a cut. `None` when nothing
-/// printable was written.
+/// must not forge structure in the receipt), as do the invisible-formatting
+/// characters the consent-label sanitizers already treat as structure-forging
+/// (bidi overrides, zero-width marks — the same classes
+/// `helpers::is_invisible_formatting` enumerates), ANSI colour codes vanish
+/// whole (a colourising launcher must not spend the cap on them), as do
+/// bytes that are not valid UTF-8 (lossy-decoded to U+FFFD — a binary writer
+/// has nothing quotable); a leading ellipsis marks a cut. `None` when
+/// nothing printable was written.
 fn stderr_excerpt(tail: &[u8]) -> Option<String> {
     let mut collapsed = String::new();
     let mut pending_space = false;
     for ch in strip_ansi_escapes(&String::from_utf8_lossy(tail)).chars() {
-        let ch = if ch == '\n' || ch == '\t' || ch == '\u{FFFD}' || ch.is_control() {
+        let ch = if ch == '\t'
+            || ch == '\u{FFFD}'
+            || is_line_breaking(ch)
+            || is_invisible_formatting(ch)
+        {
             ' '
         } else {
             ch
@@ -6236,6 +6324,20 @@ mod open_launch_tests {
             tag("/snap/bin/chromium.chromedriver"),
             Some(("chromium".to_string(), "chromedriver".to_string()))
         );
+        // SplitSnapApp splits at the FIRST dot: everything after it is the app.
+        assert_eq!(
+            tag("/snap/bin/a.b.c"),
+            Some(("a".to_string(), "b.c".to_string()))
+        );
+        assert_eq!(
+            tag("/snap/bin/firefox"),
+            Some(("firefox".to_string(), "firefox".to_string()))
+        );
+        // The second launcher-dir layout (Fedora/Arch snapd package).
+        assert_eq!(
+            tag("/var/lib/snapd/snap/bin/chromium"),
+            Some(("chromium".to_string(), "chromium".to_string()))
+        );
         assert_eq!(
             tag("/snap/bin/firefox"),
             Some(("firefox".to_string(), "firefox".to_string()))
@@ -6395,6 +6497,17 @@ mod open_launch_tests {
             authority_file_path(&session),
             session.join(AUTHORITY_FILE_NAME)
         );
+        // A relative runtime dir is not the login session's (XDG requires an
+        // absolute path); trusting it would make every consumer resolve
+        // against the engine's CWD.
+        // SAFETY: ENV_LOCK is held by `runtime` for this whole test.
+        unsafe { std::env::set_var("XDG_RUNTIME_DIR", "relative-runtime") };
+        assert_eq!(
+            authority_file_path(&session),
+            session.join(AUTHORITY_FILE_NAME)
+        );
+        // SAFETY: ENV_LOCK is held by `runtime` for this whole test.
+        unsafe { std::env::remove_var("XDG_RUNTIME_DIR") };
         // A runtime dir this process cannot write to is no better than none.
         // Root writes anywhere, so the leg needs an unprivileged run.
         let locked = runtime.home.join("locked-runtime");
@@ -6503,6 +6616,55 @@ mod open_launch_tests {
         assert!(!in_dir.exists() && !session.exists());
     }
 
+    /// A relocated cookie Drop cannot remove must not have its only record
+    /// deleted: the pidfile survives so sweep_orphans retries the cookie and
+    /// the dir (the same contract as a crash mid-teardown).
+    #[test]
+    fn drop_keeps_the_pidfile_when_the_relocated_cookie_cannot_be_removed() {
+        let runtime = RuntimeDir::take("drop-cookie-retry");
+        // The sweep walks `<home>/computer-use/vd/*`.
+        let vd_root = runtime.home.join("computer-use").join("vd");
+        std::fs::create_dir_all(&vd_root).expect("vd root");
+        let session = vd_root.join("vd-11");
+        std::fs::create_dir_all(&session).expect("session dir");
+        let cookie = runtime.dir.join("xauth_pinvou3-vd-11");
+        std::fs::write(&cookie, [0u8; 54]).expect("plant the cookie");
+        let pidfile = format!(
+            r#"{{"xvfb_pid":0,"wm_pid":null,"display":"","auth_path":{},"children":[],"started_at":1}}"#,
+            serde_json::Value::String(cookie.display().to_string())
+        );
+        std::fs::write(session.join(PIDFILE_NAME), pidfile).expect("pidfile");
+        // Lock the runtime dir so the cookie's unlink fails (root bypasses
+        // directory permissions, so the blocked-removal leg needs an
+        // unprivileged run).
+        let mut permissions = std::fs::metadata(&runtime.dir)
+            .expect("metadata")
+            .permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o555);
+        std::fs::set_permissions(&runtime.dir, permissions).expect("lock the runtime dir");
+        drop(idle_backend(&session, &cookie, true));
+        // SAFETY: geteuid(2) reads a process attribute, touches no memory.
+        let privileged = unsafe { libc::geteuid() } == 0;
+        // Restore before asserting: the sweep needs the runtime dir writable.
+        let mut permissions = std::fs::metadata(&runtime.dir)
+            .expect("metadata")
+            .permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o700);
+        std::fs::set_permissions(&runtime.dir, permissions).expect("unlock the runtime dir");
+        if privileged {
+            eprintln!("note: running as root, the blocked-removal leg cannot be exercised");
+        } else {
+            assert!(
+                session.exists(),
+                "the pidfile must survive a failed cookie removal, for the sweep to retry"
+            );
+        }
+        // Either way, the sweep finishes the job from the surviving pidfile.
+        sweep_orphans_with(|_| None);
+        assert!(!cookie.exists(), "the sweep removes the stranded cookie");
+        assert!(!session.exists(), "and then the session dir");
+    }
+
     #[test]
     fn early_exit_note_names_the_timing_status_and_the_last_output() {
         let status = ExitStatus::from_raw(46 << 8);
@@ -6527,6 +6689,20 @@ mod open_launch_tests {
         assert!(
             early_exit_note(Duration::from_millis(5), ExitStatus::from_raw(9), b"")
                 .contains("signal: 9")
+        );
+        // An exit-0 is ambiguous (a wrapper that handed off): claim nothing
+        // about the desktop, defer to the screenshot.
+        assert!(
+            early_exit_note(Duration::from_millis(40), ExitStatus::from_raw(0), b"").starts_with(
+                "the program exited 40 ms after launch (exit status: 0); if it was a \
+                     launcher or wrapper, what it started may still be running"
+            ),
+            "an exit-0 note must not claim the display is empty"
+        );
+        assert!(
+            !early_exit_note(Duration::from_millis(40), ExitStatus::from_raw(0), b"")
+                .contains("is not running"),
+            "an exit-0 note must not claim the display is empty"
         );
     }
 
@@ -6555,8 +6731,32 @@ mod open_launch_tests {
             "marker plus exactly the cap"
         );
         assert_eq!(
-            stderr_excerpt(b"\x07\x1b").map(|text| text.contains('\x1b')),
-            None
+            stderr_excerpt(b"\x07\x1b"),
+            None,
+            "bare escapes carry nothing quotable"
+        );
+        // An OSC terminated by ESC \ (ST) vanishes whole — the ST backslash
+        // is part of the sequence, not text.
+        assert_eq!(
+            stderr_excerpt(b"\x1b]0;window title\x1b\\done\n"),
+            Some("done".to_string())
+        );
+        // An OSC-ending ESC that starts a NEW sequence (no ST backslash)
+        // hands over: the next CSI vanishes whole too.
+        assert_eq!(
+            stderr_excerpt(b"\x1b]0;title\x1b[31mred\x1b[0m plain\n"),
+            Some("red plain".to_string())
+        );
+        // Invisible formatting (bidi overrides, zero-width marks) and the
+        // Unicode line/paragraph separators collapse like control
+        // characters: none may forge structure in the receipt.
+        assert_eq!(
+            stderr_excerpt("error\u{202E}tpyrcne\u{202C} missing".as_bytes()),
+            Some("error tpyrcne missing".to_string())
+        );
+        assert_eq!(
+            stderr_excerpt("a\u{200B}b\u{2028}c".as_bytes()),
+            Some("a b c".to_string())
         );
     }
 

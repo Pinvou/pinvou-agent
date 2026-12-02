@@ -2742,7 +2742,10 @@ fn execute_action(
             // output, drained from `take_warnings` after `run`): a launcher
             // refusing the environment used to read as a successful spawn
             // plus a black screenshot, and one model relaunched the same
-            // snap browser 22 times in a row that way.
+            // snap browser 22 times in a row that way. A non-zero exit says
+            // the display is empty; an exit-0 says nothing about it (it is
+            // just as likely a wrapper that handed off) and defers to the
+            // screenshot.
             let pid = backend.open_app(program, args)?;
             let args_note = if args.is_empty() {
                 String::new()
