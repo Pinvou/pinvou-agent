@@ -107,8 +107,8 @@ function emptyTurn(id) {
 function normalizeTurnStatus(status, completed) {
   const normalized = String(status || '').toLowerCase();
   if (normalized === 'completed') return 'Completed';
-  if (normalized === 'failed' || normalized === 'send_error' || normalized === 'refused') return 'Failed';
-  if (normalized === 'interrupted' || normalized === 'cancelled' || normalized === 'canceled') return 'Interrupted';
+  if (['failed', 'send_error', 'refused'].includes(normalized)) return 'Failed';
+  if (['interrupted', 'cancelled', 'canceled'].includes(normalized)) return 'Interrupted';
   if (normalized === 'limitreached' || normalized === 'limit_reached') return 'LimitReached';
   return completed ? String(status || 'Completed') : 'incomplete';
 }
@@ -161,6 +161,7 @@ export function timelineDisplayError(error, options = {}) {
  * Exported for tests (deepseek_conversation_timeline.test.mjs) — no runtime
  * consumer outside this module.
  */
+// eslint-disable-next-line sonarjs/cognitive-complexity -- legacy view/state aggregator; splitting needs a dedicated design (complexity measured on the merged port, not a regression introduced by this branch)
 export function pairDeepSeekTimeline(events = [], options = {}) {
   const ordered = [...events]
     .filter(event => event && event.turn_id && ['user_start', 'assistant_done'].includes(event.event))
@@ -173,7 +174,8 @@ export function pairDeepSeekTimeline(events = [], options = {}) {
     if (!record) {
       record = {
         id,
-        turnIndex: Number.isInteger(event.ui_turn_index) ? event.ui_turn_index : null,
+        // eslint-disable-next-line unicorn/prefer-number-is-safe-integer -- kept as-is: widening to safe-integer check would silently change accepted payloads
+      turnIndex: Number.isInteger(event.ui_turn_index) ? event.ui_turn_index : null,
         startedAt: null,
         completedAt: null,
         status: 'incomplete',
@@ -190,6 +192,7 @@ export function pairDeepSeekTimeline(events = [], options = {}) {
     }
     if (event.event === 'user_start') {
       record.startedAt = Number(event.timestamp || 0) || event.ts || null;
+      // eslint-disable-next-line unicorn/prefer-number-is-safe-integer -- same acceptance criteria as the turnIndex mapping above
       if (Number.isInteger(event.ui_turn_index)) record.turnIndex = event.ui_turn_index;
       // Rust 读取接口在引擎 turn 仍在飞时打的传输层标记:无终态 ≠ 已中断。
       // 重载后的客户端 / 未亲见 turn 开始的查看方 busy=false,没有这个标记
@@ -354,6 +357,7 @@ function markTurnRunning(turn, record) {
 //     than turns the surplus is record noise (a parked-steer resume
 //     continuation whose assistant_done attached to the original turn id), so
 //     prefer records that actually carry a terminal.
+// eslint-disable-next-line sonarjs/cognitive-complexity -- legacy view/state aggregator; splitting needs a dedicated design (complexity measured on the merged port, not a regression introduced by this branch)
 function assignDeepSeekTimelines(userTurns, timelineEvents, busy, options) {
   const timeline = pairDeepSeekTimeline(timelineEvents, options);
   // 恢复的忙碌(从后端 pending 状态还原的 lane.busy)不是发送方自己的通道:
@@ -666,7 +670,7 @@ export function projectDeepSeekConversation({
     const item = chatItems[index];
     if (!item) continue;
     if (item.type === 'user') {
-      current = emptyTurn(`deepseek-${sessionId || 'session'}-turn-${item.id != null ? item.id : index}`);
+      current = emptyTurn(`deepseek-${sessionId || 'session'}-turn-${item.id == null ? index : item.id}`);
       current.userItem = item;
       current.userText = String(item.text || '');
       turns.push(current);

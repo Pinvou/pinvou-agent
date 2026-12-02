@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { FileTypeIcon } from '../../components/files/FileTypeIcon.jsx';
-import { Download, Edit2, ExternalLink, FolderOpen, Maximize2, Minimize2, XCircle } from '../../components/icons.jsx';
+import { Edit2, ExternalLink, FolderOpen, Maximize2, Minimize2, XCircle } from '../../components/icons.jsx';
 import { bridge } from '../../hooks/useBridge.js';
 import { formatLocalDateTime } from '../../shared/date-utils.js';
 import { formatBytes } from '../../shared/format-number.js';
@@ -33,7 +33,7 @@ const ArtifactTileIcon = ({ name, tileCls = 'w-9 h-9 rounded-[10px]', glyphCls =
       const ext = ((name || '').split('.').pop() || '').toUpperCase();
       return ext || (kind || 'FILE');
     };
-    const normalizeArtifactPath = (path) => String(path || '').replace(/\\/g, '/').toLowerCase();
+    const normalizeArtifactPath = (path) => String(path || '').replaceAll('\\', '/').toLowerCase();
     const sameArtifactPath = (left, right) => {
       const a = normalizeArtifactPath(left);
       const b = normalizeArtifactPath(right);
@@ -93,6 +93,7 @@ const ArtifactTileIcon = ({ name, tileCls = 'w-9 h-9 rounded-[10px]', glyphCls =
       // 是否仍是当前选择」——异步等待结束后 effect/回调闭包里的 sel 已可能
       // 过期（2026-11-28 评审 P2-①）。
       const selRef = useRef(sel);
+      // eslint-disable-next-line react-hooks/refs -- latest-ref sync: read only in async save/reload callbacks to re-verify the originating selection; render output does not depend on it
       selRef.current = sel;
       // Markdown 编辑器会话号（2026-11-28 评审 P2-① 第三轮）：每次装载预览
       // （preview() 触发 loading 重挂）自增一次。会话号在编辑器挂载期间稳
@@ -134,7 +135,7 @@ const ArtifactTileIcon = ({ name, tileCls = 'w-9 h-9 rounded-[10px]', glyphCls =
         const apply = (prev) => {
           const base = prev || { text: '', status: 'idle', lastPrompt: '', pendingPath: '', startedAt: 0 };
           const patch = typeof patchOrUpdater === 'function' ? patchOrUpdater(base) : patchOrUpdater;
-          return { ...base, ...(patch || {}) };
+          return { ...base, ...patch };
         };
         onDesignAiStateChange(apply);
       };
@@ -189,7 +190,7 @@ const ArtifactTileIcon = ({ name, tileCls = 'w-9 h-9 rounded-[10px]', glyphCls =
         if (!frame || !frame.contentWindow) return;
         try {
           frame.contentWindow.postMessage({ type: DESIGN_MESSAGE_TYPES.DESTROY }, '*');
-        } catch (_) {
+        } catch {
           // ignore
         }
       }
@@ -200,7 +201,7 @@ const ArtifactTileIcon = ({ name, tileCls = 'w-9 h-9 rounded-[10px]', glyphCls =
         try {
           frame.contentWindow.postMessage(message, '*');
           return true;
-        } catch (_) {
+        } catch {
           return false;
         }
       }
@@ -260,10 +261,9 @@ const ArtifactTileIcon = ({ name, tileCls = 'w-9 h-9 rounded-[10px]', glyphCls =
       useEffect(() => {
         if (!showDesignWorkbench) {
           destroyDesignRuntime();
-          return undefined;
+          return;
         }
         injectDesignRuntime(designFrameRef.current);
-        return undefined;
         // eslint-disable-next-line react-hooks/exhaustive-deps -- re-inject only when the preview document identity changes; depending on the inject function itself would break that trigger timing
       }, [showDesignWorkbench, tab, pv.kind, pv.text, pv.visual && pv.visual.html]);
 
@@ -275,11 +275,10 @@ const ArtifactTileIcon = ({ name, tileCls = 'w-9 h-9 rounded-[10px]', glyphCls =
       const designEditScopeKey = sel && sel.path ? `${tab}:${sel.path}` : null;
       const designEditEnteredScopeRef = useRef(null);
       useEffect(() => {
-        if (!designEditMode) return undefined;
+        if (!designEditMode) return;
         if (tab !== 'preview' || designEditEnteredScopeRef.current !== designEditScopeKey) {
           exitDesignEditMode();
         }
-        return undefined;
         // eslint-disable-next-line react-hooks/exhaustive-deps -- reset only on scope switches; designEditMode itself is set by user action
       }, [designEditScopeKey]);
 
@@ -317,9 +316,7 @@ const ArtifactTileIcon = ({ name, tileCls = 'w-9 h-9 rounded-[10px]', glyphCls =
             console.warn('[pinvou3][artifacts] design runtime error', data.payload && data.payload.error);
           } else if (data.type === DESIGN_MESSAGE_TYPES.CHANGE_APPLIED) {
             if (onDesignChangeApplied) onDesignChangeApplied(data.payload || {});
-          } else if (data.type === DESIGN_MESSAGE_TYPES.ELEMENT_MUTATED) {
-            if (onDesignMutation) onDesignMutation(data.payload || {});
-          }
+          } else if (data.type === DESIGN_MESSAGE_TYPES.ELEMENT_MUTATED && onDesignMutation) onDesignMutation(data.payload || {});
         };
         window.addEventListener('message', onMessage);
         return () => {
@@ -331,7 +328,7 @@ const ArtifactTileIcon = ({ name, tileCls = 'w-9 h-9 rounded-[10px]', glyphCls =
 
       async function flushMarkdownPreview() {
         if (tab !== 'preview' || pv.kind !== 'md' || !mdPreviewRef.current) return true;
-        return await mdPreviewRef.current.flush();
+        return mdPreviewRef.current.flush();
       }
 
       function hasDirtyMarkdownPreview() {
@@ -354,7 +351,7 @@ const ArtifactTileIcon = ({ name, tileCls = 'w-9 h-9 rounded-[10px]', glyphCls =
         (async () => {
           const entries = await Promise.all(artifacts.map(async (a) => {
             try { return [a.path, await bridge.artifacts.artifactInfo(a.path)]; }
-            catch (_) { return [a.path, null]; }
+            catch { return [a.path, null]; }
           }));
           if (cancelled) return;
           const m = {};
@@ -368,7 +365,7 @@ const ArtifactTileIcon = ({ name, tileCls = 'w-9 h-9 rounded-[10px]', glyphCls =
       // 切 session(artifacts 整批换了)→ 选中文件已不在新列表 → 清预览、退回列表。
       // 路径含 session id,故「不在列表」可靠区分换 session vs 同 session 内新增文件。
       useEffect(() => {
-        if (sel && !artifacts.some((a) => a.path === sel.path)) {
+        if (sel && artifacts.every((a) => a.path !== sel.path)) {
           const change = bs && bs.artifactChange;
           if (
             changeMatchesSession(change, bs) &&
@@ -376,6 +373,7 @@ const ArtifactTileIcon = ({ name, tileCls = 'w-9 h-9 rounded-[10px]', glyphCls =
             sameArtifactPath(change.path, sel.path)
           ) {
             if (hasDirtyMarkdownPreview()) {
+              // eslint-disable-next-line react-hooks/set-state-in-effect -- deleted externally while local unsaved edits exist: synchronously flag the interception so dirty data is not overwritten
               setExternalUpdateBlocked('removed');
               setTab('preview');
               return;
@@ -427,7 +425,7 @@ const ArtifactTileIcon = ({ name, tileCls = 'w-9 h-9 rounded-[10px]', glyphCls =
           ? artifacts.find((a) => sameArtifactPath(a.path, preferredArtifactPath))
           : null;
         const fallback = artifacts[artifacts.length - 1] || null;
-        const target = preferred || (!sel ? fallback : null);
+        const target = preferred || (sel ? null : fallback);
         if (!target) return;
         if (sel && sameArtifactPath(sel.path, target.path)) return;
         // eslint-disable-next-line react-hooks/set-state-in-effect -- auto-select the newest artifact when entering the panel; a one-off sync of the external list into local selection state
@@ -435,10 +433,12 @@ const ArtifactTileIcon = ({ name, tileCls = 'w-9 h-9 rounded-[10px]', glyphCls =
         // eslint-disable-next-line react-hooks/exhaustive-deps -- auto-select only needs evaluating on candidate-set/selected-path change edges; depending on the preview function would retrigger it repeatedly
       }, [preferredArtifactPath, pathsKey, activeSessionId, sel && sel.path, pv.loading]);
 
+      // 提取复杂依赖表达式（react-hooks/exhaustive-deps）：依赖语义不变。
+      const artifactMenuSelPath = sel && sel.path;
       useEffect(() => {
         // eslint-disable-next-line react-hooks/set-state-in-effect -- synchronously collapse the menu on selection/tab switch; no cascading render risk
         setArtifactMenuOpen(false);
-      }, [sel && sel.path, tab]);
+      }, [artifactMenuSelPath, tab]);
 
       async function handleTabSelect(key) {
         if (key === tab) return;
@@ -910,9 +910,7 @@ const ArtifactTileIcon = ({ name, tileCls = 'w-9 h-9 rounded-[10px]', glyphCls =
                     );
                   })}
                 </div>
-              ) : !sel ? (
-                <div className={`flex-1 flex items-center justify-center text-[13px] ${muted}`}>{t.apPreviewHint}</div>
-              ) : (
+              ) : sel ? (
                 <>
                   {/* preview content */}
                   <div className={`flex-1 min-h-0 flex min-w-0 ${showDesignWorkbench ? 'flex-row' : 'flex-col xl:flex-row'}`}>
@@ -1096,6 +1094,8 @@ const ArtifactTileIcon = ({ name, tileCls = 'w-9 h-9 rounded-[10px]', glyphCls =
                     </div>
                   </div>}
                 </>
+              ) : (
+                <div className={`flex-1 flex items-center justify-center text-[13px] ${muted}`}>{t.apPreviewHint}</div>
               )}
             </div>
           </div>

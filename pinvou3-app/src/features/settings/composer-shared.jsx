@@ -3,7 +3,7 @@
 // 留在 SettingsView.jsx 里,SettingsView(3389 行)就永远进不了独立懒加载
 // chunk。抽到本模块后 SettingsView 可整体懒加载,共享件随主 chunk 常驻。
 // 组件实现与 SettingsView.jsx 原版逐字节一致。
-import React, { useEffect, useReducer, useRef, useState } from 'react';
+import { useEffect, useReducer, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Check, ChevronDown, Cpu, Plus, Store, Users, Wrench, X } from '../../components/icons.jsx';
 import { ComposerPopover } from '../../components/ComposerPopover.jsx';
@@ -80,17 +80,18 @@ window.addEventListener('pinvou:chat-round-committed', (event) => {
       const triggerRef = useRef(null);
       const canManageModels = can('modelManagement');
       const canSwitchModels = can('sessionModelSwitch');
-      const activeSessionId = sessionIdProp !== undefined ? sessionIdProp : (bs ? bs.activeSessionId : null);
+      const activeSessionId = sessionIdProp === undefined ? (bs ? bs.activeSessionId : null) : sessionIdProp;
       const modelSelectionOwner = useRef(activeSessionId);
+      // eslint-disable-next-line react-hooks/refs -- latest-ref sync: read only in the async pick() flow to detect session switches; render output does not depend on it
       modelSelectionOwner.current = activeSessionId;
       // 多智能体模式 = 模型列表下方的会话级开关（ADR-0006）。状态权威在
       // 后端 mode_state，这里只读 bs 镜像；翻转后 bridge 回写权威状态。
       // 可用性由调用方以 multiAgentAvailable 显式传入（定时会话在后端被
       // swarm_mode_available 排除：引擎永远按普通配置装配，开关必须隐藏）。
       const canMultiAgent = can('multiAgent') && multiAgentAvailableProp !== false;
-      const multiAgentOn = multiAgentEnabledProp !== undefined
-        ? Boolean(multiAgentEnabledProp)
-        : !!(bs && bs.modeState && bs.modeState.multiAgent);
+      const multiAgentOn = multiAgentEnabledProp === undefined
+        ? !!(bs && bs.modeState && bs.modeState.multiAgent)
+        : Boolean(multiAgentEnabledProp);
       const multiAgentCopy = (t && t.uiMultiAgent) || {};
       // 防重入（复核点名）：后端事务完成前再点会带着旧状态重复提交，
       // 其中一次名册推送失败的回滚还会覆盖另一次已开启的状态。切换期间
@@ -120,16 +121,16 @@ window.addEventListener('pinvou:chat-round-committed', (event) => {
       const savedModels = selectableModels((bs && bs.savedModels) || []);
 
       const activeModelId = bs && bs.activeModelId;
-      const currentSessionModelId = sessionModelIdProp !== undefined ? sessionModelIdProp : (bs && bs.currentSessionModelId);
-      const busy = busyProp !== undefined ? busyProp : (bs ? bs.busy : false);
+      const currentSessionModelId = sessionModelIdProp === undefined ? (bs && bs.currentSessionModelId) : sessionModelIdProp;
+      const busy = busyProp === undefined ? (bs ? bs.busy : false) : busyProp;
       const legacyRef = { source: LOCAL_CONFIG_SOURCE, saved_model_id: currentSessionModelId || activeModelId };
       // Explicit host bindings (e.g. Code mode) must not borrow the chat session's model.
-      const effectiveRef = sessionModelRefProp !== undefined
-        ? (sessionModelRefProp || legacyRef)
-        : ((sessionModelIdProp !== undefined ? legacyRef : null)
+      const effectiveRef = sessionModelRefProp === undefined
+        ? ((sessionModelIdProp === undefined ? null : legacyRef)
           || (activeSessionId ? bs?.currentSessionModelRef : bs?.pendingDraftModelRef)
           || bs?.defaultModelRef
-          || legacyRef);
+          || legacyRef)
+        : (sessionModelRefProp || legacyRef);
       const effectiveLocalId = effectiveRef?.source === LOCAL_CONFIG_SOURCE ? effectiveRef.saved_model_id : null;
       const current = savedModels.find(m => m.id === effectiveLocalId);
       const currentLabel = current ? selectorMainLabel(current, t) : t.modelNonePick;
@@ -190,7 +191,7 @@ window.addEventListener('pinvou:chat-round-committed', (event) => {
             await bridge.models.switchModel(activeSessionId, modelRef.saved_model_id);
           }
           if (owner === modelSelectionOwner.current) setOpen(false);
-        } catch (_) {
+        } catch {
           if (owner === modelSelectionOwner.current) setModelSwitchError(true);
         } finally {
           modelSwitchPending.current = false;
@@ -347,7 +348,7 @@ window.addEventListener('pinvou:chat-round-committed', (event) => {
             scale = (w > panelW && w > 0) ? panelW / w : 1;
           }
           scale = clampPreviewScale(scale);
-          var nextBox = { w, h, scale, panelW, panelH };
+          const nextBox = { w, h, scale, panelW, panelH };
           setBox(prev => (
             prev &&
             Math.abs(prev.w - nextBox.w) < 0.5 &&
@@ -359,7 +360,7 @@ window.addEventListener('pinvou:chat-round-committed', (event) => {
               : nextBox
           ));
           if (onScaleChange) onScaleChange(scale);
-        } catch (e) { /* 未就绪/跨域，忽略 */ }
+        } catch { /* 未就绪/跨域，忽略 */ }
       };
       useEffect(() => { setReady(false); setBox(null); naturalRef.current = null; }, [html]); // eslint-disable-line react-hooks/set-state-in-effect -- an html switch means a different artifact; synchronously clear measurement state
       // eslint-disable-next-line react-hooks/exhaustive-deps -- measure is an in-component closure; re-measure only when the zoom parameters change
@@ -473,18 +474,6 @@ window.addEventListener('pinvou:chat-round-committed', (event) => {
       );
     };
 
-    // CLI 连接器（飞书/企微/钉钉/腾讯会议）共用一份配置表：探测命令（固定
-    // `<key>_skills_state`）与菜单行标题 key 都由它派生，避免四份手写拷贝漂移。
-    const COMPOSER_CONNECTORS = [
-      { key: 'feishu', titleKey: 'serviceFeishu' },
-      { key: 'wecom', titleKey: 'serviceWecom' },
-      { key: 'dingtalk', titleKey: 'serviceDingtalk' },
-      { key: 'tmeet', titleKey: 'serviceTmeet' },
-    ];
-    const initialConnectorStates = () => Object.fromEntries(
-      COMPOSER_CONNECTORS.map(({ key }) => [key, { on: false, enabled: true }]),
-    );
-
     // 输入框底栏:工具菜单(只展示已装工具 + 跳工具商店;无会话级开关——后端无此概念)。
     // 可选触发器变体：triggerVariant='pill' 时触发器渲染为代码页配置组同款 pill
     //（triggerTestId 覆盖默认 testid），下拉内容不变；不传变体时聊天页外观逐字节不变。
@@ -546,39 +535,39 @@ window.addEventListener('pinvou:chat-round-committed', (event) => {
         try {
           const list = await invokeTauri('list_marketplace_tools');
           if (isCurrent()) setMarketplaceTools(Array.isArray(list) ? list : []);
-        } catch (e) { /* ignore */ }
+        } catch { /* ignore */ }
         try {
           const skills = await invokeTauri('list_marketplace_skills');
           if (isCurrent()) setMarketplaceSkills(Array.isArray(skills) ? skills : []);
-        } catch (e) { /* ignore */ }
+        } catch { /* ignore */ }
         try {
           const dis = await invokeTauri('get_disabled_connectors', { scope: toolScope });
           if (isCurrent()) setDisabled(new Set(dis || []));
-        } catch (e) { /* ignore */ }
+        } catch { /* ignore */ }
         try {
           const hid = await invokeTauri('get_bundle_visibility', { scope: toolScope });
           if (isCurrent()) setHidden(new Set(hid || []));
-        } catch (e) { /* ignore */ }
+        } catch { /* ignore */ }
         try {
           const proj = await invokeTauri('get_project_skills_enabled');
           if (isCurrent()) setProjectSkillsEnabled(!!proj);
-        } catch (e) { /* ignore */ }
+        } catch { /* ignore */ }
         try {
           const fs = await invokeTauri('feishu_skills_state');
           if (isCurrent()) { setFeishuOn(!!(fs && fs.connected)); setFeishuEnabled(!fs || fs.enabled !== false); }
-        } catch (e) { /* ignore */ }
+        } catch { /* ignore */ }
         try {
           const ws = await invokeTauri('wecom_skills_state');
           if (isCurrent()) { setWecomOn(!!(ws && ws.connected)); setWecomEnabled(!ws || ws.enabled !== false); }
-        } catch (e) { /* ignore */ }
+        } catch { /* ignore */ }
         try {
           const ds = await invokeTauri('dingtalk_skills_state');
           if (isCurrent()) { setDingtalkOn(!!(ds && ds.connected)); setDingtalkEnabled(!ds || ds.enabled !== false); }
-        } catch (e) { /* ignore */ }
+        } catch { /* ignore */ }
         try {
           const ts = await invokeTauri('tmeet_skills_state');
           if (isCurrent()) { setTmeetOn(!!(ts && ts.connected)); setTmeetEnabled(!ts || ts.enabled !== false); }
-        } catch (e) { /* ignore */ }
+        } catch { /* ignore */ }
       }
       useEffect(() => {
         let alive = true;
@@ -604,7 +593,7 @@ window.addEventListener('pinvou:chat-round-committed', (event) => {
       }, [toolScope]);
       // 项目技能帮助弹窗 Esc 关闭（与项目其他 modal 惯例一致，仅弹窗打开时挂监听）
       useEffect(() => {
-        if (!projectSkillsHelp) return undefined;
+        if (!projectSkillsHelp) return;
         const onKey = event => { if (event.key === 'Escape') setProjectSkillsHelp(false); };
         window.addEventListener('keydown', onKey);
         return () => window.removeEventListener('keydown', onKey);
@@ -681,8 +670,8 @@ window.addEventListener('pinvou:chat-round-committed', (event) => {
       const menuState = buildComposerToolMenuState({
         marketplaceTools,
         marketplaceSkills,
-        disabledIds: Array.from(disabled),
-        hiddenIds: Array.from(hidden),
+        disabledIds: [...disabled],
+        hiddenIds: [...hidden],
         activeSkill,
         scope: toolScope,
         serviceStates: [

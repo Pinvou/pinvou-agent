@@ -727,7 +727,7 @@
       unknown: ["unknownTitle", "unknownMessage", true],
     }[classified.kind] || ["unknownTitle", "unknownMessage", true];
     let message = textFor(language, key[1], provider);
-    let title = textFor(language, key[0], provider);
+    const title = textFor(language, key[0], provider);
     const stopPhrase = stopPhraseFor(language, options.terminal !== false);
     message = message.split("{stop}").join(stopPhrase);
     return {

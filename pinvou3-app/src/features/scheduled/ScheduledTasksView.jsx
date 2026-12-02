@@ -1,7 +1,7 @@
 import { ScheduledMessageTarget, scheduledRunDescription } from './scheduled-message-display.jsx';
-import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal, flushSync } from 'react-dom';
-import { Check, ChevronDown, ChevronRight, ClipboardCheck, Clock, Database, FileChartLine, MessageCircle, Newspaper, Play, Plus, Trash2, X } from '../../components/icons.jsx';
+import { Check, ChevronDown, ChevronRight, ClipboardCheck, Clock, Database, FileChartLine, MessageCircle, Newspaper, Plus, X } from '../../components/icons.jsx';
 import { bridge, useBridgeState } from '../../hooks/useBridge.js';
 import { cronExprInvalid } from './schedule-cron-expr.js';
 import { buildRrule, scheduleEditorValue, WEEKDAY_CODES } from './schedule-rrule-fields.js';
@@ -465,8 +465,8 @@ import memoryOrganizeImage from '../../assets/scheduled/memory-organize.jpg';
       const modelManageAction = can('modelManagement') && onGotoModelSettings
         ? { label: t.manageModels, onClick: onGotoModelSettings }
         : undefined;
-      const weekdayOptions = WEEKDAY_OPTIONS.map((option, index) => ({
-        ...option,
+      const weekdayOptions = WEEKDAY_CODES.map((option, index) => ({
+        value: option,
         label: scheduledCopy.weekdays[index][0],
         shortLabel: scheduledCopy.weekdays[index][1],
       }));
@@ -599,7 +599,7 @@ import memoryOrganizeImage from '../../assets/scheduled/memory-organize.jpg';
         .filter(template => template.kind !== 'memory_organize' || memoryEnabled)
         .map(template => ({
           ...template,
-          ...(scheduledCopy.templateMap[template.id] || {}),
+          ...scheduledCopy.templateMap[template.id],
         }));
       // scheduleEditorValue is hoisted; the CRON leg keeps save/run disabled
       // while an invalid draft is held (closing the panel would discard it,
@@ -712,7 +712,7 @@ import memoryOrganizeImage from '../../assets/scheduled/memory-organize.jpg';
       }
 
       function finishTextField(key) {
-        const required = key === 'name' || key === 'prompt' || key === 'rrule';
+        const required = ['name', 'prompt', 'rrule'].includes(key);
         const value = detailForm && detailForm[key];
         if (required && !String(value || '').trim()) {
           if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
@@ -727,10 +727,6 @@ import memoryOrganizeImage from '../../assets/scheduled/memory-organize.jpg';
           return;
         }
         flushTextEdits().catch(() => {});
-      }
-
-      function editImmediateField(key, value) {
-        return editImmediateFields({[key]: value});
       }
 
       function editImmediateFields(patch) {
@@ -810,7 +806,7 @@ import memoryOrganizeImage from '../../assets/scheduled/memory-organize.jpg';
           if (bridge.scheduled.selectScheduledTask) bridge.scheduled.selectScheduledTask(null);
           setCreateForm(null);
           setCreateScheduleRepeatIntent(null);
-        } catch (_) {}
+        } catch { /* no-op by design; see surrounding context */ }
       }
 
       function requestDeleteTask(e, task) {
@@ -832,7 +828,7 @@ import memoryOrganizeImage from '../../assets/scheduled/memory-organize.jpg';
         try {
           await bridge.scheduled.deleteScheduledTask(id);
           setDeleteConfirmTask(null);
-        } catch (_) {}
+        } catch { /* no-op by design; see surrounding context */ }
       }
 
       async function toggleTaskPaused(task) {
@@ -842,7 +838,7 @@ import memoryOrganizeImage from '../../assets/scheduled/memory-organize.jpg';
           if (!(await flushBeforeAction())) return;
           if (task.status === 'active' && bridge.scheduled.pauseScheduledTask) await bridge.scheduled.pauseScheduledTask(task.id);
           if (task.status !== 'active' && bridge.scheduled.resumeScheduledTask) await bridge.scheduled.resumeScheduledTask(task.id);
-        } catch (_) {}
+        } catch { /* no-op by design; see surrounding context */ }
       }
 
       async function startChatCreation() {
@@ -854,7 +850,7 @@ import memoryOrganizeImage from '../../assets/scheduled/memory-organize.jpg';
           if (!(await flushBeforeAction())) return;
           const started = await bridge.scheduled.startScheduledTaskChat();
           if (started && onOpenChat) onOpenChat();
-        } catch (_) {}
+        } catch { /* no-op by design; see surrounding context */ }
       }
 
       async function runTaskNow(id) {
@@ -863,7 +859,7 @@ import memoryOrganizeImage from '../../assets/scheduled/memory-organize.jpg';
         try {
           if (!(await flushBeforeAction())) return;
           await bridge.scheduled.runScheduledTaskNow(id);
-        } catch (_) {}
+        } catch { /* no-op by design; see surrounding context */ }
       }
 
       async function saveDetailAndClose() {
@@ -906,7 +902,7 @@ import memoryOrganizeImage from '../../assets/scheduled/memory-organize.jpg';
 
       function editCreateSchedule(key, value) {
         if (key === 'repeat') setCreateScheduleRepeatIntent(value === 'weekly' ? 'weekly' : null);
-        if (key === 'days') setCreateScheduleRepeatIntent('weekly');
+        else if (key === 'days') setCreateScheduleRepeatIntent('weekly');
         setCreateForm(current => current
           ? {...current, rrule: buildRrule(current.rrule, key, value)}
           : current);
@@ -926,7 +922,7 @@ import memoryOrganizeImage from '../../assets/scheduled/memory-organize.jpg';
         label: selectorMainLabel(model, t),
         model: model.model,
       }));
-      if (detailForm && detailForm.modelId && !modelOptions.some(option => option.value === detailForm.modelId)) {
+      if (detailForm && detailForm.modelId && modelOptions.every(option => option.value !== detailForm.modelId)) {
         modelOptions.unshift({ value: detailForm.modelId, label: detailForm.model || detailForm.modelId, model: detailForm.model });
       } else if (detailForm && !detailForm.modelId) {
         modelOptions.unshift({ value: '', label: detailForm.model ? scheduledCopy.reselectModel(detailForm.model) : scheduledCopy.currentModel });
@@ -949,7 +945,7 @@ import memoryOrganizeImage from '../../assets/scheduled/memory-organize.jpg';
       const iosInsetSurface = 'bg-[#F2F2F7] dark:bg-[#2C2C2E]';
       const iosHistorySurface = 'bg-[#F5F5F7] dark:bg-[#2C2C2E]';
       const pressedRow = 'active:bg-[#E5E5EA] dark:active:bg-[#3A3A3C]';
-      const modalPortalTarget = typeof document !== 'undefined' ? document.body : null;
+      const modalPortalTarget = typeof document === 'undefined' ? null : document.body;
       const renderModal = node => modalPortalTarget ? createPortal(node, modalPortalTarget) : node;
 
       const taskIconMeta = (task) => {
@@ -1055,7 +1051,7 @@ import memoryOrganizeImage from '../../assets/scheduled/memory-organize.jpg';
         </>
       ) : null;
 
-      const CreateTaskDialog = () => !createForm ? null : renderModal(
+      const CreateTaskDialog = () => createForm ? renderModal(
         <div className={dialogOverlayClass}>
           <form aria-labelledby="scheduled-create-dialog-title"
             data-testid="scheduled-create-dialog" onSubmit={submitCustomTask}
@@ -1116,7 +1112,7 @@ import memoryOrganizeImage from '../../assets/scheduled/memory-organize.jpg';
             </div>
           </form>
         </div>
-      );
+      ) : null;
 
       const renderTemplateSuggestions = () => (
         <section className="mb-10" data-testid="scheduled-template-suggestions">
@@ -1248,7 +1244,7 @@ import memoryOrganizeImage from '../../assets/scheduled/memory-organize.jpg';
         </section>
       );
 
-      const DetailTaskDialog = () => !(selected && detailForm) ? null : renderModal(
+      const DetailTaskDialog = () => (selected && detailForm) ? renderModal(
         <div className={dialogOverlayClass}>
           <div
             data-testid="scheduled-detail"
@@ -1425,7 +1421,7 @@ import memoryOrganizeImage from '../../assets/scheduled/memory-organize.jpg';
             </div>
           </div>
         </div>
-      );
+      ) : null;
 
       return (
         <div data-testid="scheduled-page" aria-busy={!!busyAction} className={`relative z-10 flex min-h-0 w-full flex-1 overflow-hidden bg-transparent text-black dark:text-white`}>

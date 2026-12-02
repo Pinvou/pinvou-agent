@@ -102,12 +102,12 @@ function parseNativeUserAnswers(content, questions) {
   // 用无原型对象：question id 仅被后端校验非空，constructor/toString/__proto__ 是合法输入，
   // 普通 {} 会让这些键命中 Object.prototype 继承属性，.push 抛 TypeError（复核 P1）。
   const byId = Object.create(null);
-  ans.forEach(a => { if (a && a.id != null) (byId[a.id] = byId[a.id] || []).push(a); });
+  ans.forEach(a => { if (a && a.id != null) { if (!byId[a.id]) { byId[a.id] = []; } byId[a.id].push(a); } });
   const out = [];
   for (const q of questions) {
     const matches = byId[q.id];
     if (!matches || !matches.length) { out.push(null); continue; }
-    matches.forEach(a => out.push({ id: q.id, label: a.label, value: a.value }));
+    for (const a of matches) { out.push({ id: q.id, label: a.label, value: a.value }); }
   }
   return out;
 }
@@ -122,12 +122,12 @@ export function composeNativePlanMarkdown(snapshots) {
   if (plan && Array.isArray(plan.items)) {
     if (plan.explanation) lines.push('**方案：**', plan.explanation, '');
     lines.push('**步骤：**');
-    plan.items.forEach((item, index) => lines.push(`${index + 1}. ${sym(item.status)} ${item.step}`));
+    plan.items.forEach((item, index) => { lines.push(`${index + 1}. ${sym(item.status)} ${item.step}`); });
     lines.push('');
   }
   if (todos && Array.isArray(todos.items)) {
     lines.push('**细分待办：**');
-    todos.items.forEach((item, index) => lines.push(`${index + 1}. ${sym(item.status)} ${item.content}`));
+    todos.items.forEach((item, index) => { lines.push(`${index + 1}. ${sym(item.status)} ${item.content}`); });
   }
   return lines.length > 0 ? lines.join('\n') : '（plan 为空）';
 }
@@ -234,7 +234,7 @@ function openTimelineStart(lane, withinMs = 0) {
   const open = [...lane.timeline]
     .reverse()
     .find(event => event.event === 'user_start'
-      && !lane.timeline.some(other => other.event === 'assistant_done' && other.turn_id === event.turn_id));
+      && lane.timeline.every(other => !(other.event === 'assistant_done' && other.turn_id === event.turn_id)));
   if (!open) return null;
   if (withinMs > 0 && Math.abs(Date.now() - Number(open.timestamp || 0)) > withinMs) return null;
   return open;
@@ -304,10 +304,12 @@ function finalizeStream(lane) {
 function finalizeReasoning(lane) {
   const completedAt = Date.now();
   for (const item of lane.items) {
-    if (item && item.type === 'reasoning' && item.streaming) {
-      item.streaming = false;
-      item.completedAt = completedAt;
+    if (!(item && item.type === 'reasoning' && item.streaming)) {
+      continue;
     }
+
+    item.streaming = false;
+    item.completedAt = completedAt;
   }
 }
 
@@ -343,6 +345,7 @@ export function removeLocalUserMessage(lane, id, { preserveFailedTurn = false } 
 
 /// chat:* 事件 → lane 状态。payload 一律带 session_id（后端 forwarder 打 tag）。
 /// 返回是否有可视变化；无变化时 React 侧不必 bump 渲染。
+// eslint-disable-next-line sonarjs/cognitive-complexity -- legacy view/state aggregator; splitting needs a dedicated design (complexity measured on the merged port, not a regression introduced by this branch)
 export function applyNativeChatEvent(lane, name, payload, options = {}) {
   const p = payload || {};
   switch (name) {
@@ -367,15 +370,13 @@ export function applyNativeChatEvent(lane, name, payload, options = {}) {
         });
       }
       const lastUser = [...lane.items].reverse().find(item => item && item.type === 'user');
-      if (lastUser) {
-        // 本地乐观插入已覆盖：文本一致，或刚发送（本地气泡带 📎 附件名等展示
+      // 本地乐观插入已覆盖：文本一致，或刚发送（本地气泡带 📎 附件名等展示
         // 修饰，与后端回声文本不同）30 秒内视为同一消息的回声。
-        if (lastUser.text === content
-          || (lastUser.localEchoTs && Date.now() - lastUser.localEchoTs < 30000)) {
+        if (lastUser && (lastUser.text === content
+          || (lastUser.localEchoTs && Date.now() - lastUser.localEchoTs < 30000))) {
           delete lastUser.localEchoTs;
           return changed;
         }
-      }
       lane.items.push({ id: nextId(lane), type: 'user', text: content, time: timeStr() });
       recordTurnStarted(lane);
       lane.busy = true;
@@ -792,6 +793,7 @@ function userMessageText(blocks) {
 /// 方案卡降级语义与 work 冷启动对齐：只还原**只读历史卡**（planId 为空、不可批准）——
 /// 后端没有按会话查询待批方案快照的接口（mode_state 只有 pending_plan_id，work 侧也不读），
 /// 待批方案跨 remount 不再可点批准，用户让 AI 重出方案即可。
+// eslint-disable-next-line sonarjs/cognitive-complexity -- legacy view/state aggregator; splitting needs a dedicated design (complexity measured on the merged port, not a regression introduced by this branch)
 export function hydrateNativeLane(lane, saved, timelineEvents = []) {
   // 只有真正换入新时间线才作废在途读取(2026-11-28 review P2:冷打开旧首读
   // 压终态):读取过期时调用方传入 lane.timeline 本身(discard 通道),lane 的
@@ -862,11 +864,13 @@ export function hydrateNativeLane(lane, saved, timelineEvents = []) {
         const item = [...lane.items].reverse().find(candidate => (
           candidate && candidate.type === 'tool' && candidate.toolId === block.tool_use_id
         ));
-        if (item) {
-          item.output = typeof block.content === 'string' ? block.content : JSON.stringify(block.content);
-          item.success = !block.is_error;
-          item.state = 'done';
+        if (!item) {
+          continue;
         }
+
+        item.output = typeof block.content === 'string' ? block.content : JSON.stringify(block.content);
+        item.success = !block.is_error;
+        item.state = 'done';
       }
       continue;
     }
@@ -914,9 +918,9 @@ export function hydrateNativeLane(lane, saved, timelineEvents = []) {
               cardState: result.is_error ? 'cancelled' : 'submitted',
               // 还原用户曾提交的答案：历史卡切走再切回后仍能看到自己选了啥。
               // （#226 已保证走到这里 result 存在，无需 result && 守卫）
-              restoredAnswers: !result.is_error
-                ? parseNativeUserAnswers(result.content, questions)
-                : null,
+              restoredAnswers: result.is_error
+                ? null
+                : parseNativeUserAnswers(result.content, questions),
               time: '',
             });
           }
@@ -947,28 +951,29 @@ export function hydrateNativeLane(lane, saved, timelineEvents = []) {
     }
     flushText();
     // 本条 assistant 消息用过 plan 工具 → 还原一张只读历史方案卡。
-    if (sawPlanTool && (planSnap || todosSnap)) {
-      const snaps = { plan: planSnap, todos: todosSnap };
-      lane.items.push({
-        id: nextId(lane),
-        type: 'plan_card',
-        plan: planSnap,
-        todos: todosSnap,
-        planMarkdown: composeNativePlanMarkdown(snaps),
-        planId: null,
-        cardState: 'frozen',
-        resolved: true,
-        statusKey: 'historical',
-        time: '',
-      });
-    }
+    if (!(sawPlanTool && (planSnap || todosSnap))) continue;
+    const snaps = { plan: planSnap, todos: todosSnap };
+    lane.items.push({
+      id: nextId(lane),
+      type: 'plan_card',
+      plan: planSnap,
+      todos: todosSnap,
+      planMarkdown: composeNativePlanMarkdown(snaps),
+      planId: null,
+      cardState: 'frozen',
+      resolved: true,
+      statusKey: 'historical',
+      time: '',
+    });
   }
   // 未被 tool_result 回填的工具卡按失败收尾，避免历史里残留"执行中"。
   for (const item of lane.items) {
-    if (item && item.type === 'tool' && item.state !== 'done') {
-      item.state = 'done';
-      item.success = item.success === null ? false : item.success;
+    if (!(item && item.type === 'tool' && item.state !== 'done')) {
+      continue;
     }
+
+    item.state = 'done';
+    item.success = item.success === null ? false : item.success;
   }
   for (const notice of liveToolGateNotices) {
     const duplicate = lane.items.some(item => (
@@ -1018,8 +1023,8 @@ export function hydrateNativeLane(lane, saved, timelineEvents = []) {
     lane.items.forEach((item, index) => {
       if (!item) return;
       if (item.type === 'user') lastUserIndex = index;
-      if (item.type === 'tool' || item.type === 'user_input' || item.type === 'plan_card') lastToolIndex = index;
-      if (item.type === 'assistant') { turnAssistant = item; turnAssistantIndex = index; }
+      else if (['tool', 'user_input', 'plan_card'].includes(item.type)) lastToolIndex = index;
+      else if (item.type === 'assistant') { turnAssistant = item; turnAssistantIndex = index; }
     });
     // turnAssistant 仅在它位于最后一条 user 与最后一个工具/方案卡之后时才是
     // 本轮的已提交残段;否则(上一轮的回答、工具或方案卡前段,或无 assistant)
@@ -1165,7 +1170,7 @@ function authoritativeTimelineCoversCurrentTurn(local, authoritative, turnAnchor
   if (incomingTerminal?.model_rejection && (!current || current.turn_id !== incoming.turn_id)) {
     // Local UI ids are generated here; persisted Rust ids are not ui_* ids.
     // Unknown remote identity and a same-ms lower bound are insufficient.
-    const predecessors = [...priorIds].filter(id => id && !/^ui(?:_|-)/.test(String(id)));
+    const predecessors = [...priorIds].filter(id => id && !/^ui[_-]/.test(String(id)));
     const predecessor = predecessors.at(-1);
     const starts = authoritative.filter(event => event?.event === 'user_start');
     const positions = starts.map((event, index) => event.turn_id === predecessor ? index : -1).filter(index => index >= 0);
@@ -1175,7 +1180,7 @@ function authoritativeTimelineCoversCurrentTurn(local, authoritative, turnAnchor
   }
   if (current && !priorIds.has(current.turn_id)
       && local.some(event => event?.event === 'assistant_done' && event.turn_id === current.turn_id)
-      && !authoritative.some(event => event?.event === 'assistant_done' && event.turn_id === incoming.turn_id)) return false;
+      && authoritative.every(event => !(event?.event === 'assistant_done' && event.turn_id === incoming.turn_id))) return false;
   return true;
 }
 

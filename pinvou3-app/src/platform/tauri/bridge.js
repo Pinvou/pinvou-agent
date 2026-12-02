@@ -33,7 +33,7 @@ function pinvouSharedtauriMain() {
       if (window.PinvouMarkdownBridgeFallback && typeof window.PinvouMarkdownBridgeFallback.renderMarkdown === "function") {
         return window.PinvouMarkdownBridgeFallback.renderMarkdown(text);
       }
-      return String(text == null ? "" : text).replace(/[&<>"']/g, function (c) {
+      return String(text == null ? "" : text).replaceAll(/[&<>"']/g, function (c) {
         return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c];
       });
     }
@@ -54,7 +54,6 @@ function pinvouSharedtauriMain() {
   const invoke = TAURI.core.invoke;
   const { listen } = TAURI.event;
   const dialogOpen = TAURI.dialog?.open;
-  const dialogSave = TAURI.dialog?.save;
   function startupMark(stage, detail) {
     if (window.__PINVOU_STARTUP__) window.__PINVOU_STARTUP__.mark(stage, detail);
   }
@@ -64,10 +63,10 @@ function pinvouSharedtauriMain() {
       : Date.now();
   }
   async function startupAwait(stage, action) {
-    var started = startupNow();
+    const started = startupNow();
     startupMark(stage + ":start");
     try {
-      var result = await action();
+      const result = await action();
       startupMark(stage + ":done", "duration_ms=" + (startupNow() - started).toFixed(1));
       return result;
     } catch (error) {
@@ -78,7 +77,7 @@ function pinvouSharedtauriMain() {
   async function refreshConnectorAuthGates() {
     startupMark("bridge:connector_auth_refresh:start");
     try {
-      var result = await invoke("refresh_connector_auth_gates");
+      const result = await invoke("refresh_connector_auth_gates");
       startupMark("bridge:connector_auth_refresh:done", "elapsed_ms=" + result.elapsed_ms);
       return result;
     } catch (error) {
@@ -89,7 +88,7 @@ function pinvouSharedtauriMain() {
 
   async function loadPlatformCapabilities() {
     try {
-      var detected = await invoke("get_platform_capabilities");
+      const detected = await invoke("get_platform_capabilities");
       state.platformCapabilities = Object.assign(
         {},
         state.platformCapabilities,
@@ -120,8 +119,8 @@ function pinvouSharedtauriMain() {
     });
     notify();
     try {
-      var ready = await invoke("kb_model_load_after_first_frame");
-      var modelStatus = await invoke("kb_model_status").catch(function () { return null; });
+      const ready = await invoke("kb_model_load_after_first_frame");
+      const modelStatus = await invoke("kb_model_status").catch(function () { return null; });
       state.kbModelSetup = Object.assign({}, state.kbModelSetup, {
         startupLoading: false,
         startupReady: !!ready,
@@ -132,7 +131,7 @@ function pinvouSharedtauriMain() {
       if (window.__PINVOU_STARTUP__) window.__PINVOU_STARTUP__.flush();
       return !!ready;
     } catch (error) {
-      var failedStatus = await invoke("kb_model_status").catch(function () { return null; });
+      const failedStatus = await invoke("kb_model_status").catch(function () { return null; });
       state.kbModelSetup = Object.assign({}, state.kbModelSetup, {
         startupLoading: false,
         startupReady: false,
@@ -173,12 +172,12 @@ function renderMarkdown(text) { return pinvouSharedtauriMain().renderMarkdown(te
   const isPetWindow = /(?:^|[?&])window=pet(?:&|$)/.test(locationSearch);
   const isDetachedWindow = /(?:^|[?&])detached=1(?:&|$)/.test(locationSearch);
   function detachedQueryValue(name) {
-    var query = locationSearch.replace(/^\?/, "").split("&");
-    for (var i = 0; i < query.length; i++) {
-      var pair = query[i].split("=");
+    const query = locationSearch.replace(/^\?/, "").split("&");
+    for (let i = 0; i < query.length; i++) {
+      const pair = query[i].split("=");
       if (pair[0] !== name) continue;
-      try { return decodeURIComponent((pair.slice(1).join("=") || "").replace(/\+/g, " ")); }
-      catch (_) { return pair.slice(1).join("=") || ""; }
+      try { return decodeURIComponent((pair.slice(1).join("=") || "").replaceAll('+', " ")); }
+      catch { return pair.slice(1).join("=") || ""; }
     }
     return "";
   }
@@ -187,20 +186,20 @@ function renderMarkdown(text) { return pinvouSharedtauriMain().renderMarkdown(te
   if (isPetWindow) {
     window.TauriBridge = {
       available: false,
-      rendering: { renderMarkdown: renderMarkdown },
+      rendering: { renderMarkdown },
     };
     return;
   }
 
   function installBridgeFeature(name, context) {
-    var registry = window.__PINVOU_TAURI_BRIDGE_FEATURES__;
-    var factory = registry && registry[name];
+    const registry = window.__PINVOU_TAURI_BRIDGE_FEATURES__;
+    const factory = registry && registry[name];
     if (typeof factory !== "function") throw new Error("Tauri bridge feature not loaded: " + name);
     return factory(context);
   }
 
   // ── State ────────────────────────────────────────────────────────
-  var state = {
+  const state = {
     sessions: [],
     archivedSessions: [],
     activeSessionId: null,
@@ -449,42 +448,42 @@ function renderMarkdown(text) { return pinvouSharedtauriMain().renderMarkdown(te
     // 「通过聊天创建」的引导词:只随该会话首条消息发给模型,永不显示在气泡里。
     scheduledTaskPendingGuide: null,
   };
-  var initPromise = null;
-  var uiDictionary = null;
+  let initPromise = null;
+  let uiDictionary = null;
 
   // 卡片池 1078 张卡的前端缓存。只读,通过 getPersonas() 取引用,不走 notify 快照。
 
   // internal streaming state
-  var currentStreamText = "";
-  var currentStreamId = 0;
-  var pendingAssistantText = "";
-  var pendingAssistantBlocks = [];
-  var itemIdSeq = 0;
-  var toolMeta = {};       // id → { name, args }
+  let currentStreamText = "";
+  let currentStreamId = 0;
+  let pendingAssistantText = "";
+  let pendingAssistantBlocks = [];
+  let itemIdSeq = 0;
+  let toolMeta = {};       // id → { name, args }
   // 上下文行口径保护：TurnComplete 的 usage.input_tokens 是本轮所有请求的累加
   // （计费口径）。只有单请求的"干净轮"该值才等于当前上下文占用；本轮一旦出现
   // 工具调用/重试/压缩（= 多请求），就跳过这次 tokens 更新，保留上一个准确值。
-  var turnUsageDirty = {};  // session_id → bool
+  const turnUsageDirty = {};  // session_id → bool
 
-  function safeConsoleInfo() {
+  function safeConsoleInfo(...args) {
     if (typeof console !== "undefined" && typeof console.info === "function") {
-      console.info.apply(console, arguments);
+      console.info(...args);
     }
   }
   function recordAuthoritySyncDiagnostic(event, details) {
     try {
-      var diagnostics = window.PinvouAuthoritySyncDiagnostics;
+      const diagnostics = window.PinvouAuthoritySyncDiagnostics;
       if (diagnostics && typeof diagnostics.record === "function") {
         diagnostics.record(event, details || {});
       }
-    } catch (_) {}
+    } catch { /* no-op by design; see surrounding context */ }
   }
 function authoritySyncBufferSnapshot(sid, buf) { return pinvouSharedtauriMain().authoritySyncBufferSnapshot(sid, buf); }
 
   // ── bridge 层 UI 文案（系统消息/状态标签）──────────────────────
   // bridge 在事件回调里生成文案,拿不到 React 的 t;按 state.settings.language 取词,中文兜底。
   // 发给 LLM 的检阅/计划补充指令也按界面语言取词。
-  var BT_TABLE = {
+  const BT_TABLE = {
     en: {
       newChatFailed: "⚠️ Failed to create chat: ", loadChatFailed: "⚠️ Failed to load chat: ", deleteFailed: "⚠️ Delete failed: ",
       personaUnequipped: "🎴 Expert card removed: ",
@@ -824,19 +823,18 @@ function authoritySyncBufferSnapshot(sid, buf) { return pinvouSharedtauriMain().
   // 窗口内 steerFailedLost 仍按当前语言出文案（zap_withdraw_window 钉住）；
   // 上游 bt 为纯簇转发、无此分支，上游采纳前不回退。
   function bt(key) {
-    var lang = state.settings && state.settings.language;
+    const lang = state.settings && state.settings.language;
     // Shared UI copy is loaded before render; normalize the backend Chinese tag too.
     if (key === "steerFailedLost" && uiDictionary) {
-      var copy = uiDictionary[lang === "en" ? "en" : lang === "ja" ? "ja" : "zh"];
+      const copy = uiDictionary[lang === "en" ? "en" : lang === "ja" ? "ja" : "zh"];
       if (copy && copy[key] !== undefined) return copy[key];
     }
-    var m = lang === "en" ? BT_TABLE.en : lang === "ja" ? BT_TABLE.ja : BT_TABLE.zh;
-    return m[key] !== undefined ? m[key] : BT_TABLE.zh[key];
+    const m = lang === "en" ? BT_TABLE.en : lang === "ja" ? BT_TABLE.ja : BT_TABLE.zh;
+    return m[key] === undefined ? BT_TABLE.zh[key] : m[key];
   }
 
   // 转交徽标从已持久化的消息正文恢复；消息沿用发送时的界面语言，
   // 因此回放必须同时匹配三语，而不能只匹配当前语言。
-function textMatchesBtKey(text, key) { return pinvouSharedtauriMain().textMatchesBtKey(text, key); }
   // 默认会话标题哨兵:三语兜底标题都视为占位(自动改名/显示映射的依据),
   // 与 web 桥和 main.jsx 的同款判断保持一致。
 function isDefaultChatTitle(title) { return pinvouSharedtauriMain().isDefaultChatTitle(title); }
@@ -846,20 +844,18 @@ function isDefaultChatTitle(title) { return pinvouSharedtauriMain().isDefaultCha
   // 后台 session 的工作集存在 sessionStates[id];后台事件进来时临时把工作集切到对应
   // buffer 跑同步逻辑再切回(saveWorkingSetTo/loadWorkingSetFrom),期间 suppressNotify
   // 避免把后台渲染成 active。异步收尾(落盘)按显式 session_id 路由,不依赖工作集。
-  var sessionStates = {};
-  var authoritativeTranscriptSyncs = Object.create(null);
-  var authoritySyncTraceSequence = 0;
-  var scheduledRunSessionOwners = Object.create(null);
-  var MAX_SCHEDULED_SESSION_BUFFERS = 64;
-  var MAX_SCHEDULED_RUN_SESSION_OWNERS = 64;
-  var suppressNotify = false;
+  const sessionStates = {};
+  const authoritativeTranscriptSyncs = Object.create(null);
+  let authoritySyncTraceSequence = 0;
+  const scheduledRunSessionOwners = Object.create(null);
+  let suppressNotify = false;
   function discardManagedAttachment(result) {
-    var draftUploadId = result && result.__pinvouManagedDraftAttachmentId;
+    const draftUploadId = result && result.__pinvouManagedDraftAttachmentId;
     if (draftUploadId) return invoke("cancel_draft_file_upload", { uploadId: draftUploadId })
       .catch(function (error) { console.warn("[attachment] failed to discard draft attachment", error); });
-    var sessionId = result && result.__pinvouManagedAttachmentSessionId;
+    const sessionId = result && result.__pinvouManagedAttachmentSessionId;
     if (!sessionId || !result.path) return Promise.resolve();
-    return invoke("discard_dropped_attachment", { sessionId: sessionId, path: result.path })
+    return invoke("discard_dropped_attachment", { sessionId, path: result.path })
       .catch(function (error) { console.warn("[attachment] failed to discard managed attachment", error); });
   }
   // sessionId → true:标题当前是「卡牌占位名」(加卡时自动取的),可被首条用户消息覆盖。
@@ -913,22 +909,21 @@ function loadPinvouSceneEventsForSession(sid) { return pinvouSharedtauriMain().l
     return cached;
   }
 function recordPinvouSceneForMessage(sid, pos, scene) { return pinvouSharedtauriMain().recordPinvouSceneForMessage(sid, pos, scene); }
-function pinvouSceneForMessagePos(pos) { return pinvouSharedtauriMain().pinvouSceneForMessagePos(pos); }
   // ── Steered-message sidecar（mid-turn steer 位置标记）──────────────
   // steer 落盘与普通 admission 对齐、不含 <turn_meta> 块（Rust sanitize 统一
   // 剥离），重载投影无法再借信封反推"非 turn admission"，因此结算时把
   // {pos, text} 显式持久化。text 用于压实/编辑漂移后的保守校验：重载时
   // 仅在 pos 处展示文本一致才打 steeredMidTurn，失配退化为普通 admission，
   // 与信封时代的最坏情况相同。
-  var STEERED_MESSAGES_STORAGE_PREFIX = "pinvou_steered_messages_v1:";
+  const STEERED_MESSAGES_STORAGE_PREFIX = "pinvou_steered_messages_v1:";
   function steeredMessagesStorageKey(sid) {
     return STEERED_MESSAGES_STORAGE_PREFIX + String(sid || "").trim();
   }
   function normalizeSteeredMessages(events) {
-    var byPos = {};
+    const byPos = {};
     (Array.isArray(events) ? events : []).forEach(function (event) {
-      var pos = Number(event && event.pos);
-      var text = String(event && event.text != null ? event.text : "");
+      const pos = Number(event && event.pos);
+      const text = String(event && event.text != null ? event.text : "");
       if (!Number.isFinite(pos) || pos < 0 || !text) return;
       byPos[Math.floor(pos)] = { pos: Math.floor(pos), text };
     });
@@ -939,18 +934,18 @@ function pinvouSceneForMessagePos(pos) { return pinvouSharedtauriMain().pinvouSc
     if (!sid || !window.localStorage) return [];
     try {
       return normalizeSteeredMessages(JSON.parse(window.localStorage.getItem(steeredMessagesStorageKey(sid)) || "[]"));
-    } catch (_) {
+    } catch {
       return [];
     }
   }
   function saveSteeredMessagesForSession(sid, events) {
     if (!sid) return;
-    var normalized = normalizeSteeredMessages(events);
+    const normalized = normalizeSteeredMessages(events);
     try {
       if (window.localStorage) {
         window.localStorage.setItem(steeredMessagesStorageKey(sid), JSON.stringify(normalized));
       }
-    } catch (_) {
+    } catch {
       // localStorage 只作离线缓存，写失败不影响后端 sidecar。
     }
     Promise.resolve().then(function () {
@@ -961,9 +956,9 @@ function pinvouSceneForMessagePos(pos) { return pinvouSharedtauriMain().pinvouSc
     }).catch(function () {});
   }
   async function syncSteeredMessagesForSession(sid) {
-    var cached = loadSteeredMessagesForSession(sid);
+    const cached = loadSteeredMessagesForSession(sid);
     if (!sid) return cached;
-    var remote;
+    let remote;
     try {
       remote = normalizeSteeredMessages(
         await invoke("get_session_steered_messages", { sessionId: sid })
@@ -975,7 +970,7 @@ function pinvouSceneForMessagePos(pos) { return pinvouSharedtauriMain().pinvouSc
     if (remote.length) {
       try {
         window.localStorage.setItem(steeredMessagesStorageKey(sid), JSON.stringify(remote));
-      } catch (_) { /* fall back to the remote data when the localStorage write fails */ }
+      } catch { /* fall back to the remote data when the localStorage write fails */ }
       return remote;
     }
     if (cached.length) {
@@ -991,10 +986,10 @@ function pinvouSceneForMessagePos(pos) { return pinvouSharedtauriMain().pinvouSc
   // session 写 state，后台 session 写其 buffer）。返回归一化后的完整列表。
   function recordSteeredMessages(sid, entries) {
     if (!sid || !Array.isArray(entries) || !entries.length) return;
-    var base = sid === state.activeSessionId
+    const base = sid === state.activeSessionId
       ? state.steeredMessages
       : (sessionStates[sid] && sessionStates[sid].steeredMessages) || loadSteeredMessagesForSession(sid);
-    var merged = normalizeSteeredMessages((Array.isArray(base) ? base : []).concat(entries));
+    const merged = normalizeSteeredMessages([...(Array.isArray(base) ? base : []), ...entries]);
     if (sid === state.activeSessionId) state.steeredMessages = merged;
     else if (sessionStates[sid]) sessionStates[sid].steeredMessages = merged;
     saveSteeredMessagesForSession(sid, merged);
@@ -1002,86 +997,82 @@ function pinvouSceneForMessagePos(pos) { return pinvouSharedtauriMain().pinvouSc
   // 重载投影查询：pos 命中且展示文本一致才认（压实/编辑会让 pos 漂移，
   // 文本校验防止把别的 admission 误标为 steer）。
   function isSteeredMessagePos(pos, text) {
-    var events = normalizeSteeredMessages(state.steeredMessages);
-    for (var i = 0; i < events.length; i++) {
+    const events = normalizeSteeredMessages(state.steeredMessages);
+    for (let i = 0; i < events.length; i++) {
       if (events[i].pos === pos) return events[i].text === String(text || "");
     }
     return false;
   }
-  var artifactTrackerFeature = installBridgeFeature("artifact-tracker", {
-    state: state, invoke: invoke, sessionStates: sessionStates,
-    notify: function () { return notify.apply(null, arguments); },
-    isScheduledRunSession: function () { return isScheduledRunSession.apply(null, arguments); },
+  const artifactTrackerFeature = installBridgeFeature("artifact-tracker", {
+    state, invoke, sessionStates,
+    notify,
+    isScheduledRunSession,
   });
-  var basename = artifactTrackerFeature.basename;
-  var isAbsPath = artifactTrackerFeature.isAbsPath;
-  var normalizedPath = artifactTrackerFeature.normalizedPath;
-  var noteArtifactChange = artifactTrackerFeature.noteArtifactChange;
-  var isSharedMcpArtifactPath = artifactTrackerFeature.isSharedMcpArtifactPath;
-  var artifactBelongsToSession = artifactTrackerFeature.artifactBelongsToSession;
-  var filterSessionArtifacts = artifactTrackerFeature.filterSessionArtifacts;
+  const basename = artifactTrackerFeature.basename;
+  const isAbsPath = artifactTrackerFeature.isAbsPath;
+  const normalizedPath = artifactTrackerFeature.normalizedPath;
+  const noteArtifactChange = artifactTrackerFeature.noteArtifactChange;
+  const filterSessionArtifacts = artifactTrackerFeature.filterSessionArtifacts;
   // Wholesale artifact saves rebase from→to while a workspace_rebound mark
   // exists (round-B Major 1): a chat turn's buffer save must not durably
   // revert the backend lane's rebase of the persisted artifact paths.
-  var rebaseArtifactPathsForRebind = artifactTrackerFeature.rebaseArtifactPathsForRebind;
-  var isDeliverable = artifactTrackerFeature.isDeliverable;
-  var trackArtifact = artifactTrackerFeature.trackArtifact;
-  var markTurnDirtyArtifact = artifactTrackerFeature.markTurnDirtyArtifact;
-  var untrackArtifact = artifactTrackerFeature.untrackArtifact;
-  var findPresentedArtifact = artifactTrackerFeature.findPresentedArtifact;
-  var updatePresentedArtifact = artifactTrackerFeature.updatePresentedArtifact;
-  var reconcileArtifacts = artifactTrackerFeature.reconcileArtifacts;
-  var extractArtifactPaths = artifactTrackerFeature.extractArtifactPaths;
-  var extractArtifactPath = artifactTrackerFeature.extractArtifactPath;
-  var fileMutationAction = artifactTrackerFeature.fileMutationAction;
-  var isPresentArtifactTool = artifactTrackerFeature.isPresentArtifactTool;
-  var parseToolResultPayload = artifactTrackerFeature.parseToolResultPayload;
-  var artifactPathFromToolOutput = artifactTrackerFeature.artifactPathFromToolOutput;
-  var shouldUseToolOutputAsArtifact = artifactTrackerFeature.shouldUseToolOutputAsArtifact;
-  var presentArtifactAbsPath = artifactTrackerFeature.presentArtifactAbsPath;
+  const rebaseArtifactPathsForRebind = artifactTrackerFeature.rebaseArtifactPathsForRebind;
+  const isDeliverable = artifactTrackerFeature.isDeliverable;
+  const trackArtifact = artifactTrackerFeature.trackArtifact;
+  const markTurnDirtyArtifact = artifactTrackerFeature.markTurnDirtyArtifact;
+  const untrackArtifact = artifactTrackerFeature.untrackArtifact;
+  const findPresentedArtifact = artifactTrackerFeature.findPresentedArtifact;
+  const updatePresentedArtifact = artifactTrackerFeature.updatePresentedArtifact;
+  const reconcileArtifacts = artifactTrackerFeature.reconcileArtifacts;
+  const extractArtifactPaths = artifactTrackerFeature.extractArtifactPaths;
+  const fileMutationAction = artifactTrackerFeature.fileMutationAction;
+  const isPresentArtifactTool = artifactTrackerFeature.isPresentArtifactTool;
+  const artifactPathFromToolOutput = artifactTrackerFeature.artifactPathFromToolOutput;
+  const shouldUseToolOutputAsArtifact = artifactTrackerFeature.shouldUseToolOutputAsArtifact;
+  const presentArtifactAbsPath = artifactTrackerFeature.presentArtifactAbsPath;
 
-  var chatFeature = installBridgeFeature("chat", {
+  const chatFeature = installBridgeFeature("chat", {
     refreshAuthoritativeTurnTimeline: function (sid) {
       return chatEventsFeature.refreshAuthoritativeTurnTimeline(sid);
     },
     voice: function () { return voiceFeature; },
-    state: state, invoke: invoke, TAURI: TAURI,
+    state, invoke, TAURI,
     // sessionStates（B/A 共有字段）：chat.js 的后台工作集/队列读它；A 版与
     // remoteProxyDrafts 同行，剥离远控键时勿随行丢失（sync 修复）。
-    sessionStates: sessionStates,
-    turnUsageDirty: turnUsageDirty,
-    personaPlaceholderTitles: personaPlaceholderTitles,
-    renderMarkdown: renderMarkdown, safeConsoleInfo: safeConsoleInfo,
-    recordAuthoritySyncDiagnostic: recordAuthoritySyncDiagnostic,
-    authoritySyncBufferSnapshot: authoritySyncBufferSnapshot, bt: bt,
-    isDefaultChatTitle: isDefaultChatTitle,
-    notify: function () { return notify.apply(null, arguments); },
-    runSyncOnSession: function () { return runSyncOnSession.apply(null, arguments); },
+    sessionStates,
+    turnUsageDirty,
+    personaPlaceholderTitles,
+    renderMarkdown, safeConsoleInfo,
+    recordAuthoritySyncDiagnostic,
+    authoritySyncBufferSnapshot, bt,
+    isDefaultChatTitle,
+    notify,
+    runSyncOnSession: function (...args) { return runSyncOnSession(...args); },
     // 惰性转发（chat-events 在其后安装）：准入拒绝在重置流状态前同步冲刷幸存
     // post-tool 气泡的 html，与 web 桥同形；chat lane 不直接依赖 chat-events
     // 内部表，经宿主转交。
     flushPendingStreamRender: function () { return chatEventsFeature && chatEventsFeature.flushPendingStreamRender(); },
     // 壳化（#701 T0-c）：chat 域 sendMessageToSession 委托 helpers 后，共享实现
     // 需要触碰 LRU 时钟；惰性转发（sessionsFeature 在其后安装）。
-    touchSessionBuffer: function () { return touchSessionBuffer.apply(null, arguments); },
-    startThinking: function () { return startThinking.apply(null, arguments); },
-    stopThinking: function () { return stopThinking.apply(null, arguments); },
-    ensureSessionBufferLoaded: function () { return ensureSessionBufferLoaded.apply(null, arguments); },
-    ensureSession: function () { return ensureSession.apply(null, arguments); },
-    getBuffer: function () { return getBuffer.apply(null, arguments); },
-    recordPinvouSceneForMessage: recordPinvouSceneForMessage,
-    recordSteeredMessages: recordSteeredMessages,
-    reconcileRemoteTurn: function () { return reconcileRemoteTurn.apply(null, arguments); },
-    markRemoteTurn: function () { return markRemoteTurn.apply(null, arguments); },
-    adoptManagedAttachments: function () { return adoptManagedAttachments.apply(null, arguments); },
-    discardManagedAttachment: discardManagedAttachment,
-    isScheduledRunSession: function () { return isScheduledRunSession.apply(null, arguments); },
-    basename: basename,
-    userMessageDisplayText: userMessageDisplayText,
-    extractArtifactPaths: extractArtifactPaths,
-    fileMutationAction: fileMutationAction,
-    parseScheduledTaskDraftFromText: function () { return parseScheduledTaskDraftFromText.apply(null, arguments); },
-    autoCreateScheduledTaskDraft: function () { return autoCreateScheduledTaskDraft.apply(null, arguments); },
+    touchSessionBuffer: function (...args) { return touchSessionBuffer(...args); },
+    startThinking: function (...args) { return startThinking(...args); },
+    stopThinking: function (...args) { return stopThinking(...args); },
+    ensureSessionBufferLoaded: function (...args) { return ensureSessionBufferLoaded(...args); },
+    ensureSession: function (...args) { return ensureSession(...args); },
+    getBuffer: function (...args) { return getBuffer(...args); },
+    recordPinvouSceneForMessage,
+    recordSteeredMessages,
+    reconcileRemoteTurn: function (...args) { return reconcileRemoteTurn(...args); },
+    markRemoteTurn: function (...args) { return markRemoteTurn(...args); },
+    adoptManagedAttachments: function (...args) { return adoptManagedAttachments(...args); },
+    discardManagedAttachment,
+    isScheduledRunSession: function (...args) { return isScheduledRunSession(...args); },
+    basename,
+    userMessageDisplayText,
+    extractArtifactPaths,
+    fileMutationAction,
+    parseScheduledTaskDraftFromText: function (...args) { return parseScheduledTaskDraftFromText(...args); },
+    autoCreateScheduledTaskDraft: function (...args) { return autoCreateScheduledTaskDraft(...args); },
     get currentStreamText() { return currentStreamText; },
     set currentStreamText(value) { currentStreamText = value; },
     get currentStreamId() { return currentStreamId; },
@@ -1093,55 +1084,50 @@ function pinvouSceneForMessagePos(pos) { return pinvouSharedtauriMain().pinvouSc
     get itemIdSeq() { return itemIdSeq; },
     set itemIdSeq(value) { itemIdSeq = value; },
   });
-  var addChatItem = chatFeature.addChatItem;
-  var toolCallAlreadyStarted = chatFeature.toolCallAlreadyStarted;
-  var toolCallAlreadyFinished = chatFeature.toolCallAlreadyFinished;
-  var hasChatItemForTool = chatFeature.hasChatItemForTool;
-  var addSystemItem = chatFeature.addSystemItem;
-  var addAuthoritySyncNotice = chatFeature.addAuthoritySyncNotice;
-  var compactPruneRollupText = chatFeature.compactPruneRollupText;
-  var removeCompactionStartItem = chatFeature.removeCompactionStartItem;
-  var addOrMergePruneCompaction = chatFeature.addOrMergePruneCompaction;
-  var timeStr = chatFeature.timeStr;
-  var flushPendingTextBlock = chatFeature.flushPendingTextBlock;
-  var flushAssistantMessageToHistory = chatFeature.flushAssistantMessageToHistory;
-  var resetPendingAssistant = chatFeature.resetPendingAssistant;
-  var isBusyFor = chatFeature.isBusyFor;
-  var emitPetEvent = chatFeature.emitPetEvent;
-  var doSendFor = chatFeature.doSendFor;
-  var flushQueued = chatFeature.flushQueued;
-  var sendMessageToSession = chatFeature.sendMessageToSession;
-  var sendMessage = chatFeature.sendMessage;
-  var getComposerDraft = chatFeature.getComposerDraft;
-  var setComposerDraft = chatFeature.setComposerDraft;
-  var retryFirstTurn = chatFeature.retryFirstTurn;
-  var prefillComposer = chatFeature.prefillComposer;
-  var removeQueued = chatFeature.removeQueued;
-  var prioritizeQueued = chatFeature.prioritizeQueued;
-  var editQueued = chatFeature.editQueued;
-  var steer = chatFeature.steer;
-  var interruptAndSend = chatFeature.interruptAndSend;
-  var interruptAndSendQueued = chatFeature.interruptAndSendQueued;
-  var settleSteerCommitted = chatFeature.settleSteerCommitted;
-  var settleSteerDropped = chatFeature.settleSteerDropped;
-  var captureSteerPositions = chatFeature.captureSteerPositions;
-  var summonPinvou = chatFeature.summonPinvou;
-  var inspectPinvou = chatFeature.inspectPinvou;
-  var recordPinvouReview = chatFeature.recordPinvouReview;
-  var resolvePinvouReview = chatFeature.resolvePinvouReview;
-  var dismissPinvouReview = chatFeature.dismissPinvouReview;
-  var persistPinvouReviews = chatFeature.persistPinvouReviews;
-  var cancelGeneration = chatFeature.cancelGeneration;
+  const addChatItem = chatFeature.addChatItem;
+  const toolCallAlreadyStarted = chatFeature.toolCallAlreadyStarted;
+  const toolCallAlreadyFinished = chatFeature.toolCallAlreadyFinished;
+  const hasChatItemForTool = chatFeature.hasChatItemForTool;
+  const addSystemItem = chatFeature.addSystemItem;
+  const addAuthoritySyncNotice = chatFeature.addAuthoritySyncNotice;
+  const addOrMergePruneCompaction = chatFeature.addOrMergePruneCompaction;
+  const timeStr = chatFeature.timeStr;
+  const flushPendingTextBlock = chatFeature.flushPendingTextBlock;
+  const flushAssistantMessageToHistory = chatFeature.flushAssistantMessageToHistory;
+  const resetPendingAssistant = chatFeature.resetPendingAssistant;
+  const isBusyFor = chatFeature.isBusyFor;
+  const doSendFor = chatFeature.doSendFor;
+  const flushQueued = chatFeature.flushQueued;
+  const sendMessageToSession = chatFeature.sendMessageToSession;
+  const sendMessage = chatFeature.sendMessage;
+  const getComposerDraft = chatFeature.getComposerDraft;
+  const setComposerDraft = chatFeature.setComposerDraft;
+  const retryFirstTurn = chatFeature.retryFirstTurn;
+  const prefillComposer = chatFeature.prefillComposer;
+  const removeQueued = chatFeature.removeQueued;
+  const prioritizeQueued = chatFeature.prioritizeQueued;
+  const editQueued = chatFeature.editQueued;
+  const steer = chatFeature.steer;
+  const interruptAndSend = chatFeature.interruptAndSend;
+  const interruptAndSendQueued = chatFeature.interruptAndSendQueued;
+  const settleSteerCommitted = chatFeature.settleSteerCommitted;
+  const settleSteerDropped = chatFeature.settleSteerDropped;
+  const captureSteerPositions = chatFeature.captureSteerPositions;
+  const summonPinvou = chatFeature.summonPinvou;
+  const inspectPinvou = chatFeature.inspectPinvou;
+  const resolvePinvouReview = chatFeature.resolvePinvouReview;
+  const dismissPinvouReview = chatFeature.dismissPinvouReview;
+  const cancelGeneration = chatFeature.cancelGeneration;
 
-  var sessionsFeature = installBridgeFeature("sessions", {
-    state: state, invoke: invoke, listen: listen, notify: notify,
+  const sessionsFeature = installBridgeFeature("sessions", {
+    state, invoke, listen, notify,
     // The draft workspace picker uses the system directory dialog through the
     // bridge; React never touches Tauri globals directly.
-    dialogOpen: dialogOpen,
+    dialogOpen,
     sessionStates,
     pickDirectory,
-    scheduledRunSessionOwners: scheduledRunSessionOwners,
-    personaPlaceholderTitles: personaPlaceholderTitles, turnUsageDirty: turnUsageDirty,
+    scheduledRunSessionOwners,
+    personaPlaceholderTitles, turnUsageDirty,
     // Clean host-side per-session side tables when a session buffer is
     // deleted/evicted (modeStateEpochs is defined later in this file, so
     // the reference cannot be passed in directly — a lazy-lookup hook).
@@ -1159,7 +1145,7 @@ function pinvouSceneForMessagePos(pos) { return pinvouSharedtauriMain().pinvouSc
       // unbounded accumulation across historical sessions (~5MB shared
       // quota).
       if (id && reason === "delete" && window.localStorage) {
-        try { window.localStorage.removeItem(PINVOU_SCENE_EVENTS_STORAGE_PREFIX + id); } catch (_) {}
+        try { window.localStorage.removeItem(PINVOU_SCENE_EVENTS_STORAGE_PREFIX + id); } catch { /* no-op by design; see surrounding context */ }
       }
       // Steer intermediates (stashed events / withdrawn texts / the
       // in-flight interrupt flag) are cleared together with the session: on
@@ -1180,35 +1166,35 @@ function pinvouSceneForMessagePos(pos) { return pinvouSharedtauriMain().pinvouSc
         chatEventsFeature.cancelStreamRenderTimers(id, reason);
       }
     },
-    runSyncOnSession: runSyncOnSession, persistMessagesFor: persistMessagesFor,
-    resetPendingAssistant: function () { return resetPendingAssistant.apply(null, arguments); },
-    stopThinking: function () { return stopThinking.apply(null, arguments); },
-    rerenderFromMessages: rerenderFromMessages,
-    syncModeState: function () { return syncModeState.apply(null, arguments); },
-    applyAuthoritativeModeState: applyAuthoritativeModeState,
-    currentDraftModeState: currentDraftModeState,
+    runSyncOnSession, persistMessagesFor,
+    resetPendingAssistant: function (...args) { return resetPendingAssistant(...args); },
+    stopThinking: function (...args) { return stopThinking(...args); },
+    rerenderFromMessages,
+    syncModeState: function (...args) { return syncModeState(...args); },
+    applyAuthoritativeModeState,
+    currentDraftModeState,
     syncActivePersona: function () { return syncActivePersona(); },
     syncMountedCollection: function () { return syncMountedCollection(); },
-    reconcileArtifacts: reconcileArtifacts,
-    loadSessionModel: function () { return loadSessionModel.apply(null, arguments); },
+    reconcileArtifacts,
+    loadSessionModel: function (...args) { return loadSessionModel(...args); },
     clearScheduledTaskSelection: function () { return clearScheduledTaskSelection(); },
-    invalidateScheduledRecentRunsForSession: function () { return invalidateScheduledRecentRunsForSession.apply(null, arguments); },
-    setScheduledTaskError: function () { return setScheduledTaskError.apply(null, arguments); },
-    invalidateScheduledTaskReads: function () { return invalidateScheduledTaskReads.apply(null, arguments); },
-    applyScheduledRunViewed: function () { return applyScheduledRunViewed.apply(null, arguments); },
-    loadScheduledTaskRecentRuns: function () { return loadScheduledTaskRecentRuns.apply(null, arguments); },
-    addSystemItem: addSystemItem, basename: basename,
-    isAbsPath: isAbsPath,
-    filterSessionArtifacts: filterSessionArtifacts,
-    scheduleShellPoll: function () { return scheduleShellPoll.apply(null, arguments); },
-    bt: bt, userMessageDisplayText: userMessageDisplayText,
-    loadPinvouSceneEventsForSession: loadPinvouSceneEventsForSession,
-    syncPinvouSceneEventsForSession: syncPinvouSceneEventsForSession,
-    reportSidecarReadFailure: reportSidecarReadFailure,
-    loadSteeredMessagesForSession: loadSteeredMessagesForSession,
-    syncSteeredMessagesForSession: syncSteeredMessagesForSession,
-    loadMemoryOverview: function () { return loadMemoryOverview.apply(null, arguments); },
-    isScheduledRunSession: isScheduledRunSession,
+    invalidateScheduledRecentRunsForSession: function (...args) { return invalidateScheduledRecentRunsForSession(...args); },
+    setScheduledTaskError: function (...args) { return setScheduledTaskError(...args); },
+    invalidateScheduledTaskReads: function (...args) { return invalidateScheduledTaskReads(...args); },
+    applyScheduledRunViewed: function (...args) { return applyScheduledRunViewed(...args); },
+    loadScheduledTaskRecentRuns: function (...args) { return loadScheduledTaskRecentRuns(...args); },
+    addSystemItem, basename,
+    isAbsPath,
+    filterSessionArtifacts,
+    scheduleShellPoll: function (...args) { return scheduleShellPoll(...args); },
+    bt, userMessageDisplayText,
+    loadPinvouSceneEventsForSession,
+    syncPinvouSceneEventsForSession,
+    reportSidecarReadFailure,
+    loadSteeredMessagesForSession,
+    syncSteeredMessagesForSession,
+    loadMemoryOverview: function (...args) { return loadMemoryOverview(...args); },
+    isScheduledRunSession,
     get currentStreamText() { return currentStreamText; },
     set currentStreamText(value) { currentStreamText = value; },
     get currentStreamId() { return currentStreamId; },
@@ -1222,36 +1208,22 @@ function pinvouSceneForMessagePos(pos) { return pinvouSharedtauriMain().pinvouSc
     get toolMeta() { return toolMeta; },
     set toolMeta(value) { toolMeta = value; },
   });
-  var freshBuffer = sessionsFeature.freshBuffer;
-  var getBuffer = sessionsFeature.getBuffer;
-  var isProtectedScheduledBuffer = sessionsFeature.isProtectedScheduledBuffer;
-  var pruneScheduledSessionBuffers = sessionsFeature.pruneScheduledSessionBuffers;
-  var touchSessionBuffer = sessionsFeature.touchSessionBuffer;
-  var purgeSessionBuffer = sessionsFeature.purgeSessionBuffer;
-  var registerScheduledRunOwner = sessionsFeature.registerScheduledRunOwner;
-  var scheduledRunOwnerVisibleRank = sessionsFeature.scheduledRunOwnerVisibleRank;
-  var scheduledRunOwnerPriority = sessionsFeature.scheduledRunOwnerPriority;
-  var isProtectedScheduledRunOwner = sessionsFeature.isProtectedScheduledRunOwner;
-  var pruneScheduledRunSessionOwner = sessionsFeature.pruneScheduledRunSessionOwner;
-  var pruneScheduledRunSessionOwners = sessionsFeature.pruneScheduledRunSessionOwners;
-  var isScheduledRunTerminal = sessionsFeature.isScheduledRunTerminal;
-  var rememberScheduledRunOwner = sessionsFeature.rememberScheduledRunOwner;
-  var scheduledRunBuffer = sessionsFeature.scheduledRunBuffer;
-  var markScheduledInitialTurnActive = sessionsFeature.markScheduledInitialTurnActive;
-  var markScheduledInitialTurnTerminal = sessionsFeature.markScheduledInitialTurnTerminal;
-  var beginScheduledOpenActivation = sessionsFeature.beginScheduledOpenActivation;
-  var rollbackScheduledOpenActivation = sessionsFeature.rollbackScheduledOpenActivation;
-  var saveWorkingSetTo = sessionsFeature.saveWorkingSetTo;
-  var loadWorkingSetFrom = sessionsFeature.loadWorkingSetFrom;
-  var hydrateWorkingSetFromSaved = sessionsFeature.hydrateWorkingSetFromSaved;
-  var ensureSessionBufferLoaded = sessionsFeature.ensureSessionBufferLoaded;
-  var switchActiveTo = sessionsFeature.switchActiveTo;
-  var refreshHistoryList = sessionsFeature.refreshHistoryList;
-  var enterDraft = sessionsFeature.enterDraft;
-  var createNewSession = sessionsFeature.createNewSession;
-  var materializeSession = sessionsFeature.materializeSession;
-  var setDraftWorkspace = sessionsFeature.setDraftWorkspace;
-  var pickDraftWorkspace = sessionsFeature.pickDraftWorkspace;
+  const freshBuffer = sessionsFeature.freshBuffer;
+  const getBuffer = sessionsFeature.getBuffer;
+  const touchSessionBuffer = sessionsFeature.touchSessionBuffer;
+  const purgeSessionBuffer = sessionsFeature.purgeSessionBuffer;
+  const isScheduledRunTerminal = sessionsFeature.isScheduledRunTerminal;
+  const rememberScheduledRunOwner = sessionsFeature.rememberScheduledRunOwner;
+  const markScheduledInitialTurnTerminal = sessionsFeature.markScheduledInitialTurnTerminal;
+  const saveWorkingSetTo = sessionsFeature.saveWorkingSetTo;
+  const loadWorkingSetFrom = sessionsFeature.loadWorkingSetFrom;
+  const ensureSessionBufferLoaded = sessionsFeature.ensureSessionBufferLoaded;
+  const refreshHistoryList = sessionsFeature.refreshHistoryList;
+  const enterDraft = sessionsFeature.enterDraft;
+  const createNewSession = sessionsFeature.createNewSession;
+  const materializeSession = sessionsFeature.materializeSession;
+  const setDraftWorkspace = sessionsFeature.setDraftWorkspace;
+  const pickDraftWorkspace = sessionsFeature.pickDraftWorkspace;
   const rememberDraftWorkspaceRecent = sessionsFeature.rememberDraftWorkspaceRecent;
   const getSessionWorkspaceBinding = sessionsFeature.getSessionWorkspaceBinding;
   const ensureSession = sessionsFeature.ensureSession;
@@ -1269,18 +1241,18 @@ function pinvouSceneForMessagePos(pos) { return pinvouSharedtauriMain().pinvouSc
   const onSessionDeleted = sessionsFeature.onSessionDeleted;
   function runSyncOnSession(sid, fn) {
     if (!sid || sid === state.activeSessionId) { fn(); return; }
-    var bg = sessionStates[sid]; if (!bg) return;
+    const bg = sessionStates[sid]; if (!bg) return;
     touchSessionBuffer(sid, bg, isScheduledRunSession(sid));
-    var realId = state.activeSessionId;
+    const realId = state.activeSessionId;
     // 进入时就把【当前完整工作集】落进 restoreBuffer：realId 为 null（草稿态）
     // 时也要保存——草稿态可能已含乐观的 modeState（如刚打开的多智能体开关）、
     // 未发送文本，finally 里不能拿全新 freshBuffer 覆盖（否则开关状态被后台
     // 会话事件冲掉，表现为"打开开关后被正在运行的对话覆盖成关"）。
-    var restoreBuffer = realId ? getBuffer(realId) : freshBuffer();
+    const restoreBuffer = realId ? getBuffer(realId) : freshBuffer();
     saveWorkingSetTo(restoreBuffer);
     loadWorkingSetFrom(bg);
     state.activeSessionId = sid;
-    var prev = suppressNotify; suppressNotify = true;
+    const prev = suppressNotify; suppressNotify = true;
     try { fn(); }
     finally {
       suppressNotify = prev;
@@ -1294,12 +1266,12 @@ function pinvouSceneForMessagePos(pos) { return pinvouSharedtauriMain().pinvouSc
   // Aux chat domain: reuses the injected pieces from chat/sessions (isBusyFor,
   // the getBuffer family, ensureSessionBufferLoaded, purgeSessionBuffer,
   // touchSessionBuffer); it does not build its own state or event listeners.
-  var auxChatFeature = installBridgeFeature("auxChat", {
-    state: state, invoke: invoke, bt: bt, sessionStates: sessionStates,
-    ensureSessionBufferLoaded: ensureSessionBufferLoaded,
-    purgeSessionBuffer: purgeSessionBuffer,
-    touchSessionBuffer: touchSessionBuffer,
-    isBusyFor: isBusyFor,
+  const auxChatFeature = installBridgeFeature("auxChat", {
+    state, invoke, bt, sessionStates,
+    ensureSessionBufferLoaded,
+    purgeSessionBuffer,
+    touchSessionBuffer,
+    isBusyFor,
   });
   // ── modeState 权威写回收敛点（评审 P1）────────────────────────────
   // 任何「invoke 返回 / 事件负载」带来的权威 modeState 更新都必须走
@@ -1307,7 +1279,7 @@ function pinvouSceneForMessagePos(pos) { return pinvouSharedtauriMain().pinvouSc
   // 在途 syncModeState 的旧读取）+ 定向写回触发会话（await 期间用户可能
   // 已切走）。interaction / chat-events 两个 feature 共享同一份 epoch 表，
   // 散点手工 bump+写漏一处就会重现「旧读取覆盖权威值」竞态。
-  var modeStateEpochs = {};
+  const modeStateEpochs = {};
   function bumpModeStateEpoch(sid) {
     if (!sid) return;
     modeStateEpochs[sid] = (modeStateEpochs[sid] || 0) + 1;
@@ -1352,19 +1324,19 @@ function onSessionEvent(e, fn, options) {
   // 流式热路径打分段探针（接收→调度→派发→下一帧），只在段间隔超阈值时
   // 上报一条无内容记录；失败路径见 shared/render-stage-probe.js。实现在共享
   // 模块（评审 rebase 指示），这里在委托外面包一层，不侵入其内部结构。
-  var eventNameForProbe = String((e && e.event) || "");
+  const eventNameForProbe = String((e && e.event) || "");
   // r9 P1 旁支1：空文本 reasoning_delta 的监听器会提前 return（chat-events
   // 的 if (!text) return），此后无人调度发布——begin 了就成滞留条目，下一个
   // 无关事件把它盖章成活跃会话上的假 stall（受控时钟 200ms 实测）。空文本
   // 根本不是渲染事件，跳过 begin。
-  var emptyReasoningDelta =
+  const emptyReasoningDelta =
     eventNameForProbe === "chat:reasoning_delta" && !(e && e.payload && e.payload.text);
   if (
     /^chat:(delta|reasoning_delta)$/.test(eventNameForProbe) &&
     !emptyReasoningDelta &&
     window.RenderStageProbe
   ) {
-    try { window.RenderStageProbe.begin(e && e.payload && e.payload.session_id); } catch (_) {}
+    try { window.RenderStageProbe.begin(e && e.payload && e.payload.session_id); } catch { /* no-op by design; see surrounding context */ }
   }
   return pinvouSharedtauriMain().onSessionEvent(e, fn, options);
 }
@@ -1377,6 +1349,7 @@ function isScheduledRunSession(sid) { return pinvouSharedtauriMain().isScheduled
   // 落空即顺延到下一条可展示 user 消息（scheduled_tasks_unit 场景 1b 钉住），
   // helpers/upstream 版只取首条 user——上游采纳前 tauri lane 不回退；与 T4a
   // 保留的 web lane 本体同判，fork-modifications §12 分歧登记随迁。
+  // eslint-disable-next-line sonarjs/cognitive-complexity -- legacy view/state aggregator; splitting needs a dedicated design (complexity measured on the merged port, not a regression introduced by this branch)
   async function persistMessagesFor(sid) {
     if (!sid) return;
     if (isScheduledRunSession(sid)) return;
@@ -1385,15 +1358,15 @@ function isScheduledRunSession(sid) { return pinvouSharedtauriMain().isScheduled
     // 跳过产物索引与自动重命名：meta 缺失时 msgs 会错读 active 聊天 state 的
     // 首条用户消息，把别的会话文本命名到代码会话上。正常聊天会话经
     // ensureSession 创建后即 refreshHistoryList 入列，!meta 只会命中非桥接会话。
-    var meta = state.sessions.find(function (s) { return s.id === sid; });
+    const meta = state.sessions.find(function (s) { return s.id === sid; });
     if (!meta) return;
-    var buf = sid === state.activeSessionId ? null : sessionStates[sid];
-    var msgs = buf ? buf.messages : state.messages;
-    var arts = filterSessionArtifacts(buf ? buf.artifacts : state.artifacts, sid);
+    const buf = sid === state.activeSessionId ? null : sessionStates[sid];
+    const msgs = buf ? buf.messages : state.messages;
+    const arts = filterSessionArtifacts(buf ? buf.artifacts : state.artifacts, sid);
     if (buf) buf.artifacts = arts;
     else state.artifacts = arts;
     try {
-      try { await invoke("save_session_artifacts", { id: sid, paths: rebaseArtifactPathsForRebind(sid, arts.map(function (a) { return a.path; })) }); } catch (_) {}
+      try { await invoke("save_session_artifacts", { id: sid, paths: rebaseArtifactPathsForRebind(sid, arts.map(function (a) { return a.path; })) }); } catch { /* no-op by design; see surrounding context */ }
       if (isDefaultChatTitle(meta.title) || personaPlaceholderTitles[sid] === meta.title) {
         // 自动命名以持久状态为准（round-14 评审 P2）：缓存 meta 可能落后——
         // 另一端已保存 composer 题名（或用户手工改名）而本端列表未刷新时，
@@ -1408,13 +1381,13 @@ function isScheduledRunSession(sid) { return pinvouSharedtauriMain().isScheduled
         // 值，写入成功即覆盖用户刚保存的标题。改为快照资格检查时的标题，刷新
         // 后按快照复核：快照≠刷新值即收养跳过；刷新失败退回快照做期望值，后
         // 端已落下的改名必然让 CAS 失配，自动命名放弃并收养持久真值。
-        var cachedTitle = meta.title;
-        var persistedTitle = null;
+        const cachedTitle = meta.title;
+        let persistedTitle = null;
         try {
           await refreshHistoryList();
-          var freshMeta = (state.sessions || []).find(function (s) { return s.id === sid; });
+          const freshMeta = (state.sessions || []).find(function (s) { return s.id === sid; });
           if (freshMeta) persistedTitle = freshMeta.title;
-        } catch (_) {}
+        } catch { /* no-op by design; see surrounding context */ }
         // 占位名（卡牌/人格占位）本身要被首发正文替换（2026-11-27 评审 P2）：
         // 持久标题若仍是本端占位名（无他端落笔），继续走占位转换；仅当持久
         // 标题是另一端已保存的非占位题名（≠资格检查时的本地缓存）时才收养并
@@ -1427,7 +1400,7 @@ function isScheduledRunSession(sid) { return pinvouSharedtauriMain().isScheduled
         // 自动标题复用展示层过滤（与 web 侧一致）：内部信封/子智能体交接不参与
         // 命名；hideInternalEnvelope=true 同时剥离 turn_meta/system-reminder 元数据
         // 块，避免 XML 痕迹进 sidebar 标题。
-        var titleText = "";
+        let titleText = "";
         msgs.some(function (message) {
           if (!message || message.role !== "user") return false;
           // The session-mention injection block (the ## Referenced chats contract
@@ -1450,43 +1423,43 @@ function isScheduledRunSession(sid) { return pinvouSharedtauriMain().isScheduled
           // 与 chat.rs 的 fallback 同语义（2026-11-27 评审 P2）。识别为场景
           // 包装但解不开（旧版本文案、无场景提示）时本条不参与命名并停止
           // 搜索——保留原标题，分隔线与指引残段不得存成标题。
-          var titleAttachmentName = "";
-          var sceneTitleParser = window.__PINVOU_SCENE_PAYLOAD__ && window.__PINVOU_SCENE_PAYLOAD__.sceneTitleSource;
+          let titleAttachmentName = "";
+          const sceneTitleParser = window.__PINVOU_SCENE_PAYLOAD__ && window.__PINVOU_SCENE_PAYLOAD__.sceneTitleSource;
           if (sceneTitleParser) {
-            var sceneTitle = sceneTitleParser(titleText);
+            const sceneTitle = sceneTitleParser(titleText);
             if (!sceneTitle) { titleText = ""; return true; }
             titleAttachmentName = sceneTitle.attachmentNames[0] || "";
             titleText = sceneTitle.text;
           }
-          var splitMessage = window.__PINVOU_SESSION_MESSAGE__ && window.__PINVOU_SESSION_MESSAGE__.splitSessionMessageBlock;
+          const splitMessage = window.__PINVOU_SESSION_MESSAGE__ && window.__PINVOU_SESSION_MESSAGE__.splitSessionMessageBlock;
           if (splitMessage) titleText = splitMessage(titleText).text.trim();
-          var splitMention = window.__PINVOU_SESSION_MENTION__ && window.__PINVOU_SESSION_MENTION__.splitSessionMentionBlock;
+          const splitMention = window.__PINVOU_SESSION_MENTION__ && window.__PINVOU_SESSION_MENTION__.splitSessionMentionBlock;
           if (splitMention) titleText = splitMention(titleText).text.trim();
           if (!titleText && titleAttachmentName) titleText = titleAttachmentName;
           return !!titleText;
         });
         if (titleText) {
-          var newTitle = titleText.slice(0, 20);
+          const newTitle = titleText.slice(0, 20);
           // 自动落笔走条件写（2026-11-27 评审 P2）：以最近读到的持久标题为期望值
           // 做 CAS——列表刷新失败时退回资格检查时的快照名（2026-11-28 评审 P2：
           // meta.title 可能已被等待窗口内的手工改名原地更新，不得作为期望值），
           // 读取与落笔之间落下的手工改名/另一端题名不会被无条件覆盖；CAS 失败
           // 即放弃本次写入并收养持久真值。
-          var landed = await invoke("rename_session", {
+          const landed = await invoke("rename_session", {
             id: sid,
             title: newTitle,
-            expectedTitle: persistedTitle != null ? persistedTitle : cachedTitle,
+            expectedTitle: persistedTitle == null ? cachedTitle : persistedTitle,
           });
-          if (landed !== false) {
-            meta.title = newTitle;
-            delete personaPlaceholderTitles[sid]; // 已被对话内容命名,卸下占位标记
-          } else {
+          if (landed === false) {
             delete personaPlaceholderTitles[sid];
             try {
               await refreshHistoryList();
-              var fresh = (state.sessions || []).find(function (s) { return s.id === sid; });
+              const fresh = (state.sessions || []).find(function (s) { return s.id === sid; });
               if (fresh) meta.title = fresh.title;
-            } catch (_) {}
+            } catch { /* no-op by design; see surrounding context */ }
+          } else {
+            meta.title = newTitle;
+            delete personaPlaceholderTitles[sid]; // 已被对话内容命名,卸下占位标记
           }
         }
       }
@@ -1498,7 +1471,7 @@ function commitReconciledWorkingSet(sid, buf, saved) { return pinvouSharedtauriM
 
   async function reconcileRemoteTurn(sid) {
     if (!sid) return true;
-    var buf = sessionStates[sid];
+    const buf = sessionStates[sid];
     if (!buf || (!buf.remoteTurnActive && !buf.remoteTerminalSeen)) return true;
     if (!buf.remoteTerminalSeen && isBusyFor(sid)) {
       recordAuthoritySyncDiagnostic("reconcile_deferred_busy", authoritySyncBufferSnapshot(sid, buf));
@@ -1508,18 +1481,18 @@ function commitReconciledWorkingSet(sid, buf, saved) { return pinvouSharedtauriM
       recordAuthoritySyncDiagnostic("reconcile_joined_inflight", authoritySyncBufferSnapshot(sid, buf));
       return authoritativeTranscriptSyncs[sid];
     }
-    var traceId = "authority_reconcile_" + Date.now().toString(36) + "_" + (++authoritySyncTraceSequence);
-    var expectedAssistantKey = buf.remoteTerminalSeen
+    const traceId = "authority_reconcile_" + Date.now().toString(36) + "_" + (++authoritySyncTraceSequence);
+    const expectedAssistantKey = buf.remoteTerminalSeen
       ? String(buf.remoteExpectedAssistantKey || "")
       : "";
     // A committed transcript revision is the backend's canonical identity for
     // this turn. Prefer it over presentation-derived message equality: native
     // tools may normalize blocks between streamed events and durable storage
     // without changing the committed conversation.
-    var expectedCommittedRevision = buf.remoteTerminalSeen
+    let expectedCommittedRevision = buf.remoteTerminalSeen
       ? String(buf.remoteCommittedRevision || "")
       : "";
-    var minimumTerminalMessageCount = expectedAssistantKey && Array.isArray(buf.messages)
+    const minimumTerminalMessageCount = expectedAssistantKey && Array.isArray(buf.messages)
       ? buf.messages.length
       : 0;
     recordAuthoritySyncDiagnostic("reconcile_started", Object.assign({
@@ -1527,8 +1500,8 @@ function commitReconciledWorkingSet(sid, buf, saved) { return pinvouSharedtauriM
       expected_committed_revision: expectedCommittedRevision,
       minimum_terminal_message_count: minimumTerminalMessageCount,
     }, authoritySyncBufferSnapshot(sid, buf)));
-    var sync = (async function () {
-      for (var attempt = 0; attempt < 6; attempt++) {
+    const sync = (async function () {
+      for (let attempt = 0; attempt < 6; attempt++) {
         if (attempt) await new Promise(function (resolve) { setTimeout(resolve, 250); });
         // A reconnect/replay can deliver the commit marker just after done,
         // and a newer turn's commit can land while this retry window is open.
@@ -1538,9 +1511,9 @@ function commitReconciledWorkingSet(sid, buf, saved) { return pinvouSharedtauriM
         if (buf.remoteTerminalSeen) {
           expectedCommittedRevision = String(buf.remoteCommittedRevision || "");
         }
-        var attemptStartedAt = Date.now();
+        const attemptStartedAt = Date.now();
         try {
-          var saved = await invoke("load_session", { id: sid, setActive: false });
+          const saved = await invoke("load_session", { id: sid, setActive: false });
           if (!saved || !Array.isArray(saved.messages)) {
             recordAuthoritySyncDiagnostic("reconcile_attempt_rejected", {
               trace_id: traceId, session_id: sid, attempt: attempt + 1,
@@ -1549,7 +1522,7 @@ function commitReconciledWorkingSet(sid, buf, saved) { return pinvouSharedtauriM
             });
             continue;
           }
-          var savedRevision = String(saved.transcript_revision || saved.transcriptRevision || "");
+          const savedRevision = String(saved.transcript_revision || saved.transcriptRevision || "");
           // 仅当快照确实携带 revision 时才用严格相等作为权威屏障;旧后端/旧契约
           // 不含该字段时降级到消息数与 assistant 身份校验,避免「期望非空但快照
           // 无字段」导致对账必然失败(每轮误报)。
@@ -1578,7 +1551,7 @@ function commitReconciledWorkingSet(sid, buf, saved) { return pinvouSharedtauriM
             }
           }
           if ((!expectedCommittedRevision || !savedRevision) && expectedAssistantKey) {
-            var hasExpectedAssistant = saved.messages.some(function (message) {
+            const hasExpectedAssistant = saved.messages.some(function (message) {
               return message && message.role === "assistant" &&
                 hydratedMessageKey(message, isScheduledRunSession(sid)) === expectedAssistantKey;
             });
@@ -1615,7 +1588,7 @@ function commitReconciledWorkingSet(sid, buf, saved) { return pinvouSharedtauriM
             saved_message_count: saved.messages.length,
           }, authoritySyncBufferSnapshot(sid, buf)));
           return true;
-        } catch (error) {
+        } catch {
           recordAuthoritySyncDiagnostic("reconcile_attempt_failed", {
             trace_id: traceId,
             session_id: sid,
@@ -1642,17 +1615,17 @@ function commitReconciledWorkingSet(sid, buf, saved) { return pinvouSharedtauriM
   }
 
   // ── Pub/Sub ──────────────────────────────────────────────────────
-  var subscribers = [];
+  let subscribers = [];
   // FE14 wave 5：切片字段注册表统一在 shared/bridge-shared-helpers.js（两 lane 一份）；
   // 与 main.jsx 的 APP_BRIDGE_STATE_DOMAINS 的同步由 tests/bridge_state_domains.test.mjs 锁定。
   const STATE_SLICE_FIELDS = window.PinvouBridgeShared.STATE_SLICE_FIELDS;
   function snapshotStateSlice(domain) {
-    var fields = STATE_SLICE_FIELDS[domain];
+    const fields = STATE_SLICE_FIELDS[domain];
     if (!fields) throw new Error("Unknown Tauri bridge state slice: " + domain);
-    var slice = {};
-    for (var i = 0; i < fields.length; i++) slice[fields[i]] = state[fields[i]];
+    const slice = {};
+    for (let i = 0; i < fields.length; i++) slice[fields[i]] = state[fields[i]];
     if (typeof structuredClone === "function") {
-      try { return structuredClone(slice); } catch (_) {} // safari14-ok: typeof-guarded with JSON fallback
+      try { return structuredClone(slice); } catch { /* no-op by design; see surrounding context */ } // safari14-ok: typeof-guarded with JSON fallback
     }
     return JSON.parse(JSON.stringify(slice));
   }
@@ -1660,8 +1633,8 @@ function commitReconciledWorkingSet(sid, buf, saved) { return pinvouSharedtauriM
     if (!Array.isArray(domains) || domains.length === 0) {
       throw new Error("Tauri bridge state.getMany requires at least one domain");
     }
-    var result = {};
-    for (var i = 0; i < domains.length; i++) Object.assign(result, snapshotStateSlice(domains[i]));
+    const result = {};
+    for (let i = 0; i < domains.length; i++) Object.assign(result, snapshotStateSlice(domains[i]));
     return result;
   }
   // Subscription snapshots are immutable persistent projections. The first
@@ -1669,27 +1642,25 @@ function commitReconciledWorkingSet(sid, buf, saved) { return pinvouSharedtauriM
   // and allocate only changed paths. Long transcripts therefore stay shared
   // between snapshots while an in-place streaming item mutation still produces
   // a stable new item for subscribers. get/getMany retain their deep-copy API.
-function defineSubscriptionStateProperty(target, key, value) { return pinvouSharedtauriMain().defineSubscriptionStateProperty(target, key, value); }
-function copySubscriptionStateObject(source) { return pinvouSharedtauriMain().copySubscriptionStateObject(source); }
 function subscriptionStateValue(value, previous, ancestors) { return pinvouSharedtauriMain().subscriptionStateValue(value, previous, ancestors); }
 
   // Slice caches are invalidated by the single publication revision: #727
   // replaced per-domain precise publication with one host-snapshot publish
   // per notify, so every domain advances together.
-  var subscriptionSliceCache = Object.create(null);
+  const subscriptionSliceCache = Object.create(null);
   let subscriptionSliceRevision = 0;
   function subscriptionStateSlice(domain) {
-    var fields = STATE_SLICE_FIELDS[domain];
+    const fields = STATE_SLICE_FIELDS[domain];
     if (!fields) throw new Error("Unknown Tauri bridge state slice: " + domain);
-    var cached = subscriptionSliceCache[domain];
-    var revision = subscriptionSliceRevision;
+    const cached = subscriptionSliceCache[domain];
+    const revision = subscriptionSliceRevision;
     if (cached && cached.revision === revision) return cached.snapshot;
-    var current = {};
-    for (var i = 0; i < fields.length; i++) {
+    const current = {};
+    for (let i = 0; i < fields.length; i++) {
       current[fields[i]] = state[fields[i]];
     }
-    var snapshot = subscriptionStateValue(current, cached && cached.snapshot);
-    subscriptionSliceCache[domain] = { revision: revision, snapshot: snapshot };
+    const snapshot = subscriptionStateValue(current, cached && cached.snapshot);
+    subscriptionSliceCache[domain] = { revision, snapshot };
     return snapshot;
   }
   // Multi-domain reads go through the same per-domain slice cache as
@@ -1704,8 +1675,8 @@ function subscriptionStateValue(value, previous, ancestors) { return pinvouShare
     if (!Array.isArray(domains) || domains.length === 0) {
       throw new Error("Tauri bridge state.subscribeMany requires at least one domain");
     }
-    var result = {};
-    for (var i = 0; i < domains.length; i++) {
+    const result = {};
+    for (let i = 0; i < domains.length; i++) {
       Object.assign(result, subscriptionStateSlice(domains[i]));
     }
     return Object.freeze(result);
@@ -1715,8 +1686,8 @@ function subscriptionStateValue(value, previous, ancestors) { return pinvouShare
   // 在 Rust 侧从未注册("session_snapshot" 也不在任何事件白名单),属 v1
   // 遗留死调用,已删除。
 
-  var notificationQueue = [];
-  var notificationDispatching = false;
+  let notificationQueue = [];
+  let notificationDispatching = false;
   // React subscribes before lifecycle.init() finishes. The independent startup
   // loaders therefore used to expose a succession of partial snapshots and
   // re-render the root once per completed IPC. Keep their state ownership and
@@ -1733,7 +1704,7 @@ function subscriptionStateValue(value, previous, ancestors) { return pinvouShare
     subscriptionSliceRevision += 1;
     // Membership and state are fixed when a round is queued. Subscribe or
     // unsubscribe during a callback affects only rounds queued afterwards.
-    var members = subscribers.slice();
+    const members = [...subscribers];
     notificationQueue.push(members.map(function (subscriber) {
       return { callback: subscriber.callback, snapshot: subscriber.snapshot() };
     }));
@@ -1741,8 +1712,8 @@ function subscriptionStateValue(value, previous, ancestors) { return pinvouShare
     notificationDispatching = true;
     try {
       while (notificationQueue.length) {
-        var round = notificationQueue.shift();
-        for (var i = 0; i < round.length; i++) round[i].callback(round[i].snapshot);
+        const round = notificationQueue.shift();
+        for (let i = 0; i < round.length; i++) round[i].callback(round[i].snapshot);
       }
     } catch (error) {
       // Preserve synchronous callback error propagation. Later queued rounds may
@@ -1755,7 +1726,7 @@ function subscriptionStateValue(value, previous, ancestors) { return pinvouShare
     }
   }
   function subscribe(snapshot, callback) {
-    var subscriber = { snapshot: snapshot, callback: callback };
+    const subscriber = { snapshot, callback };
     subscribers.push(subscriber);
     return function () {
       subscribers = subscribers.filter(function (candidate) { return candidate !== subscriber; });
@@ -1772,18 +1743,18 @@ function subscriptionStateValue(value, previous, ancestors) { return pinvouShare
     // 身份变化时才需要重建。无关域的 publication 复用上次组合对象,让
     // React 借 Object.is 跳过无关渲染;回调仍每轮通知都触发,与单域订
     // 阅的契约一致。与 web 端 domain-adapter 的 stablePick 语义互为镜像。
-    var lastSlices = new Array(domains.length);
-    var lastResult = null;
+    let lastSlices = Array.from({ length: domains.length });
+    let lastResult = null;
     return subscribe(function () {
-      var changed = !lastResult;
-      var slices = new Array(domains.length);
-      for (var i = 0; i < domains.length; i++) {
+      let changed = !lastResult;
+      const slices = Array.from({ length: domains.length });
+      for (let i = 0; i < domains.length; i++) {
         slices[i] = subscriptionStateSlice(domains[i]);
         if (slices[i] !== lastSlices[i]) changed = true;
       }
       if (changed) {
-        var result = {};
-        for (var j = 0; j < slices.length; j++) {
+        const result = {};
+        for (let j = 0; j < slices.length; j++) {
           Object.assign(result, slices[j]);
         }
         lastSlices = slices;
@@ -1815,26 +1786,22 @@ function subscriptionStateValue(value, previous, ancestors) { return pinvouShare
   const runScheduledTaskNow = scheduledFeature.runScheduledTaskNow;
   const startScheduledTaskChat = scheduledFeature.startScheduledTaskChat;
   // ── Session management ───────────────────────────────────────────
-  var PLAN_TOOLS = new Set(["update_plan", "checklist_write", "todo_write"]);
+  const PLAN_TOOLS = new Set(["update_plan", "checklist_write", "todo_write"]);
 
   // tool_result.content 可能是 string 或 Anthropic content blocks 数组，归一成纯文本。
-function toolResultText(content) { return pinvouSharedtauriMain().toolResultText(content); }
 
 
 
 function toolResultDisplayContent(content) { return pinvouSharedtauriMain().toolResultDisplayContent(content); }
 
   // plan 类工具结果格式："...updated:\n{json}"——切第一个换行后 parse（与 engine.rs 一致）。
-function parsePlanSnapshot(content) { return pinvouSharedtauriMain().parsePlanSnapshot(content); }
 
   // request_user_input 结果是纯 JSON {answers:[{id,label,value}]}（turn_loop.rs ToolResult::json）。
   // 按 question.id 匹配，还原成 UserInputCard 的 answers 数组（顺序对齐 questions）。
   // multi_select 多选保留全部同 id 答案、不塌缩（与 code-native-lane parseNativeUserAnswers 对齐）。
-function parseUserAnswers(content, questions) { return pinvouSharedtauriMain().parseUserAnswers(content, questions); }
 
   // careful hook 拦截结果(shell.rs BLOCKED 固定格式)→ 反解出 careful_blocked 卡所需 metadata。
   // metadata 不进持久化 messages,session 重载只能从 tool_result 文本识别,否则 🛑 红卡重启即丢。
-function parseCarefulBlocked(text) { return pinvouSharedtauriMain().parseCarefulBlocked(text); }
 
   function isInternalUserMessage(blocks) {
     return window.PinvouBridgeMessages.isInternalUserMessage(blocks);
@@ -1857,7 +1824,7 @@ function parseCarefulBlocked(text) { return pinvouSharedtauriMain().parseCareful
   // helpers/upstream 版走 isInternalRuntimeUserMessage/provenance 且不滤
   // isKnownInternalMetadataBlock——桥消息 F 面（t4-ledger），上游采纳前不回退。
   function userMessageDisplayText(blocks, hideInternalEnvelope) {
-    var textParts = (Array.isArray(blocks) ? blocks : [])
+    let textParts = (Array.isArray(blocks) ? blocks : [])
       .filter(function (block) { return block && block.type === "text"; })
       .map(function (block) { return String(block.text || ""); });
     if (isInternalUserMessage(blocks)) return "";
@@ -1865,7 +1832,7 @@ function parseCarefulBlocked(text) { return pinvouSharedtauriMain().parseCareful
     if (!hideInternalEnvelope) return textParts.join("");
 
     return textParts.filter(function (text) {
-      var trimmed = text.trim();
+      const trimmed = text.trim();
       return !(
         (trimmed.indexOf("<turn_meta>") === 0 && trimmed.endsWith("</turn_meta>")) ||
         trimmed === "<turn_meta_unchanged />"
@@ -1882,7 +1849,7 @@ function parseCarefulBlocked(text) { return pinvouSharedtauriMain().parseCareful
   // in-flight tools (tool_use not yet in messages), and clearing it would
   // leave the later chat:tool_end without its meta (stuck selection
   // card / degraded artifact card).
-  // eslint-disable-next-line sonarjs/cognitive-complexity -- legacy bridge; refactor tracked separately
+   
   // ── Rerender from messages (session restore) ─────────────────────
   // opts.keepLiveToolMeta: passed when hydrating a live session
   // (hydrateLiveSession) — the buffer's toolMeta may hold entries for
@@ -1972,30 +1939,15 @@ function emitPersonaAt(atOrAfter, isTail) { return pinvouSharedtauriMainN99856()
       },
     }, opts);
   }
-  var terminalFeature = installBridgeFeature("terminal", { state: state, notify: notify, invoke: invoke, bt: bt, runSyncOnSession: runSyncOnSession, addChatItem: addChatItem });
-  var updateToolItem = terminalFeature.updateToolItem;
-  var isShellExecutionTool = terminalFeature.isShellExecutionTool;
-  var mentionsShellTool = terminalFeature.mentionsShellTool;
-  var utf8Length = terminalFeature.utf8Length;
-  var normalizeTerminalTail = terminalFeature.normalizeTerminalTail;
-  var formatShellSnapshot = terminalFeature.formatShellSnapshot;
-  var shellCommandForItem = terminalFeature.shellCommandForItem;
-  var shellSnapshotKey = terminalFeature.shellSnapshotKey;
-  var terminalShellHistoryMatch = terminalFeature.terminalShellHistoryMatch;
-  var applyShellSnapshots = terminalFeature.applyShellSnapshots;
-  var scheduleShellPoll = terminalFeature.scheduleShellPoll;
-  var runShellPoll = terminalFeature.runShellPoll;
-  var scheduleShellNotify = terminalFeature.scheduleShellNotify;
-  var markBackgroundToolItem = terminalFeature.markBackgroundToolItem;
-  var finishBackgroundToolItem = terminalFeature.finishBackgroundToolItem;
-  var rememberPendingTerminalSequence = terminalFeature.rememberPendingTerminalSequence;
-  var stripTerminalSequences = terminalFeature.stripTerminalSequences;
-  var terminalParserState = terminalFeature.terminalParserState;
-  var mergeTerminalChunk = terminalFeature.mergeTerminalChunk;
-  var mergeTerminalTail = terminalFeature.mergeTerminalTail;
-  var normalizeTerminalTail = terminalFeature.normalizeTerminalTail;
-  var reconcileBackgroundTerminalOutput = terminalFeature.reconcileBackgroundTerminalOutput;
-  var appendToolItemOutput = terminalFeature.appendToolItemOutput;
+  const terminalFeature = installBridgeFeature("terminal", { state, notify, invoke, bt, runSyncOnSession, addChatItem });
+  const updateToolItem = terminalFeature.updateToolItem;
+  const isShellExecutionTool = terminalFeature.isShellExecutionTool;
+  const mentionsShellTool = terminalFeature.mentionsShellTool;
+  const scheduleShellPoll = terminalFeature.scheduleShellPoll;
+  const scheduleShellNotify = terminalFeature.scheduleShellNotify;
+  const markBackgroundToolItem = terminalFeature.markBackgroundToolItem;
+  const finishBackgroundToolItem = terminalFeature.finishBackgroundToolItem;
+  const appendToolItemOutput = terminalFeature.appendToolItemOutput;
   // 找最后一条匹配的 chat item（用于卡片状态机更新）
 function patchLastItem(pred, patch) { return pinvouSharedtauriMain().patchLastItem(pred, patch); }
   // 是否已存在未处理（未 resolved）的某类型卡片 —— 防重复插入
@@ -2006,14 +1958,14 @@ function composePlanMarkdown(snapshots) { return pinvouSharedtauriMain().compose
 
   async function cancelShellTask(sessionId, taskId) {
     if (!sessionId || !taskId) throw new Error("Missing shell task identity");
-    return invoke("cancel_shell_task", { sessionId: sessionId, taskId: taskId });
+    return invoke("cancel_shell_task", { sessionId, taskId });
   }
 
   const chatEventsFeature = installBridgeFeature("chat-events", {
-    onSessionDeleted: onSessionDeleted,
-    state: state, listen: listen, invoke: invoke, turnUsageDirty: turnUsageDirty,
-    sessionStates: sessionStates, renderMarkdown: renderMarkdown, bt: bt,
-    notify: notify, onSessionEvent: onSessionEvent, runSyncOnSession: runSyncOnSession,
+    onSessionDeleted,
+    state, listen, invoke, turnUsageDirty,
+    sessionStates, renderMarkdown, bt,
+    notify, onSessionEvent, runSyncOnSession,
     // Live suppression probe for scheduleStreamNotify: inside a background
     // working set the immediate first-delta notify is suppressed, so the
     // stream scheduler must fall through to its bounded frame instead.
@@ -2024,68 +1976,68 @@ function composePlanMarkdown(snapshots) { return pinvouSharedtauriMain().compose
     // 随首次真实发布落章」——窗内每个周期的 publish 腿在 immediateNotify
     // 丢弃后自行分流，与直发臂同构。
     isNotifySuppressed: function () { return suppressNotify || startupNotificationBatching; },
-    recordAuthoritySyncDiagnostic: recordAuthoritySyncDiagnostic,
-    authoritySyncBufferSnapshot: authoritySyncBufferSnapshot,
+    recordAuthoritySyncDiagnostic,
+    authoritySyncBufferSnapshot,
     // 与历史重载路径共用同一信封判定（userMessageDisplayText 的 isInternalRuntimeEnvelopeText），
     // 避免 live/restore 两处守卫实现漂移。
     isInternalRuntimeUserMessage: isInternalRuntimeEnvelopeText,
-    applyAuthoritativeModeState: applyAuthoritativeModeState,
-    addChatItem: addChatItem, addSystemItem: addSystemItem,
-    addAuthoritySyncNotice: addAuthoritySyncNotice, timeStr: timeStr,
-    toolCallAlreadyStarted: toolCallAlreadyStarted,
-    toolCallAlreadyFinished: toolCallAlreadyFinished,
-    hasChatItemForTool: hasChatItemForTool,
-    flushPendingTextBlock: flushPendingTextBlock,
+    applyAuthoritativeModeState,
+    addChatItem, addSystemItem,
+    addAuthoritySyncNotice, timeStr,
+    toolCallAlreadyStarted,
+    toolCallAlreadyFinished,
+    hasChatItemForTool,
+    flushPendingTextBlock,
     // 壳化（#701 T0-c）：chat-events 域流式通知簇委托 helpers 后的共享依赖。
-    autoCreateScheduledTaskDraft: function () { return autoCreateScheduledTaskDraft.apply(null, arguments); },
-    flushAssistantMessageToHistory: flushAssistantMessageToHistory,
-    resetPendingAssistant: resetPendingAssistant, flushQueued: flushQueued,
-    isBusyFor: isBusyFor, doSendFor: doSendFor,
-    settleSteerCommitted: settleSteerCommitted,
-    settleSteerDropped: settleSteerDropped,
-    captureSteerPositions: captureSteerPositions,
-    recordSteeredMessages: recordSteeredMessages,
-    ensureSessionBufferLoaded: ensureSessionBufferLoaded,
-    getBuffer: getBuffer, markRemoteTurn: markRemoteTurn,
-    reconcileRemoteTurn: reconcileRemoteTurn, saveWorkingSetTo: saveWorkingSetTo,
-    hydratedMessageKey: hydratedMessageKey,
-    thinkingTool: function () { return thinkingTool.apply(null, arguments); },
-    thinkingIdle: function () { return thinkingIdle.apply(null, arguments); },
-    startThinking: function () { return startThinking.apply(null, arguments); },
-    stopThinking: function () { return stopThinking.apply(null, arguments); },
-    userMessageDisplayText: userMessageDisplayText,
-    scheduleScheduledRunRefresh: scheduleScheduledRunRefresh,
-    handleMemoryWrite: function () { return handleMemoryWrite.apply(null, arguments); },
-    isPresentArtifactTool: isPresentArtifactTool,
-    artifactPathFromToolOutput: artifactPathFromToolOutput,
-    shouldUseToolOutputAsArtifact: shouldUseToolOutputAsArtifact,
-    presentArtifactAbsPath: presentArtifactAbsPath,
-    extractArtifactPaths: extractArtifactPaths, fileMutationAction: fileMutationAction,
-    markTurnDirtyArtifact: markTurnDirtyArtifact,
-    trackArtifact: trackArtifact, untrackArtifact: untrackArtifact,
-    findPresentedArtifact: findPresentedArtifact, isDeliverable: isDeliverable,
-    noteArtifactChange: noteArtifactChange,
-    persistMessagesFor: persistMessagesFor,
-    composePlanMarkdown: composePlanMarkdown,
-    refreshHistoryList: refreshHistoryList,
-    isShellExecutionTool: isShellExecutionTool,
-    mentionsShellTool: mentionsShellTool,
-    scheduleShellPoll: scheduleShellPoll,
-    appendToolItemOutput: appendToolItemOutput,
-    scheduleShellNotify: scheduleShellNotify,
-    markBackgroundToolItem: markBackgroundToolItem,
-    patchLastItem: patchLastItem,
-    updatePresentedArtifact: updatePresentedArtifact,
-    updateToolItem: updateToolItem,
-    basename: basename,
-    hasUnresolvedItem: hasUnresolvedItem,
-    finishBackgroundToolItem: finishBackgroundToolItem,
-    safeConsoleInfo: safeConsoleInfo,
-    isScheduledRunSession: isScheduledRunSession,
-    markScheduledInitialTurnTerminal: markScheduledInitialTurnTerminal,
-    isAbsPath: isAbsPath, normalizedPath: normalizedPath,
-    addOrMergePruneCompaction: addOrMergePruneCompaction,
-    toolResultDisplayContent: toolResultDisplayContent,
+    autoCreateScheduledTaskDraft: function (...args) { return autoCreateScheduledTaskDraft(...args); },
+    flushAssistantMessageToHistory,
+    resetPendingAssistant, flushQueued,
+    isBusyFor, doSendFor,
+    settleSteerCommitted,
+    settleSteerDropped,
+    captureSteerPositions,
+    recordSteeredMessages,
+    ensureSessionBufferLoaded,
+    getBuffer, markRemoteTurn,
+    reconcileRemoteTurn, saveWorkingSetTo,
+    hydratedMessageKey,
+    thinkingTool: function (...args) { return thinkingTool(...args); },
+    thinkingIdle: function (...args) { return thinkingIdle(...args); },
+    startThinking: function (...args) { return startThinking(...args); },
+    stopThinking: function (...args) { return stopThinking(...args); },
+    userMessageDisplayText,
+    scheduleScheduledRunRefresh,
+    handleMemoryWrite: function (...args) { return handleMemoryWrite(...args); },
+    isPresentArtifactTool,
+    artifactPathFromToolOutput,
+    shouldUseToolOutputAsArtifact,
+    presentArtifactAbsPath,
+    extractArtifactPaths, fileMutationAction,
+    markTurnDirtyArtifact,
+    trackArtifact, untrackArtifact,
+    findPresentedArtifact, isDeliverable,
+    noteArtifactChange,
+    persistMessagesFor,
+    composePlanMarkdown,
+    refreshHistoryList,
+    isShellExecutionTool,
+    mentionsShellTool,
+    scheduleShellPoll,
+    appendToolItemOutput,
+    scheduleShellNotify,
+    markBackgroundToolItem,
+    patchLastItem,
+    updatePresentedArtifact,
+    updateToolItem,
+    basename,
+    hasUnresolvedItem,
+    finishBackgroundToolItem,
+    safeConsoleInfo,
+    isScheduledRunSession,
+    markScheduledInitialTurnTerminal,
+    isAbsPath, normalizedPath,
+    addOrMergePruneCompaction,
+    toolResultDisplayContent,
     get currentStreamText() { return currentStreamText; },
     set currentStreamText(value) { currentStreamText = value; },
     get currentStreamId() { return currentStreamId; },
@@ -2134,30 +2086,30 @@ function composePlanMarkdown(snapshots) { return pinvouSharedtauriMain().compose
   // Dedicated global-shortcut command (update_settings is never used);
   // Rust exclusively owns persistence and registration.
   const setGlobalShortcutConfig = settingsFeature.setGlobalShortcutConfig;
-  var setBuiltinFeatureEnabled = settingsFeature.setBuiltinFeatureEnabled;
-  var listBuiltinFeatures = settingsFeature.listBuiltinFeatures;
+  const setBuiltinFeatureEnabled = settingsFeature.setBuiltinFeatureEnabled;
+  const listBuiltinFeatures = settingsFeature.listBuiltinFeatures;
 
-  var interactionFeature = installBridgeFeature("interaction", {
-    state: state, invoke: invoke, notify: notify, bt: bt,
-    addSystemItem: addSystemItem, addAuthoritySyncNotice: addAuthoritySyncNotice,
-    addChatItem: addChatItem, timeStr: timeStr,
-    runSyncOnSession: runSyncOnSession,
-    modeStateEpochs: modeStateEpochs, bumpModeStateEpoch: bumpModeStateEpoch,
-    applyAuthoritativeModeState: applyAuthoritativeModeState,
-    currentDraftModeState: currentDraftModeState,
-    flushAssistantMessageToHistory: flushAssistantMessageToHistory,
-    resetPendingAssistant: resetPendingAssistant,
-    rerenderFromMessages: rerenderFromMessages,
-    turnUsageDirty: turnUsageDirty,
-    sendMessage: sendMessage,
-    sendMessageToSession: sendMessageToSession,
-    getBuffer: getBuffer,
-    reconcileRemoteTurn: reconcileRemoteTurn,
-    isBusyFor: isBusyFor,
-    markRemoteTurn: markRemoteTurn,
-    recordAuthoritySyncDiagnostic: recordAuthoritySyncDiagnostic,
-    authoritySyncBufferSnapshot: authoritySyncBufferSnapshot,
-    userMessageDisplayText: userMessageDisplayText,
+  const interactionFeature = installBridgeFeature("interaction", {
+    state, invoke, notify, bt,
+    addSystemItem, addAuthoritySyncNotice,
+    addChatItem, timeStr,
+    runSyncOnSession,
+    modeStateEpochs, bumpModeStateEpoch,
+    applyAuthoritativeModeState,
+    currentDraftModeState,
+    flushAssistantMessageToHistory,
+    resetPendingAssistant,
+    rerenderFromMessages,
+    turnUsageDirty,
+    sendMessage,
+    sendMessageToSession,
+    getBuffer,
+    reconcileRemoteTurn,
+    isBusyFor,
+    markRemoteTurn,
+    recordAuthoritySyncDiagnostic,
+    authoritySyncBufferSnapshot,
+    userMessageDisplayText,
     get currentStreamText() { return currentStreamText; },
     set currentStreamText(value) { currentStreamText = value; },
     get currentStreamId() { return currentStreamId; },
@@ -2165,102 +2117,100 @@ function composePlanMarkdown(snapshots) { return pinvouSharedtauriMain().compose
     get itemIdSeq() { return itemIdSeq; },
     set itemIdSeq(value) { itemIdSeq = value; },
   });
-  var refreshSuperPerm = interactionFeature.refreshSuperPerm;
-  var toggleSuperPerm = interactionFeature.toggleSuperPerm;
-  var syncModeState = interactionFeature.syncModeState;
-  var patchItemById = interactionFeature.patchItemById;
-  var pushUserEcho = interactionFeature.pushUserEcho;
-  var runOnSession = interactionFeature.runOnSession;
-  var addSystemItemFor = interactionFeature.addSystemItemFor;
-  var patchItemByIdFor = interactionFeature.patchItemByIdFor;
-  var startThinking = interactionFeature.startThinking;
-  var thinkingTool = interactionFeature.thinkingTool;
-  var thinkingIdle = interactionFeature.thinkingIdle;
-  var stopThinking = interactionFeature.stopThinking;
-  var acceptPlan = interactionFeature.acceptPlan;
-  var discardPlan = interactionFeature.discardPlan;
-  var exitPlanToYolo = interactionFeature.exitPlanToYolo;
-  var setPlanModeNext = interactionFeature.setPlanModeNext;
-  var setDraftMode = interactionFeature.setDraftMode;
-  var setModeLane = interactionFeature.setModeLane;
-  var refreshModeDefaults = interactionFeature.refreshModeDefaults;
-  var getCodePermissionPrefs = interactionFeature.getCodePermissionPrefs;
-  var confirmCodeYolo = interactionFeature.confirmCodeYolo;
-  var setMultiAgentMode = interactionFeature.setMultiAgentMode;
-  var planStuckReplan = interactionFeature.planStuckReplan;
-  var planStuckGo = interactionFeature.planStuckGo;
-  var submitUserInput = interactionFeature.submitUserInput;
-  var cancelUserInput = interactionFeature.cancelUserInput;
-  var editLastTurn = interactionFeature.editLastTurn;
-  var compactNow = interactionFeature.compactNow;
+  const refreshSuperPerm = interactionFeature.refreshSuperPerm;
+  const toggleSuperPerm = interactionFeature.toggleSuperPerm;
+  const syncModeState = interactionFeature.syncModeState;
+  const patchItemById = interactionFeature.patchItemById;
+  const runOnSession = interactionFeature.runOnSession;
+  const patchItemByIdFor = interactionFeature.patchItemByIdFor;
+  const startThinking = interactionFeature.startThinking;
+  const thinkingTool = interactionFeature.thinkingTool;
+  const thinkingIdle = interactionFeature.thinkingIdle;
+  const stopThinking = interactionFeature.stopThinking;
+  const acceptPlan = interactionFeature.acceptPlan;
+  const discardPlan = interactionFeature.discardPlan;
+  const exitPlanToYolo = interactionFeature.exitPlanToYolo;
+  const setPlanModeNext = interactionFeature.setPlanModeNext;
+  const setDraftMode = interactionFeature.setDraftMode;
+  const setModeLane = interactionFeature.setModeLane;
+  const refreshModeDefaults = interactionFeature.refreshModeDefaults;
+  const getCodePermissionPrefs = interactionFeature.getCodePermissionPrefs;
+  const confirmCodeYolo = interactionFeature.confirmCodeYolo;
+  const setMultiAgentMode = interactionFeature.setMultiAgentMode;
+  const planStuckReplan = interactionFeature.planStuckReplan;
+  const planStuckGo = interactionFeature.planStuckGo;
+  const submitUserInput = interactionFeature.submitUserInput;
+  const cancelUserInput = interactionFeature.cancelUserInput;
+  const editLastTurn = interactionFeature.editLastTurn;
+  const compactNow = interactionFeature.compactNow;
 
-  var memoryFeature = installBridgeFeature("memory", { state: state, notify: notify, invoke: invoke, bt: bt, addSystemItem: addSystemItem, runSyncOnSession: runSyncOnSession, patchItemById: patchItemById, patchItemByIdFor: patchItemByIdFor, runOnSession: runOnSession, addChatItem: addChatItem, timeStr: timeStr , get itemIdSeq() { return itemIdSeq; }, set itemIdSeq(value) { itemIdSeq = value; } });
-  var handleMemoryWrite = memoryFeature.handleMemoryWrite;
-  var loadMemoryOverview = memoryFeature.loadMemoryOverview;
-  var saveMemoryProfilePatch = memoryFeature.saveMemoryProfilePatch;
-  var updateMemoryItem = memoryFeature.updateMemoryItem;
-  var deleteMemoryItem = memoryFeature.deleteMemoryItem;
-  var confirmMemoryCandidate = memoryFeature.confirmMemoryCandidate;
-  var ignoreMemoryCandidate = memoryFeature.ignoreMemoryCandidate;
-  var neverMemoryCandidate = memoryFeature.neverMemoryCandidate;
-  var organizeMemory = memoryFeature.organizeMemory;
-  var loadOrganizeHistory = memoryFeature.loadOrganizeHistory;
-  var artifactsFeature = installBridgeFeature("artifacts", { state: state, notify: notify, invoke: invoke, bt: bt, addSystemItem: addSystemItem, dialogOpen: dialogOpen, basename: basename, isDeliverable: isDeliverable, isAbsPath: isAbsPath, sessionStates: sessionStates, discardManagedAttachment: discardManagedAttachment });
-  var artifactInfo = artifactsFeature.artifactInfo;
-  var readArtifactText = artifactsFeature.readArtifactText;
-  var writeArtifactText = artifactsFeature.writeArtifactText;
-  var readArtifactImageB64 = artifactsFeature.readArtifactImageB64;
-  var readArtifactThumbnail = artifactsFeature.readArtifactThumbnail;
-  var renderArtifactVisual = artifactsFeature.renderArtifactVisual;
-  var openContainingFolder = artifactsFeature.openContainingFolder;
-  var revealSessionFolder = artifactsFeature.revealSessionFolder;
-  var openScheduledTaskFolder = artifactsFeature.openScheduledTaskFolder;
-  var openArtifactExternal = artifactsFeature.openArtifactExternal;
-  var downloadArtifact = artifactsFeature.downloadArtifact;
-  var listDeliverableIndex = artifactsFeature.listDeliverableIndex;
-  var openUserExternalUrl = artifactsFeature.openUserExternalUrl;
-  var addAttachmentByPath = artifactsFeature.addAttachmentByPath;
-  var addPasteImage = artifactsFeature.addPasteImage;
-  var addPasteImageFromClipboard = artifactsFeature.addPasteImageFromClipboard;
-  var removeAttachment = artifactsFeature.removeAttachment;
-  var pickAndAttach = artifactsFeature.pickAndAttach;
-  var uploadDeviceFiles = artifactsFeature.uploadDeviceFiles;
-  var adoptManagedAttachments = artifactsFeature.adoptManagedAttachments;
-  var resolveConversationAttachment = artifactsFeature.resolveConversationAttachment;
-  var openConversationAttachment = artifactsFeature.openConversationAttachment;
-  var revealConversationAttachment = artifactsFeature.revealConversationAttachment;
-  var personasFeature = installBridgeFeature("personas", { state: state, sessionStates: sessionStates, notify: notify, invoke: invoke, listen: listen, bt: bt, isDefaultChatTitle: isDefaultChatTitle, addSystemItem: addSystemItem, addChatItem: addChatItem, timeStr: timeStr, ensureSession: ensureSession, runOnSession: runOnSession, personaPlaceholderTitles: personaPlaceholderTitles , get itemIdSeq() { return itemIdSeq; }, set itemIdSeq(value) { itemIdSeq = value; } });
-  var loadPersonas = personasFeature.loadPersonas;
-  var getPersonas = personasFeature.getPersonas;
-  var createPersona = personasFeature.createPersona;
-  var updatePersona = personasFeature.updatePersona;
-  var deletePersona = personasFeature.deletePersona;
-  var equipPersona = personasFeature.equipPersona;
-  var postCardCreatorIntro = personasFeature.postCardCreatorIntro;
-  var unequipPersona = personasFeature.unequipPersona;
-  var syncActivePersona = personasFeature.syncActivePersona;
-  var mountCollection = personasFeature.mountCollection;
-  var setCollectionEnabled = personasFeature.setCollectionEnabled;
-  var removeCollection = personasFeature.removeCollection;
-  var unmountCollection = personasFeature.unmountCollection;
-  var mountRemoteCollection = personasFeature.mountRemoteCollection;
-  var setRemoteCollectionEnabled = personasFeature.setRemoteCollectionEnabled;
-  var removeRemoteCollection = personasFeature.removeRemoteCollection;
-  var syncMountedCollection = personasFeature.syncMountedCollection;
-  var updaterFeature = installBridgeFeature("updater", { state: state, notify: notify, invoke: invoke, refreshHistoryList: refreshHistoryList, listen: listen, getBuffer: getBuffer, bt: bt });
-  var loadAppVersion = updaterFeature.loadAppVersion;
-  var checkForUpdateSilently = updaterFeature.checkForUpdateSilently;
-  var checkForUpdate = updaterFeature.checkForUpdate;
-  var downloadAndInstallUpdate = updaterFeature.downloadAndInstallUpdate;
-  var cancelUpdate = updaterFeature.cancelUpdate;
-  var restartApp = updaterFeature.restartApp;
-  var reportPendingUpdateResult = updaterFeature.reportPendingUpdateResult;
-  var remoteControlFeature = installBridgeFeature("remote-control", {
-    state: state,
-    notify: notify,
-    invoke: invoke,
-    listen: listen,
-    bt: bt,
+  const memoryFeature = installBridgeFeature("memory", { state, notify, invoke, bt, addSystemItem, runSyncOnSession, patchItemById, patchItemByIdFor, runOnSession, addChatItem, timeStr , get itemIdSeq() { return itemIdSeq; }, set itemIdSeq(value) { itemIdSeq = value; } });
+  const handleMemoryWrite = memoryFeature.handleMemoryWrite;
+  const loadMemoryOverview = memoryFeature.loadMemoryOverview;
+  const saveMemoryProfilePatch = memoryFeature.saveMemoryProfilePatch;
+  const updateMemoryItem = memoryFeature.updateMemoryItem;
+  const deleteMemoryItem = memoryFeature.deleteMemoryItem;
+  const confirmMemoryCandidate = memoryFeature.confirmMemoryCandidate;
+  const ignoreMemoryCandidate = memoryFeature.ignoreMemoryCandidate;
+  const neverMemoryCandidate = memoryFeature.neverMemoryCandidate;
+  const organizeMemory = memoryFeature.organizeMemory;
+  const loadOrganizeHistory = memoryFeature.loadOrganizeHistory;
+  const artifactsFeature = installBridgeFeature("artifacts", { state, notify, invoke, bt, addSystemItem, dialogOpen, basename, isDeliverable, isAbsPath, sessionStates, discardManagedAttachment });
+  const artifactInfo = artifactsFeature.artifactInfo;
+  const readArtifactText = artifactsFeature.readArtifactText;
+  const writeArtifactText = artifactsFeature.writeArtifactText;
+  const readArtifactImageB64 = artifactsFeature.readArtifactImageB64;
+  const readArtifactThumbnail = artifactsFeature.readArtifactThumbnail;
+  const renderArtifactVisual = artifactsFeature.renderArtifactVisual;
+  const openContainingFolder = artifactsFeature.openContainingFolder;
+  const revealSessionFolder = artifactsFeature.revealSessionFolder;
+  const openScheduledTaskFolder = artifactsFeature.openScheduledTaskFolder;
+  const openArtifactExternal = artifactsFeature.openArtifactExternal;
+  const downloadArtifact = artifactsFeature.downloadArtifact;
+  const listDeliverableIndex = artifactsFeature.listDeliverableIndex;
+  const openUserExternalUrl = artifactsFeature.openUserExternalUrl;
+  const addAttachmentByPath = artifactsFeature.addAttachmentByPath;
+  const addPasteImage = artifactsFeature.addPasteImage;
+  const addPasteImageFromClipboard = artifactsFeature.addPasteImageFromClipboard;
+  const removeAttachment = artifactsFeature.removeAttachment;
+  const pickAndAttach = artifactsFeature.pickAndAttach;
+  const uploadDeviceFiles = artifactsFeature.uploadDeviceFiles;
+  const adoptManagedAttachments = artifactsFeature.adoptManagedAttachments;
+  const resolveConversationAttachment = artifactsFeature.resolveConversationAttachment;
+  const openConversationAttachment = artifactsFeature.openConversationAttachment;
+  const revealConversationAttachment = artifactsFeature.revealConversationAttachment;
+  const personasFeature = installBridgeFeature("personas", { state, sessionStates, notify, invoke, listen, bt, isDefaultChatTitle, addSystemItem, addChatItem, timeStr, ensureSession, runOnSession, personaPlaceholderTitles , get itemIdSeq() { return itemIdSeq; }, set itemIdSeq(value) { itemIdSeq = value; } });
+  const loadPersonas = personasFeature.loadPersonas;
+  const getPersonas = personasFeature.getPersonas;
+  const createPersona = personasFeature.createPersona;
+  const updatePersona = personasFeature.updatePersona;
+  const deletePersona = personasFeature.deletePersona;
+  const equipPersona = personasFeature.equipPersona;
+  const postCardCreatorIntro = personasFeature.postCardCreatorIntro;
+  const unequipPersona = personasFeature.unequipPersona;
+  const syncActivePersona = personasFeature.syncActivePersona;
+  const mountCollection = personasFeature.mountCollection;
+  const setCollectionEnabled = personasFeature.setCollectionEnabled;
+  const removeCollection = personasFeature.removeCollection;
+  const unmountCollection = personasFeature.unmountCollection;
+  const mountRemoteCollection = personasFeature.mountRemoteCollection;
+  const setRemoteCollectionEnabled = personasFeature.setRemoteCollectionEnabled;
+  const removeRemoteCollection = personasFeature.removeRemoteCollection;
+  const syncMountedCollection = personasFeature.syncMountedCollection;
+  const updaterFeature = installBridgeFeature("updater", { state, notify, invoke, refreshHistoryList, listen, getBuffer, bt });
+  const loadAppVersion = updaterFeature.loadAppVersion;
+  const checkForUpdateSilently = updaterFeature.checkForUpdateSilently;
+  const checkForUpdate = updaterFeature.checkForUpdate;
+  const downloadAndInstallUpdate = updaterFeature.downloadAndInstallUpdate;
+  const cancelUpdate = updaterFeature.cancelUpdate;
+  const restartApp = updaterFeature.restartApp;
+  const reportPendingUpdateResult = updaterFeature.reportPendingUpdateResult;
+  const remoteControlFeature = installBridgeFeature("remote-control", {
+    state,
+    notify,
+    invoke,
+    listen,
+    bt,
   });
   // 撕离窗口不是权威主 WebView，不注册桌面 RPC 代理。
   if (!isDetachedWindow) {
@@ -2268,28 +2218,28 @@ function composePlanMarkdown(snapshots) { return pinvouSharedtauriMain().compose
       console.error("[WebAccess] desktop proxy startup failed", error);
     });
   }
-  var refreshRemoteControlStatus = remoteControlFeature.refreshRemoteControlStatus;
-  var startRemoteControl = remoteControlFeature.startRemoteControl;
-  var stopRemoteControl = remoteControlFeature.stopRemoteControl;
-  var refreshRemoteControlQr = remoteControlFeature.refreshRemoteControlQr;
-  var revokeRemoteHostWorkspace = remoteControlFeature.revokeRemoteHostWorkspace;
-  var dependenciesFeature = installBridgeFeature("dependencies", { state: state, notify: notify, invoke: invoke, listen: listen, bt: bt });
-  var checkDependencies = dependenciesFeature.checkDependencies;
-  var installDependencies = dependenciesFeature.installDependencies;
-  var voiceFeature = installBridgeFeature("voice", { state: state, notify: notify, invoke: invoke, bt: bt });
-  var startVoiceInput = voiceFeature.startVoiceInput;
-  var installVoiceAsr = voiceFeature.installVoiceAsr;
-  var cancelVoiceAsrSetup = voiceFeature.cancelVoiceAsrSetup;
-  var closeVoiceAsrSetup = voiceFeature.closeVoiceAsrSetup;
-  var cancelVoiceInput = voiceFeature.cancelVoiceInput;
-  var clearVoiceInput = voiceFeature.clearVoiceInput;
-  var setVoiceShortcutEnabled = voiceFeature.setVoiceShortcutEnabled;
-  var syncVoiceShortcutRecording = voiceFeature.syncVoiceShortcutRecording;
-  var abandonVoiceResult = voiceFeature.abandonVoiceResult;
-  var appendVoiceText = voiceFeature.appendVoiceText;
-  var knowledgeModelFeature = installBridgeFeature("knowledge-model", { state: state, notify: notify, invoke: invoke, listen: listen });
-  var downloadKbModel = knowledgeModelFeature.downloadKbModel;
-  var cancelKbModel = knowledgeModelFeature.cancelKbModel;
+  const refreshRemoteControlStatus = remoteControlFeature.refreshRemoteControlStatus;
+  const startRemoteControl = remoteControlFeature.startRemoteControl;
+  const stopRemoteControl = remoteControlFeature.stopRemoteControl;
+  const refreshRemoteControlQr = remoteControlFeature.refreshRemoteControlQr;
+  const revokeRemoteHostWorkspace = remoteControlFeature.revokeRemoteHostWorkspace;
+  const dependenciesFeature = installBridgeFeature("dependencies", { state, notify, invoke, listen, bt });
+  const checkDependencies = dependenciesFeature.checkDependencies;
+  const installDependencies = dependenciesFeature.installDependencies;
+  const voiceFeature = installBridgeFeature("voice", { state, notify, invoke, bt });
+  const startVoiceInput = voiceFeature.startVoiceInput;
+  const installVoiceAsr = voiceFeature.installVoiceAsr;
+  const cancelVoiceAsrSetup = voiceFeature.cancelVoiceAsrSetup;
+  const closeVoiceAsrSetup = voiceFeature.closeVoiceAsrSetup;
+  const cancelVoiceInput = voiceFeature.cancelVoiceInput;
+  const clearVoiceInput = voiceFeature.clearVoiceInput;
+  const setVoiceShortcutEnabled = voiceFeature.setVoiceShortcutEnabled;
+  const syncVoiceShortcutRecording = voiceFeature.syncVoiceShortcutRecording;
+  const abandonVoiceResult = voiceFeature.abandonVoiceResult;
+  const appendVoiceText = voiceFeature.appendVoiceText;
+  const knowledgeModelFeature = installBridgeFeature("knowledge-model", { state, notify, invoke, listen });
+  const downloadKbModel = knowledgeModelFeature.downloadKbModel;
+  const cancelKbModel = knowledgeModelFeature.cancelKbModel;
 
   const projectsFeature = installBridgeFeature("projects", { state, notify, invoke, listen });
   const loadProjects = projectsFeature.loadProjects;
@@ -2304,28 +2254,28 @@ function composePlanMarkdown(snapshots) { return pinvouSharedtauriMain().compose
   const setNeverMaterialize = projectsFeature.setNeverMaterialize;
   const alignSessionToProject = projectsFeature.alignSessionToProject;
 
-  var multiAgentFeature = installBridgeFeature("multiagent", { state: state, notify: notify, invoke: invoke, listen: listen });
-  var listMultiAgentSubagents = multiAgentFeature.listSubagentTranscripts;
-  var readMultiAgentSubagent = multiAgentFeature.readSubagentTranscript;
-  var computerUseFeature = installBridgeFeature("computer_use", { state: state, notify: notify, invoke: invoke, listen: listen });
+  const multiAgentFeature = installBridgeFeature("multiagent", { state, notify, invoke, listen });
+  const listMultiAgentSubagents = multiAgentFeature.listSubagentTranscripts;
+  const readMultiAgentSubagent = multiAgentFeature.readSubagentTranscript;
+  const computerUseFeature = installBridgeFeature("computer_use", { state, notify, invoke, listen });
   async function pickFiles() {
     if (!dialogOpen) return [];
-    var selected = await dialogOpen({ multiple: true });
+    const selected = await dialogOpen({ multiple: true });
     if (!selected) return [];
     return Array.isArray(selected) ? selected : [selected];
   }
   // Shared system directory-picker scaffold for pickFolders /
   // sessions.pickDraftWorkspace: returns null when the dialog is unavailable
   // or the user cancels, otherwise the normalized array of selected paths.
-  async function pickDirectory(options) {
+  async function pickDirectory() {
     if (!dialogOpen) return null;
-    var selected = await dialogOpen({ directory: true, multiple: false, title: bt("pickFolderTitle") });
+    const selected = await dialogOpen({ directory: true, multiple: false, title: bt("pickFolderTitle") });
     if (!selected) return null;
     return Array.isArray(selected) ? selected : [selected];
   }
   async function pickFolders() {
     if (!dialogOpen) return [];
-    var selected = await dialogOpen({ directory: true, multiple: true, title: bt("kbPickFolderTitle") });
+    const selected = await dialogOpen({ directory: true, multiple: true, title: bt("kbPickFolderTitle") });
     if (!selected) return [];
     return Array.isArray(selected) ? selected : [selected];
   }
@@ -2358,7 +2308,7 @@ function composePlanMarkdown(snapshots) { return pinvouSharedtauriMain().compose
   }
   async function pickFeedbackFiles() {
     if (!dialogOpen) return [];
-    var selected = await dialogOpen({
+    const selected = await dialogOpen({
       multiple: true,
       filters: [{ name: bt("fileMediaFilterName"), extensions: ["png", "jpg", "jpeg", "gif", "webp", "mp4", "mov", "webm"] }],
     });
@@ -2372,7 +2322,7 @@ function composePlanMarkdown(snapshots) { return pinvouSharedtauriMain().compose
     initPromise = (async function () {
     startupMark("bridge:init_start");
     startupNotificationBatching = true;
-    var initFailure;
+    let initFailure;
     try {
     // Populate the global Scheduled unread summary without requiring the user
     // to visit the Scheduled page first. This stays off the startup critical path.
@@ -2386,8 +2336,8 @@ function composePlanMarkdown(snapshots) { return pinvouSharedtauriMain().compose
     // 错误并落兜底值),串行 await 只会把 8 个 loader 的 IPC 往返叠进首屏延迟
     // (refreshHistoryList 含 2 次 invoke,实际 9 次往返)——并行后往返宽度收敛
     // 为 1。分离会话绑定与 enterDraft 必须等本组完成后再走。
-    var needsSessionRuntime = !isDetachedWindow || detachedWindowKind === "session";
-    var parallelLoads = [
+    const needsSessionRuntime = !isDetachedWindow || detachedWindowKind === "session";
+    const parallelLoads = [
       startupAwait("bridge:load_platform_capabilities", loadPlatformCapabilities),
       startupAwait("bridge:load_settings", loadSettings),
       startupAwait("bridge:load_selected_pet", loadSelectedPet),
@@ -2453,7 +2403,7 @@ function composePlanMarkdown(snapshots) { return pinvouSharedtauriMain().compose
   // ── Expose API ───────────────────────────────────────────────────
   window.TauriBridge = {
     available: true,
-    lifecycle: { init: init },
+    lifecycle: { init },
     state: {
       get: snapshotStateSlice,
       getMany: snapshotStateSlices,
@@ -2461,25 +2411,25 @@ function composePlanMarkdown(snapshots) { return pinvouSharedtauriMain().compose
       subscribeMany: subscribeStateSlices,
     },
     platform: {
-      refreshConnectorAuthGates: refreshConnectorAuthGates,
-      loadPlatformCapabilities: loadPlatformCapabilities,
+      refreshConnectorAuthGates,
+      loadPlatformCapabilities,
     },
     chat: {
-      sendMessage: sendMessage,
-      sendMessageToSession: sendMessageToSession,
-      getComposerDraft: getComposerDraft,
-      setComposerDraft: setComposerDraft,
-      retryFirstTurn: retryFirstTurn,
-      prefillComposer: prefillComposer,
+      sendMessage,
+      sendMessageToSession,
+      getComposerDraft,
+      setComposerDraft,
+      retryFirstTurn,
+      prefillComposer,
       restoreTaskDraft: chatFeature.restoreTaskDraft,
-      removeQueued: removeQueued,
-      prioritizeQueued: prioritizeQueued,
-      editQueued: editQueued,
-      steer: steer,
-      interruptAndSend: interruptAndSend,
-      interruptAndSendQueued: interruptAndSendQueued,
-      cancelGeneration: cancelGeneration,
-      cancelShellTask: cancelShellTask,
+      removeQueued,
+      prioritizeQueued,
+      editQueued,
+      steer,
+      interruptAndSend,
+      interruptAndSendQueued,
+      cancelGeneration,
+      cancelShellTask,
     },
     auxChat: {
       ensure: auxChatFeature.ensure,
@@ -2488,21 +2438,21 @@ function composePlanMarkdown(snapshots) { return pinvouSharedtauriMain().compose
       reset: auxChatFeature.reset,
     },
     voice: {
-      startVoiceInput: startVoiceInput,
-      installVoiceAsr: installVoiceAsr,
-      cancelVoiceAsrSetup: cancelVoiceAsrSetup,
-      closeVoiceAsrSetup: closeVoiceAsrSetup,
-      cancelVoiceInput: cancelVoiceInput,
-      clearVoiceInput: clearVoiceInput,
-      setVoiceShortcutEnabled: setVoiceShortcutEnabled,
-      syncVoiceShortcutRecording: syncVoiceShortcutRecording,
-      abandonVoiceResult: abandonVoiceResult,
+      startVoiceInput,
+      installVoiceAsr,
+      cancelVoiceAsrSetup,
+      closeVoiceAsrSetup,
+      cancelVoiceInput,
+      clearVoiceInput,
+      setVoiceShortcutEnabled,
+      syncVoiceShortcutRecording,
+      abandonVoiceResult,
       getVoiceOperationId: voiceFeature.getVoiceOperationId,
       hasVoiceSubmissionPending: voiceFeature.hasVoiceSubmissionPending,
       beginVoiceSubmission: voiceFeature.beginVoiceSubmission,
       completeVoiceSubmission: voiceFeature.completeVoiceSubmission,
       dismissVoiceInput: voiceFeature.dismissVoiceInput,
-      appendVoiceText: appendVoiceText,
+      appendVoiceText,
     },
     knowledge: {
       loadKnowledgeEmbedderAfterFirstFrame,
@@ -2535,35 +2485,35 @@ function composePlanMarkdown(snapshots) { return pinvouSharedtauriMain().compose
       exitScheduledRunChat,
     },
     sessions: {
-      createNewSession: createNewSession,
-      materializeSession: materializeSession,
-      switchToSession: switchToSession,
-      deleteSession: deleteSession,
-      renameSession: renameSession,
-      toggleSessionPinned: toggleSessionPinned,
-      archiveSession: archiveSession,
-      restoreArchivedSession: restoreArchivedSession,
-      exportSessionArchive: exportSessionArchive,
+      createNewSession,
+      materializeSession,
+      switchToSession,
+      deleteSession,
+      renameSession,
+      toggleSessionPinned,
+      archiveSession,
+      restoreArchivedSession,
+      exportSessionArchive,
       // session:deleted subscription (see applyDeletedSession): the one
       // deletion path feature code can observe per id — list_sessions
       // excludes code-mode sessions, so slice-diffing alone misses them.
-      onSessionDeleted: onSessionDeleted,
+      onSessionDeleted,
       // Draft-state working directory selection (desktop only: system directory
       // dialog + the create_session workspacePath parameter; the web side has no
       // such channel, the UI guards on method existence).
-      setDraftWorkspace: setDraftWorkspace,
-      pickDraftWorkspace: pickDraftWorkspace,
+      setDraftWorkspace,
+      pickDraftWorkspace,
       // Recents-list recorder for the single-entry picker path (the system
       // dialog lane records inside pickDraftWorkspace itself; review #484
       // round-18 M3).
-      rememberDraftWorkspaceRecent: rememberDraftWorkspaceRecent,
+      rememberDraftWorkspaceRecent,
       // Pre-grant notice mode for the chat lane's workspace surfaces (the
       // posture the draft takes once the pick binds; review #484 round-11 M6).
-      boundDraftMode: boundDraftMode,
+      boundDraftMode,
       // Working directory binding query for materialized sessions (bound
       // sessions share the code mode's safety posture; web/remote sessions have
       // no binding concept, stub returns null).
-      getSessionWorkspaceBinding: getSessionWorkspaceBinding,
+      getSessionWorkspaceBinding,
     },
     projects: {
       loadProjects,
@@ -2579,24 +2529,24 @@ function composePlanMarkdown(snapshots) { return pinvouSharedtauriMain().compose
       alignSessionToProject,
     },
     monitor: {
-      startMonitorPolling: startMonitorPolling,
-      stopMonitorPolling: stopMonitorPolling,
-      clearMonitorStats: clearMonitorStats,
+      startMonitorPolling,
+      stopMonitorPolling,
+      clearMonitorStats,
     },
     settings: {
-      setSelectedPet: setSelectedPet,
-      saveSettings: saveSettings,
-      saveSearchSettings: saveSearchSettings,
-      saveSearchSettingsAndRestart: saveSearchSettingsAndRestart,
+      setSelectedPet,
+      saveSettings,
+      saveSearchSettings,
+      saveSearchSettingsAndRestart,
       setGlobalShortcutConfig,
       listBuiltinFeatures,
-      setBuiltinFeatureEnabled: setBuiltinFeatureEnabled,
+      setBuiltinFeatureEnabled,
     },
     feedback: {
-      submitFeedback: submitFeedback,
+      submitFeedback,
     },
     vllm: {
-      discoverLocalVllm: discoverLocalVllm,
+      discoverLocalVllm,
     },
     models: {
       saveModel,
@@ -2612,68 +2562,68 @@ function composePlanMarkdown(snapshots) { return pinvouSharedtauriMain().compose
       probeEndpointModels,
       probeLocalServerKind,
     },
-    interaction: { toggleSuperPerm: toggleSuperPerm,
+    interaction: { toggleSuperPerm,
       // modeState 权威读取（评审 P1 后纳入公开面：main.jsx 从 code 页切回
       // 工作/设计时拉一次实测值，避免 ChatView 挂载后显示旧 modeState）
-    syncModeState: syncModeState,
+    syncModeState,
       // Plan/YOLO
-    acceptPlan: acceptPlan,
-    discardPlan: discardPlan,
-    exitPlanToYolo: exitPlanToYolo,
-    setPlanModeNext: setPlanModeNext,
-    setDraftMode: setDraftMode,
-    setModeLane: setModeLane,
-    refreshModeDefaults: refreshModeDefaults,
+    acceptPlan,
+    discardPlan,
+    exitPlanToYolo,
+    setPlanModeNext,
+    setDraftMode,
+    setModeLane,
+    refreshModeDefaults,
       // One-shot YOLO confirmation gate for bound-workspace sessions.
-    getCodePermissionPrefs: getCodePermissionPrefs,
-    confirmCodeYolo: confirmCodeYolo,
-    setMultiAgentMode: setMultiAgentMode,
-    planStuckReplan: planStuckReplan,
-    planStuckGo: planStuckGo,
+    getCodePermissionPrefs,
+    confirmCodeYolo,
+    setMultiAgentMode,
+    planStuckReplan,
+    planStuckGo,
     // 用户交互
-    submitUserInput: submitUserInput,
-    cancelUserInput: cancelUserInput,
-    summonPinvou: summonPinvou,
-    inspectPinvou: inspectPinvou,
-    resolvePinvouReview: resolvePinvouReview,
-    dismissPinvouReview: dismissPinvouReview,
+    submitUserInput,
+    cancelUserInput,
+    summonPinvou,
+    inspectPinvou,
+    resolvePinvouReview,
+    dismissPinvouReview,
     // 编辑/压缩
-    editLastTurn: editLastTurn,
-    compactNow: compactNow,
+    editLastTurn,
+    compactNow,
     },
-    rendering: { renderMarkdown: renderMarkdown },
+    rendering: { renderMarkdown },
     remoteControl: {
-      startRemoteControl: startRemoteControl,
-      stopRemoteControl: stopRemoteControl,
-      refreshRemoteControlQr: refreshRemoteControlQr,
-      refreshRemoteControlStatus: refreshRemoteControlStatus,
-      revokeRemoteHostWorkspace: revokeRemoteHostWorkspace,
+      startRemoteControl,
+      stopRemoteControl,
+      refreshRemoteControlQr,
+      refreshRemoteControlStatus,
+      revokeRemoteHostWorkspace,
     },
     artifacts: {
-      artifactInfo: artifactInfo,
-      readArtifactText: readArtifactText,
-      writeArtifactText: writeArtifactText,
-      readArtifactImageB64: readArtifactImageB64,
-      readArtifactThumbnail: readArtifactThumbnail,
-      renderArtifactVisual: renderArtifactVisual,
-      openContainingFolder: openContainingFolder,
-      revealSessionFolder: revealSessionFolder,
-      openScheduledTaskFolder: openScheduledTaskFolder,
-      openArtifactExternal: openArtifactExternal,
-      downloadArtifact: downloadArtifact,
-      listDeliverableIndex: listDeliverableIndex,
-      openUserExternalUrl: openUserExternalUrl,
+      artifactInfo,
+      readArtifactText,
+      writeArtifactText,
+      readArtifactImageB64,
+      readArtifactThumbnail,
+      renderArtifactVisual,
+      openContainingFolder,
+      revealSessionFolder,
+      openScheduledTaskFolder,
+      openArtifactExternal,
+      downloadArtifact,
+      listDeliverableIndex,
+      openUserExternalUrl,
     },
     attachments: {
-      addAttachmentByPath: addAttachmentByPath,
-      addPasteImage: addPasteImage,
-      addPasteImageFromClipboard: addPasteImageFromClipboard,
-      removeAttachment: removeAttachment,
-      pickAndAttach: pickAndAttach,
-      uploadDeviceFiles: uploadDeviceFiles,
-      resolveConversationAttachment: resolveConversationAttachment,
-      openConversationAttachment: openConversationAttachment,
-      revealConversationAttachment: revealConversationAttachment,
+      addAttachmentByPath,
+      addPasteImage,
+      addPasteImageFromClipboard,
+      removeAttachment,
+      pickAndAttach,
+      uploadDeviceFiles,
+      resolveConversationAttachment,
+      openConversationAttachment,
+      revealConversationAttachment,
     },
     multiAgent: {
       listSubagentTranscripts: listMultiAgentSubagents,
@@ -2700,36 +2650,36 @@ function composePlanMarkdown(snapshots) { return pinvouSharedtauriMain().compose
       pickFeedbackFiles,
     },
     personas: {
-      loadPersonas: loadPersonas,
-      getPersonas: getPersonas,
+      loadPersonas,
+      getPersonas,
       readPersonaBody: function (id) { return invoke("read_persona_body", { personaId: id }); },
-      equipPersona: equipPersona,
-      unequipPersona: unequipPersona,
-      postCardCreatorIntro: postCardCreatorIntro,
-      createPersona: createPersona,
-      updatePersona: updatePersona,
-      deletePersona: deletePersona,
+      equipPersona,
+      unequipPersona,
+      postCardCreatorIntro,
+      createPersona,
+      updatePersona,
+      deletePersona,
     },
     memory: {
-      loadMemoryOverview: loadMemoryOverview,
-      saveMemoryProfilePatch: saveMemoryProfilePatch,
-      updateMemoryItem: updateMemoryItem,
-      deleteMemoryItem: deleteMemoryItem,
-      confirmMemoryCandidate: confirmMemoryCandidate,
-      ignoreMemoryCandidate: ignoreMemoryCandidate,
-      neverMemoryCandidate: neverMemoryCandidate,
-      organizeMemory: organizeMemory,
-      loadOrganizeHistory: loadOrganizeHistory,
+      loadMemoryOverview,
+      saveMemoryProfilePatch,
+      updateMemoryItem,
+      deleteMemoryItem,
+      confirmMemoryCandidate,
+      ignoreMemoryCandidate,
+      neverMemoryCandidate,
+      organizeMemory,
+      loadOrganizeHistory,
     },
     updater: {
-      checkForUpdate: checkForUpdate,
-      downloadAndInstallUpdate: downloadAndInstallUpdate,
-      cancelUpdate: cancelUpdate,
-      restartApp: restartApp,
+      checkForUpdate,
+      downloadAndInstallUpdate,
+      cancelUpdate,
+      restartApp,
     },
     dependencies: {
-      checkDependencies: checkDependencies,
-      installDependencies: installDependencies,
+      checkDependencies,
+      installDependencies,
     },
   };
 

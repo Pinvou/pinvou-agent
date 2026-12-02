@@ -32,24 +32,6 @@ function pinvouSharedtauriMonitor() {
       if (storedBaseline) monitorBaseline = JSON.parse(storedBaseline);
     } catch { monitorBaseline = null; }
   // ── Monitor ──────────────────────────────────────────────────────
-  // The shared format-utils script is loaded statically; the inline fallbacks
-  // are verbatim copies of its bodies so the monitor never falls back to raw
-  // numbers when the shared script is missing.
-  const PinvouFU = window.PinvouFormatUtils || {};
-  const fmtMiB = PinvouFU.fmtMiB || function (mib) {
-    if (mib == null) return "—";
-    return mib >= 1024 ? (mib / 1024).toFixed(1) + " GB" : mib + " MB";
-  };
-  const fmtKiB = PinvouFU.fmtKiB || function (kib) {
-    if (kib == null) return "—";
-    if (kib >= 1024 * 1024) return (kib / 1024 / 1024).toFixed(1) + " GB";
-    if (kib >= 1024) return (kib / 1024).toFixed(0) + " MB";
-    return kib + " KB";
-  };
-  const fmtDuration = PinvouFU.fmtDuration || function (secs) { return secs == null ? "—" : String(secs); };
-  const fmtTok = PinvouFU.fmtTok || function (n) { return n == null ? "—" : String(n); };
-
-
 function numOr0(x) { return pinvouSharedtauriMonitor().numOr0(x); }
 
   // 用基准点把累计 counter 换算成「自清除以来」的区间值。sp=app 自测(snap.self_perf,
@@ -58,8 +40,6 @@ function numOr0(x) { return pinvouSharedtauriMonitor().numOr0(x); }
   // → 丢弃失效基准，回落到累计值，避免负数。
   // KV 命中率(混合):本地 vLLM 用 /metrics prefix_cache(vllmKvPct);拿不到再用 usage 的
   // cache token 口径(selfKvPct,给云端/D3)。二者都按区间(扣基准)重算。
-function adjustCounters(sp, v) { return pinvouSharedtauriMonitor().adjustCounters(sp, v); }
-
   function clearMonitorBaseline() {
     monitorBaseline = null;
     try { localStorage.removeItem(MONITOR_BASELINE_KEY); } catch { /* ignore when localStorage is unavailable */ }
@@ -100,7 +80,7 @@ function adjustCounters(sp, v) { return pinvouSharedtauriMonitor().adjustCounter
   // toFixed/round and compare exactly. The page clock is driven by
   // MonitorView's local 1s timer and does not depend on any poll-tick marker.
 
-  // eslint-disable-next-line sonarjs/cognitive-complexity -- legacy bridge; refactor tracked separately
+   
   async function pollMonitor() { return pinvouSharedtauriMonitor().pollMonitor(); }
 
 function startMonitorPolling() { return pinvouSharedtauriMonitor().startMonitorPolling(); }

@@ -44,12 +44,14 @@ const ComposerKbSelector = ({
       : ((bs && bs.mountedCollection != null) ? [{ collectionId: bs.mountedCollection, enabled: true }] : []))
     : (mountedIdProp == null ? [] : [{ collectionId: mountedIdProp, enabled: true }]);
   const remoteMountedSource = explicitMountState ? [] : ((bs && Array.isArray(bs.mountedRemoteCollections)) ? bs.mountedRemoteCollections : []);
-  const mountedSource = localMountedSource.map(entry => (typeof entry === 'object' ? { ...entry, source: 'local' } : { collectionId: entry, enabled: true, source: 'local' }))
-    .concat(remoteMountedSource.map(entry => ({ ...entry, source: 'remote' })));
+  const mountedSource = [
+    ...localMountedSource.map(entry => (typeof entry === 'object' ? { ...entry, source: 'local' } : { collectionId: entry, enabled: true, source: 'local' })),
+    ...remoteMountedSource.map(entry => ({ ...entry, source: 'remote' })),
+  ];
   const seenMounted = new Set();
   const mountedEntries = mountedSource.map(entry => {
     const collectionId = typeof entry === 'object'
-      ? (entry.collectionId != null ? entry.collectionId : entry.collection_id)
+      ? (entry.collectionId == null ? entry.collection_id : entry.collectionId)
       : entry;
     const source = entry && entry.source === 'remote' ? 'remote' : 'local';
     const serverId = source === 'remote' ? (entry.serverId || entry.server_id) : null;
@@ -69,7 +71,7 @@ const ComposerKbSelector = ({
     try {
       local = ((await bridge.knowledge.listCollections()) || []).map(c => ({ ...c, key: `local:${c.id}`, source: 'local', serverId: null, serverName: null, ready: true }));
     }
-    catch (e) { setCollections([]); return; }
+    catch { setCollections([]); return; }
     let remoteCollections = [];
     // 显式会话态（原生 Code 车道）当前只实现了本地知识集命令；不要把远程条目
     // 交给它的 onMount/onRemove 回调，否则相同数字 id 可能被当成本地知识集挂错。
@@ -82,17 +84,17 @@ const ComposerKbSelector = ({
           try {
             const list = await invokeTauri('remote_kb_collections', { serverId: server.serverId, includeDeleted: false });
             return (list || []).map(c => ({ ...c, key: `remote:${server.serverId}:${c.id}`, source: 'remote', serverId: server.serverId, serverName: server.name, ready: server.ready && server.online }));
-          } catch (_) { return []; }
+          } catch { return []; }
         }));
         remoteCollections = pages.flat();
-      } catch (_) { /* 远程不可用时不影响本地列表 */ }
+      } catch { /* 远程不可用时不影响本地列表 */ }
     }
-    setCollections(local.concat(remoteCollections));
+    setCollections([...local, ...remoteCollections]);
   };
   const refreshModelStatus = async () => {
     if (!bridge.available || !bridge.knowledge.kbModelStatus) { setModelStatus({ installed: true }); return; } // mock/旧后端不 gate
     try { const m = await bridge.knowledge.kbModelStatus(); setModelStatus(m || { installed: true }); }
-    catch (e) { setModelStatus({ installed: true }); }
+    catch { setModelStatus({ installed: true }); }
   };
   useEffect(() => { refreshModelStatus(); }, []); // eslint-disable-line react-hooks/set-state-in-effect -- fetches KB model status async on mount; all setState calls happen after await
   // 首帧后台加载/下载完成后由 bridge 推送真实进程态，免重开菜单。
@@ -116,11 +118,12 @@ const ComposerKbSelector = ({
     const collection = (collections || []).find(c => c.key === entry.key);
     return collection ? (collection.source === 'remote' ? `${collection.serverName} / ${collection.name}` : collection.name) : ((entry.source === 'remote' ? `${t.remoteKnowledge} / ` : '') + '#' + entry.collectionId);
   });
-  const displayedCollections = (collections || []).concat(
-    mountedEntries
-      .filter(entry => !(collections || []).some(c => c.key === entry.key))
+  const displayedCollections = [
+    ...(collections || []),
+    ...mountedEntries
+      .filter(entry => (collections || []).every(c => c.key !== entry.key))
       .map(entry => ({ id: entry.collectionId, key: entry.key, source: entry.source, serverId: entry.serverId, serverName: entry.source === 'remote' ? t.remoteKnowledge : null, name: '#' + entry.collectionId, docCount: 0, ready: true })),
-  );
+  ];
   const mountedName = mountedEntries.length === 1
     ? mountedNames[0]
     : (mountedEntries.length > 1 ? t.kbMountCount(mountedEntries.length) : null);
@@ -141,8 +144,8 @@ const ComposerKbSelector = ({
   const platformEmbedUnsupported = !!(modelStatus && modelStatus.localEmbedSupported === false);
   const modelBlocked = !platformEmbedUnsupported && (modelMissing || modelNotReady);
   const triggerBlocked = modelBlocked
-    && !mountedEntries.some(entry => entry.source === 'remote')
-    && !(collections || []).some(collection => collection.source === 'remote' && collection.ready !== false);
+    && mountedEntries.every(entry => entry.source !== 'remote')
+    && (collections || []).every(collection => !(collection.source === 'remote' && collection.ready !== false));
   // 平台无本地 embedding（localEmbedSupported=false，如 linux/loongarch64；能力快照
   // 到达前同样按 false 兜底）时，「先去知识库下载」的引导不成立，改用平台不支持说明。
   // 不支持时短路两个分支：该平台上模型永远无法就绪，「仍在加载」会变成永远
@@ -290,9 +293,9 @@ const ComposerModeChip = ({ t, bs, compact, mode: modeProp, busy: busyProp, onSw
   const [open, setOpen] = useState(false);
   const triggerRef = useRef(null);
   // 显式会话态驱动（代码车道）优先；否则读 bridge 聊天 active 的 mode/busy。
-  const ms = modeProp != null ? { mode: modeProp } : ((bs && bs.modeState) || { mode: 'yolo' });
+  const ms = modeProp == null ? ((bs && bs.modeState) || { mode: 'yolo' }) : { mode: modeProp };
   const isPlan = ms.mode === 'plan';
-  const busy = busyProp !== undefined ? busyProp : (bs && bs.busy);
+  const busy = busyProp === undefined ? (bs && bs.busy) : busyProp;
   async function switchTo(target) {
     setOpen(false);
     // 点击已激活模式：无状态变更，早退避免冗余刷新（代码车道 onSwitch 路径

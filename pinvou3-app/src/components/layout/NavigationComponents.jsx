@@ -10,7 +10,7 @@ import { PROJECT_SESSION_DRAG_TYPE } from '../../features/projects/projectGroupi
 // notify (including background streaming tokens); when the props are
 // reference stable (see NAV_ICON_*/NAV_PREFETCH/navNavigateHandlers in
 // main.jsx) the whole nav item can skip the re-render.
-const NavItem = memo(function NavItem({ icon, label, active, unread = false, unreadLabel, unreadTestId = 'scheduled-nav-unread', unreadTone = 'default', unreadText, unreadTextTestId, theme, isSidebarOpen = true, onClick, dragKind, dragging, onPickUp, nativeButton = false, t, onPointerEnter, onFocus }) {
+const NavItem = memo(function NavItem({ icon, label, active, unread = false, unreadLabel, unreadTestId = 'scheduled-nav-unread', unreadTone = 'default', unreadText, unreadTextTestId, isSidebarOpen = true, onClick, dragKind, dragging, onPickUp, nativeButton = false, t, onPointerEnter, onFocus }) {
       const drag = useLongPressDrag(dragKind, onPickUp);
       const dragProps = dragKind ? drag.handlers : {};
       const clickH = dragKind ? drag.guardClick(onClick) : onClick;
@@ -23,7 +23,7 @@ const NavItem = memo(function NavItem({ icon, label, active, unread = false, unr
           onFocus={onFocus}
           {...dragProps}
           data-nav={dragKind || undefined}
-          title={!isSidebarOpen ? label : ""}
+          title={isSidebarOpen ? "" : label}
           style={dragging ? { opacity: 0.4 } : undefined}
           className={`group border-0 text-left flex items-center cursor-pointer text-[15px] font-medium transition-all overflow-hidden select-none
           ${isSidebarOpen ? 'px-4 py-2 max-sm:px-3 max-sm:py-2 rounded-full w-full' : 'w-10 h-10 justify-center rounded-full mx-auto shrink-0'}

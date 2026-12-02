@@ -22,7 +22,7 @@ import {
   SCHEDULED_TASK_UPDATE_TOOL,
 } from './scheduled-task-tool-logic.js';
 
-import { ArtifactCard, DiffView, GrepView, ListDirView, OutputError, OutputPre, ReceiptBlock, ShellTextView, ShellView, StockQuoteCard, TODO_TOOLS, TodoView, WeatherCard, isQuietTool, isReceipt, isStockQuoteTool, isWeatherTool, looksDiff, outBox, parseReceipt, toolBasename, toolSummary, tryParseJson, tryTailJson } from './tool-common.jsx';
+import { DiffView, GrepView, ListDirView, OutputError, OutputPre, ReceiptBlock, ShellTextView, ShellView, StockQuoteCard, TODO_TOOLS, TodoView, WeatherCard, isQuietTool, isReceipt, isStockQuoteTool, isWeatherTool, looksDiff, toolSummary, tryParseJson, tryTailJson } from './tool-common.jsx';
 
 // P1-C：专家卡是桌面能力。Web 构建没有 multiAgent bridge（capability 关闭），
 // 强行渲染专家卡会吞掉原生 agent 工具的输出、点开只得空面板——capability
@@ -263,14 +263,14 @@ const ToolOutput = ({ item, t }) => {
           const findVal = (obj, keyword) => {
             for (const k of Object.keys(obj)) {
               // eslint-disable-next-line unicorn/prefer-number-coercion -- market fields may carry unit suffixes; keep the permissive parseFloat like the price field below
-              if (k.includes(keyword)) return parseFloat(obj[k]);
+              if (k.includes(keyword)) return Number.parseFloat(obj[k]);
             }
             return undefined; // eslint-disable-line unicorn/no-useless-undefined -- the consumer depends on undefined fallback semantics
           };
           const mapped = {
             name: d['股票简称'] || '--',
             code: (d['股票代码'] || '').replace(/\.\w+$/, ''),
-            price: parseFloat(d['最新价']), // eslint-disable-line unicorn/prefer-number-coercion -- quote fields may carry unit characters; keep parseFloat's lenient parsing
+            price: Number.parseFloat(d['最新价']), // eslint-disable-line unicorn/prefer-number-coercion -- quote fields may carry unit characters; keep parseFloat's lenient parsing
             changePercent: findVal(d, '涨跌幅'),
             open: findVal(d, '开盘价'),
             high: findVal(d, '最高价'),
@@ -296,14 +296,14 @@ const ToolOutput = ({ item, t }) => {
           return <div className="space-y-1 text-xs">
             {result.message ? <div>{String(result.message)}</div> : null}
             {files.map(path => <div key={path} className="font-mono break-all">{path}</div>)}
-            {(result.files_applied != null || result.hunks_applied != null) ? <div className="text-[#757575] dark:text-[#8E8E8E]">
+            {(result.files_applied == null && result.hunks_applied == null) ? null : <div className="text-[#757575] dark:text-[#8E8E8E]">
               files {result.files_applied ?? files.length} · hunks {result.hunks_applied ?? 0}
-            </div> : null}
+            </div>}
           </div>;
         }
       }
       else if ((item.name === 'File' && ['write', 'edit'].includes(item.args?.action)) || ['edit', 'write', 'edit_file', 'write_file'].includes(item.name)) { if (looksDiff(out)) return <DiffView text={out} t={t} />; }
-      else if (TODO_TOOLS.indexOf(item.name) >= 0) { const v = tryTailJson(out); if (v && Array.isArray(v.items)) return <TodoView snap={v} t={t} />; }
+      else if (TODO_TOOLS.includes(item.name)) { const v = tryTailJson(out); if (v && Array.isArray(v.items)) return <TodoView snap={v} t={t} />; }
       return <OutputPre text={out} />;
     };
 
@@ -377,14 +377,14 @@ const ToolOutput = ({ item, t }) => {
           : 'text-[#C5221F] dark:text-[#F28B82]';
 
       const statusText = isRunning ? t.toolRunning
-        : (item.exitCode != null ? `${isDone ? t.toolDone : t.toolFailed} · exit ${item.exitCode}` : (isDone ? t.toolDone : t.toolFailed));
+        : (item.exitCode == null ? (isDone ? t.toolDone : t.toolFailed) : `${isDone ? t.toolDone : t.toolFailed} · exit ${item.exitCode}`);
       const timelineStatusText = isRunning
         ? t.uiToolRender.running
-        : item.exitCode != null
-          ? `${isDone ? t.uiToolRender.done : t.uiToolRender.failed} · exit ${item.exitCode}`
-          : isDone
+        : item.exitCode == null
+          ? isDone
             ? t.uiToolRender.done
-            : t.uiToolRender.failed;
+            : t.uiToolRender.failed
+          : `${isDone ? t.uiToolRender.done : t.uiToolRender.failed} · exit ${item.exitCode}`;
       const mutedColor = 'text-[#757575] dark:text-[#8E8E8E]';
       const cancelBackground = (event) => {
         event.stopPropagation();
@@ -405,9 +405,9 @@ const ToolOutput = ({ item, t }) => {
 
       const detail = expanded ? (
         <div className={`${isTimeline ? 'px-3 pb-3' : 'px-4 pb-3'} border-t border-black/5 dark:border-white/5`}>
-          {item.output != null
-            ? <div className="mt-2"><ToolOutput item={item} t={t} /></div>
-            : null}
+          {item.output == null
+            ? null
+            : <div className="mt-2"><ToolOutput item={item} t={t} /></div>}
         </div>
       ) : null;
 
@@ -417,7 +417,8 @@ const ToolOutput = ({ item, t }) => {
           : isRunning
             ? 'text-blue-500 bg-blue-500/10'
             : 'text-gray-500 bg-black/[0.04] dark:bg-white/[0.06]';
-        const meta = `${summary ? `${summary} · ` : ''}${timelineStatusText}`;
+        const summaryPrefix = summary ? `${summary} · ` : '';
+        const meta = `${summaryPrefix}${timelineStatusText}`;
         const toggleExpanded = () => setExpanded(value => !value);
         return (
           <div
@@ -474,7 +475,7 @@ const ToolOutput = ({ item, t }) => {
               aria-expanded={expanded}
               className={`flex items-center gap-2 px-2 py-1 rounded-[8px] cursor-pointer hover:bg-[#E8EDF2] dark:hover:bg-[#282A2C]`}
               onClick={() => setExpanded(!expanded)}
-              onKeyDown={(event) => { if (event.target !== event.currentTarget) return; if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); setExpanded(!expanded); } }}
+              onKeyDown={(event) => { if (event.target !== event.currentTarget) { return; } if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); setExpanded(!expanded); } }}
             >
               <Wrench size={12} className={iconColor} />
               <span className={`text-[12px] ${mutedColor}`}>{item.name}</span>
@@ -501,7 +502,7 @@ const ToolOutput = ({ item, t }) => {
             aria-expanded={expanded}
             className={`flex items-center gap-3 px-4 py-3 cursor-pointer hover:bg-[#E8EDF2] dark:hover:bg-[#282A2C]`}
             onClick={() => setExpanded(!expanded)}
-            onKeyDown={(event) => { if (event.target !== event.currentTarget) return; if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); setExpanded(!expanded); } }}
+            onKeyDown={(event) => { if (event.target !== event.currentTarget) { return; } if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); setExpanded(!expanded); } }}
           >
             <Wrench size={14} className={statusColor} />
             <span className={`text-[13px] font-medium text-[#1F1F1F] dark:text-[#E3E3E3]`}>
@@ -558,12 +559,12 @@ const ToolOutput = ({ item, t }) => {
       return (
         <div className={cardBoxCls('border-[#0B57D0]/20 dark:border-[#A8C7FA]/30')}>
           <div className={`text-[14px] font-semibold mb-3 text-[#1F1F1F] dark:text-[#E3E3E3]`}>{t.planReady}</div>
-          {(!item.plan && !item.todos)
-            ? <div className={`text-[13px] text-[#444746] dark:text-[#C4C7C5]`}>{t.planEmpty}</div>
-            : <>
+          {(item.plan || item.todos)
+            ? <>
                 <PlanLayer label={t.planLabel} explanation={item.plan && item.plan.explanation} items={item.plan && item.plan.items} field="step" />
                 <PlanLayer label={t.planTodos} items={item.todos && item.todos.items} field="content" />
-              </>}
+              </>
+            : <div className={`text-[13px] text-[#444746] dark:text-[#C4C7C5]`}>{t.planEmpty}</div>}
           <div className={`h-px my-3 bg-black/10 dark:bg-white/10`}></div>
           {active ? (
             <div className="flex items-center gap-2 flex-wrap">
@@ -694,9 +695,9 @@ const ToolOutput = ({ item, t }) => {
           otherAnswerLabel={t.uiToolRender.other}
           inputPlaceholder={t.uiConversation.inputPlaceholder}
           onSubmit={submit}
-          onCancel={!item.resolved && !webReadOnly
-            ? () => bridge.interaction.cancelUserInput(item.id, item.toolCallId)
-            : undefined}
+          onCancel={item.resolved || webReadOnly
+            ? undefined
+            : () => bridge.interaction.cancelUserInput(item.id, item.toolCallId)}
         />
       );
     };

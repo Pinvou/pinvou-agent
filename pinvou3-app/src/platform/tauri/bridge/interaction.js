@@ -54,7 +54,7 @@ async function refreshSuperPerm() { return pinvouSharedtauriInteraction().refres
       return { ok: state.superPermEnabled === target, enabled: state.superPermEnabled };
     } catch (e) {
       addSystemItem("⚠️ " + e);
-      try { state.superPermEnabled = !!(await invoke("get_super_permission_status")); } catch (e2) {}
+      try { state.superPermEnabled = !!(await invoke("get_super_permission_status")); } catch { /* no-op by design; see surrounding context */ }
       notify();
       return { ok: false, enabled: state.superPermEnabled, error: String(e) };
     }
@@ -94,7 +94,7 @@ async function refreshSuperPerm() { return pinvouSharedtauriInteraction().refres
         return;
       }
       state.modeState = { mode: ms.mode || "yolo", multiAgent: !!ms.multi_agent };
-    } catch (e) {
+    } catch {
       if ((modeStateEpochs[sid] || 0) !== epoch) return;
       if (state.activeSessionId !== sid) return;
       state.modeState = { mode: "yolo", multiAgent: false };
@@ -109,7 +109,7 @@ async function refreshSuperPerm() { return pinvouSharedtauriInteraction().refres
     try {
       const defaults = await invoke("get_mode_defaults");
       if (defaults) state.modeDefaults = defaults;
-    } catch (e) { /* 读取失败保留旧值/缺省，不打扰交互 */ }
+    } catch { /* 读取失败保留旧值/缺省，不打扰交互 */ }
     if (!state.activeSessionId) {
       state.modeState = currentDraftModeState();
       notify();
@@ -130,7 +130,7 @@ function setModeLane(lane) { return pinvouSharedtauriInteraction().setModeLane(l
     // current lane (two lanes, work/code; design was merged into work, #428).
     const lane = boundDraft || state.modeLane === "code" ? "code" : "work";
     try {
-      const defaults = await invoke("set_mode_default", { lane: lane, mode: target });
+      const defaults = await invoke("set_mode_default", { lane, mode: target });
       if (defaults) state.modeDefaults = defaults;
       if (boundDraft) state.pendingDraftMode = target;
       if (!state.activeSessionId) {
@@ -163,14 +163,14 @@ function setModeLane(lane) { return pinvouSharedtauriInteraction().setModeLane(l
   // ── 卡片动作辅助 ─────────────────────────────────────────────────
 function patchItemById(id, patch) { return pinvouSharedtauriInteraction().patchItemById(id, patch); }
   function pushUserEcho(text, persist) {
-    const item = { type: "user", text: text, time: timeStr() };
+    const item = { type: "user", text, time: timeStr() };
     addChatItem(item);
     let message = null;
     if (persist) {
-      message = { role: "user", content: [{ type: "text", text: text }] };
+      message = { role: "user", content: [{ type: "text", text }] };
       state.messages.push(message);
     }
-    return { item: item, message: message };
+    return { item, message };
   }
 
   // ── Per-session UI 路由 ─────────────────────────────────────────
@@ -242,8 +242,8 @@ function isActionablePlanCard(sid, itemId, planId) { return pinvouSharedtauriInt
       applyAuthoritativeModeState(sid, st);
     } catch (e) {
       const errorText = String(e && e.message ? e.message : e || "");
-      const concurrentTurn = errorText.indexOf("session_turn_in_progress") >= 0;
-      const planNotActive = errorText.indexOf("plan_not_active") >= 0;
+      const concurrentTurn = errorText.includes("session_turn_in_progress");
+      const planNotActive = errorText.includes("plan_not_active");
       if (planBuffer) planBuffer.localTurnOwned = false;
       if (itemId) patchItemByIdFor(sid, itemId, planNotActive
         ? { cardState: "frozen", statusLabel: bt("planHistorical"), resolved: true }
@@ -262,7 +262,7 @@ function isActionablePlanCard(sid, itemId, planId) { return pinvouSharedtauriInt
       try {
         const currentMode = await invoke("get_mode_state", { sessionId: sid });
         applyAuthoritativeModeState(sid, currentMode);
-      } catch (_) {}
+      } catch { /* no-op by design; see surrounding context */ }
       addSystemItemFor(sid, bt("acceptPlanFailed") + e);
     }
     notify();
@@ -366,7 +366,7 @@ async function submitUserInput(itemId, toolCallId, answers, questions) { return 
   async function cancelUserInput(itemId, toolCallId) {
     const sid = state.activeSessionId;
     if (!sid) return;
-    try { await invoke("cancel_user_input", { toolCallId: toolCallId, sessionId: sid }); } catch (_) {}
+    try { await invoke("cancel_user_input", { toolCallId, sessionId: sid }); } catch { /* no-op by design; see surrounding context */ }
     patchItemByIdFor(sid, itemId, { resolved: true, cardState: "cancelled" });
     notify();
   }
@@ -401,8 +401,8 @@ async function submitUserInput(itemId, toolCallId, answers, questions) { return 
     // 失败回滚快照（与 web bridge 的 editLastTurn 对齐）：await 期间可能
     // 切走，恢复必须定向回 sid 的 buffer，不能直接改全局显示。
     const previous = {
-      messages: state.messages.slice(),
-      chatItems: state.chatItems.slice(),
+      messages: [...state.messages],
+      chatItems: [...state.chatItems],
       busy: state.busy,
       thinking: Object.assign({}, state.thinking),
       currentStreamText: context.currentStreamText,
