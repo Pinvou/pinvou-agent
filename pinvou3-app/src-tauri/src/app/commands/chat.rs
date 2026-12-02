@@ -339,6 +339,10 @@ pub(crate) async fn chat_with_reservation(
         let checkpoint_label = super::sessions::strip_session_mention_block(&display_content)
             .trim()
             .to_string();
+        let reconcile_gates = super::checkpoints::ReconcileGates {
+            compaction_in_flight: pool.is_compaction_in_flight(&sid),
+            pools: Some((&pool, &acp_pool)),
+        };
         created_snapshot_id = super::checkpoints::create_turn_checkpoint(
             store,
             &sid,
@@ -346,6 +350,7 @@ pub(crate) async fn chat_with_reservation(
             roots.execution.clone(),
             checkpoint_label,
             "chat",
+            reconcile_gates,
         )
         .await;
     }
