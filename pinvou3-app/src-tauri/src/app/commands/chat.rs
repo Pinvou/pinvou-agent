@@ -47,7 +47,7 @@ pub async fn chat(
     acp_pool: State<'_, crate::features::codex_acp::AcpPool>,
     store: State<'_, SessionStore>,
     app: AppHandle,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     let trimmed = message.trim();
     if trimmed.is_empty() && attachments.as_ref().is_none_or(|a| a.is_empty()) {
         return Err("empty message".to_string());
@@ -61,6 +61,9 @@ pub async fn chat(
     let reservation = pool
         .reserve_turn(&sid)
         .map_err(|error| format!("reserve chat turn: {error:#}"))?;
+    let turn_generation = expected_mode
+        .and_then(|_| reservation.turn_generation())
+        .map(|generation| generation.to_string());
     chat_with_reservation(
         message,
         attachments,
@@ -72,7 +75,8 @@ pub async fn chat(
         &store,
         &app,
     )
-    .await
+    .await?;
+    Ok(turn_generation)
 }
 
 /// Complete a turn after its session was atomically reserved. Web access uses
@@ -490,6 +494,7 @@ const STEER_CHAT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2
 pub async fn steer_chat(
     session_id: Option<String>,
     content: String,
+    expected_turn_generation: Option<String>,
     pool: State<'_, EnginePool>,
     store: State<'_, SessionStore>,
 ) -> Result<String, String> {
@@ -501,8 +506,15 @@ pub async fn steer_chat(
         return Err("empty steer content".to_string());
     }
     let sid = require_active_sid(session_id, &store)?;
-    tokio::time::timeout(STEER_CHAT_TIMEOUT, pool.steer(&sid, content))
-        .await
+    let expected_turn_generation = expected_turn_generation
+        .map(|generation| generation.parse::<u64>())
+        .transpose()
+        .map_err(|_| "invalid turn generation".to_string())?;
+    tokio::time::timeout(
+        STEER_CHAT_TIMEOUT,
+        pool.steer_for_turn(&sid, content, expected_turn_generation),
+    )
+    .await
         .map_err(|_| {
             // Same outcome style as the foundation's own bounded failure
             // ("steer target changed while waiting for channel capacity"):

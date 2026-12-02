@@ -406,7 +406,7 @@ function rebuiltQueuedMetaPayload(item, userText) { return pinvouSharedtauriChat
       ? invoke("chat", { message: text, attachments: attachmentsPayload, sessionId: sid, restrictTools: !!restrictTools, expectedMode })
       : Promise.reject(new Error("session_mode_changed"));
     return submission
-      .then(function () {
+      .then(function (turnGeneration) {
         // 新一轮已被后端受理：会话中未提交的「打开」（pending enable）自此进入
         // 上下文并锁死（ComposerToolMenu 监听）。bridge 层不反向依赖 features，
         // 与 chat-events.js 的 pinvou:tools-changed 一样内联派发。
@@ -417,6 +417,7 @@ function rebuiltQueuedMetaPayload(item, userText) { return pinvouSharedtauriChat
         if (turnOwnerBuffer?.localTurnAdmission === admission) {
           turnOwnerBuffer.deferredRemoteUserEvent = null;
           admission.mode = expectedMode;
+          admission.generation = turnGeneration;
         }
         if (meta && meta.pinvouScene) {
           runSyncOnSession(sid, function () {
@@ -500,7 +501,7 @@ function rebuiltQueuedMetaPayload(item, userText) { return pinvouSharedtauriChat
           });
         });
         notify();
-        if (errorText === "session_mode_changed" && state.activeSessionId === sid) {
+        if (!fromQueue && errorText === "session_mode_changed" && state.activeSessionId === sid) {
           await context.refreshActiveMode();
         }
         if (surfaceFailure) throw err;
@@ -548,6 +549,7 @@ function rebuiltQueuedMetaPayload(item, userText) { return pinvouSharedtauriChat
         if (!retryQueue) return;
         retryQueue.unshift(item);
         notify();
+        if (item.modeChanged && sid === state.activeSessionId) void context.refreshActiveMode();
       });
   }
 
@@ -864,8 +866,10 @@ function restoreUiTurnState(consumed) { return pinvouSharedtauriChatN31666().res
           !queuedMetaNeedsAdmission(meta);
         // Composer sends only steer a local turn admitted in the same mode.
         // If the mode changed or the active turn is unverified, use normal admission.
+        const admission = activeTurnBuffer?.localTurnAdmission;
+        const turnGeneration = admission?.generation;
         const modeMatchesTurn = composerMode === undefined ||
-          (expectedMode !== null && activeTurnBuffer?.localTurnOwned && activeTurnBuffer.localTurnAdmission?.mode === expectedMode);
+          (admission?.mode === expectedMode && typeof turnGeneration === "string");
         if (!steerEligible || !modeMatchesTurn) {
           queuePrepared(steerPreparation);
           return;
@@ -911,7 +915,7 @@ function restoreUiTurnState(consumed) { return pinvouSharedtauriChatN31666().res
         // notify() throw ("Subscription state only supports arrays and plain
         // objects") and froze the whole streaming UI until the chip left the
         // queue at settlement.
-        rememberSteerSettlement(sid, queuedItem.id, steer(sid, steerText).then(
+        rememberSteerSettlement(sid, queuedItem.id, steer(sid, steerText, composerMode === undefined ? undefined : turnGeneration).then(
           function (steerId) {
             onSteerBackfill(queuedItem, sid, steerId);
             return { ok: true, steerId: steerId == null ? null : String(steerId) };
@@ -1018,8 +1022,10 @@ function prefillComposer(text, append) { return pinvouSharedtauriChat().prefillC
       removed.attachments.forEach(discardManagedAttachment);
     }
     state.queued = state.queued.filter(function (q) { return q.id !== id; });
-    if (removed && removed.steered) withdrawSteerChip(state.activeSessionId, removed);
+    const sid = state.activeSessionId;
+    if (removed && removed.steered) withdrawSteerChip(sid, removed);
     notify();
+    if (removed?.modeChanged) flushQueued(sid);
   }
 
   function queuedItemIndex(queue, queuedId) {
@@ -1284,7 +1290,7 @@ function persistPinvouReviews() { return pinvouSharedtauriChat().persistPinvouRe
   // success and rejects when the session does not exist or the engine is not
   // running. Plain sends while busy go through here (see sendMessage);
   // remote control and other hosts may use it too.
-  async function steer(sid, content) {
+  async function steer(sid, content, expectedTurnGeneration) {
     safeConsoleInfo("[pinvou3][chat-ui] steer start", { sid, len: (content || "").length });
     // The backend bounds this invoke itself (STEER_CHAT_TIMEOUT, 20s in
     // app/commands/chat.rs): a wedged engine fails the invoke with the
@@ -1293,7 +1299,9 @@ function persistPinvouReviews() { return pinvouSharedtauriChat().persistPinvouRe
     // the case the backend bound cannot see (engine accepted the steer,
     // then wedged before the chip resolves) and goes to the catch-side
     // failure recovery (remove chip, restore composer).
-    const invokePromise = invoke("steer_chat", { sessionId: sid, content: String(content || "") });
+    const payload = { sessionId: sid, content: String(content || "") };
+    if (expectedTurnGeneration !== undefined) payload.expectedTurnGeneration = expectedTurnGeneration;
+    const invokePromise = invoke("steer_chat", payload);
     let timeoutId = null;
     let timedOut = false;
     const timeout = new Promise(function (_, reject) {
