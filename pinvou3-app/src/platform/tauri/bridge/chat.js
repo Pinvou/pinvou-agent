@@ -703,11 +703,11 @@ function pinvouSharedtauriChatN31666() {
     // must not be admitted into whichever session is active now.
     if (voiceOwner && ((state.activeSessionId || null) !== voiceOwner.sessionId
       || (!voiceOwner.sessionId && Number(state.draftEpoch || 0) !== voiceOwner.draftEpoch))) return false;
-    const expectedMode = composerMode === undefined ? sessionMode(state.activeSessionId) : composerMode;
+    const expectedMode = composerMode === undefined ? state.modeState?.mode : composerMode;
     text = (text || "").trim();
     const readyAttachments = state.attachments.filter(function (a) { return a.status === "ready" && a.result; });
     if (!text && readyAttachments.length === 0) return false;
-    if (expectedMode !== "plan" && expectedMode !== "yolo") {
+    if (expectedMode !== undefined && expectedMode !== "plan" && expectedMode !== "yolo") {
       addSystemItem("⚠️ " + bt("sessionModeChanged"), { turnErrorNotice: true });
       await context.refreshActiveMode();
       throw new Error("session_mode_changed");

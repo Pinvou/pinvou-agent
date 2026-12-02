@@ -278,13 +278,8 @@ const expectedProtocolHashes = {
   // recomputations are combined below. Re-verified on the usage-meter
   // occupancy fix rebased on top: the per-request context_input_tokens
   // consumption rides in the shared payload body, so no lane signature moved.
-  // Recomputed for this PR's recovery integration (now merged with main):
-  // recovery metadata settles at chat:done and notifies after transient
-  // updates; the transient error listener routes detached child recovery
-  // without claiming a foreground turn. Event names and payload shapes stay
-  // the same; recomputed again onto d588c5a4 for the rebase.
-  chat: 'a69dfe8d4e2f77ec0b42eeb33729a2cd101162e4633bd30ebc06f2202abfa3a8',
-
+  // Chat sends may pin the displayed mode; native steer may pin its originating turn.
+  chat: 'cc2f8e63f2466c7094af5e279534d9b28cb45829f8f837b9e718e5102b6b40ef',
   // Recomputed for the shared-helper dedup (see batch note above).
   dependencies: 'bcc3fb2ec60c5e80df5ac86bc8b4e14c810aa449d5ee5f4e3bc8ab1f32ffdff3',
   // Recomputed for #445 round-8: exitPlanToYolo accepts an explicit target
