@@ -33,6 +33,7 @@ import subprocess
 import sys
 import tempfile
 import zipfile
+from types import SimpleNamespace
 from unittest.mock import patch
 
 # ── 所有产物落到临时目录,别污染真实 ~/.pinvou3 ──────────────────────────
@@ -139,6 +140,43 @@ def test_configured_output_directory_unavailable():
         assert result.get("ok") is False, result
         assert "产物目录" in result.get("error", ""), result
         assert os.listdir(root) == ["artifacts"], "不得改写到会话之外"
+
+
+@case("3b-2. 配置的产物目录为相对路径时拒绝且不落进程目录")
+def test_relative_configured_directory_is_rejected():
+    with tempfile.TemporaryDirectory(dir=_TMP) as scratch:
+        cwd = os.getcwd()
+        os.chdir(scratch)
+        try:
+            with patch.object(server, "_session_artifacts_dir", os.path.join("rel", "sess", "artifacts")):
+                result = server.make_pptx(slides=[{"layout": "cover", "title": "相对路径"}])
+        finally:
+            os.chdir(cwd)
+        assert result.get("ok") is False, result
+        assert "产物目录" in result.get("error", ""), result
+        assert os.listdir(scratch) == [], "相对路径配置不得在进程当前目录建目录或落盘"
+
+
+@case("3b-3. 产物已发布后清理阶段失败仍报成功")
+def test_stage_cleanup_failure_after_publish_still_reports_success():
+    with tempfile.TemporaryDirectory(dir=_TMP) as root:
+        destination = os.path.join(root, "sessions", "controlled-session", "artifacts")
+        real_tempdir = tempfile.TemporaryDirectory
+
+        class FlakyCleanup(real_tempdir):
+            def __exit__(self, *args):
+                raise OSError("fixture cleanup failure")
+
+        def render_ok(_spec, path):
+            with open(path, "wb") as f:
+                f.write(b"not a real package, publish-path only")
+
+        with patch.object(server, "tempfile", SimpleNamespace(TemporaryDirectory=FlakyCleanup)):
+            with patch.object(server, "_session_artifacts_dir", destination):
+                with patch.object(server, "render", side_effect=render_ok):
+                    result = server.make_pptx(slides=[{"layout": "cover", "title": "清理失败"}])
+        assert result.get("ok") is True, result
+        assert os.path.isfile(result["path"]), result
 
 
 @case("3c. 渲染写入部分文件后失败，不登记半成品")

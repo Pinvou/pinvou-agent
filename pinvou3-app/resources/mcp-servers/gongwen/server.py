@@ -303,12 +303,21 @@ def make_gongwen(filename=None, **fields):
             gbt9704_styles.render_gongwen(d, out)
         else:
             # Remote capture inventories direct files. A partial render must
-            # never appear in that inventory.
-            with tempfile.TemporaryDirectory(prefix=".gongwen-", dir=directory) as stage:
-                pending = os.path.join(stage, "document.docx")
-                gbt9704_styles.render_gongwen(d, pending)
-                out = _unique_path(directory, fname)
-                os.replace(pending, out)
+            # never appear in that inventory. A stage-cleanup failure after
+            # os.replace (scanner/indexer holding the fresh temp) must not
+            # flip an already published document into a reported failure and
+            # a colliding retry.
+            published = False
+            try:
+                with tempfile.TemporaryDirectory(prefix=".gongwen-", dir=directory) as stage:
+                    pending = os.path.join(stage, "document.docx")
+                    gbt9704_styles.render_gongwen(d, pending)
+                    out = _unique_path(directory, fname)
+                    os.replace(pending, out)
+                    published = True
+            except Exception:
+                if not published:
+                    raise
     except Exception as e:
         return {"ok": False, "error": "套版渲染失败:%s" % e}
     return {"ok": True, "path": out, "文种": d.get("文种"), "validate": v,
