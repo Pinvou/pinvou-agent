@@ -7,30 +7,9 @@
     "enabled": true,
     "rules": {
       "recommended": false,
-      "a11y": {
-        "recommended": true,
-        "noLabelWithoutControl": "warn",
-        "noStaticElementInteractions": "warn",
-        "noSvgWithoutTitle": "warn",
-        "noAutofocus": "warn",
-        "useAriaPropsForRole": "warn",
-        "useAriaPropsSupportedByRole": "warn",
-        "useFocusableInteractive": "warn",
-        "useButtonType": "warn",
-        "useKeyWithClickEvents": "warn",
-        "useSemanticElements": "warn"
-      },
-      "correctness": {
-        "recommended": true,
-        "noInnerDeclarations": "warn"
-      },
-      "suspicious": {
-        "recommended": true,
-        "noAssignInExpressions": "warn",
-        "noControlCharactersInRegex": "warn",
-        "noRedeclare": "warn",
-        "useIterableCallbackReturn": "warn"
-      }
+      "a11y": { "recommended": true },
+      "correctness": { "recommended": true },
+      "suspicious": { "recommended": true }
     }
   },
   "formatter": { "enabled": false },
