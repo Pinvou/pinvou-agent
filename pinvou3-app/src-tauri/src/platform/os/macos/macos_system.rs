@@ -213,23 +213,31 @@ pub fn libreoffice_open_fallback_needed(_path: &Path) -> bool {
     false
 }
 
-/// Headless LibreOffice 转换的字体枚举环境（`FONTCONFIG_FILE` → 适配器生成的
-/// 自包含配置）。macOS 上 soffice 携带的 fontconfig 以 `/usr/local/etc/fonts`
-/// 为编译期默认配置路径，标准 Homebrew/官网安装下该目录不存在 → fontconfig
-/// 回退到内置空配置：没有任何字体目录 → soffice 只看得到自带西文字体，
-/// office→PDF 逐页 PNG 预览里 CJK 字形整段丢失（文本层仍在但页面空白）。
-/// 这里把系统字体目录（含三代按需资产目录——Big Sur=Font6、Monterey…Sequoia
-/// =Font7（苹方自 Sequoia 起按需资产化）、Tahoe 26+=Font8；缺失目录被
-/// fontconfig 静默跳过，全代际列出零成本）写进一份自包含配置，经
-/// `FONTCONFIG_FILE` 注入每次 soffice 调用（注入是有意覆盖环境里已有的
-/// `FONTCONFIG_FILE`：应用进程不存在有意义的继承选择，适配器配置是自愈的
-/// 权威版本；技能脚本一侧则尊重现值不覆盖，见 NOTICE-wecom.md 台账）；
-/// 缓存目录收敛到
-/// `~/.pinvou3/cache/fontconfig`（跨运行复用字体扫描缓存）。写入失败时返回
-/// 空 Vec——退化为既有行为（转换仍成功、只是字体缺失），预览链路不因配置
-/// 失败而报错，但退化必须留痕（eprintln，release 构建无 logger 时的平台层
-/// 既有落点）。Linux（发行版 fontconfig 自带 /etc/fonts）与 Windows
-/// （LibreOffice 走系统 DirectWrite/GDI 枚举）返回空。
+/// Font enumeration environment for headless LibreOffice conversions
+/// (`FONTCONFIG_FILE` → the adapter-generated self-contained config). On
+/// macOS soffice ships a fontconfig whose compiled-in default config path is
+/// `/usr/local/etc/fonts`; that directory does not exist for standard
+/// Homebrew/official installs, so fontconfig falls back to an empty built-in
+/// configuration with no font directories at all — soffice sees only its
+/// bundled Latin set, and CJK glyphs are dropped wholesale from office→PDF
+/// exports (the text layer survives, the pages render blank). This writes a
+/// self-contained config listing the system font directories (including
+/// three generations of on-demand asset dirs — Big Sur=Font6,
+/// Monterey..Sequoia=Font7 (PingFang became an on-demand asset in Sequoia),
+/// Tahoe 26+=Font8; missing dirs are silently skipped by fontconfig, so
+/// listing every era costs nothing) and injects it via `FONTCONFIG_FILE` on
+/// every soffice call. The injection deliberately overrides any ambient
+/// `FONTCONFIG_FILE`: an app process has no meaningful inherited choice and
+/// the adapter config is the self-healing authoritative copy (the bundled
+/// skill script instead respects a pre-set value; see the NOTICE-wecom.md
+/// ledger). The cache dir converges on `~/.pinvou3/cache/fontconfig` (font
+/// scan caches reused across runs). On write failure this returns an empty
+/// Vec — degrading to the pre-fix behavior (the conversion still succeeds,
+/// only fonts are missing; the preview lane must not error out over a
+/// config failure) — but the degrade must leave a trace (eprintln, the
+/// established platform-layer fallback for release builds without a
+/// logger). Linux (distro fontconfig ships /etc/fonts) and Windows
+/// (LibreOffice enumerates via the system DirectWrite/GDI) return empty.
 pub fn libreoffice_fontconfig_env() -> Vec<(String, String)> {
     let config_path = crate::platform::paths::libreoffice_fontconfig_config();
     match ensure_libreoffice_fontconfig_config(&config_path) {
@@ -247,21 +255,31 @@ pub fn libreoffice_fontconfig_env() -> Vec<(String, String)> {
     }
 }
 
-/// 生成（或按需刷新）fontconfig 配置并确保缓存目录存在；失败返回携带失败
-/// 阶段与 io 原因的 `Err`（退化 eprintln 带上可诊断的错误——ENOSPC/EACCES/
-/// EISDIR 在现场日志里可区分，对齐 posix.rs 的平台层错误透传口径）。
-/// 仅在内容变化时重写：读取前先做常规文件门控（FIFO/设备等特殊文件会让无
-/// 门控的 read 直接阻塞——命令构建期在转换超时窗外，卡死的是调用线程本身；
-/// 非常规文件一律视为漂移，rename 会整体替换该目录项，异常状态自愈）。
-/// 临时文件名混入 pid + 进程内单调序号 + 纳秒时间戳：同进程两个转换线程的
-/// 时钟读数可能落在同一纳秒（热缓存加线程调度抖动，仓库在 paths.rs 的
-/// `unique_suffix` 与 scheduled/tasks.rs 的 temp_home 已为同类碰撞引入进程内
-/// 计数器，此处沿用同一经验），纯 pid+时间戳命名会让后者截断重写前者的临时
-/// 文件、前者的 rename 落空成伪失败。写入走同目录临时文件 + 原子 rename——并发 soffice 转换的读者要么看到旧完整版、
-/// 要么新完整版，不会读到半截配置；任一步失败尽力清理临时文件，缓存目录
-/// 不随持久失败的反复重试堆积碎片。缓存目录取配置同级的 `fontconfig/`
-/// （生产布局 = `~/.pinvou3/cache/` 下两者同源；测试落临时目录时也自然隔离，
-/// 不触碰真实 `~/.pinvou3`）。
+/// Generate (or refresh on demand) the fontconfig config and make sure the
+/// cache dir exists; failures return an `Err` carrying the failing stage and
+/// the io reason (the degrade eprintln stays diagnosable in the field —
+/// ENOSPC/EACCES/EISDIR are distinguishable, matching posix.rs's
+/// platform-layer error passthrough). Rewrites only happen when the content
+/// changed: a regular-file gate precedes the read (special files such as
+/// FIFOs/devices would block an unguarded read outright — command building
+/// runs outside the conversion timeout window, so what hangs is the calling
+/// thread itself; any non-regular entry is treated as drift and rename
+/// replaces the whole directory entry, healing the anomalous state).
+/// The tmp file name mixes pid + an in-process monotonic sequence number +
+/// a nanosecond timestamp: two conversion threads of the same process can
+/// read the clock within the same nanosecond (warm cache plus scheduler
+/// jitter — the repo already introduced in-process counters for this exact
+/// collision class in paths.rs's `unique_suffix` and scheduled/tasks.rs's
+/// temp_home; the same experience applied here), and a pure pid+timestamp
+/// name would let the later writer truncate the earlier one's tmp file and
+/// turn its rename into a spurious failure. Writes go through a
+/// same-directory tmp file + atomic rename — concurrent soffice readers see
+/// either the old complete config or the new one, never a torn one; any
+/// failing step cleans up its tmp file best-effort so the cache dir does
+/// not accumulate fragments across repeated persistent failures. The cache
+/// dir is `fontconfig/` next to the config (production layout = both under
+/// `~/.pinvou3/cache/`; tests land in a temp dir and stay isolated from the
+/// real `~/.pinvou3`).
 fn ensure_libreoffice_fontconfig_config(config_path: &Path) -> Result<(), String> {
     let cache_dir = match config_path.parent() {
         Some(parent) => parent.join("fontconfig"),
@@ -299,14 +317,18 @@ fn ensure_libreoffice_fontconfig_config(config_path: &Path) -> Result<(), String
     Ok(())
 }
 
-/// 配置正文（目录列表是唯一事实来源，单测钉住；`~/Library/Fonts` 的 `~` 交由
-/// fontconfig 展开）。配置自包含，不 include 用户/发行版 fontconfig 片段——
-/// soffice 看到的字体集合因此是确定性的，且与系统 GUI 行为解耦。插值的
-/// cachedir 路径必须过 XML 转义（APFS/HFS+ 允许目录名含 `& < >` 等字符，
-/// fontconfig 用 expat 解析、不会替调用方转义，裸插值会产生非法 XML → 静默
-/// 退回修复前状态）。`resources/common/bundle/wecom-skills/wecomcli-pptx/
-/// scripts/pptx2image.py` 的技能进程不经本适配器，自行落同一份配置——两侧
-/// 目录列表必须保持同步。
+/// Config body (the dir list is the single source of truth, pinned by unit
+/// tests; the `~` in `~/Library/Fonts` is expanded by fontconfig). The
+/// config is self-contained and does not include user/distro fontconfig
+/// fragments — the font set soffice sees is therefore deterministic and
+/// decoupled from system GUI behavior. The interpolated cachedir path must
+/// go through XML escaping (APFS/HFS+ allow directory names containing
+/// `& < >` and friends; fontconfig parses with expat and does not escape on
+/// the caller's behalf, so a raw interpolation produces invalid XML → a
+/// silent return to the pre-fix state). The skill process in
+/// `resources/common/bundle/wecom-skills/wecomcli-pptx/scripts/pptx2image.py`
+/// never goes through this adapter and writes the same config itself — the
+/// dir lists on both sides must stay in sync.
 fn libreoffice_fontconfig_config_content(cache_dir: &Path) -> String {
     format!(
         r#"<?xml version="1.0"?>
@@ -334,7 +356,8 @@ fn libreoffice_fontconfig_config_content(cache_dir: &Path) -> String {
     )
 }
 
-/// 转义插进 fontconfig XML 的路径文本（`&` 必须最先替换，避免二次转义）。
+/// Escape path text interpolated into the fontconfig XML (`&` must be
+/// replaced first to avoid double escaping).
 fn xml_escape(value: &str) -> String {
     value
         .replace('&', "&amp;")
@@ -380,12 +403,16 @@ mod tests {
         );
     }
 
-    /// 配置正文必须列出系统字体目录（含 /Network/Library/Fonts 与三代按需资产
-    /// 目录 Font6/Font7/Font8——各 macOS 时代的按需字体命名空间，苹方自
-    /// Sequoia 起按需资产化、落在当世代目录）：任一目录被误删，headless
-    /// soffice 就重新退回「只见自带西文字体」状态，CJK 预览整段丢字。资产
-    /// 目录在本机不存在是有意为之（fontconfig 跳过缺失目录，全代际列出零
-    /// 成本），这里钉的是「配置里必须声明」而非「磁盘上必须存在」。
+    /// The config body must list the system font directories (including
+    /// /Network/Library/Fonts and the three on-demand asset dirs
+    /// Font6/Font7/Font8 — the per-era macOS font namespaces; PingFang
+    /// became an on-demand asset in Sequoia and lives in its generation's
+    /// dir): if any dir is dropped, headless soffice falls back to "bundled
+    /// Latin fonts only" and the CJK preview loses its glyphs wholesale.
+    /// The asset dirs being absent on this machine is intentional
+    /// (fontconfig skips missing dirs, so listing every era costs nothing);
+    /// what is pinned here is "must be declared in the config", not "must
+    /// exist on disk".
     #[test]
     fn fontconfig_config_content_pins_system_font_dirs() {
         let content = libreoffice_fontconfig_config_content(Path::new("/tmp/fc-cache-probe"));
@@ -398,19 +425,26 @@ mod tests {
             "<dir>/System/Library/AssetsV2/com_apple_MobileAsset_Font7</dir>",
             "<dir>/System/Library/AssetsV2/com_apple_MobileAsset_Font8</dir>",
         ] {
-            assert!(content.contains(needle), "fontconfig 配置缺少 {needle}");
+            assert!(
+                content.contains(needle),
+                "fontconfig config missing {needle}"
+            );
         }
         assert!(
             content.contains("<cachedir>/tmp/fc-cache-probe</cachedir>"),
-            "缓存目录必须落进配置（跨运行复用扫描缓存）"
+            "cache dir must appear in the config (scan cache reused across runs)"
         );
     }
 
-    /// 技能进程（`resources/common/bundle/wecom-skills/wecomcli-pptx/scripts/
-    /// pptx2image.py`）不经本适配器、自行落同一份配置，而仓内没有 Python 测试
-    /// 基建——两侧「必须保持同步」的契约不能只靠注释：用源码钉替代（改技能
-    /// 脚本的目录列表、环境键或转义顺序即红）。include_str! 在编译期物化打包
-    /// 资源源码，路径与 include_dir! 的打包布局同源。
+    /// The skill process (`resources/common/bundle/wecom-skills/wecomcli-pptx/
+    /// scripts/pptx2image.py`) never goes through this adapter and writes the
+    /// same config itself, and the repo has no Python test harness for
+    /// bundled skills — the "must stay in sync" contract between the two
+    /// sides cannot rely on comments alone: a source pin replaces it
+    /// (editing the skill script's dir list, env key, escape order, or the
+    /// shared cachedir expression turns red). include_str! materializes the
+    /// packaged resource source at compile time; the path mirrors
+    /// include_dir!'s packaging layout.
     #[test]
     fn fontconfig_config_python_skill_lists_same_dirs() {
         let script = include_str!(
@@ -427,25 +461,34 @@ mod tests {
         ] {
             assert!(
                 script.contains(needle),
-                "技能脚本 fontconfig 目录漂移: {needle}"
+                "skill script fontconfig dir drift: {needle}"
             );
         }
         assert!(
             script.contains("FONTCONFIG_FILE"),
-            "技能脚本必须注入 FONTCONFIG_FILE"
+            "skill script must inject FONTCONFIG_FILE"
         );
-        let amp = script.find("&amp;").expect("技能脚本必须含 &amp; 转义");
-        let lt = script.find("&lt;").expect("技能脚本必须含 &lt; 转义");
+        let amp = script
+            .find("&amp;")
+            .expect("skill script must escape &amp;");
+        let lt = script.find("&lt;").expect("skill script must escape &lt;");
         assert!(
             amp < lt,
-            "技能脚本转义必须 & 最先替换（避免二次转义），与适配器口径一致"
+            "skill script escaping must replace & first (avoid double escaping), matching the adapter"
+        );
+        assert!(
+            script.contains(r#"str(cache_root / "fontconfig")"#),
+            "skill script must reuse the adapter's fontconfig cachedir (drift would make the two writers rewrite each other's file forever)"
         );
     }
 
-    /// cachedir 插值必须过 XML 转义：APFS/HFS+ 允许目录名含 `& < > " '` 等字符，
-    /// fontconfig 用 expat 解析、不会替调用方转义，裸插值会产生非法 XML →
-    /// 配置解析失败 → 静默退回修复前状态（普通 ASCII 路径的等价类由幂等与
-    /// pin 测试覆盖，这里专测含元字符的路径）。
+    /// The cachedir interpolation must go through XML escaping: APFS/HFS+
+    /// allow directory names containing `& < > " '` and friends; fontconfig
+    /// parses with expat and does not escape on the caller's behalf, so a
+    /// raw interpolation produces invalid XML → the config fails to parse →
+    /// a silent return to the pre-fix state (the plain-ASCII equivalence
+    /// class is covered by the idempotency and pin tests; this one targets
+    /// metacharacter paths).
     #[test]
     fn fontconfig_config_escapes_cache_dir_xml() {
         let content = libreoffice_fontconfig_config_content(Path::new("/tmp/fc&<probe>\"q\"'a'"));
@@ -453,44 +496,49 @@ mod tests {
             content.contains(
                 "<cachedir>/tmp/fc&amp;&lt;probe&gt;&quot;q&quot;&apos;a&apos;</cachedir>"
             ),
-            "cachedir 路径必须 XML 转义"
+            "cachedir path must be XML-escaped"
         );
         assert!(
             !content.contains("fc&<probe>"),
-            "原始未转义路径不得残留在配置里"
+            "raw unescaped path must not survive into the config"
         );
     }
 
-    /// 配置落盘：内容确定、幂等（重复调用不产生差异写）、并返回可用状态。
-    /// 用临时目录而非生产路径，避免单测写真实 `~/.pinvou3`。
+    /// The config lands on disk with deterministic content and stays
+    /// idempotent (repeated calls produce no difference write). Uses a temp
+    /// dir instead of the production path so unit tests never write the
+    /// real `~/.pinvou3`.
     #[test]
     fn fontconfig_config_writes_idempotently() {
         let dir = tempfile::tempdir().unwrap();
         let config = dir.path().join("cache").join("libreoffice-fonts.conf");
-        ensure_libreoffice_fontconfig_config(&config).expect("首次写入应成功");
-        let written = std::fs::read_to_string(&config).expect("配置已落盘");
+        ensure_libreoffice_fontconfig_config(&config).expect("first write should succeed");
+        let written = std::fs::read_to_string(&config).expect("config written to disk");
         let stamp = std::fs::metadata(&config).unwrap().modified().unwrap();
-        ensure_libreoffice_fontconfig_config(&config).expect("幂等重跑应成功");
+        ensure_libreoffice_fontconfig_config(&config).expect("idempotent rerun should succeed");
         assert_eq!(
             std::fs::read_to_string(&config).unwrap(),
             written,
-            "内容未变化时不得重写配置"
+            "unchanged content must not be rewritten"
         );
         assert_eq!(
             std::fs::metadata(&config).unwrap().modified().unwrap(),
             stamp,
-            "幂等路径不得触碰配置文件"
+            "the idempotent path must not touch the config file"
         );
-        // 缓存目录由写入器预建（各版本 fontconfig 对缺失 cachedir 的自建行为
-        // 不一致，预建最稳）。
+        // The cache dir is pre-created by the writer (fontconfig versions
+        // disagree about auto-creating a missing cachedir; pre-creating is
+        // the robust option).
         assert!(dir.path().join("cache").join("fontconfig").is_dir());
     }
 
-    /// 重写必须走「临时文件 + 原子 rename」而非原地覆写：rename 语义表现为
-    /// inode 更换（copy 原地覆写保持原 inode，并发读者可能读到半截配置），
-    /// 且成功路径不留临时文件、失败路径也不得残留 `*.tmp-*` 碎片——持久失败
-    /// 的 rename 若每次都留一个临时文件，缓存目录会随每次 soffice 转换无限
-    /// 增长。
+    /// Rewrites must go through "tmp file + atomic rename" instead of
+    /// copy-overwrite: rename semantics show up as an inode change (a
+    /// copy-overwrite keeps the inode, so concurrent readers could see a
+    /// torn config), and neither the success path nor a failure path may
+    /// leave `*.tmp-*` fragments behind — a persistent rename failure that
+    /// dropped one tmp file per attempt would grow the cache dir with every
+    /// soffice conversion.
     #[test]
     fn fontconfig_config_replaces_atomically_without_residue() {
         use std::os::unix::fs::MetadataExt;
@@ -506,47 +554,129 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let config = dir.path().join("cache").join("libreoffice-fonts.conf");
-        ensure_libreoffice_fontconfig_config(&config).expect("首次写入应成功");
+        ensure_libreoffice_fontconfig_config(&config).expect("first write should succeed");
         let ino = std::fs::metadata(&config).unwrap().ino();
 
-        // 内容漂移（模拟外部改动/损坏）触发重写：rename 落盘必须换 inode。
+        // Content drift (external edit/corruption) triggers a rewrite that
+        // must swap the inode via rename.
         std::fs::write(&config, b"torn").unwrap();
-        ensure_libreoffice_fontconfig_config(&config).expect("重写应成功");
+        ensure_libreoffice_fontconfig_config(&config).expect("rewrite should succeed");
         assert_eq!(
             std::fs::read(&config).unwrap(),
             libreoffice_fontconfig_config_content(&dir.path().join("cache").join("fontconfig"))
                 .into_bytes(),
-            "重写后必须恢复权威内容"
+            "the rewrite must restore the authoritative content"
         );
         assert_ne!(
             std::fs::metadata(&config).unwrap().ino(),
             ino,
-            "重写必须经 rename 换 inode（copy 原地覆写不换）——否则并发读者可能读到半截配置"
+            "the rewrite must go through rename and change the inode (copy-overwrite does not) — otherwise concurrent readers could see a torn config"
         );
         assert!(
             tmp_residue(&dir.path().join("cache")).is_empty(),
-            "成功路径不得残留临时文件"
+            "the success path must not leave tmp files"
         );
 
-        // 失败路径：配置路径被目录占位时 rename 必失败 → 返回 Err 且不留碎片。
+        // Failure path: a directory squatting the config path makes rename
+        // fail → Err, and no fragments may be left behind.
         let blocked = dir.path().join("cache").join("blocked.conf");
         std::fs::create_dir_all(&blocked).unwrap();
         assert!(
             ensure_libreoffice_fontconfig_config(&blocked).is_err(),
-            "rename 落空时必须报 Err（退化为既有行为）"
+            "a failed rename must return Err (degrade to the previous behavior)"
         );
         assert!(
             tmp_residue(&dir.path().join("cache")).is_empty(),
-            "失败路径不得残留临时文件"
+            "the failure path must not leave tmp files"
         );
     }
 
-    /// 两侧模板必须逐字节一致（同 cachedir 渲染相等）：两写方都以「内容比较 +
-    /// 漂移重写」维护同一份配置文件，任何字节漂移（注释措辞/空白/标点）都会
-    /// 让每侧把对方刚写的文件判为漂移、每次转换互相来回重写，复用快路径永久
-    /// 失效。目录列表/env 键/转义顺序由上面的 needle 钉单独守护（针在字节对比
-    /// 之外保留，是因为它钉的是脚本源码里的转义顺序实现而非渲染产物）；这里
-    /// 钉整体字节：从技能脚本源码提取 Python 模板、按同一转义顺序渲染后比对。
+    /// The XML scaffolding must survive a *synced* edit on both template
+    /// sides: the byte pin only guarantees the two writers stay equal, and
+    /// the needle pins only look at `<dir>` lines — a mirrored edit that
+    /// drops the declaration/DOCTYPE/root element or introduces `--` inside
+    /// a comment body would keep every other pin green while expat rejects
+    /// the config at runtime (a silent degrade back to the pre-fix state).
+    /// XML comments must not contain `--`; the delimiters themselves are
+    /// stripped before scanning.
+    #[test]
+    fn fontconfig_config_pins_xml_structure() {
+        let content = libreoffice_fontconfig_config_content(Path::new("/tmp/fc-cache-probe"));
+        assert!(
+            content.starts_with("<?xml version=\"1.0\"?>\n"),
+            "XML declaration must stay first"
+        );
+        assert!(
+            content.contains("<!DOCTYPE fontconfig SYSTEM \"urn:fontconfig:fonts.dtd\">"),
+            "fontconfig DOCTYPE must stay present"
+        );
+        assert!(
+            content.trim_end().ends_with("</fontconfig>"),
+            "root element must stay closed"
+        );
+        let stripped = content.replace("<!--", "").replace("-->", "");
+        assert!(
+            !stripped.contains("--"),
+            "XML comments must not contain -- (expat rejects the config)"
+        );
+    }
+
+    /// A failing tmp *write* must return a stage-carrying `Err` and leave no
+    /// `*.tmp-*` fragment behind (the blocked-path leg of the atomicity test
+    /// only exercises rename failure, so the write-failure arm of the
+    /// cleanup is pinned here), and the writer must heal once the directory
+    /// becomes writable again.
+    #[test]
+    fn fontconfig_config_write_failure_degrades_without_residue() {
+        use std::os::unix::fs::PermissionsExt;
+
+        fn tmp_residue(dir: &Path) -> Vec<String> {
+            std::fs::read_dir(dir)
+                .unwrap()
+                .filter_map(|entry| entry.ok())
+                .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp-"))
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .collect()
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let cache_dir = dir.path().join("cache");
+        let config = cache_dir.join("libreoffice-fonts.conf");
+        ensure_libreoffice_fontconfig_config(&config).expect("first write should succeed");
+        std::fs::write(&config, b"torn").unwrap();
+
+        // Read-only cache dir: the tmp write fails with EACCES while
+        // create_dir_all on the existing cachedir stays a no-op success.
+        std::fs::set_permissions(&cache_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let error = ensure_libreoffice_fontconfig_config(&config)
+            .expect_err("an unwritable cache dir must degrade with Err");
+        assert!(
+            error.starts_with("write "),
+            "the failing stage must be the tmp write: {error}"
+        );
+        assert!(
+            tmp_residue(&cache_dir).is_empty(),
+            "a write failure must not leave tmp fragments"
+        );
+        std::fs::set_permissions(&cache_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ensure_libreoffice_fontconfig_config(&config).expect("a restored dir must heal");
+        assert!(
+            tmp_residue(&cache_dir).is_empty(),
+            "the healed path must not leave tmp fragments"
+        );
+    }
+
+    /// The two templates must be byte-identical (equal when rendered at the
+    /// same cachedir): both writers maintain the same config file via
+    /// "content compare + rewrite on drift", so any byte drift (comment
+    /// wording/whitespace/punctuation) makes each side judge the file the
+    /// other just wrote as drifted and rewrite it on every conversion — the
+    /// reuse fast path fails forever. The dir list/env key/escape order are
+    /// separately pinned by the needle test above (kept outside the byte
+    /// comparison because it pins the escape-order implementation in the
+    /// script source, not a rendered artifact); this pins the whole bytes:
+    /// extract the Python template from the skill script source and compare
+    /// it against the same-escape-order render.
     #[test]
     fn fontconfig_config_python_template_byte_matches_rust() {
         let script = include_str!(
@@ -555,25 +685,28 @@ mod tests {
         let marker = "_FONTCONFIG_CONFIG_TEMPLATE = \"\"\"";
         let start = script
             .find(marker)
-            .expect("技能脚本必须含 _FONTCONFIG_CONFIG_TEMPLATE 模板起点")
+            .expect("skill script must contain the _FONTCONFIG_CONFIG_TEMPLATE marker")
             + marker.len();
         let end = start
             + script[start..]
                 .find("\"\"\"")
-                .expect("技能脚本模板必须以 \"\"\" 收尾");
+                .expect("skill script template must end with \"\"\"");
         let py_template = &script[start..end];
         let probe = "/tmp/fc-cache-byte-probe";
         assert_eq!(
             py_template.replace("{cachedir}", &xml_escape(probe)),
             libreoffice_fontconfig_config_content(Path::new(probe)),
-            "技能脚本模板渲染结果必须与 Rust 适配器逐字节一致（字节漂移会让两写方互相覆写）"
+            "the skill script template must render byte-identical to the Rust adapter (byte drift would make the two writers rewrite each other's file)"
         );
     }
 
-    /// 配置路径被非常规文件（FIFO）占位时不得阻塞：无门控的 read 会在 FIFO 的
-    /// open 上挂死（命令构建期发生在转换超时窗外，卡死的是调用线程本身）。
-    /// 门控把非常规文件视为漂移，rename 整体替换该目录项完成自愈。ensure 在
-    /// 带超时的独立线程里跑——若门控被回退，本测试以超时红收场而非拖死整套。
+    /// A non-regular file (FIFO) squatting the config path must not block:
+    /// an unguarded read hangs on the FIFO's open (command building happens
+    /// outside the conversion timeout window, so the calling thread is what
+    /// hangs). The gate treats non-regular entries as drift; rename replaces
+    /// the whole directory entry and heals the state. ensure runs in its own
+    /// thread with a timeout — if the gate ever regresses, this test goes
+    /// red via the timeout instead of hanging the whole suite.
     #[test]
     fn fontconfig_config_heals_non_regular_config_file() {
         let dir = tempfile::tempdir().unwrap();
@@ -583,9 +716,9 @@ mod tests {
             std::process::Command::new("mkfifo")
                 .arg(&config)
                 .status()
-                .expect("mkfifo 可用")
+                .expect("mkfifo should be available")
                 .success(),
-            "测试前置：FIFO 占位失败"
+            "test precondition: FIFO placement failed"
         );
 
         let (tx, rx) = std::sync::mpsc::channel();
@@ -597,14 +730,17 @@ mod tests {
         assert_eq!(
             rx.recv_timeout(std::time::Duration::from_secs(10)),
             Ok(true),
-            "FIFO 占位必须被门控并按漂移自愈（无门控的 read 会挂在 open 上）"
+            "a FIFO squatting the path must be gated and healed as drift (an unguarded read would block on open)"
         );
-        assert!(config.is_file(), "自愈后配置路径必须是常规文件");
+        assert!(
+            config.is_file(),
+            "after healing the config path must be a regular file"
+        );
         assert_eq!(
             std::fs::read(&config).unwrap(),
             libreoffice_fontconfig_config_content(&dir.path().join("cache").join("fontconfig"))
                 .into_bytes(),
-            "自愈后必须是权威内容"
+            "after healing the content must be authoritative"
         );
     }
 }

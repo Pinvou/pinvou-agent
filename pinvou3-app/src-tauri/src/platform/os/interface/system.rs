@@ -269,6 +269,26 @@ mod tests {
         });
     }
 
+    /// Degrade contract: when the cache root cannot be created (here the
+    /// `cache` path is squatted by a regular file), the env call must fall
+    /// back to an empty vec instead of failing the caller — the conversion
+    /// proceeds with degraded fonts. Complements the contract test above,
+    /// whose macOS arm only exercises the Ok path, and gives non-macOS
+    /// adapters the same "still empty under a squatted home" pin.
+    #[test]
+    fn libreoffice_fontconfig_env_degrades_when_cache_root_is_squatted() {
+        crate::platform::test_support::with_temp_home("platform-fontconfig-env-degrade", || {
+            let home = crate::platform::paths::pinvou3_home();
+            std::fs::create_dir_all(&home).unwrap();
+            std::fs::write(home.join("cache"), b"squatted").unwrap();
+            let env = libreoffice_fontconfig_env();
+            assert!(
+                env.is_empty(),
+                "an unwritable cache root must degrade to no injection: {env:?}"
+            );
+        });
+    }
+
     #[test]
     fn ocr_tool_path_returns_non_empty_program() {
         assert!(!ocr_tool_path().as_os_str().is_empty());
