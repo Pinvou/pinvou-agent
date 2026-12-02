@@ -61,11 +61,10 @@ artifacts for symbolization (none of them enter any release artifact):
 
 ## Known boundaries
 
-- A Developer-ID-signed DMG (the optional signing/notarization path in
-  `scripts/release-macos.sh`) must be re-signed/re-notarized if the container
-  is converted **after** signing; the helper is therefore invoked before the
-  notarization step, and the CI path (ad-hoc, `signingIdentity="-"`) does not
-  sign the dmg at all, so it is unaffected.
+- A Developer-ID-signed DMG (private release pipeline) must be re-signed if
+  the container is converted **after** signing; the community path in this
+  repo (ad-hoc, `signingIdentity="-"`) does not sign the dmg and is
+  unaffected.
 - The `RUSTFLAGS` env takes priority over the rustflags of
   `.cargo/config.toml`: the Linux/macOS release jobs inject all flags through
   the env, and `.cargo/config.toml` deliberately hardcodes nothing
