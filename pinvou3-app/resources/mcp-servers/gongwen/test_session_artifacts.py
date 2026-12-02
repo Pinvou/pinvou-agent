@@ -6,11 +6,15 @@ import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from unittest.mock import patch
 
 import docx
 
 
 PACKAGE = Path(__file__).resolve().parent
+sys.path.insert(0, str(PACKAGE))
+import gbt9704_styles  # noqa: E402
+import server  # noqa: E402
 RUNNER = (
     PACKAGE.parents[2]
     / "src-tauri/resources/common/bundle/mcp-servers/python_dependency_runner.py"
@@ -106,6 +110,83 @@ class GongwenSessionArtifactsTest(unittest.TestCase):
             self.assertFalse(result["ok"], result)
             self.assertNotIn("path", result)
             self.assertEqual(list(Path(root).iterdir()), [blocked])
+
+
+def _directory_redirect(path, target):
+    if os.name == "nt":
+        # A directory junction exercises the reparse-point check without
+        # requiring the Windows symbolic-link privilege on the test runner.
+        import _winapi
+
+        _winapi.CreateJunction(target, path)
+    else:
+        os.symlink(target, path, target_is_directory=True)
+
+
+class GongwenStagingGuardTest(unittest.TestCase):
+    """In-process pins for the staging guards duplicated from the pptx writer:
+    redirected session/artifact directories must be rejected, and a partial
+    render must leave nothing (neither half-written documents nor the .gongwen-
+    stage directory) in the managed inventory before a clean retry publishes."""
+
+    def test_redirected_session_directory_is_rejected(self):
+        with tempfile.TemporaryDirectory() as root:
+            target = os.path.join(root, "other-session")
+            session = os.path.join(root, "sessions", "controlled")
+            os.mkdir(target)
+            os.makedirs(os.path.dirname(session))
+            _directory_redirect(session, target)
+            destination = os.path.join(session, "artifacts")
+            with patch.object(server, "_session_artifacts_dir", destination):
+                result = server.make_gongwen(**REQUEST["params"]["arguments"])
+            self.assertFalse(result["ok"], result)
+            self.assertIn("产物目录", result["error"], result)
+            self.assertEqual(os.listdir(target), [], "不得在重定向目标下创建产物目录")
+
+    def test_redirected_artifact_directory_is_rejected(self):
+        with tempfile.TemporaryDirectory() as root:
+            target = os.path.join(root, "other-artifacts")
+            artifacts = os.path.join(root, "sessions", "controlled", "artifacts")
+            os.mkdir(target)
+            os.makedirs(os.path.dirname(artifacts))
+            _directory_redirect(artifacts, target)
+            with patch.object(server, "_session_artifacts_dir", artifacts):
+                result = server.make_gongwen(**REQUEST["params"]["arguments"])
+            self.assertFalse(result["ok"], result)
+            self.assertIn("产物目录", result["error"], result)
+            self.assertEqual(os.listdir(target), [], "不得写入重定向的产物目录")
+
+    def test_partial_render_stage_is_cleaned_and_recovery_publishes(self):
+        with tempfile.TemporaryDirectory() as root:
+            destination = os.path.join(root, "sessions", "controlled", "artifacts")
+            os.makedirs(destination)
+            fields = dict(REQUEST["params"]["arguments"])
+            fields.pop("filename")
+
+            def render_then_fail(_fields, path):
+                with open(path, "wb") as handle:
+                    handle.write(b"incomplete docx")
+                staged = os.listdir(destination)
+                self.assertTrue(
+                    staged and all(name.startswith(".gongwen-") for name in staged),
+                    f"render must run inside the hidden stage directory: {staged}",
+                )
+                raise OSError("fixture write failure after partial output")
+
+            with patch.object(server, "_session_artifacts_dir", destination):
+                with patch.object(
+                    gbt9704_styles, "render_gongwen", side_effect=render_then_fail
+                ):
+                    failed = server.make_gongwen(filename="result", **fields)
+                self.assertFalse(failed["ok"], failed)
+                self.assertEqual(
+                    os.listdir(destination),
+                    [],
+                    "半成品文档或残留 stage 目录不得留在产物目录",
+                )
+                recovered = server.make_gongwen(filename="result", **fields)
+            self.assertTrue(recovered["ok"], recovered)
+            self.assertEqual(os.listdir(destination), ["result.docx"])
 
 
 if __name__ == "__main__":
