@@ -6042,6 +6042,22 @@ mod tests {
             "the no-app pivot error must carry the launch form (it is the \
              error a stranded session pivots on)"
         );
+        // Order, not just presence: the validate call must precede BOTH
+        // spawn sites, or a rejected trap shape reaches spawn for real
+        // (substring pins alone survive moving the line below the spawns).
+        let validate_at = prod
+            .find("let program = validate_program(program)?;")
+            .expect("launch must validate the program before any spawn");
+        for spawn in ["Command::new(\"/usr/bin/open\")", "Command::new(program)"] {
+            let spawn_at = prod
+                .find(spawn)
+                .unwrap_or_else(|| panic!("{spawn} must exist in the launch flow"));
+            assert!(
+                validate_at < spawn_at,
+                "the validate call must precede the {spawn} spawn — a \
+                 rejected trap shape must never reach spawn"
+            );
+        }
     }
 
     /// Pid-discovery name preference: the program stem is the final path
