@@ -33,7 +33,7 @@ rejected → E0463), so CI injected `strip=none` on macOS 27+ runners. The bug
 was fixed in LLVM and backported into **rustc 1.98.0**
 (rust-lang/rust#157750, #158410; the repo's stable toolchain tracked in
 `pinvou3-app/src-tauri/rust-toolchain.toml` includes it). The workaround
-steps in both workflows and `scripts/release-macos.sh` are removed and macOS
+steps in both workflows are removed and macOS
 artifacts return to the same zero-symbol-table state as Linux/Windows.
 
 ## When debug symbols are needed (crash symbolization)
