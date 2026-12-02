@@ -1453,6 +1453,9 @@ fn add<S: CredentialStore>(
     // same canonical identity (review P2); callers must print/activate the
     // id that actually persisted, captured from inside the transaction.
     let retained_id = std::cell::RefCell::new(id.clone());
+    // Round-36 review (zhuowp P2, round four): whether the retired stock row
+    // was the active model — active carries forward to the converted id.
+    let retired_stock_was_active = std::cell::Cell::new(false);
     let transaction = UserPrefs::update_transaction(|prefs| {
         let mut saved = saved;
         require_known_vision_model(prefs, saved.vision_model_id.as_deref())?;
@@ -1486,8 +1489,15 @@ fn add<S: CredentialStore>(
             // requested name/limits/credential land on the fresh id; active
             // migrates per set_active) instead of idempotent-reporting the
             // stock id or conflicting on an identity the user never chose.
+            let stock_was_active = prefs.advanced.active_model_id.as_deref() == Some(hit.as_str());
             if prefs.remove_synthesized_default_row(&hit) {
-                retained_id.borrow_mut().clone_from(&id);
+                // Round-36 review (zhuowp P2, round four): the replacement
+                // CONVERTS the stock row — keep its id so conversations bound
+                // to the stock id and vision references to it stay valid, and
+                // active carries forward instead of silently falling to an
+                // unrelated earlier model.
+                saved.id = hit.clone();
+                retired_stock_was_active.set(stock_was_active);
             } else if saved.api_key.trim().is_empty() {
                 let persisted = hit;
                 retained_id.borrow_mut().clone_from(&persisted);
@@ -1505,6 +1515,9 @@ fn add<S: CredentialStore>(
             .map_err(|error| format!("credential store unavailable: {error}"))?;
         credential_written.store(true, std::sync::atomic::Ordering::Release);
         let persisted = prefs.upsert_model(stored)?;
+        if retired_stock_was_active.get() {
+            prefs.advanced.active_model_id = Some(persisted.clone());
+        }
         retained_id.borrow_mut().clone_from(&persisted);
         if set_active {
             prefs.advanced.active_model_id = Some(persisted);
@@ -5827,6 +5840,87 @@ mod tests {
     // models-local static: a per-module lock would serialize inside this
     // module and still race the gaia fixture's `PINVOU3_HOME` swaps.
     use crate::support::{ENV_LOCK, test_support::TempHome};
+
+    /// Round-36 review (zhuowp P2, round four): configuring a fresh
+    /// install's synthesized stock row CONVERTS it — the stock id "default"
+    /// is preserved (session bindings and vision references to it stay
+    /// valid) and the active pointer carries forward to the converted id
+    /// instead of silently falling to an unrelated earlier model.
+    #[test]
+    fn add_onto_the_synthesized_stock_row_preserves_its_id_and_active() {
+        let _env_lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _home = TempHome::new("add-stock-conversion");
+        let _key = TempEnv::set("MODELS_UNIT_TEST_KEY", "sk-stock-conversion");
+        let store = RecordingStore::new();
+
+        // A first load synthesizes the stock row (active) and an unrelated
+        // earlier model is added — the pre-condition for the silent fallback
+        // the review describes (the old flow dropped active to None and the
+        // resolution fell through to the earlier model).
+        let preset = ModelPreset::default();
+        UserPrefs::load();
+        let earlier = add_model(
+            &store,
+            "Earlier",
+            "earlier-model",
+            "http://127.0.0.1:9/v1",
+            None,
+        );
+        assert_ne!(earlier, "default");
+        assert_eq!(
+            UserPrefs::load().advanced.active_model_id.as_deref(),
+            Some("default"),
+            "fixture: the synthesized stock row starts active"
+        );
+
+        // The Add resolves onto the stock identity (platform default model +
+        // default endpoint): it must land ON the stock id, not a fresh one.
+        let outcome = add(
+            &store,
+            AddModel {
+                preset,
+                name: "Stock conversion".to_owned(),
+                model: preset.default_model().to_owned(),
+                base_url: preset.default_base_url().to_owned(),
+                api_key_env: Some("MODELS_UNIT_TEST_KEY".to_owned()),
+                api_key_stdin: false,
+                context_window: None,
+                max_output: None,
+                reasoning_effort: None,
+                metadata: ModelMetadata::default(),
+                set_active: false,
+            },
+            OutputMode::Human,
+        )
+        .expect("add succeeds");
+        assert_eq!(
+            outcome.stdout.trim(),
+            "id: default",
+            "the conversion must preserve the stock id: {}",
+            outcome.stdout
+        );
+        let prefs = UserPrefs::load();
+        assert!(
+            prefs
+                .model_by_id("default")
+                .expect("the stock id still exists")
+                .credential_ref
+                .is_some(),
+            "the converted record carries the requested configuration"
+        );
+        assert!(
+            !prefs
+                .model_by_id("default")
+                .expect("stock row")
+                .first_run_synthesized,
+            "the converted row is user-owned"
+        );
+        assert_eq!(
+            prefs.advanced.active_model_id.as_deref(),
+            Some("default"),
+            "active carries forward to the converted stock id (was the stock row) instead of silently falling to the earlier model"
+        );
+    }
 
     #[test]
     fn transport_error_scrubs_url_userinfo_before_the_report() {
