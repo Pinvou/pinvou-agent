@@ -96,7 +96,10 @@ def acquire_output_lock(output):
                 continue  # 锁刚被并发接管者取走 → 重探
             try:
                 pid_text = lock.read_text(encoding="utf-8").split(":", 1)[0]
-            except OSError:
+            except (OSError, ValueError):
+                # 非 UTF-8 损坏锁与 OSError 同走重探/升级路径（释放侧已按
+                # (ValueError, OSError) 处理；获取侧此前漏了 ValueError，
+                # 损坏字节会以裸 UnicodeDecodeError 逃逸）。
                 pid_text = ""
             # isdecimal 与 int() 的可转换集一致：isdigit 会放过 '²' 等
             # 非 ASCII 数字令 int() 在本 try 外抛 ValueError（round-g P3）。
@@ -493,8 +496,9 @@ def _run_locked(args, output):
             raise ValueError("resume requires the same frozen binary, suite, variant, "
                              "models and repetitions")
         previous_cases = old["scenarios"]
-        # round-14 评审 P2-2：续跑复用持久化的运行身份（上一版本工具存的是
-        # 协议内容哈希——延用它，行绑定身份保持单一）。
+        # round-14 评审 P2-2：续跑复用持久化的运行身份。（升版本前的输出
+        # 目录根本没有 run_id 位：下面的逐字段 resume 契约会先拒绝，fail-
+        # closed 于任何模型花费之前——不存在「延用旧哈希」的兼容路径。）
         run_id = old.get("run_id")
     manifest = {"variant": args.variant, "binary_sha256": binary_hash,
                 "suite_sha256": suite_hash, "model_ids": args.model_id,

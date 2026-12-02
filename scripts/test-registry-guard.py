@@ -154,23 +154,21 @@ REQUIRED_PINS = [
     "features::marketplace::scope::tests::enable_reporting_treats_a_connect_granted_id_as_applied",
     # Connect-consent contract family (footprint restore, consumed grant,
     # marker attribution, token ownership, replacement-pending and
-    # lost-reliance commit declines; since #2605 split across homes): the
-    # connect-channel marker values and the boot verdict regression are
-    # pinned at features/connectors/skill_gate.rs, the compensating-revoke /
-    # relied-grant commit contract stays at app/connector_consent_tests.rs.
-    # The Official design hosts the community monolith's body-level pins at
-    # the scope layer they protect.
+    # lost-reliance commit declines): in this repo the whole family lives at
+    # features/connectors/skill_gate.rs (`mod tests`), including the
+    # compensating-revoke / relied-grant commit contract — there is no
+    # app/connector_consent_tests.rs here.
     "features::connectors::skill_gate::tests::skill_gate_consent_failure_message_keeps_the_frontend_marker",
     "features::connectors::skill_gate::tests::boot_refresh_never_reverts_a_verdict_after_a_failed_connect",
-    "app::connector_consent_tests::grant_revoke_commit_tests::revoke_restores_exactly_the_scopes_the_grant_lifted",
-    "app::connector_consent_tests::grant_revoke_commit_tests::revoke_restores_the_lifted_rows_in_initialized_scopes",
-    "app::connector_consent_tests::grant_revoke_commit_tests::revoke_restores_a_scope_that_materializes_mid_connect",
-    "app::connector_consent_tests::grant_revoke_commit_tests::revoke_leaves_a_consumed_grant_alone",
-    "app::connector_consent_tests::grant_revoke_commit_tests::revoke_restores_markers_only_where_the_lift_found_one",
-    "app::connector_consent_tests::grant_revoke_commit_tests::stale_revoke_leaves_a_replacement_grant_alone",
-    "app::connector_consent_tests::grant_revoke_commit_tests::committed_relied_grant_survives_the_in_flight_revoke",
-    "app::connector_consent_tests::grant_revoke_commit_tests::stale_commit_leaves_a_replacement_owner_alone",
-    "app::connector_consent_tests::grant_revoke_commit_tests::revoked_relied_grant_reports_lost_and_commits_nothing",
+    "features::connectors::skill_gate::tests::revoke_restores_exactly_the_scopes_the_grant_lifted",
+    "features::connectors::skill_gate::tests::revoke_restores_the_lifted_rows_in_initialized_scopes",
+    "features::connectors::skill_gate::tests::revoke_restores_a_scope_that_materializes_mid_connect",
+    "features::connectors::skill_gate::tests::revoke_leaves_a_consumed_grant_alone",
+    "features::connectors::skill_gate::tests::revoke_restores_markers_only_where_the_lift_found_one",
+    "features::connectors::skill_gate::tests::stale_revoke_leaves_a_replacement_grant_alone",
+    "features::connectors::skill_gate::tests::committed_relied_grant_survives_the_in_flight_revoke",
+    "features::connectors::skill_gate::tests::stale_commit_leaves_a_replacement_owner_alone",
+    "features::connectors::skill_gate::tests::revoked_relied_grant_reports_lost_and_commits_nothing",
     # The M4 compensation at the shared trait-helper level: a fresh gate grant
     # whose materialization fails must be revoked (fail-closed failure card).
     "features::connectors::skill_gate::tests::failed_materialization_revokes_a_fresh_connect_grant",
@@ -206,6 +204,14 @@ REQUIRED_PINS = [
     "features::computer_use::tool::tests::late_target_note_append_surfaces_as_delta",
     "features::computer_use::tool::tests::target_note_shrink_and_regrowth_resurface_as_deltas",
     "features::computer_use::platform::virtual_display::linux_virtual::tests::kill_verified_children_decides_on_recorded_identity",
+    # Scheduled spool non-UTF-8 filename regressions (#2166): the fixture
+    # premise is only constructible on Linux (APFS rejects such names at the
+    # syscall layer with EILSEQ; #819), so both regressions are
+    # #[cfg(target_os = "linux")] and their macOS coverage is delegated to
+    # the Linux rust-test leg. Pin them by full libtest path so a rename or
+    # an accidental re-gating cannot silently drop that Linux coverage.
+    "features::scheduled::tasks::creation_requests::tests::non_utf8_squatters_do_not_starve_legitimate_records",
+    "features::scheduled::tasks::creation_requests::tests::non_utf8_spool_names_are_quarantined",
 ]
 
 
@@ -217,10 +223,12 @@ def list_tests():
     # This repo lists default features + benchmark-hooks because its CI legs
     # build that way (the closed fork keeps default features off; its guard
     # carries the matching no-default-features spelling). No REQUIRED_PIN is
-    # feature-gated (two are #[cfg(unix)]-gated, which is
-    # expected to resolve on the Linux CI where this guard is wired).
-    # Match the CI job's process-scoped memory override without modifying the
-    # persistent Cargo home. Unset retains ordinary local/other-job behavior.
+    # feature-gated (two are #[cfg(unix)]-gated and the two scheduled spool
+    # pins are #[cfg(target_os = "linux")]-gated, all expected to resolve on
+    # the Linux CI where this guard is wired).
+    # Accepted for compatibility with the sync series' CI variant, which
+    # runs this guard under an opt-level=0 memory override this repo's
+    # workflows do not set. Unset retains ordinary local/other-job behavior.
     override = os.environ.get("PINVOU_CI_CODEWHALE_DEV_O0")
     if override not in (None, "1"):
         raise SystemExit("test-registry-guard: PINVOU_CI_CODEWHALE_DEV_O0 must be 1 or unset")

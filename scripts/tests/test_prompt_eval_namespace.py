@@ -261,6 +261,23 @@ class IsolationGateTests(unittest.TestCase):
                 offenders.append(script.name)
         self.assertEqual(offenders, [])
 
+    def test_etc_ssl_binds_items_individually_never_the_whole_directory(self):
+        # /etc/ssl 按项 ro-bind（r1 评审 S7 的默认车道钉）：整目录绑定会把
+        # /etc/ssl/private（宿主私钥）一并送进沙箱。钉 argv 形状：证书项
+        # 逐项出现，且不存在整个 /etc/ssl 的绑定对。
+        if not Path("/etc/ssl/certs").exists():
+            self.skipTest("/etc/ssl/certs unavailable on this host")
+        argv = sandbox.base_args()
+        self.assertIn("--ro-bind", argv)
+        self.assertIn("/etc/ssl/certs", argv)
+        self.assertIn("/etc/ssl/openssl.cnf", argv)
+        for index, token in enumerate(argv):
+            if token == "/etc/ssl":
+                self.fail("whole /etc/ssl directory must never be ro-bound "
+                          f"(argv[{index}]); bind items individually so "
+                          "/etc/ssl/private stays outside")
+        self.assertNotIn("/etc/ssl/private", argv)
+
     def test_fallback_branch_fails_closed_without_trusted_marker(self):
         # 非 python argv 走回退分支必须显式 trusted_host_tool=True：缺省失败关闭，
         # 杜绝模型生成代码被静默路由进无沙箱全环境执行。
