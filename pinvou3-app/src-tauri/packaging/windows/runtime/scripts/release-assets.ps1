@@ -203,7 +203,7 @@ function Sync-RuntimeReleaseAssets {
     # Windows PowerShell 5.1's JSON cmdlets cap at ~2 MB; name the real cause
     # instead of surfacing the raw serializer error (same as the NSIS staging
     # manifest wraps).
-    throw "Windows runtime manifest could not be parsed ($($_.Exception.Message)). Windows PowerShell 5.1's JSON parser fails once the document exceeds ~2 MB."
+    throw "Windows runtime manifest could not be parsed ($($_.Exception.Message)). Windows PowerShell 5.1's JSON cmdlets cap at ~2 MB."
   }
   if ([int]$manifest.schemaVersion -ne 2 -or [string]$manifest.target -cne 'windows-x86_64' -or @($manifest.files).Count -eq 0) {
     throw 'Unsupported runtime Release manifest.'
