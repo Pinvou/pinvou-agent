@@ -26,7 +26,7 @@ sudo dpkg -i pinvou-agent_<版本>-linux-<arch>.deb
 sudo apt-get install -f
 ```
 
-应用内 OTA 覆盖安装仅安装 Pinvou 的必需依赖，不会因缺少 LibreOffice、OCR 等推荐工具而阻断升级。若 Ubuntu 软件源索引过期导致依赖下载出现 404、哈希不一致等仓库错误，安装器会自动刷新索引并重试一次；不会执行系统升级，也不会自动修复与 Pinvou 无关的软件包。
+升级与覆盖安装：下载新版 deb 后再次 `sudo dpkg -i` 覆盖安装即可（本版本不提供应用内更新，见第 5 节；`PINVOU3_HOME` 下的用户数据不会被安装器删除）。覆盖安装只补齐 Pinvou 声明的必需依赖，不会因缺少 LibreOffice、OCR 等推荐工具而阻断，也不会执行系统升级，更不会自动修复与 Pinvou 无关的软件包。若因软件源索引过期导致依赖下载出现 404、哈希不一致等仓库错误，先执行 `sudo apt-get update` 刷新索引后重试。
 
 安装包会声明 Tauri UI 运行时依赖，并推荐以下文档处理工具：
 - `libwebkit2gtk-4.1-0`、`webkit2gtk-driver`、`libpipewire-0.3-0`、`libgbm1`、`libegl1`（Tauri UI 运行时；`libgtk-3-0` 等其余依赖随依赖链自动安装）
