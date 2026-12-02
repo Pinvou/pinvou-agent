@@ -54,6 +54,21 @@ for (const source of saveModelBridgeSources) {
     /invoke\("save_model", \{ model, editIntent: !!\(options && options\.editIntent\) \}\)/,
     'the save_model bridge must send the edit intent under the camelCase command key',
   );
+  // Round-36 review (J P2, round four): the stale-start fence is only live
+  // if BOTH host facades define AND return readModelsReadGeneration. A
+  // whitelist entry or a parent-bridge copy alone reads undefined at
+  // runtime, and the form's typeof guard silently degrades the fence to
+  // always-conservative.
+  assert.match(
+    source,
+    /function readModelsReadGeneration\(\) \{ return pinvouShared\w+\(\)\.readModelsReadGeneration\(\); \}/,
+    'each host settings facade must define the read-generation wrapper backed by its shared loader (round-36 review J P2 round four: an unexposed getter reads undefined and the fence silently never retires)',
+  );
+  assert.match(
+    source,
+    /\n\s*readModelsReadGeneration,\n/,
+    'each host settings facade must RETURN the read-generation wrapper in its feature export (round-36 review J P2 round four)',
+  );
 }
 // Edit-intent migration pins (review P2): every saveModel caller that
 // mutates an existing record must pass editIntent explicitly — an omitted
