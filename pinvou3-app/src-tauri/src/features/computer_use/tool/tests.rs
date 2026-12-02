@@ -1747,6 +1747,112 @@ async fn schema_actions_match_parser() {
     }
 }
 
+/// The `open` launch-form contract is model-facing TEXT — the schema and
+/// description are the first guard against the two live-session trap shapes
+/// (the `open` launcher as the program, executables inside a bundle;
+/// `validate_program` rejects them in code as the second), so the guidance
+/// must be present and pinned: a reword that drops the bundle form or
+/// softens the prohibition breaks here instead of silently re-opening the
+/// trap (a live session stranded its whole input flow behind those shapes
+/// when the schema said "a bare name … or an absolute path"). The wording
+/// has ONE substance source, [`OPEN_LAUNCH_FORM_RULE`]: the schema embeds
+/// it and this test pins the description to it verbatim, so the two
+/// always-sent surfaces cannot drift apart.
+#[tokio::test]
+async fn launch_form_contract_is_pinned_in_the_text() {
+    let (fixture, _restore) = fixture();
+    let schema = fixture.tool.input_schema();
+    let program = schema["properties"]["program"]["description"]
+        .as_str()
+        .expect("program description");
+    // The shared rule, verbatim in the schema:
+    assert!(
+        program.contains(super::OPEN_LAUNCH_FORM_RULE),
+        "the schema must carry the shared launch-form rule: {program}"
+    );
+    // The load-bearing phrases, pinned against the schema surface itself
+    // (a const-only edit cannot silently drop one):
+    assert!(
+        program.contains("FULL path to a .app bundle"),
+        "the schema must name the full bundle path as the macOS form: {program}"
+    );
+    assert!(
+        program.contains("not just the app name"),
+        "a bare app name spawns as an executable and fails — must be said: {program}"
+    );
+    assert!(
+        program.contains("/System/Applications/Calculator.app"),
+        "the example must be a path that EXISTS on stock macOS (in-box apps \
+         live on the sealed system volume, not /Applications): {program}"
+    );
+    // Each location clause pinned as a distinct phrase ("/Applications" is
+    // a substring of "/System/Applications", so a combined contains-check
+    // could never catch a dropped clause):
+    assert!(
+        program.contains("in-box apps live in /System/Applications"),
+        "the schema must disclose where in-box apps actually live: {program}"
+    );
+    assert!(
+        program.contains("the system tools in /System/Applications/Utilities"),
+        "the schema must disclose the Utilities subfolder: {program}"
+    );
+    assert!(
+        program.contains("user-installed apps in /Applications"),
+        "the schema must disclose the user install location: {program}"
+    );
+    assert!(
+        program.contains("on macOS pass the FULL path to a .app bundle"),
+        "the rule must scope the bundle form to macOS (elsewhere a bare \
+         name is the legitimate form): {program}"
+    );
+    assert!(
+        program.contains("never pass the `open` launcher itself"),
+        "the launcher-as-program trap must be forbidden in the schema: {program}"
+    );
+    assert!(
+        program.contains("exit 0 says nothing about the app"),
+        "the launcher's misleading exit code must be explained: {program}"
+    );
+    assert!(
+        program.contains("Contents/MacOS binary"),
+        "the inner-executable trap must be forbidden in the schema: {program}"
+    );
+    assert!(
+        program.contains("SIGKILL"),
+        "the inner-executable failure mode must be named in the schema: {program}"
+    );
+    assert!(
+        program.contains("the launch flow relocates its window into the virtual display"),
+        "the schema must attribute the relocation to the launch flow (a \
+         best-effort move, not an unconditional outcome): {program}"
+    );
+    assert!(
+        program.contains("on a best-effort basis"),
+        "the relocation must be disclosed as best-effort, not an \
+         unconditional outcome (the AX move can fail and leave the window \
+         on the user's desktop): {program}"
+    );
+    assert!(
+        program.contains("Elsewhere: a bare executable name"),
+        "the non-macOS fallback form must be stated: {program}"
+    );
+    let description = fixture.tool.description();
+    assert!(
+        description.contains(super::OPEN_LAUNCH_FORM_RULE),
+        "the tool description must carry the shared launch-form rule verbatim \
+         (single substance source with the schema): {description}"
+    );
+    assert!(
+        description.contains("the `open` action —"),
+        "the description must name the action unambiguously, so the \
+         parenthetical cannot be read as the launcher: {description}"
+    );
+    assert!(
+        description.contains("elsewhere an executable is spawned directly"),
+        "the description must keep the non-macOS spawn rule: {description}"
+    );
+}
+
 /// The minimal valid arguments for each action (used by the parity test).
 fn minimal_input(action: &str) -> Value {
     match action {

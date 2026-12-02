@@ -7,8 +7,8 @@
 //! `CGEventPostToPid` — never a global `CGEventPost` at `kCGHIDEventTap`,
 //! which would move the user's real cursor (forbidden for this target).
 //! The user's physical session is never DRIVEN (input is pid-posted, capture
-//! is display-id-pinned); apps opened with `open` launch into the user's
-//! graphics session first and are AX-moved in best-effort. Teardown releases
+//! is display-id-pinned); apps launched through the app-launch channel start
+//! in the user's graphics session first and are AX-moved in best-effort. Teardown releases
 //! the display object and the display disappears asynchronously — opened
 //! apps are NOT terminated: they keep running, and their windows relocate to
 //! the remaining displays when the virtual display disappears.
@@ -1966,7 +1966,26 @@ fn is_app_bundle(program: &str) -> bool {
 }
 
 /// Reject empty programs and interior NULs (std Command panics on interior
-/// NULs — an explicit error instead of a worker-thread panic).
+/// NULs — an explicit error instead of a worker-thread panic), and reject
+/// the two known trap shapes BEFORE they can spawn (both stranded a live
+/// session): the `open` launcher itself (a direct exec of it exits 0 while
+/// the launched app starts on the user's desktop — the bundle channel
+/// below is the only legitimate caller of `/usr/bin/open` in this flow)
+/// and executables inside a `.app` bundle (macOS launch constraints kill
+/// them with SIGKILL). Each rejection names the valid form, so the failing
+/// call itself carries the launch-form contract. Trailing slashes carry no
+/// path information (`open/` still names the launcher; `/Applications/X.app//`
+/// still names the bundle), so ALL of them are trimmed before the checks —
+/// along with any whitespace hiding behind them (`open /` still names the
+/// launcher), which the initial `trim()` cannot reach —
+/// a bundle path with redundant separators classifies as the bundle it is
+/// instead of being rejected with the inner-executable rationale. The
+/// rejections deliberately err conservative on lookalikes: any executable
+/// whose final component is `open`, and any path reaching inside a
+/// `.app`-named directory (including redundant shapes like `X.app/.`), are
+/// rejected even when they might not be the real launcher or a real
+/// bundle. There is deliberately NO name normalization here: a bare app
+/// name is still not resolved to a bundle.
 fn validate_program(program: &str) -> Result<&str, ComputerUseError> {
     let program = program.trim();
     if program.is_empty() {
@@ -1979,7 +1998,76 @@ fn validate_program(program: &str) -> Result<&str, ComputerUseError> {
             "open: program must not contain NUL bytes",
         ));
     }
+    let program = program.trim_end_matches([' ', '\t', '\n', '\r', '/']);
+    if program.is_empty() {
+        return Err(ComputerUseError::failed(
+            "open: program must be a non-empty executable or .app path",
+        ));
+    }
+    let lowered = program.to_ascii_lowercase();
+    if lowered.rsplit('/').next() == Some("open") {
+        return Err(ComputerUseError::failed(format!(
+            "open: `open` is the macOS launcher, not a launchable program — \
+             pass the full .app bundle path as `program` instead \
+             ({OPEN_APP_LOCATIONS})"
+        )));
+    }
+    if lowered.contains(".app/") {
+        return Err(ComputerUseError::failed(
+            "open: executables inside a .app bundle are killed by macOS \
+             launch constraints — pass the full .app bundle path as \
+             `program` instead (e.g. /System/Applications/Calculator.app)",
+        ));
+    }
     Ok(program)
+}
+
+/// The launch-form guidance appended to the two form-relevant direct-exec
+/// launch failures (the channel's third error exit — an unreadable exit
+/// status after a successful spawn — carries no form text by design: the
+/// form was already proven valid): a failed action drains its warnings, so
+/// the capability notes only surface with the NEXT successful action — the
+/// failing call itself must carry the contract. The two failure errors
+/// below are built through [`open_spawn_error`] / [`open_no_window_error`],
+/// which the tail test (`launch_failure_errors_carry_the_form_tail`) pins,
+/// so a reword that drops the guidance breaks the suite instead of
+/// silently reopening the unguided-failure gap.
+const OPEN_LAUNCH_FORM_TAIL: &str = "to launch an app, pass the full .app bundle path as `program`";
+
+/// The direct-exec spawn failure, with the launch-form tail.
+fn open_spawn_error(error: &std::io::Error) -> ComputerUseError {
+    ComputerUseError::unavailable(format!(
+        "open: cannot launch the program: {error} — {OPEN_LAUNCH_FORM_TAIL}"
+    ))
+}
+
+/// The direct-exec "exited without showing a window" failure, with the
+/// same launch-form tail.
+fn open_no_window_error(status: std::process::ExitStatus) -> ComputerUseError {
+    ComputerUseError::unavailable(format!(
+        "open: the program exited without showing a window ({status}) — a \
+         bad binary or a purely CLI tool fails here; {OPEN_LAUNCH_FORM_TAIL}"
+    ))
+}
+
+/// Where to find installed apps on macOS, in the exact wording the
+/// rejection and launch-failure errors carry (the capability notes
+/// interpolate the same const). Shared so the launcher rejection, the
+/// launcher-exit failure, the notes, and their pins cannot drift.
+const OPEN_APP_LOCATIONS: &str = "in-box apps live in /System/Applications, \
+the system tools in /System/Applications/Utilities, user-installed apps in \
+/Applications";
+
+/// The bundle-channel launcher failure, with the location disclosure: a
+/// misrouted bundle path (a model following the /System/Applications rule
+/// to Terminal, which lives in its Utilities subfolder) must be able to
+/// self-correct in-band, because the failing call is the only surface this
+/// launch gets.
+fn open_launcher_exit_error(status: std::process::ExitStatus) -> ComputerUseError {
+    ComputerUseError::unavailable(format!(
+        "open: the launcher exited with {status} — a bad app name or a \
+         missing bundle fails here; {OPEN_APP_LOCATIONS}"
+    ))
 }
 
 /// The comparable stem of a launched program: its final path component with
@@ -2178,7 +2266,9 @@ impl MacosVirtualDisplayBackend {
         let pid = self.focus_pid.ok_or_else(|| {
             ComputerUseError::unavailable(
                 "no application is available on the virtual display yet; \
-                 open an app or click inside it first",
+                 open an app first — with the `open` action, pass the full \
+                 .app bundle path as `program` — or click inside an \
+                 existing app window first",
             )
         })?;
         self.reverified_target_pid(pid)
@@ -2668,10 +2758,10 @@ impl MacosVirtualDisplayBackend {
             }
             match exit_status {
                 Some(status) if !status.success() => {
-                    return Err(ComputerUseError::unavailable(format!(
-                        "open: the launcher exited with {status} — a bad app name or a \
-                         missing bundle fails here"
-                    )));
+                    // The location hint rides the error itself (the notes
+                    // only surface with the next successful action), so a
+                    // misrouted bundle path can self-correct in-band.
+                    return Err(open_launcher_exit_error(status));
                 }
                 Some(_) => {} // exited successfully; already reaped
                 None => {
@@ -2764,9 +2854,11 @@ impl MacosVirtualDisplayBackend {
                 .stdout(Stdio::null())
                 .stderr(Stdio::null());
             std_process_group_leader(&mut command);
-            let mut child = command.spawn().map_err(|error| {
-                ComputerUseError::unavailable(format!("open: cannot launch the program: {error}"))
-            })?;
+            // The tail carries the launch-form contract: the capability
+            // notes surface with the next successful action, never with
+            // this failing one (failed actions drain their warnings), so
+            // the error itself must point at the valid form.
+            let mut child = command.spawn().map_err(|error| open_spawn_error(&error))?;
             let pid = child.id();
             // Wait (bounded) for the app's first window BEFORE the AX move
             // below: the window is created asynchronously after spawn, and
@@ -2814,10 +2906,7 @@ impl MacosVirtualDisplayBackend {
             }
             match (window_seen, exit_status) {
                 (false, Some(status)) => {
-                    return Err(ComputerUseError::unavailable(format!(
-                        "open: the program exited without showing a window ({status}) — a \
-                         bad binary or a purely CLI tool fails here"
-                    )));
+                    return Err(open_no_window_error(status));
                 }
                 (false, None) => {
                     log::warn!(
@@ -3088,9 +3177,9 @@ fn released_modifier_key(flag: CGEventFlags) -> Key {
 /// display's bounds before every post), screenshots are captured from the
 /// display's own bounds (a window overhanging into them contributes its
 /// pixels — window-level straddle is disclosed, display-level overlap is
-/// verified away at park time), and apps opened with `open` launch into the
-/// user's graphics session first and are AX-moved into the display
-/// best-effort — without the Accessibility grant an opened app's window can
+/// verified away at park time), and apps launched through the app-launch
+/// channel start in the user's graphics session first and are AX-moved into
+/// the display best-effort — without the Accessibility grant an opened app's window can
 /// stay visible on the user's desktop. Apps opened into the virtual display
 /// are not wound down this round: neither Stop nor dropping the backend
 /// (which removes the display) terminates them — they keep running, and
@@ -3122,8 +3211,9 @@ fn capability_target_note() -> String {
      cleanly surfaces as the overlap disclosure below); events are delivered \
      directly to the target app \
      and may not reach every app (e.g. WebKit content processes on recent \
-     macOS may ignore them); apps opened with open launch into the user's \
-     graphics session and their FRONT window is moved into the virtual display \
+     macOS may ignore them); apps launched through the app-launch channel \
+     start in the user's graphics session and their FRONT window is moved \
+     into the virtual display \
      best-effort — an app's other windows may stay outside, a window larger \
      than the display cannot sit fully inside it (such an app becomes \
      undrivable once its one-minute ownership grace expires), and \
@@ -3134,8 +3224,8 @@ fn capability_target_note() -> String {
      binary that keeps running without a window reports its real pid and \
      is equally undrivable; re-opening an already-running app attributes \
      its existing in-display window's owner so the app stays drivable \
-     (owner-name match preferred; a crashed `open` launch can be \
-     attributed to a pre-existing app)); \
+     (owner-name match preferred; a launch that crashed after the launcher \
+     exited 0 can be attributed to a pre-existing app)); \
      the session shares the \
      user account's clipboard with their real desktop (the general \
      pasteboard is per login session, not per display) — what the agent \
@@ -3192,11 +3282,17 @@ fn capability_target_note_with(park_failed: bool, park_failures: u32) -> String 
 
 /// The model-facing operational notes (same pin-the-real-text rationale as
 /// [`capability_target_note`]). Discloses the cursor_position semantics (a
-/// virtual display has no cursor of its own) and the open-pid discovery
-/// residual (a rare unrelated window inside the discovery budget can be
-/// attributed to the wrong app).
+/// virtual display has no cursor of its own), the open LAUNCH FORM (the
+/// full .app bundle path is the valid program; the `open` launcher and
+/// executables inside a bundle are forbidden — the text explains why and
+/// [`validate_program`] rejects both shapes before spawn, though there is
+/// deliberately no NAME normalization: a bare app name is still not
+/// resolved to a bundle), and the open-pid discovery residual (a rare
+/// unrelated window inside the discovery budget can be attributed to the
+/// wrong app).
 fn capability_notes() -> String {
-    "macos virtual display: coordinates are CGEvent global points relative to the \
+    format!(
+        "macos virtual display: coordinates are CGEvent global points relative to the \
      virtual display's own bounds; mouse events target the targetable app at \
      the point (windows outside this session's scope — e.g. a user window \
      overhanging the parked display — are never targeted; the targetable \
@@ -3214,10 +3310,21 @@ fn capability_notes() -> String {
      the key sitting at that US position (e.g. Cmd+A may act as Cmd+Q on AZERTY), \
      so prefer named keys (Enter, arrows, F-keys) or typed text where possible; \
      the capture uses the CGWindowList path, which on Sequoia+ \
-     sits behind the periodic keep-allowing-screen-recording confirmation; apps \
-     launched with open take a moment before their windows appear, arguments \
-     passed with open apply only on a fresh launch (opening an already-running \
-     app just activates it and drops the arguments), an opened app shares \
+     sits behind the periodic keep-allowing-screen-recording confirmation; \
+     the launch form matters: pass the FULL path to the app's .app bundle as \
+     `program` (not just the app name — a bare name would be spawned as an \
+     executable and fail; {OPEN_APP_LOCATIONS}); do not pass the `open` launcher \
+     itself as the program (its exit 0 says nothing about the launched app's \
+     window: a launch through it would report `exited without showing a \
+     window` while the app actually starts on the user's desktop), and do \
+     not pass an executable inside a bundle such as its Contents/MacOS \
+     binary (macOS launch constraints kill inner executables with SIGKILL) — \
+     the tool rejects both trap shapes up front with an explicit error, so \
+     neither can partially succeed; apps launched \
+     through the app-launch channel take a moment before their windows \
+     appear, arguments passed on a launch apply only on a fresh launch \
+     (launching an already-running app just activates it and drops the \
+     arguments), a launched app shares \
      the account's clipboard with the user's real one (copies and pastes \
      cross over in both directions — the pasteboard is per login session, \
      not per display), and the pid \
@@ -3231,7 +3338,7 @@ fn capability_notes() -> String {
      running with a window fully inside the display (an activate-only \
      re-open, owner-name match preferred): then that window's owner pid is \
      reported and the app stays drivable — a launch that crashed after \
-     `open` exited 0 cannot be told apart from such a re-open and can be \
+     the launcher exited 0 cannot be told apart from such a re-open and can be \
      attributed to a pre-existing app. A pid-0 app cannot be driven at \
      all (even clicks only reach windows fully inside the display or this \
      session's apps), and its window stays wherever it opened — on the \
@@ -3239,7 +3346,7 @@ fn capability_notes() -> String {
      user moves or quits it themselves (a directly launched binary that \
      keeps running without a window reports its real pid and is equally \
      undrivable)"
-        .to_string()
+    )
 }
 
 impl ComputerUseBackend for MacosVirtualDisplayBackend {
@@ -5732,7 +5839,12 @@ mod tests {
 
     /// Launch-program classification: `.app` bundles (case-insensitive) go
     /// to `open -a`, plain executables exec directly, empties and NULs are
-    /// rejected before they can panic std::process::Command.
+    /// rejected before they can panic std::process::Command, and the two
+    /// trap shapes (the `open` launcher, executables inside a bundle) are
+    /// rejected BEFORE spawn with an error naming the valid form. Trailing
+    /// slashes carry no path information and are trimmed first: a
+    /// trailing-slash launcher still hits the launcher rejection, and a
+    /// bundle with redundant separators still classifies as the bundle.
     #[test]
     fn open_program_classification_and_validation() {
         assert!(is_app_bundle("/Applications/Safari.app"));
@@ -5743,7 +5855,221 @@ mod tests {
         assert!(validate_program("").is_err());
         assert!(validate_program("   ").is_err());
         assert!(validate_program("a\0b").is_err());
+        // Slash-only input names nothing once the trailing slashes are
+        // trimmed — the empty-program error, not an Ok("").
+        assert!(validate_program("/").is_err());
+        assert!(validate_program("///").is_err());
         assert_eq!(validate_program(" /usr/bin/top ").unwrap(), "/usr/bin/top");
+        // The trailing separator/whitespace run is normalized off the
+        // accepted value too: "bin/tool /" names "bin/tool".
+        assert_eq!(validate_program("bin/tool /").unwrap(), "bin/tool");
+        // NUL precedence: the NUL check runs before the trap checks, so a
+        // NUL in a trap-shaped program gets the NUL error.
+        let nul = validate_program("open\0").unwrap_err().to_string();
+        assert!(nul.contains("NUL"), "{nul}");
+        // Launcher shapes (they stranded a live session) — rejected
+        // pre-spawn with the valid form and every install location
+        // disclosed (each location clause pinned as a distinct phrase, so
+        // dropping one clause goes red):
+        for trap in [
+            "open",
+            "/usr/bin/open",
+            "/usr/bin/OPEN",
+            "bin/open ",
+            "Open",
+            // Trailing slashes are trimmed before the launcher test, so a
+            // trailing-slash launcher cannot slip past as an executable —
+            // not even when whitespace hides behind the separators (the
+            // final component would otherwise be "open " and dodge the
+            // launcher test into a doomed exec).
+            "open/",
+            "/usr/bin/open/",
+            "OPEN//",
+            "open /",
+            "open\t/",
+            "open // /",
+        ] {
+            let error = validate_program(trap).unwrap_err().to_string();
+            assert!(error.contains("full .app bundle path"), "{trap}: {error}");
+            assert!(
+                error.contains("in-box apps live in /System/Applications"),
+                "{trap}: the rejection must disclose where in-box apps \
+                 actually live: {error}"
+            );
+            assert!(
+                error.contains("user-installed apps in /Applications"),
+                "{trap}: the rejection must disclose the user install \
+                 location: {error}"
+            );
+            assert!(
+                error.contains("/System/Applications/Utilities"),
+                "{trap}: the rejection must disclose the Utilities subfolder: {error}"
+            );
+        }
+        for trap in [
+            "TextEdit.app/Contents/MacOS/TextEdit",
+            "/System/Applications/TextEdit.APP/Contents/MacOS/TextEdit",
+            "my.app/binary",
+        ] {
+            let error = validate_program(trap).unwrap_err().to_string();
+            assert!(error.contains("full .app bundle path"), "{trap}: {error}");
+            assert!(
+                error.contains("e.g. /System/Applications/Calculator.app"),
+                "{trap}: the rejection must cite the same stock-macOS \
+                 example as the rule: {error}"
+            );
+        }
+        // Shapes that reach inside a `.app`-named directory without naming
+        // an executable (`/.` names the bundle itself, `/..` its parent)
+        // still err conservative with the inner-executable rationale —
+        // pinned as deliberate, so a silent relaxation goes red.
+        for near_bundle in ["X.app/.", "X.app/.."] {
+            let error = validate_program(near_bundle).unwrap_err().to_string();
+            assert!(
+                error.contains("full .app bundle path"),
+                "{near_bundle}: {error}"
+            );
+        }
+        // Shapes that merely resemble a trap stay valid: an app literally
+        // named "Open" (final component "open.app"), a bare name starting
+        // with "open", and plain executables.
+        assert!(validate_program("/Applications/Open.app").is_ok());
+        assert!(validate_program("openbeta").is_ok());
+        assert!(validate_program("/usr/bin/ffmpeg").is_ok());
+        // Trailing slashes name the bundle itself, not an executable
+        // inside it — the path classifies as the bundle it is
+        // (case-insensitive) instead of being rejected with the
+        // inner-executable trap error, no matter how many separators.
+        assert_eq!(
+            validate_program("/Applications/Safari.app/").unwrap(),
+            "/Applications/Safari.app"
+        );
+        assert_eq!(
+            validate_program("/tmp/thing.APP/").unwrap(),
+            "/tmp/thing.APP"
+        );
+        assert_eq!(
+            validate_program("/Applications/Safari.app//").unwrap(),
+            "/Applications/Safari.app"
+        );
+        assert_eq!(
+            validate_program("/tmp/thing.APP///").unwrap(),
+            "/tmp/thing.APP"
+        );
+    }
+
+    /// The two remaining direct-exec launch failures AND the bundle
+    /// channel's launcher-exit failure carry the launch-form contract
+    /// themselves (a failed action drains its warnings, so the capability
+    /// notes only surface with the NEXT successful action): the guidance
+    /// is pinned through the real error constructors, so a reword that
+    /// drops it breaks the suite instead of silently reopening the
+    /// unguided-failure gap.
+    #[test]
+    fn launch_failure_errors_carry_the_form_tail() {
+        use std::os::unix::process::ExitStatusExt;
+        let spawn = open_spawn_error(&std::io::Error::from_raw_os_error(2)).to_string();
+        assert!(
+            spawn.contains("to launch an app, pass the full .app bundle path as `program`"),
+            "the spawn failure must carry the launch-form tail with its \
+             lead-in: {spawn}"
+        );
+        assert!(spawn.contains("cannot launch the program"), "{spawn}");
+        let no_window = open_no_window_error(std::process::ExitStatus::from_raw(0)).to_string();
+        assert!(
+            no_window.contains("to launch an app, pass the full .app bundle path as `program`"),
+            "the exited-without-window failure must carry the launch-form \
+             tail with its lead-in: {no_window}"
+        );
+        assert!(
+            no_window.contains("exited without showing a window"),
+            "{no_window}"
+        );
+        // from_raw(0x100) = wait status for exit code 1 (from_raw(1) would
+        // be signal-death, not an exit code).
+        let launcher_exit =
+            open_launcher_exit_error(std::process::ExitStatus::from_raw(0x100)).to_string();
+        assert!(
+            launcher_exit.contains("in-box apps live in /System/Applications"),
+            "the launcher-exit failure must disclose where in-box apps \
+             actually live so a misrouted bundle path can self-correct \
+             in-band: {launcher_exit}"
+        );
+        assert!(
+            launcher_exit.contains("user-installed apps in /Applications"),
+            "the launcher-exit failure must disclose the user install \
+             location: {launcher_exit}"
+        );
+        assert!(
+            launcher_exit.contains("/System/Applications/Utilities"),
+            "the launcher-exit failure must disclose the Utilities subfolder: \
+             {launcher_exit}"
+        );
+        assert!(
+            launcher_exit.contains("the launcher exited with"),
+            "{launcher_exit}"
+        );
+    }
+
+    /// The open launch wiring is pinned at the source level: the launch
+    /// path must reject the trap shapes before any spawn and classify the
+    /// VALIDATED (slash-trimmed) value, all three launch failures must be
+    /// built through the pinned error constructors, and the no-app pivot
+    /// error must name the open action and the launch form. These wires
+    /// have no behavioral test (the open flow needs a real spawn) and no
+    /// lint backstop (`dead_code` is allowed crate-wide), so a revert to
+    /// inline errors, to classifying the raw input, or to an unguided
+    /// pivot error would otherwise stay green.
+    #[test]
+    fn open_launch_wiring_validates_then_classifies_through_constructors() {
+        let prod = production_source();
+        assert!(
+            prod.contains("let program = validate_program(program)?;"),
+            "launch must reject the trap shapes before any spawn"
+        );
+        assert!(
+            prod.contains("if is_app_bundle(program) {"),
+            "classification must run on the validated (slash-trimmed) \
+             program, or the strip never reaches the bundle channel"
+        );
+        assert!(
+            prod.contains("open_launcher_exit_error(status)"),
+            "the launcher-exit failure must carry the location disclosure"
+        );
+        assert!(
+            prod.contains("open_spawn_error(&error)"),
+            "the spawn failure must carry the launch-form tail"
+        );
+        assert!(
+            prod.contains("open_no_window_error(status)"),
+            "the exited-without-window failure must carry the tail"
+        );
+        assert!(
+            prod.contains("open an app first — with the `open` action, pass the full"),
+            "the no-app pivot error must name the open action and lead into \
+             the form clause"
+        );
+        assert!(
+            prod.contains(".app bundle path as `program` — or click inside an"),
+            "the no-app pivot error must carry the launch form (it is the \
+             error a stranded session pivots on)"
+        );
+        // Order, not just presence: the validate call must precede BOTH
+        // spawn sites, or a rejected trap shape reaches spawn for real
+        // (substring pins alone survive moving the line below the spawns).
+        let validate_at = prod
+            .find("let program = validate_program(program)?;")
+            .expect("launch must validate the program before any spawn");
+        for spawn in ["Command::new(\"/usr/bin/open\")", "Command::new(program)"] {
+            let spawn_at = prod
+                .find(spawn)
+                .unwrap_or_else(|| panic!("{spawn} must exist in the launch flow"));
+            assert!(
+                validate_at < spawn_at,
+                "the validate call must precede the {spawn} spawn — a \
+                 rejected trap shape must never reach spawn"
+            );
+        }
     }
 
     /// Pid-discovery name preference: the program stem is the final path
@@ -5873,7 +6199,7 @@ mod tests {
         // ...and the honest open residual: launchd starts the app in the
         // user's session; the AX move is best-effort and FRONT-WINDOW-ONLY
         // (an app's other windows may stay outside).
-        assert!(note.contains("launch into the user's graphics session"));
+        assert!(note.contains("start in the user's graphics session"));
         assert!(note.contains("moved into the virtual display best-effort"));
         assert!(
             note.contains("FRONT window"),
@@ -5944,6 +6270,62 @@ mod tests {
         // pid 0 when nothing matches.
         assert!(notes.contains("watching for a new window on the virtual display"));
         assert!(notes.contains("only when their window already overlaps the display's bounds"));
+        // The launch-form contract (the two live-session trap shapes): the
+        // FULL bundle path is the named form, both trap shapes are
+        // forbidden BY TEXT with their failure modes stated, the notes name
+        // where in-box apps actually live, and the code-level up-front
+        // rejection is disclosed so the text and `validate_program` tell
+        // one story.
+        assert!(
+            notes.contains("pass the FULL path to the app's .app bundle as `program`"),
+            "the notes must name the full bundle path as the launch form"
+        );
+        assert!(
+            notes.contains("not just the app name"),
+            "a bare app name is spawned as an executable and fails — the notes \
+             must say so"
+        );
+        assert!(
+            notes.contains("a bare name would be spawned as an executable and fail"),
+            "the bare-name consequence must be stated in the notes"
+        );
+        assert!(
+            notes.contains("in-box apps live in /System/Applications"),
+            "the notes must disclose where in-box apps actually live (the \
+             sealed system volume, not /Applications)"
+        );
+        assert!(
+            notes.contains("the system tools in /System/Applications/Utilities"),
+            "the Utilities subfolder must be disclosed (Terminal, Activity \
+             Monitor & co. live one level below /System/Applications): {notes}"
+        );
+        assert!(
+            notes.contains("do not pass the `open` launcher itself as the program"),
+            "the launcher-as-program trap must be forbidden in the notes"
+        );
+        assert!(
+            notes.contains("exited without showing a window"),
+            "the launcher's misleading no-window failure must be named"
+        );
+        assert!(
+            notes.contains(
+                "do not pass an executable inside a bundle such as its \
+                            Contents/MacOS binary"
+            ),
+            "the inner-executable trap must be forbidden in the notes"
+        );
+        assert!(
+            notes.contains("launch constraints kill inner executables"),
+            "the inner-executable direct-exec failure mode must be disclosed"
+        );
+        assert!(
+            notes.contains("rejects both trap shapes up front"),
+            "the code-level pre-spawn rejection must be disclosed in the notes"
+        );
+        assert!(
+            notes.contains("neither can partially succeed"),
+            "neither trap shape can yield a partial success"
+        );
         assert!(
             notes.contains("the USER opens during the brief search"),
             "the name-match residual (a user window can be claimed) must be disclosed"
