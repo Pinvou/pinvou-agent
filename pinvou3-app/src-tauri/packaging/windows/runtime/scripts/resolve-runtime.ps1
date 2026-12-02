@@ -368,7 +368,10 @@ function Get-GitOutput {
   if ($code -ne 0) {
     throw "Unable to inspect Windows runtime submodule: $($output -join ' ')"
   }
-  return ($output -join "`n").Trim()
+  # stderr lines arrive as ErrorRecord objects; keep them in the throw above
+  # but out of the parsed value, where a benign warning line would break the
+  # anchored matchers of value callers.
+  return (($output | Where-Object { $_ -is [string] }) -join "`n").Trim()
 }
 
 function Get-SuperprojectGitlinkCommit {
@@ -382,7 +385,7 @@ function Get-SuperprojectGitlinkCommit {
   if ($code -ne 0) {
     throw "Unable to inspect the main-repository Windows runtime gitlink: $($output -join ' ')"
   }
-  $line = ($output -join "`n").Trim()
+  $line = (($output | Where-Object { $_ -is [string] }) -join "`n").Trim()
   if ($line -notmatch "^160000 ([0-9a-fA-F]{40}) 0`t") {
     throw "Windows runtime submodule gitlink is missing or unresolved in the main-repository index: $sourcePath"
   }
@@ -851,8 +854,10 @@ function Expand-FlattenedRuntime {
   # cleanup below degrades to a warning when it fails, so tests (and any
   # future caller) claim leftover trees by this record instead of diffing
   # names in shared TEMP -- a name diff can swallow a concurrent run's active
-  # extraction tree. Initialized here because -ImportFunctionsOnly skips the
-  # top-level statements.
+  # extraction tree. Initialized here (rather than at the top level) so the
+  # value exists in every mode, including -ImportFunctionsOnly imports: the
+  # import-only early-return is the script's last statement, so the top-level
+  # statements above still run, but nothing top-level assigns this variable.
   if (-not (Get-Variable -Name RuntimeExpandCleanupFailures -Scope Script -ErrorAction SilentlyContinue)) {
     $script:RuntimeExpandCleanupFailures = @()
   }
@@ -956,6 +961,10 @@ function Test-ManagedArchiveExpansion {
 function Get-RuntimeDescriptorContent {
   param($Manifest, [string]$StageId)
   $relativeRoot = "target/windows-runtime/$StageId"
+  # Keep this literal in sync with the component selector: Get-VerifiedManifest
+  # locates the redistributable by the manifest component tag ("vc_redist")
+  # while this descriptor reads it by the staged path. A manifest satisfying
+  # one selector but not the other passes staging and then fails here.
   $vcRedistRelativePath = "payload/vc_redist/VC_redist.x64.exe"
   $vcRedistPath = Join-Path $stagingRoot $vcRedistRelativePath.Replace('/', '\')
   if (-not (Test-Path -LiteralPath $vcRedistPath -PathType Leaf)) {

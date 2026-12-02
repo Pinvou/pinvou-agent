@@ -74,7 +74,10 @@ function Invoke-Git {
   if ($exitCode -ne 0) {
     throw "$FailureMessage $($output -join ' ')"
   }
-  return @($output)
+  # Value callers parse the merged stream (the gitlink regex anchors on the
+  # first line), so strip stderr's ErrorRecord objects here while the throw
+  # above keeps the full capture for diagnostics.
+  return @($output | Where-Object { $_ -is [string] })
 }
 
 function Get-GitlinkCommit {
@@ -97,8 +100,17 @@ function Get-CurrentRuntimeCommit {
   if (-not (Test-Path -LiteralPath (Join-Path $runtimeRoot ".git"))) {
     return ""
   }
-  $output = & git -C $runtimeRoot rev-parse HEAD 2>$null
-  if ($LASTEXITCODE -ne 0) {
+  # Windows PowerShell 5.1 converts native stderr into ErrorRecord objects;
+  # under the script's Stop default a benign git stderr line (e.g. a
+  # dubious-ownership notice) would abort before the empty-commit fallback
+  # can run. Only git's exit code may decide the outcome.
+  $previousPreference = $ErrorActionPreference
+  try {
+    $ErrorActionPreference = 'Continue'
+    $output = @(& git -C $runtimeRoot rev-parse HEAD 2>$null)
+    $code = $LASTEXITCODE
+  } finally { $ErrorActionPreference = $previousPreference }
+  if ($code -ne 0) {
     return ""
   }
   return ($output -join "`n").Trim().ToLowerInvariant()
