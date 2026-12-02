@@ -74,15 +74,14 @@ function Invoke-Git {
   if ($exitCode -ne 0) {
     throw "$FailureMessage $($output -join ' ')"
   }
-  # Value callers parse the merged stream (the gitlink regex anchors on the
-  # first line), so strip stderr's ErrorRecord objects here while the throw
-  # above keeps the full capture for diagnostics.
-  return @($output | Where-Object { $_ -is [string] })
+  # Successful stderr is retained in the value on purpose (pinned by the
+  # cache-behavior contract); value callers strip it at their parse site.
+  return @($output)
 }
 
 function Get-GitlinkCommit {
   $lines = Invoke-Git -WorkingDirectory $repoRoot -Arguments @("ls-files", "--stage", "--", $runtimePath) -FailureMessage "Unable to inspect the Windows runtime gitlink."
-  $line = ($lines -join "`n").Trim()
+  $line = (($lines | Where-Object { $_ -is [string] }) -join "`n").Trim()
   if ($line -notmatch "^160000 ([0-9a-fA-F]{40}) 0`t") {
     throw "Windows runtime gitlink is missing or unresolved: $runtimePath"
   }

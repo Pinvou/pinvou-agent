@@ -331,8 +331,8 @@ assert.ok(
 );
 assert.match(
   initScript,
-  /return @\(\$output \| Where-Object \{ \$_ -is \[string\] \}\)/u,
-  "init-submodule's git value reader must strip stderr ErrorRecords the same way",
+  /\$line = \(\(\$lines \| Where-Object \{ \$_ -is \[string\] \}\) -join "`n"\)\.Trim\(\)/u,
+  "the gitlink parser must strip stderr ErrorRecords at the parse site while Invoke-Git keeps the pinned stderr retention",
 );
 assert.match(
   initScript,
