@@ -102,7 +102,7 @@ ignore = [
     #
     # RUSTSEC-2026-0367/0368/0369 (zip 8.x extract-family) RETIRED:
     # calamine 0.38 requires zip ^9, and all three workspaces now pin
-    # calamine = "0.38" — the graph converges on a single zip 9.1.0 and no
+    # calamine = "0.38" — the graph converges on a single zip 9.7.3 and no
     # longer contains a vulnerable zip. The round-30 reachability note (the
     # graph never calls the wholesale `ZipArchive::extract()` /
     # stream-extract APIs — every direct zip consumer iterates `by_index`
@@ -110,18 +110,9 @@ ignore = [
     # posture: if a future downgrade below zip 9 re-enters the tree, these
     # three advisories trip CI again.
     #
-    # RUSTSEC-2026-0381 (webpki-roots 0.26) ignore removed (2026-10): the
-    # current advisory DB no longer matches the locked graph — cargo deny
-    # reports advisory-not-detected for the 0.26.11 copy (ureq 2.12.1,
-    # frozen by the fastembed platform-floor hold, and tokio-tungstenite
-    # 0.30). For the record: 0.26.11 was a semver compatibility shim
-    # carrying no root data of its own — it re-exported `TLS_SERVER_ROOTS`
-    # from webpki-roots 1.0.10, the patched line every parent lock
-    # resolves; the current DB lists 0.26.11 under `unaffected` (its
-    # `patched` range is `>= 1.0.10`; 0.26.11 is the last 0.26.x release).
-    # If a future advisory-DB revision re-covers the shim, the advisories
-    # check fails CI again — re-add an ignore with that justification then,
-    # or (the real cleanup) migrate those consumers to webpki-roots 1.x.
+    # RUSTSEC-2026-0381 now explicitly excludes the 0.26.11 compatibility
+    # wrapper. Keep it scanned normally: no ID ignore, including for older
+    # 0.26.x packages or affected 1.x root data.
 ]
 # unmaintained 保留 "workspace":父 crate 依赖图比子模块深
 # (子模块 + Tauri GTK3/glib + fastembed),实测 unmaintained="all" 会命中 bincode、
@@ -137,10 +128,13 @@ unmaintained = "workspace"
 # unsound="all" 探针恰好只命中它。GTK hold 移动时在此重评。
 unsound = "workspace"
 # Restored to "deny": the supported non-yanked dependency update this block
-# waited for has landed — calamine 0.38 with a single zip 9.1.0 in the graph —
+# waited for has landed — calamine 0.38 with a single zip 9.7.3 in the graph —
 # so yanked releases are denied again. Reassess immediately if an advisory
 # affects the pinned version.
 yanked = "deny"
+# 未命中的 advisory 例外仍须报错，避免单项临时维护提示例外在依赖
+# 移除后继续残留。后续新增例外也必须随其依赖图重新评估。
+unused-ignored-advisory = "deny"
 
 [licenses]
 version = 2
