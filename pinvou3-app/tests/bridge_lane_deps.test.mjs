@@ -483,6 +483,7 @@ const EXPECTED_CLUSTER_KEYS = {
     'evictedSessionDrafts',
     'historyRefreshPending',
     'historyRefreshTimer',
+    'initialSessionMode',
     'invalidateScheduledRecentRunsForSession',
     'invoke',
     'itemIdSeq',
