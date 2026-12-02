@@ -559,7 +559,7 @@ assert.match(
 );
 assert.match(
   releaseAssetsScript,
-  /# Validate the entire file set before any network request or payload mutation\.\n  foreach \(\$entry in \$entries\) \{/u,
+  /# Validate the entire file set before any network request or payload mutation\.\r?\n {2}foreach \(\$entry in \$entries\) \{/u,
   "the pre-download validation loop must iterate the full locked entry set, not a placeholder collection",
 );
 const entryValidationLoop = releaseAssetsScript.indexOf(
