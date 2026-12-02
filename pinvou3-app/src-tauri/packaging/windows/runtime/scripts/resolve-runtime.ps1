@@ -674,7 +674,10 @@ function Test-StagedFilesAgainstTrustedManifest {
     $expectedByPath = [System.Collections.Generic.Dictionary[string, object]]::new([System.StringComparer]::OrdinalIgnoreCase)
     # Entries verified below are handed back so the caller can build the
     # stage manifest from them without a second full hash pass of the tree.
-    $verifiedEntries = @()
+    # Accumulate in a List: `+=` on object[] reallocates and copies the whole
+    # array on every file (quadratic on staged trees with tens of thousands
+    # of files), and the reuse path pays that for a result it discards.
+    $verifiedEntries = [System.Collections.Generic.List[object]]::new()
     foreach ($entry in $entries) {
       $relativePath = ([string]$entry.path).Replace('\', '/')
       $sha256 = ([string]$entry.sha256).ToLowerInvariant()
@@ -709,11 +712,11 @@ function Test-StagedFilesAgainstTrustedManifest {
         return $false
       }
       $expectedByPath.Add($relativePath, $entry)
-      $verifiedEntries += [pscustomobject]@{
+      $verifiedEntries.Add([pscustomobject]@{
         path = $relativePath
         bytes = [long]$entry.bytes
         sha256 = $sha256
-      }
+      })
     }
 
     $actualPaths = @(Get-StagedRelativePaths -Root $Root)
