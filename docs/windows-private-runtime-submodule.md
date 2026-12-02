@@ -65,7 +65,8 @@ npm --prefix pinvou3-app run runtime:windows:init
 ```
 
 `CodeWhale` 当前没有嵌套 submodule，因此不需要 `--recursive`。`runtime:windows:init` 会比较主仓库 gitlink 与本地 runtime
-commit；一致且工作树内容与 HEAD 一致（已下载的 Release 附件经 git clean filter 比对）时，跳过 submodule update 与重复下载。脚本输出的
+commit；一致时即跳过 submodule update 与重复下载（init 本身不做工作树比对；工作树内容与 HEAD 是否一致的深检查——已下载的
+Release 附件经 git clean filter 比对——由后续 resolve/stage 流程的 `Assert-RuntimeTrackedFilesClean` 执行）。脚本输出的
 `PINVOU3_WINDOWS_RUNTIME_CACHE_KEY=pinvou3-windows-runtime-v6-<commit>-<lock-sha-prefix>` 可作为 Jenkins 缓存键，缓存
 runtime checkout 和 `pinvou3-app/src-tauri/target/windows-runtime`（校验过的 Release 附件存入其中的
 `release-assets/<附件 SHA-256>` 子目录，无需单独缓存 `.git/modules/.../lfs/objects`）；lock 文件内容变化时缓存键随之
