@@ -35,7 +35,9 @@ function Get-RuntimeReleaseProxy {
     if ($entry -eq '*') { $bypass += '.*'; continue }
     # NO_PROXY entries may carry a scheme prefix ("https://host"); strip it so
     # such entries still bypass, matching what the Git/Node transports accept.
-    $entry = $entry -replace '^[A-Za-z][A-Za-z0-9+.-]://', ''
+    # The scheme class must be quantified, or only two-character schemes match
+    # and "https://host" falls through to the ignored-entry warning below.
+    $entry = $entry -replace '^[A-Za-z][A-Za-z0-9+.-]+://', ''
     if ($entry -match '^(?<host>\*?\.?[A-Za-z0-9_.-]+)(?::(?<port>[0-9]+))?$') {
       $hostName = $Matches['host'].TrimStart('*', '.')
       $scheme = 'https?://'
@@ -47,11 +49,11 @@ function Get-RuntimeReleaseProxy {
         else { $port = ':' + [Regex]::Escape($Matches['port']) }
       }
       # Windows PowerShell 5.1 (System.Net.WebProxy) matches each bypass
-      # pattern against the request URL — "<scheme>://<authority>/<path>" —
-      # not the bare authority. A trailing $ anchor therefore never matches
-      # and every NO_PROXY host would silently ride the proxy. Anchor only
+      # pattern against "<scheme>://<authority>[:port]" with no path, where a
+      # bare-authority pattern with a $ anchor already matches. pwsh 7 (.NET
+      # Core) appends the request path to that match string, so anchor only
       # the scheme at the start and let the tail accept the path's first
-      # slash or end-of-string.
+      # slash or end-of-string — one pattern, correct on both runtimes.
       $bypass += '^' + $scheme + '(?:[^/:]+\.)*' + [Regex]::Escape($hostName) + $port + '(?:/|$)'
     } else {
       # Report instead of silently proxying an entry the operator asked to
