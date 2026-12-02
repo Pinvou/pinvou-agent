@@ -6997,6 +6997,16 @@ async function desktopMaterializedDraftDoesNotPublishAnUnconfirmedMode() {
   confirmMode({ mode: 'plan' });
   assert.equal(await send, true);
   assert.deepEqual(submitted, ['plan']);
+
+  confirmMode = null;
+  const open = bridge.sessions.switchToSession('chat-uncached-plan');
+  await tick();
+  assert.equal(typeof confirmMode, 'function');
+  bridge.chat.prefillComposer('separate draft');
+  assert.equal(bridge.state.get('chat').modeState.mode, null);
+  confirmMode({ mode: 'plan' });
+  await open;
+  assert.equal(bridge.state.get('chat').modeState.mode, 'plan');
 }
 
 async function remoteAcceptPlanConvergesAcrossClients() {
