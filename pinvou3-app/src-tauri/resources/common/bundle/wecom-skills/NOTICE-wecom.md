@@ -469,3 +469,15 @@ WARN 退化为无注入（转换照常）。两侧内容一致性由 `macos_syst
 共同守护（任一侧模板漂移即红）；skill 树不在 bundle 内容哈希内，交付靠
 `BUNDLE_VERSION` 0.36 → 0.37 槽位升级（见
 `runtime_bundle/platform/mod.rs`）。此为本地修改，下次上游 sync 需重放。
+
+### 2026-12-02 内容勘误（共享区快照回流,空白级,无正文文字变化）
+
+本轮随 src-tauri 共享区对齐快照（b7a814bc8b）清了一处空白勘误,涉及 10 个
+references/SKILL.md 文件,全部为行尾双空格移除、行内/段间空行移除或行尾空白
+清理,正文文字逐字节不变：calendar-freebusy.md（bash 注释行尾空格）、
+email/security.md（文末空行）、meeting-list.md（3 处空行）、wecomcli-pptx 的
+component-codeblock/create-from-material/create-from-scratch（行尾双空格）、
+sheet/SKILL.md（空行行内空格 + 3 处 markdown 行尾双空格）、smartpage 的
+formula/math.md 与 mdx-syntax.md、smartsheet 的 smart-sheet-view-types.md。
+其中 markdown 行尾双空格在渲染层表示硬换行,移除后为软换行——按快照内容
+为准;下次上游 sync 若快照仍带这些空白,照常重放移除。
