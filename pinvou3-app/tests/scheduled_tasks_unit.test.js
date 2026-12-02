@@ -6873,7 +6873,11 @@ async function desktopQueueIgnoresLateModeAcknowledgments() {
   await bridge.interaction.syncModeState();
   await bridge.chat.sendMessage('another Plan', {}, null, 'plan');
   assert.equal(steerCalls, 0);
-  assert.equal(bridge.state.get('chat').queued[0].text, 'another Plan');
+  const queued = bridge.state.get('chat').queued[0];
+  assert.equal(queued.text, 'another Plan');
+  assert.equal(await bridge.chat.interruptAndSendQueued(sid, queued.id, null), false);
+  assert.equal(bridge.state.get('chat').queued[0].id, queued.id);
+  assert.equal(harness.calls.some((call) => call.cmd === 'cancel_generation'), false);
   nextAck();
   await tick();
 }

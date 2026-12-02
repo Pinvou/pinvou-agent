@@ -2198,7 +2198,14 @@ function persistPinvouReviews() { return pinvouSharedtauriChat().persistPinvouRe
     armOutcomeReconcileWatchdog(sid, item);
   }
 
-  async function interruptAndSendQueued(sid, queuedId) {
+  async function interruptAndSendQueued(sid, queuedId, expectedMode = sessionMode(sid)) {
+    if (expectedMode !== "plan" && expectedMode !== "yolo") {
+      runSyncOnSession(sid, function () {
+        addSystemItem("⚠️ " + bt("sessionModeChanged"), { turnErrorNotice: true });
+      });
+      if (state.activeSessionId === sid) await context.refreshActiveMode();
+      return false;
+    }
     if (interruptInFlight[sid] || queueMutationInFlight[sid]) {
       runSyncOnSession(sid, function () {
         addSystemItem("⚠️ " + bt("interruptBusy"));
@@ -2208,7 +2215,7 @@ function persistPinvouReviews() { return pinvouSharedtauriChat().persistPinvouRe
     }
     interruptInFlight[sid] = true;
     try {
-      return await runQueuedZap(sid, queuedId, sessionMode(sid));
+      return await runQueuedZap(sid, queuedId, expectedMode);
     } finally {
       interruptInFlight[sid] = false;
     }

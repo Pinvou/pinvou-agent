@@ -3510,7 +3510,7 @@ const ToolWelcomeCard = ({ toolId, t, onSend }) => {
           console.warn("[pinvou3][chat-ui] interruptAndSendQueued unavailable on this host");
           return;
         }
-        await bridge.chat.interruptAndSendQueued(activeSessionId, queuedId);
+        await bridge.chat.interruptAndSendQueued(activeSessionId, queuedId, composerMode);
       }
 
       /**
