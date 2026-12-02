@@ -1,9 +1,8 @@
-# Windows runtime manifest contract suite. Scope note: production already
-# consumes the contract library directly -- resolve-runtime.ps1 runs
-# Assert-WindowsRuntimeStagedFilesDeclared on every manifest read and
-# Assert-WindowsRuntimeStagedFilesExact inside Stage-Submodule, and that
-# production wiring is itself pinned by tests/windows_runtime_packaging_
-# contract.test.js. This suite is the library's direct test home (per-throw-
+# Windows runtime manifest contract suite. Scope note: production staging now
+# validates via Test-StagedFilesAgainstTrustedManifest / Test-StageManifest
+# inside resolve-runtime.ps1 (pinned by tests/windows_runtime_packaging_
+# contract.test.js); this suite is the shared library's direct test home for
+# the Assert-WindowsRuntimeStagedFilesDeclared/Exact entry points (per-throw-
 # site negative cases), run via `npm run test:windows-runtime-manifest` in
 # pr-check's Windows job.
 #

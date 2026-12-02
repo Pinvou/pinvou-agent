@@ -81,6 +81,22 @@ const runtimeManifestHarness = readApp(
   "scripts",
   "test-runtime-manifest-contract.ps1",
 );
+const releaseAssetsScript = readApp(
+  "src-tauri",
+  "packaging",
+  "windows",
+  "runtime",
+  "scripts",
+  "release-assets.ps1",
+);
+const runtimeReleaseBody = readApp(
+  "src-tauri",
+  "packaging",
+  "windows",
+  "runtime",
+  "scripts",
+  "RuntimeReleaseBody.cs",
+);
 const installerHook = readApp(
   "src-tauri",
   "packaging",
@@ -145,12 +161,12 @@ for (const contract of [
   "manifest SHA-256",
   "Test-LfsPointer",
   "Test-ManagedArchiveExpansion",
-  "Assert-WindowsRuntimeStagedFilesExact",
+  "Test-StagedFilesAgainstTrustedManifest",
   "System.IO.Compression.ZipFile",
   "Write-Utf8WithoutBom",
   "Write-Utf8Atomically",
-  "Test-StageInventory",
-  ".verified-stage.json",
+  "Test-StageManifest",
+  ".stage-manifest.json",
   "Get-CachedVerifiedManifest",
   "Enter-ResolverLock",
   ".resolver.lock",
@@ -200,10 +216,19 @@ assert.match(
   "the windows runtime npm chain must execute the python dependency contract, or the ps1 loses its only CI runner",
 );
 assert.match(runtimeScript, /Get-Sha256 -Path \$sourcePath/u);
-assert.match(runtimeScript, /schemaVersion -notin @\(1, 2\)/u);
+assert.match(runtimeScript, /\[int\]\$manifest\.schemaVersion -ne 2/u);
+assert.doesNotMatch(
+  runtimeScript,
+  /schemaVersion -notin/u,
+  "the resolver must reject schema-1 manifests outright (the lock pins the manifest by SHA-256, so dual-schema acceptance is dead tolerance)",
+);
 assert.match(runtimeManifestContract, /Manifest\.stagedFiles/u);
 assert.match(runtimeScript, /runtime-manifest-contract\.ps1/u);
-assert.match(runtimeScript, /Assert-WindowsRuntimeStagedFilesDeclared -Manifest \$manifest/u);
+assert.match(
+  runtimeScript,
+  /Test-StagedFilesAgainstTrustedManifest -Root \$temporaryRoot -TrustedEntries \$Manifest\.stagedFiles/u,
+  "fresh staging must verify the built tree against the locked stagedFiles manifest before publication",
+);
 assert.match(runtimeManifestContract, /Get-CanonicalWindowsRuntimeManifestPath/u);
 assert.match(runtimeManifestContract, /\$null -eq \$Manifest\.stagedFiles/u);
 assert.match(runtimeManifestContract, /Dictionary\[string, object\]/u);
@@ -237,24 +262,37 @@ assert.ok(
     runtimeScript.indexOf("Add-Type -AssemblyName"),
   "the resolver must dot-source the shared library before Add-Type so the module path is restored first",
 );
-const stagedFilesCheck = runtimeScript.indexOf("Assert-WindowsRuntimeStagedFilesExact");
-const derivedVcStage = runtimeScript.indexOf("Preparing descriptor-owned VC++ runtime component");
-const payloadCleanup = runtimeScript.indexOf("Remove-Item -LiteralPath $stageContext.PayloadRoot");
-const verifiedStageWrite = runtimeScript.indexOf(
-  'Write-Utf8WithoutBom -Path (Join-Path $stageContext.TemporaryRoot ".verified-stage.json")',
+const stagedFilesCheck = runtimeScript.indexOf("Test-StagedFilesAgainstTrustedManifest -Root $temporaryRoot");
+const stageManifestWrite = runtimeScript.indexOf("$temporaryStageManifestPath = Write-StageManifest -Root $temporaryRoot");
+const stageMarkerWrite = runtimeScript.indexOf(
+  'Write-Utf8WithoutBom -Path (Join-Path $temporaryRoot ".verified-lock")',
 );
-assert.ok(stagedFilesCheck >= 0 && stagedFilesCheck < derivedVcStage);
-assert.ok(stagedFilesCheck < payloadCleanup);
+const stagePublish = runtimeScript.indexOf(
+  "Move-Item -LiteralPath $stageContext.TemporaryRoot -Destination $stagingRoot",
+);
+assert.ok(stagedFilesCheck >= 0 && stagedFilesCheck < stageManifestWrite);
 assert.ok(
-  verifiedStageWrite >= 0 && stagedFilesCheck < verifiedStageWrite,
-  "runtime verification must finish before the verified-stage marker is written",
+  stageManifestWrite < stageMarkerWrite && stagedFilesCheck < stageMarkerWrite,
+  "runtime verification must finish before the verified-lock marker is written",
+);
+assert.ok(
+  stageMarkerWrite < stagePublish,
+  "the stage manifest and its digest-bound marker must be written before the tree is published to its final staging root",
 );
 assert.match(runtimeScript, /vcRedist\.minimumVersion/u);
 assert.match(runtimeScript, /System\.Diagnostics\.FileVersionInfo/u);
 assert.match(runtimeScript, /\$vcActualVersion -lt \$vcMinimumVersion/u);
 assert.match(runtimeScript, /HashSet\[string\]/u);
 assert.match(runtimeScript, /Remove-Item -LiteralPath \$bundledAsrModelPath/u);
-assert.match(runtimeScript, /Remove-Item -LiteralPath \$stageContext\.PayloadRoot/u);
+// The payload tree is retained as part of the stagedFiles lifecycle snapshot:
+// the runtime descriptor reads the VC++ redistributable from it, and
+// Test-StagedFilesAgainstTrustedManifest would fail a payload-less tree.
+assert.match(runtimeScript, /vcRedistRelativePath = "payload\/vc_redist\/VC_redist\.x64\.exe"/u);
+assert.doesNotMatch(
+  runtimeScript,
+  /Remove-Item -LiteralPath \$stageContext\.PayloadRoot/u,
+  "the staged payload must stay in place",
+);
 for (const destination of [
   "runtime/poppler",
   "runtime/pandoc",
@@ -273,17 +311,42 @@ assert.doesNotMatch(
   "download-on-first-use ASR model must not be mapped into the installer",
 );
 assert.doesNotMatch(runtimeScript, /Stage-NsisBootstrapper/u);
-assert.match(initScript, /git lfs pull/);
-assert.match(initScript, /--include=/);
+// The LFS pull transport is gone: the init script must not invoke it (a
+// partial re-add would silently bypass the pinned-Release verification).
+assert.doesNotMatch(
+  initScript,
+  /git lfs pull/u,
+  "runtime payloads must come from the pinned Release transport, not git lfs pull",
+);
+assert.doesNotMatch(
+  initScript,
+  /lfs\.storage=/u,
+  "the relocated lfs-storage cache is superseded by the release-assets cache",
+);
 assert.match(initScript, /\[switch\]\$OnnxOnly/);
 // Pin the set-call, not just the token: the restore line also mentions
 // GIT_LFS_SKIP_SMUDGE, so a plain token grep would survive its removal.
 assert.match(initScript, /\[Environment\]::SetEnvironmentVariable\("GIT_LFS_SKIP_SMUDGE", "1", "Process"\)/u);
-// Pin the relocated LFS storage: downloads must land in the resolver cache
-// (target\windows-runtime\lfs-storage), not the submodule git directory.
-assert.match(initScript, /lfs\.storage=\$lfsStorageRoot/u);
-assert.match(initScript, /Join-Path \$resolverCacheRoot "lfs-storage"/u);
-assert.match(initScript, /onnxruntime-win-x64-\*-runtime\.zip/);
+// Pin the release-asset cache: verified downloads must land in the resolver
+// cache (target\windows-runtime\release-assets), not the submodule git dir.
+assert.match(initScript, /Join-Path \$resolverCacheRoot "release-assets"/u);
+assert.match(
+  initScript,
+  /\. \(Join-Path \$PSScriptRoot "release-assets\.ps1"\)/u,
+  "the init script must load the Release transport from the same scripts directory",
+);
+assert.match(
+  initScript,
+  /Sync-RuntimeReleaseAssets -RuntimeRoot \$runtimeRoot/u,
+  "submodule initialization must materialize payloads through the pinned Release sync",
+);
+assert.match(initScript, /-Lock \$runtimeLock -Commit \$expectedCommit/u);
+assert.match(
+  releaseAssetsScript,
+  /component -ceq 'onnxruntime'/u,
+  "the ONNX-only Release sync must select the component-tagged asset",
+);
+assert.match(runtimeScript, /onnxruntime-win-x64-\*-runtime\.zip/);
 assert.match(initScript, /pinvou3-windows-runtime-\$cacheSchema-\$expectedCommit/);
 assert.match(
   initScript,
@@ -294,7 +357,7 @@ assert.match(initScript, /Get-RuntimeLockSha256/);
 assert.match(initScript, /Enter-RuntimeResolverLock/);
 assert.match(
   initScript,
-  /\$cacheSchema = "v5"/u,
+  /\$cacheSchema = "v6"/u,
   "the cache schema literal must stay pinned so a bump is a conscious, reviewed edit",
 );
 assert.ok(
@@ -426,6 +489,98 @@ assert.match(initScript, /\$ErrorActionPreference = "Continue"/);
 assert.match(initScript, /\$exitCode = \$LASTEXITCODE/);
 assert.match(initScript, /\$ErrorActionPreference = \$previousErrorActionPreference/);
 assert.match(initScript, /if \(\$exitCode -ne 0\)/);
+
+// Pinned-Release transport contract (release-assets.ps1 + RuntimeReleaseBody.cs).
+assert.match(
+  releaseAssetsScript,
+  /manifest SHA256 differs from the parent lock; no assets were downloaded/u,
+  "the manifest must be verified against the lock before any network request",
+);
+assert.match(
+  releaseAssetsScript,
+  /Validate the entire file set before any network request or payload mutation/u,
+  "every manifest entry must be validated before the download loop starts",
+);
+assert.match(
+  releaseAssetsScript,
+  /Pinned runtime Release asset size\/SHA256 mismatch/u,
+  "downloaded assets must re-verify against the locked size and SHA-256",
+);
+assert.match(
+  releaseAssetsScript,
+  /'runtime-' \+ \$Commit/u,
+  "downloads must pin the runtime-<gitlink> tag",
+);
+assert.doesNotMatch(
+  releaseAssetsScript,
+  /latest\//u,
+  "the transport must never consult a latest-release URL",
+);
+assert.match(
+  releaseAssetsScript,
+  /AllowAutoRedirect = \$false/u,
+  "redirects must be re-asserted through the endpoint allowlist per hop, not followed blindly",
+);
+assert.match(
+  releaseAssetsScript,
+  /Too many redirects downloading the pinned runtime Release asset/u,
+  "the redirect loop must be bounded",
+);
+assert.match(
+  releaseAssetsScript,
+  /release-assets\.githubusercontent\.com/u,
+  "the asset host allowlist must cover the GitHub release asset CDN",
+);
+assert.match(
+  releaseAssetsScript,
+  /approved GitHub HTTPS endpoint/u,
+  "every hop must be rejected unless it is an approved GitHub HTTPS endpoint",
+);
+assert.match(
+  releaseAssetsScript,
+  /-in @\('', '\.', '\.\.'\)/u,
+  "manifest path segments must reject empty, dot, and dot-dot traversal",
+);
+assert.match(
+  releaseAssetsScript,
+  /Windows runtime payload must remain inside its owned directory/u,
+  "manifest paths must be containment-checked before any write",
+);
+assert.match(
+  releaseAssetsScript,
+  /Windows runtime payload\/cache paths must not contain reparse points/u,
+  "the materialization walk must reject reparse points on every path component",
+);
+assert.match(
+  releaseAssetsScript,
+  /Invalid locked runtime asset size/u,
+  "0-byte and over-2GiB asset sizes must fail closed",
+);
+assert.match(
+  releaseAssetsScript,
+  /Test-RuntimeReleaseFile -Path \$temporary -Entry \$entry/u,
+  "the downloaded artifact must be size+hash-verified before it enters the cache",
+);
+assert.match(
+  releaseAssetsScript,
+  /function Move-RuntimeReleaseFile/u,
+  "cache and payload publications must go through the atomic replace/move helper",
+);
+assert.match(
+  runtimeReleaseBody,
+  /expectedBytes - total \+ 1/u,
+  "the streaming copy must probe one extra byte so an oversized stream cannot pass unnoticed",
+);
+assert.match(
+  runtimeReleaseBody,
+  /Runtime Release body exceeds the locked size/u,
+  "the streaming copy must abort when the body overshoots the locked byte count",
+);
+assert.match(
+  runtimeReleaseBody,
+  /Runtime Release body differs from the locked size/u,
+  "the streaming copy must abort on a truncated body (exact-byte lock)",
+);
 
 assert.match(runtimeWrapper, /runtime-descriptor\.json/);
 assert.match(runtimeWrapper, /cleanupLegacyWindowsNodeStaging/);
