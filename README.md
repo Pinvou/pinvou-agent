@@ -37,6 +37,8 @@ Use a local model for a fully private loop, connect any OpenAI-compatible endpoi
 
 Combine attachments, personal knowledge, specialist personas, Skills, MCP tools, and workflows to research, analyze, write, and deliver reusable files — not just another block of chat text.
 
+If the desktop cannot confirm the session mode, the mode control shows **Mode unconfirmed**. If the mode changed while you were composing, check the refreshed mode and send again.
+
 ### 🎨 Design: from a prompt to an editable visual
 
 Create posters and data visualizations in natural language. Open the result in design mode, select elements directly, and adjust copy, fonts, colors, dimensions, and layout — or keep describing changes and let the agent iterate on the current design.

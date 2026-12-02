@@ -42,6 +42,7 @@ pub async fn chat(
     attachments: Option<Vec<crate::features::files::file_ingest::IngestResult>>,
     session_id: Option<String>,
     restrict_tools: Option<bool>,
+    expected_mode: Option<crate::core::mode_state::SerializableMode>,
     pool: State<'_, EnginePool>,
     acp_pool: State<'_, crate::features::codex_acp::AcpPool>,
     store: State<'_, SessionStore>,
@@ -65,6 +66,7 @@ pub async fn chat(
         attachments,
         sid,
         restrict_tools,
+        expected_mode,
         reservation,
         &pool,
         &store,
@@ -80,6 +82,7 @@ pub(crate) async fn chat_with_reservation(
     attachments: Option<Vec<crate::features::files::file_ingest::IngestResult>>,
     sid: String,
     restrict_tools: Option<bool>,
+    expected_mode: Option<crate::core::mode_state::SerializableMode>,
     reservation: TurnReservation,
     pool: &EnginePool,
     store: &SessionStore,
@@ -87,6 +90,11 @@ pub(crate) async fn chat_with_reservation(
 ) -> Result<(), String> {
     if message.trim().is_empty() && attachments.as_ref().is_none_or(|a| a.is_empty()) {
         return Err("empty message".to_string());
+    }
+    // Use the same snapshot for the comparison and for engine submission.
+    let mode_state = store.mode_state(&sid);
+    if expected_mode.is_some_and(|expected| expected != mode_state.mode) {
+        return Err("session_mode_changed".into());
     }
     // 默认标题会话用首条消息自动命名（原生代码会话与 ACP 同一语义）。
     // 命名失败不阻断发送——标题是展示层信息，正文投递才是关键路径。
@@ -286,7 +294,6 @@ pub(crate) async fn chat_with_reservation(
         }
     }
     // 取该 session 的 mode 状态（mode + 多智能体开关）。
-    let mode_state = store.mode_state(&sid);
     // 多智能体模式（ADR-0006）：所有产生模型 turn 的入口共用同一装配——快照
     // 与候选行同源捕获；蜂群契约本体在 spawn 级 instructions，用户内容逐字透传。
     // 候选匹配只看用户原文（raw_message），不看 full 里已拼接的 persona 正文 /

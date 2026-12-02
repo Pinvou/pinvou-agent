@@ -6750,6 +6750,47 @@ async function rejectedEditRestoresAuthoritativeTranscript(bridgeKind) {
   assert.strictEqual(state.busy, false, "a rejected edit must release the busy state");
 }
 
+async function desktopSendChecksTheDisplayedMode() {
+  const harness = createBridgeHarness();
+  const { bridge, handlers } = harness;
+  const sid = 'chat-mode-mismatch';
+  let backendMode = 'yolo';
+  let failRead = false;
+  const submissions = [];
+  handlers.get_mode_state = () => {
+    if (failRead) throw new Error('fixture mode read failed');
+    return { mode: backendMode };
+  };
+  handlers.chat = (args) => {
+    submissions.push(args);
+    if (args.expectedMode !== backendMode) throw new Error('session_mode_changed');
+  };
+  await bridge.sessions.switchToSession(sid);
+  assert.equal(bridge.state.get('chat').modeState.mode, 'yolo');
+  backendMode = 'plan';
+  await assert.rejects(bridge.chat.sendMessage('mode mismatch'), /session_mode_changed/);
+  assert.equal(submissions[0].expectedMode, 'yolo');
+  assert.equal(bridge.state.get('chat').modeState.mode, 'plan');
+  assert.equal(bridge.state.get('chat').messages.length, 0);
+
+  let publishedMode;
+  const unsubscribe = bridge.state.subscribe('chat', (snapshot) => { publishedMode = snapshot.modeState.mode; });
+  failRead = true;
+  await bridge.interaction.syncModeState();
+  assert.equal(publishedMode, null);
+  await assert.rejects(bridge.chat.sendMessage('unconfirmed mode'), /session_mode_changed/);
+  assert.equal(submissions.length, 1);
+  assert.equal(bridge.state.get('chat').messages.length, 0);
+
+  failRead = false;
+  await bridge.interaction.syncModeState();
+  assert.equal(publishedMode, 'plan');
+  await bridge.chat.sendMessage('confirmed mode');
+  assert.equal(submissions.length, 2);
+  assert.equal(submissions[1].expectedMode, 'plan');
+  unsubscribe();
+}
+
 async function remoteAcceptPlanConvergesAcrossClients() {
   const harness = createBridgeHarness();
   const bridge = harness.bridge;
@@ -9600,6 +9641,7 @@ Promise.resolve()
   .then(function () { return editLastTurnCutsAtRealUserMessageBeforeToolResult("web"); })
   .then(function () { return rejectedEditRestoresAuthoritativeTranscript("tauri"); })
   .then(function () { return rejectedEditRestoresAuthoritativeTranscript("web"); })
+  .then(desktopSendChecksTheDisplayedMode)
   .then(remoteAcceptPlanConvergesAcrossClients)
   .then(activePlanSurvivesUnrelatedTerminalHydrate)
   .then(activePlanHydrateMigratesTicketWithoutDuplicate)
