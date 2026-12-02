@@ -154,7 +154,16 @@ const expectedProtocolHashes = {
   // shared payload, not in bridge.js's invoke/listen surface.
   // Recomputed for the lane-merge residual wave: persistMessagesFor (the
   // save_session_artifacts + rename_session invokes) joined the shared base.
-  orchestration: '921bb6314f6bfaf67b2d52d9b049055382c134aea391b2109b9ae159aa65c014',
+  // Recomputed for the sync merge (D2 MERGE-3WAY): the A-form sessions facade
+  // extension brings the save_session_artifacts (rebind artifact rebase) and
+  // rename_session (set_title_if_current CAS) invokes into bridge.js; both
+  // commands are registered in the open Rust backend (D1b/D2).
+  // Recomputed for the port-repair lint wave: bridge.js bodies were cleaned up
+  // (var → const/let, shorthand payload keys, binding-less catch, replaceAll,
+  // dead duplicate delegating wrappers removed — the shared base still owns
+  // the implementations via pinvouSharedtauriMain()), so the raw invoke/listen
+  // call text digest shifts; command surface and payload semantics unchanged.
+  orchestration: '1e2608db9b0a4e84238b45335bf280579680975542a52cffd5eea7bd5336d2e9',
   // Recomputed for the shared-helper dedup (see batch note above).
   // Recomputed for the dead-code cleanup: the caller-less openInSystem /
   // openExternalUrl wrappers (open_in_system / open_external_url invokes) were
@@ -283,12 +292,10 @@ const expectedProtocolHashes = {
   // recomputations are combined below. Re-verified on the usage-meter
   // occupancy fix rebased on top: the per-request context_input_tokens
   // consumption rides in the shared payload body, so no lane signature moved.
-  // Recomputed on the merged recovery-integration and round-33 containment
-  // source: recovery metadata settles at chat:done, detached child recovery
-  // keeps its routing, and the chat:done drain containment remains inside
-  // the captured listener span. Event names and payload shapes stay unchanged.
-  chat: '130e34cae6c3d85dbc536f6c1803057ebb7acc05fcbfc22233152de828e4e531',
-
+  // Recomputed for the sync merge (D2 MERGE-3WAY): the chat invoke gains the
+  // optional titleText argument (scene-title naming chain adopted from A;
+  // open Rust chat.rs registers title_text per D1b).
+  chat: '5359b40894737123d57768dd274ac050587a3bff883e91ddc18345f8364cb80d',
   // Recomputed for the shared-helper dedup (see batch note above).
   dependencies: 'bcc3fb2ec60c5e80df5ac86bc8b4e14c810aa449d5ee5f4e3bc8ab1f32ffdff3',
   // Recomputed for #445 round-8: exitPlanToYolo accepts an explicit target
@@ -303,17 +310,16 @@ const expectedProtocolHashes = {
   // moved verbatim into bridge-shared-helpers.js, taking their
   // discard_plan / get_mode_state / exit_plan_to_yolo invoke texts with them
   // (now hashed under the shared base). Same command surface.
-  // Recomputed for the round-33 review: the edit_last_turn invoke carries
-  // the captured sid instead of the live-active projection (same value
-  // today — the re-check and the invoke sit in one synchronous block — but
-  // robust against a future await inserted between them).
-  // r121 recompute (conscious, zhuowp 6345648133 P1 read-authority): the
-  // success arm no longer books the response payload — every arm routes
-  // through the shared settle-retry reconcile helper (get_mode_defaults),
-  // and the two approval-flow forwards move to the platform AppEventBus
-  // seam (JensenChen28 6345685640 decision) — the interaction domain's
-  // signature list changes accordingly.
-  interaction: 'bdc44fb99579980b4361be20af5e1d23652a5a620da820c72bda9dc19a7f9aa2',
+  // Recomputed for the sync merge (D2 interaction.js PORT-TO-OPEN): the
+  // A-form file lands get_super_permission_status / set_super_permission
+  // (open Rust registered, official-side wiring stripped per disposition) and the
+  // edit_last_turn retryReason metadata field (Rust command ignores unknown
+  // args); shorthand payload keys were normalized, same command set.
+  // Recomputed for the port-repair lint wave: shorthand payload keys
+  // ({ lane: lane } → { lane }, etc.), binding-less catch blocks and
+  // indexOf/includes rewrites inside captured invoke spans shift the raw
+  // digest; command surface unchanged.
+  interaction: '138897068a28079724790c130b91f35038ded2e23cf6396f5caaaa4b1cc76268',
   // Recomputed for the shared-helper dedup (see batch note above).
   knowledge: 'f9e241acb18d04c8d5d7d71b18d3d0350c3264bbc50e896b0f21b0e036286868',
   // memory recomputed for the memory-maintenance feature: organize_memory +
@@ -352,7 +358,15 @@ const expectedProtocolHashes = {
   // Recomputed for the folder-consent revoke: the desktop-only
   // web_access_revoke_host_workspace invoke joined remote-control.js
   // (main-WebView gated, absent from the Web access policy).
-  remoteControl: '13375be842a5dd9a595f120c8b078573d061329d5b44cff7e1eaa271e7d39b0d',
+  // Recomputed for the sync merge (D2 remote-control.js MERGE-3WAY): the
+  // adopted A-form web_access:status listener body (mergeWebAccessEventStatus
+  // + refreshRemoteControlStatus) and normalized payload keys — the
+  // official-side web_access_relay_settings/web_access_set_relay invokes stay stripped.
+  // Recomputed for the port-repair lint wave: shorthand payload keys
+  // ({ requestId: requestId } → { requestId }), binding-less catch and
+  // Array.from/[...]-style rewrites inside the captured listener/invoke spans
+  // shift the raw digest; command surface unchanged.
+  remoteControl: 'fc7ce300cf2a3e961dab31fc8cc927b4ecd8ad5e0e1c334c6756d6f26d17deaf',
   // Recomputed for the shared-helper dedup (see batch note above).
   // Recomputed for the lane-merge wave 3: createScheduledTask
   // (create_scheduled_task), autoCreateScheduledTaskDraft,
@@ -389,13 +403,17 @@ const expectedProtocolHashes = {
   // main's sidecar-helper wave (#596), aux-session surface and the
   // #713/#735/#701 lane merges; the pin below is the extractor's output on
   // the merged bridge/sessions.js (rebase onto main @ 88bff8582).
-  // Recomputed for the round-24 fix wave: the materialization legs read the
-  // CURRENT get_mode_defaults from the backend at create time (round-24
-  // review L07-F2, stale-copy guard, fail-soft to the cached copy) — one new
-  // invoke entry in the sessions lane's call set; the abort-leg outcome
-  // notices (round-24 M2) reuse the existing set_plan_mode_next /
-  // exit_plan_to_yolo / set_session_mode commands, no other surface change.
-  sessions: '9963384442fa858e598f8e38249dc28740a9b00df4d4c59de433ad1fdfbf626d',
+  // Recomputed for the sync merge (D2 sessions.js MERGE-3WAY): the adopted
+  // A-form hardening lands the rename_session / set_session_pinned /
+  // set_session_archived / set_session_model invokes plus the diagnostic
+  // create_session(setActive:false) — all registered in the open Rust backend;
+  // account_platform_select_session_model and get_session_transcript_revision
+  // stay stripped per disposition.
+  // Recomputed for the port-repair lint wave: shorthand payload keys
+  // ({ id: id } → { id }), .slice() → spread, binding-less catch and the
+  // removal of the byte-duplicate delegating wrappers (implementations stay
+  // in the shared base) shift the raw digest; command surface unchanged.
+  sessions: '3752a3a72dcfa7a53ea10f66ef4e2623e96d6428182212af3091fe6e03caf0c3',
   // Recomputed for the dead-code cleanup: the dead saveSettingsAndRestart
   // wrapper (save_settings_and_restart invoke) was removed — no production
   // caller; the plain saveSettings + restart_app path stays the update route.
@@ -425,7 +443,12 @@ const expectedProtocolHashes = {
   // writer, not folded into an identity hit). The key is camelCase per
   // Tauri's top-level command-argument contract; a snake_case key decodes
   // as absent and the guard never fires.
-  settings: 'e9b72a9e38f13b04a45d0048de3f021f3f153a4c92d860fb1bc51f3fe884e1b9',
+  // Recomputed for the sync merge (D2 settings.js MERGE-3WAY): the
+  // pet:enabled_changed listener routes through the publishSettings write
+  // guard and the models-domain refresh listener (models:changed →
+  // refreshChangedModels) lands per D6 tauri-lane adoption (frontend
+  // contract; the open backend emits no models:changed today).
+  settings: 'b9ba65c9ca6de08eb43473a742da1b748e68edcc91ecbcab3e41e8ef72edfa55',
   // Recomputed for the reintroduced update:progress listener: the 200 ms
   // download-progress coalescing machinery (trailing throttle, completion
   // flush, cancel/failure cleanup) is back as the frontend contract for the
@@ -565,7 +588,12 @@ for (const [domain, files] of Object.entries(protocolSources)) {
 // wave rebased on top: the probeEndpointModels shared facade joined the
 // settings cluster of the shared base (invoke-only; the usage-meter
 // occupancy fix's per-request consumption carries no signatures).
-const expectedSharedBaseHash = 'c46da23d2f9ee5826e6a4d36bf9128434544d0dad9ceac17c75ebd537a472447';
+// Recomputed for the sync merge (D2 bridge-shared-helpers.js MERGE-3WAY,
+// "其余逐 hunk 取 A"): the merged shared base's invoke/listen surface equals
+// the A form (rename_session expectedTitle CAS arg per D1b, second
+// compact_now call site — open Rust lib.rs registers compact_now; the
+// official-side remoteProxy/controlledTasks state-key registrations stay stripped).
+const expectedSharedBaseHash = '80d0ae9f7aa678060195913afd1a604dc308daf72f6ecb202ca8e1f3a7fb4a42';
 const sharedBaseSource = fs.readFileSync(path.join(root, 'src', 'shared', 'bridge-shared-helpers.js'), 'utf8');
 const sharedBaseSignatures = [
   ...extractCalls(sharedBaseSource, 'invoke').map(call => `shared/bridge-shared-helpers.js:invoke:${call}`),
