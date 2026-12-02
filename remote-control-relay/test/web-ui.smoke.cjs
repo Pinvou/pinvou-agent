@@ -125,6 +125,13 @@ function openSocket() {
 
 // The relay journey starts with a configured local model so onboarding does
 // not isolate the navigation whose browser/protocol behavior is under test.
+// Forward-port note: `default_model_ref` below and the reduced
+// `get_effective_model_config` shape anticipate the later sync parts — the
+// desktop commands in this tree return neither yet (r1 review). The fields
+// the exercised UI reads (models/active_model_id/requires_user_api_key plus
+// the local preset/loopback gate-avoidance semantics) match the live
+// contract; if a future UI branch reads other fields of these responses,
+// complete the stubs from the real commands first.
 const LOCAL_MODEL = {
   id: 'webui-smoke-local',
   name: 'WebUI smoke local',

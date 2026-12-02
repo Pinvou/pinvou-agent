@@ -91,6 +91,8 @@ def _run_locked(args, output, extension=None, extension_kind=None):
     # unlink 幂等），成功路径显式 close 之后 atexit 再入无害。
     atexit.register(proxy.close)
     settings = proxy.settings
+    # 试用 home 仍从代理的净设置播种（profile 为本地端点/能力令牌形态）；
+    # 冻结指纹则走 proxy.model_identity（稳定身份），两者职责不同。
     profile = next(m for m in settings["advanced"]["saved_models"] if m["id"] == args.model_id)
     variants = {"baseline": args.baseline.resolve(), "candidate": args.candidate.resolve()}
     all_cases = (*legacy.CASES, *cases.EXTRA_CASES)
@@ -104,15 +106,15 @@ def _run_locked(args, output, extension=None, extension_kind=None):
     source_files.extend(globals().get("extra_source_files", ()))
     source_hashes, grader_revision = provenance.source_identity(source_files)
     manifest = {"suite": "pinvou-community-method-v2-isolated", "repetitions": args.repetitions,
-                "model": profile["model"], "model_alias": args.model_alias,
+                "model": proxy.model_identity["model"], "model_alias": args.model_alias,
                 "model_id": args.model_id, "scenarios": chosen,
                 "source_hashes": source_hashes,
                 "settings_template_sha256": digest(args.home_template / "settings.json"),
-                # 模型 profile 冻结（round-i 评审）：profile 经 credential CLI
-                # 的活设置解析（非 home 模板），base_url/凭据引用等关键口径
-                # 变化后 resume 不得静默混行。只记 sha256，不落任何凭据内容。
-                "model_profile_sha256": hashlib.sha256(json.dumps(
-                    profile, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest(),
+                # 模型 profile 冻结（round-i 评审；r1 修复）：改记代理从活
+                # 设置解析出的稳定身份（路由口径字段，无凭据值、无每进程
+                # 能力令牌）。base_url/凭据引用漂移会改变指纹（resume 拒绝
+                # 混行），同配置跨进程同值（resume 因此真的可用）。
+                "model_profile_sha256": provenance.model_profile_hash(proxy.model_identity),
                 "binary_hashes": {name: digest(p) for name, p in variants.items()},
                 "runtime_hashes": {"credential_cli": digest(args.credential_cli), "xvfb": digest(args.xvfb)},
                 "order": "Alternate AB/BA by repetition and case; one fresh home per trial; same-model pairs serialized",
@@ -124,9 +126,10 @@ def _run_locked(args, output, extension=None, extension_kind=None):
     mf = output / "manifest.json"
     # round-14 评审 P2-2：run_id 从「协议内容哈希」改为「运行铸造的持久独立
     # 身份」——同配置在两个输出目录各起一次运行会得到相同指纹，行键相同时
-    # 人工裁决无法识别选错的标注。新运行铸造 uuid；续跑复用已存身份（旧版
-    # 本工具存的是内容哈希，同样延用，行绑定保持单一）。协议指纹仍可随时
-    # 以 provenance.run_id(去除 run_id 位的 manifest) 重算，不另占字段。
+    # 人工裁决无法识别选错的标注。新运行铸造 uuid；续跑复用已存身份。协议
+    # 指纹仍可随时以 provenance.run_id(去除 run_id 位的 manifest) 重算，不
+    # 另占字段。（升版本前的输出目录没有 run_id 位，下面的 stored != manifest
+    # 等值核对会先拒绝——不存在「延用旧内容哈希」的兼容路径。）
     if mf.exists():
         stored = json.loads(mf.read_text(encoding="utf-8"))
         manifest["run_id"] = stored.get("run_id") or provenance.run_id(manifest)

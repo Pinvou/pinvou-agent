@@ -2941,7 +2941,8 @@ class CiGatePolicyTests(unittest.TestCase):
             rust_test,
         )
         self.assertIn(
-            'sudo --preserve-env=GITHUB_ACTIONS,PINVOU3_CI_DISABLE_ZRAM bash'
+            'sudo --preserve-env=GITHUB_ACTIONS,PINVOU3_CI_DISABLE_ZRAM,'
+            'RUNNER_ENVIRONMENT bash'
             ' "${{ github.workspace }}/scripts/ci-memory-setup.sh"',
             rust_test,
         )
@@ -2992,12 +2993,14 @@ class CiGatePolicyTests(unittest.TestCase):
             # identical structure at every call site.
             self.assertIn(
                 "run: timeout --kill-after=15 240 sudo"
-                " --preserve-env=GITHUB_ACTIONS,PINVOU3_CI_DISABLE_ZRAM bash"
+                " --preserve-env=GITHUB_ACTIONS,PINVOU3_CI_DISABLE_ZRAM,"
+                "RUNNER_ENVIRONMENT bash"
                 ' "${{ github.workspace }}/scripts/ci-memory-setup.sh"',
                 job,
                 f"ubuntu job '{job_name}' must hard-cap ci-memory-setup with"
                 " 'timeout --kill-after=15 240' (userspace hang backstop) and"
-                " pass GITHUB_ACTIONS and PINVOU3_CI_DISABLE_ZRAM through sudo",
+                " pass GITHUB_ACTIONS, PINVOU3_CI_DISABLE_ZRAM and"
+                " RUNNER_ENVIRONMENT through sudo",
             )
             self.assertIn(
                 '|| echo "::warning::ci-memory-setup',
@@ -3066,16 +3069,19 @@ class CiGatePolicyTests(unittest.TestCase):
                 job_block,
                 f"the {job} apt install must stay non-interactive",
             )
-        # (7) the scheduled spool filename regression runs at PR time on
-        # macOS (it previously only executed after merge), with a hard
-        # exactly-once guard.
+        # (7) a scheduled spool regression runs at PR time on macOS (the
+        # surface previously only executed after merge), with a hard
+        # exactly-once guard. The #2166 non-UTF-8 premise is Linux-only by
+        # construction (APFS EILSEQ; #819) — the Linux rust-test leg and the
+        # test-registry guard cover it — so the macOS step pins the closest
+        # macOS-runnable sibling of the same starvation surface instead.
         macos_block = _extract_job_block(self.pr_workflow, "macos-rust-check")
         spool_step = _step_named(
-            macos_block, "macOS scheduled spool filename regression"
+            macos_block, "macOS scheduled spool entry-handling regression"
         )
         self.assertIn(
             "features::scheduled::tasks::creation_requests::tests::"
-            "non_utf8_squatters_do_not_starve_legitimate_records",
+            "vanished_ghost_skipped_and_dangling_link_answered_terminally",
             spool_step,
         )
         self.assertIn("github.event_name == 'pull_request'", spool_step)
