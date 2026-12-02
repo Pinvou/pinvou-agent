@@ -37,7 +37,7 @@ Use a local model for a fully private loop, connect any OpenAI-compatible endpoi
 
 Combine attachments, personal knowledge, specialist personas, Skills, MCP tools, and workflows to research, analyze, write, and deliver reusable files — not just another block of chat text.
 
-If the desktop cannot confirm the session mode, the mode control shows **Mode unconfirmed**. If the mode changed before the message could start, check the refreshed mode and send again. While a turn is running, a message composed in a different mode waits for the next turn. A follow-up sent into a running turn is bound to that turn. If a queued message needs a different mode when it reaches the front, check the mode and use the lightning button on that message to send it.
+If the desktop cannot confirm the session mode, the mode control shows **Mode unconfirmed**. If the mode changed before the message could start, check the refreshed mode and send again. While a turn is running, a message composed in a different mode waits for the next turn. Pending follow-ups for a running turn are withdrawn before the app starts a new turn. If a queued message needs a different mode when it reaches the front, check the mode and use the lightning button on that message to send it.
 
 ### 🎨 Design: from a prompt to an editable visual
 
