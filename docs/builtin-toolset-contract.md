@@ -131,8 +131,9 @@ a plugin-center plugin, carried mainly over MCP (mirroring the Codex desktop app
   with the provider faces in #144/#145/#146; the close-out re-pin has
   carried that batch onto this repository's gitlink, so the pinned tree
   ships this pipeline and this section describes its actual behavior (the
-  DeepSeek face, CodeWhale#147, remains open upstream and is outside this
-  contract's scope). The MFJS
+  DeepSeek face, CodeWhale#147, was closed upstream without merging and its
+  face is not in the pinned gitlink, so it stays outside this contract's
+  scope). The MFJS
   specification (https://raw.githubusercontent.com/MoonshotAI/walle/main/docs/mfjs-spec.zh.md,
   fetched 2026-11-05) enumerates its supported keywords exactly: `description`,
   `default`, `anyOf`, `properties`, `additionalProperties`, `items`, `type`,
