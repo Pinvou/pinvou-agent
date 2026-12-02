@@ -4636,6 +4636,7 @@ async function getImageInputCapability(...args) { return pinvouSharedweb().getIm
 async function loadModels() { return pinvouSharedweb().loadModels(); }
 function readPublishedModelsEvidence() { return pinvouSharedweb().readPublishedModelsEvidence(); }
 function readLastSuccessfulModelsEvidence() { return pinvouSharedweb().readLastSuccessfulModelsEvidence(); }
+function readModelsReadGeneration() { return pinvouSharedweb().readModelsReadGeneration(); }
   // model 对象字段须是 snake_case(SavedModel serde):
   // {id,name,preset,context_window_tokens,max_output_tokens,reasoning_effort,model,base_url,api_key,credential_action,provider_kind,vendor,endpoint_mode,auth_mode,image_capability_override,vision_model_id,alias}
   // （round-7 review：这 17 个是保存载荷的字段集——credential_ref /
@@ -6423,6 +6424,7 @@ function appendVoiceText(base, text) { return pinvouSharedweb().appendVoiceText(
    saveModel,
    readPublishedModelsEvidence,
    readLastSuccessfulModelsEvidence,
+   readModelsReadGeneration,
    reloadSavedModels,
    revealModelApiKey,
    deleteModel,

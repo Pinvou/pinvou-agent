@@ -95,6 +95,7 @@ async function getImageInputCapability(...args) { return pinvouSharedtauriSettin
 async function loadModels() { return pinvouSharedtauriSettings().loadModels(); }
 function readPublishedModelsEvidence() { return pinvouSharedtauriSettings().readPublishedModelsEvidence(); }
 function readLastSuccessfulModelsEvidence() { return pinvouSharedtauriSettings().readLastSuccessfulModelsEvidence(); }
+function readModelsReadGeneration() { return pinvouSharedtauriSettings().readModelsReadGeneration(); }
   // model 对象字段须与 Rust 侧 SavedModel 的 serde 契约逐字段一致(snake_case):
   // 字段清单以 src-tauri/src/platform/prefs/mod.rs 的 SavedModel 定义为准,此处
   // 不逐一列举以免两处漂移。
@@ -333,6 +334,7 @@ async function probeEndpointModels(request) { return pinvouSharedtauriSettings()
       loadModels,
       readPublishedModelsEvidence,
       readLastSuccessfulModelsEvidence,
+      readModelsReadGeneration,
       saveModel,
       reloadSavedModels,
       revealModelApiKey,
