@@ -17,11 +17,13 @@ because the inflation and the deflation cancel. Against
      one-line-to-fix, which is the direction a pin should fail. Extend
      REQUIRED_PINS when a new consent/rollback-critical pin lands.
 
-Platform caveat (review #455 round-30 m10): two REQUIRED_PINS are
-`#[cfg(unix)]`-gated (they need an unreadable-file fixture), so a local run
-only misses them on Windows — `cfg(unix)` holds on macOS too (12/12 verified
-there); the CI rust-test leg that wires this guard is Linux, where every
-configuration resolves. The registry scope is the pinvou3-app/src-tauri
+Platform caveat (review #455 round-30 m10, re-derived r2 review): one
+REQUIRED_PIN is `#[cfg(unix)]`-gated (it needs an unreadable-file fixture),
+and two more are `#[cfg(target_os = "linux")]`-gated (non-UTF-8 spool
+premises are APFS-EILSEQ-impossible on macOS), so a local run misses pins on
+any non-Linux host — `cfg(unix)` holds on macOS for the first, the Linux
+pair needs Linux; the CI rust-test leg that wires this guard is Linux, where
+every configuration resolves. The registry scope is the pinvou3-app/src-tauri
 crate; covering the other test manifests (e.g. pinvou-cli) is a registered
 follow-up.
 
@@ -1240,7 +1242,11 @@ def _scan_graph():
         n = len(stripped)
         while i < n:
             if not _ATTR_RUN_START_RE.match(stripped[i].lstrip()):
-                if _mid_line_ignore_head(stripped[i], stripped[i + 1:]):
+                # '["#' gate: without any attribute token the head check
+                # cannot fire, and building the whole-file suffix slice per
+                # line was the only quadratic term in the scan (r2 perf
+                # review: 0.142s -> 0.004s on the largest file).
+                if "#" in stripped[i] and _mid_line_ignore_head(stripped[i], stripped[i + 1:]):
                     raise SystemExit(
                         "test-registry-guard: #[ignore] attribute head at "
                         f"{path}:{i + 1} appears mid-line after code, so the "
@@ -1261,7 +1267,7 @@ def _scan_graph():
                     j += 1
                     continue
                 if not _ATTR_RUN_START_RE.match(lexed):
-                    if _mid_line_ignore_head(stripped[j], stripped[j + 1:]):
+                    if "#" in lexed and _mid_line_ignore_head(stripped[j], stripped[j + 1:]):
                         raise SystemExit(
                             "test-registry-guard: #[ignore] attribute head at "
                             f"{path}:{j + 1} appears mid-line after code, so "
@@ -1494,9 +1500,14 @@ def main():
                     + ", ".join(matched)
                 )
                 continue
+            # An EMPTY unattributable entry (fn seen with no attribute run —
+            # the macro-generated shape) does not count as attribution either:
+            # the round-12 contract says such a pin fails closed, but the
+            # bare key-presence check let it pass green (r2 review minor).
+            leaf = pin.rsplit("::", 1)[-1]
             if (
                 pin not in attributable
-                and pin.rsplit("::", 1)[-1] not in unattributable
+                and not unattributable.get(leaf)
             ):
                 # Fail closed (round-12 review): a listed pin whose fn the
                 # source scan cannot attribute is a pin whose #[ignore]

@@ -131,7 +131,10 @@ def _run_locked(args, output, extension=None, extension_kind=None):
     # 另占字段。（升版本前的输出目录没有 run_id 位，下面的 stored != manifest
     # 等值核对会先拒绝——不存在「延用旧内容哈希」的兼容路径。）
     if mf.exists():
-        stored = json.loads(mf.read_text(encoding="utf-8"))
+        try:
+            stored = json.loads(mf.read_text(encoding="utf-8"))
+        except ValueError as error:
+            raise ValueError(f"{mf}: unreadable run manifest JSON ({error})") from error
         manifest["run_id"] = stored.get("run_id") or provenance.run_id(manifest)
         if stored != manifest:
             raise ValueError("resume requires identical protocol, sources, binaries and model")

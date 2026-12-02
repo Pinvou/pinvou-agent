@@ -483,7 +483,10 @@ def _run_locked(args, output):
     previous_cases = []
     run_id = None
     if manifest_file.exists():
-        old = json.loads(manifest_file.read_text(encoding="utf-8"))
+        try:
+            old = json.loads(manifest_file.read_text(encoding="utf-8"))
+        except ValueError as error:
+            raise ValueError(f"{manifest_file}: unreadable run manifest JSON ({error})") from error
         # repetitions 一并钉入恢复契约（round-16 评审 P2，与 community 驱动的
         # 「resume requires identical protocol」同口径）：改 --repetitions 续跑
         # 会改写运行计划的分母、保留旧次数的已完成记录——原计划、已完成记录

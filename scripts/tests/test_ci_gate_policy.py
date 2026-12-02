@@ -3017,20 +3017,31 @@ class CiGatePolicyTests(unittest.TestCase):
         # the document-anchor gate, and the PR-time macOS scheduled spool
         # regression. Written against the open workflow's merged shape.
         changes = _changes_block(self.pr_workflow)
-        # (1) scripts/ci-memory-setup.sh is executed by the rust legs; a
-        # script-only edit must route to the legs that run it.
-        for group in ("rust_code", "rust_full", "cli_rust"):
+        # (1) scripts/ci-memory-setup.sh is executed by seven filter groups'
+        # legs; a script-only edit must route to every leg that runs it
+        # (r2 review minor: the round-1 fixwave legs were unpinned, so
+        # deleting any routing entry stayed green).
+        for group in ("rust_code", "rust_full", "cli_rust", "knowledge_rust",
+                      "release_contract", "frontend", "relay"):
             self.assertIn(
                 "scripts/ci-memory-setup.sh",
                 _dorny_filter_group(changes, group),
                 f"the {group} filter must route scripts/ci-memory-setup.sh",
             )
-        # (2) the lockfile registry guard and its behavior regression suite
-        # are executed by the rust-test leg; both must route to rust_full so
-        # a change confined to either runs that leg pre-merge.
+        # (2) the lockfile registry guard is executed by the rust-test leg
+        # and its behavior regression suite by fast-gate's unconditional
+        # unittest discover (which invokes the guard as a subprocess); both
+        # route to rust_full so a change confined to either runs that leg
+        # pre-merge. r2 review minor: also pin the guard step's PRESENCE in
+        # the rust-test job — nothing else fails if the step is deleted.
         rust_full_filter = _dorny_filter_group(changes, "rust_full")
         self.assertIn("scripts/test-registry-guard.py", rust_full_filter)
         self.assertIn("scripts/tests/test_registry_guard.py", rust_full_filter)
+        self.assertIn(
+            "python3 scripts/test-registry-guard.py",
+            _extract_job_block(self.pr_workflow, "rust-test"),
+            "the rust-test job must keep running the registry guard step",
+        )
         # (3) fast-gate runs the document-anchor gate against the wired
         # script (a stale doc anchor must fail the gate, not rot silently).
         fast_gate_block = _extract_job_block(self.pr_workflow, "fast-gate")
@@ -3041,9 +3052,10 @@ class CiGatePolicyTests(unittest.TestCase):
             "the wired document-anchor gate script must exist",
         )
         # (4)/(5) test threads match the production 16 MiB stack shape on
-        # both native regression legs (libtest defaults to 2 MiB; engine
-        # spawn combined futures overflow it post cc2adf8).
-        for job in ("rust-test", "windows-rust-test"):
+        # every native regression leg (libtest defaults to 2 MiB; engine
+        # spawn combined futures overflow it post cc2adf8) — r2 review
+        # minor added the macOS push leg to the pair.
+        for job in ("rust-test", "windows-rust-test", "macos-rust-check"):
             self.assertIn(
                 "RUST_MIN_STACK: 16777216",
                 _extract_job_block(self.pr_workflow, job),

@@ -21,11 +21,19 @@ MAX_ATTEMPTS=3
 # for anonymously available public history. Remote commands use a fresh bare
 # repository, including ls-remote (which otherwise reads the caller's config).
 clean_git() {
+  # r2 评审 minor：TLS CA 覆盖通道（SSL_CERT_FILE/DIR、GIT_SSL_CAINFO/
+  # CAPATH）用 env 剥离——它们能在 TLS 校验保持开启的前提下喂入恶意根
+  # 证书，让被钉分支的 ls-remote 信任仿冒应答。剥离后 git 落回内建默认
+  # CA 束（不能用 -c http.sslCAInfo= 置空：空值会让 git 没有任何 CA，
+  # 一切 https 远端直接 SSL 失败——首推已实测翻车）。代理变量保留：
+  # 代理不改写 TLS 证书校验，剥离反而会破坏需要代理出网的自托管 runner。
   env -u GIT_CONFIG_PARAMETERS -u GIT_CONFIG -u GIT_DIR -u GIT_WORK_TREE \
     -u GIT_COMMON_DIR -u GIT_INDEX_FILE -u GIT_ASKPASS -u SSH_ASKPASS -u GIT_SSL_NO_VERIFY \
     -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES \
     -u GIT_SHALLOW_FILE -u GIT_NAMESPACE -u GIT_REPLACE_REF_BASE \
-    -u GIT_TEMPLATE_DIR GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+    -u GIT_TEMPLATE_DIR -u SSL_CERT_FILE -u SSL_CERT_DIR \
+    -u GIT_SSL_CAINFO -u GIT_SSL_CAPATH \
+    GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
     GIT_CONFIG_SYSTEM=/dev/null GIT_CONFIG_COUNT=0 GIT_TERMINAL_PROMPT=0 \
     git -c credential.helper= -c core.askPass= -c http.extraHeader= "$@"
 }
