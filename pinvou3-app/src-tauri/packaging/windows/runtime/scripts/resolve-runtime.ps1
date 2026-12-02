@@ -355,8 +355,17 @@ function Test-VerificationMarker {
 
 function Get-GitOutput {
   param([string[]]$Arguments)
-  $output = & git -C $RuntimeRoot @Arguments 2>&1
-  if ($LASTEXITCODE -ne 0) {
+  # Windows PowerShell 5.1 converts native stderr into ErrorRecord objects;
+  # under the script's Stop default the first benign git progress line would
+  # abort the resolver even at exit 0. Only git's exit code may decide
+  # success (same guard as Assert-RuntimeTrackedFilesClean below).
+  $previousPreference = $ErrorActionPreference
+  try {
+    $ErrorActionPreference = 'Continue'
+    $output = @(& git -C $RuntimeRoot @Arguments 2>&1)
+    $code = $LASTEXITCODE
+  } finally { $ErrorActionPreference = $previousPreference }
+  if ($code -ne 0) {
     throw "Unable to inspect Windows runtime submodule: $($output -join ' ')"
   }
   return ($output -join "`n").Trim()
@@ -364,8 +373,13 @@ function Get-GitOutput {
 
 function Get-SuperprojectGitlinkCommit {
   $sourcePath = [string]$lock.source.path
-  $output = & git -C $repoRoot ls-files --stage -- $sourcePath 2>&1
-  if ($LASTEXITCODE -ne 0) {
+  $previousPreference = $ErrorActionPreference
+  try {
+    $ErrorActionPreference = 'Continue'
+    $output = @(& git -C $repoRoot ls-files --stage -- $sourcePath 2>&1)
+    $code = $LASTEXITCODE
+  } finally { $ErrorActionPreference = $previousPreference }
+  if ($code -ne 0) {
     throw "Unable to inspect the main-repository Windows runtime gitlink: $($output -join ' ')"
   }
   $line = ($output -join "`n").Trim()
