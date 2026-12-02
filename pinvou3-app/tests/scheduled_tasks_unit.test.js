@@ -6756,9 +6756,15 @@ async function desktopSendChecksTheDisplayedMode() {
   const sid = 'chat-mode-mismatch';
   let backendMode = 'yolo';
   let failRead = false;
+  let nextModeRead;
   const submissions = [];
   handlers.get_mode_state = () => {
     if (failRead) throw new Error('fixture mode read failed');
+    if (nextModeRead) {
+      const response = nextModeRead;
+      nextModeRead = null;
+      return response;
+    }
     return { mode: backendMode };
   };
   handlers.chat = (args) => {
@@ -6773,21 +6779,45 @@ async function desktopSendChecksTheDisplayedMode() {
   assert.equal(bridge.state.get('chat').modeState.mode, 'plan');
   assert.equal(bridge.state.get('chat').messages.length, 0);
 
+  // A delayed composer or attachment preflight must keep the clicked mode
+  // even if the display and native state agree on a newer value by dispatch.
+  await assert.rejects(bridge.chat.sendMessage('prepared under YOLO', {}, null, 'yolo'), /session_mode_changed/);
+  assert.equal(submissions[1].expectedMode, 'yolo');
+
+  let completeOldRead;
+  nextModeRead = new Promise((resolve) => { completeOldRead = resolve; });
+  const oldRefresh = bridge.interaction.syncModeState();
+  await bridge.interaction.syncModeState();
+  completeOldRead({ mode: 'yolo' });
+  await oldRefresh;
+  assert.equal(bridge.state.get('chat').modeState.mode, 'plan');
+
   let publishedMode;
   const unsubscribe = bridge.state.subscribe('chat', (snapshot) => { publishedMode = snapshot.modeState.mode; });
   failRead = true;
   await bridge.interaction.syncModeState();
   assert.equal(publishedMode, null);
   await assert.rejects(bridge.chat.sendMessage('unconfirmed mode'), /session_mode_changed/);
-  assert.equal(submissions.length, 1);
+  assert.equal(submissions.length, 2);
   assert.equal(bridge.state.get('chat').messages.length, 0);
 
   failRead = false;
   await bridge.interaction.syncModeState();
   assert.equal(publishedMode, 'plan');
-  await bridge.chat.sendMessage('confirmed mode');
-  assert.equal(submissions.length, 2);
-  assert.equal(submissions[1].expectedMode, 'plan');
+  await bridge.chat.sendMessage('confirmed mode', {}, null, 'plan');
+  assert.equal(submissions.length, 3);
+  assert.equal(submissions[2].expectedMode, 'plan');
+
+  let steered = 0;
+  handlers.steer_chat = () => { steered++; return 'steer-1'; };
+  backendMode = 'yolo';
+  await bridge.interaction.syncModeState();
+  assert.equal(await bridge.chat.sendMessage('next YOLO turn', {}, null, 'yolo'), true);
+  assert.equal(steered, 0, 'do not steer a running Plan turn under a YOLO composer');
+  assert.equal(bridge.state.get('chat').queued[0].text, 'next YOLO turn');
+  await harness.emit('chat:done', { session_id: sid, status: 'Completed' });
+  await tick();
+  assert.equal(submissions[3].expectedMode, 'yolo');
   unsubscribe();
 }
 

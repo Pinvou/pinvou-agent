@@ -37,7 +37,7 @@ Use a local model for a fully private loop, connect any OpenAI-compatible endpoi
 
 Combine attachments, personal knowledge, specialist personas, Skills, MCP tools, and workflows to research, analyze, write, and deliver reusable files — not just another block of chat text.
 
-If the desktop cannot confirm the session mode, the mode control shows **Mode unconfirmed**. If the mode changed while you were composing, check the refreshed mode and send again.
+If the desktop cannot confirm the session mode, the mode control shows **Mode unconfirmed**. If the mode changed before the message could start, check the refreshed mode and send again. While a turn is running, a message composed in a different mode waits for the next turn.
 
 ### 🎨 Design: from a prompt to an editable visual
 

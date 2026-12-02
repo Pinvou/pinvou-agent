@@ -1212,7 +1212,7 @@ function recordPinvouSceneForMessage(sid, pos, scene) { return pinvouSharedtauri
   function applyAuthoritativeModeState(sid, st) {
     bumpModeStateEpoch(sid);
     runSyncOnSession(sid || state.activeSessionId, function () {
-      state.modeState = { mode: st.mode || "yolo", multiAgent: !!st.multi_agent };
+      state.modeState = { mode: st.mode ?? null, multiAgent: !!st.multi_agent };
     });
   }
 
