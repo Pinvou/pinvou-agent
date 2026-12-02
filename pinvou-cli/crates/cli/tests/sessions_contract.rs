@@ -1265,8 +1265,8 @@ fn artifacts_read_rejects_escape_outside_the_session() {
 /// directory-scoped TAILS (`.config/gh/hosts.yml`) — one inline gate leg each.
 /// The full-gate pins (check_sensitive_path) cannot see these: deleting any
 /// single leg of the inline chain keeps them green. Each leg here is pinned
-/// end-to-end through the binary, with a benign sibling that must keep
-/// reading (component anchoring, not substring matching).
+/// through the real parse_args+execute dispatch, with a benign sibling that
+/// must keep reading (component anchoring, not substring matching).
 #[test]
 fn artifacts_refuses_credential_components_inside_the_session_workspace() {
     let _env_guard = env_lock();
@@ -1353,7 +1353,20 @@ fn artifacts_refuses_credential_components_inside_the_session_workspace() {
     // a bare expect_failed pin stays fully green under gate deletion; once
     // the same loop asserts the refusal code, deleting the gate for any of
     // the three write directions turns red.
-    for target in [".env", ".env.local", ".m2/settings.xml"] {
+    // The write direction goes through the same prefix/suffix/tail legs of
+    // the gate, in the same loop as the round-8 legs: refusal happens on
+    // `resolve_session_artifact`, before any content write, and the
+    // assertion carries the same cleartext-logging rationale (round-32
+    // review). Round-3 review: the round-32 legs are folded into this loop
+    // instead of three hand-inlined copies of it.
+    for target in [
+        ".env",
+        ".env.local",
+        ".m2/settings.xml",
+        ".env.production",
+        "production.env",
+        ".config/gh/hosts.yml",
+    ] {
         let error = expect_failed(&["pinvou", "artifacts", "write", &id, target, "--stdin"]);
         // Round-16 review (NIT): the same starts_with prefix assertion as the
         // read-direction pin — the code is the stable prefix of the message,
@@ -1373,89 +1386,23 @@ fn artifacts_refuses_credential_components_inside_the_session_workspace() {
              cleartext-logging scanner)"
         );
     }
-    assert_eq!(
-        std::fs::read_to_string(workspace_dir.join(".env")).unwrap(),
-        "TOKEN=secret\n"
-    );
-    // The write direction of the new legs goes through the same
-    // prefix/suffix/tail legs of the gate (refusal happens on
-    // `resolve_session_artifact`, before any content write, and the files are
-    // untouched). Each leg is pinned with the same starts_with assertion as
-    // the loop above — deleting the gate turns red instead of staying green
-    // under the markdown suffix check. The full error Display is not
-    // interpolated here (cleartext-logging convention; reason as in the loop
-    // above).
-    let error = expect_failed(&[
-        "pinvou",
-        "artifacts",
-        "write",
-        &id,
-        ".env.production",
-        "--stdin",
-    ]);
-    assert!(
-        error
-            .to_string()
-            .starts_with("artifact_crosses_sensitive_component: "),
-        "write to .env.production must be refused by the sensitive gate, not \
-         the markdown suffix check (the full error Display is not interpolated \
-         here — a CliError Display can carry oauth login material, and \
-         formatting it into the panic payload trips the cleartext-logging \
-         scanner)"
-    );
-    let error = expect_failed(&[
-        "pinvou",
-        "artifacts",
-        "write",
-        &id,
-        "production.env",
-        "--stdin",
-    ]);
-    assert!(
-        error
-            .to_string()
-            .starts_with("artifact_crosses_sensitive_component: "),
-        "write to production.env must be refused by the sensitive gate, not \
-         the markdown suffix check (the full error Display is not interpolated \
-         here — a CliError Display can carry oauth login material, and \
-         formatting it into the panic payload trips the cleartext-logging \
-         scanner)"
-    );
-    let error = expect_failed(&[
-        "pinvou",
-        "artifacts",
-        "write",
-        &id,
-        ".config/gh/hosts.yml",
-        "--stdin",
-    ]);
-    assert!(
-        error
-            .to_string()
-            .starts_with("artifact_crosses_sensitive_component: "),
-        "write to .config/gh/hosts.yml must be refused by the sensitive gate, \
-         not the markdown suffix check (the full error Display is not \
-         interpolated here — a CliError Display can carry oauth login \
-         material, and formatting it into the panic payload trips the \
-         cleartext-logging scanner)"
-    );
-    assert_eq!(
-        std::fs::read_to_string(workspace_dir.join(".env.production")).unwrap(),
-        "TOKEN=secret\n"
-    );
-    assert_eq!(
-        std::fs::read_to_string(workspace_dir.join("production.env")).unwrap(),
-        "TOKEN=secret\n"
-    );
-    assert_eq!(
-        std::fs::read_to_string(workspace_dir.join(".config").join("gh").join("hosts.yml"))
-            .unwrap(),
-        "github.com:\n    oauth_token: ghp_x\n"
-    );
-    assert_eq!(
-        std::fs::read_to_string(workspace_dir.join(".m2").join("settings.xml")).unwrap(),
-        "<server/>"
-    );
+    // The gate runs upstream of any content write, so every probed file is
+    // untouched (the round-8 legs above and the round-32 legs alike).
+    for (relative, expected) in [
+        (PathBuf::from(".env"), "TOKEN=secret\n"),
+        (PathBuf::from(".env.production"), "TOKEN=secret\n"),
+        (PathBuf::from("production.env"), "TOKEN=secret\n"),
+        (
+            PathBuf::from(".config").join("gh").join("hosts.yml"),
+            "github.com:\n    oauth_token: ghp_x\n",
+        ),
+        (PathBuf::from(".m2").join("settings.xml"), "<server/>"),
+    ] {
+        assert_eq!(
+            std::fs::read_to_string(workspace_dir.join(relative)).unwrap(),
+            expected
+        );
+    }
 
     let outcome =
         run(&["pinvou", "artifacts", "read", &id, "environment.md"]).expect("benign name reads");
