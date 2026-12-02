@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+const finishFixtures = require('./helpers/fixture-exit.cjs');
 /**
  * 工具商店技能包上传冒烟:加载 Vite dist + mock Tauri(desktop,可写权限),
  * 验证 header「上传技能包」按钮触发导入、成功后打开预填默认名的展示信息编辑弹窗、
@@ -9,11 +10,11 @@ const fs = require('fs'), path = require('path'), os = require('os');
 const { startUiTestServer } = require('./ui_test_server');
 
 function loadPuppeteer() {
-  try { return require('puppeteer-core'); } catch { /* fall through */ }
+  try { return require('./helpers/puppeteer-fixture.cjs'); } catch { /* fall through */ }
   const npx = path.join(os.homedir(), '.npm', '_npx');
   if (fs.existsSync(npx)) for (const d of fs.readdirSync(npx)) {
     const p = path.join(npx, d, 'node_modules', 'puppeteer-core');
-    if (fs.existsSync(p)) try { return require(p); } catch { /* next */ }
+    if (fs.existsSync(p)) try { return require('./helpers/browser-fixture.cjs').wrapNative(require(p)); } catch { /* next */ }
   }
   console.error('SKIP: 找不到 puppeteer-core');
   process.exit(2);
@@ -98,16 +99,6 @@ function injectSource() {
 const sleep = ms => new Promise(r => { setTimeout(r, ms); });
 let failures = 0;
 const rec = (name, ok, debug) => { console.log(`${ok ? '✅' : '❌'} ${name}${ok ? '' : (debug ? ' :: ' + debug : '')}`); if (!ok) failures++; };
-// eslint-disable-next-line no-unused-vars -- test stub; assigned later, kept intentionally
-async function clickExact(page, text) {
-  return page.evaluate((t) => {
-    const els = [...document.querySelectorAll('button,span,div,a')].filter(el => (el.textContent || '').trim() === t);
-    const el = els[els.length - 1];
-    if (!el) return false;
-    el.scrollIntoView({ block: 'center' }); el.click(); return true;
-  }, text);
-}
-
 (async () => {
   const { url } = await startUiTestServer();
   const browser = await puppeteer.launch({ executablePath: CHROME, headless: 'new', args: ['--no-sandbox'] });
@@ -181,7 +172,7 @@ async function clickExact(page, text) {
       const call = window.__PINVOU_MOCK_CALLS__.find(c => c.cmd === 'import_plugin_package_bytes_cmd');
       if (!call) return { ok: false, why: 'no call' };
       let decoded = null;
-      try { decoded = atob(call.args.dataBase64); } catch { /* not base64 text */ }
+      try { decoded = atob(call.args.dataBase64); } catch { /* ignore */ }
       const correctName = call.args.filename === 'my-skill.zip';
       const correctBytes = decoded === 'PK\x03\x04' + String.fromCharCode(1, 2, 3);
       return { ok: correctName && correctBytes, why: JSON.stringify({ name: call.args.filename, bytesOk: correctBytes }) };
@@ -216,6 +207,6 @@ async function clickExact(page, text) {
     await browser.close();
   }
   console.log(failures ? `\n❌ ${failures} FAIL` : '\n✅ ALL PASS');
-  process.exit(failures ? 1 : 0);
-// eslint-disable-next-line unicorn/prefer-top-level-await -- existing async main() structure of the smoke script
-})().catch(e => { console.error(e); process.exit(1); });
+  finishFixtures(failures ? 1 : 0);
+// eslint-disable-next-line unicorn/prefer-top-level-await -- CommonJS 脚本直跑（package.json 无 type:module），无法使用顶层 await；catch 兜底承担清理与退出码语义
+})().catch(e => { console.error(e); finishFixtures(1); });

@@ -17,9 +17,9 @@ const CASES = [
   ["C:\\x\\tmp\\a.md", false],
   ["docs/report.md", true],
   ["tmp/nested/deep.html", false],
-  ["tmpfile.md", true],        // 段精确匹配 tmp,前缀子串不误伤
-  ["temporary/a.md", true],    // 同上
-  ["report.txt", false],       // 非成品扩展名
+  ["tmpfile.md", true],
+  ["temporary/a.md", true],
+  ["report.txt", false],
 ];
 
 function checkAll(isDeliverable, label) {
@@ -213,12 +213,13 @@ function evalIsDeliverable(snippet, label) {
   assert.ok(extsStart >= 0, "web bridge.js 应存在 DELIVERABLE_EXTS 声明");
   // payload cluster 内 DELIVERABLE_EXTS 以惰性单元格传入，body 读取形如 .value，
   // 这里把 lane 里的数组字面量包装成同构的 getter 单元格。
+  // #566 合并后形态适配：lane 内 DELIVERABLE_EXTS 为 var + new Set([...])，
+  // 统一改写为共享簇契约的惰性单元格 { value: <Set> }（body 读 .value）。
   const extsCell = src.slice(extsStart, extsEnd)
-    .replace(/^(const\s+DELIVERABLE_EXTS\s*=\s*)/, "$1{ value: ")
+    .replace(/^(?:var|const|let)\s+DELIVERABLE_EXTS\s*=\s*/, "const DELIVERABLE_EXTS = { value: ")
     .replace(/;\s*$/, " };");
   const snippet = extsCell + "\n" + extractFunction(clusterSrc, "normalizedPath") + "\n" + extractFunction(clusterSrc, "isTmpPath") + "\n" + extractFunction(clusterSrc, "isDeliverable");
   checkAll(evalIsDeliverable(snippet, "web bridge.js"), "web bridge.js");
-  // web 侧 isTmpPath 必须复用 normalizedPath(与 tauri 侧写法对齐),不得内联重写归一化
   assert.ok(
     extractFunction(clusterSrc, "isTmpPath").includes("normalizedPath("),
     "web bridge.js isTmpPath 应复用 normalizedPath",
@@ -335,16 +336,16 @@ function evalIsDeliverable(snippet, label) {
     "web exact-path updates must leave the newer same-named card untouched");
 
   const GATE = 'if (dbMutation !== "edit" && isDeliverable(dap)) writtenArtifacts[dap] = true;';
-  // Wave 5 moved the replay prescan into the shared rerenderFromMessagesCore;
-  // the gate text now lives once in the shared base.
-  const shared = fs.readFileSync(path.join(appRoot, "src", "shared", "bridge-shared-helpers.js"), "utf8");
-  assert.ok(shared.includes(GATE), "shared rerender core 回放预扫兜底补卡应带 isDeliverable 门控");
+  // T0-b: the replay pre-scan moved into the shared core; the isDeliverable
+  // gate lives in helpers and each lane keeps only the delegation wrapper.
+  const helpersSrc = fs.readFileSync(path.join(appRoot, "src", "shared", "bridge-shared-helpers.js"), "utf8");
+  assert.ok(helpersSrc.includes(GATE), "shared/bridge-shared-helpers.js 回放预扫兜底补卡应带 isDeliverable 门控");
   for (const rel of [
     path.join("src", "platform", "web", "bridge.js"),
     path.join("src", "platform", "tauri", "bridge.js"),
   ]) {
-    const src = fs.readFileSync(path.join(appRoot, rel), "utf8");
-    assert.ok(src.includes("rerenderFromMessagesCore"), `${rel} must replay through the shared core`);
+    const laneSrc = fs.readFileSync(path.join(appRoot, rel), "utf8");
+    assert.ok(laneSrc.includes("rerenderFromMessagesCore("), `${rel} 回放主体应委托 rerenderFromMessagesCore`);
   }
 }
 

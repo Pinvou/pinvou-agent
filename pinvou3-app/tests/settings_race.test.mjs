@@ -1,7 +1,7 @@
 /**
  * 同类竞态回归测试（PR #250 审计 → #260 settings 域）：
  * 陈旧读取覆盖 / await 后写入漂移——修复后的行为快照。
- * Covers model-list loading in the tauri settings feature.
+ * 覆盖 tauri settings 的模型列表加载。
  */
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -33,8 +33,7 @@ function loadFeature(fileName, state, contextOverrides) {
     addSystemItem() {},
     addChatItem() {},
     timeStr() { return ''; },
-    // eslint-disable-next-line no-unused-vars -- test stub / deferred assignment kept
-    invoke(name, args) {
+    invoke(name) {
       calls.invoke.push(name);
       if (deferreds[name] && deferreds[name].promise) return deferreds[name].promise;
       return Promise.resolve({});
@@ -55,7 +54,7 @@ function loadFeature(fileName, state, contextOverrides) {
   };
 }
 
-// ── settings.js: loadModels ─────────────────────────────────────────
+// ── settings.js：loadModels ────────────────────────────────────────
 
 function loadSettingsFeature() {
   const state = { settings: {} };

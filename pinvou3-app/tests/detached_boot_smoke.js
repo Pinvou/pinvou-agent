@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+const finishFixtures = require('./helpers/fixture-exit.cjs');
 /**
  * detached 启动冒烟：分别加载 session/codex-session/monitor 独立窗口，
  * 断言 ① 只渲染撕离面板 ② 普通与 Coding session 还原目标历史
@@ -9,11 +10,11 @@
 const fs = require('fs'), path = require('path'), os = require('os');
 const { startUiTestServer } = require('./ui_test_server');
 function loadPuppeteer() {
-  try { return require('puppeteer-core'); } catch { /* fall through */ }
+  try { return require('./helpers/puppeteer-fixture.cjs'); } catch { /* fall through */ }
   const npx = path.join(os.homedir(), '.npm', '_npx');
   if (fs.existsSync(npx)) for (const d of fs.readdirSync(npx)) {
     const p = path.join(npx, d, 'node_modules', 'puppeteer-core');
-    if (fs.existsSync(p)) { try { return require(p); } catch { /* next */ } }
+    if (fs.existsSync(p)) { try { return require('./helpers/browser-fixture.cjs').wrapNative(require(p)); } catch { /* fall through */ } }
   }
   console.error('SKIP: 找不到 puppeteer-core'); process.exit(2);
 }
@@ -90,7 +91,7 @@ function injectSource() {
   })();`;
 }
 
-// eslint-disable-next-line unicorn/prefer-top-level-await -- smoke script keeps its existing async main() structure
+// eslint-disable-next-line unicorn/prefer-top-level-await -- CommonJS 脚本直跑（package.json 无 type:module），无法使用顶层 await；catch 兜底承担清理与退出码语义
 (async () => {
   const { url } = await startUiTestServer();
   const browser = await puppeteer.launch({ executablePath: CHROME, headless: 'new',
@@ -102,7 +103,7 @@ function injectSource() {
   page.on('pageerror', error => console.error('PAGEERROR:', String(error)));
   await page.evaluateOnNewDocument(injectSource());
   await page.goto(url + '?detached=1&kind=session&id=detached-session-42', { waitUntil: 'networkidle0' });
-  await new Promise(r => { setTimeout(r, 1500); }); // wait for babel compile + first render
+  await new Promise(r => { setTimeout(r, 1500); }); // 等 babel 编译 + 首渲染
 
   const detachedFlag = await page.evaluate(() => window.__PINVOU_DETACHED__ === true);
   const text = await page.evaluate(() => document.body.innerText || '');
@@ -167,6 +168,6 @@ function injectSource() {
   }
 
   await browser.close(); fs.rmSync(PROFILE, { recursive: true, force: true });
-  if (ok) { console.log('PASS: detached session/ACP及品悟Coding/monitor 启动与状态投影正常'); process.exit(0); }
-  process.exit(1);
+  if (ok) { console.log('PASS: detached session/ACP及品悟Coding/monitor 启动与状态投影正常'); finishFixtures(0); }
+  finishFixtures(1);
 })();

@@ -194,9 +194,13 @@ test("the Windows build entry checks the toolchain before building", () => {
     /if \(process\.platform === "win32" && \(hasTauriBuildCommand \|\| isDev\)\) \{\s*await ensureWindowsRustToolchain\(\);/u,
     "dev compiles with cargo too, so the toolchain check must cover dev, not only build/bundle",
   );
+  // Official's runtime staging widens through the NSIS-staging validator
+  // (`? (usesValidatedNsisStaging(args) ? describeWindowsRuntime()
+  // : stageWindowsRuntime())`), so the ordering anchor points at that
+  // expression instead of the upstream `? stageWindowsRuntime()` form.
   assert.ok(
     buildScript.indexOf("await ensureWindowsRustToolchain();") <
-      buildScript.indexOf("? stageWindowsRuntime()"),
+      buildScript.indexOf("? (usesValidatedNsisStaging(args)"),
     "the toolchain must be ready before the runtime is staged and Tauri starts",
   );
 });
@@ -827,7 +831,7 @@ test("the shell selector compiles the wrapper atomically and the ignore covers i
 test("the npm/Tauri entry injects the wrapper into the Tauri child environment", () => {
   assert.match(
     buildScript,
-    /prepareWindowsRustcStackWrapper\(\{ environment: tauriEnvironment \}\);\s*process\.exitCode = await runTauri\(preparedArgs, \{ environment: tauriEnvironment \}\);/u,
+    /prepareWindowsRustcStackWrapper\(\{ environment: tauriEnvironment \}\);\s*return runTauri\(preparedArgs, \{ environment: tauriEnvironment \}\);/u,
     "dev and build must both go through the Windows compiler stack wrapper",
   );
 });

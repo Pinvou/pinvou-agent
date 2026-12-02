@@ -10,8 +10,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import react from '@vitejs/plugin-react';
-import * as puppeteer from 'puppeteer-core';
-import { createServer } from 'vite';
+import * as puppeteer from './helpers/puppeteer-fixture.mjs';
+import { createServer } from './helpers/vite-fixture.mjs';
 
 const appRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const chrome = process.env.CHROME || [
@@ -162,7 +162,7 @@ try {
   const langGroup = submits[0].find((g) => g.questionId === 'q-lang');
   const skillGroup = submits[0].find((g) => g.questionId === 'q-skill');
   assert(langGroup && langGroup.answers.some((a) => a.label === 'Python'), '单选答案 Python 提交', submits);
-  const skillLabels = skillGroup ? skillGroup.answers.map((a) => a.label).sort() : []; // eslint-disable-line unicorn/require-array-sort-compare -- lexicographic string order is the assertion's expectation
+  const skillLabels = skillGroup ? skillGroup.answers.map((a) => a.label).sort(((a, b) => (a < b ? -1 : a > b ? 1 : 0))) : [];
   assert(JSON.stringify(skillLabels) === JSON.stringify(['后端', '运维']), '多选答案 后端+运维 提交', submits);
 
   // 锁定卡渲染 initialAnswers 选中态（resolved 卡高亮恢复）。
