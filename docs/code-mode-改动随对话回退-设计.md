@@ -59,7 +59,7 @@
 
 - 快照 = `add -A` + `write-tree` + orphan `commit-tree` + `refs/checkpoints/<id>` 保持可达；`autocrlf=false` 字节保真；内容与上一条相同则复用 commit（空 turn 无冗余对象）。
   - 读取大工作区可能触及单个 Git 子命令既有的 120 秒超时；超时导致快照失败时，该轮可能没有回退点。
-  - 只读列表和回退预览把损坏的索引账本视为空，并保留原文件。后续创建快照时会持锁尝试隔离损坏的原文件，创建成功后从空索引写入新条目。损坏索引中的旧回退点不会自动恢复。
+  - （损坏索引账本的读取/隔离语义随对应 App 代码批次另行回流，暂不展开——开源树现行为：解析失败即就地隔离损坏账本文件，无锁。）
 - 恢复 = `read-tree` + `checkout-index -f -a` + `clean -fd`（不用 `-x`，不误删 node_modules 等 ignored 目录）；**恢复前强制打 PreRestore 快照，失败则中止回滚**。
 - 影子 exclude 列表（.git/node_modules/target/dist 等）+ checkpoint 目录自身排除（临时会话两根相同时防自递归）。
 - 安全闸：session_id validate、checkpoint_id 字符集校验、写操作 work-tree 恒为执行根。
