@@ -339,6 +339,10 @@ impl TurnReservation {
         Ok(())
     }
 
+    pub(crate) fn turn_generation(&self) -> Option<u64> {
+        self.lifecycle.current_turn_generation()
+    }
+
     fn belongs_to(&self, lifecycle: &Arc<TurnLifecycle>) -> bool {
         Arc::ptr_eq(&self.lifecycle, lifecycle)
     }

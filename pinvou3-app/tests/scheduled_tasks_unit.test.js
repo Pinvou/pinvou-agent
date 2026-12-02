@@ -6770,6 +6770,7 @@ async function desktopSendChecksTheDisplayedMode() {
   handlers.chat = (args) => {
     submissions.push(args);
     if (args.expectedMode !== backendMode) throw new Error('session_mode_changed');
+    return String(submissions.length);
   };
   await bridge.sessions.switchToSession(sid);
   assert.equal(bridge.state.get('chat').modeState.mode, 'yolo');
@@ -6809,11 +6810,20 @@ async function desktopSendChecksTheDisplayedMode() {
   assert.equal(submissions[2].expectedMode, 'plan');
 
   let steered = 0;
-  handlers.steer_chat = () => { steered++; return 'steer-1'; };
+  handlers.steer_chat = ({ expectedTurnGeneration }) => {
+    assert.equal(expectedTurnGeneration, '3');
+    steered++;
+    return 'steer-1';
+  };
+  await bridge.chat.sendMessage('follow up in the running Plan turn', {}, null, 'plan');
+  await tick();
+  assert.equal(steered, 1, 'same-mode messages keep native steering');
+  await harness.emit('chat:steer_dropped', { session_id: sid, steer_id: 'steer-1' });
+  await tick();
   backendMode = 'yolo';
   await bridge.interaction.syncModeState();
   assert.equal(await bridge.chat.sendMessage('next YOLO turn', {}, null, 'yolo'), true);
-  assert.equal(steered, 0, 'do not steer a running Plan turn under a YOLO composer');
+  assert.equal(steered, 1, 'do not steer a running Plan turn under a YOLO composer');
   assert.equal(bridge.state.get('chat').queued[0].text, 'next YOLO turn');
   await harness.emit('chat:done', { session_id: sid, status: 'Completed' });
   await tick();
@@ -6866,6 +6876,39 @@ async function desktopQueueIgnoresLateModeAcknowledgments() {
   assert.equal(bridge.state.get('chat').queued[0].text, 'another Plan');
   nextAck();
   await tick();
+}
+
+async function desktopQueueKeepsStaleHeadDuringModeRefresh() {
+  const harness = createBridgeHarness();
+  const { bridge, handlers } = harness;
+  const sid = 'chat-stale-queue-head';
+  let mode = 'plan';
+  let nextRead = null;
+  const admitted = [];
+  handlers.get_mode_state = () => nextRead || { mode };
+  handlers.chat = ({ message, expectedMode }) => {
+    if (expectedMode !== mode) throw new Error('session_mode_changed');
+    admitted.push(message);
+    return String(admitted.length);
+  };
+  await bridge.sessions.switchToSession(sid);
+  await bridge.chat.sendMessage('first Plan', {}, null, 'plan');
+  mode = 'yolo';
+  await bridge.interaction.syncModeState();
+  await bridge.chat.sendMessage('queued under YOLO', {}, null, 'yolo');
+  mode = 'plan';
+  let finishRefresh;
+  nextRead = new Promise((resolve) => { finishRefresh = resolve; });
+  await harness.emit('chat:done', { session_id: sid, status: 'Completed' });
+  await tick();
+  const staleHead = bridge.state.get('chat').queued[0];
+  assert.equal(staleHead.modeChanged, true, 'restore the old head while the refresh is pending');
+  await bridge.chat.sendMessage('next Plan', {}, null, 'plan');
+  assert.deepEqual(admitted, ['first Plan']);
+  bridge.chat.removeQueued(staleHead.id);
+  await tick();
+  assert.deepEqual(admitted, ['first Plan', 'next Plan']);
+  finishRefresh({ mode });
 }
 
 async function remoteAcceptPlanConvergesAcrossClients() {
@@ -9720,6 +9763,7 @@ Promise.resolve()
   .then(function () { return rejectedEditRestoresAuthoritativeTranscript("web"); })
   .then(desktopSendChecksTheDisplayedMode)
   .then(desktopQueueIgnoresLateModeAcknowledgments)
+  .then(desktopQueueKeepsStaleHeadDuringModeRefresh)
   .then(remoteAcceptPlanConvergesAcrossClients)
   .then(activePlanSurvivesUnrelatedTerminalHydrate)
   .then(activePlanHydrateMigratesTicketWithoutDuplicate)
