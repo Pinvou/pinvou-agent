@@ -845,6 +845,15 @@ fn move_session(
         require_yes(yes)?;
     }
     let sessions = open_session_store()?;
+    // Resolve existence BEFORE the kind classification: `session_kind`'s
+    // strict record gate fails an unknown id with a classify message, while
+    // this surface's contract (and the GUI's move dialog) is the curated
+    // "does not exist" failure naming the session.
+    sessions.load(session_id).map_err(|error| {
+        CliError::failed(format!(
+            "projects move: session {session_id} does not exist ({error})"
+        ))
+    })?;
     match sessions
         .session_kind(session_id)
         .map_err(|error| project_error("move", error))?
@@ -857,11 +866,6 @@ fn move_session(
         }
         SessionKind::Chat => {}
     }
-    sessions.load(session_id).map_err(|error| {
-        CliError::failed(format!(
-            "projects move: session {session_id} does not exist ({error})"
-        ))
-    })?;
     let store = open_store()?;
     // Ungrouping is gated the way the GUI gates it. `MoveToProjectDialog.jsx`
     // renders its "remove from project" entry `aria-disabled` unless the
