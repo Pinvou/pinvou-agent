@@ -73,17 +73,23 @@ regexes = ['''^sk-rotate-(?:first|second)-1234567890$''']
 description = "File-ingest tests and detectors intentionally contain private-key header literals"
 targetRules = ["private-key"]
 condition = "AND"
-# 例外组:private-key 规则提取的 secret 是从 BEGIN 标记开始的多行 blob,
-# 无法做全值结束锚定;这里锚定 secret 起点。该组只作用于 private-key 规则,
-# 而该规则命中的 secret 按定义就以 BEGIN 标记开头,不存在「登记值前缀
-# 扩展出新值」的放大面;文件范围仍限定为下列三处检测器/测试表。
-regexTarget = "secret"
+# 例外组:r2 评审 M1 后保持 line 目标(不随本轮 shared 组转 secret 锚定)。
+# 实测(gitleaks 8.30.1)private-key 规则提取的 secret 是「BEGIN 标记 + 其后
+# ≥64 个任意源码字符」的多行上下文块,既无法按登记值锚定,secret 起点锚定
+# 又会把作用文件里一切 private-key 命中(含非字面量上下文里的真实密钥)全部
+# 豁免——比行匹配更宽(旧配置对此组本就如此,回归线在上游规则形态,不在本
+# 仓库)。行匹配 b?"-----BEGIN 只豁免 Rust 字节/字符串字面量形态的夹具行。
+# 三个路径都必须保留:text_decode.rs 的历史 diff(CI 全量窗内的 bb9561147665,
+# 2026-08)含与 lib.rs 同形的标记表,曾因本地浅窗(91/769 commits)误判为无
+# 夹具而剔除,CI 立即红(修复提交前车之鉴);本组对 main 的净效果 = 匹配器
+# 与路径集合同 main,零行为差。
+regexTarget = "line"
 paths = [
   '''^pinvou3-app/src-tauri/src/features/files/file_ingest\.rs$''',
   '''^pinvou3-app/src-tauri/src/features/files/text_decode\.rs$''',
   '''^pinvou-knowledge/src/lib\.rs$''',
 ]
-regexes = ['''^-----BEGIN (?:RSA |DSA |EC |OPENSSH |ENCRYPTED |PGP )?PRIVATE KEY(?: BLOCK)?-----''']
+regexes = ['''b?"-----BEGIN (?:RSA |DSA |EC |OPENSSH |ENCRYPTED |PGP )?PRIVATE KEY(?: BLOCK)?-----''']
 
 [[allowlists]]
 description = "Browser wrapper tests and browser-feature test constants use sequential hex tokens"

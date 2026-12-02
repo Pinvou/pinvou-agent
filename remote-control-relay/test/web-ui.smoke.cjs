@@ -123,15 +123,19 @@ function openSocket() {
   });
 }
 
-// The relay journey starts with a configured local model so onboarding does
-// not isolate the navigation whose browser/protocol behavior is under test.
-// Forward-port note: `default_model_ref` below and the reduced
-// `get_effective_model_config` shape anticipate the later sync parts — the
-// desktop commands in this tree return neither yet (r1 review). The fields
-// the exercised UI reads (models/active_model_id/requires_user_api_key plus
-// the local preset/loopback gate-avoidance semantics) match the live
-// contract; if a future UI branch reads other fields of these responses,
-// complete the stubs from the real commands first.
+// The relay journey stubs a configured local model: the desktop commands
+// this tree ships return neither a model list nor an effective config yet
+// (the stubs anticipate the later sync parts), and the journeys must not
+// depend on onboarding-specific navigation. Forward-port note:
+// `default_model_ref` below is likewise forward-port-only. The fields the
+// exercised UI reads (models/active_model_id/requires_user_api_key/
+// credential_state/env_overrides plus the local preset/loopback
+// gate-avoidance semantics) match the live contract — for a keyless local
+// vLLM route the live command derives requires_user_api_key=false with
+// credential_state "missing", which suppresses the API-key gate twice over
+// (flag off + local-model exemption); if a future UI branch reads other
+// fields of these responses, complete the stubs from the real commands
+// first.
 const LOCAL_MODEL = {
   id: 'webui-smoke-local',
   name: 'WebUI smoke local',
@@ -152,7 +156,11 @@ function minimalRpcResult(command, args = {}) {
         default_model_ref: { source: 'LOCAL_CONFIG', saved_model_id: LOCAL_MODEL.id },
       };
     case 'get_effective_model_config':
-      return { ...LOCAL_MODEL, model_id: LOCAL_MODEL.id, requires_user_api_key: false };
+      // credential_state/env_overrides are always serialized by the live
+      // command (no skip_serializing_if); "missing" is the truthful
+      // keyless-local state and the UI reads both (r2 review minors).
+      return { ...LOCAL_MODEL, model_id: LOCAL_MODEL.id, requires_user_api_key: false,
+               credential_state: 'missing', env_overrides: [] };
     case 'get_backend_status':
       return { vllm_online: false, max_model_len: 32768 };
     case 'get_disabled_connectors':

@@ -122,10 +122,25 @@ class RustArtifactCleanupTests(unittest.TestCase):
         self.assertEqual(PRUNE.prune_root_test_artifacts(self.root), 0)
         self.assertTrue(link.is_symlink()); self.assertEqual(item.read_text(), 'keep')
 
-    def cli(self):
+    def cli(self, *extra):
         script = self.root / 'scripts/prune-rust-test-artifacts.py'; script.parent.mkdir(exist_ok=True)
         shutil.copyfile(ROOT / 'scripts/prune-rust-test-artifacts.py', script)
-        return subprocess.run([sys.executable, str(script)], capture_output=True, text=True, timeout=10)
+        return subprocess.run([sys.executable, str(script), *extra], capture_output=True, text=True, timeout=10)
+
+    def test_cli_dry_run_reports_without_deleting(self):
+        # r2 review minor: --dry-run lists the selection and reclaims
+        # nothing; a plain run still deletes.
+        self.target.mkdir(parents=True)
+        item = self.target / 'pinvou3_lib-preview'; item.write_text('root')
+        result = self.cli('--dry-run')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('Would reclaim 1 ', result.stdout)
+        self.assertIn('would reclaim 1 ', result.stdout)
+        self.assertTrue(item.exists(), '--dry-run must not delete')
+        result = self.cli()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('Reclaimed 1 ', result.stdout)
+        self.assertFalse(item.exists())
 
     def test_cli_missing_layouts_is_observable_and_non_directory_is_an_error(self):
         result = self.cli()
