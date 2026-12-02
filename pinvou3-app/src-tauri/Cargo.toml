@@ -335,6 +335,8 @@ msg_parser = "0.3.0"
 # 此处显式声明只为把 app 直接依赖收敛到更轻的 windows-core(windows::core::* 即其 re-export)。
 # 0.62：与 webview2-com 0.39（wry 0.57）解析到的 windows-core 0.62 统一单实例,
 # 否则 Interface trait 跨实例不实现,voice 的 cast::<ICoreWebView2_13> 编译失败。
+# enigo 0.6.1（0.6 线暂无更新）在 Windows target 仍拉 windows 0.61.3/windows-core
+# 0.61.2，该副本保留到 enigo 发版；不跳 0.100——那会新增第三份拷贝。
 windows-core = "0.62"
 # Computer Use accessibility tree (features/computer_use): Windows UI Automation.
 uiautomation = "0.25"
