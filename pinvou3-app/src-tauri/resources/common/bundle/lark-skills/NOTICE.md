@@ -769,4 +769,4 @@ lark-shared-identity-and-permissions.md 规定 agent 发起的增量授权必须
 
 ## 2026-12-02 补登记（下次 sync 需重放）
 
-`lark-base/references/lark-base-workflow-schema.md` 行尾双空格 ×2 随 2026-11-26 社区对齐快照（b7a814bc8b）回流吸收（字节忠实,无文字内容变化）,前轮漏登记,现补记。
+`lark-base/references/lark-base-workflow-schema.md` 行尾双空格 ×2 随 2026-11-26 社区对齐快照（b7a814bc8b）回流吸收（字节忠实,无文字内容变化）,前轮漏登记,现补记。勘误 2026-12-03:「字节忠实」表述撤回——逐字节核查快照 b7a814bc8b 在该两行仍带行尾双空格;本条实际依据是本仓库 diff 审计（行尾空白清零）,快照为对齐基线引用,非逐字节来源。
