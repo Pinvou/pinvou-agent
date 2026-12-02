@@ -737,11 +737,20 @@ def make_pptx(theme="business-blue", slides=None, filename="演示文稿"):
         else:
             # The remote inventory scans this directory as soon as the turn
             # succeeds. Publish only a completed deck, on the same filesystem.
-            with tempfile.TemporaryDirectory(prefix=".pptx-", dir=art) as stage:
-                pending = os.path.join(stage, "deck.tmp")
-                n = render(spec, pending)
-                out = _safe_join(art, name)
-                os.replace(pending, out)
+            # A stage-cleanup failure after os.replace (a scanner or indexer
+            # holding the freshly written temp) must not flip an already
+            # published deck into a reported failure and a colliding retry.
+            published = False
+            try:
+                with tempfile.TemporaryDirectory(prefix=".pptx-", dir=art) as stage:
+                    pending = os.path.join(stage, "deck.tmp")
+                    n = render(spec, pending)
+                    out = _safe_join(art, name)
+                    os.replace(pending, out)
+                    published = True
+            except Exception:
+                if not published:
+                    raise
         return {"ok": True, "path": out, "slides": n, "theme": theme}
     except Exception as e:
         return {"ok": False, "error": str(e)}

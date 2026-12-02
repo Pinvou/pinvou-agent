@@ -6,6 +6,7 @@ import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import docx
@@ -155,6 +156,40 @@ class GongwenStagingGuardTest(unittest.TestCase):
             self.assertFalse(result["ok"], result)
             self.assertIn("产物目录", result["error"], result)
             self.assertEqual(os.listdir(target), [], "不得写入重定向的产物目录")
+
+    def test_relative_artifacts_directory_is_rejected(self):
+        with tempfile.TemporaryDirectory() as root:
+            cwd = os.getcwd()
+            os.chdir(root)
+            try:
+                with patch.object(
+                    server, "_session_artifacts_dir", os.path.join("rel", "sess", "artifacts")
+                ):
+                    result = server.make_gongwen(**REQUEST["params"]["arguments"])
+            finally:
+                os.chdir(cwd)
+            self.assertFalse(result["ok"], result)
+            self.assertIn("产物目录", result["error"], result)
+            self.assertEqual(
+                os.listdir(root), [], "相对路径配置不得在进程当前目录建目录或落盘"
+            )
+
+    def test_stage_cleanup_failure_after_publish_still_reports_success(self):
+        with tempfile.TemporaryDirectory() as root:
+            destination = os.path.join(root, "sessions", "controlled", "artifacts")
+            real_tempdir = tempfile.TemporaryDirectory
+
+            class FlakyCleanup(real_tempdir):
+                def __exit__(self, *args):
+                    raise OSError("fixture cleanup failure")
+
+            with patch.object(
+                server, "tempfile", SimpleNamespace(TemporaryDirectory=FlakyCleanup)
+            ):
+                with patch.object(server, "_session_artifacts_dir", destination):
+                    result = server.make_gongwen(**REQUEST["params"]["arguments"])
+            self.assertTrue(result["ok"], result)
+            self.assertTrue(os.path.isfile(result["path"]), result)
 
     def test_partial_render_stage_is_cleaned_and_recovery_publishes(self):
         with tempfile.TemporaryDirectory() as root:
