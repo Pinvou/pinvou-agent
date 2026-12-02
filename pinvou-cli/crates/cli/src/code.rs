@@ -5885,10 +5885,13 @@ fn checkpoints_rewind(
 
     // 1) Restore the code snapshot (restore_checkpoint forces a PreRestore
     //    rollback point and returns it for the undo bookkeeping).
-    let undo =
-        checkpoints::restore_checkpoint(&ledger, &execution, &checkpoint.id).map_err(|error| {
+    // restore_checkpoint now wraps the auto PreRestore meta in RestoreOutcome;
+    // the rewind contract here (sidecar binding, receipt) carries the meta.
+    let undo = checkpoints::restore_checkpoint(&ledger, &execution, &checkpoint.id)
+        .map_err(|error| {
             crate::support::store_error("code", "checkpoints rewind", &checkpoint.id, error)
-        })?;
+        })?
+        .undo;
     // 2) Truncate the transcript to the end of turn N (backs up the removed
     //    messages into the rewind sidecar, bound to the PreRestore id).
     let outcome = store

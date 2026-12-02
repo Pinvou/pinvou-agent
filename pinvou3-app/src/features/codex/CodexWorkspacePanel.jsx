@@ -296,7 +296,7 @@ export function CodexWorkspacePanel({
       // eslint-disable-next-line react-hooks/set-state-in-effect -- synchronously reset results and search state when the query is cleared; one-shot mirror
       setSearchResults([]);
       setSearching(false);
-      return undefined;
+      return;
     }
     setSearching(true);
     const timer = window.setTimeout(async () => {
@@ -488,10 +488,7 @@ export function CodexWorkspacePanel({
             </>
           ) : (
             <div className="flex-1 min-h-0 overflow-y-auto custom-scrollbar px-2 py-3">
-              {!sessionId ? (
-                // draft（无会话）模式：变更对比依赖会话基线，给专属空态而非复用旧会话文案。
-                <div className="py-12 px-4 text-center text-[11px] leading-5 text-gray-400">{copy.noSessionChanges}</div>
-              ) : (
+              {sessionId ? (
                 <>
                   {!changes?.baselineAvailable && (
                     <div className="mx-1 mb-2 rounded-lg bg-amber-500/[0.08] px-2.5 py-2 text-[10px] leading-4 text-amber-700 dark:text-amber-300">
@@ -533,6 +530,9 @@ export function CodexWorkspacePanel({
                     <div className="py-12 text-center text-[11px] text-gray-400">{copy.noChanges}</div>
                   )}
                 </>
+              ) : (
+                // draft（无会话）模式：变更对比依赖会话基线，给专属空态而非复用旧会话文案。
+                <div className="py-12 px-4 text-center text-[11px] leading-5 text-gray-400">{copy.noSessionChanges}</div>
               )}
             </div>
           )}

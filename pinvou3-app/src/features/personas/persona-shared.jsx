@@ -40,9 +40,9 @@ export const AppIcon = ({ card, cls = 'w-14 h-14 rounded-[14px]', fb = 26 }) => 
       const Fallback = DEPT_ICON[(card && card.dept)] || User;
       return (
         <div className={cls + ' shrink-0 overflow-hidden flex items-center justify-center bg-[#F2F2F7] dark:bg-[#2C2C2E]'}>
-          {!err
-            ? <img src={avatarSrc(card && (card.id || card.name))} alt="" loading="lazy" decoding="async" className="w-full h-full object-cover" onError={() => setErr(true)} />
-            : <Fallback size={fb} style={{ color: '#8E8E93' }} strokeWidth={1.5} />}
+          {err
+            ? <Fallback size={fb} style={{ color: '#8E8E93' }} strokeWidth={1.5} />
+            : <img src={avatarSrc(card && (card.id || card.name))} alt="" loading="lazy" decoding="async" className="w-full h-full object-cover" onError={() => setErr(true)} />}
         </div>
       );
     };

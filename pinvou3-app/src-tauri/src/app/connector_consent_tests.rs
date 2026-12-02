@@ -104,6 +104,11 @@ mod consent_sync_tests {
 /// commit run through the same crate-internal surface the production bodies
 /// drive.
 mod grant_revoke_commit_tests {
+    // Registration note: `features/connectors/skill_gate.rs` owns the pinned
+    // canonical names of this contract (the test-registry guard requires each
+    // consent-critical pin exactly once). This module keeps its composed-surface
+    // twins under `_app_composition` names so both registries stay distinct;
+    // no coverage differs between the two sets.
     use crate::features::marketplace::{
         ConnectorScope, deny_first_register_connector, deny_first_register_connector_refresh,
         load_disabled_bundles_for, revoke_connect_enable, save_disabled_bundles_for,
@@ -133,7 +138,7 @@ mod grant_revoke_commit_tests {
     /// re-adding a registration marker the pre-grant state did not have
     /// would downgrade the explicit verdict to a liftable install default.
     #[test]
-    fn revoke_restores_exactly_the_scopes_the_grant_lifted() {
+    fn revoke_restores_exactly_the_scopes_the_grant_lifted_app_composition() {
         with_temp_home("pinvou3-skillgate-revoke-footprint", || {
             let store = crate::platform::paths::pinvou3_home().join("disabled_bundles.json");
             std::fs::write(
@@ -303,7 +308,7 @@ mod grant_revoke_commit_tests {
     /// marker — what a deny-first registration would have written) in the
     /// covered scopes that have since materialized.
     #[test]
-    fn revoke_restores_a_scope_that_materializes_mid_connect() {
+    fn revoke_restores_a_scope_that_materializes_mid_connect_app_composition() {
         with_temp_home("pinvou3-skillgate-revoke-covered", || {
             // Fresh home: NEITHER DenyAll scope is initialized, so the grant
             // lands in the uninitialized arms — grant + ledger pairs, no
@@ -387,7 +392,7 @@ mod grant_revoke_commit_tests {
     /// replacement's consent state (grant, ledger, lifted rows) completely
     /// alone, while the replacement's OWN revoke still compensates in full.
     #[test]
-    fn stale_revoke_leaves_a_replacement_grant_alone() {
+    fn stale_revoke_leaves_a_replacement_grant_alone_app_composition() {
         with_temp_home("pinvou3-skillgate-revoke-stale", || {
             // plain initialized holding a MARKED feishu row (the deny-first
             // shape): operation A's grant lifts it.
@@ -481,7 +486,7 @@ mod grant_revoke_commit_tests {
     /// by no pending claim and leave B's consent state (grant + ledger +
     /// computed-ON) untouched.
     #[test]
-    fn committed_relied_grant_survives_the_in_flight_revoke() {
+    fn committed_relied_grant_survives_the_in_flight_revoke_app_composition() {
         with_temp_home("pinvou3-skillgate-commit-relied", || {
             // Operation A: the refresh grant lands on the fresh home (its
             // materialization is now in flight).
@@ -576,7 +581,7 @@ mod grant_revoke_commit_tests {
     /// newer in-flight operation C. The commit reports ReplacementPending
     /// without writing, leaving C's pending compensation armed.
     #[test]
-    fn stale_commit_leaves_a_replacement_owner_alone() {
+    fn stale_commit_leaves_a_replacement_owner_alone_app_composition() {
         with_temp_home("pinvou3-skillgate-commit-stale", || {
             let grant_a = deny_first_register_connector_refresh("feishu", true).unwrap();
             assert!(grant_a.granted, "fixture: A's refresh grant lands");
@@ -647,7 +652,7 @@ mod grant_revoke_commit_tests {
     /// (`GrantLost`) and write nothing, leaving the post-revoke fail-closed
     /// shape untouched.
     #[test]
-    fn revoked_relied_grant_reports_lost_and_commits_nothing() {
+    fn revoked_relied_grant_reports_lost_and_commits_nothing_app_composition() {
         with_temp_home("pinvou3-skillgate-commit-lost", || {
             let grant_a = deny_first_register_connector_refresh("feishu", true).unwrap();
             assert!(grant_a.granted, "fixture: A's refresh grant lands");
@@ -703,7 +708,7 @@ mod grant_revoke_commit_tests {
     /// must come back unmarked; (b) a markered deny-first row keeps its
     /// marker.
     #[test]
-    fn revoke_restores_markers_only_where_the_lift_found_one() {
+    fn revoke_restores_markers_only_where_the_lift_found_one_app_composition() {
         use crate::features::marketplace::scope::load_disabled_bundles_file;
 
         // (a) The unmarked verdict cohort.
@@ -771,7 +776,7 @@ mod grant_revoke_commit_tests {
     /// no ledger strip (which would let a reconnect lift the verdict), no
     /// marker re-add (which would downgrade the explicit verdict).
     #[test]
-    fn revoke_leaves_a_consumed_grant_alone() {
+    fn revoke_leaves_a_consumed_grant_alone_app_composition() {
         use crate::features::marketplace::scope::load_disabled_bundles_file;
 
         with_temp_home("pinvou3-skillgate-revoke-consumed", || {

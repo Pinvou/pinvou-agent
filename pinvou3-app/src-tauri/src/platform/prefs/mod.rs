@@ -941,7 +941,7 @@ pub struct AdvancedPrefs {
     pub saved_models: Vec<SavedModel>,
     /// 一次性修正确认回执（历史键名沿闭源 settings.json 布局）：既承载后台
     /// 对 32K 陈旧默认的已验证修复，也承载用户显式上下文字段选择回执
-    /// （[`record_explicit_model_context_selection`]）。与模型列表同区存放，
+    /// （[`UserPrefs::record_explicit_model_context_selection`]）。与模型列表同区存放，
     /// 让有意的上下文窗限制在重启/升级后仍然存活。
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub model_store_context_repairs: std::collections::BTreeMap<String, String>,

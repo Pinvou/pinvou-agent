@@ -2241,17 +2241,34 @@ mod phase_tests {
         job_id: Option<&str>,
         failed: u64,
     ) -> IndexState {
-        IndexState {
+        let mut state = IndexState {
             job_id: job_id.map(str::to_owned),
             running,
             resumable,
             cancelled,
             collection_id: 1,
+            phase: String::new(),
+            // Row-counter invariant of the import store: done counts every
+            // processed file (completed + skipped + failed).
             done: 2,
             total: 3,
+            completed: 2u64.saturating_sub(failed),
+            skipped: 0,
             failed,
-            ..IndexState::default()
-        }
+            current_path: None,
+            current_chunks_done: 0,
+            current_chunks_total: 0,
+            updated_at: None,
+            failed_files: Vec::new(),
+            // Timestamps nothing in these phase-derivation fixtures reads;
+            // 0 keeps them a coherent "unset" epoch value.
+            started_at: 0,
+            finished_at: 0,
+        };
+        // The persisted phase carries the same vocabulary display_phase
+        // derives; mirror it so the fixture row stays self-consistent.
+        state.phase = display_phase(&state).to_owned();
+        state
     }
 
     #[test]
