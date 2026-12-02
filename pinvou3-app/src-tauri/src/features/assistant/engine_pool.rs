@@ -5084,7 +5084,7 @@ impl EnginePool {
         } else {
             None
         };
-        let mut turn_gate = match turn_lock.as_ref() {
+        let _turn_gate = match turn_lock.as_ref() {
             Some(lock) => Some(lock.lock().await),
             None => None,
         };
@@ -5099,23 +5099,10 @@ impl EnginePool {
             .get(session_id)
             .map(|e| (e.engine.clone(), e.steer_incarnation));
         let (engine, generation) = require_live_engine_for_steer(entry, session_id)?;
-        let current = self
-            .turn_lifecycles
-            .get(session_id)
-            .and_then(|lifecycle| lifecycle.current_turn_generation());
-        if expected_turn_generation.is_some_and(|expected| current != Some(expected)) {
-            bail!("steer target changed");
-        }
-        let mut steer = std::pin::pin!(engine.handle.steer(content));
-        let raw = std::future::poll_fn(|cx| {
-            // CodeWhale captures the active steer target before its first
-            // await and rechecks it after reserving channel capacity. Release
-            // the app gate once bound so a full mailbox cannot delay cancel.
-            let progress = steer.as_mut().poll(cx);
-            drop(turn_gate.take());
-            progress
-        })
-        .await?;
+        let raw = match expected_turn_generation {
+            Some(expected) => engine.try_steer_for_turn(expected, content)?,
+            None => engine.handle.steer(content).await?,
+        };
         Ok(stamp_steer_generation(generation, &raw))
     }
 
