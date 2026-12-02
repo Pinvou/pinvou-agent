@@ -1435,9 +1435,6 @@ fn add<S: CredentialStore>(
         credential_state: CredentialState::Missing,
         has_secret: false,
         credential_action: None,
-        preserve_context_window_tokens: false,
-        context_window_edit_requested: false,
-        reasoning_effort_only: false,
     };
     let active_id = id.clone();
     // Whether the keyring write actually happened inside the closure: a
@@ -3376,34 +3373,10 @@ fn is_local_or_private_base_url(raw: &str) -> bool {
 fn discovery_transport_class(error: &reqwest::Error) -> &'static str {
     discovery_transport_class_from_flags(
         error.is_timeout(),
-        reqwest_error_is_dns(error),
+        error.is_dns(),
         error.is_connect(),
         error,
     )
-}
-
-/// Stand-in for reqwest's `Error::is_dns()` (provided from 0.13.5; the
-/// shared lockfile still pins 0.13.4). Same source-chain idiom as the
-/// app-side `core::endpoint_discovery::error_is_dns`: a resolver failure is
-/// classified as Connect by hyper-util, so walking the chain for the OS
-/// resolver's io error text is the only reliable DNS signal.
-fn reqwest_error_is_dns(error: &reqwest::Error) -> bool {
-    if !error.is_connect() {
-        return false;
-    }
-    let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(error);
-    while let Some(current) = cause {
-        if let Some(io_err) = current.downcast_ref::<std::io::Error>() {
-            let text = io_err.to_string();
-            if text.contains("failed to lookup address information")
-                || text.contains("No such host is known")
-            {
-                return true;
-            }
-        }
-        cause = current.source();
-    }
-    false
 }
 
 /// The flag+chain core of [`discovery_transport_class`], split out for the

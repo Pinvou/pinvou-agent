@@ -5855,11 +5855,6 @@ fn checkpoints_rewind(
                     record.kept_turns,
                     cutoff,
                 ) {
-                    if error.is::<checkpoints::CheckpointWorkspaceBusy>() {
-                        return Err(CliError::failed(
-                            "code checkpoints rewind: checkpoint metadata is busy, retry later",
-                        ));
-                    }
                     note!(
                         "[pinvou-cli] stale checkpoint reconciliation failed (cleanup only): {error:#}"
                     );
@@ -5889,22 +5884,11 @@ fn checkpoints_rewind(
     let checkpoint = resolve_rewind_plan(&entries, keep_turns)?;
 
     // 1) Restore the code snapshot (restore_checkpoint forces a PreRestore
-    //    rollback point and returns it for the undo bookkeeping). The undo
-    //    meta keeps the historical wire shape of `restoredCheckpoint`; the
-    //    preserved-file receipt is diagnostic only.
-    let restore =
+    //    rollback point and returns it for the undo bookkeeping).
+    let undo =
         checkpoints::restore_checkpoint(&ledger, &execution, &checkpoint.id).map_err(|error| {
             crate::support::store_error("code", "checkpoints rewind", &checkpoint.id, error)
         })?;
-    let undo = restore.undo;
-    // 恢复回执的保留清单（CR 指控 A：clean 曾会物理删除这类文件，现已暂存
-    // 后原样放回）；非空时如实记日志供排查。
-    if !restore.preserved_secrets.is_empty() {
-        note!(
-            "[pinvou-cli] preserved excluded secret files during the rewind (restored in place): {}",
-            restore.preserved_secrets.join(", ")
-        );
-    }
     // 2) Truncate the transcript to the end of turn N (backs up the removed
     //    messages into the rewind sidecar, bound to the PreRestore id).
     let outcome = store

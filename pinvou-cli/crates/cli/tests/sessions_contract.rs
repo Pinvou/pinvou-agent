@@ -1262,7 +1262,7 @@ fn artifacts_read_rejects_escape_outside_the_session() {
 /// Round-8 review: the resolved-target lane (`resolve_session_artifact`) has
 /// component chain — exact components, `.`-component PREFIX
 /// (`.env.production`), `env`-component SUFFIX (`production.env`), and the
-/// directory-scoped TAILS (`.config/gh/hosts.yml`) — one `.or_else` leg each.
+/// directory-scoped TAILS (`.config/gh/hosts.yml`) — one inline gate leg each.
 /// The full-gate pins (check_sensitive_path) cannot see these: deleting any
 /// single leg of the inline chain keeps them green. Each leg here is pinned
 /// end-to-end through the binary, with a benign sibling that must keep

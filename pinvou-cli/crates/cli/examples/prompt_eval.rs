@@ -16,6 +16,7 @@ use std::sync::Arc;
 
 use pinvou3_lib::agentic_task::{AgenticTaskRequest, run_agentic_task};
 use pinvou3_lib::headless_bridge::run_windowless_host;
+use pinvou3_lib::platform::paths::user_home_dir;
 
 fn evaluation_options(
     value: &serde_json::Value,
@@ -33,28 +34,13 @@ fn evaluation_options(
     Ok((code_mode, roots))
 }
 
-/// The user's real home directory, std-only (`HOME` on Unix, `USERPROFILE`
-/// on Windows) — no external `dirs` dependency.
-fn user_home() -> Option<PathBuf> {
-    #[cfg(windows)]
-    {
-        std::env::var_os("USERPROFILE").map(PathBuf::from)
-    }
-    #[cfg(not(windows))]
-    {
-        std::env::var_os("HOME")
-            .filter(|home| !home.is_empty())
-            .map(PathBuf::from)
-    }
-}
-
-/// Whether `home` equals the default product home (`<real home>/.pinvou3`):
-/// running live evaluations against it would mutate the user's real install,
-/// so the entry refuses it up front instead of relying on the caller.
+/// Whether `home` equals the default product home (`<real home>/.pinvou3`),
+/// resolved through the product's own home resolution so the comparison
+/// matches what the runtime would actually use: running live evaluations
+/// against it would mutate the user's real install, so the entry refuses it
+/// up front instead of relying on the caller.
 fn is_default_product_home(home: &OsStr) -> bool {
-    user_home()
-        .map(|dir| dir.join(".pinvou3"))
-        .is_some_and(|default| PathBuf::from(home) == default)
+    PathBuf::from(home) == user_home_dir().join(".pinvou3")
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -88,7 +74,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{evaluation_options, is_default_product_home, user_home};
+    use super::{evaluation_options, is_default_product_home};
+    use pinvou3_lib::platform::paths::user_home_dir;
     use serde_json::json;
     use std::ffi::OsStr;
 
@@ -117,12 +104,12 @@ mod tests {
         }
     }
 
-    /// 默认真实 home(`~/.pinvou3`)等同性拒绝:恰好等于默认 home 的
-    /// `PINVOU3_HOME` 必须被判为默认,其子目录与任意其它路径都不是。
+    /// A `PINVOU3_HOME` exactly equal to the default real home (`~/.pinvou3`)
+    /// must be judged the default home; its subdirectories and any other
+    /// path must not be.
     #[test]
     fn default_home_is_detected_and_other_paths_pass() {
-        let Some(home) = user_home() else { return };
-        let default = home.join(".pinvou3");
+        let default = user_home_dir().join(".pinvou3");
         assert!(is_default_product_home(default.as_os_str()));
         assert!(!is_default_product_home(default.join("eval").as_os_str()));
         assert!(!is_default_product_home(OsStr::new(
@@ -130,3 +117,4 @@ mod tests {
         )));
     }
 }
+// MARKER-xyz
