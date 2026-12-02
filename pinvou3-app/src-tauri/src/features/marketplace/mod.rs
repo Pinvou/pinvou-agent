@@ -35,7 +35,6 @@ pub mod mcp_catalog;
 pub mod package_export;
 pub mod plugin_import;
 pub mod recycle_bin;
-pub(crate) mod retirement;
 pub mod scope;
 pub mod skill_marketplace;
 pub mod store;
@@ -73,9 +72,10 @@ use crate::platform::paths;
 /// cleanup), while `restore_plugin` holds import_lock across `install_upload`
 /// → TRANSACTION (round-21 minor 4: `import_plugin_package` in plugin_import.rs
 /// is a second import_lock → TRANSACTION crossing of the same shape; round-32
-/// minor 4 adds a third, same-direction crossing — retirement.rs's
-/// retired-tool cleanup holds import_lock(id) across its residue
-/// `uninstall(id)`, so the family is no longer exclusively pre-existing). A
+/// minor 4 adds a third, same-direction crossing — the boot retired-tool
+/// sweep (runtime_bundle/platform/extraction.rs, under the marketplace write
+/// flock) holds import_lock(id) across its residue
+/// `uninstall_leased(id)`, so the family is no longer exclusively pre-existing). A
 /// theoretical same-instance inversion exists at their cross (review R14
 /// minor): pack X sits in the recycle bin while also being a declared
 /// companion of a tool being uninstalled — cleanup's `uninstall(X)` waits on
@@ -1703,9 +1703,11 @@ impl<S: CredentialStore> MarketplaceManager<S> {
     /// The uninstall body without the cross-process landing lease. Callers
     /// that already hold the lease for `tool_id` (the startup retired-tool
     /// sweep) call this directly — the lease is an flock, so re-acquiring it
-    /// on a fresh fd from the same process would self-block.
+    /// on a fresh fd from the same process would self-block. The sweep also
+    /// holds the global write flock, so the per-id operation lock is skipped
+    /// (see `uninstall_leased_under_global_flock`).
     pub(crate) fn uninstall_leased(&self, tool_id: &str) -> Result<bool, String> {
-        self.uninstall_leased_with_upload_preflight(tool_id, || Ok(()))
+        self.uninstall_leased_under_global_flock(tool_id, || Ok(()))
     }
 
     fn uninstall_leased_with_upload_preflight<G>(
@@ -1721,6 +1723,31 @@ impl<S: CredentialStore> MarketplaceManager<S> {
         let _operation = operation_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.uninstall_inner(tool_id, upload_preflight)
+    }
+
+    /// Uninstall for a caller that already holds the GLOBAL write flock (the
+    /// startup retired-tool sweep). Taking the per-id operation lock here
+    /// would invert against install's `op → txn` order: a concurrent install
+    /// of the same id holds `op(id)` and blocks in its `MarketplaceWriteTxn`
+    /// on `LOCK_SECTION` — which this call's outer flock holds — while we
+    /// block on `op(id)`: permanent, process-global wedge. Under the global
+    /// flock every `op(id)` holder is by construction parked at its own
+    /// transaction acquire until we finish, so the per-id lock is redundant
+    /// as well as unsafe here.
+    fn uninstall_leased_under_global_flock<G>(
+        &self,
+        tool_id: &str,
+        upload_preflight: impl FnOnce() -> Result<G, String>,
+    ) -> Result<bool, String> {
+        self.uninstall_inner(tool_id, upload_preflight)
+    }
+
+    fn uninstall_inner<G>(
+        &self,
+        tool_id: &str,
+        upload_preflight: impl FnOnce() -> Result<G, String>,
+    ) -> Result<bool, String> {
         // 并发守护（M2）由事务锁承担：卸载全程持 MARKETPLACE_TRANSACTION_LOCK，
         // 同 id 并发卸载时后到者等先到者卸完再重读登记，看到的是「已回收」终态，
         // 回收失败回滚不会把先删的记录复活成幽灵 installed；顺带串行化跨 id 的

@@ -10,10 +10,6 @@ pub use super::super::posix::{
 // 回退 std::env::temp_dir()），经 macos/mod.rs 的 `pub use super::unsupported::*`
 // glob 继承。
 
-pub fn pdf_tool_path(command: &str) -> PathBuf {
-    PathBuf::from(command)
-}
-
 pub fn pandoc_tool_path() -> PathBuf {
     PathBuf::from("pandoc")
 }

@@ -1376,14 +1376,19 @@ pub async fn web_access_codex_acp_prompt(
         let (attachments, staged_sources) = match staged {
             Ok(staged) => staged,
             Err(error) => {
-                if manager
-                    .finish_web_attachment_reservation(
-                        &attachment_reservation,
-                        &attachment_handles,
-                        false,
-                    )
-                    .is_err()
-                {}
+                if let Err(release_error) = manager.finish_web_attachment_reservation(
+                    &attachment_reservation,
+                    &attachment_handles,
+                    false,
+                ) {
+                    // A failed release leaves the reservation handle parked
+                    // ("already in use" on every later reserve) — the browser
+                    // must see why its retry will fail; raw chains here are
+                    // desktop-log-only (no host paths in this error).
+                    log::warn!(
+                        "[remote_control] failed to release web attachments after staging failure: {release_error}"
+                    );
+                }
                 return Err(error);
             }
         };
@@ -1696,14 +1701,17 @@ async fn web_access_chat_for_session(
     let (attachments, staged_sources) = match staged {
         Ok(staged) => staged,
         Err(error) => {
-            if manager
-                .finish_web_attachment_reservation(
-                    &attachment_reservation,
-                    &attachment_handles,
-                    false,
-                )
-                .is_err()
-            {}
+            if let Err(release_error) = manager.finish_web_attachment_reservation(
+                &attachment_reservation,
+                &attachment_handles,
+                false,
+            ) {
+                // See the twin site above: a failed release parks the
+                // reservation handle; surface it on the desktop log.
+                log::warn!(
+                    "[remote_control] failed to release web attachments after staging failure: {release_error}"
+                );
+            }
             return Err(error);
         }
     };
@@ -1813,7 +1821,12 @@ fn stage_uploaded_attachments(
 fn cleanup_staged_attachment_sources(paths: &[std::path::PathBuf]) {
     for path in paths {
         if let Err(error) = std::fs::remove_file(path) {
-            if error.kind() != std::io::ErrorKind::NotFound {}
+            if error.kind() != std::io::ErrorKind::NotFound {
+                eprintln!(
+                    "[web-access] cleanup rejected staged attachment {} failed: {error}",
+                    path.display()
+                );
+            }
         }
     }
 }

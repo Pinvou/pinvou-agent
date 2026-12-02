@@ -400,7 +400,7 @@ enum ProbeOutcome {
 fn transport_class(err: &reqwest::Error) -> &'static str {
     if err.is_timeout() {
         "timeout"
-    } else if error_is_dns(err) {
+    } else if err.is_dns() {
         "dns"
     } else if error_chain_looks_like_tls(err) {
         "tls"
@@ -409,29 +409,6 @@ fn transport_class(err: &reqwest::Error) -> &'static str {
     } else {
         "network"
     }
-}
-
-/// reqwest `Error::is_dns()` 判定(0.13.5 起提供;Official 侧 lock 仍钉
-/// 0.13.4,故用 monitor::model_probe 的同款 source 链惯用法:resolver
-/// 失败被 hyper-util 归入 Connect kind,沿链找到 OS 解析器的 io 错误
-/// 文本即 DNS)。dns 判定必须在 connect 之前(见 [`transport_class`])。
-fn error_is_dns(err: &reqwest::Error) -> bool {
-    if !err.is_connect() {
-        return false;
-    }
-    let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(err);
-    while let Some(current) = cause {
-        if let Some(io_err) = current.downcast_ref::<std::io::Error>() {
-            let text = io_err.to_string();
-            if text.contains("failed to lookup address information")
-                || text.contains("No such host is known")
-            {
-                return true;
-            }
-        }
-        cause = current.source();
-    }
-    false
 }
 
 /// 发出一个已装配好的探测请求并按状态码 / 传输结果分类。成功路径要求
