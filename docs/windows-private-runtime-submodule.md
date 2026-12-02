@@ -25,7 +25,9 @@ private-runtimes/windows  -> 公开运行时仓库的确定 commit
 
 运行时仓库的 `payload/` 按组件保存资源。Poppler、Tesseract、ASR、7-Zip 分别使用一个
 确定性 ZIP；Python、Node.js、Pandoc、ONNX Runtime 继续使用各自的上游组件包；
-VC Runtime 保持独立文件。二进制由 Git LFS 管理。
+VC Runtime 保持独立文件。二进制不经过 Git LFS：init-submodule 以 `GIT_LFS_SKIP_SMUDGE=1`
+拉取元数据，实际载荷由发布流水线以 Release 附件形式挂到 `runtime-<commit>` tag 下，
+按 lock 中的 manifest SHA-256 锁定。
 
 `windows-runtime.manifest.json` 当前锁定 9 个仓库级资源，并额外记录四个组件 ZIP 内部
 112 个 7-Zip/Poppler/Tesseract/ASR 文件（2026-11 核验：7-Zip 5 + ASR 4 + Poppler 41 + Tesseract 62，按 gitlink `dcde8f01` manifest 计）的路径、大小和 SHA-256。staging 会先校验 ZIP，
@@ -168,10 +170,13 @@ cargo check
 1. 在临时目录展开并修改对应组件；
 2. 使用 `scripts/pack-component.ps1` 重新生成对应的确定性 ZIP；
 3. 执行 `scripts/update-manifest.ps1`；
-4. 提交并推送运行时仓库，只有变更组件产生新的 LFS 对象；
-5. 主仓库更新 submodule gitlink；
-6. 更新主仓库 lock 中的 commit 和 manifest SHA-256；
-7. 从干净 checkout 验证 staging 和安装包。
+4. 提交并推送运行时仓库；
+5. 为该 commit 发布 `runtime-<commit>` Release 并附上 manifest 与全部组件资产——发布流水线
+   （`release-packages.yml` 的 `build-windows-x64`）会自动完成；手动验证等价物是创建同名 tag
+   的 Release 并按 manifest 逐一上传附件。缺这一步时，后续解析会在打包前明确失败（见下）；
+6. 主仓库更新 submodule gitlink；
+7. 更新主仓库 lock 中的 commit 和 manifest SHA-256；
+8. 从干净 checkout 验证 staging 和安装包。
 
 上述 `scripts/pack-component.ps1` 与 `scripts/update-manifest.ps1` 位于
 `private-runtimes/windows` 运行时子模块内，父仓库中没有这两个文件，不要在父仓查找。
