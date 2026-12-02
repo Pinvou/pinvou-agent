@@ -51,23 +51,23 @@
   // desktop-only（接线边界）：钩子仅装于 tauri lane（bridge/chat-events 的
   // onSessionEvent/publish 路径）；web 宿主的 platform/web/bridge.js 有自己的
   // chat:delta 监听但未接探针——web 流式冻结当前不可诊断是未接线，非不能接线。
-  var RING_SIZE = 64;
-  var STALL_RECV_TO_DISPATCH_MS = 120;
-  var STALL_DISPATCH_TO_FRAME_MS = 120;
+  const RING_SIZE = 64;
+  const STALL_RECV_TO_DISPATCH_MS = 120;
+  const STALL_DISPATCH_TO_FRAME_MS = 120;
   // 派发标记的新鲜度上界（r4 P2-A）：后台会话的未派发条目可存活数分钟，
   // 任意事件路径的 notify() 补盖 t_dispatch 会把它变成分钟级假 stall。
   // 正常合并节奏是 rAF/32ms、隐藏期 ~1s，5s 上界足够宽不吞真实卡顿。
-  var STALE_DISPATCH_LIMIT_MS = 5000;
+  const STALE_DISPATCH_LIMIT_MS = 5000;
   // 同一会话持续卡顿时，上报本身（8-80ms/条的同步写）会形成正反馈挤爆共享诊断
   // 队列——一条 stall 记录已经足够定位"卡在哪段"，10 秒内不重复上报。
   // **按会话**节流（评审 P2-3）：全局节流会让一个会话的持续卡顿把另一个会话的
   // 真实 stall 压制 10 秒，制造跨会话诊断盲区。
-  var STALL_RECORD_MIN_INTERVAL_MS = 10000;
+  const STALL_RECORD_MIN_INTERVAL_MS = 10000;
 
-  var ring = [];
-  var currentBySession = Object.create(null);
-  var seq = 0;
-  var lastStallRecordAt = Object.create(null);
+  const ring = [];
+  const currentBySession = Object.create(null);
+  let seq = 0;
+  const lastStallRecordAt = Object.create(null);
 
   function now() {
     return typeof performance !== "undefined" && performance.now
@@ -89,11 +89,11 @@
     }
     entry.rafHandle = null;
     if (currentBySession[entry.sid] === entry) delete currentBySession[entry.sid];
-    var recvToDispatch =
-      entry.t_dispatch != null && entry.t_recv != null ? entry.t_dispatch - entry.t_recv : null;
-    var dispatchToFrame =
-      entry.t_frame != null && entry.t_dispatch != null ? entry.t_frame - entry.t_dispatch : null;
-    var stalled =
+    const recvToDispatch =
+      entry.t_dispatch == null || entry.t_recv == null ? null : entry.t_dispatch - entry.t_recv;
+    const dispatchToFrame =
+      entry.t_frame == null || entry.t_dispatch == null ? null : entry.t_frame - entry.t_dispatch;
+    const stalled =
       (recvToDispatch != null && recvToDispatch > STALL_RECV_TO_DISPATCH_MS) ||
       (dispatchToFrame != null && dispatchToFrame > STALL_DISPATCH_TO_FRAME_MS);
     if (!stalled) return;
@@ -120,16 +120,16 @@
     if (entry.throttledOrigin) return;
     // 先确认诊断模块可用、再消耗节流窗口（评审 P3：诊断缺失/record 抛错时
     // 不该把该会话的 10s 节流窗口白白烧掉）。
-    var diagnostics = root.PinvouAuthoritySyncDiagnostics;
+    const diagnostics = root.PinvouAuthoritySyncDiagnostics;
     if (!diagnostics || typeof diagnostics.record !== "function") return;
-    var t = now();
+    const t = now();
     // r6 P2-A：never-recorded 用 -Infinity 而非 0——performance.now() 纪元
     // 是页面加载时刻，|| 0 把"从未上报"当"在第 0ms 上报过"，启动后前 10s
     // 的 stall 全部静默丢弃（启动恰是冻结高发窗口）。
-    var last = lastStallRecordAt[entry.sid];
+    let last = lastStallRecordAt[entry.sid];
     if (last === undefined) last = -Infinity;
     if (t - last < STALL_RECORD_MIN_INTERVAL_MS) return;
-    var details = { stage_seq: entry.seq };
+    const details = { stage_seq: entry.seq };
     if (entry.sid) details.session_id = entry.sid;
     if (recvToDispatch != null) details.recv_to_dispatch_ms = Math.round(recvToDispatch);
     if (dispatchToFrame != null) details.dispatch_to_frame_ms = Math.round(dispatchToFrame);
@@ -137,7 +137,7 @@
       diagnostics.record("render_stage_stall", details);
       // 成功才烧节流窗口（r2 P3：record 抛错时不消耗该会话的 10s 配额）
       lastStallRecordAt[entry.sid] = t;
-    } catch (_) {
+    } catch {
       /* 诊断失败绝不影响渲染路径 */
     }
   }
@@ -165,14 +165,14 @@
   if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
     document.addEventListener("visibilitychange", function () {
       if (document.visibilityState !== "hidden") return;
-      var entries = Object.keys(currentBySession);
-      for (var i = 0; i < entries.length; i++) {
-        var entry = currentBySession[entries[i]];
+      const entries = Object.keys(currentBySession);
+      for (let i = 0; i < entries.length; i++) {
+        const entry = currentBySession[entries[i]];
         if (!entry || entry.finalized) continue;
         // 武装条目（已派发、帧未回）：按 supersede 先例——等待已超阈值则
         // 把此刻记为帧时刻（测量诚实地覆盖到切走瞬间），否则不补章。
         if (entry.t_dispatch != null) {
-          var waited = now() - entry.t_dispatch;
+          const waited = now() - entry.t_dispatch;
           if (waited > STALL_DISPATCH_TO_FRAME_MS) {
             entry.t_frame = now();
           }
@@ -192,9 +192,9 @@
   // 挂在 begin（探针最高频入口）上摊销，任何会话的后续活动都会清其它 sid
   // 的滞留条目。
   function sweepStaleThrottled() {
-    var keys = Object.keys(currentBySession);
-    for (var i = 0; i < keys.length; i++) {
-      var entry = currentBySession[keys[i]];
+    const keys = Object.keys(currentBySession);
+    for (let i = 0; i < keys.length; i++) {
+      const entry = currentBySession[keys[i]];
       if (
         entry && !entry.finalized &&
         entry.throttledOrigin && entry.t_dispatch == null &&
@@ -209,24 +209,24 @@
     /** 事件已到达 JS 监听器。同 session 的上一个未完结周期先按已有时间戳收尾。 */
     begin: function (sid) {
       sweepStaleThrottled();
-      var key = sid || "";
-      var previous = currentBySession[key];
+      const key = sid || "";
+      const previous = currentBySession[key];
       if (previous) {
         // P2-2（流式中 supersede 丢帧段）：连续 delta 流里，下一条 begin 会先于
         // 上一条武装的 rAF 触发——帧等待被中止且不产生任何记录，"冻结在流式中
         // 途"这一最主要场景的最靠近呈现段恰恰测不到。若被中止的等待已超阈值，
         // 把中止时刻记为帧时刻（上报被中止的帧等待；无内容、仍受节流）。
         if (previous.t_dispatch != null && !previous.finalized) {
-          var waited = now() - previous.t_dispatch;
+          const waited = now() - previous.t_dispatch;
           if (waited > STALL_DISPATCH_TO_FRAME_MS) {
             previous.t_frame = now();
           }
         }
         finalize(previous);
       }
-      var beganHidden =
+      const beganHidden =
         typeof document !== "undefined" && document.visibilityState === "hidden";
-      var entry = { sid: key, seq: ++seq, t_recv: now(), t_sched: null, t_dispatch: null, t_frame: null, rafHandle: null, hiddenOrigin: beganHidden, finalized: false };
+      const entry = { sid: key, seq: ++seq, t_recv: now(), t_sched: null, t_dispatch: null, t_frame: null, rafHandle: null, hiddenOrigin: beganHidden, finalized: false };
       currentBySession[key] = entry;
       ring.push(entry);
       if (ring.length > RING_SIZE) ring.shift();
@@ -234,24 +234,26 @@
     },
     /** 合并帧已排上（rAF/32ms 定时器已武装）。t_sched 兼作派发新鲜度的参考点。 */
     markScheduled: function (sid) {
-      var entry = currentBySession[sid || ""];
+      const entry = currentBySession[sid || ""];
       if (entry && entry.t_sched == null) entry.t_sched = now();
     },
-    /** r7 P2-2：这条目目的 recv→dispatch 间隔含**应用自己的**合并节流（后台
+    /**
+     * r7 P2-2：这条目目的 recv→dispatch 间隔含**应用自己的**合并节流（后台
      * 会话 1s 预览腿），不是主线程冻结——打标后 finalize 不上报（snapshot
      * 保留，段差仍可查）。调用方是 chat-events 的后台渲染腿。
      * r9 P2：只对**未盖章**的条目打标。已盖章（publish 已跑、React 状态已
      * 更新）的条目处于「等下一帧」段——它的 dispatch→frame 间隔量的是真实
      * 渲染/冻结，无条件打标会把真实冻结吞掉（受控时钟三几何亲证：流中切走/
      * 冻结跨帧等待/自然多会话流——最常态的「看着 A、B 在生成」场景正中）。
-     * 这一行守卫对 r7-P2-2 的抑制语义（未盖章条目）零影响。 */
+     * 这一行守卫对 r7-P2-2 的抑制语义（未盖章条目）零影响。
+     */
     markThrottled: function (sid) {
-      var entry = currentBySession[sid || ""];
+      const entry = currentBySession[sid || ""];
       if (entry && !entry.finalized && entry.t_dispatch == null) entry.throttledOrigin = true;
     },
     /** 可见发布已执行（React 状态已更新）。缺 scheduled 视为同步路径，补齐。 */
     markDispatched: function (sid) {
-      var entry = currentBySession[sid || ""];
+      const entry = currentBySession[sid || ""];
       if (!entry || entry.finalized) return;
       // r6 P2-B：先章有效——主线程冻结期间排队的终态事件（chat:done 等
       // ~30 个 handler 的 notify）在解冻后先于迟到的 rAF 执行，无条件覆盖
@@ -283,7 +285,7 @@
       // recv→dispatch 当场变成分钟级假 stall。派发标记只对新鲜条目有效：距
       // 调度参考点（t_sched，直发路径为 t_recv）超过上界的条目静默收尾（不
       // 盖章 → 段差为 null → 不上报）。
-      var freshRef = entry.t_sched != null ? entry.t_sched : entry.t_recv;
+      const freshRef = entry.t_sched == null ? entry.t_recv : entry.t_sched;
       if (freshRef != null && now() - freshRef > STALE_DISPATCH_LIMIT_MS) {
         finalize(entry);
         return;
@@ -296,23 +298,23 @@
       // 的条目，隐藏期定时器腿的新武装漏网）。不武装、直接同步收尾——隐藏豁
       // 免自动吞掉上报，恢复可见后的下一条 delta 从头开始量。
       if (
-        typeof document !== "undefined" &&
-        document.visibilityState === "hidden"
+        (typeof document !== "undefined" &&
+          document.visibilityState === "hidden") ||
+        !(typeof window !== "undefined" && typeof window.requestAnimationFrame === "function")
       ) {
         entry.t_frame = entry.t_dispatch;
         finalize(entry);
-      } else if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
+      } else {
         // r8 P2-3：r6 先章有效后，rafHandle 非空蕴含 t_dispatch 非空、条目已在
         // 上面的先章分支 return——「覆盖前取消旧句柄」的分支不可达（变异亲证：
         // 删除后全套件绿），随防御性代码删除。
         entry.rafHandle = window.requestAnimationFrame(markFrame(entry));
-      } else {
-        entry.t_frame = entry.t_dispatch;
-        finalize(entry);
       }
     },
-    /** 测试专用：取指定 session 当前未完结的活条目引用（模拟耗时用）。
-     *  生产代码不得调用——snapshot() 返回的是拷贝，正是为了不暴露内部。 */
+    /**
+     * 测试专用：取指定 session 当前未完结的活条目引用（模拟耗时用）。
+     *  生产代码不得调用——snapshot() 返回的是拷贝，正是为了不暴露内部。
+     */
     _liveEntry: function (sid) {
       return currentBySession[sid || ""] || null;
     },
@@ -323,11 +325,11 @@
           sid: entry.sid,
           seq: entry.seq,
           recv_to_dispatch_ms:
-            entry.t_dispatch != null && entry.t_recv != null ? Math.round(entry.t_dispatch - entry.t_recv) : null,
+            entry.t_dispatch == null || entry.t_recv == null ? null : Math.round(entry.t_dispatch - entry.t_recv),
           dispatch_to_frame_ms:
-            entry.t_frame != null && entry.t_dispatch != null ? Math.round(entry.t_frame - entry.t_dispatch) : null,
+            entry.t_frame == null || entry.t_dispatch == null ? null : Math.round(entry.t_frame - entry.t_dispatch),
         };
       });
     },
   };
-})(typeof window !== "undefined" ? window : globalThis);
+})(typeof window === "undefined" ? globalThis : window);

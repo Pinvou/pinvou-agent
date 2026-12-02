@@ -2024,7 +2024,7 @@ function localUserNamed(m, localModelNameFn) {
  * 跨语言判重由 localUserNamed 分支专门处理，这里不能误判成真显示名。
  * @param {object} m 模型行。
  * @param {object} t i18n 词典。
- * @returns {boolean}
+ * @returns {boolean} 该行显示名是否为用户手输（非预设派生）的名字。
  */
 function customUserNamed(m, t) {
   if (!m || !m.name || m.preset === 'local_vllm' || isPresetModel(m)) return false;
@@ -2169,8 +2169,7 @@ function isOpenaiGpt55ApiModel(lower) {
 
 // 对齐 models.rs `is_openai_gpt_56_api_model`。
 function isOpenaiGpt56ApiModel(lower) {
-  return lower === 'gpt-5.6' || lower === 'gpt-5.6-sol'
-    || lower === 'gpt-5.6-terra' || lower === 'gpt-5.6-luna';
+  return ['gpt-5.6', 'gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.6-luna'].includes(lower);
 }
 
 // 对齐 models.rs `is_openai_codex_model`。

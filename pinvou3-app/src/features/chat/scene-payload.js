@@ -152,7 +152,7 @@ function parseAttachmentJsonTail(tail) {
     if (Array.isArray(names)) {
       return names.map(name => String(name || '').trim()).filter(Boolean);
     }
-  } catch (_) { /* not a JSON record line */ }
+  } catch { /* not a JSON record line */ }
   return null;
 }
 
@@ -214,7 +214,7 @@ function looksLikeUnresolvedSceneWrapper(payload) {
 // t.uiChatScenes.attachmentPrompt，三语同源于 shared/scene-attachment-prompt-copy.js）。
 // 解包结果整句等值于任一语言副本即视为「composer 原文为空」的指纹。
 function isSceneAttachmentPromptText(text) {
-  return Object.values(SCENE_ATTACHMENT_PROMPT_COPY).some(copy => copy === text);
+  return Object.values(SCENE_ATTACHMENT_PROMPT_COPY).includes(text);
 }
 
 // 展示还原：剥掉载荷正文头部的来源标记（机器契约，见
@@ -236,7 +236,7 @@ export function stripSceneProvenanceMark(text) {
  *   无场景提示）时为 null——调用方必须保留原标题，不得把残段存成标题。
  */
 export function sceneTitleSource(payload) {
-  const raw = String(payload || '');
+  const raw = (payload || '');
   const stripped = splitAttachmentDisplayTail(raw);
   const body = stripped ? stripped.body : raw;
   const names = stripped ? stripped.names : [];

@@ -106,7 +106,7 @@ export function toolWorkspaceResources(tool) {
   const visit = (value) => {
     if (!value || typeof value !== 'object') return;
     if (value.type === 'resource_link') add(value.uri, value.name);
-    if (value.type === 'diff') add(value.path);
+    else if (value.type === 'diff') add(value.path);
     if (Array.isArray(value)) value.forEach(visit);
     else Object.values(value).forEach(visit);
   };
@@ -206,10 +206,10 @@ export function isFetchTool(tool) {
 
 function decodeSearchFragment(value) {
   return String(value || '')
-    .replace(/\\r/g, '')
-    .replace(/\\n/g, '\n')
-    .replace(/\\"/g, '"')
-    .replace(/\\\\/g, '\\')
+    .replaceAll(String.raw`\r`, '')
+    .replaceAll(String.raw`\n`, '\n')
+    .replaceAll(String.raw`\"`, '"')
+    .replaceAll('\\\\', '\\')
     .trim();
 }
 
@@ -231,7 +231,7 @@ function collectSearchResults(rawOutput) {
   const results = [];
   const seen = new Set();
   function add(titleValue, urlValue) {
-    const title = decodeSearchFragment(titleValue).replace(/\s+/g, ' ');
+    const title = decodeSearchFragment(titleValue).replaceAll(/\s+/g, ' ');
     const url = validSearchUrl(urlValue);
     if (!title || !url || seen.has(url)) return;
     seen.add(url);
@@ -255,7 +255,7 @@ function toolRawIO(tool) {
   const rawInput = tool && tool.rawInput && typeof tool.rawInput === 'object'
     ? tool.rawInput
     : {};
-  const rawOutputValue = tool && (tool.rawOutput != null ? tool.rawOutput : tool.content);
+  const rawOutputValue = tool && (tool.rawOutput == null ? tool.content : tool.rawOutput);
   const rawOutput = typeof rawOutputValue === 'string'
     ? rawOutputValue
     : rawOutputValue == null
@@ -307,12 +307,13 @@ export function fetchToolDetails(tool) {
     const parsed = new URL(url);
     hostname = parsed.hostname.replace(/^www\./, '');
     const path = parsed.pathname === '/' ? '' : parsed.pathname;
-    target = `${hostname}${path.length > 36 ? `${path.slice(0, 36)}…` : path}`;
-  } catch (_) {}
+    const displayPath = path.length > 36 ? `${path.slice(0, 36)}…` : path;
+    target = `${hostname}${displayPath}`;
+  } catch { /* no-op by design; see surrounding context */ }
   const statusValue = payload.status;
   const status = statusValue == null || statusValue === '' ? null : Number(statusValue);
   const content = typeof payload.content === 'string' ? payload.content : '';
-  const preview = content.replace(/\s+/g, ' ').trim().slice(0, 320);
+  const preview = content.replaceAll(/\s+/g, ' ').trim().slice(0, 320);
   const contentType = String(payload.content_type
     || (payload.headers && (payload.headers['content-type'] || payload.headers['Content-Type']))
     || '');

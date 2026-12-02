@@ -202,7 +202,7 @@ mod tests {
         write_at_same_time("v4\n");
         let undo = restore_checkpoint(ledger.path(), exec.path(), &first.id).unwrap();
         assert_eq!(fs::read_to_string(changed_path).unwrap(), "v1\n");
-        assert_eq!(tracked(&undo.commit), "v4\n");
+        assert_eq!(tracked(&undo.undo.commit), "v4\n");
         assert_eq!(
             fs::read_to_string(exec.path().join(".env")).unwrap(),
             "excluded fixture\n"

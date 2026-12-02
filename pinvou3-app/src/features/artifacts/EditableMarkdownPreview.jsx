@@ -177,7 +177,7 @@ const EditableMarkdownPreview = forwardRef(function EditableMarkdownPreview({
     if (text !== saved) {
       rememberMarkdownDraft(artifact?.path, text, saved);
     }
-    setSaveState(text !== saved ? 'dirty' : 'idle');
+    setSaveState(text === saved ? 'idle' : 'dirty');
     setErrorText('');
     setSelectionUi(null);
     setAiInputOpen(false);
@@ -263,7 +263,7 @@ const EditableMarkdownPreview = forwardRef(function EditableMarkdownPreview({
       // 被识别。
       const reloadGenAtWrite = reloadGenerationRef.current;
       let info = initialInfo || null;
-      try { info = await bridge.artifacts.artifactInfo(artifact.path); } catch (_) {}
+      try { info = await bridge.artifacts.artifactInfo(artifact.path); } catch { /* no-op by design; see surrounding context */ }
       // 确认保存结果(2026-11-28 评审 P2-③;第六轮收紧参照与交付):落盘的
       // 是发起保存那一刻的快照,写入等待窗口内的新输入(草稿推进,含仅存
       // 于编辑区的未投影输入)必须原样保留。落定口径以活动已保存基线为
@@ -377,7 +377,7 @@ const EditableMarkdownPreview = forwardRef(function EditableMarkdownPreview({
       applyMarkdownToDom(text);
       onReloaded?.(text, info);
     },
-  })(...args), [artifact?.path, applyMarkdownToDom, initialInfo, notifySeqRef, onReloaded]);
+  })(...args), [applyMarkdownToDom, initialInfo, notifySeqRef, onReloaded]);
 
   useImperativeHandle(ref, () => ({
     // flush(关闭/切换前的兜底保存)返回值语义(2026-11-28 评审 P2-③ 第二
@@ -426,7 +426,7 @@ const EditableMarkdownPreview = forwardRef(function EditableMarkdownPreview({
       // 这段输入),并驱动下方保存 effect 立即标 dirty——否则窗口内关面板时
       // flush 因 refs 相等短路,这段输入会被静默丢弃。
       pendingDomEditRef.current = true;
-      setDraft((prev) => (prev === lastSavedRef.current ? `${prev}\u200b` : prev));
+      setDraft((prev) => (prev === lastSavedRef.current ? `${prev}\u200B` : prev));
       loadTurndown();
       return;
     }
@@ -523,7 +523,7 @@ const EditableMarkdownPreview = forwardRef(function EditableMarkdownPreview({
   }, [updateSelection]);
 
   useEffect(() => {
-    if (!aiInputOpen) return undefined;
+    if (!aiInputOpen) return;
     const handler = (e) => {
       const overlay = overlayRef.current;
       if (overlay && overlay.contains(e.target)) return;
@@ -538,7 +538,7 @@ const EditableMarkdownPreview = forwardRef(function EditableMarkdownPreview({
     e.stopPropagation();
     setAiInputOpen(true);
     setTimeout(() => {
-      const input = document.getElementById('md-selection-ai-input');
+      const input = document.querySelector('#md-selection-ai-input');
       if (input) input.focus();
     }, 0);
   }, []);
@@ -561,7 +561,7 @@ const EditableMarkdownPreview = forwardRef(function EditableMarkdownPreview({
   }, [aiInstruction, artifact, clearAiUi, saveNow, selectionUi, t]);
 
   const status = statusText(t, saveState);
-  const showStatus = saveState === 'dirty' || saveState === 'saving' || saveState === 'error';
+  const showStatus = ['dirty', 'saving', 'error'].includes(saveState);
   // Web 稳定码(如 web_artifact_edit_too_large)命中时渲染共享 i18n 本地化
   // 指引,裸码不再直显;桌面原文/未知码维持 `状态: ${errorText}` 兜底。
   const errorCodeLabel = saveState === 'error' && t?.artifactPreview?.[artifactErrorCode(errorText)];
@@ -596,12 +596,7 @@ const EditableMarkdownPreview = forwardRef(function EditableMarkdownPreview({
           className="fixed z-[90]"
           style={{ left: aiInputOpen ? selectionUi.inputX : selectionUi.buttonX, top: selectionUi.y }}
         >
-          {!aiInputOpen ? (
-            <button type="button" onMouseDown={openAiInput}
-              className="h-9 rounded-full border px-3 shadow-[0_8px_24px_rgba(0,0,0,0.16)] inline-flex items-center gap-1.5 text-[13px] font-medium transition-transform duration-150 ease-out hover:scale-[1.02] active:scale-[0.98] border-black/10 bg-white text-[#1C1C1E] dark:border-white/10 dark:bg-[#1C1C1E] dark:text-[#F2F2F7]">
-              <Sparkles size={15} /> {t.apMdAiEdit}
-            </button>
-          ) : (
+          {aiInputOpen ? (
             <div className="w-[316px] max-w-[calc(100vw-24px)] h-11 rounded-[22px] border shadow-[0_12px_32px_rgba(0,0,0,0.18)] flex items-center gap-1.5 px-2.5 border-black/10 bg-white dark:border-white/10 dark:bg-[#1C1C1E]">
               <input
                 id="md-selection-ai-input"
@@ -628,6 +623,11 @@ const EditableMarkdownPreview = forwardRef(function EditableMarkdownPreview({
                 <X size={14} />
               </button>
             </div>
+          ) : (
+            <button type="button" onMouseDown={openAiInput}
+              className="h-9 rounded-full border px-3 shadow-[0_8px_24px_rgba(0,0,0,0.16)] inline-flex items-center gap-1.5 text-[13px] font-medium transition-transform duration-150 ease-out hover:scale-[1.02] active:scale-[0.98] border-black/10 bg-white text-[#1C1C1E] dark:border-white/10 dark:bg-[#1C1C1E] dark:text-[#F2F2F7]">
+              <Sparkles size={15} /> {t.apMdAiEdit}
+            </button>
           )}
         </div>
       ) : null}
