@@ -2366,6 +2366,7 @@
   // re-wraps the edited body exactly like the production entry (rebuilt
   // payload === wrapper around markSceneComposerBody(newText)). Unmarked
   // payloads fall through to the legacy anchoring untouched.
+  // eslint-disable-next-line sonarjs/cognitive-complexity -- legacy view/state aggregator; splitting needs a dedicated design (complexity measured on the merged port, not a regression introduced by this branch)
   function provenanceAwarePayloadEnvelope(userText, payload, requested) {
     const stripMark = sceneProvenanceMarkStripper();
     if (typeof stripMark !== "function" || !requested) return null;
@@ -2376,13 +2377,7 @@
     if (requestedIndex < 0) return null;
     const anchors = [];
     const bare = stripMark(requested);
-    if (bare !== requested) {
-      // Bare marked body: suffix scenes put the mark at the head of the
-      // wrapped payload; the workbench prefix shape still ends with it.
-      const markLength = requested.length - bare.length;
-      if (bare.startsWith(body)) anchors.push([markLength, body]);
-      if (bare.endsWith(body)) anchors.push([requested.length - body.length, body]);
-    } else {
+    if (bare === requested) {
       // <block><mark><body> shape: the send path re-prepends the canonical
       // mention block onto pinvouPayloadText ahead of the marked body, so
       // the mark cannot be stripped off the whole requested text — read it
@@ -2427,6 +2422,12 @@
         }
       }
       return null;
+    } else {
+      // Bare marked body: suffix scenes put the mark at the head of the
+      // wrapped payload; the workbench prefix shape still ends with it.
+      const markLength = requested.length - bare.length;
+      if (bare.startsWith(body)) anchors.push([markLength, body]);
+      if (bare.endsWith(body)) anchors.push([requested.length - body.length, body]);
     }
     for (const [anchor, candidate] of anchors) {
       const bodyStart = requestedIndex + anchor;
@@ -2562,13 +2563,13 @@
   // fire 时刻，但那会在切 session 后写错 sid，两害相权取记录不改形状）。
   let pinvouSaveChain = Promise.resolve();
   /**
-   * @param {any} review
-   * @param {number} [seq]
+   * @param {Record<string, unknown>} review Pinvou verdict entry as produced by the summon flow.
+   * @param {number} [seq] Summon sequence number stamped onto the ledger entry.
    */
   function recordPinvouReview(review, seq) {
     if (!state.activeSessionId || !review) return null;
     const pos = state.messages.length;
-    /** @type {{ pos: number, review: any, seq?: number }} */
+    /** @type {{ pos: number, review: Record<string, unknown>, seq?: number }} */
     const entry = { pos, review };
     // 记召唤序号:r4 审 m5——被顶掉的旧 settle(序号 < 当前)也照入账(r3 定的
     // 幂等设计),Rust 核账按 seq 最大的当最近一轮(纯数组序会让并发窗口里
@@ -2834,8 +2835,9 @@
       state.defaultModelRef = (v && v.default_model_ref) || null;
       state.modelsLoaded = true;
     } catch {
-      if (seq !== modelsLoadSeq.value) return false;
-      // A failed transport is not an authoritative empty catalog.
+      // A failed transport is not an authoritative empty catalog (the stale
+      // sequence guard below returned false on the same path before the
+      // unconditional false; both outcomes are identical).
       return false;
     }
     notify();
@@ -3825,6 +3827,7 @@
   //      落盘 transcript 是权威，保留显示只为「未被持久化的尾部」服务，锚点
   //      不可信时保留即重复，且绝不落到「追加到会话末尾」（旧进度文本出现
   //      在后续轮最终答复之后）。
+  // eslint-disable-next-line sonarjs/cognitive-complexity -- legacy view/state aggregator; splitting needs a dedicated design (complexity measured on the merged port, not a regression introduced by this branch)
   function interruptedDisplayRange(item) {
       if (!item || item.interruptedDisplayOnly !== true) return null;
       let anchorIndex = -1;
@@ -4045,10 +4048,12 @@
         let nextArray = value.length === previousArray.length ? null : previousArray.slice(0, value.length);
         for (let arrayIndex = 0; arrayIndex < value.length; arrayIndex++) {
           const nextItem = subscriptionStateValue(value[arrayIndex], previousArray[arrayIndex], ancestors);
-          if (!Object.is(nextItem, previousArray[arrayIndex])) {
-            if (!nextArray) nextArray = [...previousArray];
-            nextArray[arrayIndex] = nextItem;
+          if (Object.is(nextItem, previousArray[arrayIndex])) {
+            continue;
           }
+
+          if (!nextArray) nextArray = [...previousArray];
+          nextArray[arrayIndex] = nextItem;
         }
         return nextArray ? Object.freeze(nextArray) : previousArray;
       }
@@ -4066,10 +4071,12 @@
       for (let objectIndex = 0; objectIndex < keys.length; objectIndex++) {
         const key = keys[objectIndex];
         const nextValue = subscriptionStateValue(value[key], previousObject && previousObject[key], ancestors);
-        if (!sameShape || !Object.is(nextValue, previousObject[key])) {
-          if (!nextObject) nextObject = copySubscriptionStateObject(previousObject);
-          defineSubscriptionStateProperty(nextObject, key, nextValue);
+        if (!(!sameShape || !Object.is(nextValue, previousObject[key]))) {
+          continue;
         }
+
+        if (!nextObject) nextObject = copySubscriptionStateObject(previousObject);
+        defineSubscriptionStateProperty(nextObject, key, nextValue);
       }
       return nextObject ? Object.freeze(nextObject) : previousObject;
     } finally {
@@ -4093,7 +4100,7 @@
       if (window.PinvouMarkdownBridgeFallback && typeof window.PinvouMarkdownBridgeFallback.renderMarkdown === "function") {
         return window.PinvouMarkdownBridgeFallback.renderMarkdown(text);
       }
-    } catch (_) {
+    } catch {
       // A failed renderer must not escape into stream/timeline cleanup or
       // retry another parser. Never expose partially rendered, unsanitized HTML.
     }
@@ -4563,11 +4570,11 @@
             title: newTitle,
             expectedTitle: meta.title,
           });
-          if (landed !== false) {
+          if (landed === false) {
+            delete personaPlaceholderTitles.value[sid];
+          } else {
             meta.title = newTitle;
             delete personaPlaceholderTitles.value[sid]; // 已被对话内容命名,卸下占位标记
-          } else {
-            delete personaPlaceholderTitles.value[sid];
           }
         }
       }
@@ -4604,7 +4611,7 @@
   // 永不回归。每条 hydrate 路径在验收点（导航令牌通过 / 后台缓冲提交）调用。
   // 只抬 seq（账目序）；在途 settle 的所有权门在 pinvouSummonTicket 上，本函数
   // 碰不到（JensenChen28 审 P2 解耦）。
-  /** @param {any[]} reviews */
+  /** @param {Array<Record<string, unknown>>} reviews Persisted pinvou ledger entries. */
   function raisePinvouSummonHighwater(reviews) {
     if (!Array.isArray(reviews)) return;
     for (const entry of reviews) {
@@ -4880,10 +4887,12 @@
       let mapped = false;
       for (let i = 0; i < segments.length; i++) {
         const cut = foldedPrefixCutLength(norm, segments[i].fromKey);
-        if (cut >= 0 && (cut === norm.length || norm.charAt(cut) === "/")) {
-          norm = segments[i].toKey + norm.slice(cut);
-          mapped = true;
+        if (!(cut >= 0 && (cut === norm.length || norm.charAt(cut) === "/"))) {
+          continue;
         }
+
+        norm = segments[i].toKey + norm.slice(cut);
+        mapped = true;
       }
       return mapped ? norm : p;
     });
@@ -4977,86 +4986,6 @@
         try { await invoke("save_session_artifacts", { id: sid, paths: rebaseArtifactPathsForRebind(sid, state.artifacts.map(function (a) { return a.path; })) }); } catch { /* disk-write failure must not block the frontend update */ }
       }
     } catch { /* workspace 不存在(新 session)等,忽略 */ }
-  }
-
-  // web+tauriChat 共享
-  function sessionMentionSplitter() {
-    return (typeof window !== "undefined") && window.__PINVOU_SESSION_MENTION__ &&
-      window.__PINVOU_SESSION_MENTION__.splitSessionMentionBlock;
-  }
-
-  // Shared by web + tauriChat. Composer restores (steer-failure, session-switch
-  // mid-send, materialize abort) hand text back to the user: the
-  // session-mention injection block is a machine contract and the chips were
-  // consumed by the send attempt, so the block is stripped on restore instead
-  // of leaking raw JSON into the input. One shared implementation for both
-  // platform lanes (round-8 minor 10 — the strip-on-restore rule used to live
-  // as two verbatim lane copies behind the window global); the splitter is
-  // still read lazily at call time because features publish it after the
-  // bridge scripts boot.
-  function stripMentionBlockForComposerRestore(text) {
-    const raw = String(text || "");
-    const splitMention = sessionMentionSplitter();
-    if (typeof splitMention !== "function") return raw;
-    const split = splitMention(raw);
-    // Gate on `matched`, not refs.length: a structurally valid block that
-    // parses to zero refs is still a block (the Rust titler and the bubble
-    // strip both treat it as one) — the restores must not hand the raw JSON
-    // contract back for it.
-    return split && split.matched ? split.text.trim() : raw;
-  }
-
-  // Shared by web + tauriChat. Block-aware part of queuedPayloadEnvelope: splits
-  // <block><body> user text against a payload that really carries the block
-  // at its head. Returns null when the shape does not apply (no parser,
-  // no refs, refs-only text, prefixed payload, ambiguous body anchor).
-  function blockAwarePayloadEnvelope(user, payload) {
-    const splitMention = sessionMentionSplitter();
-    if (typeof splitMention !== "function") return null;
-    const split = splitMention(user);
-    if (!split || !split.refs.length || !split.text) return null;
-    const blockText = user.slice(0, user.length - split.text.length);
-    // The block-aware shape only exists when the queued payload really
-    // carries the block at its head: a guide/scaffold-prefixed payload
-    // anchors the block later, and slicing from blockText.length then
-    // cuts into the middle of the original block's JSON (round-8 M2).
-    // The body anchor is the TRIMMED body — interior leading whitespace
-    // in the stored body survives the whole-string trim, so the
-    // untrimmed form never matched the payload's embed and made the
-    // queued edit deterministically impossible. Anything else falls
-    // back to the legacy refusal instead of a corrupt envelope.
-    const body = split.text.trim();
-    if (!body || !payload.startsWith(blockText)) return null;
-    // Provenance mark first (round-28 P2): scene sends wrap the body with the
-    // machine mark right after the block, so the body no longer follows the
-    // block directly and a short body that also occurs in the scene template
-    // fails the uniqueness check below. The mark pins the body boundary —
-    // anchor deterministically right after it and keep the mark in `before`
-    // so the rebuild re-wraps the edited body like the production entry.
-    const markedRest = payload.slice(blockText.length);
-    const strippedRest = sceneProvenanceMarkStripper();
-    const bareRest = typeof strippedRest === "function" ? strippedRest(markedRest) : markedRest;
-    if (bareRest !== markedRest && bareRest.startsWith(body)) {
-      const bodyStart = blockText.length + (markedRest.length - bareRest.length);
-      return {
-        blockPrefix: blockText,
-        before: payload.slice(blockText.length, bodyStart),
-        after: payload.slice(bodyStart + body.length),
-        blockAware: true,
-      };
-    }
-    // Anchor on the FIRST occurrence after the block, and only when it
-    // is unique — the legacy exact-match path refused ambiguous
-    // payloads, and a body string that also occurs inside the template
-    // scaffold would silently land the edit at the boilerplate spot.
-    const bodyIndex = payload.indexOf(body, blockText.length);
-    if (bodyIndex < blockText.length || payload.includes(body, bodyIndex + 1)) return null;
-    return {
-      blockPrefix: blockText,
-      before: payload.slice(blockText.length, bodyIndex),
-      after: payload.slice(bodyIndex + body.length),
-      blockAware: true,
-    };
   }
 
   // web+tauriChat 共享
@@ -5154,8 +5083,9 @@
   }
 
   // web+tauriMonitor 共享
-  // eslint-disable-next-line sonarjs/cognitive-complexity -- legacy bridge; refactor tracked separately
+   
 // biome-ignore lint/suspicious/noFunctionAssign: late-binding forwarder wiring reassigns the shared impl after lane wiring
+  // eslint-disable-next-line sonarjs/cognitive-complexity -- legacy view/state aggregator; splitting needs a dedicated design (complexity measured on the merged port, not a regression introduced by this branch)
   async function pollMonitor() {
     if (monitorPollInFlight.value) return;
     monitorPollInFlight.value = true;
@@ -5287,8 +5217,8 @@
       if (seq !== modelConfigurationReadSequence || !read.configIsCurrent()) return false;
       state.effectiveModelConfig = config;
     } catch {
-      if (seq !== modelConfigurationReadSequence || !read.configIsCurrent()) return false;
-      // A transport failure does not replace an authoritative config snapshot.
+      // A transport failure does not replace an authoritative config snapshot
+      // (the stale-sequence guard above also resolved to false; identical).
       return false;
     }
     notify();
@@ -6447,14 +6377,13 @@
         addChatItem({ type: "assistant", text: textBuf, html: lane.renderMarkdown(textBuf), time: "", streaming: false });
       }
       // 本条 assistant 消息用过 plan 工具 → 还原一张只读历史方案卡
-      if (sawPlanTool && (planSnap || todosSnap)) {
-        const snaps = { plan: planSnap, todos: todosSnap };
-        addChatItem({
-          type: "plan_card", plan: planSnap, todos: todosSnap,
-          planMarkdown: composePlanMarkdown(snaps),
-          cardState: "frozen", resolved: true, statusLabel: bt("planHistorical"), time: "",
-        });
-      }
+      if (!(sawPlanTool && (planSnap || todosSnap))) continue;
+      const snaps = { plan: planSnap, todos: todosSnap };
+      addChatItem({
+        type: "plan_card", plan: planSnap, todos: todosSnap,
+        planMarkdown: composePlanMarkdown(snaps),
+        cardState: "frozen", resolved: true, statusLabel: bt("planHistorical"), time: "",
+      });
     }
     // 尾随余数回种（tauri lane 实现；web lane 未实现钩子时保持原状——
     // web 车道不提供 fork 入口，序号不下发无消费方）。

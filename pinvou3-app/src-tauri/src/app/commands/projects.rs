@@ -3434,7 +3434,9 @@ mod tests {
         .expect("re-align");
         assert!(
             outcome.applied,
-            "a keychain-equal snapshot with missing provenance must WRITE, not no_change: {outcome:?}"
+            "a keychain-equal snapshot with missing provenance must WRITE, not no_change \
+             (the align outcome's Debug dump is withheld here: it embeds the session id and \
+             workspace paths, which must not reach cleartext test logs)"
         );
         assert_eq!(
             sessions.session_explicit_ancestor_roots(&session_id),
@@ -3457,7 +3459,8 @@ mod tests {
         assert_eq!(
             outcome.reason.as_deref(),
             Some("no_change"),
-            "with provenance converged the no_change exit returns: {outcome:?}"
+            "with provenance converged the no_change exit returns (outcome dump withheld: \
+             the align outcome embeds session identifiers)"
         );
 
         // The delivery consequence through the real compose: remove the root
@@ -3608,14 +3611,19 @@ mod tests {
         let outcome = align_session_keychain("acp-heal", stores(), false).expect("heal align");
         assert!(
             outcome.applied,
-            "a stale acp-state copy must heal on retry, not report no_change: {outcome:?}"
+            "a stale acp-state copy must heal on retry, not report no_change (outcome dump \
+             withheld: the align outcome embeds session identifiers)"
         );
         let healed = agents
             .acp_state_workspace_roots("acp-heal")
             .expect("state readable after heal");
         assert_eq!(healed, vec![cwd.clone()], "the acp-state copy converged");
         let outcome = align_session_keychain("acp-heal", stores(), false).expect("second align");
-        assert!(!outcome.applied, "{outcome:?}");
+        assert!(
+            !outcome.applied,
+            "the retry after the heal must be a genuine no_change, not another write \
+             (outcome dump withheld: the align outcome embeds session identifiers)"
+        );
         assert_eq!(outcome.reason.as_deref(), Some("no_change"));
 
         let _ = std::fs::remove_dir_all(&cwd);
@@ -3904,9 +3912,14 @@ mod tests {
         let outcome = align_session_keychain("code-heal", stores(), false).expect("heal align");
         assert!(
             outcome.applied,
-            "a stale native sidecar must heal on retry, not report no_change: {outcome:?}"
+            "a stale native sidecar must heal on retry, not report no_change (outcome dump \
+             withheld: the align outcome embeds session identifiers)"
         );
-        assert!(!outcome.sidecar_stale, "{outcome:?}");
+        assert!(
+            !outcome.sidecar_stale,
+            "the heal must converge the sidecar copy instead of leaving it stale \
+             (outcome dump withheld: the align outcome embeds session identifiers)"
+        );
         let healed = agents
             .code_sidecar_workspace_roots("code-heal")
             .expect("sidecar readable after heal");
@@ -3914,7 +3927,11 @@ mod tests {
 
         // The retry after the heal is a genuine no_change again.
         let outcome = align_session_keychain("code-heal", stores(), false).expect("second align");
-        assert!(!outcome.applied, "{outcome:?}");
+        assert!(
+            !outcome.applied,
+            "the retry after the heal must be a genuine no_change, not another write \
+             (outcome dump withheld: the align outcome embeds session identifiers)"
+        );
         assert_eq!(outcome.reason.as_deref(), Some("no_change"));
 
         let _ = std::fs::remove_dir_all(&cwd);

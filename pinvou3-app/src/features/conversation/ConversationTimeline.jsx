@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import React, { useCallback, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import { FileTypeIcon } from '../../components/files/FileTypeIcon.jsx';
 import { StatusDot } from '../../components/StatusDot.jsx';
@@ -366,11 +366,12 @@ function CommandExecutionItem({ item, now, copy }) {
   const detailsId = useId();
   const countHint = details.commandCount > 1 ? ` · ${c.segments(details.commandCount)}` : '';
   const duration = c.elapsed(elapsedMs(item.startedAt, item.completedAt, now));
+  const exitSuffix = details.exitCode == null ? '' : ` · exit ${details.exitCode}`;
   const outcome = state === 'running'
     ? `${c.running} · ${duration}`
     : state === 'failed'
-      ? `${c.executionFailed}${details.exitCode == null ? '' : ` · exit ${details.exitCode}`}`
-      : `${c.executionFinished}${details.exitCode == null ? '' : ` · exit ${details.exitCode}`} · ${duration}`;
+      ? `${c.executionFailed}${exitSuffix}`
+      : `${c.executionFinished}${exitSuffix} · ${duration}`;
   return (
     <div className={`rounded-xl border ${state === 'failed' ? 'border-red-500/20' : 'border-black/[0.05] dark:border-white/[0.07]'} bg-white/45 dark:bg-white/[0.015]`}>
       <CompactItemRow icon={<Terminal size={13} />} title={details.summary ? localizedSemanticLabel(details.summary, c) : c.shellCommand}
@@ -406,11 +407,11 @@ function SearchToolItem({ item, now, onOpenExternal, copy }) {
   const query = details.query || tool.title || c.webContent;
   const toolName = String(tool.name || '').trim() || 'web_search';
   const queryLabel = query.length > 48 ? `${query.slice(0, 48)}…` : query;
-  const resultLabel = details.count != null
-    ? c.results(details.count)
-    : details.results.length
+  const resultLabel = details.count == null
+    ? details.results.length
       ? c.recognizedResults(details.results.length)
-      : c.returnedResults;
+      : c.returnedResults
+    : c.results(details.count);
   const sourceLabel = localizedSemanticLabel(details.source, c);
   const meta = state === 'running'
     ? `${queryLabel} · ${sourceLabel} · ${c.inProgress} · ${duration}`
@@ -428,7 +429,7 @@ function SearchToolItem({ item, now, onOpenExternal, copy }) {
             <div className="mt-2 divide-y divide-black/[0.05] dark:divide-white/[0.06]">
               {details.results.slice(0, 5).map((result, index) => {
                 let domain = '';
-                try { domain = new URL(result.url).hostname.replace(/^www\./, ''); } catch (_) {}
+                try { domain = new URL(result.url).hostname.replace(/^www\./, ''); } catch { /* no-op by design; see surrounding context */ }
                 return (
                   <button
                     key={result.url}
@@ -478,16 +479,17 @@ function FetchToolItem({ item, now, onOpenExternal, copy }) {
   const visualState = responseWarning && state !== 'failed' ? 'warning' : state;
   const duration = c.elapsed(elapsedMs(item.startedAt, item.completedAt, now));
   const toolName = String(tool.name || '').trim() || 'fetch_url';
-  const statusLabel = details.status != null
-    ? `HTTP ${details.status}`
-    : state === 'failed'
+  const statusLabel = details.status == null
+    ? state === 'failed'
       ? c.requestFailed
-      : c.returned;
+      : c.returned
+    : `HTTP ${details.status}`;
   const targetLabel = localizedSemanticLabel(details.target, c);
   const contentTypeLabel = localizedSemanticLabel(details.contentTypeLabel, c);
+  const truncatedSuffix = details.truncated ? ` · ${c.contentTruncated}` : '';
   const meta = state === 'running'
     ? `${targetLabel} · ${c.inProgress} · ${duration}`
-    : `${targetLabel} · ${statusLabel} · ${contentTypeLabel}${details.truncated ? ` · ${c.contentTruncated}` : ''}`;
+    : `${targetLabel} · ${statusLabel} · ${contentTypeLabel}${truncatedSuffix}`;
   return (
     <div className={`rounded-xl border ${
       state === 'failed'
@@ -554,17 +556,20 @@ function GenericToolItem({ item, now, onOpenResource, copy }) {
   const duration = c.elapsed(elapsedMs(item.startedAt, item.completedAt, now));
   const label = item.type === 'file_change' ? c.fileChange : (tool.kind || c.tool);
   const resources = toolWorkspaceResources(tool);
+  const toolStateText = state === 'running'
+    ? `${c.inProgress} · ${duration}`
+    : state === 'failed' ? c.failed : `${c.executionFinished} · ${duration}`;
   return (
     <div className="rounded-xl border border-black/[0.05] dark:border-white/[0.07] bg-white/45 dark:bg-white/[0.015]">
       <CompactItemRow icon={<Wrench size={13} />} title={localizedSemanticLabel(tool.title || label, c)}
-        meta={`${label} · ${state === 'running' ? `${c.inProgress} · ${duration}` : state === 'failed' ? c.failed : `${c.executionFinished} · ${duration}`}`}
+        meta={`${label} · ${toolStateText}`}
         status={state} open={open} controlsId={detailsId}
         onToggle={() => setOpen(value => !value)} />
       <WorkspaceResourceButtons resources={resources} onOpenResource={onOpenResource} />
       {open && (
         <div id={detailsId} data-testid="conversation-compact-item-content" className="px-3 pb-3 border-t border-black/[0.05] dark:border-white/[0.06]">
           <StructuredValue label={c.arguments} value={tool.rawInput} />
-          <StructuredValue label={c.result} value={tool.rawOutput != null ? tool.rawOutput : tool.content} />
+          <StructuredValue label={c.result} value={tool.rawOutput == null ? tool.content : tool.rawOutput} />
         </div>
       )}
     </div>
@@ -614,13 +619,19 @@ function ToolGroup({ group, now, renderToolItem, onOpenExternal, onOpenResource,
   }
   const failed = failedCount > 0;
   const runningLabel = runningToolLabel(runningItem, c);
-  const summary = `${running ? `${c.executing}${runningLabel ? ` · ${runningLabel}` : ''}` : c.executionSteps} · ${c.items(items.length)}${
-    failedCount ? ` · ${c.failedItems(failedCount)}` : ''
-  }`;
+  const runningTail = runningLabel ? ` · ${runningLabel}` : '';
+  const runningHead = running ? `${c.executing}${runningTail}` : c.executionSteps;
+  const failedSuffix = failedCount ? ` · ${c.failedItems(failedCount)}` : '';
+  const summary = `${runningHead} · ${c.items(items.length)}${failedSuffix}`;
   const [open, setOpen] = useState(running);
-  useEffect(() => {
-    if (running) setOpen(true);
-  }, [running]);
+  // running 翻真的一刻自动展开（一旦展开不再自动收起）。用「渲染期调整状态」
+  // 官方模式替代 effect 镜像：wasRunning 逐帧复刻旧 effect 的 [running] 依赖语义，
+  // 同一次渲染内直接落 open=true，无 effect 级联（react-hooks/set-state-in-effect）。
+  const [wasRunning, setWasRunning] = useState(running);
+  if (running && !wasRunning) {
+    setWasRunning(true);
+    setOpen(true);
+  }
   const detailsId = useId();
   const hasDetails = items.length > 0;
   const resources = collectToolWorkspaceResources(items);
@@ -909,6 +920,7 @@ function ConversationUserQuotes({ quotes, hasBody }) {
   );
 }
 
+// eslint-disable-next-line sonarjs/cognitive-complexity -- legacy view/state aggregator; splitting needs a dedicated design (complexity measured on the merged port, not a regression introduced by this branch)
 function ConversationTurnView({
   turn,
   virtualized = false,
@@ -1077,7 +1089,11 @@ function ConversationTurnView({
                   {/* Dual theme: light uses a white card with gray text; dark: keeps the dark glass style. */}
                   <div className="w-fit max-w-[640px] rounded-[22px] bg-white/85 ring-1 ring-black/5 dark:bg-[rgba(38,38,42,0.78)] dark:ring-0 px-4 py-3 text-[13px] shadow-[0_16px_48px_rgba(0,0,0,0.10),inset_0_1px_0_rgba(255,255,255,0.06)] dark:shadow-[0_16px_48px_rgba(0,0,0,0.24),inset_0_1px_0_rgba(255,255,255,0.06)] backdrop-blur-2xl">
                     <div className="flex items-start gap-3">
-                      <span className={`mt-0.5 inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full ${walletTurnCompleted ? 'bg-amber-500/10 text-amber-600 dark:bg-amber-400/15 dark:text-amber-300' : 'bg-red-500/10 text-red-600 dark:bg-[rgba(255,105,97,0.16)] dark:text-[#ff9f9a]'}`}>
+                      {/* Upstream's wallet-error arm (amber badge when the turn
+                          failed on billing/wallet state) rides closed-source data
+                          this open tree never produces, so the badge always uses
+                          the plain error styling (identical to origin/main). */}
+                      <span className="mt-0.5 inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-red-500/10 text-red-600 dark:bg-[rgba(255,105,97,0.16)] dark:text-[#ff9f9a]">
                         <AlertTriangle className="h-4 w-4" />
                       </span>
                       <div className="min-w-0 flex-1">
@@ -1118,8 +1134,8 @@ function ConversationTurnView({
 export const ConversationTurn = React.memo(ConversationTurnView, areConversationTurnPropsEqual);
 
 /**
- * @param {HTMLElement | null} timelineElement
- * @param {HTMLElement | null} scrollElement
+ * @param {HTMLElement | null} timelineElement The timeline scroller whose content box is measured.
+ * @param {HTMLElement | null} scrollElement The outer scroll container that clips the timeline.
  */
 function conversationTimelineScrollMargin(timelineElement, scrollElement) {
   if (!timelineElement || !scrollElement) return 0;
@@ -1157,12 +1173,12 @@ export function ConversationTimeline({
     [scrollElementRef],
   );
   const getItemKey = useCallback(
-    /** @param {number} index */
+    /** @param {number} index Flat turn index inside the loaded history. */
     index => `${conversationKey}:${historyTurns[index]?.id || index}`,
     [conversationKey, historyTurns],
   );
   const estimateRowSize = useCallback(
-    /** @param {number} index */
+    /** @param {number} index Flat turn index inside the loaded history. */
     index => {
       const measured = measuredLiveTailRef.current;
       return measured.key === getItemKey(index) ? measured.height : CONVERSATION_ROW_ESTIMATE_PX;
@@ -1189,9 +1205,9 @@ export function ConversationTimeline({
 
   const liveTailKey = liveTurn ? `${conversationKey}:${liveTurn.id || liveTurnIndex}` : '';
   useLayoutEffect(() => {
-    if (!virtualized || !liveTailKey) return undefined;
+    if (!virtualized || !liveTailKey) return;
     const element = liveTailElementRef.current;
-    if (!element) return undefined;
+    if (!element) return;
     const rememberSize = () => {
       const height = element.getBoundingClientRect().height;
       if (height > 0) measuredLiveTailRef.current = { key: liveTailKey, height };
@@ -1205,10 +1221,10 @@ export function ConversationTimeline({
   }, [liveTailKey, virtualized]);
 
   useLayoutEffect(() => {
-    if (!virtualized) return undefined;
+    if (!virtualized) return;
     const scrollElement = getScrollElement();
     const timelineElement = timelineRef.current;
-    if (!scrollElement || !timelineElement) return undefined;
+    if (!scrollElement || !timelineElement) return;
     const refreshScrollMargin = () => {
       const nextMargin = conversationTimelineScrollMargin(timelineElement, scrollElement);
       setScrollMargin(current => Math.abs(current - nextMargin) < 0.5 ? current : nextMargin);
@@ -1231,9 +1247,9 @@ export function ConversationTimeline({
   }, [getScrollElement, props.sessionId, virtualized, virtualizer]);
 
   useLayoutEffect(() => {
-    if (!virtualized) return undefined;
+    if (!virtualized) return;
     const scrollElement = getScrollElement();
-    if (!scrollElement || followOutputRef?.current !== true) return undefined;
+    if (!scrollElement || followOutputRef?.current !== true) return;
     // A long session initially has estimated rows only. Re-stick during the first two layout
     // frames while the bottom range mounts and is measured; otherwise the first estimated
     // scrollHeight can expose the middle of the transcript before the caller's follower runs.

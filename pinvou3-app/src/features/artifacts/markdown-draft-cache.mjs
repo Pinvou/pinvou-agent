@@ -39,10 +39,10 @@ const peekMarkdownDraftRecord = (path) => (
 // 发生过外部更新，作废并清除过期记录，返回 undefined（区分于空草稿 ''）。
 const peekRestorableMarkdownDraft = (path, diskText) => {
   const record = peekMarkdownDraftRecord(path);
-  if (!record) return undefined;
+  if (!record) return;
   if (record.baseline !== diskText) {
     markdownDraftCache.delete(path);
-    return undefined;
+    return;
   }
   return record.text;
 };

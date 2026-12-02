@@ -10,8 +10,6 @@ import {
   MessageCircle,
   Share2,
   RotateCcw,
-  ThumbsDown,
-  ThumbsUp,
   X,
 } from '../../components/icons.jsx';
 import {
@@ -47,8 +45,8 @@ export function AssistantMessageFooter({ children }) {
   );
 }
 
-export function AssistantMessageActions({ text, resolveText, copy, sessionId, turnId, onRetry }) {
-  const instanceId = useId().replace(/:/g, '');
+export function AssistantMessageActions({ resolveText, copy, onRetry }) {
+  const instanceId = useId().replaceAll(':', '');
   const [copyStatus, setCopyStatus] = useState('idle');
   const [menu, setMenu] = useState(null);
   const [actionFeedback, setActionFeedback] = useState(null);
@@ -100,7 +98,7 @@ export function AssistantMessageActions({ text, resolveText, copy, sessionId, tu
   }, [restoreTriggerFocus]);
 
   useEffect(() => {
-    if (!menu) return undefined;
+    if (!menu) return;
     const frame = window.requestAnimationFrame(() => {
       menuItemsRef.current[0]?.focus({ preventScroll: true });
     });
@@ -108,7 +106,7 @@ export function AssistantMessageActions({ text, resolveText, copy, sessionId, tu
   }, [menu]);
 
   useEffect(() => {
-    if (!menu) return undefined;
+    if (!menu) return;
     const close = event => {
       if (event?.target?.closest?.('[data-assistant-message-action-menu]')) return;
       if (exportTriggerRef.current?.contains(event?.target)) return;
@@ -150,10 +148,9 @@ export function AssistantMessageActions({ text, resolveText, copy, sessionId, tu
   };
 
   const handleCopy = async () => {
-    let copied = false;
-    let value = '';
+    let copied;
     try {
-      value = await responseText();
+      const value = await responseText();
       copied = await copyResponseToClipboard(value);
     } catch {
       copied = false;
@@ -240,7 +237,7 @@ export function AssistantMessageActions({ text, resolveText, copy, sessionId, tu
       // copyForShare() 会二次 reject 逃出 catch(unhandled rejection 且无反馈)。
       // 只复用 try 里已解析成功的 value 复制;连 value 都没有时如实报分享失败。
       try {
-        const copied = value !== null ? await copyResponseToClipboard(value) : false;
+        const copied = value === null ? false : await copyResponseToClipboard(value);
         showFeedback(copied ? copy.shareUnavailable : copy.shareFailed, !copied);
       } catch {
         showFeedback(copy.shareFailed, true);
@@ -260,7 +257,7 @@ export function AssistantMessageActions({ text, resolveText, copy, sessionId, tu
       let opened = false;
       try {
         opened = await openAssistantShareTarget(target);
-      } catch {}
+      } catch { /* no-op by design; see surrounding context */ }
       showFeedback(opened ? copy.shareCopiedOpen(appLabel) : copy.shareCopiedWeb(appLabel));
     } catch {
       showFeedback(copy.shareFailed, true);

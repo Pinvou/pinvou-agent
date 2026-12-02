@@ -137,9 +137,9 @@ export const SearchView = ({ theme, history, t, language, archived = EMPTY_ARCHI
   });
   const toggleSelectAll = () => setSelectedIds(allVisibleSelected ? new Set() : new Set(visibleIds));
   const switchPanel = (toArchived) => { setShowArchived(toArchived); exitBatch(); };
-  const runBatchArchive = () => { if (onArchiveMany) onArchiveMany(Array.from(selectedIds), runSessionBatch); exitBatch(); };
-  const runBatchDelete = () => { if (onDeleteMany) onDeleteMany(Array.from(selectedIds), runSessionBatch); exitBatch(); };
-  const runBatchRestore = () => { if (onRestoreMany) onRestoreMany(Array.from(selectedIds), runSessionBatch); exitBatch(); };
+  const runBatchArchive = () => { if (onArchiveMany) { onArchiveMany([...selectedIds], runSessionBatch); } exitBatch(); };
+  const runBatchDelete = () => { if (onDeleteMany) { onDeleteMany([...selectedIds], runSessionBatch); } exitBatch(); };
+  const runBatchRestore = () => { if (onRestoreMany) { onRestoreMany([...selectedIds], runSessionBatch); } exitBatch(); };
 
   const handlePickDate = (key) => {
     setSelectedDate(key);

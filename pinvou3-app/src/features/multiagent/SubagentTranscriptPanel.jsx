@@ -130,7 +130,7 @@ export function SubagentTranscriptPanel({
     setListReadFailed(false);
   }, [sessionId]);
   useEffect(() => {
-    if (!bridge.available) return undefined;
+    if (!bridge.available) return;
     return startTranscriptPolling({
       read: () => bridge.multiAgent.listSubagentTranscripts(sessionId),
       onMessages: (list) => {
@@ -164,7 +164,7 @@ export function SubagentTranscriptPanel({
     && !listReadFailed
     && agents.every(isSettledEntry);
   useEffect(() => {
-    if (!listPollingDormant || typeof window === 'undefined') return undefined;
+    if (!listPollingDormant || typeof window === 'undefined') return;
     const wakeForNewAgent = (event) => {
       const detail = event && event.detail;
       if (!detail || detail.sessionId !== sessionId || !detail.agentId) return;
