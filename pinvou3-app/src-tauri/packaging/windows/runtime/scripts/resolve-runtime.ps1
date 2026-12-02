@@ -439,7 +439,15 @@ function Get-RuntimeManifestPath {
 function Read-CompatibleRuntimeManifest {
   param([string]$ManifestPath)
 
-  $manifest = Get-Content -LiteralPath $ManifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
+  $manifestJson = Get-Content -LiteralPath $ManifestPath -Raw -Encoding UTF8
+  try {
+    $manifest = $manifestJson | ConvertFrom-Json
+  } catch {
+    # Windows PowerShell 5.1's JSON cmdlets cap at ~2 MB; the locked manifest
+    # is small today, but name the real cause instead of the raw serializer
+    # error once an inventory outgrows it (same as the NSIS staging wraps).
+    throw "Windows runtime manifest could not be parsed ($($_.Exception.Message)). Windows PowerShell 5.1's JSON cmdlets cap at ~2 MB."
+  }
   if (
     [int]$manifest.schemaVersion -ne 2 -or
     [string]$manifest.target -ne [string]$lock.target -or
@@ -728,8 +736,11 @@ function Get-StageManifestContent {
   $identity = Get-VerificationMarkerState
   # On the fresh-stage path the caller passes the entries the trusted-manifest
   # verification just hashed, so building the manifest needs no second full
-  # hash pass; other callers enumerate and hash the tree here.
-  $files = if (@($KnownFiles).Count -gt 0) { @($KnownFiles) } else { @(Get-StagedRelativeFiles -Root $Root) }
+  # hash pass; other callers enumerate and hash the tree here. @() around the
+  # if keeps the value an array: an if-statement assignment unrolls a
+  # single-element branch into a scalar (and an empty one into $null), which
+  # would serialize "files" as a non-array and break the reuse checks.
+  $files = @(if (@($KnownFiles).Count -gt 0) { @($KnownFiles) } else { @(Get-StagedRelativeFiles -Root $Root) })
   $manifest = [ordered]@{
     schemaVersion = $stageManifestSchemaVersion
     sourceCommit = $identity.sourceCommit
@@ -738,7 +749,15 @@ function Get-StageManifestContent {
     target = $identity.target
     files = $files
   }
-  return (($manifest | ConvertTo-Json -Depth 6) + "`n")
+  $json = $null
+  try {
+    $json = $manifest | ConvertTo-Json -Depth 6
+  } catch {
+    # Same Windows PowerShell 5.1 serializer cap as the NSIS staging manifest:
+    # name the real cause when a large staged inventory outgrows it.
+    throw "Stage manifest could not be serialized ($($_.Exception.Message)). Windows PowerShell 5.1's JSON cmdlets cap at ~2 MB; shrink the staged inventory or run this step under PowerShell 7."
+  }
+  return ($json + "`n")
 }
 
 function Write-StageManifest {
@@ -757,6 +776,13 @@ function Test-StageManifest {
 
   try {
     if (-not (Test-Path -LiteralPath $ManifestPath -PathType Leaf)) {
+      return $false
+    }
+    if ((Get-Item -LiteralPath $ManifestPath).Length -ge 2MB) {
+      # Fail closed like any other unreadable manifest, but say why: past the
+      # ~2 MB serializer cap, reuse would otherwise degrade to a silent
+      # per-run restage that then dies at the serializer above.
+      Write-Warning "Stage manifest exceeds the ~2 MB Windows PowerShell 5.1 JSON cmdlets cap; refusing stage reuse (restaging)."
       return $false
     }
     $cached = Get-Content -LiteralPath $ManifestPath -Raw -Encoding UTF8 | ConvertFrom-Json

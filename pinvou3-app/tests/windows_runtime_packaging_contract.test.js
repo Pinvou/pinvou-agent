@@ -311,6 +311,20 @@ assert.match(
   /Write-StageManifest -Root \$temporaryRoot -KnownFiles \$verifiedStagedFiles/u,
   "the stage manifest must reuse the hashes the trust-anchor verification already computed instead of re-hashing the whole tree",
 );
+assert.ok(
+  [...runtimeScript.matchAll(/JSON cmdlets cap at ~2 MB/gu)].length >= 3,
+  "every large-manifest JSON round-trip in the resolver must name the ~2 MB Windows PowerShell 5.1 serializer cap",
+);
+assert.match(
+  releaseAssetsScript,
+  /JSON cmdlets cap at ~2 MB/u,
+  "the transport's manifest parse must name the ~2 MB serializer cap instead of failing opaquely",
+);
+assert.match(
+  runtimeScript,
+  /\$files = @\(if \(@\(\$KnownFiles\)\.Count -gt 0\)/u,
+  "the stage manifest must coerce its files value through @() — an if-statement assignment unrolls a single-element result into a scalar",
+);
 assert.match(runtimeScript, /vcRedist\.minimumVersion/u);
 assert.match(runtimeScript, /System\.Diagnostics\.FileVersionInfo/u);
 assert.match(runtimeScript, /\$vcActualVersion -lt \$vcMinimumVersion/u);
