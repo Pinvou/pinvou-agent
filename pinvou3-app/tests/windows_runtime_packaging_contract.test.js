@@ -279,6 +279,16 @@ assert.ok(
   stageMarkerWrite < stagePublish,
   "the stage manifest and its digest-bound marker must be written before the tree is published to its final staging root",
 );
+assert.match(
+  runtimeScript,
+  /\$verifiedStagedFiles = Test-StagedFilesAgainstTrustedManifest -Root \$temporaryRoot -TrustedEntries \$Manifest\.stagedFiles/u,
+  "fresh staging must capture the trust-anchor verification result for stage-manifest reuse",
+);
+assert.match(
+  runtimeScript,
+  /Write-StageManifest -Root \$temporaryRoot -KnownFiles \$verifiedStagedFiles/u,
+  "the stage manifest must reuse the hashes the trust-anchor verification already computed instead of re-hashing the whole tree",
+);
 assert.match(runtimeScript, /vcRedist\.minimumVersion/u);
 assert.match(runtimeScript, /System\.Diagnostics\.FileVersionInfo/u);
 assert.match(runtimeScript, /\$vcActualVersion -lt \$vcMinimumVersion/u);
@@ -515,6 +525,75 @@ assert.doesNotMatch(
   releaseAssetsScript,
   /latest\//u,
   "the transport must never consult a latest-release URL",
+);
+assert.doesNotMatch(
+  releaseAssetsScript,
+  /releases\/latest/u,
+  "the transport must never construct a bare latest-release URL either",
+);
+const redirectLoopStart = releaseAssetsScript.indexOf(
+  "for ($redirect = 0; $redirect -le 5; $redirect++)",
+);
+const redirectLoopEnd = releaseAssetsScript.indexOf(
+  "throw 'Too many redirects downloading the pinned runtime Release asset.'",
+);
+const perHopAllowlist = releaseAssetsScript.indexOf("Assert-RuntimeReleaseUri -Uri $Uri");
+assert.ok(
+  redirectLoopStart >= 0 &&
+    perHopAllowlist > redirectLoopStart &&
+    perHopAllowlist < redirectLoopEnd,
+  "the endpoint allowlist must be re-asserted inside the redirect loop, so every hop (not just the first URL) is validated",
+);
+// Windows PowerShell 5.1 matches bypass patterns against the request URL
+// (scheme://authority/path), so a $-anchored host pattern never matches and
+// silently routes every NO_PROXY host through the proxy.
+assert.match(
+  releaseAssetsScript,
+  /\(\?:\/\|\$\)'/u,
+  "NO_PROXY bypass patterns must accept the request path after the authority, not a bare-authority end anchor",
+);
+assert.match(
+  releaseAssetsScript,
+  /NO_PROXY entry '\$entry' was ignored/u,
+  "NO_PROXY entries that cannot be parsed must be reported instead of being silently proxied",
+);
+assert.match(
+  releaseAssetsScript,
+  /# Validate the entire file set before any network request or payload mutation\.\n  foreach \(\$entry in \$entries\) \{/u,
+  "the pre-download validation loop must iterate the full locked entry set, not a placeholder collection",
+);
+const entryValidationLoop = releaseAssetsScript.indexOf(
+  "# Validate the entire file set before any network request",
+);
+const downloadCall = releaseAssetsScript.indexOf("& $Download ");
+assert.ok(
+  entryValidationLoop >= 0 && entryValidationLoop < downloadCall,
+  "manifest entry validation must run before the first asset request is issued",
+);
+assert.match(
+  releaseAssetsScript,
+  /Hash\.ToLowerInvariant\(\) -cne \[string\]\$Lock\.manifest\.sha256/u,
+  "the on-disk manifest hash must be compared with -cne so a mismatch fails closed, not with an inverted equality check",
+);
+const cacheCopy = releaseAssetsScript.indexOf("[IO.File]::Copy($cached, $temporary, $false)");
+const cacheReVerify = releaseAssetsScript.indexOf(
+  "Test-RuntimeReleaseFile -Path $temporary -Entry $entry)) { throw 'Runtime cache changed while copying.' }",
+);
+const cachePublish = releaseAssetsScript.indexOf(
+  "Move-RuntimeReleaseFile -Temporary $temporary -Destination $target",
+);
+assert.ok(
+  cacheCopy >= 0 && cacheCopy < cacheReVerify && cacheReVerify < cachePublish,
+  "the cached asset must be size+hash re-verified between the copy and its publication into the payload tree",
+);
+assert.ok(
+  [...releaseAssetsScript.matchAll(/-ge 2GB/gu)].length >= 2,
+  "both the request guard and the manifest-entry guard must keep the 2GiB per-file cap",
+);
+assert.match(
+  runtimeReleaseBody,
+  /2L \* 1024 \* 1024 \* 1024/u,
+  "the C# streaming copy must enforce the same 2GiB cap as the PowerShell guards",
 );
 assert.match(
   releaseAssetsScript,
