@@ -1129,8 +1129,13 @@ pub async fn edit_last_turn(
     // (见下方 Ok 臂后的说明与 timing.rs 同名函数);收口时标志仍未清除(替换
     // 被拒/失败,从未确认保存)则随 assistant_done 持久化,重载后该记录继续
     // 按不可配对处理,旧问答的成功状态不被失败终态覆盖。
-    let timing_turn_id =
-        super::sessions::start_turn_anchored(&store, &sid, edited_turn_message_index, true);
+    let timing_turn_id = super::sessions::start_turn_anchored_async(
+        store.inner().clone(),
+        sid.clone(),
+        edited_turn_message_index,
+        true,
+    )
+    .await;
     // 预约 epoch 冻结在 reserve 时刻(reserve 在登记之前,见上方 reserve_turn
     // 早退),紧跟登记绑定、不跨 await:未提交认领按同一 epoch 精确收口本条目
     // (2026-11-26 review 指控 3,与 chat.rs 同一口径)。

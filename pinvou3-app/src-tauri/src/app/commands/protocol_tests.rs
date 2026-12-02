@@ -374,7 +374,6 @@ command_protocol!(
     [
         "begin_detach_drag",
         "set_pet_enabled",
-        "get_pet_scale",
         "set_pet_scale",
         "set_pet_activity_visible",
         "save_pet_position",

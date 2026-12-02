@@ -1166,18 +1166,6 @@ function authoritativeTimelineCoversCurrentTurn(local, authoritative, turnAnchor
   // used: backend timing can precede a received native chat:turn_started event.
   if (Number.isFinite(turnAnchor?.submittedAt)
       && (!Number.isFinite(Number(incoming.timestamp)) || Number(incoming.timestamp) < turnAnchor.submittedAt)) return false;
-  const incomingTerminal = [...authoritative].reverse().find(event => event?.event === 'assistant_done' && event.turn_id === incoming.turn_id);
-  if (incomingTerminal?.model_rejection && (!current || current.turn_id !== incoming.turn_id)) {
-    // Local UI ids are generated here; persisted Rust ids are not ui_* ids.
-    // Unknown remote identity and a same-ms lower bound are insufficient.
-    const predecessors = [...priorIds].filter(id => id && !/^ui[_-]/.test(String(id)));
-    const predecessor = predecessors.at(-1);
-    const starts = authoritative.filter(event => event?.event === 'user_start');
-    const positions = starts.map((event, index) => event.turn_id === predecessor ? index : -1).filter(index => index >= 0);
-    const orderedIdentity = Boolean(predecessor && positions.length === 1 && positions[0] < starts.length - 1);
-    const laterThanSubmission = Number.isFinite(turnAnchor?.submittedAt) && Number(incoming.timestamp) > turnAnchor.submittedAt;
-    if (!orderedIdentity && !laterThanSubmission) return false;
-  }
   if (current && !priorIds.has(current.turn_id)
       && local.some(event => event?.event === 'assistant_done' && event.turn_id === current.turn_id)
       && authoritative.every(event => !(event?.event === 'assistant_done' && event.turn_id === incoming.turn_id))) return false;
@@ -1202,8 +1190,7 @@ export async function refreshNativeTurnTimeline(lane, readTimeline, ownsLane) {
   const local = new Map(lane.timeline.filter(event => event?.event === 'assistant_done').map(event => [event.turn_id, event]));
   lane.timeline = authoritative.map(event => {
     const previous = event?.event === 'assistant_done' && local.get(event.turn_id);
-    return previous ? { ...event, user_error: event.user_error || previous.user_error || null,
-      billing_notice: event.billing_notice || previous.billing_notice || null } : { ...event };
+    return previous ? { ...event, user_error: event.user_error || previous.user_error || null } : { ...event };
   });
   lane.timelineReadEpoch = (lane.timelineReadEpoch || 0) + 1;
   return true;

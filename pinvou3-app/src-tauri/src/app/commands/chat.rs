@@ -61,9 +61,10 @@ pub async fn chat(
     if acp_pool.is_acp(&sid) {
         return Err("ACP 代码会话必须通过独立代码页面发送".to_string());
     }
-    // Remote-proxy sessions have no local Engine turn: reject them here with
-    // the stable remote-route error instead of the incidental store load
-    // failure that reserve_turn would produce.
+    // Scheduled-run sessions have no interactive chat entry: reject them here
+    // with the stable error instead of the incidental store load failure that
+    // reserve_turn would produce (ensure_chat_session fail-closes on unknown
+    // ids too, so a forged sid cannot probe the store).
     super::sessions::ensure_chat_session(&store, &sid, "chat")?;
     let reservation = pool
         .reserve_turn(&sid)
@@ -405,8 +406,13 @@ pub(crate) async fn chat_with_reservation(
     }
     let send_started_at = std::time::Instant::now();
     // 追加发送:本轮用户消息即将落在会话记录的末尾,该下标作为在飞轮次的锚点。
-    let timing_turn_id =
-        super::sessions::start_turn_anchored(store, &sid, |messages| Some(messages.len()), false);
+    let timing_turn_id = super::sessions::start_turn_anchored_async(
+        store.clone(),
+        sid.clone(),
+        |messages| Some(messages.len()),
+        false,
+    )
+    .await;
     // 预约的轮次 epoch 冻结在 reserve 时刻(TurnReservation::generation),紧跟
     // 登记绑定、不跨 await:未提交认领按同一 epoch 精确收口本条目,不再按会话
     // 弹队尾(2026-11-26 review 指控 3)。

@@ -6704,7 +6704,6 @@
       status: payload && payload.status || (payload && payload.error ? "Failed" : "Completed"),
       error: payload && payload.error || null,
       user_error: payload && (payload.user_error || payload.userError) || null,
-      billing_notice: payload && payload.billing_notice || null,
       ui_turn_index: start && start.ui_turn_index,
     };
     state.turnTimeline = [...(state.turnTimeline || []), record];

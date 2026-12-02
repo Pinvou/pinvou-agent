@@ -519,10 +519,7 @@ pub(crate) fn start_turn_anchored(
     message_index: impl FnOnce(&[deepseek_tui::models::Message]) -> Option<usize>,
     anchor_pending_replacement: bool,
 ) -> String {
-    let message_index = store
-        .load(session_id)
-        .ok()
-        .and_then(|session| message_index(&session.messages));
+    let message_index = read_message_index(store, session_id, message_index);
     let turn_id = crate::features::assistant::timing::start_turn_with_pending_replacement(
         session_id,
         anchor_pending_replacement,
@@ -537,6 +534,53 @@ pub(crate) fn start_turn_anchored(
         );
     }
     turn_id
+}
+
+/// Async twin of [`start_turn_anchored`]: the anchor needs the session's
+/// message list, and `SessionStore::load` is a full transcript read+parse —
+/// keep it off the async worker (send-hot-path; PERF review). The closure is
+/// `Fn` + Send so it can cross the blocking pool.
+pub(crate) async fn start_turn_anchored_async<F>(
+    store: SessionStore,
+    session_id: String,
+    message_index: F,
+    anchor_pending_replacement: bool,
+) -> String
+where
+    F: Fn(&[deepseek_tui::models::Message]) -> Option<usize> + Send + 'static,
+{
+    let index = tokio::task::spawn_blocking({
+        let session_id = session_id.clone();
+        move || read_message_index(&store, &session_id, message_index)
+    })
+    .await
+    .unwrap_or(None);
+    let turn_id = crate::features::assistant::timing::start_turn_with_pending_replacement(
+        &session_id,
+        anchor_pending_replacement,
+    );
+    // 绑定紧跟登记、不跨 await(见同步版的同一口径)。
+    if let Some(message_index) = index {
+        crate::features::assistant::timing::bind_turn_message_index(
+            &session_id,
+            &turn_id,
+            message_index,
+        );
+    }
+    turn_id
+}
+
+/// The anchor's message index: None when the session cannot be loaded (the
+/// timing entry still registers, without a message anchor).
+fn read_message_index(
+    store: &SessionStore,
+    session_id: &str,
+    message_index: impl FnOnce(&[deepseek_tui::models::Message]) -> Option<usize>,
+) -> Option<usize> {
+    store
+        .load(session_id)
+        .ok()
+        .and_then(|session| message_index(&session.messages))
 }
 
 #[cfg(test)]
@@ -693,7 +737,7 @@ mod start_turn_anchored_tests {
         ] {
             let production = production(source);
             assert!(
-                production.contains("start_turn_anchored("),
+                production.contains("start_turn_anchored"),
                 "{file} must register its timing turn through start_turn_anchored"
             );
             assert!(
@@ -701,9 +745,11 @@ mod start_turn_anchored_tests {
                 "{file} must not register a timing turn without the anchor"
             );
             assert!(
-                production.contains("let timing_turn_id = super::sessions::start_turn_anchored(")
+                // `_async` 后缀同样命中:`start_turn_anchored_async(` 以
+                // `start_turn_anchored(` 为前缀子串,无需单列。
+                production.contains("let timing_turn_id = super::sessions::start_turn_anchored",)
                     || production.contains(
-                        "let timing_turn_id =\n        super::sessions::start_turn_anchored("
+                        "let timing_turn_id =\n        super::sessions::start_turn_anchored",
                     ),
                 "{file} must keep the registered timing id for its failure arm"
             );
@@ -717,8 +763,9 @@ mod start_turn_anchored_tests {
             );
         }
         assert!(
-            include_str!("memory.rs")
-                .contains("start_turn_anchored(&store, &sid, edited_turn_message_index, true)"),
+            include_str!("memory.rs").contains(
+                "super::sessions::start_turn_anchored_async(\n        store.inner().clone(),\n        sid.clone(),\n        edited_turn_message_index,\n        true,"
+            ),
             "edit_last_turn must anchor to the message the engine replaces (not the transcript \
              length) and publish the pending-replacement flag atomically with the registration \
              (2026-11-27 review 指控 5)"
@@ -742,7 +789,7 @@ mod start_turn_anchored_tests {
                 .find(".reserve_turn(")
                 .unwrap_or_else(|| panic!("{file} must reserve the turn slot"));
             let register = production
-                .find("start_turn_anchored(")
+                .find("start_turn_anchored")
                 .unwrap_or_else(|| panic!("{file} must register its timing turn"));
             assert!(
                 reserve < register,
@@ -1170,7 +1217,7 @@ pub async fn fork_session(
         store_inner.fork_session_record(&session_id, keep_turns)
     })
     .await
-    .map_err(|error| format!("fork_session: 任务失败: {error}"))?
+    .map_err(|error| format!("task failed: {error}"))?
     .map_err(|error| format!("fork_session: {error:#}"))?;
     // 侧栏经 session:list_changed 去抖刷新；不发事件的命令产出的会话在
     // 切走后 UI 不可达（review finding：fork 分支曾只存在于存储）。
@@ -3165,6 +3212,34 @@ mod fork_command_guard_pins {
         assert!(
             turn_at < compact_at && compact_at < reserve_at,
             "fast rejects must precede the atomic reservation"
+        );
+    }
+
+    /// Source pin for the join-failure wrapper shape (R3 review, Lane G;
+    /// re-landed after the #940 port re-introduced the double prefix):
+    /// the join leg re-labels failures WITHOUT a command prefix and the
+    /// outer map_err adds `fork_session: ` exactly once. The wrapper used
+    /// to double-prefix (`fork_session: fork_session: task failed: …`,
+    /// R2 M-7) and no behavioral test can see the join path (it needs a
+    /// panicking task), so a revert would ship the double-wrapped toast
+    /// text suite-green.
+    #[test]
+    fn fork_join_wrapper_stays_prefix_free() {
+        let block = fork_command_block(include_str!("sessions.rs"));
+        assert!(
+            block.contains(r#"format!("task failed: {error}")"#),
+            "the join wrapper must re-label the failure without a command prefix"
+        );
+        assert!(
+            !block.contains(r#"format!("fork_session: task failed"#),
+            "the join wrapper must not re-add the command prefix in its \
+             format string; the outer map_err adds it once and a double \
+             prefix ships \"fork_session: fork_session: task failed: …\" \
+             to the toast"
+        );
+        assert!(
+            block.contains(r#"format!("fork_session: {error:#}")"#),
+            "the outer wrapper must add the single command prefix"
         );
     }
 }

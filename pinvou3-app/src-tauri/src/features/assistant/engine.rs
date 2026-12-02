@@ -527,19 +527,6 @@ pub(crate) fn dispatch_turn_bound_cancel<E: TurnBoundCancelOps + ?Sized>(
     }
 }
 
-/// A remote deadline is not the user's session-wide Stop action. Never latch
-/// a disposition on an unobserved/replaced slot, or cancel unrelated children.
-/// The foundation settles the exact cancelled turn's owned child mailbox.
-pub(crate) fn dispatch_remote_turn_cancel<E: TurnBoundCancelOps + ?Sized>(
-    engine: &E,
-    identity: Option<&TurnIdentity>,
-    mode: deepseek_tui::core::engine::CancelMode,
-) {
-    if let TurnBoundCancelAction::BoundTurn(turn_id) = turn_bound_cancel_action(identity) {
-        engine.cancel_bound_turn(&turn_id, mode);
-    }
-}
-
 /// Session-scoped turn state shared by the command path and the event
 /// forwarder. Every terminal path competes here, so the frontend receives
 /// exactly one `chat:done` for a submitted turn.
@@ -2665,39 +2652,6 @@ impl AppEngine {
         Ok(())
     }
 
-    /// Queue a remote preference only while this exact turn is still running.
-    /// The foundation send has a single bounded-mpsc await and no post-send
-    /// await: Pending means no capacity was acquired and dropping it is safe.
-    /// Ready proves mailbox acceptance, not that a model/tool has executed.
-    pub(crate) fn try_remote_user_input(
-        &self,
-        generation: u64,
-        id: &str,
-        response: Option<UserInputResponse>,
-        check_budget: impl FnOnce() -> std::result::Result<(), String>,
-    ) -> std::result::Result<(), String> {
-        use futures_util::FutureExt as _;
-        let state = self.turn_lifecycle.state.lock();
-        if generation == 0
-            || state.turn_epoch != generation
-            || !state.active
-            || state.terminal_closing
-            || self.handle.is_cancelled()
-        {
-            return Err("user_input_stale".into());
-        }
-        check_budget()?;
-        let send = async {
-            match response {
-                Some(response) => self.handle.submit_user_input(id.to_owned(), response).await,
-                None => self.handle.cancel_user_input(id.to_owned()).await,
-            }
-        };
-        send.now_or_never()
-            .ok_or_else(|| "user_input_busy".to_owned())?
-            .map_err(|_| "user_input_unavailable".to_owned())
-    }
-
     /// 切换 engine 内部 session 状态：替换 messages + 切到 session-specific
     /// workspace。
     ///
@@ -2725,29 +2679,6 @@ impl AppEngine {
         );
         self.handle.send(op).await?;
         Ok(())
-    }
-
-    /// Queue mandatory identity/history in a fresh mailbox before publication.
-    /// (fork send 门：发布前冷同步走 try_send，不阻塞不丢令牌；调用点
-    /// engine_pool 的 PreparedRuntimeModel 供给链依赖本入口。)
-    pub(crate) fn try_sync_new_session(
-        &self,
-        session_id: String,
-        messages: Vec<Message>,
-    ) -> Result<()> {
-        let roots =
-            sync_session_workspace_roots(&session_id, |id| self.bridge.session_workspace_roots(id));
-        let op = Self::sync_session_op(
-            &session_id,
-            messages,
-            self.bridge.model(),
-            self.workspace.clone(),
-            // SyncSession replaces the foundation's roots even immediately
-            // after spawn. Carry the same frozen keychain as the awaited sync;
-            // an empty legacy/aux snapshot still normalizes to the primary root.
-            roots,
-        );
-        self.handle.try_send(op)
     }
 
     /// Payload construction for `sync_session` (review #484 round-13 M4 extracted
