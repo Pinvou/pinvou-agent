@@ -317,6 +317,7 @@ function rollbackScheduledOpenActivation(snapshot) { return pinvouSharedtauriSes
     let buf = sessionStates[id];
     if (!buf || (opts && opts.fresh)) {
       buf = sessionStates[id] = freshBuffer();
+      buf.modeState = { mode: null, multiAgent: false };
       // fresh is for sessions just materialized on this side: the empty
       // buffer is the authoritative view and must be marked
       // loadedFromDisk — otherwise switchToSessionInternal's fast-path
