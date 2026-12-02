@@ -1670,6 +1670,17 @@ impl UserPrefs {
             .unwrap_or_else(|| preset.default_base_url().to_string());
         let api_key = self.advanced.custom_api_key.clone().unwrap_or_default();
         let id = "default".to_string();
+        // Round-36 review (J P2-1, round three): a row converted from a
+        // legacy configuration is USER data — the key/identity came from the
+        // user's old advanced fields — and must stay authoritative. Only a
+        // row synthesized from pure defaults is replaceable stock.
+        let legacy_custom = [
+            &self.advanced.custom_api_key,
+            &self.advanced.custom_model_name,
+            &self.advanced.custom_base_url,
+        ]
+        .iter()
+        .any(|value| value.as_deref().is_some_and(|s| !s.trim().is_empty()));
         self.advanced.saved_models.push(SavedModel {
             auth_mode: None,
             id: id.clone(),
@@ -1691,7 +1702,7 @@ impl UserPrefs {
             credential_state: CredentialState::Missing,
             has_secret: false,
             credential_action: None,
-            first_run_synthesized: true,
+            first_run_synthesized: !legacy_custom,
         });
         self.advanced.saved_models[0].normalize_alias();
         self.advanced.saved_models[0].normalize_route_limits();
@@ -1983,6 +1994,14 @@ impl UserPrefs {
         m.normalize_route_limits();
         if let Some(existing) = self.advanced.saved_models.iter_mut().find(|x| x.id == m.id) {
             let id = m.id.clone();
+            // Round-36 review (J P2-1, round three): an explicit update of an
+            // existing id converts the record to USER-owned configuration —
+            // synthesis provenance must not survive it. Clone-based editors
+            // (the CLI edit path carries the row's flag through) otherwise
+            // leave a user-edited row replaceable by a later matching Add.
+            // The GUI rebuilds the row from the payload (flag defaults to
+            // false), so this only fires for carried provenance.
+            m.first_run_synthesized = false;
             *existing = m;
             return Ok(id);
         }
@@ -2705,6 +2724,71 @@ mod tests {
             prefs.advanced.saved_models[0].model, "mixer-14b",
             "the requested name and limits land on the fresh id"
         );
+    }
+
+    /// round-36 review (J P2-1, round three) 置换资格生命周期:合成来源
+    /// 只是初次合成行的属性——显式更新(upsert 按 id 命中,含 CLI 编辑的
+    /// 克隆携带)把行转成用户权威配置;legacy 高级字段(custom key/名/端点)
+    /// 转换出的行从出生起就是用户数据,不打合成标;纯默认合成的可置换性
+    /// 跨持久化往返保留。
+    #[test]
+    fn synthesis_replaceability_lifecycle() {
+        // Phase 1 — an explicit update of the synthesized row (the CLI edit
+        // path clones the row and carries the flag through upsert) converts
+        // it to user-owned configuration: no longer replaceable.
+        let mut prefs = UserPrefs::default();
+        prefs.migrate_models();
+        assert!(
+            prefs
+                .model_by_id("default")
+                .map_or(false, |m| m.first_run_synthesized),
+            "pristine synthesis carries provenance"
+        );
+        let mut edited = prefs
+            .model_by_id("default")
+            .cloned()
+            .expect("synthesized row exists");
+        edited.name = "renamed by the user".into();
+        prefs.upsert_model(edited).unwrap();
+        assert!(
+            !prefs
+                .model_by_id("default")
+                .map_or(false, |m| m.first_run_synthesized),
+            "upsert clears carried synthesis provenance"
+        );
+        assert!(
+            !prefs.remove_synthesized_default_row("default"),
+            "an explicitly edited synthesized row is user-owned and never replaceable"
+        );
+
+        // Phase 2 — a legacy configuration converted by migrate_models is
+        // authoritative from birth: the key/identity came from the user's
+        // old advanced fields, not from synthesis.
+        let mut prefs = UserPrefs::default();
+        prefs.advanced.custom_api_key = Some("sk-legacy".to_string());
+        prefs.migrate_models();
+        let row = prefs
+            .model_by_id("default")
+            .expect("legacy conversion lands the default row");
+        assert!(
+            !row.first_run_synthesized,
+            "a converted legacy configuration is authoritative, not synthesized stock"
+        );
+        assert!(!prefs.remove_synthesized_default_row("default"));
+
+        // Phase 3 — pristine synthesis (no legacy input) keeps replaceability
+        // across a persistence round-trip.
+        let mut prefs = UserPrefs::default();
+        prefs.migrate_models();
+        let json = serde_json::to_string(&prefs).unwrap();
+        let mut reloaded: UserPrefs = serde_json::from_str(&json).unwrap();
+        assert!(
+            reloaded
+                .model_by_id("default")
+                .map_or(false, |m| m.first_run_synthesized),
+            "pristine synthesis provenance survives persistence"
+        );
+        assert!(reloaded.remove_synthesized_default_row("default"));
     }
 
     /// 引入语义（round-36 review zhuowp P2）：编辑只有在**引入**新冲突时
