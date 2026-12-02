@@ -1974,15 +1974,23 @@ fn leap_day_schedules_are_accepted_on_every_channel() {
     let _env_guard = env_lock();
     let home = HomeGuard::new("scheduled", "leap-day", Isolation::ProductHome);
     let prompt = write_prompt_file(&home, "leap.md", "Summarize the reports.");
+    // Derived like the DST fixture: an active one-shot acceptance goes stale
+    // once its stamp passes, so pin the next leap year after this one (a
+    // leap year always exists within any eight-year span).
+    use chrono::Datelike;
+    let this_year = chrono::Utc::now().year();
+    let year = (this_year + 1..=this_year + 8)
+        .find(|&y| y % 4 == 0 && (y % 100 != 0 || y % 400 == 0))
+        .expect("a leap year exists within any eight-year span");
     for rrule in [
-        "FREQ=ONCE;AT=2028-02-29T08:30",
-        "FREQ=ONCE;AT=2028-02-29T08:30:00Z",
-        "FREQ=CRON;EXPR=0 0 29 2 *",
+        format!("FREQ=ONCE;AT={year}-02-29T08:30"),
+        format!("FREQ=ONCE;AT={year}-02-29T08:30:00Z"),
+        "FREQ=CRON;EXPR=0 0 29 2 *".to_string(),
     ] {
-        let mut argv = create_argv("Leap day", prompt.to_str().unwrap(), rrule, &[]);
+        let mut argv = create_argv("Leap day", prompt.to_str().unwrap(), &rrule, &[]);
         argv.insert(0, "pinvou");
         let created = run_json(&argv);
-        assert_eq!(created["rrule"].as_str(), Some(rrule), "{rrule}");
+        assert_eq!(created["rrule"].as_str(), Some(rrule.as_str()), "{rrule}");
     }
 }
 
@@ -3097,7 +3105,12 @@ fn once_tasks_persist_their_anchor_on_create_and_resume() {
     let _env_guard = env_lock();
     let home = HomeGuard::new("scheduled", "once-anchor", Isolation::ProductHome);
     let prompt = write_prompt_file(&home, "once.md", "Summarize the reports.");
-    let at = "2027-06-01T09:30";
+    // Derived like the DST fixture: an active one-shot must stay in the
+    // future as the calendar advances, or the eager next-run resolution
+    // refuses it at creation.
+    use chrono::Datelike;
+    let year = chrono::Utc::now().year() + 1;
+    let at = format!("{year}-06-01T09:30");
     let rrule = format!("FREQ=ONCE;AT={at}");
     let mut argv = create_argv("Once reminder", prompt.to_str().unwrap(), &rrule, &[]);
     argv.insert(0, "pinvou");
@@ -3114,7 +3127,7 @@ fn once_tasks_persist_their_anchor_on_create_and_resume() {
         use chrono::TimeZone as _;
         let resolved = chrono::Local
             .from_local_datetime(
-                &chrono::NaiveDate::from_ymd_opt(2027, 6, 1)
+                &chrono::NaiveDate::from_ymd_opt(year, 6, 1)
                     .unwrap()
                     .and_hms_opt(9, 30, 0)
                     .unwrap(),

@@ -1390,6 +1390,7 @@ fn artifacts_refuses_credential_components_inside_the_session_workspace() {
     // untouched (the round-8 legs above and the round-32 legs alike).
     for (relative, expected) in [
         (PathBuf::from(".env"), "TOKEN=secret\n"),
+        (PathBuf::from(".env.local"), "TOKEN=local\n"),
         (PathBuf::from(".env.production"), "TOKEN=secret\n"),
         (PathBuf::from("production.env"), "TOKEN=secret\n"),
         (
@@ -1409,8 +1410,8 @@ fn artifacts_refuses_credential_components_inside_the_session_workspace() {
     assert_eq!(outcome.stdout, "# notes\n");
     // Benign siblings for the new legs: anchored components only. If the
     // match ever degrades from component anchoring to substring containment,
-    // these three probes turn red via the prefix family (`.env.` mid-name),
-    // a doubled suffix, and a renamed first tail component respectively.
+    // these probes turn red via the prefix family (`.env.` mid-name), a
+    // doubled suffix, and the renamed-directory tail anchor respectively.
     std::fs::write(workspace_dir.join("x.env.md"), "# notes\n").unwrap();
     std::fs::write(workspace_dir.join("production.env.bak"), "# notes\n").unwrap();
     std::fs::create_dir_all(workspace_dir.join("a.config").join("gh")).unwrap();
@@ -1424,6 +1425,7 @@ fn artifacts_refuses_credential_components_inside_the_session_workspace() {
         "hosts.yml.bak",
         "x.env.md",
         "production.env.bak",
+        "a.config/gh/hosts.yml",
     ] {
         let outcome = run(&["pinvou", "artifacts", "read", &id, benign]).unwrap_or_else(|_| {
             panic!(
@@ -1434,15 +1436,6 @@ fn artifacts_refuses_credential_components_inside_the_session_workspace() {
         });
         assert_eq!(outcome.stdout, "# notes\n");
     }
-    let outcome = run(&["pinvou", "artifacts", "read", &id, "a.config/gh/hosts.yml"])
-        .unwrap_or_else(|_| {
-            panic!(
-                "a.config/gh/hosts.yml must read (the full error Display is not \
-                 interpolated into the panic payload — cleartext-logging \
-                 convention, as in the write loop above)"
-            )
-        });
-    assert_eq!(outcome.stdout, "# notes\n");
 }
 
 /// Scheduled-run sessions ledger OUTSIDE `sessions_root()` — their

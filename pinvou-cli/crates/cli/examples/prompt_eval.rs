@@ -38,7 +38,10 @@ fn evaluation_options(
 /// (`<real home>/.pinvou3`): a non-UTF-8 `PINVOU3_HOME` is ignored by the
 /// resolver itself (which then boots the default home), and UTF-8 values go
 /// through the product's compatibility normalization, so this comparison is
-/// exactly the boot decision. Running live evaluations against the default
+/// exactly the boot decision. That decision is lexical, so alias spellings
+/// that reach the default directory through `..`, symlinks, or a
+/// case-insensitive volume are not detected here either — pass a genuinely
+/// separate directory. Running live evaluations against the default
 /// home would mutate the user's real install, so the entry refuses it up
 /// front instead of relying on the caller.
 fn resolves_to_default_product_home() -> bool {

@@ -418,12 +418,13 @@ mod tests {
             let current = current_user_sid().unwrap();
             let system = well_known_sid(WinLocalSystemSid).unwrap();
             let administrators = well_known_sid(WinBuiltinAdministratorsSid).unwrap();
-            // The DACL denies WRITE_OWNER to every granted trustee; only the
-            // current user's right is load-bearing for the owner-skip
-            // decision, and the SYSTEM/Administrators masks are irrelevant on
-            // a throwaway fixture. Building directly with the reduced mask
-            // keeps the fixture free of raw ACE-pointer derefs (round-3
-            // CodeQL remediation).
+            // The DACL omits WRITE_OWNER from every granted trustee's mask
+            // (an ungranted right checks as denied); only the current user's
+            // right is load-bearing for the owner-skip decision, and the
+            // SYSTEM/Administrators masks are irrelevant on a throwaway
+            // fixture. Building directly with the reduced mask keeps the
+            // fixture free of raw ACE-pointer derefs (round-3 CodeQL
+            // remediation).
             let acl = build_acl(
                 &[
                     current.as_psid(),

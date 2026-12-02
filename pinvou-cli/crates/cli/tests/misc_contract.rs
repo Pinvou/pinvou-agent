@@ -1777,7 +1777,7 @@ fn feedback_submit_fails_before_staging_when_the_receipt_directory_cannot_be_cre
         "--body-file",
         body.to_str().unwrap(),
     ])
-    .expect_err("an unwritable receipt must fail the command");
+    .expect_err("an uncreatable receipt directory must fail the command");
     assert_eq!(error.exit_code(), ExitCode::Failed);
     assert!(
         error
