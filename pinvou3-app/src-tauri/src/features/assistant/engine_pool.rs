@@ -6056,6 +6056,7 @@ mod scheduled_model_tests {
             credential_state: CredentialState::Missing,
             has_secret: false,
             credential_action: None,
+            first_run_synthesized: false,
         };
         let bridge = Pinvou3Bridge::test_fixture(Some(model));
         let (prepared, _prepared_model, _pins) = super::EnginePool::prepare_runtime_model_with(
@@ -6661,6 +6662,7 @@ mod scheduled_model_tests {
             credential_state: CredentialState::Missing,
             has_secret: false,
             credential_action: None::<CredentialEditAction>,
+            first_run_synthesized: false,
         }
     }
 
@@ -10378,6 +10380,7 @@ mod probed_facts_wiring_tests {
             credential_state: CredentialState::Missing,
             has_secret: false,
             credential_action: None,
+            first_run_synthesized: false,
         }
     }
 

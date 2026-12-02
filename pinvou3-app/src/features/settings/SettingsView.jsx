@@ -2027,7 +2027,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
       const editingConflictedMirror = editingPair
         ? frozenListed.some(other => editingPair && pairConflict(editingPair, other))
         : false;
-      const introducedMirror = frozenListed.some(other => pairConflict(formPair, other)) && !editingConflictedMirror;
+      const introducedMirror = frozenListed.some(other => pairConflict(formPair, other) && !other.firstRun) && !editingConflictedMirror;
       const duplicateSaved = introducedSaved
         || keysHit(formKeys, pendingSavedKeys)
         || introducedMirror;

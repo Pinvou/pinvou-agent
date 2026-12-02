@@ -469,6 +469,13 @@ pub struct SavedModel {
     pub has_secret: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential_action: Option<CredentialEditAction>,
+    /// 首运行合成来源（round-36 review zhuowp P2-1）：`migrate_models` 在
+    /// 全新安装合成的 stock 行置 true。持久化文件里的行没有该标记——
+    /// 无凭据签名（id "default" + Missing）不构成合成证据：用户在 stock
+    /// 行上编辑过的名称/限额是权威数据，add 命中它按占用冲突处理而非
+    /// 替换。serde 默认 false 且 false 不落盘，存量文件零扰动。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub first_run_synthesized: bool,
 }
 
 /// Frozen snapshot of the pre-#622 route predicates for the one-time
@@ -1670,6 +1677,7 @@ impl UserPrefs {
             credential_state: CredentialState::Missing,
             has_secret: false,
             credential_action: None,
+            first_run_synthesized: true,
         });
         self.advanced.saved_models[0].normalize_alias();
         self.advanced.saved_models[0].normalize_route_limits();
@@ -2004,20 +2012,16 @@ impl UserPrefs {
             .advanced
             .saved_models
             .iter()
-            .position(|model| model.id == id)
+            .position(|model| model.id == id && model.first_run_synthesized)
         else {
+            // Round-36 review (J+zhuowp P2-1, round two): absence of a
+            // credential is NOT synthesis evidence — a persisted keyless
+            // stock-identity row the user renamed/limits-edited is
+            // authoritative. Only migration provenance (the
+            // first_run_synthesized flag set by migrate_models) marks the
+            // replaceable stock row.
             return false;
         };
-        let authoritative = {
-            let row = &self.advanced.saved_models[idx];
-            row.has_secret
-                || row.credential_ref.is_some()
-                || !row.api_key.trim().is_empty()
-                || row.credential_state != CredentialState::Missing
-        };
-        if authoritative {
-            return false;
-        }
         self.advanced.saved_models.remove(idx);
         if self.advanced.active_model_id.as_deref() == Some(id) {
             self.advanced.active_model_id = None;
@@ -2245,6 +2249,7 @@ mod tests {
             credential_state: CredentialState::Missing,
             has_secret: false,
             credential_action: None,
+            first_run_synthesized: false,
         };
         let mut prefs = UserPrefs::default();
         prefs.advanced.saved_models.clear();
@@ -2280,6 +2285,7 @@ mod tests {
             credential_state: CredentialState::Missing,
             has_secret: false,
             credential_action: None,
+            first_run_synthesized: false,
         }
     }
 
@@ -2611,13 +2617,53 @@ mod tests {
     fn add_replaces_the_synthesized_default_row() {
         let mut prefs = UserPrefs::default();
         prefs.migrate_models();
+        // Round-36 review (J P2, Linux default): ModelPreset::default() is
+        // platform-dependent (LocalVllm with qwen36_35b_256k on Linux,
+        // DeepSeek elsewhere) — derive the expectation from the chosen
+        // preset instead of pinning a host-specific model string.
+        let preset = ModelPreset::default();
+        let expected_model = preset.default_model().to_string();
         assert_eq!(
             prefs.model_by_id("default").map(|m| m.model.as_str()),
-            Some("deepseek-flash"),
-            "the stock first-run row is synthesized with the default model"
+            Some(expected_model.as_str()),
+            "the stock first-run row is synthesized with the platform default model"
         );
         assert_eq!(prefs.advanced.active_model_id.as_deref(), Some("default"));
 
+        // Round-36 review (zhuowp P2-1, keyless persisted control): a
+        // PERSISTED keyless row on the stock identity is authoritative —
+        // provenance, not the credential signature, decides replaceability.
+        let mut persisted = saved_record(
+            "default",
+            expected_model.as_str(),
+            "http://127.0.0.1:11434/v1",
+        );
+        persisted.preset = ModelPreset::LocalVllm;
+        persisted.name = "renamed by the user".into();
+        persisted.first_run_synthesized = false;
+        prefs.advanced.saved_models.clear();
+        prefs.advanced.saved_models.push(persisted);
+        prefs.advanced.active_model_id = Some("default".into());
+        assert!(
+            !prefs.remove_synthesized_default_row("default"),
+            "a PERSISTED keyless stock-identity row (no provenance flag) is authoritative — the user renamed it — and is never synthesized-replaceable"
+        );
+
+        // The synthesized row (provenance set at migration) IS replaceable:
+        // rebuild a FRESH install via the real migration (the persisted
+        // control cleared its list, so re-running migrate_models on the same
+        // prefs would normalize instead of synthesize) and let the
+        // requested configuration land on a fresh id.
+        let mut prefs = UserPrefs::default();
+        prefs.migrate_models();
+        assert!(
+            prefs
+                .advanced
+                .saved_models
+                .iter()
+                .all(|m| m.first_run_synthesized),
+            "the rebuilt install synthesizes stock rows only"
+        );
         let mut requested = saved_record("fresh-1", "mixer-14b", "http://127.0.0.1:8100/v1");
         requested.preset = ModelPreset::LocalVllm;
         requested.api_key = "sk-test".into();
@@ -2644,18 +2690,6 @@ mod tests {
         assert_eq!(
             prefs.advanced.saved_models[0].model, "mixer-14b",
             "the requested name and limits land on the fresh id"
-        );
-
-        // An authoritative "default" row (carries a credential) is NOT
-        // removed by the synthesized-row replacement path.
-        let mut authoritative = saved_record("default", "deepseek-flash", "http://127.0.0.1:11434");
-        authoritative.preset = ModelPreset::LocalVllm;
-        authoritative.has_secret = true;
-        authoritative.credential_state = CredentialState::Configured;
-        prefs.advanced.saved_models.push(authoritative);
-        assert!(
-            !prefs.remove_synthesized_default_row("default"),
-            "an authoritative default row is never synthesized-replaceable"
         );
     }
 
@@ -2951,6 +2985,7 @@ mod tests {
             credential_state: CredentialState::Missing,
             has_secret: false,
             credential_action: None,
+            first_run_synthesized: false,
         });
         prefs.advanced.active_model_id = Some("local-model".into());
         let settings_path = super::super::paths::settings_path();
@@ -3308,6 +3343,7 @@ mod tests {
             credential_state: CredentialState::Missing,
             has_secret: false,
             credential_action: None,
+            first_run_synthesized: false,
         };
 
         for spelling in [
@@ -3438,6 +3474,7 @@ mod tests {
             credential_state: CredentialState::Missing,
             has_secret: false,
             credential_action: None,
+            first_run_synthesized: false,
         };
         local.normalize_route_limits();
         assert_eq!(
@@ -3539,6 +3576,7 @@ mod tests {
             credential_state: CredentialState::Missing,
             has_secret: false,
             credential_action: None,
+            first_run_synthesized: false,
         };
         let mut invalid = base.clone();
         invalid.reasoning_effort = Some("turbo".into());
@@ -3747,6 +3785,7 @@ mod tests {
             credential_state: CredentialState::Missing,
             has_secret: false,
             credential_action: None,
+            first_run_synthesized: false,
         });
 
         let model = prefs.model_by_id("glm-coding").expect("coding model");
@@ -3787,6 +3826,7 @@ mod tests {
             credential_state: CredentialState::Missing,
             has_secret: false,
             credential_action: None,
+            first_run_synthesized: false,
         });
 
         let model = prefs.model_by_id("glm-api").expect("glm model");
@@ -3832,6 +3872,7 @@ mod tests {
             credential_state: CredentialState::Missing,
             has_secret: false,
             credential_action: None,
+            first_run_synthesized: false,
         });
 
         let model = prefs.model_by_id("minimax-api").expect("minimax model");
@@ -3867,6 +3908,7 @@ mod tests {
                 credential_state: CredentialState::Missing,
                 has_secret: false,
                 credential_action: None,
+                first_run_synthesized: false,
             };
             model.auth_mode = auth_mode.map(str::to_string);
             let _ = prefs.upsert_model(model);
@@ -3935,6 +3977,7 @@ mod tests {
                 credential_state: CredentialState::Missing,
                 has_secret: false,
                 credential_action: None,
+                first_run_synthesized: false,
             };
             model.auth_mode = auth_mode.map(str::to_string);
             let _ = prefs.upsert_model(model);
@@ -3990,6 +4033,7 @@ mod tests {
                 credential_state: CredentialState::Missing,
                 has_secret: false,
                 credential_action: None,
+                first_run_synthesized: false,
             };
             model.auth_mode = auth_mode.map(str::to_string);
             let _ = prefs.upsert_model(model);
@@ -4047,6 +4091,7 @@ mod tests {
                 credential_state: CredentialState::Missing,
                 has_secret: false,
                 credential_action: None,
+                first_run_synthesized: false,
             };
             model.auth_mode = Some(" No-Auth ".into());
             prefs.advanced.saved_models.push(model);
@@ -4107,6 +4152,7 @@ mod tests {
                 credential_state: CredentialState::Missing,
                 has_secret: false,
                 credential_action: None,
+                first_run_synthesized: false,
             };
             prefs.advanced.saved_models.push(model);
             prefs.advanced.active_model_id = None;
@@ -4204,6 +4250,7 @@ mod tests {
             credential_state: CredentialState::Missing,
             has_secret: false,
             credential_action: None,
+            first_run_synthesized: false,
         });
         prefs.advanced.active_model_id = Some("minimax-api".into());
         let path = super::super::paths::settings_path();
@@ -4263,6 +4310,7 @@ mod tests {
                 credential_state: CredentialState::Missing,
                 has_secret: false,
                 credential_action: None,
+                first_run_synthesized: false,
             });
             prefs.advanced.saved_models.push(SavedModel {
                 auth_mode: None,
@@ -4287,6 +4335,7 @@ mod tests {
                 credential_state: CredentialState::Missing,
                 has_secret: false,
                 credential_action: None,
+                first_run_synthesized: false,
             });
             prefs.advanced.active_model_id = Some("legacy-local".into());
             let path = super::super::paths::settings_path();
@@ -4379,6 +4428,7 @@ mod tests {
                 credential_state: CredentialState::Missing,
                 has_secret: false,
                 credential_action: None,
+                first_run_synthesized: false,
             });
             prefs.advanced.saved_models.push(SavedModel {
                 auth_mode: None,
@@ -4403,6 +4453,7 @@ mod tests {
                 credential_state: CredentialState::Missing,
                 has_secret: false,
                 credential_action: None,
+                first_run_synthesized: false,
             });
             prefs.advanced.saved_models.push(SavedModel {
                 auth_mode: None,
@@ -4432,6 +4483,7 @@ mod tests {
                 credential_state: CredentialState::Missing,
                 has_secret: false,
                 credential_action: None,
+                first_run_synthesized: false,
             });
             prefs.advanced.active_model_id = Some("k31-official".into());
             let path = super::super::paths::settings_path();
@@ -4531,6 +4583,7 @@ mod tests {
             credential_state: CredentialState::Missing,
             has_secret: false,
             credential_action: None,
+            first_run_synthesized: false,
         });
         prefs.advanced.active_model_id = Some("local-model".into());
         prefs
@@ -4572,6 +4625,7 @@ mod tests {
             credential_state: CredentialState::Missing,
             has_secret: false,
             credential_action: None,
+            first_run_synthesized: false,
         }
     }
 
@@ -4848,6 +4902,7 @@ mod tests {
             credential_state: CredentialState::Missing,
             has_secret: false,
             credential_action: None,
+            first_run_synthesized: false,
         });
         prefs.advanced.active_model_id = Some("m2".into());
         prefs.remove_model("m2");
@@ -5717,6 +5772,7 @@ mod tests {
             credential_state: CredentialState::Missing,
             has_secret: false,
             credential_action: None,
+            first_run_synthesized: false,
         });
         prefs.refresh_credential_states_with_store(&FallbackStore);
         assert_eq!(

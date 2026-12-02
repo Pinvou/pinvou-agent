@@ -6044,6 +6044,7 @@ mod tests {
             credential_state: crate::platform::credential_store::CredentialState::Missing,
             has_secret: false,
             credential_action: None,
+            first_run_synthesized: false,
         }];
         bridge.prefs.advanced.active_model_id = Some("test-model".to_string());
     }
@@ -6072,6 +6073,7 @@ mod tests {
             credential_state: crate::platform::credential_store::CredentialState::Missing,
             has_secret: false,
             credential_action: None,
+            first_run_synthesized: false,
         });
     }
 

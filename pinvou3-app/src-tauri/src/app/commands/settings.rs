@@ -193,12 +193,20 @@ pub(super) fn apply_model_credential(
                         None
                     };
                     store.set(&reference, &key).map_err(|e| e.user_message())?;
-                    if let Some(previous) = previous {
-                        credential_restore = Some(CredentialRestore {
+                    // Round-36 review (zhuowp P2 / J P2): a VERIFIED prior
+                    // absence is recovery-relevant too — a failed commit
+                    // must DELETE the newly written entry, or the reported
+                    // failure still leaves the resolved credential working
+                    // (including the prior-empty-configuration case).
+                    credential_restore = Some(match previous {
+                        Some(previous) => CredentialRestore::Previous {
                             reference: reference.clone(),
                             previous,
-                        });
-                    }
+                        },
+                        None => CredentialRestore::Absent {
+                            reference: reference.clone(),
+                        },
+                    });
                     model.mark_configured(reference);
                 }
             }
@@ -221,9 +229,18 @@ pub(super) fn apply_model_credential(
 /// after a Replace overwrote it (review P2): restoring keeps the saved
 /// model's credential working instead of silently switching it to the key
 /// the failed save wrote.
-pub(super) struct CredentialRestore {
-    pub reference: CredentialReference,
-    pub previous: String,
+pub(super) enum CredentialRestore {
+    /// A Replace overwrote a working secret — restore the previous value.
+    Previous {
+        reference: CredentialReference,
+        previous: String,
+    },
+    /// Round-36 review (zhuowp P2 / J P2): the reference was verified
+    /// ABSENT before the save wrote it — a failed commit must DELETE the
+    /// newly written entry, or the reported failure still leaves the
+    /// resolved credential working (the prior absence, including the
+    /// empty-prior-configuration case, is preserved by the rollback).
+    Absent { reference: CredentialReference },
 }
 
 /// 探测用凭据解析的模型选择规则:指定了 id 却查不到(如前端即时生成、
@@ -755,11 +772,18 @@ pub(super) fn save_model_inner(
         // witness). Restoration errors are returned and appended to the
         // transaction error (never swallowed).
         || {
-            if let Some(restore) = credential_restore.borrow_mut().take() {
-                store.set(&restore.reference, &restore.previous)
-                    .map_err(|e| e.user_message())
-            } else {
-                Ok(())
+            match credential_restore.borrow_mut().take() {
+                None => Ok(()),
+                Some(CredentialRestore::Previous { reference, previous }) => {
+                    store.set(&reference, &previous).map_err(|e| e.user_message())
+                }
+                Some(CredentialRestore::Absent { reference }) => {
+                    // Round-36 review (zhuowp P2 / J P2): the prior absence
+                    // was VERIFIED before the save wrote the new entry — a
+                    // failed commit must delete it, or the reported failure
+                    // still leaves the resolved credential working.
+                    store.delete(&reference).map_err(|e| e.user_message())
+                }
             }
         },
     )
@@ -2621,6 +2645,7 @@ mod tests {
             credential_state: Default::default(),
             has_secret: false,
             credential_action: None,
+            first_run_synthesized: false,
         };
         prefs.advanced.saved_models = vec![active];
         prefs.advanced.active_model_id = Some("saved-active".to_string());
@@ -2704,6 +2729,7 @@ mod tests {
             credential_state: Default::default(),
             has_secret: false,
             credential_action: None,
+            first_run_synthesized: false,
         }];
         bridge.prefs.advanced.active_model_id = Some("wiring-model".to_string());
         let config = build(&bridge, true);
@@ -2852,6 +2878,7 @@ mod tests {
             credential_state: Default::default(),
             has_secret: ref_seeded,
             credential_action: None,
+            first_run_synthesized: false,
         };
         let _env_guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let old_home = std::env::var_os("PINVOU3_HOME");
@@ -2967,6 +2994,7 @@ mod tests {
             credential_state: Default::default(),
             has_secret: false,
             credential_action: None,
+            first_run_synthesized: false,
         };
         let store = RecordingStore::new();
         // 旧写入方送 keep_existing(缺省动作)但记录带声明:残留引用必须收敛为
@@ -3453,6 +3481,7 @@ mod tests {
                 credential_state: Default::default(),
                 has_secret: false,
                 credential_action: None,
+                first_run_synthesized: false,
                 auth_mode: None,
             });
             let _ = prefs.upsert_model(SavedModel {
@@ -3475,6 +3504,7 @@ mod tests {
                 credential_state: Default::default(),
                 has_secret: false,
                 credential_action: None,
+                first_run_synthesized: false,
                 auth_mode: None,
             });
             Ok(())
