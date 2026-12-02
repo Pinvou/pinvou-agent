@@ -50,6 +50,13 @@ pub fn libreoffice_tool_path() -> PathBuf {
     PathBuf::from("soffice")
 }
 
+/// Headless LibreOffice conversions need no injected fontconfig environment on
+/// non-macOS platforms (Linux ships a working /etc/fonts; the adapter on macOS
+/// is the one that generates a config).
+pub fn libreoffice_fontconfig_env() -> Vec<(String, String)> {
+    Vec::new()
+}
+
 pub fn ocr_tool_path() -> PathBuf {
     PathBuf::from("tesseract")
 }
