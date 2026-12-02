@@ -877,7 +877,7 @@ test("sends: dispatched sends settle their voice operation as accepted in both l
   // (a source-regex count of the settle calls cannot see that — this pin can).
   const chatViewSource = read("src/features/chat/ChatView.jsx");
   const mergeAnchor = chatViewSource.indexOf("meta = Object.assign({}, meta, voiceMeta);");
-  const sendAnchor = chatViewSource.indexOf("bridge.chat.sendMessage(visibleOutgoing, meta, voiceOwner)");
+  const sendAnchor = chatViewSource.indexOf("bridge.chat.sendMessage(visibleOutgoing, meta, voiceOwner, composerMode)");
   assert.ok(mergeAnchor >= 0, "dispatchChatMessage must merge voiceMeta into meta");
   assert.ok(sendAnchor > mergeAnchor, "the voiceMeta merge must happen before the sendMessage call");
   // Above the merge: sendChatMessage must resolve the parked operation id,

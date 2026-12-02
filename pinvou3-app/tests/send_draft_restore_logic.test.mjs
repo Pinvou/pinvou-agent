@@ -465,7 +465,7 @@ const chatViewSource = read('src', 'features', 'chat', 'ChatView.jsx');
 // returned, not accepted) from a genuine acceptance.
 assert.match(
   chatViewSource,
-  /dispatchResult = await bridge\.chat\.sendMessage\(visibleOutgoing, meta, voiceOwner\);[\s\S]*?return dispatchResult;/,
+  /dispatchResult = await bridge\.chat\.sendMessage\(visibleOutgoing, meta, voiceOwner, composerMode\);[\s\S]*?return dispatchResult;/,
   'dispatchChatMessage 必须保留 sendMessage 的三态返回协议',
 );
 // handleSend 的恢复必须保留 empty-vs-typed 区分（空输入框整体还原，非空降级为 append prefill）。

@@ -1810,7 +1810,7 @@ test('pre-dispatch abandon paths resolve on the restore verdict (round-8 M1)', (
   // Switch-path abandons: refs-only resolves false so the caller keeps the
   // chips armed (four tauri sites, two web sites — each lane routes through
   // one abandonToOwnSession helper that owns the verdict-shaped return).
-  assert.equal((chatSource.match(/return abandonToOwnSession\(\);/g) || []).length, 4);
+  assert.equal((chatSource.match(/if \(state\.activeSessionId !== sid\) \{\s*return abandonToOwnSession\(\);/g) || []).length, 4);
   assert.equal((webSource.match(/return abandonToOwnSession\(\);/g) || []).length, 2);
   assert.match(chatSource, /function abandonToOwnSession\(\) \{\s*abandonPreparedAttachments\(\);\s*return restoreSteerText\(sid, text\) \? "restored" : false;/);
   assert.match(webSource, /function abandonToOwnSession\(\) \{\s*return restoreComposerText\(sid, text\) \? "restored" : false;/);
@@ -3276,6 +3276,7 @@ test('the plain send lane carries a real meta object through the whole funnel: t
     refsRef.current = [...REFS];
     const sandbox = {
       // settle tail + closure recording + both funnel layers
+      composerMode: 'yolo',
       mentionDraftKeyRef: keyRef,
       sessionMentionEnabledRef: { current: true },
       mentionPendingDraftSendsRef: pendingDraftSends,
@@ -3578,6 +3579,7 @@ test('an accepted send settling while unmounted keeps the carry in the stash (ro
   const draftCleanup = runEffect({ activeSessionId: null, draftEpoch: 3 });
   refsRef.current = [...REFS];
   const sandbox = {
+    composerMode: 'yolo',
     mentionDraftKeyRef: keyRef,
     sessionMentionEnabledRef: { current: true },
     mentionPendingDraftSendsRef: pendingDraftSends,
@@ -3870,6 +3872,7 @@ test('mid-await navigation then a committed create re-records the ledger target;
   refsRef.current = [...REFS];
   const liveApplied = [];
   const sandbox = {
+    composerMode: 'yolo',
     mentionDraftKeyRef: keyRef,
     sessionMentionEnabledRef: { current: true },
     mentionPendingDraftSendsRef: pendingDraftSends,
@@ -4022,6 +4025,7 @@ test('a reported-less failure after mid-await navigation keeps the chips on the 
   refsRef.current = [...REFS];
   const liveApplied = [];
   const sandbox = {
+    composerMode: 'yolo',
     mentionDraftKeyRef: keyRef,
     sessionMentionEnabledRef: { current: true },
     mentionPendingDraftSendsRef: pendingDraftSends,
