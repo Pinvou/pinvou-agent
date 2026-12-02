@@ -70,6 +70,38 @@ import {
 // (handleLocalModelAdd)、端点单行(handleEndpointModelPick)、批量确认
 // (confirmAddAllEndpointModels);查册的入口彼此互斥,弹窗重开不丢。
 const inFlightModelCreates = new Set();
+
+// Round-36 review (zhuowp P2, round four): the failed-read freeze keeps the
+// mirror from retracting confirmed identities, but a retained SUCCESSFUL read
+// that is post-write and already lacks a committed identity is confirmed
+// deletion evidence — reconcile the registry against it before the effect
+// exits, or Save/Add stays disabled until another successful refresh or
+// reload. A successful list AT OR BELOW the booked seq keeps the reservation
+// (pre-write observation; the same post-upsert invariant the live-release
+// arm applies on the successful path).
+const reconcileFailedReadAgainstRetainedSuccess = bridge => {
+  const successfulEvidence = typeof bridge.models?.readLastSuccessfulModelsEvidence === 'function'
+    ? bridge.models.readLastSuccessfulModelsEvidence()
+    : null;
+  if (!successfulEvidence || successfulEvidence.seq == null || !Array.isArray(successfulEvidence.models)) return false;
+  const successListed = savedModelKeys(successfulEvidence.models);
+  let released = false;
+  for (const key of [...inFlightModelCreates.committed]) {
+    const bookedSeq = inFlightModelCreates.requestSeqByKey.get(key);
+    if (bookedSeq == null || successfulEvidence.seq <= bookedSeq) continue;
+    const exactKey = inFlightModelCreates.exactByKey.get(key);
+    if (successListed.has(key) || (exactKey != null && successListed.has(exactKey))) continue;
+    inFlightModelCreates.committed.delete(key);
+    if (exactKey != null) {
+      inFlightModelCreates.committedExact.delete(exactKey);
+      inFlightModelCreates.exactByKey.delete(key);
+    }
+    inFlightModelCreates.absentRetirable.delete(key);
+    inFlightModelCreates.requestSeqByKey.delete(key);
+    released = true;
+  }
+  return released;
+};
 // settled-but-maybe-unlisted 簿(复审 P2 r5):挂在既有 Set 的实例属性上而非
 // 新顶层绑定——本文件任何顶层绑定的增删都会改变 rollup 的 chunk 拆分边界,
 // 实测让某个 lazy view chunk 模块求值顺序翻转入 TDZ(Cannot access 'br'
@@ -3633,7 +3665,17 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
         // erasure bug).
         const listedPairs = savedIdentityPairs(source);
         inFlightModelCreates.listedPairs = listedPairs;
-        if (failed) return;
+        if (failed) {
+          // Round-36 review (zhuowp P2, round four): the freeze above keeps
+          // the mirror from retracting confirmed identities, but a retained
+          // SUCCESSFUL read that is post-write and already lacks a committed
+          // identity is confirmed deletion evidence — reconcile before
+          // exiting, or Save/Add stays disabled until another successful
+          // refresh or reload.
+          // eslint-disable-next-line react-hooks/set-state-in-effect -- 有界退休冲刷(与成功路径的 setJustSavedKeys 冲刷同一惯例):确有键释放时补一次重渲;后续 pass 无可释放,链路终止
+          if (reconcileFailedReadAgainstRetainedSuccess(bridge)) bumpInFlightRegistryVersion();
+          return;
+        }
         // Round-36 review (zhuowp P2): a successful list presenting a
         // previously-deleted identity invalidates the deletion evidence —
         // a deliberate re-add must book normally from here on.

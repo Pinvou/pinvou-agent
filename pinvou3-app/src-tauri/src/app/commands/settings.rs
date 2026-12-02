@@ -649,6 +649,10 @@ pub(super) fn save_model_inner(
     // lowercase + one trailing :latest on the model; trim → strip suffix →
     // trim on the endpoint) so the resolution agrees with the guard.
     let resolved = std::cell::RefCell::new(model.id.clone());
+    // Round-36 review (zhuowp P2, round four): a synthesized-replacement Add
+    // converts the stock row — the stock id is PRESERVED and active carries
+    // forward when the stock row was the active model.
+    let retired_stock_active = std::cell::Cell::new(false);
     UserPrefs::update_transaction_with_recovery(
         |prefs| {
             prefs.normalize_model_record(&mut model);
@@ -697,8 +701,18 @@ pub(super) fn save_model_inner(
                 // resolving onto it REPLACES that row — proceed as a fresh
                 // add instead of idempotent-reporting the stock id or
                 // conflicting on an identity the user never chose.
+                let stock_was_active =
+                    prefs.advanced.active_model_id.as_deref() == Some(hit.as_str());
                 if prefs.remove_synthesized_default_row(&hit) {
-                    (model.id.clone(), None)
+                    // Round-36 review (zhuowp P2, round four): the replacement
+                    // CONVERTS the stock row — keep its id so conversations
+                    // bound to the stock id and vision references to it stay
+                    // valid instead of failing the next engine spawn, and the
+                    // active pointer carries forward rather than silently
+                    // falling to an unrelated earlier model.
+                    retired_stock_active.set(stock_was_active);
+                    model.id = hit.clone();
+                    (hit.clone(), None)
                 } else if model.api_key.trim().is_empty() {
                     resolved.borrow_mut().clone_from(&hit);
                     return Ok(());
@@ -748,6 +762,9 @@ pub(super) fn save_model_inner(
             let persisted_id = prefs
                 .upsert_model(model)
                 .map_err(|e| sanitize_command_error("save_model", e))?;
+            if retired_stock_active.get() {
+                prefs.advanced.active_model_id = Some(persisted_id.clone());
+            }
             resolved.borrow_mut().clone_from(&persisted_id);
             Ok(())
         },
