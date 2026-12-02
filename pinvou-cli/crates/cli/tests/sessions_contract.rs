@@ -1425,12 +1425,23 @@ fn artifacts_refuses_credential_components_inside_the_session_workspace() {
         "x.env.md",
         "production.env.bak",
     ] {
-        let outcome = run(&["pinvou", "artifacts", "read", &id, benign])
-            .unwrap_or_else(|error| panic!("{benign} must read: {error}"));
+        let outcome = run(&["pinvou", "artifacts", "read", &id, benign]).unwrap_or_else(|_| {
+            panic!(
+                "{benign} must read (the full error Display is not interpolated \
+                 into the panic payload — cleartext-logging convention, as in \
+                 the write loop above)"
+            )
+        });
         assert_eq!(outcome.stdout, "# notes\n");
     }
     let outcome = run(&["pinvou", "artifacts", "read", &id, "a.config/gh/hosts.yml"])
-        .unwrap_or_else(|error| panic!("a.config/gh/hosts.yml must read: {error}"));
+        .unwrap_or_else(|_| {
+            panic!(
+                "a.config/gh/hosts.yml must read (the full error Display is not \
+                 interpolated into the panic payload — cleartext-logging \
+                 convention, as in the write loop above)"
+            )
+        });
     assert_eq!(outcome.stdout, "# notes\n");
 }
 

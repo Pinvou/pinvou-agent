@@ -1783,7 +1783,9 @@ fn feedback_submit_fails_before_staging_when_the_receipt_directory_cannot_be_cre
         error
             .to_string()
             .contains("cannot create the receipt directory"),
-        "{error}"
+        "expected the receipt-directory precheck refusal (the full error \
+         Display is not interpolated into the assert payload — \
+         cleartext-logging convention)"
     );
 
     let pending_dir = feedback_dir.join("pending");

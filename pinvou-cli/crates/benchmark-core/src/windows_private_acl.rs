@@ -433,6 +433,7 @@ mod tests {
             .unwrap();
             let mut first = std::ptr::null_mut();
             assert_ne!(unsafe { GetAce(acl.as_acl(), 0, &mut first) }, 0);
+            assert!(!first.is_null(), "GetAce must yield the first ACE");
             let first = first.cast::<ACCESS_ALLOWED_ACE>();
             unsafe { (*first).Mask &= !WRITE_OWNER };
             assert_eq!(unsafe { (*first).Mask } & WRITE_OWNER, 0);
