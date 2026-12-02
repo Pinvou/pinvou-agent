@@ -337,6 +337,8 @@ function rebuiltQueuedMetaPayload(item, userText) { return pinvouSharedtauriChat
   }
   // 真正发送:在 sid 的工作集上加 user 气泡 + 流式占位 + busy,然后 invoke chat。
   // active/后台通用(后台走 runSyncOnSession 临时切工作集)。
+  const validSendModes = [undefined, "plan", "yolo"];
+
   function sessionModeChanged(error) {
     return error === "session_mode_changed" || error?.message === "session_mode_changed";
   }
@@ -408,7 +410,7 @@ function rebuiltQueuedMetaPayload(item, userText) { return pinvouSharedtauriChat
     emitPetEvent("pet:turn_start", sid);
     const payload = { message: text, attachments: attachmentsPayload, sessionId: sid, restrictTools: !!restrictTools };
     if (expectedMode !== undefined) payload.expectedMode = expectedMode;
-    const submission = expectedMode === undefined || expectedMode === "plan" || expectedMode === "yolo"
+    const submission = validSendModes.includes(expectedMode)
       ? invoke("chat", payload)
       : Promise.reject(new Error("session_mode_changed"));
     return submission
@@ -711,7 +713,7 @@ function pinvouSharedtauriChatN31666() {
     text = (text || "").trim();
     const readyAttachments = state.attachments.filter(function (a) { return a.status === "ready" && a.result; });
     if (!text && readyAttachments.length === 0) return false;
-    if (expectedMode !== undefined && expectedMode !== "plan" && expectedMode !== "yolo") {
+    if (!validSendModes.includes(expectedMode)) {
       addSystemItem("⚠️ " + bt("sessionModeChanged"), { turnErrorNotice: true });
       void context.refreshActiveMode();
       throw new Error("session_mode_changed");
@@ -2338,44 +2340,48 @@ function persistPinvouReviews() { return pinvouSharedtauriChat().persistPinvouRe
         expectedMode,
       );
     } catch (e) {
-      console.warn("[pinvou3][chat-ui] interrupt-queued failed, restoring chip", {
-        sid, error: e && e.toString ? e.toString() : e,
-      });
-      // The restored chip is degraded to non-steered (plain local queue
-      // entry): the withdrawal was already sent and the engine only settles
-      // it with a steer_dropped at the next drain; the chat send has failed,
-      // so keeping the steered flag would make flushQueued yield to a steered
-      // queue head whose next round never comes — queue deadlock. Degraded,
-      // the chip is consumed normally by flushQueued; engine-side leftovers
-      // (if the withdrawal lands too late) are bubbled by a late
-      // steer_committed, dedup already handled.
-      if (item.steered) {
-        item.steered = false;
-        item.steerId = null;
-        item.cancelled = false;
-      }
-      const modeChanged = sessionModeChanged(e);
-      if (modeChanged) item.modeChanged = true;
-      const retryQueue = steeredQueueFor(sid);
-      if (retryQueue) retryQueue.splice(Math.min(index, retryQueue.length), 0, item);
-      if (modeChanged) {
-        notify();
-        if (state.activeSessionId === sid) void context.refreshActiveMode();
-        return false;
-      }
-      runSyncOnSession(sid, function () {
-        addSystemItem("⚠️ " + bt("interruptQueuedFailed"));
-      });
+      return restoreFailedQueuedZap(sid, item, index, e);
+    }
+  }
+
+  function restoreFailedQueuedZap(sid, item, index, error) {
+    console.warn("[pinvou3][chat-ui] interrupt-queued failed, restoring chip", {
+      sid, error: error && error.toString ? error.toString() : error,
+    });
+    // The restored chip is degraded to non-steered (plain local queue
+    // entry): the withdrawal was already sent and the engine only settles
+    // it with a steer_dropped at the next drain; the chat send has failed,
+    // so keeping the steered flag would make flushQueued yield to a steered
+    // queue head whose next round never comes — queue deadlock. Degraded,
+    // the chip is consumed normally by flushQueued; engine-side leftovers
+    // (if the withdrawal lands too late) are bubbled by a late
+    // steer_committed, dedup already handled.
+    if (item.steered) {
+      item.steered = false;
+      item.steerId = null;
+      item.cancelled = false;
+    }
+    const modeChanged = sessionModeChanged(error);
+    if (modeChanged) item.modeChanged = true;
+    const retryQueue = steeredQueueFor(sid);
+    if (retryQueue) retryQueue.splice(Math.min(index, retryQueue.length), 0, item);
+    if (modeChanged) {
       notify();
-      // If the turn ended inside the wait window, its chat:done flush
-      // already yielded — compensate once to prevent a hanging chip. The
-      // notice is unconditional: the compensating flush retries
-      // asynchronously and its outcome is unknown now — if the retry also
-      // fails, flush's internal catch silently re-queues the chip, and a
-      // conditional notice would leave the user with zero feedback.
-      if (!isBusyFor(sid)) flushQueued(sid);
+      if (state.activeSessionId === sid) void context.refreshActiveMode();
       return false;
     }
+    runSyncOnSession(sid, function () {
+      addSystemItem("⚠️ " + bt("interruptQueuedFailed"));
+    });
+    notify();
+    // If the turn ended inside the wait window, its chat:done flush
+    // already yielded — compensate once to prevent a hanging chip. The
+    // notice is unconditional: the compensating flush retries
+    // asynchronously and its outcome is unknown now — if the retry also
+    // fails, flush's internal catch silently re-queues the chip, and a
+    // conditional notice would leave the user with zero feedback.
+    if (!isBusyFor(sid)) flushQueued(sid);
+    return false;
   }
 
   async function cancelGeneration() {
