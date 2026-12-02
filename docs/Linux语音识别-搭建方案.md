@@ -24,7 +24,7 @@ Linux 上语音输入要过三关，前两关是代码、第三关是引擎：
 - 引擎二进制 `sense-voice-main` 仅 ~420KB；模型按量化档 174MB(q4_k) / 292MB(q8_0)
 - CLI：`sense-voice-main -m 模型.gguf 音频.wav -t 4 -l auto -itn`（`-t 4` 指定线程数，与 shim 实际调用一致；线程参数可选）
 
-`pinvou-asr`（团队中间层）期望的后端是 `-m -a --vad`，与 SenseVoice.cpp 的 `-m -f`
+`pinvou-asr`（团队中间层，未随本开源仓发布）期望的后端是 `-m -a --vad`，与 SenseVoice.cpp 的 `-m -f`
 **参数不同**（是两个引擎），所以这里走 **shim** 适配，而非直接让 pinvou-asr 调它。
 
 ### shim 做的三件事（`pinvou3-app/src-tauri/resources/platforms/linux/asr/pinvou3-asr-shim.py`）
