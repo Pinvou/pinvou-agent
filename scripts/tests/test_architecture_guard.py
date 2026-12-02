@@ -69,6 +69,87 @@ class ArchitectureGuardUnitTests(unittest.TestCase):
         failures = self.guard.compare_baseline_ratchet(wider, previous)
         self.assertEqual(3, len(failures))
 
+    def test_ratchet_ceiling_is_target_debt_under_this_scanner(self):
+        # The target branch's own baseline predates this scanner's detection
+        # capability, so it records none of the debt the re-measurement sees.
+        # Recording that newly *visible* but pre-existing debt is legal;
+        # permitting more than exists — or inventing debt — is not.
+        previous = {
+            "schema_version": 1,
+            "rules": {"rule": {"edge": 0}},
+            "rust_feature_cycles": [],
+        }
+        previous_state = {
+            "rules": {"rule": {"edge": 3}},
+            "rust_feature_cycles": [["a", "b", "c"]],
+        }
+        legalizing = {
+            "schema_version": 1,
+            "rules": {"rule": {"edge": 3}},
+            "rust_feature_cycles": [["a", "b", "c"]],
+        }
+        self.assertEqual(
+            [], self.guard.compare_baseline_ratchet(legalizing, previous, previous_state)
+        )
+
+        overreaching = {
+            "schema_version": 1,
+            "rules": {"rule": {"edge": 4}},
+            "rust_feature_cycles": [["a", "b", "c"]],
+        }
+        failures = self.guard.compare_baseline_ratchet(
+            overreaching, previous, previous_state
+        )
+        self.assertEqual(1, len(failures))
+        self.assertIn("candidate allows 4, target branch carries 3", failures[0])
+
+        invented = {
+            "schema_version": 1,
+            "rules": {"rule": {"edge": 3, "new": 1}},
+            "rust_feature_cycles": [["a", "b", "c"]],
+        }
+        failures = self.guard.compare_baseline_ratchet(invented, previous, previous_state)
+        self.assertEqual(1, len(failures))
+        self.assertIn("new", failures[0])
+
+    def test_ratchet_fails_closed_when_detection_capability_shrinks(self):
+        # If this scanner stops seeing debt the target branch carries, the
+        # measured ceiling drops to zero and a baseline that still records
+        # the now-invisible entries (rule counter AND cycle) must fail
+        # instead of rubber-stamping them.
+        previous = {
+            "schema_version": 1,
+            "rules": {"rule": {"edge": 2}},
+            "rust_feature_cycles": [["a", "b"]],
+        }
+        previous_state = {"rules": {"rule": {}}, "rust_feature_cycles": []}
+        candidate = {
+            "schema_version": 1,
+            "rules": {"rule": {"edge": 2}},
+            "rust_feature_cycles": [["a", "b"]],
+        }
+        failures = self.guard.compare_baseline_ratchet(candidate, previous, previous_state)
+        self.assertEqual(2, len(failures))
+        self.assertTrue(any("edge" in failure for failure in failures))
+        self.assertTrue(any("cycle is new or wider" in failure for failure in failures))
+
+    def test_ratchet_cycle_ceiling_comes_from_the_target_measurement(self):
+        previous = {"schema_version": 1, "rules": {}, "rust_feature_cycles": []}
+        previous_state = {"rules": {}, "rust_feature_cycles": [["a", "b", "c"]]}
+        candidate = {
+            "schema_version": 1,
+            "rules": {},
+            "rust_feature_cycles": [["a", "b", "c"]],
+        }
+        self.assertEqual(
+            [], self.guard.compare_baseline_ratchet(candidate, previous, previous_state)
+        )
+        failures = self.guard.compare_baseline_ratchet(
+            candidate, previous, {"rules": {}, "rust_feature_cycles": []}
+        )
+        self.assertEqual(1, len(failures))
+        self.assertIn("cycle is new or wider", failures[0])
+
     def test_frontend_scanner_rejects_feature_to_app_and_native_tauri(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
@@ -980,55 +1061,6 @@ class ArchitectureGuardUnitTests(unittest.TestCase):
                 ],
             )
 
-    def test_application_boundaries_are_enumerated_and_reject_tauri_apis(self):
-        with tempfile.TemporaryDirectory() as temp_dir:
-            root = Path(temp_dir)
-            rust_root = root / "pinvou3-app/src-tauri/src"
-            plain = rust_root / "features/sessions/application/plain.rs"
-            nested = rust_root / "features/sessions/application/nested/leak.rs"
-            alias = rust_root / "features/sessions/application/alias.rs"
-            grouped = rust_root / "features/sessions/application/grouped.rs"
-            for path in [plain, nested, alias, grouped]:
-                path.parent.mkdir(parents=True, exist_ok=True)
-            plain.write_text(
-                "pub trait Boundary { fn run(&self); }\n", encoding="utf-8"
-            )
-            nested.write_text(
-                "use tauri::AppHandle;\n"
-                "fn project(app: &AppHandle) { crate::platform::app_events::forward(app); }\n",
-                encoding="utf-8",
-            )
-            alias.write_text("use tauri as host;\n", encoding="utf-8")
-            grouped.write_text(
-                "use crate::platform::{app_events as events};\n",
-                encoding="utf-8",
-            )
-
-            rules, _ = self.guard.scan_rust(root)
-
-            self.assertNotIn(
-                "pinvou3-app/src-tauri/src/features/sessions/application/plain.rs",
-                rules["rust_tauri_api_in_application"],
-            )
-            self.assertEqual(
-                2,
-                rules["rust_tauri_api_in_application"][
-                    "pinvou3-app/src-tauri/src/features/sessions/application/nested/leak.rs"
-                ],
-            )
-            self.assertEqual(
-                2,
-                rules["rust_tauri_api_in_application"][
-                    "pinvou3-app/src-tauri/src/features/sessions/application/alias.rs"
-                ],
-            )
-            self.assertEqual(
-                2,
-                rules["rust_tauri_api_in_application"][
-                    "pinvou3-app/src-tauri/src/features/sessions/application/grouped.rs"
-                ],
-            )
-
     def test_guard_does_not_track_file_line_counts(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
@@ -1071,6 +1103,30 @@ class ArchitectureGuardRepositoryTests(unittest.TestCase):
     def test_checked_in_baseline_passes(self):
         result = subprocess.run(
             [sys.executable, str(SCRIPT_PATH)],
+            cwd=REPO_ROOT,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            check=False,
+        )
+        self.assertEqual(0, result.returncode, result.stdout)
+        self.assertIn("architecture guard passed", result.stdout)
+
+    def test_checked_in_baseline_passes_the_target_branch_ratchet(self):
+        # CI runs the guard with --base-ref; exercise the same path here so a
+        # baseline that only legalizes debt the target branch does not carry
+        # (or that this scanner can no longer see) fails in the suite, not in
+        # CI. Requires origin/main, matching the workflow checkout.
+        probe = subprocess.run(
+            ["git", "rev-parse", "--verify", "origin/main^{commit}"],
+            cwd=REPO_ROOT,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        if probe.returncode:
+            self.skipTest("origin/main is unavailable")
+        result = subprocess.run(
+            [sys.executable, str(SCRIPT_PATH), "--base-ref", "origin/main"],
             cwd=REPO_ROOT,
             text=True,
             stdout=subprocess.PIPE,

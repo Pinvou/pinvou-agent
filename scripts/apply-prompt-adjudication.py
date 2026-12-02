@@ -129,8 +129,14 @@ def apply(rows, annotations, include_semantic_checks=False, archive_run_id=None)
             # 输出行携带声明的档案身份：下游汇总/配对按 run_id 归属。
             row["run_id"] = archive_run_id
         adjudication_names = ("packet_id", "note", "reviewer", "run_id")
-        row["adjudication"] = {name: (annotation[name] if name != "run_id" and name in annotation
-                                      else annotation.get(name, archive_run_id))
+        # 出处字段缺一即失败（与 boolean 同风格响亮拒绝）：packet_id/note/
+        # reviewer 是裁决的溯源身份，静默回填 archive_run_id 会让下游无法
+        # 区分「真字段」与「档案绑定兜底」。
+        missing = [name for name in ("packet_id", "note", "reviewer")
+                   if name not in annotation]
+        if missing:
+            raise ValueError(f"adjudication is missing provenance fields: {missing}")
+        row["adjudication"] = {name: annotation.get(name, archive_run_id)
                                for name in adjudication_names}
         row["adjudication_version"] = ("uniform-corrections-plus-semantic-v1" if include_semantic_checks
                                        else "uniform-objective-corrections-v1")

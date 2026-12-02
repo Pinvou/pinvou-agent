@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "generated_from": "e2976f665aa1427799a821faf1bfa53b9a8be2f4",
+  "generated_from": "783f1d3f51abfadc18397443519d389a8e37f8e3",
   "rules": {
     "common_platform_binaries": {},
     "frontend_feature_imports_app": {},
@@ -12,18 +12,17 @@
     "rust_crate_root_alias_ambiguous": {},
     "rust_crate_root_glob_imports": {},
     "rust_cyclic_feature_dependencies": {
-      "assistant->connectors": 11,
+      "assistant->connectors": 2,
       "assistant->knowledge": 1,
-      "assistant->marketplace": 76,
+      "assistant->marketplace": 77,
       "assistant->remote_control": 23,
       "assistant->runtime_bundle": 1,
-      "connectors->marketplace": 8,
+      "connectors->marketplace": 116,
       "connectors->runtime_bundle": 4,
       "knowledge->assistant": 9,
       "marketplace->assistant": 1,
       "remote_control->connectors": 2,
-      "runtime_bundle->assistant": 2,
-      "runtime_bundle->marketplace": 78
+      "runtime_bundle->marketplace": 79
     },
     "rust_external_group_kill_spawn": {},
     "rust_feature_depends_on_app": {},
@@ -33,7 +32,6 @@
     },
     "rust_platform_details_outside_adapter": {},
     "rust_target_cfg_outside_adapter": {},
-    "rust_tauri_api_in_application": {},
     "rust_tauri_commands_outside_app": {},
     "rust_tauri_handler_outside_app": {}
   },

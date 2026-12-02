@@ -99,6 +99,36 @@ def _write(path: Path, text: str) -> None:
     path.write_text(text, encoding="utf-8")
 
 
+class RealTreeRequiredPinResolutionTests(unittest.TestCase):
+    """Every fixture in this suite re-points MANIFEST at a synthetic crate, so
+    nothing here validated REQUIRED_PINS against the tree the guard actually
+    gates — the gap that let a port ship nine pins pointing at a module
+    layout this repo does not have (review #936 round 1). Resolve the
+    checked-in pin list against the real lib module graph."""
+
+    def test_every_required_pin_resolves_in_the_real_tree(self):
+        # guard.MANIFEST was never patched here, so _scan_graph walks the
+        # real pinvou3-app/src-tauri/src graph this guard gates in CI.
+        # SCRIPT is <root>/scripts/test-registry-guard.py, so the repo root
+        # is parents[1].
+        lib_rs = SCRIPT.parents[1] / "pinvou3-app" / "src-tauri" / "src" / "lib.rs"
+        if not lib_rs.is_file():
+            self.skipTest("pinvou3-app/src-tauri/src/lib.rs is unavailable")
+        by_path, unattributable, attributable = guard._scan_graph()
+        missing = [pin for pin in guard.REQUIRED_PINS if pin not in attributable]
+        self.assertEqual(
+            [], missing, "pins without an attributed test fn in the real lib graph"
+        )
+        ignored = [pin for pin in guard.REQUIRED_PINS if pin in by_path]
+        self.assertEqual([], ignored, "pins silenced by #[ignore] in the real tree")
+        # `unattributable` is the fail-closed net for files the lexer cannot
+        # parse; a pin landing there must fail loudly, never pass silently.
+        unmodellable = [
+            pin for pin in guard.REQUIRED_PINS if pin.rsplit("::", 1)[-1] in unattributable
+        ]
+        self.assertEqual([], unmodellable)
+
+
 class GuardFixture(unittest.TestCase):
     """Builds a synthetic src-tauri crate tree and points the guard's
     MANIFEST at it, so the scanner and pin attribution run without cargo."""

@@ -112,11 +112,9 @@ fingerprints=(
   "T1|输出预算导出覆盖真实组合结果       |CodeWhale/crates/tui/src/core/engine/context.rs|route_effective_max_output_tokens_matches_the_transport_composition"
   "T1|Terminal error producer is explicit|CodeWhale/crates/tui/src/core/events.rs|pub enum TurnErrorSource"
   "T1|Chosen failure owns its provenance|CodeWhale/crates/tui/src/core/engine/turn_loop.rs|struct TurnFailure"
-  "T1|宿主单 execution-root 显式配置     |pinvou3-app/src-tauri/src/features/assistant/platform/bridge.rs|workspace_roots: _, // host exposes one execution root"
-  "T1|宿主同步使用当前会话冻结根集合    |pinvou3-app/src-tauri/src/features/assistant/engine.rs|sync_session_workspace_roots(&session_id,"
-  "T1|宿主同步保持非辅助会话完整根回归  |pinvou3-app/src-tauri/src/features/assistant/engine.rs|fn session_sync_root_selection_preserves_the_frozen_non_aux_keychain()"
-  "T1|宿主同步拒绝辅助会话附件根回归    |pinvou3-app/src-tauri/src/features/assistant/engine.rs|fn session_sync_root_selection_never_resolves_aux_keychains()"
-  "T1|宿主配置不纳 ledger 行为回归      |pinvou3-app/src-tauri/src/features/assistant/platform/bridge.rs|fn forkguard_engine_config_keeps_only_execution_root()"
+  # The host-side execution-root pins (bridge.rs/engine.rs workspace_roots
+  # sync + redaction regressions) ride with the sync part that lands the
+  # host feature; the open tree only carries the CodeWhale-side half below.
   "T1|空根/多根 SyncSession 线协议回归   |CodeWhale/crates/protocol/src/op.rs|fn sync_session_workspace_roots_ride_the_wire_only_when_present()"
   "T1|真实 Session 同步替换根集合回归    |CodeWhale/crates/tui/src/core/engine/tests.rs|async fn sync_session_replaces_workspace_roots_for_the_next_turn()"
   "T2|单 primary 根退化与去重回归       |CodeWhale/crates/core/src/lib.rs|fn normalize_workspace_roots_puts_cwd_first_and_dedups()"
@@ -125,7 +123,6 @@ fingerprints=(
   "T2|文件系统 super-root 不授可写权限   |CodeWhale/crates/tui/src/sandbox/policy.rs|fn workspace_write_drops_a_root_that_canonicalizes_to_the_filesystem_root()"
   "T2|单根缺失路径与 symlink cwd 判定    |CodeWhale/crates/tui/src/core/engine/tests.rs|fn exec_judged_cwd_resolves_absent_interior_behind_symlink()"
   "T1|Web 逐附加根复用既有路径脱敏       |pinvou3-app/src-tauri/src/app/commands/codex.rs|*root = std::path::PathBuf::from(redact_workspace_path_for_web(&root.to_string_lossy()));"
-  "T1|Unix/Windows 实际 Web JSON 脱敏回归|pinvou3-app/src-tauri/src/app/commands/codex.rs|fn forkguard_web_session_projection_redacts_attached_roots_and_keeps_native_metadata()"
   "T1|同模型请求保留宿主冻结限制回归     |CodeWhale/crates/tui/src/client.rs|fn model_aware_same_model_request_keeps_host_declared_route_limits()"
   "T1|同模型重绑定保留宿主冻结限制回归   |CodeWhale/crates/tui/src/client.rs|fn rebinding_the_same_model_keeps_host_declared_route_limits()"
   "T1|同模型真实生产请求使用冻结路由限制 |CodeWhale/crates/tui/src/client.rs|if request.model.trim() == self.default_model {"
@@ -186,6 +183,11 @@ fingerprints=(
   # 指纹钉住各自的结果式行为回归（父仓随 gitlink 批次一并登记）。
   "T2|完整输出在 fanout 前保留|CodeWhale/crates/tui/src/core/engine/output_recovery_tests.rs|fn forkguard_turn_loop_serial_preserves_output_before_fanout"
   "T2|Web 正文在 header 重响应中存活|CodeWhale/crates/tui/src/core/engine/tests.rs|fn forkguard_web_body_and_json_fields_survive_header_padding"
+  # 2026-10-28 批次：#114 为流式工具入参引入 suffix-only 复用——仅在未完成字符串不可修复且所选 raw
+  # 段字节范围不变时复用上次解析结果，其余输入仍走 dispatch::parse_tool_input；无模型可见文案、
+  # 无公开签名变更。指纹钉模块意图与交错工具的端到端回归。
+  "T2|流式工具入参 suffix-only 复用模块     |CodeWhale/crates/tui/src/core/engine/partial_input.rs|Suffix-only proof for the existing per-delta tool-input parser"
+  "T2|流式入参复用保持完整参数与历史回归   |CodeWhale/crates/tui/tests/integration/partial_input_engine.rs|async fn partial_input_engine_interleaved_tools_keep_complete_arguments_and_history"
   "T1|wait timeout 别名保持可解析|CodeWhale/crates/tui/src/tools/subagent/tests.rs|fn wait_timeout_alias_stays_parse_accepted"
   "T1|settled 后会话名释放|CodeWhale/crates/tui/src/tools/subagent/tests.rs|fn spawn_session_name_released_once_same_session_holder_settles"
   "T2|Unix shell guidance preservation test|CodeWhale/crates/tui/src/tools/shell/guidance.rs|fn shell_guidance_preserves_unix_shell_contracts"
@@ -332,6 +334,9 @@ fingerprints=(
   "T3|sync 结果提示激活回归               |CodeWhale/crates/tui/src/tools/mcp_registry.rs|fn forkguard_registry_first_prompt_teaches_start_tool_activation"
   "T3|worker 不将 schema 回执当作记录证据|CodeWhale/crates/tui/src/tools/subagent/mod.rs|a schema receipt is not transcript evidence"
   "T3|worker 记录激活提示回归             |CodeWhale/crates/tui/src/tools/subagent/tests.rs|fn forkguard_worker_record_hints_teach_handle_read_activation"
+  # #125：宿主过滤掉发现工具时父级 deferred 工具仍按名可达（技能升级的
+  # 孪生回归已在上文 T3 块登记，此处保留 deferred 可达性这半边）。
+  "T3|父级 deferred 工具无需发现即可达回归  |CodeWhale/crates/tui/src/core/engine/tests.rs|fn forkguard_parent_deferred_tools_remain_reachable_without_discovery"
   "T3|目标续轮直呼兜底                   |CodeWhale/crates/tui/src/prompts/text.rs|call \`update_goal\` directly anyway"
   "T3|父上下文提示直呼兜底                |CodeWhale/crates/tui/src/core/engine/context.rs|Use \`handle_read\` on \`transcript_handle\` for bounded transcript slices"
   "T3|fetch 溢出证据可取回标记            |CodeWhale/crates/tui/src/tools/fetch_url.rs|\"evidence_available\": true,"

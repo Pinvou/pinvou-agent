@@ -124,10 +124,8 @@ if [[ -n "$TRANSITION_BASELINE" ]]; then
   exit 0
 fi
 
-if [[ "$branch_target" != "$gitlink" ]]; then
-  echo "错误：收口校验要求公开维护分支与父仓 gitlink 相等" >&2
-  exit 1
-fi
+# （branch == gitlink 在上方 L109 已硬失败，此处无需重复检查——收口期
+# 之外的路径必然满足 branch == gitlink。）
 
 if [[ "$tag_target" != "$gitlink" ]]; then
   echo "错误：${PINVOU_CODEWHALE_TAG} 解引用为 ${tag_target:-<不存在>}，父仓 gitlink 为 $gitlink" >&2

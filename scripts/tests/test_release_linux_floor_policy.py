@@ -214,6 +214,13 @@ class ReleaseLinuxFloorPolicyTests(unittest.TestCase):
         self.assertIn('amd64|arm64) glibc_floor="${glibc_floor:-2.35}" ;;', source)
         self.assertIn('loongarch64) glibc_floor="${glibc_floor:-2.38}" ;;', source)
         self.assertIn("check-linux-elf-policy.sh", source)
+        # Pre-extraction arch equality gate (r1 review: fail closed before
+        # dpkg-deb -x when the deb control field disagrees with the caller's
+        # expected arch; loong family spellings normalize).
+        self.assertIn('package_arch="$(dpkg-deb -f "$deb_path" Architecture)"', source)
+        self.assertIn('normalize_arch() { case "$1" in loongarch64) echo loong64 ;; *) echo "$1" ;; esac; }', source)
+        self.assertIn('[ "$(normalize_arch "$package_arch")" = "$(normalize_arch "$expected_arch")" ] || {', source)
+        self.assertIn('dpkg-deb -x "$deb_path" "$extract_dir"', source)
         policy = ELF_POLICY_SCRIPT.read_text(encoding="utf-8")
         self.assertIn('default_glibc_floor="2.35"', policy)
         self.assertIn('loongarch64) expected_machine="LoongArch";', policy)

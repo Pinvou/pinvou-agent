@@ -54,6 +54,18 @@ class ModelProxy:
     def __init__(self, cli, home_template, model_id, socket_path=None):
         config = json.loads((home_template / "settings.json").read_text(encoding="utf-8"))
         profile = next(p for p in config["advanced"]["saved_models"] if p["id"] == model_id)
+        # 稳定模型身份（resume 冻结用）：在 scrub/本地端点覆写之前从活设置
+        # 原始 profile 提取路由口径字段。绝不含凭据值（api_key/secret），
+        # 也绝不含每进程铸造的能力令牌——那些进指纹会让跨进程 resume 永远
+        # 失败，同时让指纹对真实上游漂移失明。
+        self.model_identity = {
+            "id": profile.get("id"),
+            "model": profile.get("model"),
+            "preset": profile.get("preset"),
+            "base_url": profile["base_url"].rstrip("/"),
+            "endpoint_mode": profile.get("endpoint_mode"),
+            "credential_ref": profile.get("credential_ref"),
+        }
         self._key = resolve_key(cli, home_template, model_id)
         self._capability = secrets.token_urlsafe(32)
         base_url = profile["base_url"].rstrip("/")
