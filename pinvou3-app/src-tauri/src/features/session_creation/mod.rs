@@ -507,11 +507,8 @@ impl SessionCreator for PoolCreator<'_> {
             }
             _ => None,
         };
-        let (model, model_id, _inherited_default_revision) = resolve_creation_model(
-            {
-                let (model, model_id) = self.pool.default_model_for_new_session();
-                (model, model_id, None)
-            },
+        let (model, model_id, inherited_default_revision) = resolve_creation_model(
+            self.pool.default_model_for_new_session_with_origin(),
             input.model_id.as_deref(),
         )?;
         let workspace = binding
@@ -519,7 +516,7 @@ impl SessionCreator for PoolCreator<'_> {
             .unwrap_or_else(|| self.pool.bridge.workspace.clone());
         let session = self
             .store
-            .create_new_inheriting_default(model, model_id, workspace, _inherited_default_revision)
+            .create_new_inheriting_default(model, model_id, workspace, inherited_default_revision)
             .map_err(|error| format!("create_new: {error:#}"))?;
         let id = session.metadata.id.clone();
         // Round-4 R2 / round-7 D: the work-lane default mirror (extracted
@@ -3750,18 +3747,20 @@ mod tests {
         let pool_source = include_str!("../assistant/engine_pool.rs");
         let restore_call = "self.restore_watcher_shield_if_marked(session_id).await;";
 
-        // The round-11 escape was a restore living in the cfg-gated
-        // benchmark send_user_message, i.e. compiled out of production
-        // builds. This tree's evolution lifted that gate: send_user_message
-        // is a production path (the product remote-turn adapter uses the
-        // same admitted append path) and converges on the reserved seam, so
-        // the gate must stay lifted and the restore must keep living in the
-        // production seams below — never relegated back behind a cfg.
+        // The round-11 escape was a shield restore living inside the
+        // cfg-gated benchmark send_user_message, i.e. compiled out of
+        // production builds. This tree keeps that send cfg-gated (production
+        // attended sends go through send_reserved_user_message /
+        // edit_last_turn_reserved, both pinned below), so the invariant is:
+        // the gated benchmark fn must not carry the restore — the restore
+        // keeps living only in the production seams.
+        let gated_send_start = pool_source
+            .find("#[cfg(any(feature = \"benchmark-hooks\", test))]\n    pub async fn send_user_message")
+            .expect("the cfg-gated benchmark send_user_message must exist");
+        let gated_send_body = &pool_source[gated_send_start..gated_send_start + 4000];
         assert!(
-            !pool_source.contains(
-                "#[cfg(any(feature = \"benchmark-hooks\", test))]\n    pub async fn send_user_message",
-            ),
-            "send_user_message is a production path in this tree; a cfg-gated send would reopen the round-11 escape"
+            !gated_send_body.contains(restore_call),
+            "the shield restore must not be relegated into the cfg-gated benchmark send (round-11 escape)"
         );
 
         // Both production attended seams call the restore, AFTER the

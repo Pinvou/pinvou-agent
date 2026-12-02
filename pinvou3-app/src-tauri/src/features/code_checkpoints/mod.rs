@@ -864,23 +864,39 @@ fn reap_stale_checkpoint_spills(checkpoints_dir: &Path) {
         return;
     };
     let now = SystemTime::now();
-    for entry in entries.flatten() {
-        let file_name = entry.file_name();
-        let name = file_name.to_string_lossy();
-        if !STALE_SPILL_PREFIXES
-            .iter()
-            .any(|prefix| name.starts_with(prefix))
-        {
-            continue;
-        }
-        let is_stale = entry
-            .metadata()
+    let is_stale = |path: &std::path::Path| -> bool {
+        path.metadata()
             .ok()
             .and_then(|metadata| metadata.modified().ok())
             .and_then(|modified| now.duration_since(modified).ok())
-            .is_some_and(|age| age > STALE_SPILL_AGE);
-        if is_stale {
-            let _ = fs::remove_file(entry.path());
+            .is_some_and(|age| age > STALE_SPILL_AGE)
+    };
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let name = file_name.to_string_lossy();
+        if STALE_SPILL_PREFIXES
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+        {
+            if is_stale(&entry.path()) {
+                let _ = fs::remove_file(entry.path());
+            }
+            continue;
+        }
+        // `restore-keeps/<undo.id>/`: crash-leftover plaintext secret copies
+        // staged for reinstatement (removed on the success and clean-failure
+        // paths — a hard kill between the two leaves them behind, and unlike
+        // every other transient artifact here they had no reaper). Same age
+        // rule sweeps the whole stale undo directory.
+        if name == RESTORE_KEEP_DIR {
+            let Ok(keeps) = fs::read_dir(entry.path()) else {
+                continue;
+            };
+            for keep in keeps.flatten() {
+                if is_stale(&keep.path()) {
+                    let _ = fs::remove_dir_all(keep.path());
+                }
+            }
         }
     }
 }

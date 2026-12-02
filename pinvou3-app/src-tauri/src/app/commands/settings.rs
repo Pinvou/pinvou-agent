@@ -389,75 +389,46 @@ fn effective_model_config_for_selection(
 }
 
 /// 展示层快照：从已绑定会话/默认引用的 bridge 解析 EffectiveModelConfig。
-/// 与发送路径（engine_pool 的 model_selection_required 门）同一判定：没有会话
-/// 绑定、typed 默认引用已被清空（schema≥1）时，发送会被拒绝，展示层必须如实
-/// 回空配置，而不是靠 active_model() 的列表首条回退继续报告一个不会真正生效
-/// 的模型（评审第 7 轮 P2：删除默认商店模型后“不自动另选”要在展示层成立）。
+/// 与发送路径同一判定——本树的发送在无会话绑定/typed 默认引用时按
+/// active_model()（列表首条）回退继续执行，所以展示层必须如实回显那条
+/// 真正会生效的模型，而不是渲染一个“发送已被拒绝”的空态（那是闭源树
+/// model_selection_required 门成立时的形态；本树未移植该门，见修复说明）。
+/// 若后续要移植发送门，必须与本快照同 PR 落地，二者不得再分叉。
 pub(super) fn effective_model_config_snapshot(
     bridge: &crate::features::assistant::platform::bridge::Pinvou3Bridge,
     env_api_key: bool,
-    mut env_overrides: Vec<String>,
+    env_overrides: Vec<String>,
     model_ref: Option<ModelSelectionRef>,
 ) -> EffectiveModelConfig {
-    let selection_required = bridge.session_model.is_none()
-        && bridge.prefs.model_selection_schema_version >= 1
-        && bridge.prefs.advanced.default_model_ref.is_none();
-    let effective = if selection_required {
-        None
-    } else {
-        bridge.effective_model_owned()
-    };
-    let preset = if selection_required {
-        ""
-    } else {
-        effective
-            .as_ref()
-            .map(|model| model.preset)
-            .unwrap_or_default()
-            .as_str()
-    };
+    let effective = bridge.effective_model_owned();
+    let preset = effective
+        .as_ref()
+        .map(|model| model.preset)
+        .unwrap_or_default()
+        .as_str();
     // 开源侧无后台托管凭据（无 Account Gateway）：是否要求用户 Key 完全由
     // bridge 的鉴权判定（provider + base_url）决定；未选中端点时没有
     // API-key 要求，恢复动作是先选模型。
-    let requires_user_api_key = !selection_required && bridge.api_key_required();
+    let requires_user_api_key = bridge.api_key_required();
     let declares_no_auth = bridge.effective_model_declares_no_auth();
-    if selection_required {
-        env_overrides.clear();
-    }
     EffectiveModelConfig {
         preset: preset.to_string(),
-        model: if selection_required {
-            String::new()
-        } else {
-            bridge.model()
-        },
-        base_url: if selection_required {
-            String::new()
-        } else {
-            bridge.base_url()
-        },
+        model: bridge.model(),
+        base_url: bridge.base_url(),
         api_key: String::new(),
-        credential_state: if selection_required {
-            CredentialState::Missing
-        } else {
-            credential_state_for_display(
-                env_api_key,
-                declares_no_auth,
-                effective
-                    .as_ref()
-                    .map(|model| model.credential_state)
-                    .unwrap_or(CredentialState::Missing),
-            )
-        },
+        credential_state: credential_state_for_display(
+            env_api_key,
+            declares_no_auth,
+            effective
+                .as_ref()
+                .map(|model| model.credential_state)
+                .unwrap_or(CredentialState::Missing),
+        ),
         has_secret: effective
             .as_ref()
             .map(|model| model.has_secret)
             .unwrap_or(false),
-        provider: if selection_required {
-            String::new()
-        } else {
-            bridge.provider()
-        },
+        provider: bridge.provider(),
         provider_kind: effective
             .as_ref()
             .and_then(|model| model.provider_kind.clone()),

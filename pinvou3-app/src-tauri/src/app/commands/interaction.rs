@@ -328,12 +328,13 @@ pub async fn accept_plan(
         super::multiagent::MatchSource(&plan_markdown),
     );
     // 接受计划是一条追加发送的用户消息:落在会话记录末尾,该下标作为在飞轮次的锚点。
-    let timing_turn_id = super::sessions::start_turn_anchored(
-        &store,
-        &session_id,
+    let timing_turn_id = super::sessions::start_turn_anchored_async(
+        store.inner().clone(),
+        session_id.clone(),
         |messages| Some(messages.len()),
         false,
-    );
+    )
+    .await;
     // 预约 epoch 冻结在 reserve 时刻(reserve 在登记之前,见上方 reserve_turn
     // 早退),紧跟登记绑定、不跨 await:未提交认领按同一 epoch 精确收口本条目,
     // 提交令牌也按同一 epoch 反向绑定(与 chat.rs / memory.rs 同一口径,
@@ -482,7 +483,7 @@ mod accept_plan_timing_tests {
         .map_or(body.len(), |offset| offset);
         let counted = crate::platform::test_support::comment_filtered(&body[..end]);
         let register_at = counted
-            .find("super::sessions::start_turn_anchored(")
+            .find("super::sessions::start_turn_anchored_async(")
             .expect("accept_plan must register through start_turn_anchored");
         let bind_at = counted[register_at..]
             .find("crate::features::assistant::timing::bind_turn_epoch(")
@@ -493,11 +494,16 @@ mod accept_plan_timing_tests {
                 .is_some(),
             "the binding must carry the frozen reservation epoch"
         );
-        let send_at = counted[register_at + bind_at..]
-            .find(".send_reserved_user_message(")
-            .expect("accept_plan must submit through the reserved send");
+        // Both offsets absolute: the register call spans several lines (the
+        // async variant awaits the blocking-pool transcript read), so a
+        // relative comparison would degenerate.
+        let bind_abs = register_at + bind_at;
+        let send_abs = bind_abs
+            + counted[bind_abs..]
+                .find(".send_reserved_user_message(")
+                .expect("accept_plan must submit through the reserved send");
         assert!(
-            bind_at < send_at,
+            register_at < bind_abs && bind_abs < send_abs,
             "the epoch binding must precede the reserved send (no await in between)"
         );
     }
