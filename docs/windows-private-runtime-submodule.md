@@ -26,8 +26,8 @@ private-runtimes/windows  -> 公开运行时仓库的确定 commit
 运行时仓库的 `payload/` 按组件保存资源。Poppler、Tesseract、ASR、7-Zip 分别使用一个
 确定性 ZIP；Python、Node.js、Pandoc、ONNX Runtime 继续使用各自的上游组件包；
 VC Runtime 保持独立文件。二进制不经过 Git LFS：init-submodule 以 `GIT_LFS_SKIP_SMUDGE=1`
-拉取元数据，实际载荷由发布流水线以 Release 附件形式挂到 `runtime-<commit>` tag 下，
-按 lock 中的 manifest SHA-256 锁定。
+拉取元数据，实际载荷以 Release 附件形式挂在 `runtime-<commit>` tag 下（该 Release 由人工发布，
+见下方步骤 5），并按 lock 中的 manifest SHA-256 锁定。
 
 `windows-runtime.manifest.json` 当前锁定 9 个仓库级资源，并额外记录四个组件 ZIP 内部
 112 个 7-Zip/Poppler/Tesseract/ASR 文件（2026-11 核验：7-Zip 5 + ASR 4 + Poppler 41 + Tesseract 62，按 gitlink `dcde8f01` manifest 计）的路径、大小和 SHA-256。staging 会先校验 ZIP，
@@ -87,7 +87,7 @@ npm --prefix pinvou3-app run runtime:windows:cache-key
 
 建议缓存 `pinvou3-app/src-tauri/target/windows-runtime`；`init-submodule.ps1` 把校验过的 Release 附件放入其中的
 `release-assets/` 子目录（按附件 SHA-256 键控，避免重复下载，且与 staging 缓存同目录、可整体缓存；`.git/modules/.../lfs/objects` 中的旧对象不再被
-读取），其余内容复用已验证、已展开的安装资源。完整源校验通过后会在 `target/windows-runtime/.verified-lock` 记录源校验元数据缓存：
+读取，v5 时代遗留的 `target/windows-runtime/lfs-storage/` 目录也不再被读取或自动清理，可安全手动删除），其余内容复用已验证、已展开的安装资源。完整源校验通过后会在 `target/windows-runtime/.verified-lock` 记录源校验元数据缓存：
 Stage 模式命中时只复核源文件大小，Validate 模式仍逐文件重新核对 SHA-256；复用 staging 前还会按 `.stage-manifest.json`（stagedFiles 信任锚）对全部
 会进入构建链路的展开文件重新核对路径、大小和 SHA-256，缓存内容发生缺失或修改时自动回退到原子 staging，重建前会对源文件重新
 执行完整校验。同一 `target/windows-runtime` 目录上的并发初始化与 staging 调用通过 `.resolver.lock` 串行化；等待方最多
@@ -179,9 +179,10 @@ cargo check
 2. 使用 `scripts/pack-component.ps1` 重新生成对应的确定性 ZIP；
 3. 执行 `scripts/update-manifest.ps1`；
 4. 提交并推送运行时仓库；
-5. 为该 commit 发布 `runtime-<commit>` Release 并附上 manifest 与全部组件资产——发布流水线
-   （`release-packages.yml` 的 `build-windows-x64`）会自动完成；手动验证等价物是创建同名 tag
-   的 Release 并按 manifest 逐一上传附件。缺这一步时，后续解析会在打包前明确失败（见下）；
+5. 为该 commit **人工**发布 `runtime-<commit>` Release 并附上 manifest 与全部组件资产——主仓库发布流水线
+   （`release-packages.yml`）只产出 CI artifact、绝不创建/推送 GitHub Release（见其文件头声明）,
+   这一步目前必须人工完成：创建同名 tag 的 Release 并按 manifest 逐一上传附件。
+   缺这一步时，后续解析会在打包前明确失败（见下）；
 6. 主仓库更新 submodule gitlink；
 7. 更新主仓库 lock 中的 commit 和 manifest SHA-256；
 8. 从干净 checkout 验证 staging 和安装包。
