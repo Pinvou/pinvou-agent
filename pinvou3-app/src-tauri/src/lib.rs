@@ -1134,7 +1134,7 @@ pub fn run() {
             // degraded-XWayland-session diagnostic is emitted here instead of
             // inside capabilities::current(), whose first call (builder
             // construction) runs before any logger exists.
-            crate::platform::capabilities::warn_if_global_shortcut_session_is_ambiguous();
+            crate::features::global_shortcut::warn_if_ambiguous_session();
             crate::platform::window_startup::arm_hidden_main_window_fallback(app.handle());
 
             // Linux webview(webkit2gtk)默认拒绝 getUserMedia,语音输入点麦克风会被拒。
@@ -2003,7 +2003,6 @@ pub fn run() {
             commands::artifacts::open_artifact_window,
             commands::pet::begin_detach_drag,
             commands::pet::set_pet_enabled,
-            commands::pet::get_pet_scale,
             commands::pet::set_pet_scale,
             commands::pet::set_pet_activity_visible,
             commands::pet::save_pet_position,

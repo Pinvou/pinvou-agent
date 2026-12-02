@@ -18,7 +18,6 @@ async_command_passthrough!(
     pet_domain,
     set_pet_enabled(enabled: bool, app: AppHandle) -> Result<(), String>
 );
-async_command_passthrough!(pet_domain, get_pet_scale() -> Result<f64, String>);
 async_command_passthrough!(
     pet_domain,
     set_pet_scale(
