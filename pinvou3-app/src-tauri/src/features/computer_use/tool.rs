@@ -2783,13 +2783,13 @@ fn execute_action(
 /// Safari is one — are served from /Applications, so no inbox location is
 /// claimed to be exclusive.
 const OPEN_LAUNCH_FORM_RULE: &str = "on macOS pass the FULL path to a .app bundle as \
-`program` (not just the app name — a bare name would be spawned as an executable and \
-fail; in-box apps live in /System/Applications, the system tools in \
-/System/Applications/Utilities, user-installed apps in /Applications, \
-e.g. /System/Applications/Calculator.app), and never pass the `open` launcher itself \
+`program` — e.g. /System/Applications/Calculator.app (not just the app name — a bare \
+name would be spawned as an executable and fail; in-box apps live in \
+/System/Applications, the system tools in /System/Applications/Utilities, \
+user-installed apps in /Applications), and never pass the `open` launcher itself \
 (its exit 0 says nothing about the app) or an executable inside a bundle such as a \
 Contents/MacOS binary (macOS kills inner executables with SIGKILL) — the tool rejects \
-both trap shapes up front";
+both trap shapes up front on macOS";
 
 #[async_trait]
 impl ToolSpec for ComputerUseTool {
