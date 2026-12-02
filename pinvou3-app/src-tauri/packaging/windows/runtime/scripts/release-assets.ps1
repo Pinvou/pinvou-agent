@@ -37,8 +37,10 @@ function Get-RuntimeReleaseProxy {
     # such entries still bypass, matching what the Git/Node transports accept.
     # The scheme class must be quantified, or only two-character schemes match
     # and "https://host" falls through to the ignored-entry warning below.
-    $entry = $entry -replace '^[A-Za-z][A-Za-z0-9+.-]+://', ''
-    if ($entry -match '^(?<host>\*?\.?[A-Za-z0-9_.-]+)(?::(?<port>[0-9]+))?$') {
+    # Strip into $bare and keep $entry raw, so the ignored-entry warning shows
+    # the literal text the operator configured instead of the stripped rest.
+    $bare = $entry -replace '^[A-Za-z][A-Za-z0-9+.-]+://', ''
+    if ($bare -match '^(?<host>\*?\.?[A-Za-z0-9_.-]+)(?::(?<port>[0-9]+))?$') {
       $hostName = $Matches['host'].TrimStart('*', '.')
       $scheme = 'https?://'
       $port = '(?::[0-9]+)?'
@@ -48,12 +50,12 @@ function Get-RuntimeReleaseProxy {
         elseif ($number -eq 80) { $scheme = 'http://'; $port = '(?::80)?' }
         else { $port = ':' + [Regex]::Escape($Matches['port']) }
       }
-      # Windows PowerShell 5.1 (System.Net.WebProxy) matches each bypass
-      # pattern against "<scheme>://<authority>[:port]" with no path, where a
-      # bare-authority pattern with a $ anchor already matches. pwsh 7 (.NET
-      # Core) appends the request path to that match string, so anchor only
-      # the scheme at the start and let the tail accept the path's first
-      # slash or end-of-string — one pattern, correct on both runtimes.
+      # Every shipped .NET generation (Framework, Core, modern) builds the
+      # System.Net.WebProxy bypass match string as "<scheme>://<host>[:port]"
+      # with no path, so a bare-authority $ anchor would already match on all
+      # of them. Keep the unanchored (?:/|$) tail anyway as belt-and-braces:
+      # it also matches should a future runtime ever match the full request
+      # URI, at no cost today.
       $bypass += '^' + $scheme + '(?:[^/:]+\.)*' + [Regex]::Escape($hostName) + $port + '(?:/|$)'
     } else {
       # Report instead of silently proxying an entry the operator asked to
@@ -180,6 +182,9 @@ function Sync-RuntimeReleaseAssets {
   param(
     [string]$RuntimeRoot, [string]$CacheRoot, $Lock, [string]$Commit,
     [switch]$OnnxOnly, [switch]$ForceDownload,
+    # Test seam only: a custom downloader skips the host allowlist by design;
+    # integrity stays fail-closed because every fetched byte is size+SHA-256
+    # re-verified before it enters the cache or the payload tree.
     [scriptblock]$Download = { param($Uri, $Destination, $ExpectedBytes) Write-RuntimeReleaseDownload -Uri $Uri -Destination $Destination -ExpectedBytes $ExpectedBytes }
   )
   if ($Commit -cnotmatch '^[a-f0-9]{40}$' -or [string]$Lock.source.commit -cne $Commit -or
