@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+const finishFixtures = require('./helpers/fixture-exit.cjs');
 /**
  * Scene entry cards + design workbench manual-toggle smoke (the replacement
  * entries after the design lane merged into work). Covers: the two-segment
@@ -15,11 +16,11 @@ const path = require('path');
 const { startUiTestServer } = require('./ui_test_server');
 
 function loadPuppeteer() {
-  try { return require('puppeteer-core'); } catch { /* fall through */ }
+  try { return require('./helpers/puppeteer-fixture.cjs'); } catch { /* fall through */ }
   const npx = path.join(os.homedir(), '.npm', '_npx');
   if (fs.existsSync(npx)) for (const d of fs.readdirSync(npx)) {
     const p = path.join(npx, d, 'node_modules', 'puppeteer-core');
-    if (fs.existsSync(p)) try { return require(p); } catch { /* next */ }
+    if (fs.existsSync(p)) try { return require('./helpers/browser-fixture.cjs').wrapNative(require(p)); } catch { /* next */ }
   }
   console.error('SKIP: 找不到 puppeteer-core');
   process.exit(2);
@@ -113,6 +114,7 @@ function injectSource() {
         case 'list_workspace_files': case 'get_session_persona_events': case 'get_session_pinvou_reviews': return Promise.resolve([]);
         case 'get_mode_state': return Promise.resolve({mode:'yolo',plan_phase:'none'});
         case 'get_active_persona': return Promise.resolve(null);
+        case 'detect_local_vllm_setup': return Promise.resolve({eligible:false});
         case 'list_marketplace_tools': return Promise.resolve(MARKET_TOOLS.map(function(item){ return Object.assign({}, item); }));
         case 'list_marketplace_skills': return Promise.resolve(MARKET_SKILLS.map(function(item){ return Object.assign({}, item); }));
         case 'install_marketplace_tool':
@@ -159,6 +161,11 @@ async function clickExactButton(page, text) {
 }
 
 (async () => {
+  // 97a5bb038a 后场景载荷正文头部/正文段携带机器来源标记（⟦pinvu:composer⟧，
+  // 单一来源见 shared/scene-attachment-prompt-copy.js；转写保留、展示侧剥离）。
+  // 载荷断言按显示语义剥标记后再比对，字面量不在此复制。
+  const { SCENE_COMPOSER_MARK } = await import('../src/shared/scene-attachment-prompt-copy.js');
+  const stripComposerMark = payload => String(payload || '').split(SCENE_COMPOSER_MARK).join('');
   const { url } = await startUiTestServer();
   const browser = await puppeteer.launch({ executablePath: CHROME, headless: 'new', args: ['--no-sandbox', '--disable-gpu', '--no-first-run'], userDataDir: PROFILE });
   const page = await browser.newPage();
@@ -366,8 +373,8 @@ async function clickExactButton(page, text) {
       personalSceneOnlyPayload &&
       personalSceneOnlyPayload.text === '运动' &&
       personalSceneOnlyPayload.scene === 'work:personal-workbench' &&
-      /个人数字工作台/.test(personalSceneOnlyPayload.payload || '') &&
-      /用户需求：\n运动/.test(personalSceneOnlyPayload.payload || '') &&
+      /个人数字工作台/.test(stripComposerMark(personalSceneOnlyPayload.payload)) &&
+      /用户需求：\n运动/.test(stripComposerMark(personalSceneOnlyPayload.payload)) &&
       !/个人数字工作台/.test(personalSceneOnlyPayload.userBubbleText || '') &&
       personalSceneOnlyPayload.textareaAfterSend === '',
     JSON.stringify({ personalWorkbenchState, personalSceneOnlyPayload }));
@@ -397,8 +404,8 @@ async function clickExactButton(page, text) {
     personalTemplateReplacedPayload &&
       personalTemplateReplacedPayload.text === longCustomWorkbenchPrompt &&
       personalTemplateReplacedPayload.scene === 'work:personal-workbench' &&
-      /个人数字工作台/.test(personalTemplateReplacedPayload.payload || '') &&
-      personalTemplateReplacedPayload.payload.includes(`用户需求：\n${longCustomWorkbenchPrompt}`) &&
+      /个人数字工作台/.test(stripComposerMark(personalTemplateReplacedPayload.payload)) &&
+      stripComposerMark(personalTemplateReplacedPayload.payload).includes(`用户需求：\n${longCustomWorkbenchPrompt}`) &&
       personalTemplateReplacedPayload.textareaAfterSend === '',
     JSON.stringify(personalTemplateReplacedPayload));
 
@@ -1369,10 +1376,10 @@ async function clickExactButton(page, text) {
   fs.rmSync(PROFILE, { recursive: true, force: true });
   const failed = results.filter(r => !r.pass).length;
   console.log(failed ? `\n❌ ${failed}/${results.length} FAILED` : `\n✅ ALL ${results.length} PASS`);
-  process.exit(failed ? 1 : 0);
+  finishFixtures(failed ? 1 : 0);
 // eslint-disable-next-line unicorn/prefer-top-level-await -- smoke script keeps its existing async main() structure
 })().catch(e => {
   try { fs.rmSync(PROFILE, { recursive: true, force: true }); } catch { /* profile dir already gone */ }
   console.error('FATAL', e.stack || e);
-  process.exit(1);
+  finishFixtures(1);
 });

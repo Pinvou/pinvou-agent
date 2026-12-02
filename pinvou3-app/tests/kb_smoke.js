@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+const finishFixtures = require('./helpers/fixture-exit.cjs');
 /**
  * 本地文件与知识库（KnowledgeView）e2e 渲染 probe — headless chromium + mock 全部 kb_* 命令。
  * 先切到一级「产出物」视图验证产物预览，再切统一「知识库」视图逐项验证：
@@ -11,11 +12,11 @@
 const fs = require('fs'), path = require('path'), os = require('os');
 const { startUiTestServer } = require('./ui_test_server');
 function loadPuppeteer() {
-  try { return require('puppeteer-core'); } catch { /* fall through */ }
+  try { return require('./helpers/puppeteer-fixture.cjs'); } catch { /* fall through */ }
   const npx = path.join(os.homedir(), '.npm', '_npx');
   if (fs.existsSync(npx)) for (const d of fs.readdirSync(npx)) {
     const p = path.join(npx, d, 'node_modules', 'puppeteer-core');
-    if (fs.existsSync(p)) { try { return require(p); } catch { /* next */ } }
+    if (fs.existsSync(p)) { try { return require('./helpers/browser-fixture.cjs').wrapNative(require(p)); } catch { /* fall through */ } }
   }
   console.error('SKIP: 找不到 puppeteer-core'); process.exit(2);
 }
@@ -78,10 +79,12 @@ function injectSource() {
         case 'list_marketplace_tools': return Promise.resolve([]);
         case 'get_mode_state': return Promise.resolve({mode:'yolo',plan_phase:'none'});
         case 'get_active_persona': return Promise.resolve(null);
-        // The command returns DeliverableIndex { rows, skipped }: the panel
-        // renders rows and must surface skipped as a partial-result notice.
-        case 'list_deliverable_index_v2':
-        case 'list_deliverable_index': return Promise.resolve({rows: OUTPUTS, skipped: []});
+        // v2 returns DeliverableIndex { rows, skipped }: the panel renders
+        // rows and surfaces skipped as a partial-result notice. The legacy
+        // command keeps the bare-array contract the artifacts facade
+        // (bridge.artifacts.listDeliverableIndex) negotiates on desktop.
+        case 'list_deliverable_index_v2': return Promise.resolve({rows: OUTPUTS, skipped: []});
+        case 'list_deliverable_index': return Promise.resolve(OUTPUTS);
         // ---- kb_* ----
         case 'kb_scan_status': return Promise.resolve({running:false,phase:'done',scanned:1248});
         case 'kb_stats': return Promise.resolve({totalFiles:1248,totalBytes:9e9});
@@ -1734,6 +1737,6 @@ async function chooseRemoteUploadSource(page, testId) {
   await browser.close();
   const failed = results.filter(r => !r.pass).length;
   console.log(failed ? `\n❌ ${failed}/${results.length} FAILED` : `\n✅ ALL ${results.length} PASS`);
-  process.exit(failed ? 1 : 0);
-// eslint-disable-next-line unicorn/prefer-top-level-await -- smoke script keeps its existing async main() structure
-})().catch(e => { console.error('FATAL', e.message); process.exit(1); });
+  finishFixtures(failed ? 1 : 0);
+// eslint-disable-next-line unicorn/prefer-top-level-await -- CommonJS 脚本直跑（package.json 无 type:module），无法使用顶层 await；catch 兜底承担清理与退出码语义
+})().catch(e => { console.error('FATAL', e.message); finishFixtures(1); });

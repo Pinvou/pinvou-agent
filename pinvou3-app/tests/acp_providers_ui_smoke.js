@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+const finishFixtures = require('./helpers/fixture-exit.cjs');
 /**
  * ACP Provider（第三方中转）管理 UI smoke：加载真实 Vite dist，mock TauriBridge，
  * 点击真实 React UI。覆盖设置页 模型 →「ACP 管理」子页：标签页、新增/保存、
@@ -10,13 +11,13 @@ const path = require('path');
 const { startUiTestServer } = require('./ui_test_server');
 
 function loadPuppeteer() {
-  try { return require('puppeteer-core'); } catch { /* fall through */ }
+  try { return require('./helpers/puppeteer-fixture.cjs'); } catch { /* fall through */ }
   const npx = path.join(os.homedir(), '.npm', '_npx');
   if (fs.existsSync(npx)) {
     for (const directory of fs.readdirSync(npx)) {
       const candidate = path.join(npx, directory, 'node_modules', 'puppeteer-core');
       if (fs.existsSync(candidate)) {
-        try { return require(candidate); } catch { /* try next */ }
+        try { return require('./helpers/browser-fixture.cjs').wrapNative(require(candidate)); } catch { /* try next */ }
       }
     }
   }
@@ -674,11 +675,7 @@ async function clickSettingsSection(page, label) {
     const el = document.querySelector('[data-testid="acp-providers-effective"]');
     if (!el) return false;
     const values = [...el.querySelectorAll('.font-mono')].map(span => (span.textContent || '').trim());
-    // CodeQL js/incomplete-url-substring-sanitization treats includes(url) as a prefix/substring
-    // containment check; the some(===) exact-equality form does not trigger it (same fix as b27788bbb for ui_smoke).
-    return values.includes('gpt-5.2')
-      // eslint-disable-next-line unicorn/prefer-includes -- exact-equality assertion; avoids a CodeQL false positive
-      && values.some(value => value === 'https://api.example.com/v1');
+    return values.includes('gpt-5.2') && values.includes('https://api.example.com/v1');
   }));
   rec('⑨.2 env 覆盖时徽标降格', await page.evaluate(() => {
     const section = document.querySelector('[data-testid="acp-providers-section"]');
@@ -689,9 +686,7 @@ async function clickSettingsSection(page, label) {
     if (!el) return false;
     // URL 明文可见；凭据只显示「已设置」掩码，值不得出现
     const values = [...el.querySelectorAll('.font-mono')].map(span => (span.textContent || '').trim());
-    // The some(===) exact-equality form does not trip CodeQL's URL substring check (see the ⑨.1 comment above).
-    // eslint-disable-next-line unicorn/prefer-includes -- exact-equality assertion; avoids a CodeQL false positive
-    return values.some(value => value === 'https://env-override.example.com')
+    return values.includes('https://env-override.example.com')
       && (el.textContent || '').includes('已设置（值已隐藏）');
   }));
 
@@ -886,12 +881,12 @@ async function clickSettingsSection(page, label) {
   const failed = results.filter(result => !result.pass);
   if (failed.length) {
     console.error(`ACP providers UI smoke FAILED: ${failed.length}/${results.length}`);
-    process.exit(1);
+    finishFixtures(1);
   }
   console.log('ACP providers UI smoke passed');
-  process.exit(0);
-// eslint-disable-next-line unicorn/prefer-top-level-await -- the smoke script already has an async main() structure
+  finishFixtures(0);
+// eslint-disable-next-line unicorn/prefer-top-level-await -- CommonJS 脚本直跑（package.json 无 type:module），无法使用顶层 await；catch 兜底承担清理与退出码语义
 })().catch(async error => {
   console.error('ACP providers UI smoke crashed:', error);
-  process.exit(1);
+  finishFixtures(1);
 });

@@ -5,8 +5,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import react from '@vitejs/plugin-react';
-import * as puppeteer from 'puppeteer-core';
-import { createServer } from 'vite';
+import * as puppeteer from './helpers/puppeteer-fixture.mjs';
+import { createServer } from './helpers/vite-fixture.mjs';
 
 const appRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const chrome = process.env.CHROME || [
@@ -21,7 +21,7 @@ const chrome = process.env.CHROME || [
 ].find(candidate => fs.existsSync(candidate));
 
 if (!chrome) {
-  console.error('SKIP: chromium/chrome not found; set env CHROME=/path/to/chromium');
+  console.error('SKIP: 未找到 chromium/chrome，可用 env CHROME=/path/to/chromium 指定');
   process.exit(2);
 }
 

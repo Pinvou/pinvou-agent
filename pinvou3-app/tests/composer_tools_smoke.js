@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+const finishFixtures = require('./helpers/fixture-exit.cjs');
 /**
  * 输入框工具菜单 smoke：验证独立“技能”按钮已消失，技能合并进“工具”菜单。
  * 依赖先运行 `npm run build:ui`。
@@ -7,11 +8,11 @@ const fs = require('fs'), path = require('path'), os = require('os');
 const { startUiTestServer } = require('./ui_test_server');
 
 function loadPuppeteer() {
-  try { return require('puppeteer-core'); } catch { /* fall through */ }
+  try { return require('./helpers/puppeteer-fixture.cjs'); } catch { /* fall through */ }
   const npx = path.join(os.homedir(), '.npm', '_npx');
   if (fs.existsSync(npx)) for (const d of fs.readdirSync(npx)) {
     const p = path.join(npx, d, 'node_modules', 'puppeteer-core');
-    if (fs.existsSync(p)) try { return require(p); } catch { /* next */ }
+    if (fs.existsSync(p)) try { return require('./helpers/browser-fixture.cjs').wrapNative(require(p)); } catch { /* next */ }
   }
   console.error('SKIP: 找不到 puppeteer-core');
   process.exit(2);
@@ -78,6 +79,7 @@ function injectSource() {
         case 'get_bundle_visibility': return Promise.resolve(state.disabledSkills);
         case 'set_bundle_visibility': state.disabledSkills=(args&&args.skillIds)||[]; return Promise.resolve(null);
         case 'feishu_skills_state': case 'wecom_skills_state': case 'dingtalk_skills_state': case 'tmeet_skills_state': return Promise.resolve({connected:false,enabled:true});
+        case 'eip_status': case 'zhidao_status': return Promise.resolve({connected:false});
         default: return Promise.resolve(null);
       }
     }
@@ -189,10 +191,10 @@ const sleep = ms => new Promise(r => { setTimeout(r, ms); });
   fs.rmSync(PROFILE, { recursive: true, force: true });
   const failed = results.filter(r => !r.pass).length;
   console.log(failed ? `\n❌ ${failed}/${results.length} FAILED` : `\n✅ ALL ${results.length} PASS`);
-  process.exit(failed ? 1 : 0);
-// eslint-disable-next-line unicorn/prefer-top-level-await -- smoke script keeps its existing async main() structure
+  finishFixtures(failed ? 1 : 0);
+// eslint-disable-next-line unicorn/prefer-top-level-await -- CommonJS 脚本直跑（package.json 无 type:module），无法使用顶层 await；catch 兜底承担清理与退出码语义
 })().catch(e => {
-  try { fs.rmSync(PROFILE, { recursive: true, force: true }); } catch { /* profile dir already gone */ }
+  try { fs.rmSync(PROFILE, { recursive: true, force: true }); } catch { /* ignore */ }
   console.error('FATAL', e.stack || e);
-  process.exit(1);
+  finishFixtures(1);
 });

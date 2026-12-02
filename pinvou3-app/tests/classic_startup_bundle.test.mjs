@@ -213,4 +213,3 @@ test('classic bundle grouping preserves order and the byte budget', () => {
   }
   assert.equal(groupMinifiedSources([], 100).length, 0, 'no sources means no bundles');
 });
-

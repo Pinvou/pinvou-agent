@@ -77,6 +77,8 @@ vm.runInContext(
   assert.notStrictEqual(voiceInputEnd, -1, "startVoiceInput boundary must exist");
 
   const guardContext = {
+    abandonCompletedVoiceResult() {},
+    getVoiceOperationId() { return null; },
     activeVoiceInput: null,
     invokes: [],
     notifyCount: 0,
@@ -98,9 +100,8 @@ vm.runInContext(
     // Ownership/lifecycle helpers consumed by startVoiceInput: the ASR-install
     // guard test only exercises the "installing" early return, so these stay
     // inert stubs for the lifecycle symbols living outside the extracted slice.
-    getVoiceOperationId: () => null,
+    // getVoiceOperationId/abandonCompletedVoiceResult already exist above.
     abandonVoiceResult: () => {},
-    abandonCompletedVoiceResult: () => {},
     trackVoiceTerminal: () => {},
     voiceToken: (prefix) => `${prefix}1`,
     rememberVoiceOperation: () => {},
@@ -125,7 +126,7 @@ vm.runInContext(
   assert.strictEqual(guardContext.notifyCount, 1, "active ASR download guard must only re-render without touching setup state");
 
   console.log("voice_asr_cancel_logic: ok");
-// eslint-disable-next-line unicorn/prefer-top-level-await -- smoke script keeps its existing async main() structure
+// eslint-disable-next-line unicorn/prefer-top-level-await -- CommonJS script (no type:module): top-level await is unavailable; the IIFE .catch maps failures to exit code 1
 })().catch((error) => {
   console.error(error);
   process.exit(1);

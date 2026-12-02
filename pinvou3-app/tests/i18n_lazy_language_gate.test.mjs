@@ -70,10 +70,15 @@ test('失败分支:源码注入桩 loader 验证 false + 清挂起 + 可重试',
     "en: () => import('./i18n/en.js'),",
     `en: () => globalThis.__stubEn(),`,
   );
-  source = source.replace(
-    "import { dictZh } from './i18n/zh.js';",
-    () => `import { dictZh } from '${enUrl.replace('/en.js', '/zh.js')}';`,
+  // Resolve every static dependency, including the delivered account/admin
+  // dictionary re-exports, from the original module before using a data URL.
+  source = source.replace(/\bfrom (['"])(\.\/[^'"]+)\1/gu, (_match, quote, specifier) =>
+    `from ${quote}${new URL(specifier, i18nUrl).href}${quote}`,
   );
+  // Resolve every static relative dependency when the fixture runs from a data URL.
+  source = source.replace(/from (['"])(\.\/[^'"]+)\1/g, (_match, _quote, specifier) => {
+    return "from '" + new URL(specifier, new URL('../src/shared/i18n.js', import.meta.url)).href + "'";
+  });
   let attempts = 0;
   globalThis.__stubEn = async () => {
     attempts += 1;
@@ -423,6 +428,12 @@ test('引导兜底:首选语言 chunk 失败时降级装载 zh,渲染腿以中�
     if (enStub) source = source.replace("en: () => import('./i18n/en.js'),", () => `en: () => ${enStub},`);
     if (zhStub) source = source.replace("zh: () => import('./i18n/zh.js'),", () => `zh: () => ${zhStub},`);
     source = source.replace("import { dictZh } from './i18n/zh.js';", () => `import { dictZh } from '${zhUrl}';`);
+    // Official's i18n.js carries the CHAT_RECOVERY_COPY re-export (chat-recovery.js);
+    // resolve every remaining static relative dependency for the data: URL instance
+    // (same rewrite as the failure-branch test above).
+    source = source.replace(/from (['"])(\.\/[^'"]+)\1/g, (_match, _quote, specifier) => {
+      return "from '" + new URL(specifier, new URL('../src/shared/i18n.js', import.meta.url)).href + "'";
+    });
     return 'data:text/javascript;charset=utf-8,' + encodeURIComponent(source + `\n// fallback-${Math.random().toString(36).slice(2)}`);
   };
 
