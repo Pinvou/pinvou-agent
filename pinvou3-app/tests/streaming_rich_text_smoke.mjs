@@ -1341,11 +1341,19 @@ export function commitRichTextFrame(container, html, options) {
   await render('![gone **bold]**\n\n![gone bold](https://example.com/i.png)');
   assert.equal(await selected(), 'gone', 'source-owned images must not retire a closed literal whose internal formatting completes');
 
-  for (const tail of ['**bold**', '`code`', '<b>html</b>']) {
+  // The stripped labels are spelled out per tail: a tag/class-stripping
+  // regex here is shaped like incomplete HTML sanitization and trips the
+  // CodeQL scanner (js/incomplete-multi-character-sanitization), and the
+  // explicit table says exactly what each rendered label becomes.
+  for (const [tail, strippedTail] of [
+    ['**bold**', 'bold'],
+    ['`code`', 'code'],
+    ['<b>html</b>', 'html'],
+  ]) {
     const before = `![gone ${tail}`;
     await render(before);
     await select('#root .conversation-markdown', 'gone');
-    await render(`${before}](https://example.com/i.png)\n\n![gone ${tail.replaceAll(/[*`]|<[^>]*>/g, '')}`);
+    await render(`${before}](https://example.com/i.png)\n\n![gone ${strippedTail}]`);
     assert.equal(await selected(), '', 'formatted image labels must not retarget new literal duplicates');
     assert.equal(await page.evaluate(() => getSelection().isCollapsed), true);
   }
