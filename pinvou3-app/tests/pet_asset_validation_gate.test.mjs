@@ -5,14 +5,23 @@
 // every node:test and the validator's own good-asset run. This suite feeds the
 // validator a throwaway copy of the real asset tree with deliberately
 // corrupted WebP dimensions and asserts the gate fails closed.
+//
+// Scope (round-4 review): the negative fixtures below pin the dimension gates
+// reachable through the staged-tree seam — cover dimensions (both bounds),
+// atlas width and height, the WebP header parse path, the pet.json
+// cross-checks, and the unregistered-atlas scan. The manifest-shape and
+// registry-loader checks read `src/features/pet/` files directly (no seam
+// injects them), so they stay pinned indirectly by the faithful-copy control
+// test; wiring a second seam for them is a deliberate follow-up.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 
-const here = path.dirname(new URL(import.meta.url).pathname);
+const here = path.dirname(fileURLToPath(import.meta.url));
 const appRoot = path.resolve(here, '..');
 const validatorPath = path.join(appRoot, 'scripts', 'validate-pet-assets.mjs');
 const realAssetRoot = path.join(appRoot, 'src', 'assets', 'pet');
@@ -81,4 +90,43 @@ test('an atlas off its spriteVersion layout must fail the gate', (t) => {
   const result = runValidator(assetRoot);
   assert.equal(result.status, 1, 'a wrong-layout atlas must fail closed');
   assert.match(result.stderr, /lingling v\d+ atlas must be 1536x\d+, got 1536x100/);
+});
+
+test('an atlas at the wrong width but right height must fail the gate', (t) => {
+  // lingling is spriteVersion 1 → 9 rows → the height leg must PASS here so
+  // this fixture isolates the width leg (dropping `dimensions.width === 1536`
+  // from the validator turns this suite red, mutation-verified round-4).
+  const { assetRoot } = stageAssetTree(t);
+  fs.writeFileSync(path.join(assetRoot, 'lingling', 'spritesheet.webp'), vp8xWebp(1535, 1872));
+  const result = runValidator(assetRoot);
+  assert.equal(result.status, 1, 'a narrow atlas must fail closed');
+  assert.match(result.stderr, /lingling v\d+ atlas must be 1536x\d+, got 1535x1872/);
+});
+
+test('a cover with an unparsable WebP header must fail the gate', (t) => {
+  const { assetRoot } = stageAssetTree(t);
+  fs.writeFileSync(path.join(assetRoot, 'langlang', 'cover.webp'), Buffer.from('not-a-webp-at-all'));
+  const result = runValidator(assetRoot);
+  assert.equal(result.status, 1, 'a non-WebP cover must fail closed');
+  assert.match(result.stderr, /langlang cover is invalid or missing: invalid WebP RIFF header/);
+});
+
+test('a pet.json that disagrees with the manifest must fail the gate', (t) => {
+  const { assetRoot } = stageAssetTree(t);
+  const packagePath = path.join(assetRoot, 'ace-taffy', 'pet.json');
+  const packageManifest = JSON.parse(fs.readFileSync(packagePath, 'utf8'));
+  packageManifest.displayName = 'Tampered Name';
+  fs.writeFileSync(packagePath, `${JSON.stringify(packageManifest, null, 2)}\n`);
+  const result = runValidator(assetRoot);
+  assert.equal(result.status, 1, 'a tampered pet.json must fail closed');
+  assert.match(result.stderr, /ace-taffy pet\.json displayName must match the manifest/);
+});
+
+test('an unregistered stray atlas must fail the gate scan', (t) => {
+  const { assetRoot } = stageAssetTree(t);
+  fs.writeFileSync(path.join(assetRoot, 'lingling', 'stray-atlas.webp'), vp8xWebp(1536, 1872));
+  const result = runValidator(assetRoot);
+  assert.equal(result.status, 1, 'a stray atlas file must fail closed');
+  assert.match(result.stderr, /unregistered atlas files found or registered atlases missing/);
+  assert.match(result.stderr, /lingling\/stray-atlas\.webp/);
 });
