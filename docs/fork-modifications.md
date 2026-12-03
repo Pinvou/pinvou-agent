@@ -796,12 +796,17 @@ gitlink == branch head with the r3 tag pinned at its closure
 ## 2026-12-01 app regression corpus port (parent #941, stacked on #939/#940)
 
 Part 7/7 of the 2026-12-01 closed-to-open sync ports the app-level
-regression corpus onto the merged tree: this delta carries 148 files
-under `pinvou3-app/tests` and 8 under `pinvou3-app/scripts`; parent
-#940's reconciliation commit already carried a further 31 test files
-(two of them receive later-contract re-anchors here, so the combined
-port touches 177 distinct test files). Dispositions registered here
-so the shared-content asymmetries stay documented as the sync lands:
+regression corpus onto the merged tree: the net delta carries 147
+files under `pinvou3-app/tests` and 7 under `pinvou3-app/scripts`
+(port-commit footprints were 148/8, but one fixture module
+(`tests/helpers/vite-fixture-module.mjs`) was added and then pruned
+inside this same range, and a `scripts/tauri/windows-runtime.js` edit
+net-reverted to base); parent #940's commits already carried a
+further 31 test files across its reconciliation and compile-repair
+commits (two of them receive later-contract re-anchors here, so the
+combined port touches 176 distinct test files). Dispositions
+registered here so the shared-content asymmetries stay documented as
+the sync lands:
 
 - Behavioral suites are reconciled, not copied: closed-only legs
   (controlled/local navigation machines, transcript two-read loops,
@@ -817,36 +822,55 @@ so the shared-content asymmetries stay documented as the sync lands:
   windows runtime packaging contract
   (`windows_runtime_packaging_contract.test.js`, re-pinned to the
   ported `resolve-runtime.ps1` Stage-Submodule layout — the packaging
-  port that previously existed only as a pending follow-up note in
-  the #940 discussion is delivered by this delta).
+  port that the #940 discussion had tracked only as a follow-up
+  consideration is delivered by this delta).
 - Environment-dependent suites: the real-dompurify
   (`vite-performance-gates.test.mjs`) and acorn
   (`bridge_lane_deps.test.mjs`) upstream suites stay behind and are
   not ported (ported tests stub DOMPurify and pin acorn contracts
   via the untouched lane test). The vite fixture-lifecycle suite IS
-  ported (`vite_fixture_lifecycle.test.mjs` + `tests/helpers/vite-*`
-  fixtures, real vite servers, narrowed with the in-file disclosure)
+  ported (`vite_fixture_lifecycle.test.mjs` +
+  `tests/helpers/vite-fixture.mjs`, real vite servers, narrowed with
+  the in-file disclosure)
   and the puppeteer-core UI smokes are ported with clean skip-gating
   outside browser environments (`tests/helpers/puppeteer-fixture.*`).
 - Web-lane narrowings are disclosed in-file: the open web bridge
   keeps the B-form merge and carries no `models:changed` listener,
   so the affected suites loop over the tauri runtime only.
 - The corpus files whose contracts parent #940's commits moved
-  landed directly in #940's reconciliation commit per the same-PR
-  test obligation: 31 test files there (21 contract-moved + 10
-  stale-anchored), no helper files — all 22 added helpers plus the 3
-  modified ones live in this delta. This delta carries the remaining
+  landed directly in #940's commits per the same-PR test obligation:
+  31 test files across its reconciliation and compile-repair commits
+  (21 contract-moved + 10 stale-anchored), no helper files — the 20
+  added helpers plus the 3 modified ones live in this delta. This delta carries the remaining
   corpus plus the windows runtime packaging contract that belongs to
   this commit's build.js NSIS validated-staging gate, and re-anchors
   the two overlapping files for contracts that landed later.
 - Review wave (2026-12-02) corrections are folded into this port:
   the wrong-tree pins above, phantom `assistant-feedback` testid
-  legs, six stale windows-runtime anchors, a ReDoS-flagged regex,
-  corpus hygiene (stray absolute-path helpers symlink removed,
-  closed-source terminology neutralized), and lint conformance to
-  this tree's eslint rules.
+  legs, stale windows-runtime build-script anchors, a ReDoS-flagged
+  regex, corpus hygiene (closed-source terminology neutralized; a
+  stray absolute-path helpers symlink existed only in pre-push
+  review state and was dropped before landing, so no committed path
+  ever carried it), and lint conformance to this tree's eslint rules.
+- Round-3 wave (2026-12-03) restores the still-green Pinned-Release
+  transport contract in `windows_runtime_packaging_contract.test.js`
+  (release-assets.ps1 + RuntimeReleaseBody.cs pins: manifest
+  SHA-256-before-download, per-entry validation, post-download
+  re-verify, allowlist-per-redirect-hop, 2GiB caps, payload
+  containment, reparse-point rejection, atomic publication, and the
+  resolver schema/staging-ordering legs) that the port had dropped
+  although its anchors stayed live; the false "delivered by the
+  installer adapter" comment is corrected to the descriptor-staged
+  `payload/vc_redist` reality. The wave also adds
+  `tests/pet_asset_validation_gate.test.mjs` (negative fixtures for
+  the `validate-pet-assets` dimension gates, previously unpinned
+  against weakening), hardens fixture teardown (bounded rmSync
+  retries, unref'd exit-race deadline legs, non-masking sequential
+  teardown), prunes the unconsumed `tests/helpers/layout-assertions`
+  pair, and extends the eslint node block to `tests/**/*.cjs` so the
+  four CJS helpers this port added are lint-covered.
 
 Shared-base pin status: no outstanding remainder.
 `bridge_lane_deps.test.mjs` pins `sharedFnCount: 333`, the stacked
 shared base declares exactly 333 helpers, and the test is green at
-parent #940's head (the bump landed in #940's `e4be1db29`).
+parent #940's head (the bump landed in #940's `9900cf2f1`).
