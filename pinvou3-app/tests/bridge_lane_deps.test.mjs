@@ -230,7 +230,8 @@ const EXPECTED_SURFACE = {
   // window.PinvouBridgeMessages readers above; its sole caller
   // rerenderFromMessagesCore resolves it as a base-local declaration —
   // count only.
-  sharedFnCount: 330,
+  // +1 shared helper (`isImageMarkerTextBlock`) for tool-result carrier projection.
+  sharedFnCount: 331,
 };
 
 assert.equal(
