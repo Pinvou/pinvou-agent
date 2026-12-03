@@ -898,7 +898,7 @@ for (const source of saveModelBridgeSources) {
   );
   assert.match(
     source,
-    /const evidenceAfter = readLastSuccessfulModelsEvidence\(\);\s*\n\s*if \(evidenceAfter\.seq > evidenceBeforeTail\.seq\) \{[\s\S]{0,400}return \{ refresh: 'ok', models: evidenceAfter\.models, requestSeq: evidenceAfter\.seq \};\s*\n\s*\}\s*\n\s*return listFailed\s*\n\s*\? \{ refresh: 'failed', requestSeq: tail\.requestedSeq \}\s*\n\s*: \{ refresh: 'ok', models: tail\.models, requestSeq: tail\.requestedSeq \};/,
+    /const evidenceAfter = readLastSuccessfulModelsEvidence\(\);\s*\n\s*if \(evidenceAfter\.seq > evidenceBeforeTail\.seq\) \{[\s\S]{0,400}return \{ refresh: 'ok', models: evidenceAfter\.models, requestedSeq: evidenceAfter\.seq \};\s*\n\s*\}\s*\n\s*return listFailed\s*\n\s*\? \{ refresh: 'failed', requestedSeq: tail\.requestedSeq \}\s*\n\s*: \{ refresh: 'ok', models: tail\.models, requestedSeq: tail\.requestedSeq \};/,
     'the chain must classify against the newest accepted state at completion (round-36 zhuowp P2-3: a confirmed deletion outranks the stale tail row even when a later display refresh fails)',
   );
 }
@@ -963,7 +963,7 @@ assert.match(
 assert.match(
   settingsViewSource,
   /requestSeq: outcome && outcome\.requestedSeq != null\s*\n\s*\? outcome\.requestedSeq\s*\n\s*: null,/,
-  'bookSaveOutcome must forward the chain request seq into the booking for EVERY verdict that carries one — superseded (r13) and now ok/failed (round-36 review J P2 round seven: the pipeline post-upsert fence gives ordinary bookings a boundary that precedes all post-write reads, instead of the settlement-time counter that may already name a newer in-flight read)',
+  'bookSaveOutcome must forward the chain request seq into the booking for EVERY verdict that carries one under the REQUESTEDSEQ spelling — superseded (r13) and now ok/failed (round-36 review J P2 round seven/eight: the producers emit requestedSeq, the loader/superseded verdict spells it the same way, and a producer/consumer spelling drift would silently book no seq and fall back to the late UI generation, making the ordinary-outcome fence dead code)',
 );
 // G (release visibility): every release path forwards to the parent driver.
 assert.equal(
@@ -995,7 +995,7 @@ assert.match(
 // return's published* snapshot cannot see publications accepted during the
 // remaining refresh, and the original schedule — N discarded first, N+1 and
 // the delete publishing inside the tail — still stranded the reservation).
-const verdictArmPin = src => /if \(options && options\.deferRefresh\) return \{ refresh: 'deferred' \};[\s\S]{0,4400}const evidenceBeforeTail = readLastSuccessfulModelsEvidence\(\);\s*const tail = await loadModels\(\);\s*const superseded = !tail \|\| !tail\.accepted;\s*const listFailed = !superseded && tail\.failed === true;[\s\S]{0,700}if \(superseded\) \{[\s\S]{0,600}const live = readLastSuccessfulModelsEvidence\(\);\s*if \(live\.seq > tail\.requestedSeq\) \{\s*return \{ refresh: 'ok', models: live\.models, requestSeq: live\.seq \};\s*\}\s*return \{ refresh: 'superseded', requestedSeq: tail\.requestedSeq \};\s*\}[\s\S]{0,400}const evidenceAfter = readLastSuccessfulModelsEvidence\(\);\s*if \(evidenceAfter\.seq > evidenceBeforeTail\.seq\) \{[\s\S]{0,400}return \{ refresh: 'ok', models: evidenceAfter\.models, requestSeq: evidenceAfter\.seq \};\s*\}\s*return listFailed\s*\n\s*\? \{ refresh: 'failed', requestSeq: tail\.requestedSeq \}\s*\n\s*: \{ refresh: 'ok', models: tail\.models, requestSeq: tail\.requestedSeq \};/.test(src);
+const verdictArmPin = src => /if \(options && options\.deferRefresh\) return \{ refresh: 'deferred' \};[\s\S]{0,4400}const evidenceBeforeTail = readLastSuccessfulModelsEvidence\(\);\s*const tail = await loadModels\(\);\s*const superseded = !tail \|\| !tail\.accepted;\s*const listFailed = !superseded && tail\.failed === true;[\s\S]{0,700}if \(superseded\) \{[\s\S]{0,600}const live = readLastSuccessfulModelsEvidence\(\);\s*if \(live\.seq > tail\.requestedSeq\) \{\s*return \{ refresh: 'ok', models: live\.models, requestedSeq: live\.seq \};\s*\}\s*return \{ refresh: 'superseded', requestedSeq: tail\.requestedSeq \};\s*\}[\s\S]{0,400}const evidenceAfter = readLastSuccessfulModelsEvidence\(\);\s*if \(evidenceAfter\.seq > evidenceBeforeTail\.seq\) \{[\s\S]{0,400}return \{ refresh: 'ok', models: evidenceAfter\.models, requestedSeq: evidenceAfter\.seq \};\s*\}\s*return listFailed\s*\n\s*\? \{ refresh: 'failed', requestedSeq: tail\.requestedSeq \}\s*\n\s*: \{ refresh: 'ok', models: tail\.models, requestedSeq: tail\.requestedSeq \};/.test(src);
 assert.equal(
   verdictArmPin(fs.readFileSync(path.join(__dirname, '..', 'src', 'platform', 'tauri', 'bridge', 'settings.js'), 'utf8')),
   true,

@@ -179,7 +179,7 @@ function readModelsReadGeneration() { return pinvouSharedtauriSettings().readMod
      // is confirmed even though the latest display read failed.
      const live = readLastSuccessfulModelsEvidence();
      if (live.seq > tail.requestedSeq) {
-       return { refresh: 'ok', models: live.models, requestSeq: live.seq };
+       return { refresh: 'ok', models: live.models, requestedSeq: live.seq };
      }
      return { refresh: 'superseded', requestedSeq: tail.requestedSeq };
    }
@@ -188,11 +188,11 @@ function readModelsReadGeneration() { return pinvouSharedtauriSettings().readMod
    // already classified the identity, its list outranks our tail outcome.
    const evidenceAfter = readLastSuccessfulModelsEvidence();
    if (evidenceAfter.seq > evidenceBeforeTail.seq) {
-     return { refresh: 'ok', models: evidenceAfter.models, requestSeq: evidenceAfter.seq };
+     return { refresh: 'ok', models: evidenceAfter.models, requestedSeq: evidenceAfter.seq };
    }
    return listFailed
-     ? { refresh: 'failed', requestSeq: tail.requestedSeq }
-     : { refresh: 'ok', models: tail.models, requestSeq: tail.requestedSeq };
+     ? { refresh: 'failed', requestedSeq: tail.requestedSeq }
+     : { refresh: 'ok', models: tail.models, requestedSeq: tail.requestedSeq };
  }
 // Post-batch refresh twin of saveModel's reload tail (round-1 review M9):
 // exactly the three loaders the save chain runs, executed once for the whole
