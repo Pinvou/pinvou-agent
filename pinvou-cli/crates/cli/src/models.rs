@@ -3437,6 +3437,17 @@ const DISCOVER_NATIVE_LISTING_CAP: usize = 2000;
 /// so the budget is the only bound the two surfaces share verbatim.)
 const DISCOVER_OLLAMA_SHOW_BUDGET: Duration = Duration::from_secs(20);
 
+/// The Bing probe's search endpoint, the same base URL the engine's built-in
+/// search sends. The engine lane (`CodeWhale`'s `run_bing_search`) is
+/// dual-channel since its RSS-first change: it requests
+/// `<endpoint>?q=...&format=rss` (RSS 2.0 `<item>` entries) first and falls
+/// back to the HTML result page (`<li class="b_algo">`) when the RSS answer
+/// is empty or not RSS. This probe sends the bare endpoint (HTML lane) but
+/// accepts EITHER shape ([`body_carries_result_element`]), so a search the
+/// engine can complete cannot be misreported by `pinvou settings search
+/// test bing` — and vice versa. Hand-synced: change both or neither.
+const BING_SEARCH_ENDPOINT: &str = "https://www.bing.com/search";
+
 /// What one discovery HTTP round produced. The failure variants carry only
 /// structured facts (a status number or a transport class) — never the
 /// reqwest error text, so no redaction pass can regress into leaking a URL
@@ -5523,9 +5534,20 @@ fn run_bing_probe() -> SearchProbe {
     let Some(client) = search_probe_client() else {
         return SearchProbe::client_error();
     };
+    // The engine's Bing client sends a pinned Safari 17 fingerprint and gets
+    // result-shaped answers for it; this probe must present the SAME
+    // fingerprint or bing.com can serve THIS request a different page
+    // (consent/captcha/no results) than the search lane actually gets, and
+    // the shape check would misreport a working search. The literal is
+    // hand-copied from the engine's `BROWSER_USER_AGENT` — change both or
+    // neither. Per-request header on purpose: the shared
+    // [`search_probe_client`] stays untouched so the API providers' lane
+    // keeps its default UA.
+    const BING_PROBE_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15";
     match client
-        .get("https://www.bing.com/search")
+        .get(BING_SEARCH_ENDPOINT)
         .query(&[("q", SEARCH_PROBE_QUERY)])
+        .header(reqwest::header::USER_AGENT, BING_PROBE_USER_AGENT)
         .send()
     {
         Ok(response) => {
@@ -5563,20 +5585,36 @@ fn run_bing_probe() -> SearchProbe {
     }
 }
 
-/// The Bing result-page shape check, extracted so the needle stays pinned by
-/// a unit test: the marker is the 17-byte fragment `<li class="b_algo`
-/// (element opener + class attribute, NO closing quote), while the shipped
-/// code compared 17-byte windows against the 18-byte quote-terminated
-/// literal — a length-mismatched slice comparison is constant-false, which
-/// classified every genuine result page as `http_error`. The fragment ends
-/// at the class value on purpose: real pages append further classes
-/// (`"b_algo h-..."`) or the bare quote (`"b_algo"`), so only the shared
-/// prefix is a stable needle.
+/// The Bing result-shape check, extracted so the needles stay pinned by unit
+/// tests. It accepts EITHER channel's answer shape:
+///
+/// - HTML result page: the marker is the 17-byte fragment `<li class="b_algo`
+///   (element opener + class attribute, NO closing quote), while the shipped
+///   code compared 17-byte windows against the 18-byte quote-terminated
+///   literal — a length-mismatched slice comparison is constant-false, which
+///   classified every genuine result page as `http_error`. The fragment ends
+///   at the class value on purpose: real pages append further classes
+///   (`"b_algo h-..."`) or the bare quote (`"b_algo"`), so only the shared
+///   prefix is a stable needle.
+/// - RSS 2.0 answer (the engine lane's preferred `format=rss` channel): the
+///   body names an `<rss` root AND carries at least one `<item>` entry. An
+///   `<rss` envelope without items is the empty-channel answer the engine
+///   falls back from — it must stay unshaped here too, not bless an empty
+///   result set.
+///
+/// Hand-synced with the engine's `run_bing_search` dual channel: when the
+/// engine adds or changes a result shape, this check must follow.
 fn body_carries_result_element(bytes: &[u8]) -> bool {
     const RESULT_MARKER: &[u8] = b"<li class=\"b_algo";
-    bytes
-        .windows(RESULT_MARKER.len())
-        .any(|window| window == RESULT_MARKER)
+    const RSS_ROOT: &[u8] = b"<rss";
+    const RSS_ITEM: &[u8] = b"<item>";
+    fn contains_needle(haystack: &[u8], needle: &[u8]) -> bool {
+        haystack
+            .windows(needle.len())
+            .any(|window| window == needle)
+    }
+    contains_needle(bytes, RESULT_MARKER)
+        || (contains_needle(bytes, RSS_ROOT) && contains_needle(bytes, RSS_ITEM))
 }
 
 /// Resolves the key a real search request would sign with, in the order
@@ -5736,6 +5774,24 @@ mod tests {
         // a needle-sized body, the boundary the old windows(17) missed.
         assert!(body_carries_result_element(b"<li class=\"b_algo\""));
         assert!(body_carries_result_element(b"<li class=\"b_algo"));
+    }
+
+    /// The RSS channel (the engine lane's preferred `format=rss` answer)
+    /// passes the same shape check: a minimal RSS 2.0 body with one `<item>`
+    /// is result-shaped. An `<rss` root with NO `<item>` — the empty-channel
+    /// answer the engine falls back from — and an `<item>` without an
+    /// `<rss` root both stay unshaped: only the conjunction is the RSS lane.
+    #[test]
+    fn bing_shape_check_accepts_the_rss_lane() {
+        let rss = b"<rss version=\"2.0\"><channel><item><title>t</title>\
+                    <link>https://example.com</link></item></channel></rss>";
+        assert!(body_carries_result_element(rss));
+        // `<rss` envelope, zero items: empty channel, not a result set.
+        assert!(!body_carries_result_element(
+            b"<rss version=\"2.0\"><channel></channel></rss>"
+        ));
+        // An `<item>` fragment without an `<rss` root is not the RSS lane.
+        assert!(!body_carries_result_element(b"<html><item>x</item></html>"));
     }
 
     /// The single normalization both credential lanes write through.
