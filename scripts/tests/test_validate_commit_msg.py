@@ -176,6 +176,12 @@ class ValidateCommitRangeTests(unittest.TestCase):
     def test_missing_base_validates_head_alone_in_shallow_clone(self) -> None:
         with (
             patch.object(
+                validate_commit_msg, "_in_shallow_clone", return_value=True
+            ),
+            patch.object(
+                validate_commit_msg, "_raw_parents", return_value=["p1"]
+            ),
+            patch.object(
                 validate_commit_msg, "git_commit_exists", side_effect=[False, False]
             ),
             patch.object(validate_commit_msg, "git") as git_mock,
@@ -192,10 +198,10 @@ class ValidateCommitRangeTests(unittest.TestCase):
                 validate_commit_msg.validate_range("missing-base", "head"), []
             )
 
-        # `head^!` selects head and excludes its parents: a bare `head` would
-        # walk every reachable ancestor and mis-flag old nonconforming
-        # commits the legacy cutoff would have grandfathered (the round-5
-        # review regression for the shallow-clone fallback).
+        # `head^!` selects head and excludes its parents: in a shallow clone
+        # a bare `head` would walk every grafted ancestor and mis-flag old
+        # nonconforming commits the legacy cutoff would have grandfathered
+        # (the round-5 review regression for the shallow-clone fallback).
         git_mock.assert_called_once_with(
             "log",
             "--format=%H%x00%P%x00%an%x00%ae%x00%B%x1e",
@@ -206,6 +212,12 @@ class ValidateCommitRangeTests(unittest.TestCase):
         # Shallow-clone combo (F, T): base absent but the legacy cutoff object
         # present — validate `head` alone while still excluding the cutoff.
         with (
+            patch.object(
+                validate_commit_msg, "_in_shallow_clone", return_value=True
+            ),
+            patch.object(
+                validate_commit_msg, "_raw_parents", return_value=["p1"]
+            ),
             patch.object(
                 validate_commit_msg, "git_commit_exists", side_effect=[False, True]
             ),
@@ -229,6 +241,68 @@ class ValidateCommitRangeTests(unittest.TestCase):
             "head^!",
             "--not",
             validate_commit_msg.LEGACY_HISTORY_CUTOFF,
+        )
+
+    def test_missing_base_on_full_clone_still_validates_whole_lineage(self) -> None:
+        # Round-3 review minor: the r2 fallback armed `head^!` on EVERY
+        # missing base, so a misconfigured base ref on a full clone silently
+        # narrowed the gate to the single head commit. Outside a shallow
+        # clone the cutoff object exists, so validating the whole reachable
+        # lineage is both safe and expected: use bare `head` and let the
+        # cutoff prune the grandfathered region.
+        with (
+            patch.object(
+                validate_commit_msg, "git_commit_exists", side_effect=[False, True]
+            ),
+            patch.object(validate_commit_msg, "git") as git_mock,
+        ):
+            git_mock.return_value = self.commit_record(
+                "0123456789abcdef",
+                "parent",
+                "Test User",
+                "test@example.com",
+                "fix: keep the community gate hermetic",
+            )
+
+            self.assertEqual(
+                validate_commit_msg.validate_range("missing-base", "head"), []
+            )
+
+        git_mock.assert_called_once_with(
+            "log",
+            "--format=%H%x00%P%x00%an%x00%ae%x00%B%x1e",
+            "head",
+            "--not",
+            validate_commit_msg.LEGACY_HISTORY_CUTOFF,
+        )
+
+    def test_missing_base_and_cutoff_on_full_clone_walks_whole_lineage(self) -> None:
+        # Full clone (F, F) is anomalous for CI but must not silently narrow:
+        # a bare `head` walks everything reachable and, with the cutoff gone
+        # too, old nonconforming commits fail loudly instead of hiding
+        # behind a head-only `head^!` revision.
+        with (
+            patch.object(
+                validate_commit_msg, "git_commit_exists", side_effect=[False, False]
+            ),
+            patch.object(validate_commit_msg, "git") as git_mock,
+        ):
+            git_mock.return_value = self.commit_record(
+                "0123456789abcdef",
+                "parent",
+                "Test User",
+                "test@example.com",
+                "fix: keep the community gate hermetic",
+            )
+
+            self.assertEqual(
+                validate_commit_msg.validate_range("missing-base", "head"), []
+            )
+
+        git_mock.assert_called_once_with(
+            "log",
+            "--format=%H%x00%P%x00%an%x00%ae%x00%B%x1e",
+            "head",
         )
 
     def test_separator_embedding_message_falls_back_to_structural_reads(self) -> None:

@@ -216,19 +216,25 @@ class ReleaseLinuxFloorPolicyTests(unittest.TestCase):
         self.assertIn("check-linux-elf-policy.sh", source)
         # Pre-extraction arch equality gate (r1 review: fail closed before
         # dpkg-deb -x when the deb control field disagrees with the caller's
-        # expected arch; loong family spellings normalize).
-        self.assertIn('package_arch="$(dpkg-deb -f "$deb_path" Architecture)"', source)
-        self.assertIn('normalize_arch() { case "$1" in loongarch64) echo loong64 ;; *) echo "$1" ;; esac; }', source)
-        self.assertIn('[ "$(normalize_arch "$package_arch")" = "$(normalize_arch "$expected_arch")" ] || {', source)
-        self.assertIn('dpkg-deb -x "$deb_path" "$extract_dir"', source)
+        # expected arch; loong family spellings normalize). The gate pins and
+        # the ordering indexes judge the comment-stripped source (r3 review
+        # minor, same polarity as _without_inline_comments positive pins):
+        # a gate disabled by commenting out its lines must turn the pin red,
+        # not ride on comment text (demonstrated live against the raw-text
+        # variant before the fix).
+        live = _without_yaml_comments(source)
+        self.assertIn('package_arch="$(dpkg-deb -f "$deb_path" Architecture)"', live)
+        self.assertIn('normalize_arch() { case "$1" in loongarch64) echo loong64 ;; *) echo "$1" ;; esac; }', live)
+        self.assertIn('[ "$(normalize_arch "$package_arch")" = "$(normalize_arch "$expected_arch")" ] || {', live)
+        self.assertIn('dpkg-deb -x "$deb_path" "$extract_dir"', live)
         # Pre-extraction ordering is the point of the gate (r2 review
         # minor): presence pins alone pass even if the extraction moved
         # above the equality check, so pin the index order explicitly.
         ordering = [
-            source.index('package_arch="$(dpkg-deb -f "$deb_path" Architecture)"'),
-            source.index('normalize_arch() { case "$1" in loongarch64) echo loong64 ;; *) echo "$1" ;; esac; }'),
-            source.index('[ "$(normalize_arch "$package_arch")" = "$(normalize_arch "$expected_arch")" ] || {'),
-            source.index('dpkg-deb -x "$deb_path" "$extract_dir"'),
+            live.index('package_arch="$(dpkg-deb -f "$deb_path" Architecture)"'),
+            live.index('normalize_arch() { case "$1" in loongarch64) echo loong64 ;; *) echo "$1" ;; esac; }'),
+            live.index('[ "$(normalize_arch "$package_arch")" = "$(normalize_arch "$expected_arch")" ] || {'),
+            live.index('dpkg-deb -x "$deb_path" "$extract_dir"'),
         ]
         self.assertEqual(ordering, sorted(ordering),
                          "arch equality gate must run before dpkg-deb -x")

@@ -123,10 +123,12 @@ function openSocket() {
   });
 }
 
-// The relay journey stubs a configured local model: the desktop commands
-// this tree ships return neither a model list nor an effective config yet
-// (the stubs anticipate the later sync parts), and the journeys must not
-// depend on onboarding-specific navigation. Forward-port note:
+// The relay journey stubs a configured local model so the journeys must not
+// depend on onboarding-specific navigation. The stub shapes anticipate the
+// closed tree whose later sync parts ship neither a served model list nor an
+// effective-config payload yet; this open tree already implements both
+// commands (app/commands/settings.rs), so re-derive the stubs from the live
+// commands once the sync completes. Forward-port note:
 // `default_model_ref` below is likewise forward-port-only. The fields the
 // exercised UI reads (models/active_model_id/requires_user_api_key/
 // credential_state/env_overrides plus the local preset/loopback
@@ -156,10 +158,15 @@ function minimalRpcResult(command, args = {}) {
         default_model_ref: { source: 'LOCAL_CONFIG', saved_model_id: LOCAL_MODEL.id },
       };
     case 'get_effective_model_config':
+      // Shaped to the live wire format (EffectiveModelConfig): no id/name
+      // extras the live command never serializes (r3 review minor) — the
+      // only behavioral reader is providerLabelFrom, which falls through
+      // to preset/model exactly as it does against the live response.
       // credential_state/env_overrides are always serialized by the live
       // command (no skip_serializing_if); "missing" is the truthful
       // keyless-local state and the UI reads both (r2 review minors).
-      return { ...LOCAL_MODEL, model_id: LOCAL_MODEL.id, requires_user_api_key: false,
+      return { model: LOCAL_MODEL.model, preset: LOCAL_MODEL.preset,
+               base_url: LOCAL_MODEL.base_url, requires_user_api_key: false,
                credential_state: 'missing', env_overrides: [] };
     case 'get_backend_status':
       return { vllm_online: false, max_model_len: 32768 };

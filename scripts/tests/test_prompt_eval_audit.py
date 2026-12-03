@@ -64,6 +64,42 @@ class TrustedRootReadConvergenceTests(unittest.TestCase):
             self.assertIn("\ufffd", content)
             self.assertIsNone(sandbox.trial_file_text(trial, Path("primary") / "absent.md"))
 
+    def test_session_id_path_components_cannot_escape_the_trial_root(self):
+        # round-3 复审 minor：session_id 来自被评测系统输出的 report，带
+        # ".."/分隔符的值会把会话读取点移出可信 trial 根（旧实现裸 join，
+        # "../../evil" 即读到 trial 外的宿主文件并把其内容拉进 tool 事件
+        # 推导）。收敛后任何非裸文件名一律按缺失处理；诚实 id 的正常读取
+        # 保持不变。
+        with tempfile.TemporaryDirectory() as directory, \
+                tempfile.TemporaryDirectory() as outside:
+            root = Path(directory)
+            trial = root / "m0-r0-consult"
+            (trial / "home/sessions").mkdir(parents=True)
+            (trial / "case.json").write_text(json.dumps({"prompts": ["p0"]}))
+            host = Path(outside) / "evil.json"
+            host.write_text(json.dumps({"messages": [
+                {"role": "user",
+                 "content": [{"type": "text", "text": "p0 HOST LEAK"}]}]}))
+            # 旧实现 trial/home/sessions/../../../evil.json 恰好落在这里。
+            planted = root / "evil.json"
+            planted.write_text(json.dumps({"messages": [
+                {"role": "user",
+                 "content": [{"type": "text", "text": "p0 ESCAPED"}]}]}))
+            (trial / "home/sessions/session.json").write_text(json.dumps({
+                "messages": [{"role": "user",
+                              "content": [{"type": "text", "text": "p0"}]}]}))
+            for evil in ("../../../evil", "/absolute/evil", "nested/evil"):
+                self.assertEqual(
+                    [], audit.turn_blocks(trial, {"session_id": evil}, 0),
+                    f"session_id {evil!r} must be treated as missing, not read")
+            self.assertEqual("p0 ESCAPED", json.loads(planted.read_text())["messages"][0]
+                             ["content"][0]["text"])  # planted file untouched by the reads
+            blocks = audit.turn_blocks(trial, {"session_id": "session"}, 0)
+            self.assertTrue(
+                any(block.get("type") == "text" and block.get("text") == "p0"
+                    for block in blocks),
+                "honest session ids must keep flowing through the same entry")
+
 
 class TurnAccountingTests(unittest.TestCase):
     def test_reused_id_does_not_pull_a_previous_turn_into_the_current_turn(self):

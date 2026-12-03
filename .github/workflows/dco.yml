@@ -60,7 +60,9 @@ jobs:
             // a larger PR's tail commits would be unverified here. Compare the
             // authoritative count from pulls.get and fail closed instead of
             // passing a truncated list (the repo-wide validate-commit-msg.py
-            // gate stays as the stricter full-range check).
+            // gate checks the message convention only — it enforces no
+            // sign-off trailers, so this guard is the tail commits' sole
+            // DCO coverage).
             const pr = await github.rest.pulls.get({
               owner: context.repo.owner,
               repo: context.repo.repo,

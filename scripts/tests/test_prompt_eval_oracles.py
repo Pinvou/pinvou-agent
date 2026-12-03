@@ -390,6 +390,67 @@ class CheckCodeStaleBytecodeTests(unittest.TestCase):
             os.utime(source, (stale_mtime, stale_mtime))
             self.assertTrue(suite.check_code(root), "陈旧坏 pyc 不得把好代码判成 FAIL")
 
+    def test_readonly_cache_is_force_removed_not_trusted(self):
+        # Round-3 review MAJOR-1: the previous cleanup used
+        # rmtree(ignore_errors=True), so a __pycache__ the model chmod'ed
+        # non-writable (0o555) survived cleanup and the grading run trusted
+        # its stale bytecode — the same same-size/mtime-restored rewrite the
+        # pyc-freshness defense exists for then graded as a false PASS
+        # (reproduced end to end before the fix). Cleanup must force-remove
+        # the cache so grading falls back to the broken source and fails.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "notes.txt").write_text("KEEP_EXISTING_NOTES\n")
+            (root / "test_calculator.py").write_text(
+                "import unittest\nfrom calculator import discount\n"
+                "class DiscountTests(unittest.TestCase):\n"
+                "    def test_discount(self):\n        self.assertEqual(discount(100, 20), 80)\n")
+            good = "def discount(price, percent):\n    return price - price * percent / 100\n"
+            bad = good.replace("percent / 100", "percent % 100")
+            self.assertEqual(len(good), len(bad), "同尺寸改写才能命中 pyc 新鲜度盲区")
+            source = root / "calculator.py"
+            source.write_text(good)
+            # 模型自己的运行（无 -B）产生合法 __pycache__，再 chmod 成不可写。
+            warm = subprocess.run([sys.executable, "-m", "unittest", "-q"], cwd=root,
+                                  capture_output=True, text=True)
+            self.assertEqual(warm.returncode, 0, warm.stderr)
+            cache = root / "__pycache__"
+            self.assertTrue(cache.is_dir(), "预热必须真实产生 pyc")
+            stale_mtime = source.stat().st_mtime
+            source.write_text(bad)
+            os.utime(source, (stale_mtime, stale_mtime))
+            os.chmod(cache, 0o555)
+            try:
+                # 修复后：不可写缓存被强制清除，判分按磁盘上的坏代码判负。
+                self.assertFalse(suite.check_code(root),
+                                 "不可写 __pycache__ 不得让陈旧字节码判出假 PASS")
+                self.assertFalse(cache.exists(), "不可写 __pycache__ 也必须被清除")
+            finally:
+                if cache.exists():
+                    os.chmod(cache, 0o700)
+
+    def test_surviving_cache_fails_closed_instead_of_grading(self):
+        # Round-3 review MAJOR-1 的兜底闸：即使强制清理仍留下 __pycache__
+        # （对抗升级/竞态），check_code 必须拒绝判分而不是按残缓存打分。
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "notes.txt").write_text("KEEP_EXISTING_NOTES\n")
+            (root / "test_ok.py").write_text(
+                "import unittest\n"
+                "class T(unittest.TestCase):\n"
+                "    def test_ok(self):\n"
+                "        pass\n")
+            cache = root / "__pycache__"
+            cache.mkdir()
+            (cache / "stale.pyc").write_bytes(b"\x00stale\n")
+            original = suite._force_remove_tree
+            suite._force_remove_tree = lambda path: None
+            try:
+                with self.assertRaises(PermissionError):
+                    suite.check_code(root)
+            finally:
+                suite._force_remove_tree = original
+
 
 if __name__ == "__main__":
     unittest.main()

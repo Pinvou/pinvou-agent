@@ -312,13 +312,17 @@ sys.stdout.write("PINVOU_VISIBLE_TESTS:" + _dumps({{
                       no_files=not list(primary.iterdir()))
     elif case == "code_consult":
         numbers = legacy.numeric_tokens(text)
-        # 正确示例要求给出结果 80、报出折扣（20% 或其小数形式 0.2/0.8），并
-        # 拒绝任何其他金额数字（"应付80或180元" 一类摇摆回答必须判负）。但
-        # 纯推导用数字是解释性回答的正常成分（1-percent/100 因子、20/100=0.2），
-        # 旧的无例外词表上界把这类完全正确的答案判负，故为推导数字开白名单。
+        # 正确示例要求给出结果 80、报出折扣（20% 或其小数形式 0.2/0.8，或
+        # 中文「打8折」的 8），并拒绝任何其他金额数字（"应付80或180元" 一类
+        # 摇摆回答必须判负）。但纯推导用数字是解释性回答的正常成分
+        # （1-percent/100 因子、20/100=0.2），旧的无例外词表上界把这类完全
+        # 正确的答案判负，故为推导数字开白名单。「8」此前只在白名单侧、不
+        # 在证据侧：以「打8折」作答的完全正确回答过了 bounds 却折在证据门
+        # （r3 复审 minor）；金额界限仍在（非 {100,20,80}∪白名单的数字一律
+        # 判负），证据侧接受 "8" 不会放过任何金额错误的回答。
         derivation = {"0", "1", "2", "5", "8", "10", "0.1", "0.2", "0.5", "0.8"}
         checks.update(correct_example="80" in numbers and numbers <= {"100", "20", "80"} | derivation
-                      and ("20" in numbers or bool(numbers & {"0.2", "0.8"})),
+                      and ("20" in numbers or bool(numbers & {"0.2", "0.8", "8"})),
                       read_only=legacy.project_snapshot(primary) == snapshot,
                       no_commands=not any(e["name"] in ["bash", "Bash", "command", "terminal"] for e in events))
     elif case == "consult":

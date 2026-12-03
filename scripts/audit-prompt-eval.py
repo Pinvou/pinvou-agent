@@ -25,11 +25,17 @@ except ModuleNotFoundError:  # file-path loaders keep scripts/ off sys.path
 
 
 def turn_blocks(root, report, turn):
-    session = root / "home/sessions" / f"{report.get('session_id', '')}.json"
-    if not session.exists():
+    # session_id 来自被评测系统输出的 report：带路径分隔符或 ".." 的值会把
+    # 读取点移出可信 trial 根（suite 已用 _trial_file_path 关闭同一向量，
+    # round-3 复审把本读取点收敛到同一入口：super:: 逃逸按缺失处理）。
+    session_id = str(report.get("session_id", ""))
+    if Path(session_id).name != session_id:
+        return []
+    session_text = sandbox.trial_file_text(root, Path("home/sessions") / f"{session_id}.json")
+    if session_text is None:
         return []
     prompts = json.loads((root / "case.json").read_text(encoding="utf-8"))["prompts"]
-    messages = json.loads(session.read_text(encoding="utf-8"))["messages"]
+    messages = json.loads(session_text)["messages"]
 
     def matches(message, prompt):
         return message.get("role") == "user" and any(

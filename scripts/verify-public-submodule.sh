@@ -33,6 +33,7 @@ clean_git() {
     -u GIT_SHALLOW_FILE -u GIT_NAMESPACE -u GIT_REPLACE_REF_BASE \
     -u GIT_TEMPLATE_DIR -u SSL_CERT_FILE -u SSL_CERT_DIR \
     -u GIT_SSL_CAINFO -u GIT_SSL_CAPATH \
+    -u GIT_SSH -u GIT_SSH_COMMAND -u GIT_SSH_VARIANT \
     GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
     GIT_CONFIG_SYSTEM=/dev/null GIT_CONFIG_COUNT=0 GIT_TERMINAL_PROMPT=0 \
     git -c credential.helper= -c core.askPass= -c http.extraHeader= "$@"
@@ -132,7 +133,7 @@ if [[ -n "$TRANSITION_BASELINE" ]]; then
   exit 0
 fi
 
-# （branch == gitlink 在上方 L109 已硬失败，此处无需重复检查——收口期
+# （branch == gitlink 在上方已硬失败，此处无需重复检查——收口期
 # 之外的路径必然满足 branch == gitlink。）
 
 if [[ "$tag_target" != "$gitlink" ]]; then

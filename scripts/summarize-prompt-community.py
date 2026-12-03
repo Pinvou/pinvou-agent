@@ -48,6 +48,19 @@ def planned_family_turns(scenario):
     return 2 if scenario in ["artifact", "unbound_artifact", "plan_execute", "skill"] else 1
 
 
+def family_turn_floors(rows):
+    """逐份输入的计划轮数下限表（round-3 复审 minor）：社区回执没有逐
+    trial 的 case.json，按 planned_family_turns 为每个在场计划项注入对账
+    口径，让尾截断的多轮族（只有 turn0）在 input_plan_gaps 阶段就被结构
+    化拒绝，而不是到 family_groups 才以裸 ValueError traceback 出局。
+    口径与 family_groups 的相等判定同源，不引入新的拒绝面。"""
+    floors = {}
+    for row in rows:
+        key = (row["variant"], model_key(row), row["repetition"], row["scenario"])
+        floors[key] = planned_family_turns(row["scenario"])
+    return floors
+
+
 def family_groups(rows, repetitions=None, require_complete_families=True):
     provenance.validate_revisions(rows)
     groups = defaultdict(list)
@@ -76,11 +89,16 @@ def manifest_of(path):
     if not manifest.is_file():
         return None
     try:
-        return json.loads(manifest.read_text(encoding="utf-8"))
+        parsed = json.loads(manifest.read_text(encoding="utf-8"))
     except ValueError as error:
         # r2 评审 minor：损坏 manifest 的报错必须带路径——裸 JSONDecodeError
         # 让用户在多目录汇总时无从定位坏文件。
         raise ValueError(f"{manifest}: unreadable run manifest JSON ({error})") from error
+    if not isinstance(parsed, dict):
+        # r3 复审 minor：合法 JSON 但非对象（[]/"x"）此前以裸 AttributeError
+        # 出局；与 calibration 读取器同一输入类，统一指名失败。
+        raise SystemExit(f"{manifest}: run manifest is not a JSON object")
+    return parsed
 
 
 def input_plan_gaps(path, rows, turn_counts=None):
@@ -155,9 +173,14 @@ def cross_check_manifest_repetitions(receipts, repetitions):
         if not manifest.is_file():
             continue
         try:
-            observed = json.loads(manifest.read_text(encoding="utf-8")).get("repetitions")
+            parsed = json.loads(manifest.read_text(encoding="utf-8"))
         except ValueError as error:
             raise ValueError(f"{manifest}: unreadable run manifest JSON ({error})") from error
+        if not isinstance(parsed, dict):
+            # r3 复审 minor：非对象 manifest 与损坏 manifest 同一输入类，
+            # 统一指名失败，不再以裸 AttributeError 出局。
+            raise SystemExit(f"{manifest}: run manifest is not a JSON object")
+        observed = parsed.get("repetitions")
         if observed != repetitions:
             raise SystemExit(f"run manifest {manifest} declares repetitions={observed!r}; "
                              f"refusing to summarize with --repetitions {repetitions}")
@@ -235,11 +258,18 @@ def summarize(rows, repetitions=5):
     comparisons = []
     for model in sorted({model_key(row) for row in rows}):
         cases = sorted({case for m, _, case, _ in families if m == model})
-        baseline_run = group_run.get((model, "baseline"))
-        candidate_run = group_run.get((model, "candidate"))
-        if baseline_run != candidate_run:
-            raise ValueError(f"paired comparison spans runs: baseline {baseline_run!r} "
-                             f"vs candidate {candidate_run!r} for {model!r}")
+        # 单侧变体整组缺席此前被误报成「配对跨运行」：真正缺的是该变体的
+        # 组，不是运行身份混入（r3 复审 minor；run_id 为 None 的历史语料
+        # 不受影响——两侧都在场时仍走下方跨运行核对）。
+        missing_variants = [name for name in ("baseline", "candidate")
+                            if (model, name) not in group_run]
+        if missing_variants:
+            raise ValueError(f"paired comparison for {model!r} lacks a "
+                             f"{', '.join(missing_variants)} group; only "
+                             f"baseline/candidate pairs can be compared")
+        if group_run[(model, "baseline")] != group_run[(model, "candidate")]:
+            raise ValueError(f"paired comparison spans runs: baseline {group_run[(model, 'baseline')]!r} "
+                             f"vs candidate {group_run[(model, 'candidate')]!r} for {model!r}")
         # 声明的场景覆盖由入口的 input_plan_gaps 逐份对账（round-16 评审 P2）：
         # 跨输入的场景并集核对会误拒各自完整但声明集合不同的输入；单侧缺席
         # 由下方 asymmetric 检查拒绝。
@@ -285,7 +315,9 @@ if __name__ == "__main__":
     for path in args.receipts:
         part = [json.loads(line) for line
                 in path.read_text(encoding="utf-8").splitlines() if line.strip()]
-        gaps = input_plan_gaps(path, part)
+        # 注入计划轮数下限（round-3 复审 minor）：截断族在逐份计划对账阶段
+        # 即以结构化 gaps 拒绝，而不是到 family_groups 才裸 ValueError。
+        gaps = input_plan_gaps(path, part, turn_counts=family_turn_floors(part))
         if gaps is not None and not gaps["complete"]:
             raise SystemExit(f"{path}: receipts do not satisfy their own run manifest; "
                              f"refusing to summarize an incomplete report: "

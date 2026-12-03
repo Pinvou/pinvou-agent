@@ -136,7 +136,6 @@ class RruleValidationTests(unittest.TestCase):
         # the check degrades by design, so the premise is only testable with
         # tzdata present (the concrete motivation for installing it in CI).
         import zoneinfo
-        from unittest.mock import patch
 
         try:
             zoneinfo.ZoneInfo("America/New_York")
@@ -155,11 +154,11 @@ class RruleValidationTests(unittest.TestCase):
 
     def test_boundary_adjacent_ordinary_minutes_stay_valid(self):
         # The complements: ordinary ONCE minutes adjacent to either boundary
-        # (the last valid hour before the spring gap, the first valid hour
-        # after the fall overlap) must keep validating unchanged while the
-        # host clock is wired through the same path.
+        # (the last valid hour before the spring gap, a valid host hour after
+        # the fall overlap — the generated minute lands in the following EDT
+        # hour) must keep validating unchanged while the host clock is wired
+        # through the same path.
         import zoneinfo
-        from unittest.mock import patch
 
         try:
             zoneinfo.ZoneInfo("America/New_York")

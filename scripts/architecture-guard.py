@@ -630,7 +630,20 @@ def _crate_root_alias_references(
                 while offset < len(path) and path[offset] == "super":
                     parent = parents[owner]
                     if parent is None:
-                        resolved = relative_rust_path(path, scope_modules[owner])
+                        # After k consumed supers the walk has advanced the
+                        # owner k module levels; the fallback must resolve
+                        # only the REMAINING path (path[offset:], still
+                        # starting with the super being consumed) against
+                        # that advanced base. Passing the full path re-popped
+                        # one level per consumed super, which both dropped
+                        # true feature edges (resolved to None) and emitted
+                        # phantom edges one component short of the real
+                        # target (round-3 review MAJOR-2: e.g.
+                        # `use super::super::import_jobs::…` inside a nested
+                        # inline mod resolved to features::import_jobs
+                        # instead of features::knowledge::import_jobs, and a
+                        # cross-feature f1->f2 edge from mod tests vanished).
+                        resolved = relative_rust_path(path[offset:], scope_modules[owner])
                         return canonical_crate_module_path(resolved, aliases) if resolved else None
                     owner = module_scope(parent)
                     offset += 1
@@ -1063,9 +1076,14 @@ def scan_rust(root: Path) -> tuple[dict[str, Counter[str]], list[list[str]]]:
     feature_edge_counts: Counter[tuple[str, str]] = Counter()
     tauri_command_pattern = re.compile(r"#\s*\[\s*tauri\s*::\s*command\b")
     tauri_handler_pattern = re.compile(r"generate_handler\s*!\s*\[(.*?)\]", re.DOTALL)
-    # Process-group kills must use kill(2) directly. Spawning an external
-    # `kill` binary is unsafe because affected procps-ng versions can parse a
-    # valid negative process-group id as kill(-1).
+    # Process-group kills must be issued through kill(2) directly. Never
+    # spawn an external `kill` binary: procps-ng 4.0.4 misparses the valid
+    # negative pid in `kill -9 -<pgid>` as -1 (kill(-1) signals every process
+    # of the user and took down whole desktop sessions; see
+    # platform::process::kill_process_tree). The rule applies to every Rust
+    # file: platform/os/posix.rs carries the live Unix kill_pid_tree
+    # (consumed by linux and, via the unsupported.rs re-export, by macOS), so
+    # no file-level exception may waive it.
     external_group_kill_patterns = [
         re.compile(r'Command\s*::\s*new\s*\(\s*"(?:[^"]*/)?kill"'),
         re.compile(r'::\s*new\s*\(\s*"(?:[^"]*/)?kill"\s*\)'),
@@ -1190,7 +1208,8 @@ def scan_resources(root: Path) -> dict[str, Counter[str]]:
     for path in common_root.rglob("*"):
         if not path.is_file():
             continue
-        # 包管理器按 lockfile 生成的依赖不会提交，由独立打包契约负责校验。
+        # Generated package-manager dependencies are ignored and never committed.
+        # Packaging has its own lockfile/install contract for this directory.
         if "node_modules" in path.parts:
             continue
         try:

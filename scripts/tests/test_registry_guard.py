@@ -1156,12 +1156,14 @@ class DuplicateRegistrationTests(unittest.TestCase):
                 guard.main()
         self.assertIn("takes no arguments", str(ctx.exception))
 
-    def test_list_tests_invokes_locked_no_default_features_cargo(self):
+    def test_list_tests_invokes_locked_benchmark_hooks_cargo(self):
         # Round-12: the cargo invocation is a contract — same manifest,
         # --locked as the build step right before it (artifact reuse), terse
         # listing, color pinned off. This repo's CI legs build default
         # features + benchmark-hooks, so the listing mirrors that spelling
         # (the closed fork's guard carries the no-default-features variant).
+        # Renamed round-3 review: the old name still described the closed
+        # fork's spelling while the body asserts the opposite.
         captured = {}
 
         class FakeResult:

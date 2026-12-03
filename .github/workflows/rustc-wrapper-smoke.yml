@@ -265,14 +265,14 @@ jobs:
             wrapper="./rustc-stack-wrapper"
           fi
           # cargo 调用约定:wrapper 收到 [rustc, --version, --verbose],必须把
-          # 三者作为三个独立 argv 元素原样交给链上命令;命令替换收集输出,
-          # grep -Fqx 整行精确比对(合并参数只剩一行、argc=1,均转红)。
+          # 三者作为三个独立 argv 元素原样交给链上命令;命令替换收集整段输出
+          # 后做全输出精确等值断言(r3 复审 minor:逐行 grep -Fqx 钉了行集合
+          # 与计数,但对「参数换位」变异不敏感——换位后每个成员行仍逐一命中;
+          # 等值断言零成本钉住行序。herestring/等值形式与第 3 步一致,不引入
+          # set -o pipefail 下的 SIGPIPE 管道形状)。
           out="$(RUSTC_WRAPPER_CHAIN="$PWD/chain-probe.exe" "$wrapper" rustc --version --verbose)"
-          printf '%s\n' "$out" | grep -Fqx 'chain_probe_stack=[16777216]'
-          printf '%s\n' "$out" | grep -Fqx 'chain_probe_argc=3'
-          printf '%s\n' "$out" | grep -Fqx 'chain_probe_arg=[rustc]'
-          printf '%s\n' "$out" | grep -Fqx 'chain_probe_arg=[--version]'
-          printf '%s\n' "$out" | grep -Fqx 'chain_probe_arg=[--verbose]'
+          expected="$(printf 'chain_probe_stack=[16777216]\nchain_probe_argc=3\nchain_probe_arg=[rustc]\nchain_probe_arg=[--version]\nchain_probe_arg=[--verbose]')"
+          test "$out" = "$expected"
           # 退出码透传(round-23):链上命令的非零退出必须原样穿过 wrapper
           # (sh 走 exec 天然传播;rs 显式传播 status.code())。此前探针恒退出 0,
           # 该半边契约在 CI 零断言。信号死亡的 rs 折叠系已披露边界,此处只钉退出码。
