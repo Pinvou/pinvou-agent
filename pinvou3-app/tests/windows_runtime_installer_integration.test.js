@@ -43,12 +43,12 @@ test("Windows runtime installer adapter integration", { skip: skipReason }, () =
   try {
     const runtime = describeWindowsRuntime();
     // The descriptor records the staged VC++ payload. Stages produced by
-    // this repo are inventory-cleaned: the payload/ tree is only the
-    // transient copy source inside the resolver's temporary root and is
-    // deleted after staging, so Get-RuntimeDescriptorContent writes the
-    // expanded/ copy (".../expanded/vc_redist/...", forward slashes).
-    // Externally produced payload-retained stages keep payload/vc_redist/
-    // and the descriptor records that entry first. Either way,
+    // this repo are payload-retained: the stagedFiles trust-anchor snapshot
+    // keeps the payload/ tree inside the stage, so
+    // Get-RuntimeDescriptorContent records the payload/ copy
+    // (".../payload/vc_redist/...", forward slashes) and fails closed when
+    // it is missing (the legacy expanded/ fallback was removed with the
+    // reuse-gate rework). Either way,
     // describeWindowsRuntime resolves the recorded entry to an absolute
     // host path (backslashes on Windows, normalized before matching) and
     // re-verifies its bytes and SHA-256 against the trusted manifest.
