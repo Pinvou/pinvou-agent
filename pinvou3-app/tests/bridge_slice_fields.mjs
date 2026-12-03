@@ -4,7 +4,6 @@
 // FE14 wave 5 起注册表收敛到 shared/bridge-shared-helpers.js（两 lane 一份），
 // 这里读取同一份常量。
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
 
 export function parseSliceFields(source) {
   const match = source.match(/const STATE_SLICE_FIELDS = \{([\s\S]*?)\n {2}\};/);
@@ -19,8 +18,3 @@ export function parseSliceFields(source) {
   return domains;
 }
 
-export function desktopSliceFields() {
-  return parseSliceFields(
-    readFileSync(new URL('../src/shared/bridge-shared-helpers.js', import.meta.url), 'utf8'),
-  );
-}

@@ -480,15 +480,10 @@ function bootWebBridge() {
       eof: true,
     };
   };
-  // 冷读窗口核对协议(bridge.js 后台读取/前台切换共用):快照读取后追配
-  // get_session_timeline 与 get_session_transcript_revision 两读,快照带
-  // revision 而版本查询失败时整对重读一次。harness 缺省按快照自带 revision
-  // (1)一致应答、时间线为空,保持单次冷加载——本文件的 chunkLoads 计数
-  // 断言度量的是 LRU 驱逐/重水化,不是核对重试(重试契约由
-  // session_nav_race.test.mjs 钉);缺这两桩时版本查询落空返回 null,
-  // 每次冷加载都会走「核对失败→重读」路径,计数按设计翻倍。
+  // web 桥冷读只取快照与时间线两桩:没有修订号核对(桌面 sessions.js 的
+  // 「版本查询-整对重读」收口是桌面专属)。harness 缺省时间线为空,保持单次
+  // 冷加载——本文件的 chunkLoads 计数断言度量的是 LRU 驱逐/重水化。
   handlers.get_session_timeline = () => [];
-  handlers.get_session_transcript_revision = () => 1;
   return {
     flat, storage, calls, handlers, deferreds, listeners,
     view() { return flat.getState(); },

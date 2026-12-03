@@ -44,27 +44,32 @@ export async function prepareFixtureModules(server, entries, { timeoutMs = 30_00
     }
   };
   let timer;
+  const work = (async () => {
+    await optimizer?.scanProcessing;
+    let generation;
+    do {
+      expired();
+      generation = optimizer?.metadata.browserHash;
+      const seen = new Set();
+      for (const entry of entries) await walk(entry, seen);
+      // Vite's idle promise settles only for its FIRST crawl. Keep it for
+      // initial optimizer coordination; the explicit walk is the barrier
+      // for later fixture entries after server.listen()/browser launch.
+      await environment.waitForRequestsIdle();
+      await optimizer?.scanProcessing;
+      await Promise.all(Object.values(optimizer?.metadata.discovered || {})
+        .map(dependency => dependency.processing));
+      // A prebundle may invalidate URLs while preparing a late entry.
+      // Follow its final generation under the same single setup deadline.
+    } while (generation !== optimizer?.metadata.browserHash);
+  })();
+  // The deadline timer can win this race on slow servers; without a handler
+  // the losing work promise's late rejection surfaces as an unhandledRejection
+  // and crashes the whole test-file process.
+  work.catch(() => {});
   try {
     await Promise.race([
-      (async () => {
-        await optimizer?.scanProcessing;
-        let generation;
-        do {
-          expired();
-          generation = optimizer?.metadata.browserHash;
-          const seen = new Set();
-          for (const entry of entries) await walk(entry, seen);
-          // Vite's idle promise settles only for its FIRST crawl. Keep it for
-          // initial optimizer coordination; the explicit walk is the barrier
-          // for later fixture entries after server.listen()/browser launch.
-          await environment.waitForRequestsIdle();
-          await optimizer?.scanProcessing;
-          await Promise.all(Object.values(optimizer?.metadata.discovered || {})
-            .map(dependency => dependency.processing));
-          // A prebundle may invalidate URLs while preparing a late entry.
-          // Follow its final generation under the same single setup deadline.
-        } while (generation !== optimizer?.metadata.browserHash);
-      })(),
+      work,
       new Promise((_, reject) => {
         timer = setTimeout(() => reject(new Error('fixture module setup budget exceeded')), timeoutMs);
       }),

@@ -187,10 +187,9 @@ test('web cold replay preserves first duplicate tool matching and cached session
     });
   });
 
-  // 冷读配对验收(2026-11-28 review P2 批8):快照带修订号时版本查询必须
-  // 成功且一致,否则「已知版本的核对失败」走整对重读并省略时间线——夹具
-  // 须回传与快照一致的修订号,保证本用例钉的是冷回放与缓存导航本身。
-  rt.setHandler('get_session_transcript_revision', () => 'fixture-revision');
+  // 冷读回放夹具:web 桥冷读只取快照与时间线,不做修订号核对(桌面批8的
+  // 「版本查询-整对重读」收口是桌面专属,web 桥未实现),本用例钉的是冷回放
+  // 与缓存导航本身。
   assert.equal(await rt.sessions.switchToSession('replay-A'), true);
   const rows = () => Array.from(rt.view().chatItems.filter(item => item.type === 'tool'), item => ({
     command: item.args.command, output: item.output, state: item.state, success: item.success,
@@ -502,13 +501,11 @@ test('web discardPlan：成功路径必须回写 planResolutionConfirmed（tauri
   }, '成功放弃方案后必须确认卡片已决议；否则 catch 复位守卫会把已放弃卡复活为 active');
 });
 
-// ── 迟到的后台读取(2026-11-28 review P2):web 桥与桌面 sessions.js 是逐行
-// 镜像,后台缓冲提交必须带同一批次序/前台归属验收(behavioral 版在桌面
-// session_nav_race.test.mjs;此处按文本镜像约定锁定守卫不被单侧移除)。
-// ── 已知正文版本核对失败仍接受他版时间线(2026-11-28 review P2 批8):
-// 前台冷读 behavioral 版 ── 快照带修订号而版本查询失败:整对重读,重读仍
-// 不可证时省略时间线;快照本无修订号(旧版后端)时保持放行。注意时间线
-// handler 必须回传 promise:前台读取链对返回值调用 .catch。
+// ── 旧版快照直通(2026-11-28 review P2 场景的 web 侧现状)── 披露:桌面
+// sessions.js 在此树独有后台批次序(backgroundLoadSeq)与前台归属验收守卫,
+// web 桥未实现该收口,对应的迟到后台读取/回填 behavioral 测试为桌面专属
+// (session_nav_race.test.mjs)。web 侧能锁定的契约是:快照不带修订号字段时
+// 冷读照常直通,时间线照常呈现,不做任何诊断或拦门。
 test('web cold read keeps the legacy pass-through when the snapshot itself has no revision', async () => {
   const rt = bootWebBridge();
   const chunkLoads = [];
@@ -520,15 +517,9 @@ test('web cold read keeps the legacy pass-through when the snapshot itself has n
     });
   });
   rt.setHandler('get_session_timeline', async () => [{ turn_id: 't-legacy', event: 'user_start', timestamp: 5, ts: '1970-01-01T00:00:05Z' }]);
-  rt.setHandler('get_session_transcript_revision', async () => { throw new Error('revision probe unavailable'); });
   assert.equal(await rt.sessions.switchToSession('chat-legacy'), true);
   assert.equal(chunkLoads.length, 1,
     'a legacy snapshot without its own revision must pass without a retry');
   assert.equal(rt.view().turnTimeline.length, 1,
     'the legacy pass-through keeps its timeline (no diagnostic, no gate)');
 });
-
-// ── 运行中恢复的缓存时间线回填(2026-11-28 review P2):web 桥与桌面
-// sessions.js 逐行镜像 ── 核对失败省略的时间线不得被旧缓存整体填回,只采用
-// 能与当前正文配对、已收口且轮次身份可证实的缓存轮次;behavioral 版在桌面
-// session_nav_race.test.mjs,此处按文本镜像约定锁定守卫不被单侧移除。

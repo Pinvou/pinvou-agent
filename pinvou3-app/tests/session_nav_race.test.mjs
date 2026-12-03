@@ -52,7 +52,7 @@ function loadSessionsFeature(overrides) {
   };
   const sessionStates = {};
   const deferreds = {};
-  const calls = { invoke: [], invokeArgs: [] };
+  const calls = { invoke: [] };
   const api = factory(Object.assign({
     state,
     sessionStates,
@@ -62,9 +62,8 @@ function loadSessionsFeature(overrides) {
     addSystemItem(text) { state.chatItems.push({ type: 'system', text, id: 'sys-' + (state.chatItems.length + 1) }); },
     addChatItem(item) { item.id = item.id || ('item-' + (state.chatItems.length + 1)); state.chatItems.push(item); },
     timeStr() { return ''; },
-    invoke(name, args) {
+    invoke(name) {
       calls.invoke.push(name);
-      calls.invokeArgs.push({ name, args });
       if (deferreds[name] && deferreds[name].promise) return deferreds[name].promise;
       return Promise.resolve({});
     },
@@ -479,39 +478,6 @@ for (const [source, command, modelRef] of [
   }
 }
 
-// ── 冷读窗口核对(2026-11-26 review 指控 1;2026-11-27 评审 P2 指控 1/2)──
-// 后台加载必须「先快照 → 再时间线 → 后核对版本」顺序读取,revision 实参用
-// `id`(Rust 命令签名 id: String;sessionId 会被当作缺参拒绝,读取失败按
-// 「缺 revision」放行使核对静默失效);整对验收通过才改写缓存,重试仍不一致
-// 时换用重读快照并放弃时间线(省略无法归属的徽标)。
-
-// 同步注册六个 deferred:每个名字的第二个 defer 在首个同名 invoke 已被消费
-// 之后才覆盖注册表,微任务级联按「resolve 即触发下一个 await」推进,全部
-// 调用点确定可命中各自的 deferred(首个 load_session 在 api 调用时同步发出)。
-// eslint-disable-next-line no-unused-vars -- 移植的回归场景驱动器暂未接线，保留实现与场景注释供后续接线
-function driveBackgroundReads(rt, revisions) {
-  const firstLoad = rt.defer('load_session');
-  const firstTimeline = rt.defer('get_session_timeline');
-  const firstRevision = rt.defer('get_session_transcript_revision');
-  const p = rt.api.ensureSessionBufferLoaded('bg-edit');
-  firstLoad.resolve({ metadata: { id: 'bg-edit', message_count: 2 }, messages: [
-    { role: 'user', content: [{ type: 'text', text: '旧问题' }] },
-    { role: 'assistant', content: [{ type: 'text', text: '旧回答' }] },
-  ], transcript_revision: 'r1' });
-  firstTimeline.resolve([{ turn_id: 't-live', event: 'user_start', live: true }]);
-  firstRevision.resolve(revisions.first);
-  const retryLoad = rt.defer('load_session');
-  const retryTimeline = rt.defer('get_session_timeline');
-  const retryRevision = rt.defer('get_session_transcript_revision');
-  retryLoad.resolve({ metadata: { id: 'bg-edit', message_count: 2 }, messages: [
-    { role: 'user', content: [{ type: 'text', text: '编辑后的问题' }] },
-    { role: 'assistant', content: [{ type: 'text', text: '新的回答' }] },
-  ], transcript_revision: revisions.secondSnapshot });
-  retryTimeline.resolve([{ turn_id: 't-live2', event: 'user_start', live: true }]);
-  retryRevision.resolve(revisions.second);
-  return p;
-}
-
 // ── 迟到的后台读取(2026-11-28 review P2):提交按批次序验收写入资格 ──
 // 同一空闲会话并发两次后台读取(会话事件与辅助链路各自触发):各自的三段
 // 读取都能通过版本核对,但先发起的快照更旧;旧结果在新结果之后返回并提交,
@@ -532,10 +498,8 @@ test('a late background read must not roll a newer committed buffer back', async
     { role: 'assistant', content: [{ type: 'text', text: '新的回答' }] },
   ], transcript_revision: 'r2' });
   const newTimeline = rt.defer('get_session_timeline');
-  const newRevision = rt.defer('get_session_transcript_revision');
   await Promise.resolve();
   newTimeline.resolve([{ turn_id: 't-new', event: 'user_start', timestamp: 10, ts: '1970-01-01T00:00:10Z' }]);
-  newRevision.resolve('r2');
   await second;
   const buf = rt.sessionStates['bg-edit'];
   assert.equal(buf.messages[0].content[0].text, '编辑后的问题',
@@ -550,10 +514,8 @@ test('a late background read must not roll a newer committed buffer back', async
     { role: 'user', content: [{ type: 'text', text: '旧问题二' }] },
   ], transcript_revision: 'r1' });
   const oldTimeline = rt.defer('get_session_timeline');
-  const oldRevision = rt.defer('get_session_transcript_revision');
   await Promise.resolve();
   oldTimeline.resolve([{ turn_id: 't-old', event: 'user_start', timestamp: 5, ts: '1970-01-01T00:00:05Z' }]);
-  oldRevision.resolve('r1');
   await first;
   assert.equal(buf.messages[0].content[0].text, '编辑后的问题',
     'a late read whose batch seq was superseded must not roll the cache back to the older body');
@@ -574,10 +536,8 @@ test('a background read that lost the session to the foreground must not commit'
     { role: 'assistant', content: [{ type: 'text', text: '旧回答' }] },
   ], transcript_revision: 'r1' });
   const timeline = rt.defer('get_session_timeline');
-  const revision = rt.defer('get_session_transcript_revision');
   await Promise.resolve();
   timeline.resolve([]);
-  revision.resolve('r1');
   await pending;
   const buf = rt.sessionStates['bg-edit'];
   assert.equal(buf.messages.length, 0,
@@ -585,78 +545,3 @@ test('a background read that lost the session to the foreground must not commit'
   assert.equal(buf.loadedFromDisk, false,
     'the abandoned read must not mark the buffer disk-loaded either');
 });
-
-async function waitForInvokeCount(rt, name, count) {
-  for (let i = 0; i < 100; i += 1) {
-    if (rt.calls.invoke.filter(called => called === name).length >= count) return;
-    await Promise.resolve();
-  }
-  assert.ok(rt.calls.invoke.filter(called => called === name).length >= count,
-    `expected the ${count}th ${name} invoke to be issued`);
-}
-
-// ── 版本核对失败仍接受他版时间线(2026-11-28 review P2 批8):「旧响应本就
-// 没有版本」与「已知版本的核对失败」必须区分 ── 冷读旧正文后若编辑重发已
-// 落盘,独立版本查询失败(null)不得当作一致放行:新时间线会配到旧问题(旧
-// 问题显示新轮身份与处理中)。快照带修订号而版本查询失败 → 整对重读;重读
-// 仍不可证 → 用重读快照(内容更新)、省略时间线;快照本无修订号(旧版后端)
-// → 保持放行,不因诊断缺席丢配对。
-
-// 逐拍推进:等第 count 次 name invoke 真正发出再 resolve/reject,保证
-// 「被拒 promise 的 await 挂载先于 reject」(否则 unhandledRejection 会让
-// 测试文件整体判红,即使子断言全绿),也保证重试轮的 defer 注册晚于上一
-// 轮同命令 invoke 的发出(invoke 按「发出时刻」绑定注册表)。
-// ── 半成品发布与时间线退回(2026-11-28 review P2 批8):最后一次等待后
-// 验证写入资格并一次提交完整快照 ── 此前正文先 hydrate、展示先清空,再逐
-// 个 await 辅助读取:窗口内前台快路径会收下「有正文、无时间线」的半成品
-// 缓存,回调随后把读取起点的旧时间线盖回直播状态(Completed 退回运行中)。
-// ── 运行中恢复的缓存时间线回填(2026-11-28 review P2)── 连续两次无法确认
-// 正文版本时,读取流程省略无法配对的时间线;switchToSessionInternal 的运行中
-// 恢复分支此前却用旧缓存(liveBuffer.turnTimeline)整体填回空数组——旧轮次
-// 的身份和在飞主张(live 行)被显示到新正文上:已收口的旧轮重新显示运行中,
-// 锚点越过新正文槽位的记录跌进位置回退池错贴徽标。回填只采用能与当前正文
-// 配对、已收口且轮次身份可证实的缓存轮次(2026-11-28 review P2 第二批:编辑
-// 重发复用槽位,「已收口+归属键可解析」错把旧失败轮贴到编辑后的新问题上);
-// 新鲜读取(核对通过)非空时整表采用,不走回填。
-// eslint-disable-next-line no-unused-vars -- 移植的回归场景驱动器暂未接线，保留实现与场景注释供后续接线
-function driveLiveHydrateWithRejectedPair(rt, body) {
-  const load1 = rt.defer('load_session');
-  const pending = rt.api.switchToSessionInternal('sched-a', false, 'test', { hydrateLiveSession: true });
-  load1.resolve({ metadata: { id: 'sched-a', message_count: body.length }, messages: body, transcript_revision: 'r1' });
-  return (async () => {
-    await waitForInvokeCount(rt, 'get_session_timeline', 1);
-    rt.defer('get_session_timeline').resolve([{ turn_id: 't-fresh-a', event: 'user_start', live: true }]);
-    await waitForInvokeCount(rt, 'get_session_transcript_revision', 1);
-    rt.defer('get_session_transcript_revision').resolve('r2');
-    await waitForInvokeCount(rt, 'load_session', 2);
-    rt.defer('load_session').resolve({ metadata: { id: 'sched-a', message_count: body.length }, messages: body, transcript_revision: 'r2' });
-    await waitForInvokeCount(rt, 'get_session_timeline', 2);
-    rt.defer('get_session_timeline').resolve([{ turn_id: 't-fresh-b', event: 'user_start', live: true }]);
-    await waitForInvokeCount(rt, 'get_session_transcript_revision', 2);
-    rt.defer('get_session_transcript_revision').resolve('r3');
-    await pending;
-  })();
-}
-
-// ── 缓存轮次身份核实(2026-11-28 review P2 第二批)── 编辑重发复用原槽位:
-// 已收口旧轮的归属键照样解析命中新问题占据的槽位,回填把旧轮次的失败状态、
-// ID 和完成时间贴到编辑后的问题上。身份核对两路:缓存快照与当前正文在该槽
-// 位的气泡文本一致;同槽位没有更新的 user_start(同一页编辑重发的乐观气泡
-// 已把缓存快照文本换成新问题,文本比对证不了异轮,靠同槽位更新的开行证伪)。
-// 无法核实的轮次一律省略,权威刷新自愈。
-// eslint-disable-next-line no-unused-vars -- 移植的回归场景驱动器暂未接线，保留实现与场景注释供后续接线
-function loadLiveHydrateWithTextBubbles() {
-  let stateRef = null;
-  const rt = loadSessionsFeature({ rerenderFromMessages() {
-    // 与真实重建同键同文:可见用户气泡带 messageIndex 与展示文本。
-    const st = stateRef;
-    st.chatItems = [];
-    (st.messages || []).forEach((message, index) => {
-      const text = message && message.role === 'user'
-        && Array.isArray(message.content) && message.content[0] && message.content[0].text;
-      if (text) st.chatItems.push({ type: 'user', messageIndex: index, text: String(text) });
-    });
-  } });
-  stateRef = rt.state;
-  return rt;
-}
