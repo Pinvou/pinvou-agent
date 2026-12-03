@@ -198,6 +198,11 @@ const OPEN_WATCH_POLL: Duration = Duration::from_millis(20);
 const OPEN_STDERR_SETTLE: Duration = Duration::from_millis(300);
 /// Bytes of the app's stderr kept while watching; the note quotes the tail.
 const OPEN_STDERR_TAIL_BYTES: usize = 2048;
+/// Round-2 review (J P2 + zhuowp P2): one [`drain_available`] pass reads at
+/// most this many chunks before returning "pipe still open" so the watch
+/// loop's launch deadline, time limits and cancellation stay observable
+/// against an always-ready producer (O_NONBLOCK bounds blocking, not work).
+const DRAIN_PASS_MAX_CHUNKS: usize = 64;
 static SESSION_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 // ---------------------------------------------------------------------------
@@ -2596,6 +2601,13 @@ fn drain_available<R: std::io::Read>(stderr: &mut Option<R>, tail: &mut Vec<u8>)
         return false;
     };
     let mut buf = [0u8; 4096];
+    // Round-2 review (J P2 + zhuowp P2): a per-pass chunk budget bounds the
+    // WORK, not just the retained tail — an always-ready producer could
+    // otherwise keep this pass reading forever and starve the caller's
+    // launch-deadline, settling-window and cancellation checks. When the
+    // budget runs out the pass returns "pipe still open" and KEEPS the
+    // reader: the next poll (or the reaper) continues from there.
+    let mut chunks = 0usize;
     loop {
         match reader.read(&mut buf) {
             Ok(0) => break,
@@ -2604,6 +2616,10 @@ fn drain_available<R: std::io::Read>(stderr: &mut Option<R>, tail: &mut Vec<u8>)
                 let overflow = tail.len().saturating_sub(OPEN_STDERR_TAIL_BYTES);
                 if overflow > 0 {
                     tail.drain(..overflow);
+                }
+                chunks += 1;
+                if chunks >= DRAIN_PASS_MAX_CHUNKS {
+                    return true;
                 }
             }
             Err(error) if error.kind() == ErrorKind::WouldBlock => return true,
@@ -3298,7 +3314,18 @@ fn sweep_orphans_with(argv0_of: impl Fn(u32) -> Option<String>) {
         // writes is touched (the pidfile is read back from disk).
         let auth_path = Path::new(&file.auth_path);
         if !auth_path.starts_with(&dir) && is_relocated_authority_path(auth_path) {
-            let _ = std::fs::remove_file(auth_path);
+            // Round-2 review (zhuowp P3): a FAILED unlink must keep the
+            // ownership record — sweeping the dir/pidfile here would lose
+            // the retry owner and strand the relocated cookie forever (the
+            // same contract the Drop path already honors). Leave the record
+            // for the next sweep pass, which retries the cookie first.
+            if let Err(error) = std::fs::remove_file(auth_path) {
+                log::warn!(
+                    "[computer_use] virtual display: cannot remove the relocated cookie                      {}: {error}; keeping the session record for a retry sweep",
+                    auth_path.display()
+                );
+                continue;
+            }
         }
         match std::fs::remove_dir_all(&dir) {
             Ok(()) => {
@@ -6555,6 +6582,59 @@ mod open_launch_tests {
     }
 
     #[test]
+    /// Round-2 review (zhuowp P3): the first sweep that cannot unlink a
+    /// relocated cookie must KEEP the session dir/pidfile (the retry owner)
+    /// — a failed cookie removal followed by record loss strands the cookie
+    /// forever. A later sweep (permissions restored) retries the cookie and
+    /// consumes the record.
+    #[test]
+    fn sweep_failure_keeps_the_record_and_a_later_sweep_retries_the_cookie() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let runtime = RuntimeDir::take("sweep-cookie-retry");
+        let vd_root = runtime.home.join("computer-use").join("vd");
+        std::fs::create_dir_all(&vd_root).expect("vd root");
+        let session = vd_root.join("vd-1");
+        std::fs::create_dir_all(&session).expect("session dir");
+        let cookie = runtime.dir.join("xauth_pinvou3-vd-1");
+        std::fs::write(&cookie, [0u8; 54]).expect("plant the cookie");
+        let pidfile = format!(
+            r#"{{"xvfb_pid":0,"wm_pid":null,"display":"","auth_path":{},"children":[],"started_at":1}}"#,
+            serde_json::Value::String(cookie.display().to_string())
+        );
+        std::fs::write(session.join(PIDFILE_NAME), pidfile).expect("pidfile");
+
+        // Make the cookie un-unlinkable: its PARENT dir read-only. The
+        // lock file inside the runtime dir must already exist so the sweep
+        // can still walk the tree.
+        let runtime_dir_mode = std::fs::metadata(&runtime.dir)
+            .unwrap()
+            .permissions()
+            .mode();
+        std::fs::set_permissions(&runtime.dir, std::fs::Permissions::from_mode(0o555))
+            .expect("make the runtime dir read-only");
+        sweep_orphans_with(|_| None);
+        std::fs::set_permissions(
+            &runtime.dir,
+            std::fs::Permissions::from_mode(runtime_dir_mode),
+        )
+        .expect("restore the runtime dir permissions");
+
+        assert!(
+            cookie.exists(),
+            "the stranded cookie must survive the failed sweep"
+        );
+        assert!(
+            session.join(PIDFILE_NAME).exists(),
+            "the pidfile (the retry owner) must survive the failed sweep"
+        );
+
+        // A later sweep with the failure gone retries the cookie and
+        // consumes the record.
+        sweep_orphans_with(|_| None);
+        assert!(!cookie.exists(), "the retry sweep removes the cookie");
+        assert!(!session.exists(), "the retry sweep consumes the record");
+    }
+
     fn sweep_removes_the_relocated_cookie_of_a_dead_session_and_nothing_else() {
         let runtime = RuntimeDir::take("sweep-relocated");
         // The sweep walks `<home>/computer-use/vd/*`.
@@ -6780,6 +6860,40 @@ mod open_launch_tests {
             buf[..chunk.len()].copy_from_slice(&chunk);
             Ok(chunk.len())
         }
+    }
+
+    /// Round-2 review (J P2 + zhuowp P2): an ALWAYS-READY reader (a chunk
+    /// for every read call, never WouldBlock) must not hold a pass forever —
+    /// the per-pass chunk budget returns "pipe still open" with the reader
+    /// kept, so the watch loop's deadline/cancellation checks stay
+    /// observable; the tail cap still bounds the retained bytes.
+    #[test]
+    fn drain_available_pass_is_budgeted_against_an_always_ready_reader() {
+        struct AlwaysReady;
+        impl std::io::Read for AlwaysReady {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                for byte in buf.iter_mut() {
+                    *byte = b'x';
+                }
+                Ok(buf.len())
+            }
+        }
+        let mut reader = Some(AlwaysReady);
+        let mut tail = Vec::new();
+        assert!(
+            drain_available(&mut reader, &mut tail),
+            "budget exhaustion reports the pipe still open (reader kept for the next pass)"
+        );
+        assert_eq!(
+            tail.len(),
+            OPEN_STDERR_TAIL_BYTES,
+            "the retained tail stays capped no matter how much streamed"
+        );
+        assert!(reader.is_some(), "the reader must survive a budgeted pass");
+        // A second pass makes the same bounded progress (the caller can keep
+        // polling; nothing about the budget consumes the reader).
+        assert!(drain_available(&mut reader, &mut tail));
+        assert_eq!(tail.len(), OPEN_STDERR_TAIL_BYTES);
     }
 
     #[test]
