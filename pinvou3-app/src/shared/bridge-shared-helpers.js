@@ -3909,7 +3909,10 @@
         state.savedModels = []; state.activeModelId = null;
         state.modelsListLoadFailed = true;
         notify();
-        return { accepted: true, failed: true };
+        // Round-36 review (J P2, round seven): the failed read's own START
+        // seq still fences the write that launched this chain — the save
+        // pipeline books it so evidence newer than it can prove deletion.
+        return { accepted: true, failed: true, requestedSeq: seq };
       }
       state.savedModels = (v && v.models) || [];
       state.lastConfirmedModels = [...((v && v.models) || [])];
@@ -3923,7 +3926,12 @@
       // (accepted:false)没有发布任何东西——链尾 state 仍反映 upsert 之前
       // 的世界,调用方不得把它当"落库后的确认观察"用(saveModel 的裁定
       // 与缺席退休地板都以此为前提)。
-      return { accepted: true, models: state.savedModels };
+      // Round-36 review (J P2, round seven): the accepted read's own START
+      // seq is the save pipeline's post-upsert evidence fence — saveModel
+      // carries it into every ordinary verdict so the UI books a boundary
+      // known to precede all post-write reads (the settlement-time global
+      // counter could already name a newer in-flight read).
+      return { accepted: true, models: state.savedModels, requestedSeq: seq };
     } catch {
       if (seq !== modelsLoadSeq.value) {
         return { accepted: false, requestedSeq: seq, publishedSeq: publishedModelsSeq, publishedModels: state.savedModels, publishedFailed: state.modelsListLoadFailed === true };
@@ -3932,7 +3940,7 @@
       state.modelsListLoadFailed = true;
       publishedModelsSeq = seq;
       notify();
-      return { accepted: true, failed: true };
+      return { accepted: true, failed: true, requestedSeq: seq };
     }
   }
 

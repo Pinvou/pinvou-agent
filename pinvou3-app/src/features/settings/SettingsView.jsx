@@ -591,7 +591,12 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
           // superseded 链携带自己的受理请求序号(r13 复审 P2:迟到删除释放)
           // ——此后任何代际更新的**受理**发布缺席该键即可退休(镜像 effect
           // 按代际判;deferred/旧桥无序号,维持 present-only)。
-          requestSeq: outcome && outcome.refresh === 'superseded' && outcome.requestedSeq != null
+          // Round-36 review (J P2, round seven): ok/failed verdicts carry
+          // the save pipeline's post-upsert read fence too — booking it
+          // gives the reservation a boundary known to precede all
+          // post-write reads, instead of the settlement-time counter that
+          // may already name a newer in-flight read.
+          requestSeq: outcome && outcome.requestedSeq != null
             ? outcome.requestedSeq
             : null,
         });
