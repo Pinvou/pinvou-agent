@@ -675,7 +675,11 @@ async function clickSettingsSection(page, label) {
     const el = document.querySelector('[data-testid="acp-providers-effective"]');
     if (!el) return false;
     const values = [...el.querySelectorAll('.font-mono')].map(span => (span.textContent || '').trim());
-    return values.includes('gpt-5.2') && values.includes('https://api.example.com/v1');
+    // CodeQL js/incomplete-url-substring-sanitization treats includes(url) as a prefix/substring
+    // containment check; the some(===) exact-equality form does not trigger it (same fix as b27788bbb for ui_smoke).
+    return values.includes('gpt-5.2')
+      // eslint-disable-next-line unicorn/prefer-includes -- exact-equality assertion; avoids a CodeQL false positive
+      && values.some(value => value === 'https://api.example.com/v1');
   }));
   rec('⑨.2 env 覆盖时徽标降格', await page.evaluate(() => {
     const section = document.querySelector('[data-testid="acp-providers-section"]');
@@ -686,7 +690,9 @@ async function clickSettingsSection(page, label) {
     if (!el) return false;
     // URL 明文可见；凭据只显示「已设置」掩码，值不得出现
     const values = [...el.querySelectorAll('.font-mono')].map(span => (span.textContent || '').trim());
-    return values.includes('https://env-override.example.com')
+    // The some(===) exact-equality form does not trip CodeQL's URL substring check (see the ⑨.1 comment above).
+    // eslint-disable-next-line unicorn/prefer-includes -- exact-equality assertion; avoids a CodeQL false positive
+    return values.some(value => value === 'https://env-override.example.com')
       && (el.textContent || '').includes('已设置（值已隐藏）');
   }));
 
