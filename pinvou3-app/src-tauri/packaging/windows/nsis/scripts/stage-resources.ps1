@@ -109,6 +109,28 @@ function Get-StagedTreeEntries {
   return $found
 }
 
+# Same \\?\ depth-first walk for SOURCE mapping roots: the runtime overlay maps
+# target/windows-runtime/<stageId>/expanded/node/, whose documented 263-char
+# depth is exactly the failure plain Get-ChildItem -Recurse cannot survive past
+# MAX_PATH (the reason Get-StagedTreeEntries exists for the staged side).
+# Returns unprefixed absolute paths, like Get-StagedTreeEntries.
+function Get-SourceTreeEntries {
+  param([string]$Root)
+  $found = [System.Collections.Generic.List[string]]::new()
+  $pendingDirectories = [System.Collections.Generic.Stack[string]]::new()
+  $pendingDirectories.Push((Get-StageExtendedPath $Root))
+  while ($pendingDirectories.Count -gt 0) {
+    $directory = $pendingDirectories.Pop()
+    foreach ($entry in [System.IO.Directory]::EnumerateFiles($directory, '*')) {
+      $found.Add((Get-PlainStagePath $entry))
+    }
+    foreach ($entry in [System.IO.Directory]::EnumerateDirectories($directory, '*')) {
+      $pendingDirectories.Push($entry)
+    }
+  }
+  return $found
+}
+
 function Get-NsisStagedRelativeFiles {
   if (-not (Test-Path -LiteralPath $stagingResourcesRoot -PathType Container)) {
     return @()
@@ -323,9 +345,13 @@ foreach ($property in $resourceProperties) {
 
   if (Test-Path -LiteralPath $sourcePath -PathType Container) {
     $sourcePrefix = $sourcePath.TrimEnd('\') + '\'
-    $mappingFiles = @(Get-ChildItem -LiteralPath $sourcePath -Recurse -File -Force | ForEach-Object {
-      [string]::Join('/', (@($destinationSpec.Trim('/'), $_.FullName.Substring($sourcePrefix.Length).Replace('\', '/')) | Where-Object { $_ }))
-    } | Sort-Object)
+    $mappingFiles = @(
+      Get-SourceTreeEntries -Root $sourcePath |
+        ForEach-Object {
+          [string]::Join('/', (@($destinationSpec.Trim('/'), $_.Substring($sourcePrefix.Length).Replace('\', '/')) | Where-Object { $_ }))
+        } |
+        Sort-Object
+    )
     Copy-DirectoryContents -Source $sourcePath -Destination $destinationPath
   } else {
     $mappingFiles = @($destinationSpec.Replace('\', '/').Trim('/'))
