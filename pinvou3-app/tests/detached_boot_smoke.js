@@ -91,7 +91,6 @@ function injectSource() {
   })();`;
 }
 
-// eslint-disable-next-line unicorn/prefer-top-level-await -- CommonJS 脚本直跑（package.json 无 type:module），无法使用顶层 await；catch 兜底承担清理与退出码语义
 (async () => {
   const { url } = await startUiTestServer();
   const browser = await puppeteer.launch({ executablePath: CHROME, headless: 'new',
@@ -169,5 +168,10 @@ function injectSource() {
 
   await browser.close(); fs.rmSync(PROFILE, { recursive: true, force: true });
   if (ok) { console.log('PASS: detached session/ACP及品悟Coding/monitor 启动与状态投影正常'); finishFixtures(0); }
+  else { finishFixtures(1); }
+// eslint-disable-next-line unicorn/prefer-top-level-await -- CommonJS 脚本直跑（package.json 无 type:module），无法使用顶层 await；catch 兜底承担清理与退出码语义
+})().catch(e => {
+  try { fs.rmSync(PROFILE, { recursive: true, force: true }); } catch { /* ignore */ }
+  console.error('FATAL', e.stack || e);
   finishFixtures(1);
-})();
+});

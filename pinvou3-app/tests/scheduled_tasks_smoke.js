@@ -325,7 +325,6 @@ async function openScheduledNav(page) {
   return true;
 }
 
-// eslint-disable-next-line unicorn/prefer-top-level-await -- CommonJS 脚本直跑（package.json 无 type:module），无法使用顶层 await；catch 兜底承担清理与退出码语义
 (async () => {
   const { server, url } = await startUiTestServer();
   const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'pinvou-scheduled-tasks-'));
@@ -1383,4 +1382,8 @@ async function openScheduledNav(page) {
     return finishFixtures(1);
   }
   console.log('PASS scheduled tasks UI');
-})();
+// eslint-disable-next-line unicorn/prefer-top-level-await -- CommonJS 脚本直跑（package.json 无 type:module），无法使用顶层 await；catch 兜底承担清理与退出码语义
+})().catch(e => {
+  console.error('FATAL', e.stack || e);
+  finishFixtures(1);
+});

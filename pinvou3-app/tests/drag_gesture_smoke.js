@@ -49,7 +49,6 @@ function injectSource(){return `(function(){
     dialog:{open:async()=>null}
   };
 })();`;}
-// eslint-disable-next-line unicorn/prefer-top-level-await -- CommonJS 脚本直跑（package.json 无 type:module），无法使用顶层 await；catch 兜底承担清理与退出码语义
 (async()=>{
   const {url:INDEX}=await startUiTestServer();
   const browser=await puppeteer.launch({executablePath:CHROME,headless:'new',userDataDir:PROFILE,args:['--no-sandbox']});
@@ -100,5 +99,10 @@ function injectSource(){return `(function(){
     if(!calls.some(c=>c.args&&c.args.kind==='codex-session'&&c.args.id==='coding-detach-1')){console.error('FAIL: Coding 会话长按未携带固定 session id，实际:',JSON.stringify(calls));ok=false;}
   }
   await browser.close();fs.rmSync(PROFILE,{recursive:true,force:true});
-  if(ok){console.log('PASS: 系统监控与 Coding 会话长按均触发正确 begin_detach_drag');finishFixtures(0);} finishFixtures(1);
-})();
+  if(ok){console.log('PASS: 系统监控与 Coding 会话长按均触发正确 begin_detach_drag');finishFixtures(0);}else{finishFixtures(1);}
+// eslint-disable-next-line unicorn/prefer-top-level-await -- CommonJS 脚本直跑（package.json 无 type:module），无法使用顶层 await；catch 兜底承担清理与退出码语义
+})().catch(e => {
+  try { fs.rmSync(PROFILE, { recursive: true, force: true }); } catch { /* ignore */ }
+  console.error('FATAL', e.stack || e);
+  finishFixtures(1);
+});
