@@ -793,7 +793,6 @@ const OutputLivePreview = ({ o, onOpen, outPreviewCache, runQueuedPreview, remem
         setFailedFilesLoading(false);
         setIdx(next);
       }, []);
-      const addToKbSourceRef = useRef('file');
       const invalidateFailedPagination = useCallback(() => {
         const current = failedPaginationRef.current;
         failedPaginationRef.current = {
@@ -1045,7 +1044,6 @@ const OutputLivePreview = ({ o, onOpen, outPreviewCache, runQueuedPreview, remem
         if (!paths || !paths.length) return;
         if (singleCollectionShortcut) {
           if (colls.length === 1) { try { replaceIndexState(await inv('kb_collection_add_sources', { collectionId: colls[0].id, paths })); } catch { /* silently degrade */ } }
-          else { addToKbSourceRef.current = kind === 'folders' ? 'folder' : 'file'; setAddToKb(paths); }
           return;
         }
         try { replaceIndexState(await inv('kb_collection_add_sources', { collectionId, paths })); } catch { /* silently degrade */ }
@@ -1783,12 +1781,5 @@ const OutputLivePreview = ({ o, onOpen, outPreviewCache, runQueuedPreview, remem
       );
     };
 
-
-    // ==========================================
-    // Monitor View (Material 3 Style)
-    // ==========================================
-    // 长按确认清除按钮（hold-to-confirm，防误触）：按住 850ms 进度填满才执行，
-    // 松手 / 移开 / 失焦即取消；执行时图标转一圈、变绿「已清除」，900ms 后复位。
-    // 鼠标 / 触摸 / 键盘(空格·回车)均支持。数字归零动画由父级 onClear 负责。
 
 export { KnowledgeView };

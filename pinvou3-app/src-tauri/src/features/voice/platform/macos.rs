@@ -8,11 +8,6 @@ pub fn engine_binary_name() -> &'static str {
     "pinvou-asr"
 }
 
-pub fn bundled_engine_intact(_path: &Path, _bundled_dir: Option<&Path>) -> bool {
-    // macOS 二期没有打包 ASR 引擎。
-    true
-}
-
 pub fn asr_tool_path() -> PathBuf {
     // 环境变量探测循环与 linux/windows 共用（platform::asr_tool_path_from_env）。
     super::asr_tool_path_from_env().unwrap_or_else(voice_asr::engine_path)
