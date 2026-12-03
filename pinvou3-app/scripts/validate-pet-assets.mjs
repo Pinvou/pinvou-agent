@@ -7,7 +7,11 @@ import { fileURLToPath } from 'node:url';
 const appRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const manifestPath = path.join(appRoot, 'src', 'features', 'pet', 'pet-manifest.json');
 const registryPath = path.join(appRoot, 'src', 'features', 'pet', 'pet-registry.js');
-const assetRoot = path.join(appRoot, 'src', 'assets', 'pet');
+// The gate test (tests/pet_asset_validation_gate.test.mjs) runs this script
+// against a throwaway copy of the asset tree with a deliberately corrupted
+// cover/atlas, so the tree root must be injectable; unset it behaves exactly
+// as before.
+const assetRoot = process.env.PINVOU_PET_ASSET_ROOT ?? path.join(appRoot, 'src', 'assets', 'pet');
 const expectedIds = ['lingling', 'langlang', 'ace-taffy'];
 const atlasRowsByVersion = Object.freeze({ 1: 9, 2: 11 });
 const releaseMode = process.argv.slice(2).includes('--release');
