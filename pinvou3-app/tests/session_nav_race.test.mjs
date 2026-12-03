@@ -30,6 +30,7 @@ function loadSessionsFeature(overrides) {
     activeSessionId: null,
     messages: [], chatItems: [], artifacts: [], queued: [],
     sessions: [], archivedSessions: [],
+    compactingSessions: {}, compactionStarts: {},
     scheduledTaskRecentRuns: [], scheduledTaskRuns: [],
     modeState: { mode: 'yolo', multiAgent: false },
     modeDefaults: { work: 'yolo', code: 'yolo' },
@@ -83,7 +84,7 @@ function loadSessionsFeature(overrides) {
     clearScheduledTaskSelection() {},
     invalidateScheduledRecentRunsForSession() {},
     refreshHistoryListForRun() { return Promise.resolve(); },
-    turnUsageDirty: false,
+    turnUsageDirty: {},
     basename(p) { return String(p || '').split('/').pop(); },
     isAbsPath() { return false; },
     filterSessionArtifacts(list) { return list; },
@@ -158,6 +159,20 @@ test('ensureSession：create_session 等待期间切到既有会话 → 返回 n
 });
 
 // ── archiveSession：失败回滚不劫持新草稿 ──────────────────────────
+
+for (const action of ['archiveSession', 'deleteSession']) {
+  test(`desktop ${action} restores the lane default after leaving the viewed session`, async () => {
+    const rt = loadSessionsFeature({
+      currentDraftModeState() { return { mode: 'plan', multiAgent: false }; },
+    });
+    rt.state.sessions = [{ id: 'chat-a', title: 'A' }];
+    rt.state.activeSessionId = 'chat-a';
+    rt.state.modeState = { mode: 'yolo', multiAgent: false };
+    assert.equal(await rt.api[action]('chat-a'), true);
+    assert.equal(rt.state.activeSessionId, null);
+    assert.equal(rt.state.modeState.mode, 'plan');
+  });
+}
 
 test('archiveSession（普通会话）：归档失败但等待期间再进草稿 → 不回滚 active', async () => {
   const rt = loadSessionsFeature();

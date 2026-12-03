@@ -6962,7 +6962,8 @@ async function desktopLightningDoesNotFallBackToItsOldMode() {
   handlers.get_mode_state = () => ({ mode });
   handlers.chat = ({ expectedMode }) => {
     submittedModes.push(expectedMode);
-    if (expectedMode !== mode) throw new Error('session_mode_changed');
+    // eslint-disable-next-line prefer-promise-reject-errors -- Tauri rejects with a bare string.
+    if (expectedMode !== mode) return Promise.reject('session_mode_changed');
     return String(submittedModes.length);
   };
   handlers.cancel_generation = () => ({ terminal: true, generation: 1 });
@@ -6977,6 +6978,57 @@ async function desktopLightningDoesNotFallBackToItsOldMode() {
   assert.deepEqual(submittedModes, ['plan', 'plan']);
   assert.equal(bridge.state.get('chat').queued[0].id, queued.id);
   assert.equal(bridge.state.get('chat').queued[0].modeChanged, true);
+  assert.equal(await bridge.chat.interruptAndSendQueued(sid, queued.id, 'yolo'), true);
+  assert.deepEqual(submittedModes, ['plan', 'plan', 'yolo']);
+  assert.equal(bridge.state.get('chat').queued.length, 0);
+}
+
+async function desktopFailedNonHeadLightningPreservesQueue(removePreceding) {
+  const harness = createBridgeHarness();
+  const { bridge, handlers } = harness;
+  const sid = 'chat-zap-non-head-mode-mismatch';
+  let mode = 'plan';
+  const submissions = [];
+  const cancel = deferred();
+  const cancelStarted = deferred();
+  handlers.get_mode_state = () => ({ mode });
+  handlers.chat = ({ expectedMode, message }) => {
+    submissions.push({ expectedMode, message });
+    // eslint-disable-next-line prefer-promise-reject-errors -- Match the native invoke boundary.
+    if (expectedMode !== mode) return Promise.reject('session_mode_changed');
+    return String(submissions.length);
+  };
+  handlers.cancel_generation = () => {
+    cancelStarted.resolve();
+    return cancel.promise;
+  };
+  await bridge.lifecycle.init();
+  await bridge.sessions.switchToSession(sid);
+  await bridge.chat.sendMessage('current turn', {}, null, 'plan');
+  mode = 'yolo';
+  await bridge.interaction.syncModeState();
+  await bridge.chat.sendMessage('first in queue', {}, null, 'yolo');
+  await bridge.chat.sendMessage('second in queue', {}, null, 'yolo');
+  await bridge.chat.sendMessage('third in queue', {}, null, 'yolo');
+  const [first, second, third] = bridge.state.get('chat').queued;
+  const zap = bridge.chat.interruptAndSendQueued(sid, second.id, 'plan');
+  await cancelStarted.promise;
+  if (removePreceding) {
+    bridge.chat.removeQueued(first.id);
+    harness.emit('chat:done', { session_id: sid, generation: 1 });
+  }
+  cancel.resolve({ terminal: true, generation: 1 });
+  assert.equal(await zap, false);
+  await tick();
+  const expected = [
+    { expectedMode: 'plan', message: 'current turn' },
+    { expectedMode: 'plan', message: 'second in queue' },
+  ];
+  if (!removePreceding) expected.push({ expectedMode: 'yolo', message: 'first in queue' });
+  assert.deepEqual(submissions, expected);
+  const remaining = bridge.state.get('chat').queued;
+  assert.deepEqual(Array.from(remaining, item => item.id), [second.id, third.id]);
+  assert.equal(remaining[0].modeChanged, true);
 }
 
 async function desktopMaterializedDraftDoesNotPublishAnUnconfirmedMode() {
@@ -9865,6 +9917,8 @@ Promise.resolve()
   .then(desktopBackgroundReplyUsesNativeSessionMode)
   .then(desktopModeRejectionRestoresItsOwningDraft)
   .then(desktopLightningDoesNotFallBackToItsOldMode)
+  .then(() => desktopFailedNonHeadLightningPreservesQueue(false))
+  .then(() => desktopFailedNonHeadLightningPreservesQueue(true))
   .then(desktopMaterializedDraftDoesNotPublishAnUnconfirmedMode)
   .then(remoteAcceptPlanConvergesAcrossClients)
   .then(activePlanSurvivesUnrelatedTerminalHydrate)

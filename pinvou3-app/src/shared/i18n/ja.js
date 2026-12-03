@@ -14,7 +14,7 @@ const conversationJa = {
   goLatest:label=>`${label}。最新メッセージへ移動`,
   elapsed:milliseconds=>{ const seconds=Math.max(0,Math.floor(milliseconds/1000)); if(seconds<60)return `${seconds}秒`; const minutes=Math.floor(seconds/60); const remaining=seconds%60; return remaining?`${minutes}分${remaining}秒`:`${minutes}分`; },
   segments:count=>`${count} 件`, running:'実行中', executionFailed:'実行失敗', executionFinished:'実行完了',
-  command:'コマンド', workingDirectory:'作業ディレクトリ', output:'出力', webContent:'Web コンテンツ', iwencaiNews:'iWenCai ニュース', webSearch:'Web 検索', search:'検索', textContent:'テキスト', webPage:'Web ページ', shellCommand:'シェルコマンドを実行',
+  command:'コマンド', workingDirectory:'作業ディレクトリ', output:'出力', webContent:'Web コンテンツ', iwencaiNews:'iWenCai ニュース', webSearch:'Web 検索', search:'検索', textContent:'テキスト', webPage:'Web ページ', shellCommand:'ターミナルコマンド',
   results:count=>`${count} 件の結果`, recognizedResults:count=>`${count} 件の結果を検出`, returnedResults:'結果を取得しました', inProgress:'進行中',
   searchCompacted:'検索結果は Agent に渡されました。圧縮結果から安定して抽出できる項目はありません。',
   resultSummaryOnly:'コンテキスト量を抑えるため、認識できた結果の概要のみ表示します。', collapseRaw:'生データを閉じる', viewRaw:'生データを表示', rawData:'生データ',
