@@ -62,7 +62,7 @@ pinvou_vc_redist_install:
   ${If} $6 != 0
     SetRegView lastused
     DetailPrint "VC++ prerequisite temp preflight failed: $7"
-    MessageBox MB_ICONSTOP|MB_OK "无法修复 Microsoft Visual C++ 运行库所需的系统临时目录。请确认以管理员身份安装，并检查安全策略或杀毒软件是否阻止了安装程序脚本。$\r$\nFailed to repair the Windows Installer temporary directories: $7. Verify the install is elevated and that security policy or antivirus is not blocking installer scripts.$\r$\nMicrosoft Visual C++ ランタイムに必要なシステム一時ディレクトリを修復できませんでした。管理者としてインストールされているか確認し、セキュリティポリシーやウイルス対策ソフトがインストーラースクリプトをブロックしていないか確認してください。: $7" /SD IDOK
+    MessageBox MB_ICONSTOP|MB_OK "无法修复 Microsoft Visual C++ 运行库所需的系统临时目录。请确认以管理员身份安装，并检查安全策略或杀毒软件是否阻止了安装程序脚本。$\r$\nFailed to repair the Windows Installer temporary directories: $7. Verify the install is elevated and that security policy or antivirus is not blocking installer scripts.$\r$\nMicrosoft Visual C++ ランタイムに必要なシステム一時ディレクトリを修復できませんでした。管理者としてインストールされているか確認し、セキュリティポリシーやウイルス対策ソフトがインストーラースクリプトをブロックしていないか確認してください（詳細: $7）。" /SD IDOK
     Abort
   ${EndIf}
   DetailPrint "$7"
@@ -89,7 +89,7 @@ pinvou_vc_redist_install:
 pinvou_vc_redist_exec_failed:
   SetRegView lastused
   DetailPrint "Microsoft Visual C++ Redistributable installer could not be started."
-  MessageBox MB_ICONSTOP|MB_OK "Microsoft Visual C++ Redistributable installer could not be started." /SD IDOK
+  MessageBox MB_ICONSTOP|MB_OK "无法启动 Microsoft Visual C++ Redistributable 安装程序。$\r$\nMicrosoft Visual C++ Redistributable installer could not be started.$\r$\nMicrosoft Visual C++ Redistributable のインストーラーを起動できませんでした。" /SD IDOK
   Abort
 
 pinvou_vc_redist_temp_failed:
@@ -101,7 +101,7 @@ pinvou_vc_redist_temp_failed:
 pinvou_vc_redist_exit_failed:
   SetRegView lastused
   DetailPrint "Microsoft Visual C++ Redistributable installation failed. Exit code: $5"
-  MessageBox MB_ICONSTOP|MB_OK "Microsoft Visual C++ Redistributable installation failed. Exit code: $5" /SD IDOK
+  MessageBox MB_ICONSTOP|MB_OK "Microsoft Visual C++ Redistributable 安装失败。退出代码：$5$\r$\nMicrosoft Visual C++ Redistributable installation failed. Exit code: $5$\r$\nMicrosoft Visual C++ Redistributable のインストールに失敗しました。終了コード: $5" /SD IDOK
   Abort
 
 pinvou_vc_redist_reboot:
