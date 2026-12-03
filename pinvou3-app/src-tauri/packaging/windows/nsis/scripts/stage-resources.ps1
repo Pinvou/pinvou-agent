@@ -43,6 +43,72 @@ function Write-Utf8WithoutBom {
   [System.IO.File]::WriteAllText($Path, $Content, $encoding)
 }
 
+# Adds the Windows extended-length (\\?\) prefix so .NET Framework file APIs
+# skip path normalization; the inverse maps the prefix back by shape (UNC-safe).
+# Same pattern as resolve-runtime.ps1's Get-ExtendedPath/Get-PlainPath: plain
+# Get-ChildItem -Recurse materializes FileSystemInfo objects through path
+# normalization and throws past MAX_PATH, which is exactly where the staged
+# node tree lands (npm's bundled node_modules exceeds 260 chars under deep
+# workspace roots -- see the Get-LongPathFiles comment in resolve-runtime.ps1).
+# Idempotent; accepts only absolute drive/UNC paths -- the staging root is
+# always absolute.
+function Get-StageExtendedPath {
+  param([string]$Path)
+  if ([string]::IsNullOrWhiteSpace($Path)) {
+    throw "Cannot build an extended path from an empty value"
+  }
+  if ($Path.StartsWith('\\?\', [System.StringComparison]::OrdinalIgnoreCase)) {
+    return $Path
+  }
+  if ($Path.StartsWith('\\', [System.StringComparison]::Ordinal)) {
+    return '\\?\UNC\' + $Path.Substring(2)
+  }
+  if ($Path -match '^[A-Za-z]:[\\/]') {
+    return '\\?\' + $Path
+  }
+  throw "Get-StageExtendedPath requires an absolute drive or UNC path: $Path"
+}
+
+function Get-PlainStagePath {
+  param([string]$Path)
+  if ($Path.StartsWith('\\?\UNC\', [System.StringComparison]::OrdinalIgnoreCase)) {
+    return '\\' + $Path.Substring(8)
+  }
+  if ($Path.StartsWith('\\?\', [System.StringComparison]::OrdinalIgnoreCase)) {
+    return $Path.Substring(4)
+  }
+  return $Path
+}
+
+# Depth-first walk through the \\?\ device namespace (hidden entries included:
+# EnumerateFiles/EnumerateDirectories do not filter on attributes, matching the
+# previous Get-ChildItem -Force behavior). Returns unprefixed absolute paths;
+# callers strip the staging prefix themselves. Order is not sorted -- the
+# callers below keep their previous deterministic sorts.
+function Get-StagedTreeEntries {
+  param([string]$Root, [switch]$Directories)
+  $found = [System.Collections.Generic.List[string]]::new()
+  $pendingDirectories = [System.Collections.Generic.Stack[string]]::new()
+  $pendingDirectories.Push((Get-StageExtendedPath $Root))
+  while ($pendingDirectories.Count -gt 0) {
+    $directory = $pendingDirectories.Pop()
+    if ($Directories) {
+      foreach ($entry in [System.IO.Directory]::EnumerateDirectories($directory, '*')) {
+        $found.Add((Get-PlainStagePath $entry))
+        $pendingDirectories.Push($entry)
+      }
+    } else {
+      foreach ($entry in [System.IO.Directory]::EnumerateFiles($directory, '*')) {
+        $found.Add((Get-PlainStagePath $entry))
+      }
+      foreach ($entry in [System.IO.Directory]::EnumerateDirectories($directory, '*')) {
+        $pendingDirectories.Push($entry)
+      }
+    }
+  }
+  return $found
+}
+
 function Get-NsisStagedRelativeFiles {
   if (-not (Test-Path -LiteralPath $stagingResourcesRoot -PathType Container)) {
     return @()
@@ -50,9 +116,9 @@ function Get-NsisStagedRelativeFiles {
 
   $prefix = [System.IO.Path]::GetFullPath($stagingResourcesRoot).TrimEnd('\') + '\'
   return @(
-    Get-ChildItem -LiteralPath $stagingResourcesRoot -Recurse -File -Force |
+    Get-StagedTreeEntries -Root $stagingResourcesRoot |
       ForEach-Object {
-        $_.FullName.Substring($prefix.Length).Replace('\', '/')
+        $_.Substring($prefix.Length).Replace('\', '/')
       } |
       Sort-Object
   )
@@ -65,9 +131,9 @@ function Get-StagedRelativeDirectories {
 
   $prefix = [System.IO.Path]::GetFullPath($stagingResourcesRoot).TrimEnd('\') + '\'
   return @(
-    Get-ChildItem -LiteralPath $stagingResourcesRoot -Recurse -Directory -Force |
+    Get-StagedTreeEntries -Root $stagingResourcesRoot -Directories |
       ForEach-Object {
-        $_.FullName.Substring($prefix.Length).Replace('\', '/')
+        $_.Substring($prefix.Length).Replace('\', '/')
       } |
       Sort-Object `
         @{ Expression = { $_.Split('/').Count }; Descending = $true }, `
@@ -80,9 +146,11 @@ function Get-StagedResourceBytes {
     return [long]0
   }
 
-  $measurement = Get-ChildItem -LiteralPath $stagingResourcesRoot -Recurse -File -Force |
-    Measure-Object -Property Length -Sum
-  return [long]$measurement.Sum
+  $total = [long]0
+  foreach ($path in Get-StagedTreeEntries -Root $stagingResourcesRoot) {
+    $total += [long]([System.IO.FileInfo]::new((Get-StageExtendedPath $path))).Length
+  }
+  return $total
 }
 
 function ConvertTo-NsisQuotedLiteral {

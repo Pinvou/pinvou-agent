@@ -126,7 +126,22 @@ assert.ok(
   (stageScript.match(/TrimEnd\('\\',\s*'\/'\)/gu) || []).length >= 2,
   "staging source and destination paths must both strip trailing separators before robocopy (both call sites)",
 );
-assert.match(stageScript, /Measure-Object -Property Length -Sum/u);
+// The byte walk must go through the \\?\ device namespace (same long-path
+// rule as the staged tree in resolve-runtime.ps1): plain Get-ChildItem
+// -Recurse throws past MAX_PATH, and this sum feeds the installer's
+// EstimatedSize. Pin the walk call and the extended FileInfo read so a revert
+// to provider-cmdlet enumeration fails here.
+assert.match(
+  stageScript,
+  /Get-StagedTreeEntries -Root \$stagingResourcesRoot/u,
+  "staged resource bytes must be measured through the long-path tree walk",
+);
+assert.match(
+  stageScript,
+  /\[System\.IO\.FileInfo\]::new\(\(Get-StageExtendedPath \$path\)\)\)\.Length/u,
+  "the byte walk must stat each file through the extended path form",
+);
+assert.match(stageScript, /File \/a \/r/u);
 assert.match(stageScript, /File \/a \/r/u);
 assert.match(stageScript, /!macro PINVOU_UNINSTALL_STAGED_RESOURCES/u);
 assert.match(stageScript, /function Get-StagedRelativeDirectories/u);
