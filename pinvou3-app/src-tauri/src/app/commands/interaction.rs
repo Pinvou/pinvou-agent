@@ -10,8 +10,14 @@ pub async fn compact_now(
     session_id: Option<String>,
     pool: State<'_, EnginePool>,
     store: State<'_, SessionStore>,
+    acp_pool: State<'_, crate::features::codex_acp::AcpPool>,
 ) -> Result<(), String> {
     let sid = require_active_sid(session_id, &store)?;
+    // Defense-in-depth ACP lane gate matching chat()/accept_plan/edit_last_turn:
+    // compact_now is web-allowlisted while EnginePool is ACP-unaware.
+    if acp_pool.is_acp(&sid) {
+        return Err(super::chat::ACP_CHAT_LANE_REJECTED.to_string());
+    }
     pool.compact_now(&sid)
         .await
         .map_err(|e| format!("compact_now: {e:#}"))
@@ -187,7 +193,13 @@ pub async fn accept_plan(
     display_message: Option<String>,
     store: State<'_, SessionStore>,
     pool: State<'_, EnginePool>,
+    acp_pool: State<'_, crate::features::codex_acp::AcpPool>,
 ) -> Result<SessionModeState, String> {
+    // Explicit ACP lane refusal matching chat() so ACP exclusion does not
+    // rely indirectly on missing native pending-plan claims.
+    if acp_pool.is_acp(&session_id) {
+        return Err(super::chat::ACP_CHAT_LANE_REJECTED.to_string());
+    }
     let mut reservation = pool
         .reserve_turn(&session_id)
         .map_err(|error| format!("reserve accept_plan turn: {error:#}"))?;
