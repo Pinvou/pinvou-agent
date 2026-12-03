@@ -3757,7 +3757,14 @@ mod tests {
         let gated_send_start = pool_source
             .find("#[cfg(any(feature = \"benchmark-hooks\", test))]\n    pub async fn send_user_message")
             .expect("the cfg-gated benchmark send_user_message must exist");
-        let gated_send_body = &pool_source[gated_send_start..gated_send_start + 4000];
+        // Anchor the window at the gated fn's real end (the next cfg attribute
+        // opens the sibling eval seam) instead of a fixed char span: a fixed
+        // span under-covers the fn's second half, which is exactly where a
+        // compile-out escape would hide.
+        let gated_send_body = &pool_source[gated_send_start..gated_send_start
+            + pool_source[gated_send_start..]
+                .find("#[cfg(any(feature = \"benchmark-hooks\", test))]\n    pub(crate) async fn send_eval_user_message")
+                .expect("the eval sibling seam must follow the gated benchmark send")];
         assert!(
             !gated_send_body.contains(restore_call),
             "the shield restore must not be relegated into the cfg-gated benchmark send (round-11 escape)"
