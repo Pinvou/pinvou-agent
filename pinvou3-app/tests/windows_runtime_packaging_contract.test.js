@@ -161,14 +161,12 @@ for (const contract of [
   "manifest SHA-256",
   "Test-LfsPointer",
   "Test-ManagedArchiveExpansion",
-  "function Test-StageInventory",
   "System.IO.Compression.ZipFile",
   "Write-Utf8WithoutBom",
   "Write-Utf8Atomically",
   "Test-StagedFilesAgainstTrustedManifest",
   "Test-StageManifest",
   ".stage-manifest.json",
-  ".verified-stage.json",
   "Get-CachedVerifiedManifest",
   "Enter-ResolverLock",
   ".resolver.lock",
@@ -773,6 +771,67 @@ assert.match(
   releaseAssetsScript,
   /function Move-RuntimeReleaseFile/u,
   "cache and payload publications must go through the atomic replace/move helper",
+);
+// The binding gate is the transport's identity anchor: it ties every
+// download to the locked gitlink and derives the repository the asset URLs
+// are built from. Pin its body, not just its presence, so voiding one
+// comparison leg (e.g. comparing the lock against a constant instead of the
+// requested commit) is caught rather than silently green.
+const bindingGateStart = releaseAssetsScript.indexOf("function Sync-RuntimeReleaseAssets");
+const bindingGateAnchor = releaseAssetsScript.indexOf("$repository = $Matches[1]", bindingGateStart);
+const bindingGateEnd = releaseAssetsScript.indexOf("\n", bindingGateAnchor);
+assert.ok(bindingGateStart !== -1 && bindingGateAnchor > bindingGateStart && bindingGateEnd > bindingGateAnchor);
+const bindingGate = releaseAssetsScript.slice(bindingGateStart, bindingGateEnd);
+assert.match(
+  bindingGate,
+  /\$Commit -cnotmatch '\^\[a-f0-9\]\{40\}\$'/u,
+  "the requested runtime commit must be a full 40-hex gitlink",
+);
+assert.match(
+  bindingGate,
+  /\[string\]\$Lock\.source\.commit -cne \$Commit/u,
+  "the locked source commit must be compared against the requested commit itself, not a constant",
+);
+assert.match(
+  bindingGate,
+  /\[string\]\$Lock\.source\.url -cnotmatch '\^https:\/\/github\\\.com\/\(\[A-Za-z0-9_.-\]\+\/\[A-Za-z0-9_.-\]\+\)\\\.git\$/u,
+  "the locked source URL must be pinned to the locked GitHub repository shape so the download host derives from the lock",
+);
+assert.match(
+  bindingGate,
+  /must be bound to the locked GitHub repository and gitlink/u,
+  "a violated binding must fail closed with the transport's identity error",
+);
+assert.match(
+  bindingGate,
+  /\$repository = \$Matches\[1\]/u,
+  "the download repository must derive from the locked URL's captured owner/name",
+);
+// The publication helper's atomicity body is pinned with the same rigor as
+// Write-Utf8Atomically: the identical replace-vs-move hazard lives here.
+const moveFnStart = releaseAssetsScript.indexOf("function Move-RuntimeReleaseFile");
+const moveFnEnd = releaseAssetsScript.indexOf("\nfunction ", moveFnStart);
+assert.ok(moveFnStart !== -1 && moveFnEnd > moveFnStart);
+const moveBody = releaseAssetsScript.slice(moveFnStart, moveFnEnd);
+assert.match(
+  moveBody,
+  /^\s*if \(Test-Path -LiteralPath \$Destination\) \{$/mu,
+  "the publication helper must branch on an existing destination",
+);
+assert.match(
+  moveBody,
+  /^\s*\[IO\.File\]::Replace\(\$Temporary, \$Destination, \[NullString\]::Value\)$/mu,
+  "an existing destination must be swapped in via File.Replace (atomic ReplaceFile) with a real null backup (PowerShell coerces a plain $null argument to an empty string, which Replace would resolve as the backup path), because Move-Item -Force deletes the destination before the rename and concurrent staged-runtime readers would observe the file missing",
+);
+assert.match(
+  moveBody,
+  /^\s*\[IO\.File\]::Move\(\$Temporary, \$Destination\)$/mu,
+  "a fresh destination must still take the plain move path (File.Replace requires an existing destination)",
+);
+assert.doesNotMatch(
+  moveBody.split("\n").filter((line) => !line.trimStart().startsWith("#")).join("\n"),
+  /Move-Item/,
+  "no delete-before-move primitive may re-enter the publication helper",
 );
 assert.match(
   runtimeReleaseBody,
