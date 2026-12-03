@@ -413,6 +413,16 @@ test('desktop save-size rejection text classifies to the saved-copy guidance', (
     'prefix matching keeps chained desktop error texts classified');
 });
 
+test('the desktop producer string itself stays pinned against silent drift', () => {
+  // 上面的用例钉住的是归类「结果」；这里把 Rust 侧的生产者字节也钉住——
+  // 否则 artifacts.rs 里的措辞一旦改动，桌面保存大小指引会静默降级为裸
+  // 文本回退，而所有测试仍然全绿。
+  assert.match(
+    readSource('src-tauri', 'src', 'app', 'commands', 'artifacts.rs'),
+    /markdown artifact is too large to save/u,
+  );
+});
+
 test('the desktop save-size guidance key exists in all three locales and names the saved copy', () => {
   for (const [locale, marker] of [['zh', '已保存的版本'], ['en', 'saved copy'], ['ja', '保存済みのバージョン']]) {
     const source = readSource('src', 'shared', 'i18n', `${locale}.js`);

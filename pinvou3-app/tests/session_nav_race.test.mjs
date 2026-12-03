@@ -179,7 +179,7 @@ test('unprotected materialization keeps the explicit-entry semantics', async () 
   assert.equal(rt.calls.invoke.filter(name => name === 'create_session').length, 1);
 });
 
-// ── materializeSession 后台物化（round-39 review P2，zhuowp）──
+// ── materializeSession 后台物化（评审 P2 处置）──
 // prompt 窗口决算发现用户已切到既有会话 B：B 非空使 protectUserDraft 拦不住，
 // 前台物化的 enterDraft + switchActiveTo 会把活动工作集切到新诊断会话并
 // notify——订阅快照携带诊断会话的正文，B 的视图在 ChatView 被顶掉。background
@@ -199,7 +199,7 @@ test('background materialization failure stays silent on the user session', asyn
   assert.equal(rt.state.composerDraft, '');
 });
 
-// ── 后台物化不得抢占后端活动会话（review P2，zhuowp：setActive 契约）──
+// ── 后台物化不得抢占后端活动会话（评审 P2：setActive 契约）──
 // 前端工作集停在 B 只是半边契约：create_session 的 set_active 后端缺省
 // unwrap_or(true)（src-tauri app/commands/sessions.rs），缺省调用会静默把
 // SessionStore.active 切到诊断会话——按活动会话键控的后端操作（定时记忆

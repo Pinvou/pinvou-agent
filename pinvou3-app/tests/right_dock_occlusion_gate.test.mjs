@@ -18,11 +18,10 @@ const main = read('../src/app/main.jsx');
 test('RightDock occlusion is a publication permit rather than a post-commit notice', () => {
   assert.match(rightDock, /onBeforeOcclusionPublish\(occlusionId, commit\)/);
   assert.match(rightDock, /const publish = \(\) => \{[\s\S]*setPublicationReady\(true\)/);
-  // The repair wave rewrote the return to its positive-condition dual
-  // (no-negated-condition lint); De Morgan-identical truth table:
-  // (!dock || !occlusionId) ⇔ !(dock && occlusionId) with the arms swapped.
-  // The permit semantics (true only after the native hide ACK, fail-closed
-  // otherwise) are unchanged.
+  // This tree's RightDock returns the nested conditional (not the
+  // positive-condition dual some sibling trees use); the pin below is
+  // line-accurate to it. The permit semantics (true only after the native
+  // hide ACK, fail-closed otherwise) are what the gate exists to hold.
   assert.match(rightDock, /return active \? \(dock && occlusionId \? publicationReady : true\) : false/);
   assert.match(rightDock, /const releaseOcclusion = dock\?\.releaseOcclusion/);
   assert.match(rightDock, /releaseOcclusion\(occlusionId\)/);
