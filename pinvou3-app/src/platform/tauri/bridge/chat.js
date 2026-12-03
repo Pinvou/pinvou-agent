@@ -2258,6 +2258,7 @@ function persistPinvouReviews() { return pinvouSharedtauriChat().persistPinvouRe
     }
     if (index < 0) return false; // chip already gone (double click / cancelled) — naturally single-flight
     const item = q[index];
+    const precedingIds = new Set(q.slice(0, index).map(entry => entry?.id));
     q.splice(index, 1);
     let skipResend = false;
     let steerSettlement = null;
@@ -2340,11 +2341,11 @@ function persistPinvouReviews() { return pinvouSharedtauriChat().persistPinvouRe
         expectedMode,
       );
     } catch (e) {
-      return restoreFailedQueuedZap(sid, item, index, e);
+      return restoreFailedQueuedZap(sid, item, precedingIds, e);
     }
   }
 
-  function restoreFailedQueuedZap(sid, item, index, error) {
+  function restoreFailedQueuedZap(sid, item, precedingIds, error) {
     console.warn("[pinvou3][chat-ui] interrupt-queued failed, restoring chip", {
       sid, error: error && error.toString ? error.toString() : error,
     });
@@ -2364,10 +2365,17 @@ function persistPinvouReviews() { return pinvouSharedtauriChat().persistPinvouRe
     const modeChanged = sessionModeChanged(error);
     if (modeChanged) item.modeChanged = true;
     const retryQueue = steeredQueueFor(sid);
-    if (retryQueue) retryQueue.splice(Math.min(index, retryQueue.length), 0, item);
+    if (retryQueue) {
+      // Earlier entries can disappear while cancellation or withdrawal is pending.
+      const firstLater = retryQueue.findIndex(entry => !precedingIds.has(entry?.id));
+      retryQueue.splice(firstLater === -1 ? retryQueue.length : firstLater, 0, item);
+    }
     if (modeChanged) {
       notify();
       if (state.activeSessionId === sid) void context.refreshActiveMode();
+      // An earlier chip can still send. flushQueued leaves a stale head
+      // parked for an explicit retry.
+      if (!isBusyFor(sid)) flushQueued(sid);
       return false;
     }
     runSyncOnSession(sid, function () {

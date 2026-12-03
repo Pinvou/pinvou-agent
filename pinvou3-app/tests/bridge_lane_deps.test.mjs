@@ -477,6 +477,7 @@ const EXPECTED_CLUSTER_KEYS = {
     'addSystemItem',
     'basename',
     'bt',
+    'currentDraftModeState',
     'currentStreamId',
     'currentStreamText',
     'enterDraft',

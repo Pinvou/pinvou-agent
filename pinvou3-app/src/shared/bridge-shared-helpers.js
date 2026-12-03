@@ -2158,6 +2158,8 @@
     if (state.activeSessionId !== id) return;
     state.activeSessionId = null;
     loadWorkingSetFrom(freshBuffer());
+    // An unopened desktop session is unknown. A new draft uses the lane default.
+    if (initialSessionMode === null) state.modeState = currentDraftModeState();
   }
 
   // web+tauriSessions 共享
@@ -6190,6 +6192,7 @@
     buf.loadedFromDisk = true;
     buf.sessionRevision = String(saved.transcript_revision || saved.transcriptRevision || buf.sessionRevision || "");
     buf.localTurnOwned = false;
+    buf.localTurnAdmission = null;
     buf.remoteTurnActive = false;
     buf.remoteTerminalSeen = false;
     buf.remoteBaselineMessageCount = null;
