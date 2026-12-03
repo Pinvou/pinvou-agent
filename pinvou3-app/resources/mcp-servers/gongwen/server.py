@@ -8,7 +8,7 @@
 写作(文种/话术/序号)由 skill 指导模型产出进字段;此 server 只做确定性套版与校验,
 一个字不改写内容。渲染细节见同目录 gbt9704_styles.py。
 """
-import sys, os, io, json, re, stat, tempfile
+import sys, os, io, json, re, shutil, stat, tempfile, time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import gbt9704_styles  # noqa: E402
@@ -199,6 +199,33 @@ def _artifacts_dir():
         art = os.path.join(os.path.expanduser("~"), ".pinvou3")
         os.makedirs(art, exist_ok=True)
     return art
+
+
+# 崩溃残留:进程被 SIGKILL/OOM 杀死时,隐藏的 .gongwen-* stage 目录会永远留在产物目录里
+# (会话 inventory 按隐藏名约定跳过它们,增长不可见)。启动时清扫 mtime 早于 1 小时的
+# 前缀目录:活跃渲染只持续数秒到数分钟,并发进程刚建的 stage 不会被误删。清扫全程
+# 忽略失败,绝不阻塞服务启动;只删本工具前缀的目录,不跟随符号链接(与 pptx 同口径)。
+_STAGE_DIR_PREFIX = ".gongwen-"
+_STAGE_DIR_MAX_AGE_SECONDS = 3600
+
+
+def _sweep_stale_stage_dirs(artifacts_root, now=None):
+    now = time.time() if now is None else now
+    try:
+        entries = list(os.scandir(artifacts_root))
+    except OSError:
+        return
+    for entry in entries:
+        if not entry.name.startswith(_STAGE_DIR_PREFIX):
+            continue
+        try:
+            if not entry.is_dir(follow_symlinks=False):
+                continue
+            if now - entry.stat(follow_symlinks=False).st_mtime < _STAGE_DIR_MAX_AGE_SECONDS:
+                continue
+            shutil.rmtree(entry.path, ignore_errors=True)
+        except OSError:
+            continue
 
 
 def _check(d):
@@ -419,6 +446,10 @@ def main():
     _session_artifacts_dir = next(
         (arg[len(prefix):] for arg in sys.argv[1:] if arg.startswith(prefix)), None
     )
+    # 与 _artifacts_dir 的落盘目录解析保持一致,启动时回收崩溃残留的 stage 目录。
+    artifacts_root = _session_artifacts_dir or os.environ.get("PINVOU3_SESSION_ARTIFACTS") or os.path.join(
+        os.path.expanduser("~"), ".pinvou3", "sessions", "default", "artifacts")
+    _sweep_stale_stage_dirs(artifacts_root)
     for line in sys.stdin:
         line = line.lstrip("﻿").strip()
         if not line:
