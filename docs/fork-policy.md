@@ -1,6 +1,6 @@
 # Pinvou 对 CodeWhale 底座的 fork 维护策略
 
-> 最后更新：2026-11-28。父仓按现有过渡规则对齐 CodeWhale 公开维护头。
+> 最后更新：2026-12-03。父仓按现有过渡规则对齐 CodeWhale 公开维护头。
 > 配套：`docs/fork-modifications.md`、`scripts/fork-guard.sh`、`docs/底座升级验收清单.md`
 > English: [`docs/fork-policy.en.md`](fork-policy.en.md)
 
@@ -8,10 +8,10 @@
 
 ## 0. 当前维护基线与验证边界
 
-- 当前公开维护头与父仓 gitlink：`44142616aa4aeeb1332c1f4496ea502baf880a29`（2026-11-28）。在 2026-11-24 基线 `cc2adf8ef` 上消费 7 个带 DCO 签署的公开维护提交（[CodeWhale #172](https://github.com/Pinvou/CodeWhale/pull/172), [#173](https://github.com/Pinvou/CodeWhale/pull/173), [#174](https://github.com/Pinvou/CodeWhale/pull/174), [#175](https://github.com/Pinvou/CodeWhale/pull/175), [#177](https://github.com/Pinvou/CodeWhale/pull/177), [#178](https://github.com/Pinvou/CodeWhale/pull/178), [#180](https://github.com/Pinvou/CodeWhale/pull/180)）。
-- 实测历史：上游 v0.9.12 `dcd4c200f` 之上 128 个提交，r1 `1fafee7e2` 之上 113 个；125 个带 DCO sign-off。未签名的提交仍为 #107 `f27672935`、#116 `e9a7f48da1` 与 #157 `687358f7e`（CodeWhale 仓 squash 合入未携带签署；父仓侧跟进提交带签署），2026-11-24 批的 21 个提交全部带签署，未签名集合不变。保留已发布历史，不改写维护分支。
+- 当前 fork 线头与父仓 gitlink：`41c4a1e79632ea8e816dbdfb57353a4070587cd6`（2026-12-03）。在 2026-11-28 公开维护头 `44142616aa4aeeb1332c1f4496ea502baf880a29`（2026-11-24 基线 `cc2adf8ef` 上消费的 [CodeWhale #172](https://github.com/Pinvou/CodeWhale/pull/172)/[#173](https://github.com/Pinvou/CodeWhale/pull/173)/[#174](https://github.com/Pinvou/CodeWhale/pull/174)/[#175](https://github.com/Pinvou/CodeWhale/pull/175)/[#177](https://github.com/Pinvou/CodeWhale/pull/177)/[#178](https://github.com/Pinvou/CodeWhale/pull/178)/[#180](https://github.com/Pinvou/CodeWhale/pull/180) 批次）之上新增 8 个带 DCO 签署的 fork 携带提交（Bing 搜索面硬化批次，随本父仓 PR 登记；该批次的 CodeWhale 侧公开 PR 发布并合入 `pinvou3-clean` 后，恢复 gitlink = 公开维护分支头的过渡口径）。
+- 实测历史：上游 v0.9.12 `dcd4c200f` 之上 136 个提交，r1 `1fafee7e2` 之上 121 个；133 个带 DCO sign-off。未签名的提交仍为 #107 `f27672935`、#116 `e9a7f48da1` 与 #157 `687358f7e`（CodeWhale 仓 squash 合入未携带签署；父仓侧跟进提交带签署），2026-12-03 批的 8 个提交全部带签署，未签名集合不变。保留已发布历史，不改写维护分支。
 - 不可变 tag `pinvou-v0.9.12-r3` 仍在 `61cb769be5b33abc64f64da4272f5b39a8b6c1fd`；r1 仍在 `1fafee7e26b60a59457a43bce50c63aa2ad9dbaf`。公开门禁仍要求 gitlink 等于维护头并验证 r3 标签，未放宽任何条件。
-- 实测 drift：585 files, +151334/-54626，净增 96708；384 个独立 `forkguard_*` 行为名（登记下限仍为 64）。原生 Windows 证据仅适用于原记录的执行提交，不扩展为本次集成树已执行；当前父仓 CI 和最终集成树审核仍须独立确认。
+- 实测 drift：586 files, +152817/-54728，净增 98089；387 个独立 `forkguard_*` 行为名（登记下限仍为 64）。原生 Windows 证据仅适用于原记录的执行提交，不扩展为本次集成树已执行；当前父仓 CI 和最终集成树审核仍须独立确认。
 
 - 升级前公开回退点是不可变 tag `pinvou-v0.9.5-r13`，head `f853f8f1566c57e6be40d5439a222a932aa79ef5`；同 SHA 的本地 branch `backup/pre-v0.9.12-sync` 只作便利引用。
 - r1 已成为可消费的受保护基线；rN 收口时父仓 gitlink、维护分支和不可变 tag 指向同一 commit。
