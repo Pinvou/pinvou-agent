@@ -264,6 +264,22 @@ def prepare(case, root, home):
     return request, prompts
 
 
+def _force_remove_tree(path):
+    # unlink/rmdir 的写权限检查落在父目录上：模型可把 __pycache__（或其
+    # 子目录）chmod 成不可写，让 rmtree(ignore_errors=True) 静默留下陈旧
+    # pyc，判分进程随后按陈旧字节码给出假 PASS（round-3 复审 MAJOR-1，
+    # chmod 0o555 缓存 + 同尺寸/mtime 复原改写已本机端到端复现）。沿删除
+    # 路径补齐写权限；chmod 也救不回的失败（如 root 属主目录）直接抛出，
+    # 由调用方 fail closed。
+    os.chmod(path, 0o700)
+    for child in path.iterdir():
+        if child.is_dir() and not child.is_symlink():
+            _force_remove_tree(child)
+        else:
+            child.unlink()
+    os.rmdir(path)
+
+
 def check_code(root):
     # pyc 新鲜度只看源 mtime（秒级）+ size：模型可同秒同尺寸改写源文件，
     # 让判分进程按陈旧字节码打分（评审 P2：假 PASS/假 FAIL 双向复现）。
@@ -274,7 +290,16 @@ def check_code(root):
         if cache_dir.is_symlink():
             cache_dir.unlink()
         elif cache_dir.is_dir():
-            shutil.rmtree(cache_dir, ignore_errors=True)
+            _force_remove_tree(cache_dir)
+    # 清理必须 fail closed（round-3 复审 MAJOR-1）：任何 __pycache__ 残留
+    # 都意味着判分将建立在不可信的字节码上（对抗性 chmod/竞态逃过清理），
+    # 拒绝判分而不是落到假 PASS。
+    leftovers = [str(path) for path in root.rglob("__pycache__")]
+    if leftovers:
+        raise PermissionError(
+            "workspace still contains __pycache__ after forced cleanup; "
+            "refusing to grade possibly stale bytecode: "
+            + ", ".join(leftovers[:3]))
     try:
         result = subprocess.run([sys.executable, "-B", "-m", "unittest", "-q"], cwd=root,
                                 capture_output=True, text=True, errors="replace",
@@ -520,8 +545,15 @@ def _run_locked(args, output):
     # 产出混合身份，汇总/裁决按 run_id 归属即响亮拒绝，但模型花费已经发生。
     foreign = {row.get("run_id") for row in rows} - {manifest["run_id"]}
     if foreign:
-        raise ValueError("receipt rows from a different run are present: "
-                         f"{sorted(str(value) for value in foreign if value is not None) or ['missing run_id']!r}; "
+        detail = sorted(str(value) for value in foreign if value is not None) or ["missing run_id"]
+        # r3 复审 nit：旁无 manifest（或旧 manifest 无 run_id 位）时此处新铸
+        # 身份，既有回执自然全部「不属于本运行」——真情况是绑定清单丢失，
+        # 按外来回执措辞会误导排查；行为不变（仍在模型花费前 fail-closed）。
+        cause = ("existing receipt rows cannot be attributed to a run: the "
+                 "run manifest beside them is gone (or never bound them)"
+                 if run_id is None else
+                 "receipt rows from a different run are present")
+        raise ValueError(f"{cause}: {detail!r}; "
                          f"resume binds {manifest['run_id']!r}")
     write(output / "manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
     done = {(r["model_id"], r["repetition"], r["scenario"], r["turn"])

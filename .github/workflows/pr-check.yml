@@ -135,13 +135,13 @@ jobs:
             # A ref creation reports the zero SHA as `before`, and a
             # force-push reports the previous head, which a fresh checkout
             # may no longer contain. Either way there is no usable old
-            # boundary: the validator's missing-base fallback now validates
-            # head alone (`head^!`), which would silently pass a pushed
-            # range whose new head is convention-clean while earlier commits
-            # in the push are not. Skip instead — those commits reached main
-            # through pull requests, whose base..head lane validates format,
-            # and dco.yml enforces the sign-off trailers there. Sign-offs are
-            # never this job's concern.
+            # boundary, and on this full checkout (fetch-depth: 0) the
+            # validator's missing-base fallback walks the whole reachable
+            # lineage instead of the pushed range. Those commits reached
+            # main through pull requests, whose base..head lane validates
+            # format, and dco.yml enforces the sign-off trailers there;
+            # re-validating already-gated history is not this job's
+            # concern, so skip.
             if [ "$before" = "0000000000000000000000000000000000000000" ] || \
               ! git cat-file -e "$before^{commit}" 2>/dev/null; then
               echo "No usable push boundary (ref created or history rewritten); skipping commit-message range validation."
@@ -745,7 +745,13 @@ jobs:
           fi
 
       - name: Gate policy test suite (scripts/tests)
-        run: python3 -m unittest discover -s scripts/tests -p 'test_*.py'
+        run: |
+          # The DST-boundary tests in test_app_automations_server skip
+          # silently without an IANA database; assert tzdata presence so a
+          # runner image that drops it turns this gate red instead of
+          # skipping green (round-3 review minor).
+          test -r /usr/share/zoneinfo/America/New_York
+          python3 -m unittest discover -s scripts/tests -p 'test_*.py'
 
       - name: Evaluation namespace isolation controls (no model calls)
         env:

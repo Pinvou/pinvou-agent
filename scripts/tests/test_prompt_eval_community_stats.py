@@ -239,19 +239,11 @@ class ReceiptReadEncodingPins(unittest.TestCase):
                 self.assertIn("中文模型".encode("utf-8"), result.stdout)
 
 
-class PlanCompletenessTests(unittest.TestCase):
-    """逐份输入按其自身运行计划核对报告完成度（round-16 评审 P2）。
-
-    - 通用汇总此前把中断后留下的一组完整记录当作完整报告：现按每份输入
-      旁的 manifest 声明（scenarios × model_ids × repetitions × case.json
-      计划轮数 × run 身份）逐份对账，未完成在输出行显式标记
-      completeness，--strict 改为拒绝；旁无 manifest 的历史档案保持现读法
-      并标记 legacy；
-    - 社区汇总此前在「有计划而回执为空」时成功输出空报告；改为拒绝；
-    - 社区汇总此前的场景并集核对会误拒各自完整但声明集合不同的多份输入；
-      改为逐份对账后放行。
-    判别形态：对账缺席时，中断夹具在通用入口 exit 0 且无 completeness
-    字段、空回执夹具在社区入口 exit 0、异场景集夹具被并集核对拒绝。"""
+class PlanFixturesMixin:
+    """Shared fixtures for the completeness suites. Plain mixin instead of
+    TestCase-to-TestCase inheritance: each inheriting subclass re-collected
+    every parent test unchanged (~15 duplicate executions per class, r3
+    review), so subclasses combine this mixin with unittest.TestCase."""
 
     RUN = "0123456789abcdef"
 
@@ -269,7 +261,7 @@ class PlanCompletenessTests(unittest.TestCase):
 
     @staticmethod
     def community_row(**other):
-        row = PlanCompletenessTests.suite_row(**other)
+        row = PlanFixturesMixin.suite_row(**other)
         row["tool_failure_kinds"] = {}
         row["usage_partial"] = True
         row["observed_usage"] = None
@@ -302,6 +294,21 @@ class PlanCompletenessTests(unittest.TestCase):
         fixture = directory / f"m{model_index}-r{repetition}-{case}"
         fixture.mkdir(parents=True, exist_ok=True)
         (fixture / "case.json").write_text(json.dumps({"prompts": ["p"] * turns}), encoding="utf-8")
+
+
+class PlanCompletenessTests(PlanFixturesMixin, unittest.TestCase):
+    """逐份输入按其自身运行计划核对报告完成度（round-16 评审 P2）。
+
+    - 通用汇总此前把中断后留下的一组完整记录当作完整报告：现按每份输入
+      旁的 manifest 声明（scenarios × model_ids × repetitions × case.json
+      计划轮数 × run 身份）逐份对账，未完成在输出行显式标记
+      completeness，--strict 改为拒绝；旁无 manifest 的历史档案保持现读法
+      并标记 legacy；
+    - 社区汇总此前在「有计划而回执为空」时成功输出空报告；改为拒绝；
+    - 社区汇总此前的场景并集核对会误拒各自完整但声明集合不同的多份输入；
+      改为逐份对账后放行。
+    判别形态：对账缺席时，中断夹具在通用入口 exit 0 且无 completeness
+    字段、空回执夹具在社区入口 exit 0、异场景集夹具被并集核对拒绝。"""
 
     def test_input_plan_gaps_classify_missing_partial_unplanned_and_run_mismatch(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -679,7 +686,55 @@ class PlanCompletenessTests(unittest.TestCase):
                              {"profile-a", "profile-b"})
 
 
-class CorruptPlanFixtureDegradationTests(PlanCompletenessTests):
+class CommunityStructuredRefusalTests(PlanFixturesMixin, unittest.TestCase):
+    """round-3 复审 minor 三件：截断多轮族在社区入口被结构化拒绝（而非
+    family_groups 的裸 ValueError traceback）；单侧变体缺席的报错指名缺席
+    变体（而非误导性的「配对跨运行」）；非对象 manifest 统一指名失败。"""
+
+    def test_community_entry_refuses_truncated_family_structurally(self):
+        # 多轮 case（artifact 计划 2 轮）尾截断只留 turn0：注入轮数下限后
+        # 逐份计划对账即拒绝，报 structured gaps，不再是裸 traceback。
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            rows = [self.community_row(scenario="artifact", repetition=0, turn=0)]
+            self.write_run(root, self.community_manifest(["artifact"]), rows)
+            result = self.run_cli("summarize-prompt-community.py", [root / "results.jsonl"],
+                                  "--repetitions", "1")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("do not satisfy their own run manifest", result.stderr.decode("utf-8"))
+            self.assertIn('"partial"', result.stderr.decode("utf-8"))
+            self.assertNotIn("Traceback", result.stderr.decode("utf-8"))
+            self.assertNotIn("incomplete task family", result.stderr.decode("utf-8"))
+
+    def test_missing_variant_group_is_reported_as_missing_not_cross_run(self):
+        # 只有 candidate 组的语料：真正缺的是 baseline 组，不是运行混入。
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            rows = [self.community_row(scenario="consult", repetition=0, turn=0)]
+            with self.assertRaises(ValueError) as ctx:
+                stats.summarize(rows, repetitions=1)
+            self.assertIn("lacks a baseline group", str(ctx.exception))
+            self.assertNotIn("spans runs", str(ctx.exception))
+
+    def test_non_object_run_manifest_is_a_named_rejection(self):
+        # 合法 JSON 但非对象（[]）的 manifest：与损坏 manifest 同一输入类，
+        # 统一 SystemExit 指名失败，不再裸 AttributeError。
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            rows = [self.community_row(scenario="consult", repetition=0, turn=0)]
+            (root / "manifest.json").write_text("[]", encoding="utf-8")
+            (root / "results.jsonl").write_text(
+                "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows),
+                encoding="utf-8")
+            with self.assertRaises(SystemExit) as ctx:
+                stats.input_plan_gaps(root / "results.jsonl", rows)
+            self.assertIn("not a JSON object", str(ctx.exception))
+            with self.assertRaises(SystemExit) as ctx:
+                stats.cross_check_manifest_repetitions([root / "results.jsonl"], 5)
+            self.assertIn("not a JSON object", str(ctx.exception))
+
+
+class CorruptPlanFixtureDegradationTests(PlanFixturesMixin, unittest.TestCase):
     """r2 评审 M2：在场而不可核对的计划轮数（case.json 损坏/结构损坏）不得
     跌进「从 0 连续」弱口径冒充 complete。turns {0,1} 恰好从 0 连续：case.json
     完好时对账按声明轮数判 complete；损坏后弱口径同样判 complete——degraded
