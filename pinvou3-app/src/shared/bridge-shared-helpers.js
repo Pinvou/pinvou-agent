@@ -6189,7 +6189,31 @@
         const sidecarScene = pinvouSceneForMessagePos(mi);
         const sceneSplit = utext && splitScenePayload ? splitScenePayload(utext, sidecarScene) : null;
         const sceneText = sceneSplit ? sceneSplit.text : utext;
-        const userText = sceneSplit && stripSceneProvenanceMark ? stripSceneProvenanceMark(sceneText) : sceneText;
+        let userText;
+        if (sceneSplit) {
+          // The canonical mention block rides OUTSIDE the scene wrapper
+          // (ChatView prepends block → mark → body on scene sends with
+          // @-references), so the provenance strip must be block-aware: strip
+          // the mark from the remainder after the block (the order
+          // sceneTitleSource already uses). The bare position-0 mark strip
+          // misses the block-prefixed form, leaving the machine mark in
+          // reloaded bubbles and re-sending it verbatim on edit. The block
+          // itself stays so the bubble's mention chips keep rendering,
+          // exactly like plain mention messages.
+          const stripMentionBlock = window.__PINVOU_SESSION_MENTION__ && window.__PINVOU_SESSION_MENTION__.splitSessionMentionBlock || null;
+          const trimmedSceneText = String(sceneText).trim();
+          const mentionSplit = trimmedSceneText && stripMentionBlock ? stripMentionBlock(trimmedSceneText) : null;
+          if (mentionSplit && mentionSplit.matched) {
+            const rest = mentionSplit.text.trim();
+            const strippedRest = stripSceneProvenanceMark ? stripSceneProvenanceMark(rest) : rest;
+            const blockPrefix = trimmedSceneText.slice(0, trimmedSceneText.length - mentionSplit.text.length);
+            userText = blockPrefix + strippedRest;
+          } else {
+            userText = stripSceneProvenanceMark ? stripSceneProvenanceMark(trimmedSceneText) : trimmedSceneText;
+          }
+        } else {
+          userText = utext;
+        }
         if (userText) {
           // pinvouTransfer 是展示层标记、不在 messages → rerender 从转交固定措辞还原品/悟样式
           // 引擎 <context_update> 运行时消息（pinned 上下文漂移）按底座 era

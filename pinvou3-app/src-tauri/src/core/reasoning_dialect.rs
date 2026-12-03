@@ -207,4 +207,27 @@ mod tests {
     fn kimi_thinking_variant_excluded() {
         assert!(!kimi_supports_disabled_thinking("kimi-k2.6-thinking"));
     }
+
+    /// The shared mutator serves the voice lane (`app/commands/voice.rs`) and
+    /// the memory lane (`features/memory/llm_review.rs` wrapper). Reasoning
+    /// controls must never reach into the sampling-parameter surface — a
+    /// temperature/top_p write here would leak into every consumer lane at
+    /// once (round-3 review: the relocated memory-lane pin left the voice
+    /// consumer unguarded; this restores the pin at the shared level).
+    #[test]
+    fn reasoning_controls_never_write_sampling_parameters() {
+        let source = include_str!("reasoning_dialect.rs");
+        let start = source
+            .find("pub fn apply_reasoning_dialect_controls")
+            .expect("shared mutator definition present");
+        let region = &source[start..];
+        assert!(
+            !region.contains("\"temperature\""),
+            "reasoning controls must not write a temperature field"
+        );
+        assert!(
+            !region.contains("\"top_p\""),
+            "reasoning controls must not write a top_p field"
+        );
+    }
 }

@@ -411,7 +411,10 @@ function rec(name, pass, detail = '') {
       // injection block is a machine contract, re-prepended onto
       // pinvouPayloadText instead of sandwiching inside scene boilerplate).
       /const scenePrompt = markSceneComposerBody\(sceneBody, t\.uiChatScenes\.attachmentPrompt\);/.test(chatViewSource) &&
-      requiredDispatchChatMessageDependencies.every(value => dispatchChatMessageDependencies?.includes(value)),
+      requiredDispatchChatMessageDependencies.every(value => dispatchChatMessageDependencies?.includes(value)) &&
+      // Exact-length guard: a dependency added or dropped on either side must
+      // re-pass this pin, not ride under the subset check.
+      dispatchChatMessageDependencies?.length === requiredDispatchChatMessageDependencies.length,
     JSON.stringify({
       contract: 'ChatView sendChatMessage dependencies',
       actual: dispatchChatMessageDependencies,

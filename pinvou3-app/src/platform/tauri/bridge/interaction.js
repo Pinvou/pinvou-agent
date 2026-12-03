@@ -372,7 +372,7 @@ async function submitUserInput(itemId, toolCallId, answers, questions) { return 
   }
 
   // ── 编辑上一轮 / 手动压缩 ─────────────────────────────────────────
-  async function editLastTurn(newText, options) {
+  async function editLastTurn(newText) {
     if (state.busy || !state.activeSessionId) return;
     newText = (newText || "").trim();
     if (!newText) return;
@@ -432,7 +432,6 @@ async function submitUserInput(itemId, toolCallId, answers, questions) { return 
       await invoke("edit_last_turn", {
         newMessage: newText,
         sessionId: state.activeSessionId,
-        retryReason: options && options.retryReason || "input_changed",
       });
       // 编辑重跑 = 后端受理新一轮：未提交的「打开」转正锁死（同 doSendFor）。
       try { window.PinvouToolStoreEvents.notifyChatRoundCommitted(); } catch { /* silently ignored */ }
