@@ -796,10 +796,12 @@ gitlink == branch head with the r3 tag pinned at its closure
 ## 2026-12-01 app regression corpus port (parent #941, stacked on #939/#940)
 
 Part 7/7 of the 2026-12-01 closed-to-open sync ports the app-level
-regression corpus onto the merged tree: 180 files under
-`pinvou3-app/tests` and 8 under `pinvou3-app/scripts`. Dispositions
-registered here so the shared-content asymmetries stay documented as
-the sync lands:
+regression corpus onto the merged tree: this delta carries 148 files
+under `pinvou3-app/tests` and 8 under `pinvou3-app/scripts`; parent
+#940's reconciliation commit already carried a further 31 test files
+(two of them receive later-contract re-anchors here, so the combined
+port touches 177 distinct test files). Dispositions registered here
+so the shared-content asymmetries stay documented as the sync lands:
 
 - Behavioral suites are reconciled, not copied: closed-only legs
   (controlled/local navigation machines, transcript two-read loops,
@@ -814,18 +816,29 @@ the sync lands:
   the closed-tree `libssl3` audit item does not apply), and the
   windows runtime packaging contract
   (`windows_runtime_packaging_contract.test.js`, re-pinned to the
-  ported `resolve-runtime.ps1` Stage-Submodule layout — the earlier
-  "dedicated port pending" registration is closed by this port).
-- Environment-dependent suites (vite, dompurify, puppeteer, acorn)
-  stay unchanged from upstream and are not ported.
+  ported `resolve-runtime.ps1` Stage-Submodule layout — the packaging
+  port that previously existed only as a pending follow-up note in
+  the #940 discussion is delivered by this delta).
+- Environment-dependent suites: the real-dompurify
+  (`vite-performance-gates.test.mjs`) and acorn
+  (`bridge_lane_deps.test.mjs`) upstream suites stay behind and are
+  not ported (ported tests stub DOMPurify and pin acorn contracts
+  via the untouched lane test). The vite fixture-lifecycle suite IS
+  ported (`vite_fixture_lifecycle.test.mjs` + `tests/helpers/vite-*`
+  fixtures, real vite servers, narrowed with the in-file disclosure)
+  and the puppeteer-core UI smokes are ported with clean skip-gating
+  outside browser environments (`tests/helpers/puppeteer-fixture.*`).
 - Web-lane narrowings are disclosed in-file: the open web bridge
   keeps the B-form merge and carries no `models:changed` listener,
   so the affected suites loop over the tauri runtime only.
-- The 21 corpus files whose contracts parent #940's commits moved
-  (plus two helper deps) landed directly in #940's reconciliation
-  commit per the same-PR test obligation; this delta carries the
-  remaining corpus plus the windows runtime packaging contract that
-  belongs to this commit's build.js NSIS validated-staging gate.
+- The corpus files whose contracts parent #940's commits moved
+  landed directly in #940's reconciliation commit per the same-PR
+  test obligation: 31 test files there (21 contract-moved + 10
+  stale-anchored), no helper files — all 22 added helpers plus the 3
+  modified ones live in this delta. This delta carries the remaining
+  corpus plus the windows runtime packaging contract that belongs to
+  this commit's build.js NSIS validated-staging gate, and re-anchors
+  the two overlapping files for contracts that landed later.
 - Review wave (2026-12-02) corrections are folded into this port:
   the wrong-tree pins above, phantom `assistant-feedback` testid
   legs, six stale windows-runtime anchors, a ReDoS-flagged regex,
@@ -833,7 +846,7 @@ the sync lands:
   closed-source terminology neutralized), and lint conformance to
   this tree's eslint rules.
 
-Known parent-owned remainder: `bridge_lane_deps.test.mjs` still pins
-`sharedFnCount: 330` while the stacked shared base declares 336;
-bumping that pin is parent #940's obligation because it owns the
-shared-base growth.
+Shared-base pin status: no outstanding remainder.
+`bridge_lane_deps.test.mjs` pins `sharedFnCount: 333`, the stacked
+shared base declares exactly 333 helpers, and the test is green at
+parent #940's head (the bump landed in #940's `e4be1db29`).
