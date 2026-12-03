@@ -5,8 +5,9 @@
  * sid 守卫、候选卡按发起会话路由、syncActivePersona 序号作废、引导卡
  * 定向）；web 侧镜像守卫由 memory_personas_race_web.test.mjs 覆盖。
  * workflow/settings 域由后续拆分 PR 另行覆盖。sessions.js
- * （ensureSession/refreshHistoryList/archiveSession）内部依赖太重
- * （sessionStates/switchActiveTo 等），由代码审查 + 既有套件保证。
+ * （ensureSession/refreshHistoryList/archiveSession）此前因「依赖太重」
+ * 只靠代码审查；三审后注入面已验证可单测，session_nav_race.test.mjs
+ * 已按同一 staged-module 方式直接装载 sessions.js 补上可执行回归。
  */
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

@@ -38,26 +38,27 @@ test('download progress is displayed, throttled, and ignored after cancellation'
   assert.equal(timers.size, 0);
 });
 
-for (const platform of ['linux', 'macos']) {
-  test(`${platform} download progress events remain available until the download receipt`, async () => {
-    const source = readFileSync(new URL('../src/platform/tauri/bridge/updater.js', import.meta.url), 'utf8');
-    let listener, rejectDownload;
-    const window = { setTimeout, clearTimeout, PinvouBridgeShared: { create: () => ({}) } };
-    vm.runInNewContext(source, { window });
-    const state = { updateInfo: { available: true, platform } };
-    const updater = window.__PINVOU_TAURI_BRIDGE_FEATURES__.updater({
-      state, notify() {}, listen: (name, callback) => { listener = callback; },
-      invoke: (name) => name === 'download_update'
-        ? new Promise((resolve, reject) => { rejectDownload = reject; })
-        : Promise.resolve(),
-    });
-    const pending = updater.downloadAndInstallUpdate();
-    listener({ payload: { downloaded: 37, total: 100 } });
-    assert.equal(state.updateProgress, 37);
-    rejectDownload(new Error('fixture'));
-    assert.equal(await pending, false);
+// updater.js gates no platform on the update:progress listener, so a single
+// body pins the non-windows paths too: progress events stay live during the
+// download, and a failed download resolves to false.
+test('download progress events remain live until the download fails', async () => {
+  const source = readFileSync(new URL('../src/platform/tauri/bridge/updater.js', import.meta.url), 'utf8');
+  let listener, rejectDownload;
+  const window = { setTimeout, clearTimeout, PinvouBridgeShared: { create: () => ({}) } };
+  vm.runInNewContext(source, { window });
+  const state = { updateInfo: { available: true } };
+  const updater = window.__PINVOU_TAURI_BRIDGE_FEATURES__.updater({
+    state, notify() {}, listen: (name, callback) => { listener = callback; },
+    invoke: (name) => name === 'download_update'
+      ? new Promise((resolve, reject) => { rejectDownload = reject; })
+      : Promise.resolve(),
   });
-}
+  const pending = updater.downloadAndInstallUpdate();
+  listener({ payload: { downloaded: 37, total: 100 } });
+  assert.equal(state.updateProgress, 37);
+  rejectDownload(new Error('fixture'));
+  assert.equal(await pending, false);
+});
 
 // community #860 回流补钉（语义按 Official 实现适配）：下载失败路径同样必须
 // 清掉挂起的 200ms 合并定时器，失败后晚到的进度事件不得再改变状态或触发通知

@@ -7,6 +7,7 @@ import { EventEmitter } from 'node:events';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { observeBrowser, createDiagnosticWriter, diagnosticText, diagnosticUrl, snapshotDocument } from './helpers/browser-diagnostics.mjs';
+import { findBrowserExecutable } from './helpers/browser-executable.mjs';
 
 const limits = { bytes: 8192, events: 8, pages: 3, dom: 2048, image: 256, captureMs: 20 };
 function setup(t, options = {}) {
@@ -213,11 +214,7 @@ test('the document-side origin check runs before accessing or masking a remote d
   }
 });
 
-const chrome = process.env.CHROME || [
-  'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
-  'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
-  '/usr/bin/google-chrome', '/usr/bin/chromium', '/usr/bin/chromium-browser',
-].find(candidate => fs.existsSync(candidate));
+const chrome = findBrowserExecutable();
 
 test('real browser evidence survives a failing assertion and preserves success and cleanup', { skip: chrome ? false : 'Chrome unavailable', timeout: 120_000 }, t => {
   const f = setup(t);

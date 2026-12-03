@@ -128,8 +128,17 @@ export async function stopNdjsonChild(child, graceMs = 500) {
   if (child.exitCode == null) {
     await Promise.race([
       new Promise((resolve) => { child.once('exit', resolve); }),
-      sleep(graceMs),
+      // 竞速超时腿必须 unref：exit 先胜出时未取消的 sleep 仍会挂住事件循环
+      // 整整 graceMs（refed 的 timers/promises 睡眠无法取消）。
+      sleep(graceMs, undefined, { ref: false }),
     ]);
   }
   if (child.exitCode == null) child.kill('SIGKILL');
+  // 等待 'close' 让 stdio 句柄随子进程退出收尾，进程不留悬挂句柄。
+  if (child.exitCode == null) {
+    await Promise.race([
+      new Promise((resolve) => { child.once('close', resolve); }),
+      sleep(graceMs, undefined, { ref: false }),
+    ]);
+  }
 }
