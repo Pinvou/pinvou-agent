@@ -356,8 +356,8 @@ const stageManifestContentFn = runtimeScript.slice(
 );
 assert.match(
   stageManifestContentFn,
-  /JSON cmdlets cap at ~2 MB/u,
-  "Get-StageManifestContent's serializer wrap must name the ~2 MB cap",
+  /throw "Stage manifest could not be serialized \(\$\(\$_\.Exception\.Message\)\)\. Windows PowerShell 5\.1's JSON cmdlets cap at ~2 MB/u,
+  "Get-StageManifestContent's serializer throw must name the ~2 MB cap (statement-anchored: a comment decoy must not satisfy it)",
 );
 const testStageManifestFn = runtimeScript.slice(
   runtimeScript.indexOf("function Test-StageManifest"),
@@ -365,13 +365,13 @@ const testStageManifestFn = runtimeScript.slice(
 );
 assert.match(
   testStageManifestFn,
-  /~2 MB Windows PowerShell 5\.1 JSON cmdlets cap/u,
-  "Test-StageManifest's refuse-reuse warning must name the ~2 MB cap",
+  /Write-Warning "Stage manifest exceeds the ~2 MB Windows PowerShell 5\.1 JSON cmdlets cap; refusing stage reuse/u,
+  "Test-StageManifest's refuse-reuse warning must name the ~2 MB cap (statement-anchored)",
 );
 assert.match(
   releaseManifestReader,
-  /JSON cmdlets cap at ~2 MB/u,
-  "Read-CompatibleRuntimeManifest's parse wrap must name the ~2 MB cap",
+  /throw "Windows runtime manifest could not be parsed \(\$\(\$_\.Exception\.Message\)\)\. Windows PowerShell 5\.1's JSON cmdlets cap at ~2 MB/u,
+  "Read-CompatibleRuntimeManifest's parse throw must name the ~2 MB cap (statement-anchored)",
 );
 assert.match(
   releaseAssetsScript,
@@ -396,8 +396,8 @@ const getGitOutputFn = runtimeScript.slice(
 );
 assert.match(
   getGitOutputFn,
-  /Where-Object \{ \$_ -is \[string\] \}/u,
-  "Get-GitOutput must strip stderr ErrorRecords from its parsed value",
+  /return \(\(\$output \| Where-Object \{ \$_ -is \[string\] \}\) -join/u,
+  "Get-GitOutput's parsed value must be built from the stderr-stripped filter (statement-anchored)",
 );
 const superprojectFn = runtimeScript.slice(
   runtimeScript.indexOf("function Get-SuperprojectGitlinkCommit"),
@@ -405,8 +405,8 @@ const superprojectFn = runtimeScript.slice(
 );
 assert.match(
   superprojectFn,
-  /Where-Object \{ \$_ -is \[string\] \}/u,
-  "Get-SuperprojectGitlinkCommit must strip stderr ErrorRecords from its parsed value",
+  /\$line = \(\(\$output \| Where-Object \{ \$_ -is \[string\] \}\) -join/u,
+  "Get-SuperprojectGitlinkCommit's parsed line must be built from the stderr-stripped filter (statement-anchored)",
 );
 assert.match(
   initScript,
