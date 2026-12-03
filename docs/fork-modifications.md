@@ -796,15 +796,20 @@ gitlink == branch head with the r3 tag pinned at its closure
 ## 2026-12-01 app regression corpus port (parent #941, stacked on #939/#940)
 
 Part 7/7 of the 2026-12-01 closed-to-open sync ports the app-level
-regression corpus onto the merged tree: the net delta carries 147
-files under `pinvou3-app/tests` and 7 under `pinvou3-app/scripts`
-(port-commit footprints were 148/8, but one fixture module
-(`tests/helpers/vite-fixture-module.mjs`) was added and then pruned
-inside this same range, and a `scripts/tauri/windows-runtime.js` edit
-net-reverted to base); parent #940's commits already carried a
-further 31 test files across its reconciliation and compile-repair
-commits (two of them receive later-contract re-anchors here, so the
-combined port touches 176 distinct test files). Dispositions
+regression corpus onto the merged tree: the net delta carries 146
+files under `pinvou3-app/tests` and 6 under `pinvou3-app/scripts`
+(port-commit footprints were 148/8; the range then pruned three files
+added inside it — `tests/helpers/vite-fixture-module.mjs` and the
+`tests/helpers/layout-assertions` pair — added
+`tests/pet_asset_validation_gate.test.mjs`, renamed
+`browser-wrapper-host-control.test.mjs` into its snake_case family,
+and let two script edits net-revert to base
+(`scripts/tauri/windows-runtime.js` and
+`scripts/tauri/chrome-devtools-mcp.js`)); parent #940's commits
+already carried a further 31 test files across its reconciliation and
+compile-repair commits (two of them receive later-contract re-anchors
+here, so the combined port touches 175 distinct test files).
+Dispositions
 registered here so the shared-content asymmetries stay documented as
 the sync lands:
 
@@ -869,6 +874,32 @@ the sync lands:
   teardown), prunes the unconsumed `tests/helpers/layout-assertions`
   pair, and extends the eslint node block to `tests/**/*.cjs` so the
   four CJS helpers this port added are lint-covered.
+- Round-4 wave (2026-12-03) closes the round-4 review: pins the
+  release transport's commit/URL binding gate and the
+  `Move-RuntimeReleaseFile` atomicity body (mutation-proven holes —
+  the only production mutations the restored contract stayed green
+  through), pins the pet-asset gate's atlas-width dimension plus
+  header/pet.json/stray-atlas fail-closed fixtures (dropping the
+  width check had stayed suite-green), and restructures the
+  rich-text smoke's fixture strip so the CodeQL-flagged
+  sanitization-shaped regex is gone. The wave also fixes the context
+  walk's frame-poisoning false negative in `audit-compat.mjs` (a
+  closed nested selector compound like `a{.--x:hover{…}}` suppressed
+  sibling `@layer` detection; strictly detection-widening, pinned by
+  a discriminating fixture) and hardens the three smokes that still
+  lacked a crash-path `.catch` teardown leg. Script behavior
+  disclosures beyond the two headline features, registered here: the
+  audit-compat detection-semantics rewrite described above (net
+  false-positive-suppression-only on analysis); user-facing output of
+  `engine-startup-report.mjs`, `prepare-codex-bridge-runtime.sh`, and
+  `build.js` error strings is Chinese; `replace()` call sites in
+  `codex-bridge.js` and `validate-pet-assets.mjs` use function
+  replacers so `$`-sequences in a replaced literal are inert; and
+  `validate-pet-assets.mjs` accepts `PINVOU_PET_ASSET_ROOT` to
+  redirect the validated tree (default unchanged). The NSIS
+  validated-staging gate's mutation guard is
+  `tauri_effective_config.test.js` (the staging contract test stubs
+  `stageRuntime`, so the gate is unobservable there).
 
 Shared-base pin status: no outstanding remainder.
 `bridge_lane_deps.test.mjs` pins `sharedFnCount: 333`, the stacked
