@@ -141,6 +141,11 @@ assert.match(
   /\[System\.IO\.FileInfo\]::new\(\(Get-StageExtendedPath \$path\)\)\)\.Length/u,
   "the byte walk must stat each file through the extended path form",
 );
+assert.match(
+  stageScript,
+  /\$total = \[long\]0/u,
+  "the byte sum must accumulate in Int64 — an Int32 accumulator throws mid-walk once staged bytes exceed 2 GiB",
+);
 // The per-mapping inventory walks the SOURCE side of each mapping, and the
 // runtime overlay maps target/windows-runtime/<stageId>/expanded/node/ — the
 // documented 263-char MAX_PATH failure. The source walk must use the same \\?\
@@ -304,6 +309,19 @@ assert.match(
   baseInstallerHooks,
   /組み込みランタイム環境/u,
   "installer failure copy must cover Japanese alongside Chinese and English",
+);
+// The trilingual completion added Japanese sentences to the exec_failed and
+// exit_failed dialogs; pin each fragment so a dialog reverting to zh+en only
+// fails here instead of silently shipping English-only again.
+assert.match(
+  baseInstallerHooks,
+  /Redistributable のインストーラーを起動できませんでした/u,
+  "the exec_failed dialog must keep its Japanese sentence",
+);
+assert.match(
+  baseInstallerHooks,
+  /Redistributable のインストールに失敗しました。終了コード: \$5/u,
+  "the exit_failed dialog must keep its Japanese sentence with the exit code",
 );
 const runtimeEnvMacroBody = baseInstallerHooks.slice(
   baseInstallerHooks.indexOf("!macro PinvouRunRuntimeEnv"),
