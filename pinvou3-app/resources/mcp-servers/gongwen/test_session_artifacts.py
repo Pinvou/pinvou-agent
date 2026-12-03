@@ -3,6 +3,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import zipfile
 from pathlib import Path
@@ -222,6 +223,44 @@ class GongwenStagingGuardTest(unittest.TestCase):
                 recovered = server.make_gongwen(filename="result", **fields)
             self.assertTrue(recovered["ok"], recovered)
             self.assertEqual(os.listdir(destination), ["result.docx"])
+
+    def test_relocated_sessions_root_is_supported(self):
+        # Positive control for the redirect guards (mirror of the pptx 3f pin):
+        # the trust anchor is the sessions root itself, so relocating everything
+        # ABOVE it must stay allowed. Without this pin a future tightening of
+        # the guard to "reject all redirects" would keep this suite green.
+        with tempfile.TemporaryDirectory() as root:
+            target = os.path.join(root, "relocated-sessions")
+            sessions = os.path.join(root, "sessions")
+            os.mkdir(target)
+            _directory_redirect(sessions, target)
+            destination = os.path.join(sessions, "controlled", "artifacts")
+            with patch.object(server, "_session_artifacts_dir", destination):
+                result = server.make_gongwen(**REQUEST["params"]["arguments"])
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(
+                Path(result["path"]),
+                Path(destination) / "session-fixture.docx",
+                result,
+            )
+            published = Path(target) / "controlled" / "artifacts" / "session-fixture.docx"
+            self.assertTrue(published.is_file())
+
+    def test_stale_stage_dir_sweep(self):
+        with tempfile.TemporaryDirectory() as root:
+            stale = os.path.join(root, ".gongwen-stale")
+            fresh = os.path.join(root, ".gongwen-fresh")
+            keep = os.path.join(root, "result.docx")
+            for directory in (stale, fresh):
+                os.mkdir(directory)
+            old = time.time() - 2 * 3600
+            os.utime(stale, (old, old))
+            with open(keep, "wb") as handle:
+                handle.write(b"document")
+            server._sweep_stale_stage_dirs(root, now=time.time())
+            self.assertFalse(os.path.exists(stale), "超龄 stage 目录应被回收")
+            self.assertTrue(os.path.isdir(fresh), "新鲜 stage 目录不得被误删")
+            self.assertTrue(os.path.isfile(keep), "非 stage 前缀的产物不得被动")
 
 
 if __name__ == "__main__":
