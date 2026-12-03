@@ -101,7 +101,11 @@ export function ownedDirectory(label) {
       if (!current.isDirectory() || current.isSymbolicLink() || current.dev !== identity.dev || current.ino !== identity.ino) {
         throw new Error('owned fixture directory identity changed');
       }
-      fs.rmSync(root, { recursive: true });
+      // Windows file handles (Defender/indexer/chrome profile drains) can hold
+      // a just-written fixture dir briefly; retry instead of failing the whole
+      // scope close with EBUSY/EPERM. force only tolerates an already-gone
+      // path; the identity guard above still refuses anything unexpected.
+      fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     },
   };
 }

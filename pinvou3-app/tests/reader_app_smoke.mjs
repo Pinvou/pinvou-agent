@@ -119,7 +119,16 @@ try {
   console.error('FAIL:', error?.stack || error);
   process.exitCode = 1;
 } finally {
-  if (browser) await browser.close();
-  if (vite) await vite.close();
-  fs.rmSync(profile, { recursive: true, force: true });
+  // Teardown legs are independent: one rejecting close must not skip the
+  // rest (leaking the vite cache dir / chrome profile) or replace the
+  // original failure with a secondary stack.
+  const teardownErrors = [];
+  if (browser) { try { await browser.close(); } catch (error) { teardownErrors.push(error); } }
+  if (vite) { try { await vite.close(); } catch (error) { teardownErrors.push(error); } }
+  try { fs.rmSync(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch (error) { teardownErrors.push(error); }
+  if (teardownErrors.length > 0 && process.exitCode !== 1) {
+    console.error('FAIL (fixture teardown):', teardownErrors[0]?.stack || teardownErrors[0]);
+    process.exitCode = 1;
+  }
 }
+

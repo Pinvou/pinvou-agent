@@ -32,6 +32,12 @@ try {
   console.error(error.message);
   process.exitCode = 27;
 } finally {
-  await browser?.close();
-  await fixtureScope.close();
+  // Independent legs: a rejecting browser close must not skip the scope
+  // close (its released receipts are the evidence this probe exists to
+  // produce), and a teardown error must not mask the primary exit code.
+  try { await browser?.close(); } catch (error) { console.error(error.message); }
+  try { await fixtureScope.close(); } catch (error) {
+    console.error(error.message);
+    if (process.exitCode !== 27) process.exitCode = 27;
+  }
 }

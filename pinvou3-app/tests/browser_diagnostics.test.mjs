@@ -12,7 +12,7 @@ import { findBrowserExecutable } from './helpers/browser-executable.mjs';
 const limits = { bytes: 8192, events: 8, pages: 3, dom: 2048, image: 256, captureMs: 20 };
 function setup(t, options = {}) {
   const ledger = fs.mkdtempSync(path.join(os.tmpdir(), 'browser-diagnostics-test-'));
-  t.after(() => fs.rmSync(ledger, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(ledger, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
   const order = [], emitted = [], captureOptions = [];
   class Page extends EventEmitter {
     url() { return 'http://127.0.0.1:1234/fixture?token=private#fragment'; }
