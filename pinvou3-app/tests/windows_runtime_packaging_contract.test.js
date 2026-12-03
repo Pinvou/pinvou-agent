@@ -195,6 +195,21 @@ assert.match(
   /Test-PythonDependencyTargets/,
   "verified stage reuse must revalidate bundled Python ABI and wheel locks",
 );
+// The reuse path's own re-validation call sites must stay positionally pinned
+// inside Test-VerifiedStageReusable: token presence alone is satisfied by the
+// function definitions, and probe-verified deletion of BOTH call sites used to
+// keep every assertion green (fake-green reuse of an unverified tree).
+const reuseSlice = runtimeScript.slice(reusableStageStart, freshStageStart);
+const reuseTreeCheck = reuseSlice.indexOf(
+  "Test-StagedFilesAgainstTrustedManifest -Root $stagingRoot -TrustedEntries $Manifest.stagedFiles",
+);
+const reuseManifestCheck = reuseSlice.indexOf(
+  "Test-StageManifest -ManifestPath $stageManifestPath -TrustedEntries $Manifest.stagedFiles",
+);
+assert.ok(
+  reuseTreeCheck >= 0 && reuseManifestCheck > reuseTreeCheck,
+  "stage reuse must re-run the stagedFiles trust-anchor pass before consulting the stage manifest, inside Test-VerifiedStageReusable itself",
+);
 assert.match(
   runtimeScript.slice(freshStageStart, onnxDescriptorStart),
   /Assert-FreshStagePythonDependencies/,
@@ -217,6 +232,14 @@ assert.match(
 );
 assert.match(runtimeScript, /Get-Sha256 -Path \$sourcePath/u);
 assert.match(runtimeScript, /\[int\]\$manifest\.schemaVersion -ne 2/u);
+// The stagedFiles null gate is the reader's fail-fast guard: without this pin
+// the whole gate can be deleted while every other assertion stays green
+// (probe-verified), degrading a cheap early failure into a late expensive one.
+assert.match(
+  runtimeScript,
+  /-not \$manifest\.stagedFiles -or\r?\n\s*[@]\(\$manifest\.stagedFiles\)\.Count -eq 0/u,
+  "the release-manifest reader must keep its up-front stagedFiles null/empty gate",
+);
 assert.doesNotMatch(
   runtimeScript,
   /schemaVersion -notin/u,
@@ -243,6 +266,15 @@ assert.doesNotMatch(
   releaseAssetsScript,
   /schemaVersion\s*-\w+\s*1\b/u,
   "the transport's schema gate must not gain a secondary literal version either",
+);
+// The transport and the resolver read the same locked manifest: their schema
+// gates must be the same literal, or a one-sided bump makes init and resolve
+// disagree (fail-closed, but nothing below forces the two readers to move
+// together unless both literals are pinned).
+assert.match(
+  releaseAssetsScript,
+  /\[int\]\$manifest\.schemaVersion -ne 2/u,
+  "the transport must gate the same schemaVersion 2 literal as the resolver's release-manifest reader",
 );
 assert.match(runtimeManifestContract, /Manifest\.stagedFiles/u);
 assert.match(runtimeScript, /runtime-manifest-contract\.ps1/u);
@@ -315,6 +347,32 @@ assert.ok(
   [...runtimeScript.matchAll(/JSON cmdlets cap at ~2 MB/gu)].length >= 3,
   "every large-manifest JSON round-trip in the resolver must name the ~2 MB Windows PowerShell 5.1 serializer cap",
 );
+// Count pins alone cannot attribute which site mutated (a compensating decoy
+// phrase keeps the count). Pin each inventory-bearing round-trip inside its
+// own function body so per-site removal fails at its own position.
+const stageManifestContentFn = runtimeScript.slice(
+  runtimeScript.indexOf("function Get-StageManifestContent"),
+  runtimeScript.indexOf("function Write-StageManifest"),
+);
+assert.match(
+  stageManifestContentFn,
+  /JSON cmdlets cap at ~2 MB/u,
+  "Get-StageManifestContent's serializer wrap must name the ~2 MB cap",
+);
+const testStageManifestFn = runtimeScript.slice(
+  runtimeScript.indexOf("function Test-StageManifest"),
+  runtimeScript.indexOf("function Find-ComponentArchive"),
+);
+assert.match(
+  testStageManifestFn,
+  /~2 MB Windows PowerShell 5\.1 JSON cmdlets cap/u,
+  "Test-StageManifest's refuse-reuse warning must name the ~2 MB cap",
+);
+assert.match(
+  releaseManifestReader,
+  /JSON cmdlets cap at ~2 MB/u,
+  "Read-CompatibleRuntimeManifest's parse wrap must name the ~2 MB cap",
+);
 assert.match(
   releaseAssetsScript,
   /JSON cmdlets cap at ~2 MB/u,
@@ -328,6 +386,27 @@ assert.match(
 assert.ok(
   [...runtimeScript.matchAll(/Where-Object \{ \$_ -is \[string\] \}/gu)].length >= 2,
   "resolver git value readers must strip stderr ErrorRecords from the parsed value while keeping them for throw diagnostics",
+);
+// Same attribution rule as the ~2 MB count: pin each value reader's filter in
+// its own function body so a single-site removal (or a compensating decoy)
+// fails at the site that lost the guard.
+const getGitOutputFn = runtimeScript.slice(
+  runtimeScript.indexOf("function Get-GitOutput"),
+  runtimeScript.indexOf("function Get-SuperprojectGitlinkCommit"),
+);
+assert.match(
+  getGitOutputFn,
+  /Where-Object \{ \$_ -is \[string\] \}/u,
+  "Get-GitOutput must strip stderr ErrorRecords from its parsed value",
+);
+const superprojectFn = runtimeScript.slice(
+  runtimeScript.indexOf("function Get-SuperprojectGitlinkCommit"),
+  runtimeScript.indexOf("function Assert-RuntimeTrackedFilesClean"),
+);
+assert.match(
+  superprojectFn,
+  /Where-Object \{ \$_ -is \[string\] \}/u,
+  "Get-SuperprojectGitlinkCommit must strip stderr ErrorRecords from its parsed value",
 );
 assert.match(
   initScript,
@@ -566,6 +645,14 @@ assert.match(
   /Pinned runtime Release asset size\/SHA256 mismatch/u,
   "downloaded assets must re-verify against the locked size and SHA-256",
 );
+// A download failure (timeout, reset, cancellation) must name the asset: the
+// loop fetches several multi-GB assets and a bare .NET cancellation message
+// cannot be attributed without this wrapper.
+assert.match(
+  releaseAssetsScript,
+  /Downloading pinned runtime Release asset '\$name' failed: \$\(\$_\.Exception\.Message\)"/u,
+  "the download call must wrap failures with the asset name",
+);
 // The per-asset verification is the transport's central integrity check: pin
 // its body so voiding the comparison (returning a constant) or dropping one
 // of its legs is caught, not just its call sites and throw message.
@@ -695,8 +782,8 @@ assert.ok(
 );
 assert.match(
   runtimeReleaseBody,
-  /2L \* 1024 \* 1024 \* 1024/u,
-  "the C# streaming copy must enforce the same 2GiB cap as the PowerShell guards",
+  />= 2L \* 1024 \* 1024 \* 1024\)/u,
+  "the C# streaming copy must enforce the same 2GiB cap as the PowerShell guards (the full >= comparison is pinned: a prefix-only pin survives a *2 multiplier or a >= to > flip)",
 );
 assert.match(
   releaseAssetsScript,
