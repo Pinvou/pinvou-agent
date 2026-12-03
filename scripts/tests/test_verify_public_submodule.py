@@ -48,7 +48,7 @@ class PublicSubmoduleVerifierTests(unittest.TestCase):
                     fi
 
                     if [[ "$PINVOU_FAKE_GIT_SCENARIO" == "ambient_askpass" && ( "${{1:-}}" == "ls-remote" || "${{1:-}}" == "fetch" ) ]]; then
-                      if [[ -n "${{GIT_ASKPASS:-}}" || -n "${{SSH_ASKPASS:-}}" ]]; then exit 128; fi
+                      if [[ -n "${{GIT_ASKPASS:-}}" || -n "${{SSH_ASKPASS:-}}" || -n "${{GIT_SSH_COMMAND:-}}" ]]; then exit 128; fi
                     fi
 
                     case "${{1:-}}" in
@@ -139,6 +139,10 @@ class PublicSubmoduleVerifierTests(unittest.TestCase):
             if scenario == "ambient_askpass":
                 env["GIT_ASKPASS"] = "unused-test-credential-helper"
                 env["SSH_ASKPASS"] = "unused-test-credential-helper"
+                # round-3 review nit: GIT_SSH_COMMAND is a transport-selection
+                # channel like the askpass pair — clean_git must strip it the
+                # same way (the fake git fails the call if it survives).
+                env["GIT_SSH_COMMAND"] = "unused-test-ssh -i /nonexistent"
             env["PINVOU_FAKE_GIT_SCENARIO"] = scenario
             env["PINVOU_FAKE_GIT_STATE"] = str(state_file)
             env["PINVOU_FAKE_GIT_CALLS"] = str(calls_file)

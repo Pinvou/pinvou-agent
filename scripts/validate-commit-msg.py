@@ -206,15 +206,26 @@ def _records_per_commit(revision: str, cutoff_known: bool) -> list[tuple[str, st
 
 
 def validate_range(base: str, head: str) -> list[str]:
-    # Shallow clones may not have the base or the legacy cutoff object; fall
-    # back to the `head^!` revision (head with all parents excluded — exactly
-    # the one commit) rather than letting `git log` fail on a missing
-    # revision. A bare `head` would walk every reachable ancestor and, when
-    # the cutoff object is missing too, mis-flag old nonconforming commits
-    # the cutoff would have grandfathered; `^!` validates head alone in both
-    # subcases. `^!` also works on a parentless root commit (verified:
-    # selects the root alone).
-    revision = f"{base}..{head}" if git_commit_exists(base) else f"{head}^!"
+    if git_commit_exists(base):
+        revision = f"{base}..{head}"
+    elif _in_shallow_clone():
+        # Shallow clones may not have the base or the legacy cutoff object;
+        # fall back to the `head^!` revision (head with all parents excluded
+        # — exactly the one commit) rather than letting `git log` fail on a
+        # missing revision. A bare `head` would walk every grafted ancestor
+        # and, when the cutoff object is missing too, mis-flag old
+        # nonconforming commits the cutoff would have grandfathered; `^!`
+        # validates head alone in both subcases. `^!` also works on a
+        # parentless root commit (verified: selects the root alone).
+        revision = f"{head}^!"
+    else:
+        # Full clone with a missing base ref: keep validating the whole
+        # reachable lineage (the legacy cutoff, present in a full clone,
+        # prunes the grandfathered region). `head^!` here would silently
+        # narrow the gate to the single head commit whenever the base ref
+        # is misconfigured, hiding every other nonconforming commit in the
+        # range (round-3 review minor).
+        revision = head
     cutoff_known = git_commit_exists(LEGACY_HISTORY_CUTOFF)
     log_args = [
         "log",

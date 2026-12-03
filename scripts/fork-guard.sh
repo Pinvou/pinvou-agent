@@ -515,6 +515,8 @@ bold "── 第 2 层：CodeWhale forkguard 回归 ──"
 # `cargo test --exact` exits 0 on zero matches, so a renamed or deleted
 # pinned test would pass this layer silently — pin both with the "1 passed"
 # discipline (r2 review minor), same as run_pinned_session_reader_tests.
+# r3 review minor: bare '1 passed' substring-matches '11 passed', so the
+# pin judges the whole result line — exactly one passed and zero failed.
 run_pinned_client_route_tests() {
   local test output
   for test in \
@@ -522,7 +524,7 @@ run_pinned_client_route_tests() {
     client::tests::rebinding_the_same_model_keeps_host_declared_route_limits; do
     output=$( cd "$CODEWHALE" && cargo test -p codewhale-tui --lib --locked \
       "$test" -- --exact --test-threads=1 2>&1 ) || { printf '%s\n' "$output"; return 1; }
-    if ! grep -q '1 passed' <<<"$output"; then
+    if ! grep -Eq 'test result: ok\. 1 passed; 0 failed' <<<"$output"; then
       printf '%s\n' "$output"
       red "❌ pinned test $test did not run (renamed or deleted?)"
       return 1
@@ -542,7 +544,7 @@ run_pinned_todo_schema_tests() {
     work_update_treats_a_missing_status_as_pending; do
     output=$( cd "$CODEWHALE" && cargo test -p codewhale-tui --lib --locked \
       "$test" -- --test-threads=1 2>&1 ) || { printf '%s\n' "$output"; return 1; }
-    if ! grep -q '1 passed' <<<"$output"; then
+    if ! grep -Eq 'test result: ok\. 1 passed; 0 failed' <<<"$output"; then
       printf '%s\n' "$output"
       red "❌ pinned test $test did not run (renamed or deleted?)"
       return 1
@@ -560,7 +562,7 @@ run_pinned_session_reader_tests() {
     mcp_actions_require_approval_with_exact_helper_matching; do
     output=$( cd "$CODEWHALE" && cargo test -p codewhale-tui --lib --locked \
       "$test" -- --test-threads=1 2>&1 ) || { printf '%s\n' "$output"; return 1; }
-    if ! grep -q '1 passed' <<<"$output"; then
+    if ! grep -Eq 'test result: ok\. 1 passed; 0 failed' <<<"$output"; then
       printf '%s\n' "$output"
       red "❌ pinned test $test did not run (renamed or deleted?)"
       return 1
