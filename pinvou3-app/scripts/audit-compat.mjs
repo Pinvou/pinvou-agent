@@ -515,7 +515,15 @@ function findAtRulePositions(scan, keyword) {
       continue;
     }
     if (ch === '}') {
-      stack.pop();
+      const closed = stack.pop();
+      const parent = stack[stack.length - 1];
+      // A non-rule frame inside a style rule was a nested selector compound
+      // (`.--x:hover{…}` — its leading `--` is read as a custom-property
+      // opener, but selector syntax in a nested compound cannot open a rule,
+      // so the frame closed without clearing the marker). Closing it returns
+      // the parent to rule-list position: clear the stale custom-property
+      // marker or a later sibling @layer is wrongly suppressed.
+      if (closed && !closed.rule && parent && parent.rule) parent.decl = null;
       hasAtPrelude = false;
       resetIdent();
       continue;
@@ -781,3 +789,4 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     console.log('audit-compat: clean against the Safari 14 baseline');
   }
 }
+
