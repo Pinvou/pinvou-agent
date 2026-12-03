@@ -50,6 +50,9 @@ GitHub Windows 发布由 `scripts/windows-release-workspace.ps1` 选择构建目
 SHA-256、目标平台和 resolver schema，作为 submodule 源校验的元数据缓存：Stage 模式命中时只按 lock 复核源文件大小，
 跳过逐文件 SHA-256；Validate 模式仍对全部锁定源文件重新哈希；lock 文件或 submodule 身份变化都会使该缓存失效。
 staging 同时生成包含全部暂存文件路径、大小和 SHA-256 的 `.stage-manifest.json`，其摘要绑定到 staging marker。
+该清单同样受 Windows PowerShell 5.1 的 ~2 MB JSON 上限约束（单列表，约 150 字节/文件，约 1.4 万暂存文件触及
+上限）；越过时 staging 以命名错误失败（非零退出，不静默截断）。shipped 流水线的所有入口都固定使用
+Windows PowerShell 5.1，必要时只能手动以 PowerShell 7 运行该步或缩减暂存清单。
 后续构建必须按主仓库 lock 锁定的 runtime manifest
 `stagedFiles` 重新校验完整文件集合与内容哈希，并校验 runtime descriptor 和 overlay；全部一致时才跳过重复展开与复制。
 任一输入或暂存产物变化、使用 `-Force`，都会重新执行源文件 SHA-256 校验并原子重建 staging。runtime descriptor、
