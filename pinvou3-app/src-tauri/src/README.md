@@ -67,7 +67,7 @@ CLI 连接器经 `ConnectorGate::apply_skills_command` 以 deny-first 顺序复�
 （`marketplace::deny_first_register_connector_refresh`）仍保持独立。
 IMA 使用原安装登记语义，在任何凭据访问之前执行，不借用 CLI 可见性登记。
 
-固定退役内嵌包的清理归 `marketplace::retirement` 所有；
+固定退役内嵌包的清理归 `features::retirement`（`retire_removed_features` 零参数入口，经 `runtime_bundle` 的 extraction sweep 落地）所有；
 runtime boot 只调用零参数入口，不传任意包 ID 或路径。
 该迁移保留 landing lease、import mutex、Upload 保护和原删除顺序，
 不声称已解决市场事务与 import 锁之间既存的全局锁序问题。

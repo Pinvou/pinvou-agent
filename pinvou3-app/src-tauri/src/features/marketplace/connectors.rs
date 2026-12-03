@@ -77,10 +77,6 @@ fn default_mcp_json() -> serde_json::Value {
     serde_json::json!({"servers": {}})
 }
 
-/// Embeddable Python 的 `._pth` 会忽略 PYTHONPATH，因此不能靠环境变量暴露
-/// 用户目录依赖。用隔离模式启动一段固定 bootstrap，显式把已验证的锁目录插到
-/// sys.path，再以原始 argv 执行 MCP server。`-I` 同时隔离了 server 所在目录，
-/// bootstrap 一并补入（锁目录保持最高优先级），避免未来含 sibling 模块的
 /// Load mcp.json for any read-modify-write that must never reset a file it
 /// cannot read (reconcile restores, rebuilt entries, and the UI install /
 /// uninstall writers all go through here). A file that exists but cannot be
@@ -901,9 +897,6 @@ impl<S: crate::platform::credential_store::CredentialStore> MarketplaceManager<S
         Ok(missing_secrets)
     }
 
-    /// 升级迁移：为已安装的内置 Python MCP 刷新依赖 bootstrap。只改 command/args，
-    /// 保留既有 env/凭据占位及未知字段，避免用空 user_config 重建条目时丢用户配置。
-    /// 返回是否实际改写了 mcp.json：条目已是目标形态时不写盘（Ok(false)），避免每次
     pub(super) fn remove_from_mcp_json(&self, tool_id: &str) -> Result<(), String> {
         with_mcp_json_lock(|| {
             let mcp_path = paths::mcp_config_path();
