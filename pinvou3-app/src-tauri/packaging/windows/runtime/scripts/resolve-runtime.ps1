@@ -761,7 +761,7 @@ function Get-StageManifestContent {
   } catch {
     # Same Windows PowerShell 5.1 serializer cap as the NSIS staging manifest:
     # name the real cause when a large staged inventory outgrows it.
-    throw "Stage manifest could not be serialized ($($_.Exception.Message)). Windows PowerShell 5.1's JSON cmdlets cap at ~2 MB; shrink the staged inventory or run this step under PowerShell 7."
+    throw "Stage manifest could not be serialized ($($_.Exception.Message)). Windows PowerShell 5.1's JSON cmdlets cap at ~2 MB; shrink the staged inventory, or run this step manually under PowerShell 7 (every shipped pipeline entry point spawns Windows PowerShell 5.1)."
   }
   return ($json + "`n")
 }
