@@ -561,7 +561,10 @@ fn xlsx_fixture(files: &[(&str, &str)]) -> Vec<u8> {
 const TEST_CONTENT_TYPES: &str = r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/></Types>"#;
 
 #[cfg(test)]
-pub(super) fn distant_formula_fixture() -> Vec<u8> {
+fn formula_span_fixture(last_row: u32) -> Vec<u8> {
+    let worksheet = format!(
+        r#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><f>SUM(1)</f><v>1</v></c></row><row r="{last_row}"><c r="XFD{last_row}"><f>SUM(1)</f></c></row></sheetData></worksheet>"#
+    );
     xlsx_fixture(&[
         ("[Content_Types].xml", TEST_CONTENT_TYPES),
         (
