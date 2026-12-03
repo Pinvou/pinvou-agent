@@ -5,8 +5,8 @@ pptx 工具(make_pptx)测试用例 —— 覆盖本次 PR 的可确定性核心�
 跑法(用自带 python-pptx 的解释器):
     python test_make_pptx.py
 全过 → 退出码 0;有失败 → 打印 [FAIL] 明细并退出码 1。
-门禁必须用本文件自带 runner 判定:@case 只记录 [FAIL] 不重新抛出,pytest 下
-失败用例也会显示通过,不可作为门禁。
+门禁以本文件自带 runner 为准(打印 [FAIL] 明细并按结果退出)。@case 在 pytest 下
+探测到 PYTEST_CURRENT_TEST 会把已记录的失败重新抛出,pytest 不再假绿,可作为等价门禁。
 
 覆盖范围(对应本次 PR 的功能点):
   1. 主题名中→英归一(_resolve_theme):中文/英文/大小写/长串/未知兜底
@@ -34,6 +34,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import zipfile
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -63,9 +64,16 @@ def case(name):
             except AssertionError as e:
                 _RESULTS.append((name, False, str(e)))
                 print("[FAIL] %s -> %s" % (name, e))
+                # 自带 runner 只记录不抛出;但 pytest 收集本文件的 test_* 时若也不抛,
+                # 失败用例会假绿。PYTEST_CURRENT_TEST 只在 pytest 执行用例时存在,
+                # 借它让 pytest 同样红,两门口径一致(自带 runner 仍是门禁权威)。
+                if os.environ.get("PYTEST_CURRENT_TEST"):
+                    raise
             except Exception as e:
                 _RESULTS.append((name, False, "异常: %s" % e))
                 print("[FAIL] %s -> 异常: %s" % (name, e))
+                if os.environ.get("PYTEST_CURRENT_TEST"):
+                    raise
         run._is_case = True
         return run
     return deco
@@ -277,6 +285,46 @@ def test_session_lock_filename_is_prefixed():
         # 会话清单跳过 ~$ 锁文件;不加前缀产物会写成功却对用户不可见。
         assert os.path.basename(result["path"]) == "PPT-~$final.pptx", result
         assert os.listdir(destination) == ["PPT-~$final.pptx"]
+
+
+@case("3h. 悬空符号链接占用产物名时取 (1) 后缀,不穿透链接")
+def test_dangling_symlink_collision_takes_suffix():
+    # 回归钉 _safe_join 的 lexists 判据:exists() 会把悬空符号链接当成空闲名字,
+    # 撞名探测被绕过;lexists 必须识别链接本体并取 (1) 后缀,链接保持原样。
+    with tempfile.TemporaryDirectory(dir=_TMP) as root:
+        outside = os.path.join(root, "outside")
+        os.mkdir(outside)
+        destination = os.path.join(root, "sessions", "controlled-session", "artifacts")
+        os.makedirs(destination)
+        os.symlink(os.path.join(outside, "payload.txt"),
+                   os.path.join(destination, "result.pptx"))
+        with patch.object(server, "_session_artifacts_dir", destination):
+            result = server.make_pptx(
+                slides=[{"layout": "cover", "title": "悬空链接"}],
+                filename="result",
+            )
+        assert result.get("ok") is True, result
+        assert os.path.basename(result["path"]) == "result(1).pptx", result
+        assert os.path.lexists(os.path.join(destination, "result.pptx")), "悬空链接应保持原样"
+        assert not os.path.exists(os.path.join(outside, "payload.txt")), "不得跟随悬空链接把产物写到目录外"
+
+
+@case("3i. 启动清扫回收崩溃残留的 stage 目录")
+def test_stale_stage_dir_sweep():
+    with tempfile.TemporaryDirectory(dir=_TMP) as root:
+        stale = os.path.join(root, ".pptx-stale")
+        fresh = os.path.join(root, ".pptx-fresh")
+        keep = os.path.join(root, "result.pptx")
+        for d in (stale, fresh):
+            os.mkdir(d)
+        old = time.time() - 2 * 3600
+        os.utime(stale, (old, old))
+        with open(keep, "wb") as f:
+            f.write(b"deck")
+        server._sweep_stale_stage_dirs(root, now=time.time())
+        assert not os.path.exists(stale), "超龄 stage 目录应被回收"
+        assert os.path.isdir(fresh), "新鲜 stage 目录不得被误删"
+        assert os.path.isfile(keep), "非 stage 前缀的产物不得被动"
 
 
 # ── 4. 9 套主题全渲染 ────────────────────────────────────────────────────
