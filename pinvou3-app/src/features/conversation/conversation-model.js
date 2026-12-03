@@ -381,7 +381,7 @@ function readCommandExecution(tool, forDisplay) {
   const rawOutput = tool && tool.rawOutput;
   const command = rawInput && typeof rawInput === 'object' && rawInput.command != null
     ? stripTerminalControlSequences(rawInput.command)
-    : stripTerminalControlSequences(tool && tool.title || '');
+    : stripTerminalControlSequences(tool && tool.title !== tool.name ? tool.title : '');
   const cwd = rawInput && typeof rawInput === 'object' && rawInput.cwd != null
     ? stripTerminalControlSequences(rawInput.cwd)
     : '';
@@ -406,14 +406,14 @@ function readCommandExecution(tool, forDisplay) {
   output = forDisplay ? stripTerminalControlSequences(output) : String(output ?? '');
   const commandLines = command.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
   const normalizedExitCode = Number.isNaN(exitCode) ? null : exitCode;
-  const summary = commandLines[0] || String(tool && tool.title || '执行 Shell 命令');
+  const summary = commandLines[0] || String(tool && tool.title || '');
   if (!forDisplay) return normalizedExitCode;
   return {
     command,
     cwd,
     output,
     exitCode: normalizedExitCode,
-    summary,
+    summary: commandLines.length === 0 && summary === tool?.name ? '' : summary,
     commandCount: commandLines.length,
   };
 }

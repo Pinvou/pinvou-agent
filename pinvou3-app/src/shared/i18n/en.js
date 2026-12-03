@@ -14,7 +14,7 @@ const conversationEn = {
   goLatest:label=>`${label}. Go to latest message`,
   elapsed:milliseconds=>{ const seconds=Math.max(0,Math.floor(milliseconds/1000)); if(seconds<60)return `${seconds}s`; const minutes=Math.floor(seconds/60); const remaining=seconds%60; return remaining?`${minutes}m ${remaining}s`:`${minutes}m`; },
   segments:count=>`${count} commands`, running:'Running', executionFailed:'Execution failed', executionFinished:'Finished',
-  command:'Command', workingDirectory:'Working directory', output:'Output', webContent:'Web content', iwencaiNews:'iWenCai News', webSearch:'Web search', search:'Search', textContent:'Text', webPage:'Web page', shellCommand:'Run shell command',
+  command:'Command', workingDirectory:'Working directory', output:'Output', webContent:'Web content', iwencaiNews:'iWenCai News', webSearch:'Web search', search:'Search', textContent:'Text', webPage:'Web page', shellCommand:'Terminal command',
   results:count=>`${count} results`, recognizedResults:count=>`${count} results found`, returnedResults:'Results returned', inProgress:'In progress',
   searchCompacted:'Search results were passed to the Agent; no stable entries could be extracted from the compacted result.',
   resultSummaryOnly:'Only recognizable result summaries are shown to reduce context usage.', collapseRaw:'Hide raw data', viewRaw:'View raw data', rawData:'Raw data',
