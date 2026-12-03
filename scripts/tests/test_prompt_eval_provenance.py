@@ -182,6 +182,13 @@ class RunBindingAndSettingsFreezeTests(unittest.TestCase):
             # provenance.run_id(去除 run_id 位的 manifest) 重算。
             self.assertNotEqual(manifest["run_id"], community.provenance.run_id(manifest),
                                 "新运行身份必须独立铸造，不得等于协议指纹")
+            # round-3 复审 nit：run_id() docstring 所称「测试用它断言 run_id
+            # 位被排除」在此显式钉死——仅翻转 run_id 位，协议指纹必须不变
+            # （旧断言只证 minted id ≠ 指纹，翻转 run_id 的突变同样通过）。
+            self.assertEqual(
+                community.provenance.run_id(manifest),
+                community.provenance.run_id({**manifest, "run_id": "deadbeef"}),
+                "协议指纹必须排除 run_id 位")
             # 回执一致性：全部回执行携带同一运行身份。
             self.assertTrue(rows, "stubbed run must produce receipt rows")
             self.assertEqual({row["run_id"] for row in rows}, {manifest["run_id"]})

@@ -17,11 +17,13 @@ because the inflation and the deflation cancel. Against
      one-line-to-fix, which is the direction a pin should fail. Extend
      REQUIRED_PINS when a new consent/rollback-critical pin lands.
 
-Platform caveat (review #455 round-30 m10, re-derived r2 review): one
-REQUIRED_PIN is `#[cfg(unix)]`-gated (it needs an unreadable-file fixture),
-and two more are `#[cfg(target_os = "linux")]`-gated (non-UTF-8 spool
+Platform caveat (review #455 round-30 m10, re-derived r2 review; count
+corrected round-3 review): two REQUIRED_PINs are `#[cfg(unix)]`-gated (both
+need an unreadable-file fixture: sessions/import.rs and
+features/marketplace/mod.rs), and two more are
+`#[cfg(target_os = "linux")]`-gated (non-UTF-8 spool
 premises are APFS-EILSEQ-impossible on macOS), so a local run misses pins on
-any non-Linux host — `cfg(unix)` holds on macOS for the first, the Linux
+any non-Linux host — `cfg(unix)` holds on macOS for the first pair, the Linux
 pair needs Linux; the CI rust-test leg that wires this guard is Linux, where
 every configuration resolves. The registry scope is the pinvou3-app/src-tauri
 crate; covering the other test manifests (e.g. pinvou-cli) is a registered

@@ -643,6 +643,49 @@ class ArchitectureGuardUnitTests(unittest.TestCase):
             self.assertTrue(any("rust_feature_depends_on_app" in item for item in failures))
             self.assertTrue(any("rust_feature_cycles" in item for item in failures))
 
+    def test_nested_inline_mod_multi_super_import_keeps_its_true_feature_edge(self):
+        # Round-3 review MAJOR-2 regression: the exhausted-parent fallback in
+        # canonical_path passed the FULL path against the already-advanced
+        # owner, re-popping one level per consumed `super`. A
+        # `use super::super::f2::…` inside an inline `mod tests` (two levels
+        # above the crate-root-declared feature) then lost its true edge —
+        # f1->f2 vanished, silently hiding new cyclic debt — while real-tree
+        # shapes resolved to phantom targets one component short
+        # (features::import_jobs instead of features::knowledge::import_jobs).
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            rust_root = root / "pinvou3-app/src-tauri/src"
+            sources = {
+                # The true edge: super::super from features::f1::tests is the
+                # features layer, so the import resolves to features::f2.
+                "features/f1/mod.rs": (
+                    "mod tests {\n"
+                    "    use super::super::f2::helper;\n"
+                    "    #[test]\n"
+                    "    fn t() {\n"
+                    "        helper();\n"
+                    "    }\n"
+                    "}\n"
+                ),
+                "features/f2/mod.rs": (
+                    "use crate::features::f1::helper as _;\n"
+                    "pub fn helper() {}\n"
+                ),
+            }
+            for name, code in sources.items():
+                path = rust_root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(code, encoding="utf-8")
+            rules, cycles = self.guard.scan_rust(root)
+            self.assertEqual([["f1", "f2"]], cycles)
+            self.assertEqual(
+                1, rules["rust_cyclic_feature_dependencies"]["f1->f2"],
+                "the super::super edge from an inline mod must resolve to "
+                "features::f2, not vanish")
+            self.assertEqual(
+                1, rules["rust_cyclic_feature_dependencies"]["f2->f1"],
+                "control: the plain crate-alias edge must stay counted")
+
     def test_root_module_imports_count_without_local_use(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
