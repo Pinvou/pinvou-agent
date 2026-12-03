@@ -273,4 +273,4 @@ description、认证节、命令树新增 `minutes` / `app` / `event` 三个子�
 
 ## 2026-11-26 内容勘误（社区对齐快照回流,将随下一次 BUNDLE_VERSION 升位刷新,下次 sync 需重放）
 
-`references/tmeet-meeting.md` EOF 换行随社区对齐快照（b7a814bc8b）吸收（字节忠实,无文字内容变化）。原登记误写为 `tmeet-contact.md`（该文件本轮无 diff，末字节仍无换行），现更正。另:本轮 `tmeet-skill/SKILL.md` 空行行尾空格 ×1 随快照吸收（字节忠实,无文字内容变化）,前稿漏登记,现补记。勘误 2026-12-03:EOF 换行经核查确与快照 b7a814bc8b 一致,「字节忠实」维持;但 SKILL.md 的空格在快照中仍存在,该半句「随快照吸收（字节忠实）」不成立——实际依据是本仓库 diff 审计,快照为对齐基线引用,非逐字节来源。
+`references/tmeet-meeting.md` EOF 换行随社区对齐快照（b7a814bc8b）吸收（无文字内容变化）。原登记误写为 `tmeet-contact.md`（该文件本轮无 diff，末字节仍无换行），现更正。另:本轮 `tmeet-skill/SKILL.md` 空行行尾空格 ×1 前稿漏登记,现补记。勘误 2026-12-03（本条为对前稿的再更正）:EOF 换行经 blob 级复查同样不是快照来源——快照 b7a814bc8b 与 main 在 `tmeet-meeting.md` 逐字节相同（均为 `ba82773d2`,末字节无换行）,本仓库头另行新增,前稿「确与快照一致,「字节忠实」维持」不成立;SKILL.md 的空格同理。本轮 tmeet 全部勘误（EOF 换行与 SKILL.md 空格）的实际依据都是本仓库 diff 审计,快照为对齐基线引用,非逐字节来源（与 NOTICE-dingtalk 2026-12-03 条一致）。

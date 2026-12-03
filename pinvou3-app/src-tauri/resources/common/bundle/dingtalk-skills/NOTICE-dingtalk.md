@@ -47,4 +47,5 @@ Pinvou3 随应用内置并按用户连接状态门控该 skill；dws CLI 在首�
 
 1. `scripts/attendance_report_common.py` 两处注释措辞按代码实况回改:快照改写的「>10 字符」与代码不符（实际判定为估算宽度 >14）,「detail"打卡图片"列专用」与代码不符（checkin 的图片1~9 列经同一共用嵌入路径）。下次 sync 若上游快照仍带错误措辞,按本条回改。
 2. 补登记 2026-11-26 快照回流轮漏记的两处空白勘误（字节忠实对齐,无文字内容变化;「字节忠实」更正见下条）: `references/best_practices/07-minutes.md` 行尾双空格 ×1;`references/products/minutes.md` 空行行尾空格 ×5。
-3. 勘误 2026-12-03:「随快照 b7a814bc8b 字节忠实对齐/修正」类表述经逐字节核查大多不成立:全树与本轮内容逐字节一致的仅有 `attendance_report_checkin.py` 新增的 `# 转换为报表行` 注释与 tmeet 包 `tmeet-meeting.md` 的 EOF 换行;其余空白勘误的实际依据是本仓库 diff 审计（目标文件行尾空白清零）,快照应理解为对齐基线引用,非逐字节来源。lark/wecom/tmeet 各 NOTICE 同此更正。
+3. 勘误 2026-12-03（本条为对前稿的再更正）:「随快照 b7a814bc8b 字节忠实对齐/修正」类表述经逐字节核查全部不成立——前稿称「全树与本轮内容逐字节一致的仅有 checkin.py 新增注释与 tmeet-meeting.md 的 EOF 换行」,经 blob 级复查,快照与 main 在这两处亦逐字节相同（`attendance_report_checkin.py` 均为 `38b53f5fa`,快照的 dingtalk 子树并无「转换为报表行」;`tmeet-meeting.md` 均为 `ba82773d2`,末字节无换行）,两处同样不是快照来源。本轮全部空白/注释勘误的实际依据都是本仓库 diff 审计（目标文件行尾空白清零、注释按代码实况修正）;快照一律只作对齐基线引用,非逐字节来源。lark/wecom/tmeet 各 NOTICE 同此更正（tmeet 的对应条目由其 NOTICE 自行更正）。
+4. 补记:`attendance_report_common.py` 中「仅对长文本（估算宽度 >14）的非首列左对齐避免拥挤」→「仅对估算宽度 >14 的非首列左对齐避免拥挤」的第三处措辞调整（与代码实况一致,非快照来源）此前未单独登记,现补记。
