@@ -88,7 +88,14 @@ const reconcileFailedReadAgainstRetainedSuccess = bridge => {
   let released = false;
   for (const key of [...inFlightModelCreates.committed]) {
     const bookedSeq = inFlightModelCreates.requestSeqByKey.get(key);
-    if (bookedSeq == null || successfulEvidence.seq <= bookedSeq) continue;
+    const bookedGen = inFlightModelCreates.requestGenByKey.get(key);
+    // Round-36 review (zhuowp P2, round five): a booking without a seq
+    // (superseded/skipped refresh) still carries its ack-time read START
+    // generation — a successful read newer than that began after the write.
+    // The seq boundary wins when both are present (it is the sharper claim).
+    const evidenceBoundary = bookedSeq ?? bookedGen;
+    if (evidenceBoundary == null) continue;
+    if (successfulEvidence.seq <= evidenceBoundary) continue;
     const exactKey = inFlightModelCreates.exactByKey.get(key);
     if (successListed.has(key) || (exactKey != null && successListed.has(exactKey))) continue;
     inFlightModelCreates.committed.delete(key);
@@ -98,6 +105,7 @@ const reconcileFailedReadAgainstRetainedSuccess = bridge => {
     }
     inFlightModelCreates.absentRetirable.delete(key);
     inFlightModelCreates.requestSeqByKey.delete(key);
+    inFlightModelCreates.requestGenByKey.delete(key);
     released = true;
   }
   return released;
@@ -121,6 +129,13 @@ inFlightModelCreates.listed = new Set();
 // 裁定的交错(r11 对 stale 窗口镜像的否决在此不复发:代际 ≤ requestedSeq
 // 的观察仍不退休)。
 inFlightModelCreates.requestSeqByKey = new Map();
+// Round-36 review (zhuowp P2, round five): the ack-time read START boundary
+// for bookings WITHOUT a published seq (their save-chain refresh was
+// superseded or skipped). A later SUCCESSFUL read whose start number
+// exceeds this generation began after the write, so its absence is
+// confirmed deletion evidence; evidence missing or at/below the boundary
+// keeps the reservation. Same post-upsert invariant as the seq arm.
+inFlightModelCreates.requestGenByKey = new Map();
 // Round-35 review P2 (cross-form exact identity): committed bookings carry
 // their EXACT companion key so a byte-equal id from another form hits the
 // registry too (the local lane folds `MiXeD` to `mixed` — canonical-only
@@ -1231,6 +1246,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
               }
               inFlightModelCreates.absentRetirable.delete(key);
               inFlightModelCreates.requestSeqByKey.delete(key);
+              inFlightModelCreates.requestGenByKey.delete(key);
               inFlightModelCreates.acceptedAbsence.add(key);
             }
           }
@@ -3708,13 +3724,21 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
           const exactKey = inFlightModelCreates.exactByKey.get(key);
           if (!listed.has(key) && !(exactKey != null && listed.has(exactKey)) && !inFlightModelCreates.absentRetirable.has(key)) {
             const bookedSeq = inFlightModelCreates.requestSeqByKey.get(key);
+          const bookedGen = inFlightModelCreates.requestGenByKey.get(key);
             // 活体证据从 bridge facade 读(bs.models 是状态切片,不含函数);
             // bridge 与 saveModel 的裁定同源(共享闭包),读到的就是链尾升级
             // 用的同一发布序号。
             const liveEvidence = typeof bridge.models?.readPublishedModelsEvidence === 'function'
               ? bridge.models.readPublishedModelsEvidence()
               : null;
-            if (!(liveEvidence && bookedSeq != null && liveEvidence.seq > bookedSeq)) continue;
+            // Round-36 review (zhuowp P2, round five): a booking without a
+            // seq releases on the ack-time generation boundary instead — the
+            // same post-write invariant; evidence at/below keeps it.
+            const newerEvidence = liveEvidence && (
+              (bookedSeq != null && liveEvidence.seq > bookedSeq)
+              || (bookedSeq == null && bookedGen != null && liveEvidence.seq > bookedGen)
+            );
+            if (!newerEvidence) continue;
           }
           inFlightModelCreates.committed.delete(key);
           if (exactKey != null) {
@@ -3723,6 +3747,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
           }
           inFlightModelCreates.absentRetirable.delete(key);
           inFlightModelCreates.requestSeqByKey.delete(key);
+          inFlightModelCreates.requestGenByKey.delete(key);
           retired = true;
         }
         // 退休本身发生在本次提交的 effect 里——本次渲染派生的
@@ -3754,6 +3779,18 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
         // 时不得沿用旧序号)。
         if (opts && opts.requestSeq != null) inFlightModelCreates.requestSeqByKey.set(key, opts.requestSeq);
         else inFlightModelCreates.requestSeqByKey.delete(key);
+        // Round-36 review (zhuowp P2, round five): the ack-time read START
+        // boundary is recorded for EVERY booking — a booking without a
+        // published seq still needs its post-write fence for the generation
+        // release arm (evidence newer than this boundary proves deletion).
+        const ackGen = typeof bridge.models?.readModelsReadGeneration === 'function'
+          ? bridge.models.readModelsReadGeneration()
+          : null;
+        if (ackGen == null) {
+          inFlightModelCreates.requestGenByKey.delete(key);
+        } else {
+          inFlightModelCreates.requestGenByKey.set(key, ackGen);
+        }
         // state Set 从此只作渲染驱动(pendingSavedKeys 改读模块簿):落库后
         // 用一次重渲把禁用态刷出来;值本身不再被读取。
         setJustSavedKeys(prev => {
