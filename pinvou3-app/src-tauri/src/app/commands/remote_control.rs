@@ -1270,7 +1270,9 @@ pub async fn web_access_create_codex_acp_session(
                 if workspace_reservation
                     .map(|reservation| manager.restore_web_workspace_grant(reservation))
                     .is_some_and(|restored| !restored)
-                {}
+                {
+                    log::warn!("[remote_control] failed to restore Web workspace authorization after Session creation failure");
+                }
                 return Err(error);
             }
         };
@@ -1414,7 +1416,13 @@ pub async fn web_access_codex_acp_prompt(
             &attachment_handles,
             consume,
         ) {
-            if !consume {
+            if consume {
+                // The turn already went through; a parked reservation handle
+                // would fail every later reserve with "already in use", so
+                // the operator needs the release failure in the log even
+                // though the submission outcome must stay a success.
+                log::warn!("[remote_control] accepted-turn attachment release failed: {error}");
+            } else {
                 return Err(format!(
                     "{}; additionally failed to release attachments: {error}",
                     result
@@ -1742,7 +1750,9 @@ async fn web_access_chat_for_session(
     ) {
         if consume {
             // The engine already accepted the turn. Never report a false
-            // failure that could cause the browser to submit it again.
+            // failure that could cause the browser to submit it again; the
+            // parked handle would fail every later reserve, so log it.
+            log::warn!("[remote_control] accepted-turn attachment release failed: {error}");
         } else {
             return Err(format!(
                 "{}; additionally failed to release attachments: {error}",

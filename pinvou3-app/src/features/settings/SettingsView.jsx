@@ -436,7 +436,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
       if (!canManageWebAccess) return null;
 
       return (
-        // biome-ignore lint/a11y/useKeyWithClickEvents: background click-to-close layer; keyboard path handled by the Escape listener and the close button
+        // biome-ignore lint/a11y/useKeyWithClickEvents: background click-to-close layer; the close button remains the keyboard-accessible path
         <div role="dialog" aria-modal="true" aria-label={remoteCopy.title} className="fixed inset-0 z-[90] flex items-center justify-center p-4 bg-black/45" onClick={onClose}>
           {/* biome-ignore lint/a11y/useKeyWithClickEvents: click-bubbling stop layer; keyboard events need no bubbling */}
           {/* biome-ignore lint/a11y/noStaticElementInteractions: click-bubbling stop layer; non-interactive container */}
@@ -516,7 +516,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
                   className="px-3.5 py-2 rounded-full text-[13px] bg-[#0B57D0] text-white hover:bg-[#0A4BB8] disabled:opacity-50 dark:bg-[#A8C7FA] dark:text-[#062E6F] dark:hover:bg-[#C2DBFF]">{remoteCopy.enable}</button>}
             </div>
             {refreshConfirmOpen && (
-              // biome-ignore lint/a11y/useKeyWithClickEvents: background click-to-close layer; keyboard path handled by the Escape listener and the cancel button
+              // biome-ignore lint/a11y/useKeyWithClickEvents: background click-to-close layer; the cancel button remains the keyboard-accessible path
               <div className="absolute inset-0 z-10 flex items-center justify-center p-4 rounded-[22px] bg-black/55" onClick={() => !actionBusy && setRefreshConfirmOpen(false)}>
                 <div onClick={e => e.stopPropagation()} className={`w-full max-w-[330px] rounded-[18px] p-5 shadow-2xl bg-white dark:bg-[#2A2B2D]`}>
                   <div className="text-[16px] font-semibold">{remoteCopy.refreshTitle}</div>
@@ -662,9 +662,6 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
       // 让已显示的结果不再描述当前输入,清掉避免误读。
       // eslint-disable-next-line react-hooks/set-state-in-effect -- 失效清空是这条 effect 的全部目的;依赖即输入本身,不构成级联循环
       useEffect(() => { setTestResult(null); }, [apiKey, noAuth, keyAction]);
-      // 检测动作(handleDetect)随上游探测流程一并剥离:结果态恒为 null,渲染分支
-      // 保留(读 null 时不可达),与既有 UI 契约一致。
-      const detectResult = null; // { candidates } | { error } | null
       const [localDetecting, setLocalDetecting] = useState(false);
       const [localDetectResult, setLocalDetectResult] = useState(null);
       // In-flight row key (row.key) for local candidate row adds: drives the
@@ -1395,30 +1392,6 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
           setImageTestResult({ status: 'error', verified: false, summary: String(e && e.message ? e.message : e), httpStatus: null });
         }
         finally { setImageTesting(false); }
-      }
-      // 探测本机 vLLM：只扫 127.0.0.1/localhost 的 8000-8002，探到唯一可用实例直接自动填充。
-      function applyCandidate(c) {
-        if (!c) return;
-        // 优先填充已加载的模型：Ollama/LM Studio 的列表含全部已下载模型，
-        // 选未加载的模型 = 首次推理时由框架 JIT 静默载入内存（可能几十 GB）。
-        const entries = Array.isArray(c.models) && c.models.length
-          ? c.models.map(m => (typeof m === 'string' ? { id: m, loaded: null } : m))
-          : [];
-        const preferred = entries.find(e => e && e.id && e.loaded === true)
-          || entries.find(e => e && e.id && e.loaded == null);
-        const modelId = preferred ? preferred.id : (c.model || '');
-        if (c.base_url) setBaseUrl(c.base_url);
-        if (modelId) { setModel(modelId); if (!name.trim()) setName(modelId); }
-        // 与手输模型 ID 同口径:检测回填是显式换模型,未手动改过档位时按标注预填。
-        if (!imageCapabilityTouched) setImageCapability(imageCapabilityForCatalogModel(modelId || ''));
-        setApiKey('');
-        setKeyAction(initial.__new ? 'replace' : 'keep_existing');
-      }
-      function vllmStatusLabel(status) {
-        if (status === 'busy') return t.vllmDetectBusy;
-        if (status === 'ready') return t.vllmDetectReady;
-        if (status === 'mismatch') return t.vllmDetectMismatch;
-        return t.vllmDetectOffline;
       }
       const isLocalPreset = preset === 'local_vllm';
       // base_url 的解析结果：端口框的回显值与只读态都由它派生（URL 不可解析
@@ -3548,7 +3521,6 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
       const [feedbackNotice, setFeedbackNotice] = useState('');
       const [feedbackCloseConfirm, setFeedbackCloseConfirm] = useState(false);
       const versionUpdateRef = useRef(null);
-      const settingsContentRef = useRef(null);
       const hasUpdate = !!(bs && bs.updateInfo && bs.updateInfo.available);
       const memorySettingsVisible = !!(bs && bs.settings && bs.settings.language === 'zh-Hans');
       const [voiceShortcutsEnabled, setVoiceShortcutsEnabled] = useState(() => voiceShortcutEnabled());
@@ -3658,7 +3630,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
       };
       const closeFeedback = () => {
         const dirty = feedbackDraft.title.trim() || feedbackDraft.description.trim() || feedbackDraft.attachments.length > 0;
-        if (dirty && feedbackStatus.state !== 'submitted' && !feedbackCloseConfirm) {
+        if (dirty && !feedbackCloseConfirm) {
           // The native window.confirm does not render in Tauri WebView2; in-app
           // dialogs do (same as ProviderFormModal / MemoryDeleteDialog). Show the
           // in-app confirm layer first and close only after confirmation.
@@ -3667,7 +3639,6 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
         }
         setFeedbackCloseConfirm(false);
         setFeedbackOpen(false);
-        if (feedbackStatus.state === 'submitted') resetFeedback();
       };
       const pickFeedbackAttachments = async () => {
         if (!bridge.available || !bridge.files.pickFeedbackFiles) {
@@ -4212,7 +4183,10 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
             </div>
             <div className="shrink-0 flex items-center gap-2">
               {!isReadonly && <button type="button" onClick={() => setEditingModel({ ...m, __scope: isLocal ? 'local' : 'cloud' })} className={`min-h-8 px-3 rounded-full text-[14px] font-medium ${actionButton('blue')}`}>{settingsCopy.edit}</button>}
-              {!isReadonly && <button type="button" onClick={() => setModelDeleteConfirm(m)} className={`min-h-8 px-3 rounded-full text-[14px] font-medium ${actionButton('red')}`}>{settingsCopy.delete}</button>}
+              {/* 后端保证至少保留一个模型（settings.rs delete_model_inner）；最后
+                  一个模型的删除入口在此隐藏，与合并前一致——否则点击只会得到
+                  后端拒绝且本组件不展示失败的静默空操作。 */}
+              {!isReadonly && userModels.length > 1 && <button type="button" onClick={() => setModelDeleteConfirm(m)} className={`min-h-8 px-3 rounded-full text-[14px] font-medium ${actionButton('red')}`}>{settingsCopy.delete}</button>}
             </div>
           </div>
         );
@@ -4727,7 +4701,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
               </button>
             )}
             </div>
-            <main ref={settingsContentRef} data-testid="settings-content" className="w-full flex-1 min-w-0 min-h-0 overflow-y-auto custom-scrollbar px-4 sm:px-6 md:px-8 py-4 sm:py-7">
+            <main data-testid="settings-content" className="w-full flex-1 min-w-0 min-h-0 overflow-y-auto custom-scrollbar px-4 sm:px-6 md:px-8 py-4 sm:py-7">
               <div className="max-w-[680px]">
                 <div className="mb-5 sm:mb-6">
                   <h1 className="text-[22px] sm:text-[24px] leading-tight font-semibold tracking-normal">{sectionTitle}</h1>
@@ -4902,7 +4876,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
                   </section>
                   <div className={`px-1 text-[12px] leading-5 text-[#8A8A8E] dark:text-[#98989D]`}>{t.feedbackPrivacy}</div>
                   {feedbackStatus.message && (
-                    <div className={`rounded-[14px] px-4 py-3 text-[14px] ${feedbackStatus.state === 'submitted' ? 'bg-[#34C759]/15 text-[#248A3D]' : 'bg-[#FF3B30]/15 text-[#FF3B30]'}`}>
+                    <div className={`rounded-[14px] px-4 py-3 text-[14px] bg-[#FF3B30]/15 text-[#FF3B30]`}>
                       {feedbackStatus.message}
                     </div>
                   )}

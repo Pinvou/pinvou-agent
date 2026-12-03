@@ -227,18 +227,18 @@ pub async fn verify_upload(upload_id: String) -> Result<VerifyUploadOutput, Stri
     let mut file = tokio::fs::File::open(&file_path)
         .await
         .map_err(|_| "upload not available".to_string())?;
-    let metadata_len = file
-        .metadata()
-        .await
-        .map(|metadata| metadata.len())
-        .unwrap_or(VERIFY_UPLOAD_MAX_BYTES as u64);
-    if metadata_len as usize > VERIFY_UPLOAD_MAX_BYTES {
-        return Err("upload not available".to_string());
-    }
+    // The stat is a fast-fail only: the cap must hold against the bytes
+    // actually read, since the file can grow between metadata() and the read
+    // (TOCTOU). take(cap + 1) bounds the buffer; one extra byte proves growth.
     let mut bytes = Vec::new();
-    tokio::io::AsyncReadExt::read_to_end(&mut file, &mut bytes)
+    use tokio::io::AsyncReadExt;
+    tokio::io::AsyncReadExt::take(&mut file, (VERIFY_UPLOAD_MAX_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
         .await
         .map_err(|_| "upload not available".to_string())?;
+    if bytes.len() > VERIFY_UPLOAD_MAX_BYTES {
+        return Err("upload not available".to_string());
+    }
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
     hasher.update(&bytes);

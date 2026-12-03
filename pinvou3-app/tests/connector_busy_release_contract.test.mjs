@@ -20,13 +20,13 @@ const toolStoreSource = await readFile(
 );
 // ── 1. 行为：复刻报告里的复现链路 ──────────────────────────────────────────
 // 工具 A 的登录/完成事件迟到时（busyId 已易主给 B='wecom'）→ A 的收尾不得清空 B。
-assert.equal(releaseBusy('eip', 'eip'), null, 'A 自己的完成事件必须释放自己的槽位');
+assert.equal(releaseBusy('dingtalk', 'dingtalk'), null, 'A 自己的完成事件必须释放自己的槽位');
 assert.equal(
-  releaseBusy('wecom', 'eip'),
+  releaseBusy('wecom', 'dingtalk'),
   'wecom',
   'B 在跑时，A 的完成事件绝不能清空 B 的忙碌态',
 );
-assert.equal(releaseBusy(null, 'eip'), null, '空槽位释放后仍为空');
+assert.equal(releaseBusy(null, 'dingtalk'), null, '空槽位释放后仍为空');
 
 // ── 2. 契约：连接器四件套（connect 失败 / resetFlow / disconnect finally）按 cfg.key 释放 ──
 const cfgKeyReleases = toolStoreSource.match(

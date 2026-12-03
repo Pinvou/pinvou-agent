@@ -48,37 +48,31 @@ import memoryOrganizeImage from '../../assets/scheduled/memory-organize.jpg';
  */
 
     // 点模板即激活（开箱即用）：工作间由任务自动分配，不再需要选目录或先暂停。
+    // Display copy (name/description/prompt) is covered in three languages by
+    // scheduledCopy.templateMap (see visibleSuggestions); only the structural fields needed for creation live here.
     const SCHEDULED_TASK_TEMPLATES = [
       {
-        id: 'daily-brief', name: '每日早报', schedule: '每天 8:00',
-        description: '汇总重要新闻、行业动态和已连接办公系统中的公司公告',
+        id: 'daily-brief',
         rrule: 'FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR,SA,SU;BYHOUR=8;BYMINUTE=0',
-        prompt: '整理过去 24 小时的重要新闻和行业动态，注明来源和链接；已连接飞书、企微或 EIP 时，补充公司公告。不要扫描用户目录，结果保存到任务工作间。',
         paused: false,
         icon: Newspaper, color: '#0A84FF', image: dailyBriefImage
       },
       {
-        id: 'follow-up-monitor', name: '事项督办', schedule: '工作日 9:00',
-        description: '整理逾期与临期事项，突出风险和建议下一步',
+        id: 'follow-up-monitor',
         rrule: 'FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR;BYHOUR=9;BYMINUTE=0',
-        prompt: '汇总已连接飞书、企微或 EIP 中的逾期、今日到期和未来 3 个工作日临期事项，按优先级给出风险与下一步。仅查询整理，不发送、审批或修改；不要扫描用户目录。',
         paused: false,
         icon: ClipboardCheck, color: '#34C759', image: followUpMonitorImage
       },
       {
-        id: 'weekly-review', name: '工作周报', schedule: '星期五 16:00',
-        description: '根据本周办公记录生成结构清晰的工作周报',
+        id: 'weekly-review',
         rrule: 'FREQ=WEEKLY;BYDAY=FR;BYHOUR=16;BYMINUTE=0',
-        prompt: '根据已连接飞书、企微或 EIP 中的本周日程、待办和办公消息生成工作周报，包含进展、遗留、风险和下周计划。不要扫描用户目录或自动发送。',
         paused: false,
         icon: FileChartLine, color: '#AF52DE', image: weeklyReviewImage
       },
       {
         // kind: threaded through createScheduledTask at create time only; edit flows never resend.
-        id: 'memory-organize', name: '记忆整理', schedule: '工作日 9:30',
-        description: '定期整理长期记忆：合并重复、清理过时、修正表述',
+        id: 'memory-organize',
         rrule: 'FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR;BYHOUR=9;BYMINUTE=30',
-        prompt: '定期整理我的长期记忆：合并重复条目，删除过时或失效的内容，修正含糊表述，让记忆保持简洁准确。此任务自动运行，无需打开对话；仅整理记忆，不发送消息，不做其他修改。',
         paused: false,
         kind: 'memory_organize',
         icon: Database, color: '#F9AB00', image: memoryOrganizeImage
@@ -470,9 +464,9 @@ import memoryOrganizeImage from '../../assets/scheduled/memory-organize.jpg';
         label: scheduledCopy.weekdays[index][0],
         shortLabel: scheduledCopy.weekdays[index][1],
       }));
-      const hourlyIntervalOptions = HOURLY_INTERVAL_OPTIONS.map(option => ({
-        ...option,
-        label: scheduledCopy.hourCount(option.value),
+      const hourlyIntervalOptions = HOURLY_INTERVAL_OPTIONS.map(value => ({
+        value,
+        label: scheduledCopy.hourCount(value),
       }));
       const canOpenTaskFolder = can('externalSystemOpen');
       const [taskFilter, setTaskFilter] = useState('all');
@@ -872,8 +866,10 @@ import memoryOrganizeImage from '../../assets/scheduled/memory-organize.jpg';
         if (!run || !run.sessionId || !onOpenScheduledRun) return;
         try {
           if (!(await flushBeforeAction())) return;
-          const opened = await bridge.scheduled.openScheduledRunChat(run, detail || selected);
-          if (!opened) return;
+          // The host handler owns the transition (code-mode exit + fallback to
+          // the scheduled view), so route through it instead of the bridge
+          // call this component used before the prop existed.
+          await onOpenScheduledRun(run);
         } catch { /* silent: bridge failures are already surfaced at the UI layer */ }
       }
 
@@ -1348,12 +1344,14 @@ import memoryOrganizeImage from '../../assets/scheduled/memory-organize.jpg';
                   <span className={`font-medium ${bodyText}`}>{scheduledCopy.runNow}</span>
                   <ChevronRight className={`h-4 w-4 shrink-0 text-[#3C3C43]/30 dark:text-[#EBEBF5]/30`} />
                 </button>
+                {canOpenTaskFolder && (
                 <button type="button" data-testid="scheduled-open-folder"
                   onClick={() => bridge && bridge.artifacts.openScheduledTaskFolder && bridge.artifacts.openScheduledTaskFolder(selected.id)}
                   className={`flex min-h-12 w-full items-center justify-between gap-3 px-4 py-3 text-left text-[15px] transition-colors ${pressedRow}`}>
                   <span className={`font-medium ${bodyText}`}>{scheduledCopy.openFolder}</span>
                   <ChevronRight className={`h-4 w-4 shrink-0 text-[#3C3C43]/30 dark:text-[#EBEBF5]/30`} />
                 </button>
+                )}
               </div>
 
               <section>
@@ -1457,9 +1455,6 @@ import memoryOrganizeImage from '../../assets/scheduled/memory-organize.jpg';
                 </div>
               </header>
 
-              <div data-testid="scheduled-left-toolbar" className="sr-only">
-                <FilterTabs scheduledCopy={scheduledCopy} taskFilter={taskFilter} setTaskFilter={setTaskFilter} />
-              </div>
               <main className="min-h-0 flex-1 overflow-y-auto pb-6 custom-scrollbar">
                 {renderTemplateSuggestions()}
                 {MyTasksSection()}
