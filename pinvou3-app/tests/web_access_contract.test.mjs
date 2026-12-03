@@ -94,6 +94,7 @@ function walkRustSources(rootDir) {
 const commands = walkRustSources(commandsRoot)
   .map(fullPath => readSource(fullPath, 'utf8'))
   .join('\n');
+const turnsSource = readSource(path.join(root, 'src-tauri', 'src', 'features', 'code_checkpoints', 'turns.rs'), 'utf8');
 const remoteControlCommands = readSource(path.join(commandsRoot, 'remote_control.rs'), 'utf8');
 const remoteControlManagerRoot = path.join(
   root,
@@ -816,6 +817,9 @@ assert.match(remoteControlCommands,
 assert.match(commands,
   /pub async fn list_codex_acp_sessions_for_web[\s\S]*?acp_pool\.is_acp_metadata\(metadata\)[\s\S]*?redact_codex_session_list_item_for_web/,
   'the Web code-session list must contain ACP sessions only');
+assert.match(turnsSource,
+  /fn user_turn_prompt_cut_indices[\s\S]{0,220}?!is_step_budget_notification\(&messages\[idx\]\)/,
+  'user_turn_prompt_cut_indices must exclude step-budget notifications');
 assert.match(remoteControlCommands,
   /struct WebSavedSession[\s\S]*?metadata: deepseek_tui::session_manager::SessionMetadata[\s\S]*?messages:[\s\S]*?artifacts:[\s\S]*?transcript_revision:/,
   'chunked Web session downloads must use an explicit browser field allowlist');
