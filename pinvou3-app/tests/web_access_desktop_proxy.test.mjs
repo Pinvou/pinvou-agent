@@ -228,6 +228,7 @@ sessionFactory({
     return function () {};
   },
   notify: () => { sessionNotifications += 1; },
+  currentDraftModeState: () => ({ mode: 'plan', multiAgent: false }),
   sessionStates,
   scheduledRunSessionOwners: { [deletedSessionId]: {} },
   personaPlaceholderTitles: { [deletedSessionId]: 'stale' },
