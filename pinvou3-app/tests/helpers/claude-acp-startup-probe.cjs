@@ -3,6 +3,10 @@
 // Only the native ACP smoke preloads this observer. Never log settings, RPC
 // bodies, paths, environment values or child arguments. Do not consume stdin or
 // replace SDK/child_process functions: managed policy must execute unchanged.
+// registerHooks is experimental in the engines range but stable at the
+// runtime this preload actually ships with; it is the only way to observe
+// module loads before the ACP entry starts.
+// eslint-disable-next-line n/no-unsupported-features/node-builtins -- diagnostic preload, runtime-verified
 const { registerHooks } = require("node:module");
 const { channel } = require("node:diagnostics_channel");
 const started = process.hrtime.bigint();
