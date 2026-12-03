@@ -344,7 +344,7 @@ test('the save commit advances the baseline and version at write confirmation, b
     'the version must already be advanced before the metadata await: a reload whose metadata returns first must observe the bump');
 });
 
-test('flush reports success only when the latest draft settled on disk', () => {
+test('editor flush wiring gates the panel delivery on the settled flush check', () => {
   // 2026-11-28 评审 P2-③ 第二轮：flush（关闭/切换前的兜底保存）写的是发起
   // 那一刻的快照；写入等待窗口内继续输入时最新草稿并未落盘——把 saveNow
   // 原样当 flush 会让关闭/切换带着未保存内容继续。flush 必须在写入确成后

@@ -33,9 +33,8 @@ const readSharedHelpers = () => fs.readFileSync(path.join(webBridgeRoot, '..', '
 // rerenderFromMessages 的信封判定经 window.PinvouBridgeMessages（同样先于桥加载）。
 const readSharedMessages = () => fs.readFileSync(path.join(webBridgeRoot, '..', '..', 'shared', 'bridge-messages.js'), 'utf8');
 
-function bootWebBridge({ negotiated = false, modelAdmission = true, language = 'zh' } = {}) {
+function bootWebBridge({ negotiated = false, language = 'zh' } = {}) {
   const allowed = new Set(JSON.parse(read('access-policy.json')).allowed_commands);
-  if (!modelAdmission) allowed.delete('web_access_create_session_and_chat_with_model');
   let capabilitiesReady = true;
   const storage = new Map();
   const localStorage = {
