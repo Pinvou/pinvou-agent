@@ -14,9 +14,11 @@ pinvou_pptx —— spec 驱动的本地 PPT 渲染器（Phase A：10 版式 + 3 
 import copy
 import json
 import os
+import shutil
 import stat
 import sys
 import tempfile
+import time
 
 from pptx import Presentation
 from pptx.util import Inches, Pt
@@ -697,6 +699,33 @@ def _prepare_session_artifacts_dir(directory):
             raise OSError("Redirected session output directory")
 
 
+# 崩溃残留:进程被 SIGKILL/OOM 杀死时,隐藏的 .pptx-* stage 目录会永远留在产物目录里
+# (会话 inventory 按隐藏名约定跳过它们,增长不可见)。启动时清扫 mtime 早于 1 小时的
+# 前缀目录:活跃渲染只持续数秒到数分钟,并发进程刚建的 stage 不会被误删。清扫全程
+# 忽略失败,绝不阻塞服务启动;只删本工具前缀的目录,不跟随符号链接。
+_STAGE_DIR_PREFIX = ".pptx-"
+_STAGE_DIR_MAX_AGE_SECONDS = 3600
+
+
+def _sweep_stale_stage_dirs(artifacts_root, now=None):
+    now = time.time() if now is None else now
+    try:
+        entries = list(os.scandir(artifacts_root))
+    except OSError:
+        return
+    for entry in entries:
+        if not entry.name.startswith(_STAGE_DIR_PREFIX):
+            continue
+        try:
+            if not entry.is_dir(follow_symlinks=False):
+                continue
+            if now - entry.stat(follow_symlinks=False).st_mtime < _STAGE_DIR_MAX_AGE_SECONDS:
+                continue
+            shutil.rmtree(entry.path, ignore_errors=True)
+        except OSError:
+            continue
+
+
 def make_pptx(theme="business-blue", slides=None, filename="演示文稿"):
     # 模型常把 slides 序列化成 JSON 字符串传入,且大纲一长就容易生成非法 JSON。
     # _coerce_slides 严格失败时逐个抢救顶层 {...}(坏页跳过);彻底空则下面 loud error,
@@ -1077,6 +1106,10 @@ def main():
     _session_artifacts_dir = next(
         (arg[len(prefix):] for arg in sys.argv[1:] if arg.startswith(prefix)), None
     )
+    # 与 make_pptx 的落盘目录解析保持一致,启动时回收崩溃残留的 stage 目录。
+    artifacts_root = _session_artifacts_dir or os.environ.get("PINVOU3_SESSION_ARTIFACTS") or os.path.join(
+        os.path.expanduser("~"), ".pinvou3", "sessions", "default", "artifacts")
+    _sweep_stale_stage_dirs(artifacts_root)
     for line in sys.stdin:
         line = line.lstrip("﻿").strip()
         if not line:
