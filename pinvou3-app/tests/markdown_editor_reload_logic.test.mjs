@@ -36,6 +36,7 @@ import {
 } from '../src/features/artifacts/markdown-draft-cache.mjs';
 import { createMarkdownReload } from '../src/features/artifacts/markdown-reload-controller.mjs';
 import { isOwnedByCurrentEditor } from '../src/features/artifacts/markdown-callback-ownership.mjs';
+import { deferred } from './helpers/deferred.mjs';
 
 // ── P2-2：重读结果 → 横幅映射 ──
 
@@ -131,16 +132,6 @@ test('the cache is keyed per path and bounded', () => {
 });
 
 // ── P2-4：重读控制器的竞态裁决 ──
-
-function deferred() {
-  let resolve;
-  let reject;
-  const promise = new Promise((res, rej) => {
-    resolve = res;
-    reject = rej;
-  });
-  return { promise, resolve, reject };
-}
 
 // 可编程假环境：read/info 是可手动放行的 deferred，state 可在等待窗口内拨动。
 // generationSlot 模拟编辑器实例持有的 useRef 槽：跨 createMarkdownReload 调用
