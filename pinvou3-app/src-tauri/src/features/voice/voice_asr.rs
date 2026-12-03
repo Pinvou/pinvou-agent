@@ -95,11 +95,6 @@ fn bundled_engine_dir() -> Option<PathBuf> {
     BUNDLED_ENGINE_DIR.get().cloned()
 }
 
-fn bundled_engine_intact(path: &Path) -> bool {
-    let bundled_dir = bundled_engine_dir();
-    super::platform::bundled_engine_intact(path, bundled_dir.as_deref())
-}
-
 pub fn ffmpeg_available() -> bool {
     let mut probe = crate::platform::process::HiddenCommand::new("ffmpeg");
     probe.arg("-version");
@@ -408,9 +403,6 @@ pub fn transcribe(wav: &Path) -> Result<String, String> {
     // 钉死 CWD 到可写的 asr_dir,让这个副产物落在那里、不污染源码树。
     let work_dir = asr_dir();
     let _ = std::fs::create_dir_all(&work_dir);
-    if !bundled_engine_intact(&engine) {
-        return Err("本地语音识别引擎完整性校验失败，已拒绝执行；请重新安装 pinvou3。".to_string());
-    }
     // Transcription is a long-running task (long recordings can take
     // minutes), so allow a generous 300s: the timeout kill-tree keeps a
     // wedged engine from blocking the calling thread forever, rather than

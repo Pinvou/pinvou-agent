@@ -1105,6 +1105,3 @@ const ArtifactTileIcon = ({ name, tileCls = 'w-9 h-9 rounded-[10px]', glyphCls =
 
 export { ArtifactsPanel };
 
-// Re-export for the pre-existing KnowledgeView import path; KnowledgeView should
-// import from shared/artifact-utils.js directly when that file changes next.
-export { OFFICE_HTML_STYLE } from '../../shared/artifact-utils.js';

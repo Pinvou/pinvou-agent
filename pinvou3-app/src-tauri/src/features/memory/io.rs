@@ -387,11 +387,6 @@ pub fn clear_profile() -> io::Result<MemoryProfile> {
     Ok(profile)
 }
 
-pub fn capture_deterministic_memory(message: &str) -> io::Result<Vec<MemoryWriteEvent>> {
-    let _ = message;
-    Ok(Vec::new())
-}
-
 pub fn load_recent_work() -> io::Result<Vec<RecentWorkItem>> {
     load_jsonl_recovering(&recent_work_path(), |item| {
         normalize_recent_work(item);
