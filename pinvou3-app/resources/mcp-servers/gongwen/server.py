@@ -14,7 +14,9 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import gbt9704_styles  # noqa: E402
 
 # Windows 默认 stdout/stdin 是 GBK;MCP 协议要求 UTF-8 且 stdout 只能有 JSON-RPC。
-if hasattr(sys.stdout, "buffer"):
+# 与 pptx/server.py 相同的 win32 门控:在非 Windows 平台重包 pytest 的 capture
+# 流会在回收阶段抛 "I/O operation on closed file",使整个测试会话不可收集。
+if sys.platform == "win32" and hasattr(sys.stdout, "buffer"):
     sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8")
     sys.stdin = io.TextIOWrapper(sys.stdin.buffer, encoding="utf-8")
 
