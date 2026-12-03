@@ -373,15 +373,27 @@ assert.match(
   /throw "Windows runtime manifest could not be parsed \(\$\(\$_\.Exception\.Message\)\)\. Windows PowerShell 5\.1's JSON cmdlets cap at ~2 MB/u,
   "Read-CompatibleRuntimeManifest's parse throw must name the ~2 MB cap (statement-anchored)",
 );
+// The transport's own cap message is statement-anchored like its resolver
+// siblings: a whole-file text pin is satisfiable by the explanatory comment
+// two lines above the throw, so anchor it to the throw statement inside
+// Sync-RuntimeReleaseAssets — only the operator-visible message counts.
+const syncAssetsFn = releaseAssetsScript.slice(
+  releaseAssetsScript.indexOf("function Sync-RuntimeReleaseAssets"),
+);
 assert.match(
-  releaseAssetsScript,
-  /JSON cmdlets cap at ~2 MB/u,
-  "the transport's manifest parse must name the ~2 MB serializer cap instead of failing opaquely",
+  syncAssetsFn,
+  /throw "Windows runtime manifest could not be parsed \(\$\(\$_\.Exception\.Message\)\)\. Windows PowerShell 5\.1's JSON cmdlets cap at ~2 MB\."/u,
+  "the transport's manifest parse must name the ~2 MB serializer cap (statement-anchored: the parse comment alone must not satisfy this)",
 );
 assert.match(
   runtimeScript,
   /\$files = @\(if \(@\(\$KnownFiles\)\.Count -gt 0\)/u,
   "the stage manifest must coerce its files value through @() — an if-statement assignment unrolls a single-element result into a scalar",
+);
+assert.match(
+  runtimeScript,
+  /\$verifiedEntries = \[System\.Collections\.Generic\.List\[object\]\]::new\(\)/u,
+  "the trust-anchor accumulator must stay a Generic.List — object[] += re-allocates quadratically on staged trees with tens of thousands of files",
 );
 assert.ok(
   [...runtimeScript.matchAll(/Where-Object \{ \$_ -is \[string\] \}/gu)].length >= 2,
@@ -786,6 +798,11 @@ assert.match(
   "the C# streaming copy must enforce the same 2GiB cap as the PowerShell guards (the full >= comparison is pinned: a prefix-only pin survives a *2 multiplier or a >= to > flip)",
 );
 assert.match(
+  runtimeReleaseBody,
+  /cancellation\.Register\(delegate \{[\s\S]*?input\.Dispose\(\);/u,
+  "cancellation must dispose the token-ignoring content stream so a stalled read unblocks instead of hanging past the budget",
+);
+assert.match(
   releaseAssetsScript,
   /AllowAutoRedirect = \$false/u,
   "redirects must be re-asserted through the endpoint allowlist per hop, not followed blindly",
@@ -814,6 +831,47 @@ assert.match(
   allowlistFn,
   /-notin @\('github\.com', 'release-assets\.githubusercontent\.com', 'objects\.githubusercontent\.com', 'github-releases\.githubusercontent\.com'\)/u,
   "the endpoint allowlist must stay exactly the four approved GitHub hosts (a silently added host would be accepted as a redirect target)",
+);
+// The WebProxy address must carry no credentials: the decoded user/secret flow
+// only into NetworkCredential, and the UriBuilder address is scrubbed
+// statement-by-statement — dropping the scrub would let user:pass ride the
+// proxy address into .NET diagnostics and exception text.
+const proxyFn = releaseAssetsScript.slice(
+  releaseAssetsScript.indexOf("function Get-RuntimeReleaseProxy"),
+  releaseAssetsScript.indexOf("function New-RuntimeReleaseHttpClient"),
+);
+assert.match(
+  proxyFn,
+  /\$address\.UserName = ''; \$address\.Password = ''/u,
+  "the WebProxy address must be scrubbed of decoded credentials (statement-anchored defense-in-depth beside NetworkCredential)",
+);
+const clientFn = releaseAssetsScript.slice(
+  releaseAssetsScript.indexOf("function New-RuntimeReleaseHttpClient"),
+  releaseAssetsScript.indexOf("function Write-RuntimeReleaseDownload"),
+);
+assert.match(
+  clientFn,
+  /\$client\.Timeout = \[TimeSpan\]::FromMinutes\(10\)/u,
+  "the single-attempt no-resume download budget must stay the named 10-minute client timeout",
+);
+const downloadFn = releaseAssetsScript.slice(
+  releaseAssetsScript.indexOf("function Write-RuntimeReleaseDownload"),
+  releaseAssetsScript.indexOf("function Get-RuntimeReleaseChildPath"),
+);
+assert.match(
+  downloadFn,
+  /\$previousTls = \[Net\.ServicePointManager\]::SecurityProtocol/u,
+  "the TLS 1.2 bump must save the previous SecurityProtocol first",
+);
+assert.match(
+  downloadFn,
+  /= \$previousTls -bor \[Net\.SecurityProtocolType\]::Tls12/u,
+  "the download window must enable TLS 1.2 for .NET Framework hosts whose OS defaults exclude it",
+);
+assert.match(
+  downloadFn,
+  /\[Net\.ServicePointManager\]::SecurityProtocol = \$previousTls/u,
+  "the previous SecurityProtocol must be restored in finally after each download window",
 );
 assert.match(
   releaseAssetsScript,
