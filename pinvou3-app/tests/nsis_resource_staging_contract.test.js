@@ -149,6 +149,11 @@ assert.match(
   /\$total = \[long\]0/u,
   "the byte sum must accumulate in Int64 — an Int32 accumulator throws mid-walk once staged bytes exceed 2 GiB",
 );
+assert.match(
+  stageScript,
+  /\$total = \[long\]0/u,
+  "the byte sum must accumulate in Int64 — an Int32 accumulator throws mid-walk once staged bytes exceed 2 GiB",
+);
 // The per-mapping inventory walks the SOURCE side of each mapping, and the
 // runtime overlay maps target/windows-runtime/<stageId>/expanded/node/ — the
 // documented 263-char MAX_PATH failure. The source walk must use the same \\?\
