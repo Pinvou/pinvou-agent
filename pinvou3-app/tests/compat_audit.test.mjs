@@ -387,6 +387,38 @@ test('unquoted url() bodies neither hide nor invent layer violations', () => {
   }
 });
 
+test('a closed nested selector compound must not poison sibling layer detection', () => {
+  // The context walk reads `.--x:` inside a style-rule body as a custom-
+  // property opener; a nested compound's block then cannot open as a rule,
+  // and its non-rule frame used to leave the parent's custom-property marker
+  // set after it closed — so a later sibling `@layer` in the same rule was
+  // wrongly suppressed (`a{.--x:hover{…}@layer real{…}}` passed silently).
+  // Closing a non-rule frame now clears the stale marker; the control case
+  // proves a plain nested rule (which already reset the marker on open) is
+  // unaffected.
+  const distDir = fs.mkdtempSync(path.join(os.tmpdir(), 'compat-audit-nested-frame-'));
+  try {
+    const assetsDir = path.join(distDir, 'assets');
+    fs.mkdirSync(assetsDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(assetsDir, 'poisoned.css'),
+      'a{.--x:hover{color:red}@layer real{b{color:red}}}',
+    );
+    fs.writeFileSync(
+      path.join(assetsDir, 'control.css'),
+      'a{b{color:red}@layer real{b{color:red}}}',
+    );
+    const violations = auditDistCss(assetsDir);
+    assert.deepEqual(
+      violations.map((violation) => violation.slice('dist:'.length).replace(/:.*/, '')).sort((a, b) => a.localeCompare(b)),
+      ['control.css', 'poisoned.css'],
+      `both sibling layers must fire; got: ${JSON.stringify(violations)}`,
+    );
+  } finally {
+    fs.rmSync(distDir, { recursive: true, force: true });
+  }
+});
+
 test('the import-prelude scan stays linear on an unterminated prelude', { timeout: 20000 }, () => {
   // The former capture regex had overlapping alternation arms (a `url(…)`
   // token could also be consumed by the `[^;"']` fallback), so an
