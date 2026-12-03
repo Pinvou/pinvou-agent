@@ -78,7 +78,7 @@ function New-RuntimeReleaseHttpClient {
   $client = New-Object System.Net.Http.HttpClient($handler)
   # Single-attempt, no resume: each redirect hop and its body copy share one
   # 10-minute budget (Write-RuntimeReleaseDownload's $deadline), and any
-  # transient drop restarts only that file — completed files stay in the
+  # transient drop restarts only that file -- completed files stay in the
   # sha256-keyed cache. Current asset sizes need ~100 KB/s; revisit with a
   # Range-resume design before an asset class approaches the 2 GiB cap
   # (2 GiB over 10 minutes needs ~29 Mbps sustained).
@@ -246,7 +246,13 @@ function Sync-RuntimeReleaseAssets {
       try {
         $name = [IO.Path]::GetFileName([string]$entry.path)
         $uri = [Uri]("https://github.com/$repository/releases/download/$tag/$name")
-        & $Download $uri $temporary ([long]$entry.bytes)
+        try {
+          & $Download $uri $temporary ([long]$entry.bytes)
+        } catch {
+          # Name the asset: a bare .NET cancellation message cannot be
+          # attributed across the multi-GB assets this loop may fetch.
+          throw "Downloading pinned runtime Release asset '$name' failed: $($_.Exception.Message)"
+        }
         if (-not (Test-RuntimeReleaseFile -Path $temporary -Entry $entry)) {
           throw "Pinned runtime Release asset size/SHA256 mismatch: $name"
         }
