@@ -272,10 +272,14 @@ fn spreadsheet_text_from_bytes(
             // other than 0/1/true/false) into a whole-range read error, and
             // calamine 0.39 additionally rejects whole-range reads whose
             // row indices overflow its row-number space ("row number
-            // overflow" — a distant-formula sheet with a row near u32::MAX).
-            // Either way the sheet must be announced with a reason, never
-            // dropped silently: the header is the user's evidence the sheet
-            // existed and its values did not survive the read.
+            // overflow" — a distant-formula sheet with a row near u32::MAX;
+            // RUSTSEC-2026-0628 hardening), where 0.38 still extracted the
+            // well-formed cells. Recovering those cells would mean
+            // re-implementing XLSX cell parsing against hostile input, so a
+            // rejected sheet is skipped loudly instead; either way the sheet
+            // must be announced with a reason, never dropped silently: the
+            // header is the user's evidence the sheet existed and its values
+            // did not survive the read.
             Err(error) => {
                 log::warn!("spreadsheet sheet {name} skipped: {error}");
                 unavailable_sheets += 1;
