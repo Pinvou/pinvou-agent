@@ -312,12 +312,54 @@ function indexedTurnIndex(record, userTurns) {
     : -1;
 }
 
-function pairedTurnIndex(record, userTurns) {
+// userTurns' userItem.messageIndex is non-decreasing by construction (every
+// user message is appended after the previous one), so the anchor lookup can
+// binary-search instead of a per-record linear scan (a several-hundred-turn
+// session used to pay an O(records × turns) scan per streaming projection).
+// One pass per projection verifies that ordering assumption; a foreign
+// ordering falls back to the linear scan.
+function buildUserTurnAnchors(userTurns) {
+  const anchors = new Array(userTurns.length);
+  let sorted = true;
+  let previous = -Infinity;
+  for (let i = 0; i < userTurns.length; i += 1) {
+    const userItem = userTurns[i] && userTurns[i].userItem;
+    const messageIndex = userItem && Number.isSafeInteger(userItem.messageIndex)
+      ? userItem.messageIndex
+      : NaN;
+    anchors[i] = messageIndex;
+    if (Number.isSafeInteger(messageIndex)) {
+      if (messageIndex < previous) sorted = false;
+      previous = messageIndex;
+    }
+  }
+  return { anchors, sorted };
+}
+
+function firstTurnAtOrPastAnchor(anchors, messageIndex) {
+  let low = 0;
+  let high = anchors.length;
+  while (low < high) {
+    const mid = (low + high) >> 1;
+    const anchor = anchors[mid];
+    if (Number.isSafeInteger(anchor) && anchor >= messageIndex) {
+      high = mid;
+    } else {
+      low = mid + 1;
+    }
+  }
+  return low < anchors.length ? low : -1;
+}
+
+function pairedTurnIndex(record, userTurns, turnAnchors) {
   const indexed = indexedTurnIndex(record, userTurns);
   if (indexed >= 0) {
     return indexed;
   }
   if (Number.isSafeInteger(record.messageIndex)) {
+    if (turnAnchors && turnAnchors.sorted) {
+      return firstTurnAtOrPastAnchor(turnAnchors.anchors, record.messageIndex);
+    }
     return userTurns.findIndex(turn => (
       turn.userItem
       && Number.isSafeInteger(turn.userItem.messageIndex)
@@ -333,7 +375,6 @@ function pairedTurnIndex(record, userTurns) {
 // stale completion, error or usage under a running badge.
 function markTurnRunning(turn, record) {
   Object.assign(turn, {
-    id: record.id,
     status: 'running',
     startedAt: record.startedAt,
     completedAt: null,
@@ -389,6 +430,7 @@ function assignDeepSeekTimelines(userTurns, timelineEvents, busy, options) {
   // 池外带锚且已收口的主张(2026-11-28 review 指控 4):冗余沉向是否可证由此
   // 判定(见下方 surplusAtTail 取向处)。
   let anchoredClosedClaimMaxTurn = -1;
+  const turnAnchors = buildUserTurnAnchors(userTurns);
   for (const record of timeline) {
     // 编辑重发的「待替换」记录(2026-11-26 review 指控 2):锚点指向的位置在
     // 读取方的内容快照里仍是旧问题——非 busy 的冷加载按锚点命中旧问答后会把
@@ -397,7 +439,7 @@ function assignDeepSeekTimelines(userTurns, timelineEvents, busy, options) {
     // 下一次读取恢复配对。busy 通道不受影响:发送方的乐观气泡本来就替换了
     // 该槽位的内容;恢复的忙碌(非发送方通道)同样跳过(见 pendingReplacementGated)。
     if (record.anchorPendingReplacement && pendingReplacementGated) continue;
-    const turnIndex = pairedTurnIndex(record, userTurns);
+    const turnIndex = pairedTurnIndex(record, userTurns, turnAnchors);
     if (turnIndex < 0) continue;
     // 锚点命中的主张(非 ui_turn_index 通道)记录最大落点,供回退池判向;
     // 已收口主张另记(冗余沉向判定,见下方 surplusAtTail)。
@@ -416,7 +458,6 @@ function assignDeepSeekTimelines(userTurns, timelineEvents, busy, options) {
         // the index — must not outlive the claim: back to the no-evidence
         // default, carrying only the in-flight record's id.
         Object.assign(userTurns[turnIndex], {
-          id: record.id,
           status: 'completed',
           startedAt: null,
           completedAt: null,
@@ -450,7 +491,6 @@ function assignDeepSeekTimelines(userTurns, timelineEvents, busy, options) {
       continue;
     }
     Object.assign(userTurns[turnIndex], {
-      id: record.id,
       status: record.status,
       error: record.error,
       userError: record.userError,
@@ -558,7 +598,6 @@ function assignDeepSeekTimelines(userTurns, timelineEvents, busy, options) {
       return;
     }
     Object.assign(trailingTurns[index], {
-      id: record.id,
       status: record.status,
       error: record.error,
       userError: record.userError,

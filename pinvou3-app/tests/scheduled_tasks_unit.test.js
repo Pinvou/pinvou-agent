@@ -371,8 +371,8 @@ assert.ok(
   'scheduled task details must not expose task-level permission controls'
 );
 assert.ok(
-  /async function openRunChat\(run\)[\s\S]*?bridge\.scheduled\.openScheduledRunChat\(run,\s*detail \|\| selected\)/.test(indexHtml),
-  'scheduled run history rows should open the run chat session'
+  /async function openRunChat\(run\)[\s\S]*?await onOpenScheduledRun\(run\)/.test(indexHtml),
+  'scheduled run history rows should route through the host handler (code-mode exit + scheduled-view fallback)'
 );
 assert.ok(
   !/data-testid="scheduled-run-mode"/.test(indexHtml) &&
@@ -688,18 +688,13 @@ assert.ok(
   'the suggestion area should use the office-oriented task names plus the memory organizer'
 );
 assert.ok(
-  // 合并后模板文案双源并存：ScheduledTasksView 保留 B 形内联模板（3 处），
-  // zh 词典叠加 tri-lingual scheduledCopy.templateMap（亦 3 处）——按源各计 3。
-  (scheduledTemplateSource.match(/不要扫描用户目录/g) || []).length === 3 &&
-    (zhScheduledTemplateMap.match(/不要扫描用户目录/g) || []).length === 3 &&
+  (scheduledTemplateContentSource.match(/不要扫描用户目录/g) || []).length === 3 &&
     /仅查询整理，不发送、审批或修改/.test(scheduledTemplateContentSource) &&
     /不要扫描用户目录或自动发送/.test(scheduledTemplateContentSource),
   'office templates should be source-driven, read-only, and independent of user directories'
 );
 assert.ok(
-  // 合并后 description 文案双源并存（视图内联 4 条 + zh 叠加词典 7 条），
-  // 计数锚定回模板定义源，词典侧随 i18n 内容自行演进。
-  (scheduledTemplateSource.match(/description:\s*'/g) || []).length === 4 &&
+  (scheduledTemplateContentSource.match(/description:\s*'/g) || []).length === 4 &&
     /\{template\.description\}/.test(indexHtml) &&
     !/>\{template\.prompt\}<\/span>/.test(indexHtml),
   'suggestion cards should show concise descriptions instead of full execution prompts'
