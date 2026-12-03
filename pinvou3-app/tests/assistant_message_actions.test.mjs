@@ -430,7 +430,6 @@ assert.match(actions, /copyClipboardText\(value\)/);
 assert.match(actions, /aria-live="polite"/);
 assert.match(actions, /data-testid="assistant-message-export"/);
 assert.match(actions, /data-testid="assistant-message-share"/);
-// 反馈 testid 属官方构建行为，合并树无此功能，测试脚腿已剔除。
 assert.match(actions, /data-testid="assistant-export-md"/);
 assert.match(actions, /data-testid="assistant-export-html"/);
 // eslint-disable-next-line no-unused-vars -- stub keeps the full call signature
@@ -449,10 +448,11 @@ assert.doesNotMatch(actions, /targetRef|querySelector/);
 assert.doesNotMatch(clipboard, /querySelectorAll|data-assistant-copy-source/);
 // The legacy codex Turn footer was removed along with the old timeline; the completed-response actions contract is carried solely by the unified timeline (codex renders through the same ConversationTimeline).
 assert.match(timeline, /<AssistantMessageFooter>[\s\S]*?<AssistantMessageActions[\s\S]*?resolveText=\{\(\) => assistantResponseText\(turn\)\}[\s\S]*?copy=\{c\}/);
-assert.match(timeline, /<AssistantMessageActions[\s\S]*?sessionId=\{sessionId\}[\s\S]*?turnId=\{turn\.lifecycleKnown \? turn\.id : null\}/);
+assert.match(timeline, /<AssistantMessageActions[\s\S]*?resolveText=[\s\S]*?copy=\{c\}[\s\S]*?onRetry=\{retryHandler\}/);
 // Regenerate affordance: the footer button renders only with an onRetry handler and
 // re-sends the turn through the bridge without any analytics payload.
 assert.match(actions, /aria-label=\{copy\.retryReply\}/);
+assert.match(actions, /data-testid="assistant-message-retry"/);
 assert.match(chatView, /const retryLastTurn = useCallback\(\(turn\) => \{/);
 assert.match(chatView, /editLastTurn\(turn\.userText\)/);
 assert.match(chatView, /onRetry=\{isMultiAgentReadOnly \? undefined : retryLastTurn\}/);

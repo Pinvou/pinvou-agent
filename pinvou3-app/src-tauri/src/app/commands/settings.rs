@@ -287,8 +287,10 @@ fn resolve_effective_model_selection(
             "model_selection_unavailable: the selected model no longer exists".to_string()
         }),
         // A cleared typed default is an explicit absence. Do not turn the
-        // legacy active-model fallback into a new session binding: that would
-        // bypass the same selection-required state the send path enforces.
+        // legacy active-model fallback into a new session binding: display and
+        // send both resolve through that fallback (本树未移植
+        // model_selection_required 门), so a binding here would diverge the
+        // draft projection from what a send actually uses.
         None if prefs.model_selection_schema_version >= 1
             && prefs.advanced.default_model_ref.is_none() =>
         {
@@ -848,19 +850,16 @@ pub async fn get_image_input_capability(
 fn draft_image_input_capability(
     bridge: &mut crate::features::assistant::platform::bridge::Pinvou3Bridge,
 ) -> Result<ImageInputCapabilityInfo, String> {
-    // Resolve the typed default just like the effective-config projection.
-    // A stale pool binding or the legacy first-model fallback must not report
-    // an image route after the user has cleared the default selection.
+    // Resolve the typed default just like the effective-config projection, so
+    // a stale pool binding cannot leak through. With the default cleared the
+    // send path proceeds on the active_model() fallback (本树未移植
+    // model_selection_required 门，见 effective_model_config_snapshot)，
+    // and effective_image_capability resolves the same fallback — the probe
+    // reports the capability of the model a send would actually use.
     bridge.session_model = resolve_effective_model_selection(
         &bridge.prefs,
         bridge.prefs.advanced.default_model_ref.as_ref(),
     )?;
-    if bridge.session_model.is_none()
-        && bridge.prefs.model_selection_schema_version >= 1
-        && bridge.prefs.advanced.default_model_ref.is_none()
-    {
-        return Err("model_selection_required: choose a model before sending".into());
-    }
     Ok(image_input_capability_snapshot(bridge))
 }
 

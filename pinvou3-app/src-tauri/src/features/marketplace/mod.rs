@@ -1486,6 +1486,25 @@ impl<S: CredentialStore> MarketplaceManager<S> {
         self.install_inner(tool_id, &std::collections::HashMap::new(), source, None)
     }
 
+    /// Install for a caller that already holds the GLOBAL write flock (the
+    /// import pipeline's zip critical section and the recycle restore). Taking
+    /// the per-id operation lock here would invert against install's
+    /// `op → txn` order: a concurrent install of the same id holds `op(id)`
+    /// and blocks in its `MarketplaceWriteTxn` on `LOCK_SECTION` — which this
+    /// call's outer flock holds — while we block on `op(id)`: permanent,
+    /// process-global wedge (the same shape the startup sweep leg fixes in
+    /// `uninstall_leased_under_global_flock`). Under the global flock every
+    /// `op(id)` holder is by construction parked at its own transaction
+    /// acquire until we finish, so the per-id lock is redundant as well as
+    /// unsafe here.
+    pub(crate) fn install_upload_under_global_flock(
+        &self,
+        tool_id: &str,
+        source: store::BundleSource,
+    ) -> Result<(), String> {
+        self.install_inner(tool_id, &std::collections::HashMap::new(), source, None)
+    }
+
     fn install_inner(
         &self,
         tool_id: &str,

@@ -1163,7 +1163,7 @@ function recordPinvouSceneForMessage(sid, pos, scene) { return pinvouSharedtauri
       // chatEventsFeature is initialized further down this file; purge only
       // happens at runtime, so there is no TDZ concern.
       if (id && chatEventsFeature && typeof chatEventsFeature.cancelStreamRenderTimers === "function") {
-        chatEventsFeature.cancelStreamRenderTimers(id, reason);
+        chatEventsFeature.cancelStreamRenderTimers(id);
       }
     },
     runSyncOnSession, persistMessagesFor,

@@ -314,7 +314,11 @@ const expectedProtocolHashes = {
   // ({ lane: lane } → { lane }, etc.), binding-less catch blocks and
   // indexOf/includes rewrites inside captured invoke spans shift the raw
   // digest; command surface unchanged.
-  interaction: '138897068a28079724790c130b91f35038ded2e23cf6396f5caaaa4b1cc76268',
+  // Round-3 recompute: edit_last_turn dropped the inert retryReason arg
+  // (the Rust command never had the parameter; no caller passed options and
+  // the web lane never sent it) — captured invoke span shrinks, surface
+  // unchanged.
+  interaction: '6ad49815631a3eb882ac45808768e07be213d37ce84f750ca863150f74a21c18',
   // Recomputed for the shared-helper dedup (see batch note above).
   knowledge: 'f9e241acb18d04c8d5d7d71b18d3d0350c3264bbc50e896b0f21b0e036286868',
   // memory recomputed for the memory-maintenance feature: organize_memory +

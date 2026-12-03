@@ -285,10 +285,12 @@
       flush();
       return;
     }
-    const previous = lastConnectionSignature;
     lastConnectionSignature = signature;
+    // The queue is ordered, so the previous connection_state_changed entry
+    // already carries the prior state; a `previous_signature` field would be
+    // dead weight — the JSON-blob signature cannot pass the identifier
+    // charset whitelist, so normalizeDetails stripped it before sending.
     record("connection_state_changed", {
-      previous_signature: previous,
       status: state && state.status || "unknown",
       desktop_online: !!(state && state.desktop_online),
     });
