@@ -1457,93 +1457,112 @@ fn add<S: CredentialStore>(
     // Round-36 review (zhuowp P2, round four): whether the retired stock row
     // was the active model — active carries forward to the converted id.
     let retired_stock_was_active = std::cell::Cell::new(false);
-    let transaction = UserPrefs::update_transaction(|prefs| {
-        let mut saved = saved;
-        require_known_vision_model(prefs, saved.vision_model_id.as_deref())?;
-        // Identity collision: an add with no key that lands on an already
-        // configured identity must not deconfigure it (review P2). Resolve
-        // the identity BEFORE credential processing and, on a hit, inherit
-        // the retained record's credential posture (the KeepExisting
-        // semantics the GUI uses) so upsert updates that record in place.
-        // Normalize the candidate FIRST (review P2 round 5): provider URL
-        // migrations (the minimax legacy origin) happen inside upsert, so an
-        // un-normalized candidate misses an existing record stored under the
-        // migrated URL — the GUI path already normalizes before resolving.
-        prefs.normalize_model_record(&mut saved);
-        // Occupied-identity collision (review P2): an Add to an identity a
-        // user did not select for editing must NOT replace that record.
-        // Resolve BEFORE any credential effect. A keyless add is idempotent:
-        // the retained record already carries its configuration, so report
-        // its id and touch nothing. An add with an explicit key is a
-        // conflict surfaced BEFORE any credential effect — silently
-        // reporting success with the key unused would leave the user
-        // believing they (re)configured a credential that was never stored.
-        if let Some(hit) = prefs.resolve_model_identity(
-            &saved.model,
-            saved.preset,
-            &saved.base_url,
-            Some(&saved.effective_route()),
-        ) {
-            // Round-36 review (zhuowp P2-3): a fresh install synthesizes the
-            // stock first-run row (id "default", keyless). An add resolving
-            // onto it REPLACES that row — proceed as a fresh add (the
-            // requested name/limits/credential land on the fresh id; active
-            // migrates per set_active) instead of idempotent-reporting the
-            // stock id or conflicting on an identity the user never chose.
-            let stock_was_active = prefs.advanced.active_model_id.as_deref() == Some(hit.as_str());
-            if prefs.remove_synthesized_default_row(&hit) {
-                // Round-36 review (zhuowp P2, round four): the replacement
-                // CONVERTS the stock row — keep its id so conversations bound
-                // to the stock id and vision references to it stay valid, and
-                // active carries forward instead of silently falling to an
-                // unrelated earlier model.
-                saved.id = hit.clone();
-                // Round-36 review (J P2, round five): the credential
-                // reference derives from the record's id, and the conversion
-                // just changed it — repoint the rollback at the reference
-                // the write below will actually create, or a failed prefs
-                // commit deletes the never-written fresh-id reference and
-                // leaves the converted id's entry orphaned on the keyring.
-                rollback_reference
-                    .borrow_mut()
-                    .clone_from(&saved.credential_reference());
-                retired_stock_was_active.set(stock_was_active);
-            } else if saved.api_key.trim().is_empty() {
-                let persisted = hit;
-                retained_id.borrow_mut().clone_from(&persisted);
-                if set_active {
-                    prefs.advanced.active_model_id = Some(persisted);
+    // Round-36 review (J P2 + zhuowp P2, round six): the failed-Add keyring
+    // cleanup runs in the transaction's in-lock RECOVERY hook, not after
+    // `update_transaction` returned its error. The plain transaction drops
+    // both prefs guards before the caller can react, so a concurrent writer
+    // could convert the same still-persisted stock row and commit a fresh
+    // credential for the same deterministic reference between this save's
+    // failure and its cleanup — the stale delete would then destroy the
+    // other writer's committed secret while it reports success. Under the
+    // lock the two saves are totally ordered; recovery errors are appended
+    // to the save error instead of being swallowed.
+    let transaction = UserPrefs::update_transaction_with_recovery(
+        |prefs| {
+            let mut saved = saved;
+            require_known_vision_model(prefs, saved.vision_model_id.as_deref())?;
+            // Identity collision: an add with no key that lands on an already
+            // configured identity must not deconfigure it (review P2). Resolve
+            // the identity BEFORE credential processing and, on a hit, inherit
+            // the retained record's credential posture (the KeepExisting
+            // semantics the GUI uses) so upsert updates that record in place.
+            // Normalize the candidate FIRST (review P2 round 5): provider URL
+            // migrations (the minimax legacy origin) happen inside upsert, so an
+            // un-normalized candidate misses an existing record stored under the
+            // migrated URL — the GUI path already normalizes before resolving.
+            prefs.normalize_model_record(&mut saved);
+            // Occupied-identity collision (review P2): an Add to an identity a
+            // user did not select for editing must NOT replace that record.
+            // Resolve BEFORE any credential effect. A keyless add is idempotent:
+            // the retained record already carries its configuration, so report
+            // its id and touch nothing. An add with an explicit key is a
+            // conflict surfaced BEFORE any credential effect — silently
+            // reporting success with the key unused would leave the user
+            // believing they (re)configured a credential that was never stored.
+            if let Some(hit) = prefs.resolve_model_identity(
+                &saved.model,
+                saved.preset,
+                &saved.base_url,
+                Some(&saved.effective_route()),
+            ) {
+                // Round-36 review (zhuowp P2-3): a fresh install synthesizes the
+                // stock first-run row (id "default", keyless). An add resolving
+                // onto it REPLACES that row — proceed as a fresh add (the
+                // requested name/limits/credential land on the fresh id; active
+                // migrates per set_active) instead of idempotent-reporting the
+                // stock id or conflicting on an identity the user never chose.
+                let stock_was_active =
+                    prefs.advanced.active_model_id.as_deref() == Some(hit.as_str());
+                if prefs.remove_synthesized_default_row(&hit) {
+                    // Round-36 review (zhuowp P2, round four): the replacement
+                    // CONVERTS the stock row — keep its id so conversations bound
+                    // to the stock id and vision references to it stay valid, and
+                    // active carries forward instead of silently falling to an
+                    // unrelated earlier model.
+                    saved.id = hit.clone();
+                    // Round-36 review (J P2, round five): the credential
+                    // reference derives from the record's id, and the conversion
+                    // just changed it — repoint the rollback at the reference
+                    // the write below will actually create, or a failed prefs
+                    // commit deletes the never-written fresh-id reference and
+                    // leaves the converted id's entry orphaned on the keyring.
+                    rollback_reference
+                        .borrow_mut()
+                        .clone_from(&saved.credential_reference());
+                    retired_stock_was_active.set(stock_was_active);
+                } else if saved.api_key.trim().is_empty() {
+                    let persisted = hit;
+                    retained_id.borrow_mut().clone_from(&persisted);
+                    if set_active {
+                        prefs.advanced.active_model_id = Some(persisted);
+                    }
+                    return Ok(());
+                } else {
+                    return Err(format!(
+                        "a model with the same name and endpoint already exists (id {hit}); edit that record to replace its credential"
+                    ));
                 }
-                return Ok(());
-            } else {
-                return Err(format!(
-                    "a model with the same name and endpoint already exists (id {hit}); edit that record to replace its credential"
-                ));
             }
-        }
-        let stored = apply_new_model_credential(store, saved.clone())
-            .map_err(|error| format!("credential store unavailable: {error}"))?;
-        credential_written.store(true, std::sync::atomic::Ordering::Release);
-        let persisted = prefs.upsert_model(stored)?;
-        if retired_stock_was_active.get() {
-            prefs.advanced.active_model_id = Some(persisted.clone());
-        }
-        retained_id.borrow_mut().clone_from(&persisted);
-        if set_active {
-            prefs.advanced.active_model_id = Some(persisted);
-        }
-        Ok(())
-    });
+            let stored = apply_new_model_credential(store, saved.clone())
+                .map_err(|error| format!("credential store unavailable: {error}"))?;
+            credential_written.store(true, std::sync::atomic::Ordering::Release);
+            let persisted = prefs.upsert_model(stored)?;
+            if retired_stock_was_active.get() {
+                prefs.advanced.active_model_id = Some(persisted.clone());
+            }
+            retained_id.borrow_mut().clone_from(&persisted);
+            if set_active {
+                prefs.advanced.active_model_id = Some(persisted);
+            }
+            Ok(())
+        },
+        || (),
+        || {
+            // In-lock rollback (runs while BOTH prefs guards are still held):
+            // the closure may have stored the keyring secret before the save
+            // failed — delete it so no orphaned entry outlives the model.
+            // `rollback_reference` names the reference the write actually
+            // created (the conversion branch repoints it at the retained
+            // stock id), covering both the fresh and the collision paths.
+            if stores_secret && credential_written.load(std::sync::atomic::Ordering::Acquire) {
+                let reference = rollback_reference.borrow().clone();
+                store.delete(&reference).map_err(|error| error.to_string())
+            } else {
+                Ok(())
+            }
+        },
+    );
     if let Err(error) = transaction {
-        // The closure may have stored the keyring secret before the save
-        // failed; roll it back so no orphaned entry outlives the model. The
-        // reference is deterministic per provider, so building it from the
-        // (possibly reconciled) retained id covers both the fresh and the
-        // collision paths.
-        if stores_secret && credential_written.load(std::sync::atomic::Ordering::Acquire) {
-            let reference = rollback_reference.borrow().clone();
-            let _ = store.delete(&reference);
-        }
         return Err(prefs_error(error));
     }
     let final_id = retained_id.into_inner();
@@ -9632,6 +9651,7 @@ mod tests {
         log: std::sync::Mutex<Vec<String>>,
         fail_sets: bool,
         fail_gets: bool,
+        fail_deletes: bool,
         keyring_unreachable: bool,
     }
 
@@ -9642,6 +9662,7 @@ mod tests {
                 log: std::sync::Mutex::new(Vec::new()),
                 fail_sets: false,
                 fail_gets: false,
+                fail_deletes: false,
                 keyring_unreachable: false,
             }
         }
@@ -9665,6 +9686,18 @@ mod tests {
         fn failing_sets() -> Self {
             Self {
                 fail_sets: true,
+                ..RecordingStore::new()
+            }
+        }
+
+        /// A `RecordingStore` whose `delete` fails from the first `delete`
+        /// on. Used to pin the in-lock recovery REPORTING: a cleanup that
+        /// fails inside the recovery hook must surface in the save error
+        /// instead of being silently swallowed (round-36 review J P2 +
+        /// zhuowp P2, round six).
+        fn failing_deletes() -> Self {
+            Self {
+                fail_deletes: true,
                 ..RecordingStore::new()
             }
         }
@@ -9737,6 +9770,9 @@ mod tests {
                     "delete:{}/{}",
                     reference.service, reference.account
                 ));
+            if self.fail_deletes {
+                return Err(CredentialError::new("keyring unavailable".to_owned()));
+            }
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
             state.remove(&(reference.service.clone(), reference.account.clone()));
             Ok(())
@@ -10162,6 +10198,102 @@ mod tests {
     /// target left `model:default` orphaned on the keyring). Commit failure
     /// is forced by the read-only data dir (same pattern as the
     /// edit-rotation fixture; unix-only for chmod).
+    /// Round-36 review (J P2 + zhuowp P2, round six): a failed stock
+    /// conversion's keyring cleanup runs in the transaction's in-lock
+    /// recovery hook — and its failure is REPORTED, not swallowed. Under the
+    /// lock a concurrent writer cannot convert the same still-persisted
+    /// stock row and commit a fresh `model:default` credential between this
+    /// save's failure and its cleanup (the stale delete would destroy the
+    /// other writer's committed secret while it reports success). The
+    /// sequential two-writer tail documents the survived scenario: after the
+    /// failed-and-reported conversion, a later writer converts the row
+    /// again and its committed secret stands.
+    #[cfg(unix)]
+    #[test]
+    fn stock_conversion_cleanup_reports_its_own_failure() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let _env_lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let home = TempHome::new("add-stock-conversion-recovery");
+        let _key = TempEnv::set("MODELS_UNIT_TEST_KEY", "sk-writer-a");
+        let store = RecordingStore::failing_deletes();
+
+        let preset = ModelPreset::default();
+        UserPrefs::load();
+        let _earlier = add_model(
+            &store,
+            "Earlier",
+            "earlier-model",
+            "http://127.0.0.1:9/v1",
+            None,
+        );
+        assert_eq!(
+            UserPrefs::load().advanced.active_model_id.as_deref(),
+            Some("default"),
+            "fixture: the synthesized stock row starts active"
+        );
+
+        std::fs::set_permissions(&*home, std::fs::Permissions::from_mode(0o555))
+            .expect("make the data dir read-only");
+        let result = add(
+            &store,
+            AddModel {
+                preset,
+                name: "Writer A".to_owned(),
+                model: preset.default_model().to_owned(),
+                base_url: preset.default_base_url().to_owned(),
+                api_key_env: Some("MODELS_UNIT_TEST_KEY".to_owned()),
+                api_key_stdin: false,
+                context_window: None,
+                max_output: None,
+                reasoning_effort: None,
+                metadata: ModelMetadata::default(),
+                set_active: false,
+            },
+            OutputMode::Human,
+        );
+        std::fs::set_permissions(&*home, std::fs::Permissions::from_mode(0o755))
+            .expect("restore the data dir");
+        let error = result.expect_err("must fail: the settings commit fails");
+        assert_eq!(error.exit_code(), ExitCode::Failed);
+        assert!(
+            error
+                .to_string()
+                .contains("restoring the previous credential also failed"),
+            "the in-lock cleanup failure must be REPORTED with the save error (the pre-fix path swallowed it): {error}"
+        );
+
+        // Two-writer tail: writer B converts the still-persisted stock row
+        // again and commits its own credential for the same deterministic
+        // reference — with cleanup serialized into the transaction, B's
+        // committed secret stands after the earlier failure was reported.
+        let _key_b = TempEnv::set("MODELS_UNIT_TEST_KEY", "sk-writer-b");
+        let outcome_b = add(
+            &store,
+            AddModel {
+                preset,
+                name: "Writer B".to_owned(),
+                model: preset.default_model().to_owned(),
+                base_url: preset.default_base_url().to_owned(),
+                api_key_env: Some("MODELS_UNIT_TEST_KEY".to_owned()),
+                api_key_stdin: false,
+                context_window: None,
+                max_output: None,
+                reasoning_effort: None,
+                metadata: ModelMetadata::default(),
+                set_active: false,
+            },
+            OutputMode::Human,
+        )
+        .expect("writer B succeeds: the stock row was still persisted");
+        assert_eq!(outcome_b.stdout.trim(), "id: default");
+        assert_eq!(
+            store.entries(),
+            vec!["sk-writer-b".to_owned()],
+            "writer B's committed credential must survive writer A's reported failure"
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn stock_conversion_rollback_deletes_the_converted_reference() {
