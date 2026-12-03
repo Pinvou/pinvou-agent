@@ -3,14 +3,9 @@ import fs from 'node:fs';
 import test from 'node:test';
 import vm from 'node:vm';
 
-const source = (relative) => fs.readFileSync(new URL(`../src/${relative}`, import.meta.url), 'utf8');
+import { deferred } from './helpers/deferred.mjs';
 
-function deferred() {
-  let resolve;
-  let reject;
-  const promise = new Promise((done, fail) => { resolve = done; reject = fail; });
-  return { promise, resolve, reject };
-}
+const source = (relative) => fs.readFileSync(new URL(`../src/${relative}`, import.meta.url), 'utf8');
 
 /** Run the real lane and shared loaders; only the command transport is held. */
 function boot(platform) {

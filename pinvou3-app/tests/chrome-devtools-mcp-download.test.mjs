@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 // A fake ClientRequest needs the EventEmitter-compatible `once`/`emit` API used by node:https.
- 
+
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
@@ -90,7 +90,7 @@ test("vendor download rejects redirects that leave HTTPS", async () => {
         "https://registry.example.test/package.tgz",
         {
           statusCode: 302,
-           
+
           headers: { location: "http://mirror.example.test/package.tgz" },
         },
       ],
