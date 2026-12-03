@@ -18,8 +18,8 @@ use super::{CredentialStateAccess, CredentialStateOps, sealed};
 
 /// Search 后端选择。
 /// - `Bing`(默认): HTML scrape,无需 key,但对中文长复合查询相关性差。
-///   DDG 在 GFW 下 DNS 污染 + SNI 重置,完全不可达。底座默认仍是
-///   DuckDuckGo,但 bridge 构造 EngineConfig 时丢弃底座默认、显式注入
+///   DDG 在 GFW 下 DNS 污染 + SNI 重置,完全不可达。底座默认已是
+///   Firecrawl,但 bridge 构造 EngineConfig 时丢弃底座默认、显式注入
 ///   本枚举(forkguard_search_provider_translates_from_prefs 锁定),
 ///   对应用用户等效于默认 Bing。配置型 API 后端失败或返回空结果时,底座
 ///   直接 fallback 到无 key 的 Bing 尾链,不先依赖 GFW 下不可达的 DuckDuckGo。

@@ -3911,11 +3911,11 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
         setJustSavedVersion(version => version + 1);
       };
       const searchOptions = [
-        { key: 'bing', label: 'Bing', desc: settingsCopy.searchDescriptions.bing },
+        { key: 'bing', label: t.uiSettingsView.searchProviderBing, desc: settingsCopy.searchDescriptions.bing },
         { key: 'metaso', label: t.uiSettingsView.searchProviderMetaso, desc: settingsCopy.searchDescriptions.metaso },
         { key: 'bocha', label: t.uiSettingsView.searchProviderBocha, desc: settingsCopy.searchDescriptions.bocha },
         { key: 'baidu', label: t.uiSettingsView.searchProviderBaidu, desc: settingsCopy.searchDescriptions.baidu },
-        { key: 'tavily', label: 'Tavily', desc: settingsCopy.searchDescriptions.tavily },
+        { key: 'tavily', label: t.uiSettingsView.searchProviderTavily, desc: settingsCopy.searchDescriptions.tavily },
       ];
       // main.jsx's enabledSearchProviders state always seeds 'bing', so no union needed here.
       const enabledSearchSet = new Set(enabledSearchProviders || []);
