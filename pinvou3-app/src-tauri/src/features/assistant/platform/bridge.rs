@@ -2706,7 +2706,7 @@ impl Pinvou3Bridge {
             workshop,
             snapshots_max_workspace_bytes,
             // pinvou3 search backend: translated from prefs.
-            // The foundation default is still DuckDuckGo; when constructing
+            // The foundation default is Firecrawl; when constructing
             // the EngineConfig here we discard the foundation default and
             // explicitly inject the prefs default Bing (locked by
             // forkguard_search_provider_translates_from_prefs).
@@ -9082,7 +9082,7 @@ mod tests {
     /// never passed through from the upstream default.
     /// The default prefs are Bing (local reality: DDG is DNS-poisoned +
     /// SNI-reset in the mainland, completely unreachable; the foundation's
-    /// own default is still DuckDuckGo, and the app-side default Bing is
+    /// own default is Firecrawl, and the app-side default Bing is
     /// injected explicitly by this bridge).
     /// When switched to Metaso/Bocha, prefs.search.api_key must be passed
     /// through to EngineConfig.search_api_key (Bocha requires it; Metaso with

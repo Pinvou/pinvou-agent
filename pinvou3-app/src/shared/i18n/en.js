@@ -873,9 +873,11 @@ dictEn.uiSettingsView = {
   detectFailed: 'Detection failed',
   modelLabel: 'Model',
   codingPlanModelIdPlaceholder: 'e.g. glm-5',
+  searchProviderBing: 'Bing',
   searchProviderMetaso: 'Metaso',
   searchProviderBocha: 'Bocha',
   searchProviderBaidu: 'Baidu',
+  searchProviderTavily: 'Tavily',
 };
 
 dictEn.uiArtifacts = {
