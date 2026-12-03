@@ -15,7 +15,7 @@ const conversationZh = {
   goLatest:label=>`${label}，前往最新消息`,
   elapsed:milliseconds=>{ const seconds=Math.max(0,Math.floor(milliseconds/1000)); if(seconds<60)return `${seconds}秒`; const minutes=Math.floor(seconds/60); const remaining=seconds%60; return remaining?`${minutes}分${remaining}秒`:`${minutes}分`; },
   segments:count=>`${count} 段`, running:'执行中', executionFailed:'执行失败', executionFinished:'执行结束',
-  command:'命令', workingDirectory:'工作目录', output:'输出', webContent:'网页内容', iwencaiNews:'同花顺新闻', webSearch:'网页搜索', search:'搜索', textContent:'文本', webPage:'网页', shellCommand:'执行 Shell 命令',
+  command:'命令', workingDirectory:'工作目录', output:'输出', webContent:'网页内容', iwencaiNews:'同花顺新闻', webSearch:'网页搜索', search:'搜索', textContent:'文本', webPage:'网页', shellCommand:'终端命令',
   results:count=>`${count} 条结果`, recognizedResults:count=>`识别到 ${count} 条结果`, returnedResults:'已返回结果', inProgress:'进行中',
   searchCompacted:'搜索结果已交给 Agent 处理；当前压缩结果中没有可稳定提取的条目。',
   resultSummaryOnly:'为控制上下文长度，这里只展示可识别的结果摘要。', collapseRaw:'收起原始数据', viewRaw:'查看原始数据', rawData:'原始数据',

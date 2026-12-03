@@ -1440,7 +1440,7 @@ async function expand(page) {
   });
   rec('①a-3c Codex 流式超长命令保持在工具卡内',
     codexStreamingOverflow.found
-      && codexStreamingOverflow.summary === '正在执行 · 执行 Shell 命令 · 1 项'
+      && codexStreamingOverflow.summary === '正在执行 · 终端命令 · 1 项'
       && !codexStreamingOverflow.summaryContainsRawCommand
       && codexStreamingOverflow.contained
       && codexStreamingOverflow.ordered
