@@ -141,7 +141,27 @@ assert.match(
   /\[System\.IO\.FileInfo\]::new\(\(Get-StageExtendedPath \$path\)\)\)\.Length/u,
   "the byte walk must stat each file through the extended path form",
 );
-assert.match(stageScript, /File \/a \/r/u);
+// The per-mapping inventory walks the SOURCE side of each mapping, and the
+// runtime overlay maps target/windows-runtime/<stageId>/expanded/node/ — the
+// documented 263-char MAX_PATH failure. The source walk must use the same \\?\
+// device-namespace pattern as the staged tree; reverting it to provider
+// enumeration (Get-ChildItem -Recurse) re-introduces the exact throw the
+// long-path work exists to remove, on the deeper of the two walks.
+assert.match(
+  stageScript,
+  /Get-SourceTreeEntries -Root \$sourcePath/u,
+  "the per-mapping source inventory must use the long-path source walk",
+);
+assert.match(
+  stageScript,
+  /function Get-SourceTreeEntries(?:(?!function )[\s\S])*?\[System\.IO\.Directory\]::EnumerateFiles\(\$directory, '\*'\)/u,
+  "the source walk body must enumerate files through the extended-path form",
+);
+assert.doesNotMatch(
+  stageScript,
+  /Get-ChildItem -LiteralPath \$sourcePath -Recurse/u,
+  "the source inventory must not revert to provider enumeration (MAX_PATH cliff)",
+);
 assert.match(stageScript, /File \/a \/r/u);
 assert.match(stageScript, /!macro PINVOU_UNINSTALL_STAGED_RESOURCES/u);
 assert.match(stageScript, /function Get-StagedRelativeDirectories/u);
