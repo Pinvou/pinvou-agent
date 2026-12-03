@@ -715,7 +715,7 @@ test('Windows proxy: stdin shutdown cannot release a request buffered during sta
     if (wrapper.child.exitCode == null && wrapper.child.signalCode == null) {
       await Promise.race([
         new Promise((resolve) => wrapper.child.once('exit', resolve)),
-        sleep(10_000).then(() => { throw new Error('startup shutdown did not exit promptly'); }),
+        sleep(10_000, undefined, { ref: false }).then(() => { throw new Error('startup shutdown did not exit promptly'); }),
       ]);
     }
     assert.equal(
@@ -1268,7 +1268,7 @@ test('Windows proxy: stdin shutdown tombstones an in-flight close before exit', 
     if (wrapper.child.exitCode == null && wrapper.child.signalCode == null) {
       await Promise.race([
         new Promise((resolve) => wrapper.child.once('exit', resolve)),
-        sleep(10_000).then(() => { throw new Error('Windows wrapper did not exit promptly'); }),
+        sleep(10_000, undefined, { ref: false }).then(() => { throw new Error('Windows wrapper did not exit promptly'); }),
       ]);
     }
     assert.equal((await host.snapshot()).operationCalls.get('close_tab') || 0, 0);
@@ -2151,7 +2151,7 @@ test('Windows proxy: upstream crash settles the claimed dispatch before wrapper 
     if (wrapper.child.exitCode == null && wrapper.child.signalCode == null) {
       await Promise.race([
         new Promise((resolve) => wrapper.child.once('exit', resolve)),
-        sleep(10_000).then(() => { throw new Error('wrapper did not exit after upstream crash'); }),
+        sleep(10_000, undefined, { ref: false }).then(() => { throw new Error('wrapper did not exit after upstream crash'); }),
       ]);
     }
   } catch (error) {
@@ -2254,7 +2254,7 @@ test('Windows proxy: cancelled uncooperative dispatch shuts down on the first de
     if (wrapper.child.exitCode == null && wrapper.child.signalCode == null) {
       await Promise.race([
         new Promise((resolve) => wrapper.child.once('exit', resolve)),
-        sleep(10_000).then(() => { throw new Error('wrapper did not exit after rejecting queued work'); }),
+        sleep(10_000, undefined, { ref: false }).then(() => { throw new Error('wrapper did not exit after rejecting queued work'); }),
       ]);
     }
     const shutdownElapsedMs = rejectedAt - cancelledAt;
