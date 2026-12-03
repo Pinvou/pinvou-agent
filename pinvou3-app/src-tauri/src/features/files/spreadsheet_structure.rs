@@ -577,7 +577,10 @@ pub(super) fn distant_formula_fixture() -> Vec<u8> {
             r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#,
         ),
         // 值全部聚在 A1，两个对角公式格把公式格张成撑到整表极限：
-        // calamine 的稠密物化会请求 2^32 × 16384 × 24 字节，必须被守卫拦截。
+        // calamine 0.38 的稠密物化会请求 2^32 × 16384 × 24 字节，必须被守卫拦截；
+        // calamine 0.39（RUSTSEC-2026-0628 加固）则对溢出行号的整张表直接
+        // "row number overflow" 拒读——值路径随之整表跳过（见 ingest_office
+        // 的 overflow_row_sheet_is_skipped_without_panic）。
         (
             "xl/worksheets/sheet1.xml",
             r#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><f>SUM(1)</f><v>1</v></c></row><row r="4294967295"><c r="XFD4294967295"><f>SUM(1)</f></c></row></sheetData></worksheet>"#,
