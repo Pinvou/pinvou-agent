@@ -29,7 +29,7 @@ test('module readiness includes a delayed static dependency before a browser cas
     assert.equal(dependencyTransformed, true, 'listener/entry readiness alone is insufficient');
     assert.ok((await server.environments.client.moduleGraph.getModuleByUrl('/dependency.js')).transformResult);
     await assert.rejects(prepareFixtureModules(server, ['/absent.js']), /Failed to load url|does not exist/u);
-  } finally { await server.close(); fs.rmSync(directory, { recursive: true }); }
+  } finally { await server.close(); fs.rmSync(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); }
 });
 
 test('module readiness waits for later entries after Vite first crawl has settled', async () => {
@@ -53,7 +53,7 @@ test('module readiness waits for later entries after Vite first crawl has settle
     await server.environments.client.waitForRequestsIdle();
     await prepareFixtureModules(server, ['/late.js']);
     assert.equal(dependencyTransformed, true, 'a settled initial crawl must not report later imports ready');
-  } finally { await server.close(); fs.rmSync(directory, { recursive: true }); }
+  } finally { await server.close(); fs.rmSync(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); }
 });
 
 test('later static preparation handles re-exports and cycles without loading lazy branches', async () => {
@@ -76,7 +76,7 @@ test('later static preparation handles re-exports and cycles without loading laz
     await prepareFixtureModules(server, ['/entry.js']);
     assert.ok(['entry.js', 'cycle.js', 'shared.js'].every(name => transformed.has(name)));
     assert.equal(transformed.has('lazy.js'), false, 'setup must not execute or eagerly prepare a case-triggered lazy import');
-  } finally { await server.close(); fs.rmSync(directory, { recursive: true }); }
+  } finally { await server.close(); fs.rmSync(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); }
 });
 
 test('a later deep static transform failure remains a setup failure', async () => {
@@ -96,7 +96,7 @@ test('a later deep static transform failure remains a setup failure', async () =
   try {
     await prepareFixtureModules(server, ['/early.js']);
     await assert.rejects(prepareFixtureModules(server, ['/entry.js']), /controlled late static transform failure/u);
-  } finally { await server.close(); fs.rmSync(directory, { recursive: true }); }
+  } finally { await server.close(); fs.rmSync(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); }
 });
 
 test('module setup propagates failure, enforces one bounded deadline and never retries', async () => {
@@ -210,6 +210,6 @@ for (const mode of ['http', 'middleware', 'mixed', 'beforeExit']) {
       const receipts = fs.readdirSync(ledger).map(file => JSON.parse(fs.readFileSync(path.join(ledger, file))));
       assert.equal(receipts.length, 3);
       assert.ok(receipts.every(receipt => receipt.state === 'released'));
-    } finally { fs.rmSync(directory, { recursive: true }); }
+    } finally { fs.rmSync(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); }
   });
 }

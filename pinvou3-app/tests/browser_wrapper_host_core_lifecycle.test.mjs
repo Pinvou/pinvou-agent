@@ -378,7 +378,7 @@ test('Host Core stdin shutdown tombstones an in-flight native tool before exit',
     if (wrapper.child.exitCode == null && wrapper.child.signalCode == null) {
       await Promise.race([
         new Promise((resolve) => wrapper.child.once('exit', resolve)),
-        sleep(10_000).then(() => { throw new Error('Host Core wrapper did not exit promptly'); }),
+        sleep(10_000, undefined, { ref: false }).then(() => { throw new Error('Host Core wrapper did not exit promptly'); }),
       ]);
     }
     assert.equal(JSON.parse(readFileSync(tombstonePath, 'utf8')).reason, 'client-cancelled');

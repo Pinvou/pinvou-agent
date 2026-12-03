@@ -1810,6 +1810,14 @@ export function commitRichTextFrame(container, html, options) {
     console.log(result.stdout.trim());
   }
 } finally {
-  if (browser) await browser.close();
-  if (server) await server.close();
+  // Teardown legs are independent: one rejecting close must not skip the
+  // rest or replace the original failure with a secondary stack.
+  const teardownErrors = [];
+  if (browser) { try { await browser.close(); } catch (error) { teardownErrors.push(error); } }
+  if (server) { try { await server.close(); } catch (error) { teardownErrors.push(error); } }
+  if (teardownErrors.length > 0 && process.exitCode !== 1) {
+    console.error('FAIL (fixture teardown):', teardownErrors[0]?.stack || teardownErrors[0]);
+    process.exitCode = 1;
+  }
 }
+
