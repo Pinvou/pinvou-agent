@@ -262,6 +262,37 @@ class GongwenStagingGuardTest(unittest.TestCase):
             self.assertTrue(os.path.isdir(fresh), "新鲜 stage 目录不得被误删")
             self.assertTrue(os.path.isfile(keep), "非 stage 前缀的产物不得被动")
 
+    def test_dangling_symlink_collision_takes_suffix(self):
+        # Mirror of the pptx 3h pin for this server's own _unique_path
+        # hardening: a dangling symlink occupying the output name must take
+        # the (2) suffix and never be followed. exists() is False for the
+        # broken link, so reverting lexists would let os.replace clobber the
+        # link and follow nothing — but the link itself would be destroyed
+        # instead of preserved, and the suffix contract broken.
+        if os.name != "posix" or not hasattr(os, "symlink"):
+            self.skipTest("symlink semantics required")
+        with tempfile.TemporaryDirectory() as root:
+            destination = os.path.join(root, "sessions", "controlled", "artifacts")
+            os.makedirs(destination)
+            link = os.path.join(destination, "session-fixture.docx")
+            os.symlink(os.path.join(root, "missing-target.docx"), link)
+            with patch.object(server, "_session_artifacts_dir", destination):
+                result = server.make_gongwen(**REQUEST["params"]["arguments"])
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(
+                Path(result["path"]).name,
+                "session-fixture (2).docx",
+                "悬空符号链接占用产物名时必须取 (2) 后缀",
+            )
+            self.assertTrue(
+                os.path.islink(link), "悬空符号链接本身不得被替换或删除"
+            )
+            self.assertFalse(
+                os.path.exists(os.path.join(root, "missing-target.docx")),
+                "不得通过悬空链接向目标路径写入",
+            )
+            self.assertTrue(Path(result["path"]).is_file())
+
 
 if __name__ == "__main__":
     unittest.main()
