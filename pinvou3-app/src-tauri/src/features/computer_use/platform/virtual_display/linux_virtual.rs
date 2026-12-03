@@ -3320,11 +3320,17 @@ fn sweep_orphans_with(argv0_of: impl Fn(u32) -> Option<String>) {
             // same contract the Drop path already honors). Leave the record
             // for the next sweep pass, which retries the cookie first.
             if let Err(error) = std::fs::remove_file(auth_path) {
-                log::warn!(
-                    "[computer_use] virtual display: cannot remove the relocated cookie                      {}: {error}; keeping the session record for a retry sweep",
-                    auth_path.display()
-                );
-                continue;
+                // Round-2 review (J P3): an ALREADY-ABSENT cookie is finished
+                // cleanup, not a failure — a prior pass may have removed the
+                // cookie but failed the dir removal. Accept NotFound and keep
+                // consuming the record; other errors keep the retry owner.
+                if error.kind() != ErrorKind::NotFound {
+                    log::warn!(
+                        "[computer_use] virtual display: cannot remove the relocated cookie {}: {error}; keeping the session record for a retry sweep",
+                        auth_path.display()
+                    );
+                    continue;
+                }
             }
         }
         match std::fs::remove_dir_all(&dir) {
