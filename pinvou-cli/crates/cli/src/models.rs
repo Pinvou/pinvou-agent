@@ -3439,14 +3439,47 @@ const DISCOVER_OLLAMA_SHOW_BUDGET: Duration = Duration::from_secs(20);
 
 /// The Bing probe's search endpoint, the same base URL the engine's built-in
 /// search sends. The engine lane (`CodeWhale`'s `run_bing_search`) is
-/// dual-channel since its RSS-first change: it requests
-/// `<endpoint>?q=...&format=rss` (RSS 2.0 `<item>` entries) first and falls
-/// back to the HTML result page (`<li class="b_algo">`) when the RSS answer
-/// is empty or not RSS. This probe sends the bare endpoint (HTML lane) but
-/// accepts EITHER shape ([`body_carries_result_element`]), so a search the
-/// engine can complete cannot be misreported by `pinvou settings search
-/// test bing` — and vice versa. Hand-synced: change both or neither.
+/// dual-channel since its RSS-first change, and the probe mirrors that lane
+/// request for request ([`run_bing_probe_at`]):
+///
+/// 1. RSS channel first: `<endpoint>?q=...&format=rss` (RSS 2.0 `<item>`
+///    entries). A transport error, a non-2xx status, or a body that is not a
+///    result-shaped RSS feed does NOT fail the probe — the engine treats the
+///    RSS channel as an optimization, not a requirement, and so does the
+///    probe.
+/// 2. HTML channel fallback: the bare endpoint (the classic HTML SERP,
+///    `<li class="b_algo">`).
+/// 3. One short-circuit: an RSS-channel body with NO results that carries a
+///    bot-challenge marker fails immediately (`challenge_page`) — the engine
+///    reports the challenge instead of re-hammering the same blocked
+///    fingerprint down the HTML channel, and so must the probe, or the old
+///    single-request lie returns (an HTML lane that answers while the engine
+///    short-circuits would be reported green against a red engine).
+///
+/// The mirror is ISOMORPHIC APPROXIMATION, not parse equivalence: the probe
+/// never parses entries, it recognizes shapes (`body_carries_result_element`,
+/// `body_carries_challenge_markers`), so exotic bodies can still classify
+/// differently at the margins. What keeps the two lanes honest is the
+/// hand-sync: these literals are copied from the engine's `BING_ENDPOINT`
+/// (`CodeWhale/crates/tui/src/tools/web_search.rs`) and `BING_PROBE_USER_AGENT`
+/// from its client's `BROWSER_USER_AGENT`
+/// (`CodeWhale/crates/tui/src/tools/web/scrape.rs`), and the probe's channel
+/// order, fallback conditions and challenge short-circuit replicate
+/// `run_bing_search`. Change the engine lane and this block together — or
+/// neither; the literal-pin tests in this module are the review canary.
 const BING_SEARCH_ENDPOINT: &str = "https://www.bing.com/search";
+
+/// The engine's pinned Safari 17 request fingerprint. The engine's Bing
+/// client sends this UA and gets result-shaped answers for it; this probe
+/// must present the SAME fingerprint on BOTH channels or bing.com can serve
+/// these requests a different page (consent/captcha/no results) than the
+/// search lane actually gets, and the shape checks would misreport a working
+/// (or broken) search. Hand-copied from the engine's `BROWSER_USER_AGENT`
+/// (`CodeWhale/crates/tui/src/tools/web/scrape.rs`) — change both or
+/// neither; the literal-pin tests in this module are the review canary.
+/// Per-request header on purpose: the shared [`search_probe_client`] stays
+/// untouched so the API providers' lane keeps its default UA.
+const BING_PROBE_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15";
 
 /// What one discovery HTTP round produced. The failure variants carry only
 /// structured facts (a status number or a transport class) — never the
@@ -5534,34 +5567,97 @@ fn run_bing_probe() -> SearchProbe {
     let Some(client) = search_probe_client() else {
         return SearchProbe::client_error();
     };
-    // The engine's Bing client sends a pinned Safari 17 fingerprint and gets
-    // result-shaped answers for it; this probe must present the SAME
-    // fingerprint or bing.com can serve THIS request a different page
-    // (consent/captcha/no results) than the search lane actually gets, and
-    // the shape check would misreport a working search. The literal is
-    // hand-copied from the engine's `BROWSER_USER_AGENT` — change both or
-    // neither. Per-request header on purpose: the shared
-    // [`search_probe_client`] stays untouched so the API providers' lane
-    // keeps its default UA.
-    const BING_PROBE_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15";
+    run_bing_probe_at(client, BING_SEARCH_ENDPOINT)
+}
+
+/// The Bing probe's dual-channel request lane, endpoint-parameterized so the
+/// loopback unit tests in this module can drive the whole
+/// request→request→classification flow without network access — the same
+/// pattern `run_search_api_probe_at` uses for the API providers.
+/// `run_bing_probe` passes the pinned [`BING_SEARCH_ENDPOINT`].
+///
+/// The channels replicate the engine's `run_bing_search` lane (see
+/// [`BING_SEARCH_ENDPOINT`] for the full contract): the RSS channel first,
+/// an immediate `challenge_page` verdict when that channel returns a body
+/// with no results but a bot-challenge marker (the engine short-circuits
+/// there instead of re-probing with the same blocked fingerprint), and the
+/// bare-HTML channel as the fallback for everything else. Whatever the HTML
+/// channel returns IS the final row — the fallback's status/error detail
+/// truthfully replaces whatever the RSS channel produced.
+fn run_bing_probe_at(client: &reqwest::blocking::Client, endpoint: &str) -> SearchProbe {
+    // Channel 1: the engine's preferred `format=rss` request (same UA
+    // fingerprint as the engine's client, [`BING_PROBE_USER_AGENT`]).
+    // Transport errors and non-2xx statuses fall through to the HTML
+    // channel without failing the probe — the engine treats the RSS channel
+    // as an optimization, not a requirement.
+    let rss_response = client
+        .get(endpoint)
+        .query(&[("q", SEARCH_PROBE_QUERY), ("format", "rss")])
+        .header(reqwest::header::USER_AGENT, BING_PROBE_USER_AGENT)
+        .send();
+    if let Ok(response) = rss_response {
+        let status = response.status();
+        if status.is_success() {
+            // Bounded like every other probe body (`read_json_capped`): the
+            // 15s client timeout bounds time, not bytes, so a hostile or
+            // hijacked endpoint must not stream unbounded into memory before
+            // the shape check runs. A body that cannot be read is not a
+            // shape verdict — the engine falls back to the HTML channel when
+            // the RSS response never completes, and so does this lane.
+            match read_body_capped(response, PROBE_BODY_CAP_BYTES) {
+                BodyRead::Bytes(bytes) => {
+                    // Scope note for the module's "body its own search path
+                    // accepts" contract: Bing needs no key and serves
+                    // consent/captcha pages with 2xx, so the HTTP status
+                    // alone cannot prove searchability. The RSS shape
+                    // (`<rss` root AND `<item>` entries) IS the result
+                    // verdict here — shape holds, markers are unexamined,
+                    // exactly like the engine judging a challenge only when
+                    // a channel produced no results.
+                    if body_carries_result_element(&bytes) {
+                        return SearchProbe {
+                            ok: true,
+                            code: "ok",
+                            detail: Some(format!("HTTP {}", status.as_u16())),
+                            verified: VERIFIED_LIVE_PROBE,
+                        };
+                    }
+                    // No results and a challenge marker: the engine's
+                    // short-circuit. It reports the challenge instead of
+                    // sending the same blocked fingerprint down the HTML
+                    // channel; mirroring that keeps the probe green on
+                    // exactly the edge where the engine errors out.
+                    if body_carries_challenge_markers(&bytes) {
+                        return SearchProbe {
+                            ok: false,
+                            code: "challenge_page",
+                            detail: Some(format!(
+                                "HTTP {}: Bing returned a bot challenge page",
+                                status.as_u16()
+                            )),
+                            verified: VERIFIED_LIVE_PROBE,
+                        };
+                    }
+                    // An empty-channel RSS feed or an unrelated body without
+                    // challenge markers: fall through to the HTML channel,
+                    // like the engine.
+                }
+                BodyRead::Unreadable | BodyRead::UnreadableTimeout | BodyRead::TooLarge => {}
+            }
+        }
+    }
+
+    // Channel 2: the classic bare-HTML SERP request — the engine's fallback
+    // shape, unchanged. Its outcome is the probe's final answer, so the row
+    // always reflects the LAST request actually sent.
     match client
-        .get(BING_SEARCH_ENDPOINT)
+        .get(endpoint)
         .query(&[("q", SEARCH_PROBE_QUERY)])
         .header(reqwest::header::USER_AGENT, BING_PROBE_USER_AGENT)
         .send()
     {
         Ok(response) => {
             let status = response.status();
-            // Scope note for the module's "body its own search path accepts"
-            // contract: Bing needs no key and serves consent/captcha pages
-            // with 2xx, so the HTTP status alone cannot prove searchability.
-            // The body must at least carry a result-shaped element; a bare
-            // 2xx page without one stays unverified.
-            // Bounded like every other probe body (`read_json_capped`): the
-            // 15s client timeout bounds time, not bytes, so a hostile or
-            // hijacked endpoint must not stream unbounded into memory before
-            // the shape check runs. Over-cap degrades to unshaped, same as a
-            // read failure.
             let body_is_result_shaped = status.is_success()
                 && match read_body_capped(response, PROBE_BODY_CAP_BYTES) {
                     BodyRead::Bytes(bytes) => body_carries_result_element(&bytes),
@@ -5588,33 +5684,73 @@ fn run_bing_probe() -> SearchProbe {
 /// The Bing result-shape check, extracted so the needles stay pinned by unit
 /// tests. It accepts EITHER channel's answer shape:
 ///
-/// - HTML result page: the marker is the 17-byte fragment `<li class="b_algo`
-///   (element opener + class attribute, NO closing quote), while the shipped
-///   code compared 17-byte windows against the 18-byte quote-terminated
-///   literal — a length-mismatched slice comparison is constant-false, which
-///   classified every genuine result page as `http_error`. The fragment ends
-///   at the class value on purpose: real pages append further classes
-///   (`"b_algo h-..."`) or the bare quote (`"b_algo"`), so only the shared
-///   prefix is a stable needle.
-/// - RSS 2.0 answer (the engine lane's preferred `format=rss` channel): the
-///   body names an `<rss` root AND carries at least one `<item>` entry. An
-///   `<rss` envelope without items is the empty-channel answer the engine
-///   falls back from — it must stay unshaped here too, not bless an empty
-///   result set.
+/// - HTML result page (the engine's fallback channel): the marker is the
+///   17-byte fragment `<li class="b_algo` (element opener + class attribute,
+///   NO closing quote), while the shipped code compared 17-byte windows
+///   against the 18-byte quote-terminated literal — a length-mismatched
+///   slice comparison is constant-false, which classified every genuine
+///   result page as `http_error`. The fragment ends at the class value on
+///   purpose: real pages append further classes (`"b_algo h-..."`) or the
+///   bare quote (`"b_algo"`), so only the shared prefix is a stable needle.
+/// - RSS 2.0 answer (the engine lane's PREFERRED channel): the body names an
+///   `<rss` root AND carries at least one `<item>` entry. An `<rss`
+///   envelope without items is the empty-channel answer the engine falls
+///   back from — it must stay unshaped here too, not bless an empty result
+///   set.
 ///
-/// Hand-synced with the engine's `run_bing_search` dual channel: when the
-/// engine adds or changes a result shape, this check must follow.
+/// This needle is a SHAPE APPROXIMATION of the engine's parse, not parse
+/// equivalence: the engine's `run_bing_search` dual channel (RSS
+/// `format=rss` first; a valid-but-empty RSS feed, a transport error, a
+/// non-2xx status or a non-RSS body all fall back to the HTML SERP; an
+/// RSS-channel body with no results but a bot-challenge marker short-circuits
+/// into an error instead of falling back) parses actual entries, while this
+/// check only recognizes the fragments. The two lane shapes stay hand-synced
+/// with the engine (`run_bing_search`, `BROWSER_USER_AGENT`,
+/// `BING_ENDPOINT` — see [`BING_SEARCH_ENDPOINT`]): when the engine adds or
+/// changes a result shape, this check must follow.
 fn body_carries_result_element(bytes: &[u8]) -> bool {
     const RESULT_MARKER: &[u8] = b"<li class=\"b_algo";
     const RSS_ROOT: &[u8] = b"<rss";
     const RSS_ITEM: &[u8] = b"<item>";
-    fn contains_needle(haystack: &[u8], needle: &[u8]) -> bool {
-        haystack
-            .windows(needle.len())
-            .any(|window| window == needle)
-    }
-    contains_needle(bytes, RESULT_MARKER)
-        || (contains_needle(bytes, RSS_ROOT) && contains_needle(bytes, RSS_ITEM))
+    bytes_contain_needle(bytes, RESULT_MARKER)
+        || (bytes_contain_needle(bytes, RSS_ROOT) && bytes_contain_needle(bytes, RSS_ITEM))
+}
+
+/// The shared sliding-window byte needle behind both Bing body checks:
+/// exact fragment containment, no case folding at this level (callers
+/// pre-fold when a marker set wants it).
+fn bytes_contain_needle(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack
+        .windows(needle.len())
+        .any(|window| window == needle)
+}
+
+/// The Bing bot-challenge marker check, the probe-side counterpart of the
+/// engine's `is_bing_challenge`
+/// (`CodeWhale/crates/tui/src/tools/web/scrape.rs`): the same six
+/// interstitial markers, ASCII-case-insensitive (the three CJK markers
+/// carry no case, so their bytes stay raw and the comparison stays
+/// identical to the engine's).
+///
+/// Like the engine's guard, it is only consulted on a body that produced NO
+/// results — the probe calls it after [`body_carries_result_element`] has
+/// already said "unshaped" — so a result page that happens to quote one of
+/// these words can never fail the probe. Benign challenge-page script asset
+/// names the engine deliberately does NOT match (`PoWChallengeSolver`,
+/// `sj_cook`) stay non-markers here too.
+fn body_carries_challenge_markers(bytes: &[u8]) -> bool {
+    const CHALLENGE_MARKERS: &[&[u8]] = &[
+        b"captcha",
+        b"verify you are human",
+        b"unusual traffic",
+        "人机验证".as_bytes(),
+        "验证码".as_bytes(),
+        "请完成验证".as_bytes(),
+    ];
+    let lowered = bytes.to_ascii_lowercase();
+    CHALLENGE_MARKERS
+        .iter()
+        .any(|marker| bytes_contain_needle(&lowered, marker))
 }
 
 /// Resolves the key a real search request would sign with, in the order
@@ -5792,6 +5928,270 @@ mod tests {
         ));
         // An `<item>` fragment without an `<rss` root is not the RSS lane.
         assert!(!body_carries_result_element(b"<html><item>x</item></html>"));
+    }
+
+    /// Review canary for the hand-sync obligation documented on
+    /// [`BING_SEARCH_ENDPOINT`] and [`BING_PROBE_USER_AGENT`]: the literals
+    /// below are copies of the engine lane's `BING_ENDPOINT`
+    /// (`CodeWhale/crates/tui/src/tools/web_search.rs`) and
+    /// `BROWSER_USER_AGENT` (`CodeWhale/crates/tui/src/tools/web/scrape.rs`).
+    /// If either side drifts, the probe stops driving the request
+    /// `run_bing_search` drives — bing.com may then serve the probe a
+    /// different page than the search lane gets — so the engine lane and
+    /// this pin must change in the same commit.
+    #[test]
+    fn bing_probe_lane_literals_hand_sync_with_the_engine() {
+        assert_eq!(BING_SEARCH_ENDPOINT, "https://www.bing.com/search");
+        assert_eq!(
+            BING_PROBE_USER_AGENT,
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15"
+        );
+    }
+
+    /// The challenge marker check carries the same six interstitial markers
+    /// as the engine's `is_bing_challenge`, ASCII-case-insensitive. Real
+    /// answer pages never match: result HTML, an empty RSS feed, and the
+    /// benign challenge-page script asset names the engine deliberately does
+    /// NOT classify as markers (`PoWChallengeSolver`, `sj_cook`).
+    #[test]
+    fn bing_challenge_marker_check_matches_the_engine_interstitial_markers() {
+        assert!(body_carries_challenge_markers(
+            b"<html>Solve the CAPTCHA to continue</html>"
+        ));
+        assert!(body_carries_challenge_markers(
+            b"Please Verify You Are Human to continue"
+        ));
+        assert!(body_carries_challenge_markers(
+            b"our systems have detected unusual traffic"
+        ));
+        assert!(body_carries_challenge_markers("请完成人机验证".as_bytes()));
+        assert!(body_carries_challenge_markers("输入验证码".as_bytes()));
+        assert!(body_carries_challenge_markers(
+            "请完成验证以继续".as_bytes()
+        ));
+        assert!(!body_carries_challenge_markers(
+            b"<rss version=\"2.0\"><channel></channel></rss>"
+        ));
+        assert!(!body_carries_challenge_markers(
+            b"<html><body><ul><li class=\"b_algo\"><h2>Result</h2></li></ul></body></html>"
+        ));
+        assert!(!body_carries_challenge_markers(
+            b"PoWChallengeSolver(); sj_cook = {};"
+        ));
+        assert!(!body_carries_challenge_markers(b""));
+    }
+
+    /// Bodies the dual-channel loopback tests below serve. They are the two
+    /// channels' answers in miniature: a one-item RSS feed (the engine lane's
+    /// success shape), an empty RSS feed (the empty-channel answer the engine
+    /// falls back from), the HTML SERP result shape, and a challenge
+    /// interstitial carrying engine markers but no result element.
+    const BING_TEST_RSS_RESULT: &str = "<rss version=\"2.0\"><channel><item>\
+         <title>t</title><link>https://example.com</link></item></channel></rss>";
+    const BING_TEST_EMPTY_RSS: &str = "<rss version=\"2.0\"><channel></channel></rss>";
+    const BING_TEST_HTML_RESULT: &str =
+        "<html><body><ul><li class=\"b_algo\"><h2>Result</h2></li></ul></body></html>";
+    const BING_TEST_CHALLENGE_HTML: &str = "<html><body>Our systems have detected \
+         unusual traffic; please verify you are human.</body></html>";
+
+    /// Channel 1 answers with a result-shaped RSS feed: the probe passes on
+    /// the RSS lane alone and never sends the HTML fallback — one request,
+    /// the engine lane's happy path. The query-bearing route only matches
+    /// targets carrying `format=rss`, so a hit there proves request 1 went
+    /// out on the RSS channel, and zero hits on the bare path proves no
+    /// fallback.
+    #[test]
+    fn bing_probe_rss_channel_result_passes_without_the_html_fallback() {
+        let client = reqwest::blocking::Client::builder()
+            .build()
+            .expect("client builds");
+        let mock = spawn_probe_mock(&[
+            ("/search?format=rss", 200, BING_TEST_RSS_RESULT),
+            ("/search", 200, BING_TEST_HTML_RESULT),
+        ]);
+        // The endpoint carries the same path shape as the pinned production
+        // literal (`https://www.bing.com/search`), so the mock's routes key
+        // on `/search` exactly like the real lane.
+        let endpoint = format!("{}/search", mock.base_url);
+        let probe = run_bing_probe_at(&client, &endpoint);
+        assert!(
+            probe.ok,
+            "a shaped RSS answer must pass (code {:?}, detail {:?})",
+            probe.code, probe.detail
+        );
+        assert_eq!(probe.code, "ok");
+        assert_eq!(probe.detail.as_deref(), Some("HTTP 200"));
+        assert_eq!(probe.verified, VERIFIED_LIVE_PROBE);
+        assert_eq!(mock.hits_for("/search?format=rss"), 1);
+        assert_eq!(
+            mock.hits_for("/search"),
+            0,
+            "no HTML fallback after a shaped RSS answer"
+        );
+        assert_eq!(
+            mock.ua_for("/search?format=rss").as_deref(),
+            Some(BING_PROBE_USER_AGENT),
+            "the RSS request must carry the engine's pinned fingerprint"
+        );
+    }
+
+    /// The engine's short-circuit, mirrored: an RSS-channel answer with NO
+    /// results that carries a challenge marker fails as `challenge_page`
+    /// immediately — the HTML fallback route stays untouched, because the
+    /// engine reports the challenge instead of re-probing with the same
+    /// blocked fingerprint. This is the edge where the old single-request
+    /// HTML probe inverted the verdict (probe green, engine red).
+    #[test]
+    fn bing_probe_challenge_on_the_rss_channel_short_circuits_before_the_html_fallback() {
+        let client = reqwest::blocking::Client::builder()
+            .build()
+            .expect("client builds");
+        let mock = spawn_probe_mock(&[
+            ("/search?format=rss", 200, BING_TEST_CHALLENGE_HTML),
+            ("/search", 200, BING_TEST_HTML_RESULT),
+        ]);
+        // The endpoint carries the same path shape as the pinned production
+        // literal (`https://www.bing.com/search`), so the mock's routes key
+        // on `/search` exactly like the real lane.
+        let endpoint = format!("{}/search", mock.base_url);
+        let probe = run_bing_probe_at(&client, &endpoint);
+        assert!(
+            !probe.ok,
+            "a challenge page must fail the probe (code {:?}, detail {:?})",
+            probe.code, probe.detail
+        );
+        assert_eq!(probe.code, "challenge_page");
+        assert!(
+            probe
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("challenge")),
+            "the detail must name the challenge (detail {:?})",
+            probe.detail
+        );
+        assert_eq!(probe.verified, VERIFIED_LIVE_PROBE);
+        assert_eq!(mock.hits_for("/search?format=rss"), 1);
+        assert_eq!(
+            mock.hits_for("/search"),
+            0,
+            "the challenge short-circuits before the HTML fallback"
+        );
+    }
+
+    /// The mainland-collapse edge that motivated the dual channel: the RSS
+    /// channel answers VALID but EMPTY (no items), while the HTML lane works.
+    /// The engine falls back and finds results, so the probe must too — the
+    /// old bare-HTML probe reported red on exactly this engine-green state.
+    #[test]
+    fn bing_probe_empty_rss_channel_falls_back_to_a_working_html_lane() {
+        let client = reqwest::blocking::Client::builder()
+            .build()
+            .expect("client builds");
+        let mock = spawn_probe_mock(&[
+            ("/search?format=rss", 200, BING_TEST_EMPTY_RSS),
+            ("/search", 200, BING_TEST_HTML_RESULT),
+        ]);
+        // The endpoint carries the same path shape as the pinned production
+        // literal (`https://www.bing.com/search`), so the mock's routes key
+        // on `/search` exactly like the real lane.
+        let endpoint = format!("{}/search", mock.base_url);
+        let probe = run_bing_probe_at(&client, &endpoint);
+        assert!(
+            probe.ok,
+            "the HTML fallback must rescue an empty RSS feed (code {:?}, detail {:?})",
+            probe.code, probe.detail
+        );
+        assert_eq!(probe.code, "ok");
+        assert_eq!(mock.hits_for("/search?format=rss"), 1);
+        assert_eq!(mock.hits_for("/search"), 1);
+        assert_eq!(
+            mock.ua_for("/search").as_deref(),
+            Some(BING_PROBE_USER_AGENT),
+            "the fallback request must carry the same fingerprint"
+        );
+    }
+
+    /// A non-2xx RSS answer falls through to the HTML channel without
+    /// failing — the engine treats RSS as an optimization, not a requirement.
+    /// (The transport-error arm shares this `if let Ok` guard; it cannot be
+    /// pointed at one loopback host without killing both channels.)
+    #[test]
+    fn bing_probe_non_2xx_rss_channel_falls_back_to_the_html_lane() {
+        let client = reqwest::blocking::Client::builder()
+            .build()
+            .expect("client builds");
+        let mock = spawn_probe_mock(&[
+            ("/search?format=rss", 503, "busy"),
+            ("/search", 200, BING_TEST_HTML_RESULT),
+        ]);
+        // The endpoint carries the same path shape as the pinned production
+        // literal (`https://www.bing.com/search`), so the mock's routes key
+        // on `/search` exactly like the real lane.
+        let endpoint = format!("{}/search", mock.base_url);
+        let probe = run_bing_probe_at(&client, &endpoint);
+        assert!(
+            probe.ok,
+            "the HTML lane decides, not the RSS status (code {:?}, detail {:?})",
+            probe.code, probe.detail
+        );
+        assert_eq!(probe.code, "ok");
+        assert_eq!(probe.detail.as_deref(), Some("HTTP 200"));
+        assert_eq!(mock.hits_for("/search?format=rss"), 1);
+        assert_eq!(mock.hits_for("/search"), 1);
+    }
+
+    /// No results anywhere (neither channel shaped, no challenge markers):
+    /// both channels fire and the row fails with the LAST request's verdict,
+    /// in the lane's plain status vocabulary.
+    #[test]
+    fn bing_probe_exhausts_both_channels_before_failing() {
+        let client = reqwest::blocking::Client::builder()
+            .build()
+            .expect("client builds");
+        let mock = spawn_probe_mock(&[
+            ("/search?format=rss", 200, "<html>consent page</html>"),
+            ("/search", 200, "<html>consent page</html>"),
+        ]);
+        // The endpoint carries the same path shape as the pinned production
+        // literal (`https://www.bing.com/search`), so the mock's routes key
+        // on `/search` exactly like the real lane.
+        let endpoint = format!("{}/search", mock.base_url);
+        let probe = run_bing_probe_at(&client, &endpoint);
+        assert!(!probe.ok);
+        assert_eq!(probe.code, "http_error");
+        assert_eq!(probe.detail.as_deref(), Some("HTTP 200"));
+        assert_eq!(probe.verified, VERIFIED_LIVE_PROBE);
+        assert_eq!(mock.hits_for("/search?format=rss"), 1);
+        assert_eq!(mock.hits_for("/search"), 1);
+    }
+
+    /// The fallback's failure is what gets reported: when the HTML channel
+    /// answers after an unusable RSS channel, the row's status/detail
+    /// reflect the final request (HTTP 404 here), never a stale RSS-channel
+    /// fact.
+    #[test]
+    fn bing_probe_reports_the_final_fallback_status_on_failure() {
+        let client = reqwest::blocking::Client::builder()
+            .build()
+            .expect("client builds");
+        let mock = spawn_probe_mock(&[
+            ("/search?format=rss", 200, BING_TEST_EMPTY_RSS),
+            ("/search", 404, "{}"),
+        ]);
+        // The endpoint carries the same path shape as the pinned production
+        // literal (`https://www.bing.com/search`), so the mock's routes key
+        // on `/search` exactly like the real lane.
+        let endpoint = format!("{}/search", mock.base_url);
+        let probe = run_bing_probe_at(&client, &endpoint);
+        assert!(!probe.ok);
+        assert_eq!(probe.code, "http_error");
+        assert_eq!(
+            probe.detail.as_deref(),
+            Some("HTTP 404"),
+            "the detail must reflect the final (HTML) request"
+        );
+        assert_eq!(mock.hits_for("/search?format=rss"), 1);
+        assert_eq!(mock.hits_for("/search"), 1);
     }
 
     /// The single normalization both credential lanes write through.
@@ -6004,29 +6404,61 @@ mod tests {
 
     /// Minimal loopback HTTP mock (std-only, same idea as the GUI's
     /// `models_mock`): each route is `(path, status, body)`; hit counts and
-    /// the last Authorization header per path are recorded for assertions.
+    /// the last Authorization and User-Agent headers per route are recorded
+    /// for assertions. A route may name query pairs (`/search?format=rss`)
+    /// and then only matches request targets on the same path whose query
+    /// carries EVERY declared pair — this is how the bing dual-channel tests
+    /// serve different bodies to the engine lane's two channels, which share
+    /// one path and differ only in `format=rss`. Query-bearing routes must
+    /// be listed before the bare path route (first match wins); queries are
+    /// compared as raw `k=v` fragments, which is enough for the ASCII-only
+    /// probe parameters.
     struct ProbeMock {
         base_url: String,
         hits: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, usize>>>,
         auth: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
+        user_agent: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
     }
 
     impl ProbeMock {
-        fn hits_for(&self, path: &str) -> usize {
+        fn hits_for(&self, route: &str) -> usize {
             self.hits
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .get(path)
+                .get(route)
                 .copied()
                 .unwrap_or(0)
         }
 
-        fn auth_for(&self, path: &str) -> Option<String> {
+        fn auth_for(&self, route: &str) -> Option<String> {
             self.auth
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .get(path)
+                .get(route)
                 .cloned()
+        }
+
+        fn ua_for(&self, route: &str) -> Option<String> {
+            self.user_agent
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(route)
+                .cloned()
+        }
+    }
+
+    /// Route matching for [`spawn_probe_mock`]: a bare route matches the
+    /// request path exactly; a query-bearing route additionally requires
+    /// every declared `k=v` pair to appear in the request's query.
+    fn probe_mock_route_matches(route: &str, path: &str, query: &str) -> bool {
+        match route.split_once('?') {
+            Some((route_path, route_query)) => {
+                route_path == path
+                    && route_query
+                        .split('&')
+                        .all(|pair| query.split('&').any(|candidate| candidate == pair))
+            }
+            None => route == path,
         }
     }
 
@@ -6047,6 +6479,9 @@ mod tests {
         let auth: Arc<Mutex<std::collections::HashMap<String, String>>> =
             Arc::new(Mutex::new(std::collections::HashMap::new()));
         let auth_thread = auth.clone();
+        let user_agent: Arc<Mutex<std::collections::HashMap<String, String>>> =
+            Arc::new(Mutex::new(std::collections::HashMap::new()));
+        let user_agent_thread = user_agent.clone();
         std::thread::spawn(move || {
             // Each test sends at most two requests; this also bounds the
             // leaked thread.
@@ -6064,18 +6499,22 @@ mod tests {
                     }
                 }
                 let request = String::from_utf8_lossy(&buf);
-                let path = request
-                    .split_whitespace()
-                    .nth(1)
-                    .unwrap_or("")
-                    .split('?')
-                    .next()
-                    .unwrap_or("")
-                    .to_owned();
+                let target = request.split_whitespace().nth(1).unwrap_or("");
+                let (path, query) = target.split_once('?').unwrap_or((target, ""));
+                let found = routes
+                    .iter()
+                    .find(|(route, _, _)| probe_mock_route_matches(route, path, query));
+                // Facts are recorded under the matched route (the request
+                // path when nothing matched, the default-404 case), so the
+                // dual-channel tests can tell which channel a hit belongs
+                // to. Bare-path routes keep their historical keys.
+                let record_key = found
+                    .map(|(route, _, _)| route.clone())
+                    .unwrap_or_else(|| path.to_owned());
                 *hits_thread
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
-                    .entry(path.clone())
+                    .entry(record_key.clone())
                     .or_insert(0) += 1;
                 let authorization = request.lines().skip(1).find_map(|line| {
                     line.split_once(':')
@@ -6086,14 +6525,22 @@ mod tests {
                     auth_thread
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
-                        .insert(path.clone(), value.trim().to_owned());
+                        .insert(record_key.clone(), value.trim().to_owned());
                 }
-                let (status, body) = routes
-                    .iter()
-                    .find(|(route, _, _)| route == &path)
-                    .map_or((404, "{}".to_owned()), |(_, status, body)| {
-                        (*status, body.clone())
-                    });
+                let user_agent = request.lines().skip(1).find_map(|line| {
+                    line.split_once(':')
+                        .filter(|(name, _)| name.trim().eq_ignore_ascii_case("user-agent"))
+                        .map(|(_, value)| value)
+                });
+                if let Some(value) = user_agent {
+                    user_agent_thread
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .insert(record_key, value.trim().to_owned());
+                }
+                let (status, body) = found.map_or((404, "{}".to_owned()), |(_, status, body)| {
+                    (*status, body.clone())
+                });
                 let response = format!(
                     "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                     body.len()
@@ -6105,6 +6552,7 @@ mod tests {
             base_url: format!("http://{addr}"),
             hits,
             auth,
+            user_agent,
         }
     }
 
