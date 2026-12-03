@@ -202,7 +202,7 @@ HOST_NODE_TARGET="$(node_target_for "$HOST_MACHINE")" || {
 
 # 目标 machine 名的词表要比 `uname -m` 宽：PINVOU3_BRIDGE_TARGET_ARCH 是从 JS 侧
 # 按 Rust target 三元组注入的，三元组里 macOS 的 arm64 写作 **aarch64**
-#（aarch64-apple-darwin，run-mac-verify.sh 和 mac-build.yml 装的就是它），而
+#（aarch64-apple-darwin，run-mac-verify.sh 和 pr-check.yml 装的就是它），而
 # macOS 自己的 `uname -m` 返回 arm64。两个词都得认，否则 darwin 宿主上手工单架构
 # 构建会落到 `*)` 硬失败——跟 Linux 那条本来就写成双词表是同一个道理。
 case "$OS_NAME-$TARGET_MACHINE" in
@@ -280,6 +280,24 @@ node_sha256() {
   esac
 }
 
+# Per-target download sources. Official nodejs.org publishes no linux-loong64
+# build; that architecture ships from unofficial-builds.nodejs.org at the same
+# pinned NODE_VERSION, with npmmirror's node-unofficial-builds mirror as the
+# fallback. The pinned sha256 in node_sha256 comes from that release's
+# SHASUMS256.txt, so the verify-after-download discipline is unchanged.
+node_dist_urls() {
+  case "$1" in
+    linux-loong64)
+      echo "https://unofficial-builds.nodejs.org/download/release/v${NODE_VERSION}"
+      echo "https://npmmirror.com/mirrors/node-unofficial-builds/v${NODE_VERSION}"
+      ;;
+    *)
+      echo "https://nodejs.org/dist/v${NODE_VERSION}"
+      echo "https://npmmirror.com/mirrors/node/v${NODE_VERSION}"
+      ;;
+  esac
+}
+
 for command_name in curl tar; do
   command -v "$command_name" >/dev/null 2>&1 || {
     echo "缺少构建命令: $command_name" >&2
@@ -313,24 +331,6 @@ for node_target in "${NODE_TARGETS[@]}"; do
   node_archive="node-v${NODE_VERSION}-${node_target}.${node_archive_ext}"
   node_archive_path="$BUILD_DIR/$node_archive"
   downloaded=false
-# Per-target download sources. Official nodejs.org publishes no linux-loong64
-# build; that architecture ships from unofficial-builds.nodejs.org at the same
-# pinned NODE_VERSION, with npmmirror's node-unofficial-builds mirror as the
-# fallback. The pinned sha256 in node_sha256 comes from that release's
-# SHASUMS256.txt, so the verify-after-download discipline is unchanged.
-node_dist_urls() {
-  case "$1" in
-    linux-loong64)
-      echo "https://unofficial-builds.nodejs.org/download/release/v${NODE_VERSION}"
-      echo "https://npmmirror.com/mirrors/node-unofficial-builds/v${NODE_VERSION}"
-      ;;
-    *)
-      echo "https://nodejs.org/dist/v${NODE_VERSION}"
-      echo "https://npmmirror.com/mirrors/node/v${NODE_VERSION}"
-      ;;
-  esac
-}
-
   for base_url in $(node_dist_urls "$node_target"); do
     if curl --fail --location --retry 2 --connect-timeout 15 \
       "$base_url/$node_archive" --output "$node_archive_path"; then

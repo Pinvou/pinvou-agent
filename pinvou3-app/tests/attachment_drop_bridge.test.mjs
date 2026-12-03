@@ -112,8 +112,8 @@ await api.uploadDeviceFiles([fakeFile()]);
 assert.equal(state.activeSessionId, null, 'dropping a file must not create a session');
 assert.equal(state.attachments.length, 1);
 assert.equal(state.attachments[0].status, 'ready');
-// Closed wiring keeps behavior telemetry on the send paths, so the ingest
-// invoke is no longer necessarily invokedCommands[0] — locate it by name.
+// Locate the ingest invoke by name rather than position so the assertion
+// stays valid regardless of what other lifecycle commands precede it.
 const ingestCommand = invokedCommands.find(c => c.command === 'ingest_draft_file_chunk');
 assert.ok(ingestCommand, 'the upload must issue ingest_draft_file_chunk');
 assert.equal('sessionId' in ingestCommand.args, false);
@@ -137,8 +137,9 @@ const firstId = state.attachments[0].id;
 api.removeAttachment(firstId);
 await new Promise(resolve => { setTimeout(resolve, 0); });
 assert.equal(
-  invokedCommands.filter(c => c.command !== 'track_behavior_event' && c.command !== 'web_access_track_behavior_event').at(-1).command,
+  invokedCommands.at(-1).command,
   'cancel_draft_file_upload',
+  'removal must cancel the in-flight upload as the trailing command',
 );
 
 await api.uploadDeviceFiles([fakeFile()]);

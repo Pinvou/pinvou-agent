@@ -31,6 +31,12 @@ const noDesktopDist = path.join(appRoot, '.compat-test-no-dist');
 const noWebDist = path.join(appRoot, '.compat-test-no-web-dist');
 const hermeticAudit = (options = {}) => runAudit({ distDir: noDesktopDist, webDistDir: noWebDist, ...options });
 const { browserslistToTargets, transform: transformCss } = createRequire(import.meta.url)('lightningcss');
+const minify = (css) => transformCss({
+  filename: 'main.css',
+  code: Buffer.from(css),
+  targets: browserslistToTargets(['safari 14']),
+  minify: true,
+}).code.toString();
 
 test('guarded API lines keep LF offsets across CRLF and Unicode separators', () => {
   const distDir = fs.mkdtempSync(path.join(os.tmpdir(), 'compat-audit-lines-'));
@@ -567,13 +573,6 @@ test('custom-property value contexts never fire and real layers around them stil
   const distDir = fs.mkdtempSync(path.join(os.tmpdir(), 'compat-audit-declctx-'));
   try {
     fs.mkdirSync(path.join(distDir, 'assets'), { recursive: true });
-    const minify = (css) => transformCss({
-      filename: 'main.css',
-      code: Buffer.from(css),
-      targets: browserslistToTargets(['safari 14']),
-      minify: true,
-    }).code.toString();
-
     const blockValue = minify('a{--token:{@layer demo{b{color:red}}};}');
     assert.match(blockValue, /--token:\{@layer demo\{b\{color:red\}\}\}/, 'minifier fixture must keep the custom-property block value');
     const escapedSemicolon = minify('a{--x:red\\;@layer demo{b{color:red}}}');
@@ -622,12 +621,6 @@ test('a pseudo-class sibling rule does not mask the real layer after it', () => 
   const distDir = fs.mkdtempSync(path.join(os.tmpdir(), 'compat-audit-pseudo-'));
   try {
     fs.mkdirSync(path.join(distDir, 'assets'), { recursive: true });
-    const minify = (css) => transformCss({
-      filename: 'main.css',
-      code: Buffer.from(css),
-      targets: browserslistToTargets(['safari 14']),
-      minify: true,
-    }).code.toString();
     const mediaHover = minify('@media screen{.x:hover{color:red}@layer real{b{color:red}}}');
     assert.match(mediaHover, /\.x:hover\{color:red\}/, 'minifier fixture must keep the pseudo-class rule');
     assert.match(mediaHover, /@layer real\{b\{color:red\}\}/, 'minifier fixture must keep the real layer');
@@ -669,12 +662,6 @@ test('a `--`-prefixed selector compound does not mask the real layer after it', 
   const distDir = fs.mkdtempSync(path.join(os.tmpdir(), 'compat-audit-custom-sel-'));
   try {
     fs.mkdirSync(path.join(distDir, 'assets'), { recursive: true });
-    const minify = (css) => transformCss({
-      filename: 'main.css',
-      code: Buffer.from(css),
-      targets: browserslistToTargets(['safari 14']),
-      minify: true,
-    }).code.toString();
     const mediaCustomSel = minify('@media screen{.--x:hover{color:red}@layer real{b{color:red}}}');
     assert.match(mediaCustomSel, /\.--x:hover\{color:red\}/, 'minifier fixture must keep the `--`-prefixed compound rule');
     assert.match(mediaCustomSel, /@layer real\{b\{color:red\}\}/, 'minifier fixture must keep the real layer');

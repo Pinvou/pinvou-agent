@@ -1380,7 +1380,7 @@ async function openScheduledNav(page) {
       customCreationClicked, customCreationBeforeSubmit, customCreationState, openChatClicked, preSend,
       chatAutoCreateState, weeklyMultiSelectState, sevenDayState, lastDayGuardState, rruleRoundTripState, intervalDisplayBefore, intervalDisplayAfter, intervalEditState, explicitAnchorState, errors
     }, null, 2));
-    finishFixtures(1);
+    return finishFixtures(1);
   }
   console.log('PASS scheduled tasks UI');
 })();

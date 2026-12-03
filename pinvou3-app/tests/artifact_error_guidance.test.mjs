@@ -287,7 +287,14 @@ test('the editor owns the generation slot and advances the save version at its c
   assert.match(mountBody, /savedVersionRef\.current \+= 1;/,
     'rebasing the save baseline must advance the save version');
   const reloadAt = editor.indexOf('const reloadFromDisk = useCallback((...args) => createMarkdownReload(');
-  const reloadBody = editor.slice(reloadAt, editor.indexOf(')(...args), [artifact?.path, applyMarkdownToDom', reloadAt));
+  // 切片锚点与上方兄弟测试同步：依赖数组已改为 [applyMarkdownToDom,
+  // initialInfo, notifySeqRef, onReloaded]，旧锚点会 indexOf 返回 -1、切片
+  // 吞到文件尾，下面的 match 只靠全文件唯一字符串碰巧命中而空转放行。
+  // 加解析守卫，锚点改名时显式失败。
+  const reloadEnd = editor.indexOf(')(...args), [applyMarkdownToDom, initialInfo, notifySeqRef, onReloaded]', reloadAt);
+  assert.ok(reloadEnd > reloadAt,
+    'the reload delegation dep-array anchor must resolve (a vacuous slice would pass on unrelated copies)');
+  const reloadBody = editor.slice(reloadAt, reloadEnd);
   assert.match(reloadBody, /generationRef: reloadGenerationRef,/,
     're-render-swapped controllers must share one generation slot');
   assert.match(reloadBody, /savedVersion: savedVersionRef\.current,/,

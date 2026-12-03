@@ -200,8 +200,9 @@ for (const mode of ['http', 'middleware', 'mixed', 'beforeExit']) {
           ? "process.emit('SIGINT');process.emit('SIGTERM');"
           : "if(process.platform==='win32')process.emit('SIGTERM');else process.kill(process.pid,'SIGTERM');"}
       `;
+      // 外层预算须严格大于 fixture-scope 的 30s 强退看门狗，慢机上方 SIGKILL 才不会抢先于内层强退。
       const result = spawnSync(process.execPath, ['--input-type=module', '-e', source], {
-        env: { ...process.env, PINVOU_CI_RESOURCE_LEDGER: ledger }, encoding: 'utf8', timeout: 30_000, windowsHide: true,
+        env: { ...process.env, PINVOU_CI_RESOURCE_LEDGER: ledger }, encoding: 'utf8', timeout: 60_000, windowsHide: true,
       });
       assert.equal(result.status, mode === 'mixed' ? 130 : 143, result.stderr);
       assert.match(result.stdout, /PEER_CLOSED/);

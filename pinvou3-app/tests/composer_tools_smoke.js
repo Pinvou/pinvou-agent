@@ -79,7 +79,6 @@ function injectSource() {
         case 'get_bundle_visibility': return Promise.resolve(state.disabledSkills);
         case 'set_bundle_visibility': state.disabledSkills=(args&&args.skillIds)||[]; return Promise.resolve(null);
         case 'feishu_skills_state': case 'wecom_skills_state': case 'dingtalk_skills_state': case 'tmeet_skills_state': return Promise.resolve({connected:false,enabled:true});
-        case 'eip_status': case 'zhidao_status': return Promise.resolve({connected:false});
         default: return Promise.resolve(null);
       }
     }

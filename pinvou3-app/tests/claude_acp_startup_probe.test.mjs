@@ -37,9 +37,13 @@ test("ACP startup observer preserves process APIs, stdin and protocol output wit
     });
     assert.equal(result.status, 0, result.stderr);
     assert.deepEqual(JSON.parse(result.stdout), { id: 1, ok: true });
-    const records = result.stderr.trim().split(/\r?\n/u).map(line => {
+    const records = result.stderr.trim().split(/\r?\n/u).flatMap(line => {
+      // Node 运行时警告（ExperimentalWarning/DeprecationWarning、(node:pid)
+      // 前缀行及其 trace 提示行）不属于探针输出，放行不断言；其余行仍须
+      // 逐行钉住探针前缀，探针格式回归依旧会被拦下。
+      if (line.startsWith("Warning:") || line.includes("(node:") || line.startsWith("(Use `node --")) return [];
       assert.ok(line.startsWith("[acp-startup] "));
-      return JSON.parse(line.slice("[acp-startup] ".length));
+      return [JSON.parse(line.slice("[acp-startup] ".length))];
     });
     assert.ok(records.some(event => event.phase === "preload"));
     assert.ok(records.some(event => event.phase === "stdin-data-listener"));

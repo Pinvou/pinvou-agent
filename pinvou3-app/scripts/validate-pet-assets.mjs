@@ -79,7 +79,6 @@ async function loadRegistry(registrySource, manifest) {
   check(registrySource.includes(importLine), 'registry must import the manifest SSOT');
   if (!registrySource.includes(importLine)) return null;
 
-   
   const executableSource = registrySource.replace(
     importLine,
     () => `const manifest = ${JSON.stringify(manifest)};`,

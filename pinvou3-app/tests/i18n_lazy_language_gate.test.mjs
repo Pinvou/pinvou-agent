@@ -57,7 +57,7 @@ test('成功装载:ja chunk 装箱(经 en 兜底 spread)', async () => {
 });
 
 // 失败/重试分支需要 loader 可控失败,而 LAZY_DICT_LOADERS 冻结且键固定为
-// en/ja。子进程里用 --import 钩子拦截动态 import 不值得;改为直接源码级
+// zh/en/ja。子进程里用 --import 钩子拦截动态 import 不值得;改为直接源码级
 // 驱动:读取 i18n.js 源码,把 en loader 替换为受控桩后在 data: URL 里实例化,
 // 验证 catch(false)/finally(清挂起)/重试三轮契约。
 test('失败分支:源码注入桩 loader 验证 false + 清挂起 + 可重试', async () => {
@@ -75,10 +75,6 @@ test('失败分支:源码注入桩 loader 验证 false + 清挂起 + 可重试',
   source = source.replace(/\bfrom (['"])(\.\/[^'"]+)\1/gu, (_match, quote, specifier) =>
     `from ${quote}${new URL(specifier, i18nUrl).href}${quote}`,
   );
-  // Resolve every static relative dependency when the fixture runs from a data URL.
-  source = source.replace(/from (['"])(\.\/[^'"]+)\1/g, (_match, _quote, specifier) => {
-    return "from '" + new URL(specifier, new URL('../src/shared/i18n.js', import.meta.url)).href + "'";
-  });
   let attempts = 0;
   globalThis.__stubEn = async () => {
     attempts += 1;

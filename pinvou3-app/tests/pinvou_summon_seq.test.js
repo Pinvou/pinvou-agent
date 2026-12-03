@@ -297,9 +297,9 @@ test('background hydrate raising the ledger seq cannot strand an in-flight summo
     metadata: { id: 's2', message_count: 4 },
   });
   await drain();
-  // 合并后 ensureSessionBufferLoaded 在资格门前后各读一次 reviews（先量后
-  // 提交），且 hydrate 后还会重读 persona/reviews——分两波 resolve 全部挂起
-  // 的 reviews 读取，时间线调用才会排到队首。
+  // 合并后 ensureSessionBufferLoaded 对 reviews 只读一次：hydrate 后、时间线
+  // 读取前的单次 loadPinvouReviewsForSession——resolve 全部挂起的 reviews
+  // 读取，时间线调用才会排到队首；第二波 resolve 无挂起项时是空兜底。
   const resolveReviews = () => pending
     .filter((p) => p.call.command === 'get_session_pinvou_reviews' && !p.call.__resolved)
     .forEach((p) => { p.call.__resolved = true; p.resolve([{ pos: 1, seq: 99, review: {} }]); });

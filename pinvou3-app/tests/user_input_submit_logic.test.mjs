@@ -457,14 +457,11 @@ const webActions = loadWebUserInputActionsSafe();
 }
 
 // parseUserAnswers/toolResultText 已随 dead-code dedup 合并进共享 payload（sharedBridgeBase
-// 单一共享实现），lane 里只剩转发函数，直接从 payload 提取实现。
+// 单一共享实现），tauri/web 两条 lane 只剩转发函数——实现只有一份，这里直接
+// 从共享 payload 提取验证一次（不设 per-lane 伪标签，避免重复断言同一份源码）。
 const parseHelpersSource = read('src', 'shared', 'bridge-shared-helpers.js');
 for (const [label, bridgeSource] of [
-  ['tauri bridge', parseHelpersSource.slice(
-    parseHelpersSource.indexOf('function sharedBridgeBase(deps)'),
-    parseHelpersSource.indexOf('const nestedInterruptedDisplayRange'),
-  )],
-  ['web bridge', parseHelpersSource.slice(
+  ['shared helpers payload', parseHelpersSource.slice(
     parseHelpersSource.indexOf('function sharedBridgeBase(deps)'),
     parseHelpersSource.indexOf('const nestedInterruptedDisplayRange'),
   )],

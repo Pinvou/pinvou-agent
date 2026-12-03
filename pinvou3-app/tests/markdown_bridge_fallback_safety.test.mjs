@@ -259,7 +259,7 @@ for (const bridgeRel of [['src', 'platform', 'web', 'bridge.js'], ['src', 'platf
 {
   const rendererSource = readApp('src', 'shared', 'markdown-renderer.js');
   const fallbackSource = readApp('src', 'shared', 'markdown-bridge-fallback.js');
-  // Official 兜底侧声明为 var、渲染器侧为 const，提取时两种声明都接受。
+  // 两侧现在都声明为 const；提取时仍两种声明都接受。
   const extractWordlist = source =>
     source.match(/^[ \t]*(?:const|var) DANGEROUS_TAGS_RE = (\/.+\/[a-z]+);$/m)?.[1];
   const rendererLiteral = extractWordlist(rendererSource);
