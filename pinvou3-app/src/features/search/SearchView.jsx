@@ -89,11 +89,12 @@ export const SearchView = ({ theme, history, t, language, archived = EMPTY_ARCHI
     { id: 'pinned_first', label: t.sidebarTaskSortPinnedFirst },
     { id: 'recent', label: t.sidebarTaskSortRecent },
   ];
-  const rawList = showArchived ? archivedHistory : (history || []);
   // 筛选/排序走 shared/session-list-pipeline(与 main.jsx 侧栏任务列表同一条管线);
-  // 已收纳面板无 tab 过滤,恒按最近更新排。
-  const sourceHistory = (showArchived ? rawList : filterSessionsByTab(rawList, listFilter))
-    .sort(showArchived ? compareSessionsByRecentUpdate : sessionListComparator(listSort));
+  // 已收纳面板无 tab 过滤,恒按最近更新排。排序必须作用于副本:
+  // archivedHistory 归桥侧共享 state 所有,原地 sort 会改写其他读者的遍历序。
+  const sourceHistory = (showArchived
+    ? [...archivedHistory].sort(compareSessionsByRecentUpdate)
+    : filterSessionsByTab(history || [], listFilter).sort(sessionListComparator(listSort)));
 
   // 筛选菜单:点外部/Escape 关闭(与侧栏筛选菜单同款交互)
   useOutsidePointerClose(filterOpen, () => setFilterOpen(false), [filterRef], {

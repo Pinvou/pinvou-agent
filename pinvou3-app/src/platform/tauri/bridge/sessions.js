@@ -279,8 +279,6 @@ function rollbackScheduledOpenActivation(snapshot) { return pinvouSharedtauriSes
     // 下载挂起期间后台回合可能已开始（busy 置位、直播流写入中）：此时用磁盘
     // 快照 hydrate 会截断正在流式生成的内容，必须复检后放弃（审计）。
     if (buf.busy || buf.remoteTurnActive) return;
-    // 读取期间后台回合可能已开始:复检后放弃(hydrate 尚未发生,审计防线)。
-    if (buf.busy || buf.remoteTurnActive) return;
     // 最后一次等待后的写入资格验收 + 一次提交完整快照(2026-11-28 review
     // P2 批8:半成品发布与时间线退回):此前正文先 hydrate、展示先清空,再
     // 逐个 await 辅助读取——窗口内前台快路径会把「有正文、无时间线」的
@@ -309,11 +307,14 @@ function rollbackScheduledOpenActivation(snapshot) { return pinvouSharedtauriSes
     buf.pinvouSceneEvents = await syncPinvouSceneEventsForSession(sid);
     buf.steeredMessages = await syncSteeredMessagesForSession(sid);
     try { buf.turnTimeline = await invoke("get_session_timeline", { sessionId: sid }) || []; } catch { buf.turnTimeline = []; }
+    // 辅助读取在途期间转前台/开轮/被新读取取代的，此刻放弃即无痕：最后一次
+    // await 之后正式验收写入资格，超窗口的旧结果不得落盘或置 loadedFromDisk。
+    if (loadSeq !== buf.backgroundLoadSeq || sid === state.activeSessionId || buf.busy || buf.remoteTurnActive) return;
     // 手机可能在桌面仍停留草稿页/其他 session 时先唤醒这个后台 session。
     // 仅 hydrate messages 而把 chatItems 留空，会让后续 switchToSession 命中缓存快路径，
     // 不再 rerenderFromMessages，桌面便只看得到手机唤醒后的新内容，历史像是“丢了”。
     // 在首次磁盘 hydration 后先完整重建展示层，流式增量随后照常追加；
-    // buf.busy 时上方已提前返回，不会覆盖正在流式生成的实时 chatItems。
+    // buf.busy 时验收窗口已提前返回，不会覆盖正在流式生成的实时 chatItems。
     runSyncOnSession(sid, function () {
       resetPendingAssistant();
       rerenderFromMessages();
@@ -916,7 +917,6 @@ function interruptedDisplayRange(item) { return pinvouSharedtauriSessionsN47342(
 
   // eslint-disable-next-line sonarjs/cognitive-complexity -- legacy view/state aggregator; splitting needs a dedicated design (complexity measured on the merged port, not a regression introduced by this branch)
   async function switchToSessionInternal(id, preserveScheduledRunContext, errorScope, options) {
-    try {
     const requestToken = ++sessionSwitchRequestToken;
     const forceDurableLoad = !!(options && options.forceDurableLoad);
     const hydrateLiveSession = !!(options && options.hydrateLiveSession);
@@ -1064,7 +1064,6 @@ function interruptedDisplayRange(item) { return pinvouSharedtauriSessionsN47342(
     if (requestToken !== sessionSwitchRequestToken || state.activeSessionId !== saved.metadata.id) return false;
     reconcileArtifacts(id); // 对账磁盘产物(修重启/跟踪遗漏导致的面板缺文件)
     return true;
-    } catch (e) { console.error('[DBG switchToSessionInternal]', e && e.message, '| id=', id, '| typeof sessionStates=', typeof sessionStates, '| sessionStates[id]=', sessionStates ? String(sessionStates[id]) : 'N/A'); console.error(e && e.stack || e); return false; }
   }
 
 async function switchToSession(id) { return pinvouSharedtauriSessions().switchToSession(id); }

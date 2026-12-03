@@ -1069,8 +1069,6 @@ function ConversationTurnView({
               <AssistantMessageActions
                 resolveText={() => assistantResponseText(turn)}
                 copy={c}
-                sessionId={sessionId}
-                turnId={turn.lifecycleKnown ? turn.id : null}
                 onRetry={retryHandler}
               />
             )}
