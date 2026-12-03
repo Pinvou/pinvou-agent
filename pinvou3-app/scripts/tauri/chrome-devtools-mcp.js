@@ -212,6 +212,9 @@ function run(cmd, args, { cwd, inherit = false, input, env } = {}) {
   return result;
 }
 
+// Known limitation vs. the curl it replaced: node:https ignores HTTPS_PROXY-style
+// environment variables unless an agent is configured, so proxied hosts must reach
+// registry.npmjs.org directly (allowed hosts can be granted at the proxy instead).
 function requestHttps(url, { get = https.get, timeoutMs = DOWNLOAD_TIMEOUT_MS, signal } = {}) {
   const parsed = new URL(url);
   if (parsed.protocol !== "https:") {
