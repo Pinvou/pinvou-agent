@@ -60,6 +60,11 @@ function boot(platform) {
     window, localStorage, console: { warn() {}, error() {}, log() {} }, setTimeout, clearTimeout,
     setInterval: () => 0, clearInterval() {},
     document: { readyState: 'loading', addEventListener() {} }, navigator: {}, URL, URLSearchParams,
+    // Capture trick: this method closes over the Node realm, so its inner
+    // `structuredClone` resolves to the host global (no recursion). Bridge
+    // code inside the VM calls the sandboxed method; `state` then holds the
+    // exact live object the bridge handed to structuredClone (see
+    // snapshotState in platform/web/bridge.js).
     structuredClone(value) { state = value; return structuredClone(value); },
   });
   vm.runInContext(source('shared/bridge-shared-helpers.js'), context);

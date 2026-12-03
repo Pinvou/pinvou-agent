@@ -1172,7 +1172,7 @@ assert.match(
   /\.pet-character-slot\s*>\s*\.pet-resize-grip\s*\{[\s\S]{0,140}?right:\s*6px;[\s\S]{0,80}?bottom:\s*0;/,
   'the grip should sit inside the transparent frame padding near the visible character edge',
 );
-assert.match(cssCode, /opacity:\s*0/);
+assert.match(cssCode, /\.pet-resize-grip\s*\{[^}]*?opacity:\s*0/);
 assert.match(cssCode, /\.pet-root:hover\s+\.pet-resize-grip/);
 assert.match(
   cssCode,
