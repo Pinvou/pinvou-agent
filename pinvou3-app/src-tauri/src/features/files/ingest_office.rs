@@ -216,7 +216,13 @@ fn spreadsheet_text_from_bytes(
             Ok(r) => r,
             // calamine 0.37 turns some malformed cells (e.g. boolean text
             // other than 0/1/true/false) into a whole-range read error;
-            // keep the remaining sheets, but never drop one silently.
+            // calamine 0.39 additionally refuses a whole sheet when any cell
+            // row overflows its bounds ("row number overflow" — the
+            // RUSTSEC-2026-0628 hardening), where 0.38 still extracted the
+            // well-formed cells. Recovering those cells would mean
+            // re-implementing XLSX cell parsing against hostile input, so a
+            // rejected sheet is skipped loudly instead; keep the remaining
+            // sheets, but never drop one silently.
             Err(error) => {
                 log::warn!("spreadsheet sheet {name} skipped: {error}");
                 continue;
@@ -426,6 +432,27 @@ mod tests {
         let bytes = super::super::spreadsheet_structure::distant_formula_fixture();
         let txt = spreadsheet_text_from_bytes(&bytes, true).expect("ingest 应安全完成");
         assert!(txt.contains("## 工作表：Map"), "值路径不受守卫影响");
+        assert!(
+            !txt.contains("### 工作表公式"),
+            "超限公式的注记应整段跳过: {txt}"
+        );
+    }
+
+    #[test]
+    fn overflow_row_sheet_is_skipped_without_panic() {
+        // calamine 0.38 语义:值路径只按真实单元格取值,守卫拦住公式路径的
+        // PB 级稠密物化——本测试当时断言"值保留、公式整段跳过"。
+        // calamine 0.39(RUSTSEC-2026-0628 加固)对含溢出行号的整张表直接报
+        // "row number overflow" 拒读,值路径随守卫语义改为整表跳过(带
+        // warn,不静默)。新契约:ingest 必须安全完成、不得产出半张表的
+        // 值或任何公式注记、也不得伪造该表内容。正常表格的值抽取仍由
+        // spreadsheet_extracts_all_sheets 覆盖。
+        let bytes = super::super::spreadsheet_structure::overflow_row_fixture();
+        let txt = spreadsheet_text_from_bytes(&bytes, true).expect("ingest 应安全完成");
+        assert!(
+            !txt.contains("## 工作表：Map"),
+            "0.39 对溢出行号的整表拒读,不得有半表输出: {txt}"
+        );
         assert!(
             !txt.contains("### 工作表公式"),
             "超限公式的注记应整段跳过: {txt}"

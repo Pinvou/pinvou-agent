@@ -561,7 +561,10 @@ fn xlsx_fixture(files: &[(&str, &str)]) -> Vec<u8> {
 const TEST_CONTENT_TYPES: &str = r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/></Types>"#;
 
 #[cfg(test)]
-pub(super) fn distant_formula_fixture() -> Vec<u8> {
+fn formula_span_fixture(last_row: u32) -> Vec<u8> {
+    let worksheet = format!(
+        r#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><f>SUM(1)</f><v>1</v></c></row><row r="{last_row}"><c r="XFD{last_row}"><f>SUM(1)</f></c></row></sheetData></worksheet>"#
+    );
     xlsx_fixture(&[
         ("[Content_Types].xml", TEST_CONTENT_TYPES),
         (
@@ -576,16 +579,26 @@ pub(super) fn distant_formula_fixture() -> Vec<u8> {
             "xl/_rels/workbook.xml.rels",
             r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#,
         ),
-        // 值全部聚在 A1，一个对角公式格把公式格张成撑到整表极限：
-        // 守卫若被移除，calamine 的稠密物化会请求 16384 × 1048576 × 24 字节，
-        // 必须被守卫拦截。极值取 Excel 规范上限行列（XFD1048576）——calamine
-        // 0.39 的值读取在 u32::MAX 行上会 RowNumberOverflow（行界 +1 溢出），
-        // 规范外的坐标进不了 0.39 的读取域，极限改取读取域内的真实最大。
-        (
-            "xl/worksheets/sheet1.xml",
-            r#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><f>SUM(1)</f><v>1</v></c></row><row r="1048576"><c r="XFD1048576"><f>SUM(1)</f></c></row></sheetData></worksheet>"#,
-        ),
+        ("xl/worksheets/sheet1.xml", &worksheet),
     ])
+}
+
+#[cfg(test)]
+pub(super) fn distant_formula_fixture() -> Vec<u8> {
+    // 值全部聚在 A1，一个对角公式格把公式格张成撑到整表极限：
+    // 守卫若被移除，calamine 的稠密物化会请求 16384 × 1048576 × 24 字节，
+    // 必须被守卫拦截。极值取 Excel 规范上限行列（XFD1048576）——calamine
+    // 0.39 的值读取在 u32::MAX 行上会 RowNumberOverflow（行界 +1 溢出），
+    // 规范外的坐标进不了 0.39 的读取域，极限改取读取域内的真实最大。
+    formula_span_fixture(1_048_576)
+}
+
+#[cfg(test)]
+pub(super) fn overflow_row_fixture() -> Vec<u8> {
+    // calamine 0.39（RUSTSEC-2026-0628 加固）对溢出行号的整张表直接
+    // "row number overflow" 拒读——值路径随之整表跳过（见 ingest_office
+    // 的 overflow_row_sheet_is_skipped_without_panic）。
+    formula_span_fixture(u32::MAX)
 }
 
 #[cfg(test)]
