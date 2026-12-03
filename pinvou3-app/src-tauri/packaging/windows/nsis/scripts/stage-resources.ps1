@@ -158,7 +158,7 @@ if ($ValidateOnly) {
     # ~2 MB MaxJsonLength; a large staged inventory fails there before any
     # schema check. Name the real cause instead of surfacing the raw
     # serializer error.
-    throw "NSIS staging manifest.json could not be parsed ($($_.Exception.Message)). Windows PowerShell 5.1's JSON parser fails once the document exceeds ~2 MB; shrink the staged inventory or run this step under PowerShell 7."
+    throw "NSIS staging manifest.json could not be parsed ($($_.Exception.Message)). Windows PowerShell 5.1's JSON parser fails once the document exceeds ~2 MB; shrink the staged inventory, or run this step manually under PowerShell 7 (every shipped pipeline entry point spawns Windows PowerShell 5.1)."
   }
   if ([int]$manifest.schemaVersion -ne 3) {
     throw "NSIS staging manifest schema is outdated. Run 'npm run build:nsis:stage' again."
@@ -315,7 +315,7 @@ try {
 } catch {
   # Same 5.1 JavaScriptSerializer cap as the -ValidateOnly parser: name the
   # real cause when a large staged inventory outgrows the serializer.
-  throw "NSIS staging manifest.json could not be serialized ($($_.Exception.Message)). Windows PowerShell 5.1's JSON serializer fails once the document exceeds ~2 MB; shrink the staged inventory or run this step under PowerShell 7."
+  throw "NSIS staging manifest.json could not be serialized ($($_.Exception.Message)). Windows PowerShell 5.1's JSON serializer fails once the document exceeds ~2 MB; shrink the staged inventory, or run this step manually under PowerShell 7 (every shipped pipeline entry point spawns Windows PowerShell 5.1)."
 }
 Write-Utf8WithoutBom -Path $manifestPath -Content $manifestJson
 
