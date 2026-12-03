@@ -1,0 +1,84 @@
+// pet_asset_validation_gate.test.mjs
+// 2026-12-01 corpus port follow-up (round-3 review M6): the corpus pinned only
+// the npm wiring of `validate-pet-assets` (test_suite_contract), never the gate
+// rules themselves — a weakened rule (e.g. a dropped dimension check) passed
+// every node:test and the validator's own good-asset run. This suite feeds the
+// validator a throwaway copy of the real asset tree with deliberately
+// corrupted WebP dimensions and asserts the gate fails closed.
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+
+const here = path.dirname(new URL(import.meta.url).pathname);
+const appRoot = path.resolve(here, '..');
+const validatorPath = path.join(appRoot, 'scripts', 'validate-pet-assets.mjs');
+const realAssetRoot = path.join(appRoot, 'src', 'assets', 'pet');
+
+// Minimal RIFF/WEBP/VP8X container: the validator only parses the chunk
+// headers (webpDimensions reads the VP8X canvas fields), so a synthetic
+// header is enough to exercise the dimension gates without shipping image
+// data.
+function vp8xWebp(width, height) {
+  const buffer = Buffer.alloc(30);
+  buffer.write('RIFF', 0, 'ascii');
+  buffer.writeUInt32LE(22, 4); // RIFF payload size = file size - 8
+  buffer.write('WEBP', 8, 'ascii');
+  buffer.write('VP8X', 12, 'ascii');
+  buffer.writeUInt32LE(10, 16); // VP8X chunk payload size
+  buffer.writeUInt8(0, 20); // flags: no exotic EXIF/XMP/alpha legs
+  buffer.writeUIntLE(width - 1, 24, 3);
+  buffer.writeUIntLE(height - 1, 27, 3);
+  return buffer;
+}
+
+function stageAssetTree(t) {
+  const base = process.env.PINVOU_CI_FIXTURE_ROOT || os.tmpdir();
+  const root = fs.mkdtempSync(path.join(base, 'pinvou-pet-gate-'));
+  t.after(() => {
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  });
+  const assetRoot = path.join(root, 'pet');
+  fs.cpSync(realAssetRoot, assetRoot, { recursive: true });
+  return { root, assetRoot };
+}
+
+function runValidator(assetRoot) {
+  return spawnSync(process.execPath, [validatorPath], {
+    encoding: 'utf8',
+    env: { ...process.env, PINVOU_PET_ASSET_ROOT: assetRoot },
+  });
+}
+
+test('a faithful asset-tree copy still passes the gate (harness control)', (t) => {
+  const { assetRoot } = stageAssetTree(t);
+  const result = runValidator(assetRoot);
+  assert.equal(result.status, 0, `faithful copy must pass: ${result.stderr}`);
+  assert.match(result.stdout, /pet asset validation passed/);
+});
+
+test('a cover below the 192x208 spec must fail the gate', (t) => {
+  const { assetRoot } = stageAssetTree(t);
+  fs.writeFileSync(path.join(assetRoot, 'lingling', 'cover.webp'), vp8xWebp(192, 207));
+  const result = runValidator(assetRoot);
+  assert.equal(result.status, 1, 'a short cover must fail closed');
+  assert.match(result.stderr, /lingling cover must be 192x208, got 192x207/);
+});
+
+test('a cover above the 192x208 spec must fail the gate too', (t) => {
+  const { assetRoot } = stageAssetTree(t);
+  fs.writeFileSync(path.join(assetRoot, 'langlang', 'cover.webp'), vp8xWebp(193, 208));
+  const result = runValidator(assetRoot);
+  assert.equal(result.status, 1, 'an oversized cover must fail closed');
+  assert.match(result.stderr, /langlang cover must be 192x208, got 193x208/);
+});
+
+test('an atlas off its spriteVersion layout must fail the gate', (t) => {
+  const { assetRoot } = stageAssetTree(t);
+  fs.writeFileSync(path.join(assetRoot, 'lingling', 'spritesheet.webp'), vp8xWebp(1536, 100));
+  const result = runValidator(assetRoot);
+  assert.equal(result.status, 1, 'a wrong-layout atlas must fail closed');
+  assert.match(result.stderr, /lingling v\d+ atlas must be 1536x\d+, got 1536x100/);
+});
