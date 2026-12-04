@@ -30,7 +30,6 @@ import { fileURLToPath } from 'node:url';
 import { mapMarkdownReloadResult } from '../src/features/artifacts/markdown-reload-result.mjs';
 import {
   discardMarkdownDraft,
-  peekMarkdownDraftRecord,
   peekRestorableMarkdownDraft,
   rememberMarkdownDraft,
 } from '../src/features/artifacts/markdown-draft-cache.mjs';
@@ -65,12 +64,13 @@ test('stale reload keeps the banner untouched', () => {
 test('draft cache records keep the text with the disk baseline', () => {
   discardMarkdownDraft('/tmp/pinvou-test/a.md');
   rememberMarkdownDraft('/tmp/pinvou-test/a.md', '草稿内容', '磁盘基线');
-  assert.deepEqual(peekMarkdownDraftRecord('/tmp/pinvou-test/a.md'), {
-    text: '草稿内容',
-    baseline: '磁盘基线',
-  });
+  // peekMarkdownDraftRecord 已被上游收回模块私有（round-4 卫生；公开面只剩
+  // peekRestorableMarkdownDraft）：记录的 {text, baseline} 配对语义改经公开
+  // 面钉——基线一致时逐字恢复草稿文本，即记录同时保住了 text 与 baseline；
+  // discard 后公开面回落 undefined，即记录确被清除。
+  assert.equal(peekRestorableMarkdownDraft('/tmp/pinvou-test/a.md', '磁盘基线'), '草稿内容');
   discardMarkdownDraft('/tmp/pinvou-test/a.md');
-  assert.equal(peekMarkdownDraftRecord('/tmp/pinvou-test/a.md'), undefined);
+  assert.equal(peekRestorableMarkdownDraft('/tmp/pinvou-test/a.md', '磁盘基线'), undefined);
 });
 
 test('an emptied draft survives the round trip and is distinct from no draft', () => {
@@ -89,7 +89,6 @@ test('a draft is dropped when the disk changed while the panel was closed', () =
   rememberMarkdownDraft(path, '旧草稿', '旧磁盘基线');
   // 面板关闭期间外部更新把磁盘推进到新内容：旧草稿不得复活，记录被清除。
   assert.equal(peekRestorableMarkdownDraft(path, '外部更新的新磁盘'), undefined);
-  assert.equal(peekMarkdownDraftRecord(path), undefined);
   discardMarkdownDraft(path);
 });
 

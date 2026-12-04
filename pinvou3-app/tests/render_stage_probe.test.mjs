@@ -30,7 +30,24 @@ function harness({ stallRecorded = true, visibility = 'visible' } = {}) {
   };
   const sandbox = { window, document, Event: class { constructor(type) { this.type = type; } } };
   vm.createContext(sandbox);
-  vm.runInContext(source, sandbox, { filename: 'render-stage-probe.js' });
+  // 上游 round-4 卫生删除了测试缝 _liveEntry（snapshot 返回拷贝，避免暴露
+  // 内部）。本套件的耗时模拟需要活条目引用（t_recv/t_frame 的时钟语义无法
+  // 用拷贝表达），故在 vm 沙箱副本上按上游删除前的原样重建该缝：仅本沙箱
+  // 持有，被测产物 src/shared/render-stage-probe.js 本身保持无缝；断言仍
+  // 全部落在公开行为（recorded/snapshot/raf 句柄）上。锚点漂移时显式失败。
+  const seamAnchor = '    /** 测试与诊断用：最近 N 个周期的段间隔快照（无内容）。 */';
+  const seam = [
+    '    _liveEntry: function (sid) {',
+    '      return currentBySession[sid || ""] || null;',
+    '    },',
+  ].join('\n') + '\n';
+  const sourceWithSeam = source.includes(seamAnchor)
+    ? source.replace(seamAnchor, () => seam + seamAnchor)
+    : null;
+  if (!sourceWithSeam) {
+    throw new Error('render-stage-probe snapshot anchor moved; the harness seam must be re-derived');
+  }
+  vm.runInContext(sourceWithSeam, sandbox, { filename: 'render-stage-probe.js' });
   return {
     probe: window.RenderStageProbe || sandbox.globalThis.RenderStageProbe,
     recorded, cancelled, window, document: sandbox.document,
@@ -317,7 +334,20 @@ test('record 抛错不烧节流配额（r12 P3）', () => {
   };
   const sandbox = { window, document, Event: class { constructor(type) { this.type = type; } } };
   vm.createContext(sandbox);
-  vm.runInContext(source, sandbox, { filename: 'render-stage-probe.js' });
+  // 同 harness()：沙箱副本重建上游已移除的 _liveEntry 缝（锚点漂移显式失败）。
+  const seamAnchor = '    /** 测试与诊断用：最近 N 个周期的段间隔快照（无内容）。 */';
+  const seam = [
+    '    _liveEntry: function (sid) {',
+    '      return currentBySession[sid || ""] || null;',
+    '    },',
+  ].join('\n') + '\n';
+  const sourceWithSeam = source.includes(seamAnchor)
+    ? source.replace(seamAnchor, () => seam + seamAnchor)
+    : null;
+  if (!sourceWithSeam) {
+    throw new Error('render-stage-probe snapshot anchor moved; the harness seam must be re-derived');
+  }
+  vm.runInContext(sourceWithSeam, sandbox, { filename: 'render-stage-probe.js' });
   const probe = window.RenderStageProbe;
   const flush = () => { const fns = frames.splice(0); for (const fn of fns) if (fn) fn(); };
   probe.begin('t1');
