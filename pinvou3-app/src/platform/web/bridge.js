@@ -1359,8 +1359,7 @@ function rollbackScheduledOpenActivation(snapshot) { return pinvouSharedweb().ro
     const auxPersonaEvents = await loadPersonaEventsForSession(sid);
     const auxPinvouReviews = await loadPinvouReviewsForSession(sid);
     const auxPinvouSceneEvents = await syncPinvouSceneEventsForSession(sid);
-    let auxTurnTimeline = [];
-    try { auxTurnTimeline = await invoke("get_session_timeline", { sessionId: sid }) || []; } catch { auxTurnTimeline = []; }
+    const auxTurnTimeline = (await invoke("get_session_timeline", { sessionId: sid }).catch(() => [])) || [];
     // 最后一次 await 之后的正式验收：辅助窗口内开轮/已收尾/转前台的，超窗口
     // 旧结果不得落盘或置 loadedFromDisk；已收尾(正文计数不落后磁盘快照)的按
     // 首读早退同一口径跳过 hydration。
