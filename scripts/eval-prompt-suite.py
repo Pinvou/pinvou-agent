@@ -8,6 +8,10 @@ stay in the private output directory; results.jsonl contains safe measurements.
 
 import argparse
 import ast
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows dev hosts only
+    fcntl = None
 import hashlib
 import importlib.util
 import json
@@ -78,96 +82,67 @@ def load_receipts(path, expected_revision=None):
 def acquire_output_lock(output):
     """同一输出目录的并发双实例会双耗真实模型调用并产出重复 receipt key
     （manifest 等值检查只拦不同协议，拦不住同协议并发；下游 summarize 会
-    响亮拒绝，但模型花费已经发生）。O_EXCL 独占锁：存活持有者 → 拒绝；
-    崩溃残留（PID 已死）→ 按 (dev, ino) 身份校验后接管。并发接管窗口以
-    身份校验关闭：探活与接管删除之间另一个接管者可能已删旧锁并创建新
-    锁，无身份校验的 unlink 会删掉对方的新锁、双方各持一把（评审 P2 双
-    持）；获锁写入后再校验路径仍指向自己的 inode，被顶掉即放弃重试。
-    正常退出由 run() 的 finally 释放（release 只删除仍署名当前进程的锁，
-    不误删顶替者的新锁）；崩溃残留由下一次运行按死 PID 接管。"""
+    响亮拒绝，但模型花费已经发生）。
+
+    所有权由内核 flock 仲裁（round-4 评审）：存活持有者 → 立即拒绝；崩溃
+    持有者 → 内核随进程退出自动释放，下一次运行瞬间接管并改写署名。此前的
+    O_EXCL + unlink 接管形态里，"探活→删除→重建" 三步不是原子的：签名
+    探活把存活持有者误判为死（PID 复用/签名陈旧）时，接管者会删掉对方的
+    锁并与之双持（round-4 评审确定性复现）；身份复核只能缩小窗口，关不住
+    它。flock 把仲裁下沉到内核，窗口不存在。
+
+    署名文件故意常驻（release 不 unlink）：解锁后 unlink 会把锁劈成两个
+    inode——等在旧 inode 上的等待者获得旧锁，新来者在新文件上获得新锁，
+    双方各持一把，正是本锁要防的双持。陈旧署名只是诊断信息，所有权只看
+    flock。无 fcntl 的平台（Windows 开发机）退化为 O_EXCL 创建、存在即
+    拒绝的失败关闭形态：没有接管，也不假装窗口已关闭。正常退出由 run()
+    的 finally 释放（只解锁本进程持有的 fd）。"""
     lock = Path(output) / "run.lock"
-    unreadable_reads = 0
-    while True:
+    if fcntl is None:
+        # 无 flock 平台：失败关闭，不接管（round-4 评审）。
         try:
             fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
         except FileExistsError:
-            observed = _lock_identity(lock)
-            if observed is None:
-                continue  # 锁刚被并发接管者取走 → 重探
-            try:
-                pid_text = lock.read_text(encoding="utf-8").split(":", 1)[0]
-            except (OSError, ValueError):
-                # 非 UTF-8 损坏锁与 OSError 同走重探/升级路径（释放侧已按
-                # (ValueError, OSError) 处理；获取侧此前漏了 ValueError，
-                # 损坏字节会以裸 UnicodeDecodeError 逃逸）。
-                pid_text = ""
-            # isdecimal 与 int() 的可转换集一致：isdigit 会放过 '²' 等
-            # 非 ASCII 数字令 int() 在本 try 外抛 ValueError（round-g P3）。
-            if pid_text.isdecimal() and int(pid_text) > 0:
-                pid = int(pid_text)
-            elif unreadable_reads < 4:
-                # O_EXCL 创建与署名写入非原子：并发读者可能读到空/半截署名。
-                # 短暂重探而非立即致命，避免把接管竞态误报为锁损坏
-                # （round-f 复审 P3）；连续多次仍不可读才升级为人工介入。
-                unreadable_reads += 1
-                time.sleep(0.05)
-                continue
-            else:
-                raise RuntimeError(
-                    f"unreadable run lock {lock}; its owner may still be writing the pid "
-                    f"signature — remove it after confirming no evaluation is active")
-            try:
-                os.kill(pid, 0)
-            except ProcessLookupError:
-                # 身份复核必须同时覆盖 inode 与署名 PID：同目录 unlink 后
-                # 立即重建常会复用刚释放的 inode 号（tmpfs 实测相同 ino），
-                # 仅比对 (dev, ino) 拦不住；而并发接管者必然署自己的 PID。
-                try:
-                    current = int(lock.read_text(encoding="utf-8").split(":", 1)[0])
-                except (ValueError, OSError):
-                    current = None
-                if current != pid or _lock_identity(lock) != observed:
-                    continue  # 已被另一接管者顶替：其新锁不可删除
-                try:
-                    os.unlink(lock)
-                except FileNotFoundError:
-                    pass
-                continue
-            except OSError:
-                pass  # 进程存在但不可信号（权限）→ 按存活处理
             raise RuntimeError(
-                f"another evaluation run holds {lock} (pid {pid}); stop it or "
-                "remove the lock after confirming it is dead")
-        else:
-            identity = (os.fstat(fd).st_dev, os.fstat(fd).st_ino)
-            with os.fdopen(fd, "w") as handle:
-                handle.write(f"{os.getpid()}:{int(time.time())}\n")
-            if _lock_identity(lock) != identity:
-                continue  # 写入期间被并发接管者顶掉：放弃这把锁重试
-            return lock
-
-
-def _lock_identity(path):
+                f"another evaluation run holds {lock} (no flock on this platform; "
+                "remove the lock after confirming it is dead)")
+        with os.fdopen(fd, "w") as handle:
+            handle.write(f"{os.getpid()}:{int(time.time())}\n")
+        return lock
+    fd = os.open(lock, os.O_RDWR | os.O_CREAT, 0o600)
     try:
-        st = os.stat(path)
-    except OSError:
-        return None
-    return (st.st_dev, st.st_ino)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        try:
+            holder = f" (pid {lock.read_text(encoding='utf-8').split(':', 1)[0]})"
+        except (OSError, ValueError):
+            holder = " (holder signature unreadable)"
+        os.close(fd)
+        raise RuntimeError(
+            f"another evaluation run holds {lock}{holder}; stop it or "
+            "remove the lock after confirming it is dead")
+    os.ftruncate(fd, 0)
+    os.write(fd, f"{os.getpid()}:{int(time.time())}\n".encode("utf-8"))
+    _HELD_LOCKS[lock] = fd
+    return lock
+
+
+# 本进程当前持有的 run.lock fd。release 只解锁这里登记的 fd——锁的所有权
+# 在内核 flock 上，不碰别人（或其他进程）的锁文件。
+_HELD_LOCKS: dict[Path, int] = {}
 
 
 def release_output_lock(lock):
-    # 仅当锁内容仍署名当前进程时才删除：获锁后文件若被并发接管者顶替
-    # （竞态的最后一环），无条件 unlink 会拆掉对方的新锁（评审 P2）。
-    try:
-        pid = int(Path(lock).read_text(encoding="utf-8").split(":", 1)[0])
-    except (ValueError, OSError):
-        return
-    if pid != os.getpid():
+    # 解锁并关闭本进程持有的 fd；署名文件常驻（见 acquire 的 docstring：
+    # 解锁后 unlink 会把锁劈成两个 inode，重新引入双持）。未登记的路径
+    # 是别人的锁——不动。
+    fd = _HELD_LOCKS.pop(Path(lock), None)
+    if fd is None:
         return
     try:
-        os.unlink(lock)
-    except FileNotFoundError:
-        pass
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
 
 
 def run_trusted(argv, **kwargs):
