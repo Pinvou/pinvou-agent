@@ -37,6 +37,15 @@ SCANNED_PATHS = (
 )
 FRONTEND_SUFFIXES = {".html", ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx"}
 ROOT_MODULE = "<root>"
+# Detection rules deliberately retired from this scanner. Removing a rule
+# (and its baseline entries) otherwise leaves no trace in either compare
+# mode: the ratchet iterates only candidate rules and plain compare only
+# sees the union of measured and baseline keys, so a wholesale rule removal
+# silently unmonitored the debt the baseline had legalized (round-4 review
+# MAJOR-1, probe-verified). A retirement must land the rule name here in
+# the same reviewed change that drops it — renames included (retire the old
+# name; the new name legalizes through the normal measured-ceiling path).
+RETIRED_DETECTION_RULES: frozenset[str] = frozenset()
 def normalize(path: Path, root: Path) -> str:
     return path.resolve().relative_to(root.resolve()).as_posix()
 
@@ -1275,6 +1284,12 @@ def compare(current: dict, baseline: dict) -> tuple[list[str], list[str]]:
         )
         failures.extend(rule_failures)
         progress.extend(rule_progress)
+    removed_rules = sorted(set(baseline_rules) - set(current_rules) - RETIRED_DETECTION_RULES)
+    if removed_rules:
+        failures.append(
+            "detection rule removed from the scanner without retirement: "
+            + ", ".join(removed_rules)
+        )
     current_cycles = current.get("rust_feature_cycles", [])
     baseline_cycles = baseline.get("rust_feature_cycles", [])
     current_sets = [set(cycle) for cycle in current_cycles]
@@ -1321,6 +1336,18 @@ def compare_baseline_ratchet(
         return failures
     previous_rules = previous.get("rules", {})
     measured_rules = (previous_state or {}).get("rules", {})
+    # The previous baseline file is the only capability anchor here — the
+    # target re-measurement runs under the same (candidate) scanner, so a
+    # rule dropped from the scanner is invisible to it. Fail closed unless
+    # the removal is explicitly retired (round-4 review MAJOR-1).
+    removed_rules = sorted(
+        set(previous_rules) - set(candidate.get("rules", {})) - RETIRED_DETECTION_RULES
+    )
+    if removed_rules:
+        failures.append(
+            "baseline ratchet: detection rule removed from the scanner without "
+            "retirement: " + ", ".join(removed_rules)
+        )
     for rule, candidate_counts in candidate.get("rules", {}).items():
         previous_counts = previous_rules.get(rule, {})
         state_counts = measured_rules.get(rule, {})
