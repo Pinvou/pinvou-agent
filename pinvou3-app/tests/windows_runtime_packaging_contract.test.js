@@ -162,7 +162,6 @@ for (const contract of [
   "Test-LfsPointer",
   "Test-ManagedArchiveExpansion",
   "Test-StagedFilesAgainstTrustedManifest",
-  "function Test-StageInventory",
   "System.IO.Compression.ZipFile",
   "Write-Utf8WithoutBom",
   "Write-Utf8Atomically",

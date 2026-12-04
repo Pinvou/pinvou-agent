@@ -725,7 +725,10 @@ function hasStoredCredential(record) {
         const probedContext = Number(result.context_window_tokens);
         const probedOutput = Number(result.max_output_tokens);
         let filled = false;
-        if (!latestFieldsRef.current.contextWindow && Number.isFinite(probedContext) && probedContext > 0) { setContextWindow(String(probedContext)); filled = true; }
+        // 探测回填视同手动编辑(2026-12-04 round-4 m-6)：不置 touched 的话
+        // doSave 仍带 preserve_context_window_tokens=true，后端会用旧记录的
+        // 空值覆盖提交——绿色"已从端点回填"提示与实际落库不一致。
+        if (!latestFieldsRef.current.contextWindow && Number.isFinite(probedContext) && probedContext > 0) { setContextWindow(String(probedContext)); setContextWindowTouched(true); filled = true; }
         if (!latestFieldsRef.current.maxOutput && Number.isFinite(probedOutput) && probedOutput > 0) { setMaxOutput(String(probedOutput)); filled = true; }
         if (filled) setFilledFromEndpoint(true);
       }
@@ -1014,7 +1017,9 @@ function hasStoredCredential(record) {
       const credentialState = initial.credential_state || (initial.has_secret ? 'configured' : 'missing');
       const hasSavedKey = hasStoredCredential(initial);
       const hasUsableApiKey = isLocalPreset || noAuthActive || hasSavedKey || !!apiKey.trim();
-      const canSave = !!(saveName && model.trim() && baseUrl.trim() && hasUsableApiKey);
+      // 端口草稿非法(未通过 blur 提交)时禁止保存：否则字段显示被拒草稿、
+      // 落库的却是旧端口，红字提示又随弹窗关闭消失(round-4 m-18)。
+      const canSave = !!(saveName && model.trim() && baseUrl.trim() && hasUsableApiKey) && !baseUrlPortError;
       async function toggleApiKeyVisibility() {
         const nextVisible = !showKey;
         if (nextVisible && hasSavedKey && !apiKey.trim() && credentialState !== 'env_override' && initial.id && bridge.models.revealModelApiKey) {
@@ -1275,7 +1280,12 @@ function hasStoredCredential(record) {
           // 会残留不在 K3 档位表内的 off，界面无高亮且保存仍写旧值；与 applyCatalogItem 一致。
           setReasoningEffort(reasoningEffortForModelSwitch({ preset, model: nextModel, vendor, base_url: baseUrl }));
           // Explicit model switches also reset the manual context window and the output cap so neither leaks across models (same reset discipline as applyCatalogItem).
+          // The reset must mark the field touched: an untouched clear keeps
+          // preserve_context_window_tokens=true on save and the backend then
+          // restores the OLD record's window onto the newly selected model —
+          // exactly the cross-model leak this reset exists to prevent (round-4 M-C).
           setContextWindow('');
+          setContextWindowTouched(true);
           setMaxOutput('');
           setFilledFromEndpoint(false);
           // 与 applyCatalogItem 一致:未手动改过档位时按新条目的视觉能力标注预填。
@@ -1790,7 +1800,9 @@ function hasStoredCredential(record) {
                       />
                     </div>
                   </div>
-                  {!noAuthActive && keyRevealError && <div className="px-1 mt-1.5 text-[12px] leading-4 text-[#FF3B30]">{keyRevealError}</div>}
+                  {/* keyRevealError 只挂在密钥字段所在的分区：云目录模型在上方
+                      分区、自定义/本地模型在下方分区——本分区(推理档位)没有
+                      密钥字段，重复渲染会让同一条错误连排三遍(round-4 m-17)。 */}
                 </section>
               )}
               {showConfigFields && (
@@ -1897,7 +1909,7 @@ function hasStoredCredential(record) {
                       )}
                     </>
                   )}
-                  {keyRevealError && <div className="px-1 mt-1.5 text-[12px] leading-4 text-[#FF3B30]">{keyRevealError}</div>}
+                  {(isLocalPreset || customModel) && keyRevealError && <div className="px-1 mt-1.5 text-[12px] leading-4 text-[#FF3B30]">{keyRevealError}</div>}
                 </section>
               )}
               {renderImageInputSection()}
@@ -2021,7 +2033,7 @@ function hasStoredCredential(record) {
       );
     };
     /** @param {{ checked: boolean, onChange: (checked: boolean) => void, disabled?: boolean, ariaLabel?: string }} props - Switch state. */
-    const IOSSwitch = ({ checked, onChange, disabled, ariaLabel }) => <Toggle checked={checked} onChange={onChange} disabled={disabled} aria-label={ariaLabel} size="md" />;
+    const IOSSwitch = ({ checked, onChange, disabled, 'aria-label': ariaLabel }) => <Toggle checked={checked} onChange={onChange} disabled={disabled} aria-label={ariaLabel} size="md" />;
     /** @param {{ id: string, icon: import('react').ReactNode, label: string, dot?: boolean, active: boolean, onSelect: (id: string) => void }} props - Sidebar section entry. */
     const SectionButton = ({ id, icon, label, dot, active, onSelect }) => (
       <button

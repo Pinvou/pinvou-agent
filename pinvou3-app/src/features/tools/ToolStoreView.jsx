@@ -543,9 +543,10 @@ const withUiTimeout = (promise, timeoutMs, fallbackResult) => {
           conn.stopTick();
           // 失败收尾只释放自己的槽位:异步期间 busyId 可能已易主(同 releaseBusy 纪律)。
           setBusyId(busy => releaseBusy(busy, cfg.key));
-          conn.setFlow(f => applyConnectorFailure(f, e, stage));
           // Same null guard as the listeners: a rejection landing after the card
           // was closed (cancel during ensureCli/begin) must not fabricate one.
+          // (round-4 m-5: the unguarded duplicate above this guard fabricated an
+          // error card from null and made the guard dead code — removed.)
           conn.setFlow(f => (f ? applyConnectorFailure(f, e, stage) : f));
         }
       };

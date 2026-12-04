@@ -541,7 +541,11 @@ for (const [domain, files] of Object.entries(protocolSources)) {
 // the A form (rename_session expectedTitle CAS arg per D1b, second
 // compact_now call site — open Rust lib.rs registers compact_now; the
 // official-side remoteProxy/controlledTasks state-key registrations stay stripped).
-const expectedSharedBaseHash = '80d0ae9f7aa678060195913afd1a604dc308daf72f6ecb202ca8e1f3a7fb4a42';
+// Recomputed for the round-4 fixwave: the stale shared persistMessagesFor
+// duplicate (header drift, superseded by the T4 lane bodies) was deleted —
+// its save_session_artifacts + rename_session call sites leave the shared
+// base; both live lane bodies keep them.
+const expectedSharedBaseHash = 'd63d332cafab1bc3c0a94ca3cb3f519cd8bdfe073a49941f933176a9e362cc84';
 const sharedBaseSource = fs.readFileSync(path.join(root, 'src', 'shared', 'bridge-shared-helpers.js'), 'utf8');
 const sharedBaseSignatures = [
   ...extractCalls(sharedBaseSource, 'invoke').map(call => `shared/bridge-shared-helpers.js:invoke:${call}`),

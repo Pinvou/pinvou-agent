@@ -185,8 +185,8 @@
   }
 
   // r12 P2-4：滞留打标条目的有界收口。原实现只打标不收尾——条目滞留到该
-  // sid 下次 begin 或窗口隐藏，currentBySession 对环形淘汰免疫（_liveEntry
-  // 仍取到同引用），后台终态/被弃会话的未派发条目无界滞留。此处按派发章
+  // sid 下次 begin 或窗口隐藏，currentBySession 对环形淘汰免疫（内部引用
+  // 仍取到同条目），后台终态/被弃会话的未派发条目无界滞留。此处按派发章
   // 同款的 5s 新鲜度上界扫尾：**先标后章**（r7 P2-2）不受影响——后台预览腿
   // 打标后 ~16-32ms 内的合法补章远早于上界；只有等不来章的滞留条目被收走。
   // 挂在 begin（探针最高频入口）上摊销，任何会话的后续活动都会清其它 sid
@@ -310,13 +310,6 @@
         // 删除后全套件绿），随防御性代码删除。
         entry.rafHandle = window.requestAnimationFrame(markFrame(entry));
       }
-    },
-    /**
-     * 测试专用：取指定 session 当前未完结的活条目引用（模拟耗时用）。
-     *  生产代码不得调用——snapshot() 返回的是拷贝，正是为了不暴露内部。
-     */
-    _liveEntry: function (sid) {
-      return currentBySession[sid || ""] || null;
     },
     /** 测试与诊断用：最近 N 个周期的段间隔快照（无内容）。 */
     snapshot: function () {
