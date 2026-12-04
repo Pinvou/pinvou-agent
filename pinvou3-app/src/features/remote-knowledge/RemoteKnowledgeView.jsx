@@ -95,6 +95,7 @@ function NoticeBanner({ notice, onClose, role, owner = false, closeLabel }) {
   if (!notice) return null;
   const error = notice.type === 'error';
   return (
+    // biome-ignore lint/a11y/noStaticElementInteractions: backdrop click-to-close layer; the keyboard path is handled by the dialog's top-right close button
     <div
       role={role || (error ? 'alert' : 'status')}
       className={`flex items-start gap-2 rounded-xl border px-3.5 py-3 text-[13px] ${error ? 'border-[#d63a3a]/20 bg-[#d63a3a]/[0.08] text-[#b72f2f] dark:text-[#ff8a80]' : 'border-[#18a957]/20 bg-[#18a957]/[0.08] text-[#0F7A40] dark:text-[#7DD3A8]'}`}
@@ -119,7 +120,6 @@ function OverlayDialog({
   children,
 }) {
   const dialog = (
-    // biome-ignore lint/a11y/noStaticElementInteractions: backdrop click-to-close layer; the keyboard path is handled by the dialog's top-right close button
     <div
       className="fixed inset-0 z-[80] flex items-center justify-center bg-[#17181b]/35 p-4 backdrop-blur-[2px] animate-in fade-in duration-150 motion-reduce:animate-none"
       onMouseDown={() => { if (!closeDisabled) onClose(); }}
@@ -322,6 +322,7 @@ function RemoteKnowledgeView({ t, localEmbedSupported }) {
     else setNotice(feedback);
   }
 
+  /* eslint-disable react-hooks/immutability, react-hooks/exhaustive-deps -- existing structure: download polling is only rebuilt when download state flips; adding loadConnections would cause cyclic rebuilds */
   useEffect(() => {
     if (!isTauriAvailable()) return;
     let disposed = false;
@@ -343,7 +344,6 @@ function RemoteKnowledgeView({ t, localEmbedSupported }) {
     };
   }, []);
 
-  /* eslint-disable react-hooks/immutability, react-hooks/exhaustive-deps -- existing structure: download polling is only rebuilt when download state flips; adding loadConnections would cause cyclic rebuilds */
   useEffect(() => {
     if (!showOwnerPanel || !ownerModelStatus?.downloading || !selectedServerId) return;
     const serverId = selectedServerId;
@@ -360,7 +360,6 @@ function RemoteKnowledgeView({ t, localEmbedSupported }) {
     }, 2000);
     return () => window.clearInterval(timer);
   }, [showOwnerPanel, ownerModelStatus?.downloading, selectedServerId]);
-  /* eslint-enable react-hooks/immutability, react-hooks/exhaustive-deps */
 
   const closeOwnerPanel = useCallback(() => {
     ownerPanelRequestRef.current += 1;
@@ -628,14 +627,12 @@ function RemoteKnowledgeView({ t, localEmbedSupported }) {
       window.clearInterval(timer);
     };
   }, [isOwner, selectedServerId]);
-  /* eslint-enable react-hooks/set-state-in-effect */
   /* eslint-disable react-hooks/set-state-in-effect -- existing structure: on selected collection/server change, synchronously fetch lists and converge the recycle-bin toggle; run-once semantics */
   useEffect(() => { loadCollections(selectedServerId); }, [loadCollections, selectedServerId]);
   useEffect(() => { loadDocuments(selectedServerId, selectedCollectionId, true); }, [loadDocuments, selectedCollectionId, selectedServerId]);
   useEffect(() => {
     if (selectedConnection && !canManage && includeTrash) setIncludeTrash(false);
   }, [canManage, includeTrash, selectedConnection]);
-  /* eslint-enable react-hooks/set-state-in-effect */
   useEffect(() => {
     if (!showConnector && !showOwnerPanel && !showCollectionCreator && !showPublishDialog && !showUploadDialog && !showRecoveryCode && !showRestoreDialog && !documentToTrash && !confirmation) return;
     const closeOnEscape = event => {
@@ -2262,6 +2259,7 @@ function RemoteKnowledgeView({ t, localEmbedSupported }) {
             {localCollections.length ? (
               <select
                 // biome-ignore lint/a11y/noAutofocus: focus the collection selector as soon as the dialog opens; focus is the selection intent
+                // biome-ignore lint/a11y/noAutofocus: confirmation dialog focuses the cancel button by default; existing protection against accidental dangerous actions
                 autoFocus
                 className={field}
                 value={publishCollectionId}
@@ -2312,10 +2310,10 @@ function RemoteKnowledgeView({ t, localEmbedSupported }) {
                     {item.error && <p className="mt-0.5 truncate text-[11px] text-[#d63a3a] dark:text-[#ff8a80]" title={item.error}>{item.error}</p>}
                   </div>
                   {item.status !== 'queued' && (
-                      <span className={`inline-flex shrink-0 items-center gap-1.5 text-[11.5px] ${['success', 'duplicate'].includes(item.status) ? 'text-[#0F7A40] dark:text-[#7DD3A8]' : ['failed', 'index_failed', 'duplicate_failed'].includes(item.status) ? 'text-[#d63a3a] dark:text-[#ff8a80]' : ['pending_index', 'duplicate_pending'].includes(item.status) ? 'text-[#96600F] dark:text-[#eab66f]' : muted}`}>
+                      <span className={`inline-flex shrink-0 items-center gap-1.5 text-[11.5px] ${['success', 'duplicate'].includes(item.status) ? 'text-[#0F7A40] dark:text-[#7DD3A8]' : ['failed', 'index_failed', 'duplicate_failed'].includes(item.status) ? 'text-[#d63a3a] dark:text-[#ff8a80]' : item.status === 'pending_index' || item.status === 'duplicate_pending' ? 'text-[#96600F] dark:text-[#eab66f]' : muted}`}>
                       {item.status === 'uploading' && <RefreshCw size={13} className="animate-spin" />}
-                      {['success', 'duplicate'].includes(item.status) && <CheckCircle2 size={13} />}
-                      {['failed', 'index_failed', 'duplicate_failed'].includes(item.status) && <AlertTriangle size={13} />}
+                      {(item.status === 'success' || item.status === 'duplicate') && <CheckCircle2 size={13} />}
+                      {(['failed', 'index_failed', 'duplicate_failed'].includes(item.status)) && <AlertTriangle size={13} />}
                       {(item.status === 'pending_index' || item.status === 'duplicate_pending') && !item.pollTimedOut && <RefreshCw size={13} className="animate-spin" />}
                       {(item.status === 'pending_index' || item.status === 'duplicate_pending') && item.pollTimedOut
                         ? (item.status === 'duplicate_pending' ? t.remoteKbUploadExistingStillIndexing : t.remoteKbUploadStillIndexing)
@@ -2353,7 +2351,6 @@ function RemoteKnowledgeView({ t, localEmbedSupported }) {
           >
             <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
               <button
-                // biome-ignore lint/a11y/noAutofocus: confirmation dialog focuses the cancel button by default; existing protection against accidental dangerous actions
                 autoFocus
                 type="button"
                 data-testid={`${confirmation.testId || 'remote-action-confirm'}-cancel`}

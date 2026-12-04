@@ -649,6 +649,7 @@
       || "";
   }
 
+
   // Extract the provider name from the error text itself. When friendly
   // notices are rebuilt for historical turns (after restart/session
   // switch), the bridge state's currentSessionModelId is the *current*
@@ -707,7 +708,8 @@
     // A provider signal in the error text wins over the label derived by
     // the caller from the *current* model config (on historical rebuilds
     // the current model differs from the one that failed).
-    const provider = providerLabelFromErrorText(raw, language)
+    const errorProvider = providerLabelFromErrorText(raw, language);
+    const provider = errorProvider
       || options.providerLabel
       || providerLabelFrom(options.provider, language)
       || defaultProviderLabel(language);
@@ -725,12 +727,13 @@
       unknown: ["unknownTitle", "unknownMessage", true],
     }[classified.kind] || ["unknownTitle", "unknownMessage", true];
     let message = textFor(language, key[1], provider);
+    const title = textFor(language, key[0], provider);
     const stopPhrase = stopPhraseFor(language, options.terminal !== false);
     message = message.split("{stop}").join(stopPhrase);
     return {
       kind: classified.kind,
       providerLabel: provider,
-      title: textFor(language, key[0], provider),
+      title,
       message,
       retryable: key[2],
       technicalDetail,

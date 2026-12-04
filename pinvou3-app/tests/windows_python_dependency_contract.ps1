@@ -219,21 +219,27 @@ try {
   $stagingRoot = Join-Path $stagingParent $stageId
   # $stageManifestPath was derived from the real $stagingRoot at dot-source
   # time; re-point it into the fixture so the reuse check stays hermetic and
-  # always exercises the inventory branch.
+  # always exercises the stage-manifest/stagedFiles branch.
   $stageManifestPath = Join-Path $stagingRoot ".stage-manifest.json"
   $generatedConfigPath = Join-Path $stagingParent "tauri.generated.conf.json"
   $runtimeDescriptorPath = Join-Path $stagingParent "runtime-descriptor.json"
+  # Mirror the production staged layout: the expanded components plus the
+  # payload-retained VC++ redistributable the runtime descriptor requires.
   New-Item -ItemType Directory -Path (Join-Path $stagingRoot "expanded\python") -Force | Out-Null
-  New-Item -ItemType Directory -Path (Join-Path $stagingRoot "expanded\vc_redist") -Force | Out-Null
+  New-Item -ItemType Directory -Path (Join-Path $stagingRoot "payload\vc_redist") -Force | Out-Null
   [System.IO.File]::WriteAllText((Join-Path $stagingRoot "expanded\python\python.exe"), "fixture")
-  [System.IO.File]::WriteAllText((Join-Path $stagingRoot "expanded\vc_redist\VC_redist.x64.exe"), "fixture")
-  Write-Utf8WithoutBom -Path (Join-Path $stagingRoot ".verified-stage.json") -Content (Get-StageInventoryContent -StageRoot $stagingRoot)
-  Write-Utf8WithoutBom -Path (Join-Path $stagingRoot ".verified-lock") -Content (Get-VerificationMarkerContent)
+  [System.IO.File]::WriteAllText((Join-Path $stagingRoot "payload\vc_redist\VC_redist.x64.exe"), "fixture")
+  # Mirror the production publication order: write the stage manifest from the
+  # real tree, bind its digest into the verification marker, then derive the
+  # trusted stagedFiles snapshot the reuse check verifies against.
+  Write-StageManifest -Root $stagingRoot | Out-Null
+  Write-Utf8WithoutBom -Path (Join-Path $stagingRoot ".verified-lock") -Content (Get-VerificationMarkerContent -StageManifestSha256 (Get-Sha256 -Path $stageManifestPath))
+  $stageFixtureManifest = [pscustomobject]@{ stagedFiles = @(Get-StagedRelativeFiles -Root $stagingRoot) }
   Write-TauriOverlay -StageId $stageId
-  Write-RuntimeDescriptor -Manifest ([pscustomobject]@{}) -StageId $stageId
+  Write-RuntimeDescriptor -Manifest $stageFixtureManifest -StageId $stageId
 
-  Assert-True -Condition (Test-VerifiedStageReusable -Manifest ([pscustomobject]@{}) -PythonDependencyProbe { param($PythonRoot) $true }) -Message "verified-stage fixture must be reusable before dependency probe failure injection"
-  Assert-True -Condition (-not (Test-VerifiedStageReusable -Manifest ([pscustomobject]@{}) -PythonDependencyProbe { param($PythonRoot) $false })) -Message "verified-stage reuse must reject a failed Python dependency probe"
+  Assert-True -Condition (Test-VerifiedStageReusable -Manifest $stageFixtureManifest -PythonDependencyProbe { param($PythonRoot) $true }) -Message "verified-stage fixture must be reusable before dependency probe failure injection"
+  Assert-True -Condition (-not (Test-VerifiedStageReusable -Manifest $stageFixtureManifest -PythonDependencyProbe { param($PythonRoot) $false })) -Message "verified-stage reuse must reject a failed Python dependency probe"
 } finally {
   $stageId = $savedStageId
   $stagingParent = $savedStagingParent

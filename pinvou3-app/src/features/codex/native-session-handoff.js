@@ -64,3 +64,22 @@ export async function finalizePreparedSessionCreation({
   // the error so the caller can rebind session-scoped operation state before reporting it.
   return { id: sessionId, info, activated: true, preparationError };
 }
+
+// Code owns its session/draft reference; an in-flight refresh for another session
+// cannot supply a reference for the newly active one.
+export function resolveNativeModelRef({ activeId, controlsSessionId, controlsModelRef, draftModelRef, handoffModelRef }) {
+  if (activeId && controlsSessionId === activeId) return controlsModelRef || null;
+  if (activeId) return handoffModelRef || null;
+  return draftModelRef || null;
+}
+
+// LOCAL_CONFIG selections use the public set_session_model host command. The
+// closed-source account-platform selection arm is not part of the open bridge;
+// any other ref source is rejected.
+export async function persistNativeSessionModelRef(invoke, sessionId, ref) {
+  if (!sessionId || !ref) throw new Error('Invalid session model selection');
+  if (ref.source === 'LOCAL_CONFIG' && typeof ref.saved_model_id === 'string' && ref.saved_model_id.trim()) {
+    return invoke('set_session_model', { sessionId, modelId: ref.saved_model_id });
+  }
+  throw new Error('Invalid session model selection');
+}

@@ -72,9 +72,10 @@ use crate::platform::paths;
 /// cleanup), while `restore_plugin` holds import_lock across `install_upload`
 /// → TRANSACTION (round-21 minor 4: `import_plugin_package` in plugin_import.rs
 /// is a second import_lock → TRANSACTION crossing of the same shape; round-32
-/// minor 4 adds a third, same-direction crossing in this PR — extraction.rs's
-/// retired-tool cleanup holds import_lock(id) across its residue
-/// `uninstall(id)`, so the family is no longer exclusively pre-existing). A
+/// minor 4 adds a third, same-direction crossing — the boot retired-tool
+/// sweep (runtime_bundle/platform/extraction.rs, under the marketplace write
+/// flock) holds import_lock(id) across its residue
+/// `uninstall_leased(id)`, so the family is no longer exclusively pre-existing). A
 /// theoretical same-instance inversion exists at their cross (review R14
 /// minor): pack X sits in the recycle bin while also being a declared
 /// companion of a tool being uninstalled — cleanup's `uninstall(X)` waits on
@@ -698,6 +699,15 @@ pub use crate::features::marketplace::scope::{
     save_disabled_bundles_for, save_disabled_bundles_for_with_toggled_ids, save_hidden_bundles_for,
     sync_deny_all_scopes_after_install, unavailable_bundles_for,
 };
+// 兼容旧名（原「连接器开关」调用方）：语义已收敛为包 id，旧名仅作别名过渡。
+// `load_disabled_connectors` 指向的 plain 快捷读在 scope.rs 已随 517 收敛为
+// test-only（生产无调用方），该别名同步 test-only；`save_disabled_bundles`
+// 同为 plain 快捷写（写入一律走 `save_disabled_bundles_for` 显式给 scope），
+// 随实现一并 cfg(test)，别名同步 test-only。
+#[cfg(test)]
+pub use crate::features::marketplace::scope::load_disabled_bundles as load_disabled_connectors;
+#[cfg(test)]
+pub use crate::features::marketplace::scope::save_disabled_bundles as save_disabled_connectors;
 // The bare grant/revoke/refresh writers stay crate-internal: every connect
 // consent write must reach them through `deny_first_register_connector` /
 // `deny_first_register_connector_refresh` (owner-claim refusal + ledger gate
@@ -984,6 +994,20 @@ pub struct MarketplaceManager<S: CredentialStore = SystemCredentialStore> {
     /// 已安装工具列表文件 (~/.pinvou3/marketplace/installed.json)
     pub(super) installed_file: PathBuf,
     pub(super) credential_store: S,
+}
+
+fn tool_operation_lock(tool_id: &str) -> std::sync::Arc<std::sync::Mutex<()>> {
+    static LOCKS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::BTreeMap<String, std::sync::Arc<std::sync::Mutex<()>>>>,
+    > = std::sync::OnceLock::new();
+    let locks = LOCKS.get_or_init(|| std::sync::Mutex::new(std::collections::BTreeMap::new()));
+    let mut locks = locks
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    locks
+        .entry(tool_id.to_string())
+        .or_insert_with(|| std::sync::Arc::new(std::sync::Mutex::new(())))
+        .clone()
 }
 
 /// Withdraw a builtin CLI connector's materialized pack dir during uninstall.
@@ -1437,6 +1461,10 @@ impl<S: CredentialStore> MarketplaceManager<S> {
         tool_id: &str,
         user_config: &std::collections::HashMap<String, String>,
     ) -> Result<(), String> {
+        let operation_lock = tool_operation_lock(tool_id);
+        let _operation = operation_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         self.install_inner(tool_id, user_config, store::BundleSource::Preset, None)
     }
 
@@ -1447,6 +1475,29 @@ impl<S: CredentialStore> MarketplaceManager<S> {
     /// 不能依赖调用方事后补写（补写仅 log::warn，失败会让 source 停在 Preset，
     /// 下次卸载误删用户唯一副本 —— 四轮评审 BLOCKER 1）。
     pub(crate) fn install_upload(
+        &self,
+        tool_id: &str,
+        source: store::BundleSource,
+    ) -> Result<(), String> {
+        let operation_lock = tool_operation_lock(tool_id);
+        let _operation = operation_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.install_inner(tool_id, &std::collections::HashMap::new(), source, None)
+    }
+
+    /// Install for a caller that already holds the GLOBAL write flock (the
+    /// import pipeline's zip critical section and the recycle restore). Taking
+    /// the per-id operation lock here would invert against install's
+    /// `op → txn` order: a concurrent install of the same id holds `op(id)`
+    /// and blocks in its `MarketplaceWriteTxn` on `LOCK_SECTION` — which this
+    /// call's outer flock holds — while we block on `op(id)`: permanent,
+    /// process-global wedge (the same shape the startup sweep leg fixes in
+    /// `uninstall_leased_under_global_flock`). Under the global flock every
+    /// `op(id)` holder is by construction parked at its own transaction
+    /// acquire until we finish, so the per-id lock is redundant as well as
+    /// unsafe here.
+    pub(crate) fn install_upload_under_global_flock(
         &self,
         tool_id: &str,
         source: store::BundleSource,
@@ -1671,12 +1722,47 @@ impl<S: CredentialStore> MarketplaceManager<S> {
     /// The uninstall body without the cross-process landing lease. Callers
     /// that already hold the lease for `tool_id` (the startup retired-tool
     /// sweep) call this directly — the lease is an flock, so re-acquiring it
-    /// on a fresh fd from the same process would self-block.
+    /// on a fresh fd from the same process would self-block. The sweep also
+    /// holds the global write flock, so the per-id operation lock is skipped
+    /// (see `uninstall_leased_under_global_flock`).
     pub(crate) fn uninstall_leased(&self, tool_id: &str) -> Result<bool, String> {
-        self.uninstall_leased_with_upload_preflight(tool_id, || Ok(()))
+        self.uninstall_leased_under_global_flock(tool_id, || Ok(()))
     }
 
     fn uninstall_leased_with_upload_preflight<G>(
+        &self,
+        tool_id: &str,
+        upload_preflight: impl FnOnce() -> Result<G, String>,
+    ) -> Result<bool, String> {
+        // Official 增补：同 id 进程内操作锁（与 install/install_upload 同口径）。
+        // 放在 landing lease 之后取，保持与导入管线一致的
+        // lease → operation lock → transaction lock 加锁顺序，
+        // 避免与「先 lease 再 operation lock」的导入路径形成 ABBA 死锁。
+        let operation_lock = tool_operation_lock(tool_id);
+        let _operation = operation_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.uninstall_inner(tool_id, upload_preflight)
+    }
+
+    /// Uninstall for a caller that already holds the GLOBAL write flock (the
+    /// startup retired-tool sweep). Taking the per-id operation lock here
+    /// would invert against install's `op → txn` order: a concurrent install
+    /// of the same id holds `op(id)` and blocks in its `MarketplaceWriteTxn`
+    /// on `LOCK_SECTION` — which this call's outer flock holds — while we
+    /// block on `op(id)`: permanent, process-global wedge. Under the global
+    /// flock every `op(id)` holder is by construction parked at its own
+    /// transaction acquire until we finish, so the per-id lock is redundant
+    /// as well as unsafe here.
+    fn uninstall_leased_under_global_flock<G>(
+        &self,
+        tool_id: &str,
+        upload_preflight: impl FnOnce() -> Result<G, String>,
+    ) -> Result<bool, String> {
+        self.uninstall_inner(tool_id, upload_preflight)
+    }
+
+    fn uninstall_inner<G>(
         &self,
         tool_id: &str,
         upload_preflight: impl FnOnce() -> Result<G, String>,
@@ -3445,10 +3531,14 @@ pub(crate) mod tests {
     /// platform: POSIX spellings ("/x/w.py") are rooted but not absolute on
     /// Windows (no drive prefix), so `dead_local_entry_target` would correctly
     /// never judge them and every dead-target rebuild pin would no-op there.
-    /// Derived from the temp dir, so it is absolute everywhere, and the
+    /// Derived from the isolated test home (`with_temp_home` swaps
+    /// `PINVOU3_HOME` to a fresh temp dir wiped at the start of every case),
+    /// so the path is absolute everywhere AND isolated: it is per-process
+    /// (`pinvou3-mkt-test-{pid}`) and cannot collide with concurrent runs or
+    /// leak state across tests the way a fixed shared-temp path would. The
     /// reserved directory component keeps the target nonexistent.
     fn dead_target_fixture(file_name: &str) -> String {
-        std::env::temp_dir()
+        paths::pinvou3_home()
             .join("pinvou3-reconcile-dead-target")
             .join(file_name)
             .to_string_lossy()
@@ -3457,15 +3547,17 @@ pub(crate) mod tests {
 
     #[test]
     fn reconcile_dead_target_fixture_is_absolute_and_never_exists() {
-        let dead = dead_target_fixture("w.py");
-        assert!(
-            Path::new(&dead).is_absolute(),
-            "the fixture must be an absolute dead-target candidate on every platform: {dead}"
-        );
-        assert!(
-            !Path::new(&dead).exists(),
-            "the fixture must stay nonexistent for the dead-target judgment: {dead}"
-        );
+        with_temp_home(|| {
+            let dead = dead_target_fixture("w.py");
+            assert!(
+                Path::new(&dead).is_absolute(),
+                "the fixture must be an absolute dead-target candidate on every platform: {dead}"
+            );
+            assert!(
+                !Path::new(&dead).exists(),
+                "the fixture must stay nonexistent for the dead-target judgment: {dead}"
+            );
+        });
     }
 
     /// Shared tail of the reconcile tests: a converged reconcile reports no

@@ -5,23 +5,15 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import react from '@vitejs/plugin-react';
-import * as puppeteer from 'puppeteer-core';
-import { createServer } from 'vite';
+import * as puppeteer from './helpers/puppeteer-fixture.mjs';
+import { createServer } from './helpers/vite-fixture.mjs';
+import { findBrowserExecutable } from './helpers/browser-executable.mjs';
 
 const appRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const chrome = process.env.CHROME || [
-  '/snap/bin/chromium',
-  '/usr/bin/chromium',
-  '/usr/bin/chromium-browser',
-  '/usr/bin/google-chrome',
-  '/usr/bin/google-chrome-stable',
-  '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-  'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
-  'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
-].find(candidate => fs.existsSync(candidate));
+const chrome = findBrowserExecutable();
 
 if (!chrome) {
-  console.error('SKIP: chromium/chrome not found; set env CHROME=/path/to/chromium');
+  console.error('SKIP: 未找到 chromium/chrome，可用 env CHROME=/path/to/chromium 指定');
   process.exit(2);
 }
 
@@ -139,7 +131,15 @@ try {
 
   console.log('conversation timeline virtualization smoke passed', JSON.stringify({ longTimeline, completionMigration }));
 } finally {
-  await browser?.close().catch(() => {});
-  await server?.close().catch(() => {});
-  fs.rmSync(profile, { recursive: true, force: true });
+  // Teardown legs are independent: one rejecting close must not skip the
+  // rest (leaking the chrome profile) or replace the original failure with
+  // a secondary stack.
+  const teardownErrors = [];
+  if (browser) { try { await browser.close(); } catch (error) { teardownErrors.push(error); } }
+  if (server) { try { await server.close(); } catch (error) { teardownErrors.push(error); } }
+  try { fs.rmSync(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch (error) { teardownErrors.push(error); }
+  if (teardownErrors.length > 0 && process.exitCode !== 1) {
+    console.error('FAIL (fixture teardown):', teardownErrors[0]?.stack || teardownErrors[0]);
+    process.exitCode = 1;
+  }
 }

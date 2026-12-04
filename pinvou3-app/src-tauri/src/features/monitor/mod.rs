@@ -91,6 +91,8 @@ pub struct RamSnapshot {
     pub swap_used_kib: u64,
 }
 
+/// 当前主机内存快照。
+///
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct AppSnapshot {
     pub pinvou3_version: &'static str,

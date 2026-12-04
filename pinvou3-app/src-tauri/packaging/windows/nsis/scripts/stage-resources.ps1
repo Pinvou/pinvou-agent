@@ -43,7 +43,7 @@ function Write-Utf8WithoutBom {
   [System.IO.File]::WriteAllText($Path, $Content, $encoding)
 }
 
-function Get-StagedRelativeFiles {
+function Get-NsisStagedRelativeFiles {
   if (-not (Test-Path -LiteralPath $stagingResourcesRoot -PathType Container)) {
     return @()
   }
@@ -111,7 +111,7 @@ function New-StagingInstallerHooksContent {
   $generatedLines.Add("")
   $generatedLines.Add("!macro PINVOU_UNINSTALL_STAGED_RESOURCES")
 
-  foreach ($relativeFile in Get-StagedRelativeFiles) {
+  foreach ($relativeFile in Get-NsisStagedRelativeFiles) {
     $targetPath = ConvertTo-NsisQuotedLiteral -Value $relativeFile.Replace('/', '\')
     $generatedLines.Add(('  Delete /REBOOTOK "$INSTDIR\{0}"' -f $targetPath))
   }
@@ -151,15 +151,27 @@ if ($ValidateOnly) {
   }
 
   $manifestJson = [System.IO.File]::ReadAllText($manifestPath, [System.Text.Encoding]::UTF8)
-  $manifest = ConvertFrom-Json -InputObject $manifestJson
-  if ([int]$manifest.schemaVersion -ne 2) {
+  try {
+    $manifest = ConvertFrom-Json -InputObject $manifestJson
+  } catch {
+    # Windows PowerShell 5.1's JSON cmdlets cap at JavaScriptSerializer's
+    # ~2 MB MaxJsonLength; a large staged inventory fails there before any
+    # schema check. Name the real cause instead of surfacing the raw
+    # serializer error.
+    throw "NSIS staging manifest.json could not be parsed ($($_.Exception.Message)). Windows PowerShell 5.1's JSON parser fails once the document exceeds ~2 MB; shrink the staged inventory or run this step under PowerShell 7."
+  }
+  if ([int]$manifest.schemaVersion -ne 3) {
     throw "NSIS staging manifest schema is outdated. Run 'npm run build:nsis:stage' again."
   }
   if ([string]$manifest.installerHooks -ne "target/release/nsis-stage/installer-hooks.nsh") {
     throw "NSIS staging manifest does not reference the generated installer hooks."
   }
   $expectedFiles = @($manifest.files | Sort-Object)
-  $actualFiles = @(Get-StagedRelativeFiles)
+  $mappedFiles = @($manifest.mappings | ForEach-Object { @($_.files) } | Sort-Object)
+  if (@($mappedFiles).Count -ne @($expectedFiles).Count -or @(Compare-Object -CaseSensitive -ReferenceObject $expectedFiles -DifferenceObject $mappedFiles).Count -ne 0) {
+    throw "NSIS staging mapping inventory does not exactly cover the staged file set."
+  }
+  $actualFiles = @(Get-NsisStagedRelativeFiles)
   $difference = @(Compare-Object -ReferenceObject $expectedFiles -DifferenceObject $actualFiles)
   if ($difference.Count -ne 0) {
     $preview = ($difference | Select-Object -First 10 | ForEach-Object { "$($_.SideIndicator) $($_.InputObject)" }) -join "; "
@@ -242,8 +254,13 @@ foreach ($property in $resourceProperties) {
   Assert-ChildPath -Root $stagingResourcesRoot -Path $destinationPath
 
   if (Test-Path -LiteralPath $sourcePath -PathType Container) {
+    $sourcePrefix = $sourcePath.TrimEnd('\') + '\'
+    $mappingFiles = @(Get-ChildItem -LiteralPath $sourcePath -Recurse -File -Force | ForEach-Object {
+      [string]::Join('/', (@($destinationSpec.Trim('/'), $_.FullName.Substring($sourcePrefix.Length).Replace('\', '/')) | Where-Object { $_ }))
+    } | Sort-Object)
     Copy-DirectoryContents -Source $sourcePath -Destination $destinationPath
   } else {
+    $mappingFiles = @($destinationSpec.Replace('\', '/').Trim('/'))
     $destinationParent = Split-Path -Parent $destinationPath
     New-Item -ItemType Directory -Path $destinationParent -Force | Out-Null
     Copy-Item -LiteralPath $sourcePath -Destination $destinationPath -Force
@@ -255,10 +272,11 @@ foreach ($property in $resourceProperties) {
   $mappingManifest += [ordered]@{
     source = $sourceSpec
     destination = $destinationSpec
+    files = $mappingFiles
   }
 }
 
-$stagedFiles = @(Get-StagedRelativeFiles)
+$stagedFiles = @(Get-NsisStagedRelativeFiles)
 $stagedBytes = Get-StagedResourceBytes
 
 $stagingInstallerHooks = New-StagingInstallerHooksContent -StagedResourceBytes $stagedBytes
@@ -276,8 +294,13 @@ $stagingConfig = [ordered]@{
 }
 Write-Utf8WithoutBom -Path $stagingConfigPath -Content ($stagingConfig | ConvertTo-Json -Depth 8)
 
+$mappedStagedFiles = @($mappingManifest | ForEach-Object { @($_.files) } | Sort-Object)
+if ($mappedStagedFiles.Count -ne $stagedFiles.Count -or @(Compare-Object -CaseSensitive -ReferenceObject $stagedFiles -DifferenceObject $mappedStagedFiles).Count -ne 0) {
+  throw "NSIS resource mappings must exactly cover every staged file."
+}
+
 $manifest = [ordered]@{
-  schemaVersion = 2
+  schemaVersion = 3
   generatedAtUtc = [DateTime]::UtcNow.ToString("o")
   appVersion = [string]$config.version
   mainBinary = "target/release/pinvou3-tauri.exe"
@@ -287,7 +310,14 @@ $manifest = [ordered]@{
   mappings = $mappingManifest
   files = $stagedFiles
 }
-Write-Utf8WithoutBom -Path $manifestPath -Content ($manifest | ConvertTo-Json -Depth 8)
+try {
+  $manifestJson = $manifest | ConvertTo-Json -Depth 8
+} catch {
+  # Same 5.1 JavaScriptSerializer cap as the -ValidateOnly parser: name the
+  # real cause when a large staged inventory outgrows the serializer.
+  throw "NSIS staging manifest.json could not be serialized ($($_.Exception.Message)). Windows PowerShell 5.1's JSON serializer fails once the document exceeds ~2 MB; shrink the staged inventory or run this step under PowerShell 7."
+}
+Write-Utf8WithoutBom -Path $manifestPath -Content $manifestJson
 
 Write-Host ("Collected NSIS resources: {0} files ({1:N2} MiB)" -f $stagedFiles.Count, ($stagedBytes / 1MB))
 Write-Host "Staging directory: $stagingRoot"

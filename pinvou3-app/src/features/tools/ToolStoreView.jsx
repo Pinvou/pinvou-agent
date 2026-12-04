@@ -13,10 +13,10 @@ import { uninstallErrorCopy } from './uninstall-logic.js';
 import { MAX_SKILL_ZIP_BYTES, pickSkillDrop, fileToBase64 } from './skill-import-logic.js';
 import { invokeTauri, isTauriAvailable, tauriEvents } from '../../platform/tauri/client.js';
 import { can } from '../../shared/platform.js';
+import { applyConnectorFailure, CONNECT_CONSENT_SYNC_FAILURE_MARKER, CONNECT_GRANT_COMMIT_FAILURE_MARKER, CONSENT_SYNC_FAILURE_MARKER, connectorErrorCopy, connectorFailure, connectorUiStep, localizeConnectorAlert, releaseBusy } from './connector-ui-state.js';
 import { isImeComposing } from '../../shared/ime-guard.mjs';
 import { pathBasename } from '../../shared/path-utils.js';
 import { companionPackageMap } from '../../shared/companion-packages.js';
-import { applyConnectorFailure, CONNECT_CONSENT_SYNC_FAILURE_MARKER, CONNECT_GRANT_COMMIT_FAILURE_MARKER, CONSENT_SYNC_FAILURE_MARKER, connectorErrorCopy, connectorFailure, connectorUiStep } from './connector-ui-state.js';
 
 // 10 分钟:等待的是人完成浏览器 OAuth(2FA、慢邮箱登录、跨设备取码都可能
 // 超过旧值 90s)。后端本地回调等待自身有 300s 上限,到时后端先显式失败;
@@ -30,19 +30,15 @@ const OAUTH_UI_TIMEOUT_MS = 600_000;
 const MAX_REPORTED_TOOLS = 8;
 const MAX_REPORTED_TOOL_NAME_CHARS = 64;
 
-// 释放共享忙碌槽位：只释放属于自己的那次操作。
-// 连接器的完成/失败事件是**异步**送达的，期间用户完全可能已经收起了本连接器的
-// 登录弹窗（收起不取消后台流程）并发起了另一个工具操作，此时 busyId 已经易主。
-// 无条件 `setBusyId(null)` 会把别人未完成的忙碌态一并抹掉：按钮只按
-// `busyId === tool.backendId` 判断禁用，于是正在跑的安装/卸载/导入会提前放闸，
-// 可以被重复触发。
-// 用法：`setBusyId(current => releaseBusy(current, cfg.key))`。
-// 全文件的清空都必须走 releaseBusy（禁止裸 `setBusyId(null)`，由
-// connector_busy_release_contract 全文件钉住）；各操作入口以 busyRef 闸门
-// 拒绝重叠启动，防止 setBusyId(id) 覆盖他人槽位。
-const releaseBusy = (busyId, toolId) => (busyId === toolId ? null : busyId);
-
 const canStartExternalAuth = () => can('oauth') && can('externalAuth');
+
+// 配置尝试的操作令牌（写进 attempt 元数据，供日志/追踪对齐一次配置流程）。
+// 生成口径与 shared/chunked-file-upload.js、shared/authority-sync-diagnostics.js
+// 的前缀令牌一致：前缀 + 时间戳(base36) + 随机尾。只在事件回调里调用，不在渲染期。
+// eslint-disable-next-line sonarjs/pseudo-random -- not security-sensitive: attempt token, uniqueness only (same as reconnect backoff jitter)
+const createBehaviorToken = (prefix) => prefix + '_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2);
+
+
 
 // Log connector failures by code and step only: raw backend errors can carry
 // URLs, device codes or account details that do not belong in the console.
@@ -139,11 +135,10 @@ const TsToolIcon = ({ tool, className = '', imageClassName = 'h-8 w-8', fallback
   const Icon = tool.icon;
   const isFullTileLogo = tool.logoSrc && FULL_TILE_LOGOS.has(tool.logoSrc);
   const cropTileLogo = tool.logoSrc && CROPPED_TILE_LOGOS.has(tool.logoSrc);
-  const logoBg = tool.logoSrc ? (isFullTileLogo ? 'bg-transparent' : 'bg-white dark:bg-white') : '';
-  const logoFg = tool.logoSrc ? 'text-slate-900' : `${tool.color} text-white`;
-  const logoBox = tool.logoSrc ? `${logoBg} ${logoFg}` : `${tool.color} text-white`;
+  const logoBg = isFullTileLogo ? 'bg-transparent' : 'bg-white dark:bg-white';
+  const logoShell = tool.logoSrc ? `${logoBg} text-slate-900` : `${tool.color} text-white`;
   return (
-    <div className={`relative flex items-center justify-center overflow-hidden ${logoBox} ${className}`}>
+    <div className={`relative flex items-center justify-center overflow-hidden ${logoShell} ${className}`}>
       {tool.logoSrc ? (
         <img
           src={tool.logoSrc}
@@ -159,11 +154,13 @@ const TsToolIcon = ({ tool, className = '', imageClassName = 'h-8 w-8', fallback
   );
 };
 
-// The message is overridden by the call site (storeCopy.oauthBrowserTimeout); no default is set here.
 const oauthUiTimeoutResult = (serverName) => ({
   status: 'timeout',
+  message: '',
   server_name: serverName,
 });
+
+const oauthServerNameForTool = (tool) => tool?.oauthServerName || tool?.serverName || null;
 
 const withUiTimeout = (promise, timeoutMs, fallbackResult) => {
   let timeoutId = null;
@@ -189,8 +186,9 @@ const withUiTimeout = (promise, timeoutMs, fallbackResult) => {
     // Stable empty array/object defaults: inline [] and {} are new references on every render, which makes memoized children re-render repeatedly.
     const EMPTY_STEPS = [];
     const EMPTY_COPY = {};
+    const EMPTY_ERRORS = {};
     const NOOP = () => {};
-    const FeishuFlowCard = ({ flow, onRetry, onCancel, name = '', twoStep = true, browserAuth = false, steps = EMPTY_STEPS, copy = EMPTY_COPY, errors = EMPTY_COPY, onBrowserOpenError = NOOP }) => {
+    const FeishuFlowCard = ({ flow, onRetry, onCancel, name = '', twoStep = true, browserAuth = false, steps = EMPTY_STEPS, copy = EMPTY_COPY, errors = EMPTY_ERRORS, onBrowserOpenError = NOOP }) => {
       if (!flow) return null;
       const isErr = flow.phase === 'error';
       return (
@@ -279,7 +277,7 @@ const withUiTimeout = (promise, timeoutMs, fallbackResult) => {
         : (flow.active === 'runtime' ? copy.extract(Math.round(flow.pct || 0)) : copy.connecting));
       return (
         <button type="button" onClick={(e) => { e.stopPropagation(); onClick(); }} title={copy.title} className="shrink-0 flex items-center gap-1.5 pl-1.5 pr-2.5 py-1.5 rounded-full bg-blue-50 dark:bg-blue-500/10 border border-blue-200 dark:border-blue-500/30 text-blue-600 dark:text-blue-300 text-[12px] font-medium">
-          <Spinner size={12} />
+          <Spinner size={12} tone="brand" />
           <span className="tabular-nums whitespace-nowrap">{label}</span>
         </button>
       );
@@ -315,11 +313,11 @@ const withUiTimeout = (promise, timeoutMs, fallbackResult) => {
       listenersReady: false,
       subs: new Set(),
       subscribe(fn) { this.subs.add(fn); return () => { this.subs.delete(fn); }; },
-      setFlow(u) { this.flow = (typeof u === 'function') ? u(this.flow) : u; this.subs.forEach(fn => { try { fn(this.flow); } catch { /* silent: one failing subscriber must not affect the rest of the broadcast */ } }); },
+      setFlow(u) { this.flow = (typeof u === 'function') ? u(this.flow) : u; this.subs.forEach(fn => { try { fn(this.flow); } catch { /* no-op by design; see surrounding context */ } }); },
       // Same broadcast discipline as setFlow: subscribers re-mirror both fields, so a latch-only
       // change (the failure can land after the card was closed, where the flow write null-guards
       // to a no-op) still wakes mounted components.
-      setConsentSyncFailed(v) { this.consentSyncFailed = !!v; this.subs.forEach(fn => { try { fn(this.flow); } catch { /* silent: one failing subscriber must not affect the rest of the broadcast */ } }); },
+      setConsentSyncFailed(v) { this.consentSyncFailed = !!v; this.subs.forEach(fn => { try { fn(this.flow); } catch { /* no-op by design; see surrounding context */ } }); },
       startTick() {
         this.stopTick();
         this.tick = setInterval(() => this.setFlow(f => {
@@ -509,16 +507,14 @@ const withUiTimeout = (promise, timeoutMs, fallbackResult) => {
           conn.setFlow(f => (f ? applyConnectorFailure(f, p, p.phase) : f));
         });
       };
-      // Component-side quartet handlers: deps = { setBusyId, busyRef, detailCopy, ... } (injected from the component closure
-      // at call time, same semantics as the original in-component quartet). busyId is cleared in event callbacks/error branches.
-      const connect = async ({ setBusyId, busyRef, detailCopy }) => {
-        // Single shared busy slot: starting while another operation is in flight
-        // would steal its slot via setBusyId(cfg.key) and re-enable the other
-        // operation's button mid-run, so refuse instead — same discipline as the
-        // component-side handlers. The flow card is non-blocking, so a connect
-        // click while another op (or another connector flow) runs is reachable;
-        // retry reuses this path and inherits the guard.
+      // Component-side quartet handlers: deps are injected from the component closure at call time (same semantics
+      // as the original in-component quartet); busyId is cleared in event callbacks/error branches. The configuration
+      // telemetry hooks (begin/finishToolConfiguration + findLocalizedTool) ride along as optional deps.
+      const connect = async ({ setBusyId, busyRef, detailCopy, beginToolConfiguration: beginCfg, finishToolConfiguration: finishCfg, findLocalizedTool: findTool }) => {
+        // 共享忙碌槽位:另一操作在跑时启动会经 setBusyId(cfg.key) 抢走其槽位、
+        // 令对方按钮中途放闸,故拒绝重叠启动(retry 复用本路径,同获保护)。
         if (busyRef.current) return;
+        if (beginCfg) beginCfg(findTool(cfg.key), 'marketplace');
         setBusyId(cfg.key);
         ensureListeners();
         // Open the flow card (non-blocking dialog): start the "Prepare runtime" step. Written to the cross-view store, it survives switching away.
@@ -542,11 +538,15 @@ const withUiTimeout = (promise, timeoutMs, fallbackResult) => {
           stage = cfg.beginStage;
           await invokeTauri(cfg.commands.begin);
         } catch (e) {
+          if (finishCfg) finishCfg(cfg.key, false);
           reportConnectorFailure(cfg.key, e, stage);
           conn.stopTick();
-          setBusyId((current) => releaseBusy(current, cfg.key));
+          // 失败收尾只释放自己的槽位:异步期间 busyId 可能已易主(同 releaseBusy 纪律)。
+          setBusyId(busy => releaseBusy(busy, cfg.key));
           // Same null guard as the listeners: a rejection landing after the card
           // was closed (cancel during ensureCli/begin) must not fabricate one.
+          // (round-4 m-5: the unguarded duplicate above this guard fabricated an
+          // error card from null and made the guard dead code — removed.)
           conn.setFlow(f => (f ? applyConnectorFailure(f, e, stage) : f));
         }
       };
@@ -554,10 +554,13 @@ const withUiTimeout = (promise, timeoutMs, fallbackResult) => {
       // Deliberately does NOT clear conn.consentSyncFailed: the fail-closed backend outlives the
       // dismissed error card, and the connected banner must keep its title-only fallback until a
       // connect reaches done (review #741 P2 — clearing here re-armed the enabled-by-default claim).
-      const resetFlow = ({ setBusyId }) => {
+      const resetFlow = ({ setBusyId, finishToolConfiguration: finishCfg }) => {
+        if (finishCfg) finishCfg(cfg.key, false);
         conn.stopTick();
         invokeTauri(cfg.commands.cancel).catch(() => {});
-        conn.setFlow(null); setBusyId((current) => releaseBusy(current, cfg.key));
+        conn.setFlow(null);
+        // 收起弹窗只释放自己的槽位:此时用户可能已发起另一个工具操作。
+        setBusyId(busy => releaseBusy(busy, cfg.key));
       };
       const disconnect = async ({ setBusyId, busyRef, storeCopy, detailCopy, loadBackendState, setAlert }) => {
         if (busyRef.current) return;
@@ -573,7 +576,8 @@ const withUiTimeout = (promise, timeoutMs, fallbackResult) => {
           console.error(`${cfg.key} logout failed:`, e);
           setAlert({ visible: true, loading: false, title: detailCopy.actions.operationFailed, isError: true });
         } finally {
-          setBusyId((current) => releaseBusy(current, cfg.key));
+          // 断开收尾只释放自己的槽位:logout 期间别的操作可能已接手 busyId。
+          setBusyId(busy => releaseBusy(busy, cfg.key));
         }
       };
       return { conn, ensureListeners, connect, disconnect, resetFlow };
@@ -641,7 +645,7 @@ const withUiTimeout = (promise, timeoutMs, fallbackResult) => {
     // useSyncExternalStore mirrors the store field into rendering — React re-reads the store on every
     // mount, so a latch that landed while unmounted is picked up by hydration itself instead of a
     // fresh useState(false) re-arming the enabled-by-default banner.
-    const useConnectorFlowSubscription = ({ enabled, conn, ensureListeners, setFlow, detailCopy, setBusyId, loadBackendState, setAlert, doneTitle, toolId, doneSettlesLater }) => {
+    const useConnectorFlowSubscription = ({ enabled, conn, ensureListeners, setFlow, detailCopy, setBusyId, loadBackendState, setAlert, doneTitle, toolId, finishToolConfiguration: finishCfg, doneSettlesLater }) => {
       // The subscription effect runs once per enabled state; the toast copy goes
       // through a latest-ref so a "connected" toast raised after a mid-flow
       // language switch uses the current language, like the failure card does.
@@ -662,7 +666,9 @@ const withUiTimeout = (promise, timeoutMs, fallbackResult) => {
           const ph = flow && flow.phase;
           if (ph !== prevPhase) {
             if (ph === 'done') {
-              setBusyId((current) => releaseBusy(current, toolId));
+              if (finishCfg) finishCfg(toolId, true);
+              // 只释放自己的槽位(见 releaseBusy):完成事件可能晚到,彼时 busyId 已易主。
+              setBusyId(busy => releaseBusy(busy, toolId));
               loadBackendState();
               setAlert({ visible: true, loading: false, title: toastCopyRef.current && toastCopyRef.current.doneTitle, subtitle: doneSettlesLater ? undefined : toastCopyRef.current && toastCopyRef.current.enabledSubtitle, suppressHint: !!doneSettlesLater, isInstall: true, isError: false, toolId });
               // The latch's stale-on-done clear moved to the store's done WRITES (both listener
@@ -676,7 +682,8 @@ const withUiTimeout = (promise, timeoutMs, fallbackResult) => {
               // the awaited branches notify in their own listener paths too, so
               // every notify is settle-ordered and view-independent.
             } else if (ph === 'error') {
-              setBusyId((current) => releaseBusy(current, toolId));
+              if (finishCfg) finishCfg(toolId, false);
+              setBusyId(busy => releaseBusy(busy, toolId));
               // The consent-persist latch is set at the store by the listener that CLASSIFIES the
               // failure — the view may be unmounted here, and the error card may even never have
               // been written (null-guarded). Latching in this mounted callback was the P2 bug.
@@ -709,7 +716,7 @@ const withUiTimeout = (promise, timeoutMs, fallbackResult) => {
     // z-[210]: sharing z-[200] with the QR modal and other body portals would
     // degrade stacking to mount order (the alert only paints on top because it
     // mounts later); one explicit level up keeps the error alert always visible.
-    const TsAlert = ({ alert, onDismiss, onNewChat, onCancelLoading, copy }) => {
+    const TsAlert = ({ alert, theme: _theme, onDismiss, onNewChat, onCancelLoading, copy }) => { // eslint-disable-line no-unused-vars -- theme is kept for the existing props contract
       if (!alert.visible && !alert.loading) return null;
       return (
         <div className="fixed inset-0 z-[210] flex items-center justify-center bg-black/40 p-4 backdrop-blur-sm">
@@ -770,7 +777,7 @@ const withUiTimeout = (promise, timeoutMs, fallbackResult) => {
                     {copy.ok}
                   </button>
                 </div>
-                {!alert.isError && (
+                {!alert.isError && !alert.suppressNewChat && (
                   <div className={`border-t border-slate-200 dark:border-white/10`}>
                     <button type="button"
                       onClick={onNewChat}
@@ -788,7 +795,7 @@ const withUiTimeout = (promise, timeoutMs, fallbackResult) => {
     };
 
     // API Key 配置弹窗（需要 config_fields 的工具安装前弹出）
-    const TsConfigDialog = ({ config, onConfirm, onCancel, copy, onBrowserOpenError = NOOP }) => {
+    const TsConfigDialog = ({ config, onConfirm, onCancel, copy, onOpenError }) => {
       const [values, setValues] = useState({});
       if (!config) return null;
       const fields = config.fields || [];
@@ -811,7 +818,7 @@ const withUiTimeout = (promise, timeoutMs, fallbackResult) => {
               )}
               {config.configDocUrl && (
                 <button type="button"
-                  onClick={() => invokeTauri('open_external_url', { url: config.configDocUrl }).catch(onBrowserOpenError)}
+                  onClick={() => invokeTauri('open_external_url', { url: config.configDocUrl }).catch(onOpenError)}
                   className={`text-[13px] mb-4 inline-block text-[#007AFF] dark:text-[#0A84FF] hover:underline`}
                 >
                   {config.configDocLabel || copy.configDocDefault} →
@@ -858,7 +865,7 @@ const withUiTimeout = (promise, timeoutMs, fallbackResult) => {
                     : 'text-slate-300 dark:text-slate-600'
                 }`}
               >
-                {copy.configConnect}
+                {fields.length > 0 ? copy.configConnect : copy.configInstall}
               </button>
             </div>
           </div>
@@ -1035,7 +1042,7 @@ const withUiTimeout = (promise, timeoutMs, fallbackResult) => {
     };
 
     /* eslint-disable sonarjs/cognitive-complexity -- tool store main view (list/detail/install/OAuth flows);legacy view; tracked separately */
-    const ToolStoreView = ({ t, onNewChat }) => {
+    const ToolStoreView = ({ theme, t, onNewChat }) => {
       const storeCopy = t.uiToolStore;
       const detailCopy = t.uiToolDetails;
       // Copy for the read-only builtin plugins page (docs/builtin-toolset-contract.md §3.1);
@@ -1088,6 +1095,44 @@ const withUiTimeout = (promise, timeoutMs, fallbackResult) => {
       const [alert, setAlert] = useState({ visible: false, loading: false, title: '', subtitle: '', isInstall: false, isError: false });
       const oauthRequestRef = useRef({});
       const [configDialog, setConfigDialog] = useState(null); // { backendId, name, fields }
+      const storeRootRef = useRef(null);
+      const configurationAttemptsRef = useRef(new Map());
+      const configurationAttemptCountsRef = useRef(new Map());
+      // entryPoint keeps the call convention (all callers pass 'marketplace');
+      // the upstream attempt-provenance read is stripped in the open tree.
+      // eslint-disable-next-line no-unused-vars -- call-compat param
+      const beginToolConfiguration = (tool, entryPoint = 'marketplace') => {
+        if (!tool?.backendId) return null;
+        const existing = configurationAttemptsRef.current.get(tool.backendId);
+        if (existing) return existing;
+        const attemptIndex = (configurationAttemptCountsRef.current.get(tool.backendId) || 0) + 1;
+        configurationAttemptCountsRef.current.set(tool.backendId, attemptIndex);
+        const attempt = {
+          tool,
+          operationId: createBehaviorToken('tool-config'),
+          attemptIndex,
+          // eslint-disable-next-line react-hooks/purity -- timestamped only from install/config event handlers, never during render
+          startedAt: Date.now(),
+        };
+        configurationAttemptsRef.current.set(tool.backendId, attempt);
+        return attempt;
+      };
+      // success keeps the flow callback convention (connector flows and the
+      // unmount cleanup pass it); per-success tool-state refresh is stripped
+      // in the open tree, so the value is intentionally unread.
+      // eslint-disable-next-line no-unused-vars -- call-compat param
+      const finishToolConfiguration = (backendId, success) => {
+        const attempt = configurationAttemptsRef.current.get(backendId);
+        if (!attempt) return;
+        configurationAttemptsRef.current.delete(backendId);
+      };
+      const openToolDetail = (tool) => {
+        setSelectedTool(tool);
+      };
+      useEffect(() => () => {
+        [...configurationAttemptsRef.current.keys()]
+          .forEach(backendId => finishToolConfiguration(backendId, false));
+      }, []);
       const [obsidianGuide, setObsidianGuide] = useState(null); // {backendId,name,state,vault_path} 未安装/没库引导
       const [groupBy, setGroupBy] = useState('type'); // 列表视图主维度:'type'(按类型) | 'business'(按业务)
       const [installedOnly, setInstalledOnly] = useState(false); // 头像入口:只看已安装
@@ -1169,7 +1214,8 @@ const withUiTimeout = (promise, timeoutMs, fallbackResult) => {
           console.error('restore recycled plugin failed:', e);
           setAlert({ visible: true, loading: false, title: storeCopy.operationFailedWith(String(e)), isInstall: false, isError: true });
         } finally {
-          setBusyId((current) => releaseBusy(current, item.id));
+          // 收尾只释放自己的槽位,防误清异步期间接手的别的操作(同 releaseBusy)。
+          setBusyId(busy => releaseBusy(busy, item.id));
         }
       };
       // 彻底删除：二次确认（沿用更新确认的弹窗模式）后物理删除包文件与回收站条目。
@@ -1188,15 +1234,17 @@ const withUiTimeout = (promise, timeoutMs, fallbackResult) => {
           console.error('purge recycled plugin failed:', e);
           setAlert({ visible: true, loading: false, title: storeCopy.operationFailedWith(String(e)), isInstall: false, isError: true });
         } finally {
-          setBusyId((current) => releaseBusy(current, id));
+          // 收尾只释放自己的槽位,防误清异步期间接手的别的操作(同 releaseBusy)。
+          setBusyId(busy => releaseBusy(busy, id));
         }
       };
-      // Shared trunk for exporting a zip plugin package (used by both the recycle-bin and installed entries): on desktop, opens the native save dialog;
-      // a returned save path = success; null = user canceled (silent); a thrown error = failure.
-      const runPluginExport = async (command, id, busyKey, logLabel) => {
-        setBusyId(busyKey);
+      // 导出为 zip 插件包：桌面端弹原生保存对话框，返回保存路径=成功；
+      // 返回 null=用户取消（静默）；抛错=失败。package_missing 条目目录已不在，禁用导出。
+      const handleExportRecycled = async (item) => {
+        if (!canMutateToolStore || !item || item.package_missing || busyRef.current) return;
+        setBusyId(item.id);
         try {
-          const savedPath = await invokeTauri(command, { id });
+          const savedPath = await invokeTauri('export_recycled_plugin', { id: item.id });
           if (savedPath) {
             // 标题只放文件名(完整路径在 280px 弹窗里装不下);路径降级为副标题,
             // 由 TsAlert 的 break-all 保证长路径断行不溢出。
@@ -1204,17 +1252,12 @@ const withUiTimeout = (promise, timeoutMs, fallbackResult) => {
             setAlert({ visible: true, loading: false, title: storeCopy.recycleExported(fileName), subtitle: String(savedPath), isInstall: false, isError: false });
           }
         } catch (e) {
-          console.error(`${logLabel} failed:`, e);
+          console.error('export recycled plugin failed:', e);
           setAlert({ visible: true, loading: false, title: storeCopy.operationFailedWith(String(e)), isInstall: false, isError: true });
         } finally {
-          setBusyId((current) => releaseBusy(current, busyKey));
+          // 收尾只释放自己的槽位,防误清异步期间接手的别的操作(同 releaseBusy)。
+          setBusyId(busy => releaseBusy(busy, item.id));
         }
-      };
-      // Export as a zip plugin package: on desktop, opens the native save dialog; a returned save path = success;
-      // null = user canceled (silent); a thrown error = failure. A package_missing item's directory no longer exists, so export is disabled.
-      const handleExportRecycled = async (item) => {
-        if (!canMutateToolStore || !item || item.package_missing || busyRef.current) return;
-        return runPluginExport('export_recycled_plugin', item.id, item.id, 'export recycled plugin');
       };
       // 已安装卡片「导出」：companion 技能卡先经 skillToMcp 映射为所属包 id（与可见性
       // 写入同口径，包 id 才是后端注册表主键）；提示复用回收站导出的同款模式
@@ -1222,7 +1265,20 @@ const withUiTimeout = (promise, timeoutMs, fallbackResult) => {
       const handleExportInstalled = async (tool) => {
         if (!canMutateToolStore || !tool || !tool.installed || tool.builtin || !tool.backendId || busyRef.current) return;
         const pkgId = skillToMcp[tool.backendId] || tool.backendId;
-        return runPluginExport('export_installed_plugin', pkgId, tool.backendId, 'export installed plugin');
+        setBusyId(tool.backendId);
+        try {
+          const savedPath = await invokeTauri('export_installed_plugin', { id: pkgId });
+          if (savedPath) {
+            const fileName = pathBasename(savedPath, { fallback: String(savedPath) });
+            setAlert({ visible: true, loading: false, title: storeCopy.recycleExported(fileName), subtitle: String(savedPath), isInstall: false, isError: false });
+          }
+        } catch (e) {
+          console.error('export installed plugin failed:', e);
+          setAlert({ visible: true, loading: false, title: storeCopy.operationFailedWith(String(e)), isInstall: false, isError: true });
+        } finally {
+          // 收尾只释放自己的槽位,防误清异步期间接手的别的操作(同 releaseBusy)。
+          setBusyId(busy => releaseBusy(busy, tool.backendId));
+        }
       };
       const [visibilityLoaded, setVisibilityLoaded] = useState(false);
       const loadHiddenByMode = () => {
@@ -1382,25 +1438,27 @@ const withUiTimeout = (promise, timeoutMs, fallbackResult) => {
         }
       };
 
-      useEffect(() => { loadBackendState(); }, []);
+      useEffect(() => {
+        loadBackendState();
+      }, []);
 
       // 订阅跨视图 store：把 store 状态镜像进本组件渲染，并在完成/失败时做组件级收尾
       // (alert dialog, connection-state refresh). The real listeners/stopwatch live in the module-level conn singleton, surviving view switches.
       // consentSyncFailed latches a post-auth connect failure (consent persist OR skill enable —
       // both leave the backend fail-closed) so the connected banner cannot claim
       // enabled-by-default over it (round-3 review, round-6 review P2).
-      const feishuConsentSyncFailed = useConnectorFlowSubscription({ enabled: externalAuthAvailable, conn: feishuConn, ensureListeners: ensureFeishuListeners, setFlow: setFeishuFlow, detailCopy, setBusyId, loadBackendState, setAlert, doneTitle: storeCopy.connectedTool(storeCopy.toolNames.feishu), toolId: 'feishu', doneSettlesLater: true });
+      const feishuConsentSyncFailed = useConnectorFlowSubscription({ enabled: externalAuthAvailable, conn: feishuConn, ensureListeners: ensureFeishuListeners, setFlow: setFeishuFlow, detailCopy, setBusyId, loadBackendState, setAlert, doneTitle: storeCopy.connectedTool(storeCopy.toolNames.feishu), toolId: 'feishu', finishToolConfiguration, doneSettlesLater: true });
 
       // 订阅企业微信 store(镜像飞书):镜像进渲染 + 完成/失败收尾
-      const wecomConsentSyncFailed = useConnectorFlowSubscription({ enabled: externalAuthAvailable, conn: wecomConn, ensureListeners: ensureWecomListeners, setFlow: setWecomFlow, detailCopy, setBusyId, loadBackendState, setAlert, doneTitle: storeCopy.connectedTool(storeCopy.toolNames.wecom), toolId: 'wecom', doneSettlesLater: true });
+      const wecomConsentSyncFailed = useConnectorFlowSubscription({ enabled: externalAuthAvailable, conn: wecomConn, ensureListeners: ensureWecomListeners, setFlow: setWecomFlow, detailCopy, setBusyId, loadBackendState, setAlert, doneTitle: storeCopy.connectedTool(storeCopy.toolNames.wecom), toolId: 'wecom', finishToolConfiguration, doneSettlesLater: true });
 
       // 订阅钉钉 store(镜像企微):镜像进渲染 + 完成/失败收尾
-      const dingtalkConsentSyncFailed = useConnectorFlowSubscription({ enabled: externalAuthAvailable, conn: dingtalkConn, ensureListeners: ensureDingtalkListeners, setFlow: setDingtalkFlow, detailCopy, setBusyId, loadBackendState, setAlert, doneTitle: storeCopy.connectedTool(storeCopy.toolNames.dingtalk), toolId: 'dingtalk' });
+      const dingtalkConsentSyncFailed = useConnectorFlowSubscription({ enabled: externalAuthAvailable, conn: dingtalkConn, ensureListeners: ensureDingtalkListeners, setFlow: setDingtalkFlow, detailCopy, setBusyId, loadBackendState, setAlert, doneTitle: storeCopy.connectedTool(storeCopy.toolNames.dingtalk), toolId: 'dingtalk', finishToolConfiguration });
 
       // Subscribe to the tmeet store (mirrors the dingtalk one): mirror into rendering + done/failure finalization (done toast uses a dedicated phrase)
-      const tmeetConsentSyncFailed = useConnectorFlowSubscription({ enabled: externalAuthAvailable, conn: tmeetConn, ensureListeners: ensureTmeetListeners, setFlow: setTmeetFlow, detailCopy, setBusyId, loadBackendState, setAlert, doneTitle: detailCopy.actions.connectedTmeet, toolId: 'tmeet' });
+      const tmeetConsentSyncFailed = useConnectorFlowSubscription({ enabled: externalAuthAvailable, conn: tmeetConn, ensureListeners: ensureTmeetListeners, setFlow: setTmeetFlow, detailCopy, setBusyId, loadBackendState, setAlert, doneTitle: detailCopy.actions.connectedTmeet, toolId: 'tmeet', finishToolConfiguration });
 
-      // 合并后端安装状态到 mock 数据(飞书/企微/钉钉的 installed = 已连接)
+      // 合并后端安装状态到 mock 数据（含 Official 专属连接器的已连接状态）。
       // 业务分类直接取条目数据 category(tool-common.jsx 已落业务类 id),不再按 id 硬编码映射。
       const builtinTools = tsToolsData.map(baseTool => localizeTool(baseTool, t)).map(t => {
         const authState = t.oauthMcp && t.backendId ? toolAuthStates[t.backendId] : null;
@@ -1436,6 +1494,9 @@ const withUiTimeout = (promise, timeoutMs, fallbackResult) => {
             ? authState?.status === 'connected'
             : (t.backendId ? (bs ? bs.installed : (toolStates[t.backendId] || false)) : false),
           authStatus: authState?.status || 'not_installed',
+          authMessage: authState?.message || '',
+          mcpConfigured: !!authState?.mcp_configured,
+          oauthTokenPresent: !!authState?.oauth_token_present,
           // OAuth MCP 暂不下发 actions（后端 ready 未纳入 token 态），走 TsActionBtn
           // 旧分支；其余包动作驱动渲染。
           actions: t.oauthMcp ? undefined : actionsOf(bs),
@@ -1523,13 +1584,40 @@ const withUiTimeout = (promise, timeoutMs, fallbackResult) => {
         || !isRestrictedExternalAuthTool(tool)
         || !!tool.installed
       );
-      // Skill cards = presets (static cards) + companion skills (synthesized from backend data) + user uploads.
-      // tsSkillsData currently has a single builtin skill (s5 visual design, no install required),
-      // so the old "non-builtin preset skills read a unified readiness/companion MCP install state" branch is unreachable
-      // and has been removed; if product decisions reintroduce installable preset skills, the readiness fields must be restored along with it.
-      const presetSkills = tsSkillsData.map(localizeSkill).map(s => (
-        s.builtin ? { ...s, installed: true } : s
-      ));
+      // 技能卡 = 预置(静态卡合并安装状态) + companion 技能(后端数据合成) + 用户上传
+      const presetSkills = tsSkillsData.map(localizeSkill).map(s => {
+        if (s.builtin) return { ...s, installed: true };
+        // 有配套 MCP 的技能(公文=gongwen,manifest companion_skills 声明)→ 跟随该 MCP 工具态;
+        // 否则读统一 readiness(store 真相源),缺失回退技能后端。
+        // 可更新态始终读技能后端(内容与嵌入资源比对),与安装态来源无关。
+        const be = skillBackend.find(x => x.id === s.backendId);
+        const updateAvailable = !!(be && be.update_available);
+        const mcpId = skillToMcp[s.backendId] || null;
+        if (mcpId) {
+          const mcpBs = bundleStates[mcpId];
+          const mcpInstalled = mcpBs ? mcpBs.installed : !!toolStates[mcpId];
+          // 安装态：MCP 或技能任一已装即显示已装（G3：独立安装的 companion
+          // 技能可见可管）。动作与安装态同源拆分：MCP 已装、或两者皆未装（安装
+          // 入口始终路由到所属 MCP 包）走包级 readiness——配置字段（配置/连接
+          // 按钮）只有包级 readiness 知道；仅技能独立已装（G3 混合态）改走技能级
+          // readiness 给出卸载入口，与 handleAction 的技能级卸载分流一致。
+          const skillBs = s.backendId ? bundleStates[s.backendId] : null;
+          const skillInstalled = skillBs ? skillBs.installed : (be ? be.installed : false);
+          return {
+            ...s,
+            installed: mcpInstalled || skillInstalled,
+            updateAvailable,
+            actions: (!mcpInstalled && skillInstalled) ? actionsOf(skillBs) : actionsOf(mcpBs),
+          };
+        }
+        const bs = s.backendId ? bundleStates[s.backendId] : null;
+        return {
+          ...s,
+          installed: bs ? bs.installed : (be ? be.installed : false),
+          updateAvailable,
+          actions: actionsOf(bs),
+        };
+      });
       // 后端技能卡合成(统一路径):预置技能中无静态卡的(公文/PPT/可视化等)由
       // list_marketplace_skills 数据合成——真实预置技能取代前端空壳卡,
       // 展示文案走 i18n overlay(localizeSkill),精选位图片/版式走 tsSkillFeaturedAssets,
@@ -1657,7 +1745,10 @@ const withUiTimeout = (promise, timeoutMs, fallbackResult) => {
       // 左侧二级分类快速导航 = 分区列表（含「即将上线」独立栏）。
       const navSections = sectioned ? listSections : [];
       const scrollToSection = (id) => {
-        document.querySelector(`#store-section-${id}`)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        // getElementById matches the raw id literally; querySelector('#...') would need CSS
+      // escaping for generated keys — unicorn/prefer-query-selector.
+      // eslint-disable-next-line unicorn/prefer-query-selector
+      document.getElementById(`store-section-${id}`)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
       };
       useEffect(() => {
         if (!installedOnly && !searching && activeCategory !== 'all' && groupChips.every(chip => chip.id !== activeCategory)) {
@@ -1699,6 +1790,7 @@ const withUiTimeout = (promise, timeoutMs, fallbackResult) => {
         const backendId = activeAlert?.toolId;
         const requestId = activeAlert?.requestId;
         if (!backendId || !isCurrentOAuthRequest(backendId, requestId)) return;
+        finishToolConfiguration(backendId, false);
         setAlert(prev => ({
           ...prev,
           cancelable: false,
@@ -1713,13 +1805,15 @@ const withUiTimeout = (promise, timeoutMs, fallbackResult) => {
             const tool = findLocalizedTool(backendId);
             const name = tool ? tool.title : backendId;
             clearOAuthRequest(backendId, requestId);
-            setBusyId((current) => releaseBusy(current, backendId));
+            // 只释放自己的槽位:取消期间别的操作可能已接手 busyId(同 releaseBusy)。
+            setBusyId(busy => releaseBusy(busy, backendId));
             const outcome = resolveOAuthInstallOutcome(
               name,
               { status: 'cancelled', message: storeCopy.authWaitCancelled },
               {
                 installed: true,
                 mcp_configured: true,
+                oauth_required: true,
                 oauth_token_present: false,
                 status: 'config_installed_auth_pending',
               },
@@ -1751,12 +1845,14 @@ const withUiTimeout = (promise, timeoutMs, fallbackResult) => {
         const name = t ? t.title : backendId;
         const hasConfig = Boolean(t?.configFields?.length);
         const hasPipDeps = !hasConfig; // 无 config 的本地工具可能有 pip deps
-        // Single field: the t.oauthMcp tool card carries its own oauthServerName (the serverName fallback never had a producer).
-        const oauthServerName = t?.oauthMcp ? (t?.oauthServerName || null) : null;
+        const oauthServerName = t?.oauthMcp ? oauthServerNameForTool(t) : null;
         if (t?.oauthMcp && !oauthServerName) {
           setAlert({ visible: true, loading: false, title: storeCopy.oauthConfigError, subtitle: storeCopy.oauthNoServerName(name), isInstall: false, isError: true });
           return;
         }
+        const tracksConfiguration = hasConfig || Boolean(t?.oauthMcp);
+        if (tracksConfiguration) beginToolConfiguration(t, 'marketplace');
+        let configurationSucceeded = false;
         const oauthRequestId = t?.oauthMcp ? beginOAuthRequest(backendId) : null;
         setBusyId(backendId);
         if (t?.oauthMcp) {
@@ -1779,6 +1875,7 @@ const withUiTimeout = (promise, timeoutMs, fallbackResult) => {
               [backendId]: {
                 installed: true,
                 mcp_configured: true,
+                oauth_required: true,
                 oauth_token_present: false,
                 status: 'auth_in_progress',
                 message: storeCopy.waitingBrowserAuth,
@@ -1837,6 +1934,7 @@ const withUiTimeout = (promise, timeoutMs, fallbackResult) => {
               setSelectedTool(prev => ({ ...prev, ...outcome.selectedToolPatch }));
             }
             notifyComposerToolsChanged();
+            configurationSucceeded = true;
             return;
           }
           await loadBackendState();
@@ -1881,6 +1979,7 @@ const withUiTimeout = (promise, timeoutMs, fallbackResult) => {
             setSelectedTool(prev => ({ ...prev, installed: true }));
           }
           notifyComposerToolsChanged();
+          configurationSucceeded = true;
         } catch (e) {
           if (t?.oauthMcp && !isCurrentOAuthRequest(backendId, oauthRequestId)) return;
           console.error('install failed:', e);
@@ -1891,13 +1990,14 @@ const withUiTimeout = (promise, timeoutMs, fallbackResult) => {
           if (t?.oauthMcp && !isCurrentOAuthRequest(backendId, oauthRequestId)) return;
           setAlert({ visible: true, loading: false, title: detailCopy.actions.operationFailed, subtitle: String(e && e.message ? e.message : e).slice(0, 240), isInstall: false, isError: true });
         } finally {
+          if (tracksConfiguration) finishToolConfiguration(backendId, configurationSucceeded);
           if (t?.oauthMcp) {
             if (isCurrentOAuthRequest(backendId, oauthRequestId)) {
               clearOAuthRequest(backendId, oauthRequestId);
-              setBusyId((current) => releaseBusy(current, backendId));
+              setBusyId(busy => releaseBusy(busy, backendId));
             }
           } else {
-            setBusyId((current) => releaseBusy(current, backendId));
+            setBusyId(busy => releaseBusy(busy, backendId));
           }
         }
       };
@@ -1921,7 +2021,8 @@ const withUiTimeout = (promise, timeoutMs, fallbackResult) => {
           console.error('skill action failed:', e);
           setAlert({ visible: true, loading: false, title: storeCopy.operationFailedWith(isInstalled ? uninstallErrorCopy(e, storeCopy) : String(e)), isInstall: false, isError: true });
         } finally {
-          setBusyId((current) => releaseBusy(current, backendId));
+          // 收尾只释放自己的槽位,防误清异步期间接手的别的操作(同 releaseBusy)。
+          setBusyId(busy => releaseBusy(busy, backendId));
         }
       };
 
@@ -1949,7 +2050,8 @@ const withUiTimeout = (promise, timeoutMs, fallbackResult) => {
           console.error('skill update failed:', e);
           setAlert({ visible: true, loading: false, title: storeCopy.operationFailedWith(String(e)), isInstall: false, isError: true });
         } finally {
-          setBusyId((current) => releaseBusy(current, backendId));
+          // 收尾只释放自己的槽位,防误清异步期间接手的别的操作(同 releaseBusy)。
+          setBusyId(busy => releaseBusy(busy, backendId));
         }
       };
 
@@ -2013,7 +2115,7 @@ const withUiTimeout = (promise, timeoutMs, fallbackResult) => {
           console.error('update bundle display meta failed:', e);
           return String(e);
         } finally {
-          setBusyId((current) => releaseBusy(current, dlg.backendId));
+          setBusyId(busy => releaseBusy(busy, dlg.backendId));
         }
       };
 
@@ -2057,7 +2159,7 @@ const withUiTimeout = (promise, timeoutMs, fallbackResult) => {
           loadBackendState();
           setAlert({ visible: true, loading: false, title: storeCopy.importFailedWith(String(e)), isInstall: false, isError: true });
         } finally {
-          setBusyId((current) => releaseBusy(current, '__upload__'));
+          setBusyId(busy => releaseBusy(busy, '__upload__'));
         }
       };
       const handleUploadSkill = () => doImportSkillZip(() => invokeTauri('import_plugin_package_cmd'));
@@ -2081,6 +2183,9 @@ const withUiTimeout = (promise, timeoutMs, fallbackResult) => {
         const apiKey = (values.IMA_API_KEY || '').trim();
         setBusyId('ima');
         setAlert({ loading: true, visible: false, title: detailCopy.actions.connectingIma, subtitle: detailCopy.actions.validatingIma, isInstall: true, isError: false });
+        const tool = findLocalizedTool('ima');
+        beginToolConfiguration(tool, 'marketplace');
+        let succeeded = false;
         try {
           await invokeTauri('ima_connect', { clientId, apiKey });
           await loadBackendState();
@@ -2089,6 +2194,7 @@ const withUiTimeout = (promise, timeoutMs, fallbackResult) => {
             setSelectedTool(prev => ({ ...prev, installed: true }));
           }
           notifyComposerToolsChanged();
+          succeeded = true;
         } catch (e) {
           reportConnectorFailure('ima', e, 'connect');
           // Round-25 minor 5 + round-30 m9 (review #455), merged with #615's
@@ -2117,7 +2223,8 @@ const withUiTimeout = (promise, timeoutMs, fallbackResult) => {
             isInstall: false, isError: true,
           });
         } finally {
-          setBusyId((current) => releaseBusy(current, 'ima'));
+          finishToolConfiguration('ima', succeeded);
+          setBusyId(busy => releaseBusy(busy, 'ima'));
         }
       };
 
@@ -2146,14 +2253,15 @@ const withUiTimeout = (promise, timeoutMs, fallbackResult) => {
             isInstall: false, isError: true,
           });
         } finally {
-          setBusyId((current) => releaseBusy(current, 'ima'));
+          setBusyId(busy => releaseBusy(busy, 'ima'));
         }
       };
 
       // Connector flow handlers: factory products + component closure injection (mirroring the original
       // connect*/disconnect*/*ResetFlow*/*Retry quartets; event-driven, busyId cleared in event/error branches).
-      const flowDeps = { setBusyId, busyRef, storeCopy, detailCopy, loadBackendState, setAlert };
+      const flowDeps = { setBusyId, busyRef, storeCopy, detailCopy, loadBackendState, setAlert, beginToolConfiguration, finishToolConfiguration, findLocalizedTool };
       const connectConnector = (key) => CONNECTOR_FLOW_APIS[key].connect(flowDeps);
+      const retryConnector = (key) => { connectConnector(key); };
       const disconnectConnector = (key) => CONNECTOR_FLOW_APIS[key].disconnect(flowDeps);
       const resetConnectorFlow = (key) => CONNECTOR_FLOW_APIS[key].resetFlow(flowDeps);
       // Fallback toast when "Open in browser" fails (e.g. the external-url allowlist rejects it); previously this failed silently.
@@ -2196,6 +2304,7 @@ const withUiTimeout = (promise, timeoutMs, fallbackResult) => {
           if (isInstalled) return disconnectIma();
           const it = tools.find(x => x.backendId === 'ima') || localizeTool(tsToolsData.find(x => x.backendId === 'ima'), t);
           if (!it) return;
+          beginToolConfiguration(it, 'marketplace');
           setConfigDialog({
             backendId,
             name: it.title,
@@ -2207,8 +2316,7 @@ const withUiTimeout = (promise, timeoutMs, fallbackResult) => {
           });
           return;
         }
-        // Reuse the requestedTool binding above (same backendId, possibly redirected by the companion package); no repeated lookup.
-        const tool = requestedTool;
+        const tool = findLocalizedTool(backendId);
         // 组合包化的本地能力(pptx)只有 companion 技能卡、无连接器卡,名称回退到技能卡
         const name = tool ? tool.title : ((skillCards.find(x => x.backendId === backendId) || {}).title || backendId);
 
@@ -2217,11 +2325,12 @@ const withUiTimeout = (promise, timeoutMs, fallbackResult) => {
           // Obsidian：连接前先探测本机状态——没装/没库就引导，不默默装个用不了的连接器
           if (backendId === 'obsidian') {
             let st = null;
-            try { st = await invokeTauri('detect_obsidian'); } catch { /* silent: treat not-installed as a probe failure */ }
+            try { st = await invokeTauri('detect_obsidian'); } catch { /* no-op by design; see surrounding context */ }
             if (st && st.state && st.state !== 'ok') { setObsidianGuide({ backendId, name, ...st }); return; }
             return doInstall(backendId, {});
           }
           if (tool?.configFields && tool.configFields.length > 0) {
+            beginToolConfiguration(tool, 'marketplace');
             setConfigDialog({
               backendId,
               name,
@@ -2248,6 +2357,7 @@ const withUiTimeout = (promise, timeoutMs, fallbackResult) => {
               [backendId]: {
                 installed: false,
                 mcp_configured: false,
+                oauth_required: true,
                 oauth_token_present: false,
                 status: 'not_installed',
                 message: storeCopy.notConnectedYet(name),
@@ -2257,7 +2367,7 @@ const withUiTimeout = (promise, timeoutMs, fallbackResult) => {
           // 上传插件卸载后进回收站（预置插件直接卸载），提示文案据此区分。
           setAlert({ visible: true, loading: false, title: tool && tool.userUploaded ? storeCopy.movedToRecycleBinQuoted(name) : storeCopy.uninstalledQuoted(name), isInstall: false, isError: false });
           if (selectedTool && selectedTool.backendId === backendId) {
-            setSelectedTool(prev => ({ ...prev, installed: false, authStatus: 'not_installed' }));
+            setSelectedTool(prev => ({ ...prev, installed: false, authStatus: 'not_installed', authMessage: '' }));
           }
           notifyComposerToolsChanged();
         } catch (e) {
@@ -2267,7 +2377,8 @@ const withUiTimeout = (promise, timeoutMs, fallbackResult) => {
           // a bare title hides actionable guidance.
           setAlert({ visible: true, loading: false, title: detailCopy.actions.operationFailed, subtitle: uninstallErrorCopy(e, storeCopy), isInstall: false, isError: true });
         } finally {
-          setBusyId((current) => releaseBusy(current, backendId));
+          // 收尾只释放自己的槽位,防误清异步期间接手的别的操作(同 releaseBusy)。
+          setBusyId(busy => releaseBusy(busy, backendId));
         }
       };
 
@@ -2303,6 +2414,8 @@ const withUiTimeout = (promise, timeoutMs, fallbackResult) => {
         : null;
       // Detail page "Connected" banner (five connectors, one shared visual shell): CLI connectors need the connection
       // state ready and the flow card collapsed; ima has no flow card, connection state only. Mutually exclusive, at most one shows.
+      // Detail page "Connected" banner (five connectors, one shared visual shell): CLI connectors need the connection
+      // state ready and the flow card collapsed; ima has no flow card, connection state only. Mutually exclusive, at most one shows.
       // Round-6 review: after a consent-persist or skill-enable failure the connection IS up but the
       // connector is NOT enabled (fail-closed revoke) — the enabled-by-default banner copy would
       // claim the opposite once the error card is dismissed, so a latched failure falls back to the
@@ -2320,8 +2433,8 @@ const withUiTimeout = (promise, timeoutMs, fallbackResult) => {
       ];
 
       return (
-        <div className="flex-1 flex flex-col w-full h-full relative z-10 overflow-hidden antialiased selection:bg-blue-200 dark:selection:bg-blue-900">
-          {createPortal(<TsAlert alert={alert} copy={storeCopy} onDismiss={() => setAlert(a => ({ ...a, visible: false }))} onCancelLoading={cancelOAuthLoading} onNewChat={() => { const tid = alert.toolId; setAlert(a => ({ ...a, visible: false })); if (onNewChat) onNewChat(tid); }} />, document.body)}
+        <div ref={storeRootRef} className="flex-1 flex flex-col w-full h-full relative z-10 overflow-hidden antialiased selection:bg-blue-200 dark:selection:bg-blue-900">
+          {createPortal(<TsAlert alert={localizeConnectorAlert(alert, storeCopy, detailCopy)} theme={theme} copy={storeCopy} onDismiss={() => setAlert(a => ({ ...a, visible: false }))} onCancelLoading={cancelOAuthLoading} onNewChat={() => { const tid = alert.toolId; setAlert(a => ({ ...a, visible: false })); if (onNewChat) onNewChat(tid); }} />, document.body)}
           {/* 拖放技能包 overlay:可接受拖放期间全屏提示(pointer-events-none 不挡点击) */}
           {dropActive && canMutateToolStore && (
             <div data-testid="tool-store-drop-overlay" className="fixed inset-0 z-[80] flex items-center justify-center pointer-events-none bg-blue-500/10">
@@ -2337,9 +2450,9 @@ const withUiTimeout = (promise, timeoutMs, fallbackResult) => {
             key={(externalAuthAvailable && configDialog?.backendId) || 'closed'}
             config={externalAuthAvailable ? configDialog : null}
             copy={storeCopy}
-            onCancel={() => setConfigDialog(null)}
+            onOpenError={browserOpenFailed}
+            onCancel={() => { if (configDialog?.backendId) { finishToolConfiguration(configDialog.backendId, false); } setConfigDialog(null); }}
             onConfirm={(values) => { const bid = configDialog?.backendId; setConfigDialog(null); if (bid === 'ima') connectIma(values); else doInstall(bid, values); }}
-            onBrowserOpenError={browserOpenFailed}
           />, document.body)}
           {createPortal(<TsObsidianGuide
             guide={obsidianGuide}
@@ -2380,10 +2493,7 @@ const withUiTimeout = (promise, timeoutMs, fallbackResult) => {
             const cancel = () => resetConnectorFlow('wecom');
             return createPortal((
             // biome-ignore lint/a11y/useKeyWithClickEvents: backdrop click-to-close layer; the keyboard path is covered by the dialog's cancel control
-            // biome-ignore lint/a11y/noStaticElementInteractions: backdrop click-to-close layer, non-interactive container
             <div className="fixed inset-0 z-[200] flex items-center justify-center p-4" style={{ backgroundColor: 'rgba(0,0,0,0.5)', WebkitBackdropFilter: 'blur(8px)', backdropFilter: 'blur(8px)' }} onClick={cancel}>
-              {/* biome-ignore lint/a11y/useKeyWithClickEvents: click-propagation stop layer; keyboard events need no bubbling here */}
-              {/* biome-ignore lint/a11y/noStaticElementInteractions: click-propagation stop layer, non-interactive container */}
               <div className="bg-white dark:bg-[#1C1C1E] rounded-3xl p-7 w-full max-w-[440px] flex flex-col items-center text-center shadow-2xl" onClick={e => e.stopPropagation()}>
                 <h3 className="text-[19px] font-bold text-slate-900 dark:text-white mb-4">{storeCopy.connectTitle(storeCopy.toolNames.wecom)}</h3>
                 {/* Real auth QR emitted by the backend (wecom-cli --output-qrcode PNG), one scan straight to authorization.
@@ -2493,7 +2603,7 @@ const withUiTimeout = (promise, timeoutMs, fallbackResult) => {
                   <EmptyState
                     testId="recycle-bin-loading"
                     className="py-24 flex flex-col items-center"
-                    icon={<Spinner size={24} className="mb-4" />}
+                    icon={<Spinner size={24} tone="brand" className="mb-4" />}
                     title={storeCopy.recycleBinLoading}
                     titleClassName="text-slate-500 dark:text-slate-400"
                   />
@@ -2711,7 +2821,7 @@ const withUiTimeout = (promise, timeoutMs, fallbackResult) => {
                               // biome-ignore lint/a11y/noStaticElementInteractions: row click hot zone, not a standalone interactive control
                               <div
                                 key={`list-${tool.id}`}
-                                onClick={() => setSelectedTool(tool)}
+                                onClick={() => openToolDetail(tool)}
                                 className="group flex items-center gap-4 py-3 cursor-pointer px-3 border-b border-slate-100 dark:border-white/5 last:border-0"
                               >
                                 <TsToolIcon tool={tool} className="h-16 w-16 flex-shrink-0 rounded-[16px] border border-black/5 shadow-sm transition-shadow group-hover:shadow dark:border-white/5" imageClassName="h-11 w-11" fallbackSize={30} />
@@ -2720,7 +2830,9 @@ const withUiTimeout = (promise, timeoutMs, fallbackResult) => {
                                   <p className="text-[13px] text-slate-500 dark:text-slate-400 truncate mt-0.5 font-medium">{tool.subtitle}</p>
                                   <div className="flex items-center gap-2 mt-1.5">
                                     <span className="text-[10px] font-semibold text-slate-400 dark:text-slate-500 bg-slate-100 dark:bg-slate-800 px-1.5 py-0.5 rounded uppercase tracking-wide">{(storeCopy.catalogTypes || {})[tool.type] || tool.type}</span>
-                                    {tool.authRequired && (
+                                    {tool.internal ? (
+                                      <span className="text-[10px] font-semibold text-sky-700 dark:text-sky-300 bg-sky-100 dark:bg-sky-500/15 px-1.5 py-0.5 rounded-full">{storeCopy.internalDirect}</span>
+                                    ) : tool.authRequired && (
                                       <span className="text-[10px] text-amber-500/80 dark:text-amber-400/80 flex items-center gap-0.5">
                                         <Zap size={10} /> {storeCopy.keyRequired}
                                       </span>
@@ -2731,7 +2843,7 @@ const withUiTimeout = (promise, timeoutMs, fallbackResult) => {
                                   {(() => {
                                     const cf = tool.feishuCli ? feishuFlow : tool.wecomCli ? wecomFlow : tool.dingtalkCli ? dingtalkFlow : tool.tmeetCli ? tmeetFlow : null;
                                     if (externalAuthAvailable && cf && (cf.phase === 'running' || cf.phase === 'qr')) {
-                                      return <FeishuMini flow={cf} onClick={() => setSelectedTool(tool)} copy={storeCopy.mini} />;
+                                      return <FeishuMini flow={cf} onClick={() => openToolDetail(tool)} copy={storeCopy.mini} />;
                                     }
                                     // 管理可见性编辑态：卡片出现每个模式的勾选框，勾选 = 可见。
                                     if (managingVisibility) {
@@ -2812,13 +2924,10 @@ const withUiTimeout = (promise, timeoutMs, fallbackResult) => {
           {/* 插件指南弹窗：拖入安装说明 + 插件包介绍 + 规范文档下载 */}
           {showGuide && createPortal((
             // biome-ignore lint/a11y/useKeyWithClickEvents: backdrop click-to-close layer; the keyboard path is covered by the dialog header close button
-            // biome-ignore lint/a11y/noStaticElementInteractions: backdrop click-to-close layer, non-interactive container
             <div
               className="fixed inset-0 z-[90] flex items-center justify-center p-4 sm:p-6 bg-slate-900/40 dark:bg-black/60 backdrop-blur-md transition-all duration-300"
               onClick={() => setShowGuide(false)}
             >
-              {/* biome-ignore lint/a11y/useKeyWithClickEvents: click-propagation stop layer; keyboard events need no bubbling here */}
-              {/* biome-ignore lint/a11y/noStaticElementInteractions: click-propagation stop layer, non-interactive container */}
               <div
                 className="relative w-full max-w-2xl bg-white dark:bg-[#1C1C1E] rounded-[28px] shadow-2xl overflow-hidden flex flex-col max-h-[90vh] border border-slate-200/50 dark:border-white/10"
                 onClick={(e) => e.stopPropagation()}
@@ -2864,13 +2973,10 @@ const withUiTimeout = (promise, timeoutMs, fallbackResult) => {
               fixed inset-0 只盖住右侧内容区、盖不到左侧栏。portal 后蒙层铺满整个视口。 */}
           {selectedTool && createPortal((
             // biome-ignore lint/a11y/useKeyWithClickEvents: backdrop click-to-close layer; the keyboard path is covered by the dialog header close button
-            // biome-ignore lint/a11y/noStaticElementInteractions: backdrop click-to-close layer, non-interactive container
             <div
               className="fixed inset-0 z-[90] flex items-center justify-center p-4 sm:p-6 bg-slate-900/40 dark:bg-black/60 backdrop-blur-md transition-all duration-300"
               onClick={() => setSelectedTool(null)}
             >
-              {/* biome-ignore lint/a11y/useKeyWithClickEvents: click-propagation stop layer; keyboard events need no bubbling here */}
-              {/* biome-ignore lint/a11y/noStaticElementInteractions: click-propagation stop layer, non-interactive container */}
               <div
                 className="ts-modal-in relative w-full max-w-2xl bg-white dark:bg-[#1C1C1E] rounded-[32px] shadow-2xl overflow-hidden flex flex-col max-h-[90vh] border border-slate-200/50 dark:border-white/10"
                 onClick={(e) => e.stopPropagation()}
@@ -2918,16 +3024,16 @@ const withUiTimeout = (promise, timeoutMs, fallbackResult) => {
                   </div>
 
                   {externalAuthAvailable && selectedTool.feishuCli && feishuFlow && (
-                    <FeishuFlowCard flow={feishuFlow} steps={storeCopy.feishuSteps} name={storeCopy.toolNames.feishu} copy={detailCopy.flow} errors={storeCopy.connectorErrors} onRetry={() => connectConnector('feishu')} onCancel={() => resetConnectorFlow('feishu')} onBrowserOpenError={browserOpenFailed} />
+                    <FeishuFlowCard flow={feishuFlow} steps={storeCopy.feishuSteps} name={storeCopy.toolNames.feishu} copy={detailCopy.flow} errors={storeCopy.connectorErrors} onRetry={() => retryConnector('feishu')} onCancel={() => resetConnectorFlow('feishu')} onBrowserOpenError={browserOpenFailed} />
                   )}
                   {externalAuthAvailable && selectedTool.wecomCli && wecomFlow && (
-                    <FeishuFlowCard flow={wecomFlow} steps={storeCopy.wecomSteps} name={storeCopy.toolNames.wecom} copy={detailCopy.flow} errors={storeCopy.connectorErrors} twoStep={false} onRetry={() => connectConnector('wecom')} onCancel={() => resetConnectorFlow('wecom')} onBrowserOpenError={browserOpenFailed} />
+                    <FeishuFlowCard flow={wecomFlow} steps={storeCopy.wecomSteps} name={storeCopy.toolNames.wecom} copy={detailCopy.flow} errors={storeCopy.connectorErrors} twoStep={false} onRetry={() => retryConnector('wecom')} onCancel={() => resetConnectorFlow('wecom')} onBrowserOpenError={browserOpenFailed} />
                   )}
                   {externalAuthAvailable && selectedTool.dingtalkCli && dingtalkFlow && (
-                    <FeishuFlowCard flow={dingtalkFlow} steps={storeCopy.dingtalkSteps} name={storeCopy.toolNames.dingtalk} copy={detailCopy.flow} errors={storeCopy.connectorErrors} twoStep={false} onRetry={() => connectConnector('dingtalk')} onCancel={() => resetConnectorFlow('dingtalk')} onBrowserOpenError={browserOpenFailed} />
+                    <FeishuFlowCard flow={dingtalkFlow} steps={storeCopy.dingtalkSteps} name={storeCopy.toolNames.dingtalk} copy={detailCopy.flow} errors={storeCopy.connectorErrors} twoStep={false} onRetry={() => retryConnector('dingtalk')} onCancel={() => resetConnectorFlow('dingtalk')} onBrowserOpenError={browserOpenFailed} />
                   )}
                   {externalAuthAvailable && selectedTool.tmeetCli && tmeetFlow && (
-                    <FeishuFlowCard flow={tmeetFlow} steps={detailCopy.tmeetSteps} name={detailCopy.tools.tmeet.title} copy={detailCopy.flow} errors={storeCopy.connectorErrors} twoStep={false} browserAuth={!!tmeetFlow.browserAuth} onRetry={() => connectConnector('tmeet')} onCancel={() => resetConnectorFlow('tmeet')} onBrowserOpenError={browserOpenFailed} />
+                    <FeishuFlowCard flow={tmeetFlow} steps={detailCopy.tmeetSteps} name={detailCopy.tools.tmeet.title} copy={detailCopy.flow} errors={storeCopy.connectorErrors} twoStep={false} browserAuth={!!tmeetFlow.browserAuth} onRetry={() => retryConnector('tmeet')} onCancel={() => resetConnectorFlow('tmeet')} onBrowserOpenError={browserOpenFailed} />
                   )}
                   {connectedBanners.filter(b => b.show).map((banner, i) => (
                     <div key={`connected-banner-${i}`} className="mb-8 flex items-center gap-3 p-4 rounded-2xl bg-emerald-50 dark:bg-emerald-500/10 border border-emerald-200 dark:border-emerald-500/30">
@@ -2935,6 +3041,13 @@ const withUiTimeout = (promise, timeoutMs, fallbackResult) => {
                       <span className="text-emerald-700 dark:text-emerald-300 font-semibold text-[15px]">{banner.text}</span>
                     </div>
                   ))}
+
+                  {selectedTool.internal && (
+                    <div className="mb-8 rounded-2xl border border-indigo-200/70 bg-indigo-50/70 p-4 dark:border-indigo-400/20 dark:bg-indigo-500/10">
+                      <p className="text-[14px] leading-relaxed text-slate-700 dark:text-slate-200">{storeCopy.internalDetailDesc}</p>
+                      <p className="mt-2 text-[12px] leading-relaxed text-indigo-700 dark:text-indigo-300">{storeCopy.internalUsageHint}</p>
+                    </div>
+                  )}
 
                   <div>
                     <h3 className="text-[19px] font-bold text-slate-900 dark:text-white mb-4">{storeCopy.aboutTitle}</h3>

@@ -1115,7 +1115,7 @@ impl ScheduledTaskState {
                     Err(error) => {
                         drop(manager);
                         self.history_archive
-                            .remove(id)
+                            .remove_task(id)
                             .with_context(|| format!("roll back scheduled history archive {id}"))?;
                         return Err(error).with_context(|| format!("delete automation {id}"));
                     }

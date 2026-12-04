@@ -45,15 +45,24 @@ test('the remote owner-model download entry is capability-gated, fail closed', (
   // loongarch64 的服务端下载漏斗（begin_model_download）必然拒绝；共享知识库宿主面板的
   // 下载按钮必须与 KnowledgeView 的模型卡同向门控：prop 为 true 才渲染，快照未到达或
   // 渲染点漏传时隐藏，而不是渲染一个必然失败的按钮。
+  // Official 在 Community 基线之上为该视图新增了 embedded prop(产出物内嵌渲染)。
+  // #566 合并后形态适配:唯一挂载点(KnowledgeView 的 remote 子页)恒为嵌入式,
+  // 合并视图按 embedded=true 写死类名并把 data-embedded="true" 固化为外部契约
+  // (kb_smoke 消费),embedded prop 与门控 prop 的存续断言相应更新。
   assert.match(remoteKnowledgeSource, /function RemoteKnowledgeView\(\{ t, localEmbedSupported \}\)/);
+  assert.match(remoteKnowledgeSource, /data-embedded="true"/);
+  assert.match(remoteKnowledgeSource, /className=\{`w-full \$\{ink\}`\}/);
   assert.match(remoteKnowledgeSource, /const localEmbedReady = localEmbedSupported === true;/);
   assert.match(
     remoteKnowledgeSource,
     /\{isLocalHostOwner && localEmbedReady && !ownerModelStatus\?\.ready && <button/,
   );
+  // 移植版挂载点恒为嵌入式：KnowledgeView 的 remote 子页渲染时额外传
+  // embedded（RemoteKnowledgeView 内类名按嵌入形态写死，data-embedded="true"
+  // 为 kb_smoke 钉住的外部契约），锚点随之带上该 prop。
   assert.match(
     knowledgeSource,
-    /<RemoteKnowledgeView t=\{t\} localEmbedSupported=\{localEmbedSupported\} \/>/,
+    /<RemoteKnowledgeView t=\{t\} embedded localEmbedSupported=\{localEmbedSupported\} \/>/,
   );
   // 按钮被能力门隐藏时，宿主（本机）的状态行必须给出平台解释，而不是让
   // 「尚未下载」悬空；非宿主观看者看到的仍是宿主的真实状态（remoteKbModelMissing）。

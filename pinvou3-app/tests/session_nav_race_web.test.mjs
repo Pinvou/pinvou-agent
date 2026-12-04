@@ -23,6 +23,7 @@ import path from 'node:path';
 import test from 'node:test';
 import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
+import { dict } from './helpers/i18n-all.js';
 
 const webBridgeRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'src', 'platform', 'web');
 const read = relativePath => fs.readFileSync(path.join(webBridgeRoot, relativePath), 'utf8');
@@ -32,7 +33,9 @@ const readSharedHelpers = () => fs.readFileSync(path.join(webBridgeRoot, '..', '
 // rerenderFromMessages 的信封判定经 window.PinvouBridgeMessages（同样先于桥加载）。
 const readSharedMessages = () => fs.readFileSync(path.join(webBridgeRoot, '..', '..', 'shared', 'bridge-messages.js'), 'utf8');
 
-function bootWebBridge() {
+function bootWebBridge({ negotiated = false, language = 'zh' } = {}) {
+  const allowed = new Set(JSON.parse(read('access-policy.json')).allowed_commands);
+  let capabilitiesReady = true;
   const storage = new Map();
   const localStorage = {
     getItem(key) { return storage.has(key) ? storage.get(key) : null; },
@@ -57,26 +60,26 @@ function bootWebBridge() {
     web_access_load_session_chunk: 'load_session_chunk',
   };
   const resolveCommand = name => commandAliases[name] || name;
+  const invoke = (name, args, requestId) => {
+    const command = resolveCommand(name);
+    if (handlers[command]) return handlers[command](args, requestId);
+    if (handlers[name]) return handlers[name](args, requestId);
+    const d = deferreds[command] || deferreds[name];
+    if (d && d.promise) return d.promise;
+    return Promise.resolve(null);
+  };
   const windowObject = {
+    PinvouWebClientStrings: dict[language].uiPlatformMisc.webClientErrors,
     PinvouPlatform: {
       kind: 'web',
       isWeb: true,
       capabilities: {},
       can: () => false,
-      canInvoke: () => false,
-      areInvokeCapabilitiesReady: () => true,
+      canInvoke: command => capabilitiesReady && negotiated && allowed.has(command),
+      areInvokeCapabilitiesReady: () => capabilitiesReady,
     },
     __TAURI__: {
-      core: { invoke: (name, args) => {
-        // 归一名与原始名都查：用例登记 deferred 时两种名字混用
-        //（create 用 web_access_* 全名，list_sessions 用桌面短名）。
-        const command = resolveCommand(name);
-        if (handlers[command]) return handlers[command](args);
-        if (handlers[name]) return handlers[name](args);
-        const d = deferreds[command] || deferreds[name];
-        if (d && d.promise) return d.promise;
-        return Promise.resolve(null);
-      } },
+      core: { invoke, invokeWithRequestId: invoke },
       event: { listen: async (name, fn) => { (listeners[name] = listeners[name] || []).push(fn); return function () {}; } },
       dialog: { open: async () => null },
     },
@@ -140,19 +143,21 @@ function bootWebBridge() {
       return d;
     },
     setHandler(name, fn) { handlers[name] = fn; },
+    setCapabilitiesReady(ready) { capabilitiesReady = ready; },
     emit(name, payload) { (listeners[name] || []).forEach(fn => fn({ payload })); },
     fireWindow(type, detail) { windowObject.dispatchEvent({ type, detail }); },
     personas: api.personas,
+    chat: api.chat,
     sessions: api.sessions,
     interaction: api.interaction,
   };
 }
 
 // 一次性回传完整 transcript JSON 的分块下载应答（web 权威加载的唯一通道）。
-function chunkResponse(saved) {
+function chunkResponse(saved, downloadId = 'dl-test') {
   const encoded = Buffer.from(JSON.stringify(saved), 'utf8');
   return {
-    offset: 0, total: encoded.length, download_id: 'dl-test',
+    offset: 0, total: encoded.length, download_id: downloadId,
     data_base64: encoded.toString('base64'), eof: true,
   };
 }
@@ -180,6 +185,10 @@ test('web cold replay preserves first duplicate tool matching and cached session
       ] : [{ role: 'user', content: [{ type: 'text', text: 'Other session' }] }],
     });
   });
+
+  // 冷读回放夹具:web 桥冷读只取快照与时间线,不做修订号核对(桌面批8的
+  // 「版本查询-整对重读」收口是桌面专属,web 桥未实现),本用例钉的是冷回放
+  // 与缓存导航本身。
   assert.equal(await rt.sessions.switchToSession('replay-A'), true);
   const rows = () => Array.from(rt.view().chatItems.filter(item => item.type === 'tool'), item => ({
     command: item.args.command, output: item.output, state: item.state, success: item.success,
@@ -377,6 +386,19 @@ test('web archiveSession（scheduled run）：归档失败且无导航 → activ
   assert.equal(rt.view().activeSessionId, 'sched-run-1', '无新导航时成对回滚');
 });
 
+test('web atomic first turn remains single-owner after a later model choice', async () => {
+  const rt = bootWebBridge({ negotiated: true });
+  const acceptance = rt.defer('web_access_create_session_and_chat');
+  let separateCreates = 0;
+  rt.setHandler('create_session', () => { separateCreates++; return { id: 'unexpected-session' }; });
+  assert.equal(await rt.chat.sendMessage('use the default model'), true);
+  await rt.flat.switchModel(null, 'later-local-model');
+  assert.equal(await rt.chat.sendMessage('later input'), false);
+  assert.equal(separateCreates, 0);
+  acceptance.resolve({ id: 'atomic-session' });
+  await waitFor(() => rt.view().activeSessionId === 'atomic-session', 'atomic session published');
+});
+
 // ── 权威重载/对账的 tauri 对齐回归（FE14 分歧修复）──────────────────
 
 test('web 权威重载：旧 steered 消息携带的 <turn_meta> 信封必须在用户气泡中剥除', async () => {
@@ -476,4 +498,27 @@ test('web discardPlan：成功路径必须回写 planResolutionConfirmed（tauri
     const card = rt.view().chatItems.find(item => item.type === 'plan_card');
     return card && card.planResolutionConfirmed === true;
   }, '成功放弃方案后必须确认卡片已决议；否则 catch 复位守卫会把已放弃卡复活为 active');
+});
+
+// ── 旧版快照直通(2026-11-28 review P2 场景的 web 侧现状)── 披露:桌面
+// sessions.js 在此树独有后台批次序(backgroundLoadSeq)与前台归属验收守卫,
+// web 桥未实现该收口,对应的迟到后台读取/回填 behavioral 测试为桌面专属
+// (session_nav_race.test.mjs)。web 侧能锁定的契约是:快照不带修订号字段时
+// 冷读照常直通,时间线照常呈现,不做任何诊断或拦门。
+test('web cold read keeps the legacy pass-through when the snapshot itself has no revision', async () => {
+  const rt = bootWebBridge();
+  const chunkLoads = [];
+  rt.setHandler('web_access_load_session_chunk', ({ id }) => {
+    chunkLoads.push(id);
+    return chunkResponse({
+      metadata: { id, title: id }, artifacts: [],
+      messages: [{ role: 'user', content: [{ type: 'text', text: `${id} 的正文` }] }],
+    });
+  });
+  rt.setHandler('get_session_timeline', async () => [{ turn_id: 't-legacy', event: 'user_start', timestamp: 5, ts: '1970-01-01T00:00:05Z' }]);
+  assert.equal(await rt.sessions.switchToSession('chat-legacy'), true);
+  assert.equal(chunkLoads.length, 1,
+    'a legacy snapshot without its own revision must pass without a retry');
+  assert.equal(rt.view().turnTimeline.length, 1,
+    'the legacy pass-through keeps its timeline (no diagnostic, no gate)');
 });

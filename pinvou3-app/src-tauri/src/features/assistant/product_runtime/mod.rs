@@ -340,29 +340,65 @@ impl EnginePoolRuntime {
     }
 
     /// 提交用户消息，返回轮次句柄
+    ///
+    /// 顺序与交互发送路径（chat.rs）一致：先 `reserve_turn` 占住 turn gate，再
+    /// 登记 timing，最后发送。预约被拒（同会话已有在飞轮次）时本轮尚未登记——
+    /// 若先 `start_turn` 再预约，被拒的提交会在别人的在飞轮次上叠一条登记，
+    /// 它的 send_error 收口把整个队列清掉，在飞轮次的终态与 usage 随之丢失。
+    /// 登记之后的所有失败路径都必须收口 timing（send_error 终态）：轮次一旦
+    /// 登记却无终态，ACTIVE_TURNS 会残留死条目——has_active_turn 恒真会让晚到
+    /// 的查看者把死轮次误渲染成「处理中」，还会误拦同工作区的 Git 分支切换。
+    /// 收口按 timing id（`finish_turn_by_id`），只收本轮自己登记的那一条。
     pub(crate) async fn submit(&self, input: &TurnInput) -> Result<TurnHandle> {
-        let turn_id = timing::start_turn(&input.session_id);
-        if let Some(policy_id) = input.eval_tool_policy {
-            let policy = eval_tool_policy::resolve_eval_policy(match policy_id {
+        let eval_policy = match input.eval_tool_policy {
+            Some(policy_id) => Some(eval_tool_policy::resolve_eval_policy(match policy_id {
                 eval_tool_policy::EvalToolPolicy::ProductV1 => "pinvou-read-only-web/v1",
                 eval_tool_policy::EvalToolPolicy::GaiaPublicWebV1 => "pinvou-gaia-public-web/v1",
                 eval_tool_policy::EvalToolPolicy::GaiaOfflineV1 => "pinvou-gaia-offline/v1",
                 eval_tool_policy::EvalToolPolicy::GaiaFinalAnswerOnlyV1 => {
                     "pinvou-gaia-final-answer-only/v1"
                 }
-            })?;
-            self.pool
-                .send_eval_user_message(&input.session_id, input.content.clone(), policy)
-                .await?;
-        } else {
-            self.pool
-                .send_user_message(
-                    &input.session_id,
-                    input.content.clone(),
-                    input.mode,
-                    input.restrict_tools,
-                )
-                .await?;
+            })?),
+            None => None,
+        };
+        let reservation = self.pool.reserve_turn(&input.session_id)?;
+        let turn_id = timing::start_turn(&input.session_id);
+        // 预约 epoch 冻结在 reserve 时刻,紧跟登记绑定、不跨 await:未提交认领
+        // 按同一 epoch 精确收口本条目(与 chat.rs 的交互发送路径同一口径,
+        // 2026-11-26 review 指控 3)。
+        timing::bind_turn_epoch(&input.session_id, &turn_id, reservation.generation());
+        let send = match eval_policy {
+            Some(policy) => {
+                self.pool
+                    .send_admitted_eval_user_message(
+                        &input.session_id,
+                        input.content.clone(),
+                        policy,
+                        reservation,
+                    )
+                    .await
+            }
+            None => {
+                self.pool
+                    .send_admitted_user_message(
+                        &input.session_id,
+                        input.content.clone(),
+                        input.mode,
+                        input.restrict_tools,
+                        reservation,
+                    )
+                    .await
+            }
+        };
+        if let Err(error) = send {
+            // 只收自己登记的那一轮(见 timing::finish_turn_by_id)。
+            timing::finish_turn_by_id(
+                &input.session_id,
+                &turn_id,
+                "send_error",
+                Some(&format!("{error:#}")),
+            );
+            return Err(error);
         }
         Ok(TurnHandle {
             session_id: input.session_id.clone(),
@@ -537,6 +573,74 @@ mod tests {
         assert_eq!(
             classify_tool_failure("resource does not exist in the staged workspace"),
             "resource_not_found"
+        );
+    }
+
+    /// `submit` 必须先预约、再登记 timing（round-2 评审）：同会话已有在飞轮次时
+    /// `reserve_turn` 拒绝第二次提交，本轮必须尚未 `start_turn`。否则它会叠在
+    /// 在飞轮次的登记之上，自己的 send_error 收口把整个队列清掉——在飞轮次的
+    /// live 标记消失，终态与 usage 也落不下来。登记之后发送失败必须收口
+    /// （round-3 评审补钉）：不收口就在注册表里残留死条目。
+    ///
+    /// 这里钉源码而不执行 `submit`：它一路走到引擎 spawn（模型路由、provider、
+    /// 网络），单测里没有能确定驱动它的环境——原因不是「建不出真实 pool」。
+    /// 预约语句必须原样带 `?`：把 `?` 挪到登记之后
+    /// （`let r = reserve_turn(..); start_turn(..); let reservation = r?;`）
+    /// 同样过不了。
+    #[test]
+    fn submit_reserves_the_turn_before_registering_timing() {
+        let source = include_str!("mod.rs");
+        let signature =
+            "pub(crate) async fn submit(&self, input: &TurnInput) -> Result<TurnHandle> {";
+        let start = source.find(signature).expect("submit must exist");
+        let rest = &source[start + signature.len()..];
+        let body = rest.split("\n    }").next().unwrap_or(rest);
+        let reserve = body
+            .find("let reservation = self.pool.reserve_turn(&input.session_id)?;")
+            .expect("submit must reserve the turn, propagating a rejection before anything is registered");
+        let register = body
+            .find("timing::start_turn(")
+            .expect("submit must register the turn");
+        assert!(
+            reserve < register,
+            "a rejected reservation must find no timing entry to wipe:\n{body}"
+        );
+        assert_eq!(
+            body.matches("reserve_turn(").count(),
+            1,
+            "submit must reserve exactly once"
+        );
+        assert_eq!(
+            body.matches("timing::start_turn(").count(),
+            1,
+            "submit must register exactly once, after admission"
+        );
+
+        // 登记之后的发送失败分支：先收口，再把错误抛出去。
+        let failure = body
+            .split("if let Err(error) = send {")
+            .nth(1)
+            .expect("submit must handle a failed send");
+        let release = failure
+            .find(
+                "timing::finish_turn_by_id(\n                &input.session_id,\n                &turn_id,\n                \"send_error\",",
+            )
+            .expect("a failed send must close, by timing id, the entry it registered");
+        assert_eq!(
+            failure.matches("timing::finish_turn_by_id(").count(),
+            1,
+            "the failure arm must close exactly once"
+        );
+        assert!(
+            !failure.contains("timing::finish_turn("),
+            "the failure arm must never use the session-keyed finish:\n{failure}"
+        );
+        let bail = failure
+            .find("return Err(error);")
+            .expect("the failure arm must propagate the error");
+        assert!(
+            release < bail,
+            "the timing entry must be closed before the error propagates:\n{failure}"
         );
     }
 }

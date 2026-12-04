@@ -42,13 +42,17 @@ pub async fn chat(
     attachments: Option<Vec<crate::features::files::file_ingest::IngestResult>>,
     session_id: Option<String>,
     restrict_tools: Option<bool>,
+    // Scene-routed sends wrap the composer text into a routing payload before
+    // it reaches the engine; the bridge passes the unwrapped composer text so
+    // auto-titling records what the user actually typed (#2806 re-review).
+    title_text: Option<String>,
     pool: State<'_, EnginePool>,
     acp_pool: State<'_, crate::features::codex_acp::AcpPool>,
     store: State<'_, SessionStore>,
     app: AppHandle,
 ) -> Result<(), String> {
     let trimmed = message.trim();
-    if trimmed.is_empty() && attachments.as_ref().is_none_or(|a| a.is_empty()) {
+    if trimmed.is_empty() && attachments.as_ref().map_or(true, |a| a.is_empty()) {
         return Err("empty message".to_string());
     }
     // 多 session 并发:消息显式路由到指定 session(前端传 session_id);兼容旧前端时
@@ -57,6 +61,11 @@ pub async fn chat(
     if acp_pool.is_acp(&sid) {
         return Err("ACP 代码会话必须通过独立代码页面发送".to_string());
     }
+    // Scheduled-run sessions have no interactive chat entry: reject them here
+    // with the stable error instead of the incidental store load failure that
+    // reserve_turn would produce (ensure_chat_session fail-closes on unknown
+    // ids too, so a forged sid cannot probe the store).
+    super::sessions::ensure_chat_session(&store, &sid, "chat")?;
     let reservation = pool
         .reserve_turn(&sid)
         .map_err(|error| format!("reserve chat turn: {error:#}"))?;
@@ -65,6 +74,7 @@ pub async fn chat(
         attachments,
         sid,
         restrict_tools,
+        title_text,
         reservation,
         &pool,
         &store,
@@ -80,31 +90,17 @@ pub(crate) async fn chat_with_reservation(
     attachments: Option<Vec<crate::features::files::file_ingest::IngestResult>>,
     sid: String,
     restrict_tools: Option<bool>,
+    title_text: Option<String>,
     reservation: TurnReservation,
     pool: &EnginePool,
     store: &SessionStore,
     app: &AppHandle,
 ) -> Result<(), String> {
-    if message.trim().is_empty() && attachments.as_ref().is_none_or(|a| a.is_empty()) {
+    if message.trim().is_empty() && attachments.as_ref().map_or(true, |a| a.is_empty()) {
         return Err("empty message".to_string());
     }
-    // 默认标题会话用首条消息自动命名（原生代码会话与 ACP 同一语义）。
-    // 命名失败不阻断发送——标题是展示层信息，正文投递才是关键路径。
-    // A leading session-mention injection block is stripped before the
-    // fallback branch (first_send_title_source): a refs-only + attachment
-    // first send still titles after the attachment basename.
-    let title_source = super::sessions::first_send_title_source(
-        message.trim(),
-        attachments
-            .as_deref()
-            .unwrap_or_default()
-            .first()
-            .map(|attachment| attachment.basename.as_str()),
-    )
-    .to_string();
-    if let Err(error) = super::sessions::apply_default_session_title(store, &sid, &title_source) {
-        log::warn!("[pinvou3][chat] auto title failed for {sid}: {error}");
-    }
+    let is_scheduled = store.scheduled_profile(&sid).is_some();
+    let mode_state = store.mode_state(&sid);
     let chat_started_at = std::time::Instant::now();
     let message_len = message.len();
     let attachment_count = attachments.as_ref().map_or(0, Vec::len);
@@ -127,7 +123,6 @@ pub(crate) async fn chat_with_reservation(
                 .map(|session| session.messages.len())
                 .map_err(|error| format!("load Session {sid} for attachment references: {error:#}"))
         })?;
-    let is_scheduled = store.scheduled_profile(&sid).is_some();
     if is_scheduled {
         for attachment in attachments.as_deref().unwrap_or_default() {
             validate_staged_attachment_basename(&attachment.basename).map_err(|error| {
@@ -184,6 +179,26 @@ pub(crate) async fn chat_with_reservation(
             _ => IMAGE_INPUT_UNSUPPORTED_ERROR.to_string(),
         });
     }
+    // 默认标题会话用首条消息自动命名（原生代码会话与 ACP 同一语义）。
+    // 命名失败不阻断发送——标题是展示层信息，正文投递才是关键路径。
+    // A leading session-mention injection block is stripped before the
+    // fallback branch (first_send_title_source): a refs-only + attachment
+    // first send still titles after the attachment basename.
+    //
+    // 次序约束（2026-11-27 评审 P3，2026-11-28 复审 P3 扩展）：自动命名必须
+    // 在一切 early-return 明确失败之后落笔——上方的能力拒绝、下方的图片暂存
+    // （`?` 传播）都是「明确未送出」的失败点，被拒绝/失败的尝试不得消耗默认名
+    // 的命名资格，否则「带图消息被拒或暂存失败 → 改正文重试成功」的会话会
+    // 永久保留失败那次的题名，重试的首发正文再也写不进去。题名源先在装配前
+    // 算好（message/attachments 随下方装配 move），落笔推迟到暂存成功之后。
+    let title_source = super::sessions::auto_title_source(
+        title_text.as_deref(),
+        message.trim(),
+        attachments
+            .first()
+            .map(|attachment| attachment.basename.as_str()),
+    )
+    .to_string();
     // 展示/持久化文本统一用 JSON 数组形式(前端 attachment-message.js 契约,
     // 无损表达含 ` · ` 等分隔符的合法文件名)。
     let display_content = display_chat_message(&message, &attachments);
@@ -212,6 +227,11 @@ pub(crate) async fn chat_with_reservation(
             reference_absolute,
         )
     };
+    // 落笔点（次序约束见上方题名源注释）：图片暂存成功之后才写默认名标题，
+    // 手工题名保护不变（默认名上的条件写 CAS）。
+    if let Err(error) = super::sessions::apply_default_session_title(store, &sid, &title_source) {
+        log::warn!("[pinvou3][chat] auto title failed for {sid}: {error}");
+    }
     super::personas::unequip_persona_deleted_elsewhere(app, store, &sid);
     let pending_injections = store.take_pending_turn_injections(&sid);
     // Side B 卡片池: 加持后首条消息一次性 prepend 完整人设 body(agency-agents-zh)。
@@ -286,7 +306,6 @@ pub(crate) async fn chat_with_reservation(
         }
     }
     // 取该 session 的 mode 状态（mode + 多智能体开关）。
-    let mode_state = store.mode_state(&sid);
     // 多智能体模式（ADR-0006）：所有产生模型 turn 的入口共用同一装配——快照
     // 与候选行同源捕获；蜂群契约本体在 spawn 级 instructions，用户内容逐字透传。
     // 候选匹配只看用户原文（raw_message），不看 full 里已拼接的 persona 正文 /
@@ -316,29 +335,92 @@ pub(crate) async fn chat_with_reservation(
     // 也覆盖计数失败导致的 None 序号快照）。
     let mut created_snapshot_id: Option<String> = None;
     if store.is_code_session(&sid) {
+        let store_count = store.clone();
+        let sid_count = sid.clone();
+        let checkpoint_ledger = roots.ledger.clone();
+        let checkpoint_execution = roots.execution.clone();
         // The turn-checkpoint label is user-facing on the rewind surface: strip
         // the session-mention injection block the way titles/bubbles do, so a
         // refs-carrying first turn labels the checkpoint with the user's text
-        // instead of the machine contract (review round-10 M1). Lookalike
-        // prose passes through unchanged, matching the strip semantics. A
-        // refs-only turn (no user text after the strip) persists an EMPTY
-        // label by intent (round-16 m2): the rewind UI keys off checkpoint
-        // counts, and an empty label beats leaking the contract header.
+        // instead of the machine contract (upstream review round-10 M1). A
+        // refs-only turn persists an EMPTY label by intent (round-16 m2): the
+        // rewind UI keys off checkpoint counts, and an empty label beats
+        // leaking the contract header.
         let checkpoint_label = super::sessions::strip_session_mention_block(&display_content)
             .trim()
             .to_string();
-        created_snapshot_id = super::checkpoints::create_turn_checkpoint(
-            store,
-            &sid,
-            roots.ledger.clone(),
-            roots.execution.clone(),
-            checkpoint_label,
-            "chat",
-        )
+        let snapshot = tauri::async_runtime::spawn_blocking(move || {
+            // 执行根体积门（对齐底座 snapshot 机制）：超过 2GB 的目录不做快照——
+            // 全量 add -A 的 IO 与影子仓库存储都不划算，该轮如实没有回退入口
+            // （返回 None 表示主动跳过，与快照失败区分）。
+            if !crate::features::code_checkpoints::execution_root_within_snapshot_budget(
+                &checkpoint_execution,
+                &checkpoint_ledger,
+            ) {
+                return Ok(None);
+            }
+            // turn 序号用 is_user_turn_prompt 同口径计数（tool_result 不计入），
+            // 计数失败（会话加载失败等）登记 None，前端按顺序兜底对齐。会话 JSON
+            // 读取是阻塞 IO，与快照同驻 spawn_blocking。
+            let turn_number = store_count
+                .load(&sid_count)
+                .map(|session| {
+                    crate::features::code_checkpoints::count_user_turns(&session.messages) + 1
+                })
+                .ok();
+            crate::features::code_checkpoints::create_checkpoint(
+                &checkpoint_ledger,
+                &checkpoint_execution,
+                turn_number,
+                crate::features::code_checkpoints::CheckpointKind::Turn,
+                &checkpoint_label,
+            )
+            .map(Some)
+        })
         .await;
+        match snapshot {
+            Ok(Ok(Some(meta))) => {
+                created_snapshot_id = Some(meta.id);
+            }
+            Ok(Ok(None)) => {
+                log::info!(
+                    "[pinvou3][chat] checkpoint skipped sid={sid}: execution root over snapshot size budget or not fully readable (see earlier checkpoint estimate log)"
+                );
+            }
+            Ok(Err(error)) => {
+                // git alias 冲突（大小写不敏感目录下 Makefile/makefile 共存）会让
+                // 该会话每轮快照都失败、永久没有回退入口——error 级显式上报，
+                // 不静默 warn（评审 M1）。
+                if format!("{error:#}").contains("alias") {
+                    log::error!(
+                        "[pinvou3][chat] checkpoint failed (git alias conflict, session has no rewind entries) sid={sid}: {error:#}"
+                    );
+                } else {
+                    log::warn!("[pinvou3][chat] checkpoint failed sid={sid}: {error:#}")
+                }
+            }
+            Err(error) => {
+                log::warn!("[pinvou3][chat] checkpoint task failed sid={sid}: {error}")
+            }
+        }
     }
     let send_started_at = std::time::Instant::now();
-    crate::features::assistant::timing::start_turn(&sid);
+    // 追加发送:本轮用户消息即将落在会话记录的末尾,该下标作为在飞轮次的锚点。
+    let timing_turn_id = super::sessions::start_turn_anchored_async(
+        store.clone(),
+        sid.clone(),
+        |messages| Some(messages.len()),
+        false,
+    )
+    .await;
+    // 预约的轮次 epoch 冻结在 reserve 时刻(TurnReservation::generation),紧跟
+    // 登记绑定、不跨 await:未提交认领按同一 epoch 精确收口本条目,不再按会话
+    // 弹队尾(2026-11-26 review 指控 3)。
+    crate::features::assistant::timing::bind_turn_epoch(
+        &sid,
+        &timing_turn_id,
+        reservation.generation(),
+    );
     log::info!(
         "[pinvou3][chat] engine send start sid={} mode={:?} content_len={}",
         sid,
@@ -396,8 +478,11 @@ pub(crate) async fn chat_with_reservation(
             Ok(())
         }
         Err(e) => {
-            crate::features::assistant::timing::finish_turn(
+            // 只收自己登记的那一轮:预约可能在登记之前就已被认领作废,此后
+            // 新一轮已经登记——按会话收口会把它的登记一并清掉。
+            crate::features::assistant::timing::finish_turn_by_id(
                 &sid,
+                &timing_turn_id,
                 "send_error",
                 Some(&format!("{e:#}")),
             );

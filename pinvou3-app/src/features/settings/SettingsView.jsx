@@ -5,8 +5,8 @@ import { ConfirmDialog } from '../../components/ConfirmDialog.jsx';
 import PetSettingsSection from '../pet/PetSettingsSection.jsx';
 import { DEFAULT_PET_ID } from '../pet/pet-registry.js';
 import { bridge, isLocalModel, useBridgeState } from '../../hooks/useBridge.js';
-import { can, isWeb } from '../../shared/platform.js';
 import { copyClipboardText } from '../../shared/clipboard.js';
+import { can, isWeb } from '../../shared/platform.js';
 import { isImeComposing } from '../../shared/ime-guard.mjs';
 import { pathBasename } from '../../shared/path-utils.js';
 import { invokeTauri } from '../../platform/tauri/client.js';
@@ -23,7 +23,9 @@ import {
   reasoningEffortForModelSwitch, normalizeStoredReasoningEffort,
 } from './model-catalog.js';
 import { CommunityPanel } from './CommunityPanel.jsx';
-import { COMMUNITY_DISCUSSIONS_URL } from './community-config.js';
+import {
+  COMMUNITY_DISCUSSIONS_URL,
+} from './community-config.js';
 import { ProvidersSection } from './ProvidersSection.jsx';
 import {
   VOICE_POSTPROCESS_ENABLED_KEY,
@@ -105,6 +107,7 @@ function imageCapabilityForCatalogModel(model) {
 // Stable default: avoid creating a fresh array literal on every render (react/no-unstable-default-props).
 /** @type {SettingsModelEntry[]} */
 const EMPTY_MODELS = [];
+const DEFAULT_ENABLED_SEARCH_PROVIDERS = ['bing'];
 
 /**
  * @param {MemoryItem} item - Memory item with timestamps.
@@ -122,8 +125,7 @@ const formatMemoryTime = (item, copy) => {
   return copy.memoryTimeDate(date.getMonth() + 1, date.getDate());
 };
 
-// Keychain credential check (shared by the model form and the search-source list): credentials exist, or
-// credential_state is explicitly marked configured / env_override.
+// Keychain credential check: credentials exist, or credential_state is explicitly configured / env_override.
 function hasStoredCredential(record) {
   const state = (record && record.credential_state) || ((record && record.has_secret) ? 'configured' : 'missing');
   return !!(record && record.has_secret) || state === 'configured' || state === 'env_override';
@@ -201,7 +203,6 @@ function hasStoredCredential(record) {
       );
     };
 
-
     const WebAccessModal = ({ bs, t, onClose }) => {
       const canManageWebAccess = can('webAccessAdmin');
       const [refreshConfirmOpen, setRefreshConfirmOpen] = useState(false);
@@ -237,7 +238,7 @@ function hasStoredCredential(record) {
         try {
           await bridge.remoteControl.refreshRemoteControlQr(null);
           setRefreshConfirmOpen(false);
-        } catch { /* ignore close failure */ } finally {
+        } catch { /* refresh failure keeps the dialog open for a retry */ } finally {
           setActionBusy(false);
         }
       }
@@ -287,23 +288,10 @@ function hasStoredCredential(record) {
         finally { setActionBusy(false); }
       }
 
-      // Escape closes the layered dialog: the rotate-confirm overlay first, then the
-      // modal itself. Skipped while an action is in flight so an in-progress call is
-      // never discarded mid-flight.
-      useEffect(() => {
-        const onModalKeyDown = (e) => {
-          if (e.key !== 'Escape' || actionBusy) return;
-          if (refreshConfirmOpen) setRefreshConfirmOpen(false);
-          else onClose();
-        };
-        window.addEventListener('keydown', onModalKeyDown);
-        return () => window.removeEventListener('keydown', onModalKeyDown);
-      }, [actionBusy, refreshConfirmOpen, onClose]);
-
       if (!canManageWebAccess) return null;
 
       return (
-        // biome-ignore lint/a11y/useKeyWithClickEvents: background click-to-close layer; keyboard path handled by the Escape listener and the close button
+        // biome-ignore lint/a11y/useKeyWithClickEvents: background click-to-close layer; the close button remains the keyboard-accessible path
         <div role="dialog" aria-modal="true" aria-label={remoteCopy.title} className="fixed inset-0 z-[90] flex items-center justify-center p-4 bg-black/45" onClick={onClose}>
           {/* biome-ignore lint/a11y/useKeyWithClickEvents: click-bubbling stop layer; keyboard events need no bubbling */}
           {/* biome-ignore lint/a11y/noStaticElementInteractions: click-bubbling stop layer; non-interactive container */}
@@ -349,9 +337,8 @@ function hasStoredCredential(record) {
               </div>
             ) : (
               <div className={`text-[13px] px-3 py-4 rounded-xl bg-[#F1F3F4] text-[#3C4043] dark:bg-white/5 dark:text-[#C4C7C5]`}>
-                {/* Round-11 复审 minor:错误文本已由状态行 detail 与红色横幅
-                    各渲染一次;占位盒退回「未开启」缺省,同一句恢复提示不再
-                    在 420px 弹窗里连排三遍。 */}
+                {/* 错误文本已由状态行 detail 与红色横幅各渲染一次;占位盒退回
+                    「未开启」缺省,同一句恢复提示不再在弹窗里连排三遍。 */}
                 {webAccess.starting
                   ? remoteCopy.generating
                   : (statusKey === 'error' ? remoteCopy.notStarted : (webAccessErrorText || remoteCopy.notStarted))}
@@ -384,11 +371,8 @@ function hasStoredCredential(record) {
                   className="px-3.5 py-2 rounded-full text-[13px] bg-[#0B57D0] text-white hover:bg-[#0A4BB8] disabled:opacity-50 dark:bg-[#A8C7FA] dark:text-[#062E6F] dark:hover:bg-[#C2DBFF]">{remoteCopy.enable}</button>}
             </div>
             {refreshConfirmOpen && (
-              // biome-ignore lint/a11y/useKeyWithClickEvents: background click-to-close layer; keyboard path handled by the Escape listener and the cancel button
-              // biome-ignore lint/a11y/noStaticElementInteractions: background click-to-close layer; non-interactive container
+              // biome-ignore lint/a11y/useKeyWithClickEvents: background click-to-close layer; the cancel button remains the keyboard-accessible path
               <div className="absolute inset-0 z-10 flex items-center justify-center p-4 rounded-[22px] bg-black/55" onClick={() => !actionBusy && setRefreshConfirmOpen(false)}>
-                {/* biome-ignore lint/a11y/useKeyWithClickEvents: click-bubbling stop layer; keyboard events need no bubbling */}
-                {/* biome-ignore lint/a11y/noStaticElementInteractions: click-bubbling stop layer; non-interactive container */}
                 <div onClick={e => e.stopPropagation()} className={`w-full max-w-[330px] rounded-[18px] p-5 shadow-2xl bg-white dark:bg-[#2A2B2D]`}>
                   <div className="text-[16px] font-semibold">{remoteCopy.refreshTitle}</div>
                   <div className={`text-[13px] leading-relaxed mt-2 text-[#5F6368] dark:text-[#B7BBC0]`}>{remoteCopy.refreshDesc}</div>
@@ -424,10 +408,16 @@ function hasStoredCredential(record) {
       const [providerKey, setProviderKey] = useState(initialProvider ? initialProvider.key : '');
       const [providerKind, setProviderKind] = useState(initial.provider_kind || (initialProvider && initialProvider.providerKind) || (modelScope === 'cloud' ? PROVIDER_KIND_OFFICIAL_API : ''));
       const [vendor, setVendor] = useState(initial.vendor || (initialProvider && initialProvider.vendor) || '');
-      const [endpointMode, setEndpointMode] = useState((initialProvider && initialProvider.endpointMode) || '');
+      const [endpointMode, setEndpointMode] = useState(initial.endpoint_mode || (initialProvider && initialProvider.endpointMode) || '');
       const [model, setModel] = useState(initial.model || '');
       const [baseUrl, setBaseUrl] = useState(initial.base_url || '');
       const [contextWindow, setContextWindow] = useState(initial.context_window_tokens ? String(initial.context_window_tokens) : '');
+      // 上下文字段的编辑意图:表单挂载时的快照可能是旧值(后台商店同步可能已
+      // 把旧 32K 修复为 256K 并落盘一次性迁移标记)。未编辑时保存带
+      // preserve_context_window_tokens,后端保留库内最新值;用户编辑过(含目录
+      // 切换等显式重置)才提交表单值,显式改回 32K/清空仍然有效。
+      // 独立的编辑意图也保护首次探测期间刚确认的选择，即使仍为原来的 32K。
+      const [contextWindowTouched, setContextWindowTouched] = useState(false);
       const [maxOutput, setMaxOutput] = useState(initial.max_output_tokens ? String(initial.max_output_tokens) : '');
       // Thinking effort: initialize from the stored value (normalize first —
       // legacy records may carry pre-normalization values such as deepseek's
@@ -446,6 +436,12 @@ function hasStoredCredential(record) {
       const [noAuth, setNoAuth] = useState(!initial.__new && initial.preset !== 'local_vllm' && initial.provider_kind !== PROVIDER_KIND_CODING_PLAN && initial.auth_mode === 'none');
       // 端口输入框（base_url 行内）的行内校验错误；与 localPortError（检测框）独立。
       const [baseUrlPortError, setBaseUrlPortError] = useState(null);
+      // 端口框编辑草稿：null = 未在编辑（回显 base_url 派生值）。编辑期间逐键只更新
+      // 草稿并即时校验，blur/Enter 才提交到 base_url —— WHATWG 默认端口归一化会把
+      // 中间输入（http 下打到 "80"、https 下打到 "443"）瞬间归一成空串再回显，逐键
+      // 改写 base_url 会让 8080/4430 这类常用端口无法连续键入（review zhuowp
+      // 2026-11-18 P2：端口框无法逐键输入常用端口）。
+      const [baseUrlPortDraft, setBaseUrlPortDraft] = useState(null);
       const [localKeyEnabled, setLocalKeyEnabled] = useState(!initial.__new && initial.preset === 'local_vllm' && !!initial.has_secret);
       const [pickerOpen, setPickerOpen] = useState(!!initial.__new && initial.preset !== 'local_vllm');
       const [pickerTab, setPickerTab] = useState(initial.__scope === 'local' ? 'local' : 'cloud');
@@ -562,6 +558,7 @@ function hasStoredCredential(record) {
         trimInputs: true,
         noAuth,
       });
+       
       function normalizeConnectionTestResult(value, isCodingPlanProvider) {
         if (value && typeof value === 'object' && !Array.isArray(value)) {
           const code = String(value.code || (value.ok ? 'ok' : 'unknown'));
@@ -597,6 +594,7 @@ function hasStoredCredential(record) {
         if (!imageCapabilityTouched) setImageCapability(imageCapabilityForCatalogModel(nextModel));
         if (!nameTouched) setName(p === 'local_vllm' ? settingsCopy.localModelName(nextModel) : (item.custom ? group.title : (item.title || presetProviderLabel(p, t))));
         setContextWindow(p === 'local_vllm' ? '262144' : '');
+        setContextWindowTouched(true);
         // The output cap is no longer prefilled with 24K: left empty like
         // cloud/custom, declared uniformly by the runtime window tiers.
         setMaxOutput('');
@@ -674,31 +672,41 @@ function hasStoredCredential(record) {
         }
       }
       // base_url 的显式端口（无显式端口 = ''，即走 scheme 默认）。
-      // 端口框输入 → 原位改写 base_url 的端口（保留 scheme/host/path）。
-      // 校验口径与本地检测端口框一致：空串 = 移除显式端口（走 scheme 默认）；
-      // 非纯数字或超出 1-65535（含 0）只报错不改 URL，输入框值始终由 base_url
-      // 派生，因此非法输入会被弹回上一个合法值。
-      function handleBaseUrlPortChange(raw) {
+      // 编辑期（草稿非空）：逐键只更新草稿并按同一口径即时校验（空串合法 =
+      // 移除显式端口走 scheme 默认；非纯数字或超出 1-65535 含 0 报错），不触碰
+      // base_url。提交期（blur/Enter）：草稿合法才原位改写 base_url 的端口
+      // （保留 scheme/host/path）；非法提交保留草稿文本与错误提示等待修正，
+      // 不把输入弹回旧值 —— 逐键改写会被 WHATWG 默认端口归一化破坏中间输入
+      // （review zhuowp 2026-11-18 P2）。
+      function validateBaseUrlPortDraft(raw) {
         const trimmed = raw.trim();
         if (trimmed === '') {
-          const parsed = parseHttpUrl(baseUrl);
-          if (!parsed) return;
-          parsed.port = '';
           setBaseUrlPortError(null);
-          handleBaseUrlChange(serializeParsedBaseUrl(parsed));
-          return;
+          return true;
         }
-        const port = /^\d+$/.test(trimmed) ? Number(trimmed) : NaN;
+        const port = /^\d+$/.test(trimmed) ? Number(trimmed) : NaN;  
         if (!Number.isSafeInteger(port) || port < 1 || port > 65535) {
           setBaseUrlPortError(settingsCopy.localPortInvalid);
-          return;
+          return false;
         }
+        setBaseUrlPortError(null);
+        return true;
+      }
+      function commitBaseUrlPortDraft() {
+        if (baseUrlPortDraft === null) return;
+        const raw = baseUrlPortDraft;
+        if (!validateBaseUrlPortDraft(raw)) return;
+        setBaseUrlPortDraft(null);
         const parsed = parseHttpUrl(baseUrl);
         if (!parsed) return;
-        parsed.port = String(port);
-        setBaseUrlPortError(null);
+        const trimmed = raw.trim();
+        parsed.port = trimmed === '' ? '' : String(Number(trimmed));
         handleBaseUrlChange(serializeParsedBaseUrl(parsed));
       }
+      // base_url 在编辑之外被改动（预设切换、表单重置等）时，草稿失去意义，
+      // 丢弃并回到派生回显。
+      // eslint-disable-next-line react-hooks/set-state-in-effect -- one-shot draft discard when base_url/preset changes outside the port editor; mirrors the derived readback
+      useEffect(() => { setBaseUrlPortDraft(null); }, [baseUrl, preset]);
       // URL API 的 toString 在空路径时补一个尾斜杠；只剥这个补出来的斜杠，
       // 不顺手动用户自己写的路径尾斜杠（如 .../v1/ —— 与直接编辑 URL 行的
       // 行为一致，手动输入不归一化）。裸主机（pathname === '/'）上用户自己
@@ -717,15 +725,17 @@ function hasStoredCredential(record) {
         const probedContext = Number(result.context_window_tokens);
         const probedOutput = Number(result.max_output_tokens);
         let filled = false;
-        if (!latestFieldsRef.current.contextWindow && Number.isFinite(probedContext) && probedContext > 0) { setContextWindow(String(probedContext)); filled = true; }
+        // 探测回填视同手动编辑(2026-12-04 round-4 m-6)：不置 touched 的话
+        // doSave 仍带 preserve_context_window_tokens=true，后端会用旧记录的
+        // 空值覆盖提交——绿色"已从端点回填"提示与实际落库不一致。
+        if (!latestFieldsRef.current.contextWindow && Number.isFinite(probedContext) && probedContext > 0) { setContextWindow(String(probedContext)); setContextWindowTouched(true); filled = true; }
         if (!latestFieldsRef.current.maxOutput && Number.isFinite(probedOutput) && probedOutput > 0) { setMaxOutput(String(probedOutput)); filled = true; }
         if (filled) setFilledFromEndpoint(true);
       }
+
       async function handleTest() {
         if (!bridge.available) return;
         setTesting(true); setTestResult(null);
-        // 测试连接要与保存后的鉴权形态一致：免鉴权声明生效时不携带已输入
-        // 的 key（开关开着时 key 行隐藏，但已输入的 key 仍残留 state）。
         const testKey = !isLocalPreset && !isCodingPlan && noAuth
           ? ''
           : keyAction === 'replace' || (isLocalPreset && localKeyEnabled) ? apiKey.trim() : '';
@@ -734,8 +744,6 @@ function hasStoredCredential(record) {
         // 不打扰用户。
         const probedBaseUrl = baseUrl.trim();
         try {
-          // noAuth 随请求下发：后端据此跳过已保存凭据回退（残留 key 不得
-          // 在保存前发往新填的 URL，与保存后的鉴权形态完全一致）。
           const result = await bridge.models.testModelConnection(baseUrl.trim(), testKey, initial.__new ? null : initial.id, !isLocalPreset && !isCodingPlan && noAuth);
           if (baseUrlRef.current.trim() !== probedBaseUrl) return;
           setTestResult(normalizeConnectionTestResult(result, isCodingPlan));
@@ -760,7 +768,8 @@ function hasStoredCredential(record) {
         if (!bridge.available || typeof bridge.models.probeEndpointModels !== 'function' || fetchingModels) return;
         const probedBaseUrl = baseUrl.trim();
         if (!probedBaseUrl) return;
-        const probedAuth = !isLocalPreset && !isCodingPlan && noAuth ? '' : keyAction === 'replace' || (isLocalPreset && localKeyEnabled) ? apiKey.trim() : '';
+        const probedNoAuth = !isLocalPreset && !isCodingPlan && noAuth;
+        const probedAuth = probedNoAuth ? '' : keyAction === 'replace' || (isLocalPreset && localKeyEnabled) ? apiKey.trim() : '';
         const probedPreset = preset;
         // 探测序号递增:picker 以此为 key 重挂,新列表的 filter/滚动干净复位。
         setEndpointFetchSeq(seq => seq + 1);
@@ -785,6 +794,7 @@ function hasStoredCredential(record) {
           // 切免鉴权或换 preset,旧凭证探得的列表不得在新凭证下打开
           // (picker 的 Add 会按当前凭证落库,旧列表的模型可能无权访问)。
           if (probeAuthRef.current !== probedAuth) return;
+          if (probeNoAuthRef.current !== probedNoAuth) return;
           if (probePresetRef.current !== probedPreset) return;
           setEndpointListing(listing && typeof listing === 'object' ? listing : { status: 'error', models: [] });
           setEndpointPickerOpen(true);
@@ -796,6 +806,7 @@ function hasStoredCredential(record) {
           // reject 路径同键(review P2 2026-11-17):旧凭证的探测失败同样不得
           // 以提示挂在新凭证表单下。
           if (probeAuthRef.current !== probedAuth) return;
+          if (probeNoAuthRef.current !== probedNoAuth) return;
           if (probePresetRef.current !== probedPreset) return;
           setFetchModelsMessage(normalizeConnectionTestResult(e, isCodingPlan));
         }
@@ -834,7 +845,7 @@ function hasStoredCredential(record) {
           provider_kind: providerKind || null,
           vendor: vendor || null,
           endpoint_mode: endpointMode || null,
-          auth_mode: !isLocalPreset && !isCodingPlan && noAuth ? 'none' : null,
+          auth_mode: noAuthActive ? 'none' : null,
           image_capability_override: imageCapability || 'pinvou',
           vision_model_id: null,
           reasoning_effort: null,
@@ -963,18 +974,20 @@ function hasStoredCredential(record) {
         finally { setImageTesting(false); }
       }
       const isLocalPreset = preset === 'local_vllm';
+      // base_url 的解析结果：端口框的回显值与只读态都由它派生（URL 不可解析
+      // 时端口框只读置空）。
+      const parsedBaseUrl = parseHttpUrl(baseUrl);
       // 端点探测的有效鉴权载荷同款镜像(review P2 2026-11-17):探测在飞时换 key
       // 或切免鉴权姿态,旧账号的列表不得在新凭证下打开——凭据维度并入失效键。
       // (镜像必须位于 isLocalPreset/isCodingPlan 声明之后:render 路径在此处
       // 直读它们,声明前直读是 TDZ 崩溃——noInvalidUseBeforeDeclaration。)
       const probeAuthRef = useRef('');
       probeAuthRef.current = !isLocalPreset && !isCodingPlan && noAuth ? '' : keyAction === 'replace' || (isLocalPreset && localKeyEnabled) ? apiKey.trim() : ''; // eslint-disable-line react-hooks/refs -- synchronously mirror the effective auth payload
+      const probeNoAuthRef = useRef(false);
+      probeNoAuthRef.current = !isLocalPreset && !isCodingPlan && noAuth; // eslint-disable-line react-hooks/refs -- mirror the effective keyless posture
       // 协议 preset 同款镜像:同 URL 同凭证但 preset 切换,列表语义同样属于旧协议。
       const probePresetRef = useRef(preset);
       probePresetRef.current = preset; // eslint-disable-line react-hooks/refs -- synchronously mirror the live protocol preset
-      // base_url 的解析结果：端口框的回显值与只读态都由它派生（URL 不可解析
-      // 时端口框只读置空）。
-      const parsedBaseUrl = parseHttpUrl(baseUrl);
       const showProviderModelField = !isLocalPreset && !!activeProvider && Array.isArray(activeProvider.items) && activeProvider.items.length > 0;
       const showModelIdField = isLocalPreset || customModel || showProviderModelField;
       // API 地址字段：本地预设始终可见（端口写在 URL 里）；云端预设全部可见
@@ -1004,7 +1017,9 @@ function hasStoredCredential(record) {
       const credentialState = initial.credential_state || (initial.has_secret ? 'configured' : 'missing');
       const hasSavedKey = hasStoredCredential(initial);
       const hasUsableApiKey = isLocalPreset || noAuthActive || hasSavedKey || !!apiKey.trim();
-      const canSave = !!(saveName && model.trim() && baseUrl.trim() && hasUsableApiKey);
+      // 端口草稿非法(未通过 blur 提交)时禁止保存：否则字段显示被拒草稿、
+      // 落库的却是旧端口，红字提示又随弹窗关闭消失(round-4 m-18)。
+      const canSave = !!(saveName && model.trim() && baseUrl.trim() && hasUsableApiKey) && !baseUrlPortError;
       async function toggleApiKeyVisibility() {
         const nextVisible = !showKey;
         if (nextVisible && hasSavedKey && !apiKey.trim() && credentialState !== 'env_override' && initial.id && bridge.models.revealModelApiKey) {
@@ -1033,8 +1048,12 @@ function hasStoredCredential(record) {
       async function doSave() {
         if (!canSave || savingModel) return;
         const id = initial.__new ? makeModelId() : initial.id;
-        const contextTokens = Number(contextWindow);
-        const outputTokens = Number(maxOutput);
+        // Endpoint rows may carry unit-suffixed probe values; parseInt's leading-prefix
+      // parse is intentional (Number() would NaN them) — unicorn/prefer-number-coercion.
+      // eslint-disable-next-line unicorn/prefer-number-coercion
+      const contextTokens = Number.parseInt(contextWindow, 10);
+        // eslint-disable-next-line unicorn/prefer-number-coercion -- see contextTokens above
+      const outputTokens = Number.parseInt(maxOutput, 10);
         const nextKeyAction = isLocalPreset
           ? (localKeyEnabled && apiKey.trim() ? 'replace' : 'keep_existing')
           : cloudCredentialAction();
@@ -1051,6 +1070,8 @@ function hasStoredCredential(record) {
             id, name: saveName, preset,
             alias: showAliasField ? (alias.trim() || null) : null,
             context_window_tokens: Number.isFinite(contextTokens) && contextTokens > 0 ? contextTokens : null,
+            preserve_context_window_tokens: !contextWindowTouched,
+            context_window_edit_requested: contextWindowTouched,
             max_output_tokens: Number.isFinite(outputTokens) && outputTokens > 0 ? outputTokens : null,
             // 仅当前表单模型支持档位时保存；手输 model 变为无档位模型时置 null(#209)。
             reasoning_effort: reasoningEffortTiers.length > 0 ? (reasoningEffort || null) : null,
@@ -1158,10 +1179,6 @@ function hasStoredCredential(record) {
           credential_action: 'keep_existing',
         };
       }
-      // 本机模型检测（本地选择页「检测」按钮）：只列出候选行，绝不自动填充表单——
-      // Ollama/LM Studio 的列表接口返回全部已下载模型，JIT 机制下加载未运行模型可能
-      // 静默载入几十 GB；候选是否添加由用户显式点击决定（安全不变量，由
-      // tests/settings_ui_smoke.js 的源码守卫钉住）。
       async function handleLocalDetect() {
         if (!bridge.available || !bridge.vllm.discoverLocalVllm || localDetecting) return;
         // Optional custom port: the draft keeps the raw input as typed; anything
@@ -1199,6 +1216,7 @@ function hasStoredCredential(record) {
         setBaseUrl(defs.baseUrl);
         setName(settingsCopy.localModelName(''));
         setContextWindow('');
+        setContextWindowTouched(true);
         setMaxOutput('');
         setApiKey('');
         setKeyAction('keep_existing');
@@ -1262,7 +1280,12 @@ function hasStoredCredential(record) {
           // 会残留不在 K3 档位表内的 off，界面无高亮且保存仍写旧值；与 applyCatalogItem 一致。
           setReasoningEffort(reasoningEffortForModelSwitch({ preset, model: nextModel, vendor, base_url: baseUrl }));
           // Explicit model switches also reset the manual context window and the output cap so neither leaks across models (same reset discipline as applyCatalogItem).
+          // The reset must mark the field touched: an untouched clear keeps
+          // preserve_context_window_tokens=true on save and the backend then
+          // restores the OLD record's window onto the newly selected model —
+          // exactly the cross-model leak this reset exists to prevent (round-4 M-C).
           setContextWindow('');
+          setContextWindowTouched(true);
           setMaxOutput('');
           setFilledFromEndpoint(false);
           // 与 applyCatalogItem 一致:未手动改过档位时按新条目的视觉能力标注预填。
@@ -1315,14 +1338,15 @@ function hasStoredCredential(record) {
           </>
         );
       };
-      const renderInlineField = ({ label, value, onChange, placeholder, type = 'text', trailing, readOnly = false, testId, inputMode, spellCheck }) => (
+      const renderInlineField = ({ label, value, onChange, placeholder, type = 'text', trailing, readOnly = false, testId, inputMode, spellCheck, onBlur, onKeyDown }) => (
         <div className={`min-h-[54px] flex items-center gap-3 px-4 py-2.5 border-b last:border-b-0 ${formDivider}`}>
-          {/* biome-ignore lint/a11y/noLabelWithoutControl: field label and input are siblings; the label has no htmlFor association, switching to span would deviate from the existing structure */}
           <label className={`shrink-0 text-[14px] leading-5 text-[#1C1C1E] dark:text-[#F2F2F7]`}>{label}</label>
           <input
             type={type}
             value={value}
             onChange={onChange}
+            onBlur={onBlur}
+            onKeyDown={onKeyDown}
             readOnly={readOnly}
             placeholder={placeholder}
             data-testid={testId}
@@ -1589,7 +1613,7 @@ function hasStoredCredential(record) {
           )}
         </>
       );
-      // eslint-disable-next-line sonarjs/cognitive-complexity -- settings page aggregates many form branches; splitting needs a dedicated design; tracked via this suppression for now
+      // eslint-disable-next-line sonarjs/cognitive-complexity -- legacy view/state aggregator; splitting needs a dedicated design (complexity measured on the merged port, not a regression introduced by this branch)
       const renderImageInputSection = () => {
         const capabilityLabel = (imageCapabilityOptions.find(option => option.key === imageCapability) || imageCapabilityOptions[0]).label;
         const visionLabel = (visionOptions.find(option => option.key === visionModelId) || visionOptions[0]).label;
@@ -1760,6 +1784,27 @@ function hasStoredCredential(record) {
                   {!noAuthActive && keyRevealError && <div className="px-1 mt-1.5 text-[12px] leading-4 text-[#FF3B30]">{keyRevealError}</div>}
                 </section>
               )}
+              {(showConfigFields && (reasoningEffortTiers.length > 0 || isLocalCompatible || localNoControlThinking)) && (
+                <section>
+                  <div className={formGroup}>
+                    <div className="min-h-[54px] flex items-center gap-3 px-4 py-2.5">
+                      <span className={`shrink-0 text-[14px] leading-5 text-[#1C1C1E] dark:text-[#F2F2F7]`}>{settingsCopy.reasoningEffort}</span>
+                      <ReasoningTierPicker
+                        t={t}
+                        variant="form"
+                        tiers={reasoningEffortTiers}
+                        selected={reasoningEffortDisplay}
+                        onSelect={setReasoningEffort}
+                        pending={probePending}
+                        noControlThinking={localNoControlThinking}
+                      />
+                    </div>
+                  </div>
+                  {/* keyRevealError 只挂在密钥字段所在的分区：云目录模型在上方
+                      分区、自定义/本地模型在下方分区——本分区(推理档位)没有
+                      密钥字段，重复渲染会让同一条错误连排三遍(round-4 m-17)。 */}
+                </section>
+              )}
               {showConfigFields && (
                 <section>
                   <div className={formGroup}>
@@ -1795,8 +1840,10 @@ function hasStoredCredential(record) {
                         （等价 URL），端口框随之回显为空，属预期行为。 */}
                     {showBaseUrlField && renderInlineField({
                       label: settingsCopy.localPortLabel,
-                      value: parsedBaseUrl ? (parsedBaseUrl.port || '') : '',
-                      onChange: e => handleBaseUrlPortChange(e.target.value),
+                      value: baseUrlPortDraft === null ? (parsedBaseUrl ? (parsedBaseUrl.port || '') : '') : baseUrlPortDraft,
+                      onChange: e => { setBaseUrlPortDraft(e.target.value); validateBaseUrlPortDraft(e.target.value); },
+                      onBlur: commitBaseUrlPortDraft,
+                      onKeyDown: e => { if (e.key === 'Enter') commitBaseUrlPortDraft(); },
                       placeholder: settingsCopy.localPortPlaceholder,
                       testId: 'model-form-base-url-port',
                       inputMode: 'numeric',
@@ -1842,7 +1889,6 @@ function hasStoredCredential(record) {
                     })}
                     {isLocalPreset && (
                       <div className={`min-h-[54px] flex items-center gap-3 px-4 py-2.5 border-b last:border-b-0 ${formDivider}`}>
-                        {/* biome-ignore lint/a11y/noLabelWithoutControl: field label and toggle button are siblings; the toggle carries aria-pressed itself */}
                         <label className={`shrink-0 text-[14px] leading-5 text-[#1C1C1E] dark:text-[#F2F2F7]`}>{settingsCopy.apiKeyRequired}</label>
                         <button type="button" onClick={() => setLocalKeyEnabled(v => !v)}
                           className={`ml-auto h-8 min-w-[52px] rounded-full px-1 flex items-center transition-colors ${localKeyEnabled ? 'bg-[#007AFF]' : ('bg-[#D1D1D6] dark:bg-[#3A3A3C]')}`}
@@ -1863,27 +1909,10 @@ function hasStoredCredential(record) {
                       )}
                     </>
                   )}
+                  {(isLocalPreset || customModel) && keyRevealError && <div className="px-1 mt-1.5 text-[12px] leading-4 text-[#FF3B30]">{keyRevealError}</div>}
                 </section>
               )}
               {renderImageInputSection()}
-              {(showConfigFields && (reasoningEffortTiers.length > 0 || isLocalCompatible || localNoControlThinking)) && (
-                <section>
-                  <div className={formGroup}>
-                    <div className="min-h-[54px] flex items-center gap-3 px-4 py-2.5">
-                      <span className={`shrink-0 text-[14px] leading-5 text-[#1C1C1E] dark:text-[#F2F2F7]`}>{settingsCopy.reasoningEffort}</span>
-                      <ReasoningTierPicker
-                        t={t}
-                        variant="form"
-                        tiers={reasoningEffortTiers}
-                        selected={reasoningEffortDisplay}
-                        onSelect={setReasoningEffort}
-                        pending={probePending}
-                        noControlThinking={localNoControlThinking}
-                      />
-                    </div>
-                  </div>
-                </section>
-              )}
               {showConfigFields && (
                 <section>
                   <div className={formGroup}>
@@ -1982,13 +2011,14 @@ function hasStoredCredential(record) {
         {footer && <div className={`px-3 mt-2 text-[12px] leading-relaxed text-[#8A8A8E] dark:text-[#8E8E93]`}>{footer}</div>}
       </section>
     );
-    /** @param {{ label: string, desc?: string, value?: string, children?: import('react').ReactNode, onClick?: () => void, danger?: boolean }} props - Row content and optional click behavior. */
-    const IOSRow = ({ label, desc, value, children, onClick, danger }) => {
+    /** @param {{ label: string, desc?: string, value?: string, children?: import('react').ReactNode, onClick?: () => void, danger?: boolean, testId?: string }} props - Row content and optional click behavior. */
+    const IOSRow = ({ label, desc, value, children, onClick, danger, testId }) => {
       const RowTag = onClick ? 'button' : 'div';
       return (
       <RowTag
         type={onClick ? 'button' : undefined}
         onClick={onClick}
+        data-testid={testId}
         className={`w-full min-h-[58px] flex flex-wrap items-center gap-3 px-4 py-2.5 text-left border-b last:border-b-0 max-sm:flex-col max-sm:items-stretch ${
           'border-black/[0.12] text-[#1C1C1E] dark:border-white/[0.10] dark:text-[#F2F2F7]'
         } ${onClick ? ('hover:bg-black/[0.035] dark:hover:bg-white/[0.05]') : ''}`}
@@ -2002,8 +2032,8 @@ function hasStoredCredential(record) {
       </RowTag>
       );
     };
-    /** @param {{ checked: boolean, onChange: (checked: boolean) => void }} props - Switch state. */
-    const IOSSwitch = ({ checked, onChange, disabled, 'aria-label': ariaLabel }) => <Toggle checked={checked} onChange={onChange} disabled={disabled} size="md" aria-label={ariaLabel} />;
+    /** @param {{ checked: boolean, onChange: (checked: boolean) => void, disabled?: boolean, ariaLabel?: string }} props - Switch state. */
+    const IOSSwitch = ({ checked, onChange, disabled, 'aria-label': ariaLabel }) => <Toggle checked={checked} onChange={onChange} disabled={disabled} aria-label={ariaLabel} size="md" />;
     /** @param {{ id: string, icon: import('react').ReactNode, label: string, dot?: boolean, active: boolean, onSelect: (id: string) => void }} props - Sidebar section entry. */
     const SectionButton = ({ id, icon, label, dot, active, onSelect }) => (
       <button
@@ -2051,7 +2081,7 @@ function hasStoredCredential(record) {
       const [showSearchKey, setShowSearchKey] = useState(false);
       const [draftKey, setDraftKey] = useState('');
       const hasSavedKey = searchHasKey(provider);
-      const canSaveSearch = !!String(draftKey || '').trim();
+      const canSaveSearch = (provider === 'bing' && isNew) || !!String(draftKey || '').trim();
       useEffect(() => {
         // eslint-disable-next-line react-hooks/set-state-in-effect -- reset the in-progress draft when switching search providers while the modal is open; controlled mirror of the provider prop
         setDraftKey('');
@@ -2120,7 +2150,7 @@ function hasStoredCredential(record) {
               }
               setRestartDialog(null);
             }} className={`h-12 text-[17px] font-semibold border-r border-black/[0.12] text-[#007AFF] dark:border-white/[0.12] dark:text-[#0A84FF]`}>{settingsCopy.later}</button>
-            <button type="button" onClick={() => { setRestartDialog(null); type === 'search' ? onConfirmSearchConfig() : (bridge.available && bridge.updater.restartApp?.()); }} className="h-12 text-[17px] font-semibold text-[#007AFF]">{settingsCopy.restartNow}</button>
+            <button type="button" onClick={() => { setRestartDialog(null); type === 'search' ? onConfirmSearchConfig() : (bridge.available && bridge.updater.restartApp()); }} className="h-12 text-[17px] font-semibold text-[#007AFF]">{settingsCopy.restartNow}</button>
           </div>
         </div>
       </div>
@@ -2745,9 +2775,10 @@ function hasStoredCredential(record) {
       );
     };
 
-    // eslint-disable-next-line sonarjs/cognitive-complexity -- settings page aggregates many form branches; splitting needs a dedicated design; tracked via this suppression for now
-    const SettingsView = ({ activeTheme, colorScheme, onColorSchemeChange, language, setLanguage, superPerm, setSuperPerm, taskCompletedNotif, setTaskCompletedNotif, inputNeededNotif, setInputNeededNotif, setSettingsToast, searchProvider, setSearchProvider, enabledSearchProviders, onAddSearchProvider, onDeleteSearchProvider, setSearchApiKey, savedModels, activeModelId, onSaveModel, onDeleteModel, onSetActiveModel, onSaveSearchConfig, onConfirmSearchConfig, onMemoryEnabledChange, onPetEnabledChange, bs, t, sidebarDateGrouping = true, onSidebarDateGroupingChange, chatStreamingAnimation = true, onChatStreamingAnimationChange, updateFocusTick, onCloseSettings, initialSection = 'general' }) => {
-      const settingsCopy = t.uiSettingsDetail;
+     
+        // eslint-disable-next-line no-unused-vars, sonarjs/cognitive-complexity -- contract slot parameters kept; the settings page aggregates many form branches, splitting needs a dedicated design
+    const SettingsView = ({ activeTheme, colorScheme, onColorSchemeChange, language, setLanguage, superPerm, setSuperPerm, taskCompletedNotif, setTaskCompletedNotif, inputNeededNotif, setInputNeededNotif, setSettingsToast, searchProvider, setSearchProvider, enabledSearchProviders = DEFAULT_ENABLED_SEARCH_PROVIDERS, onAddSearchProvider, onDeleteSearchProvider, searchApiKey: _searchApiKey, setSearchApiKey, searchHasSavedKey: _searchHasSavedKey, savedModels, activeModelId, onSaveModel, onDeleteModel, onSetActiveModel, onSaveSearchConfig, onConfirmSearchConfig, onMemoryEnabledChange, onPetEnabledChange, searchNeedsRestart: _searchNeedsRestart, languageNeedsRestart: _languageNeedsRestart, bs, t, sidebarDateGrouping = true, onSidebarDateGroupingChange, chatStreamingAnimation = true, onChatStreamingAnimationChange, updateFocusTick, onCloseSettings, initialSection = 'general' }) => {
+      const settingsCopy = /** @type {typeof t.uiSettingsDetail} */ (t.uiSettingsDetail);
       // 会话备份导入（export_session 的逆操作）：命令侧自开文件对话框，用户
       // 取消返回 null；结果按 imported/skipped_existing/failed 组 toast。
       // 处理器住在懒加载的 SettingsView 里（不再占主入口 chunk）。
@@ -2806,6 +2837,8 @@ function hasStoredCredential(record) {
       const canUpdateApp = can('appUpdate');
       const canInstallDependencies = can('dependencyInstall');
       const canConfigureDesktopNotifications = can('desktopNotifications');
+      // 双端远程控制（Windows 桌面互联）既需要平台能力，也在 Web 端被 allowlist 关闭：
+      // 能力为假时不注册该二级页面，避免出现点开即空的设置分区。
       const canManageModels = can('modelManagement');
       const acpProvidersTabVisible = !!platformCapabilities.codexAcpSupported;
       // The native hook for the global Alt voice shortcut only works on Windows; grey the
@@ -2867,7 +2900,8 @@ function hasStoredCredential(record) {
       useEffect(() => {
         if (!canUseComputerUse || !bridge.available || !bridge.computerUse) return;
         bridge.computerUse.refreshStatus(bs && bs.activeSessionId).catch(() => {});
-        // eslint-disable-next-line react-hooks/exhaustive-deps -- mount-only: the read is idempotent and must not refire on every bs change
+         
+      // eslint-disable-next-line react-hooks/exhaustive-deps -- dependency list manually reviewed: completing it would cause duplicate requests or polling loops
       }, []);
       useEffect(() => {
         if (!feedbackNotice) return;
@@ -2993,7 +3027,9 @@ function hasStoredCredential(record) {
             privacy_notice_version: '2026-06-24',
           });
           if (receipt && receipt.status === 'submitted') {
-            setFeedbackNotice(receipt.message || t.feedbackSubmitted);
+            // The resolved message matters as a value, not as a condition (sonarjs/no-gratuitous-expressions):
+      // eslint-disable-next-line sonarjs/no-gratuitous-expressions -- value fallback, not a boolean test
+      setFeedbackNotice((receipt && receipt.message) || t.feedbackSubmitted);
             resetFeedback();
             // The submit-success path bypasses the closeFeedback exit; without this
             // reset a stale confirm layer would linger over a reopened panel.
@@ -3026,14 +3062,13 @@ function hasStoredCredential(record) {
           cancelled = true;
           window.clearTimeout(timerId);
         };
-      // eslint-disable-next-line react-hooks/exhaustive-deps -- dependency list manually reviewed: completing it would cause duplicate requests or polling loops
+      // eslint-disable-next-line react-hooks/exhaustive-deps -- enter-settings one-shot probe; completing deps would re-fire checkDependencies on every bridge state update
       }, []);
       const actionButton = (tone = 'blue') => {
         if (tone === 'green') return 'text-[#34C759] hover:bg-[#34C759]/10';
         if (tone === 'red') return 'text-[#FF3B30] hover:bg-[#FF3B30]/10';
         return 'text-[#007AFF] hover:bg-[#007AFF]/10';
       };
-      // filter already returns a fresh array; no extra spread needed.
       const userModels = (savedModels || []).filter(model => model && model.id);
       const searchOptions = [
         { key: 'bing', label: 'Bing', desc: settingsCopy.searchDescriptions.bing },
@@ -3049,7 +3084,12 @@ function hasStoredCredential(record) {
         const credentials = (bs && bs.settings && bs.settings.search && bs.settings.search.credentials) || {};
         return credentials[provider] || {};
       };
-      const searchHasKey = provider => hasStoredCredential(searchCredentialFor(provider));
+      const searchHasKey = provider => {
+        if (provider === 'bing') return true;
+        const credential = searchCredentialFor(provider);
+        const state = credential.credential_state || (credential.has_secret ? 'configured' : 'missing');
+        return !!credential.has_secret || state === 'configured' || state === 'env_override';
+      };
       const newModelDraft = preset => {
         const defs = MODEL_PRESET_DEFS[preset] || MODEL_PRESET_DEFS.deepseek;
         return {
@@ -3231,18 +3271,19 @@ function hasStoredCredential(record) {
           multiline: false,
         });
       };
-      const renderModelRows = (models, totalCount) => models.length ? models.map(m => {
-        const total = totalCount == null ? models.length : totalCount;
+      const renderModelRows = models => models.length ? models.map(m => {
         const isActive = m.id === activeModelId;
         const isLocal = isLocalModel(m);
         const isReadonly = isReadonlyModel(m);
         const codingPlan = isCodingPlanModel(m);
         const providerLabel = providerLabelForModel(m, t);
-        // Alias gating is preset-only, matching the form, selector labels, and
-        // Rust `normalize_alias`; `isLocal`'s extra loopback check applies to
-        // icon/tag/scope only, so a loopback custom endpoint keeps its alias here.
-        const alias = m.preset === 'local_vllm' ? '' : String(m.alias || '').trim();
-        const title = alias || m.model || m.name;
+        // 标题与聊天页选择器用同一把尺（selectorMainLabel：别名 → 商店接入行
+        // 显示名 → 预设/自定义回退），不再 m.model 优先——否则引擎自报的容器内
+        // 路径（真机实测 mtp 卡 /models/target）会顶掉用户看得懂的显示名，设置页
+        // 和聊天页同一个模型两个名字（用户实测 2026-10-15）。alias 的 preset 门槛
+        // 在 selectorMainLabel 里与表单/Rust normalize_alias 一致；wire 用的 model
+        // 字段不动，副标题仍展示它。
+        const title = selectorMainLabel(m, t) || m.model || m.name;
         return (
           <div key={m.id} className={`min-h-[60px] grid grid-cols-[24px_32px_minmax(0,1fr)_auto] items-center gap-3 px-4 py-3 border-b last:border-b-0 border-black/[0.12] dark:border-white/[0.10]`}>
             <button type="button" onClick={() => !isActive && onSetActiveModel(m.id)} className="shrink-0" title={t.setActiveModel}>
@@ -3256,11 +3297,14 @@ function hasStoredCredential(record) {
                 {codingPlan && <Tag tone="gray">Coding Plan</Tag>}
                 {isActive && <Tag>{settingsCopy.defaultTag}</Tag>}
               </div>
-              <div className={`mt-0.5 text-[12px] leading-[17px] truncate text-[#8A8A8E] dark:text-[#98989D]`}>{providerLabel} · {m.model}</div>
+              <div className="mt-0.5 text-[12px] leading-[17px] truncate text-[#8A8A8E] dark:text-[#98989D]">{providerLabel} · {m.model}</div>
             </div>
             <div className="shrink-0 flex items-center gap-2">
               {!isReadonly && <button type="button" onClick={() => setEditingModel({ ...m, __scope: isLocal ? 'local' : 'cloud' })} className={`min-h-8 px-3 rounded-full text-[14px] font-medium ${actionButton('blue')}`}>{settingsCopy.edit}</button>}
-              {!isReadonly && total > 1 && <button type="button" onClick={() => setModelDeleteConfirm(m)} className={`min-h-8 px-3 rounded-full text-[14px] font-medium ${actionButton('red')}`}>{settingsCopy.delete}</button>}
+              {/* 后端保证至少保留一个模型（settings.rs delete_model_inner）；最后
+                  一个模型的删除入口在此隐藏，与合并前一致——否则点击只会得到
+                  后端拒绝且本组件不展示失败的静默空操作。 */}
+              {!isReadonly && userModels.length > 1 && <button type="button" onClick={() => setModelDeleteConfirm(m)} className={`min-h-8 px-3 rounded-full text-[14px] font-medium ${actionButton('red')}`}>{settingsCopy.delete}</button>}
             </div>
           </div>
         );
@@ -3413,6 +3457,7 @@ function hasStoredCredential(record) {
         </>
         );
       };
+
       const renderModels = () => (
         <>
           {acpProvidersTabVisible && (
@@ -3433,6 +3478,7 @@ function hasStoredCredential(record) {
           {modelTab === 'acp' && acpProvidersTabVisible ? (
             <ProvidersSection t={t} />
           ) : (
+          <>
           <section className="mb-6">
             {/* 有 ACP 子页时顶端胶囊切换已承担「模型」标题语义，不再重复小字标题 */}
             {!acpProvidersTabVisible && <SectionTitle>{settingsCopy.modelSection}</SectionTitle>}
@@ -3442,17 +3488,17 @@ function hasStoredCredential(record) {
                 const any = preset.length > 0 || custom.length > 0;
                 return (
                   <>
-                    {!any && renderModelRows([], userModels.length)}
+                    {!any && renderModelRows([])}
                     {preset.length > 0 && (
                       <>
                         <div className="px-4 pt-2 pb-1 text-[12px] font-semibold text-[#8A8A8E] dark:text-[#8E8E93]">{t.modelGroupPreset}</div>
-                        {renderModelRows(preset, userModels.length)}
+                        {renderModelRows(preset)}
                       </>
                     )}
                     {custom.length > 0 && (
                       <>
                         <div className={`px-4 pt-2 pb-1 text-[12px] font-semibold text-[#8A8A8E] dark:text-[#8E8E93]${preset.length > 0 ? ' border-t border-black/[0.12] dark:border-white/[0.10]' : ''}`}>{t.modelGroupCustom}</div>
-                        {renderModelRows(custom, userModels.length)}
+                        {renderModelRows(custom)}
                       </>
                     )}
                   </>
@@ -3466,6 +3512,7 @@ function hasStoredCredential(record) {
             </Group>
             {modelEnvLocked.length > 0 && <div className={`px-3 mt-2 text-[12px] leading-relaxed text-[#8A8A8E] dark:text-[#8E8E93]`}>{settingsCopy.envManaged}</div>}
           </section>
+          </>
           )}
         </>
       );
@@ -3568,7 +3615,7 @@ function hasStoredCredential(record) {
           )}
         </>
       );
-      // eslint-disable-next-line sonarjs/cognitive-complexity -- settings page aggregates many form branches; splitting needs a dedicated design; tracked via this suppression for now
+      // eslint-disable-next-line sonarjs/cognitive-complexity -- legacy view/state aggregator; splitting needs a dedicated design (complexity measured on the merged port, not a regression introduced by this branch)
       const renderUpdate = () => {
         const upd = bs && bs.updateInfo;
         const currentVersion = (bs && bs.appVersion) || (upd && upd.current_version) || '—';
@@ -3677,7 +3724,7 @@ function hasStoredCredential(record) {
                 {hasInstallableMissing && (
                   <IOSRow label={usesBundledDependencyInstaller ? settingsCopy.installMissing : t.depGoInstall}>
                     <button type="button"
-                      onClick={() => bridge.available && bridge.dependencies.installDependencies?.()}
+                      onClick={() => bridge.available && bridge.dependencies.installDependencies()}
                       disabled={!bridge.available || busy}
                       className="h-9 px-4 rounded-full bg-[#007AFF] text-white text-[14px] font-semibold disabled:opacity-50"
                     >{installing ? (progressText || t.depInstalling) : t.depInstallBtn}</button>
@@ -3688,6 +3735,15 @@ function hasStoredCredential(record) {
           </>
         );
       };
+      const renderHelp = () => (
+        <>
+          <IOSSection>
+            <IOSRow label={settingsCopy.feedbackTitle} desc={settingsCopy.feedbackDesc}>
+              <button type="button" onClick={() => setFeedbackOpen(true)} className="h-9 px-4 rounded-full bg-[#007AFF] text-white text-[14px] font-semibold">{settingsCopy.submitFeedback}</button>
+            </IOSRow>
+          </IOSSection>
+        </>
+      );
       const renderCommunity = () => (
         <CommunityPanel
           copy={t}
@@ -3697,21 +3753,14 @@ function hasStoredCredential(record) {
           }}
         />
       );
-      const renderHelp = () => (
-        <IOSSection>
-          <IOSRow label={settingsCopy.feedbackTitle} desc={settingsCopy.feedbackDesc}>
-            <button type="button" onClick={() => setFeedbackOpen(true)} className="h-9 px-4 rounded-full bg-[#007AFF] text-white text-[14px] font-semibold">{settingsCopy.submitFeedback}</button>
-          </IOSRow>
-        </IOSSection>
-      );
       const renderContent = () => {
         if (activeSection === 'model') return renderModels();
         if (activeSection === 'search') return renderSearch();
         if (activeSection === 'memory') return renderMemory();
-        if (activeSection === 'community') return renderCommunity();
         if (activeSection === 'permissions') return renderPermissions();
         if (activeSection === 'update') return renderUpdate();
         if (activeSection === 'help') return renderHelp();
+        if (activeSection === 'community') return renderCommunity();
         return renderGeneral();
       };
       const sectionTitle = (activeSection === 'model' && modelTab === 'acp' && acpProvidersTabVisible)
@@ -3721,14 +3770,13 @@ function hasStoredCredential(record) {
             model: t.uiSettings.model,
             search: t.uiSettings.search,
             memory: t.uiSettings.memory,
-            community: t.uiSettings.community,
             permissions: t.uiSettings.permissions,
             update: t.uiSettings.update,
             help: t.uiSettings.help,
+            community: t.uiSettings.community,
           }[activeSection] || t.uiSettings.general);
       return (
         // biome-ignore lint/a11y/useKeyWithClickEvents: background click-to-close layer; keyboard path handled by the close button inside the settings window
-        // biome-ignore lint/a11y/noStaticElementInteractions: background click-to-close layer; non-interactive container
         <div
           className="fixed inset-0 z-[80] flex items-center justify-center px-3 py-3 sm:px-5 sm:py-5 bg-black/45 backdrop-blur-[14px] animate-in fade-in duration-200"
           onClick={(event) => {
@@ -3737,8 +3785,6 @@ function hasStoredCredential(record) {
             }
           }}
         >
-          {/* biome-ignore lint/a11y/useKeyWithClickEvents: click-bubbling stop layer; keyboard events need no bubbling */}
-          {/* biome-ignore lint/a11y/noStaticElementInteractions: click-bubbling stop layer; non-interactive container */}
           <div
             data-testid="settings-dialog"
             style={{ width: 'min(920px, calc(100vw - 24px))', height: 'min(620px, calc(100vh - 24px))' }}
@@ -3786,7 +3832,7 @@ function hasStoredCredential(record) {
             <ModelFormModal isDark={activeTheme === 'dark'} t={t} initial={editingModel} bs={bs} models={userModels}
               onCancel={() => setEditingModel(null)}
               // 保存/错误提示由弹窗内部控制关闭(保存失败保持打开展示行内错误)。
-              onSave={onSaveModel} />
+              onSave={async (m, options) => onSaveModel(m, options)} />
           )}
           {modelDeleteConfirm && <ModelDeleteDialog model={modelDeleteConfirm} settingsCopy={settingsCopy} onDeleteModel={onDeleteModel} setModelDeleteConfirm={setModelDeleteConfirm} />}
           {searchDeleteConfirm && <SearchDeleteDialog source={searchDeleteConfirm} settingsCopy={settingsCopy} onDeleteSearchProvider={onDeleteSearchProvider} setSearchDeleteConfirm={setSearchDeleteConfirm} setRestartDialog={setRestartDialog} />}
@@ -3802,10 +3848,7 @@ function hasStoredCredential(record) {
           )}
           {searchPickerOpen && (
             // biome-ignore lint/a11y/useKeyWithClickEvents: background click-to-close layer; keyboard path handled by the in-modal cancel button
-            // biome-ignore lint/a11y/noStaticElementInteractions: background click-to-close layer; non-interactive container
             <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/45 px-4 animate-in fade-in duration-150" onClick={() => setSearchPickerOpen(false)}>
-              {/* biome-ignore lint/a11y/useKeyWithClickEvents: click-bubbling stop layer; keyboard events need no bubbling */}
-              {/* biome-ignore lint/a11y/noStaticElementInteractions: click-bubbling stop layer; non-interactive container */}
               <div onClick={e => e.stopPropagation()}
                 className={`w-[440px] max-w-[90vw] max-h-[76vh] overflow-y-auto custom-scrollbar rounded-[22px] shadow-2xl bg-white text-[#1C1C1E] dark:bg-[#1C1C1E] dark:text-[#F2F2F7]`}>
                 <div className={`px-5 py-4 flex items-start justify-between gap-4 border-b border-black/[0.10] dark:border-white/[0.10]`}>
@@ -3843,11 +3886,7 @@ function hasStoredCredential(record) {
           )}
           {editingSearch && <SearchSourceModal provider={editingSearch} isNew={pendingSearchProvider === editingSearch} onClose={() => { setEditingSearch(null); setPendingSearchProvider(null); }} searchOptions={searchOptions} searchHasKey={searchHasKey} settingsCopy={settingsCopy} onAddSearchProvider={onAddSearchProvider} setSearchApiKey={setSearchApiKey} setRestartDialog={setRestartDialog} />}
           {memoryEditor && (
-            // biome-ignore lint/a11y/useKeyWithClickEvents: background click-to-close layer; keyboard path handled by the close button at the modal top-right
-            // biome-ignore lint/a11y/noStaticElementInteractions: background click-to-close layer; non-interactive container
             <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/45 px-4" onClick={() => { if (!memorySaving) setMemoryEditor(null); }}>
-              {/* biome-ignore lint/a11y/useKeyWithClickEvents: click-bubbling stop layer; keyboard events need no bubbling */}
-              {/* biome-ignore lint/a11y/noStaticElementInteractions: click-bubbling stop layer; non-interactive container */}
               <div onClick={e => e.stopPropagation()} className={`w-full max-w-[500px] rounded-[24px] shadow-2xl bg-white text-[#1C1C1E] dark:bg-[#1C1C1E] dark:text-[#F2F2F7]`}>
                 <div className={`px-6 py-4 flex items-start justify-between border-b border-black/[0.12] dark:border-white/[0.12]`}>
                   <div>
@@ -3888,10 +3927,7 @@ function hasStoredCredential(record) {
           {restartDialog && <RestartDialog type={restartDialog} settingsCopy={settingsCopy} onSaveSearchConfig={onSaveSearchConfig} onConfirmSearchConfig={onConfirmSearchConfig} setRestartDialog={setRestartDialog} />}
           {feedbackOpen && (
             // biome-ignore lint/a11y/useKeyWithClickEvents: background click-to-close layer; keyboard path handled by the in-modal close button
-            // biome-ignore lint/a11y/noStaticElementInteractions: background click-to-close layer; non-interactive container
             <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/45 px-4 animate-in fade-in duration-150" onClick={closeFeedback}>
-              {/* biome-ignore lint/a11y/useKeyWithClickEvents: click-bubbling stop layer; keyboard events need no bubbling */}
-              {/* biome-ignore lint/a11y/noStaticElementInteractions: click-bubbling stop layer; non-interactive container */}
               <div
                 onClick={e => e.stopPropagation()}
                 data-feedback-dialog="true"
@@ -3917,7 +3953,6 @@ function hasStoredCredential(record) {
                   <section>
                     <div className={`overflow-hidden rounded-[16px] bg-[#F2F2F7] dark:bg-[#2C2C2E]`}>
                       <div className={`min-h-[54px] flex items-center gap-3 px-4 py-2.5 border-b border-black/[0.10] dark:border-white/[0.10]`}>
-                        {/* biome-ignore lint/a11y/noLabelWithoutControl: field label and input are siblings; the label has no htmlFor association, switching to span would deviate from the existing structure */}
                         <label className="shrink-0 text-[14px] leading-5">{t.feedbackSubject}</label>
                         <input value={feedbackDraft.title} maxLength={120} onChange={e => setFeedbackDraft(prev => ({ ...prev, title: e.target.value }))}
                         placeholder={t.feedbackSubjectPh}
@@ -3957,8 +3992,6 @@ function hasStoredCredential(record) {
                   </section>
                   <div className={`px-1 text-[12px] leading-5 text-[#8A8A8E] dark:text-[#98989D]`}>{t.feedbackPrivacy}</div>
                   {feedbackStatus.message && (
-                    // Failure banner: the success path toasts, closes the window, and resets state directly; the state machine
-                    // has no 'submitted' state carrying a message, so the green banner is unreachable.
                     <div className={`rounded-[14px] px-4 py-3 text-[14px] bg-[#FF3B30]/15 text-[#FF3B30]`}>
                       {feedbackStatus.message}
                     </div>
@@ -4005,4 +4038,4 @@ function hasStoredCredential(record) {
     // ==========================================
     // 安装工具后新建会话弹出的介绍卡片（纯前端，不发 LLM query，点 chip 才发消息）
 
-export { WebAccessModal, SettingsView };
+export { SSegmented, MODEL_PRESET_DEFS, presetProviderLabel, WebAccessModal, ModelFormModal, SettingsView };

@@ -1387,6 +1387,29 @@ pub struct CancelOutcome {
     pub terminal: bool,
 }
 
+/// Shared cancel-guard entry: schedule the session's shell-task cancel only
+/// when the caller's snapshot `requested_generation` is still the lifecycle's
+/// active generation (the check→schedule window — a forwarder may advance the
+/// lifecycle between the caller's snapshot and this request). `None`
+/// generation means idle: cancel unconditionally.
+pub(super) fn request_turn_shell_cancel(
+    turn_shell_tasks: &SessionTurnShellTasks,
+    lifecycle: Option<&TurnLifecycle>,
+    session_id: &str,
+    requested_generation: Option<u64>,
+) -> Option<super::turn_shell_tasks::TurnShellCancellation> {
+    match requested_generation {
+        Some(generation) => lifecycle
+            .and_then(|lc| {
+                lc.with_active_generation(generation, || {
+                    turn_shell_tasks.request_cancel(session_id)
+                })
+            })
+            .flatten(),
+        None => turn_shell_tasks.request_cancel(session_id),
+    }
+}
+
 /// Returns `(target_generation, claimed_unsubmitted)`:
 /// - `target_generation`: the target turn epoch snapshotted when the cancel
 ///   was initiated (None when idle).
@@ -1495,8 +1518,13 @@ where
     }
 
     // generation matches, the target turn is still the one from initiation:
-    // clean up its shell tasks.
-    let shell_cancellation = turn_shell_tasks.request_cancel(session_id);
+    // clean up its shell tasks. The shared cancel-guard keeps the
+    // check→schedule window closed: reserve_turn does not take the turn
+    // lock, so a concurrent reserve could land between the generation
+    // recheck above and this request — the guard re-validates the snapshot
+    // generation inside the lifecycle's state lock before scheduling.
+    let shell_cancellation =
+        request_turn_shell_cancel(turn_shell_tasks, lifecycle.as_deref(), session_id, target);
     // claim_unsubmitted atomically checks against the target epoch inside the
     // lifecycle state lock before claiming: between this line and the
     // generation recheck above another worker may already have ended the old
@@ -1981,6 +2009,40 @@ impl Drop for WatcherShieldDropGuard {
     }
 }
 
+/// r3 评审 P2-3：空闲会话换模 CAS 的语义核心，独立于 EnginePool 的
+/// AppHandle——headless CI 无显示环境不能初始化 GTK/事件循环，核心与
+/// 其三个协作者（生命周期预留、回合锁、会话库）抽出后可直接测试。
+/// 锁序与池方法此前实现逐行一致：预留 → try_lock → 存在性/期望校验 →
+/// 写入 → 锁内回收（evict_future 在写入成功后才被 await，全程持锁）。
+async fn switch_idle_session_model_core<E>(
+    turn_lifecycles: &SessionTurnLifecycles,
+    turn_locks: &SessionTurnLocks,
+    store: &SessionStore,
+    session_id: &str,
+    model_id: Option<String>,
+    expected_model_id: Option<String>,
+    expected_default_model_id: Option<String>,
+    evict_future: impl std::future::Future<Output = E>,
+) -> Result<()> {
+    let _reservation = turn_lifecycles.for_session(session_id).reserve()?;
+    let turn_lock = turn_locks.for_session(session_id).await;
+    let _turn = turn_lock
+        .try_lock()
+        .map_err(|_| anyhow::anyhow!("session_turn_in_progress"))?;
+    // A persisted handoff must not resurrect a conversation deleted while
+    // the desktop was closed.
+    store.load(session_id)?;
+    if store.session_model_id(session_id) != expected_model_id
+        || (expected_model_id.is_none()
+            && UserPrefs::load().advanced.active_model_id != expected_default_model_id)
+    {
+        anyhow::bail!("session_model_changed");
+    }
+    store.set_session_model_id(session_id, model_id)?;
+    let _ = evict_future.await;
+    Ok(())
+}
+
 impl EnginePool {
     pub fn new_with_dependencies(
         app: AppHandle,
@@ -2097,6 +2159,17 @@ impl EnginePool {
             .map(|lifecycle| lifecycle.last_terminal_epoch_ms())
             .unwrap_or(0);
         submitted_side.max(terminal_side)
+    }
+
+    /// 会话当前活动轮的预约 epoch(turn generation),timeline 读取面按它认
+    /// 「有效预约」的在飞条目:迟登记的作废条目(普通取消后再次发送)不得
+    /// 按「最后一条开行」遮住仍在飞的有效轮(2026-11-27 review 指控 6)。
+    /// 与 cancel 绑定发起时刻身份用的是同一个值;空闲返回 None(读取面
+    /// 回落既有规则)。
+    pub fn current_turn_generation(&self, session_id: &str) -> Option<u64> {
+        self.turn_lifecycles
+            .get(session_id)
+            .and_then(|lifecycle| lifecycle.current_turn_generation())
     }
 
     /// Called after a model config or user-hosted credential save succeeds.
@@ -2813,8 +2886,7 @@ impl EnginePool {
             turn_shell_tasks,
             steer_incarnation,
             scheduled_unattended,
-        )
-        .await?;
+        )?;
         self.marketplace_uninstall.track(&engine.handle);
         let spawn_engine_ms = elapsed_ms(spawn_engine_started);
 
@@ -3609,8 +3681,20 @@ impl EnginePool {
     /// global active model. Read fresh from disk (the GUI may have just
     /// changed the default); falls back to the boot snapshot on failure.
     pub fn default_model_for_new_session(&self) -> (String, Option<String>) {
+        let (model, model_id, _) = self.default_model_for_new_session_with_origin();
+        (model, model_id)
+    }
+
+    /// Same resolution with the inherited-default provenance. 闭源侧出处是
+    /// 账户平台目录默认的 revision；开源侧无账户平台目录，出处恒为 None，
+    /// 第三槽位仅维持命令层/存储层契约（见 store 的
+    /// `create_new_inheriting_default` 注记）。
+    pub(crate) fn default_model_for_new_session_with_origin(
+        &self,
+    ) -> (String, Option<String>, Option<String>) {
         let prefs = UserPrefs::load();
-        default_model_for_new_session_from(&prefs, &self.bridge)
+        let (model, model_id) = default_model_for_new_session_from(&prefs, &self.bridge);
+        (model, model_id, None)
     }
 
     #[cfg(any(feature = "benchmark-hooks", test))]
@@ -3730,6 +3814,30 @@ impl EnginePool {
         self.store.set_session_model_id(session_id, model_id)?;
         self.evict(session_id).await;
         Ok(())
+    }
+
+    /// Idle-session model switch with the compare-and-set guards of the
+    /// persisted handoff acceptance path: refuses when the session's current
+    /// binding (or, for a clearing switch, the global default) moved since
+    /// the caller observed it, or when a turn is in flight.
+    pub async fn switch_idle_session_model(
+        &self,
+        session_id: &str,
+        model_id: Option<String>,
+        expected_model_id: Option<String>,
+        expected_default_model_id: Option<String>,
+    ) -> Result<()> {
+        switch_idle_session_model_core(
+            &self.turn_lifecycles,
+            &self.turn_locks,
+            &self.store,
+            session_id,
+            model_id,
+            expected_model_id,
+            expected_default_model_id,
+            self.evict_locked(session_id),
+        )
+        .await
     }
 
     // ── High-level routing (called by app/commands) ──────────────────────
@@ -4068,6 +4176,68 @@ impl EnginePool {
             .await?
             .send_reserved_eval_message(content, policy, reservation)
             .await
+    }
+
+    /// 评测策略轮刻意不带专家快照/候选：评测度量的是被测策略本身，候选
+    /// 匹配属产品行为，混入会让评测结果与产品行为互相污染。预约由调用方
+    /// 持有:product runtime 要先预约成功、再登记 timing(turn 登记之后才有
+    /// 「登记了就必须收口」的义务),所以这里没有自带预约的入口。
+    #[cfg(any(feature = "benchmark-hooks", test))]
+    pub(crate) async fn send_admitted_eval_user_message(
+        &self,
+        session_id: &str,
+        content: String,
+        policy: &crate::features::assistant::product_runtime::eval_tool_policy::EvalTurnPolicy,
+        reservation: TurnReservation,
+    ) -> Result<()> {
+        let display_message = user_display_message(content.clone());
+        self.send_reserved_eval_user_message(
+            session_id,
+            content,
+            display_message,
+            policy,
+            reservation,
+        )
+        .await
+    }
+
+    /// Submit a turn whose slot the caller already reserved via
+    /// [`Self::reserve_turn`] (product runtime: reserve first, register the
+    /// timing turn second, then submit — an entry without its own reservation,
+    /// since the reservation must already exist when the timing turn is
+    /// registered).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn send_admitted_user_message(
+        &self,
+        session_id: &str,
+        content: String,
+        mode: AppMode,
+        restrict_tools_for_turn: bool,
+        reservation: TurnReservation,
+    ) -> Result<()> {
+        let display_message = user_display_message(content.clone());
+        let expert_snapshot = (self.store.mode_state(session_id).multi_agent
+            && self.swarm_mode_available(session_id))
+        .then(ExpertRosterSnapshot::capture);
+        // 基准轮与生产发送走同一匹配通道：这里 `content` 就是用户原文，
+        // 与生产 match_source 同源。传空候选会让模型在真实有匹配时收到
+        // 「无相关候选」的假话（候选行是快照的唯一下游）。评测策略轮
+        // 刻意不带专家材料，见 `send_admitted_eval_user_message`。
+        let expert_candidates = expert_snapshot
+            .as_ref()
+            .map(|snapshot| snapshot.available_role_lines(&content))
+            .unwrap_or_default();
+        self.send_reserved_user_message(
+            session_id,
+            content,
+            display_message,
+            mode,
+            restrict_tools_for_turn,
+            expert_snapshot,
+            expert_candidates,
+            reservation,
+        )
+        .await
     }
 
     /// Submit a previously admitted append operation. This is the entry point
@@ -4546,6 +4716,11 @@ impl EnginePool {
             slots: &self.scheduled_running_sessions,
             session_id,
         };
+        // The fallback arms below must close this run's registration by
+        // timing id; the block's early exits (spawn failure, pre-send cancel)
+        // leave the buffer empty so nothing is closed for a run that never
+        // registered.
+        let mut timing_turn_id = String::new();
         let result = async {
             self.touch_engine_activity(session_id).await;
             let profile = self
@@ -4563,7 +4738,7 @@ impl EnginePool {
             // The window is ms-scale after create_session; every run owns a
             // fresh session, so nothing propagates to the next run.
             self.evict_locked(session_id).await;
-            crate::features::assistant::timing::start_turn(session_id);
+            timing_turn_id = crate::features::assistant::timing::start_turn(session_id);
             let engine = match self
                 .get_or_spawn_with_policy(session_id, true, None)
                 .await
@@ -4601,7 +4776,9 @@ impl EnginePool {
                     cancel_requested: true,
                 });
             }
-            engine.send_scheduled_message(content, &profile).await?;
+            engine
+                .send_scheduled_message(content, &profile, &timing_turn_id)
+                .await?;
             wait_for_scheduled_terminal(
                 &mut turn_events,
                 &engine,
@@ -4619,14 +4796,30 @@ impl EnginePool {
         // and consumes this timing turn while eviction cancels it. The calls
         // below are idempotent fallbacks for failures before submission and
         // cancellation before send.
+        // 按 timing id 只收自己那一轮:定时通道不经预约登记,用户在同一
+        // sched- 会话上的消息可能排在它之后,按会话收口会错杀队尾的别人
+        // 登记并把本轮留成永久 busy。登记之前失败的运行 timing_turn_id
+        // 为空,什么都不收(fallback 的 idempotent 语义见 forwarder)。
         match &result {
-            Err(error) => crate::features::assistant::timing::finish_turn(
-                session_id,
-                "send_error",
-                Some(&format!("{error:#}")),
-            ),
+            Err(error) => {
+                if !timing_turn_id.is_empty() {
+                    crate::features::assistant::timing::finish_turn_by_id(
+                        session_id,
+                        &timing_turn_id,
+                        "send_error",
+                        Some(&format!("{error:#}")),
+                    );
+                }
+            }
             Ok(completion) if completion.turn_id.is_empty() => {
-                crate::features::assistant::timing::finish_turn(session_id, "Interrupted", None);
+                if !timing_turn_id.is_empty() {
+                    crate::features::assistant::timing::finish_turn_by_id(
+                        session_id,
+                        &timing_turn_id,
+                        "Interrupted",
+                        None,
+                    );
+                }
             }
             Ok(_) => {}
         }
@@ -6070,6 +6263,11 @@ mod scheduled_model_tests {
             credential_state: CredentialState::Missing,
             has_secret: false,
             credential_action: None,
+            preserve_context_window_tokens: false,
+
+            context_window_edit_requested: false,
+
+            reasoning_effort_only: false,
         };
         let bridge = Pinvou3Bridge::test_fixture(Some(model));
         let (prepared, _prepared_model, _pins) = super::EnginePool::prepare_runtime_model_with(
@@ -6675,6 +6873,11 @@ mod scheduled_model_tests {
             credential_state: CredentialState::Missing,
             has_secret: false,
             credential_action: None::<CredentialEditAction>,
+            preserve_context_window_tokens: false,
+
+            context_window_edit_requested: false,
+
+            reasoning_effort_only: false,
         }
     }
 
@@ -10392,6 +10595,11 @@ mod probed_facts_wiring_tests {
             credential_state: CredentialState::Missing,
             has_secret: false,
             credential_action: None,
+            preserve_context_window_tokens: false,
+
+            context_window_edit_requested: false,
+
+            reasoning_effort_only: false,
         }
     }
 

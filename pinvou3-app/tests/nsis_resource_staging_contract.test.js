@@ -134,10 +134,44 @@ assert.match(stageScript, /Delete \/REBOOTOK/u);
 assert.match(stageScript, /RMDir \/REBOOTOK/u);
 assert.doesNotMatch(stageScript, /RMDir \/r/u);
 assert.match(stageScript, /NSIS staging installer hooks changed after collection/u);
-assert.match(stageScript, /schemaVersion = 2/u);
+// Schema 3 adds the per-mapping file inventory (mappings[].files) that the
+// exact-coverage guards consume: the -ValidateOnly reader and the writer both
+// require the mappings to cover the staged file set exactly. Keep the literal
+// pinned so a bump is a conscious, reviewed edit.
+assert.match(stageScript, /schemaVersion = 3/u);
+assert.match(stageScript, /schemaVersion -ne 3/u);
+assert.match(
+  stageScript,
+  /NSIS staging mapping inventory does not exactly cover the staged file set\./u,
+  "the -ValidateOnly reader must reject mappings that do not exactly cover the staged set",
+);
+assert.match(
+  stageScript,
+  /NSIS resource mappings must exactly cover every staged file\./u,
+  "the writer must require exact mapping coverage before publishing the manifest",
+);
+// Counts occurrences, not mere presence: dropping -CaseSensitive from one of
+// the two mapping-coverage compares must turn this red on its own.
+assert.ok(
+  (stageScript.match(/Compare-Object -CaseSensitive -ReferenceObject/gu) || []).length >= 2,
+  "both mapping-coverage checks must compare case-sensitively (counts occurrences, not mere presence)",
+);
 assert.match(
   stageScript,
   /NSIS staging config must only remove the original Tauri resource mappings/u,
+);
+// Defense-in-depth behind the exact-coverage layer: the release root and
+// every per-file destination must pass the containment guard before any
+// write. Pinned on the guard's comparison body and its call sites so
+// deleting the guard or unwiring one flips red instead of rotting quietly.
+assert.match(
+  stageScript,
+  /if \(-not \$pathFull\.StartsWith\(\$rootFull, \[System\.StringComparison\]::OrdinalIgnoreCase\)\) \{\s*throw "Refusing to use a path outside the staging root: \$Path"/u,
+  "the staging containment guard must compare the resolved path against its root and throw on escape",
+);
+assert.ok(
+  (stageScript.match(/Assert-ChildPath -Root /gu) || []).length >= 2,
+  "both staging roots (the release root and every staged destination) must stay wired through the containment guard",
 );
 
 assert.match(installerTemplate, /!insertmacro PINVOU_INSTALL_STAGED_RESOURCES/u);

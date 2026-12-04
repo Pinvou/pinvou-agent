@@ -171,7 +171,21 @@
     if (!foundEnvelope) return false;
     if (!remainder || /^<turn_meta_unchanged\s*\/>$/i.test(remainder)) return true;
     const lowerRemainder = remainder.toLowerCase();
-    return lowerRemainder.startsWith("<turn_meta>") && lowerRemainder.endsWith("</turn_meta>");
+    return lowerRemainder.indexOf("<turn_meta>") === 0 && lowerRemainder.endsWith("</turn_meta>");
+  }
+
+  // CodeWhale may persist a prompt-cache delta as a user-role message so the
+  // model keeps the effective session context. It is runtime metadata, not a
+  // user turn. Match the complete canonical shape only: a user's mention or
+  // quotation of the tag must remain visible.
+  function isContextUpdateRuntimeMessage(value) {
+    const text = String(value || "").trim().replaceAll('\r\n', "\n");
+    const prefix = [
+      "<context_update>",
+      "Session context changed since it was pinned; the pinned system prompt is unchanged. Delta (+ added, - removed):",
+      "",
+    ].join("\n");
+    return text.indexOf(prefix) === 0 && text.endsWith("\n</context_update>");
   }
 
   function userMessageInputProvenance(blocks) {
@@ -183,20 +197,6 @@
       if (provenance) return provenance;
     }
     return "";
-  }
-
-  // CodeWhale may persist a prompt-cache delta as a user-role message so the
-  // model keeps the effective session context. It is runtime metadata, not a
-  // user turn. Match the complete canonical shape only: a user's mention or
-  // quotation of the tag must remain visible.
-  function isContextUpdateRuntimeMessage(value) {
-    const text = String(value || "").trim().replaceAll("\r\n", "\n");
-    const prefix = [
-      "<context_update>",
-      "Session context changed since it was pinned; the pinned system prompt is unchanged. Delta (+ added, - removed):",
-      "",
-    ].join("\n");
-    return text.startsWith(prefix) && text.endsWith("\n</context_update>");
   }
 
   // Sum of the context_update boundary counts already handed out to a
@@ -316,7 +316,7 @@
     if (isInternalRuntimeUserMessage(value)) return true;
     const text = String(value || "").trim().toLowerCase();
     return /^<turn_meta_unchanged\s*\/>$/.test(text) ||
-      (text.startsWith("<turn_meta>") && text.endsWith("</turn_meta>"));
+      (text.indexOf("<turn_meta>") === 0 && text.endsWith("</turn_meta>"));
   }
 
   // A persisted user message is internal only when every non-empty text block
@@ -393,6 +393,7 @@
       const language = state.settings && state.settings.language;
       const userError = helper.build(raw || error, {
         language,
+        modelServiceState: state,
         providerLabel: helper.providerLabelFromState(state, language),
         terminal: payload.terminal !== false,
       });

@@ -4,6 +4,10 @@ import { bridge } from '../../hooks/useBridge.js';
 import { isImeComposing } from '../../shared/ime-guard.mjs';
 import { createTurndownService } from '../../shared/turndown-factory.js';
 import { getSyntaxHighlightVersion, subscribeSyntaxHighlight } from '../../shared/syntax-highlighter.js';
+import { artifactErrorCode, artifactErrorText } from '../../shared/artifact-utils.js';
+import { discardMarkdownDraft, rememberMarkdownDraft } from './markdown-draft-cache.mjs';
+import { createMarkdownReload } from './markdown-reload-controller.mjs';
+import { isMarkdownFlushSettled, mayDiscardMarkdownDraft, settleMarkdownSaveOutcome } from './markdown-save-confirmation.mjs';
 
 const markdownFenceFor = (text) => {
   const runs = String(text || '').match(/`{3,}/g) || [];
@@ -31,7 +35,15 @@ const statusText = (t, state) => {
 const EditableMarkdownPreview = forwardRef(function EditableMarkdownPreview({
   artifact,
   initialText,
+  // 面板刚从磁盘读出的基线文本:保存基线必须来自磁盘,而不是草稿——恢复的
+  // 未保存草稿要保持「脏」,关闭/切换时的 flush 才会真正落盘(2026-11-27
+  // 评审 P2-3)。未提供时回落 initialText(与旧挂载语义一致)。
+  initialSavedText,
   initialInfo,
+  // 命中当前文件的最新磁盘更新通知序号槽(面板的 useRef,2026-11-28 评审
+  // P2):重读控制器在提交点核对等待窗口内有无更新的文件通知——含因脏稿
+  // 未能发起新一轮读取的通知。未提供时控制器跳过该核对。
+  notifySeqRef,
   t,
   onSaved,
   onReloaded,
@@ -41,7 +53,31 @@ const EditableMarkdownPreview = forwardRef(function EditableMarkdownPreview({
   const overlayRef = useRef(null);
   const latestDraftRef = useRef(initialText || '');
   const lastSavedRef = useRef(initialText || '');
+  // 当前挂载的 artifact 路径:重读控制器的「当前文件」核对用它,避免
+  // 异步等待窗口内切换文件后旧内容仍被应用(2026-11-27 评审 P2-4)。
+  const artifactPathRef = useRef(artifact?.path || null);
+  // 重读代际槽 + 保存版本号(2026-11-28 评审 P2-①② 第二轮):两者都随编辑
+  // 器实例存续——面板每次渲染都会创建新的重读回调,编辑器随之重建控制器,
+  // 槽放在 ref 里,跨重渲的所有控制器共享同一代际,先开始的旧读取无法顶掉
+  // 已采用的新结果;保存基线每次推进(保存提交、换文件重挂)时推进版本号,
+  // 供控制器在应用前核对两个等待窗口内是否发生过保存(防止迟到的重读把
+  // 刚保存的内容从界面上撤回)。
+  const reloadGenerationRef = useRef(0);
+  const savedVersionRef = useRef(0);
+  // 本实例是否仍是挂载中的活动编辑器（2026-11-28 评审 P2-② 第三轮）：卸载
+  // 兜底保存与在途保存的结算都可能拖到组件卸载之后，此刻按路径清缓存会
+  // 清掉新编辑器续写的新稿；保存结算的缓存清退以它为前提之一。
+  const editorMountedRef = useRef(true);
   const savingPromiseRef = useRef(null);
+  // 写入在飞标记（CR 6102416659 P2）：保存写入已发出、尚未确认（成败未知）
+  // 的窗口。这个窗口里磁盘内容可能已是本次写入落盘的结果而编辑器尚不知情
+  // （保存版本要在确认时才推进），撤回编辑又能让草稿回到基线、脏检查通过
+  // ——重读（含读故障横幅 force 发起的重试）此时提交会把写入内容盖回编辑
+  // 区，随后的写入确认结算再按「草稿已落定」清掉草稿缓存，撤回内容从编辑
+  // 状态与缓存中双双被替换。确认（含失败）即解除；确认之后的重读由保存版
+  // 本核对接管，写入确认与保存收尾之间的重读采用语义仍由保存收尾交付核对
+  // 定义，不纳入本标记。
+  const writeInFlightRef = useRef(false);
   /** @type {import('react').MutableRefObject<(() => Promise<boolean>) | null>} */
   const saveNowRef = useRef(null);
   const pendingSaveRef = useRef(false);
@@ -88,6 +124,11 @@ const EditableMarkdownPreview = forwardRef(function EditableMarkdownPreview({
           latestDraftRef.current = projected;
           setDraft(projected);
         }
+        // 投影后的编辑若仍未落盘,登记进草稿缓存(带磁盘基线):此时卸载
+        // 且兜底保存失败,重挂面板才能恢复这段只存在于 DOM 的输入。
+        if (projected !== lastSavedRef.current) {
+          rememberMarkdownDraft(artifactPathRef.current, projected, lastSavedRef.current);
+        }
       }
       pendingDomEditRef.current = false;
       return instance;
@@ -116,16 +157,33 @@ const EditableMarkdownPreview = forwardRef(function EditableMarkdownPreview({
 
   useEffect(() => {
     const text = initialText || '';
+    // 保存基线取面板刚读出的磁盘内容(initialSavedText),而不是草稿:
+    // initialText 可能携带上次未落盘的草稿(peekRestorableMarkdownDraft
+    // 恢复),把它同时写进「上次保存值」会让关闭检查误报已保存(2026-11-27
+    // 评审 P2-3)。恢复的草稿与磁盘基线不等 → 直接呈现未保存态。
+    const saved = typeof initialSavedText === 'string' ? initialSavedText : text;
     latestDraftRef.current = text;
-    lastSavedRef.current = text;
+    lastSavedRef.current = saved;
+    artifactPathRef.current = artifact?.path || null;
+    // 换文件即换「当前选择」(P2-① 第二轮):推进代际作废旧选择名下的在途
+    // 读取;保存基线重建同时推进保存版本(P2-② 第二轮),早于重挂启动的重读
+    // 即使路径核对侥幸通过,也会在提交点按过期作废。
+    reloadGenerationRef.current += 1;
+    savedVersionRef.current += 1;
     pendingDomEditRef.current = false;
     setDraft(text);
-    setSaveState('idle');
+    // 只登记未保存内容:纯磁盘文本(initialText===saved)不进缓存,面板
+    // 关闭期间的外部更新才不会被旧记录盖掉。
+    if (text !== saved) {
+      rememberMarkdownDraft(artifact?.path, text, saved);
+    }
+    setSaveState(text === saved ? 'idle' : 'dirty');
     setErrorText('');
     setSelectionUi(null);
     setAiInputOpen(false);
     setAiInstruction('');
     applyMarkdownToDom(text);
+    // initialSavedText 与 initialInfo 一样随预览刷新;只在换文件时重挂。
     // eslint-disable-next-line react-hooks/exhaustive-deps -- reset wholesale only on artifact path edges; initialText changes under the same path must not wipe user edits
   }, [artifact?.path, applyMarkdownToDom]);
 
@@ -157,7 +215,7 @@ const EditableMarkdownPreview = forwardRef(function EditableMarkdownPreview({
     // 还有未投影编辑。turndown 尚未就绪时无法同步投影(动态 import),只能如实
     // 报告未保存,让调用方(ArtifactsPanel 关闭确认)走「保存失败」路径而不是
     // 误以为已保存;就绪回调的投影随后由调度 effect 正常收尾。
-    const content = latestDraftRef.current;
+    let content = latestDraftRef.current;
     if (content === lastSavedRef.current) {
       if (!pendingDomEditRef.current) return true;
       if (!turndownRef.current) return false;
@@ -166,27 +224,98 @@ const EditableMarkdownPreview = forwardRef(function EditableMarkdownPreview({
         pendingDomEditRef.current = false;
         return true;
       }
+      // 写入的是投影后的内容:content 随之推进,否则这次提交保存的是投影前
+      // 的旧快照,编辑区里的输入被丢掉。
+      content = projected;
       latestDraftRef.current = projected;
     }
+    // 写入前登记本次提交内容与磁盘基线:写入失败(如大小拒绝)时,重挂面板
+    // 仍能恢复真实草稿;成功路径随后按「确已保存当前草稿」口径清缓存。
+    rememberMarkdownDraft(artifact?.path, content, lastSavedRef.current);
 
     setSaveState('saving');
     setErrorText('');
+    // 写入发出即开启在飞窗口（与下方 IIFE 的写入调用同一同步段,提交点不会
+    // 看到「写入已发出、标记未置位」的中间态）。
+    writeInFlightRef.current = true;
     const promise = (async () => {
       await bridge.artifacts.writeArtifactText(artifact.path, content);
-      let info = initialInfo || null;
-      try { info = await bridge.artifacts.artifactInfo(artifact.path); } catch { /* fall back to initialInfo if metadata fetch fails */ }
+      // 写入确认：在飞窗口闭合。与紧随的基线/版本推进在同一同步段——重读
+      // 提交点要么看到「在飞 + 旧版本」,要么看到「已结算 + 新版本」,不会
+      // 看到确认后未推进的中间态。
+      writeInFlightRef.current = false;
+      // 写入确认即推进保存基线与版本,不等保存侧元信息(2026-11-28 评审
+      // P2-② 第四轮):磁盘内容此刻已经落定,元信息只影响展示(mtime/size),
+      // 不参与保存语义。旧口径把推进放在 artifactInfo 之后——两侧元信息
+      // 倒序返回(重读侧先返回)时,重读的提交核对看到的仍是旧版本号;用户
+      // 此时已把草稿编辑回旧基线的话,脏检查同样通过,旧正文被采用替换可见
+      // 内容,并被随后的保存结算当作待保存草稿续记(rebase)。提前推进后,
+      // 无论两侧元信息以何种顺序返回,等待窗口内发生过本次提交的重读都按
+      // 过期作废。
       lastSavedRef.current = content;
-      setSaveState('saved');
-      // 保存成功即草稿==已保存:立即补一次懒语言重放。刚保存的内容若含首次
-      // 出现的懒语言围栏,注册可能在保存后才完成;syntaxVersion bump 的重放
-      // effect 依赖 latestDraftRef==lastSavedRef,此刻两者恰好相等,直接投影
-      // 幂等且与该 effect 同语义。
-      applyMarkdownToDomRef.current?.(content);
-      onSaved?.(content, info);
+      // 保存版本推进(P2-② 第二轮):重读的两个等待窗口内若发生本次提交,
+      // 其读到的正文已过期,控制器会在应用前核对保存版本并作废。
+      savedVersionRef.current += 1;
+      // 重读代际快照(2026-11-28 评审 第六轮 P2):与版本推进同点固定「本轮
+      // 写入已知悉的重读进度」。此后启动的每一轮重读都带着更新的磁盘内容
+      // (成功采用会接管编辑器基线与面板,失败呈现重试入口),保存收尾据此
+      // 让位——快照必须先于 artifactInfo 等待,等待窗口内启动的重读才能
+      // 被识别。
+      const reloadGenAtWrite = reloadGenerationRef.current;
+      let info = initialInfo || null;
+      try { info = await bridge.artifacts.artifactInfo(artifact.path); } catch { /* no-op by design; see surrounding context */ }
+      // 确认保存结果(2026-11-28 评审 P2-③;第六轮收紧参照与交付):落盘的
+      // 是发起保存那一刻的快照,写入等待窗口内的新输入(草稿推进,含仅存
+      // 于编辑区的未投影输入)必须原样保留。落定口径以活动已保存基线为
+      // 参照(与 flush 同口径)而不是与本次快照逐字比较——等待窗口内重读
+      // 若已采用更新的磁盘内容,基线随之推进,快照不再是磁盘真相,不得据
+      // 此误报「未保存」;同窗口启动过重读时,面板与缓存也交由重读侧收尾。
+      const plan = settleMarkdownSaveOutcome({
+        draftAdvanced: latestDraftRef.current !== lastSavedRef.current,
+        domPending: pendingDomEditRef.current,
+        reloadedSinceWrite: reloadGenerationRef.current !== reloadGenAtWrite,
+      });
+      // 仅当这次写入确实保存了「当前」草稿，且本编辑器仍是挂载中的活动
+      // 实例，才清缓存（2026-11-27 评审 P2-3；2026-11-28 评审 P2-② 第三
+      // 轮：卸载后的迟到结算不得按路径清掉新编辑器续写的新稿——布局切换
+      // 是双实例重挂，新稿可能已按同一路径入缓存；自己留下的旧记录若已
+      // 过期，peek 的基线对账自会淘汰）。
+      if (mayDiscardMarkdownDraft({ draftSettled: plan.draftSettled, editorMounted: editorMountedRef.current })) {
+        discardMarkdownDraft(artifact?.path);
+      } else if (plan.rebaseDraft) {
+        // 写入窗口内又出现了新输入：把缓存记录的基线重置为刚落盘的 content,
+        // 让它继续与磁盘对账——否则会被误判「磁盘已外部更新」而作废。
+        // (plan.rebaseDraft 已含「无新重读」前提:重读采用后磁盘真相已推进,
+        // 逐键登记按当时基线入缓存的记录不得被旧快照拨回。)
+        rememberMarkdownDraft(artifact?.path, latestDraftRef.current, content);
+      }
+      setSaveState(plan.saveState);
+      if (plan.redraw) {
+        // 保存成功即草稿==已保存:立即补一次懒语言重放。刚保存的内容若含
+        // 首次出现的懒语言围栏,注册可能在保存后才完成;syntaxVersion bump
+        // 的重放 effect 依赖 latestDraftRef==lastSavedRef,此刻两者恰好相等,
+        // 直接投影幂等且与该 effect 同语义。对象取当前落定草稿而不是本次
+        // 快照:写入确认后重读若已采用新内容,重放旧快照会把编辑区正文拨
+        // 回旧保存结果。
+        applyMarkdownToDomRef.current?.(latestDraftRef.current);
+      }
+      if (plan.deliverToPanel) {
+        // 面板回填(正文、元信息、横幅)只在「写入确认以来没有新重读启动」
+        // 时交付:较新的重读已(或即将)把磁盘真相投给面板,或以读取故障横幅
+        // 呈现——旧回执无条件回填会撤销其结果并清掉重试入口(2026-11-28
+        // 评审 第六轮 P2)。
+        onSaved?.(content, info);
+      }
       return true;
     })().catch((e) => {
+      // 写入失败同样闭合在飞窗口：写入未落盘，磁盘仍是可读的旧基线，重读
+      // 不必为这次失败的写入让位（结算中的异常也会落到这里，标记此刻已
+      // 解除，重复置回 false 无副作用）。
+      writeInFlightRef.current = false;
       setSaveState('error');
-      setErrorText(String(e));
+      // round-14 评审：保留错误分类——Web 桥拒绝是标准 Error 对象,先归一化
+      // 取 message 再转字符串,`Error: ` 前缀会让稳定码匹配失配。
+      setErrorText(artifactErrorText(e));
       return false;
     });
 
@@ -204,30 +333,63 @@ const EditableMarkdownPreview = forwardRef(function EditableMarkdownPreview({
     saveNowRef.current = saveNow;
   }, [saveNow]);
 
-  const reloadFromDisk = useCallback(async ({ force = false } = {}) => {
-    if (!artifact?.path || !bridge.artifacts.readArtifactText) return false;
-    if (!force && latestDraftRef.current !== lastSavedRef.current) return false;
-    try {
-      const text = await bridge.artifacts.readArtifactText(artifact.path);
-      let info = initialInfo || null;
-      try { info = await bridge.artifacts.artifactInfo(artifact.path); } catch { /* fall back to initialInfo if metadata fetch fails */ }
-      latestDraftRef.current = text || '';
-      lastSavedRef.current = text || '';
-      setDraft(text || '');
+  // 重读流程委托给 markdown-reload-controller(2026-11-27 评审 P2-2/4):
+  // 两个异步等待(读文本、取元信息)都结束后、替换内容前,由控制器核对
+  // 当前文件(artifactPathRef)、当前草稿(含仅存于编辑区的未投影输入)与
+  // 保存版本,覆盖期间落地的输入和等待窗口内的保存提交绝不被重读结果
+  // 覆盖;并发重读由代际令牌约束,先开始、后完成的旧读取不得覆盖已采用
+  // 结果(2026-11-28 评审 P2-②)。代际槽由本编辑器实例持有
+  // (reloadGenerationRef):面板每次渲染都会创建新的重读回调、控制器随之
+  // 重建,共享的槽保证跨重渲的代际连续(P2-① 第二轮);读取故障一律按
+  // 'read_failed' 交面板呈现重试入口,不再分流「保存失败」态,未保存编辑
+  // 保持自身脏状态(2026-11-28 评审 P2-⑤)。返回契约与横幅映射见
+  // markdown-reload-result.mjs。
+  // useCallback 首参必须是内联函数表达式(react-compiler manual memoization
+  // 校验),工厂调用移入箭头体内按调用时创建:控制器全部状态都在编辑器/面板
+  // 持有的稳定槽(generationRef/notifySeqRef 等)里,工厂本就每次渲染都会执行,
+  // 创建时机推迟到调用不改变任何可观察行为。
+  const reloadFromDisk = useCallback((...args) => createMarkdownReload({
+    readText: (path) => bridge.artifacts.readArtifactText(path),
+    fetchInfo: (path) => bridge.artifacts.artifactInfo(path),
+    snapshot: () => ({
+      path: artifactPathRef.current,
+      canRead: !!bridge.artifacts.readArtifactText,
+      domPending: pendingDomEditRef.current,
+      dirty: latestDraftRef.current !== lastSavedRef.current,
+      // 保存版本(P2-② 第二轮):窗口内发生保存提交 → 读到的正文已过期。
+      savedVersion: savedVersionRef.current,
+      // 写入在飞(CR 6102416659 P2):窗口内有未确认的保存写入 → 磁盘内容
+      // 可能已是该写入落盘的结果而编辑器尚不知情(撤回编辑会让脏检查通过),
+      // 提交点按 'stale' 让位,写入确认后由保存版本核对接管。
+      writeInFlight: !!writeInFlightRef.current,
+    }),
+    fallbackInfo: initialInfo || null,
+    generationRef: reloadGenerationRef,
+    // 文件通知序号槽(2026-11-28 评审 P2):窗口内出现过更新的磁盘通知
+    // (含因脏稿未发起读取的)→ 读到的正文已过期,提交点按 'stale' 作废。
+    notifySeqRef,
+    adopt: (text, info) => {
+      latestDraftRef.current = text;
+      lastSavedRef.current = text;
+      setDraft(text);
       setSaveState('saved');
       setErrorText('');
-      applyMarkdownToDom(text || '');
-      onReloaded?.(text || '', info);
-      return true;
-    } catch (e) {
-      setSaveState('error');
-      setErrorText(String(e));
-      return false;
-    }
-  }, [artifact?.path, applyMarkdownToDom, initialInfo, onReloaded]);
+      applyMarkdownToDom(text);
+      onReloaded?.(text, info);
+    },
+  })(...args), [applyMarkdownToDom, initialInfo, notifySeqRef, onReloaded]);
 
   useImperativeHandle(ref, () => ({
-    flush: saveNow,
+    // flush(关闭/切换前的兜底保存)返回值语义(2026-11-28 评审 P2-③ 第二
+    // 轮):saveNow 的写入只保证「发起那一刻」的快照落盘;写入等待窗口内
+    // 继续输入时最新草稿并未落盘,原样返回写入成功会让调用方带着未保存
+    // 内容继续关闭/切换。只有落定核对(复用保存确认计划)通过才报告成功,
+    // 否则编辑器保持打开呈现未保存状态。
+    flush: async () => isMarkdownFlushSettled({
+      saveOk: await saveNow(),
+      draftAdvanced: latestDraftRef.current !== lastSavedRef.current,
+      domPending: pendingDomEditRef.current,
+    }),
     // 外部删除保护(ArtifactsPanel)也要看见未投影的 DOM 编辑。
     hasDirty: () => pendingDomEditRef.current || latestDraftRef.current !== lastSavedRef.current,
     reloadFromDisk,
@@ -238,14 +400,26 @@ const EditableMarkdownPreview = forwardRef(function EditableMarkdownPreview({
     // 情形互斥;真正的防抖保存仍以 draft 为准。
     if (draft === lastSavedRef.current) return;
     setSaveState('dirty');
-    const timer = setTimeout(() => { saveNow(); }, 1000);
+    // 经 saveNowRef 调用(round-4 m-24)：onSaved 是父组件每渲染新建的内联箭头,
+    // saveNow 因此每次渲染都换新引用;若把它放进依赖,父组件的连续渲染会不断
+    // 重置这把 1000ms 定时器,自动保存被饿死到卸载兜底。saveNowRef 已在
+    // :332 同步到最新实例,这里读 ref 即可,依赖只留 draft。
+    const timer = setTimeout(() => { if (saveNowRef.current) saveNowRef.current(); }, 1000);
     return () => clearTimeout(timer);
-  }, [draft, saveNow]);
+  }, [draft]);
 
   useEffect(() => () => {
     if (pendingDomEditRef.current || latestDraftRef.current !== lastSavedRef.current) {
       saveNowRef.current?.();
     }
+  }, []);
+
+  // 挂载/卸载边界（P2-② 第三轮）：卸载兜底保存的结算在组件卸载后落定，
+  // editorMountedRef 是结算点判断「本实例是否仍是活动编辑器」的依据。
+  // setup 里复位为 true，兼容 StrictMode 的模拟卸载重放。
+  useEffect(() => {
+    editorMountedRef.current = true;
+    return () => { editorMountedRef.current = false; };
   }, []);
 
   const handleInput = useCallback(() => {
@@ -262,9 +436,12 @@ const EditableMarkdownPreview = forwardRef(function EditableMarkdownPreview({
     }
     const next = markdownFromDom();
     latestDraftRef.current = next;
+    // 登记未保存草稿,并带上当前磁盘基线:重挂面板用它与磁盘对账
+    // (2026-11-27 评审 P2-3)。
+    rememberMarkdownDraft(artifact?.path, next, lastSavedRef.current);
     setDraft(next);
     if (!aiInputOpen) setSelectionUi(null);
-  }, [aiInputOpen, loadTurndown, markdownFromDom]);
+  }, [aiInputOpen, artifact?.path, loadTurndown, markdownFromDom]);
 
   const handlePaste = useCallback((e) => {
     const text = e.clipboardData?.getData('text/plain');
@@ -316,7 +493,6 @@ const EditableMarkdownPreview = forwardRef(function EditableMarkdownPreview({
       return;
     }
     const range = sel.getRangeAt(0);
-    // WebKit's DOMRectList has no Symbol.iterator (no iterable<> in the IDL); spreading throws TypeError, so Array.from is required.
     // eslint-disable-next-line unicorn/prefer-spread -- DOMRectList is not iterable on any Safari/WKWebView version
     const rects = Array.from(range.getClientRects()).filter((r) => r.width || r.height);
     const rect = rects[rects.length - 1] || range.getBoundingClientRect();
@@ -390,6 +566,9 @@ const EditableMarkdownPreview = forwardRef(function EditableMarkdownPreview({
 
   const status = statusText(t, saveState);
   const showStatus = ['dirty', 'saving', 'error'].includes(saveState);
+  // Web 稳定码(如 web_artifact_edit_too_large)命中时渲染共享 i18n 本地化
+  // 指引,裸码不再直显;桌面原文/未知码维持 `状态: ${errorText}` 兜底。
+  const errorCodeLabel = saveState === 'error' && t?.artifactPreview?.[artifactErrorCode(errorText)];
 
   return (
     <div ref={rootRef} className="relative min-h-[420px]">
@@ -397,7 +576,7 @@ const EditableMarkdownPreview = forwardRef(function EditableMarkdownPreview({
         <div className={`absolute right-2 top-2 z-20 rounded-full border px-3 py-1 text-[12px] shadow-sm ${saveState === 'error'
           ? 'border-[#F4C7C3] bg-[#FCE8E6] text-[#C5221F] dark:border-[#5F2120] dark:bg-[#2B1716] dark:text-[#F28B82]'
           : 'border-black/10 bg-white text-[#5F6368] dark:border-white/10 dark:bg-[#202124] dark:text-[#C4C7C5]'}`}>
-          {status}{errorText ? `: ${errorText}` : ''}
+          {status}{errorText ? `: ${errorCodeLabel || errorText}` : ''}
         </div>
       ) : null}
 

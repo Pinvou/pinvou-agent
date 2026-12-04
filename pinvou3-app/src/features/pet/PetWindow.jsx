@@ -32,6 +32,7 @@ import {
   petEdgeAlignment,
   petElementHorizontalBounds,
   petMonitorAtPosition,
+  petScreenAnchorFromRect,
   petVerticalAlignmentAtDragEdge,
   petClientOriginVerticalBounds,
   petConnectedClientOriginVerticalBounds,
@@ -40,6 +41,7 @@ import {
   rebasePetDragForAlignment,
   rebasePetDragForVerticalAlignment,
   releasePetDrag,
+  scaleFromResizeDrag,
   setPetWindowPosition,
   stepPetDrag,
 } from './pet-interaction.js';
@@ -158,6 +160,7 @@ const PetActivityBody = memo(function PetActivityBody({ text, expanded = false }
 });
 
 export default function PetWindow({
+  allowResize = true,
   configuredScale = null,
   configuredVerticalAlignment = 'bottom',
 }) {
@@ -890,6 +893,9 @@ export default function PetWindow({
     stopPhysics();
     positionQueueRef.current.requested = null;
     window.clearTimeout(verticalAlignmentSaveTimerRef.current);
+    // resize 拖拽同样随卸载作废(round-4 m-23)：置空后，在途锚点回调被
+    // resizeRef 守卫拦下，不再向已卸载窗口发 set_pet_scale。
+    resizeRef.current = null;
   }, []);
 
   // 起手时实测人物槽在窗口内的真实矩形(物理像素):X11 下 outerSize 回读不准,
@@ -1029,6 +1035,149 @@ export default function PetWindow({
       return;
     }
     if (drag) Object.assign(drag, releasePetDrag(drag));
+  };
+
+  const resizeRef = useRef(null);
+  const flushResizeScale = async (drag) => {
+    if (drag.sending) return;
+    const core = isTauriAvailable() ? tauriCommands : null;
+    if (!core) return;
+    drag.sending = true;
+    while (drag.pendingScale != null) {
+      const pending = drag.pendingScale;
+      const next = pending.scale;
+      drag.pendingScale = null;
+      try {
+        const hasCharacterAnchor = Number.isFinite(drag.anchorX)
+          && Number.isFinite(drag.anchorY);
+        const actual = await core.invoke('set_pet_scale', {
+          scale: next,
+          anchor: hasCharacterAnchor ? 'character_top_left' : 'top_left',
+          alignment: drag.alignment,
+          verticalAlignment: edgeVAlignRef.current,
+          anchorX: hasCharacterAnchor ? drag.anchorX : null,
+          anchorY: hasCharacterAnchor ? drag.anchorY : null,
+          activityVisible: activityVisibleRef.current,
+          activityHeight: activityHeightRef.current,
+          persist: pending.persist,
+        });
+        if (drag.pendingScale == null && resizeRef.current === drag && actual > 0) {
+          scaleRef.current = actual;
+          setScale(actual);
+        }
+      } catch {
+        drag.pendingScale = null;
+        break;
+      }
+    }
+    drag.sending = false;
+    // eslint-disable-next-line react-hooks/immutability -- 同上:拖拽收尾时按身份清 ref,命令式状态机而非渲染路径
+    if (drag.ended && resizeRef.current === drag) resizeRef.current = null;
+  };
+
+  const queueResizeScale = (drag, next, persist) => {
+    drag.pendingScale = { scale: next, persist };
+    void flushResizeScale(drag);
+  };
+
+  const applyResizePointer = (drag, persist) => {
+    if (!drag.ready) return;
+    const next = scaleFromResizeDrag(
+      drag.startScale,
+      drag.latestX - drag.startX,
+      drag.latestY - drag.startY,
+    );
+    if (next !== drag.currentScale) {
+      drag.currentScale = next;
+      scaleRef.current = next;
+      setScale(next);
+      queueResizeScale(drag, next, false);
+    }
+    if (persist) queueResizeScale(drag, drag.currentScale, true);
+  };
+
+  const onResizePointerDown = (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    if (event.button !== 0) return;
+    event.currentTarget.setPointerCapture(event.pointerId);
+    const drag = {
+      pointerId: event.pointerId,
+      startX: event.screenX,
+      startY: event.screenY,
+      latestX: event.screenX,
+      latestY: event.screenY,
+      startScale: scaleRef.current,
+      currentScale: scaleRef.current,
+      alignment: edgeAlignRef.current,
+      anchorX: null,
+      anchorY: null,
+      ready: false,
+      pendingScale: null,
+      sending: false,
+      ended: false,
+    };
+    // eslint-disable-next-line react-hooks/immutability -- resize 拖拽是命令式状态机:drag 登记进 ref 供 move/up/cancel 各事件按同一对象推进,非渲染路径
+    resizeRef.current = drag;
+
+    const rect = characterSlotRef.current?.getBoundingClientRect();
+    Promise.resolve()
+      // 与移动路径同一纪律(round-4 m-23)：几何换算用显示器 scaleFactor，
+      // devicePixelRatio 在混合 DPI X11 下指主屏，resize 锚点会跳到错误
+      // 像素域导致起手瞬间人物跳动。readPetDragContext 顺带取回 position。
+      .then(() => readPetDragContext())
+      .then((geometry) => {
+        const monitorScale = Number(geometry.monitor && geometry.monitor.scaleFactor);
+        return petScreenAnchorFromRect({
+          position: geometry.position,
+          rect,
+          scaleFactor: Number.isFinite(monitorScale) && monitorScale > 0 ? monitorScale : (window.devicePixelRatio || 1),
+        });
+      })
+      .catch(() => null)
+      .then((anchor) => {
+        if (resizeRef.current !== drag) return;
+        drag.anchorX = anchor?.x ?? null;
+        drag.anchorY = anchor?.y ?? null;
+        drag.ready = true;
+        applyResizePointer(drag, drag.ended);
+      });
+  };
+
+  const onResizePointerMove = (event) => {
+    const drag = resizeRef.current;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    event.preventDefault();
+    event.stopPropagation();
+    // eslint-disable-next-line react-hooks/immutability -- 命令式拖拽状态机:指针坐标推进 drag 对象,与移动路径同纪律
+    drag.latestX = event.screenX;
+    drag.latestY = event.screenY;
+    applyResizePointer(drag, false);
+  };
+
+  const onResizePointerUp = (event) => {
+    const drag = resizeRef.current;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    event.preventDefault();
+    event.stopPropagation();
+    // eslint-disable-next-line react-hooks/immutability -- 命令式拖拽状态机:抬起结算最新坐标并落持久化
+    drag.latestX = event.screenX;
+    drag.latestY = event.screenY;
+    drag.ended = true;
+    applyResizePointer(drag, true);
+  };
+
+  // pointercancel 的 screenX/Y 允许为 0/陈旧：按其结算会把钳到下限的缩放
+  // 持久化。取消即放弃整次拖拽，不落任何缩放(round-4 m-23)；在途的锚点
+  // 回调由 resizeRef.current !== drag 守卫拦下。
+  const onResizePointerCancel = (event) => {
+    const drag = resizeRef.current;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    event.preventDefault();
+    event.stopPropagation();
+    // eslint-disable-next-line react-hooks/immutability -- 命令式拖拽状态机:取消即作废整次拖拽,不落任何缩放
+    drag.ended = true;
+    if (resizeRef.current === drag) resizeRef.current = null;
   };
 
   // 根节点只负责压掉 WebView 默认右键菜单（卡片/透明区不该冒出"检查/刷新"）；
@@ -1378,6 +1527,27 @@ export default function PetWindow({
             <span className="pet-activation-fallback-title">{petCopy.loadFailed}</span>
             <span className="pet-activation-fallback-action">{petCopy.retry}</span>
           </button>
+        )}
+        {allowResize && (
+          <div
+            className="pet-resize-grip"
+            role="separator"
+            aria-label={petCopy.resize}
+            title={petCopy.resizeTitle}
+            onPointerDown={onResizePointerDown}
+            onPointerMove={onResizePointerMove}
+            onPointerUp={onResizePointerUp}
+            onPointerCancel={onResizePointerCancel}
+          >
+            <svg
+              className="pet-resize-grip-icon"
+              viewBox="0 0 16 16"
+              aria-hidden="true"
+              focusable="false"
+            >
+              <path d="M2 14H14V2" />
+            </svg>
+          </div>
         )}
       </div>
       {ctxMenu && (

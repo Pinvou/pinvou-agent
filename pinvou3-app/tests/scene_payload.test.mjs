@@ -265,7 +265,11 @@ test('the module publishes the parser for the classic-script bridges', () => {
     'console.log(JSON.stringify(published ? Object.keys(published).sort() : null));',
   ].join('\n');
   const stdout = execFileSync(process.execPath, ['--input-type=module', '-e', script], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
-  assert.equal(JSON.parse(stdout.trim())[0], 'splitScenePayload');
+  // 发布面收敛为三个解析器（经典桥/共享核各有真实消费方）：splitScenePayload
+  // （桥内 scene 拆分）、sceneTitleSource（auto-title 解析）、
+  // stripSceneProvenanceMark（提及块剥离）；排序后整组精确钉住，
+  // splitScenePayload 必须在发布面内（原钉 sorted[0] 因新增两个解析器失效）。
+  assert.deepEqual(JSON.parse(stdout.trim()), ['sceneTitleSource', 'splitScenePayload', 'stripSceneProvenanceMark']);
   // ChatView is the static entry of every window that replays a conversation:
   // without this import no publisher is loaded and the boilerplate stays.
   const chatView = fs.readFileSync(path.join(appRoot, 'src', 'features', 'chat', 'ChatView.jsx'), 'utf8');

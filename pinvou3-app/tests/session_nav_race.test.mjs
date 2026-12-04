@@ -62,8 +62,7 @@ function loadSessionsFeature(overrides) {
     addSystemItem(text) { state.chatItems.push({ type: 'system', text, id: 'sys-' + (state.chatItems.length + 1) }); },
     addChatItem(item) { item.id = item.id || ('item-' + (state.chatItems.length + 1)); state.chatItems.push(item); },
     timeStr() { return ''; },
-    // eslint-disable-next-line no-unused-vars -- test stub / deferred assignment kept
-    invoke(name, args) {
+    invoke(name) {
       calls.invoke.push(name);
       if (deferreds[name] && deferreds[name].promise) return deferreds[name].promise;
       return Promise.resolve({});
@@ -99,7 +98,7 @@ function loadSessionsFeature(overrides) {
     personaPlaceholderTitles: {},
   }, overrides || {}));
   return {
-    api, state, sessionStates, calls,
+    api, state, sessionStates, calls, root,
     defer(name) {
       // 每次创建全新对象：同一 invoke 名的第二次 defer 不得覆盖第一次的 resolve。
       const d = {};
@@ -111,6 +110,142 @@ function loadSessionsFeature(overrides) {
 }
 
 // ── ensureSession：再进草稿不劫持 ──────────────────────────
+
+test('new draft cannot revive an older coalesced draft creation', async () => {
+  const rt = loadSessionsFeature();
+  const creation = rt.defer('create_session');
+  const first = rt.api.ensureSession();
+  await rt.api.createNewSession();
+  const second = rt.api.ensureSession();
+  creation.resolve({ id: 'old-local' });
+  assert.equal(await first, null);
+  assert.equal(await second, null);
+  assert.equal(rt.state.activeSessionId, null);
+});
+
+// ── materializeSession 草稿内容保护（round-38 review P2，诊断直达）──
+// 设备页排查动作在 prompt 采样 resolve 后才物化；等待窗口里用户新建对话并
+// 输入未发送文本 / 选了工作目录时，enterDraft 的工作集清空会把内容原地吞掉。
+// protectUserDraft 见「未物化草稿 + 用户内容」必须拒答 null，内容原地保留。
+
+test('protected materialization refuses a content-bearing draft and keeps text and workspace', async () => {
+  const rt = loadSessionsFeature();
+  rt.state.composerDraft = '采样窗口里新写的未发送草稿';
+  rt.state.draftWorkspacePath = '/tmp/选中的工作目录';
+  const refused = await rt.api.materializeSession({ protectUserDraft: true });
+  assert.equal(refused, null);
+  assert.equal(rt.calls.invoke.filter(name => name === 'create_session').length, 0);
+  assert.equal(rt.state.composerDraft, '采样窗口里新写的未发送草稿');
+  assert.equal(rt.state.draftWorkspacePath, '/tmp/选中的工作目录');
+  assert.equal(rt.state.activeSessionId, null);
+});
+
+test('protected materialization refuses a workspace-only draft', async () => {
+  const rt = loadSessionsFeature();
+  rt.state.draftWorkspacePath = '/tmp/ws-only';
+  const refused = await rt.api.materializeSession({ protectUserDraft: true });
+  assert.equal(refused, null);
+  assert.equal(rt.calls.invoke.filter(name => name === 'create_session').length, 0);
+  assert.equal(rt.state.draftWorkspacePath, '/tmp/ws-only');
+});
+
+test('protected materialization still materializes an empty draft', async () => {
+  const rt = loadSessionsFeature();
+  const creation = rt.defer('create_session');
+  const pending = rt.api.materializeSession({ protectUserDraft: true });
+  creation.resolve({ id: 'created-local' });
+  assert.equal(await pending, 'created-local');
+  assert.equal(rt.state.activeSessionId, 'created-local');
+});
+
+test('protected materialization ignores content inside an active session', async () => {
+  const rt = loadSessionsFeature();
+  rt.state.activeSessionId = 'local-a';
+  rt.state.composerDraft = '活动会话里的未发送文本';
+  const creation = rt.defer('create_session');
+  const pending = rt.api.materializeSession({ protectUserDraft: true });
+  creation.resolve({ id: 'created-local' });
+  assert.equal(await pending, 'created-local');
+});
+
+test('unprotected materialization keeps the explicit-entry semantics', async () => {
+  const rt = loadSessionsFeature();
+  rt.state.composerDraft = '显式入口前的旧草稿';
+  rt.state.draftWorkspacePath = '/tmp/旧目录';
+  const creation = rt.defer('create_session');
+  const pending = rt.api.materializeSession();
+  creation.resolve({ id: 'created-local' });
+  assert.equal(await pending, 'created-local');
+  assert.equal(rt.calls.invoke.filter(name => name === 'create_session').length, 1);
+});
+
+// ── materializeSession 后台物化（评审 P2 处置）──
+// prompt 窗口决算发现用户已切到既有会话 B：B 非空使 protectUserDraft 拦不住，
+// 前台物化的 enterDraft + switchActiveTo 会把活动工作集切到新诊断会话并
+// notify——订阅快照携带诊断会话的正文，B 的视图在 ChatView 被顶掉。background
+// 选项只创建 + 登记（sessionStates buffer + refreshHistoryList 侧栏注册），
+// 不进草稿、不切工作集，返回真实 sid 供调用方后台钉定发送。
+
+test('background materialization failure stays silent on the user session', async () => {
+  const rt = loadSessionsFeature();
+  rt.state.activeSessionId = 'local-b';
+  rt.state.chatItems = [{ type: 'user', text: 'B 的正文', id: 'b-1' }];
+  const creation = rt.defer('create_session');
+  const pending = rt.api.materializeSession({ background: true });
+  creation.reject(new Error('backend down'));
+  assert.equal(await pending, null, '创建失败按 null 返回，调用方按发送失败契约处理');
+  assert.equal(rt.state.activeSessionId, 'local-b', '失败不得改变活动会话');
+  assert.equal(rt.state.chatItems.length, 1, '报错卡不得写进用户当前会话正文');
+  assert.equal(rt.state.composerDraft, '');
+});
+
+// ── 后台物化不得抢占后端活动会话（评审 P2：setActive 契约）──
+// 前端工作集停在 B 只是半边契约：create_session 的 set_active 后端缺省
+// unwrap_or(true)（src-tauri app/commands/sessions.rs），缺省调用会静默把
+// SessionStore.active 切到诊断会话——按活动会话键控的后端操作（定时记忆
+// 压缩等）随之改道。桌面桥必须显式 setActive:false，与 Web 宿主
+// web_access_create_session（Some(false)）同契；前台物化保持缺省激活不变。
+
+test('background materialization invokes create_session with setActive false', async () => {
+  const createCalls = [];
+  const rt = loadSessionsFeature({ invoke(name, args) {
+    if (name === 'create_session') {
+      createCalls.push(args);
+      return Promise.resolve({ id: 'created-bg' });
+    }
+    if (name === 'list_sessions') return Promise.resolve([{ id: 'local-b' }, { id: 'created-bg' }]);
+    if (name === 'list_archived_sessions') return Promise.resolve([]);
+    return Promise.resolve({});
+  } });
+  rt.state.activeSessionId = 'local-b';
+  assert.equal(await rt.api.materializeSession({ background: true }), 'created-bg');
+  assert.equal(createCalls.length, 1);
+  assert.equal(createCalls[0].setActive, false,
+    '后台创建必须显式 setActive:false（后端缺省 unwrap_or(true) 会抢占后端活动会话）');
+  // 逐键断言（invoke 参数对象产自 vm realm，不能与测试字面量 deepStrictEqual）：
+  // 与前台空草稿物化同参（无目录绑定），且键面无多余项。
+  assert.equal(createCalls[0].workspacePath, null);
+  assert.equal(createCalls[0].workspaceRoots, null);
+  assert.equal(createCalls[0].projectId, null);
+  assert.equal(Object.keys(createCalls[0]).length, 4, '参数面无多余键');
+  assert.equal(rt.state.activeSessionId, 'local-b', '前端活动目标仍停在 B');
+});
+
+test('foreground materialization keeps the backend activation default', async () => {
+  const createCalls = [];
+  const rt = loadSessionsFeature({ invoke(name, args) {
+    if (name === 'create_session') {
+      createCalls.push(args);
+      return Promise.resolve({ id: 'created-fg' });
+    }
+    if (name === 'list_sessions' || name === 'list_archived_sessions') return Promise.resolve([]);
+    return Promise.resolve({});
+  } });
+  assert.equal(await rt.api.materializeSession(), 'created-fg');
+  assert.equal(createCalls.length, 1);
+  assert.notEqual(createCalls[0].setActive, false,
+    '前台物化保持后端缺省激活，不得传 setActive:false（负向对照）');
+});
 
 test('ensureSession：create_session 等待期间再进草稿 → 不物化、返回 null', async () => {
   const rt = loadSessionsFeature();
@@ -139,7 +274,7 @@ test('ensureSession：尾部 await 期间再进草稿 → 返回 null 不漂移'
   const list = rt.defer('list_sessions'); // 挂住尾部链，制造真实 await 窗口
   const p = rt.api.ensureSession();
   create.resolve({ id: 'chat-tail' });
-  await new Promise(r => { setTimeout(r, 0); }); // materialization advances to the trailing refreshHistoryList and suspends
+  await new Promise(r => { setTimeout(r, 0); }); // 物化推进到尾部 refreshHistoryList 并挂起
   rt.api.enterDraft(); // 尾部 await 期间再进草稿：activeSessionId 被 enterDraft 置 null、token 前移
   list.resolve([]);
   assert.equal(await p, null, '尾部窗口的再进草稿同样必须中止物化');
@@ -165,7 +300,7 @@ test('archiveSession（普通会话）：归档失败但等待期间再进草稿
   rt.state.activeSessionId = 'chat-a';
   const set = rt.defer('set_session_archived');
   const p = rt.api.archiveSession('chat-a');
-  await new Promise(r => { setTimeout(r, 0); }); // advance until leaveSessionView has run (active already set to null)
+  await new Promise(r => { setTimeout(r, 0); }); // 推进到 leaveSessionView 已执行（active 已置 null）
   assert.equal(rt.state.activeSessionId, null);
   rt.api.enterDraft(); // 归档等待期间用户再进草稿：token 前移、active 仍为 null
   set.reject(new Error('backend down'));
@@ -214,4 +349,200 @@ test('archiveSession（scheduled run）：归档失败且无导航 → active/co
   assert.equal(await p, false);
   assert.equal(rt.state.activeSessionId, 'sched-run-1', '无新导航时成对回滚');
   assert.deepEqual(rt.state.scheduledRunContext, { sessionId: 'sched-run-1' });
+});
+
+
+// Coalesced callers still own the same draft token; a later user navigation
+// owns a different one. Match the two existing native command response shapes.
+for (const [source, command, modelRef] of [
+  ['LOCAL_CONFIG', 'set_session_model', {
+    source: 'LOCAL_CONFIG', saved_model_id: 'local-config',
+  }],
+]) {
+  for (const rejectSelection of [false, true]) {
+    for (const navigateAway of [false, true]) {
+      test(`coalesced typed selection keeps its renewed navigation owner: ${source}/${rejectSelection ? 'reject' : 'resolve'}/${navigateAway ? 'new-draft' : 'current'}`, async () => {
+        const rt = loadSessionsFeature();
+        rt.state.pendingDraftModelRef = modelRef;
+        rt.state.composerDraft = 'owned typed draft';
+        const originalEpoch = rt.state.draftEpoch;
+        const creation = rt.defer('create_session');
+        const selection = rt.defer(command);
+        const first = rt.api.ensureSession();
+        const second = rt.api.ensureSession();
+        assert.equal(rt.calls.invoke.filter(name => name === 'create_session').length, 1);
+        creation.resolve({ id: 'typed-created' });
+        await new Promise(resolve => { setImmediate(resolve); });
+        assert.equal(rt.calls.invoke.filter(name => name === command).length, 1);
+        assert.equal(rt.state.activeSessionId, null, 'model confirmation must precede active-session publication');
+        assert.equal(rt.state.pendingDraftModelRef, modelRef, 'the uncommitted draft keeps its selection');
+        const third = rt.api.ensureSession();
+        assert.equal(rt.calls.invoke.filter(name => name === 'create_session').length, 1);
+        if (navigateAway) {
+          await rt.api.createNewSession();
+          rt.state.composerDraft = 'later user draft';
+        }
+        const navigationEpoch = rt.state.draftEpoch;
+        if (rejectSelection) selection.reject(new Error('controlled model selection rejection'));
+        else selection.resolve(null);
+        const ids = await Promise.all([first, second, third]);
+        assert.deepEqual(ids, navigateAway || rejectSelection ? [null, null, null] : ['typed-created', 'typed-created', 'typed-created']);
+        assert.equal(rt.calls.invoke.filter(name => name === 'delete_session').length, rejectSelection && !navigateAway ? 1 : 0);
+        if (navigateAway) {
+          assert.equal(rt.state.activeSessionId, null);
+          assert.equal(rt.state.draftEpoch, navigationEpoch);
+          assert.equal(rt.state.composerDraft, 'later user draft');
+          assert.equal(rt.state.pendingDraftModelRef, null);
+        } else if (rejectSelection) {
+          assert.equal(rt.state.activeSessionId, null);
+          assert.equal(rt.state.draftEpoch, originalEpoch, 'a rejected unpublished session never consumed the draft');
+          assert.equal(rt.state.composerDraft, 'owned typed draft');
+          assert.deepEqual(rt.state.pendingDraftModelRef, modelRef);
+        } else {
+          assert.equal(rt.state.activeSessionId, 'typed-created');
+          assert.deepEqual(rt.state.currentSessionModelRef, modelRef);
+        }
+      });
+    }
+  }
+}
+
+for (const [source, command, modelRef] of [
+  ['LOCAL_CONFIG', 'set_session_model', { source: 'LOCAL_CONFIG', saved_model_id: 'intended-local-model' }],
+]) {
+  for (const outcome of ['resolve', 'reject', 'new-choice-resolve', 'new-choice-reject', 'new-workspace-resolve', 'new-workspace-reject']) {
+    const rejected = outcome.endsWith('reject');
+    const newChoice = outcome.startsWith('new-choice');
+    const newWorkspace = outcome.startsWith('new-workspace');
+    test(`real chat sends wait for draft model confirmation: ${source}/${outcome}`, async () => {
+      const rt = loadSessionsFeature();
+      rt.state.attachments = [];
+      rt.state.composerPrefill = { id: 0, text: '' };
+      rt.state.pendingDraftModelRef = modelRef;
+      if (newWorkspace) rt.api.setDraftWorkspace('/public/old', { projectId: 'old-project' });
+      vm.runInNewContext(fs.readFileSync(path.join(bridgeDir, 'chat.js'), 'utf8'), {
+        window: rt.root, console, setTimeout, clearTimeout,
+      });
+      const transportCalls = [];
+      const chat = rt.root.__PINVOU_TAURI_BRIDGE_FEATURES__.chat({
+        state: rt.state, sessionStates: rt.sessionStates,
+        ensureSession: rt.api.ensureSession, getBuffer: rt.api.getBuffer,
+        turnUsageDirty: {}, personaPlaceholderTitles: {}, itemIdSeq: 0,
+        notify() {}, safeConsoleInfo() {}, bt: key => key,
+        runSyncOnSession: (_id, fn) => fn(), startThinking() {}, touchSessionBuffer() {},
+        async invoke(name, args) { transportCalls.push({ name, args }); return null; },
+      });
+      const creation = rt.defer('create_session');
+      const selection = rt.defer(command);
+      const first = chat.sendMessage('first user message', {});
+      creation.resolve({ id: 'typed-pending' });
+      await new Promise(resolve => { setImmediate(resolve); });
+      const second = chat.sendMessage('second user message', {});
+      await new Promise(resolve => { setImmediate(resolve); });
+      assert.equal(rt.state.activeSessionId, null);
+      assert.equal(transportCalls.length, 0, 'neither send reaches chat/steer IPC before confirmation');
+      assert.equal(rt.calls.invoke.filter(name => name === 'create_session').length, 1);
+      chat.setComposerDraft('third text not submitted');
+      const nextRef = { source: 'LOCAL_CONFIG', saved_model_id: 'later-explicit-choice' };
+      if (newChoice) rt.state.pendingDraftModelRef = nextRef;
+      if (newWorkspace) rt.api.setDraftWorkspace('/public/new', {
+        projectId: 'new-project', workspaceRoots: ['/public/new', '/public/extra'],
+      });
+      if (rejected) selection.reject(new Error('controlled model rejection'));
+      else selection.resolve(null);
+      const results = await Promise.all([first, second]);
+      if (rejected || newChoice || newWorkspace) {
+        assert.deepEqual(results, ['restored', 'restored']);
+        assert.equal(transportCalls.length, 0);
+        assert.equal(rt.state.activeSessionId, null);
+        assert.ok(rt.state.composerPrefill.text.includes('first user message'));
+        assert.ok(rt.state.composerPrefill.text.includes('second user message'));
+        assert.ok(rt.state.composerPrefill.text.includes('third text not submitted'));
+        if (newChoice) assert.equal(rt.state.pendingDraftModelRef, nextRef);
+        if (newWorkspace) {
+          assert.equal(rt.state.draftWorkspacePath, '/public/new');
+          assert.equal(rt.state.draftProjectId, 'new-project');
+          assert.deepEqual(rt.state.draftWorkspaceRoots, ['/public/new', '/public/extra']);
+        }
+      } else {
+        assert.equal(results[0], true);
+        assert.equal(rt.state.activeSessionId, 'typed-pending');
+        assert.equal(rt.state.currentSessionModelRef, modelRef);
+        assert.ok(transportCalls.some(call => call.name === 'chat' && call.args.sessionId === 'typed-pending'));
+        assert.ok(transportCalls.some(call => call.name === 'steer_chat'
+          && call.args.sessionId === 'typed-pending' && call.args.content === 'second user message'));
+        assert.equal(chat.getComposerDraft(), 'third text not submitted');
+        assert.equal(rt.sessionStates['typed-pending'].composerDraft, 'third text not submitted');
+      }
+    });
+  }
+}
+
+// ── 迟到的后台读取(2026-11-28 review P2):提交按批次序验收写入资格 ──
+// 同一空闲会话并发两次后台读取(会话事件与辅助链路各自触发):两次读取都
+// 是合法快照(本树的读取管线没有版本核对,批次序是唯一的写入资格凭证),
+// 但先发起的快照更旧;旧结果在新结果之后返回并提交,
+// 缓存正文和时间线整体回退。读取发起即取批次序,提交前确认仍是最新一次
+// 发起的读取,否则放弃——写入资格归最新读取;读取在途期间会话转入前台
+// (active)的,提交资格归前台路径,后台读取一律不落盘。
+test('a late background read must not roll a newer committed buffer back', async () => {
+  const rt = loadSessionsFeature();
+  rt.state.activeSessionId = 'local-a';
+  rt.state.sessions = [{ id: 'bg-edit', message_count: 2 }];
+  const oldLoad = rt.defer('load_session');
+  const first = rt.api.ensureSessionBufferLoaded('bg-edit');
+  const newLoad = rt.defer('load_session');
+  const second = rt.api.ensureSessionBufferLoaded('bg-edit');
+  // 后发起的读取(新快照)先返回并提交。
+  newLoad.resolve({ metadata: { id: 'bg-edit', message_count: 2 }, messages: [
+    { role: 'user', content: [{ type: 'text', text: '编辑后的问题' }] },
+    { role: 'assistant', content: [{ type: 'text', text: '新的回答' }] },
+  ], transcript_revision: 'r2' });
+  const newTimeline = rt.defer('get_session_timeline');
+  await Promise.resolve();
+  newTimeline.resolve([{ turn_id: 't-new', event: 'user_start', timestamp: 10, ts: '1970-01-01T00:00:10Z' }]);
+  await second;
+  const buf = rt.sessionStates['bg-edit'];
+  assert.equal(buf.messages[0].content[0].text, '编辑后的问题',
+    'the newer read commits its fresh body');
+  assert.equal(buf.turnTimeline.length, 1,
+    'the newer read keeps its validated timeline');
+  // 先发起的读取(旧快照,内容更多以免命中计数早退)此后才返回:批次序已
+  // 让位,不得把缓存退回旧正文和时间线。
+  oldLoad.resolve({ metadata: { id: 'bg-edit', message_count: 3 }, messages: [
+    { role: 'user', content: [{ type: 'text', text: '旧问题' }] },
+    { role: 'assistant', content: [{ type: 'text', text: '旧回答' }] },
+    { role: 'user', content: [{ type: 'text', text: '旧问题二' }] },
+  ], transcript_revision: 'r1' });
+  const oldTimeline = rt.defer('get_session_timeline');
+  await Promise.resolve();
+  oldTimeline.resolve([{ turn_id: 't-old', event: 'user_start', timestamp: 5, ts: '1970-01-01T00:00:05Z' }]);
+  await first;
+  assert.equal(buf.messages[0].content[0].text, '编辑后的问题',
+    'a late read whose batch seq was superseded must not roll the cache back to the older body');
+  assert.equal(buf.turnTimeline.length, 1,
+    'the late read must not restore its older timeline either');
+});
+
+test('a background read that lost the session to the foreground must not commit', async () => {
+  const rt = loadSessionsFeature();
+  rt.state.activeSessionId = 'local-a';
+  rt.state.sessions = [{ id: 'bg-edit', message_count: 2 }];
+  const load = rt.defer('load_session');
+  const pending = rt.api.ensureSessionBufferLoaded('bg-edit');
+  // 读取在途期间用户切到该会话:写入资格归前台路径。
+  rt.state.activeSessionId = 'bg-edit';
+  load.resolve({ metadata: { id: 'bg-edit', message_count: 2 }, messages: [
+    { role: 'user', content: [{ type: 'text', text: '旧问题' }] },
+    { role: 'assistant', content: [{ type: 'text', text: '旧回答' }] },
+  ], transcript_revision: 'r1' });
+  const timeline = rt.defer('get_session_timeline');
+  await Promise.resolve();
+  timeline.resolve([]);
+  await pending;
+  const buf = rt.sessionStates['bg-edit'];
+  assert.equal(buf.messages.length, 0,
+    'a read that started in the background must not write a session now owned by the foreground path');
+  assert.equal(buf.loadedFromDisk, false,
+    'the abandoned read must not mark the buffer disk-loaded either');
 });

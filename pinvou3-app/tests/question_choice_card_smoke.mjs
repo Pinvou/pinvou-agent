@@ -10,22 +10,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import react from '@vitejs/plugin-react';
-import * as puppeteer from 'puppeteer-core';
-import { createServer } from 'vite';
+import * as puppeteer from './helpers/puppeteer-fixture.mjs';
+import { createServer } from './helpers/vite-fixture.mjs';
+import { findBrowserExecutable } from './helpers/browser-executable.mjs';
 
 const appRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const chrome = process.env.CHROME || [
-  'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
-  'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
-  'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
-  'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
-  '/snap/bin/chromium',
-  '/usr/bin/chromium',
-  '/usr/bin/chromium-browser',
-  '/usr/bin/google-chrome',
-  '/usr/bin/google-chrome-stable',
-  '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-].find((candidate) => fs.existsSync(candidate));
+const chrome = findBrowserExecutable();
 
 if (!chrome) {
   console.error('SKIP: 未找到 Chrome/Edge，可通过 CHROME 指定');
@@ -162,7 +152,7 @@ try {
   const langGroup = submits[0].find((g) => g.questionId === 'q-lang');
   const skillGroup = submits[0].find((g) => g.questionId === 'q-skill');
   assert(langGroup && langGroup.answers.some((a) => a.label === 'Python'), '单选答案 Python 提交', submits);
-  const skillLabels = skillGroup ? skillGroup.answers.map((a) => a.label).sort() : []; // eslint-disable-line unicorn/require-array-sort-compare -- lexicographic string order is the assertion's expectation
+  const skillLabels = skillGroup ? skillGroup.answers.map((a) => a.label).sort(((a, b) => (a < b ? -1 : a > b ? 1 : 0))) : [];
   assert(JSON.stringify(skillLabels) === JSON.stringify(['后端', '运维']), '多选答案 后端+运维 提交', submits);
 
   // 锁定卡渲染 initialAnswers 选中态（resolved 卡高亮恢复）。
@@ -232,7 +222,16 @@ try {
   console.error('FAIL:', error?.stack || error);
   process.exitCode = 1;
 } finally {
-  if (browser) await browser.close();
-  if (vite) await vite.close();
-  fs.rmSync(profile, { recursive: true, force: true });
+  // Teardown legs are independent: one rejecting close must not skip the
+  // rest (leaking the vite cache dir / chrome profile) or replace the
+  // original failure with a secondary stack.
+  const teardownErrors = [];
+  if (browser) { try { await browser.close(); } catch (error) { teardownErrors.push(error); } }
+  if (vite) { try { await vite.close(); } catch (error) { teardownErrors.push(error); } }
+  try { fs.rmSync(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch (error) { teardownErrors.push(error); }
+  if (teardownErrors.length > 0 && process.exitCode !== 1) {
+    console.error('FAIL (fixture teardown):', teardownErrors[0]?.stack || teardownErrors[0]);
+    process.exitCode = 1;
+  }
 }
+

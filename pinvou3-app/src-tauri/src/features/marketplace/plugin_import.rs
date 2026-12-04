@@ -1852,7 +1852,9 @@ pub fn import_plugin_package_gated(
     // 下次卸载会误删用户唯一副本（四轮评审 BLOCKER 1）。
     let mgr = super::MarketplaceManager::new();
     if !det.mcp_servers.is_empty() {
-        if let Err(e) = mgr.install_upload(
+        // 本调用已持全局市场写锁：供给走 skip-op-lock 变体，避免与并发
+        // install 的 op → flock 顺序互倒（见 install_upload_under_global_flock）。
+        if let Err(e) = mgr.install_upload_under_global_flock(
             &id,
             super::store::BundleSource::Upload(display_name.to_string()),
         ) {
