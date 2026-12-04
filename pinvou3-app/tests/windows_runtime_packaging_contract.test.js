@@ -368,6 +368,15 @@ assert.match(
   /Write-Warning "Stage manifest exceeds the ~2 MB Windows PowerShell 5\.1 JSON cmdlets cap; refusing stage reuse/u,
   "Test-StageManifest's refuse-reuse warning must name the ~2 MB cap (statement-anchored)",
 );
+// Both manifest path vocabularies must be normalized to forward slashes
+// before they become dictionary keys: the trusted snapshot is written with
+// forward slashes, so a raw backslash key would decline reuse forever (a
+// fail-safe but permanent restage loop). Both loops must normalize — dropping
+// either side desynchronizes the dictionaries.
+assert.ok(
+  (testStageManifestFn.match(/\.Replace\('\\', '\/'\)/gu) || []).length >= 2,
+  "Test-StageManifest must normalize both the trusted and cached manifest paths to forward slashes (counts both dictionary loops)",
+);
 assert.match(
   releaseManifestReader,
   /throw "Windows runtime manifest could not be parsed \(\$\(\$_\.Exception\.Message\)\)\. Windows PowerShell 5\.1's JSON cmdlets cap at ~2 MB/u,
@@ -657,13 +666,21 @@ assert.match(
   /Pinned runtime Release asset size\/SHA256 mismatch/u,
   "downloaded assets must re-verify against the locked size and SHA-256",
 );
-// A download failure (timeout, reset, cancellation) must name the asset: the
-// loop fetches several multi-GB assets and a bare .NET cancellation message
-// cannot be attributed without this wrapper.
+// A download (or materialization) failure must name the asset: the loop
+// fetches several multi-GB assets and a bare .NET cancellation/IOException
+// message cannot be attributed without the wrapper. Both wrappers are pinned
+// statement-anchored inside Sync-RuntimeReleaseAssets — a whole-file text pin
+// is satisfiable by a comment carrying the same words, so anchor to the throw
+// statements and forbid a comment marker on their lines.
 assert.match(
-  releaseAssetsScript,
-  /Downloading pinned runtime Release asset '\$name' failed: \$\(\$_\.Exception\.Message\)"/u,
-  "the download call must wrap failures with the asset name",
+  syncAssetsFn,
+  /^[^\r\n#]*throw "Downloading pinned runtime Release asset '\$name' failed: \$\(\$_\.Exception\.Message\)"/mu,
+  "the download call must wrap failures with the asset name (statement-anchored: a comment decoy must not satisfy it)",
+);
+assert.match(
+  syncAssetsFn,
+  /^[^\r\n#]*throw "Materializing pinned runtime Release asset '\$name' failed: \$\(\$_\.Exception\.Message\)"/mu,
+  "the materialization step must wrap failures with the asset name like the download step (statement-anchored)",
 );
 // The per-asset verification is the transport's central integrity check: pin
 // its body so voiding the comparison (returning a constant) or dropping one
@@ -844,6 +861,22 @@ assert.match(
   proxyFn,
   /\$address\.UserName = ''; \$address\.Password = ''/u,
   "the WebProxy address must be scrubbed of decoded credentials (statement-anchored defense-in-depth beside NetworkCredential)",
+);
+// The userinfo decode must fail with the fixed message: a malformed
+// percent-escape throws mid-decode and the raw UriFormatException would echo
+// the malformed fragment from the operator's proxy secret.
+assert.match(
+  proxyFn,
+  /^[^\r\n#]*throw 'Windows runtime HTTPS_PROXY userinfo contains an invalid percent-escape\.'/mu,
+  "a malformed HTTPS_PROXY userinfo escape must fail with the fixed message instead of the raw decode exception (statement-anchored)",
+);
+// The NO_PROXY port class is unbounded, so the parse must go through TryParse
+// with a 65535 bound and fall to the ignored-entry warning — an unbounded
+// [int] cast crashes the whole sync on garbage ports instead.
+assert.match(
+  proxyFn,
+  /^[^\r\n#]*-not \[int\]::TryParse\(\$Matches\['port'\], \[ref\]\$number\) -or \$number -gt 65535/mu,
+  "NO_PROXY ports must parse through TryParse with a 65535 bound so garbage ports take the ignored-entry warning, not an overflow crash (statement-anchored)",
 );
 const clientFn = releaseAssetsScript.slice(
   releaseAssetsScript.indexOf("function New-RuntimeReleaseHttpClient"),
