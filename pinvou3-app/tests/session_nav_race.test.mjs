@@ -479,8 +479,9 @@ for (const [source, command, modelRef] of [
 }
 
 // ── 迟到的后台读取(2026-11-28 review P2):提交按批次序验收写入资格 ──
-// 同一空闲会话并发两次后台读取(会话事件与辅助链路各自触发):各自的三段
-// 读取都能通过版本核对,但先发起的快照更旧;旧结果在新结果之后返回并提交,
+// 同一空闲会话并发两次后台读取(会话事件与辅助链路各自触发):两次读取都
+// 是合法快照(本树的读取管线没有版本核对,批次序是唯一的写入资格凭证),
+// 但先发起的快照更旧;旧结果在新结果之后返回并提交,
 // 缓存正文和时间线整体回退。读取发起即取批次序,提交前确认仍是最新一次
 // 发起的读取,否则放弃——写入资格归最新读取;读取在途期间会话转入前台
 // (active)的,提交资格归前台路径,后台读取一律不落盘。
@@ -506,8 +507,8 @@ test('a late background read must not roll a newer committed buffer back', async
     'the newer read commits its fresh body');
   assert.equal(buf.turnTimeline.length, 1,
     'the newer read keeps its validated timeline');
-  // 先发起的读取(旧快照,内容更多以免命中计数早退)此后才返回并通过自身的
-  // 版本核对:批次序已让位,不得把缓存退回旧正文和时间线。
+  // 先发起的读取(旧快照,内容更多以免命中计数早退)此后才返回:批次序已
+  // 让位,不得把缓存退回旧正文和时间线。
   oldLoad.resolve({ metadata: { id: 'bg-edit', message_count: 3 }, messages: [
     { role: 'user', content: [{ type: 'text', text: '旧问题' }] },
     { role: 'assistant', content: [{ type: 'text', text: '旧回答' }] },
