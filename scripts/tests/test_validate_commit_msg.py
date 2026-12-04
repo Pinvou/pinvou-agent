@@ -125,6 +125,17 @@ class ValidateCommitRangeTests(unittest.TestCase):
             (commit, parents, author_name, author_email, message)
         ) + "\x1e"
 
+    @staticmethod
+    def cat_file_batch_stream(objects: list[tuple[str, str]]) -> bytes:
+        """Size-exact `git cat-file --batch` response framing: `<oid> commit
+        <size>\\n<body>\\n` per object, mirroring what the structural
+        fallback consumes."""
+        stream = bytearray()
+        for oid, raw in objects:
+            body = raw.encode("utf-8")
+            stream += f"{oid} commit {len(body)}\n".encode("ascii") + body + b"\n"
+        return bytes(stream)
+
     def test_range_grandfathers_legacy_history_and_skips_merges(self) -> None:
         with (
             patch.object(
@@ -307,8 +318,9 @@ class ValidateCommitRangeTests(unittest.TestCase):
 
     def test_separator_embedding_message_falls_back_to_structural_reads(self) -> None:
         """r2 评审 minor：正文嵌入 \x1e 记录分隔符的提交此前把批式流撕成
-        坏记录并抛裸 RuntimeError（掩盖真实诊断）；现在回退到逐提交结构化
-        读取——同一批提交仍被校验，坏主题仍被点名。"""
+        坏记录并抛裸 RuntimeError（掩盖真实诊断）；现在回退到单趟
+        cat-file --batch 的定长结构化读取——同一批提交仍被校验，坏主题仍
+        被点名。"""
         raw_object = (
             "tree 0000000000000000000000000000000000000000\n"
             "author Test User <test@example.com> 0 +0000\n"
@@ -316,13 +328,18 @@ class ValidateCommitRangeTests(unittest.TestCase):
             "\n"
             "not-a-type: separator in body\x1eembedded\n\ntrailer section\n"
         )
+        batch = self.cat_file_batch_stream([("0123456789abcdef", raw_object)])
         with (
             patch.object(
                 validate_commit_msg, "git_commit_exists", side_effect=[True, True]
             ),
             patch.object(validate_commit_msg, "git") as git_mock,
             patch.object(
-                validate_commit_msg.subprocess, "check_output", return_value=raw_object
+                validate_commit_msg.subprocess,
+                "run",
+                return_value=subprocess.CompletedProcess(
+                    args=("git", "cat-file", "--batch"), returncode=0, stdout=batch
+                ),
             ),
         ):
             git_mock.side_effect = [
@@ -332,14 +349,120 @@ class ValidateCommitRangeTests(unittest.TestCase):
                 + "\x1eembedded\n\ntrailer section\n\x1e",
                 # structural fallback commit list
                 "0123456789abcdef\n",
-                # structural fallback per-commit metadata
-                "0123456789abcdef\x00\x00Test User\x00test@example.com\n",
             ]
             errors = validate_commit_msg.validate_range("base", "head")
         # 同一批提交仍被校验：坏主题按标准多行格式点名（前缀带提交短哈希）。
         self.assertEqual(len(errors), 4, errors)
         self.assertTrue(errors[0].startswith("0123456789ab "), errors[0])
         self.assertIn("not-a-type", errors[0])
+
+    @staticmethod
+    def _plumb_history(repo: Path, subjects: list[bytes]) -> list[str]:
+        """Real plumbing history (fast, no worktree churn): one root + a
+        linear chain of commit-tree commits with the given raw messages."""
+        env = dict(
+            os.environ,
+            GIT_AUTHOR_NAME="Test User",
+            GIT_AUTHOR_EMAIL="test@example.com",
+            GIT_COMMITTER_NAME="Test User",
+            GIT_COMMITTER_EMAIL="test@example.com",
+        )
+
+        def git(*args: str, data: bytes | None = None) -> str:
+            return subprocess.check_output(
+                ("git", "-C", str(repo), *args), input=data, env=env
+            ).decode("ascii").strip()
+
+        git("init", "-q")
+        tree = git("mktree", data=b"")
+        oids: list[str] = []
+        for index, subject in enumerate(subjects):
+            args = ["commit-tree", tree] if index == 0 else ["commit-tree", tree, "-p", oids[-1]]
+            oids.append(git(*args, data=subject))
+        return oids
+
+    def test_separator_fallback_keeps_spawn_count_bounded(self) -> None:
+        """Round-4 review: the fallback spawned one log + one cat-file per
+        commit, so a single commit embedding \\x1e in its message OR AUTHOR
+        NAME forced 2 spawns per commit across the whole range (~34x at 2k
+        commits, attacker-servable on a public PR gate). The batch
+        replacement must keep the whole fallback at a bounded spawn count."""
+        with tempfile.TemporaryDirectory() as directory, contextlib.chdir(directory):
+            repo = Path(directory)
+            subjects = [f"feat: step {index:03d} of the synthetic chain\n".encode()
+                        for index in range(60)]
+            subjects.append(
+                b"feat: " + b"a" * 60 + b"\x1eJUNK-TAIL\n"  # nonconforming + separator
+            )
+            oids = self._plumb_history(repo, subjects)
+            spawns: list[tuple[str, ...]] = []
+            real_run = validate_commit_msg.subprocess.run
+            real_output = validate_commit_msg.subprocess.check_output
+
+            def counting_run(cmd, *args, **kwargs):
+                if isinstance(cmd, tuple) and cmd and cmd[0] == "git":
+                    spawns.append(tuple(cmd))
+                return real_run(cmd, *args, **kwargs)
+
+            def counting_output(cmd, *args, **kwargs):
+                if isinstance(cmd, tuple) and cmd and cmd[0] == "git":
+                    spawns.append(tuple(cmd))
+                return real_output(cmd, *args, **kwargs)
+
+            with (
+                patch.object(validate_commit_msg.subprocess, "run", counting_run),
+                patch.object(validate_commit_msg.subprocess, "check_output", counting_output),
+            ):
+                errors = validate_commit_msg.validate_range(f"{oids[0]}~1", oids[-1])
+            # The faulty head is still named (fallback validates the same
+            # commits), and the spawn count stays bounded — the old shape
+            # paid 2 spawns x 61 commits on this exact history.
+            self.assertTrue(
+                any("50 characters or fewer" in error for error in errors), errors
+            )
+            self.assertLessEqual(len(spawns), 10, spawns)
+
+    def test_raw_byte_commit_does_not_crash_the_gate(self) -> None:
+        """Round-4 review: git accepts arbitrary bytes in commit objects and
+        default fsck passes them; a strict UTF-8 decode turned such a push
+        into a bare UnicodeDecodeError instead of a convention diagnostic.
+        The commit must be handcrafted (hash-object, no encoding header):
+        commit-tree declares an encoding and `git log` converts on output,
+        which would hide the crash. The gate must stay fail-closed for the
+        real fault (overlong description) while decoding survives the raw
+        byte."""
+        with tempfile.TemporaryDirectory() as directory, contextlib.chdir(directory):
+            repo = Path(directory)
+            oids = self._plumb_history(
+                repo, [b"feat: first conforming commit of the raw byte chain\n"]
+            )
+            env = dict(
+                os.environ,
+                GIT_AUTHOR_NAME="Test User",
+                GIT_AUTHOR_EMAIL="test@example.com",
+                GIT_COMMITTER_NAME="Test User",
+                GIT_COMMITTER_EMAIL="test@example.com",
+            )
+            content = (
+                b"tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\n"
+                b"parent " + oids[0].encode("ascii") + b"\n"
+                b"author Test User <test@example.com> 0 +0000\n"
+                b"committer Test User <test@example.com> 0 +0000\n"
+                b"\n"
+                b"feat: " + b"x" * 60 + b"\xff\xfe\n"
+            )
+            head = subprocess.check_output(
+                ("git", "hash-object", "-w", "-t", "commit", "--stdin"),
+                input=content,
+                env=env,
+            ).decode("ascii").strip()
+            errors = validate_commit_msg.validate_range(f"{oids[0]}~1", head)
+            # The overlong description is named with the raw byte decoded
+            # through, not a decode crash.
+            self.assertTrue(
+                any("50 characters or fewer" in error for error in errors), errors
+            )
+            self.assertTrue(errors[0].startswith(head[:12]), errors[0])
 
     def test_range_rejects_new_nonconforming_commit(self) -> None:
         with (
