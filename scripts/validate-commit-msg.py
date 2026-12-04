@@ -109,7 +109,14 @@ def validate_text(raw: str, label: str) -> list[str]:
 
 
 def git(*args: str) -> str:
-    return subprocess.check_output(("git", *args), text=True, encoding="utf-8").strip()
+    # errors="replace": git accepts arbitrary bytes in commit messages and
+    # author names (default fsck passes them), and a strict decode crashed
+    # the gate with a bare UnicodeDecodeError instead of a convention
+    # diagnostic on such a push (round-4 review; still fail-closed for real
+    # convention faults, readable now for raw-byte ones).
+    return subprocess.check_output(
+        ("git", *args), text=True, encoding="utf-8", errors="replace"
+    ).strip()
 
 
 def git_commit_exists(revision: str) -> bool:
@@ -162,7 +169,10 @@ def _raw_parents(commit: str) -> list[str]:
     made a forged body line exempt a non-merge commit from the subject
     checks entirely (round-13 review, false-pass direction)."""
     out = subprocess.check_output(
-        ("git", "cat-file", "commit", commit), text=True, encoding="utf-8"
+        ("git", "cat-file", "commit", commit),
+        text=True,
+        encoding="utf-8",
+        errors="replace",
     )
     header = out.split("\n\n", 1)[0]
     return [line.split()[1] for line in header.splitlines() if line.startswith("parent ")]
@@ -185,23 +195,73 @@ def _batch_records(commit_log: str) -> list[tuple[str, str, str, str, str]] | No
     return records
 
 
+def _split_author_identity(author_line: str) -> tuple[str, str]:
+    """`author Name With Spaces <email@host> ts tz` -> (name, email). Fields
+    are parsed from the raw header (message-free), so a name or email
+    embedding any framing byte stays inside its own object and cannot
+    corrupt the record stream."""
+    rest = author_line[len("author "):]
+    open_angle = rest.rfind("<")
+    close_angle = rest.rfind(">")
+    if open_angle == -1 or close_angle == -1 or close_angle < open_angle:
+        return rest.strip(), ""
+    return rest[:open_angle].strip(), rest[open_angle + 1:close_angle]
+
+
 def _records_per_commit(revision: str, cutoff_known: bool) -> list[tuple[str, str, str, str, str]]:
-    """Structural fallback for separator-embedding messages: the commit list
-    comes from a message-free format and each body is read from the raw
-    object, so no in-message byte can corrupt the framing. Same commits, same
-    fields as the batched path."""
+    """Structural fallback for separator-embedding fields: the commit list
+    comes from a message-free format and every field is read from a single
+    `git cat-file --batch` stream with size-exact framing, so no byte inside
+    a message, name, or email can corrupt the record boundaries. The previous
+    shape spawned one log + one cat-file per commit, so any commit whose
+    message OR AUTHOR NAME embedded the \x1e separator forced 2 spawns per
+    commit — ~34x the batched path at 2k commits, attacker-servable latency
+    on a public repo's PR gate (round-4 review). Same commits, same fields."""
     args = ["log", "--format=%H", revision]
     if cutoff_known:
         args.extend(("--not", LEGACY_HISTORY_CUTOFF))
+    commits = git(*args).split()
+    if not commits:
+        return []
+    request = "".join(f"{commit}\n" for commit in commits)
+    stream = subprocess.run(
+        ("git", "cat-file", "--batch"),
+        input=request.encode("utf-8"),
+        stdout=subprocess.PIPE,
+        check=True,
+    ).stdout
     records: list[tuple[str, str, str, str, str]] = []
-    for commit in git(*args).split():
-        meta = git("log", "-1", "--format=%H%x00%P%x00%an%x00%ae", commit).split("\x00")
-        if len(meta) != 4:
-            raise RuntimeError("unable to parse git log output for commit validation")
-        raw = subprocess.check_output(
-            ("git", "cat-file", "commit", commit), text=True, encoding="utf-8"
-        ).partition("\n\n")[2]
-        records.append((meta[0], meta[1], meta[2], meta[3], raw))
+    cursor = 0
+    try:
+        for _ in commits:
+            line_end = stream.index(b"\n", cursor)
+            fields = stream[cursor:line_end].decode("ascii", errors="replace").split(" ")
+            if len(fields) != 3:
+                raise RuntimeError("unable to parse git cat-file batch output")
+            size = int(fields[2])
+            body_start = line_end + 1
+            raw = stream[body_start:body_start + size].decode("utf-8", errors="replace")
+            cursor = body_start + size + 1  # trailing LF framing the object
+            header_part, _, message = raw.partition("\n\n")
+            parents = [
+                line.split()[1]
+                for line in header_part.splitlines()
+                if line.startswith("parent ")
+            ]
+            author_line = next(
+                (
+                    line
+                    for line in header_part.splitlines()
+                    if line.startswith("author ")
+                ),
+                "",
+            )
+            name, email = _split_author_identity(author_line)
+            records.append((fields[0], " ".join(parents), name, email, message))
+    except (ValueError, IndexError) as exc:
+        raise RuntimeError(
+            "unable to parse git cat-file batch output for commit validation"
+        ) from exc
     return records
 
 
