@@ -215,10 +215,19 @@ fn spreadsheet_text_from_bytes(
         let range = match wb.worksheet_range(&name) {
             Ok(r) => r,
             // calamine 0.37 turns some malformed cells (e.g. boolean text
-            // other than 0/1/true/false) into a whole-range read error;
-            // keep the remaining sheets, but never drop one silently.
+            // other than 0/1/true/false) into a whole-range read error, and
+            // calamine 0.39 additionally rejects whole-range reads whose
+            // row indices overflow its row-number space ("row number
+            // overflow" — a distant-formula sheet with a row near u32::MAX).
+            // Either way the sheet must be announced with a reason, never
+            // dropped silently: the header is the user's evidence the sheet
+            // existed and its values did not survive the read.
             Err(error) => {
                 log::warn!("spreadsheet sheet {name} skipped: {error}");
+                out.push_str("## 工作表：");
+                out.push_str(&name);
+                out.push('\n');
+                out.push_str(&format!("(values unavailable: {error})\n\n"));
                 continue;
             }
         };
