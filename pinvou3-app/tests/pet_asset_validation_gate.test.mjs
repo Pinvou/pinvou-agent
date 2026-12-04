@@ -11,8 +11,12 @@
 // atlas width and height, the WebP header parse path, the pet.json
 // cross-checks, and the unregistered-atlas scan. The manifest-shape and
 // registry-loader checks read `src/features/pet/` files directly (no seam
-// injects them), so they stay pinned indirectly by the faithful-copy control
-// test; wiring a second seam for them is a deliberate follow-up.
+// injects them), so they are NOT pinned against weakening here: the
+// faithful-copy control only detects false positives on the good tree, not
+// deleted checks. Wiring a second seam for them is a deliberate follow-up.
+// Within the pet.json family the fixtures cover the displayName leg; the
+// id/description/spriteVersionNumber/spritesheetPath/parse-failure legs and
+// the `--release` mode legs remain unpinned.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';

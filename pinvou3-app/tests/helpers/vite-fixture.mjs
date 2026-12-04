@@ -63,9 +63,10 @@ export async function prepareFixtureModules(server, entries, { timeoutMs = 30_00
       // Follow its final generation under the same single setup deadline.
     } while (generation !== optimizer?.metadata.browserHash);
   })();
-  // The deadline timer can win this race on slow servers; without a handler
-  // the losing work promise's late rejection surfaces as an unhandledRejection
-  // and crashes the whole test-file process.
+  // Belt and braces, not a crash guard: Promise.race below already attaches
+  // handlers to every participant, so the loser's late rejection is handled.
+  // This catch only keeps that swallowed post-deadline loser from reporting
+  // through any handler attached to `work` later.
   work.catch(() => {});
   try {
     await Promise.race([
