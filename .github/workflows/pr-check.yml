@@ -278,10 +278,12 @@ jobs:
               # below; the push leg is compile-only and never runs the guard
               # regardless of path filters).
               - 'scripts/test-registry-guard.py'
-              # The guard's behavior regression suite (module-aware ignore
-              # attribution positive control); a change confined to it must
-              # run the leg that executes the guard it pins.
-              - 'scripts/tests/test_registry_guard.py'
+              # Note (round-4 review): the guard's behavior regression suite
+              # (scripts/tests/test_registry_guard) is deliberately NOT routed
+              # here — rust-test never executes that unittest module
+              # (fast-gate's unconditional `unittest discover` does), so a
+              # route would re-trigger this leg's full compile for no
+              # behavioral delta.
               - 'pinvou3-app/src-tauri/**/*.rs'
               - '!pinvou3-app/src-tauri/src/features/feedback/**'
               - '!pinvou3-app/src-tauri/src/features/personas/**'
