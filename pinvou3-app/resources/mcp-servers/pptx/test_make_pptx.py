@@ -223,6 +223,18 @@ def _directory_redirect(path, target):
         os.symlink(target, path, target_is_directory=True)
 
 
+def _dangling_link(path, target):
+    # Same privilege reasoning as _directory_redirect: nt uses a junction,
+    # whose target is allowed not to exist (dangling); lexists only sees the
+    # link itself. Keeps case 3h runnable on non-elevated Windows runners.
+    if os.name == "nt":
+        import _winapi
+
+        _winapi.CreateJunction(target, path)
+    else:
+        os.symlink(target, path)
+
+
 @case("3d. 拒绝重定向的会话目录")
 def test_redirected_session_directory_is_rejected():
     with tempfile.TemporaryDirectory(dir=_TMP) as root:
@@ -296,8 +308,10 @@ def test_dangling_symlink_collision_takes_suffix():
         os.mkdir(outside)
         destination = os.path.join(root, "sessions", "controlled-session", "artifacts")
         os.makedirs(destination)
-        os.symlink(os.path.join(outside, "payload.txt"),
-                   os.path.join(destination, "result.pptx"))
+        _dangling_link(
+            os.path.join(destination, "result.pptx"),
+            os.path.join(outside, "payload.txt"),
+        )
         with patch.object(server, "_session_artifacts_dir", destination):
             result = server.make_pptx(
                 slides=[{"layout": "cover", "title": "悬空链接"}],
