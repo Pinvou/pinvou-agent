@@ -3456,17 +3456,26 @@ const DISCOVER_OLLAMA_SHOW_BUDGET: Duration = Duration::from_secs(20);
 ///    single-request lie returns (an HTML lane that answers while the engine
 ///    short-circuits would be reported green against a red engine).
 ///
+/// Every request also carries the engine's full header fingerprint: the
+/// engine's `bing_get` sends `Accept` and `Accept-Language` on every Bing
+/// request (its client adds the User-Agent at build time), so the probe
+/// sends the same three headers per request — [`BING_PROBE_USER_AGENT`],
+/// [`BING_PROBE_ACCEPT`] and [`BING_PROBE_ACCEPT_LANGUAGE`] below — or
+/// bing.com can serve the probe a different page than the search lane
+/// actually gets.
+///
 /// The mirror is ISOMORPHIC APPROXIMATION, not parse equivalence: the probe
 /// never parses entries, it recognizes shapes (`body_carries_result_element`,
 /// `body_carries_challenge_markers`), so exotic bodies can still classify
 /// differently at the margins. What keeps the two lanes honest is the
 /// hand-sync: these literals are copied from the engine's `BING_ENDPOINT`
-/// (`CodeWhale/crates/tui/src/tools/web_search.rs`) and `BING_PROBE_USER_AGENT`
-/// from its client's `BROWSER_USER_AGENT`
-/// (`CodeWhale/crates/tui/src/tools/web/scrape.rs`), and the probe's channel
-/// order, fallback conditions and challenge short-circuit replicate
-/// `run_bing_search`. Change the engine lane and this block together — or
-/// neither; the literal-pin tests in this module are the review canary.
+/// (`CodeWhale/crates/tui/src/tools/web_search.rs`), `BING_PROBE_USER_AGENT`
+/// from its client's `BROWSER_USER_AGENT` and the request headers from its
+/// `bing_get` (`CodeWhale/crates/tui/src/tools/web/scrape.rs`), and the
+/// probe's channel order, fallback conditions and challenge short-circuit
+/// replicate `run_bing_search`. Change the engine lane and this block
+/// together — or neither; the literal-pin tests in this module are the
+/// review canary.
 const BING_SEARCH_ENDPOINT: &str = "https://www.bing.com/search";
 
 /// The engine's pinned Safari 17 request fingerprint. The engine's Bing
@@ -3480,6 +3489,19 @@ const BING_SEARCH_ENDPOINT: &str = "https://www.bing.com/search";
 /// Per-request header on purpose: the shared [`search_probe_client`] stays
 /// untouched so the API providers' lane keeps its default UA.
 const BING_PROBE_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15";
+
+/// The engine's per-request `Accept` literal: `bing_get`
+/// (`CodeWhale/crates/tui/src/tools/web_search.rs`) sends it on every Bing
+/// request, both channels. Hand-copied — change both or neither; the
+/// literal-pin tests in this module are the review canary.
+const BING_PROBE_ACCEPT: &str = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8";
+
+/// The engine's per-request `Accept-Language` literal, the resolved value of
+/// the engine's `scrape_accept_language(None)` — the default English market
+/// every Bing request carries when no market resolves (the probe pins no
+/// market, so `None` is always its case). Hand-copied — change both or
+/// neither; the literal-pin tests in this module are the review canary.
+const BING_PROBE_ACCEPT_LANGUAGE: &str = "en-US,en;q=0.9";
 
 /// What one discovery HTTP round produced. The failure variants carry only
 /// structured facts (a status number or a transport class) — never the
@@ -5585,8 +5607,9 @@ fn run_bing_probe() -> SearchProbe {
 /// channel returns IS the final row — the fallback's status/error detail
 /// truthfully replaces whatever the RSS channel produced.
 fn run_bing_probe_at(client: &reqwest::blocking::Client, endpoint: &str) -> SearchProbe {
-    // Channel 1: the engine's preferred `format=rss` request (same UA
-    // fingerprint as the engine's client, [`BING_PROBE_USER_AGENT`]).
+    // Channel 1: the engine's preferred `format=rss` request (same request
+    // fingerprint as the engine's `bing_get`: [`BING_PROBE_USER_AGENT`] plus
+    // its Accept/Accept-Language literals).
     // Transport errors and non-2xx statuses fall through to the HTML
     // channel without failing the probe — the engine treats the RSS channel
     // as an optimization, not a requirement.
@@ -5594,6 +5617,8 @@ fn run_bing_probe_at(client: &reqwest::blocking::Client, endpoint: &str) -> Sear
         .get(endpoint)
         .query(&[("q", SEARCH_PROBE_QUERY), ("format", "rss")])
         .header(reqwest::header::USER_AGENT, BING_PROBE_USER_AGENT)
+        .header(reqwest::header::ACCEPT, BING_PROBE_ACCEPT)
+        .header(reqwest::header::ACCEPT_LANGUAGE, BING_PROBE_ACCEPT_LANGUAGE)
         .send();
     if let Ok(response) = rss_response {
         let status = response.status();
@@ -5648,12 +5673,15 @@ fn run_bing_probe_at(client: &reqwest::blocking::Client, endpoint: &str) -> Sear
     }
 
     // Channel 2: the classic bare-HTML SERP request — the engine's fallback
-    // shape, unchanged. Its outcome is the probe's final answer, so the row
-    // always reflects the LAST request actually sent.
+    // shape, same request fingerprint as channel 1. Its outcome is the
+    // probe's final answer, so the row always reflects the LAST request
+    // actually sent.
     match client
         .get(endpoint)
         .query(&[("q", SEARCH_PROBE_QUERY)])
         .header(reqwest::header::USER_AGENT, BING_PROBE_USER_AGENT)
+        .header(reqwest::header::ACCEPT, BING_PROBE_ACCEPT)
+        .header(reqwest::header::ACCEPT_LANGUAGE, BING_PROBE_ACCEPT_LANGUAGE)
         .send()
     {
         Ok(response) => {
@@ -5946,6 +5974,13 @@ mod tests {
             BING_PROBE_USER_AGENT,
             "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15"
         );
+        assert_eq!(
+            BING_PROBE_ACCEPT,
+            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+        );
+        // The resolved `scrape_accept_language(None)` default market
+        // (web_search.rs pins the same literal in its own test).
+        assert_eq!(BING_PROBE_ACCEPT_LANGUAGE, "en-US,en;q=0.9");
     }
 
     /// The challenge marker check carries the same six interstitial markers
@@ -6138,6 +6173,54 @@ mod tests {
         assert_eq!(probe.detail.as_deref(), Some("HTTP 200"));
         assert_eq!(mock.hits_for("/search?format=rss"), 1);
         assert_eq!(mock.hits_for("/search"), 1);
+    }
+
+    /// Both channels carry the engine's full request fingerprint. The
+    /// engine's `bing_get` sends `Accept` and `Accept-Language` on every
+    /// Bing request (its client adds the UA at build time), and the probe
+    /// sends its UA per-request — so all three headers must reach the wire
+    /// on BOTH probe channels with the engine's exact literals, or bing.com
+    /// can serve the probe a different page than the search lane gets. The
+    /// empty-RSS answer on channel 1 forces the fallback, so both channels
+    /// fire and both get asserted.
+    #[test]
+    fn bing_probe_carries_the_engine_headers_on_both_channels() {
+        let client = reqwest::blocking::Client::builder()
+            .build()
+            .expect("client builds");
+        let mock = spawn_probe_mock(&[
+            ("/search?format=rss", 200, BING_TEST_EMPTY_RSS),
+            ("/search", 200, BING_TEST_HTML_RESULT),
+        ]);
+        // The endpoint carries the same path shape as the pinned production
+        // literal (`https://www.bing.com/search`), so the mock's routes key
+        // on `/search` exactly like the real lane.
+        let endpoint = format!("{}/search", mock.base_url);
+        let probe = run_bing_probe_at(&client, &endpoint);
+        assert!(
+            probe.ok,
+            "the fixture must drive both channels (code {:?}, detail {:?})",
+            probe.code, probe.detail
+        );
+        assert_eq!(mock.hits_for("/search?format=rss"), 1);
+        assert_eq!(mock.hits_for("/search"), 1);
+        for route in ["/search?format=rss", "/search"] {
+            assert_eq!(
+                mock.header_for(route, "accept").as_deref(),
+                Some(BING_PROBE_ACCEPT),
+                "the {route} request must carry the engine's Accept literal"
+            );
+            assert_eq!(
+                mock.header_for(route, "accept-language").as_deref(),
+                Some(BING_PROBE_ACCEPT_LANGUAGE),
+                "the {route} request must carry the engine's resolved default-market Accept-Language"
+            );
+            assert_eq!(
+                mock.ua_for(route).as_deref(),
+                Some(BING_PROBE_USER_AGENT),
+                "the {route} request must carry the engine's pinned fingerprint"
+            );
+        }
     }
 
     /// No results anywhere (neither channel shaped, no challenge markers):
@@ -6418,6 +6501,11 @@ mod tests {
         hits: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, usize>>>,
         auth: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
         user_agent: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
+        headers: std::sync::Arc<
+            std::sync::Mutex<
+                std::collections::HashMap<String, std::collections::HashMap<String, String>>,
+            >,
+        >,
     }
 
     impl ProbeMock {
@@ -6443,6 +6531,17 @@ mod tests {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .get(route)
+                .cloned()
+        }
+
+        /// One recorded request header by lowercase name, under the same
+        /// route key [`Self::hits_for`] uses.
+        fn header_for(&self, route: &str, name: &str) -> Option<String> {
+            self.headers
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(route)
+                .and_then(|headers| headers.get(name))
                 .cloned()
         }
     }
@@ -6482,6 +6581,10 @@ mod tests {
         let user_agent: Arc<Mutex<std::collections::HashMap<String, String>>> =
             Arc::new(Mutex::new(std::collections::HashMap::new()));
         let user_agent_thread = user_agent.clone();
+        let headers: Arc<
+            Mutex<std::collections::HashMap<String, std::collections::HashMap<String, String>>>,
+        > = Arc::new(Mutex::new(std::collections::HashMap::new()));
+        let headers_thread = headers.clone();
         std::thread::spawn(move || {
             // Each test sends at most two requests; this also bounds the
             // leaked thread.
@@ -6516,27 +6619,34 @@ mod tests {
                     .unwrap_or_else(|p| p.into_inner())
                     .entry(record_key.clone())
                     .or_insert(0) += 1;
-                let authorization = request.lines().skip(1).find_map(|line| {
-                    line.split_once(':')
-                        .filter(|(name, _)| name.trim().eq_ignore_ascii_case("authorization"))
-                        .map(|(_, value)| value)
-                });
-                if let Some(value) = authorization {
+                // One lowercase-name map of the request headers, recorded per
+                // matched route so the bing dual-channel tests can assert the
+                // engine's full fingerprint (UA + Accept + Accept-Language)
+                // per channel; the auth/UA lanes keep their accessors.
+                let headers: std::collections::HashMap<String, String> = request
+                    .lines()
+                    .skip(1)
+                    .filter_map(|line| {
+                        line.split_once(':').map(|(name, value)| {
+                            (name.trim().to_ascii_lowercase(), value.trim().to_owned())
+                        })
+                    })
+                    .collect();
+                headers_thread
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .insert(record_key.clone(), headers.clone());
+                if let Some(value) = headers.get("authorization") {
                     auth_thread
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
-                        .insert(record_key.clone(), value.trim().to_owned());
+                        .insert(record_key.clone(), value.clone());
                 }
-                let user_agent = request.lines().skip(1).find_map(|line| {
-                    line.split_once(':')
-                        .filter(|(name, _)| name.trim().eq_ignore_ascii_case("user-agent"))
-                        .map(|(_, value)| value)
-                });
-                if let Some(value) = user_agent {
+                if let Some(value) = headers.get("user-agent") {
                     user_agent_thread
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
-                        .insert(record_key, value.trim().to_owned());
+                        .insert(record_key, value.clone());
                 }
                 let (status, body) = found.map_or((404, "{}".to_owned()), |(_, status, body)| {
                     (*status, body.clone())
@@ -6553,6 +6663,7 @@ mod tests {
             hits,
             auth,
             user_agent,
+            headers,
         }
     }
 
