@@ -161,10 +161,11 @@ for (const contract of [
   "manifest SHA-256",
   "Test-LfsPointer",
   "Test-ManagedArchiveExpansion",
+  "Test-StagedFilesAgainstTrustedManifest",
+  "function Test-StageInventory",
   "System.IO.Compression.ZipFile",
   "Write-Utf8WithoutBom",
   "Write-Utf8Atomically",
-  "Test-StagedFilesAgainstTrustedManifest",
   "Test-StageManifest",
   ".stage-manifest.json",
   "Get-CachedVerifiedManifest",
@@ -408,6 +409,18 @@ assert.doesNotMatch(runtimeScript, /Stage-NsisBootstrapper/u);
 // archive pattern itself is expanded by the resolver, not matched here.
 assert.match(initScript, /Update-RuntimeSubmoduleWithoutLfsSmudge/u);
 assert.match(initScript, /submodule\.\$runtimePath\.update=checkout/u);
+// The LFS pull transport is gone: the init script must not invoke it (a
+// partial re-add would silently bypass the pinned-Release verification).
+assert.doesNotMatch(
+  initScript,
+  /git lfs pull/u,
+  "runtime payloads must come from the pinned Release transport, not git lfs pull",
+);
+assert.doesNotMatch(
+  initScript,
+  /lfs\.storage=/u,
+  "the relocated lfs-storage cache is superseded by the release-assets cache",
+);
 assert.match(initScript, /\[switch\]\$OnnxOnly/);
 assert.match(initScript, /-OnnxOnly:\$OnnxOnly/u);
 // Pin the set-call, not just the token: the restore line also mentions
@@ -640,14 +653,15 @@ assert.ok(
     perHopAllowlist < redirectLoopEnd,
   "the endpoint allowlist must be re-asserted inside the redirect loop, so every hop (not just the first URL) is validated",
 );
-// .NET Framework's WebProxy (Windows PowerShell 5.1) matches bypass patterns
-// against scheme://authority[:port] with no path; pwsh 7 (.NET Core) appends
-// the request path to that match string. The unanchored (?:/|$) tail accepts
-// both shapes, keeping one bypass pattern correct on both runtimes.
+// Every shipped .NET generation (Framework, Core, modern) builds the WebProxy
+// bypass match string as scheme://host[:port] with no path — neither runtime
+// appends the request path, so a bare-authority $ anchor would match today.
+// The unanchored (?:/|$) tail is kept as belt-and-braces: it also matches
+// should a future runtime ever match the full request URI.
 assert.match(
   releaseAssetsScript,
   /\(\?:\/\|\$\)'/u,
-  "NO_PROXY bypass patterns must accept the request path after the authority, not a bare-authority end anchor",
+  "NO_PROXY bypass patterns must keep the unanchored (?:/|$) tail as belt-and-braces (it also matches if a runtime ever matches the full request URI)",
 );
 assert.ok(
   releaseAssetsScript.includes("-replace '^[A-Za-z][A-Za-z0-9+.-]+://', ''"),
@@ -734,13 +748,23 @@ assert.match(
 );
 assert.match(
   releaseAssetsScript,
-  /release-assets\.githubusercontent\.com/u,
-  "the asset host allowlist must cover the GitHub release asset CDN",
-);
-assert.match(
-  releaseAssetsScript,
   /approved GitHub HTTPS endpoint/u,
   "every hop must be rejected unless it is an approved GitHub HTTPS endpoint",
+);
+const allowlistFn = releaseAssetsScript.slice(
+  releaseAssetsScript.indexOf("function Assert-RuntimeReleaseUri"),
+  releaseAssetsScript.indexOf("throw 'Windows runtime downloads require an approved GitHub HTTPS endpoint.'"),
+);
+assert.ok(
+  allowlistFn.includes("-cne 'https'") &&
+    allowlistFn.includes("-not $Uri.IsDefaultPort") &&
+    allowlistFn.includes("$Uri.UserInfo"),
+  "the allowlist must keep rejecting non-HTTPS, non-default-port, and userinfo-bearing URLs",
+);
+assert.match(
+  allowlistFn,
+  /-notin @\('github\.com', 'release-assets\.githubusercontent\.com', 'objects\.githubusercontent\.com', 'github-releases\.githubusercontent\.com'\)/u,
+  "the endpoint allowlist must stay exactly the four approved GitHub hosts (a silently added host would be accepted as a redirect target)",
 );
 assert.match(
   releaseAssetsScript,
@@ -761,6 +785,15 @@ assert.match(
   releaseAssetsScript,
   /Invalid locked runtime asset size/u,
   "0-byte and over-2GiB asset sizes must fail closed",
+);
+const downloadFnHead = releaseAssetsScript.slice(
+  releaseAssetsScript.indexOf("function Write-RuntimeReleaseDownload"),
+  releaseAssetsScript.indexOf("Add-Type -Path"),
+);
+assert.match(
+  downloadFnHead,
+  /if \(\$ExpectedBytes -le 0 -or \$ExpectedBytes -ge 2GB\) \{ throw 'Invalid locked runtime asset size\.' \}/u,
+  "the request guard itself must reject 0-byte and >=2GiB expected sizes before any request is issued (an occurrence count cannot attribute which guard mutated)",
 );
 assert.match(
   releaseAssetsScript,
