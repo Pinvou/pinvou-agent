@@ -1,5 +1,8 @@
 param(
-  [switch]$ValidateOnly
+  [switch]$ValidateOnly,
+  # Behavior-suite seam: dot-source the helpers without running the staging
+  # body, the same pattern resolve-runtime.ps1 and init-submodule.ps1 use.
+  [switch]$ImportFunctionsOnly
 )
 
 $ErrorActionPreference = "Stop"
@@ -230,6 +233,74 @@ function Copy-DirectoryContents {
   }
 }
 
+# Removes a staging tree through the \\?\ device namespace. Plain
+# Remove-Item -Recurse materializes every child through path normalization and
+# cannot delete the deep staged trees the long-path collection above now
+# creates successfully: it fails with path-not-found past MAX_PATH and leaves
+# the root behind, which made the next collection abort at the fail-closed
+# root-exists check below. Files are made writable first (Remove-Item -Force
+# also cleared the read-only attribute; Directory.Delete does not), hidden
+# entries are included, and reparse-point directories are deleted as links
+# without ever being descended into, so nothing outside the tree is touched.
+function Clear-StagingTree {
+  param([string]$Path)
+  if (-not (Test-Path -LiteralPath $Path)) {
+    return
+  }
+  $root = Get-StageExtendedPath $Path
+  $files = [System.Collections.Generic.List[string]]::new()
+  $directories = [System.Collections.Generic.List[string]]::new()
+  $reparseDirectories = [System.Collections.Generic.List[string]]::new()
+  $pendingDirectories = [System.Collections.Generic.Stack[string]]::new()
+  $pendingDirectories.Push($root)
+  while ($pendingDirectories.Count -gt 0) {
+    $directory = $pendingDirectories.Pop()
+    $directories.Add($directory)
+    foreach ($entry in [System.IO.Directory]::EnumerateFiles($directory, '*')) {
+      $files.Add($entry)
+    }
+    foreach ($entry in [System.IO.Directory]::EnumerateDirectories($directory, '*')) {
+      if (([System.IO.FileInfo]::new($entry).Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+        # A link into the staged tree is already rejected at collection time;
+        # deleting the link itself (never its target) keeps cleanup safe even
+        # for trees staged by older revisions.
+        $reparseDirectories.Add($entry)
+      } else {
+        $pendingDirectories.Push($entry)
+      }
+    }
+  }
+  try {
+    foreach ($entry in $reparseDirectories) {
+      [System.IO.Directory]::Delete($entry, $false)
+    }
+    foreach ($entry in $files) {
+      $item = [System.IO.FileInfo]::new($entry)
+      if ($item.Attributes -band [System.IO.FileAttributes]::ReadOnly) {
+        $item.IsReadOnly = $false
+      }
+      [System.IO.File]::Delete($entry)
+    }
+    # Deepest first so a parent never outlives its children.
+    foreach ($entry in ($directories | Sort-Object { $_.Split('\').Count } -Descending)) {
+      $item = [System.IO.DirectoryInfo]::new($entry)
+      if ($item.Attributes -band [System.IO.FileAttributes]::ReadOnly) {
+        $item.Attributes = $item.Attributes -band (-bnot [System.IO.FileAttributes]::ReadOnly)
+      }
+      [System.IO.Directory]::Delete($entry, $false)
+    }
+    [System.IO.Directory]::Delete($root, $false)
+  } catch {
+    # Deletion problems surface through the fail-closed root-exists check
+    # below (the same semantics the old SilentlyContinue pass had): a staged
+    # file may be locked.
+  }
+}
+
+if ($ImportFunctionsOnly) {
+  return
+}
+
 if ($ValidateOnly) {
   foreach ($requiredPath in @($mainBinaryPath, $stagingResourcesRoot, $stagingConfigPath, $stagingInstallerHooksPath, $manifestPath)) {
     if (-not (Test-Path -LiteralPath $requiredPath)) {
@@ -312,7 +383,7 @@ if ($resourceProperties.Count -eq 0) {
 }
 
 Assert-ChildPath -Root $releaseRoot -Path $stagingRoot
-Remove-Item -LiteralPath $stagingRoot -Recurse -Force -ErrorAction SilentlyContinue
+Clear-StagingTree -Path $stagingRoot
 if (Test-Path -LiteralPath $stagingRoot) {
   throw "Failed to clear the NSIS staging root (a staged file may be locked): $stagingRoot"
 }
