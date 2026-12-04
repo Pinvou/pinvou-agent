@@ -1073,6 +1073,45 @@ assert.match(
   "the TLS-to-proxy transport must keep its functional witness in the shipped-host suite",
 );
 
+// Round-9 review P2: SendRequest's request/head phase is synchronous and
+// sits between Connect's disposal registration and Body.Copy's — a target
+// that stalls (or never answers) would park the blocked read past the
+// per-hop deadline because the between-bytes token check cannot fire while
+// no byte arrives. The phase must carry its own dispose registration.
+const sendRequestFn = tunnelSource.slice(
+  tunnelSource.indexOf("public int SendRequest"),
+  tunnelSource.indexOf("private int ParseResponseHead"),
+);
+assert.match(
+  sendRequestFn,
+  /cancellation\.Register\(delegate/u,
+  "the tunneled request/head phase must carry its own dispose-on-cancel registration (statement-anchored: a between-bytes check cannot unblock a parked read)",
+);
+assert.match(
+  sendRequestFn,
+  /guard\.Dispose\(\)/u,
+  "the SendRequest registration must close the transport so the parked read unblocks",
+);
+assert.match(
+  sendRequestFn,
+  /catch \(IOException\)\s*\r?\n\s*\{\s*\r?\n\s*cancellation\.ThrowIfCancellationRequested\(\);/u,
+  "a disposed-transport failure must report cancellation when the token fired",
+);
+// Round-9 review P2: a bypassed hop must be explicitly DIRECT — Proxy=null
+// with the handler's default UseProxy=$true hands the hop to the
+// process/system default proxy, and the old explicit WebProxy carried its
+// own bypass decision that a null proxy does not.
+assert.match(
+  clientFn,
+  /if \(\$Direct\) \{\s*\n\s*\$handler\.UseProxy = \$false/u,
+  "an explicit bypass must turn UseProxy off so neither the configured proxy nor the system default sees the hop",
+);
+assert.match(
+  downloadFn,
+  /-Direct:\(\$null -ne \$proxy -and \$bypassed\)/u,
+  "the bypassed hop must pass the explicit direct mode down to the client factory",
+);
+
 assert.match(runtimeWrapper, /runtime-descriptor\.json/);
 assert.match(runtimeWrapper, /cleanupLegacyWindowsNodeStaging/);
 assert.match(runtimeWrapper, /download-on-first-use/);
