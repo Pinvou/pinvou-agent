@@ -136,10 +136,16 @@ function runColdDiskHydration(runtime) {
   return { state, cells, shared, context, sessionStates, runSlowPath };
 }
 
-// The web legs of the following 13 cases were removed during open sync: they pin the
-// A-form web mergeHydratedChatItems anchor-identity/ordinal machine (afterUserOrdinal
-// family), which the registered web/bridge.js deviation reverted to the B form. The
-// tauri lane keeps the machine in bridge/sessions.js, so its legs stay.
+// The web legs of the following 13 cases were removed during open sync. Eleven
+// of them pin the A-form web mergeHydratedChatItems anchor-identity/ordinal
+// machine (afterUserOrdinal family), which the registered web/bridge.js
+// deviation reverted to the B form — and web's lane-local merge lacks the
+// tauri `range.start < 0` sentinel drop (bridge/sessions.js:881), so those
+// legs diverge on web regardless of the shared machine. The remaining two
+// fail on web because switchToSessionInternal sets loadedFromDisk after the
+// working-set load (web/bridge.js) while tauri sets it before
+// (bridge/sessions.js), reordering the cold-path pins. The tauri lane keeps
+// every leg, so its cases stay.
 for (const runtime of ['tauri']) {
   test(`${runtime}: stale numeric anchor without verifiable identity is dropped, never appended at the end`, () => {
     const { state, merge } = loadLaneMerge(runtime);

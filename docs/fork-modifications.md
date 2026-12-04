@@ -802,8 +802,9 @@ files under `pinvou3-app/tests` and 6 under `pinvou3-app/scripts`
 added inside it — `tests/helpers/vite-fixture-module.mjs` and the
 `tests/helpers/layout-assertions` pair — added
 `tests/pet_asset_validation_gate.test.mjs`, renamed
-`browser-wrapper-host-control.test.mjs` into its snake_case family,
-and let two script edits net-revert to base
+`browser-wrapper-host-control.test.mjs` and
+`navigate-fixture.test.mjs` into their snake_case families
+(content-identical R100 renames), and let two script edits net-revert to base
 (`scripts/tauri/windows-runtime.js` and
 `scripts/tauri/chrome-devtools-mcp.js`)); parent #940's commits
 already carried a further 31 test files across its reconciliation and
@@ -889,8 +890,16 @@ the sync lands:
   a discriminating fixture) and hardens the three smokes that still
   lacked a crash-path `.catch` teardown leg. Script behavior
   disclosures beyond the two headline features, registered here: the
-  audit-compat detection-semantics rewrite described above (net
-  false-positive-suppression-only on analysis); user-facing output of
+  audit-compat detection-semantics rewrite described above moves in
+  both directions on analysis — the context-walk restructure
+  suppresses false positives on custom-property-value shapes, while
+  the frame-poisoning fix and the escaped-ident arm widen detection;
+  `engine-startup-report.mjs` additionally ingests the
+  `engine_turn_started_timestamp` producer field
+  (`src-tauri/src/features/assistant/timing.rs`) and reports the new
+  `ready_to_turn_started_ms` / `turn_started_to_first_output_ms`
+  distributions (additive diagnostics, legacy rows without the field
+  report null); user-facing output of
   `engine-startup-report.mjs`, `prepare-codex-bridge-runtime.sh`, and
   `build.js` error strings is Chinese; `replace()` call sites in
   `codex-bridge.js` and `validate-pet-assets.mjs` use function
@@ -900,6 +909,23 @@ the sync lands:
   validated-staging gate's mutation guard is
   `tauri_effective_config.test.js` (the staging contract test stubs
   `stageRuntime`, so the gate is unobservable there).
+- Round-5 wave (2026-12-04) closes the round-5 review: pins the
+  transport's manifest-hash-gate ordering (gate before the
+  entry-validation loop before the first request — a message-only pin
+  had let the gate relocate after downloads), scopes the resolver's
+  two `Get-Sha256` verification layers to their function bodies
+  (full verify vs cached `-VerifyContent` re-validation), hardens the
+  last three launch-owning smokes whose sequential `finally` could
+  skip teardown legs or mask the primary failure
+  (`code_viewer_diff_smoke.mjs`, `code_viewer_modal_smoke.mjs`,
+  `conversation_timeline_virtualization_smoke.mjs`), pins the real
+  `bundle:nsis` argv through the NSIS validated-staging detector
+  plus its fail-open `endsWith` boundary, and corrects stale
+  comments/anchors this review surfaced (bridge line pointer,
+  i18n module-shape wording, scene-smoke eslint rationale, the
+  pet-gate scope header, the vite-fixture race comment, the
+  audit-compat docstrings, and the deliberately duplicated
+  `parseWebFields` cross-check now labeled as such).
 
 Shared-base pin status: no outstanding remainder.
 `bridge_lane_deps.test.mjs` pins `sharedFnCount: 333`, the stacked
