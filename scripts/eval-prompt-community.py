@@ -53,8 +53,15 @@ def register_extension_manifest(output, extension, kind):
     后会残留 manifest 令后续合法运行误报 resume 冲突。统一收到锁内执行。
     写读两侧同钉 UTF-8（round-g P3）。"""
     manifest = Path(output) / "extension-manifest.json"
-    if manifest.exists() and json.loads(manifest.read_text(encoding="utf-8")) != extension:
-        raise ValueError(f"resume requires identical {kind} extension")
+    if manifest.exists():
+        # 损坏 manifest 与其他运行产物读取一致地点名路径（round-4 评审 nit：
+        # 裸 JSONDecodeError 不说哪个文件坏了）。
+        try:
+            registered = json.loads(manifest.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"{manifest}: unreadable extension manifest JSON: {exc}") from exc
+        if registered != extension:
+            raise ValueError(f"resume requires identical {kind} extension")
     legacy.write(manifest, json.dumps(extension, indent=2))
 
 
@@ -165,7 +172,12 @@ def _run_locked(args, output, extension=None, extension_kind=None):
                 home = root / "home"
                 cf = root / "case.json"
                 if cf.exists():
-                    saved = json.loads(cf.read_text(encoding="utf-8"))
+                    # 损坏 trial case.json 在任何模型花费前 fail-stop，但
+                    # 诊断要点名路径（round-4 评审 nit，与 summarizer 侧一致）。
+                    try:
+                        saved = json.loads(cf.read_text(encoding="utf-8"))
+                    except json.JSONDecodeError as exc:
+                        raise ValueError(f"{cf}: unreadable trial case JSON: {exc}") from exc
                     request, prompts, before, snapshot = (saved[k] for k in ["request", "prompts", "before", "snapshot"])
                     # A resumed process owns a fresh proxy capability. Refresh
                     # transport credentials without resetting the session/files.

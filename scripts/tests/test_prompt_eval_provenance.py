@@ -271,6 +271,17 @@ class RunBindingAndSettingsFreezeTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "resume requires identical retest extension"):
                 community.register_extension_manifest(args.output, {"suite": "other"}, "retest")
 
+    def test_corrupt_extension_manifest_names_its_path(self):
+        # round-4 评审 nit：损坏的 extension-manifest 读取此前抛裸
+        # JSONDecodeError 不点名路径——其余运行产物读取同轮均已点名，
+        # 这里对齐（失败关闭方向不变，只是诊断可定位）。
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            manifest = output / "extension-manifest.json"
+            manifest.write_text("{not json", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, r"extension-manifest\.json: unreadable"):
+                community.register_extension_manifest(output, {"suite": "fixture"}, "retest")
+
     # ---- 恢复与汇总的输入归属（round-16 评审 P2）----
     # - suite 恢复契约补钉 repetitions：改 --repetitions 续跑会改写运行计划
     #   分母、保留旧次数的已完成记录——原计划、已完成记录与未执行项失配

@@ -155,9 +155,10 @@ class RruleValidationTests(unittest.TestCase):
     def test_boundary_adjacent_ordinary_minutes_stay_valid(self):
         # The complements: ordinary ONCE minutes adjacent to either boundary
         # (the last valid hour before the spring gap, a valid host hour after
-        # the fall overlap — the generated minute lands in the following EDT
-        # hour) must keep validating unchanged while the host clock is wired
-        # through the same path.
+        # the fall overlap — on Nov 1 the +60min minute lands at 03:30 EST,
+        # since EDT ended at the 02:00 EDT -> 01:00 EST transition; round-4
+        # review comment fix) must keep validating unchanged while the host
+        # clock is wired through the same path.
         import zoneinfo
 
         try:
