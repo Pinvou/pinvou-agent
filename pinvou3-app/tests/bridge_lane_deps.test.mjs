@@ -255,7 +255,7 @@ const EXPECTED_SURFACE = {
   // `flushQueued` — both already destructured deps the consuming clusters
   // (web, tauriChat) pass for the arms' previous bare calls; no cluster
   // literal gains a dep — count only (+2 → 343 after the merged rebase).
-  sharedFnCount: 343,
+  sharedFnCount: 342,
   // Rebase reconciliation (+9 vs the pre-rebase pin): main moved
   // discardPlan / exitPlanToYolo into the shared base (lane shells), and
   // the shared exitPlanToYolo now carries the tri-mode settlement

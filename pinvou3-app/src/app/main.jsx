@@ -4319,7 +4319,7 @@ const App = () => {
                     if (!bridge.available) throw new Error('bridge unavailable');
                     return bridge.models.saveModel(m, options);
                   }}
-                  onDeleteModel={(m) => { if (bridge.available) bridge.models.deleteModel(m.id).catch((error) => setSettingsToast({ text: `${t.modelDeleteFailed}: ${error && error.message || error}`, duration: 8000 })); }}
+                  onDeleteModel={(m) => { if (bridge.available) bridge.models.deleteModel(m.id).catch((error) => setSettingsToast({ text: `${t.uiSettingsDetail.modelDeleteFailed}: ${error && error.message || error}`, duration: 8000 })); }}
                   onSetActiveModel={(id) => bridge.available && bridge.models.setActiveModel(id)}
                   onSaveSearchConfig={handleSaveSearchConfig}
                   onConfirmSearchConfig={handleConfirmSearchConfig}
