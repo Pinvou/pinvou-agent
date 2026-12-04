@@ -1,6 +1,5 @@
 import { createServer as createViteServer, parse } from 'vite';
 import { fixtureScope, ownedDirectory, pendingFixtureShutdown } from './fixture-scope.mjs';
-export { build } from 'vite';
 
 // Dev-server compilation is fixture setup, not a page-action deadline. Walk
 // each requested static import graph in this server's private optimizer before the first
@@ -63,10 +62,12 @@ export async function prepareFixtureModules(server, entries, { timeoutMs = 30_00
       // Follow its final generation under the same single setup deadline.
     } while (generation !== optimizer?.metadata.browserHash);
   })();
-  // Belt and braces, not a crash guard: Promise.race below already attaches
-  // handlers to every participant, so the loser's late rejection is handled.
-  // This catch only keeps that swallowed post-deadline loser from reporting
-  // through any handler attached to `work` later.
+  // Belt and braces, not a crash guard: Promise.race below attaches its
+  // handlers to every participant in the same tick, so there is no
+  // unhandled-rejection window and the loser's late rejection is consumed by
+  // the race. This catch only marks that consumption explicitly; it cannot
+  // (and need not) stop delivery to any handler attached to `work` later,
+  // because `work` has no other consumers.
   work.catch(() => {});
   try {
     await Promise.race([
@@ -92,7 +93,15 @@ export async function createServer(config = {}) {
   try { release = fixtureScope.register({
     kind: 'vite',
     close: async () => { if (nativeClose) await nativeClose(); },
-    verify: async () => !setupFailed && !server?.httpServer?.listening,
+    verify: async () => {
+      // A failed setup never started a server: there is nothing whose
+      // shutdown needs confirming, so verification passes and the owned
+      // directory is retired. Retention is for unconfirmed LIVE servers,
+      // not for never-started ones (a poisoned verify here leaked the
+      // cacheDir and filed a misleading unconfirmed receipt per failure).
+      if (setupFailed) return true;
+      return !server?.httpServer?.listening;
+    },
     remove: () => directory.remove(),
   }); } catch (primary) {
     try { directory.remove(); } catch (cleanup) {
