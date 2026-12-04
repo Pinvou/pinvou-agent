@@ -27,6 +27,10 @@ clean_git() {
   # CA 束（不能用 -c http.sslCAInfo= 置空：空值会让 git 没有任何 CA，
   # 一切 https 远端直接 SSL 失败——首推已实测翻车）。代理变量保留：
   # 代理不改写 TLS 证书校验，剥离反而会破坏需要代理出网的自托管 runner。
+  # -c http.version=HTTP/1.1：环境剥离后 ambient http.version 也一并丢失，
+  # 而 HTTP/2 在中间件断流的网络里会让这里唯一用途的 ls-remote/fetch
+  # 挂满超时（实测 ~75s 失败），HTTP/1.1 是所有 git 服务端都支持的保底
+  # （round-4 评审）。钉死还让校验器不依赖宿主机的这份环境。
   env -u GIT_CONFIG_PARAMETERS -u GIT_CONFIG -u GIT_DIR -u GIT_WORK_TREE \
     -u GIT_COMMON_DIR -u GIT_INDEX_FILE -u GIT_ASKPASS -u SSH_ASKPASS -u GIT_SSL_NO_VERIFY \
     -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES \
@@ -36,7 +40,8 @@ clean_git() {
     -u GIT_SSH -u GIT_SSH_COMMAND -u GIT_SSH_VARIANT \
     GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
     GIT_CONFIG_SYSTEM=/dev/null GIT_CONFIG_COUNT=0 GIT_TERMINAL_PROMPT=0 \
-    git -c credential.helper= -c core.askPass= -c http.extraHeader= "$@"
+    git -c credential.helper= -c core.askPass= -c http.extraHeader= \
+    -c http.version=HTTP/1.1 "$@"
 }
 
 if [[ $# -ne 0 ]]; then
