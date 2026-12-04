@@ -3003,7 +3003,6 @@ mod tests {
     /// the same reference, and the stale restore would silently undo it.
     /// Also pins that recovery errors are appended to the save error,
     /// never swallowed.
-    #[cfg(unix)]
     /// Round-36 review (J P2 + zhuowp P2, round eight): a MUTATION error is
     /// a transaction failure like a failed commit — the closure may already
     /// have written a keyring secret before its refusing check, so the
@@ -3030,6 +3029,7 @@ mod tests {
         });
     }
 
+    #[cfg(unix)]
     #[test]
     fn recovery_hook_runs_while_the_locks_are_held() {
         use std::os::unix::fs::PermissionsExt;
