@@ -392,7 +392,7 @@ function stripCssCommentsAndStrings(code) {
 // blanked regions verbatim, so any non-space byte before the `@` is real
 // syntax — a `\` (escape content) or `:` / ident character (selector or
 // declaration value) means this `@layer` substring is not an at-rule.
-// This is only the byte-level gate; findLayerAtRulePositions additionally
+// This is only the byte-level gate; findAtRulePositions additionally
 // tracks block and declaration context around it.
 function isAtRulePosition(scan, index) {
   for (let k = index - 1; k >= 0; k -= 1) {
@@ -440,9 +440,10 @@ function isAtRulePosition(scan, index) {
 // remaining digits as ordinary ident characters, which cannot produce a
 // structural byte at that position. `@import` is followed by its URL
 // token, and whitespace before it is optional (`@import"a.css"` is valid
-// CSS), so whitespace, a quote, or a `url(` token completes the keyword —
-// `@imports`-style longer at-keywords and a bare `@import` at EOF do not
-// count.
+// CSS), so whitespace or a quote delimiter completes the keyword here; an
+// identifier extension (`@importurl(...)`) never does. A bare `@import` at
+// EOF also passes the boundary check, but its empty prelude can never
+// produce a violation, so it does not count in practice.
 function findAtRulePositions(scan, keyword) {
   const at = keyword === 'layer' ? '@layer' : '@import';
   const isCompleteAt = (i) => {

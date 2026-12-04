@@ -160,8 +160,8 @@ async function clickExactButton(page, text) {
 }
 
 (async () => {
-  // 97a5bb038a 后场景载荷正文头部/正文段携带机器来源标记（⟦pinvu:composer⟧，
-  // 单一来源见 shared/scene-attachment-prompt-copy.js；转写保留、展示侧剥离）。
+  // 场景载荷正文头部/正文段携带机器来源标记（⟦pinvu:composer⟧），单一来源见
+  // shared/scene-attachment-prompt-copy.js；转写保留、展示侧剥离。
   // 载荷断言按显示语义剥标记后再比对，字面量不在此复制。
   const { SCENE_COMPOSER_MARK } = await import('../src/shared/scene-attachment-prompt-copy.js');
   const stripComposerMark = payload => String(payload || '').split(SCENE_COMPOSER_MARK).join('');
@@ -1376,7 +1376,7 @@ async function clickExactButton(page, text) {
   const failed = results.filter(r => !r.pass).length;
   console.log(failed ? `\n❌ ${failed}/${results.length} FAILED` : `\n✅ ALL ${results.length} PASS`);
   finishFixtures(failed ? 1 : 0);
-// eslint-disable-next-line unicorn/prefer-top-level-await -- smoke script keeps its existing async main() structure
+// eslint-disable-next-line unicorn/prefer-top-level-await -- CommonJS 脚本直跑（package.json 无 type:module），无法使用顶层 await；catch 兜底承担清理与退出码语义
 })().catch(e => {
   try { fs.rmSync(PROFILE, { recursive: true, force: true }); } catch { /* profile dir already gone */ }
   console.error('FATAL', e.stack || e);
