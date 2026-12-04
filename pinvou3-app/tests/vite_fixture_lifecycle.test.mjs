@@ -213,3 +213,41 @@ for (const mode of ['http', 'middleware', 'mixed', 'beforeExit']) {
     } finally { fs.rmSync(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); }
   });
 }
+
+test('a failed setup must retire the owned directory and confirm the receipt', async () => {
+  // 反例（round-6 评审）：createViteServer 抛错时旧 verify 以 setupFailed 中毒，
+  // closeOnly 永远不确认 → destroy 跳过 → 从未启动的服务器泄漏一个
+  // pinvou-vite-* 缓存目录，并给资源台账留下误导性的 unconfirmed 回执。
+  // 修复后：从未启动 = 无需确认 = 关闭确认通过、目录随 remove 退役。
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'pinvou-vite-setup-fail-'));
+  const ledger = path.join(directory, 'ledger');
+  fs.mkdirSync(ledger);
+  const fixtureModule = fileURLToPath(new URL('./helpers/vite-fixture.mjs', import.meta.url));
+  const scopeModule = fileURLToPath(new URL('./helpers/fixture-scope.mjs', import.meta.url));
+  const source = `
+    import { createServer } from ${JSON.stringify(fixtureModule)};
+    import { fixtureScope } from ${JSON.stringify(scopeModule)};
+    try {
+      await createServer({ root: ${JSON.stringify(root)}, configFile: false, logLevel: 'error',
+        plugins: [{ name: 'controlled-setup-boom', configureServer() { throw new Error('boom'); } }] });
+      console.log('UNEXPECTED_SETUP_SUCCESS');
+    } catch (error) {
+      console.log('SETUP_FAILED:', error.message);
+    }
+    await fixtureScope.close();
+    console.log('SCOPE_CLOSED');
+  `;
+  const result = spawnSync(process.execPath, ['--input-type=module', '-e', source], {
+    env: { ...process.env, PINVOU_CI_RESOURCE_LEDGER: ledger }, encoding: 'utf8', timeout: 60_000, windowsHide: true,
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /SETUP_FAILED: boom/);
+  assert.doesNotMatch(result.stdout, /UNEXPECTED_SETUP_SUCCESS/);
+  assert.match(result.stdout, /SCOPE_CLOSED/);
+  const receipts = fs.readdirSync(ledger).map(file => JSON.parse(fs.readFileSync(path.join(ledger, file))));
+  assert.equal(receipts.length, 1);
+  assert.equal(receipts[0].kind, 'vite');
+  assert.equal(receipts[0].state, 'released',
+    'a never-started fixture must file a confirmed release, not an unconfirmed retention');
+  assert.doesNotMatch(result.stderr, /was not confirmed/u);
+});
