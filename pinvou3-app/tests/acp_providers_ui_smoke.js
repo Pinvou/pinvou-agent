@@ -9,34 +9,16 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { startUiTestServer } = require('./ui_test_server');
+const { findBrowserExecutable } = require('./helpers/browser-executable.cjs');
 
 function loadPuppeteer() {
-  try { return require('./helpers/puppeteer-fixture.cjs'); } catch { /* fall through */ }
-  const npx = path.join(os.homedir(), '.npm', '_npx');
-  if (fs.existsSync(npx)) {
-    for (const directory of fs.readdirSync(npx)) {
-      const candidate = path.join(npx, directory, 'node_modules', 'puppeteer-core');
-      if (fs.existsSync(candidate)) {
-        try { return require('./helpers/browser-fixture.cjs').wrapNative(require(candidate)); } catch { /* try next */ }
-      }
-    }
-  }
+  try { return require('./helpers/puppeteer-fixture.cjs'); } catch { /* the helper already scanned the npx cache */ }
   console.error('SKIP: 找不到 puppeteer-core');
   process.exit(2);
 }
 
 const puppeteer = loadPuppeteer();
-const CHROME = process.env.CHROME || [
-  'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
-  'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
-  'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
-  'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
-  '/snap/bin/chromium',
-  '/usr/bin/chromium',
-  '/usr/bin/chromium-browser',
-  '/usr/bin/google-chrome',
-  '/usr/bin/google-chrome-stable',
-].find(candidate => fs.existsSync(candidate));
+const CHROME = findBrowserExecutable();
 if (!CHROME) {
   console.error('SKIP: 未找到 chromium/chrome，可用 env CHROME=/path/to/chrome 指定');
   process.exit(2);

@@ -14,32 +14,16 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { startUiTestServer } = require('./ui_test_server');
+const { findBrowserExecutable } = require('./helpers/browser-executable.cjs');
 
 function loadPuppeteer() {
-  try { return require('./helpers/puppeteer-fixture.cjs'); } catch { /* fall through */ }
-  const npx = path.join(os.homedir(), '.npm', '_npx');
-  if (fs.existsSync(npx)) for (const d of fs.readdirSync(npx)) {
-    const p = path.join(npx, d, 'node_modules', 'puppeteer-core');
-    if (fs.existsSync(p)) try { return require('./helpers/browser-fixture.cjs').wrapNative(require(p)); } catch { /* next */ }
-  }
+  try { return require('./helpers/puppeteer-fixture.cjs'); } catch { /* the helper already scanned the npx cache */ }
   console.error('SKIP: 找不到 puppeteer-core');
   process.exit(2);
 }
 
 const puppeteer = loadPuppeteer();
-const chromeCandidates = [
-  '/snap/bin/chromium',
-  '/usr/bin/chromium',
-  '/usr/bin/chromium-browser',
-  '/usr/bin/google-chrome',
-  '/usr/bin/google-chrome-stable',
-  path.join(process.env.ProgramFiles || 'C:\\Program Files', 'Google', 'Chrome', 'Application', 'chrome.exe'),
-  path.join(process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)', 'Google', 'Chrome', 'Application', 'chrome.exe'),
-  path.join(process.env.LOCALAPPDATA || '', 'Google', 'Chrome', 'Application', 'chrome.exe'),
-  path.join(process.env.ProgramFiles || 'C:\\Program Files', 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
-  path.join(process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)', 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
-].filter(Boolean);
-const CHROME = process.env.CHROME || chromeCandidates.find(fs.existsSync);
+const CHROME = findBrowserExecutable();
 if (!CHROME) { console.error('SKIP: 未找到 chromium/chrome'); process.exit(2); }
 const PROFILE = fs.mkdtempSync(path.join(os.tmpdir(), 'pinvou-scene-cards-'));
 
