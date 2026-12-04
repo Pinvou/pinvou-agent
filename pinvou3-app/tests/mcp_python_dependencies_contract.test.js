@@ -161,9 +161,91 @@ try {
       !fs.existsSync(path.join(serverDirectory, '__pycache__')),
     'managed runner wrote bytecode caches beside managed or server modules',
   );
+
+  // The connector passes the relocated data directory as ONE scalar argv
+  // entry, and a legal root may contain the path-list separator; splitting
+  // the positional value used to corrupt connector imports (the directory
+  // "data<sep>tools" on Windows is one root, not two). The scalar root must
+  // pass through verbatim.
+  const delimiterRoot = path.join(runnerFixture, `data${path.delimiter}tools`);
+  const scalarServer = path.join(serverDirectory, 'server_scalar.py');
+  fs.mkdirSync(delimiterRoot, { recursive: true });
+  fs.writeFileSync(path.join(delimiterRoot, 'inert_scalar.py'), 'MARK = "scalar"\n');
+  fs.writeFileSync(
+    scalarServer,
+    'import inert_scalar, json, sys\nprint(json.dumps({"scalar": inert_scalar.MARK, "args": sys.argv[1:]}))\n',
+  );
+  const scalarResult = childProcess.spawnSync(
+    python,
+    ['-I', '-S', '-B', runnerPath, delimiterRoot, scalarServer, 'forwarded'],
+    { encoding: 'utf8' },
+  );
+  assert.ifError(scalarResult.error);
+  assert.strictEqual(scalarResult.status, 0, scalarResult.stderr);
+  assert.deepStrictEqual(JSON.parse(scalarResult.stdout.trim()), {
+    scalar: 'scalar',
+    args: ['forwarded'],
+  });
+
+  // Multi-root support exists only behind the explicit --dependency-roots
+  // flag, whose blob carries every root and replaces the positional managed
+  // directory (the pptx harness's split user/system installs).
+  const alphaRoot = path.join(runnerFixture, 'alpha-root');
+  const betaRoot = path.join(runnerFixture, 'beta-root');
+  fs.mkdirSync(alphaRoot, { recursive: true });
+  fs.mkdirSync(betaRoot, { recursive: true });
+  fs.writeFileSync(path.join(alphaRoot, 'inert_alpha.py'), 'X = 1\n');
+  fs.writeFileSync(path.join(betaRoot, 'inert_beta.py'), 'Y = 2\n');
+  const multiServer = path.join(serverDirectory, 'server_multi.py');
+  fs.writeFileSync(
+    multiServer,
+    'import inert_alpha, inert_beta, json\nprint(json.dumps({"a": inert_alpha.X, "b": inert_beta.Y}))\n',
+  );
+  const multiResult = childProcess.spawnSync(
+    python,
+    ['-I', '-S', '-B', runnerPath, '--dependency-roots', `${alphaRoot}${path.delimiter}${betaRoot}`, multiServer],
+    { encoding: 'utf8' },
+  );
+  assert.ifError(multiResult.error);
+  assert.strictEqual(multiResult.status, 0, multiResult.stderr);
+  assert.deepStrictEqual(JSON.parse(multiResult.stdout.trim()), { a: 1, b: 2 });
 } finally {
   fs.rmSync(runnerFixture, { recursive: true, force: true });
 }
+
+// Source pins: the positional managed root must never be path-split, and the
+// split must stay confined to the explicit flag branch.
+assert.ok(
+  !/site_packages\.split\(os\.pathsep\)/.test(fs.readFileSync(runnerPath, 'utf8')),
+  'the runner must not path-split the scalar managed root argument',
+);
+const runnerSource = fs.readFileSync(runnerPath, 'utf8');
+assert.match(
+  runnerSource,
+  /arguments\[1\]\.split\(os\.pathsep\)/,
+  'the pathsep split must exist only inside the explicit --dependency-roots flag branch',
+);
+assert.match(
+  runnerSource,
+  /arguments\[0\] == "--dependency-roots"/,
+  'multi-root support must be opt-in through the explicit --dependency-roots flag',
+);
+assert.match(
+  runnerSource,
+  /dependency_roots = \[arguments\[0\]\]/,
+  'the positional managed root must be carried verbatim as a single root',
+);
+
+// The pptx harness exercises the flag form for its split user/system roots.
+const pptxHarness = fs.readFileSync(
+  path.join(root, 'resources/mcp-servers/pptx/test_make_pptx.py'),
+  'utf8',
+);
+assert.match(
+  pptxHarness,
+  /"--dependency-roots", os\.pathsep\.join\(dep_roots\)/,
+  'the pptx harness must pass its multi-root set through the explicit --dependency-roots flag',
+);
 
 const runtimeBundle = [
   read('src-tauri/src/features/runtime_bundle/platform/mod.rs'),

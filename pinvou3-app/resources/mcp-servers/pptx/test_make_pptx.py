@@ -505,8 +505,9 @@ def test_mcp_session_output():
     # site 安装(-I -S)下不可见,会使子进程 ModuleNotFoundError。
     dep_roots = [os.path.dirname(os.path.dirname(os.path.abspath(pptx.__file__)))]
     # python-pptx 导入即加载 PIL;user/system 混装的开发机上二者不在同一
-    # site-packages,把 PIL 所在根一并传给 runner(支持 pathsep 多根),保证子进程
-    # 导入图完整。
+    # site-packages,把 PIL 所在根经显式 --dependency-roots 旗标一并传给
+    # runner(多根必须走旗标;位置形式恒为单根,合法目录名可含 pathsep),保证
+    # 子进程导入图完整。
     import importlib.util
 
     pil_spec = importlib.util.find_spec("PIL")
@@ -515,7 +516,7 @@ def test_mcp_session_output():
         if pil_root not in dep_roots:
             dep_roots.append(pil_root)
     command = [sys.executable, "-I", "-S", "-B", runner,
-               os.pathsep.join(dep_roots), os.path.join(_HERE, "server.py")]
+               "--dependency-roots", os.pathsep.join(dep_roots), os.path.join(_HERE, "server.py")]
     with tempfile.TemporaryDirectory(dir=_TMP) as root:
         outputs = []
         for session in ("session-a", "session-b"):
