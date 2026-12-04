@@ -61,6 +61,47 @@ test('collects fixed startup phases without exposing turn identifiers', async ()
   }
 });
 
+test('a turn_started timestamp before the ready stamp must clamp to zero', async () => {
+  // 反例（round-6 评审）：turn_started 取自引擎进程时钟（CodeWhale 的
+  // TurnStarted.created_at），ready/first_output 取自宿主时钟；跨钟乱序
+  // （turn_started 早于 ready）不得产出负时长。收集侧的 Math.max(0, …)
+  // 只做下限截断——非负但无法与真实 0 区分，正向跨钟偏差仍未约束
+  // （docs/fork-modifications.md 登记为后续项）。
+  const root = await mkdtemp(path.join(os.tmpdir(), 'pinvou-engine-turn-order-'));
+  try {
+    const session = path.join(root, 'private-session-id');
+    await mkdir(session);
+    await writeFile(path.join(session, 'timing_events.jsonl'), [
+      JSON.stringify({ event: 'user_start', turn_id: 'oo-turn', timestamp: 1_000 }),
+      JSON.stringify({
+        event: 'assistant_done',
+        turn_id: 'oo-turn',
+        timestamp: 1_520,
+        engine_startup: {
+          engine_ready_timestamp: 1_505,
+          engine_turn_started_timestamp: 1_495,
+          first_output_timestamp: 1_545,
+          engine_acquire: {
+            kind: 'cold',
+            total_ms: 420,
+            runtime_lock_ms: 1,
+            prepare_model_ms: 2,
+            spawn_engine_ms: 417,
+          },
+        },
+      }),
+    ].join('\n'));
+    const samples = await collectEngineStartupSamples(root);
+    assert.equal(samples.length, 1);
+    assert.equal(samples[0].ready_to_turn_started_ms, 0,
+      'an inverted ready/turn_started pair must clamp, not go negative');
+    assert.equal(samples[0].turn_started_to_first_output_ms, 50);
+    assert.equal(JSON.stringify(samples).includes('private-session-id'), false);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('requires enough cold and reused samples before confirming an issue', () => {
   const sample = (kind, total_ms) => ({
     kind,
