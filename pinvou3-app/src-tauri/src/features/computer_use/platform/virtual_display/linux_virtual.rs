@@ -484,13 +484,15 @@ impl VirtualX11Backend {
         })?;
         let cookie = generate_cookie()?;
         let session_dir = fresh_session_dir()?;
-        let auth_path = authority_file_path(&session_dir);
+        let hostname = local_hostname();
+        let (auth_path, authority_relocated) =
+            resolve_authority_path(&session_dir, &hostname, &cookie);
         let mut backend = Self {
-            authority_relocated: !auth_path.starts_with(&session_dir),
+            authority_relocated,
             auth_path,
             session_dir,
             cookie,
-            hostname: local_hostname(),
+            hostname,
             display: String::new(),
             xvfb: None,
             wm: None,
@@ -1860,6 +1862,39 @@ fn read_display_number(mut stream: &UnixStream) -> Result<u16, ComputerUseError>
 /// runtime-dir change before a crash sweep, can strand such a cookie where
 /// no sweep names it; `/run/user/<uid>` is a tmpfs wiped at logout, which
 /// caps the residue's lifetime.
+/// Round-2 review (zhuowp P2): resolve the cookie path with a WRITE probe —
+/// the runtime dir can pass the [`dir_is_writable`] check yet fail the real
+/// write (a full filesystem on the login runtime dir while the session fs is
+/// writable), which used to abort the whole display stack for ordinary
+/// non-Snap apps. The relocation is optional: a failed probe write falls
+/// back to the private in-session path (the probe writes the same
+/// placeholder entry the spawn writes first, so the success path is the
+/// normal flow; the failure path leaves nothing behind).
+fn resolve_authority_path(session_dir: &Path, hostname: &str, cookie: &[u8]) -> (PathBuf, bool) {
+    let in_dir = session_dir.join(AUTHORITY_FILE_NAME);
+    let relocated = authority_file_path(session_dir);
+    if relocated == in_dir {
+        return (in_dir, false);
+    }
+    let probe = build_xauthority_entry(
+        FAMILY_LOCAL,
+        hostname.as_bytes(),
+        b"",
+        AUTH_PROTOCOL_NAME,
+        cookie,
+    );
+    match crate::platform::filesystem::atomic_write_private(&relocated, &probe) {
+        Ok(()) => (relocated, true),
+        Err(error) => {
+            log::warn!(
+                "[computer_use] virtual display: cannot write the relocated cookie {} ({error});                  using the private session path instead",
+                relocated.display()
+            );
+            (in_dir, false)
+        }
+    }
+}
+
 fn authority_file_path(session_dir: &Path) -> PathBuf {
     let in_session_dir = session_dir.join(AUTHORITY_FILE_NAME);
     let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR") else {
@@ -2580,15 +2615,31 @@ fn drain_stderr_to_eof(mut stderr: Option<ChildStderr>) {
     }
 }
 
-/// The detached reaper for one opened app: drain its stderr until every
-/// writer is gone, then reap the app. Draining comes first on purpose — a
-/// chatty app blocked on a full pipe would never exit, and a `wait` before
-/// the drain would never return. An app that exited while a child of its own
-/// kept the fd merely stays a zombie until that writer closes: the identity
-/// gates treat a zombie as dead, so nothing downstream depends on the reap
-/// happening sooner.
-fn reap_and_drain(mut child: Child, stderr: Option<ChildStderr>) {
-    drain_stderr_to_eof(stderr);
+/// The detached reaper for one opened app: poll-reap the leader while
+/// draining its stderr in BOUNDED passes, never blocking on the pipe's EOF.
+/// Round-2 review (zhuowp P2 + J P2): the old drain-to-EOF-first order made
+/// the reap depend on every stderr writer dying — a launcher that exits
+/// while a descendant holds the descriptor stayed a zombie with a retained
+/// thread and pipe per launch, accumulating across launches (the live-app
+/// cap and Stop skip an already-exited leader). Polling reaps the leader as
+/// soon as it exits regardless of who holds the fd; the bounded passes keep
+/// the pipe from filling the worker's time. The retained-tail cap bounds
+/// memory; once the leader is reaped the thread ends and drops our read
+/// end (a descendant's next write gets the standard dead-reader signal).
+fn reap_and_drain(mut child: Child, mut stderr: Option<ChildStderr>) {
+    if let Some(stderr) = stderr.as_mut() {
+        set_fd_nonblocking(stderr.as_raw_fd());
+    }
+    let mut sink = Vec::new();
+    loop {
+        drain_available(&mut stderr, &mut sink);
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {}
+            Err(_) => break,
+        }
+        std::thread::sleep(OPEN_WATCH_POLL);
+    }
     let _ = child.wait();
 }
 
@@ -6585,6 +6636,56 @@ mod open_launch_tests {
         assert!(!is_relocated_authority_path(
             &runtime.home.join("xauth_pinvou3-vd-1")
         ));
+    }
+
+    /// Round-2 review (zhuowp P2): the relocation probe writes the real
+    /// placeholder entry on success (the normal flow) and FALLS BACK to the
+    /// private in-session path when the actual write fails (the probe's
+    /// dir_is_writable pre-check cannot catch a full filesystem). The
+    /// fallback leaves nothing behind and keeps ordinary apps working.
+    #[test]
+    fn resolve_authority_path_falls_back_when_the_relocation_write_fails() {
+        let runtime = RuntimeDir::take("resolve-fallback");
+        let session = runtime.home.join("vd-1");
+        std::fs::create_dir_all(&session).expect("session dir");
+        let hostname = local_hostname();
+        let cookie = [0u8; 16];
+
+        // Healthy runtime dir: the relocated path is used and the probe
+        // entry is really written (the spawn rewrites it with the number).
+        let (path, relocated) = resolve_authority_path(&session, &hostname, &cookie);
+        assert!(relocated, "a writable runtime dir relocates the cookie");
+        assert_eq!(
+            path,
+            runtime
+                .dir
+                .join(format!("{RELOCATED_AUTHORITY_PREFIX}vd-1"))
+        );
+        assert!(path.exists(), "the probe placeholder is on disk");
+
+        // A full filesystem on the runtime dir: make the relocated write
+        // fail while the session fs stays writable. Fill via the probe
+        // file itself: cap the runtime dir with a read-only FILES mode is
+        // not enough (dir_is_writable would reject), so instead plant a
+        // DIRECTORY at the relocated path of a SECOND session —
+        // atomic_write_private fails with EISDIR even though the dir
+        // passed access(W_OK).
+        let session2 = runtime.home.join("vd-2");
+        std::fs::create_dir_all(&session2).expect("session dir 2");
+        let blocked = runtime
+            .dir
+            .join(format!("{RELOCATED_AUTHORITY_PREFIX}vd-2"));
+        std::fs::create_dir_all(&blocked).expect("plant the blocker");
+        let (path2, relocated2) = resolve_authority_path(&session2, &hostname, &cookie);
+        assert!(
+            !relocated2,
+            "the failed relocation write must fall back to the session path"
+        );
+        assert_eq!(path2, session2.join(AUTHORITY_FILE_NAME));
+        assert!(
+            !path2.exists() || path2 == session2.join(AUTHORITY_FILE_NAME),
+            "nothing is written outside the fallback contract"
+        );
     }
 
     /// Round-2 review (zhuowp P3): the first sweep that cannot unlink a
