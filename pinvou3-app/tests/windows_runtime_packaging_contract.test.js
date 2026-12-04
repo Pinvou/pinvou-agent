@@ -961,6 +961,118 @@ assert.match(
   "the streaming copy must abort on a truncated body (exact-byte lock)",
 );
 
+// TLS-to-proxy tunnel transport (r8): .NET Framework's ServicePointManager
+// rejects https-scheme proxies outright, so the advertised HTTPS_PROXY=https
+// route is carried by the manual CONNECT tunnel in RuntimeReleaseTunnel.cs.
+// The branch must be per-hop: each redirect hop re-selects the transport so a
+// redirect moving between hosts with different NO_PROXY verdicts cannot ride
+// a stale decision.
+assert.match(
+  downloadFn,
+  /\[string\]\$proxy\.Address\.Scheme -ceq 'https'/u,
+  "the tunnel branch must gate on the exact https proxy scheme so http proxies keep the HttpClient branch",
+);
+assert.match(
+  downloadFn,
+  /Test-RuntimeReleaseProxyBypass -Proxy \$proxy -Uri \$Uri/u,
+  "every hop must consult the same bypass list the HttpClient branch honors before tunneling",
+);
+assert.match(
+  downloadFn,
+  /Connect-RuntimeReleaseTunnel -Proxy \$proxy -Target \$Uri -Cancellation \$deadline\.Token/u,
+  "the https-proxy hop must be carried by the CONNECT tunnel",
+);
+assert.match(
+  downloadFn,
+  /\$tunnel\.SendRequest\(\$Uri, 'pinvou-windows-runtime\/1', \$deadline\.Token\)/u,
+  "the tunneled hop must identify itself with the pinned transport user agent",
+);
+assert.match(
+  downloadFn,
+  /\$body = \$tunnel\.BodyStream/u,
+  "the tunneled body stream must feed the exact-byte copy",
+);
+assert.match(
+  downloadFn,
+  /\$tunnel\.ContentLength/u,
+  "the tunneled response must cross-check Content-Length against the locked size like the HttpClient branch",
+);
+const bypassFn = releaseAssetsScript.slice(
+  releaseAssetsScript.indexOf("function Test-RuntimeReleaseProxyBypass"),
+  releaseAssetsScript.indexOf("function Connect-RuntimeReleaseTunnel"),
+);
+assert.match(
+  bypassFn,
+  /'\{0\}:\/\/\{1\}' -f \$Uri\.Scheme, \$Uri\.Host/u,
+  "the manual-tunnel bypass verdict must match the scheme://host authority form the WebProxy bypass list documents",
+);
+assert.match(
+  bypassFn,
+  /\$authority -match \$pattern/u,
+  "the bypass verdict must evaluate the built NO_PROXY patterns verbatim",
+);
+const tunnelConnectorFn = releaseAssetsScript.slice(
+  releaseAssetsScript.indexOf("function Connect-RuntimeReleaseTunnel"),
+  releaseAssetsScript.indexOf("function Get-RuntimeReleaseChildPath"),
+);
+assert.match(
+  tunnelConnectorFn,
+  /\$ProxyCertificateValidation = \$null/u,
+  "the shipped connector must default the proxy certificate callback to null so SslStream chain+name validation stays in force",
+);
+assert.match(
+  tunnelConnectorFn,
+  /\$TargetCertificateValidation = \$null/u,
+  "the shipped connector must default the target certificate callback to null so SslStream chain+name validation stays in force",
+);
+const tunnelSource = readApp(
+  "src-tauri",
+  "packaging",
+  "windows",
+  "runtime",
+  "scripts",
+  "RuntimeReleaseTunnel.cs",
+);
+assert.match(
+  tunnelSource,
+  /Append\("CONNECT "\)\.Append\(authority\)\.Append\(" HTTP\/1\.1/u,
+  "the CONNECT request must use the authority-form request line",
+);
+assert.match(
+  tunnelSource,
+  /"Proxy-Authorization: Basic "/u,
+  "the CONNECT hop must carry the decoded proxy credentials as Basic (the tunneled request itself stays anonymous)",
+);
+assert.ok(
+  (tunnelSource.match(/SslProtocols\.Tls12/g) || []).length >= 2,
+  "both TLS legs (proxy and target) must pin TLS 1.2 explicitly for hosts whose OS defaults exclude it",
+);
+assert.match(
+  tunnelSource,
+  /Append\("GET "\)\.Append\(target\.PathAndQuery\)\.Append\(" HTTP\/1\.1/u,
+  "the tunneled request must use the origin-form GET target",
+);
+assert.match(
+  tunnelSource,
+  /Append\("Connection: close\\r\\n"\)/u,
+  "the tunneled GET must close after the locked body so the exact-byte lock stays authoritative",
+);
+assert.match(
+  tunnelSource,
+  /code < 200 \|\| code >= 300/u,
+  "the CONNECT gate must require a 2xx grant from the proxy",
+);
+assert.match(
+  tunnelSource,
+  /HeadLimitBytes = 64 \* 1024/u,
+  "the response head must stay bounded against a hostile proxy or endpoint",
+);
+assert.match(
+  packageJson.scripts["test:windows-runtime"],
+  /windows_runtime_transport_behavior\.ps1/u,
+  "the TLS-to-proxy transport must keep its functional witness in the shipped-host suite",
+);
+
 assert.match(runtimeWrapper, /runtime-descriptor\.json/);
 assert.match(runtimeWrapper, /cleanupLegacyWindowsNodeStaging/);
 assert.match(runtimeWrapper, /download-on-first-use/);
