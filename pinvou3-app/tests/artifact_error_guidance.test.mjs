@@ -281,7 +281,10 @@ test('the editor owns the generation slot and advances the save version at its c
     'the save version must be a ref owned by the mounted editor instance');
   const mount = editor.indexOf('useEffect(() => {\n    const text = initialText || \'\';');
   assert.ok(mount > 0, 'the remount effect must exist');
-  const mountBody = editor.slice(mount, editor.indexOf('}, [artifact?.path, applyMarkdownToDom]);', mount));
+  const mountEnd = editor.indexOf('}, [artifact?.path, applyMarkdownToDom]);', mount);
+  assert.ok(mountEnd > mount,
+    'the remount effect dep-array anchor must resolve (a vacuous slice would pass on unrelated copies)');
+  const mountBody = editor.slice(mount, mountEnd);
   assert.match(mountBody, /reloadGenerationRef\.current \+= 1;/,
     'a selection change must void in-flight reads of the previous selection');
   assert.match(mountBody, /savedVersionRef\.current \+= 1;/,
@@ -300,7 +303,11 @@ test('the editor owns the generation slot and advances the save version at its c
   assert.match(reloadBody, /savedVersion: savedVersionRef\.current,/,
     'the snapshot must expose the save version for the commit-time check');
   const saveNowAt = editor.indexOf('const saveNow = useCallback');
-  const saveBody = editor.slice(saveNowAt, editor.indexOf('}, [artifact?.path', saveNowAt));
+  assert.ok(saveNowAt > 0, 'saveNow must exist');
+  const saveEnd = editor.indexOf('}, [artifact?.path', saveNowAt);
+  assert.ok(saveEnd > saveNowAt,
+    'the saveNow dep-array anchor must resolve (a vacuous slice would pass on unrelated copies)');
+  const saveBody = editor.slice(saveNowAt, saveEnd);
   // CodeQL js/redos（P1）：原正则 (?:\s*\/\/[^\n]*)*\s*\n\s* 的嵌套量词存在
   // 多项式回溯，改为 indexOf 定位 + 逐行校验：基线写入与版本推进之间只允许
   // 空白行和 // 注释行，且版本推进必须换行起句——与原正则语义一致。
@@ -331,7 +338,11 @@ test('the save commit advances the baseline and version at write confirmation, b
   // 元信息之前推进。
   const editor = readSource('src', 'features', 'artifacts', 'EditableMarkdownPreview.jsx');
   const saveNowAt = editor.indexOf('const saveNow = useCallback');
-  const saveBody = editor.slice(saveNowAt, editor.indexOf('}, [artifact?.path', saveNowAt));
+  assert.ok(saveNowAt > 0, 'saveNow must exist');
+  const saveEnd = editor.indexOf('}, [artifact?.path', saveNowAt);
+  assert.ok(saveEnd > saveNowAt,
+    'the saveNow dep-array anchor must resolve (a vacuous slice would pass on unrelated copies)');
+  const saveBody = editor.slice(saveNowAt, saveEnd);
   const writeAt = saveBody.indexOf('await bridge.artifacts.writeArtifactText(artifact.path, content);');
   const baselineAt = saveBody.indexOf('lastSavedRef.current = content;');
   const bumpAt = saveBody.indexOf('savedVersionRef.current += 1;');
@@ -352,7 +363,10 @@ test('editor flush wiring gates the panel delivery on the settled flush check', 
   const editor = readSource('src', 'features', 'artifacts', 'EditableMarkdownPreview.jsx');
   const handleAt = editor.indexOf('useImperativeHandle(ref, () => ({');
   assert.ok(handleAt > 0, 'the imperative handle must exist');
-  const body = editor.slice(handleAt, editor.indexOf('}), [saveNow, reloadFromDisk]);', handleAt));
+  const handleEnd = editor.indexOf('}), [saveNow, reloadFromDisk]);', handleAt);
+  assert.ok(handleEnd > handleAt,
+    'the imperative handle dep-array anchor must resolve (a vacuous slice would pass on unrelated copies)');
+  const body = editor.slice(handleAt, handleEnd);
   assert.doesNotMatch(body, /flush: saveNow,/,
     'returning saveNow verbatim reports success for an earlier snapshot');
   assert.match(body, /flush: async \(\) => isMarkdownFlushSettled\(\{/);
