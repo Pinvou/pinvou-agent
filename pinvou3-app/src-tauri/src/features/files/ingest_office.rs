@@ -444,10 +444,7 @@ mod tests {
         // 守卫拦截公式路径后值路径仍可用，0.39 起整表跳过是既定语义。
         let bytes = super::super::spreadsheet_structure::overspec_row_fixture();
         let txt = spreadsheet_text_from_bytes(&bytes, true).expect("ingest 应安全完成");
-        assert!(
-            !txt.contains("## 工作表"),
-            "越规行的表应被整表跳过: {txt}"
-        );
+        assert!(!txt.contains("## 工作表"), "越规行的表应被整表跳过: {txt}");
     }
 
     #[test]
