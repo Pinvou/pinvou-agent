@@ -72,20 +72,45 @@ if (-not (Get-Command openssl -ErrorAction SilentlyContinue)) {
   throw "the transport behavior fixture needs openssl on PATH (Git for Windows ships it)"
 }
 
+function Invoke-FixtureOpenSSL {
+  # openssl writes its progress to STDERR, and under this suite's
+  # $ErrorActionPreference = "Stop" a merged `2>&1` turns every progress
+  # line into an ErrorRecord that THROWS on Windows PowerShell 5.1 (the
+  # shipped host; PowerShell 7.4+ defaults
+  # $PSNativeCommandUseErrorActionPreference to $false and hides this).
+  # Drop the preference for the native call only; the exit code stays the
+  # gate.
+  param([string[]]$Arguments)
+  $previousPreference = $ErrorActionPreference
+  $ErrorActionPreference = 'Continue'
+  try {
+    $null = & openssl @Arguments 2>&1
+  } finally {
+    $ErrorActionPreference = $previousPreference
+  }
+  return $LASTEXITCODE
+}
+
 function New-FixtureCertificate {
   param([string]$Name, [string]$WorkDirectory)
   $keyPath = Join-Path $WorkDirectory "$Name.key"
   $certPath = Join-Path $WorkDirectory "$Name.crt"
   $pfxPath = Join-Path $WorkDirectory "$Name.pfx"
-  $null = & openssl req -x509 -newkey rsa:2048 -nodes -keyout $keyPath -out $certPath -days 2 -subj "//CN=$Name" 2>&1
-  if ($LASTEXITCODE -ne 0) {
-    throw "openssl certificate generation failed for $Name."
+  $exitCode = Invoke-FixtureOpenSSL -Arguments @(
+    'req', '-x509', '-newkey', 'rsa:2048', '-nodes',
+    '-keyout', $keyPath, '-out', $certPath, '-days', '2', '-subj', "//CN=$Name"
+  )
+  if ($exitCode -ne 0) {
+    throw "openssl certificate generation failed for $Name (exit $exitCode)."
   }
   # PBE-SHA1-3DES keeps the PFX readable by .NET Framework's import on every
   # shipped host (OpenSSL 3 defaults to PBES2, which older Frameworks reject).
-  $null = & openssl pkcs12 -export -in $certPath -inkey $keyPath -out $pfxPath -password pass:pinvou-fixture -certpbe PBE-SHA1-3DES -keypbe PBE-SHA1-3DES 2>&1
-  if ($LASTEXITCODE -ne 0) {
-    throw "openssl pkcs12 export failed for $Name."
+  $exitCode = Invoke-FixtureOpenSSL -Arguments @(
+    'pkcs12', '-export', '-in', $certPath, '-inkey', $keyPath, '-out', $pfxPath,
+    '-password', 'pass:pinvou-fixture', '-certpbe', 'PBE-SHA1-3DES', '-keypbe', 'PBE-SHA1-3DES'
+  )
+  if ($exitCode -ne 0) {
+    throw "openssl pkcs12 export failed for $Name (exit $exitCode)."
   }
   return [System.Security.Cryptography.X509Certificates.X509Certificate2]::new($pfxPath, 'pinvou-fixture')
 }
