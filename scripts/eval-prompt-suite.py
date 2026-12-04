@@ -542,7 +542,14 @@ def _run_locked(args, output):
                 home = root / "home"
                 case_file = root / "case.json"
                 if case_file.exists():
-                    saved = json.loads(case_file.read_text(encoding="utf-8"))
+                    # 损坏 case.json 在任何模型花费前 fail-stop，但诊断要点名
+                    # 路径（round-4 评审 nit，与 summarizer 侧一致）。
+                    try:
+                        saved = json.loads(case_file.read_text(encoding="utf-8"))
+                    except json.JSONDecodeError as exc:
+                        raise ValueError(
+                            f"{case_file}: unreadable trial case JSON: {exc}"
+                        ) from exc
                     request, prompts, before = saved["request"], saved["prompts"], saved["before"]
                     snapshot = saved["snapshot"]
                     if all((model_id, repetition, case, t) in done for t in range(len(prompts))):
