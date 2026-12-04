@@ -58,7 +58,20 @@ export function spawnNdjsonChild({
       const line = stdout.slice(0, newline);
       stdout = stdout.slice(newline + 1);
       if (!line.trim()) continue;
-      const message = JSON.parse(line);
+      let message;
+      try {
+        message = JSON.parse(line);
+      } catch (error) {
+        // A malformed line must surface through the pending requests'
+        // rejection path (with the driver's stderr/exit diagnostics) instead
+        // of escaping the data handler as an uncaught exception.
+        for (const waiter of pending.values()) {
+          clearTimeout(waiter.timeout);
+          waiter.reject(new Error(`ndjson child wrote a non-JSON line: ${error.message}; line: ${line.slice(0, 200)}`));
+        }
+        pending.clear();
+        return;
+      }
       if (collectResponses) responses.push(message);
       const waiter = pending.get(message.id);
       if (!waiter) continue;
