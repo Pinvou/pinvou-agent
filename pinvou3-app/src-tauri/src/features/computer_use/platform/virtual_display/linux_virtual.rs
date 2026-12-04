@@ -457,6 +457,106 @@ pub(crate) struct VirtualX11Backend {
     warnings: Vec<String>,
     /// Request-scoped cancel flag (see the trait docs).
     cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// Bounded ownership for the surviving-descendant stderr drain workers
+    /// (round-7 review P2x2): a handed-off app that outlives its launcher
+    /// keeps writing diagnostics to the app's stderr pipe, so the reader is
+    /// retained in an OWNED worker instead of being dropped at leader exit
+    /// (a dropped read end would kill the app's next write with SIGPIPE) or
+    /// left detached (an early-exiting launcher's quiet successor would
+    /// otherwise retain a thread and a pipe that Stop never sees). The
+    /// registry is pruned of finished workers on every push, Stop cancels
+    /// and joins it, and Drop cancels without joining (teardown must not
+    /// block on an app that is still running).
+    stderr_drains: Arc<std::sync::Mutex<Vec<StderrDrain>>>,
+}
+
+/// One owned stderr drain worker plus its cancellation flag. See
+/// [`VirtualX11Backend::stderr_drains`].
+struct StderrDrain {
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl StderrDrain {
+    fn is_finished(&self) -> bool {
+        self.worker
+            .as_ref()
+            .is_some_and(|worker| worker.is_finished())
+    }
+}
+
+/// Lock the drain registry, surviving a poisoned mutex (the worker body
+/// performs reads only; a poisoned registry still needs prune/push/join to
+/// keep its ownership contract).
+fn lock_stderr_drains(
+    drains: &std::sync::Mutex<Vec<StderrDrain>>,
+) -> std::sync::MutexGuard<'_, Vec<StderrDrain>> {
+    drains
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Prune finished workers and record a new one. Repeated opens must not
+/// accumulate finished handles: every push first drops the workers whose
+/// thread has already exited (their pipe hit EOF), so the registry holds at
+/// most the still-writing survivors.
+fn record_stderr_drain(drains: &std::sync::Mutex<Vec<StderrDrain>>, drain: StderrDrain) {
+    let mut guards = lock_stderr_drains(drains);
+    guards.retain(|existing| !existing.is_finished());
+    guards.push(drain);
+}
+
+/// Cancel every drain worker and join it. Each worker checks the flag
+/// between bounded passes, so the join completes within one pass of the
+/// flag (never an unbounded wait).
+fn cancel_and_join_stderr_drains(drains: &std::sync::Mutex<Vec<StderrDrain>>) {
+    let mut guards = lock_stderr_drains(drains);
+    for drain in guards.iter() {
+        drain
+            .cancel
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    for mut drain in guards.drain(..) {
+        if let Some(worker) = drain.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+/// Cancel every drain worker without joining. Drop must stay
+/// non-blocking: a handed-off app may legitimately outlive the backend, so
+/// the workers are only told to stop (their next pass check ends them) and
+/// the handles are dropped detached.
+fn cancel_stderr_drains_without_join(drains: &std::sync::Mutex<Vec<StderrDrain>>) {
+    let mut guards = lock_stderr_drains(drains);
+    for drain in guards.iter() {
+        drain
+            .cancel
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    guards.clear();
+}
+
+/// Spawn the owned bounded drain worker for one app's stderr pipe.
+/// Non-blocking fd + [`drain_stderr_bounded`]: the pipe is drained (a
+/// surviving writer never sees a closed read end) until every writer is
+/// gone (EOF), Stop cancels the worker, or the pass budget throttles the
+/// loop.
+fn spawn_stderr_drain_worker(
+    mut stderr: Option<ChildStderr>,
+) -> std::io::Result<(
+    Arc<std::sync::atomic::AtomicBool>,
+    std::thread::JoinHandle<()>,
+)> {
+    if let Some(stderr) = stderr.as_mut() {
+        set_fd_nonblocking(stderr.as_raw_fd());
+    }
+    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = Arc::clone(&cancel);
+    let worker = std::thread::Builder::new()
+        .name("cu-vd-app-stderr".to_string())
+        .spawn(move || drain_stderr_bounded(&mut stderr, &flag))?;
+    Ok((cancel, worker))
 }
 
 impl VirtualX11Backend {
@@ -502,6 +602,7 @@ impl VirtualX11Backend {
             children: Vec::new(),
             warnings: Vec::new(),
             cancel: None,
+            stderr_drains: Arc::new(std::sync::Mutex::new(Vec::new())),
         };
         backend.spawn_stack()?;
         Ok(backend)
@@ -1030,7 +1131,7 @@ impl VirtualX11Backend {
     }
 
     /// Write the 0600 Xauthority file for `number` ("" = placeholder).
-    fn write_xauthority(&self, number: &str) -> Result<(), ComputerUseError> {
+    fn write_xauthority(&mut self, number: &str) -> Result<(), ComputerUseError> {
         let entry = build_xauthority_entry(
             FAMILY_LOCAL,
             self.hostname.as_bytes(),
@@ -1038,18 +1139,15 @@ impl VirtualX11Backend {
             AUTH_PROTOCOL_NAME,
             &self.cookie,
         );
-        // Same primitive as the pidfile (tmp+fsync+rename, 0600 by
-        // construction): the secret-bearing file never carries a
-        // creation-mode window, and the rewrite with the real display
-        // number cannot leave a truncated auth DB for a server that loads
-        // `-auth` while the placeholder entry is being replaced.
-        crate::platform::filesystem::atomic_write_private(&self.auth_path, &entry).map_err(
-            |error| {
-                ComputerUseError::failed(format!(
-                    "cannot write the virtual display Xauthority file: {error}"
-                ))
-            },
-        )
+        let (auth_path, authority_relocated) = write_xauthority_with_fallback(
+            &self.auth_path,
+            self.authority_relocated,
+            &self.session_dir,
+            &entry,
+        )?;
+        self.auth_path = auth_path;
+        self.authority_relocated = authority_relocated;
+        Ok(())
     }
 
     /// One x11rb connection to the virtual display with our cookie. Fresh
@@ -1350,6 +1448,11 @@ impl Drop for VirtualX11Backend {
         // every kill is attempted — a crash mid-teardown must leave the
         // pidfile behind so sweep_orphans can finish the job.
         self.kill_recorded_processes();
+        // Round-7 review P2: cancel the diagnostic drain workers without
+        // joining — a handed-off app may legitimately outlive the backend,
+        // so teardown must not block on it; the workers end at their next
+        // cancellation check and their handles are dropped detached.
+        cancel_stderr_drains_without_join(&self.stderr_drains);
         // A cookie relocated out of the session dir is ours alone to
         // remove; the dir removal below covers the in-dir one. If that
         // removal FAILS, keep the pidfile (inside the session dir) — same
@@ -1870,6 +1973,46 @@ fn read_display_number(mut stream: &UnixStream) -> Result<u16, ComputerUseError>
 /// back to the private in-session path (the probe writes the same
 /// placeholder entry the spawn writes first, so the success path is the
 /// normal flow; the failure path leaves nothing behind).
+/// Writes one Xauthority entry at the preferred (possibly relocated) path;
+/// when that write fails and the cookie WAS relocated, retries at the
+/// private session path and reports the final `(path, relocated)` state so
+/// the caller can keep its authority state consistent. (Round-7 review P2:
+/// the relocation's filesystem can fail AFTER the creation-time probe
+/// succeeded — a runtime tmpfs filling up, quota — while the private
+/// session dir stays writable; the display must fall back instead of
+/// failing ordinary non-Snap app startup, and lazy restarts must keep the
+/// fallback available through the same helper.)
+fn write_xauthority_with_fallback(
+    preferred: &Path,
+    authority_relocated: bool,
+    session_dir: &Path,
+    entry: &[u8],
+) -> Result<(PathBuf, bool), ComputerUseError> {
+    match crate::platform::filesystem::atomic_write_private(preferred, entry) {
+        Ok(()) => Ok((preferred.to_path_buf(), authority_relocated)),
+        Err(preferred_error) if authority_relocated => {
+            let in_dir = session_dir.join(AUTHORITY_FILE_NAME);
+            crate::platform::filesystem::atomic_write_private(&in_dir, entry).map_err(
+                |fallback_error| {
+                    ComputerUseError::failed(format!(
+                        "cannot write the virtual display Xauthority file: preferred \
+                         {preferred_error}; session fallback {fallback_error}"
+                    ))
+                },
+            )?;
+            log::warn!(
+                "[computer_use] virtual display: relocated cookie write failed \
+                 ({preferred_error}); the display cookie falls back to {}",
+                in_dir.display()
+            );
+            Ok((in_dir, false))
+        }
+        Err(error) => Err(ComputerUseError::failed(format!(
+            "cannot write the virtual display Xauthority file: {error}"
+        ))),
+    }
+}
+
 fn resolve_authority_path(session_dir: &Path, hostname: &str, cookie: &[u8]) -> (PathBuf, bool) {
     let in_dir = session_dir.join(AUTHORITY_FILE_NAME);
     let relocated = authority_file_path(session_dir);
@@ -2391,6 +2534,12 @@ impl ComputerUseBackend for VirtualX11Backend {
     fn release_os_grant(&mut self) -> Result<(), ComputerUseError> {
         let children = std::mem::take(&mut self.children);
         let killed = kill_verified_children(&children);
+        // Round-7 review P2: own the diagnostic drain workers at Stop too —
+        // an early-exiting launcher's quiet successor (or a handed-off app
+        // whose leader was reaped) otherwise keeps a detached drain thread
+        // and pipe alive across Stop. Each worker exits within one bounded
+        // pass of the flag, so the join below never waits unboundedly.
+        cancel_and_join_stderr_drains(&self.stderr_drains);
         // Empty the recorded list in the pidfile: the pids are dead by our
         // own hand, so a crash sweep must never consider them (pid recycling).
         self.write_pidfile_warn();
@@ -2512,20 +2661,34 @@ impl ComputerUseBackend for VirtualX11Backend {
             self.warnings.push(early_exit_note(elapsed, status, &tail));
             if stderr.is_some() {
                 // A lingering writer still holds the other end: keep the
-                // pipe drained for as long as it lives.
-                if let Err(error) = std::thread::Builder::new()
-                    .name("cu-vd-app-stderr".to_string())
-                    .spawn(move || drain_stderr_to_eof(stderr))
-                {
-                    // The failed spawn dropped the closure, and with it the
-                    // read end: the straggler gets EPIPE on its next write.
-                    // Its parent — the app that was opened — is gone already,
-                    // so nothing that was launched for the model is lost.
-                    log::warn!(
-                        "[computer_use] virtual display: cannot spawn the open_app stderr \
-                         drain thread ({error}); a process that inherited the exited app's \
-                         stderr will fail on its next write to it"
-                    );
+                // pipe drained for as long as it lives — inside an OWNED
+                // worker now (round-7 review P2): the early branch returns
+                // without record_child, so an unowned worker here would sit
+                // outside both Stop and the live-app accounting; the
+                // registry gives the diagnostics bounded ownership across
+                // repeated opens (finished workers are pruned on every
+                // push) and Stop (cancel + join).
+                match spawn_stderr_drain_worker(stderr.take()) {
+                    Ok((cancel, worker)) => {
+                        record_stderr_drain(
+                            &self.stderr_drains,
+                            StderrDrain {
+                                cancel,
+                                worker: Some(worker),
+                            },
+                        );
+                    }
+                    Err(error) => {
+                        // The failed spawn dropped the closure, and with it the
+                        // read end: the straggler gets EPIPE on its next write.
+                        // Its parent — the app that was opened — is gone already,
+                        // so nothing that was launched for the model is lost.
+                        log::warn!(
+                            "[computer_use] virtual display: cannot spawn the open_app stderr \
+                             drain thread ({error}); a process that inherited the exited app's \
+                             stderr will fail on its next write to it"
+                        );
+                    }
                 }
             }
             return Ok(pid);
@@ -2538,9 +2701,10 @@ impl ComputerUseBackend for VirtualX11Backend {
         // the app's stderr until every writer is gone.
         self.record_child(program, pid, starttime);
         let mut killed_by_fallback = false;
+        let stderr_drains = Arc::clone(&self.stderr_drains);
         if let Err(error) = std::thread::Builder::new()
             .name("cu-vd-app-reaper".to_string())
-            .spawn(move || reap_and_drain(child, stderr))
+            .spawn(move || reap_and_drain(child, stderr, stderr_drains))
         {
             // Thread-spawn failure dropped the closure that owned the Child
             // handle: without this fallback the app pid lingers as an
@@ -2604,14 +2768,32 @@ impl ComputerUseBackend for VirtualX11Backend {
     }
 }
 
-/// Blocking read-and-discard on the app's stderr until every writer is
-/// gone (EOF). Owned by the reaper thread (or the drain-only thread of an
-/// app that exited early while something it spawned kept the fd).
-fn drain_stderr_to_eof(mut stderr: Option<ChildStderr>) {
-    if let Some(stderr) = stderr.as_mut() {
-        set_fd_blocking(stderr.as_raw_fd());
-        let mut sink = [0u8; 4096];
-        while matches!(stderr.read(&mut sink), Ok(read) if read > 0) {}
+/// Bounded-poll read-and-discard on the app's stderr until every writer is
+/// gone (EOF) or `cancel` fires. Owned by the backend's drain registry (the
+/// early-exit handoff and the post-reap handoff alike): EOF releases the
+/// worker on its own, Stop's cancellation ends it within one bounded pass,
+/// and [`drain_available`]'s per-pass chunk budget keeps a fast writer from
+/// starving the cancellation check. Generic over the reader so the pass
+/// semantics stay unit-testable without a real `ChildStderr`.
+fn drain_stderr_bounded<R: std::io::Read>(
+    mut stderr: Option<R>,
+    cancel: &std::sync::atomic::AtomicBool,
+) {
+    let mut sink = Vec::new();
+    loop {
+        // Stop's cancellation ends the worker between passes (and the
+        // cancellable pass ends early between chunks, so a slow writer
+        // cannot stretch one pass past Stop's bounded join). EOF or hard
+        // error: no writer can produce more bytes, the worker is done on
+        // its own. "Still open" keeps it polling (and draining) until the
+        // writers finish.
+        if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        if !drain_available_cancellable(&mut stderr, &mut sink, Some(cancel)) {
+            return;
+        }
+        std::thread::sleep(OPEN_WATCH_POLL);
     }
 }
 
@@ -2624,9 +2806,21 @@ fn drain_stderr_to_eof(mut stderr: Option<ChildStderr>) {
 /// cap and Stop skip an already-exited leader). Polling reaps the leader as
 /// soon as it exits regardless of who holds the fd; the bounded passes keep
 /// the pipe from filling the worker's time. The retained-tail cap bounds
-/// memory; once the leader is reaped the thread ends and drops our read
-/// end (a descendant's next write gets the standard dead-reader signal).
-fn reap_and_drain(mut child: Child, mut stderr: Option<ChildStderr>) {
+/// memory.
+/// Round-7 review (zhuowp P2 + J P2, the SIGPIPE handoff): leader exit must
+/// NOT retract the read end — an ordinary GUI launcher can survive the
+/// startup watch, hand stderr on to the real application, and exit, and the
+/// app's next diagnostic write to a closed read end terminates it with
+/// SIGPIPE. After the leader is reaped the reader moves into an OWNED
+/// bounded drain worker (the backend's registry): the surviving writer
+/// keeps a safe sink until every writer is gone (EOF) or Stop cancels the
+/// worker, and the pipe/thread resources stay bounded and joined by Stop
+/// instead of dangling detached.
+fn reap_and_drain(
+    mut child: Child,
+    mut stderr: Option<ChildStderr>,
+    drains: Arc<std::sync::Mutex<Vec<StderrDrain>>>,
+) {
     if let Some(stderr) = stderr.as_mut() {
         set_fd_nonblocking(stderr.as_raw_fd());
     }
@@ -2641,6 +2835,30 @@ fn reap_and_drain(mut child: Child, mut stderr: Option<ChildStderr>) {
         std::thread::sleep(OPEN_WATCH_POLL);
     }
     let _ = child.wait();
+    if stderr.is_some() {
+        match spawn_stderr_drain_worker(stderr) {
+            Ok((cancel, worker)) => {
+                record_stderr_drain(
+                    &drains,
+                    StderrDrain {
+                        cancel,
+                        worker: Some(worker),
+                    },
+                );
+            }
+            Err(error) => {
+                // The failed spawn dropped the closure, and with it the
+                // read end: the straggler gets EPIPE on its next write.
+                // Its parent — the app that was opened — is reaped already,
+                // so nothing that was launched for the model is lost.
+                log::warn!(
+                    "[computer_use] virtual display: cannot spawn the post-reap stderr \
+                     drain worker ({error}); a process that inherited the exited app's \
+                     stderr will fail on its next write to it"
+                );
+            }
+        }
+    }
 }
 
 /// Read whatever the app's stderr holds right now into `tail` (kept to the
@@ -2648,6 +2866,19 @@ fn reap_and_drain(mut child: Child, mut stderr: Option<ChildStderr>) {
 /// open: at EOF and on a hard error alike the reader is dropped, since
 /// neither will ever yield more bytes.
 fn drain_available<R: std::io::Read>(stderr: &mut Option<R>, tail: &mut Vec<u8>) -> bool {
+    drain_available_cancellable(stderr, tail, None)
+}
+
+/// Cancellation-aware variant: an OWNED drain worker (round-7 review P2)
+/// checks its Stop flag between chunks, so a slow writer cannot stretch one
+/// budgeted pass (up to DRAIN_PASS_MAX_CHUNKS reads at the writer's own
+/// cadence) past Stop's bounded join. The reaper/launch paths pass `None`
+/// and keep the plain per-pass budget semantics.
+fn drain_available_cancellable<R: std::io::Read>(
+    stderr: &mut Option<R>,
+    tail: &mut Vec<u8>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> bool {
     let Some(reader) = stderr else {
         return false;
     };
@@ -2660,6 +2891,11 @@ fn drain_available<R: std::io::Read>(stderr: &mut Option<R>, tail: &mut Vec<u8>)
     // reader: the next poll (or the reaper) continues from there.
     let mut chunks = 0usize;
     loop {
+        if let Some(cancel) = cancel {
+            if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                return true;
+            }
+        }
         match reader.read(&mut buf) {
             Ok(0) => break,
             Ok(read) => {
@@ -2691,18 +2927,6 @@ fn set_fd_nonblocking(fd: std::os::unix::io::RawFd) {
         let flags = libc::fcntl(fd, libc::F_GETFL);
         if flags != -1 {
             let _ = libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
-        }
-    }
-}
-
-/// The inverse of [`set_fd_nonblocking`], for the reaper's blocking
-/// read-to-EOF.
-fn set_fd_blocking(fd: std::os::unix::io::RawFd) {
-    // SAFETY: as in set_fd_nonblocking; the draining thread owns the fd.
-    unsafe {
-        let flags = libc::fcntl(fd, libc::F_GETFL);
-        if flags != -1 {
-            let _ = libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK);
         }
     }
 }
@@ -7034,5 +7258,254 @@ mod open_launch_tests {
         drain_available(&mut reader, &mut tail);
         assert_eq!(tail.len(), OPEN_STDERR_TAIL_BYTES);
         assert!(tail.ends_with(b"tail"));
+    }
+
+    /// Endless producer for the cancellation fixture: every pass reports
+    /// "pipe still open", so only the flag can end the worker.
+    struct EndlessWriter;
+    impl std::io::Read for EndlessWriter {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            for byte in buf.iter_mut() {
+                *byte = b'x';
+            }
+            Ok(buf.len())
+        }
+    }
+
+    /// One-shot producer for the EOF fixture.
+    struct ExhaustedWriter;
+    impl std::io::Read for ExhaustedWriter {
+        fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+            Ok(0)
+        }
+    }
+
+    #[test]
+    fn drain_stderr_bounded_ends_at_eof_without_waiting_for_a_writer() {
+        // Round-7 review P2: EOF (every writer gone) is the worker's own
+        // natural end — it must not park on a closed pipe.
+        let mut reader = Some(ExhaustedWriter);
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        drain_stderr_bounded(&mut reader, &cancel);
+        // A return (rather than an infinite loop) IS the assertion; also
+        // check the reader was consumed to the point drain_available closed
+        // it.
+        assert!(reader.is_none(), "EOF drops the reader");
+    }
+
+    #[test]
+    fn drain_stderr_bounded_honours_cancellation_with_a_live_writer() {
+        // Round-7 review P2: Stop's cancellation must end the worker even
+        // while a surviving writer keeps the pipe open — bounded passes +
+        // the flag check, never an unbounded wait.
+        let mut reader = Some(EndlessWriter);
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stopper = Arc::clone(&cancel);
+        let stopper_thread = std::thread::spawn(move || {
+            std::thread::sleep(OPEN_WATCH_POLL * 2);
+            stopper.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        let started = std::time::Instant::now();
+        drain_stderr_bounded(&mut reader, &cancel);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "the cancellation check must end the worker promptly"
+        );
+        stopper_thread.join().expect("stopper thread");
+    }
+
+    #[test]
+    fn record_stderr_drain_prunes_finished_workers_on_every_push() {
+        // Round-7 review P2: repeated opens (early handoffs, post-reap
+        // handoffs) must not accumulate finished worker handles — every
+        // push first drops the workers whose thread already exited, so the
+        // registry holds at most the still-writing survivors.
+        let drains = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let finished = {
+            let worker = std::thread::Builder::new()
+                .spawn(|| {})
+                .expect("test worker");
+            std::thread::sleep(OPEN_WATCH_POLL * 2);
+            StderrDrain {
+                cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                worker: Some(worker),
+            }
+        };
+        record_stderr_drain(&drains, finished);
+        let running_cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker_cancel = Arc::clone(&running_cancel);
+        let running_worker = std::thread::Builder::new()
+            .spawn(move || {
+                while !worker_cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                    std::thread::sleep(OPEN_WATCH_POLL);
+                }
+            })
+            .expect("test worker");
+        record_stderr_drain(
+            &drains,
+            StderrDrain {
+                cancel: Arc::clone(&running_cancel),
+                worker: Some(running_worker),
+            },
+        );
+        // A finished worker pushes the prune again.
+        let another_finished = {
+            let worker = std::thread::Builder::new()
+                .spawn(|| {})
+                .expect("test worker");
+            std::thread::sleep(OPEN_WATCH_POLL * 2);
+            StderrDrain {
+                cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                worker: Some(worker),
+            }
+        };
+        record_stderr_drain(&drains, another_finished);
+        {
+            let guards = lock_stderr_drains(&drains);
+            assert_eq!(
+                guards.len(),
+                1,
+                "finished workers are pruned; only the still-running survivor stays"
+            );
+            assert!(!guards[0].is_finished(), "the running worker is kept");
+        }
+        cancel_and_join_stderr_drains(&drains);
+        assert!(
+            lock_stderr_drains(&drains).is_empty(),
+            "Stop drains the registry"
+        );
+        running_cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[test]
+    fn cancel_and_join_stderr_drains_ends_running_workers_promptly() {
+        // Round-7 review P2: Stop owns the workers — cancel + join must
+        // complete within a bounded window even though a writer would keep
+        // the pipe open forever.
+        let drains = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker_cancel = Arc::clone(&cancel);
+        let worker = std::thread::Builder::new()
+            .spawn(move || {
+                // Simulates an always-open writer: only the flag can end it.
+                while !worker_cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                    std::thread::sleep(OPEN_WATCH_POLL);
+                }
+            })
+            .expect("test worker");
+        record_stderr_drain(
+            &drains,
+            StderrDrain {
+                cancel: Arc::clone(&cancel),
+                worker: Some(worker),
+            },
+        );
+        let started = std::time::Instant::now();
+        cancel_and_join_stderr_drains(&drains);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "cancel+join completes within one pass of the flag"
+        );
+        assert!(lock_stderr_drains(&drains).is_empty());
+        cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[test]
+    fn write_xauthority_with_fallback_moves_the_cookie_home_when_the_relocated_store_fails_later() {
+        // Round-7 review P2: the relocated store can fail AFTER the
+        // creation-time probe succeeded (runtime tmpfs fills up, quota); a
+        // later write must fall back to the private session file and flip
+        // the authority state, not fail the display.
+        let session = tempfile::Builder::new()
+            .prefix("vd-auth-fallback-session-")
+            .tempdir()
+            .expect("session tempdir");
+        let runtime = tempfile::Builder::new()
+            .prefix("vd-auth-fallback-runtime-")
+            .tempdir()
+            .expect("runtime tempdir");
+        let relocated = runtime.path().join("vd-cookie-fixture");
+        let entry_a = b"entry-a".to_vec();
+        let entry_b = b"entry-b".to_vec();
+
+        // Creation-time probe equivalent: the relocated write succeeds.
+        let (path, still_relocated) =
+            write_xauthority_with_fallback(&relocated, true, session.path(), &entry_a)
+                .expect("the preferred write succeeds while the store is healthy");
+        assert_eq!(path, relocated);
+        assert!(still_relocated);
+        assert_eq!(std::fs::read(&relocated).expect("relocated bytes"), entry_a);
+
+        // The store goes unhealthy later (read-only runtime dir: the atomic
+        // write's temp file cannot be created there).
+        let mut permissions = std::fs::metadata(runtime.path()).unwrap().permissions();
+        permissions.set_mode(0o500);
+        std::fs::set_permissions(runtime.path(), permissions).expect("read-only runtime dir");
+
+        let (path, still_relocated) =
+            write_xauthority_with_fallback(&relocated, true, session.path(), &entry_b)
+                .expect("the session fallback keeps the display alive");
+        let in_dir = session.path().join(AUTHORITY_FILE_NAME);
+        assert_eq!(path, in_dir, "the final authority path is the session file");
+        assert!(!still_relocated, "the relocation flag flips with the home");
+        assert_eq!(
+            std::fs::read(&in_dir).expect("session bytes"),
+            entry_b,
+            "the session file carries the newest entry"
+        );
+        // The server already loaded its entry from the relocated file; that
+        // file is left as-is (never truncated by the fallback).
+        assert_eq!(std::fs::read(&relocated).expect("relocated bytes"), entry_a);
+
+        // Restore the mode so the tempdir cleanup can remove the dir.
+        let mut permissions = std::fs::metadata(runtime.path()).unwrap().permissions();
+        permissions.set_mode(0o700);
+        std::fs::set_permissions(runtime.path(), permissions).expect("restore runtime dir");
+    }
+
+    #[test]
+    fn write_xauthority_with_fallback_stays_put_while_the_preferred_store_is_healthy() {
+        let session = tempfile::Builder::new()
+            .prefix("vd-auth-stay-session-")
+            .tempdir()
+            .expect("session tempdir");
+        let runtime = tempfile::Builder::new()
+            .prefix("vd-auth-stay-runtime-")
+            .tempdir()
+            .expect("runtime tempdir");
+        let relocated = runtime.path().join("vd-cookie-fixture");
+        let entry = b"entry".to_vec();
+        let (path, still_relocated) =
+            write_xauthority_with_fallback(&relocated, true, session.path(), &entry)
+                .expect("healthy store keeps the relocation");
+        assert_eq!(path, relocated);
+        assert!(still_relocated);
+        assert!(
+            !session.path().join(AUTHORITY_FILE_NAME).exists(),
+            "no session copy is written while the preferred store works"
+        );
+    }
+
+    #[test]
+    fn write_xauthority_with_fallback_stays_fatal_when_nothing_is_relocated() {
+        // Round-7 review P2, control: the fallback exists only for the
+        // optional relocation — an in-session write failure must stay fatal.
+        let session = tempfile::Builder::new()
+            .prefix("vd-auth-fatal-session-")
+            .tempdir()
+            .expect("session tempdir");
+        let in_dir = session.path().join(AUTHORITY_FILE_NAME);
+        let entry = b"entry".to_vec();
+        let mut permissions = std::fs::metadata(session.path()).unwrap().permissions();
+        permissions.set_mode(0o500);
+        std::fs::set_permissions(session.path(), permissions).expect("read-only session dir");
+        let outcome = write_xauthority_with_fallback(&in_dir, false, session.path(), &entry);
+        let mut permissions = std::fs::metadata(session.path()).unwrap().permissions();
+        permissions.set_mode(0o700);
+        std::fs::set_permissions(session.path(), permissions).expect("restore session dir");
+        assert!(
+            outcome.is_err(),
+            "an in-session failure without relocation stays fatal"
+        );
     }
 }
