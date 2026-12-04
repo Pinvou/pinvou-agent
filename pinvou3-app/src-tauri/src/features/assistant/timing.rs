@@ -601,7 +601,7 @@ fn finish_turn_internal(
     >,
     #[cfg(any(feature = "benchmark-hooks", test))] include_observation: bool,
 ) {
-    let active_turn = claim_turn_tail(session_id, None, None);
+    let active_turn = claim_turn_tail(session_id, None, None, false);
     let Some(active_turn) = active_turn else {
         return;
     };
@@ -641,6 +641,14 @@ fn claim_turn_tail(
     session_id: &str,
     submission_id: Option<&str>,
     epoch: Option<u64>,
+    // round-4 m-22/F1：true 时即便完全没有身份信号也只允许摘「完全未绑定」
+    // 的队尾。事件终态(finish_turn_by_event)在自主轮次上令牌为 None,但那
+    // 不等于会话级收口——它自己的登记就是未绑定的,绑定了 epoch/令牌的队尾
+    // 一定属于别的轮次,摘掉会把自主轮的终态记到用户轮登记上(指控 3 的
+    // 文档承诺只对显式身份未命中的臂生效,身份缺位的臂此前绕过了它)。
+    // 仅会话级收口(finish_turn_with_observation,无任何信号的兜底路径)
+    // 保留无条件队尾。
+    unbound_tail_only: bool,
 ) -> Option<ActiveTurnTiming> {
     active_turns().lock().ok().and_then(|mut map| {
         let queue = map.get_mut(session_id)?;
@@ -654,12 +662,12 @@ fn claim_turn_tail(
                 epoch.and_then(|epoch| queue.iter().rposition(|turn| turn.epoch == Some(epoch)))
             });
         let index = explicit.or_else(|| {
-            if submission_id.is_none() && epoch.is_none() {
+            if submission_id.is_none() && epoch.is_none() && !unbound_tail_only {
                 return queue.len().checked_sub(1);
             }
-            // 明确身份未命中:队尾若自带任何身份绑定,可证明属于别的轮次,
-            // 保留给其自身收口路径;完全未绑定的队尾是本次认领唯一可能的
-            // 目标,也是它唯一的收口机会(见函数级注释)。
+            // 明确身份未命中(或 unbound_tail_only):队尾若自带任何身份绑定,
+            // 可证明属于别的轮次,保留给其自身收口路径;完全未绑定的队尾是
+            // 本次认领唯一可能的目标,也是它唯一的收口机会(见函数级注释)。
             queue.len().checked_sub(1).filter(|index| {
                 let tail = &queue[*index];
                 tail.epoch.is_none() && tail.submission_id.is_none()
@@ -679,6 +687,9 @@ fn claim_turn_tail(
 /// (`bind_turn_submission_for_epoch`)的登记,弃用令牌退回按队尾选择会把
 /// 拒绝落到另一条登记上。令牌未命中时保留 `claim_turn_tail` 的既有守卫
 /// (携带身份的队尾让给其自身收口路径,完全未绑定的队尾照常收走)。
+/// 自主轮次(令牌 None)同理按 `unbound_tail_only=true` 只摘完全未绑定的
+/// 队尾——事件终态不是会话级收口,绑定过的队尾属于别的轮次,不得被无信号
+/// 的终态顺路收走(round-4 m-22/F1);自主轮自己的登记从不绑定,仍由此收口。
 pub fn finish_turn_by_event(
     session_id: &str,
     submission_id: Option<&str>,
@@ -687,7 +698,7 @@ pub fn finish_turn_by_event(
     usage: Option<TurnUsage>,
 ) {
     let submission_id = submission_id.filter(|id| !id.is_empty());
-    let active_turn = claim_turn_tail(session_id, submission_id, None);
+    let active_turn = claim_turn_tail(session_id, submission_id, None, true);
     let Some(active_turn) = active_turn else {
         return;
     };
@@ -713,7 +724,7 @@ pub fn finish_turn_by_event(
 /// 的队尾是本次认领唯一可能的收口对象,照常收走(2026-11-26 review 指控 3
 /// 二轮)。
 pub fn finish_turn_by_epoch(session_id: &str, epoch: u64, status: &str, error: Option<&str>) {
-    let active_turn = claim_turn_tail(session_id, None, Some(epoch));
+    let active_turn = claim_turn_tail(session_id, None, Some(epoch), true);
     let Some(active_turn) = active_turn else {
         return;
     };
@@ -1090,13 +1101,16 @@ pub fn mark_live_open_turn(
                 && !closed.contains(event.turn_id.as_str())
         })
     };
-    let index = preferred_turn_id
-        .and_then(open_index_by_turn_id)
-        .or_else(|| {
-            events.iter().rposition(|event| {
-                event.event == "user_start" && !closed.contains(event.turn_id.as_str())
-            })
-        });
+    // 指控 6 的首选语义(round-4 m-22/F2)：preferred 命中即只标它；未命中
+    // (登记先于 user_start 落盘的微窗口，或该行写失败)不得回退「最后一条
+    // 开启行」——那正是 preferred 机制要击败的遮蔽规则，会把已作废的迟到
+    // 登记标成 live。preferred 缺席(None)的调用方保留旧回退。
+    let index = match preferred_turn_id {
+        Some(turn_id) => open_index_by_turn_id(turn_id),
+        None => events.iter().rposition(|event| {
+            event.event == "user_start" && !closed.contains(event.turn_id.as_str())
+        }),
+    };
     let Some(index) = index else {
         return;
     };
@@ -2593,6 +2607,35 @@ mod tests {
         assert!(events.is_empty(), "empty timeline must stay empty");
     }
 
+    /// round-4 m-22/F2：preferred 命中失败(registry-before-row 微窗口或该行
+    /// 写盘失败)时不得回退「最后一条开启行」——那正是 preferred 机制要击败
+    /// 的遮蔽规则，取消后立刻重发的场景会把已作废的迟到登记标成 live。
+    /// preferred 缺席(None)的旧调用方仍走回退。
+    #[test]
+    fn mark_live_open_turn_preferred_miss_does_not_fall_back_to_last_open_row() {
+        // preferred 的 user_start 行尚未落盘，只有上一条作废开启行在场：
+        // 什么都不标（等下一次读取，行落盘后自然命中 preferred）。
+        let mut events = vec![sample_event("t0", "user_start", 100)];
+        mark_live_open_turn(&mut events, &[in_flight("t1", Some(7))], Some("t1"));
+        assert!(
+            events.iter().all(|event| !event.live),
+            "a preferred miss must not shadow onto the stale open row"
+        );
+
+        // 对照：preferred 缺席时旧行为保留——最后一条开启行被标。
+        let mut events = vec![sample_event("t0", "user_start", 100)];
+        mark_live_open_turn(&mut events, &[in_flight("t0", Some(5))], None);
+        assert!(events[0].live, "None preferred keeps the legacy fallback");
+
+        // preferred 命中:行为不变——只标命中行。
+        let mut events = vec![
+            sample_event("t0", "user_start", 100),
+            sample_event("t1", "user_start", 300),
+        ];
+        mark_live_open_turn(&mut events, &[in_flight("t1", Some(7))], Some("t1"));
+        assert!(!events[0].live && events[1].live);
+    }
+
     /// 注册表侧的锚点链:`in_flight_turns` 快照带出各轮自己绑定的下标,
     /// 绑定按 timing id 命中,同会话叠了第二条登记时也各归各的轮次。
     #[test]
@@ -2981,6 +3024,68 @@ mod tests {
             !has_active_turn(sid),
             "the epoch-1 claim finishes the older entry"
         );
+
+        clear_session(sid);
+        let _ = std::fs::remove_dir_all(tmp);
+    }
+
+    /// round-4 m-22/F1：令牌缺位的事件终态(自主轮次)只允许摘完全未绑定的
+    /// 队尾。此前身份缺位臂无条件弹队尾——自启动轮的 TurnComplete 会把
+    /// 用户轮的绑定登记当成自己的终态收掉：用户轮丢 assistant_done/usage，
+    /// 渲染成 interrupted。绑定过的队尾属于别的轮次，必须留给其自身收口。
+    #[test]
+    fn event_terminal_without_token_spares_bound_tails() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let tmp = std::env::temp_dir().join(format!(
+            "pinvou3-timing-event-unbound-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        // SAFETY: ENV_LOCK serializes process environment changes in tests.
+        unsafe { std::env::set_var("PINVOU3_HOME", &tmp) };
+
+        let sid = "session-event-unbound-tail";
+        let user_turn = start_turn(sid);
+        assert!(bind_turn_epoch(sid, &user_turn, 42));
+
+        // 自主轮终态(令牌 None)：用户轮的绑定登记必须幸存,也不得产生终态行。
+        finish_turn_by_event(sid, None, "Completed", None, None);
+        assert!(
+            has_active_turn(sid),
+            "a token-less event terminal must not consume a bound tail"
+        );
+        assert!(
+            read_timeline(sid)
+                .unwrap()
+                .iter()
+                .all(|event| event.event != "assistant_done"),
+            "no terminal may be appended for another turn's registration"
+        );
+
+        // 对照:自主轮自己的登记(完全未绑定)仍被令牌缺位的终态照常收走。
+        let autonomous = start_turn(sid);
+        let _ = &autonomous;
+        finish_turn_by_event(sid, None, "Completed", None, None);
+        let timeline = read_timeline(sid).unwrap();
+        let done: Vec<_> = timeline
+            .iter()
+            .filter(|event| event.event == "assistant_done")
+            .collect();
+        assert_eq!(done.len(), 1, "only the autonomous turn gets a terminal");
+        assert_eq!(
+            done[0].turn_id, autonomous,
+            "the unbound tail is claimed by the token-less terminal"
+        );
+        assert!(
+            has_active_turn(sid),
+            "the bound user-turn registration must still be in flight"
+        );
+
+        // 用户轮仍由自己的 epoch 收口(时序换位也不受影响)。
+        finish_turn_by_epoch(sid, 42, "Completed", None);
+        assert!(!has_active_turn(sid));
 
         clear_session(sid);
         let _ = std::fs::remove_dir_all(tmp);

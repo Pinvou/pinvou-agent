@@ -269,18 +269,19 @@ test('auto-title contract: both bridges name the session from the stripped body 
   // session "## Referenced chats". Presence-only source pins let an
   // applied-but-discarded split result through (round-12 R3): this drives
   // the real persistMessagesFor and asserts the actual rename_session
-  // invoke. The body moved into the shared base (the dead/duplicated sweep
-  // merged the web↔tauri persist pair), so the behavioral half now runs
-  // that single real body (with its `.value` state cells) and the
-  // "both bridges" leg is pinned structurally: each lane file must forward
-  // its cluster to the shared body.
+  // invoke. The stale shared-body duplicate was deleted in the round-4
+  // review (its header had drifted from the tauri lane, which carried three
+  // hardening rounds the shared copy lacked), so the behavioral half now
+  // runs the live tauri lane body (with its `.value` state cells) and the
+  // "both bridges" leg is pinned structurally below: each lane file must
+  // keep its T4 body and consume the published parsers.
   const BODY = '把配色用到 PPT 里';
   const invokes = [];
   const runTitle = async (firstUserText) => {
     invokes.length = 0;
-    const sharedSource = readFileSync(
-      new URL('../src/shared/bridge-shared-helpers.js', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
-    const fn = extractNamedFunction(sharedSource, 'async function persistMessagesFor(sid)');
+    const laneSource = readFileSync(
+      new URL('../src/platform/tauri/bridge.js', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
+    const fn = extractNamedFunction(laneSource, 'async function persistMessagesFor(sid)');
     const state = {
       activeSessionId: 'sess-1',
       sessions: [{ id: 'sess-1', title: '新对话' }],

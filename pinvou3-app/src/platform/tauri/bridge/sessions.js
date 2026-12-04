@@ -279,37 +279,42 @@ function rollbackScheduledOpenActivation(snapshot) { return pinvouSharedtauriSes
     // 下载挂起期间后台回合可能已开始（busy 置位、直播流写入中）：此时用磁盘
     // 快照 hydrate 会截断正在流式生成的内容，必须复检后放弃（审计）。
     if (buf.busy || buf.remoteTurnActive) return;
-    // 最后一次等待后的写入资格验收 + 一次提交完整快照(2026-11-28 review
-    // P2 批8:半成品发布与时间线退回):此前正文先 hydrate、展示先清空,再
-    // 逐个 await 辅助读取——窗口内前台快路径会把「有正文、无时间线」的
-    // 半成品缓存收进工作集,回调随后又把读取起点的旧 turnTimeline 盖到直播
-    // 状态上(已显示 Completed 的一轮退回运行中);原围栏只挡首次写入前的
-    // 迟到,挡不住写入后的辅助读取窗口。现在辅助读取全部提前取齐,最后
-    // 一次 await 之后才正式验收写入资格,并把 hydrate、辅助数据、时间线、
-    // 展示重建、loadedFromDisk 收进一段无 await 的同步提交——半成品窗口
-    // 不复存在;辅助读取在途期间转前台/开轮/被新读取取代的,此刻 hydrate
-    // 仍未发生,放弃即无痕。辅助读取窗口内后台回合已收尾的(正文计数已
-    // 不落后磁盘快照),按首读早退同一口径跳过 hydration,不用旧快照截断
-    // 直播状态。
-    const committedMessages = saved && Array.isArray(saved.messages) ? saved.messages : [];
-    const committedMetadataCount = saved && saved.metadata ? Number(saved.metadata.message_count || 0) : 0;
-    const committedCount = Math.max(Number.isFinite(committedMetadataCount) ? committedMetadataCount : 0, committedMessages.length);
+    // 写入资格验收 + 一次提交完整快照(2026-11-28 review P2 批8:半成品发布与
+    // 时间线退回;2026-12-04 round-4 M-A:hydrate 必须发生在验收之后)。此前
+    // 正文先 hydrate(chatItems 清空、messages 换成磁盘快照)、再逐个 await
+    // 辅助读取——辅助窗口内后台回合开轮会触发最终验收放弃,但 hydrate 已经
+    // 落进 buf:半 hydrated 缓冲(messages 有正文、chatItems 为空、
+    // loadedFromDisk=false)被 switchToSession 快路径按 messages 判定可用收进
+    // 工作集,历史从此不再重建;后续 ensureSessionBufferLoaded 又命中计数早退,
+    // 永久跳过慢路径自愈——「放弃即无痕」不成立。现在辅助读取全部提前取齐进
+    // 局部变量,最后一次 await 之后才正式验收写入资格,并把 hydrate、辅助
+    // 数据、时间线、展示重建、loadedFromDisk 收进一段无 await 的同步提交:
+    // 辅助读取在途期间转前台/开轮/被新读取取代的,此刻 hydrate 仍未发生,
+    // 放弃即真无痕。辅助读取窗口内后台回合已收尾的(正文计数已不落后磁盘
+    // 快照),按首读早退同一口径跳过 hydration 并置 loadedFromDisk,不用旧
+    // 快照截断直播状态。
+    if (loadSeq !== buf.backgroundLoadSeq || sid === state.activeSessionId) return;
+    const auxPersonaEvents = await loadPersonaEventsForSession(sid);
+    const auxPinvouReviews = await loadPinvouReviewsForSession(sid);
+    const auxPinvouSceneEvents = await syncPinvouSceneEventsForSession(sid);
+    const auxSteeredMessages = await syncSteeredMessagesForSession(sid);
+    let auxTurnTimeline = [];
+    try { auxTurnTimeline = await invoke("get_session_timeline", { sessionId: sid }) || []; } catch { auxTurnTimeline = []; }
+    // 最后一次 await 之后的正式验收：超窗口的旧结果不得落盘或置 loadedFromDisk。
     if (buf.busy || buf.remoteTurnActive) return;
-    if (buf.messages.length && committedCount <= buf.messages.length) {
+    if (buf.messages.length && savedCount <= buf.messages.length) {
       if (loadSeq === buf.backgroundLoadSeq) buf.loadedFromDisk = true;
       return;
     }
     if (loadSeq !== buf.backgroundLoadSeq || sid === state.activeSessionId) return;
+    // 同步提交段：以下到 loadedFromDisk 之间不得插入任何 await。
     hydrateWorkingSetFromSaved(buf, saved);
-    buf.personaEvents = await loadPersonaEventsForSession(sid);
-    buf.pinvouReviews = await loadPinvouReviewsForSession(sid);
+    buf.personaEvents = auxPersonaEvents;
+    buf.pinvouReviews = auxPinvouReviews;
     raisePinvouSummonHighwater(buf.pinvouReviews); // 后台缓冲提交即验收抬底(r5 审 M1)
-    buf.pinvouSceneEvents = await syncPinvouSceneEventsForSession(sid);
-    buf.steeredMessages = await syncSteeredMessagesForSession(sid);
-    try { buf.turnTimeline = await invoke("get_session_timeline", { sessionId: sid }) || []; } catch { buf.turnTimeline = []; }
-    // 辅助读取在途期间转前台/开轮/被新读取取代的，此刻放弃即无痕：最后一次
-    // await 之后正式验收写入资格，超窗口的旧结果不得落盘或置 loadedFromDisk。
-    if (loadSeq !== buf.backgroundLoadSeq || sid === state.activeSessionId || buf.busy || buf.remoteTurnActive) return;
+    buf.pinvouSceneEvents = auxPinvouSceneEvents;
+    buf.steeredMessages = auxSteeredMessages;
+    buf.turnTimeline = auxTurnTimeline;
     // 手机可能在桌面仍停留草稿页/其他 session 时先唤醒这个后台 session。
     // 仅 hydrate messages 而把 chatItems 留空，会让后续 switchToSession 命中缓存快路径，
     // 不再 rerenderFromMessages，桌面便只看得到手机唤醒后的新内容，历史像是“丢了”。

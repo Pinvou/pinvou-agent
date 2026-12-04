@@ -807,6 +807,7 @@ const OutputLivePreview = ({ o, onOpen, outPreviewCache, runQueuedPreview, remem
       const [delColl, setDelColl] = useState(null); // 待删除知识集(二次确认),null=无
       const [confirmDoc, setConfirmDoc] = useState(null); // 待从知识库移除的文档,null=无
       const [removeDocError, setRemoveDocError] = useState('');
+      const [collError, setCollError] = useState(''); // 知识集创建/更新/删除失败提示(round-4 m-4)
       const [embedInfo, setEmbedInfo] = useState(kbCache.embedInfo);
       const [kbModel, setKbModel] = useState(kbCache.model); // embedding 模型部署状态(null=未知)
       const [kbCat, setKbCat] = useState('all'); // 知识库分类筛选 tab
@@ -986,21 +987,32 @@ const OutputLivePreview = ({ o, onOpen, outPreviewCache, runQueuedPreview, remem
       };
 
       // newColl 带 id=编辑(改名/改分类),否则新建。编辑时透传原 description(后端 UPDATE 会覆盖该列)。
+      // 创建/删除失败必须显式告警并停在原状态(round-4 m-4)：静默吞掉后关弹窗/清选中
+      // + 重载,失败与成功不可分辨——破坏性操作静默失败是最危险的交互。
       const createColl = async () => {
         if (!newColl || !newColl.name.trim()) return;
         const name = newColl.name.trim(), category = (newColl.category || '').trim() || null;
         try {
           if (newColl.id) {
             await invokeTauri('kb_collection_update', { id: newColl.id, name, category, description: newColl.description ?? null });
-            if (activeColl && activeColl.id === newColl.id) setActiveColl({ ...activeColl, name, category });
           } else {
             await invokeTauri('kb_collection_create', { name, category, description: null });
           }
-        } catch { /* no-op by design; see surrounding context */ }
-        setNewColl(null); loadColls();
+        } catch (error) {
+          setCollError(`${t.kbCollSaveFailed}: ${String((error && error.message) || error)}`);
+          return;
+        }
+        setCollError(''); setNewColl(null); loadColls();
+        if (newColl.id && activeColl && activeColl.id === newColl.id) setActiveColl({ ...activeColl, name, category });
       };
       const deleteColl = async (id) => {
-        try { await inv('kb_collection_delete', { id }); } catch { /* no-op by design; see surrounding context */ }
+        try {
+          await inv('kb_collection_delete', { id });
+        } catch (error) {
+          setCollError(`${t.kbCollDeleteFailed}: ${String((error && error.message) || error)}`);
+          return;
+        }
+        setCollError('');
         if (activeColl && activeColl.id === id) setActiveColl(null);
         loadColls();
       };
@@ -1044,6 +1056,7 @@ const OutputLivePreview = ({ o, onOpen, outPreviewCache, runQueuedPreview, remem
         if (!paths || !paths.length) return;
         if (singleCollectionShortcut) {
           if (colls.length === 1) { try { replaceIndexState(await inv('kb_collection_add_sources', { collectionId: colls[0].id, paths })); } catch { /* silently degrade */ } }
+          else { setAddToKb(paths); } // 0 或多个知识集：走「加入知识集」弹层选择目标（round-4 m-3：此前直接 return，选中的路径被静默丢弃）
           return;
         }
         try { replaceIndexState(await inv('kb_collection_add_sources', { collectionId, paths })); } catch { /* silently degrade */ }
@@ -1687,6 +1700,7 @@ const OutputLivePreview = ({ o, onOpen, outPreviewCache, runQueuedPreview, remem
                       );
                     })()}
                     {removeDocError && <div role="alert" className="mt-3 rounded-xl bg-[#d63a3a]/[0.08] px-3 py-2 text-[12px] text-[#b72f2f] dark:text-[#ff8a80]">{removeDocError}</div>}
+                    {collError && <div role="alert" className="mt-3 rounded-xl bg-[#d63a3a]/[0.08] px-3 py-2 text-[12px] text-[#b72f2f] dark:text-[#ff8a80]">{collError}</div>}
                   </div>
                 )}
 

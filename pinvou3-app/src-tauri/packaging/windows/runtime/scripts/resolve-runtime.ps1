@@ -1245,50 +1245,10 @@ function Write-TauriOverlay {
   Write-Utf8Atomically -Path $generatedConfigPath -Content (Get-TauriOverlayContent -StageId $StageId)
 }
 
-function Test-StageInventory {
-  param([string]$StageRoot)
-  $inventoryPath = Join-Path $StageRoot ".verified-stage.json"
-  if (-not (Test-Path -LiteralPath $inventoryPath -PathType Leaf)) {
-    return $false
-  }
-
-  try {
-    $inventory = Get-Content -LiteralPath $inventoryPath -Raw -Encoding UTF8 | ConvertFrom-Json
-    if ([int]$inventory.schemaVersion -ne 1 -or [string]$inventory.stageId -ne $stageId) {
-      return $false
-    }
-    $entries = @($inventory.files)
-    $actualFiles = @(Get-ChildItem -LiteralPath (Join-Path $StageRoot "expanded") -File -Recurse -Force)
-    if ($entries.Count -ne $actualFiles.Count) {
-      return $false
-    }
-    $seenPaths = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
-    foreach ($entry in $entries) {
-      $relativePath = ([string]$entry.path).Replace('\', '/')
-      if (-not $relativePath.StartsWith("expanded/", [System.StringComparison]::OrdinalIgnoreCase)) {
-        return $false
-      }
-      if (-not $seenPaths.Add($relativePath)) {
-        return $false
-      }
-      $entryPath = Join-Path $StageRoot $relativePath.Replace('/', '\')
-      Assert-ChildPath -Root $StageRoot -Path $entryPath
-      if (-not (Test-Path -LiteralPath $entryPath -PathType Leaf)) {
-        return $false
-      }
-      $item = Get-Item -LiteralPath $entryPath
-      if (
-        [long]$item.Length -ne [long]$entry.bytes -or
-        (Get-Sha256 -Path $entryPath) -ne [string]$entry.sha256
-      ) {
-        return $false
-      }
-    }
-    return $true
-  } catch {
-    return $false
-  }
-}
+# Test-StageInventory removed (round-4 m-2/F2): the `.verified-stage.json`
+# fast path was written by no script in this tree and read by no caller —
+# dead-but-pinned port residue. Stage reuse is served by
+# Test-VerifiedStageReusable / Test-StageManifest below.
 
 function Test-VerifiedStageReusable {
   param($Manifest, [scriptblock]$PythonDependencyProbe)
