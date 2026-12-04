@@ -701,7 +701,7 @@ assert.match(
 );
 assert.match(
   settingsViewSource,
-  /const rowKeys = modelDuplicationKeys\(row\.model, row\.base_url, undefined, row\.preset\);[\s\S]{0,400}const rowSaved = keysHit\(rowKeys, endpointSavedKeys\) \|\| inFlightHits\(rowKeys\) \|\| keysHit\(rowKeys, pendingSavedKeys\)\s*\|\| \(inFlightModelCreates\.listed && keysHit\(rowKeys, inFlightModelCreates\.listed\)\);/,
+  /const rowKeys = modelDuplicationKeys\(row\.model, row\.base_url, undefined, row\.preset\);[\s\S]{0,1400}const stockSavedKeys = savedModelKeys\(\(models \|\| \[\]\)\.filter\(m => m && m\.first_run_synthesized\)\);[\s\S]{0,600}const rowSaved = \(\s*\n\s*keysHit\(rowKeys, endpointSavedKeys\)\s*\n\s*&& !keysHit\(rowKeys, stockSavedKeys\)\s*\n\s*\) \|\| inFlightHits\(rowKeys\) \|\| keysHit\(rowKeys, pendingSavedKeys\)\s*\|\| \(inFlightModelCreates\.listed && keysHit\(rowKeys, inFlightModelCreates\.listed\)\);/,
   'local-detect row adds must reuse the picker dual keys over the same saved set (round-35: exact + lane-canonical), PLUS the module-level in-flight registry (review P2×2: a pending save from ANY entry — surviving a modal remount — must disable the row the same way a saved identity does)',
 );
 // 复审 P2×2(跨入口在途互斥):模块级注册表是唯一跨弹窗重开存活的在途

@@ -1569,6 +1569,13 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
             provider: candidate.provider || 'local',
             label: candidate.label || settingsCopy.localModel,
             max_model_len: index === 0 ? candidate.max_model_len : null,
+            // Round-36 review (zhuowp P2, round nine): the row's dedup keys
+            // must use the identity the SAVE payload will carry (preset
+            // local_vllm, the lane that folds :latest), not the detector's
+            // provider label — a saved local `demo` vs a detected
+            // `demo:latest` otherwise renders Add and dispatches a
+            // redundant save the native resolver folds into the saved row.
+            preset: 'local_vllm',
           })).filter(row => row.model && row.base_url);
         }).sort((a, b) => (a.loaded === false ? 1 : 0) - (b.loaded === false ? 1 : 0)); // 已加载/未知的排前，未加载的沉底
       }
@@ -1974,7 +1981,17 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
                   // 在途身份(任一入口,跨弹窗重开)与已保存同等禁行(复审 P2×2):
                   // 保存待定时旧列表不得把同一身份显示成可添加。双键查册
                   // (round-35 review P2):exact 与 lane-canonical 任一命中即禁行。
-                  const rowSaved = keysHit(rowKeys, endpointSavedKeys) || inFlightHits(rowKeys) || keysHit(rowKeys, pendingSavedKeys)
+                  // Round-36 review (zhuowp P2, round nine): explicitly
+                  // synthesized stock rows don't count as saved for the
+                  // detector roster — a detected match for the stock model
+                  // must reach the in-place conversion instead of showing
+                  // Saved. Genuinely saved rows (user-owned, incl. id
+                  // "default") and in-flight identities keep the block.
+                  const stockSavedKeys = savedModelKeys((models || []).filter(m => m && m.first_run_synthesized));
+                  const rowSaved = (
+                    keysHit(rowKeys, endpointSavedKeys)
+                    && !keysHit(rowKeys, stockSavedKeys)
+                  ) || inFlightHits(rowKeys) || keysHit(rowKeys, pendingSavedKeys)
                     || (inFlightModelCreates.listed && keysHit(rowKeys, inFlightModelCreates.listed));
                   return (
                     <LocalModelRow key={row.key} row={row} saved={rowSaved} busyAny={localAddBusyKey}
