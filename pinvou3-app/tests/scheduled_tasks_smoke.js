@@ -12,20 +12,8 @@ const os = require('os');
 const path = require('path');
 const puppeteer = require('./helpers/puppeteer-fixture.cjs');
 const { startUiTestServer } = require('./ui_test_server');
-const CHROME = process.env.CHROME ||
-  [
-    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-    '/Applications/Chromium.app/Contents/MacOS/Chromium',
-    '/usr/bin/chromium',
-    '/usr/bin/chromium-browser',
-    '/usr/bin/google-chrome',
-    '/usr/bin/google-chrome-stable',
-    'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
-    'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
-    process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, 'Google', 'Chrome', 'Application', 'chrome.exe') : '',
-    'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
-    'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe'
-  ].filter(Boolean).find(p => fs.existsSync(p));
+const { findBrowserExecutable } = require('./helpers/browser-executable.cjs');
+const CHROME = findBrowserExecutable();
 if (!CHROME) {
   console.error('SKIP: missing chromium/chrome');
   process.exit(2);

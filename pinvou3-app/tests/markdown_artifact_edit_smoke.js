@@ -11,6 +11,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { startUiTestServer } = require('./ui_test_server');
+const { findBrowserExecutable } = require('./helpers/browser-executable.cjs');
 
 function loadPuppeteer() {
   try { return require('./helpers/puppeteer-fixture.cjs'); } catch { /* fall through */ }
@@ -27,25 +28,9 @@ function loadPuppeteer() {
   process.exit(2);
 }
 
-function findChrome() {
-  const candidates = [
-    process.env.CHROME,
-    '/snap/bin/chromium',
-    '/usr/bin/chromium',
-    '/usr/bin/chromium-browser',
-    '/usr/bin/google-chrome',
-    '/usr/bin/google-chrome-stable',
-    path.join(process.env.ProgramFiles || '', 'Google/Chrome/Application/chrome.exe'),
-    path.join(process.env['ProgramFiles(x86)'] || '', 'Google/Chrome/Application/chrome.exe'),
-    path.join(process.env.LOCALAPPDATA || '', 'Google/Chrome/Application/chrome.exe'),
-    path.join(process.env.ProgramFiles || '', 'Microsoft/Edge/Application/msedge.exe'),
-    path.join(process.env['ProgramFiles(x86)'] || '', 'Microsoft/Edge/Application/msedge.exe'),
-  ].filter(Boolean);
-  return candidates.find((p) => fs.existsSync(p));
-}
 
 const puppeteer = loadPuppeteer();
-const CHROME = findChrome();
+const CHROME = findBrowserExecutable();
 if (!CHROME) {
   console.error('SKIP: chromium/chrome/edge not found; set CHROME=/path/to/browser');
   process.exit(2);
