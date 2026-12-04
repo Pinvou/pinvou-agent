@@ -1987,12 +1987,20 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
                   // must reach the in-place conversion instead of showing
                   // Saved. Genuinely saved rows (user-owned, incl. id
                   // "default") and in-flight identities keep the block.
+                  // Round-36 review (zhuowp P2, round ten): the confirmed
+                  // roster arm needs the same provenance exclusion —
+                  // inFlightModelCreates.listed fills from userModels and,
+                  // on a failed refresh, from the retained confirmed list,
+                  // both of which still carry the synthesized stock row.
+                  // In-flight and pending arms stay unconditional: a pending
+                  // conversion save must keep its row Saved.
                   const stockSavedKeys = savedModelKeys((models || []).filter(m => m && m.first_run_synthesized));
                   const rowSaved = (
                     keysHit(rowKeys, endpointSavedKeys)
                     && !keysHit(rowKeys, stockSavedKeys)
                   ) || inFlightHits(rowKeys) || keysHit(rowKeys, pendingSavedKeys)
-                    || (inFlightModelCreates.listed && keysHit(rowKeys, inFlightModelCreates.listed));
+                    || (inFlightModelCreates.listed && keysHit(rowKeys, inFlightModelCreates.listed)
+                        && !keysHit(rowKeys, stockSavedKeys));
                   return (
                     <LocalModelRow key={row.key} row={row} saved={rowSaved} busyAny={localAddBusyKey}
                       settingsCopy={settingsCopy} actionClass={actionClass} mutedText={mutedText}
