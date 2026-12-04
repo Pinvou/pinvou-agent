@@ -10235,7 +10235,6 @@ mod tests {
     /// sequential two-writer tail documents the survived scenario: after the
     /// failed-and-reported conversion, a later writer converts the row
     /// again and its committed secret stands.
-    #[cfg(unix)]
     /// Round-36 review (J P2 + zhuowp P2, round eight): a stock conversion
     /// whose retained id exact-matches a SURVIVING cross-family spelling
     /// (synthesized Local `qwen36_35b_256k` + a custom Chat
@@ -10347,6 +10346,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn stock_conversion_cleanup_reports_its_own_failure() {
         use std::os::unix::fs::PermissionsExt as _;
 

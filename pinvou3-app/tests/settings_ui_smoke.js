@@ -867,7 +867,7 @@ assert.match(
 );
 assert.match(
   tauriSaveCommandSource,
-  /let stock_was_active =\s*\n\s*prefs\.advanced\.active_model_id\.as_deref\(\) == Some\(hit\.as_str\(\)\);[\s\S]{0,600}retired_stock_active\.set\(stock_was_active\);\s*\n\s*model\.id = hit\.clone\(\);\s*\n\s*\(hit\.clone\(\), None\)/,
+  /let stock_was_active =\s*\n\s*prefs\.advanced\.active_model_id\.as_deref\(\) == Some\(hit\.as_str\(\)\);[\s\S]{0,1500}retired_stock_active\.set\(stock_was_active\);\s*\n\s*model\.id = hit\.clone\(\);[\s\S]{0,900}if prefs\.identity_occupied\(&model\.id, &model\) \{[\s\S]{0,500}if model\.vision_model_id\.as_deref\(\) == Some\(model\.id\.as_str\(\)\) \{[\s\S]{0,200}model\.vision_model_id = None;[\s\S]{0,300}\(hit\.clone\(\), None\)/,
   'the synthesized-replacement arm must CONVERT the stock row: preserve the stock id (session bindings and vision references to it stay valid) and carry the active pointer forward instead of silently falling to an unrelated earlier model (round-36 review zhuowp P2 round four; the arm lives in the Rust command)',
 );
 assert.match(
