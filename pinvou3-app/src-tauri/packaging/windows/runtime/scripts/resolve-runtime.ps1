@@ -803,9 +803,13 @@ function Test-StageManifest {
       return $false
     }
 
+    # Both vocabularies are normalized to forward slashes before they become
+    # dictionary keys: the trusted snapshot is written with forward slashes
+    # (Test-StagedFilesAgainstTrustedManifest), so a raw backslash key here
+    # would decline reuse forever instead of matching it.
     $trustedByPath = [System.Collections.Generic.Dictionary[string, object]]::new([System.StringComparer]::OrdinalIgnoreCase)
     foreach ($entry in @($TrustedEntries)) {
-      $relativePath = [string]$entry.path
+      $relativePath = ([string]$entry.path).Replace('\', '/')
       if ([string]::IsNullOrWhiteSpace($relativePath) -or $trustedByPath.ContainsKey($relativePath)) {
         return $false
       }
@@ -814,7 +818,7 @@ function Test-StageManifest {
 
     $cachedByPath = [System.Collections.Generic.Dictionary[string, object]]::new([System.StringComparer]::OrdinalIgnoreCase)
     foreach ($entry in @($cached.files)) {
-      $relativePath = [string]$entry.path
+      $relativePath = ([string]$entry.path).Replace('\', '/')
       if (
         [string]::IsNullOrWhiteSpace($relativePath) -or
         $cachedByPath.ContainsKey($relativePath) -or

@@ -22,8 +22,14 @@ function Get-RuntimeReleaseProxy {
   $proxy = [Net.WebProxy]::new($address.Uri)
   if ($uri.UserInfo) {
     $parts = $uri.UserInfo.Split(':', 2)
-    $name = [Uri]::UnescapeDataString($parts[0])
-    $secret = if ($parts.Count -gt 1) { [Uri]::UnescapeDataString($parts[1]) } else { '' }
+    try {
+      $name = [Uri]::UnescapeDataString($parts[0])
+      $secret = if ($parts.Count -gt 1) { [Uri]::UnescapeDataString($parts[1]) } else { '' }
+    } catch {
+      # A malformed percent-escape throws mid-decode; keep the raw value out
+      # of the failure text and name the fix instead.
+      throw 'Windows runtime HTTPS_PROXY userinfo contains an invalid percent-escape.'
+    }
     $proxy.Credentials = [Net.NetworkCredential]::new($name, $secret)
   }
   $noProxy = [string]$Environment['NO_PROXY']
@@ -45,7 +51,14 @@ function Get-RuntimeReleaseProxy {
       $scheme = 'https?://'
       $port = '(?::[0-9]+)?'
       if ($Matches['port']) {
-        $number = [int]$Matches['port']
+        # The port class in the entry regex is unbounded, so a garbage entry
+        # like host:99999999999 must fall to the ignored-entry warning below
+        # rather than overflow the integer cast and abort the whole sync.
+        $number = 0
+        if (-not [int]::TryParse($Matches['port'], [ref]$number) -or $number -gt 65535) {
+          Write-Host "NO_PROXY entry '$entry' was ignored: unsupported format for the Windows runtime bypass list."
+          continue
+        }
         if ($number -eq 443) { $scheme = 'https://'; $port = '(?::443)?' }
         elseif ($number -eq 80) { $scheme = 'http://'; $port = '(?::80)?' }
         else { $port = ':' + [Regex]::Escape($Matches['port']) }
@@ -238,13 +251,13 @@ function Sync-RuntimeReleaseAssets {
   $tag = 'runtime-' + $Commit
   foreach ($entry in $entries) {
     $target = Get-RuntimeReleaseChildPath -Root $RuntimeRoot -Relative ([string]$entry.path)
+    $name = [IO.Path]::GetFileName([string]$entry.path)
     if (-not $ForceDownload -and (Test-RuntimeReleaseFile -Path $target -Entry $entry)) { continue }
     $cached = Get-RuntimeReleaseChildPath -Root $CacheRoot -Relative ([string]$entry.sha256)
     New-Item -ItemType Directory -Path $CacheRoot -Force | Out-Null
     if ($ForceDownload -or -not (Test-RuntimeReleaseFile -Path $cached -Entry $entry)) {
       $temporary = $cached + '.download-' + [Guid]::NewGuid().ToString('N')
       try {
-        $name = [IO.Path]::GetFileName([string]$entry.path)
         $uri = [Uri]("https://github.com/$repository/releases/download/$tag/$name")
         try {
           & $Download $uri $temporary ([long]$entry.bytes)
@@ -266,9 +279,16 @@ function Sync-RuntimeReleaseAssets {
     New-Item -ItemType Directory -Path (Split-Path -Parent $target) -Force | Out-Null
     $temporary = $target + '.materialize-' + [Guid]::NewGuid().ToString('N')
     try {
-      [IO.File]::Copy($cached, $temporary, $false)
-      if (-not (Test-RuntimeReleaseFile -Path $temporary -Entry $entry)) { throw 'Runtime cache changed while copying.' }
-      Move-RuntimeReleaseFile -Temporary $temporary -Destination $target
+      try {
+        [IO.File]::Copy($cached, $temporary, $false)
+        if (-not (Test-RuntimeReleaseFile -Path $temporary -Entry $entry)) { throw 'Runtime cache changed while copying.' }
+        Move-RuntimeReleaseFile -Temporary $temporary -Destination $target
+      } catch {
+        # Name the asset here too: the materialization copy can fail on its
+        # own (scanner lock, cache drift) and a bare IOException cannot be
+        # attributed across the multi-GB assets this loop may fetch.
+        throw "Materializing pinned runtime Release asset '$name' failed: $($_.Exception.Message)"
+      }
     } finally {
       if (Test-Path -LiteralPath $temporary) { Remove-Item -LiteralPath $temporary -Force -ErrorAction SilentlyContinue }
     }
