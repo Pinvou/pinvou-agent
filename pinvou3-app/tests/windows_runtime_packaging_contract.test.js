@@ -234,8 +234,18 @@ const cachedVerifiedBody = runtimeScript.slice(
 );
 assert.match(
   cachedVerifiedBody,
-  /if \(\$VerifyContent -and \(Get-Sha256 -Path \$sourcePath\) -ne \[string\]\$entry\.sha256\) \{/u,
-  "cached re-validation must re-hash content behind its -VerifyContent gate on the pinned if-line, not only sizes",
+  /if \(\$VerifyContent -and \(Get-Sha256 -Path \$sourcePath\) -ne \[string\]\$entry\.sha256\) \{\s*return \$null/u,
+  "cached re-validation must re-hash content behind its -VerifyContent gate and reject the entry on mismatch (pinning the if-line alone would let a gutted return fall through as valid)",
+);
+assert.match(
+  verifiedManifestBody,
+  /if \(\(Get-Sha256 -Path \$sourcePath\) -ne \[string\]\$entry\.sha256\) \{\s*throw "Locked Windows runtime file SHA-256 mismatch: \$\(\$entry\.path\)"/u,
+  "a detected full-verify mismatch must throw, not merely detect (a logging-only consequence stays fail-open)",
+);
+assert.match(
+  cachedVerifiedBody,
+  /if \(\$VerifyContent -and \(Get-Sha256 -Path \$sourcePath\) -ne \[string\]\$entry\.sha256\) \{\s*return \$null/u,
+  "a detected cached re-validation mismatch must reject the staged file, not acknowledge it (an assignment consequence stays fail-open)",
 );
 assert.match(runtimeScript, /\[int\]\$manifest\.schemaVersion -ne 2/u);
 assert.doesNotMatch(
@@ -259,6 +269,11 @@ assert.doesNotMatch(
   releaseManifestReader,
   /schemaVersion\s*-\w+\s*1\b/u,
   "the resolver's release-manifest gate must not gain a secondary literal version",
+);
+assert.match(
+  releaseAssetsScript,
+  /\[int\]\$manifest\.schemaVersion -ne 2/u,
+  "the transport's manifest gate must stay a single literal comparison rejecting any schema other than 2 (a tolerant -notin @(1, 2) form dodges the doesNotMatch below, so only the positive pin closes it)",
 );
 assert.doesNotMatch(
   releaseAssetsScript,
@@ -630,6 +645,27 @@ assert.ok(
     entryValidationLoop < downloadCall,
   "the manifest-vs-lock hash gate must run before the entry-validation loop, which must run before the first asset request is issued",
 );
+// The whole-file index pin above still passes if the gate is extracted into a
+// helper defined earlier in the file (its throw text stays physically early)
+// while the call site moves behind the download loop - index-of-text is not
+// index-of-execution. Scope the ordering to the Sync-RuntimeReleaseAssets
+// body so the gate's if+throw must remain inline and ahead of every request.
+const syncBody = releaseAssetsScript.slice(
+  releaseAssetsScript.indexOf("function Sync-RuntimeReleaseAssets"),
+);
+const gateInSyncBody = syncBody.indexOf(
+  "throw 'Runtime manifest SHA256 differs from the parent lock; no assets were downloaded.'",
+);
+const loopInSyncBody = syncBody.indexOf(
+  "# Validate the entire file set before any network request",
+);
+const downloadInSyncBody = syncBody.indexOf("& $Download ");
+assert.ok(
+  gateInSyncBody >= 0 &&
+    gateInSyncBody < loopInSyncBody &&
+    loopInSyncBody < downloadInSyncBody,
+  "the manifest-vs-lock hash gate must stay inline inside Sync-RuntimeReleaseAssets ahead of the entry-validation loop and every download request (an extracted helper or a call relocated behind the loop must flip red)",
+);
 assert.match(
   releaseAssetsScript,
   /Validate the entire file set before any network request or payload mutation/u,
@@ -683,11 +719,17 @@ const redirectLoopEnd = releaseAssetsScript.indexOf(
   "throw 'Too many redirects downloading the pinned runtime Release asset.'",
 );
 const perHopAllowlist = releaseAssetsScript.indexOf("Assert-RuntimeReleaseUri -Uri $Uri");
+const perHopFetch = releaseAssetsScript.indexOf("$client.GetAsync($Uri");
 assert.ok(
   redirectLoopStart >= 0 &&
     perHopAllowlist > redirectLoopStart &&
     perHopAllowlist < redirectLoopEnd,
   "the endpoint allowlist must be re-asserted inside the redirect loop, so every hop (not just the first URL) is validated",
+);
+assert.ok(
+  perHopAllowlist < perHopFetch &&
+    perHopFetch < redirectLoopEnd,
+  "each hop's URL must be validated before that hop's request is issued (validating after GetAsync would fetch attacker-controlled redirects first)",
 );
 // Every shipped .NET generation (Framework, Core, modern) builds the WebProxy
 // bypass match string as scheme://host[:port] with no path — neither runtime
@@ -799,15 +841,19 @@ assert.match(
   /-in @\('', '\.', '\.\.'\)/u,
   "manifest path segments must reject empty, dot, and dot-dot traversal",
 );
-assert.match(
-  releaseAssetsScript,
-  /Windows runtime payload must remain inside its owned directory/u,
-  "manifest paths must be containment-checked before any write",
+const childPathBody = releaseAssetsScript.slice(
+  releaseAssetsScript.indexOf("function Get-RuntimeReleaseChildPath"),
+  releaseAssetsScript.indexOf("function Test-RuntimeReleaseFile"),
 );
 assert.match(
-  releaseAssetsScript,
-  /Windows runtime payload\/cache paths must not contain reparse points/u,
-  "the materialization walk must reject reparse points on every path component",
+  childPathBody,
+  /\$target\.StartsWith\(\$base \+ \[IO\.Path\]::DirectorySeparatorChar, \[StringComparison\]::OrdinalIgnoreCase\)/u,
+  "manifest paths must be containment-checked against the owned root before any write (a message-only pin survives deleting the check)",
+);
+assert.match(
+  childPathBody,
+  /while \(\$current\.Length -ge \$base\.Length\) \{\s*if \(Test-Path -LiteralPath \$current\) \{\s*if \(\(\(Get-Item -LiteralPath \$current -Force\)\.Attributes -band \[IO\.FileAttributes\]::ReparsePoint\) -ne 0\)/u,
+  "the materialization walk must reject reparse points on every path component, not merely name the rule (a message-only pin survives deleting the walk)",
 );
 assert.match(
   releaseAssetsScript,
@@ -823,10 +869,17 @@ assert.match(
   /if \(\$ExpectedBytes -le 0 -or \$ExpectedBytes -ge 2GB\) \{ throw 'Invalid locked runtime asset size\.' \}/u,
   "the request guard itself must reject 0-byte and >=2GiB expected sizes before any request is issued (an occurrence count cannot attribute which guard mutated)",
 );
+// Scoped to the download leg (between the request and the cache publication):
+// unscoped, this text also matches the materialization leg's re-verify and a
+// neutered post-download check would survive on the other site's match.
+const downloadLeg = releaseAssetsScript.slice(
+  releaseAssetsScript.indexOf("& $Download $uri $temporary"),
+  releaseAssetsScript.indexOf("Move-RuntimeReleaseFile -Temporary $temporary -Destination $cached"),
+);
 assert.match(
-  releaseAssetsScript,
-  /Test-RuntimeReleaseFile -Path \$temporary -Entry \$entry/u,
-  "the downloaded artifact must be size+hash-verified before it enters the cache",
+  downloadLeg,
+  /if \(-not \(Test-RuntimeReleaseFile -Path \$temporary -Entry \$entry\)\) \{\s*throw "Pinned runtime Release asset size\/SHA256 mismatch/u,
+  "the downloaded artifact must be size+hash-verified inside its own leg before it enters the cache",
 );
 assert.match(
   releaseAssetsScript,
