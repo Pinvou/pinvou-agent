@@ -1520,6 +1520,33 @@ fn add<S: CredentialStore>(
                         .borrow_mut()
                         .clone_from(&saved.credential_reference());
                     retired_stock_was_active.set(stock_was_active);
+                    // Round-36 review (J P2 + zhuowp P2, round eight): the
+                    // conversion RETAINS a stock id that can exact-match a
+                    // SURVIVING record's identity (synthesized Local
+                    // `qwen36_35b_256k` vs a custom Chat `QWEN36_35B_256K`
+                    // at the same endpoint — unequal spellings never
+                    // conflicted). Check the FINAL destination against all
+                    // surviving rows BEFORE the credential write, so a
+                    // refused conversion is a total no-op instead of a
+                    // reported failure that leaves the keyring write behind
+                    // (the in-lock recovery now also covers any later
+                    // mutation error, but the early check keeps the common
+                    // case side-effect-free).
+                    if prefs.identity_occupied(&saved.id, &saved) {
+                        return Err(
+                            "another model already exists at the converted stock identity after \
+                             normalization; pick a distinct endpoint or model name"
+                                .to_string(),
+                        );
+                    }
+                    // Round-36 review (zhuowp P2, round eight): the retained
+                    // stock id can turn the selected vision fallback into a
+                    // SELF-reference (fallback == the main model). Normalize
+                    // it here so persisted state, the reopened form and the
+                    // assistant routing agree.
+                    if saved.vision_model_id.as_deref() == Some(saved.id.as_str()) {
+                        saved.vision_model_id = None;
+                    }
                 } else if saved.api_key.trim().is_empty() {
                     let persisted = hit;
                     retained_id.borrow_mut().clone_from(&persisted);
@@ -10209,6 +10236,116 @@ mod tests {
     /// failed-and-reported conversion, a later writer converts the row
     /// again and its committed secret stands.
     #[cfg(unix)]
+    /// Round-36 review (J P2 + zhuowp P2, round eight): a stock conversion
+    /// whose retained id exact-matches a SURVIVING cross-family spelling
+    /// (synthesized Local `qwen36_35b_256k` + a custom Chat
+    /// `QWEN36_35B_256K` at the same endpoint) must be refused BEFORE the
+    /// credential write — the command reports failure and the keyring holds
+    /// nothing. The carried vision fallback that the retained id would turn
+    /// into a self-reference is normalized away.
+    #[test]
+    fn stock_conversion_conflicting_identity_refuses_before_the_credential_write() {
+        let _env_lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let home = TempHome::new("add-stock-conflict-precheck");
+        let _key = TempEnv::set("MODELS_UNIT_TEST_KEY", "sk-conflict");
+        let store = RecordingStore::new();
+
+        // The J witness, constructed platform-independently: the
+        // synthesized stock row is pinned to LocalVllm explicitly (the
+        // OS-aware default differs), a custom Chat record carries the
+        // UPPERCASE spelling of the stock model — never conflicting
+        // cross-family, surviving the conversion's row removal.
+        let preset = ModelPreset::LocalVllm;
+        let stock_model = preset.default_model().to_owned();
+        let uppercase = stock_model.to_uppercase();
+        UserPrefs::update_transaction(|prefs| {
+            prefs.advanced.saved_models.clear();
+            prefs.advanced.saved_models.push(SavedModel {
+                auth_mode: None,
+                id: "default".to_owned(),
+                name: stock_model.clone(),
+                alias: None,
+                preset: ModelPreset::LocalVllm,
+                context_window_tokens: None,
+                max_output_tokens: None,
+                reasoning_effort: None,
+                model: stock_model.clone(),
+                base_url: preset.default_base_url().to_owned(),
+                provider_kind: None,
+                vendor: None,
+                endpoint_mode: None,
+                image_capability_override: Default::default(),
+                vision_model_id: None,
+                api_key: String::new(),
+                credential_ref: None,
+                credential_state: CredentialState::Missing,
+                has_secret: false,
+                credential_action: None,
+                first_run_synthesized: true,
+            });
+            prefs.advanced.active_model_id = Some("default".to_owned());
+            Ok(())
+        })
+        .expect("the LocalVllm stock row is planted");
+        assert_ne!(uppercase, stock_model, "fixture needs a case-distinct twin");
+        // The SURVIVOR: a custom-family record with the UPPERCASE spelling
+        // (exact bytes; cross-family never conflicts with the lowercase
+        // stock row, so it lands alongside the synthesized row).
+        let _twin = add(
+            &store,
+            AddModel {
+                preset: ModelPreset::OpenaiCompatible,
+                name: "Uppercase twin".to_owned(),
+                model: uppercase.clone(),
+                base_url: preset.default_base_url().to_owned(),
+                api_key_env: None,
+                api_key_stdin: false,
+                context_window: None,
+                max_output: None,
+                reasoning_effort: None,
+                metadata: ModelMetadata::default(),
+                set_active: false,
+            },
+            OutputMode::Human,
+        )
+        .expect("the cross-family twin lands");
+
+        // The Add: the SAME Local preset as the stock row but the
+        // UPPERCASE model — local folding resolves it onto the stock row,
+        // the conversion retains id "default", and upsert then compares the
+        // RAW uppercase candidate against the surviving custom uppercase
+        // record byte-for-byte and refuses.
+        let error = add(
+            &store,
+            AddModel {
+                preset,
+                name: "Conflict convert".to_owned(),
+                model: uppercase,
+                base_url: preset.default_base_url().to_owned(),
+                api_key_env: Some("MODELS_UNIT_TEST_KEY".to_owned()),
+                api_key_stdin: false,
+                context_window: None,
+                max_output: None,
+                reasoning_effort: None,
+                metadata: ModelMetadata::default(),
+                set_active: false,
+            },
+            OutputMode::Human,
+        )
+        .expect_err("the conversion must be refused at the occupied identity");
+        assert_eq!(error.exit_code(), ExitCode::Failed);
+        assert!(
+            !error.to_string().contains("already exists (id default)") == false
+                || error.to_string().contains("converted stock identity"),
+            "the refusal names the converted-identity conflict: {error}"
+        );
+        assert!(
+            store.entries().is_empty(),
+            "the refused conversion must not leave ANY credential write: {:?}",
+            store.entries()
+        );
+    }
+
     #[test]
     fn stock_conversion_cleanup_reports_its_own_failure() {
         use std::os::unix::fs::PermissionsExt as _;

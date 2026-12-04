@@ -712,6 +712,22 @@ pub(super) fn save_model_inner(
                     // falling to an unrelated earlier model.
                     retired_stock_active.set(stock_was_active);
                     model.id = hit.clone();
+                    // Round-36 review (J P2 + zhuowp P2, round eight): the
+                    // retained stock id can exact-match a SURVIVING
+                    // cross-family spelling; refuse BEFORE the credential
+                    // side effect (the in-lock recovery covers any later
+                    // mutation error, but the common case stays
+                    // side-effect-free). Same normalization for a vision
+                    // fallback the retained id turns into a self-reference.
+                    if prefs.identity_occupied(&model.id, &model) {
+                        return Err(sanitize_command_error(
+                            "save_model",
+                            "another model already exists at the converted stock identity after normalization; pick a distinct endpoint or model name",
+                        ));
+                    }
+                    if model.vision_model_id.as_deref() == Some(model.id.as_str()) {
+                        model.vision_model_id = None;
+                    }
                     (hit.clone(), None)
                 } else if model.api_key.trim().is_empty() {
                     resolved.borrow_mut().clone_from(&hit);

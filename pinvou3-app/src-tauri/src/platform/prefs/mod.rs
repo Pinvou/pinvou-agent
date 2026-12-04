@@ -1582,7 +1582,23 @@ impl UserPrefs {
                     .to_string(),
             );
         }
-        mutate(&mut prefs)?;
+        if let Err(error) = mutate(&mut prefs) {
+            // Round-36 review (J P2 + zhuowp P2, round eight): a mutation
+            // error is a transaction failure exactly like a failed commit —
+            // the closure may already have written a keyring secret before
+            // the refusing check (an occupied-identity conflict discovered
+            // after a stock conversion removed the row), so the in-lock
+            // recovery must run here too, BEFORE either lock is released.
+            // Previously only save_unlocked failures reached the hook and a
+            // rejected Add left its credential write behind.
+            let recovery = on_commit_failure();
+            return Err(match recovery {
+                Ok(()) => error,
+                Err(recovery_error) => {
+                    format!("{error:#}; rolling back the credential also failed: {recovery_error}")
+                }
+            });
+        }
         if let Err(error) = prefs.save_unlocked() {
             // In-lock recovery (review P2): the caller's failure rollback
             // runs BEFORE either lock is released — a restore executed
@@ -2087,6 +2103,24 @@ impl UserPrefs {
     /// 某条既有记录同槽，而 old 身份与该记录不同槽。legacy 重复对的未变
     /// 身份编辑照常放行（对 x 的同槽关系 old/new 相同，不构成引入）；
     /// 规范化线与 resolve_model_identity/upsert 同一契约。
+    /// Round-36 review (J P2 + zhuowp P2, round eight): does `record`'s
+    /// identity already belong to ANOTHER surviving row? The Add-side
+    /// pre-check for the stock-conversion arm — the conversion retains the
+    /// stock id, which can exact-match a surviving cross-family spelling
+    /// (Local folded vs custom literal) that upsert_model would refuse only
+    /// AFTER the credential write. Callers check BEFORE any side effect so
+    /// a refused conversion is a total no-op.
+    pub fn identity_occupied(&self, exclude_id: &str, record: &SavedModel) -> bool {
+        let record_url = canonical_url_key(&record.base_url);
+        self.advanced.saved_models.iter().any(|x| {
+            let x_url = canonical_url_key(&x.base_url);
+            x.id != exclude_id
+                && identity_ids_conflict(&record.model, record.preset, &x.model, x.preset)
+                && x_url == record_url
+                && x.effective_route() == record.effective_route()
+        })
+    }
+
     pub fn destination_conflicts(
         &self,
         exclude_id: &str,
@@ -2956,6 +2990,32 @@ mod tests {
     /// Also pins that recovery errors are appended to the save error,
     /// never swallowed.
     #[cfg(unix)]
+    /// Round-36 review (J P2 + zhuowp P2, round eight): a MUTATION error is
+    /// a transaction failure like a failed commit — the closure may already
+    /// have written a keyring secret before its refusing check, so the
+    /// in-lock recovery hook must fire on the mutate error too, with its
+    /// failure appended to the returned error.
+    #[test]
+    fn recovery_hook_runs_on_a_mutation_error() {
+        with_temp_home("prefs-recovery-on-mutate-err", || {
+            let path = crate::platform::paths::settings_path();
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "{}").unwrap();
+
+            let error = UserPrefs::update_transaction_with_recovery(
+                |_prefs| Err("occupied destination".to_string()),
+                || (),
+                || Err("keyring restore failed".to_string()),
+            )
+            .expect_err("the mutate error must fail the transaction");
+            assert!(error.contains("occupied destination"), "{error}");
+            assert!(
+                error.contains("rolling back the credential also failed: keyring restore failed"),
+                "the recovery failure must be appended, never swallowed: {error}"
+            );
+        });
+    }
+
     #[test]
     fn recovery_hook_runs_while_the_locks_are_held() {
         use std::os::unix::fs::PermissionsExt;
