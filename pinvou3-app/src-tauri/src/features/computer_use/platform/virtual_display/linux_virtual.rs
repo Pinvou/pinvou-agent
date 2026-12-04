@@ -6587,7 +6587,6 @@ mod open_launch_tests {
         ));
     }
 
-    #[test]
     /// Round-2 review (zhuowp P3): the first sweep that cannot unlink a
     /// relocated cookie must KEEP the session dir/pidfile (the retry owner)
     /// — a failed cookie removal followed by record loss strands the cookie
@@ -6641,6 +6640,7 @@ mod open_launch_tests {
         assert!(!session.exists(), "the retry sweep consumes the record");
     }
 
+    #[test]
     fn sweep_removes_the_relocated_cookie_of_a_dead_session_and_nothing_else() {
         let runtime = RuntimeDir::take("sweep-relocated");
         // The sweep walks `<home>/computer-use/vd/*`.
