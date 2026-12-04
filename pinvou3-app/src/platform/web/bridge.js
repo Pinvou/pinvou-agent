@@ -426,18 +426,21 @@ function renderMarkdown(text) { return pinvouSharedweb().renderMarkdown(text); }
       deviceUploadCacheFull: "⚠️ Upload buffer is full: a large attachment is still uploading. Wait for it to finish, then retry",
       deviceParsedTooLarge: "⚠️ The parsed attachment exceeds the 32 MB remote-desktop cache limit and cannot be added",
       deviceCacheFull: "⚠️ Too many attachments are cached on the remote desktop. Remove one, then retry",
-      archiveTooManyEntries: "the archive contains more than 50 entries and cannot be attached",
-      archiveExpandedTooLarge: "the archive expands beyond 100 MB and cannot be attached",
-      archiveUnsafeEntry: "the archive contains unsafe links or paths and cannot be attached",
+      // 与 shared/i18n uiAttachments 对齐（round-4 m-13：BT_TABLE 曾各自成文，
+      // en/ja 与字典措辞已漂移——attached vs added、アーカイブ vs 圧縮ファイル）。
+      archiveTooManyEntries: "The archive contains more than 50 entries and cannot be added",
+      archiveExpandedTooLarge: "The archive expands beyond 100 MB and cannot be added",
+      archiveUnsafeEntry: "The archive contains unsafe links or paths and cannot be added",
       deviceUploadEmpty: name => `⚠️ ${name} is empty and cannot be attached`,
       deviceUploadFailed: "⚠️ Upload failed: ",
       deviceUploadDigestInvalid: "the attachment integrity digest was invalid. Try again.",
       deviceUploadIntegrityMismatch: "the attachment content was corrupted in transit. Upload it again.",
       turnAlreadyInProgress: "⚠️ This chat is already processing a turn. The duplicate send was not executed.",
       webSessionUnavailable: "This session is no longer available on the desktop. Reopen it from the session list.",
-      compactStart: "⏳ Compacting context", compactDone: "✓ Context compacted", compactFail: "⚠️ Compaction failed", compactCancel: "Context compaction canceled", compactAuto: " (auto)",
+      compactStart: "⏳ Compacting context", compactDone: "✓ Context compacted", compactFail: "⚠️ Compaction failed", compactInactive: "session engine is not running", compactCancel: "Context compaction canceled", compactAuto: " (auto)",
       compactPruneMerged: "Auto-compaction: tool-result cleanup, messages unchanged",
       gpuUnavailable: "GPU info unavailable",
+      betaVersionSuffix: "",
       superOn: "⚠️ Super permission enabled", superOff: "Super permission disabled",
       approved: "✅ Approved", echoGo: "✅ Do it",
       acceptPlanFailed: "⚠️ accept_plan failed: ",
@@ -559,18 +562,19 @@ function renderMarkdown(text) { return pinvouSharedweb().renderMarkdown(text); }
       deviceUploadCacheFull: "⚠️ アップロードバッファがいっぱいです：別の大きな添付ファイルをアップロード中です。完了してから再試行してください",
       deviceParsedTooLarge: "⚠️ 解析後の添付ファイルがリモートデスクトップのキャッシュ上限 32 MB を超えているため追加できません",
       deviceCacheFull: "⚠️ リモートデスクトップの添付キャッシュがいっぱいです。1つ削除してから再試行してください",
-      archiveTooManyEntries: "アーカイブに 50 個を超える項目が含まれているため添付できません",
-      archiveExpandedTooLarge: "アーカイブの展開後サイズが 100 MB を超えるため添付できません",
-      archiveUnsafeEntry: "アーカイブに安全でないリンクまたはパスが含まれているため添付できません",
+      archiveTooManyEntries: "圧縮ファイルに 50 件を超える項目が含まれているため追加できません",
+      archiveExpandedTooLarge: "展開後のサイズが 100 MB を超えるため追加できません",
+      archiveUnsafeEntry: "圧縮ファイルに安全でないリンクまたはパスが含まれているため追加できません",
       deviceUploadEmpty: name => `⚠️ ${name} は空のため添付できません`,
       deviceUploadFailed: "⚠️ アップロードに失敗: ",
       deviceUploadDigestInvalid: "添付ファイルの整合性ダイジェストが無効です。もう一度お試しください。",
       deviceUploadIntegrityMismatch: "添付ファイルの内容が転送中に破損しました。再度アップロードしてください。",
       turnAlreadyInProgress: "⚠️ このチャットでは別のターンを処理中です。重複した送信は実行されませんでした。",
       webSessionUnavailable: "このセッションはデスクトップ側で利用できなくなりました。セッション一覧から開き直してください。",
-      compactStart: "⏳ コンテキストを圧縮中", compactDone: "✓ コンテキスト圧縮完了", compactFail: "⚠️ 圧縮に失敗", compactCancel: "コンテキストの圧縮をキャンセルしました", compactAuto: "（自動）",
+      compactStart: "⏳ コンテキストを圧縮中", compactDone: "✓ コンテキスト圧縮完了", compactFail: "⚠️ 圧縮に失敗", compactInactive: "セッションエンジンが起動していません", compactCancel: "コンテキストの圧縮をキャンセルしました", compactAuto: "（自動）",
       compactPruneMerged: "自動圧縮: ツール結果を整理、メッセージ数は不変",
       gpuUnavailable: "GPU 情報を取得できません",
+      betaVersionSuffix: "",
       superOn: "⚠️ スーパー権限が有効になりました", superOff: "スーパー権限が無効になりました",
       approved: "✅ 承認済み", echoGo: "✅ これでいく",
       acceptPlanFailed: "⚠️ accept_plan に失敗: ",
@@ -701,9 +705,10 @@ function renderMarkdown(text) { return pinvouSharedweb().renderMarkdown(text); }
       deviceUploadIntegrityMismatch: "附件内容在传输中损坏，请重新上传",
       turnAlreadyInProgress: "⚠️ 当前会话已有一轮正在处理，本次重复发送未执行。",
       webSessionUnavailable: "该会话在桌面端已不可用，请从会话列表重新打开。",
-      compactStart: "⏳ 正在压缩上下文", compactDone: "✓ 上下文压缩完成", compactFail: "⚠️ 压缩失败", compactCancel: "已取消上下文压缩", compactAuto: "（自动）",
+      compactStart: "⏳ 正在压缩上下文", compactDone: "✓ 上下文压缩完成", compactFail: "⚠️ 压缩失败", compactInactive: "会话引擎未在运行", compactCancel: "已取消上下文压缩", compactAuto: "（自动）",
       compactPruneMerged: "自动压缩：已整理工具结果，消息数不变",
       gpuUnavailable: "GPU 信息不可用",
+      betaVersionSuffix: "",
       superOn: "⚠️ 超级权限已开启", superOff: "超级权限已关闭",
       approved: "✅ 已批准", echoGo: "✅ 就这么干",
       acceptPlanFailed: "⚠️ accept_plan 失败: ",
@@ -1346,17 +1351,35 @@ function rollbackScheduledOpenActivation(snapshot) { return pinvouSharedweb().ro
     // 下载挂起期间后台回合可能已开始（busy 置位、直播流写入中）：此时用磁盘
     // 快照 hydrate 会截断正在流式生成的内容，必须复检后放弃（审计）。
     if (buf.busy || buf.remoteTurnActive) return;
+    // round-4 M-A(web twin)：与桌面 lane 同构——辅助读取先取齐进局部变量，
+    // 最后一次 await 之后正式验收写入资格，hydrate 与提交收进无 await 的同步
+    // 段。此前 hydrate 先行，辅助窗口内开轮/转前台的会话留下半 hydrated 缓冲
+    // (chatItems 空、messages 已换、loadedFromDisk=false)，被 switch 快路径
+    // 收进工作集后历史不再重建，且计数早退会永久跳过慢路径自愈。
+    const auxPersonaEvents = await loadPersonaEventsForSession(sid);
+    const auxPinvouReviews = await loadPinvouReviewsForSession(sid);
+    const auxPinvouSceneEvents = await syncPinvouSceneEventsForSession(sid);
+    const auxTurnTimeline = (await invoke("get_session_timeline", { sessionId: sid }).catch(() => [])) || [];
+    // 最后一次 await 之后的正式验收：辅助窗口内开轮/已收尾/转前台的，超窗口
+    // 旧结果不得落盘或置 loadedFromDisk；已收尾(正文计数不落后磁盘快照)的按
+    // 首读早退同一口径跳过 hydration。
+    if (buf.busy || buf.remoteTurnActive) return;
+    if ((buf.messages.length || buf.chatItems.length) && savedCount <= buf.messages.length) {
+      buf.loadedFromDisk = true;
+      return;
+    }
+    // 同步提交段：以下到 loadedFromDisk 之间不得插入任何 await。
     hydrateWorkingSetFromSaved(buf, saved);
-    buf.personaEvents = await loadPersonaEventsForSession(sid);
-    buf.pinvouReviews = await loadPinvouReviewsForSession(sid);
+    buf.personaEvents = auxPersonaEvents;
+    buf.pinvouReviews = auxPinvouReviews;
     raisePinvouSummonHighwater(buf.pinvouReviews); // 后台缓冲提交即验收抬底(r5 审 M1)
-    buf.pinvouSceneEvents = await syncPinvouSceneEventsForSession(sid);
-    try { buf.turnTimeline = await invoke("get_session_timeline", { sessionId: sid }) || []; } catch { buf.turnTimeline = []; }
+    buf.pinvouSceneEvents = auxPinvouSceneEvents;
+    buf.turnTimeline = auxTurnTimeline;
     // 手机可能在桌面仍停留草稿页/其他 session 时先唤醒这个后台 session。
     // 仅 hydrate messages 而把 chatItems 留空，会让后续 switchToSession 命中缓存快路径，
     // 不再 rerenderFromMessages，桌面便只看得到手机唤醒后的新内容，历史像是“丢了”。
     // 在首次磁盘 hydration 后先完整重建展示层，流式增量随后照常追加；
-    // buf.busy 时上方已提前返回，不会覆盖正在流式生成的实时 chatItems。
+    // buf.busy 时验收窗口已提前返回，不会覆盖正在流式生成的实时 chatItems。
     runSyncOnSession(sid, function () {
       resetPendingAssistant();
       rerenderFromMessages();
@@ -1425,7 +1448,122 @@ function isScheduledRunSession(sid) { return pinvouSharedweb().isScheduledRunSes
 
   // Transcript persistence is authoritative in Rust. The UI only persists the
   // presentation-side artifact index and derives the optional auto-title.
-  async function persistMessagesFor(sid) { return pinvouSharedweb().persistMessagesFor(sid); }
+  // eslint-disable-next-line sonarjs/cognitive-complexity -- legacy view/state aggregator; splitting needs a dedicated design (complexity measured on the merged port, not a regression introduced by this branch)
+  async function persistMessagesFor(sid) {
+    if (!sid) return;
+    if (isScheduledRunSession(sid)) return;
+    // 代码会话（品悟原生/ACP）不在 list_sessions 里：它不是桥接聊天会话——
+    // 消息由后端 persist_chat_engine_state 持久化、标题由后端自动命名管理。
+    // 跳过产物索引与自动重命名：meta 缺失时 msgs 会错读 active 聊天 state 的
+    // 首条用户消息，把别的会话文本命名到代码会话上。正常聊天会话经
+    // ensureSession 创建后即 refreshHistoryList 入列，!meta 只会命中非桥接会话。
+    const meta = state.sessions.find(function (s) { return s.id === sid; });
+    if (!meta) return;
+    const buf = sid === state.activeSessionId ? null : sessionStates[sid];
+    const msgs = buf ? buf.messages : state.messages;
+    const arts = filterSessionArtifacts(buf ? buf.artifacts : state.artifacts, sid);
+    if (buf) buf.artifacts = arts;
+    else state.artifacts = arts;
+    try {
+      try { await invoke("save_session_artifacts", { id: sid, paths: rebaseArtifactPathsForRebind(sid, arts.map(function (a) { return a.path; })) }); } catch { /* no-op by design; see surrounding context */ }
+      if (isDefaultChatTitle(meta.title) || personaPlaceholderTitles[sid] === meta.title) {
+        // 自动命名以持久状态为准（round-14 评审 P2）：缓存 meta 可能落后——
+        // 另一端已保存 composer 题名（或用户手工改名）而本端列表未刷新时，
+        // 按缓存默认名推导的标题会把已保存的正确题名覆盖回去（rename_session
+        // 会真正写回）。落笔前重读持久标题：权威非默认即同步缓存并跳过。
+        //
+        // 资格通过即固定比较基线（2026-11-28 评审 P2）：meta 与列表缓存是同一
+        // 对象——refreshHistoryList 失败时 catch 分支保留原数组（同一批对象），
+        // 等待窗口内落下的手工改名会把它原地更新（renameSession 直接写
+        // s.title）。收养判定与 CAS 期望值若继续读 meta.title，读到的是改名后
+        // 的新值：两边相等让自动命名继续，且新手工标题恰好成为条件写的期望
+        // 值，写入成功即覆盖用户刚保存的标题。改为快照资格检查时的标题，刷新
+        // 后按快照复核：快照≠刷新值即收养跳过；刷新失败退回快照做期望值，后
+        // 端已落下的改名必然让 CAS 失配，自动命名放弃并收养持久真值。
+        const cachedTitle = meta.title;
+        let persistedTitle = null;
+        try {
+          await refreshHistoryList();
+          const freshMeta = (state.sessions || []).find(function (s) { return s.id === sid; });
+          if (freshMeta) persistedTitle = freshMeta.title;
+        } catch { /* no-op by design; see surrounding context */ }
+        // 占位名（卡牌/人格占位）本身要被首发正文替换（2026-11-27 评审 P2）：
+        // 持久标题若仍是本端占位名（无他端落笔），继续走占位转换；仅当持久
+        // 标题是另一端已保存的非占位题名（≠资格检查时的本地缓存）时才收养并
+        // 跳过。
+        if (persistedTitle != null && !isDefaultChatTitle(persistedTitle) && persistedTitle !== cachedTitle) {
+          meta.title = persistedTitle;
+          delete personaPlaceholderTitles[sid];
+          return;
+        }
+        // 自动标题复用展示层过滤：内部信封/子智能体交接不参与命名，避免 XML 痕迹进
+        // sidebar。hideInternalEnvelope=true 剥离 turn_meta/system-reminder 元数据块，
+        // 否则普通消息的标题会拼入尾随 turn_meta（引擎持久化为独立 text block）。
+        let titleText = "";
+        msgs.some(function (message) {
+          if (!message || message.role !== "user") return false;
+          // The session-mention injection block (the ## Referenced chats contract
+          // at the head of a message) is not user body text and never feeds
+          // auto-titling; the single source of the contract parsing is
+          // features/chat/session-mention.js (published via the window global —
+          // classic-script bridges do not import features back).
+          // The received cross-session message block (features/messaging
+          // delivery of send_message_to_session) is stripped OUTERMOST first —
+          // the sender block wraps the body and the body may itself start with
+          // a mention block; the order matches chat.rs's
+          // first_send_title_source and UserBubble's parse order.
+          titleText = userMessageDisplayText(message.content || [], true);
+          // 场景路由载荷是最外层包装（场景生产者包裹 composer 原文）：跨端占位
+          // 转换消费的持久消息是包装后的路由载荷，先解包取回 composer 原文，
+          // 否则提示词片段会进侧栏标题（2026-11-27 评审 P2，与 chat.rs
+          // auto_title_source 消费 title_text 同语义）。题名源解析同时剥掉
+          // 权威转写末尾的附件 JSON 行（载荷以其结尾会让逐字节互逆失败），
+          // 并带回首附件名：正文为空（纯附件/仅引用+附件）时标题取首附件名，
+          // 与 chat.rs 的 fallback 同语义（2026-11-27 评审 P2）。识别为场景
+          // 包装但解不开（旧版本文案、无场景提示）时本条不参与命名并停止
+          // 搜索——保留原标题，分隔线与指引残段不得存成标题。
+          let titleAttachmentName = "";
+          const sceneTitleParser = window.__PINVOU_SCENE_PAYLOAD__ && window.__PINVOU_SCENE_PAYLOAD__.sceneTitleSource;
+          if (sceneTitleParser) {
+            const sceneTitle = sceneTitleParser(titleText);
+            if (!sceneTitle) { titleText = ""; return true; }
+            titleAttachmentName = sceneTitle.attachmentNames[0] || "";
+            titleText = sceneTitle.text;
+          }
+          const splitMessage = window.__PINVOU_SESSION_MESSAGE__ && window.__PINVOU_SESSION_MESSAGE__.splitSessionMessageBlock;
+          if (splitMessage) titleText = splitMessage(titleText).text.trim();
+          const splitMention = window.__PINVOU_SESSION_MENTION__ && window.__PINVOU_SESSION_MENTION__.splitSessionMentionBlock;
+          if (splitMention) titleText = splitMention(titleText).text.trim();
+          if (!titleText && titleAttachmentName) titleText = titleAttachmentName;
+          return !!titleText;
+        });
+        if (titleText) {
+          const newTitle = titleText.slice(0, 20);
+          // 自动落笔走条件写（2026-11-27 评审 P2）：以最近读到的持久标题为期望值
+          // 做 CAS——列表刷新失败时退回资格检查时的快照名（2026-11-28 评审 P2：
+          // meta.title 可能已被等待窗口内的手工改名原地更新，不得作为期望值），
+          // 读取与落笔之间落下的手工改名/另一端题名不会被无条件覆盖；CAS 失败
+          // 即放弃本次写入并收养持久真值。
+          const landed = await invoke("rename_session", {
+            id: sid,
+            title: newTitle,
+            expectedTitle: persistedTitle == null ? cachedTitle : persistedTitle,
+          });
+          if (landed === false) {
+            delete personaPlaceholderTitles[sid];
+            try {
+              await refreshHistoryList();
+              const fresh = (state.sessions || []).find(function (s) { return s.id === sid; });
+              if (fresh) meta.title = fresh.title;
+            } catch { /* no-op by design; see surrounding context */ }
+          } else {
+            meta.title = newTitle;
+            delete personaPlaceholderTitles[sid]; // 已被对话内容命名,卸下占位标记
+          }
+        }
+      }
+    } catch (e) { console.warn("persist failed", e); }
+  }
 
   async function reconcileRemoteTurn(sid) {
     if (!sid) return true;
@@ -2459,6 +2597,9 @@ function toolResultDisplayContent(content) { return pinvouSharedweb().toolResult
   // 原始 blocks 必须保留给模型续聊；展示层只隐藏该内部消息，避免伪装成用户气泡/新 Turn。
   // 定时会话还会过滤送模 envelope，只投影真实任务正文。
   function userMessageDisplayText(blocks, hideInternalEnvelope) { return pinvouSharedweb().userMessageDisplayText(blocks, hideInternalEnvelope); }
+  // T4a lane 本体的自动命名资格判定依赖本委托（A web/bridge.js:922 同形）；
+  // sync 合并取 A 形 persist 本体时须随行，缺它则 persist 自动命名静默跳过。
+  function isDefaultChatTitle(title) { return pinvouSharedweb().isDefaultChatTitle(title); }
 
   // ── Rerender from messages (session restore) ─────────────────────
   // opts.keepLiveToolMeta: passed when hydrating a live session
@@ -3591,6 +3732,9 @@ async function resolvePinvouReview(resolutions, actions) { return pinvouSharedwe
   // 整卡跳过:Boss 看了不处理这次检阅 → 直接关窗(sidecar entry 留着、无 resolution,无害)。
 function dismissPinvouReview() { return pinvouSharedweb().dismissPinvouReview(); }
 function applyWorkspaceReboundMark(payload) { return pinvouSharedweb().applyWorkspaceReboundMark(payload); }
+// 官方 persistMessagesFor(T4a lane 本体)落盘产物索引前经 rebase 重定向;
+// sync 合并取 A 形 persist 本体时须随行本委托（A web/bridge.js 同形）。
+function rebaseArtifactPathsForRebind(sid, paths) { return pinvouSharedweb().rebaseArtifactPathsForRebind(sid, paths); }
   // 把当前 session 的审查时间线(含勾选写回的 resolution)重新落盘。返回 promise 供 await。
 
   // Same transport timeout as the Tauri bridge's stop/interrupt cancels
@@ -5136,6 +5280,8 @@ async function submitUserInput(itemId, toolCallId, answers, questions) { return 
   }
 
   // ── 产物面板 ─────────────────────────────────────────────────────
+  async function compactNow() { return pinvouSharedweb().compactNow(); }
+
   function invokeArtifact(nativeCommand, webCommand, path, sessionId, extra) {
     const args = Object.assign({ path }, extra || {});
     if (IS_WEB) {
@@ -6375,7 +6521,9 @@ function appendVoiceText(base, text) { return pinvouSharedweb().appendVoiceText(
     discardPlan,
     exitPlanToYolo,
     setPlanModeNext,
+    setDraftMode,
     setModeLane,
+    refreshModeDefaults,
     // Web stubs for desktop-only capabilities (bound-workspace sessions / YOLO
     // confirmation gate; API symmetric on both sides)
     getSessionWorkspaceBinding,
@@ -6392,6 +6540,7 @@ function appendVoiceText(base, text) { return pinvouSharedweb().appendVoiceText(
     dismissPinvouReview,
     // 编辑/压缩
     editLastTurn,
+    compactNow,
     // 产物
     artifactInfo,
     readArtifactText,

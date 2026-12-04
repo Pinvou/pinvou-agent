@@ -10,11 +10,17 @@ const DESIGN_MESSAGE_TYPES = {
 };
 
 function buildDesignRuntimeScript() {
-  // Message types are injected verbatim from DESIGN_MESSAGE_TYPES as the IIFE
-  // argument (the function body is itself a template interpolation, so a
-  // nested ${...} would not parse) and the 8 'pinvou:design-*' strings exist
-  // only once in the source tree.
-  return `(${function designRuntime(TYPES) {
+  return `(${function designRuntime() {
+    const TYPES = {
+      READY: 'pinvou:design-runtime-ready',
+      ELEMENT_SELECTED: 'pinvou:design-element-selected',
+      APPLY_CHANGE: 'pinvou:design-apply-change',
+      CHANGE_APPLIED: 'pinvou:design-change-applied',
+      ELEMENT_MUTATED: 'pinvou:design-element-mutated',
+      CLEAR_CHANGES: 'pinvou:design-clear-changes',
+      ERROR: 'pinvou:design-runtime-error',
+      DESTROY: 'pinvou:design-runtime-destroy',
+    };
     const STYLE_FIELDS = ['color','backgroundColor','fontSize','fontWeight','width','height','minWidth','maxWidth','minHeight','maxHeight','display','position','top','right','bottom','left','zIndex','opacity','lineHeight','letterSpacing','textAlign','fontFamily','backgroundImage','backgroundSize','backgroundPosition','backgroundRepeat','marginTop','marginRight','marginBottom','marginLeft','paddingTop','paddingRight','paddingBottom','paddingLeft','gap','rowGap','columnGap','flexDirection','justifyContent','alignItems','overflow','borderTopColor','borderTopLeftRadius','borderRadius','visibility','cursor'];
     const DATA_ID = 'data-pinvou-design-id';
     let nextId = 1;
@@ -83,6 +89,16 @@ function buildDesignRuntimeScript() {
       const text = String(element.textContent || '').trim().replaceAll(/\s+/g, ' ');
       if (text) return tag + ' "' + (text.length > 24 ? text.slice(0, 23) + '...' : text) + '"';
       return tag;
+    }
+
+    function breadcrumbs(element) {
+      const items = [];
+      let current = element;
+      while (current && current.nodeType === 1 && current !== document.documentElement && items.length < 8) {
+        items.unshift(selectorPart(current));
+        current = current.parentElement;
+      }
+      return items;
     }
 
     function elementId(element) {
@@ -331,6 +347,7 @@ function buildDesignRuntimeScript() {
         label: elementLabel(element),
         tagName: element.tagName.toLowerCase(),
         className: element.className && typeof element.className === 'string' ? element.className : '',
+        breadcrumbs: breadcrumbs(element),
         // eslint-disable-next-line unicorn/prefer-dom-node-text-content -- innerText takes the rendered text (<br>/block line breaks); textContent is only the fallback for detached nodes
         text: String(element.innerText || element.textContent || '').trim().slice(0, 240),
         rect: {
@@ -350,8 +367,7 @@ function buildDesignRuntimeScript() {
 
     function rememberOriginal(selector, element, type, property, originalValue, hasOriginalValue) {
       if (!selector || !element) return;
-      if (!originals[selector]) originals[selector] = { text: null, styles: Object.create(null) };
-      const bucket = originals[selector];
+      const bucket = originals[selector] || (originals[selector] = { text: null, styles: Object.create(null) });
       if (type === 'text' && bucket.text == null) {
         bucket.text = hasOriginalValue ? String(originalValue == null ? '' : originalValue) : (element.textContent || '');
       }

@@ -25,6 +25,17 @@ mod stall;
 mod store;
 pub mod workspace;
 
+#[derive(Debug)]
+pub(crate) struct AcpPromptValidationError(String);
+
+impl std::fmt::Display for AcpPromptValidationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for AcpPromptValidationError {}
+
 // 纯提取：连接池自身仍是本 facade 的 impl 块；安装、登录与 Kimi 内省的
 // 无副作用自由函数已迁入对应子模块，这里显式引入 mod.rs 实际使用的符号。
 use install::{
@@ -32,7 +43,7 @@ use install::{
     claude_version_supported, clear_install_outcome, clear_install_progress,
     codex_path_for_adapter, codex_upgrade_required, codex_version_changed, command_version_output,
     detect_install_source, fill_install_outcome, fill_install_progress, find_in_path,
-    install_action_for, installed_node_version, kill_install_process_tree, kimi_version_supported,
+    install_action_for, installed_node_version, kimi_version_supported,
     move_official_binaries_aside, node_major_version, npm_executable, npm_package,
     official_script_supported, official_script_urls, parse_install_action, path_install_source,
     record_install_outcome, resolve_adapter_from, resolve_claude_adapter_from, resolve_claude_cli,
@@ -348,6 +359,10 @@ impl Drop for TestDir {
     }
 }
 
+/// Retry hints of at least this many milliseconds are phrased in seconds
+/// instead of raw ms, so long backoffs read as actionable waits.
+const RETRY_HINT_SECONDS_MIN_MS: u128 = 2_000;
+
 /// Minimum idle time before a rebind may reclaim a resident ACP runtime.
 ///
 /// Part of closing the pre-admission window (review #463 round-8 M1): the
@@ -407,7 +422,7 @@ impl Drop for PromptAdmissionGuard<'_> {
         // the count for every later guard pair.
         //
         // Rust 1.99 deprecated fetch_update (renamed to try_update); the MSRV
-        // (1.90) predates the new name, so keep the old call.
+        // (1.89) predates the new name, so keep the old call.
         #[allow(deprecated)]
         let _ = self
             .pending
@@ -451,10 +466,6 @@ fn rebind_evictable(
 /// reported as busy / "not idle", never as success, and the user's retry
 /// converges once the spawn settles.
 const REBIND_ACP_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
-
-/// Retry hints of at least this many milliseconds are phrased in seconds
-/// instead of raw ms, so long backoffs read as actionable waits.
-const RETRY_HINT_SECONDS_MIN_MS: u128 = 2_000;
 
 /// Complete a claimed turn in the shared order: timing, then admission gate.
 ///
@@ -853,11 +864,27 @@ fn code_session_owner_alive(agents: &SessionAgentStore, session_id: &str) -> boo
         store::OwnerRecordState::InvalidId => true,
         store::OwnerRecordState::ProbeError(kind) => {
             eprintln!(
-                "[pinvou3-app] code session owner probe failed, treating {session_id} as live (io kind: {kind})"
+                "[pinvou3-app] code session owner probe failed for session {}, treating it as live (io kind: {kind})",
+                session_log_fingerprint(session_id)
             );
             true
         }
     }
+}
+
+/// Stable, non-identifying log fingerprint for a session id (FNV-1a 64). Boot
+/// diagnostics need to correlate repeated probe/prune failures against the
+/// same record, but the raw session identifier must not reach the cleartext
+/// stderr log (CodeQL rust/cleartext-logging); the fingerprint keeps that
+/// correlation without writing the id itself. Not security-critical — it only
+/// needs to be deterministic within one installation's log.
+fn session_log_fingerprint(session_id: &str) -> String {
+    let hash = session_id
+        .bytes()
+        .fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+        });
+    format!("{hash:016x}")
 }
 
 /// Boot-time prune of dead index entries: retention evictions delete the
@@ -888,11 +915,13 @@ fn prune_dead_code_index_entries(agents: &SessionAgentStore) -> usize {
             Ok(()) => {
                 pruned += 1;
                 eprintln!(
-                    "[pinvou3-app] pruned dead native code session index record for {session_id}"
+                    "[pinvou3-app] pruned dead native code session index record for session {}",
+                    session_log_fingerprint(&session_id)
                 );
             }
             Err(error) => eprintln!(
-                "[pinvou3-app] native code session {session_id} index prune failed: {error:#}"
+                "[pinvou3-app] native code session {} index prune failed: {error:#}",
+                session_log_fingerprint(&session_id)
             ),
         }
     }
@@ -1201,6 +1230,17 @@ struct PendingPermission {
     response_tx: oneshot::Sender<RequestPermissionResponse>,
 }
 
+impl PendingPermission {
+    /// 统一回复出口：回复前刷新活动时钟（用户作答即人类活动），发送失败
+    /// （回调已被取消/清场）以稳定错误上抛，由调用方决定是否记录。
+    fn respond(self, response: RequestPermissionResponse) -> Result<()> {
+        stall::mark_activity(&self.activity);
+        self.response_tx
+            .send(response)
+            .map_err(|_| anyhow!("remote_permission_closed"))
+    }
+}
+
 struct PendingElicitation {
     view: CodexAcpPendingElicitation,
     activity: stall::ActivityClock,
@@ -1264,8 +1304,9 @@ struct AcpSession {
     connection: ConnectionTo<Agent>,
     acp_session_id: String,
     bridge: EventBridge,
+    backend: AgentBackend,
     busy: AtomicBool,
-    configuring: AtomicBool,
+    configuring: Arc<AtomicBool>,
     /// Count of senders between resolving this runtime for a prompt and
     /// admitting the turn, so a rebind eviction cannot shut it down under any
     /// of them (see [`PromptAdmissionGuard`] — counter, not flag, because
@@ -1282,13 +1323,6 @@ struct AcpSession {
     /// PID of the process directly spawned by Pinvou. Resource sampling walks
     /// descendants from this stable ownership anchor and never records argv.
     root_pid: u32,
-    /// Static agent id (`codex`/`claude`/`kimi`) kept only as the resource
-    /// ledger's per-role aggregation label; it carries no process details.
-    resource_role: &'static str,
-    /// Lifecycle of this spawned runtime generation (running / expected
-    /// shutdown / unexpected exit). `get_or_spawn` consults it under the pool
-    /// lock so a dead runtime is reclaimed instead of reused blindly, and its
-    /// exit feeds the session's crash budget exactly once.
     lifecycle: Arc<RuntimeLifecycle>,
     /// 最近一次请求/响应时刻（空闲回收巡检用）。任何直接到达该会话的请求
     /// （发消息、改配置、状态查询复用）与 prompt 响应返回都会刷新。
@@ -1648,19 +1682,19 @@ pub struct AcpPool {
     config_defaults: AcpConfigDefaultsStore,
     acp_metadata_backends: Arc<parking_lot::RwLock<HashMap<String, AgentBackend>>>,
     session_store: SessionStore,
-    installing_agents: Arc<parking_lot::RwLock<HashSet<AgentBackend>>>,
+    install_operations: InstallOperationStore,
+    /// 安装进程树注册表：取消时使用创建阶段持有的内核归属 guard 终止整树。
+    install_children: Arc<
+        parking_lot::Mutex<HashMap<AgentBackend, crate::platform::process::ManagedProcessTree>>,
+    >,
     /// Active-window registry for `install_agent` (registered at entry,
     /// unregistered after the outcome is recorded): covers the preflight
     /// window and the post-command probe/finalize window. Together with
-    /// `installing_agents` it keeps `status.installing` up so that
+    /// `install_operations` it keeps `status.installing` up so that
     /// `installing=false` implies `install_finished` is already in place,
     /// and the remounted panel's install poller never stops in the gap (see
     /// the ProvidersSection heal effect).
     install_active: Arc<parking_lot::RwLock<HashSet<AgentBackend>>>,
-    /// 安装子进程 pid 注册表：取消安装时按 pid 杀进程树。
-    install_children: Arc<parking_lot::Mutex<HashMap<AgentBackend, u32>>>,
-    /// 取消标记：取消命令写入，安装等待侧在失败出口消费并以「安装已取消」收尾。
-    install_cancelled: Arc<parking_lot::Mutex<HashSet<AgentBackend>>>,
     /// Monotonic runtime generation counter: every spawned ACP child gets a
     /// fresh generation so per-instance lifecycle state can never be confused
     /// with a replacement's.
@@ -1679,6 +1713,7 @@ pub struct AcpPool {
     /// retirements that clear the crash budget, and consumed at the publish
     /// site together with the call-local restart flags.
     runtime_restart_disclosures: Arc<parking_lot::Mutex<HashMap<String, RuntimeRestart>>>,
+    resource_ledger: Arc<parking_lot::Mutex<AcpResourceLedger>>,
     login_states: Arc<parking_lot::RwLock<HashMap<AgentBackend, AgentLoginState>>>,
     login_inputs: Arc<Mutex<HashMap<AgentBackend, ChildStdin>>>,
     codex_upgrade_required: Arc<AtomicBool>,
@@ -1704,12 +1739,95 @@ pub struct AcpPool {
     /// 任一 clone 释放都会误停巡检。pool 是进程级 managed state，巡检随进程
     /// 退出自然终止；guard 的 Drop 清理仅作防御（见 start_idle_reaper 注释）。
     idle_reaper: Arc<parking_lot::Mutex<Option<IdleReaperGuard>>>,
-    /// ACP runtime resource ledger: aggregates process count and RSS of the
-    /// resident ACP process trees and writes one local diagnostics line only
-    /// when the aggregates change enough (no upload, no cmdline/env/path or
-    /// any other process detail). Arc + parking_lot mutex so the inspection
-    /// tick can sample on a blocking thread.
-    resource_ledger: Arc<parking_lot::Mutex<AcpResourceLedger>>,
+}
+
+/// 同一 Agent 的安装/升级互斥，不同 Agent 的状态与任务彼此隔离。
+/// guard 在外部命令完成后显式 drop，使随后返回的 status 已恢复 installing=false；
+/// 提前返回或 panic 时 Drop 仍会兜底清理。
+#[derive(Default)]
+struct InstallOperationState {
+    active: HashSet<AgentBackend>,
+    cancelled: HashSet<AgentBackend>,
+}
+
+impl InstallOperationState {
+    fn begin(&mut self, backend: AgentBackend) -> bool {
+        if !self.active.insert(backend) {
+            return false;
+        }
+        // This cleanup and publishing `active` share one lock. A cancellation
+        // that observes the new operation can only run after this point and
+        // therefore can never be mistaken for a stale marker and removed.
+        self.cancelled.remove(&backend);
+        true
+    }
+
+    fn request_cancel(&mut self, backend: AgentBackend) -> bool {
+        if !self.active.contains(&backend) {
+            return false;
+        }
+        self.cancelled.insert(backend);
+        true
+    }
+
+    /// Arms the cancel marker without requiring an active external command:
+    /// covers the preflight / post-command finalize window of the install
+    /// active registry, where there is no process tree to terminate. The
+    /// spawn-time recheck or the record-time consumption picks it up.
+    fn arm_cancel(&mut self, backend: AgentBackend) {
+        self.cancelled.insert(backend);
+    }
+
+    fn is_active(&self, backend: AgentBackend) -> bool {
+        self.active.contains(&backend)
+    }
+
+    fn is_cancelled(&self, backend: AgentBackend) -> bool {
+        self.cancelled.contains(&backend)
+    }
+
+    fn take_cancelled(&mut self, backend: AgentBackend) -> bool {
+        self.cancelled.remove(&backend)
+    }
+
+    fn finish(&mut self, backend: AgentBackend) {
+        self.active.remove(&backend);
+        self.cancelled.remove(&backend);
+    }
+}
+
+type InstallOperationStore = Arc<parking_lot::Mutex<InstallOperationState>>;
+
+/// Mark cancellation and capture the exact currently owned tree under one
+/// operation lock. The tree is terminated after both locks are released, so a
+/// completed operation/new start cannot redirect a late cancel to the new tree.
+fn capture_cancelled_install_tree(
+    operations: &InstallOperationStore,
+    children: &Arc<
+        parking_lot::Mutex<HashMap<AgentBackend, crate::platform::process::ManagedProcessTree>>,
+    >,
+    backend: AgentBackend,
+) -> Result<Option<crate::platform::process::ManagedProcessTree>> {
+    capture_cancelled_install_tree_at_boundary(operations, children, backend, || {})
+}
+
+fn capture_cancelled_install_tree_at_boundary(
+    operations: &InstallOperationStore,
+    children: &Arc<
+        parking_lot::Mutex<HashMap<AgentBackend, crate::platform::process::ManagedProcessTree>>,
+    >,
+    backend: AgentBackend,
+    before_tree_capture: impl FnOnce(),
+) -> Result<Option<crate::platform::process::ManagedProcessTree>> {
+    let mut state = operations.lock();
+    if !state.request_cancel(backend) {
+        bail!("{} 当前没有正在进行的安装", backend.display_name());
+    }
+    // Sole nested lock order: operations -> children. Registration and child
+    // cleanup take only children; operation start/finish take only operations.
+    before_tree_capture();
+    let tree = children.lock().get(&backend).cloned();
+    Ok(tree)
 }
 
 /// Mutually exclusive install/upgrade per Agent; different Agents stay
@@ -1719,20 +1837,17 @@ pub struct AcpPool {
 /// active-window registry until the outcome is recorded (see
 /// `install_agent`); Drop still cleans up on early returns and panics.
 struct AgentInstallGuard {
-    installing_agents: Arc<parking_lot::RwLock<HashSet<AgentBackend>>>,
+    operations: InstallOperationStore,
     backend: AgentBackend,
 }
 
 impl AgentInstallGuard {
-    fn try_start(
-        installing_agents: &Arc<parking_lot::RwLock<HashSet<AgentBackend>>>,
-        backend: AgentBackend,
-    ) -> Option<Self> {
-        if !installing_agents.write().insert(backend) {
+    fn try_start(operations: &InstallOperationStore, backend: AgentBackend) -> Option<Self> {
+        if !operations.lock().begin(backend) {
             return None;
         }
         Some(Self {
-            installing_agents: installing_agents.clone(),
+            operations: operations.clone(),
             backend,
         })
     }
@@ -1740,7 +1855,7 @@ impl AgentInstallGuard {
 
 impl Drop for AgentInstallGuard {
     fn drop(&mut self) {
-        self.installing_agents.write().remove(&self.backend);
+        self.operations.lock().finish(self.backend);
     }
 }
 
@@ -1781,95 +1896,52 @@ impl Drop for InstallActiveGuard {
     }
 }
 
-/// Registration guard for the install child process: registers the pid after a
-/// successful spawn and unregisters it on every exit path (completion, failure,
-/// timeout, cancel) so a stale pid never kills a process the OS has since reused.
-///
-/// Reclaim semantics follow whether the direct child has been reaped by a wait:
-/// - Not yet reaped (early error return, a panic before the wait, a wait that
-///   returned `Err`): the reap state is unknown — the pid may still name a live
-///   process, or may already have been freed. The armed `Drop` still reclaims
-///   the whole tree by pid as a best effort, because after such an exit nobody
-///   can cancel the descendants spawned by npm / the vendor script. Unix kills
-///   the process group (the installer runs as its own group leader; ESRCH-safe,
-///   at worst a no-op); Windows uses the bounded `taskkill /T`, the same path
-///   the cancel command uses — there a freed-and-recycled pid could hit an
-///   unrelated tree, accepted because this arm only fires on exits that never
-///   reached a terminal wait.
-/// - Reaped (the wait returned `Ok`): settle immediately at the wait site
-///   through [`InstallChildGuard::settle_reaped`] — after a reap the pid may
-///   already be recycled and the `Drop` must never kill by it. The failure and
-///   timeout exits then call [`InstallChildGuard::reclaim_group_survivors`]
-///   once: unix reclaims the process group (survivors of the leader are still
-///   members, an empty group is ESRCH-safe); Windows skips the kill
-///   (`taskkill /T` on a dead root cannot reach its orphans).
-/// - Explicit success (including the idempotent kind): settled at the same
-///   wait site and nothing is reclaimed — the installer wound down its own
-///   children.
+/// 安装子进程 pid 登记 guard：spawn 成功后登记，drop 时（完成/失败/超时/取消
+/// 任意出口）统一注销，避免残留 pid 在后续取消时误杀被系统复用的进程。
+/// 安装进程树登记 guard：spawn 成功并建立平台归属后登记，drop 时（完成/失败/
+/// 超时/取消任意出口）统一注销；只有明确成功才解除异常回收。Windows 保存 Job
+/// Object，而非可复用的裸 PID。
 struct InstallChildGuard {
-    install_children: Arc<parking_lot::Mutex<HashMap<AgentBackend, u32>>>,
+    install_children: Arc<
+        parking_lot::Mutex<HashMap<AgentBackend, crate::platform::process::ManagedProcessTree>>,
+    >,
     backend: AgentBackend,
-    pid: Option<u32>,
+    process_tree: crate::platform::process::ManagedProcessTree,
     armed: bool,
 }
 
 impl InstallChildGuard {
     fn register(
-        install_children: &Arc<parking_lot::Mutex<HashMap<AgentBackend, u32>>>,
+        install_children: &Arc<
+            parking_lot::Mutex<HashMap<AgentBackend, crate::platform::process::ManagedProcessTree>>,
+        >,
         backend: AgentBackend,
-        pid: Option<u32>,
+        process_tree: crate::platform::process::ManagedProcessTree,
     ) -> Self {
-        if let Some(pid) = pid {
-            install_children.lock().insert(backend, pid);
-        }
+        install_children
+            .lock()
+            .insert(backend, process_tree.clone());
         Self {
             install_children: install_children.clone(),
             backend,
-            pid,
+            process_tree,
             armed: true,
         }
     }
 
-    /// The caller's wait returned `Ok`: the direct child has been reaped and
-    /// its pid no longer names a live process. Settle immediately at the wait
-    /// site — before any further await or fallible step — so a panic in
-    /// between can never drop the guard armed on a pid the OS may already
-    /// have handed to another process.
-    fn settle_reaped(&mut self) {
+    fn disarm(&mut self) {
         self.armed = false;
-        // The reaped pid no longer names a live process: drop the registry
-        // entry now so a user cancel during the post-wait tail cannot
-        // tree-kill by the freed pid (the Drop's removal then finds nothing).
-        self.install_children.lock().remove(&self.backend);
-    }
-
-    /// Best-effort reclaim of process-group survivors after the leader was
-    /// reaped on a failure/timeout exit. Survivors that outlived the leader
-    /// are still group members, so one group kill reaches them; an empty
-    /// group is ESRCH-safe. Windows skips the kill: `taskkill /T` walks the
-    /// parent-child snapshot from the given root, a dead root's orphans are
-    /// re-parented and unreachable, and by a possibly recycled pid the kill
-    /// would hit an unrelated process tree.
-    fn reclaim_group_survivors(&self) {
-        if !crate::platform::capabilities::is_windows() {
-            if let Some(pid) = self.pid {
-                kill_install_process_tree(pid);
-            }
-        }
     }
 }
 
 impl Drop for InstallChildGuard {
     fn drop(&mut self) {
         self.install_children.lock().remove(&self.backend);
-        // Unregistering must not keep the entry alive, but an armed Drop — an
-        // exit that never reached a terminal wait — still reclaims the whole
-        // child tree outside the registry lock. Detached: the Windows kill is
-        // bounded (2 s) but must not stall the runtime worker that is
-        // unwinding this frame.
+        // The own tree survives unregistering. Future abort, panic and every
+        // unsuccessful exit reclaim descendants outside the registry lock.
         if self.armed {
-            if let Some(pid) = self.pid {
-                std::thread::spawn(move || kill_install_process_tree(pid));
+            if let Err(error) = self.process_tree.terminate() {
+                eprintln!("[pinvou3-app] failed to reclaim aborted install tree: {error:#}");
             }
         }
     }
@@ -2100,13 +2172,13 @@ impl AcpPool {
             config_defaults,
             acp_metadata_backends: Arc::new(parking_lot::RwLock::new(acp_metadata_backends)),
             session_store,
-            installing_agents: Arc::new(parking_lot::RwLock::new(HashSet::new())),
-            install_active: Arc::new(parking_lot::RwLock::new(HashSet::new())),
+            install_operations: Arc::new(parking_lot::Mutex::new(InstallOperationState::default())),
             install_children: Arc::new(parking_lot::Mutex::new(HashMap::new())),
-            install_cancelled: Arc::new(parking_lot::Mutex::new(HashSet::new())),
+            install_active: Arc::new(parking_lot::RwLock::new(HashSet::new())),
             runtime_generation: Arc::new(AtomicU64::new(0)),
             runtime_crash_budgets: Arc::new(parking_lot::Mutex::new(HashMap::new())),
             runtime_restart_disclosures: Arc::new(parking_lot::Mutex::new(HashMap::new())),
+            resource_ledger: Arc::new(parking_lot::Mutex::new(AcpResourceLedger::default())),
             login_states: Arc::new(parking_lot::RwLock::new(HashMap::new())),
             login_inputs: Arc::new(Mutex::new(HashMap::new())),
             codex_upgrade_required: Arc::new(AtomicBool::new(false)),
@@ -2126,7 +2198,6 @@ impl AcpPool {
                 crate::platform::credential_store::SystemCredentialStore::new(),
             )?),
             idle_reaper: Arc::new(parking_lot::Mutex::new(None)),
-            resource_ledger: Arc::new(parking_lot::Mutex::new(AcpResourceLedger::default())),
         })
     }
 
@@ -2395,7 +2466,7 @@ impl AcpPool {
             // the authenticated gate keeps looking at the install lock only —
             // probes keep running inside the active window and an installed,
             // authenticated agent must not flash as unauthenticated.
-            let guard_installing = self.installing_agents.read().contains(&backend);
+            let guard_installing = self.install_operations.lock().is_active(backend);
             let installing = guard_installing || self.install_active.read().contains(&backend);
             let kimi_version = kimi.as_ref().and_then(|cli| cli.version.clone());
             let install_source = kimi
@@ -2545,7 +2616,7 @@ impl AcpPool {
         // the authenticated gate keeps looking at the install lock only —
         // probes keep running inside the active window and an authenticated
         // agent must not flash as unauthenticated.
-        let guard_installing = self.installing_agents.read().contains(&backend);
+        let guard_installing = self.install_operations.lock().is_active(backend);
         let installing = guard_installing || self.install_active.read().contains(&backend);
         let authenticated = !login.in_progress
             && !guard_installing
@@ -2818,7 +2889,7 @@ impl AcpPool {
                 backend.display_name()
             );
         }
-        let Some(install_guard) = AgentInstallGuard::try_start(&self.installing_agents, backend)
+        let Some(install_guard) = AgentInstallGuard::try_start(&self.install_operations, backend)
         else {
             diagnostics::write(
                 &operation_id,
@@ -2827,13 +2898,14 @@ impl AcpPool {
             );
             bail!("{} 正在通过 Homebrew 安装，请稍候", backend.display_name());
         };
+        // try_start 在发布 active 的同一临界区清理旧取消标记；发布后的取消不会丢失。
         diagnostics::write(
             &operation_id,
             "homebrew:start",
             format!("agent={}", backend.agent_id().unwrap_or("unknown")),
         );
         // The brew list probe is a blocking subprocess, so keep spawn_blocking; the subprocess execution
-        // skeleton (register pid / cancel recheck / streaming output / 600s timeout / cancel rewrite) is
+        // skeleton (register tree / cancel recheck / streaming output / 600s timeout / cancel rewrite) is
         // install.rs's run_managed_install, which run_brew_install shares with the script/npm channels.
         // brew previously had no timeout, and a hang would hold the install mutex guard forever.
         let result = match tokio::task::spawn_blocking(move || {
@@ -2852,7 +2924,7 @@ impl AcpPool {
                     backend,
                     &operation_id,
                     &self.install_children,
-                    &self.install_cancelled,
+                    &self.install_operations,
                     &args,
                     command,
                 )
@@ -3032,7 +3104,7 @@ impl AcpPool {
         // install, and a marker left over by an earlier run whose window
         // ended abnormally must not kill this run at the spawn-time recheck.
         clear_install_outcome(&self.app, backend);
-        self.install_cancelled.lock().remove(&backend);
+        self.install_operations.lock().take_cancelled(backend);
         let result = self.install_agent_inner(backend, action).await;
         // Record the real outcome when wrapping up. The command return value
         // only reaches the frontend instance alive at initiation time — once
@@ -3045,7 +3117,7 @@ impl AcpPool {
         // whose natural failure won the race against the spawn-time recheck,
         // so the run reports cancelled per user intent (an in-command cancel
         // has already consumed the marker to rewrite its own failure).
-        let cancel_pending = self.install_cancelled.lock().remove(&backend);
+        let cancel_pending = self.install_operations.lock().take_cancelled(backend);
         let error_detail = result.as_ref().err().map(|error| format!("{error:#}"));
         let (outcome, returned_error) = settle_install_result(
             result.is_ok(),
@@ -3227,11 +3299,12 @@ impl AcpPool {
             diagnostics::write(&operation_id, "npm:unsupported", "result=rejected");
             bail!("{} 不支持 npm 全局升级", backend.display_name());
         }
-        let Some(install_guard) = AgentInstallGuard::try_start(&self.installing_agents, backend)
+        let Some(install_guard) = AgentInstallGuard::try_start(&self.install_operations, backend)
         else {
             diagnostics::write(&operation_id, "npm:already_installing", "result=rejected");
             bail!("{} 正在升级，请稍候", backend.display_name());
         };
+        // try_start 在发布 active 的同一临界区清理旧取消标记；发布后的取消不会丢失。
         // Rename the old binary installed by the official script and move it
         // aside first: only when the script path is the currently resolved,
         // effective CLI is the new version npm installs into the global
@@ -3304,7 +3377,7 @@ impl AcpPool {
             backend,
             &operation_id,
             &self.install_children,
-            &self.install_cancelled,
+            &self.install_operations,
         )
         .await;
         if result.is_err() && !moved_backups.is_empty() {
@@ -3364,7 +3437,7 @@ impl AcpPool {
                 backend.display_name()
             );
         }
-        let Some(install_guard) = AgentInstallGuard::try_start(&self.installing_agents, backend)
+        let Some(install_guard) = AgentInstallGuard::try_start(&self.install_operations, backend)
         else {
             diagnostics::write(
                 &operation_id,
@@ -3373,6 +3446,7 @@ impl AcpPool {
             );
             bail!("{} 正在安装，请稍候", backend.display_name());
         };
+        // try_start 在发布 active 的同一临界区清理旧取消标记；发布后的取消不会丢失。
         // 升级前把官方脚本目标路径的旧二进制改名移开：Claude 官方 install
         // 子命令检测到「已存在 native installation」时会跳过覆盖却仍输出成功
         // （假成功，实测）。移开后脚本走全新安装路径；脚本失败时恢复旧文件，
@@ -3415,7 +3489,7 @@ impl AcpPool {
             backend,
             &operation_id,
             &self.install_children,
-            &self.install_cancelled,
+            &self.install_operations,
         )
         .await;
         if result.is_err() && !moved_backups.is_empty() {
@@ -3463,8 +3537,8 @@ impl AcpPool {
         }
     }
 
-    /// Cancels a running Agent CLI install: arms the cancel marker and kills
-    /// the registered process tree by pid. The wait side sees the marker and
+    /// Cancels a running Agent CLI install: arms the cancel marker and terminates the
+    /// registered managed process tree. The wait side sees the marker and
     /// wraps up as cancelled, and `installing` drops when that run exits.
     /// The preflight / post-command finalize window (active window already
     /// registered, external command not yet spawned or already exited) has
@@ -3475,22 +3549,27 @@ impl AcpPool {
         if !backend.is_acp() {
             bail!("Agent 不是 ACP 后端: {agent_id}");
         }
-        let guard_held = self.installing_agents.read().contains(&backend);
+        let guard_held = self.install_operations.lock().is_active(backend);
         if !guard_held && !self.install_active.read().contains(&backend) {
             bail!("{} 当前没有正在进行的安装", backend.display_name());
         }
-        self.install_cancelled.lock().insert(backend);
+        // Arm the marker even outside the external-command window: a
+        // preflight / post-command finalize cancel has no tree to terminate —
+        // the spawn-time recheck or the record-time consumption handles it.
+        self.install_operations.lock().arm_cancel(backend);
         if guard_held {
-            // Bind before awaiting: an `if let` scrutinee temporary (the
-            // parking_lot guard here) lives to the end of the statement, and
-            // a non-Send guard held across the await below would make this
-            // future !Send.
-            let pid = self.install_children.lock().get(&backend).copied();
-            if let Some(pid) = pid {
-                // Same blocking-pool discipline as the install-lane kills:
-                // the Windows taskkill wait is budgeted (2 s) and must not
-                // stall an async runtime worker from the cancel command.
-                let _ = tokio::task::spawn_blocking(move || kill_install_process_tree(pid)).await;
+            let process_tree = capture_cancelled_install_tree(
+                &self.install_operations,
+                &self.install_children,
+                backend,
+            )?;
+            if let Some(process_tree) = process_tree {
+                if let Err(error) = process_tree.terminate() {
+                    eprintln!(
+                        "[pinvou3-app] failed to terminate {} install process tree: {error:#}",
+                        backend.display_name()
+                    );
+                }
             }
         }
         Ok(self.status_for_async(backend).await)
@@ -3585,20 +3664,22 @@ impl AcpPool {
                     continue;
                 };
                 // A completed install/upgrade restart is not a crash: the
-                // rebuilt runtime must start with a clean crash budget.
-                // The clears, the card settlement and the journal flush all
-                // stay inside this take's critical section: they are keyed
-                // by session id, and the sessions lock is what orders them
-                // against a concurrent `get_or_spawn` — a clear (or a
-                // buffered drop-flush) running after that call re-seeded the
-                // session could erase the successor's fresh crash state or
-                // regress its journal sequence.
+                // rebuilt runtime must start with a clean crash budget and no
+                // parked restart disclosure. The clears, the card settlement
+                // and the journal flush all stay inside this take's critical
+                // section: they are keyed by session id, and the sessions lock
+                // is what orders them against a concurrent `get_or_spawn` — a
+                // clear (or a buffered drop-flush) running after that call
+                // re-seeded the session could erase the successor's fresh
+                // crash state or regress its journal sequence.
                 self.clear_retirement_bookkeeping(&session_id);
-                self.cancel_runtime_pending_cards(&session_id, Some(&runtime.bridge))
-                    .await;
                 // runtime 已从共享表移除，避免新请求继续复用旧账号进程；显式使用旧
                 // runtime 的 bridge 记录取消事件，让 timeline、acp-state 与前端 pending
                 // 状态同时收口。
+                self.cancel_pending_permissions_with_bridge(&session_id, Some(&runtime.bridge))
+                    .await;
+                self.cancel_pending_elicitations_with_bridge(&session_id, Some(&runtime.bridge))
+                    .await;
                 runtime.bridge.flush_journal();
                 runtimes.push((session_id, runtime));
             }
@@ -4350,12 +4431,14 @@ impl AcpPool {
                 if runtime.busy.load(Ordering::Acquire) {
                     let turn_id = runtime.bridge.current_turn_id();
                     runtime.cancel();
-                    // Journal the cancel request before scheduling the settle
-                    // watchdog: the timeline journal then records that the
-                    // stop was requested even when the agent never answers and
-                    // the watchdog has to settle locally. This is a journal
-                    // record only — acp-state `lastStatus` is not patched and
-                    // the UI renders no cancelling state from it.
+                    // Journal the cancel request against the captured busy
+                    // turn before scheduling the settle watchdog: the
+                    // timeline journal then records that the stop was
+                    // requested (and which turn it belongs to) even when the
+                    // agent never answers and the watchdog has to settle
+                    // locally. This is a journal record only — acp-state
+                    // `lastStatus` is not patched and the UI renders no
+                    // cancelling state from it.
                     runtime.bridge.emit_with_turn(
                         turn_id.clone(),
                         "cancel_requested",
@@ -4457,24 +4540,6 @@ impl AcpPool {
         });
     }
 
-    /// Drop a session's crash budget and any parked restart disclosure
-    /// together. Callers MUST hold the pool sessions lock: both maps are
-    /// keyed by session id, so taking them inside the same critical section
-    /// as the runtime removal is what orders them against a concurrent
-    /// `get_or_spawn` — that call performs every one of its own budget and
-    /// disclosure accesses while holding the lock, so a clear outside it
-    /// could interleave with a successor's spawn and erase freshly recorded
-    /// crash throttling or a parked replacement notice (a no-await span does
-    /// not: on the multi-thread runtime another worker can hold the lock and
-    /// run a full spawn while this task is descheduled between two
-    /// statements). `restart_agent_sessions`, `shutdown_all` and the
-    /// `get_or_spawn` arms hold the lock across their own map accesses for
-    /// the same reason.
-    fn clear_retirement_bookkeeping(&self, session_id: &str) {
-        self.runtime_crash_budgets.lock().remove(session_id);
-        self.runtime_restart_disclosures.lock().remove(session_id);
-    }
-
     pub async fn evict(&self, session_id: &str) {
         self.cancel_pending_permissions(session_id).await;
         self.cancel_pending_elicitations(session_id).await;
@@ -4487,25 +4552,41 @@ impl AcpPool {
         // probes) self-heal on the next list(); idle eviction goes through
         // `evict_if_idle`, never through this path, so its map entries stay.
         self.acp_metadata_backends.write().remove(session_id);
-        let taken = {
+        let runtime = {
             let mut sessions = self.sessions.lock().await;
-            let taken = sessions.remove(session_id);
+            let runtime = sessions.remove(session_id);
             // A deliberate eviction is not a crash: drop the session's crash
-            // budget together with the runtime so the next spawn starts
-            // clean. Cleared inside the take's critical section (see
-            // [`Self::clear_retirement_bookkeeping`]); the journal flush is
-            // under the same section so the card settlements cancelled above
-            // are durable before any concurrent `get_or_spawn` can seed a
-            // replacement's EventBridge sequence from this journal.
+            // budget and any parked restart disclosure together with the
+            // runtime so the next spawn starts clean. Cleared inside the
+            // take's critical section (see [`Self::clear_retirement_bookkeeping`]);
+            // the journal flush is under the same section so the card
+            // settlements cancelled above are durable before any concurrent
+            // `get_or_spawn` can seed a replacement's EventBridge sequence
+            // from this journal.
             self.clear_retirement_bookkeeping(session_id);
-            if let Some(runtime) = &taken {
+            if let Some(runtime) = &runtime {
                 runtime.bridge.flush_journal();
             }
-            taken
+            runtime
         };
-        if let Some(runtime) = taken {
+        if let Some(runtime) = runtime {
             runtime.shutdown().await;
         }
+    }
+
+    /// Drop a session's crash budget and any parked restart disclosure
+    /// together. Callers MUST hold the pool sessions lock: both maps are
+    /// keyed by session id, so taking them inside the same critical section
+    /// as the runtime removal is what orders them against a concurrent
+    /// `get_or_spawn` — that call performs every one of its own budget and
+    /// disclosure accesses while holding the lock, so a clear outside it
+    /// could interleave with a successor's spawn and erase freshly recorded
+    /// crash throttling or a parked replacement notice. `restart_agent_sessions`,
+    /// `shutdown_all` and the `get_or_spawn` arms hold the lock across their
+    /// own map accesses for the same reason.
+    fn clear_retirement_bookkeeping(&self, session_id: &str) {
+        self.runtime_crash_budgets.lock().remove(session_id);
+        self.runtime_restart_disclosures.lock().remove(session_id);
     }
 
     /// 仅空闲回收使用的回收路径（TOCTOU 防护）：`reap_idle_sessions` 的候选
@@ -4608,10 +4689,13 @@ impl AcpPool {
             // it) far past the documented ceiling; the session was absent at
             // take time, so the lookup could only resolve None anyway.
             if matches!(taken, RebindEvictTake::NoRuntime) {
-                self.cancel_runtime_pending_cards(session_id, None).await;
+                self.cancel_pending_permissions_with_bridge(session_id, None)
+                    .await;
+                self.cancel_pending_elicitations_with_bridge(session_id, None)
+                    .await;
             }
-            // Deliberately no budget/disclosure clear on this arm, unlike
-            // the Reclaimed arm below: there is no runtime to retire, and a
+            // Deliberately no bookkeeping clear on this arm, unlike the
+            // Reclaimed arm below: there is no runtime to retire, and a
             // rebind does not repair a broken install, so an accumulated
             // backoff staying armed is the honest state (and a parked
             // disclosure still fires when the rebuild eventually succeeds).
@@ -4622,8 +4706,8 @@ impl AcpPool {
         self.acp_metadata_backends.write().remove(session_id);
         // Rebind eviction is deliberate retirement, not a crash. The clears,
         // the card settlement and the journal flush stay inside the take's
-        // critical section (see [`Self::clear_retirement_bookkeeping`]) —
-        // a replacement seeded by a concurrent `get_or_spawn` must not have
+        // critical section (see [`Self::clear_retirement_bookkeeping`]) — a
+        // replacement seeded by a concurrent `get_or_spawn` must not have
         // its fresh state erased, and must only seed after these settlements
         // are durable.
         self.clear_retirement_bookkeeping(session_id);
@@ -4646,7 +4730,8 @@ impl AcpPool {
         true
     }
 
-    /// 启动空闲回收巡检（幂等）：每 REAP_INTERVAL_SECS 秒扫描一次，回收
+    /// 启动运行时维护任务（幂等）：每 RESOURCE_SAMPLE_INTERVAL_SECS 秒采样
+    /// 一次 ACP 进程树资源；每 REAP_INTERVAL_SECS 扫描一次并回收
     /// 「空闲超过 IDLE_EVICT_AFTER_SECS 且无在途 prompt/配置同步且非 active」
     /// 的会话进程。active 判定取 `SessionStore::active_id`——它由 create/
     /// load session 命令维护，是前端当前打开会话的最可靠信号；不过前端也可能
@@ -4672,29 +4757,18 @@ impl AcpPool {
         );
     }
 
-    /// Samples the resident ACP process trees once per idle-inspection tick
-    /// and, when the aggregates changed enough, writes a single summary line
-    /// to the local diagnostics log (`resource:acp_sample` in
-    /// `~/.pinvou3/logs/codex-acp.log`). Observation only: nothing here feeds
-    /// admission, throttling, or reaping, and nothing is uploaded. Only the
-    /// directly spawned root PIDs are registered and only aggregate process
-    /// count / RSS are recorded — never command lines, environment variables,
-    /// working directories, or process names. Sampling runs on a blocking
-    /// thread; a failure skips this round only and retries next tick.
     async fn sample_runtime_resources(&self) {
         let roots = {
             let sessions = self.sessions.lock().await;
             sessions
                 .values()
+                .filter(|runtime| runtime.lifecycle.is_running())
                 .map(|runtime| RuntimeResourceRoot {
                     pid: runtime.root_pid,
-                    role: runtime.resource_role,
+                    role: runtime.backend.agent_id().unwrap_or("acp"),
                 })
                 .collect::<Vec<_>>()
         };
-        if roots.is_empty() {
-            return;
-        }
         let ledger = self.resource_ledger.clone();
         let result =
             tauri::async_runtime::spawn_blocking(move || ledger.lock().sample_and_record(&roots))
@@ -4791,6 +4865,16 @@ impl AcpPool {
         let pending_elicitations = self.pending_elicitations_for(session_id).await;
         // provider is already filled from the session record by info(); nothing to add here.
         Ok(runtime.info(&self.agents, pending_permissions, pending_elicitations))
+    }
+
+    /// Read-only busy probe used by the remote-control task adapter (DEV-13).
+    /// It never spawns a session: an unknown session is simply not busy.
+    pub async fn is_session_busy(&self, session_id: &str) -> bool {
+        self.sessions
+            .lock()
+            .await
+            .get(session_id)
+            .is_some_and(|session| session.busy.load(Ordering::Acquire))
     }
 
     /// 一次性模型探针：切换/删除 Provider（或恢复官方）后，草稿态会话本不连接
@@ -5008,6 +5092,7 @@ impl AcpPool {
         action: &str,
         content: serde_json::Value,
     ) -> Result<()> {
+        let key = elicitation_key(session_id, elicitation_id);
         let response = match action {
             "accept" => {
                 let content =
@@ -5019,7 +5104,6 @@ impl AcpPool {
             "cancel" => CreateElicitationResponse::new(ElicitationAction::Cancel),
             _ => bail!("不支持的输入请求操作: {action}"),
         };
-        let key = elicitation_key(session_id, elicitation_id);
         let request = take_pending_elicitation(self.pending_elicitations.as_ref(), &key).await?;
         request
             .response_tx
@@ -5035,6 +5119,38 @@ impl AcpPool {
             );
         }
         Ok(())
+    }
+
+    async fn cancel_pending_permissions_for_runtime(&self, runtime: &AcpSession) {
+        let mut pending = self.pending_permissions.lock().await;
+        let keys = pending
+            .iter()
+            .filter(|(_, request)| Arc::ptr_eq(&request.activity, &runtime.activity))
+            .map(|(key, _)| key.clone())
+            .collect::<Vec<_>>();
+        for key in keys {
+            if let Some(request) = pending.remove(&key) {
+                let _ = request.respond(RequestPermissionResponse::new(
+                    RequestPermissionOutcome::Cancelled,
+                ));
+            }
+        }
+    }
+
+    async fn cancel_pending_elicitations_for_runtime(&self, runtime: &AcpSession) {
+        let mut pending = self.pending_elicitations.lock().await;
+        let keys = pending
+            .iter()
+            .filter(|(_, request)| Arc::ptr_eq(&request.activity, &runtime.activity))
+            .map(|(key, _)| key.clone())
+            .collect::<Vec<_>>();
+        for key in keys {
+            if let Some(request) = pending.remove(&key) {
+                let _ = request
+                    .response_tx
+                    .send(CreateElicitationResponse::new(ElicitationAction::Cancel));
+            }
+        }
     }
 
     async fn cancel_pending_permissions(&self, session_id: &str) {
@@ -5056,7 +5172,11 @@ impl AcpPool {
         let mut pending = self.pending_permissions.lock().await;
         let keys = pending
             .iter()
-            .filter(|(_, request)| request.view.session_id == session_id)
+            .filter(|(_, request)| {
+                request.view.session_id == session_id
+                    && bridge
+                        .is_none_or(|bridge| Arc::ptr_eq(&request.activity, &bridge.activity()))
+            })
             .map(|(key, _)| key.clone())
             .collect::<Vec<_>>();
         let mut cancelled = Vec::new();
@@ -5064,7 +5184,7 @@ impl AcpPool {
             if let Some(request) = pending.remove(&key) {
                 stall::mark_activity(&request.activity);
                 cancelled.push(request.view.tool_call_id.clone());
-                let _ = request.response_tx.send(RequestPermissionResponse::new(
+                let _ = request.respond(RequestPermissionResponse::new(
                     RequestPermissionOutcome::Cancelled,
                 ));
             }
@@ -5102,7 +5222,11 @@ impl AcpPool {
         let mut pending = self.pending_elicitations.lock().await;
         let keys = pending
             .iter()
-            .filter(|(_, request)| request.view.session_id == session_id)
+            .filter(|(_, request)| {
+                request.view.session_id == session_id
+                    && bridge
+                        .is_none_or(|bridge| Arc::ptr_eq(&request.activity, &bridge.activity()))
+            })
             .map(|(key, _)| key.clone())
             .collect::<Vec<_>>();
         let mut cancelled = Vec::new();
@@ -5127,19 +5251,6 @@ impl AcpPool {
                 );
             }
         }
-    }
-
-    /// Settle both pending-card kinds for `session_id`, emitting the
-    /// cancellation events through `bridge` when one is available (an exit
-    /// path with the runtime still in scope). Callers without a bridge —
-    /// the rebind NoRuntime arm and the Missing arm of `get_or_spawn` —
-    /// pass `None`: the settlement is then only the cancelled response,
-    /// not a journal entry.
-    async fn cancel_runtime_pending_cards(&self, session_id: &str, bridge: Option<&EventBridge>) {
-        self.cancel_pending_permissions_with_bridge(session_id, bridge)
-            .await;
-        self.cancel_pending_elicitations_with_bridge(session_id, bridge)
-            .await;
     }
 
     async fn get_or_spawn(&self, session_id: &str) -> Result<Arc<AcpSession>> {
@@ -5180,30 +5291,32 @@ impl AcpPool {
             }
             RuntimeLookup::Dead(runtime) => {
                 let was_running = runtime.lifecycle.is_running();
-                // Resolve cards from either the stalled or exited generation
-                // before the replacement watchdog observes shared pending maps,
-                // and before the transport goes away so Cancelled responses
-                // still reach a stalled-but-live agent.
-                self.cancel_runtime_pending_cards(session_id, Some(&runtime.bridge))
-                    .await;
+                // Finalize before the first await: resolve cards from either
+                // the stalled or exited generation before the replacement
+                // watchdog observes shared pending maps.
+                self.cancel_pending_permissions_for_runtime(&runtime).await;
+                self.cancel_pending_elicitations_for_runtime(&runtime).await;
                 if was_running {
-                    // Repeated stalls in one window request replacement. The
-                    // first stall stays conservative because long work can
-                    // look wedged; this branch is a deliberate retirement, so
-                    // it never feeds the crash budget and clears what the
-                    // session had accumulated. The clear sits after the
-                    // settlement await above: that is safe only because the
-                    // pool sessions lock is held across this whole arm, so
-                    // the lock — not statement order alone — orders the
-                    // clears after the take.
-                    self.runtime_crash_budgets.lock().remove(session_id);
+                    // Repeated stalls in one window request replacement. The first
+                    // stall remains conservative because long work can look wedged.
                     // The replacement may be published by a later call if the
                     // budget throttles this one, so park the disclosure in the
-                    // pool instead of relying on the call-local flag.
+                    // pool instead of relying on the call-local flag. (The pool
+                    // sessions lock is held across this whole arm, so the lock —
+                    // not statement order alone — orders this against a
+                    // concurrent spawn.) A stall settle is a deliberate
+                    // retirement, not a crash: it never feeds the budget and
+                    // clears what the session had accumulated, so a
+                    // stall-driven replacement is neither throttled nor
+                    // mislabeled by earlier crashes.
+                    self.runtime_crash_budgets.lock().remove(session_id);
                     self.runtime_restart_disclosures
                         .lock()
                         .insert(session_id.to_string(), RuntimeRestart::Stall);
                     runtime.shutdown().await;
+                    // Make shutdown-side events durable before the replacement
+                    // bridge seeds its journal sequence.
+                    runtime.bridge.flush_journal();
                     diagnostics::write(
                         &operation_id,
                         "session:restart_after_stall",
@@ -5232,16 +5345,19 @@ impl AcpPool {
                             runtime.lifecycle.generation()
                         ),
                     );
+                    // 与卡死分支同理：回收侧事件先落盘，替代实例的 bridge 才能
+                    // 从 journal 尾部播种到正确的 seq。死亡实例的缓冲要等最后
+                    // 一个 bridge 克隆（stderr 任务）释放才隐式排空，不可依赖。
+                    runtime.bridge.flush_journal();
                     restarted_after_crash = true;
-                    // Parked for the same reason as the stall branch above.
+                    // Parked for the same reason as the stall branch above: a
+                    // throttled replacement is published by a later
+                    // `get_or_spawn` call, which must still disclose the lost
+                    // agent context.
                     self.runtime_restart_disclosures
                         .lock()
                         .insert(session_id.to_string(), RuntimeRestart::Crash);
                 }
-                // Card settlement and shutdown-side events must be durable
-                // before the replacement EventBridge seeds its sequence from
-                // the journal.
-                runtime.bridge.flush_journal();
             }
             RuntimeLookup::Missing => {
                 // No runtime exists for the session, so every pending card
@@ -5251,7 +5367,10 @@ impl AcpPool {
                 // replacement starts with clean shared maps; with no bridge
                 // the settlement is only the cancelled response, not a
                 // journal entry.
-                self.cancel_runtime_pending_cards(session_id, None).await;
+                self.cancel_pending_permissions_with_bridge(session_id, None)
+                    .await;
+                self.cancel_pending_elicitations_with_bridge(session_id, None)
+                    .await;
             }
         }
 
@@ -5287,36 +5406,39 @@ impl AcpPool {
             );
             return Err(error);
         }
-
-        let admission = self
+        if let Some(admission) = self
             .runtime_crash_budgets
             .lock()
             .get_mut(session_id)
-            .map(|budget| budget.admission_at(Instant::now()));
-        if let Some(SpawnAdmission::RetryAfter {
-            delay,
-            budget_exhausted,
-        }) = admission
+            .map(|budget| budget.admission_at(Instant::now()))
         {
-            let retry_ms = delay.as_millis().max(1);
-            let reason = if budget_exhausted {
-                "ACP 运行时在短时间窗口内多次退出，已暂停自动重建"
-            } else {
-                "ACP 运行时刚刚退出，正在退避"
-            };
-            let retry_hint = if retry_ms >= RETRY_HINT_SECONDS_MIN_MS {
-                format!("约 {} 秒", retry_ms.div_ceil(1_000))
-            } else {
-                format!("{retry_ms} 毫秒")
-            };
-            diagnostics::write(
-                &operation_id,
-                "session:spawn_throttled",
-                format!(
-                    "session_id={session_id} retry_after_ms={retry_ms} budget_exhausted={budget_exhausted}"
-                ),
-            );
-            bail!("{reason}；{retry_hint}后可重试");
+            if let SpawnAdmission::RetryAfter {
+                delay,
+                budget_exhausted,
+            } = admission
+            {
+                let retry_ms = delay.as_millis().max(1);
+                let reason = if budget_exhausted {
+                    "ACP runtime 在短时间内连续退出，已暂停自动重建"
+                } else {
+                    "ACP runtime 刚刚退出，正在退避"
+                };
+                // Long backoffs read as actionable waits in seconds; the
+                // short second-crash backoff stays in raw ms.
+                let retry_hint = if retry_ms >= RETRY_HINT_SECONDS_MIN_MS {
+                    format!("约 {} 秒", retry_ms.div_ceil(1_000))
+                } else {
+                    format!("{retry_ms} 毫秒")
+                };
+                diagnostics::write(
+                    &operation_id,
+                    "session:spawn_throttled",
+                    format!(
+                        "session_id={session_id} retry_after_ms={retry_ms} budget_exhausted={budget_exhausted}"
+                    ),
+                );
+                bail!("{reason}，{retry_hint}后可重试");
+            }
         }
         diagnostics::write(
             &operation_id,
@@ -5334,9 +5456,6 @@ impl AcpPool {
         let runtime = match spawned {
             Ok(runtime) => Arc::new(runtime),
             Err(error) => {
-                // A failed spawn costs a crash-budget slot too: an adapter that
-                // cannot start (broken install, bad env) must back off like one
-                // that exits immediately after starting.
                 self.runtime_crash_budgets
                     .lock()
                     .entry(session_id.to_string())
@@ -5362,7 +5481,9 @@ impl AcpPool {
             // between initialize and publication, so cards it registered
             // during session/load must not linger in the shared maps and its
             // journal events must be durable before the next bridge seeds.
-            self.cancel_runtime_pending_cards(session_id, Some(&runtime.bridge))
+            self.cancel_pending_permissions_with_bridge(session_id, Some(&runtime.bridge))
+                .await;
+            self.cancel_pending_elicitations_with_bridge(session_id, Some(&runtime.bridge))
                 .await;
             runtime.bridge.flush_journal();
             diagnostics::write(
@@ -5370,14 +5491,14 @@ impl AcpPool {
                 "session:exited_before_publish",
                 format!("session_id={session_id} generation={generation}"),
             );
-            bail!("ACP 运行时初始化后立即退出，请重试");
+            bail!("ACP runtime 在初始化完成后立即退出，请重试");
         }
         sessions.insert(session_id.to_string(), runtime.clone());
         // Consume any disclosure parked by an earlier reclaim invocation:
         // after a throttled crash replacement both call-local flags are
-        // false here, and the notice must still fire (round-3 review
-        // MAJOR-1). The only insert site into the pool map is the line
-        // above, so a parked disclosure can only be consumed here.
+        // false here, and the notice must still fire. The only insert site
+        // into the pool map is the line above, so a parked disclosure can
+        // only be consumed here.
         let pending_restart = self.runtime_restart_disclosures.lock().remove(session_id);
         if restarted_after_stall || restarted_after_crash || pending_restart.is_some() {
             // Promise retained history only after a real resume. Without
@@ -5453,6 +5574,7 @@ impl AcpPool {
         let mut child = command
             .spawn()
             .with_context(|| format!("启动 {} 失败", backend.display_name()))?;
+        let root_pid = child.id().context("ACP 子进程启动后未返回进程标识")?;
         let stdin = child.stdin.take().context("ACP stdin 不可用")?;
         let stdout = child.stdout.take().context("ACP stdout 不可用")?;
         let event_bridge = EventBridge::new(self.app.clone(), pinvou_session_id.to_string());
@@ -5685,14 +5807,13 @@ impl AcpPool {
                         let _ = tx.send(initialized.map(|response| (connection.clone(), response)));
                     }
                     if let Some(rx) = shutdown_rx.take() {
-                        // `connect_with` runs until this closure returns; a
-                        // clean transport EOF (the child exited) does not end
-                        // it on its own and is not an error in this mode
-                        // (agent-client-protocol `connect_with` contract). Wait
-                        // for either our shutdown or the incoming close, so a
-                        // crashed child releases this task and the lifecycle
-                        // stamp below records the generation as dead instead
-                        // of leaving it "running" in the pool forever.
+                        // `connect_with` runs until this closure returns; a clean
+                        // transport EOF (the child exited) does not end it on its
+                        // own and is not an error in this mode (agent-client-protocol
+                        // `connect_with` contract). Wait for either our shutdown or
+                        // the incoming close, so a crashed child releases this task
+                        // and the lifecycle stamp below records the generation as
+                        // dead instead of leaving it "running" in the pool forever.
                         tokio::select! {
                             _ = rx => {}
                             () = connection.incoming_closed() => {}
@@ -5900,24 +6021,14 @@ impl AcpPool {
         let activity = event_bridge.activity();
         let pending_permissions = self.pending_permissions.clone();
         let pending_elicitations = self.pending_elicitations.clone();
-        // Stable ownership anchor for the resource ledger: only this directly
-        // spawned PID is registered; the sampler never records process details.
-        let root_pid = child.id().context("ACP 子进程启动后未返回进程标识")?;
-        let resource_role = backend.agent_id().unwrap_or("acp");
         Ok(AcpSession {
             connection,
             kimi_session_id: (backend == AgentBackend::KimiAcp).then(|| acp_session_id.clone()),
             acp_session_id,
             bridge: event_bridge,
-            activity,
-            pending_permissions,
-            pending_elicitations,
-            stall_settles: parking_lot::Mutex::new(stall::StallSettleTracker::new()),
-            restart_requested: AtomicBool::new(false),
-            resumed_session,
-            cancel_settle_turns: parking_lot::Mutex::new(HashSet::new()),
+            backend,
             busy: AtomicBool::new(false),
-            configuring: AtomicBool::new(false),
+            configuring: Arc::new(AtomicBool::new(false)),
             prompt_pending: AtomicUsize::new(0),
             models,
             current_model: parking_lot::RwLock::new(current_model_id),
@@ -5927,9 +6038,15 @@ impl AcpPool {
             shutdown_tx: Mutex::new(Some(shutdown_tx)),
             child: Mutex::new(child),
             root_pid,
-            resource_role,
             lifecycle,
             last_activity: parking_lot::Mutex::new(Instant::now()),
+            activity,
+            pending_permissions,
+            pending_elicitations,
+            stall_settles: parking_lot::Mutex::new(stall::StallSettleTracker::new()),
+            restart_requested: AtomicBool::new(false),
+            resumed_session,
+            cancel_settle_turns: parking_lot::Mutex::new(HashSet::new()),
         })
     }
 
@@ -6363,66 +6480,60 @@ mod tests {
         assert!(!npm_fallback_available(None, false));
     }
 
-    /// A card from an older generation must not hold the current
-    /// generation's stall watchdog open, even while it still sits in the
-    /// shared pending maps.
+    /// The move-aside check only recognizes "the script path is the resolved
+    /// result": resolutions such as the agent SDK bundled with the Claude
+    /// bridge, `PINVOU3_*_CLI_PATH` overrides, or PATH hits never land on the
+    /// script path, where moving aside would not make the npm upgrade more
+    /// effective and would permanently delete the user's script install after
+    /// the backup is cleaned up (regression guard: the move-aside must be
+    /// predicated on script shadowing). When no CLI can be resolved, the
+    /// move-aside semantics are kept — a leftover script is a bad file the
+    /// resolver does not recognize, and clearing it aside lets the
+    /// post-upgrade probe hit the new npm version.
     #[test]
-    fn pending_cards_await_decisions_only_for_their_own_generation() {
-        let session_id = "pinvou-session".to_string();
-        let card = |generation: u64| PendingPermission {
-            view: CodexAcpPendingPermission {
-                session_id: session_id.clone(),
-                tool_call_id: "tool-1".to_string(),
-                request: serde_json::Value::Null,
-            },
-            option_ids: Vec::new(),
-            activity: stall::new_activity_clock(),
-            generation,
-            response_tx: oneshot::channel().0,
-        };
-        let elicitation = |generation: u64| PendingElicitation {
-            view: CodexAcpPendingElicitation {
-                session_id: session_id.clone(),
-                elicitation_id: "elicit-1".to_string(),
-                request: serde_json::Value::Null,
-            },
-            activity: stall::new_activity_clock(),
-            generation,
-            response_tx: oneshot::channel().0,
-        };
+    fn npm_move_aside_only_when_script_path_is_resolved() {
+        let script = PathBuf::from("/home/u/.local/bin/claude");
+        let script_paths = vec![script.clone()];
+        // Resolved result is the script path: move aside is needed (otherwise
+        // it shadows the npm version).
+        assert!(npm_move_aside_needed(Some(script.as_path()), &script_paths));
+        // Resolved result is elsewhere (bridge SDK / PATH / env override):
+        // never move aside.
+        let sdk = PathBuf::from(
+            "/app/resources/codex-bridge/node_modules/\
+             @anthropic-ai/claude-agent-sdk-darwin-arm64/claude",
+        );
+        assert!(!npm_move_aside_needed(Some(sdk.as_path()), &script_paths));
+        // No usable CLI can be resolved: keep the move-aside cleanup semantics.
+        assert!(npm_move_aside_needed(None, &script_paths));
+        // Script path table is empty (defensive): never move aside regardless
+        // of the resolved path.
+        assert!(!npm_move_aside_needed(Some(script.as_path()), &[]));
+    }
 
-        let permissions = HashMap::from([("k".to_string(), card(7))]);
-        assert!(generation_awaits_user_decision(
-            7,
-            "pinvou-session",
-            &permissions,
-            &HashMap::new()
+    #[test]
+    fn idle_reap_keeps_busy_configuring_and_active_sessions() {
+        let idle = Duration::from_secs(IDLE_EVICT_AFTER_SECS);
+        // 空闲且非 active → 回收。
+        assert!(should_reap_idle(false, false, false, idle));
+        assert!(should_reap_idle(
+            false,
+            false,
+            false,
+            idle + Duration::from_secs(1)
         ));
-        assert!(!generation_awaits_user_decision(
-            8,
-            "pinvou-session",
-            &permissions,
-            &HashMap::new()
-        ));
-        assert!(!generation_awaits_user_decision(
-            7,
-            "other-session",
-            &permissions,
-            &HashMap::new()
-        ));
-
-        let elicitations = HashMap::from([("e".to_string(), elicitation(9))]);
-        assert!(generation_awaits_user_decision(
-            9,
-            "pinvou-session",
-            &HashMap::new(),
-            &elicitations
-        ));
-        assert!(!generation_awaits_user_decision(
-            10,
-            "pinvou-session",
-            &HashMap::new(),
-            &elicitations
+        // 在途 prompt（含等待权限/问询的 turn）绝不回收。
+        assert!(!should_reap_idle(true, false, false, idle));
+        // 配置同步中不回收（回收会打断在途 set_model/set_config/set_mode）。
+        assert!(!should_reap_idle(false, true, false, idle));
+        // 当前 active 会话不回收（保守：前端可能正在看）。
+        assert!(!should_reap_idle(false, false, true, idle));
+        // 未到空闲阈值不回收。
+        assert!(!should_reap_idle(
+            false,
+            false,
+            false,
+            idle - Duration::from_secs(1)
         ));
     }
 
@@ -6460,7 +6571,7 @@ mod tests {
         );
         let missing = production_body(src, "async fn get_or_spawn");
         assert!(
-            missing.contains("cancel_runtime_pending_cards(session_id, None)"),
+            missing.contains("cancel_pending_permissions_with_bridge(session_id, None)"),
             "the Missing arm must settle leftover cards before spawning \
              the replacement"
         );
@@ -6578,60 +6689,6 @@ mod tests {
 
     /// The move-aside check only recognizes "the script path is the resolved
     /// result": resolutions such as the agent SDK bundled with the Claude
-    /// bridge, `PINVOU3_*_CLI_PATH` overrides, or PATH hits never land on the
-    /// script path, where moving aside would not make the npm upgrade more
-    /// effective and would permanently delete the user's script install after
-    /// the backup is cleaned up (regression guard: the move-aside must be
-    /// predicated on script shadowing). When no CLI can be resolved, the
-    /// move-aside semantics are kept — a leftover script is a bad file the
-    /// resolver does not recognize, and clearing it aside lets the
-    /// post-upgrade probe hit the new npm version.
-    #[test]
-    fn npm_move_aside_only_when_script_path_is_resolved() {
-        let script = PathBuf::from("/home/u/.local/bin/claude");
-        let script_paths = vec![script.clone()];
-        // Resolved result is the script path: move aside is needed (otherwise
-        // it shadows the npm version).
-        assert!(npm_move_aside_needed(Some(script.as_path()), &script_paths));
-        // Resolved result is elsewhere (bridge SDK / PATH / env override):
-        // never move aside.
-        let sdk = PathBuf::from(
-            "/app/resources/codex-bridge/node_modules/\
-             @anthropic-ai/claude-agent-sdk-darwin-arm64/claude",
-        );
-        assert!(!npm_move_aside_needed(Some(sdk.as_path()), &script_paths));
-        // No usable CLI can be resolved: keep the move-aside cleanup semantics.
-        assert!(npm_move_aside_needed(None, &script_paths));
-        // Script path table is empty (defensive): never move aside regardless
-        // of the resolved path.
-        assert!(!npm_move_aside_needed(Some(script.as_path()), &[]));
-    }
-
-    #[test]
-    fn idle_reap_keeps_busy_configuring_and_active_sessions() {
-        let idle = Duration::from_secs(IDLE_EVICT_AFTER_SECS);
-        // 空闲且非 active → 回收。
-        assert!(should_reap_idle(false, false, false, idle));
-        assert!(should_reap_idle(
-            false,
-            false,
-            false,
-            idle + Duration::from_secs(1)
-        ));
-        // 在途 prompt（含等待权限/问询的 turn）绝不回收。
-        assert!(!should_reap_idle(true, false, false, idle));
-        // 配置同步中不回收（回收会打断在途 set_model/set_config/set_mode）。
-        assert!(!should_reap_idle(false, true, false, idle));
-        // 当前 active 会话不回收（保守：前端可能正在看）。
-        assert!(!should_reap_idle(false, false, true, idle));
-        // 未到空闲阈值不回收。
-        assert!(!should_reap_idle(
-            false,
-            false,
-            false,
-            idle - Duration::from_secs(1)
-        ));
-    }
 
     /// take_session_if_still_idle 测试用的裸条目：复刻 AcpSession 参与空闲
     /// 判定的三个状态（busy / configuring / last_activity），绕开真实
@@ -6812,6 +6869,29 @@ mod tests {
     }
 
     #[test]
+    fn prompt_admission_guard_marks_and_releases() {
+        let pending = AtomicUsize::new(0);
+        {
+            let _guard = PromptAdmissionGuard::new(&pending);
+            assert!(
+                pending.load(Ordering::Acquire) > 0,
+                "the guarded window must be observable to rebind eviction"
+            );
+            assert!(!rebind_evictable(
+                false,
+                false,
+                pending.load(Ordering::Acquire) > 0,
+                Duration::from_secs(60)
+            ));
+        }
+        assert_eq!(
+            pending.load(Ordering::Acquire),
+            0,
+            "Drop must release the count on every path, so a failed send cannot wedge eviction"
+        );
+    }
+
+    #[test]
     fn prompt_admission_guard_counts_concurrent_senders() {
         // review #463 F2 regression: two senders can hold the admission
         // window on the SAME runtime (both resolved it via get_or_spawn, both
@@ -6979,6 +7059,7 @@ mod tests {
         let RebindEvictTake::Reclaimed(_entry, guard) = taken else {
             panic!("idle runtime must be atomically taken");
         };
+        // take 交还的锁在断言前释放：守卫若仍存活，当前线程运行时上取锁会死锁。
         drop(guard);
         assert!(
             !sessions.lock().await.contains_key("idle-session"),
@@ -7764,23 +7845,81 @@ mod tests {
         &src[start..end]
     }
 
-    #[test]
-    fn rebind_acp_production_closures_read_prompt_pending() {
-        let src = include_str!("mod.rs");
+    fn production_source(src: &str) -> String {
+        // include_str! embeds checkout bytes; Windows autocrlf must not change
+        // which production code the probe inspects.
+        let mut src = src.replace("\r\n", "\n");
         // Round-26 MAJOR-3: cut at the test module exactly like projects.rs's
         // `production_source` (round-18) — an unanchored find over the WHOLE
         // file lands on this probe's own string argument once the production
         // function is deleted or renamed, and the span then contains the
         // probe's own assertion text, which can never fail.
-        let src = &src[..src
+        let end = src
             .find("#[cfg(test)]\nmod tests {")
-            .expect("the test module marker must exist")];
-        let fence = production_body(src, "pub async fn rebind_blocking_sessions");
+            .expect("the test module marker must exist");
+        src.truncate(end);
+        src
+    }
+
+    #[test]
+    fn rebind_production_source_accepts_lf_and_crlf() {
+        let production = "struct Production;\n";
+        let src = format!("{production}#[cfg(test)]\nmod tests {{\nprobe\n}}");
+        assert_eq!(production_source(&src), production);
+        assert_eq!(production_source(&src.replace('\n', "\r\n")), production);
+    }
+
+    #[test]
+    #[should_panic(expected = "the test module marker must exist")]
+    fn rebind_production_source_requires_test_module_marker() {
+        production_source("struct Production;");
+    }
+
+    #[test]
+    fn rebind_production_source_cannot_borrow_probe_signature() {
+        let src = "struct MissingProduction;\n#[cfg(test)]\nmod tests {\n\
+            pub async fn rebind_blocking_sessions() { prompt_pending(); }\n}";
+        for src in [src.to_string(), src.replace('\n', "\r\n")] {
+            let production = production_source(&src);
+            assert!(
+                std::panic::catch_unwind(|| {
+                    production_body(&production, "pub async fn rebind_blocking_sessions")
+                })
+                .is_err(),
+                "a missing production function must not match the test probe",
+            );
+        }
+    }
+
+    #[test]
+    fn production_source_is_line_ending_independent_and_excludes_test_text() {
+        let fixture = "pub fn production() {}\n#[cfg(test)]\nmod tests {\n prompt_pending\n}";
+        let lf = production_source(fixture);
+        assert_eq!(lf, "pub fn production() {}\n");
+        assert_eq!(production_source(&fixture.replace('\n', "\r\n")), lf);
+        assert!(!lf.contains("prompt_pending"));
+    }
+
+    #[test]
+    fn rebind_acp_production_probe_is_line_ending_independent() {
+        let lf = include_str!("mod.rs").replace("\r\n", "\n");
+        let crlf = lf.replace('\n', "\r\n");
+        let production = production_source(&lf);
+        assert_eq!(production, production_source(&crlf));
+        assert!(!production.contains("fn rebind_acp_production_closures_read_prompt_pending"));
+        assert!(production.contains("pub async fn rebind_blocking_sessions"));
+        assert!(production.contains("pub async fn evict_if_idle_for_rebind"));
+    }
+
+    #[test]
+    fn rebind_acp_production_closures_read_prompt_pending() {
+        let src = production_source(include_str!("mod.rs"));
+        let fence = production_body(&src, "pub async fn rebind_blocking_sessions");
         assert!(
             fence.contains("prompt_pending"),
             "the fence must count a resolved-but-unadmitted prompt as busy",
         );
-        let take = production_body(src, "pub async fn evict_if_idle_for_rebind");
+        let take = production_body(&src, "pub async fn evict_if_idle_for_rebind");
         assert!(
             take.contains("prompt_pending"),
             "the eviction recheck must count a resolved-but-unadmitted prompt",

@@ -233,6 +233,14 @@ pub fn bundle_skills_dir() -> PathBuf {
 pub fn bundles_root() -> PathBuf {
     pinvou3_home().join("bundles")
 }
+
+/// Released executable files for one marketplace MCP package.
+pub(crate) fn bundle_mcp_package_dir(id: &str) -> PathBuf {
+    bundles_root().join(id).join("mcp")
+}
+pub(crate) fn marketplace_python_envs_dir() -> PathBuf {
+    pinvou3_home().join("marketplace").join("python-envs")
+}
 pub fn bundle_mcp_json() -> PathBuf {
     bundle_root().join("mcp.json")
 }
@@ -638,6 +646,13 @@ fn sanitize_memory_runtime_id(raw: &str) -> String {
     } else {
         sanitized
     }
+}
+
+/// `~/.pinvou3/updates/` — the app-local update staging directory (download
+/// and install handoff files live here rather than in tmpfs, so a staged
+/// update survives a reboot).
+pub fn updates_dir() -> PathBuf {
+    pinvou3_home().join("updates")
 }
 
 /// `~/.pinvou3/feedback/`.

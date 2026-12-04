@@ -23,13 +23,20 @@ Windows NSIS 构建流水线(`npm run build:nsis`):
 1. `nsis:clean-staging` → `clean-staging.ps1` 清理 `target/release` 中的运行时残留与 dev 辅助二进制
    (命名刻意避开 `prebuild:*`,避免 npm 生命周期钩子把清理执行两次);
 2. `build:nsis:stage` → `build.js build --no-bundle` 编译主程序(期间生成 runtime overlay),`stage-resources.ps1`
-   把预签名 runtime 资源复制到 `target/release/nsis-stage/`,生成 `installer-hooks.nsh`(安装/卸载宏)与
-   `tauri.nsis-stage.conf.json`(以 null 移除原 Tauri 资源映射,绕过其资源枚举与校验);
+   把预签名 runtime 资源复制到 `target/release/nsis-stage/`,生成 `installer-hooks.nsh`(安装/卸载宏)、
+   `manifest.json`(schema 3,含逐映射文件清单)与 `tauri.nsis-stage.conf.json`(以 null 移除原 Tauri 资源映射,
+   绕过其资源枚举与校验);
 3. `bundle:nsis` → `stage-resources.ps1 -ValidateOnly` 校验 stage 与 hooks 一致后,`build.js bundle --bundles nsis`
    以 staged 配置驱动 Tauri 使用自定义 NSIS 模板与生成的 hooks。
 
 本地一条龙等价命令:`npm run build:nsis:local`(`scripts/tauri/build-local-nsis.ps1`,走 `*:local` 变体,
 不启用 `--features dev-tools`,构建后校验 artifact 新鲜度)。
+
+`manifest.json` 的体积约束:schema 3 把每个暂存路径列两遍(顶层 `files` 与所属映射的 `files`),按 PS 5.1
+实际序列化布局约 165-190 字节/路径,而 Windows PowerShell 5.1 的 JSON 反序列化/序列化在文档超过 ~2 MB 时直接失败——按
+64 字符平均路径估算,约 1.1-1.3 万个暂存路径触及上限(当前阶段约 0.6-0.8 万文件,约 1.0-1.7 MB)。越过上限时
+staging 以命名错误干净失败(非零退出,不静默截断);处置是缩减暂存清单,或手动改用 PowerShell 7 执行该步
+(shipped 流水线的所有 npm script 与 `build.js` 入口都固定调用 Windows PowerShell 5.1,不存在 pwsh 7 路径)。
 
 MSI 流水线:`npm run build:msi` 使用 `wix/main.wxs` 模板与 `wix/python-node-path.wxs` 片段
 (PINVOU3_PYTHON 环境组件),语言为 en-US/zh-CN/ja-JP(每种语言各生成一个 MSI)。

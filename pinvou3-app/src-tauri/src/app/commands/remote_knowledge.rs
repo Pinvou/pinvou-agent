@@ -414,11 +414,29 @@ fn publish_remote_kb_mount_change(
     // `remote_collections` field is the only remote-specific drift — older
     // clients re-read the local snapshot; newer ones update remote chips
     // immediately without another IPC round trip.
-    super::knowledge::publish_kb_mount_change_with_remote(
+    let snapshot = sessions.mounted_collections_snapshot(session_id);
+    let collection_id = snapshot
+        .collections
+        .iter()
+        .find(|collection| collection.enabled)
+        .map(|collection| collection.collection_id);
+    let payload = serde_json::json!({
+        "session_id": session_id,
+        "collection_id": collection_id,
+        "collections": &snapshot.collections,
+        "revision": snapshot.revision,
+        "remote_collections": remote_collections,
+    });
+    if app
+        .emit("remote_control:kb_mount_changed", payload.clone())
+        .is_err()
+    {
+        eprintln!("[remote-knowledge] kb mount changed emit failed");
+    }
+    crate::features::remote_control::forward_app_event(
         app,
-        session_id,
-        &sessions.mounted_collections_snapshot(session_id),
-        Some(remote_collections),
+        "remote_control:kb_mount_changed",
+        payload,
     );
 }
 

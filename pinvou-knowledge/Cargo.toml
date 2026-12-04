@@ -71,8 +71,9 @@ anyhow = { version = "1.0", optional = true }
 # graph also carries a 0.23 copy via pem 4 (rcgen 0.14.10) and reqwest 0.13.
 # Revisit the split once the upstreams realign on one line.
 base64 = "0.22"
-# 0.38 修 RUSTSEC-2026-0436（CFB/OLE2 解析器 panic/无界分配），与 pinvou3-app 同步收敛单版本。
-calamine = { version = "0.38", optional = true }
+# 0.39 修 RUSTSEC-2026-0436（CFB/OLE2 解析器 panic/无界分配）与 RUSTSEC-2026-0628
+# （xls/xlsb/ods 记录解析器 panic/无界分配），与 pinvou3-app 同步收敛单版本。
+calamine = { version = "0.39", optional = true }
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde"], optional = true }
 encoding_rs = { version = "0.8", optional = true }
 parking_lot = { version = "0.12", optional = true }
@@ -137,6 +138,10 @@ tempfile = "3"
 # client feature — so client-less combos (bare/discovery/local-embed)
 # still need serde_json available to tests.
 serde_json = "1.0"
+# parser.rs's overflow-sheet fixture builds the xlsx bytes in-process; zip is
+# already in the lock as calamine's xlsx reader dependency (same ^9 line as
+# the app's declaration).
+zip = { version = "9", default-features = false, features = ["deflate"] }
 
 # Lint gates follow the same policy as pinvou3-app/src-tauri: zero-backlog
 # lints get a deny hard gate; lints with backlog are allowed with the size

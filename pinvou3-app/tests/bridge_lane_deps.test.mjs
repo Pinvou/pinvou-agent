@@ -230,7 +230,11 @@ const EXPECTED_SURFACE = {
   // window.PinvouBridgeMessages readers above; its sole caller
   // rerenderFromMessagesCore resolves it as a base-local declaration —
   // count only.
-  sharedFnCount: 330,
+  // persistMessagesFor: the stale shared body (header claimed "正文取自
+  // tauri 侧" but the tauri lane had since absorbed three hardening rounds)
+  // was deleted in the round-4 review — both lanes keep their own bodies, so
+  // the shared base no longer declares it.
+  sharedFnCount: 332,
 };
 
 assert.equal(
@@ -369,6 +373,7 @@ const EXPECTED_CLUSTER_KEYS = {
     'pendingAssistantText',
     'personaPlaceholderTitles',
     'recordAuthoritySyncDiagnostic',
+    'reportSidecarReadFailure',
     'rerenderFromMessages',
     'resetPendingAssistant',
     'restoreSteeredWorkingSet',
@@ -651,19 +656,28 @@ const EXPECTED_FORWARDER_DEP_NAMES = [
   'createNewSession',
   'extractArtifactPaths',
   'flushAssistantMessageToHistory',
+  'freshBuffer',
   'getBuffer',
+  'hydratedMessageKey',
   'invalidateScheduledRecentRunsForSession',
   'isBusyFor',
   'isDefaultChatTitle',
   'isDeliverable',
   'isScheduledRunSession',
   'isScheduledRunTerminal',
+  'loadMemoryOverview',
   'loadScheduledTaskRecentRuns',
+  'loadWorkingSetFrom',
+  'messageHasToolBlock',
+  'parseToolResultPayload',
+  'pollMonitor',
   'prefillComposer',
   'rememberScheduledRunOwner',
   'runOnSession',
+  'saveWorkingSetTo',
   'setScheduledTaskError',
   'startThinking',
+  'summonPinvou',
   'timeStr',
   'touchSessionBuffer',
   'userMessageDisplayText',

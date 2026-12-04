@@ -15,10 +15,10 @@ function pinvouSharedtauriMonitor() {
 
 
     const state = context.state;
-    const sessionStates = context.sessionStates;
     const notify = context.notify;
     const invoke = context.invoke;
     const bt = context.bt;
+    const sessionStates = context.sessionStates;
     let monitorIntervalId = null;
     let monitorPollInFlight = false;
     let gpuUtilHistory = [];
@@ -32,10 +32,6 @@ function pinvouSharedtauriMonitor() {
       if (storedBaseline) monitorBaseline = JSON.parse(storedBaseline);
     } catch { monitorBaseline = null; }
   // ── Monitor ──────────────────────────────────────────────────────
-  // pollMonitor/appQueueSnapshot/monitorFmtEqual 与格式化 fallback 统一在
-  // shared/bridge-shared-helpers.js 的 tauriMonitor cluster（翻译键
-  // 两侧同值同名）；此处仅保留 lane 内转发的公开入口。
-
 function numOr0(x) { return pinvouSharedtauriMonitor().numOr0(x); }
 
   // 用基准点把累计 counter 换算成「自清除以来」的区间值。sp=app 自测(snap.self_perf,
@@ -44,7 +40,6 @@ function numOr0(x) { return pinvouSharedtauriMonitor().numOr0(x); }
   // → 丢弃失效基准，回落到累计值，避免负数。
   // KV 命中率(混合):本地 vLLM 用 /metrics prefix_cache(vllmKvPct);拿不到再用 usage 的
   // cache token 口径(selfKvPct,给云端/D3)。二者都按区间(扣基准)重算。
-
   function clearMonitorBaseline() {
     monitorBaseline = null;
     try { localStorage.removeItem(MONITOR_BASELINE_KEY); } catch { /* ignore when localStorage is unavailable */ }
@@ -74,15 +69,26 @@ function numOr0(x) { return pinvouSharedtauriMonitor().numOr0(x); }
     return true;
   }
 
-async function pollMonitor() { return pinvouSharedtauriMonitor().pollMonitor(); }
+
+  // MonitorView only consumes state.monitor._fmt (plus one level of vllmRaw
+  // nesting), so shallow equality means display equivalence. The poll runs
+  // once per second; when a snapshot is display-equivalent, skip the
+  // assignment + notify to avoid a full App re-render every second while the
+  // monitor page is open. Numeric values jitter naturally (cpu/gpu
+  // percentages etc.), so comparisons allow a 0.5 tolerance (prefer one
+  // extra notify over ever getting stuck); counters are mostly strings after
+  // toFixed/round and compare exactly. The page clock is driven by
+  // MonitorView's local 1s timer and does not depend on any poll-tick marker.
+
+   
+  async function pollMonitor() { return pinvouSharedtauriMonitor().pollMonitor(); }
 
 function startMonitorPolling() { return pinvouSharedtauriMonitor().startMonitorPolling(); }
 function stopMonitorPolling() { return pinvouSharedtauriMonitor().stopMonitorPolling(); }
 
   // ── Backend status (live dot) ────────────────────────────────────
-  // 在飞守卫与 web/bridge.js 的 pollBackendStatus 同型:get_backend_status
-  // 挂起时,10 秒间隔的重入会在慢响应上叠轮次 —— 一次只允许一轮在飞
-  // (round-9 review)。
+  // 在飞守卫与 web/bridge.js 的 pollBackendStatus 同型：get_backend_status
+  // 挂起时，10 秒间隔的重入会在慢响应上叠轮次 —— 一次只允许一轮在飞。
   let backendStatusPollInFlight = false;
   async function pollBackendStatus() {
     if (backendStatusPollInFlight) return;

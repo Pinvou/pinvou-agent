@@ -24,88 +24,6 @@ fn resolve_code_session_roots(
     Ok((roots.ledger, roots.execution))
 }
 
-/// Turn 开始前的影子 git checkpoint 前奏，`chat` 与 `accept_plan`（均发送真实
-/// 用户消息，与底座 era 计数 `count_user_turns` 同口径）共用。流程：执行根体积门 →
-/// turn 序号计数 → `create_checkpoint` → 失败/alias 冲突按级别记日志。失败/
-/// 超预算不阻断 turn（设计 §5 降级语义）。返回本轮成功登记的快照 id；发送
-/// 失败时调用方按 id 精确作废「未成活」快照（评审 M5，见各自 Err 分支）。
-pub(super) async fn create_turn_checkpoint(
-    store: &SessionStore,
-    session_id: &str,
-    ledger: std::path::PathBuf,
-    execution: std::path::PathBuf,
-    label: String,
-    caller: &str,
-) -> Option<String> {
-    let store_count = store.clone();
-    let sid_count = session_id.to_string();
-    let snapshot = tauri::async_runtime::spawn_blocking(move || {
-        // 执行根体积门（对齐底座 snapshot 机制）：超过 2GB 的目录不做快照——
-        // 全量 add -A 的 IO 与影子仓库存储都不划算，该轮如实没有回退入口
-        // （返回 None 表示主动跳过，与快照失败区分）。
-        if !checkpoints::execution_root_within_snapshot_budget(&execution, &ledger) {
-            return Ok(None);
-        }
-        // turn 序号用底座 era 口径计数（count_user_turns /
-        // user_turn_prompt_indices；tool_result 不计入），
-        // 计数失败（会话加载失败等）登记 None，前端按顺序兜底对齐。会话 JSON
-        // 读取是阻塞 IO，与快照同驻 spawn_blocking。
-        // 已知残留（mixed vintage）：turn 序号在落账时按**当时**的计数口径
-        // 盖戳且不随加载重算——本 PR 之前落账的旧戳按单消息口径计数，此后
-        // 按 era 口径计数。含「用户粘贴的压缩摘要头」的 post-provenance
-        // 历史里旧戳比 era 位置低一档：目标点查不到快照时退化为「仅回退
-        // 对话」（conversationOnly），undo 计数对不上时 fail-closed 禁用——
-        // 失败方向安全，但该场景的重放/回退体验有损；根治是快照重算或序号
-        // 下发，见 fork.rs 模块文档的残留清单。
-        //
-        // 第三条失败臂（review r2，同一残留家族）：前端跳过粘贴头轮次、
-        // 后端 era 计数包含它 → 检索表 first-wins 会把「点按粘贴头之后的
-        // 轮次」解析到**粘贴头那轮的快照**——恢复的代码与对话内部一致
-        // （同一边界），但比点击点早一轮：被静默丢弃的那轮可能含助手文件
-        // 编辑。此臂不 fail-closed、也不报错，只能靠这份文字披露；根治同上
-        // （后端下发序号后三臂同时消失）。
-        let turn_number = store_count
-            .load(&sid_count)
-            .map(|session| checkpoints::count_user_turns(&session.messages) + 1)
-            .ok();
-        checkpoints::create_checkpoint(
-            &ledger,
-            &execution,
-            turn_number,
-            checkpoints::CheckpointKind::Turn,
-            &label,
-        )
-        .map(Some)
-    })
-    .await;
-    match snapshot {
-        Ok(Ok(Some(meta))) => Some(meta.id),
-        Ok(Ok(None)) => {
-            log::info!(
-                "[pinvou3][{caller}] checkpoint skipped sid={session_id}: execution root over snapshot size budget or not fully readable (see earlier checkpoint estimate log)"
-            );
-            None
-        }
-        Ok(Err(error)) => {
-            // git alias 冲突（大小写不敏感目录下 Makefile/makefile 共存）会让
-            // 该会话每轮快照都失败、永久没有回退入口——error 级显式上报，
-            // 不静默 warn（评审 M1）。
-            if format!("{error:#}").contains("alias") {
-                log::error!(
-                    "[pinvou3][{caller}] checkpoint failed (git alias conflict, session has no rewind entries) sid={session_id}: {error:#}"
-                );
-            } else {
-                log::warn!("[pinvou3][{caller}] checkpoint failed sid={session_id}: {error:#}")
-            }
-            None
-        }
-        Err(error) => {
-            log::warn!("[pinvou3][{caller}] checkpoint task failed sid={session_id}: {error}");
-            None
-        }
-    }
-}
-
 /// Invalidate "unsent" snapshots (any pre-send early exit; exact delete by id so
 /// leftovers cannot steal the same-numbered turn's first-wins alignment anchor on
 /// retry — review M5). Shared by `chat` send failure and each `accept_plan` early exit.
@@ -401,7 +319,7 @@ pub async fn rewind_to_turn(
         // 下抢占新分支同号 turn 的对齐锚（再次回退静默恢复出被弃分支的代码）。
         // sidecar 备份先于截断落盘，其记录是可靠凭据：`turn > kept_turns` 且
         // 创建于该次回退之前的快照必属被弃分支（新分支同号快照创建于回退后）。
-        // best-effort：和解失败不阻塞回退，如实记日志（与即时作废同级语义）。
+        // Windows 锁冲突必须重试，避免用尚未清理的旧锚；其他失败沿用日志降级。
         match store_snapshot.rewound_turns_records(&session_id_snapshot) {
             Ok(records) => {
                 for record in records {
@@ -420,6 +338,9 @@ pub async fn rewind_to_turn(
                         record.kept_turns,
                         cutoff,
                     ) {
+                        if error.is::<checkpoints::CheckpointWorkspaceBusy>() {
+                            return Err("检查点正在更新，请稍后再回退".to_string());
+                        }
                         eprintln!("[checkpoints] 陈旧 checkpoint 和解失败（仅清理未做）: {error:#}");
                     }
                 }
@@ -449,13 +370,21 @@ pub async fn rewind_to_turn(
     if let Some(checkpoint) = plan.checkpoint {
         let ledger_restore = ledger.clone();
         let execution_restore = execution.clone();
-        let undo = tauri::async_runtime::spawn_blocking(move || {
+        let outcome = tauri::async_runtime::spawn_blocking(move || {
             checkpoints::restore_checkpoint(&ledger_restore, &execution_restore, &checkpoint.id)
                 .map_err(|error| format!("回滚检查点失败: {error:#}"))
         })
         .await
         .map_err(|error| format!("回滚检查点任务失败: {error}"))??;
-        restored_checkpoint = Some(undo);
+        // 恢复回执的保留清单：clean 曾会物理删除这类文件（CR 指控 A），
+        // 现已暂存后放回；清单如实记日志供排查（前端 wire 形状不变）。
+        if !outcome.preserved_secrets.is_empty() {
+            eprintln!(
+                "[checkpoints] 本次回退保留了被排除的敏感文件（已原样放回）: {}",
+                outcome.preserved_secrets.join(", ")
+            );
+        }
+        restored_checkpoint = Some(outcome.undo);
     }
     // 2) 截断对话（被截段落先备份进 `_rewound_turns.json`，备份失败则中止；
     //    记录绑定步骤 1 的 PreRestore id，供 undo 精确配对）。阻塞 IO 移出

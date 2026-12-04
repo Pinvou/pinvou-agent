@@ -203,6 +203,11 @@ pub const BLOCKED_PREFIXES: &[&str] = &[
     "/etc/sudoers",
     "/etc/ssh/",
     "/root/",
+    // macOS 的 root 用户家目录（`/root/` 在 macOS 上的对位物）；与
+    // `/root/` 同类的系统账户凭据存放区。回流必要支撑（community #876）：
+    // CLI 的生产别名钉 `/private/var/root/...` 经 `/private/{etc,var,tmp}`
+    // 别名展开后命中本表。
+    "/var/root/",
     "/var/log/auth",
     // 轮转日志(auth.log.1 / auth.log.2.gz / …)与上述备份家族是无法逐
     // 一枚举的开放家族:末分量 `*` 表示该分量按组件前缀匹配(清单自律
@@ -530,6 +535,10 @@ mod tests {
             ".gitignore",
             ".github",
             ".gitattributes",
+            // Round-9 复审:`.env.` 在分量中段的普通名。若前缀判定从组件
+            // starts_with 弱化为子串 contains,本名因含 `.env.` 被误伤,
+            // 必须在此保持放行(组件锚定,不是子串匹配)。
+            "x.env.md",
         ] {
             let path = std::env::temp_dir().join("app").join(benign);
             assert!(
@@ -739,6 +748,19 @@ mod tests {
                 "tail {tail:?} must be refused"
             );
         }
+        // Round-9 复审:尾序列锚定探针——首分量不同名的同后缀路径必须
+        // 放行。若判定从逐分量比较弱化为整串 ends_with,
+        // `a.config/gh/hosts.yml` 因字符串上以 `.config/gh/hosts.yml`
+        // 结尾而被误伤,必须在此保持放行。
+        let mut sibling = home.clone();
+        sibling.push("anywhere");
+        sibling.push("a.config");
+        sibling.push("gh");
+        sibling.push("hosts.yml");
+        assert!(
+            check_sensitive_components(&sibling).is_ok(),
+            "a.config/gh/hosts.yml 首分量不同名,不应被拦"
+        );
     }
 
     #[test]

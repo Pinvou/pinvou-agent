@@ -284,7 +284,9 @@ assert.ok(
   'blue dots should represent unread run conversations at task and run level'
 );
 assert.ok(
-  indexHtml.includes('data-testid="scheduled-nav-unread"') &&
+  // 合并后 NavigationComponents 的 NavItem 把 testid 收敛为 unreadTestId 默认参
+  // （data-testid={unreadTestId}），字面量锚随之落在默认参上（D2 MERGE-3WAY）。
+  /unreadTestId = 'scheduled-nav-unread'/.test(indexHtml) &&
     /const scheduledUnread = !!\(bs && \(\(bs\.scheduledTasks \|\| \[\]\)\.some\(task => task\.hasUnreadRuns\)\s+\|\|\s+\(bs\.scheduledTaskRecentRuns \|\| \[\]\)\.some\(run => run && run\.unread\)\)\);/.test(indexHtml) &&
     /unread=\{scheduledUnread\}/.test(indexHtml),
   'the Scheduled sidebar item should aggregate unread completed runs across tasks, including retained runs of deleted tasks'
@@ -292,7 +294,8 @@ assert.ok(
 assert.ok(
   /scheduled_task:run_updated[\s\S]{0,180}scheduleScheduledRunRefresh\(\)/.test(tauriBridge) &&
     /function scheduleScheduledRunRefresh\([\s\S]{0,900}refreshScheduledTaskData\(20\)[\s\S]{0,320}loadScheduledTaskRecentRuns\(\)/.test(tauriBridge) &&
-    /async function init\(\)[\s\S]{0,1200}loadScheduledTasks\(\)\.catch/.test(tauriBridge),
+    // 合并后 tauri init 取 A 形签名 init(options)（web lane init 同形收敛）。
+    /async function init\([\s\S]{0,1200}loadScheduledTasks\(\)\.catch/.test(tauriBridge),
   'run updates should debounce a global task and run refresh regardless of the current page'
 );
 assert.ok(
@@ -368,8 +371,8 @@ assert.ok(
   'scheduled task details must not expose task-level permission controls'
 );
 assert.ok(
-  /async function openRunChat\(run\)[\s\S]*?bridge\.scheduled\.openScheduledRunChat\(run,\s*detail \|\| selected\)/.test(indexHtml),
-  'scheduled run history rows should open the run chat session'
+  /async function openRunChat\(run\)[\s\S]*?await onOpenScheduledRun\(run\)/.test(indexHtml),
+  'scheduled run history rows should route through the host handler (code-mode exit + scheduled-view fallback)'
 );
 assert.ok(
   !/data-testid="scheduled-run-mode"/.test(indexHtml) &&
@@ -487,7 +490,9 @@ assert.ok(
     /scheduledRunHistory\.map/.test(indexHtml) &&
     /<RecentItem[\s\S]{0,900}chat=\{chat\}[\s\S]{0,900}handleOpenScheduledRunShortcut\(c\.scheduledRun\)/.test(indexHtml) &&
     /onContextMenu=\{openContextMenu\}/.test(indexHtml) &&
-    /onTogglePinned && onTogglePinned\(chat\.id, !chat\.pinned\)/.test(indexHtml) &&
+    // 合并后 RecentItem 的置顶按钮取 onClick 箭头包装（closeMenu 后再 toggle），
+    // 守卫与 toggle 语义不变（D2 NavigationComponents MERGE-3WAY）。
+    /onTogglePinned\(chat\.id, !chat\.pinned\)/.test(indexHtml) &&
     /setConfirming\(true\)/.test(indexHtml) &&
     /renameSession\(id, title\)/.test(indexHtml),
   'scheduled run record operations belong to the sidebar RecentItem, not the scheduled task definition list'
@@ -2430,10 +2435,18 @@ async function autoTitleSkipsInternalAndStripsTurnMeta() {
     // Scenario 1b: the context update is the first and only internal user
     // turn, followed by a real user turn. Auto-title must skip the delta and
     // select the first displayable user text.
+    // 合并后 persistMessagesFor 走 T4b 官方 lane 本体（fork-modifications §12
+    // 登记，场景 1b 即其钉）：CAS 前重读 list_sessions——桩后端必须像真后端
+    // 一样落盘 rename_session，否则第二次 persist 会重复题名。
     const hContext = createBridgeHarness(null, { bridgeKind });
     const sidContext = "chat-title-context-update-" + bridgeKind;
+    let contextPersistedTitle = "New chat";
+    hContext.handlers.rename_session = function (args) {
+      if (args && args.expectedTitle === contextPersistedTitle) contextPersistedTitle = args.title;
+      return null;
+    };
     hContext.handlers.list_sessions = function () {
-      return [{ id: sidContext, title: "New chat" }];
+      return [{ id: sidContext, title: contextPersistedTitle }];
     };
     hContext.handlers.load_session = function () {
       return {
@@ -2461,8 +2474,14 @@ async function autoTitleSkipsInternalAndStripsTurnMeta() {
     // → 标题应为正文，不得拼入 turn_meta/workspace XML。
     const h2 = createBridgeHarness(null, { bridgeKind });
     const sid2 = "chat-title-normal-" + bridgeKind;
+    // 与场景 1b 同判：T4b lane 本体 CAS 前重读列表，桩后端须落盘改名。
+    let normalPersistedTitle = "New chat";
+    h2.handlers.rename_session = function (args) {
+      if (args && args.expectedTitle === normalPersistedTitle) normalPersistedTitle = args.title;
+      return null;
+    };
     h2.handlers.list_sessions = function () {
-      return [{ id: sid2, title: "New chat" }];
+      return [{ id: sid2, title: normalPersistedTitle }];
     };
     h2.handlers.load_session = function () {
       return {
