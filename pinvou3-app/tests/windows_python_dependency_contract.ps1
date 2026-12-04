@@ -164,6 +164,56 @@ if ($realProbeReady) {
   Assert-True -Condition (-not (Test-PythonDependencyTargets -PythonRoot $realProbeRoot -ManifestRoot $probeFailRoot)) -Message "a real ABI probe printing to stdout with a non-zero exit must be rejected"
 }
 
+# The bundled runner keeps the scalar managed-root contract: the connector
+# passes the relocated data directory as ONE argv entry, and a legal root may
+# contain the path-list separator, so the positional argument must pass
+# through verbatim (splitting it used to break connector imports). Multi-root
+# support exists only behind the explicit --dependency-roots flag. Skipped
+# when no runnable PATH python exists, mirroring the real-probe block above.
+$runnerControlsReady = $false
+$runnerSource = Join-Path $appRoot "src-tauri\resources\common\bundle\mcp-servers\python_dependency_runner.py"
+if ($pathPython -and (Test-Path -LiteralPath $runnerSource)) {
+  try {
+    $null = & $pathPython -c "print('runner sanity')"
+    if ($LASTEXITCODE -eq 0) {
+      $runnerControlsReady = $true
+    }
+  } catch {
+    $runnerControlsReady = $false
+  }
+}
+if ($runnerControlsReady) {
+  $runnerControlsRoot = Join-Path $fixtureRoot "runner-contract"
+  New-Item -ItemType Directory -Path $runnerControlsRoot -Force | Out-Null
+  # A directory whose NAME contains the path-list separator: one legal root.
+  $semicolonRoot = Join-Path $runnerControlsRoot "data;tools"
+  New-Item -ItemType Directory -Path $semicolonRoot -Force | Out-Null
+  [System.IO.File]::WriteAllText((Join-Path $semicolonRoot "inert_scalar.py"), "MARK = 'scalar'`n")
+  $alphaRoot = Join-Path $runnerControlsRoot "alpha"
+  $betaRoot = Join-Path $runnerControlsRoot "beta"
+  New-Item -ItemType Directory -Path $alphaRoot -Force | Out-Null
+  New-Item -ItemType Directory -Path $betaRoot -Force | Out-Null
+  [System.IO.File]::WriteAllText((Join-Path $alphaRoot "inert_alpha.py"), "X = 1`n")
+  [System.IO.File]::WriteAllText((Join-Path $betaRoot "inert_beta.py"), "Y = 2`n")
+  [System.IO.File]::WriteAllText((Join-Path $runnerControlsRoot "server_scalar.py"), "import inert_scalar, json; print(json.dumps({'scalar': inert_scalar.MARK}))`n")
+  [System.IO.File]::WriteAllText((Join-Path $runnerControlsRoot "server_multi.py"), "import inert_alpha, inert_beta, json; print(json.dumps({'a': inert_alpha.X, 'b': inert_beta.Y}))`n")
+
+  $scalarOutput = & $pathPython -I -S -B $runnerSource $semicolonRoot (Join-Path $runnerControlsRoot "server_scalar.py")
+  Assert-True -Condition ($LASTEXITCODE -eq 0 -and [string]$scalarOutput -match '"scalar"') -Message "a scalar managed root containing the path-list separator must stay one root: $scalarOutput"
+
+  $multiOutput = & $pathPython -I -S -B $runnerSource --dependency-roots ($alphaRoot + [System.IO.Path]::PathSeparator + $betaRoot) (Join-Path $runnerControlsRoot "server_multi.py")
+  Assert-True -Condition ($LASTEXITCODE -eq 0 -and [string]$multiOutput -match '"a": 1' -and [string]$multiOutput -match '"b": 2') -Message "the explicit --dependency-roots flag must serve every listed root: $multiOutput"
+
+  $emptyRejected = $false
+  try {
+    $null = & $pathPython -I -S -B $runnerSource --dependency-roots "" (Join-Path $runnerControlsRoot "server_multi.py") 2>&1
+    $emptyRejected = $LASTEXITCODE -ne 0
+  } catch {
+    $emptyRejected = $true
+  }
+  Assert-True -Condition $emptyRejected -Message "an empty --dependency-roots value must fail loudly"
+}
+
 $wrongSha = New-ValidManifestFixture
 $wrongSha.python_dependencies.targets[0].wheels[0].sha256 = "z" * 64
 Assert-ManifestFixtureRejected -Name "wrong-sha" -Manifest $wrongSha -FixtureRoot $fixtureRoot -PythonRoot $fakePythonRoot
