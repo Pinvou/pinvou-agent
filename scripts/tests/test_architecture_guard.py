@@ -133,6 +133,49 @@ class ArchitectureGuardUnitTests(unittest.TestCase):
         self.assertTrue(any("edge" in failure for failure in failures))
         self.assertTrue(any("cycle is new or wider" in failure for failure in failures))
 
+    def test_wholesale_rule_removal_fails_closed_in_both_modes(self):
+        # Round-4 review MAJOR-1: the ratchet iterates only candidate rules
+        # and plain compare only sees the union of measured and baseline
+        # keys, so deleting a rule AND its baseline entries left no trace in
+        # either mode (probe-verified: the recorded cycle debt became
+        # unmonitored and same-class new debt went unflagged). Rule removal
+        # must fail closed until the name is explicitly retired.
+        previous = {
+            "schema_version": 1,
+            "rules": {"cycle_rule": {"a->b": 11}},
+            "rust_feature_cycles": [["a", "b", "c"]],
+        }
+        blinded = {"schema_version": 1, "rules": {}, "rust_feature_cycles": []}
+        compare_failures, _ = self.guard.compare(blinded, previous)
+        self.assertTrue(
+            any("cycle_rule" in failure for failure in compare_failures),
+            compare_failures,
+        )
+        ratchet_failures = self.guard.compare_baseline_ratchet(blinded, previous, blinded)
+        self.assertTrue(
+            any("cycle_rule" in failure for failure in ratchet_failures),
+            ratchet_failures,
+        )
+
+    def test_explicit_rule_retirement_is_the_only_bypass(self):
+        # Retirement is deliberate and review-visible: the rule name lands in
+        # RETIRED_DETECTION_RULES in the same change that drops it, and only
+        # then does wholesale removal pass both modes.
+        previous = {
+            "schema_version": 1,
+            "rules": {"cycle_rule": {"a->b": 11}},
+            "rust_feature_cycles": [],
+        }
+        blinded = {"schema_version": 1, "rules": {}, "rust_feature_cycles": []}
+        with patch.object(
+            self.guard, "RETIRED_DETECTION_RULES", frozenset({"cycle_rule"})
+        ):
+            compare_failures, _ = self.guard.compare(blinded, previous)
+            self.assertEqual([], compare_failures)
+            self.assertEqual(
+                [], self.guard.compare_baseline_ratchet(blinded, previous, blinded)
+            )
+
     def test_ratchet_cycle_ceiling_comes_from_the_target_measurement(self):
         previous = {"schema_version": 1, "rules": {}, "rust_feature_cycles": []}
         previous_state = {"rules": {}, "rust_feature_cycles": [["a", "b", "c"]]}
