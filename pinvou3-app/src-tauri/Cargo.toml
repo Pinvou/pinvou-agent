@@ -203,6 +203,8 @@ walkdir = "2"
 # getrandom/syn 的 ">=x,<y" 需求）重 pick 到较旧版本——21 个条目共 22 条边随本
 # bump 移动,系 cargo 1.99 的规范输出（byte-reproducible）,非人工改动,勿手工回改。
 # 残留的 quick-xml 0.41 仅来自 wayland-scanner/xcb 的 Linux 构建链（`cargo tree -i quick-xml`）。
+# 0.39：修 RUSTSEC 通告（calamine issue #818，xlsx 解析对恶意输入的长度/偏移/
+# 递归无界，见 RustSec 数据库 2026-12 条目）；0.38 仅被本通告否定。
 calamine = "0.39"
 # XLSX structure preservation: inspect OOXML cell styles, formulas, and merged
 # ranges that calamine's value-only Range intentionally does not expose.
