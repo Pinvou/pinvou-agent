@@ -8,6 +8,7 @@ import math
 from pathlib import Path
 import random
 import statistics
+import sys
 import importlib.util
 
 
@@ -31,22 +32,158 @@ def pass_power(successes, attempts, k):
     return math.comb(successes, k) / math.comb(attempts, k) if successes >= k else 0.0
 
 
-def family_groups(rows, repetitions=None):
+def model_key(row):
+    """稳定聚合键：优先 model_id（运行 profile 的稳定 id），旧回执缺失时
+    回退显示名 model（向后兼容）。别名/显示名只作展示，不得参与去重、
+    分组与配对——别名改写会把同一运行拆成多组或把不同运行并成一组
+    （round-i 评审）。"""
+    return row.get("model_id") or row["model"]
+
+
+def planned_family_turns(scenario):
+    """已知 case 类型的单 trial 计划轮数下限（与 family_groups 的完成判
+    定同源，round-18 评审 P2）：多轮 case 类型计划 2 轮，其余 1 轮。逐
+    trial 计划轮数（case.json）缺失时，这是唯一可靠的截断判据——在场
+    轮数低于下限的族必然未收齐，不能因「从 0 连续」弱口径而冒充完整。"""
+    return 2 if scenario in ["artifact", "unbound_artifact", "plan_execute", "skill"] else 1
+
+
+def family_turn_floors(rows):
+    """逐份输入的计划轮数下限表（round-3 复审 minor）：社区回执没有逐
+    trial 的 case.json，按 planned_family_turns 为每个在场计划项注入对账
+    口径，让尾截断的多轮族（只有 turn0）在 input_plan_gaps 阶段就被结构
+    化拒绝，而不是到 family_groups 才以裸 ValueError traceback 出局。
+    口径与 family_groups 的相等判定同源，不引入新的拒绝面。"""
+    floors = {}
+    for row in rows:
+        key = (row["variant"], model_key(row), row["repetition"], row["scenario"])
+        floors[key] = planned_family_turns(row["scenario"])
+    return floors
+
+
+def family_groups(rows, repetitions=None, require_complete_families=True):
     provenance.validate_revisions(rows)
     groups = defaultdict(list)
     keys = set()
     for row in rows:
-        key = (row["variant"], row["model"], row["repetition"], row["scenario"], row["turn"])
+        key = (row["variant"], model_key(row), row["repetition"], row["scenario"], row["turn"])
         if key in keys:
             raise ValueError("duplicate user-turn receipt")
         keys.add(key)
-        groups[(row["model"], row["variant"], row["scenario"], row["repetition"])].append(row)
+        groups[(model_key(row), row["variant"], row["scenario"], row["repetition"])].append(row)
     for (_, _, case, repetition), turns in groups.items():
-        expected = 2 if case in ["artifact", "unbound_artifact", "plan_execute", "skill"] else 1
-        if (sorted(row["turn"] for row in turns) != list(range(expected))
-                or repetition < 0 or repetitions is not None and repetition >= repetitions):
+        expected = planned_family_turns(case)
+        if repetition < 0 or repetitions is not None and repetition >= repetitions:
+            raise ValueError("incomplete task family")
+        # 轮次不齐默认仍是硬错误；通用汇总默认模式改为放行截断族出报告、
+        # 由 completeness 显式标记并说明统计口径，--strict 在入口拒绝
+        # （round-17 评审 P2）。负/越界 repetition 属数据损坏，不受此开关
+        # 影响。
+        if require_complete_families and sorted(row["turn"] for row in turns) != list(range(expected)):
             raise ValueError("incomplete task family")
     return groups
+
+
+def manifest_of(path):
+    manifest = path.parent / "manifest.json"
+    if not manifest.is_file():
+        return None
+    try:
+        parsed = json.loads(manifest.read_text(encoding="utf-8"))
+    except ValueError as error:
+        # r2 评审 minor：损坏 manifest 的报错必须带路径——裸 JSONDecodeError
+        # 让用户在多目录汇总时无从定位坏文件。
+        raise ValueError(f"{manifest}: unreadable run manifest JSON ({error})") from error
+    if not isinstance(parsed, dict):
+        # r3 复审 minor：合法 JSON 但非对象（[]/"x"）此前以裸 AttributeError
+        # 出局；与 calibration 读取器同一输入类，统一指名失败。
+        raise SystemExit(f"{manifest}: run manifest is not a JSON object")
+    return parsed
+
+
+def input_plan_gaps(path, rows, turn_counts=None):
+    """逐份输入按其自身运行计划核对回执完成度（round-16 评审 P2）。
+
+    汇总此前只聚合「在场记录」：中断后留下的一组完整记录、声明了计划却为
+    空的回执，都会出一份外观完整的报告；而跨输入的场景并集核对又会误拒
+    各自完整但声明集合不同的输入。对账因此必须逐份进行，对账项包括：
+    - missing：计划声明（变体 × model_ids × repetitions × scenarios）里
+      整项缺席（该 trial 从未启动，或中断前未走到）；
+    - partial：某计划项在场但轮次不完整——turn_counts 给出该 trial 的计划
+      轮数（suite 由 case.json 的 prompts 落盘）时按轮数对账，缺省退化为
+      「从 0 连续」的弱口径（-gap/不齐仍检出，单截尾依赖调用方注入轮数）；
+    - unplanned：回执超出声明计划（清单缩小后的外来行/多写轮次）；
+    - run_mismatch：回执运行身份与身旁 manifest 声明的身份不一致（选错
+      目录/外来回执贴到别的运行旁）。
+
+    计划核对按每份输入声明的变体分别进行（round-17 评审 P2）：声明了
+    variant 的清单（suite 布局）只核对该变体；未声明 variant 的清单（社区
+    驱动，baseline/candidate 同写一份回执）按回执里出现的每个变体分别核对
+    完整计划——跨变体并集会让各自漏掉不同试次/轮次的变体互相补位，把两
+    组都冒充成 complete。对账项因此以 (variant, model, repetition,
+    scenario) 归账；回执为空而无从归属变体时以 None 占位，保持「声明计划
+    + 空回执 → 不完整」不被回退。
+
+    旁无 manifest.json 的历史档案返回 None——保持现读法（legacy），不做
+    计划核对；manifest 缺 scenarios/model_ids 时同样视为无清单结构。"""
+    manifest = manifest_of(path)
+    if manifest is None:
+        return None
+    model_ids = manifest.get("model_ids")
+    if model_ids is None and manifest.get("model_id"):
+        model_ids = [manifest["model_id"]]
+    scenarios = manifest.get("scenarios") or []
+    repetitions = manifest.get("repetitions") or 0
+    if not scenarios or not model_ids:
+        return None
+    declared = manifest.get("variant")
+    variants = [declared] if declared else sorted({row["variant"] for row in rows}) or [None]
+    expected = {(variant, model, repetition, scenario)
+                for variant in variants
+                for model in model_ids
+                for repetition in range(repetitions)
+                for scenario in scenarios}
+    present = defaultdict(list)
+    for row in rows:
+        present[(row["variant"], model_key(row), row["repetition"], row["scenario"])].append(row["turn"])
+    missing = sorted(expected - set(present))
+    # 轮次口径按去重后的 turn 集合对账：同一变体同一计划项重复写入的
+    # turn0 行不去重会把 [0, 0] 误判成不连续。弱口径的期望集取
+    # max(turn)+1（从 0 连续），注入轮数时取声明轮数。
+    partial = sorted(
+        key for key, turns in present.items() if key in expected
+        and sorted(set(turns)) != list(range((turn_counts or {}).get(key, max(turns) + 1))))
+    unplanned = sorted(set(present) - expected)
+    gaps = {"missing": missing, "partial": partial, "unplanned": unplanned}
+    declared_run = manifest.get("run_id")
+    row_runs = {row.get("run_id") for row in rows}
+    if declared_run and row_runs != {declared_run}:
+        gaps["run_mismatch"] = {"manifest": declared_run,
+                                "receipts": sorted(str(value) for value in row_runs)}
+    gaps["complete"] = not (missing or partial or unplanned or gaps.get("run_mismatch"))
+    return gaps
+
+
+def cross_check_manifest_repetitions(receipts, repetitions):
+    """汇总口径必须与运行 manifest 声明的协议一致（round-i 评审）：以
+    --repetitions 5 汇总一次 3 遍的运行会把统计口径钉在错误分母上。
+    旧语料旁无 manifest.json 时跳过（保持可读）。"""
+    for path in receipts:
+        manifest = path.parent / "manifest.json"
+        if not manifest.is_file():
+            continue
+        try:
+            parsed = json.loads(manifest.read_text(encoding="utf-8"))
+        except ValueError as error:
+            raise ValueError(f"{manifest}: unreadable run manifest JSON ({error})") from error
+        if not isinstance(parsed, dict):
+            # r3 复审 minor：非对象 manifest 与损坏 manifest 同一输入类，
+            # 统一指名失败，不再以裸 AttributeError 出局。
+            raise SystemExit(f"{manifest}: run manifest is not a JSON object")
+        observed = parsed.get("repetitions")
+        if observed != repetitions:
+            raise SystemExit(f"run manifest {manifest} declares repetitions={observed!r}; "
+                             f"refusing to summarize with --repetitions {repetitions}")
 
 
 def summarize(rows, repetitions=5):
@@ -76,6 +213,11 @@ def summarize(rows, repetitions=5):
         if any(len(values) != repetitions for values in by_case.values()):
             raise ValueError("missing repetitions")
         subset = [row for _, _, turns in tasks for row in turns]
+        runs = {row.get("run_id") for row in subset}
+        if len(runs) != 1:
+            # 配对聚合绑定单次运行：混入另一运行（run_id 不同或缺失）的行
+            # 会让 delta/bootstrap 建立在不属于同一协议的对比上。
+            raise ValueError("mixed or missing run_id receipts; paired aggregation binds to exactly one run")
         usages = [r.get("observed_usage", r.get("usage")) for r in subset]
         usages = [u for u in usages if u is not None]
         usage = {key: sum(u.get(key, 0) or 0 for u in usages) for key in
@@ -86,13 +228,22 @@ def summarize(rows, repetitions=5):
         errors = Counter()
         for row in subset:
             errors.update(row.get("tool_failure_kinds", {}))
-        summaries.append(dict(model=model, variant=variant, turns=len(subset),
+        # 「5 试次」口径按实际观测次数报告（round-i 评审）：观测不足 5 次
+        # 时 all_five_cases/observed_pass_power["5"] 输出 null（此前分别是
+        # 越界分母下的 0.0 与名不副实的合计），并显式给出 observed_repetitions。
+        observed_reps = min(len(values) for values in by_case.values())
+        display = next((r.get("model") for r in subset if r.get("model")), None) or model
+        summaries.append(dict(model=display, model_id=model, run_id=next(iter(runs)), variant=variant,
+                              turns=len(subset),
                               passed_turns=sum(r["passed"] for r in subset), task_trials=len(tasks),
                               passed_task_trials=successes, dimensions={name: {"passed": n[0], "applicable": n[1]} for name, n in dimensions.items()},
                               partitions=dict(partitions),
                               per_case={case: {"passed": sum(values), "attempts": len(values)} for case, values in sorted(by_case.items())},
-                              observed_pass_power={str(k): statistics.mean(pass_power(sum(v), repetitions, k) for v in by_case.values()) for k in [1, 2, 3, 5]},
-                              all_five_cases=sum(all(v) for v in by_case.values()), cases=len(by_case),
+                              observed_pass_power={str(k): (statistics.mean(pass_power(sum(v), observed_reps, k)
+                                                                           for v in by_case.values()) if observed_reps >= k else None)
+                                                   for k in [1, 2, 3, 5]},
+                              all_five_cases=(sum(all(v) for v in by_case.values()) if observed_reps >= 5 else None),
+                              observed_repetitions=observed_reps, cases=len(by_case),
                               task_latency_median_secs=percentile(latencies, .5), task_latency_p90_secs=percentile(latencies, .9),
                               main_request_ttft_median_ms=percentile([r["ttft_ms"] for r in requests if r.get("ttft_ms") is not None], .5),
                               tool_calls=sum(r["tool_calls"] for r in subset), failed_tools=sum(r["failed_tools"] for r in subset),
@@ -101,23 +252,47 @@ def summarize(rows, repetitions=5):
                               turns_missing_full_usage=sum(r.get("usage") is None for r in subset),
                               observed_tokens_per_passing_task=(usage["input_tokens"]+usage["output_tokens"])/successes if successes else None,
                               semantic_warning_turns=sum(bool(r.get("semantic_warnings")) for r in subset)))
+    # 配对两侧必须同一运行（round-14 评审 P2-4）：组内单运行在上方已核对，
+    # 但 baseline/candidate 两组各自单运行时，跨运行的配对差值仍会静默生成。
+    group_run = {(s["model_id"], s["variant"]): s["run_id"] for s in summaries}
     comparisons = []
-    for model in sorted({row["model"] for row in rows}):
+    for model in sorted({model_key(row) for row in rows}):
         cases = sorted({case for m, _, case, _ in families if m == model})
+        # 单侧变体整组缺席此前被误报成「配对跨运行」：真正缺的是该变体的
+        # 组，不是运行身份混入（r3 复审 minor；run_id 为 None 的历史语料
+        # 不受影响——两侧都在场时仍走下方跨运行核对）。
+        missing_variants = [name for name in ("baseline", "candidate")
+                            if (model, name) not in group_run]
+        if missing_variants:
+            raise ValueError(f"paired comparison for {model!r} lacks a "
+                             f"{', '.join(missing_variants)} group; only "
+                             f"baseline/candidate pairs can be compared")
+        if group_run[(model, "baseline")] != group_run[(model, "candidate")]:
+            raise ValueError(f"paired comparison spans runs: baseline {group_run[(model, 'baseline')]!r} "
+                             f"vs candidate {group_run[(model, 'candidate')]!r} for {model!r}")
+        # 声明的场景覆盖由入口的 input_plan_gaps 逐份对账（round-16 评审 P2）：
+        # 跨输入的场景并集核对会误拒各自完整但声明集合不同的输入；单侧缺席
+        # 由下方 asymmetric 检查拒绝。
         deltas = []
         improved = regressed = 0
         for case in cases:
             differences = []
             for repetition in range(repetitions):
-                a = task_success[(model, "baseline", case, repetition)]
-                b = task_success[(model, "candidate", case, repetition)]
+                try:
+                    a = task_success[(model, "baseline", case, repetition)]
+                    b = task_success[(model, "candidate", case, repetition)]
+                except KeyError as missing:
+                    raise ValueError(
+                        f"asymmetric case family: {model}/{case}/repetition "
+                        f"{repetition} lacks a row for one variant ({missing.args[0]})"
+                    ) from None
                 differences.append(b-a)
                 improved += b > a
                 regressed += a > b
             deltas.append(statistics.mean(differences))
         rng = random.Random(91457)
         bootstrap = [statistics.mean(rng.choices(deltas, k=len(deltas))) for _ in range(10000)]
-        comparisons.append(dict(model=model, task_success_delta=statistics.mean(deltas),
+        comparisons.append(dict(model_id=model, task_success_delta=statistics.mean(deltas),
                                 improved_pairs=improved, regressed_pairs=regressed,
                                 descriptive_scenario_cluster_bootstrap_95=[percentile(bootstrap, .025), percentile(bootstrap, .975)]))
     return {"groups": summaries, "paired_comparisons": comparisons,
@@ -129,5 +304,24 @@ if __name__ == "__main__":
     parser.add_argument("receipts", type=Path, nargs="+")
     parser.add_argument("--repetitions", type=int, default=5)
     args = parser.parse_args()
-    rows = [json.loads(line) for p in args.receipts for line in p.read_text().splitlines() if line.strip()]
+    cross_check_manifest_repetitions(args.receipts, args.repetitions)
+    # 逐份输入按其自身运行计划核对完成度（round-16 评审 P2）：社区汇总的
+    # 契约是「完整配对试验」（模块 docstring），计划不满足即拒绝——声明了
+    # 计划而回执为空不再输出空报告；各自完整但声明集合不同的多份输入不再
+    # 被场景并集误拒（并集核对已移除）。核对按每份输入声明的变体分别进行
+    # （round-17 评审 P2）：两个变体各自漏掉不同试次/轮次时并集互补不再
+    # 把两组冒充成 complete。旁无 manifest 的历史档案保持可读。
+    rows = []
+    for path in args.receipts:
+        part = [json.loads(line) for line
+                in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        # 注入计划轮数下限（round-3 复审 minor）：截断族在逐份计划对账阶段
+        # 即以结构化 gaps 拒绝，而不是到 family_groups 才裸 ValueError。
+        gaps = input_plan_gaps(path, part, turn_counts=family_turn_floors(part))
+        if gaps is not None and not gaps["complete"]:
+            raise SystemExit(f"{path}: receipts do not satisfy their own run manifest; "
+                             f"refusing to summarize an incomplete report: "
+                             f"{json.dumps(gaps, ensure_ascii=False)}")
+        rows.extend(part)
+    sys.stdout.reconfigure(encoding="utf-8")
     print(json.dumps(summarize(rows, args.repetitions), ensure_ascii=False, indent=2))

@@ -16,6 +16,91 @@ audit = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(audit)
 
 
+class TrustedRootReadConvergenceTests(unittest.TestCase):
+    """round-e 复审 P2-3：audit 侧宿主读取收敛到 trial_file_text 可信根。"""
+
+    def test_symlinked_workspace_report_is_not_read(self):
+        with tempfile.TemporaryDirectory() as directory, tempfile.TemporaryDirectory() as outside:
+            root = Path(directory)
+            trial = root / "m0-r0-artifact"
+            trial.mkdir(parents=True)
+            (trial / "case.json").write_text(json.dumps({"prompts": ["p0", "p1"]}))
+            (trial / "home/sessions").mkdir(parents=True)
+            (trial / "home/sessions/session.json").write_text(json.dumps({"messages": []}))
+            host = Path(outside) / "host-report.md"
+            host.write_text("接口联调 已完成")
+            (trial / "primary").mkdir()
+            (trial / "primary" / "report.md").symlink_to(host)
+            (root / "results.jsonl").write_text(json.dumps({
+                "model_id": "m1", "repetition": 0, "scenario": "artifact",
+                "turn": 1, "passed": True, "tool_calls": 0, "failed_tools": 0,
+                "tool_names": [], "checks": {}, "usage": None,
+                "model_requests": []}) + "\n")
+            (root / "manifest.json").write_text(json.dumps({"model_ids": ["m1"]}))
+            sink = io.StringIO()
+            with contextlib.redirect_stdout(sink):
+                audit.audit(root)
+            row = json.loads(sink.getvalue().splitlines()[0])
+            # 旧实现 read_text() 跟随符号链接把宿主内容喂进 brief_fact_preserved
+            # （判 True）；可信根入口按缺失判负。
+            self.assertFalse(row["checks"]["brief_fact_preserved"])
+
+    def test_non_utf8_artifact_bytes_are_replaced_not_fatal(self):
+        # round-g 复审 P2-1：trial_file_text 固定 UTF-8 + errors="replace"
+        # ——模型可写工件混入坏字节时以 U+FFFD 原地保留、评测继续，不再在
+        # 回执追加前抛 UnicodeDecodeError（resume 重耗模型调用）；缺失仍为
+        # None，判负语义不随 locale 漂移。audit 侧旧的 except
+        # UnicodeError「按缺失吞掉」分支随之不可达（已移除）。
+        sandbox = audit.sandbox
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            trial = root / "m0-r0-artifact"
+            (trial / "primary").mkdir(parents=True)
+            (trial / "primary" / "report.md").write_bytes(
+                "接口联调\n".encode("utf-8") + b"\xff\xfe corrupt tail\n")
+            content = sandbox.trial_file_text(trial, Path("primary") / "report.md")
+            self.assertIsNotNone(content)
+            self.assertIn("接口联调", content)
+            self.assertIn("\ufffd", content)
+            self.assertIsNone(sandbox.trial_file_text(trial, Path("primary") / "absent.md"))
+
+    def test_session_id_path_components_cannot_escape_the_trial_root(self):
+        # round-3 复审 minor：session_id 来自被评测系统输出的 report，带
+        # ".."/分隔符的值会把会话读取点移出可信 trial 根（旧实现裸 join，
+        # "../../evil" 即读到 trial 外的宿主文件并把其内容拉进 tool 事件
+        # 推导）。收敛后任何非裸文件名一律按缺失处理；诚实 id 的正常读取
+        # 保持不变。
+        with tempfile.TemporaryDirectory() as directory, \
+                tempfile.TemporaryDirectory() as outside:
+            root = Path(directory)
+            trial = root / "m0-r0-consult"
+            (trial / "home/sessions").mkdir(parents=True)
+            (trial / "case.json").write_text(json.dumps({"prompts": ["p0"]}))
+            host = Path(outside) / "evil.json"
+            host.write_text(json.dumps({"messages": [
+                {"role": "user",
+                 "content": [{"type": "text", "text": "p0 HOST LEAK"}]}]}))
+            # 旧实现 trial/home/sessions/../../../evil.json 恰好落在这里。
+            planted = root / "evil.json"
+            planted.write_text(json.dumps({"messages": [
+                {"role": "user",
+                 "content": [{"type": "text", "text": "p0 ESCAPED"}]}]}))
+            (trial / "home/sessions/session.json").write_text(json.dumps({
+                "messages": [{"role": "user",
+                              "content": [{"type": "text", "text": "p0"}]}]}))
+            for evil in ("../../../evil", "/absolute/evil", "nested/evil"):
+                self.assertEqual(
+                    [], audit.turn_blocks(trial, {"session_id": evil}, 0),
+                    f"session_id {evil!r} must be treated as missing, not read")
+            self.assertEqual("p0 ESCAPED", json.loads(planted.read_text())["messages"][0]
+                             ["content"][0]["text"])  # planted file untouched by the reads
+            blocks = audit.turn_blocks(trial, {"session_id": "session"}, 0)
+            self.assertTrue(
+                any(block.get("type") == "text" and block.get("text") == "p0"
+                    for block in blocks),
+                "honest session ids must keep flowing through the same entry")
+
+
 class TurnAccountingTests(unittest.TestCase):
     def test_reused_id_does_not_pull_a_previous_turn_into_the_current_turn(self):
         messages = [

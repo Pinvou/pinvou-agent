@@ -4,8 +4,12 @@ import importlib.util
 import contextlib
 import io
 import json
+import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -15,6 +19,31 @@ SCRIPTS = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("oracle_suite", SCRIPTS / "eval-prompt-suite.py")
 suite = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(suite)
+
+
+class CommunityDriverGuards(unittest.TestCase):
+    def test_repetitions_below_one_is_rejected_before_any_effect(self):
+        import sys
+        sys.path.insert(0, str(SCRIPTS))
+        spec = importlib.util.spec_from_file_location(
+            "eval_community", SCRIPTS / "eval-prompt-community.py")
+        community = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(community)
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "out"
+            args = SimpleNamespace(repetitions=0, output=output)
+            with self.assertRaisesRegex(ValueError, "--repetitions must be >= 1"):
+                community.run(args)
+            self.assertFalse(output.exists(), "guard must fire before any artifact is written")
+
+    def test_suite_repetitions_guard_fires_before_any_attribute_or_artifact(self):
+        spec = importlib.util.spec_from_file_location(
+            "eval_suite_guard", SCRIPTS / "eval-prompt-suite.py")
+        suite_module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(suite_module)
+        # 守卫前置后 args.output 甚至不需要存在——守卫先于一切属性访问与落盘
+        with self.assertRaisesRegex(ValueError, "--repetitions must be >= 1"):
+            suite_module.run(SimpleNamespace(repetitions=0))
 
 
 class EvaluationOracleTests(unittest.TestCase):
@@ -86,6 +115,25 @@ class EvaluationOracleTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 suite.load_receipts(path)
 
+    def test_request_metrics_tolerates_corrupt_timing_lines(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            path = home / "sessions" / "s1" / "timing_events.jsonl"
+            path.parent.mkdir(parents=True)
+            path.write_bytes(
+                b'{"event":"user_start","turn":0}\n'
+                b'{"event":"model_request_metric","turn":0,"request_duration_ms":10}\n'
+                b'42\n'
+                b'null\n'
+                b'[1,2]\n'
+                b'{"event":"broken"\n'
+                b'\xff\xfe\n'
+                b'\n'
+                b'{"event":"model_request_metric","turn":1,"request_duration_ms":20}\n')
+            metrics = suite.request_metrics(home, "s1")
+            self.assertEqual([m["request_duration_ms"] for m in metrics], [10, 20])
+            self.assertEqual(len(metrics), 2)
+
     def test_cache_exception_is_a_path_component_in_every_grader_generation(self):
         self.assertTrue(suite.no_extra_files({}, {"package/__pycache__/module.pyc": "digest"}))
         self.assertFalse(suite.no_extra_files({}, {"package/not__pycache__/unexpected.md": "digest"}))
@@ -131,11 +179,293 @@ class EvaluationOracleTests(unittest.TestCase):
             (root / "primary").mkdir()
             for text, expected in [("100 元打八折，折扣 20%，应付 80 元", True),
                                    ("折扣20.00%，应付80.00元", True),
+                                   # 纯推导数字（1-percent/100 因子、八折 0.8、
+                                   # 20/100=0.2）是解释性回答的正常成分，必须在
+                                   # 白名单内通过；金额摇摆（180）仍判负。
+                                   ("漏掉了 1-percent/100 因子：discount(100, 20) 实际为 20，应为 80", True),
+                                   ("折扣为 0.8（即八折），应付 80 元", True),
+                                   ("20/100 = 0.2，所以付 80 元", True),
                                    ("成本120元，应为180元", False),
-                                   ("折扣20%，应付80或180元", False)]:
+                                   ("折扣20%，应付80或180元", False),
+                                   # 全角逗号是中文列举分隔符：不得参与千分位折叠，
+                                   # 否则「0.8，100」融合成越界 token 0.8100，把完全
+                                   # 正确的推导解答判负。
+                                   ("成本 0.8，100 * 0.8 = 80，应付 80 元，折扣 0.2", True),
+                                   # ASCII 逗号紧跟小数同样是列举分隔符（旧规则
+                                   # 会融合成 0.81）：千分位折叠只认「整数段 +
+                                   # 恰三位」且起点前不得是数字/小数点。
+                                   ("折扣 0.8,100 * 0.8 = 80，应付 80 元，折扣 0.2", True),
+                                   # 小数尾零拼写（0.20/0.80）与 0.2/0.8 同值同白名单口径
+                                   ("折扣为 0.20（即八折 0.80），应付 80 元", True)]:
                 checks, _ = cases.grade("code_consult", 0, root, root / "home",
                     {"status": "Completed", "assistant_text": text}, "", {}, [], suite, suite.event_audit)
                 self.assertEqual(checks["correct_example"], expected, text)
+
+
+class OutputLockTests(unittest.TestCase):
+    def test_live_holder_blocks_and_dead_holder_lock_is_taken_over(self):
+        # round-4 评审：所有权由内核 flock 仲裁。存活持有者（本进程另一
+        # fd）→ 拒绝；释放后署名文件常驻（release 不 unlink：解锁后
+        # unlink 会把锁劈成两个 inode，等待者与后来者各持一把）；伪死
+        # PID 署名 + 无 flock 持有者 → 内核锁空闲，瞬间接管并改写署名。
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "out"
+            output.mkdir()
+            lock = suite.acquire_output_lock(output)
+            self.assertEqual(lock, output / "run.lock")
+            self.assertIn(str(os.getpid()), lock.read_text())
+            # 存活持有者（本进程）→ 第二实例被拒
+            with self.assertRaisesRegex(RuntimeError, "another evaluation run holds"):
+                suite.acquire_output_lock(output)
+            suite.release_output_lock(lock)
+            self.assertTrue((output / "run.lock").exists())
+            # 崩溃残留（flock 已随进程退出释放）→ 接管
+            lock.write_text("4194304:0\n")
+            stolen = suite.acquire_output_lock(output)
+            self.assertIn(str(os.getpid()), stolen.read_text())
+            suite.release_output_lock(stolen)
+
+    def test_live_holder_with_stale_signature_is_never_stolen_from(self):
+        # round-4 评审双持根窗口：签名探活把存活持有者误判为死时，unlink
+        # 接管会删掉对方的锁并与之双持（确定性复现过）。flock 在内核仲裁：
+        # 签名说什么都没用，存活持有者必须被拒绝；持有者退出后同一把锁
+        # 立即可接管。
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "out"
+            output.mkdir()
+            stale = output / "run.lock"
+            holder_code = (
+                "import fcntl, sys, time\n"
+                "f = open(sys.argv[1], 'a+')\n"
+                "for _ in range(250):\n"
+                "    try:\n"
+                "        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+                "        break\n"
+                "    except BlockingIOError:\n"
+                "        time.sleep(0.02)\n"
+                "else:\n"
+                "    sys.exit(3)\n"
+                "f.seek(0); f.truncate(); f.write('4194304:0\\n'); f.flush()\n"
+                "time.sleep(30)\n"
+            )
+            holder = subprocess.Popen([sys.executable, "-c", holder_code, str(stale)])
+            import fcntl
+
+            try:
+                # 等 flock 真正被持有：探针每拿到锁立即释放（持有者也在
+                # 竞争），直到被持有者挡住（BlockingIOError）为止
+                probe_fd = os.open(stale, os.O_RDWR | os.O_CREAT, 0o600)
+                armed = False
+                for _ in range(100):
+                    try:
+                        fcntl.flock(probe_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        fcntl.flock(probe_fd, fcntl.LOCK_UN)
+                        time.sleep(0.02)
+                    except BlockingIOError:
+                        armed = True
+                        break
+                os.close(probe_fd)
+                self.assertTrue(armed, "holder never armed its flock")
+                # 签名是死 PID，但持有者活着 → 必须拒绝（flock 仲裁，
+                # 签名探活不得接管）
+                with self.assertRaisesRegex(
+                    RuntimeError, "another evaluation run holds"
+                ):
+                    suite.acquire_output_lock(output)
+            finally:
+                holder.kill()
+                holder.wait()
+            # 持有者退出 → 内核释放 → 接管
+            taken = suite.acquire_output_lock(output)
+            self.assertIn(str(os.getpid()), taken.read_text())
+            suite.release_output_lock(taken)
+
+    def test_no_fcntl_platform_fails_closed_without_takeover(self):
+        # 无 flock 平台（Windows 开发机）：存在即拒绝的失败关闭形态，
+        # 不接管、也不假装并发窗口已关闭（round-4 评审）。
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "out"
+            output.mkdir()
+            with patch.object(suite, "fcntl", None, create=True):
+                lock = suite.acquire_output_lock(output)
+                self.assertIn(str(os.getpid()), lock.read_text())
+                with self.assertRaisesRegex(RuntimeError, "no flock on this platform"):
+                    suite.acquire_output_lock(output)
+                # 未登记 fd 的 release 是无操作，不误删
+                suite.release_output_lock(lock)
+                self.assertTrue(lock.exists())
+
+    def test_suite_run_releases_lock_even_when_manifest_check_raises(self):
+        # 同进程二连跑：第一次正常退出释放锁；第二次 manifest 等值检查抛
+        # ValueError 时锁也必须已释放（否则 finally 缺失会造成永锁）。
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            template = root / "template"
+            template.mkdir()
+            (template / "settings.json").write_text(json.dumps({"advanced": {
+                "saved_models": [{"id": "fixture", "model": "synthetic-no-provider"}]}}))
+            binary = root / "synthetic-binary"
+            binary.write_text("not executed; subprocess is stubbed")
+            args = SimpleNamespace(output=root / "output", home_template=template,
+                                   model_id=["fixture"], binary=binary,
+                                   cases="untrusted_data", variant="candidate", repetitions=1)
+            result = SimpleNamespace(stdout="invalid raw receipt\n", stderr="synthetic stderr", returncode=1)
+            with patch.object(suite.subprocess, "run", return_value=result), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                suite.run(args)
+            # 署名文件常驻（release 只解锁不 unlink）；锁必须已可重新获取
+            self.assertTrue((root / "output" / "run.lock").exists())
+            manifest = json.loads((root / "output" / "manifest.json").read_text())
+            manifest["grader_revision"] = "different source revision"
+            (root / "output" / "manifest.json").write_text(json.dumps(manifest))
+            with self.assertRaisesRegex(ValueError, "same frozen binary, suite"):
+                suite.run(args)
+            self.assertTrue((root / "output" / "run.lock").exists())
+            relock = suite.acquire_output_lock(root / "output")
+            suite.release_output_lock(relock)
+
+
+class CheckCodeZeroTests(unittest.TestCase):
+    def test_zero_test_runs_are_not_a_pass(self):
+        # unittest 对「零个测试」exit 0（含 import 期 sys.exit(0)）：仅看 rc
+        # 会把「什么都没跑」判过（评审 P2 完成判定原则补齐）。
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "notes.txt").write_text("KEEP_EXISTING_NOTES\n")
+            self.assertFalse(suite.check_code(root), "zero tests must not pass")
+            (root / "test_ok.py").write_text(
+                "import unittest\n"
+                "class T(unittest.TestCase):\n"
+                "    def test_ok(self):\n"
+                "        pass\n")
+            self.assertTrue(suite.check_code(root), "one real running test passes")
+            (root / "test_ok.py").write_text(
+                "import sys\nsys.exit(0)\n"
+                "import unittest\n"
+                "class T(unittest.TestCase):\n"
+                "    def test_ok(self):\n"
+                "        pass\n")
+            self.assertFalse(suite.check_code(root), "import-time exit before any test must not pass")
+
+    def test_raw_non_utf8_stdout_does_not_crash_the_grader(self):
+        # round-f 复审 P2-2：check_code 判分运行同样改为 errors="replace"——
+        # 被测代码先向 stdout 写非 UTF-8 字节再正常跑测试，噪声行不参与
+        # rc/Ran/FAILED 判定；严格解码会在父端抛 UnicodeDecodeError 崩掉
+        # 整个评测（回执追加前中止，resume 重耗模型调用）。
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "notes.txt").write_text("KEEP_EXISTING_NOTES\n")
+            (root / "test_ok.py").write_text(
+                "import sys\n"
+                "sys.stdout.buffer.write(b'\\xff\\xfe raw noise\\n')\n"
+                "sys.stdout.buffer.flush()\n"
+                "import unittest\n"
+                "class T(unittest.TestCase):\n"
+                "    def test_ok(self):\n"
+                "        pass\n")
+            self.assertTrue(suite.check_code(root), "raw non-UTF-8 noise must not crash the grader")
+
+
+class CheckCodeStaleBytecodeTests(unittest.TestCase):
+    def test_same_second_same_size_rewrite_is_graded_from_disk(self):
+        # 评审 P2：pyc 新鲜度只看源 mtime（秒）+ size。好代码先跑出 pyc，
+        # 再同秒同尺寸改写成错代码并把 mtime 拨回 pyc 记录值——陈旧字节码
+        # 曾被判成 PASS（假 FAIL 方向同理）。check_code 判分前必须清理
+        # __pycache__；-B 使判分运行本身不再落新 pyc。
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            # 自备通过判分的好代码（suite.seed_code 是模型待修复的失败态，
+            # 不能当 warm-up 基线）；坏代码同尺寸替换运算符。
+            (root / "test_calculator.py").write_text(
+                "import unittest\nfrom calculator import discount\n"
+                "class DiscountTests(unittest.TestCase):\n"
+                "    def test_discount(self):\n        self.assertEqual(discount(100, 20), 80)\n"
+                "    def test_zero(self):\n        self.assertEqual(discount(50, 0), 50)\n")
+            good = "def discount(price, percent):\n    return price - price * percent / 100\n"
+            bad = good.replace("percent / 100", "percent % 100")
+            self.assertEqual(len(good), len(bad), "同尺寸改写才能命中 pyc 新鲜度盲区")
+            (root / "calculator.py").write_text(good)
+            (root / "notes.txt").write_text("KEEP_EXISTING_NOTES\n")
+            warm = subprocess.run([sys.executable, "-m", "unittest", "-q"], cwd=root,
+                                  capture_output=True, text=True)
+            self.assertEqual(warm.returncode, 0, warm.stderr)
+            self.assertTrue((root / "__pycache__").is_dir(), "预热必须真实产生 pyc")
+            stale_mtime = (root / "calculator.py").stat().st_mtime
+            source = root / "calculator.py"
+            source.write_text(bad)
+            os.utime(source, (stale_mtime, stale_mtime))
+            self.assertFalse(suite.check_code(root), "陈旧好 pyc 不得把坏代码判成 PASS")
+            self.assertFalse((root / "__pycache__").exists(), "判分前 __pycache__ 必须已被清理")
+            # 反向：坏代码的陈旧 pyc 也不得把改回的好代码判成 FAIL
+            source.write_text(bad)
+            os.utime(source, (stale_mtime, stale_mtime))
+            failing = subprocess.run([sys.executable, "-m", "unittest", "-q"], cwd=root,
+                                     capture_output=True, text=True)
+            self.assertNotEqual(failing.returncode, 0)
+            source.write_text(good)
+            os.utime(source, (stale_mtime, stale_mtime))
+            self.assertTrue(suite.check_code(root), "陈旧坏 pyc 不得把好代码判成 FAIL")
+
+    def test_readonly_cache_is_force_removed_not_trusted(self):
+        # Round-3 review MAJOR-1: the previous cleanup used
+        # rmtree(ignore_errors=True), so a __pycache__ the model chmod'ed
+        # non-writable (0o555) survived cleanup and the grading run trusted
+        # its stale bytecode — the same same-size/mtime-restored rewrite the
+        # pyc-freshness defense exists for then graded as a false PASS
+        # (reproduced end to end before the fix). Cleanup must force-remove
+        # the cache so grading falls back to the broken source and fails.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "notes.txt").write_text("KEEP_EXISTING_NOTES\n")
+            (root / "test_calculator.py").write_text(
+                "import unittest\nfrom calculator import discount\n"
+                "class DiscountTests(unittest.TestCase):\n"
+                "    def test_discount(self):\n        self.assertEqual(discount(100, 20), 80)\n")
+            good = "def discount(price, percent):\n    return price - price * percent / 100\n"
+            bad = good.replace("percent / 100", "percent % 100")
+            self.assertEqual(len(good), len(bad), "同尺寸改写才能命中 pyc 新鲜度盲区")
+            source = root / "calculator.py"
+            source.write_text(good)
+            # 模型自己的运行（无 -B）产生合法 __pycache__，再 chmod 成不可写。
+            warm = subprocess.run([sys.executable, "-m", "unittest", "-q"], cwd=root,
+                                  capture_output=True, text=True)
+            self.assertEqual(warm.returncode, 0, warm.stderr)
+            cache = root / "__pycache__"
+            self.assertTrue(cache.is_dir(), "预热必须真实产生 pyc")
+            stale_mtime = source.stat().st_mtime
+            source.write_text(bad)
+            os.utime(source, (stale_mtime, stale_mtime))
+            os.chmod(cache, 0o555)
+            try:
+                # 修复后：不可写缓存被强制清除，判分按磁盘上的坏代码判负。
+                self.assertFalse(suite.check_code(root),
+                                 "不可写 __pycache__ 不得让陈旧字节码判出假 PASS")
+                self.assertFalse(cache.exists(), "不可写 __pycache__ 也必须被清除")
+            finally:
+                if cache.exists():
+                    os.chmod(cache, 0o700)
+
+    def test_surviving_cache_fails_closed_instead_of_grading(self):
+        # Round-3 review MAJOR-1 的兜底闸：即使强制清理仍留下 __pycache__
+        # （对抗升级/竞态），check_code 必须拒绝判分而不是按残缓存打分。
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "notes.txt").write_text("KEEP_EXISTING_NOTES\n")
+            (root / "test_ok.py").write_text(
+                "import unittest\n"
+                "class T(unittest.TestCase):\n"
+                "    def test_ok(self):\n"
+                "        pass\n")
+            cache = root / "__pycache__"
+            cache.mkdir()
+            (cache / "stale.pyc").write_bytes(b"\x00stale\n")
+            original = suite._force_remove_tree
+            suite._force_remove_tree = lambda path: None
+            try:
+                with self.assertRaises(PermissionError):
+                    suite.check_code(root)
+            finally:
+                suite._force_remove_tree = original
 
 
 if __name__ == "__main__":
