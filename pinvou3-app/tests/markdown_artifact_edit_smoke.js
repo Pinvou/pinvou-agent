@@ -249,6 +249,7 @@ async function rec(results, name, pass, detail) {
   if (!opened.hasEditable) {
     await browser.close();
     finishFixtures(1);
+    return;
   }
 
   await page.evaluate(() => {

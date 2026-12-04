@@ -870,6 +870,7 @@ async function clickSettingsSection(page, label) {
   if (failed.length) {
     console.error(`ACP providers UI smoke FAILED: ${failed.length}/${results.length}`);
     finishFixtures(1);
+    return;
   }
   console.log('ACP providers UI smoke passed');
   finishFixtures(0);
