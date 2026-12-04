@@ -16,8 +16,7 @@
   ; This leg runs the admin-requiring machine preflight and the VC++ install
   ; and is intentionally unconditional: tauri.conf.json pins installMode to
   ; perMachine. Flipping installMode to currentUser/both without gating this
-  ; leg (same hazard documented at the runtime-environment guard below) would
-  ; abort non-elevated installs at the preflight.
+  ; leg would abort non-elevated installs at the preflight.
   DetailPrint "Checking Microsoft Visual C++ Redistributable 2015-2022 (x64)..."
 
   SetRegView 64
