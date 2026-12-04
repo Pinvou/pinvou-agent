@@ -555,7 +555,7 @@ fn spawn_stderr_drain_worker(
     let flag = Arc::clone(&cancel);
     let worker = std::thread::Builder::new()
         .name("cu-vd-app-stderr".to_string())
-        .spawn(move || drain_stderr_bounded(&mut stderr, &flag))?;
+        .spawn(move || drain_stderr_bounded(stderr, &flag))?;
     Ok((cancel, worker))
 }
 
@@ -600,6 +600,10 @@ impl VirtualX11Backend {
             wm_lost: std::sync::atomic::AtomicBool::new(false),
             xdotool_path,
             children: Vec::new(),
+            stderr_drains: Arc::new(std::sync::Mutex::new(Vec::new())),
+            stderr_drains: Arc::new(std::sync::Mutex::new(Vec::new())),
+            stderr_drains: Arc::new(std::sync::Mutex::new(Vec::new())),
+            stderr_drains: Arc::new(std::sync::Mutex::new(Vec::new())),
             warnings: Vec::new(),
             cancel: None,
             stderr_drains: Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -7284,13 +7288,11 @@ mod open_launch_tests {
     fn drain_stderr_bounded_ends_at_eof_without_waiting_for_a_writer() {
         // Round-7 review P2: EOF (every writer gone) is the worker's own
         // natural end — it must not park on a closed pipe.
-        let mut reader = Some(ExhaustedWriter);
+        // The worker consumes the Option by value; EOF release of the reader
+        // itself is pinned by the drain_available test above.
+        let reader = Some(ExhaustedWriter);
         let cancel = std::sync::atomic::AtomicBool::new(false);
-        drain_stderr_bounded(&mut reader, &cancel);
-        // A return (rather than an infinite loop) IS the assertion; also
-        // check the reader was consumed to the point drain_available closed
-        // it.
-        assert!(reader.is_none(), "EOF drops the reader");
+        drain_stderr_bounded(reader, &cancel);
     }
 
     #[test]
@@ -7298,7 +7300,7 @@ mod open_launch_tests {
         // Round-7 review P2: Stop's cancellation must end the worker even
         // while a surviving writer keeps the pipe open — bounded passes +
         // the flag check, never an unbounded wait.
-        let mut reader = Some(EndlessWriter);
+        let reader = Some(EndlessWriter);
         let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stopper = Arc::clone(&cancel);
         let stopper_thread = std::thread::spawn(move || {
@@ -7439,7 +7441,7 @@ mod open_launch_tests {
         // The store goes unhealthy later (read-only runtime dir: the atomic
         // write's temp file cannot be created there).
         let mut permissions = std::fs::metadata(runtime.path()).unwrap().permissions();
-        permissions.set_mode(0o500);
+        std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o500);
         std::fs::set_permissions(runtime.path(), permissions).expect("read-only runtime dir");
 
         let (path, still_relocated) =
@@ -7459,7 +7461,7 @@ mod open_launch_tests {
 
         // Restore the mode so the tempdir cleanup can remove the dir.
         let mut permissions = std::fs::metadata(runtime.path()).unwrap().permissions();
-        permissions.set_mode(0o700);
+        std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o700);
         std::fs::set_permissions(runtime.path(), permissions).expect("restore runtime dir");
     }
 
@@ -7497,11 +7499,11 @@ mod open_launch_tests {
         let in_dir = session.path().join(AUTHORITY_FILE_NAME);
         let entry = b"entry".to_vec();
         let mut permissions = std::fs::metadata(session.path()).unwrap().permissions();
-        permissions.set_mode(0o500);
+        std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o500);
         std::fs::set_permissions(session.path(), permissions).expect("read-only session dir");
         let outcome = write_xauthority_with_fallback(&in_dir, false, session.path(), &entry);
         let mut permissions = std::fs::metadata(session.path()).unwrap().permissions();
-        permissions.set_mode(0o700);
+        std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o700);
         std::fs::set_permissions(session.path(), permissions).expect("restore session dir");
         assert!(
             outcome.is_err(),
