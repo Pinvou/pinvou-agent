@@ -2976,6 +2976,35 @@ fn delete_model_persists_prefs_before_touching_the_keyring() {
 }
 
 #[test]
+fn delete_model_rejects_the_last_model_without_touching_the_keyring() {
+    crate::platform::test_support::with_temp_home("delete-model-last", || {
+        seed_model_deletion_prefs(&[model_deletion_test_model("m-only", true)]);
+        let store = crate::platform::credential_store::RecordingCredentialStore::new();
+
+        // The guard lives inside the prefs transaction (round-5 review minor:
+        // restored after the 8fd3f3f57 restructure dropped it), so refusing
+        // the last model must leave the persisted prefs untouched and never
+        // reach the deferred keyring delete.
+        let error = super::settings::delete_model_inner("m-only", &store)
+            .expect_err("the last model must be refused");
+        assert!(
+            error.contains("至少保留一个模型"),
+            "curated refusal: {error}"
+        );
+
+        assert!(
+            UserPrefs::load().model_by_id("m-only").is_some(),
+            "the refused model must stay configured"
+        );
+        assert!(
+            store.ops().is_empty(),
+            "no keyring call may happen on refusal: {:?}",
+            store.ops()
+        );
+    });
+}
+
+#[test]
 fn delete_model_keyring_success_removes_the_secret() {
     crate::platform::test_support::with_temp_home("delete-model-ok", || {
         seed_model_deletion_prefs(&[

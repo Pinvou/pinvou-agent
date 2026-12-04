@@ -4,8 +4,10 @@ export function expertAvatarSrc(seed) {
   let hash = 0;
   const text = String(seed || '');
   for (let index = 0; index < text.length; index += 1) {
-    // charCodeAt (UTF-16 units) is the established hash input; codePointAt would change
-      // every existing avatar color — unicorn/prefer-code-point.
+    // charCodeAt (UTF-16 units) keeps byte-parity with the tree this port
+    // came from; codePointAt would change existing avatar colors there and
+    // here for non-BMP persona names (round-5 review: the open-tree
+    // pre-image used codePointAt — accepted divergence, deterministic).
       // eslint-disable-next-line unicorn/prefer-code-point
       hash = (hash * 31 + text.charCodeAt(index)) >>> 0;
   }
