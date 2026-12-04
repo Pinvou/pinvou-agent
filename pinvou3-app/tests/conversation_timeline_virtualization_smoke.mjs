@@ -139,7 +139,15 @@ try {
 
   console.log('conversation timeline virtualization smoke passed', JSON.stringify({ longTimeline, completionMigration }));
 } finally {
-  await browser?.close().catch(() => {});
-  await server?.close().catch(() => {});
-  fs.rmSync(profile, { recursive: true, force: true });
+  // Teardown legs are independent: one rejecting close must not skip the
+  // rest (leaking the chrome profile) or replace the original failure with
+  // a secondary stack.
+  const teardownErrors = [];
+  if (browser) { try { await browser.close(); } catch (error) { teardownErrors.push(error); } }
+  if (server) { try { await server.close(); } catch (error) { teardownErrors.push(error); } }
+  try { fs.rmSync(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch (error) { teardownErrors.push(error); }
+  if (teardownErrors.length > 0 && process.exitCode !== 1) {
+    console.error('FAIL (fixture teardown):', teardownErrors[0]?.stack || teardownErrors[0]);
+    process.exitCode = 1;
+  }
 }
