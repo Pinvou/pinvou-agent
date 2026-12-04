@@ -16,8 +16,8 @@ EXPECTED_UPSTREAM="dcd4c200f72f0c1ffd60d8e7f6850313db879fc5"
 # host model HTTP policies, idle engine retirement, shared route budget)
 # merged, plus the 2026-12 fork-carried Bing search hardening batch
 # (rss-first dual channel, ensearch relevance retry, challenge short-circuit).
-EXPECTED_HEAD="45f0b485c68540bd08644e89cf758d255735cfbb"
-EXPECTED_COMMITS=139
+EXPECTED_HEAD="0a950e2108f37f9b2a0ab8fca5488233d1aef68f"
+EXPECTED_COMMITS=140
 # Published maintenance base of this integration.
 MAINTENANCE_BASE="11cba403dc6bd6ca5c4dca55042785b03449ac8e"
 # The immutable r1 closure must remain an ancestor of the registered head.
