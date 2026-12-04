@@ -400,9 +400,13 @@ const EditableMarkdownPreview = forwardRef(function EditableMarkdownPreview({
     // 情形互斥;真正的防抖保存仍以 draft 为准。
     if (draft === lastSavedRef.current) return;
     setSaveState('dirty');
-    const timer = setTimeout(() => { saveNow(); }, 1000);
+    // 经 saveNowRef 调用(round-4 m-24)：onSaved 是父组件每渲染新建的内联箭头,
+    // saveNow 因此每次渲染都换新引用;若把它放进依赖,父组件的连续渲染会不断
+    // 重置这把 1000ms 定时器,自动保存被饿死到卸载兜底。saveNowRef 已在
+    // :332 同步到最新实例,这里读 ref 即可,依赖只留 draft。
+    const timer = setTimeout(() => { if (saveNowRef.current) saveNowRef.current(); }, 1000);
     return () => clearTimeout(timer);
-  }, [draft, saveNow]);
+  }, [draft]);
 
   useEffect(() => () => {
     if (pendingDomEditRef.current || latestDraftRef.current !== lastSavedRef.current) {
