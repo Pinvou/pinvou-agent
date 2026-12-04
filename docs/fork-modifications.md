@@ -256,14 +256,14 @@
 | `09ebba3fa` | T5 新增 | 会话全保真 tar.xz 导出：`session_export` 模块 + `codewhale sessions export` CLI，liblzma 静态压缩，刻意不脱敏与 `/export` 互补（[Pinvou/CodeWhale#51](https://github.com/Pinvou/CodeWhale/pull/51)） |
 | `6ae5b1734` | T1 修复 | GLM-5.3/5.3-Flash forced-thinking：`disabled` 改写为 `enabled`+`low`，effort 别名映射到 low/high/max（[Pinvou/CodeWhale#52](https://github.com/Pinvou/CodeWhale/pull/52)，默认 Z.ai 模型 `off` 档必现报错的修复） |
 | `ae7e3fb36` | T1 修复 | BigModel 通用端点 `open.bigmodel.cn/api/paas/v4` 纳入第一方 Chat 路由谓词，推理控制在两 host 统一（[Pinvou/CodeWhale#53](https://github.com/Pinvou/CodeWhale/pull/53)） |
-| `72e98fd89` | T2 修复 | 模型可见文本不再指名当前环境缺失的工具，避免误导工具选择（[Pinvou/CodeWhale#56](https://github.com/Pinvou/CodeWhale/pull/56)） |
+| `72e98fd89` | T3 修复 | 模型可见文本不再指名当前环境缺失的工具，避免误导工具选择（[Pinvou/CodeWhale#56](https://github.com/Pinvou/CodeWhale/pull/56)） |
 | `f05b9acfa` | T1 新增 | `TurnStarted` 事件回显 submission id，宿主可对齐提交与启动轮次（[Pinvou/CodeWhale#58](https://github.com/Pinvou/CodeWhale/pull/58)） |
 | `102da17a1` | T3 修复 | `project_instructions` 与 constitution 来源标签改为相对化，避免绝对路径泄漏（[Pinvou/CodeWhale#59](https://github.com/Pinvou/CodeWhale/pull/59)） |
-| `889fc2f99` | 文档 | TUI changelog 切片重同步、surface facts 与测试 clippy 清理（[Pinvou/CodeWhale#60](https://github.com/Pinvou/CodeWhale/pull/60)） |
-| `92427bd8d` | T2 修复 | stopship 侦察改经 `tool_search` 与 `grep_files` 路由（[Pinvou/CodeWhale#61](https://github.com/Pinvou/CodeWhale/pull/61)） |
-| `2ab5e64b5` | T1 修复 | 压缩交接保留工具轮边界（[Pinvou/CodeWhale#62](https://github.com/Pinvou/CodeWhale/pull/62)） |
+| `889fc2f99` | 门禁修复 | TUI changelog 切片重同步、surface facts 与测试 clippy 清理（[Pinvou/CodeWhale#60](https://github.com/Pinvou/CodeWhale/pull/60)） |
+| `92427bd8d` | T3 修复 | stopship 侦察改经 `tool_search` 与 `grep_files` 路由（[Pinvou/CodeWhale#61](https://github.com/Pinvou/CodeWhale/pull/61)） |
+| `2ab5e64b5` | T7 修复 | 压缩交接保留工具轮边界（[Pinvou/CodeWhale#62](https://github.com/Pinvou/CodeWhale/pull/62)） |
 | `ce783728c` | T2 修复 | computer-use 尊重缩放栅格契约、ssh 元素状态留在宿主侧（[Pinvou/CodeWhale#57](https://github.com/Pinvou/CodeWhale/pull/57)） |
-| `7fc36e587` | T3 治理 | subagent governor 评审跟进：按 tokio Semaphore 重建 DynamicGate（[Pinvou/CodeWhale#55](https://github.com/Pinvou/CodeWhale/pull/55)） |
+| `7fc36e587` | T6 重构 | subagent governor 评审跟进：按 tokio Semaphore 重建 DynamicGate（[Pinvou/CodeWhale#55](https://github.com/Pinvou/CodeWhale/pull/55)） |
 | `c4e6caf9` | T1 修复 | Windows PowerShell 回退受策略绕过与命令行上限约束，行为测试迁入 forkguard 前缀。父仓 Windows Rust 门禁执行两个 PowerShell 回归过滤器并拒绝零匹配，`fork-guard` 以 15 条源码/行为指纹固定该主题（[Pinvou/CodeWhale#66](https://github.com/Pinvou/CodeWhale/pull/66)） |
 | `8e5988119` | CI 同步 | CNB 镜像在 `CNB_GIT_TOKEN` 未配置的仓库探针跳过而非红检（[Pinvou/CodeWhale#64](https://github.com/Pinvou/CodeWhale/pull/64)） |
 | `6f780290f` | T1/T2/T3 修复 | agent/search/vision 工具面与运行时对齐，MCP boot 失败/恢复简报区分处理，直呼兜底话术并入 `HANDLE_READ_ACTIVATION_HINT` 共享常量（[Pinvou/CodeWhale#67](https://github.com/Pinvou/CodeWhale/pull/67)），fork-guard 两条指纹随之更新 |
@@ -294,8 +294,8 @@
 | `f12299e69` | deps | CodeWhale 自带 `web/` 与 `telemetry-ingest/` npm lock 的安全刷新（next 16.4.3、vite、vitest），父仓不消费这两个目录（[Pinvou/CodeWhale#120](https://github.com/Pinvou/CodeWhale/pull/120)） |
 | `c2fdfd3e2` | CI 同步 | CodeWhale 自身 CI：恢复 `pinvou3-clean` PR 的 telemetry-ingest 车道（[Pinvou/CodeWhale#121](https://github.com/Pinvou/CodeWhale/pull/121)） |
 | `6e1ee88ee` | deps | CodeWhale 依赖 round-3：lock 刷新修 RUSTSEC-2026-0381/0382/0383 与 yanked clipboard-win；`codewhale-tui` 的 oauth2 改 `default-features = false`（HTTP 全走自带 reqwest，锁内 reqwest/rand 各收敛到单版本）；`codewhale-secrets` 从 keyring 3 迁移到 keyring 4.2（v1 `Entry`/`Error` API 不变；Linux 侧 keyring 4 无 keyutils-persistent 复合 store，内核 keyring 直写缓存随之取消，Secret Service 集合成为唯一持久权威 store，keyring 4 的 zbus Secret Service store 自带 secret-service crypto-rust feature，会话加密保持 RustCrypto，本 crate 无直接 secret-service 依赖）。crates 对父仓公开签名不变，父仓 `Cargo.lock` 随本 PR 重生成（[Pinvou/CodeWhale#122](https://github.com/Pinvou/CodeWhale/pull/122)） |
-| `fe90f72f9` | T1 性能 | 复用未变化的流式工具参数解析结果，保持解析 disposition、输入镜像与终态失效行为；差分测试及真实引擎交错、取消、网络失败和恢复回归随提交保留（[Pinvou/CodeWhale#114](https://github.com/Pinvou/CodeWhale/pull/114)） |
-| `f1eb10efc` | T2/T3 修复 | Skill 与宿主发现指引对齐真实能力，保留 deferred-tool probing、稳定 Skill 根和用户修改的内置 Skill；随提交消费对应结果式回归（[Pinvou/CodeWhale#125](https://github.com/Pinvou/CodeWhale/pull/125)） |
+| `fe90f72f9` | T2 | 复用未变化的流式工具参数解析结果，保持解析 disposition、输入镜像与终态失效行为；差分测试及真实引擎交错、取消、网络失败和恢复回归随提交保留（[Pinvou/CodeWhale#114](https://github.com/Pinvou/CodeWhale/pull/114)） |
+| `f1eb10efc` | T3 修复 | Skill 与宿主发现指引对齐真实能力，保留 deferred-tool probing、稳定 Skill 根和用户修改的内置 Skill；随提交消费对应结果式回归（[Pinvou/CodeWhale#125](https://github.com/Pinvou/CodeWhale/pull/125)） |
 | `e5a8af221` | T2 | 释放被中断子任务永久滞留的写 claim（会话级写锁死锁根因）并让续接 spawn 继承 worktree 隔离路径规则；与 [Pinvou/CodeWhale#119](https://github.com/Pinvou/CodeWhale/pull/119) 六文件共享且 hunk 范围不相交，每项修复带红绿测试，F1 经变异验证（[Pinvou/CodeWhale#123](https://github.com/Pinvou/CodeWhale/pull/123)） |
 | `449edbf0b` | T2 | 固定子任务身份与完整输出恢复：精确及历史 ID 不回退同名任务，resume/mail/wait/inspect 保留捕获身份与真实结果并如实报告 gone；typed tool_call_id 与默认 artifact 命名空间分离，classic session 输出复用不可变写入防规范化碰撞；partial FIFO 投递以仅测试编译的确定性钩子验证。结构化摘要恢复 footer 收敛到共享 helper `model_context_recovery_footer`（指纹随迁至 truncate.rs）（[Pinvou/CodeWhale#124](https://github.com/Pinvou/CodeWhale/pull/124)） |
 | `4e560354c` | T1/T2 | 回移上游 run-completion API 与 Windows GNU LLVM bindings：两处 fork engine factory 暴露 cancel-safe 的精确 run 完成发布（正常/异常完成在自有 run future drop 后发布，直接构造器报告 NotObserved），exec 消费方在 Shutdown 投递与等待间共享两秒预算，替代原无界 Shutdown send 并保留原任务结果；rquickjs bindgen 仅对 Windows GNU LLVM 启用。无依赖版本或 lockfile 变更（[Pinvou/CodeWhale#129](https://github.com/Pinvou/CodeWhale/pull/129)） |
