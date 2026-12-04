@@ -38,16 +38,20 @@ function New-DeepStageFixture {
   # on every runner.
   $current = $Root
   $segment = "collection-segment-" + ("d" * 24)
+  # The deep CREATION itself goes through the \?\ extended namespace
+  # (round-9 review P2): a plain New-Item/WriteAllText past MAX_PATH
+  # depends on the host's long-path opt-in and dies with
+  # DirectoryNotFoundException on stock Win10 hosts, before cleanup runs.
   while ($current.Length -le 300) {
     $current = Join-Path $current $segment
-    New-Item -ItemType Directory -Path $current -Force | Out-Null
+    $null = [System.IO.Directory]::CreateDirectory((Get-StageExtendedPath $current))
   }
   # A deep leaf with a long name, made read-only like shipped payload files
   # can be, plus a hidden marker at the root.
   $longName = "leaf-" + ("f" * 100) + ".bin"
   $leafPath = Join-Path $current $longName
-  [System.IO.File]::WriteAllText($leafPath, "deep leaf payload")
-  $leaf = [System.IO.FileInfo]::new($leafPath)
+  [System.IO.File]::WriteAllText((Get-StageExtendedPath $leafPath), "deep leaf payload")
+  $leaf = [System.IO.FileInfo]::new((Get-StageExtendedPath $leafPath))
   $leaf.IsReadOnly = $true
   $hiddenPath = Join-Path $Root ".hidden-marker"
   [System.IO.File]::WriteAllText($hiddenPath, "hidden")

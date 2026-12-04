@@ -213,7 +213,11 @@ try {
         $head = Read-FixtureHead -Stream $tls
         $null = $State.Requests.Add($head)
         $mode = [string]$State.Mode
-        if ($mode -eq "redirect") {
+        if ($mode -eq "silent") {
+          # Accepts the request and stalls: only the caller's cancellation
+          # can end the wait (the SendRequest header-phase control).
+          Start-Sleep -Seconds 20
+        } elseif ($mode -eq "redirect") {
           $head = "HTTP/1.1 302 Found`r`nLocation: /final.bin`r`nContent-Length: 0`r`nConnection: close`r`n`r`n"
           $bytes = [System.Text.Encoding]::ASCII.GetBytes($head)
           $tls.Write($bytes, 0, $bytes.Length)
@@ -479,6 +483,31 @@ try {
       Assert-True $truncated "a truncated tunnel body must fail the exact-byte lock"
     } finally {
       $shortTunnel.Dispose()
+    }
+
+    # Header-phase cancellation: a target that accepts the request but never
+    # answers must be cut off by the per-hop deadline, not parked forever on
+    # a synchronous read (round-9 review P2 — Connect's registration has
+    # ended and Body.Copy's has not started, so SendRequest owns this gap).
+    $targetState.Mode = "silent"
+    Start-Sleep -Milliseconds 300
+    $silentDeadline = [Threading.CancellationTokenSource]::new([TimeSpan]::FromMilliseconds(500))
+    $silentTunnel = Connect-RuntimeReleaseTunnel -Proxy $httpsProxy -Target $requestTarget -Cancellation $silentDeadline.Token -ProxyCertificateValidation $proxyValidation -TargetCertificateValidation $targetValidation
+    try {
+      $sendStarted = [System.Diagnostics.Stopwatch]::StartNew()
+      $cancelledPromptly = $false
+      try {
+        $null = $silentTunnel.SendRequest($requestTarget, 'pinvou-windows-runtime/1', $silentDeadline.Token)
+      } catch {
+        $elapsedMs = $sendStarted.ElapsedMilliseconds
+        if ($elapsedMs -lt 5000) {
+          $cancelledPromptly = $true
+        }
+      }
+      Assert-True $cancelledPromptly "a silent target must be cut off by the deadline promptly (took $($sendStarted.ElapsedMilliseconds) ms)"
+    } finally {
+      $silentTunnel.Dispose()
+      $silentDeadline.Dispose()
     }
     $targetState.Mode = "ok"
   } finally {
