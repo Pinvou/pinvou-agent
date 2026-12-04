@@ -49,6 +49,10 @@ class PublicSubmoduleVerifierTests(unittest.TestCase):
 
                     if [[ "$PINVOU_FAKE_GIT_SCENARIO" == "ambient_askpass" && ( "${{1:-}}" == "ls-remote" || "${{1:-}}" == "fetch" ) ]]; then
                       if [[ -n "${{GIT_ASKPASS:-}}" || -n "${{SSH_ASKPASS:-}}" || -n "${{GIT_SSH_COMMAND:-}}" ]]; then exit 128; fi
+                      # round-4 review mutation gap: the four TLS CA override
+                      # channels are stripped the same way — the fake call
+                      # fails if any of them survives into the remote op.
+                      if [[ -n "${{SSL_CERT_FILE:-}}" || -n "${{SSL_CERT_DIR:-}}" || -n "${{GIT_SSL_CAINFO:-}}" || -n "${{GIT_SSL_CAPATH:-}}" ]]; then exit 128; fi
                     fi
 
                     case "${{1:-}}" in
@@ -143,6 +147,13 @@ class PublicSubmoduleVerifierTests(unittest.TestCase):
                 # channel like the askpass pair — clean_git must strip it the
                 # same way (the fake git fails the call if it survives).
                 env["GIT_SSH_COMMAND"] = "unused-test-ssh -i /nonexistent"
+                # round-4 review mutation gap: pin the four TLS CA override
+                # channels too — the strip list loses them and the suite
+                # stayed green under that mutation.
+                env["SSL_CERT_FILE"] = "/nonexistent-evil-ca.pem"
+                env["SSL_CERT_DIR"] = "/nonexistent-evil-ca-dir"
+                env["GIT_SSL_CAINFO"] = "/nonexistent-evil-ca.pem"
+                env["GIT_SSL_CAPATH"] = "/nonexistent-evil-ca-dir"
             env["PINVOU_FAKE_GIT_SCENARIO"] = scenario
             env["PINVOU_FAKE_GIT_STATE"] = str(state_file)
             env["PINVOU_FAKE_GIT_CALLS"] = str(calls_file)
