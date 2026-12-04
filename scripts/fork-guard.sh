@@ -16,8 +16,8 @@ EXPECTED_UPSTREAM="dcd4c200f72f0c1ffd60d8e7f6850313db879fc5"
 # host model HTTP policies, idle engine retirement, shared route budget)
 # merged, plus the 2026-12 fork-carried Bing search hardening batch
 # (rss-first dual channel, ensearch relevance retry, challenge short-circuit).
-EXPECTED_HEAD="41c4a1e79632ea8e816dbdfb57353a4070587cd6"
-EXPECTED_COMMITS=136
+EXPECTED_HEAD="45f0b485c68540bd08644e89cf758d255735cfbb"
+EXPECTED_COMMITS=139
 # Published maintenance base of this integration.
 MAINTENANCE_BASE="11cba403dc6bd6ca5c4dca55042785b03449ac8e"
 # The immutable r1 closure must remain an ancestor of the registered head.
@@ -186,6 +186,7 @@ fingerprints=(
   "T2|Bing RSS 通道首选失败回退 HTML        |CodeWhale/crates/tui/src/tools/web_search.rs|fn forkguard_bing_rss_channel_is_tried_first"
   "T2|ensearch 相关性重试写入 degraded 收据 |CodeWhale/crates/tui/src/tools/web_search.rs|fn forkguard_bing_relevance_retry_records_receipt"
   "T2|Bing 挑战短路可操作错误不回退         |CodeWhale/crates/tui/src/tools/web_search.rs|fn forkguard_bing_challenge_is_actionable_not_silent"
+  "T2|HTML 通道 ensearch 重试落收据且去 format |CodeWhale/crates/tui/src/tools/web_search.rs|fn forkguard_bing_html_channel_relevance_retry_records_receipt"
   "T2|宿主 Shell owner+session 入口      |CodeWhale/crates/tui/src/tools/shell.rs|pub fn execute_with_options_env_for_owner_and_session("
   "T2|评测控制默认关闭且显式启用          |CodeWhale/crates/tui/src/core/ops.rs|forkguard_benchmark_controls_are_explicit_and_default_off"
   "T2|评测只修复无歧义只读调用            |CodeWhale/crates/tui/src/core/engine/turn_loop.rs|forkguard_benchmark_repairs_only_unambiguous_read_actions"

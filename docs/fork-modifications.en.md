@@ -73,7 +73,7 @@
 
 ## T2 addendum: Bing search RSS-first dual channel and the ensearch relevance retry (registered with the 2026-12-03 batch)
 
-- Status: this parent PR advances the gitlink to `41c4a1e79632ea8e816dbdfb57353a4070587cd6`, adding eight DCO-signed fork-carried commits on top of the 2026-11-28 public maintenance head `44142616aa`. Until the CodeWhale-side public PR is published, the gitlink is inside the existing transition window (fork-guard registers the review head). The behavior belongs to the existing T2 topic; no new topic is added.
+- Status: this parent PR advances the gitlink to `45f0b485c68540bd08644e89cf758d255735cfbb`, adding eleven DCO-signed fork-carried commits on top of the 2026-11-28 public maintenance head `44142616aa` (the 2026-12-03 batch of eight plus three review-round fixes from 2026-12-04, one T2 topic); Until the CodeWhale-side public PR is published, the gitlink is inside the existing transition window (fork-guard registers the review head). The behavior belongs to the existing T2 topic; no new topic is added.
 - Problem (measured on a mainland egress, 2026-12-03): the mainland cn edge segments a multi-word Chinese query at its first word and serves single-character dictionary pages ("三体 刘慈欣" → pages about the glyph 三), so the HTML SERP parses "successfully" into results unrelated to the query; `ensearch=1` reliably reaches the international index only through the RSS channel; and a zero-result page echoes the query text verbatim, so with a query containing a marker word (e.g. "验证码 平台") the old challenge detector misread its own echo as a challenge page.
 - Fix:
   - RSS-first dual channel: `format=rss` is tried first (fixed-size items, direct links, an alternative to the ~100KB HTML SERP); an empty result set, transport error, or non-2xx status falls through silently to the unchanged HTML SERP — RSS is an optimization, not a requirement.
@@ -84,10 +84,10 @@
 - Preserved existing contracts: `forkguard_api_provider_chain_tail_is_bing` (API search chains still end at Bing) is unchanged; the locale→`mkt`/`setlang` parameter logic and `prune_fallback_locale_ignored` are unchanged; the scrape user agent (`BROWSER_USER_AGENT`) and the doctor reachability probe are unchanged; the DuckDuckGo chain and its Bing fallback are unchanged.
 - Coverage: `forkguard_bing_rss_channel_is_tried_first` (RSS-first with the two-request parameter assertions for the transport-failure fallback), `forkguard_bing_relevance_retry_records_receipt` (ensearch hits the international index, returns relevant items and carries the receipt), and `forkguard_bing_challenge_is_actionable_not_silent` (an RSS challenge short-circuits instead of falling back to HTML); non-`forkguard_`-named regressions for collapse detection, the budget gate and RSS parsing are retained in source. Three fork-guard fingerprints (T2, pinning `web_search.rs`).
 
-## Current state (2026-12-03)
+## Current state (2026-12-04)
 
-- Fork line head and parent gitlink: `41c4a1e79632ea8e816dbdfb57353a4070587cd6` (2026-12-03). On top of the 2026-11-28 public maintenance head `44142616aa4aeeb1332c1f4496ea502baf880a29` (the batch consumed on the 2026-11-24 baseline `cc2adf8ef`: [CodeWhale #172](https://github.com/Pinvou/CodeWhale/pull/172), [#173](https://github.com/Pinvou/CodeWhale/pull/173), [#174](https://github.com/Pinvou/CodeWhale/pull/174), [#175](https://github.com/Pinvou/CodeWhale/pull/175), [#177](https://github.com/Pinvou/CodeWhale/pull/177), [#178](https://github.com/Pinvou/CodeWhale/pull/178), [#180](https://github.com/Pinvou/CodeWhale/pull/180)), eight DCO-signed fork-carried commits are added (the Bing search hardening batch; see the T2 addendum above and the commit sequence). The CodeWhale-side public PR for this batch is not yet published, so the gitlink is inside the transition window (the registered review head leads the public maintenance head).
-- Measured history: 136 commits above upstream v0.9.12 `dcd4c200f`, 121 above r1 `1fafee7e2`; 133 carry DCO sign-offs. The unsigned commits remain #107 `f27672935`, #116 `e9a7f48da1` and #157 `687358f7e` (the CodeWhale-side squash merge landed without a sign-off; the parent-side follow commit carries one); all 8 commits of the 2026-12-03 batch carry sign-offs, so the unsigned set is unchanged. Published maintenance history is preserved.
+- Fork line head and parent gitlink: `45f0b485c68540bd08644e89cf758d255735cfbb` (2026-12-04). On top of the 2026-11-28 public maintenance head `44142616aa4aeeb1332c1f4496ea502baf880a29` (the batch consumed on the 2026-11-24 baseline `cc2adf8ef`: [CodeWhale #172](https://github.com/Pinvou/CodeWhale/pull/172), [#173](https://github.com/Pinvou/CodeWhale/pull/173), [#174](https://github.com/Pinvou/CodeWhale/pull/174), [#175](https://github.com/Pinvou/CodeWhale/pull/175), [#177](https://github.com/Pinvou/CodeWhale/pull/177), [#178](https://github.com/Pinvou/CodeWhale/pull/178), [#180](https://github.com/Pinvou/CodeWhale/pull/180)), eleven DCO-signed fork-carried commits are added (the Bing search hardening batch and its two review-round fix waves; see the T2 addendum above and the commit sequence). The CodeWhale-side public PR for this batch is not yet published, so the gitlink is inside the transition window (the registered review head leads the public maintenance head).
+- Measured history: 139 commits above upstream v0.9.12 `dcd4c200f`, 124 above r1 `1fafee7e2`; 136 carry DCO sign-offs. The unsigned commits remain #107 `f27672935`, #116 `e9a7f48da1` and #157 `687358f7e` (the CodeWhale-side squash merge landed without a sign-off; the parent-side follow commit carries one); all 11 commits of the 2026-12-03 batch and the 2026-12-04 review rounds carry sign-offs, so the unsigned set is unchanged. Published maintenance history is preserved.
 - Immutable `pinvou-v0.9.12-r3` remains at `61cb769be5b33abc64f64da4272f5b39a8b6c1fd`; r1 remains at `1fafee7e26b60a59457a43bce50c63aa2ad9dbaf`. The public verifier still requires maintenance-head equality and the frozen r3 tag; no predicate is relaxed.
 - Measured drift: 586 files, +152817/-54728, net +98089; 387 distinct `forkguard_*` names (floor remains 64). Earlier native Windows receipts retain their recorded commit boundaries; they do not prove execution on this integrated tree. Current parent CI and final integrated-tree review remain separate requirements.
 
@@ -135,6 +135,9 @@ These upstream tests were replaced, not silently deleted, because registered Pin
 
 | Commit | Topic |
 |---|---|
+| `45f0b485c` | T2: round-2 review fixes — an empty `format=rss` answer (measured live on the cn edge as 200/content-length:0) is no longer carried into the HTML channel, a shape that silently answered an answerable search as a cached "no results"; the echo scrub gains the quote/apostrophe entity forms and scrubs percent spellings in both hex cases; the hand-rolled percent encoder is retired in favor of the installed `urlencoding` crate (same unreserved set, same uppercase hex); the empty-body fallback test is born-red proven (local batch) |
+| `c3ca3f037` | T2: round-1 review remainder — kana/hangul queries stay off the international-index retry (same rationale as scrape_market refusing to force them onto zh-CN); the DDG-fallback challenge error carries the egress remedy hint; the HTML-channel `ensearch=1` retry is pinned end to end (`forkguard_bing_html_channel_relevance_retry_records_receipt`, registered as the fourth T2 fingerprint); the RSS title/description patterns gain the attribute tolerance item/link already had; the 500-status fallback test is renamed to say what it pins (status-level, not transport-level) (local batch) |
+| `081342869` | T2: round-1 review fixes — retry requests are cut at the remaining wall budget (a hung retry can no longer turn an answered search into a Timeout); the RSS-arm challenge check is gated on zero parsed results (a results-bearing page is no longer misreported as a challenge); an HTML answer on the `format=rss` URL is carried so its results stand without a second request; `percent_decode` no longer panics on malformed escapes before multibyte chars; whitespace-only hrefs are dropped; the CJK guidance sentence is hoisted to one constant (local batch) |
 | `41c4a1e79` | T2: guide models to space-separate CJK search keywords — the web_search query/`q` property and `search_query` item field descriptions gain one segmentation-guidance sentence, so unsegmented queries no longer stall in the collapse detector's single-token blind spot and become eligible for the existing `ensearch=1` retry protection (live checks: "三体刘慈欣" gets no rescue, "三体 刘慈欣" is rescued) (local batch) |
 | `4bd979aaa` | T2: pin the Bing retry budget gate and the RSS transport fallback — the three `forkguard_bing_*` behavior regressions registered with this row as guard fingerprints (local batch) |
 | `98f6b47d0` | T2: tighten the RSS parsing and correct the module contract — the link regex no longer treats a self-closing `<link/>` as an opening tag swallowing text, empty hrefs skip their item via an explicit guard, `<item>` accepts attributed tags with the same protection and CDATA wrappers are unwrapped, and the module doc stops claiming the Bing parsers are shared with DuckDuckGo (local batch) |
@@ -715,30 +718,43 @@ unchanged ancestors, and the public-head transition contract stays
 gitlink == branch head with the r3 tag pinned at its closure
 (61cb769be).
 
-## CodeWhale baseline follow to 41c4a1e79 (2026-12-03)
+## CodeWhale baseline follow to 45f0b485c (2026-12-03 batch + 2026-12-04 review rounds)
 
 This parent PR advances the submodule gitlink from the 2026-11-28 public
-maintenance head `44142616aa` to `41c4a1e79632ea8e816dbdfb57353a4070587cd6`:
-the fork line gains eight DCO-signed fork-carried commits (the Bing search
-hardening batch: `format=rss` channel parsing and challenge detection
-`6f1838df5`, the RSS-first dual channel and `ensearch=1` relevance retry
-`915f32b71`, the item-level locale schema description `d521269c9`, the
-≥2-token collapse gate `ed5574fcf`, challenge echo stripping and budget
-messaging `b06431caa`, tightened RSS parsing `98f6b47d0`, the behavior
-regressions `4bd979aaa`, and the CJK segmentation schema guidance
-`41c4a1e79`; per-commit rows in the commit sequence, behavior registration
-in the T2 addendum). The CodeWhale-side public PR for this batch is not yet
-published, so the gitlink temporarily leads the public maintenance head —
-the existing transition-window practice; public reachability returns to the
-three-way equality contract once the batch is published and merged to
-`pinvou3-clean`. fork-guard re-registers the review head (`41c4a1e79`) and
-the commits-above-v0.9.12 census (136), and the same batch discipline adds
-three T2 fingerprints pinning the three `forkguard_bing_*` behavior
-regressions in `web_search.rs`; the maintenance base (`11cba403d`), the
+maintenance head `44142616aa` to `45f0b485c68540bd08644e89cf758d255735cfbb`:
+the fork line gains eleven DCO-signed fork-carried commits (the Bing search
+hardening batch and its two review-round fix waves: `format=rss` channel
+parsing and challenge detection `6f1838df5`, the RSS-first dual channel and
+`ensearch=1` relevance retry `915f32b71`, the item-level locale schema
+description `d521269c9`, the ≥2-token collapse gate `ed5574fcf`, challenge
+echo stripping and budget messaging `b06431caa`, tightened RSS parsing
+`98f6b47d0`, the behavior regressions `4bd979aaa`, and the CJK segmentation
+schema guidance `41c4a1e79`; the round-1 review fixes `081342869` and
+`c3ca3f037` (retry cut at the remaining budget, the RSS-arm zero-results
+challenge gate, empty-body fallthrough, the kana/hangul retry exclusion,
+the end-to-end HTML-channel retry pin, `percent_decode` hardening,
+whitespace-link dropping, attribute tolerance); and the round-2 review fix
+`45f0b485` (the empty-body carry gate — a live-observed content-length:0
+answer used to become a silently cached empty response — plus the
+`urlencoding` reuse and the completed echo-scrub forms); per-commit rows in
+the commit sequence, behavior registration in the T2 addendum). The
+CodeWhale-side public PR for this batch is not yet merged, so the gitlink
+temporarily leads the public maintenance head — the existing
+transition-window practice. The public gate contract is gitlink == the
+`pinjou3-clean` branch head, and that repository merges exclusively by
+squash, so the post-merge head will not equal this review head: one
+follow-up commit re-pinning the gitlink to the post-squash public head is
+required before this PR can merge (the #482/#595 precedent). The
+transition window waives nothing else. fork-guard re-registers the review
+head (`45f0b485c`) and the commits-above-v0.9.12 census (139), and the same
+batch discipline registers four T2 fingerprints pinning the `forkguard_bing_*`
+behavior regressions in `web_search.rs` (the three round-1 pins plus the
+HTML-channel retry receipt pin); the maintenance base (`11cba403d`), the
 official v0.9.12 root (`dcd4c200`) and the immutable r1/r3 closures remain
 unchanged ancestors, with the r3 tag still pinned at its closure
 (`61cb769be`). Existing contracts
 (`forkguard_api_provider_chain_tail_is_bing`, locale parameter logic, the
-scrape user agent and doctor probe, the DuckDuckGo chain) are unchanged; the
-parent carries no app/cli source changes in this PR, and the branch's three
-existing app/cli commits stay separate from this gitlink advancement.
+scrape user agent and doctor probe, the DuckDuckGo chain) are unchanged;
+gitlink-advancement commits carry no app/cli source changes, and the
+branch's three existing app/cli commits stay separate from this gitlink
+advancement.
