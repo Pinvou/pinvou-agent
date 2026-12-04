@@ -931,3 +931,43 @@ Shared-base pin status: no outstanding remainder.
 `bridge_lane_deps.test.mjs` pins `sharedFnCount: 333`, the stacked
 shared base declares exactly 333 helpers, and the test is green at
 parent #940's head (the bump landed in #940's `9900cf2f1`).
+- Round-6 wave (2026-12-04) closes the round-6 review. Pin-strength:
+  the transport's ordering pin is scoped to the
+  `Sync-RuntimeReleaseAssets` body (whole-file text indexes survived
+  extracting the gate into an earlier-defined helper — index-of-text
+  is not index-of-execution; the literal move stays caught), the
+  transport schema gate gains the positive `-ne 2` pin (the
+  doesNotMatch alone admitted the tolerant `-notin @(1, 2)` form),
+  both `Get-Sha256` layers pin their full if+consequence bodies (the
+  if-line pins alone survived gutting the throw/return — detection
+  without enforcement), the per-hop allowlist must precede that
+  hop's request, the containment and reparse-walk pins bind to the
+  guard bodies, and the post-download re-verify is scoped to its leg;
+  the NSIS containment guard (`Assert-ChildPath`) is pinned with
+  `build.js`'s comment trued to say only the npm `bundle:nsis`
+  script validates the overlay; the pet-gate scan's missing-atlas
+  leg is pinned (relaxing the exact-set comparison to an
+  actual-subset check flips exactly that fixture red) and the
+  stray-`cover.webp`/non-.webp exemptions are disclosed in the
+  scope header. Refactor: every delta-touched smoke now discovers
+  its browser through `helpers/browser-executable.mjs` (CJS bridge
+  added; the npx fallback is absorbed into
+  `puppeteer-fixture.cjs`), retiring the six drifted local
+  candidate-array variants — the three untouched smokes keep their
+  local copies working unchanged. Robustness: the two
+  `finishFixtures(1)` calls that fell through to the success path
+  now return, the ndjson child driver converts a malformed stdout
+  line into a labelled request rejection instead of an uncaught
+  process-kill, the four artifact sibling slices carry the same
+  resolve guard the reload slice got (a renamed dep-array anchor
+  silently grew the slice to whole-file semantics), the session-nav
+  comments no longer describe the removed revision checks (batch
+  sequencing is the only write-eligibility credential), and the
+  vite fixture retires its owned directory when setup never
+  started (the poisoned `setupFailed` verify leaked a cacheDir and
+  filed an unconfirmed receipt per failure; the unconsumed `build`
+  re-export is dropped). Engine report: an out-of-order fixture pins
+  the `Math.max(0, …)` clamp on the turn_started pair — the clamp
+  bounds only the lower side; positive cross-clock skew
+  (engine-process vs host clock) stays unconstrained and wiring an
+  upper clamp remains a follow-up.
