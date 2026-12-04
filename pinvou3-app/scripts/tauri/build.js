@@ -824,7 +824,9 @@ function prepareTauriArgs(
         : architectureConfig,
     );
   }
-  // bundle:nsis has already validated the staging overlay. Do not inject the
+  // Only the npm bundle:nsis script validates the staging overlay (it runs
+  // stage-resources.ps1 -ValidateOnly first); a direct build.js invocation
+  // with a suffix-matching config is not validated here. Do not inject the
   // original runtime resource mappings again or Tauri will enumerate and
   // verify the pre-signed binaries that the NSIS hook owns.
   const stagedRuntime = usesValidatedNsisStaging(prepared)
