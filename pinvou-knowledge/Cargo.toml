@@ -138,6 +138,10 @@ tempfile = "3"
 # client feature — so client-less combos (bare/discovery/local-embed)
 # still need serde_json available to tests.
 serde_json = "1.0"
+# parser.rs's overflow-sheet fixture builds the xlsx bytes in-process; zip is
+# already in the lock as calamine's xlsx reader dependency (same ^9 line as
+# the app's declaration).
+zip = { version = "9", default-features = false, features = ["deflate"] }
 
 # Lint gates follow the same policy as pinvou3-app/src-tauri: zero-backlog
 # lints get a deny hard gate; lints with backlog are allowed with the size
