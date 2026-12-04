@@ -303,7 +303,11 @@ function indexedTurnIndex(record, userTurns) {
 // binary-search instead of a per-record linear scan (a several-hundred-turn
 // session used to pay an O(records × turns) scan per streaming projection).
 // One pass per projection verifies that ordering assumption; a foreign
-// ordering falls back to the linear scan.
+// ordering falls back to the linear scan. Anchors without a messageIndex
+// (remote-turn user echo, card-action pushUserEcho) land as NaN: the binary
+// search treats NaN as "less than every query" and returns -1 where the
+// linear fallback still pairs, so any NaN anchor must also disable the fast
+// path (round-4 m-8).
 function buildUserTurnAnchors(userTurns) {
   const anchors = new Array(userTurns.length);
   let sorted = true;
@@ -317,6 +321,8 @@ function buildUserTurnAnchors(userTurns) {
     if (Number.isSafeInteger(messageIndex)) {
       if (messageIndex < previous) sorted = false;
       previous = messageIndex;
+    } else {
+      sorted = false;
     }
   }
   return { anchors, sorted };

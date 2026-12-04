@@ -426,18 +426,21 @@ function renderMarkdown(text) { return pinvouSharedweb().renderMarkdown(text); }
       deviceUploadCacheFull: "⚠️ Upload buffer is full: a large attachment is still uploading. Wait for it to finish, then retry",
       deviceParsedTooLarge: "⚠️ The parsed attachment exceeds the 32 MB remote-desktop cache limit and cannot be added",
       deviceCacheFull: "⚠️ Too many attachments are cached on the remote desktop. Remove one, then retry",
-      archiveTooManyEntries: "the archive contains more than 50 entries and cannot be attached",
-      archiveExpandedTooLarge: "the archive expands beyond 100 MB and cannot be attached",
-      archiveUnsafeEntry: "the archive contains unsafe links or paths and cannot be attached",
+      // 与 shared/i18n uiAttachments 对齐（round-4 m-13：BT_TABLE 曾各自成文，
+      // en/ja 与字典措辞已漂移——attached vs added、アーカイブ vs 圧縮ファイル）。
+      archiveTooManyEntries: "The archive contains more than 50 entries and cannot be added",
+      archiveExpandedTooLarge: "The archive expands beyond 100 MB and cannot be added",
+      archiveUnsafeEntry: "The archive contains unsafe links or paths and cannot be added",
       deviceUploadEmpty: name => `⚠️ ${name} is empty and cannot be attached`,
       deviceUploadFailed: "⚠️ Upload failed: ",
       deviceUploadDigestInvalid: "the attachment integrity digest was invalid. Try again.",
       deviceUploadIntegrityMismatch: "the attachment content was corrupted in transit. Upload it again.",
       turnAlreadyInProgress: "⚠️ This chat is already processing a turn. The duplicate send was not executed.",
       webSessionUnavailable: "This session is no longer available on the desktop. Reopen it from the session list.",
-      compactStart: "⏳ Compacting context", compactDone: "✓ Context compacted", compactFail: "⚠️ Compaction failed", compactCancel: "Context compaction canceled", compactAuto: " (auto)",
+      compactStart: "⏳ Compacting context", compactDone: "✓ Context compacted", compactFail: "⚠️ Compaction failed", compactInactive: "session engine is not running", compactCancel: "Context compaction canceled", compactAuto: " (auto)",
       compactPruneMerged: "Auto-compaction: tool-result cleanup, messages unchanged",
       gpuUnavailable: "GPU info unavailable",
+      betaVersionSuffix: "",
       superOn: "⚠️ Super permission enabled", superOff: "Super permission disabled",
       approved: "✅ Approved", echoGo: "✅ Do it",
       acceptPlanFailed: "⚠️ accept_plan failed: ",
@@ -559,18 +562,19 @@ function renderMarkdown(text) { return pinvouSharedweb().renderMarkdown(text); }
       deviceUploadCacheFull: "⚠️ アップロードバッファがいっぱいです：別の大きな添付ファイルをアップロード中です。完了してから再試行してください",
       deviceParsedTooLarge: "⚠️ 解析後の添付ファイルがリモートデスクトップのキャッシュ上限 32 MB を超えているため追加できません",
       deviceCacheFull: "⚠️ リモートデスクトップの添付キャッシュがいっぱいです。1つ削除してから再試行してください",
-      archiveTooManyEntries: "アーカイブに 50 個を超える項目が含まれているため添付できません",
-      archiveExpandedTooLarge: "アーカイブの展開後サイズが 100 MB を超えるため添付できません",
-      archiveUnsafeEntry: "アーカイブに安全でないリンクまたはパスが含まれているため添付できません",
+      archiveTooManyEntries: "圧縮ファイルに 50 件を超える項目が含まれているため追加できません",
+      archiveExpandedTooLarge: "展開後のサイズが 100 MB を超えるため追加できません",
+      archiveUnsafeEntry: "圧縮ファイルに安全でないリンクまたはパスが含まれているため追加できません",
       deviceUploadEmpty: name => `⚠️ ${name} は空のため添付できません`,
       deviceUploadFailed: "⚠️ アップロードに失敗: ",
       deviceUploadDigestInvalid: "添付ファイルの整合性ダイジェストが無効です。もう一度お試しください。",
       deviceUploadIntegrityMismatch: "添付ファイルの内容が転送中に破損しました。再度アップロードしてください。",
       turnAlreadyInProgress: "⚠️ このチャットでは別のターンを処理中です。重複した送信は実行されませんでした。",
       webSessionUnavailable: "このセッションはデスクトップ側で利用できなくなりました。セッション一覧から開き直してください。",
-      compactStart: "⏳ コンテキストを圧縮中", compactDone: "✓ コンテキスト圧縮完了", compactFail: "⚠️ 圧縮に失敗", compactCancel: "コンテキストの圧縮をキャンセルしました", compactAuto: "（自動）",
+      compactStart: "⏳ コンテキストを圧縮中", compactDone: "✓ コンテキスト圧縮完了", compactFail: "⚠️ 圧縮に失敗", compactInactive: "セッションエンジンが起動していません", compactCancel: "コンテキストの圧縮をキャンセルしました", compactAuto: "（自動）",
       compactPruneMerged: "自動圧縮: ツール結果を整理、メッセージ数は不変",
       gpuUnavailable: "GPU 情報を取得できません",
+      betaVersionSuffix: "",
       superOn: "⚠️ スーパー権限が有効になりました", superOff: "スーパー権限が無効になりました",
       approved: "✅ 承認済み", echoGo: "✅ これでいく",
       acceptPlanFailed: "⚠️ accept_plan に失敗: ",
@@ -701,9 +705,10 @@ function renderMarkdown(text) { return pinvouSharedweb().renderMarkdown(text); }
       deviceUploadIntegrityMismatch: "附件内容在传输中损坏，请重新上传",
       turnAlreadyInProgress: "⚠️ 当前会话已有一轮正在处理，本次重复发送未执行。",
       webSessionUnavailable: "该会话在桌面端已不可用，请从会话列表重新打开。",
-      compactStart: "⏳ 正在压缩上下文", compactDone: "✓ 上下文压缩完成", compactFail: "⚠️ 压缩失败", compactCancel: "已取消上下文压缩", compactAuto: "（自动）",
+      compactStart: "⏳ 正在压缩上下文", compactDone: "✓ 上下文压缩完成", compactFail: "⚠️ 压缩失败", compactInactive: "会话引擎未在运行", compactCancel: "已取消上下文压缩", compactAuto: "（自动）",
       compactPruneMerged: "自动压缩：已整理工具结果，消息数不变",
       gpuUnavailable: "GPU 信息不可用",
+      betaVersionSuffix: "",
       superOn: "⚠️ 超级权限已开启", superOff: "超级权限已关闭",
       approved: "✅ 已批准", echoGo: "✅ 就这么干",
       acceptPlanFailed: "⚠️ accept_plan 失败: ",
@@ -1346,17 +1351,36 @@ function rollbackScheduledOpenActivation(snapshot) { return pinvouSharedweb().ro
     // 下载挂起期间后台回合可能已开始（busy 置位、直播流写入中）：此时用磁盘
     // 快照 hydrate 会截断正在流式生成的内容，必须复检后放弃（审计）。
     if (buf.busy || buf.remoteTurnActive) return;
+    // round-4 M-A(web twin)：与桌面 lane 同构——辅助读取先取齐进局部变量，
+    // 最后一次 await 之后正式验收写入资格，hydrate 与提交收进无 await 的同步
+    // 段。此前 hydrate 先行，辅助窗口内开轮/转前台的会话留下半 hydrated 缓冲
+    // (chatItems 空、messages 已换、loadedFromDisk=false)，被 switch 快路径
+    // 收进工作集后历史不再重建，且计数早退会永久跳过慢路径自愈。
+    const auxPersonaEvents = await loadPersonaEventsForSession(sid);
+    const auxPinvouReviews = await loadPinvouReviewsForSession(sid);
+    const auxPinvouSceneEvents = await syncPinvouSceneEventsForSession(sid);
+    let auxTurnTimeline = [];
+    try { auxTurnTimeline = await invoke("get_session_timeline", { sessionId: sid }) || []; } catch { auxTurnTimeline = []; }
+    // 最后一次 await 之后的正式验收：辅助窗口内开轮/已收尾/转前台的，超窗口
+    // 旧结果不得落盘或置 loadedFromDisk；已收尾(正文计数不落后磁盘快照)的按
+    // 首读早退同一口径跳过 hydration。
+    if (buf.busy || buf.remoteTurnActive) return;
+    if ((buf.messages.length || buf.chatItems.length) && savedCount <= buf.messages.length) {
+      buf.loadedFromDisk = true;
+      return;
+    }
+    // 同步提交段：以下到 loadedFromDisk 之间不得插入任何 await。
     hydrateWorkingSetFromSaved(buf, saved);
-    buf.personaEvents = await loadPersonaEventsForSession(sid);
-    buf.pinvouReviews = await loadPinvouReviewsForSession(sid);
+    buf.personaEvents = auxPersonaEvents;
+    buf.pinvouReviews = auxPinvouReviews;
     raisePinvouSummonHighwater(buf.pinvouReviews); // 后台缓冲提交即验收抬底(r5 审 M1)
-    buf.pinvouSceneEvents = await syncPinvouSceneEventsForSession(sid);
-    try { buf.turnTimeline = await invoke("get_session_timeline", { sessionId: sid }) || []; } catch { buf.turnTimeline = []; }
+    buf.pinvouSceneEvents = auxPinvouSceneEvents;
+    buf.turnTimeline = auxTurnTimeline;
     // 手机可能在桌面仍停留草稿页/其他 session 时先唤醒这个后台 session。
     // 仅 hydrate messages 而把 chatItems 留空，会让后续 switchToSession 命中缓存快路径，
     // 不再 rerenderFromMessages，桌面便只看得到手机唤醒后的新内容，历史像是“丢了”。
     // 在首次磁盘 hydration 后先完整重建展示层，流式增量随后照常追加；
-    // buf.busy 时上方已提前返回，不会覆盖正在流式生成的实时 chatItems。
+    // buf.busy 时验收窗口已提前返回，不会覆盖正在流式生成的实时 chatItems。
     runSyncOnSession(sid, function () {
       resetPendingAssistant();
       rerenderFromMessages();

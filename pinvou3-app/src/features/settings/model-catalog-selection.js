@@ -3,7 +3,9 @@
 // addressed by id. The closed-source account-platform selection arm
 // (source 'ACCOUNT_PLATFORM') is not part of the open bridge, matching
 // features/codex/native-session-handoff.js, which rejects any other ref
-// source when persisting a selection.
+// source when persisting a selection. (Moved out of the closed-named
+// features/account-platform/ directory in the round-4 review: the module
+// is open-tree content and its only consumer is composer-shared.jsx.)
 
 export const LOCAL_CONFIG_SOURCE = 'LOCAL_CONFIG';
 

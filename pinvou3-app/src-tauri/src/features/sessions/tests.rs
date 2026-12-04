@@ -3140,6 +3140,55 @@ fn transcript_cas_commits_and_returns_content_revision() {
     );
 }
 
+/// 条件落笔(自动标题)的 store 级 CAS 直钉(round-4 m-19)：读取与落笔之间
+/// 落下的手工改名(expected_title 失配)必须返回 false 且不覆写——rename_session
+/// 的 expected_title 契约此前只有 command 层行为测试与 wiring 源钉，没有
+/// store 级"手工改名落在读与写之间 → CAS 报 false 且标题不动"的直接用例。
+#[test]
+fn title_cas_rejects_stale_expected_and_commits_on_match() {
+    let (store, _guard) = isolated_store();
+    let session = store
+        .create_new("/model".into(), None, std::env::temp_dir())
+        .expect("create");
+    let id = &session.metadata.id;
+    let auto_title = store.load(id).expect("load").metadata.title;
+
+    // 读取与落笔之间落下的手工改名:expected 失配 → false,标题保持手工值。
+    store
+        .set_title(id, "manual rename".into())
+        .expect("manual rename");
+    let landed = store
+        .set_title_if_current(id, &auto_title, "stale auto title".into())
+        .expect("conditional write resolves");
+    assert!(
+        !landed,
+        "stale expected_title must be rejected, not overwritten"
+    );
+    assert_eq!(
+        store.load(id).expect("load").metadata.title,
+        "manual rename",
+        "the manual rename must survive the rejected CAS"
+    );
+
+    // expected 命中 → true 且落盘。
+    let landed = store
+        .set_title_if_current(id, "manual rename", "auto title v2".into())
+        .expect("conditional write resolves");
+    assert!(landed);
+    assert_eq!(
+        store.load(id).expect("load").metadata.title,
+        "auto title v2"
+    );
+
+    // 未知会话 → Err(load 失败),不得静默成 false。
+    assert!(
+        store
+            .set_title_if_current("no-such-session", "x", "y".into())
+            .is_err(),
+        "unknown session must surface as an error"
+    );
+}
+
 #[test]
 fn forkguard_runtime_snapshot_load_does_not_repair_in_flight_tool_call() {
     let (store, _guard) = isolated_store();
