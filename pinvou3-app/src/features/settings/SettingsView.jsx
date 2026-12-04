@@ -640,6 +640,13 @@ function hasStoredCredential(record) {
         // chooseModel 清除):上一次端点探测的自动填入提示已失效,一并清除,
         // 不让旧模型的「已从端点填入」小字挂在新模型下面误导。
         setFilledFromEndpoint(false);
+        // 显式换模型沿用 chooseModel 的重置纪律(round-5 审 M-A):上下文窗口
+        // 与输出上限属于旧模型,清空并标记 touched,否则保存带 preserve 时
+        // 后端会把旧记录的窗口带到新模型 ID 上——正是 round-4 M-C 要断的
+        // 跨模型泄漏,手输路径此前漏掉。
+        setContextWindow('');
+        setContextWindowTouched(true);
+        setMaxOutput('');
         // 手输模型 ID 命中目录标注同样预填;手动改过档位后不再跟随。
         if (!imageCapabilityTouched) setImageCapability(imageCapabilityForCatalogModel(value));
       }
@@ -1868,7 +1875,7 @@ function hasStoredCredential(record) {
                     {!isLocalPreset && renderInlineField({
                       label: t.modelContextWindow,
                       value: contextWindow,
-                      onChange: e => { setContextWindow(e.target.value.replaceAll(/[^0-9]/g, '').slice(0, 9)); setFilledFromEndpoint(false); }, // eslint-disable-line sonarjs/concise-regex -- keep [^0-9] literal instead of \D; readability first
+                      onChange: e => { setContextWindow(e.target.value.replaceAll(/[^0-9]/g, '').slice(0, 9)); setContextWindowTouched(true); setFilledFromEndpoint(false); }, // eslint-disable-line sonarjs/concise-regex -- keep [^0-9] literal instead of \D; readability first; touched marks the explicit edit (round-5 M-A) so preserve cannot silently revert it
                       placeholder: settingsCopy.modelContextWindowPlaceholder,
                       testId: 'model-form-context-window',
                       inputMode: 'numeric',

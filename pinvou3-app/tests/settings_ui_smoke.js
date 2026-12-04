@@ -459,6 +459,29 @@ assert.match(
   /setFilledFromEndpoint\(false\);/,
   'a manual model-ID edit must clear the filled-from-endpoint hint (explicit model switch)',
 );
+// round-5 审 M-A(手输换模的窗口重置纪律):手输模型 ID 也是显式换模型,
+// 必须沿用 chooseModel 的重置——清空上下文窗口/输出上限并标记 touched;
+// 不标记的话保存带 preserve=true,后端会把旧记录的窗口带到新模型 ID 上
+// (正是 round-4 M-C 要断的跨模型泄漏,手输路径此前漏掉)。
+assert.match(
+  modelIdHandlerSource,
+  /setContextWindow\(''\);\s*setContextWindowTouched\(true\);\s*setMaxOutput\(''\);/,
+  'a manual model-ID edit must reset the context window and output cap with touched marked (round-5 review M-A)',
+);
+// round-5 审 M-A(直接编辑窗口字段):用户手改上下文窗口必须标记 touched,
+// 否则保存带 preserve=true,后端会用库内旧值静默回填,表单契约(「用户编辑
+// 过才提交表单值」)被违反。钉 onChange 序列形状,删 touched 标记即变红。
+const contextWindowFieldAt = settingsViewSource.indexOf("testId: 'model-form-context-window'");
+assert.notStrictEqual(contextWindowFieldAt, -1, 'the context-window field must exist');
+const contextWindowFieldSource = settingsViewSource.slice(
+  Math.max(0, contextWindowFieldAt - 900),
+  contextWindowFieldAt,
+);
+assert.match(
+  contextWindowFieldSource,
+  /onChange: e => \{ setContextWindow\([^;]+; setContextWindowTouched\(true\); setFilledFromEndpoint\(false\); \}/,
+  'a direct context-window edit must mark the field touched (round-5 review M-A: preserve would otherwise silently revert the typed value)',
+);
 // 测试连接自动填入:仅空字段、绝不覆盖非空值(规格决策 4)。取 applyProbedFacts
 // 片段钉条件,把「填空条件取反」的突变变红。复审 M6:空字段判定必须读
 // latestFieldsRef(resolve 时刻的最新输入),而不是点击瞬间捕获的闭包旧值——
@@ -514,8 +537,8 @@ assert.match(
 );
 assert.match(
   endpointPayloadSource,
-  /auth_mode: !isLocalPreset && !isCodingPlan && noAuth \? 'none' : null/,
-  'the picker row payload must persist the keyless declaration via auth_mode (otherwise a picker-added record re-demands credentials at the chat gate despite the form declaring the endpoint keyless)',
+  /auth_mode: noAuthActive \? 'none' : null/,
+  'the picker row payload must persist the keyless declaration via auth_mode with the same noAuthActive caliber as the key-drop pin above (round-5: the stale raw-noAuth pin here has been red on the branch since the noAuthActive move — a managed-endpoint URL must not be declared keyless even with the switch on, or a picker-added record re-demands credentials at the chat gate despite the keyless declaration)',
 );
 assert.match(
   endpointPayloadSource,
@@ -675,11 +698,21 @@ for (const settingsI18nSource of settingsI18nSources) {
     'the keyless toggle must actually flip the noAuth state on click',
   );
   // Same caliber for the port row: the row can render correctly while its
-  // onChange silently stops rewriting the URL — pin the wiring itself.
+  // onChange silently stops staging the draft — pin the wiring itself.
+  // (round-4 port-draft redesign replaced the per-keystroke URL rewrite with
+  // draft + validate + commit on blur/Enter; the old handleBaseUrlPortChange
+  // pin had been red on the branch since that redesign — WHATWG default-port
+  // normalization breaks intermediate input, so the URL rewrite must stay in
+  // the commit step, never per keystroke.)
   assert.match(
     settingsViewSource,
-    /onChange: e => handleBaseUrlPortChange\(e\.target\.value\)/,
-    'the port row must actually rewrite the URL through handleBaseUrlPortChange on input',
+    /onChange: e => \{ setBaseUrlPortDraft\(e\.target\.value\); validateBaseUrlPortDraft\(e\.target\.value\); \}/,
+    'the port row must stage the draft and validate it on every keystroke',
+  );
+  assert.match(
+    settingsViewSource,
+    /function commitBaseUrlPortDraft\(\)[^}]*parseHttpUrl\(baseUrl\)[^}]*handleBaseUrlChange\(serializeParsedBaseUrl\(parsed\)\);/,
+    'the port commit must rewrite the URL through handleBaseUrlChange (draft-based, never per-keystroke)',
   );
   assert.match(
     settingsViewSource,
@@ -696,20 +729,25 @@ for (const settingsI18nSource of settingsI18nSources) {
     /if \(!isCodingPlan && noAuth\) return hasSavedKey \? 'delete' : 'replace'/,
     'the stored-credential delete action must stay scoped to non-managed keyless declarations (a stale toggle over a live coding-plan URL must not delete the credential)',
   );
-  // The keyless test-key posture exists at exactly four spellings (handleTest
-  // + handleImageCapabilityTest + handleFetchModels — the latter closed in the
-  // round-5 review: a residual typed key must not ride the fetch-models probe
-  // either — now factored into the pre-flight capture and its render mirror
-  // for the credential-dimension staleness key, review P2 2026-11-17); a
-  // plain assert.match would stay green when only ONE site regresses, so pin
-  // the count.
+  // The keyless test-key posture exists at exactly three spellings now
+  // (handleTest + handleImageCapabilityTest payloads, plus the fetch-models
+  // pre-flight capture): the old fourth spelling — the fetch-models render
+  // mirror — became a resolve-time ref comparison (probeAuthRef/probeNoAuthRef
+  // vs the values captured at send), pinned separately below. A plain
+  // assert.match would stay green when only ONE site regresses, so pin the
+  // count.
   const keylessTestKeySites = settingsViewSource.match(
     /!isLocalPreset && !isCodingPlan && noAuth\s*\?\s*''\s*:/g,
   ) || [];
   assert.strictEqual(
     keylessTestKeySites.length,
-    4,
-    'connection test, image-capability test, AND fetch-models (payload + capture + mirror) must all refuse to send a typed key while the keyless declaration is active (a single-site regression must fail here)',
+    3,
+    'connection test, image-capability test, AND the fetch-models pre-flight capture must all refuse to send a typed key while the keyless declaration is active (a single-site regression must fail here)',
+  );
+  assert.match(
+    settingsViewSource,
+    /if \(probeAuthRef\.current !== probedAuth\) return;/,
+    'the fetch-models mirror must gate on the captured probe posture (ref comparison), not a re-spelled ternary',
   );
   assert.match(
     settingsViewSource,
