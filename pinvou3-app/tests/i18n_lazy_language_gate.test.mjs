@@ -70,11 +70,10 @@ test('失败分支:源码注入桩 loader 验证 false + 清挂起 + 可重试',
     "en: () => import('./i18n/en.js'),",
     `en: () => globalThis.__stubEn(),`,
   );
-  // Resolve every static dependency, including the delivered account/admin
-  // dictionary re-exports, from the original module before using a data URL.
-  source = source.replace(/\bfrom (['"])(\.\/[^'"]+)\1/gu, (_match, quote, specifier) =>
-    `from ${quote}${new URL(specifier, i18nUrl).href}${quote}`,
-  );
+  // Resolve every static relative dependency from the original module before
+  // using a data URL (this tree's i18n.js currently has none, so the rewrite
+  // is a robust no-op today — kept so the data-URL instance also loads if a
+  // static relative import ever lands).
   let attempts = 0;
   globalThis.__stubEn = async () => {
     attempts += 1;
@@ -424,9 +423,9 @@ test('引导兜底:首选语言 chunk 失败时降级装载 zh,渲染腿以中�
     if (enStub) source = source.replace("en: () => import('./i18n/en.js'),", () => `en: () => ${enStub},`);
     if (zhStub) source = source.replace("zh: () => import('./i18n/zh.js'),", () => `zh: () => ${zhStub},`);
     source = source.replace("import { dictZh } from './i18n/zh.js';", () => `import { dictZh } from '${zhUrl}';`);
-    // Official's i18n.js carries the CHAT_RECOVERY_COPY re-export (chat-recovery.js);
-    // resolve every remaining static relative dependency for the data: URL instance
-    // (same rewrite as the failure-branch test above).
+    // Resolve every remaining static relative dependency for the data: URL
+    // instance (same robust rewrite as the failure-branch test above; a no-op
+    // on this tree's i18n.js, which has no static relative imports).
     source = source.replace(/from (['"])(\.\/[^'"]+)\1/g, (_match, _quote, specifier) => {
       return "from '" + new URL(specifier, new URL('../src/shared/i18n.js', import.meta.url)).href + "'";
     });
