@@ -893,6 +893,9 @@ export default function PetWindow({
     stopPhysics();
     positionQueueRef.current.requested = null;
     window.clearTimeout(verticalAlignmentSaveTimerRef.current);
+    // resize 拖拽同样随卸载作废(round-4 m-23)：置空后，在途锚点回调被
+    // resizeRef 守卫拦下，不再向已卸载窗口发 set_pet_scale。
+    resizeRef.current = null;
   }, []);
 
   // 起手时实测人物槽在窗口内的真实矩形(物理像素):X11 下 outerSize 回读不准,
@@ -1117,12 +1120,18 @@ export default function PetWindow({
 
     const rect = characterSlotRef.current?.getBoundingClientRect();
     Promise.resolve()
-      .then(() => getCurrentTauriWindow().innerPosition())
-      .then((position) => petScreenAnchorFromRect({
-        position,
-        rect,
-        scaleFactor: window.devicePixelRatio || 1,
-      }))
+      // 与移动路径同一纪律(round-4 m-23)：几何换算用显示器 scaleFactor，
+      // devicePixelRatio 在混合 DPI X11 下指主屏，resize 锚点会跳到错误
+      // 像素域导致起手瞬间人物跳动。readPetDragContext 顺带取回 position。
+      .then(() => readPetDragContext())
+      .then((geometry) => {
+        const monitorScale = Number(geometry.monitor && geometry.monitor.scaleFactor);
+        return petScreenAnchorFromRect({
+          position: geometry.position,
+          rect,
+          scaleFactor: Number.isFinite(monitorScale) && monitorScale > 0 ? monitorScale : (window.devicePixelRatio || 1),
+        });
+      })
       .catch(() => null)
       .then((anchor) => {
         if (resizeRef.current !== drag) return;
@@ -1152,6 +1161,18 @@ export default function PetWindow({
     drag.latestY = event.screenY;
     drag.ended = true;
     applyResizePointer(drag, true);
+  };
+
+  // pointercancel 的 screenX/Y 允许为 0/陈旧：按其结算会把钳到下限的缩放
+  // 持久化。取消即放弃整次拖拽，不落任何缩放(round-4 m-23)；在途的锚点
+  // 回调由 resizeRef.current !== drag 守卫拦下。
+  const onResizePointerCancel = (event) => {
+    const drag = resizeRef.current;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    event.preventDefault();
+    event.stopPropagation();
+    drag.ended = true;
+    if (resizeRef.current === drag) resizeRef.current = null;
   };
 
   // 根节点只负责压掉 WebView 默认右键菜单（卡片/透明区不该冒出"检查/刷新"）；
@@ -1511,7 +1532,7 @@ export default function PetWindow({
             onPointerDown={onResizePointerDown}
             onPointerMove={onResizePointerMove}
             onPointerUp={onResizePointerUp}
-            onPointerCancel={onResizePointerUp}
+            onPointerCancel={onResizePointerCancel}
           >
             <svg
               className="pet-resize-grip-icon"

@@ -230,7 +230,11 @@ const EXPECTED_SURFACE = {
   // window.PinvouBridgeMessages readers above; its sole caller
   // rerenderFromMessagesCore resolves it as a base-local declaration —
   // count only.
-  sharedFnCount: 333,
+  // persistMessagesFor: the stale shared body (header claimed "正文取自
+  // tauri 侧" but the tauri lane had since absorbed three hardening rounds)
+  // was deleted in the round-4 review — both lanes keep their own bodies, so
+  // the shared base no longer declares it.
+  sharedFnCount: 332,
 };
 
 assert.equal(

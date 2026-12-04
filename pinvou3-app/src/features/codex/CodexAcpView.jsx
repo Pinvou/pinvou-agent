@@ -3138,7 +3138,9 @@ export function CodexAcpView({
     }
     if (workspaceUnavailable) return false;
     if (activeId && !sessionReady) return false;
-    const voiceOperationId = voiceContext?.operationId
+    // sendTask 包装时字段名是 voiceOperationId(round-4 m-9：此前读 operationId，
+    // 显式操作 id 永远落空、只能靠回退查找，draft→新会话路径会归因错位)。
+    const voiceOperationId = voiceContext?.voiceOperationId
       || bridge.voice.getVoiceOperationId(activeId || null, isNativeAgent ? 'native' : 'acp');
     if (isNativeAgent) {
       return sendNative(message, readyAttachments, voiceOperationId);

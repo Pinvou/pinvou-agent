@@ -10,7 +10,7 @@ import { ComposerPopover } from '../../components/ComposerPopover.jsx';
 import { Toggle } from '../../components/Toggle.jsx';
 import { bridge, useBridgeState } from '../../hooks/useBridge.js';
 import { selectableModels } from '../../shared/model-options.js';
-import { LOCAL_CONFIG_SOURCE, sameModelSelectionRef } from '../account-platform/model-catalog-selection.js';
+import { LOCAL_CONFIG_SOURCE, sameModelSelectionRef } from './model-catalog-selection.js';
 import { can } from '../../shared/platform.js';
 import { buildComposerToolMenuState, createToggleWriteGate, TOGGLE_WRITE_KEY_PROJECT_SKILLS } from './composer-tool-menu-logic.js';
 import { invokeTauri } from '../../platform/tauri/client.js';

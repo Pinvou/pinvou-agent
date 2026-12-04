@@ -50,6 +50,5 @@ const peekRestorableMarkdownDraft = (path, diskText) => {
 export {
   rememberMarkdownDraft,
   discardMarkdownDraft,
-  peekMarkdownDraftRecord,
   peekRestorableMarkdownDraft,
 };
