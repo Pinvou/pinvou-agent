@@ -5691,7 +5691,12 @@ fn run_bing_probe_at(client: &reqwest::blocking::Client, endpoint: &str) -> Sear
     // Channel 2: the classic bare-HTML SERP request — the engine's fallback
     // shape, same request fingerprint as channel 1. Its outcome is the
     // probe's final answer, so the row always reflects the LAST request
-    // actually sent.
+    // actually sent. The engine classifies a 2xx channel-2 body that parses
+    // to zero results AND carries interstitial markers as a bot challenge
+    // ("Bing returned a bot challenge; check the network egress..."), so a
+    // marker-carrying result-less page reports `challenge_page` here too —
+    // not the generic `http_error` a blocked endpoint would otherwise hide
+    // behind.
     match client
         .get(endpoint)
         .query(&[("q", SEARCH_PROBE_QUERY)])
@@ -5702,22 +5707,31 @@ fn run_bing_probe_at(client: &reqwest::blocking::Client, endpoint: &str) -> Sear
     {
         Ok(response) => {
             let status = response.status();
-            let body_is_result_shaped = status.is_success()
-                && match read_body_capped(response, PROBE_BODY_CAP_BYTES) {
-                    BodyRead::Bytes(bytes) => body_carries_result_element(&bytes),
+            let body = if status.is_success() {
+                match read_body_capped(response, PROBE_BODY_CAP_BYTES) {
+                    BodyRead::Bytes(bytes) => Some(bytes),
                     BodyRead::Unreadable | BodyRead::UnreadableTimeout | BodyRead::TooLarge => {
-                        false
+                        None
                     }
-                };
-            let (ok, code) = if body_is_result_shaped {
-                (true, "ok")
+                }
             } else {
-                (false, "http_error")
+                None
+            };
+            let (ok, code) = match body.as_deref() {
+                Some(bytes) if body_carries_result_element(bytes) => (true, "ok"),
+                Some(bytes) if body_carries_challenge_markers(bytes) => (false, "challenge_page"),
+                _ => (false, "http_error"),
             };
             SearchProbe {
                 ok,
                 code,
-                detail: Some(format!("HTTP {}", status.as_u16())),
+                detail: Some(match code {
+                    "challenge_page" => format!(
+                        "HTTP {}: Bing returned a bot challenge page",
+                        status.as_u16()
+                    ),
+                    _ => format!("HTTP {}", status.as_u16()),
+                }),
                 verified: VERIFIED_LIVE_PROBE,
             }
         }
@@ -6170,6 +6184,48 @@ mod tests {
             0,
             "the challenge short-circuits before the HTML fallback"
         );
+    }
+
+    /// The engine classifies a 2xx HTML-channel body that parses to zero
+    /// results AND carries interstitial markers as a bot challenge, so the
+    /// probe's channel 2 must report `challenge_page` — not the generic
+    /// `http_error` that misdirects the user away from the egress remedy.
+    /// Channel 1 here answers non-2xx (the transport-degraded shape), so
+    /// the fallback runs and its challenge verdict is the final row.
+    #[test]
+    fn bing_probe_challenge_on_the_html_channel_is_diagnosed_not_generic() {
+        let client = reqwest::blocking::Client::builder()
+            .build()
+            .expect("client builds");
+        let mock = spawn_probe_mock(&[
+            ("/search?format=rss", 503, ""),
+            ("/search", 200, BING_TEST_CHALLENGE_HTML),
+        ]);
+        // The endpoint carries the same path shape as the pinned production
+        // literal (`https://www.bing.com/search`), so the mock's routes key
+        // on `/search` exactly like the real lane.
+        let endpoint = format!("{}/search", mock.base_url);
+        let probe = run_bing_probe_at(&client, &endpoint);
+        assert!(
+            !probe.ok,
+            "a channel-2 challenge page must fail the probe (code {:?}, detail {:?})",
+            probe.code, probe.detail
+        );
+        assert_eq!(
+            probe.code, "challenge_page",
+            "a marker-carrying result-less HTML answer is a challenge, not http_error"
+        );
+        assert!(
+            probe
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("challenge")),
+            "the detail must name the challenge (detail {:?})",
+            probe.detail
+        );
+        assert_eq!(probe.verified, VERIFIED_LIVE_PROBE);
+        assert_eq!(mock.hits_for("/search?format=rss"), 1);
+        assert_eq!(mock.hits_for("/search"), 1);
     }
 
     /// The engine never judges a challenge on a body its RSS sniff accepts,
