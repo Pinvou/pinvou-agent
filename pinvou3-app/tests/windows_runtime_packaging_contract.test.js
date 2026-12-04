@@ -216,7 +216,27 @@ assert.match(
   /windows_python_dependency_contract\.ps1/u,
   "the windows runtime npm chain must execute the python dependency contract, or the ps1 loses its only CI runner",
 );
-assert.match(runtimeScript, /Get-Sha256 -Path \$sourcePath/u);
+// Pin each verification layer's body separately, so dropping the full-verify
+// check or the cached re-validation check flips red independently (a whole
+// file occurrence match would survive deleting either single site).
+const verifiedManifestBody = runtimeScript.slice(
+  runtimeScript.indexOf("function Get-VerifiedManifest"),
+  runtimeScript.indexOf("function Get-VerifiedOnnxManifest"),
+);
+assert.match(
+  verifiedManifestBody,
+  /if \(\(Get-Sha256 -Path \$sourcePath\) -ne \[string\]\$entry\.sha256\) \{/u,
+  "full verify must re-hash every staged file against the locked manifest on an ungated if-line, not just its size",
+);
+const cachedVerifiedBody = runtimeScript.slice(
+  runtimeScript.indexOf("function Get-CachedVerifiedManifest"),
+  runtimeScript.indexOf("function Get-StagedRelativePaths"),
+);
+assert.match(
+  cachedVerifiedBody,
+  /if \(\$VerifyContent -and \(Get-Sha256 -Path \$sourcePath\) -ne \[string\]\$entry\.sha256\) \{/u,
+  "cached re-validation must re-hash content behind its -VerifyContent gate on the pinned if-line, not only sizes",
+);
 assert.match(runtimeScript, /\[int\]\$manifest\.schemaVersion -ne 2/u);
 assert.doesNotMatch(
   runtimeScript,
@@ -594,6 +614,22 @@ assert.match(
   /manifest SHA256 differs from the parent lock; no assets were downloaded/u,
   "the manifest must be verified against the lock before any network request",
 );
+// The message pin above cannot keep the gate ordered: pin the throw itself
+// before the entry-validation loop and the download call, so relocating the
+// verification after any network activity flips red.
+const manifestHashGate = releaseAssetsScript.indexOf(
+  "throw 'Runtime manifest SHA256 differs from the parent lock; no assets were downloaded.'",
+);
+const entryValidationLoop = releaseAssetsScript.indexOf(
+  "# Validate the entire file set before any network request",
+);
+const downloadCall = releaseAssetsScript.indexOf("& $Download ");
+assert.ok(
+  manifestHashGate >= 0 &&
+    manifestHashGate < entryValidationLoop &&
+    entryValidationLoop < downloadCall,
+  "the manifest-vs-lock hash gate must run before the entry-validation loop, which must run before the first asset request is issued",
+);
 assert.match(
   releaseAssetsScript,
   /Validate the entire file set before any network request or payload mutation/u,
@@ -676,14 +712,6 @@ assert.match(
   releaseAssetsScript,
   /# Validate the entire file set before any network request or payload mutation\.\r?\n {2}foreach \(\$entry in \$entries\) \{/u,
   "the pre-download validation loop must iterate the full locked entry set, not a placeholder collection",
-);
-const entryValidationLoop = releaseAssetsScript.indexOf(
-  "# Validate the entire file set before any network request",
-);
-const downloadCall = releaseAssetsScript.indexOf("& $Download ");
-assert.ok(
-  entryValidationLoop >= 0 && entryValidationLoop < downloadCall,
-  "manifest entry validation must run before the first asset request is issued",
 );
 // The loop header alone does not pin the validations: require the body
 // between the header and the download loop to keep the load-bearing checks.
