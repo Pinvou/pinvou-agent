@@ -160,9 +160,18 @@ fn parse_spreadsheet(path: &Path) -> Result<String, String> {
     let sheets = workbook.sheet_names().to_vec();
     let mut output = String::new();
     for sheet in sheets {
-        let range = workbook
-            .worksheet_range(&sheet)
-            .map_err(|error| format!("工作表 {sheet}: {error}"))?;
+        let range = match workbook.worksheet_range(&sheet) {
+            Ok(range) => range,
+            Err(error) => {
+                // calamine 0.39（RUSTSEC-2026-0628 加固）对溢出行号的整张表
+                // 直接拒读，0.38 仍会取出格式良好的单元格。一张敌意表不再让
+                // 整个文档解析失败：响亮地跳过该表并保留其余工作表（与
+                // pinvou3-app ingest_office 的 overflow 跳过语义一致），
+                // 绝不静默丢弃。
+                eprintln!("工作表 {sheet} 已跳过: {error}");
+                continue;
+            }
+        };
         output.push_str("\n## ");
         output.push_str(&sheet);
         output.push('\n');
@@ -278,7 +287,8 @@ fn read_bounded(mut reader: impl Read) -> std::io::Result<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
-    use super::decode_text_bytes;
+    use super::{decode_text_bytes, parse_spreadsheet};
+    use std::io::Cursor;
 
     #[test]
     fn decodes_utf16_with_bom_and_without_bom_when_byte_order_is_clear() {
@@ -287,5 +297,71 @@ mod tests {
             "AB"
         );
         assert_eq!(decode_text_bytes(vec![0, b'A', 0, b'B']).unwrap(), "AB");
+    }
+
+    // Builds the xlsx bytes in-process the same way the app's
+    // spreadsheet_structure tests do (stored entries, no shared strings).
+    fn xlsx_fixture(files: &[(&str, &str)]) -> Vec<u8> {
+        use std::io::Write as _;
+        use zip::write::SimpleFileOptions;
+
+        let mut bytes = Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut bytes);
+            let options = SimpleFileOptions::default();
+            for (path, content) in files {
+                zip.start_file(path, options).unwrap();
+                zip.write_all(content.as_bytes()).unwrap();
+            }
+            zip.finish().unwrap();
+        }
+        bytes.into_inner()
+    }
+
+    const XLSX_CONTENT_TYPES: &str = r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/></Types>"#;
+
+    // calamine 0.39（RUSTSEC-2026-0628 加固）对溢出行号的整张表直接拒读，
+    // 0.38 仍会取出格式良好的单元格。一张敌意表不得让整个文档解析失败：
+    // 解析器响亮地跳过它（与 pinvou3-app ingest_office 的 overflow 语义
+    // 一致），其余格式良好的工作表照常提取。
+    #[test]
+    fn overflow_row_sheet_is_skipped_and_well_formed_sheets_survive() {
+        let bytes = xlsx_fixture(&[
+            ("[Content_Types].xml", XLSX_CONTENT_TYPES),
+            (
+                "_rels/.rels",
+                r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#,
+            ),
+            (
+                "xl/workbook.xml",
+                r#"<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="broken" sheetId="1" r:id="rId1"/><sheet name="good" sheetId="2" r:id="rId2"/></sheets></workbook>"#,
+            ),
+            (
+                "xl/_rels/workbook.xml.rels",
+                r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/></Relationships>"#,
+            ),
+            (
+                "xl/worksheets/sheet1.xml",
+                r#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><v>1</v></c></row><row r="4294967295"><c r="XFD4294967295"><v>2</v></c></row></sheetData></worksheet>"#,
+            ),
+            (
+                "xl/worksheets/sheet2.xml",
+                r#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><v>42</v></c></row></sheetData></worksheet>"#,
+            ),
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("overflow.xlsx");
+        std::fs::write(&path, bytes).unwrap();
+
+        let text = parse_spreadsheet(&path).unwrap();
+        assert!(
+            text.contains("## good"),
+            "well-formed sheet must survive a hostile sibling sheet: {text}"
+        );
+        assert!(text.contains("42"), "good sheet cells must extract: {text}");
+        assert!(
+            !text.contains("## broken"),
+            "the hostile sheet must be skipped, not rendered as an empty sheet: {text}"
+        );
     }
 }
