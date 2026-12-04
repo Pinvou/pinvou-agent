@@ -171,6 +171,37 @@ assert.match(
   /^[^\r\n#]*\[System\.IO\.Directory\]::EnumerateDirectories\(\$directory, '\*'\)/mu,
   "the source walk must recurse directories through the extended-path form too (statement-anchored)",
 );
+// The destination staged-tree walk mirrors the same enumeration shape, so
+// the walk statements are pinned inside each function body alone: neither
+// walk's identical lines may satisfy a revert of the other.
+const stagedWalkFn = stageScript.slice(
+  stageScript.indexOf("function Get-StagedTreeEntries"),
+  stageScript.indexOf("function Get-SourceTreeEntries"),
+);
+assert.match(
+  stagedWalkFn,
+  /^[^\r\n#]*\[System\.IO\.Directory\]::EnumerateFiles\(\$directory, '\*'\)/mu,
+  "Get-StagedTreeEntries itself must enumerate files through the extended-path form (function-scoped)",
+);
+assert.match(
+  stagedWalkFn,
+  /^[^\r\n#]*\[System\.IO\.Directory\]::EnumerateDirectories\(\$directory, '\*'\)/mu,
+  "Get-StagedTreeEntries itself must recurse directories through the extended-path form (function-scoped)",
+);
+const sourceWalkFn = stageScript.slice(
+  stageScript.indexOf("function Get-SourceTreeEntries"),
+  stageScript.indexOf("function Get-StagedResourceBytes"),
+);
+assert.match(
+  sourceWalkFn,
+  /^[^\r\n#]*\[System\.IO\.Directory\]::EnumerateFiles\(\$directory, '\*'\)/mu,
+  "Get-SourceTreeEntries itself must enumerate files through the extended-path form (function-scoped)",
+);
+assert.match(
+  sourceWalkFn,
+  /^[^\r\n#]*\[System\.IO\.Directory\]::EnumerateDirectories\(\$directory, '\*'\)/mu,
+  "Get-SourceTreeEntries itself must recurse directories through the extended-path form (function-scoped)",
+);
 assert.doesNotMatch(
   stageScript,
   /Get-ChildItem -LiteralPath \$sourcePath -Recurse/u,
@@ -227,11 +258,23 @@ assert.match(
   "the -ValidateOnly reader must reject any non-null override of the original mappings (statement-anchored)",
 );
 // The staging-root traversal guard keeps every staged path inside the stage
-// root; neutering it is green today because nothing pins the check.
+// root. The check is pinned inside the function body so an identical check
+// elsewhere cannot satisfy it, and the body must contain no early return —
+// an inserted return would neuter the guard while every pinned statement
+// stays textually present.
+const childPathFn = stageScript.slice(
+  stageScript.indexOf("function Assert-ChildPath"),
+  stageScript.indexOf("function Write-Utf8WithoutBom"),
+);
 assert.match(
-  stageScript,
-  /^[^\r\n#]*-not \$pathFull\.StartsWith\(\$rootFull, \[System\.StringComparison\]::OrdinalIgnoreCase\)/mu,
-  "the staging-root traversal guard must stay an OrdinalIgnoreCase containment check that throws outside-root paths (statement-anchored)",
+  childPathFn,
+  /^[^\r\n#]*if \(-not \$pathFull\.StartsWith\(\$rootFull, \[System\.StringComparison\]::OrdinalIgnoreCase\)\)/mu,
+  "the staging-root traversal guard must stay the OrdinalIgnoreCase containment check that throws outside-root paths (statement-anchored inside Assert-ChildPath)",
+);
+assert.doesNotMatch(
+  childPathFn,
+  /return/m,
+  "Assert-ChildPath must not gain an early return ahead of the containment check",
 );
 // The serializer-cap throws name the real 5.1 failure; both must stay named
 // throws (a bare throw loses the PowerShell-7 remediation advice).
