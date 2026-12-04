@@ -1071,6 +1071,7 @@ export default function PetWindow({
       }
     }
     drag.sending = false;
+    // eslint-disable-next-line react-hooks/immutability -- 同上:拖拽收尾时按身份清 ref,命令式状态机而非渲染路径
     if (drag.ended && resizeRef.current === drag) resizeRef.current = null;
   };
 
@@ -1116,6 +1117,7 @@ export default function PetWindow({
       sending: false,
       ended: false,
     };
+    // eslint-disable-next-line react-hooks/immutability -- resize 拖拽是命令式状态机:drag 登记进 ref 供 move/up/cancel 各事件按同一对象推进,非渲染路径
     resizeRef.current = drag;
 
     const rect = characterSlotRef.current?.getBoundingClientRect();
@@ -1147,6 +1149,7 @@ export default function PetWindow({
     if (!drag || drag.pointerId !== event.pointerId) return;
     event.preventDefault();
     event.stopPropagation();
+    // eslint-disable-next-line react-hooks/immutability -- 命令式拖拽状态机:指针坐标推进 drag 对象,与移动路径同纪律
     drag.latestX = event.screenX;
     drag.latestY = event.screenY;
     applyResizePointer(drag, false);
@@ -1157,6 +1160,7 @@ export default function PetWindow({
     if (!drag || drag.pointerId !== event.pointerId) return;
     event.preventDefault();
     event.stopPropagation();
+    // eslint-disable-next-line react-hooks/immutability -- 命令式拖拽状态机:抬起结算最新坐标并落持久化
     drag.latestX = event.screenX;
     drag.latestY = event.screenY;
     drag.ended = true;
@@ -1171,6 +1175,7 @@ export default function PetWindow({
     if (!drag || drag.pointerId !== event.pointerId) return;
     event.preventDefault();
     event.stopPropagation();
+    // eslint-disable-next-line react-hooks/immutability -- 命令式拖拽状态机:取消即作废整次拖拽,不落任何缩放
     drag.ended = true;
     if (resizeRef.current === drag) resizeRef.current = null;
   };
