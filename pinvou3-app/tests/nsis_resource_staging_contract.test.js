@@ -129,17 +129,20 @@ assert.ok(
 // The byte walk must go through the \\?\ device namespace (same long-path
 // rule as the staged tree in resolve-runtime.ps1): plain Get-ChildItem
 // -Recurse throws past MAX_PATH, and this sum feeds the installer's
-// EstimatedSize. Pin the walk call and the extended FileInfo read so a revert
-// to provider-cmdlet enumeration fails here.
-assert.match(
-  stageScript,
-  /Get-StagedTreeEntries -Root \$stagingResourcesRoot/u,
-  "staged resource bytes must be measured through the long-path tree walk",
+// EstimatedSize. Three call sites share the staged-tree walk (relative files,
+// directories, byte sum) — a per-site revert must fail even though the other
+// two still match, so the walk pin counts occurrences, not mere presence.
+assert.ok(
+  (stageScript.match(/Get-StagedTreeEntries -Root \$stagingResourcesRoot/gu) || []).length >= 3,
+  "all three staged-tree consumers must go through the long-path walk (counts call sites, not mere presence)",
 );
+// The extended FileInfo read is statement-anchored (whole-line context, no
+// comment marker allowed on the line): a same-function comment decoy must
+// not satisfy the pin the way a substring pin can.
 assert.match(
   stageScript,
-  /\[System\.IO\.FileInfo\]::new\(\(Get-StageExtendedPath \$path\)\)\)\.Length/u,
-  "the byte walk must stat each file through the extended path form",
+  /^[^\r\n#]*\[System\.IO\.FileInfo\]::new\(\(Get-StageExtendedPath \$path\)\)\)\.Length/mu,
+  "the byte walk must stat each file through the extended path form (statement-anchored: a comment decoy must not satisfy it)",
 );
 assert.match(
   stageScript,
@@ -151,7 +154,8 @@ assert.match(
 // documented 263-char MAX_PATH failure. The source walk must use the same \\?\
 // device-namespace pattern as the staged tree; reverting it to provider
 // enumeration (Get-ChildItem -Recurse) re-introduces the exact throw the
-// long-path work exists to remove, on the deeper of the two walks.
+// long-path work exists to remove, on the deeper of the two walks. Both
+// enumeration statements are statement-anchored like the byte walk.
 assert.match(
   stageScript,
   /Get-SourceTreeEntries -Root \$sourcePath/u,
@@ -159,8 +163,13 @@ assert.match(
 );
 assert.match(
   stageScript,
-  /function Get-SourceTreeEntries(?:(?!function )[\s\S])*?\[System\.IO\.Directory\]::EnumerateFiles\(\$directory, '\*'\)/u,
-  "the source walk body must enumerate files through the extended-path form",
+  /^[^\r\n#]*\[System\.IO\.Directory\]::EnumerateFiles\(\$directory, '\*'\)/mu,
+  "the source walk body must enumerate files through the extended-path form (statement-anchored)",
+);
+assert.match(
+  stageScript,
+  /^[^\r\n#]*\[System\.IO\.Directory\]::EnumerateDirectories\(\$directory, '\*'\)/mu,
+  "the source walk must recurse directories through the extended-path form too (statement-anchored)",
 );
 assert.doesNotMatch(
   stageScript,
@@ -199,6 +208,42 @@ assert.ok(
 assert.match(
   stageScript,
   /NSIS staging config must only remove the original Tauri resource mappings/u,
+);
+// The staging linchpin: nulling each original Tauri resource mapping is what
+// stops Tauri from enumerating (and re-verifying) the pre-signed staged
+// binaries. No CI lane executes writer or reader — both need a full staged
+// build — so a producer regression would surface only at the next release
+// bundling. Pin the statements themselves, line-anchored so a same-function
+// comment cannot satisfy them (the substring message pin above is already
+// satisfiable by the reader's own throw on a different line).
+assert.match(
+  stageScript,
+  /^[^\r\n#]*\$resourceOverrides\[\$sourceSpec\] = \$null[^\r\n]*$/mu,
+  "the producer must null the original Tauri resource mappings so Tauri never enumerates the pre-signed staged binaries (statement-anchored)",
+);
+assert.match(
+  stageScript,
+  /^[^\r\n#]*Where-Object \{ \$null -ne \$_\.Value \}\)\.Count -ne 0/mu,
+  "the -ValidateOnly reader must reject any non-null override of the original mappings (statement-anchored)",
+);
+// The staging-root traversal guard keeps every staged path inside the stage
+// root; neutering it is green today because nothing pins the check.
+assert.match(
+  stageScript,
+  /^[^\r\n#]*-not \$pathFull\.StartsWith\(\$rootFull, \[System\.StringComparison\]::OrdinalIgnoreCase\)/mu,
+  "the staging-root traversal guard must stay an OrdinalIgnoreCase containment check that throws outside-root paths (statement-anchored)",
+);
+// The serializer-cap throws name the real 5.1 failure; both must stay named
+// throws (a bare throw loses the PowerShell-7 remediation advice).
+assert.match(
+  stageScript,
+  /^[^\r\n#]*throw "NSIS staging manifest\.json could not be parsed \(/mu,
+  "the reader's ~2 MB serializer-cap parse throw must stay named (statement-anchored)",
+);
+assert.match(
+  stageScript,
+  /^[^\r\n#]*throw "NSIS staging manifest\.json could not be serialized \(/mu,
+  "the writer's ~2 MB serializer-cap throw must stay named (statement-anchored)",
 );
 
 assert.match(installerTemplate, /!insertmacro PINVOU_INSTALL_STAGED_RESOURCES/u);
