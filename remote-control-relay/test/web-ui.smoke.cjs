@@ -159,12 +159,17 @@ function minimalRpcResult(command, args = {}) {
       };
     case 'get_effective_model_config':
       // Shaped to the live wire format (EffectiveModelConfig): no id/name
-      // extras the live command never serializes (r3 review minor) — the
-      // only behavioral reader is providerLabelFrom, which falls through
-      // to preset/model exactly as it does against the live response.
-      // credential_state/env_overrides are always serialized by the live
-      // command (no skip_serializing_if); "missing" is the truthful
-      // keyless-local state and the UI reads both (r2 review minors).
+      // extras the live command never serializes (r3 review minor). The
+      // stub carries exactly the fields the exercised readers consume —
+      // providerLabelFrom (falls through to preset/model as it does
+      // against the live response), shouldShowApiKeyGate
+      // (requires_user_api_key + credential_state), and the SettingsView
+      // env_overrides reader (round-4 review comment fix: providerLabelFrom
+      // is not the only reader). The live command additionally serializes
+      // api_key/has_secret/provider/provider_kind/vendor/endpoint_mode
+      // (no skip_serializing_if); omitting them is behavior-identical for
+      // every exercised read. "missing" is the truthful keyless-local
+      // state (r2 review minors).
       return { model: LOCAL_MODEL.model, preset: LOCAL_MODEL.preset,
                base_url: LOCAL_MODEL.base_url, requires_user_api_key: false,
                credential_state: 'missing', env_overrides: [] };
