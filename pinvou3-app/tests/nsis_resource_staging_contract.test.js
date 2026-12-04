@@ -160,6 +160,19 @@ assert.match(
   stageScript,
   /NSIS staging config must only remove the original Tauri resource mappings/u,
 );
+// Defense-in-depth behind the exact-coverage layer: the release root and
+// every per-file destination must pass the containment guard before any
+// write. Pinned on the guard's comparison body and its call sites so
+// deleting the guard or unwiring one flips red instead of rotting quietly.
+assert.match(
+  stageScript,
+  /if \(-not \$pathFull\.StartsWith\(\$rootFull, \[System\.StringComparison\]::OrdinalIgnoreCase\)\) \{\s*throw "Refusing to use a path outside the staging root: \$Path"/u,
+  "the staging containment guard must compare the resolved path against its root and throw on escape",
+);
+assert.ok(
+  (stageScript.match(/Assert-ChildPath -Root /gu) || []).length >= 2,
+  "both staging roots (the release root and every staged destination) must stay wired through the containment guard",
+);
 
 assert.match(installerTemplate, /!insertmacro PINVOU_INSTALL_STAGED_RESOURCES/u);
 assert.match(installerTemplate, /!insertmacro PINVOU_UNINSTALL_STAGED_RESOURCES/u);
