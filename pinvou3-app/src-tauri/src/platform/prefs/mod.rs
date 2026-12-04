@@ -447,7 +447,10 @@ impl ModelSelectionRef {
     }
 
     /// The concrete [`SavedModel`] id this reference resolves against.
-    /// Session sidecars use it to keep the legacy string shape on disk.
+    /// Session sidecars persist the tagged ref shape on disk and use this
+    /// accessor only for in-memory id resolution against the model store
+    /// (the legacy bare-string sidecar shape is folded back in by the
+    /// untagged compat deserializer on load).
     pub fn runtime_saved_model_id(&self) -> &str {
         match self {
             Self::LocalConfig { saved_model_id } => saved_model_id,

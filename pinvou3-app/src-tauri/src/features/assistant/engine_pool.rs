@@ -2014,8 +2014,11 @@ impl Drop for WatcherShieldDropGuard {
 /// 其三个协作者（生命周期预留、回合锁、会话库）抽出后可直接测试。
 /// 锁序与池方法此前实现逐行一致：预留 → try_lock → 存在性/期望校验 →
 /// 写入 → 锁内回收（evict_future 在写入成功后才被 await，全程持锁）。
+/// 预留由调用方经 `RuntimeMaintenance::reserve` 构造传入（round-5 评审
+/// minor）：与其他回合槽消费者共用上传包卸载围栏，卸载准备期间不再
+/// 旁路改写会话模型绑定。
 async fn switch_idle_session_model_core<E>(
-    turn_lifecycles: &SessionTurnLifecycles,
+    reservation: TurnReservation,
     turn_locks: &SessionTurnLocks,
     store: &SessionStore,
     session_id: &str,
@@ -2024,7 +2027,7 @@ async fn switch_idle_session_model_core<E>(
     expected_default_model_id: Option<String>,
     evict_future: impl std::future::Future<Output = E>,
 ) -> Result<()> {
-    let _reservation = turn_lifecycles.for_session(session_id).reserve()?;
+    let _reservation = reservation;
     let turn_lock = turn_locks.for_session(session_id).await;
     let _turn = turn_lock
         .try_lock()
@@ -3827,8 +3830,13 @@ impl EnginePool {
         expected_model_id: Option<String>,
         expected_default_model_id: Option<String>,
     ) -> Result<()> {
+        // 与其他回合槽消费者一致的卸载围栏（round-5 评审 minor）：上传包
+        // 卸载准备期间拒绝旁路换模，防止在卸载临界窗内改写会话模型绑定。
+        let reservation = self
+            .marketplace_uninstall
+            .reserve(&self.turn_lifecycles.for_session(session_id))?;
         switch_idle_session_model_core(
-            &self.turn_lifecycles,
+            reservation,
             &self.turn_locks,
             &self.store,
             session_id,
