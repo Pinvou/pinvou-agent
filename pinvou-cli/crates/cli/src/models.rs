@@ -3449,12 +3449,15 @@ const DISCOVER_OLLAMA_SHOW_BUDGET: Duration = Duration::from_secs(20);
 ///    probe.
 /// 2. HTML channel fallback: the bare endpoint (the classic HTML SERP,
 ///    `<li class="b_algo">`).
-/// 3. One short-circuit: an RSS-channel body with NO results that carries a
-///    bot-challenge marker fails immediately (`challenge_page`) — the engine
-///    reports the challenge instead of re-hammering the same blocked
+/// 3. One short-circuit: an RSS-channel body that fails the engine's RSS
+///    sniff (`looks_like_bing_rss`: an `<rss` root, or `<item>`+`<link`
+///    when an intermediary trimmed the XML prologue) AND carries a
+///    bot-challenge marker fails immediately (`challenge_page`) — the
+///    engine reports the challenge only on a body that is both not-RSS-
+///    shaped and marker-carrying, instead of re-hammering the same blocked
 ///    fingerprint down the HTML channel, and so must the probe, or the old
-///    single-request lie returns (an HTML lane that answers while the engine
-///    short-circuits would be reported green against a red engine).
+///    single-request lie returns (an HTML lane that answers while the
+///    engine short-circuits would be reported green against a red engine).
 ///
 /// Every request also carries the engine's full header fingerprint: the
 /// engine's `bing_get` sends `Accept` and `Accept-Language` on every Bing
@@ -3466,16 +3469,16 @@ const DISCOVER_OLLAMA_SHOW_BUDGET: Duration = Duration::from_secs(20);
 ///
 /// The mirror is ISOMORPHIC APPROXIMATION, not parse equivalence: the probe
 /// never parses entries, it recognizes shapes (`body_carries_result_element`,
-/// `body_carries_challenge_markers`), so exotic bodies can still classify
-/// differently at the margins. What keeps the two lanes honest is the
-/// hand-sync: these literals are copied from the engine's `BING_ENDPOINT`
-/// (`CodeWhale/crates/tui/src/tools/web_search.rs`), `BING_PROBE_USER_AGENT`
-/// from its client's `BROWSER_USER_AGENT` and the request headers from its
-/// `bing_get` (`CodeWhale/crates/tui/src/tools/web/scrape.rs`), and the
-/// probe's channel order, fallback conditions and challenge short-circuit
-/// replicate `run_bing_search`. Change the engine lane and this block
-/// together — or neither; the literal-pin tests in this module are the
-/// review canary.
+/// `body_looks_like_bing_rss`, `body_carries_challenge_markers`), so exotic
+/// bodies can still classify differently at the margins. What keeps the two
+/// lanes honest is the hand-sync: these literals are copied from the engine's
+/// `BING_ENDPOINT` (`CodeWhale/crates/tui/src/tools/web_search.rs`),
+/// `BING_PROBE_USER_AGENT` from its client's `BROWSER_USER_AGENT` and the
+/// request headers from its `bing_get`
+/// (`CodeWhale/crates/tui/src/tools/web/scrape.rs`), and the probe's channel
+/// order, fallback conditions and challenge short-circuit replicate
+/// `run_bing_search`. Change the engine lane and this block together — or
+/// neither; the literal-pin tests in this module are the review canary.
 const BING_SEARCH_ENDPOINT: &str = "https://www.bing.com/search";
 
 /// The engine's pinned Safari 17 request fingerprint. The engine's Bing
@@ -5601,9 +5604,13 @@ fn run_bing_probe() -> SearchProbe {
 /// The channels replicate the engine's `run_bing_search` lane (see
 /// [`BING_SEARCH_ENDPOINT`] for the full contract): the RSS channel first,
 /// an immediate `challenge_page` verdict when that channel returns a body
-/// with no results but a bot-challenge marker (the engine short-circuits
-/// there instead of re-probing with the same blocked fingerprint), and the
-/// bare-HTML channel as the fallback for everything else. Whatever the HTML
+/// the engine's RSS sniff rejects (`looks_like_bing_rss`: `<rss`, or
+/// `<item>`+`<link` when an intermediary trimmed the XML prologue) that
+/// carries a bot-challenge marker (the engine short-circuits there instead
+/// of re-probing with the same blocked fingerprint), and the
+/// bare-HTML channel as the fallback for everything else — including
+/// sniff-shaped bodies with zero results, which the engine parses and falls
+/// through from without ever consulting the markers. Whatever the HTML
 /// channel returns IS the final row — the fallback's status/error detail
 /// truthfully replaces whatever the RSS channel produced.
 fn run_bing_probe_at(client: &reqwest::blocking::Client, endpoint: &str) -> SearchProbe {
@@ -5647,12 +5654,20 @@ fn run_bing_probe_at(client: &reqwest::blocking::Client, endpoint: &str) -> Sear
                             verified: VERIFIED_LIVE_PROBE,
                         };
                     }
-                    // No results and a challenge marker: the engine's
-                    // short-circuit. It reports the challenge instead of
-                    // sending the same blocked fingerprint down the HTML
-                    // channel; mirroring that keeps the probe green on
-                    // exactly the edge where the engine errors out.
-                    if body_carries_challenge_markers(&bytes) {
+                    // Not RSS-shaped by the engine's sniff AND carrying a
+                    // challenge marker: the engine's short-circuit. The gate
+                    // reads `looks_like_bing_rss` (`<rss`, or `<item>`+`<link`
+                    // when an intermediary trimmed the XML prologue), NOT the
+                    // stricter success needle above — a body the sniff accepts
+                    // never reaches the engine's challenge check, it parses
+                    // (likely zero items) and falls through to the HTML
+                    // channel, so gating on the needle would short-circuit
+                    // bodies the engine keeps probing. The engine reports the
+                    // challenge instead of sending the same blocked
+                    // fingerprint down the HTML channel; mirroring that keeps
+                    // the probe green on exactly the edge where the engine
+                    // errors out.
+                    if !body_looks_like_bing_rss(&bytes) && body_carries_challenge_markers(&bytes) {
                         return SearchProbe {
                             ok: false,
                             code: "challenge_page",
@@ -5663,9 +5678,10 @@ fn run_bing_probe_at(client: &reqwest::blocking::Client, endpoint: &str) -> Sear
                             verified: VERIFIED_LIVE_PROBE,
                         };
                     }
-                    // An empty-channel RSS feed or an unrelated body without
-                    // challenge markers: fall through to the HTML channel,
-                    // like the engine.
+                    // An empty-channel RSS feed, an unrelated body without
+                    // challenge markers, or any body the engine's sniff
+                    // accepts (`<rss`, or `<item>`+`<link`): fall through to
+                    // the HTML channel, like the engine.
                 }
                 BodyRead::Unreadable | BodyRead::UnreadableTimeout | BodyRead::TooLarge => {}
             }
@@ -5730,18 +5746,38 @@ fn run_bing_probe_at(client: &reqwest::blocking::Client, endpoint: &str) -> Sear
 /// equivalence: the engine's `run_bing_search` dual channel (RSS
 /// `format=rss` first; a valid-but-empty RSS feed, a transport error, a
 /// non-2xx status or a non-RSS body all fall back to the HTML SERP; an
-/// RSS-channel body with no results but a bot-challenge marker short-circuits
-/// into an error instead of falling back) parses actual entries, while this
-/// check only recognizes the fragments. The two lane shapes stay hand-synced
-/// with the engine (`run_bing_search`, `BROWSER_USER_AGENT`,
-/// `BING_ENDPOINT` — see [`BING_SEARCH_ENDPOINT`]): when the engine adds or
-/// changes a result shape, this check must follow.
+/// RSS-channel body its RSS sniff rejects that carries a bot-challenge
+/// marker short-circuits into an error instead of falling back) parses
+/// actual entries, while this check only recognizes the fragments. The two
+/// lane shapes stay hand-synced with the engine (`run_bing_search`,
+/// `BROWSER_USER_AGENT`, `BING_ENDPOINT` — see [`BING_SEARCH_ENDPOINT`]):
+/// when the engine adds or changes a result shape, this check must follow.
 fn body_carries_result_element(bytes: &[u8]) -> bool {
     const RESULT_MARKER: &[u8] = b"<li class=\"b_algo";
     const RSS_ROOT: &[u8] = b"<rss";
     const RSS_ITEM: &[u8] = b"<item>";
     bytes_contain_needle(bytes, RESULT_MARKER)
         || (bytes_contain_needle(bytes, RSS_ROOT) && bytes_contain_needle(bytes, RSS_ITEM))
+}
+
+/// The probe-side counterpart of the engine's `looks_like_bing_rss`
+/// (`CodeWhale/crates/tui/src/tools/web/scrape.rs`): whether a body is the
+/// Bing `format=rss` channel rather than an HTML SERP or a challenge
+/// interstitial — an `<rss` root, or an `<item>`+`<link` pair when the XML
+/// prologue was trimmed by an intermediary (HTML pages carry `<link>` for
+/// stylesheets but never an `<item>` element). This is the CHALLENGE GATE
+/// predicate, not the success needle: the engine consults this sniff before
+/// it will even consider a challenge verdict, so a body it accepts parses
+/// (likely zero items) and falls through to the HTML channel with its
+/// markers unexamined — and so does the probe. The stricter
+/// [`body_carries_result_element`] stays the documented ISOMORPHIC
+/// APPROXIMATION for the success path.
+fn body_looks_like_bing_rss(bytes: &[u8]) -> bool {
+    const RSS_ROOT: &[u8] = b"<rss";
+    const RSS_ITEM: &[u8] = b"<item>";
+    const RSS_LINK: &[u8] = b"<link";
+    bytes_contain_needle(bytes, RSS_ROOT)
+        || (bytes_contain_needle(bytes, RSS_ITEM) && bytes_contain_needle(bytes, RSS_LINK))
 }
 
 /// The shared sliding-window byte needle behind both Bing body checks:
@@ -5761,11 +5797,13 @@ fn bytes_contain_needle(haystack: &[u8], needle: &[u8]) -> bool {
 /// identical to the engine's).
 ///
 /// Like the engine's guard, it is only consulted on a body that produced NO
-/// results — the probe calls it after [`body_carries_result_element`] has
-/// already said "unshaped" — so a result page that happens to quote one of
-/// these words can never fail the probe. Benign challenge-page script asset
-/// names the engine deliberately does NOT match (`PoWChallengeSolver`,
-/// `sj_cook`) stay non-markers here too.
+/// results and that the engine's RSS sniff rejects — the probe calls it
+/// after [`body_carries_result_element`] has said "unshaped" and
+/// [`body_looks_like_bing_rss`] has said "not the RSS channel" — so a
+/// result page that happens to quote one of these words can never fail the
+/// probe. Benign challenge-page script asset names the engine deliberately
+/// does NOT match (`PoWChallengeSolver`, `sj_cook`) stay non-markers here
+/// too.
 fn body_carries_challenge_markers(bytes: &[u8]) -> bool {
     const CHALLENGE_MARKERS: &[&[u8]] = &[
         b"captcha",
@@ -5944,7 +5982,16 @@ mod tests {
     /// passes the same shape check: a minimal RSS 2.0 body with one `<item>`
     /// is result-shaped. An `<rss` root with NO `<item>` — the empty-channel
     /// answer the engine falls back from — and an `<item>` without an
-    /// `<rss` root both stay unshaped: only the conjunction is the RSS lane.
+    /// `<rss` root both stay unshaped HERE: the success needle is the
+    /// stricter ISOMORPHIC APPROXIMATION on purpose.
+    ///
+    /// The challenge gate must NOT reuse that needle: the engine's
+    /// `looks_like_bing_rss` sniff accepts an `<rss` root OR an
+    /// `<item>`+`<link` pair (the prologue-trimmed feed), and a body the
+    /// sniff accepts never reaches the challenge check — it parses (likely
+    /// zero items) and falls through to the HTML channel.
+    /// [`body_looks_like_bing_rss`] pins that predicate: the `<link` half in
+    /// particular is what the old gate (keyed on the success needle) forgot.
     #[test]
     fn bing_shape_check_accepts_the_rss_lane() {
         let rss = b"<rss version=\"2.0\"><channel><item><title>t</title>\
@@ -5956,6 +6003,18 @@ mod tests {
         ));
         // An `<item>` fragment without an `<rss` root is not the RSS lane.
         assert!(!body_carries_result_element(b"<html><item>x</item></html>"));
+        // The ENGINE sniff, by contrast: a prologue-less `<item>`+`<link`
+        // body is RSS-shaped — it must fall through to the HTML channel,
+        // never short-circuit on a marker — while the same body missing the
+        // `<link` half stays unshaped to the sniff too, and an `<rss` root
+        // alone is already shaped regardless of items.
+        assert!(body_looks_like_bing_rss(
+            b"<html><item><link>https://example.com/r</link></item></html>"
+        ));
+        assert!(!body_looks_like_bing_rss(b"<html><item>x</item></html>"));
+        assert!(body_looks_like_bing_rss(
+            b"<rss version=\"2.0\"><channel></channel></rss>"
+        ));
     }
 
     /// Review canary for the hand-sync obligation documented on
@@ -6110,6 +6169,80 @@ mod tests {
             mock.hits_for("/search"),
             0,
             "the challenge short-circuits before the HTML fallback"
+        );
+    }
+
+    /// The engine never judges a challenge on a body its RSS sniff accepts,
+    /// and the probe must not either. A prologue-less `<item>`+`<link` body
+    /// (an intermediary trimmed the XML prologue) is RSS-shaped to
+    /// `looks_like_bing_rss` even though it fails the probe's stricter
+    /// success needle — so a marker in it does NOT short-circuit: the
+    /// probe falls through to the HTML channel like the engine, which
+    /// parses the feed (zero items) and moves on. The old gate keyed on
+    /// the success needle short-circuited this exact body.
+    #[test]
+    fn bing_probe_item_link_body_without_a_prologue_falls_through_like_the_engine() {
+        let client = reqwest::blocking::Client::builder()
+            .build()
+            .expect("client builds");
+        let trimmed_feed = "<html><item><link>https://example.com/r</link>\
+             our systems have detected unusual traffic</item></html>";
+        let mock = spawn_probe_mock(&[
+            ("/search?format=rss", 200, trimmed_feed),
+            ("/search", 200, BING_TEST_HTML_RESULT),
+        ]);
+        // The endpoint carries the same path shape as the pinned production
+        // literal (`https://www.bing.com/search`), so the mock's routes key
+        // on `/search` exactly like the real lane.
+        let endpoint = format!("{}/search", mock.base_url);
+        let probe = run_bing_probe_at(&client, &endpoint);
+        assert!(
+            probe.ok,
+            "a sniff-shaped body must fall through like the engine (code {:?}, detail {:?})",
+            probe.code, probe.detail
+        );
+        assert_eq!(probe.code, "ok");
+        assert_eq!(mock.hits_for("/search?format=rss"), 1);
+        assert_eq!(
+            mock.hits_for("/search"),
+            1,
+            "an `<item>`+`<link` body never short-circuits: the engine sniffs it as RSS"
+        );
+    }
+
+    /// Same alignment, `<rss`-rooted case: an `<rss` envelope with zero
+    /// items is the empty-channel answer the engine falls back from —
+    /// markers in it are unexamined (`looks_like_bing_rss` accepts the
+    /// root alone) — so the probe falls through to a working HTML lane
+    /// instead of reporting the challenge the engine would never report.
+    #[test]
+    fn bing_probe_rss_rooted_challenge_body_falls_through_like_the_engine() {
+        let client = reqwest::blocking::Client::builder()
+            .build()
+            .expect("client builds");
+        let empty_rss_with_marker = "<rss version=\"2.0\"><channel>\
+             <description>unusual traffic from your network</description>\
+             </channel></rss>";
+        let mock = spawn_probe_mock(&[
+            ("/search?format=rss", 200, empty_rss_with_marker),
+            ("/search", 200, BING_TEST_HTML_RESULT),
+        ]);
+        // The endpoint carries the same path shape as the pinned production
+        // literal (`https://www.bing.com/search`), so the mock's routes key
+        // on `/search` exactly like the real lane.
+        let endpoint = format!("{}/search", mock.base_url);
+        let probe = run_bing_probe_at(&client, &endpoint);
+        assert!(
+            probe.ok,
+            "an `<rss`-rooted body must fall through like the engine (code {:?}, detail {:?})",
+            probe.code, probe.detail
+        );
+        assert_eq!(probe.code, "ok");
+        assert_eq!(mock.hits_for("/search?format=rss"), 1);
+        assert_eq!(
+            mock.hits_for("/search"),
+            1,
+            "the sniff accepts an `<rss` root alone: markers stay unexamined"
         );
     }
 
