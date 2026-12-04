@@ -964,6 +964,58 @@ assert.ok(
 );
 assert.match(packageJson.scripts["bundle:nsis"], /tauri\.nsis-stage\.conf\.json/u);
 
+// Repeat-collection cleanup (r8): the long-path collection creates staged
+// trees the old plain Remove-Item could not delete, which left the root
+// behind and made the next collection abort at the fail-closed root-exists
+// check. The cleanup must go through the long-path-aware helper and stay
+// statement-anchored so a comment decoy cannot satisfy the call-site pin.
+assert.match(
+  stageScript,
+  /^[^\r\n#]*Clear-StagingTree -Path \$stagingRoot/mu,
+  "the staging body must clear the root through the long-path-aware helper (statement-anchored: a comment decoy must not satisfy it)",
+);
+assert.ok(
+  !/Remove-Item -LiteralPath \$stagingRoot -Recurse/.test(stageScript),
+  "the staging body must not fall back to the plain Remove-Item cleanup that cannot delete deep staged trees",
+);
+const clearFnStart = stageScript.indexOf("function Clear-StagingTree");
+const importOnlyIndex = stageScript.indexOf("if ($ImportFunctionsOnly) {");
+assert.ok(
+  clearFnStart >= 0 && importOnlyIndex > clearFnStart,
+  "the long-path cleanup helper must exist before the behavior-suite import seam",
+);
+const clearFnBody = stageScript.slice(clearFnStart, importOnlyIndex);
+assert.match(
+  clearFnBody,
+  /ReparsePoint/u,
+  "cleanup must delete reparse-point directories as links without descending into their targets",
+);
+assert.match(
+  clearFnBody,
+  /IsReadOnly = \$false/u,
+  "cleanup must clear the read-only attribute like the old Remove-Item -Force pass did",
+);
+assert.match(
+  clearFnBody,
+  /Sort-Object \{ \$_\.Split\('\\'\)\.Count \} -Descending/u,
+  "cleanup must delete directories deepest-first so a parent never outlives its children",
+);
+assert.match(
+  clearFnBody,
+  /\[System\.IO\.Directory\]::Delete\(\$root, \$false\)/u,
+  "cleanup must remove the staging root itself through the extended-path namespace",
+);
+assert.match(
+  stageScript,
+  /\[switch\]\$ImportFunctionsOnly/u,
+  "the behavior-suite import seam must stay declared on the staging script",
+);
+assert.match(
+  packageJson.scripts["test:nsis-resource-staging"],
+  /windows_nsis_staging_behavior\.ps1/u,
+  "repeat-collection cleanup must keep its functional witness in the shipped-host suite",
+);
+
 if (signScript !== null) {
   assert.doesNotMatch(
     signScript,
