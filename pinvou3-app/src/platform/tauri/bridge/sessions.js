@@ -298,8 +298,7 @@ function rollbackScheduledOpenActivation(snapshot) { return pinvouSharedtauriSes
     const auxPinvouReviews = await loadPinvouReviewsForSession(sid);
     const auxPinvouSceneEvents = await syncPinvouSceneEventsForSession(sid);
     const auxSteeredMessages = await syncSteeredMessagesForSession(sid);
-    let auxTurnTimeline = [];
-    try { auxTurnTimeline = await invoke("get_session_timeline", { sessionId: sid }) || []; } catch { auxTurnTimeline = []; }
+    const auxTurnTimeline = (await invoke("get_session_timeline", { sessionId: sid }).catch(() => [])) || [];
     // 最后一次 await 之后的正式验收：超窗口的旧结果不得落盘或置 loadedFromDisk。
     if (buf.busy || buf.remoteTurnActive) return;
     if (buf.messages.length && savedCount <= buf.messages.length) {
