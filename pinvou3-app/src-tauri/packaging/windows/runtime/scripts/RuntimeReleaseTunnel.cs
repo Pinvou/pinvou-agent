@@ -115,8 +115,47 @@ namespace Pinvou.RuntimeRelease
             // extra bytes fails the transfer like it does on HttpClient.
             builder.Append("Connection: close\r\n");
             builder.Append("\r\n");
-            WriteAscii(targetStream, builder.ToString());
-            string head = ReadHead(targetStream, cancellation);
+            // Round-9 review P2: Connect's cancellation registration has ended
+            // by the time SendRequest runs, and Body.Copy's starts after the
+            // head. The write and the header read below are synchronous: a
+            // target that stalls (or never answers) would park the blocked
+            // read far past the per-hop deadline, because the token check
+            // between bytes cannot fire while no byte arrives. Register the
+            // same managed dispose callback for the whole request/head phase
+            // (the timer thread disposes the transport; a scriptblock must
+            // never run without a runspace): cancellation closes the stream,
+            // which unblocks the parked read immediately.
+            IDisposable guard = targetStream;
+            try
+            {
+                using (cancellation.Register(delegate
+                {
+                    try { guard.Dispose(); }
+                    catch { /* Cancellation remains a failure even if close fails. */ }
+                }))
+                {
+                    WriteAscii(targetStream, builder.ToString());
+                    string head = ReadHead(targetStream, cancellation);
+                    return ParseResponseHead(head);
+                }
+            }
+            catch (ObjectDisposedException)
+            {
+                // The disposal above (or a hop-boundary dispose) closed the
+                // transport mid-read: report cancellation when the token
+                // fired, and rethrow the disposal failure otherwise.
+                cancellation.ThrowIfCancellationRequested();
+                throw;
+            }
+            catch (IOException)
+            {
+                cancellation.ThrowIfCancellationRequested();
+                throw;
+            }
+        }
+
+        private int ParseResponseHead(string head)
+        {
             string[] lines = head.Split('\n');
             Headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             ContentLength = null;

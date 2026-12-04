@@ -82,16 +82,27 @@ function Get-RuntimeReleaseProxy {
 
 function New-RuntimeReleaseHttpClient {
   # The proxy is resolved once per download and handed in, so the redirect
-  # loop can re-evaluate the bypass list per hop: a bypassed target must
-  # connect directly (pass -Proxy $null for that hop), and an http-scheme
-  # proxy rides the same handler it always has.
-  param($Proxy)
+  # loop can re-evaluate the bypass list per hop. Three modes (round-9
+  # review P2): -Proxy set rides the explicit WebProxy; -Direct marks an
+  # explicit NO_PROXY bypass and must turn UseProxy OFF — Proxy=$null alone
+  # leaves the handler's default UseProxy=$true, which hands the hop to the
+  # process/system default proxy (the old explicit WebProxy carried its own
+  # bypass decision; a null proxy does not); with no environment override at
+  # all neither switch is set and the handler keeps its system defaults.
+  param(
+    $Proxy,
+    [switch]$Direct
+  )
   Add-Type -AssemblyName System.Net.Http
   $handler = New-Object System.Net.Http.HttpClientHandler
   $handler.AllowAutoRedirect = $false
   # .NET Framework does not consume HTTPS_PROXY automatically, unlike the
   # existing Git/Node download tools. Preserve the Runner's explicit routing.
-  if ($null -ne $Proxy) { $handler.Proxy = $Proxy; $handler.UseProxy = $true }
+  if ($Direct) {
+    $handler.UseProxy = $false
+  } elseif ($null -ne $Proxy) {
+    $handler.Proxy = $Proxy; $handler.UseProxy = $true
+  }
   $client = New-Object System.Net.Http.HttpClient($handler)
   # Single-attempt, no resume: each redirect hop and its body copy share one
   # 10-minute budget (Write-RuntimeReleaseDownload's $deadline), and any
@@ -136,7 +147,7 @@ function Write-RuntimeReleaseDownload {
           $tunnel = Connect-RuntimeReleaseTunnel -Proxy $proxy -Target $Uri -Cancellation $deadline.Token
           $status = $tunnel.SendRequest($Uri, 'pinvou-windows-runtime/1', $deadline.Token)
         } else {
-          $client = New-RuntimeReleaseHttpClient -Proxy $(if ($null -ne $proxy -and -not $bypassed) { $proxy } else { $null })
+          $client = New-RuntimeReleaseHttpClient -Proxy $(if ($null -ne $proxy -and -not $bypassed) { $proxy } else { $null }) -Direct:($null -ne $proxy -and $bypassed)
           $response = $client.GetAsync($Uri, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead, $deadline.Token).GetAwaiter().GetResult()
           $status = [int]$response.StatusCode
         }
