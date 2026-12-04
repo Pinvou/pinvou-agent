@@ -81,13 +81,17 @@ function Get-RuntimeReleaseProxy {
 }
 
 function New-RuntimeReleaseHttpClient {
+  # The proxy is resolved once per download and handed in, so the redirect
+  # loop can re-evaluate the bypass list per hop: a bypassed target must
+  # connect directly (pass -Proxy $null for that hop), and an http-scheme
+  # proxy rides the same handler it always has.
+  param($Proxy)
   Add-Type -AssemblyName System.Net.Http
   $handler = New-Object System.Net.Http.HttpClientHandler
   $handler.AllowAutoRedirect = $false
   # .NET Framework does not consume HTTPS_PROXY automatically, unlike the
   # existing Git/Node download tools. Preserve the Runner's explicit routing.
-  $proxy = Get-RuntimeReleaseProxy
-  if ($null -ne $proxy) { $handler.Proxy = $proxy; $handler.UseProxy = $true }
+  if ($null -ne $Proxy) { $handler.Proxy = $Proxy; $handler.UseProxy = $true }
   $client = New-Object System.Net.Http.HttpClient($handler)
   # Single-attempt, no resume: each redirect hop and its body copy share one
   # 10-minute budget (Write-RuntimeReleaseDownload's $deadline), and any
@@ -107,48 +111,125 @@ function Write-RuntimeReleaseDownload {
   if (-not ('Pinvou.RuntimeRelease.Body' -as [type])) {
     Add-Type -Path (Join-Path $PSScriptRoot 'RuntimeReleaseBody.cs')
   }
-  $client = New-RuntimeReleaseHttpClient
+  if (-not ('Pinvou.RuntimeRelease.Tunnel' -as [type])) {
+    Add-Type -Path (Join-Path $PSScriptRoot 'RuntimeReleaseTunnel.cs')
+  }
+  $proxy = Get-RuntimeReleaseProxy
   $previousTls = [Net.ServicePointManager]::SecurityProtocol
   [Net.ServicePointManager]::SecurityProtocol = $previousTls -bor [Net.SecurityProtocolType]::Tls12
   try {
     for ($redirect = 0; $redirect -le 5; $redirect++) {
       Assert-RuntimeReleaseUri -Uri $Uri
       # Preserve the existing per-hop budget, extending it through the body.
-      $deadline = [Threading.CancellationTokenSource]::new($client.Timeout)
+      $deadline = [Threading.CancellationTokenSource]::new([TimeSpan]::FromMinutes(10))
+      # The transport is re-selected on every hop: a redirect may move the
+      # target between hosts whose NO_PROXY verdicts differ, and the tunnel
+      # branch itself exists because a TLS-to-proxy HTTPS_PROXY address fails
+      # at request time on the HttpClient branch (.NET Framework hosts).
+      $bypassed = Test-RuntimeReleaseProxyBypass -Proxy $proxy -Uri $Uri
+      $tunnel = $null
       $response = $null
+      $client = $null
+      $status = $null
       try {
-        $response = $client.GetAsync($Uri, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead, $deadline.Token).GetAwaiter().GetResult()
-        $status = [int]$response.StatusCode
+        if ($null -ne $proxy -and -not $bypassed -and [string]$proxy.Address.Scheme -ceq 'https') {
+          $tunnel = Connect-RuntimeReleaseTunnel -Proxy $proxy -Target $Uri -Cancellation $deadline.Token
+          $status = $tunnel.SendRequest($Uri, 'pinvou-windows-runtime/1', $deadline.Token)
+        } else {
+          $client = New-RuntimeReleaseHttpClient -Proxy $(if ($null -ne $proxy -and -not $bypassed) { $proxy } else { $null })
+          $response = $client.GetAsync($Uri, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead, $deadline.Token).GetAwaiter().GetResult()
+          $status = [int]$response.StatusCode
+        }
         if ($status -in @(301, 302, 303, 307, 308)) {
-          if ($null -eq $response.Headers.Location) { throw 'Runtime asset redirect has no location.' }
-          $Uri = [Uri]::new($Uri, $response.Headers.Location)
+          $location = if ($null -ne $tunnel) { [string]$tunnel.Headers['Location'] } else { [string]$response.Headers.Location }
+          if (-not $location) { throw 'Runtime asset redirect has no location.' }
+          $Uri = [Uri]::new($Uri, $location)
           continue
         }
         if ($status -ne 200) { throw "Runtime Release download failed with HTTP $status for $Uri." }
-        $length = $response.Content.Headers.ContentLength
+        $length = if ($null -ne $tunnel) { $tunnel.ContentLength } else { $response.Content.Headers.ContentLength }
         if ($null -ne $length -and $length -ne $ExpectedBytes) { throw 'Runtime Release Content-Length differs from the locked size.' }
-        $pendingStream = $response.Content.ReadAsStreamAsync()
-        $pendingStream.Wait($deadline.Token)
-        $body = $pendingStream.GetAwaiter().GetResult()
+        $body = $null
+        if ($null -ne $tunnel) {
+          $body = $tunnel.BodyStream
+        } else {
+          $pendingStream = $response.Content.ReadAsStreamAsync()
+          $pendingStream.Wait($deadline.Token)
+          $body = $pendingStream.GetAwaiter().GetResult()
+        }
         $output = $null
         try {
           $output = [IO.File]::Open($Destination, [IO.FileMode]::CreateNew)
           [Pinvou.RuntimeRelease.Body]::Copy($body, $output, $ExpectedBytes, $deadline.Token)
         } finally {
           if ($null -ne $output) { $output.Dispose() }
-          $body.Dispose()
+          # The tunnel owns and disposes its stream in the hop's finally.
+          if ($null -eq $tunnel) { $body.Dispose() }
         }
         return
       } finally {
+        if ($null -ne $tunnel) { $tunnel.Dispose() }
         if ($null -ne $response) { $response.Dispose() }
+        if ($null -ne $client) { $client.Dispose() }
         $deadline.Dispose()
       }
     }
     throw 'Too many redirects downloading the pinned runtime Release asset.'
   } finally {
     [Net.ServicePointManager]::SecurityProtocol = $previousTls
-    $client.Dispose()
   }
+}
+
+function Test-RuntimeReleaseProxyBypass {
+  # Manual-tunnel mirror of the WebProxy bypass semantics: the request
+  # authority "<scheme>://<host>[:<port>]" (port omitted on the scheme
+  # default) is matched against every pattern in the bypass list built by
+  # Get-RuntimeReleaseProxy. A matched pattern (or the '*' catch-all) means
+  # the target connects directly and never sees the tunnel.
+  param($Proxy, [Uri]$Uri)
+  if ($null -eq $Proxy) { return $false }
+  $authority = '{0}://{1}' -f $Uri.Scheme, $Uri.Host
+  if (-not $Uri.IsDefaultPort) { $authority += ':' + $Uri.Port }
+  foreach ($pattern in @($Proxy.BypassList)) {
+    if ($null -eq $pattern -or -not $pattern) { continue }
+    if ($authority -match $pattern) { return $true }
+  }
+  return $false
+}
+
+function Connect-RuntimeReleaseTunnel {
+  # Bridges the resolved proxy to the TLS-to-proxy CONNECT tunnel. .NET
+  # Framework's ServicePointManager rejects https-scheme proxies outright
+  # ("does not support proxies with the https scheme"), so a hop whose proxy
+  # address is https cannot ride the HttpClient branch; this wrapper carries
+  # the proxy endpoint and its decoded Basic credentials into
+  # Pinvou.RuntimeRelease.Tunnel. The shipped path passes no certificate
+  # validation callbacks: the proxy and target certificates are validated by
+  # the SslStream defaults (chain + name) exactly like the HttpClient branch.
+  # The callback parameters exist only for the transport behavior fixture,
+  # which must trust its own throwaway certificate.
+  param(
+    $Proxy, [Uri]$Target, $Cancellation,
+    $ProxyCertificateValidation = $null,
+    $TargetCertificateValidation = $null
+  )
+  if (-not ('Pinvou.RuntimeRelease.Tunnel' -as [type])) {
+    Add-Type -Path (Join-Path $PSScriptRoot 'RuntimeReleaseTunnel.cs')
+  }
+  $credentials = $Proxy.Credentials -as [Net.NetworkCredential]
+  $userName = $null
+  $secret = $null
+  if ($null -ne $credentials) { $userName = $credentials.UserName; $secret = $credentials.Password }
+  $targetPort = if ($Target.IsDefaultPort) {
+    if ([string]$Target.Scheme -ceq 'https') { 443 } else { 80 }
+  } else {
+    $Target.Port
+  }
+  return [Pinvou.RuntimeRelease.Tunnel]::Connect(
+    [string]$Proxy.Address.Host, [int]$Proxy.Address.Port,
+    [string]$Target.Host, [int]$targetPort,
+    $userName, $secret, $Cancellation,
+    $ProxyCertificateValidation, $TargetCertificateValidation)
 }
 
 function Get-RuntimeReleaseChildPath {
