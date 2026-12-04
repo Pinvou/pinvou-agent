@@ -471,6 +471,32 @@ assert.equal(
   false,
   "build must remain responsible for runtime validation and staging",
 );
+// The detector must trip on the real package.json argv, not just this
+// test's hand-built spelling: a suffix constant drifting away from the
+// bundling script would silently downgrade every real bundle:nsis run
+// to the legacy re-staging path.
+const bundleNsisScript = JSON.parse(
+  fs.readFileSync(path.join(__dirname, "..", "package.json"), "utf8"),
+).scripts["bundle:nsis"];
+const bundleNsisArgv = bundleNsisScript
+  .split("&&")
+  .map((segment) => segment.trim())
+  .filter((segment) => segment.startsWith("node scripts/tauri/build.js "))
+  .map((segment) => segment.slice("node scripts/tauri/build.js ".length).split(/\s+/u))
+  .flat();
+assert.equal(
+  usesValidatedNsisStaging(bundleNsisArgv),
+  true,
+  "the real bundle:nsis script argv must trip the validated-staging gate",
+);
+// Fail-open boundary: a config path merely containing the staging suffix
+// (not ending with it) must keep the legacy path, so a widened includes()
+// match cannot skip runtime validation.
+assert.equal(
+  usesValidatedNsisStaging(["bundle", "--config", `${validatedNsisOverlay}.bak`]),
+  false,
+  "a config path containing but not ending with the staging suffix must not trip the gate",
+);
 const windowsCodexArgs = prepareTauriArgs(
   ["build", "-c", explicitOverlay],
   {
