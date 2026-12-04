@@ -18,6 +18,11 @@ pub fn open_target(target: impl AsRef<OsStr>, label: &str) -> Result<(), String>
         return Err(format!("系统打开失败({label}): invalid target"));
     }
     target.push(0);
+    // ShellExecuteW can delegate to COM-activated shell extensions, and the
+    // Win32 contract requires COM initialized on the calling thread first
+    // (round-5 review M-B). Most callers are async Tauri commands running on
+    // tokio worker threads that never touch COM, so initialize it here.
+    let must_release = ensure_shell_com_initialized();
     // A null operation preserves the registered default verb (which need not
     // be "open"). Parameters stay null: the entire URL/path is one target,
     // never a command line interpreted by a shell.
@@ -34,11 +39,52 @@ pub fn open_target(target: impl AsRef<OsStr>, label: &str) -> Result<(), String>
             SW_SHOWNORMAL,
         ) as isize
     };
+    if must_release {
+        release_shell_com();
+    }
     if result <= 32 {
         return Err(format!("系统打开失败({label}): ShellExecuteW ({result})"));
     }
     Ok(())
 }
+
+/// Returns `true` when this call created or joined the apartment and the
+/// caller must pair a [`release_shell_com`] afterwards.
+#[cfg(not(test))]
+fn ensure_shell_com_initialized() -> bool {
+    use windows_sys::Win32::System::Com::{
+        COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx,
+    };
+    // Initialize STA (the documented safe form for ShellExecute). A thread
+    // that already joined an apartment reports S_FALSE (ref-counted — pair a
+    // release) or RPC_E_CHANGED_MODE (MTA — COM is up; leave the teardown to
+    // that apartment's owner).
+    let hr = unsafe {
+        CoInitializeEx(
+            std::ptr::null(),
+            (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
+        )
+    };
+    hr == 0 /* S_OK */ || hr == 1 /* S_FALSE */
+}
+
+/// Releases the COM apartment joined by a `true` return of
+/// [`ensure_shell_com_initialized`].
+#[cfg(not(test))]
+fn release_shell_com() {
+    use windows_sys::Win32::System::Com::CoUninitialize;
+    // SAFETY: pairs the successful CoInitializeEx above on the same thread.
+    unsafe { CoUninitialize() };
+}
+
+#[cfg(test)]
+fn ensure_shell_com_initialized() -> bool {
+    MOCK.with(|state| state.borrow_mut().com_initialized = true);
+    false
+}
+
+#[cfg(test)]
+fn release_shell_com() {}
 
 #[cfg(test)]
 mod tests {
@@ -63,6 +109,7 @@ mod tests {
         active: bool,
         result: isize,
         calls: Vec<Call>,
+        com_initialized: bool,
     }
 
     thread_local! {
@@ -78,6 +125,7 @@ mod tests {
                     active: true,
                     result,
                     calls: Vec::new(),
+                    com_initialized: false,
                 })
             }))
         }
@@ -146,12 +194,15 @@ mod tests {
         }
     }
 
-    fn invoke(target: &OsStr, result: isize) -> (Result<(), String>, Vec<Call>) {
+    fn invoke(target: &OsStr, result: isize) -> (Result<(), String>, Vec<Call>, bool) {
         let guard = MockGuard::new(result);
         let outcome = open_target(target, "test-label");
-        let calls = MOCK.with(|state| std::mem::take(&mut state.borrow_mut().calls));
+        let (calls, com_initialized) = MOCK.with(|state| {
+            let mut state = state.borrow_mut();
+            (std::mem::take(&mut state.calls), state.com_initialized)
+        });
         drop(guard);
-        (outcome, calls)
+        (outcome, calls, com_initialized)
     }
 
     #[test]
@@ -162,12 +213,16 @@ mod tests {
             r"C:\Some Folder\报告, [1].pdf",
             r"C:\Some Folder\资料",
         ] {
-            let (outcome, calls) = invoke(OsStr::new(target), 33);
+            let (outcome, calls, com_initialized) = invoke(OsStr::new(target), 33);
             outcome.unwrap();
             assert_eq!(
                 calls.len(),
                 1,
                 "public entry must dispatch to the native API"
+            );
+            assert!(
+                com_initialized,
+                "the native dispatch must be preceded by COM initialization"
             );
             let call = &calls[0];
             assert!(call.owner_is_null);
@@ -183,9 +238,13 @@ mod tests {
     fn public_opener_reports_native_errors_without_disclosing_target() {
         let target = OsStr::new("https://example.invalid/#ticket=synthetic-private-value");
         for code in [0, 2, 5, 26, 27, 28, 29, 30, 31, 32] {
-            let (outcome, calls) = invoke(target, code);
+            let (outcome, calls, com_initialized) = invoke(target, code);
             let error = outcome.unwrap_err();
             assert_eq!(calls.len(), 1);
+            assert!(
+                com_initialized,
+                "a dispatch attempt still initializes COM first"
+            );
             assert!(error.contains("test-label"));
             assert!(error.contains(&format!("({code})")));
             assert!(!error.contains("example.invalid"));
@@ -197,9 +256,13 @@ mod tests {
     #[test]
     fn public_opener_rejects_empty_or_nul_targets_without_native_dispatch() {
         for target in ["", "https://example.invalid/\0another-target"] {
-            let (outcome, calls) = invoke(OsStr::new(target), 33);
+            let (outcome, calls, com_initialized) = invoke(target, 33);
             let error = outcome.unwrap_err();
             assert!(calls.is_empty());
+            assert!(
+                !com_initialized,
+                "a rejected target must not touch COM at all"
+            );
             assert!(error.contains("invalid target"));
             assert!(!error.contains("example.invalid"));
         }
