@@ -5710,9 +5710,7 @@ fn run_bing_probe_at(client: &reqwest::blocking::Client, endpoint: &str) -> Sear
             let body = if status.is_success() {
                 match read_body_capped(response, PROBE_BODY_CAP_BYTES) {
                     BodyRead::Bytes(bytes) => Some(bytes),
-                    BodyRead::Unreadable | BodyRead::UnreadableTimeout | BodyRead::TooLarge => {
-                        None
-                    }
+                    BodyRead::Unreadable | BodyRead::UnreadableTimeout | BodyRead::TooLarge => None,
                 }
             } else {
                 None
