@@ -203,84 +203,97 @@ class EvaluationOracleTests(unittest.TestCase):
 
 
 class OutputLockTests(unittest.TestCase):
-    def test_live_holder_blocks_and_stale_pid_and_garbage_are_handled(self):
+    def test_live_holder_blocks_and_dead_holder_lock_is_taken_over(self):
+        # round-4 评审：所有权由内核 flock 仲裁。存活持有者（本进程另一
+        # fd）→ 拒绝；释放后署名文件常驻（release 不 unlink：解锁后
+        # unlink 会把锁劈成两个 inode，等待者与后来者各持一把）；伪死
+        # PID 署名 + 无 flock 持有者 → 内核锁空闲，瞬间接管并改写署名。
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "out"
             output.mkdir()
-            probe = subprocess.Popen([sys.executable, "-c", "pass"])
-            probe.wait()
-            live_pid = probe.pid  # 已退出的真实 PID
             lock = suite.acquire_output_lock(output)
             self.assertEqual(lock, output / "run.lock")
             self.assertIn(str(os.getpid()), lock.read_text())
             # 存活持有者（本进程）→ 第二实例被拒
             with self.assertRaisesRegex(RuntimeError, "another evaluation run holds"):
                 suite.acquire_output_lock(output)
-            # 崩溃残留（PID 已死）→ 接管
-            lock.write_text(f"{live_pid}:0\n")
+            suite.release_output_lock(lock)
+            self.assertTrue((output / "run.lock").exists())
+            # 崩溃残留（flock 已随进程退出释放）→ 接管
+            lock.write_text("4194304:0\n")
             stolen = suite.acquire_output_lock(output)
             self.assertIn(str(os.getpid()), stolen.read_text())
-            # 无法解析的锁内容 → 响亮拒绝而非静默接管
-            lock.write_text("not-a-pid\n")
-            with self.assertRaisesRegex(RuntimeError, "unreadable run lock"):
-                suite.acquire_output_lock(output)
-            # 释放只删除仍署名当前进程的锁：内容被覆写成未知署名后 release
-            # 不误删（评审 P2 双持最后一环），残留需人工显式清理
             suite.release_output_lock(stolen)
-            self.assertTrue((output / "run.lock").exists())
-            (output / "run.lock").unlink()
-            # 正常释放后可立即重新获取
-            suite.acquire_output_lock(output)
-            suite.release_output_lock(output / "run.lock")
 
-    def test_takeover_does_not_delete_a_sibling_fresh_lock(self):
-        # 评审 P2 双持：死 PID 残锁 + 并发接管者。模拟兄弟进程在本进程
-        # 完成探活与身份复核之间删除旧锁并创建自己的新锁（存活 PID）——
-        # 无身份校验的 unlink 会删掉对方的新锁、双方各持一把、各 finally
-        # 再互删。身份校验后本进程必须放弃接管并把控制权交还存活持有者。
+    def test_live_holder_with_stale_signature_is_never_stolen_from(self):
+        # round-4 评审双持根窗口：签名探活把存活持有者误判为死时，unlink
+        # 接管会删掉对方的锁并与之双持（确定性复现过）。flock 在内核仲裁：
+        # 签名说什么都没用，存活持有者必须被拒绝；持有者退出后同一把锁
+        # 立即可接管。
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "out"
             output.mkdir()
-            probe = subprocess.Popen([sys.executable, "-c", "pass"])
-            probe.wait()
-            dead_pid = probe.pid
             stale = output / "run.lock"
-            stale.write_text(f"{dead_pid}:0\n")
-            real_kill = os.kill
+            holder_code = (
+                "import fcntl, sys, time\n"
+                "f = open(sys.argv[1], 'a+')\n"
+                "for _ in range(250):\n"
+                "    try:\n"
+                "        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+                "        break\n"
+                "    except BlockingIOError:\n"
+                "        time.sleep(0.02)\n"
+                "else:\n"
+                "    sys.exit(3)\n"
+                "f.seek(0); f.truncate(); f.write('4194304:0\\n'); f.flush()\n"
+                "time.sleep(30)\n"
+            )
+            holder = subprocess.Popen([sys.executable, "-c", holder_code, str(stale)])
+            import fcntl
 
-            def kill_with_sibling_takeover(pid, signal):
-                try:
-                    real_kill(pid, signal)  # 死 PID → ProcessLookupError
-                finally:
-                    # 兄弟接管者恰在此探活窗口完成：删旧锁、另建带存活 PID
-                    # 的新锁（unlink+create 才会更换 inode，截断复写不会）
-                    stale.unlink()
-                    stale.write_text(f"{os.getpid()}:{int(time.time())}\n")
-
-            with patch.object(suite.os, "kill", kill_with_sibling_takeover):
-                with self.assertRaisesRegex(RuntimeError, "another evaluation run holds"):
+            try:
+                # 等 flock 真正被持有：探针每拿到锁立即释放（持有者也在
+                # 竞争），直到被持有者挡住（BlockingIOError）为止
+                probe_fd = os.open(stale, os.O_RDWR | os.O_CREAT, 0o600)
+                armed = False
+                for _ in range(100):
+                    try:
+                        fcntl.flock(probe_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        fcntl.flock(probe_fd, fcntl.LOCK_UN)
+                        time.sleep(0.02)
+                    except BlockingIOError:
+                        armed = True
+                        break
+                os.close(probe_fd)
+                self.assertTrue(armed, "holder never armed its flock")
+                # 签名是死 PID，但持有者活着 → 必须拒绝（flock 仲裁，
+                # 签名探活不得接管）
+                with self.assertRaisesRegex(
+                    RuntimeError, "another evaluation run holds"
+                ):
                     suite.acquire_output_lock(output)
-            # 兄弟的新锁必须原样保留（未被本进程的接管路径删除）
-            self.assertIn(str(os.getpid()), stale.read_text())
+            finally:
+                holder.kill()
+                holder.wait()
+            # 持有者退出 → 内核释放 → 接管
+            taken = suite.acquire_output_lock(output)
+            self.assertIn(str(os.getpid()), taken.read_text())
+            suite.release_output_lock(taken)
 
-    def test_acquired_lock_abandoned_when_path_swapped_during_write(self):
-        # 评审 P2 双持最后一道闸：O_EXCL 获锁写入后，路径若已指向他人
-        # 新锁（被并发接管者顶替），必须放弃这把锁重试而非双持。
+    def test_no_fcntl_platform_fails_closed_without_takeover(self):
+        # 无 flock 平台（Windows 开发机）：存在即拒绝的失败关闭形态，
+        # 不接管、也不假装并发窗口已关闭（round-4 评审）。
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "out"
             output.mkdir()
-            real_identity = suite._lock_identity
-            swapped = {"armed": True}
-
-            def identity_that_swaps_once(path):
-                if swapped["armed"] and path.name == "run.lock":
-                    swapped["armed"] = False
-                    return (-1, -1)  # 模拟路径已被他人顶替
-                return real_identity(path)
-
-            with patch.object(suite, "_lock_identity", identity_that_swaps_once):
-                with self.assertRaisesRegex(RuntimeError, "another evaluation run holds"):
+            with patch.object(suite, "fcntl", None, create=True):
+                lock = suite.acquire_output_lock(output)
+                self.assertIn(str(os.getpid()), lock.read_text())
+                with self.assertRaisesRegex(RuntimeError, "no flock on this platform"):
                     suite.acquire_output_lock(output)
+                # 未登记 fd 的 release 是无操作，不误删
+                suite.release_output_lock(lock)
+                self.assertTrue(lock.exists())
 
     def test_suite_run_releases_lock_even_when_manifest_check_raises(self):
         # 同进程二连跑：第一次正常退出释放锁；第二次 manifest 等值检查抛
@@ -300,13 +313,16 @@ class OutputLockTests(unittest.TestCase):
             with patch.object(suite.subprocess, "run", return_value=result), \
                     contextlib.redirect_stdout(io.StringIO()):
                 suite.run(args)
-            self.assertFalse((root / "output" / "run.lock").exists())
+            # 署名文件常驻（release 只解锁不 unlink）；锁必须已可重新获取
+            self.assertTrue((root / "output" / "run.lock").exists())
             manifest = json.loads((root / "output" / "manifest.json").read_text())
             manifest["grader_revision"] = "different source revision"
             (root / "output" / "manifest.json").write_text(json.dumps(manifest))
             with self.assertRaisesRegex(ValueError, "same frozen binary, suite"):
                 suite.run(args)
-            self.assertFalse((root / "output" / "run.lock").exists())
+            self.assertTrue((root / "output" / "run.lock").exists())
+            relock = suite.acquire_output_lock(root / "output")
+            suite.release_output_lock(relock)
 
 
 class CheckCodeZeroTests(unittest.TestCase):
