@@ -932,9 +932,18 @@ mod tests {
             cells.next_formula().unwrap().unwrap().get_position(),
             (0, 0)
         );
-        assert_eq!(
-            cells.next_formula().unwrap().unwrap().get_position(),
-            (4_294_967_294, 16_383)
+        // calamine 0.39(RUSTSEC-2026-0628)取出 A1 公式后,在真实行号越界处
+        // 以 RowNumberOverflow 拒读余下行(0.38 尚能取出对角格)。三种恶意
+        // .rels 变体下失败点一致,证明变体没有改变读取器解析的工作簿,
+        // 守卫与读取器的镜像关系保持成立;值路径的整表拒读契约由
+        // ingest_office 的 overflow_row_sheet_is_skipped_without_panic 固定。
+        let error = cells
+            .next_formula()
+            .expect_err("0.39 应以行号溢出拒读余下内容")
+            .to_string();
+        assert!(
+            error.contains("row number overflow"),
+            "unexpected reader error: {error}"
         );
     }
 
