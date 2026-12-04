@@ -3028,15 +3028,21 @@ class CiGatePolicyTests(unittest.TestCase):
                 _dorny_filter_group(changes, group),
                 f"the {group} filter must route scripts/ci-memory-setup.sh",
             )
-        # (2) the lockfile registry guard is executed by the rust-test leg
-        # and its behavior regression suite by fast-gate's unconditional
-        # unittest discover (which invokes the guard as a subprocess); both
-        # route to rust_full so a change confined to either runs that leg
-        # pre-merge. r2 review minor: also pin the guard step's PRESENCE in
-        # the rust-test job — nothing else fails if the step is deleted.
+        # (2) the lockfile registry guard is executed by the rust-test leg, so
+        # the script itself routes to rust_full; its behavior regression suite
+        # is NOT routed — rust-test never executes that unittest module
+        # (fast-gate's unconditional `unittest discover` does), and a route
+        # would re-trigger this leg's full compile for no behavioral delta
+        # (round-4 review). r2 review minor: also pin the guard step's
+        # PRESENCE in the rust-test job — nothing else fails if the step is
+        # deleted.
         rust_full_filter = _dorny_filter_group(changes, "rust_full")
         self.assertIn("scripts/test-registry-guard.py", rust_full_filter)
-        self.assertIn("scripts/tests/test_registry_guard.py", rust_full_filter)
+        self.assertNotIn(
+            "scripts/tests/test_registry_guard.py",
+            rust_full_filter,
+            "the suite file is fast-gate-only; routing it re-runs rust-test for nothing",
+        )
         self.assertIn(
             "python3 scripts/test-registry-guard.py",
             _extract_job_block(self.pr_workflow, "rust-test"),
