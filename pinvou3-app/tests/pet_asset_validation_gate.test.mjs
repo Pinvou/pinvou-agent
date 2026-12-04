@@ -16,7 +16,11 @@
 // deleted checks. Wiring a second seam for them is a deliberate follow-up.
 // Within the pet.json family the fixtures cover the displayName leg; the
 // id/description/spriteVersionNumber/spritesheetPath/parse-failure legs and
-// the `--release` mode legs remain unpinned.
+// the `--release` mode legs remain unpinned. The scan's exemption of any
+// file named cover.webp outside a registered cover slot (and of all
+// non-.webp files) is also unpinned: only the exact .webp set comparison is
+// gated, so a stray `newpet/cover.webp` rides through ungated (no consumer
+// globs the tree; pet-registry.js imports exact paths).
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -133,4 +137,17 @@ test('an unregistered stray atlas must fail the gate scan', (t) => {
   assert.equal(result.status, 1, 'a stray atlas file must fail closed');
   assert.match(result.stderr, /unregistered atlas files found or registered atlases missing/);
   assert.match(result.stderr, /lingling\/stray-atlas\.webp/);
+});
+
+test('a deleted registered atlas must fail the gate scan', (t) => {
+  // The exact-set comparison has two legs (stray files found / registered
+  // files missing); only the stray leg was exercised above. Deleting a
+  // registered atlas exercises the missing leg, so relaxing the comparison
+  // to a subset check turns this fixture red.
+  const { assetRoot } = stageAssetTree(t);
+  fs.rmSync(path.join(assetRoot, 'langlang', 'spritesheet.webp'));
+  const result = runValidator(assetRoot);
+  assert.equal(result.status, 1, 'a missing registered atlas must fail closed');
+  assert.match(result.stderr, /unregistered atlas files found or registered atlases missing/);
+  assert.match(result.stderr, /langlang\/spritesheet\.webp/);
 });
