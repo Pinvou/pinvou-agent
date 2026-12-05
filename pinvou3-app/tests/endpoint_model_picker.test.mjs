@@ -28,6 +28,7 @@ vm.runInContext(
   `this.formatTokensCount = formatTokensCount;\n` +
   `this.factSourceLabelKey = factSourceLabelKey;\n` +
   `this.modelDuplicationKey = modelDuplicationKey;\n` +
+  `this.effectiveRouteKey = effectiveRouteKey;\n` +
   `this.savedModelKeys = savedModelKeys;\n` +
   `this.normalizeDiscoveredRows = normalizeDiscoveredRows;\n` +
   `this.filterModelRows = filterModelRows;\n` +
@@ -40,7 +41,11 @@ vm.runInContext(
 const {
   formatTokensCount,
   factSourceLabelKey,
+  exactModelKey,
+  keysHit,
   modelDuplicationKey,
+  modelDuplicationKeys,
+  effectiveRouteKey,
   savedModelKeys,
   normalizeDiscoveredRows,
   filterModelRows,
@@ -92,17 +97,132 @@ test('factSourceLabelKey maps endpoint/catalog, rejects unknown', () => {
 });
 
 // --- modelDuplicationKey / savedModelKeys(model id + base_url 去重键) ---
-test('modelDuplicationKey is id-case-insensitive and trailing-slash-insensitive', () => {
-  assert.equal(modelDuplicationKey('GLM-5', 'https://api.example.com/v1'), modelDuplicationKey('glm-5', 'https://api.example.com/v1/'));
+test('modelDuplicationKey folds id case for the local family only, trailing-slash-insensitive', () => {
+  // round-34 review P2: id-case folding is scoped to the local family —
+  // exact-match custom gateways register `Foo`/`foo` as distinct ids, so
+  // the case fold below pins local_vllm; custom stays exact (see the
+  // scoped-fold test's case pins).
+  assert.equal(modelDuplicationKey('GLM-5', 'https://api.example.com/v1', '', 'local_vllm'), modelDuplicationKey('glm-5', 'https://api.example.com/v1/', '', 'local_vllm'));
+  assert.notEqual(modelDuplicationKey('GLM-5', 'https://api.example.com/v1', '', 'openai_compatible'), modelDuplicationKey('glm-5', 'https://api.example.com/v1/', '', 'openai_compatible'));
   assert.notEqual(modelDuplicationKey('glm-5', 'https://a.com/v1'), modelDuplicationKey('glm-5', 'https://b.com/v1'));
   assert.notEqual(modelDuplicationKey('glm-5', 'https://a.com/v1'), modelDuplicationKey('glm-6', 'https://a.com/v1'));
 });
-test('modelDuplicationKey folds base URL case too (round-1 review minor)', () => {
+test('modelDuplicationKey folds scheme+authority case, keeps path case (r7 review P2)', () => {
+  // scheme+host 大小写折叠(DNS 不区分大小写);路径段保持原大小写
+  // (RFC 3986 §3.3:路径区分大小写——网关路径段可能是租户/资源 id,
+  // 折叠会把两个不同端点并成一个身份)。
   assert.equal(modelDuplicationKey('glm-5', 'HTTPS://API.Example.COM/v1'), modelDuplicationKey('glm-5', 'https://api.example.com/v1'));
-  assert.equal(modelDuplicationKey('glm-5', 'https://a.com/V1/'), modelDuplicationKey('glm-5', 'https://a.com/v1'));
+  assert.equal(modelDuplicationKey('glm-5', 'https://GW.test/v1/TenantA'), modelDuplicationKey('glm-5', 'https://gw.test/v1/TenantA'));
+  assert.notEqual(modelDuplicationKey('glm-5', 'https://a.com/V1/'), modelDuplicationKey('glm-5', 'https://a.com/v1'));
+  assert.notEqual(modelDuplicationKey('glm-5', 'https://gw.test/v1/TenantA'), modelDuplicationKey('glm-5', 'https://gw.test/v1/tenanta'));
   // 大小写折叠不得吞掉真正不同的端点。
   assert.notEqual(modelDuplicationKey('glm-5', 'https://a.com/v1'), modelDuplicationKey('glm-5', 'https://a.com/v2'));
 });
+test('modelDuplicationKey carries the endpoint route as a third dimension (r7 review P2)', () => {
+  // 同一网关可以在同一 base URL 下同时以两种协议服务同一模型:生效路由
+  // 是持久化身份的一部分(Rust resolve/upsert/destination 的三参身份同线)。
+  assert.notEqual(modelDuplicationKey('glm-5', 'https://a.com/v1', ''), modelDuplicationKey('glm-5', 'https://a.com/v1', 'anthropic'));
+  assert.notEqual(modelDuplicationKey('glm-5', 'https://a.com/v1', 'anthropic'), modelDuplicationKey('glm-5', 'https://a.com/v1', 'full_chat_completions'));
+  // 路由缺省/空串折叠为同一路由;路由大小写归一。
+  assert.equal(modelDuplicationKey('glm-5', 'https://a.com/v1'), modelDuplicationKey('glm-5', 'https://a.com/v1', ''));
+  assert.equal(modelDuplicationKey('glm-5', 'https://a.com/v1', 'Anthropic'), modelDuplicationKey('glm-5', 'https://a.com/v1', 'anthropic'));
+});
+test('modelDuplicationKey folds the MiniMax legacy origin exactly like the Rust migration (r13 review P2)', () => {
+  // migrated_minimax_base_url: api.minimax.chat → api.minimaxi.com(精确源,
+  // 或 legacy 前缀 + '/')。表单里的旧域名必须与迁移后的落库记录共享一个
+  // 去重键——否则第二次旧域名保存通过守卫、落成重复对(记录 id 不同,
+  // 原生按 id 原地插入)。
+  assert.equal(
+    modelDuplicationKey('glm-5', 'https://api.minimax.chat/v1'),
+    modelDuplicationKey('glm-5', 'https://api.minimaxi.com/v1'),
+  );
+  assert.equal(
+    modelDuplicationKey('glm-5', 'https://api.minimax.chat'),
+    modelDuplicationKey('glm-5', 'https://api.minimaxi.com'),
+  );
+  // 大小写无关地命中迁移(Rust 是 ASCII 小写比较)。
+  assert.equal(
+    modelDuplicationKey('glm-5', 'HTTPS://API.MINIMAX.CHAT/v1'),
+    modelDuplicationKey('glm-5', 'https://api.minimaxi.com/v1'),
+  );
+  // 前缀非边界不得迁移:同源更长主机名是另一个端点。
+  assert.notEqual(
+    modelDuplicationKey('glm-5', 'https://api.minimax.chat.example.com/v1'),
+    modelDuplicationKey('glm-5', 'https://api.minimaxi.com/v1'),
+  );
+  // 其他域名不受影响。
+  assert.equal(
+    modelDuplicationKey('glm-5', 'https://api.example.com/v1'),
+    modelDuplicationKey('glm-5', 'https://api.example.com/v1'),
+  );
+});
+
+test('effectiveRouteKey derives the wire from the preset at null endpoint_mode (r10 review P2)', () => {
+  // The two custom catalog choices both leave endpoint_mode empty; their
+  // presets select different runtime protocols (openai_responses_wire_model
+  // vs the Chat wire) — the route derives from endpoint_mode else preset.
+  assert.equal(effectiveRouteKey(null, 'openai_responses'), 'openai_responses');
+  assert.equal(effectiveRouteKey(null, 'openai_compatible'), '');
+  assert.equal(effectiveRouteKey('', 'openai_responses'), 'openai_responses');
+  assert.equal(effectiveRouteKey('  ', 'openai_compatible'), '');
+  assert.equal(effectiveRouteKey('Anthropic', 'openai_compatible'), 'anthropic', 'an explicit endpoint_mode stays authoritative');
+});
+test('effectiveRouteKey distinguishes Messages from Chat at null endpoint_mode (review P2)', () => {
+  // The Anthropic Messages preset dispatches the foundation's native
+  // anthropic provider while the OpenAI-compatible Chat preset runs Chat
+  // Completions — two transports for one (model, base_url), so the
+  // identity route must carry the effective protocol.
+  assert.equal(effectiveRouteKey(null, 'anthropic'), 'anthropic_messages');
+  assert.equal(effectiveRouteKey(null, 'deepseek'), '', 'chat-family presets keep the default route');
+  assert.notEqual(
+    effectiveRouteKey(null, 'anthropic'),
+    effectiveRouteKey(null, 'openai_compatible'),
+    'Messages and Chat must not share the default identity key'
+  );
+});
+test('splitBatchAdd judges the route: a Chat record does not block a Responses row (r10/r11 review P2)', () => {
+  // The read-side entry points (row saved/disabled tags, the batch prefilter)
+  // must judge the same effective wire the mutation loop does — an existing
+  // Chat record must not disable a same-gateway/model Responses discovery
+  // row, and the batch prefilter must not return addable=[] before the
+  // route-aware mutation ever runs.
+  const saved = savedModelKeys([
+    { id: 'c1', model: 'shared-model', base_url: 'https://gateway.test/v1', preset: 'openai_compatible', endpoint_mode: null },
+  ]);
+  const rows = [{ id: 'shared-model', title: 'Shared' }];
+  const planResponses = splitBatchAdd(rows, saved, 'https://gateway.test/v1', 'openai_responses');
+  assert.equal(planResponses.addable.length, 1, 'the Responses discovery row is addable under the responses route');
+  assert.equal(planResponses.duplicates, 0);
+  const planChat = splitBatchAdd(rows, saved, 'https://gateway.test/v1', '');
+  assert.equal(planChat.addable.length, 0, 'the same row under the chat route is already saved');
+  assert.equal(planChat.duplicates, 1);
+});
+
+test('savedModelKeys distinguishes the two custom presets at null endpoint_mode (r10 review P2)', () => {
+  // J's concrete false-collision witness: an existing openai_compatible
+  // record and a new openai_responses record for the same model at the same
+  // gateway, both endpoint_mode=null, used to produce exactly the same key —
+  // savedModelKeys blocked creating the valid Responses configuration.
+  const keys = savedModelKeys([
+    { id: 'c1', model: 'shared-model', base_url: 'https://gateway.test/v1', preset: 'openai_compatible', endpoint_mode: null },
+    { id: 'r1', model: 'shared-model', base_url: 'https://gateway.test/v1', preset: 'openai_responses', endpoint_mode: null },
+  ]);
+  assert.equal(keys.size, 2, 'the two wires are two identities: ' + [...keys].join(' | '));
+});
+
+test('savedModelKeys distinguishes Messages from Chat records at null endpoint_mode (review P2)', () => {
+  // zhuowp's P2 witness: the normal Anthropic Messages and the OpenAI-
+  // compatible Chat presets both used to produce the default identity key —
+  // the picker disabled the Messages row for an existing Chat record and
+  // the batch prefilter rejected it before the route-aware loop ran.
+  const keys = savedModelKeys([
+    { id: 'c1', model: 'shared-model', base_url: 'https://gateway.test/v1', preset: 'openai_compatible', endpoint_mode: null },
+    { id: 'a1', model: 'shared-model', base_url: 'https://gateway.test/v1', preset: 'anthropic', endpoint_mode: null },
+    { id: 'a2', model: 'shared-model', base_url: 'https://gateway.test/v1', preset: 'anthropic', endpoint_mode: null },
+  ]);
+  assert.equal(keys.size, 2, 'Messages and Chat are distinct; the Messages pair folds together: ' + [...keys].join(' | '));
+});
+
 test('savedModelKeys reads SavedModel wire ids and tolerates junk', () => {
   const keys = [...savedModelKeys([
     { id: 'm1', model: 'DeepSeek-V4', base_url: 'https://api.deepseek.com' },
@@ -112,9 +232,12 @@ test('savedModelKeys reads SavedModel wire ids and tolerates junk', () => {
     null,
   ])].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
   assert.deepEqual(keys, [
-    modelDuplicationKey('deepseek-v4', 'https://api.deepseek.com'),
-    modelDuplicationKey('qwen', ''),
-    modelDuplicationKey('m3', 'https://x'),
+    // round-34 review P2: no preset field → exact id bytes only (not the
+    // local family, so nothing folds). round-36 review J P2: the exact
+    // channel is E:-tagged.
+    exactModelKey('DeepSeek-V4', 'https://api.deepseek.com', ''),
+    exactModelKey('qwen', '', ''),
+    exactModelKey('m3', 'https://x', ''),
   ].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)));
   assert.deepEqual([...savedModelKeys(null)], []);
   assert.deepEqual([...savedModelKeys('nope')], []);
@@ -225,7 +348,7 @@ test('component treats non-Set savedKeys as "nothing saved" and onAddAll as opti
   );
   assert.match(
     componentSource,
-    /if \(!savedSet\) return uniqueKeys\.size;/,
+    /if \(!savedSet\) \{\s*\n\s*addable \+= 1;\s*\n\s*continue;\s*\n\s*\}/,
     'with no saved set every (unique) row must stay addable (ACP line has no saved-model dedup)',
   );
   assert.match(
@@ -263,8 +386,8 @@ test('rows pipeline is memoized and the render is capped with an "N more" footer
   );
   assert.match(
     componentSource,
-    /const addableCount = useMemo\(\(\) => \{[\s\S]*?const uniqueKeys = new Set\(\);[\s\S]*?for \(const row of rows\) uniqueKeys\.add\(modelDuplicationKey\(row\.id, baseUrl\)\);[\s\S]*?if \(!savedSet\) return uniqueKeys\.size;[\s\S]*?\}, \[rows, savedSet, baseUrl\]\);/,
-    'the addable count must be memoized on [rows, savedSet, baseUrl] and counted over UNIQUE duplication keys — a per-row count advertised in-listing duplicates the confirmed batch collapses (round-3 review minor + round-4 review M4 follow-up)',
+    /const addableCount = useMemo\(\(\) => \{[\s\S]*?const rowKeys = modelDuplicationKeys\(row\.id, baseUrl, route, preset\);[\s\S]*?if \(keysHit\(rowKeys, seenKeys\)\) continue;[\s\S]*?if \(!savedSet\) \{\s*\n\s*addable \+= 1;[\s\S]*?\}, \[rows, savedSet, baseUrl, route, preset\]\);/,
+    'the addable count must be memoized on [rows, savedSet, baseUrl, route, preset] and counted over CONFIGURATIONS (rows), not key strings — one unsaved local row contributes a dual-key set and must not advertise itself twice (round-36 J P3); the route joins the memo with the r10 wire identity, the preset with the scoped :latest alias',
   );
   assert.match(
     componentSource,
@@ -371,38 +494,302 @@ test('fact badges key with a role prefix and the picker renders the addNotice ba
   );
 });
 
-// --- 复审 minor-17:Ollama 裸名 :latest 折叠(与 Rust ollama_canonical_name 同口径) ---
-test('modelDuplicationKey folds exactly one trailing :latest (saved llama3 vs discovery llama3:latest)', () => {
+// --- 复审 minor-17:Ollama 裸名 :latest 折叠,作用域化到本地家族(review P2:
+// custom/云网关对精确 ID 定义各自语义——注册表代理可同时服务 `x` 与
+// `x:latest`;别名折叠只属于定义了该等价关系的 local_vllm 探测丰富器) ---
+test('modelDuplicationKey folds exactly one trailing :latest for the local family (saved llama3 vs discovery llama3:latest)', () => {
   assert.equal(
-    modelDuplicationKey('llama3', 'https://x/v1'),
-    modelDuplicationKey('llama3:latest', 'https://x/v1'),
-    'a saved bare name and its Ollama-canonical :latest form must dedup as one model',
+    modelDuplicationKey('llama3', 'https://x/v1', '', 'local_vllm'),
+    modelDuplicationKey('llama3:latest', 'https://x/v1', '', 'local_vllm'),
+    'a saved local bare name and its Ollama-canonical :latest form must dedup as one model',
   );
   assert.equal(
-    modelDuplicationKey('LLAMA3', 'https://x/v1'),
-    modelDuplicationKey('llama3:latest', 'https://x/v1'),
+    modelDuplicationKey('LLAMA3', 'https://x/v1', '', 'local_vllm'),
+    modelDuplicationKey('llama3:latest', 'https://x/v1', '', 'local_vllm'),
     'the fold composes with the existing case-insensitive id fold',
+  );
+  // custom/云保持精确 ID:同一网关的 `x` 与 `x:latest` 是两条配置。
+  assert.notEqual(
+    modelDuplicationKey('llama3', 'https://x/v1', '', 'openai_compatible'),
+    modelDuplicationKey('llama3:latest', 'https://x/v1', '', 'openai_compatible'),
+    'custom gateways keep exact ids distinct from their :latest literal',
+  );
+  // round-34 review P2 (case): exact-match gateways (FastChat) register
+  // `Foo` and `foo` as distinct ids and validate exact — custom presets
+  // keep case bytes; only the local family folds case.
+  assert.notEqual(
+    modelDuplicationKey('Foo', 'https://x/v1', '', 'openai_compatible'),
+    modelDuplicationKey('foo', 'https://x/v1', '', 'openai_compatible'),
+    'custom gateways keep case-distinct ids distinct',
+  );
+  assert.equal(
+    modelDuplicationKey('Foo ', 'https://x/v1', '', 'openai_compatible'),
+    modelDuplicationKey('Foo', 'https://x/v1', '', 'openai_compatible'),
+    'trim still applies to custom ids (no other folding)',
   );
   // 只折一层 :latest:其余 tag 是不同模型,绝不折叠。
   assert.notEqual(
-    modelDuplicationKey('llama3:latest:latest', 'https://x/v1'),
-    modelDuplicationKey('llama3:latest', 'https://x/v1'),
+    modelDuplicationKey('llama3:latest:latest', 'https://x/v1', '', 'local_vllm'),
+    modelDuplicationKey('llama3:latest', 'https://x/v1', '', 'local_vllm'),
   );
   assert.notEqual(
-    modelDuplicationKey('llama3:v1', 'https://x/v1'),
-    modelDuplicationKey('llama3', 'https://x/v1'),
+    modelDuplicationKey('llama3:v1', 'https://x/v1', '', 'local_vllm'),
+    modelDuplicationKey('llama3', 'https://x/v1', '', 'local_vllm'),
     'a different tag is a different model; only :latest folds',
   );
   assert.notEqual(
-    modelDuplicationKey('foo:latest', 'https://x/v1'),
-    modelDuplicationKey('bar:latest', 'https://x/v1'),
+    modelDuplicationKey('foo:latest', 'https://x/v1', '', 'local_vllm'),
+    modelDuplicationKey('bar:latest', 'https://x/v1', '', 'local_vllm'),
     'the fold must not collapse distinct ids that both carry :latest',
   );
 });
-test('splitBatchAdd treats saved llama3 vs discovery llama3:latest as already saved', () => {
+
+// --- round-35 review P2 (zhuowp/J, cross-form exact identity): the SAME
+// wire id spelled identically is ONE configuration even across forms —
+// Local `MiXeD` folds canonically to `mixed`, custom `MiXeD` stays exact,
+// and the shared EXACT key is what collides them; custom case variants and
+// local aliases keep their scoped folds. ---
+test('modelDuplicationKeys collide across forms on exact bytes, scoped folds preserved', () => {
+  const localKeys = modelDuplicationKeys('MiXeD', 'https://x/v1', '', 'local_vllm');
+  const customKeys = modelDuplicationKeys('MiXeD', 'https://x/v1', '', 'openai_compatible');
+  assert.ok(
+    keysHit(localKeys, customKeys),
+    'byte-equal ids across forms share the exact key and must collide',
+  );
+  const fooKeys = modelDuplicationKeys('Foo', 'https://x/v1', '', 'openai_compatible');
+  const fooLowerKeys = modelDuplicationKeys('foo', 'https://x/v1', '', 'openai_compatible');
+  assert.ok(
+    !keysHit(fooKeys, fooLowerKeys),
+    'custom case twins stay two configurations (round-34 contract)',
+  );
+  const llamaKeys = modelDuplicationKeys('llama3', 'https://x/v1', '', 'local_vllm');
+  const llamaLatestKeys = modelDuplicationKeys('llama3:latest', 'https://x/v1', '', 'local_vllm');
+  assert.ok(
+    keysHit(llamaKeys, llamaLatestKeys),
+    'local lane aliases still fold through the canonical key',
+  );
+  assert.ok(
+    !keysHit(modelDuplicationKeys('MiXeD', 'https://x/v1', '', 'local_vllm'), modelDuplicationKeys('MiXeD', 'https://y/v1', '', 'openai_compatible')),
+    'a different endpoint never collides',
+  );
+  assert.ok(
+    exactModelKey('MiXeD ', 'https://x/v1', '') === exactModelKey('MiXeD', 'https://x/v1', ''),
+    'trim still applies to the exact line',
+  );
+});
+
+test('savedModelKeys carries both lane-tagged keys per record', () => {
+  const keys = savedModelKeys([
+    { id: 'm1', model: 'MiXeD', base_url: 'https://x/v1', preset: 'local_vllm' },
+  ]);
+  assert.ok(keys.has(exactModelKey('MiXeD', 'https://x/v1', '')), 'exact key present');
+  assert.ok(
+    keys.has(`L:${modelDuplicationKey('MiXeD', 'https://x/v1', '', 'local_vllm')}`),
+    'lane-tagged canonical key present',
+  );
+  assert.equal(keys.size, 2, 'a local mixed-case record contributes two tagged keys');
+});
+
+test('round-36 zhuowp witnesses: lane-tag separation holds for alias and stacked-tag pairs', () => {
+  // saved Local MiXeD must NOT block custom mixed (canonical slot only
+  // exists on the local side).
+  const savedMixed = savedModelKeys([
+    { id: 'm1', model: 'MiXeD', base_url: 'https://x/v1', preset: 'local_vllm' },
+  ]);
+  assert.ok(
+    !keysHit(modelDuplicationKeys('mixed', 'https://x/v1', '', 'openai_compatible'), savedMixed),
+    'custom mixed stays addable next to saved Local MiXeD',
+  );
+  // saved Local mixer:latest must NOT block custom mixer.
+  const savedLatest = savedModelKeys([
+    { id: 'm1', model: 'mixer:latest', base_url: 'https://x/v1', preset: 'local_vllm' },
+  ]);
+  assert.ok(
+    !keysHit(modelDuplicationKeys('mixer', 'https://x/v1', '', 'openai_compatible'), savedLatest),
+    'custom mixer stays addable next to saved Local mixer:latest',
+  );
+  // two distinct Local ids, mixer:latest vs mixer:latest:latest, stay distinct.
+  assert.ok(
+    !keysHit(modelDuplicationKeys('mixer:latest:latest', 'https://x/v1', '', 'local_vllm'), savedLatest),
+    'a stacked :latest tag is a different local id (one strip, not two)',
+  );
+  assert.ok(
+    keysHit(modelDuplicationKeys('MiXeD', 'https://x/v1', '', 'openai_compatible'), savedMixed),
+    'the byte-equal cross-form duplicate still collides',
+  );
+});
+
+test('round-36 zhuowp witnesses: lane-tag separation holds for alias and stacked-tag pairs', () => {
+  // saved Local MiXeD must NOT block custom mixed (canonical slot only
+  // exists on the local side).
+  const savedMixed = savedModelKeys([
+    { id: 'm1', model: 'MiXeD', base_url: 'https://x/v1', preset: 'local_vllm' },
+  ]);
+  assert.ok(
+    !keysHit(modelDuplicationKeys('mixed', 'https://x/v1', '', 'openai_compatible'), savedMixed),
+    'custom mixed stays addable next to saved Local MiXeD',
+  );
+  // saved Local mixer:latest must NOT block custom mixer.
+  const savedLatest = savedModelKeys([
+    { id: 'm1', model: 'mixer:latest', base_url: 'https://x/v1', preset: 'local_vllm' },
+  ]);
+  assert.ok(
+    !keysHit(modelDuplicationKeys('mixer', 'https://x/v1', '', 'openai_compatible'), savedLatest),
+    'custom mixer stays addable next to saved Local mixer:latest',
+  );
+  // two distinct Local ids, mixer:latest vs mixer:latest:latest, stay distinct.
+  assert.ok(
+    !keysHit(modelDuplicationKeys('mixer:latest:latest', 'https://x/v1', '', 'local_vllm'), savedLatest),
+    'a stacked :latest tag is a different local id (one strip, not two)',
+  );
+  assert.ok(
+    keysHit(modelDuplicationKeys('MiXeD', 'https://x/v1', '', 'openai_compatible'), savedMixed),
+    'the byte-equal cross-form duplicate still collides',
+  );
+  // Round-36 review (J inline): a custom id literally named `L:foo` shares
+  // raw bytes with the local lane tag — the E: prefix on the exact channel
+  // must keep them separate.
+  const literalTag = modelDuplicationKeys('L:foo', 'https://x/v1', '', 'openai_compatible');
+  const savedLocalFoo = savedModelKeys([
+    { id: 'm1', model: 'Foo', base_url: 'https://x/v1', preset: 'local_vllm' },
+  ]);
+  assert.ok(
+    !keysHit(literalTag, savedLocalFoo),
+    'a custom literal L:foo must not collide with the saved local Foo lane tag',
+  );
+});
+
+test('saved Local Foo does not block custom foo (round-35 J P2 false-collision witness)', () => {
+  const saved = savedModelKeys([
+    { id: 'm1', model: 'Foo', base_url: 'https://x/v1', preset: 'local_vllm' },
+  ]);
+  const customFoo = modelDuplicationKeys('foo', 'https://x/v1', '', 'openai_compatible');
+  assert.ok(
+    !keysHit(customFoo, saved),
+    'one side is not local: the lane fold must not apply — two legal configurations',
+  );
+  const customFooExact = modelDuplicationKeys('Foo', 'https://x/v1', '', 'openai_compatible');
+  assert.ok(
+    keysHit(customFooExact, saved),
+    'the byte-equal custom Foo still collides across forms',
+  );
+  const localFooLatest = modelDuplicationKeys('foo:latest', 'https://x/v1', '', 'local_vllm');
+  assert.ok(
+    keysHit(localFooLatest, saved),
+    'the local lane still folds its own alias into the saved record',
+  );
+});
+// URL canonical fold (review P2: full-URL → canonical list → delete → re-add):
+// the Rust persistence arm (strip_chat_completions_suffix, prefs/model.rs)
+// rewrites a /chat/completions-suffixed URL to its base before the record is
+// ever listed, so the dedup key must fold the same suffix — a booking made
+// from the raw form URL has to hash to the same identity as its own canonical
+// listed record, or the settled-book retirement and the saved-keys guard
+// never match and the identity stays blocked for the whole session.
+test('modelDuplicationKey strips the /chat/completions suffix exactly like the Rust persistence arm', () => {
+  assert.equal(
+    modelDuplicationKey('glm-5', 'https://api.example.com/v1/chat/completions'),
+    modelDuplicationKey('glm-5', 'https://api.example.com/v1'),
+    'the raw form URL and its canonical persisted record must share one key',
+  );
+  assert.equal(
+    modelDuplicationKey('glm-5', 'https://api.example.com/v1/chat/completions/'),
+    modelDuplicationKey('glm-5', 'https://api.example.com/v1'),
+    'trailing slash before the suffix folds first, mirroring trim_url_tail',
+  );
+  assert.equal(
+    modelDuplicationKey('glm-5', 'https://api.example.com/v1/chat/completions///'),
+    modelDuplicationKey('glm-5', 'https://api.example.com/v1'),
+    'all trailing slashes fold before the suffix check (trim_end_matches)',
+  );
+  assert.equal(
+    modelDuplicationKey('glm-5', 'https://api.example.com/v1/chat/completions/chat/completions/chat/completions'),
+    modelDuplicationKey('glm-5', 'https://api.example.com/v1'),
+    'IDEMPOTENT fold (r9 review P2, triple-suffix witness): N stacked suffixes collapse to the bare identity — the native pipeline strips at several stages and lands at the bare /v1, so a single-strip key judged an intermediate url',
+  );
+  assert.equal(
+    modelDuplicationKey('glm-5', 'https://api.example.com/v1/Chat/Completions'),
+    modelDuplicationKey('glm-5', 'https://api.example.com/v1'),
+    'the suffix matches case-insensitively (to_ascii_lowercase probe)',
+  );
+  assert.equal(
+    modelDuplicationKey('glm-5', 'https://host/chat/completions'),
+    modelDuplicationKey('glm-5', 'https://host'),
+    'a suffix that is the whole path collapses to the origin',
+  );
+  assert.equal(
+    modelDuplicationKey('glm-5', 'https://api.example.com/v1/chat/completions'),
+    modelDuplicationKey('glm-5', 'https://API.example.COM/v1/'),
+    'the suffix fold composes with the URL case/slash folds (id case stays exact — round-34 scoped it to the local family)',
+  );
+  assert.equal(
+    modelDuplicationKey('GLM-5', 'https://api.example.com/v1/chat/completions', '', 'local_vllm'),
+    modelDuplicationKey('glm-5', 'https://API.example.COM/v1/', '', 'local_vllm'),
+    'the suffix fold composes with the id-case fold on the local family',
+  );
+  assert.notEqual(
+    modelDuplicationKey('glm-5', 'https://api.example.com/v1/chat/completions'),
+    modelDuplicationKey('glm-5', 'https://api.example.com/v2'),
+    'the strip must not collapse genuinely different endpoints',
+  );
+  assert.notEqual(
+    modelDuplicationKey('glm-5', 'https://api.example.com/v1/chat/completions/x'),
+    modelDuplicationKey('glm-5', 'https://api.example.com/v1/chat/completions'),
+    'only a trailing suffix strips; a deeper path is a different endpoint',
+  );
+  {
+    // Round-36 review J P2: the cross-channel probe now runs on the
+    // lane-tagged key space (candidate canonical against a saved record's
+    // tagged keys) instead of a raw string membership test.
+    const savedKeys = savedModelKeys([{ model: 'glm-5', base_url: 'https://api.example.com/v1', preset: 'local_vllm' }]);
+    const candidate = `L:${modelDuplicationKey('glm-5', 'https://api.example.com/v1/chat/completions', '', 'local_vllm')}`;
+    assert.equal(
+      savedKeys.has(candidate),
+      true,
+      'savedModelKeys hashes canonical records into the same lane-tagged key space as raw form input',
+    );
+    assert.equal(
+      savedKeys.has(exactModelKey('glm-5', 'https://api.example.com/v1/chat/completions', '')),
+      true,
+      'the raw-form URL also folds onto the saved record exact line',
+    );
+  }
+});
+
+test('modelDuplicationKey folds the slash the suffix strip exposes (repeated separator, review P2)', () => {
+  // "/v1//chat/completions": the first trailing-strip runs before the suffix
+  // fold, so the strip exposes a fresh trailing slash; the native save pass
+  // re-normalizes the whole list (trim-tail) and lists the key as "/v1" —
+  // the booking key must fold the same way or the successful refresh
+  // appears to omit the submitted key and a later save can book a second
+  // record for the same stored endpoint.
+  assert.equal(
+    modelDuplicationKey('glm-5', 'https://api.example.com/v1//chat/completions'),
+    modelDuplicationKey('glm-5', 'https://api.example.com/v1'),
+    'the exposed trailing slash folds after the suffix strip',
+  );
+  assert.equal(
+    modelDuplicationKey('glm-5', 'https://api.example.com/v1//chat/completions//'),
+    modelDuplicationKey('glm-5', 'https://api.example.com/v1'),
+    'trailing slashes composing with the suffix fold to one canonical key',
+  );
+  assert.notEqual(
+    modelDuplicationKey('glm-5', 'https://api.example.com//v1'),
+    modelDuplicationKey('glm-5', 'https://api.example.com/v1'),
+    'a mid-path double separator is a different endpoint (no fold; native keeps it too)',
+  );
+});
+test('splitBatchAdd treats saved llama3 vs discovery llama3:latest as already saved (local family)', () => {
   const baseUrl = 'https://x/v1';
-  const saved = savedModelKeys([{ model: 'llama3', base_url: baseUrl }]);
-  const result = splitBatchAdd([{ id: 'llama3:latest' }, { id: 'llama3' }], saved, baseUrl);
-  assert.deepEqual(toHost(result.addable), [], 'both spellings must dedup against the saved bare name');
+  const saved = savedModelKeys([{ model: 'llama3', base_url: baseUrl, preset: 'local_vllm' }]);
+  const result = splitBatchAdd([{ id: 'llama3:latest' }, { id: 'llama3' }], saved, baseUrl, '', 'local_vllm');
+  assert.deepEqual(toHost(result.addable), [], 'both spellings must dedup against the saved bare name (the local lane defines the alias)');
   assert.equal(result.duplicates, 2);
+});
+test('splitBatchAdd keeps exact ids distinct from the :latest literal for custom gateways', () => {
+  const baseUrl = 'https://x/v1';
+  const saved = savedModelKeys([{ model: 'llama3', base_url: baseUrl, preset: 'openai_compatible' }]);
+  const result = splitBatchAdd([{ id: 'llama3:latest' }, { id: 'llama3' }], saved, baseUrl, '', 'openai_compatible');
+  assert.deepEqual(toHost(result.addable), [{ id: 'llama3:latest' }], 'the :latest literal is addable next to the saved bare id');
+  assert.equal(result.duplicates, 1, 'the exact id itself is already saved');
 });

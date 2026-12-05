@@ -5,7 +5,8 @@ import {
   factSourceLabelKey,
   filterModelRows,
   formatTokensCount,
-  modelDuplicationKey,
+  keysHit,
+  modelDuplicationKeys,
   normalizeDiscoveredRows,
 } from './endpoint-model-picker-logic.js';
 
@@ -60,7 +61,7 @@ const PICKER_RENDER_CAP = 200;
  * - `t` the i18n dictionary prop passed down the SettingsView tree (same
  *   pattern as ReasoningTierPicker; no direct i18n import here).
  */
-const EndpointModelPicker = ({ open, onClose, listing, loading, onPick, filterable = true, onAddAll, baseUrl, savedKeys, addNotice, pickBusy = false, t }) => {
+const EndpointModelPicker = ({ open, onClose, listing, loading, onPick, filterable = true, onAddAll, baseUrl, savedKeys, addNotice, pickBusy = false, route = '', preset = '', t }) => {
   const settingsCopy = t.uiSettingsDetail;
   const [filterDraft, setFilterDraft] = useState('');
   // Rows pipeline memoized on [listing, filterDraft] (round-1 review M7):
@@ -83,15 +84,29 @@ const EndpointModelPicker = ({ open, onClose, listing, loading, onPick, filterab
   // confirmed batch collapses in-listing duplicate ids (splitBatchAdd), so a
   // listing carrying the same id twice must not advertise two addable rows.
   const addableCount = useMemo(() => {
-    const uniqueKeys = new Set();
-    for (const row of rows) uniqueKeys.add(modelDuplicationKey(row.id, baseUrl));
-    if (!savedSet) return uniqueKeys.size;
+    // Read side carries the SAME dual-key relation as the write guards
+    // (round-35 review J P3: the singular-key display could show Add for a
+    // byte-equal cross-form twin the handler then silently refuses).
+    // Round-36 review (J P3): count CONFIGURATIONS, not key strings — one
+    // unsaved local row contributes a dual-key set and must not advertise
+    // itself twice. A row is counted once, in discovery order, when its
+    // identity hits neither the saved set nor an earlier counted row.
+    const seenKeys = new Set();
     let addable = 0;
-    for (const key of uniqueKeys) if (!savedSet.has(key)) addable += 1;
+    for (const row of rows) {
+      const rowKeys = modelDuplicationKeys(row.id, baseUrl, route, preset);
+      if (keysHit(rowKeys, seenKeys)) continue;
+      for (const key of rowKeys) seenKeys.add(key);
+      if (!savedSet) {
+        addable += 1;
+        continue;
+      }
+      if (!keysHit(rowKeys, savedSet)) addable += 1;
+    }
     return addable;
-  }, [rows, savedSet, baseUrl]);
+  }, [rows, savedSet, baseUrl, route, preset]);
   if (!open) return null;
-  const dupKeyOf = row => modelDuplicationKey(row.id, baseUrl);
+  const dupKeyOf = row => modelDuplicationKeys(row.id, baseUrl, route, preset);
   // Status copy: map the serde ListingStatus onto the tri-lingual hints;
   // transport errors reuse the existing connectionMessages voices so a
   // timeout/DNS failure reads like the connection test next to the button.
@@ -157,7 +172,8 @@ const EndpointModelPicker = ({ open, onClose, listing, loading, onPick, filterab
               )}
               <button type="button" data-testid="endpoint-model-picker-close" onClick={onClose}
                 aria-label={settingsCopy.modelListClose}
-                className="h-9 w-9 shrink-0 rounded-full flex items-center justify-center bg-[#E5E5EA] text-[#636366] dark:bg-white/[0.08] dark:text-[#C7C7CC]"><X size={18} /></button>
+                disabled={pickBusy}
+                className="h-9 w-9 shrink-0 rounded-full flex items-center justify-center bg-[#E5E5EA] text-[#636366] disabled:opacity-45 dark:bg-white/[0.08] dark:text-[#C7C7CC]"><X size={18} /></button>
             </div>
           </div>
           <div className="px-5 py-4">
@@ -200,7 +216,7 @@ const EndpointModelPicker = ({ open, onClose, listing, loading, onPick, filterab
                   </div>
                 )}
                 {renderedRows.map(row => {
-                  const alreadySaved = !!savedSet && savedSet.has(dupKeyOf(row));
+                  const alreadySaved = !!savedSet && keysHit(dupKeyOf(row), savedSet);
                   return (
                     <div key={row.key} data-testid="endpoint-model-row" className={`min-h-[58px] px-3.5 py-2.5 flex items-center gap-3 text-left ${ROW_DIVIDER}`}>
                       <span className="min-w-0 flex-1">

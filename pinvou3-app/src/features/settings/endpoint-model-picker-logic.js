@@ -61,14 +61,105 @@ export function factSourceLabelKey(source) {
 
 const normalizeBaseUrlKey = baseUrl => {
   // while + endsWith instead of a /\/+$/ regex: sonarjs/super-linear-regex
-  // flags the trailing-slash strip and the loop is just as clear. Lowercase
-  // folds the URL so SavedModel records and probe rows dedup case-blind
-  // (hosts are case-insensitive; a path-casing difference is never a
-  // different endpoint for dedup purposes).
+  // flags the trailing-slash strip and the loop is just as clear. The
+  // scheme+authority lowercases at the end of this function (hosts are
+  // case-insensitive); the path keeps its case — see the fold at the
+  // bottom for the RFC 3986 contract.
   let text = String(baseUrl || '').trim();
   while (text.endsWith('/')) text = text.slice(0, -1);
-  return text.toLowerCase();
+  // Mirror the Rust persistence normalization (strip_chat_completions_suffix,
+  // src-tauri/src/platform/prefs/model.rs): upsert_model rewrites a
+  // /chat/completions-suffixed URL to its base before the record is ever
+  // listed, so the dedup key must fold the same suffix or a booking made from
+  // the raw form URL can never match its own canonical listed record — the
+  // false already-exists guard would then survive the record's deletion for
+  // the whole session (review P2: full-URL → canonical list → delete →
+  // re-add). The suffix matches case-insensitively on a folded copy with the
+  // prefix case preserved. IDEMPOTENT fold (review P2, the triple-suffix
+  // witness): the native pipeline strips at several stages
+  // (normalize_model_record, upsert_model's record pass, the whole-list save
+  // pass), so a single strip let a `.../chat/completions/chat/completions/
+  // chat/completions` form key judge an INTERMEDIATE url while persistence
+  // landed at the bare /v1 identity — loop to the suffix-free form, the same
+  // contract as the Rust arm.
+  while (text.toLowerCase().endsWith('/chat/completions')) {
+    text = text.slice(0, -'/chat/completions'.length);
+    // The strip exposes a fresh trailing slash (a repeated separator before
+    // the completion path, "/v1//chat/completions") — re-trim before the
+    // next suffix check so the key matches the canonical listed identity.
+    while (text.endsWith('/')) text = text.slice(0, -1);
+  }
+  // Mirror the Rust persistence migration (migrated_minimax_base_url,
+  // src-tauri/src/platform/prefs/model.rs): the deprecated api.minimax.chat
+  // origin is rewritten to api.minimaxi.com at save AND load, so a
+  // legacy-origin form URL and its migrated listed record are ONE endpoint
+  // in the persisted identity space — without this fold the second
+  // legacy-form save passes the guard and lands a duplicate pair (review
+  // P2: a legacy endpoint and its replacement compare as different
+  // identities here while the native writer normalizes both to the same
+  // endpoint and inserts by record id). Byte-identical swap: exact-origin
+  // match, or legacy prefix with a following '/', remainder case preserved
+  // (the Rust comparison also ASCII-lowercases; the trailing lowercase
+  // below folds the key either way).
+  const minimaxLegacyOrigin = 'https://api.minimax.chat';
+  if (text.length >= minimaxLegacyOrigin.length) {
+    const probe = text.slice(0, minimaxLegacyOrigin.length).toLowerCase();
+    if (probe === minimaxLegacyOrigin
+      && (text.length === minimaxLegacyOrigin.length || text.charAt(minimaxLegacyOrigin.length) === '/')) {
+      text = 'https://api.minimaxi.com' + text.slice(minimaxLegacyOrigin.length);
+    }
+  }
+  // Hosts are case-insensitive (DNS), but paths are case-sensitive
+  // (RFC 3986 §6.2.2.1 / §3.3): a gateway path segment can be a
+  // tenant/resource id, so two case-variant paths are two distinct
+  // endpoints. Fold the scheme+authority only and keep the path's case —
+  // the same contract as the Rust canonical_url_key identity line
+  // (review P2: a path-casing difference must not merge two endpoints).
+  const schemeEnd = text.indexOf('://');
+  if (schemeEnd === -1) return text.toLowerCase();
+  const authorityStart = schemeEnd + 3;
+  const slash = text.indexOf('/', authorityStart);
+  const authorityEnd = slash === -1 ? text.length : slash;
+  return text.slice(0, authorityEnd).toLowerCase() + text.slice(authorityEnd);
 };
+
+/**
+ * Effective wire route of a model configuration (review P2 r10): the
+ * identity's protocol dimension is the ACTUAL wire, not endpoint_mode as a
+ * proxy. endpoint_mode is authoritative when set; otherwise the preset
+ * selects the wire — `openai_responses` runs the Responses protocol
+ * (openai_responses_wire_model) while every other preset (including the
+ * custom `openai_compatible`) runs Chat Completions. The two custom catalog
+ * choices both leave endpoint_mode empty, so deriving from the preset is
+ * what lets a Chat and a Responses configuration coexist for the same
+ * gateway base URL/model.
+ * @param {string|null|undefined} endpointMode Persisted endpoint_mode ('' = derive from preset).
+ * @param {string|null|undefined} preset SavedModel preset id.
+ * @returns {string} Route key ('' = default Chat Completions wire).
+ */
+export function effectiveRouteKey(endpointMode, preset) {
+  const explicit = (endpointMode || '').trim().toLowerCase();
+  if (explicit) return explicit;
+  // Three-protocol fold (review P2): the Responses preset runs the
+  // Responses wire, the anthropic preset runs the native Messages wire,
+  // and every other preset runs Chat Completions. Messages and Chat are
+  // two legal configurations for one (model, base_url), so the identity
+  // must carry the effective protocol.
+  if (preset === 'openai_responses') return 'openai_responses';
+  if (preset === 'anthropic') return 'anthropic_messages';
+  return '';
+}
+
+/**
+ * Effective wire route of a saved record (the same fold as the Rust
+ * SavedModel::effective_route — the native resolver/upsert/destination
+ * checks compare this dimension).
+ * @param {{endpoint_mode?: string|null, preset?: string|null}} model SavedModel-shaped record.
+ * @returns {string} Route key ('' = default Chat Completions wire).
+ */
+export function savedModelEffectiveRoute(model) {
+  return effectiveRouteKey(model && model.endpoint_mode, model && model.preset);
+}
 
 /**
  * Dedup key for one model entry: (model id + base_url), case-insensitive on
@@ -76,29 +167,127 @@ const normalizeBaseUrlKey = baseUrl => {
  * batch dedup rule; ids already fold via toLowerCase, the URL folds here).
  * '\n' separates the parts so an id can never collide across base URLs.
  *
- * Ollama fold (round-2 review minor-17): the Rust enrichment matcher resolves
- * a bare name to its canonical `{name}:latest` (ollama_canonical_name), so a
- * saved `llama3` and a discovery row `llama3:latest` are the SAME model and
- * must dedup as one — exactly one trailing `:latest` is stripped on BOTH
- * sides (this same function hashes saved keys and row keys, so the fold is
- * symmetric). Tradeoff: a literal non-Ollama pair `x` vs `x:latest` now
- * over-dedupes into one entry — accepted, mirroring the Rust matcher; any
- * other tag (`x:v1`) or a deeper `:latest` never folds (a different tag is a
- * different model).
- * @param {string} modelId Wire model id.
+ * URL canonical fold (review P2): a /chat/completions suffix is stripped
+ * exactly like the Rust persistence arm (normalize_provider_metadata), so a
+ * raw-form key and the canonical listed record share one key — dedup,
+ * in-flight bookings, and the settled-book retirement all compare the same
+ * identity space Rust persists.
+ *
+ * Ollama fold (round-2 review minor-17, scoped by review P2): the alias is
+ * defined by the LOCAL lane only — its probe enricher resolves a bare name
+ * to the canonical `{name}:latest` (ollama_canonical_name), so a saved
+ * local `llama3` and a discovery row `llama3:latest` dedup as one. The
+ * fold runs through `foldLatestForPreset` with the id's OWN preset:
+ * custom/cloud gateways keep exact IDs (a registry proxy may serve `x`
+ * and `x:latest` as two different models), and any other tag (`x:v1`) or
+ * a deeper `:latest` never folds (a different tag is a different model).
+ * @param {string} modelId Wire model id (folded here per the preset).
  * @param {string} baseUrl Endpoint base URL the model was found on / saved with.
+ * @param {string} [route] Effective wire route (see effectiveRouteKey; ''
+ *   = default Chat Completions). A gateway can serve the same model at the
+ *   same base URL under different protocols, so the route is part of the
+ *   persisted identity (review P2; preset-derived since r10).
+ * @param {string|null|undefined} [preset] Preset the id belongs to — the
+ *   caller passes its own record's/selection's preset.
  */
-export function modelDuplicationKey(modelId, baseUrl) {
-  let id = (modelId || '').trim().toLowerCase();
-  if (id.endsWith(':latest')) id = id.slice(0, -':latest'.length);
-  return `${id}\n${normalizeBaseUrlKey(baseUrl)}`;
+/**
+ * Scope the Ollama `:latest` alias to the lane that defines the
+ * equivalence (review P2): the local family (`local_vllm` — the only lane
+ * whose probe enricher resolves a bare name to the canonical
+ * `{name}:latest`, matching `ollama_canonical_name`). Custom/cloud
+ * gateways define their own ID semantics — a registry proxy can serve `x`
+ * and `x:latest` as two different models, and exact-match gateways (e.g.
+ * FastChat) register `Foo` and `foo` as distinct ids and validate exact —
+ * so custom IDs keep their exact case bytes (round-34 review P2); only
+ * the local family folds.
+ * @param {string} modelId Wire model id.
+ * @param {string|null|undefined} preset SavedModel preset id.
+ * @returns {string} Canonical id: trimmed; the local family additionally
+ *   lowercases and strips one trailing `:latest`; custom/cloud keep exact
+ *   case.
+ */
+export function foldLatestForPreset(modelId, preset) {
+  const raw = (modelId || '').trim();
+  if (preset !== 'local_vllm') return raw;
+  const id = raw.toLowerCase();
+  if (id.endsWith(':latest')) {
+    return id.slice(0, -':latest'.length);
+  }
+  return id;
+}
+
+export function modelDuplicationKey(modelId, baseUrl, route, preset) {
+  const id = foldLatestForPreset(modelId, preset);
+  const routeKey = (route || '').trim().toLowerCase();
+  return `${id}\n${normalizeBaseUrlKey(baseUrl)}\n${routeKey}`;
+}
+
+/**
+/**
+ * EXACT key: byte-equal wire id at the same endpoint and route. Cross-form
+ * guarantee (round-35 review P2): the SAME wire id spelled identically is
+ * ONE configuration even across forms — a Local `MiXeD` and an OpenAI
+ * Compatible `MiXeD` at the same endpoint/route are the same model+route
+ * identity (the native resolver/upsert treat them as one), so the manual
+ * guard must block the second save even though the lane folds differ.
+ */
+export function exactModelKey(modelId, baseUrl, route) {
+  // Round-36 review (J P2, namespace): the exact channel carries its own
+  // `E:` tag — a custom id literally named `L:foo` would otherwise produce
+  // the byte-identical string as a saved local Foo's tagged canonical key
+  // (zhuowp: the same witness with `L:mixer`). Both channels are
+  // unreachable from raw id bytes.
+  const id = (modelId || '').trim();
+  const routeKey = (route || '').trim().toLowerCase();
+  return `E:${id}\n${normalizeBaseUrlKey(baseUrl)}\n${routeKey}`;
+}
+
+/**
+ * BOTH identity keys for one candidate/record (round-35 review P2): the
+ * lane-canonical key (modelDuplicationKey — local case/:latest aliases fold,
+ * custom stays exact) AND the exact key. Two configurations collide iff
+ * their endpoint+route match AND (ids are byte-equal OR both sides are the
+ * local family and their canonical ids fold together) — expressed as: the
+ * key sets intersect. This preserves the scoped custom case variants
+ * (`Foo` vs `foo` custom stays two records) while closing the cross-form
+ * exact duplicate.
+ * @returns {Set<string>} One or two keys (deduped when they coincide).
+ */
+export function modelDuplicationKeys(modelId, baseUrl, route, preset) {
+  // Round-35 review J P2: the canonical line is LANE-TAGGED (`L:`) — the
+  // fold applies exclusively between two local-family sides. A blind
+  // untagged intersection made saved Local `Foo` (canonical `foo`) falsely
+  // block a custom `foo` whose exact bytes differ; with the tag, a
+  // non-local candidate simply has no `L:` line to meet.
+  // Both channels are tag-prefixed (`E:`/`L:`), so raw id bytes can never
+  // cross from one domain into the other.
+  const keys = new Set([exactModelKey(modelId, baseUrl, route)]);
+  if (preset === 'local_vllm') {
+    keys.add(`L:${modelDuplicationKey(modelId, baseUrl, route, preset)}`);
+  }
+  return keys;
+}
+
+/**
+ * Whether ANY of the candidate's identity keys is present in the key set.
+ * @param {Set<string>} keys Keys from modelDuplicationKeys.
+ * @param {Set<string>} keySet Saved/registered key set (carries both keys per record).
+ * @returns {boolean}
+ */
+export function keysHit(keys, keySet) {
+  if (!(keys instanceof Set) || !(keySet instanceof Set)) return false;
+  for (const key of keys) {
+    if (keySet.has(key)) return true;
+  }
+  return false;
 }
 
 /**
  * Key set of already-saved models, used to tag/disable picker rows and to
  * dedupe the "add all" batch.
- * @param {Array<{model?: string, id?: string, base_url?: string}>} savedModels SavedModel records.
- * @returns {Set<string>} Keys as produced by modelDuplicationKey.
+ * @param {Array<{model?: string, id?: string, base_url?: string, endpoint_mode?: string|null, preset?: string|null}>} savedModels SavedModel records.
+ * @returns {Set<string>} BOTH keys per record (exact + lane-canonical,
+ *   round-35 review P2) as produced by modelDuplicationKeys.
  */
 export function savedModelKeys(savedModels) {
   const keys = new Set();
@@ -106,9 +295,68 @@ export function savedModelKeys(savedModels) {
     if (!model) continue;
     const wireId = model.model || model.id;
     if (!wireId) continue;
-    keys.add(modelDuplicationKey(wireId, model.base_url));
+    for (const key of modelDuplicationKeys(wireId, model.base_url, savedModelEffectiveRoute(model), model.preset)) {
+      keys.add(key);
+    }
   }
   return keys;
+}
+
+/**
+ * The identity PAIR of one candidate/record: both collision lines (exact
+ * bytes + lane-canonical) plus the lane flag and the key triple parts, so a
+ * PAIRWISE conflict test can apply the fold exclusively between two
+ * local-family sides (round-36 review J+zhuowp P2, legacy edits).
+ * @returns {{exact: string, canonical: string, local: boolean}}
+ */
+export function identityPair(modelId, baseUrl, route, preset) {
+  const exact = exactModelKey(modelId, baseUrl, route);
+  return {
+    exact,
+    canonical: modelDuplicationKey(modelId, baseUrl, route, preset),
+    local: preset === 'local_vllm',
+    url: normalizeBaseUrlKey(baseUrl),
+    route: (route || '').trim().toLowerCase(),
+  };
+}
+
+/**
+ * Pairwise conflict: same endpoint+route AND (byte-equal ids OR both sides
+ * local with folded-equal canonical ids) — the exact JS mirror of the
+ * native identity_ids_conflict.
+ */
+export function pairConflict(a, b) {
+  return (a.exact === b.exact)
+    || (a.local && b.local && a.canonical === b.canonical);
+}
+
+/**
+ * Identity pairs of already-saved models (round-36 review J+zhuowp P2):
+ * per-record pairs let the form guard run the pairwise introduced-conflict
+ * test against every other record instead of a flat string-key set that
+ * cannot tell WHICH record a shared key belongs to.
+ * @param {Array<{model?: string, id?: string, base_url?: string, endpoint_mode?: string|null, preset?: string|null}>} savedModels SavedModel records.
+ * @returns {Array<{exact: string, canonical: string, local: boolean}>}
+ */
+export function savedIdentityPairs(savedModels) {
+  const pairs = [];
+  for (const model of Array.isArray(savedModels) ? savedModels : []) {
+    if (!model) continue;
+    const wireId = model.model || model.id;
+    if (!wireId) continue;
+    const pair = identityPair(wireId, model.base_url, savedModelEffectiveRoute(model), model.preset);
+    // Round-36 review (zhuowp P2-1): the PERSISTED record id rides the pair
+    // — a rename keeps its id across the list refresh, so excluding the
+    // edited record by id (not by its opening identity) works in both the
+    // live list and the confirmed mirror.
+    pair.id = model.id;
+    // Round-36 review (zhuowp P2-2): the stock first-run row rides its
+    // migration provenance — the form guard exempts a conflict whose only
+    // source is this row (the native first-run add replaces it).
+    pair.firstRun = model.first_run_synthesized === true;
+    pairs.push(pair);
+  }
+  return pairs;
 }
 
 /**
@@ -159,16 +407,21 @@ export function filterModelRows(rows, query) {
 
 /**
  * Split a discovered listing into the "add all" batch:
- * rows already saved (same model id + base_url) are skipped, duplicate ids
- * inside one listing collapse to the first occurrence, and the batch caps at
- * `limit` entries with a `truncated` flag for the confirm copy (spec §2.6).
+ * rows already saved (same model id + base_url + effective route) are
+ * skipped, duplicate ids inside one listing collapse to the first occurrence,
+ * and the batch caps at `limit` entries with a `truncated` flag for the
+ * confirm copy (spec §2.6).
  * @param {Array<{id: string}>} rows - Normalized picker rows.
  * @param {Set<string>} savedKeys - Keys from savedModelKeys.
  * @param {string} baseUrl - The base URL the batch would be saved with.
+ * @param {string} [route] - Effective wire route of the save (see
+ *   effectiveRouteKey; '' = default Chat Completions).
+ * @param {string} [preset] - Preset the batch would be saved under (drives
+ *   the scoped :latest fold; review P2).
  * @param {number} [limit] - Batch cap (default ADD_ALL_BATCH_LIMIT).
  * @returns {{addable: Array, truncated: boolean, duplicates: number}} Batch plan; duplicates counts skipped rows.
  */
-export function splitBatchAdd(rows, savedKeys, baseUrl, limit = ADD_ALL_BATCH_LIMIT) {
+export function splitBatchAdd(rows, savedKeys, baseUrl, route = '', preset = '', limit = ADD_ALL_BATCH_LIMIT) {
   const all = Array.isArray(rows) ? rows : [];
   const saved = savedKeys instanceof Set ? savedKeys : new Set();
   const seenInBatch = new Set();
@@ -176,12 +429,12 @@ export function splitBatchAdd(rows, savedKeys, baseUrl, limit = ADD_ALL_BATCH_LI
   let duplicates = 0;
   for (const row of all) {
     if (!row || !row.id) continue;
-    const key = modelDuplicationKey(row.id, baseUrl);
-    if (saved.has(key) || seenInBatch.has(key)) {
+    const keys = modelDuplicationKeys(row.id, baseUrl, route, preset);
+    if (keysHit(keys, saved) || keysHit(keys, seenInBatch)) {
       duplicates += 1;
       continue;
     }
-    seenInBatch.add(key);
+    for (const key of keys) seenInBatch.add(key);
     unique.push(row);
   }
   return {

@@ -332,7 +332,8 @@ pub use model::{
     ModelPreset,
 };
 use model::{
-    identify_coding_plan_endpoint, migrated_minimax_base_url, strip_chat_completions_suffix,
+    canonical_url_key, identify_coding_plan_endpoint, identity_ids_conflict,
+    migrated_minimax_base_url, strip_chat_completions_suffix,
 };
 
 /// 用户对某条 [`SavedModel`] 图片输入能力的显式覆盖(模型设置页「图片输入能力」,
@@ -468,6 +469,13 @@ pub struct SavedModel {
     pub has_secret: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential_action: Option<CredentialEditAction>,
+    /// 首运行合成来源（round-36 review zhuowp P2-1）：`migrate_models` 在
+    /// 全新安装合成的 stock 行置 true。持久化文件里的行没有该标记——
+    /// 无凭据签名（id "default" + Missing）不构成合成证据：用户在 stock
+    /// 行上编辑过的名称/限额是权威数据，add 命中它按占用冲突处理而非
+    /// 替换。serde 默认 false 且 false 不落盘，存量文件零扰动。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub first_run_synthesized: bool,
 }
 
 /// Frozen snapshot of the pre-#622 route predicates for the one-time
@@ -586,6 +594,30 @@ pub(crate) fn legacy_local_route_base_url(base_url: &str) -> bool {
 }
 
 impl SavedModel {
+    /// 生效路由=身份的协议维（review P2 r10）：endpoint_mode 显式时取之
+    /// （trim+小写）；否则按 preset 推导——`openai_responses` 跑 Responses
+    /// 线（openai_responses_wire_model），Anthropic preset 跑 Messages 原生
+    /// 线（bridge 派发到内建 anthropic provider），其余 preset（含 custom
+    /// `openai_compatible`）跑 Chat Completions 线。目录里自定义选择的
+    /// endpoint_mode 都为空，线由 preset 决定——不按 preset 推导的话，
+    /// 同一网关 URL+模型的 Chat 与 Responses 两条合法配置会被身份折叠成
+    /// 一条，Messages 与 Chat 同理（review P2：两种协议对同一
+    /// (model, base_url) 是两条合法配置，身份必须区分实际生效协议）。
+    /// 与前端 effectiveRouteKey 同一契约。
+    pub fn effective_route(&self) -> String {
+        if let Some(mode) = self.endpoint_mode.as_deref() {
+            let mode = mode.trim();
+            if !mode.is_empty() {
+                return mode.to_lowercase();
+            }
+        }
+        match self.preset {
+            ModelPreset::OpenaiResponses => "openai_responses".to_string(),
+            ModelPreset::Anthropic => "anthropic_messages".to_string(),
+            _ => String::new(),
+        }
+    }
+
     /// Operator-owned endpoint: locally self-hosted (LocalVllm) or a
     /// user-entered OpenAI-compatible / custom endpoint. The output ceiling
     /// of these endpoints is the deployer's own responsibility; the host
@@ -1107,6 +1139,10 @@ pub struct UserPrefs {
 struct ParsedSettings {
     prefs: UserPrefs,
     allow_normalization_persist: bool,
+    /// 读取降级(r13 复审 P2):文件存在但不可解析——settings.json 损坏时
+    /// 回退默认值,但这次「成功读取」不是权威观察。由 load 的 provenance
+    /// 向上传递,list_models 据此给前端打 fallback 标记。
+    degraded: bool,
     /// Set when `color_scheme` was just derived from `theme` because the old
     /// settings lacked the key (see the parse comment). Counted into the
     /// normalization persist gate so the derived value lands on disk at the
@@ -1150,6 +1186,16 @@ impl UserPrefs {
         Self::load_unlocked_with_migration(true).0
     }
 
+    /// 读取降级探针(r13 复审 P2):list_models 专用——「成功读取」必须区分
+    /// 权威内容与降级默认值。settings.json 存在但读不出(非 NotFound 错误)
+    /// 或内容不可解析时,第二位为 true:该响应里的(空)模型列表不是权威
+    /// 观察,前端按失败等价处理(冻结守卫、缺席不算删除证据)。
+    pub fn load_with_read_provenance() -> (Self, bool) {
+        let _guard = lock_user_prefs();
+        let (prefs, _migration, read_degraded) = Self::load_unlocked_with_migration(true);
+        (prefs, read_degraded)
+    }
+
     fn defaults_for_system_locale(locale: Option<&str>) -> Self {
         Self {
             language: Language::from_system_locale(locale),
@@ -1166,10 +1212,13 @@ impl UserPrefs {
 
     fn parse_settings_with_state(raw: Option<&str>, system_locale: Option<&str>) -> ParsedSettings {
         let Some(raw) = raw else {
+            // 文件缺失(全新安装)= 干净的权威空态,不是降级;读取型失败
+            // (EIO 等)在 load_unlocked_with_migration 里按错误类别补标。
             return ParsedSettings {
                 prefs: Self::defaults_for_system_locale(system_locale),
                 allow_normalization_persist: false,
                 color_scheme_derived: false,
+                degraded: false,
             };
         };
         let value: serde_json::Value = match serde_json::from_str(raw) {
@@ -1182,6 +1231,7 @@ impl UserPrefs {
                     prefs: Self::defaults_for_system_locale(system_locale),
                     allow_normalization_persist: false,
                     color_scheme_derived: false,
+                    degraded: true,
                 };
             }
         };
@@ -1208,6 +1258,7 @@ impl UserPrefs {
                     prefs: Self::defaults_for_system_locale(system_locale),
                     allow_normalization_persist: false,
                     color_scheme_derived: false,
+                    degraded: true,
                 };
             }
         };
@@ -1226,6 +1277,7 @@ impl UserPrefs {
             prefs,
             allow_normalization_persist: true,
             color_scheme_derived,
+            degraded: false,
         }
     }
 
@@ -1241,13 +1293,24 @@ impl UserPrefs {
     /// settings.json without it — erasing the credential from its only
     /// durable location. Callers that persist must refuse first (same gate
     /// as the GUI's `prepare_prefs_for_save`).
-    fn load_unlocked_with_migration(persist_normalized: bool) -> (Self, CredentialMigrationResult) {
+    /// 第三位 = 读取降级(r13 复审 P2):settings.json 存在但读不出来
+    /// (EIO/权限等非 NotFound 错误)或内容不可解析——这次加载回退了默认
+    /// 值,不是权威观察。缺失文件(全新安装)不算降级。
+    fn load_unlocked_with_migration(
+        persist_normalized: bool,
+    ) -> (Self, CredentialMigrationResult, bool) {
         let path = super::paths::settings_path();
-        let raw = std::fs::read_to_string(&path).ok();
+        let read_result = std::fs::read_to_string(&path);
+        let read_degraded = match &read_result {
+            Ok(_) => false,
+            Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+        };
+        let raw = read_result.ok();
         let system_locale = crate::platform::os::current_system_locale();
         let mut parsed = Self::parse_settings_with_state(raw.as_deref(), system_locale.as_deref());
         let allow_normalization_persist = parsed.allow_normalization_persist;
         let color_scheme_derived = parsed.color_scheme_derived;
+        let read_degraded = read_degraded || parsed.degraded;
         let prefs = &mut parsed.prefs;
         // 必须在 migrate_models/normalize 改写前记录；否则只能修正本次运行的内存值，
         // save gate 看不到变化，旧域名会永久留在 settings.json 中、每次启动重复迁移。
@@ -1384,7 +1447,7 @@ impl UserPrefs {
             }
         }
         prefs.sanitize_plaintext_api_keys();
-        (parsed.prefs, migration)
+        (parsed.prefs, migration, read_degraded)
     }
 
     fn save_unlocked(&self) -> std::io::Result<()> {
@@ -1467,10 +1530,41 @@ impl UserPrefs {
         F: FnOnce(&mut Self) -> Result<(), String>,
         C: FnOnce(),
     {
+        Self::update_transaction_with_recovery(mutate, post_commit, || Ok(()))
+    }
+
+    /// Same critical section and `post_commit` hook as
+    /// [`Self::update_transaction_with_post_commit`], plus an
+    /// `on_commit_failure` hook that runs when `save_unlocked()` fails,
+    /// while both locks are STILL HELD.
+    ///
+    /// The hook exists for in-lock rollback of keyring writes the mutate
+    /// closure already made (a Replace that captured the previous secret
+    /// and then failed the preferences commit): running the rollback after
+    /// the locks are released races a concurrent writer that may commit a
+    /// NEWER secret for the same deterministic reference between this
+    /// transaction's failure and the rollback — the stale restore would
+    /// then silently undo the writer's committed replacement. Under the
+    /// lock the two saves are totally ordered, the same barrier the
+    /// deferred-delete `post_commit` hook applies on the success path.
+    ///
+    /// Recovery errors are never swallowed: they are appended to the save
+    /// error so the caller reports both the failed commit and the failed
+    /// rollback (the credential may be left on the replacement's value).
+    pub fn update_transaction_with_recovery<F, C, R>(
+        mutate: F,
+        post_commit: C,
+        on_commit_failure: R,
+    ) -> Result<Self, String>
+    where
+        F: FnOnce(&mut Self) -> Result<(), String>,
+        C: FnOnce(),
+        R: FnOnce() -> Result<(), String>,
+    {
         let _guard = lock_user_prefs();
         let _file_lock = lock_settings_file()
             .map_err(|error| format!("acquire settings lock failed: {error}"))?;
-        let (mut prefs, migration) = Self::load_unlocked_with_migration(false);
+        let (mut prefs, migration, read_degraded) = Self::load_unlocked_with_migration(false);
         // round-41 review M1：迁移失败时明文 key 只存在于内存，而 save_unlocked
         // 无条件 sanitize 后整文档落盘——凭据会从它唯一的持久位置被抹掉，写入方
         // 还报成功。与 GUI `prepare_prefs_for_save` 同一闸门：拒绝整个事务，
@@ -1478,10 +1572,48 @@ impl UserPrefs {
         if migration.has_failures() {
             return Err(CREDENTIAL_STORE_UNAVAILABLE_ERROR.to_string());
         }
-        mutate(&mut prefs)?;
-        prefs
-            .save_unlocked()
-            .map_err(|error| format!("save settings failed: {error:#}"))?;
+        // 读取降级闸门（review P2）：文件存在但读不出/不可解析 ≠ 首次运行的
+        // 文件缺失——降级读返回回退默认值，此处直接 mutate + 整文档落盘会用
+        // 默认值覆盖磁盘上现存的模型与无关偏好。必须在 mutate 前中止事务；
+        // NotFound 路径不置 degraded，真正的新装首写不受影响。
+        if read_degraded {
+            return Err(
+                "settings read degraded: the existing settings file could not be read or parsed; refusing a whole-document overwrite (fix or remove settings.json, then retry)"
+                    .to_string(),
+            );
+        }
+        if let Err(error) = mutate(&mut prefs) {
+            // Round-36 review (J P2 + zhuowp P2, round eight): a mutation
+            // error is a transaction failure exactly like a failed commit —
+            // the closure may already have written a keyring secret before
+            // the refusing check (an occupied-identity conflict discovered
+            // after a stock conversion removed the row), so the in-lock
+            // recovery must run here too, BEFORE either lock is released.
+            // Previously only save_unlocked failures reached the hook and a
+            // rejected Add left its credential write behind.
+            let recovery = on_commit_failure();
+            return Err(match recovery {
+                Ok(()) => error,
+                Err(recovery_error) => {
+                    format!("{error:#}; rolling back the credential also failed: {recovery_error}")
+                }
+            });
+        }
+        if let Err(error) = prefs.save_unlocked() {
+            // In-lock recovery (review P2): the caller's failure rollback
+            // runs BEFORE either lock is released — a restore executed
+            // after release races a concurrent writer that may commit a
+            // newer secret for the same reference, and the stale restore
+            // would silently undo it. Recovery errors are appended to the
+            // save error, never swallowed.
+            let recovery = on_commit_failure();
+            return Err(match recovery {
+                Ok(()) => format!("save settings failed: {error:#}"),
+                Err(recovery_error) => format!(
+                    "save settings failed: {error:#}; restoring the previous credential also failed: {recovery_error}"
+                ),
+            });
+        }
         post_commit();
         // 返回再次从磁盘解析的规范化结果，保证桥接层内存状态与实际持久化内容一致。
         Ok(Self::load_unlocked_with_migration(false).0)
@@ -1540,6 +1672,17 @@ impl UserPrefs {
             .unwrap_or_else(|| preset.default_base_url().to_string());
         let api_key = self.advanced.custom_api_key.clone().unwrap_or_default();
         let id = "default".to_string();
+        // Round-36 review (J P2-1, round three): a row converted from a
+        // legacy configuration is USER data — the key/identity came from the
+        // user's old advanced fields — and must stay authoritative. Only a
+        // row synthesized from pure defaults is replaceable stock.
+        let legacy_custom = [
+            &self.advanced.custom_api_key,
+            &self.advanced.custom_model_name,
+            &self.advanced.custom_base_url,
+        ]
+        .iter()
+        .any(|value| value.as_deref().is_some_and(|s| !s.trim().is_empty()));
         self.advanced.saved_models.push(SavedModel {
             auth_mode: None,
             id: id.clone(),
@@ -1561,6 +1704,7 @@ impl UserPrefs {
             credential_state: CredentialState::Missing,
             has_secret: false,
             credential_action: None,
+            first_run_synthesized: !legacy_custom,
         });
         self.advanced.saved_models[0].normalize_alias();
         self.advanced.saved_models[0].normalize_route_limits();
@@ -1836,16 +1980,48 @@ impl UserPrefs {
         self.advanced.saved_models.iter().find(|m| m.id == id)
     }
 
-    /// 增或改(按 id)一条模型。
-    pub fn upsert_model(&mut self, mut m: SavedModel) {
+    /// 增或改(按 id)一条模型。返回实际保留的记录 id。
+    ///
+    /// 冲突语义（review P2）：incoming id 命中=原地更新（用户显式选择的记
+    /// 录）；否则若规范化身份与其他 id 的记录一致 → Err 冲突（一个 Add 到
+    /// 达被占身份不得替换用户未选择的记录——CLI/表单的过时列表足以触达此
+    /// 路径，冲突让调用方报"已存在"或幂等返回既有 id）。规范线与前端
+    /// modelDuplicationKey 同一契约：model trim+小写+剥一个尾 `:latest`，
+    /// 端点 trim→strip suffix→trim+小写；生效路由（endpoint_mode）是身份
+    /// 的一部分——同一网关可在同一 base URL 下以两种协议服务同一模型，
+    /// 与 resolve_model_identity/destination_conflicts 的三参身份同一线。
+    pub fn upsert_model(&mut self, mut m: SavedModel) -> Result<String, String> {
         m.normalize_alias();
         m.normalize_provider_metadata();
         m.normalize_route_limits();
         if let Some(existing) = self.advanced.saved_models.iter_mut().find(|x| x.id == m.id) {
+            let id = m.id.clone();
+            // Round-36 review (J P2-1, round three): an explicit update of an
+            // existing id converts the record to USER-owned configuration —
+            // synthesis provenance must not survive it. Clone-based editors
+            // (the CLI edit path carries the row's flag through) otherwise
+            // leave a user-edited row replaceable by a later matching Add.
+            // The GUI rebuilds the row from the payload (flag defaults to
+            // false), so this only fires for carried provenance.
+            m.first_run_synthesized = false;
             *existing = m;
-        } else {
-            self.advanced.saved_models.push(m);
+            return Ok(id);
         }
+        let m_url = canonical_url_key(&m.base_url);
+        if self.advanced.saved_models.iter().any(|x| {
+            let x_url = canonical_url_key(&x.base_url);
+            identity_ids_conflict(&m.model, m.preset, &x.model, x.preset)
+                && x_url == m_url
+                && x.effective_route() == m.effective_route()
+        }) {
+            return Err(format!(
+                "a model with the same name and endpoint already exists: {} at {}",
+                m.model, m.base_url
+            ));
+        }
+        let id = m.id.clone();
+        self.advanced.saved_models.push(m);
+        Ok(id)
     }
 
     /// 删一条模型;若删的是当前 active,回退到列表首条。
@@ -1856,6 +2032,127 @@ impl UserPrefs {
                 self.advanced.saved_models.first().map(|m| m.id.clone());
         }
     }
+
+    /// 合成默认行的引入语义（round-36 review zhuowp P2-3）：全新安装经
+    /// `migrate_models` 合成的 stock 首运行行（id 固定 `"default"`、无凭据
+    /// 签名）不是用户的权威选择——解析命中它的 add **替换**该行（行被移除、
+    /// active 迁出），而不是按幂等报告 stock id 或按占用冲突拒绝。任何带
+    /// 凭据/非缺省凭据状态的 `"default"` 行都是权威数据，不受影响。返回是
+    /// 否移除了该行。
+    pub fn remove_synthesized_default_row(&mut self, id: &str) -> bool {
+        if id != "default" {
+            return false;
+        }
+        let Some(idx) = self
+            .advanced
+            .saved_models
+            .iter()
+            .position(|model| model.id == id && model.first_run_synthesized)
+        else {
+            // Round-36 review (J+zhuowp P2-1, round two): absence of a
+            // credential is NOT synthesis evidence — a persisted keyless
+            // stock-identity row the user renamed/limits-edited is
+            // authoritative. Only migration provenance (the
+            // first_run_synthesized flag set by migrate_models) marks the
+            // replaceable stock row.
+            return false;
+        };
+        self.advanced.saved_models.remove(idx);
+        if self.advanced.active_model_id.as_deref() == Some(id) {
+            self.advanced.active_model_id = None;
+        }
+        true
+    }
+
+    /// 身份解析（review P2）：返回与本记录规范化身份一致的既有记录 id（若
+    /// 存在），否则返回本记录自己的 id。供凭据处理前的 save_model 调用方
+    /// 使用——凭据 arm 必须把保留记录视为 old（keep-existing 键保住保留记
+    /// 录的密钥而非降级 Missing）。规范化线与 upsert_model/前端
+    /// modelDuplicationKey 同一契约：model trim+小写，`:latest` 别名仅按
+    /// preset 作用域折叠（本地家族剥一个尾 `:latest`，custom/云保持精确
+    /// ID——review P2），端点 trim→strip suffix→trim。
+    pub fn resolve_model_identity(
+        &self,
+        model: &str,
+        preset: ModelPreset,
+        base_url: &str,
+        route: Option<&str>,
+    ) -> Option<String> {
+        let m_url = canonical_url_key(base_url);
+        self.advanced
+            .saved_models
+            .iter()
+            .find(|x| {
+                let x_url = canonical_url_key(&x.base_url);
+                // The effective WIRE route is part of the identity (review
+                // P2; preset-derived since r10): a gateway can serve the same
+                // model at the same base URL under Chat and Responses wires,
+                // and both custom presets leave endpoint_mode empty — the
+                // route derives from endpoint_mode else the preset. The id
+                // comparison is the round-35 dual line: exact bytes across
+                // forms, lane fold within the local family.
+                identity_ids_conflict(model, preset, &x.model, x.preset)
+                    && x_url == m_url
+                    && x.effective_route().as_str() == route.unwrap_or("")
+            })
+            .map(|x| x.id.clone())
+    }
+
+    /// 终态目的地冲突检查（review P2；round-36 改为引入语义）：排除
+    /// exclude_id 后，**本次编辑是否引入新的身份冲突**——proposed 身份与
+    /// 某条既有记录同槽，而 old 身份与该记录不同槽。legacy 重复对的未变
+    /// 身份编辑照常放行（对 x 的同槽关系 old/new 相同，不构成引入）；
+    /// 规范化线与 resolve_model_identity/upsert 同一契约。
+    /// Round-36 review (J P2 + zhuowp P2, round eight): does `record`'s
+    /// identity already belong to ANOTHER surviving row? The Add-side
+    /// pre-check for the stock-conversion arm — the conversion retains the
+    /// stock id, which can exact-match a surviving cross-family spelling
+    /// (Local folded vs custom literal) that upsert_model would refuse only
+    /// AFTER the credential write. Callers check BEFORE any side effect so
+    /// a refused conversion is a total no-op.
+    pub fn identity_occupied(&self, exclude_id: &str, record: &SavedModel) -> bool {
+        let record_url = canonical_url_key(&record.base_url);
+        self.advanced.saved_models.iter().any(|x| {
+            let x_url = canonical_url_key(&x.base_url);
+            x.id != exclude_id
+                && identity_ids_conflict(&record.model, record.preset, &x.model, x.preset)
+                && x_url == record_url
+                && x.effective_route() == record.effective_route()
+        })
+    }
+
+    pub fn destination_conflicts(
+        &self,
+        exclude_id: &str,
+        old_record: &SavedModel,
+        new_record: &SavedModel,
+    ) -> bool {
+        // Round-36 review (zhuowp P2): the edit blocks only when it
+        // INTRODUCES a conflict — the proposed identity collides with
+        // another record that the OLD identity did not. Comparing old and
+        // proposed against every other id separately keeps ordinary edits
+        // to legacy duplicates proceeding (their conflict relation is
+        // identical), while a lane switch that lands on a third record's
+        // identity is refused instead of silently persisting two
+        // conflicting rows.
+        let same_slot = |a: &SavedModel, b: &SavedModel| {
+            identity_ids_conflict(&a.model, a.preset, &b.model, b.preset)
+                && canonical_url_key(&a.base_url) == canonical_url_key(&b.base_url)
+                && a.effective_route().as_str() == b.effective_route().as_str()
+        };
+        self.advanced
+            .saved_models
+            .iter()
+            .any(|x| x.id != exclude_id && !same_slot(old_record, x) && same_slot(new_record, x))
+    }
+
+    /// 归一化一条模型记录（upsert 与凭据解析的调用方共用）：别名/提供方
+    /// 元数据/路由限额。save pass 的整列表归一走 normalize_saved_model_metadata。
+    pub fn normalize_model_record(&self, m: &mut SavedModel) {
+        m.normalize_alias();
+        m.normalize_provider_metadata();
+        m.normalize_route_limits();
+    }
 }
 
 #[cfg(test)]
@@ -1863,6 +2160,7 @@ mod tests {
     use super::*;
     use crate::platform::credential_store::MemoryCredentialStore;
     use crate::platform::paths::tests::ENV_LOCK;
+    use crate::platform::prefs::model::canonical_model_id;
     use crate::platform::test_support::with_temp_home;
 
     /// Keyring stand-in shared by the fallback-miss pins below: `get` always
@@ -1963,7 +2261,7 @@ mod tests {
 
         let mut prefs = UserPrefs::default();
         prefs.advanced.saved_models.clear();
-        prefs.upsert_model(SavedModel {
+        let _ = prefs.upsert_model(SavedModel {
             auth_mode: None,
             alias: Some("  Daily assistant  ".to_string()),
             ..legacy.clone()
@@ -1973,7 +2271,7 @@ mod tests {
             Some("Daily assistant")
         );
 
-        prefs.upsert_model(SavedModel {
+        let _ = prefs.upsert_model(SavedModel {
             auth_mode: None,
             alias: Some("   ".to_string()),
             ..legacy
@@ -2004,17 +2302,788 @@ mod tests {
             credential_state: CredentialState::Missing,
             has_secret: false,
             credential_action: None,
+            first_run_synthesized: false,
         };
         let mut prefs = UserPrefs::default();
         prefs.advanced.saved_models.clear();
 
-        prefs.upsert_model(local);
+        let _ = prefs.upsert_model(local);
         assert!(prefs.model_by_id("local-model").unwrap().alias.is_none());
 
         prefs.advanced.saved_models[0].alias = Some("Legacy local alias".into());
         prefs.normalize_saved_model_metadata();
         assert!(prefs.model_by_id("local-model").unwrap().alias.is_none());
         assert!(!serde_json::to_string(&prefs).unwrap().contains("alias"));
+    }
+
+    fn saved_record(id: &str, model: &str, base_url: &str) -> SavedModel {
+        SavedModel {
+            auth_mode: None,
+            id: id.into(),
+            name: format!("{id} name"),
+            alias: None,
+            preset: ModelPreset::LocalVllm,
+            context_window_tokens: None,
+            max_output_tokens: None,
+            reasoning_effort: None,
+            model: model.into(),
+            base_url: base_url.into(),
+            provider_kind: None,
+            vendor: None,
+            endpoint_mode: None,
+            image_capability_override: ImageCapabilityOverride::default(),
+            vision_model_id: None,
+            api_key: String::new(),
+            credential_ref: None,
+            credential_state: CredentialState::Missing,
+            has_secret: false,
+            credential_action: None,
+            first_run_synthesized: false,
+        }
+    }
+
+    /// Occupied-identity conflict (review P2): a fresh record id whose
+    /// canonical (normalized) identity already exists must be REJECTED, not
+    /// reconciled onto the stored record and not appended as a twin — a
+    /// caller with a stale list must surface "already exists" (or resolve
+    /// the identity first, as the GUI/CLI save paths do) instead of
+    /// replacing a record the user did not select. Covers the
+    /// degraded-first-read window where the form allocates a new id without
+    /// authoritative identity evidence.
+    #[test]
+    fn upsert_rejects_a_fresh_id_whose_identity_already_exists() {
+        let mut prefs = UserPrefs::default();
+        prefs.advanced.saved_models.clear();
+        // A record whose stored spelling is the NOT-yet-canonical "/v1/"
+        // (pre-normalization write); the incoming form URL is the raw
+        // "/v1//chat/completions" that normalizes to "/v1" — the stored
+        // record must be found through the same strip.
+        let _ = prefs.upsert_model(saved_record(
+            "origin",
+            "glm-5",
+            "https://api.example.com/v1/",
+        ));
+
+        let error = prefs
+            .upsert_model(saved_record(
+                "fresh-id",
+                "glm-5",
+                "https://api.example.com/v1//chat/completions",
+            ))
+            .expect_err("an occupied identity must conflict");
+
+        assert!(
+            error.contains("already exists"),
+            "the error must name the conflict: {error}"
+        );
+        assert_eq!(prefs.advanced.saved_models.len(), 1, "no twin appended");
+        let kept = prefs.model_by_id("origin").expect("existing id kept");
+        assert_eq!(kept.name, "origin name", "stored record untouched");
+        // The append arm normalized the stored spelling at push time (the
+        // trim the suffix strip runs); the CONFLICT upsert must not have
+        // touched either the fields or the identity — that is what this
+        // test pins.
+        assert_eq!(kept.base_url, "https://api.example.com/v1");
+    }
+
+    /// Canonical-fold parity with the frontend key (review P2): host-case
+    /// variants and one trailing `:latest` are the SAME identity at the
+    /// locked write boundary, exactly as modelDuplicationKey folds them —
+    /// a fresh id landing on one conflicts; a genuinely different
+    /// canonical identity appends.
+    #[test]
+    fn upsert_folds_canonical_equivalents_consistently() {
+        let mut prefs = UserPrefs::default();
+        prefs.advanced.saved_models.clear();
+        let _ = prefs.upsert_model(saved_record("stored", "glm-5", "https://EXAMPLE.test/v1"));
+
+        // Host-case variant: one frontend key, so one native identity.
+        let error = prefs
+            .upsert_model(saved_record("fresh-1", "glm-5", "https://example.test/v1"))
+            .expect_err("host case folds to one identity");
+        assert!(error.contains("already exists"), "{error}");
+        assert_eq!(prefs.advanced.saved_models.len(), 1, "host case folds");
+
+        // One trailing :latest on the model folds...
+        let error = prefs
+            .upsert_model(saved_record(
+                "fresh-2",
+                "glm-5:latest",
+                "https://example.test/v1",
+            ))
+            .expect_err(":latest folds to one identity");
+        assert!(error.contains("already exists"), "{error}");
+        assert_eq!(prefs.advanced.saved_models.len(), 1, ":latest folds");
+        // ...but the SAME id still updates in place through the fold.
+        let _ = prefs.upsert_model(saved_record(
+            "stored",
+            "glm-5:latest",
+            "https://example.test/v1",
+        ));
+        assert_eq!(prefs.model_by_id("stored").unwrap().model, "glm-5:latest");
+
+        // A different tag or a deeper :latest is a different identity.
+        let _ = prefs.upsert_model(saved_record(
+            "fresh-3",
+            "glm-5:v1",
+            "https://example.test/v1",
+        ));
+        assert_eq!(
+            prefs.advanced.saved_models.len(),
+            2,
+            "a different tag is a different identity"
+        );
+        let _ = prefs.upsert_model(saved_record(
+            "fresh-4",
+            "glm-5:latest:latest",
+            "https://example.test/v1",
+        ));
+        assert_eq!(
+            prefs.advanced.saved_models.len(),
+            3,
+            "a deeper :latest never folds"
+        );
+    }
+
+    /// 作用域化别名（review P2）：custom/云 preset 对精确 ID 定义各自语义
+    /// ——注册表代理可同时服务 `x` 与 `x:latest` 两个不同模型，别名折叠
+    /// 只属于定义了该等价关系的本地家族（local_vllm 的探测丰富器）。同
+    /// preset 的精确 ID 与 `:latest` 字面量后缀必须落成两条记录，且解析
+    /// 层不把 custom 的新 Add 折进 custom 的 `:latest` 记录。
+    #[test]
+    fn custom_presets_keep_exact_ids_distinct_from_latest_suffix() {
+        let mut prefs = UserPrefs {
+            advanced: Default::default(),
+            ..Default::default()
+        };
+        let mut suffixed = saved_record("custom-b", "glm-5:latest", "https://registry.test/v1");
+        suffixed.preset = ModelPreset::OpenaiCompatible;
+        let _ = prefs
+            .upsert_model(suffixed)
+            .expect("the :latest id lands as the only custom record");
+
+        // A custom add of the bare id must NOT fold into the :latest
+        // record — it is a distinct configuration for custom gateways.
+        let mut incoming = saved_record("custom-a", "glm-5", "https://registry.test/v1");
+        incoming.preset = ModelPreset::OpenaiCompatible;
+        assert!(
+            prefs
+                .resolve_model_identity(
+                    &incoming.model,
+                    incoming.preset,
+                    &incoming.base_url,
+                    Some(&incoming.effective_route()),
+                )
+                .is_none(),
+            "a custom bare id must not resolve onto the custom :latest record"
+        );
+        let _ = prefs
+            .upsert_model(incoming)
+            .expect("the bare id lands as a distinct custom record");
+        assert_eq!(
+            prefs.advanced.saved_models.len(),
+            2,
+            "custom exact ID and its :latest literal stay distinct"
+        );
+
+        // The resolver agrees in the other direction too.
+        let mut suffixed_incoming = saved_record(
+            "custom-incoming",
+            "glm-5:latest",
+            "https://registry.test/v1",
+        );
+        suffixed_incoming.preset = ModelPreset::OpenaiCompatible;
+        let hit = prefs.resolve_model_identity(
+            &suffixed_incoming.model,
+            suffixed_incoming.preset,
+            &suffixed_incoming.base_url,
+            Some(&suffixed_incoming.effective_route()),
+        );
+        assert_eq!(
+            hit.as_deref(),
+            Some("custom-b"),
+            "the :latest add resolves onto its own exact record (keyless idempotence)"
+        );
+
+        // The local family keeps its fold: the same pair under local_vllm
+        // collapses to one identity (the r2 matcher-alignment contract).
+        let mut local_suffixed =
+            saved_record("local-b", "glm-5:latest", "https://registry.test/v1");
+        local_suffixed.preset = ModelPreset::LocalVllm;
+        prefs
+            .upsert_model(local_suffixed)
+            .expect_err("the local family still folds :latest into the bare id");
+    }
+
+    /// 精确大小写保留（review P2 round-34，FastChat 式精确匹配网关）：
+    /// custom preset 下 `Glm-5` 与 `glm-5` 在同一端点是两条合法配置——
+    /// 手工守卫与持久化比较都不得折叠大小写；本地家族保留自己的大小写
+    /// 折叠（别名等价只属于定义它的 provider 契约）。
+    #[test]
+    fn custom_presets_keep_case_distinct_ids_exact() {
+        assert_eq!(
+            canonical_model_id("Glm-5", ModelPreset::OpenaiCompatible),
+            "Glm-5",
+            "custom ids keep exact case (trim only)"
+        );
+        assert_eq!(
+            canonical_model_id("  GLM-5:latest  ", ModelPreset::OpenaiCompatible),
+            "GLM-5:latest",
+            "custom ids keep exact case and the :latest literal (no alias fold)"
+        );
+        assert_eq!(
+            canonical_model_id(" LLAMA3 ", ModelPreset::LocalVllm),
+            "llama3",
+            "the local family keeps its case fold"
+        );
+
+        let mut prefs = UserPrefs::default();
+        prefs.advanced.saved_models.clear();
+        let mut stored = saved_record("custom-case-a", "Glm-5", "https://registry.test/v1");
+        stored.preset = ModelPreset::OpenaiCompatible;
+        let _ = prefs
+            .upsert_model(stored)
+            .expect("the exact-case id lands as its own custom record");
+
+        let mut incoming = saved_record("custom-case-b", "glm-5", "https://registry.test/v1");
+        incoming.preset = ModelPreset::OpenaiCompatible;
+        assert!(
+            prefs
+                .resolve_model_identity(
+                    &incoming.model,
+                    incoming.preset,
+                    &incoming.base_url,
+                    Some(&incoming.effective_route()),
+                )
+                .is_none(),
+            "a case-twin custom id must not resolve onto the exact-case record"
+        );
+        let _ = prefs
+            .upsert_model(incoming)
+            .expect("the case-distinct id lands as a second custom record");
+        assert_eq!(
+            prefs.advanced.saved_models.len(),
+            2,
+            "custom case-distinct ids stay distinct at the write boundary"
+        );
+
+        // The local family still folds the case twin into one identity.
+        let mut local_stored = saved_record("local-case-a", "llama3", "https://ollama.test");
+        local_stored.preset = ModelPreset::LocalVllm;
+        let _ = prefs
+            .upsert_model(local_stored)
+            .expect("the local bare name lands");
+        let mut local_twin = saved_record("local-case-b", "LLAMA3", "https://ollama.test");
+        local_twin.preset = ModelPreset::LocalVllm;
+        assert_eq!(
+            prefs
+                .resolve_model_identity(
+                    &local_twin.model,
+                    local_twin.preset,
+                    &local_twin.base_url,
+                    Some(&local_twin.effective_route()),
+                )
+                .as_deref(),
+            Some("local-case-a"),
+            "the local family folds the case twin (alias comparison scoped to the provider contract)"
+        );
+    }
+
+    /// 跨表单精确同一性（review P2 round-35，zhuowp/J 双重确认）：Local
+    /// `MiXeD` 与 custom `MiXeD` 在同端点同路由是同一 wire ID 的同一落点
+    /// ——resolve 必须命中、upsert 必须拒绝；custom 大小写变体与跨表单的
+    /// local/custom 大小写不同对保持各自独立（fix17 契约不回退）。
+    #[test]
+    fn cross_form_exact_ids_conflict_but_case_variants_stay_distinct() {
+        let mut prefs = UserPrefs::default();
+        prefs.advanced.saved_models.clear();
+        let mut local = saved_record("form-local", "MiXeD", "https://registry.test/v1");
+        local.preset = ModelPreset::LocalVllm;
+        let _ = prefs
+            .upsert_model(local)
+            .expect("the local mixed-case id lands");
+
+        // Custom form, SAME exact bytes, same endpoint, default Chat route:
+        // the resolver must cross the forms (the local lane folds the case
+        // away; the exact line does not) and the upsert must refuse.
+        let mut custom = saved_record("form-custom", "MiXeD", "https://registry.test/v1");
+        custom.preset = ModelPreset::OpenaiCompatible;
+        assert_eq!(
+            prefs
+                .resolve_model_identity(
+                    &custom.model,
+                    custom.preset,
+                    &custom.base_url,
+                    Some(&custom.effective_route()),
+                )
+                .as_deref(),
+            Some("form-local"),
+            "the exact same wire id resolves across forms"
+        );
+        assert!(
+            prefs.upsert_model(custom).is_err(),
+            "the exact same wire id at the same endpoint/route cannot persist twice"
+        );
+
+        // Case-DISTINCT across forms stays distinct (fix17 contract): local
+        // llama3 vs custom LLAMA3 do not cross.
+        let mut local_bare = saved_record("form-local-2", "llama3", "https://registry.test/v1");
+        local_bare.preset = ModelPreset::LocalVllm;
+        let _ = prefs.upsert_model(local_bare);
+        let mut custom_case = saved_record("form-custom-2", "LLAMA3", "https://registry.test/v1");
+        custom_case.preset = ModelPreset::OpenaiCompatible;
+        assert!(
+            prefs
+                .resolve_model_identity(
+                    &custom_case.model,
+                    custom_case.preset,
+                    &custom_case.base_url,
+                    Some(&custom_case.effective_route()),
+                )
+                .is_none(),
+            "a case-distinct custom id must not resolve onto the local record"
+        );
+        assert!(prefs.upsert_model(custom_case).is_ok());
+
+        // Custom case twins stay distinct through the dual line.
+        let mut custom_twin = saved_record("form-custom-3", "llama3", "https://registry.test/v1");
+        custom_twin.preset = ModelPreset::OpenaiCompatible;
+        assert!(
+            prefs.upsert_model(custom_twin).is_err(),
+            "exact twin conflicts"
+        );
+        let mut custom_variant =
+            saved_record("form-custom-4", "LLaMA3", "https://registry.test/v1");
+        custom_variant.preset = ModelPreset::OpenaiCompatible;
+        assert!(
+            prefs.upsert_model(custom_variant).is_ok(),
+            "custom case variants keep exact bytes"
+        );
+    }
+
+    /// 合成默认行替换（round-36 review zhuowp P2-3）：全新安装合成的
+    /// stock 首运行行（id "default"、无凭据）被 add 命中时按**替换**处理
+    /// ——行被移除、active 迁出到新记录、请求的名称/限额落在新 id 上；
+    /// 带 key 的 add 同样成功（不再按占用拒绝）。带凭据的 "default" 行是
+    /// 权威数据，不受影响。
+    #[test]
+    fn add_replaces_the_synthesized_default_row() {
+        let mut prefs = UserPrefs::default();
+        prefs.migrate_models();
+        // Round-36 review (J P2, Linux default): ModelPreset::default() is
+        // platform-dependent (LocalVllm with qwen36_35b_256k on Linux,
+        // DeepSeek elsewhere) — derive the expectation from the chosen
+        // preset instead of pinning a host-specific model string.
+        let preset = ModelPreset::default();
+        let expected_model = preset.default_model().to_string();
+        assert_eq!(
+            prefs.model_by_id("default").map(|m| m.model.as_str()),
+            Some(expected_model.as_str()),
+            "the stock first-run row is synthesized with the platform default model"
+        );
+        assert_eq!(prefs.advanced.active_model_id.as_deref(), Some("default"));
+
+        // Round-36 review (zhuowp P2-1, keyless persisted control): a
+        // PERSISTED keyless row on the stock identity is authoritative —
+        // provenance, not the credential signature, decides replaceability.
+        let mut persisted = saved_record(
+            "default",
+            expected_model.as_str(),
+            "http://127.0.0.1:11434/v1",
+        );
+        persisted.preset = ModelPreset::LocalVllm;
+        persisted.name = "renamed by the user".into();
+        persisted.first_run_synthesized = false;
+        prefs.advanced.saved_models.clear();
+        prefs.advanced.saved_models.push(persisted);
+        prefs.advanced.active_model_id = Some("default".into());
+        assert!(
+            !prefs.remove_synthesized_default_row("default"),
+            "a PERSISTED keyless stock-identity row (no provenance flag) is authoritative — the user renamed it — and is never synthesized-replaceable"
+        );
+
+        // The synthesized row (provenance set at migration) IS replaceable:
+        // rebuild a FRESH install via the real migration (the persisted
+        // control cleared its list, so re-running migrate_models on the same
+        // prefs would normalize instead of synthesize) and let the
+        // requested configuration land on a fresh id.
+        let mut prefs = UserPrefs::default();
+        prefs.migrate_models();
+        assert!(
+            prefs
+                .advanced
+                .saved_models
+                .iter()
+                .all(|m| m.first_run_synthesized),
+            "the rebuilt install synthesizes stock rows only"
+        );
+        let mut requested = saved_record("fresh-1", "mixer-14b", "http://127.0.0.1:8100/v1");
+        requested.preset = ModelPreset::LocalVllm;
+        requested.api_key = "sk-test".into();
+        requested.has_secret = true;
+        requested.credential_state = CredentialState::Configured;
+        let landed = prefs
+            .remove_synthesized_default_row("default")
+            .then(|| {
+                prefs.advanced.saved_models.push(requested);
+                prefs.advanced.active_model_id = Some("fresh-1".into());
+            })
+            .is_some();
+        assert!(landed, "the synthesized row is removed");
+        assert_eq!(
+            prefs.advanced.saved_models.len(),
+            1,
+            "only the requested record remains"
+        );
+        assert_eq!(
+            prefs.advanced.active_model_id.as_deref(),
+            Some("fresh-1"),
+            "active migrates to the fresh id"
+        );
+        assert_eq!(
+            prefs.advanced.saved_models[0].model, "mixer-14b",
+            "the requested name and limits land on the fresh id"
+        );
+    }
+
+    /// round-36 review (J P2-1, round three) 置换资格生命周期:合成来源
+    /// 只是初次合成行的属性——显式更新(upsert 按 id 命中,含 CLI 编辑的
+    /// 克隆携带)把行转成用户权威配置;legacy 高级字段(custom key/名/端点)
+    /// 转换出的行从出生起就是用户数据,不打合成标;纯默认合成的可置换性
+    /// 跨持久化往返保留。
+    #[test]
+    fn synthesis_replaceability_lifecycle() {
+        // Phase 1 — an explicit update of the synthesized row (the CLI edit
+        // path clones the row and carries the flag through upsert) converts
+        // it to user-owned configuration: no longer replaceable.
+        let mut prefs = UserPrefs::default();
+        prefs.migrate_models();
+        assert!(
+            prefs
+                .model_by_id("default")
+                .map_or(false, |m| m.first_run_synthesized),
+            "pristine synthesis carries provenance"
+        );
+        let mut edited = prefs
+            .model_by_id("default")
+            .cloned()
+            .expect("synthesized row exists");
+        edited.name = "renamed by the user".into();
+        prefs.upsert_model(edited).unwrap();
+        assert!(
+            !prefs
+                .model_by_id("default")
+                .map_or(false, |m| m.first_run_synthesized),
+            "upsert clears carried synthesis provenance"
+        );
+        assert!(
+            !prefs.remove_synthesized_default_row("default"),
+            "an explicitly edited synthesized row is user-owned and never replaceable"
+        );
+
+        // Phase 2 — a legacy configuration converted by migrate_models is
+        // authoritative from birth: the key/identity came from the user's
+        // old advanced fields, not from synthesis.
+        let mut prefs = UserPrefs::default();
+        prefs.advanced.custom_api_key = Some("sk-legacy".to_string());
+        prefs.migrate_models();
+        let row = prefs
+            .model_by_id("default")
+            .expect("legacy conversion lands the default row");
+        assert!(
+            !row.first_run_synthesized,
+            "a converted legacy configuration is authoritative, not synthesized stock"
+        );
+        assert!(!prefs.remove_synthesized_default_row("default"));
+
+        // Phase 3 — pristine synthesis (no legacy input) keeps replaceability
+        // across a persistence round-trip.
+        let mut prefs = UserPrefs::default();
+        prefs.migrate_models();
+        let json = serde_json::to_string(&prefs).unwrap();
+        let mut reloaded: UserPrefs = serde_json::from_str(&json).unwrap();
+        assert!(
+            reloaded
+                .model_by_id("default")
+                .map_or(false, |m| m.first_run_synthesized),
+            "pristine synthesis provenance survives persistence"
+        );
+        assert!(reloaded.remove_synthesized_default_row("default"));
+    }
+
+    /// 引入语义（round-36 review zhuowp P2）：编辑只有在**引入**新冲突时
+    /// 才受阻——zhuowp 见证=同端点存 Local `demo` 与 custom `Demo`（字节
+    /// 不同、单侧本地=合法并存），`models edit` 把 custom 记录切成 Local
+    /// （ID 不变）会撞上 Local `demo` 的身份：旧实现 old-vs-new 同槽提前
+    /// 返回 false，锁定写入后两条冲突行并存；引入语义下必须拒绝。同槽
+    /// 未变身份的 legacy 对编辑照常放行。
+    #[test]
+    fn destination_conflicts_introduced_semantics() {
+        let mut prefs = UserPrefs::default();
+        prefs.advanced.saved_models.clear();
+        let mut local_demo = saved_record("local-demo", "demo", "https://registry.test/v1");
+        local_demo.preset = ModelPreset::LocalVllm;
+        let _ = prefs.upsert_model(local_demo);
+        let mut custom_demo = saved_record("custom-demo", "Demo", "https://registry.test/v1");
+        custom_demo.preset = ModelPreset::OpenaiCompatible;
+        let _ = prefs.upsert_model(custom_demo);
+
+        // The lane switch (custom Demo → local Demo, id unchanged) lands on
+        // the Local demo slot — a NEW conflict the old identity did not
+        // have: refused.
+        let mut switched = saved_record("custom-demo", "Demo", "https://registry.test/v1");
+        switched.preset = ModelPreset::LocalVllm;
+        let old_ref = prefs
+            .model_by_id("custom-demo")
+            .expect("custom record present");
+        assert!(
+            prefs.destination_conflicts("custom-demo", &old_ref, &switched),
+            "the edit introduces a conflict with the Local demo record"
+        );
+
+        // An ordinary identity-preserving edit of one half of a legacy pair
+        // proceeds (the conflict relation to the twin is identical).
+        let mut local_twin = saved_record("local-twin", "demo2", "https://registry.test/v1");
+        local_twin.preset = ModelPreset::LocalVllm;
+        let _ = prefs.upsert_model(local_twin);
+        let mut twin_b = saved_record("twin-b", "demo2", "https://registry.test/v1");
+        twin_b.preset = ModelPreset::LocalVllm;
+        twin_b.alias = Some("twin alias".into());
+        let _ = prefs.upsert_model(twin_b);
+        let old_twin = prefs.model_by_id("local-twin").expect("twin present");
+        let mut renamed = old_twin.clone();
+        renamed.name = "renamed twin".into();
+        assert!(
+            !prefs.destination_conflicts("local-twin", &old_twin, &renamed),
+            "an identity-preserving edit of a legacy duplicate proceeds"
+        );
+    }
+
+    /// 生效路由按 preset 推导（review P2 r10 的实钉）：目录里两个自定义
+    /// preset（openai_compatible / openai_responses）的 endpoint_mode 都为
+    /// null，线由 preset 决定——同网关 URL+模型的 Chat 与 Responses 两条
+    /// 配置是两个身份，同 preset 仍冲突。不钉 preset 只钉两个不同
+    /// endpoint_mode 字符串，等于没钉这条真实场景。
+    #[test]
+    fn upsert_identity_spans_the_custom_presets_at_null_mode() {
+        let mut prefs = UserPrefs::default();
+        prefs.advanced.saved_models.clear();
+        let mut chat = saved_record("chat", "shared-model", "https://gateway.test/v1");
+        chat.preset = ModelPreset::OpenaiCompatible;
+        let _ = prefs.upsert_model(chat);
+
+        // Responses preset at the same gateway URL/model, endpoint_mode null:
+        // a genuinely distinct wire — a distinct identity, not a conflict.
+        let mut responses = saved_record("responses", "shared-model", "https://gateway.test/v1");
+        responses.preset = ModelPreset::OpenaiResponses;
+        let fresh = prefs.upsert_model(responses);
+        assert!(
+            fresh.is_ok(),
+            "the Responses wire is a distinct identity at null endpoint_mode: {fresh:?}"
+        );
+        assert_eq!(prefs.advanced.saved_models.len(), 2);
+
+        // The same wire again still conflicts.
+        let mut responses2 = saved_record("responses-2", "shared-model", "https://gateway.test/v1");
+        responses2.preset = ModelPreset::OpenaiResponses;
+        let error = prefs
+            .upsert_model(responses2)
+            .expect_err("the same Responses wire conflicts");
+        assert!(error.contains("already exists"), "{error}");
+        assert_eq!(prefs.advanced.saved_models.len(), 2);
+    }
+
+    /// The effective route is part of the identity (review P2): the same
+    /// model at the same base URL under a different endpoint_mode is a
+    /// genuinely distinct record — a gateway can serve both protocols —
+    /// while the same mode still conflicts.
+    #[test]
+    fn upsert_identity_spans_the_endpoint_mode() {
+        let mut prefs = UserPrefs::default();
+        prefs.advanced.saved_models.clear();
+        let mut anthived = saved_record("anthropic", "glm-5", "https://example.test/v1");
+        anthived.endpoint_mode = Some("anthropic".into());
+        let _ = prefs.upsert_model(anthived);
+
+        // Same model+URL under the default route: a distinct identity.
+        let fresh = prefs.upsert_model(saved_record("default", "glm-5", "https://example.test/v1"));
+        assert!(fresh.is_ok(), "a different route is a new identity");
+        assert_eq!(prefs.advanced.saved_models.len(), 2);
+
+        // The same route as an existing record still conflicts.
+        let mut second = saved_record("anthropic-2", "glm-5", "https://example.test/v1");
+        second.endpoint_mode = Some("anthropic".into());
+        let error = prefs
+            .upsert_model(second)
+            .expect_err("the same route conflicts");
+        assert!(error.contains("already exists"), "{error}");
+        assert_eq!(prefs.advanced.saved_models.len(), 2);
+    }
+
+    /// Path case is part of the identity (review P2): the scheme+authority
+    /// folds case-blind (DNS), but a case-variant path segment is a
+    /// different endpoint (RFC 3986 §3.3) — a gateway path can carry a
+    /// tenant/resource id, and folding them together would merge two
+    /// distinct endpoints into one identity.
+    #[test]
+    fn upsert_keeps_path_case_distinct() {
+        let mut prefs = UserPrefs::default();
+        prefs.advanced.saved_models.clear();
+        let _ = prefs.upsert_model(saved_record("a", "glm-5", "https://gw.test/v1/TenantA"));
+
+        // A host-case variant of the SAME path still folds to one identity.
+        let error = prefs
+            .upsert_model(saved_record("b", "glm-5", "https://GW.test/v1/TenantA"))
+            .expect_err("the host case folds");
+        assert!(error.contains("already exists"), "{error}");
+        assert_eq!(prefs.advanced.saved_models.len(), 1);
+
+        // A path-case variant is a genuinely distinct endpoint.
+        let _ = prefs.upsert_model(saved_record("c", "glm-5", "https://gw.test/v1/tenanta"));
+        assert_eq!(
+            prefs.advanced.saved_models.len(),
+            2,
+            "a path-casing difference is a different identity"
+        );
+    }
+
+    #[test]
+    fn upsert_still_appends_a_genuinely_new_identity() {
+        let mut prefs = UserPrefs::default();
+        prefs.advanced.saved_models.clear();
+        let _ = prefs.upsert_model(saved_record("a", "glm-5", "https://api.example.com/v1"));
+        let _ = prefs.upsert_model(saved_record("b", "glm-5", "https://other.example.com/v1"));
+        assert_eq!(prefs.advanced.saved_models.len(), 2);
+    }
+
+    /// Degraded-read gate (review P2): a settings file that exists but
+    /// cannot be parsed must abort the whole-document transaction instead
+    /// of mutating fallback defaults and overwriting everything on disk.
+    #[test]
+    fn transaction_refuses_to_write_over_a_degraded_read() {
+        // with_temp_home already holds ENV_LOCK for the closure.
+        with_temp_home("prefs-degraded-read-gate", || {
+            let path = crate::platform::paths::settings_path();
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "{ not valid json").unwrap();
+
+            let error = UserPrefs::update_transaction(|_prefs| {
+                unreachable!("mutate must not run on a degraded read");
+            })
+            .expect_err("degraded read must abort the transaction");
+            assert!(
+                error.contains("settings read degraded"),
+                "the error must name the degraded read: {error}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&path).unwrap(),
+                "{ not valid json",
+                "the on-disk file must stay byte-identical"
+            );
+        });
+    }
+
+    /// In-lock recovery (review P2): the on_commit_failure hook must run
+    /// while both locks are still held — a restore executed after release
+    /// races a concurrent writer that may have committed a newer secret for
+    /// the same reference, and the stale restore would silently undo it.
+    /// Also pins that recovery errors are appended to the save error,
+    /// never swallowed.
+    /// Round-36 review (J P2 + zhuowp P2, round eight): a MUTATION error is
+    /// a transaction failure like a failed commit — the closure may already
+    /// have written a keyring secret before its refusing check, so the
+    /// in-lock recovery hook must fire on the mutate error too, with its
+    /// failure appended to the returned error.
+    #[test]
+    fn recovery_hook_runs_on_a_mutation_error() {
+        with_temp_home("prefs-recovery-on-mutate-err", || {
+            let path = crate::platform::paths::settings_path();
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "{}").unwrap();
+
+            let error = UserPrefs::update_transaction_with_recovery(
+                |_prefs| Err("occupied destination".to_string()),
+                || (),
+                || Err("keyring restore failed".to_string()),
+            )
+            .expect_err("the mutate error must fail the transaction");
+            assert!(error.contains("occupied destination"), "{error}");
+            assert!(
+                error.contains("rolling back the credential also failed: keyring restore failed"),
+                "the recovery failure must be appended, never swallowed: {error}"
+            );
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recovery_hook_runs_while_the_locks_are_held() {
+        use std::os::unix::fs::PermissionsExt;
+        // with_temp_home already holds ENV_LOCK for the closure.
+        with_temp_home("prefs-recovery-under-lock", || {
+            let path = crate::platform::paths::settings_path();
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "{}").unwrap();
+
+            // A read-only home fails save_unlocked AFTER the mutate closure
+            // returned Ok — the recovery hook's only reachable trigger here.
+            // The lock file must already exist: creating it in a read-only
+            // directory would fail the LOCK ACQUISITION instead, erroring
+            // before the mutate ever ran.
+            std::fs::File::create(path.with_file_name("settings.json.lock"))
+                .expect("pre-create the settings lock file");
+            std::fs::set_permissions(
+                crate::platform::paths::pinvou3_home(),
+                std::fs::Permissions::from_mode(0o555),
+            )
+            .expect("make PINVOU3_HOME read-only");
+            let ran_under_lock = std::cell::Cell::new(false);
+            let error = UserPrefs::update_transaction_with_recovery(
+                |_prefs| Ok(()),
+                || (),
+                || {
+                    ran_under_lock.set(!UserPrefs::user_prefs_lock_free_for_test());
+                    Err("keyring gone".to_string())
+                },
+            )
+            .expect_err("the read-only home must fail the save");
+            std::fs::set_permissions(
+                crate::platform::paths::pinvou3_home(),
+                std::fs::Permissions::from_mode(0o755),
+            )
+            .expect("restore PINVOU3_HOME permissions");
+
+            assert!(
+                ran_under_lock.get(),
+                "the recovery hook must run while USER_PREFS_LOCK is held"
+            );
+            assert!(error.contains("save settings failed"), "{error}");
+            assert!(
+                error.contains("restoring the previous credential also failed: keyring gone"),
+                "recovery errors must be appended, never swallowed: {error}"
+            );
+        });
+    }
+
+    #[test]
+    fn transaction_allows_a_genuinely_missing_first_run_file() {
+        // with_temp_home already holds ENV_LOCK for the closure.
+        with_temp_home("prefs-first-run-allowed", || {
+            // settings_path does not exist here: NotFound is not degraded.
+            let result = UserPrefs::update_transaction(|prefs| {
+                let _ = prefs.upsert_model(saved_record(
+                    "first",
+                    "glm-5",
+                    "https://api.example.com/v1",
+                ));
+                Ok(())
+            });
+            assert!(
+                result.is_ok(),
+                "first-run creation must succeed: {result:?}"
+            );
+            assert!(result.unwrap().model_by_id("first").is_some());
+        });
     }
 
     #[test]
@@ -2060,6 +3129,7 @@ mod tests {
             credential_state: CredentialState::Missing,
             has_secret: false,
             credential_action: None,
+            first_run_synthesized: false,
         });
         prefs.advanced.active_model_id = Some("local-model".into());
         let settings_path = super::super::paths::settings_path();
@@ -2417,6 +3487,7 @@ mod tests {
             credential_state: CredentialState::Missing,
             has_secret: false,
             credential_action: None,
+            first_run_synthesized: false,
         };
 
         for spelling in [
@@ -2547,6 +3618,7 @@ mod tests {
             credential_state: CredentialState::Missing,
             has_secret: false,
             credential_action: None,
+            first_run_synthesized: false,
         };
         local.normalize_route_limits();
         assert_eq!(
@@ -2648,6 +3720,7 @@ mod tests {
             credential_state: CredentialState::Missing,
             has_secret: false,
             credential_action: None,
+            first_run_synthesized: false,
         };
         let mut invalid = base.clone();
         invalid.reasoning_effort = Some("turbo".into());
@@ -2835,7 +3908,7 @@ mod tests {
     fn coding_plan_endpoint_alias_is_normalized_with_metadata() {
         let mut prefs = UserPrefs::default();
         prefs.migrate_models();
-        prefs.upsert_model(SavedModel {
+        let _ = prefs.upsert_model(SavedModel {
             auth_mode: None,
             id: "glm-coding".into(),
             name: "GLM-5-Turbo".into(),
@@ -2856,6 +3929,7 @@ mod tests {
             credential_state: CredentialState::Missing,
             has_secret: false,
             credential_action: None,
+            first_run_synthesized: false,
         });
 
         let model = prefs.model_by_id("glm-coding").expect("coding model");
@@ -2875,7 +3949,7 @@ mod tests {
     fn normal_glm_api_is_not_migrated_to_coding_plan() {
         let mut prefs = UserPrefs::default();
         prefs.migrate_models();
-        prefs.upsert_model(SavedModel {
+        let _ = prefs.upsert_model(SavedModel {
             auth_mode: None,
             id: "glm-api".into(),
             name: "GLM API".into(),
@@ -2896,6 +3970,7 @@ mod tests {
             credential_state: CredentialState::Missing,
             has_secret: false,
             credential_action: None,
+            first_run_synthesized: false,
         });
 
         let model = prefs.model_by_id("glm-api").expect("glm model");
@@ -2920,7 +3995,7 @@ mod tests {
 
         let mut prefs = UserPrefs::default();
         prefs.migrate_models();
-        prefs.upsert_model(SavedModel {
+        let _ = prefs.upsert_model(SavedModel {
             auth_mode: None,
             id: "minimax-api".into(),
             name: "MiniMax".into(),
@@ -2941,6 +4016,7 @@ mod tests {
             credential_state: CredentialState::Missing,
             has_secret: false,
             credential_action: None,
+            first_run_synthesized: false,
         });
 
         let model = prefs.model_by_id("minimax-api").expect("minimax model");
@@ -2976,9 +4052,10 @@ mod tests {
                 credential_state: CredentialState::Missing,
                 has_secret: false,
                 credential_action: None,
+                first_run_synthesized: false,
             };
             model.auth_mode = auth_mode.map(str::to_string);
-            prefs.upsert_model(model);
+            let _ = prefs.upsert_model(model);
             prefs
         };
 
@@ -3044,9 +4121,10 @@ mod tests {
                 credential_state: CredentialState::Missing,
                 has_secret: false,
                 credential_action: None,
+                first_run_synthesized: false,
             };
             model.auth_mode = auth_mode.map(str::to_string);
-            prefs.upsert_model(model);
+            let _ = prefs.upsert_model(model);
             prefs
         };
 
@@ -3099,9 +4177,10 @@ mod tests {
                 credential_state: CredentialState::Missing,
                 has_secret: false,
                 credential_action: None,
+                first_run_synthesized: false,
             };
             model.auth_mode = auth_mode.map(str::to_string);
-            prefs.upsert_model(model);
+            let _ = prefs.upsert_model(model);
             prefs
         };
 
@@ -3156,6 +4235,7 @@ mod tests {
                 credential_state: CredentialState::Missing,
                 has_secret: false,
                 credential_action: None,
+                first_run_synthesized: false,
             };
             model.auth_mode = Some(" No-Auth ".into());
             prefs.advanced.saved_models.push(model);
@@ -3216,6 +4296,7 @@ mod tests {
                 credential_state: CredentialState::Missing,
                 has_secret: false,
                 credential_action: None,
+                first_run_synthesized: false,
             };
             prefs.advanced.saved_models.push(model);
             prefs.advanced.active_model_id = None;
@@ -3313,6 +4394,7 @@ mod tests {
             credential_state: CredentialState::Missing,
             has_secret: false,
             credential_action: None,
+            first_run_synthesized: false,
         });
         prefs.advanced.active_model_id = Some("minimax-api".into());
         let path = super::super::paths::settings_path();
@@ -3372,6 +4454,7 @@ mod tests {
                 credential_state: CredentialState::Missing,
                 has_secret: false,
                 credential_action: None,
+                first_run_synthesized: false,
             });
             prefs.advanced.saved_models.push(SavedModel {
                 auth_mode: None,
@@ -3396,6 +4479,7 @@ mod tests {
                 credential_state: CredentialState::Missing,
                 has_secret: false,
                 credential_action: None,
+                first_run_synthesized: false,
             });
             prefs.advanced.active_model_id = Some("legacy-local".into());
             let path = super::super::paths::settings_path();
@@ -3488,6 +4572,7 @@ mod tests {
                 credential_state: CredentialState::Missing,
                 has_secret: false,
                 credential_action: None,
+                first_run_synthesized: false,
             });
             prefs.advanced.saved_models.push(SavedModel {
                 auth_mode: None,
@@ -3512,6 +4597,7 @@ mod tests {
                 credential_state: CredentialState::Missing,
                 has_secret: false,
                 credential_action: None,
+                first_run_synthesized: false,
             });
             prefs.advanced.saved_models.push(SavedModel {
                 auth_mode: None,
@@ -3541,6 +4627,7 @@ mod tests {
                 credential_state: CredentialState::Missing,
                 has_secret: false,
                 credential_action: None,
+                first_run_synthesized: false,
             });
             prefs.advanced.active_model_id = Some("k31-official".into());
             let path = super::super::paths::settings_path();
@@ -3640,6 +4727,7 @@ mod tests {
             credential_state: CredentialState::Missing,
             has_secret: false,
             credential_action: None,
+            first_run_synthesized: false,
         });
         prefs.advanced.active_model_id = Some("local-model".into());
         prefs
@@ -3681,6 +4769,7 @@ mod tests {
             credential_state: CredentialState::Missing,
             has_secret: false,
             credential_action: None,
+            first_run_synthesized: false,
         }
     }
 
@@ -3936,7 +5025,7 @@ mod tests {
     fn remove_active_model_falls_back_to_first() {
         let mut prefs = UserPrefs::default();
         prefs.migrate_models();
-        prefs.upsert_model(SavedModel {
+        let _ = prefs.upsert_model(SavedModel {
             auth_mode: None,
             id: "m2".into(),
             name: "Kimi".into(),
@@ -3957,6 +5046,7 @@ mod tests {
             credential_state: CredentialState::Missing,
             has_secret: false,
             credential_action: None,
+            first_run_synthesized: false,
         });
         prefs.advanced.active_model_id = Some("m2".into());
         prefs.remove_model("m2");
@@ -4593,7 +5683,11 @@ mod tests {
                 let mut model = prefs.advanced.saved_models[0].clone();
                 model.id = "concurrent-model".to_string();
                 model.name = "Concurrent model".to_string();
-                prefs.upsert_model(model);
+                // A genuinely new identity: the id-reconcile arm keys on
+                // model+endpoint, and this test exercises the concurrent
+                // save semantics, not identity dedup.
+                model.base_url = format!("{}/alt", model.base_url.trim_end_matches('/'));
+                let _ = prefs.upsert_model(model);
                 Ok(())
             })
             .expect("model transaction should save");
@@ -4797,7 +5891,7 @@ mod tests {
     #[test]
     fn refresh_classifies_a_fallback_miss_as_unavailable_not_missing() {
         let mut prefs = UserPrefs::default();
-        prefs.upsert_model(SavedModel {
+        let _ = prefs.upsert_model(SavedModel {
             auth_mode: None,
             id: "m1".to_string(),
             name: "M1".to_string(),
@@ -4822,6 +5916,7 @@ mod tests {
             credential_state: CredentialState::Missing,
             has_secret: false,
             credential_action: None,
+            first_run_synthesized: false,
         });
         prefs.refresh_credential_states_with_store(&FallbackStore);
         assert_eq!(
@@ -4889,7 +5984,10 @@ mod tests {
             undeclared.id = "undeclared-record".into();
             undeclared.name = "Env".into();
             undeclared.auth_mode = None;
-            prefs.upsert_model(undeclared);
+            // A genuinely new identity (see the concurrent test): this test
+            // exercises per-record credential state, not identity dedup.
+            undeclared.base_url = format!("{}/env", undeclared.base_url.trim_end_matches('/'));
+            let _ = prefs.upsert_model(undeclared);
             for record in prefs.advanced.saved_models.iter_mut() {
                 record.credential_ref = Some(reference.clone());
                 record.credential_state = CredentialState::Configured;

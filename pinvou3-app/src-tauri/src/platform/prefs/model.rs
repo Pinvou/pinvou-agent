@@ -51,14 +51,80 @@ pub(super) fn trim_url_tail(value: &str) -> String {
     value.trim().trim_end_matches('/').to_string()
 }
 
-pub(crate) fn strip_chat_completions_suffix(value: &str) -> String {
-    let trimmed = trim_url_tail(value);
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.ends_with("/chat/completions") {
-        trimmed[..trimmed.len() - "/chat/completions".len()].to_string()
-    } else {
-        trimmed
+/// 身份键的模型规范线（review P2，作用域化别名）：trim；仅当 preset 属于
+/// 本地家族（`local_vllm`——唯一会跑 Ollama 命名约定的 lane，其探测丰富
+/// 器把裸名解析为规范 `{name}:latest`）时再小写并剥一个尾 `:latest`。
+/// custom/云网关对精确 ID 定义各自语义——精确匹配网关（如 FastChat 可同
+/// 时注册 `Foo` 与 `foo` 两个不同 ID 并按精确匹配校验）要求保留精确大小
+/// 写，不做任何别名折叠——同一网关的精确 ID 与带 `:latest` 字面量后缀
+/// 的 ID 是两条合法配置。
+pub(crate) fn canonical_model_id(model: &str, preset: ModelPreset) -> String {
+    let trimmed = model.trim();
+    if preset == ModelPreset::LocalVllm {
+        let id = trimmed.to_lowercase();
+        return id.strip_suffix(":latest").map(str::to_owned).unwrap_or(id);
     }
+    trimmed.to_owned()
+}
+
+/// 双线身份比较（review P2 round-35，跨表单精确同一性）：端点+路由一致
+/// 的前提下，精确字节相等即同一配置——Local `MiXeD` 与 custom `MiXeD` 是
+/// 同一 wire ID 的同一落点（同 URL 同路由），无论表单都算一条；否则仅当
+/// 两侧都是本地家族时按 lane 规范线（大小写 + 一层 `:latest`）折叠——
+/// custom 的 `Foo`/`foo` 大小写变体与跨表单的 `llama3`(local)/`LLAMA3`
+/// (custom) 保持各自独立。
+pub(crate) fn identity_ids_conflict(
+    a_model: &str,
+    a_preset: ModelPreset,
+    b_model: &str,
+    b_preset: ModelPreset,
+) -> bool {
+    if a_model.trim() == b_model.trim() {
+        return true;
+    }
+    a_preset == ModelPreset::LocalVllm
+        && b_preset == ModelPreset::LocalVllm
+        && canonical_model_id(a_model, a_preset) == canonical_model_id(b_model, b_preset)
+}
+
+pub(crate) fn strip_chat_completions_suffix(value: &str) -> String {
+    // 幂等折叠（review P2，三重后缀证人）：归一化在多个阶段各跑一次
+    // （save_model_inner 的 normalize_model_record、upsert_model 的记录
+    // 三连、save_unlocked 的整列表 normalize_saved_model_metadata）——单条
+    // strip 让每阶段只剥一个后缀，`destination_conflicts` 用同一规范线比较
+    // 的是中间态 URL（`/v1/chat/completions`），漏判会在持久化终点与既有
+    // `/v1` 身份相撞的编辑。循环剥到无后缀为止（每轮剥后重trim 尾斜杠，
+    // 与多阶段持久化的实际折叠结果逐字节一致），身份在任一阶段都取终态。
+    let mut trimmed = trim_url_tail(value);
+    loop {
+        let lower = trimmed.to_ascii_lowercase();
+        if !lower.ends_with("/chat/completions") {
+            break;
+        }
+        trimmed = trim_url_tail(&trimmed[..trimmed.len() - "/chat/completions".len()]);
+    }
+    trimmed
+}
+
+/// 身份键的端点规范线（review P2）：strip `/chat/completions` 后缀 → 去尾
+/// 斜杠 → 仅 scheme+authority 小写。host 不区分大小写（DNS），但路径区分
+/// 大小写（RFC 3986 §6.2.2.1/§3.3）——网关路径段可能是租户/资源 id，两个
+/// 仅路径大小写不同的 base URL 是两个端点，不得被折叠成同一身份。与前端
+/// `normalizeBaseUrlKey` 的折叠同一契约（路径大小写原样保留）。
+pub(crate) fn canonical_url_key(value: &str) -> String {
+    let trimmed = trim_url_tail(&strip_chat_completions_suffix(value));
+    let Some(scheme_end) = trimmed.find("://") else {
+        return trimmed.to_lowercase();
+    };
+    let authority_start = scheme_end + "://".len();
+    let authority_len = trimmed[authority_start..]
+        .find('/')
+        .unwrap_or(trimmed.len() - authority_start);
+    let authority_end = authority_start + authority_len;
+    let mut key = String::with_capacity(trimmed.len());
+    key.push_str(trimmed[..authority_end].to_lowercase().as_str());
+    key.push_str(&trimmed[authority_end..]);
+    key
 }
 
 pub(super) fn migrated_minimax_base_url(value: &str) -> Option<String> {

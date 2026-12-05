@@ -393,7 +393,13 @@ const expectedProtocolHashes = {
   // invoke payload gains `noAuth` (the form's keyless posture suppresses the
   // retained form key and the saved-credential fallback for the automatic
   // probe, same caliber as the two test commands).
-  settings: 'cded938320d66a29d605f1a3c2fb0f880f489409861bfc7c24d741f1c6e67fd1',
+  // Recomputed for the edit-intent parameter (review P2): save_model's
+  // invoke payload gains `editIntent` (the editor's edit-vs-add intent —
+  // an edit whose selected id has vanished must be rejected by the native
+  // writer, not folded into an identity hit). The key is camelCase per
+  // Tauri's top-level command-argument contract; a snake_case key decodes
+  // as absent and the guard never fires.
+  settings: 'e9b72a9e38f13b04a45d0048de3f021f3f153a4c92d860fb1bc51f3fe884e1b9',
   // Recomputed for the reintroduced update:progress listener: the 200 ms
   // download-progress coalescing machinery (trailing throttle, completion
   // flush, cancel/failure cleanup) is back as the frontend contract for the
