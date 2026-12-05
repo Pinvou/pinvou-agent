@@ -1108,7 +1108,10 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
         // programmatic dispatch cannot mint a second id behind the
         // disabled row. A real deletion thaws the mirror via its own
         // successful refresh and the identity becomes addable again.
-        if (keysHit(pickKeys, inFlightModelCreates.listed)) return;
+        // Round-36 review (zhuowp P2, round twelve): the genuine twin, not
+        // the raw mirror — a synthesized stock record in the retained list
+        // must not silently skip the add the display just offered.
+        if (keysHit(pickKeys, inFlightModelCreates.listedGenuine)) return;
         pickInFlightRef.current = true;
         setPickSavingModel(true);
         registerInFlightKeys(pickKeys);
@@ -1141,7 +1144,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
         // 快照同样剔除在途身份(复审 P2×2):本地行/表单保存待定时打开批量
         // 确认,挂起批次不得把在途行当成未保存——确认后循环会再查一次册,
         // 这里先摘一行是一行。
-        const batchSavedKeys = new Set(endpointSavedKeys);
+        const batchSavedKeys = new Set(endpointGenuineSavedKeys);
         for (const key of inFlightModelCreates) batchSavedKeys.add(key);
         // 已落库但列表未确认的身份(刷新失败分支,r3 lane G)同样不入批。
         // 活册同样入快照(r5 复审补线):确认弹窗挂起期间另一入口落库的身份,
@@ -1153,7 +1156,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
         // successful read — a confirmed identity must not show up as
         // addable in the confirm dialog (the loop's own book check would
         // skip it, but the dialog's addable count has to agree).
-        for (const key of inFlightModelCreates.listed) batchSavedKeys.add(key);
+        for (const key of inFlightModelCreates.listedGenuine) batchSavedKeys.add(key);
         const { addable, truncated } = splitBatchAdd(normalizeDiscoveredRows(endpointListing), batchSavedKeys, baseUrl.trim(), effectiveRouteKey(endpointMode, preset), preset, ADD_ALL_BATCH_LIMIT);
         if (addable.length === 0) return;
         // round-5 审 m1(键盘可达的拆批):确认弹窗没有焦点陷阱,键盘用户可
@@ -1265,9 +1268,13 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
             // 闭包三源停在首次 await 前,重开弹窗在本行等待期间落库的同一
             // 身份只出现在实时镜像里。双键查册(round-35 review P2):exact
             // 与 lane-canonical 任一命中即跳过。
-            if (inFlightHits(rowKeys) || keysHit(rowKeys, inFlightModelCreates.listed)
+            // Round-36 review (zhuowp P2, round twelve): the skip chain
+            // reads the genuine eligibility like the planner and the display
+            // — reservations (in-flight/committed/pending) stay
+            // unconditional.
+            if (inFlightHits(rowKeys) || keysHit(rowKeys, inFlightModelCreates.listedGenuine)
               || keysHit(rowKeys, inFlightModelCreates.committed) || keysHit(rowKeys, inFlightModelCreates.committedExact)
-              || keysHit(rowKeys, endpointSavedKeys) || keysHit(rowKeys, pendingSavedKeys)) continue;
+              || keysHit(rowKeys, endpointGenuineSavedKeys) || keysHit(rowKeys, pendingSavedKeys)) continue;
             registerInFlightKeys(rowKeys);
             batchBookings.push({ keys: rowKeys, primary: [...rowKeys][0] });
             const outcome = await onSave(buildEndpointModelPayload(row, { baseUrl: confirmBaseUrl, preset: confirmPreset }), batchReloadAvailable ? { deferRefresh: true } : undefined);
@@ -2053,6 +2060,15 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
       // 不 memo 化:React Compiler 在本组件的早退结构上无法保持手工 memo
       // (preserve-manual-memoization lint),而重复构建键集是亚毫秒级开销。
       const endpointSavedKeys = savedModelKeys(models);
+      // Round-36 review (zhuowp P2, round twelve): the picker's display,
+      // single Add, batch planning, and confirmation must share ONE
+      // genuine-record eligibility — the unfiltered set treats the
+      // synthesized first-run record as saved, so the display offers Add
+      // (round-eleven union) while these handlers silently skipped it.
+      // Reservations (in-flight, committed, pending) stay unconditional.
+      const endpointGenuineSavedKeys = savedModelKeys(
+        (models || []).filter(m => m && !m.first_run_synthesized),
+      );
       // Committed-but-unlisted identities (parent-owned, r3 review): folds
       // into every saved-key check below so the dedup contract survives the
       // refresh-failure branch — the in-flight registry (module-level) holds
@@ -2569,9 +2585,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
               // Add All) because of itself; a genuine record sharing the
               // folded key still does. Reservations (in-flight, pending,
               // committed) stay unconditional.
-              const keys = new Set(
-                savedModelKeys((models || []).filter(m => m && !m.first_run_synthesized)),
-              );
+              const keys = new Set(endpointGenuineSavedKeys);
               for (const k of inFlightModelCreates) keys.add(k);
               // 已提交未确认(刷新失败分支,r3 复审)同样按已保存展示。
               for (const k of pendingSavedKeys) keys.add(k);

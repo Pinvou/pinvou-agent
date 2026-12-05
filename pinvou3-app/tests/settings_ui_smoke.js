@@ -717,8 +717,32 @@ assert.match(
 // stays eligible for Add All / conversion, while reservations hold.
 assert.match(
   settingsViewSource,
-  /const keys = new Set\(\s*\n\s*savedModelKeys\(\(models \|\| \[\]\)\.filter\(m => m && !m\.first_run_synthesized\)\),\s*\n\s*\);[\s\S]{0,600}if \(inFlightModelCreates\.listedGenuine\) \{[\s\S]{0,200}for \(const k of inFlightModelCreates\.listedGenuine\) keys\.add\(k\);/,
-  'the endpoint picker savedKeys union must derive its live set from provenance-filtered records and join the genuine mirror (the synthesized match must not save-block itself)',
+  /const keys = new Set\(endpointGenuineSavedKeys\);[\s\S]{0,600}if \(inFlightModelCreates\.listedGenuine\) \{[\s\S]{0,200}for \(const k of inFlightModelCreates\.listedGenuine\) keys\.add\(k\);/,
+  'the endpoint picker savedKeys union must consume the shared genuine-record eligibility and join the genuine mirror (the synthesized match must not save-block itself)',
+);
+// Round-12 (zhuowp P2): the picker's ACTIONS share the display's genuine
+// eligibility — single Add, batch planning, and the confirmation skip
+// chain all read the provenance-filtered records, or the display would
+// offer Add and the handler would silently skip it.
+assert.match(
+  settingsViewSource,
+  /const endpointGenuineSavedKeys = savedModelKeys\(\s*\n\s*\(models \|\| \[\]\)\.filter\(m => m && !m\.first_run_synthesized\),\s*\n\s*\);/,
+  "the picker domain must derive one genuine-record eligibility set from the live roster (display, single Add, batch planning, and confirmation all consume it)",
+);
+assert.match(
+  settingsViewSource,
+  /if \(keysHit\(pickKeys, inFlightModelCreates\.listedGenuine\)\) return;/,
+  "the single-row add must consult the genuine mirror twin — the raw mirror would silently skip the synthesized match the display offers",
+);
+assert.match(
+  settingsViewSource,
+  /const batchSavedKeys = new Set\(endpointGenuineSavedKeys\);[\s\S]{0,900}for \(const key of inFlightModelCreates\.listedGenuine\) batchSavedKeys\.add\(key\);/,
+  "the batch planner must plan from genuine-record keys and join the genuine mirror (a stock-only list opens no empty confirmation)",
+);
+assert.match(
+  settingsViewSource,
+  /keysHit\(rowKeys, inFlightModelCreates\.listedGenuine\)\s*\n\s*\|\| keysHit\(rowKeys, inFlightModelCreates\.committed\)[\s\S]{0,200}keysHit\(rowKeys, endpointGenuineSavedKeys\)/,
+  "the confirmation skip chain must read the genuine eligibility for mirror and live records while reservations stay unconditional",
 );
 // 复审 P2×2(跨入口在途互斥):模块级注册表是唯一跨弹窗重开存活的在途
 // 身份簿——四个创建入口(doSave/本地行/端点单行/批量确认循环)都必须查册
@@ -745,8 +769,8 @@ assert.match(
 );
 assert.match(
   settingsViewSource,
-  /if \(inFlightHits\(rowKeys\) \|\| keysHit\(rowKeys, inFlightModelCreates\.listed\)\s*\|\| keysHit\(rowKeys, inFlightModelCreates\.committed\) \|\| keysHit\(rowKeys, inFlightModelCreates\.committedExact\)\s*\|\| keysHit\(rowKeys, endpointSavedKeys\) \|\| keysHit\(rowKeys, pendingSavedKeys\)\) continue;/,
-  'the confirmed batch loop must skip rows whose identity another entry put in flight while the dialog was open (all six registries, both keys — round-35 review P2)',
+  /if \(inFlightHits\(rowKeys\) \|\| keysHit\(rowKeys, inFlightModelCreates\.listedGenuine\)\s*\n\s*\|\| keysHit\(rowKeys, inFlightModelCreates\.committed\) \|\| keysHit\(rowKeys, inFlightModelCreates\.committedExact\)\s*\n\s*\|\| keysHit\(rowKeys, endpointGenuineSavedKeys\) \|\| keysHit\(rowKeys, pendingSavedKeys\)\) continue;/,
+  'the confirmed batch loop must skip rows whose identity another entry put in flight while the dialog was open (all six registries, both keys — round-35 review P2), reading the genuine eligibility for mirror and live records (round-12: reservations stay unconditional)',
 );
 // r3 复审补全(刷新失败分支 + 在飞禁关层 + PR 声明两钉):查册在落库落定时
 // 出册,而 loadModels 会吞 list_models 失败并清空列表——已提交未确认的身份
@@ -803,13 +827,13 @@ assert.match(
 );
 assert.match(
   settingsViewSource,
-  /if \(keysHit\(pickKeys, inFlightModelCreates\.listed\)\) return;/,
-  'the endpoint pick entry must mirror the row view on the write side (review P2 r7: the belt rejects frozen confirmed identities so a stale dispatch cannot mint a second id behind the disabled row; both keys, round-35 review P2; ⑦.9c)',
+  /if \(keysHit\(pickKeys, inFlightModelCreates\.listedGenuine\)\) return;/,
+  'the endpoint pick entry must mirror the row view on the write side (review P2 r7: the belt rejects frozen confirmed identities so a stale dispatch cannot mint a second id behind the disabled row; both keys, round-35 review P2; ⑦.9c) — reading the genuine twin since round-12 (a synthesized stock record in the retained mirror must not silently skip the add the display offers)',
 );
 assert.match(
   settingsViewSource,
-  /for \(const key of inFlightModelCreates\.listed\) batchSavedKeys\.add\(key\);/,
-  'the add-all snapshot must fold the frozen mirror so the confirm dialog count agrees with the loop book (review P2 r7; ⑦.9c)',
+  /for \(const key of inFlightModelCreates\.listedGenuine\) batchSavedKeys\.add\(key\);/,
+  'the add-all snapshot must fold the frozen mirror — its genuine twin since round-12, so the confirm dialog count agrees with the loop book and a synthesized stock record in the retained list does not hide itself from the batch (review P2 r7; ⑦.9c)',
 );
 assert.match(
   settingsViewSource,
