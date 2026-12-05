@@ -19,6 +19,7 @@ pub(crate) use crate::features::runtime_bundle::platform as bundle;
 use crate::features::sessions;
 pub use crate::platform::paths;
 pub use crate::platform::prefs;
+use crate::platform::prefs::{is_official_openai_base_url, openai_responses_wire_model};
 
 use std::{collections::HashMap, path::PathBuf, sync::Arc};
 
@@ -247,25 +248,6 @@ fn is_official_deepseek_base_url(base_url: &str) -> bool {
     matches!(normalized.as_str(), "https://api.deepseek.com")
 }
 
-/// Official-OpenAI endpoint check for the Responses remap. The remap must not
-/// silently switch a hand-edited `preset = "openai"` (or vendor-stamped)
-/// record pointed at an aggregator or private host: those keep the Chat wire
-/// today, and a strictly-Responses-only feature set is exactly what the
-/// `openai_responses` preset group is the explicit opt-in for.
-fn is_official_openai_base_url(base_url: &str) -> bool {
-    // Lowercase before stripping the `/v1` suffix: the strip is
-    // case-sensitive, so `https://api.openai.com/V1` (an odd-but-legitimate
-    // spelling of the official host) must normalize to the official form
-    // rather than silently keep the Chat wire for a GPT id.
-    let normalized = base_url
-        .trim()
-        .trim_end_matches('/')
-        .to_ascii_lowercase()
-        .trim_end_matches("/v1")
-        .to_string();
-    matches!(normalized.as_str(), "https://api.openai.com")
-}
-
 /// Conversation key for engine configs that carry no session identity
 /// (global bridge clones, preview/headless builds). Session-bound bridges
 /// mint per-session IDs via `session_affinity_key` instead; see
@@ -282,34 +264,6 @@ fn is_siliconflow_cn_base_url(base_url: &str) -> bool {
     let normalized = base_url.trim().to_ascii_lowercase();
     normalized.starts_with("https://api.siliconflow.cn/")
         || normalized == "https://api.siliconflow.cn"
-}
-
-/// GPT-model predicate for "the Responses API supports function calling"
-/// under OpenAI's official wording (whether the OpenAI preset switches to
-/// the Responses wire for a model id).
-///
-/// Scope = Pinvou catalog ∩ official OpenAI Responses support (verified
-/// 2026-09-29 against the per-model pages,
-/// developers.openai.com/api/docs/models/*: every model's endpoint table
-/// lists `v1/responses` Supported with supported features including
-/// function_calling):
-/// - gpt-6 family (sol/luna/astra and later gpt-6* names): astra's tool
-///   calling is Responses-only, and sol/luna support function calling on the
-///   Chat protocol only at effort=none;
-/// - gpt-5.6 family (sol/terra/luna and date snapshots), gpt-5.5 family
-///   (incl. -pro and date snapshots, matching the base
-///   `is_openai_gpt_55_api_model` snapshot rule), and gpt-5.4-mini.
-/// Hand-typed ids outside the catalog (possibly Chat-only legacy models) do
-/// not match and keep the Chat wire; endpoints that must force Responses
-/// should use the dedicated `openai_responses` preset.
-/// Frontend mirror: model-catalog.js `isOpenaiResponsesWireModel` (the tier
-/// UI depends on it).
-fn openai_responses_wire_model(model: &str) -> bool {
-    let lower = model.trim().to_ascii_lowercase();
-    lower.starts_with("gpt-6")
-        || lower.starts_with("gpt-5.6")
-        || lower.starts_with("gpt-5.5")
-        || lower.starts_with("gpt-5.4-mini")
 }
 
 pub(crate) fn base_url_uses_loopback(base_url: &str) -> bool {

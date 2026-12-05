@@ -331,10 +331,13 @@ pub use model::{
     MODEL_PROVIDER_KIND_CODING_PLAN, MODEL_PROVIDER_KIND_CUSTOM, MODEL_PROVIDER_KIND_OFFICIAL_API,
     ModelPreset,
 };
+// pub(crate) 再导出（bridge 消费）：谓词本体 pub(crate)，挂进上面的 pub use
+// 会 E0364；此行同时把名字导入本模块作用域（effective_route 消费）。
 use model::{
     canonical_url_key, identify_coding_plan_endpoint, identity_ids_conflict,
     migrated_minimax_base_url, strip_chat_completions_suffix,
 };
+pub(crate) use model::{is_official_openai_base_url, openai_responses_wire_model};
 
 /// 用户对某条 [`SavedModel`] 图片输入能力的显式覆盖(模型设置页「图片输入能力」,
 /// 设计 §6.3/§7.3)。`Pinvou` = 走能力解析链(内置已验证表→Unknown);
@@ -603,7 +606,15 @@ impl SavedModel {
     /// 同一网关 URL+模型的 Chat 与 Responses 两条合法配置会被身份折叠成
     /// 一条，Messages 与 Chat 同理（review P2：两种协议对同一
     /// (model, base_url) 是两条合法配置，身份必须区分实际生效协议）。
-    /// 与前端 effectiveRouteKey 同一契约。
+    ///
+    /// Round-16（zhuowp P2）：OpenAI 官方目录条目不是 Chat 配置。引擎对
+    /// `preset = Openai`（或 vendor 记 openai 的记录）× Responses 线模型 ×
+    /// 官方主机实际改派 Responses 线（bridge `uses_responses_wire` 的
+    /// is_openai_route 三事实折叠），身份必须同折——否则官方
+    /// `gpt-6.1-sol` 条目与经自定义 Responses 表单落库的同目的地记录各存
+    /// 一行。非 GPT id、非官方主机保持 Chat 线；显式 endpoint_mode 仍优先
+    /// 于推导臂。两谓词迁自 bridge.rs（单一定义，见 model.rs）。
+    /// 与前端 effectiveRouteKey / savedModelEffectiveRoute 同一契约。
     pub fn effective_route(&self) -> String {
         if let Some(mode) = self.endpoint_mode.as_deref() {
             let mode = mode.trim();
@@ -614,7 +625,21 @@ impl SavedModel {
         match self.preset {
             ModelPreset::OpenaiResponses => "openai_responses".to_string(),
             ModelPreset::Anthropic => "anthropic_messages".to_string(),
-            _ => String::new(),
+            _ => {
+                let is_openai_route = self.preset == ModelPreset::Openai
+                    || self
+                        .vendor
+                        .as_deref()
+                        .is_some_and(|vendor| vendor.trim().eq_ignore_ascii_case("openai"));
+                if is_openai_route
+                    && openai_responses_wire_model(&self.model)
+                    && is_official_openai_base_url(&self.base_url)
+                {
+                    "openai_responses".to_string()
+                } else {
+                    String::new()
+                }
+            }
         }
     }
 
@@ -2450,6 +2475,160 @@ mod tests {
             prefs.advanced.saved_models.len(),
             3,
             "a deeper :latest never folds"
+        );
+    }
+
+    /// Round-16（zhuowp P2）：OpenAI 官方目录条目折为 Responses 线。落库
+    /// 官方 `gpt-6.1-sol` 条目后，经自定义 Responses 表单提交的同目的地
+    /// 必须被解析/持久化判为同一身份——引擎对两侧已同样改派 Responses 线
+    /// （bridge uses_responses_wire），不折的话同一线会落成两行。真不同
+    /// 配置线保持互异：同 id/URL 的显式 Chat 配置、官方主机上的非 GPT id、
+    /// 聚合主机上的 GPT id 各自保持 Chat 身份。
+    #[test]
+    fn official_openai_entry_shares_one_identity_with_the_responses_form() {
+        let mut prefs = UserPrefs {
+            advanced: Default::default(),
+            ..Default::default()
+        };
+        let mut official = saved_record("off1", "gpt-6.1-sol", "https://api.openai.com/v1");
+        official.preset = ModelPreset::Openai;
+        official.vendor = Some("openai".into());
+        assert_eq!(
+            official.effective_route(),
+            "openai_responses",
+            "the official catalog entry folds to the Responses wire"
+        );
+        prefs
+            .upsert_model(official)
+            .expect("the official catalog entry lands");
+
+        // The custom Responses form's record for the SAME destination folds
+        // to the same wire and must resolve onto the saved entry, then be
+        // refused as a second row for one wire.
+        let mut responses_form = saved_record("resp1", "gpt-6.1-sol", "https://api.openai.com/v1");
+        responses_form.preset = ModelPreset::OpenaiResponses;
+        assert_eq!(responses_form.effective_route(), "openai_responses");
+        assert_eq!(
+            prefs
+                .resolve_model_identity(
+                    &responses_form.model,
+                    responses_form.preset,
+                    &responses_form.base_url,
+                    Some(&responses_form.effective_route()),
+                )
+                .as_deref(),
+            Some("off1"),
+            "the same destination through the custom Responses form resolves onto the official entry"
+        );
+        prefs
+            .upsert_model(responses_form)
+            .expect_err("a second row for the same Responses destination is refused");
+        assert_eq!(
+            prefs.advanced.saved_models.len(),
+            1,
+            "the official entry and the Responses-form twin stay one record"
+        );
+
+        // A genuinely different configured wire stays distinct: the explicit
+        // Chat configuration of the same id/URL.
+        let mut chat_explicit = saved_record("chat1", "gpt-6.1-sol", "https://api.openai.com/v1");
+        chat_explicit.preset = ModelPreset::Openai;
+        chat_explicit.endpoint_mode = Some("chat".into());
+        assert_eq!(chat_explicit.effective_route(), "chat");
+        assert!(
+            prefs
+                .resolve_model_identity(
+                    &chat_explicit.model,
+                    chat_explicit.preset,
+                    &chat_explicit.base_url,
+                    Some(&chat_explicit.effective_route()),
+                )
+                .is_none(),
+            "the explicit Chat configuration is a distinct identity from the saved Responses row"
+        );
+        prefs
+            .upsert_model(chat_explicit)
+            .expect("the genuinely Chat configuration lands as its own record");
+
+        // Non-GPT ids at the official host keep the Chat identity (the arm
+        // gates on the catalog Responses prefix set).
+        let mut embed = saved_record(
+            "embed1",
+            "text-embedding-3-large",
+            "https://api.openai.com/v1",
+        );
+        embed.preset = ModelPreset::Openai;
+        embed.vendor = Some("openai".into());
+        assert_eq!(
+            embed.effective_route(),
+            "",
+            "a non-GPT id at the official host keeps the Chat wire"
+        );
+
+        // Hand-edited openai records at an aggregator keep the Chat wire.
+        let mut relay = saved_record("relay1", "gpt-6.1-sol", "https://relay.example.com/v1");
+        relay.preset = ModelPreset::Openai;
+        assert_eq!(
+            relay.effective_route(),
+            "",
+            "an aggregator host keeps the Chat wire"
+        );
+    }
+
+    /// effective_route 的 Responses 臂端点矩阵（round-16 zhuowp P2）：URL
+    /// 归一与 bridge `is_official_openai_base_url` 逐字同折（trim→剥尾斜杠
+    /// →ASCII 小写→剥重复 /v1），vendor 腿大小写不敏感，显式
+    /// endpoint_mode 恒优先于一切推导臂。
+    #[test]
+    fn effective_route_folds_the_official_openai_responses_arm() {
+        let mut record = saved_record("r1", "gpt-6.1-sol", "https://api.openai.com/v1");
+        record.preset = ModelPreset::Openai;
+        assert_eq!(record.effective_route(), "openai_responses");
+        record.base_url = "https://api.openai.com/V1/".into();
+        assert_eq!(
+            record.effective_route(),
+            "openai_responses",
+            "lowercase runs before the /v1 strip, mirroring the Rust order"
+        );
+        record.base_url = "  https://API.OPENAI.com/v1  ".into();
+        assert_eq!(record.effective_route(), "openai_responses");
+        record.base_url = "https://relay.example.com/v1".into();
+        assert_eq!(
+            record.effective_route(),
+            "",
+            "an aggregator host keeps the Chat wire"
+        );
+        record.base_url = "https://api.openai.com/v1".into();
+        record.model = "text-embedding-3-large".into();
+        assert_eq!(
+            record.effective_route(),
+            "",
+            "a non-GPT id keeps the Chat wire"
+        );
+        record.model = "gpt-6".into();
+        record.preset = ModelPreset::OpenaiCompatible;
+        assert_eq!(
+            record.effective_route(),
+            "",
+            "a plain openai_compatible record keeps the Chat wire"
+        );
+        record.vendor = Some("OpenAI".into());
+        assert_eq!(
+            record.effective_route(),
+            "openai_responses",
+            "a vendor-stamped record rides the same fold (engine is_openai_route's second leg)"
+        );
+        record.vendor = Some("moonshot".into());
+        assert_eq!(
+            record.effective_route(),
+            "",
+            "a non-openai vendor keeps the Chat wire"
+        );
+        record.endpoint_mode = Some("Anthropic_Messages".into());
+        assert_eq!(
+            record.effective_route(),
+            "anthropic_messages",
+            "an explicit endpoint_mode wins over every derived arm"
         );
     }
 

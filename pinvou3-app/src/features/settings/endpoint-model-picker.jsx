@@ -6,6 +6,7 @@ import {
   filterModelRows,
   formatTokensCount,
   keysHit,
+  effectiveRouteKey,
   modelDuplicationKeys,
   normalizeDiscoveredRows,
 } from './endpoint-model-picker-logic.js';
@@ -61,7 +62,7 @@ const PICKER_RENDER_CAP = 200;
  * - `t` the i18n dictionary prop passed down the SettingsView tree (same
  *   pattern as ReasoningTierPicker; no direct i18n import here).
  */
-const EndpointModelPicker = ({ open, onClose, listing, loading, onPick, filterable = true, onAddAll, baseUrl, savedKeys, addNotice, pickBusy = false, route = '', preset = '', t }) => {
+const EndpointModelPicker = ({ open, onClose, listing, loading, onPick, filterable = true, onAddAll, baseUrl, savedKeys, addNotice, pickBusy = false, endpointMode = '', preset = '', t }) => {
   const settingsCopy = t.uiSettingsDetail;
   const [filterDraft, setFilterDraft] = useState('');
   // Rows pipeline memoized on [listing, filterDraft] (round-1 review M7):
@@ -94,7 +95,7 @@ const EndpointModelPicker = ({ open, onClose, listing, loading, onPick, filterab
     const seenKeys = new Set();
     let addable = 0;
     for (const row of rows) {
-      const rowKeys = modelDuplicationKeys(row.id, baseUrl, route, preset);
+      const rowKeys = modelDuplicationKeys(row.id, baseUrl, effectiveRouteKey(endpointMode, preset, row.id, baseUrl), preset);
       if (keysHit(rowKeys, seenKeys)) continue;
       for (const key of rowKeys) seenKeys.add(key);
       if (!savedSet) {
@@ -104,9 +105,9 @@ const EndpointModelPicker = ({ open, onClose, listing, loading, onPick, filterab
       if (!keysHit(rowKeys, savedSet)) addable += 1;
     }
     return addable;
-  }, [rows, savedSet, baseUrl, route, preset]);
+  }, [rows, savedSet, baseUrl, endpointMode, preset]);
   if (!open) return null;
-  const dupKeyOf = row => modelDuplicationKeys(row.id, baseUrl, route, preset);
+  const dupKeyOf = row => modelDuplicationKeys(row.id, baseUrl, effectiveRouteKey(endpointMode, preset, row.id, baseUrl), preset);
   // Status copy: map the serde ListingStatus onto the tri-lingual hints;
   // transport errors reuse the existing connectionMessages voices so a
   // timeout/DNS failure reads like the connection test next to the button.
