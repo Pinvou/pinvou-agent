@@ -32,6 +32,17 @@ function Get-RuntimeReleaseProxy {
     }
     $proxy.Credentials = [Net.NetworkCredential]::new($name, $secret)
   }
+  $proxy.BypassList = [string[]](Get-RuntimeReleaseBypassPatterns -Environment $Environment)
+  return $proxy
+}
+
+function Get-RuntimeReleaseBypassPatterns {
+  # The NO_PROXY bypass patterns, evaluated INDEPENDENTLY of HTTPS_PROXY
+  # (round-9 review P2): an operator who configured only NO_PROXY still
+  # asked those hosts to connect directly — a matching hop must bypass the
+  # Windows default proxy even when no explicit proxy override exists,
+  # while an unmatched hop keeps the system default.
+  param([System.Collections.IDictionary]$Environment = [Environment]::GetEnvironmentVariables())
   $noProxy = [string]$Environment['NO_PROXY']
   if (-not $noProxy) { $noProxy = [string]$Environment['no_proxy'] }
   $bypass = @()
@@ -76,8 +87,24 @@ function Get-RuntimeReleaseProxy {
       Write-Host "NO_PROXY entry '$entry' was ignored: unsupported format for the Windows runtime bypass list."
     }
   }
-  $proxy.BypassList = [string[]]$bypass
-  return $proxy
+  return $bypass
+}
+
+function Test-RuntimeReleaseProxyBypass {
+  # Manual-tunnel and HttpClient-branch bypass semantics: the request
+  # authority "<scheme>://<host>[:<port>]" (port omitted on the scheme
+  # default) is matched against the NO_PROXY bypass patterns (built by
+  # Get-RuntimeReleaseBypassPatterns). A matched pattern (or the '*'
+  # catch-all) means the target connects directly and never sees a proxy —
+  # configured or system default.
+  param([string[]]$Patterns, [Uri]$Uri)
+  $authority = '{0}://{1}' -f $Uri.Scheme, $Uri.Host
+  if (-not $Uri.IsDefaultPort) { $authority += ':' + $Uri.Port }
+  foreach ($pattern in @($Patterns)) {
+    if ($null -eq $pattern -or -not $pattern) { continue }
+    if ($authority -match $pattern) { return $true }
+  }
+  return $false
 }
 
 function New-RuntimeReleaseHttpClient {
@@ -126,6 +153,11 @@ function Write-RuntimeReleaseDownload {
     Add-Type -Path (Join-Path $PSScriptRoot 'RuntimeReleaseTunnel.cs')
   }
   $proxy = Get-RuntimeReleaseProxy
+  # NO_PROXY is evaluated independently of HTTPS_PROXY (round-9 review P2):
+  # an operator who configured only NO_PROXY still asked those hosts to
+  # connect directly, so a matching hop bypasses the Windows default proxy
+  # too. Unmatched hops keep whatever the system default provides.
+  $bypassPatterns = Get-RuntimeReleaseBypassPatterns
   $previousTls = [Net.ServicePointManager]::SecurityProtocol
   [Net.ServicePointManager]::SecurityProtocol = $previousTls -bor [Net.SecurityProtocolType]::Tls12
   try {
@@ -137,7 +169,7 @@ function Write-RuntimeReleaseDownload {
       # target between hosts whose NO_PROXY verdicts differ, and the tunnel
       # branch itself exists because a TLS-to-proxy HTTPS_PROXY address fails
       # at request time on the HttpClient branch (.NET Framework hosts).
-      $bypassed = Test-RuntimeReleaseProxyBypass -Proxy $proxy -Uri $Uri
+      $bypassed = Test-RuntimeReleaseProxyBypass -Patterns $bypassPatterns -Uri $Uri
       $tunnel = $null
       $response = $null
       $client = $null
@@ -147,7 +179,7 @@ function Write-RuntimeReleaseDownload {
           $tunnel = Connect-RuntimeReleaseTunnel -Proxy $proxy -Target $Uri -Cancellation $deadline.Token
           $status = $tunnel.SendRequest($Uri, 'pinvou-windows-runtime/1', $deadline.Token)
         } else {
-          $client = New-RuntimeReleaseHttpClient -Proxy $(if ($null -ne $proxy -and -not $bypassed) { $proxy } else { $null }) -Direct:($null -ne $proxy -and $bypassed)
+          $client = New-RuntimeReleaseHttpClient -Proxy $(if ($null -ne $proxy -and -not $bypassed) { $proxy } else { $null }) -Direct:($bypassed)
           $response = $client.GetAsync($Uri, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead, $deadline.Token).GetAwaiter().GetResult()
           $status = [int]$response.StatusCode
         }
@@ -189,23 +221,6 @@ function Write-RuntimeReleaseDownload {
   } finally {
     [Net.ServicePointManager]::SecurityProtocol = $previousTls
   }
-}
-
-function Test-RuntimeReleaseProxyBypass {
-  # Manual-tunnel mirror of the WebProxy bypass semantics: the request
-  # authority "<scheme>://<host>[:<port>]" (port omitted on the scheme
-  # default) is matched against every pattern in the bypass list built by
-  # Get-RuntimeReleaseProxy. A matched pattern (or the '*' catch-all) means
-  # the target connects directly and never sees the tunnel.
-  param($Proxy, [Uri]$Uri)
-  if ($null -eq $Proxy) { return $false }
-  $authority = '{0}://{1}' -f $Uri.Scheme, $Uri.Host
-  if (-not $Uri.IsDefaultPort) { $authority += ':' + $Uri.Port }
-  foreach ($pattern in @($Proxy.BypassList)) {
-    if ($null -eq $pattern -or -not $pattern) { continue }
-    if ($authority -match $pattern) { return $true }
-  }
-  return $false
 }
 
 function Connect-RuntimeReleaseTunnel {

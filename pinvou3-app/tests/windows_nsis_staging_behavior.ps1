@@ -79,7 +79,11 @@ try {
   Assert-True (-not (Test-Path -LiteralPath $stageTwo.RootPath)) "the second collection's deep staging tree must be removed"
 
   $stageThree = New-DeepStageFixture -Root $stageTwo.RootPath
-  Assert-True (Test-Path -LiteralPath $stageThree.LeafPath) "the repeat collection must rebuild into the cleared root"
+  # The >MAX_PATH leaf must be probed through the extended namespace too:
+  # a plain Test-Path is MAX_PATH-bound and reports the just-created leaf
+  # as missing on hosts without the long-path opt-in (round-9 review P2 —
+  # the same host dependence the fixture creation had).
+  Assert-True ([System.IO.File]::Exists((Get-StageExtendedPath $stageThree.LeafPath))) "the repeat collection must rebuild into the cleared root"
   Clear-StagingTree -Path $stageThree.RootPath
   Assert-True (-not (Test-Path -LiteralPath $stageThree.RootPath)) "the repeat collection at the same path must clear again"
 
