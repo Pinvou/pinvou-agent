@@ -7,7 +7,7 @@
 // localization can consume it without a second extraction; this module is
 // its only production consumer today and keeps re-exporting `errorCode` as
 // part of its public surface.
-import { errorCode } from '../../shared/user-facing-error.js';
+import { errorCode, localizedErrorMessage } from '../../shared/user-facing-error.js';
 
 // Round-37 F3 (review #455): the install channels' consent-failure marker,
 // mirroring `scope::CONSENT_SYNC_FAILURE_MARKER` on the Rust side (both pinned
@@ -38,11 +38,6 @@ export const CONNECT_CONSENT_SYNC_FAILURE_MARKER =
 export const CONNECT_GRANT_COMMIT_FAILURE_MARKER =
   "finalizing the connector's connect-enabled consent failed";
 
-// Stable machine-readable error codes for user-facing messages. Backends
-// attach a snake_case `code` (or prefix the message with `code: ...`); the
-// UI maps the code to a localized string and never shows raw backend text
-// that may be in a different language than the current UI. The parsing
-// itself is `errorCode` from the shared helper, imported above.
 // Fallback code per flow step when the backend did not attach a code. The map
 // covers the flow card's whole step vocabulary: `runtime` / `connect` cannot
 // fail today (nothing runs while only those steps are active), but the total
@@ -61,29 +56,24 @@ function connectorErrorCodeForStep(step) {
   return STEP_ERROR_CODES[String(step || '').trim().toLowerCase()] || 'unknown';
 }
 
-// Own-key lookup for the flow card's copy. A bare `errors[code]` would resolve
-// Object.prototype members (`constructor`, `toString`, `valueOf` all pass the
-// snake_case pattern) to inherited functions — truthy, and crashing React when
-// rendered. Codes only ever come from this repo's emitters today; this keeps
-// the render safe if a future source ever forwards an outside string.
-function connectorErrorCopy(errors, code) {
-  if (!errors || typeof code !== 'string' || !Object.prototype.hasOwnProperty.call(errors, code)) return '';
-  const copy = errors[code];
-  return typeof copy === 'string' ? copy : '';
-}
-
 function connectorFailure(value, step) {
   return {
     errorCode: errorCode(value) || connectorErrorCodeForStep(step),
   };
 }
 
-// Map a backend phase onto the flow-card step that should turn red.
-// Backend phases: register (feishu app registration) / authorize (QR or
-// browser sign-in); UI steps: runtime / cli / connect / qr.
-// The phase-only step (null flow) is the canonical step for that phase; the
-// applied step may differ once the card's active step has advanced (e.g. a
-// register-phase failure after the QR showed still marks `qr` red).
+// Own-key lookup for the flow card's copy. A bare `errors[code]` would resolve
+// Object.prototype members (`constructor`, `toString`, `valueOf` all pass the
+// snake_case pattern) to inherited functions — truthy, and crashing React when
+// rendered. Codes only ever come from this repo's emitters today; this keeps
+// the render safe if a future source ever forwards an outside string.
+function connectorErrorCopy(errors, code) {
+  // biome-ignore lint/suspicious/noPrototypeBuiltins: Safari 14 floor; Object.hasOwn is unavailable and this call is already the safe form
+  if (!errors || typeof code !== 'string' || !Object.prototype.hasOwnProperty.call(errors, code)) return '';
+  const copy = errors[code];
+  return typeof copy === 'string' ? copy : '';
+}
+
 function connectorUiStep(flow, phase) {
   const active = String((flow && flow.active) || '').trim().toLowerCase();
   const normalizedPhase = String(phase || '').trim().toLowerCase();
@@ -104,4 +94,56 @@ function applyConnectorFailure(flow, value, phase) {
   };
 }
 
-export { applyConnectorFailure, connectorErrorCopy, connectorErrorCodeForStep, connectorFailure, connectorUiStep, errorCode };
+/**
+ * 释放共享忙碌槽位：只释放属于自己的那次操作。
+ *
+ * 连接器的完成/失败事件是**异步**送达的，期间用户完全可能已经收起了本连接器的
+ * 登录弹窗（收起不取消后台流程）并发起了另一个工具操作，此时 busyId 已经易主。
+ * 无条件 `setBusyId(null)` 会把别人未完成的忙碌态一并抹掉：按钮只按
+ * `busyId === tool.backendId` 判断禁用，于是正在跑的安装/卸载/导入会提前放闸，
+ * 可以被重复触发。
+ *
+ * 用法：`setBusyId(busy => releaseBusy(busy, 'wecom'))`。
+ */
+function releaseBusy(busyId, toolId) {
+  return busyId === toolId ? null : busyId;
+}
+
+function localizeConnectorAlert(alert, storeCopy, detailCopy) {
+  if (!alert || !alert.connectorAlert) return alert;
+  const toolId = alert.toolId;
+  const toolName = (storeCopy.toolNames && storeCopy.toolNames[toolId]) || toolId;
+  if (alert.connectorAlert === 'connected') {
+    return {
+      ...alert,
+      title: storeCopy.connectedTool(toolName),
+      subtitle: alert.showEnabled ? detailCopy.actions.enabled : '',
+    };
+  }
+  if (alert.connectorAlert === 'disconnected') {
+    return { ...alert, title: storeCopy.disconnectedTool(toolName), subtitle: '' };
+  }
+  // 'retry' = 后端在等上一个流程归还门闩,不是连接失败,别用失败文案吓人。
+  // - subtitle 必须非空:否则 TsAlert 会落到 installHint/removeHint 的兜底文案;
+  // - 关掉"新建会话"按钮:那是给"配置成功、需新建会话才生效"用的提示,
+  //   挂在"稍后重试"上语义不符。
+  if (alert.connectorAlert === 'retry') {
+    return {
+      ...alert,
+      title: storeCopy.connectBusy(toolName),
+      subtitle: storeCopy.connectBusyHint,
+      suppressNewChat: true,
+    };
+  }
+  return {
+    ...alert,
+    title: storeCopy.connectFailed(toolName),
+    subtitle: localizedErrorMessage(
+      { code: alert.errorCode },
+      storeCopy.connectorErrors,
+      storeCopy.connectorErrors.unknown,
+    ),
+  };
+}
+
+export { applyConnectorFailure, connectorErrorCopy, connectorErrorCodeForStep, connectorFailure, connectorUiStep, errorCode, localizeConnectorAlert, releaseBusy };

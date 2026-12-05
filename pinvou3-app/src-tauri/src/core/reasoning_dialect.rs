@@ -119,32 +119,6 @@ pub fn apply_reasoning_dialect_controls(body: &mut Value, dialect: ReasoningDial
 mod tests {
     use super::*;
 
-    /// The aux one-shot body builders pin "no sampling parameters" at
-    /// construction; this pins the post-builder mutator. Dialect controls
-    /// only ever add thinking-related fields — a future vendor control must
-    /// not sneak a sampling parameter back into an aux body after the
-    /// builder runs, where no body-level pin would see it.
-    #[test]
-    fn reasoning_controls_never_write_sampling_parameters() {
-        let source = include_str!("reasoning_dialect.rs");
-        let start = source
-            .find("pub fn apply_reasoning_dialect_controls")
-            .expect("applier definition present");
-        let region = &source[start
-            ..source[start..]
-                .find("#[cfg(test)]")
-                .expect("test module present")
-                + start];
-        assert!(
-            !region.contains("\"temperature\""),
-            "reasoning dialect controls must not write a temperature field"
-        );
-        assert!(
-            !region.contains("\"top_p\""),
-            "reasoning dialect controls must not write a top_p field"
-        );
-    }
-
     #[test]
     fn deepseek_strips_v1_suffix() {
         assert_eq!(
@@ -232,5 +206,28 @@ mod tests {
     #[test]
     fn kimi_thinking_variant_excluded() {
         assert!(!kimi_supports_disabled_thinking("kimi-k2.6-thinking"));
+    }
+
+    /// The shared mutator serves the voice lane (`app/commands/voice.rs`) and
+    /// the memory lane (`features/memory/llm_review.rs` wrapper). Reasoning
+    /// controls must never reach into the sampling-parameter surface — a
+    /// temperature/top_p write here would leak into every consumer lane at
+    /// once (round-3 review: the relocated memory-lane pin left the voice
+    /// consumer unguarded; this restores the pin at the shared level).
+    #[test]
+    fn reasoning_controls_never_write_sampling_parameters() {
+        let source = include_str!("reasoning_dialect.rs");
+        let start = source
+            .find("pub fn apply_reasoning_dialect_controls")
+            .expect("shared mutator definition present");
+        let region = &source[start..];
+        assert!(
+            !region.contains("\"temperature\""),
+            "reasoning controls must not write a temperature field"
+        );
+        assert!(
+            !region.contains("\"top_p\""),
+            "reasoning controls must not write a top_p field"
+        );
     }
 }

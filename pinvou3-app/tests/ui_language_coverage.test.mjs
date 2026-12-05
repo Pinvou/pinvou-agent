@@ -924,4 +924,20 @@ assert.equal(connectorUiStep({ active: 'cli' }), 'cli');
   assert.match(source('features/settings/SettingsView.jsx'), /item\.title \|\| presetProviderLabel\(p, t\)/);
 }
 
+// Scene-attachment prompt copy: the module header claims single-source ("改
+// 文案只改这里"), but the three dictionaries each carry an independent literal
+// the composer actually renders. Pin byte equality so a drift cannot silently
+// break the empty-composer replay fingerprint (scene-payload matches against
+// the module's values while the UI renders the dictionary string).
+{
+  const { SCENE_ATTACHMENT_PROMPT_COPY } = await import('../src/shared/scene-attachment-prompt-copy.js');
+  for (const locale of ['zh', 'en', 'ja']) {
+    assert.equal(
+      dict[locale].uiChatScenes?.attachmentPrompt,
+      SCENE_ATTACHMENT_PROMPT_COPY[locale],
+      `uiChatScenes.attachmentPrompt must stay byte-identical to SCENE_ATTACHMENT_PROMPT_COPY.${locale}`,
+    );
+  }
+}
+
 console.log('UI language coverage tests passed');

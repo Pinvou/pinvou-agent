@@ -283,6 +283,24 @@ assert.match(
   /Test-StagedFilesAgainstTrustedManifest -Root \$temporaryRoot -TrustedEntries \$Manifest\.stagedFiles/u,
   "fresh staging must verify the built tree against the locked stagedFiles manifest before publication",
 );
+// The resolver's lock gate is strict fail-closed: any schemaVersion other than
+// 2 is rejected (the official build's tolerant `-notin @(1, 2)` form is not
+// this tree's contract).
+assert.match(
+  runtimeScript,
+  /\[int\]\$lock\.schemaVersion -ne 2 -or \[string\]\$lock\.source\.type -ne "git-submodule"/u,
+);
+// The resolver never calls Assert-WindowsRuntimeStagedFilesDeclared itself; it
+// dot-sources the shared contract and enforces the stagedFiles trust anchor
+// through these two calls when verifying a stage.
+assert.match(
+  runtimeScript,
+  /Test-StagedFilesAgainstTrustedManifest -Root \$stagingRoot -TrustedEntries \$Manifest\.stagedFiles/u,
+);
+assert.match(
+  runtimeScript,
+  /Test-StageManifest -ManifestPath \$stageManifestPath -TrustedEntries \$Manifest\.stagedFiles/u,
+);
 assert.match(runtimeManifestContract, /Get-CanonicalWindowsRuntimeManifestPath/u);
 assert.match(runtimeManifestContract, /\$null -eq \$Manifest\.stagedFiles/u);
 assert.match(runtimeManifestContract, /Dictionary\[string, object\]/u);

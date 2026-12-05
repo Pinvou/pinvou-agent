@@ -8,8 +8,8 @@ import {
   Download,
   FileText,
   MessageCircle,
-  RotateCcw,
   Share2,
+  RotateCcw,
   X,
 } from '../../components/icons.jsx';
 import {
@@ -25,7 +25,6 @@ import { copyClipboardText } from '../../shared/clipboard.js';
 import { normalizeAssistantMessageText } from './structured-assistant-content.js';
 
 const SHARE_TARGETS = Object.freeze(['wechat', 'wecom', 'feishu', 'dingtalk', 'qq']);
-
 function menuPosition(trigger, width, height) {
   const rect = trigger.getBoundingClientRect();
   const viewportWidth = window.innerWidth;
@@ -50,7 +49,7 @@ export function AssistantMessageActions({ resolveText, copy, onRetry }) {
   const instanceId = useId().replaceAll(':', '');
   const [copyStatus, setCopyStatus] = useState('idle');
   const [menu, setMenu] = useState(null);
-  const [feedback, setFeedback] = useState(null);
+  const [actionFeedback, setActionFeedback] = useState(null);
   const resetTimerRef = useRef(null);
   const exportTriggerRef = useRef(null);
   const shareTriggerRef = useRef(null);
@@ -80,7 +79,7 @@ export function AssistantMessageActions({ resolveText, copy, onRetry }) {
     resetTimerRef.current = setTimeout(() => {
       resetTimerRef.current = null;
       setCopyStatus('idle');
-      setFeedback(null);
+      setActionFeedback(null);
     }, 2400);
   }, [clearResetTimer]);
 
@@ -139,22 +138,28 @@ export function AssistantMessageActions({ resolveText, copy, onRetry }) {
 
   const showFeedback = (message, failed = false) => {
     setCopyStatus('idle');
-    setFeedback({ message, failed });
+    setActionFeedback({ message, failed });
     resetStatusLater();
+  };
+
+  const copyResponseToClipboard = async value => {
+    const copied = await copyClipboardText(value);
+    return copied;
   };
 
   const handleCopy = async () => {
     let copied;
     try {
       const value = await responseText();
-      copied = await copyClipboardText(value);
+      copied = await copyResponseToClipboard(value);
     } catch {
-      copied = false; // copy failure: fall through to the failed feedback branch
+      copied = false;
     }
-    setFeedback(null);
+    setActionFeedback(null);
     setCopyStatus(copied ? 'copied' : 'failed');
     resetStatusLater();
   };
+
 
   const openMenu = (kind, event) => {
     event.stopPropagation();
@@ -209,7 +214,7 @@ export function AssistantMessageActions({ resolveText, copy, onRetry }) {
     }
   };
 
-  const copyForShare = async () => copyClipboardText(await responseText());
+  const copyForShare = async () => copyResponseToClipboard(await responseText());
 
   const handleSystemShare = async () => {
     closeMenu('share', true);
@@ -225,14 +230,14 @@ export function AssistantMessageActions({ resolveText, copy, onRetry }) {
         showFeedback(copy.shareSuccess);
         return;
       }
-      const copied = await copyClipboardText(value);
+      const copied = await copyResponseToClipboard(value);
       showFeedback(copied ? copy.shareUnavailable : copy.shareFailed, !copied);
     } catch {
       // responseText 可能因 turndown chunk 拉取失败 reject——此时 catch 里再调
       // copyForShare() 会二次 reject 逃出 catch(unhandled rejection 且无反馈)。
       // 只复用 try 里已解析成功的 value 复制;连 value 都没有时如实报分享失败。
       try {
-        const copied = value === null ? false : await copyClipboardText(value);
+        const copied = value === null ? false : await copyResponseToClipboard(value);
         showFeedback(copied ? copy.shareUnavailable : copy.shareFailed, !copied);
       } catch {
         showFeedback(copy.shareFailed, true);
@@ -252,7 +257,7 @@ export function AssistantMessageActions({ resolveText, copy, onRetry }) {
       let opened = false;
       try {
         opened = await openAssistantShareTarget(target);
-      } catch { /* if launching the external target fails, fall back to opening in the browser */ }
+      } catch { /* no-op by design; see surrounding context */ }
       showFeedback(opened ? copy.shareCopiedOpen(appLabel) : copy.shareCopiedWeb(appLabel));
     } catch {
       showFeedback(copy.shareFailed, true);
@@ -281,8 +286,7 @@ export function AssistantMessageActions({ resolveText, copy, onRetry }) {
               : <Copy size={14} />}
           {copyStatus !== 'idle' && <span aria-live="polite">{copyLabel}</span>}
         </button>
-        {/* Regenerate the turn: the consumer decides eligibility (last turn only) and
-            re-sends it, so the button renders only when an onRetry handler is supplied. */}
+
         {typeof onRetry === 'function' && (
           <button type="button" data-testid="assistant-message-retry" onClick={onRetry} title={copy.retryReply} aria-label={copy.retryReply} className={actionClass}>
             <RotateCcw size={14} />
@@ -324,13 +328,13 @@ export function AssistantMessageActions({ resolveText, copy, onRetry }) {
           <span>{copy.shareReply}</span>
           <ChevronDown size={11} className={menu?.kind === 'share' ? 'rotate-180' : ''} />
         </button>
-        {feedback && (
+        {actionFeedback && (
           <span
             aria-live="polite"
-            className={`max-w-[320px] truncate text-[12px] ${feedback?.failed ? 'text-[#C5221F] dark:text-[#F28B82]' : 'text-[#747775] dark:text-[#9AA0A6]'}`}
-            title={feedback?.message || copyLabel}
+            className={`max-w-[320px] truncate text-[12px] ${actionFeedback?.failed ? 'text-[#C5221F] dark:text-[#F28B82]' : 'text-[#747775] dark:text-[#9AA0A6]'}`}
+            title={actionFeedback?.message || copyLabel}
           >
-            {feedback.message}
+            {actionFeedback.message}
           </span>
         )}
       </div>
@@ -367,7 +371,7 @@ export function AssistantMessageActions({ resolveText, copy, onRetry }) {
               {/* biome-ignore lint/a11y/useSemanticElements: visual menu divider; hr would break the established menu styling */}
               <div role="separator" className="mx-3 my-1 border-t border-black/[0.08] dark:border-white/10" />
               <div id={`${menuIds.share}-apps-label`} role="presentation" className="px-3 pb-1 pt-1 text-[11px] font-medium text-[#747775] dark:text-[#9AA0A6]">{copy.shareApps}</div>
-              {/* biome-ignore lint/a11y/useSemanticElements: the group-label container carries the established layout styles; fieldset cannot */}
+              {/* biome-ignore lint/a11y/useSemanticElements: menu share-target grouping; fieldset/legend would break the established menu styling */}
               <div role="group" aria-labelledby={`${menuIds.share}-apps-label`}>
                 {SHARE_TARGETS.map((target, index) => (
                   <button ref={element => { menuItemsRef.current[index + 1] = element; }} key={target} type="button" role="menuitem" aria-label={copy.shareTargets[target]} data-testid={`assistant-share-${target}`} className={`${menuItemClass} !min-h-9 !py-1.5`} onClick={() => handleAppShare(target)}>

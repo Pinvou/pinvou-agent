@@ -6,18 +6,18 @@ import { usePortalMenu } from '../../hooks/usePortalMenu.js';
 import { isImeComposing } from '../../shared/ime-guard.mjs';
 import { PROJECT_SESSION_DRAG_TYPE } from '../../features/projects/projectGrouping.js';
 
-    // NavItem memoization: the main nav re-renders on every App bridge
-    // notify (including background streaming tokens); when the props are
-    // reference stable (see NAV_ICON_*/NAV_PREFETCH/navNavigateHandlers in
-    // main.jsx) the whole nav item can skip the re-render.
-    const NavItem = memo(function NavItem({ icon, label, active, unread = false, isSidebarOpen = true, onClick, dragKind, dragging, onPickUp, t, onPointerEnter, onFocus }) {
+// NavItem memoization: the main nav re-renders on every App bridge
+// notify (including background streaming tokens); when the props are
+// reference stable (see NAV_ICON_*/NAV_PREFETCH/navNavigateHandlers in
+// main.jsx) the whole nav item can skip the re-render.
+const NavItem = memo(function NavItem({ icon, label, active, unread = false, unreadLabel, unreadTestId = 'scheduled-nav-unread', unreadTone = 'default', unreadText, unreadTextTestId, isSidebarOpen = true, onClick, dragKind, dragging, onPickUp, nativeButton = false, t, onPointerEnter, onFocus }) {
       const drag = useLongPressDrag(dragKind, onPickUp);
       const dragProps = dragKind ? drag.handlers : {};
       const clickH = dragKind ? drag.guardClick(onClick) : onClick;
+      const Root = nativeButton ? 'button' : 'div';
       return (
-        // biome-ignore lint/a11y/noStaticElementInteractions: main sidebar nav item; activation is pointer-only by design and the collapsed rail shares this markup (behavior unchanged from main)
-        // biome-ignore lint/a11y/useKeyWithClickEvents: same nav item; no keyboard activation is wired on any host
-        <div
+        <Root
+          {...(nativeButton ? { type: 'button', 'aria-label': label } : {})}
           onClick={clickH}
           onPointerEnter={onPointerEnter}
           onFocus={onFocus}
@@ -33,13 +33,14 @@ import { PROJECT_SESSION_DRAG_TYPE } from '../../features/projects/projectGroupi
         >
           <div className={`relative ${isSidebarOpen ? 'mr-3' : ''} shrink-0 ${active ? 'text-[#0B57D0] dark:text-[#041E49]' : ''}`}>
             {icon}
-            {unread && (
-              <span role="img" data-testid="scheduled-nav-unread" aria-label={t.uiScheduled.navUnreadAria}
-                className={"absolute -right-1.5 -top-1 w-2.5 h-2.5 rounded-full border-2 bg-[#0B57D0] " + (active ? 'border-[#D3E3FD] dark:border-[#A8C7FA]' : 'border-[#F0F4F9] dark:border-[#1E1F20]')} />
+            {unread && (!isSidebarOpen || !unreadText) && (
+              <span role="img" data-testid={unreadTestId} aria-label={unreadLabel || t?.uiScheduled?.navUnreadAria}
+                className={"absolute -right-1.5 -top-1 w-2.5 h-2.5 rounded-full border-2 " + (unreadTone === 'danger' ? 'bg-[#DF3F4F] ' : 'bg-[#0B57D0] ') + (active ? 'border-[#D3E3FD] dark:border-[#A8C7FA]' : 'border-[#F0F4F9] dark:border-[#1E1F20]')} />
             )}
           </div>
           {isSidebarOpen && <span className="whitespace-nowrap">{label}</span>}
-        </div>
+          {isSidebarOpen && unread && unreadText ? <span data-testid={unreadTextTestId || `${unreadTestId}-text`} className={`ml-auto whitespace-nowrap pl-3 text-[12px] font-semibold ${unreadTone === 'danger' ? 'text-[#C5221F] dark:text-[#FF8A80]' : 'text-[#0B57D0] dark:text-[#A8C7FA]'}`}>{unreadText}</span> : null}
+        </Root>
       );
     });
 
@@ -68,7 +69,7 @@ import { PROJECT_SESSION_DRAG_TYPE } from '../../features/projects/projectGroupi
       const drag = useLongPressDrag(sessionDragKind, onPickUp);
       const dragProps = sessionDragKind ? drag.handlers : {};
       const selectChat = () => onSelect(chat.id);
-      function save() { const tx = val.trim(); setEditing(false); if (tx && tx !== chat.title) onRename(chat.id, tx); }
+      function save() { const tx = val.trim(); setEditing(false); if (onRename && tx && tx !== chat.title) onRename(chat.id, tx); }
       // Portal "more" menu placement/close lives in the shared hook (same
       // plumbing as the project-group header menu). Height covers the tallest
       // variant actually rendered — 8 enabled entries on a desktop bound row
@@ -95,14 +96,14 @@ import { PROJECT_SESSION_DRAG_TYPE } from '../../features/projects/projectGroupi
           data-testid={chat.menuTestId}
           className={`fixed z-[1000] overflow-hidden rounded-xl py-1 shadow-xl ring-1 bg-white ring-black/10 dark:bg-[#202124] dark:ring-white/10`}
           style={menuStyle}>
-          <button type="button" className={menuItemCls} onClick={() => { closeMenu(); onTogglePinned && onTogglePinned(chat.id, !chat.pinned); }}>
+          {onTogglePinned && <button type="button" className={menuItemCls} onClick={() => { closeMenu(); onTogglePinned(chat.id, !chat.pinned); }}>
             {chat.pinned ? <PinOffIcon size={15} /> : <PinIcon size={15} />}
             <span>{chat.pinned ? t.riUnpin : t.riPin}</span>
-          </button>
-          <button type="button" className={menuItemCls} onClick={() => { closeMenu(); setVal(chat.title); setEditing(true); }}>
+          </button>}
+          {onRename && <button type="button" className={menuItemCls} onClick={() => { closeMenu(); setVal(chat.title); setEditing(true); }}>
             <Edit2 size={15} />
             <span>{t.riRename}</span>
-          </button>
+          </button>}
           {onViewWorkspace && (
             <button type="button" className={menuItemCls} data-testid="session-view-workspace" onClick={() => { closeMenu(); onViewWorkspace(chat); }}>
               <Briefcase size={15} />
@@ -156,16 +157,9 @@ import { PROJECT_SESSION_DRAG_TYPE } from '../../features/projects/projectGroupi
           </div>
         );
       }
-      // Keyboard path: the label button below is a native <button type="button">,
-      // so Enter/Space activation and Tab focus come from the platform. Only the
-      // label button selects the session; pin/more/delete are sibling controls,
-      // so no interactive control is nested inside another one.
+      // 标题选择与行操作是并列的原生按钮，避免交互控件嵌套。
       return (
-        // Row container: NOT interactive. It only hosts the context menu, drag
-        // styling (persona target highlight / dragging opacity) and hover
-        // grouping; session selection is the label button, so the action
-        // buttons are siblings instead of descendants of an ARIA button.
-        // biome-ignore lint/a11y/noStaticElementInteractions: right-click is a pointer-only shortcut for the same menu the "more" button opens; keyboard users reach the "more" button too (Tab reveals the hover-hidden action row via group-focus-within, menu items are real buttons, Escape closes)
+        // biome-ignore lint/a11y/noStaticElementInteractions: row-level context menu on a presentation container; the row operations stay sibling native buttons (see comment above), so an interactive wrapper would break button semantics
         <div
           role="presentation"
           onContextMenu={openContextMenu}
@@ -210,6 +204,12 @@ import { PROJECT_SESSION_DRAG_TYPE } from '../../features/projects/projectGroupi
           {/* 等待选择时模型不在生成：橙点替代灰点，避免两个徽标叠加 */}
           {chat.working && !chat.waitingInput && <span className="shrink-0 mr-1 inline-block w-2 h-2 rounded-full bg-current opacity-70 animate-pulse" title={t.riGenerating}></span>}
           {chat.waitingInput && <span className="shrink-0 mr-1 inline-block w-2 h-2 rounded-full bg-[#F9AB00] opacity-90 animate-pulse" title={t.riAwaitingInput}></span>}
+          {chat.skill && <span className="text-[11px] shrink-0 opacity-70 mr-1" title={chat.skill}>🧭</span>}
+          {chat.unread && (
+            <span role="img" data-testid="scheduled-run-sidebar-unread" aria-label={t.uiScheduled.unread}
+              className="mr-1 h-2 w-2 shrink-0 rounded-full group-hover:hidden"
+              style={{ background: '#0B57D0' }} />
+          )}
           </button>
           {confirming ? (
             <div className="mr-4 flex items-center gap-0.5 shrink-0">
@@ -234,10 +234,10 @@ import { PROJECT_SESSION_DRAG_TYPE } from '../../features/projects/projectGroupi
                 </span>
               )}
               <div className="mr-4 hidden group-hover:flex group-focus-within:flex max-sm:flex items-center gap-0.5 shrink-0">
-                <button type="button" title={chat.pinned ? t.riUnpin : t.riPin} onClick={(e) => { e.stopPropagation(); onTogglePinned && onTogglePinned(chat.id, !chat.pinned); }}
+                {onTogglePinned && <button type="button" title={chat.pinned ? t.riUnpin : t.riPin} onClick={(e) => { e.stopPropagation(); onTogglePinned(chat.id, !chat.pinned); }}
                   className="w-6 h-6 rounded-full flex items-center justify-center transition-colors text-[#5F6368] hover:bg-[#D3D7DB] dark:text-[#C4C7C5] dark:hover:bg-[#444746]">
                   {chat.pinned ? <PinOffIcon size={13} /> : <PinIcon size={13} />}
-                </button>
+                </button>}
 
                 <div className="relative">
                   <button type="button" title={t.riMore} onClick={toggleMenu}

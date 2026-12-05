@@ -176,6 +176,11 @@ mod tests {
     }
 
     #[test]
+    fn protocol_version_is_v2() {
+        assert_eq!(PROTOCOL_VERSION, 2);
+    }
+
+    #[test]
     fn config_debug_output_never_contains_plaintext_credentials() {
         let config = WebAccessConfig {
             relay_url: "wss://example.test/ws".into(),

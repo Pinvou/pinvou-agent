@@ -1,8 +1,15 @@
 export const desktopBridgeApi = {
   lifecycle: ['init'],
   state: ['get', 'getMany', 'subscribe', 'subscribeMany'],
-  platform: ['refreshConnectorAuthGates'],
-  chat: ['cancelGeneration', 'cancelShellTask', 'editQueued', 'getComposerDraft', 'interruptAndSendQueued', 'prefillComposer', 'prioritizeQueued', 'removeQueued', 'restoreTaskDraft', 'retryFirstTurn', 'sendMessage', 'sendMessageToSession', 'setComposerDraft'],
+  // loadPlatformCapabilities (sync merge, D2 bridge.js MERGE-3WAY): the
+  // semantic capability probe over get_platform_capabilities (open Rust
+  // lib.rs commands::runtime::get_platform_capabilities) — desktop-only, the
+  // web host keeps no such facade entry.
+  platform: ['loadPlatformCapabilities', 'refreshConnectorAuthGates'],
+  // interruptAndSend / steer (sync merge, D2 chat.js MERGE-3WAY): the A-form
+  // interrupt-and-steer chain lands in the desktop chat facade; the web lane
+  // carries no steering (bridge/steer resolution hooks are desktop-only).
+  chat: ['cancelGeneration', 'cancelShellTask', 'editQueued', 'getComposerDraft', 'interruptAndSend', 'interruptAndSendQueued', 'prefillComposer', 'prioritizeQueued', 'removeQueued', 'restoreTaskDraft', 'retryFirstTurn', 'sendMessage', 'sendMessageToSession', 'setComposerDraft', 'steer'],
   auxChat: ['ensure', 'reset', 'send', 'snapshot'],
   voice: ['abandonVoiceResult', 'appendVoiceText', 'beginVoiceSubmission', 'cancelVoiceAsrSetup', 'cancelVoiceInput', 'clearVoiceInput', 'closeVoiceAsrSetup', 'completeVoiceSubmission', 'dismissVoiceInput', 'getVoiceOperationId', 'hasVoiceSubmissionPending', 'installVoiceAsr', 'setVoiceShortcutEnabled', 'startVoiceInput', 'syncVoiceShortcutRecording'],
   // cancelKbModel follows the checkDependencies shape: the JS facade exists on
@@ -10,7 +17,7 @@ export const desktopBridgeApi = {
   // access-policy (denied-and-caught; see web_access_contract's anti-pin).
   knowledge: ['cancelKbModel', 'downloadKbModel', 'kbModelStatus', 'listCollections', 'loadKnowledgeEmbedderAfterFirstFrame', 'mountCollection', 'mountRemoteCollection', 'removeCollection', 'removeRemoteCollection', 'setCollectionEnabled', 'setRemoteCollectionEnabled', 'unmountCollection'],
   scheduled: ['createScheduledTask', 'deleteScheduledTask', 'dismissScheduledTaskError', 'exitScheduledRunChat', 'loadScheduledTaskRecentRuns', 'loadScheduledTasks', 'openScheduledRunChat', 'pauseScheduledTask', 'refreshScheduledTaskData', 'resumeScheduledTask', 'runScheduledTaskNow', 'selectScheduledTask', 'startScheduledTaskChat', 'updateScheduledTask'],
-  sessions: ['archiveSession', 'boundDraftMode', 'createNewSession', 'deleteSession', 'exportSessionArchive', 'getSessionWorkspaceBinding', 'onSessionDeleted', 'pickDraftWorkspace', 'rememberDraftWorkspaceRecent', 'renameSession', 'restoreArchivedSession', 'setDraftWorkspace', 'switchToSession', 'toggleSessionPinned'],
+  sessions: ['archiveSession', 'boundDraftMode', 'createNewSession', 'deleteSession', 'exportSessionArchive', 'getSessionWorkspaceBinding', 'materializeSession', 'onSessionDeleted', 'pickDraftWorkspace', 'rememberDraftWorkspaceRecent', 'renameSession', 'restoreArchivedSession', 'setDraftWorkspace', 'switchToSession', 'toggleSessionPinned'],
   monitor: ['clearMonitorStats', 'startMonitorPolling', 'stopMonitorPolling'],
 
   settings: ['listBuiltinFeatures', 'saveSearchSettings', 'saveSearchSettingsAndRestart', 'saveSettings', 'setBuiltinFeatureEnabled', 'setGlobalShortcutConfig', 'setSelectedPet'],
@@ -22,9 +29,9 @@ export const desktopBridgeApi = {
   // whose rows were saved with { deferRefresh: true }. Lane-agnostic: both
   // bridges reload exactly what their own saveModel chain reloads.
   models: ['deleteModel', 'getImageInputCapability', 'loadSessionModel', 'probeEndpointModels', 'probeLocalServerKind', 'reloadSavedModels', 'revealModelApiKey', 'saveModel', 'setActiveModel', 'switchModel', 'testImageInputCapability', 'testModelConnection'],
-  interaction: ['acceptPlan', 'cancelUserInput', 'confirmCodeYolo', 'discardPlan', 'dismissPinvouReview', 'editLastTurn', 'exitPlanToYolo', 'getCodePermissionPrefs', 'inspectPinvou', 'planStuckGo', 'planStuckReplan', 'resolvePinvouReview', 'setModeLane', 'setMultiAgentMode', 'setPlanModeNext', 'submitUserInput', 'summonPinvou', 'syncModeState', 'toggleSuperPerm'],
+  interaction: ['acceptPlan', 'cancelUserInput', 'compactNow', 'confirmCodeYolo', 'discardPlan', 'dismissPinvouReview', 'editLastTurn', 'exitPlanToYolo', 'getCodePermissionPrefs', 'inspectPinvou', 'planStuckGo', 'planStuckReplan', 'refreshModeDefaults', 'resolvePinvouReview', 'setDraftMode', 'setModeLane', 'setMultiAgentMode', 'setPlanModeNext', 'submitUserInput', 'summonPinvou', 'syncModeState', 'toggleSuperPerm'],
   rendering: ['renderMarkdown'],
-  remoteControl: ['refreshRemoteControlQr', 'revokeRemoteHostWorkspace', 'startRemoteControl', 'stopRemoteControl'],
+  remoteControl: ['refreshRemoteControlQr', 'refreshRemoteControlStatus', 'revokeRemoteHostWorkspace', 'startRemoteControl', 'stopRemoteControl'],
   artifacts: ['artifactInfo', 'downloadArtifact', 'listDeliverableIndex', 'openArtifactExternal', 'openContainingFolder', 'openScheduledTaskFolder', 'openUserExternalUrl', 'readArtifactImageB64', 'readArtifactText', 'readArtifactThumbnail', 'renderArtifactVisual', 'revealSessionFolder', 'writeArtifactText'],
   attachments: ['addAttachmentByPath', 'addPasteImage', 'addPasteImageFromClipboard', 'openConversationAttachment', 'pickAndAttach', 'removeAttachment', 'resolveConversationAttachment', 'revealConversationAttachment', 'uploadDeviceFiles'],
   files: [
@@ -49,7 +56,7 @@ export const desktopBridgeApi = {
 // These methods intentionally depend on desktop lifecycle or local machine
 // resources. Web may omit them, but every other desktop method must exist.
 export const desktopOnlyBridgeApi = {
-  platform: ['refreshConnectorAuthGates'],
+  platform: ['loadPlatformCapabilities', 'refreshConnectorAuthGates'],
   voice: ['installVoiceAsr', 'setVoiceShortcutEnabled', 'syncVoiceShortcutRecording'],
   knowledge: ['downloadKbModel', 'loadKnowledgeEmbedderAfterFirstFrame', 'mountRemoteCollection', 'removeRemoteCollection', 'setRemoteCollectionEnabled'],
   // 多智能体开关是桌面专属操作（ADR-0006）：Web 端只读呈现。
@@ -66,10 +73,10 @@ export const desktopOnlyBridgeApi = {
   // rememberDraftWorkspaceRecent (round-18 M3) records the single-entry
   // picker's pick into the recents list; without the desktop staging channel
   // there is nothing to record, so it rides the same desktop-only lane.
-  sessions: ['exportSessionArchive', 'pickDraftWorkspace', 'rememberDraftWorkspaceRecent', 'setDraftWorkspace', 'boundDraftMode'],
+  sessions: ['exportSessionArchive', 'materializeSession', 'pickDraftWorkspace', 'rememberDraftWorkspaceRecent', 'setDraftWorkspace', 'boundDraftMode'],
   // The queued chip's zap-send goes through the foundation EnginePool and needs
   // the Tauri command channel; web has no such backend.
-  chat: ['interruptAndSendQueued'],
+  chat: ['steer', 'interruptAndSend', 'interruptAndSendQueued'],
   // Clipboard-image paste fallback reads the machine the app window runs on.
   // In a web relay session that is the remote desktop, not the browser user's
   // machine — pasting must stay on the browser's own clipboardData there.
@@ -104,7 +111,11 @@ export const desktopOnlyBridgeApi = {
   updater: ['cancelUpdate', 'checkForUpdate', 'downloadAndInstallUpdate', 'restartApp'],
   // Remote control (desktop web-proxy management) depends on the web_access_* admin commands and is unavailable
   // on the web (the webAccessAdmin capability bit is always false).
-  remoteControl: ['refreshRemoteControlQr', 'revokeRemoteHostWorkspace', 'startRemoteControl', 'stopRemoteControl'],
+  // refreshRemoteControlStatus (sync merge, D2 remote-control.js MERGE-3WAY):
+  // the A-form web_access:status listener's full-refresh tail; it only reads
+  // the open web_access_status command — the closed relay settings face
+  // (getWebRelaySettings/setWebRelayAddress) stays stripped.
+  remoteControl: ['refreshRemoteControlQr', 'refreshRemoteControlStatus', 'revokeRemoteHostWorkspace', 'startRemoteControl', 'stopRemoteControl'],
   // One-click install of missing dependencies elevates via pkexec apt and is unavailable on the web (the dependencyInstall
   // capability bit is always false). The check_dependencies command is likewise not web-allowlisted: checkDependencies
   // stays in the expected list above (the JS facade exists on both hosts), but the Rust command is policy-denied on web,

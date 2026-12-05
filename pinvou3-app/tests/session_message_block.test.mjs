@@ -140,40 +140,39 @@ test('CRLF-normalized history still parses (header, contract lines, blank line)'
 });
 
 test('auto-title strip ORDER (round-4 B3\'): the message block strips outermost-first, before the mention block, in both bridges', () => {
-  // The auto-title strip bodies moved into the shared base (the dead/
-  // duplicated sweep merged the web↔tauri persist pair): the order contract
-  // is pinned on that single shared body, and each bridge's reachability is
-  // pinned structurally by the forwarder leg below.
-  const shared = readFileSync(
-    new URL('../src/shared/bridge-shared-helpers.js', import.meta.url), 'utf8');
-  const message = shared.indexOf('splitMessage(titleText)');
-  const mention = shared.indexOf('splitMention(titleText)');
-  assert.ok(message !== -1, 'shared body: the message strip must exist');
-  assert.ok(mention !== -1, 'shared body: the mention strip must exist');
-  assert.ok(message < mention, 'the message block must strip BEFORE the mention block');
+  // 移植版处置（T4a/T4b 分歧登记，fork-modifications §12）：persistMessagesFor
+  // 的 lane 本体不再壳化转发（官方 lane 顺延语义上游未采纳前不回退），两 lane
+  // 各自保留本体——顺序契约钉在两侧 lane 本体上。round-4 死面清扫
+  // （1dcf858f7）随后把共享基座里残留的 strip 副本与僵死的共享 persist 对一并
+  // 删除；本轮（round-5 审）发现本测试的共享基座断言没随清扫更新——共享基座
+  // 已无 strip 本体可锚，顺序契约只由两侧 lane 本体承载。
   for (const rel of ['../src/platform/tauri/bridge.js', '../src/platform/web/bridge.js']) {
     const source = readFileSync(new URL(rel, import.meta.url), 'utf8');
+    const laneMessage = source.indexOf('splitMessage(titleText)');
+    const laneMention = source.indexOf('splitMention(titleText)');
+    assert.ok(laneMessage !== -1, `${rel}: the lane body must keep the message strip`);
+    assert.ok(laneMention !== -1, `${rel}: the lane body must keep the mention strip`);
+    assert.ok(laneMessage < laneMention, `${rel}: the message block must strip BEFORE the mention block`);
     assert.match(
       source,
-      /async function persistMessagesFor\(sid\) \{ return pinvouShared(tauriMain|web)\(\)\.persistMessagesFor\(sid\); \}/,
-      `${rel}: auto-titling must forward to the shared body`,
+      /async function persistMessagesFor\(sid\) \{/,
+      `${rel}: the T4 lane body must stay local`,
     );
   }
 });
 
 test('auto-title contract: both bridges strip the received-message block via the same window-global parser', () => {
-  // Single-sourced: the shared body consumes the window global; both bridges
-  // reach it through their cluster forwarders (pinned below).
-  const shared = readFileSync(
-    new URL('../src/shared/bridge-shared-helpers.js', import.meta.url), 'utf8');
-  assert.match(shared, /__PINVOU_SESSION_MESSAGE__/);
-  assert.match(shared, /splitMessage\(titleText\)/);
+  // Single-sourced: session-message-block.js publishes the parser on the
+  // window global; the T4a/T4b lane bodies (no longer forwarders) consume the
+  // same published globals, so the parser stays single-sourced across both
+  // bridges. (round-5 审:共享基座的 strip 副本已随 round-4 死面清扫删除,
+  // 基座断言随之撤除——消费面只剩两 lane 本体。)
   for (const rel of ['../src/platform/tauri/bridge.js', '../src/platform/web/bridge.js']) {
     const source = readFileSync(new URL(rel, import.meta.url), 'utf8');
     assert.match(
       source,
-      /async function persistMessagesFor\(sid\) \{ return pinvouShared/,
-      `${rel}: must forward to the shared strip`,
+      /window\.__PINVOU_SESSION_MESSAGE__ && window\.__PINVOU_SESSION_MESSAGE__\.splitSessionMessageBlock/,
+      `${rel}: the lane title path must consume the published strip parser`,
     );
   }
   const moduleSource = readFileSync(

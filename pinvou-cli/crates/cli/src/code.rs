@@ -5885,10 +5885,22 @@ fn checkpoints_rewind(
 
     // 1) Restore the code snapshot (restore_checkpoint forces a PreRestore
     //    rollback point and returns it for the undo bookkeeping).
-    let undo =
+    // restore_checkpoint now wraps the auto PreRestore meta in RestoreOutcome;
+    // the rewind contract here (sidecar binding, receipt) carries the meta.
+    let outcome =
         checkpoints::restore_checkpoint(&ledger, &execution, &checkpoint.id).map_err(|error| {
             crate::support::store_error("code", "checkpoints rewind", &checkpoint.id, error)
         })?;
+    // 与 app 侧一致(checkpoints.rs)披露保留清单:clean 波及的敏感文件已
+    // 暂存并原样放回,headless 运行同样需要知道哪些文件被放回(round-5 审
+    // minor:此前 CLI 只取 undo,清单被静默丢弃)。
+    if !outcome.preserved_secrets.is_empty() {
+        note!(
+            "[pinvou-cli] rewind preserved excluded sensitive files (restored in place): {}",
+            outcome.preserved_secrets.join(", ")
+        );
+    }
+    let undo = outcome.undo;
     // 2) Truncate the transcript to the end of turn N (backs up the removed
     //    messages into the rewind sidecar, bound to the PreRestore id).
     let outcome = store

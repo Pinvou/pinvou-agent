@@ -3075,6 +3075,19 @@ mod tests {
         ))
     }
 
+    /// Wire-shape locks: the CLI consumes `delete_project`'s return value
+    /// and the move outcome's `project_id` verbatim; a serde rename or a
+    /// dropped field would silently change that cross-process contract.
+    #[test]
+    fn delete_project_report_wire_keys_are_stable() {
+        let value = serde_json::to_value(DeleteProjectReport {
+            affected_session_ids: vec!["s1".to_string()],
+        })
+        .expect("serialize DeleteProjectReport");
+        let object = value.as_object().expect("report serializes as an object");
+        assert!(object.contains_key("affected_session_ids"));
+    }
+
     /// Same shape as sessions/tests.rs's isolated_store: point PINVOU3_HOME
     /// at a dedicated directory inside the process-wide env lock, then boot.
     /// The home directory is deliberately not deleted (the directory must
@@ -3421,7 +3434,9 @@ mod tests {
         .expect("re-align");
         assert!(
             outcome.applied,
-            "a keychain-equal snapshot with missing provenance must WRITE, not no_change: {outcome:?}"
+            "a keychain-equal snapshot with missing provenance must WRITE, not no_change \
+             (the align outcome's Debug dump is withheld here: it embeds the session id and \
+             workspace paths, which must not reach cleartext test logs)"
         );
         assert_eq!(
             sessions.session_explicit_ancestor_roots(&session_id),
@@ -3444,7 +3459,8 @@ mod tests {
         assert_eq!(
             outcome.reason.as_deref(),
             Some("no_change"),
-            "with provenance converged the no_change exit returns: {outcome:?}"
+            "with provenance converged the no_change exit returns (outcome dump withheld: \
+             the align outcome embeds session identifiers)"
         );
 
         // The delivery consequence through the real compose: remove the root
@@ -3595,14 +3611,19 @@ mod tests {
         let outcome = align_session_keychain("acp-heal", stores(), false).expect("heal align");
         assert!(
             outcome.applied,
-            "a stale acp-state copy must heal on retry, not report no_change: {outcome:?}"
+            "a stale acp-state copy must heal on retry, not report no_change (outcome dump \
+             withheld: the align outcome embeds session identifiers)"
         );
         let healed = agents
             .acp_state_workspace_roots("acp-heal")
             .expect("state readable after heal");
         assert_eq!(healed, vec![cwd.clone()], "the acp-state copy converged");
         let outcome = align_session_keychain("acp-heal", stores(), false).expect("second align");
-        assert!(!outcome.applied, "{outcome:?}");
+        assert!(
+            !outcome.applied,
+            "the retry after the heal must be a genuine no_change, not another write \
+             (outcome dump withheld: the align outcome embeds session identifiers)"
+        );
         assert_eq!(outcome.reason.as_deref(), Some("no_change"));
 
         let _ = std::fs::remove_dir_all(&cwd);
@@ -3891,9 +3912,14 @@ mod tests {
         let outcome = align_session_keychain("code-heal", stores(), false).expect("heal align");
         assert!(
             outcome.applied,
-            "a stale native sidecar must heal on retry, not report no_change: {outcome:?}"
+            "a stale native sidecar must heal on retry, not report no_change (outcome dump \
+             withheld: the align outcome embeds session identifiers)"
         );
-        assert!(!outcome.sidecar_stale, "{outcome:?}");
+        assert!(
+            !outcome.sidecar_stale,
+            "the heal must converge the sidecar copy instead of leaving it stale \
+             (outcome dump withheld: the align outcome embeds session identifiers)"
+        );
         let healed = agents
             .code_sidecar_workspace_roots("code-heal")
             .expect("sidecar readable after heal");
@@ -3901,7 +3927,11 @@ mod tests {
 
         // The retry after the heal is a genuine no_change again.
         let outcome = align_session_keychain("code-heal", stores(), false).expect("second align");
-        assert!(!outcome.applied, "{outcome:?}");
+        assert!(
+            !outcome.applied,
+            "the retry after the heal must be a genuine no_change, not another write \
+             (outcome dump withheld: the align outcome embeds session identifiers)"
+        );
         assert_eq!(outcome.reason.as_deref(), Some("no_change"));
 
         let _ = std::fs::remove_dir_all(&cwd);
@@ -4329,19 +4359,6 @@ mod tests {
         assert_eq!(roots[1]["available"], serde_json::json!(false));
 
         let _ = std::fs::remove_dir_all(&existing);
-    }
-
-    /// Wire-shape locks: the CLI consumes `delete_project`'s return value
-    /// and the move outcome's `project_id` verbatim; a serde rename or a
-    /// dropped field would silently change that cross-process contract.
-    #[test]
-    fn delete_project_report_wire_keys_are_stable() {
-        let value = serde_json::to_value(DeleteProjectReport {
-            affected_session_ids: vec!["s1".to_string()],
-        })
-        .expect("serialize DeleteProjectReport");
-        let object = value.as_object().expect("report serializes as an object");
-        assert!(object.contains_key("affected_session_ids"));
     }
 
     #[test]
@@ -5504,11 +5521,14 @@ mod tests {
         // known-busy `format!` return must be an unconditional predecessor
         // of the starting-up fallback, and the fallback's guard must test
         // the known set for emptiness.
-        let window = production_source();
+        // Source-level anchors must see the same newlines on Windows and Unix.
+        let window = production_source()
+            .replace("\r\n", "\n")
+            .replace('\r', "\n");
         let start = window
             .find("if acp_busy_unknown {")
             .expect("the unknown-ACP-state arm must exist");
-        let arm = window_upto(window, start, 1800);
+        let arm = window_upto(&window, start, 1800);
         let busy_return_at = arm
             .find("return Err(format!(\"REBIND_SESSIONS_BUSY: {}\", busy_ids.join(\", \")))")
             .expect("known busy ids must ride the id-bearing REBIND_SESSIONS_BUSY return");

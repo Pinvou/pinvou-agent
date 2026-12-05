@@ -22,7 +22,7 @@ import {
   SCHEDULED_TASK_UPDATE_TOOL,
 } from './scheduled-task-tool-logic.js';
 
-import { DiffView, GrepView, ListDirView, OutputError, OutputPre, ReceiptBlock, ShellTextView, ShellView, StockQuoteCard, TODO_TOOLS, TodoView, WeatherCard, isQuietTool, isReceipt, isStockQuoteTool, isWeatherTool, looksDiff, toolSummary, tryParseJson, tryTailJson, unwrapMcpTextEnvelope } from './tool-common.jsx';
+import { DiffView, GrepView, ListDirView, OutputError, OutputPre, ReceiptBlock, ShellTextView, ShellView, StockQuoteCard, TODO_TOOLS, TodoView, WeatherCard, isQuietTool, isReceipt, isStockQuoteTool, isWeatherTool, looksDiff, toolSummary, tryParseJson, tryTailJson } from './tool-common.jsx';
 
 // P1-C：专家卡是桌面能力。Web 构建没有 multiAgent bridge（capability 关闭），
 // 强行渲染专家卡会吞掉原生 agent 工具的输出、点开只得空面板——capability
@@ -240,13 +240,23 @@ const ToolOutput = ({ item, t }) => {
         return <OutputPre text={out} />;
       }
       if (isWeatherTool(item.name)) {
-        const raw = unwrapMcpTextEnvelope(out);
+        let raw = out;
+        const envelope = tryParseJson(out);
+        if (envelope && Array.isArray(envelope.content)) {
+          const txt = envelope.content.find(c => c.type === 'text');
+          if (txt && txt.text) raw = txt.text;
+        }
         const w = tryParseJson(raw);
         if (w && w.type === 'weather' && !w.error) return <WeatherCard data={w} t={t} />;
       }
       // 股票报价卡片：iwencai 返回表格数据 → 映射为卡片
       if (isStockQuoteTool(item.name)) {
-        const raw = unwrapMcpTextEnvelope(out);
+        let raw = out;
+        const envelope = tryParseJson(out);
+        if (envelope && Array.isArray(envelope.content)) {
+          const txt = envelope.content.find(c => c.type === 'text');
+          if (txt && txt.text) raw = txt.text;
+        }
         const w = tryParseJson(raw);
         if (w && Array.isArray(w.datas) && w.datas.length > 0) {
           const d = w.datas[0];
@@ -255,9 +265,6 @@ const ToolOutput = ({ item, t }) => {
               // eslint-disable-next-line unicorn/prefer-number-coercion -- market fields may carry unit suffixes; keep the permissive parseFloat like the price field below
               if (k.includes(keyword)) return Number.parseFloat(obj[k]);
             }
-            // A miss must stay undefined: StockQuoteCard's fmt/isNaN fallback and
-            // >= 0 gain/loss test both rely on undefined semantics — null would
-            // crash null.toFixed and null >= 0 would read as a gain.
             return undefined; // eslint-disable-line unicorn/no-useless-undefined -- the consumer depends on undefined fallback semantics
           };
           const mapped = {
@@ -349,15 +356,15 @@ const ToolOutput = ({ item, t }) => {
       const hasLiveShellOutput = isShellExecutionTool(item.name)
         && isRunning
         && (item.liveOutput || item.output != null);
-      // eslint-disable-next-line react-hooks/rules-of-hooks -- same as above
-      const [expanded, setExpanded] = useState(!isTimeline && hasCard);
+      const shouldAutoExpand = hasLiveShellOutput || hasCard;
+      // eslint-disable-next-line react-hooks/rules-of-hooks -- the early-return branch is constant for an instance's lifetime (see the comment above); the per-instance Hook count is stable
+      const [expanded, setExpanded] = useState(shouldAutoExpand);
       // eslint-disable-next-line react-hooks/rules-of-hooks -- same as above
       useEffect(() => {
-        if (!isTimeline && hasCard) {
+        if (shouldAutoExpand) {
           setExpanded(true); // eslint-disable-line react-hooks/set-state-in-effect -- expand once when the weather/stock card completes; idempotent
         }
-      }, [hasCard, isTimeline]);
-      const displayExpanded = hasLiveShellOutput || expanded;
+      }, [shouldAutoExpand]);
       const isDone = item.state === 'done';
       const isFailed = item.state === 'failed';
       const quiet = isQuietTool(item);
@@ -397,7 +404,7 @@ const ToolOutput = ({ item, t }) => {
         </button>
       ) : null;
 
-      const detail = displayExpanded ? (
+      const detail = expanded ? (
         <div className={`${isTimeline ? 'px-3 pb-3' : 'px-4 pb-3'} border-t border-black/5 dark:border-white/5`}>
           {item.output == null
             ? null
@@ -422,16 +429,15 @@ const ToolOutput = ({ item, t }) => {
               isFailed ? 'border-red-500/20' : 'border-black/[0.05] dark:border-white/[0.07]'
             } bg-white/45 dark:bg-white/[0.015]`}
           >
-            {/* biome-ignore lint/a11y/useSemanticElements: the tool card collapse header hosts a multi-child layout; a button would break existing styles */}
+            {/* biome-ignore lint/a11y/useSemanticElements: expandable header hosts a nested native action button; <button> cannot contain <button>, so the ARIA button pattern is used */}
             <div
               role="button"
               tabIndex={0}
-              aria-expanded={displayExpanded}
+              aria-expanded={expanded}
               onClick={toggleExpanded}
               onKeyDown={(event) => {
-                // The row hosts a real <button> (shell-task cancel): ignore
-                // keys bubbled from it, or preventDefault here would swallow
-                // the nested button's native Enter/Space activation.
+                // 行内嵌着真 <button type="button">（取消任务）：键盘事件先判来源，否则冒泡
+                // 到这里的 preventDefault 会吞掉嵌套按钮的原生 Enter/Space 激活。
                 if (event.target !== event.currentTarget) return;
                 if (event.key === 'Enter' || event.key === ' ') {
                   event.preventDefault();
@@ -449,7 +455,7 @@ const ToolOutput = ({ item, t }) => {
               </span>
               {isRunning && <StatusDot tone="run" />}
               {cancelButton}
-              <ChevronDown size={13} className={`shrink-0 text-gray-400 transition-transform ${displayExpanded ? 'rotate-180' : ''}`} />
+              <ChevronDown size={13} className={`shrink-0 text-gray-400 transition-transform ${expanded ? 'rotate-180' : ''}`} />
             </div>
             {shellCancelError && (
               <div className="px-3 pb-2 text-[11px] text-red-500">{shellCancelError}</div>
@@ -463,21 +469,15 @@ const ToolOutput = ({ item, t }) => {
       if (quiet) {
         const iconColor = isDone ? mutedColor : statusColor;
         return (
-          <div className={displayExpanded ? `rounded-[12px] overflow-hidden border border-black/5 dark:border-white/5` : ''}>
+          <div className={expanded ? `rounded-[12px] overflow-hidden border border-black/5 dark:border-white/5` : ''}>
             {/* biome-ignore lint/a11y/useSemanticElements: the tool card collapse header hosts a multi-child layout; a button would break existing styles */}
             <div
               role="button"
               tabIndex={0}
-              aria-expanded={displayExpanded}
+              aria-expanded={expanded}
               className={`flex items-center gap-2 px-2 py-1 rounded-[8px] cursor-pointer hover:bg-[#E8EDF2] dark:hover:bg-[#282A2C]`}
               onClick={() => setExpanded(!expanded)}
-              onKeyDown={(event) => {
-                if (event.target !== event.currentTarget) return;
-                if (event.key === 'Enter' || event.key === ' ') {
-                  event.preventDefault();
-                  setExpanded(!expanded);
-                }
-              }}
+              onKeyDown={(event) => { if (event.target !== event.currentTarget) { return; } if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); setExpanded(!expanded); } }}
             >
               <Wrench size={12} className={iconColor} />
               <span className={`text-[12px] ${mutedColor}`}>{title}</span>
@@ -487,7 +487,7 @@ const ToolOutput = ({ item, t }) => {
               {isRunning && <span className={`text-[11px] ${statusColor}`}>{t.toolRunning}</span>}
               {isFailed && <span className={`text-[11px] ${statusColor}`}>{t.toolFailed}</span>}
               {cancelButton}
-              <ChevronDown size={12} className={`transition-transform ${displayExpanded ? 'rotate-180' : ''} ${mutedColor}`} />
+              <ChevronDown size={12} className={`transition-transform ${expanded ? 'rotate-180' : ''} ${mutedColor}`} />
             </div>
             {detail}
           </div>
@@ -501,16 +501,10 @@ const ToolOutput = ({ item, t }) => {
           <div
             role="button"
             tabIndex={0}
-            aria-expanded={displayExpanded}
+            aria-expanded={expanded}
             className={`flex items-center gap-3 px-4 py-3 cursor-pointer hover:bg-[#E8EDF2] dark:hover:bg-[#282A2C]`}
             onClick={() => setExpanded(!expanded)}
-            onKeyDown={(event) => {
-              if (event.target !== event.currentTarget) return;
-              if (event.key === 'Enter' || event.key === ' ') {
-                event.preventDefault();
-                setExpanded(!expanded);
-              }
-            }}
+            onKeyDown={(event) => { if (event.target !== event.currentTarget) { return; } if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); setExpanded(!expanded); } }}
           >
             <Wrench size={14} className={statusColor} />
             <span className={`text-[13px] font-medium text-[#1F1F1F] dark:text-[#E3E3E3]`}>
@@ -521,7 +515,7 @@ const ToolOutput = ({ item, t }) => {
               : <span className="flex-1" />}
             <span className={`text-[12px] ${statusColor}`}>{statusText}</span>
             {cancelButton}
-            <ChevronDown size={14} className={`transition-transform ${displayExpanded ? 'rotate-180' : ''} text-[#444746] dark:text-[#C4C7C5]`} />
+            <ChevronDown size={14} className={`transition-transform ${expanded ? 'rotate-180' : ''} text-[#444746] dark:text-[#C4C7C5]`} />
           </div>
           {shellCancelError && (
             <div className={`px-4 pb-2 text-[11px] text-[#C5221F] dark:text-[#F28B82]`}>

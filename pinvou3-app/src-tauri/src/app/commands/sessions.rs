@@ -169,7 +169,20 @@ fn session_title_attachment_names(store: &SessionStore, metadata: &SessionMetada
         .unwrap_or_default()
 }
 
-// ===================== Phase C: multi-conversation history =====================
+/// 清当前会话历史。
+///
+/// **当前 MVP 限制**：仅返回 Ok 让前端清显示；后端 EngineHandle 仍持
+/// 累积的消息历史，下次 chat 时 LLM 仍能看到之前的对话。真清需要重启
+/// app（spawn 全新 Engine）。
+///
+/// 实装路径（Phase C）：发 `Op::Shutdown` 给 engine + 在 Tauri State 上
+/// 替换 AppEngine 为新 spawn 出来的实例。
+#[tauri::command]
+pub async fn clear_session() -> Result<(), String> {
+    eprintln!("[pinvou3-app] clear_session: frontend cleared, backend session unchanged (MVP)");
+    Ok(())
+}
+// ===================== 阶段 C: 多对话历史 =====================
 
 /// Lists all session metadata, sorted by updated_at descending. Used by the
 /// frontend history panel. Returns an array of SessionMetadata (id/title/times/
@@ -355,13 +368,118 @@ pub(crate) fn first_send_title_source<'a>(message: &'a str, fallback: Option<&'a
     }
 }
 
+/// Auto-title source for scene-routed sends: the bridge hands over the
+/// unwrapped composer text (`title_text`) because the engine-bound message is
+/// the wrapped routing payload, and the session must be titled after what the
+/// user actually typed (#2806 re-review). `None` (legacy client without the
+/// parameter) falls through to the message body; an explicit blank override
+/// means the composer had no text (attachment-only scene first round), so the
+/// wrapped body must NOT become the title — the attachment/workspace fallback
+/// applies directly (round-14 review P3). A non-blank override runs through
+/// the same mention/message-block strip chain as the body.
+pub(crate) fn auto_title_source<'a>(
+    title_text: Option<&'a str>,
+    message: &'a str,
+    fallback: Option<&'a str>,
+) -> &'a str {
+    match title_text.map(str::trim) {
+        Some(text) if !text.is_empty() => first_send_title_source(text, fallback),
+        // 当前客户端明确为空（附件-only 场景首轮，composer 无文本）：包装正文
+        // 是路由载荷而非用户输入，不作题名源，直接走附件/工作区兜底。送模
+        // 载荷保持不变，只有题名源换道（round-14 评审 P3）。
+        Some(_) => fallback.unwrap_or(""),
+        // None = 旧客户端缺参，保持既有正文回退。
+        None => first_send_title_source(message, fallback),
+    }
+}
+
+#[cfg(test)]
+mod auto_title_source_tests {
+    use super::auto_title_source;
+
+    #[test]
+    fn scene_override_titles_after_the_unwrapped_composer_text() {
+        // 个人工作台生产者的真实前缀式格式（personal-workbench-scene.js）：
+        // DEFAULT_PERSONAL_WORKBENCH_PROMPT + "\n\n用户需求：\n" + composer 原文。
+        // 提示词在测试中截取开头代表性片段，分隔标记必须逐字真实。
+        assert_eq!(
+            auto_title_source(
+                Some("帮我整理本周的改动"),
+                "你是 PINVOU 的个人数字工作台搭建专家。用户已经选择「个人工作台」场景，用户输入可能很短，例如“运动”“理财”“求职”“学习”。请把用户输入理解为要围绕该主题生成一个个人可用的网页版工作台，而不是只回答建议。\n\n用户需求：\n帮我整理本周的改动",
+                None,
+            ),
+            "帮我整理本周的改动"
+        );
+    }
+
+    #[test]
+    fn scene_override_titles_after_the_unwrapped_composer_text_suffix_format() {
+        // 后缀式场景路由（work-scene-routes.js 公文写作/数据可视化/PPT 设计）：
+        // composer 原文 + "\n\n---\n" + 场景上下文 + "\n\n" + 审计提示
+        // （scenePayloadSuffix 的逐字节格式，分隔符后不追加空行）。
+        assert_eq!(
+            auto_title_source(
+                Some("帮我整理本周的改动"),
+                "帮我整理本周的改动\n\n---\n（场景上下文提示词）\n\n（场景审计提示词）",
+                None,
+            ),
+            "帮我整理本周的改动"
+        );
+    }
+
+    #[test]
+    fn explicit_blank_override_titles_after_the_attachment_fallback() {
+        // 当前客户端明确为空（附件-only 场景首轮，composer 无文本）：包装正文
+        // 是路由载荷不作题名源，直接走附件兜底（round-14 评审 P3——与旧客户端
+        // 缺参 None 的正文回退区分开）。送模载荷不变，只改题名源。
+        assert_eq!(
+            auto_title_source(Some("   "), "路由包装全文", Some("附件.md")),
+            "附件.md"
+        );
+        // 无兜底可用时为空串：apply_default_session_title 对空源是 no-op，
+        // 会话保持默认名，不会被路由提示词污染。
+        assert_eq!(auto_title_source(Some(""), "路由包装全文", None), "");
+    }
+
+    #[test]
+    fn missing_override_keeps_the_plain_message_path() {
+        assert_eq!(
+            auto_title_source(None, "普通首条消息", Some("附件.md")),
+            "普通首条消息"
+        );
+    }
+
+    #[test]
+    fn missing_override_still_strips_the_message_body() {
+        // None 腿必须与覆盖路径同走 mention/message 块剥离链：若被改写为裸
+        // message 透传，带注入块的首条发送会把契约词泄漏进侧栏标题
+        // （round-5/15/17 语义；调用点从 first_send_title_source 迁出时此
+        // 测试守住该接线）。块体用 features::sessions 的真实常量构造，
+        // 与 first_send_title_source_strips_message_then_mention 同例。
+        use crate::features::sessions::SESSION_MESSAGE_BLOCK_HEADER;
+        use crate::features::sessions::SESSION_MESSAGE_CONTRACT_LINES;
+        let message_block = format!(
+            "{}\n{}\n{{\"sessionId\":\"src0001\",\"title\":\"t\"}}\n\n",
+            SESSION_MESSAGE_BLOCK_HEADER,
+            SESSION_MESSAGE_CONTRACT_LINES.join("\n"),
+        );
+        assert_eq!(
+            auto_title_source(None, &format!("{message_block}真正的正文"), None),
+            "真正的正文"
+        );
+    }
+}
+
 /// While the title is still the default "新对话" (the built-in new-session
 /// title literal), derives the session title from the
 /// first message (or attachment names as fallback; first 28 characters).
 ///
 /// Both send paths — ACP (codex_acp_prompt) and native (chat) — auto-name through
 /// here uniformly; sessions the user already renamed are never overwritten. Empty
-/// `title_source` is a no-op.
+/// `title_source` is a no-op. The default-name check is a compare-and-set on
+/// the store write (`set_title_if_current`): check and write share one lock
+/// window, so a manual rename landing between the old load-then-check and the
+/// write no longer gets clobbered (2026-11-27 review P2).
 pub(crate) fn apply_default_session_title(
     store: &SessionStore,
     session_id: &str,
@@ -371,16 +489,314 @@ pub(crate) fn apply_default_session_title(
     if title_source.is_empty() {
         return Ok(());
     }
-    let session = store
-        .load(session_id)
-        .map_err(|error| format!("读取会话 {session_id} 失败: {error:#}"))?;
-    if session.metadata.title != NEW_CHAT_TITLE {
-        return Ok(());
-    }
     let title = title_source.chars().take(28).collect::<String>();
     store
-        .set_title(session_id, title)
-        .map_err(|error| format!("更新会话标题失败: {error:#}"))
+        .set_title_if_current(session_id, NEW_CHAT_TITLE, title)
+        .map_err(|error| format!("更新会话标题失败: {error:#}"))?;
+    Ok(())
+}
+
+/// 登记一轮 timing 并绑定它的会话记录锚点,供 chat / accept_plan /
+/// edit_last_turn 三条交互发送路径共用。
+///
+/// `message_index` 是发送方在发送前看到的会话记录长度(追加发送),或被替换
+/// 的那一条的下标(编辑重发)。它不是用户消息最终落点的精确位置:引擎可能
+/// 在本轮用户消息之前追加运行时所有的 user 角色消息(shell 完成结果回灌、
+/// `<context_update>`、会话首个 Operate 轮次之前的契约消息),这些消息会落盘
+/// 但不上屏,所以前端按「下标不小于锚点的第一个用户气泡」匹配。读取接口把
+/// 该下标随 live 标记一起下发,重载后的查看方据此把在飞记录对上正确的
+/// Turn——时间线里可能有冗余记录(编辑重发、重试、回退都不清理 sidecar),
+/// 只靠条数做位置配对会对不上。读会话记录失败不阻断发送:没有锚点时读取
+/// 接口只带 live 标记,前端退回位置配对。
+///
+/// `anchor_pending_replacement` 仅编辑重发传 true:注册条目在 user_start 行
+/// 落盘前就带上待替换标志,一次发布带完整状态——「先登记后补标志」的两步
+/// 写法留下的读取窗口里,冷读会看到带锚点的开行却看不到标志(2026-11-27
+/// review 指控 5)。
+pub(crate) fn start_turn_anchored(
+    store: &SessionStore,
+    session_id: &str,
+    message_index: impl FnOnce(&[deepseek_tui::models::Message]) -> Option<usize>,
+    anchor_pending_replacement: bool,
+) -> String {
+    let message_index = read_message_index(store, session_id, message_index);
+    let turn_id = crate::features::assistant::timing::start_turn_with_pending_replacement(
+        session_id,
+        anchor_pending_replacement,
+    );
+    // 绑定紧跟登记、不跨 await:按 timing id 命中,读取接口拿到的 live 标记与
+    // 锚点一定属于同一轮。
+    if let Some(message_index) = message_index {
+        crate::features::assistant::timing::bind_turn_message_index(
+            session_id,
+            &turn_id,
+            message_index,
+        );
+    }
+    turn_id
+}
+
+/// Async twin of [`start_turn_anchored`]: the anchor needs the session's
+/// message list, and `SessionStore::load` is a full transcript read+parse —
+/// keep it off the async worker (send-hot-path; PERF review). The closure is
+/// `Fn` + Send so it can cross the blocking pool.
+pub(crate) async fn start_turn_anchored_async<F>(
+    store: SessionStore,
+    session_id: String,
+    message_index: F,
+    anchor_pending_replacement: bool,
+) -> String
+where
+    F: Fn(&[deepseek_tui::models::Message]) -> Option<usize> + Send + 'static,
+{
+    let index = tokio::task::spawn_blocking({
+        let session_id = session_id.clone();
+        move || read_message_index(&store, &session_id, message_index)
+    })
+    .await
+    .unwrap_or(None);
+    let turn_id = crate::features::assistant::timing::start_turn_with_pending_replacement(
+        &session_id,
+        anchor_pending_replacement,
+    );
+    // 绑定紧跟登记、不跨 await(见同步版的同一口径)。
+    if let Some(message_index) = index {
+        crate::features::assistant::timing::bind_turn_message_index(
+            &session_id,
+            &turn_id,
+            message_index,
+        );
+    }
+    turn_id
+}
+
+/// The anchor's message index: None when the session cannot be loaded (the
+/// timing entry still registers, without a message anchor).
+fn read_message_index(
+    store: &SessionStore,
+    session_id: &str,
+    message_index: impl FnOnce(&[deepseek_tui::models::Message]) -> Option<usize>,
+) -> Option<usize> {
+    store
+        .load(session_id)
+        .ok()
+        .and_then(|session| message_index(&session.messages))
+}
+
+#[cfg(test)]
+mod session_revision_tests {
+    use super::session_transcript_revision_with_store;
+    use crate::features::sessions::SessionStore;
+    use deepseek_tui::models::{ContentBlock, Message, Role};
+
+    /// 2026-11-26 冷读窗口核对的后端读面:revision 与 load_session 回传的
+    /// `transcript_revision` 同一哈希(仅消息参与),内容变化必须改变 revision,
+    /// 未登记的会话必须报错(前端按「读取失败=不设防」处理,这里的错误即
+    /// 前端的 null 路径)。
+    #[test]
+    fn revision_tracks_transcript_content_and_rejects_unknown_sessions() {
+        let (_env_guard, _env_restore) =
+            crate::platform::test_support::locked_env(&["PINVOU3_HOME"]);
+        let home = std::env::temp_dir().join(format!(
+            "pinvou3-session-revision-cmd-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        // SAFETY: ENV_LOCK held via _env_guard.
+        unsafe { std::env::set_var("PINVOU3_HOME", &home) };
+
+        let store = SessionStore::boot().expect("session store");
+        let sid = store
+            .create_new("wire-model".to_string(), None, home.join("workspace"))
+            .expect("chat session")
+            .metadata
+            .id;
+
+        let first = session_transcript_revision_with_store(&store, &sid).expect("revision");
+        let again = session_transcript_revision_with_store(&store, &sid).expect("revision");
+        assert_eq!(first, again, "an unchanged transcript keeps its revision");
+
+        let mut session = store.load(&sid).expect("load");
+        session.messages.push(Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: "第二轮".to_string(),
+                cache_control: None,
+            }],
+        });
+        store.save(&session).expect("save");
+        let changed = session_transcript_revision_with_store(&store, &sid).expect("revision");
+        assert_ne!(
+            first, changed,
+            "an appended message must change the transcript revision"
+        );
+
+        assert!(
+            session_transcript_revision_with_store(&store, "session-never-created").is_err(),
+            "an unknown session must surface as an error (the frontend treats read failure as no guard)"
+        );
+
+        let _ = std::fs::remove_dir_all(home);
+    }
+}
+
+#[cfg(test)]
+mod start_turn_anchored_tests {
+    use super::start_turn_anchored;
+    use crate::features::assistant::timing::{self, InFlightTurn};
+    use crate::features::sessions::SessionStore;
+
+    /// 登记一轮并按会话记录算出的下标绑定锚点。读不到会话记录(会话不存在、
+    /// 记录损坏)或发送方给不出下标时,发送不因此失败:照常登记,只是没有
+    /// 锚点——读取接口只带 live 标记,前端退回位置配对。
+    #[test]
+    fn registers_the_turn_and_binds_the_transcript_index_when_readable() {
+        let (_env_guard, _env_restore) =
+            crate::platform::test_support::locked_env(&["PINVOU3_HOME"]);
+        let home = std::env::temp_dir().join(format!(
+            "pinvou3-start-turn-anchored-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        // SAFETY: ENV_LOCK held via _env_guard.
+        unsafe { std::env::set_var("PINVOU3_HOME", &home) };
+
+        let store = SessionStore::boot().expect("session store");
+        let sid = store
+            .create_new("wire-model".to_string(), None, home.join("workspace"))
+            .expect("chat session")
+            .metadata
+            .id;
+
+        let turn_id = start_turn_anchored(&store, &sid, |messages| Some(messages.len()), false);
+        assert_eq!(
+            timing::in_flight_turns(&sid),
+            vec![InFlightTurn {
+                turn_id,
+                message_index: Some(0),
+                anchor_pending_replacement: false,
+            }],
+            "an appended message lands at the end of a fresh session's transcript"
+        );
+
+        let missing = "session-never-created-anchored";
+        let turn_id = start_turn_anchored(&store, missing, |_| Some(7), false);
+        assert_eq!(
+            timing::in_flight_turns(missing),
+            vec![InFlightTurn {
+                turn_id,
+                message_index: None,
+                anchor_pending_replacement: false,
+            }],
+            "an unreadable transcript must neither block the send nor invent an anchor"
+        );
+
+        let turn_id = start_turn_anchored(&store, &sid, |_| None, false);
+        assert_eq!(
+            timing::in_flight_turns(&sid).last(),
+            Some(&InFlightTurn {
+                turn_id,
+                message_index: None,
+                anchor_pending_replacement: false,
+            }),
+            "a sender that cannot place its message registers without an anchor"
+        );
+
+        timing::clear_session(&sid);
+        timing::clear_session(missing);
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    fn production(source: &str) -> &str {
+        source
+            .split("\n#[cfg(test)]\nmod ")
+            .next()
+            .unwrap_or(source)
+    }
+
+    /// 三条交互发送路径都必须经 `start_turn_anchored` 登记。直接调
+    /// `timing::start_turn` 会丢掉锚点:读取接口只剩 live 标记,重载后的查看方
+    /// 退回位置配对,编辑重发 / 重试 / 回退之后 live 记录又被当冗余丢掉
+    /// (round-2 评审修掉的缺口原样回来)。编辑重发还必须用引擎同款口径
+    /// (`edited_turn_message_index`)算下标,而不是「记录长度」。
+    ///
+    /// 发送失败分支必须按 timing id 收口(round-3 评审):预约可能在登记之前
+    /// 就已被认领作废,此后新一轮已经登记——按会话收口(`finish_turn`)会把
+    /// 新一轮的登记一并清掉,那一轮从此没有终态与 usage,重载后被渲染成
+    /// 「已中断」。登记语句因此要把 timing id 留给失败分支。
+    #[test]
+    fn interactive_senders_register_their_timing_turn_with_an_anchor() {
+        for (file, source) in [
+            ("chat.rs", include_str!("chat.rs")),
+            ("interaction.rs", include_str!("interaction.rs")),
+            ("memory.rs", include_str!("memory.rs")),
+        ] {
+            let production = production(source);
+            assert!(
+                production.contains("start_turn_anchored"),
+                "{file} must register its timing turn through start_turn_anchored"
+            );
+            assert!(
+                !production.contains("timing::start_turn("),
+                "{file} must not register a timing turn without the anchor"
+            );
+            assert!(
+                // `_async` 后缀同样命中:`start_turn_anchored_async(` 以
+                // `start_turn_anchored(` 为前缀子串,无需单列。
+                production.contains("let timing_turn_id = super::sessions::start_turn_anchored",)
+                    || production.contains(
+                        "let timing_turn_id =\n        super::sessions::start_turn_anchored",
+                    ),
+                "{file} must keep the registered timing id for its failure arm"
+            );
+            assert!(
+                production.contains("timing::finish_turn_by_id("),
+                "{file} must close its failed send by timing id"
+            );
+            assert!(
+                !production.contains("timing::finish_turn("),
+                "{file} must not close a failed send with the session-keyed finish"
+            );
+        }
+        assert!(
+            include_str!("memory.rs").contains(
+                "super::sessions::start_turn_anchored_async(\n        store.inner().clone(),\n        sid.clone(),\n        edited_turn_message_index,\n        true,"
+            ),
+            "edit_last_turn must anchor to the message the engine replaces (not the transcript \
+             length) and publish the pending-replacement flag atomically with the registration \
+             (2026-11-27 review 指控 5)"
+        );
+    }
+
+    /// 预约先于登记(round-3 评审补钉):预约被拒的发送绝不能留下一条已登记
+    /// 的轮次。`?` 早退时它是一条幽灵登记——读取接口会把它的 user_start 徽成
+    /// 「处理中」;若失败分支还收口,则连别人在飞的那一轮一起清掉。三条交互
+    /// 路径里,预约语句都必须排在登记语句之前(chat.rs 的预约在 `chat` 命令或
+    /// web 入口里,登记在它们调用的 `chat_with_reservation` 里)。
+    #[test]
+    fn interactive_senders_reserve_the_turn_before_registering_timing() {
+        for (file, source) in [
+            ("chat.rs", include_str!("chat.rs")),
+            ("interaction.rs", include_str!("interaction.rs")),
+            ("memory.rs", include_str!("memory.rs")),
+        ] {
+            let production = production(source);
+            let reserve = production
+                .find(".reserve_turn(")
+                .unwrap_or_else(|| panic!("{file} must reserve the turn slot"));
+            let register = production
+                .find("start_turn_anchored")
+                .unwrap_or_else(|| panic!("{file} must register its timing turn"));
+            assert!(
+                reserve < register,
+                "{file} must reserve the turn slot before registering timing"
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -494,6 +910,30 @@ mod default_session_title_tests {
             None => unsafe { std::env::remove_var("PINVOU3_HOME") },
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn native_auto_title_write_is_a_conditional_store_cas() {
+        // 2026-11-27 评审 P2：默认名判断必须在写锁内以 CAS 完成——旧实现先在锁外
+        // load 检查默认名、再无条件 set_title，检查与写入之间落下的手工改名会被
+        // 覆盖。行为面由上方用例覆盖（已改名会话的第二次调用是 no-op）；此钉
+        // 钉住接线，防止改回「锁外检查 + 无条件写」仍全绿。
+        // 2026-11-28 复审补强：include_str 读进的是整个文件——断言字面量自身
+        // 也在其中，生产调用被删后仍会被自身命中满足（假绿）。needle 改为
+        // 运行时片段拼接，本测试源码里不再存在与 needle 逐字相等的子串。
+        let needle = [
+            ".set_title_if_current(",
+            "session_id, ",
+            "NEW_CHAT_TITLE, ",
+            "title)",
+        ]
+        .concat();
+        assert!(
+            include_str!("sessions.rs")
+                .replace("\r\n", "\n")
+                .contains(&needle),
+            "the native default auto-title must go through set_title_if_current (CAS on the factory default name)"
+        );
     }
 }
 
@@ -713,10 +1153,11 @@ pub(super) fn create_session_record(
     pool: &EnginePool,
     workspace: Option<PathBuf>,
 ) -> Result<SessionMetadata, String> {
-    let (model, model_id) = pool.default_model_for_new_session();
+    let (model, model_id, inherited_default_revision) =
+        pool.default_model_for_new_session_with_origin();
     let workspace = workspace.unwrap_or_else(|| pool.bridge.workspace.clone());
     let session = store
-        .create_new(model, model_id, workspace)
+        .create_new_inheriting_default(model, model_id, workspace, inherited_default_revision)
         .map_err(|e| format!("create_session: {e:#}"))?;
     if set_active {
         store.set_active(Some(session.metadata.id.clone()));
@@ -746,17 +1187,14 @@ pub async fn fork_session(
     projects: State<'_, ProjectStore>,
 ) -> Result<SessionMetadata, String> {
     if pool.is_turn_active(&session_id) {
-        return Err("session is running a turn; wait for it to finish before forking".to_string());
+        return Err("会话正在执行，请等当前轮结束再分叉".to_string());
     }
     if pool.is_compaction_in_flight(&session_id) {
-        return Err(
-            "session is compacting context; wait for compaction to finish before forking"
-                .to_string(),
-        );
+        return Err("会话正在压缩上下文，请等压缩结束再分叉".to_string());
     }
     let reservation = pool
         .reserve_turn(&session_id)
-        .map_err(|error| format!("reserve session turn failed (session busy?): {error:#}"))?;
+        .map_err(|error| format!("预约会话 turn 失败（会话忙碌？）: {error:#}"))?;
     let store_inner = store.inner().clone();
     let projects_inner = projects.inner().clone();
     let forked = tauri::async_runtime::spawn_blocking(move || {
@@ -774,17 +1212,11 @@ pub async fn fork_session(
             // 措辞不指认持锁方：fork 自身持 fence 期间，其他 fenced writer
             //（项目编辑/移动/codex set_workspace）被拒时看到的也是这条
             // REBIND_IN_PROGRESS 尾巴，指认「目录 rebind」会误导。
-            anyhow::anyhow!(
-                "a workspace rebind or an exclusive write is in progress; retry the fork later ({error})"
-            )
+            anyhow::anyhow!("工作区绑定迁移或互斥写入进行中，请稍后重试分叉（{error}）")
         })?;
         store_inner.fork_session_record(&session_id, keep_turns)
     })
     .await
-    // The join-failure wrapper carries no command prefix: the outer map_err
-    // adds `fork_session: ` uniformly, otherwise the join path would produce
-    // the double-wrapped "fork_session: fork_session: task failed: …" shape
-    // (R2 M-7).
     .map_err(|error| format!("task failed: {error}"))?
     .map_err(|error| format!("fork_session: {error:#}"))?;
     // 侧栏经 session:list_changed 去抖刷新；不发事件的命令产出的会话在
@@ -1038,6 +1470,40 @@ pub async fn load_session(
     })
 }
 
+/// Current transcript revision of one session, read on its own.
+///
+/// 冷打开的两段读取(会话内容 / timing 时间线)之间若发生保存,时间线里的
+/// 记录按锚点/位置配对会命中旧内容快照。前端在时间线读取之后调本命令取
+/// 当时最新的 revision,与 `load_session` 回传的 `transcript_revision` 比对:
+/// 不一致 = 两读夹了一次保存,该对读取不构成一致的投影依据(2026-11-26
+/// review 指控冷读窗口)。与 `load_session` 同一哈希(`transcript_revision`,
+/// 仅消息参与,元数据与产物不参与)。
+/// Testable body of `get_session_transcript_revision`: the command wraps this
+/// in `spawn_blocking` with the cloned store (Tauri `State` is not
+/// constructible in unit tests), the same extraction shape as
+/// `delete_chat_session_cascade`.
+pub(crate) fn session_transcript_revision_with_store(
+    store: &SessionStore,
+    id: &str,
+) -> Result<String, String> {
+    let session = store
+        .load(id)
+        .map_err(|error| format!("session_revision({id}): {error:#}"))?;
+    crate::features::sessions::transcript_revision(&session.messages)
+        .map_err(|error| format!("session_revision({id}) compute: {error:#}"))
+}
+
+#[tauri::command]
+pub async fn get_session_transcript_revision(
+    id: String,
+    store: State<'_, SessionStore>,
+) -> Result<String, String> {
+    let store = store.inner().clone();
+    tokio::task::spawn_blocking(move || session_transcript_revision_with_store(&store, &id))
+        .await
+        .map_err(|error| format!("session_revision 任务失败: {error}"))?
+}
+
 /// Testable body of the `delete_session` Chat branch: evict the ACP side
 /// first, then cascade-delete the aux session (gated delete -> forget ->
 /// `session:deleted` event), and finally delete the main session and clean up
@@ -1083,8 +1549,8 @@ where
 {
     evict_acp(session_id).await;
     // The aux session cascade must go through the gated delete first (turn
-    // gate + engine reclaim + late sweep, the same path as the pool's
-    // delete_chat_session): store.delete's cascade only removes the on-disk
+    // gate + engine reclaim + late sweep, the same path as
+    // discard_aux_session): store.delete's cascade only removes the on-disk
     // records and would leave a still-running aux engine as a handle-less
     // orphan.
     if let Some(aux_id) = store.aux_session_id(session_id) {
@@ -1526,31 +1992,51 @@ pub async fn import_session_archive(
 }
 
 /// 重命名 session 标题。普通会话与定时运行会话共用 Session 元数据。
+/// Renames a session. `expected_title` turns the write into a compare-and-set
+/// for the auto-titlers (bridge persist lanes, card-placeholder naming): the
+/// rename lands only while the persisted title still equals the value the
+/// caller last saw, so a manual rename from any end that lands between the
+/// caller's read and this write is preserved (2026-11-27 review P2). `None`
+/// keeps the unconditional manual-rename semantics and always reports
+/// `true`; a lost CAS race reports `false` and leaves the title untouched.
 #[tauri::command]
 pub async fn rename_session(
     id: String,
     title: String,
+    expected_title: Option<String>,
     app: AppHandle,
     store: State<'_, SessionStore>,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     if crate::features::sessions::is_aux_session_id(&id) {
         return Err(
             "rename_session: auxiliary conversations are managed through their main session"
                 .to_string(),
         );
     }
-    store
-        .set_title(&id, title)
-        // Round-22 review MAJOR-3: web-allowlisted command; the store chain carries
-        // storage absolute paths (retention.rs's `write session {}` context) — fold
-        // before egress; non-path details are kept.
-        .map_err(|e| {
-            crate::platform::paths::redact_storage_prefix(&format!(
-                "rename_session({id}): {e:#}"
-            ))
-        })?;
-    emit_session_event(&app, "session:list_changed", &id, "renamed");
-    Ok(())
+    let landed = match expected_title {
+        Some(expected) => store
+            .set_title_if_current(&id, &expected, title)
+            // Round-22 review MAJOR-3: web-allowlisted command; the store chain carries
+            // storage absolute paths (retention.rs's `write session {}` context) — fold
+            // before egress; non-path details are kept.
+            .map_err(|e| {
+                crate::platform::paths::redact_storage_prefix(&format!(
+                    "rename_session({id}): {e:#}"
+                ))
+            })?,
+        None => {
+            store.set_title(&id, title).map_err(|e| {
+                crate::platform::paths::redact_storage_prefix(&format!(
+                    "rename_session({id}): {e:#}"
+                ))
+            })?;
+            true
+        }
+    };
+    if landed {
+        emit_session_event(&app, "session:list_changed", &id, "renamed");
+    }
+    Ok(landed)
 }
 
 /// Sets the pinned state of a history conversation. Ordinary and scheduled-run sessions share the pin table.
@@ -1610,19 +2096,6 @@ pub async fn set_session_archived(
     Ok(())
 }
 
-// ===================== Auxiliary conversation (aux session) =====================
-
-/// Minimal projection of an aux session binding. This command is on the Web
-/// RPC allowlist, so it must not return the full `SessionMetadata`: the
-/// inherited host `workspace` path would cross the Web/Relay boundary to the
-/// browser (the same redaction invariant behind
-/// `redact_session_metadata_for_web` and the `web_access_*` projections).
-/// Both bridges consume only `metadata.id`.
-#[derive(Debug, Clone, Serialize)]
-pub struct AuxSessionBinding {
-    pub id: String,
-}
-
 /// Get (creating if absent) the auxiliary conversation of a main session. Aux
 /// sessions are persisted with an `aux-` prefix and stay out of the ordinary
 /// session list, so creation does **not** emit `session:list_changed`; the
@@ -1660,10 +2133,64 @@ async fn get_or_create_aux_session_inner(
         .map_err(|e| format!("get_or_create_aux_session: {e:#}"))
 }
 
+/// Discard a main session's auxiliary conversation: reclaim the engine,
+/// delete the aux session, and clear the mapping. Repeated calls are
+/// idempotent (no mapping counts as already discarded).
+#[tauri::command]
+pub async fn discard_aux_session(
+    session_id: String,
+    app: AppHandle,
+    store: State<'_, SessionStore>,
+    pool: State<'_, EnginePool>,
+) -> Result<(), String> {
+    // Same folding as get_or_create_aux_session (round-30 B7): the native
+    // chain (e.g. "remove stale session dir /Users/<name>/...") must not
+    // cross the relay.
+    super::remote_control::web_session_result(
+        super::remote_control::WebSessionOperation::DiscardAuxSession,
+        discard_aux_session_inner(session_id, app, store, pool).await,
+    )
+}
+
+async fn discard_aux_session_inner(
+    session_id: String,
+    app: AppHandle,
+    store: State<'_, SessionStore>,
+    pool: State<'_, EnginePool>,
+) -> Result<(), String> {
+    // The derived-id forward query (round-30 B8): None only when the aux
+    // record is genuinely absent (NotFound-only probe), so an absent aux is
+    // the idempotent already-discarded case, and a transient stat fault reads
+    // as "present" and flows into the gated delete, which surfaces the real
+    // error instead of treating "unknown" as "nothing to discard".
+    // An `aux-` input derives no aux of its own (aux-of-aux is structurally
+    // impossible), so the probe below would silently no-op while the caller
+    // believes a discard happened — the sibling ensure/reset commands reject
+    // aux-as-parent explicitly, and so does this one (round-34 minor 2).
+    if crate::features::sessions::is_aux_session_id(&session_id) {
+        return Err(
+            "discard_aux_session: auxiliary conversations do not own an aux session; pass the main task id".to_string(),
+        );
+    }
+    let Some(aux_id) = store.aux_session_id(&session_id) else {
+        return Ok(());
+    };
+    // Same path as delete_session's Chat branch: delete_chat_session reclaims
+    // the engine inside the turn gate and calls store.delete.
+    pool.delete_chat_session(&aux_id)
+        .await
+        .map_err(|error| format!("discard_aux_session: {error:#}"))?;
+    pool.forget_session(&aux_id);
+    let payload = serde_json::json!({ "id": &aux_id });
+    let _ = app.emit("session:deleted", payload.clone());
+    crate::features::remote_control::forward_app_event(&app, "session:deleted", payload);
+    Ok(())
+}
+
 /// Atomically restart a main session's auxiliary conversation (M6): if an
 /// aux session exists, delete it through the pool's turn gate, then create a
 /// fresh one, returning the new binding. This replaces the frontend's old
-/// two-invoke restart (a discard invoke followed by
+/// two-invoke restart (`discard_aux_session` then
 /// `get_or_create_aux_session`), whose halves had no server-side ordering —
 /// under the web relay's non-FIFO premise an orphaned discard could execute
 /// after the recreate and destroy the fresh transcript. One command, one
@@ -1687,6 +2214,39 @@ pub async fn reset_aux_session(
     )
 }
 
+/// 取当前 active session id（前端启动时高亮历史面板用）。
+#[tauri::command]
+pub async fn get_active_session(store: State<'_, SessionStore>) -> Result<Option<String>, String> {
+    Ok(store.active_id())
+}
+
+/// 落盘普通 chat session 的 messages 数组。前端是普通 chat 的 source of truth；
+/// scheduled-run transcript 由 Engine `SessionUpdated` 独占持久化，拒绝 UI 覆盖。
+#[tauri::command]
+pub async fn save_session_messages(
+    id: String,
+    messages: Vec<Message>,
+    store: State<'_, SessionStore>,
+) -> Result<(), String> {
+    ensure_chat_session(&store, &id, "save_session_messages")?;
+    store
+        .update_messages(&id, messages)
+        .map_err(|e| format!("save_session_messages({id}): {e:#}"))
+}
+
+// ===================== Auxiliary conversation (aux session) =====================
+
+/// Minimal projection of an aux session binding. This command is on the Web
+/// RPC allowlist, so it must not return the full `SessionMetadata`: the
+/// inherited host `workspace` path would cross the Web/Relay boundary to the
+/// browser (the same redaction invariant behind
+/// `redact_session_metadata_for_web` and the `web_access_*` projections).
+/// Both bridges consume only `metadata.id`.
+#[derive(Debug, Clone, Serialize)]
+pub struct AuxSessionBinding {
+    pub id: String,
+}
+
 async fn reset_aux_session_inner(
     session_id: String,
     app: AppHandle,
@@ -1704,7 +2264,7 @@ async fn reset_aux_session_inner(
         .await
         .map_err(|e| format!("reset_aux_session: {e:#}"))?;
     reset_aux_session_finish(outcome, |aux_id| {
-        // Same post-delete notification as the aux discard path: the aux id
+        // Same post-delete notification as discard_aux_session: the aux id
         // is derived (`aux-{parent_id}`), so the fresh session reuses it and
         // the deletion event is what tells every client to drop the old
         // transcript's buffer before the next snapshot read.
@@ -1767,7 +2327,10 @@ fn web_session_mutations_fold_storage_prefixes() {
     for (fn_name, expected_folds, producers) in [
         // delete_session's exit folds once for all (covering every inner arm).
         ("pub async fn delete_session(", 1, &[] as &[&str]),
-        ("pub async fn rename_session(", 1, &[]),
+        // 2026-11-27 评审 P2：rename_session 增加 CAS 臂后有两个独立脱敏臂
+        //（expected_title CAS 臂 + 无条件手工臂），按"新脱敏臂须同批更新计数表"
+        // 公约从 1 改 2。
+        ("pub async fn rename_session(", 2, &[]),
         // Round-27 review m5: dual-fold commands gain a per-arm order tooth — each
         // fold must sit immediately after its own production call (the load arm
         // before set_*, the set_* arm after it); the swap mutation "strip the load
@@ -1872,32 +2435,6 @@ fn normalize_position_keyed_entries(
     ))
 }
 
-fn normalize_pinvou_scene_events(events: serde_json::Value) -> Result<serde_json::Value, String> {
-    normalize_position_keyed_entries(
-        events,
-        "pinvou scene events",
-        "pinvou scene event",
-        "scene",
-        |entry| {
-            match entry.get("scene").and_then(serde_json::Value::as_str) {
-                Some(scene @ ("work:document-writing" | "work:personal-workbench")) => {
-                    Ok(scene.to_string())
-                }
-                // design:poster / design:data-visualization / design:ppt are
-                // historical persisted scene names from the merged design lane
-                // and must stay accepted.
-                Some(scene @ ("design:poster" | "design:data-visualization" | "design:ppt")) => {
-                    Ok(scene.to_string())
-                }
-                _ => Err("pinvou scene event 包含无效 scene".to_string()),
-            }
-        },
-    )
-}
-
-/// Unified session-sidecar persistence (shared by scene / steered / persona events / Pinvou reviews): create the
-/// parent directory + serialize + `write_atomic`. Sidecars are session-persisted data; the atomic write
-/// prevents an interrupted process from leaving half a JSON (error wording unified per sidecar, not per use).
 pub(super) fn write_session_sidecar(
     path: &std::path::Path,
     value: &serde_json::Value,
@@ -1931,9 +2468,31 @@ pub(super) fn read_session_sidecar(
         .map_err(|error| format!("failed to parse session {label} sidecar: {error}"))
 }
 
-/// Saves expert-scene labels for user messages. The sidecar is separate from
-/// messages but is part of the session's persisted data, so it is shared to desktop
-/// and WebUI through the backend rather than living only in one host's localStorage.
+fn normalize_pinvou_scene_events(events: serde_json::Value) -> Result<serde_json::Value, String> {
+    normalize_position_keyed_entries(
+        events,
+        "pinvou scene events",
+        "pinvou scene event",
+        "scene",
+        |entry| {
+            match entry.get("scene").and_then(serde_json::Value::as_str) {
+                Some(scene @ ("work:document-writing" | "work:personal-workbench")) => {
+                    Ok(scene.to_string())
+                }
+                // design:poster / design:data-visualization / design:ppt are
+                // historical persisted scene names from the merged design lane
+                // and must stay accepted.
+                Some(scene @ ("design:poster" | "design:data-visualization" | "design:ppt")) => {
+                    Ok(scene.to_string())
+                }
+                _ => Err("pinvou scene event 包含无效 scene".to_string()),
+            }
+        },
+    )
+}
+
+/// 保存用户消息专业场景标签。sidecar 独立于 messages，但属于 session 持久数据，
+/// 因此通过后端共享给桌面端和 WebUI，而不是只留在某个宿主的 localStorage。
 #[tauri::command]
 pub async fn save_session_pinvou_scene_events(
     session_id: String,
@@ -2487,9 +3046,34 @@ mod web_projection_tests {
             chat.contains("crate::features::memory::record_turn_user(\n                    &sid,\n                    super::sessions::strip_session_mention_block(&raw_message),"),
             "long-memory must record the stripped user text, not the contract (round-15 m6)"
         );
+        // (#2806 re-review) The native auto-title path routes through
+        // auto_title_source, which prefers the bridge-supplied unwrapped
+        // composer text for scene-routed sends and falls through to
+        // first_send_title_source — both legs must stay wired. The single
+        // multi-line needle pins the ORDER (title_text must be the first
+        // argument at the call site), which two independent substring pins
+        // cannot express (swap-mutation survival, #2806 re-review wave 2).
         assert!(
-            chat.contains("let title_source = super::sessions::first_send_title_source("),
-            "the native auto-title path must route through first_send_title_source (round-17 m8)"
+            chat.contains("let title_source = super::sessions::auto_title_source(\n        title_text.as_deref(),"),
+            "the native auto-title path must route through auto_title_source with the title_text override first (round-17 m8 + #2806 re-review)"
+        );
+        assert!(
+            include_str!("sessions.rs")
+                .replace("\r\n", "\n")
+                .contains("\n        Some(text) if !text.is_empty() => first_send_title_source(text, fallback),"),
+            "auto_title_source must strip the non-blank override through first_send_title_source (the explicit-blank guard arm keeps the attachment fallback)"
+        );
+        // (#2806 re-review) The Web access chain forwards the bridge-supplied
+        // unwrapped composer text into the same auto-titler: the command must
+        // accept title_text and web_access_chat_for_session must hand it to
+        // chat_with_reservation (the needle is anchored so the assertion
+        // literal itself cannot satisfy it).
+        let remote_control = include_str!("remote_control.rs").replace("\r\n", "\n");
+        assert!(
+            remote_control.contains("pub async fn web_access_chat(")
+                && remote_control.contains("    title_text: Option<String>,")
+                && remote_control.contains("\n        title_text,\n        turn_reservation,"),
+            "the web access chain must accept title_text and forward it to chat_with_reservation for scene-routed auto-titling"
         );
         let codex = include_str!("codex.rs").replace("\r\n", "\n");
         assert!(
@@ -2631,7 +3215,8 @@ mod fork_command_guard_pins {
         );
     }
 
-    /// Source pin for the join-failure wrapper shape (R3 review, Lane G):
+    /// Source pin for the join-failure wrapper shape (R3 review, Lane G;
+    /// re-landed after the #940 port re-introduced the double prefix):
     /// the join leg re-labels failures WITHOUT a command prefix and the
     /// outer map_err adds `fork_session: ` exactly once. The wrapper used
     /// to double-prefix (`fork_session: fork_session: task failed: …`,

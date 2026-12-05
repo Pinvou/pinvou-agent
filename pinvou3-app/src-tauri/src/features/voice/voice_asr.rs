@@ -171,7 +171,13 @@ pub fn asr_download_max_bytes(expected_size: u64) -> u64 {
 }
 
 pub async fn download_current_model(app: &tauri::AppHandle) -> Result<PathBuf, String> {
-    let spec = current_model_spec();
+    download_asr_model(app, current_model_spec()).await
+}
+
+pub async fn download_asr_model(
+    app: &tauri::AppHandle,
+    spec: AsrModelSpec,
+) -> Result<PathBuf, String> {
     std::fs::create_dir_all(asr_dir()).map_err(|e| format!("创建 ASR 目录失败: {e}"))?;
     let dest = model_download_path();
     debug_assert_eq!(

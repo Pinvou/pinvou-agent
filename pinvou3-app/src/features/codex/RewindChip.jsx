@@ -244,6 +244,7 @@ export function RewindConfirmDialog({ entry, previewState, error, busy, theme, c
 // 反悔等后端文案）原样上屏。结构镜像 RewindConfirmDialog。
 export function RewindUndoConfirmDialog({ state, error, busy, theme, copy, onCancel, onConfirm }) {
   const isDark = theme === 'dark';
+
   return (
     <RewindDialogShell
       testid="rewind-undo-confirm"

@@ -4,8 +4,6 @@ use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
-use wait_timeout::ChildExt;
-
 /// Hard ceiling for captured stdout/stderr per stream. A child (or a
 /// descendant) writing past it gets its whole process tree terminated, so a
 /// runaway writer can neither exhaust memory nor outlive the caller. This
@@ -14,8 +12,10 @@ use wait_timeout::ChildExt;
 /// it owns and read it from there (the checkpoint diff and change list go
 /// through `git diff --output` for exactly this reason), because no bound
 /// on bytes read back into memory can be made to cover an inventory whose
-/// size the consumer's own admission rules do not bound.
-const MAX_CAPTURE_BYTES: u64 = 4 * 1024 * 1024;
+/// size the consumer's own admission rules do not bound. Crate-visible so
+/// boundary consumers can anchor fixture sizes at the real bound (the
+/// checkpoint restore scan does exactly that for its large-rules regression).
+pub(crate) const MAX_CAPTURE_BYTES: u64 = 4 * 1024 * 1024;
 /// Appended by [`marked_capture_bytes`] when a stream was clipped to
 /// [`MAX_CAPTURE_BYTES`], so a truncated capture is never mistaken for the
 /// child's complete output. The success path carries it only for a clip;
@@ -41,11 +41,12 @@ pub(crate) const CAPTURE_TIMEOUT_ANCHOR: &str = " timed out after ";
 /// call's capture bound). Same producer/consumer contract as
 /// [`CAPTURE_TIMEOUT_ANCHOR`].
 pub(crate) const CAPTURE_OVERFLOW_ANCHOR: &str = "output exceeded";
+#[cfg(windows)]
+const WINDOWS_TASKKILL_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub(crate) struct HiddenCommand;
 
 impl HiddenCommand {
-    #[allow(clippy::new_ret_no_self)]
     pub(crate) fn new<S: AsRef<OsStr>>(program: S) -> Command {
         let mut command = Command::new(program);
         hide_std_console(&mut command);
@@ -234,15 +235,16 @@ pub(crate) fn external_tokio_command(executable: &Path) -> tokio::process::Comma
 /// kill-tree flag, and the error carries the truncated output. The bound is
 /// an in-call guarantee: a descendant that escapes the tree kill (e.g. it
 /// called setsid) can keep writing to the unlinked capture file after this
-/// call returns — the space is reclaimed when it exits, and the planned
-/// Windows Job-Object follow-up closes that residual gap. A capture that
-/// cannot be read back in full is an error, never partial `Output`.
+/// call returns — the space is reclaimed when it exits, and this platform's
+/// managed process-tree ownership (the Windows Job Object) closes that
+/// residual gap. A capture that cannot be read back in full is an error,
+/// never partial `Output`.
 pub(crate) fn output_with_timeout(
     mut command: Command,
     timeout: Duration,
 ) -> Result<Output, String> {
     std_process_group_leader(&mut command);
-    output_with_timeout_inner(command, timeout, false)
+    output_with_timeout_inner(command, timeout, false, None)
 }
 
 /// Capture a subprocess with a wall-clock timeout and terminate its process tree
@@ -256,13 +258,33 @@ pub(crate) fn output_with_timeout_and_kill_tree(
     timeout: Duration,
 ) -> Result<Output, String> {
     std_process_group_leader(&mut command);
-    output_with_timeout_inner(command, timeout, true)
+    output_with_timeout_inner(command, timeout, true, None)
+}
+
+/// Same bounded run as [`output_with_timeout_and_kill_tree`], with the
+/// child's stdout redirected to the caller's already-open file instead of a
+/// captured stream. [`MAX_CAPTURE_BYTES`] is a memory bound, and a consumer
+/// whose legitimate stdout is admission-unbounded (the checkpoint module's
+/// `git ls-files --others` inventory: snapshot admission bounds entries and
+/// content bytes, not pathname bytes) must redirect it to a file it owns and
+/// read it back itself. Timeout, kill-tree and the stderr capture bound are
+/// identical to the captured variant; the returned `Output.stdout` is empty
+/// (the bytes live in the caller's file). The caller owns the file's
+/// permissions and lifetime — this wrapper neither reads nor removes it.
+pub(crate) fn output_with_stdout_redirect_and_kill_tree(
+    mut command: Command,
+    stdout: std::fs::File,
+    timeout: Duration,
+) -> Result<Output, String> {
+    std_process_group_leader(&mut command);
+    output_with_timeout_inner(command, timeout, true, Some(stdout))
 }
 
 fn output_with_timeout_inner(
     mut command: Command,
     timeout: Duration,
     kill_tree_on_timeout: bool,
+    stdout_redirect: Option<std::fs::File>,
 ) -> Result<Output, String> {
     let program = command.get_program().to_string_lossy().into_owned();
     let limit = MAX_CAPTURE_BYTES;
@@ -278,28 +300,44 @@ fn output_with_timeout_inner(
     // of its own, which needs the file's name. A crash between spawn and
     // cleanup can leak the name; bounded, like the rest of the temp dir's
     // churn.
-    let stdout_file = tempfile::NamedTempFile::new()
-        .map_err(|error| format!("create {program} stdout capture failed: {error}"))?;
+    let stdout_capture = if stdout_redirect.is_some() {
+        None
+    } else {
+        Some(
+            tempfile::NamedTempFile::new()
+                .map_err(|error| format!("create {program} stdout capture failed: {error}"))?,
+        )
+    };
     let stderr_file = tempfile::NamedTempFile::new()
         .map_err(|error| format!("create {program} stderr capture failed: {error}"))?;
-    let stdout_target = stdout_file
-        .as_file()
-        .try_clone()
-        .map_err(|error| format!("clone {program} stdout capture failed: {error}"))?;
     let stderr_target = stderr_file
         .as_file()
         .try_clone()
         .map_err(|error| format!("clone {program} stderr capture failed: {error}"))?;
-    // 与 `.output()` 的语义保持一致（stdin 显式接 null）：本模块的调用方全是
-    // git/探测/转换类非交互命令，而 app 是无窗口 GUI 进程，继承来的 stdin 是
-    // 坏句柄，CLI 读它会死等（同 `run_with_timeout` 注释记录过的安装器卡死）。
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(stdout_target))
-        .stderr(Stdio::from(stderr_target));
-    let mut child = command
-        .spawn()
-        .map_err(|error| format!("spawn {program} failed: {error}"))?;
+    command.stderr(Stdio::from(stderr_target));
+    match stdout_redirect {
+        Some(stdout) => {
+            command.stdin(Stdio::null()).stdout(Stdio::from(stdout));
+        }
+        None => {
+            // 无重定向时捕获文件必然存在（构造见上方 stdout_capture）；
+            // 缺失按可报告错误处理，不以 panic 终结长驻桌面会话。
+            let Some(stdout_capture) = stdout_capture.as_ref() else {
+                return Err(format!(
+                    "{program} stdout capture missing without stdout redirect"
+                ));
+            };
+            let stdout_target = stdout_capture
+                .as_file()
+                .try_clone()
+                .map_err(|error| format!("clone {program} stdout capture failed: {error}"))?;
+            command
+                .stdin(Stdio::null())
+                .stdout(Stdio::from(stdout_target));
+        }
+    }
+    let (mut child, managed_tree) =
+        spawn_managed_std(command).map_err(|error| format!("spawn {program} failed: {error}"))?;
 
     let started = Instant::now();
     let status = loop {
@@ -308,21 +346,23 @@ fn output_with_timeout_inner(
         // whole tree is killed regardless of the kill-tree flag — an
         // overflowing writer never gets to outlive the caller. A
         // burst-then-exit writer can cross the cap only after it already
-        // exited; the probe below sends that state down the same reaped-
-        // root path as the post-exit re-check instead of a doomed tree
-        // kill on a dead pid.
-        if capture_limit_exceeded(stdout_file.as_file(), limit)
-            || capture_limit_exceeded(stderr_file.as_file(), limit)
-        {
-            let root_reaped = matches!(child.try_wait(), Ok(Some(_)));
-            let (tree_claim, kill_note) = overflow_kill_notes(root_reaped, child.id());
+        // exited; the probe below sends that state down the same
+        // managed-tree termination path as the post-exit re-check instead
+        // of a doomed kill on a dead pid. A redirected stdout has no bound
+        // here by contract: it is the caller's file, and its growth is the
+        // caller's admission rules' problem, not a memory hazard.
+        let stdout_over = stdout_capture
+            .as_ref()
+            .is_some_and(|file| capture_limit_exceeded(file.as_file(), limit));
+        if stdout_over || capture_limit_exceeded(stderr_file.as_file(), limit) {
+            let kill_note = kill_note_suffix(managed_tree.terminate());
             let _ = child.kill();
             let reap_note = reap_note_suffix(reap_killed_child(&mut child, REAP_GRACE));
-            let stdout = marked_capture_bytes(read_capture(&stdout_file, limit));
+            let stdout = stdout_capture_bytes(&stdout_capture, limit);
             let stderr = marked_capture_bytes(read_capture(&stderr_file, limit));
             let detail = subprocess_output_detail(&stdout, &stderr);
             return Err(format!(
-                "{program} {CAPTURE_OVERFLOW_ANCHOR} {limit} bytes{tree_claim}: {detail}{reap_note}{kill_note}"
+                "{program} {CAPTURE_OVERFLOW_ANCHOR} {limit} bytes; subprocess tree termination requested: {detail}{reap_note}{kill_note}"
             ));
         }
         match child.try_wait() {
@@ -332,13 +372,13 @@ fn output_with_timeout_inner(
             }
             Ok(None) => {
                 let kill_note = if kill_tree_on_timeout {
-                    kill_note_suffix(kill_process_tree(child.id()))
+                    kill_note_suffix(managed_tree.terminate())
                 } else {
                     String::new()
                 };
                 let _ = child.kill();
                 let reap_note = reap_note_suffix(reap_killed_child(&mut child, REAP_GRACE));
-                let stdout = marked_capture_bytes(read_capture(&stdout_file, limit));
+                let stdout = stdout_capture_bytes(&stdout_capture, limit);
                 let stderr = marked_capture_bytes(read_capture(&stderr_file, limit));
                 let detail = subprocess_output_detail(&stdout, &stderr);
                 return Err(format!(
@@ -348,87 +388,66 @@ fn output_with_timeout_inner(
             }
             Err(error) => {
                 let kill_note = if kill_tree_on_timeout {
-                    kill_note_suffix(kill_process_tree(child.id()))
+                    kill_note_suffix(managed_tree.terminate())
                 } else {
                     String::new()
                 };
                 let _ = child.kill();
-                // The wait error itself is the caller's primary diagnostic,
-                // so the captured output stays out of this message; kill and
-                // reap failures are still folded in. Bounded reaping keeps
-                // this path within its time budget too: capture lives in
-                // temp files, so neither a child that refuses to die nor a
-                // surviving descendant can extend this call (issue #536).
-                let reap_note = reap_note_suffix(reap_killed_child(&mut child, REAP_GRACE));
-                return Err(format!(
-                    "{program} wait error: {error}{reap_note}{kill_note}"
-                ));
+                // 等待错误本身已是调用方的诊断信息,回收结果按既有惯例丢弃;
+                // 有界回收保证这条路径同样不越过自身的时间预算。捕获输出
+                // 已写入临时文件,残余孙进程无法再把调用方拖过截止时间。
+                let _ = reap_killed_child(&mut child, REAP_GRACE);
+                return Err(format!("{program} wait error: {error}{kill_note}"));
             }
         }
     };
 
     // A fast writer can cross the limit and exit between the last size check
-    // and `try_wait()`. Re-check after completion so overflow is never
-    // reported as a silently truncated success.
-    if capture_limit_exceeded(stdout_file.as_file(), limit)
-        || capture_limit_exceeded(stderr_file.as_file(), limit)
-    {
-        let (tree_claim, kill_note) = overflow_kill_notes(true, child.id());
-        let stdout = marked_capture_bytes(read_capture(&stdout_file, limit));
+    // and `try_wait()`. Re-check after completion so overflow is never reported
+    // as a silently truncated success.
+    let stdout_over = stdout_capture
+        .as_ref()
+        .is_some_and(|file| capture_limit_exceeded(file.as_file(), limit));
+    if stdout_over || capture_limit_exceeded(stderr_file.as_file(), limit) {
+        let kill_note = kill_note_suffix(managed_tree.terminate());
+        let stdout = stdout_capture_bytes(&stdout_capture, limit);
         let stderr = marked_capture_bytes(read_capture(&stderr_file, limit));
         let detail = subprocess_output_detail(&stdout, &stderr);
         return Err(format!(
-            "{program} {CAPTURE_OVERFLOW_ANCHOR} {limit} bytes{tree_claim}: {detail}{kill_note}"
+            "{program} {CAPTURE_OVERFLOW_ANCHOR} {limit} bytes; subprocess tree termination requested: {detail}{kill_note}"
         ));
     }
 
-    match deliver_captures(&stdout_file, &stderr_file) {
-        CaptureDelivery::Output { stdout, stderr } => Ok(Output {
-            status,
-            stdout,
-            stderr,
-        }),
-        CaptureDelivery::ReadbackFailed(error) => Err(format!(
-            "{program} subprocess capture readback failed: {error}"
-        )),
-    }
+    // Success-path delivery. The stderr readback contract is the captured
+    // variant's (an incomplete readback is an error, never a short capture);
+    // a redirected stdout delivers empty because its bytes live in the
+    // caller's file.
+    let stderr = match read_capture(&stderr_file, limit) {
+        CaptureReadback::Failed(error) => {
+            return Err(format!(
+                "{program} subprocess capture readback failed: {error}"
+            ));
+        }
+        readback => marked_capture_bytes(readback),
+    };
+    Ok(Output {
+        status,
+        // 成功路径的 stdout 读回契约与 stdout_capture_bytes 一致：
+        // 重定向时无捕获（字节在调用方文件），贡献空输出；
+        // 捕获变体读回标记后的完整捕获。
+        stdout: stdout_capture_bytes(&stdout_capture, limit),
+        stderr,
+    })
 }
 
-/// Termination claim and kill note for an overflow error. `root_reaped`
-/// tells whether the root process was already observed exited — both
-/// overflow sites can reach that state (the poll-loop check via a
-/// burst-then-exit writer, the post-exit re-check always).
-///
-/// On Unix the group kill stays meaningful either way — the pgid survives
-/// while any descendant holds it, and ESRCH (nothing left in the group)
-/// counts as success per `kill_process_tree` — so the unconditional
-/// request is always made and its outcome reported. On Windows
-/// `taskkill /T` walks live parent→child links from the root pid: with
-/// the root reaped the walk cannot reach any descendant, the request
-/// cannot succeed and is not made — an overflowing-and-exited writer is
-/// an ordinary case, so neither a termination claim nor a vacuous
-/// "process not found" failure clause is reported (both were observed on
-/// the Windows CI run of the fast-writer fixture before the probe).
-/// Surviving descendants in that state are what the planned kernel
-/// Job-Object follow-up owns.
-#[cfg(not(windows))]
-fn overflow_kill_notes(root_reaped: bool, pid: u32) -> (String, String) {
-    let _ = root_reaped;
-    (
-        String::from("; subprocess tree termination requested"),
-        kill_note_suffix(kill_process_tree(pid)),
-    )
-}
-
-#[cfg(windows)]
-fn overflow_kill_notes(root_reaped: bool, pid: u32) -> (String, String) {
-    if root_reaped {
-        return (String::new(), String::new());
-    }
-    (
-        String::from("; subprocess tree termination requested"),
-        kill_note_suffix(kill_process_tree(pid)),
-    )
+/// Best-effort stdout bytes for the error-message detail: the captured
+/// variant reads its capture back, the redirected variant has no capture to
+/// read (its bytes are the caller's file) and contributes nothing.
+fn stdout_capture_bytes(stdout_capture: &Option<tempfile::NamedTempFile>, limit: u64) -> Vec<u8> {
+    stdout_capture
+        .as_ref()
+        .map(|file| marked_capture_bytes(read_capture(file, limit)))
+        .unwrap_or_default()
 }
 
 /// How long to keep reaping a child after a termination request. A
@@ -449,19 +468,22 @@ pub(crate) enum Reap {
     Failed(std::io::Error),
 }
 
-/// Reap a killed child, bounded by `grace`. Waits via `wait_timeout`
-/// instead of a blocking `wait()` so the caller keeps its timeout
-/// guarantee even when the child cannot exit promptly, and returns the
-/// outcome instead of swallowing wait errors. The child does not have to
-/// have accepted the kill for this to stay bounded: at most `grace` is
-/// spent even on a still-live child. Note that `wait_timeout` silently
-/// takes and drops a piped stdin, closing it; callers that feed the
-/// child a pipe must not rely on the handle surviving the reap.
+/// Reap a killed child, bounded by `grace`. Polls `try_wait()` instead of a
+/// blocking `wait()` so the caller keeps its timeout guarantee even when the
+/// child cannot exit promptly, and returns the outcome instead of swallowing
+/// wait errors. The child does not have to have accepted the kill for this to
+/// stay bounded: at most `grace` is spent even on a still-live child.
 pub(crate) fn reap_killed_child(child: &mut Child, grace: Duration) -> Reap {
-    match child.wait_timeout(grace) {
-        Ok(Some(_)) => Reap::Reaped,
-        Ok(None) => Reap::Abandoned,
-        Err(error) => Reap::Failed(error),
+    let deadline = Instant::now() + grace;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return Reap::Reaped,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Ok(None) => return Reap::Abandoned,
+            Err(error) => return Reap::Failed(error),
+        }
     }
 }
 
@@ -601,9 +623,6 @@ fn deliver_captures(
     }
 }
 
-/// Condenses a captured stdout/stderr pair into an error-message excerpt:
-/// whichever stream has content, both when both do, capped at 4000 chars so
-/// a flooding child cannot turn the error itself into a memory hog.
 fn subprocess_output_detail(stdout: &[u8], stderr: &[u8]) -> String {
     let stdout = String::from_utf8_lossy(stdout);
     let stderr = String::from_utf8_lossy(stderr);
@@ -668,7 +687,7 @@ pub(crate) fn install_script_command(unix_url: &str, windows_url: &str) -> tokio
 
 /// Unix 上把（tokio）命令设为独立进程组组长（组长 pid = 子进程 pid）：
 /// 取消安装时按组杀（kill -9 -pgid）能连 curl | bash / npm 派生的子进程
-/// 一起终止，不孤儿化（评审中危项）。Windows no-op（taskkill /T 已杀整树）。
+/// 一起终止，不孤儿化（评审中危项）。Windows no-op（兼容 taskkill /T 仅尽力终止父链仍在的进程树）。
 pub(crate) fn tokio_process_group_leader(command: &mut tokio::process::Command) {
     #[cfg(unix)]
     {
@@ -694,74 +713,315 @@ pub(crate) fn std_process_group_leader(command: &mut Command) {
     }
 }
 
-/// 按 pid 杀进程树：Windows 用 taskkill 杀整棵树（脚本会再起子 shell，单杀
-/// 父进程会留下继续运行的子进程）；其他平台按进程组杀（负 pid）——安装进程
-/// 以 `process_group(0)` 独立成组，组杀连 curl | bash / npm 派生的子进程一起
-/// 终止，不孤儿化（评审中危项）。
+/// Kernel-owned membership for a subprocess tree created by this module.
 ///
-/// **严禁**在本 crate 任何位置直接或间接（如经 connector_cli_command 以 kill 为
-/// 程序名）spawn 外部 kill 可执行文件执行组杀，后续模块开发一律
-/// 使用本函数 / `kill_pid_tree`（内部直接走 kill(2)）。这是硬性规则并由
-/// `scripts/architecture-guard.py` 强制：procps-ng 4.0.4 的参数解析会把
-/// `kill -9 -<pgid>` 的合法负 pid 错当 `-1` 处理（向内核发起 kill(-1)，杀光
-/// 当前用户全部进程——2026-09-04 本机桌面会话两次被整台带走，audit 取证
-/// argv 正确而系统调用为 kill(-1)，实锤）。任何新平台的组杀实现同理必须
-/// 直调系统调用，不得委托外部工具。
-///
-/// 进程组已不存在（ESRCH）视为成功——目标已死即目的达成，调用方无需为
-/// 「取消时进程恰好已退出」记失败日志。
-///
-/// `pid <= 1` 或无法以正数收入 `i32` 的 pid 一律拒绝（`InvalidInput`）：
-/// kill(2) 对 0 与 -1 有特殊语义（0 = 调用方所在整组，-1 = 当前用户全部
-/// 进程），`as i32` 回绕出的负 pid 同理。边界在本函数自检，不依赖调用方
-/// 审计。
-pub(crate) fn kill_process_tree(pid: u32) -> std::io::Result<()> {
-    if crate::platform::capabilities::is_windows() {
-        // taskkill 自身也可能卡死（WMI/RPC 停摆）：它无界，本模块所有"有界"
-        // 等待的超时路径都会汇入这里，等于把预算重新变成无界。给它 2s 预算
-        // （与底座 hooks 执行器的同类兜底一致），超时杀掉 taskkill 自身并
-        // 上报——目标树可能只被部分终止，但捕获输出已写入临时文件，残余
-        // 孙进程无法再把调用方拖过截止时间。
-        const WINDOWS_TASKKILL_TIMEOUT: Duration = Duration::from_secs(2);
-        let mut taskkill = external_command(Path::new("taskkill"))
-            .args(["/PID", &pid.to_string(), "/T", "/F"])
-            // The helper reads nothing and no one consumes its output:
-            // wire all three standard streams to null so its output cannot
-            // leak into the app's own stdio (a plain spawn would inherit
-            // them), matching this module's non-interactive stdin-null
-            // convention.
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()?;
-        let finished = match taskkill.wait_timeout(WINDOWS_TASKKILL_TIMEOUT) {
-            Ok(finished) => finished,
-            Err(error) => {
-                return Err(std::io::Error::other(format!(
-                    "taskkill for pid {pid} wait failed: {error}"
-                )));
-            }
+/// On Windows the job intentionally does not use KILL_ON_JOB_CLOSE: successful
+/// launchers may return while a descendant continues. Explicit termination is
+/// reserved for timeout, output overflow or cancellation. On Unix the
+/// existing process-group id remains the ownership token.
+#[derive(Clone)]
+pub(crate) struct ManagedProcessTree {
+    #[cfg(windows)]
+    job: std::sync::Arc<WindowsJobObject>,
+    #[cfg(not(windows))]
+    pid: u32,
+}
+
+impl ManagedProcessTree {
+    pub(crate) fn terminate(&self) -> std::io::Result<()> {
+        #[cfg(windows)]
+        {
+            self.job.terminate()
+        }
+        #[cfg(not(windows))]
+        {
+            kill_process_tree(self.pid)
+        }
+    }
+}
+
+fn spawn_managed_std(
+    command: Command,
+) -> std::io::Result<(std::process::Child, ManagedProcessTree)> {
+    #[cfg(windows)]
+    {
+        spawn_managed_windows(command, WindowsJobObject::assign_and_resume)
+    }
+    #[cfg(not(windows))]
+    {
+        let mut command = command;
+        std_process_group_leader(&mut command);
+        let child = command.spawn()?;
+        let pid = child.id();
+        Ok((child, ManagedProcessTree { pid }))
+    }
+}
+
+// The injected operation keeps the failure cleanup identical to production;
+// tests exercise real suspended children and real job assignment, not a mock child.
+#[cfg(windows)]
+fn spawn_managed_windows(
+    mut command: Command,
+    activate: impl FnOnce(&WindowsJobObject, u32) -> std::io::Result<()>,
+) -> std::io::Result<(std::process::Child, ManagedProcessTree)> {
+    prepare_windows_managed_std_command(&mut command);
+    let job = std::sync::Arc::new(WindowsJobObject::create()?);
+    let mut child = command.spawn()?;
+    if let Err(error) = activate(&job, child.id()) {
+        let _ = job.terminate();
+        let _ = child.kill();
+        let reap_note = reap_note_suffix(reap_killed_child(&mut child, REAP_GRACE));
+        return Err(std::io::Error::new(
+            error.kind(),
+            format!("{error}{reap_note}"),
+        ));
+    }
+    Ok((child, ManagedProcessTree { job }))
+}
+
+/// Start an async subprocess in an owned tree before it can spawn descendants.
+/// Failure to activate the suspended Windows child is fail-closed with bounded
+/// reaping; normal completion does not implicitly kill surviving descendants.
+pub(crate) async fn spawn_managed_tokio(
+    mut command: tokio::process::Command,
+) -> std::io::Result<(tokio::process::Child, ManagedProcessTree)> {
+    command.kill_on_drop(true);
+    #[cfg(windows)]
+    {
+        spawn_managed_windows_tokio(command, WindowsJobObject::assign_and_resume).await
+    }
+    #[cfg(not(windows))]
+    {
+        tokio_process_group_leader(&mut command);
+        let child = command.spawn()?;
+        let pid = child
+            .id()
+            .ok_or_else(|| std::io::Error::other("spawned child has no process id"))?;
+        Ok((child, ManagedProcessTree { pid }))
+    }
+}
+
+#[cfg(windows)]
+async fn spawn_managed_windows_tokio(
+    mut command: tokio::process::Command,
+    activate: impl FnOnce(&WindowsJobObject, u32) -> std::io::Result<()>,
+) -> std::io::Result<(tokio::process::Child, ManagedProcessTree)> {
+    use windows_sys::Win32::System::Threading::{
+        CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CREATE_SUSPENDED,
+    };
+    command.kill_on_drop(true);
+    command.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | CREATE_SUSPENDED);
+    let job = std::sync::Arc::new(WindowsJobObject::create()?);
+    let mut child = command.spawn()?;
+    let activation = child
+        .id()
+        .ok_or_else(|| std::io::Error::other("spawned child has no process id"))
+        .and_then(|pid| activate(&job, pid));
+    if let Err(error) = activation {
+        let _ = job.terminate();
+        let _ = child.start_kill();
+        let reap = tokio::time::timeout(REAP_GRACE, child.wait()).await;
+        let note = match reap {
+            Ok(Ok(_)) => String::new(),
+            Ok(Err(reap_error)) => format!("; child reap failed: {reap_error}"),
+            Err(_) => "; child reap timed out".to_owned(),
         };
-        let Some(status) = finished else {
-            let _ = taskkill.kill();
-            let _ = taskkill.wait();
+        return Err(std::io::Error::new(error.kind(), format!("{error}{note}")));
+    }
+    Ok((child, ManagedProcessTree { job }))
+}
+
+#[cfg(windows)]
+struct WindowsJobObject {
+    // Kernel handles are valid across threads; Arc retains this owner until
+    // the last installer/canceller finishes. Drop closes the handle once.
+    handle: usize,
+}
+
+#[cfg(windows)]
+impl WindowsJobObject {
+    fn create() -> std::io::Result<Self> {
+        use windows_sys::Win32::System::JobObjects::CreateJobObjectW;
+
+        // SAFETY: null security/name pointers request an unnamed job with
+        // default security. The returned owned handle is closed by Drop.
+        let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        if handle.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(Self {
+            handle: handle as usize,
+        })
+    }
+
+    fn raw(&self) -> windows_sys::Win32::Foundation::HANDLE {
+        self.handle as windows_sys::Win32::Foundation::HANDLE
+    }
+
+    fn assign_and_resume(&self, pid: u32) -> std::io::Result<()> {
+        self.assign(pid)?;
+        resume_windows_process(pid)
+    }
+
+    fn assign(&self, pid: u32) -> std::io::Result<()> {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
+        };
+
+        // CREATE_SUSPENDED prevents the root from spawning before assignment.
+        // SAFETY: OpenProcess has no pointer arguments; the returned handle is
+        // closed exactly once below.
+        let process = unsafe { OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid) };
+        if process.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: both job and process handles are valid for this call.
+        let assigned = unsafe { AssignProcessToJobObject(self.raw(), process) };
+        let assign_error = (assigned == 0).then(std::io::Error::last_os_error);
+        // SAFETY: close the owned process handle once assignment is complete.
+        unsafe { CloseHandle(process) };
+        if let Some(error) = assign_error {
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn terminate(&self) -> std::io::Result<()> {
+        use windows_sys::Win32::System::JobObjects::TerminateJobObject;
+
+        // SAFETY: self retains a valid job handle. Job membership is tracked
+        // by the kernel, including descendants whose intermediary has exited.
+        if unsafe { TerminateJobObject(self.raw(), 1) } == 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WindowsJobObject {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Foundation::CloseHandle;
+
+        // No KILL_ON_JOB_CLOSE flag is set: normal completion deliberately
+        // leaves descendants alive. Explicit terminate() is the only kill.
+        // SAFETY: this type exclusively owns the non-null handle.
+        unsafe { CloseHandle(self.raw()) };
+    }
+}
+
+#[cfg(windows)]
+fn prepare_windows_managed_std_command(command: &mut Command) {
+    use std::os::windows::process::CommandExt as _;
+    use windows_sys::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, CREATE_SUSPENDED};
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    command.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | CREATE_SUSPENDED);
+}
+
+#[cfg(windows)]
+fn resume_windows_process(pid: u32) -> std::io::Result<()> {
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_NO_MORE_FILES, GetLastError};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+    };
+    use windows_sys::Win32::System::Threading::{OpenThread, ResumeThread, THREAD_SUSPEND_RESUME};
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        // SAFETY: the snapshot handle is checked and closed exactly once.
+        let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+        if snapshot == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: THREADENTRY32 contains only integer fields; zero is valid.
+        // dwSize is initialized before passing the record to the ToolHelp API.
+        let mut entry: THREADENTRY32 = unsafe { std::mem::zeroed() };
+        entry.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
+        // SAFETY: entry is correctly sized and valid while snapshot is open.
+        let mut has_entry = unsafe { Thread32First(snapshot, &mut entry) } != 0;
+        while has_entry {
+            if entry.th32OwnerProcessID == pid {
+                // SAFETY: OpenThread has no pointer arguments; handle is
+                // closed below after the single ResumeThread call.
+                let thread = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID) };
+                if thread.is_null() {
+                    let error = std::io::Error::last_os_error();
+                    // SAFETY: close the owned snapshot before returning.
+                    unsafe { CloseHandle(snapshot) };
+                    return Err(error);
+                }
+                // SAFETY: thread grants THREAD_SUSPEND_RESUME.
+                let previous = unsafe { ResumeThread(thread) };
+                let result = if previous == u32::MAX {
+                    Err(std::io::Error::last_os_error())
+                } else {
+                    Ok(())
+                };
+                // Preserve ResumeThread's error before any subsequent Win32 call.
+                // SAFETY: close the owned thread handle once.
+                unsafe { CloseHandle(thread) };
+                // Resume immediately lets the process create and retire
+                // threads. Do not continue enumerating a now-live process.
+                // SAFETY: close the owned snapshot before returning.
+                unsafe { CloseHandle(snapshot) };
+                return result;
+            }
+            // SAFETY: snapshot and initialized entry remain valid.
+            has_entry = unsafe { Thread32Next(snapshot, &mut entry) } != 0;
+        }
+        let terminal_error = if !has_entry {
+            // SAFETY: read before CloseHandle.
+            let error = unsafe { GetLastError() };
+            (error != ERROR_NO_MORE_FILES).then(|| std::io::Error::from_raw_os_error(error as i32))
+        } else {
+            None
+        };
+        // SAFETY: close the owned snapshot handle once.
+        unsafe { CloseHandle(snapshot) };
+        if let Some(error) = terminal_error {
+            return Err(error);
+        }
+        if Instant::now() >= deadline {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
-                format!("taskkill for pid {pid} exceeded the kill budget"),
+                format!("suspended process {pid} exposed no resumable thread"),
             ));
-        };
-        // A failing taskkill must not be folded into a successful
-        // termination claim: `taskkill /T` walks live parent→child links, so
-        // once the root process is gone it cannot reach orphaned
-        // descendants — a nonzero exit (typically "process not found") means
-        // the tree kill did NOT happen, not that there was nothing to kill.
-        let code = status.code().unwrap_or(-1);
-        if code != 0 {
-            return Err(std::io::Error::other(format!(
-                "taskkill for pid {pid} exited with status {code}; descendants of the exited process were not terminated"
-            )));
         }
-        return Ok(());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Compatibility termination for a process not created through a managed
+/// spawn helper. Windows pins the root identity and runs bounded `taskkill`,
+/// but this best-effort snapshot cannot prove coverage of double-fork races.
+/// Unix terminates the independently configured process group directly.
+/// The synchronous output helpers retain their own private Job Object owner.
+pub(crate) fn kill_process_tree(pid: u32) -> std::io::Result<()> {
+    if crate::platform::capabilities::is_windows() {
+        #[cfg(windows)]
+        {
+            // This compatibility path is only for a process not created with
+            // ManagedProcessTree. Holding the root handle pins its identity,
+            // but taskkill's user-space snapshot cannot close double-fork
+            // races. Safety-critical callers must retain and terminate the
+            // managed job returned by spawn_managed_std instead.
+            let Some(_root_identity) = WindowsProcessHandle::open(pid)? else {
+                return Ok(());
+            };
+            let mut taskkill = external_command(Path::new("taskkill"));
+            taskkill.args(["/PID", &pid.to_string(), "/T", "/F"]);
+            let status = run_termination_command_with_timeout(taskkill, WINDOWS_TASKKILL_TIMEOUT)?;
+            return status
+                .success()
+                .then_some(())
+                .ok_or_else(|| std::io::Error::other(format!("taskkill exited with {status}")));
+        }
+        #[cfg(not(windows))]
+        unreachable!("runtime Windows capability cannot be true in a non-Windows build");
     }
     #[cfg(unix)]
     {
@@ -786,6 +1046,105 @@ pub(crate) fn kill_process_tree(pid: u32) -> std::io::Result<()> {
         let _ = pid;
     }
     Ok(())
+}
+
+#[cfg(windows)]
+fn run_termination_command_with_timeout(
+    mut command: Command,
+    timeout: Duration,
+) -> std::io::Result<std::process::ExitStatus> {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut child = command.spawn()?;
+    let started = Instant::now();
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        if started.elapsed() >= timeout {
+            // `Child::kill` maps to TerminateProcess on Windows and does not
+            // wait for the helper. Do not call wait() here: the whole point of
+            // this boundary is that a wedged taskkill can never extend the
+            // caller's wall-clock timeout without bound.
+            let kill_error = child.kill().err();
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                match kill_error {
+                    Some(error) => format!(
+                        "process-tree termination helper timed out after {}ms and could not be stopped: {error}",
+                        timeout.as_millis()
+                    ),
+                    None => format!(
+                        "process-tree termination helper timed out after {}ms",
+                        timeout.as_millis()
+                    ),
+                },
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+#[cfg(windows)]
+struct WindowsProcessHandle {
+    #[cfg(test)]
+    pid: u32,
+    handle: windows_sys::Win32::Foundation::HANDLE,
+}
+
+#[cfg(windows)]
+impl WindowsProcessHandle {
+    fn open(pid: u32) -> std::io::Result<Option<Self>> {
+        use windows_sys::Win32::Foundation::{ERROR_INVALID_PARAMETER, GetLastError};
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+        };
+
+        if pid <= 1 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("refusing process-tree termination for pid {pid}"),
+            ));
+        }
+        // Holding this handle keeps the process object (and therefore its PID)
+        // alive even after exit. The compatibility taskkill path and tests can
+        // therefore refer to one stable root identity rather than a reused PID.
+        // SAFETY: OpenProcess has no pointer arguments and the owned handle is
+        // closed exactly once by Drop.
+        let handle = unsafe {
+            OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                0,
+                pid,
+            )
+        };
+        if handle.is_null() {
+            // SAFETY: GetLastError is read immediately after OpenProcess.
+            let error = unsafe { GetLastError() };
+            return if error == ERROR_INVALID_PARAMETER {
+                Ok(None)
+            } else {
+                Err(std::io::Error::from_raw_os_error(error as i32))
+            };
+        }
+        Ok(Some(Self {
+            #[cfg(test)]
+            pid,
+            handle,
+        }))
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WindowsProcessHandle {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Foundation::CloseHandle;
+
+        // SAFETY: this type exclusively owns the non-null handle.
+        unsafe { CloseHandle(self.handle) };
+    }
 }
 
 pub(crate) struct HiddenTokioCommand;
@@ -820,7 +1179,7 @@ pub(crate) fn hide_tokio_console(command: &mut tokio::process::Command) {
 pub(crate) fn hide_tokio_console(_command: &mut tokio::process::Command) {}
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::io::{Seek as _, Write as _};
 
@@ -882,14 +1241,14 @@ mod tests {
     const OUTPUT_FIXTURE_MARKER_ENV: &str = "PINVOU_PROCESS_OUTPUT_FIXTURE_MARKER";
     const OUTPUT_FIXTURE_TEST: &str = "platform::process::tests::command_output_fixture";
     const DESCENDANT_STARTUP_HANDSHAKE: Duration = Duration::from_secs(20);
+    const DESCENDANT_TIMEOUT_AFTER_STARTUP: Duration = Duration::from_secs(3);
     static PROCESS_FIXTURE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-    /// Serializes the tests that re-exec this test binary as a fixture so
-    /// their marker files and CPU-heavy copies never interleave. This lock
-    /// deliberately does NOT compose with the kill-tree test's `PATH_LOCK`:
-    /// the fixture copies resolve only `current_exe()` (an absolute path)
-    /// and touch only marker files, so a concurrently mutated `PATH` cannot
-    /// affect them and no shared lock is needed.
+    #[cfg(windows)]
+    mod retention_fixture {
+        include!("process/retention_fixture.rs");
+    }
+
     fn lock_process_fixture() -> std::sync::MutexGuard<'static, ()> {
         PROCESS_FIXTURE_LOCK
             .lock()
@@ -902,6 +1261,99 @@ mod tests {
             .args(["--exact", OUTPUT_FIXTURE_TEST, "--nocapture"])
             .env(OUTPUT_FIXTURE_ENV, mode);
         command
+    }
+
+    /// Test-only native identity probes for consumer lifecycle regressions.
+    /// All Windows details stay in the platform adapter, not in ACP tests.
+    pub(crate) struct BoundFixtureProcess {
+        #[cfg(windows)]
+        identity: WindowsProcessHandle,
+    }
+
+    impl BoundFixtureProcess {
+        pub(crate) fn supported() -> bool {
+            cfg!(windows)
+        }
+
+        pub(crate) fn bind(pid: u32) -> std::io::Result<Option<Self>> {
+            #[cfg(windows)]
+            {
+                Ok(WindowsProcessHandle::open(pid)?.map(|identity| Self { identity }))
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = pid;
+                Ok(None)
+            }
+        }
+
+        pub(crate) fn exited(&self, timeout: Duration) -> bool {
+            #[cfg(windows)]
+            {
+                use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+                use windows_sys::Win32::System::Threading::WaitForSingleObject;
+                // SAFETY: the bound identity owns the live handle for the whole probe.
+                unsafe {
+                    WaitForSingleObject(
+                        self.identity.handle,
+                        timeout.as_millis().min(u32::MAX as u128) as u32,
+                    ) == WAIT_OBJECT_0
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = timeout;
+                false
+            }
+        }
+
+        pub(crate) fn terminate(&self) -> std::io::Result<()> {
+            #[cfg(windows)]
+            {
+                terminate_windows_fixture_process(&self.identity)
+            }
+            #[cfg(not(windows))]
+            {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "native fixture cleanup is only supported on Windows",
+                ))
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    fn terminate_windows_fixture_process(process: &WindowsProcessHandle) -> std::io::Result<()> {
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_TERMINATE, TerminateProcess,
+        };
+
+        // The bound identity pins this fixture's PID while we acquire the
+        // additional cleanup right. Do not depend on the bounded, best-effort
+        // taskkill compatibility path to clean up a deliberately surviving child.
+        // SAFETY: OpenProcess has no pointer arguments; the identity remains owned.
+        let handle = unsafe { OpenProcess(PROCESS_TERMINATE, 0, process.pid) };
+        if handle.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        let cleanup = WindowsProcessHandle {
+            pid: process.pid,
+            handle,
+        };
+        // SAFETY: cleanup owns a handle with PROCESS_TERMINATE, closed once by Drop.
+        if unsafe { TerminateProcess(cleanup.handle, 1) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn consumer_orphan_fixture(mode: &str, marker: &Path) -> tokio::process::Command {
+        let mut command = output_fixture_command(mode);
+        command
+            .env(OUTPUT_FIXTURE_MARKER_ENV, marker)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        tokio::process::Command::from(command)
     }
 
     fn fixture_marker(extension: &str) -> Option<std::path::PathBuf> {
@@ -947,15 +1399,17 @@ mod tests {
         ));
     }
 
-    /// Re-exec fixture for the capture tests: with OUTPUT_FIXTURE_ENV set,
-    /// this same test binary runs a scripted mode instead of the normal
-    /// test pass — writing real output volumes to whatever its stdout/stderr
-    /// are wired to, spawning descendants that outlive their launcher, and
-    /// exiting on cue. A no-op when the variable is unset (the normal
-    /// `cargo test` invocation, which is why this test is harmless to run).
     #[test]
     fn command_output_fixture() {
         match std::env::var(OUTPUT_FIXTURE_ENV).as_deref() {
+            #[cfg(windows)]
+            Ok("retained_launcher") => retention_fixture::launch(false).unwrap(),
+            #[cfg(windows)]
+            Ok("retained_writer_launcher") => retention_fixture::launch(true).unwrap(),
+            #[cfg(windows)]
+            Ok("retained_child") => retention_fixture::child(false).unwrap(),
+            #[cfg(windows)]
+            Ok("retained_writer_child") => retention_fixture::child(true).unwrap(),
             Ok("flood") => {
                 let payload = vec![b'x'; 256 * 1024];
                 std::io::stdout().write_all(&payload).unwrap();
@@ -969,11 +1423,6 @@ mod tests {
                 }
             }
             Ok("overflow_exit") => {
-                // Writes past the capture limit in one burst and exits
-                // cleanly. Whether the in-flight check or the post-exit
-                // re-check fires depends on scheduling; the pinned contract
-                // is the caller-visible one: an overflow is an error, never
-                // a silently truncated success.
                 let payload = vec![b'x'; MAX_CAPTURE_BYTES as usize + 64 * 1024];
                 std::io::stdout().write_all(&payload).unwrap();
                 std::io::stderr().write_all(&payload).unwrap();
@@ -1021,6 +1470,110 @@ mod tests {
                     std::io::stdout().write_all(&payload).unwrap();
                 }
             }
+            Ok("descendant_wait") | Ok("overflow_descendant") => {
+                #[cfg(windows)]
+                {
+                    // The intermediary exits after creating the long-lived
+                    // grandchild. A later ToolHelp-only walk cannot recover
+                    // G -> vanished C -> root, while Job Object membership
+                    // remains authoritative.
+                    let status = output_fixture_command("descendant_intermediary")
+                        .stdout(Stdio::inherit())
+                        .stderr(Stdio::inherit())
+                        .spawn()
+                        .unwrap()
+                        .wait()
+                        .unwrap();
+                    assert!(status.success());
+                    if let Some(intermediary_exited) = fixture_marker("intermediary-exited") {
+                        std::fs::write(intermediary_exited, b"exited").unwrap();
+                    }
+                    assert!(wait_for_fixture_marker(
+                        "identity-bound",
+                        DESCENDANT_STARTUP_HANDSHAKE
+                    ));
+                    if std::env::var(OUTPUT_FIXTURE_ENV).as_deref() == Ok("overflow_descendant") {
+                        let payload = vec![b'x'; 64 * 1024];
+                        loop {
+                            std::io::stdout().write_all(&payload).unwrap();
+                        }
+                    }
+                    std::thread::sleep(Duration::from_secs(60));
+                }
+                #[cfg(not(windows))]
+                {
+                    let mut child = output_fixture_command("descendant_timeout")
+                        .stdout(Stdio::inherit())
+                        .stderr(Stdio::inherit())
+                        .spawn()
+                        .unwrap();
+                    assert!(wait_for_fixture_marker(
+                        "running",
+                        DESCENDANT_STARTUP_HANDSHAKE
+                    ));
+                    child.wait().unwrap();
+                }
+            }
+            #[cfg(windows)]
+            Ok("descendant_intermediary") => {
+                let _grandchild = output_fixture_command("descendant_timeout")
+                    .stdout(Stdio::inherit())
+                    .stderr(Stdio::inherit())
+                    .spawn()
+                    .unwrap();
+                assert!(wait_for_fixture_marker(
+                    "running",
+                    DESCENDANT_STARTUP_HANDSHAKE
+                ));
+            }
+            #[cfg(windows)]
+            Ok("nested_job_parent") => {
+                let output = output_with_timeout_and_kill_tree(
+                    output_fixture_command("flood"),
+                    Duration::from_secs(10),
+                )
+                .expect("spawn managed child under an existing parent job");
+                assert!(output.status.success());
+            }
+            #[cfg(windows)]
+            Ok("root_timeout") => {
+                let _child = output_fixture_command("root_timeout_descendant")
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .unwrap();
+                assert!(wait_for_fixture_marker(
+                    "running",
+                    DESCENDANT_STARTUP_HANDSHAKE
+                ));
+                std::thread::sleep(Duration::from_secs(60));
+            }
+            Ok("consumer_success_root") => {
+                let _descendant = output_fixture_command("consumer_success_descendant")
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .unwrap();
+                assert!(wait_for_fixture_marker(
+                    "running",
+                    DESCENDANT_STARTUP_HANDSHAKE
+                ));
+            }
+            Ok("consumer_success_descendant") => {
+                std::fs::write(
+                    fixture_marker("pid").unwrap(),
+                    std::process::id().to_string(),
+                )
+                .unwrap();
+                std::fs::write(fixture_marker("running").unwrap(), b"running").unwrap();
+                assert!(wait_for_fixture_marker(
+                    "identity-bound",
+                    DESCENDANT_STARTUP_HANDSHAKE
+                ));
+                // The consumer pins identity before asserting normal survival;
+                // its explicit cleanup normally ends this bounded fallback.
+                std::thread::sleep(Duration::from_secs(60));
+            }
             Ok("descendant_success") => {
                 if let Some(pid) = fixture_marker("pid") {
                     std::fs::write(pid, std::process::id().to_string()).unwrap();
@@ -1028,9 +1581,41 @@ mod tests {
                 if let Some(running) = fixture_marker("running") {
                     std::fs::write(running, b"running").unwrap();
                 }
-                // Outlive the launcher so its capture handles are held by a
-                // live process when the launcher's output is read back.
                 std::thread::sleep(Duration::from_secs(5));
+                if let Some(finished) = fixture_marker("finished") {
+                    std::fs::write(finished, b"finished").unwrap();
+                }
+            }
+            #[cfg(windows)]
+            Ok("root_timeout_descendant") => {
+                std::fs::write(
+                    fixture_marker("pid").unwrap(),
+                    std::process::id().to_string(),
+                )
+                .unwrap();
+                std::fs::write(fixture_marker("running").unwrap(), b"running").unwrap();
+                // Only the ordinary-timeout fixture exits cooperatively. Its
+                // parent first observes this exact process alive after timeout.
+                assert!(wait_for_fixture_marker(
+                    "cooperative-exit",
+                    Duration::from_secs(60)
+                ));
+            }
+            Ok("descendant_timeout") => {
+                if let Some(pid) = fixture_marker("pid") {
+                    std::fs::write(pid, std::process::id().to_string()).unwrap();
+                }
+                if let Some(running) = fixture_marker("running") {
+                    std::fs::write(running, b"running").unwrap();
+                }
+                // Stay alive beyond the launcher's full cold-start allowance
+                // so the outer timeout always exercises process-tree cleanup.
+                #[cfg(windows)]
+                std::thread::sleep(Duration::from_secs(60));
+                #[cfg(not(windows))]
+                std::thread::sleep(
+                    DESCENDANT_STARTUP_HANDSHAKE + DESCENDANT_TIMEOUT_AFTER_STARTUP * 2,
+                );
                 if let Some(finished) = fixture_marker("finished") {
                     std::fs::write(finished, b"finished").unwrap();
                 }
@@ -1183,146 +1768,368 @@ mod tests {
         assert!(command.get_args().next().is_none());
     }
 
-    #[cfg(unix)]
+    #[cfg(windows)]
     #[test]
-    fn tree_timeout_does_not_wait_for_a_descendant_holding_the_pipes() {
-        let mut command = Command::new("sh");
-        command.args(["-c", "sleep 30 & wait"]);
+    fn termination_helper_timeout_is_bounded() {
+        let _fixture_lock = lock_process_fixture();
+        let mut wedged_helper = HiddenCommand::new("ping");
+        wedged_helper.args(["-t", "127.0.0.1"]);
         let started = Instant::now();
 
-        let error =
-            output_with_timeout_and_kill_tree(command, Duration::from_millis(100)).unwrap_err();
+        let error = run_termination_command_with_timeout(wedged_helper, Duration::from_millis(250))
+            .expect_err("a wedged termination helper should hit its deadline");
+
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "a wedged taskkill helper exceeded its fixed deadline"
+        );
+    }
+
+    #[cfg(windows)]
+    fn assert_windows_process_exited(process: &WindowsProcessHandle, timeout: Duration) {
+        use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+        use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
+
+        let timeout_ms = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX);
+        // SAFETY: the test owns a valid process handle for both calls.
+        assert_eq!(
+            unsafe { WaitForSingleObject(process.handle, timeout_ms) },
+            WAIT_OBJECT_0,
+            "process {} did not signal",
+            process.pid
+        );
+        let mut exit_code = 259_u32; // STILL_ACTIVE
+        // SAFETY: exit_code is writable and the process handle remains valid.
+        assert_ne!(
+            unsafe { GetExitCodeProcess(process.handle, &mut exit_code) },
+            0,
+            "GetExitCodeProcess failed for {}: {}",
+            process.pid,
+            std::io::Error::last_os_error()
+        );
+        assert_ne!(exit_code, 259, "process {} is still active", process.pid);
+    }
+
+    #[cfg(windows)]
+    fn wait_for_path(path: &Path, timeout: Duration) -> bool {
+        let started = Instant::now();
+        while !path.exists() && started.elapsed() < timeout {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        path.exists()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn async_managed_spawn_failures_reap_suspended_children_without_running() {
+        let _fixture_lock = lock_process_fixture();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        for assign_first in [false, true] {
+            let temporary = tempfile::tempdir().unwrap();
+            let marker = temporary.path().join("async-never-resumed");
+            let mut command = output_fixture_command("descendant_success");
+            command.env(OUTPUT_FIXTURE_MARKER_ENV, &marker);
+            let mut identity = None;
+            let started = Instant::now();
+            let result = runtime.block_on(spawn_managed_windows_tokio(
+                tokio::process::Command::from(command),
+                |job, pid| {
+                    identity = WindowsProcessHandle::open(pid)?;
+                    if assign_first {
+                        job.assign(pid)?;
+                    }
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "injected activation failure",
+                    ))
+                },
+            ));
+            assert!(result.is_err());
+            assert_windows_process_exited(&identity.unwrap(), Duration::from_secs(3));
+            assert!(!marker.with_extension("running").exists());
+            assert!(started.elapsed() < Duration::from_secs(5));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn async_managed_cancel_kills_orphaned_descendants() {
+        let _fixture_lock = lock_process_fixture();
+        let temporary = tempfile::tempdir().unwrap();
+        let marker = temporary.path().join("async-orphan");
+        let pid_file = marker.with_extension("pid");
+        let bound = marker.with_extension("identity-bound");
+        let exited = marker.with_extension("intermediary-exited");
+        let mut command = output_fixture_command("descendant_wait");
+        command.env(OUTPUT_FIXTURE_MARKER_ENV, &marker);
+        let waiter = std::thread::spawn(move || {
+            assert!(wait_for_path(&pid_file, DESCENDANT_STARTUP_HANDSHAKE));
+            let pid = std::fs::read_to_string(pid_file)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            let identity = WindowsProcessHandle::open(pid).unwrap().unwrap();
+            std::fs::write(&bound, b"bound").unwrap();
+            assert_windows_process_exited(&identity, Duration::from_secs(35));
+        });
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (mut child, tree) = spawn_managed_tokio(tokio::process::Command::from(command))
+                .await
+                .unwrap();
+            assert!(wait_for_path(&exited, DESCENDANT_STARTUP_HANDSHAKE));
+            assert!(wait_for_path(
+                &marker.with_extension("identity-bound"),
+                DESCENDANT_STARTUP_HANDSHAKE
+            ));
+            let canceller = tree.clone();
+            drop(tree);
+            canceller.terminate().unwrap();
+            let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(!status.success());
+        });
+        waiter.join().unwrap();
+        assert!(!marker.with_extension("finished").exists());
+    }
+
+    #[test]
+    fn timeout_kills_managed_process_tree() {
+        let _fixture_lock = lock_process_fixture();
+        let temporary = tempfile::tempdir().unwrap();
+        let marker = temporary.path().join("descendant-marker");
+        let running = marker.with_extension("running");
+        #[cfg(windows)]
+        let descendant_pid = marker.with_extension("pid");
+        #[cfg(windows)]
+        let identity_bound = marker.with_extension("identity-bound");
+        #[cfg(windows)]
+        let intermediary_exited = marker.with_extension("intermediary-exited");
+        let finished = marker.with_extension("finished");
+        let mut command = output_fixture_command("descendant_wait");
+        command.env(OUTPUT_FIXTURE_MARKER_ENV, &marker);
+        #[cfg(windows)]
+        let identity_waiter = std::thread::spawn(move || {
+            assert!(
+                wait_for_path(&descendant_pid, DESCENDANT_STARTUP_HANDSHAKE),
+                "descendant pid was not published before timeout"
+            );
+            let pid = std::fs::read_to_string(&descendant_pid)
+                .expect("read timeout descendant pid")
+                .trim()
+                .parse::<u32>()
+                .expect("parse timeout descendant pid");
+            let identity = WindowsProcessHandle::open(pid)
+                .expect("open timeout descendant identity")
+                .expect("timeout descendant exited before identity binding");
+            std::fs::write(&identity_bound, b"bound").expect("publish bound identity marker");
+            assert_windows_process_exited(&identity, Duration::from_secs(35));
+        });
+        // Starting two nested copies of the large test binary can exceed a
+        // short timeout on a cold Windows machine. The fixture has an explicit
+        // startup handshake; give that setup its full budget, then exercise a
+        // real timeout while the confirmed descendant remains alive.
+        let timeout = DESCENDANT_STARTUP_HANDSHAKE + DESCENDANT_TIMEOUT_AFTER_STARTUP;
+        let error = output_with_timeout_and_kill_tree(command, timeout).unwrap_err();
 
         assert!(error.contains("timed out after"));
-        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(running.exists(), "descendant did not start before timeout");
+        #[cfg(windows)]
+        assert!(
+            intermediary_exited.exists(),
+            "short-lived intermediary had not exited before job termination"
+        );
+        #[cfg(windows)]
+        identity_waiter.join().expect("identity waiter panicked");
+        #[cfg(not(windows))]
+        std::thread::sleep(Duration::from_secs(6));
+        assert!(
+            !finished.exists(),
+            "descendant survived process-tree timeout"
+        );
     }
 
-    /// The plain variant (no tree kill) leaves the `sleep` grandchild alive
-    /// and holding the inherited capture handles. The timeout error must
-    /// still come back promptly, without claiming a process-tree
-    /// termination that was never requested.
-    #[cfg(unix)]
+    #[cfg(windows)]
     #[test]
-    fn plain_timeout_does_not_wait_for_a_descendant_holding_the_pipes() {
-        let work = std::env::temp_dir().join(format!(
-            "pinvou3-plain-timeout-{}-{}",
-            std::process::id(),
-            crate::platform::paths::tests::unique_suffix()
-        ));
-        std::fs::create_dir_all(&work).expect("create test work dir");
-        let sleep_pid_file = work.join("sleep-pid");
-        let mut command = Command::new("sh");
-        command.args([
-            "-c",
-            &format!("sleep 30 & echo $! > {}; wait", sleep_pid_file.display()),
-        ]);
-        let started = Instant::now();
+    fn output_overflow_kills_orphaned_managed_descendant() {
+        let _fixture_lock = lock_process_fixture();
+        let temporary = tempfile::tempdir().unwrap();
+        let marker = temporary.path().join("overflow-descendant");
+        let pid_file = marker.with_extension("pid");
+        let identity_bound = marker.with_extension("identity-bound");
+        let intermediary_exited = marker.with_extension("intermediary-exited");
+        let mut command = output_fixture_command("overflow_descendant");
+        command.env(OUTPUT_FIXTURE_MARKER_ENV, &marker);
+        let identity_waiter = std::thread::spawn(move || {
+            assert!(wait_for_path(&pid_file, DESCENDANT_STARTUP_HANDSHAKE));
+            let pid = std::fs::read_to_string(&pid_file)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            let identity = WindowsProcessHandle::open(pid).unwrap().unwrap();
+            std::fs::write(identity_bound, b"bound").unwrap();
+            assert_windows_process_exited(&identity, Duration::from_secs(35));
+        });
+        let result = output_with_timeout_and_kill_tree(command, Duration::from_secs(30));
+        identity_waiter.join().unwrap();
+        assert!(intermediary_exited.exists());
+        assert!(result.unwrap_err().contains("output exceeded"));
+    }
 
-        let error = output_with_timeout(command, Duration::from_millis(100)).unwrap_err();
+    #[cfg(windows)]
+    struct RootTimeoutFixtureCleanup {
+        identity: WindowsProcessHandle,
+        cooperative_exit: std::path::PathBuf,
+        completed: bool,
+    }
 
-        // Pins the exact anchor adjacency the connector/pkexec withholding
-        // boundaries cut on: the fixed prefix ("{program} timed out after
-        // {n}s") must be immediately followed by ": " and the detail, so
-        // the cut index those boundaries derive stays valid and a withheld
-        // message keeps a well-formed suffix. The connector/pkexec fixture
-        // files hard-code this exact wording, so a wording change must
-        // fail here first.
-        assert!(
-            error.contains("timed out after 0s: no subprocess output"),
-            "{error}"
-        );
-        // The plain variant never requests a process-tree termination on
-        // timeout: no tree-termination claim may appear (only the
-        // capture-limit paths request one unconditionally), and a *failed*
-        // request would surface as an explicit kill-tree failure clause.
-        // The retired "subprocess termination requested" note was replaced
-        // by the captured-output detail in the ported tempfile design.
-        assert!(!error.contains("tree termination"));
-        assert!(!error.contains("kill tree request failed"));
-        assert!(started.elapsed() < Duration::from_secs(5));
+    #[cfg(windows)]
+    impl RootTimeoutFixtureCleanup {
+        fn finish(&mut self) {
+            std::fs::write(&self.cooperative_exit, b"exit")
+                .expect("request cooperative timeout-fixture exit");
+            assert_windows_process_exited(&self.identity, Duration::from_secs(3));
+            self.completed = true;
+        }
+    }
 
-        // The plain variant deliberately leaves the grandchild alive; reap
-        // the stray sleeper instead of letting it occupy the CI runner for
-        // the rest of its 30s (same hygiene as the tree-variant test).
-        if let Ok(text) = std::fs::read_to_string(&sleep_pid_file) {
-            if let Ok(pid) = text.trim().parse::<i32>() {
-                // SAFETY: libc::kill is a direct kill(2) wrapper; no memory
-                // is touched.
-                let _ = unsafe { libc::kill(pid, libc::SIGKILL) };
+    #[cfg(windows)]
+    impl Drop for RootTimeoutFixtureCleanup {
+        fn drop(&mut self) {
+            if self.completed {
+                return;
+            }
+            // A failed assertion must still clean up only the pinned fixture.
+            // TerminateProcess is asynchronous; this fallback retains its own
+            // bounded exit wait and never turns a cleanup failure into success.
+            let termination = terminate_windows_fixture_process(&self.identity);
+            // SAFETY: the cleanup guard still owns this bound process handle.
+            let wait = unsafe {
+                windows_sys::Win32::System::Threading::WaitForSingleObject(
+                    self.identity.handle,
+                    3_000,
+                )
+            };
+            eprintln!(
+                "timeout fixture {} fallback: terminate={termination:?}, wait={wait}",
+                self.identity.pid
+            );
+            if !std::thread::panicking() {
+                panic!("timeout fixture cleanup did not complete cooperatively");
             }
         }
-        let _ = std::fs::remove_dir_all(&work);
     }
 
-    /// Regression for issue #536: a daemonized descendant that inherited
-    /// the capture handles must not extend the call past the child's own
-    /// exit. Here `sh` exits immediately while its backgrounded `sleep 30`
-    /// keeps holding the inherited stdout/stderr handles: the call must
-    /// return promptly with a success status, not wait out the sleeper.
-    /// (Under the tempfile capture this holds by construction — the child's
-    /// output is read back from regular files — but the deadline must keep
-    /// holding too.)
-    #[cfg(unix)]
+    #[cfg(windows)]
     #[test]
-    fn ok_path_does_not_wait_for_a_descendant_holding_the_pipes() {
-        if Command::new("sleep").arg("0").status().is_err() {
-            eprintln!("skipping: no `sleep` binary on this platform");
-            return;
-        }
-        let work = std::env::temp_dir().join(format!(
-            "pinvou3-ok-path-pipes-{}-{}",
-            std::process::id(),
-            crate::platform::paths::tests::unique_suffix()
-        ));
-        std::fs::create_dir_all(&work).expect("create test work dir");
-        let sleep_pid_file = work.join("sleep-pid");
-        let mut command = Command::new("sh");
-        command.args([
-            "-c",
-            // Background first so `$!` is the sleeper; the echo targets a
-            // file so the captured stdout stays clean.
-            &format!("sleep 30 & echo $! > {}; exit 0", sleep_pid_file.display()),
-        ]);
-        let started = Instant::now();
-
-        let output = output_with_timeout(command, Duration::from_secs(15));
-
-        let elapsed = started.elapsed();
-        // The grandchild keeps the capture handles open for 30s; before
-        // the pipe-era fix the success path blocked for that whole time.
-        assert!(
-            elapsed < Duration::from_secs(10),
-            "the success path must not block on descendants holding the capture handles (took {elapsed:?})"
+    fn ordinary_timeout_does_not_terminate_managed_descendants() {
+        use windows_sys::Win32::Foundation::WAIT_TIMEOUT;
+        use windows_sys::Win32::System::Threading::WaitForSingleObject;
+        let _fixture_lock = lock_process_fixture();
+        let temporary = tempfile::tempdir().unwrap();
+        let marker = temporary.path().join("root-only-timeout");
+        let pid_file = marker.with_extension("pid");
+        let cooperative_exit = marker.with_extension("cooperative-exit");
+        let mut command = output_fixture_command("root_timeout");
+        command.env(OUTPUT_FIXTURE_MARKER_ENV, &marker);
+        let (root_finished, root_result) = std::sync::mpsc::channel();
+        let identity_waiter = std::thread::spawn(move || {
+            assert!(wait_for_path(&pid_file, DESCENDANT_STARTUP_HANDSHAKE));
+            let pid = std::fs::read_to_string(pid_file)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            let identity = WindowsProcessHandle::open(pid).unwrap().unwrap();
+            let mut cleanup = RootTimeoutFixtureCleanup {
+                identity,
+                cooperative_exit,
+                completed: false,
+            };
+            root_result.recv_timeout(Duration::from_secs(35)).unwrap();
+            // SAFETY: identity pins the exact descendant; zero wait only probes liveness.
+            let survived =
+                unsafe { WaitForSingleObject(cleanup.identity.handle, 0) } == WAIT_TIMEOUT;
+            // Observe the contract before cleanup. This test does not require
+            // asynchronous forced termination to complete within a wall-clock budget.
+            cleanup.finish();
+            survived
+        });
+        let result = output_with_timeout(
+            command,
+            DESCENDANT_STARTUP_HANDSHAKE + DESCENDANT_TIMEOUT_AFTER_STARTUP,
         );
-        let output = output.expect("the child exited within the deadline");
-        assert!(output.status.success(), "sh must exit cleanly");
-        // The launcher wrote nothing to the captured streams itself (the
-        // echo targets a file), so the captures are empty — but output it
-        // HAD written would come back in full despite the live descendant;
-        // completed_parent_does_not_wait_for_descendant_capture_handles
-        // pins exactly that.
-        assert!(output.stdout.is_empty());
-        assert!(output.stderr.is_empty());
-
-        // Cleanup: kill the stray sleeper so it occupies nothing for the
-        // rest of its 30s.
-        if let Ok(text) = std::fs::read_to_string(&sleep_pid_file) {
-            if let Ok(pid) = text.trim().parse::<u32>() {
-                // SAFETY: libc::kill is a direct kill(2) wrapper; no memory is touched.
-                let _ = unsafe { libc::kill(pid as i32, libc::SIGKILL) };
-            }
-        }
-        let _ = std::fs::remove_dir_all(&work);
+        root_finished.send(()).unwrap();
+        let survived = identity_waiter.join().unwrap();
+        assert!(result.unwrap_err().contains("timed out after"));
+        assert!(
+            survived,
+            "ordinary timeout unexpectedly killed the descendant"
+        );
     }
 
-    /// Unix group kills must go through kill(2) directly. This is the
-    /// regression test for the 2026-09-04 desktop-session massacres: the
-    /// timeout path spawned external `/usr/bin/kill -9 -<pgid>` and
-    /// procps-ng 4.0.4 misparsed the valid negative pid as -1 (kill(-1)
-    /// signals every process of this user). A fake `kill` is placed first
-    /// on PATH: if the implementation ever spawns an external kill again,
-    /// the marker file appears and the test fails — before considering
-    /// what that binary would do to the machine.
+    #[cfg(windows)]
+    #[test]
+    fn managed_spawn_failures_reap_suspended_children_without_running_them() {
+        let _fixture_lock = lock_process_fixture();
+        for assign_first in [false, true] {
+            let temporary = tempfile::tempdir().unwrap();
+            let marker = temporary.path().join("never-resumed");
+            let mut command = output_fixture_command("descendant_success");
+            command.env(OUTPUT_FIXTURE_MARKER_ENV, &marker);
+            let mut identity = None;
+            let started = Instant::now();
+            let result = spawn_managed_windows(command, |job, pid| {
+                identity = WindowsProcessHandle::open(pid)?;
+                if assign_first {
+                    job.assign(pid)?;
+                }
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    if assign_first {
+                        "injected resume failure"
+                    } else {
+                        "injected assign failure"
+                    },
+                ))
+            });
+            assert!(result.is_err());
+            assert_windows_process_exited(&identity.unwrap(), Duration::from_secs(3));
+            assert!(!marker.with_extension("running").exists());
+            assert!(started.elapsed() < Duration::from_secs(5));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn managed_spawn_succeeds_under_an_existing_parent_job() {
+        let _fixture_lock = lock_process_fixture();
+        let output = output_with_timeout_and_kill_tree(
+            output_fixture_command("nested_job_parent"),
+            Duration::from_secs(20),
+        )
+        .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    /// Regression test for Unix group termination: the implementation must
+    /// call kill(2) directly even when a fake `kill` executable is first on
+    /// PATH, and it must terminate both the group leader and its descendant.
     #[cfg(unix)]
     #[test]
     fn kill_process_tree_terminates_group_without_spawning_external_kill() {
@@ -1355,8 +2162,7 @@ mod tests {
             .map(|value| std::env::split_paths(value).collect::<Vec<_>>())
             .unwrap_or_default();
         split_path.insert(0, work.clone());
-        // SAFETY: this test serializes on PATH_LOCK; a prepended dir cannot
-        // break other tests that merely resolve commands through PATH.
+        // SAFETY: this test serializes its PATH mutation on PATH_LOCK.
         unsafe { std::env::set_var("PATH", std::env::join_paths(&split_path).unwrap()) };
 
         let mut command = Command::new("sh");
@@ -1383,7 +2189,7 @@ mod tests {
         let kill_result = kill_process_tree(sh_pid);
         let _ = child.wait();
 
-        // SAFETY: libc::kill with sig=0 only probes liveness; no memory is touched.
+        // SAFETY: kill(pid, 0) only probes liveness.
         let alive = |pid: u32| unsafe { libc::kill(pid as i32, 0) == 0 };
         let mut both_dead = !alive(sh_pid) && !alive(sleep_pid);
         for _ in 0..100 {
@@ -1393,34 +2199,26 @@ mod tests {
             std::thread::sleep(Duration::from_millis(50));
             both_dead = !alive(sh_pid) && !alive(sleep_pid);
         }
-        // The orphaned descendant is a member of this test's process tree;
-        // make sure no stray sleeper survives even if the asserts fail.
-        // SAFETY: libc::kill is a direct kill(2) wrapper; no memory is touched.
+        // SAFETY: ensure no fixture process survives a failing assertion.
         let _ = unsafe { libc::kill(sleep_pid as i32, libc::SIGKILL) };
 
-        // SAFETY: holding PATH_LOCK; restoring the saved value.
+        // SAFETY: holding PATH_LOCK; restore the saved value.
         unsafe {
             match previous_path {
                 Some(value) => std::env::set_var("PATH", value),
                 None => std::env::remove_var("PATH"),
             }
         }
-        // Read before cleanup: removing the work dir deletes the marker with
-        // it, which would make the assertion below vacuously pass.
         let marker_content = std::fs::read_to_string(&marker).ok();
 
-        assert!(
-            kill_result.is_ok(),
-            "group kill must succeed for a live group: {kill_result:?}"
-        );
+        assert!(kill_result.is_ok(), "group kill failed: {kill_result:?}");
         assert!(
             both_dead,
             "group leader {sh_pid} and descendant {sleep_pid} must both die"
         );
         assert!(
             marker_content.is_none(),
-            "an external kill was spawned (argv log: {marker_content:?}); \
-             group kills must use kill(2) directly"
+            "an external kill was spawned: {marker_content:?}"
         );
 
         let _ = std::fs::remove_dir_all(&work);
@@ -1499,9 +2297,9 @@ mod tests {
     /// below the descendant's 5s natural lifetime, so a surviving
     /// descendant cannot pass the assertion by exiting on its own. Unix-only
     /// because std has no portable liveness probe; on Windows the in-flight
-    /// tree kill rides on `taskkill /T` and its outcome is reported through
-    /// the error message (real descendant-death pinning lands with the
-    /// Job-Object follow-up).
+    /// tree kill rides on the managed Job Object and its outcome is reported
+    /// through the error message (real descendant-death pinning there is
+    /// covered by the job-based fixtures above).
     #[cfg(unix)]
     fn assert_descendant_fixture_died(marker: &std::path::Path) {
         let pid: u32 = std::fs::read_to_string(marker.with_extension("pid"))
@@ -1553,39 +2351,11 @@ mod tests {
             error.contains("subprocess tree termination requested"),
             "{error}"
         );
-        // Windows: a burst-then-exit writer is usually observed reaped by the
-        // poll-loop probe (writes take milliseconds, the first poll is at
-        // 50 ms), so the futile taskkill walk is skipped and the vacuous
-        // "kill tree request failed: ... status 128" clause the walk used
-        // to produce stays gone (round-3 M2; first caught by this test's
-        // own first native CI run). The skip itself is pinned
-        // deterministically by
-        // `overflow_kill_notes_skip_claim_and_note_for_a_reaped_root` —
-        // this end-to-end fixture deliberately asserts nothing about the
-        // clause: the 50 ms poll is not synchronization with the child's
-        // exit, and a root that dies between the probe and the walk is a
-        // genuine production diagnostic (the request went out and failed),
-        // so rejecting the clause here would fail correct behavior on a
-        // legal ordering.
-    }
-
-    /// Deterministic pin of the reaped-root skip itself: with the root
-    /// already observed exited, the Windows overflow path reports neither
-    /// a termination claim nor a kill-failure clause — the request is not
-    /// made (the taskkill walk cannot start from a reaped pid, so no
-    /// process is touched here), and the message text carries no
-    /// tree-termination wording at all. Windows-only because the Unix arm
-    /// really attempts the group kill — its behavior is pinned end-to-end
-    /// by the overflow fixtures above.
-    #[cfg(windows)]
-    #[test]
-    fn overflow_kill_notes_skip_claim_and_note_for_a_reaped_root() {
-        let (claim, note) = overflow_kill_notes(true, 12345);
-        assert_eq!(
-            claim, "",
-            "a skipped request must not claim tree termination"
-        );
-        assert_eq!(note, "", "a skipped request cannot fail");
+        // Windows: the managed Job Object keeps orphaned descendants
+        // terminable even after the root was reaped, so the overflow paths
+        // always request termination through it — the claim in the message
+        // stays honest on both platforms (the job-based fixtures above pin
+        // the actual descendant death).
     }
 
     /// The core output-retention regression: a launcher that exits on time
@@ -1600,27 +2370,39 @@ mod tests {
         let _fixture_lock = lock_process_fixture();
         let temporary = tempfile::tempdir().unwrap();
         let marker = temporary.path().join("descendant-marker");
+        #[cfg(not(windows))]
         let running = marker.with_extension("running");
-        let finished = marker.with_extension("finished");
-        let mut command = output_fixture_command("descendant");
+        #[cfg(windows)]
+        let mut retention =
+            retention_fixture::Fixture::new(temporary, marker.clone(), Duration::from_secs(7));
+        let mut command = output_fixture_command(if cfg!(windows) {
+            "retained_launcher"
+        } else {
+            "descendant"
+        });
         command.env(OUTPUT_FIXTURE_MARKER_ENV, &marker);
         // Starting another copy of the large test binary can take several
-        // seconds on a cold Windows machine. Measure from the descendant's
-        // own running marker so startup time cannot masquerade as waiting
-        // for the inherited capture handles to close.
-        let (marker_sender, marker_receiver) = std::sync::mpsc::sync_channel(1);
-        let marker_waiter = std::thread::spawn(move || {
-            // The launcher's own handshake starts after ITS startup, so this
-            // waiter's deadline must be strictly larger or a slow start
-            // lands in the gap: the launcher succeeds, but the channel
-            // already holds a miss and the expect below fails spuriously.
-            let deadline = DESCENDANT_STARTUP_HANDSHAKE + Duration::from_secs(15);
-            let started = Instant::now();
-            while !running.exists() && started.elapsed() < deadline {
-                std::thread::sleep(Duration::from_millis(25));
-            }
-            let _ = marker_sender.send(running.exists().then(Instant::now));
-        });
+        // seconds on a cold Windows machine. Windows observes the running
+        // descendant and binds it before acknowledging launcher exit. The
+        // live-object assertion below independently rejects waiting for its
+        // capture handles to close; other platforms retain the marker probe.
+        #[cfg(not(windows))]
+        let (marker_receiver, marker_waiter) = {
+            let (marker_sender, marker_receiver) = std::sync::mpsc::sync_channel(1);
+            let marker_waiter = std::thread::spawn(move || {
+                // The launcher's own handshake starts after ITS startup, so this
+                // waiter's deadline must be strictly larger or a slow start
+                // lands in the gap: the launcher succeeds, but the channel
+                // already holds a miss and the expect below fails spuriously.
+                let deadline = DESCENDANT_STARTUP_HANDSHAKE + Duration::from_secs(15);
+                let started = Instant::now();
+                while !running.exists() && started.elapsed() < deadline {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                let _ = marker_sender.send(running.exists().then(Instant::now));
+            });
+            (marker_receiver, marker_waiter)
+        };
         // The outer launcher and the descendant are separate copies of the
         // large test binary. Give their explicit startup handshake enough
         // room (M3: 90s — the single budget covers both re-execs and the
@@ -1630,11 +2412,24 @@ mod tests {
         // Upper-bounds the waiter thread's remaining wait (its deadline is
         // launcher handshake + 15s, and the call itself gives the launcher
         // 90s), so the recv cannot expire before the thread reports.
+        #[cfg(not(windows))]
         let marker_seen_at = marker_receiver
             .recv_timeout(Duration::from_secs(20))
             .unwrap()
             .expect("descendant did not start before launcher exit");
+        #[cfg(not(windows))]
         marker_waiter.join().unwrap();
+        #[cfg(windows)]
+        let marker_seen_at = {
+            let observation = retention
+                .observe()
+                .expect("retention identity handoff failed");
+            assert!(
+                observation.alive,
+                "capture returned after the retained descendant exited"
+            );
+            observation.running_seen
+        };
 
         assert!(
             output.status.success(),
@@ -1645,14 +2440,22 @@ mod tests {
         );
         assert!(String::from_utf8_lossy(&output.stdout).contains("descendant-started"));
         assert!(marker_seen_at.elapsed() < Duration::from_secs(3));
-        let wait_started = Instant::now();
-        while !finished.exists() && wait_started.elapsed() < Duration::from_secs(7) {
-            std::thread::sleep(Duration::from_millis(50));
+        #[cfg(windows)]
+        retention
+            .finish()
+            .expect("descendant fixture did not exit naturally");
+        #[cfg(not(windows))]
+        {
+            let finished = marker.with_extension("finished");
+            let wait_started = Instant::now();
+            while !finished.exists() && wait_started.elapsed() < Duration::from_secs(7) {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            assert!(
+                finished.exists(),
+                "descendant fixture did not exit naturally"
+            );
         }
-        assert!(
-            finished.exists(),
-            "descendant fixture did not exit naturally"
-        );
         std::thread::sleep(Duration::from_millis(100));
     }
 
@@ -1673,11 +2476,27 @@ mod tests {
         let _fixture_lock = lock_process_fixture();
         let temporary = tempfile::tempdir().unwrap();
         let marker = temporary.path().join("writer-marker");
-        let mut command = output_fixture_command("writer_launcher");
+        #[cfg(windows)]
+        let mut retention =
+            retention_fixture::Fixture::new(temporary, marker.clone(), Duration::from_secs(8));
+        let mut command = output_fixture_command(if cfg!(windows) {
+            "retained_writer_launcher"
+        } else {
+            "writer_launcher"
+        });
         command.env(OUTPUT_FIXTURE_MARKER_ENV, &marker);
         // M3 budget: the launcher re-exec plus the descendant's up-to-20s
         // startup handshake all run inside the engine's single budget.
         let output = output_with_timeout_and_kill_tree(command, Duration::from_secs(90)).unwrap();
+
+        #[cfg(windows)]
+        assert!(
+            retention
+                .observe()
+                .expect("writer identity handoff failed")
+                .alive,
+            "capture returned after the retained writer exited"
+        );
 
         assert!(
             output.status.success(),
@@ -1694,16 +2513,23 @@ mod tests {
             stdout.contains("late-write"),
             "the writing descendant's lines must be captured: {stdout}"
         );
-        // Hygiene: the writer descendant exits on its own after ~5s.
-        let finished = marker.with_extension("finished");
-        let started = Instant::now();
-        while !finished.exists() && started.elapsed() < Duration::from_secs(8) {
-            std::thread::sleep(Duration::from_millis(50));
+        #[cfg(windows)]
+        retention
+            .finish()
+            .expect("writer descendant did not exit naturally");
+        #[cfg(not(windows))]
+        {
+            // The original non-Windows fixture exits on its own after ~5s.
+            let finished = marker.with_extension("finished");
+            let started = Instant::now();
+            while !finished.exists() && started.elapsed() < Duration::from_secs(8) {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            assert!(
+                finished.exists(),
+                "writer descendant did not exit naturally"
+            );
         }
-        assert!(
-            finished.exists(),
-            "writer descendant did not exit naturally"
-        );
         std::thread::sleep(Duration::from_millis(100));
     }
 
@@ -1787,25 +2613,6 @@ mod tests {
             CaptureReadback::Clipped(_) => panic!("capture unexpectedly clipped"),
             CaptureReadback::Failed(error) => panic!("capture readback failed: {error}"),
         }
-    }
-
-    /// kill_note_suffix is the platform-independent half of the tree-kill
-    /// error folding: empty on success, and a failure that names the request
-    /// (the capture-limit paths otherwise claim a termination that did not
-    /// happen). Pure function, so both branches run on every platform —
-    /// unlike the runtime-Windows taskkill branch it annotates.
-    #[test]
-    fn kill_note_suffix_is_empty_on_success_and_names_the_failure() {
-        assert_eq!(kill_note_suffix(Ok(())), "");
-        let note = kill_note_suffix(Err(std::io::Error::other("taskkill budget overrun")));
-        assert!(
-            note.starts_with("; kill tree request failed: "),
-            "the note must read as an appended failure clause, got: {note}"
-        );
-        assert!(
-            note.contains("taskkill budget overrun"),
-            "the note must carry the underlying error, got: {note}"
-        );
     }
 
     /// reap_note_suffix is the counterpart of kill_note_suffix: empty when
@@ -1945,5 +2752,24 @@ mod tests {
         assert_eq!(stdout.len(), MAX_CAPTURE_BYTES as usize);
         assert!(!stdout.ends_with(CAPTURE_TRUNCATED_MARKER));
         assert_eq!(stderr, b"");
+    }
+
+    /// kill_note_suffix is the platform-independent half of the tree-kill
+    /// error folding: empty on success, and a failure that names the request
+    /// (the capture-limit paths otherwise claim a termination that did not
+    /// happen). Pure function, so both branches run on every platform —
+    /// unlike the runtime-Windows taskkill branch it annotates.
+    #[test]
+    fn kill_note_suffix_is_empty_on_success_and_names_the_failure() {
+        assert_eq!(kill_note_suffix(Ok(())), "");
+        let note = kill_note_suffix(Err(std::io::Error::other("taskkill budget overrun")));
+        assert!(
+            note.starts_with("; kill tree request failed: "),
+            "the note must read as an appended failure clause, got: {note}"
+        );
+        assert!(
+            note.contains("taskkill budget overrun"),
+            "the note must carry the underlying error, got: {note}"
+        );
     }
 }

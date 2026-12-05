@@ -166,7 +166,9 @@ const displaySection = chatSource.slice(
   chatSource.indexOf('addSystemItem(concurrentTurn'),
 );
 assert.match(displaySection, /String\(err && err\.message \? err\.message : err \|\| ""\)/);
-assert.match(displaySection, /indexOf\("session_model_binding_stale"\) === 0/);
+// 合并后 tauri chat.js 取 A 形匹配（带冒号并解析 `<id>` 后缀，D2 MERGE-3WAY），
+// 容差正则兼收 B 形无冒号匹配。
+assert.match(displaySection, /indexOf\("session_model_binding_stale:?"\) === 0/);
 assert.ok(
   displaySection.indexOf('session_model_binding_stale') <
   displaySection.indexOf('redactRawError'),
@@ -197,8 +199,18 @@ vm.runInContext(`this.pinvouSharedtauriMain = () => this.__mainCluster || (this.
   state, BT_TABLE: { get value() { return BT_TABLE; } }, invoke: async () => null,
   notify: () => {}, addChatItem: () => {},
 }));`, desktopContext);
+// 合并后 tauri bridge.js 取官方 T4b lane 本体（fork-modifications §12，
+// zap_withdraw_window 钉住）：BT_TABLE 声明为 var、bt 叠加 uiDictionary 兜底，
+// 切片起点容差 const/var 两种形态，终点仍为 isDefaultChatTitle（切片内含
+// 官方 bt 本体）。
+const btTableStart = (() => {
+  const constForm = desktopBridgeSource.indexOf('const BT_TABLE = {');
+  if (constForm !== -1) return constForm;
+  return desktopBridgeSource.indexOf('var BT_TABLE = {');
+})();
+assert.notEqual(btTableStart, -1, 'BT_TABLE declaration must stay sliceable');
 vm.runInContext(desktopBridgeSource.slice(
-  desktopBridgeSource.indexOf('const BT_TABLE = {'),
+  btTableStart,
   desktopBridgeSource.indexOf('function isDefaultChatTitle'),
 ), desktopContext);
 vm.runInContext(`function displayDesktopError(err) { ${displaySection}\nreturn errorText; }`, desktopContext);

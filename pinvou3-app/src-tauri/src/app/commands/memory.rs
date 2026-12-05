@@ -36,7 +36,9 @@ pub struct MemoryOverviewState {
     pub work_context: Vec<crate::features::memory::WorkContextFile>,
     pub current_focus: Vec<crate::features::memory::TimedMemoryItem>,
     pub recent_activity: Vec<crate::features::memory::TimedMemoryItem>,
+    pub recent_work: Vec<crate::features::memory::RecentWorkItem>,
     pub pending: Vec<crate::features::memory::PendingMemoryItem>,
+    pub never: Vec<crate::features::memory::NeverMemoryItem>,
     pub runtime: Option<crate::features::memory::RuntimeMemorySnapshot>,
     pub snapshot_path: String,
     pub warnings: Vec<MemoryWarning>,
@@ -108,42 +110,13 @@ fn runtime_snapshot_best_effort(
 fn refresh_memory_runtime_best_effort(
     session_id: Option<String>,
     store: &SessionStore,
+    _app: &AppHandle,
 ) -> (
     Option<crate::features::memory::RuntimeMemorySnapshot>,
     Vec<MemoryWarning>,
 ) {
     let (runtime, warning) = runtime_snapshot_best_effort(resolve_session_id(session_id, store));
     (runtime, warning.into_iter().collect())
-}
-
-/// Shared tail of every memory write command: emit the write's
-/// `chat:memory_write` event (when one applies to the resolved session),
-/// refresh the runtime memory snapshot best-effort, and wrap the command
-/// value with the resulting runtime and warnings. `persistence_warnings`
-/// (store-level cleanup notes) are reported before the refresh's own
-/// warnings, matching the historical per-command ordering.
-fn finish_memory_write<T>(
-    app: &AppHandle,
-    session_id: Option<String>,
-    store: &SessionStore,
-    value: T,
-    event: Option<crate::features::memory::MemoryWriteEvent>,
-    persistence_warnings: Vec<MemoryWarning>,
-) -> Result<MemoryWriteState<T>, String> {
-    if let (Some(sid), Some(event)) = (
-        resolve_session_id(session_id.clone(), store),
-        event.as_ref(),
-    ) {
-        emit_memory_write_events(app, &sid, std::slice::from_ref(event));
-    }
-    let (runtime, refresh_warnings) = refresh_memory_runtime_best_effort(session_id, store);
-    let mut warnings = persistence_warnings;
-    warnings.extend(refresh_warnings);
-    Ok(MemoryWriteState {
-        value,
-        runtime,
-        warnings,
-    })
 }
 
 fn memory_warning(code: &str, source: &str, detail: impl Into<String>) -> MemoryWarning {
@@ -384,15 +357,64 @@ fn load_topic_memory_source<T: Default>(
 }
 
 #[tauri::command]
+pub async fn get_memory_profile(
+    session_id: Option<String>,
+    store: State<'_, SessionStore>,
+) -> Result<MemoryProfileState, String> {
+    let profile = crate::features::memory::load_profile().map_err(|e| {
+        crate::platform::paths::redact_storage_prefix(&format!("load profile: {e}"))
+    })?;
+    let (runtime, warnings) = match resolve_session_id(session_id, &store) {
+        Some(sid) => match crate::features::memory::runtime_snapshot(&sid) {
+            Ok(snapshot) => (Some(snapshot), Vec::new()),
+            Err(error) => (
+                None,
+                vec![memory_warning(
+                    "runtime_refresh_failed",
+                    "runtime",
+                    crate::platform::paths::redact_storage_prefix(&format!(
+                        "render runtime memory: {error}"
+                    )),
+                )],
+            ),
+        },
+        None => (None, Vec::new()),
+    };
+    Ok(MemoryProfileState {
+        profile,
+        runtime,
+        warnings,
+    })
+}
+
+#[tauri::command]
 pub async fn update_memory_profile(
     patch: crate::features::memory::ProfilePatch,
     session_id: Option<String>,
     store: State<'_, SessionStore>,
+    app: AppHandle,
 ) -> Result<MemoryProfileState, String> {
     let profile = crate::features::memory::update_profile(patch).map_err(|e| {
         crate::platform::paths::redact_storage_prefix(&format!("update profile: {e}"))
     })?;
-    let (runtime, warnings) = refresh_memory_runtime_best_effort(session_id, &store);
+    let (runtime, warnings) = refresh_memory_runtime_best_effort(session_id, &store, &app);
+    Ok(MemoryProfileState {
+        profile,
+        runtime,
+        warnings,
+    })
+}
+
+#[tauri::command]
+pub async fn clear_memory_profile(
+    session_id: Option<String>,
+    store: State<'_, SessionStore>,
+    app: AppHandle,
+) -> Result<MemoryProfileState, String> {
+    let profile = crate::features::memory::clear_profile().map_err(|e| {
+        crate::platform::paths::redact_storage_prefix(&format!("clear profile: {e}"))
+    })?;
+    let (runtime, warnings) = refresh_memory_runtime_best_effort(session_id, &store, &app);
     Ok(MemoryProfileState {
         profile,
         runtime,
@@ -509,11 +531,51 @@ pub async fn get_memory_overview(
         work_context,
         current_focus,
         recent_activity,
+        recent_work,
         pending,
+        never,
         runtime,
         snapshot_path,
         warnings,
         sources,
+    })
+}
+
+#[tauri::command]
+pub async fn list_pending_memory() -> Result<Vec<crate::features::memory::PendingMemoryItem>, String>
+{
+    crate::features::memory::load_pending_memory().map_err(|e| {
+        crate::platform::paths::redact_storage_prefix(&format!("load pending memory: {e}"))
+    })
+}
+
+#[tauri::command]
+pub async fn suggest_memory(
+    suggestion: crate::features::memory::MemorySuggestion,
+    session_id: Option<String>,
+    store: State<'_, SessionStore>,
+    app: AppHandle,
+) -> Result<MemoryWriteState<crate::features::memory::PendingMemoryItem>, String> {
+    let item = crate::features::memory::enqueue_memory_candidate(suggestion).map_err(|e| {
+        crate::platform::paths::redact_storage_prefix(&format!("suggest memory: {e}"))
+    })?;
+    if let Some(sid) = resolve_session_id(session_id.clone(), &store) {
+        emit_memory_write_events(
+            &app,
+            &sid,
+            &[crate::features::memory::MemoryWriteEvent {
+                kind: item.kind.clone(),
+                action: "pending".to_string(),
+                id: item.id.clone(),
+                text: item.content.clone(),
+            }],
+        );
+    }
+    let (runtime, warnings) = refresh_memory_runtime_best_effort(session_id, &store, &app);
+    Ok(MemoryWriteState {
+        value: item,
+        runtime,
+        warnings,
     })
 }
 
@@ -523,6 +585,7 @@ pub async fn get_memory_overview(
 /// here stays as a backstop.
 #[tauri::command]
 pub async fn organize_memory(
+    app: AppHandle,
     pool: State<'_, EnginePool>,
     store: State<'_, SessionStore>,
 ) -> Result<MemoryOrganizeState, String> {
@@ -569,7 +632,7 @@ pub async fn organize_memory(
                 crate::platform::paths::redact_storage_prefix(&format!("{e:#}")),
             )
         })?;
-    let (runtime, mut warnings) = refresh_memory_runtime_best_effort(None, &store);
+    let (runtime, mut warnings) = refresh_memory_runtime_best_effort(None, &store, &app);
     // If the best-effort pre-render already failed, do not let the snapshot
     // refresh retry (avoiding a duplicate same-code warning and a second
     // failed render); the snapshot is skipped as deferred.
@@ -606,7 +669,18 @@ pub async fn confirm_pending_memory(
     let event = crate::features::memory::confirm_pending_memory(&id).map_err(|e| {
         crate::platform::paths::redact_storage_prefix(&format!("confirm pending memory: {e}"))
     })?;
-    finish_memory_write(&app, session_id, &store, event.clone(), event, Vec::new())
+    if let (Some(sid), Some(event)) = (
+        resolve_session_id(session_id.clone(), &store),
+        event.as_ref(),
+    ) {
+        emit_memory_write_events(&app, &sid, std::slice::from_ref(event));
+    }
+    let (runtime, warnings) = refresh_memory_runtime_best_effort(session_id, &store, &app);
+    Ok(MemoryWriteState {
+        value: event,
+        runtime,
+        warnings,
+    })
 }
 
 #[tauri::command]
@@ -626,7 +700,18 @@ pub async fn ignore_pending_memory(
         crate::features::memory::PendingIgnoreOutcome::AlreadyDecided
         | crate::features::memory::PendingIgnoreOutcome::NotFound => None,
     };
-    finish_memory_write(&app, session_id, &store, event.clone(), event, Vec::new())
+    if let (Some(sid), Some(event)) = (
+        resolve_session_id(session_id.clone(), &store),
+        event.as_ref(),
+    ) {
+        emit_memory_write_events(&app, &sid, std::slice::from_ref(event));
+    }
+    let (runtime, warnings) = refresh_memory_runtime_best_effort(session_id, &store, &app);
+    Ok(MemoryWriteState {
+        value: event,
+        runtime,
+        warnings,
+    })
 }
 
 #[tauri::command]
@@ -640,7 +725,88 @@ pub async fn never_pending_memory(
     let event = crate::features::memory::never_pending_memory(&id, reason).map_err(|e| {
         crate::platform::paths::redact_storage_prefix(&format!("never pending memory: {e}"))
     })?;
-    finish_memory_write(&app, session_id, &store, event.clone(), event, Vec::new())
+    if let (Some(sid), Some(event)) = (
+        resolve_session_id(session_id.clone(), &store),
+        event.as_ref(),
+    ) {
+        emit_memory_write_events(&app, &sid, std::slice::from_ref(event));
+    }
+    let (runtime, warnings) = refresh_memory_runtime_best_effort(session_id, &store, &app);
+    Ok(MemoryWriteState {
+        value: event,
+        runtime,
+        warnings,
+    })
+}
+
+#[tauri::command]
+pub async fn list_recent_work_memory()
+-> Result<Vec<crate::features::memory::RecentWorkItem>, String> {
+    crate::features::memory::load_recent_work().map_err(|e| {
+        crate::platform::paths::redact_storage_prefix(&format!("load recent work memory: {e}"))
+    })
+}
+
+#[tauri::command]
+pub async fn upsert_recent_work_memory(
+    patch: crate::features::memory::RecentWorkPatch,
+    session_id: Option<String>,
+    store: State<'_, SessionStore>,
+    app: AppHandle,
+) -> Result<MemoryWriteState<crate::features::memory::RecentWorkItem>, String> {
+    let item = crate::features::memory::upsert_recent_work(patch).map_err(|e| {
+        crate::platform::paths::redact_storage_prefix(&format!("upsert recent work: {e}"))
+    })?;
+    if let Some(sid) = resolve_session_id(session_id.clone(), &store) {
+        emit_memory_write_events(
+            &app,
+            &sid,
+            &[crate::features::memory::MemoryWriteEvent {
+                kind: "recent_work".to_string(),
+                action: "remembered".to_string(),
+                id: item.id.clone(),
+                text: item.title.clone(),
+            }],
+        );
+    }
+    let (runtime, warnings) = refresh_memory_runtime_best_effort(session_id, &store, &app);
+    Ok(MemoryWriteState {
+        value: item,
+        runtime,
+        warnings,
+    })
+}
+
+#[tauri::command]
+pub async fn archive_recent_work_memory(
+    id: String,
+    session_id: Option<String>,
+    store: State<'_, SessionStore>,
+    app: AppHandle,
+) -> Result<MemoryWriteState<bool>, String> {
+    let changed = crate::features::memory::archive_recent_work(&id).map_err(|e| {
+        crate::platform::paths::redact_storage_prefix(&format!("archive recent work: {e}"))
+    })?;
+    if changed {
+        if let Some(sid) = resolve_session_id(session_id.clone(), &store) {
+            emit_memory_write_events(
+                &app,
+                &sid,
+                &[crate::features::memory::MemoryWriteEvent {
+                    kind: "recent_work".to_string(),
+                    action: "archived".to_string(),
+                    id,
+                    text: "近期工作已归档".to_string(),
+                }],
+            );
+        }
+    }
+    let (runtime, warnings) = refresh_memory_runtime_best_effort(session_id, &store, &app);
+    Ok(MemoryWriteState {
+        value: changed,
+        runtime,
+        warnings,
+    })
 }
 
 #[tauri::command]
@@ -653,13 +819,26 @@ pub async fn delete_memory_preference(
     let changed = crate::features::memory::delete_preference(&id).map_err(|e| {
         crate::platform::paths::redact_storage_prefix(&format!("delete preference: {e}"))
     })?;
-    let event = changed.then(|| crate::features::memory::MemoryWriteEvent {
-        kind: "preference".to_string(),
-        action: "deleted".to_string(),
-        id,
-        text: "偏好已删除".to_string(),
-    });
-    finish_memory_write(&app, session_id, &store, changed, event, Vec::new())
+    if changed {
+        if let Some(sid) = resolve_session_id(session_id.clone(), &store) {
+            emit_memory_write_events(
+                &app,
+                &sid,
+                &[crate::features::memory::MemoryWriteEvent {
+                    kind: "preference".to_string(),
+                    action: "deleted".to_string(),
+                    id,
+                    text: "偏好已删除".to_string(),
+                }],
+            );
+        }
+    }
+    let (runtime, warnings) = refresh_memory_runtime_best_effort(session_id, &store, &app);
+    Ok(MemoryWriteState {
+        value: changed,
+        runtime,
+        warnings,
+    })
 }
 
 #[tauri::command]
@@ -684,15 +863,28 @@ pub async fn update_memory_preference(
         }
         mutation.value
     });
-    let event = item
-        .as_ref()
-        .map(|item| crate::features::memory::MemoryWriteEvent {
-            kind: "preference".to_string(),
-            action: "remembered".to_string(),
-            id: item.id.clone(),
-            text: item.text.clone(),
-        });
-    finish_memory_write(&app, session_id, &store, item, event, persistence_warnings)
+    if let (Some(sid), Some(item)) = (
+        resolve_session_id(session_id.clone(), &store),
+        item.as_ref(),
+    ) {
+        emit_memory_write_events(
+            &app,
+            &sid,
+            &[crate::features::memory::MemoryWriteEvent {
+                kind: "preference".to_string(),
+                action: "remembered".to_string(),
+                id: item.id.clone(),
+                text: item.text.clone(),
+            }],
+        );
+    }
+    let (runtime, mut warnings) = refresh_memory_runtime_best_effort(session_id, &store, &app);
+    persistence_warnings.append(&mut warnings);
+    Ok(MemoryWriteState {
+        value: item,
+        runtime,
+        warnings: persistence_warnings,
+    })
 }
 
 #[tauri::command]
@@ -717,15 +909,28 @@ pub async fn update_work_context_memory(
         }
         mutation.value
     });
-    let event = item
-        .as_ref()
-        .map(|item| crate::features::memory::MemoryWriteEvent {
-            kind: "work_context".to_string(),
-            action: "remembered".to_string(),
-            id: item.id.clone(),
-            text: item.text.clone(),
-        });
-    finish_memory_write(&app, session_id, &store, item, event, persistence_warnings)
+    if let (Some(sid), Some(item)) = (
+        resolve_session_id(session_id.clone(), &store),
+        item.as_ref(),
+    ) {
+        emit_memory_write_events(
+            &app,
+            &sid,
+            &[crate::features::memory::MemoryWriteEvent {
+                kind: "work_context".to_string(),
+                action: "remembered".to_string(),
+                id: item.id.clone(),
+                text: item.text.clone(),
+            }],
+        );
+    }
+    let (runtime, mut warnings) = refresh_memory_runtime_best_effort(session_id, &store, &app);
+    persistence_warnings.append(&mut warnings);
+    Ok(MemoryWriteState {
+        value: item,
+        runtime,
+        warnings: persistence_warnings,
+    })
 }
 
 #[tauri::command]
@@ -738,13 +943,26 @@ pub async fn delete_work_context_memory(
     let changed = crate::features::memory::delete_work_context(&id).map_err(|e| {
         crate::platform::paths::redact_storage_prefix(&format!("delete work context: {e}"))
     })?;
-    let event = changed.then(|| crate::features::memory::MemoryWriteEvent {
-        kind: "work_context".to_string(),
-        action: "deleted".to_string(),
-        id,
-        text: "工作背景已删除".to_string(),
-    });
-    finish_memory_write(&app, session_id, &store, changed, event, Vec::new())
+    if changed {
+        if let Some(sid) = resolve_session_id(session_id.clone(), &store) {
+            emit_memory_write_events(
+                &app,
+                &sid,
+                &[crate::features::memory::MemoryWriteEvent {
+                    kind: "work_context".to_string(),
+                    action: "deleted".to_string(),
+                    id,
+                    text: "工作背景已删除".to_string(),
+                }],
+            );
+        }
+    }
+    let (runtime, warnings) = refresh_memory_runtime_best_effort(session_id, &store, &app);
+    Ok(MemoryWriteState {
+        value: changed,
+        runtime,
+        warnings,
+    })
 }
 
 #[tauri::command]
@@ -759,15 +977,27 @@ pub async fn update_timed_memory(
     let item = crate::features::memory::update_timed_memory(&kind, &id, patch).map_err(|e| {
         crate::platform::paths::redact_storage_prefix(&format!("update timed memory: {e}"))
     })?;
-    let event = item
-        .as_ref()
-        .map(|item| crate::features::memory::MemoryWriteEvent {
-            kind: item.kind.clone(),
-            action: "remembered".to_string(),
-            id: item.id.clone(),
-            text: item.text.clone(),
-        });
-    finish_memory_write(&app, session_id, &store, item, event, Vec::new())
+    if let (Some(sid), Some(item)) = (
+        resolve_session_id(session_id.clone(), &store),
+        item.as_ref(),
+    ) {
+        emit_memory_write_events(
+            &app,
+            &sid,
+            &[crate::features::memory::MemoryWriteEvent {
+                kind: item.kind.clone(),
+                action: "remembered".to_string(),
+                id: item.id.clone(),
+                text: item.text.clone(),
+            }],
+        );
+    }
+    let (runtime, warnings) = refresh_memory_runtime_best_effort(session_id, &store, &app);
+    Ok(MemoryWriteState {
+        value: item,
+        runtime,
+        warnings,
+    })
 }
 
 #[tauri::command]
@@ -781,13 +1011,26 @@ pub async fn delete_timed_memory(
     let changed = crate::features::memory::delete_timed_memory(&kind, &id).map_err(|e| {
         crate::platform::paths::redact_storage_prefix(&format!("delete timed memory: {e}"))
     })?;
-    let event = changed.then(|| crate::features::memory::MemoryWriteEvent {
-        kind,
-        action: "deleted".to_string(),
-        id,
-        text: "记忆已删除".to_string(),
-    });
-    finish_memory_write(&app, session_id, &store, changed, event, Vec::new())
+    if changed {
+        if let Some(sid) = resolve_session_id(session_id.clone(), &store) {
+            emit_memory_write_events(
+                &app,
+                &sid,
+                &[crate::features::memory::MemoryWriteEvent {
+                    kind,
+                    action: "deleted".to_string(),
+                    id,
+                    text: "记忆已删除".to_string(),
+                }],
+            );
+        }
+    }
+    let (runtime, warnings) = refresh_memory_runtime_best_effort(session_id, &store, &app);
+    Ok(MemoryWriteState {
+        value: changed,
+        runtime,
+        warnings,
+    })
 }
 
 /// Optimistic concurrency guard for `edit_last_turn`: rejects the edit when
@@ -819,6 +1062,18 @@ fn ensure_transcript_revision_current(
         return Err("session_revision_conflict".into());
     }
     Ok(())
+}
+
+/// 编辑重发后新消息在会话记录里的下标:引擎 `EditLastTurn` 砍掉「最后一条
+/// 可编辑的用户消息」及其之后的内容,在原位置重发。口径直接取底座的
+/// `edit_last_turn_target`——与引擎实际落点同源,这里不另写一套识别规则
+/// (末尾挂着 tool_result 载体时,裸按 role 扫描会切错位置)。最新一条用户
+/// 消息不可编辑(纯图片)或没有用户消息时为 None:引擎会拒掉这次编辑。
+fn edited_turn_message_index(messages: &[deepseek_tui::models::Message]) -> Option<usize> {
+    match deepseek_tui::edit_last_turn_target(messages) {
+        deepseek_tui::EditLastTurnTarget::Editable(index) => Some(index),
+        _ => None,
+    }
 }
 
 /// Edits/resends the last user message of a turn.
@@ -860,11 +1115,36 @@ pub async fn edit_last_turn(
     // base re-asserts the route quotas the host declared, and does not fall back to
     // directory guessing. The swarm contract lives in spawn-level instructions, so
     // no reminder content needs to be (or should be) re-assembled here.
-    let display_message = user_display_message(new_message.clone());
-
     // Scheduled sessions skip ensure_chat_session: like a steer, EnginePool
     // gates the turn on scheduled_profile; session commands refuse.
-    crate::features::assistant::timing::start_turn(&sid);
+    // timing 登记放在构造展示消息之前:`user_display_message(..)` 到
+    // `edit_last_turn_reserved(..)` 之间是一段被源码形状钉守着的窗口(编辑后的
+    // 原文逐字直达引擎),不要再往里插语句。
+    // 待替换标志随登记一次发布(2026-11-27 review 指控 5):编辑重发的锚点指向
+    // 「将被替换的旧消息」,替换内容要等引擎 admission 落盘后才进会话记录,期间
+    // 冷加载读取方的内容快照仍是旧问题——注册条目在 user_start 行落盘前就带上
+    // 标志,读到行就一定读到标志,不留给「先登记、后补标志」的读取窗口。标志
+    // 的清除不在本命令:替换内容由本轮自己的快照保存落盘,`emit_transcript_committed`
+    // 随提交发布经 `clear_admitted_anchor_pending_replacement` 统一清除
+    // (见下方 Ok 臂后的说明与 timing.rs 同名函数);收口时标志仍未清除(替换
+    // 被拒/失败,从未确认保存)则随 assistant_done 持久化,重载后该记录继续
+    // 按不可配对处理,旧问答的成功状态不被失败终态覆盖。
+    let timing_turn_id = super::sessions::start_turn_anchored_async(
+        store.inner().clone(),
+        sid.clone(),
+        edited_turn_message_index,
+        true,
+    )
+    .await;
+    // 预约 epoch 冻结在 reserve 时刻(reserve 在登记之前,见上方 reserve_turn
+    // 早退),紧跟登记绑定、不跨 await:未提交认领按同一 epoch 精确收口本条目
+    // (2026-11-26 review 指控 3,与 chat.rs 同一口径)。
+    crate::features::assistant::timing::bind_turn_epoch(
+        &sid,
+        &timing_turn_id,
+        reservation.generation(),
+    );
+    let display_message = user_display_message(new_message.clone());
     if let Err(error) = pool
         .edit_last_turn_reserved(&sid, new_message, display_message, reservation)
         .await
@@ -881,9 +1161,19 @@ pub async fn edit_last_turn(
         // strictly-safer direction and the round-27 wording above no longer
         // claims otherwise.)
         let folded = crate::platform::paths::redact_storage_prefix(&format!("{error:#}"));
-        crate::features::assistant::timing::finish_turn(&sid, "send_error", Some(&folded));
+        crate::features::assistant::timing::finish_turn_by_id(
+            &sid,
+            &timing_turn_id,
+            "send_error",
+            Some(&folded),
+        );
         return Err(format!("edit_last_turn: {folded}"));
     }
+    // 待替换标志的清除不在 Ok 臂:替换内容要等本轮自己的快照保存发布才落盘
+    // (首个 delta / 终态回退),那之后 `emit_transcript_committed` 会经
+    // `clear_admitted_anchor_pending_replacement` 按「已 admitted」条件统一
+    // 清除——此处引擎可能尚未保存任何快照,提前清除会让冷加载读取方在
+    // 替换落盘前按锚点把旧问题套上新轮次的 running 状态。
     Ok(())
 }
 
@@ -930,11 +1220,13 @@ mod tests {
             );
         // Round-27 review M3: the fold must precede the fan-out and both egresses
         // must share the same folded binding — a mutation returning the timeline side
-        // (finish_turn) to raw `{error:#}`, or fanning out before the fold, turns
-        // either order assertion red.
+        // (finish_turn_by_id) to raw `{error:#}`, or fanning out before the fold,
+        // turns either order assertion red. The egress must stay id-scoped: a
+        // session-keyed finish_turn would close a newer turn registered after this
+        // reservation was claimed away.
         let finish_turn_at = tail
-            .find("finish_turn(")
-            .expect("the send_error timeline egress must stay");
+            .find("finish_turn_by_id(")
+            .expect("the send_error timeline egress must stay id-scoped");
         let folded_use_at = tail
             .find("Some(&folded)")
             .expect("the timeline egress must consume the shared folded text");
@@ -961,7 +1253,77 @@ mod tests {
         );
     }
     use super::*;
-    use deepseek_tui::models::{ContentBlock, Message};
+    use deepseek_tui::models::ContentBlock;
+
+    #[test]
+    fn overview_source_status_distinguishes_empty_from_unavailable() {
+        let mut warnings = Vec::new();
+        let mut sources = BTreeMap::new();
+        let empty: Vec<String> =
+            load_memory_source("preferences", Ok(Vec::new()), &mut warnings, &mut sources);
+        assert!(empty.is_empty());
+        assert!(warnings.is_empty());
+        assert!(sources["preferences"].available);
+
+        let unavailable: Vec<String> = load_memory_source(
+            "pending",
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "locked",
+            )),
+            &mut warnings,
+            &mut sources,
+        );
+        assert!(unavailable.is_empty());
+        assert!(!sources["pending"].available);
+        assert_eq!(
+            sources["pending"].code.as_deref(),
+            Some("memory_source_unavailable")
+        );
+        assert_eq!(warnings[0].code, "memory_source_unavailable");
+        assert_eq!(warnings[0].source, "pending");
+
+        let pending: Vec<String> = load_topic_memory_source(
+            "preferences",
+            Ok(crate::features::memory::TopicRead {
+                value: vec!["new".to_string()],
+                cleanup_warning: Some("old topic file is occupied".to_string()),
+            }),
+            &mut warnings,
+            &mut sources,
+        );
+        assert_eq!(pending, ["new"]);
+        assert!(sources["preferences"].available);
+        assert_eq!(
+            sources["preferences"].code.as_deref(),
+            Some("memory_topic_cleanup_required")
+        );
+        assert!(warnings.iter().any(|warning| {
+            warning.code == "memory_topic_cleanup_required" && warning.source == "preferences"
+        }));
+    }
+
+    #[test]
+    fn warnings_are_serialized_as_stable_codes() {
+        let warning = memory_warning(
+            "runtime_refresh_failed",
+            "runtime",
+            "runtime cache is occupied",
+        );
+        let value = serde_json::to_value(warning).unwrap();
+        assert_eq!(value["code"], "runtime_refresh_failed");
+        assert_eq!(value["source"], "runtime");
+        assert!(value["detail"].as_str().unwrap().contains("occupied"));
+
+        let cleanup = serde_json::to_value(memory_warning(
+            "memory_topic_cleanup_required",
+            "preferences",
+            "old topic file is occupied",
+        ))
+        .unwrap();
+        assert_eq!(cleanup["code"], "memory_topic_cleanup_required");
+        assert_eq!(cleanup["source"], "preferences");
+    }
 
     #[test]
     fn whitespace_home_folds_before_the_secret_scan_so_no_fragment_leaks() {
@@ -1047,7 +1409,6 @@ mod tests {
             "the plain-home fold must survive the secret scan intact, got: {folded}"
         );
     }
-
     fn revision_message(role: &str, text: &str) -> Message {
         Message {
             role: role.into(),
@@ -1137,6 +1498,10 @@ mod tests {
         });
     }
 
+    /// 命令级警告/详情文本必须过 `redact_storage_prefix`。`load_memory_source`
+    /// 有直接的 io::Result 注入缝,内容级钉住(error 的 Display 内嵌存储根
+    /// 绝对路径时,出站 detail 折叠为 ~/.pinvou3 前缀);其余同型 format! 接线
+    /// 无天然注入缝,按 source-contract 钉住函数体(删除任一处接线即红)。
     #[test]
     fn memory_warning_details_fold_the_storage_prefix() {
         // Round-9 review minor: the command-level warning/detail texts at four sites
@@ -1197,76 +1562,6 @@ mod tests {
                 "{fn_name} must fold warning details through redact_storage_prefix"
             );
         }
-    }
-
-    #[test]
-    fn overview_source_status_distinguishes_empty_from_unavailable() {
-        let mut warnings = Vec::new();
-        let mut sources = BTreeMap::new();
-        let empty: Vec<String> =
-            load_memory_source("preferences", Ok(Vec::new()), &mut warnings, &mut sources);
-        assert!(empty.is_empty());
-        assert!(warnings.is_empty());
-        assert!(sources["preferences"].available);
-
-        let unavailable: Vec<String> = load_memory_source(
-            "pending",
-            Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "locked",
-            )),
-            &mut warnings,
-            &mut sources,
-        );
-        assert!(unavailable.is_empty());
-        assert!(!sources["pending"].available);
-        assert_eq!(
-            sources["pending"].code.as_deref(),
-            Some("memory_source_unavailable")
-        );
-        assert_eq!(warnings[0].code, "memory_source_unavailable");
-        assert_eq!(warnings[0].source, "pending");
-
-        let pending: Vec<String> = load_topic_memory_source(
-            "preferences",
-            Ok(crate::features::memory::TopicRead {
-                value: vec!["new".to_string()],
-                cleanup_warning: Some("old topic file is occupied".to_string()),
-            }),
-            &mut warnings,
-            &mut sources,
-        );
-        assert_eq!(pending, ["new"]);
-        assert!(sources["preferences"].available);
-        assert_eq!(
-            sources["preferences"].code.as_deref(),
-            Some("memory_topic_cleanup_required")
-        );
-        assert!(warnings.iter().any(|warning| {
-            warning.code == "memory_topic_cleanup_required" && warning.source == "preferences"
-        }));
-    }
-
-    #[test]
-    fn warnings_are_serialized_as_stable_codes() {
-        let warning = memory_warning(
-            "runtime_refresh_failed",
-            "runtime",
-            "runtime cache is occupied",
-        );
-        let value = serde_json::to_value(warning).unwrap();
-        assert_eq!(value["code"], "runtime_refresh_failed");
-        assert_eq!(value["source"], "runtime");
-        assert!(value["detail"].as_str().unwrap().contains("occupied"));
-
-        let cleanup = serde_json::to_value(memory_warning(
-            "memory_topic_cleanup_required",
-            "preferences",
-            "old topic file is occupied",
-        ))
-        .unwrap();
-        assert_eq!(cleanup["code"], "memory_topic_cleanup_required");
-        assert_eq!(cleanup["source"], "preferences");
     }
 
     /// Round-11 review minor (shape-agnostic pin): memory commands are all
@@ -1353,6 +1648,13 @@ mod tests {
         }
     }
 
+    /// memory 的 Web 可达命令(与 access-policy 白名单对齐)的 `Err<String>`
+    /// 会原样过 relay——错误拼接必须经共享的 `redact_storage_prefix` 折叠
+    /// 存储根前缀。唯一例外是 `reserve edit_last_turn`:原始链按既定策略只进
+    /// 桌面日志,Web 侧由稳定码折叠。逐 web 可达臂断言;桌面专属命令
+    /// (load/clear profile、load pending、suggest、recent work 家族)不在
+    /// Web 策略内,保持原始链(回流范围之外的 Official 既有形状)。
+
     #[test]
     fn web_visible_memory_errors_fold_the_storage_prefix() {
         // Scan only the production half: include_str includes the test module itself, and assertion literals would pollute the count.
@@ -1417,6 +1719,68 @@ mod tests {
             "every web-visible memory error arm must fold the storage prefix via \
              redact_storage_prefix; the allowed exceptions are the deliberately-raw \
              edit_last_turn reservation chain and its revision-guard log arms"
+        );
+        const WEB_VISIBLE_ARM_MARKERS: &[&str] = &[
+            "update profile: ",
+            "confirm pending memory: ",
+            "ignore pending memory: ",
+            "never pending memory: ",
+            "delete preference: ",
+            "update preference: ",
+            "update work context: ",
+            "delete work context: ",
+            "update timed memory: ",
+            "delete timed memory: ",
+        ];
+        for marker in WEB_VISIBLE_ARM_MARKERS {
+            let literal = format!("\"{marker}");
+            let positions: Vec<_> = production.match_indices(&literal).collect();
+            assert!(
+                !positions.is_empty(),
+                "web-visible arm {marker:?} must exist"
+            );
+            for (pos, _) in positions {
+                // Retain the complete error and both closing calls required by
+                // main, allowing only whitespace around the call boundaries.
+                let error_literal = format!("\"{marker}{{e}}\"");
+                assert!(
+                    production[pos..].starts_with(&error_literal),
+                    "the web-visible arm {marker:?} must retain its complete error text"
+                );
+                let call_end: String = production[pos + error_literal.len()..]
+                    .chars()
+                    .filter(|ch| !ch.is_whitespace())
+                    .take(2)
+                    .collect();
+                assert_eq!(
+                    call_end, "))",
+                    "the web-visible arm {marker:?} must close its format and redaction calls"
+                );
+                // The wrapper precedes its format string; a forward-sized
+                // window can miss it or accept an unrelated later wrapper.
+                // Check every arm's immediate call prefix, ignoring only the
+                // whitespace before the string so rustfmt cannot move the gate.
+                let prefix = production[..pos]
+                    .rsplit_once("redact_storage_prefix")
+                    .map(|(_, suffix)| suffix.split_whitespace().collect::<String>())
+                    .unwrap_or_default();
+                assert_eq!(
+                    prefix, "(&format!(",
+                    "the web-visible memory error arm {marker:?} must fold its own \
+                     storage prefix via redact_storage_prefix"
+                );
+            }
+        }
+        // `reserve edit_last_turn` 原始链按既定策略保持(桌面日志 only)。
+        assert!(production.contains("reserve edit_last_turn: {e:#}"));
+        // edit_last_turn 的 send 失败臂必须折叠(错误文本出站)。
+        let edit_pos = production
+            .find("pub async fn edit_last_turn(")
+            .expect("edit_last_turn must exist");
+        let edit_body = &production[edit_pos..(edit_pos + 6000).min(production.len())];
+        assert!(
+            edit_body.contains("redact_storage_prefix(&format!("),
+            "edit_last_turn's send-failure error text must fold the storage prefix"
         );
     }
 
@@ -1524,6 +1888,69 @@ mod tests {
                     "the runtime prompt path must ride the payload redacted: {serialized}"
                 );
             },
+        );
+    }
+
+    /// 编辑重发的锚点与引擎 EditLastTurn 的落点同源:tool_result 载体虽然也是
+    /// role=user,但不构成可编辑的用户提问;最新一条用户消息不可编辑(纯图片)
+    /// 或没有用户消息时不给锚点(引擎会拒掉这次编辑)。
+    #[test]
+    fn edited_turn_message_index_follows_the_engine_edit_target() {
+        use deepseek_tui::models::{ImageUrlContent, Message, Role};
+
+        fn text(role: Role, text: &str) -> Message {
+            Message {
+                role,
+                content: vec![ContentBlock::Text {
+                    text: text.to_string(),
+                    cache_control: None,
+                }],
+            }
+        }
+
+        assert_eq!(edited_turn_message_index(&[]), None, "no user turn to edit");
+
+        let tool_result = Message {
+            role: Role::User,
+            content: vec![ContentBlock::ToolResult {
+                tool_use_id: "tool-1".into(),
+                content: "result".into(),
+                is_error: None,
+                content_blocks: None,
+            }],
+        };
+        assert_eq!(
+            edited_turn_message_index(&[
+                text(Role::User, "first"),
+                text(Role::Assistant, "answer"),
+                tool_result,
+            ]),
+            Some(0),
+            "a trailing tool_result carrier is not the edit target"
+        );
+        assert_eq!(
+            edited_turn_message_index(&[
+                text(Role::User, "first"),
+                text(Role::Assistant, "answer"),
+                text(Role::User, "second"),
+                text(Role::Assistant, "answer"),
+            ]),
+            Some(2),
+            "the edited message replaces the latest user turn in place"
+        );
+
+        let image_only = Message {
+            role: Role::User,
+            content: vec![ContentBlock::ImageUrl {
+                image_url: ImageUrlContent {
+                    url: "file:///tmp/shot.png".into(),
+                },
+            }],
+        };
+        assert_eq!(
+            edited_turn_message_index(&[text(Role::User, "first"), image_only]),
+            None,
+            "an image-only latest turn is not editable: no anchor"
         );
     }
 }

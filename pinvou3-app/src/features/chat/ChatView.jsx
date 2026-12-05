@@ -23,7 +23,7 @@ import { ComposerModelSelector, ComposerToolMenu } from '../settings/composer-sh
 import { ComposerPopover, POPOVER_SURFACE, useOutsidePointerClose } from '../../components/ComposerPopover.jsx';
 import { PinvouLogo } from '../../components/PinvouLogo.jsx';
 import { ViewErrorBoundary } from '../../shared/ViewErrorBoundary.jsx';
-import { ArtifactCard, localizeTool, tsToolsData, tsToolWelcomeData } from '../tools/tool-common.jsx';
+import { ArtifactCard } from '../tools/tool-common.jsx';
 import { RightDockPanel, useRightDockOcclusion } from '../../components/layout/RightDock.jsx';
 import { CarefulBlockedCard, PlanCard, PlanStuckCard, ToolCard, UserInputCard } from '../tools/tool-renderers.jsx';
 import { cardBtnCls } from '../../shared/card-buttons.mjs';
@@ -181,6 +181,7 @@ import {
 import { SceneCardGrid, TemplateCardGrid } from './scene-cards.jsx';
 import { createDesignChange, createDesignChangeScopeKey, reduceScopedDesignChanges, sameDesignChange, uniqueDesignChanges } from './design-changes.js';
 import { createVisualPosterMessageMeta, shouldUseVisualPosterScene } from './visual-poster-scene.js';
+import { markSceneComposerBody } from '../../shared/scene-attachment-prompt-copy.js';
 import {
   createDataVisualizationMessageMeta,
   createDocumentWritingMessageMeta,
@@ -241,6 +242,7 @@ import {
   voiceAsrProgressPercent,
 } from '../voice-composer/voice-ui-policy.mjs';
 import { useComposerVoiceInput } from '../voice-composer/useComposerVoiceInput.js';
+import ToolWelcomeCard from '../tools/ToolWelcomeCard.jsx';
 
 const MULTI_AGENT_ENABLED = can('multiAgent');
 
@@ -271,6 +273,17 @@ const manualCompactAdmissionStore = { map: {} };
 // Shift+Enter still inserts a newline; Enter during IME composition confirms the candidate text
 // and must not also trigger submit — otherwise one Enter both commits and sends. Matches PetWindow.
 const isPlainEnter = (e) => e.key === 'Enter' && !e.shiftKey && !isImeComposing(e);
+
+// Presentation for the canonical scene registry (scene-registry.js owns the
+// key order and the lane tags); this table only adds the UI label key + icon.
+const SCENE_TAB_PRESENTATION = {
+  [PERSONAL_WORKBENCH_SCENE_KEY]: { labelKey: 'personalWorkbench', Icon: Briefcase },
+  [DOCUMENT_WRITING_SCENE_KEY]: { labelKey: 'documentWriting', Icon: FileText },
+  [POSTER_SCENE_KEY]: { labelKey: 'poster', Icon: ImageIcon },
+  [DATA_VISUALIZATION_SCENE_KEY]: { labelKey: 'dataVisualization', Icon: BarChart2 },
+  [PPT_DESIGN_SCENE_KEY]: { labelKey: 'pptDesign', Icon: Presentation },
+};
+const SCENE_TABS = PINVOU_SCENE_KEYS.map((key) => ({ key, ...SCENE_TAB_PRESENTATION[key] }));
 
 // Chips that survive a truly-accepted send: exactly the refs the send
 // serialized are consumed; chips picked during the send await were never sent
@@ -482,17 +495,6 @@ const recordSendMaterialization = (draftKey, meta) => {
   if (carried.length) stashSessionMentionDraft(draftKey, []);
 };
 
-// Presentation for the canonical scene registry (scene-registry.js owns the
-// key order and the lane tags); this table only adds the UI label key + icon.
-const SCENE_TAB_PRESENTATION = {
-  [PERSONAL_WORKBENCH_SCENE_KEY]: { labelKey: 'personalWorkbench', Icon: Briefcase },
-  [DOCUMENT_WRITING_SCENE_KEY]: { labelKey: 'documentWriting', Icon: FileText },
-  [POSTER_SCENE_KEY]: { labelKey: 'poster', Icon: ImageIcon },
-  [DATA_VISUALIZATION_SCENE_KEY]: { labelKey: 'dataVisualization', Icon: BarChart2 },
-  [PPT_DESIGN_SCENE_KEY]: { labelKey: 'pptDesign', Icon: Presentation },
-};
-const SCENE_TABS = PINVOU_SCENE_KEYS.map((key) => ({ key, ...SCENE_TAB_PRESENTATION[key] }));
-
 // legacy assistant 气泡由 item.text 现算 markdown(懒语言注册后恢复高亮所必需),
 // 但 ChatBubble 未 memo 化:输入框每个按键、流式每个 delta、秒级 tick 都会全量
 // 重渲染,长会话下每次全量重跑 marked+DOMPurify。content-visibility(#275)只省
@@ -565,76 +567,6 @@ const openChatExternalUrl = (url) => {
   invokeTauri('open_user_external_url', { url }).catch(() => {});
 };
 
-const ToolWelcomeCard = ({ toolId, t, onSend }) => {
-      const [hovered, setHovered] = useState(null);
-      // 组合包化的本地能力(pptx)已无商店连接器卡,欢迎卡数据回退 tsToolWelcomeData
-      const tool = localizeTool(tsToolsData.find(item => item.backendId === toolId) || tsToolWelcomeData.find(item => item.backendId === toolId), t);
-      if (!tool || !tool.welcomeQueries) return null;
-      const ToolIcon = tool.icon || Sparkles;
-      return (
-        <div className="flex justify-start">
-          <div className={`max-w-[800px] w-full rounded-[2rem] overflow-hidden border transition-all ${
-            'bg-white border-slate-100 shadow-lg shadow-slate-200/30 dark:bg-[#1E1F20] dark:border-[#3A3A3C]/60'
-          }`}>
-            <div className={`relative p-5 border-b flex items-center gap-3.5 ${
-              'bg-gradient-to-b from-blue-50/80 to-white border-slate-100 dark:bg-[#1E1F20] dark:border-[#3A3A3C]/60'
-            }`}>
-              <div className="bg-gradient-to-tr from-blue-600 to-indigo-500 p-2.5 rounded-xl shadow-lg shadow-blue-500/30">
-                <ToolIcon size={22} className="text-white" />
-              </div>
-              <div>
-                <div className={`text-[1.05rem] font-bold tracking-tight ${'text-slate-800 dark:text-slate-100'}`}>{tool.title}</div>
-                <div className={`flex items-center text-xs mt-0.5 ${'text-slate-500 dark:text-slate-400'}`}>
-                  <span className="relative flex h-2 w-2 mr-2">
-                    <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
-                    <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-500"></span>
-                  </span>
-                  {/* The install path deliberately keeps the switch off (DenyAll
-                      convergence), so "Ready" would be a lie; describe it truthfully
-                      and complete the opt-in on the first question (review #455 R7-M4). */}
-                  {t.uiChat.installedReady}
-                </div>
-              </div>
-            </div>
-            <div className="p-5">
-              <p className={`leading-relaxed text-[15px] ${'text-slate-600 dark:text-slate-300'}`}>
-                {tool.desc.split('。')[0]}。{t.uiChat.naturalQuestion}
-              </p>
-              <div className="flex items-center my-5">
-                <div className={`flex-grow h-px ${'bg-gradient-to-r from-transparent via-slate-200 to-transparent dark:bg-gradient-to-r dark:from-transparent dark:via-[#3A3A3C] dark:to-transparent'}`}></div>
-                <span className={`px-4 text-[11px] uppercase tracking-wider font-semibold flex items-center gap-1.5 ${'text-slate-400 dark:text-slate-500'}`}>
-                  <Sparkles size={13} />
-                  <span>{t.uiChat.askMe}</span>
-                </span>
-                <div className={`flex-grow h-px ${'bg-gradient-to-r from-transparent via-slate-200 to-transparent dark:bg-gradient-to-r dark:from-transparent dark:via-[#3A3A3C] dark:to-transparent'}`}></div>
-              </div>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                {tool.welcomeQueries.map((q, i) => (
-                  <button type="button"
-                    key={i}
-                    onMouseEnter={() => setHovered(i)}
-                    onMouseLeave={() => setHovered(null)}
-                    onClick={() => onSend && onSend(q)}
-                    className={`group relative flex items-center justify-between p-3 rounded-2xl border text-left transition-all duration-200 ${
-                      hovered === i
-                        ? 'border-blue-200/80 bg-blue-50/50 shadow-sm dark:border-blue-500/30 dark:bg-blue-500/10'
-                        : 'border-slate-200/60 bg-slate-50/30 hover:border-blue-200 dark:border-[#3A3A3C]/50 dark:bg-[#2A2B2D]/30 dark:hover:border-[#555]'
-                    }`}
-                  >
-                    <span className={`text-sm font-medium transition-colors ${
-                      hovered === i ? 'text-blue-700 dark:text-blue-300' : 'text-slate-700 dark:text-slate-300'
-                    }`}>{q}</span>
-                    <ChevronRight size={15} className={`transition-all duration-200 ${
-                      hovered === i ? 'text-blue-500 opacity-100 dark:text-blue-400' : 'opacity-0 -translate-x-2'
-                    }`} />
-                  </button>
-                ))}
-              </div>
-            </div>
-          </div>
-        </div>
-      );
-    };
 
     // 输入框底栏:知识库挂载选择器(与 ComposerModelSelector/ComposerToolMenu 同款 pill,
     // class 暗色策略)。给当前对话挂一个知识集(会话级粘连),挂上后每条消息发送前后端自动
@@ -1870,7 +1802,7 @@ const ToolWelcomeCard = ({ toolId, t, onSend }) => {
         () => (forkSupported ? forkEntriesByTurnId(conversationProjection.turns) : null),
         [forkSupported, conversationProjection.turns],
       );
-      const handleForkTurn = useCallback(async (turnId, keepTurns) => {
+      const handleForkTurn = useCallback(async (_turnId, keepTurns) => {
         if (!forkSupported || busy || ctxCompactInFlight) return;
         const sourceSessionId = activeSessionId;
         if (forkBusySessionIds.has(sourceSessionId)) return;
@@ -2637,7 +2569,12 @@ const ToolWelcomeCard = ({ toolId, t, onSend }) => {
         const visibleOutgoing = outgoing;
         let meta;
         if (visibleOutgoing || hasReadyAttachment) {
-          const scenePrompt = sceneBody || t.uiChatScenes.attachmentPrompt;
+          // 来源标记随载荷进转写（2026-11-28 评审 P3 后半）：composer 有手输
+          // 正文带 composer 标记（即使逐字等于附件提示句，回放也不得判空），
+          // 为空补 i18n 提示句并带 auto-attachment-prompt 标记（回放按空原文
+          // 处理、首附件名兜底）。文案与标记单一来源见
+          // shared/scene-attachment-prompt-copy.js。
+          const scenePrompt = markSceneComposerBody(sceneBody, t.uiChatScenes.attachmentPrompt);
           if (visualPosterSceneActive) meta = createVisualPosterMessageMeta(scenePrompt);
           else if (documentWritingSceneActive) meta = createDocumentWritingMessageMeta(scenePrompt);
           else if (personalWorkbenchSceneActive) meta = createPersonalWorkbenchMessageMeta(scenePrompt, templateId);
@@ -3108,6 +3045,7 @@ const ToolWelcomeCard = ({ toolId, t, onSend }) => {
           return;
         }
         const sid = activeSessionId;
+        // biome-ignore lint/suspicious/noPrototypeBuiltins: Safari 14 floor; Object.hasOwn is unavailable and this call is already the safe form
         if (Object.prototype.hasOwnProperty.call(workspaceBindingCacheRef.current, sid)) {
           bindingSidRef.current = sid;
           setSessionWorkspaceBinding(workspaceBindingCacheRef.current[sid]);
@@ -3182,6 +3120,7 @@ const ToolWelcomeCard = ({ toolId, t, onSend }) => {
         // untouched — web has no directory to display (round-8 should-fix 11).
         if (isWeb) return CHAT_YOLO_GATE_UNKNOWN_BINDING;
         if (sid === activeSessionIdRef.current && sessionWorkspaceBinding !== null) return sessionWorkspaceBinding;
+        // biome-ignore lint/suspicious/noPrototypeBuiltins: Safari 14 floor; Object.hasOwn is unavailable and this call is already the safe form
         if (Object.prototype.hasOwnProperty.call(workspaceBindingCacheRef.current, sid)) {
           return workspaceBindingCacheRef.current[sid];
         }

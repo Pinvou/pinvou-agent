@@ -5,11 +5,11 @@ use agent_client_protocol::schema::v1::{
     ContentBlock, EmbeddedResource, EmbeddedResourceResource, ImageContent, PromptCapabilities,
     ResourceLink, TextContent, TextResourceContents,
 };
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
 use base64::Engine;
 use serde::Serialize;
 
-use super::workspace::WorkspacePromptReference;
+use super::{AcpPromptValidationError, workspace::WorkspacePromptReference};
 use crate::features::files::file_ingest::{self, IngestResult};
 
 const EMBED_FILE_MAX_TOKENS: u32 = 8_000;
@@ -56,10 +56,10 @@ pub(super) fn prepare_codex_prompt(
 
         if attachment.kind == "image" {
             if !capabilities.image {
-                bail!(
+                bail!(AcpPromptValidationError(format!(
                     "当前 Codex ACP Agent 未声明图片输入能力: {}",
                     attachment.basename
-                );
+                )));
             }
             let data =
                 fs::read(&path).with_context(|| format!("读取图片附件失败: {}", path.display()))?;
@@ -124,12 +124,32 @@ pub(super) fn prepare_codex_prompt(
     }
 
     if blocks.is_empty() {
-        bail!("消息和附件不能同时为空");
+        bail!(AcpPromptValidationError("消息和附件不能同时为空".into()));
     }
     Ok(PreparedCodexPrompt {
         blocks,
         display_attachments,
     })
+}
+
+/// 扩展名 → 图片 MIME 的唯一映射表：附件内嵌与工作区图片预览共用，取两处
+/// 原有表格的超集。返回 None 表示表外扩展名，由调用方决定回退或拒绝。
+pub(super) fn image_mime_type(path: &Path) -> Option<&'static str> {
+    match path
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "gif" => Some("image/gif"),
+        "webp" => Some("image/webp"),
+        "svg" => Some("image/svg+xml"),
+        "bmp" => Some("image/bmp"),
+        _ => None,
+    }
 }
 
 /// Codex 图片附件仅接受栅格格式：svg/bmp 虽在共享 MIME 表内（工作区预览用），
@@ -140,9 +160,11 @@ fn codex_image_mime_type(path: &Path) -> Result<&'static str> {
         .and_then(|value| value.to_str())
         .unwrap_or_default()
         .to_ascii_lowercase();
-    crate::platform::filesystem::image_mime_type(path)
+    image_mime_type(path)
         .filter(|mime| *mime != "image/svg+xml" && *mime != "image/bmp")
-        .ok_or_else(|| anyhow!("Codex 不支持该图片格式: .{extension}"))
+        .ok_or_else(|| {
+            AcpPromptValidationError(format!("Codex 不支持该图片格式: .{extension}")).into()
+        })
 }
 
 fn text_mime_type(path: &Path) -> &'static str {
@@ -277,6 +299,7 @@ mod tests {
         )
         .err()
         .expect("image capability must be enforced");
+        assert!(error.is::<AcpPromptValidationError>());
         assert!(error.to_string().contains("未声明图片输入能力"));
     }
 }

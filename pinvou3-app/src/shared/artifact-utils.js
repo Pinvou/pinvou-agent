@@ -46,4 +46,38 @@ const OFFICE_HTML_STYLE = '<style>'
   + 'img{max-width:100%;height:auto;}'
   + '</style>';
 
-export { _ARTIFACT_FMT, _artifactKind, OFFICE_HTML_STYLE };
+// Web(远程控制)产物 RPC 失败携带的稳定码 → 共享 i18n `artifactPreview.*`
+// 键名。裸 String(error) 会把稳定码直显给用户;命中稳定码的消费方改用
+// 本地化指引文案(带「请改为下载」),语义表对齐 platform/web/bridge.js
+// 既有 artifact 错误码映射(web_artifact_* / web_session_read_artifact_chunk_failed
+// / web_session_artifact_access_failed)。改稳定码或加映射须两处同步。
+// 本表前半段(web_* 稳定码)与 platform/web/bridge.js 同步;后半段是桌面/IPC
+// 形状,不属于 bridge.js 的稳定码表,勿回移。
+const ARTIFACT_ERROR_CODE_KEYS = [
+  ['web_artifact_too_large', 'artifactTooLarge'],
+  ['web_artifact_preview_too_large', 'artifactPreviewTooLarge'],
+  ['web_artifact_edit_too_large', 'artifactEditTooLarge'],
+  ['web_artifact_read_failed', 'artifactReadFailed'],
+  ['web_session_read_artifact_chunk_failed', 'artifactReadFailed'],
+  ['web_session_artifact_access_failed', 'artifactReadFailed'],
+  // 桌面/IPC 写命令(artifacts.rs write_artifact_text_impl)的大小拒绝是
+  // 无稳定码的纯文本(10MiB 上限,先于远程控制 2MiB 码位存在的更早限制;
+  // Tauri 对 Result<(), String> 以原串拒绝)。同一编辑器对同一「大小拒绝」
+  // 语义应给出同一「已保存副本」指引(2026-11-27 评审),按文本前缀归类。
+  ['markdown artifact is too large to save', 'artifactEditTooLargeSave'],
+];
+
+// Web RPC 把拒绝包装成 Error,桌面桥直接给纯文本——统一归一化取 message
+// (对齐 platform/web/bridge.js displayTurnError),按前缀识别稳定码。
+// 命中返回 i18n 键名,桌面原文与未知码返回 undefined(维持原有渲染)。
+// round-14 评审：消费方此前先 `String(error)` 再查询——标准 Error 会带
+// "Error: " 前缀,稳定码 startsWith 匹配失配,用户错过「改用下载」指引。
+// 展示文本统一经 artifactErrorText 取得(保留错误分类),再查码。
+const artifactErrorText = (error) => String(error && error.message ? error.message : error || '');
+const artifactErrorCode = (error) => {
+  const text = artifactErrorText(error);
+  const hit = ARTIFACT_ERROR_CODE_KEYS.find(([code]) => text.startsWith(code));
+  return hit ? hit[1] : undefined;
+};
+
+export { _ARTIFACT_FMT, _artifactKind, OFFICE_HTML_STYLE, artifactErrorCode, artifactErrorText };
