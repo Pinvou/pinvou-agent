@@ -1109,7 +1109,7 @@ assert.match(
 );
 assert.match(viewCode, /Number\.isFinite\(configuredScale\)/);
 assert.match(viewCode, /invokeTauri\('set_pet_scale',[\s\S]{0,120}?scale:\s*startupScale/);
-assert.match(viewCode, /\{allowResize && \(\s*<div\s+className="pet-resize-grip"/);
+assert.match(viewCode, /\{allowResize && \(\s*(?:\/\/[^\n]*\n\s*)?<div\s+className="pet-resize-grip"/); // lint-suppression comments may sit between the conditional and the grip element
 // 右键菜单为窗口内 DOM 浮层(不再 invoke 原生菜单窗口:GB10/WebKitGTK 下
 // 新起第二个透明窗口会 malloc 堆损坏闪退)。
 assert.match(viewCode, /onContextMenu=\{onCharacterContextMenu\}/);
