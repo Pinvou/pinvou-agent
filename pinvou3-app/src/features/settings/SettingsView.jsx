@@ -1111,6 +1111,11 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
         // Round-36 review (zhuowp P2, round twelve): the genuine twin, not
         // the raw mirror — a synthesized stock record in the retained list
         // must not silently skip the add the display just offered.
+        // Round-36 review (zhuowp P2, round thirteen): a surviving committed
+        // conversion booking blocks the single add the same way it blocks
+        // the planner and the confirmation loop.
+        if (keysHit(pickKeys, inFlightModelCreates.committed)) return;
+        if (keysHit(pickKeys, inFlightModelCreates.committedExact)) return;
         if (keysHit(pickKeys, inFlightModelCreates.listedGenuine)) return;
         pickInFlightRef.current = true;
         setPickSavingModel(true);
@@ -2587,6 +2592,10 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
               // committed) stay unconditional.
               const keys = new Set(endpointGenuineSavedKeys);
               for (const k of inFlightModelCreates) keys.add(k);
+              // 存活的已提交预订(round-13 P2)同样按已保存展示——转换预订被
+              // stock-only presence 保留后,每条 Add 路径都必须看得到它。
+              for (const k of inFlightModelCreates.committed) keys.add(k);
+              for (const k of inFlightModelCreates.committedExact) keys.add(k);
               // 已提交未确认(刷新失败分支,r3 复审)同样按已保存展示。
               for (const k of pendingSavedKeys) keys.add(k);
               // Frozen confirmed identities join the same view (review P2
@@ -3737,6 +3746,14 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
           : userModels;
         const listed = savedModelKeys(source);
         inFlightModelCreates.listed = listed;
+        // The genuine twin drives the retirement walk's PRESENCE evidence:
+        // a synthesized stock record in the retained list must not confirm
+        // a conversion booking (round-13 P2). Defined as a local so the
+        // walk below reads it without touching the module registry.
+        const listedGenuine = savedModelKeys(
+          source.filter(model => model && !model.first_run_synthesized),
+        );
+        inFlightModelCreates.listedGenuine = listedGenuine;
         // Round-36 review (zhuowp P2, round eleven): the DETECTOR mirror
         // needs the same list filtered by provenance — a synthesized stock
         // record in the retained confirmed list must not read as a saved
@@ -3792,8 +3809,23 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
           // absence is a confirmed deletion and the reservation releases.
           // Observations at or below the booked seq stay without evidence —
           // the r11 stale-window objection does not recur.
+          // Round-36 review (zhuowp P2, round thirteen): PRESENCE retires a
+          // booking only on GENUINE post-write roster evidence — the raw
+          // roster still shows the synthesized stock row after an early
+          // ack, and reading it as confirmation dropped a conversion
+          // booking before the batch's closing read (the retry then
+          // re-saved the saved prefix). A stock-only presence retires
+          // NEITHER arm: the booking survives, and the Add paths keep
+          // seeing the surviving reservation through the committed book.
           const exactKey = inFlightModelCreates.exactByKey.get(key);
-          if (!listed.has(key) && !(exactKey != null && listed.has(exactKey)) && !inFlightModelCreates.absentRetirable.has(key)) {
+          const presentGenuine =
+            listedGenuine.has(key) || (exactKey != null && listedGenuine.has(exactKey));
+          if (
+            !presentGenuine
+            && !listed.has(key)
+            && !(exactKey != null && listed.has(exactKey))
+            && !inFlightModelCreates.absentRetirable.has(key)
+          ) {
             const bookedSeq = inFlightModelCreates.requestSeqByKey.get(key);
           const bookedGen = inFlightModelCreates.requestGenByKey.get(key);
             // 活体证据从 bridge facade 读(bs.models 是状态切片,不含函数);
@@ -3810,6 +3842,10 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
               || (bookedSeq == null && bookedGen != null && liveEvidence.seq > bookedGen)
             );
             if (!newerEvidence) continue;
+          } else if (!presentGenuine) {
+            // Raw-roster presence without genuine evidence: the synthesized
+            // stock row alone must not confirm the booking (round-13 P2).
+            continue;
           }
           inFlightModelCreates.committed.delete(key);
           if (exactKey != null) {

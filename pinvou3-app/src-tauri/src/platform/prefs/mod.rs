@@ -1658,6 +1658,16 @@ impl UserPrefs {
             return;
         }
         let preset = self.advanced.model_preset.unwrap_or_default();
+        // Round-36 review (zhuowp P2, round thirteen): an EXPLICIT non-
+        // default preset is user configuration even when no custom_*
+        // override or saved row accompanies it — the migrated profile must
+        // keep its metadata authoritative instead of becoming replaceable
+        // stock (an ordinary matching CLI Add would otherwise rewrite it in
+        // place). Pristine defaults (no preset field at all) stay stock.
+        let explicit_nondefault_preset = self
+            .advanced
+            .model_preset
+            .is_some_and(|preset| preset != ModelPreset::default());
         let model = self
             .advanced
             .custom_model_name
@@ -1676,13 +1686,14 @@ impl UserPrefs {
         // legacy configuration is USER data — the key/identity came from the
         // user's old advanced fields — and must stay authoritative. Only a
         // row synthesized from pure defaults is replaceable stock.
-        let legacy_custom = [
-            &self.advanced.custom_api_key,
-            &self.advanced.custom_model_name,
-            &self.advanced.custom_base_url,
-        ]
-        .iter()
-        .any(|value| value.as_deref().is_some_and(|s| !s.trim().is_empty()));
+        let legacy_custom = explicit_nondefault_preset
+            || [
+                &self.advanced.custom_api_key,
+                &self.advanced.custom_model_name,
+                &self.advanced.custom_base_url,
+            ]
+            .iter()
+            .any(|value| value.as_deref().is_some_and(|s| !s.trim().is_empty()));
         self.advanced.saved_models.push(SavedModel {
             auth_mode: None,
             id: id.clone(),
@@ -2795,6 +2806,43 @@ mod tests {
             "a converted legacy configuration is authoritative, not synthesized stock"
         );
         assert!(!prefs.remove_synthesized_default_row("default"));
+    }
+
+    /// Round-36 review (zhuowp P2, round thirteen): an explicit NON-default
+    /// preset is user configuration even with no custom_* fields —
+    /// preset-only legacy preferences migrate authoritative (a matching
+    /// CLI Add must not rewrite their metadata in place), while pristine
+    /// defaults (no preset field at all) stay replaceable stock.
+    #[test]
+    fn migrate_models_keeps_an_explicit_preset_only_profile_authoritative() {
+        let mut prefs = UserPrefs::default();
+        prefs.advanced.model_preset = Some(ModelPreset::Kimi);
+        prefs.migrate_models();
+        let row = prefs
+            .model_by_id("default")
+            .expect("preset-only migration lands the default row");
+        assert_eq!(row.preset, ModelPreset::Kimi, "the explicit preset is kept");
+        assert!(
+            !row.first_run_synthesized,
+            "an explicit preset-only profile is user data, not replaceable stock"
+        );
+        assert!(!prefs.remove_synthesized_default_row("default"));
+
+        let mut pristine = UserPrefs::default();
+        pristine.migrate_models();
+        let row = pristine
+            .model_by_id("default")
+            .expect("pristine migration lands the default row");
+        assert_eq!(
+            row.preset,
+            ModelPreset::default(),
+            "pristine defaults keep the default preset"
+        );
+        assert!(
+            row.first_run_synthesized,
+            "a pristine-default profile stays replaceable stock"
+        );
+        assert!(pristine.remove_synthesized_default_row("default"));
 
         // Phase 3 — pristine synthesis (no legacy input) keeps replaceability
         // across a persistence round-trip.
