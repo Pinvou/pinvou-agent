@@ -85,4 +85,4 @@ PINVOU3_ASR_CMD=~/.pinvou3/asr/pinvou3-asr-shim.py SV_MODEL=~/.pinvou3/asr/sense
 - [x] **按需下载器** —— 已完成（pinvou-agent#474）：应用内一键安装已实现（`features/voice/platform/linux.rs` 的 `install_asr_runtime` 自动装 ffmpeg，并从 modelscope 下载引擎配套模型到 `~/.pinvou3/asr/`），替代手动跑 setup。
 - [x] **shim 逻辑固化** —— 已完成（pinvou-agent#474）：ffmpeg 转码 + 标记清洗已固化进 Rust 后端（`features/voice/voice_asr.rs`），内置安装路径不再依赖 shim。
 - [ ] **精度**：q4_k 有个别同音字误差（达→打），生产用 q8。
-- [x] **ffmpeg 加入依赖体检** —— 依赖体检已完成（#474，`features/dependencies/platform/linux_packages.rs`）；deb recommends 仍待跟进。
+- [x] **ffmpeg 加入依赖体检** —— 依赖体检已完成（pinvou-agent#474，`features/dependencies/platform/linux_packages.rs`）；deb recommends 仍待跟进。
