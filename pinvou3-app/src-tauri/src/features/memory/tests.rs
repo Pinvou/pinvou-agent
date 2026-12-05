@@ -1293,11 +1293,26 @@ fn topic_migration_old_record_pending_cleanup_stays_hidden_across_loads() {
     }
     #[cfg(windows)]
     {
-        for path in [&old_path, &ctx_old_path] {
-            let mut readonly = fs::metadata(path).unwrap().permissions();
-            readonly.set_readonly(true);
-            fs::set_permissions(path, readonly).unwrap();
-        }
+        use std::os::windows::fs::OpenOptionsExt as _;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+        // std 的 remove_file 走 NT 原生语义(DELETE 访问权 + disposition),
+        // FILE_ATTRIBUTE_READONLY 挡不住它——经典 DeleteFileW 的只读拒绝
+        // 不再适用,只读属性作为删除障碍会被重试车道直接清掉。真正的删除
+        // 障碍是持有不带 FILE_SHARE_DELETE 的句柄:重试车道的 DELETE 打开
+        // 会撞共享违例,与杀软/索引器的短锁同一错误形态;句柄放下后自愈。
+        let blockers = {
+            let mut handles = Vec::new();
+            for path in [&old_path, &ctx_old_path] {
+                handles.push(
+                    std::fs::OpenOptions::new()
+                        .read(true)
+                        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+                        .open(path)
+                        .expect("the deletion blocker handle must open"),
+                );
+            }
+            handles
+        };
         assert_old_record_pending(
             &home,
             &format!("{old_id}.json"),
@@ -1336,11 +1351,7 @@ fn topic_migration_old_record_pending_cleanup_stays_hidden_across_loads() {
                 })
             },
         );
-        for path in [&old_path, &ctx_old_path] {
-            let mut writable = fs::metadata(path).unwrap().permissions();
-            writable.set_readonly(false);
-            fs::set_permissions(path, writable).unwrap();
-        }
+        drop(blockers);
         assert_old_record_self_heals(&dir, &old_id, &new_id, &old_path, &|| {
             list_preferences_with_cleanup().map(|read| {
                 (
