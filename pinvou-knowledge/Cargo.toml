@@ -89,7 +89,7 @@ url = { version = "2", optional = true }
 
 axum = { version = "0.8", features = ["multipart"], optional = true }
 axum-server = { version = "0.8", default-features = false, features = ["tls-rustls"], optional = true }
-age = { version = "0.12", default-features = false, optional = true }
+age = { version = "0.13", default-features = false, features = ["legacy"], optional = true }
 clap = { version = "4", features = ["derive", "env"], optional = true }
 flate2 = { version = "1", optional = true }
 futures-util = { version = "0.3", optional = true }
