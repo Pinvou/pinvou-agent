@@ -9,6 +9,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
 #[cfg(test)]
 use tests::shell_execute as ShellExecuteW;
+#[cfg(test)]
+use windows_sys::Win32::UI::WindowsAndMessaging::SHOW_WINDOW_CMD;
 
 pub fn open_target(target: impl AsRef<OsStr>, label: &str) -> Result<(), String> {
     let mut target: Vec<u16> = target.as_ref().encode_wide().collect();
@@ -77,6 +79,37 @@ fn release_shell_com() {
     unsafe { CoUninitialize() };
 }
 
+// The test harness state lives at module level (not inside `mod tests`) so
+// the cfg(test) COM stubs above can record initialization alongside the
+// recorded shell calls.
+#[cfg(test)]
+#[derive(Debug)]
+struct Call {
+    owner_is_null: bool,
+    operation: Option<Vec<u16>>,
+    target: Option<Vec<u16>>,
+    parameters: Option<Vec<u16>>,
+    directory: Option<Vec<u16>>,
+    show: SHOW_WINDOW_CMD,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct MockState {
+    active: bool,
+    result: isize,
+    calls: Vec<Call>,
+    com_initialized: bool,
+}
+
+#[cfg(test)]
+thread_local! {
+    static MOCK: RefCell<MockState> = RefCell::new(MockState::default());
+}
+
+#[cfg(test)]
+use std::cell::RefCell;
+
 #[cfg(test)]
 fn ensure_shell_com_initialized() -> bool {
     MOCK.with(|state| state.borrow_mut().com_initialized = true);
@@ -89,32 +122,9 @@ fn release_shell_com() {}
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::RefCell;
     use windows_sys::Win32::Foundation::{HINSTANCE, HWND};
     use windows_sys::Win32::UI::WindowsAndMessaging::SHOW_WINDOW_CMD;
     use windows_sys::core::PCWSTR;
-
-    #[derive(Debug)]
-    struct Call {
-        owner_is_null: bool,
-        operation: Option<Vec<u16>>,
-        target: Option<Vec<u16>>,
-        parameters: Option<Vec<u16>>,
-        directory: Option<Vec<u16>>,
-        show: SHOW_WINDOW_CMD,
-    }
-
-    #[derive(Default)]
-    struct MockState {
-        active: bool,
-        result: isize,
-        calls: Vec<Call>,
-        com_initialized: bool,
-    }
-
-    thread_local! {
-        static MOCK: RefCell<MockState> = RefCell::new(MockState::default());
-    }
 
     struct MockGuard(MockState);
 
@@ -256,7 +266,7 @@ mod tests {
     #[test]
     fn public_opener_rejects_empty_or_nul_targets_without_native_dispatch() {
         for target in ["", "https://example.invalid/\0another-target"] {
-            let (outcome, calls, com_initialized) = invoke(target, 33);
+            let (outcome, calls, com_initialized) = invoke(OsStr::new(target), 33);
             let error = outcome.unwrap_err();
             assert!(calls.is_empty());
             assert!(

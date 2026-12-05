@@ -429,6 +429,7 @@ const ToolOutput = ({ item, t }) => {
               isFailed ? 'border-red-500/20' : 'border-black/[0.05] dark:border-white/[0.07]'
             } bg-white/45 dark:bg-white/[0.015]`}
           >
+            {/* biome-ignore lint/a11y/useSemanticElements: expandable header hosts a nested native action button; <button> cannot contain <button>, so the ARIA button pattern is used */}
             <div
               role="button"
               tabIndex={0}

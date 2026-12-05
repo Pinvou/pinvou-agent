@@ -1177,6 +1177,8 @@ const OutputLivePreview = ({ o, onOpen, outPreviewCache, runQueuedPreview, remem
                               <span className="text-center">{t.kbOutColActions}</span>
                             </div>
                             {sortedResults.map((f) => { const e = extOf(f); return (
+                              // biome-ignore lint/a11y/noStaticElementInteractions: whole-row preview shortcut; the accessible controls are the row's own buttons, row keyboard support needs a dedicated design
+                              // biome-ignore lint/a11y/useKeyWithClickEvents: same row shortcut (see above)
                               <div key={f.path} onClick={() => setOutputPreview({ path: f.path, sessionId: null })}
                                 className={TABLE_ROW_CLASS}>
                                   <div className="grid grid-cols-[minmax(0,1fr)_auto] md:grid-cols-[minmax(0,1fr)_100px_132px_132px] items-center gap-4">

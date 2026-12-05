@@ -371,8 +371,11 @@ function hasStoredCredential(record) {
                   className="px-3.5 py-2 rounded-full text-[13px] bg-[#0B57D0] text-white hover:bg-[#0A4BB8] disabled:opacity-50 dark:bg-[#A8C7FA] dark:text-[#062E6F] dark:hover:bg-[#C2DBFF]">{remoteCopy.enable}</button>}
             </div>
             {refreshConfirmOpen && (
+              // biome-ignore lint/a11y/noStaticElementInteractions: background click-to-close layer; keyboard path handled by the dialog's own close/cancel control
               // biome-ignore lint/a11y/useKeyWithClickEvents: background click-to-close layer; the cancel button remains the keyboard-accessible path
               <div className="absolute inset-0 z-10 flex items-center justify-center p-4 rounded-[22px] bg-black/55" onClick={() => !actionBusy && setRefreshConfirmOpen(false)}>
+                {/* biome-ignore lint/a11y/noStaticElementInteractions: click-bubbling stop layer so backdrop close only fires outside the panel */}
+{/* biome-ignore lint/a11y/useKeyWithClickEvents: click-bubbling stop layer; keyboard events need no bubbling */}
                 <div onClick={e => e.stopPropagation()} className={`w-full max-w-[330px] rounded-[18px] p-5 shadow-2xl bg-white dark:bg-[#2A2B2D]`}>
                   <div className="text-[16px] font-semibold">{remoteCopy.refreshTitle}</div>
                   <div className={`text-[13px] leading-relaxed mt-2 text-[#5F6368] dark:text-[#B7BBC0]`}>{remoteCopy.refreshDesc}</div>
@@ -1347,8 +1350,9 @@ function hasStoredCredential(record) {
       };
       const renderInlineField = ({ label, value, onChange, placeholder, type = 'text', trailing, readOnly = false, testId, inputMode, spellCheck, onBlur, onKeyDown }) => (
         <div className={`min-h-[54px] flex items-center gap-3 px-4 py-2.5 border-b last:border-b-0 ${formDivider}`}>
-          <label className={`shrink-0 text-[14px] leading-5 text-[#1C1C1E] dark:text-[#F2F2F7]`}>{label}</label>
+          <label htmlFor={testId} className={`shrink-0 text-[14px] leading-5 text-[#1C1C1E] dark:text-[#F2F2F7]`}>{label}</label>
           <input
+            id={testId}
             type={type}
             value={value}
             onChange={onChange}
@@ -1896,7 +1900,7 @@ function hasStoredCredential(record) {
                     })}
                     {isLocalPreset && (
                       <div className={`min-h-[54px] flex items-center gap-3 px-4 py-2.5 border-b last:border-b-0 ${formDivider}`}>
-                        <label className={`shrink-0 text-[14px] leading-5 text-[#1C1C1E] dark:text-[#F2F2F7]`}>{settingsCopy.apiKeyRequired}</label>
+                        <span className={`shrink-0 text-[14px] leading-5 text-[#1C1C1E] dark:text-[#F2F2F7]`}>{settingsCopy.apiKeyRequired}</span>
                         <button type="button" onClick={() => setLocalKeyEnabled(v => !v)}
                           className={`ml-auto h-8 min-w-[52px] rounded-full px-1 flex items-center transition-colors ${localKeyEnabled ? 'bg-[#007AFF]' : ('bg-[#D1D1D6] dark:bg-[#3A3A3C]')}`}
                           aria-pressed={localKeyEnabled}>
@@ -3783,6 +3787,7 @@ function hasStoredCredential(record) {
             community: t.uiSettings.community,
           }[activeSection] || t.uiSettings.general);
       return (
+        // biome-ignore lint/a11y/noStaticElementInteractions: background click-to-close layer; keyboard path handled by the dialog's own close/cancel control
         // biome-ignore lint/a11y/useKeyWithClickEvents: background click-to-close layer; keyboard path handled by the close button inside the settings window
         <div
           className="fixed inset-0 z-[80] flex items-center justify-center px-3 py-3 sm:px-5 sm:py-5 bg-black/45 backdrop-blur-[14px] animate-in fade-in duration-200"
@@ -3792,6 +3797,8 @@ function hasStoredCredential(record) {
             }
           }}
         >
+          {/* biome-ignore lint/a11y/noStaticElementInteractions: click-bubbling stop layer so backdrop close only fires outside the panel */}
+{/* biome-ignore lint/a11y/useKeyWithClickEvents: click-bubbling stop layer; keyboard events need no bubbling */}
           <div
             data-testid="settings-dialog"
             style={{ width: 'min(920px, calc(100vw - 24px))', height: 'min(620px, calc(100vh - 24px))' }}
@@ -3854,8 +3861,11 @@ function hasStoredCredential(record) {
             />
           )}
           {searchPickerOpen && (
+            // biome-ignore lint/a11y/noStaticElementInteractions: background click-to-close layer; keyboard path handled by the dialog's own close/cancel control
             // biome-ignore lint/a11y/useKeyWithClickEvents: background click-to-close layer; keyboard path handled by the in-modal cancel button
             <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/45 px-4 animate-in fade-in duration-150" onClick={() => setSearchPickerOpen(false)}>
+              {/* biome-ignore lint/a11y/noStaticElementInteractions: click-bubbling stop layer so backdrop close only fires outside the panel */}
+{/* biome-ignore lint/a11y/useKeyWithClickEvents: click-bubbling stop layer; keyboard events need no bubbling */}
               <div onClick={e => e.stopPropagation()}
                 className={`w-[440px] max-w-[90vw] max-h-[76vh] overflow-y-auto custom-scrollbar rounded-[22px] shadow-2xl bg-white text-[#1C1C1E] dark:bg-[#1C1C1E] dark:text-[#F2F2F7]`}>
                 <div className={`px-5 py-4 flex items-start justify-between gap-4 border-b border-black/[0.10] dark:border-white/[0.10]`}>
@@ -3893,7 +3903,11 @@ function hasStoredCredential(record) {
           )}
           {editingSearch && <SearchSourceModal provider={editingSearch} isNew={pendingSearchProvider === editingSearch} onClose={() => { setEditingSearch(null); setPendingSearchProvider(null); }} searchOptions={searchOptions} searchHasKey={searchHasKey} settingsCopy={settingsCopy} onAddSearchProvider={onAddSearchProvider} setSearchApiKey={setSearchApiKey} setRestartDialog={setRestartDialog} />}
           {memoryEditor && (
+            // biome-ignore lint/a11y/noStaticElementInteractions: background click-to-close layer; keyboard path handled by the in-modal cancel button
+            // biome-ignore lint/a11y/useKeyWithClickEvents: background click-to-close layer; keyboard path handled by the in-modal cancel button
             <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/45 px-4" onClick={() => { if (!memorySaving) setMemoryEditor(null); }}>
+              {/* biome-ignore lint/a11y/noStaticElementInteractions: click-bubbling stop layer so backdrop close only fires outside the panel */}
+{/* biome-ignore lint/a11y/useKeyWithClickEvents: click-bubbling stop layer; keyboard events need no bubbling */}
               <div onClick={e => e.stopPropagation()} className={`w-full max-w-[500px] rounded-[24px] shadow-2xl bg-white text-[#1C1C1E] dark:bg-[#1C1C1E] dark:text-[#F2F2F7]`}>
                 <div className={`px-6 py-4 flex items-start justify-between border-b border-black/[0.12] dark:border-white/[0.12]`}>
                   <div>
@@ -3933,8 +3947,11 @@ function hasStoredCredential(record) {
           )}
           {restartDialog && <RestartDialog type={restartDialog} settingsCopy={settingsCopy} onSaveSearchConfig={onSaveSearchConfig} onConfirmSearchConfig={onConfirmSearchConfig} setRestartDialog={setRestartDialog} />}
           {feedbackOpen && (
+            // biome-ignore lint/a11y/noStaticElementInteractions: background click-to-close layer; keyboard path handled by the dialog's own close/cancel control
             // biome-ignore lint/a11y/useKeyWithClickEvents: background click-to-close layer; keyboard path handled by the in-modal close button
             <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/45 px-4 animate-in fade-in duration-150" onClick={closeFeedback}>
+              {/* biome-ignore lint/a11y/noStaticElementInteractions: click-bubbling stop layer so backdrop close only fires outside the panel */}
+{/* biome-ignore lint/a11y/useKeyWithClickEvents: click-bubbling stop layer; keyboard events need no bubbling */}
               <div
                 onClick={e => e.stopPropagation()}
                 data-feedback-dialog="true"
@@ -3960,8 +3977,8 @@ function hasStoredCredential(record) {
                   <section>
                     <div className={`overflow-hidden rounded-[16px] bg-[#F2F2F7] dark:bg-[#2C2C2E]`}>
                       <div className={`min-h-[54px] flex items-center gap-3 px-4 py-2.5 border-b border-black/[0.10] dark:border-white/[0.10]`}>
-                        <label className="shrink-0 text-[14px] leading-5">{t.feedbackSubject}</label>
-                        <input value={feedbackDraft.title} maxLength={120} onChange={e => setFeedbackDraft(prev => ({ ...prev, title: e.target.value }))}
+                        <label htmlFor="feedback-subject-title" className="shrink-0 text-[14px] leading-5">{t.feedbackSubject}</label>
+                        <input id="feedback-subject-title" value={feedbackDraft.title} maxLength={120} onChange={e => setFeedbackDraft(prev => ({ ...prev, title: e.target.value }))}
                         placeholder={t.feedbackSubjectPh}
                         className={`min-w-0 flex-1 bg-transparent text-right text-[14px] leading-5 outline-none placeholder:text-[#8A8A8E] dark:placeholder:text-[#636366]`} />
                       </div>

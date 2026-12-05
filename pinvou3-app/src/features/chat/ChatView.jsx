@@ -23,7 +23,7 @@ import { ComposerModelSelector, ComposerToolMenu } from '../settings/composer-sh
 import { ComposerPopover, POPOVER_SURFACE, useOutsidePointerClose } from '../../components/ComposerPopover.jsx';
 import { PinvouLogo } from '../../components/PinvouLogo.jsx';
 import { ViewErrorBoundary } from '../../shared/ViewErrorBoundary.jsx';
-import { ArtifactCard, localizeTool, tsToolsData, tsToolWelcomeData } from '../tools/tool-common.jsx';
+import { ArtifactCard } from '../tools/tool-common.jsx';
 import { RightDockPanel, useRightDockOcclusion } from '../../components/layout/RightDock.jsx';
 import { CarefulBlockedCard, PlanCard, PlanStuckCard, ToolCard, UserInputCard } from '../tools/tool-renderers.jsx';
 import { cardBtnCls } from '../../shared/card-buttons.mjs';
@@ -1802,7 +1802,7 @@ const openChatExternalUrl = (url) => {
         () => (forkSupported ? forkEntriesByTurnId(conversationProjection.turns) : null),
         [forkSupported, conversationProjection.turns],
       );
-      const handleForkTurn = useCallback(async (turnId, keepTurns) => {
+      const handleForkTurn = useCallback(async (_turnId, keepTurns) => {
         if (!forkSupported || busy || ctxCompactInFlight) return;
         const sourceSessionId = activeSessionId;
         if (forkBusySessionIds.has(sourceSessionId)) return;
@@ -3045,6 +3045,7 @@ const openChatExternalUrl = (url) => {
           return;
         }
         const sid = activeSessionId;
+        // biome-ignore lint/suspicious/noPrototypeBuiltins: Safari 14 floor; Object.hasOwn is unavailable and this call is already the safe form
         if (Object.prototype.hasOwnProperty.call(workspaceBindingCacheRef.current, sid)) {
           bindingSidRef.current = sid;
           setSessionWorkspaceBinding(workspaceBindingCacheRef.current[sid]);
@@ -3119,6 +3120,7 @@ const openChatExternalUrl = (url) => {
         // untouched — web has no directory to display (round-8 should-fix 11).
         if (isWeb) return CHAT_YOLO_GATE_UNKNOWN_BINDING;
         if (sid === activeSessionIdRef.current && sessionWorkspaceBinding !== null) return sessionWorkspaceBinding;
+        // biome-ignore lint/suspicious/noPrototypeBuiltins: Safari 14 floor; Object.hasOwn is unavailable and this call is already the safe form
         if (Object.prototype.hasOwnProperty.call(workspaceBindingCacheRef.current, sid)) {
           return workspaceBindingCacheRef.current[sid];
         }

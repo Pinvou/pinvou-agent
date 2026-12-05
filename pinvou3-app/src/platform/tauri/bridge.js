@@ -6,7 +6,6 @@
  * 缺少原生注入的独立预览仅导出 available:false 和安全渲染器，不提供后端能力。
  */
 (function () {
-  "use strict";
 
 let pinvouSharedtauriMainCache = null;
 // steered sidecar 钩子与 tauriSessions create（bridge/sessions.js）同形同体：
@@ -1895,7 +1894,7 @@ function emitPersonaAt(atOrAfter, isTail) { return pinvouSharedtauriMainN99856()
         const buffer = getBuffer(state.activeSessionId);
         if (buffer) buffer.runtimeContextUpdatesPending = count;
       },
-      carefulBlockedItem: function (c, tm, blockedMd) {
+      carefulBlockedItem: function (_c, tm, blockedMd) {
         return { type: "careful_blocked", args: tm.args, metadata: blockedMd, time: "" };
       },
       // Delete after backfill: the meta serves exactly this one

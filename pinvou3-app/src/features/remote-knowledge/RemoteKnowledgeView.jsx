@@ -95,7 +95,6 @@ function NoticeBanner({ notice, onClose, role, owner = false, closeLabel }) {
   if (!notice) return null;
   const error = notice.type === 'error';
   return (
-    // biome-ignore lint/a11y/noStaticElementInteractions: backdrop click-to-close layer; the keyboard path is handled by the dialog's top-right close button
     <div
       role={role || (error ? 'alert' : 'status')}
       className={`flex items-start gap-2 rounded-xl border px-3.5 py-3 text-[13px] ${error ? 'border-[#d63a3a]/20 bg-[#d63a3a]/[0.08] text-[#b72f2f] dark:text-[#ff8a80]' : 'border-[#18a957]/20 bg-[#18a957]/[0.08] text-[#0F7A40] dark:text-[#7DD3A8]'}`}
@@ -120,6 +119,7 @@ function OverlayDialog({
   children,
 }) {
   const dialog = (
+    // biome-ignore lint/a11y/noStaticElementInteractions: modal backdrop dismiss layer; the dialog inside owns focus and keyboard, backdrop close is pointer-only by design
     <div
       className="fixed inset-0 z-[80] flex items-center justify-center bg-[#17181b]/35 p-4 backdrop-blur-[2px] animate-in fade-in duration-150 motion-reduce:animate-none"
       onMouseDown={() => { if (!closeDisabled) onClose(); }}
@@ -2258,8 +2258,8 @@ function RemoteKnowledgeView({ t, localEmbedSupported }) {
           >
             {localCollections.length ? (
               <select
-                // biome-ignore lint/a11y/noAutofocus: focus the collection selector as soon as the dialog opens; focus is the selection intent
-                // biome-ignore lint/a11y/noAutofocus: confirmation dialog focuses the cancel button by default; existing protection against accidental dangerous actions
+                // (collection selector keeps focus on open: it is the selection entry point)ent
+                // biome-ignore lint/a11y/noAutofocus: confirmation dialog focuses the safe (cancel) action by default accidental dangerous actions
                 autoFocus
                 className={field}
                 value={publishCollectionId}
@@ -2350,7 +2350,8 @@ function RemoteKnowledgeView({ t, localEmbedSupported }) {
             closeLabel={t.remoteKbClose}
           >
             <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
-              <button
+                <button
+                // biome-ignore lint/a11y/noAutofocus: confirmation dialog focuses the safe (cancel) action by default
                 autoFocus
                 type="button"
                 data-testid={`${confirmation.testId || 'remote-action-confirm'}-cancel`}
