@@ -76,6 +76,25 @@ class PrivateKeyExemptionShapeTests(unittest.TestCase):
         ):
             self.assertIn(expected, paths)
 
+    def test_private_key_regexes_cannot_silently_vanish_or_widen(self):
+        # Round-5 review minor 4: these are shape-pins — deleting the
+        # regexes line entirely converts the group to a paths-only
+        # exemption (everything at the three paths becomes exempt,
+        # including non-literal real keys) while the assertions above
+        # stay green, because regexTarget is still present and vacuous
+        # without regexes. Pin the exact line-target pattern so both
+        # deletion and widening are red.
+        group = next(
+            g for g in load_groups() if g.get("targetRules") == ["private-key"]
+        )
+        self.assertEqual(
+            [
+                "b?\"-----BEGIN (?:RSA |DSA |EC |OPENSSH |ENCRYPTED |PGP )"
+                "?PRIVATE KEY(?: BLOCK)?-----"
+            ],
+            group.get("regexes"),
+        )
+
 
 class SharedGroupsAreValueAnchoredTests(unittest.TestCase):
     def test_every_non_private_key_group_is_and_and_secret_anchored(self):
