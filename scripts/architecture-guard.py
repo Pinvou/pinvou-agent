@@ -22,6 +22,13 @@ from typing import Iterable
 
 SCHEMA_VERSION = 1
 DEFAULT_BASELINE = Path("scripts/architecture-baseline.json")
+# Append-only ledger of detection-rule retirements. The RETIRED_DETECTION_RULES
+# line alone is not durable: a later change can delete the entry (while the
+# rule stays deleted) and both compare modes go green with no trace — the same
+# wholesale-removal bypass the retirement exists to gate. Each ledger record
+# pins the rule name and its last-recorded debt counts, and the guard fails
+# closed in every direction a retirement can drift (round-5 review minor 1).
+DEFAULT_RETIREMENTS = Path("scripts/architecture-retirements.json")
 # The only subtrees the scanner reads; materializing them is enough to
 # re-measure a target branch without checking it out (no submodules involved).
 SCANNED_PATHS = (
@@ -44,7 +51,11 @@ ROOT_MODULE = "<root>"
 # silently unmonitored the debt the baseline had legalized (round-4 review
 # MAJOR-1, probe-verified). A retirement must land the rule name here in
 # the same reviewed change that drops it — renames included (retire the old
-# name; the new name legalizes through the normal measured-ceiling path).
+# name; the new name legalizes through the normal measured-ceiling path) —
+# and must add a matching record to the retirement ledger; the guard
+# validates both directions (a live rule listed as retired fails, and a
+# ledger record whose retirement marker was dropped while the rule stays
+# absent fails too).
 RETIRED_DETECTION_RULES: frozenset[str] = frozenset()
 def normalize(path: Path, root: Path) -> str:
     return path.resolve().relative_to(root.resolve()).as_posix()
@@ -1268,6 +1279,88 @@ def cycle_allowed(cycle: list[str], baseline_cycles: list[list[str]]) -> bool:
     return any(current.issubset(set(allowed)) for allowed in baseline_cycles)
 
 
+def load_retirement_ledger(root: Path) -> dict:
+    """Load the append-only retirement ledger; a missing file is an empty one."""
+    path = root / DEFAULT_RETIREMENTS
+    if not path.exists():
+        return {"schema_version": 1, "retirements": []}
+    try:
+        ledger = json.loads(read_text(path))
+    except (OSError, json.JSONDecodeError) as error:
+        raise ValueError(f"invalid retirement ledger {path}: {error}") from error
+    if (
+        not isinstance(ledger, dict)
+        or ledger.get("schema_version") != SCHEMA_VERSION
+        or not isinstance(ledger.get("retirements"), list)
+    ):
+        raise ValueError(
+            f"invalid retirement ledger {path}: expected schema_version "
+            f"{SCHEMA_VERSION} and a retirements list"
+        )
+    for entry in ledger["retirements"]:
+        if not isinstance(entry, dict) or not isinstance(entry.get("rule"), str) or not entry["rule"]:
+            raise ValueError(
+                f"invalid retirement ledger {path}: every entry needs a non-empty rule"
+            )
+        counts = entry.get("last_counts", {})
+        if not isinstance(counts, dict) or not all(
+            isinstance(key, str) and isinstance(value, int) for key, value in counts.items()
+        ):
+            raise ValueError(
+                f"invalid retirement ledger {path}: {entry.get('rule')!r}: "
+                "last_counts must map edge keys to integers"
+            )
+    return ledger
+
+
+def retirement_failures(
+    current_rules: dict,
+    ledger: dict,
+    retired: frozenset[str],
+) -> list[str]:
+    """Validate the retirement state in every direction it can drift.
+
+    A rule still implemented must not be listed as retired (that would blind
+    a live detector silently); every retirement must be recorded durably in
+    the ledger with its last-recorded counts, because the frozenset line can
+    be deleted in a later change with no trace; and a ledger record whose
+    rule is absent from the scanner while its retirement marker is gone is a
+    silently un-retired rule — the round-4 wholesale-removal bypass shape.
+    """
+    failures: list[str] = []
+    rules = set(current_rules)
+    recorded: dict[str, dict] = {}
+    for entry in ledger.get("retirements", []):
+        recorded[entry["rule"]] = entry.get("last_counts", {})
+    live_retired = sorted(rules & set(retired))
+    if live_retired:
+        failures.append(
+            "detection rule still implemented but listed in RETIRED_DETECTION_RULES "
+            "(drop the retirement or remove the rule in the same reviewed change): "
+            + ", ".join(live_retired)
+        )
+    unrecorded = sorted(set(retired) - set(recorded))
+    if unrecorded:
+        failures.append(
+            "retirement without a record in the retirement ledger "
+            f"({DEFAULT_RETIREMENTS.as_posix()}): " + ", ".join(unrecorded)
+        )
+    stale_records = sorted(rule for rule in recorded if rule in rules)
+    if stale_records:
+        failures.append(
+            "retirement ledger records a rule the scanner still implements: "
+            + ", ".join(stale_records)
+        )
+    unretired = sorted(rule for rule in recorded if rule not in retired and rule not in rules)
+    if unretired:
+        failures.append(
+            "retired rule absent from the scanner but no longer listed in "
+            "RETIRED_DETECTION_RULES (restore the rule, re-mark the retirement, "
+            "or edit the ledger in a reviewed change): " + ", ".join(unretired)
+        )
+    return failures
+
+
 def compare(current: dict, baseline: dict) -> tuple[list[str], list[str]]:
     if baseline.get("schema_version") != SCHEMA_VERSION:
         return [
@@ -1421,8 +1514,16 @@ def main() -> int:
     except (OSError, json.JSONDecodeError) as error:
         print(f"architecture guard: invalid baseline: {error}", file=sys.stderr)
         return 2
+    try:
+        ledger = load_retirement_ledger(root)
+    except ValueError as error:
+        print(f"architecture guard: {error}", file=sys.stderr)
+        return 2
 
     failures, progress = compare(state, baseline)
+    failures.extend(
+        retirement_failures(state.get("rules", {}), ledger, RETIRED_DETECTION_RULES)
+    )
     if args.base_ref:
         try:
             relative_baseline = baseline_path.resolve().relative_to(root)
@@ -1431,6 +1532,30 @@ def main() -> int:
             print(f"architecture guard: cannot compare target baseline: {error}", file=sys.stderr)
             return 2
         if previous_baseline is None:
+            # The ref lookup is keyed by the candidate's baseline path, so a
+            # moved or renamed baseline file would read as "no baseline on
+            # the target" and silently skip the ratchet — a same-change way
+            # to legalize new debt. If the target branch still carries a
+            # baseline at the default path, refuse instead of accepting the
+            # move as an initial baseline (round-5 review minor 2).
+            relocated = None
+            if baseline_path != root / DEFAULT_BASELINE:
+                try:
+                    relocated = baseline_from_git(root, args.base_ref, DEFAULT_BASELINE)
+                except (ValueError, OSError) as error:
+                    print(
+                        f"architecture guard: cannot inspect target baseline: {error}",
+                        file=sys.stderr,
+                    )
+                    return 2
+            if relocated is not None:
+                print(
+                    f"architecture guard: baseline moved away from {DEFAULT_BASELINE} "
+                    f"while {args.base_ref} still carries a baseline there; the ratchet "
+                    "does not treat this as an initial baseline",
+                    file=sys.stderr,
+                )
+                return 2
             print(
                 f"INFO: {args.base_ref} has no architecture baseline; accepting initial baseline"
             )
