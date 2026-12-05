@@ -1060,14 +1060,50 @@ impl VirtualX11Backend {
     /// so the cap is drivable — and pinnable — without spawning Xvfb; the
     /// decision itself is the shared [`open_capacity_rejected`] (one pinned
     /// home for the cap semantic on every stack).
+    /// Drop finished drain workers (their thread already exited at EOF)
+    /// and return the count of the still-active ones. The open gate counts
+    /// this beside the recorded apps (round-9 review P2) so retained
+    /// diagnostic work stays inside the launch limit until it completes —
+    /// without ever cancelling it (diagnostics for still-running apps are
+    /// preserved).
+    fn prune_finished_stderr_drains(&mut self) -> usize {
+        let mut registry = lock_stderr_drains(&self.stderr_drains);
+        if registry.closed {
+            return 0;
+        }
+        registry.workers.retain(|worker| !worker.is_finished());
+        registry.workers.len()
+    }
+
     fn ensure_open_capacity(&mut self) -> Result<(), ComputerUseError> {
         self.prune_dead_children();
-        if open_capacity_rejected(self.children.len()) {
-            return Err(ComputerUseError::failed(format!(
-                "open: the session already has {MAX_OPEN_CHILDREN} apps recorded as \
-                 running on the isolated display; stop the session or let some \
-                 apps exit before opening more"
-            )));
+        // Round-9 review P2: outstanding diagnostic drains are load too —
+        // each holds a thread and a pipe until its last writer exits, and
+        // an app that exited early behind a surviving descendant leaves
+        // exactly such a worker behind. Count the still-active workers next
+        // to the recorded apps (finished ones prune first, the same
+        // live-only pass the cap gives records) so later opens reject while
+        // the session carries the retained work instead of failing from
+        // unaccounted resources past a cap that looked available.
+        // Diagnostics for still-running apps are preserved — the count
+        // never cancels anything.
+        let active_drains = self.prune_finished_stderr_drains();
+        let recorded = self.children.len() + active_drains;
+        if open_capacity_rejected(recorded) {
+            return Err(ComputerUseError::failed(if active_drains == 0 {
+                format!(
+                    "open: the session already has {MAX_OPEN_CHILDREN} apps recorded as \
+                     running on the isolated display; stop the session or let some \
+                     apps exit before opening more"
+                )
+            } else {
+                format!(
+                    "open: the session already carries {recorded} running apps and \
+                     retained diagnostic drains on the isolated display (cap \
+                     {MAX_OPEN_CHILDREN}); stop the session or let some apps exit \
+                     before opening more"
+                )
+            }));
         }
         Ok(())
     }
@@ -4312,6 +4348,94 @@ mod tests {
             backend.children.len(),
             MAX_OPEN_CHILDREN - 1,
             "the prune must keep live verified records"
+        );
+        let _ = sleeper.kill();
+        let _ = sleeper.wait();
+    }
+
+    /// Round-9 review P2: outstanding diagnostic drains are load the cap
+    /// must see — cap-minus-one live records plus two still-active drain
+    /// workers must REFUSE the launch (pre-fix they passed, leaving the
+    /// retained work unaccounted), the refusal names the retained drains,
+    /// and once the drains complete the same gate passes without touching
+    /// the diagnostics of anything still running.
+    #[test]
+    fn open_capacity_counts_retained_diagnostic_drains_toward_the_cap() {
+        let dir = tempfile::Builder::new()
+            .prefix("pinvou3-cu-open-drains-")
+            .tempdir()
+            .expect("temp session dir");
+        let mut sleeper = Command::new("sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sleep fixture");
+        let pid = sleeper.id();
+        let _leak_guard = KillOnDrop(pid);
+        let starttime = process_starttime(pid).expect("read the fixture's start time");
+        let mut backend = backend_with_wm(None, dir.path());
+        backend.children = (0..MAX_OPEN_CHILDREN - 1)
+            .map(|_| ChildRecord {
+                pid,
+                program: "sleep".to_string(),
+                starttime,
+            })
+            .collect();
+        // Two still-active drain workers: sleeping on their own cancel
+        // tokens (a real worker sleeps on it between bounded passes).
+        let mut cancels = Vec::new();
+        for _ in 0..2 {
+            let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let loop_cancel = Arc::clone(&cancel);
+            let worker = std::thread::Builder::new()
+                .spawn(move || {
+                    while !loop_cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                        std::thread::sleep(OPEN_WATCH_POLL);
+                    }
+                })
+                .expect("test worker");
+            cancels.push(Arc::clone(&cancel));
+            record_stderr_drain(
+                &backend.stderr_drains,
+                StderrDrain {
+                    cancel,
+                    worker: Some(worker),
+                },
+            );
+        }
+        let error = backend
+            .ensure_open_capacity()
+            .err()
+            .expect("cap-minus-one live records plus two retained drains must refuse");
+        assert!(
+            error.to_string().contains("retained diagnostic drains"),
+            "the combined refusal must name the retained drains: {error}"
+        );
+        // The drains complete (their writers exited): the same gate passes
+        // and nothing was cancelled before that.
+        for cancel in &cancels {
+            cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if backend.prune_finished_stderr_drains() == 0 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the finished drains must prune promptly"
+            );
+            std::thread::sleep(OPEN_WATCH_POLL);
+        }
+        backend
+            .ensure_open_capacity()
+            .expect("with the retained drains completed the gate passes");
+        assert_eq!(
+            backend.children.len(),
+            MAX_OPEN_CHILDREN - 1,
+            "the live records stay untouched by the drain accounting"
         );
         let _ = sleeper.kill();
         let _ = sleeper.wait();
