@@ -439,7 +439,8 @@ function rebuiltQueuedMetaPayload(item, userText) { return pinvouSharedtauriChat
           sid,
           error: err && err.toString ? err.toString() : err,
         });
-        emitPetEvent("pet:turn_end", sid);
+        const ownsPresentation = !turnOwnerBuffer || turnOwnerBuffer.localTurnAdmission === admission;
+        if (ownsPresentation) emitPetEvent("pet:turn_end", sid);
         const errorText = String(err && err.message ? err.message : err || "");
         const concurrentTurn = errorText.includes("session_turn_in_progress");
         recordAuthoritySyncDiagnostic("local_turn_admission_failed", Object.assign({
@@ -448,7 +449,7 @@ function rebuiltQueuedMetaPayload(item, userText) { return pinvouSharedtauriChat
           error_category: concurrentTurn ? "session_turn_in_progress" : "command_rejected",
           error_present: true,
         }, authoritySyncBufferSnapshot(sid, turnOwnerBuffer)));
-        if (turnOwnerBuffer?.localTurnAdmission === admission) {
+        if (turnOwnerBuffer && ownsPresentation) {
           turnOwnerBuffer.localTurnOwned = false;
           turnOwnerBuffer.localTurnAdmission = null;
         }
@@ -457,9 +458,11 @@ function rebuiltQueuedMetaPayload(item, userText) { return pinvouSharedtauriChat
           state.chatItems = state.chatItems.filter(function (item) {
             return item.id !== submittedUserItemId && item.id !== submittedStreamId;
           });
-          resetPendingAssistant();
-          state.busy = false;
-          stopThinking();
+          if (ownsPresentation) {
+            resetPendingAssistant();
+            state.busy = false;
+            stopThinking();
+          }
         });
         // The failed turn's bubble never rendered, so its <context_update>
         // boundary count was never handed out: return it to the trailing
@@ -469,7 +472,7 @@ function rebuiltQueuedMetaPayload(item, userText) { return pinvouSharedtauriChat
           turnOwnerBuffer.runtimeContextUpdatesPending =
             (turnOwnerBuffer.runtimeContextUpdatesPending || 0) + submittedContextUpdates;
         }
-        if (concurrentTurn && turnOwnerBuffer) {
+        if (concurrentTurn && ownsPresentation && turnOwnerBuffer) {
           markRemoteTurn(sid, turnOwnerBuffer, false, "local_send_concurrent_turn");
         }
         runSyncOnSession(sid, function () {
