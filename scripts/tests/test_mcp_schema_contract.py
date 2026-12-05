@@ -172,7 +172,9 @@ SMOKE = ROOT / "scripts" / "mcp-server-contract-smoke.py"
 # WHATWG base-URL authority bound (#182), quota retention across OAuth
 # refresh (#186), image tool results kept on the wire (#189), and Plan-mode
 # terminal-tool hiding (#190); the mirrored Moonshot MFJS rules are unchanged.
-_PINNED_CODEWHALE_GITLINK = "6ce9fdd5bff3c0e962a5e0af8d69c67a3fe48b70"
+# 2026-12-06b: fc93cfb9 adds structured foreground-execution failure results
+# (#191); the mirrored Moonshot MFJS rules are unchanged.
+_PINNED_CODEWHALE_GITLINK = "fc93cfb924c75af6317c362d387a35283bdaf5b1"
 PPTX_SERVER = ROOT / "pinvou3-app" / "resources" / "mcp-servers" / "pptx" / "server.py"
 
 
