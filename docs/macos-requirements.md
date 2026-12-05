@@ -8,7 +8,7 @@ pinvou3 在 macOS 上支持 **Apple Silicon (arm64) + Intel (x86_64)**（Univers
 |------|------|
 | 处理器 | Apple Silicon (arm64) + Intel (x86_64)，Universal 二进制通吃 |
 | macOS 版本 | 11.0 (Big Sur) 或更高 |
-| 磁盘空间 | 应用本体（不再打包语音引擎、不再按需下载语音模型；macOS 走系统 Speech 框架） |
+| 磁盘空间 | 安装包（Universal dmg）约 150 MB，安装后磁盘占用更高（不再打包语音引擎、不再按需下载语音模型；macOS 走系统 Speech 框架） |
 
 > 语音识别改用 macOS 系统 Speech 框架（系统自带，无需安装）。应用会按当前语言和系统识别器的运行时能力选择路径：支持端上识别时强制在本机处理，否则由 Apple Speech 在线服务处理。该能力不由 Apple Silicon / Intel 架构单独决定。当前 dmg 为 Universal 二进制（arm64 + x86_64），两类 Mac 均可直接运行。
 
@@ -50,7 +50,7 @@ brew install --cask libreoffice
 | PDF 渲染预览 | poppler (`pdftoppm`) | Homebrew / 官网 | https://poppler.freedesktop.org |
 | Office 文档转换 | LibreOffice | Homebrew cask / 官网 | https://www.libreoffice.org/download |
 | Markdown/文档转换 | pandoc | Homebrew / 官网 | https://pandoc.org/installing.html |
-| OCR（扫描件识别） | tesseract | Homebrew / 官网 | https://tesseract-ocr.github.io/tessdoc/Installation.html |
+| OCR（扫描件识别） | tesseract + tesseract-lang（中文语言包，中文识别必需） | Homebrew / 官网 | https://tesseract-ocr.github.io/tessdoc/Installation.html |
 | 压缩包解压 | 7-Zip (`7z`) | Homebrew (`p7zip`) / 官网 | https://www.7-zip.org |
 | 语音输入 | macOS 系统 Speech 框架 | 系统自带（无需安装） | — |
 | 邮件解析 (.msg) | msgconvert (Perl 模块) | `sudo cpan -i Email::Outlook::Message` | — |
