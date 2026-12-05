@@ -386,14 +386,22 @@ try {
   Assert-True ([string]$httpProxy.Address.Scheme -ceq 'http') "the http-scheme proxy keeps its HttpClient branch"
   Assert-True ($null -eq (Get-RuntimeReleaseProxy -Environment @{})) "no proxy environment must resolve to no proxy"
 
-  # Bypass semantics mirror WebProxy for the manual tunnel.
-  $bypassProxy = Get-RuntimeReleaseProxy -Environment @{ HTTPS_PROXY = "https://127.0.0.1:$proxyPort"; NO_PROXY = "api.github.com,example.com" }
-  Assert-True (Test-RuntimeReleaseProxyBypass -Proxy $bypassProxy -Uri ([Uri]'https://api.github.com/pinvou-runtime/locked.bin')) "a listed NO_PROXY host must mark the target bypassed"
-  Assert-True (Test-RuntimeReleaseProxyBypass -Proxy $bypassProxy -Uri ([Uri]'https://example.com/locked.bin')) "the second NO_PROXY entry must bypass too"
-  Assert-True (-not (Test-RuntimeReleaseProxyBypass -Proxy $bypassProxy -Uri ([Uri]'https://github.com/locked.bin'))) "a host absent from NO_PROXY must stay proxied"
-  $catchAll = Get-RuntimeReleaseProxy -Environment @{ HTTPS_PROXY = "https://127.0.0.1:$proxyPort"; NO_PROXY = "*" }
-  Assert-True (Test-RuntimeReleaseProxyBypass -Proxy $catchAll -Uri ([Uri]'https://github.com/locked.bin')) "the '*' entry must bypass every target"
-  Assert-True (-not (Test-RuntimeReleaseProxyBypass -Proxy $null -Uri ([Uri]'https://github.com/locked.bin'))) "no proxy must never claim bypass"
+  # Bypass semantics mirror WebProxy for both branches and are evaluated
+  # INDEPENDENTLY of HTTPS_PROXY (round-9 review P2): an operator who set
+  # only NO_PROXY asked those hosts to connect directly.
+  $bypassPatterns = Get-RuntimeReleaseBypassPatterns -Environment @{ NO_PROXY = "api.github.com,example.com" }
+  Assert-True (Test-RuntimeReleaseProxyBypass -Patterns $bypassPatterns -Uri ([Uri]'https://api.github.com/pinvou-runtime/locked.bin')) "a listed NO_PROXY host must mark the target bypassed"
+  Assert-True (Test-RuntimeReleaseProxyBypass -Patterns $bypassPatterns -Uri ([Uri]'https://example.com/locked.bin')) "the second NO_PROXY entry must bypass too"
+  Assert-True (-not (Test-RuntimeReleaseProxyBypass -Patterns $bypassPatterns -Uri ([Uri]'https://github.com/locked.bin'))) "a host absent from NO_PROXY must stay proxied"
+  $catchAll = Get-RuntimeReleaseBypassPatterns -Environment @{ NO_PROXY = "*" }
+  Assert-True (Test-RuntimeReleaseProxyBypass -Patterns $catchAll -Uri ([Uri]'https://github.com/locked.bin')) "the '*' entry must bypass every target"
+  Assert-True (-not (Test-RuntimeReleaseProxyBypass -Patterns @() -Uri ([Uri]'https://github.com/locked.bin'))) "an empty NO_PROXY must never claim bypass"
+  # NO_PROXY without HTTPS_PROXY: the resolved proxy stays absent (the
+  # HttpClient branch keeps the system default for unmatched hosts) while a
+  # matching host still bypasses.
+  $noOverrideProxy = Get-RuntimeReleaseProxy -Environment @{ NO_PROXY = "api.github.com,example.com" }
+  Assert-True ($null -eq $noOverrideProxy) "NO_PROXY alone must not synthesize a proxy object"
+  Assert-True (Test-RuntimeReleaseProxyBypass -Patterns $bypassPatterns -Uri ([Uri]'https://example.com/locked.bin')) "the NO_PROXY verdict holds with no proxy override configured"
 
   $requestTarget = [Uri]'https://github.com/pinvou-runtime/locked.bin'
 

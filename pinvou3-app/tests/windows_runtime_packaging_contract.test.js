@@ -974,8 +974,18 @@ assert.match(
 );
 assert.match(
   downloadFn,
-  /Test-RuntimeReleaseProxyBypass -Proxy \$proxy -Uri \$Uri/u,
-  "every hop must consult the same bypass list the HttpClient branch honors before tunneling",
+  /\$bypassPatterns = Get-RuntimeReleaseBypassPatterns/u,
+  "NO_PROXY must be evaluated once per download, independently of HTTPS_PROXY (a NO_PROXY-only operator still gets direct hops)",
+);
+assert.match(
+  downloadFn,
+  /Test-RuntimeReleaseProxyBypass -Patterns \$bypassPatterns -Uri \$Uri/u,
+  "every hop must consult the same bypass patterns before tunneling or defaulting",
+);
+assert.match(
+  downloadFn,
+  /-Direct:\(\$bypassed\)/u,
+  "a bypassed hop passes the explicit direct mode down regardless of whether an override exists",
 );
 assert.match(
   downloadFn,
@@ -1010,6 +1020,25 @@ assert.match(
   bypassFn,
   /\$authority -match \$pattern/u,
   "the bypass verdict must evaluate the built NO_PROXY patterns verbatim",
+);
+const bypassPatternsFn = releaseAssetsScript.slice(
+  releaseAssetsScript.indexOf("function Get-RuntimeReleaseBypassPatterns"),
+  releaseAssetsScript.indexOf("function Test-RuntimeReleaseProxyBypass"),
+);
+assert.match(
+  bypassPatternsFn,
+  /\$Environment\['NO_PROXY'\]/u,
+  "the pattern builder must read NO_PROXY from the same environment the proxy resolution reads",
+);
+assert.match(
+  bypassPatternsFn,
+  /return \$bypass/u,
+  "the pattern builder must return the evaluated bypass list for both branches",
+);
+assert.match(
+  releaseAssetsScript,
+  /\$proxy\.BypassList = \[string\[\]\]\(Get-RuntimeReleaseBypassPatterns -Environment \$Environment\)/u,
+  "the explicit WebProxy must source its bypass list from the same independent pattern builder (one NO_PROXY semantics for both branches)",
 );
 const tunnelConnectorFn = releaseAssetsScript.slice(
   releaseAssetsScript.indexOf("function Connect-RuntimeReleaseTunnel"),
@@ -1108,8 +1137,8 @@ assert.match(
 );
 assert.match(
   downloadFn,
-  /-Direct:\(\$null -ne \$proxy -and \$bypassed\)/u,
-  "the bypassed hop must pass the explicit direct mode down to the client factory",
+  /-Direct:\(\$bypassed\)/u,
+  "the bypassed hop must pass the explicit direct mode down to the client factory (a NO_PROXY-only operator bypasses the system default too)",
 );
 
 assert.match(runtimeWrapper, /runtime-descriptor\.json/);
