@@ -2,7 +2,7 @@
 
 > 状态：实施中（Phase 2 app 侧已完成；现行状态以 `docs/plugin-package-spec.md`、`docs/plugin-protocol.md` 与本文为准）。
 > 关联文档：`docs/工具市场.md`（现状设计）、`docs/fork-policy.md`（底座改动边界）；
-> #287 已合入：`docs/capability-governance.md` 为能力治理单一真相源（scope 已按模式泛化、
+> [pinvou-agent#287](https://github.com/Pinvou/pinvou-agent/pull/287) 已合入：`docs/capability-governance.md` 为能力治理单一真相源（scope 已按模式泛化、
 > PackDefaultPolicy / declare_all_modes! 编译期哨兵已就位），本文聚焦市场侧的统一改造。
 
 ## 0. 背景与决策
