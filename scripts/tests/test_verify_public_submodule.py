@@ -41,7 +41,15 @@ class PublicSubmoduleVerifierTests(unittest.TestCase):
                     set -euo pipefail
                     printf '%s\\n' git >> "$PINVOU_FAKE_GIT_CALLS"
 
-                    while [[ "${{1:-}}" == "-c" ]]; do shift 2; done
+                    # round-5 review minor 3: collect this invocation's
+                    # -c key=value overrides instead of discarding them,
+                    # so the remote-op survival guard can require the
+                    # pinning family per call.
+                    SEEN_C=()
+                    while [[ "${{1:-}}" == "-c" ]]; do
+                      SEEN_C+=("$2")
+                      shift 2
+                    done
 
                     if [[ "${{1:-}}" == "-C" ]]; then
                       shift 2
@@ -53,6 +61,13 @@ class PublicSubmoduleVerifierTests(unittest.TestCase):
                       # channels are stripped the same way — the fake call
                       # fails if any of them survives into the remote op.
                       if [[ -n "${{SSL_CERT_FILE:-}}" || -n "${{SSL_CERT_DIR:-}}" || -n "${{GIT_SSL_CAINFO:-}}" || -n "${{GIT_SSL_CAPATH:-}}" ]]; then exit 128; fi
+                      # round-5 review minor 3: the -c override family is part
+                      # of the same hardening; dropping any of these flags
+                      # (e.g. the HTTP/1.1 pin) fails this guard instead of
+                      # only regressing live behaviour.
+                      for expected in http.version=HTTP/1.1 credential.helper= core.askPass= http.extraHeader=; do
+                        [[ " ${{SEEN_C[*]}} " == *" $expected "* ]] || exit 128
+                      done
                     fi
 
                     case "${{1:-}}" in
