@@ -32,7 +32,13 @@ function Get-RuntimeReleaseProxy {
     }
     $proxy.Credentials = [Net.NetworkCredential]::new($name, $secret)
   }
-  $proxy.BypassList = [string[]](Get-RuntimeReleaseBypassPatterns -Environment $Environment)
+  # @() guarantees a non-null empty collection: the builder emits nothing
+  # for an absent/empty/all-ignored NO_PROXY, and the bare pipeline
+  # expression collapses that to $null, which WebProxy.BypassList rejects
+  # on the shipped Framework host (round-9 review P2 — a valid
+  # HTTPS_PROXY-only configuration must not throw before any download).
+  $bypass = @(Get-RuntimeReleaseBypassPatterns -Environment $Environment)
+  $proxy.BypassList = [string[]]$bypass
   return $proxy
 }
 
