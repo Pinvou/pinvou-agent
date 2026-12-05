@@ -113,7 +113,7 @@
       scheduledTaskBackendInput, forgetScheduledTaskTemplateSource, addChatItem, enterDraft,
       switchToSessionInternal, openScheduledRunChatOnce, purgeSessionBuffer, refreshHistoryList,
       normalizeTerminalTail, latestShellToolIsWaitObserver, clearMonitorBaseline,
-      loadSessionModel, setActiveModel, currentDraftModeState, setDraftMode,
+      loadSessionModel, setActiveModel, currentDraftModeState, setDraftMode, initialSessionMode = "yolo",
       applyAuthoritativeModeState, sendMessage, pushUserEcho, dialogOpen, addAttachmentByPath,
       ensureSession, stopMediaTracks, finishVoiceInput, BT_TABLE, PINVOU_SCENE_EVENTS_STORAGE_PREFIX, sessionStates,
       sessionBufferTouchClock, scheduledRunSessionOwners, scheduledRunOwnerTouchClock, MAX_SCHEDULED_RUN_SESSION_OWNERS, scheduledTaskTemplateSources, scheduledTaskRequestTokens,
@@ -695,7 +695,7 @@
       remoteCommittedRevision: "",
       sessionRevision: "",
       planSnapshot: { plan: null, todos: null },
-      modeState: { mode: "yolo" },
+      modeState: { mode: initialSessionMode },
       thinking: { active: false, phase: "thinking", toolName: "", startedAt: 0 },
       tokens: { input: 0, max: state.tokens.max },
       activePersona: null, // 卡片池: 该 session 加持的专家面具(挂件用)
@@ -2158,6 +2158,8 @@
     if (state.activeSessionId !== id) return;
     state.activeSessionId = null;
     loadWorkingSetFrom(freshBuffer());
+    // An unopened desktop session is unknown. A new draft uses the lane default.
+    if (initialSessionMode === null) state.modeState = currentDraftModeState();
   }
 
   // web+tauriSessions 共享
@@ -6088,6 +6090,7 @@
     buf.loadedFromDisk = true;
     buf.sessionRevision = String(saved.transcript_revision || saved.transcriptRevision || buf.sessionRevision || "");
     buf.localTurnOwned = false;
+    buf.localTurnAdmission = null;
     buf.remoteTurnActive = false;
     buf.remoteTerminalSeen = false;
     buf.remoteBaselineMessageCount = null;

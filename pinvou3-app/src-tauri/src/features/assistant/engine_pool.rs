@@ -5068,6 +5068,26 @@ impl EnginePool {
     /// would leave the frontend chip hanging forever. The frontend takes the
     /// Err into its failure-recovery path.
     pub async fn steer(&self, session_id: &str, content: String) -> Result<String> {
+        self.steer_for_turn(session_id, content, None).await
+    }
+
+    pub(crate) async fn steer_for_turn(
+        &self,
+        session_id: &str,
+        content: String,
+        expected_turn_generation: Option<u64>,
+    ) -> Result<String> {
+        // A checked steer must resolve the engine's target while ordinary
+        // submissions are held at the session gate. Legacy callers stay unbound.
+        let turn_lock = if expected_turn_generation.is_some() {
+            Some(self.turn_locks.for_session(session_id).await)
+        } else {
+            None
+        };
+        let _turn_gate = match turn_lock.as_ref() {
+            Some(lock) => Some(lock.lock().await),
+            None => None,
+        };
         // One atomic entry read: engine handle + its incarnation. If the pool
         // rebuilds the engine right after this read, we steer on the OLD
         // engine and stamp with ITS incarnation — the pair stays consistent,
@@ -5079,7 +5099,10 @@ impl EnginePool {
             .get(session_id)
             .map(|e| (e.engine.clone(), e.steer_incarnation));
         let (engine, generation) = require_live_engine_for_steer(entry, session_id)?;
-        let raw = engine.handle.steer(content).await?;
+        let raw = match expected_turn_generation {
+            Some(expected) => engine.try_steer_for_turn(expected, content)?,
+            None => engine.handle.steer(content).await?,
+        };
         Ok(stamp_steer_generation(generation, &raw))
     }
 

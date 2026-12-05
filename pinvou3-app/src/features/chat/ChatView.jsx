@@ -2093,6 +2093,7 @@ const ToolWelcomeCard = ({ toolId, t, onSend }) => {
         && !!(bs && bs.modeState && bs.modeState.multiAgent);
       // Read-only mirror of the swarm mode switch: mood border color of the
       // top-right running overlay (on = purple / off = blue).
+      const composerMode = bs?.modeState?.mode ?? null;
       const swarmModeOn = !!(bs && bs.modeState && bs.modeState.multiAgent);
       const artifactsVisible = Boolean(activeSessionId && artifactsOpen);
       const artifactFullscreenPublicationReady = useRightDockOcclusion(
@@ -2773,7 +2774,7 @@ const ToolWelcomeCard = ({ toolId, t, onSend }) => {
         // hand the bridge a real out-param object.
         meta = meta || {};
         try {
-          dispatchResult = await bridge.chat.sendMessage(visibleOutgoing, meta, voiceOwner);
+          dispatchResult = await bridge.chat.sendMessage(visibleOutgoing, meta, voiceOwner, composerMode);
         } catch (error) {
           pendingModeScopeMigrationRef.current = null;
           throw error;
@@ -2799,7 +2800,7 @@ const ToolWelcomeCard = ({ toolId, t, onSend }) => {
         // as-is: the voice task lane needs to tell "restored" apart from
         // accepted, while ordinary sends treat both as not-false.
         return dispatchResult;
-      }, [activeSessionId, dataVisualizationSceneActive, documentWritingSceneActive, hasReadyAttachment, personalWorkbenchSceneActive, pptDesignSceneActive, sessionMentionEnabled, t, visualPosterSceneActive]);
+      }, [activeSessionId, composerMode, dataVisualizationSceneActive, documentWritingSceneActive, hasReadyAttachment, personalWorkbenchSceneActive, pptDesignSceneActive, sessionMentionEnabled, t, visualPosterSceneActive]);
 
       const sendChatMessage = useCallback(async (text, voiceContext) => {
         const operationId = voiceContext?.operationId
@@ -3311,7 +3312,7 @@ const ToolWelcomeCard = ({ toolId, t, onSend }) => {
           await bridge.interaction.setPlanModeNext();
           return;
         }
-        if (target !== 'yolo' || !isPlan) return;
+        if (target !== 'yolo') return;
         const gateSid = activeSessionId;
         // Post-await re-checks live inside chatYoloGateAllows: the
         // adjudication is for the session captured at click time, and the
@@ -3509,7 +3510,7 @@ const ToolWelcomeCard = ({ toolId, t, onSend }) => {
           console.warn("[pinvou3][chat-ui] interruptAndSendQueued unavailable on this host");
           return;
         }
-        await bridge.chat.interruptAndSendQueued(activeSessionId, queuedId);
+        await bridge.chat.interruptAndSendQueued(activeSessionId, queuedId, composerMode);
       }
 
       /**
