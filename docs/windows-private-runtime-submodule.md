@@ -100,7 +100,8 @@ job 自身只允许 `main`，Environment 可按发布策略进一步配置 prote
 Git LFS 对象。
 
 本地可运行 `npm --prefix pinvou3-app run test:windows-runtime-cache` 验证运行时缓存与物化行为
-（下载由本地夹具替代，不代表真实 HTTP 验证）。`tests/windows_runtime_cache_behavior.ps1` 这一直接调用（不经 npm 包装）的 Windows PowerShell 5.1 测试入口会在使用内置命令前按宿主恢复
+（下载由本地夹具替代，不代表真实 HTTP 验证）。两个 npm 包装的 Windows PowerShell 5.1 测试入口——`test:windows-runtime-cache`（`tests/windows_runtime_cache_behavior.ps1`，导入期经 `init-submodule.ps1` 恢复）与
+`test:windows-runtime-manifest`（`src-tauri/packaging/windows/runtime/scripts/test-runtime-manifest-contract.ps1`，导入期经 `runtime-manifest-contract.ps1` 恢复）——会在使用内置命令前按宿主恢复
 进程内的模块路径，支持从 PowerShell 7 终端直接调用；无需预先清空 `PSModulePath`，不修改用户或机器级配置。
 PowerShell 7 入口及正常 5.1 默认路径保持不变。
 
