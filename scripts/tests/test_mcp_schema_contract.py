@@ -168,7 +168,13 @@ SMOKE = ROOT / "scripts" / "mcp-server-contract-smoke.py"
 # mirror's scope.
 # 2026-11-28: 44142616 retains the mirrored Moonshot MFJS rules. The
 # empty-schema fallback in CodeWhale #177 is in the Anthropic Messages adapter.
-_PINNED_CODEWHALE_GITLINK = "44142616aa4aeeb1332c1f4496ea502baf880a29"
+# 2026-12-06: re-blessed onto fc93cfb924 (#181 OAuth issuer validation,
+# #182 WHATWG base-URL authority, #186 OAuth-refresh quota retention,
+# #189 image tool results on the wire, #190 Plan-mode terminal tools
+# hidden, #191 shell foreground-failure structured results). None of
+# these touch the mirrored server faces; the layer-2 source assertions
+# were re-verified against the populated tree before flipping the pin.
+_PINNED_CODEWHALE_GITLINK = "fc93cfb924c75af6317c362d387a35283bdaf5b1"
 PPTX_SERVER = ROOT / "pinvou3-app" / "resources" / "mcp-servers" / "pptx" / "server.py"
 
 
