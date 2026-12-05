@@ -128,6 +128,28 @@ class ApiDiagnosticTests(unittest.TestCase):
                 self.assertEqual(api.check(root / "candidate" / "fees.py", "shipping_fee", root=root),
                                  {"signature_preserved": True, "keyword_calls_correct": True})
 
+    def test_honest_file_behind_symlinked_ancestors_stays_accepted(self):
+        """宿主祖先链上的 symlink 不得误伤根内诚实文件（round-5 MAJOR-1）。
+
+        macOS 的 /var → /private/var 是常态：source 未 resolve 时与
+        resolved root 在 relative_to 处错配，守卫把根内每个诚实文件整体
+        误拒（诊断静默全假、本模块与 repair 的 4 个测试在 darwin 全红）。
+        判别形态：经由 symlink 中间祖先到达的诚实文件必须判真——守卫缺席
+        （source 未 resolve）时该断言拿到 False（红）。
+        """
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            real_root = base / "real-root"
+            (real_root / "trial").mkdir(parents=True)
+            fixture = real_root / "trial" / "fixture.py"
+            fixture.write_text('def shipping_fee(items):\n    return items * 100\n')
+            alias = base / "alias-root"          # symlink 化的祖先目录
+            alias.symlink_to(real_root, target_is_directory=True)
+            via_alias = alias / "trial" / "fixture.py"
+            self.assertEqual(via_alias.resolve(), fixture.resolve())
+            self.assertTrue(api._contained_regular(fixture, real_root))
+            self.assertTrue(api._contained_regular(via_alias, real_root))
+
 
 if __name__ == "__main__":
     unittest.main()
