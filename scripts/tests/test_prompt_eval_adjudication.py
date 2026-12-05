@@ -28,8 +28,8 @@ class TranscriptAdjudicationTests(unittest.TestCase):
 
     def test_cross_run_application_is_rejected(self):
         # round-i 评审：逐行 KEY_FIELDS 在两次独立运行间完全可能成立，只有
-        # 运行级 run_id（协议 manifest 内容哈希，回执行与注文件都携带）能钉
-        # 住「注与回执同属一次运行」。跨运行应用必须响亮拒绝。
+        # 运行级 run_id（运行器铸造的单次运行 uuid，manifest/回执行/注贯穿
+        # 携带）能钉住「注与回执同属一次运行」。跨运行应用必须响亮拒绝。
         row, annotation = self.fixture()
         stranger, stranger_note = self.fixture()
         stranger_note["run_id"] = "ffffffffffffffff"
@@ -53,6 +53,16 @@ class TranscriptAdjudicationTests(unittest.TestCase):
         legacy_note.pop("run_id")
         with self.assertRaisesRegex(ValueError, "run binding"):
             adjudication.apply([legacy_row], [legacy_note])
+        # 空串不是合法运行身份（round-5 评审 minor 9）：单值集合检查拦不住
+        # 它，而空串绑定会在下游汇总的真值判断里静默关掉 run_mismatch 复核。
+        empty_row, empty_note = self.fixture()
+        empty_row["run_id"] = ""
+        with self.assertRaisesRegex(ValueError, "receipts carry an empty run_id"):
+            adjudication.apply([empty_row], [empty_note])
+        blank_note = dict(annotation)
+        blank_note["run_id"] = ""
+        with self.assertRaisesRegex(ValueError, "note carries an empty run_id"):
+            adjudication.apply([row], [blank_note])
         # 同一 run_id 正常应用，且输出裁决档里留痕 run_id。
         corrected = adjudication.apply([row], [annotation])[0]
         self.assertEqual(corrected["adjudication"]["run_id"], "0123456789abcdef")

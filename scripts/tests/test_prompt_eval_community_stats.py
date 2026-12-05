@@ -334,6 +334,14 @@ class PlanCompletenessTests(PlanFixturesMixin, unittest.TestCase):
             mismatch = stats.input_plan_gaps(root / "foreign" / "results.jsonl", foreign)
             self.assertFalse(mismatch["complete"])
             self.assertEqual(mismatch["run_mismatch"]["manifest"], self.RUN)
+            # 空串 run_id 不是"无绑定"（round-5 评审 minor 9）：声明侧为空串
+            # 时旧真值判断会静默关掉 run_mismatch 检查——必须显式响亮失败；
+            # 回执侧空串混入同样按不匹配处理。
+            blank = [self.suite_row(scenario="consult", repetition=rep, run_id="") for rep in range(2)]
+            self.write_run(root / "blank", self.suite_manifest(["consult"], run=""), blank)
+            blank_gaps = stats.input_plan_gaps(root / "blank" / "results.jsonl", blank)
+            self.assertFalse(blank_gaps["complete"])
+            self.assertEqual(blank_gaps["run_mismatch"]["manifest"], "")
             # 无清单的历史档案：保持现读法。
             self.assertIsNone(stats.input_plan_gaps(root / "legacy" / "results.jsonl", rows))
             # 计划外回执（清单缩小后的外来行）。
