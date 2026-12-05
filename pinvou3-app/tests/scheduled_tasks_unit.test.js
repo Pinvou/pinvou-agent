@@ -52,11 +52,13 @@ const captureFeatureSurfaceGlue = `
 ;(function () {
   const registry = window.__PINVOU_TAURI_BRIDGE_FEATURES__;
   const captured = window.__PINVOU_TEST_FEATURE_SURFACE__ = {};
+  const contexts = window.__PINVOU_TEST_FEATURE_CONTEXTS__ = {};
   Object.keys(registry).forEach(function (name) {
     const factory = registry[name];
     registry[name] = function (context) {
       const feature = factory(context);
       captured[name] = feature;
+      contexts[name] = context;
       return feature;
     };
   });
@@ -1024,6 +1026,9 @@ function createBridgeHarness(sharedStorage, runtimeOptions) {
     calls,
     storageData,
     dialogCalls,
+    desktopChatBuffer: function (sid) {
+      return window.__PINVOU_TEST_FEATURE_CONTEXTS__.chat.sessionStates[sid];
+    },
     getStructuredCloneCalls: function () { return structuredCloneCalls; },
     getWindowEvents: function (type) {
       return dispatchedWindowEvents.filter(function (event) { return !type || event.type === type; });
@@ -6861,10 +6866,19 @@ async function desktopQueueIgnoresLateModeAcknowledgments() {
   await tick();
   assert.equal(typeof nextAck, 'function');
 
+  const buffer = harness.desktopChatBuffer(sid);
+  const nextAdmission = buffer.localTurnAdmission;
+  const echo = { session_id: sid, content: 'next YOLO' };
+  await harness.emit('chat:user_message', echo);
+  assert.strictEqual(buffer.deferredRemoteUserEvent?.payload, echo);
+
   mode = 'plan';
   await bridge.interaction.syncModeState();
-  firstAck();
+  firstAck('3');
   await firstSend;
+  assert.strictEqual(buffer.localTurnAdmission, nextAdmission);
+  assert.strictEqual(buffer.deferredRemoteUserEvent?.payload, echo,
+    'an acknowledgment for the old turn must keep the next turn’s deferred echo');
   failRead = true;
   await bridge.interaction.syncModeState();
   await assert.rejects(bridge.chat.sendMessage('unknown while busy', {}, null, null), /session_mode_changed/);
@@ -6878,8 +6892,55 @@ async function desktopQueueIgnoresLateModeAcknowledgments() {
   assert.equal(await bridge.chat.interruptAndSendQueued(sid, queued.id, null), false);
   assert.equal(bridge.state.get('chat').queued[0].id, queued.id);
   assert.equal(harness.calls.some((call) => call.cmd === 'cancel_generation'), false);
-  nextAck();
+  nextAck('4');
   await tick();
+  assert.equal(buffer.localTurnAdmission.generation, '4');
+  assert.equal(buffer.deferredRemoteUserEvent, null);
+}
+
+async function desktopLateRejectionKeepsSuccessorStreaming() {
+  const harness = createBridgeHarness();
+  const { bridge, handlers } = harness;
+  const sid = 'chat-delayed-rejection';
+  let mode = 'plan';
+  const first = deferred();
+  const second = deferred();
+  handlers.get_mode_state = () => ({ mode });
+  handlers.chat = ({ expectedMode }) => expectedMode === 'plan' ? first.promise : second.promise;
+  await bridge.sessions.switchToSession(sid);
+
+  const firstSend = bridge.chat.sendMessage('first Plan', {}, null, 'plan');
+  const invalidated = 'send_user_message failed: turn reservation invalidated or no longer active';
+  const rejected = assert.rejects(firstSend, error => error === invalidated);
+  await tick();
+  mode = 'yolo';
+  await bridge.interaction.syncModeState();
+  assert.equal(await bridge.chat.sendMessage('next YOLO', {}, null, 'yolo'), true);
+  await harness.emit('chat:done', {
+    session_id: sid,
+    generation: 3,
+    status: 'Interrupted',
+    error: null,
+    shell_cleanup_failed: false,
+    operation_rejected: false,
+  });
+  await tick();
+  assert.equal(harness.calls.filter(call => call.cmd === 'chat').length, 2);
+
+  second.resolve('4');
+  await tick();
+  await harness.emit('chat:delta', { session_id: sid, text: 'next' });
+  const stream = bridge.state.get('chat').chatItems.find(item => item.type === 'assistant' && item.text === 'next');
+  assert.ok(stream, 'the successor is already streaming');
+  first.reject(invalidated);
+  await rejected;
+  await harness.emit('chat:delta', { session_id: sid, text: ' continues' });
+
+  const chat = bridge.state.get('chat');
+  assert.equal(chat.busy, true, 'late rejection must keep the successor busy');
+  assert.equal(chat.chatItems.find(item => item.id === stream.id)?.text, 'next continues');
+  assert.equal(chat.chatItems.some(item => item.type === 'user' && item.text === 'first Plan'), false);
+  assert.equal(harness.desktopChatBuffer(sid).localTurnAdmission.generation, '4');
 }
 
 async function desktopQueueKeepsStaleHeadDuringModeRefresh() {
@@ -9913,6 +9974,7 @@ Promise.resolve()
   .then(function () { return rejectedEditRestoresAuthoritativeTranscript("web"); })
   .then(desktopSendChecksTheDisplayedMode)
   .then(desktopQueueIgnoresLateModeAcknowledgments)
+  .then(desktopLateRejectionKeepsSuccessorStreaming)
   .then(desktopQueueKeepsStaleHeadDuringModeRefresh)
   .then(desktopBackgroundReplyUsesNativeSessionMode)
   .then(desktopModeRejectionRestoresItsOwningDraft)

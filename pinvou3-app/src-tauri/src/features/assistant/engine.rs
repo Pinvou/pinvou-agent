@@ -4716,6 +4716,28 @@ mod submit_gate_bound_wiring_tests {
     }
 
     #[test]
+    fn host_submissions_retire_checked_steers_before_sending() {
+        let src = production_source();
+        for signature in ["async fn send_turn_op(", "async fn send_reserved_turn_op("] {
+            let body = production_body(&src, signature);
+            let retire_at = body
+                .lines()
+                .position(|line| line.trim() == "self.retire_checked_steers();")
+                .expect("the host submission must retire checked steers");
+            let send_at = body
+                .lines()
+                .position(|line| {
+                    line.trim_start().starts_with("match ") && line.contains("self.handle.send(op)")
+                })
+                .expect("the host submission must dispatch the engine operation");
+            assert!(
+                retire_at < send_at,
+                "{signature} must retire before sending"
+            );
+        }
+    }
+
+    #[test]
     fn reclaimed_persistence_join_is_bounded_in_production() {
         let src = production_source();
         let body = production_body(src.as_str(), "async fn finish_reclaimed_lifecycle_turn(");

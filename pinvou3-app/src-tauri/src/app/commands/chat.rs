@@ -96,10 +96,8 @@ pub(crate) async fn chat_with_reservation(
         return Err("empty message".to_string());
     }
     // Use the same snapshot for the comparison and for engine submission.
-    let mode_state = store.mode_state(&sid);
-    if expected_mode.is_some_and(|expected| expected != mode_state.mode) {
-        return Err("session_mode_changed".into());
-    }
+    let (mode_state, reservation) =
+        admit_reserved_chat_mode(store.mode_state(&sid), expected_mode, reservation)?;
     // 默认标题会话用首条消息自动命名（原生代码会话与 ACP 同一语义）。
     // 命名失败不阻断发送——标题是展示层信息，正文投递才是关键路径。
     // A leading session-mention injection block is stripped before the
@@ -603,6 +601,64 @@ fn display_chat_message(
         format!("📎 {names}")
     } else {
         format!("{message}\n\n📎 {names}")
+    }
+}
+
+fn admit_reserved_chat_mode(
+    mode_state: SessionModeState,
+    expected_mode: Option<SerializableMode>,
+    reservation: TurnReservation,
+) -> Result<(SessionModeState, TurnReservation), String> {
+    if expected_mode.is_some_and(|expected| expected != mode_state.mode) {
+        return Err("session_mode_changed".into());
+    }
+    Ok((mode_state, reservation))
+}
+
+#[cfg(test)]
+mod mode_admission_tests {
+    use super::{SerializableMode, SessionModeState, admit_reserved_chat_mode};
+    use crate::features::assistant::engine::TurnLifecycle;
+    use std::sync::Arc;
+
+    #[test]
+    fn mode_mismatch_releases_the_reserved_chat_turn() {
+        let lifecycle = Arc::new(TurnLifecycle::default());
+        let reservation = lifecycle.reserve().unwrap();
+        assert!(lifecycle.reserve().is_err());
+
+        let result = admit_reserved_chat_mode(
+            SessionModeState::default(),
+            Some(SerializableMode::Plan),
+            reservation,
+        );
+        assert!(matches!(result, Err(error) if error == "session_mode_changed"));
+
+        let retry = lifecycle
+            .reserve()
+            .expect("mode rejection must release the turn");
+        let (snapshot, retry) = admit_reserved_chat_mode(
+            SessionModeState::default(),
+            Some(SerializableMode::Yolo),
+            retry,
+        )
+        .unwrap();
+        assert_eq!(snapshot.mode, SerializableMode::Yolo);
+        retry.ensure_active().unwrap();
+    }
+
+    #[test]
+    fn unchecked_chat_keeps_the_session_mode_and_reservation() {
+        let lifecycle = Arc::new(TurnLifecycle::default());
+        let reservation = lifecycle.reserve().unwrap();
+        let plan = SessionModeState {
+            mode: SerializableMode::Plan,
+            ..SessionModeState::default()
+        };
+
+        let (snapshot, reservation) = admit_reserved_chat_mode(plan, None, reservation).unwrap();
+        assert_eq!(snapshot.mode, SerializableMode::Plan);
+        reservation.ensure_active().unwrap();
     }
 }
 
