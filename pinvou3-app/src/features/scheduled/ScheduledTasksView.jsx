@@ -662,6 +662,7 @@ import memoryOrganizeImage from '../../assets/scheduled/memory-organize.jpg';
             const restored = {...pendingPatchRef.current};
             const failureIsCurrent = Object.keys(payload).some(key => latestFieldSequenceRef.current[key] === sequence);
             Object.keys(payload).forEach(key => {
+              // biome-ignore lint/suspicious/noPrototypeBuiltins: Safari 14 floor; Object.hasOwn is unavailable and this call is already the safe form
               if (latestFieldSequenceRef.current[key] === sequence && !Object.prototype.hasOwnProperty.call(restored, key)) {
                 restored[key] = payload[key];
               }

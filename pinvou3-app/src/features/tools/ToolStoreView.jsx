@@ -1101,7 +1101,7 @@ const withUiTimeout = (promise, timeoutMs, fallbackResult) => {
       // entryPoint keeps the call convention (all callers pass 'marketplace');
       // the upstream attempt-provenance read is stripped in the open tree.
       // eslint-disable-next-line no-unused-vars -- call-compat param
-      const beginToolConfiguration = (tool, entryPoint = 'marketplace') => {
+      const beginToolConfiguration = (tool, _entryPoint = 'marketplace') => {
         if (!tool?.backendId) return null;
         const existing = configurationAttemptsRef.current.get(tool.backendId);
         if (existing) return existing;
@@ -1121,7 +1121,7 @@ const withUiTimeout = (promise, timeoutMs, fallbackResult) => {
       // unmount cleanup pass it); per-success tool-state refresh is stripped
       // in the open tree, so the value is intentionally unread.
       // eslint-disable-next-line no-unused-vars -- call-compat param
-      const finishToolConfiguration = (backendId, success) => {
+      const finishToolConfiguration = (backendId, _success) => {
         const attempt = configurationAttemptsRef.current.get(backendId);
         if (!attempt) return;
         configurationAttemptsRef.current.delete(backendId);
@@ -1131,7 +1131,7 @@ const withUiTimeout = (promise, timeoutMs, fallbackResult) => {
       };
       useEffect(() => () => {
         [...configurationAttemptsRef.current.keys()]
-          .forEach(backendId => finishToolConfiguration(backendId, false));
+          .forEach(backendId => { finishToolConfiguration(backendId, false); });
       }, []);
       const [obsidianGuide, setObsidianGuide] = useState(null); // {backendId,name,state,vault_path} 未安装/没库引导
       const [groupBy, setGroupBy] = useState('type'); // 列表视图主维度:'type'(按类型) | 'business'(按业务)
@@ -2492,8 +2492,11 @@ const withUiTimeout = (promise, timeoutMs, fallbackResult) => {
             // flow cards stay stale on "waiting for scan".
             const cancel = () => resetConnectorFlow('wecom');
             return createPortal((
+            // biome-ignore lint/a11y/noStaticElementInteractions: backdrop click-to-close layer; the keyboard path is covered by the dialog's own close/cancel control
             // biome-ignore lint/a11y/useKeyWithClickEvents: backdrop click-to-close layer; the keyboard path is covered by the dialog's cancel control
             <div className="fixed inset-0 z-[200] flex items-center justify-center p-4" style={{ backgroundColor: 'rgba(0,0,0,0.5)', WebkitBackdropFilter: 'blur(8px)', backdropFilter: 'blur(8px)' }} onClick={cancel}>
+              {/* biome-ignore lint/a11y/noStaticElementInteractions: click-bubbling stop layer so backdrop close only fires outside the panel */}
+{/* biome-ignore lint/a11y/useKeyWithClickEvents: click-bubbling stop layer; keyboard events need no bubbling */}
               <div className="bg-white dark:bg-[#1C1C1E] rounded-3xl p-7 w-full max-w-[440px] flex flex-col items-center text-center shadow-2xl" onClick={e => e.stopPropagation()}>
                 <h3 className="text-[19px] font-bold text-slate-900 dark:text-white mb-4">{storeCopy.connectTitle(storeCopy.toolNames.wecom)}</h3>
                 {/* Real auth QR emitted by the backend (wecom-cli --output-qrcode PNG), one scan straight to authorization.
@@ -2923,11 +2926,14 @@ const withUiTimeout = (promise, timeoutMs, fallbackResult) => {
 
           {/* 插件指南弹窗：拖入安装说明 + 插件包介绍 + 规范文档下载 */}
           {showGuide && createPortal((
+            // biome-ignore lint/a11y/noStaticElementInteractions: backdrop click-to-close layer; the keyboard path is covered by the dialog's own close/cancel control
             // biome-ignore lint/a11y/useKeyWithClickEvents: backdrop click-to-close layer; the keyboard path is covered by the dialog header close button
             <div
               className="fixed inset-0 z-[90] flex items-center justify-center p-4 sm:p-6 bg-slate-900/40 dark:bg-black/60 backdrop-blur-md transition-all duration-300"
               onClick={() => setShowGuide(false)}
             >
+              {/* biome-ignore lint/a11y/noStaticElementInteractions: click-bubbling stop layer so backdrop close only fires outside the panel */}
+{/* biome-ignore lint/a11y/useKeyWithClickEvents: click-bubbling stop layer; keyboard events need no bubbling */}
               <div
                 className="relative w-full max-w-2xl bg-white dark:bg-[#1C1C1E] rounded-[28px] shadow-2xl overflow-hidden flex flex-col max-h-[90vh] border border-slate-200/50 dark:border-white/10"
                 onClick={(e) => e.stopPropagation()}
@@ -2972,11 +2978,14 @@ const withUiTimeout = (promise, timeoutMs, fallbackResult) => {
           {/* Detail modal — portal 到 body：否则被主内容区 backdrop-blur 祖先造的包含块困住，
               fixed inset-0 只盖住右侧内容区、盖不到左侧栏。portal 后蒙层铺满整个视口。 */}
           {selectedTool && createPortal((
+            // biome-ignore lint/a11y/noStaticElementInteractions: backdrop click-to-close layer; the keyboard path is covered by the dialog's own close/cancel control
             // biome-ignore lint/a11y/useKeyWithClickEvents: backdrop click-to-close layer; the keyboard path is covered by the dialog header close button
             <div
               className="fixed inset-0 z-[90] flex items-center justify-center p-4 sm:p-6 bg-slate-900/40 dark:bg-black/60 backdrop-blur-md transition-all duration-300"
               onClick={() => setSelectedTool(null)}
             >
+              {/* biome-ignore lint/a11y/noStaticElementInteractions: click-bubbling stop layer so backdrop close only fires outside the panel */}
+{/* biome-ignore lint/a11y/useKeyWithClickEvents: click-bubbling stop layer; keyboard events need no bubbling */}
               <div
                 className="ts-modal-in relative w-full max-w-2xl bg-white dark:bg-[#1C1C1E] rounded-[32px] shadow-2xl overflow-hidden flex flex-col max-h-[90vh] border border-slate-200/50 dark:border-white/10"
                 onClick={(e) => e.stopPropagation()}

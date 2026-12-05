@@ -845,6 +845,7 @@ function closeVoiceAsrSetup() { return pinvouSharedtauriVoice().closeVoiceAsrSet
     // Opening a new recording abandons the previous unsent operation and the
     // completed-but-dismissed result still owned by the composer.
     const previousOperationId = getVoiceOperationId(
+      // biome-ignore lint/suspicious/noPrototypeBuiltins: Safari 14 floor; Object.hasOwn is unavailable and this call is already the safe form
       options && Object.prototype.hasOwnProperty.call(options, "sessionId") ? options.sessionId : state.activeSessionId,
       (options && options.ownerKind) || "chat"
     );
@@ -857,9 +858,10 @@ function closeVoiceAsrSetup() { return pinvouSharedtauriVoice().closeVoiceAsrSet
     const session = {
       id: voiceToken("voice_"),
       operationId: voiceToken("voiceop_"),
-      sessionId: options && Object.prototype.hasOwnProperty.call(options, "sessionId")
-        ? options.sessionId
-        : state.activeSessionId || null,
+      sessionId: options && (
+        // biome-ignore lint/suspicious/noPrototypeBuiltins: Safari 14 floor; Object.hasOwn is unavailable and this call is already the safe form
+        Object.prototype.hasOwnProperty.call(options, "sessionId")
+      ) ? options.sessionId : state.activeSessionId || null,
       ownerKind: (options && options.ownerKind) || "chat",
       draftBeforeStart: String(draftText || ""),
       writeback,

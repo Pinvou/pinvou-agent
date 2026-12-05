@@ -14,7 +14,6 @@
 // The canvas colour comes from the script tag's data-dark-bg attribute so each
 // window can match its own dark root background and avoid a shade pop at mount.
 (function () {
-  'use strict';
 
   const script = document.currentScript;
   const darkBackground = (script && script.dataset.darkBg) || '#131314';

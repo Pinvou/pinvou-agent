@@ -924,7 +924,6 @@ function ConversationUserQuotes({ quotes, hasBody }) {
 function ConversationTurnView({
   turn,
   virtualized = false,
-  sessionId,
   onRetry,
   now,
   pendingByTool = EMPTY_PENDING_BY_TOOL,
