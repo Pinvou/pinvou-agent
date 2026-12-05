@@ -1678,10 +1678,7 @@ impl UserPrefs {
         // keep its metadata authoritative instead of becoming replaceable
         // stock (an ordinary matching CLI Add would otherwise rewrite it in
         // place). Pristine defaults (no preset field at all) stay stock.
-        let explicit_nondefault_preset = self
-            .advanced
-            .model_preset
-            .is_some_and(|preset| preset != ModelPreset::default());
+        let explicit_preset = self.advanced.model_preset.is_some();
         let model = self
             .advanced
             .custom_model_name
@@ -1700,7 +1697,7 @@ impl UserPrefs {
         // legacy configuration is USER data — the key/identity came from the
         // user's old advanced fields — and must stay authoritative. Only a
         // row synthesized from pure defaults is replaceable stock.
-        let legacy_custom = explicit_nondefault_preset
+        let legacy_custom = explicit_preset
             || [
                 &self.advanced.custom_api_key,
                 &self.advanced.custom_model_name,
@@ -2839,6 +2836,21 @@ mod tests {
         assert!(
             !row.first_run_synthesized,
             "an explicit preset-only profile is user data, not replaceable stock"
+        );
+        assert!(!prefs.remove_synthesized_default_row("default"));
+
+        // Round-36 review (zhuowp P2, round fourteen): an explicit preset
+        // EQUAL to the platform default is still an explicit user selection —
+        // it stays authoritative exactly like a non-default one.
+        let mut prefs = UserPrefs::default();
+        prefs.advanced.model_preset = Some(ModelPreset::default());
+        prefs.migrate_models();
+        let row = prefs
+            .model_by_id("default")
+            .expect("explicit-default migration lands the default row");
+        assert!(
+            !row.first_run_synthesized,
+            "an explicit default-preset profile is user data, not replaceable stock"
         );
         assert!(!prefs.remove_synthesized_default_row("default"));
 
