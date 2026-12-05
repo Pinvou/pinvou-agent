@@ -5695,6 +5695,58 @@ async fn open_action_executes_through_the_backend_and_reports_the_pid() {
     );
 }
 
+/// The Linux virtual stack reports an app that exits right after launch as
+/// a backend warning, never an `Err` (the note quotes the program's own
+/// output, and error text lands in the audit log verbatim). The receipt is
+/// then the one place the model learns WHY nothing appeared — pinned at the
+/// tool layer, where the drain happens. Without it the model saw "spawned
+/// … (pid N)" plus a black screenshot and relaunched the same app forever.
+#[tokio::test]
+async fn open_receipt_carries_the_backends_early_exit_note() {
+    let (fixture, _restore) = fixture();
+    fixture.mock.lock().display_target = DisplayTarget::Virtual;
+    fixture.shared.grant_session("s-test");
+    // The backend records the note while `open_app` runs; the tool layer
+    // drains it once the action has executed.
+    let note = "the program exited 50 ms after launch (exit status: 46) and is not \
+               running on the display. Its last output: cannot track application \
+               process";
+    fixture.mock.lock().pending_warnings.push(note.to_string());
+    let result = fixture
+        .tool
+        .execute(
+            json!({"action": "open", "program": "chromium", "args": ["about:blank"]}),
+            &context(&fixture.workspace),
+        )
+        .await;
+    let content = result
+        .ok()
+        .map(|r| r.content)
+        .expect("a spawn that exited is still a successful spawn");
+    assert!(
+        content.contains("spawned chromium with 1 arg(s) (pid 4321)"),
+        "the spawn receipt stays: {content}"
+    );
+    assert!(
+        content.contains(&format!("\nwarning: {note}")),
+        "the early-exit note must follow the receipt verbatim: {content}"
+    );
+    // Drained exactly once: the next action's receipt must not repeat it.
+    fixture.mock.lock().display_target = DisplayTarget::Virtual;
+    let again = fixture
+        .tool
+        .execute(
+            json!({"action": "cursor_position"}),
+            &context(&fixture.workspace),
+        )
+        .await;
+    let again = again.ok().map(|r| r.content).unwrap_or_default();
+    assert!(
+        !again.contains("exited 50 ms"),
+        "the note rides one receipt only: {again}"
+    );
+}
+
 /// R15: a pid-0 launch (the macOS stack's honest "launched, owner unknown")
 /// must be explained IN the receipt, not only in the once-per-session
 /// target note — a model that missed the note would treat 0 as a handle.
