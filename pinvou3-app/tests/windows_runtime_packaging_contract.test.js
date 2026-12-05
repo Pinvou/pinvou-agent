@@ -1037,8 +1037,18 @@ assert.match(
 );
 assert.match(
   releaseAssetsScript,
-  /\$proxy\.BypassList = \[string\[\]\]\(Get-RuntimeReleaseBypassPatterns -Environment \$Environment\)/u,
+  /\$proxy\.BypassList = \[string\[\]\]\$bypass/u,
   "the explicit WebProxy must source its bypass list from the same independent pattern builder (one NO_PROXY semantics for both branches)",
+);
+// Round-9 review P2: the builder emits nothing for an absent/empty/
+// all-ignored NO_PROXY — the bare pipeline expression collapses that to
+// $null and WebProxy.BypassList rejects null on the shipped Framework
+// host, so the assignment must capture a guaranteed non-null empty
+// collection (statement-anchored: reverting to the bare cast is RED).
+assert.match(
+  releaseAssetsScript,
+  /\$bypass = @\(Get-RuntimeReleaseBypassPatterns -Environment \$Environment\)\s*\r?\n\s*\$proxy\.BypassList = \[string\[\]\]\$bypass/u,
+  "the bypass assignment must capture the builder output as a guaranteed non-null empty collection (statement-anchored: the bare cast is RED on an HTTPS_PROXY-only configuration)",
 );
 const tunnelConnectorFn = releaseAssetsScript.slice(
   releaseAssetsScript.indexOf("function Connect-RuntimeReleaseTunnel"),
