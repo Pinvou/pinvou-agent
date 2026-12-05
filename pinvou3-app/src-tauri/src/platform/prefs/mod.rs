@@ -2624,6 +2624,19 @@ mod tests {
             "",
             "a non-openai vendor keeps the Chat wire"
         );
+        record.vendor = Some("openai".into());
+        record.endpoint_mode = Some("chat".into());
+        assert_eq!(
+            record.effective_route(),
+            "chat",
+            "an explicit endpoint_mode beats the vendor-stamped arm (J round-16 P3 parity)"
+        );
+        record.endpoint_mode = None;
+        assert_eq!(
+            record.effective_route(),
+            "openai_responses",
+            "clearing the explicit mode restores the vendor-stamped derivation"
+        );
         record.endpoint_mode = Some("Anthropic_Messages".into());
         assert_eq!(
             record.effective_route(),

@@ -223,11 +223,19 @@ export function effectiveRouteKey(endpointMode, preset, modelId, baseUrl) {
  * that pairing — vendor stamps come from catalog groups where the openai
  * vendor implies the openai preset — but CLI/native-created records can,
  * so the record-derived key books mirror the engine fold exactly.
+ *
+ * Precedence mirrors the Rust arm exactly (J round-16 P3 parity): an
+ * explicit endpoint_mode wins FIRST, before the vendor-stamped leg is
+ * even consulted — a record that explicitly configures a wire keeps that
+ * wire regardless of a retained stamp, on both layers.
  * @param {{endpoint_mode?: string|null, preset?: string|null, model?: string|null, base_url?: string|null, vendor?: string|null}} model SavedModel-shaped record.
  * @returns {string} Route key ('' = default Chat Completions wire).
  */
 export function savedModelEffectiveRoute(model) {
   const record = model || {};
+  if ((record.endpoint_mode || '').trim()) {
+    return effectiveRouteKey(record.endpoint_mode, record.preset, record.model, record.base_url);
+  }
   if (record.preset !== 'openai'
     && typeof record.vendor === 'string'
     && record.vendor.trim().toLowerCase() === 'openai'

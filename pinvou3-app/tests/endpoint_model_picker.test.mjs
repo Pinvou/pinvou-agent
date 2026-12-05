@@ -331,6 +331,25 @@ test('savedModelEffectiveRoute carries the vendor-stamped leg (bridge is_openai_
     '',
     'a non-openai vendor keeps the Chat wire',
   );
+  // Explicit endpoint_mode wins BEFORE the vendor leg (J round-16 P3
+  // parity, mirroring the Rust SavedModel::effective_route order): a
+  // retained vendor="openai" stamp must not override the explicitly
+  // configured wire.
+  assert.equal(
+    savedModelEffectiveRoute({ id: 'v5', model: 'gpt-6', base_url: 'https://api.openai.com/v1', preset: 'openai_compatible', endpoint_mode: 'chat', vendor: 'openai' }),
+    'chat',
+    'an explicit Chat configuration beats the vendor-stamped Responses derivation',
+  );
+  assert.equal(
+    savedModelEffectiveRoute({ id: 'v6', model: 'gpt-6', base_url: 'https://api.openai.com/v1', preset: 'openai_compatible', endpoint_mode: '  Anthropic_Messages ', vendor: 'OpenAI' }),
+    'anthropic_messages',
+    'the explicit mode wins with case/whitespace folds applied',
+  );
+  assert.equal(
+    savedModelEffectiveRoute({ id: 'v7', model: 'gpt-6', base_url: 'https://api.openai.com/v1', preset: 'openai_compatible', endpoint_mode: '   ', vendor: 'openai' }),
+    'openai_responses',
+    'a whitespace-only endpoint_mode is not an explicit choice',
+  );
 });
 test('splitBatchAdd judges the route: a Chat record does not block a Responses row (r10/r11 review P2)', () => {
   // The read-side entry points (row saved/disabled tags, the batch prefilter)
