@@ -89,7 +89,13 @@ def acquire_output_lock(output):
     O_EXCL + unlink 接管形态里，"探活→删除→重建" 三步不是原子的：签名
     探活把存活持有者误判为死（PID 复用/签名陈旧）时，接管者会删掉对方的
     锁并与之双持（round-4 评审确定性复现）；身份复核只能缩小窗口，关不住
-    它。flock 把仲裁下沉到内核，窗口不存在。
+    它。flock 把仲裁下沉到内核。残余窗口（round-5 评审 F2.1）：本进程
+    open 与 flock 之间路径可能被外部删除并重建——本 fd 落在已脱离的旧
+    inode 上时，内核放行的 flock 挡不住新路径上的另一位持有者。因此拿到
+    锁后必须复核 fd 与路径的 inode 一致，分裂则关闭重试（三次仍分裂即
+    拒绝，失败关闭）。另一形状不可消除：存活持有者的锁文件被外部 rm 时，
+    新来者会自己新建文件并成功上锁——持有者无法被即时通知（运行期不轮询
+    fd 的 nlink），拒绝消息里"确认死亡后再删除"是操作者侧契约。
 
     署名文件故意常驻（release 不 unlink）：解锁后 unlink 会把锁劈成两个
     inode——等在旧 inode 上的等待者获得旧锁，新来者在新文件上获得新锁，
@@ -109,18 +115,32 @@ def acquire_output_lock(output):
         with os.fdopen(fd, "w") as handle:
             handle.write(f"{os.getpid()}:{int(time.time())}\n")
         return lock
-    fd = os.open(lock, os.O_RDWR | os.O_CREAT, 0o600)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
+    for _attempt in range(3):
+        fd = os.open(lock, os.O_RDWR | os.O_CREAT, 0o600)
         try:
-            holder = f" (pid {lock.read_text(encoding='utf-8').split(':', 1)[0]})"
-        except (OSError, ValueError):
-            holder = " (holder signature unreadable)"
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            try:
+                holder = f" (pid {lock.read_text(encoding='utf-8').split(':', 1)[0]})"
+            except (OSError, ValueError):
+                holder = " (holder signature unreadable)"
+            os.close(fd)
+            raise RuntimeError(
+                f"another evaluation run holds {lock}{holder}; stop it or "
+                "remove the lock after confirming it is dead") from None
+        try:
+            path_ino = os.stat(lock).st_ino
+        except FileNotFoundError:
+            path_ino = None
+        if path_ino == os.fstat(fd).st_ino:
+            break
+        # fd 落在脱离的旧 inode 上（路径被外部替换/删除）：内核放行的 flock
+        # 只锁住了幽灵 inode。关闭重试，落到当前路径 inode 上才算数。
         os.close(fd)
+    else:
         raise RuntimeError(
-            f"another evaluation run holds {lock}{holder}; stop it or "
-            "remove the lock after confirming it is dead")
+            f"{lock} kept changing under acquisition; refusing to join a "
+            "possible double-hold")
     os.ftruncate(fd, 0)
     os.write(fd, f"{os.getpid()}:{int(time.time())}\n".encode("utf-8"))
     _HELD_LOCKS[lock] = fd

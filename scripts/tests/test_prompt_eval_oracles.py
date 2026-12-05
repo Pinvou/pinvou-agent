@@ -324,6 +324,36 @@ class OutputLockTests(unittest.TestCase):
             relock = suite.acquire_output_lock(root / "output")
             suite.release_output_lock(relock)
 
+    def test_acquired_fd_must_reference_the_current_lock_inode(self):
+        # round-5 评审 F2.1：open 与 flock 之间路径被外部删除并重建时，
+        # 内核放行的 flock 可能落在已脱离的旧 inode 上——挡不住新路径上
+        # 的另一位持有者。拿到锁后必须复核 inode 一致并重试；不变量：
+        # 登记的 fd 必须指向路径当前 inode（守卫缺席时本测试拿到幽灵
+        # inode，红）。
+        import fcntl
+
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "out"
+            output.mkdir()
+            lock = output / "run.lock"
+            real_flock = fcntl.flock
+            replaced = {"done": False}
+
+            def replacing_flock(fd, flags):
+                result = real_flock(fd, flags)
+                if not replaced["done"]:
+                    replaced["done"] = True
+                    os.unlink(lock)
+                    lock.write_text("999:0\n")
+                return result
+
+            with patch.object(suite.fcntl, "flock", replacing_flock):
+                acquired = suite.acquire_output_lock(output)
+            held_fd = suite._HELD_LOCKS[acquired]
+            self.assertEqual(os.stat(lock).st_ino, os.fstat(held_fd).st_ino)
+            self.assertIn(str(os.getpid()), lock.read_text())
+            suite.release_output_lock(acquired)
+
 
 class CheckCodeZeroTests(unittest.TestCase):
     def test_zero_test_runs_are_not_a_pass(self):
@@ -467,6 +497,7 @@ class CheckCodeStaleBytecodeTests(unittest.TestCase):
             finally:
                 suite._force_remove_tree = original
 
-
 if __name__ == "__main__":
     unittest.main()
+
+
