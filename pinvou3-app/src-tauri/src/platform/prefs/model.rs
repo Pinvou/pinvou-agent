@@ -127,6 +127,62 @@ pub(crate) fn canonical_url_key(value: &str) -> String {
     key
 }
 
+/// Official-OpenAI endpoint check for the identity's route dimension
+/// (round-16, zhuowp P2). The remap must not silently switch a hand-edited
+/// `preset = "openai"` (or vendor-stamped) record pointed at an aggregator
+/// or private host: those keep the Chat wire today, and a
+/// strictly-Responses-only feature set is exactly what the
+/// `openai_responses` preset group is the explicit opt-in for. Moved here
+/// from bridge.rs (2026-12-06) so `SavedModel::effective_route` and the
+/// engine's `uses_responses_wire` share one definition — features→platform
+/// 依赖方向允许 prefs 定义、bridge 消费。
+pub(crate) fn is_official_openai_base_url(base_url: &str) -> bool {
+    // Lowercase before stripping the `/v1` suffix: the strip is
+    // case-sensitive, so `https://api.openai.com/V1` (an odd-but-legitimate
+    // spelling of the official host) must normalize to the official form
+    // rather than silently keep the Chat wire for a GPT id.
+    let normalized = base_url
+        .trim()
+        .trim_end_matches('/')
+        .to_ascii_lowercase()
+        .trim_end_matches("/v1")
+        .to_string();
+    matches!(normalized.as_str(), "https://api.openai.com")
+}
+
+/// GPT-model predicate for "the Responses API supports function calling"
+/// under OpenAI's official wording (whether the OpenAI preset switches to
+/// the Responses wire for a model id).
+///
+/// Scope = Pinvou catalog ∩ official OpenAI Responses support (verified
+/// 2026-09-29 against the per-model pages,
+/// developers.openai.com/api/docs/models/*: every model's endpoint table
+/// lists `v1/responses` Supported with supported features including
+/// function_calling):
+/// - gpt-6 family (sol/luna/astra and later gpt-6* names): astra's tool
+///   calling is Responses-only, and sol/luna support function calling on the
+///   Chat protocol only at effort=none;
+/// - gpt-5.6 family (sol/terra/luna and date snapshots), gpt-5.5 family
+///   (incl. -pro and date snapshots, matching the base
+///   `is_openai_gpt_55_api_model` snapshot rule), and gpt-5.4-mini.
+/// Hand-typed ids outside the catalog (possibly Chat-only legacy models) do
+/// not match and keep the Chat wire; endpoints that must force Responses
+/// should use the dedicated `openai_responses` preset.
+/// Frontend mirrors: model-catalog.js `isOpenaiResponsesWireModel` (the
+/// tier UI depends on it) and endpoint-model-picker-logic.js
+/// `isOpenaiResponsesWireModelId` (the identity fold depends on it;
+/// endpoint_model_picker.test.mjs pins the prefix sets equal mechanically).
+/// Moved here from bridge.rs (2026-12-06) alongside
+/// [`is_official_openai_base_url`] — one definition shared by
+/// `SavedModel::effective_route` and the engine's `uses_responses_wire`.
+pub(crate) fn openai_responses_wire_model(model: &str) -> bool {
+    let lower = model.trim().to_ascii_lowercase();
+    lower.starts_with("gpt-6")
+        || lower.starts_with("gpt-5.6")
+        || lower.starts_with("gpt-5.5")
+        || lower.starts_with("gpt-5.4-mini")
+}
+
 pub(super) fn migrated_minimax_base_url(value: &str) -> Option<String> {
     const LEGACY_ORIGIN: &str = "https://api.minimax.chat";
     const CURRENT_ORIGIN: &str = "https://api.minimaxi.com";

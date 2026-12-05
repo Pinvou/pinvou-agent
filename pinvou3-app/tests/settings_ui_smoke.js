@@ -676,7 +676,7 @@ assert.match(
 );
 assert.match(
   settingsViewSource,
-  /const formPair = identityPair\(model\.trim\(\), baseUrl\.trim\(\), effectiveRouteKey\(endpointMode, preset\), preset\);[\s\S]{0,700}const editingPair = initial && initial\.id\s*\n\s*\? identityPair\(initial\.model, initial\.base_url, savedModelEffectiveRoute\(initial\), initial\.preset\)\s*\n\s*: null;\s*\n\s*const savedOthers = savedIdentityPairs\(\(models \|\| \[\]\)\.filter\(saved => saved && saved\.id !== initial\.id\)\)\s*\n\s*\.filter\(other => !editingPair \|\| other\.exact !== editingPair\.exact\);/,
+  /const formPair = identityPair\(model\.trim\(\), baseUrl\.trim\(\), effectiveRouteKey\(endpointMode, preset, model\.trim\(\), baseUrl\.trim\(\)\), preset\);[\s\S]{0,700}const editingPair = initial && initial\.id\s*\n\s*\? identityPair\(initial\.model, initial\.base_url, savedModelEffectiveRoute\(initial\), initial\.preset\)\s*\n\s*: null;\s*\n\s*const savedOthers = savedIdentityPairs\(\(models \|\| \[\]\)\.filter\(saved => saved && saved\.id !== initial\.id\)\)\s*\n\s*\.filter\(other => !editingPair \|\| other\.exact !== editingPair\.exact\);/,
   'the form guard must build identity PAIRS over the saved list minus the edited record, then drop any pair sharing the edited record exact key (round-36 browser evidence: the detector-row edit path passes a draft id, so the record itself stayed in others and conflicted with itself, defeating the introduced test)',
 );
 assert.match(
@@ -754,7 +754,7 @@ assert.match(
 );
 assert.match(
   settingsViewSource,
-  /const formKeys = modelDuplicationKeys\(model\.trim\(\), baseUrl\.trim\(\), effectiveRouteKey\(endpointMode, preset\), preset\);\s*if \(inFlightHits\(formKeys\)\) return;/,
+  /const formKeys = modelDuplicationKeys\(model\.trim\(\), baseUrl\.trim\(\), effectiveRouteKey\(endpointMode, preset, model\.trim\(\), baseUrl\.trim\(\)\), preset\);\s*if \(inFlightHits\(formKeys\)\) return;/,
   'doSave must refuse an identity already in flight from another entry (endpoint pick/batch/local row) — the ref-only shape cannot see across entries or remounts; the identity carries the effective wire route (r10 review P2) and BOTH identity keys (round-35 review P2)',
 );
 assert.match(
@@ -764,7 +764,7 @@ assert.match(
 );
 assert.match(
   settingsViewSource,
-  /const pickKeys = modelDuplicationKeys\(row\.id, baseUrl\.trim\(\), effectiveRouteKey\(endpointMode, preset\), preset\);\s*if \(inFlightHits\(pickKeys\)\) return;/,
+  /const pickKeys = modelDuplicationKeys\(row\.id, baseUrl\.trim\(\), effectiveRouteKey\(endpointMode, preset, row\.id, baseUrl\.trim\(\)\), preset\);\s*if \(inFlightHits\(pickKeys\)\) return;/,
   'the endpoint pick must refuse an identity already in flight (the local-save-pending → endpoint re-add repro) and register its own — note rows key on row.id, the payload model field; the identity carries the effective wire route (r10 review P2) and BOTH identity keys (round-35 review P2)',
 );
 assert.match(
@@ -1081,6 +1081,30 @@ assert.match(
   assert.ok(
     suffixArm >= 0 && reStrip > suffixArm && minimax > reStrip && ret > minimax,
     'normalizeBaseUrlKey must keep the order idempotent suffix fold → exposed-slash re-trim → minimax swap → scheme+authority-only case fold (the repeated-separator slash folds before the canonical key — review P2)',
+  );
+}
+// Round-16 (zhuowp P2): the identity fold must remap the official OpenAI
+// catalog configuration to the Responses wire — bridge.rs
+// uses_responses_wire already runs preset="openai" × a Responses wire
+// model × the official host on the Responses protocol, so a Chat ('') fold
+// here lets the official gpt-6.1-sol entry and the same destination added
+// through the custom Responses form save as two rows for one wire.
+// Pinned as ordered standalone shapes (arm after the preset folds), immune
+// to comment growth.
+{
+  const pickerSource = fs.readFileSync(path.join(__dirname, '..', 'src', 'features', 'settings', 'endpoint-model-picker-logic.js'), 'utf8');
+  const armShape = /if \(preset === 'openai'\s*\n\s*&& isOpenaiResponsesWireModelId\(modelId\)\s*\n\s*&& isOfficialOpenaiBaseUrl\(baseUrl\)\) \{\s*\n\s*return 'openai_responses';\s*\n\s*\}/;
+  assert.match(
+    pickerSource,
+    armShape,
+    'effectiveRouteKey must carry the official-OpenAI Responses arm (openai preset × Responses wire model × official host → openai_responses): the engine runs that configuration on the Responses wire, so the identity must fold the same three facts or the official catalog entry and the custom Responses form save two rows for one destination (round-16 zhuowp P2)',
+  );
+  const presets = pickerSource.indexOf("if (preset === 'openai_responses') return 'openai_responses';");
+  const arm = pickerSource.search(armShape);
+  const vendorLeg = pickerSource.indexOf("record.vendor.trim().toLowerCase() === 'openai'");
+  assert.ok(
+    presets >= 0 && arm > presets && vendorLeg > arm,
+    'the fold order must be explicit endpoint_mode → preset folds → official-OpenAI arm, with the record fold carrying the vendor-stamped leg after the arm (mirror of bridge.rs uses_responses_wire: preset/vendor route × openai_responses_wire_model × is_official_openai_base_url)',
   );
 }
 assert.match(

@@ -47,6 +47,9 @@ const {
   modelDuplicationKeys,
   effectiveRouteKey,
   savedModelKeys,
+  savedModelEffectiveRoute,
+  isOpenaiResponsesWireModelId,
+  isOfficialOpenaiBaseUrl,
   normalizeDiscoveredRows,
   filterModelRows,
   splitBatchAdd,
@@ -178,6 +181,155 @@ test('effectiveRouteKey distinguishes Messages from Chat at null endpoint_mode (
     effectiveRouteKey(null, 'anthropic'),
     effectiveRouteKey(null, 'openai_compatible'),
     'Messages and Chat must not share the default identity key'
+  );
+});
+test('effectiveRouteKey folds the official OpenAI catalog entry to the Responses wire (round-16 zhuowp P2)', () => {
+  // bridge.rs uses_responses_wire remaps preset="openai" × a Responses
+  // wire model × the official host to the Responses wire; the identity
+  // fold must say the same or the official gpt-6.1-sol entry and the same
+  // destination added through the custom Responses form save as two rows
+  // for one wire.
+  assert.equal(
+    effectiveRouteKey(null, 'openai', 'gpt-6.1-sol', 'https://api.openai.com/v1'),
+    'openai_responses',
+    'the official catalog entry is a Responses configuration',
+  );
+  // URL normalization pinned to the bridge arm (trim/slash/case/v1 order).
+  assert.equal(
+    effectiveRouteKey(null, 'openai', 'gpt-6.1-sol', '  https://API.OPENAI.com/v1/  '),
+    'openai_responses',
+  );
+  assert.equal(
+    effectiveRouteKey(null, 'openai', 'gpt-6.1-sol', 'https://api.openai.com/V1'),
+    'openai_responses',
+    'lowercase runs before the /v1 strip, mirroring the Rust order',
+  );
+  // Aggregator/private hosts keep the Chat wire: a hand-edited
+  // preset="openai" record must not silently change protocol.
+  assert.equal(
+    effectiveRouteKey(null, 'openai', 'gpt-6.1-sol', 'https://relay.example.com/v1'),
+    '',
+  );
+  // Hand-typed ids outside the catalog prefix set keep the Chat wire.
+  assert.equal(
+    effectiveRouteKey(null, 'openai', 'text-embedding-3-large', 'https://api.openai.com/v1'),
+    '',
+  );
+  assert.equal(
+    effectiveRouteKey(null, 'openai', 'gpt-4o-mini', 'https://api.openai.com/v1'),
+    '',
+    'legacy chat-only ids stay on the Chat wire',
+  );
+  // The explicit endpoint_mode still wins over the derived arm.
+  assert.equal(
+    effectiveRouteKey('anthropic_messages', 'openai', 'gpt-6.1-sol', 'https://api.openai.com/v1'),
+    'anthropic_messages',
+  );
+  // Without model/URL context the arm stays off — preset="openai" alone
+  // is still the Chat configuration for an unknown id.
+  assert.equal(effectiveRouteKey(null, 'openai'), '');
+});
+test('isOpenaiResponsesWireModelId mirrors the bridge prefix set', () => {
+  // The prefix list must equal bridge.rs openai_responses_wire_model's
+  // list (catalog ∩ official Responses support, verified 2026-09-29; see
+  // the Rust doc): every id below hits, everything else misses.
+  for (const id of ['gpt-6', 'gpt-6.1-sol', 'GPT-5.6-terra', 'gpt-5.5-pro', 'gpt-5.4-mini', '  gpt-5.4-mini-latest ']) {
+    assert.ok(isOpenaiResponsesWireModelId(id), String(id));
+  }
+  for (const id of ['', null, undefined, 'gpt-4o-mini', 'gpt-5.3', 'text-embedding-3-large', 'oomi-gpt-6']) {
+    assert.equal(isOpenaiResponsesWireModelId(id), false, String(id));
+  }
+  // Prefix semantics, mirroring the Rust starts_with arm: even a
+  // non-catalog spelling sharing the prefix rides Responses.
+  assert.ok(isOpenaiResponsesWireModelId('gpt-5.5x'), 'prefix match, not whole-id');
+  // Mechanical cross-language pin (same technique as
+  // model_catalog_grouping.test.js): extract the literal prefixes from
+  // prefs/model.rs openai_responses_wire_model and compare — a new family
+  // added on one side would otherwise silently drift on the other.
+  const rustSrc = fs.readFileSync(
+    path.join(root, 'src-tauri', 'src', 'platform', 'prefs', 'model.rs'),
+    'utf8',
+  );
+  const rustStart = rustSrc.indexOf('fn openai_responses_wire_model(');
+  assert.notStrictEqual(rustStart, -1, 'prefs/model.rs predicate moved — update this guard');
+  const rustBody = rustSrc.slice(rustStart, rustSrc.indexOf('\n}', rustStart));
+  const rustPrefixes = [...rustBody.matchAll(/starts_with\("([^"]+)"\)/g)].map(m => m[1]).sort((a, b) => a.localeCompare(b));
+  const jsBody = String(isOpenaiResponsesWireModelId);
+  const jsPrefixes = [...jsBody.matchAll(/startsWith\('([^']+)'\)/g)].map(m => m[1]).sort((a, b) => a.localeCompare(b));
+  assert.ok(rustPrefixes.length >= 4, 'rust prefixes parsed: ' + rustPrefixes.join(', '));
+  assert.deepStrictEqual(jsPrefixes, rustPrefixes);
+});
+test('isOfficialOpenaiBaseUrl mirrors the bridge endpoint fold', () => {
+  assert.equal(isOfficialOpenaiBaseUrl('https://api.openai.com'), true);
+  assert.equal(isOfficialOpenaiBaseUrl('https://api.openai.com/v1'), true);
+  assert.equal(isOfficialOpenaiBaseUrl('https://api.openai.com/V1'), true);
+  assert.equal(isOfficialOpenaiBaseUrl('https://api.openai.com/v1/'), true);
+  assert.equal(isOfficialOpenaiBaseUrl('  https://API.OPENAI.COM/v1  '), true);
+  assert.equal(isOfficialOpenaiBaseUrl('https://api.openai.com/v1/v1'), true, 'the Rust trim_end_matches strips repeated /v1 suffixes');
+  assert.equal(isOfficialOpenaiBaseUrl('https://api.openai.com.evil.test/v1'), false);
+  assert.equal(isOfficialOpenaiBaseUrl('http://api.openai.com/v1'), false, 'the scheme is part of the official form');
+  assert.equal(isOfficialOpenaiBaseUrl(''), false);
+  assert.equal(isOfficialOpenaiBaseUrl(null), false);
+});
+test('the official catalog entry and the custom Responses form share one identity (round-16 zhuowp P2 regression)', () => {
+  // zhuowp's repro: save the official catalog entry (gpt-6.1-sol), then
+  // add the same model/URL through the custom Responses form. Both rows
+  // configure one Responses destination — the keys must collide so the
+  // second save is refused, while a genuinely different configured wire
+  // stays distinct.
+  const official = { id: 'off1', model: 'gpt-6.1-sol', base_url: 'https://api.openai.com/v1', preset: 'openai', endpoint_mode: null, vendor: 'openai' };
+  // The explicit Chat configuration of the same id/URL is the
+  // "genuinely different wire" control (an explicit endpoint_mode wins).
+  const chatExplicit = { id: 'chat1', model: 'gpt-6.1-sol', base_url: 'https://api.openai.com/v1', preset: 'openai', endpoint_mode: 'chat', vendor: 'openai' };
+  const saved = savedModelKeys([official, chatExplicit]);
+  assert.equal(saved.size, 2, 'two configured wires for one destination stay two identities: ' + [...saved].join(' | '));
+  assert.equal(savedModelEffectiveRoute(official), 'openai_responses', 'the official entry folds to the Responses wire');
+  assert.equal(savedModelEffectiveRoute(chatExplicit), 'chat', 'the explicit Chat configuration keeps its wire');
+  // The custom Responses form's incoming identity for the same destination
+  // hits the official entry's key (refused), not the Chat one.
+  const responsesFormKeys = modelDuplicationKeys(
+    'gpt-6.1-sol',
+    'https://api.openai.com/v1',
+    effectiveRouteKey(null, 'openai_responses'),
+    'openai_responses',
+  );
+  assert.ok(keysHit(responsesFormKeys, saved), 'the same destination through the Responses form hits the official entry key');
+  const chatFormKeys = modelDuplicationKeys(
+    'gpt-6.1-sol',
+    'https://api.openai.com/v1',
+    effectiveRouteKey('chat', 'openai'),
+    'openai',
+  );
+  assert.ok(keysHit(chatFormKeys, saved), 'the explicit Chat form configuration hits the chat sibling key');
+  assert.ok(!keysHit(chatFormKeys, savedModelKeys([official])), 'the Chat and Responses forms must not collapse into one identity');
+  // Batch guard: a discovery row for the official id is a duplicate
+  // against the saved official entry under the responses endpoint mode.
+  const plan = splitBatchAdd([{ id: 'gpt-6.1-sol' }], saved, 'https://api.openai.com/v1', 'openai_responses', 'openai_responses');
+  assert.equal(plan.addable.length, 0, 'the Responses-form add of the same destination is refused');
+  assert.equal(plan.duplicates, 1);
+});
+test('savedModelEffectiveRoute carries the vendor-stamped leg (bridge is_openai_route second arm)', () => {
+  // UI lanes cannot produce vendor="openai" outside the openai preset
+  // (vendor stamps come from catalog groups), but CLI/native-created
+  // records can: the record fold must mirror the engine fold exactly.
+  assert.equal(
+    savedModelEffectiveRoute({ id: 'v1', model: 'gpt-6', base_url: 'https://api.openai.com/v1', preset: 'openai_compatible', endpoint_mode: null, vendor: 'openai' }),
+    'openai_responses',
+  );
+  assert.equal(
+    savedModelEffectiveRoute({ id: 'v2', model: 'gpt-6', base_url: 'https://api.openai.com/v1', preset: 'openai_compatible', endpoint_mode: null, vendor: 'OpenAI' }),
+    'openai_responses',
+    'the vendor match is ASCII-case-insensitive',
+  );
+  assert.equal(
+    savedModelEffectiveRoute({ id: 'v3', model: 'gpt-6', base_url: 'https://relay.example.com/v1', preset: 'openai_compatible', endpoint_mode: null, vendor: 'openai' }),
+    '',
+    'a non-official host keeps the Chat wire',
+  );
+  assert.equal(
+    savedModelEffectiveRoute({ id: 'v4', model: 'gpt-6', base_url: 'https://api.openai.com/v1', preset: 'openai_compatible', endpoint_mode: null, vendor: 'moonshot' }),
+    '',
+    'a non-openai vendor keeps the Chat wire',
   );
 });
 test('splitBatchAdd judges the route: a Chat record does not block a Responses row (r10/r11 review P2)', () => {
@@ -386,8 +538,8 @@ test('rows pipeline is memoized and the render is capped with an "N more" footer
   );
   assert.match(
     componentSource,
-    /const addableCount = useMemo\(\(\) => \{[\s\S]*?const rowKeys = modelDuplicationKeys\(row\.id, baseUrl, route, preset\);[\s\S]*?if \(keysHit\(rowKeys, seenKeys\)\) continue;[\s\S]*?if \(!savedSet\) \{\s*\n\s*addable \+= 1;[\s\S]*?\}, \[rows, savedSet, baseUrl, route, preset\]\);/,
-    'the addable count must be memoized on [rows, savedSet, baseUrl, route, preset] and counted over CONFIGURATIONS (rows), not key strings — one unsaved local row contributes a dual-key set and must not advertise itself twice (round-36 J P3); the route joins the memo with the r10 wire identity, the preset with the scoped :latest alias',
+    /const addableCount = useMemo\(\(\) => \{[\s\S]*?const rowKeys = modelDuplicationKeys\(row\.id, baseUrl, effectiveRouteKey\(endpointMode, preset, row\.id, baseUrl\), preset\);[\s\S]*?if \(keysHit\(rowKeys, seenKeys\)\) continue;[\s\S]*?if \(!savedSet\) \{\s*\n\s*addable \+= 1;[\s\S]*?\}, \[rows, savedSet, baseUrl, endpointMode, preset\]\);/,
+    'the addable count must be memoized on [rows, savedSet, baseUrl, endpointMode, preset] and counted over CONFIGURATIONS (rows), not key strings — one unsaved local row contributes a dual-key set and must not advertise itself twice (round-36 J P3); each row derives its own effective route (round-16 zhuowp P2: the official-host GPT arm is per-row, so a shared form-level route string would misfold mixed listings), the preset joins the memo with the scoped :latest alias',
   );
   assert.match(
     componentSource,

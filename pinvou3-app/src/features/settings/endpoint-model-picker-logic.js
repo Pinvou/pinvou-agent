@@ -124,6 +124,47 @@ const normalizeBaseUrlKey = baseUrl => {
 };
 
 /**
+ * Mirror of bridge.rs `openai_responses_wire_model` (string-taking; the
+ * model-catalog.js twin `isOpenaiResponsesWireModel` takes the record):
+ * GPT ids for which the official OpenAI endpoint rides the Responses wire.
+ * Hand-typed ids outside the prefix set keep the Chat wire. This module
+ * must stay import-free (the vm logic tests load it directly), so the
+ * prefix list is kept equal to the Rust/bridge list by
+ * endpoint_model_picker.test.mjs instead of by a shared import.
+ * @param {string|null|undefined} modelId Wire model id.
+ * @returns {boolean} Whether the id matches the catalog Responses prefix set.
+ */
+export function isOpenaiResponsesWireModelId(modelId) {
+  const lower = String(modelId || '').trim().toLowerCase();
+  return lower.startsWith('gpt-6')
+    || lower.startsWith('gpt-5.6')
+    || lower.startsWith('gpt-5.5')
+    || lower.startsWith('gpt-5.4-mini');
+}
+
+/**
+ * Mirror of bridge.rs `is_official_openai_base_url`: trim, strip every
+ * trailing slash, lowercase, then strip `/v1` suffixes, and require the
+ * official host. The lowercase runs AFTER the slash strip and BEFORE the
+ * `/v1` strip (same order as the Rust arm), so `https://api.openai.com/V1/`
+ * normalizes to the official form. Aggregator or private hosts keep the
+ * Chat wire — a hand-edited `preset = "openai"` record must not silently
+ * change protocol just because its id looks like a GPT model.
+ * @param {string|null|undefined} baseUrl Endpoint base URL.
+ * @returns {boolean} Whether the URL is the official OpenAI endpoint.
+ */
+export function isOfficialOpenaiBaseUrl(baseUrl) {
+  // Loop form, not regex: trim_end_matches strips the suffix REPEATEDLY
+  // (Rust semantics — `…/v1/v1` folds to the official host), and the
+  // sonar super-linear guard rejects the equivalent quantified pattern.
+  let normalized = String(baseUrl || '').trim();
+  while (normalized.endsWith('/')) normalized = normalized.slice(0, -1);
+  normalized = normalized.toLowerCase();
+  while (normalized.endsWith('/v1')) normalized = normalized.slice(0, -3);
+  return normalized === 'https://api.openai.com';
+}
+
+/**
  * Effective wire route of a model configuration (review P2 r10): the
  * identity's protocol dimension is the ACTUAL wire, not endpoint_mode as a
  * proxy. endpoint_mode is authoritative when set; otherwise the preset
@@ -133,11 +174,25 @@ const normalizeBaseUrlKey = baseUrl => {
  * choices both leave endpoint_mode empty, so deriving from the preset is
  * what lets a Chat and a Responses configuration coexist for the same
  * gateway base URL/model.
+ *
+ * Round-16 (zhuowp P2): the official OpenAI catalog entry is NOT a Chat
+ * configuration. The engine remaps `preset = "openai"` × a Responses wire
+ * model × the official host to the Responses wire
+ * (bridge.rs `uses_responses_wire`), so the identity must fold the same
+ * three facts — otherwise the official `gpt-6.1-sol` entry and the same
+ * destination added through the custom Responses form save as two rows
+ * for one wire. Non-GPT ids and aggregator hosts stay Chat, and the
+ * explicit endpoint_mode still wins over the derived arm. This form-side
+ * fold takes the four UI inputs only; the vendor-stamped leg of the
+ * engine's route check is carried by the record fold below
+ * (savedModelEffectiveRoute), which mirrors SavedModel::effective_route.
  * @param {string|null|undefined} endpointMode Persisted endpoint_mode ('' = derive from preset).
  * @param {string|null|undefined} preset SavedModel preset id.
+ * @param {string|null|undefined} [modelId] Wire model id (Responses-arm gate).
+ * @param {string|null|undefined} [baseUrl] Endpoint base URL (Responses-arm gate).
  * @returns {string} Route key ('' = default Chat Completions wire).
  */
-export function effectiveRouteKey(endpointMode, preset) {
+export function effectiveRouteKey(endpointMode, preset, modelId, baseUrl) {
   const explicit = (endpointMode || '').trim().toLowerCase();
   if (explicit) return explicit;
   // Three-protocol fold (review P2): the Responses preset runs the
@@ -147,18 +202,40 @@ export function effectiveRouteKey(endpointMode, preset) {
   // must carry the effective protocol.
   if (preset === 'openai_responses') return 'openai_responses';
   if (preset === 'anthropic') return 'anthropic_messages';
+  // Round-16 (zhuowp P2): official OpenAI catalog entries ride the
+  // Responses wire for catalog GPT ids (bridge.rs uses_responses_wire) —
+  // the identity has to say so or the official entry and the custom
+  // Responses form collapse into two rows for the same destination.
+  if (preset === 'openai'
+    && isOpenaiResponsesWireModelId(modelId)
+    && isOfficialOpenaiBaseUrl(baseUrl)) {
+    return 'openai_responses';
+  }
   return '';
 }
 
 /**
  * Effective wire route of a saved record (the same fold as the Rust
  * SavedModel::effective_route — the native resolver/upsert/destination
- * checks compare this dimension).
- * @param {{endpoint_mode?: string|null, preset?: string|null}} model SavedModel-shaped record.
+ * checks compare this dimension). The record fold carries one input the
+ * form side never sees: a `vendor = "openai"` stamp outside the openai
+ * preset (engine is_openai_route's second leg). UI lanes cannot produce
+ * that pairing — vendor stamps come from catalog groups where the openai
+ * vendor implies the openai preset — but CLI/native-created records can,
+ * so the record-derived key books mirror the engine fold exactly.
+ * @param {{endpoint_mode?: string|null, preset?: string|null, model?: string|null, base_url?: string|null, vendor?: string|null}} model SavedModel-shaped record.
  * @returns {string} Route key ('' = default Chat Completions wire).
  */
 export function savedModelEffectiveRoute(model) {
-  return effectiveRouteKey(model && model.endpoint_mode, model && model.preset);
+  const record = model || {};
+  if (record.preset !== 'openai'
+    && typeof record.vendor === 'string'
+    && record.vendor.trim().toLowerCase() === 'openai'
+    && isOpenaiResponsesWireModelId(record.model)
+    && isOfficialOpenaiBaseUrl(record.base_url)) {
+    return 'openai_responses';
+  }
+  return effectiveRouteKey(record.endpoint_mode, record.preset, record.model, record.base_url);
 }
 
 /**
@@ -414,14 +491,15 @@ export function filterModelRows(rows, query) {
  * @param {Array<{id: string}>} rows - Normalized picker rows.
  * @param {Set<string>} savedKeys - Keys from savedModelKeys.
  * @param {string} baseUrl - The base URL the batch would be saved with.
- * @param {string} [route] - Effective wire route of the save (see
- *   effectiveRouteKey; '' = default Chat Completions).
+ * @param {string} [endpointMode] - Persisted endpoint_mode of the save;
+ *   each row derives its own effective route through effectiveRouteKey
+ *   (round-13 zhuowp P2; '' = derive from the preset).
  * @param {string} [preset] - Preset the batch would be saved under (drives
  *   the scoped :latest fold; review P2).
  * @param {number} [limit] - Batch cap (default ADD_ALL_BATCH_LIMIT).
  * @returns {{addable: Array, truncated: boolean, duplicates: number}} Batch plan; duplicates counts skipped rows.
  */
-export function splitBatchAdd(rows, savedKeys, baseUrl, route = '', preset = '', limit = ADD_ALL_BATCH_LIMIT) {
+export function splitBatchAdd(rows, savedKeys, baseUrl, endpointMode = '', preset = '', limit = ADD_ALL_BATCH_LIMIT) {
   const all = Array.isArray(rows) ? rows : [];
   const saved = savedKeys instanceof Set ? savedKeys : new Set();
   const seenInBatch = new Set();
@@ -429,6 +507,10 @@ export function splitBatchAdd(rows, savedKeys, baseUrl, route = '', preset = '',
   let duplicates = 0;
   for (const row of all) {
     if (!row || !row.id) continue;
+    // Round-13 (zhuowp P2): the route is PER-ROW now — the official OpenAI
+    // preset rides the Responses wire for GPT ids on the official host
+    // while non-GPT ids at the same URL keep the Chat wire.
+    const route = effectiveRouteKey(endpointMode, preset, row.id, baseUrl);
     const keys = modelDuplicationKeys(row.id, baseUrl, route, preset);
     if (keysHit(keys, saved) || keysHit(keys, seenInBatch)) {
       duplicates += 1;
