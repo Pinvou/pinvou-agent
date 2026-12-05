@@ -176,6 +176,115 @@ class ArchitectureGuardUnitTests(unittest.TestCase):
                 [], self.guard.compare_baseline_ratchet(blinded, previous, blinded)
             )
 
+    def test_retirement_validation_rejects_every_drift_direction(self):
+        # Round-5 review minor 1: the retirement marker alone is not durable.
+        # A live rule listed as retired silently blinds a detector; a
+        # retirement without a ledger record can vanish in a later change; a
+        # ledger record whose retirement marker was dropped while the rule
+        # stays absent is the round-4 wholesale-removal bypass returning.
+        # Each direction must fail loud, and a coherent retirement passes.
+        guard = self.guard
+        rules = {"cycle_rule": {"a->b": 11}}
+        ledger = {"schema_version": 1, "retirements": []}
+        retired = frozenset({"cycle_rule"})
+        failures = guard.retirement_failures(rules, ledger, retired)
+        self.assertTrue(any("still implemented but listed" in failure for failure in failures))
+        self.assertTrue(any("without a record" in failure for failure in failures))
+
+        recorded = {
+            "schema_version": 1,
+            "retirements": [{"rule": "cycle_rule", "last_counts": {"a->b": 11}}],
+        }
+        failures = guard.retirement_failures({}, recorded, retired)
+        self.assertEqual([], failures)
+
+        failures = guard.retirement_failures({}, recorded, frozenset())
+        self.assertTrue(
+            any("no longer listed in RETIRED_DETECTION_RULES" in failure for failure in failures),
+            failures,
+        )
+
+        failures = guard.retirement_failures(rules, recorded, frozenset())
+        self.assertTrue(any("still implements" in failure for failure in failures), failures)
+
+    def test_retirement_ledger_loads_empty_or_fails_closed(self):
+        # A missing ledger is a valid empty one; malformed content must fail
+        # closed (exit 2) instead of silently reading as empty.
+        guard = self.guard
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.assertEqual(
+                {"schema_version": 1, "retirements": []},
+                guard.load_retirement_ledger(root),
+            )
+            (root / "scripts").mkdir()
+            path = root / guard.DEFAULT_RETIREMENTS
+            path.write_text("{not json")
+            with self.assertRaises(ValueError):
+                guard.load_retirement_ledger(root)
+            path.write_text(json.dumps({"schema_version": 1, "retirements": [{"rule": ""}]}))
+            with self.assertRaises(ValueError):
+                guard.load_retirement_ledger(root)
+            path.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "retirements": [{"rule": "r", "last_counts": {"a->b": "11"}}],
+                    }
+                )
+            )
+            with self.assertRaises(ValueError):
+                guard.load_retirement_ledger(root)
+
+    def test_moved_baseline_path_cannot_void_the_ratchet(self):
+        # Round-5 review minor 2: the --base-ref lookup is keyed by the
+        # candidate's baseline path, so renaming the file read as "no baseline
+        # on the target" and silently skipped the ratchet — a same-change way
+        # to legalize new debt. A move away from the default path while the
+        # target branch still carries a baseline there must fail (exit 2),
+        # while a genuine initial baseline keeps its INFO acceptance.
+        guard = self.guard
+        empty = {"schema_version": 1, "rules": {}, "rust_feature_cycles": []}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "scripts").mkdir()
+            (root / "scripts" / "moved-baseline.json").write_text(json.dumps(empty))
+
+            def fake_baseline_from_git(_root, _ref, relative_path):
+                return empty if relative_path == guard.DEFAULT_BASELINE else None
+
+            with patch.object(guard, "baseline_from_git", fake_baseline_from_git), patch.object(
+                guard, "state_from_git", lambda _root, _ref: empty
+            ), patch.object(
+                sys,
+                "argv",
+                [
+                    "architecture-guard.py",
+                    "--root",
+                    str(root),
+                    "--baseline",
+                    "scripts/moved-baseline.json",
+                    "--base-ref",
+                    "origin/main",
+                ],
+            ):
+                self.assertEqual(2, guard.main())
+
+            with patch.object(guard, "baseline_from_git", lambda *_args: None), patch.object(
+                sys,
+                "argv",
+                [
+                    "architecture-guard.py",
+                    "--root",
+                    str(root),
+                    "--baseline",
+                    "scripts/moved-baseline.json",
+                    "--base-ref",
+                    "origin/main",
+                ],
+            ):
+                self.assertEqual(0, guard.main())
+
     def test_ratchet_cycle_ceiling_comes_from_the_target_measurement(self):
         previous = {"schema_version": 1, "rules": {}, "rust_feature_cycles": []}
         previous_state = {"rules": {}, "rust_feature_cycles": [["a", "b", "c"]]}
