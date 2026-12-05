@@ -56,6 +56,13 @@ function injectSource() {
       folderResult: null,
       dialogCalls: []
     };
+    function attachTaskFields(run) {
+      const task = TASKS.find(function(item) { return item.id === run.automationId; });
+      return Object.assign({}, run, {
+        taskName: (task && task.name) || run.taskName || '',
+        taskModel: (task && task.model) || run.taskModel || null
+      });
+    }
     function invoke(cmd, args) {
       window.__scheduledTaskTest.invokes.push({ cmd, args: args || null });
       if (window.__scheduledTaskTest.failures[cmd]) {
@@ -98,9 +105,9 @@ function injectSource() {
         case 'read_scheduled_task':
           return Promise.resolve(TASKS.find(function(task) { return task.id === args.id; }) || null);
         case 'list_scheduled_task_runs':
-          return Promise.resolve(args && args.id === 'task-1' ? RUNS.slice() : []);
+          return Promise.resolve(args && args.id === 'task-1' ? RUNS.map(attachTaskFields) : []);
         case 'list_scheduled_runs':
-          return Promise.resolve(RUNS.slice());
+          return Promise.resolve(RUNS.map(attachTaskFields));
         case 'load_session':
           if (args && args.id === 'sched-run-1') {
             return Promise.resolve({
