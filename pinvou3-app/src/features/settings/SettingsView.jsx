@@ -3820,31 +3820,33 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
           const exactKey = inFlightModelCreates.exactByKey.get(key);
           const presentGenuine =
             listedGenuine.has(key) || (exactKey != null && listedGenuine.has(exactKey));
-          if (
-            !presentGenuine
-            && !listed.has(key)
-            && !(exactKey != null && listed.has(exactKey))
-            && !inFlightModelCreates.absentRetirable.has(key)
-          ) {
-            const bookedSeq = inFlightModelCreates.requestSeqByKey.get(key);
-          const bookedGen = inFlightModelCreates.requestGenByKey.get(key);
-            // 活体证据从 bridge facade 读(bs.models 是状态切片,不含函数);
-            // bridge 与 saveModel 的裁定同源(共享闭包),读到的就是链尾升级
-            // 用的同一发布序号。
-            const liveEvidence = typeof bridge.models?.readPublishedModelsEvidence === 'function'
-              ? bridge.models.readPublishedModelsEvidence()
-              : null;
-            // Round-36 review (zhuowp P2, round five): a booking without a
-            // seq releases on the ack-time generation boundary instead — the
-            // same post-write invariant; evidence at/below keeps it.
-            const newerEvidence = liveEvidence && (
-              (bookedSeq != null && liveEvidence.seq > bookedSeq)
-              || (bookedSeq == null && bookedGen != null && liveEvidence.seq > bookedGen)
-            );
-            if (!newerEvidence) continue;
-          } else if (!presentGenuine) {
-            // Raw-roster presence without genuine evidence: the synthesized
-            // stock row alone must not confirm the booking (round-13 P2).
+          const presentRaw = listed.has(key) || (exactKey != null && listed.has(exactKey));
+          if (presentRaw && !presentGenuine) {
+            // Round-36 review (zhuowp P2, round thirteen): a stock-only
+            // presence (the synthesized row is in the roster while no
+            // genuine record carries the key) must not confirm the booking
+            // — it survives, and the Add paths keep seeing the surviving
+            // reservation through the committed book.
+            continue;
+          }
+          if (!presentGenuine) {
+            // Round-36 review (zhuowp P2, round thirteen): raw-absent — the
+            // absence arm runs regardless of the floor, with the floor
+            // (authoritative deletion evidence from the save chain's own
+            // refresh) bypassing the newer-evidence gate.
+            if (!inFlightModelCreates.absentRetirable.has(key)) {
+              const bookedSeq = inFlightModelCreates.requestSeqByKey.get(key);
+              const bookedGen = inFlightModelCreates.requestGenByKey.get(key);
+              const liveEvidence = typeof bridge.models?.readPublishedModelsEvidence === 'function'
+                ? bridge.models.readPublishedModelsEvidence()
+                : null;
+              const newerEvidence = liveEvidence && (
+                (bookedSeq != null && liveEvidence.seq > bookedSeq)
+                || (bookedSeq == null && bookedGen != null && liveEvidence.seq > bookedGen)
+              );
+              if (!newerEvidence) continue;
+            }
+          } else {
             continue;
           }
           inFlightModelCreates.committed.delete(key);
