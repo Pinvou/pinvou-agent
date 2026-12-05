@@ -28,8 +28,8 @@ vm.runInNewContext(read('src', 'platform', 'tauri', 'bridge', 'interaction.js'),
 const installInteraction = sandbox.window.__PINVOU_TAURI_BRIDGE_FEATURES__.interaction;
 
 // 按 sid 模拟 runSyncOnSession 的 buffer swap：把 state 工作集临时切到目标 session。
-// 真实实现（tauri bridge.js 的 runSyncOnSession）是 swap-load-fn-save；这里用数组引用模拟，足以断言
-// "UI 写入落在触发会话而非当前会话"。
+// 真实实现（tauri bridge.js:1242 的 function runSyncOnSession）是 swap-load-fn-save；
+// 这里用数组引用模拟，足以断言 "UI 写入落在触发会话而非当前会话"。
 function makeContext(initialState) {
   const buffers = {};
   const state = Object.assign({ activeSessionId: null, chatItems: [], messages: [] }, initialState);
@@ -457,8 +457,8 @@ const webActions = loadWebUserInputActionsSafe();
 }
 
 // parseUserAnswers/toolResultText 已随 dead-code dedup 合并进共享 payload（sharedBridgeBase
-// 单一共享实现），lane 里只剩转发函数，直接从 payload 提取实现（共享实现只有一份，
-// 无需再按 lane 重复断言）。
+// 单一共享实现），tauri/web 两条 lane 只剩转发函数——实现只有一份，这里直接
+// 从共享 payload 提取验证一次（不设 per-lane 伪标签，避免重复断言同一份源码）。
 const parseHelpersSource = read('src', 'shared', 'bridge-shared-helpers.js');
 for (const [label, bridgeSource] of [
   ['shared helpers payload', parseHelpersSource.slice(

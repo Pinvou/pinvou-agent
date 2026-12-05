@@ -297,11 +297,19 @@ test('background hydrate raising the ledger seq cannot strand an in-flight summo
     metadata: { id: 's2', message_count: 4 },
   });
   await drain();
-  pending.find((p) => p.call.command === 'get_session_pinvou_reviews').resolve([
-    { pos: 1, seq: 99, review: {} },
-  ]);
+  // 合并后 ensureSessionBufferLoaded 对 reviews 只读一次：hydrate 后、时间线
+  // 读取前的单次 loadPinvouReviewsForSession——resolve 全部挂起的 reviews
+  // 读取，时间线调用才会排到队首；第二波 resolve 无挂起项时是空兜底。
+  const resolveReviews = () => pending
+    .filter((p) => p.call.command === 'get_session_pinvou_reviews' && !p.call.__resolved)
+    .forEach((p) => { p.call.__resolved = true; p.resolve([{ pos: 1, seq: 99, review: {} }]); });
+  resolveReviews();
   await drain();
-  pending.find((p) => p.call.command === 'get_session_timeline').resolve([]);
+  resolveReviews();
+  await drain();
+  const timelinePending = pending.find((p) => p.call.command === 'get_session_timeline');
+  assert.ok(timelinePending, 'background hydrate must reach the timeline read');
+  timelinePending.resolve([]);
   await ensureDone;
   // 缺陷前提成立：后台抬底确实把全局账目序抬过了在途召唤的 seq——旧实现此处
   // 之后 A 永远结算不了。ticket 必须纹丝不动。

@@ -2,7 +2,8 @@
  * Session-mention restore / steer-loss behavioral tests (PR #586 review
  * round-8 M1/M2/M3).
  *
- * Loaded with the REAL bridge-shared-helpers.js and the REAL tauri chat.js
+ * Official 适配：社区主线把共享桥接工具收敛在 bridge-shared-helpers.js，
+ * Official 仍是各桥自包含实现 —— 本套件直接驱动自包含的 tauri chat.js 本体。
  * feature factory in a vm context, stubbing only the lane-level deps:
  * - the onSteerFailure branch table must route the failure notice on the
  *   restoreSteerText verdict: a refs-only message strips to "" (nothing is
@@ -35,18 +36,13 @@ function makeVmRoot() {
   const root = {
     __PINVOU_SESSION_MENTION__: { splitSessionMentionBlock },
   };
-  const context = vm.createContext({
+  vm.createContext({
     window: root,
     globalThis: root,
     setTimeout,
     clearTimeout,
     console,
   });
-  vm.runInContext(
-    readNormalized('src', 'shared', 'bridge-shared-helpers.js'),
-    context,
-    { filename: 'src/shared/bridge-shared-helpers.js' },
-  );
   return root;
 }
 
@@ -62,6 +58,7 @@ function loadChatFeature(root) {
     clearTimeout,
     console,
   });
+  // #566 共享模块移植：chat.js 的共享函数体在 bridge-shared-helpers.js，先于工厂加载。
   vm.runInContext(
     readNormalized('src', 'shared', 'bridge-shared-helpers.js'),
     context,
@@ -104,18 +101,18 @@ function makeHarness({ ensureSession, invoke } = {}) {
     getBuffer() { return null; },
     timeStr() { return ''; },
   });
-  // System notices land in the chat slice via the shared cluster's own
+  // System notices land in the chat slice via the chat feature's own
   // addChatItem — read them from the state, not from injected stubs.
   const notices = () => state.chatItems.filter(i => i && i.type === 'system').map(i => i.text);
-  const shared = root.PinvouBridgeShared.create('tauriChat', {
-    state,
-    sessionStates,
-    invoke: () => Promise.resolve({}),
-    notify() {},
-    bt(key) { return BT[key] === undefined ? key : BT[key]; },
-    messageHasToolBlock() { return false; },
-    summonPinvou() {},
-  });
+  // Official 适配：shared 不再来自 PinvouBridgeShared 集群 —— 信封函数族由
+  // 自包含 chat.js 本体导出（见 chat.js 导出清单）。
+  const shared = {
+    queuedPayloadEnvelope: api.queuedPayloadEnvelope,
+    makeQueuedMessage: api.makeQueuedMessage,
+    rebuiltQueuedPayload: api.rebuiltQueuedPayload,
+    rebuiltQueuedMetaPayload: api.rebuiltQueuedMetaPayload,
+    stripMentionBlockForComposerRestore: api.stripMentionBlockForComposerRestore,
+  };
   return { state, sessionStates, notices, shared, api };
 }
 

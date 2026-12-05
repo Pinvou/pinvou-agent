@@ -22,10 +22,13 @@ const { prepareKnowledgeHost } = require("./knowledge-host.js");
 const { WRAPPER_ENV } = require("./require-wrapper.js");
 const { stageWindowsInstaller } = require("./windows-installer.js");
 const {
+  describeWindowsRuntime,
   stageWindowsOnnxRuntime,
   stageWindowsRuntime,
 } = require("./windows-runtime.js");
 
+const NSIS_STAGING_CONFIG_SUFFIX =
+  "/src-tauri/target/release/nsis-stage/tauri.nsis-stage.conf.json";
 const RUST_TOOLCHAIN_CONFIG_PATH = path.join(APP_ROOT, "src-tauri", "rust-toolchain.toml");
 const RUST_TOOLCHAIN_SCRIPT_PATH = path.join(
   APP_ROOT,
@@ -53,9 +56,6 @@ function windowsRustHostTriple(architecture = process.arch) {
   return triple;
 }
 
-// Points rustup at a workspace-scoped RUSTUP_HOME that the repair script is
-// allowed to reset. The build account's shared rustup installation is never
-// selected for destructive recovery.
 function configureIsolatedWindowsRustToolchain(
   {
     env = process.env,
@@ -118,12 +118,6 @@ function runRustToolchainScript(
   });
 }
 
-// Windows build machines have failed at `cargo metadata` because the
-// configured toolchain was only partially installed (missing cargo, rustc,
-// clippy or rustfmt). A complete account toolchain is reused read-only;
-// otherwise the build switches to an isolated, marker-protected RUSTUP_HOME
-// and repairs it there with download-source fallback. Exit code 2 from
-// -CheckOnly means "incomplete"; any other non-zero code is a hard failure.
 async function ensureWindowsRustToolchain(
   {
     env = process.env,
@@ -179,12 +173,11 @@ async function ensureWindowsRustToolchain(
   return { ...toolchain, source: "isolated" };
 }
 
-// Compiling codewhale-tui with the default 2 MiB compiler thread stack
-// overflows (STATUS_STACK_OVERFLOW on Windows). run-dev.sh and CI inject the
-// rustc stack wrapper themselves, but `npm run dev` / `npm run build*` started
-// directly from PowerShell or cmd bypass them. Build (or reuse) the native .exe
-// wrapper here and inject it through RUSTC_WRAPPER so only compiler child
-// processes receive RUST_MIN_STACK; the app runtime never inherits it.
+// Windows 上以默认 2 MiB 编译器线程栈编译 codewhale-tui 会栈溢出
+// (STATUS_STACK_OVERFLOW)。run-dev.sh 与 CI 会自行注入 rustc stack wrapper,
+// 但从 PowerShell 或 cmd 直接运行的 `npm run dev` / `npm run build*` 绕开了
+// 它们。这里编译(或复用)原生 .exe wrapper 并经 RUSTC_WRAPPER 注入,使
+// RUST_MIN_STACK 只作用于编译器子进程;应用运行时永不继承该变量。
 function prepareWindowsRustcStackWrapper(
   {
     environment = process.env,
@@ -199,11 +192,10 @@ function prepareWindowsRustcStackWrapper(
   const configuredWrapper = environment.RUSTC_WRAPPER?.trim();
   const stackWrapperPath = path.join(scriptsPath, "rustc-stack-wrapper.exe");
   if (configuredWrapper) {
-    // The caller's wrapper wins (same precedence as run-dev.sh). run-dev.sh
-    // and the release-packages Windows job get here with this very stack
-    // wrapper, so only a different wrapper (sccache and friends) forgoes the
-    // RUST_MIN_STACK injection and keeps the default 2 MiB compiler stacks
-    // that are known to overflow on codewhale-tui.
+    // 调用方显式指定的 wrapper 优先(与 run-dev.sh 相同的优先级)。run-dev.sh
+    // 与 release-packages 的 Windows job 传回来的正是本 stack wrapper,只有
+    // 其它 wrapper(sccache 等)会放弃 RUST_MIN_STACK 注入,保留默认 2 MiB
+    // 编译器栈——已知会在 codewhale-tui 上溢出。
     environment.RUSTC_WRAPPER = configuredWrapper;
     const isStackWrapper = path.win32.resolve(configuredWrapper).toLowerCase()
       === path.win32.resolve(stackWrapperPath).toLowerCase();
@@ -225,12 +217,11 @@ function prepareWindowsRustcStackWrapper(
   const needsCompilation = !fs.existsSync(wrapperPath)
     || fs.statSync(sourcePath).mtimeMs > fs.statSync(wrapperPath).mtimeMs;
   if (needsCompilation) {
-    // Compile to a unique temporary name and rename atomically: an interrupted
-    // build (Ctrl-C, CI kill) must never leave a partial executable that the
-    // mtime cache would then reuse forever.
+    // 先编译到唯一临时名再原子改名:被中断的构建(Ctrl-C、CI kill)绝不能
+    // 留下半个可执行文件被 mtime 缓存永久复用。
     const tempWrapperPath = `${wrapperPath}.${process.pid}.tmp`;
-    // MSVC links with /DEBUG, so the temp compile also writes a sibling
-    // "<temp base>.pdb" beside the temporary executable; both twins go.
+    // MSVC 链接带 /DEBUG,临时编译还会在临时可执行文件旁写一个同名 .pdb;
+    // 两个双胞胎一起清理。
     const tempPdbPath = `${wrapperPath}.${process.pid}.pdb`;
     let result;
     try {
@@ -244,7 +235,7 @@ function prepareWindowsRustcStackWrapper(
           windowsHide: true,
         },
       );
-      // Never fall back to an unwrapped compiler: it is known to overflow.
+      // 绝不回落到无 wrapper 的编译器:已知会栈溢出。
       if (result.error) {
         throw new Error(`Failed to compile Windows rustc stack wrapper: ${result.error.message}`);
       }
@@ -304,12 +295,22 @@ function windowsBundleTargets(args) {
   return [...new Set(explicit.flatMap((value) => value.split(",")).filter(Boolean))];
 }
 
+function usesValidatedNsisStaging(args) {
+  const commandIndex = tauriCommandIndex(args);
+  if (commandIndex < 0 || args[commandIndex] !== "bundle") return false;
+
+  return configSpecs(args).some((spec) => {
+    const normalized = `/${spec.replaceAll("\\", "/")}`;
+    return normalized.endsWith(NSIS_STAGING_CONFIG_SUFFIX);
+  });
+}
+
 /**
  * Remove every `--bundles none` request from `args` and report whether at
  * least one was present.
  *
  * `none` is a value owned by this wrapper, not by the Tauri CLI: the pinned
- * @tauri-apps/cli 2.12.4 rejects it at arg-parse time ("error: invalid value
+ * @tauri-apps/cli 2.12.6 rejects it at arg-parse time ("error: invalid value
  * 'none'" — its `--bundles` possible values on Linux are deb/rpm/appimage),
  * and tauri-bundler could not bundle it anyway (`binary_arch()` has no
  * LoongArch variant and panics on the loongarch64 triple). It means "run the
@@ -381,8 +382,8 @@ function bundlesNoneConflictError() {
 }
 
 /**
- * Bundle-type words the pinned @tauri-apps/cli 2.12.4 accepts for `--bundles`:
- * the `PackageType::short_name()` values of tauri-bundler 2.10.4, exposed as
+ * Bundle-type words the pinned @tauri-apps/cli 2.12.6 accepts for `--bundles`:
+ * the `PackageType::short_name()` values of tauri-bundler 2.10.6, exposed as
  * the CLI's BundleFormat value enum (verified against the CLI source; the
  * --help listing filters them by host platform and hides `updater`, but the
  * value parser accepts the full set on every host). The wrapper needs the
@@ -471,11 +472,11 @@ function bundlesNonePlan(args) {
 }
 
 /**
- * Machine segment of a `--target` triple -> Node `process.arch` notation.
+ * `--target` 三元组的机器段 → node 的 arch 记法。
  *
- * When adding an architecture here, the reverse machine map in
- * `codex-bridge.js` must gain it too; `tests/tauri_effective_config.test.js`
- * derives assertions from both tables and turns red if only one changes.
+ * 往这里加新架构时，`codex-bridge.js` 里反向的那张 machine 映射必须同步加——两张
+ * 表的耦合由 `tests/tauri_effective_config.test.js` 里从两处源码派生的断言钉住，
+ * 只改一边会红。
  */
 const TARGET_MACHINE_ARCHITECTURES = {
   aarch64: "arm64",
@@ -486,11 +487,12 @@ const TARGET_MACHINE_ARCHITECTURES = {
 };
 
 /**
- * Triples that deliberately fall back to the host architecture (darwin hosts
- * only). `universal-apple-darwin` builds x86_64 and aarch64 and merges them, so
- * it has no single target architecture; rejecting it as unknown would block
- * macOS packaging. On Linux this triple cannot produce anything, so it must
- * not become a way around the unknown-architecture failure.
+ * 明确允许回落宿主架构的三元组（只对 darwin 宿主生效）。
+ *
+ * `universal-apple-darwin` 一次编出 x86_64 与 aarch64 两份再合成通用二进制，
+ * 本来就没有单一「目标架构」可言，回落宿主架构才是对的，不能当成「不认识」拒绝。
+ * 限定 darwin 宿主：Linux 上传这个三元组没有任何意义（cargo 编不出 macOS 产物，
+ * 构建本来就走不通），落到未知机器段硬失败才是对的，别给它开一条绕过闸门的口子。
  */
 const HOST_FALLBACK_TARGET_TRIPLES = new Set(["universal-apple-darwin"]);
 
@@ -511,21 +513,21 @@ function targetTriple(args) {
   let triple = null;
   for (let i = 0; i < args.length; i += 1) {
     if (args[i] === "--target") {
-      // A missing value, or a next token that is another flag, is reported as
-      // such; otherwise `--bundles` would be parsed as the machine segment and
-      // the error would point at a non-existent architecture problem.
+      // 值缺失、或下一个 token 又是个 flag：显式报错，别把 `--bundles` 当三元组往下
+      // 传。否则机器段会被解析成「--bundles」，报出来的是「机器段「--bundles」不在
+      // 架构映射表里」，指着一个根本不存在的架构问题，查半天才发现是少打了个值。
       const value = args[i + 1];
       if (!value || value.startsWith("--")) {
         throw new Error(
-          "--target must be followed by a target triple (e.g. aarch64-unknown-linux-gnu),"
-            + ` got "${value ?? "(no next argument)"}".`,
+          `--target 后面必须跟目标三元组（如 aarch64-unknown-linux-gnu），实际是`
+            + `「${value ?? "（没有下一个参数）"}」。`,
         );
       }
       triple = value;
       i += 1;
     } else if (args[i].startsWith("--target=")) {
       const value = args[i].slice("--target=".length);
-      if (!value) throw new Error("--target= must be followed by a target triple; the value is empty.");
+      if (!value) throw new Error("--target= 后面必须跟目标三元组，当前是空值。");
       triple = value;
     }
   }
@@ -535,30 +537,26 @@ function targetTriple(args) {
 /**
  * Parse the target architecture (Node notation) from `--target <triple>`.
  *
- * Cross builds must pick overlays by the target architecture, not the host
- * one: otherwise `--target aarch64-unknown-linux-gnu` applies the x86_64
- * overlay, which references resources of the wrong architecture and misses
- * what the target overlay actually packages.
+ * 没传 --target 时返回 null，调用方回退到 process.arch，原行为不变。
  *
- * Reuses the `--target` parsing of `targetTriple` (accepts `--target X` and
- * `--target=X`, last occurrence wins). Returns null without `--target`, so
- * callers fall back to `process.arch` and the native build is unchanged.
+ * `--target` 的解析复用 `targetTriple`（`--target X` 与 `--target=X` 都认，
+ * 最后一次出现生效）。
  *
- * An unknown machine segment (`riscv64gc-...`, `armv7-...`) must not return
- * null as well: the cross-build gate lets `!targetArch` through, so overlays,
- * the ASR runtime and the knowledge host would silently fall back to the host
- * architecture - exactly the "target main binary, host-architecture sidecars"
- * package the gate exists to prevent. That case throws. Two exceptions still
- * fall back, because neither is a cross build to an unknown architecture:
- * triples in HOST_FALLBACK_TARGET_TRIPLES (darwin hosts), and hosts whose own
- * arch is not in the table (a native riscv64 build, say), where we cannot tell
- * whether the build is cross at all. Only Linux hosts are gated: the sidecars
- * that are prepared for the host architecture exist only on that path.
+ * 机器段**不认识**时（`riscv64gc-…`、`armv7-…`）不能也回 null：闸门对
+ * `!targetArch` 是直接放行的，overlay、ASR、共享知识库服务会全部回落宿主架构，
+ * 产出的正是闸门要防的那种「主程序是目标架构、侧车全是宿主架构」的静默错包，
+ * 只是换了个入口进来。所以这种情况硬失败——宁可现在失败，不要静默错包。
  *
- * @param {string[]} args Full argument list passed to tauri.
- * @param {{platform?: string, hostArch?: string}} [options] Host platform and arch.
- * @returns {string|null} "arm64" / "loong64" / "x64", or null when falling back is allowed.
- * @throws {Error} A Linux host cross-builds to a machine segment not in the table.
+ * 两个例外仍然回落，因为它们根本不是「交叉构建到未知架构」：
+ *   - 三元组在 `HOST_FALLBACK_TARGET_TRIPLES` 里（通用二进制没有单一目标架构）；
+ *   - 宿主自己的 arch 就不在表里（比如在 riscv64 机器上原生构建
+ *     `riscv64gc-unknown-linux-gnu`），这时我们无从判断是不是交叉，不该越权拦。
+ * 同理只在 Linux 宿主上拦：这套「按宿主架构备料」的侧车只存在于 Linux 打包路径。
+ *
+ * @param {string[]} args 传给 tauri 的完整参数。
+ * @param {object} [options] 宿主平台与宿主架构，用来判断是不是真的在交叉构建。
+ * @returns {string|null} "arm64" / "loong64" / "x64"；无法判定且允许回落时 null。
+ * @throws {Error} Linux 宿主确实在交叉构建，而机器段不在映射表里。
  */
 function targetArchitecture(
   args,
@@ -573,73 +571,84 @@ function targetArchitecture(
   const hostIsKnown = Object.values(TARGET_MACHINE_ARCHITECTURES).includes(hostArch);
   if (platform !== "linux" || !hostIsKnown) return null;
   throw new Error(
-    `Cannot determine the target architecture of --target ${triple}: the machine segment`
-      + ` "${machine}" is not in the architecture table. The host is ${hostArch}; falling`
-      + " back to it would pick the wrong overlay and prepare the speech-recognition runtime"
-      + " and the shared knowledge host for the host architecture, silently producing a"
-      + " package whose main binary targets one architecture while its sidecars target"
-      + " another. To support this architecture, extend all of the following (missing (2)"
-      + " or (4) silently reintroduces a wrong package; missing (1), (3), (5) or (6) fails the"
-      + " build loudly): (1) TARGET_MACHINE_ARCHITECTURES in this file; (2)"
-      + " ARCHITECTURE_CONFIG_NAMES in scripts/tauri/platform-config.js (without it"
-      + " platformArchitectureConfigPath returns null and the whole architecture overlay is"
-      + " skipped); (3) the matching architecture overlay under src-tauri/config/platforms/linux/;"
-      + " (4) the Node arch -> machine map in scripts/tauri/codex-bridge.js (without it the"
-      + " bridge script falls back to uname -m and packages a host-architecture Node);"
-      + " (5) the target list in scripts/prepare-codex-bridge-runtime.sh; (6) the"
-      + " LINUX_ASR_ARCHITECTURES table in scripts/tauri/linux-asr-runtime.js. If the triple has"
-      + " no single target architecture (like universal binaries, darwin hosts only), add it"
-      + " to HOST_FALLBACK_TARGET_TRIPLES instead.",
+    `无法从 --target ${triple} 判定目标架构：机器段「${machine}」不在架构映射表里。`
+      + `宿主是 ${hostArch}，回落宿主架构会挑错 overlay，并让语音识别运行时和共享`
+      + `知识库服务按宿主架构备料，产出「主程序是目标架构、侧车全是宿主架构」的`
+      + `静默错包，所以这里直接拒绝。要支持这个架构，下面几处都要补——漏②或④`
+      + `会重新引入静默错包，漏①、③、⑤或⑥会在构建时当场报错：`
+      + `①本文件的 TARGET_MACHINE_ARCHITECTURES；`
+      + `②scripts/tauri/platform-config.js 的 ARCHITECTURE_CONFIG_NAMES（漏了它 `
+      + `platformArchitectureConfigPath 返回 null，整层架构 overlay 会被静默跳过）；`
+      + `③src-tauri/config/platforms/linux/ 下对应的架构 overlay（漏了它是`
+      + `「解析配置失败/Tauri overlay 不存在」的响亮失败）；`
+      + `④scripts/tauri/codex-bridge.js 里 node arch → 机器段的那张 machine 映射`
+      + `（漏了它 machine 会是 undefined，环境变量不注入，备料脚本回落 uname -m 按`
+      + `**宿主**架构备 Node，包里的 Bridge node 架构就错了，而且全程零报错）；`
+      + `⑤scripts/prepare-codex-bridge-runtime.sh 的目标词表（漏了它落到 *) 硬失败）；`
+      + `⑥scripts/tauri/linux-asr-runtime.js 的 LINUX_ASR_ARCHITECTURES 表。`
+      + `若它是通用二进制那类没有单一目标架构的三元组（仅 darwin 宿主回落），`
+      + `则加进 HOST_FALLBACK_TARGET_TRIPLES。`,
   );
 }
 
 /**
- * Remove the resource declarations matched by `markers` from an overlay and
- * return the result as a replacement for that overlay.
+ * 摘掉一份 overlay 里被 marker 命中的资源声明，用摘过的那份**顶替**原 overlay。
  *
- * This is the single place that documents the approach; the wrappers and the
- * tests only point here.
+ * 【本 PR「摘资源声明」方案论证的唯一落点：两个包装函数和两个测试文件的头注释都
+ * 只留一行指过来，不要再抄一份——这段论证已经因为两处抄本各自漂移被逮到过。】
  *
- * Problem: cross builds may skip preparing the ASR runtime or the shared
- * knowledge host, but the overlays still declare their resource paths.
- * `main()` passes `configSpecs(preparedArgs)` to `writeEffectiveArtifacts`
- * before running Tauri, and it checks that every effective resource exists,
- * so the build stops with a missing-resource error.
+ * ## 要解决的问题
+ * 交叉构建时有两步按开关跳过了备料（ASR 运行时、共享知识库服务），但 overlay 里还
+ * 声明着它们的资源路径。`main()` 在 `runTauri` 之前先把 `configSpecs(preparedArgs)`
+ * 交给 `writeEffectiveArtifacts`，它对合并后生效配置里的每条 resources 做磁盘存在性
+ * 校验，于是以「安装包资源不存在」终止。
  *
- * Why replace instead of layering `{key: null}`: layering null is a valid and
- * shorter route (overlays merge as JSON Merge Patch, see `mergeConfig` in
- * `effective-config.js`). The one
- * reason for replacing is that the removal is filtered from the overlay's own
- * keys, so a future declaration of the same unpreparable kind is removed
- * automatically instead of needing a second key list here. The costs, stated
- * so they are not forgotten: markers match substrings, which is wider than an
- * exact key, and rewriting the whole overlay trades "missed a key" for
- * "dropped a key", which the layer-by-layer comparisons in
- * `tests/tauri_skip_knowledge_host_overlay.test.js` and the near-miss marker
- * tests in the two skip-overlay test files guard against.
+ * ## 为什么是顶替而不是叠一层 `{资源键: null}`
+ * 先说清楚：叠 null 是条**走得通、而且更短**的路。overlay 走 JSON Merge Patch，
+ * null 能删继承键（见 `effective-config.js` 的 `mergeConfig`；NSIS 那条链路的
+ * `stage-resources.ps1` 就在生产里靠它摘掉已暂存的资源声明）。要写出的键也都现成：
+ * 平台层的 `knowledge-host/` 本来就是静态串；架构层那条能直接从本文件顶上已经
+ * import 的 `linux-asr-runtime.js` 拿（`LINUX_ASR_ARCHITECTURES` 是机器段词表，
+ * `linuxAsrRuntimeOutput()` 连完整的 `binaryPath` 都拼好了），补个命名导入即可，
+ * 零新增映射。
  *
- * A reason that does NOT hold: a missed declaration does not fail late in the
- * bundle stage; the `writeEffectiveArtifacts` check fails within seconds,
- * before cargo starts, with the same message for either approach.
+ * 选顶替只剩**一条**理由，这也是全部理由：摘除是从 overlay 文件**自己的键**里过滤
+ * 出来的。overlay 里以后新增一条同样备不出来的资源声明时，摘除自动跟随，不必回这里
+ * 补第二份键清单；叠 null 只删得掉显式写出来的那几条。
  *
- * The tracked config files are not edited instead, because every cross build
- * would then have to restore them, and `tests/tauri_platform_layout.test.js`
- * would stay red. `--config` accepts inline JSON as well as paths (see
- * `linuxStartupWindowConfigSpec`), so no temporary file needs cleaning up;
- * resource paths resolve against src-tauri either way.
+ * 对称的代价一并写明，别只记着好处：
+ *   - marker 是**子串**匹配，比精确键宽。overlay 里哪天出现一条名字里含
+ *     `linux-asr-runtime` / `knowledge-host`、却本该打进包的声明，会被一起误摘。
+ *   - 顶替是整份 overlay 重写，风险从「漏摘」换成了「丢键」，只能靠测试逐层比对原
+ *     文件来兜（见 `tests/tauri_skip_knowledge_host_overlay.test.js`）。
+ * 叠 null 这两条风险都没有。取舍成立，但不是白捡的。
  *
- * @param {string} configPath Absolute path of the overlay.
- * @param {string[]} markers Resource source substrings to remove.
- * @returns {string} Inline JSON after removal, or the path when nothing matched.
+ * ## 一条**不成立**的理由，记在这里免得又被写回来
+ * 「漏摘一条的代价是构建跑到二十分钟后的 bundle 阶段才报错」是假的：上面那道
+ * `writeEffectiveArtifacts` 校验在 cargo 启动之前几秒就跑完，漏键在那里就以同一条
+ * 「安装包资源不存在」失败。两种方案的失败点和报错文案完全相同，不构成取舍依据。
+ *
+ * ## 为什么不直接改那个纳入版本控制的配置文件
+ * 那样每次交叉构建都要「改了记得还原」，而且 `tests/tauri_platform_layout.test.js`
+ * 会一直是红的。构建期的临时差异就该留在构建脚本里。
+ *
+ * `--config` 既收路径也收内联 JSON 串（`linuxStartupWindowConfigSpec` 就是这么用的）。
+ * 这里返回内联 JSON 串只是为了不落临时文件——省掉清理和「进程中断留下脏文件」的
+ * 尾巴。资源路径的解析基准始终是 src-tauri，与 `--config` 是文件还是内联无关
+ * （Tauri CLI 对两种形态走同一条合并链）。
+ * @param {string} configPath overlay 的绝对路径。
+ * @param {string[]} markers 命中即摘除的资源源路径子串。
+ * @returns {string} 摘过之后的内联 JSON；没有可摘的就原样返回路径。
  */
 function configWithoutResources(configPath, markers) {
   let raw;
   try {
     raw = JSON.parse(fs.readFileSync(configPath, "utf8"));
   } catch (error) {
-    // A bare SyntaxError does not say which file failed, and these paths are
-    // assembled per platform/architecture; keep the original as the cause.
-    throw new Error(`Failed to parse config ${configPath}: ${error.message}`, { cause: error });
+    // 原样抛 SyntaxError 的话只有一句 "Unexpected token"，看不出是哪个文件——
+    // 而这里读的是按平台/架构拼出来的路径，出错时最需要知道的就是文件名。
+    // 带上 cause：包装错误保留原始 SyntaxError 的位置信息，不然只剩一句文案。
+    throw new Error(`解析配置失败 ${configPath}: ${error.message}`, { cause: error });
   }
   const resources = raw?.bundle?.resources;
   if (!resources || typeof resources !== "object") return configPath;
@@ -653,65 +662,59 @@ function configWithoutResources(configPath, markers) {
 }
 
 /**
- * Drop the ASR resource declaration from the architecture overlay when the
- * ASR runtime build is skipped: `target/linux-asr-runtime/<machine>/sense-voice-main`
- * does not exist then. See `configWithoutResources` for the approach.
- * @param {string} configPath Absolute path of the architecture overlay.
- * @returns {string} Inline JSON after removal, or the path when nothing matched.
+ * 跳过 ASR 运行时构建时，摘掉架构 overlay 里的 ASR 资源声明。
+ *
+ * 跳过构建之后 `target/linux-asr-runtime/<机器段>/sense-voice-main` 不存在，而架构
+ * overlay 里声明了它。为什么用顶替而不是叠 null 见 `configWithoutResources`。
+ * @param {string} configPath 架构 overlay 的绝对路径。
+ * @returns {string} 摘掉之后的内联 JSON；没有可摘的就原样返回路径。
  */
 function architectureConfigWithoutAsr(configPath) {
   return configWithoutResources(configPath, ["linux-asr-runtime"]);
 }
 
 /**
- * Drop the knowledge-host resource declaration from the platform overlay
- * when the shared knowledge host is skipped.
+ * 跳过共享知识库服务时，摘掉**平台** overlay 里的 knowledge-host 资源声明。
  *
- * The `knowledge-host/` declaration lives in the platform overlay
- * (`config/platforms/linux/tauri.conf.json`); architecture overlays only
- * declare ASR. Skipping the build without removing the declaration fails
- * silently either way: a clean tree packages an empty directory (no server),
- * and a dirty tree packages the server left by an earlier host-architecture
- * build into the other architecture's package. See `configWithoutResources`
- * for the approach.
- * @param {string} configPath Absolute path of the platform overlay.
- * @returns {string} Inline JSON after removal, or the path when nothing matched.
+ * 为什么是平台层而不是架构层：`knowledge-host/` 这条声明写在
+ * `config/platforms/linux/tauri.conf.json` 里，架构 overlay 只声明了 ASR。
+ * 第一版只加了「跳过构建」的开关、没摘这条声明，后果分两种，**都不报错**：
+ *   - 干净树：目录不存在，资源枚举出零个文件，包里静默缺 server；
+ *   - 脏树：目录里躺着上次**宿主架构**构建留下的 server，它被原样打进 arm64 包。
+ * 两种都要等用户在设备上用到共享知识库才暴露，比构建时直接失败难查得多。
+ *
+ * 为什么用顶替而不是叠 null 见 `configWithoutResources`。
+ * @param {string} configPath 平台 overlay 的绝对路径。
+ * @returns {string} 摘掉之后的内联 JSON；没有可摘的就原样返回路径。
  */
 function platformConfigWithoutKnowledgeHost(configPath) {
   return configWithoutResources(configPath, ["knowledge-host"]);
 }
 
 /**
- * When the target architecture differs from the host, check that every step
- * that can only prepare host-architecture artifacts has been dealt with.
+ * 目标架构 ≠ 宿主架构时，检查那些「只会按宿主架构备料」的步骤有没有被妥善处理。
  *
- * This is a hard failure, not a warning, because the symptoms without a
- * decision are late or silent:
- *   - without `PINVOU3_SKIP_LINUX_ASR`, the SenseVoice script is asked for
- *     the host architecture, so its `requested_arch == host_arch` assertion
- *     passes; the build only stops later at the effective-config resource
- *     check, because the target overlay declares a file that was never
- *     prepared;
- *   - without `PINVOU3_SKIP_KNOWLEDGE_HOST`, `cargo build` runs without
- *     `--target`, the host-architecture server lands where the platform
- *     overlay expects it, and it is packaged into the other architecture's
- *     deb with no warning at all.
+ * 为什么必须是**硬失败**而不是警告：不做决定的后果要么报错报得晚、要么**静默地错**——
+ *   - 忘开 `PINVOU3_SKIP_LINUX_ASR`：备料脚本被要求的是**宿主**架构，
+ *     `requested_arch == host_arch` 断言照常通过；构建要到后面 effective-config
+ *     的资源存在性校验才停下来——目标架构的 overlay 声明了一个从没备出来的文件；
+ *   - 忘开 `PINVOU3_SKIP_KNOWLEDGE_HOST`：`cargo build` 不带 `--target`，编出来的
+ *     **宿主架构** server 恰好落在平台 overlay 期望的位置，被原样打进另一个架构的
+ *     包里，构建全程零警告。
+ *     用户要等到在设备上用共享知识库时才发现，而那时候根本想不到是构建的问题。
  *
- * Each sidecar has two acceptable resolutions, and they are alternatives for
- * the same decision: skip the step (and drop its resource declaration), or
- * guarantee the target-architecture artifact up front via the matching
- * `PINVOU3_*_PREBUILT=1` switch. The pre-built route keeps the overlay
- * declaration, so the artifact is actually packaged; `main()` hands the
- * preparation steps the same decision (the ASR step then requires the
- * engine at `target/linux-asr-runtime/<machine>/sense-voice-main`, the
- * knowledge host copies from `pinvou-knowledge/target/<triple>/release/`).
+ * 每个侧车对同一个决定有两种可接受的解法：跳过该步（并摘掉它的资源声明），或者
+ * 用配套的 `PINVOU3_*_PREBUILT=1` 开关预先保证目标架构产物就位。预构建路线保留
+ * overlay 声明，产物照常打包；`main()` 把同一个决定传给备料步骤（此时 ASR 步骤
+ * 要求引擎已在 `target/linux-asr-runtime/<machine>/sense-voice-main`，共享知识库
+ * 从 `pinvou-knowledge/target/<triple>/release/` 复制）。
  *
- * The codex bridge is not on this list: it prepares the target architecture
- * (`PINVOU3_BRIDGE_TARGET_ARCH` in `prepare-codex-bridge-runtime.sh`), so a
- * cross build produces a correct package without skipping it.
+ * codex-bridge 不在这张清单上：它已经改成按目标架构备料了（见
+ * `prepare-codex-bridge-runtime.sh` 里的 `PINVOU3_BRIDGE_TARGET_ARCH`），
+ * 交叉构建能产出**正确**的包，不需要跳过、也就不需要闸门。
  *
- * @param {object} options Target/host architecture and the skip/pre-built switches.
- * @returns {string[]} Descriptions of the violations; empty when the build is fine.
+ * @param {object} options 目标/宿主架构与跳过/预构建开关。
+ * @returns {string[]} 违规项的说明；空数组表示没问题。
  */
 function crossBuildViolations({
   platform,
@@ -726,16 +729,14 @@ function crossBuildViolations({
   const problems = [];
   if (!skipLinuxAsr && !prebuiltLinuxAsr) {
     problems.push(
-      "the SenseVoice speech-recognition runtime can only be built natively on the target"
-        + " architecture; set PINVOU3_SKIP_LINUX_ASR=1 for cross builds, or pre-build the"
-        + " engine for the target architecture and set PINVOU3_LINUX_ASR_PREBUILT=1",
+      "语音识别运行时（SenseVoice）只能在目标架构上原生构建，交叉构建请设 PINVOU3_SKIP_LINUX_ASR=1，"
+        + "或预先构建目标架构引擎并设 PINVOU3_LINUX_ASR_PREBUILT=1",
     );
   }
   if (!skipKnowledgeHost && !prebuiltKnowledgeHost) {
     problems.push(
-      "the shared knowledge host build ignores --target and only produces host-architecture"
-        + " binaries; set PINVOU3_SKIP_KNOWLEDGE_HOST=1 for cross builds, or pre-build the"
-        + " server for the target triple and set PINVOU3_KNOWLEDGE_HOST_PREBUILT=1",
+      "共享知识库服务的构建不认 --target，只会编出宿主架构的二进制，交叉构建请设 PINVOU3_SKIP_KNOWLEDGE_HOST=1，"
+        + "或预先构建目标三元组的服务端并设 PINVOU3_KNOWLEDGE_HOST_PREBUILT=1",
     );
   }
   return problems;
@@ -748,15 +749,16 @@ function prepareTauriArgs(
     architecture = process.arch,
     stageRuntime = stageWindowsRuntime,
     additionalConfigs = [],
-    // Normally both skip switches arrive as parameters: `main()` reads the
-    // environment once and the gate, the preparation steps and the overlay
-    // removal here all use that one result. Reading the variables again here
-    // could yield a different answer (the environment changed, or a refactor
-    // moved a read after a step that edits env), and a mismatch means either
-    // "declaration removed but the artifact still built" or "artifact skipped
-    // but still declared" - the latter fails the bundle with a missing
-    // resource. The defaults only serve callers that bypass `main()` (tests,
-    // other scripts requiring this module).
+    // 两个跳过开关正常是**从参数进来**的：`main()` 在入口一次性把 env 读成布尔，
+    // 闸门、备料和这里的 overlay 摘除全用同一份结论。
+    //
+    // 这不是洁癖：同一个变量要是在这里和 main() 里各读一次，两处**永远有可能读出
+    // 两种结论**——中途有人改了环境，或者以后哪次重构把读取位置挪到了会动 env 的
+    // 步骤后面。两处一旦不一致，表现是「资源声明摘掉了但东西照样构建」或者反过来
+    // 「东西没构建但声明还在」，后者直接让 bundle 报「安装包资源不存在」。
+    //
+    // 默认值只兜底不经 main() 的调用方（测试、别的脚本直接 require 本模块），
+    // 让它们不必自己拼开关；真实构建路径上这两个默认值不会被求值。
     skipLinuxAsr = process.env.PINVOU3_SKIP_LINUX_ASR === "1",
     skipKnowledgeHost = process.env.PINVOU3_SKIP_KNOWLEDGE_HOST === "1",
   } = {},
@@ -794,8 +796,8 @@ function prepareTauriArgs(
     return prepared;
   }
 
-  // Platform overlay. Skipping the shared knowledge host also removes its
-  // resource declaration, which lives in this platform layer.
+  // 平台 overlay。跳过共享知识库服务时要同时摘掉它那条资源声明——声明写在
+  // **平台层**（`knowledge-host/`），不在架构层，所以摘的是这个文件。
   const platformConfig = platformConfigPath(platform);
   const automaticConfigs = [
     skipKnowledgeHost && platform === "linux"
@@ -803,26 +805,33 @@ function prepareTauriArgs(
       : platformConfig,
   ];
   if (platform === "linux") automaticConfigs.push(linuxStartupWindowConfigSpec());
-  // Cross builds pick the architecture overlay by --target, not by the host.
-  // The host platform/arch are passed so targetArchitecture can tell a cross
-  // build to an unknown machine (rejected) from a native one (fallback).
+  // 交叉构建时 overlay 必须跟 --target 走，不能跟宿主架构走。宿主平台/架构一并传
+  // 进去：`targetArchitecture` 要靠它判断「机器段不认识」到底是交叉构建（拒绝）
+  // 还是原生构建（回落）。
   const effectiveArchitecture = targetArchitecture(prepared, {
     platform,
     hostArch: architecture,
   }) || architecture;
   const architectureConfig = platformArchitectureConfigPath(platform, effectiveArchitecture);
   if (architectureConfig) {
-    // The Linux guard mirrors the knowledge-host one: the ASR replacement only
-    // targets Linux `target/linux-asr-runtime/...` declarations. Without it
-    // macOS/Windows overlays would be rewritten too; harmless today only
-    // because the marker happens not to match there.
+    // `platform === "linux"` 守卫与上面 knowledge-host 那条对称：ASR 顶替只针对
+    // Linux 的 `target/linux-asr-runtime/…` 声明。少了它，macOS/Windows 的架构
+    // overlay 也会被读进来重写一遍——当前 marker 在那些文件里命中不了、顶替会原样
+    // 返回路径，所以无害，但这种「靠 marker 恰好不命中」的无害是会过期的。
     automaticConfigs.push(
       skipLinuxAsr && platform === "linux"
         ? architectureConfigWithoutAsr(architectureConfig)
         : architectureConfig,
     );
   }
-  const stagedRuntime = stageRuntime({ platform });
+  // Only the npm bundle:nsis script validates the staging overlay (it runs
+  // stage-resources.ps1 -ValidateOnly first); a direct build.js invocation
+  // with a suffix-matching config is not validated here. Do not inject the
+  // original runtime resource mappings again or Tauri will enumerate and
+  // verify the pre-signed binaries that the NSIS hook owns.
+  const stagedRuntime = usesValidatedNsisStaging(prepared)
+    ? null
+    : stageRuntime({ platform });
   const runtimeConfig =
     typeof stagedRuntime === "string" ? stagedRuntime : stagedRuntime?.configPath;
   if (runtimeConfig) automaticConfigs.push(runtimeConfig);
@@ -835,7 +844,7 @@ function prepareTauriArgs(
   // --no-bundle there) and for a contradictory second spelling, and `dev`
   // falls through on purpose (it never bundles, so stripping IS the
   // requested semantics). Translate the absorbed `--bundles none` request
-  // into the flag the pinned @tauri-apps/cli 2.12.4 actually accepts
+  // into the flag the pinned @tauri-apps/cli 2.12.6 actually accepts
   // (verified against `tauri build --help`: `--no-bundle`, "Skip the
   // bundling step even if `bundle > active` is `true`"). The compiled
   // binary stays at the cargo target dir (`target/<triple>/release/`) for
@@ -864,14 +873,12 @@ function formatElapsed(milliseconds) {
 }
 
 function tauriPhase(preparedArgs) {
+  // dev 必须报告自己的阶段,而不是落进泛化的 "command" 标签。
   if (preparedArgs[0] === "dev") return "dev";
   const commandIndex = tauriCommandIndex(preparedArgs);
   return commandIndex >= 0 ? preparedArgs[commandIndex] : "command";
 }
 
-// Runs the Tauri CLI asynchronously and prints a periodic heartbeat (PID,
-// phase, elapsed time) so long release compiles on CI or build machines can be
-// told apart from a hung process.
 function runTauri(
   preparedArgs,
   {
@@ -947,9 +954,6 @@ function supportsChromeDevtoolsMcp(platform = process.platform) {
   return platform === "win32";
 }
 
-// Returns the vendor preparation result; the real prepare step downloads the
-// vendored tarball asynchronously, so callers must await it to keep staging
-// ahead of the resource manifest computation and the Tauri bundle step.
 function prepareChromeDevtoolsMcpForPlatform({
   platform = process.platform,
   prepare = prepareChromeDevtoolsMcp,
@@ -995,20 +999,18 @@ async function main() {
   const validateOnly = args[0] === "--validate-only";
   if (validateOnly) args.shift();
 
-  if (validateOnly) return;
+  if (validateOnly) return 0;
 
   const isDev = args.includes("dev");
   const hasTauriBuildCommand = tauriCommandIndex(args) >= 0;
-  // Fail fast on a never-succeedable `--bundles none` request before any
-  // preparation work: `bundle` + none (and a real bundle type requested next
-  // to none) are knowable from argv alone, while the sidecar preparation
-  // below takes minutes. `prepareTauriArgs` re-runs the same plan next to
-  // the translation for callers that bypass `main()`.
+  // `--bundles none` 里两种注定无法成功的请求形态（bundle+none、none 旁边再要
+  // 一种真实打包类型）只看 argv 就能判定，而下面的备料步骤一跑就是几分钟：
+  // 在任何备料开始前先快速失败。`prepareTauriArgs` 会在翻译点对绕过 `main()`
+  // 的直接调用方再跑一次同一份 plan。
   bundlesNonePlan(args);
-  // The two skip switches are read exactly once, here: the gate, the
-  // preparation steps and the overlay removal (`prepareTauriArgs`) all
-  // receive this one result, however many awaits lie in between. See the
-  // parameter comment in `prepareTauriArgs` for what a mismatch costs.
+  // 两个跳过开关在整条流程里**只在这里读一次**：闸门、备料和 overlay 摘除
+  // （`prepareTauriArgs`）都收这同一份布尔，中间隔着多少 await 都不会读出第二种
+  // 结论。不一致的代价是包静默地错，见 `prepareTauriArgs` 的参数注释。
   const skipLinuxAsr = process.env.PINVOU3_SKIP_LINUX_ASR === "1";
   const skipKnowledgeHost = process.env.PINVOU3_SKIP_KNOWLEDGE_HOST === "1";
   // The pre-built switches are the alternative resolution of the same two
@@ -1019,21 +1021,20 @@ async function main() {
   const prebuiltLinuxAsr = process.env.PINVOU3_LINUX_ASR_PREBUILT === "1";
   const prebuiltKnowledgeHost = process.env.PINVOU3_KNOWLEDGE_HOST_PREBUILT === "1";
   const additionalConfigs = [];
-  // Dev compiles with cargo exactly like build/bundle, so a partially
-  // installed toolchain must be repaired before `tauri dev` too; the wrapper
-  // injection below already covers both paths the same way.
+  // dev 与 build/bundle 一样经由 cargo 编译,所以半安装的工具链也必须在
+  // `tauri dev` 之前修复;下方的 wrapper 注入对两条路径一视同仁。
   if (process.platform === "win32" && (hasTauriBuildCommand || isDev)) {
     await ensureWindowsRustToolchain();
   }
-  // Windows 的 fastembed 使用动态 ONNX Runtime。正式包 staging 完整运行时并通过
-  // resource overlay 携带 DLL；dev 只校验并展开 ONNX 组件，避免为 UI 开发准备无关工具。
-  const windowsRuntime =
-    hasTauriBuildCommand && process.platform === "win32"
-      ? stageWindowsRuntime()
-      : null;
-  const windowsDevRuntime =
-    isDev && process.platform === "win32" ? stageWindowsOnnxRuntime() : null;
-  if (windowsRuntime && hasTauriBuildCommand) {
+  const windowsRuntime = hasTauriBuildCommand && process.platform === "win32"
+    ? (usesValidatedNsisStaging(args)
+        ? describeWindowsRuntime()
+        : stageWindowsRuntime())
+    : null;
+  const windowsDevRuntime = isDev && process.platform === "win32"
+    ? stageWindowsOnnxRuntime()
+    : null;
+  if (windowsRuntime) {
     stageWindowsInstaller({
       bundleTargets: windowsBundleTargets(args),
       runtime: windowsRuntime,
@@ -1057,15 +1058,17 @@ async function main() {
     if (developmentHost?.configSpec) additionalConfigs.push(developmentHost.configSpec);
   }
   if (hasTauriBuildCommand) {
+    // SenseVoice 按设计只能在目标架构上原生构建（build-sensevoice-runtime.sh 要求
+    // requested_arch == host_arch，产物还链接宿主 glibc），所以交叉构建必须显式
+    // 跳过它；跳过后 overlay 里的资源声明由 prepareTauriArgs 摘掉。
     const hostArch = process.arch;
     const triple = targetTriple(args);
-    // An unknown machine segment throws here (see `targetArchitecture`)
-    // instead of reaching the gate, which lets a null target through.
+    // 机器段不认识时这里会直接抛（见 `targetArchitecture`），不会漏进闸门——
+    // 闸门对 `!targetArch` 是放行的，回 null 等于给未知架构开了条静默后门。
     const targetArch = targetArchitecture(args);
     const isCrossBuild = targetArch !== null && targetArch !== hostArch;
 
-    // Cross-build consistency gate: fail now rather than ship a package
-    // with sidecars of the wrong architecture.
+    // 交叉构建的一致性闸门：宁可现在就失败，也不要产出一个静默错架构的包。
     const violations = crossBuildViolations({
       platform: process.platform,
       targetArch,
@@ -1078,30 +1081,26 @@ async function main() {
     if (violations.length > 0) {
       const detail = violations.map((line) => `  - ${line}`).join("\n");
       throw new Error(
-        `Cross build (host ${hostArch} -> target ${targetArch}) is not fully configured:\n${detail}`,
+        `交叉构建（宿主 ${hostArch} → 目标 ${targetArch}）配置不完整：\n${detail}`,
       );
     }
 
-    // SenseVoice can only be built natively on the target architecture
-    // (build-sensevoice-runtime.sh requires requested_arch == host_arch and
-    // links the host glibc). Cross builds request the target architecture:
-    // either the pipeline pre-built the engine and set
-    // PINVOU3_LINUX_ASR_PREBUILT=1 (the step then requires it), or the
-    // script's architecture assertion fails fast; the overlay declaration is
-    // removed in prepareTauriArgs only when the step is skipped.
+    // SenseVoice 按设计只能在目标架构上原生构建（build-sensevoice-runtime.sh 要求
+    // requested_arch == host_arch，产物还链接宿主 glibc）。交叉构建改按目标架构
+    // 取引擎：要么流水线已预构建引擎并设 PINVOU3_LINUX_ASR_PREBUILT=1（此步改为
+    // 校验并接受它），要么脚本的架构断言当场失败；只有跳过时才由 prepareTauriArgs
+    // 摘掉 overlay 里的资源声明。
     if (!skipLinuxAsr) prepareLinuxAsrRuntime(isCrossBuild ? { architecture: targetArch, prebuilt: prebuiltLinuxAsr } : {});
-    // The bridge prepares the target architecture: it compiles nothing, it
-    // only downloads, verifies and unpacks the official Node tarball, so a
-    // cross build can produce a correct package. Without a target the script
-    // falls back to uname -m and the native build is unchanged.
+    // Bridge 按**目标**架构备料：它不编译任何东西，只是下 Node 官方 tarball、
+    // 校验 sha256、解压，所以交叉构建能产出正确的包，不需要跳过开关。
+    // 不传 targetArch 时脚本回落到 uname -m，非交叉场景行为不变。
     prepareCodexBridge(targetArch ? { targetArch } : {});
     await prepareChromeDevtoolsMcpForPlatform();
     prepareWindowsCodexBridge(windowsBridgeOptions);
-    // The shared knowledge host builds host-architecture binaries (cargo build
-    // without --target), which would be wrong inside another architecture's
-    // package; same class of problem as SenseVoice. Cross builds either skip
-    // it or, with PINVOU3_KNOWLEDGE_HOST_PREBUILT=1, copy the server the
-    // pipeline pre-built for the exact target triple.
+    // 共享知识库服务编的是**宿主架构**的二进制（cargo build 不带 --target），
+    // 交叉构建时它会被打进另一个架构的包里，本来就是错的；跟 SenseVoice 同一类
+    // 问题。交叉构建要么跳过它，要么在 PINVOU3_KNOWLEDGE_HOST_PREBUILT=1 时复制
+    // 流水线为精确目标三元组预构建的 server。
     if (!skipKnowledgeHost) prepareKnowledgeHost(isCrossBuild ? { targetTriple: triple, prebuilt: prebuiltKnowledgeHost } : {});
     if (process.platform === "win32") {
       additionalConfigs.push(WINDOWS_BRIDGE_CONFIG_PATH);
@@ -1111,9 +1110,8 @@ async function main() {
   const preparedArgs = prepareTauriArgs(args, {
     additionalConfigs,
     stageRuntime: () => windowsRuntime,
-    // Pass the values computed above instead of letting prepareTauriArgs read
-    // the environment again: removing a declaration and skipping its
-    // preparation must be the same decision.
+    // 显式传上面算好的那份，而不是让 prepareTauriArgs 再读一次 env：两次读取之间
+    // 隔着若干 await，摘声明和跳过备料必须是同一个结论。
     skipLinuxAsr,
     skipKnowledgeHost,
   });
@@ -1130,30 +1128,27 @@ async function main() {
     tauriRuntimeEnvironment(windowsRuntime || windowsDevRuntime),
   );
   prepareWindowsRustcStackWrapper({ environment: tauriEnvironment });
-  process.exitCode = await runTauri(preparedArgs, { environment: tauriEnvironment });
+  return runTauri(preparedArgs, { environment: tauriEnvironment });
 }
 
 if (require.main === module) {
-  void runBuild();
-}
-
-async function runBuild() {
-  try {
-    await main();
-  } catch (error) {
+  main().then((exitCode) => {
+    process.exitCode = exitCode;
+  // eslint-disable-next-line unicorn/prefer-top-level-await -- CommonJS 脚本直跑（package.json 无 type:module），无法使用顶层 await；then/catch 承担退出码与错误兜底语义
+  }).catch((error) => {
     console.error(`[build] ${error.message}`);
     process.exitCode = 1;
-  }
+  });
 }
 
 module.exports = {
-  // Exported for tests: the tables that must change together when adding an
-  // architecture are checked by assertions derived from this one.
+  // 导出给测试：扩展新架构要同步改的几张表之间有「漏改一处就静默错包」的约束，
+  // 测试必须从这张表**派生**出断言，硬编码一份的话新增架构照样绿。
   TARGET_MACHINE_ARCHITECTURES,
   architectureConfigWithoutAsr,
   configWithoutResources,
-  configSpecs,
   configureIsolatedWindowsRustToolchain,
+  configSpecs,
   crossBuildViolations,
   bundlesNonePlan,
   extractBundlesNone,
@@ -1163,14 +1158,13 @@ module.exports = {
   ensureWindowsRustToolchain,
   formatElapsed,
   main,
-  pinnedRustToolchainChannel,
   prepareChromeDevtoolsMcp,
   prepareChromeDevtoolsMcpForPlatform,
   prepareCodexBridge,
   prepareKnowledgeHost,
   prepareLinuxAsrRuntime,
-  prepareWindowsCodexBridge,
   prepareWindowsRustcStackWrapper,
+  prepareWindowsCodexBridge,
   stageWindowsInstaller,
   stageWindowsOnnxRuntime,
   stageWindowsRuntime,
@@ -1179,7 +1173,9 @@ module.exports = {
   supportsChromeDevtoolsMcp,
   targetTriple,
   tauriRuntimeEnvironment,
+  pinnedRustToolchainChannel,
   tauriCommandIndex,
+  usesValidatedNsisStaging,
   windowsBundleTargets,
   windowsRustHostTriple,
 };

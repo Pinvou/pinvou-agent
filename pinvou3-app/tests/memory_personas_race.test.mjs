@@ -5,8 +5,9 @@
  * sid 守卫、候选卡按发起会话路由、syncActivePersona 序号作废、引导卡
  * 定向）；web 侧镜像守卫由 memory_personas_race_web.test.mjs 覆盖。
  * workflow/settings 域由后续拆分 PR 另行覆盖。sessions.js
- * （ensureSession/refreshHistoryList/archiveSession）内部依赖太重
- * （sessionStates/switchActiveTo 等），由代码审查 + 既有套件保证。
+ * （ensureSession/refreshHistoryList/archiveSession）此前因「依赖太重」
+ * 只靠代码审查；三审后注入面已验证可单测，session_nav_race.test.mjs
+ * 已按同一 staged-module 方式直接装载 sessions.js 补上可执行回归。
  */
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -39,8 +40,7 @@ function loadFeature(fileName, state, contextOverrides) {
     addSystemItem(text) { state.chatItems.push({ type: 'system', text, id: 'sys-' + (state.chatItems.length + 1) }); },
     addChatItem(item) { item.id = item.id || ('item-' + (state.chatItems.length + 1)); state.chatItems.push(item); },
     timeStr() { return ''; },
-    // eslint-disable-next-line no-unused-vars -- stub keeps the full call signature
-    invoke(name, args) {
+    invoke(name) {
       calls.invoke.push(name);
       if (deferreds[name] && deferreds[name].promise) return deferreds[name].promise;
       return Promise.resolve({});
@@ -247,7 +247,7 @@ test('equipPersona rename 挂起期间切走：不插卡/不写挂件/不记事�
   const rename = rt.defer('rename_session');
   const p = rt.api.equipPersona('persona-x');       // A 会话发起，标题默认 → 走 rename 分支
   equip.resolve({ id: 'persona-x', name: '专家X' });
-  await new Promise(r => { setTimeout(r, 0); });          // advance microtasks: equip resumes and suspends at rename
+  await new Promise(r => { setTimeout(r, 0); });          // 推进微任务：equip 恢复并挂起在 rename
   rt.state.activeSessionId = 'chat-b';               // rename 挂起期间切走
   rename.resolve({});
   await p;

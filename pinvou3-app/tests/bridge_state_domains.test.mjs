@@ -23,22 +23,10 @@ import test from 'node:test';
 import { readFileSync } from 'node:fs';
 
 import { desktopOnlyBridgeDomains } from './bridge_domain_contract.mjs';
+import { parseSliceFields } from './bridge_slice_fields.mjs';
 
 const read = (relative) =>
   readFileSync(new URL(`../src/${relative}`, import.meta.url), 'utf8');
-
-function parseSliceFields(source) {
-  const match = source.match(/const STATE_SLICE_FIELDS = \{([\s\S]*?)\n {2}\};/);
-  assert.ok(match, 'STATE_SLICE_FIELDS not found in shared/bridge-shared-helpers.js');
-  const domains = {};
-  for (const entry of match[1].matchAll(/(\w+): \[([^\]]*)\]/g)) {
-    domains[entry[1]] = entry[2]
-      .split(',')
-      .map((field) => field.trim().replace(/^"|"$/g, ''))
-      .filter(Boolean);
-  }
-  return domains;
-}
 
 function parseAppDomains(source) {
   const match = source.match(/const APP_BRIDGE_STATE_DOMAINS = \[([^\]]*)\]/);
@@ -117,6 +105,9 @@ test('projects domain is fully wired (feature -> slice -> app)', () => {
 // FE14 wave 5 之后 web 不再有本地 fields 表：直接消费共享注册表，
 // 因此 web 覆盖面 == 桌面切片声明面（同一对象），这里保留覆盖断言作为
 // 共享表自身的回归守卫（防止共享表漏掉某个订阅域）。
+// 注意：parseWebFields 与 tests/bridge_slice_fields.mjs 的 parseSliceFields
+// 是同一段解析逻辑的有意双写——下方测试让两者独立解析并互相比对，
+// 任何一边实现漂移都会翻红；因此这里不得改为直接委托单一真相源。
 function parseWebFields(source) {
   const match = source.match(/const STATE_SLICE_FIELDS = \{([\s\S]*?)\n {2}\};/);
   assert.ok(match, 'STATE_SLICE_FIELDS not found in shared/bridge-shared-helpers.js');

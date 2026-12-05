@@ -792,3 +792,182 @@ the official v0.9.12 root (dcd4c200) and the immutable r1 closure are
 unchanged ancestors, and the public-head transition contract stays
 gitlink == branch head with the r3 tag pinned at its closure
 (61cb769be).
+
+## 2026-12-01 app regression corpus port (parent #941, stacked on #939/#940)
+
+Part 7/7 of the 2026-12-01 closed-to-open sync ports the app-level
+regression corpus onto the merged tree: the net delta carries 146
+files under `pinvou3-app/tests` and 6 under `pinvou3-app/scripts`
+(port-commit footprints were 148/8; the range then pruned three files
+added inside it — `tests/helpers/vite-fixture-module.mjs` and the
+`tests/helpers/layout-assertions` pair — added
+`tests/pet_asset_validation_gate.test.mjs`, renamed
+`browser-wrapper-host-control.test.mjs` and
+`navigate-fixture.test.mjs` into their snake_case families
+(content-identical R100 renames), and let two script edits net-revert to base
+(`scripts/tauri/windows-runtime.js` and
+`scripts/tauri/chrome-devtools-mcp.js`)); parent #940's commits
+already carried a further 31 test files across its reconciliation and
+compile-repair commits (two of them receive later-contract re-anchors
+here, so the combined port touches 175 distinct test files).
+Dispositions
+registered here so the shared-content asymmetries stay documented as
+the sync lands:
+
+- Behavioral suites are reconciled, not copied: closed-only legs
+  (controlled/local navigation machines, transcript two-read loops,
+  voice telemetry chains, web-lane `models:changed`, model-selection
+  refs) are removed (~91 legs) and the surviving legs re-anchored to
+  the merged shapes, with the disposition noted in-file.
+- Contract pins are recomputed against this tree: the 19 bridge
+  domain-protocol hashes plus the shared-base hash
+  (`bridge_domain_protocol.test.mjs`), the updater 99-cap semantics
+  (`updater_progress_state.test.mjs`), the ACP timeline restructure
+  pins, the linux deb `depends` list (this tree is rustls-only, so
+  the closed-tree `libssl3` audit item does not apply), and the
+  windows runtime packaging contract
+  (`windows_runtime_packaging_contract.test.js`, re-pinned to the
+  ported `resolve-runtime.ps1` Stage-Submodule layout — the packaging
+  port that the #940 discussion had tracked only as a follow-up
+  consideration is delivered by this delta).
+- Environment-dependent suites: the real-dompurify
+  (`vite-performance-gates.test.mjs`) and acorn
+  (`bridge_lane_deps.test.mjs`) upstream suites stay behind and are
+  not ported (ported tests stub DOMPurify and pin acorn contracts
+  via the untouched lane test). The vite fixture-lifecycle suite IS
+  ported (`vite_fixture_lifecycle.test.mjs` +
+  `tests/helpers/vite-fixture.mjs`, real vite servers, narrowed with
+  the in-file disclosure)
+  and the puppeteer-core UI smokes are ported with clean skip-gating
+  outside browser environments (`tests/helpers/puppeteer-fixture.*`).
+- Web-lane narrowings are disclosed in-file: the open web bridge
+  keeps the B-form merge and carries no `models:changed` listener,
+  so the affected suites loop over the tauri runtime only.
+- The corpus files whose contracts parent #940's commits moved
+  landed directly in #940's commits per the same-PR test obligation:
+  31 test files across its reconciliation and compile-repair commits
+  (21 contract-moved + 10 stale-anchored), no helper files — the 20
+  added helpers plus the 3 modified ones live in this delta. This delta carries the remaining
+  corpus plus the windows runtime packaging contract that belongs to
+  this commit's build.js NSIS validated-staging gate, and re-anchors
+  the two overlapping files for contracts that landed later.
+- Review wave (2026-12-02) corrections are folded into this port:
+  the wrong-tree pins above, phantom `assistant-feedback` testid
+  legs, stale windows-runtime build-script anchors, a ReDoS-flagged
+  regex, corpus hygiene (closed-source terminology neutralized; a
+  stray absolute-path helpers symlink existed only in pre-push
+  review state and was dropped before landing, so no committed path
+  ever carried it), and lint conformance to this tree's eslint rules.
+- Round-3 wave (2026-12-03) restores the still-green Pinned-Release
+  transport contract in `windows_runtime_packaging_contract.test.js`
+  (release-assets.ps1 + RuntimeReleaseBody.cs pins: manifest
+  SHA-256-before-download, per-entry validation, post-download
+  re-verify, allowlist-per-redirect-hop, 2GiB caps, payload
+  containment, reparse-point rejection, atomic publication, and the
+  resolver schema/staging-ordering legs) that the port had dropped
+  although its anchors stayed live; the false "delivered by the
+  installer adapter" comment is corrected to the descriptor-staged
+  `payload/vc_redist` reality. The wave also adds
+  `tests/pet_asset_validation_gate.test.mjs` (negative fixtures for
+  the `validate-pet-assets` dimension gates, previously unpinned
+  against weakening), hardens fixture teardown (bounded rmSync
+  retries, unref'd exit-race deadline legs, non-masking sequential
+  teardown), prunes the unconsumed `tests/helpers/layout-assertions`
+  pair, and extends the eslint node block to `tests/**/*.cjs` so the
+  four CJS helpers this port added are lint-covered.
+- Round-4 wave (2026-12-03) closes the round-4 review: pins the
+  release transport's commit/URL binding gate and the
+  `Move-RuntimeReleaseFile` atomicity body (mutation-proven holes —
+  the only production mutations the restored contract stayed green
+  through), pins the pet-asset gate's atlas-width dimension plus
+  header/pet.json/stray-atlas fail-closed fixtures (dropping the
+  width check had stayed suite-green), and restructures the
+  rich-text smoke's fixture strip so the CodeQL-flagged
+  sanitization-shaped regex is gone. The wave also fixes the context
+  walk's frame-poisoning false negative in `audit-compat.mjs` (a
+  closed nested selector compound like `a{.--x:hover{…}}` suppressed
+  sibling `@layer` detection; strictly detection-widening, pinned by
+  a discriminating fixture) and hardens the three smokes that still
+  lacked a crash-path `.catch` teardown leg. Script behavior
+  disclosures beyond the two headline features, registered here: the
+  audit-compat detection-semantics rewrite described above moves in
+  both directions on analysis — the context-walk restructure
+  suppresses false positives on custom-property-value shapes, while
+  the frame-poisoning fix and the escaped-ident arm widen detection;
+  `engine-startup-report.mjs` additionally ingests the
+  `engine_turn_started_timestamp` producer field
+  (`src-tauri/src/features/assistant/timing.rs`) and reports the new
+  `ready_to_turn_started_ms` / `turn_started_to_first_output_ms`
+  distributions (additive diagnostics, legacy rows without the field
+  report null); user-facing output of
+  `engine-startup-report.mjs`, `prepare-codex-bridge-runtime.sh`, and
+  `build.js` error strings is Chinese; `replace()` call sites in
+  `codex-bridge.js` and `validate-pet-assets.mjs` use function
+  replacers so `$`-sequences in a replaced literal are inert; and
+  `validate-pet-assets.mjs` accepts `PINVOU_PET_ASSET_ROOT` to
+  redirect the validated tree (default unchanged). The NSIS
+  validated-staging gate's mutation guard is
+  `tauri_effective_config.test.js` (the staging contract test stubs
+  `stageRuntime`, so the gate is unobservable there).
+- Round-5 wave (2026-12-04) closes the round-5 review: pins the
+  transport's manifest-hash-gate ordering (gate before the
+  entry-validation loop before the first request — a message-only pin
+  had let the gate relocate after downloads), scopes the resolver's
+  two `Get-Sha256` verification layers to their function bodies
+  (full verify vs cached `-VerifyContent` re-validation), hardens the
+  last three launch-owning smokes whose sequential `finally` could
+  skip teardown legs or mask the primary failure
+  (`code_viewer_diff_smoke.mjs`, `code_viewer_modal_smoke.mjs`,
+  `conversation_timeline_virtualization_smoke.mjs`), pins the real
+  `bundle:nsis` argv through the NSIS validated-staging detector
+  plus its fail-open `endsWith` boundary, and corrects stale
+  comments/anchors this review surfaced (bridge line pointer,
+  i18n module-shape wording, scene-smoke eslint rationale, the
+  pet-gate scope header, the vite-fixture race comment, the
+  audit-compat docstrings, and the deliberately duplicated
+  `parseWebFields` cross-check now labeled as such).
+
+Shared-base pin status: no outstanding remainder.
+`bridge_lane_deps.test.mjs` pins `sharedFnCount: 333`, the stacked
+shared base declares exactly 333 helpers, and the test is green at
+parent #940's head (the bump landed in #940's `9900cf2f1`).
+- Round-6 wave (2026-12-04) closes the round-6 review. Pin-strength:
+  the transport's ordering pin is scoped to the
+  `Sync-RuntimeReleaseAssets` body (whole-file text indexes survived
+  extracting the gate into an earlier-defined helper — index-of-text
+  is not index-of-execution; the literal move stays caught), the
+  transport schema gate gains the positive `-ne 2` pin (the
+  doesNotMatch alone admitted the tolerant `-notin @(1, 2)` form),
+  both `Get-Sha256` layers pin their full if+consequence bodies (the
+  if-line pins alone survived gutting the throw/return — detection
+  without enforcement), the per-hop allowlist must precede that
+  hop's request, the containment and reparse-walk pins bind to the
+  guard bodies, and the post-download re-verify is scoped to its leg;
+  the NSIS containment guard (`Assert-ChildPath`) is pinned with
+  `build.js`'s comment trued to say only the npm `bundle:nsis`
+  script validates the overlay; the pet-gate scan's missing-atlas
+  leg is pinned (relaxing the exact-set comparison to an
+  actual-subset check flips exactly that fixture red) and the
+  stray-`cover.webp`/non-.webp exemptions are disclosed in the
+  scope header. Refactor: every delta-touched smoke now discovers
+  its browser through `helpers/browser-executable.mjs` (CJS bridge
+  added; the npx fallback is absorbed into
+  `puppeteer-fixture.cjs`), retiring the six drifted local
+  candidate-array variants — the three untouched smokes keep their
+  local copies working unchanged. Robustness: the two
+  `finishFixtures(1)` calls that fell through to the success path
+  now return, the ndjson child driver converts a malformed stdout
+  line into a labelled request rejection instead of an uncaught
+  process-kill, the four artifact sibling slices carry the same
+  resolve guard the reload slice got (a renamed dep-array anchor
+  silently grew the slice to whole-file semantics), the session-nav
+  comments no longer describe the removed revision checks (batch
+  sequencing is the only write-eligibility credential), and the
+  vite fixture retires its owned directory when setup never
+  started (the poisoned `setupFailed` verify leaked a cacheDir and
+  filed an unconfirmed receipt per failure; the unconsumed `build`
+  re-export is dropped). Engine report: an out-of-order fixture pins
+  the `Math.max(0, …)` clamp on the turn_started pair — the clamp
+  bounds only the lower side; positive cross-clock skew
+  (engine-process vs host clock) stays unconstrained and wiring an
+  upper clamp remains a follow-up.

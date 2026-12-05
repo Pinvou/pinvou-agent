@@ -38,18 +38,15 @@ CLAUDE_ACP_PACKAGE="@agentclientprotocol/claude-agent-acp"
 CLAUDE_SDK_VERSION="0.3.309"
 BRIDGE_PACKAGE_DIR="$SCRIPT_DIR/codex-bridge-runtime"
 
-# Print one string field of manifest.json on stdout.
+# 从 manifest.json 里读一个字符串字段，把值打到标准输出。
 #
-# The exit status only distinguishes "file missing or empty" (returns 1, prints
-# nothing). A present file without the key still returns 0 with empty output,
-# because sed simply finds no match, so callers always compare the output
-# (`[ "$(manifest_field ...)" = "$X" ]`) instead of relying on the status.
+# 退出码只区分「文件不存在或为空」（返回 1，输出空串）这一种；文件在、但里面没有这个
+# 键时 sed 找不到匹配，照样返回 **0** 并输出空串。所以调用方一律比对输出串，不要拿
+# 退出码当「读到了没有」用——下面几处 `[ "$(manifest_field …)" = "$X" ]` 就是这么写的。
 #
-# Two passes and no back-reference: strip everything up to `"<key>": "`, then
-# everything from the closing quote. Back-references through nested quotes are
-# easy to get wrong, and a wrong one silently yields an empty string - every
-# comparison would then fail and the bridge would be rebuilt on every run
-# without anyone noticing.
+# 两段式，不用反向引用：先砍掉 `"<key>": "` 之前的一切，再砍掉右引号之后的。
+# sed 的反向引用穿过多层引号太容易被吃掉，而且吃掉之后是**静默**取到空串——
+# 那会让调用方的比对永远判失败，退化成每次都重建，且没人看得出来。
 manifest_field() {
   local manifest="$1"
   local key="$2"
@@ -75,18 +72,19 @@ bridge_runtime_valid() {
   local npm_cli="$root/node/lib/node_modules/npm/bin/npm-cli.js"
   local version_output
 
-  # An existing runtime must match the target architecture.
+  # 已有产物必须是**目标架构**的。
   #
-  # Without this, a host build (x64 node in staging) followed by a cross build
-  # passes the execution checks below (x64 node runs on an x64 host), prints
-  # "already ready" and ships an x64 node inside the arm64 package - the same
-  # bug through another path.
+  # 没有这一条就有个很隐蔽的坑：先做一次宿主构建（staging 里是 x64 node），
+  # 再做交叉构建，下面的执行检查会**通过**（x64 node 在 x64 宿主上跑得起来），
+  # 脚本打印「already ready」直接退出，于是 arm64 包里装进了 x64 的 node——
+  # 正是本次要修的那个 bug 换条路径重现。
   #
-  # The manifest already records the arch (see the manifest generation at the
-  # end of this file), so no separate marker file is added. Darwin packages a
-  # universal runtime (both architectures) and is not compared. An unreadable
-  # manifest or mismatching field counts as invalid: rebuilding once more beats
-  # trusting a runtime of unknown origin.
+  # 用 manifest.json 里已有的 arch 字段，不另造标记文件：它本来就记着这个值
+  # （见文件末尾生成 manifest 那段），多一个标记就多一处会不同步的地方。
+  # darwin 打的是 universal（两个架构都在包里），不参与这个比对。
+  #
+  # manifest 读不出来（缺失或字段对不上）一律判无效：宁可多重建一次，也不能拿
+  # 一份来路不明的产物当 ready。
   if [ -n "${NODE_CPU:-}" ] && [ "$OS_NAME" != "Darwin" ]; then
     [ "$(manifest_field "$root/manifest.json" arch)" = "$NODE_CPU" ] || return 1
   fi
@@ -114,17 +112,13 @@ bridge_runtime_valid() {
   [ -x "$node" ] && [ -s "$npm_cli" ] && [ -s "$entry" ] && [ -s "$package_json" ] \
     && [ -s "$claude_entry" ] && [ -s "$claude_package_json" ] || return 1
 
-  # The two checks below run plain JavaScript (the ACP package's --version and
-  # reading package.json), so any interpreter works, but it must execute on
-  # this machine:
-  # - the host Node is already unpacked (the two calls after the download):
-  #   use it;
-  # - not unpacked yet but not a cross build: the packaged Node is the host
-  #   architecture and runs (on macOS the universal case above already picked
-  #   the host slice);
-  # - not unpacked yet and cross (the fast-path call at the start): the
-  #   packaged Node targets another architecture and would fail with ENOEXEC,
-  #   so leave the runner empty and take the non-executing path below.
+  # 下面两处检查跑的是**纯 JS**（ACP 包的 --version、读 package.json），拿哪个
+  # 解释器跑都一样，但解释器本身得能在**这台机器**上执行：
+  # - 宿主那份 node 已就位（下载之后的两次调用）：用它，最稳。
+  # - 还没就位但不交叉：包里那份就是宿主架构的，跑得起来。macOS 打的是
+  #   universal，上面的 case 已按 uname -m 挑了宿主那一份，同样跑得起来。
+  # - 还没就位且是交叉（脚本开头那次快路径调用）：包里那份是目标架构的，一跑
+  #   就 ENOEXEC。这里留空，改走下面不执行二进制的那条。
   local runner=""
   if [ -n "${NPM_NODE_ROOT:-}" ] && [ -x "$NPM_NODE_ROOT/bin/node" ]; then
     runner="$NPM_NODE_ROOT/bin/node"
@@ -133,25 +127,22 @@ bridge_runtime_valid() {
   fi
 
   if [ -z "$runner" ]; then
-    # Cross-build fast path: compare the versions recorded in the manifest with
-    # the script constants instead of executing anything. Previously this fell
-    # back to the target-architecture node, `--version` failed with ENOEXEC,
-    # and "already ready" was dead code for cross builds, so every repeated
-    # local cross build paid for two tarballs, sha256 checks and `npm ci`.
+    # 交叉构建的快路径：改成拿 manifest 里记着的版本跟脚本常量比对，不执行任何
+    # 二进制。原先这里必然回落到包里那份目标架构的 node，`--version` 直接
+    # ENOEXEC，于是「already ready」在交叉模式下是条**死分支**——本地第二次起的
+    # 每次交叉构建都白付一趟「下两份 tarball + 校 sha256 + npm ci」。
     #
-    # This cannot mistake a broken runtime for a ready one: manifest.json is
-    # written last - after `npm ci` and pruning, then a full executing
-    # validation, then node / acp / manifest are moved into OUT_DIR, with the
-    # manifest as the last of the three moves. A manifest with matching
-    # versions in OUT_DIR therefore proves that the runtime passed the
-    # executing validation and that all three moves completed.
+    # 这样不会把坏产物误判成 ready：manifest.json 是整个构建最后才落盘的——先
+    # npm ci、剪掉平台原生二进制，再写 manifest，再跑一遍**会执行**的完整校验，
+    # 最后才把 node / acp / manifest 依次 mv 进 OUT_DIR（manifest 是三次 mv 里的
+    # 最后一次）。所以 OUT_DIR 里躺着一份版本对得上的 manifest，本身就是「这份
+    # 产物当时通过了执行校验，且三次 mv 都做完了」的凭证。
     #
-    # All four pinned versions (Node, both ACP packages and the Claude SDK the
-    # bridge lock resolves) are compared, so bumping any single one invalidates
-    # the old staging. The proof only covers the
-    # build sequence: files changed in OUT_DIR between two builds (corrupt but
-    # still non-empty) are not detected; the executing validation runs fully
-    # only right after preparation.
+    # 四个钉扎版本都比对（Node、两个 ACP 包、bridge lock 解析出的 Claude SDK）：
+    # manifest 里既然都记着，少比一个就留一个「单 bump 该版本时旧 staging 被判
+    # ready」的口子。这个凭证只覆盖构建时序——两次构建之间 OUT_DIR 里的文件被
+    # 外部改动（内容损坏但 [ -s ] 仍过）是不设防的；执行校验只在「本次构建刚备完
+    # 料」那一次全量跑过。
     [ "$(manifest_field "$root/manifest.json" node_version)" = "$NODE_VERSION" ] \
       || return 1
     [ "$(manifest_field "$root/manifest.json" codex_acp_version)" = "$CODEX_ACP_VERSION" ] \
@@ -175,27 +166,24 @@ bridge_runtime_valid() {
   [ "$claude_version" = "$CLAUDE_ACP_VERSION" ]
 }
 
-# ---- Target architecture vs host architecture ----
+# ---- 目标架构 vs 宿主架构 ----
 #
-# They differ in cross builds, and the bridge must package the target
-# architecture's Node. The script used to look only at `uname -m`, so an arm64
-# package cross-built on an x64 host carried an x86_64 node that failed with
-# ENOEXEC on first use, with no warning during the build.
+# 交叉构建时这两者不同，而 Bridge 里要打进包的是**目标架构**的 Node。原先整段
+# 只看 `uname -m`，于是 x64 宿主交叉出的 arm64 包里躺着一个 x86_64 的 node，
+# 装上去一用就 ENOEXEC，而构建过程一句警告都没有。
 #
-# Unlike SenseVoice, the bridge can be prepared for another architecture: it
-# compiles nothing, it only downloads, verifies and unpacks an official Node
-# tarball. The one obstacle is that `npm ci` must run on a Node that executes
-# on the host, so cross builds download two: the host one runs npm, the target
-# one is packaged. npm already receives `--os/--cpu/--libc` (npm_ci_for_target
-# below), so resolving dependencies for the target platform is built in.
+# 跟 SenseVoice 不同，Bridge 是**可以**为另一个架构备料的：它不编译任何东西，
+# 只是下一个 Node 官方 tarball、校验 sha256、解压。唯一的障碍是 `npm ci` 要用
+# 一个能在**宿主**上执行的 node 去跑——所以交叉时下两份：宿主那份用来跑 npm，
+# 目标那份打进包。npm 本来就收 `--os/--cpu/--libc`（下面 npm_ci_for_target），
+# 按目标平台解依赖这件事它自己支持。
 #
-# The macOS branch already downloads two Node builds (darwin-arm64 and
-# darwin-x64) and packages both, so "download several, run one" is an existing
-# pattern in this script.
+# macOS 那条分支早就在下两份（darwin-arm64 + darwin-x64）并都打进包，所以
+# 「下载多份、挑一份跑」这个形态本脚本里是现成的，不是新发明。
 HOST_MACHINE="$(uname -m)"
 TARGET_MACHINE="${PINVOU3_BRIDGE_TARGET_ARCH:-$HOST_MACHINE}"
 
-# Machine name -> official Node distribution target name.
+# machine 名 -> Node 官方发行包的 target 名
 node_target_for() {
   case "$OS_NAME-$1" in
     Linux-x86_64) echo "linux-x64" ;;
@@ -208,15 +196,15 @@ node_target_for() {
 }
 
 HOST_NODE_TARGET="$(node_target_for "$HOST_MACHINE")" || {
-  echo "Unsupported Codex ACP Bridge host: $OS_NAME-$HOST_MACHINE (only x86_64, aarch64/arm64 and loongarch64)" >&2
+  echo "Bridge 备料不认识这个宿主：$OS_NAME-$HOST_MACHINE（只认 x86_64、aarch64/arm64、loongarch64）" >&2
   exit 1
 }
 
-# The target vocabulary is wider than `uname -m`: PINVOU3_BRIDGE_TARGET_ARCH is
-# injected from the Rust target triple on the JS side, where macOS arm64 is
-# spelled aarch64 (aarch64-apple-darwin), while macOS `uname -m` reports arm64.
-# Both words must be accepted, or a manual single-architecture build on a darwin
-# host falls into `*)` - the same reason the Linux entry lists both.
+# 目标 machine 名的词表要比 `uname -m` 宽：PINVOU3_BRIDGE_TARGET_ARCH 是从 JS 侧
+# 按 Rust target 三元组注入的，三元组里 macOS 的 arm64 写作 **aarch64**
+#（aarch64-apple-darwin，run-mac-verify.sh 和 pr-check.yml 装的就是它），而
+# macOS 自己的 `uname -m` 返回 arm64。两个词都得认，否则 darwin 宿主上手工单架构
+# 构建会落到 `*)` 硬失败——跟 Linux 那条本来就写成双词表是同一个道理。
 case "$OS_NAME-$TARGET_MACHINE" in
   Linux-x86_64)
     NODE_OS="linux"
@@ -230,15 +218,6 @@ case "$OS_NAME-$TARGET_MACHINE" in
     NODE_TARGET="linux-arm64"
     NODE_TARGETS=("linux-arm64")
     ;;
-  Linux-loongarch64)
-    # loong64 只有 unofficial-builds 的 Node 发行版（官方 nodejs.org 没有），
-    # 下载源在 node_dist_urls 中单独给出。不设 darwin 分支：macOS 主机不打包
-    # loong64（不存在 darwin-loong64 构建），误配时落入 *) 报错退出。
-    NODE_OS="linux"
-    NODE_CPU="loong64"
-    NODE_TARGET="linux-loong64"
-    NODE_TARGETS=("linux-loong64")
-    ;;
   Darwin-x86_64)
     NODE_OS="darwin"
     NODE_CPU="x64"
@@ -251,19 +230,28 @@ case "$OS_NAME-$TARGET_MACHINE" in
     NODE_TARGET="darwin-arm64"
     NODE_TARGETS=("darwin-arm64" "darwin-x64")
     ;;
+  Linux-loongarch64)
+    # loong64 只有 unofficial-builds 的 Node 发行版（官方 nodejs.org 没有），
+    # 下载源在 node_dist_urls 中单独给出。不设 darwin 分支：macOS 主机不打包
+    # loong64（不存在 darwin-loong64 构建），误配时落入 *) 报错退出。
+    NODE_OS="linux"
+    NODE_CPU="loong64"
+    NODE_TARGET="linux-loong64"
+    NODE_TARGETS=("linux-loong64")
+    ;;
   *)
-    echo "Unsupported Codex ACP Bridge target: $OS_NAME-$TARGET_MACHINE (only x86_64, aarch64/arm64 and loongarch64)" >&2
+    echo "Bridge 备料不认识这个目标：$OS_NAME-$TARGET_MACHINE（只认 x86_64、aarch64/arm64、loongarch64）" >&2
     exit 1
     ;;
 esac
 
-# Cross builds also download the host Node; it only runs npm and is not packaged.
+# 交叉时把宿主那份也加进下载清单——它只用来跑 npm，不进包。
 if [ "$HOST_NODE_TARGET" != "$NODE_TARGET" ]; then
   case " ${NODE_TARGETS[*]} " in
     *" $HOST_NODE_TARGET "*) ;;
     *) NODE_TARGETS+=("$HOST_NODE_TARGET") ;;
   esac
-  echo "[codex-bridge] cross build: target $NODE_TARGET, running npm with the host $HOST_NODE_TARGET node"
+  echo "[codex-bridge] 交叉构建：目标 $NODE_TARGET，用宿主 $HOST_NODE_TARGET 的 node 跑 npm"
 fi
 
 if bridge_runtime_valid "$OUT_DIR"; then
@@ -334,9 +322,9 @@ mkdir -p "$RESOURCE_PARENT"
 BUILD_DIR="$(mktemp -d "$RESOURCE_PARENT/.codex-bridge-build.XXXXXX")"
 trap 'rm -rf $DD "$BUILD_DIR"' EXIT
 
-# The Node that is packaged (target architecture).
+# 要打进包的那份（目标架构）
 NODE_DIST_ROOT="$BUILD_DIR/node-v${NODE_VERSION}-${NODE_TARGET}"
-# The Node that runs npm (host architecture); the same directory unless cross building.
+# 用来跑 npm 的那份（宿主架构）。不交叉时两者是同一个目录。
 NPM_NODE_ROOT="$BUILD_DIR/node-v${NODE_VERSION}-${HOST_NODE_TARGET}"
 for node_target in "${NODE_TARGETS[@]}"; do
   node_archive_ext="$(node_archive_ext "$node_target")"
@@ -382,10 +370,9 @@ npm_ci_for_target() {
   if [ "$target_os" = "linux" ]; then
     npm_args+=(--libc=glibc)
   fi
-  # Run npm with the host-architecture Node: the target one cannot execute
-  # here during a cross build (ENOEXEC). Dependency resolution is governed by
-  # --os/--cpu/--libc above, not by the interpreter. Outside cross builds
-  # NPM_NODE_ROOT equals NODE_DIST_ROOT, so nothing changes.
+  # 用**宿主**架构的 node 跑 npm：交叉时目标架构的 node 在这台机器上执行不了
+  # （ENOEXEC）。依赖解析的正确性由上面的 --os/--cpu/--libc 保证，跟拿哪个 node
+  # 解释器跑无关。非交叉时 NPM_NODE_ROOT 就等于 NODE_DIST_ROOT，行为不变。
   PATH="$NPM_NODE_ROOT/bin:$PATH" "$NPM_NODE_ROOT/bin/npm" "${npm_args[@]}"
 }
 
@@ -428,9 +415,9 @@ mkdir -p "$READY_DIR/node/lib/node_modules"
 cp -R $DD "$NODE_DIST_ROOT/lib/node_modules/npm" "$READY_DIR/node/lib/node_modules/npm"
 mv $DD "$ACP_ROOT/node_modules" "$READY_DIR/acp/node_modules"
 
-# Generate the manifest with the host Node (`$NPM_NODE_ROOT`), not the one just
-# installed into `$READY_DIR/node`: that is the packaged target binary and
-# cannot execute here during a cross build. The generator is plain JavaScript.
+# 生成 manifest 用宿主那份 node（`$NPM_NODE_ROOT`），不能用刚装进 `$READY_DIR/node`
+# 的那份：那是要打进包的**目标**架构二进制，交叉构建时在这台机器上根本执行不了。
+# 生成 manifest 是纯 JS，跟解释器架构无关，用宿主那份没有任何副作用。
 "${NPM_NODE_ROOT}/bin/node" -e '
 const fs = require("fs");
 const path = require("path");

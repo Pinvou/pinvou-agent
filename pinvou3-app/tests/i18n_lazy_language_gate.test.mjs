@@ -57,7 +57,7 @@ test('成功装载:ja chunk 装箱(经 en 兜底 spread)', async () => {
 });
 
 // 失败/重试分支需要 loader 可控失败,而 LAZY_DICT_LOADERS 冻结且键固定为
-// en/ja。子进程里用 --import 钩子拦截动态 import 不值得;改为直接源码级
+// zh/en/ja。子进程里用 --import 钩子拦截动态 import 不值得;改为直接源码级
 // 驱动:读取 i18n.js 源码,把 en loader 替换为受控桩后在 data: URL 里实例化,
 // 验证 catch(false)/finally(清挂起)/重试三轮契约。
 test('失败分支:源码注入桩 loader 验证 false + 清挂起 + 可重试', async () => {
@@ -70,10 +70,10 @@ test('失败分支:源码注入桩 loader 验证 false + 清挂起 + 可重试',
     "en: () => import('./i18n/en.js'),",
     `en: () => globalThis.__stubEn(),`,
   );
-  source = source.replace(
-    "import { dictZh } from './i18n/zh.js';",
-    () => `import { dictZh } from '${enUrl.replace('/en.js', '/zh.js')}';`,
-  );
+  // Resolve every static relative dependency from the original module before
+  // using a data URL (this tree's i18n.js currently has none, so the rewrite
+  // is a robust no-op today — kept so the data-URL instance also loads if a
+  // static relative import ever lands).
   let attempts = 0;
   globalThis.__stubEn = async () => {
     attempts += 1;
@@ -423,6 +423,12 @@ test('引导兜底:首选语言 chunk 失败时降级装载 zh,渲染腿以中�
     if (enStub) source = source.replace("en: () => import('./i18n/en.js'),", () => `en: () => ${enStub},`);
     if (zhStub) source = source.replace("zh: () => import('./i18n/zh.js'),", () => `zh: () => ${zhStub},`);
     source = source.replace("import { dictZh } from './i18n/zh.js';", () => `import { dictZh } from '${zhUrl}';`);
+    // Resolve every remaining static relative dependency for the data: URL
+    // instance (same robust rewrite as the failure-branch test above; a no-op
+    // on this tree's i18n.js, which has no static relative imports).
+    source = source.replace(/from (['"])(\.\/[^'"]+)\1/g, (_match, _quote, specifier) => {
+      return "from '" + new URL(specifier, new URL('../src/shared/i18n.js', import.meta.url)).href + "'";
+    });
     return 'data:text/javascript;charset=utf-8,' + encodeURIComponent(source + `\n// fallback-${Math.random().toString(36).slice(2)}`);
   };
 

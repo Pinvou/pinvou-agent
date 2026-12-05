@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+const finishFixtures = require('./helpers/fixture-exit.cjs');
 /**
  * Markdown artifact direct-edit smoke test.
  *
@@ -10,15 +11,16 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { startUiTestServer } = require('./ui_test_server');
+const { findBrowserExecutable } = require('./helpers/browser-executable.cjs');
 
 function loadPuppeteer() {
-  try { return require('puppeteer-core'); } catch { /* fall through */ }
+  try { return require('./helpers/puppeteer-fixture.cjs'); } catch { /* fall through */ }
   const npx = path.join(os.homedir(), '.npm', '_npx');
   if (fs.existsSync(npx)) {
     for (const d of fs.readdirSync(npx)) {
       const p = path.join(npx, d, 'node_modules', 'puppeteer-core');
       if (fs.existsSync(p)) {
-        try { return require(p); } catch { /* next */ }
+        try { return require('./helpers/browser-fixture.cjs').wrapNative(require(p)); } catch { /* next */ }
       }
     }
   }
@@ -26,25 +28,9 @@ function loadPuppeteer() {
   process.exit(2);
 }
 
-function findChrome() {
-  const candidates = [
-    process.env.CHROME,
-    '/snap/bin/chromium',
-    '/usr/bin/chromium',
-    '/usr/bin/chromium-browser',
-    '/usr/bin/google-chrome',
-    '/usr/bin/google-chrome-stable',
-    path.join(process.env.ProgramFiles || '', 'Google/Chrome/Application/chrome.exe'),
-    path.join(process.env['ProgramFiles(x86)'] || '', 'Google/Chrome/Application/chrome.exe'),
-    path.join(process.env.LOCALAPPDATA || '', 'Google/Chrome/Application/chrome.exe'),
-    path.join(process.env.ProgramFiles || '', 'Microsoft/Edge/Application/msedge.exe'),
-    path.join(process.env['ProgramFiles(x86)'] || '', 'Microsoft/Edge/Application/msedge.exe'),
-  ].filter(Boolean);
-  return candidates.find((p) => fs.existsSync(p));
-}
 
 const puppeteer = loadPuppeteer();
-const CHROME = findChrome();
+const CHROME = findBrowserExecutable();
 if (!CHROME) {
   console.error('SKIP: chromium/chrome/edge not found; set CHROME=/path/to/browser');
   process.exit(2);
@@ -262,7 +248,8 @@ async function rec(results, name, pass, detail) {
   await rec(results, 'opens markdown artifact in direct editable preview', opened.hasEditable && !opened.hasPreviewSwitch && opened.text.includes('会议纪要'), JSON.stringify(opened));
   if (!opened.hasEditable) {
     await browser.close();
-    process.exit(1);
+    finishFixtures(1);
+    return;
   }
 
   await page.evaluate(() => {
@@ -508,9 +495,9 @@ async function rec(results, name, pass, detail) {
   await browser.close();
   const failed = results.filter((r) => !r.pass).length;
   console.log(failed ? `\\n${failed}/${results.length} FAILED` : `\\nALL ${results.length} PASS`);
-  process.exit(failed ? 1 : 0);
-// eslint-disable-next-line unicorn/prefer-top-level-await -- smoke script keeps its existing async main() structure
+  finishFixtures(failed ? 1 : 0);
+// eslint-disable-next-line unicorn/prefer-top-level-await -- CommonJS 脚本直跑（package.json 无 type:module），无法使用顶层 await；catch 兜底承担清理与退出码语义
 })().catch((e) => {
   console.error('FATAL', e && e.stack ? e.stack : e);
-  process.exit(1);
+  finishFixtures(1);
 });
