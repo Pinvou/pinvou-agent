@@ -906,9 +906,11 @@ dictZh.uiSettingsView = {
   detectFailed: '检测失败',
   modelLabel: '模型',
   codingPlanModelIdPlaceholder: '例如 glm-5',
+  searchProviderBing: 'Bing',
   searchProviderMetaso: '秘塔',
   searchProviderBocha: '博查',
   searchProviderBaidu: '百度',
+  searchProviderTavily: 'Tavily',
 };
 
 

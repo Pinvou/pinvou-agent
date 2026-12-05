@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# CodeWhale v0.9.12 clean re-fork guard: 128 maintenance commits (EXPECTED_COMMITS), ten maintained themes (r3 closed at pinvou-v0.9.12-r3; inside a transition window the head may lead the tag).
+# CodeWhale v0.9.12 clean re-fork guard: EXPECTED_COMMITS maintenance commits, ten maintained themes (r3 closed at pinvou-v0.9.12-r3; inside a transition window the head may lead the tag).
 set -uo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -14,9 +14,11 @@ EXPECTED_UPSTREAM="dcd4c200f72f0c1ffd60d8e7f6850313db879fc5"
 # CodeWhale#160/#164/#165/#166/#167/#168/#169/#170/#171 (incl. deps: rusqlite
 # 0.43 line and eslint 10; engine surfaces: bounded rate-limit recovery,
 # host model HTTP policies, idle engine retirement, shared route budget)
-# merged.
-EXPECTED_HEAD="44142616aa4aeeb1332c1f4496ea502baf880a29"
-EXPECTED_COMMITS=128
+# merged, plus the 2026-12 fork-carried Bing search hardening batch
+# (rss-first dual channel, ensearch relevance retry, challenge short-circuit,
+# deadline-anchored retry cut) reviewed on CodeWhale#192.
+EXPECTED_HEAD="bb5e84523148258f99b07855f96ff051a1063d13"
+EXPECTED_COMMITS=141
 # Published maintenance base of this integration.
 MAINTENANCE_BASE="11cba403dc6bd6ca5c4dca55042785b03449ac8e"
 # The immutable r1 closure must remain an ancestor of the registered head.
@@ -180,6 +182,13 @@ fingerprints=(
   "T2|禁用 MCP 与未知工具错误不可区分       |CodeWhale/crates/tui/src/core/engine/turn_loop.rs|forkguard_denied_mcp_tool_error_matches_the_unknown_tool_error"
   "T2|API 搜索后备链直接落到 Bing          |CodeWhale/crates/tui/src/tools/web/backend.rs|forkguard_api_provider_chain_tail_is_bing"
   "T2|搜索全失败提供可操作配置提示          |CodeWhale/crates/tui/src/tools/web/backend.rs|all_unavailable_returns_actionable_error_without_private_details"
+  # 2026-12-03 批次：Bing 搜索面硬化随 gitlink 推进登记——RSS-first 双通道、
+  # ensearch 定向相关性重试、挑战检测短路；指纹钉 web_search.rs 三条行为回归。
+  "T2|Bing RSS 通道首选失败回退 HTML        |CodeWhale/crates/tui/src/tools/web_search.rs|fn forkguard_bing_rss_channel_is_tried_first"
+  "T2|ensearch 相关性重试写入 degraded 收据 |CodeWhale/crates/tui/src/tools/web_search.rs|fn forkguard_bing_relevance_retry_records_receipt"
+  "T2|Bing 挑战短路可操作错误不回退         |CodeWhale/crates/tui/src/tools/web_search.rs|fn forkguard_bing_challenge_is_actionable_not_silent"
+  "T2|HTML 通道 ensearch 重试落收据且去 format |CodeWhale/crates/tui/src/tools/web_search.rs|fn forkguard_bing_html_channel_relevance_retry_records_receipt"
+  "T2|Bing 重试挂死链级先于 wrapper 剪断      |CodeWhale/crates/tui/src/tools/web_search.rs|fn forkguard_bing_retry_hang_stands_before_the_chain_wrapper"
   "T2|宿主 Shell owner+session 入口      |CodeWhale/crates/tui/src/tools/shell.rs|pub fn execute_with_options_env_for_owner_and_session("
   "T2|评测控制默认关闭且显式启用          |CodeWhale/crates/tui/src/core/ops.rs|forkguard_benchmark_controls_are_explicit_and_default_off"
   "T2|评测只修复无歧义只读调用            |CodeWhale/crates/tui/src/core/engine/turn_loop.rs|forkguard_benchmark_repairs_only_unambiguous_read_actions"
