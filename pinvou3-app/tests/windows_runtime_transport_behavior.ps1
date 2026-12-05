@@ -403,6 +403,18 @@ try {
   Assert-True ($null -eq $noOverrideProxy) "NO_PROXY alone must not synthesize a proxy object"
   Assert-True (Test-RuntimeReleaseProxyBypass -Patterns $bypassPatterns -Uri ([Uri]'https://example.com/locked.bin')) "the NO_PROXY verdict holds with no proxy override configured"
 
+  # Round-9 review P2: absent/empty/all-ignored NO_PROXY must yield a
+  # NON-NULL empty bypass list — the bare pipeline expression collapses an
+  # empty output to $null and WebProxy.BypassList rejects null on the
+  # shipped Framework host.
+  foreach ($noProxyCase in @(@{ HTTPS_PROXY = "http://127.0.0.1:1" }, @{ HTTPS_PROXY = "http://127.0.0.1:1"; NO_PROXY = "" }, @{ HTTPS_PROXY = "http://127.0.0.1:1"; NO_PROXY = ",,," })) {
+    $caseProxy = Get-RuntimeReleaseProxy -Environment $noProxyCase
+    Assert-True ($null -ne $caseProxy) "a valid HTTPS_PROXY-only configuration must resolve a proxy object"
+    Assert-True ($null -ne $caseProxy.BypassList) "the bypass list must stay a non-null collection when NO_PROXY is absent, empty, or all-ignored"
+    Assert-True (@($caseProxy.BypassList).Count -eq 0) "the bypass list must be empty without usable NO_PROXY entries"
+    Assert-True (-not (Test-RuntimeReleaseProxyBypass -Patterns $caseProxy.BypassList -Uri ([Uri]'https://github.com/locked.bin'))) "an empty bypass list must never claim bypass"
+  }
+
   $requestTarget = [Uri]'https://github.com/pinvou-runtime/locked.bin'
 
   # Shipped-path fail-closed control: the production call passes no
