@@ -467,7 +467,7 @@ pub(crate) struct VirtualX11Backend {
     /// registry is pruned of finished workers on every push, Stop cancels
     /// and joins it, and Drop cancels without joining (teardown must not
     /// block on an app that is still running).
-    stderr_drains: Arc<std::sync::Mutex<Vec<StderrDrain>>>,
+    stderr_drains: Arc<std::sync::Mutex<StderrDrainRegistry>>,
 }
 
 /// One owned stderr drain worker plus its cancellation flag. See
@@ -485,12 +485,23 @@ impl StderrDrain {
     }
 }
 
+/// The backend's drain registry plus its lifecycle fence (round-9 review
+/// P2): a detached reaper can finish reaping its leader AFTER Stop or Drop
+/// swept the registry, and a registration arriving then must not
+/// resurrect an uncancelled worker — `closed` rejects (and immediately
+/// cancels) every registration that lands past the sweep.
+#[derive(Default)]
+struct StderrDrainRegistry {
+    closed: bool,
+    workers: Vec<StderrDrain>,
+}
+
 /// Lock the drain registry, surviving a poisoned mutex (the worker body
 /// performs reads only; a poisoned registry still needs prune/push/join to
 /// keep its ownership contract).
 fn lock_stderr_drains(
-    drains: &std::sync::Mutex<Vec<StderrDrain>>,
-) -> std::sync::MutexGuard<'_, Vec<StderrDrain>> {
+    drains: &std::sync::Mutex<StderrDrainRegistry>,
+) -> std::sync::MutexGuard<'_, StderrDrainRegistry> {
     drains
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -498,25 +509,39 @@ fn lock_stderr_drains(
 
 /// Prune finished workers and record a new one. Repeated opens must not
 /// accumulate finished handles: every push first drops the workers whose
-/// thread has already exited (their pipe hit EOF), so the registry holds at
-/// most the still-writing survivors.
-fn record_stderr_drain(drains: &std::sync::Mutex<Vec<StderrDrain>>, drain: StderrDrain) {
-    let mut guards = lock_stderr_drains(drains);
-    guards.retain(|existing| !existing.is_finished());
-    guards.push(drain);
+/// thread has already exited (their pipe hit EOF), and an incoming handle
+/// that is ITSELF already finished is dropped instead of appended — the
+/// registry holds at most the still-writing survivors.
+fn record_stderr_drain(drains: &std::sync::Mutex<StderrDrainRegistry>, drain: StderrDrain) {
+    let mut registry = lock_stderr_drains(drains);
+    if registry.closed {
+        // Lifecycle fence: past Stop/Drop the sink contract is gone; the
+        // worker is cancelled immediately (its next pass check ends it) and
+        // the handle is dropped detached.
+        drain
+            .cancel
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        return;
+    }
+    registry.workers.retain(|existing| !existing.is_finished());
+    if !drain.is_finished() {
+        registry.workers.push(drain);
+    }
 }
 
 /// Cancel every drain worker and join it. Each worker checks the flag
 /// between bounded passes, so the join completes within one pass of the
-/// flag (never an unbounded wait).
-fn cancel_and_join_stderr_drains(drains: &std::sync::Mutex<Vec<StderrDrain>>) {
-    let mut guards = lock_stderr_drains(drains);
-    for drain in guards.iter() {
+/// flag (never an unbounded wait). The fence closes: registrations landing
+/// after this sweep are cancelled on arrival.
+fn cancel_and_join_stderr_drains(drains: &std::sync::Mutex<StderrDrainRegistry>) {
+    let mut registry = lock_stderr_drains(drains);
+    registry.closed = true;
+    for drain in registry.workers.iter() {
         drain
             .cancel
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
-    for mut drain in guards.drain(..) {
+    for mut drain in registry.workers.drain(..) {
         if let Some(worker) = drain.worker.take() {
             let _ = worker.join();
         }
@@ -526,15 +551,16 @@ fn cancel_and_join_stderr_drains(drains: &std::sync::Mutex<Vec<StderrDrain>>) {
 /// Cancel every drain worker without joining. Drop must stay
 /// non-blocking: a handed-off app may legitimately outlive the backend, so
 /// the workers are only told to stop (their next pass check ends them) and
-/// the handles are dropped detached.
-fn cancel_stderr_drains_without_join(drains: &std::sync::Mutex<Vec<StderrDrain>>) {
-    let mut guards = lock_stderr_drains(drains);
-    for drain in guards.iter() {
+/// the handles are dropped detached. The fence closes with the sweep.
+fn cancel_stderr_drains_without_join(drains: &std::sync::Mutex<StderrDrainRegistry>) {
+    let mut registry = lock_stderr_drains(drains);
+    registry.closed = true;
+    for drain in registry.workers.iter() {
         drain
             .cancel
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
-    guards.clear();
+    registry.workers.clear();
 }
 
 /// Spawn the owned bounded drain worker for one app's stderr pipe.
@@ -602,7 +628,7 @@ impl VirtualX11Backend {
             children: Vec::new(),
             warnings: Vec::new(),
             cancel: None,
-            stderr_drains: Arc::new(std::sync::Mutex::new(Vec::new())),
+            stderr_drains: Arc::new(std::sync::Mutex::new(StderrDrainRegistry::default())),
         };
         backend.spawn_stack()?;
         Ok(backend)
@@ -4630,7 +4656,7 @@ mod tests {
             wm: child,
             wm_program: Some("mutter"),
             children: Vec::new(),
-            stderr_drains: Arc::new(std::sync::Mutex::new(Vec::new())),
+            stderr_drains: Arc::new(std::sync::Mutex::new(StderrDrainRegistry::default())),
             xdotool_path: PathBuf::from("/usr/bin/xdotool"),
             wm_lost: std::sync::atomic::AtomicBool::new(false),
             warnings: Vec::new(),
@@ -4747,7 +4773,7 @@ mod tests {
             wm: None,
             wm_program: None,
             children: Vec::new(),
-            stderr_drains: Arc::new(std::sync::Mutex::new(Vec::new())),
+            stderr_drains: Arc::new(std::sync::Mutex::new(StderrDrainRegistry::default())),
             xdotool_path: PathBuf::from("/usr/bin/xdotool"),
             wm_lost: std::sync::atomic::AtomicBool::new(false),
             warnings: Vec::new(),
@@ -4801,7 +4827,7 @@ mod tests {
             wm: None,
             wm_program: None,
             children: Vec::new(),
-            stderr_drains: Arc::new(std::sync::Mutex::new(Vec::new())),
+            stderr_drains: Arc::new(std::sync::Mutex::new(StderrDrainRegistry::default())),
             xdotool_path: PathBuf::from("/usr/bin/xdotool"),
             wm_lost: std::sync::atomic::AtomicBool::new(false),
             warnings: Vec::new(),
@@ -6559,7 +6585,7 @@ mod open_launch_tests {
             wm_program: None,
             wm_lost: std::sync::atomic::AtomicBool::new(false),
             children: Vec::new(),
-            stderr_drains: Arc::new(std::sync::Mutex::new(Vec::new())),
+            stderr_drains: Arc::new(std::sync::Mutex::new(StderrDrainRegistry::default())),
             xdotool_path: PathBuf::from("/usr/bin/xdotool"),
             warnings: Vec::new(),
             cancel: None,
@@ -7308,7 +7334,7 @@ mod open_launch_tests {
             stopper.store(true, std::sync::atomic::Ordering::SeqCst);
         });
         let started = std::time::Instant::now();
-        drain_stderr_bounded(&mut reader, &cancel);
+        drain_stderr_bounded(reader, &cancel);
         assert!(
             started.elapsed() < std::time::Duration::from_secs(5),
             "the cancellation check must end the worker promptly"
@@ -7322,7 +7348,7 @@ mod open_launch_tests {
         // handoffs) must not accumulate finished worker handles — every
         // push first drops the workers whose thread already exited, so the
         // registry holds at most the still-writing survivors.
-        let drains = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let drains = Arc::new(std::sync::Mutex::new(StderrDrainRegistry::default()));
         let finished = {
             let worker = std::thread::Builder::new()
                 .spawn(|| {})
@@ -7363,19 +7389,25 @@ mod open_launch_tests {
         };
         record_stderr_drain(&drains, another_finished);
         {
-            let guards = lock_stderr_drains(&drains);
+            let registry = lock_stderr_drains(&drains);
             assert_eq!(
-                guards.len(),
+                registry.workers.len(),
                 1,
-                "finished workers are pruned; only the still-running survivor stays"
+                "finished workers are pruned — including an incoming already-finished handle — and only the still-running survivor stays"
             );
-            assert!(!guards[0].is_finished(), "the running worker is kept");
+            assert!(
+                !registry.workers[0].is_finished(),
+                "the running worker is kept"
+            );
         }
         cancel_and_join_stderr_drains(&drains);
-        assert!(
-            lock_stderr_drains(&drains).is_empty(),
-            "Stop drains the registry"
-        );
+        {
+            let registry = lock_stderr_drains(&drains);
+            assert!(
+                registry.closed && registry.workers.is_empty(),
+                "Stop closes the fence and drains the registry"
+            );
+        }
         running_cancel.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
@@ -7384,7 +7416,7 @@ mod open_launch_tests {
         // Round-7 review P2: Stop owns the workers — cancel + join must
         // complete within a bounded window even though a writer would keep
         // the pipe open forever.
-        let drains = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let drains = Arc::new(std::sync::Mutex::new(StderrDrainRegistry::default()));
         let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let worker_cancel = Arc::clone(&cancel);
         let worker = std::thread::Builder::new()
@@ -7408,8 +7440,58 @@ mod open_launch_tests {
             started.elapsed() < std::time::Duration::from_secs(5),
             "cancel+join completes within one pass of the flag"
         );
-        assert!(lock_stderr_drains(&drains).is_empty());
+        {
+            let registry = lock_stderr_drains(&drains);
+            assert!(registry.closed && registry.workers.is_empty());
+        }
         cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[test]
+    fn record_stderr_drain_after_the_fence_cancels_on_arrival() {
+        // Round-9 review P2: a detached reaper can land its registration
+        // after Stop/Drop swept the registry — the fence must cancel that
+        // worker immediately instead of letting it run unowned.
+        let drains = Arc::new(std::sync::Mutex::new(StderrDrainRegistry::default()));
+        let worker_cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let loop_cancel = Arc::clone(&worker_cancel);
+        let worker = std::thread::Builder::new()
+            .spawn(move || {
+                while !loop_cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                    std::thread::sleep(OPEN_WATCH_POLL);
+                }
+            })
+            .expect("test worker");
+        // Close the fence BEFORE the registration lands.
+        cancel_and_join_stderr_drains(&drains);
+        let late_cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        record_stderr_drain(
+            &drains,
+            StderrDrain {
+                cancel: Arc::clone(&late_cancel),
+                worker: Some(worker),
+            },
+        );
+        {
+            let registry = lock_stderr_drains(&drains);
+            assert!(
+                registry.closed && registry.workers.is_empty(),
+                "the late registration is rejected"
+            );
+        }
+        // The rejected worker was cancelled on arrival: the flag is set and
+        // the simulated loop ends promptly.
+        let started = std::time::Instant::now();
+        while !late_cancel.load(std::sync::atomic::Ordering::SeqCst)
+            && started.elapsed() < std::time::Duration::from_secs(5)
+        {
+            std::thread::sleep(OPEN_WATCH_POLL);
+        }
+        assert!(
+            late_cancel.load(std::sync::atomic::Ordering::SeqCst),
+            "a fenced-off registration arrives cancelled"
+        );
+        worker_cancel.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     #[test]
