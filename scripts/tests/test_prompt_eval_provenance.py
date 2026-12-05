@@ -121,8 +121,9 @@ class RepairGenerationTests(unittest.TestCase):
 class RunBindingAndSettingsFreezeTests(unittest.TestCase):
     """运行绑定、设置冻结与 extension-manifest 锁序（round-i 评审）。
 
-    - 协议 manifest 与每条回执行携带 run_id（manifest 内容哈希前 16 位），
-      resume 重建同内容 manifest 得到同值，下游裁决/汇总据此核对单次运行；
+    - 协议 manifest 与每条回执行携带 run_id（运行器铸造的单次运行 uuid，
+      随 manifest 落盘；resume 复用既有 run_id 绑定同一运行），下游裁决/
+      汇总据此核对单次运行；
     - 模型 profile 经 credential CLI 的活设置解析，base_url 等关键口径变化
       后 resume 必须拒绝（此前只钉模板与 id，profile 内容漂移会静默混行）；
     - wrapper 的 extension-manifest 检查+写入发生在 run.lock 所有权段内。

@@ -58,9 +58,9 @@ def load_receipts(path, expected_revision=None):
     for index, line in enumerate(lines):
         try:
             rows.append(json.loads(line))
-        except (ValueError, UnicodeDecodeError):
+        except (ValueError, UnicodeDecodeError) as error:
             if index != len(lines) - 1 or line.endswith(b"\n"):
-                raise
+                raise ValueError(f"{path}: unreadable results line {index + 1}: {error}") from error
             interrupted = index
             break
     # A missing manifest cannot make stale rows eligible for a new generation.
@@ -596,7 +596,11 @@ def _run_locked(args, output):
                     continue
                 for turn, prompt in enumerate(prompts):
                     if (model_id, repetition, case, turn) in done:
-                        previous = json.loads((root / f"response-{turn}.json").read_text(encoding="utf-8"))
+                        prior_path = root / f"response-{turn}.json"
+                        try:
+                            previous = json.loads(prior_path.read_text(encoding="utf-8"))
+                        except json.JSONDecodeError as exc:
+                            raise ValueError(f"{prior_path}: unreadable trial response JSON: {exc}") from exc
                         if previous.get("session_id"):
                             request["session_id"] = previous["session_id"]
                         continue
