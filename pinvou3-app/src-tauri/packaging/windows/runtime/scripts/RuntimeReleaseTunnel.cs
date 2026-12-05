@@ -1,0 +1,281 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Net.Security;
+using System.Net.Sockets;
+using System.Security.Authentication;
+using System.Text;
+using System.Threading;
+
+// Compatible with Windows PowerShell 5.1/.NET Framework. ServicePointManager
+// cannot route HttpClient through an https-scheme WebProxy ("does not support
+// proxies with the https scheme"), so an operator's advertised TLS-to-proxy
+// HTTPS_PROXY passes every manifest check and then fails at the first fetch.
+// Connect performs TLS with the proxy itself, issues CONNECT to the target
+// authority, and performs TLS with the target across the tunnel; SendRequest
+// speaks one HTTP/1.1 GET over the authenticated channel and the locked body
+// is copied from BodyStream by RuntimeReleaseBody.cs. Certificate validation
+// uses the SslStream defaults (chain + name) unless the caller passes an
+// explicit callback; the shipped entry points pass none, so only an in-process
+// fixture can narrow validation. Header reads are bounded, and cancellation
+// follows the Body pattern: a managed dispose callback unblocks synchronous
+// reads because a timer thread must never invoke a PowerShell scriptblock
+// without a runspace.
+namespace Pinvou.RuntimeRelease
+{
+    public sealed class Tunnel : IDisposable
+    {
+        private const int HeadLimitBytes = 64 * 1024;
+
+        private readonly TcpClient connection;
+        private readonly SslStream targetStream;
+
+        private Tunnel(TcpClient connection, SslStream targetStream)
+        {
+            this.connection = connection;
+            this.targetStream = targetStream;
+        }
+
+        public static Tunnel Connect(string proxyHost, int proxyPort,
+                                     string targetHost, int targetPort,
+                                     string proxyUser, string proxySecret,
+                                     CancellationToken cancellation,
+                                     RemoteCertificateValidationCallback proxyValidation,
+                                     RemoteCertificateValidationCallback targetValidation)
+        {
+            if (string.IsNullOrEmpty(proxyHost) || string.IsNullOrEmpty(targetHost))
+                throw new ArgumentException("The Release proxy and target endpoints must be named.");
+            cancellation.ThrowIfCancellationRequested();
+            TcpClient connection = new TcpClient();
+            // Reassigned as each layer opens: the one registration always
+            // disposes the newest layer, so a blocked connect or handshake
+            // aborts when the token fires. After success the registration is
+            // gone (using), and Body.Copy registers its own dispose on the
+            // same token for the body phase.
+            IDisposable guard = connection;
+            SslStream proxyTls = null;
+            SslStream targetTls = null;
+            bool succeeded = false;
+            try
+            {
+                using (cancellation.Register(delegate
+                {
+                    try { guard.Dispose(); }
+                    catch { /* Cancellation remains a failure even if close fails. */ }
+                }))
+                {
+                    connection.Connect(proxyHost, proxyPort);
+                    proxyTls = new SslStream(connection.GetStream(), false, proxyValidation);
+                    guard = proxyTls;
+                    proxyTls.AuthenticateAsClient(proxyHost, null, SslProtocols.Tls12, false);
+                    WriteAscii(proxyTls, BuildConnectRequest(targetHost, targetPort, proxyUser, proxySecret));
+                    int code = ParseStatusCode(ReadHead(proxyTls, cancellation));
+                    if (code < 200 || code >= 300)
+                        throw new IOException("The Release proxy refused CONNECT with HTTP " + code.ToString(CultureInfo.InvariantCulture) + ".");
+                    // leaveOpen false: disposing the target stream releases the
+                    // proxy stream and the socket with it.
+                    targetTls = new SslStream(proxyTls, false, targetValidation);
+                    guard = targetTls;
+                    targetTls.AuthenticateAsClient(targetHost, null, SslProtocols.Tls12, false);
+                    succeeded = true;
+                    return new Tunnel(connection, targetTls);
+                }
+            }
+            finally
+            {
+                if (!succeeded)
+                {
+                    if (targetTls != null) { try { targetTls.Dispose(); } catch { } }
+                    if (proxyTls != null) { try { proxyTls.Dispose(); } catch { } }
+                    try { connection.Close(); } catch { }
+                }
+            }
+        }
+
+        // Sends one GET and consumes the response head. The body starts at the
+        // current position of BodyStream; Content-Length is reported so the
+        // caller can cross-check the locked size like the HttpClient branch.
+        public int SendRequest(Uri target, string userAgent, CancellationToken cancellation)
+        {
+            if (target == null)
+                throw new ArgumentNullException("target");
+            cancellation.ThrowIfCancellationRequested();
+            StringBuilder builder = new StringBuilder();
+            builder.Append("GET ").Append(target.PathAndQuery).Append(" HTTP/1.1\r\n");
+            builder.Append("Host: ").Append(target.IsDefaultPort
+                ? target.Host
+                : target.Host + ":" + target.Port.ToString(CultureInfo.InvariantCulture))
+                .Append("\r\n");
+            builder.Append("User-Agent: ")
+                .Append((userAgent ?? "pinvou-windows-runtime/1").Replace("\r", "").Replace("\n", ""))
+                .Append("\r\n");
+            // The locked byte count closes the read: Body.Copy requires
+            // exactly the locked bytes, so a server that closes early or sends
+            // extra bytes fails the transfer like it does on HttpClient.
+            builder.Append("Connection: close\r\n");
+            builder.Append("\r\n");
+            // Round-9 review P2: Connect's cancellation registration has ended
+            // by the time SendRequest runs, and Body.Copy's starts after the
+            // head. The write and the header read below are synchronous: a
+            // target that stalls (or never answers) would park the blocked
+            // read far past the per-hop deadline, because the token check
+            // between bytes cannot fire while no byte arrives. Register the
+            // same managed dispose callback for the whole request/head phase
+            // (the timer thread disposes the transport; a scriptblock must
+            // never run without a runspace): cancellation closes the stream,
+            // which unblocks the parked read immediately.
+            IDisposable guard = targetStream;
+            try
+            {
+                using (cancellation.Register(delegate
+                {
+                    try { guard.Dispose(); }
+                    catch { /* Cancellation remains a failure even if close fails. */ }
+                }))
+                {
+                    WriteAscii(targetStream, builder.ToString());
+                    string head = ReadHead(targetStream, cancellation);
+                    return ParseResponseHead(head);
+                }
+            }
+            catch (ObjectDisposedException)
+            {
+                // The disposal above (or a hop-boundary dispose) closed the
+                // transport mid-read: report cancellation when the token
+                // fired, and rethrow the disposal failure otherwise.
+                cancellation.ThrowIfCancellationRequested();
+                throw;
+            }
+            catch (IOException)
+            {
+                cancellation.ThrowIfCancellationRequested();
+                throw;
+            }
+        }
+
+        private int ParseResponseHead(string head)
+        {
+            string[] lines = head.Split('\n');
+            Headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            ContentLength = null;
+            long? parsedLength = null;
+            for (int index = 1; index < lines.Length; index++)
+            {
+                string line = lines[index].TrimEnd('\r');
+                if (line.Length == 0)
+                    continue;
+                if (line[0] == ' ' || line[0] == '\t')
+                {
+                    // Obs-fold continuation: append to the header above.
+                    if (Headers.Count > 0)
+                    {
+                        string lastKey = LastHeaderKey;
+                        Headers[lastKey] = (Headers[lastKey] + " " + line.Trim());
+                    }
+                    continue;
+                }
+                int separator = line.IndexOf(':');
+                if (separator <= 0)
+                    continue;
+                string name = line.Substring(0, separator).Trim();
+                string value = line.Substring(separator + 1).Trim();
+                Headers[name] = value;
+                LastHeaderKey = name;
+                if (name.Equals("Content-Length", StringComparison.OrdinalIgnoreCase))
+                {
+                    long parsed;
+                    if (long.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out parsed))
+                    {
+                        if (parsedLength.HasValue && parsedLength.Value != parsed)
+                            throw new IOException("The Release response carries conflicting Content-Length headers.");
+                        parsedLength = parsed;
+                    }
+                }
+            }
+            ContentLength = parsedLength;
+            return ParseStatusCode(head);
+        }
+
+        public IDictionary<string, string> Headers { get; private set; }
+
+        public long? ContentLength { get; private set; }
+
+        public Stream BodyStream
+        {
+            get { return targetStream; }
+        }
+
+        private string LastHeaderKey { get; set; }
+
+        public void Dispose()
+        {
+            // Disposing the target stream also releases the proxy stream and
+            // the socket (leaveOpen false); the client close is belt and
+            // braces for the cases where the handshake never finished.
+            try { targetStream.Dispose(); } catch { }
+            try { connection.Close(); } catch { }
+        }
+
+        private static string BuildConnectRequest(string targetHost, int targetPort,
+                                                  string proxyUser, string proxySecret)
+        {
+            StringBuilder builder = new StringBuilder();
+            string authority = targetHost + ":" + targetPort.ToString(CultureInfo.InvariantCulture);
+            builder.Append("CONNECT ").Append(authority).Append(" HTTP/1.1\r\n");
+            builder.Append("Host: ").Append(authority).Append("\r\n");
+            if (!string.IsNullOrEmpty(proxyUser))
+            {
+                // The proxy hop carries its own Basic credentials; the
+                // tunneled request itself stays anonymous exactly like the
+                // HttpClient branch.
+                string raw = proxyUser + ":" + (proxySecret ?? "");
+                builder.Append("Proxy-Authorization: Basic ")
+                    .Append(Convert.ToBase64String(Encoding.UTF8.GetBytes(raw)))
+                    .Append("\r\n");
+            }
+            builder.Append("\r\n");
+            return builder.ToString();
+        }
+
+        private static void WriteAscii(Stream stream, string content)
+        {
+            byte[] bytes = Encoding.ASCII.GetBytes(content);
+            stream.Write(bytes, 0, bytes.Length);
+            stream.Flush();
+        }
+
+        // Reads one byte at a time up to the terminator: SslStream buffers the
+        // record internally, so this stays off the socket while the head is
+        // bounded by the cap.
+        private static string ReadHead(Stream stream, CancellationToken cancellation)
+        {
+            StringBuilder builder = new StringBuilder();
+            while (true)
+            {
+                cancellation.ThrowIfCancellationRequested();
+                int value = stream.ReadByte();
+                if (value < 0)
+                    throw new IOException("The Release endpoint closed the connection before the response head completed.");
+                builder.Append((char)value);
+                string head = builder.ToString();
+                if (head.Length > HeadLimitBytes)
+                    throw new IOException("The Release response head exceeds the " + HeadLimitBytes.ToString(CultureInfo.InvariantCulture) + "-byte bound.");
+                if (head.EndsWith("\r\n\r\n", StringComparison.Ordinal))
+                    return head;
+            }
+        }
+
+        private static int ParseStatusCode(string head)
+        {
+            string statusLine = head.Split('\n')[0].TrimEnd('\r');
+            if (!statusLine.StartsWith("HTTP/", StringComparison.Ordinal))
+                throw new IOException("The Release endpoint sent a malformed status line: " + statusLine);
+            string[] parts = statusLine.Split(' ');
+            int code;
+            if (parts.Length < 2 || !int.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out code))
+                throw new IOException("The Release endpoint sent a malformed status code: " + statusLine);
+            return code;
+        }
+    }
+}

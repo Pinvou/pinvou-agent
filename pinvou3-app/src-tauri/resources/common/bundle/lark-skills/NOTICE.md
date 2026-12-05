@@ -714,7 +714,7 @@ lark-shared-identity-and-permissions.md 规定 agent 发起的增量授权必须
 
 ## 2026-10-30 本地修改（PR #808 文案清扫,下次 sync 需重放）
 
-1. **lark-sheets/references/lark-sheets-workbook.md 覆盖数更正**：「本 reference 覆盖 14 个 shortcut」→「16 个」。v1.0.98 上游重写 sheets 套件新增 `+filter-view-create`/`+history-list` 等 shortcut 后,本文件的引用清单已含 16 项而总述句仍写旧值 14,自相矛盾（逐一清点与下方列表一致）。下次 sync 需重放。
+1. **lark-sheets/references/lark-sheets-workbook.md 覆盖数更正**：「本 reference 覆盖 14 个 shortcut」→「16 个」。v1.0.98 上游重写 sheets 套件新增 shortcut 后,本文件的引用清单已含 16 项而总述句仍写旧值 14,自相矛盾（逐一清点与下方列表一致）。下次 sync 需重放。（勘误 2026-12-02:本条初稿写作「新增 `+filter-view-create`/`+history-list` 等 shortcut」,系不确——workbook.md 现清单的 16 个 shortcut 并不含这两命令,把它们列为本次覆盖数更正的依据有误。同日曾更正为「两名字不在 lark-sheets」,亦不确:两命令确实随 v1.0.98 落在 lark-sheets 其他文件（`SKILL.md` 场景速查表、`references/lark-sheets-history.md`、`references/lark-sheets-filter-view.md`）,只是不在 workbook.md 的清单内。现表述为:覆盖数 14→16 系 v1.0.98 上游重写 sheets 套件所致,以 workbook.md 实际清单为准;新增命令明细以 v1.0.98 tag 的 sheets 套件（SKILL.md 与各 references）为准。）
 
 ### 同步记录(2026-10-18 → v1.0.98)
 
@@ -766,3 +766,7 @@ lark-shared-identity-and-permissions.md 规定 agent 发起的增量授权必须
 
 1. **lark-calendar/SKILL.md `+meeting` 行路由纠正**：原行末「注意: 视频会议链接获取走+get命令」把视频会议链接/产物获取路由到 `+get`，但 `+meeting` reference 的输出字段表只含 `event_id`/`meeting_id`/`meeting_note`，`+get` 不返回视频会议链接；`+create` reference 明确「自动设置 `vchat: {"vc_type": "vc"}`，默认日程包含飞书视频会议」。改为：`+meeting` 只返回三字段、视频会议由 `+create` 默认携带、纪要/妙记等会中产物凭 `meeting_id` 走 `vc +detail`（reference「下游链路」），不经 `+get`。
 2. **lark-shared/SKILL.md 通用准则补第 5/6 条**：第 5 条 CLI 未安装/未登录指引——`lark-cli` 命令不存在时不要自行安装或升级（品悟应用代管，宿主 `feishu.rs` 按 lock 安装/替换锁定版本），提示用户在「插件中心 → 飞书（Lark）」卡片重新点「连接」；未登录/权限不足走 identity reference 的按需授权两段式，不因未登录断定技能不可用（对齐 wecomcli-shared「品悟代管」与 dws「未登录不断定不可用」口径）。第 6 条限流默认处理——错误命中 `rate_limit`/`99991400`/HTTP 429/`hint` 频率提示时不立即重试，按 `retry_after_seconds`/`hint` 指数退避、总尝试约 3 次内，批量/分页改小批次放慢翻页；个别接口专属口径（如 drive 导出的等待与续查）以对应 reference 为准（把此前散落在 wiki/drive/doc 各 reference 的限流句收拢为集中默认值，原 reference 细节不删；im 仅 `--page-delay` 分页节流括注，非错误处理句）。description 同步把「权限不足与 missing_scope 处理」改为「权限不足/未安装/限流默认处理」（265 字符 ≤280，契约规则 6）。规则 5 的两段式括注在 2026-11-02 复审中对齐 identity reference 口径：不在发起授权的同一轮跑阻塞式登录，后续轮按 reference 完成 `--device-code` 登录。
+
+## 2026-12-02 补登记（下次 sync 需重放）
+
+`lark-base/references/lark-base-workflow-schema.md` 行尾双空格 ×2 随 2026-11-26 社区对齐快照（b7a814bc8b）回流吸收（字节忠实,无文字内容变化）,前轮漏登记,现补记。勘误 2026-12-03:「字节忠实」表述撤回——逐字节核查快照 b7a814bc8b 在该两行仍带行尾双空格;本条实际依据是本仓库 diff 审计（行尾空白清零）,快照为对齐基线引用,非逐字节来源。
