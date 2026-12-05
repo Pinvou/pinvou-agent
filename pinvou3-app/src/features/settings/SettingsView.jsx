@@ -1987,20 +1987,27 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
                   // must reach the in-place conversion instead of showing
                   // Saved. Genuinely saved rows (user-owned, incl. id
                   // "default") and in-flight identities keep the block.
-                  // Round-36 review (zhuowp P2, round ten): the confirmed
-                  // roster arm needs the same provenance exclusion —
-                  // inFlightModelCreates.listed fills from userModels and,
-                  // on a failed refresh, from the retained confirmed list,
-                  // both of which still carry the synthesized stock row.
-                  // In-flight and pending arms stay unconditional: a pending
-                  // conversion save must keep its row Saved.
-                  const stockSavedKeys = savedModelKeys((models || []).filter(m => m && m.first_run_synthesized));
+                  // Round-36 review (zhuowp P2, round eleven): provenance
+                  // filters the RECORDS before the keys derive, not the key
+                  // sets afterwards. Subtracting the stock key set was wrong
+                  // in both directions: a lane key shared by a synthesized
+                  // stock record and a genuinely saved record had its
+                  // genuine block masked (redundant save, avoidable
+                  // conflict), and on a failed refresh `models` empties so
+                  // the exemption set went empty while the retained mirror
+                  // still carried the stock. Both committed arms now test
+                  // keys derived from provenance-filtered records;
+                  // in-flight and pending arms stay unconditional — active
+                  // and committed reservations hold until authoritative
+                  // list evidence resolves them.
+                  const liveGenuineSavedKeys = savedModelKeys(
+                    (models || []).filter(m => m && !m.first_run_synthesized),
+                  );
                   const rowSaved = (
-                    keysHit(rowKeys, endpointSavedKeys)
-                    && !keysHit(rowKeys, stockSavedKeys)
+                    keysHit(rowKeys, liveGenuineSavedKeys)
                   ) || inFlightHits(rowKeys) || keysHit(rowKeys, pendingSavedKeys)
-                    || (inFlightModelCreates.listed && keysHit(rowKeys, inFlightModelCreates.listed)
-                        && !keysHit(rowKeys, stockSavedKeys));
+                    || (inFlightModelCreates.listed
+                        && keysHit(rowKeys, inFlightModelCreates.listedGenuine));
                   return (
                     <LocalModelRow key={row.key} row={row} saved={rowSaved} busyAny={localAddBusyKey}
                       settingsCopy={settingsCopy} actionClass={actionClass} mutedText={mutedText}
@@ -2555,7 +2562,16 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
             route={effectiveRouteKey(endpointMode, preset)}
             preset={preset}
             savedKeys={(() => {
-              const keys = new Set(endpointSavedKeys);
+              // Round-36 review (zhuowp P2, round eleven): provenance
+              // filters the records before the keys derive here too — the
+              // sole synthesized match is eligible for the ordinary native
+              // conversion and must not read Saved (nor be excluded from
+              // Add All) because of itself; a genuine record sharing the
+              // folded key still does. Reservations (in-flight, pending,
+              // committed) stay unconditional.
+              const keys = new Set(
+                savedModelKeys((models || []).filter(m => m && !m.first_run_synthesized)),
+              );
               for (const k of inFlightModelCreates) keys.add(k);
               // 已提交未确认(刷新失败分支,r3 复审)同样按已保存展示。
               for (const k of pendingSavedKeys) keys.add(k);
@@ -2565,7 +2581,9 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
               // the confirmed set — the picker rows must not show a
               // confirmed identity as addable until a successful read
               // thaws it.
-              for (const k of inFlightModelCreates.listed) keys.add(k);
+              if (inFlightModelCreates.listedGenuine) {
+                for (const k of inFlightModelCreates.listedGenuine) keys.add(k);
+              }
               return keys;
             })()}
             addNotice={endpointAddResult}
@@ -3705,6 +3723,15 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
           : userModels;
         const listed = savedModelKeys(source);
         inFlightModelCreates.listed = listed;
+        // Round-36 review (zhuowp P2, round eleven): the DETECTOR mirror
+        // needs the same list filtered by provenance — a synthesized stock
+        // record in the retained confirmed list must not read as a saved
+        // identity there (the exemption keyed off `models` went empty on a
+        // failed refresh while this retained list still carried the stock).
+        // The save machinery keeps using the raw `listed`.
+        inFlightModelCreates.listedGenuine = savedModelKeys(
+          source.filter(model => model && !model.first_run_synthesized),
+        );
         // Round-36 review (J+zhuowp P2): the pairwise mirror arm reads
         // record pairs, not string keys — a flat set cannot tell WHICH
         // record a shared key belongs to (the legacy-pair allowance
