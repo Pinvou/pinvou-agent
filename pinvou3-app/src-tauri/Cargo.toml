@@ -1,6 +1,6 @@
 [package]
 name = "pinvou3-tauri"
-version = "1.0.2"
+version = "1.0.4"
 description = "品悟智能助手桌面应用后端"
 authors = ["pinvou"]
 license = "MIT"
@@ -203,7 +203,7 @@ walkdir = "2"
 # getrandom/syn 的 ">=x,<y" 需求）重 pick 到较旧版本——21 个条目共 22 条边随本
 # bump 移动,系 cargo 1.99 的规范输出（byte-reproducible）,非人工改动,勿手工回改。
 # 残留的 quick-xml 0.41 仅来自 wayland-scanner/xcb 的 Linux 构建链（`cargo tree -i quick-xml`）。
-calamine = "0.38"
+calamine = "0.39"
 # XLSX structure preservation: inspect OOXML cell styles, formulas, and merged
 # ranges that calamine's value-only Range intentionally does not expose.
 quick-xml = "0.42"
@@ -232,7 +232,9 @@ rand = "0.10"
 # 0.22 copy. Revisit once upstreams align.
 base64 = "0.22"
 tempfile = "3"
-age = { version = "0.12", default-features = false }
+# 0.13 把经典 x25519 身份挪到 legacy-decrypt 门后（native::x25519 顶层再导出）；
+# 应用既有共享知识备份与存量身份串就是该线格式（from_str 亦在 legacy 门），显式启用。
+age = { version = "0.13", default-features = false, features = ["legacy"] }
 
 # Computer Use capability foundation (features/computer_use): screen capture via
 # xcap (0.9.8, reusing its re-exported image 0.25 for PNG encoding/scaling, no direct

@@ -164,9 +164,17 @@ SMOKE = ROOT / "scripts" / "mcp-server-contract-smoke.py"
 # the layer-2 source assertions flip from the pre-T11 tripwire to the
 # shipped-face pins (anyOf cap 500, advisory strip, empty-items repair),
 # verified against the populated tree before flipping the pin. The
-# DeepSeek face (CodeWhale#147) is still open upstream and outside this
+# DeepSeek face (CodeWhale #147) was closed without merging and is outside this
 # mirror's scope.
-_PINNED_CODEWHALE_GITLINK = "cc2adf8ef927fff072e9493734a0a32f3a044996"
+# 2026-11-28: 44142616 retains the mirrored Moonshot MFJS rules. The
+# empty-schema fallback in CodeWhale #177 is in the Anthropic Messages adapter.
+# 2026-12-06: 6ce9fdd5 adds OAuth response issuer validation (#181), the
+# WHATWG base-URL authority bound (#182), quota retention across OAuth
+# refresh (#186), image tool results kept on the wire (#189), and Plan-mode
+# terminal-tool hiding (#190); the mirrored Moonshot MFJS rules are unchanged.
+# 2026-12-06b: fc93cfb9 adds structured foreground-execution failure results
+# (#191); the mirrored Moonshot MFJS rules are unchanged.
+_PINNED_CODEWHALE_GITLINK = "fc93cfb924c75af6317c362d387a35283bdaf5b1"
 PPTX_SERVER = ROOT / "pinvou3-app" / "resources" / "mcp-servers" / "pptx" / "server.py"
 
 
