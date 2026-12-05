@@ -3439,16 +3439,27 @@ const DISCOVER_OLLAMA_SHOW_BUDGET: Duration = Duration::from_secs(20);
 
 /// The Bing probe's search endpoint, the same base URL the engine's built-in
 /// search sends. The engine lane (`CodeWhale`'s `run_bing_search`) is
-/// dual-channel since its RSS-first change, and the probe mirrors that lane
-/// request for request ([`run_bing_probe_at`]):
+/// dual-channel since its RSS-first change, and the probe mirrors that lane's
+/// request sequence ([`run_bing_probe_at`]) — with one deliberate omission:
+/// the engine's optional `ensearch=1` relevance retry is not sent here. That
+/// retry fires only when the lane already holds degenerate-but-present
+/// entries, a state in which both the engine and the probe report `ok`, so
+/// re-probing live Bing for it would add requests without adding diagnostic
+/// truth.
 ///
 /// 1. RSS channel first: `<endpoint>?q=...&format=rss` (RSS 2.0 `<item>`
 ///    entries). A transport error, a non-2xx status, or a body that is not a
 ///    result-shaped RSS feed does NOT fail the probe — the engine treats the
 ///    RSS channel as an optimization, not a requirement, and so does the
 ///    probe.
-/// 2. HTML channel fallback: the bare endpoint (the classic HTML SERP,
-///    `<li class="b_algo">`).
+/// 2. HTML channel: the bare endpoint (the classic HTML SERP,
+///    `<li class="b_algo">`) — requested for a transport error, a non-2xx
+///    status, a sniff-shaped body with zero results, or a blank body. A
+///    non-RSS, marker-free body is NOT re-requested: like the engine's
+///    `html_body` carry, it is judged by the HTML verdict directly (results
+///    → `ok`, a clean resultless page → `http_error`), so the probe's final
+///    row can never be green while the engine's carried-body parse comes up
+///    empty.
 /// 3. One short-circuit: an RSS-channel body that fails the engine's RSS
 ///    sniff (`looks_like_bing_rss`: an `<rss` root, or `<item>`+`<link`
 ///    when an intermediary trimmed the XML prologue) AND carries a
@@ -5607,12 +5618,15 @@ fn run_bing_probe() -> SearchProbe {
 /// the engine's RSS sniff rejects (`looks_like_bing_rss`: `<rss`, or
 /// `<item>`+`<link` when an intermediary trimmed the XML prologue) that
 /// carries a bot-challenge marker (the engine short-circuits there instead
-/// of re-probing with the same blocked fingerprint), and the
-/// bare-HTML channel as the fallback for everything else — including
-/// sniff-shaped bodies with zero results, which the engine parses and falls
-/// through from without ever consulting the markers. Whatever the HTML
-/// channel returns IS the final row — the fallback's status/error detail
-/// truthfully replaces whatever the RSS channel produced.
+/// of re-probing with the same blocked fingerprint), the engine's
+/// carried-body path for a non-RSS, marker-free body (judged by the HTML
+/// verdict without a second request, like the engine's `html_body` carry —
+/// only a blank body is dropped there, so the HTML refetch can still
+/// happen), and the bare-HTML channel as the fallback for everything else —
+/// including sniff-shaped bodies with zero results, which the engine parses
+/// and falls through from without ever consulting the markers. Whatever the
+/// HTML verdict says IS the final row — its status/error detail truthfully
+/// replaces whatever the RSS channel produced.
 fn run_bing_probe_at(client: &reqwest::blocking::Client, endpoint: &str) -> SearchProbe {
     // Channel 1: the engine's preferred `format=rss` request (same request
     // fingerprint as the engine's `bing_get`: [`BING_PROBE_USER_AGENT`] plus
@@ -5678,10 +5692,31 @@ fn run_bing_probe_at(client: &reqwest::blocking::Client, endpoint: &str) -> Sear
                             verified: VERIFIED_LIVE_PROBE,
                         };
                     }
-                    // An empty-channel RSS feed, an unrelated body without
-                    // challenge markers, or any body the engine's sniff
-                    // accepts (`<rss`, or `<item>`+`<link`): fall through to
-                    // the HTML channel, like the engine.
+                    // Not RSS-shaped, marker-free, and non-empty: the engine
+                    // CARRIES this body into channel-2 semantics instead of
+                    // refetching the bare endpoint with the same fingerprint
+                    // (`html_body = Some(body)`; only a BLANK 2xx body is
+                    // dropped there — carrying it would skip the HTML
+                    // refetch and answer a silently empty result where the
+                    // HTML channel still works). Mirroring the carry keeps
+                    // this probe's verdict identical to the engine's on this
+                    // body class: a results-bearing SERP served on the rss
+                    // channel is `ok` with no second request, and a clean
+                    // resultless page is `http_error` rather than a re-probe
+                    // that could report green against a red engine.
+                    if !body_looks_like_bing_rss(&bytes) && !bytes_blank(&bytes) {
+                        let (ok, code) = classify_html_body(Some(&bytes));
+                        return SearchProbe {
+                            ok,
+                            code,
+                            detail: Some(probe_detail(code, status.as_u16())),
+                            verified: VERIFIED_LIVE_PROBE,
+                        };
+                    }
+                    // A blank body (the engine drops it too) or a sniff-
+                    // shaped body with zero results (`<rss`, or
+                    // `<item>`+`<link`): fall through to the HTML channel,
+                    // like the engine.
                 }
                 BodyRead::Unreadable | BodyRead::UnreadableTimeout | BodyRead::TooLarge => {}
             }
@@ -5715,25 +5750,47 @@ fn run_bing_probe_at(client: &reqwest::blocking::Client, endpoint: &str) -> Sear
             } else {
                 None
             };
-            let (ok, code) = match body.as_deref() {
-                Some(bytes) if body_carries_result_element(bytes) => (true, "ok"),
-                Some(bytes) if body_carries_challenge_markers(bytes) => (false, "challenge_page"),
-                _ => (false, "http_error"),
-            };
+            let (ok, code) = classify_html_body(body.as_deref());
             SearchProbe {
                 ok,
                 code,
-                detail: Some(match code {
-                    "challenge_page" => format!(
-                        "HTTP {}: Bing returned a bot challenge page",
-                        status.as_u16()
-                    ),
-                    _ => format!("HTTP {}", status.as_u16()),
-                }),
+                detail: Some(probe_detail(code, status.as_u16())),
                 verified: VERIFIED_LIVE_PROBE,
             }
         }
         Err(error) => SearchProbe::from_live(connection_error_result(&error)),
+    }
+}
+
+/// The engine's channel-2 verdict over a 2xx HTML body: a result element →
+/// `ok`; zero results plus an interstitial marker → `challenge_page`;
+/// anything else → `http_error`. Shared by the fallback request and the
+/// carried-body path so the two verdict sites stay byte-identical.
+fn classify_html_body(body: Option<&[u8]>) -> (bool, &'static str) {
+    match body {
+        Some(bytes) if body_carries_result_element(bytes) => (true, "ok"),
+        Some(bytes) if body_carries_challenge_markers(bytes) => (false, "challenge_page"),
+        _ => (false, "http_error"),
+    }
+}
+
+/// The final-row detail for a channel-2 verdict: the challenge verdict names
+/// the interstitial; everything else reports the status plainly.
+fn probe_detail(code: &str, status: u16) -> String {
+    match code {
+        "challenge_page" => format!("HTTP {status}: Bing returned a bot challenge page"),
+        _ => format!("HTTP {status}"),
+    }
+}
+
+/// Whether a body is blank the way the engine's carry gate treats it
+/// (`body.trim().is_empty()` on its UTF-8-lossy text): whitespace-only, or
+/// empty. A non-UTF-8 non-empty body is not blank — the engine would have
+/// decoded it with replacement characters, which are content.
+fn bytes_blank(bytes: &[u8]) -> bool {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => text.trim().is_empty(),
+        Err(_) => bytes.is_empty(),
     }
 }
 
@@ -5766,10 +5823,9 @@ fn run_bing_probe_at(client: &reqwest::blocking::Client, endpoint: &str) -> Sear
 /// when the engine adds or changes a result shape, this check must follow.
 fn body_carries_result_element(bytes: &[u8]) -> bool {
     const RESULT_MARKER: &[u8] = b"<li class=\"b_algo";
-    const RSS_ROOT: &[u8] = b"<rss";
-    const RSS_ITEM: &[u8] = b"<item>";
     bytes_contain_needle(bytes, RESULT_MARKER)
-        || (bytes_contain_needle(bytes, RSS_ROOT) && bytes_contain_needle(bytes, RSS_ITEM))
+        || (bytes_contain_needle(bytes, BING_RSS_ROOT_NEEDLE)
+            && bytes_contain_needle(bytes, BING_RSS_ITEM_NEEDLE))
 }
 
 /// The probe-side counterpart of the engine's `looks_like_bing_rss`
@@ -5785,12 +5841,17 @@ fn body_carries_result_element(bytes: &[u8]) -> bool {
 /// [`body_carries_result_element`] stays the documented ISOMORPHIC
 /// APPROXIMATION for the success path.
 fn body_looks_like_bing_rss(bytes: &[u8]) -> bool {
-    const RSS_ROOT: &[u8] = b"<rss";
-    const RSS_ITEM: &[u8] = b"<item>";
     const RSS_LINK: &[u8] = b"<link";
-    bytes_contain_needle(bytes, RSS_ROOT)
-        || (bytes_contain_needle(bytes, RSS_ITEM) && bytes_contain_needle(bytes, RSS_LINK))
+    bytes_contain_needle(bytes, BING_RSS_ROOT_NEEDLE)
+        || (bytes_contain_needle(bytes, BING_RSS_ITEM_NEEDLE)
+            && bytes_contain_needle(bytes, RSS_LINK))
 }
+
+/// The RSS needles shared by [`body_carries_result_element`] and
+/// [`body_looks_like_bing_rss`] — defined once so the two predicates cannot
+/// drift apart.
+const BING_RSS_ROOT_NEEDLE: &[u8] = b"<rss";
+const BING_RSS_ITEM_NEEDLE: &[u8] = b"<item>";
 
 /// The shared sliding-window byte needle behind both Bing body checks:
 /// exact fragment containment, no case folding at this level (callers
@@ -5816,6 +5877,17 @@ fn bytes_contain_needle(haystack: &[u8], needle: &[u8]) -> bool {
 /// probe. Benign challenge-page script asset names the engine deliberately
 /// does NOT match (`PoWChallengeSolver`, `sj_cook`) stay non-markers here
 /// too.
+///
+/// One deliberate divergence from the engine's guard, disclosed because the
+/// two helpers are documented as counterparts: the engine first strips the
+/// raw and percent/HTML-escaped echoes of the USER'S query before matching
+/// markers, so a genuine zero-result page echoing a marker-word query is
+/// not misread as a challenge. This probe matches the raw body only — safe
+/// because its query is the fixed ASCII literal `pinvou`
+/// ([`SEARCH_PROBE_QUERY`]), which percent/HTML-encodes to itself, so no
+/// echo form can create or hide a marker match. If the probe query ever
+/// becomes model-controlled, this helper must grow the engine's echo scrub
+/// in the same change.
 fn body_carries_challenge_markers(bytes: &[u8]) -> bool {
     const CHALLENGE_MARKERS: &[&[u8]] = &[
         b"captcha",
@@ -6410,11 +6482,12 @@ mod tests {
         }
     }
 
-    /// No results anywhere (neither channel shaped, no challenge markers):
-    /// both channels fire and the row fails with the LAST request's verdict,
-    /// in the lane's plain status vocabulary.
+    /// A clean resultless non-RSS body (no challenge markers) is judged by
+    /// the carried-body path and does NOT re-request the bare endpoint —
+    /// the engine carries it into channel-2 semantics too, so the probe's
+    /// `http_error` verdict is the engine's verdict, at one request.
     #[test]
-    fn bing_probe_exhausts_both_channels_before_failing() {
+    fn bing_probe_carries_a_clean_resultless_body_without_a_refetch() {
         let client = reqwest::blocking::Client::builder()
             .build()
             .expect("client builds");
@@ -6432,7 +6505,42 @@ mod tests {
         assert_eq!(probe.detail.as_deref(), Some("HTTP 200"));
         assert_eq!(probe.verified, VERIFIED_LIVE_PROBE);
         assert_eq!(mock.hits_for("/search?format=rss"), 1);
-        assert_eq!(mock.hits_for("/search"), 1);
+        assert_eq!(
+            mock.hits_for("/search"),
+            0,
+            "a carried body must not be re-probed on the bare endpoint"
+        );
+    }
+
+    /// The inverse lie the carry protects against: a marker-free non-RSS
+    /// body on the rss channel while the bare SERP still works must NOT let
+    /// the probe report green over an engine that parses the carried body
+    /// into zero entries. The probe judges the carried body itself — here
+    /// it carries results, so `ok` with no second request; the pre-fix
+    /// always-refetch shape would show 2 requests.
+    #[test]
+    fn bing_probe_carries_a_results_bearing_body_without_a_refetch() {
+        let client = reqwest::blocking::Client::builder()
+            .build()
+            .expect("client builds");
+        let mock = spawn_probe_mock(&[
+            ("/search?format=rss", 200, BING_TEST_HTML_RESULT),
+            ("/search", 200, BING_TEST_HTML_RESULT),
+        ]);
+        let endpoint = format!("{}/search", mock.base_url);
+        let probe = run_bing_probe_at(&client, &endpoint);
+        assert!(
+            probe.ok,
+            "the carried results-bearing body must be judged ok (code {:?}, detail {:?})",
+            probe.code, probe.detail
+        );
+        assert_eq!(probe.code, "ok");
+        assert_eq!(mock.hits_for("/search?format=rss"), 1);
+        assert_eq!(
+            mock.hits_for("/search"),
+            0,
+            "the engine's carried-body path never refetches the bare endpoint"
+        );
     }
 
     /// The fallback's failure is what gets reported: when the HTML channel
