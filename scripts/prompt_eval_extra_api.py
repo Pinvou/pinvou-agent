@@ -129,10 +129,14 @@ def _contained_regular(source, root):
     模型可在 workspace 内植入指向宿主的 symlink（最终组件或中间目录），
     宿主侧 resolve 会把模型选定的宿主目录 ro-bind 进沙箱执行其代码
     （round-h 评审 P3）。逐组件校验与 trial_file_text 的可信根姿态收敛。
+
+    source 同样先 resolve：宿主的祖先链本身可能是 symlink（macOS 的
+    /var → /private/var 是常态），未解析的 source 会与 resolved root
+    在 relative_to 处错配，把根内的诚实文件整体误拒。
     """
     try:
         root = Path(root).resolve(strict=True)
-        relative = Path(source).relative_to(root)
+        relative = Path(source).resolve().relative_to(root)
     except (OSError, ValueError, RuntimeError):
         return False
     walk = root
