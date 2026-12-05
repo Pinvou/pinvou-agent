@@ -64,10 +64,8 @@ class PublicStrictMaintenanceTests(unittest.TestCase):
         self.git(self.source, "commit", "--quiet", "--allow-empty", "-m", message)
         return self.git(self.source, "rev-parse", "HEAD")
 
-    def configure(self, pin, registered=None, closed=False):
+    def configure(self, pin, closed=False):
         self.git(self.parent, "update-index", "--add", "--cacheinfo", "160000", pin, "CodeWhale")
-        (self.parent / "scripts/fork-guard.sh").write_text(
-            f'EXPECTED_HEAD="{registered or pin}"\n', encoding="utf-8")
         script = (ROOT / "scripts/verify-public-submodule.sh").read_text(encoding="utf-8")
         script = script.replace(URL, self.remote_url)
         script = script.replace(f'TRANSITION_BASELINE="{BASELINE}"',
@@ -126,8 +124,11 @@ class PublicStrictMaintenanceTests(unittest.TestCase):
         self.configure(self.candidate)
         self.assertNotEqual(self.run_verifier().returncode, 0)
 
-    def test_registered_pin_cannot_override_strict_maintenance_identity(self):
-        self.configure(self.pin, registered=self.advanced)
+    def test_strict_maintenance_identity_refuses_advanced_tag(self):
+        # 校验器只认 gitlink 与维护 tag 的严格一致；fork-guard 登记是另一道
+        # 门、从不被本脚本读取（已退役的 registered-snapshot 许可在这里留下
+        # 过一个从不生效的 fork-guard 写入，已删）。
+        self.configure(self.pin)
         self.assertNotEqual(self.run_verifier().returncode, 0)
 
     def test_noncommit_index_pin_is_rejected_by_strict_identity(self):

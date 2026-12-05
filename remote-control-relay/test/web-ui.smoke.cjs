@@ -165,7 +165,9 @@ function minimalRpcResult(command, args = {}) {
       // against the live response), shouldShowApiKeyGate
       // (requires_user_api_key + credential_state), and the SettingsView
       // env_overrides reader (round-4 review comment fix: providerLabelFrom
-      // is not the only reader). The live command additionally serializes
+      // is not the only reader); the journeys also read the saved-model
+      // name/id off LOCAL_MODEL for list rendering. The live command
+      // additionally serializes
       // api_key/has_secret/provider/provider_kind/vendor/endpoint_mode
       // (no skip_serializing_if); omitting them is behavior-identical for
       // every exercised read. "missing" is the truthful keyless-local
