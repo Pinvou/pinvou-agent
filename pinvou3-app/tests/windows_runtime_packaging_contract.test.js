@@ -1587,7 +1587,7 @@ assert.ok(
 );
 assert.match(
   buildScript,
-  /isDev && process\.platform === "win32" \? stageWindowsOnnxRuntime\(\) : null/,
+  /isDev && process\.platform === "win32"\s*\?\s*stageWindowsOnnxRuntime\(\)\s*:\s*null/u,
   "Windows dev must stage only the pinned ONNX Runtime before starting Tauri",
 );
 // Positive anchor: only a build/bundle command may widen into the full
@@ -1595,7 +1595,7 @@ assert.match(
 // also hit the unrelated Windows toolchain-check gate above.
 assert.match(
   buildScript,
-  /hasTauriBuildCommand && process\.platform === "win32"\s*\?\s*stageWindowsRuntime\(\)/u,
+  /hasTauriBuildCommand && process\.platform === "win32"\s*\?\s*\(\s*usesValidatedNsisStaging\(args\)\s*\?\s*describeWindowsRuntime\(\)\s*:\s*stageWindowsRuntime\(\)/u,
   "only a build/bundle command must stage the complete packaging runtime",
 );
 assert.match(
