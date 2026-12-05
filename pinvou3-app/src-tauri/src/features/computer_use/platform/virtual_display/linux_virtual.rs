@@ -2859,7 +2859,7 @@ fn drain_stderr_bounded<R: std::io::Read>(
 fn reap_and_drain(
     mut child: Child,
     mut stderr: Option<ChildStderr>,
-    drains: Arc<std::sync::Mutex<Vec<StderrDrain>>>,
+    drains: Arc<std::sync::Mutex<StderrDrainRegistry>>,
 ) {
     if let Some(stderr) = stderr.as_mut() {
         set_fd_nonblocking(stderr.as_raw_fd());
@@ -7514,20 +7514,36 @@ mod open_launch_tests {
         // must rotate to a fresh OPEN registry (a new handoff after a
         // re-grant stays drainable) while the old generation remains closed
         // for its detached reapers' late registrations. The simulation
-        // mirrors the release rotation exactly: the pre-Stop handoff sits
-        // in the slot, a fresh registry replaces it, and the old Arc is
-        // closed and swept afterwards.
+        // exercises BOTH steps of the actual release transition: the
+        // rotation first installs the fresh registry (a late old-generation
+        // registration lands into the still-open old Arc), then the sweep
+        // closes the old generation and cancels what landed.
         let mut registry_slot = Arc::new(std::sync::Mutex::new(StderrDrainRegistry::default()));
         let fresh = Arc::new(std::sync::Mutex::new(StderrDrainRegistry::default()));
+
+        // Step 1 — the rotation: mem::replace installs the fresh registry.
         let old_generation = std::mem::replace(&mut registry_slot, Arc::clone(&fresh));
-        // A late registration into the OLD generation arrives cancelled.
+        {
+            let registry = lock_stderr_drains(&old_generation);
+            assert!(
+                !registry.closed,
+                "the old generation is still open right after the rotation"
+            );
+        }
+
+        // Step 2 — a late old-generation registration lands into the
+        // still-open old Arc (the race window). Its completion is observed
+        // through a shared flag: the worker sets it when its loop ends.
+        let late_exited = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let late_cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let late_loop_cancel = Arc::clone(&late_cancel);
+        let late_loop_exited = Arc::clone(&late_exited);
         let late_worker = std::thread::Builder::new()
             .spawn(move || {
                 while !late_loop_cancel.load(std::sync::atomic::Ordering::SeqCst) {
                     std::thread::sleep(OPEN_WATCH_POLL);
                 }
+                late_loop_exited.store(true, std::sync::atomic::Ordering::SeqCst);
             })
             .expect("test worker");
         record_stderr_drain(
@@ -7540,20 +7556,75 @@ mod open_launch_tests {
         {
             let registry = lock_stderr_drains(&old_generation);
             assert!(
-                registry.closed && registry.workers.is_empty(),
-                "old generation stays closed"
+                !registry.closed && registry.workers.len() == 1,
+                "the late registration lands into the still-open old generation"
             );
         }
+
+        // Step 3 — the release sweep closes the old generation, cancels and
+        // joins what landed (the sweep owns the handle, so no
+        // use-after-move is involved in observing termination).
+        cancel_and_join_stderr_drains(&old_generation);
+        {
+            let registry = lock_stderr_drains(&old_generation);
+            assert!(
+                registry.closed && registry.workers.is_empty(),
+                "the sweep closes the old generation and clears the landed worker"
+            );
+        }
+        let started = std::time::Instant::now();
+        while !late_exited.load(std::sync::atomic::Ordering::SeqCst)
+            && started.elapsed() < std::time::Duration::from_secs(5)
+        {
+            std::thread::sleep(OPEN_WATCH_POLL);
+        }
         assert!(
-            late_cancel.load(std::sync::atomic::Ordering::SeqCst),
-            "a late old-generation registration arrives cancelled"
+            late_exited.load(std::sync::atomic::Ordering::SeqCst),
+            "the swept late worker actually terminated"
         );
-        // The registration cancelled the worker's own token: joining proves
-        // the rejected worker actually terminates.
-        late_worker
-            .join()
-            .expect("the fenced worker exits on its own token");
-        // A NEW handoff registers into the fresh generation and stays OPEN.
+
+        // Step 4 — a registration landing after the sweep is rejected
+        // cancelled on arrival; its completion is observed the same way.
+        let post_exited = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let post_cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let post_loop_cancel = Arc::clone(&post_cancel);
+        let post_loop_exited = Arc::clone(&post_exited);
+        let post_worker = std::thread::Builder::new()
+            .spawn(move || {
+                while !post_loop_cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                    std::thread::sleep(OPEN_WATCH_POLL);
+                }
+                post_loop_exited.store(true, std::sync::atomic::Ordering::SeqCst);
+            })
+            .expect("test worker");
+        record_stderr_drain(
+            &old_generation,
+            StderrDrain {
+                cancel: Arc::clone(&post_cancel),
+                worker: Some(post_worker),
+            },
+        );
+        {
+            let registry = lock_stderr_drains(&old_generation);
+            assert!(
+                registry.closed && registry.workers.is_empty(),
+                "a post-sweep registration is rejected"
+            );
+        }
+        let started = std::time::Instant::now();
+        while !post_exited.load(std::sync::atomic::Ordering::SeqCst)
+            && started.elapsed() < std::time::Duration::from_secs(5)
+        {
+            std::thread::sleep(OPEN_WATCH_POLL);
+        }
+        assert!(
+            post_exited.load(std::sync::atomic::Ordering::SeqCst),
+            "the rejected post-sweep worker terminates (cancelled on arrival)"
+        );
+
+        // Step 5 — a fresh admission into the rotated slot stays OPEN and
+        // owned (the reuse contract: a handoff after a re-grant must stay
+        // drainable).
         let new_cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let new_worker_cancel = Arc::clone(&new_cancel);
         let new_worker = std::thread::Builder::new()
