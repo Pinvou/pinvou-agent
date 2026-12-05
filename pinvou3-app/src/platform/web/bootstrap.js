@@ -1076,7 +1076,7 @@
       });
     }
 
-    flushPending() { this.pending.forEach((entry) => this.sendRpc(entry)); }
+    flushPending() { this.pending.forEach((entry) => { this.sendRpc(entry); }); }
 
     async listen(eventName, callback) {
       this.pendingListenerRegistrations += 1;
@@ -1115,7 +1115,7 @@
 
     flushSubscriptions() {
       this.subscribed.clear();
-      this.listeners.forEach((_callbacks, eventName) => this.subscribeEvent(eventName));
+      this.listeners.forEach((_callbacks, eventName) => { this.subscribeEvent(eventName); });
     }
 
     markFrontendReady() {

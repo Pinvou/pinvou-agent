@@ -22,6 +22,7 @@
     "src/shared/chunked-file-upload.js",
     "src/shared/format-utils.js",
     "src/shared/legacy-polyfills.js",
+    "src/shared/render-stage-probe.js",
     "src/shared/markdown-bridge-fallback.js",
     "src/shared/model-service-errors.js",
     "src/shared/theme-boot.js",

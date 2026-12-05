@@ -46,7 +46,6 @@
  *     章的未派发条目在任何后续活动后 5s 内被移出 currentBySession。
  */
 (function (root) {
-  "use strict";
 
   // desktop-only（接线边界）：钩子仅装于 tauri lane（bridge/chat-events 的
   // onSessionEvent/publish 路径）；web 宿主的 platform/web/bridge.js 有自己的
