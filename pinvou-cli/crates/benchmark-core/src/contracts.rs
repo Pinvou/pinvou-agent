@@ -569,6 +569,14 @@ impl OfficialScoreReport {
             level: level.into(),
         }
     }
+    /// Convenience constructor for callers that genuinely have no dataset
+    /// provenance: equivalent to `partial(evaluated, correct, "unspecified",
+    /// "unspecified")`, so the report is never complete and never
+    /// official-dataset-compatible. Prefer `compatible`/`partial` with real
+    /// split and level whenever provenance is known.
+    pub fn new(evaluated: u64, correct: u64) -> Self {
+        Self::partial(evaluated, correct, "unspecified", "unspecified")
+    }
     pub fn evaluated(&self) -> u64 {
         self.evaluated
     }

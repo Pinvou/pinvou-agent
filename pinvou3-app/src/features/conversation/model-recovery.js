@@ -24,8 +24,12 @@ export function recoveryNotice(receipt, language) {
   const next = new Date(Number(receipt.next_retry_at_ms));
   const time = next.getTime() > Date.now()
     ? next.toLocaleString(lang === 'zh' ? 'zh-CN' : lang === 'ja' ? 'ja-JP' : 'en-US') : '';
-  const key = receipt.agent_id && receipt.state === 'waiting' ? 'modelRecoveryChildWaiting'
-    : { waiting: 'modelRecoveryWaiting', interrupted: 'modelRecoveryInterrupted', cancelled: 'modelRecoveryCancelled', stopped: 'modelRecoveryStopped' }[receipt.state];
+  const key = {
+    waiting: receipt.agent_id ? 'modelRecoveryChildWaiting' : 'modelRecoveryWaiting',
+    interrupted: 'modelRecoveryInterrupted',
+    cancelled: 'modelRecoveryCancelled',
+    stopped: receipt.agent_id ? 'modelRecoveryChildStopped' : 'modelRecoveryStopped',
+  }[receipt.state];
   if (receipt.state === 'recovered') return '';
   const prefix = receipt.agent_id ? copy.modelRecoveryAgent.replace('{agent}', () => receipt.agent_id) : '';
   return prefix + copy[key].replace('{attempt}', () => String(receipt.attempt))

@@ -199,7 +199,12 @@ export function pairDeepSeekTimeline(events = [], options = {}) {
       record.error = timelineDisplayError(event.error, options);
       record.userError = timelineUserError(event, options);
       if (record.status === 'Interrupted' && record.modelRecovery?.state === 'interrupted' && record.userError) {
-        record.userError = { ...record.userError, kind: 'rate_limit', message: recoveryNotice(record.modelRecovery, options.language) || record.userError.message };
+        const message = recoveryNotice(record.modelRecovery, options.language);
+        record.userError = { ...record.userError, kind: 'rate_limit' };
+        if (message) {
+          record.userError.message = message;
+          record.userError.recoveryOperationId = record.modelRecovery.operation_id;
+        }
       }
       record.usage = timelineUsage(event.usage);
     }
@@ -392,7 +397,6 @@ export function projectDeepSeekConversation({
   }
 
   for (const turn of turns) {
-    turn.presentation = presentConversationItems(turn.items);
     const operations = turn.items.filter(item => isOperationItemType(item.type));
     turn.operationCount = operations.length;
     turn.failedOperationCount = operations.filter(countsAsFailedOperation).length;
@@ -431,6 +435,21 @@ export function projectDeepSeekConversation({
       used: Number(tokens.input || 0),
       size: Number(tokens.max || 0),
     };
+  }
+
+  const renderedRecoveryIds = new Set(turns.map(turn => turn.userError?.recoveryOperationId).filter(Boolean));
+  for (const turn of turns) {
+    // A typed terminal card already presents this foreground operation.
+    // Keep the live notice if the corresponding timing record has not arrived.
+    const visibleItems = renderedRecoveryIds.size
+      ? turn.items.filter(item => {
+        const receipt = item.legacyItem?.modelRecovery;
+        return receipt?.state !== 'interrupted'
+          || receipt.agent_id
+          || !renderedRecoveryIds.has(receipt.operation_id);
+      })
+      : turn.items;
+    turn.presentation = presentConversationItems(visibleItems);
   }
 
   return {

@@ -336,6 +336,7 @@ const ToolOutput = ({ item, t }) => {
         return <ExpertAgentCard item={item} t={t} />;
       }
       const isTimeline = variant === 'timeline';
+      const title = isShellExecutionTool(item.name) ? t.uiConversation.shellCommand : item.name;
       const isRunning = item.state === 'running';
       // eslint-disable-next-line react-hooks/rules-of-hooks -- the early-return branch is constant for an instance's lifetime (see the comment above); the per-instance Hook count is stable
       const { cancelling, cancelError: shellCancelError, cancel: cancelShellTask } = useShellTaskCancel(t);
@@ -443,7 +444,7 @@ const ToolOutput = ({ item, t }) => {
                 <Wrench size={13} />
               </span>
               <span className="min-w-0 flex-1">
-                <span className="block truncate text-[12px] font-medium">{item.name}</span>
+                <span className="block truncate text-[12px] font-medium">{title}</span>
                 <span className="block mt-0.5 truncate text-[10px] text-gray-400">{meta}</span>
               </span>
               {isRunning && <StatusDot tone="run" />}
@@ -479,7 +480,7 @@ const ToolOutput = ({ item, t }) => {
               }}
             >
               <Wrench size={12} className={iconColor} />
-              <span className={`text-[12px] ${mutedColor}`}>{item.name}</span>
+              <span className={`text-[12px] ${mutedColor}`}>{title}</span>
               {summary
                 ? <span className={`text-[12px] flex-1 truncate ${mutedColor}`}>{summary}</span>
                 : <span className="flex-1" />}
@@ -513,7 +514,7 @@ const ToolOutput = ({ item, t }) => {
           >
             <Wrench size={14} className={statusColor} />
             <span className={`text-[13px] font-medium text-[#1F1F1F] dark:text-[#E3E3E3]`}>
-              {item.name}
+              {title}
             </span>
             {summary
               ? <span className={`text-[12px] flex-1 truncate ${mutedColor}`}>{summary}</span>

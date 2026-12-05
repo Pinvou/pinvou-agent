@@ -58,11 +58,15 @@ numeric error envelopes are classified on their own provider surfaces,
 including successful HTTP JSON envelopes carrying a logical error. Unknown
 429s use the bounded transient policy.
 
-Within the process, independent clients using the same endpoint, credential and
-account/project headers share cooldown, request admission and a recovery-episode
-attempt ceiling. All models on that credential conservatively share one quota
-group. Separate accounts/endpoints are isolated. Admission starts at the effective
-provider concurrency limit, which defaults to 3 for Z.ai and 16 without an
+Within the process, independent clients in the same quota scope share cooldown,
+request admission and a recovery-episode attempt ceiling. The scope normally
+depends on the endpoint, effective credential, and account/project headers.
+Eligible stored OAuth credentials on the default Codex endpoint use a known
+account identity instead of the bearer, so refreshing that bearer preserves the
+cooldown. Custom endpoints and explicit credential, authority or account overrides
+retain credential-specific scopes. All models in one scope share its quota.
+Admission starts at the effective provider concurrency limit, which defaults to
+3 for Z.ai and 16 without an
 effective provider limit. Refusals halve it, and three successful admissions
 restore one slot. Existing child launch
 scheduling reuses the same dynamic semaphore primitive. A successful HTTP
@@ -70,10 +74,14 @@ response ends the shared refusal episode; each logical operation retains its
 own recovery budget, and the separate success streak still restores capacity
 gradually. HTTP request slots are
 released during backoff. Child wrappers do not restart an exhausted 429 budget.
+Actual provider recovery waits do not consume the turn wall-clock budget while
+all participating work is waiting. Normal requests, generation, tools, and
+ordinary network waits still consume that budget.
 
 Provider minimum deadlines persist under `~/.pinvou3/rate-limit-recovery/`,
 keyed by a digest of the quota scope, without credentials or request content.
-Reset persistence does not start tasks. Pinvou's current interactive task policy
+If the client cannot preserve a provider deadline, it stops automatic retries and
+reports the local storage error. Reset persistence does not start tasks. Pinvou's current interactive task policy
 uses user-driven continuation after an interrupted checkpoint; it does not
 schedule automatic continuation. Cancellation drops the HTTP/backoff future,
 and late foreground receipts are checked against the current turn. Completed
@@ -97,11 +105,16 @@ derived from stored history, it shows the attempt/reset time if it is in the
 future. Missing, invalid, or elapsed timestamps use the localized unknown time.
 Content-free recovery receipts are retained with the local timing timeline;
 the terminal event provides the end of cancelled or failed observations.
+A transport interruption notice only describes automatic recovery. A user
+can continue a turn from a checkpoint once the Engine has actually saved it.
 Off-turn/background child observations persist in an independent `agent:<id>`
 group with their operation identity; typed child terminal events settle live
 waiting notices without waiting for the parent turn to end. Foreground completion
-does not dismiss a still-waiting detached child. These groups do
-not create foreground user turns or attach a child receipt to a later turn.
+does not dismiss a still-waiting detached child. The live notice is retained
+while the client's session items stay in memory. A fresh Web connection or an
+evicted session buffer can lose the live notice while the child keeps running.
+The saved child groups remain in the timing log and do not create foreground
+turns or attach a child receipt to a later turn.
 Operational tuning should use recovery percentiles together with exhausted and
 cancelled observations, rather than success-only averages. Known provider-code
 classification, attempt counts, delay and stop/recovery state should be used

@@ -207,6 +207,19 @@ pub fn memory_review_log() -> PathBuf {
     pinvou3_home().join("logs").join("memory-review.log")
 }
 
+/// `~/.pinvou3/cache/` — root for regenerable local caches (nothing here is
+/// state; the app recreates every file on demand).
+pub fn cache_root() -> PathBuf {
+    pinvou3_home().join("cache")
+}
+
+/// `~/.pinvou3/cache/libreoffice-fonts.conf` — the fontconfig configuration the
+/// macOS adapter generates for headless LibreOffice conversions (consumed via
+/// `FONTCONFIG_FILE`; see `platform::os::libreoffice_fontconfig_env`).
+pub fn libreoffice_fontconfig_config() -> PathBuf {
+    cache_root().join("libreoffice-fonts.conf")
+}
+
 pub fn bundle_root() -> PathBuf {
     pinvou3_home().join("bundle")
 }
@@ -382,6 +395,14 @@ pub fn browser_workspace_restore_dir() -> PathBuf {
 }
 pub fn browser_workspace_restore_json(session_token: &str) -> PathBuf {
     browser_workspace_restore_dir().join(format!("{session_token}.json"))
+}
+/// Staging directory for in-app browser downloads: `~/.pinvou3/browser/downloads/`.
+///
+/// The system WebView streams each transfer into a private subdirectory here
+/// until the user picks a destination in the OS save dialog. It holds no state
+/// worth keeping: whatever an earlier process left is deleted at startup.
+pub fn browser_download_staging_dir() -> PathBuf {
+    browser_home().join("downloads")
 }
 /// Most recent native-host or app-owned CDP connection failure: `{ reason, at }`. The
 /// wrapper writes it and Rust may inject an allowlisted model-visible explanation while it

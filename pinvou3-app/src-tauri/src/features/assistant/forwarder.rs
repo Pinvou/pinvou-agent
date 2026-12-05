@@ -11,10 +11,27 @@ use crate::features::assistant::engine_pool::{EnginePool, stamp_steer_generation
 use deepseek_tui::session_manager::SavedSession;
 
 type RecoveryReceipt = deepseek_tui::core::events::RecoveryReceipt;
-type ChildRecoveryObservations = std::collections::HashMap<String, RecoveryReceipt>;
+type ChildRecoveryReceipts = std::collections::HashMap<String, RecoveryReceipt>;
+
+struct ChildRecoveryObservations<F: FnMut(&RecoveryReceipt)> {
+    pending: ChildRecoveryReceipts,
+    publish_stopped: F,
+}
+
+impl<F: FnMut(&RecoveryReceipt)> Drop for ChildRecoveryObservations<F> {
+    fn drop(&mut self) {
+        // Reclaim can abort the forwarder without closing the event stream
+        // normally. End its waiting notices without claiming the workers exited.
+        for (_, mut receipt) in self.pending.drain() {
+            receipt.state = "stopped".into();
+            receipt.next_retry_at_ms = None;
+            (self.publish_stopped)(&receipt);
+        }
+    }
+}
 
 fn finish_child_recovery(
-    observations: &mut ChildRecoveryObservations,
+    observations: &mut ChildRecoveryReceipts,
     agent_id: &str,
     status: deepseek_tui::tools::subagent::AgentWorkerStatus,
 ) -> Option<RecoveryReceipt> {
@@ -410,7 +427,10 @@ pub(crate) fn spawn_event_forwarder(
             .try_state::<EnginePool>()
             .map(|pool| pool.inner().clone());
         let mut current_turn_id: Option<String> = None;
-        let mut child_recovery_observations = ChildRecoveryObservations::new();
+        let mut child_recovery_observations = ChildRecoveryObservations {
+            pending: ChildRecoveryReceipts::new(),
+            publish_stopped: |receipt| publish_model_recovery(&app, &session_id, receipt),
+        };
         let mut startup_first_output_recorded = false;
         // Dedupe memory for MCP boot receipts: the engine re-reports on every
         // real turn, so only failure-set changes are persisted (see
@@ -1025,7 +1045,7 @@ pub(crate) fn spawn_event_forwarder(
                     ..
                 } if owner_session_id == session_id => {
                     if let Some(receipt) = finish_child_recovery(
-                        &mut child_recovery_observations,
+                        &mut child_recovery_observations.pending,
                         &id,
                         activity.worker_status,
                     ) {
@@ -1078,7 +1098,7 @@ pub(crate) fn spawn_event_forwarder(
                     };
                     if let Some(status) = terminal_status {
                         if let Some(receipt) = finish_child_recovery(
-                            &mut child_recovery_observations,
+                            &mut child_recovery_observations.pending,
                             message.agent_id(),
                             status,
                         ) {
@@ -1964,12 +1984,15 @@ pub(crate) fn spawn_event_forwarder(
                     }
                     if let Some(agent_id) = &receipt.agent_id {
                         if receipt.state == "waiting" {
-                            child_recovery_observations.insert(agent_id.clone(), receipt.clone());
+                            child_recovery_observations
+                                .pending
+                                .insert(agent_id.clone(), receipt.clone());
                         } else if child_recovery_observations
+                            .pending
                             .get(agent_id)
                             .is_some_and(|pending| pending.operation_id == receipt.operation_id)
                         {
-                            child_recovery_observations.remove(agent_id);
+                            child_recovery_observations.pending.remove(agent_id);
                         }
                     }
                     publish_model_recovery(&app, &session_id, &receipt);
@@ -2086,7 +2109,7 @@ mod tests {
     #[test]
     fn model_recovery_child_terminal_closes_only_that_live_observation() {
         use deepseek_tui::tools::subagent::AgentWorkerStatus as Status;
-        let mut observations = super::ChildRecoveryObservations::new();
+        let mut observations = super::ChildRecoveryReceipts::new();
         let receipt = super::RecoveryReceipt {
             agent_id: Some("child-a".into()),
             operation_id: Some("operation-a".into()),
@@ -2113,6 +2136,60 @@ mod tests {
         assert!(
             super::finish_child_recovery(&mut observations, "child-a", Status::Completed).is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn model_recovery_forwarder_abort_settles_only_waiting_children() {
+        use deepseek_tui::tools::subagent::AgentWorkerStatus as Status;
+
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let (stopped_tx, mut stopped_rx) = tokio::sync::mpsc::unbounded_channel();
+        let observer = tokio::spawn(async move {
+            let mut observations = super::ChildRecoveryObservations {
+                pending: super::ChildRecoveryReceipts::new(),
+                publish_stopped: |receipt: &super::RecoveryReceipt| {
+                    let _ = stopped_tx.send(receipt.clone());
+                },
+            };
+            let waiting = super::RecoveryReceipt {
+                agent_id: Some("waiting-child".into()),
+                operation_id: Some("waiting-operation".into()),
+                turn_id: None,
+                attempt: 3,
+                max_attempts: 20,
+                next_retry_at_ms: Some(1900000000000),
+                state: "waiting".into(),
+            };
+            let mut completed = waiting.clone();
+            completed.agent_id = Some("completed-child".into());
+            completed.operation_id = Some("completed-operation".into());
+            observations.pending.insert("waiting-child".into(), waiting);
+            observations
+                .pending
+                .insert("completed-child".into(), completed);
+            assert!(
+                super::finish_child_recovery(
+                    &mut observations.pending,
+                    "completed-child",
+                    Status::Completed,
+                )
+                .is_some()
+            );
+            let _ = ready_tx.send(());
+            std::future::pending::<()>().await;
+        });
+
+        ready_rx.await.unwrap();
+        observer.abort();
+        assert!(observer.await.unwrap_err().is_cancelled());
+        let stopped = stopped_rx.try_recv().unwrap();
+        assert_eq!(stopped.agent_id.as_deref(), Some("waiting-child"));
+        assert_eq!(stopped.operation_id.as_deref(), Some("waiting-operation"));
+        assert_eq!(stopped.state, "stopped");
+        assert_eq!(stopped.attempt, 3);
+        assert_eq!(stopped.max_attempts, 20);
+        assert!(stopped.next_retry_at_ms.is_none());
+        assert!(stopped_rx.try_recv().is_err());
     }
 
     /// Round-15 MAJOR-4: aux sessions are out of scope for the global memory

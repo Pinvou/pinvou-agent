@@ -3573,10 +3573,19 @@ mod tests {
 
     #[test]
     fn rpc_policy_field_remains_rejected() {
-        // These protocols do not accept policy edits; this is input decoding only, not IPC E2E.
-        let input = serde_json::json!({"model_rate_limit_retry":{"max_attempts":0}});
-        assert!(serde_json::from_value::<GeneralSettingsPatch>(input.clone()).is_err());
-        assert!(serde_json::from_value::<WebSettingsPatch>(input).is_err());
+        // Confirm a valid policy is still rejected at both settings RPC boundaries.
+        let valid_policy = serde_json::json!({"max_attempts": 7});
+        assert!(
+            serde_json::from_value::<deepseek_tui::config::RateLimitRetryPolicy>(
+                valid_policy.clone()
+            )
+            .is_ok()
+        );
+        for policy in [valid_policy, serde_json::json!({"max_attempts": 0})] {
+            let input = serde_json::json!({"model_rate_limit_retry": policy});
+            assert!(serde_json::from_value::<GeneralSettingsPatch>(input.clone()).is_err());
+            assert!(serde_json::from_value::<WebSettingsPatch>(input).is_err());
+        }
         assert!(
             serde_json::from_value::<GeneralSettingsPatch>(serde_json::json!({"language":"ja"}))
                 .is_ok()

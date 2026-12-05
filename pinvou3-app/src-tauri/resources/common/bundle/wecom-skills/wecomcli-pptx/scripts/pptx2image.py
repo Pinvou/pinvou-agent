@@ -30,12 +30,13 @@ def _die(message: str, code: int = 1) -> None:
     raise SystemExit(code)
 
 
-def _run(cmd: Sequence[str], cwd: Path | None = None) -> None:
+def _run(cmd: Sequence[str], cwd: Path | None = None, env: dict | None = None) -> None:
     printable = " ".join(str(x) for x in cmd)
     print(f"[pptx-style] RUN: {printable}")
     proc = subprocess.run(
         list(cmd),
         cwd=str(cwd) if cwd else None,
+        env=env,
         text=True,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -46,6 +47,106 @@ def _run(cmd: Sequence[str], cwd: Path | None = None) -> None:
         print(proc.stderr.strip(), file=sys.stderr)
     if proc.returncode != 0:
         _die(f"command failed with exit code {proc.returncode}: {printable}")
+
+
+def _xml_escape(value: str) -> str:
+    # "&" must be replaced first to avoid double escaping (matches the Rust
+    # xml_escape order).
+    return (
+        value.replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace('"', "&quot;")
+        .replace("'", "&apos;")
+    )
+
+
+# Keep in sync with libreoffice_fontconfig_config_content in
+# pinvou3-app/src-tauri/src/platform/os/macos/macos_system.rs: this skill
+# process never goes through that adapter and writes the same config itself
+# on macOS (reusing its cachedir, so the fontconfig scan cache is shared).
+_FONTCONFIG_CONFIG_TEMPLATE = """<?xml version="1.0"?>
+<!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">
+<fontconfig>
+  <!-- Pinvou Agent: headless soffice cannot locate its compiled-in default
+       config prefix (/usr/local/etc/fonts), so without this file it sees no
+       system fonts — only its bundled Latin set — and drops CJK glyphs from
+       PDF export. Self-contained on purpose; do not include external conf. -->
+  <dir>/System/Library/Fonts</dir>
+  <dir>/Library/Fonts</dir>
+  <dir>~/Library/Fonts</dir>
+  <dir>/Network/Library/Fonts</dir>
+  <!-- On-demand asset fonts, one namespace per macOS era: Big Sur 11 = Font6,
+       Monterey 12..Sequoia 15 = Font7 (PingFang on-demand since Sequoia),
+       Tahoe 26+ = Font8. A missing dir is harmless: fontconfig skips absent
+       directories, so every era is listed. -->
+  <dir>/System/Library/AssetsV2/com_apple_MobileAsset_Font6</dir>
+  <dir>/System/Library/AssetsV2/com_apple_MobileAsset_Font7</dir>
+  <dir>/System/Library/AssetsV2/com_apple_MobileAsset_Font8</dir>
+  <cachedir>{cachedir}</cachedir>
+</fontconfig>
+"""
+
+
+def _prepare_macos_fontconfig_env() -> dict:
+    """macOS headless soffice ships a fontconfig whose compiled-in default
+    config prefix is /usr/local/etc/fonts; that directory does not exist on
+    standard installs, so fontconfig enumerates no system fonts and the PDF
+    export drops every CJK glyph. Point soffice at a self-contained config:
+    reuse the file the app preview pipeline already wrote when the content
+    matches, rewrite the same content on drift. Drift is byte-level
+    stale/corrupted content only — an unreadable file is never rewritten:
+    the shared config lands on the degrade path below, and a pre-set
+    FONTCONFIG_FILE is honored as-is. Same cachedir as the Rust side, same
+    contract: both writers self-heal, identical content means neither
+    rewrites the other's file. Failures degrade to the previous behavior:
+    the conversion proceeds as usual, only fonts may be missing; failure
+    paths clean up the tmp file best-effort and leave no *.tmp-<pid>
+    fragments.
+
+    Keep the config content in sync with
+    pinvou3-app/src-tauri/src/platform/os/macos/macos_system.rs.
+    """
+    if sys.platform != "darwin":
+        return {}
+    # Respect a pre-set FONTCONFIG_FILE that points at an existing file (the
+    # skill process runs inside arbitrary shell environments; overriding a
+    # value the user set deliberately would be hostile; a dangling path is
+    # treated as a broken environment and falls through to the self-healing
+    # write below, which overwrites it). A deliberate asymmetry with the Rust
+    # adapter, which always overrides on injection.
+    existing = os.environ.get("FONTCONFIG_FILE")
+    if existing and os.path.isfile(existing):
+        return {}
+    cache_root = Path.home() / ".pinvou3" / "cache"
+    conf = cache_root / "libreoffice-fonts.conf"
+    cachedir = _xml_escape(str(cache_root / "fontconfig"))
+    content = _FONTCONFIG_CONFIG_TEMPLATE.format(cachedir=cachedir)
+    tmp = conf.with_name(f"{conf.name}.tmp-{os.getpid()}")
+    try:
+        # Byte-level comparison (aligning with the Rust side's fs::read
+        # semantics): read_text would raise UnicodeDecodeError (ValueError
+        # family, not OSError) on an invalid-UTF-8 corrupted file, while a
+        # byte comparison classifies it as drift and takes the same
+        # self-healing rewrite path.
+        drifted = not conf.is_file() or conf.read_bytes() != content.encode("utf-8")
+        if drifted:
+            (cache_root / "fontconfig").mkdir(parents=True, exist_ok=True)
+            tmp.write_bytes(content.encode("utf-8"))
+            os.replace(tmp, conf)
+    except OSError as exc:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            # A failing cleanup degrades too: the conversion proceeds as
+            # usual and the skill process is not interrupted over cleanup.
+            pass
+        print(
+            f"[pptx-style] WARN: cannot write fontconfig config {conf}: {exc}",
+            file=sys.stderr,
+        )
+        return {}
+    return {"FONTCONFIG_FILE": str(conf)}
 
 
 def _find_executable(name_or_path: str | None, candidates: Iterable[str]) -> str | None:
@@ -86,7 +187,11 @@ def _import_pillow():
 def convert_pptx_to_pdf(pptx: Path, pdf_dir: Path, soffice: str) -> Path:
     pdf_dir.mkdir(parents=True, exist_ok=True)
     before = {p.resolve() for p in pdf_dir.glob("*.pdf")}
-    _run([soffice, "--headless", "--convert-to", "pdf", "--outdir", str(pdf_dir), str(pptx)])
+    env = {**os.environ, **_prepare_macos_fontconfig_env()}
+    _run(
+        [soffice, "--headless", "--convert-to", "pdf", "--outdir", str(pdf_dir), str(pptx)],
+        env=env,
+    )
     after = sorted(pdf_dir.glob("*.pdf"), key=lambda p: p.stat().st_mtime, reverse=True)
     new_files = [p for p in after if p.resolve() not in before]
     if new_files:

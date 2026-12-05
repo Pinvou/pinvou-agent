@@ -258,7 +258,17 @@ pub(crate) use crate::platform::connector_skills::{
 /// refresh_connector_auth_gates for currently visible connectors) and the
 /// depth-guard hook twins, whose only writer is this bundle_changed-gated
 /// block — and keeps one coherent slot per delivered batch.
-pub const BUNDLE_VERSION: &str = concat!("0.36-", env!("BUNDLE_INSTRUCTIONS_HASH"));
+/// 0.37: wecomcli-pptx/scripts/pptx2image.py gains the macOS headless-soffice
+/// fontconfig env injection (PR #929). A skill-tree-only change with no
+/// instructions-file edit does not move the content hash, so the slot bump is
+/// what delivers the patched script to connected installs at startup —
+/// without it they stay on the pre-fix bytes until the post-first-frame
+/// refresh_connector_auth_gates backfill; on boots where that probe fails,
+/// the refresh deletes the wecom tree fail-closed instead of refreshing it,
+/// so delivery waits for a boot whose probe succeeds. Local modification
+/// registered in NOTICE-wecom.md for the next upstream sync replay. Next free
+/// slot after 0.36.
+pub const BUNDLE_VERSION: &str = concat!("0.37-", env!("BUNDLE_INSTRUCTIONS_HASH"));
 
 /// Native ordinary/code instructions share this compile-time skeleton.
 /// skeleton = identity / baseline / user memory (placeholder) / tool-and-fact discipline /

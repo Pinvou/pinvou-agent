@@ -32,7 +32,9 @@ fi
 SOURCE="${BUILT[0]}"
 ARCH="$(basename "$SOURCE" .deb)"
 ARCH="${ARCH#pinvou3_"${VERSION}"_}"
-ASSET="$DEB_DIR/pinvou-agent_${VERSION}_linux-${ARCH}-community.deb"
+# 资产名与 release-packages.yml 的官方命名同构(版本后用连字符、架构段为 dpkg 名
+# amd64/arm64),仅多一个 -community 后缀。
+ASSET="$DEB_DIR/pinvou-agent_${VERSION}-linux-${ARCH}-community.deb"
 
 # Same maximum-compression repack as release-packages.yml (data.tar gzip-6 → xz -9).
 "$REPO_ROOT/scripts/repack-deb-xz.sh" "$SOURCE"

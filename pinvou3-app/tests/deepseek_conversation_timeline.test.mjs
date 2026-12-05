@@ -56,16 +56,36 @@ try {
   const { ensureLanguage } = await import(pathToFileURL(path.join(sharedDir, 'i18n.js')).href);
   await ensureLanguage('en');
   const elapsedRetryTime = 1001;
-  const historicalRecovery = pairDeepSeekTimeline([
+  const interruptedRecovery = {
+    state: 'interrupted', operation_id: 'foreground-operation', attempt: 3,
+    max_attempts: 20, next_retry_at_ms: elapsedRetryTime,
+  };
+  const recoveryEvents = [
     { event: 'user_start', turn_id: 'recovery-turn', timestamp: 1000 },
-    { event: 'model_recovery', turn_id: 'recovery-turn', timestamp: 1001, model_recovery: { state: 'interrupted', attempt: 3, max_attempts: 20, next_retry_at_ms: elapsedRetryTime } },
+    { event: 'model_recovery', turn_id: 'recovery-turn', timestamp: 1001, model_recovery: interruptedRecovery },
     { event: 'assistant_done', turn_id: 'recovery-turn', timestamp: 1002, status: 'Interrupted', error: 'Rate limit exceeded: fixture' },
-  ], { language: 'en' });
+  ];
+  const historicalRecovery = pairDeepSeekTimeline(recoveryEvents, { language: 'en' });
   assert.equal(historicalRecovery.length, 1);
   assert.equal(historicalRecovery[0].status, 'Interrupted');
   assert.ok(historicalRecovery[0].userError.message.includes('3/20'));
-  assert.ok(historicalRecovery[0].userError.message.includes('Recovery time: unknown'));
+  assert.ok(historicalRecovery[0].userError.message.includes('Reported retry time is unknown'));
   assert.equal(historicalRecovery[0].modelRecovery.next_retry_at_ms, elapsedRetryTime);
+
+  const recoveryItems = [
+    { id: 101, type: 'user', text: 'Request' },
+    { id: 102, type: 'system', text: 'Foreground recovery', modelRecovery: interruptedRecovery },
+    { id: 103, type: 'system', text: 'Other recovery', modelRecovery: { ...interruptedRecovery, operation_id: 'other-operation' } },
+    { id: 104, type: 'system', text: 'Child recovery', modelRecovery: { ...interruptedRecovery, agent_id: 'child-agent' } },
+  ];
+  const projectRecovery = timelineEvents => projectDeepSeekConversation({
+    chatItems: recoveryItems, timelineEvents, language: 'en',
+  }).turns[0];
+  const terminalProjection = projectRecovery(recoveryEvents);
+  assert.match(terminalProjection.userError.message, /3\/20/);
+  assert.deepEqual(terminalProjection.presentation.map(item => item.legacyItem.id), [103, 104]);
+  const pendingProjection = projectRecovery(recoveryEvents.slice(0, 2));
+  assert.deepEqual(pendingProjection.presentation.map(item => item.legacyItem.id), [102, 103, 104]);
 
   assert.equal(externalMarkdownUrl('http://localhost:8080/'), 'http://localhost:8080/');
   assert.equal(externalMarkdownUrl('https://example.com/demo'), 'https://example.com/demo');

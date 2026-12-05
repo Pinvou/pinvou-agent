@@ -2,16 +2,16 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
 import './helpers/i18n-all.js';
-import { isActiveChildRecoveryNotice, recoveryNotice, upsertRecoveryNotice, settleRecoveryNotices } from '../src/features/conversation/model-recovery.js';
+import { isActiveChildRecoveryNotice, recoveryNotice, restoreChildRecoveryNotices, upsertRecoveryNotice, settleRecoveryNotices } from '../src/features/conversation/model-recovery.js';
 import { conversationItemsForMode } from '../src/features/conversation/deepseek-conversation.js';
 
 const now = Date.now();
 const nextRetry = new Date(now + 60_000);
 const base = { state: 'waiting', attempt: 2, max_attempts: 20, next_retry_at_ms: nextRetry.getTime(), operation_id: 'operation-1' };
-for (const [language, locale, word, unknown] of [
-  ['zh-Hans', 'zh-CN', '限流', '未知'],
-  ['en', 'en-US', 'rate limited', 'unknown'],
-  ['ja', 'ja-JP', 'レート制限', '不明'],
+for (const [language, locale, word, unknown, interruptedText] of [
+  ['zh-Hans', 'zh-CN', '限流', '未知', '自动限流恢复已结束（已尝试 2/20 次）。记录的重试时间为 未知。'],
+  ['en', 'en-US', 'rate limited', 'unknown', 'Automatic rate-limit recovery ended after 2/20 attempts. Reported retry time is unknown.'],
+  ['ja', 'ja-JP', 'レート制限', '不明', 'レート制限からの自動復旧は終了しました（2/20 回試行）。通知された再試行時刻は 不明 です。'],
 ]) {
   const notice = recoveryNotice(base, language);
   assert.ok(notice.includes(word), notice);
@@ -21,7 +21,14 @@ for (const [language, locale, word, unknown] of [
     const unavailable = recoveryNotice({ ...base, next_retry_at_ms }, language);
     assert.ok(unavailable.includes(unknown), unavailable);
   }
-  assert.ok(recoveryNotice({ ...base, state: 'interrupted' }, language));
+  const interrupted = { ...base, state: 'interrupted', next_retry_at_ms: null };
+  // The transport receipt comes before the application knows whether it could
+  // save a checkpoint. The same receipt can precede a failed terminal.
+  const notices = [];
+  upsertRecoveryNotice(interrupted, notices, (text, meta) => notices.push({ text, ...meta }), language);
+  assert.equal(notices[0].text, interruptedText);
+  settleRecoveryNotices(notices, 'Failed', 'checkpoint write failed', language);
+  assert.equal(notices[0].text, interruptedText);
   assert.equal(recoveryNotice({ ...base, state: 'recovered' }, language), '');
   assert.ok(recoveryNotice({ ...base, agent_id: 'detached-child' }, language).includes(word));
   assert.ok(!/Use Stop|可点击停止|「停止」/.test(recoveryNotice({ ...base, agent_id: 'detached-child' }, language)));
@@ -69,6 +76,23 @@ assert.equal(isActiveChildRecoveryNotice({ turnErrorNotice: true }), false);
 upsertRecoveryNotice({ ...base, agent_id: 'child-b', state: 'recovered' }, children, addChild, 'en');
 assert.ok(!conversationItemsForMode(children).includes(children[1]));
 assert.deepEqual(children.filter(isActiveChildRecoveryNotice), []);
+
+const endedChild = { ...base, agent_id: 'child-c', state: 'stopped', next_retry_at_ms: null };
+const childStopCopy = {
+  en: 'Rate-limit waiting ended.',
+  zh: '\u9650\u6d41\u7b49\u5f85\u5df2\u7ed3\u675f\u3002',
+  ja: '\u30ec\u30fc\u30c8\u5236\u9650\u306e\u5f85\u6a5f\u304c\u7d42\u4e86\u3057\u307e\u3057\u305f\u3002',
+};
+for (const [language, copy] of Object.entries(childStopCopy)) {
+  const live = [{ modelRecovery: { ...base, agent_id: endedChild.agent_id } }];
+  const previous = live.map(item => ({ ...item }));
+  upsertRecoveryNotice(endedChild, live, () => assert.fail('replace the matching live notice'), language);
+  const [restored] = restoreChildRecoveryNotices(previous, live);
+  assert.equal(restored.modelRecovery.state, 'stopped');
+  assert.ok(restored.text.endsWith(copy), restored.text);
+  assert.equal(isActiveChildRecoveryNotice(restored), false);
+}
+assert.ok(recoveryNotice({ ...endedChild, agent_id: null }, 'en').includes('See this turn'));
 
 // Both classic hosts call the shared live-item filter during transcript hydration.
 const sharedSource = fs.readFileSync(new URL('../src/shared/bridge-shared-helpers.js', import.meta.url), 'utf8');
