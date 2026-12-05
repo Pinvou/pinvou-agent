@@ -681,7 +681,7 @@ assert.match(
 );
 assert.match(
   settingsViewSource,
-  /const editingConflicted = editingPair\s*\n\s*\? savedOthers\.some\(other => editingPair && pairConflict\(editingPair, other\)\)\s*\n\s*: false;[\s\S]{0,400}const introducedSaved = savedOthers\.some\(other => pairConflict\(formPair, other\) && !other\.firstRun\) && !editingConflicted;/,
+  /const duplicateSaved = introducedSaved[\s\S]{0,700}keysHit\(formKeys, pendingSavedKeys\)[\s\S]{0,700}keysHit\(formKeys, inFlightModelCreates\.committed\)[\s\S]{0,300}keysHit\(formKeys, inFlightModelCreates\.committedExact\)[\s\S]{0,300}introducedMirror;/,
   'the saved-key arm must use the pairwise INTRODUCED rule (round-36 J+zhuowp P2: legacy-pair renames preserve their conflict relation and proceed; fresh duplicates block; synthesized stock rows are exempt — the native first-run replacement absorbs them, round-36 zhuowp P2-2)',
 );
 assert.match(
@@ -691,8 +691,8 @@ assert.match(
 );
 assert.match(
   settingsViewSource,
-  /const duplicateSaved = introducedSaved\s*\n\s*\|\| keysHit\(formKeys, pendingSavedKeys\)\s*\n\s*\|\| introducedMirror;/,
-  'the duplicate guard resolves to pairwise introduced evidence OR the in-flight pending reservation',
+  /const duplicateSaved = introducedSaved[\s\S]{0,400}keysHit\(formKeys, pendingSavedKeys\)[\s\S]{0,500}keysHit\(formKeys, inFlightModelCreates\.committed\)[\s\S]{0,300}keysHit\(formKeys, inFlightModelCreates\.committedExact\)[\s\S]{0,400}introducedMirror;/,
+  'the duplicate guard resolves to pairwise introduced evidence OR the in-flight pending reservation OR the surviving committed conversion book (round-13: the stale stock roster can hide a committed reservation from pendingSavedKeys, and both the display and the dispatch must see it)',
 );
 assert.match(
   settingsViewSource,
@@ -799,7 +799,7 @@ assert.match(
 );
 assert.match(
   settingsViewSource,
-  /inFlightModelCreates\.listed = listed;[\s\S]{0,1600}inFlightModelCreates\.listedPairs = listedPairs;[\s\S]{0,300}if \(failed\) \{[\s\S]{0,700}if \(reconcileFailedReadAgainstRetainedSuccess\(bridge\)\) bumpInFlightRegistryVersion\(\);[\s\S]{0,600}let retired = false;[\s\S]{0,2400}const exactKey = inFlightModelCreates\.exactByKey\.get\(key\);[\s\S]{0,300}const presentGenuine =[\s\S]{0,300}const presentRaw =[\s\S]{0,200}if \(presentRaw && !presentGenuine\) \{[\s\S]{0,500}continue;[\s\S]{0,500}if \(!presentGenuine\) \{[\s\S]{0,500}if \(!inFlightModelCreates\.absentRetirable\.has\(key\)\) \{[\s\S]{0,900}const bookedSeq = inFlightModelCreates\.requestSeqByKey\.get\(key\);[\s\S]{0,1200}if \(!newerEvidence\) continue;[\s\S]{0,1200}if \(retired\) setJustSavedKeys\(prev => new Set\(prev\)\);/,
+  /inFlightModelCreates\.listed = listed;[\s\S]{0,1600}inFlightModelCreates\.listedPairs = listedPairs;[\s\S]{0,300}if \(failed\) \{[\s\S]{0,700}if \(reconcileFailedReadAgainstRetainedSuccess\(bridge\)\) bumpInFlightRegistryVersion\(\);[\s\S]{0,600}let retired = false;[\s\S]{0,2400}const exactKey = inFlightModelCreates\.exactByKey\.get\(key\);[\s\S]{0,300}const presentGenuine =[\s\S]{0,300}const presentRaw =[\s\S]{0,200}if \(presentRaw && !presentGenuine\) \{[\s\S]{0,500}continue;[\s\S]{0,400}\}[\s\S]{0,600}const floorRetires = inFlightModelCreates\.absentRetirable\.has\(key\);[\s\S]{0,200}if \(!presentGenuine && !floorRetires\) \{[\s\S]{0,400}const bookedSeq = inFlightModelCreates\.requestSeqByKey\.get\(key\);[\s\S]{0,1200}if \(!newerEvidence\) continue;[\s\S]{0,1200}if \(retired\) setJustSavedKeys\(prev => new Set\(prev\)\);/,
   'the SettingsView effect must refresh the live listed mirror and retire committed keys on a successful list — present (confirmed, ⑦.8) or absent with the floor (deleted mid-tail, review P2×2: the save chain refresh is a post-upsert read under last-write-wins, so a later successful list lacking the identity means deletion; a stranded reservation would block the legitimate re-add until reload) — with the failed-read freeze preceding both; a retirement must flush one bounded re-render (the retiring commit\'s derived pendingSavedKeys still carries the pre-retirement book, so without the flush the consuming rows stay disabled forever — the r10 absent+floor path proved this live) — and a present-only booking carrying its superseded request seq releases when a NEWER accepted publication (live seq greater than the booked seq) confirms the absence (r13 late-deletion release; observations at or below the booked seq stay without evidence)',
 );
 assert.match(

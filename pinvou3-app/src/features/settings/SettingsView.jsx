@@ -2155,6 +2155,13 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
       const introducedMirror = frozenListed.some(other => pairConflict(formPair, other) && !other.firstRun) && !editingConflictedMirror;
       const duplicateSaved = introducedSaved
         || keysHit(formKeys, pendingSavedKeys)
+        // Round-36 review (zhuowp P2, round thirteen): a surviving committed
+        // conversion booking joins the form-level guard too — the stale
+        // stock roster can hide it from pendingSavedKeys (the converted key
+        // differs from the retained stock row's key), and both the display
+        // and the dispatch must see it.
+        || keysHit(formKeys, inFlightModelCreates.committed)
+        || keysHit(formKeys, inFlightModelCreates.committedExact)
         || introducedMirror;
 
       // 按钮态与 doSave 的守卫同口径(r4 复审 MINOR):同身份在途(注册表,
@@ -3829,25 +3836,22 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
             // reservation through the committed book.
             continue;
           }
-          if (!presentGenuine) {
-            // Round-36 review (zhuowp P2, round thirteen): raw-absent — the
-            // absence arm runs regardless of the floor, with the floor
-            // (authoritative deletion evidence from the save chain's own
-            // refresh) bypassing the newer-evidence gate.
-            if (!inFlightModelCreates.absentRetirable.has(key)) {
-              const bookedSeq = inFlightModelCreates.requestSeqByKey.get(key);
-              const bookedGen = inFlightModelCreates.requestGenByKey.get(key);
-              const liveEvidence = typeof bridge.models?.readPublishedModelsEvidence === 'function'
-                ? bridge.models.readPublishedModelsEvidence()
-                : null;
-              const newerEvidence = liveEvidence && (
-                (bookedSeq != null && liveEvidence.seq > bookedSeq)
-                || (bookedSeq == null && bookedGen != null && liveEvidence.seq > bookedGen)
-              );
-              if (!newerEvidence) continue;
-            }
-          } else {
-            continue;
+          // Round-36 review (zhuowp P2, round thirteen): raw-absent — the
+          // absence arm runs regardless of the floor, with the floor
+          // (authoritative deletion evidence from the save chain's own
+          // refresh) bypassing the newer-evidence gate.
+          const floorRetires = inFlightModelCreates.absentRetirable.has(key);
+          if (!presentGenuine && !floorRetires) {
+            const bookedSeq = inFlightModelCreates.requestSeqByKey.get(key);
+            const bookedGen = inFlightModelCreates.requestGenByKey.get(key);
+            const liveEvidence = typeof bridge.models?.readPublishedModelsEvidence === 'function'
+              ? bridge.models.readPublishedModelsEvidence()
+              : null;
+            const newerEvidence = liveEvidence && (
+              (bookedSeq != null && liveEvidence.seq > bookedSeq)
+              || (bookedSeq == null && bookedGen != null && liveEvidence.seq > bookedGen)
+            );
+            if (!newerEvidence) continue;
           }
           inFlightModelCreates.committed.delete(key);
           if (exactKey != null) {
