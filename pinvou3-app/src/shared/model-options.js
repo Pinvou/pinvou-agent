@@ -6,7 +6,4 @@ function selectableModels(models) {
   return (models || []).filter(model => model && model.id);
 }
 
-// Legacy alias kept for the existing shared-module surface.
-const visibleUserModels = selectableModels;
-
-export { selectableModels, visibleUserModels };
+export { selectableModels };

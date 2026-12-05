@@ -1529,6 +1529,7 @@ export default function PetWindow({
           </button>
         )}
         {allowResize && (
+          // biome-ignore lint/a11y/useSemanticElements: window resize grip uses the ARIA splitter pattern; <hr> has no pointer/grip semantics
           <div
             className="pet-resize-grip"
             role="separator"

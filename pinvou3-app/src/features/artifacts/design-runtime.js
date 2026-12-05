@@ -367,7 +367,11 @@ function buildDesignRuntimeScript() {
 
     function rememberOriginal(selector, element, type, property, originalValue, hasOriginalValue) {
       if (!selector || !element) return;
-      const bucket = originals[selector] || (originals[selector] = { text: null, styles: Object.create(null) });
+      let bucket = originals[selector];
+      if (!bucket) {
+        bucket = { text: null, styles: Object.create(null) };
+        originals[selector] = bucket;
+      }
       if (type === 'text' && bucket.text == null) {
         bucket.text = hasOriginalValue ? String(originalValue == null ? '' : originalValue) : (element.textContent || '');
       }

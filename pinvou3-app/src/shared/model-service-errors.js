@@ -1,5 +1,4 @@
 (function () {
-  "use strict";
 
   // Redaction placeholder follows the UI language: technical details must
   // not mix Chinese into en/ja interfaces.
@@ -508,7 +507,7 @@
     // also keeps the generic branch from re-masking the Digest placeholder.
     text = text.replaceAll(
       /((?:proxy-)?authorization[\s"'\\]*[:=][\s"'\\]*)(?:digest\s+[^;\r\n]+|(?:[^"'),;}&\][\s\\])(?:[^"'),;}&\][\r\n\\]*))/gi,
-      (m, p1) => keepPrefix(p1),
+      (_m, p1) => keepPrefix(p1),
     );
     // Cookie/Set-Cookie headers: swallow the whole line. Multiple
     // credential pairs are "; "-separated and the kv rule's value class
@@ -521,16 +520,16 @@
     // shape.
     text = text.replaceAll(
       /((?:^|[\s"',;\\[])(?:set[\s_-]?cookie|cookie)[\s"'\\]*[:=][\s"'\\]*)[^\r\n]*/gi,
-      (m, p1) => keepPrefix(p1),
+      (_m, p1) => keepPrefix(p1),
     );
     // Bare Bearer <token> (no Authorization header name; common in config
     // echoes and troubleshooting logs).
-    text = text.replaceAll(/\b(Bearer\s+)[a-z0-9._~+=/-]{12,}/gi, (m, p1) => keepPrefix(p1));
+    text = text.replaceAll(/\b(Bearer\s+)[a-z0-9._~+=/-]{12,}/gi, (_m, p1) => keepPrefix(p1));
     // Bare Basic/Digest <base64> (same shapes without a header name); the
     // threshold of 12 covers the shortest "user:pass" form (dXNlcjpwYXNz is
     // exactly 12 chars, which the previous 16-char threshold let through)
     // at the cost of occasionally masking a plain word after "basic".
-    text = text.replaceAll(/\b((?:Basic|Digest)\s+)[a-z0-9+/=]{12,}/gi, (m, p1) => keepPrefix(p1));
+    text = text.replaceAll(/\b((?:Basic|Digest)\s+)[a-z0-9+/=]{12,}/gi, (_m, p1) => keepPrefix(p1));
     // Strong credential keys (password/passphrase/secret) swallow the
     // whole value in both shapes:
     // ① quoted values may contain spaces ("correct horse battery staple"
@@ -543,11 +542,11 @@
     //    consumed and the rest leaks.
     text = text.replaceAll(
       /((?:\\?["'])?\b(?:password|passphrase|secret)\b(?:\\?["'])?\s*[:=]\s*(?:\\?["']))([^"']{2,}?)(\\?["'])/gi,
-      (m, p1, p2, p3) => p1 + sensitive + p3,
+      (_m, p1, _p2, p3) => p1 + sensitive + p3,
     );
     text = text.replaceAll(
       /((?:\\?["'])?\b(?:password|passphrase|secret)\b(?:\\?["'])?\s*[:=]\s*)([^"'\r\n,;&]{2,})/gi,
-      (m, p1) => keepPrefix(p1),
+      (_m, p1) => keepPrefix(p1),
     );
     // kv-shaped credential keys with a key-name whitelist (including
     // compound names like refresh_token/client_secret).
@@ -573,7 +572,7 @@
     /* eslint-disable sonarjs/regex-complexity, sonarjs/duplicates-in-character-class -- the credential-key whitelist is deliberately exhaustive; splitting it would reduce auditability */
     text = text.replaceAll(
       /((?:\\?["'])|(?:^|[^A-Za-z0-9"']))((?:api[_-]?key|api[_-]?secret|api[_-]?token|authorization|token|password|secret|access[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|client[_-]?secret|app[_-]?secret|consumer[_-]?key|secret[_-]?key|secret[_-]?token|ssh[_-]?key|private[_-]?key|session[_-]?id|session[_-]?token|sessionid|jsessionid|cookie|set[_-]?cookie)\b(?:\\?["'])?\s*[:=]\s*(?:\\?['"])?)((?:[A-Za-z][^"',\s&}]*|[A-Za-z0-9][A-Za-z0-9._~+/-]{9,}))/gi,
-      (m, p1, p2) => p1 + p2 + sensitive,
+      (_m, p1, p2) => p1 + p2 + sensitive,
     );
     /* eslint-enable sonarjs/regex-complexity, sonarjs/duplicates-in-character-class */
     // The bare `key` key is tightened separately (value must start with a
@@ -584,7 +583,7 @@
     /* eslint-disable sonarjs/regex-complexity -- key + optional escaped quotes + separator + digit-lookahead value shape is inherently multi-part; splitting it would obscure the single-match contract */
     text = text.replaceAll(
       /((?:\\?["'])?\bkey\b(?:\\?["'])?\s*[:=]\s*(?:\\?["'])?)((?=[a-z][^"',\s&}]*\d)[a-z][^"',\s&}]+)/gi,
-      (m, p1) => keepPrefix(p1),
+      (_m, p1) => keepPrefix(p1),
     );
     /* eslint-enable sonarjs/regex-complexity */
     // URL query-parameter shape (a value in a query string is almost
@@ -592,7 +591,7 @@
     /* eslint-disable sonarjs/regex-complexity -- same whitelist rationale as above */
     text = text.replaceAll(
       /([?&](?:api[_-]?key|api[_-]?secret|api[_-]?token|key|authorization|token|password|secret|access[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|client[_-]?secret|app[_-]?secret|consumer[_-]?key|ssh[_-]?key|session[_-]?id|sessionid)=)[^&#\s]+/gi,
-      (m, p1) => keepPrefix(p1),
+      (_m, p1) => keepPrefix(p1),
     );
     /* eslint-enable sonarjs/regex-complexity */
     text = text.replaceAll(/\bsk-[A-Za-z0-9][A-Za-z0-9._-]{10,}\b/g, () => sensitive);

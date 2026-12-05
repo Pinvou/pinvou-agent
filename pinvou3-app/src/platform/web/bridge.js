@@ -1216,7 +1216,7 @@ function rollbackScheduledOpenActivation(snapshot) { return pinvouSharedweb().ro
     return "download_web_" + token;
   }
   // eslint-disable-next-line sonarjs/cognitive-complexity -- legacy bridge; refactor tracked separately
-  async function loadSessionForClient(sid, setActive, diagnostics) {
+  async function loadSessionForClient(sid, _setActive, diagnostics) {
     diagnostics = diagnostics || {};
     diagnostics.transport_kind = "web_chunked_rpc";
     diagnostics.started_at_ms = Date.now();
@@ -2863,6 +2863,7 @@ function rebuiltQueuedMetaPayload(item, userText) { return pinvouSharedweb().reb
         text.slice("session_model_binding_stale:".length).trim(),
       );
     }
+    // biome-ignore lint/suspicious/noPrototypeBuiltins: Safari 14 floor; Object.hasOwn is unavailable and this call is already the safe form
     if (Object.prototype.hasOwnProperty.call(WEB_TURN_ERROR_KEYS, text)) {
       return bt(WEB_TURN_ERROR_KEYS[text]);
     }
@@ -2884,6 +2885,7 @@ function rebuiltQueuedMetaPayload(item, userText) { return pinvouSharedweb().reb
   // 渲染出 "undefined" 并吞掉真实错误(Round-11 复审 minor)。
   function wireLaneError(err, prefixKey) {
     const text = String(err && err.message ? err.message : err || "");
+    // biome-ignore lint/suspicious/noPrototypeBuiltins: Safari 14 floor; Object.hasOwn is unavailable and this call is already the safe form
     if (Object.prototype.hasOwnProperty.call(WEB_TURN_ERROR_KEYS, text)) {
       return bt(WEB_TURN_ERROR_KEYS[text]);
     }
@@ -6156,6 +6158,7 @@ function closeVoiceAsrSetup() { return pinvouSharedweb().closeVoiceAsrSetup(); }
     // Opening a new recording abandons the previous unsent operation and the
     // completed-but-dismissed result still owned by the composer.
     const previousOperationId = getVoiceOperationId(
+      // biome-ignore lint/suspicious/noPrototypeBuiltins: Safari 14 floor; Object.hasOwn is unavailable and this call is already the safe form
       options && Object.prototype.hasOwnProperty.call(options, "sessionId") ? options.sessionId : state.activeSessionId,
       (options && options.ownerKind) || "chat"
     );
@@ -6167,6 +6170,7 @@ function closeVoiceAsrSetup() { return pinvouSharedweb().closeVoiceAsrSetup(); }
       // Same as the desktop lane: the caller's lane identity wins, so a
       // non-chat composer is not booked under the chat lane's active session
       // (adoption keys and the chat context guard depend on it).
+      // biome-ignore lint/suspicious/noPrototypeBuiltins: Safari 14 floor; Object.hasOwn is unavailable and this call is already the safe form
       sessionId: options && Object.prototype.hasOwnProperty.call(options, "sessionId")
         ? options.sessionId
         : state.activeSessionId || null,

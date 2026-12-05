@@ -2759,12 +2759,12 @@ export function CodexAcpView({
         setNativeLaneTick(tick => tick + 1);
       }
     }))).then(fns => {
-      if (disposed) fns.forEach(fn => fn());
+      if (disposed) fns.forEach(fn => { fn(); });
       else unlisteners = fns;
     }).catch(error => console.warn('[codex] native chat events unavailable', error));
     return () => {
       disposed = true;
-      unlisteners.forEach(fn => fn());
+      unlisteners.forEach(fn => { fn(); });
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps -- native event subscription mounts once; depending on refresh functions would repeatedly unbind/resubscribe
   }, []);
@@ -3491,6 +3491,7 @@ export function CodexAcpView({
       }
       if (legacy.toolGateDecision) {
         const hasStructuredAuditDetails = ['toolName', 'reason', 'risk']
+          // biome-ignore lint/suspicious/noPrototypeBuiltins: Safari 14 floor; Object.hasOwn is unavailable and this call is already the safe form
           .some(key => Object.prototype.hasOwnProperty.call(legacy, key));
         if (!hasStructuredAuditDetails && legacy.text) {
           return <div className="px-1 text-[11px] text-gray-400">{legacy.text}</div>;

@@ -116,14 +116,14 @@ function pinvouSharedtauriChatEvents() {
           console.error("[chat] coalesced stream notify failed", error);
         }
         // 可见发布已执行（React 状态已随之更新）。
-        try { window.RenderStageProbe.markDispatched(sid); } catch (_) {}
+        try { window.RenderStageProbe.markDispatched(sid); } catch { /* render-stage probe is diagnostic-only */ }
       }
       if (typeof window.requestAnimationFrame === "function") {
         pending.frame = window.requestAnimationFrame(publish);
       }
       pending.timer = setTimeout(publish, STREAM_NOTIFY_MAX_WAIT_MS);
       // 合并帧已排上（render-stage-probe 的 t_sched 兼作派发新鲜度参考点）。
-      try { window.RenderStageProbe.markScheduled(sid); } catch (_) {}
+      try { window.RenderStageProbe.markScheduled(sid); } catch { /* render-stage probe is diagnostic-only */ }
     }
 
     function refreshEffectiveModelConfigAfterAuthError(error) {
@@ -718,7 +718,7 @@ function finalizeStreamingReasoning(index) { return pinvouSharedtauriChatEvents(
         } else {
           // 后台渲染腿：recv→dispatch 间隔含应用自己的后台节流，打标后
           // finalize 不上报（probe 的 snapshot 保留段差）。
-          try { window.RenderStageProbe.markThrottled(sid); } catch (_) {}
+          try { window.RenderStageProbe.markThrottled(sid); } catch { /* render-stage probe is diagnostic-only */ }
           scheduleStreamNotify(sid, false);
         }
       }

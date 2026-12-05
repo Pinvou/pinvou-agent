@@ -13,7 +13,7 @@ import { isActiveChildRecoveryNotice, upsertRecoveryNotice, settleRecoveryNotice
 // plan_card 的终态文案存 statusKey（approved/discarded/superseded/historical），
 // 三语文案在渲染层按 key 组装（与 compactPhase 同一约定）。
 
-import { projectDeepSeekConversation, conversationItemsForMode, timelineDisplayError, timelineReadConsistent } from '../conversation/deepseek-conversation.js';
+import { projectDeepSeekConversation, conversationItemsForMode, timelineDisplayError } from '../conversation/deepseek-conversation.js';
 import { annotateAgentSpawnGroups } from '../multiagent/spawn-aggregation.mjs';
 import {
   isGeneratedCompactionCheckpointBlocks,
@@ -1119,7 +1119,7 @@ export function projectNativeLane(lane, sessionId, options = {}) {
 ///     采样已过期;
 ///   - 版本未前进的采样是后端对「会话仍在运行」的权威陈述,直接恢复会话级
 ///     忙碌(停止入口/发送禁用),不要求 lane 时间线存在未配对开行——两次
-///     版本核对不一致时 loadConsistentNativeSession 省略时间线(空),此前按
+///     版本核对不一致时 loadSession 的正文重读管线省略时间线(空),此前按
 ///     开行验收会让运行中的会话误显空闲并开放发送入口;
 ///   - 轮次徽章的归属由投影侧时间线记录单独核对(restoredBusy 通道只在记录
 ///     配到具体轮次时给该轮 running,projectDeepSeekConversation 的发送方
@@ -1183,7 +1183,8 @@ function authoritativeTimelineCoversCurrentTurn(local, authoritative, turnAnchor
 }
 
 export async function refreshNativeTurnTimeline(lane, readTimeline, ownsLane) {
-  const token = lane.timelineReadToken = (lane.timelineReadToken || 0) + 1;
+  lane.timelineReadToken = (lane.timelineReadToken || 0) + 1;
+  const token = lane.timelineReadToken;
   const epoch = lane.timelineReadEpoch || 0;
   const latestStart = events => [...(events || [])].reverse().find(event => event?.event === 'user_start')?.turn_id || null;
   const anchor = latestStart(lane.timeline);
@@ -1204,35 +1205,6 @@ export async function refreshNativeTurnTimeline(lane, readTimeline, ownsLane) {
   });
   lane.timelineReadEpoch = (lane.timelineReadEpoch || 0) + 1;
   return true;
-}
-
-// 代码页 loadSession 的快照选择(2026-11-28 review P2:读回旧正文时当前问题
-// 会消失,回答挂到上一问)。三段读取(正文 → 时间线 → 当时 revision)各自
-// 一致才构成投影依据;核对不一致时重读,两次都不可证时保留最新成功读取的
-// 正文(重读至少与首读一样新),省略无法核对的时间线——否则首份(更旧)快照
-// 重建条目会弄丢当前问题,当前回复的后续增量随之归到旧问题。
-// 正文带修订号而版本读取失败(命令抛错 → null)是「无法核对」而非「确实
-// 一致」,同样走重读管线;重读版本也失败时正文保留重读(最新成功读取),
-// 时间线省略。正文没有修订号(旧版后端,升级窗口)时保持既有放行——不因
-// 诊断缺席而丢配对。readRetry 只在需要重读时被调用。
-// 返回 { saved, timeline }(无法核对时 timeline 为空数组)。
-export async function loadConsistentNativeSession(saved, sessionTimeline, timelineRevision, readRetry) {
-  const savedRevision = saved && saved.transcript_revision;
-  const firstUsable = !savedRevision
-    || (timelineRevision != null && timelineReadConsistent(savedRevision, timelineRevision));
-  if (firstUsable) return { saved, timeline: Array.isArray(sessionTimeline) ? sessionTimeline : [] };
-  const retry = typeof readRetry === 'function' ? await readRetry() : null;
-  const retrySaved = retry && retry.saved;
-  const retryRevision = retry ? retry.revision : null;
-  const retryTimeline = Array.isArray(retry && retry.timeline) ? retry.timeline : [];
-  const retrySavedRevision = retrySaved && retrySaved.transcript_revision;
-  // 重读正文的修订号只可能 ≥ 首读(读取更晚):首读有而重读没有 = 重读的
-  // 版本读取失败,时间线无法核对 → 省略;正文仍取重读。重读正文没有修订号
-  // (旧版后端)时按缺修订号放行,时间线保留。
-  const retryUsable = !retrySavedRevision
-    || (retryRevision != null && timelineReadConsistent(retrySavedRevision, retryRevision));
-  if (retryUsable) return { saved: retrySaved || saved, timeline: retryTimeline };
-  return { saved: retrySaved || saved, timeline: [] };
 }
 
 /// loadSession 的正文提交(adopt)验收(2026-11-28 review P2:暖切回擦掉完整

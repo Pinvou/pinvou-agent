@@ -4461,6 +4461,7 @@
       // 全工具链的普通发送通道会绕过 auxChatSend 的 restrictTools 直进 aux
       // 会话（第二十轮评审 P2）。今天没有调用方传 aux id，这里把防线钉回去。
       || (!auxChatIsAuxSession(sid)
+          // biome-ignore lint/suspicious/noPrototypeBuiltins: Safari 14 floor; Object.hasOwn is unavailable and this call is already the safe form
           && Object.prototype.hasOwnProperty.call(sessionStates.value, sid));
     if (!exists) throw new Error(bt("targetSessionMissing"));
 
@@ -5005,8 +5006,8 @@
 
   // web+tauriMonitor 共享
    
-// biome-ignore lint/suspicious/noFunctionAssign: late-binding forwarder wiring reassigns the shared impl after lane wiring
-  // eslint-disable-next-line sonarjs/cognitive-complexity -- legacy view/state aggregator; splitting needs a dedicated design (complexity measured on the merged port, not a regression introduced by this branch)
+  /* eslint-disable sonarjs/cognitive-complexity -- legacy view/state aggregator; splitting needs a dedicated design (complexity measured on the merged port, not a regression introduced by this branch) */
+  // biome-ignore lint/suspicious/noFunctionAssign: late-binding forwarder wiring reassigns the shared impl after lane wiring (complexity measured on the merged port, not a regression introduced by this branch)
   async function pollMonitor() {
     if (monitorPollInFlight.value) return;
     monitorPollInFlight.value = true;
@@ -5123,6 +5124,7 @@
       monitorPollInFlight.value = false;
     }
   }
+  /* eslint-enable sonarjs/cognitive-complexity */
 
   // web+tauriSettings 共享
   let modelConfigurationReadSequence = 0;

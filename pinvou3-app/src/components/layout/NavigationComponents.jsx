@@ -34,7 +34,7 @@ const NavItem = memo(function NavItem({ icon, label, active, unread = false, unr
           <div className={`relative ${isSidebarOpen ? 'mr-3' : ''} shrink-0 ${active ? 'text-[#0B57D0] dark:text-[#041E49]' : ''}`}>
             {icon}
             {unread && (!isSidebarOpen || !unreadText) && (
-              <span data-testid={unreadTestId} aria-label={unreadLabel || t?.uiScheduled?.navUnreadAria}
+              <span role="img" data-testid={unreadTestId} aria-label={unreadLabel || t?.uiScheduled?.navUnreadAria}
                 className={"absolute -right-1.5 -top-1 w-2.5 h-2.5 rounded-full border-2 " + (unreadTone === 'danger' ? 'bg-[#DF3F4F] ' : 'bg-[#0B57D0] ') + (active ? 'border-[#D3E3FD] dark:border-[#A8C7FA]' : 'border-[#F0F4F9] dark:border-[#1E1F20]')} />
             )}
           </div>
@@ -159,6 +159,7 @@ const NavItem = memo(function NavItem({ icon, label, active, unread = false, unr
       }
       // 标题选择与行操作是并列的原生按钮，避免交互控件嵌套。
       return (
+        // biome-ignore lint/a11y/noStaticElementInteractions: row-level context menu on a presentation container; the row operations stay sibling native buttons (see comment above), so an interactive wrapper would break button semantics
         <div
           role="presentation"
           onContextMenu={openContextMenu}

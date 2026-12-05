@@ -292,12 +292,12 @@ test('every literal-payload bridge invoke resolves to a Rust command with matchi
   }
 
   assert.deepEqual(
-    missingCommands.sort(),
+    missingCommands.sort((a, b) => a.localeCompare(b)),
     [],
     'invoke commands with no #[tauri::command] fn or passthrough registration',
   );
   assert.deepEqual(
-    mismatchedArgs.sort(),
+    mismatchedArgs.sort((a, b) => a.localeCompare(b)),
     [],
     'JS payload keys with no matching Rust parameter (Tauri v2 would deliver null)',
   );

@@ -68,6 +68,7 @@ function connectorFailure(value, step) {
 // rendered. Codes only ever come from this repo's emitters today; this keeps
 // the render safe if a future source ever forwards an outside string.
 function connectorErrorCopy(errors, code) {
+  // biome-ignore lint/suspicious/noPrototypeBuiltins: Safari 14 floor; Object.hasOwn is unavailable and this call is already the safe form
   if (!errors || typeof code !== 'string' || !Object.prototype.hasOwnProperty.call(errors, code)) return '';
   const copy = errors[code];
   return typeof copy === 'string' ? copy : '';

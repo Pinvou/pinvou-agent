@@ -5887,8 +5887,8 @@ fn checkpoints_rewind(
     //    rollback point and returns it for the undo bookkeeping).
     // restore_checkpoint now wraps the auto PreRestore meta in RestoreOutcome;
     // the rewind contract here (sidecar binding, receipt) carries the meta.
-    let outcome = checkpoints::restore_checkpoint(&ledger, &execution, &checkpoint.id)
-        .map_err(|error| {
+    let outcome =
+        checkpoints::restore_checkpoint(&ledger, &execution, &checkpoint.id).map_err(|error| {
             crate::support::store_error("code", "checkpoints rewind", &checkpoint.id, error)
         })?;
     // 与 app 侧一致(checkpoints.rs)披露保留清单:clean 波及的敏感文件已
