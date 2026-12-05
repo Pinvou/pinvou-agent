@@ -71,7 +71,7 @@
 
 ## T2 增补：Bing 搜索 RSS-first 双通道与 ensearch 定向相关性重试（随 2026-12-03 批次登记）
 
-- 状态：随本父仓 PR 把 gitlink 推进至 `0a950e2108f37f9b2a0ab8fca5488233d1aef68f`，fork 线在 2026-11-28 公开维护头 `44142616aa` 之上新增 12 个带 DCO 签署的 fork 携带提交（2026-12-03 批次 8 个 + 2026-12-04 评审轮 4 个，同一 T2 主题）；CodeWhale 侧公开 PR 发布前，gitlink 处于过渡窗口（fork-guard 登记的即评审头）。行为归属既有 T2 主题，不新增主题。
+- 状态：随本父仓 PR 把 gitlink 推进至 `bb5e84523148258f99b07855f96ff051a1063d13`，fork 线在 2026-11-28 公开维护头 `44142616aa` 之上新增 13 个带 DCO 签署的 fork 携带提交（2026-12-03 批次 8 个 + 2026-12-04 评审轮 4 个 + 2026-12-05 跟进头 1 个，同一 T2 主题）；CodeWhale 侧公开 PR 发布前，gitlink 处于过渡窗口（fork-guard 登记的即评审头）。行为归属既有 T2 主题，不新增主题。
 - 问题（大陆出口实测，2026-12-03）：大陆 cn edge 把多词中文查询按首词分段，只返回首字符的字典页（"三体 刘慈欣" → "三" 字字典页），HTML SERP 解析"成功"但内容与查询无关；`ensearch=1` 国际索引只在 RSS 通道可靠可达；零结果页会原样回显查询文本，查询含标记词（如"验证码 平台"）时旧挑战检测把自己的回显误读为挑战页。
 - 修复：
   - RSS-first 双通道：`format=rss` 首选（固定尺寸 item、直链、约百 KB 级 HTML 的替代），空结果/传输错/非 2xx 时静默回退请求形状不变的 HTML SERP——RSS 是优化不是要求。
@@ -80,14 +80,14 @@
   - RelevanceRetry 收据：重试成功经 `DegradedReason::RelevanceRetry { backend: Bing }` 写入搜索回执，降级事实模型可见、不静默。
   - schema 引导：web_search 的 query/`q` 属性与 `search_query` item 字段描述补一句引导——中日文多词查询用空格分词——使无空格查询落进既有塌缩检测 + `ensearch=1` 重试保护，而非卡在检测器的单 token 盲区（实测 "三体刘慈欣" 无救援、"三体 刘慈欣" 可被救援）。
 - 保留的既有契约：`forkguard_api_provider_chain_tail_is_bing`（API 搜索链直接以 Bing 收尾）不变；locale→`mkt`/`setlang` 参数逻辑与 `prune_fallback_locale_ignored` 不变；抓取 UA（`BROWSER_USER_AGENT`）与 doctor 可达性探针不变；DuckDuckGo 链与其 Bing fallback 不变。
-- 覆盖：`forkguard_bing_rss_channel_is_tried_first`（RSS 首选、传输失败回退 HTML 的两次请求参数断言）、`forkguard_bing_relevance_retry_records_receipt`（ensearch 命中国际索引返回相关结果并携带收据）、`forkguard_bing_challenge_is_actionable_not_silent`（RSS 挑战短路不回退 HTML）；另有塌缩判定/预算门/RSS 解析的非 forkguard 命名回归随源码保留。fork-guard 指纹 3 条（T2，钉 `web_search.rs`）。
+- 覆盖：`forkguard_bing_rss_channel_is_tried_first`（RSS 首选、传输失败回退 HTML 的两次请求参数断言）、`forkguard_bing_relevance_retry_records_receipt`（ensearch 命中国际索引返回相关结果并携带收据）、`forkguard_bing_challenge_is_actionable_not_silent`（RSS 挑战短路不回退 HTML）、`forkguard_bing_html_channel_relevance_retry_records_receipt`（HTML 通道重试端到端落收据）、`forkguard_bing_retry_hang_stands_before_the_chain_wrapper`（重试挂死在链级 wrapper 计时之前被剪断，已得答案与 `relevance_retry_failed` 收据保留）；另有塌缩判定/预算门/RSS 解析的非 forkguard 命名回归随源码保留。fork-guard 指纹 5 条（T2，钉 `web_search.rs`）。
 
 ## 0. 当前状态（2026-12-04，评审头随轮次推进）
 
-- 当前 fork 线头与父仓 gitlink：`0a950e2108f37f9b2a0ab8fca5488233d1aef68f`（2026-12-04）。在 2026-11-28 公开维护头 `44142616aa4aeeb1332c1f4496ea502baf880a29`（2026-11-24 基线 `cc2adf8ef` 上消费的 [CodeWhale #172](https://github.com/Pinvou/CodeWhale/pull/172)/[#173](https://github.com/Pinvou/CodeWhale/pull/173)/[#174](https://github.com/Pinvou/CodeWhale/pull/174)/[#175](https://github.com/Pinvou/CodeWhale/pull/175)/[#177](https://github.com/Pinvou/CodeWhale/pull/177)/[#178](https://github.com/Pinvou/CodeWhale/pull/178)/[#180](https://github.com/Pinvou/CodeWhale/pull/180) 批次）之上新增 12 个带 DCO 签署的 fork 携带提交（Bing 搜索面硬化批次及其评审修复轮，登记见「T2 增补」节与 §3 表）；该批次的 CodeWhale 侧公开 PR 尚未发布，gitlink 处于过渡窗口（登记评审头领先公开维护头）。
-- 实测历史：上游 v0.9.12 `dcd4c200f` 之上 140 个提交，r1 `1fafee7e2` 之上 125 个；137 个带 DCO sign-off。未签名的提交仍为 #107 `f27672935`、#116 `e9a7f48da1` 与 #157 `687358f7e`（CodeWhale 仓 squash 合入未携带签署；父仓侧跟进提交带签署），2026-12-03 批与 2026-12-04 评审轮的 12 个提交全部带签署，未签名集合不变。保留已发布历史，不改写维护分支。
+- 当前 fork 线头与父仓 gitlink：`bb5e84523148258f99b07855f96ff051a1063d13`（2026-12-05）。在 2026-11-28 公开维护头 `44142616aa4aeeb1332c1f4496ea502baf880a29`（2026-11-24 基线 `cc2adf8ef` 上消费的 [CodeWhale #172](https://github.com/Pinvou/CodeWhale/pull/172)/[#173](https://github.com/Pinvou/CodeWhale/pull/173)/[#174](https://github.com/Pinvou/CodeWhale/pull/174)/[#175](https://github.com/Pinvou/CodeWhale/pull/175)/[#177](https://github.com/Pinvou/CodeWhale/pull/177)/[#178](https://github.com/Pinvou/CodeWhale/pull/178)/[#180](https://github.com/Pinvou/CodeWhale/pull/180) 批次）之上新增 13 个带 DCO 签署的 fork 携带提交（Bing 搜索面硬化批次及其评审修复轮，登记见「T2 增补」节与 §3 表）；该批次的 CodeWhale 侧公开 PR 尚未发布，gitlink 处于过渡窗口（登记评审头领先公开维护头）。
+- 实测历史：上游 v0.9.12 `dcd4c200f` 之上 141 个提交，r1 `1fafee7e2` 之上 126 个；138 个带 DCO sign-off。未签名的提交仍为 #107 `f27672935`、#116 `e9a7f48da1` 与 #157 `687358f7e`（CodeWhale 仓 squash 合入未携带签署；父仓侧跟进提交带签署），2026-12-03 批、2026-12-04 评审轮与 2026-12-05 跟进头的 13 个提交全部带签署，未签名集合不变。保留已发布历史，不改写维护分支。
 - 不可变 tag `pinvou-v0.9.12-r3` 仍在 `61cb769be5b33abc64f64da4272f5b39a8b6c1fd`；r1 仍在 `1fafee7e26b60a59457a43bce50c63aa2ad9dbaf`。公开门禁仍要求 gitlink 等于维护头并验证 r3 标签，未放宽任何条件。
-- 实测 drift：586 files, +152817/-54728，净增 98089；387 个独立 `forkguard_*` 行为名（登记下限仍为 64）。原生 Windows 证据仅适用于原记录的执行提交，不扩展为本次集成树已执行；当前父仓 CI 和最终集成树审核仍须独立确认。
+- 实测 drift：586 files, +153738/-54734，净增 99004；389 个独立 `forkguard_*` 行为名（登记下限仍为 64）。原生 Windows 证据仅适用于原记录的执行提交，不扩展为本次集成树已执行；当前父仓 CI 和最终集成树审核仍须独立确认。
 
 ### 2026-10-23 批次维护集成（#115/#116/#117）
 
@@ -135,6 +135,7 @@
 
 | Commit | 主题 | 说明 |
 |---|---|---|
+| `bb5e8452` | T2 修复 | round-3 评审跟进：相关性重试剪断锚从本 lane 起点改为尝试 deadline（`RETRY_YIELD_MARGIN` 把最后 50ms 让给链级 wrapper，真悬挂时已得答案与 `relevance_retry_failed` 收据保留，旧锚在 wrapper 计时之后必然剪空）；scrape lane 逐层改收 deadline，DDG 回退 Bing 腿不再用陈旧 elapsed 算术；新增链级钉 `forkguard_bing_retry_hang_stands_before_the_chain_wrapper`（登记为第 5 条 T2 指纹；突变实证：lane 剪断禁用 +5s 即红于 wrapper Timeout）；半角片假名 U+FF65-FF9F 计为 kana（Han+半角查询保持无市场通道且不进重试，市场与重试双侧钉）；CHANGELOG 措辞订正（每次搜索至多一次重试，非每通道一次）(本地批次) |
 | `0a950e210` | T2 修复 | round-2 收尾：未改善答案的相关性重试（悬挂切断、非 2xx、形状不符、空结果）以 tri-state `RelevanceRetryOutcome` 落独立 `relevance_retry_failed` 收据；ENVIRONMENTS.md 补大陆 edge 区域行为注记；round-2 评审文档收口 (本地批次) |
 | `45f0b485c` | T2 修复 | round-2 评审修复：`format=rss` 空体应答（大陆 edge 实测 200/content-length:0）不再 carry 进 HTML 通道——原形状把可应答的搜索静默答成缓存的"无结果"；回显剔除补引号/撇号实体形式并对 percent 拼写做大小写双 scrub；自制 percent 编码助手退役改用仓内 `urlencoding`（同 unreserved 集、同大写十六进制）；空体回退测试 born-red 实证 (本地批次) |
 | `c3ca3f037` | T2 修复 | round-1 评审余项：kana/hangul 查询不进国际索引重试（与 scrape_market 拒推 zh-CN 同理）；DDG 回退挑战错误补出口 remedies 提示；HTML 通道 `ensearch=1` 重试端到端钉 `forkguard_bing_html_channel_relevance_retry_records_receipt`（登记为第 4 条 T2 指纹）；RSS title/description 正则获得与 item/link 相同的属性容忍；500 状态回退测试更名如实（状态级非传输级）(本地批次) |
@@ -837,10 +838,10 @@ CodeWhale 侧公开 PR 尚未合入，gitlink 暂领先公开维护头，属既�
 方式合入，合入产生的新头不等于本评审头，因此本 PR 合并前还需一次把
 gitlink 重钉到合入后公开头的跟进提交（#482/#595 先例），过渡期不放宽任何
 门禁条件。fork-guard 重新登记评审头（`0a950e210`）与 v0.9.12 之上的
-census（140），并按同批配套纪律登记 4 条 T2 指纹钉 `web_search.rs` 的
-`forkguard_bing_*` 行为回归（round-1 的 3 条 + HTML 通道重试收据钉）；
+census（141），并按同批配套纪律登记 5 条 T2 指纹钉 `web_search.rs` 的
+`forkguard_bing_*` 行为回归（round-1 的 3 条 + HTML 通道重试收据钉 + 链级 wrapper 剪断钉）；
 维护基（`11cba403d`）、官方 v0.9.12 根（`dcd4c200`）与不可变 r1/r3 闭合
 保持为未变祖先，r3 tag 仍钉在其收口（`61cb769be`）。既有契约
 （`forkguard_api_provider_chain_tail_is_bing`、locale 参数逻辑、抓取 UA
 与 doctor 探针、DuckDuckGo 链）不变；gitlink 推进类提交不携带 app/cli
-源码改动，分支上既有的 3 个 app/cli 提交与本 gitlink 推进互不混入。
+源码改动，分支上既有的 app/cli 提交与本 gitlink 推进互不混入。

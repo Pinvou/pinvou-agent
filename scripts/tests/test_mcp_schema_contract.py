@@ -173,7 +173,10 @@ SMOKE = ROOT / "scripts" / "mcp-server-contract-smoke.py"
 # CHANGELOG, and docs/ENVIRONMENTS.md — no MCP/MFJS face moves, so the mirror
 # constants below keep their shipped-face pins unchanged and only this
 # gitlink pin re-blesses.
-_PINNED_CODEWHALE_GITLINK = "0a950e2108f37f9b2a0ab8fca5488233d1aef68f"
+# 2026-12-05: bb5e8452 is the round-3 follow-up head (retry cut anchored at
+# the attempt deadline + halfwidth-kana detection): still tools/web_* only,
+# so this pin re-blesses and the mirror constants stay.
+_PINNED_CODEWHALE_GITLINK = "bb5e84523148258f99b07855f96ff051a1063d13"
 PPTX_SERVER = ROOT / "pinvou3-app" / "resources" / "mcp-servers" / "pptx" / "server.py"
 
 
