@@ -182,7 +182,11 @@ def _run_locked(args, output, extension=None, extension_kind=None):
                     # A resumed process owns a fresh proxy capability. Refresh
                     # transport credentials without resetting the session/files.
                     if any((variant, repetition, case, turn) not in done for turn in range(len(prompts))):
-                        config = json.loads((home / "settings.json").read_text(encoding="utf-8"))
+                        settings_path = home / "settings.json"
+                        try:
+                            config = json.loads(settings_path.read_text(encoding="utf-8"))
+                        except json.JSONDecodeError as exc:
+                            raise ValueError(f"{settings_path}: unreadable isolated settings JSON: {exc}") from exc
                         config["advanced"]["saved_models"] = [profile]
                         config["advanced"]["active_model_id"] = args.model_id
                         config["advanced"]["custom_base_url"] = profile["base_url"]
@@ -208,7 +212,11 @@ def _run_locked(args, output, extension=None, extension_kind=None):
                 for turn, prompt in enumerate(prompts):
                     key = (variant, repetition, case, turn)
                     if key in done:
-                        prior = json.loads((root / f"response-{turn}.json").read_text(encoding="utf-8"))
+                        prior_path = root / f"response-{turn}.json"
+                        try:
+                            prior = json.loads(prior_path.read_text(encoding="utf-8"))
+                        except json.JSONDecodeError as exc:
+                            raise ValueError(f"{prior_path}: unreadable trial response JSON: {exc}") from exc
                         if prior.get("session_id"):
                             request["session_id"] = prior["session_id"]
                         continue
