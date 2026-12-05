@@ -91,6 +91,14 @@ def apply(rows, annotations, include_semantic_checks=False, archive_run_id=None)
         raise ValueError("adjudication note must carry exactly one run_id "
                          "(the run identity stamped on the receipts' manifest; use "
                          "--archive-run-id for the frozen in-tree archives)")
+    # 空串不是合法运行身份：单值集合检查拦不住它，而空串绑定的注会在下游
+    # 汇总的真值判断里静默关掉 run_mismatch 复核（round-5 评审 minor 9）。
+    if not next(iter(receipt_runs)):
+        raise ValueError("receipts carry an empty run_id; the run binding is the "
+                         "runner-minted uuid, not an empty placeholder")
+    if not next(iter(note_runs)):
+        raise ValueError("adjudication note carries an empty run_id; the run binding "
+                         "is the runner-minted uuid, not an empty placeholder")
     if note_runs != receipt_runs:
         raise ValueError(f"cross-run adjudication rejected: note run_id {next(iter(note_runs))!r} "
                          f"does not match receipt run_id {next(iter(receipt_runs))!r}")

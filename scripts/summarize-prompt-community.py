@@ -157,7 +157,13 @@ def input_plan_gaps(path, rows, turn_counts=None):
     gaps = {"missing": missing, "partial": partial, "unplanned": unplanned}
     declared_run = manifest.get("run_id")
     row_runs = {row.get("run_id") for row in rows}
-    if declared_run and row_runs != {declared_run}:
+    # 空串 run_id 不是"无绑定"（遗留档案行缺列才是 None）：真值判断会把
+    # 它静默关进跳过分支，配对聚合里它又伪装成合法单值身份（round-5 评审
+    # minor 9）。显式按 run_mismatch 处理，交给既有 gaps/strict 通道响亮失败。
+    if declared_run == "" or "" in row_runs:
+        gaps["run_mismatch"] = {"manifest": declared_run,
+                                "receipts": sorted(str(value) for value in row_runs)}
+    elif declared_run and row_runs != {declared_run}:
         gaps["run_mismatch"] = {"manifest": declared_run,
                                 "receipts": sorted(str(value) for value in row_runs)}
     gaps["complete"] = not (missing or partial or unplanned or gaps.get("run_mismatch"))

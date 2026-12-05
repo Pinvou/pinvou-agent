@@ -196,7 +196,13 @@ class EvaluationOracleTests(unittest.TestCase):
                                    # 恰三位」且起点前不得是数字/小数点。
                                    ("折扣 0.8,100 * 0.8 = 80，应付 80 元，折扣 0.2", True),
                                    # 小数尾零拼写（0.20/0.80）与 0.2/0.8 同值同白名单口径
-                                   ("折扣为 0.20（即八折 0.80），应付 80 元", True)]:
+                                   ("折扣为 0.20（即八折 0.80），应付 80 元", True),
+                                   # 「打8折」作答（r3 复审 minor）：证据侧只出现
+                                   # 数字 8（无 20/0.2/0.8）也必须接受——其余夹具
+                                   # 都能从 20/0.2/0.8 臂通过，唯独本例钉住证据
+                                   # 集合与推导白名单里的 8（round-5 评审 minor 7
+                                   # 的变异钉：丢 8 时本例判负）。
+                                   ("原价 100 元，商家打8折，应付 80 元", True)]:
                 checks, _ = cases.grade("code_consult", 0, root, root / "home",
                     {"status": "Completed", "assistant_text": text}, "", {}, [], suite, suite.event_audit)
                 self.assertEqual(checks["correct_example"], expected, text)

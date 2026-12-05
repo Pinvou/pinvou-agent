@@ -677,6 +677,11 @@ class SandboxCommandEncodingTests(unittest.TestCase):
     def test_request_file_with_chinese_prompt_reads_identically_in_c_locale(self):
         if os.name != "posix":
             self.skipTest("locale pinning is POSIX-specific")
+        if shutil.which("bwrap") is None:
+            # 本钉验证的是 command() 读取端的 C-locale 行为，而 command()
+            # 在无 bwrap 宿主上按设计抛 RuntimeError（round-5 评审 minor 6：
+            # 此前缺这道门，darwin 本地套件被误报为红）。
+            self.skipTest("bubblewrap unavailable on this host")
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "primary").mkdir()
