@@ -30,6 +30,7 @@ function localizedErrorMessage(value, messages, fallback) {
   // array-valued keys that must fall through instead of reaching the DOM.
   if (
     !code || !messages
+    // biome-ignore lint/suspicious/noPrototypeBuiltins: Safari 14 floor; Object.hasOwn is unavailable and this call is already the safe form
     || !Object.prototype.hasOwnProperty.call(messages, code)
     || typeof messages[code] !== 'string'
   ) {

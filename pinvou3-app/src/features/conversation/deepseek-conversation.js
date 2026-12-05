@@ -266,25 +266,6 @@ export function pairDeepSeekTimeline(events = [], options = {}) {
   return records.filter(record => record.startedAt && record.rawStatus.toLowerCase() !== 'send_error');
 }
 
-/**
- * 冷打开的两段读取(会话内容 / timing 时间线)一致性判定。
- *
- * 桌面先 load_session 再 get_session_timeline,Web 与原生代码页各自并行读
- * 两份数据;两读之间若正好保存了内容(编辑重发的替换落盘、追加保存),时间
- * 线记录的锚点/位置配对会命中旧内容快照——旧问答收到新轮次的 live 标记
- * (2026-11-26 review 冷读窗口)。两段读取各带读取时刻的 transcript
- * revision(load_session 回传 `transcript_revision` / 时间线读取后经
- * 版本核对命令取当时值——开源树无此命令,核对回路已退为单读),不一致即该对读取不构成一致
- * 的投影依据。任一侧缺 revision(旧缓存、读取失败)时按一致处理:守门只在
- * 两侧都能证明时生效,不因诊断数据缺席而丢配对。
- */
-export function timelineReadConsistent(snapshotRevision, readRevision) {
-  const snapshot = String(snapshotRevision || '');
-  const read = String(readRevision || '');
-  if (!snapshot || !read) return true;
-  return snapshot === read;
-}
-
 // Where a record's own turn sits in `userTurns`, or -1 when the record does
 // not name one. The frontend-synthesized `ui_turn_index` (the sender's bridge
 // stamps it on turns it witnessed) wins. A record without a usable one falls
@@ -323,7 +304,9 @@ function indexedTurnIndex(record, userTurns) {
 // linear fallback still pairs, so any NaN anchor must also disable the fast
 // path (round-4 m-8).
 function buildUserTurnAnchors(userTurns) {
-  const anchors = new Array(userTurns.length);
+  // The loop below assigns every index in order, so a plain literal grows to
+  // the same shape as the pre-allocated form.
+  const anchors = [];
   let sorted = true;
   let previous = -Infinity;
   for (let i = 0; i < userTurns.length; i += 1) {
