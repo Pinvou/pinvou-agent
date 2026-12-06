@@ -1302,7 +1302,12 @@ def load_retirement_ledger(root: Path) -> dict:
             raise ValueError(
                 f"invalid retirement ledger {path}: every entry needs a non-empty rule"
             )
-        counts = entry.get("last_counts", {})
+        if "last_counts" not in entry:
+            raise ValueError(
+                f"invalid retirement ledger {path}: {entry.get('rule')!r}: "
+                "missing last_counts (record the rule's last debt counts)"
+            )
+        counts = entry["last_counts"]
         if not isinstance(counts, dict) or not all(
             isinstance(key, str) and isinstance(value, int) for key, value in counts.items()
         ):

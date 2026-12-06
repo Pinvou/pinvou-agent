@@ -264,6 +264,41 @@ class ArchitectureGuardUnitTests(unittest.TestCase):
             )
             with self.assertRaises(ValueError):
                 guard.load_retirement_ledger(root)
+            path.write_text(
+                json.dumps({"schema_version": 1, "retirements": [{"rule": "r"}]})
+            )
+            with self.assertRaises(ValueError):
+                guard.load_retirement_ledger(root)
+
+    def test_malformed_ledger_fails_main_with_exit_2(self):
+        # The ValueError-to-exit-2 mapping is only exercised through main();
+        # assert it end to end so a refactor of the entry points cannot turn
+        # a corrupt ledger into a silent pass.
+        guard = self.guard
+        import contextlib
+        import io
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "scripts").mkdir()
+            (root / "scripts" / "architecture-baseline.json").write_text(
+                json.dumps({"schema_version": 1, "rules": {}, "rust_feature_cycles": []}),
+                encoding="utf-8",
+            )
+            (root / guard.DEFAULT_RETIREMENTS).write_text("{not json", encoding="utf-8")
+            argv = [
+                "architecture-guard.py",
+                "--root",
+                str(root),
+                "--baseline",
+                "scripts/architecture-baseline.json",
+            ]
+            with patch.object(sys, "argv", argv), contextlib.redirect_stderr(
+                io.StringIO()
+            ) as stderr:
+                code = guard.main()
+            self.assertEqual(2, code)
+            self.assertIn("invalid retirement ledger", stderr.getvalue())
 
     def test_moved_baseline_path_cannot_void_the_ratchet(self):
         # Round-5 review minor 2: the --base-ref lookup is keyed by the
@@ -1389,6 +1424,14 @@ class ArchitectureGuardRepositoryTests(unittest.TestCase):
             set(baseline["rules"]) - set(guard.RETIRED_DETECTION_RULES),
             "baseline rule keys drifted from the census",
         )
+
+    def test_checked_in_retirement_ledger_is_valid(self):
+        # The ledger seed ships so the documented registration path exists;
+        # keep it pinned to the loader's schema (the doc instructs registering
+        # retirements in this exact file).
+        guard = load_guard_module()
+        ledger = guard.load_retirement_ledger(REPO_ROOT)
+        self.assertEqual({"schema_version": 1, "retirements": []}, ledger)
 
 
 class ArchitectureGuardAliasScopeTests(unittest.TestCase):
