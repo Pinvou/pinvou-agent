@@ -86,6 +86,7 @@ async function waitForWithdrawInvoke(invokeCalls) {
 test('a dropped inside the zap withdraw window restores the text and says so', async () => {
   const state = {
     activeSessionId: 'A',
+    modeState: { mode: 'yolo' },
     composerDraft: '',
     draftEpoch: 0,
     queued: [],
@@ -159,6 +160,7 @@ test('a dropped inside the window with nothing restorable reports the lost varia
   // restored instead of claiming a restoration that did not happen.
   const state = {
     activeSessionId: 'A',
+    modeState: { mode: 'yolo' },
     composerDraft: '',
     draftEpoch: 0,
     queued: [],
@@ -216,7 +218,7 @@ test('a dropped inside the window with nothing restorable reports the lost varia
 test('a background-session drop restores its own draft and leaves the active session unchanged', async () => {
   const state = { activeSessionId: 'A', composerDraft: 'active draft', draftEpoch: 7,
     queued: [], busy: false, messages: [], chatItems: [], settings: { language: 'en' } };
-  const buffer = { composerDraft: 'background draft', queued: [{ id: 'q1', text: 'recover me',
+  const buffer = { composerDraft: 'background draft', modeState: { mode: 'yolo' }, queued: [{ id: 'q1', text: 'recover me',
     displayText: 'recover me', steered: true, steerId: 'st-bg', attachments: [] }],
     busy: true, messages: [], chatItems: [] };
   let releaseWithdraw;

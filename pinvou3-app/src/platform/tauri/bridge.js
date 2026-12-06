@@ -459,7 +459,7 @@ function authoritySyncBufferSnapshot(sid, buf) { return pinvouSharedtauriMain().
       imageUnsupported: "The current model does not support images. Switch to an image-capable model, or configure a vision model in model settings.",
       imageUnknown: "Image input capability of the current model is unknown. If it supports images, set image input to “Supports images” in model settings; you can also configure a vision model.",
       sessionModelStale: id => `The model selected for this conversation is no longer available (missing saved model: ${id}). Please pick a model again in this conversation.`,
-      turnAlreadyInProgress: "⚠️ This chat is already processing a turn. The duplicate send was not executed.",
+      sessionModeChanged: "The work mode changed or could not be confirmed. Check it and send again.", queuedMessageModeChanged: "The queued message was kept. Check the work mode, then use the lightning button on that message to send it.", turnAlreadyInProgress: "⚠️ This chat is already processing a turn. The duplicate send was not executed.",
       steerDropped: "Queued message was not delivered (turn interrupted); your text was restored to the input",
       steerFailedTimedOut: "Interrupt failed (engine did not answer in time); your text was restored to the input",
       steerFailedQueuedTimedOut: "Interrupt failed (engine did not answer in time); the message stayed queued and will be sent in order",
@@ -567,7 +567,7 @@ function authoritySyncBufferSnapshot(sid, buf) { return pinvouSharedtauriMain().
       imageUnsupported: "現在のモデルは画像に対応していません。画像対応モデルに切り替えるか、モデル設定でビジョンモデルを構成してください。",
       imageUnknown: "現在のモデルの画像入力能力は不明です。画像に対応している場合は、モデル設定で画像入力能力を「画像対応」に設定してください。ビジョンモデルを構成することもできます。",
       sessionModelStale: id => `この会話で選択したモデルの設定は無効になりました（見つからない設定: ${id}）。会話でモデルを選び直してください。`,
-      turnAlreadyInProgress: "⚠️ このチャットでは別のターンを処理中です。重複した送信は実行されませんでした。",
+      sessionModeChanged: "作業モードが変更されたか、確認できませんでした。確認して再送信してください。", queuedMessageModeChanged: "キューのメッセージは保持されました。作業モードを確認し、そのメッセージの稲妻ボタンで送信してください。", turnAlreadyInProgress: "⚠️ このチャットでは別のターンを処理中です。重複した送信は実行されませんでした。",
       steerDropped: "キューしたメッセージが未達（ターン中断）のため、内容は入力欄に復元しました",
       steerFailedTimedOut: "割り込みに失敗しました（エンジンが時間内に応答しませんでした）。内容は入力欄に復元しました",
       steerFailedQueuedTimedOut: "割り込みに失敗しました（エンジンが時間内に応答しませんでした）。内容はキューに残り、順に送信されます",
@@ -675,7 +675,7 @@ function authoritySyncBufferSnapshot(sid, buf) { return pinvouSharedtauriMain().
       imageUnsupported: "当前模型不支持图片。请切换到支持图片的模型，或在模型设置中配置视觉模型。",
       imageUnknown: "当前模型的图片输入能力未知。如果它支持图片，请在模型设置中将图片输入能力设为“支持图片”后重试；也可以配置视觉模型。",
       sessionModelStale: id => `当前会话选择的模型配置已失效（缺失配置：${id}），请在对话中重新选择模型。`,
-      turnAlreadyInProgress: "⚠️ 当前会话已有一轮正在处理，本次重复发送未执行。",
+      sessionModeChanged: "工作模式已变更或未能确认，请确认后重新发送。", queuedMessageModeChanged: "已保留排队消息。请确认工作模式，然后点击该消息上的闪电按钮发送。", turnAlreadyInProgress: "⚠️ 当前会话已有一轮正在处理，本次重复发送未执行。",
       steerDropped: "排队消息未送达（回合中断），内容已恢复到输入框",
       steerFailedTimedOut: "插队失败（引擎未及时响应），内容已恢复到输入框",
       steerFailedQueuedTimedOut: "插队失败（引擎未及时响应），内容保留在队列中，将按顺序发送",
@@ -967,6 +967,7 @@ function recordPinvouSceneForMessage(sid, pos, scene) { return pinvouSharedtauri
 
   const chatFeature = installBridgeFeature("chat", {
     state, invoke, TAURI,
+    refreshActiveMode: () => syncModeState().then(() => notify()),
     sessionStates, turnUsageDirty,
     personaPlaceholderTitles,
     renderMarkdown, safeConsoleInfo,
@@ -1211,7 +1212,7 @@ function recordPinvouSceneForMessage(sid, pos, scene) { return pinvouSharedtauri
   function applyAuthoritativeModeState(sid, st) {
     bumpModeStateEpoch(sid);
     runSyncOnSession(sid || state.activeSessionId, function () {
-      state.modeState = { mode: st.mode || "yolo", multiAgent: !!st.multi_agent };
+      state.modeState = { mode: st.mode ?? null, multiAgent: !!st.multi_agent };
     });
   }
 
@@ -2301,7 +2302,7 @@ function composePlanMarkdown(snapshots) { return pinvouSharedtauriMain().compose
       // Authoritative modeState read (exposed after review P1: main.jsx
       // pulls a fresh value when switching back from the code page to work,
       // so ChatView does not mount with a stale modeState)
-    syncModeState,
+    syncModeState: () => syncModeState().then(() => notify()),
       // Plan/YOLO
     acceptPlan,
     discardPlan,

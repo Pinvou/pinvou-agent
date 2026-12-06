@@ -228,6 +228,7 @@ sessionFactory({
     return function () {};
   },
   notify: () => { sessionNotifications += 1; },
+  currentDraftModeState: () => ({ mode: 'plan', multiAgent: false }),
   sessionStates,
   scheduledRunSessionOwners: { [deletedSessionId]: {} },
   personaPlaceholderTitles: { [deletedSessionId]: 'stale' },
@@ -250,6 +251,7 @@ assert.deepEqual(
   [{ id: 'kept-session' }],
 );
 assert.equal(sessionState.activeSessionId, null);
+assert.equal(sessionState.modeState.mode, 'plan', 'remote deletion of the active session must restore the desktop draft mode');
 assert.deepEqual(JSON.parse(JSON.stringify(sessionState.messages)), []);
 assert.equal(sessionStates[deletedSessionId], undefined);
 assert.equal(sessionState.compactingSessions[deletedSessionId], undefined,

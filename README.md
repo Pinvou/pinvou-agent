@@ -37,6 +37,10 @@ Use a local model for a fully private loop, connect any OpenAI-compatible endpoi
 
 Combine attachments, personal knowledge, specialist personas, Skills, MCP tools, and workflows to research, analyze, write, and deliver reusable files — not just another block of chat text.
 
+When you send a new message from the desktop Work composer, the app verifies the displayed mode against the session. If the app cannot read the session mode, the mode control shows **Mode unconfirmed**. If the mode changed before admission, check the refreshed mode and send again. Once admitted, the turn uses the verified mode even if the setting changes during preparation. The Code composer and editing or regenerating a previous turn use their existing send paths. By default, Work follow-ups wait in the queue while an edit, regeneration, or plan acceptance is in progress.
+
+Follow-ups sent before admission completes or composed in a different mode wait in the queue. The app withdraws pending checked follow-ups before submitting another turn. If an immediate follow-up fails, its message can return to the composer or remain queued. If the queue pauses on a mode change, check the mode and use the lightning button on that message to retry.
+
 ### 🎨 Design: from a prompt to an editable visual
 
 Create posters and data visualizations in natural language. Open the result in design mode, select elements directly, and adjust copy, fonts, colors, dimensions, and layout — or keep describing changes and let the agent iterate on the current design.
