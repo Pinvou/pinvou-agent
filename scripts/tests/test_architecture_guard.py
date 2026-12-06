@@ -11,6 +11,35 @@ from unittest.mock import patch
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SCRIPT_PATH = REPO_ROOT / "scripts" / "architecture-guard.py"
 
+# Every detection rule this scanner implements. The repository census test
+# locks both the scanner registry and the checked-in baseline to this list:
+# a wholesale rule removal (rule + its baseline entries in one change)
+# leaves no trace in either compare mode — plain compare only sees the
+# union of measured and baseline keys, and the ratchet anchors only rules
+# the target branch records, so a rule this branch itself added is
+# unanchored until it merges. Dropping a rule from the scanner, from the
+# baseline, or from both therefore has to edit this reviewed set, mirroring
+# a retirement (which removes the name here and from RETIRED_DETECTION_RULES
+# together with a ledger record).
+CENSUS_DETECTION_RULES = frozenset({
+    "common_platform_binaries",
+    "frontend_feature_imports_app",
+    "frontend_tauri_global_outside_platform",
+    "frontend_user_agent_platform_detection",
+    "rust_cli_reaches_past_pinvou3_lib",
+    "rust_crate_root_alias_ambiguous",
+    "rust_crate_root_glob_imports",
+    "rust_cyclic_feature_dependencies",
+    "rust_external_group_kill_spawn",
+    "rust_feature_depends_on_app",
+    "rust_module_path_ambiguous",
+    "rust_platform_depends_on_upper_layer",
+    "rust_platform_details_outside_adapter",
+    "rust_target_cfg_outside_adapter",
+    "rust_tauri_commands_outside_app",
+    "rust_tauri_handler_outside_app",
+})
+
 
 def load_guard_module():
     spec = importlib.util.spec_from_file_location("architecture_guard", SCRIPT_PATH)
@@ -1338,6 +1367,28 @@ class ArchitectureGuardRepositoryTests(unittest.TestCase):
         self.assertEqual(1, baseline["schema_version"])
         self.assertIn("rules", baseline)
         self.assertIn("rust_feature_cycles", baseline)
+
+    def test_detection_rule_census_locks_scanner_and_baseline(self):
+        guard = load_guard_module()
+        expected = set(CENSUS_DETECTION_RULES) - set(guard.RETIRED_DETECTION_RULES)
+        with tempfile.TemporaryDirectory() as directory:
+            empty = Path(directory)
+            census = {
+                **guard.scan_frontend(empty),
+                **guard.scan_rust(empty)[0],
+                **guard.scan_resources(empty),
+            }
+        self.assertEqual(
+            expected, set(census), "scanner rule registry drifted from the census"
+        )
+        baseline = json.loads(
+            (REPO_ROOT / "scripts/architecture-baseline.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(
+            expected,
+            set(baseline["rules"]) - set(guard.RETIRED_DETECTION_RULES),
+            "baseline rule keys drifted from the census",
+        )
 
 
 class ArchitectureGuardAliasScopeTests(unittest.TestCase):
