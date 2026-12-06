@@ -123,6 +123,29 @@ function openSocket() {
   });
 }
 
+// The relay journey stubs a configured local model so the journeys must not
+// depend on onboarding-specific navigation. The stub shapes anticipate the
+// closed tree whose later sync parts ship neither a served model list nor an
+// effective-config payload yet; this open tree already implements both
+// commands (app/commands/settings.rs), so re-derive the stubs from the live
+// commands once the sync completes. Forward-port note:
+// `default_model_ref` below is likewise forward-port-only. The fields the
+// exercised UI reads (models/active_model_id/requires_user_api_key/
+// credential_state/env_overrides plus the local preset/loopback
+// gate-avoidance semantics) match the live contract — for a keyless local
+// vLLM route the live command derives requires_user_api_key=false with
+// credential_state "missing", which suppresses the API-key gate twice over
+// (flag off + local-model exemption); if a future UI branch reads other
+// fields of these responses, complete the stubs from the real commands
+// first.
+const LOCAL_MODEL = {
+  id: 'webui-smoke-local',
+  name: 'WebUI smoke local',
+  preset: 'local_vllm',
+  model: 'webui-smoke-local',
+  base_url: 'http://127.0.0.1:8000/v1',
+};
+
 function minimalRpcResult(command, args = {}) {
   switch (command) {
     case 'get_settings':
@@ -130,7 +153,28 @@ function minimalRpcResult(command, args = {}) {
     case 'get_app_version':
       return 'webui-smoke-v2';
     case 'list_models':
-      return { models: [], active_model_id: null };
+      return {
+        models: [LOCAL_MODEL], active_model_id: LOCAL_MODEL.id,
+        default_model_ref: { source: 'LOCAL_CONFIG', saved_model_id: LOCAL_MODEL.id },
+      };
+    case 'get_effective_model_config':
+      // Shaped to the live wire format (EffectiveModelConfig): no id/name
+      // extras the live command never serializes (r3 review minor). The
+      // stub carries exactly the fields the exercised readers consume —
+      // providerLabelFrom (falls through to preset/model as it does
+      // against the live response), shouldShowApiKeyGate
+      // (requires_user_api_key + credential_state), and the SettingsView
+      // env_overrides reader (round-4 review comment fix: providerLabelFrom
+      // is not the only reader); the journeys also read the saved-model
+      // name/id off LOCAL_MODEL for list rendering. The live command
+      // additionally serializes
+      // api_key/has_secret/provider/provider_kind/vendor/endpoint_mode
+      // (no skip_serializing_if); omitting them is behavior-identical for
+      // every exercised read. "missing" is the truthful keyless-local
+      // state (r2 review minors).
+      return { model: LOCAL_MODEL.model, preset: LOCAL_MODEL.preset,
+               base_url: LOCAL_MODEL.base_url, requires_user_api_key: false,
+               credential_state: 'missing', env_overrides: [] };
     case 'get_backend_status':
       return { vllm_online: false, max_model_len: 32768 };
     case 'get_disabled_connectors':
@@ -177,7 +221,6 @@ function minimalRpcResult(command, args = {}) {
       }
       return { path: 'C:\\Users\\smoke', parent: 'C:\\Users', roots, entries: [] };
     }
-    case 'get_effective_model_config':
     case 'find_resumable_run':
     case 'get_active_persona':
     case 'get_session_model_id':

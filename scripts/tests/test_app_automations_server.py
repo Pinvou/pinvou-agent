@@ -55,7 +55,7 @@ spec.loader.exec_module(server)
 
 
 def _future_at(minutes=60):
-    at = datetime.datetime.now() + datetime.timedelta(minutes=minutes)
+    at = server.datetime.datetime.now() + datetime.timedelta(minutes=minutes)
     return at.strftime("%Y-%m-%dT%H:%M")
 
 
@@ -81,6 +81,95 @@ def _write_automation(directory, task_id, **overrides):
 
 class RruleValidationTests(unittest.TestCase):
     """B1-B5/B8: the product subset, normalization, and rejections."""
+
+    def setUp(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        class FixtureDateTime(datetime.datetime):
+            @classmethod
+            def now(cls):
+                return cls(2026, 1, 1, 12, 0)
+
+        # The validator and ordinary ONCE fixtures share one stable local
+        # clock; the production timezone resolver and DST policy stay active.
+        clock = SimpleNamespace(datetime=FixtureDateTime, timezone=datetime.timezone)
+        fixture = patch.object(server, "datetime", clock)
+        fixture.start()
+        self.addCleanup(fixture.stop)
+
+    @staticmethod
+    def _with_host_clock(host_now):
+        """Wire the host clock into the server module for one subtest.
+
+        r2 review M3: the previous shape patched `_future_at.__globals__`,
+        which `_future_at` never reads (it resolves `server.datetime.datetime`
+        through the setUp clock namespace), so HostDateTime.now was never
+        called and every subtest exercised the same non-boundary January
+        minute. Patching the namespace attribute is what actually feeds the
+        host clock through `server.datetime.datetime.now()`."""
+        from unittest.mock import patch
+
+        class HostDateTime(datetime.datetime):
+            @classmethod
+            def now(cls):
+                return host_now
+
+        return patch.object(server.datetime, "datetime", HostDateTime)
+
+    def _host_minutes(self, host_now):
+        from contextlib import ExitStack
+        from unittest.mock import patch
+
+        with ExitStack() as stack:
+            stack.enter_context(self._with_host_clock(host_now))
+            stack.enter_context(patch.dict(os.environ, {"TZ": "America/New_York"}))
+            future_at = _future_at()
+            return future_at, server.validate_rrule("FREQ=ONCE;AT=%s" % future_at)
+
+    def test_generated_boundary_minutes_are_refused_loudly(self):
+        # DST-boundary regression (tzdata-dependent): when the host clock's
+        # next hour lands in a spring-forward gap or a fall-back overlap, the
+        # generated ONCE minute must be refused with the DST diagnosis —
+        # accepting it would spool a record that deterministically poisons
+        # after the full wait (round-24 minor 2). Without the IANA database
+        # the check degrades by design, so the premise is only testable with
+        # tzdata present (the concrete motivation for installing it in CI).
+        import zoneinfo
+
+        try:
+            zoneinfo.ZoneInfo("America/New_York")
+        except zoneinfo.ZoneInfoNotFoundError:
+            self.skipTest("no IANA tz database on this host")
+        cases = [
+            (datetime.datetime(2026, 3, 8, 1, 30), "DST spring-forward gap"),
+            (datetime.datetime(2026, 11, 1, 0, 30), "DST fall-back overlap"),
+        ]
+        for host_now, diagnosis in cases:
+            with self.subTest(host_now=host_now):
+                future_at, (normalized, error) = self._host_minutes(host_now)
+                self.assertIsNone(normalized)
+                self.assertIn(diagnosis, error)
+                self.assertIn(future_at, error)
+
+    def test_boundary_adjacent_ordinary_minutes_stay_valid(self):
+        # The complements: ordinary ONCE minutes adjacent to either boundary
+        # (the last valid hour before the spring gap, a valid host hour after
+        # the fall overlap — on Nov 1 the +60min minute lands at 03:30 EST,
+        # since EDT ended at the 02:00 EDT -> 01:00 EST transition; round-4
+        # review comment fix) must keep validating unchanged while the host
+        # clock is wired through the same path.
+        import zoneinfo
+
+        try:
+            zoneinfo.ZoneInfo("America/New_York")
+        except zoneinfo.ZoneInfoNotFoundError:
+            self.skipTest("no IANA tz database on this host")
+        for host_now in (datetime.datetime(2026, 3, 8, 0, 30), datetime.datetime(2026, 11, 1, 2, 30)):
+            with self.subTest(host_now=host_now):
+                future_at, (normalized, error) = self._host_minutes(host_now)
+                self.assertIsNone(error)
+                self.assertEqual(normalized, "FREQ=ONCE;AT=%s" % future_at)
 
     def test_valid_product_shapes_pass_and_normalize(self):
         cases = [

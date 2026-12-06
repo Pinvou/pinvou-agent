@@ -124,7 +124,7 @@ jobs:
 
       - name: Set up zram and swap
         # Best effort: timeouts or failures only warn and never block (falls back to stock runner memory).
-        run: timeout --kill-after=15 240 sudo --preserve-env=GITHUB_ACTIONS,PINVOU3_CI_DISABLE_ZRAM bash "${{ github.workspace }}/scripts/ci-memory-setup.sh" || echo "::warning::ci-memory-setup did not finish; continuing with stock runner memory"
+        run: timeout --kill-after=15 240 sudo --preserve-env=GITHUB_ACTIONS,PINVOU3_CI_DISABLE_ZRAM,RUNNER_ENVIRONMENT bash "${{ github.workspace }}/scripts/ci-memory-setup.sh" || echo "::warning::ci-memory-setup did not finish; continuing with stock runner memory"
 
       - name: Validate commit messages
         run: |
@@ -135,12 +135,13 @@ jobs:
             # A ref creation reports the zero SHA as `before`, and a
             # force-push reports the previous head, which a fresh checkout
             # may no longer contain. Either way there is no usable old
-            # boundary: the validator's missing-base fallback sweeps the
-            # whole lineage and false-reds on pre-convention history. Skip
-            # instead — those commits reached main through pull requests,
-            # whose base..head lane validates format, and dco.yml enforces
-            # the sign-off trailers there. Sign-offs are never this job's
-            # concern.
+            # boundary, and on this full checkout (fetch-depth: 0) the
+            # validator's missing-base fallback walks the whole reachable
+            # lineage instead of the pushed range. Those commits reached
+            # main through pull requests, whose base..head lane validates
+            # format, and dco.yml enforces the sign-off trailers there;
+            # re-validating already-gated history is not this job's
+            # concern, so skip.
             if [ "$before" = "0000000000000000000000000000000000000000" ] || \
               ! git cat-file -e "$before^{commit}" 2>/dev/null; then
               echo "No usable push boundary (ref created or history rewritten); skipping commit-message range validation."
@@ -160,7 +161,7 @@ jobs:
 
       - name: Set up zram and swap
         # Best effort: timeouts or failures only warn and never block (falls back to stock runner memory).
-        run: timeout --kill-after=15 240 sudo --preserve-env=GITHUB_ACTIONS,PINVOU3_CI_DISABLE_ZRAM bash "${{ github.workspace }}/scripts/ci-memory-setup.sh" || echo "::warning::ci-memory-setup did not finish; continuing with stock runner memory"
+        run: timeout --kill-after=15 240 sudo --preserve-env=GITHUB_ACTIONS,PINVOU3_CI_DISABLE_ZRAM,RUNNER_ENVIRONMENT bash "${{ github.workspace }}/scripts/ci-memory-setup.sh" || echo "::warning::ci-memory-setup did not finish; continuing with stock runner memory"
 
       - name: Node.js
         uses: actions/setup-node@v7
@@ -219,7 +220,7 @@ jobs:
           fetch-depth: 0
       - name: Set up zram and swap
         # Best effort: timeouts or failures only warn and never block (falls back to stock runner memory).
-        run: timeout --kill-after=15 240 sudo --preserve-env=GITHUB_ACTIONS,PINVOU3_CI_DISABLE_ZRAM bash "${{ github.workspace }}/scripts/ci-memory-setup.sh" || echo "::warning::ci-memory-setup did not finish; continuing with stock runner memory"
+        run: timeout --kill-after=15 240 sudo --preserve-env=GITHUB_ACTIONS,PINVOU3_CI_DISABLE_ZRAM,RUNNER_ENVIRONMENT bash "${{ github.workspace }}/scripts/ci-memory-setup.sh" || echo "::warning::ci-memory-setup did not finish; continuing with stock runner memory"
       - uses: dorny/paths-filter@v4
         id: filter
         with:
@@ -230,6 +231,9 @@ jobs:
               - '**/Cargo.toml'
               - '**/Cargo.lock'
               - '**/build.rs'
+              # Shared Linux memory preparation must reach real dependency
+              # installation and compilation when edited on its own.
+              - 'scripts/ci-memory-setup.sh'
               - 'scripts/ci-libpipewire-build.sh'
               - 'CodeWhale'
               - '.gitmodules'
@@ -247,6 +251,7 @@ jobs:
             # isolated leaf-feature boundaries are explicitly low risk; changes
             # to their registration or app command surface still run full tests.
             rust_full:
+              - 'scripts/ci-memory-setup.sh'
               # Round-1 fix wave (PR #715 review): the loong64 cross-pipeline
               # scripts are build inputs of the rust legs — the pr-check
               # rust-loongarch64-check leg executes the toolchain/sysroot
@@ -266,11 +271,25 @@ jobs:
               - '.gitmodules'
               - 'CodeWhale'
               - 'pinvou3-app/src-tauri/rust-toolchain.toml'
+              # Round-1518 review: this guard script is executed by the
+              # rust-test leg, so a change confined to it must run that leg —
+              # without this entry the guard is never exercised on the
+              # PR/MQ paths (same class as scripts/ci-libpipewire-build.sh
+              # below; the push leg is compile-only and never runs the guard
+              # regardless of path filters).
+              - 'scripts/test-registry-guard.py'
+              # Note (round-4 review): the guard's behavior regression suite
+              # (scripts/tests/test_registry_guard) is deliberately NOT routed
+              # here — rust-test never executes that unittest module
+              # (fast-gate's unconditional `unittest discover` does), so a
+              # route would re-trigger this leg's full compile for no
+              # behavioral delta.
               - 'pinvou3-app/src-tauri/**/*.rs'
               - '!pinvou3-app/src-tauri/src/features/feedback/**'
               - '!pinvou3-app/src-tauri/src/features/personas/**'
               - '!pinvou3-app/src-tauri/src/features/pet/**'
             cli_rust:
+              - 'scripts/ci-memory-setup.sh'
               - 'pinvou-cli/**/*.rs'
               - 'pinvou-cli/**/Cargo.toml'
               - 'pinvou-cli/**/Cargo.lock'
@@ -372,6 +391,10 @@ jobs:
               # PR skips the job that aligns to it.
               - 'pinvou-knowledge/rust-toolchain.toml'
               - 'pinvou-knowledge/deploy/**'
+              # knowledge-rust also executes scripts/ci-memory-setup.sh; a
+              # script-only PR must re-run the leg that runs it (same gap
+              # class the rust_code/rust_full/cli_rust entries above cover).
+              - 'scripts/ci-memory-setup.sh'
               - '.github/workflows/pr-check.yml'
             knowledge_dependencies:
               - 'scripts/guard-webpki-roots-exception.py'
@@ -391,6 +414,9 @@ jobs:
               - 'scripts/ci-build-linux-loongarch64.sh'
               - 'scripts/ci-loongarch64-toolchain.sh'
               - 'scripts/ci-loongarch64-sysroot.sh'
+              # release-contract-test also executes scripts/ci-memory-setup.sh;
+              # a script-only PR must re-run the leg that runs it.
+              - 'scripts/ci-memory-setup.sh'
               - 'VERSION'
               - 'scripts/sync-version.mjs'
               - 'scripts/check-linux-glibc-floor.sh'
@@ -459,6 +485,9 @@ jobs:
             frontend:
               - 'pinvou3-app/src/**'
               - 'pinvou3-app/tests/**'
+              # frontend-test 也执行 scripts/ci-memory-setup.sh；script-only
+              # PR 须重跑执行它的 leg。
+              - 'scripts/ci-memory-setup.sh'
               # readme_connector_claims.test.js 读仓库根 README*.md 做连接器
               # 宣示锚定;不列出则 README-only PR 静默跳过该 node 门禁
               # (test_ci_gate_policy 锁定此路由)。
@@ -558,6 +587,9 @@ jobs:
               - '.github/workflows/pr-check.yml'
             relay:
               - 'remote-control-relay/**'
+              # relay-test also executes scripts/ci-memory-setup.sh; a
+              # script-only PR must re-run the leg that runs it.
+              - 'scripts/ci-memory-setup.sh'
               - '.github/workflows/pr-check.yml'
             acp_runtime:
               - 'pinvou3-app/run-dev.sh'
@@ -635,7 +667,7 @@ jobs:
 
       - name: Set up zram and swap
         # Best effort: timeouts or failures only warn and never block (falls back to stock runner memory).
-        run: timeout --kill-after=15 240 sudo --preserve-env=GITHUB_ACTIONS,PINVOU3_CI_DISABLE_ZRAM bash "${{ github.workspace }}/scripts/ci-memory-setup.sh" || echo "::warning::ci-memory-setup did not finish; continuing with stock runner memory"
+        run: timeout --kill-after=15 240 sudo --preserve-env=GITHUB_ACTIONS,PINVOU3_CI_DISABLE_ZRAM,RUNNER_ENVIRONMENT bash "${{ github.workspace }}/scripts/ci-memory-setup.sh" || echo "::warning::ci-memory-setup did not finish; continuing with stock runner memory"
 
       # The workflow's own gate: YAML structure, expression typos, matrix/
       # runner labels, and cron syntax fail here before reaching a runner,
@@ -658,6 +690,12 @@ jobs:
           base_ref="${{ github.event_name == 'merge_group' && github.event.merge_group.base_ref || github.base_ref }}"
           base_ref="${base_ref#refs/heads/}"
           python3 scripts/architecture-guard.py --base-ref "origin/$base_ref"
+
+      - name: 文档锚点门禁
+        # 文档里的「某文件的某符号」引用必须指得到真东西，并且不许把行号写回去。
+        # 行号漂掉之后不会有任何东西报错——读者点过去看到一行不相干的代码，只会
+        # 以为自己读错了。这道门禁就是那个「会报错的东西」。
+        run: python3 scripts/check-doc-anchors.py
 
       - name: 公开底座 gitlink 可达性
         # Fail closed: the gitlink must equal the public maintenance head,
@@ -709,7 +747,13 @@ jobs:
           fi
 
       - name: Gate policy test suite (scripts/tests)
-        run: python3 -m unittest discover -s scripts/tests -p 'test_*.py'
+        run: |
+          # The DST-boundary tests in test_app_automations_server skip
+          # silently without an IANA database; assert tzdata presence so a
+          # runner image that drops it turns this gate red instead of
+          # skipping green (round-3 review minor).
+          test -r /usr/share/zoneinfo/America/New_York
+          python3 -m unittest discover -s scripts/tests -p 'test_*.py'
 
       - name: Evaluation namespace isolation controls (no model calls)
         env:
@@ -756,7 +800,7 @@ jobs:
 
       - name: Set up zram and swap
         # Best effort: timeouts or failures only warn and never block (falls back to stock runner memory).
-        run: timeout --kill-after=15 240 sudo --preserve-env=GITHUB_ACTIONS,PINVOU3_CI_DISABLE_ZRAM bash "${{ github.workspace }}/scripts/ci-memory-setup.sh" || echo "::warning::ci-memory-setup did not finish; continuing with stock runner memory"
+        run: timeout --kill-after=15 240 sudo --preserve-env=GITHUB_ACTIONS,PINVOU3_CI_DISABLE_ZRAM,RUNNER_ENVIRONMENT bash "${{ github.workspace }}/scripts/ci-memory-setup.sh" || echo "::warning::ci-memory-setup did not finish; continuing with stock runner memory"
 
       - uses: actions/setup-node@v7
         with:
@@ -866,7 +910,7 @@ jobs:
 
       - name: Set up zram and swap
         # Best effort: timeouts or failures only warn and never block (falls back to stock runner memory).
-        run: timeout --kill-after=15 240 sudo --preserve-env=GITHUB_ACTIONS,PINVOU3_CI_DISABLE_ZRAM bash "${{ github.workspace }}/scripts/ci-memory-setup.sh" || echo "::warning::ci-memory-setup did not finish; continuing with stock runner memory"
+        run: timeout --kill-after=15 240 sudo --preserve-env=GITHUB_ACTIONS,PINVOU3_CI_DISABLE_ZRAM,RUNNER_ENVIRONMENT bash "${{ github.workspace }}/scripts/ci-memory-setup.sh" || echo "::warning::ci-memory-setup did not finish; continuing with stock runner memory"
 
       - uses: actions/setup-node@v7
         with:
@@ -894,7 +938,7 @@ jobs:
 
       - name: Set up zram and swap
         # Best effort: timeouts or failures only warn and never block (falls back to stock runner memory).
-        run: timeout --kill-after=15 240 sudo --preserve-env=GITHUB_ACTIONS,PINVOU3_CI_DISABLE_ZRAM bash "${{ github.workspace }}/scripts/ci-memory-setup.sh" || echo "::warning::ci-memory-setup did not finish; continuing with stock runner memory"
+        run: timeout --kill-after=15 240 sudo --preserve-env=GITHUB_ACTIONS,PINVOU3_CI_DISABLE_ZRAM,RUNNER_ENVIRONMENT bash "${{ github.workspace }}/scripts/ci-memory-setup.sh" || echo "::warning::ci-memory-setup did not finish; continuing with stock runner memory"
 
       - uses: actions/setup-node@v7
         with:
@@ -968,7 +1012,7 @@ jobs:
 
       - name: Set up zram and swap
         # Best effort: timeouts or failures only warn and never block (falls back to stock runner memory).
-        run: timeout --kill-after=15 240 sudo --preserve-env=GITHUB_ACTIONS,PINVOU3_CI_DISABLE_ZRAM bash "${{ github.workspace }}/scripts/ci-memory-setup.sh" || echo "::warning::ci-memory-setup did not finish; continuing with stock runner memory"
+        run: timeout --kill-after=15 240 sudo --preserve-env=GITHUB_ACTIONS,PINVOU3_CI_DISABLE_ZRAM,RUNNER_ENVIRONMENT bash "${{ github.workspace }}/scripts/ci-memory-setup.sh" || echo "::warning::ci-memory-setup did not finish; continuing with stock runner memory"
 
       - name: Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -1131,7 +1175,7 @@ jobs:
 
       - name: Set up zram and swap
         # Best effort: timeouts or failures only warn and never block (falls back to stock runner memory).
-        run: timeout --kill-after=15 240 sudo --preserve-env=GITHUB_ACTIONS,PINVOU3_CI_DISABLE_ZRAM bash "${{ github.workspace }}/scripts/ci-memory-setup.sh" || echo "::warning::ci-memory-setup did not finish; continuing with stock runner memory"
+        run: timeout --kill-after=15 240 sudo --preserve-env=GITHUB_ACTIONS,PINVOU3_CI_DISABLE_ZRAM,RUNNER_ENVIRONMENT bash "${{ github.workspace }}/scripts/ci-memory-setup.sh" || echo "::warning::ci-memory-setup did not finish; continuing with stock runner memory"
 
       - name: 初始化公共底座 submodule
         run: git submodule update --init --recursive -- CodeWhale
@@ -1333,6 +1377,14 @@ jobs:
       # rustc,codegen 仍会溢出。必须用 ${{ github.workspace }} 绝对路径(Cargo 按
       # 进程 cwd 解析 RUSTC_WRAPPER 相对路径会双拼成不存在的路径)。
       RUSTC_WRAPPER: ${{ github.workspace }}/pinvou3-app/src-tauri/scripts/rustc-stack-wrapper
+      # 测试线程栈与生产形状对齐:lib.rs 的 GUI async runtime 显式
+      # thread_stack_size(16 MiB)(勿优化回默认),libtest 测试线程默认 2 MiB。
+      # 底座 cc2adf8(2026-11 批次)后,真实引擎 spawn 组合 future 在 2 MiB
+      # 测试线程上栈溢出(multiagent_regression_tests::
+      # code_session_real_spawn_refresh... CI 实证,本地 arm64/x86_64 双复现;
+      # RUST_MIN_STACK=16 MiB 即过)——生产 worker 本就在 16 MiB 上运行同一
+      # future,测试对齐生产形状,并非放宽门禁;超过 16 MiB 的真回归仍会红。
+      RUST_MIN_STACK: 16777216
       # codewhale-tui 恢复依赖级 O2 后,test binary 变大,link 阶段在 ubuntu 16GB
       # runner 上内存峰值越线被 SIGTERM(merge_group run 实证,exit 143)。
       # 实测(CI 对照):thin LTO + lld 能 Finished + 全量通过;
@@ -1392,7 +1444,7 @@ jobs:
 
       - name: Set up zram and swap
         # Best effort: timeouts or failures only warn and never block (falls back to stock runner memory).
-        run: timeout --kill-after=15 240 sudo --preserve-env=GITHUB_ACTIONS,PINVOU3_CI_DISABLE_ZRAM bash "${{ github.workspace }}/scripts/ci-memory-setup.sh" || echo "::warning::ci-memory-setup did not finish; continuing with stock runner memory"
+        run: timeout --kill-after=15 240 sudo --preserve-env=GITHUB_ACTIONS,PINVOU3_CI_DISABLE_ZRAM,RUNNER_ENVIRONMENT bash "${{ github.workspace }}/scripts/ci-memory-setup.sh" || echo "::warning::ci-memory-setup did not finish; continuing with stock runner memory"
 
       - name: 初始化公共底座 submodule
         run: git submodule update --init --recursive -- CodeWhale
@@ -1647,7 +1699,7 @@ jobs:
       # enforced by the gate policy).
       - name: Set up zram and swap
         # Best effort: timeouts or failures only warn and never block (falls back to stock runner memory).
-        run: timeout --kill-after=15 240 sudo --preserve-env=GITHUB_ACTIONS,PINVOU3_CI_DISABLE_ZRAM bash "${{ github.workspace }}/scripts/ci-memory-setup.sh" || echo "::warning::ci-memory-setup did not finish; continuing with stock runner memory"
+        run: timeout --kill-after=15 240 sudo --preserve-env=GITHUB_ACTIONS,PINVOU3_CI_DISABLE_ZRAM,RUNNER_ENVIRONMENT bash "${{ github.workspace }}/scripts/ci-memory-setup.sh" || echo "::warning::ci-memory-setup did not finish; continuing with stock runner memory"
 
       - name: Init CodeWhale submodule
         run: git submodule update --init --recursive -- CodeWhale
@@ -1667,12 +1719,17 @@ jobs:
           # and appindicator (tray) must be kept.
           # pipewire/drm/gbm/egl are the computer_use capture-backends headers the
           # webkit-dev chain does not pull in.
-          sudo apt-get install -y --no-install-recommends \
+          # libclang-dev: libspa-sys uses bindgen at build time — install its
+          # shared library explicitly rather than relying on the runner image.
+          # Named-zone DST contracts need tzdata even when the runner defaults
+          # to UTC; chrono otherwise falls back to UTC for a missing zone file.
+          sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
             libwebkit2gtk-4.1-dev \
             libssl-dev \
             libayatana-appindicator3-dev \
-            build-essential pkg-config cmake \
+            build-essential pkg-config cmake libclang-dev tzdata \
             libpipewire-0.3-dev libdrm-dev libgbm-dev libegl-dev
+          test -r /usr/share/zoneinfo/America/New_York
           # Keep this package list byte-identical with the cli-lint job's
           # setup block below (round-45 review: the two blocks are copies;
           # an entry that goes stale in one hides which are load-bearing).
@@ -1828,7 +1885,7 @@ jobs:
 
       - name: Set up zram and swap
         # Best effort: timeouts or failures only warn and never block (falls back to stock runner memory).
-        run: timeout --kill-after=15 240 sudo --preserve-env=GITHUB_ACTIONS,PINVOU3_CI_DISABLE_ZRAM bash "${{ github.workspace }}/scripts/ci-memory-setup.sh" || echo "::warning::ci-memory-setup did not finish; continuing with stock runner memory"
+        run: timeout --kill-after=15 240 sudo --preserve-env=GITHUB_ACTIONS,PINVOU3_CI_DISABLE_ZRAM,RUNNER_ENVIRONMENT bash "${{ github.workspace }}/scripts/ci-memory-setup.sh" || echo "::warning::ci-memory-setup did not finish; continuing with stock runner memory"
 
       - name: Init CodeWhale submodule
         run: git submodule update --init --recursive -- CodeWhale
@@ -1846,12 +1903,16 @@ jobs:
           # input path is pure-Rust x11rb and needs no C XTest/XInput headers); librsvg2-dev
           # is not needed for the build; libssl-dev (openssl-sys is not vendored)
           # and appindicator (tray) must be kept.
-          sudo apt-get install -y --no-install-recommends \
+          # libclang-dev: libspa-sys uses bindgen at build time — install its
+          # shared library explicitly rather than relying on the runner image.
+          # Keep named-zone data available for the matching CLI test contract.
+          sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
             libwebkit2gtk-4.1-dev \
             libssl-dev \
             libayatana-appindicator3-dev \
-            build-essential pkg-config cmake \
+            build-essential pkg-config cmake libclang-dev tzdata \
             libpipewire-0.3-dev libdrm-dev libgbm-dev libegl-dev
+          test -r /usr/share/zoneinfo/America/New_York
           # Reduce footprint at the source: orphan dependencies, apt cache packages, and index lists do not stay on the build disk.
           sudo apt-get autoremove -y --purge
           sudo apt-get clean
@@ -1997,6 +2058,11 @@ jobs:
       # client、到不了 server 派生的 rustc,codegen 仍会溢出。必须用
       # ${{ github.workspace }} 绝对路径(避免按 cwd 双拼解析)。
       RUSTC_WRAPPER: ${{ github.workspace }}/pinvou3-app/src-tauri/scripts/rustc-stack-wrapper.exe
+      # 测试线程栈与生产形状对齐(同 linux rust-test 腿):生产 runtime 显式
+      # thread_stack_size(16 MiB);底座 cc2adf8(2026-11 批次)后真实引擎
+      # spawn 组合 future 在 libtest 默认 2 MiB 测试线程上栈溢出。RUST_MIN_STACK
+      # 由 libtest 读取、只作用于测试线程,超过 16 MiB 的真回归仍会红。
+      RUST_MIN_STACK: 16777216
       # 2026-10 stable 1.99: the cold `cargo test --lib --no-run` OOM'd the
       # 16 GB hosted runner in the final test-binary link (730 dep crates
       # compile in ~25 minutes, then the link pagefile-thrashes silently for
@@ -2645,6 +2711,12 @@ jobs:
       # Must use the ${{ github.workspace }} absolute path so Cargo does not double-join
       # the per-process cwd when resolving it.
       RUSTC_WRAPPER: ${{ github.workspace }}/pinvou3-app/src-tauri/scripts/rustc-stack-wrapper
+      # r2 review minor: parity with rust-test/windows-rust-test — the
+      # push-only full `cargo test --lib` runs the same multiagent spawn
+      # futures whose libtest threads overflow the 2 MiB default on Linux
+      # and Windows; pin the 16 MiB shape here too so the native macOS
+      # regression leg cannot be the first place a stack-shape change shows.
+      RUST_MIN_STACK: 16777216
       # Same as mac-build / release-packages: pin the declared minimum so the
       # folded push legs compile against the same deployment target the
       # release artifacts do.
@@ -2871,6 +2943,33 @@ jobs:
           cargo test --lib --features benchmark-hooks --locked computer_use -- --test-threads=1 2>&1 | tee /tmp/macos_computer_use.log
           grep -qE 'running [1-9][0-9]* tests?' /tmp/macos_computer_use.log || {
             echo "FAIL: the computer_use filter matched 0 tests (silent no-op guard)" >&2
+            exit 1
+          }
+
+      # The affected scheduled-creation regression previously ran only
+      # after merge. The exact non-UTF-8 spool-name premise is unconstructible
+      # on macOS (APFS rejects such names at the syscall layer with EILSEQ;
+      # #819), so that regression is Linux-only by construction: the Linux
+      # rust-test leg runs it on every PR and the test-registry guard pins it
+      # against renames and re-gating. This step instead exercises the
+      # closest macOS-runnable sibling of the same starvation surface — spool
+      # directory entries that cannot become records (vanished ghosts,
+      # dangling symlinks) must be answered terminally without starving
+      # tracked requests — before main can inherit a filesystem-specific
+      # failure; a zero-match filter is a hard failure.
+      - name: macOS scheduled spool entry-handling regression
+        if: ${{ github.event_name == 'pull_request' }}
+        env:
+          CARGO_PROFILE_DEV_LTO: "thin"
+          RUSTFLAGS: ${{ steps.mac_lld_probe.outputs.flags }}
+        run: |
+          set -euo pipefail
+          cd pinvou3-app/src-tauri
+          cargo test --lib --features benchmark-hooks --locked \
+            features::scheduled::tasks::creation_requests::tests::vanished_ghost_skipped_and_dangling_link_answered_terminally \
+            -- --exact --test-threads=1 2>&1 | tee /tmp/macos_scheduled_spool.log
+          grep -qF 'test result: ok. 1 passed; 0 failed;' /tmp/macos_scheduled_spool.log || {
+            echo "FAIL: the scheduled spool regression did not run exactly once" >&2
             exit 1
           }
 
@@ -3433,7 +3532,7 @@ jobs:
       # non-fatal; only the wrapper structure is enforced by the gate policy.
       - name: Set up zram and swap
         # Best effort: timeouts or failures only warn and never block (falls back to stock runner memory).
-        run: timeout --kill-after=15 240 sudo --preserve-env=GITHUB_ACTIONS,PINVOU3_CI_DISABLE_ZRAM bash "${{ github.workspace }}/scripts/ci-memory-setup.sh" || echo "::warning::ci-memory-setup did not finish; continuing with stock runner memory"
+        run: timeout --kill-after=15 240 sudo --preserve-env=GITHUB_ACTIONS,PINVOU3_CI_DISABLE_ZRAM,RUNNER_ENVIRONMENT bash "${{ github.workspace }}/scripts/ci-memory-setup.sh" || echo "::warning::ci-memory-setup did not finish; continuing with stock runner memory"
 
       - name: Init CodeWhale submodule
         run: git submodule update --init --recursive -- CodeWhale
@@ -3617,7 +3716,7 @@ jobs:
 
       - name: Set up zram and swap
         # Best effort: timeouts or failures only warn and never block (falls back to stock runner memory).
-        run: timeout --kill-after=15 240 sudo --preserve-env=GITHUB_ACTIONS,PINVOU3_CI_DISABLE_ZRAM bash "${{ github.workspace }}/scripts/ci-memory-setup.sh" || echo "::warning::ci-memory-setup did not finish; continuing with stock runner memory"
+        run: timeout --kill-after=15 240 sudo --preserve-env=GITHUB_ACTIONS,PINVOU3_CI_DISABLE_ZRAM,RUNNER_ENVIRONMENT bash "${{ github.workspace }}/scripts/ci-memory-setup.sh" || echo "::warning::ci-memory-setup did not finish; continuing with stock runner memory"
 
       - name: 汇总所有适用检查
         env:

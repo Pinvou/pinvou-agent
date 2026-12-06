@@ -2941,7 +2941,8 @@ class CiGatePolicyTests(unittest.TestCase):
             rust_test,
         )
         self.assertIn(
-            'sudo --preserve-env=GITHUB_ACTIONS,PINVOU3_CI_DISABLE_ZRAM bash'
+            'sudo --preserve-env=GITHUB_ACTIONS,PINVOU3_CI_DISABLE_ZRAM,'
+            'RUNNER_ENVIRONMENT bash'
             ' "${{ github.workspace }}/scripts/ci-memory-setup.sh"',
             rust_test,
         )
@@ -2992,12 +2993,14 @@ class CiGatePolicyTests(unittest.TestCase):
             # identical structure at every call site.
             self.assertIn(
                 "run: timeout --kill-after=15 240 sudo"
-                " --preserve-env=GITHUB_ACTIONS,PINVOU3_CI_DISABLE_ZRAM bash"
+                " --preserve-env=GITHUB_ACTIONS,PINVOU3_CI_DISABLE_ZRAM,"
+                "RUNNER_ENVIRONMENT bash"
                 ' "${{ github.workspace }}/scripts/ci-memory-setup.sh"',
                 job,
                 f"ubuntu job '{job_name}' must hard-cap ci-memory-setup with"
                 " 'timeout --kill-after=15 240' (userspace hang backstop) and"
-                " pass GITHUB_ACTIONS and PINVOU3_CI_DISABLE_ZRAM through sudo",
+                " pass GITHUB_ACTIONS, PINVOU3_CI_DISABLE_ZRAM and"
+                " RUNNER_ENVIRONMENT through sudo",
             )
             self.assertIn(
                 '|| echo "::warning::ci-memory-setup',
@@ -3005,6 +3008,109 @@ class CiGatePolicyTests(unittest.TestCase):
                 f"ubuntu job '{job_name}' must keep ci-memory-setup non-fatal"
                 " (degrade to stock runner memory with a ::warning)",
             )
+
+    def test_d9_merged_shared_gates_are_load_bearing(self):
+        # 2026-12-01 closed-side sync merge (D9 shard): the shared hardening
+        # points merged into pr-check.yml must stay wired. Each assertion
+        # pins one merged point: routing (script-only PRs must reach the legs
+        # that execute them), test-thread stack shape, CLI apt build inputs,
+        # the document-anchor gate, and the PR-time macOS scheduled spool
+        # regression. Written against the open workflow's merged shape.
+        changes = _changes_block(self.pr_workflow)
+        # (1) scripts/ci-memory-setup.sh is executed by seven filter groups'
+        # legs; a script-only edit must route to every leg that runs it
+        # (r2 review minor: the round-1 fixwave legs were unpinned, so
+        # deleting any routing entry stayed green).
+        for group in ("rust_code", "rust_full", "cli_rust", "knowledge_rust",
+                      "release_contract", "frontend", "relay"):
+            self.assertIn(
+                "scripts/ci-memory-setup.sh",
+                _dorny_filter_group(changes, group),
+                f"the {group} filter must route scripts/ci-memory-setup.sh",
+            )
+        # (2) the lockfile registry guard is executed by the rust-test leg, so
+        # the script itself routes to rust_full; its behavior regression suite
+        # is NOT routed — rust-test never executes that unittest module
+        # (fast-gate's unconditional `unittest discover` does), and a route
+        # would re-trigger this leg's full compile for no behavioral delta
+        # (round-4 review). r2 review minor: also pin the guard step's
+        # PRESENCE in the rust-test job — nothing else fails if the step is
+        # deleted.
+        rust_full_filter = _dorny_filter_group(changes, "rust_full")
+        self.assertIn("scripts/test-registry-guard.py", rust_full_filter)
+        # Round-6 review m-8: the suite file is fast-gate-only — keep it out
+        # of EVERY route group, not just rust_full (a sneak into another leg
+        # would re-run a full compile for no behavioral delta).
+        route_groups = re.findall(r"\n            (\S+):\n", changes)
+        self.assertTrue(route_groups, "changes filter groups not found")
+        for group in route_groups:
+            self.assertNotIn(
+                "scripts/tests/test_registry_guard.py",
+                _dorny_filter_group(changes, group),
+                f"the suite file is fast-gate-only; routing it into {group} "
+                "re-runs that leg for nothing",
+            )
+        self.assertIn(
+            "python3 scripts/test-registry-guard.py",
+            _extract_job_block(self.pr_workflow, "rust-test"),
+            "the rust-test job must keep running the registry guard step",
+        )
+        # (3) fast-gate runs the document-anchor gate against the wired
+        # script (a stale doc anchor must fail the gate, not rot silently).
+        fast_gate_block = _extract_job_block(self.pr_workflow, "fast-gate")
+        anchors_step = _step_named(fast_gate_block, "文档锚点门禁")
+        self.assertIn("python3 scripts/check-doc-anchors.py", anchors_step)
+        self.assertTrue(
+            (ROOT / "scripts" / "check-doc-anchors.py").is_file(),
+            "the wired document-anchor gate script must exist",
+        )
+        # (4)/(5) test threads match the production 16 MiB stack shape on
+        # every native regression leg (libtest defaults to 2 MiB; engine
+        # spawn combined futures overflow it post cc2adf8) — r2 review
+        # minor added the macOS push leg to the pair.
+        for job in ("rust-test", "windows-rust-test", "macos-rust-check"):
+            self.assertIn(
+                "RUST_MIN_STACK: 16777216",
+                _extract_job_block(self.pr_workflow, job),
+                f"the {job} job must pin the 16 MiB test-thread stack",
+            )
+        # (6) the Linux CLI legs install libclang-dev (libspa-sys bindgen
+        # build input) and tzdata (named-zone data for DST contracts), and
+        # assert the zone file actually landed.
+        for job in ("cli-test", "cli-lint"):
+            job_block = _extract_job_block(self.pr_workflow, job)
+            self.assertIn(
+                "build-essential pkg-config cmake libclang-dev tzdata",
+                job_block,
+                f"the {job} apt list must carry libclang-dev and tzdata",
+            )
+            self.assertIn(
+                "test -r /usr/share/zoneinfo/America/New_York",
+                job_block,
+                f"the {job} setup must assert named-zone data is present",
+            )
+            self.assertIn(
+                "DEBIAN_FRONTEND=noninteractive",
+                job_block,
+                f"the {job} apt install must stay non-interactive",
+            )
+        # (7) a scheduled spool regression runs at PR time on macOS (the
+        # surface previously only executed after merge), with a hard
+        # exactly-once guard. The non-UTF-8 premise is Linux-only by
+        # construction (APFS EILSEQ; #819) — the Linux rust-test leg and the
+        # test-registry guard cover it — so the macOS step pins the closest
+        # macOS-runnable sibling of the same starvation surface instead.
+        macos_block = _extract_job_block(self.pr_workflow, "macos-rust-check")
+        spool_step = _step_named(
+            macos_block, "macOS scheduled spool entry-handling regression"
+        )
+        self.assertIn(
+            "features::scheduled::tasks::creation_requests::tests::"
+            "vanished_ghost_skipped_and_dangling_link_answered_terminally",
+            spool_step,
+        )
+        self.assertIn("github.event_name == 'pull_request'", spool_step)
+        self.assertIn("test result: ok. 1 passed; 0 failed;", spool_step)
 
     def test_memory_setup_wrapped_at_every_call_site(self):
         # The wrapper contract is repo-wide, not just pr-check.yml: every
@@ -3022,6 +3128,11 @@ class CiGatePolicyTests(unittest.TestCase):
             for line in text.splitlines():
                 if "scripts/ci-memory-setup.sh" not in line:
                     continue
+                # paths-filter routing entries (e.g. pr-check.yml's changes
+                # job routes the script into the rust legs) list the path but
+                # never invoke it; only `run:` lines are call sites.
+                if line.lstrip().startswith("- '"):
+                    continue
                 call_sites += 1
                 self.assertIn(
                     "timeout --kill-after=15 240",
@@ -3036,14 +3147,27 @@ class CiGatePolicyTests(unittest.TestCase):
                 # the script's ::warning annotations, and strips the
                 # PINVOU3_CI_DISABLE_ZRAM opt-out when a workflow sets it
                 # through `env:`. Every call site must pass both through.
+                # Some call sites additionally pass RUNNER_ENVIRONMENT (the
+                # shared script short-circuits on `RUNNER_ENVIRONMENT ==
+                # self-hosted`, and sudo's env_reset would strip it too) —
+                # that extension is accepted, but GITHUB_ACTIONS and
+                # PINVOU3_CI_DISABLE_ZRAM must never be dropped from the
+                # preserve-env list and the invocation must stay on the
+                # workspace-absolute script path.
                 self.assertIn(
-                    "sudo --preserve-env=GITHUB_ACTIONS,PINVOU3_CI_DISABLE_ZRAM"
-                    ' bash "${{ github.workspace }}/scripts/ci-memory-setup.sh"',
+                    "sudo --preserve-env=GITHUB_ACTIONS,PINVOU3_CI_DISABLE_ZRAM",
                     line,
                     f"{workflow.name}: the ci-memory-setup.sh call must pass"
                     " GITHUB_ACTIONS and PINVOU3_CI_DISABLE_ZRAM through sudo"
                     " (env_reset would strip them, silently disabling the"
                     " ::warning annotations and the zram opt-out)",
+                )
+                self.assertIn(
+                    'bash "${{ github.workspace }}/scripts/ci-memory-setup.sh"',
+                    line,
+                    f"{workflow.name}: the ci-memory-setup.sh call must"
+                    " invoke the shared script via an absolute workspace"
+                    " path on the same run line",
                 )
                 self.assertIn(
                     '|| echo "::warning::ci-memory-setup',
@@ -3861,11 +3985,23 @@ df() { :; }
         # step instead of going green. The scan range must share the same
         # LEGACY_HISTORY_CUTOFF as the commit-message gate; drifting either
         # side alone would shift the trust boundary between secret scanning
-        # and the commit convention.
+        # and the commit convention. The range also carries
+        # --diff-merges=first-parent: `git log -p` never shows merge patches,
+        # so content introduced only in a merge result (evil merge, manual
+        # merge bypassing the queue) would otherwise be invisible to this
+        # scan; first-parent diffs also cover the queue's combination
+        # commits. Dropping the flag would silently reopen that blind spot,
+        # so it is pinned as part of the load-bearing shape.
         secret_scan = (
             ROOT / ".github/workflows/secret-scan.yml"
         ).read_text(encoding="utf-8")
-        self.assertIn('HEAD" 2>&1', secret_scan)
+        self.assertIn(
+            "HEAD --diff-merges=first-parent\" 2>&1",
+            secret_scan,
+            "secret-scan.yml must scan merge-introduced content"
+            " (--diff-merges=first-parent keeps evil/manual merges and"
+            " queue combination commits inside the scan range)",
+        )
         guard = re.search(
             r'if ! grep -Eq "([^"]+)" /tmp/gitleaks\.log', secret_scan
         )
