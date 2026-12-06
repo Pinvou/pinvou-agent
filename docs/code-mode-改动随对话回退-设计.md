@@ -23,10 +23,10 @@
 
 底座已有完整 shadow-git 快照体系（pre/post-turn + per-tool 快照、`restore` 带 pre-restore 反悔、`/undo`/`revert_turn`），但不适用于 pinvou 场景：
 
-- `mod snapshot;` 非 pub（`CodeWhale/crates/tui/src/lib.rs:134`），app 使用必须改 fork；
+- `mod snapshot;` 非 pub（`CodeWhale/crates/tui/src/lib.rs:166`），app 使用必须改 fork；
 - 标签用进程内 `turn_counter`（`engine.rs`），重启后 `pre-turn:1` 重复，多进程下锚定失效；
 - 存储按工作区哈希隔离（`~/.codewhale/snapshots/`），同工作区多会话交错，保留策略 7 天/50 个/500MB 与会话生命周期脱节；
-- pinvou 当前显式关闭：`snapshots_enabled: false`（`pinvou3-app/src-tauri/src/features/assistant/platform/bridge.rs:1500`），两套体系不并存。
+- pinvou 当前显式关闭：`snapshots_enabled: false`（`pinvou3-app/src-tauri/src/features/assistant/platform/bridge.rs:2572`），两套体系不并存。
 
 复用底座需 4 处 fork 改动（pub/facade、锚定、会话命名空间、保留策略），按项目公约应优先回馈上游，周期不可控。
 
@@ -58,6 +58,8 @@
 核心语义（移植自 feat 分支，均已有测试）：
 
 - 快照 = `add -A` + `write-tree` + orphan `commit-tree` + `refs/checkpoints/<id>` 保持可达；`autocrlf=false` 字节保真；内容与上一条相同则复用 commit（空 turn 无冗余对象）。
+  - 读取大工作区可能触及单个 Git 子命令既有的 120 秒超时；超时导致快照失败时，该轮可能没有回退点。
+  - （损坏索引账本的读取/隔离语义随对应 App 代码批次另行回流，暂不展开——开源树现行为：解析失败即就地隔离损坏账本文件，无锁。）
 - 恢复 = `read-tree` + `checkout-index -f -a` + `clean -fd`（不用 `-x`，不误删 node_modules 等 ignored 目录）；**恢复前强制打 PreRestore 快照，失败则中止回滚**。
 - 影子 exclude 列表（.git/node_modules/target/dist 等）+ checkpoint 目录自身排除（临时会话两根相同时防自递归）。
 - 安全闸：session_id validate、checkpoint_id 字符集校验、写操作 work-tree 恒为执行根。
