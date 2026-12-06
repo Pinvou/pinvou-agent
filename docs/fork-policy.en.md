@@ -3,7 +3,7 @@
 > Updated: 2026-11-28. Public maintenance 44142616aa sits on the 2026-11 batch baseline cc2adf8ef9 and consumes the 2026-11-28 batch of 7 merged commits (web Node floor aligned to the lint toolchain #172, fork note carried into the Indonesian guide #173, MSRV comment and advisory waivers aligned with the lock #174, TUI k3.1 ceiling row matched case-insensitively #175, empty-object schema for schema-less MCP tools restored on every lane #177, local default test stack aligned with CI's 16 MiB floor #178, tool cancellation preserved in host events #180); the parent aligns through the strict public-maintenance-head gate.
 > Canonical Chinese policy: [`docs/fork-policy.md`](fork-policy.md). This English page is a condensed summary; the Chinese version is the complete, authoritative process.
 
-Integrated upstream backport and historical provenance: [modification register](fork-modifications.en.md#web-jsonpath-upstream-backport-integrated-historical-candidate-evidence-756). The public maintenance gate and section 6 authorization requirement continue to apply.
+Integrated upstream backport and historical provenance: [modification register](fork-modifications.en.md#web-jsonpath-upstream-backport-integrated-historical-candidate-evidence-756). The public maintenance gate and the section 6 authorization requirement (第 6 节「发布边界」, in the authoritative Chinese policy) continue to apply.
 
 ## 0. Current maintenance baseline and validation boundary
 
