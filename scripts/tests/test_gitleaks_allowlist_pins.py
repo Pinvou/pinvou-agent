@@ -106,14 +106,31 @@ class SharedGroupsAreValueAnchoredTests(unittest.TestCase):
         for group in load_groups():
             if group.get("targetRules") == ["private-key"]:
                 continue  # documented multiline-blob exception
+            # Round-6 review m-7: get("regexes", []) vacuated this loop when
+            # a shared group's regexes key was deleted — the AND/secret
+            # assertions stayed green while the group silently became a
+            # paths-only exemption. Require a non-empty anchor list.
+            regexes = group.get("regexes")
+            self.assertTrue(
+                isinstance(regexes, list) and regexes,
+                (group["description"], "shared group must carry value anchors"),
+            )
             self.assertEqual("AND", group.get("condition"), group["description"])
             self.assertEqual(
                 "secret", group.get("regexTarget"), group["description"]
             )
-            for pattern in group.get("regexes", []):
+            for pattern in regexes:
                 self.assertTrue(
                     pattern.startswith("^") and pattern.endswith("$"),
                     (group["description"], pattern),
+                )
+                # A fully-anchored registered value is a literal or a bounded
+                # alternation; an unbounded wildcard (^x-.*$) would re-widen
+                # the exemption to every value sharing the prefix.
+                self.assertNotRegex(
+                    pattern,
+                    r"\.[*+]",
+                    (group["description"], pattern, "unbounded wildcard anchor"),
                 )
 
 
