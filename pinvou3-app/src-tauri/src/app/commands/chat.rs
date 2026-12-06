@@ -621,6 +621,56 @@ mod mode_admission_tests {
     use crate::features::assistant::engine::TurnLifecycle;
     use std::sync::Arc;
 
+    fn command_body(signature: &str) -> String {
+        include_str!("chat.rs")
+            .split_once(signature)
+            .expect("production chat command must exist")
+            .1
+            .lines()
+            .take_while(|line| *line != "}")
+            .flat_map(|line| {
+                line.split("//")
+                    .next()
+                    .unwrap_or_default()
+                    .split_whitespace()
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    #[test]
+    fn reserved_chat_checks_mode_before_dispatch() {
+        let body = command_body("\npub(crate) async fn chat_with_reservation(");
+        let admission = body
+            .find(concat!(
+                "let (mode_state, reservation) = ",
+                "admit_reserved_chat_mode(store.mode_state(&sid), expected_mode, reservation)?;"
+            ))
+            .expect("the reservation must use the session mode snapshot and propagate rejection");
+        let snapshot_mode = body.find("let mode = mode_state.mode;").unwrap();
+        let submit = body
+            .find(".send_reserved_user_message(")
+            .expect("the checked reservation must be submitted through the pool");
+        let submitted = &body[submit..body[submit..].find(") .await").unwrap() + submit];
+        assert!(submitted.contains("mode.to_app_mode(),"));
+        assert!(submitted.ends_with("reservation, "));
+        assert!(admission < snapshot_mode && snapshot_mode < submit);
+    }
+
+    #[test]
+    fn checked_chat_returns_the_submitted_reservation_generation() {
+        let body = command_body("\npub async fn chat(");
+        let generation = body
+            .find(concat!(
+                "let turn_generation = expected_mode .and_then(|_| reservation.turn_generation()) ",
+                ".map(|generation| generation.to_string());"
+            ))
+            .expect("checked sends must capture the generation of their reservation");
+        let dispatch = body.find("chat_with_reservation(").unwrap();
+        let reply = body.find("Ok(turn_generation)").unwrap();
+        assert!(generation < dispatch && dispatch < reply);
+    }
+
     #[test]
     fn mode_mismatch_releases_the_reserved_chat_turn() {
         let lifecycle = Arc::new(TurnLifecycle::default());

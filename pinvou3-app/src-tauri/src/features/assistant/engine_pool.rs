@@ -10153,6 +10153,37 @@ mod scheduled_model_tests {
     }
 
     #[test]
+    fn checked_steer_resolves_and_dispatches_under_the_turn_gate() {
+        let body = production_body(
+            include_str!("engine_pool.rs"),
+            "\n    pub(crate) async fn steer_for_turn(",
+        );
+        let body = body.split_whitespace().collect::<Vec<_>>().join(" ");
+        let lock = body
+            .find(concat!(
+                "let turn_lock = if expected_turn_generation.is_some() { ",
+                "Some(self.turn_locks.for_session(session_id).await) } else { None };"
+            ))
+            .expect("checked steers must use the target session's gate");
+        let guard = body
+            .find(concat!(
+                "let _turn_gate = match turn_lock.as_ref() { ",
+                "Some(lock) => Some(lock.lock().await), None => None, };"
+            ))
+            .expect("checked steers must keep the gate guard in scope");
+        let resolve = body.find(".entries").unwrap();
+        let dispatch = body
+            .find("Some(expected) => engine.try_steer_for_turn(expected, content)?,")
+            .unwrap();
+        assert_eq!(
+            body.matches("_turn_gate").count(),
+            1,
+            "the guard must not escape or be released early"
+        );
+        assert!(lock < guard && guard < resolve && resolve < dispatch);
+    }
+
+    #[test]
     fn rebind_engine_take_production_closure_reads_turn_and_scheduled_state() {
         let src = include_str!("engine_pool.rs");
         // Round-26 MAJOR-3: cut at the test module exactly like projects.rs's

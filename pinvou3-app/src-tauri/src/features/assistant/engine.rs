@@ -2360,7 +2360,7 @@ impl AppEngine {
 
     fn retire_checked_steers(&self) {
         // Unchecked steering may carry forward by contract. A desktop steer
-        // admitted for a named turn must never join a successor's inbox.
+        // admitted for a named turn must never join a host-submitted successor.
         for id in self.checked_steer_ids.lock().drain(..) {
             self.handle.withdraw_steer(&id);
         }
@@ -4654,6 +4654,192 @@ mod submit_gate_bound_tests {
         )
         .await;
         assert!(matches!(joined, Some(Ok(7))));
+    }
+}
+
+#[cfg(test)]
+mod checked_steer_tests {
+    use super::*;
+    use deepseek_tui::config::Config;
+    use deepseek_tui::core::engine::{Engine, EngineConfig, SteerWithdrawal};
+    use deepseek_tui::core::model_client::ModelClient;
+    use deepseek_tui::models::{MessageRequest, MessageResponse, StreamEvent};
+    use deepseek_tui::route_runtime::resolve_runtime_route;
+    use futures_util::{Stream, StreamExt};
+    use std::pin::Pin;
+    use std::time::Duration;
+    use tokio::sync::Notify;
+
+    type StreamEventBox = Pin<Box<dyn Stream<Item = Result<StreamEvent>> + Send>>;
+
+    #[derive(Default)]
+    struct PausedModel {
+        entered: Notify,
+        resume: Notify,
+    }
+
+    #[async_trait::async_trait]
+    impl ModelClient for PausedModel {
+        fn provider_name(&self) -> &str {
+            "local-fixture"
+        }
+
+        fn model(&self) -> &str {
+            "local-model"
+        }
+
+        async fn create_message(&self, _: MessageRequest) -> Result<MessageResponse> {
+            anyhow::bail!("fixture expects a streaming turn")
+        }
+
+        async fn create_message_stream(&self, _: MessageRequest) -> Result<StreamEventBox> {
+            self.entered.notify_one();
+            self.resume.notified().await;
+            // Let the engine drain steers while the turn is still active.
+            Ok(Box::pin(
+                futures_util::stream::iter([Ok(StreamEvent::Ping)])
+                    .chain(futures_util::stream::pending()),
+            ))
+        }
+
+        async fn health_check(&self) -> Result<bool> {
+            Ok(true)
+        }
+    }
+
+    #[test]
+    fn checked_steer_rejects_an_old_generation_and_retires_live_input() {
+        crate::platform::test_support::with_temp_home("checked-steer", || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let workspace = crate::platform::paths::pinvou3_home();
+                    let bridge = Pinvou3Bridge::test_fixture(None);
+                    let model = Arc::new(PausedModel::default());
+                    let api_config: Config = serde_json::from_value(json!({
+                        "provider": "local-fixture",
+                        "providers": {"local-fixture": {
+                            "kind": "openai-compatible",
+                            "base_url": "http://127.0.0.1:9/v1",
+                            "model": "local-model",
+                            "auth_mode": "none"
+                        }}
+                    }))
+                    .unwrap();
+                    let mut config = EngineConfig {
+                        workspace: workspace.clone(),
+                        model: model.model().into(),
+                        snapshots_enabled: false,
+                        subagents_enabled: false,
+                        ..EngineConfig::default()
+                    };
+                    config
+                        .features
+                        .disable(deepseek_tui::features::Feature::Mcp);
+                    let (core, handle) =
+                        Engine::new_with_model_client(config, &api_config, model.clone());
+                    let task = tokio::spawn(Box::pin(core.run()));
+                    let engine = AppEngine {
+                        handle,
+                        bridge,
+                        session_id: String::new(),
+                        workspace,
+                        multi_agent_enabled: false,
+                        turn_events: broadcast::channel(1).0,
+                        scheduled_unattended: Arc::default(),
+                        scheduled_run_engine: false,
+                        turn_lifecycle: Arc::default(),
+                        checked_steer_ids: Arc::default(),
+                        turn_shell_tasks: None,
+                        scheduled_disallowed_tools: Vec::new(),
+                        transcript_writer_active: Arc::new(AtomicBool::new(true)),
+                    };
+                    let previous = engine.turn_lifecycle.reserve().unwrap();
+                    let previous_generation = previous.turn_generation().unwrap();
+                    drop(previous);
+                    let route = resolve_runtime_route(
+                        &api_config,
+                        api_config.api_provider(),
+                        Some(model.model()),
+                    )
+                    .unwrap();
+                    let op = Op::SendMessage {
+                        content: "Start the test".into(),
+                        mode: AppMode::Plan,
+                        route: Box::new(route),
+                        compaction: Box::default(),
+                        goal_objective: None,
+                        goal_token_budget: None,
+                        goal_status: deepseek_tui::tools::goal::GoalStatus::Active,
+                        reasoning_effort: None,
+                        reasoning_effort_auto: false,
+                        auto_model: false,
+                        allow_shell: false,
+                        trust_mode: false,
+                        auto_approve: false,
+                        approval_mode: deepseek_tui::ApprovalMode::Never,
+                        translation_enabled: false,
+                        allowed_tools: Some(Vec::new()),
+                        dynamic_tools: Vec::new(),
+                        hook_executor: None,
+                        verbosity: None,
+                        provenance: deepseek_tui::core::ops::UserInputProvenance::ExternalUser,
+                        turn_tool_security: None,
+                        submission_id: None,
+                    };
+                    let reservation = engine.turn_lifecycle.reserve().unwrap();
+                    engine.send_reserved_turn_op(op, reservation).await.unwrap();
+                    tokio::time::timeout(Duration::from_secs(10), model.entered.notified())
+                        .await
+                        .expect("the real engine must be inside the fixture model");
+                    let generation = engine.turn_lifecycle.current_turn_generation().unwrap();
+                    assert_ne!(previous_generation, generation);
+                    assert_eq!(
+                        engine
+                            .try_steer_for_turn(previous_generation, "Stale input".into())
+                            .unwrap_err()
+                            .to_string(),
+                        "steer target changed"
+                    );
+                    let id = engine
+                        .try_steer_for_turn(generation, "Checked input".into())
+                        .unwrap();
+                    assert_eq!(
+                        engine.checked_steer_ids.lock().as_slice(),
+                        std::slice::from_ref(&id)
+                    );
+                    engine.retire_checked_steers();
+                    assert!(engine.checked_steer_ids.lock().is_empty());
+                    model.resume.notify_one();
+
+                    let mut events = engine.handle.rx_event.write().await;
+                    tokio::time::timeout(Duration::from_secs(10), async {
+                        loop {
+                            match events
+                                .recv()
+                                .await
+                                .expect("engine event stream remains live")
+                            {
+                                Event::SteerDropped { steer_id } if steer_id == id => break,
+                                Event::SteerCommitted { steer_id } if steer_id == id => {
+                                    panic!("a withdrawn steer was committed");
+                                }
+                                _ => {}
+                            }
+                        }
+                    })
+                    .await
+                    .expect("the foundation must drop the checked steer before shutdown");
+                    assert_eq!(
+                        engine.handle.withdraw_steer(&id),
+                        SteerWithdrawal::NotPending
+                    );
+                    task.abort();
+                    assert!(task.await.unwrap_err().is_cancelled());
+                });
+        });
     }
 }
 
