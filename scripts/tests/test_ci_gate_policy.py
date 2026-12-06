@@ -3089,7 +3089,7 @@ class CiGatePolicyTests(unittest.TestCase):
             )
         # (7) a scheduled spool regression runs at PR time on macOS (the
         # surface previously only executed after merge), with a hard
-        # exactly-once guard. The #2166 non-UTF-8 premise is Linux-only by
+        # exactly-once guard. The non-UTF-8 premise is Linux-only by
         # construction (APFS EILSEQ; #819) — the Linux rust-test leg and the
         # test-registry guard cover it — so the macOS step pins the closest
         # macOS-runnable sibling of the same starvation surface instead.

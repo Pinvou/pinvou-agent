@@ -208,7 +208,7 @@ REQUIRED_PINS = [
     "features::computer_use::tool::tests::late_target_note_append_surfaces_as_delta",
     "features::computer_use::tool::tests::target_note_shrink_and_regrowth_resurface_as_deltas",
     "features::computer_use::platform::virtual_display::linux_virtual::tests::kill_verified_children_decides_on_recorded_identity",
-    # Scheduled spool non-UTF-8 filename regressions (#2166): the fixture
+    # Scheduled spool non-UTF-8 filename regressions: the fixture
     # premise is only constructible on Linux (APFS rejects such names at the
     # syscall layer with EILSEQ; #819), so both regressions are
     # #[cfg(target_os = "linux")] and their macOS coverage is delegated to
