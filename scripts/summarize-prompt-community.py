@@ -86,10 +86,16 @@ def family_groups(rows, repetitions=None, require_complete_families=True):
 
 def manifest_of(path):
     manifest = path.parent / "manifest.json"
-    if not manifest.is_file():
+    if not manifest.exists():
         return None
+    if not manifest.is_file():
+        # 目录/非常规文件不能落进「旁无清单」的 legacy 分支伪装成历史档案
+        # （round-6 评审 m-4 族）：点名失败。
+        raise SystemExit(f"{manifest}: run manifest is not a regular file")
     try:
         parsed = json.loads(manifest.read_text(encoding="utf-8"))
+    except OSError as error:
+        raise ValueError(f"{manifest}: unreadable run manifest ({error})") from error
     except ValueError as error:
         # r2 评审 minor：损坏 manifest 的报错必须带路径——裸 JSONDecodeError
         # 让用户在多目录汇总时无从定位坏文件。

@@ -453,6 +453,31 @@ class PlanCompletenessTests(PlanFixturesMixin, unittest.TestCase):
             self.assertNotEqual(strict.returncode, 0)
             self.assertIn("--strict", strict.stderr.decode("utf-8", "replace"))
 
+    def test_empty_manifest_run_id_is_explicit_mismatch_in_json(self):
+        """空串 run_id 抵达汇总必须显式 run_mismatch（round-6 评审 m-4）。
+
+        空串在裁决绑定端已被拒绝（round-5 评审）；仍以空串作为清单 run_id
+        抵达汇总的输入是外部/损坏数据。修复前 `if declared_run` 的真值短路
+        让空串清单保持组级 verdict "complete"（只有 stderr 警告），与「被
+        汇总器当作显式 run 不符」的承诺不一致。"""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            rows = [self.suite_row(scenario="consult", repetition=rep) for rep in range(2)]
+            manifest = self.suite_manifest(["consult"])
+            manifest["run_id"] = ""
+            self.write_run(root, manifest, rows)
+            self.write_case_fixture(root, 0, 0, "consult", 1)
+            self.write_case_fixture(root, 0, 1, "consult", 1)
+            result = self.run_cli("summarize-prompt-eval.py", [root / "results.jsonl"])
+            self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace")[-300:])
+            completeness = json.loads(result.stdout.decode("utf-8"))[0]["completeness"]
+            self.assertEqual(completeness["status"], "run_mismatch")
+            self.assertEqual(completeness["run_mismatches"],
+                             [{"receipts_file": str(root / "results.jsonl"),
+                               "manifest": "", "receipts": [self.RUN]}])
+            strict = self.run_cli("summarize-prompt-eval.py", [root / "results.jsonl"], "--strict")
+            self.assertNotEqual(strict.returncode, 0)
+
     def test_plan_gaps_check_each_variant_separately(self):
         """按变体分别核对计划（round-17 评审 P2）。
 
@@ -797,3 +822,59 @@ class CorruptPlanFixtureDegradationTests(PlanFixturesMixin, unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SummaryReadPathNamingTests(unittest.TestCase):
+    """round-6 评审 m-4 族：汇总侧裸读取失败点名路径/行号；manifest 目录
+    不得落进 legacy 分支伪装成历史档案；community CLI 守卫干净退出。"""
+
+    def test_summarize_corrupt_receipt_line_names_file_and_line(self):
+        scripts = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            good = '{"model_id": "m", "variant": "v", "repetition": 0, "scenario": "s", "turn": 0}'
+            (root / "results.jsonl").write_text(good + "\n{oops\n", encoding="utf-8")
+            result = subprocess.run(
+                [sys.executable, str(scripts / "summarize-prompt-eval.py"), str(root / "results.jsonl")],
+                capture_output=True, timeout=60)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("results.jsonl:2: unreadable receipt line",
+                          result.stderr.decode("utf-8", "replace"))
+
+    def test_manifest_directory_is_named_not_treated_as_legacy(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            receipt = root / "results.jsonl"
+            receipt.write_text("{}", encoding="utf-8")
+            (root / "manifest.json").mkdir()
+            with self.assertRaisesRegex(SystemExit, "manifest.json: run manifest is not a regular file"):
+                stats.manifest_of(receipt)
+
+    def test_manifest_read_oserror_names_path(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            receipt = root / "results.jsonl"
+            receipt.write_text("{}", encoding="utf-8")
+            manifest = root / "manifest.json"
+            manifest.write_text("{}", encoding="utf-8")
+            manifest.chmod(0o000)
+            try:
+                with self.assertRaisesRegex(ValueError, "manifest.json: unreadable run manifest"):
+                    stats.manifest_of(receipt)
+            finally:
+                manifest.chmod(0o644)
+
+    def test_community_entry_exits_cleanly_on_repetitions_guard(self):
+        scripts = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "out"
+            result = subprocess.run(
+                [sys.executable, str(scripts / "eval-prompt-community.py"),
+                 "--baseline", "b", "--candidate", "c", "--home-template", "h",
+                 "--credential-cli", "x", "--xvfb", "x", "--model-id", "m",
+                 "--model-alias", "a", "--output", str(output), "--repetitions", "0"],
+                capture_output=True, timeout=60)
+            self.assertEqual(1, result.returncode)
+            self.assertIn("--repetitions must be >= 1",
+                          result.stderr.decode("utf-8", "replace"))
+            self.assertNotIn("Traceback", result.stderr.decode("utf-8", "replace"))

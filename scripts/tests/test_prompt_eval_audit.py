@@ -181,3 +181,55 @@ class TurnAccountingTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ReadPathNamingTests(unittest.TestCase):
+    """round-6 评审 m-4 族：audit 侧裸读取失败必须点名路径/行号，
+    与 manifest 读取端的既有口径一致；目录与坏行不得以裸异常出局。"""
+
+    def test_corrupt_receipt_line_names_file_and_line(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "results.jsonl").write_text('{"model_id": "m1"}\n{oops\n', encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, r"results\.jsonl:2: unreadable receipt line"):
+                audit.audit(root)
+
+    def test_manifest_directory_names_path_instead_of_raw_oserror(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "results.jsonl").write_text('{"model_id": "m1"}\n', encoding="utf-8")
+            (root / "manifest.json").mkdir()
+            with self.assertRaisesRegex(ValueError, "manifest.json: unreadable run manifest"):
+                audit.audit(root)
+
+    def test_corrupt_case_json_names_path(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "home/sessions").mkdir(parents=True)
+            (root / "home/sessions/session.json").write_text(
+                json.dumps({"messages": []}), encoding="utf-8")
+            (root / "case.json").write_text("{not json", encoding="utf-8")
+            report = {"session_id": "session"}
+            with self.assertRaisesRegex(ValueError, "case.json: unreadable trial case"):
+                audit.turn_blocks(root, report, 0)
+
+    def test_missing_prompts_key_names_path(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "home/sessions").mkdir(parents=True)
+            (root / "home/sessions/session.json").write_text(
+                json.dumps({"messages": []}), encoding="utf-8")
+            (root / "case.json").write_text(json.dumps({"unrelated": True}), encoding="utf-8")
+            report = {"session_id": "session"}
+            with self.assertRaisesRegex(ValueError, "case.json: unreadable trial case"):
+                audit.turn_blocks(root, report, 0)
+
+    def test_corrupt_session_transcript_names_path(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "home/sessions").mkdir(parents=True)
+            (root / "home/sessions/session.json").write_text("{not json", encoding="utf-8")
+            (root / "case.json").write_text(json.dumps({"prompts": ["p0"]}), encoding="utf-8")
+            report = {"session_id": "session"}
+            with self.assertRaisesRegex(ValueError, "home/sessions/session.json: unreadable"):
+                audit.turn_blocks(root, report, 0)

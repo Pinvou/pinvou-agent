@@ -224,9 +224,17 @@ def main():
         part = []
         # 回执读取端钉 UTF-8：回执含中文 model/note，裸 read_text 在 C locale
         # 下对合法内容即 UnicodeDecodeError（round-h 评审 P3，与 round-f/-g
-        # 读取端钉族同口径）。
-        for line in path.read_text(encoding="utf-8").splitlines():
-            row = json.loads(line)
+        # 读取端钉族同口径）。解码失败点名文件与行号（round-6 评审 m-4 族，
+        # 与 suite 装载器的 results.jsonl 行解码同口径）。
+        try:
+            lines = path.read_text(encoding="utf-8").splitlines()
+        except OSError as error:
+            raise ValueError(f"{path}: unreadable receipts ({error})") from error
+        for number, line in enumerate(lines, 1):
+            try:
+                row = json.loads(line)
+            except ValueError as error:
+                raise ValueError(f"{path}:{number}: unreadable receipt line ({error})") from error
             # 去重/分组键用稳定 id（model_id，缺失时回退 model 兼容旧回执）；
             # model 显示名不参与聚合（round-i 评审，与 community 汇总同口径）。
             key = (row["variant"], family_stats.model_key(row), row["repetition"], row["scenario"], row["turn"])
@@ -300,9 +308,15 @@ def main():
                                         if (entry[0], entry[1]) == group),
                     "degraded": sorted(entry for entry in degraded_plans
                                        if (entry[0], entry[1]) == group) if declares else [],
+                    # 空 run_id 在裁决绑定端已拒绝（round-5 评审）：仍以空串
+                    # 抵达汇总的清单必然来自外部/损坏输入，按显式 run_mismatch
+                    # 归账，而不是落入 None 分支伪装成 complete（round-6 评审
+                    # m-4：`if declared_run` 的真值短路让空串清单保持组级
+                    # verdict "complete"，与「显式 run 不符」的承诺不一致）。
                     "run_mismatch": ({"manifest": declared_run,
                                       "receipts": sorted(str(value) for value in runs_of_group)}
-                                     if declared_run and runs_of_group != {declared_run}
+                                     if declared_run is not None
+                                     and (declared_run == "" or runs_of_group != {declared_run})
                                      else None),
                 }
             # 清单声明而本输入整组无行的组（round-19 评审 P2）：声明缺项
