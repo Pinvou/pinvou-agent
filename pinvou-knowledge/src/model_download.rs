@@ -832,6 +832,9 @@ mod tests {
 
     #[test]
     fn pinned_manifest_has_expected_total_and_unique_destinations() {
+        // 默认双源：官方源为回退基座，大陆镜像为首选（见 ordered_hf_base_url_candidates）。
+        assert_eq!(KNOWLEDGE_MODEL_HF_BASE_URL, "https://huggingface.co");
+        assert_eq!(KNOWLEDGE_MODEL_HF_MIRROR_BASE_URL, "https://hf-mirror.com");
         assert_eq!(
             KNOWLEDGE_MODEL_FILES
                 .iter()

@@ -2250,11 +2250,7 @@ mod phase_tests {
             done: 2,
             total: 3,
             failed,
-            current_path: None,
-            current_chunks_done: 0,
-            current_chunks_total: 0,
-            updated_at: None,
-            failed_files: Vec::new(),
+            ..IndexState::default()
         }
     }
 

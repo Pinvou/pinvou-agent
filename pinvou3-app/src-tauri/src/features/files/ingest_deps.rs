@@ -205,7 +205,16 @@ pub(super) fn archive_tool_command() -> Command {
 }
 
 pub(super) fn libreoffice_tool_command() -> Command {
-    crate::platform::process::HiddenCommand::new(crate::platform::os::libreoffice_tool_path())
+    let mut command =
+        crate::platform::process::HiddenCommand::new(crate::platform::os::libreoffice_tool_path());
+    // macOS: soffice's bundled fontconfig cannot locate its default config
+    // prefix (/usr/local/etc/fonts does not exist), so it sees only its
+    // bundled Latin fonts and CJK glyphs are dropped wholesale from PDF
+    // export. The platform adapter generates a self-contained config and
+    // injects it via FONTCONFIG_FILE; other platforms return empty and add
+    // no environment.
+    command.envs(crate::platform::os::libreoffice_fontconfig_env());
+    command
 }
 
 pub(super) fn libreoffice_user_installation_arg(profile_dir: &Path) -> Result<String, String> {
@@ -360,6 +369,120 @@ mod tests {
             .expect("file URL");
         assert!(arg.starts_with("-env:UserInstallation=file://"));
         assert!(arg.ends_with("profile%20dir"));
+    }
+
+    /// The soffice conversion command must carry the platform font
+    /// enumeration environment: macOS injects `FONTCONFIG_FILE` (the repair
+    /// channel for a headless fontconfig that cannot locate its default
+    /// config prefix), other platforms add nothing. Deleting the injection
+    /// silently returns the CJK preview to wholesale glyph loss. The builder
+    /// and the assertion baseline are both evaluated inside `with_temp_home`
+    /// — the macOS production write path lands in the redirected temp home
+    /// and never touches the real `~/.pinvou3`.
+    #[test]
+    fn libreoffice_command_carries_platform_fontconfig_env() {
+        crate::platform::test_support::with_temp_home("files-fontconfig-env-wiring", || {
+            let command = libreoffice_tool_command();
+            let mut injected: Vec<(String, String)> = command
+                .get_envs()
+                .filter_map(|(key, value)| {
+                    value.map(|value| {
+                        (
+                            key.to_string_lossy().into_owned(),
+                            value.to_string_lossy().into_owned(),
+                        )
+                    })
+                })
+                .collect();
+            injected.sort();
+            let expected = crate::platform::os::libreoffice_fontconfig_env();
+            assert_eq!(
+                injected, expected,
+                "soffice command env must equal the platform adapter's"
+            );
+        });
+    }
+
+    /// End-to-end red/green (needs a local LibreOffice install; skipped on
+    /// CI): convert a fodt specifying a Chinese font through the production
+    /// command builder to PDF; the embedded fonts must include a CJK family.
+    /// Removing the fontconfig injection turns this test red (only the
+    /// bundled Latin fonts get embedded, CJK glyphs are lost wholesale).
+    #[test]
+    #[ignore = "needs libreoffice"]
+    fn libreoffice_pdf_export_embeds_cjk_font_for_cjk_text() {
+        if !system_tools().libreoffice {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let fodt = dir.path().join("cjk-probe.fodt");
+        std::fs::write(
+            &fodt,
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<office:document xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:fo="urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0" xmlns:svg="urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0" office:version="1.2" office:mimetype="application/vnd.oasis.opendocument.text">
+  <office:font-face-decls>
+    <style:font-face style:name="PingFang SC" svg:font-family="'PingFang SC'"/>
+  </office:font-face-decls>
+  <office:automatic-styles>
+    <style:style style:name="P1" style:family="paragraph">
+      <style:text-properties style:font-name="PingFang SC" fo:font-size="36pt"/>
+    </style:style>
+  </office:automatic-styles>
+  <office:body>
+    <office:text>
+      <text:p text:style-name="P1">中文渲染回归测试</text:p>
+    </office:text>
+  </office:body>
+</office:document>
+"#,
+        )
+        .unwrap();
+        let pdf_bytes =
+            run_libreoffice_convert(&fodt, "pdf", "pinvou3-cjk-probe", "转换失败", |tmpdir| {
+                let pdf = std::fs::read_dir(tmpdir)
+                    .unwrap()
+                    .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+                    .find(|path| path.extension().and_then(|ext| ext.to_str()) == Some("pdf"))
+                    .expect("LibreOffice 未产出 PDF");
+                Ok(std::fs::read(pdf).expect("读取 PDF"))
+            })
+            .expect("soffice 转换应成功");
+        // 嵌入字体的 BaseFont 名以 ASCII 出现在 PDF 字节里；白名单覆盖 macOS
+        // 系统中文字体与常见 Linux CJK 字体。字体名（如 STSongti）不必与请求的
+        // PingFang 一致——修复点是「能枚举到任意系统 CJK 字体」。
+        const CJK_FONT_MARKERS: &[&str] = &[
+            "PingFang",
+            "Hiragino",
+            "Heiti",
+            "STHeiti",
+            "Songti",
+            "STSong",
+            "Kaiti",
+            "STKaiti",
+            "SimSun",
+            "SimHei",
+            "NSimSun",
+            "Microsoft YaHei",
+            "NotoSansCJK",
+            "NotoSerifCJK",
+            "Noto Sans CJK",
+            "Noto Serif CJK",
+            "SourceHan",
+            "Source Han",
+            "WenQuanYi",
+            "Arial Unicode",
+            "HeiseiMin",
+            "HeiseiKaku",
+        ];
+        assert!(
+            CJK_FONT_MARKERS.iter().any(|marker| {
+                let marker = marker.as_bytes();
+                pdf_bytes
+                    .windows(marker.len())
+                    .any(|window| window == marker)
+            }),
+            "PDF 嵌入字体里必须出现 CJK 家族（fontconfig 注入失效时只会嵌入自带西文字体）"
+        );
     }
 
     /// Program paths for the four external tool commands must come from the

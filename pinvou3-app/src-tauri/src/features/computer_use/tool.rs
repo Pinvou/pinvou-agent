@@ -21,7 +21,7 @@
 //!   screened.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use async_trait::async_trait;
@@ -712,11 +712,14 @@ fn parse_action(input: &Value) -> Result<ParsedCall, ToolError> {
         }
         "open" => {
             reject_unexpected(input, action_name, &["program", "args"])?;
-            // The program is spawned directly (no shell), so a bare name or
-            // absolute path is the legitimate shape — the OS resolves bare
-            // names through the platform's usual search order at spawn time
-            // (on Windows that search is not a plain PATH walk; the model-
-            // facing schema says the same).
+            // The program is never passed through a shell. On macOS the
+            // launch-form contract applies: the model-facing schema names
+            // the full .app bundle path as the form and the backend
+            // rejects the trap shapes before spawn; elsewhere a bare name
+            // or absolute path is the legitimate shape — the OS resolves
+            // bare names through the platform's usual search order at
+            // spawn time (on Windows that search is not a plain PATH
+            // walk).
             let program = match input.get("program") {
                 Some(Value::String(program)) if !program.is_empty() => program.clone(),
                 Some(Value::String(_)) => {
@@ -2770,6 +2773,24 @@ fn execute_action(
 // ToolSpec
 // ---------------------------------------------------------------------------
 
+/// The macOS `open` launch-form contract, in the exact wording both
+/// always-sent surfaces carry: the schema's `program` description embeds
+/// it, and `description()` is built from it — one substance source, so the
+/// two surfaces cannot drift and the text pins track a single string. The
+/// example is a path that EXISTS on stock macOS: most in-box apps live on
+/// the sealed system volume since Catalina (the system tools one level
+/// down, in /System/Applications/Utilities), and the few exceptions —
+/// Safari is one — are served from /Applications, so no inbox location is
+/// claimed to be exclusive.
+const OPEN_LAUNCH_FORM_RULE: &str = "on macOS pass the FULL path to a .app bundle as \
+`program` — e.g. /System/Applications/Calculator.app (not just the app name — a bare \
+name would be spawned as an executable and fail; in-box apps live in \
+/System/Applications, the system tools in /System/Applications/Utilities, \
+user-installed apps in /Applications), and never pass the `open` launcher itself \
+(its exit 0 says nothing about the app) or an executable inside a bundle such as a \
+Contents/MacOS binary (macOS kills inner executables with SIGKILL) — the tool rejects \
+both trap shapes up front on macOS";
+
 #[async_trait]
 impl ToolSpec for ComputerUseTool {
     fn name(&self) -> &str {
@@ -2777,13 +2798,21 @@ impl ToolSpec for ComputerUseTool {
     }
 
     fn description(&self) -> &str {
-        "Control a desktop: take screenshots, move/click the mouse, type text, \
-         press key chords, scroll, open applications (`open`, spawns a program \
-         directly — no shell — virtual-display targets only), and inspect the accessibility tree. \
+        // Built from OPEN_LAUNCH_FORM_RULE so the launch-form guidance
+        // cannot drift from the schema's copy (a `&str` return cannot
+        // interpolate a const into a literal; a lazily initialized static
+        // keeps the whole prose out of every construction path).
+        static DESCRIPTION: OnceLock<String> = OnceLock::new();
+        DESCRIPTION.get_or_init(|| {
+            format!(
+                "Control a desktop: take screenshots, move/click the mouse, type text, \
+         press key chords, scroll, open applications (the `open` action — \
+         {OPEN_LAUNCH_FORM_RULE}; elsewhere an executable is spawned \
+         directly, no shell — virtual-display targets only), and inspect the accessibility tree. \
          When the app reports an isolated virtual display is in use (see the \
          [target: …] line on every screenshot), everything you do happens on that \
          isolated display and the user's real desktop is untouched — launch apps \
-         there with `open` and work freely; this isolation is subject to the \
+         there with the `open` action and work freely; this isolation is subject to the \
          platform residuals the target note discloses (e.g. on macOS an app \
          you just opened passes through the user's desktop while it is being \
          moved in), and per-action screening cannot read the isolated \
@@ -2804,7 +2833,7 @@ impl ToolSpec for ComputerUseTool {
          best-effort category detection over the accessibility tree: when the target \
          cannot be read or screening is unavailable, the action still executes without \
          confirmation (open is not screened at all: nothing is on screen yet — its \
-         arguments are spawned directly, never through a shell). Know the limits before relying on the screen: the category terms \
+         arguments are never passed through a shell). Know the limits before relying on the screen: the category terms \
          match English, Chinese (Simplified/Traditional), and Japanese labels only — in \
          other UI languages only the language-independent password-field screen applies. \
          The target is located by a point lookup with no window identity, so a \
@@ -2829,6 +2858,8 @@ impl ToolSpec for ComputerUseTool {
          private information. After actions that change the screen a fresh screenshot is \
          attached; if it is not visible, call image_analyze with the returned attachments \
          path."
+            )
+        })
     }
 
     fn input_schema(&self) -> Value {
@@ -2857,7 +2888,7 @@ impl ToolSpec for ComputerUseTool {
                 "amount": { "type": "integer", "minimum": 1, "maximum": 100, "description": "Scroll wheel clicks, 1-100 (scroll)" },
                 "max_depth": { "type": "integer", "minimum": 1, "maximum": 64, "description": "Max accessibility tree depth (ui_tree)" },
                 "max_nodes": { "type": "integer", "minimum": 1, "maximum": 10000, "description": "Max accessibility tree nodes (ui_tree)" },
-                "program": { "type": "string", "maxLength": 1024, "description": "Program to launch, spawned directly without a shell (open): a bare name resolved by the platform's usual search order, or an absolute path" },
+                "program": { "type": "string", "maxLength": 1024, "description": format!("Program to launch (the `open` action): {OPEN_LAUNCH_FORM_RULE}. On macOS it launches via LaunchServices and the launch flow relocates its window into the virtual display on a best-effort basis. Elsewhere: a bare executable name (resolved by the platform's usual search order) or an absolute path, spawned directly without a shell") },
                 "args": { "type": "array", "items": { "type": "string", "maxLength": 4096 }, "maxItems": 64, "description": "Arguments passed verbatim to the program (open)" },
                 "confirm_id": { "type": "string", "description": "Single-use user-confirmation token for a blocked consequential action" }
             },

@@ -374,7 +374,7 @@ function CommandExecutionItem({ item, now, copy }) {
       : `${c.executionFinished}${exitHint} · ${duration}`;
   return (
     <div className={`rounded-xl border ${state === 'failed' ? 'border-red-500/20' : 'border-black/[0.05] dark:border-white/[0.07]'} bg-white/45 dark:bg-white/[0.015]`}>
-      <CompactItemRow icon={<Terminal size={13} />} title={localizedSemanticLabel(details.summary, c)}
+      <CompactItemRow icon={<Terminal size={13} />} title={details.summary ? localizedSemanticLabel(details.summary, c) : c.shellCommand}
         meta={`${outcome}${countHint}`} status={state} open={open} controlsId={detailsId}
         onToggle={() => setOpen(value => !value)} />
       {open && (

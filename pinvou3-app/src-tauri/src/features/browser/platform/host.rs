@@ -33,6 +33,10 @@ const BROWSER_CORE_RUNTIME: &str =
 use crate::platform::paths;
 
 const WEBVIEW_LABEL_PREFIX: &str = "agent-browser-";
+/// The always-live download surface: one hidden webview that owns the only
+/// context-level download handler on Linux. See `ensure_download_surface`.
+/// Tab tokens are 16 hex digits, so this label never collides with a tab.
+const DOWNLOAD_SURFACE_LABEL: &str = "agent-browser-download-surface";
 const USER_TAKEOVER_SCHEME: &str = "pinvou-user-takeover";
 const LOCATION_CHANGE_SCHEME: &str = "pinvou-location-change";
 const USER_CONTROL_IDLE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -41,6 +45,20 @@ const WORKSPACE_RESTORE_VERSION: u8 = 1;
 /// manifests and runtime creation share this limit so window.open or concurrent
 /// new_page calls cannot create child WebViews without bound.
 const MAX_WORKSPACE_TABS: usize = 64;
+/// Maximum user popups awaiting the commit-or-download verdict. A popup stays
+/// hidden until the engine proves the navigation is a page (commit) or a
+/// download (Requested), so a page that fires window.open in a tight loop
+/// could otherwise grow hidden child WebViews without bound. The watchdog
+/// bound below keeps every entry transient on top of this cap; a claimed
+/// download keeps its slot for the whole streaming lifetime, and settlement
+/// releases the claims of the same-URL siblings it did not close.
+const MAX_STAGED_POPUPS: usize = 8;
+/// How long a staged popup may wait for its commit-or-download verdict before
+/// it is published as a plain tab after all (the pre-deferral behavior). Slow
+/// servers hold the verdict past the response-header timeout only; a download
+/// that was already admitted suppresses publication for its whole streaming
+/// lifetime instead.
+const STAGED_POPUP_VERDICT_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_RESTORE_URL_LEN: usize = 16 * 1024;
 const MAX_SAFE_PAGE_ID: u64 = (1_u64 << 53) - 1;
 const NATIVE_PAGE_ID_SEQUENCE_BITS: u32 = 21;
@@ -56,6 +74,11 @@ const ACTION_COMMIT_UNKNOWN_NAVIGATION_DISPATCH: &str =
 static NATIVE_PAGE_ID_INCARNATION: LazyLock<u64> =
     LazyLock::new(|| rand::random::<u64>() % NATIVE_PAGE_ID_INCARNATION_LIMIT);
 static NEXT_NATIVE_PAGE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+/// Monotone staging generation for popup records: the delegate reads it
+/// lock-free to fence a deferred download mark against popups staged after
+/// its event (round-2 review J P2: an old Requested effect must not claim a
+/// later popup generation).
+static NEXT_STAGED_POPUP_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug)]
 struct WebviewBuildError {
@@ -167,6 +190,24 @@ struct PrepareGeneration {
     revision: u64,
 }
 
+/// A user popup held behind the page-or-download verdict. See
+/// `staged_popup_tabs`.
+#[derive(Debug)]
+struct StagedPopup {
+    /// The popup URL the host navigated the hidden surface to. Linux download
+    /// events name no webview, so admission and settlement fall back to this
+    /// URL when the exact label is unavailable.
+    url: String,
+    /// A download event arrived for this popup: the navigation is a download,
+    /// so publication stays suppressed for the whole streaming lifetime and
+    /// the surface is closed when the transfer settles.
+    hosting_download: bool,
+    /// The staging generation at insert time. A deferred download mark
+    /// carrying an older watermark must not claim this record: it was staged
+    /// after the event it would be claimed for (round-2 review J P2).
+    staged_generation: u64,
+}
+
 /// The only native browser surface: desktop (Windows/macOS/Linux) via
 /// `NativeBrowserSurface`. Mobile targets are unsupported until a real
 /// surface lands — do not re-introduce no-op fallback stubs; the drift they
@@ -184,6 +225,18 @@ pub(crate) struct DesktopBrowserSurface<P: PlatformWebviewConfig> {
     /// This records only whether final publication stays in the background;
     /// staged_tabs continues to own and clean the candidate WebView itself.
     staged_user_tabs: HashMap<(String, String), bool>,
+    /// The subset of staged user tabs that came from a page popup, still
+    /// waiting for the engine's page-or-download verdict. A direct file
+    /// download never commits (`PageLoadEvent::Started` maps to
+    /// didCommitNavigation/ContentLoading/LoadEvent::Committed on the three
+    /// engines, none of which fire for download conversions), so a download
+    /// popup must never adopt a visible tab: its transfer streams inside the
+    /// hidden surface and the surface is closed when the transfer settles.
+    /// Entries keep the popup URL because Linux reports downloads through one
+    /// context-level handler that cannot name the requesting webview.
+    /// Keys always exist in `staged_user_tabs` and `staged_tabs` too; every
+    /// removal site of those maps mirrors this one.
+    staged_popup_tabs: HashMap<(String, String), StagedPopup>,
     /// Native children whose initial hide and compensating close both failed.
     /// They are owned for cleanup/capacity only and are never eligible for
     /// binding, activation, or publication as a normal workspace/staged tab.
@@ -200,6 +253,7 @@ impl<P: PlatformWebviewConfig> Default for DesktopBrowserSurface<P> {
             workspaces: HashMap::new(),
             staged_tabs: HashMap::new(),
             staged_user_tabs: HashMap::new(),
+            staged_popup_tabs: HashMap::new(),
             quarantined_tabs: HashMap::new(),
             active_session: None,
             requests: RequestLedger::default(),
@@ -602,7 +656,7 @@ impl<P: PlatformWebviewConfig> DesktopBrowserSurface<P> {
         app: &tauri::AppHandle,
         session_id: &str,
     ) -> Result<(), String> {
-        reconcile_quarantined_close(&mut self.quarantined_tabs, session_id, |entry| {
+        reconcile_quarantined_close(&mut self.quarantined_tabs, session_id, Some(app), |entry| {
             if let Some(webview) = app.get_webview(&entry.label) {
                 webview.close().map_err(|error| {
                     format!("Failed to close quarantined system WebView: {error}")
@@ -1039,6 +1093,7 @@ impl<P: PlatformWebviewConfig> DesktopBrowserSurface<P> {
         self.staged_tabs.remove(&key);
         let snapshot = control.snapshot();
         emit_control_changed(app, session_id, &workspace.active_tab, snapshot);
+        self.sync_shown_download_page(app);
         if let Err(error) = self.persist_restore_workspace(app, session_id) {
             eprintln!("[browser] New tab committed but restore-manifest refresh failed: {error}");
         }
@@ -1069,6 +1124,7 @@ impl<P: PlatformWebviewConfig> DesktopBrowserSurface<P> {
             if let Some(webview) = app.get_webview(label) {
                 let _ = webview.close();
             }
+            forget_tab_surface(Some(app), label);
         }
         if let Err(restore_error) = persist_workspace_snapshot(workspace, rollback.revision) {
             eprintln!("[browser] {mapping_failure_message}: {restore_error}");
@@ -1170,6 +1226,7 @@ impl<P: PlatformWebviewConfig> DesktopBrowserSurface<P> {
             if let Some(webview) = app.get_webview(&created_label) {
                 let _ = webview.close();
             }
+            forget_tab_surface(Some(app), &created_label);
             return Err(error);
         }
         let previous_active = workspace.active_tab.clone();
@@ -1198,6 +1255,7 @@ impl<P: PlatformWebviewConfig> DesktopBrowserSurface<P> {
         // emitting and never overwrite updated UI with an old Agent snapshot.
         let snapshot = control.snapshot();
         emit_control_changed(app, session_id, &workspace.active_tab, snapshot);
+        self.sync_shown_download_page(app);
         if let Err(error) = self.persist_workspace(session_id) {
             eprintln!("[browser] Failed to persist mapping after user-created tab: {error}");
         }
@@ -1286,6 +1344,23 @@ impl<P: PlatformWebviewConfig> DesktopBrowserSurface<P> {
             .map(|workspace| workspace.control.snapshot())
     }
 
+    /// Mirrors the shown workspace (the active session) into the download
+    /// coordinator so Linux download notices attribute to the workspace the
+    /// user sees. Called after every `active_session` transition.
+    fn sync_shown_download_page(&self, app_handle: &tauri::AppHandle) {
+        let page = self.active_session.as_deref().and_then(|session_id| {
+            let workspace = self.workspaces.get(session_id)?;
+            let tab = active_entry(workspace)?.token.clone();
+            Some(super::super::DownloadPage {
+                session_id: session_id.to_string(),
+                tab,
+            })
+        });
+        app_handle
+            .state::<super::super::BrowserDownloads>()
+            .set_shown_page(page);
+    }
+
     pub fn show(
         &mut self,
         window: &tauri::Window,
@@ -1332,6 +1407,7 @@ impl<P: PlatformWebviewConfig> DesktopBrowserSurface<P> {
                 workspace.bounds = previous_bounds;
             }
             self.active_session = None;
+            self.sync_shown_download_page(window.app_handle());
             if let Some(previous_session) = previous_active.as_deref() {
                 if let Some(previous) = self.workspaces.get_mut(previous_session) {
                     previous.visible = true;
@@ -1350,9 +1426,11 @@ impl<P: PlatformWebviewConfig> DesktopBrowserSurface<P> {
                     }
                 }
             }
+            self.sync_shown_download_page(window.app_handle());
             return Err(error);
         }
         self.active_session = Some(session_id.to_string());
+        self.sync_shown_download_page(window.app_handle());
         Ok(true)
     }
 
@@ -1386,6 +1464,9 @@ impl<P: PlatformWebviewConfig> DesktopBrowserSurface<P> {
                 }
                 self.active_session = None;
             }
+        }
+        if let Some(app) = app {
+            self.sync_shown_download_page(app);
         }
         Ok(())
     }
@@ -1456,6 +1537,7 @@ impl<P: PlatformWebviewConfig> DesktopBrowserSurface<P> {
         };
         if let Some(app) = app {
             emit_control_changed(app, session_id, previous_tab, snapshot);
+            self.sync_shown_download_page(app);
         }
         Ok(true)
     }
@@ -1609,6 +1691,7 @@ impl<P: PlatformWebviewConfig> DesktopBrowserSurface<P> {
             // releases. Emit the current snapshot so a late Agent event cannot
             // overwrite the updated User owner in the UI.
             emit_control_changed(app, session_id, tab_token, control.snapshot());
+            self.sync_shown_download_page(app);
         }
         if owner != NativeControlOwner::Agent {
             if let Err(error) = self.persist_workspace(session_id) {
@@ -1846,9 +1929,10 @@ impl<P: PlatformWebviewConfig> DesktopBrowserSurface<P> {
                 .close()
                 .map_err(|error| format!("Failed to close pending browser tab: {error}"))?;
         }
-        super::unregister_browser_core_webview_binding(&label);
+        forget_tab_surface(app, &label);
         self.staged_tabs.remove(&staged_key);
         self.staged_user_tabs.remove(&staged_key);
+        self.staged_popup_tabs.remove(&staged_key);
         Ok(true)
     }
 
@@ -1915,7 +1999,7 @@ impl<P: PlatformWebviewConfig> DesktopBrowserSurface<P> {
         if committed.is_none() {
             return Ok(false);
         }
-        super::unregister_browser_core_webview_binding(&entry.label);
+        forget_tab_surface(app, &entry.label);
         if let Err(error) = self.persist_workspace(session_id) {
             eprintln!("[browser] Failed to persist mapping after creation compensation: {error}");
         }
@@ -1933,6 +2017,9 @@ impl<P: PlatformWebviewConfig> DesktopBrowserSurface<P> {
                 .get(session_id)
                 .expect("workspace still exists after compensation commit");
             emit_control_changed(app, session_id, &workspace.active_tab, control.snapshot());
+            // The compensation can change the active tab (the removed tab may
+            // have been active), so the shown-workspace mirror follows.
+            self.sync_shown_download_page(app);
         }
         Ok(true)
     }
@@ -1958,9 +2045,10 @@ impl<P: PlatformWebviewConfig> DesktopBrowserSurface<P> {
                     format!("Failed to close user browser tab awaiting publication: {error}")
                 })?;
             }
-            super::unregister_browser_core_webview_binding(&label);
+            forget_tab_surface(app, &label);
             self.staged_tabs.remove(&staged_key);
             self.staged_user_tabs.remove(&staged_key);
+            self.staged_popup_tabs.remove(&staged_key);
             return Ok(true);
         }
         let Some(workspace) = self.workspaces.get(session_id) else {
@@ -2050,9 +2138,10 @@ impl<P: PlatformWebviewConfig> DesktopBrowserSurface<P> {
                 }
             }
         }
-        super::unregister_browser_core_webview_binding(&entry.label);
+        forget_tab_surface(Some(app), &entry.label);
         let snapshot = workspace.control.snapshot();
         emit_control_changed(app, session_id, &workspace.active_tab, snapshot);
+        self.sync_shown_download_page(app);
         // WebView close is an irreversible physical commit. A later snapshot
         // failure must not disguise success as failure, or retry reports that the
         // tab is absent. Preserve success and let later state refresh repair it.
@@ -2107,6 +2196,11 @@ impl<P: PlatformWebviewConfig> DesktopBrowserSurface<P> {
         }
         if !self.has_sessions() {
             self.active_session = None;
+            if let Some(app) = app {
+                app.state::<super::super::BrowserDownloads>()
+                    .forget_all_pages();
+                self.sync_shown_download_page(app);
+            }
             self.data_directory = None;
             self.platform.reset();
         }
@@ -2164,7 +2258,13 @@ impl<P: PlatformWebviewConfig> DesktopBrowserSurface<P> {
         let app = app.ok_or_else(|| {
             "App handle is not ready; cannot reconcile failed browser restore".to_string()
         })?;
-        self.quarantine_workspace_for_failed_restore(session_id)?;
+        let quarantine_result = self.quarantine_workspace_for_failed_restore(session_id);
+        // Quarantine revokes the failed session's visibility even when its
+        // durable cleanup fails, so the mirror must stop naming it before any
+        // early return, for the same reason an ordinary session close does: a
+        // stale page would admit downloads into a dead session.
+        self.sync_shown_download_page(app);
+        quarantine_result?;
         self.reap_quarantined_for_session(app, session_id)?;
         Ok(self.has_sessions())
     }
@@ -2208,6 +2308,12 @@ impl<P: PlatformWebviewConfig> DesktopBrowserSurface<P> {
             errors.push(error);
         }
 
+        if errors.is_empty() {
+            // The session's tabs are all gone; their attribution pages go
+            // with them.
+            app.state::<super::super::BrowserDownloads>()
+                .forget_session_pages(session_id);
+        }
         let workspace_empty = self
             .workspaces
             .get(session_id)
@@ -2258,6 +2364,10 @@ impl<P: PlatformWebviewConfig> DesktopBrowserSurface<P> {
             && !self.workspaces.contains_key(session_id)
         {
             self.active_session = None;
+            // The mirror must stop naming the closed session, or a download
+            // from a remaining hidden session would be admitted against the
+            // dead page and its notice dropped by every surviving session.
+            self.sync_shown_download_page(app);
         }
         let has_remaining = self.has_sessions();
         if errors.is_empty() {
@@ -2279,6 +2389,8 @@ impl<P: PlatformWebviewConfig> DesktopBrowserSurface<P> {
         if !has_entries {
             self.staged_user_tabs
                 .retain(|(owner_session, _), _| owner_session != session_id);
+            self.staged_popup_tabs
+                .retain(|(owner_session, _), _| owner_session != session_id);
             return Ok(());
         }
         let app = app.ok_or_else(|| {
@@ -2287,7 +2399,9 @@ impl<P: PlatformWebviewConfig> DesktopBrowserSurface<P> {
         reconcile_staged_close(
             &mut self.staged_tabs,
             &mut self.staged_user_tabs,
+            &mut self.staged_popup_tabs,
             session_id,
+            Some(app),
             |entry| {
                 if let Some(webview) = app.get_webview(&entry.label) {
                     webview
@@ -2532,7 +2646,7 @@ impl<P: PlatformWebviewConfig> DesktopBrowserSurface<P> {
             return Err("browser/url-not-allowed".to_string());
         }
         let staged_key = (session_id.to_string(), tab_token.to_string());
-        if let Some(background) = self.staged_user_tabs.get(&staged_key).copied() {
+        if self.staged_user_tabs.contains_key(&staged_key) {
             let entry =
                 self.staged_tabs.get(&staged_key).cloned().ok_or_else(|| {
                     "User tab awaiting publication has incomplete state".to_string()
@@ -2556,61 +2670,7 @@ impl<P: PlatformWebviewConfig> DesktopBrowserSurface<P> {
                     "Hidden browser tab initial navigation failed: {error}"
                 ));
             }
-
-            let (snapshot, active_tab) = {
-                let workspace = self
-                    .workspaces
-                    .get_mut(session_id)
-                    .ok_or_else(|| "Browser workspace does not exist".to_string())?;
-                let control = Arc::clone(&workspace.control);
-                let previous_active = workspace.active_tab.clone();
-                workspace.tabs.insert(entry.clone())?;
-                if !background {
-                    workspace.active_tab = tab_token.to_string();
-                }
-                let snapshot = control.bump(Some(NativeControlOwner::User));
-                if let Err(error) = persist_workspace_snapshot(workspace, snapshot.revision) {
-                    let _ = workspace.tabs.remove_token(tab_token);
-                    workspace.active_tab = previous_active.clone();
-                    let rollback = control.bump(Some(NativeControlOwner::User));
-                    if let Err(restore_error) =
-                        persist_workspace_snapshot(workspace, rollback.revision)
-                    {
-                        eprintln!(
-                            "[browser] Failed to roll back user pending-tab mapping: {restore_error}"
-                        );
-                    }
-                    emit_control_changed(app, session_id, &workspace.active_tab, rollback);
-                    return Err(error);
-                }
-                if !background && workspace.visible {
-                    if let Err(error) = show_active_workspace(app, workspace) {
-                        let _ = workspace.tabs.remove_token(tab_token);
-                        workspace.active_tab = previous_active;
-                        Self::rollback_user_mutation_and_redisplay(
-                            app,
-                            workspace,
-                            session_id,
-                            &control,
-                            None,
-                            "Failed to roll back user pending-tab display mapping",
-                            "Failed to roll back user pending-tab physical surface",
-                        );
-                        return Err(error);
-                    }
-                }
-                (snapshot, workspace.active_tab.clone())
-            };
-
-            entry.publish();
-            self.staged_tabs.remove(&staged_key);
-            self.staged_user_tabs.remove(&staged_key);
-            emit_control_changed(app, session_id, &active_tab, snapshot);
-            if let Err(error) = self.persist_restore_workspace(app, session_id) {
-                eprintln!(
-                    "[browser] User tab published but restore-manifest refresh failed: {error}"
-                );
-            }
+            self.publish_staged_user_tab(app, session_id, tab_token)?;
             return Ok(true);
         }
 
@@ -2662,6 +2722,407 @@ impl<P: PlatformWebviewConfig> DesktopBrowserSurface<P> {
             }
         }
         Ok(true)
+    }
+
+    /// Publishes a bound, already-navigating staged user tab: inserts it into
+    /// the workspace (activating and showing it unless it was staged in the
+    /// background), bumps control, and drops every staging record. Shared by
+    /// the ordinary create path (`navigate_tab_after_bind`) and the deferred
+    /// popup paths below, so both keep the exact same rollback discipline.
+    fn publish_staged_user_tab(
+        &mut self,
+        app: &tauri::AppHandle,
+        session_id: &str,
+        tab_token: &str,
+    ) -> Result<(), String> {
+        let staged_key = (session_id.to_string(), tab_token.to_string());
+        let Some(background) = self.staged_user_tabs.get(&staged_key).copied() else {
+            return Err("User tab awaiting publication has incomplete state".to_string());
+        };
+        let entry = self
+            .staged_tabs
+            .get(&staged_key)
+            .cloned()
+            .ok_or_else(|| "User tab awaiting publication has incomplete state".to_string())?;
+        if entry.automation_target.is_none() {
+            return Err("Tab is not bound to an authoritative host automation target".to_string());
+        }
+
+        let (snapshot, active_tab) = {
+            let workspace = self
+                .workspaces
+                .get_mut(session_id)
+                .ok_or_else(|| "Browser workspace does not exist".to_string())?;
+            let control = Arc::clone(&workspace.control);
+            let previous_active = workspace.active_tab.clone();
+            workspace.tabs.insert(entry.clone())?;
+            if !background {
+                workspace.active_tab = tab_token.to_string();
+            }
+            let snapshot = control.bump(Some(NativeControlOwner::User));
+            if let Err(error) = persist_workspace_snapshot(workspace, snapshot.revision) {
+                let _ = workspace.tabs.remove_token(tab_token);
+                workspace.active_tab = previous_active.clone();
+                let rollback = control.bump(Some(NativeControlOwner::User));
+                if let Err(restore_error) = persist_workspace_snapshot(workspace, rollback.revision)
+                {
+                    eprintln!(
+                        "[browser] Failed to roll back user pending-tab mapping: {restore_error}"
+                    );
+                }
+                emit_control_changed(app, session_id, &workspace.active_tab, rollback);
+                return Err(error);
+            }
+            if !background && workspace.visible {
+                if let Err(error) = show_active_workspace(app, workspace) {
+                    let _ = workspace.tabs.remove_token(tab_token);
+                    workspace.active_tab = previous_active;
+                    Self::rollback_user_mutation_and_redisplay(
+                        app,
+                        workspace,
+                        session_id,
+                        &control,
+                        None,
+                        "Failed to roll back user pending-tab display mapping",
+                        "Failed to roll back user pending-tab physical surface",
+                    );
+                    return Err(error);
+                }
+            }
+            (snapshot, workspace.active_tab.clone())
+        };
+
+        entry.publish();
+        self.staged_tabs.remove(&staged_key);
+        self.staged_user_tabs.remove(&staged_key);
+        self.staged_popup_tabs.remove(&staged_key);
+        emit_control_changed(app, session_id, &active_tab, snapshot);
+        self.sync_shown_download_page(app);
+        if let Err(error) = self.persist_restore_workspace(app, session_id) {
+            eprintln!("[browser] User tab published but restore-manifest refresh failed: {error}");
+        }
+        Ok(())
+    }
+
+    /// Navigates a bound, staged user popup to its target WITHOUT publishing
+    /// it. A popup that turns out to be a direct file download never commits,
+    /// so the hidden surface must not adopt a visible tab: it either publishes
+    /// on the first real page commit (see `staged_popup_tabs`), is closed once
+    /// its download settles, or — if no verdict ever arrives — is published as
+    /// a plain tab after the watchdog bound, which is exactly the pre-deferral
+    /// behavior. Until one of those runs, no tab chip, workspace entry, or
+    /// restore state exists for it. The download itself streams inside the
+    /// hidden surface and is handled by the shared download coordinator, so
+    /// closing any visible tab can no longer fail the transfer.
+    ///
+    /// Returns false when the staged user tab vanished (caller rolls back);
+    /// an error means the caller must roll the whole staged tab back too.
+    pub fn stage_popup_without_publication(
+        &mut self,
+        app: Option<&tauri::AppHandle>,
+        session_id: &str,
+        tab_token: &str,
+        url: &str,
+    ) -> Result<bool, String> {
+        let app = app.ok_or_else(|| "App handle is not ready".to_string())?;
+        if !is_trackable_surface_url(url) {
+            return Err("browser/url-not-allowed".to_string());
+        }
+        let staged_key = (session_id.to_string(), tab_token.to_string());
+        if !self.staged_user_tabs.contains_key(&staged_key) {
+            return Ok(false);
+        }
+        let entry = self
+            .staged_tabs
+            .get(&staged_key)
+            .cloned()
+            .ok_or_else(|| "User tab awaiting publication has incomplete state".to_string())?;
+        if entry.automation_target.is_none() {
+            return Err("Tab is not bound to an authoritative host automation target".to_string());
+        }
+        // A popup loop (window.open per animation frame) must not accumulate
+        // hidden verdict-pending surfaces without bound.
+        if self.staged_popup_tabs.len() >= MAX_STAGED_POPUPS {
+            // The click would otherwise silently do nothing: surface the
+            // denial like the untrackable-URL rejection does, so the
+            // frontend can show its blocked-navigation notice.
+            let _ = app.emit(
+                "browser:navigation-blocked",
+                json!({
+                    "sessionId": session_id,
+                    "scheme": url
+                        .parse::<tauri::Url>()
+                        .map(|url| url.scheme().to_string())
+                        .unwrap_or_default(),
+                }),
+            );
+            return Err("Too many page windows are still resolving".to_string());
+        }
+        let webview = app
+            .get_webview(&entry.label)
+            .ok_or_else(|| "Browser surface awaiting publication does not exist".to_string())?;
+        let target_url = marked_blank_url(url, tab_token);
+        let target_url = target_url
+            .parse()
+            .map_err(|error| format!("Browser URL is invalid: {error}"))?;
+        entry.begin_external_navigation(true);
+        // Round-2 review (J P2, round two): the generation is RESERVED before
+        // the navigation is exposed to the engine. `webview.navigate` proxies
+        // to the UI thread, so this popup's own download Requested can fire
+        // while the worker is still between navigate and the record insert —
+        // a watermark captured there must already cover this popup, or the
+        // deferred mark rejects the very record the event belongs to and its
+        // watchdog publishes the blank visible tab. A failed navigation
+        // merely burns one generation (the sequence is monotone; gaps are
+        // meaningless).
+        let staged_generation = NEXT_STAGED_POPUP_GENERATION.fetch_add(1, Ordering::Relaxed) + 1;
+        if let Err(error) = webview.navigate(target_url) {
+            entry.cancel_active_navigation();
+            return Err(format!(
+                "Hidden browser tab initial navigation failed: {error}"
+            ));
+        }
+        self.staged_popup_tabs.insert(
+            staged_key,
+            StagedPopup {
+                url: url.to_string(),
+                hosting_download: false,
+                staged_generation,
+            },
+        );
+        // Verdict watchdog. Live tokens are unique (`fresh_tab_token` dedupes
+        // against every live token across sessions, staging, and quarantine),
+        // so the record's presence is the generation guard: publish (the
+        // pre-deferral behavior) unless a download claimed the surface
+        // meanwhile.
+        let watchdog_app = app.clone();
+        let watchdog_session = session_id.to_string();
+        let watchdog_token = tab_token.to_string();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(STAGED_POPUP_VERDICT_TIMEOUT).await;
+            watchdog_app
+                .state::<super::super::BrowserManager>()
+                .publish_staged_popup_tab_if_page(&watchdog_session, &watchdog_token);
+        });
+        Ok(true)
+    }
+
+    /// Publishes a staged popup once the engine proved its navigation is a
+    /// page — on the first commit (`PageLoadEvent::Started` maps to
+    /// didCommitNavigation / ContentLoading / LoadEvent::Committed, none of
+    /// which fire for a navigation converted to a download on the three
+    /// engines) or at the watchdog bound. A popup that admitted a download
+    /// never publishes: its transfer lives in this surface, and closing the
+    /// surface would kill it. No-op when the verdict already resolved the
+    /// popup some other way.
+    pub fn publish_staged_popup_tab_if_page(
+        &mut self,
+        app: Option<&tauri::AppHandle>,
+        session_id: &str,
+        tab_token: &str,
+    ) -> Result<bool, String> {
+        let staged_key = (session_id.to_string(), tab_token.to_string());
+        if !self.staged_popup_tabs.contains_key(&staged_key) {
+            return Ok(false);
+        }
+        if self
+            .staged_popup_tabs
+            .get(&staged_key)
+            .is_some_and(|popup| popup.hosting_download)
+        {
+            return Ok(false);
+        }
+        let Some(app) = app else {
+            return Err("App handle is not ready".to_string());
+        };
+        self.publish_staged_user_tab(app, session_id, tab_token)?;
+        Ok(true)
+    }
+
+    /// Compensates a failed deferred popup publication — but only while the
+    /// surface is still an unclaimed staged popup. The compensation runs on
+    /// the async runtime after the surface guard was dropped, so a parallel
+    /// verdict spawn may have resolved the popup in between: a racing
+    /// publication removed the staging records, and falling through to
+    /// `rollback_user_created_tab`'s workspace branch here would close the
+    /// freshly published visible tab the other spawn just handed the user. A
+    /// download-claimed popup belongs to its settlement instead, whose
+    /// `Finished` closes the surface once the transfer reports. Runs under
+    /// the surface lock in one critical section, so the check and the
+    /// rollback cannot interleave with a resolving verdict.
+    pub fn rollback_staged_popup_publish_failure(
+        &mut self,
+        app: Option<&tauri::AppHandle>,
+        session_id: &str,
+        tab_token: &str,
+    ) -> Result<bool, String> {
+        let staged_key = (session_id.to_string(), tab_token.to_string());
+        match self.staged_popup_tabs.get(&staged_key) {
+            // The download owns the surface now; its settlement closes it.
+            Some(popup) if popup.hosting_download => return Ok(false),
+            Some(_) => {}
+            // Another verdict already published, settled, or rolled the
+            // popup back: nothing left to compensate.
+            None => return Ok(false),
+        }
+        // Unclaimed and still staged: this compensation is the verdict that
+        // owns the popup, so the full rollback applies.
+        self.rollback_user_created_tab(app, session_id, tab_token)?;
+        Ok(true)
+    }
+
+    /// Marks every staged popup that this download event belongs to: the
+    /// popup whose surface label matches when the event names a real webview
+    /// (macOS/Windows fire per-tab handlers), otherwise — only when the
+    /// engine cannot name the requesting webview at all (Linux reports
+    /// through one context-level handler) — every popup of the attributed
+    /// session whose URL equals the event's. Runs at
+    /// `DownloadEvent::Requested` — before the admission verdict — so even a
+    /// refused download (live cap, unusable staging) keeps its popup
+    /// unpublished instead of adopting a blank tab.
+    ///
+    /// Residuals of the URL branch (Linux): a redirected download URL, a
+    /// dropped or percent-normalized fragment, or engine-side URL
+    /// normalization differences can all miss the popup's staged URL — the
+    /// mark never lands and the verdict watchdog fails open to the
+    /// pre-deferral behavior (a visible tab around the transfer). A popup
+    /// of a background session is attributed to the shown session's
+    /// downloads (the context-level handler reports the always-live download
+    /// surface, and `page_for_request` falls back to it), so its mark can
+    /// miss the same way — and because the shown workspace is read per
+    /// event, switching the shown session between `Requested` and `Finished`
+    /// can leave a marked popup with no settle that can ever reach it: it
+    /// stays claimed until session close (bounded by the staging cap). A
+    /// same-session published-tab download of the identical URL can also be
+    /// mistaken for the popup's own transfer, and a same-URL page popup is
+    /// then marked — and at settlement closed — with it. On macOS, whether a
+    /// refused download always
+    /// produces the cancellation report that settles its popup rests on
+    /// WebKit's documented download lifecycle, not on an engine test; a
+    /// popup whose report never arrives stays hidden, claimed, until session
+    /// close (bounded by the staging cap).
+    ///
+    /// Spawned off the engine callback by `handle_download_event`: the
+    /// surface lock must never be taken inside a wry delegate, where a
+    /// parallel tab creation may already be blocked on the UI thread holding
+    /// it.
+    pub fn note_staged_popup_download(
+        &mut self,
+        label: Option<&str>,
+        session: Option<&str>,
+        url: &str,
+        max_generation: u64,
+    ) -> bool {
+        let matched = staged_popup_keys_for_download(
+            &self.staged_tabs,
+            &self.staged_popup_tabs,
+            label,
+            session,
+            url,
+        );
+        let mut matched_any = false;
+        for key in &matched {
+            if let Some(popup) = self.staged_popup_tabs.get_mut(key) {
+                // Round-2 review (J P2): the mark is spawned off the wry
+                // delegate and may run after its popup settled. A same-URL
+                // popup staged since the event carries a NEWER generation —
+                // claiming it would hide an unrelated page behind a claim no
+                // Finished will ever release. Only records staged at or
+                // before the event's watermark are the event's own.
+                if popup.staged_generation <= max_generation {
+                    popup.hosting_download = true;
+                    matched_any = true;
+                }
+            }
+        }
+        matched_any
+    }
+
+    /// Closes the staged popup whose download just settled. The engine's
+    /// `Finished` covers success and failure alike — including the
+    /// cancellation report of a refused download — so every download popup
+    /// surface is torn down here and nothing is left hidden. Settlement
+    /// prefers a popup whose `Requested` mark landed; when the candidates
+    /// were matched only by URL (no webview identity), an unclaimed popup is
+    /// still settled so a late mark can never strand a finished transfer.
+    /// `release_siblings` tells whether the settled URL still has live
+    /// transfers (`BrowserDownloads::in_flight_for_url` after the report):
+    /// when it does, the same-URL siblings keep their claims — two genuine
+    /// same-URL downloads on Linux are marked wholesale, and releasing the
+    /// surviving claim would let the sibling's watchdog publish a visible
+    /// tab around its own streaming transfer. On Linux that tab's close
+    /// cannot kill the transfer (completions arrive through the never-closed
+    /// download surface), but the stray visible tab is the pre-deferral
+    /// failure shape this fix removes.
+    /// Once nothing of the URL streams, every sibling's claim is released so
+    /// a page popup the URL over-marked can still publish by its verdict,
+    /// and no staging cap slot is held for a transfer that will never report
+    /// again. A sibling released only after its one-shot watchdog was spent
+    /// while claimed (settlements later than the verdict bound) stays staged
+    /// until session close — the same slow-transfer scale the verdict bound
+    /// already discloses. Spawned off the engine callback for the same lock
+    /// reason as the mark.
+    pub fn settle_staged_popup_download(
+        &mut self,
+        app: Option<&tauri::AppHandle>,
+        label: Option<&str>,
+        session: Option<&str>,
+        url: &str,
+        release_siblings: bool,
+    ) -> bool {
+        let mut matched = staged_popup_keys_for_download(
+            &self.staged_tabs,
+            &self.staged_popup_tabs,
+            label,
+            session,
+            url,
+        );
+        // A claimed popup is the download the events belong to as far as
+        // anything observable says; prefer it over an unclaimed same-URL
+        // sibling (a pending page), then keep deterministic order.
+        matched.sort_by(|a, b| {
+            let claimed = |key: &(String, String)| {
+                self.staged_popup_tabs
+                    .get(key)
+                    .is_some_and(|popup| popup.hosting_download)
+            };
+            claimed(b).cmp(&claimed(a)).then_with(|| a.cmp(b))
+        });
+        let Some(key) = matched.first().cloned() else {
+            return false;
+        };
+        let Some(entry) = self.staged_tabs.get(&key).cloned() else {
+            // Invariant breach (staged_popup_tabs ⊆ staged_tabs); drop the
+            // dangling popup record so it cannot block the cap forever.
+            self.staged_popup_tabs.remove(&key);
+            return false;
+        };
+        self.staged_popup_tabs.remove(&key);
+        self.staged_user_tabs.remove(&key);
+        self.staged_tabs.remove(&key);
+        // The settled URL is spent once nothing of it streams: release the
+        // claim of every sibling so a page popup the URL over-marked can
+        // still publish by its verdict. While the URL still streams, the
+        // siblings keep their claims and their watchdogs stay suppressed.
+        if release_siblings {
+            for sibling in matched.iter().skip(1) {
+                if let Some(popup) = self.staged_popup_tabs.get_mut(sibling) {
+                    popup.hosting_download = false;
+                }
+            }
+        }
+        if let Some(webview) = app.and_then(|app| app.get_webview(&entry.label)) {
+            if let Err(error) = webview.close() {
+                // The transfer is already settled, so an uncloseable child is
+                // a pure leak: keep it owned for cleanup/capacity like the
+                // build-failure survivors instead of dropping its record.
+                eprintln!("[browser] Failed to close download popup surface: {error}");
+                self.quarantined_tabs.insert(key, entry);
+                return true;
+            }
+        }
+        forget_tab_surface(app, &entry.label);
+        true
     }
 
     pub fn history_step(
@@ -3108,6 +3569,213 @@ fn complete_absent_prepare_rollback(
     Ok(Some(has_remaining_sessions))
 }
 
+/// Routes an engine download event to the coordinator. Both events arrive on
+/// the native UI thread; the coordinator answers at once and keeps the OS
+/// save dialog off this stack. The page is resolved from the webview label at
+/// event time and falls back to the shown workspace: on Linux every download
+/// arrives through the always-live download surface, so the label there is
+/// the surface's own and cannot name the requesting tab.
+fn handle_download_event(webview: tauri::Webview<tauri::Wry>, event: DownloadEvent<'_>) -> bool {
+    let app = webview.app_handle();
+    let downloads = app.state::<super::super::BrowserDownloads>();
+    match event {
+        DownloadEvent::Requested { url, destination } => {
+            // A staged popup whose navigation becomes a download is a download
+            // popup: mark it before the admission verdict so its watchdog can
+            // never publish a visible tab around a streaming transfer. The
+            // surface lock must not be taken inside a wry delegate (a parallel
+            // tab creation may be blocked on the UI thread holding it), so the
+            // mark is spawned like every other deferred effect.
+            //
+            // Only a label that names a registered browser page may claim
+            // popups by identity. Linux's context-level handler reports the
+            // never-registered download surface, so such an event carries no
+            // webview identity at all and may only ever match inside the
+            // session the download was attributed to.
+            let popup_app = app.clone();
+            let popup_url = url.to_string();
+            let popup_page = downloads.page_for_request(webview.label());
+            let popup_label = if downloads.page_for_label(webview.label()).is_some() {
+                Some(webview.label().to_string())
+            } else {
+                None
+            };
+            let popup_session = popup_page.as_ref().map(|page| page.session_id.clone());
+            // The watermark is read on the delegate thread lock-free (an
+            // atomic load, not the surface lock): every popup staged before
+            // this event has a generation at or below it.
+            let popup_generation = NEXT_STAGED_POPUP_GENERATION.load(Ordering::Relaxed);
+            tauri::async_runtime::spawn(async move {
+                popup_app
+                    .state::<super::super::BrowserManager>()
+                    .note_staged_popup_download(
+                        popup_label.as_deref(),
+                        popup_session.as_deref(),
+                        &popup_url,
+                        popup_generation,
+                    );
+            });
+            match popup_page {
+                Some(page) => downloads.requested(app, page, &url, destination),
+                // No shown workspace (Linux): the download is refused, and
+                // the engine's cancellation report for it must be spent as
+                // noise instead of failing a live same-URL transfer.
+                None => {
+                    eprintln!("[browser] Download denied: no shown workspace to attribute it to");
+                    downloads.note_refusal(&url);
+                    false
+                }
+            }
+        }
+        DownloadEvent::Finished { url, path, success } => {
+            downloads.finished(app, &url, path.as_deref(), success);
+            // The transfer settled: a staged popup hosting it has served its
+            // purpose and is closed off the engine callback (closing a webview
+            // inside wry's borrowed handler is unsupported — the same
+            // discipline as the save dialog). Finished does not depend on the
+            // Requested mark having landed first, and carries the same
+            // identity rules as the mark above: a real webview label is
+            // authoritative, an anonymous context-level event may only settle
+            // inside its attributed session. The URL's sibling claims are
+            // only released once none of its transfers still stream, so two
+            // genuine same-URL downloads cannot publish each other's tabs.
+            let popup_app = app.clone();
+            let popup_url = url.to_string();
+            let popup_page = downloads.page_for_request(webview.label());
+            let popup_label = if downloads.page_for_label(webview.label()).is_some() {
+                Some(webview.label().to_string())
+            } else {
+                None
+            };
+            let popup_session = popup_page.as_ref().map(|page| page.session_id.clone());
+            let popup_release_siblings = downloads.in_flight_for_url(&url) == 0;
+            tauri::async_runtime::spawn(async move {
+                popup_app
+                    .state::<super::super::BrowserManager>()
+                    .settle_staged_popup_download(
+                        popup_label.as_deref(),
+                        popup_session.as_deref(),
+                        &popup_url,
+                        popup_release_siblings,
+                    );
+            });
+            false
+        }
+        _ => false,
+    }
+}
+
+/// On Linux one always-live download surface owns the only context-level
+/// download handler (see `ensure_download_surface`); other engines attach a
+/// handler per tab because every event arrives in the downloading webview's
+/// own handler with the correct webview.
+fn attach_per_tab_download_handler<P: PlatformWebviewConfig>(
+    app: &tauri::AppHandle,
+    window: &tauri::Window,
+    platform: &P,
+    data_directory: &Path,
+) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        !ensure_download_surface(app, window, platform, data_directory)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (app, window, platform, data_directory);
+        true
+    }
+}
+
+/// Builds the always-live download surface once: a hidden webview on the
+/// shared browser WebContext that is never closed. wry registers one
+/// context-level download handler per webview build with no dedupe or
+/// disconnect, and on Linux tauri-runtime-wry keeps that WebContext alive for
+/// the whole process, so the first-connected handler answers every download
+/// forever — and tauri resolves each handler's `webview` from its build-time
+/// label, meaning the first-built tab answered for every tab and, once
+/// closed, made wry cancel every download before any app code ran. Routing
+/// all Linux downloads through this never-closed surface removes both
+/// failure modes; its notices are attributed to the shown workspace (see
+/// `BrowserDownloads::shown_page`). Returns false when the surface could not
+/// be created, in which case this build falls back to a per-tab handler.
+#[cfg(target_os = "linux")]
+fn ensure_download_surface<P: PlatformWebviewConfig>(
+    app: &tauri::AppHandle,
+    window: &tauri::Window,
+    platform: &P,
+    data_directory: &Path,
+) -> bool {
+    if app.get_webview(DOWNLOAD_SURFACE_LABEL).is_some() {
+        return true;
+    }
+    let Ok(url) = tauri::Url::parse("about:blank") else {
+        app.state::<super::super::BrowserDownloads>()
+            .mark_unavailable();
+        return false;
+    };
+    // Unfocused: wry would otherwise `grab_focus` the 1x1 surface when it
+    // builds it. (It also `show_all`s unconditionally for child webviews —
+    // tauri exposes no visible flag there — so the hide below stays needed.)
+    let builder =
+        WebviewBuilder::new(DOWNLOAD_SURFACE_LABEL, WebviewUrl::External(url)).focused(false);
+    let Ok(builder) = platform.configure_builder(builder, data_directory) else {
+        app.state::<super::super::BrowserDownloads>()
+            .mark_unavailable();
+        return false;
+    };
+    let Ok(webview) = window.add_child(
+        builder.on_download(handle_download_event),
+        PhysicalPosition::new(0, 0),
+        PhysicalSize::new(1, 1),
+    ) else {
+        eprintln!(
+            "[browser] Download surface unavailable; downloads are refused with the unavailable reason"
+        );
+        app.state::<super::super::BrowserDownloads>()
+            .mark_unavailable();
+        return false;
+    };
+    // The surface is never attached to the visible slot and never shown; it
+    // exists only so its handler chain stays alive.
+    if webview.hide().is_err() {
+        // Closing the surface does not disconnect the context-level handler
+        // it registered, so this surface's handler stays first-connected on
+        // the shared context. `mark_unavailable` is sticky, which keeps the
+        // refusal honest: a later build's replacement surface could never
+        // win the decide-destination race against that dead handler anyway
+        // (see this function's doc comment).
+        let _ = webview.close();
+        eprintln!(
+            "[browser] Download surface could not be hidden; downloads are refused with the unavailable reason"
+        );
+        app.state::<super::super::BrowserDownloads>()
+            .mark_unavailable();
+        return false;
+    }
+    true
+}
+
+/// Drops a closed tab's surface bookkeeping: the core binding and the
+/// download attribution page share the label lifecycle.
+fn forget_tab_surface(app: Option<&tauri::AppHandle>, label: &str) {
+    super::unregister_browser_core_webview_binding(label);
+    if let Some(app) = app {
+        let downloads = app.state::<super::super::BrowserDownloads>();
+        // On the engines whose download delegate dies with the webview (macOS,
+        // Windows), a closed tab can no longer deliver completions for its
+        // in-flight downloads: settle them now, so the record does not hold a
+        // live slot until restart and its URL's completion batch does not wait
+        // forever for a report that will never come. Linux is excluded: its
+        // completions arrive through the never-closed download surface and
+        // survive tab close.
+        #[cfg(not(target_os = "linux"))]
+        if let Some(page) = downloads.page_for_label(label) {
+            downloads.reports_lost(Some(app), &page);
+        }
+        downloads.unregister_page(label);
+    }
+}
+
 fn build_webview<P: PlatformWebviewConfig>(
     platform: &P,
     app: &tauri::AppHandle,
@@ -3136,6 +3804,16 @@ fn build_webview<P: PlatformWebviewConfig>(
         })?;
     let page_id = next_native_page_id().map_err(|error| Box::new(WebviewBuildError::new(error)))?;
     let label = format!("{WEBVIEW_LABEL_PREFIX}{tab_token}");
+    // Attribution for downloads is resolved from this label at event time (see
+    // `BrowserDownloads::pages`): Linux accumulates one WebKit context handler
+    // per tab, so no page captured per build can be trusted there.
+    app.state::<super::super::BrowserDownloads>().register_page(
+        &label,
+        super::super::DownloadPage {
+            session_id: session_id.to_string(),
+            tab: tab_token.to_string(),
+        },
+    );
     if let Some(stale) = app.get_webview(&label) {
         stale.close().map_err(|e| {
             Box::new(WebviewBuildError::new(format!(
@@ -3143,6 +3821,11 @@ fn build_webview<P: PlatformWebviewConfig>(
             )))
         })?;
     }
+    // One always-live download surface per process owns Linux downloads; a
+    // per-tab handler is attached everywhere else (and on Linux only when the
+    // surface itself could not be created).
+    let attach_per_tab_download_handler =
+        attach_per_tab_download_handler(app, &window, platform, data_directory);
 
     let navigation_app = app.clone();
     let navigation_session_id = session_id.to_string();
@@ -3175,9 +3858,6 @@ fn build_webview<P: PlatformWebviewConfig>(
     let popup_tab_token = tab_token.to_string();
     let popup_control = Arc::clone(&control);
     let popup_publication = Arc::clone(&publication);
-    let download_app = app.clone();
-    let download_session_id = session_id.to_string();
-    let download_tab_token = tab_token.to_string();
     let cdp_tab_token = platform
         .capabilities()
         .chrome_devtools_protocol
@@ -3197,34 +3877,27 @@ fn build_webview<P: PlatformWebviewConfig>(
     let builder = match platform.configure_builder(builder, data_directory) {
         Ok(builder) => builder,
         Err(error) => {
-            super::unregister_browser_core_webview_binding(&label);
+            forget_tab_surface(Some(app), &label);
             return Err(Box::new(WebviewBuildError::new(error)));
         }
     }
         // BrowserCore runs in every frame on all three desktop engines. The
         // script exposes DOM-only helpers; native input remains behind the
         // task lease in Rust and is never callable by page JavaScript.
-        .initialization_script_for_all_frames(init_script)
-        .on_download(move |_webview, event| {
-            if let DownloadEvent::Requested { url, .. } = event {
-                // URLs may contain one-time tokens or query parameters. Expose
-                // only the origin to UI and never record a local destination.
-                // Embedded downloads are denied; users can use a system browser.
-                let source = match (url.scheme(), url.host_str()) {
-                    (scheme, Some(host)) => format!("{scheme}://{host}"),
-                    (scheme, None) => format!("{scheme}:"),
-                };
-                let _ = download_app.emit(
-                    "browser:download-blocked",
-                    json!({
-                        "sessionId": download_session_id,
-                        "tab": download_tab_token,
-                        "source": source,
-                    }),
-                );
-            }
-            false
-        })
+        .initialization_script_for_all_frames(init_script);
+    // Per-tab download handlers on engines that attribute per tab. On Linux
+    // the always-live download surface owns the only context-level handler
+    // (see `ensure_download_surface`): every per-tab handler would accumulate
+    // on the one shared WebKit context, and tauri resolves each handler's
+    // webview from its build-time label, so the first-connected tab would
+    // answer every download forever — and once that tab closed, wry would
+    // cancel every download before any app code runs.
+    let builder = if attach_per_tab_download_handler {
+        builder.on_download(handle_download_event)
+    } else {
+        builder
+    };
+    let builder = builder
         .on_navigation(move |url| {
             if let Some(signal_nonce) = location_change_signal_nonce(url) {
                 if signal_nonce == navigation_location_signal_nonce {
@@ -3410,6 +4083,43 @@ fn build_webview<P: PlatformWebviewConfig>(
                     committed_user_navigation
                         .lock()
                         .observe_started(&started_url);
+                    // A staged page popup publishes on its first real commit:
+                    // Started is the engine-independent proof that the
+                    // navigation is a page and not a download. Like the
+                    // persist step below, publication locks the surface off
+                    // the delegate thread; it no-ops unless this label still
+                    // holds an unpublished staged popup.
+                    //
+                    // The tab's own creation marker commits while the create
+                    // flow is still binding, and `committed_top_level_url`
+                    // canonicalizes it to `about:blank` — marker identity is
+                    // that resolver's job, and this handler must not
+                    // re-derive it from the raw payload. A literal
+                    // about:blank popup target is staged as the same marker.
+                    // Publishing on such a commit would race the staging
+                    // insert and adopt a blank tab around a not-yet-staged
+                    // verdict, so it is not a page verdict: those popups keep
+                    // the watchdog as their publication bound. That bound is
+                    // also their only bound — a document.write-style popup
+                    // built in the blank document fires no further commit,
+                    // so it appears with the full 15s delay instead of the
+                    // instant adoption the pre-deferral behavior gave it.
+                    if started_url != "about:blank"
+                        && !committed_navigation_publication
+                            .load(std::sync::atomic::Ordering::SeqCst)
+                    {
+                        let popup_app = committed_navigation_app.clone();
+                        let popup_session_id = committed_navigation_session_id.clone();
+                        let popup_tab_token = committed_navigation_tab_token.clone();
+                        tauri::async_runtime::spawn(async move {
+                            popup_app
+                                .state::<super::super::BrowserManager>()
+                                .publish_staged_popup_tab_if_page(
+                                    &popup_session_id,
+                                    &popup_tab_token,
+                                );
+                        });
+                    }
                 }
                 // Started is only a generation proof. It must never publish
                 // an address, title or restore snapshot.
@@ -3568,7 +4278,7 @@ fn build_webview<P: PlatformWebviewConfig>(
     ) {
         Ok(webview) => webview,
         Err(error) => {
-            super::unregister_browser_core_webview_binding(&label);
+            forget_tab_surface(Some(app), &label);
             return Err(Box::new(WebviewBuildError::new(format!(
                 "Failed to create system-WebView browser tab: {error}"
             ))));
@@ -3590,7 +4300,7 @@ fn build_webview<P: PlatformWebviewConfig>(
         entry.unpublish();
         return match webview.close() {
             Ok(()) => {
-                super::unregister_browser_core_webview_binding(&entry.label);
+                forget_tab_surface(Some(app), &entry.label);
                 Err(Box::new(WebviewBuildError::new(format!(
                     "Failed to initialize hidden browser tab: {hide_error}"
                 ))))
@@ -3607,7 +4317,7 @@ fn build_webview<P: PlatformWebviewConfig>(
         entry.unpublish();
         return match webview.close() {
             Ok(()) => {
-                super::unregister_browser_core_webview_binding(&entry.label);
+                forget_tab_surface(Some(app), &entry.label);
                 Err(Box::new(WebviewBuildError::new(format!(
                     "Failed to initialize native browser-tab container: {attach_error}"
                 ))))
@@ -3758,6 +4468,7 @@ fn show_active_workspace(app: &tauri::AppHandle, workspace: &Workspace) -> Resul
 
 fn reconcile_workspace_close(
     workspace: &mut Workspace,
+    app: Option<&tauri::AppHandle>,
     mut close_entry: impl FnMut(&SurfaceEntry) -> Result<(), String>,
 ) -> Result<(), String> {
     let tokens = workspace
@@ -3777,7 +4488,7 @@ fn reconcile_workspace_close(
             .expect("close list came from the same workspace snapshot");
         match close_entry(&entry) {
             Ok(()) => {
-                super::unregister_browser_core_webview_binding(&entry.label);
+                forget_tab_surface(app, &entry.label);
                 remove_tab_from_workspace(workspace, &token);
             }
             Err(error) => errors.push(format!("{}: {error}", entry.label)),
@@ -3794,10 +4505,62 @@ fn reconcile_workspace_close(
     }
 }
 
+/// Which staged popups a download event belongs to. A label that names a
+/// registered browser page is authoritative: only the popup whose surface
+/// label matches may be claimed or closed by it, and an empty result must
+/// never fall through to URL matching — otherwise a download from an already
+/// published tab (whose label matches no staged popup) would mark and close
+/// an unrelated same-URL popup. Only an event with no webview identity at
+/// all (Linux's context-level handler reports the never-registered download
+/// surface) may match by URL, and then only inside the download's attributed
+/// session so one session's transfer can never reach another session's
+/// popup. When even the session is unknown (a download surface exists but no
+/// workspace is shown to attribute the event to), the URL branch matches
+/// same-URL popups of every session: the event carries no attribution at
+/// all, and a same-URL popup is the closest available owner for it. The
+/// engine gives no way to do better there — a same-session page popup that
+/// happens to share the exact URL string can be mistaken for the download's
+/// own popup (marked, and at settlement closed), the price of a handler
+/// that cannot name the requesting webview. Sorted for deterministic effect
+/// order. A staged popup
+/// is only matched while its surface record still exists, so a popup that
+/// was already published or rolled back can never be closed by a stray
+/// event.
+fn staged_popup_keys_for_download(
+    staged_tabs: &HashMap<(String, String), SurfaceEntry>,
+    staged_popups: &HashMap<(String, String), StagedPopup>,
+    label: Option<&str>,
+    session: Option<&str>,
+    url: &str,
+) -> Vec<(String, String)> {
+    if let Some(label) = label {
+        let mut by_label: Vec<(String, String)> = staged_popups
+            .keys()
+            .filter(|key| {
+                staged_tabs
+                    .get(key)
+                    .is_some_and(|entry| entry.label == label)
+            })
+            .cloned()
+            .collect();
+        by_label.sort();
+        return by_label;
+    }
+    let mut by_url: Vec<(String, String)> = staged_popups
+        .iter()
+        .filter(|(key, popup)| popup.url == url && session.is_none_or(|session| key.0 == session))
+        .map(|(key, _)| key.clone())
+        .collect();
+    by_url.sort();
+    by_url
+}
+
 fn reconcile_staged_close(
     staged_tabs: &mut HashMap<(String, String), SurfaceEntry>,
     staged_user_tabs: &mut HashMap<(String, String), bool>,
+    staged_popup_tabs: &mut HashMap<(String, String), StagedPopup>,
     session_id: &str,
+    app: Option<&tauri::AppHandle>,
     mut close_entry: impl FnMut(&SurfaceEntry) -> Result<(), String>,
 ) -> Result<(), String> {
     let mut keys = staged_tabs
@@ -3817,14 +4580,16 @@ fn reconcile_staged_close(
             .expect("pending staging close list came from the same mapping snapshot");
         match close_entry(&entry) {
             Ok(()) => {
-                super::unregister_browser_core_webview_binding(&entry.label);
+                forget_tab_surface(app, &entry.label);
                 staged_tabs.remove(&key);
                 staged_user_tabs.remove(&key);
+                staged_popup_tabs.remove(&key);
             }
             Err(error) => errors.push(format!("{}: {error}", entry.label)),
         }
     }
     staged_user_tabs.retain(|key, _| staged_tabs.contains_key(key));
+    staged_popup_tabs.retain(|key, _| staged_tabs.contains_key(key));
     if errors.is_empty() {
         Ok(())
     } else {
@@ -3842,6 +4607,7 @@ fn reconcile_staged_close(
 fn reconcile_quarantined_close(
     quarantined_tabs: &mut HashMap<(String, String), SurfaceEntry>,
     session_id: &str,
+    app: Option<&tauri::AppHandle>,
     mut close_entry: impl FnMut(&SurfaceEntry) -> Result<(), String>,
 ) -> Result<(), String> {
     let mut keys = quarantined_tabs
@@ -3861,7 +4627,7 @@ fn reconcile_quarantined_close(
             .expect("quarantine list came from the same mapping snapshot");
         match close_entry(&entry) {
             Ok(()) => {
-                super::unregister_browser_core_webview_binding(&entry.label);
+                forget_tab_surface(app, &entry.label);
                 quarantined_tabs.remove(&key);
             }
             Err(error) => errors.push(format!("{}: {error}", entry.label)),
@@ -3882,7 +4648,7 @@ fn reconcile_quarantined_close(
 }
 
 fn close_workspace(app: &tauri::AppHandle, workspace: &mut Workspace) -> Result<(), String> {
-    reconcile_workspace_close(workspace, |entry| {
+    reconcile_workspace_close(workspace, Some(app), |entry| {
         if let Some(webview) = app.get_webview(&entry.label) {
             webview
                 .close()
@@ -4291,6 +5057,7 @@ mod tests {
             workspaces: HashMap::new(),
             staged_tabs: HashMap::new(),
             staged_user_tabs: HashMap::new(),
+            staged_popup_tabs: HashMap::new(),
             quarantined_tabs: HashMap::new(),
             active_session: Some(session_id.to_string()),
             requests: RequestLedger::default(),
@@ -4641,7 +5408,7 @@ mod tests {
             .unwrap();
         workspace.active_tab = "1111111111111111".to_string();
 
-        let first = reconcile_workspace_close(workspace, |entry| {
+        let first = reconcile_workspace_close(workspace, None, |entry| {
             if entry.label == "test-webview-b" {
                 Err("injected close failure".to_string())
             } else {
@@ -4654,7 +5421,10 @@ mod tests {
         assert_eq!(workspace.active_tab, "1111111111111111");
         assert_eq!(workspace.tabs.token_at(0), Some("1111111111111111"));
 
-        assert_eq!(reconcile_workspace_close(workspace, |_| Ok(())), Ok(()));
+        assert_eq!(
+            reconcile_workspace_close(workspace, None, |_| Ok(())),
+            Ok(())
+        );
         assert!(workspace.tabs.is_empty());
         assert!(workspace.active_tab.is_empty());
     }
@@ -4683,7 +5453,9 @@ mod tests {
         let first = reconcile_staged_close(
             &mut surface.staged_tabs,
             &mut surface.staged_user_tabs,
+            &mut surface.staged_popup_tabs,
             "session-a",
+            None,
             |entry| {
                 if entry.label == "staged-b" {
                     Err("injected close failure".to_string())
@@ -4704,7 +5476,9 @@ mod tests {
             reconcile_staged_close(
                 &mut surface.staged_tabs,
                 &mut surface.staged_user_tabs,
+                &mut surface.staged_popup_tabs,
                 "session-a",
+                None,
                 |_| Ok(()),
             ),
             Ok(())
@@ -4750,14 +5524,14 @@ mod tests {
         )]);
 
         for _ in 0..2 {
-            let result = reconcile_quarantined_close(&mut quarantined, "session-a", |_| {
+            let result = reconcile_quarantined_close(&mut quarantined, "session-a", None, |_| {
                 Err("injected close failure".to_string())
             });
             assert!(result.is_err());
             assert_eq!(quarantined.len(), 1);
         }
         assert_eq!(
-            reconcile_quarantined_close(&mut quarantined, "session-a", |_| Ok(())),
+            reconcile_quarantined_close(&mut quarantined, "session-a", None, |_| Ok(())),
             Ok(())
         );
         assert!(quarantined.is_empty());
@@ -4809,21 +5583,27 @@ mod tests {
                 .all(|entry| !entry.is_published())
         );
 
-        let first =
-            reconcile_quarantined_close(&mut surface.quarantined_tabs, "session-a", |entry| {
+        let first = reconcile_quarantined_close(
+            &mut surface.quarantined_tabs,
+            "session-a",
+            None,
+            |entry| {
                 if entry.label == "restored-second" {
                     Err("injected post-build close failure".to_string())
                 } else {
                     Ok(())
                 }
-            });
+            },
+        );
         assert!(first.is_err());
         assert_eq!(surface.quarantined_tabs.len(), 1);
         assert!(!surface.has_session("session-a"));
         assert!(surface.owns_session_resources("session-a"));
 
         assert_eq!(
-            reconcile_quarantined_close(&mut surface.quarantined_tabs, "session-a", |_| Ok(())),
+            reconcile_quarantined_close(&mut surface.quarantined_tabs, "session-a", None, |_| Ok(
+                ()
+            )),
             Ok(())
         );
         assert!(!surface.owns_session_resources("session-a"));
@@ -5645,5 +6425,670 @@ mod tests {
         assert_eq!(value["revision"], 2);
         assert_eq!(value["tabs"][0]["token"], "0123456789abcdef");
         assert_eq!(value["tabs"][0]["target_id"], "target-a");
+    }
+
+    /// Stages one verdict-pending popup on the test surface: a staged user
+    /// tab entry (bound, hidden) plus its popup record.
+    fn stage_popup_entry(
+        surface: &mut DesktopBrowserSurface<TestPlatform>,
+        session_id: &str,
+        tab_token: &str,
+        url: &str,
+        hosting_download: bool,
+    ) {
+        let key = (session_id.to_string(), tab_token.to_string());
+        let mut entry = test_entry(
+            tab_token,
+            format!("agent-browser-{tab_token}").as_str(),
+            7,
+            false,
+            None,
+        );
+        entry.automation_target = Some(format!("native:{tab_token}"));
+        surface.staged_tabs.insert(key.clone(), entry);
+        surface.staged_user_tabs.insert(key.clone(), false);
+        surface.staged_popup_tabs.insert(
+            key,
+            StagedPopup {
+                url: url.to_string(),
+                hosting_download,
+                staged_generation: NEXT_STAGED_POPUP_GENERATION.fetch_add(1, Ordering::Relaxed) + 1,
+            },
+        );
+    }
+
+    #[test]
+    fn staged_popup_download_note_prefers_exact_label_and_marks_every_url_match() {
+        let mut surface = surface_with_workspace("session-a");
+        stage_popup_entry(
+            &mut surface,
+            "session-a",
+            "1111111111111111",
+            "https://files.invalid/a.zip",
+            false,
+        );
+        stage_popup_entry(
+            &mut surface,
+            "session-a",
+            "2222222222222222",
+            "https://files.invalid/a.zip",
+            false,
+        );
+        // A published sibling's staged records are gone, so a stray event can
+        // never match it; a different-URL popup must stay unmarked.
+        stage_popup_entry(
+            &mut surface,
+            "session-a",
+            "3333333333333333",
+            "https://files.invalid/b.zip",
+            false,
+        );
+
+        // The exact label wins even when other popups share the URL.
+        assert!(surface.note_staged_popup_download(
+            Some("agent-browser-1111111111111111"),
+            None,
+            "https://files.invalid/a.zip",
+            u64::MAX,
+        ));
+        assert!(
+            surface
+                .staged_popup_tabs
+                .get(&("session-a".to_string(), "1111111111111111".to_string()))
+                .is_some_and(|popup| popup.hosting_download)
+        );
+        assert!(
+            !surface
+                .staged_popup_tabs
+                .get(&("session-a".to_string(), "2222222222222222".to_string()))
+                .is_some_and(|popup| popup.hosting_download)
+        );
+
+        // Without a webview identity at all (Linux context handler), only
+        // the attributed session's same-URL popups are marked so no watchdog
+        // can publish a streaming transfer.
+        assert!(surface.note_staged_popup_download(
+            None,
+            Some("session-a"),
+            "https://files.invalid/a.zip",
+            u64::MAX,
+        ));
+        assert!(
+            surface
+                .staged_popup_tabs
+                .get(&("session-a".to_string(), "2222222222222222".to_string()))
+                .is_some_and(|popup| popup.hosting_download)
+        );
+        // A different URL stays untouched.
+        assert!(
+            !surface
+                .staged_popup_tabs
+                .get(&("session-a".to_string(), "3333333333333333".to_string()))
+                .is_some_and(|popup| popup.hosting_download)
+        );
+        assert!(!surface.note_staged_popup_download(
+            None,
+            Some("session-a"),
+            "https://files.invalid/none.zip",
+            u64::MAX,
+        ));
+    }
+
+    /// Round-2 review (J P2): a deferred Requested mark may run after its own
+    /// popup settled. A same-URL popup staged since the event carries a newer
+    /// generation and must never be claimed — no Finished will ever release
+    /// it and its watchdog would refuse publication until session close. The
+    /// watermark is read lock-free by the delegate at event time.
+    #[test]
+    fn stale_mark_cannot_claim_a_later_same_url_popup() {
+        let mut surface = surface_with_workspace("session-a");
+        stage_popup_entry(
+            &mut surface,
+            "session-a",
+            "1111111111111111",
+            "https://files.invalid/a.zip",
+            false,
+        );
+        // The delegate's watermark: everything staged so far is at or below it.
+        let watermark = NEXT_STAGED_POPUP_GENERATION.load(Ordering::Relaxed);
+        // The popup settles (its Finished ran first), then an unrelated page
+        // popup of the same URL is staged before the delayed mark runs.
+        assert!(surface.settle_staged_popup_download(
+            None,
+            None,
+            Some("session-a"),
+            "https://files.invalid/a.zip",
+            true,
+        ));
+        stage_popup_entry(
+            &mut surface,
+            "session-a",
+            "2222222222222222",
+            "https://files.invalid/a.zip",
+            false,
+        );
+        // The stale mark must be a no-op: the surviving popup is not the
+        // event's own, and claiming it would hide a normal page forever.
+        assert!(!surface.note_staged_popup_download(
+            None,
+            Some("session-a"),
+            "https://files.invalid/a.zip",
+            watermark,
+        ));
+        assert!(
+            !surface
+                .staged_popup_tabs
+                .get(&("session-a".to_string(), "2222222222222222".to_string()))
+                .is_some_and(|popup| popup.hosting_download)
+        );
+        // A mark captured after the later staging still claims it (the
+        // healthy direction is unchanged).
+        let fresh = NEXT_STAGED_POPUP_GENERATION.load(Ordering::Relaxed);
+        assert!(surface.note_staged_popup_download(
+            None,
+            Some("session-a"),
+            "https://files.invalid/a.zip",
+            fresh,
+        ));
+        assert!(
+            surface
+                .staged_popup_tabs
+                .get(&("session-a".to_string(), "2222222222222222".to_string()))
+                .is_some_and(|popup| popup.hosting_download)
+        );
+    }
+
+    #[test]
+    fn staged_popup_download_never_falls_through_a_real_label_to_url_matching() {
+        let mut surface = surface_with_workspace("session-a");
+        stage_popup_entry(
+            &mut surface,
+            "session-a",
+            "1111111111111111",
+            "https://files.invalid/a.zip",
+            false,
+        );
+        let key = ("session-a".to_string(), "1111111111111111".to_string());
+
+        // A label that names a real webview but no staged popup — a download
+        // from an already published tab — must not claim the same-URL staged
+        // popup: the URL fallback exists only for events with no webview
+        // identity at all.
+        assert!(!surface.note_staged_popup_download(
+            Some("agent-browser-published-tab"),
+            Some("session-a"),
+            "https://files.invalid/a.zip",
+            u64::MAX,
+        ));
+        assert!(
+            !surface
+                .staged_popup_tabs
+                .get(&key)
+                .is_some_and(|popup| popup.hosting_download)
+        );
+        // Its settlement must likewise leave the staged popup alone.
+        assert!(!surface.settle_staged_popup_download(
+            None,
+            Some("agent-browser-published-tab"),
+            Some("session-a"),
+            "https://files.invalid/a.zip",
+            true
+        ));
+        assert!(surface.staged_popup_tabs.contains_key(&key));
+        // The popup's own surface record is untouched.
+        assert!(surface.staged_tabs.contains_key(&key));
+    }
+
+    #[test]
+    fn staged_popup_url_matching_is_scoped_to_the_attributed_session() {
+        let mut surface = surface_with_workspace("session-a");
+        stage_popup_entry(
+            &mut surface,
+            "session-a",
+            "1111111111111111",
+            "https://files.invalid/a.zip",
+            false,
+        );
+        let key = ("session-a".to_string(), "1111111111111111".to_string());
+
+        // An anonymous context-level event attributed to another session can
+        // neither mark nor close this session's popup.
+        assert!(!surface.note_staged_popup_download(
+            None,
+            Some("session-b"),
+            "https://files.invalid/a.zip",
+            u64::MAX,
+        ));
+        assert!(
+            !surface
+                .staged_popup_tabs
+                .get(&key)
+                .is_some_and(|popup| popup.hosting_download)
+        );
+        assert!(!surface.settle_staged_popup_download(
+            None,
+            None,
+            Some("session-b"),
+            "https://files.invalid/a.zip",
+            true
+        ));
+        assert!(surface.staged_popup_tabs.contains_key(&key));
+
+        // The attributed session claims and settles it.
+        assert!(surface.note_staged_popup_download(
+            None,
+            Some("session-a"),
+            "https://files.invalid/a.zip",
+            u64::MAX,
+        ));
+        assert!(
+            surface
+                .staged_popup_tabs
+                .get(&key)
+                .is_some_and(|popup| popup.hosting_download)
+        );
+        assert!(surface.settle_staged_popup_download(
+            None,
+            None,
+            Some("session-a"),
+            "https://files.invalid/a.zip",
+            true
+        ));
+        assert!(!surface.staged_popup_tabs.contains_key(&key));
+    }
+
+    #[test]
+    fn staged_popup_settlement_closes_one_surface_per_event_and_keeps_invariants() {
+        let mut surface = surface_with_workspace("session-a");
+        stage_popup_entry(
+            &mut surface,
+            "session-a",
+            "1111111111111111",
+            "https://files.invalid/a.zip",
+            true,
+        );
+        stage_popup_entry(
+            &mut surface,
+            "session-a",
+            "2222222222222222",
+            "https://files.invalid/a.zip",
+            true,
+        );
+        let key_a = ("session-a".to_string(), "1111111111111111".to_string());
+        let key_b = ("session-a".to_string(), "2222222222222222".to_string());
+
+        // No app handle: map-only settlement must still hold the invariant.
+        assert!(surface.settle_staged_popup_download(
+            None,
+            None,
+            Some("session-a"),
+            "https://files.invalid/a.zip",
+            true
+        ));
+        assert!(!surface.staged_popup_tabs.contains_key(&key_a));
+        assert!(!surface.staged_tabs.contains_key(&key_a));
+        assert!(!surface.staged_user_tabs.contains_key(&key_a));
+        // The settled URL released the sibling's claim, so its verdict
+        // watchdog can still publish it as a page instead of holding a
+        // staging slot for a transfer that will never report again.
+        assert!(
+            !surface
+                .staged_popup_tabs
+                .get(&key_b)
+                .is_some_and(|popup| popup.hosting_download)
+        );
+        // The second transfer's report settles the second popup.
+        assert!(surface.settle_staged_popup_download(
+            None,
+            None,
+            Some("session-a"),
+            "https://files.invalid/a.zip",
+            true
+        ));
+        assert!(!surface.staged_popup_tabs.contains_key(&key_b));
+        // A third report for the same URL has no staged popup left.
+        assert!(!surface.settle_staged_popup_download(
+            None,
+            None,
+            Some("session-a"),
+            "https://files.invalid/a.zip",
+            true
+        ));
+        assert!(surface.staged_popup_tabs.is_empty());
+    }
+
+    #[test]
+    fn staged_popup_settlement_prefers_the_label_matched_surface() {
+        let mut surface = surface_with_workspace("session-a");
+        stage_popup_entry(
+            &mut surface,
+            "session-a",
+            "1111111111111111",
+            "https://files.invalid/a.zip",
+            true,
+        );
+        stage_popup_entry(
+            &mut surface,
+            "session-a",
+            "2222222222222222",
+            "https://files.invalid/a.zip",
+            true,
+        );
+        let key_b = ("session-a".to_string(), "2222222222222222".to_string());
+
+        // The exact-label event closes exactly that surface, not the
+        // deterministic-first URL sibling.
+        assert!(surface.settle_staged_popup_download(
+            None,
+            Some("agent-browser-2222222222222222"),
+            None,
+            "https://files.invalid/a.zip",
+            true
+        ));
+        assert!(!surface.staged_popup_tabs.contains_key(&key_b));
+        assert!(
+            surface
+                .staged_popup_tabs
+                .contains_key(&("session-a".to_string(), "1111111111111111".to_string()))
+        );
+    }
+
+    #[test]
+    fn staged_popup_settlement_prefers_claimed_popups_over_unclaimed_same_url_siblings() {
+        let mut surface = surface_with_workspace("session-a");
+        // Popup A is a pending page (never claimed); popup B is the claimed
+        // download of the same URL.
+        stage_popup_entry(
+            &mut surface,
+            "session-a",
+            "1111111111111111",
+            "https://files.invalid/a.zip",
+            false,
+        );
+        stage_popup_entry(
+            &mut surface,
+            "session-a",
+            "2222222222222222",
+            "https://files.invalid/a.zip",
+            true,
+        );
+        let key_a = ("session-a".to_string(), "1111111111111111".to_string());
+        let key_b = ("session-a".to_string(), "2222222222222222".to_string());
+
+        // The claimed popup settles first even though the unclaimed sibling
+        // sorts before it lexicographically.
+        assert!(surface.settle_staged_popup_download(
+            None,
+            None,
+            Some("session-a"),
+            "https://files.invalid/a.zip",
+            true
+        ));
+        assert!(!surface.staged_popup_tabs.contains_key(&key_b));
+        assert!(surface.staged_popup_tabs.contains_key(&key_a));
+        // The unclaimed page popup is untouched and keeps publishing by its
+        // own verdict.
+        assert!(
+            !surface
+                .staged_popup_tabs
+                .get(&key_a)
+                .is_some_and(|popup| popup.hosting_download)
+        );
+    }
+
+    #[test]
+    fn staged_popup_publication_is_blocked_while_a_download_claims_the_surface() {
+        let mut surface = surface_with_workspace("session-a");
+        stage_popup_entry(
+            &mut surface,
+            "session-a",
+            "1111111111111111",
+            "https://pages.invalid/a",
+            true,
+        );
+        let key = ("session-a".to_string(), "1111111111111111".to_string());
+        let app_none: Option<&tauri::AppHandle> = None;
+
+        // A download claimed the surface: no commit and no watchdog bound may
+        // publish it — closing the surface would kill the streaming transfer.
+        // The guard short-circuits before the app handle check.
+        assert_eq!(
+            surface.publish_staged_popup_tab_if_page(app_none, "session-a", "1111111111111111"),
+            Ok(false)
+        );
+        assert!(surface.staged_popup_tabs.contains_key(&key));
+
+        // With the mark cleared (a page popup that never downloaded), the
+        // verdict proceeds toward publication — past the guard, it needs an
+        // app handle and fails loudly without one instead of silently
+        // staying hidden. The full publication shape (workspace insert, all
+        // three staging records dropped) is pinned in
+        // tests/browser_native_surface.test.mjs.
+        surface
+            .staged_popup_tabs
+            .get_mut(&key)
+            .expect("popup staged")
+            .hosting_download = false;
+        assert_eq!(
+            surface.publish_staged_popup_tab_if_page(app_none, "session-a", "1111111111111111"),
+            Err("App handle is not ready".to_string())
+        );
+        assert!(surface.staged_popup_tabs.contains_key(&key));
+    }
+
+    #[test]
+    fn staged_popup_selection_ignores_published_and_rolled_back_popups() {
+        let mut surface = surface_with_workspace("session-a");
+        stage_popup_entry(
+            &mut surface,
+            "session-a",
+            "1111111111111111",
+            "https://files.invalid/a.zip",
+            false,
+        );
+        // Publication and rollback remove the popup record together with its
+        // staging records; afterwards a stray download event for the same URL
+        // matches nothing and can neither mark nor close anything.
+        let key = ("session-a".to_string(), "1111111111111111".to_string());
+        surface.staged_popup_tabs.remove(&key);
+        surface.staged_user_tabs.remove(&key);
+        surface.staged_tabs.remove(&key);
+        assert!(!surface.note_staged_popup_download(
+            None,
+            Some("session-a"),
+            "https://files.invalid/a.zip",
+            u64::MAX,
+        ));
+        assert!(!surface.settle_staged_popup_download(
+            None,
+            None,
+            Some("session-a"),
+            "https://files.invalid/a.zip",
+            true
+        ));
+
+        // A popup record without a surface entry is an invariant breach. A
+        // URL match may still mark it (harmless), and settlement drops it so
+        // it cannot hold the staging cap forever.
+        surface.staged_popup_tabs.insert(
+            key.clone(),
+            StagedPopup {
+                url: "https://files.invalid/a.zip".to_string(),
+                hosting_download: false,
+                staged_generation: NEXT_STAGED_POPUP_GENERATION.fetch_add(1, Ordering::Relaxed) + 1,
+            },
+        );
+        let _ = surface.note_staged_popup_download(
+            None,
+            Some("session-a"),
+            "https://files.invalid/a.zip",
+            u64::MAX,
+        );
+        assert!(!surface.settle_staged_popup_download(
+            None,
+            None,
+            Some("session-a"),
+            "https://files.invalid/a.zip",
+            true
+        ));
+        assert!(!surface.staged_popup_tabs.contains_key(&key));
+    }
+
+    #[test]
+    fn rollback_user_created_tab_drops_the_staged_popup_record() {
+        let mut surface = surface_with_workspace("session-a");
+        stage_popup_entry(
+            &mut surface,
+            "session-a",
+            "1111111111111111",
+            "https://files.invalid/a.zip",
+            true,
+        );
+        let key = ("session-a".to_string(), "1111111111111111".to_string());
+        // app=None skips the webview close but must still drop every staging
+        // record: a failed deferred publication frees its staging cap slot,
+        // and a missed popup record would also keep matching stray URL
+        // events for the same URL.
+        assert_eq!(
+            surface.rollback_user_created_tab(None, "session-a", "1111111111111111"),
+            Ok(true)
+        );
+        assert!(!surface.staged_popup_tabs.contains_key(&key));
+        assert!(!surface.staged_user_tabs.contains_key(&key));
+        assert!(!surface.staged_tabs.contains_key(&key));
+    }
+
+    #[test]
+    fn popup_publish_compensation_skips_resolved_and_claimed_popups() {
+        let mut surface = surface_with_workspace("session-a");
+        // A download claimed the surface: its settlement owns it, and the
+        // compensation closing it would kill the streaming transfer.
+        stage_popup_entry(
+            &mut surface,
+            "session-a",
+            "1111111111111111",
+            "https://files.invalid/a.zip",
+            true,
+        );
+        let key_a = ("session-a".to_string(), "1111111111111111".to_string());
+        assert_eq!(
+            surface.rollback_staged_popup_publish_failure(None, "session-a", "1111111111111111"),
+            Ok(false)
+        );
+        assert!(surface.staged_popup_tabs.contains_key(&key_a));
+        assert!(surface.staged_tabs.contains_key(&key_a));
+
+        // A racing verdict that already published (or settled) the popup
+        // removed the staging records: rollback_user_created_tab's workspace
+        // branch would close the freshly published visible tab, so the
+        // compensation must no-op instead.
+        surface.staged_popup_tabs.remove(&key_a);
+        surface.staged_user_tabs.remove(&key_a);
+        surface.staged_tabs.remove(&key_a);
+        assert_eq!(
+            surface.rollback_staged_popup_publish_failure(None, "session-a", "1111111111111111"),
+            Ok(false)
+        );
+        assert!(surface.staged_popup_tabs.is_empty());
+
+        // An unclaimed staged popup is still owned by the failed verdict:
+        // compensation rolls the whole staged tab back like the synchronous
+        // create path.
+        stage_popup_entry(
+            &mut surface,
+            "session-a",
+            "2222222222222222",
+            "https://files.invalid/b.zip",
+            false,
+        );
+        let key_b = ("session-a".to_string(), "2222222222222222".to_string());
+        assert_eq!(
+            surface.rollback_staged_popup_publish_failure(None, "session-a", "2222222222222222"),
+            Ok(true)
+        );
+        assert!(!surface.staged_popup_tabs.contains_key(&key_b));
+        assert!(!surface.staged_user_tabs.contains_key(&key_b));
+        assert!(!surface.staged_tabs.contains_key(&key_b));
+    }
+
+    #[test]
+    fn settle_keeps_sibling_claims_while_the_url_still_streams() {
+        let mut surface = surface_with_workspace("session-a");
+        stage_popup_entry(
+            &mut surface,
+            "session-a",
+            "1111111111111111",
+            "https://files.invalid/a.zip",
+            true,
+        );
+        stage_popup_entry(
+            &mut surface,
+            "session-a",
+            "2222222222222222",
+            "https://files.invalid/a.zip",
+            true,
+        );
+        let key_b = ("session-a".to_string(), "2222222222222222".to_string());
+
+        // release_siblings=false: the settled URL still has an in-flight
+        // transfer, so the sibling's claim must survive. Releasing it would
+        // let the sibling's watchdog publish a visible tab around its own
+        // streaming transfer, and closing that tab would kill the transfer —
+        // the exact defect the hidden surface exists to avoid.
+        assert!(surface.settle_staged_popup_download(
+            None,
+            None,
+            Some("session-a"),
+            "https://files.invalid/a.zip",
+            false
+        ));
+        assert!(
+            !surface
+                .staged_popup_tabs
+                .contains_key(&("session-a".to_string(), "1111111111111111".to_string()))
+        );
+        assert!(surface.staged_popup_tabs.contains_key(&key_b));
+        assert!(
+            surface
+                .staged_popup_tabs
+                .get(&key_b)
+                .is_some_and(|popup| popup.hosting_download)
+        );
+
+        // Once the URL is fully spent, the sibling's claim is released so
+        // its verdict watchdog can still publish it as a page.
+        assert!(surface.settle_staged_popup_download(
+            None,
+            None,
+            Some("session-a"),
+            "https://files.invalid/a.zip",
+            true
+        ));
+        assert!(!surface.staged_popup_tabs.contains_key(&key_b));
+    }
+
+    #[test]
+    fn reconcile_staged_close_drops_staged_popup_records() {
+        let mut surface = surface_with_workspace("session-a");
+        stage_popup_entry(
+            &mut surface,
+            "session-a",
+            "1111111111111111",
+            "https://files.invalid/a.zip",
+            false,
+        );
+        let key = ("session-a".to_string(), "1111111111111111".to_string());
+        let result = reconcile_staged_close(
+            &mut surface.staged_tabs,
+            &mut surface.staged_user_tabs,
+            &mut surface.staged_popup_tabs,
+            "session-a",
+            None,
+            |_| Ok(()),
+        );
+        assert!(result.is_ok());
+        assert!(!surface.staged_popup_tabs.contains_key(&key));
+        assert!(!surface.staged_user_tabs.contains_key(&key));
+        assert!(!surface.staged_tabs.contains_key(&key));
     }
 }

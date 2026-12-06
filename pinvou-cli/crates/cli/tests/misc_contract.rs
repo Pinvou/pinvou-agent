@@ -1747,11 +1747,15 @@ fn agent_run_refuses_a_prompt_file_under_a_credential_path() {
     );
 }
 
-/// The receipt write used to `?` out before the cleanup below it, leaving the
-/// staged bundle under `feedback/pending/` forever — the exact state the
-/// module docs argue must never exist, since nothing retries it.
+/// A receipt directory that cannot be created (here: a regular file where the
+/// directory belongs) must fail the submission before anything is staged, so
+/// no bundle is ever left under `feedback/pending/` — the exact state the
+/// module docs argue must never exist, since nothing retries it. Asserting
+/// the precreation message keeps this pin on the precheck lane (round-3
+/// review): deleting the precheck would stage the bundle first and fail
+/// later in `write_json` with a different message.
 #[test]
-fn feedback_submit_drops_the_staged_bundle_when_the_receipt_cannot_be_written() {
+fn feedback_submit_fails_before_staging_when_the_receipt_directory_cannot_be_created() {
     let _env = common::env_lock();
     let home = HomeGuard::new("misc", "feedback-receipt-fail", Isolation::ProductHome);
     let body = home.path().join("body.md");
@@ -1773,8 +1777,16 @@ fn feedback_submit_drops_the_staged_bundle_when_the_receipt_cannot_be_written() 
         "--body-file",
         body.to_str().unwrap(),
     ])
-    .expect_err("an unwritable receipt must fail the command");
+    .expect_err("an uncreatable receipt directory must fail the command");
     assert_eq!(error.exit_code(), ExitCode::Failed);
+    assert!(
+        error
+            .to_string()
+            .contains("cannot create the receipt directory"),
+        "expected the receipt-directory precheck refusal (the full error \
+         Display is not interpolated into the assert payload — \
+         cleartext-logging convention)"
+    );
 
     let pending_dir = feedback_dir.join("pending");
     if pending_dir.exists() {

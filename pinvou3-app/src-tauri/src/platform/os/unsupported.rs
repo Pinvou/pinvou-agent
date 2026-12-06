@@ -50,6 +50,13 @@ pub fn libreoffice_tool_path() -> PathBuf {
     PathBuf::from("soffice")
 }
 
+/// Headless LibreOffice conversions need no injected fontconfig environment on
+/// non-macOS platforms (Linux ships a working /etc/fonts; the adapter on macOS
+/// is the one that generates a config).
+pub fn libreoffice_fontconfig_env() -> Vec<(String, String)> {
+    Vec::new()
+}
+
 pub fn ocr_tool_path() -> PathBuf {
     PathBuf::from("tesseract")
 }
@@ -304,6 +311,12 @@ pub fn make_private_dir(_path: &Path) {}
 /// exists).
 pub fn try_make_private_dir(_path: &Path) -> Result<(), std::io::Error> {
     Ok(())
+}
+
+/// Unsupported platforms create the directory without a mode; there is no
+/// privacy primitive to apply.
+pub fn create_private_dir(path: &Path) -> Result<(), std::io::Error> {
+    std::fs::create_dir_all(path)
 }
 
 /// The macOS WebView carries image items natively in paste events, so no

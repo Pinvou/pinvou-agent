@@ -61,6 +61,10 @@ const browserPaths = readFileSync(
   path.join(projectRoot, 'src-tauri', 'src', 'platform', 'paths.rs'),
   'utf8',
 );
+const browserDownloads = readFileSync(
+  path.join(projectRoot, 'src-tauri', 'src', 'features', 'browser', 'downloads.rs'),
+  'utf8',
+);
 const browserCommands = readFileSync(
   path.join(projectRoot, 'src-tauri', 'src', 'app', 'commands', 'browser.rs'),
   'utf8',
@@ -665,11 +669,190 @@ test('BrowserCore tab commits marker, WebDriver bind, initial navigation, then p
   );
   assert.match(
     userCreate,
-    /\{HOST_BLANK_MARKER_TAB_PREFIX\}\{tab_token\}[\s\S]{0,900}bind_staged_native_target\([\s\S]{0,900}bind_target\([\s\S]{0,900}navigate_tab_after_bind\(/,
+    /\{HOST_BLANK_MARKER_TAB_PREFIX\}\{tab_token\}[\s\S]{0,900}bind_staged_native_target\([\s\S]{0,900}bind_target\([\s\S]{0,900}if from_popup \{[\s\S]{0,500}stage_popup_without_publication\([\s\S]{0,500}\} else \{\s*self\.native_surface\.lock\(\)\.navigate_tab_after_bind\(/,
   );
   assert.match(nativeHost, /staged_user_tabs: HashMap/);
   assert.match(nativeHost, /requires_automation_binding[\s\S]{0,240}capabilities\(\)\.agent_automation/);
   assert.match(nativeHost, /candidate\.publish\(\)/);
+});
+
+test('user popups stay hidden until a page commit or a download settles', () => {
+  // A direct file download never commits (PageLoadEvent::Started maps to
+  // didCommitNavigation / ContentLoading / LoadEvent::Committed on the three
+  // engines, none of which fire for a navigation converted to a download), so
+  // a download popup must never adopt a visible tab: it streams inside the
+  // hidden staged surface and the surface closes when the transfer settles.
+  assert.match(nativeHost, /staged_popup_tabs: HashMap<\(String, String\), StagedPopup>/);
+  assert.match(nativeHost, /const MAX_STAGED_POPUPS: usize = 8;/);
+  assert.match(nativeHost, /const STAGED_POPUP_VERDICT_TIMEOUT: Duration = Duration::from_secs\(15\);/);
+  const stagePopup = nativeHost.match(
+    /pub fn stage_popup_without_publication\([\s\S]*?\n {4}\}\n/,
+  );
+  assert.ok(stagePopup, 'host stages user popups without publication');
+  assert.match(stagePopup[0], /entry\.begin_external_navigation\(true\)/);
+  assert.match(stagePopup[0], /self\.staged_popup_tabs\.len\(\) >= MAX_STAGED_POPUPS/);
+  // The staging insert is the feature's central state transition: without
+  // it nothing ever publishes and the cap counts nothing, and no Rust unit
+  // test can catch its deletion (the unit tests manipulate the map
+  // directly), so pin the insert itself.
+  assert.match(stagePopup[0], /self\.staged_popup_tabs\.insert\(\s*staged_key,\s*StagedPopup \{/);
+  // Round-2 review (J P2, round two — Requested-before-stamp): the
+  // generation is RESERVED before the navigation is exposed to the engine.
+  // webview.navigate proxies to the UI thread, so this popup's own download
+  // Requested can fire while the worker is still between navigate and the
+  // record insert; a watermark captured there must already cover this
+  // popup, or the deferred mark rejects the record its own event belongs
+  // to and the watchdog publishes the blank visible tab.
+  const reserveAt = stagePopup[0].indexOf(
+    'NEXT_STAGED_POPUP_GENERATION.fetch_add(1, Ordering::Relaxed) + 1',
+  );
+  const navigateAt = stagePopup[0].indexOf('webview.navigate(target_url)');
+  const insertAt = stagePopup[0].indexOf('self.staged_popup_tabs.insert(');
+  assert.ok(
+    reserveAt !== -1 &&
+      navigateAt !== -1 &&
+      insertAt !== -1 &&
+      reserveAt < navigateAt &&
+      navigateAt < insertAt,
+    'the staging generation is reserved before navigation and recorded at insert (a Requested fired mid-navigation must already be covered by the delegate watermark)',
+  );
+  // Verdict watchdog: a popup without a verdict still becomes a plain tab
+  // after the bound (the pre-deferral behavior).
+  assert.match(stagePopup[0], /tokio::time::sleep\(STAGED_POPUP_VERDICT_TIMEOUT\)/);
+  assert.match(stagePopup[0], /publish_staged_popup_tab_if_page/);
+  // The staging cap is denied loudly: the click surfaces the same
+  // blocked-navigation notice as an untrackable URL instead of doing
+  // nothing.
+  assert.match(stagePopup[0], /browser:navigation-blocked/);
+  assert.match(stagePopup[0], /Too many page windows are still resolving/);
+  // ...and the denial actually refuses the popup (Err so the caller rolls
+  // the staged tab back) instead of staging it anyway.
+  assert.match(stagePopup[0], /return Err\("Too many page windows are still resolving"\.to_string\(\)\);\s*\}/);
+  // A hidden popup must not emit tabs-changed from staging — the deferred
+  // publication owns the only user-visible signal for it.
+  const boundTab = browserManager.match(
+    /async fn create_native_bound_tab\(([\s\S]*?)\n {4}\}\n/,
+  );
+  assert.ok(boundTab, 'native bound tab create exists');
+  assert.match(boundTab[0], /if !from_popup \{\s*let _ = app\.emit\(\s*"browser:tabs-changed",/);
+  // Publication requires a page verdict: a download-claimed popup never
+  // publishes, and the shared publication block drops every staging record.
+  assert.match(nativeHost, /pub fn publish_staged_popup_tab_if_page\(/);
+  const publishPopup = nativeHost.match(/pub fn publish_staged_popup_tab_if_page\(([\s\S]*?)\n {4}\}\n/);
+  assert.match(publishPopup[0], /popup\.hosting_download\)/);
+  assert.match(nativeHost, /fn publish_staged_user_tab\(/);
+  const publishShared = nativeHost.slice(
+    nativeHost.indexOf('fn publish_staged_user_tab('),
+    nativeHost.indexOf('pub fn stage_popup_without_publication('),
+  );
+  assert.match(publishShared, /self\.staged_tabs\.remove\(&staged_key\);\s*self\.staged_user_tabs\.remove\(&staged_key\);\s*self\.staged_popup_tabs\.remove\(&staged_key\);/);
+  assert.match(publishShared, /workspace\.tabs\.insert\(entry\.clone\(\)\)\?/);
+  // A page popup publishes on its first real commit, off the delegate thread.
+  const startedPin = nativeHost.match(
+    /PageLoadEvent::Started \{[\s\S]{0,3600}?publish_staged_popup_tab_if_page\(/,
+  );
+  assert.ok(startedPin, 'page commit publishes staged popups');
+  // The tab's own creation marker canonicalizes to about:blank and commits
+  // while the create flow is still binding; it is not a page verdict and
+  // must never race the staging insert into an early publication. Marker
+  // identity is read from the canonicalized started URL — the raw-payload
+  // marker check stays banned in this handler.
+  assert.match(
+    nativeHost,
+    /if started_url != "about:blank"\s*&& !committed_navigation_publication\s*\.load\(std::sync::atomic::Ordering::SeqCst\)\s*\{\s*let popup_app = committed_navigation_app\.clone\(\);/,
+  );
+  // The verdict guard keeps its place after the generation bookkeeping:
+  // observe_started must run for every commit (the marker's included) even
+  // though a marker commit never publishes.
+  assert.match(
+    nativeHost,
+    /\.observe_started\(&started_url\);[\s\S]{0,1700}if started_url != "about:blank"\s*&& !committed_navigation_publication/,
+  );
+  // Download admission marks the popup so its watchdog can never publish a
+  // visible tab around a streaming transfer; settlement closes the surface.
+  // A label that names a registered browser page is authoritative and never
+  // falls through to URL matching (a published tab's download must not claim
+  // an unrelated same-URL popup); only events with no webview identity at all
+  // (Linux's context-level handler) match by URL, and then only inside the
+  // download's attributed session.
+  assert.match(nativeHost, /pub fn note_staged_popup_download\(/);
+  assert.match(nativeHost, /pub fn settle_staged_popup_download\(/);
+  const popupKeys = nativeHost.match(
+    /fn staged_popup_keys_for_download\(([\s\S]*?)\n\}\n/,
+  );
+  assert.ok(popupKeys, 'download popup matching exists');
+  assert.match(popupKeys[0], /if let Some\(label\) = label \{\s*let mut by_label[\s\S]*?by_label\.sort\(\);\s*return by_label;\s*\}/);
+  // The label branch must stay authoritative: no emptiness gate may fall
+  // through to URL matching for events that name a real webview.
+  assert.doesNotMatch(popupKeys[0], /if !by_label\.is_empty\(\)/);
+  assert.match(
+    popupKeys[0],
+    /session\.is_none_or\(\|session\| key\.0 == session\)/,
+  );
+  assert.match(
+    browserManager,
+    /pub\(crate\) fn note_staged_popup_download\(\s*&self,\s*label: Option<&str>,\s*session: Option<&str>,\s*url: &str,\s*max_generation: u64,\s*\) -> bool \{\s*self\.native_surface\s*\.lock\(\)\s*\.note_staged_popup_download\(label, session, url, max_generation\)\s*\}/,
+  );
+  // Round-2 review (J P2, generation fence): a deferred Requested mark may
+  // run after its own popup settled; a same-URL popup staged since the
+  // event carries a NEWER staging generation and must never be claimed —
+  // no Finished will ever release it and its watchdog would refuse
+  // publication until session close. The delegate reads the lock-free
+  // generation watermark (an atomic load, not the surface lock) at event
+  // time; the mark claims only records staged at or below it.
+  assert.match(nativeHost, /static NEXT_STAGED_POPUP_GENERATION: AtomicU64 = AtomicU64::new\(0\);/);
+  assert.match(
+    nativeHost,
+    /let popup_generation = NEXT_STAGED_POPUP_GENERATION\.load\(Ordering::Relaxed\);\s*tauri::async_runtime::spawn/,
+  );
+  assert.match(
+    nativeHost,
+    /if popup\.staged_generation <= max_generation \{\s*popup\.hosting_download = true;\s*matched_any = true;\s*\}/,
+  );
+  assert.match(
+    nativeHost,
+    /staged_generation: NEXT_STAGED_POPUP_GENERATION\s*\.fetch_add\(1, Ordering::Relaxed\)\s*\+ 1,/,
+  );
+  // A failed deferred publication is compensated like the synchronous
+  // create path (close the hidden surface, drop the staging records) — the
+  // watchdog is one-shot, so nothing else would ever clean it up. The
+  // surface guard is scoped so the rollback can re-enter the lock, and the
+  // compensation is gated: a racing verdict that already published the
+  // popup must not be rolled back over (that would close the user's
+  // visible tab), and a claimed download's surface belongs to its
+  // settlement.
+  const publishManager = browserManager.match(
+    /pub\(crate\) fn publish_staged_popup_tab_if_page\(([\s\S]*?)\n {4}\}\n/,
+  );
+  assert.ok(publishManager, 'manager publishes staged popups');
+  assert.match(publishManager[0], /let verdict = \{\s*let mut surface = self\.native_surface\.lock\(\);/);
+  assert.match(publishManager[0], /Failed to publish page popup after commit/);
+  assert.match(publishManager[0], /rollback_staged_popup_publish_failure\(\s*app,\s*browser_session_id,\s*tab_token,?\s*\)/);
+  // The deferred publication owns the only user-visible signal for a page
+  // popup: its success arm must emit browser:tabs-changed, or the popup
+  // stays off the frontend tab list until an unrelated tabs event.
+  assert.match(
+    publishManager[0],
+    /Ok\(true\) => \{\s*if let Some\(app\) = app \{\s*let _ = app\.emit\(\s*"browser:tabs-changed",\s*json!\(\{ "sessionId": browser_session_id, "tab": tab_token \}\),\s*\);\s*\}\s*true\s*\}/,
+  );
+  const settlePopup = nativeHost.match(
+    /pub fn settle_staged_popup_download\(([\s\S]*?)\n {4}\}\n/,
+  );
+  assert.ok(settlePopup, 'popup settlement exists');
+  // A claimed popup settles before an unclaimed same-URL sibling, and the
+  // settled URL releases the sibling claims — but only once none of its
+  // transfers still stream: two genuine same-URL downloads on Linux are
+  // marked wholesale, and releasing a sibling while its own transfer
+  // streams would let its watchdog publish a visible tab around the
+  // streaming transfer. The release loop stays before the surface close.
+  assert.match(settlePopup[0], /claimed\(b\)\.cmp\(&claimed\(a\)\)\.then_with\(\|\| a\.cmp\(b\)\)/);
+  assert.match(settlePopup[0], /if release_siblings \{\s*for sibling in matched\.iter\(\)\.skip\(1\)\s*\{\s*if let Some\(popup\) = self\.staged_popup_tabs\.get_mut\(sibling\)\s*\{\s*popup\.hosting_download = false;\s*\}\s*\}\s*\}/);
+  assert.match(settlePopup[0], /if release_siblings \{[\s\S]*?popup\.hosting_download = false;[\s\S]*?if let Some\(webview\) = app\.and_then/);
+  // The dangling popup record of an invariant breach is dropped instead of
+  // blocking the staging cap forever, and an uncloseable surface is
+  // quarantined after its records are spent.
+  assert.match(settlePopup[0], /staged_tabs\.get\(&key\)\.cloned\(\) else \{[\s\S]*?self\.staged_popup_tabs\.remove\(&key\);\s*return false;\s*\};/);
+  assert.match(settlePopup[0], /self\.quarantined_tabs\.insert\(key, entry\);\s*return true;\s*\}\s*\}\s*forget_tab_surface\(app, &entry\.label\);\s*true\s*\}/);
 });
 
 test('every browser/mod.rs blank-tab marker references the shared const, never a hand-typed literal', () => {
@@ -956,7 +1139,16 @@ test('popup reuses only a fully begun lease and other popups become User-control
   assert.match(agentPopup, /ensure_hosted_caller_epoch_live\(/);
   assert.match(agentPopup, /authorize_popup_agent_operation\(retained\)/);
   assert.match(agentPopup, /commit_created_tab_for_agent\(/);
-  assert.match(browserManager, /create_native_bound_tab\(&app, browser_session_id, url, false\)/);
+  // User popups defer publication to the page-or-download verdict (from_popup
+  // flag); the toolbar path keeps immediate publication.
+  assert.match(browserManager, /create_native_bound_tab\(&app, browser_session_id, url, false, true\)/);
+  assert.match(browserManager, /create_native_bound_tab\(&app, browser_session_id, url, background, false\)/);
+  // Exactly those two call sites: a future caller must pick a side
+  // explicitly instead of inheriting an unpinned publication policy.
+  assert.equal(
+    (browserManager.match(/create_native_bound_tab\(&app, browser_session_id, url,/g) || []).length,
+    2,
+  );
 });
 
 test('restore cancellation and orphan cleanup preserve data for existing sessions', () => {
@@ -1072,15 +1264,399 @@ test('one global native surface prevents background Agent activation stealing th
   assert.match(nativeHost, /session_owns_visible_surface && workspace_visible/);
 });
 
-test('remote pages lack global clipboard access and downloads fail closed without path leakage', () => {
+test('remote pages lack global clipboard-read access', () => {
   assert.doesNotMatch(nativeHost, /enable_clipboard_access/);
-  assert.match(nativeHost, /\.on_download\(/);
-  assert.match(nativeHost, /"browser:download-blocked"/);
-  assert.match(nativeHost, /"sessionId": download_session_id/);
-  assert.match(nativeHost, /"tab": download_tab_token/);
-  assert.match(nativeHost, /let source = match \(url\.scheme\(\), url\.host_str\(\)\)/);
-  assert.doesNotMatch(nativeHost, /"destination"|"path": destination/);
+});
+
+test('embedded downloads stage privately and ask the user through a deferred OS dialog', () => {
+  // The engine callback answers at once: it only routes both events to the
+  // coordinator and never opens a dialog or touches a file on its stack.
+  // Every build shares one typed router, and on Linux the per-tab handler is
+  // not attached at all (see the download-surface pins below), so the
+  // never-closed surface owns the only context-level handler.
+  assert.match(nativeHost, /builder\.on_download\(handle_download_event\)/);
+  assert.match(nativeHost, /app\.state::<super::super::BrowserDownloads>\(\)/);
+  const downloadCallback = nativeHost.match(
+    /fn handle_download_event\(webview: tauri::Webview<tauri::Wry>, event: DownloadEvent<'_>\) -> bool \{([\s\S]*?)\n\}/,
+  );
+  assert.ok(downloadCallback, 'host wires on_download to the coordinator');
+  assert.doesNotMatch(
+    downloadCallback[1],
+    /dialog\(|save_file\(|create_dir|remove_dir|fs::/,
+  );
+  // The owning page is resolved from the webview label at event time and
+  // falls back to the shown workspace: on Linux every download arrives
+  // through the always-live download surface, so the label there is the
+  // surface's own and cannot name the requesting tab. Before the admission
+  // verdict, a staged page popup that turned out to be a download is marked
+  // (so its verdict watchdog can never publish a visible tab around a
+  // streaming transfer); both popup bookkeeping effects are spawned off the
+  // delegate — the native surface lock must never be taken inside a wry
+  // callback, where a parallel tab creation may be blocked on the UI thread
+  // holding it.
+  assert.match(
+    nativeHost,
+    /DownloadEvent::Requested \{ url, destination \} => \{[\s\S]{0,900}?let popup_app = app\.clone\(\);\s*let popup_url = url\.to_string\(\);\s*let popup_page = downloads\.page_for_request\(webview\.label\(\)\);\s*let popup_label = if downloads\.page_for_label\(webview\.label\(\)\)\.is_some\(\) \{\s*Some\(webview\.label\(\)\.to_string\(\)\)\s*\} else \{\s*None\s*\};\s*let popup_session = popup_page\.as_ref\(\)\.map\(\|page\| page\.session_id\.clone\(\)\);\s*\/\/ The watermark is read on the delegate thread lock-free \(an\s*\/\/ atomic load, not the surface lock\): every popup staged before\s*\/\/ this event has a generation at or below it\.\s*let popup_generation = NEXT_STAGED_POPUP_GENERATION\.load\(Ordering::Relaxed\);\s*tauri::async_runtime::spawn\(async move \{\s*popup_app\s*\.state::<super::super::BrowserManager>\(\)\s*\.note_staged_popup_download\(\s*popup_label\.as_deref\(\),\s*popup_session\.as_deref\(\),\s*&popup_url,\s*popup_generation,\s*\);\s*\}\);\s*match popup_page \{\s*Some\(page\) => downloads\.requested\(app, page, &url, destination\),\s*\/\/ No shown workspace[\s\S]{0,340}?None => \{\s*eprintln!\("\[browser\] Download denied: no shown workspace to attribute it to"\);\s*downloads\.note_refusal\(&url\);\s*false\s*\}\s*\}\s*\}/,
+  );
+  assert.doesNotMatch(downloadCallback[1], /download_session_id|download_tab_token/);
+  // The engine callback must not take the surface lock inline; the only
+  // BrowserManager access is inside the spawned effects above.
+  assert.doesNotMatch(downloadCallback[1], /native_surface/);
+  assert.match(nativeHost, /app\.state::<super::super::BrowserDownloads>\(\)\.register_page\(\s*&label,\s*super::super::DownloadPage \{\s*session_id: session_id\.to_string\(\),\s*tab: tab_token\.to_string\(\),\s*\},\s*\);/);
+  assert.match(
+    nativeHost,
+    /DownloadEvent::Finished \{ url, path, success \} => \{\s*downloads\.finished\(app, &url, path\.as_deref\(\), success\);\s*\/\/ The transfer settled[\s\S]{0,1800}?let popup_session = popup_page\.as_ref\(\)\.map\(\|page\| page\.session_id\.clone\(\)\);\s*let popup_release_siblings = downloads\.in_flight_for_url\(&url\) == 0;\s*tauri::async_runtime::spawn\(async move \{\s*popup_app\s*\.state::<super::super::BrowserManager>\(\)\s*\.settle_staged_popup_download\(\s*popup_label\.as_deref\(\),\s*popup_session\.as_deref\(\),\s*&popup_url,\s*popup_release_siblings,\s*\);\s*\}\);\s*false\s*\}/,
+  );
+  // Sibling claims are released only once none of the URL's transfers still
+  // stream: two genuine same-URL downloads on Linux are marked wholesale,
+  // and releasing the survivor's claim mid-transfer would let its watchdog
+  // publish a visible tab around a streaming transfer.
+  assert.match(
+    nativeHost,
+    /let popup_release_siblings = downloads\.in_flight_for_url\(&url\) == 0;/,
+  );
+  assert.match(browserDownloads, /pub\(crate\) fn in_flight_for_url\(&self, url: &Url\) -> usize/);
+
+  // Linux: one never-closed download surface owns the single context-level
+  // handler. wry registers one per build with no dedupe, tauri resolves each
+  // handler's webview from its build-time label, and tauri-runtime-wry keeps
+  // the shared context alive for the process — so the first-built tab's
+  // handler answered everything and, once closed, cancelled every download
+  // before any app code ran. The surface removes both failure modes.
+  assert.match(nativeHost, /const DOWNLOAD_SURFACE_LABEL: &str = "agent-browser-download-surface";/);
+  assert.match(
+    nativeHost,
+    /let attach_per_tab_download_handler =\s*attach_per_tab_download_handler\(app, &window, platform, data_directory\);/,
+  );
+  assert.match(
+    nativeHost,
+    /let builder = if attach_per_tab_download_handler \{\s*builder\.on_download\(handle_download_event\)\s*\} else \{\s*builder\s*\};/,
+  );
+  assert.match(
+    nativeHost,
+    /fn ensure_download_surface<P: PlatformWebviewConfig>\(\s*app: &tauri::AppHandle,\s*window: &tauri::Window,\s*platform: &P,\s*data_directory: &Path,\s*\) -> bool \{/,
+  );
+  assert.match(
+    nativeHost,
+    /#\[cfg\(target_os = "linux"\)\]\s*fn ensure_download_surface/,
+  );
+  assert.match(
+    nativeHost,
+    /if app\.get_webview\(DOWNLOAD_SURFACE_LABEL\)\.is_some\(\) \{\s*return true;\s*\}/,
+  );
+  // The download surface never registers a page: its requests resolve
+  // through the shown workspace.
+  assert.doesNotMatch(
+    nativeHost,
+    /register_page\(\s*DOWNLOAD_SURFACE_LABEL/,
+  );
+  // Closed tabs drop their attribution pages with their core binding, and a
+  // closed session drops all of them at once.
+  assert.match(nativeHost, /fn forget_tab_surface\(app: Option<&tauri::AppHandle>, label: &str\) \{\s*super::unregister_browser_core_webview_binding\(label\);/);
+  assert.match(nativeHost, /\.unregister_page\(label\);/);
+  assert.match(nativeHost, /\.forget_all_pages\(\);/);
+  assert.match(nativeHost, /\.forget_session_pages\(session_id\);/);
+  // On macOS and Windows the download delegate dies with the webview, so a
+  // closed tab's in-flight downloads can never report: forget settles them
+  // (freeing the live slot) and releases their seat in the URL's completion
+  // batch. Linux rides the never-closed surface and keeps reporting.
+  assert.match(
+    nativeHost,
+    /#\[cfg\(not\(target_os = "linux"\)\)\]\s*if let Some\(page\) = downloads\.page_for_label\(label\) \{\s*downloads\.reports_lost\(Some\(app\), &page\);\s*\}/,
+  );
+  // The shown workspace is mirrored into the coordinator at every visibility
+  // transition — including closing the shown session while others remain and
+  // quarantining a failed restore, where a stale mirror would admit
+  // downloads into a dead session and every notice would be dropped.
+  assert.match(nativeHost, /fn sync_shown_download_page\(&self, app_handle: &tauri::AppHandle\) \{/);
+  assert.match(nativeHost, /\.set_shown_page\(page\);/);
+  assert.match(
+    nativeHost,
+    /self\.active_session = None;\s*\/\/ The mirror must stop naming the closed session[\s\S]{0,220}?self\.sync_shown_download_page\(app\);/,
+  );
+  assert.match(
+    nativeHost,
+    /let quarantine_result = self\.quarantine_workspace_for_failed_restore\(session_id\);\s*\/\/ Quarantine revokes[\s\S]{0,400}?self\.sync_shown_download_page\(app\);\s*quarantine_result\?;/,
+  );
+  // Compensation that removes a tab can change the active tab; the mirror
+  // follows there too.
+  assert.match(
+    nativeHost,
+    /emit_control_changed\(app, session_id, &workspace\.active_tab, control\.snapshot\(\)\);\s*\/\/ The compensation can change the active tab[\s\S]{0,120}?self\.sync_shown_download_page\(app\);/,
+  );
+  // A tab webview that is closed without reaching the workspace (insert
+  // failure, staged-create rollback) still forgets its attribution page.
+  assert.match(
+    nativeHost,
+    /if let Err\(error\) = workspace\.tabs\.insert\(entry\) \{\s*if let Some\(webview\) = app\.get_webview\(&created_label\) \{\s*let _ = webview\.close\(\);\s*\}\s*forget_tab_surface\(Some\(app\), &created_label\);/,
+  );
+  assert.match(
+    nativeHost,
+    /if let Some\(label\) = staged_label \{\s*if let Some\(webview\) = app\.get_webview\(label\) \{\s*let _ = webview\.close\(\);\s*\}\s*forget_tab_surface\(Some\(app\), label\);/,
+  );
+
+  // Without a staging file the download is still denied, and the notice
+  // exposes the origin of a URL that may carry one-time tokens.
+  assert.match(browserDownloads, /const EVENT_BLOCKED: &str = "browser:download-blocked";/);
+  // The refusal notice exposes the origin of a URL that may carry one-time
+  // tokens and says why: unavailable staging (`staging`) or the live cap
+  // (`limit`), so one page cannot grow staging without bound.
+  assert.match(browserDownloads, /const MAX_LIVE_DOWNLOADS: usize = 16;/);
+  assert.match(browserDownloads, /fn has_capacity\(&self\) -> bool \{\s*self\.downloads\.len\(\) < MAX_LIVE_DOWNLOADS\s*\}/);
+  // The cap is enforced where downloads are admitted, so every caller is
+  // refused at exactly MAX live records.
+  assert.match(
+    browserDownloads,
+    /fn begin\(&mut self, download: Download\) -> Result<Vec<Effect>, CapacityFull> \{\s*if !self\.has_capacity\(\) \{\s*return Err\(CapacityFull\);\s*\}/,
+  );
+  // Pathless completions are attributed through one per-URL batch that counts
+  // its members down; a member resolved through its written path votes too,
+  // so no stale batch survives a mixed generation.
+  assert.match(
+    browserDownloads,
+    /struct UrlBatch \{[\s\S]*?remaining: usize,[\s\S]*?outcomes: Vec<bool>,[\s\S]*?anonymous_votes: usize,\s*\}/,
+  );
+  assert.match(browserDownloads, /fn vote_pathless_finish\(&mut self, url: &str, success: bool\) -> Vec<Effect> \{/);
+  assert.match(browserDownloads, /fn resolve_finished_batch\(&mut self, url: &str\) -> Vec<Effect> \{/);
+  assert.match(
+    browserDownloads,
+    /fn emit_blocked\(app: &AppHandle, page: &DownloadPage, url: &Url, reason: &str\) \{[\s\S]{0,420}EVENT_BLOCKED,\s*json!\(\{\s*"sessionId": page\.session_id,\s*"tab": page\.tab,\s*\/\/[^\n]*\n\s*"source": download_source\(url\),\s*"reason": reason,\s*\}\),/,
+  );
+  assert.match(browserDownloads, /if !self\.registry\.lock\(\)\.has_capacity\(\) \{\s*eprintln!\("\[browser\] Download denied: too many live downloads"\);\s*emit_blocked\(app, &page, url, "limit"\);\s*self\.note_refusal\(url\);\s*return false;/);
+  assert.match(browserDownloads, /emit_blocked\(app, &page, url, "staging"\);\s*self\.note_refusal\(url\);\s*return false;/);
+  assert.match(browserDownloads, /\(scheme, Some\(host\)\) => format!\("\{scheme\}:\/\/\{host\}\{port\}"\)/);
+
+  // The engine streams into a fresh private directory under the staging root.
+  assert.match(
+    browserDownloads,
+    /let id = new_download_id\(\);\s*let staging_dir = self\.staging_root\.join\(&id\);/,
+  );
+  assert.match(browserDownloads, /let file_name = sanitize_file_name\(destination\.file_name\(\)\);/);
+  assert.match(browserDownloads, /\*destination = staged_file\.clone\(\);/);
+
+  // A blocking dialog must not run on the UI thread, so the prompt is
+  // deferred and non-blocking.
+  assert.match(
+    browserDownloads,
+    /tauri::async_runtime::spawn\(async move \{\s*app\.state::<BrowserDownloads>\(\)\s*\.prompt\(&app, &notice\.id, &notice\.file_name\);/,
+  );
+  assert.match(browserDownloads, /\.save_file\(move \|picked\|/);
+  assert.doesNotMatch(browserDownloads, /blocking_save_file|blocking_show/);
+
+  // Placement and cleanup never block the UI thread, and the staging-root
+  // containment check — whose filesystem-resolved comparison stats the
+  // destination's parent — runs on the blocking thread next to the placement.
+  assert.match(
+    browserDownloads,
+    /let staging_root = self\.staging_root\.clone\(\);\s*let app = app\.clone\(\);\s*tauri::async_runtime::spawn_blocking\(move \|\| \{\s*let rejected =\s*destination_inside_staging\(&destination, &staging_root\);\s*let placed =\s*!rejected && place_staged_file\(&staged_file, &destination, &id\)\.is_ok\(\);/,
+  );
+  // The containment guard resolves the destination's parent through the
+  // filesystem (the resolver is injected so tests can stand in for a
+  // symlinked or case-insensitive folder): a destination that reaches the
+  // root through such a spelling must fail the placement too, or a saved
+  // file would land inside the root and be swept away at the next startup.
+  assert.match(
+    browserDownloads,
+    /fn destination_inside_staging_with<R>\(destination: &Path, staging_root: &Path, resolve: R\) -> bool\s*where\s*R: Fn\(&Path\) -> io::Result<PathBuf>,\s*\{\s*if destination\.starts_with\(staging_root\) \{\s*return true;\s*\}\s*let resolved_destination = destination\.parent\(\)\.and_then\(\|parent\| resolve\(parent\)\.ok\(\)\);\s*let resolved_root = resolve\(staging_root\)\.ok\(\);/,
+  );
+  // A cross-volume copy streams through a sibling named after the download,
+  // so a process killed mid-copy leaves one attributable `.part` behind, and
+  // the copied-error guard keeps a truncated transfer out of the destination.
+  assert.match(browserDownloads, /&format!\("\.pinvou-\{id\}\.part"\)/);
+  // The staged bytes are flushed before the destination name can appear —
+  // for the same-volume rename and for the copy's swap alike.
+  assert.match(browserDownloads, /sync\(staged_file\)\?;\s*match rename\(staged_file, destination\)/);
+  assert.match(
+    browserDownloads,
+    /let copied = copy\(&mut source, &mut target\)\.and_then\(\|_\| target\.sync_all\(\)\);\s*\/\/ Windows refuses to rename a file that is still open\.\s*drop\(target\);\s*copied\?;/,
+  );
+  assert.match(
+    browserDownloads,
+    /spawn_blocking\(move \|\| discard_directory\(&staging_dir\)\);/,
+  );
+
+  // An earlier process's own staging leftovers cannot survive a restart,
+  // entries the coordinator does not own are never swept, and the coordinator
+  // is created before any browser WebView exists.
+  assert.match(
+    browserDownloads,
+    /pub\(crate\) fn new\(staging_root: PathBuf\) -> Self \{\s*discard_staging_leftovers\(&staging_root\);/,
+  );
+  assert.match(
+    browserDownloads,
+    /fn is_staging_entry_id\(name: &OsStr\) -> bool \{[\s\S]{0,320}?name\.len\(\) == 32[\s\S]{0,320}?matches!\(byte, b'0'\.\.=b'9' \| b'a'\.\.=b'f'\)/,
+  );
+  assert.match(
+    browserDownloads,
+    /fn discard_staging_leftovers\(root: &Path\) \{\s*let Ok\(entries\) = std::fs::read_dir\(root\) else \{\s*return;\s*\};/,
+  );
+  assert.match(
+    browserPaths,
+    /pub fn browser_download_staging_dir\(\) -> PathBuf \{\s*browser_home\(\)\.join\("downloads"\)/,
+  );
+  assert.match(
+    tauriApp,
+    /app\.manage\(features::browser::BrowserDownloads::new\(\s*crate::platform::paths::browser_download_staging_dir\(\),\s*\)\);/,
+  );
+  assert.match(
+    tauriApp,
+    /commands::browser::browser_download_save_as,\s*commands::browser::browser_download_discard,\s*commands::browser::browser_download_pending,\s*commands::startup::report_frontend_startup,/,
+  );
+  assert.match(
+    browserCommands,
+    /#\[tauri::command\(async\)\]\s*pub fn browser_download_save_as\(/,
+  );
+  // A stranded `unsaved` download can be given up on; its staged file is
+  // deleted and the notice reads as cancelled.
+  assert.match(
+    browserCommands,
+    /#\[tauri::command\(async\)\]\s*pub fn browser_download_discard\(\s*app: tauri::AppHandle,\s*download_id: String,\s*downloads: State<'_, BrowserDownloads>,\s*\) -> Result<\(\), String> \{\s*downloads\.discard\(&app, &download_id\);\s*Ok\(\(\)\)\s*\}/,
+  );
+  // A notice whose event landed while the workspace was not mounted is
+  // re-reported on mount from the backend's live `unsaved` records.
+  assert.match(
+    browserCommands,
+    /#\[tauri::command\(async\)\]\s*pub fn browser_download_pending\(downloads: State<'_, BrowserDownloads>\) -> Vec<Value> \{\s*downloads\.pending_unsaved\(\)\s*\}/,
+  );
+  // A deferred prompt whose record left the asking state before the spawned
+  // task runs (a lost-tab settle, a failed transfer) releases the serialized
+  // dialog slot instead of opening a dialog nothing will ever answer.
+  assert.match(
+    browserDownloads,
+    /fn prompt\(&self, app: &AppHandle, id: &str, file_name: &str\) \{\s*\{\s*let mut registry = self\.registry\.lock\(\);\s*if !registry\.is_asking\(id\) \{\s*let effects = registry\.abandon_prompt\(id\);\s*drop\(registry\);\s*self\.perform\(app, effects\);\s*return;\s*\}\s*\}/,
+  );
+  // Refusal credits are bounded, so a storm of refused distinct URLs cannot
+  // grow them without limit.
+  assert.match(browserDownloads, /const MAX_REFUSAL_CREDITS: usize = 1024;/);
+  // A staged download waits in an owner-only directory: another local user
+  // on a shared host cannot read an in-flight transfer, and a directory that
+  // cannot be restricted refuses the download.
+  assert.match(
+    browserDownloads,
+    /if let Err\(error\) = crate::platform::os::try_make_private_dir\(&staging_dir\) \{[\s\S]{0,240}?emit_blocked\(app, &page, url, "staging"\);\s*self\.note_refusal\(url\);\s*return false;/,
+  );
+  // A staging root that cannot be made absolute (no working directory) puts
+  // downloads out of service instead of sending the engine to a
+  // cwd-relative path.
+  assert.match(
+    browserDownloads,
+    /let staging_root = absolute_staging_root_with\(\s*staging_root\.as_path\(\),\s*std::env::current_dir\(\)\.ok\(\)\.as_deref\(\),\s*\);\s*let usable = staging_root\.is_some\(\);[\s\S]{0,400}?unavailable: std::sync::atomic::AtomicBool::new\(!usable\),/,
+  );
+  // Per-tab engines lose completions when the owning webview dies; the
+  // coordinator settles such records and releases their batch seats.
+  assert.match(browserDownloads, /fn report_lost\(&mut self, id: &str, url: &str\) -> Vec<Effect> \{/);
+  assert.match(browserDownloads, /pub\(crate\) fn reports_lost\(&self, app: Option<&tauri::AppHandle>, page: &DownloadPage\) \{/);
+});
+
+test('download events and notices carry names and outcomes but no URL or local path', () => {
+  assert.match(
+    browserDownloads,
+    /"downloadId": self\.id,\s*"fileName": self\.file_name,/,
+  );
+  assert.match(browserDownloads, /fields\.insert\("outcome"\.into\(\), json!\(outcome\.as_str\(\)\)\);/);
+  assert.doesNotMatch(browserDownloads, /"(destination|path|url)": /);
+  // The retry only re-opens the dialog for a transfer that is still staged,
+  // and a repeated request never queues a second dialog.
+  const askAgain = browserDownloads.match(/fn ask_again\([^]*?\n {4}\}/);
+  assert.ok(askAgain, 'the coordinator implements the retry');
+  assert.match(
+    askAgain[0],
+    /download\.transfer != Transfer::Succeeded \|\| download\.intent != Intent::Unsaved \{\s*return Err\(DOWNLOAD_NOT_RETRYABLE\);/,
+  );
+  assert.match(
+    askAgain[0],
+    /matches!\(download\.intent, Intent::Asking \{ again: true \}\) \{\s*return Ok\(Vec::new\(\)\);/,
+  );
+  assert.match(
+    askAgain[0],
+    /download\.intent = Intent::Asking \{ again: true \};\s*self\.waiting\.push_back\(id\.to_string\(\)\);/,
+  );
+
   assert.match(browserView, /listenTauri\('browser:download-blocked'/);
-  assert.match(browserView, /if \(payload\.sessionId !== sessionId\) return;/);
-  assert.match(browserView, /t\.browserDownloadBlocked\(payload\.source \|\| ''\)/);
+  assert.match(
+    browserView,
+    /payload\.reason === 'limit'\s*\? t\.browserDownloadBusy\(payload\.source \|\| ''\)\s*: payload\.reason === 'unavailable'\s*\? t\.browserDownloadUnavailable\(payload\.source \|\| ''\)\s*: payload\.reason === 'staging'\s*\? t\.browserDownloadBlocked\(payload\.source \|\| ''\)\s*: t\.browserDownloadBlockedGeneric\(payload\.source \|\| ''\)/,
+  );
+  assert.match(browserView, /listenTauri\('browser:download-started', \(event\) => \{[\s\S]{0,160}if \(payload\.sessionId !== sessionId\) return;[\s\S]{0,160}dispatchDownloadNotice\(\{ type: 'report', notice: downloadStartedNotice\(t, payload\) \}\);/);
+  assert.match(browserView, /listenTauri\('browser:download-finished', \(event\) => \{[\s\S]{0,160}if \(payload\.sessionId !== sessionId\) return;[\s\S]{0,160}dispatchDownloadNotice\(\{ type: 'report', notice \}\);/);
+  assert.match(
+    browserView,
+    /invokeTauri\('browser_download_save_as', \{ downloadId: downloadNotice\.downloadId \}\)/,
+  );
+  assert.match(browserView, /downloadNoticeCanSaveAs\(downloadNotice\) && \(/);
+  assert.match(browserView, /data-testid="browser-download-notice"[\s\S]{0,60}role="status"/);
+  // A stopped browser drops its notices with the rest of its UI state.
+  assert.match(
+    browserView,
+    /dispatchPersistenceWarning\(\{ type: 'clear' \}\);\s*dispatchDownloadNotice\(\{ type: 'reset' \}\);/,
+  );
+});
+
+test('download round-3 fixes are pinned: writable-handle sync, refusal accounting, unavailable degradation, placement guard', () => {
+  // The placement flush opens the staged file for writing: Windows refuses
+  // FlushFileBuffers on a read-only handle, so a plain File::open would fail
+  // every placement there.
+  assert.match(browserDownloads, /fn sync_staged_bytes\(staged: &Path\) -> io::Result<\(\)> \{\s*std::fs::OpenOptions::new\(\)\s*\.read\(true\)\s*\.write\(true\)\s*\.open\(staged\)/);
+  assert.doesNotMatch(browserDownloads, /File::open\(staged\)\.and_then/);
+
+  // A refused download's engine-side cancellation report is spent on a
+  // per-URL credit instead of voting in the batch; every refusal path notes
+  // the credit, and the no-shown-workspace refusal in the host does too.
+  assert.match(browserDownloads, /refusal_credits: HashMap<String, usize>,/);
+  assert.match(browserDownloads, /fn note_refusal\(&mut self, url: &str\) \{/);
+  assert.match(
+    browserDownloads,
+    /pub\(crate\) fn requested\([\s\S]{0,1300}?emit_blocked\(app, &page, url, "limit"\);\s*self\.note_refusal\(url\);\s*return false;/,
+  );
+  assert.match(browserDownloads, /emit_blocked\(app, &page, url, "staging"\);\s*self\.note_refusal\(url\);/);
+  assert.match(browserDownloads, /registry\.note_refusal\(url\.as_str\(\)\);/);
+  assert.match(
+    browserDownloads,
+    /if !success \{[\s\S]{0,200}?refusal_credits[\s\S]{0,600}?return Vec::new\(\);\s*\}\s*\}/,
+  );
+  assert.match(nativeHost, /None => \{[\s\S]{0,220}?downloads\.note_refusal\(&url\);\s*false\s*\}/);
+
+  // A Linux download surface that cannot be created puts downloads out of
+  // service (fail closed) instead of attaching per-tab handlers that would
+  // mis-attribute and later cancel everything silently.
+  assert.match(
+    nativeHost,
+    /fn ensure_download_surface[\s\S]{0,900}?mark_unavailable\(\);[\s\S]{0,900}?mark_unavailable\(\);[\s\S]{0,900}?mark_unavailable\(\);[\s\S]{0,900}?mark_unavailable\(\);[\s\S]{0,600}?true\s*\}/,
+  );
+  assert.match(
+    browserDownloads,
+    /unavailable\s*\.load\(std::sync::atomic::Ordering::Relaxed\)\s*\{\s*eprintln!\("\[browser\] Download denied: downloads are unavailable"\);\s*let page = self\.shown_page\.lock\(\)\.clone\(\)\.unwrap_or\(page\);\s*emit_blocked\(app, &page, url, "unavailable"\);\s*self\.note_refusal\(url\);/,
+  );
+  assert.match(nativeHost, /WebviewBuilder::new\(DOWNLOAD_SURFACE_LABEL, WebviewUrl::External\(url\)\)\.focused\(false\);/);
+
+  // The device check repeats on the final stem: a cut can strip padding
+  // around a reserved name, and Windows ignores trailing spaces before the
+  // dot when it reads the device segment.
+  assert.match(
+    browserDownloads,
+    /!stem\.starts_with\('_'\) && starts_with_reserved_device_name\(stem\)/,
+  );
+  assert.match(browserDownloads, /is_reserved_device_name\(segment\.trim_end\(\)\)/);
+
+  // A destination under the staging root — lexically or resolved through
+  // the filesystem — fails the placement instead of being renamed into a
+  // directory the cleanup then deletes.
+  assert.match(browserDownloads, /fn destination_inside_staging\(destination: &Path, staging_root: &Path\) -> bool \{/);
+  assert.match(
+    browserDownloads,
+    /let rejected =\s*destination_inside_staging\(&destination, &staging_root\);/,
+  );
+
+  // The shown workspace mirror is refreshed when a tab switch commits, not
+  // only at session visibility transitions.
+  assert.match(
+    nativeHost,
+    /emit_control_changed\(app, session_id, tab_token, control\.snapshot\(\)\);\s*self\.sync_shown_download_page\(app\);/,
+  );
+  assert.match(
+    nativeHost,
+    /emit_control_changed\(app, session_id, &workspace\.active_tab, snapshot\);\s*self\.sync_shown_download_page\(app\);/,
+  );
+  // Every tab close routes the attribution page away with the binding.
+  assert.doesNotMatch(nativeHost, /super::unregister_browser_core_webview_binding\(&entry\.label\)/);
 });

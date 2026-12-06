@@ -14,10 +14,19 @@
 //! and are not forwarded to the remote Web UI (the relay `access-policy.json`
 //! allowlist contains no `browser:*` events or commands). Web/mobile browser tabs
 //! and interaction remain future work and must not be documented as supported.
+//!
+//! File downloads from a page stream into private staging and are placed only
+//! where the user chooses through the OS save dialog; see [`downloads`].
 
 mod cdp;
 mod core;
+mod downloads;
 mod platform;
+
+// Targeted re-export: the composition root registers the download coordinator
+// as its own managed state, so it never waits on the browser-state lock while a
+// WebView callback reports a download.
+pub(crate) use downloads::{BrowserDownloads, DownloadPage};
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
@@ -4473,10 +4482,130 @@ impl BrowserManager {
         }
     }
 
+    /// Marks staged popups hosting a download so their verdict watchdog never
+    /// publishes a visible tab around a streaming transfer. A label that
+    /// names a registered browser page is authoritative; only events with no
+    /// webview identity at all (Linux's context-level handler) may match by
+    /// URL, and then only inside the attributed session. See
+    /// `DesktopBrowserSurface::note_staged_popup_download`. Spawned off the
+    /// engine callback by the host's download handler — the surface lock must
+    /// never be taken inside a wry delegate, where a parallel tab creation may
+    /// be blocked on the UI thread holding it.
+    pub(crate) fn note_staged_popup_download(
+        &self,
+        label: Option<&str>,
+        session: Option<&str>,
+        url: &str,
+        max_generation: u64,
+    ) -> bool {
+        self.native_surface
+            .lock()
+            .note_staged_popup_download(label, session, url, max_generation)
+    }
+
+    /// Closes the staged popup whose download settled, preferring the popup a
+    /// `Requested` mark claimed and releasing the claims of any same-URL
+    /// sibling once nothing of that URL still streams. See
+    /// `DesktopBrowserSurface::settle_staged_popup_download`. Spawned off the
+    /// engine callback for the same lock reason as the mark above.
+    pub(crate) fn settle_staged_popup_download(
+        &self,
+        label: Option<&str>,
+        session: Option<&str>,
+        url: &str,
+        release_siblings: bool,
+    ) -> bool {
+        let app = self.app.lock().clone();
+        self.native_surface.lock().settle_staged_popup_download(
+            app.as_ref(),
+            label,
+            session,
+            url,
+            release_siblings,
+        )
+    }
+
+    /// Compensates a failed deferred popup publication only while the popup
+    /// is still an unclaimed staged record. See
+    /// `DesktopBrowserSurface::rollback_staged_popup_publish_failure`.
+    /// Runs on the async runtime after the publication guard was dropped, so
+    /// a racing verdict may have resolved the popup in between — compensating
+    /// anyway would close a freshly published visible tab or a surface
+    /// streaming a claimed download.
+    pub(crate) fn rollback_staged_popup_publish_failure(
+        &self,
+        app: &tauri::AppHandle,
+        browser_session_id: &str,
+        tab_token: &str,
+    ) -> Result<bool, String> {
+        self.native_surface
+            .lock()
+            .rollback_staged_popup_publish_failure(Some(app), browser_session_id, tab_token)
+    }
+
+    /// Publishes a staged popup whose navigation the engine proved to be a
+    /// page (first commit) or whose verdict watchdog fired. See
+    /// `DesktopBrowserSurface::publish_staged_popup_tab_if_page`. Runs on the
+    /// async runtime (spawned by the page-load delegate and the watchdog), so
+    /// the native surface lock is never taken inside a WebKit delegate.
+    pub(crate) fn publish_staged_popup_tab_if_page(
+        &self,
+        browser_session_id: &str,
+        tab_token: &str,
+    ) -> bool {
+        let app = self.app.lock().clone();
+        // The surface guard is scoped: a failed publication is compensated
+        // below without holding it, and the rollback re-enters the lock.
+        let verdict = {
+            let mut surface = self.native_surface.lock();
+            surface.publish_staged_popup_tab_if_page(app.as_ref(), browser_session_id, tab_token)
+        };
+        match verdict {
+            Ok(true) => {
+                if let Some(app) = app {
+                    let _ = app.emit(
+                        "browser:tabs-changed",
+                        json!({ "sessionId": browser_session_id, "tab": tab_token }),
+                    );
+                }
+                true
+            }
+            Ok(false) => false,
+            Err(error) => {
+                eprintln!("[browser] Failed to publish page popup after commit: {error}");
+                // A deferred publication has no second attempt: the watchdog
+                // is one-shot and the page-load delegate has already fired,
+                // so unlike the synchronous create path the failure cannot
+                // surface to the caller that owns the staged tab. Compensate
+                // like that path instead — close the hidden surface and drop
+                // every staging record — or the popup lingers hidden while
+                // holding a staging cap slot until session close. The gate
+                // skips popups a racing verdict already resolved (publishing
+                // over them would close the user's visible tab) and claimed
+                // downloads (their settlement owns the surface).
+                if let Some(app) = app.as_ref() {
+                    if let Err(rollback_error) = self.rollback_staged_popup_publish_failure(
+                        app,
+                        browser_session_id,
+                        tab_token,
+                    ) {
+                        eprintln!(
+                            "[browser] Failed to roll back unpublished page popup: {rollback_error}"
+                        );
+                    }
+                }
+                false
+            }
+        }
+    }
+
     /// Embedded WebView popups are always denied at the engine boundary and recreated as
     /// task-owned tabs. A popup raised inside an already-begun Agent dispatch carries the
     /// complete in-memory host lease through hidden staging and final CAS; a page popup with
-    /// no such authorization is deliberately published as User-owned.
+    /// no such authorization is adopted as a User-owned tab, but stays hidden until the
+    /// engine proves the navigation is a page: a direct file download never commits, so a
+    /// download popup streams inside its hidden surface, reports through the shared
+    /// download coordinator, and never adopts a visible tab (see `staged_popup_tabs`).
     pub(crate) async fn create_popup_tab(
         &self,
         browser_session_id: &str,
@@ -4517,7 +4646,7 @@ impl BrowserManager {
             .lock()
             .clone()
             .ok_or_else(|| "App handle is not ready".to_string())?;
-        self.create_native_bound_tab(&app, browser_session_id, url, false)
+        self.create_native_bound_tab(&app, browser_session_id, url, false, true)
             .await
     }
 
@@ -4669,6 +4798,7 @@ impl BrowserManager {
         browser_session_id: &str,
         url: String,
         background: bool,
+        from_popup: bool,
     ) -> Result<String, String> {
         let tab_token = self.native_surface.lock().generate_tab_token();
         // Always create on a private marker first. Publishing/navigating a
@@ -4697,12 +4827,27 @@ impl BrowserManager {
             )? {
                 return Err("New tab closed before binding its automation target".to_string());
             }
-            if !self.native_surface.lock().navigate_tab_after_bind(
-                Some(app),
-                browser_session_id,
-                &tab_token,
-                &url,
-            )? {
+            let navigated = if from_popup {
+                // A user popup stays hidden until the engine proves the
+                // navigation is a page (first commit) or the verdict watchdog
+                // bound; a download popup never adopts a visible tab (see
+                // `staged_popup_tabs`). Agent-authorized popups keep the
+                // immediate publication of create_agent_popup_tab.
+                self.native_surface.lock().stage_popup_without_publication(
+                    Some(app),
+                    browser_session_id,
+                    &tab_token,
+                    &url,
+                )?
+            } else {
+                self.native_surface.lock().navigate_tab_after_bind(
+                    Some(app),
+                    browser_session_id,
+                    &tab_token,
+                    &url,
+                )?
+            };
+            if !navigated {
                 return Err("New tab closed before navigation".to_string());
             }
             Ok::<(), String>(())
@@ -4714,10 +4859,14 @@ impl BrowserManager {
                 error,
             ));
         }
-        let _ = app.emit(
-            "browser:tabs-changed",
-            json!({ "sessionId": browser_session_id, "tab": created }),
-        );
+        // A user popup publishes later, from its verdict; emitting here would
+        // only trigger a frontend refresh that observes an unchanged list.
+        if !from_popup {
+            let _ = app.emit(
+                "browser:tabs-changed",
+                json!({ "sessionId": browser_session_id, "tab": created }),
+            );
+        }
         self.persist_native_restore_best_effort(browser_session_id);
         Ok(created)
     }
@@ -4744,7 +4893,7 @@ impl BrowserManager {
             .lock()
             .clone()
             .ok_or_else(|| "App handle is not ready".to_string())?;
-        self.create_native_bound_tab(&app, browser_session_id, url, background)
+        self.create_native_bound_tab(&app, browser_session_id, url, background, false)
             .await
     }
 

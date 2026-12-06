@@ -236,6 +236,18 @@ pub fn execute(command: FeedbackCommand, output: OutputMode) -> Result<CliOutcom
     let receipt_path = receipts_dir.join(format!("{feedback_id}.json"));
     let request_value = serde_json::to_value(&request)
         .map_err(|error| CliError::failed(format!("feedback submit: serialize: {error}")))?;
+    // Create the receipt directory before anything is staged: a submission
+    // whose receipt cannot be persisted then fails here before any bundle is
+    // written under `feedback/pending/` (the receipt's own `write_json` would
+    // otherwise reach the same error only after the staging and the feature
+    // call). This covers a missing or uncreatable directory and a
+    // non-directory in the way; an existing directory's permissions are not
+    // probed here.
+    std::fs::create_dir_all(&receipts_dir).map_err(|error| {
+        CliError::failed(format!(
+            "feedback submit: cannot create the receipt directory: {error}"
+        ))
+    })?;
     // Stage the request under `feedback/pending/` before the (consuming)
     // feature call, so the submitted content survives a crash or an error
     // between here and the receipt. That directory means "packages that failed

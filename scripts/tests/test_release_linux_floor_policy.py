@@ -154,8 +154,13 @@ class ReleaseLinuxFloorPolicyTests(unittest.TestCase):
         # deb 统一名横跨 重命名→守护→上传 手工同步(重命名/守护用 ${VERSION},
         # 上传用 needs 输出表达式);失配只能在 90 分钟构建后的发布 run 末尾
         # 暴露(guard usage exit 2 或 upload 找不到文件),契约层直接钉住。
+        # artifact zip 名是同一契约的第 5 处(全连字符形式),但 zip 名失配不会
+        # 让 run 变红——artifact 照样上传成功,只是人类拿到错名的 zip,所以
+        # 契约层是唯一闸门。loong64 的 zip 名另由 test_release_loongarch64_
+        # policy 的 test_artifact_and_deb_use_the_unified_loong64_name 钉住,
+        # 此处 belt-and-braces。
         for job, arch in (
-            (self.x64_job, "x64"),
+            (self.x64_job, "amd64"),
             (self.arm64_job, "arm64"),
             (self.loong64_job, "loong64"),
         ):
@@ -164,11 +169,18 @@ class ReleaseLinuxFloorPolicyTests(unittest.TestCase):
                 "pinvou-agent_${{ needs.check-version-bump.outputs.version }}"
                 "-linux-" + arch + ".deb"
             )
+            zip_name = (
+                "pinvou-agent-${{ needs.check-version-bump.outputs.version }}"
+                "-linux-" + arch
+            )
             self.assertEqual(
                 job.count(local_name), 2, f"{arch}: unified deb name must appear in rename and guard"
             )
             self.assertEqual(
                 job.count(upload_name), 2, f"{arch}: unified deb name must appear in both upload paths"
+            )
+            self.assertEqual(
+                job.count(zip_name), 1, f"{arch}: artifact zip name must use the unified token"
             )
 
     def test_x64_rename_uses_literal_name_with_fail_loud_guard(self):

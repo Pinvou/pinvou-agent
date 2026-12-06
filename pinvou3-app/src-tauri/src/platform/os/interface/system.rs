@@ -53,6 +53,20 @@ pub fn libreoffice_tool_path() -> PathBuf {
     super::super::platform::libreoffice_tool_path()
 }
 
+/// Env-var pairs applied to every headless LibreOffice conversion process
+/// (`soffice --convert-to …`). macOS returns `FONTCONFIG_FILE` pointing at the
+/// adapter-generated config (see the macOS adapter for the root cause), or an
+/// empty vec when the adapter cannot write the config (degrade to the pre-fix
+/// behavior instead of failing conversions); the other platforms always return
+/// an empty vec and the caller adds nothing. The injection deliberately
+/// overrides any ambient `FONTCONFIG_FILE`: an app process has no meaningful
+/// inherited fontconfig choice and the adapter's config is the self-healing
+/// authoritative one (the bundled skill lane instead defers to a pre-set
+/// value; see NOTICE-wecom.md).
+pub fn libreoffice_fontconfig_env() -> Vec<(String, String)> {
+    super::super::platform::libreoffice_fontconfig_env()
+}
+
 pub fn libreoffice_missing_message() -> &'static str {
     super::super::platform::libreoffice_missing_message()
 }
@@ -194,6 +208,12 @@ pub fn try_make_private_dir(path: &Path) -> Result<(), std::io::Error> {
     super::super::platform::try_make_private_dir(path)
 }
 
+/// Creates the directory already restricted through the active OS adapter,
+/// so no permissive window exists between creation and restriction.
+pub fn create_private_dir(path: &Path) -> Result<(), std::io::Error> {
+    super::super::platform::create_private_dir(path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -219,6 +239,54 @@ mod tests {
     #[test]
     fn libreoffice_tool_path_returns_non_empty_program() {
         assert!(!libreoffice_tool_path().as_os_str().is_empty());
+    }
+
+    /// Platform contract: on macOS the env must carry `FONTCONFIG_FILE` at a
+    /// written config path (this call is the production one, so the file must
+    /// exist on disk); elsewhere the injection must stay empty so soffice
+    /// keeps its platform-native font enumeration. Runs under `with_temp_home`
+    /// so the macOS arm exercises the real writer against the relocated home
+    /// instead of creating `~/.pinvou3/cache/` on the developer's machine.
+    #[test]
+    fn libreoffice_fontconfig_env_matches_platform_contract() {
+        crate::platform::test_support::with_temp_home("platform-fontconfig-env-contract", || {
+            let env = libreoffice_fontconfig_env();
+            #[cfg(target_os = "macos")]
+            {
+                assert_eq!(env.len(), 1, "macOS must inject exactly FONTCONFIG_FILE");
+                assert_eq!(env[0].0, "FONTCONFIG_FILE");
+                assert!(
+                    std::path::Path::new(&env[0].1).is_file(),
+                    "injected config must exist on disk: {}",
+                    env[0].1
+                );
+            }
+            #[cfg(not(target_os = "macos"))]
+            assert!(
+                env.is_empty(),
+                "non-macOS platforms must not inject a fontconfig env: {env:?}"
+            );
+        });
+    }
+
+    /// Degrade contract: when the cache root cannot be created (here the
+    /// `cache` path is squatted by a regular file), the env call must fall
+    /// back to an empty vec instead of failing the caller — the conversion
+    /// proceeds with degraded fonts. Complements the contract test above,
+    /// whose macOS arm only exercises the Ok path, and gives non-macOS
+    /// adapters the same "still empty under a squatted home" pin.
+    #[test]
+    fn libreoffice_fontconfig_env_degrades_when_cache_root_is_squatted() {
+        crate::platform::test_support::with_temp_home("platform-fontconfig-env-degrade", || {
+            let home = crate::platform::paths::pinvou3_home();
+            std::fs::create_dir_all(&home).unwrap();
+            std::fs::write(home.join("cache"), b"squatted").unwrap();
+            let env = libreoffice_fontconfig_env();
+            assert!(
+                env.is_empty(),
+                "an unwritable cache root must degrade to no injection: {env:?}"
+            );
+        });
     }
 
     #[test]

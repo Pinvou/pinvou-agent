@@ -6,7 +6,7 @@ use super::linux_path;
 
 // Shared Unix helpers come from posix.rs, matching the Wave 3 linux_path.rs deduplication.
 pub use super::super::posix::{
-    bundled_node, make_private_dir, process_alive, try_make_private_dir,
+    bundled_node, create_private_dir, make_private_dir, process_alive, try_make_private_dir,
 };
 
 pub fn open_target(target: impl AsRef<OsStr>, label: &str) -> Result<(), String> {
@@ -64,6 +64,12 @@ pub fn pandoc_tool_path() -> std::path::PathBuf {
 
 pub fn libreoffice_tool_path() -> std::path::PathBuf {
     std::path::PathBuf::from("soffice")
+}
+
+/// Linux soffice uses the distro fontconfig with a present /etc/fonts, so no
+/// injected fontconfig environment is needed (see the macOS adapter).
+pub fn libreoffice_fontconfig_env() -> Vec<(String, String)> {
+    Vec::new()
 }
 
 pub fn ocr_tool_path() -> std::path::PathBuf {
