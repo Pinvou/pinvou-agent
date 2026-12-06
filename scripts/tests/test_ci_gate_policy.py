@@ -3038,11 +3038,18 @@ class CiGatePolicyTests(unittest.TestCase):
         # deleted.
         rust_full_filter = _dorny_filter_group(changes, "rust_full")
         self.assertIn("scripts/test-registry-guard.py", rust_full_filter)
-        self.assertNotIn(
-            "scripts/tests/test_registry_guard.py",
-            rust_full_filter,
-            "the suite file is fast-gate-only; routing it re-runs rust-test for nothing",
-        )
+        # Round-6 review m-8: the suite file is fast-gate-only — keep it out
+        # of EVERY route group, not just rust_full (a sneak into another leg
+        # would re-run a full compile for no behavioral delta).
+        route_groups = re.findall(r"\n            (\S+):\n", changes)
+        self.assertTrue(route_groups, "changes filter groups not found")
+        for group in route_groups:
+            self.assertNotIn(
+                "scripts/tests/test_registry_guard.py",
+                _dorny_filter_group(changes, group),
+                f"the suite file is fast-gate-only; routing it into {group} "
+                "re-runs that leg for nothing",
+            )
         self.assertIn(
             "python3 scripts/test-registry-guard.py",
             _extract_job_block(self.pr_workflow, "rust-test"),
