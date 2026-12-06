@@ -143,9 +143,16 @@ window.addEventListener('pinvou:chat-round-committed', (event) => {
         setEffortSaveError('');
         const next = { ...current, reasoning_effort: tier };
         if (!bridge.available) { setOpen(false); return; }
-        // 保存成功才收弹层；失败保留弹层以便展示 effortSaveError（否则错误渲染
-        // 在已关闭的 popover 内不可达）。
-        bridge.models.saveModel(next)
+        // Close the popover only on success; a failure keeps it open so
+        // effortSaveError stays reachable (an error rendered inside a
+        // closed popover is unreachable).
+        // Explicit edit intent (review P2): this mutates the selected
+        // EXISTING model — without editIntent both bridges send false and
+        // the native writer treats it as an Add: when the selected A was
+        // removed and its identity recreated as B, the keyless identity
+        // hit returns B idempotently and drops the chosen tier; with no
+        // identity match it can even recreate the deleted A.
+        bridge.models.saveModel(next, { editIntent: true })
           .then(() => { setOpen(false); setEffortSaveError(''); })
           .catch((error) => {
             const message = (error && error.message) ? error.message : t.saveModelFailed;

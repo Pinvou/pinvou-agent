@@ -230,7 +230,20 @@ const EXPECTED_SURFACE = {
   // window.PinvouBridgeMessages readers above; its sole caller
   // rerenderFromMessagesCore resolves it as a base-local declaration —
   // count only.
-  sharedFnCount: 330,
+  // readPublishedModelsEvidence (r12 review P2: the superseded verdict's
+  // live-evidence getter) reads only the shared closure's publishedModelsSeq
+  // and state — no invoke, no cluster-visible dependency. The consuming
+  // clusters (web + tauriSettings, already loadModels consumers) pass state
+  // in their literals, so none gains a dep — count only.
+  // readLastSuccessfulModelsEvidence (round-36 review J+zhuowp P2, round
+  // two: the batch/reservation reconciliation evidence source) reads only
+  // the shared closure's lastSuccessfulModelsRead — no invoke, no
+  // cluster-visible dependency. Count only.
+  // readModelsReadGeneration (round-36 review zhuowp P2-3, round three: the
+  // read START boundary for absence proofs) reads only the shared closure's
+  // modelsLoadSeq counter — no invoke, no cluster-visible dependency. Count
+  // only.
+  sharedFnCount: 333,
 };
 
 assert.equal(

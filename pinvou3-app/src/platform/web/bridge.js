@@ -4634,6 +4634,9 @@ async function getImageInputCapability(...args) { return pinvouSharedweb().getIm
   // （审计 b）。请求序号后发者胜（与 tauri settings 侧一致）。
   let modelsLoadSeq = 0;
 async function loadModels() { return pinvouSharedweb().loadModels(); }
+function readPublishedModelsEvidence() { return pinvouSharedweb().readPublishedModelsEvidence(); }
+function readLastSuccessfulModelsEvidence() { return pinvouSharedweb().readLastSuccessfulModelsEvidence(); }
+function readModelsReadGeneration() { return pinvouSharedweb().readModelsReadGeneration(); }
   // model 对象字段须是 snake_case(SavedModel serde):
   // {id,name,preset,context_window_tokens,max_output_tokens,reasoning_effort,model,base_url,api_key,credential_action,provider_kind,vendor,endpoint_mode,auth_mode,image_capability_override,vision_model_id,alias}
   // （round-7 review：这 17 个是保存载荷的字段集——credential_ref /
@@ -4643,10 +4646,76 @@ async function loadModels() { return pinvouSharedweb().loadModels(); }
    // lane): the batch add-all loop skips the per-row reload tail and the
    // caller refreshes once via reloadSavedModels(). Default keeps the
    // save-then-refresh chain single-row callers rely on.
-   await invoke("save_model", { model });
-   if (options && options.deferRefresh) return;
-   await loadModels();
+   // options.editIntent (review P2, same semantics as the tauri lane): the
+   // editor passes the edit-vs-add intent through to the native writer —
+   // an edit whose selected id has vanished must be rejected, not folded
+   // into an identity hit. The key is camelCase per Tauri's top-level
+   // argument contract (TAURI.core.invoke does not rewrite keys); a
+   // snake_case key decodes as absent and the native guard never fires.
+   await invoke("save_model", { model, editIntent: !!(options && options.editIntent) });
+   if (options && options.deferRefresh) return { refresh: 'deferred' };
+   // Chain-end verdict, same contract as the tauri lane (review P2, late
+   // compound-save completion): an ACCEPTED reload-tail response is a
+   // confirmed post-upsert observation — a successful accepted list lacking
+   // the saved identity means the record was deleted inside the refresh tail
+   // and the caller must not book it; a failed accepted read still books
+   // (r3 lane G) with the absence floor (later accepted successful lists
+   // reflect reads that started after this chain's loadModels, i.e. after
+   // the upsert). A SUPERSEDED read (round 10 P2: a concurrent newer
+   // loadModels started before ours resolved and last-write-wins discarded
+   // our response without publishing) publishes nothing — chain-end state
+   // can still be the pre-upsert accepted write, so absence there is NOT
+   // deletion: the verdict degrades to 'superseded' and the caller books
+   // present-only. The reload tail runs in full either way. The superseded
+   // classification reads LIVE evidence at chain completion (review round 12
+   // P2, same as the tauri lane): the discarded return's published* fields
+   // are a snapshot from loadModels' return — publications accepted during
+   // the remaining refresh below are invisible to it, and the original
+   // schedule (N returns discarded first; N+1 and the delete publish while
+   // the effective-config read is still pending) still stranded the
+   // reservation. The shared closure's current accepted state, read here,
+   // covers those: no extra read is issued, the request sequence stays
+   // fixed, and the monotonic publication counter never lags the snapshot.
+   // Round-36 review (zhuowp P2-3, confirmed deletion through the rest of
+   // a single save): the ACCEPTED tail list can still be an EARLIER
+   // present row — a newer accepted read may confirm a deletion while the
+   // chain is still completing, and a later display refresh failing does
+   // not un-publish that confirmation. Snapshot the accepted state before
+   // the tail and classify against the retained evidence at completion:
+   // whenever the newest accepted publication moved past our pre-tail
+   // read, its list outranks the stale tail row.
+   const evidenceBeforeTail = readLastSuccessfulModelsEvidence();
+   const tail = await loadModels();
+   const superseded = !tail || !tail.accepted;
+   const listFailed = !superseded && tail.failed === true;
+   // (classification below reconciles against the retained accepted state —
+   // restored after the mutation verification)
    await loadEffectiveModelConfig();
+   if (superseded) {
+     // Round-36 review (J+zhuowp P2, round two): a FAILED display read
+     // (fallback/catch) clears the display list yet still advances the
+     // published seq — the published evidence cannot distinguish a
+     // confirmed deletion from a swallowed display failure. Reconcile the
+     // superseded completion against the last SUCCESSFUL read (kept with
+     // its own request order, independently of the display failure): if it
+     // covers our request (newer seq) and omits the identity, the deletion
+     // is confirmed even though the latest display read failed.
+     const live = readLastSuccessfulModelsEvidence();
+     if (live.seq > tail.requestedSeq) {
+       return { refresh: 'ok', models: live.models, requestedSeq: live.seq };
+     }
+     return { refresh: 'superseded', requestedSeq: tail.requestedSeq };
+   }
+   // Round-36 review (zhuowp P2-3): the same reconciliation for accepted
+   // completions — if a successful read newer than our pre-tail snapshot
+   // already classified the identity, its list outranks our tail outcome.
+   const evidenceAfter = readLastSuccessfulModelsEvidence();
+   if (evidenceAfter.seq > evidenceBeforeTail.seq) {
+     return { refresh: 'ok', models: evidenceAfter.models, requestedSeq: evidenceAfter.seq };
+   }
+   return listFailed
+     ? { refresh: 'failed', requestedSeq: tail.requestedSeq }
+     : { refresh: 'ok', models: tail.models, requestedSeq: tail.requestedSeq };
  }
 // Post-batch refresh twin of saveModel's reload tail (round-1 review M9):
 // the web save chain reloads models + effective config, so the batch refresh
@@ -6355,6 +6424,9 @@ function appendVoiceText(base, text) { return pinvouSharedweb().appendVoiceText(
     saveSearchSettings,
     submitFeedback,
    saveModel,
+   readPublishedModelsEvidence,
+   readLastSuccessfulModelsEvidence,
+   readModelsReadGeneration,
    reloadSavedModels,
    revealModelApiKey,
    deleteModel,
