@@ -2946,7 +2946,7 @@ jobs:
             exit 1
           }
 
-      # #2166: the affected scheduled-creation regression previously ran only
+      # The affected scheduled-creation regression previously ran only
       # after merge. The exact non-UTF-8 spool-name premise is unconstructible
       # on macOS (APFS rejects such names at the syscall layer with EILSEQ;
       # #819), so that regression is Linux-only by construction: the Linux
