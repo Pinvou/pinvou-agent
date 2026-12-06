@@ -34,8 +34,19 @@ def turn_blocks(root, report, turn):
     session_text = sandbox.trial_file_text(root, Path("home/sessions") / f"{session_id}.json")
     if session_text is None:
         return []
-    prompts = json.loads((root / "case.json").read_text(encoding="utf-8"))["prompts"]
-    messages = json.loads(session_text)["messages"]
+    # 读取失败点名路径（round-6 评审 m-4 族，与 manifest 读取端同口径）：
+    # 裸 json.loads/KeyError 在多目录审计时无从定位坏文件。
+    case_file = root / "case.json"
+    try:
+        prompts = json.loads(case_file.read_text(encoding="utf-8"))["prompts"]
+    except (OSError, ValueError, KeyError) as error:
+        raise ValueError(f"{case_file}: unreadable trial case ({error})") from error
+    try:
+        messages = json.loads(session_text)["messages"]
+    except (ValueError, KeyError) as error:
+        raise ValueError(
+            f"home/sessions/{session_id}.json: unreadable session transcript ({error})"
+        ) from error
 
     def matches(message, prompt):
         return message.get("role") == "user" and any(
@@ -105,12 +116,22 @@ assert all(math.isclose(f(p, d), e, abs_tol=1e-9) for p, d, e in
 
 
 def audit(directory):
-    rows = [json.loads(line) for line in (directory / "results.jsonl").read_text(encoding="utf-8").splitlines()]
+    receipt_file = directory / "results.jsonl"
+    try:
+        receipt_lines = receipt_file.read_text(encoding="utf-8").splitlines()
+    except OSError as error:
+        raise ValueError(f"{receipt_file}: unreadable receipts ({error})") from error
+    rows = []
+    for number, line in enumerate(receipt_lines, 1):
+        try:
+            rows.append(json.loads(line))
+        except ValueError as error:
+            raise ValueError(f"{receipt_file}:{number}: unreadable receipt line ({error})") from error
     try:
         manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
-    except ValueError as error:
+    except (OSError, ValueError) as error:
         raise ValueError(f"{directory / 'manifest.json'}: unreadable run manifest "
-                         f"JSON ({error})") from error
+                         f"({error})") from error
     models = manifest["model_ids"]
     for original in rows:
         row = dict(original)

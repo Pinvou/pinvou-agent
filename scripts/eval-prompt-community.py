@@ -347,4 +347,10 @@ if __name__ == "__main__":
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--repetitions", type=int, default=5)
     parser.add_argument("--cases")
-    run(parser.parse_args())
+    try:
+        run(parser.parse_args())
+    except ValueError as error:
+        # CLI 入口干净退出（round-6 评审 nit）：守卫的 ValueError 裸抛会让
+        # --repetitions<1 这类手滑以 traceback 收场，与 repair/retest 委托
+        # 端的用户体验不一致。
+        raise SystemExit(f"eval-prompt-community: {error}") from error

@@ -512,10 +512,17 @@ def _run_locked(args, output):
         # 会改写运行计划的分母、保留旧次数的已完成记录——原计划、已完成记录
         # 与未执行项就此失配，汇总/裁决按新 manifest 核对即错位。需要更多次
         # 数时应另起新输出目录（新运行身份）。
-        if (old["binary_sha256"] != binary_hash or old["variant"] != args.variant
-                or old.get("suite_sha256") != suite_hash or old.get("grader_revision") != grader_revision
-                or old.get("model_ids") != args.model_id
-                or old.get("repetitions") != args.repetitions):
+        try:
+            drifted = (old["binary_sha256"] != binary_hash or old["variant"] != args.variant
+                       or old.get("suite_sha256") != suite_hash
+                       or old.get("grader_revision") != grader_revision
+                       or old.get("model_ids") != args.model_id
+                       or old.get("repetitions") != args.repetitions)
+        except KeyError as error:
+            # 结构损坏的 manifest（合法 JSON 缺键）此前以裸 KeyError 出局，
+            # 多目录续跑时无从定位坏文件（round-6 评审 nit）。
+            raise ValueError(f"{manifest_file}: run manifest missing key {error}") from error
+        if drifted:
             raise ValueError("resume requires the same frozen binary, suite, variant, "
                              "models and repetitions")
         previous_cases = old["scenarios"]
@@ -551,8 +558,11 @@ def _run_locked(args, output):
         raise ValueError(f"{cause}: {detail!r}; "
                          f"resume binds {manifest['run_id']!r}")
     write(output / "manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
-    done = {(r["model_id"], r["repetition"], r["scenario"], r["turn"])
-            for r in rows}
+    try:
+        done = {(r["model_id"], r["repetition"], r["scenario"], r["turn"])
+                for r in rows}
+    except KeyError as error:
+        raise ValueError(f"{receipt}: receipt row missing key {error}") from error
     for repetition in range(args.repetitions):
         for model_index, model_id in enumerate(args.model_id):
             if model_id not in configured:
