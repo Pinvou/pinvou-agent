@@ -38,6 +38,20 @@ class ValidateCommitTextTests(unittest.TestCase):
             [],
         )
 
+    def test_line_separator_bytes_do_not_truncate_the_subject(self) -> None:
+        # Round-6 review m-9: str.splitlines() also breaks at U+001C/001D/001E,
+        # U+0085, and U+2028/2029, so a subject embedding one of those bytes
+        # passed the 50-char gate on its short prefix while git sees one long
+        # line. The gate must measure the real first line.
+        for separator in ("\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029"):
+            with self.subTest(separator=separator.encode("unicode_escape")):
+                subject = f"fix: {'a' * 40}{separator}{'b' * 40}"
+                errors = validate_commit_msg.validate_text(subject, "probe")
+                self.assertTrue(
+                    any("50 characters or fewer" in error for error in errors),
+                    (separator, errors),
+                )
+
     def test_description_over_limit_is_rejected_before_github_pr_suffix(self) -> None:
         description = "a" * 51
 

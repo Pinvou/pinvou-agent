@@ -58,7 +58,13 @@ TRUSTED_BOT_AUTHORS = {
 
 
 def clean_commit_message(raw: str) -> list[str]:
-    return [line.rstrip() for line in raw.splitlines() if not line.startswith("#")]
+    # Git breaks commit-message lines at \n only; str.splitlines() also
+    # breaks at U+001C/001D/001E, U+0085, and U+2028/2029, so a subject
+    # embedding one of those bytes passed the length gate on its short
+    # prefix while git (and every consumer) sees one long line (round-6
+    # review m-9). Split at the real line break; rstrip() drops a trailing
+    # \r so CRLF messages keep their shape.
+    return [line.rstrip() for line in raw.split("\n") if not line.startswith("#")]
 
 
 def first_subject(raw: str) -> str:
