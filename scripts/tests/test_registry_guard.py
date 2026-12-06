@@ -116,10 +116,13 @@ class RealTreeRequiredPinResolutionTests(unittest.TestCase):
             self.skipTest("pinvou3-app/src-tauri/src/lib.rs is unavailable")
         # Vacuous-pass floor (round-4 review): every pin-resolution check
         # below iterates REQUIRED_PINS, so an emptied list passes silently
-        # while the guard gates nothing. Pin the fleet's floor — a genuine
-        # retires-the-whole-fleet change is a deliberate edit here.
-        self.assertGreaterEqual(
-            len(guard.REQUIRED_PINS), 50, "required-pin fleet must not be emptied"
+        # while the guard gates nothing. Round-6 review m-8: the floor only
+        # caught wholesale emptying — deleting a single entry silently
+        # dropped one consent-critical pin with no trace. Pin the exact
+        # fleet size instead: removing or adding an entry has to update this
+        # number in the same reviewed change.
+        self.assertEqual(
+            len(guard.REQUIRED_PINS), 63, "required-pin fleet size drifted"
         )
         by_path, unattributable, attributable = guard._scan_graph()
         missing = [pin for pin in guard.REQUIRED_PINS if pin not in attributable]
