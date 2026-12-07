@@ -852,3 +852,39 @@ test('session-buffer restore releases the summon guard and closes the modal (r5 
     'rebind takes the buffer array wholesale (hydrate rebind semantics)',
   );
 });
+
+test('non-mode send rejections keep the replan and review transfer retryable', async () => {
+  const card = { id: 7, resolved: false, statusLabel: 'waiting' };
+  const modal = { review: { issues: [{}] } };
+  const state = { activeSessionId: 'session-a', chatItems: [card], pinvouModal: modal };
+  const pending = makeDeferredInvoke([]);
+  const { planStuckReplan, resolvePinvouReview } = modeRetryCommands(state, { sendMessage: pending.invoke });
+  const replan = planStuckReplan(card.id);
+  pending.pending[0].reject(new Error('reserve chat turn: session_turn_in_progress'));
+  await replan;
+  assert.equal(card.resolved, false);
+  assert.equal(card.statusLabel, 'waiting');
+
+  const retry = planStuckReplan(card.id);
+  pending.pending[1].resolve(true);
+  await retry;
+  assert.equal(card.resolved, true);
+
+  const decisions = { issues: ['modify'] };
+  const actions = [{ t: 'fix', text: 'apply this correction' }];
+  const transfer = resolvePinvouReview(decisions, actions);
+  await drain();
+  pending.pending[2].reject(new Error('session_model_binding_stale'));
+  await transfer;
+  assert.equal(state.pinvouModal, modal);
+  assert.equal(modal.transferPending, false);
+  assert.equal(modal.transferError, 'unsent');
+  assert.equal(modal.review.issues[0].resolution, 'modify');
+  assert.equal(modal.requiresModeConfirmation, undefined);
+
+  const next = resolvePinvouReview(decisions, actions);
+  await drain();
+  pending.pending[3].resolve(true);
+  await next;
+  assert.equal(state.pinvouModal, null);
+});

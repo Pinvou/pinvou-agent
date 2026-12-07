@@ -7019,22 +7019,33 @@ async function desktopLateReplanRefusalRestoresTheCard() {
   const { bridge, handlers } = harness;
   const original = 'plan-retry-origin';
   const other = 'plan-retry-other';
-  const admitted = deferred();
   const reply = deferred();
+  let submission;
   handlers.get_mode_state = () => ({ mode: 'plan' });
-  handlers.chat = args => { admitted.resolve(args); return reply.promise; };
+  handlers.chat = (args) => {
+    submission = args;
+    return reply.promise;
+  };
   await bridge.sessions.switchToSession(original);
-  const card = { id: 38001, type: 'plan_stuck', resolved: false };
-  harness.desktopChatBuffer(original).chatItems.push(card);
+  await harness.emit('chat:tool_end', {
+    session_id: original,
+    id: 'plan-unavailable-tool',
+    success: false,
+    output: 'Tool unavailable in Plan mode',
+  });
+  const card = bridge.state.get('chat').chatItems.find((item) => item.type === 'plan_stuck');
+  assert.ok(card, 'the Plan-mode tool event must create an actionable card');
   const send = bridge.interaction.planStuckReplan(card.id);
-  assert.equal((await admitted.promise).sessionId, original);
+  await tick();
+  assert.equal(submission?.sessionId, original, 'replan must reach the originating native session');
   await bridge.sessions.switchToSession(other);
   bridge.chat.setComposerDraft('keep the other draft');
   reply.reject(new Error('session_mode_changed'));
   await send;
-  assert.equal(card.resolved, false);
   assert.equal(bridge.chat.getComposerDraft(), 'keep the other draft');
   await bridge.sessions.switchToSession(original);
+  const restoredCard = bridge.state.get('chat').chatItems.find((item) => item.id === card.id);
+  assert.equal(restoredCard?.resolved, false, 'a late refusal must reopen the original card');
   assert.equal(bridge.chat.getComposerDraft(), '');
 }
 
@@ -9893,6 +9904,14 @@ function scheduledTaskDraftCronRejectBehavior() {
     });
   }
 
+let suiteCompleted = false;
+process.once('beforeExit', () => {
+  if (!suiteCompleted && !process.exitCode) {
+    console.error('Scheduled tasks tests stopped before the final assertion');
+    process.exitCode = 1;
+  }
+});
+
 Promise.resolve()
   .then(scheduleCronExprBehavior)
   .then(scheduleRruleFieldsBehavior)
@@ -10097,7 +10116,10 @@ Promise.resolve()
   .then(scheduledDeliveredTargetCompositionBehavior)
   .then(scheduledTaskWriteSanitizationBehavior)
   .then(remoteSessionDeletionConvergesPresentationState)
-  .then(function () { console.log('PASS scheduled tasks unit'); })
+  .then(function () {
+    suiteCompleted = true;
+    console.log('PASS scheduled tasks unit');
+  })
   // eslint-disable-next-line unicorn/prefer-top-level-await -- the smoke script already has an async main() structure
   .catch(function (error) {
     console.error(error && error.stack || error);

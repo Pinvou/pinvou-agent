@@ -408,10 +408,14 @@ function rebuiltQueuedMetaPayload(item, userText) { return pinvouSharedtauriChat
     });
     notify();
     emitPetEvent("pet:turn_start", sid);
-    const payload = { message: text, attachments: attachmentsPayload, sessionId: sid, restrictTools: !!restrictTools };
-    if (expectedMode !== undefined) payload.expectedMode = expectedMode;
     const submission = validSendModes.includes(expectedMode)
-      ? invoke("chat", payload)
+      ? invoke("chat", {
+          message: text,
+          attachments: attachmentsPayload,
+          sessionId: sid,
+          restrictTools: !!restrictTools,
+          ...(expectedMode === undefined ? {} : { expectedMode }),
+        })
       : Promise.reject(new Error("session_mode_changed"));
     return submission
       .then(function (turnGeneration) {
@@ -1315,6 +1319,7 @@ function persistPinvouReviews() { return pinvouSharedtauriChat().persistPinvouRe
     const payload = { sessionId: sid, content: String(content || "") };
     if (expectedTurnGeneration !== undefined) payload.expectedTurnGeneration = expectedTurnGeneration;
     const invokePromise = invoke("steer_chat", payload);
+)
     let timeoutId = null;
     let timedOut = false;
     const timeout = new Promise(function (_, reject) {

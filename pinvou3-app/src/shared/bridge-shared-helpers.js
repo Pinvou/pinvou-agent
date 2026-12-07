@@ -4552,8 +4552,7 @@
         bt("planStuckReplanPrompt"), undefined, undefined, undefined, { restoreToDraft: false },
       );
       declined = result === false;
-    } catch (error) {
-      if (!isModeRejection(error)) throw error;
+    } catch {
       declined = true;
     } finally {
       const cards = state.activeSessionId === sid ? state.chatItems : sessionStates.value[sid]?.chatItems;
@@ -5448,9 +5447,12 @@
       }
       if (state.pinvouModal === modal) state.pinvouModal = null;
     } catch (error) {
-      if (!isModeRejection(error)) throw error;
-      modal.requiresModeConfirmation = true;
-      modal.transferError = bt("sessionModeChanged");
+      if (isModeRejection(error)) {
+        modal.requiresModeConfirmation = true;
+        modal.transferError = bt("sessionModeChanged");
+      } else {
+        modal.transferError = "unsent";
+      }
     } finally {
       modal.transferPending = false;
       notify();

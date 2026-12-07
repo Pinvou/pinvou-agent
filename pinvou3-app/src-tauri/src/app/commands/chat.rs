@@ -95,9 +95,9 @@ pub(crate) async fn chat_with_reservation(
     if message.trim().is_empty() && attachments.as_ref().is_none_or(|a| a.is_empty()) {
         return Err("empty message".to_string());
     }
-    // Use the same snapshot for the comparison and for engine submission.
-    let (mode_state, reservation) =
-        admit_reserved_chat_mode(store.mode_state(&sid), expected_mode, reservation)?;
+    // Use the same snapshot for verified admission and engine submission.
+    let (verified_mode, reservation) =
+        admit_reserved_chat_mode(expected_mode, || store.mode_state(&sid), reservation)?;
     // 默认标题会话用首条消息自动命名（原生代码会话与 ACP 同一语义）。
     // 命名失败不阻断发送——标题是展示层信息，正文投递才是关键路径。
     // A leading session-mention injection block is stripped before the
@@ -295,7 +295,8 @@ pub(crate) async fn chat_with_reservation(
             );
         }
     }
-    // 取该 session 的 mode 状态（mode + 多智能体开关）。
+    // Unchecked callers keep their mode read at the delegation boundary.
+    let mode_state = verified_mode.unwrap_or_else(|| store.mode_state(&sid));
     // 多智能体模式（ADR-0006）：所有产生模型 turn 的入口共用同一装配——快照
     // 与候选行同源捕获；蜂群契约本体在 spawn 级 instructions，用户内容逐字透传。
     // 候选匹配只看用户原文（raw_message），不看 full 里已拼接的 persona 正文 /
@@ -605,14 +606,18 @@ fn display_chat_message(
 }
 
 fn admit_reserved_chat_mode(
-    mode_state: SessionModeState,
     expected_mode: Option<SerializableMode>,
+    read_mode: impl FnOnce() -> SessionModeState,
     reservation: TurnReservation,
-) -> Result<(SessionModeState, TurnReservation), String> {
-    if expected_mode.is_some_and(|expected| expected != mode_state.mode) {
+) -> Result<(Option<SessionModeState>, TurnReservation), String> {
+    let Some(expected) = expected_mode else {
+        return Ok((None, reservation));
+    };
+    let mode_state = read_mode();
+    if expected != mode_state.mode {
         return Err("session_mode_changed".into());
     }
-    Ok((mode_state, reservation))
+    Ok((Some(mode_state), reservation))
 }
 
 #[cfg(test)]
@@ -643,10 +648,17 @@ mod mode_admission_tests {
         let body = command_body("\npub(crate) async fn chat_with_reservation(");
         let admission = body
             .find(concat!(
-                "let (mode_state, reservation) = ",
-                "admit_reserved_chat_mode(store.mode_state(&sid), expected_mode, reservation)?;"
+                "let (verified_mode, reservation) = ",
+                "admit_reserved_chat_mode(expected_mode, || store.mode_state(&sid), reservation)?;"
             ))
             .expect("the reservation must use the session mode snapshot and propagate rejection");
+        let preparation = body.find("let title_source =").unwrap();
+        let fallback = body
+            .find("let mode_state = verified_mode.unwrap_or_else(|| store.mode_state(&sid));")
+            .unwrap();
+        let delegation = body
+            .find("super::multiagent::prepare_delegation_turn(")
+            .unwrap();
         let snapshot_mode = body.find("let mode = mode_state.mode;").unwrap();
         let submit = body
             .find(".send_reserved_user_message(")
@@ -654,7 +666,8 @@ mod mode_admission_tests {
         let submitted = &body[submit..body[submit..].find(") .await").unwrap() + submit];
         assert!(submitted.contains("mode.to_app_mode(),"));
         assert!(submitted.ends_with("reservation, "));
-        assert!(admission < snapshot_mode && snapshot_mode < submit);
+        assert!(admission < preparation && preparation < fallback && fallback < delegation);
+        assert!(delegation < snapshot_mode && snapshot_mode < submit);
     }
 
     #[test]
@@ -678,8 +691,8 @@ mod mode_admission_tests {
         assert!(lifecycle.reserve().is_err());
 
         let result = admit_reserved_chat_mode(
-            SessionModeState::default(),
             Some(SerializableMode::Plan),
+            SessionModeState::default,
             reservation,
         );
         assert!(matches!(result, Err(error) if error == "session_mode_changed"));
@@ -688,26 +701,27 @@ mod mode_admission_tests {
             .reserve()
             .expect("mode rejection must release the turn");
         let (snapshot, retry) = admit_reserved_chat_mode(
-            SessionModeState::default(),
             Some(SerializableMode::Yolo),
+            SessionModeState::default,
             retry,
         )
         .unwrap();
-        assert_eq!(snapshot.mode, SerializableMode::Yolo);
+        assert_eq!(snapshot.unwrap().mode, SerializableMode::Yolo);
         retry.ensure_active().unwrap();
     }
 
     #[test]
-    fn unchecked_chat_keeps_the_session_mode_and_reservation() {
+    fn unchecked_chat_defers_the_mode_read_and_keeps_the_reservation() {
         let lifecycle = Arc::new(TurnLifecycle::default());
         let reservation = lifecycle.reserve().unwrap();
-        let plan = SessionModeState {
-            mode: SerializableMode::Plan,
-            ..SessionModeState::default()
-        };
 
-        let (snapshot, reservation) = admit_reserved_chat_mode(plan, None, reservation).unwrap();
-        assert_eq!(snapshot.mode, SerializableMode::Plan);
+        let (snapshot, reservation) = admit_reserved_chat_mode(
+            None,
+            || panic!("unchecked chat reads its mode after preparation"),
+            reservation,
+        )
+        .unwrap();
+        assert!(snapshot.is_none());
         reservation.ensure_active().unwrap();
     }
 }
