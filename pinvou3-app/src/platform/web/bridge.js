@@ -443,6 +443,7 @@ function renderMarkdown(text) { return pinvouSharedweb().renderMarkdown(text); }
       acceptPlanFailed: "⚠️ accept_plan failed: ",
       planDiscarded: "🚪 Plan discarded", discardPlanFailed: "⚠️ discard_plan failed: ", exitPlanFailed: "⚠️ Failed to exit Plan: ", switchModeFailed: "⚠️ Failed to switch mode: ", planContinueFailed: "⚠️ Failed to send continue instruction: ",
       replanRequested: "📋 Asking the AI to re-plan…",
+      sessionModeChanged: "The work mode changed or could not be confirmed. Check it and send again.",
       openFailed: "⚠️ Open failed: ", pasteImageFailed: "⚠️ Paste image failed: ",
       filePickUnavailable: "⚠️ File picker unavailable", filePickFailed: "⚠️ File selection failed: ",
       equipFailed: "⚠️ Equip failed: ",
@@ -576,6 +577,7 @@ function renderMarkdown(text) { return pinvouSharedweb().renderMarkdown(text); }
       acceptPlanFailed: "⚠️ accept_plan に失敗: ",
       planDiscarded: "🚪 プランを破棄", discardPlanFailed: "⚠️ discard_plan に失敗: ", exitPlanFailed: "⚠️ Plan の終了に失敗: ", switchModeFailed: "⚠️ モード切替に失敗: ", planContinueFailed: "⚠️ 継続指示の送信に失敗: ",
       replanRequested: "📋 AI にプランを出し直させています…",
+      sessionModeChanged: "作業モードが変更されたか、確認できませんでした。確認して再送信してください。",
       openFailed: "⚠️ 開けませんでした: ", pasteImageFailed: "⚠️ 画像の貼り付けに失敗: ",
       filePickUnavailable: "⚠️ ファイル選択を利用できません", filePickFailed: "⚠️ ファイル選択に失敗: ",
       equipFailed: "⚠️ 装備に失敗: ",
@@ -709,6 +711,7 @@ function renderMarkdown(text) { return pinvouSharedweb().renderMarkdown(text); }
       acceptPlanFailed: "⚠️ accept_plan 失败: ",
       planDiscarded: "🚪 已放弃此方案", discardPlanFailed: "⚠️ discard_plan 失败: ", exitPlanFailed: "⚠️ 退出 Plan 失败: ", switchModeFailed: "⚠️ 切换模式失败: ", planContinueFailed: "⚠️ 发送继续执行指令失败: ",
       replanRequested: "📋 让 AI 重出方案…",
+      sessionModeChanged: "工作模式已变更或未能确认，请确认后重新发送。",
       openFailed: "⚠️ 打开失败: ", pasteImageFailed: "⚠️ 粘贴图片失败: ",
       filePickUnavailable: "⚠️ 文件选择不可用", filePickFailed: "⚠️ 选择文件失败: ",
       equipFailed: "⚠️ 加持失败: ",
@@ -2267,6 +2270,9 @@ function interruptedDisplayRange(item) { return pinvouSharedwebN158313().interru
       if (hasLivePresentation) {
         currentStreamId = mergeHydratedChatItems(liveChatItems, liveCurrentStreamId);
       } else {
+        // A Plan-stuck card is a live action even after a remote turn ends.
+        // The persisted transcript cannot reconstruct its retry state.
+        mergeHydratedChatItems(liveChatItems.filter((item) => item?.type === "plan_stuck"), 0);
         resetPendingAssistant();
         if (childRecoveryNotices.length) mergeHydratedChatItems(childRecoveryNotices, 0);
       }
@@ -3208,7 +3214,7 @@ function rebuiltQueuedMetaPayload(item, userText) { return pinvouSharedweb().reb
   //                (notice-only early returns / admission rejected) — the
   //                caller owns putting the draft back.
   // eslint-disable-next-line sonarjs/cognitive-complexity -- single send state machine mirroring the tauri lane (ownership guard + first-turn materialization + admission); split tracked separately
-  async function sendMessage(text, meta, voiceOwner) {let pinvouSharedwebN247496Cache = null;
+  async function sendMessage(text, meta, voiceOwner, _composerMode, options) {let pinvouSharedwebN247496Cache = null;
 function pinvouSharedwebN247496() {
   if (!pinvouSharedwebN247496Cache) pinvouSharedwebN247496Cache = window.PinvouBridgeShared.create("web:247496", { state, sid: { get value() { return sid; } } });
   return pinvouSharedwebN247496Cache;
@@ -3220,6 +3226,13 @@ function pinvouSharedwebN247496() {
     // current active session/draft as our owner (mirrors the tauri lane).
     if (voiceOwner && ((state.activeSessionId || null) !== voiceOwner.sessionId
       || (!voiceOwner.sessionId && Number(state.draftEpoch || 0) !== voiceOwner.draftEpoch))) return false;
+    function isVisibleModeAllowed() {
+      if (!options?.requiredVisibleMode || state.modeState.mode === options.requiredVisibleMode) return true;
+      addSystemItem(bt("sessionModeChanged"));
+      notify();
+      return false;
+    }
+    if (!isVisibleModeAllowed()) return false;
     text = (text || "").trim();
     const readyAttachments = state.attachments.filter(function (a) { return a.status === "ready" && a.result; });
     if (!text && readyAttachments.length === 0) return false;
@@ -3316,7 +3329,7 @@ function restoreUiTurnState(consumed) { return pinvouSharedwebN247496().restoreU
     // refs-only message restores nothing: resolve false so the caller's
     // non-dispatch recovery keeps its chips armed (round-8 M1).
     function abandonToOwnSession() {
-      return restoreComposerText(sid, text) ? "restored" : false;
+      return options?.restoreToDraft !== false && restoreComposerText(sid, text) ? "restored" : false;
     }
     function queuePrepared(prepared) {
       state.queued.push(makeQueuedMessage(
@@ -3362,6 +3375,7 @@ function restoreUiTurnState(consumed) { return pinvouSharedwebN247496().restoreU
     if (state.activeSessionId !== sid) {
       return abandonToOwnSession();
     }
+    if (!isVisibleModeAllowed()) return false;
     if (isBusyFor(sid) || state.queued.length > 0) {
       const racedQueuePreparation = consumeUiTurnState();
       queuePrepared(racedQueuePreparation);
@@ -5089,7 +5103,12 @@ function isActionablePlanCard(sid, itemId, planId) { return pinvouSharedweb().is
   // 灯泡 toggle：plan ↔ yolo
 async function setPlanModeNext() { return pinvouSharedweb().setPlanModeNext(); }
   // plan-stuck / fallback / execution-stuck 卡片动作
-async function planStuckReplan(itemId) { return pinvouSharedweb().planStuckReplan(itemId); }
+  async function planStuckReplan(itemId) {
+    return pinvouSharedweb().planStuckReplan(itemId, {
+      restoreToDraft: false,
+      requiredVisibleMode: "plan",
+    });
+  }
   async function planStuckGo(itemId, targetSessionId) {
     // Explicit target session (same contract as the tauri bridge): the
     // plan-stuck card's session is adjudicated in ChatView; no-arg legacy

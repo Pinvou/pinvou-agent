@@ -977,12 +977,16 @@ function createBridgeHarness(sharedStorage, runtimeOptions) {
     },
     chat: {
       sendMessage: function (text, meta) { return rawBridge.sendMessage(text, meta); },
+      getComposerDraft: rawBridge.getComposerDraft,
+      setComposerDraft: rawBridge.setComposerDraft,
       sendMessageToSession: function (sid, text, meta) { return rawBridge.sendMessageToSession(sid, text, meta); },
       prioritizeQueued: function (sid, id) { return rawBridge.prioritizeQueued(sid, id); },
       editQueued: function (sid, id, text) { return rawBridge.editQueued(sid, id, text); },
     },
     interaction: {
       editLastTurn: function (text) { return rawBridge.editLastTurn(text); },
+      planStuckReplan: rawBridge.planStuckReplan,
+      syncModeState: rawBridge.syncModeState,
     },
     attachments: {
       addAttachmentByPath: function (path) { return rawBridge.addAttachmentByPath(path); },
@@ -7102,6 +7106,87 @@ async function desktopBackgroundEventKeepsAnInFlightReviewTransfer() {
   assert.equal(bridge.state.get('interaction').pinvouModal, null);
 }
 
+async function webNavigationReopensReplanWithoutRestoringItsPrompt(snapshotUnavailable = false, modeAfterReturn = 'plan') {
+  const harness = createBridgeHarness(null, {
+    bridgeKind: 'web',
+    webSupportedCommands: ['web_access_chat', 'web_access_load_session_chunk',
+      'web_access_list_sessions', 'get_mode_state'],
+    setTimeout: (callback, delay) => delay === 250 ? setImmediate(callback) : setTimeout(callback, delay),
+  });
+  const { bridge, handlers, calls } = harness;
+  const original = 'web-replan-origin';
+  const other = 'web-replan-other';
+  const snapshot = deferred();
+  let waitingForSnapshot = false;
+  let refuseSnapshot = false;
+  let currentMode = 'plan';
+  handlers.get_mode_state = () => ({ mode: currentMode });
+  const sessionChunk = (id) => {
+    const bytes = Buffer.from(JSON.stringify({
+      metadata: { id, title: id },
+      messages: [],
+      artifacts: [],
+      transcript_revision: 'web-replan-revision',
+    }));
+    return { download_id: id, offset: 0, total: bytes.length, data_base64: bytes.toString('base64'), eof: true };
+  };
+  handlers.web_access_load_session_chunk = ({ id }) => {
+    if (id === original && refuseSnapshot) throw new Error('snapshot unavailable');
+    if (id === original && waitingForSnapshot) return snapshot.promise;
+    return sessionChunk(id);
+  };
+  await bridge.sessions.switchToSession(original);
+  bridge.chat.setComposerDraft('keep the original draft');
+  await harness.emit('chat:tool_end', {
+    session_id: original, id: 'web-plan-tool', success: false, output: 'Tool unavailable in Plan mode',
+  });
+  const card = bridge.state.get('chat').chatItems.find((item) => item.type === 'plan_stuck');
+  assert.ok(card, 'the Web Plan-mode tool event must create an actionable card');
+  waitingForSnapshot = true;
+  const countOriginLoads = () => calls.filter(({ cmd, args }) =>
+    cmd === 'web_access_load_session_chunk' && args.id === original).length;
+  const initialLoads = countOriginLoads();
+  await harness.emit('chat:done', { session_id: original, status: 'Completed' });
+  await tick();
+  assert.ok(countOriginLoads() > initialLoads, 'the Web bridge must be waiting for the original authority snapshot');
+  const sent = bridge.interaction.planStuckReplan(card.id);
+  assert.equal(bridge.state.get('chat').chatItems.find((item) => item.id === card.id)?.resolved, true);
+  const typed = bridge.chat.sendMessage('ordinary message');
+  await bridge.sessions.switchToSession(other);
+  bridge.chat.setComposerDraft('keep the other draft');
+  waitingForSnapshot = false;
+  if (snapshotUnavailable) {
+    refuseSnapshot = true;
+    snapshot.reject(new Error('snapshot unavailable'));
+  } else {
+    snapshot.resolve(sessionChunk(original));
+  }
+  await sent;
+  assert.equal(await typed, 'restored', 'regular Web sends must still restore the user text');
+  assert.equal(calls.some(({ cmd }) => cmd === 'web_access_chat' || cmd === 'chat'), false);
+  assert.equal(bridge.chat.getComposerDraft(), 'keep the other draft');
+  refuseSnapshot = false;
+  currentMode = modeAfterReturn;
+  await bridge.sessions.switchToSession(original);
+  assert.equal(bridge.chat.getComposerDraft(), 'keep the original draft\nordinary message');
+  const reopened = bridge.state.get('chat').chatItems.find((item) => item.type === 'plan_stuck');
+  assert.equal(reopened?.resolved, false, 'the original Web replan card must be available for explicit retry');
+  if (modeAfterReturn !== 'plan') {
+    assert.equal(bridge.state.get('chat').modeState.mode, modeAfterReturn);
+    await bridge.interaction.planStuckReplan(reopened.id);
+    assert.equal(calls.some(({ cmd }) => cmd === 'web_access_chat' || cmd === 'chat'), false,
+      'returning to a session in a different mode must not dispatch the Plan action');
+    currentMode = 'plan';
+    await bridge.interaction.syncModeState();
+    assert.equal(bridge.state.get('chat').chatItems.find((item) => item.id === reopened.id)?.resolved, false);
+  }
+  await bridge.interaction.planStuckReplan(reopened.id);
+  const retried = calls.filter(({ cmd }) => cmd === 'web_access_chat');
+  assert.equal(retried.length, 1, 'the reopened card can dispatch exactly once when explicitly retried');
+  assert.equal(retried[0].args.sessionId, original, 'the explicit retry must target the original session');
+  assert.equal(bridge.chat.getComposerDraft(), 'keep the original draft\nordinary message');
+}
+
 async function desktopLightningDoesNotFallBackToItsOldMode() {
   const harness = createBridgeHarness();
   const { bridge, handlers } = harness;
@@ -10085,6 +10170,9 @@ Promise.resolve()
   .then(desktopBackgroundReplyUsesNativeSessionMode)
   .then(desktopModeRejectionRestoresItsOwningDraft)
   .then(desktopLateReplanRefusalRestoresTheCard)
+  .then(webNavigationReopensReplanWithoutRestoringItsPrompt)
+  .then(() => webNavigationReopensReplanWithoutRestoringItsPrompt(true))
+  .then(() => webNavigationReopensReplanWithoutRestoringItsPrompt(true, 'yolo'))
   .then(desktopBackgroundEventKeepsAnInFlightReviewTransfer)
   .then(desktopLightningDoesNotFallBackToItsOldMode)
   .then(() => desktopFailedNonHeadLightningPreservesQueue(false))

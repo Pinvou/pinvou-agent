@@ -4534,7 +4534,7 @@
   }
 
   // web+tauriInteraction 共享
-  async function planStuckReplan(itemId) {
+  async function planStuckReplan(itemId, options = { restoreToDraft: false }) {
     const sid = state.activeSessionId;
     const item = state.chatItems.find(card => card.id === itemId);
     if (!sid || !item || item.resolved) return;
@@ -4549,7 +4549,7 @@
     let declined = false;
     try {
       const result = state.activeSessionId === sid && await sendMessage(
-        bt("planStuckReplanPrompt"), undefined, undefined, undefined, { restoreToDraft: false },
+        bt("planStuckReplanPrompt"), undefined, undefined, undefined, options,
       );
       declined = result === false;
     } catch {
