@@ -15,60 +15,26 @@ export const MAX_CLOSE_TIMEOUT_MS = 120_000;
 export class FixtureScope {
   #resources = [];
   #closing;
-  constructor({ ledger } = {}) {
-    this.ledger = ledger;
-  }
   register({ kind, id = randomUUID(), close, verify = async () => true, remove = async () => {}, closeTimeoutMs = DEFAULT_CLOSE_TIMEOUT_MS }) {
     if (this.#closing) throw new Error('fixture scope is already closing');
     if (typeof id !== 'string' || typeof kind !== 'string' || !/^[a-zA-Z0-9_-]{1,80}$/.test(id) || !/^[a-z][a-z0-9-]{0,40}$/.test(kind) || typeof close !== 'function'
       || !Number.isSafeInteger(closeTimeoutMs) || closeTimeoutMs < 1 || closeTimeoutMs > MAX_CLOSE_TIMEOUT_MS) {
       throw new Error('invalid fixture resource registration');
     }
-    const resource = { schema: 1, kind, id, state: 'registered', close, verify, remove };
-    const record = () => {
-      if (!this.ledger) return;
-      const directory = fs.lstatSync(this.ledger);
-      if (!directory.isDirectory() || directory.isSymbolicLink()) throw new Error('fixture ledger is not an owned directory');
-      const target = path.join(this.ledger, `${id}.json`);
-      const temporary = `${target}.${randomUUID()}.tmp`;
-      fs.writeFileSync(temporary, JSON.stringify({ schema: 1, kind, id, state: resource.state, pid: process.pid }), { flag: 'wx' });
-      fs.renameSync(temporary, target);
-    };
-    record();
     let closing;
     let removing;
     const closeOnly = () => closing ||= (async () => {
+      let timer;
       try {
-        let timer;
-        try {
-          await Promise.race([Promise.resolve().then(close), new Promise((resolve, reject) => {
-            timer = setTimeout(() => reject(new Error(`fixture ${kind} close deadline exceeded`)), closeTimeoutMs);
-          })]);
-        } finally { clearTimeout(timer); }
-        if (!await verify()) throw new Error(`fixture ${kind} shutdown was not confirmed`);
-        resource.state = 'closed';
-        record();
-      } catch (error) {
-        resource.state = 'unconfirmed';
-        try { record(); } catch (receiptError) {
-          throw new AggregateError([error, receiptError], 'fixture close and receipt recording failed', { cause: receiptError });
-        }
-        throw error;
-      }
+        await Promise.race([Promise.resolve().then(close), new Promise((resolve, reject) => {
+          timer = setTimeout(() => reject(new Error(`fixture ${kind} close deadline exceeded`)), closeTimeoutMs);
+        })]);
+      } finally { clearTimeout(timer); }
+      if (!await verify()) throw new Error(`fixture ${kind} shutdown was not confirmed`);
     })();
     const destroy = () => removing ||= (async () => {
       await closeOnly();
-      try {
-        await remove();
-        resource.state = 'released';
-        record();
-      } catch (error) {
-        resource.state = 'unconfirmed';
-        try { record(); } catch (receiptError) {
-          throw new AggregateError([error, receiptError], 'fixture removal and receipt recording failed', { cause: receiptError });
-        }
-        throw error;
-      }
+      await remove();
     })();
     const release = async () => { await closeOnly(); await destroy(); };
     this.#resources.push({ closeOnly, destroy });
@@ -97,7 +63,7 @@ export class FixtureScope {
   }
 }
 
-export const fixtureScope = new FixtureScope({ ledger: process.env.PINVOU_CI_RESOURCE_LEDGER });
+export const fixtureScope = new FixtureScope();
 
 // Shared owned-directory retirement options. Windows file handles (Defender,
 // indexer, chrome profile drains) can hold a just-written fixture dir briefly;
@@ -105,26 +71,7 @@ export const fixtureScope = new FixtureScope({ ledger: process.env.PINVOU_CI_RES
 export const OWNED_DIRECTORY_REMOVAL = Object.freeze({ recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 
 export function ownedDirectory(label) {
-  const configured = process.env.PINVOU_CI_FIXTURE_ROOT;
-  const base = configured || os.tmpdir();
-  if (configured) {
-    // An operator-set root is used verbatim as a filesystem base. Reject
-    // anything that could redirect fixtures (relative path, symbolic link)
-    // and name the variable in every failure so CI misconfiguration is
-    // diagnosable instead of surfacing as a bare ENOENT from mkdtempSync.
-    const reject = reason => {
-      throw new Error(`PINVOU_CI_FIXTURE_ROOT ${reason}: ${configured}`);
-    };
-    if (!path.isAbsolute(configured)) reject('must be an absolute path');
-    const info = fs.lstatSync(configured, { throwIfNoEntry: false });
-    if (!info) reject('is not an existing directory');
-    if (!info.isDirectory() || info.isSymbolicLink()) reject('must be an existing directory, not a symbolic link');
-  }
-  let root;
-  try { root = fs.mkdtempSync(path.join(base, `pinvou-${label}-`)); }
-  catch (error) {
-    throw new Error(`PINVOU_CI_FIXTURE_ROOT could not create a fixture directory under ${base}: ${error.message}`, { cause: error });
-  }
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), `pinvou-${label}-`));
   const identity = fs.lstatSync(root, { bigint: true });
   return {
     path: root,
