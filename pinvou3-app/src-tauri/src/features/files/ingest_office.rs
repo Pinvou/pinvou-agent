@@ -437,7 +437,11 @@ mod tests {
         // spreadsheet_structure 的 xlsx_formula_span_limits 钉测试守护。
         let bytes = super::super::spreadsheet_structure::distant_formula_fixture();
         let txt = spreadsheet_text_from_bytes(&bytes, true).expect("ingest 应安全完成");
-        assert!(txt.contains("## 工作表：Map"), "值路径不受守卫影响");
+        assert!(txt.contains("## 工作表：Map"), "表头必须宣布该表存在");
+        assert!(
+            txt.contains("(values unavailable: "),
+            "0.39 值读取失败必须以注记宣布而非静默: {txt}"
+        );
         assert!(
             !txt.contains("### 工作表公式"),
             "超限公式的注记应整段跳过: {txt}"
