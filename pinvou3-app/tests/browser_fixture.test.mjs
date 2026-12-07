@@ -13,7 +13,10 @@ function fixture(t) {
   let removals = 0;
   // No real browser or profile is created: exercise the actual lease decisions.
   const createDirectory = () => ({ path: 'controlled-profile', remove() { removals++; } });
+  // Only receipt files: an owned ledger directory also carries the
+  // creation-time identity sentinel from helpers/fixture-scope.mjs.
   const receipts = () => fs.readdirSync(ledger.path)
+    .filter(name => name.endsWith('.json'))
     .map(name => JSON.parse(fs.readFileSync(path.join(ledger.path, name), 'utf8')));
   return { scope, createDirectory, receipts, removals: () => removals };
 }
