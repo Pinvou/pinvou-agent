@@ -105,8 +105,26 @@ export const fixtureScope = new FixtureScope({ ledger: process.env.PINVOU_CI_RES
 export const OWNED_DIRECTORY_REMOVAL = Object.freeze({ recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 
 export function ownedDirectory(label) {
-  const base = process.env.PINVOU_CI_FIXTURE_ROOT || os.tmpdir();
-  const root = fs.mkdtempSync(path.join(base, `pinvou-${label}-`));
+  const configured = process.env.PINVOU_CI_FIXTURE_ROOT;
+  const base = configured || os.tmpdir();
+  if (configured) {
+    // An operator-set root is used verbatim as a filesystem base. Reject
+    // anything that could redirect fixtures (relative path, symbolic link)
+    // and name the variable in every failure so CI misconfiguration is
+    // diagnosable instead of surfacing as a bare ENOENT from mkdtempSync.
+    const reject = reason => {
+      throw new Error(`PINVOU_CI_FIXTURE_ROOT ${reason}: ${configured}`);
+    };
+    if (!path.isAbsolute(configured)) reject('must be an absolute path');
+    const info = fs.lstatSync(configured, { throwIfNoEntry: false });
+    if (!info) reject('is not an existing directory');
+    if (!info.isDirectory() || info.isSymbolicLink()) reject('must be an existing directory, not a symbolic link');
+  }
+  let root;
+  try { root = fs.mkdtempSync(path.join(base, `pinvou-${label}-`)); }
+  catch (error) {
+    throw new Error(`PINVOU_CI_FIXTURE_ROOT could not create a fixture directory under ${base}: ${error.message}`, { cause: error });
+  }
   const identity = fs.lstatSync(root, { bigint: true });
   return {
     path: root,
@@ -130,6 +148,7 @@ export function ownedDirectory(label) {
 // cancellation and ordinary completion without replacing the primary failure.
 let stopping;
 let signalDeadline;
+let exitDeadline;
 // Vite's own SIGTERM callback awaits server.close() before calling process.exit.
 // During shared shutdown it must join the whole scope, not only its own lease.
 export function pendingFixtureShutdown() { return stopping; }
@@ -140,11 +159,24 @@ async function stop(signal) {
       process.exit(process.exitCode || 1);
     }, 30_000);
   }
+  // beforeExit runs after every test result was already reported, so this path
+  // needs its own bound (N stuck resources would otherwise cost N deadlines)
+  // and must never invent a failure nobody can attribute.
+  if (!signal && !exitDeadline) {
+    exitDeadline = setTimeout(() => {
+      console.error('fixture exit cleanup deadline exceeded; unfinished resource receipts retained');
+      process.exit(process.exitCode || 0);
+    }, 30_000);
+  }
   stopping ||= fixtureScope.close().catch(error => {
     console.error(error);
-    process.exitCode = process.exitCode || 1;
+    // A cleanup failure at ordinary completion stays evidence on stderr: the
+    // reported results already carry the verdict, and a smoke that tolerates a
+    // launch failure must keep its own exit contract.
+    if (signal) process.exitCode = process.exitCode || 1;
   });
   await stopping;
+  if (!signal) clearTimeout(exitDeadline);
   if (signal) {
     clearTimeout(signalDeadline);
     // exitCode alone cannot stop a listener left alive by a failed close.

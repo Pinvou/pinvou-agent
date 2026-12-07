@@ -964,6 +964,13 @@ assert.equal(
 );
 assert.match(state.chatItems.find(item => item.turnErrorNotice).text, /当前模型不可用/);
 assert.ok(state.chatItems.some(item => item.text === '保留的会话通知'));
+// 发送失败后的 busy 必须复位：ChatView.jsx 的 compaction / fork / editing 与输入框
+// 的发送/停止模式都读它，漏复位会把界面永久锁在「发送中」。
+assert.equal(
+  state.busy,
+  false,
+  '发送失败后必须复位 busy（compaction/fork/editing 与输入框发送/停止模式都读它）',
+);
 
 rejectChat = false;
 await chat.doSendFor('session-1', '重试', '重试', [], null, false, false);

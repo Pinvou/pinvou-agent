@@ -3,6 +3,15 @@ import { test } from 'node:test';
 import { marked } from 'marked';
 import { createNativeStreamHarness, nativeStreamSources } from './helpers/native-stream-harness.mjs';
 
+test('the production predicate is bound by default and a drifted source degrades without throwing', () => {
+  // scripts/native-stream-performance.mjs replays historical host sources
+  // through this harness, so a source-text slice must never crash that entry.
+  assert.equal(createNativeStreamHarness().predicateSource, 'production');
+  const drifted = nativeStreamSources.host.replace('isNotifySuppressed:', 'isNotifySuppressedRenamed:');
+  assert.notEqual(drifted, nativeStreamSources.host);
+  assert.equal(createNativeStreamHarness({ host: drifted }).predicateSource, 'harness-fallback');
+});
+
 test('background previews skip repeated parsing while foreground keeps its short budget', () => {
   const h = createNativeStreamHarness();
   for (let i = 0; i < 20; i++) {

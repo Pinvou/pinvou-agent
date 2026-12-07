@@ -158,7 +158,20 @@ function injectSource() {
     console.error('FAIL: detached monitor 未渲染系统状态快照'); ok = false;
   }
 
-  await browser.close(); fs.rmSync(PROFILE, { recursive: true, force: true });
+  // Teardown legs are independent: a rejecting browser.close() must not skip
+  // profile retirement, and a teardown failure must not mask the assertion
+  // result. The process.on('exit') hook above stays as a backstop.
+  const teardownErrors = [];
+  try { await browser.close(); } catch (error) { teardownErrors.push(error); }
+  try { fs.rmSync(PROFILE, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch (error) { teardownErrors.push(error); }
+  if (teardownErrors.length > 0) {
+    if (!ok) {
+      console.error('WARN (fixture teardown):', teardownErrors[0]?.stack || teardownErrors[0]);
+    } else {
+      console.error('FAIL (fixture teardown):', teardownErrors[0]?.stack || teardownErrors[0]);
+      ok = false;
+    }
+  }
   if (ok) { console.log('PASS: detached session/ACP及品悟Coding/monitor 启动与状态投影正常'); finishFixtures(0); }
   else { finishFixtures(1); }
 // eslint-disable-next-line unicorn/prefer-top-level-await -- CommonJS 脚本直跑（package.json 无 type:module），无法使用顶层 await；catch 兜底承担清理与退出码语义

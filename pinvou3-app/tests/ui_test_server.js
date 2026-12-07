@@ -69,8 +69,13 @@ function startUiTestServer() {
       });
       createReadStream(file).pipe(res);
     });
-    server.once('error', reject);
+    // The startup listener must not outlive the promise: owned-server.mjs can
+    // later emit('error') on a callback-less close, and a stale listener here
+    // would swallow that error instead of letting it surface.
+    const onStartupError = (error) => reject(error);
+    server.once('error', onStartupError);
     server.listen(0, '127.0.0.1', () => {
+      server.removeListener('error', onStartupError);
       server.unref();
       const address = server.address();
       resolveReady({ server, url: `http://127.0.0.1:${address.port}` });

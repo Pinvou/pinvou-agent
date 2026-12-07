@@ -1,4 +1,4 @@
-// 排队编辑 × 场景来源标记回归（2026-11-28 review 6098769088 P2）。
+// 排队编辑 × 场景来源标记回归（2026-11-28 review P2）。
 //
 // 会话忙时在场景排队发送（正文带 markSceneComposerBody 写入的机器来源标记，
 // ChatView 发送路径单一生产点），随后点击编辑保存新文本：标记位于场景包装与
@@ -136,9 +136,10 @@ test('CR P2 repro: busy-queued document send survives editing a boilerplate-coll
   assert.equal(rebuiltMeta, expected, 'rebuilt meta payload === wrap around markSceneComposerBody(edited)');
 
   // 保存落盘后，轮次结束按新文本（带标记的完整载荷）发出。
+  // applyQueuedEdit 是本文件的测试内复刻（见上方 LIMITATION），它逐字面赋值
+  // item.payloadText / item.text，再断言这两项只会复述上面已断言过的常量；
+  // 真正的 flushQueued 消费端未被装载，此处不再重复断言。
   applyQueuedEdit(item, rebuiltPayload, rebuiltMeta, edited);
-  assert.equal(item.payloadText, expected, 'flushQueued sends the edited payload');
-  assert.equal(item.text, edited, 'bubble text is the edited body');
 });
 
 test('all four suffix scenes keep queued edits editable on boilerplate-colliding inputs', () => {
@@ -207,6 +208,17 @@ test('scheduled-task guide prefix keeps guide, block, mark and body in the send-
     (rebuilt.match(/## Referenced chats/g) || []).length,
     1,
     'exactly one injection block after the rebuild',
+  );
+
+  // payloadText carries the guide head but meta.pinvouPayloadText does not, so
+  // this is the one leg where the two envelope sources genuinely differ. Pin
+  // that the meta side anchors on meta.pinvouPayloadText and never re-adds the
+  // guide head.
+  const rebuiltMeta = shared.rebuiltQueuedMetaPayload(item, newBlock + edited);
+  assert.equal(
+    rebuiltMeta,
+    newBlock + SCENE_COMPOSER_MARK + edited + suffix,
+    'the meta envelope must anchor on meta.pinvouPayloadText, not on the guide-prefixed payloadText',
   );
 });
 

@@ -204,7 +204,14 @@ test('a clean reload adopts the disk text and info', async () => {
   assert.deepEqual(h.state.adopted, { text: '磁盘文本', info: { size: 9, modified: 1 } });
 });
 
-test('a dirty editor skips the reload at the entry', async () => {
+// 2026-12-07 评审 M3-F5：下面五个「入口必须拒绝」的用例在守卫被改坏时不是变红，
+// 而是**挂死**——它们 await 一个本应在入口短路返回的重读，且从不放行任何 gate
+// 兜底。node --test 没有默认单测超时，于是这类回归会一路跑到 CI job 级超时，
+// 表现为「卡住」而不是一条可读的失败。实测：把 markdown-reload-controller.mjs:65
+// 的入口脏检查取反 → 4 个子测试超时；删掉 :64 的 !before.canRead → 1 个超时。
+// 显式 timeout 让同一回归在 2s 内失败并给出用例名（通过时实测耗时 < 1ms，
+// 2000ms 留有极大余量）。
+test('a dirty editor skips the reload at the entry', { timeout: 2000 }, async () => {
   const h = makeHarness();
   h.state.dirty = true;
   const reload = createMarkdownReload(h.deps);
@@ -356,7 +363,7 @@ test('a superseded read that fails stays silent instead of flipping the banner',
   assert.equal(h.state.adopted.text, '新正文');
 });
 
-test('an entry-rejected reload does not invalidate an in-flight read', async () => {
+test('an entry-rejected reload does not invalidate an in-flight read', { timeout: 2000 }, async () => {
   // 入口即脏的调用没有启动读取、不计代：不得让正在等待的一轮作废。
   const h = makeHarness();
   const reload = createMarkdownReload(h.deps);
@@ -380,7 +387,7 @@ test('a read failure after a file switch is stale, not a banner flip', async () 
   assert.equal(result, 'stale');
 });
 
-test('a missing read channel refuses the reload', async () => {
+test('a missing read channel refuses the reload', { timeout: 2000 }, async () => {
   const h = makeHarness();
   h.state.canRead = false;
   const reload = createMarkdownReload(h.deps);
@@ -399,6 +406,40 @@ test('an empty disk text adopts as an empty string', async () => {
   assert.equal(result, true);
   assert.equal(h.state.adopted.text, '');
   assert.equal(h.state.adopted.info, null);
+});
+
+test('a falsy artifactInfo resolution falls back to the configured fallbackInfo', async () => {
+  // 2026-12-07 评审 M3-F4：markdown-reload-controller.mjs:74 的
+  // `info = (await fetchInfo(before.path)) || fallbackInfo;` 此前零覆盖——把
+  // `|| fallbackInfo` 删掉，49/49 全绿。唯一走 info 失败路径的用例
+  // （'an empty disk text adopts as an empty string'）是 **reject** infoGate，
+  // 落进 catch 分支，根本到不了这个 ||。
+  // 桥的 artifactInfo() 若返回 null/undefined（合约变化、或某些宿主直接不解析），
+  // 编辑器会带着 undefined 元信息继续，而不是退回 fallbackInfo。
+  const fallbackInfo = { size: -1, modified: -1 };
+  const h = makeHarness({ initial: fallbackInfo });
+  const reload = createMarkdownReload(h.deps);
+  const pending = reload({ force: false });
+  h.readGate.resolve('磁盘文本');
+  h.infoGate.resolve();                    // 正常 resolve，但拿到的是 falsy 值
+  const result = await pending;
+  assert.equal(result, true, 'falsy 元信息不是读取故障，重读照常提交');
+  assert.equal(h.state.adopted.text, '磁盘文本');
+  assert.equal(h.state.adopted.info, fallbackInfo,
+    'falsy 的 artifactInfo 必须退回 fallbackInfo，而不是把 undefined 交给 adopt');
+});
+
+test('a null artifactInfo resolution falls back to the configured fallbackInfo', async () => {
+  // 同上，null 与 undefined 两个 falsy 形状都覆盖。
+  const fallbackInfo = { size: 0, modified: 0 };
+  const h = makeHarness({ initial: fallbackInfo });
+  const reload = createMarkdownReload(h.deps);
+  const pending = reload({ force: false });
+  h.readGate.resolve('磁盘文本');
+  h.infoGate.resolve(null);
+  const result = await pending;
+  assert.equal(result, true);
+  assert.equal(h.state.adopted.info, fallbackInfo);
 });
 
 test('retry loop: first failure, repeated failure, then success clears the banner', async () => {
@@ -666,7 +707,7 @@ test('the editor arms the write-in-flight flag around the save write and injects
 // （无论该通知是否成功发起读取），控制器在提交点核对序号推进，把旧读取
 // 按 'stale' 作废——横幅保持早退通知已呈现的「外部更新未应用」。
 
-test('a newer disk notification that could not start a read voids the in-flight result', async () => {
+test('a newer disk notification that could not start a read voids the in-flight result', { timeout: 2000 }, async () => {
   const h = makeHarness();
   const reload = createMarkdownReload(h.deps);
   // ① B 通知（seq=41）触发重读：正文到手，元信息在途。
@@ -691,7 +732,7 @@ test('a newer disk notification that could not start a read voids the in-flight 
   assert.equal(mapMarkdownReloadResult('stale'), 'keep');
 });
 
-test('a reload with no newer notification still commits normally', async () => {
+test('a reload with no newer notification still commits normally', { timeout: 2000 }, async () => {
   // 正常路径不受序号核对影响：B 通知触发重读，等待窗口内没有更新的通知
   // （脏稿早退的一次重复调用来自同一通知，不推进序号），元信息返回后照常
   // 采用。
@@ -802,6 +843,34 @@ test('the panel registers the notify sequence before the removal branch early-re
   const mdRegisterAt = panel.indexOf('mdNotifySeqRef.current = change.seq;', registerAt + 1);
   assert.ok(mdRegisterAt > 0 && mdRegisterAt < reloadCallAt,
     'the update path must keep registering the sequence before it starts the reload');
+});
+
+test('the panel wires its notify-sequence ref into the markdown preview', () => {
+  // 接线钉（不是控制器钉）：上面所有序号用例都自建 deps，钉的是控制器的过期
+  // 核对；面板若不把 mdNotifySeqRef 传进 EditableMarkdownPreview，过期保护整体
+  // 静默消失而全部用例仍然绿。这里按「解析出的渲染点切片」钉住那条 prop，
+  // 切片锚点先做存在性守卫，锚点改名时必须变红而不是空断言。
+  const panel = readFileSync(
+    fileURLToPath(new URL('../src/features/artifacts/ArtifactsPanel.jsx', import.meta.url)),
+    'utf8',
+  );
+  const openAt = panel.indexOf('<EditableMarkdownPreview');
+  assert.ok(openAt > 0, 'the markdown preview render site must exist in the panel');
+  const closeAt = panel.indexOf('/>', openAt);
+  assert.ok(closeAt > openAt, 'the markdown preview element must be self-closing');
+  const renderSite = panel.slice(openAt, closeAt);
+  assert.ok(renderSite.length < 2000, 'the render-site slice must stay bounded to the element');
+  assert.match(
+    renderSite,
+    /notifySeqRef=\{mdNotifySeqRef\}/u,
+    'the panel must hand its notify-sequence ref to the markdown preview',
+  );
+  // 解析守卫：传进去的必须就是通知副作用推进的那个 ref，否则这条钉等于没钉。
+  assert.match(panel, /const mdNotifySeqRef = useRef\(0\);/u);
+  assert.ok(
+    panel.indexOf('mdNotifySeqRef.current = change.seq;') > 0,
+    'the wired ref must be the one the notification effect advances',
+  );
 });
 
 // ── 2026-11-28 评审 P2-① 第三轮：回调归属 = 编辑器会话 + 原始路径 ──

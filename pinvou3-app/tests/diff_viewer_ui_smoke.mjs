@@ -34,9 +34,9 @@ try {
     appType: 'mpa',
     logLevel: 'error',
     plugins: [react()],
-    // One-shot smoke page: file watching is never used and only ENOSPC-flakes
-    // server startup on hosts with low inotify limits.
-    server: { host: '127.0.0.1', port: 0, strictPort: false, watch: null },
+    // host/port/strictPort/watch are set by helpers/vite-fixture.mjs, which
+    // overrides every caller-supplied server key (including watch: null, which
+    // keeps this one-shot page from ENOSPC-flaking on low inotify limits).
   });
   await vite.listen();
   // Dev-server compilation is fixture setup: prepare the page's module graph

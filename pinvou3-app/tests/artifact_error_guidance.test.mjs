@@ -7,6 +7,18 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { artifactErrorCode, artifactErrorText } from '../src/shared/artifact-utils.js';
+// 2026-12-07 评审 M3-F1 / N-2：三语词典按**模块导出值**断言，而不是对源文本
+// 跑正则。文本正则无法区分「活着的词条」与「被注释掉的词条」——把
+// i18n/ja.js:1327 或 i18n/zh.js:1189 的 artifactPreview 块整体加 `// ` 前缀或
+// 包进 /* … */ 后，四个 locale 用例照样全绿（只有整块删除才会红）。zh 是主
+// 语言，这类「词典重构时顺手注释掉」的事故会让中文/日文用户直接看到裸的
+// web_artifact_too_large 稳定码，而 node --test 全绿。导入真实模块后，注释掉
+// 的词条在导出字典里就是缺失的，断言当场变红。
+import { dictZh } from '../src/shared/i18n/zh.js';
+import { dictEn } from '../src/shared/i18n/en.js';
+import { dictJa } from '../src/shared/i18n/ja.js';
+
+const LOCALES = { zh: dictZh, en: dictEn, ja: dictJa };
 
 // Source slices below pin statement order and call sites by text. Normalising
 // CRLF keeps every needle (including the multi-line ones) resolvable on a
@@ -34,6 +46,32 @@ function sliceBetween(source, startNeedle, endNeedle, label) {
   return source.slice(start, end);
 }
 
+// 2026-12-07 评审 M-16 / N-9 / C4-1：上面的守卫只拒绝 indexOf === -1。若结束
+// 锚点在源里出现**多次**，锚点被改名或删除时 indexOf 会落到更靠后的那一次，
+// end > start 依然成立，切片静默变宽成「从这里到文件尾」——正是 PR 自称已消除
+// 的缺陷形态，而本文件 :16-25 的注释还告诉维护者这个守卫是权威的。
+//
+// 本文件有三个切片原先传的是非唯一结束锚点：
+//   loadTurndown → '}, []);'                       （EditableMarkdownPreview.jsx 里 7 处）
+//   handleInput  → '}, ['                         （20 处）
+//   preview()    → 'setExternalUpdateBlocked(false);'（ArtifactsPanel.jsx 里 4 处）
+// 实测：把这三处各自的结束语句改名/删除，28/28 仍全绿（切片变宽，断言靠文件
+// 里别处的副本空转通过）。
+//
+// 修法：换成本切片**独有**的结束锚点，并用本助手额外要求两个锚点在全文各只
+// 出现一次。锚点一旦漂移就在这里当场失败，而不是让切片吞到文件尾。
+function sliceBetweenUnique(source, startNeedle, endNeedle, label) {
+  const occurrences = (needle) => source.split(needle).length - 1;
+  assert.equal(occurrences(startNeedle), 1,
+    `${label}: start anchor must occur exactly once in the source: ${JSON.stringify(startNeedle)}`);
+  assert.equal(occurrences(endNeedle), 1,
+    `${label}: end anchor must occur exactly once in the source: ${JSON.stringify(endNeedle)}`);
+  const slice = sliceBetween(source, startNeedle, endNeedle, label);
+  assert.ok(!slice.includes(endNeedle),
+    `${label}: the resolved slice must not contain the end anchor again`);
+  return slice;
+}
+
 test('web stable codes map to the shared i18n artifactPreview keys', () => {
   // 纯码(Web RPC 拒绝体)与带后缀链(防御性前缀匹配)都命中。
   assert.equal(artifactErrorCode('web_artifact_too_large'), 'artifactTooLarge');
@@ -59,15 +97,19 @@ test('unknown codes and raw desktop chains return undefined, never a fabricated 
 });
 
 test('the four guidance label keys exist in all three locales', () => {
-  for (const locale of ['zh', 'en', 'ja']) {
-    const source = readSource('src', 'shared', 'i18n', `${locale}.js`);
+  for (const [locale, dict] of Object.entries(LOCALES)) {
+    const group = dict.artifactPreview;
+    assert.ok(group && typeof group === 'object',
+      `${locale} must export an artifactPreview group (a commented-out block leaves it empty)`);
     for (const key of [
       'artifactTooLarge',
       'artifactPreviewTooLarge',
       'artifactEditTooLarge',
       'artifactReadFailed',
     ]) {
-      assert.match(source, new RegExp(`${key}\\s*:`), `${locale} is missing artifactPreview key ${key}`);
+      assert.equal(typeof group[key], 'string',
+        `${locale} is missing artifactPreview key ${key}`);
+      assert.ok(group[key].length > 0, `${locale}.${key} must not be empty`);
     }
   }
 });
@@ -75,18 +117,18 @@ test('the four guidance label keys exist in all three locales', () => {
 test('guidance copy keeps the read-failure fallback semantics in every locale', () => {
   // Scope the check to the artifactReadFailed entry itself: a whole-file
   // substring check is satisfied by unrelated keys (en.js also says "could not
-  // be read" in kbOutScanError), so gutting this copy stayed green.
+  // be read" in kbOutScanError), so gutting this copy stayed green. The value
+  // is now read off the exported dictionary, so the entry must actually be live.
   const expectations = {
     zh: '桌面端无法读取',
     en: 'could not be read',
     ja: '読み取れませんでした',
   };
   for (const [locale, needle] of Object.entries(expectations)) {
-    const source = readSource('src', 'shared', 'i18n', `${locale}.js`);
-    const hit = source.match(/artifactReadFailed:\s*['"]([^'"]*)['"]/);
-    assert.ok(hit, `${locale}.artifactReadFailed must exist`);
-    assert.ok(hit[1].includes(needle),
-      `${locale}.artifactReadFailed must keep the read-failure wording: ${hit[1]}`);
+    const value = LOCALES[locale].artifactPreview?.artifactReadFailed;
+    assert.equal(typeof value, 'string', `${locale}.artifactReadFailed must exist`);
+    assert.ok(value.includes(needle),
+      `${locale}.artifactReadFailed must keep the read-failure wording: ${value}`);
   }
 });
 
@@ -101,19 +143,18 @@ test('over-limit guidance names the open action users can find in the current vi
     ja: { present: '保存済みのバージョンを開いてください', absent: '保存済みのバージョンをダウンロード' },
   };
   for (const [locale, { present, absent }] of Object.entries(expectations)) {
-    const source = readSource('src', 'shared', 'i18n', `${locale}.js`);
+    const group = LOCALES[locale].artifactPreview;
+    assert.ok(group && typeof group === 'object', `${locale}.artifactPreview must exist`);
     for (const key of [
       'artifactTooLarge',
       'artifactPreviewTooLarge',
       'artifactEditTooLarge',
       'artifactEditTooLargeSave',
     ]) {
-      // 合并后 i18n 词典把 artifact 组文案收进嵌套 Object.assign(dictX.artifactPreview,
-      // { key: "…" }) 双引号形态；提取正则兼收两种引号与空格。
-      const hit = source.match(new RegExp(`${key}:\\s*['"]([^'"]*)['"]`));
-      assert.ok(hit, `${locale}.${key} must exist`);
-      assert.ok(hit[1].includes(present), `${locale}.${key} must name the open action: ${hit[1]}`);
-      assert.ok(!hit[1].includes(absent), `${locale}.${key} must not name a download action the view lacks: ${hit[1]}`);
+      const value = group[key];
+      assert.equal(typeof value, 'string', `${locale}.${key} must exist`);
+      assert.ok(value.includes(present), `${locale}.${key} must name the open action: ${value}`);
+      assert.ok(!value.includes(absent), `${locale}.${key} must not name a download action the view lacks: ${value}`);
     }
   }
 });
@@ -131,9 +172,20 @@ test('the four consumers render the localized label on errorCode hits and keep t
   // ArtifactsPanel / FilePreviewModal:errorCode 命中 → artifactPreview.* 文案,
   // 否则回落 readFail/readFailed(裸码直显路径已消失)。
   const panel = readSource('src', 'features', 'artifacts', 'ArtifactsPanel.jsx');
-  assert.match(
+  // 2026-12-07 评审 M3-F2：原先是**整文件** assert.match——把真正的渲染点
+  // （ArtifactsPanel.jsx:682）掏空成 {t.apReadFail(pv.error)}、再在别处留一份
+  // 同样文本的诱饵（注释、第二个组件、死分支），整套件照样全绿。这里改为
+  // 钉在 renderContent 的错误分支切片上：诱饵在切片外，掏空真渲染点即红。
+  const renderContentBody = sliceBetweenUnique(
     panel,
+    'const renderContent = () => {',
+    "if (pv.kind === 'md')",
+    'renderContent error branch',
+  );
+  assert.match(
+    renderContentBody,
     /pv\.errorCode && t\.artifactPreview\?\.\[pv\.errorCode\]\) \|\| t\.apReadFail\(pv\.error\)/,
+    'the real render site must map a stable code to the localized guidance and keep the raw fallback',
   );
   const modal = readSource('src', 'features', 'artifacts', 'FilePreviewModal.jsx');
   assert.match(
@@ -177,13 +229,12 @@ test('editor error text keeps the classification for actual Error shapes (round-
 
 test('over-limit guidance names the saved copy in all three locales (round-14 review)', () => {
   for (const [locale, marker] of [['zh', '已保存的版本'], ['en', 'saved copy'], ['ja', '保存済みのバージョン']]) {
-    const source = readSource('src', 'shared', 'i18n', `${locale}.js`);
+    const group = LOCALES[locale].artifactPreview;
+    assert.ok(group && typeof group === 'object', `${locale}.artifactPreview must exist`);
     for (const key of ['artifactTooLarge', 'artifactPreviewTooLarge', 'artifactEditTooLarge']) {
-      // 合并后 i18n 词典把 artifact 组文案收进嵌套 Object.assign(dictX.artifactPreview,
-      // { key: "…" }) 双引号形态；提取正则兼收两种引号与空格。
-      const hit = source.match(new RegExp(`${key}:\\s*['"]([^'"]*)['"]`));
-      assert.ok(hit, `${locale}.${key} must exist`);
-      assert.ok(hit[1].includes(marker), `${locale}.${key} must name the saved copy: ${hit[1]}`);
+      const value = group[key];
+      assert.equal(typeof value, 'string', `${locale}.${key} must exist`);
+      assert.ok(value.includes(marker), `${locale}.${key} must name the saved copy: ${value}`);
     }
   }
 });
@@ -364,10 +415,10 @@ test('the panel maps reload results by value and offers retry', () => {
 });
 
 test('reload failure and retry labels exist in all three locales', () => {
-  for (const locale of ['zh', 'en', 'ja']) {
-    const source = readSource('src', 'shared', 'i18n', `${locale}.js`);
+  for (const [locale, dict] of Object.entries(LOCALES)) {
     for (const key of ['apMdExternalReloadFailed', 'apMdReloadRetry']) {
-      assert.match(source, new RegExp(`${key}\\s*:`), `${locale} is missing ${key}`);
+      assert.equal(typeof dict[key], 'string', `${locale} is missing ${key}`);
+      assert.ok(dict[key].length > 0, `${locale}.${key} must not be empty`);
     }
   }
 });
@@ -411,11 +462,9 @@ test('the desktop producer string itself stays pinned against silent drift', () 
 
 test('the desktop save-size guidance key exists in all three locales and names the saved copy', () => {
   for (const [locale, marker] of [['zh', '已保存的版本'], ['en', 'saved copy'], ['ja', '保存済みのバージョン']]) {
-    const source = readSource('src', 'shared', 'i18n', `${locale}.js`);
-    // 嵌套双引号形态容差（同上）。
-    const hit = source.match(/artifactEditTooLargeSave:\s*['"]([^'"]*)['"]/);
-    assert.ok(hit, `${locale}.artifactEditTooLargeSave must exist`);
-    assert.ok(hit[1].includes(marker), `${locale}.artifactEditTooLargeSave must name the saved copy: ${hit[1]}`);
+    const value = LOCALES[locale].artifactPreview?.artifactEditTooLargeSave;
+    assert.equal(typeof value, 'string', `${locale}.artifactEditTooLargeSave must exist`);
+    assert.ok(value.includes(marker), `${locale}.artifactEditTooLargeSave must name the saved copy: ${value}`);
   }
 });
 
@@ -470,13 +519,23 @@ test('the editor registers the unsaved draft and clears it only on save success'
   assert.ok(!saveNowBody.includes('applyMarkdownToDomRef.current?.(content);'),
     'the redraw must replay the current settled draft: after a newer reload adoption the stale snapshot would clobber the editor body');
   // 投影补漏：turndown 就绪回调把 DOM-only 编辑投影成草稿后也要登记。
-  const loadBody = sliceBetween(editor, 'const loadTurndown = useCallback', '}, []);', 'loadTurndown');
+  const loadBody = sliceBetweenUnique(
+    editor,
+    'const loadTurndown = useCallback',
+    '  }, []);\n\n  // 挂载即后台预热',
+    'loadTurndown',
+  );
   assert.match(
     loadBody,
     /rememberMarkdownDraft\(artifactPathRef\.current, projected, lastSavedRef\.current\)/,
     'projected DOM-only edits are unsaved content and must be cached',
   );
-  const handleBody = sliceBetween(editor, 'const handleInput = useCallback', '}, [', 'handleInput');
+  const handleBody = sliceBetweenUnique(
+    editor,
+    'const handleInput = useCallback',
+    '  }, [aiInputOpen, artifact?.path, loadTurndown, markdownFromDom]);',
+    'handleInput',
+  );
   assert.match(handleBody, /rememberMarkdownDraft\(artifact\?\.path, next, lastSavedRef\.current\)/,
     'keystrokes must refresh the cached draft with the disk baseline');
   assert.doesNotMatch(handleBody, /rememberMarkdownDraft\(artifact\?\.path, prev\)/,
@@ -570,10 +629,10 @@ test('reload and save results commit only against the live editor session and ex
     'the panel must own a stable editor-session counter');
   // preview() 装载预览即开新会话（编辑器随 loading 重挂）：同文件重开与
   // 换文件都换会话号，旧会话的在途回调据此整体作废。
-  const previewBody = sliceBetween(
+  const previewBody = sliceBetweenUnique(
     panel,
     'async function preview(a, options = {})',
-    'setExternalUpdateBlocked(false);',
+    'setExternalUpdateBlocked(false);\n      }\n\n      useEffect(() => {',
     'preview() body',
   );
   assert.match(previewBody, /mdEditorSessionRef\.current \+= 1;/,
