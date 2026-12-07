@@ -699,7 +699,7 @@ function rebuiltQueuedMetaPayload(item, userText) { return pinvouSharedtauriChat
   // Main-path send failures still throw (surfaceFailure) and the caller
   // restores through its catch.
   // eslint-disable-next-line sonarjs/cognitive-complexity -- single send state machine (ownership guard + first-turn materialization + busy steer); split tracked separately
-  async function sendMessage(text, meta, voiceOwner, composerMode) {let pinvouSharedtauriChatN31666Cache = null;
+  async function sendMessage(text, meta, voiceOwner, composerMode, options) {let pinvouSharedtauriChatN31666Cache = null;
 function pinvouSharedtauriChatN31666() {
   if (!pinvouSharedtauriChatN31666Cache) pinvouSharedtauriChatN31666Cache = window.PinvouBridgeShared.create("tauriChat:31666", { state, sid: { get value() { return sid; } } });
   return pinvouSharedtauriChatN31666Cache;
@@ -794,7 +794,7 @@ function pinvouSharedtauriChatN31666() {
     // armed (round-8 M1).
     function abandonToOwnSession() {
       abandonPreparedAttachments();
-      return restoreSteerText(sid, text) ? "restored" : false;
+      return options?.restoreToDraft !== false && restoreSteerText(sid, text) ? "restored" : false;
     }
     try {
       await adoptManagedAttachments(readyAttachments, sid);
@@ -1289,7 +1289,7 @@ function recordPinvouReview(review, seq) { return pinvouSharedtauriChat().record
 
   // §2 按勾选裁决:resolution 已由前端写回 review 对象(引用→sidecar),这里持久化 +
   // 把勾「让AI改」的条目走 B1 发定向修订指令(只改对应段落、禁全文重写)。Boss 驾驶,非自动。
-async function resolvePinvouReview(resolutions, actions) { return pinvouSharedtauriChat().resolvePinvouReview(resolutions, actions); }
+async function resolvePinvouReview(resolutions, actions, expectedMode) { return pinvouSharedtauriChat().resolvePinvouReview(resolutions, actions, expectedMode); }
 
   // 整卡跳过:Boss 看了不处理这次检阅 → 直接关窗(sidecar entry 留着、无 resolution,无害)。
 function dismissPinvouReview() { return pinvouSharedtauriChat().dismissPinvouReview(); }

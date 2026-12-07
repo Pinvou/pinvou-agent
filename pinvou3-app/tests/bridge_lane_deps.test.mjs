@@ -230,7 +230,10 @@ const EXPECTED_SURFACE = {
   // window.PinvouBridgeMessages readers above; its sole caller
   // rerenderFromMessagesCore resolves it as a base-local declaration —
   // count only.
-  sharedFnCount: 330,
+  // Mode refusal and review transfer formatting are private helpers.
+  // The affected interaction and chat clusters already provide state,
+  // notify, sendMessage, and bt.
+  sharedFnCount: 332,
 };
 
 assert.equal(
@@ -348,6 +351,7 @@ const EXPECTED_CLUSTER_KEYS = {
     'pushUserEcho',
     'runSyncOnSession',
     'sendMessage',
+    'sessionStates',
     'setDraftMode',
     'state',
   ],

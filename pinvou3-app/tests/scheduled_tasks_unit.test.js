@@ -7014,6 +7014,83 @@ async function desktopModeRejectionRestoresItsOwningDraft() {
   assert.equal(bridge.chat.getComposerDraft(), 'original draft');
 }
 
+async function desktopLateReplanRefusalRestoresTheCard() {
+  const harness = createBridgeHarness();
+  const { bridge, handlers } = harness;
+  const original = 'plan-retry-origin';
+  const other = 'plan-retry-other';
+  const admitted = deferred();
+  const reply = deferred();
+  handlers.get_mode_state = () => ({ mode: 'plan' });
+  handlers.chat = args => { admitted.resolve(args); return reply.promise; };
+  await bridge.sessions.switchToSession(original);
+  const card = { id: 38001, type: 'plan_stuck', resolved: false };
+  harness.desktopChatBuffer(original).chatItems.push(card);
+  const send = bridge.interaction.planStuckReplan(card.id);
+  assert.equal((await admitted.promise).sessionId, original);
+  await bridge.sessions.switchToSession(other);
+  bridge.chat.setComposerDraft('keep the other draft');
+  reply.reject(new Error('session_mode_changed'));
+  await send;
+  assert.equal(card.resolved, false);
+  assert.equal(bridge.chat.getComposerDraft(), 'keep the other draft');
+  await bridge.sessions.switchToSession(original);
+  assert.equal(bridge.chat.getComposerDraft(), '');
+}
+
+async function desktopBackgroundEventKeepsAnInFlightReviewTransfer() {
+  const harness = createBridgeHarness();
+  const { bridge, handlers } = harness;
+  const original = 'review-transfer-origin';
+  const other = 'review-transfer-background';
+  const started = deferred();
+  const finishSave = deferred();
+  const submissions = [];
+  let nativeMode = 'plan';
+  handlers.get_mode_state = () => ({ mode: nativeMode });
+  handlers.summon_pinvou = () => ({ issues: [{ text: 'Check the result' }] });
+  handlers.chat = function (args) {
+    submissions.push(args);
+    if (args.expectedMode !== nativeMode) throw new Error('session_mode_changed');
+    return String(submissions.length);
+  };
+  await bridge.lifecycle.init();
+  await bridge.sessions.switchToSession(other);
+  await bridge.sessions.switchToSession(original);
+  await bridge.interaction.summonPinvou();
+  await tick();
+  handlers.save_session_pinvou_reviews = () => { started.resolve(); return finishSave.promise; };
+  const actions = [{ t: 'fix', text: 'Check the result' }];
+  const decisions = { issues: ['modify'] };
+  const transfer = bridge.interaction.resolvePinvouReview(decisions, actions);
+  await started.promise;
+  await harness.emit('chat:done', { session_id: other, generation: 1, status: 'Completed' });
+  assert.equal(bridge.state.get('interaction').pinvouModal?.transferPending, true);
+  nativeMode = 'yolo';
+  finishSave.resolve();
+  await transfer;
+  const retry = bridge.state.get('interaction').pinvouModal;
+  assert.equal(retry?.review.issues[0]?.resolution, 'modify');
+  assert.equal(retry.transferPending, false);
+  assert.ok(retry.transferError);
+  await bridge.interaction.syncModeState();
+  const retryStarted = deferred();
+  const finishRetrySave = deferred();
+  handlers.save_session_pinvou_reviews = () => { retryStarted.resolve(); return finishRetrySave.promise; };
+  const pinnedRetry = bridge.interaction.resolvePinvouReview(decisions, actions, 'yolo');
+  await retryStarted.promise;
+  nativeMode = 'plan';
+  await bridge.interaction.syncModeState();
+  finishRetrySave.resolve();
+  await pinnedRetry;
+  assert.equal(bridge.state.get('interaction').pinvouModal?.requiresModeConfirmation, true);
+  await bridge.interaction.resolvePinvouReview(decisions, actions, 'plan');
+  assert.deepEqual(submissions.map(args => [args.sessionId, args.expectedMode]), [
+    [original, 'plan'], [original, 'yolo'], [original, 'plan'],
+  ]);
+  assert.equal(bridge.state.get('interaction').pinvouModal, null);
+}
+
 async function desktopLightningDoesNotFallBackToItsOldMode() {
   const harness = createBridgeHarness();
   const { bridge, handlers } = harness;
@@ -7021,7 +7098,9 @@ async function desktopLightningDoesNotFallBackToItsOldMode() {
   let mode = 'plan';
   const submittedModes = [];
   handlers.get_mode_state = () => ({ mode });
-  handlers.chat = ({ expectedMode }) => {
+  let lastText;
+  handlers.chat = ({ expectedMode, message }) => {
+    lastText = message;
     submittedModes.push(expectedMode);
     // eslint-disable-next-line prefer-promise-reject-errors -- Tauri rejects with a bare string.
     if (expectedMode !== mode) return Promise.reject('session_mode_changed');
@@ -7039,7 +7118,15 @@ async function desktopLightningDoesNotFallBackToItsOldMode() {
   assert.deepEqual(submittedModes, ['plan', 'plan']);
   assert.equal(bridge.state.get('chat').queued[0].id, queued.id);
   assert.equal(bridge.state.get('chat').queued[0].modeChanged, true);
+  assert.equal(await bridge.chat.editQueued(sid, queued.id, 'edited queued command'), true);
+  await tick();
+  const edited = bridge.state.get('chat').queued[0];
+  assert.equal(edited.text, 'edited queued command');
+  assert.equal(edited.expectedMode, queued.expectedMode);
+  assert.equal(edited.modeChanged, true);
+  assert.deepEqual(submittedModes, ['plan', 'plan'], 'editing alone must not send the parked item');
   assert.equal(await bridge.chat.interruptAndSendQueued(sid, queued.id, 'yolo'), true);
+  assert.equal(lastText, 'edited queued command');
   assert.deepEqual(submittedModes, ['plan', 'plan', 'yolo']);
   assert.equal(bridge.state.get('chat').queued.length, 0);
 }
@@ -9978,6 +10065,8 @@ Promise.resolve()
   .then(desktopQueueKeepsStaleHeadDuringModeRefresh)
   .then(desktopBackgroundReplyUsesNativeSessionMode)
   .then(desktopModeRejectionRestoresItsOwningDraft)
+  .then(desktopLateReplanRefusalRestoresTheCard)
+  .then(desktopBackgroundEventKeepsAnInFlightReviewTransfer)
   .then(desktopLightningDoesNotFallBackToItsOldMode)
   .then(() => desktopFailedNonHeadLightningPreservesQueue(false))
   .then(() => desktopFailedNonHeadLightningPreservesQueue(true))
