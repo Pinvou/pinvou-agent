@@ -11,7 +11,6 @@ import { createServer as createHttpServer } from './helpers/http-fixture.mjs';
 import { createServer as createHttpsServer } from './helpers/https-fixture.mjs';
 import { ownedDirectory } from './helpers/fixture-scope.mjs';
 
-const httpFixture = new URL('./helpers/http-fixture.mjs', import.meta.url).href;
 const httpsFixture = new URL('./helpers/https-fixture.mjs', import.meta.url).href;
 const scopeFixture = new URL('./helpers/fixture-scope.mjs', import.meta.url).href;
 
@@ -141,22 +140,23 @@ test('an in-flight response cannot stall teardown past the connection grace peri
   assert.equal(server.listening, false);
 });
 
-test('a callback-less close failure is reported without an uncaught exception', t => {
-  const directory = ownedDirectory('owned-server-ledger');
-  t.after(() => directory.remove());
-  const ledger = path.join(directory.path, 'receipts');
-  fs.mkdirSync(ledger);
+test('a callback-less close failure is reported without an uncaught exception', () => {
+  // The lease must never emit 'error' on a server that has no listener for it:
+  // that throws inside the rejection handler and kills the runner with an
+  // unattributable stack. A stubbed close() reproduces a real close failure
+  // without depending on any external recording subsystem.
+  const ownedServer = new URL('./helpers/owned-server.mjs', import.meta.url).href;
   const source = [
-    "import fs from 'node:fs';",
-    `const { createServer } = await import(${JSON.stringify(httpFixture)});`,
-    "const server = createServer(() => {});",
-    "await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));",
-    `fs.rmSync(${JSON.stringify(ledger)}, { recursive: true, force: true });`,
-    "server.close();",
+    "const { createServer } = await import('node:net');",
+    `const { ownServer } = await import(${JSON.stringify(ownedServer)});`,
+    'const server = createServer(() => {});',
+    'server.close = callback => { queueMicrotask(() => callback(new Error("simulated close failure"))); return server; };',
+    "ownServer(server, 'tcp');",
+    'server.close();',
     "setTimeout(() => console.log('SURVIVED'), 100);",
   ].join('\n');
   const result = spawnSync(process.execPath, ['--input-type=module', '--eval', source], {
-    env: { ...process.env, PINVOU_CI_RESOURCE_LEDGER: ledger }, encoding: 'utf8', timeout: 30_000,
+    encoding: 'utf8', timeout: 30_000,
   });
   assert.match(result.stdout, /SURVIVED/u, result.stdout + result.stderr);
   assert.doesNotMatch(result.stderr, /Emitted 'error' event on Server instance/u);
