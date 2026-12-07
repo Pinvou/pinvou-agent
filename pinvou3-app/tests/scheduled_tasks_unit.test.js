@@ -971,6 +971,7 @@ function createBridgeHarness(sharedStorage, runtimeOptions) {
   const rawBridge = window.TauriBridge;
   const featureSurface = window.__PINVOU_TEST_FEATURE_SURFACE__ || {};
   const bridge = bridgeKind === "web" ? {
+    lifecycle: { init: rawBridge.init },
     sessions: {
       switchToSession: function (id) { return rawBridge.switchToSession(id); },
       createNewSession: function () { return rawBridge.createNewSession(); },
@@ -987,6 +988,8 @@ function createBridgeHarness(sharedStorage, runtimeOptions) {
       editLastTurn: function (text) { return rawBridge.editLastTurn(text); },
       planStuckReplan: rawBridge.planStuckReplan,
       syncModeState: rawBridge.syncModeState,
+      summonPinvou: rawBridge.summonPinvou,
+      resolvePinvouReview: rawBridge.resolvePinvouReview,
     },
     attachments: {
       addAttachmentByPath: function (path) { return rawBridge.addAttachmentByPath(path); },
@@ -6812,6 +6815,20 @@ async function desktopSendChecksTheDisplayedMode() {
   assert.equal(bridge.state.get('chat').messages.length, 0);
 
   failRead = false;
+  nextModeRead = {};
+  await bridge.interaction.syncModeState();
+  assert.equal(publishedMode, null, 'a successful read without mode must not publish YOLO');
+  await assert.rejects(bridge.chat.sendMessage('no confirmed mode'), /session_mode_changed/);
+  nextModeRead = { mode: 'unrecognized-mode' };
+  await bridge.interaction.syncModeState();
+  await assert.rejects(bridge.chat.sendMessage('unknown mode value'), /session_mode_changed/);
+
+  handlers.set_plan_mode_next = () => ({});
+  await bridge.interaction.setPlanModeNext();
+  assert.equal(publishedMode, null, 'a mode-setting acknowledgement without mode must leave it unconfirmed');
+  await assert.rejects(bridge.chat.sendMessage('unconfirmed mode acknowledgement'), /session_mode_changed/);
+  assert.equal(submissions.length, 2, 'ambiguous authoritative replies must never call native chat');
+
   await bridge.interaction.syncModeState();
   assert.equal(publishedMode, 'plan');
   await bridge.chat.sendMessage('confirmed mode', {}, null, 'plan');
@@ -6953,8 +6970,12 @@ async function desktopQueueKeepsStaleHeadDuringModeRefresh() {
   const sid = 'chat-stale-queue-head';
   let mode = 'plan';
   let nextRead = null;
+  let modeReads = 0;
   const admitted = [];
-  handlers.get_mode_state = () => nextRead || { mode };
+  handlers.get_mode_state = () => {
+    modeReads += 1;
+    return nextRead || { mode };
+  };
   handlers.chat = ({ message, expectedMode }) => {
     if (expectedMode !== mode) throw new Error('session_mode_changed');
     admitted.push(message);
@@ -6968,10 +6989,12 @@ async function desktopQueueKeepsStaleHeadDuringModeRefresh() {
   mode = 'plan';
   let finishRefresh;
   nextRead = new Promise((resolve) => { finishRefresh = resolve; });
+  const readsBeforeRejection = modeReads;
   await harness.emit('chat:done', { session_id: sid, status: 'Completed' });
   await tick();
   const staleHead = bridge.state.get('chat').queued[0];
   assert.equal(staleHead.modeChanged, true, 'restore the old head while the refresh is pending');
+  assert.equal(modeReads, readsBeforeRejection + 1, 'a rejected queued send must refresh the active mode');
   await bridge.chat.sendMessage('next Plan', {}, null, 'plan');
   assert.deepEqual(admitted, ['first Plan']);
   bridge.chat.removeQueued(staleHead.id);
@@ -7180,6 +7203,45 @@ async function desktopReviewCanCloseWhileSavingBeforeDispatch() {
   assert.equal(bridge.state.get('interaction').pinvouModal, null);
 }
 
+async function webBackgroundEventKeepsAnInFlightReviewTransfer() {
+  const harness = createBridgeHarness(null, {
+    bridgeKind: 'web',
+    webSupportedCommands: ['web_access_chat', 'web_access_load_session_chunk',
+      'web_access_list_sessions', 'summon_pinvou', 'save_session_pinvou_reviews'],
+  });
+  const { bridge, handlers } = harness;
+  const active = 'web-review-active';
+  const background = 'web-review-background';
+  const save = deferred();
+  let snapshot;
+  const submissions = [];
+  handlers.summon_pinvou = () => ({ issues: [{ text: 'Check the result' }] });
+  handlers.web_access_chat = (args) => { submissions.push(args); };
+  await bridge.lifecycle.init();
+  await bridge.sessions.switchToSession(background);
+  await bridge.sessions.switchToSession(active);
+  await bridge.interaction.summonPinvou();
+  await tick();
+  assert.ok(bridge.state.get('interaction').pinvouModal?.review, 'the visible review must be open before transfer');
+  handlers.save_session_pinvou_reviews = (args) => {
+    snapshot = args;
+    return save.promise;
+  };
+  const transfer = bridge.interaction.resolvePinvouReview(
+    { issues: ['modify'] }, [{ t: 'fix', text: 'Check the result' }],
+  );
+  await tick();
+  assert.equal(snapshot?.sessionId, active, 'save the decisions from the visible session');
+  await harness.emit('chat:done', { session_id: background, status: 'Completed' });
+  assert.equal(bridge.state.get('interaction').pinvouModal?.transferPending, true,
+    'background turn projection must keep the visible review pending');
+  assert.equal(submissions.length, 0, 'the review must remain unsent while its save is pending');
+  save.resolve();
+  await transfer;
+  assert.deepEqual(submissions.map(({ sessionId }) => sessionId), [active]);
+  assert.equal(bridge.state.get('interaction').pinvouModal, null);
+}
+
 async function webNavigationReopensReplanWithoutRestoringItsPrompt(snapshotUnavailable = false, modeAfterReturn = 'plan') {
   const harness = createBridgeHarness(null, {
     bridgeKind: 'web',
@@ -7286,7 +7348,10 @@ async function desktopLightningDoesNotFallBackToItsOldMode() {
   assert.equal(await bridge.chat.interruptAndSendQueued(sid, queued.id, 'plan'), false);
   await tick();
   assert.deepEqual(submittedModes, ['plan', 'plan']);
-  assert.equal(bridge.state.get('chat').queued[0].id, queued.id);
+  assert.ok(bridge.state.get('chat').chatItems.some((item) =>
+    item.turnErrorNotice && item.text.includes('已保留排队消息')),
+  'a refused zap must explain that the queued message is still available');
+  assert.equal(bridge.state.get('chat').queued[0]?.id, queued.id);
   assert.equal(bridge.state.get('chat').queued[0].modeChanged, true);
   assert.equal(await bridge.chat.editQueued(sid, queued.id, 'edited queued command'), true);
   await tick();
@@ -10249,6 +10314,7 @@ Promise.resolve()
   .then(() => webNavigationReopensReplanWithoutRestoringItsPrompt(true, 'yolo'))
   .then(desktopBackgroundEventKeepsAnInFlightReviewTransfer)
   .then(desktopReviewCanCloseWhileSavingBeforeDispatch)
+  .then(webBackgroundEventKeepsAnInFlightReviewTransfer)
   .then(desktopLightningDoesNotFallBackToItsOldMode)
   .then(() => desktopFailedNonHeadLightningPreservesQueue(false))
   .then(() => desktopFailedNonHeadLightningPreservesQueue(true))
