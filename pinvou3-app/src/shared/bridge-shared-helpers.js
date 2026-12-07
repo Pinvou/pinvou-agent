@@ -3427,6 +3427,7 @@
 
   // web+tauriChat 共享
   function dismissPinvouReview() {
+    if (state.pinvouModal?.transferDispatching) return;
     // 关窗即解召唤守卫:否则若在 await 期间被关(切 session 等路径),会留下"窗没了但
     // pinvouSummoning 仍 held"的死区——重复点品/悟在守卫处(summonPinvou 开头)被吞,要等
     // 整个直连模型调用(本地 5-30s,云端思考模型最长 180s 超时)返回才解锁。注意关窗
@@ -5433,12 +5434,16 @@
     }
     modal.transferPending = true;
     modal.transferError = null;
-    notify();
     try {
-      await persistPinvouReviews();
+      const persistence = persistPinvouReviews();
+      notify();
+      await persistence;
       if (state.activeSessionId !== reviewSid || state.pinvouModal !== modal) return;
       const transferText = reviewTransferPrompt(actions || []);
       if (reviewSid && transferText) {
+        modal.transferDispatching = true;
+        notify();
+        if (state.activeSessionId !== reviewSid || state.pinvouModal !== modal) return;
         const result = await sendMessage(transferText, { pinvouTransfer: modal.coverage ? "悟" : "品" }, undefined, expectedMode);
         if (result === false) {
           modal.transferError = "unsent";
@@ -5455,6 +5460,7 @@
       }
     } finally {
       modal.transferPending = false;
+      modal.transferDispatching = false;
       notify();
     }
   }
