@@ -9,8 +9,9 @@
 // 原文返回会让 <img onerror=...> 等危险输入原样注入（fail-open）。
 //
 // 原 render_markdown.test.js 曾把正则实现复制一份、不执行真实 bridge 代码，
-// 覆盖不到「共享脚本缺失」这条路径（该文件已随 #296 测试清理删除）。本测试改为
-// 在 vm 里加载真实 web/bridge.js，在「同时移除两个渲染器」的条件下断言危险输入被转义。
+// 覆盖不到「共享脚本缺失」这条路径（该文件已随全仓测试清理删除，本文件即
+// 真实覆盖）。本测试在 vm 里加载真实 web/bridge.js，
+// 在「同时移除两个渲染器」的条件下断言危险输入被转义。
 //
 // 注：tauri/bridge.js 的 renderMarkdown 与 web 逐字相同（同一修复），但完整加载
 // tauri bridge 需要大量 __PINVOU_TAURI_BRIDGE_FEATURES__ 注册 mock，成本不匹配；
@@ -23,7 +24,9 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
+import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { renderMarkdown, renderMarkdownMarkup } from '../src/shared/markdown-renderer.js';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const readApp = (...parts) => fs.readFileSync(path.join(root, ...parts), 'utf8');
@@ -84,6 +87,68 @@ function buildWebBridgeContext() {
   });
   return { context, windowObject };
 }
+
+function installWebBridge(context) {
+  vm.runInContext(readApp('src', 'shared', 'bridge-shared-helpers.js'), context);
+  vm.runInContext(readApp('src', 'platform', 'web', 'bridge.js'), context);
+}
+
+test('public renderer contains a real deeply nested Markdown failure and remains usable', () => {
+  const source = '> '.repeat(6000) + '<img src=x onerror="unsafe()">&';
+  // This process has no DOM purifier: renderMarkdown falls back to escaping the
+  // source for every input, so its assertion pins fail-closed behaviour and
+  // cannot by itself observe a parser failure.
+  const expected = '&gt; '.repeat(6000) + '&lt;img src=x onerror=&quot;unsafe()&quot;&gt;&amp;';
+  assert.equal(renderMarkdown(source), expected);
+  // The markup path does reach the parser, so the deeply nested input provokes
+  // the failure this case is named after: marked overflows the stack at this
+  // depth. Pinning it keeps the deep fixture from costing ~0.5s for an
+  // unobservable condition; a marked upgrade that stops overflowing here will
+  // need this line revisited.
+  assert.throws(() => renderMarkdownMarkup(source), RangeError,
+    'the deeply nested input must reach the parser and fail there');
+  assert.match(renderMarkdownMarkup('**next request**'), /<strong>next request<\/strong>/u);
+});
+
+test('real bridge contains a failed installed renderer without trying another parser', () => {
+  const { context, windowObject } = buildWebBridgeContext();
+  let fallbackCalls = 0;
+  windowObject.PinvouMarkdownRenderer = { renderMarkdown() { throw new RangeError('fixture parser failure'); } };
+  windowObject.PinvouMarkdownBridgeFallback = { renderMarkdown() { fallbackCalls++; return '<img src=x>'; } };
+  installWebBridge(context);
+  assert.equal(windowObject.TauriBridge.renderMarkdown('<img src=x> & "quoted"'), '&lt;img src=x&gt; &amp; &quot;quoted&quot;');
+  assert.equal(fallbackCalls, 0, 'do not amplify a failed render by retrying a second parser');
+  windowObject.PinvouMarkdownRenderer.renderMarkdown = () => '<p>healthy next request</p>';
+  assert.equal(windowObject.TauriBridge.renderMarkdown('next'), '<p>healthy next request</p>');
+});
+
+test('real bridge isolates the early vendor fallback parser and can recover', () => {
+  const { context, windowObject } = buildWebBridgeContext();
+  let sanitizeCalls = 0;
+  windowObject.marked = { parse() { throw new RangeError('fixture vendor parser failure'); }, setOptions() {} };
+  windowObject.DOMPurify = { sanitize(html) { sanitizeCalls++; return html; } };
+  vm.runInContext(readApp('src', 'shared', 'markdown-bridge-fallback.js'), context);
+  installWebBridge(context);
+  assert.equal(windowObject.TauriBridge.renderMarkdown('<script>unsafe()</script>'), '&lt;script&gt;unsafe()&lt;/script&gt;');
+  assert.equal(sanitizeCalls, 0);
+  windowObject.marked.parse = () => '<p>healthy next request</p>';
+  assert.equal(windowObject.TauriBridge.renderMarkdown('next'), '<p>healthy next request</p>');
+  assert.equal(sanitizeCalls, 1);
+});
+
+test('real bridge discards unsanitized partial HTML when the vendor purifier fails', () => {
+  const { context, windowObject } = buildWebBridgeContext();
+  let sanitizeCalls = 0;
+  windowObject.marked = { parse: () => '<img src=x onerror="unsafe()">', setOptions() {} };
+  windowObject.DOMPurify = { sanitize() { sanitizeCalls++; throw new Error('fixture purifier failure'); } };
+  vm.runInContext(readApp('src', 'shared', 'markdown-bridge-fallback.js'), context);
+  installWebBridge(context);
+  assert.equal(windowObject.TauriBridge.renderMarkdown('<img src=x onerror="unsafe()">'), '&lt;img src=x onerror=&quot;unsafe()&quot;&gt;');
+  assert.equal(sanitizeCalls, 1);
+  windowObject.DOMPurify.sanitize = () => { sanitizeCalls++; return '<p>healthy next request</p>'; };
+  assert.equal(windowObject.TauriBridge.renderMarkdown('next'), '<p>healthy next request</p>');
+  assert.equal(sanitizeCalls, 2);
+});
 
 // ── Case 1: 真实 web/bridge.js，两个渲染器都不存在 → 最末级 fallback 必须转义 ──
 {
@@ -165,8 +230,8 @@ function buildWebBridgeContext() {
 
 // ── Case 4: 守护渲染入口——最末级 fallback 不得退化为原文返回 ──
 // 防止未来重构再次把 escapeHtml 抽走、留下 fail-open 的 `return String(text || "")`。
-// Wave 6 后 renderMarkdown/escapeHtml 只在 shared/bridge-shared-helpers.js 定义
-// （安全原语单一实现），两条 lane 仅保留 cluster 转发——分别守护。
+// #701 T4a/T4b 壳化：renderMarkdown/escapeHtml 只在 shared/bridge-shared-helpers.js
+// 定义（安全原语单一实现），两条 lane 仅保留 cluster 转发——分别守护。
 const sharedRenderSource = readApp('src', 'shared', 'bridge-shared-helpers.js');
 assert.match(
   sharedRenderSource,
@@ -202,6 +267,8 @@ for (const bridgeRel of [['src', 'platform', 'web', 'bridge.js'], ['src', 'platf
 {
   const rendererSource = readApp('src', 'shared', 'markdown-renderer.js');
   const fallbackSource = readApp('src', 'shared', 'markdown-bridge-fallback.js');
+  // 两侧都声明为 const；提取时钉死 const——放宽到 var 会让未来的声明漂移
+  // 悄悄通过提取步骤，而提取步骤正是这份防漂移断言的入口。
   const extractWordlist = source =>
     source.match(/^[ \t]*const DANGEROUS_TAGS_RE = (\/.+\/[a-z]+);$/m)?.[1];
   const rendererLiteral = extractWordlist(rendererSource);

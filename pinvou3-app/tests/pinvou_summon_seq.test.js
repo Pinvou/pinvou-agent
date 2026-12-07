@@ -297,11 +297,23 @@ test('background hydrate raising the ledger seq cannot strand an in-flight summo
     metadata: { id: 's2', message_count: 4 },
   });
   await drain();
-  pending.find((p) => p.call.command === 'get_session_pinvou_reviews').resolve([
-    { pos: 1, seq: 99, review: {} },
-  ]);
+  // 合并后 ensureSessionBufferLoaded 对 reviews 只读一次：hydrate 后、时间线
+  // 读取前的单次 loadPinvouReviewsForSession。这里只 resolve **一条**并断言
+  // 之后再无第二条 reviews 读取——旧实现 resolve 全部挂起项，会把「读了两次」
+  // 的回归静默吞掉（base 在第二次读取时即失败）。
+  const reviewsReads = pending.filter((p) => p.call.command === 'get_session_pinvou_reviews');
+  assert.strictEqual(reviewsReads.length, 1,
+    'the merged ensure must issue exactly one reviews read before the timeline read');
+  reviewsReads[0].resolve([{ pos: 1, seq: 99, review: {} }]);
   await drain();
-  pending.find((p) => p.call.command === 'get_session_timeline').resolve([]);
+  assert.strictEqual(
+    pending.filter((p) => p.call.command === 'get_session_pinvou_reviews').length,
+    1,
+    'no second reviews read may be issued after the first one resolves',
+  );
+  const timelinePending = pending.find((p) => p.call.command === 'get_session_timeline');
+  assert.ok(timelinePending, 'background hydrate must reach the timeline read');
+  timelinePending.resolve([]);
   await ensureDone;
   // 缺陷前提成立：后台抬底确实把全局账目序抬过了在途召唤的 seq——旧实现此处
   // 之后 A 永远结算不了。ticket 必须纹丝不动。

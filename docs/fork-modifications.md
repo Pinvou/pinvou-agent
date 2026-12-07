@@ -1532,3 +1532,121 @@ pre-fix code):
   stamps (a corrupt `true` currently fabricates a plausible sample);
   hard-code the unbounded number flags' range tails in the `parseArgs`
   message anchors (substring anchors currently admit a finite-max mutant).
+
+## 2026-12-01 app regression corpus port (parent #941, stacked on the script PR)
+
+Part 7/7 of the 2026-12-01 closed-to-open sync ports the app-level
+regression corpus onto the merged tree. This PR carries the corpus only:
+140 test paths under `pinvou3-app/tests` plus a one-token eslint node-block
+extension (`tests/**/*.cjs`, so the five `.cjs` helpers this port adds are
+lint-covered). The production-script changes that the original #941 delta
+also carried are split into the stacked script PR, together with the six
+tests that pin them (`compat_audit`, `engine_startup_report`,
+`pet_asset_validation_gate`, `tauri_effective_config`,
+`tauri_cross_build_gate`, `nsis_resource_staging_contract`).
+
+Parent #940's commits already carry a further 37 test files relative to its
+own base, and four of them (`knowledge_visual_contract.test.mjs`,
+`scene_cards_smoke.js`, `scheduled_tasks_smoke.js`,
+`windows_runtime_packaging_contract.test.js`) are touched again here, so the
+combined port touches 173 distinct test files. 21 helpers are added and 3
+modified; the parent adds no helper files. Dispositions registered here so the
+shared-content asymmetries stay documented as the sync lands:
+
+- Behavioral suites are reconciled, not copied: closed-only legs
+  (controlled/local navigation machines, transcript two-read loops, voice
+  telemetry chains, web-lane `models:changed`, model-selection refs) are
+  removed (~91 legs) and the surviving legs re-anchored to the merged
+  shapes, with the disposition noted in-file.
+- Contract pins are recomputed against this tree: the ACP timeline
+  restructure pins, the linux deb `depends` list (this tree is rustls-only, so
+  the closed-tree `libssl3` audit item does not apply), and the windows
+  runtime packaging contract (`windows_runtime_packaging_contract.test.js`).
+  The bridge domain-protocol and updater-progress contract pins are NOT
+  recomputed here: neither `bridge_domain_protocol.test.mjs` nor
+  `updater_progress_state.test.mjs` is part of this delta.
+- Environment-dependent suites: the real-dompurify
+  (`vite-performance-gates.test.mjs`) and acorn (`bridge_lane_deps.test.mjs`)
+  upstream suites stay behind and are not ported (ported tests stub DOMPurify
+  and pin acorn contracts via the untouched lane test). The vite
+  fixture-lifecycle suite IS ported (`vite_fixture_lifecycle.test.mjs` +
+  `tests/helpers/vite-fixture.mjs`, real vite servers, narrowed with the
+  in-file disclosure) and the puppeteer-core UI smokes are ported with clean
+  skip-gating outside browser environments (`tests/helpers/puppeteer-fixture.*`).
+- Web-lane narrowings are disclosed in-file: the open web bridge keeps the
+  B-form merge and carries no `models:changed` listener, so the affected
+  suites loop over the tauri runtime only.
+- The 13 dropped web-lane hydration legs are NOT a narrowing: the web lane
+  still carries the two defects the corpus exists to prevent, because web's
+  own `ensureSessionBufferLoaded` has neither the batch-sequence nor the
+  foreground-ownership guard, so a committed buffer can still be rolled back
+  on web. `interrupted_display_hydration.test.mjs` and
+  `session_nav_race_web.test.mjs` now state this as a known unfixed defect
+  rather than as a desktop-exclusive narrowing.
+- The corpus files whose contracts parent #940's commits moved landed
+  directly in #940's commits per the same-PR test obligation: 37 test files
+  relative to #940's own base, no helper files.
+- Review waves are folded into this port: wrong-tree pins, phantom
+  `assistant-feedback` testid legs, stale windows-runtime build-script
+  anchors, a ReDoS-flagged regex, corpus hygiene (closed-source terminology
+  neutralized) and lint conformance. The round-3 wave restores the
+  still-green Pinned-Release transport contract in
+  `windows_runtime_packaging_contract.test.js` (release-assets.ps1 +
+  RuntimeReleaseBody.cs pins: manifest SHA-256-before-download, per-entry
+  validation, post-download re-verify, allowlist-per-redirect-hop, 2 GiB
+  caps, payload containment, reparse-point rejection, atomic publication,
+  and the resolver schema/staging-ordering legs) and corrects the false
+  "delivered by the installer adapter" comment to the descriptor-staged
+  `payload/vc_redist` reality. Later waves pin the transport's commit/URL
+  binding gate and `Move-RuntimeReleaseFile` atomicity body, and close the
+  mutation-green holes the round-5/round-6 reviews found: the ordering pin is
+  scoped to the `Sync-RuntimeReleaseAssets` body, the schema gate gains the
+  positive `-ne 2` pin, both `Get-Sha256` verification layers pin their full
+  if+consequence bodies, and every end-anchored source slice in the contract
+  carries an explicit resolve guard.
+- Round-5/round-6 review corrections owned by this PR. Transport pin
+  strength: the manifest-hash gate is pinned before the entry-validation loop
+  before the first request (a message-only pin had let the gate relocate after
+  downloads); the ordering pin is scoped to the `Sync-RuntimeReleaseAssets`
+  body, because whole-file text indexes survived extracting the gate into an
+  earlier-defined helper — index-of-text is not index-of-execution, while the
+  literal move stays caught; the schema gate gains the positive `-ne 2` pin
+  (the `doesNotMatch` alone admitted the tolerant `-notin @(1, 2)` form); both
+  `Get-Sha256` verification layers pin their full if+consequence bodies
+  (if-line pins alone survived gutting the throw/return — detection without
+  enforcement); the per-hop allowlist must precede that hop's request; the
+  containment and reparse-walk pins bind to the guard bodies; and the
+  post-download re-verify is scoped to its leg.
+- Round-5/round-6 robustness owned by this PR: the two `finishFixtures(1)`
+  calls that fell through to the success path now return; the ndjson child
+  driver turns a malformed stdout line into a labelled request rejection
+  instead of an uncaught process kill (`tests/helpers/ndjson-child-driver.mjs`
+  stored `{ resolve, timeout }` on its waiter but called `waiter.reject(...)`,
+  so the stdout handler threw a `TypeError`); the four artifact sibling slices
+  carry the same resolve guard the reload slice got (a renamed dep-array
+  anchor silently grew the slice to whole-file semantics); the session-nav
+  comments no longer describe the removed revision checks (batch sequencing is
+  the only write-eligibility credential); the vite fixture retires its owned
+  directory when setup never started (the poisoned `setupFailed` verify leaked
+  a cacheDir and filed an unconfirmed receipt per failure, and the unconsumed
+  `build` re-export is dropped); and the three launch-owning smokes whose
+  sequential `finally` could skip teardown legs or mask the primary failure
+  (`code_viewer_diff_smoke.mjs`, `code_viewer_modal_smoke.mjs`,
+  `conversation_timeline_virtualization_smoke.mjs`) were hardened.
+- Every delta-touched smoke now discovers its browser through
+  `tests/helpers/browser-executable.mjs` (a CJS bridge `browser-executable.cjs`
+  is added and the npx fallback is absorbed into `puppeteer-fixture.cjs`),
+  retiring the six drifted local candidate-array variants; the three untouched
+  smokes keep their local copies working unchanged.
+- Two test-only environment variables are introduced and are not read by any
+  production script: `PINVOU_CI_FIXTURE_ROOT` (`tests/helpers/fixture-scope.mjs`,
+  `tests/vite_fixture_lifecycle.test.mjs`, and
+  `tests/pet_asset_validation_gate.test.mjs` in the stacked script PR)
+  redirects the fixture root, and `PINVOU_CI_RESOURCE_LEDGER`
+  (`tests/helpers/fixture-scope.mjs`, `tests/helpers/browser-diagnostics.mjs`)
+  receives the fixture-teardown receipts. Both default to the previous behavior
+  when unset.
+- Shared-base pin status: no outstanding remainder.
+  `tests/bridge_lane_deps.test.mjs` pins `sharedFnCount: 332`, the stacked
+  shared base declares exactly 332 helpers, and the test is green at parent
+  #940's head; no bump to 333 landed on the parent.

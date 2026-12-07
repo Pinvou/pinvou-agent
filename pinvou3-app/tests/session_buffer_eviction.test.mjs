@@ -480,6 +480,10 @@ function bootWebBridge() {
       eof: true,
     };
   };
+  // No get_session_timeline handler: the default invoke stub already resolves
+  // the timeline read, which keeps every cold load single-shot. The
+  // chunkLoads-count assertions in this file measure LRU eviction /
+  // rehydration, not timeline shape, so no handler is needed here.
   return {
     flat, storage, calls, handlers, deferreds, listeners,
     view() { return flat.getState(); },
@@ -573,6 +577,38 @@ test('web scene sidecar save failure + capacity eviction: the localStorage cache
 // reachable path: eviction → scheduled-run reopen → the draft must return
 // to the visible working set.
 
+test('web capacity-evict loops cancel stream timers before dropping the buffer', () => {
+  // Static pin (review of the parity backflow): the two prune loops gained a
+  // cancelStreamTimers(id) pairing to match purgeSessionBuffer. A removed
+  // cancel would let a stray render timer outlive its evicted buffer. Both
+  // loops must keep the cancel between the stash guard and the delete. The
+  // pin is anchored per function body: a file-global lazy regex can borrow a
+  // later cancel+delete pair (purgeSessionBuffer's) and mask the removal
+  // from a single loop.
+  const source = read('bridge.js');
+  const bodyOf = signature => {
+    const start = source.indexOf(signature);
+    assert.ok(start > 0, `${signature} must exist`);
+    // Bound the body at the next line-start `function` declaration indented no
+    // deeper than this signature's own. The previous bound keyed on a literal
+    // two-space "function " prefix, so a re-indent (tab / four spaces) would
+    // run the slice to end-of-file and let it borrow a later cancel+delete
+    // pair, masking a removed cancel; and a column-0 declaration between the
+    // two prune loops was not treated as a boundary at all.
+    const indent = source.slice(source.lastIndexOf('\n', start) + 1, start);
+    const next = source.slice(start + 1).search(
+      new RegExp('\\n[ \\t]{0,' + indent.length + '}function '),
+    );
+    return next > 0 ? source.slice(start, start + 1 + next) : source.slice(start);
+  };
+  const loopPin = /stashEvictedSessionDraft\(id, buf\)\) continue;[\s\S]*?cancelStreamTimers\(id\);[\s\S]*?delete sessionStates\[id\];/;
+  for (const name of ['function pruneScheduledSessionBuffers', 'function pruneSessionBuffers']) {
+    const hits = bodyOf(name).match(new RegExp(loopPin.source, 'g')) || [];
+    assert.equal(hits.length, 1,
+      `${name} must keep exactly one cancelStreamTimers(id) between the stash guard and the delete`);
+  }
+});
+
 test('web scheduled-run reopen: after eviction, the scheduled open restores the draft via the getBuffer rebuild', async () => {
   const rt = bootWebBridge();
   // The sched session was visited earlier and left an unsent draft, then
@@ -628,17 +664,12 @@ test('web late chat:usage event: buffer rebuilt by the event via getBuffer, draf
 
 function loadTauriAuxChatFeature(sessionsBoot) {
   const root = { __PINVOU_SHARED_I18N__: {} };
-  // Since M7 the auxChat factory delegates the domain bodies to the shared
-  // lane; load bridge-shared-helpers.js into the same context first (the
-  // production script order in index.html).
-  const sharedSrc = fs.readFileSync(
-    path.join(bridgeDir, '..', '..', '..', 'shared', 'bridge-shared-helpers.js'),
-    'utf8',
-  );
+  // M7（#701 T0-c 壳化）：域本体在共享簇（bridge-shared-helpers.js 先载，
+  // 与 index.html 脚本序一致），aux-chat.js 只保留 lane send 分派。
+  const sharedHelpers = fs.readFileSync(path.join(here, '..', 'src', 'shared', 'bridge-shared-helpers.js'), 'utf8');
   const src = fs.readFileSync(path.join(bridgeDir, 'aux-chat.js'), 'utf8');
   const context = { window: root, globalThis: root, setTimeout, clearTimeout };
-  vm.runInNewContext(sharedSrc, context);
-  vm.runInNewContext(src, context);
+  vm.runInNewContext(sharedHelpers + '\n' + src, context);
   const factory = root.__PINVOU_TAURI_BRIDGE_FEATURES__.auxChat;
   return factory({
     state: sessionsBoot.state,

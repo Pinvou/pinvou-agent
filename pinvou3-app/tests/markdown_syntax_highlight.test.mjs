@@ -244,6 +244,11 @@ for (const selector of [
   assert.ok(css.includes(selector), `missing language-specific style: ${selector}`);
 }
 
+// #701 T4a/T4b 壳化：两条 lane 的 renderMarkdown 均已委托共享基座，委托链本体
+// 只在 helpers；lane 侧的簇转发由 tests/markdown_bridge_fallback_safety.test.mjs
+// （Case 4）拥有。这里曾有一份更严格的副本，硬编码了 cluster 访问器名
+// （pinvouSharedtauriMain() / pinvouSharedweb()），任何改名都会让两个文件同时
+// 变红而行为毫无变化——已删除，避免重复持有同一契约。
 assert.match(
   readApp('src', 'features', 'conversation', 'ConversationTimeline.jsx'),
   /import \{ renderMarkdown \} from '\.\.\/\.\.\/shared\/markdown-renderer\.js'/u,
