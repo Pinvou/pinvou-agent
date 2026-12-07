@@ -1,12 +1,19 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import tls from 'node:tls';
 import { once } from 'node:events';
-import { createConnection } from 'node:net';
 import { spawnSync } from 'node:child_process';
+import { createConnection } from 'node:net';
 import test from 'node:test';
 import { createServer as createTcpServer } from './helpers/net-fixture.mjs';
 import { createServer as createHttpServer } from './helpers/http-fixture.mjs';
 import { createServer as createHttpsServer } from './helpers/https-fixture.mjs';
+import { ownedDirectory } from './helpers/fixture-scope.mjs';
+
+const httpFixture = new URL('./helpers/http-fixture.mjs', import.meta.url).href;
+const httpsFixture = new URL('./helpers/https-fixture.mjs', import.meta.url).href;
+const scopeFixture = new URL('./helpers/fixture-scope.mjs', import.meta.url).href;
 
 async function listen(server) {
   const ready = once(server, 'listening');
@@ -73,6 +80,27 @@ test('an HTTPS fixture without credentials cannot complete a TLS handshake', asy
   assert.equal(server.listening, false);
 });
 
+test('an HTTPS fixture files its own receipt kind', t => {
+  const directory = ownedDirectory('https-receipt');
+  t.after(() => directory.remove());
+  const ledger = path.join(directory.path, 'receipts');
+  fs.mkdirSync(ledger);
+  const source = [
+    `const { createServer } = await import(${JSON.stringify(httpsFixture)});`,
+    `const { fixtureScope } = await import(${JSON.stringify(scopeFixture)});`,
+    "const server = createServer(() => {});",
+    "await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));",
+    "await fixtureScope.close();",
+  ].join('\n');
+  const result = spawnSync(process.execPath, ['--input-type=module', '--eval', source], {
+    env: { ...process.env, PINVOU_CI_RESOURCE_LEDGER: ledger }, encoding: 'utf8', timeout: 30_000,
+  });
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  const receipts = fs.readdirSync(ledger).map(name => JSON.parse(fs.readFileSync(path.join(ledger, name), 'utf8')));
+  assert.deepEqual(receipts.map(receipt => receipt.kind), ['https']);
+  assert.deepEqual(receipts.map(receipt => receipt.state), ['released']);
+});
+
 test('a second close reports Node ERR_SERVER_NOT_RUNNING instead of a memoised success', async () => {
   const server = createTcpServer();
   await listen(server);
@@ -113,25 +141,23 @@ test('an in-flight response cannot stall teardown past the connection grace peri
   assert.equal(server.listening, false);
 });
 
-test('a callback-less close failure is reported without an uncaught exception', () => {
-  // The lease must never emit 'error' on a server that has no listener for it:
-  // that throws inside the rejection handler and kills the runner with an
-  // unattributable stack. A stubbed close() reproduces a real close failure
-  // without depending on any external recording subsystem.
-  const ownedServer = new URL('./helpers/owned-server.mjs', import.meta.url).href;
+test('a callback-less close failure is reported without an uncaught exception', t => {
+  const directory = ownedDirectory('owned-server-ledger');
+  t.after(() => directory.remove());
+  const ledger = path.join(directory.path, 'receipts');
+  fs.mkdirSync(ledger);
   const source = [
-    "const { createServer } = await import('node:net');",
-    `const { ownServer } = await import(${JSON.stringify(ownedServer)});`,
-    'const server = createServer(() => {});',
-    'server.close = callback => { queueMicrotask(() => callback(new Error("simulated close failure"))); return server; };',
-    "ownServer(server, 'tcp');",
-    'server.close();',
+    "import fs from 'node:fs';",
+    `const { createServer } = await import(${JSON.stringify(httpFixture)});`,
+    "const server = createServer(() => {});",
+    "await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));",
+    `fs.rmSync(${JSON.stringify(ledger)}, { recursive: true, force: true });`,
+    "server.close();",
     "setTimeout(() => console.log('SURVIVED'), 100);",
   ].join('\n');
   const result = spawnSync(process.execPath, ['--input-type=module', '--eval', source], {
-    encoding: 'utf8', timeout: 30_000,
+    env: { ...process.env, PINVOU_CI_RESOURCE_LEDGER: ledger }, encoding: 'utf8', timeout: 30_000,
   });
   assert.match(result.stdout, /SURVIVED/u, result.stdout + result.stderr);
   assert.doesNotMatch(result.stderr, /Emitted 'error' event on Server instance/u);
 });
-
