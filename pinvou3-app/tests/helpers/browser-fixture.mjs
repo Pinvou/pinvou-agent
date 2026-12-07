@@ -1,6 +1,5 @@
 import { fixtureScope, ownedDirectory } from './fixture-scope.mjs';
 import { confirmedChildStopper } from './browser-wrapper-fixture-cleanup.mjs';
-import { observeBrowser } from './browser-diagnostics.mjs';
 
 
 export async function launchBrowser(launchNative, options = {}, { scope = fixtureScope, createDirectory = ownedDirectory } = {}) {
@@ -8,7 +7,6 @@ export async function launchBrowser(launchNative, options = {}, { scope = fixtur
   let browser;
   let stop;
   let release;
-  let diagnostics;
   // Retention is for an unconfirmed LIVE resource. A launch that never
   // returned a child lifecycle handle owns nothing to confirm, so its private
   // profile must still be retired instead of leaking a pinvou-chrome-* dir.
@@ -19,9 +17,6 @@ export async function launchBrowser(launchNative, options = {}, { scope = fixtur
     kind: 'browser',
     close: async () => {
       if (!handleObtained) return;
-      // Capture before native close destroys the page; diagnostics may not
-      // replace a test failure or prevent mandatory child retirement.
-      try { await diagnostics?.close(); } catch { /* best-effort evidence only */ }
       await stop();
     },
     verify: async () => !handleObtained || !browser?.connected,
@@ -42,7 +37,6 @@ export async function launchBrowser(launchNative, options = {}, { scope = fixtur
     // acknowledgement or unobserved historical close fails closed.
     stop = confirmedChildStopper(child, nativeClose);
     handleObtained = true;
-    try { diagnostics = observeBrowser(browser); } catch { /* preserve native launch/cleanup behavior */ }
     browser.close = release;
     return browser;
   } catch (primary) {
