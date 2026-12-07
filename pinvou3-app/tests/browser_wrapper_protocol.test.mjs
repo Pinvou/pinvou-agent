@@ -975,6 +975,14 @@ test('wrapper runtime strictly consumes v2 mappings and fully wires the host lea
     source.match(/WINDOWS_TRUSTED_INPUT_HEARTBEAT_INTERVAL_MS - (\d+);/)?.[1],
   );
   assert.equal(inputWindowMs, 750);
+  // Pin the reserve itself, not only the inequality it feeds: the inequality
+  // below holds for any positive reserve, so shrinking the product refresh
+  // budget would otherwise stay green.
+  assert.equal(
+    timeoutReserveMs,
+    100,
+    'the trusted-input refresh reserve must stay 100ms inside the 750ms window',
+  );
   assert.ok(
     heartbeatIntervalMs + (inputWindowMs - heartbeatIntervalMs - timeoutReserveMs) <
       inputWindowMs,
@@ -1852,6 +1860,13 @@ test('in-app navigation rejects local-file and script schemes', () => {
   assert.equal(isAllowedBrowserUrl('javascript:alert(1)'), false);
   assert.equal(isAllowedBrowserUrl('data:text/html,unsafe'), false);
   assert.equal(isAllowedBrowserUrl('example.com'), false);
+  // Hostful non-http schemes are rejected ONLY by the scheme allowlist: the
+  // independent empty-hostname guard cannot see them, so every denied scheme
+  // above would still be rejected with the scheme check deleted. Rust denies
+  // every non-http(s) scheme too (features/browser/mod.rs, `_ => false` arm).
+  assert.equal(isAllowedBrowserUrl('chrome://settings'), false);
+  assert.equal(isAllowedBrowserUrl('ftp://example.com/x'), false);
+  assert.equal(isAllowedBrowserUrl('ws://example.com/'), false);
 });
 
 test('in-app navigation mirrors the Rust reserved-origin gate', () => {
@@ -1937,4 +1952,33 @@ test('navigate_page with url and omitted type still uses the strict URL allowlis
       routeBody.indexOf('if (!runtimePageScopedTools.has(name))'),
     'URL allowlisting must happen before any unmanaged passthrough branch',
   );
+});
+
+test('wrapper shutdown and host acknowledgement classification keep their guards', () => {
+  // Both guards are observable only on Windows (cleanup() is skipped in Host
+  // Core mode) or only through an error marker Host Core never converts into a
+  // structured result, so pin the source contract here as well as behaviourally
+  // in browser_wrapper_host_core_lifecycle.test.mjs.
+  const source = readFileSync(WRAPPER_URL, 'utf8');
+
+  const shutdownStart = source.indexOf('function gracefulShutdown(');
+  const shutdownBody = source.slice(shutdownStart, source.indexOf('\n}', shutdownStart));
+  assert.match(
+    shutdownBody,
+    /\n\s*if \(shutdownPromise\) return shutdownPromise;/,
+    'shutdown must publish one shared barrier and refuse a second body run',
+  );
+
+  const rejectStart = source.indexOf('function isConclusiveHostRejection(');
+  const rejectEnd = source.indexOf('\n}', rejectStart);
+  assert.ok(rejectStart >= 0 && rejectEnd > rejectStart, 'the acknowledgement classifier must be enumerable');
+  const rejectBody = source.slice(rejectStart, rejectEnd);
+  // Every identity field is mandatory: a forged or mismatched acknowledgement
+  // after dispatch must be classified commit-unknown, never conclusive. Pin the
+  // whole conjunction so a short-circuit prefix cannot be added in front of it.
+  assert.match(
+    rejectBody,
+    /return response\?\.protocol_version === 3 &&\s*response\?\.request_id === requestId &&\s*response\?\.idempotency_key === idempotencyKey &&\s*response\?\.ok === false;/,
+  );
+  assert.doesNotMatch(rejectBody, /return (?:true|false) \|\|/);
 });

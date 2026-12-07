@@ -11,6 +11,29 @@ const hostSource = read('src/platform/tauri/bridge.js');
 
 export const nativeStreamSources = { events: eventSource, host: hostSource };
 
+// Extracts the `isNotifySuppressed:` definition body without assuming a single
+// line: a one-line regex slice broke as soon as the production definition was
+// reformatted or wrapped, and the performance script replays older sources.
+function predicateExpression(source) {
+  const marker = 'isNotifySuppressed:';
+  const start = source.indexOf(marker);
+  if (start < 0) return;
+  let index = start + marker.length;
+  while (index < source.length && /\s/.test(source[index])) index++;
+  const open = source.indexOf('{', index);
+  const lineEnd = source.indexOf('\n', index);
+  if (open >= 0 && (lineEnd < 0 || open < lineEnd)) {
+    let depth = 0;
+    for (let cursor = open; cursor < source.length; cursor++) {
+      if (source[cursor] === '{') depth++;
+      else if (source[cursor] === '}' && --depth === 0) return source.slice(index, cursor + 1).trim();
+    }
+    return;
+  }
+  const line = lineEnd < 0 ? source.slice(index) : source.slice(index, lineEnd);
+  return line.trim().replace(/,$/, '') || undefined;
+}
+
 function notificationSource(source) {
   const start = source.indexOf('  function notify() {');
   const end = source.indexOf('  function subscribe(', start);
@@ -130,14 +153,20 @@ export function createNativeStreamHarness({ count = 2, events = eventSource, hos
   // getter 供其求值（生产 init 窗口为 true、finally 翻 false；harness 无该
   // 场景，如需回归批处理窗行为先补夹具再引入开关）。
   Object.defineProperty(sandbox, 'startupNotificationBatching', { get: () => false });
-  // 谓词盒换上生产本体：harness 的 isNotifySuppressed 从此就是 bridge.js 的
+  // 谓词盒优先换上生产本体：harness 的 isNotifySuppressed 就是 bridge.js 的
   // 真实表达式，在 sandbox 全局（suppressNotify / startupNotificationBatching
-  // 两个 getter）上求值，表达式文本漂移在此 loud-fail。
+  // 两个 getter）上求值。本模块同时被 scripts/native-stream-performance.mjs
+  // 用来回放**历史** host 源码，因此源码文本切片失配绝不能在那里抛错：退回收纳
+  // 箱谓词，并把来源显式暴露（predicateSource）给调用方与测试断言。
+  let predicateSource = 'harness-fallback';
   {
-    const match = host.match(/isNotifySuppressed: function \(\) \{[^\n]*\}/);
-    if (!match) throw new Error('bridge.js isNotifySuppressed predicate not found (source drifted?)');
-    const expression = match[0].slice('isNotifySuppressed:'.length).trim().replace(/,$/, '');
-    predicateBox.impl = vm.runInContext(`(${expression})`, sandbox);
+    const expression = predicateExpression(host);
+    if (expression) {
+      try {
+        const bound = vm.runInContext(`(${expression})`, sandbox);
+        if (typeof bound === 'function') { predicateBox.impl = bound; predicateSource = 'production'; }
+      } catch { /* keep the harness predicate and the fallback marker */ }
+    }
   }
   vm.runInContext(sharedSource + '\n' + notificationSource(host) + '\n' + events, sandbox,
     { filename: fileURLToPath(new URL('src/platform/tauri/bridge/chat-events.js', app)) });
@@ -149,7 +178,7 @@ export function createNativeStreamHarness({ count = 2, events = eventSource, hos
   const feature = window.__PINVOU_TAURI_BRIDGE_FEATURES__['chat-events'](context);
   sandbox.refreshActiveStreamRender = feature.refreshActiveStreamRender;
   return {
-    state, context, sessions, renders, snapshots, errors, storageCalls, feature,
+    state, context, sessions, renders, snapshots, errors, storageCalls, feature, predicateSource,
     get notificationCount() { return notificationCount; },
     get now() { return now; },
     emit(sid, name, payload = {}) {

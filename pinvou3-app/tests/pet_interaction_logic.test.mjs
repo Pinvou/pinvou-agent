@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import assert from 'node:assert';
-import { copyFileSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -9,6 +9,10 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const dragSrc = path.join(here, '..', 'src', 'features', 'pet', 'pet-interaction.js');
 
 const tempRoot = mkdtempSync(path.join(tmpdir(), 'pet-interaction-'));
+// Retire the staged module copies on every exit path (pass or throw), so a run
+// does not leak a temp dir. rmSync is synchronous, which is what an 'exit'
+// handler needs.
+process.on('exit', () => { rmSync(tempRoot, { recursive: true, force: true }); });
 const dragTmp = path.join(tempRoot, 'pet-interaction.mjs');
 const clientSrc = path.join(here, '..', 'src', 'platform', 'tauri', 'client.js');
 const clientTmp = path.join(tempRoot, 'tauri-client.mjs');
@@ -1110,7 +1114,7 @@ assert.match(
 assert.match(viewCode, /Number\.isFinite\(configuredScale\)/);
 assert.match(viewCode, /invokeTauri\('set_pet_scale',[\s\S]{0,120}?scale:\s*startupScale/);
 assert.match(viewCode, /\{allowResize && \(\s*(?:\/\/[^\n]*\n\s*)?<div\s+className="pet-resize-grip"/); // lint-suppression comments may sit between the conditional and the grip element
-// 右键菜单为窗口内 DOM 浮层(不再 invoke 原生菜单窗口:GB10/WebKitGTK 下
+// 右键菜单为窗口内 DOM 浮层(不再 invoke 原生菜单窗口:受影响的 Linux WebKitGTK 构建下
 // 新起第二个透明窗口会 malloc 堆损坏闪退)。
 assert.match(viewCode, /onContextMenu=\{onCharacterContextMenu\}/);
 assert.match(viewCode, /const onCharacterContextMenu = \(event\) => \{/);

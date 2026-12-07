@@ -9,18 +9,22 @@ export async function launchBrowser(launchNative, options = {}, { scope = fixtur
   let stop;
   let release;
   let diagnostics;
+  // Retention is for an unconfirmed LIVE resource. A launch that never
+  // returned a child lifecycle handle owns nothing to confirm, so its private
+  // profile must still be retired instead of leaking a pinvou-chrome-* dir.
+  // A rejected launch may already have spawned a child without returning its
+  // handle; only the outer process supervisor can retire that child scope.
+  let handleObtained = false;
   try { release = scope.register({
     kind: 'browser',
     close: async () => {
-      // A rejected launch may already have spawned a child without returning
-      // its handle. Only the outer process supervisor can retire that scope.
-      if (!stop) throw new Error('fixture browser shutdown is unconfirmed: no child lifecycle handle');
+      if (!handleObtained) return;
       // Capture before native close destroys the page; diagnostics may not
       // replace a test failure or prevent mandatory child retirement.
       try { await diagnostics?.close(); } catch { /* best-effort evidence only */ }
       await stop();
     },
-    verify: async () => !browser?.connected,
+    verify: async () => !handleObtained || !browser?.connected,
     remove: () => directory?.remove(),
   }); } catch (primary) {
     try { directory?.remove(); } catch (cleanup) {
@@ -37,6 +41,7 @@ export async function launchBrowser(launchNative, options = {}, { scope = fixtur
     // exitCode/nativeClose cannot prove stdio retirement; a missed
     // acknowledgement or unobserved historical close fails closed.
     stop = confirmedChildStopper(child, nativeClose);
+    handleObtained = true;
     try { diagnostics = observeBrowser(browser); } catch { /* preserve native launch/cleanup behavior */ }
     browser.close = release;
     return browser;

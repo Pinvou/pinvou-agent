@@ -69,10 +69,12 @@ test('deleteScheduledTask 作废删除前在途的整表 list 响应（已删任
   const dList = rt.defer('list_scheduled_tasks');
   const pLoad = rt.api.loadScheduledTasks();
   // 用户确认删除 A：delete 完成后本地同步修剪 + 作废在途读。
+  // 竞态本体是「删除前在途的整表 list 戳记」vs. invalidateScheduledTaskReads
+  // 里的 token bump——谁后落谁说了算。deleteScheduledTask → runScheduledTaskAction
+  // （src/shared/bridge-shared-helpers.js:1078）同步调用 operation()，因此
+  // invoke("delete_scheduled_task")（同文件 :1145）在本行之前就已发出并被上面的
+  // stub（:42-45）直接 Promise.resolve({}) 兑现，无需再占 deferred。
   const pDelete = rt.api.deleteScheduledTask('task-a');
-  // delete invoke 排在 list 之后（deferred 按名占用）。
-  const dDelete = rt.defer('delete_scheduled_task');
-  dDelete.resolve({});
   await pDelete;
   assert.ok(
     !rt.state.scheduledTasks.some((task) => task.id === 'task-a'),

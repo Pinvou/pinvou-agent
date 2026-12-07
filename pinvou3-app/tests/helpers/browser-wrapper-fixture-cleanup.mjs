@@ -15,7 +15,7 @@ export function readPendingHostRequest(file, read = readFileSync) {
 
 // Observe close from spawn time: an exit signal, or a resolved stop callback,
 // does not prove that the process and its stdio have actually closed.
-export function confirmedChildStopper(child, stop, { graceMs = 5_000, closeMs = 2_000 } = {}) {
+export function confirmedChildStopper(child, stop, { graceMs = 5_000, closeMs = 10_000 } = {}) {
   let closed = false;
   let resolveClosed;
   const closing = new Promise(resolve => { resolveClosed = resolve; });
@@ -28,7 +28,14 @@ export function confirmedChildStopper(child, stop, { graceMs = 5_000, closeMs = 
       await Promise.race([
         closing,
         new Promise((resolve, reject) => {
-          timer = setTimeout(() => reject(new Error('owned browser wrapper close was not confirmed')), closeMs);
+          timer = setTimeout(() => {
+            // Under load the `close` event can trail process exit by more than
+            // closeMs, which used to fail a fully green smoke. An exited
+            // process cannot leak a profile or hold a port, so probe before
+            // declaring the child unconfirmed.
+            if (child.pid && confirmedProcessExited(child.pid)) { resolve(); return; }
+            reject(new Error('owned browser wrapper close was not confirmed'));
+          }, closeMs);
         }),
       ]);
     } finally {

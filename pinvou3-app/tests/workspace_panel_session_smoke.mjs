@@ -34,9 +34,9 @@ try {
     appType: 'mpa',
     logLevel: 'error',
     plugins: [react()],
-    // One-shot smoke page: file watching is never used and only ENOSPC-flakes
-    // server startup on hosts with low inotify limits.
-    server: { host: '127.0.0.1', port: 0, strictPort: false, watch: null },
+    // No server options here on purpose: tests/helpers/vite-fixture.mjs
+    // unconditionally overrides host, port, strictPort, hmr, ws and watch, so
+    // passing them would be dead, misleading config.
   });
   await vite.listen();
   const address = vite.httpServer.address();
@@ -137,9 +137,15 @@ try {
   if (browser) { try { await browser.close(); } catch (error) { teardownErrors.push(error); } }
   if (vite) { try { await vite.close(); } catch (error) { teardownErrors.push(error); } }
   try { fs.rmSync(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch (error) { teardownErrors.push(error); }
-  if (teardownErrors.length > 0 && process.exitCode !== 1) {
-    console.error('FAIL (fixture teardown):', teardownErrors[0]?.stack || teardownErrors[0]);
-    process.exitCode = 1;
+  if (teardownErrors.length > 0) {
+    // A teardown error must not replace the primary failure, but a leaked
+    // browser / vite directory must stay visible when one already exists.
+    if (process.exitCode === 1) {
+      console.error('WARN (fixture teardown):', teardownErrors[0]?.stack || teardownErrors[0]);
+    } else {
+      console.error('FAIL (fixture teardown):', teardownErrors[0]?.stack || teardownErrors[0]);
+      process.exitCode = 1;
+    }
   }
 }
 

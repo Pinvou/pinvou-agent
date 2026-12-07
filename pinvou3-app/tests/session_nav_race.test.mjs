@@ -560,6 +560,36 @@ test('a late background read must not roll a newer committed buffer back', async
     'the late read must not restore its older timeline either');
 });
 
+// 负向对照（round-941 review M2-3）：上面的「转前台必须放弃」是单向断言——
+// 把提交资格写成 `if (loadSeq !== buf.backgroundLoadSeq || true) return;`
+// （无条件拒绝一切后台读取）同样能通过。本腿锁定守卫的另一向：会话始终留在
+// 后台、批次序也仍是最新一次读取时，读取必须真的提交正文并置 loadedFromDisk。
+// 无条件拒绝会在这里变红，从而把「守卫」与「什么都拒绝」区分开。
+test('a background read that still owns the write credential must commit', async () => {
+  const rt = loadSessionsFeature();
+  rt.state.activeSessionId = 'local-a'; // 目标会话全程留在后台
+  rt.state.sessions = [{ id: 'bg-edit', message_count: 2 }];
+  const load = rt.defer('load_session');
+  const pending = rt.api.ensureSessionBufferLoaded('bg-edit');
+  load.resolve({ metadata: { id: 'bg-edit', message_count: 2 }, messages: [
+    { role: 'user', content: [{ type: 'text', text: '后台问题' }] },
+    { role: 'assistant', content: [{ type: 'text', text: '后台回答' }] },
+  ], transcript_revision: 'r1' });
+  const timeline = rt.defer('get_session_timeline');
+  await Promise.resolve();
+  timeline.resolve([{ turn_id: 't-bg', event: 'user_start', timestamp: 7, ts: '1970-01-01T00:00:07Z' }]);
+  await pending;
+  const buf = rt.sessionStates['bg-edit'];
+  assert.equal(buf.messages.length, 2,
+    'a read whose batch seq still matches and whose session never went foreground must commit its body');
+  assert.equal(buf.messages[0].content[0].text, '后台问题',
+    'the committed body is the snapshot this read fetched');
+  assert.equal(buf.turnTimeline.length, 1,
+    'the committed timeline is the one this read validated');
+  assert.equal(buf.loadedFromDisk, true,
+    'a committed read must mark the buffer disk-loaded');
+});
+
 test('a background read that lost the session to the foreground must not commit', async () => {
   const rt = loadSessionsFeature();
   rt.state.activeSessionId = 'local-a';
@@ -582,3 +612,32 @@ test('a background read that lost the session to the foreground must not commit'
   assert.equal(buf.loadedFromDisk, false,
     'the abandoned read must not mark the buffer disk-loaded either');
 });
+
+// ── web 镜像已知缺陷台账（round-941 review X4-6）───────────────────────────
+// 本文件只锁定 tauri lane（platform/tauri/bridge/sessions.js）。web 桥
+// （platform/web/bridge.js）是独立文本镜像，以下四处 hydration 缺陷在本树
+// 尚未修复，因此无法写成会红的断言——改成 test.todo 显式登记：缺陷修好或
+// 回退时这里会变成需要处理的待办，而不是继续静默。test.todo 不计入 pass/fail。
+// 修好后请把对应条目换成真正的 test(...)（并把本注释一并删掉）。
+
+// 缺陷 1：start=-1 哨兵丢弃缺失。tauri sessions.js:884 在 mergeHydratedChatItems
+// 里 `if (range && range.start < 0) return;`——轮次身份核验失败的保留条目直接
+// 丢弃，绝不追加到会话末尾；web bridge.js:2207-2258 的同名函数没有这一行。
+test.todo('web: mergeHydratedChatItems must drop start=-1 sentinel items (bridge.js:2207-2258 vs tauri sessions.js:884)');
+
+// 缺陷 2：loadedFromDisk 与 loadWorkingSetFrom 顺序颠倒。tauri sessions.js:1040-1041
+// 先 `sessionStates[id].loadedFromDisk = true;` 再 `loadWorkingSetFrom(...)`；web
+// bridge.js:2412-2415 反过来（先镜像、且中间还插了一次 state.messages 赋值），
+// 活动工作集会一直持有未确认标记——首载历史后立即中断时已确认序号记录不上。
+test.todo('web: slow-path rehydration must set loadedFromDisk before mirroring the working set (bridge.js:2412-2415 vs tauri sessions.js:1040-1041)');
+
+// 缺陷 3：缺少 backgroundLoadSeq 批次序守卫。tauri sessions.js:266,267,275,295,304,307
+// 取批次序并在新读取发起后放弃旧读取；web bridge.js:1336-1385 的
+// ensureSessionBufferLoaded 完全没有 backgroundLoadSeq，两次并发后台读取的
+// 旧快照可以回退缓存正文与时间线。
+test.todo('web: ensureSessionBufferLoaded must gate commits on a backgroundLoadSeq batch sequence (bridge.js:1336-1385 vs tauri sessions.js:266,267,275,295,304,307)');
+
+// 缺陷 4：缺少提交时刻的前台复核。web bridge.js:1336-1385 只在入口处
+// `if (sid === state.activeSessionId) return;`，辅助读取窗口内会话转入前台后
+// 仍会提交；tauri 在最后一次 await 之后复核 `sid === state.activeSessionId`。
+test.todo('web: ensureSessionBufferLoaded must re-check foreground ownership at commit time (bridge.js:1336-1385 vs tauri sessions.js:295,307)');

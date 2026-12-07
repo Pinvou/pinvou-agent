@@ -31,6 +31,9 @@ export function spawnNdjsonChild({
   let stderrBytes = 0;
   let lastStdoutAt = null;
   let malformedLines = 0;
+  // Kept (bounded excerpt only) so a dropped line is inspectable by a caller
+  // instead of vanishing; never holds protocol params or env.
+  const malformed = [];
   const state = { exited: false, closed: false };
   lifecycle.set(child, state);
   child.once('spawn', () => { spawnedAt = performance.now(); });
@@ -55,6 +58,28 @@ export function spawnNdjsonChild({
   const observerDelay = monitorEventLoopDelay({ resolution: 20 });
   observerDelay.enable();
   child.once('close', () => observerDelay.disable());
+  // A child that exits while a request is still pending can never answer it.
+  // Waiting out the full per-request deadline would report that as a timeout,
+  // which misattributes a dead child to a slow one. 'close' (not 'exit') is the
+  // right hook: stdout is fully drained by then, so a response written just
+  // before exit has already settled its request.
+  child.once('close', () => {
+    for (const id of [...pending.keys()]) {
+      const waiter = retire(id);
+      if (!waiter) continue;
+      const observation = diagnostic();
+      const error = new Error(
+        `ndjson child closed before answering request ${id}; child stderr: ${stderrOutput}; observation: ${JSON.stringify(observation)}`,
+      );
+      error.childDiagnostic = observation;
+      // A caller that started a request and then abandoned it without ever
+      // awaiting must not turn this new settle path into an unhandled
+      // rejection. Marking the promise handled does not hide anything from a
+      // caller that does await it — it still receives the rejection.
+      waiter.promise?.catch(() => {});
+      waiter.reject(error);
+    }
+  });
 
   // Remove a waiter and release everything it holds. Every settle path goes
   // through here so no timer or loop reference can outlive its request.
@@ -84,16 +109,23 @@ export function spawnNdjsonChild({
       try {
         message = JSON.parse(line);
       } catch (error) {
-        // A malformed line must surface through the pending requests'
-        // rejection path (with the driver's stderr/exit diagnostics) instead
-        // of escaping the data handler as an uncaught exception.
+        // Real mechanism: an unparseable line used to reach a bare
+        // JSON.parse inside this 'data' handler, so the SyntaxError escaped the
+        // handler and killed the process. This catch exists to keep that from
+        // happening — it is not a pre-existing rejection path.
+        //
+        // A non-JSON line carries no id, so it cannot be attributed to any one
+        // request. Rejecting every pending waiter would be wrong: the very next
+        // line may be the valid response for one of them (see the drain note
+        // below). So nothing is rejected here — the line is recorded, surfaced
+        // on stderr, and each pending request still settles on its own response
+        // or its own deadline.
         malformedLines++;
-        for (const waiter of pending.values()) {
-          clearTimeout(waiter.timeout);
-          waiter.release();
-          waiter.reject(new Error(`ndjson child wrote a non-JSON line: ${error.message}; line: ${line.slice(0, 200)}`));
-        }
-        pending.clear();
+        const excerpt = line.slice(0, 200);
+        malformed.push({ error: error.message, line: excerpt });
+        process.stderr.write(
+          `[ndjson-child-driver] dropped a non-JSON stdout line: ${error.message}; line: ${excerpt}\n`,
+        );
         // Keep draining: a valid response that arrived after the garbage line
         // in the same chunk must not wait for the child's next write.
         continue;
@@ -136,8 +168,10 @@ export function spawnNdjsonChild({
         reject(error);
       }, requestTimeoutMs);
       if (unrefTimeout) timeout.unref();
-      pending.set(id, { resolve, reject, timeout, release });
+      pending.set(id, { resolve, reject, timeout, release, promise: null });
     });
+    // Assigned after the executor returns: inside it `response` is still in TDZ.
+    pending.get(id).promise = response;
     send({ jsonrpc: '2.0', id, method, params });
     return { id, response };
   };
@@ -147,6 +181,7 @@ export function spawnNdjsonChild({
     responses,
     stderrText: () => stderrOutput,
     diagnostic,
+    droppedLines: () => malformed.map((entry) => ({ ...entry })),
     send,
     notify(method, params = {}) {
       send({ jsonrpc: '2.0', method, params });

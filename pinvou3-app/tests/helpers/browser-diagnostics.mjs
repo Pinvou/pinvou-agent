@@ -2,6 +2,19 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 const SECRET = String.raw`(?:Bearer\s+[^\s"'<>]+|(?:password|passwd|token|secret|authorization|cookie|api[_-]?key)\s*[:=]\s*["']?[^\s"'<>]+|(?:gh[pousr]_|github_pat_|sk-)[A-Za-z0-9_-]{12,}|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)`;
+// The JWT alternative is matched separately below: inside a global scan its
+// greedy segments made every "eyJ" start re-scan the whole remaining tail,
+// which is quadratic on a large console payload and cannot be bounded by the
+// capture deadline (a timer cannot interrupt synchronous regex work).
+const SECRET_KEYWORD = String.raw`(?:Bearer\s+[^\s"'<>]+|(?:password|passwd|token|secret|authorization|cookie|api[_-]?key)\s*[:=]\s*["']?[^\s"'<>]+|(?:gh[pousr]_|github_pat_|sk-)[A-Za-z0-9_-]{12,})`;
+const SECRET_KEYWORD_RE = new RegExp(SECRET_KEYWORD, 'gi');
+// One maximal token run per start position: with /g the scan resumes after the
+// consumed run, so the total work stays linear.
+const JWT_RUN = /eyJ[A-Za-z0-9_.-]+/g;
+const JWT_SHAPE = /^eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/;
+const redact = value => value
+  .replace(SECRET_KEYWORD_RE, '[redacted]')
+  .replace(JWT_RUN, run => (JWT_SHAPE.test(run) ? '[redacted]' : run));
 const PRIVATE_HOST = /^(?:10\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.|169\.254\.|\[?(?:f[cd][0-9a-f]{2}|fe[89ab][0-9a-f]):)/i;
 const LIMITS = Object.freeze({ browsers: 32, bytes: 768 * 1024, events: 128, pages: 3, dom: 96 * 1024, image: 256 * 1024, captureMs: 1500 });
 
@@ -11,14 +24,13 @@ export function diagnosticUrl(value) {
     if (!['http:', 'https:', 'ws:', 'wss:'].includes(url.protocol)) return `[${url.protocol.replace(':', '') || 'unknown'}]`;
     const host = PRIVATE_HOST.test(url.hostname) ? '[private-host]' : url.host;
     // Never persist URL credentials, query parameters or fragments.
-    return `${url.protocol}//${host}${url.pathname.replace(new RegExp(SECRET, 'gi'), '[redacted]')}`;
+    return `${url.protocol}//${host}${redact(url.pathname)}`;
   } catch { return '[unavailable-url]'; }
 }
 
 export function diagnosticText(value, limit = 1600) {
-  return String(value ?? '')
-    .replace(/(?:https?|wss?):\/\/[^\s"'<>]+/gi, (match) => diagnosticUrl(match))
-    .replace(new RegExp(SECRET, 'gi'), '[redacted]')
+  return redact(String(value ?? '')
+    .replace(/(?:https?|wss?):\/\/[^\s"'<>]+/gi, (match) => diagnosticUrl(match)))
     .slice(0, limit);
 }
 

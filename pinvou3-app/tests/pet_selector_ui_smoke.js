@@ -195,6 +195,8 @@ async function main() {
     userDataDir: profile,
   });
 
+  let primaryFailure = null;
+  let teardownFailure = null;
   try {
     const page = await browser.newPage();
     const pageErrors = [];
@@ -455,10 +457,25 @@ async function main() {
     }
 
     console.log('pet selector Chromium tests passed');
+  } catch (error) {
+    primaryFailure = error;
+    throw error;
   } finally {
-    await browser.close();
-    fs.rmSync(profile, { recursive: true, force: true });
+    // Teardown legs are independent: a rejecting browser.close() must not skip
+    // profile retirement (leaking the temp dir), and a teardown failure must
+    // not replace the assertion stack that actually failed.
+    const teardownErrors = [];
+    try { await browser.close(); } catch (error) { teardownErrors.push(error); }
+    try { fs.rmSync(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch (error) { teardownErrors.push(error); }
+    if (teardownErrors.length > 0) {
+      const detail = teardownErrors[0]?.stack || teardownErrors[0];
+      // Warn rather than mask when an assertion already failed; a teardown
+      // failure on an otherwise green run must still fail the smoke.
+      if (primaryFailure) console.error('WARN (fixture teardown):', detail);
+      else teardownFailure = new Error(`fixture teardown failed: ${detail}`);
+    }
   }
+  if (teardownFailure) throw teardownFailure;
 }
 
 // eslint-disable-next-line unicorn/prefer-top-level-await -- CommonJS script (no type:module): top-level await is unavailable; main().catch owns cleanup and the exit code

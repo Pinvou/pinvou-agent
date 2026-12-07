@@ -93,12 +93,16 @@ for (const lane of ['tauriMonitor', 'web']) {
       for (const health of ['verified', 'unverified', 'auth_failed', undefined]) {
         const state = { settings: {}, tokens: {}, monitor: null, monitorError: null };
         const inFlight = { value: false };
+        // 只断言「跑完之后守卫是 false」区分不了三种坏法：守卫根本没被置位、
+        // 重置被挪出 finally、或者早退没了。所以这里同时采样 invoke 期间的守卫值。
+        let guardDuringInvoke = null;
         const poller = bridgeWindow.PinvouBridgeShared.create(lane, {
           state,
           sessionStates: {},
-          invoke: async () => ({
-            vllm: { target_kind: kind, status, health_status: health, metrics_applicable: false },
-          }),
+          invoke: async () => {
+            guardDuringInvoke = inFlight.value;
+            return { vllm: { target_kind: kind, status, health_status: health, metrics_applicable: false } };
+          },
           notify() {},
           bt: (key) => key,
           monitorBaseline: { value: null },
@@ -107,9 +111,11 @@ for (const lane of ['tauriMonitor', 'web']) {
           gpuUtilHistory: { value: [] },
           monitorPollInFlight: inFlight,
         });
-        await poller.pollMonitor();
         const label = `${lane}: ${kind}/${status}/${health}`;
+        assert.equal(inFlight.value, false, `${label}: guard starts released`);
+        await poller.pollMonitor();
         assert.equal(state.monitorError, null, `${label}: shared poller succeeds`);
+        assert.equal(guardDuringInvoke, true, `${label}: the in-flight guard must be set before the invoke`);
         assert.equal(inFlight.value, false, `${label}: in-flight guard resets`);
         assert.equal(
           state.monitor._fmt.vllmOnline,
@@ -120,6 +126,61 @@ for (const lane of ['tauriMonitor', 'web']) {
         );
       }
     }
+  }
+}
+
+// 上面那圈矩阵只覆盖成功路径，且只看得到「跑完之后守卫是 false」。下面两条补上
+// 它区分不了的两件事：守卫必须真的拦住重入（置位缺失或早退缺失时第二轮会再发
+// 一次 invoke），以及失败路径也必须复位（重置一旦被挪出 finally，首轮失败后守卫
+// 会永久闩死，live dot 冻结）。
+for (const lane of ['tauriMonitor', 'web']) {
+  const makePoller = (inFlight, invoke) => bridgeWindow.PinvouBridgeShared.create(lane, {
+    state: { settings: {}, tokens: {}, monitor: null, monitorError: null },
+    sessionStates: {},
+    invoke,
+    notify() {},
+    bt: (key) => key,
+    monitorBaseline: { value: null },
+    clearMonitorBaseline() {},
+    monitorIntervalId: { value: null },
+    gpuUtilHistory: { value: [] },
+    monitorPollInFlight: inFlight,
+  });
+
+  {
+    const inFlight = { value: false };
+    let invocations = 0;
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    const poller = makePoller(inFlight, async () => {
+      invocations += 1;
+      await gate;
+      return { vllm: { target_kind: 'local', status: 'ready', health_status: 'verified', metrics_applicable: false } };
+    });
+    const first = poller.pollMonitor();
+    assert.equal(invocations, 1, `${lane}: the first poll must issue the invoke`);
+    assert.equal(inFlight.value, true, `${lane}: the guard must be held while the poll is in flight`);
+    const second = poller.pollMonitor();
+    assert.equal(invocations, 1, `${lane}: a poll started while one is in flight must early-return without invoking`);
+    release();
+    await Promise.all([first, second]);
+    assert.equal(inFlight.value, false, `${lane}: the guard must release after the in-flight poll settles`);
+  }
+
+  {
+    const inFlight = { value: false };
+    let guardDuringInvoke = null;
+    const poller = makePoller(inFlight, async () => {
+      guardDuringInvoke = inFlight.value;
+      throw new Error('monitor snapshot unavailable');
+    });
+    await poller.pollMonitor();
+    assert.equal(guardDuringInvoke, true, `${lane}: the failed poll must still take the in-flight guard`);
+    assert.equal(
+      inFlight.value,
+      false,
+      `${lane}: a failed poll must reset the guard, so the reset must live in finally`,
+    );
   }
 }
 

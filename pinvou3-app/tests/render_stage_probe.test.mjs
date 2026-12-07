@@ -57,6 +57,11 @@ function harness({ stallRecorded = true, visibility = 'visible', record, clock =
   let rafSeq = 0;
   const cancelled = new Set();
   let clockMs = nowMs;
+  // 探针 now() 的调用计数（白盒）：finalize 在诊断可用性守卫**之后**才
+  // `const t = now();` 记账节流窗口，守卫早退则不消耗这次调用。这是本文件
+  // 唯一能区分「守卫在」与「守卫被删（TypeError 被 try/catch 吞掉）」的可观察
+  // 面——公开行为上两者完全一致（见下方诊断不可用用例的注释）。
+  let nowCalls = 0;
   const window = {
     requestAnimationFrame: fn => { const handle = ++rafSeq; rafByHandle.set(handle, fn); return handle; },
     cancelAnimationFrame: handle => { cancelled.add(handle); rafByHandle.delete(handle); },
@@ -74,15 +79,16 @@ function harness({ stallRecorded = true, visibility = 'visible', record, clock =
   const sandbox = { window, document, Event: class { constructor(type) { this.type = type; } } };
   if (clock === 'date') {
     // 只给 Date 桩、不给 performance：强制 now() 走回退分支。
-    sandbox.Date = { now: () => clockMs };
+    sandbox.Date = { now: () => { nowCalls += 1; return clockMs; } };
   } else {
-    sandbox.performance = { now: () => clockMs };
+    sandbox.performance = { now: () => { nowCalls += 1; return clockMs; } };
   }
   vm.createContext(sandbox);
   vm.runInContext(buildSeamSource(), sandbox, { filename: 'render-stage-probe.js' });
   return {
     probe: window.RenderStageProbe,
     recorded, cancelled, window, document: sandbox.document,
+    nowCalls: () => nowCalls,
     clock: {
       now: () => clockMs,
       advance(ms) { clockMs += ms; return clockMs; },
@@ -155,14 +161,126 @@ test('环形缓冲有界', () => {
   assert.ok(h.probe.snapshot().length <= 64, '环形缓冲不得超过 64 条');
 });
 
-test('诊断模块不可用时探针不抛错', () => {
+test('诊断模块不可用时探针不抛错、条目照常收尾，且在可用性守卫处早退', () => {
+  // 2026-12-07 评审 M3-F7 / C4-2：原用例只断言 `recorded.length === 0`——而
+  // stallRecorded:false 时 harness 根本没装 record 桩，recorded 永远不会被写，
+  // 该断言恒真；「不抛错」又由 render-stage-probe.js:129-135 的 try/catch 保证。
+  // 结果：把 :123 的可用性守卫整行删掉，30/30 照样全绿（undefined.record 抛的
+  // TypeError 被 catch 吞掉）。用例名承诺的保护它一条都没验。
+  //
+  // 公开行为上守卫与 try/catch 确实冗余（两者都不记、不抛），所以这里补的是
+  // (a) 真正会被观察到的结果：条目收尾、快照保留段值；以及
+  // (b) 白盒断言：守卫必须在节流记账（`const t = now()`）之前早退。守卫被删
+  //     时 finalize 会多走一次 now()，本断言变红。
+  //
+  // 白盒断言用**自校准**形式：同一序列在「诊断缺席」与「诊断可用」两个
+  // harness 上各跑一遍，缺席那次必须恰好少一次 now()——差的正是 finalize 里
+  // 节流记账的 `const t = now()`。用差值而不是绝对次数，markDispatched /
+  // markFrame 将来增减 now() 调用也不会让本断言误报。
+  const absent = harness({ stallRecorded: false });
+  const present = harness();
+  let entry = null;
+  for (const h of [absent, present]) {
+    h.probe.begin('s6');
+    const live = h.probe._liveEntry('s6');
+    live.t_recv -= 500;
+    if (h === absent) entry = live;   // finalize 后 _liveEntry 返回 null，先留住引用
+  }
+  const absentBefore = absent.nowCalls();
+  const presentBefore = present.nowCalls();
+  for (const h of [absent, present]) {
+    h.probe.markDispatched('s6');
+    flushFrames(h);
+  }
+  assert.equal(absent.recorded.length, 0, '诊断不可用：无处可记');
+  assert.equal(present.recorded.length, 1, '对照组：诊断可用时这条 stall 照常上报');
+  assert.equal(entry.finalized, true, '条目仍须收尾');
+  const snap = absent.probe.snapshot();
+  assert.equal(snap[snap.length - 1].recv_to_dispatch_ms, 500,
+    '收尾后段值仍留在快照里（诊断不可用只影响上报，不影响本地段量）');
+  assert.equal(
+    present.nowCalls() - presentBefore,
+    (absent.nowCalls() - absentBefore) + 1,
+    '诊断缺席时 finalize 必须早退于节流记账：少掉的那一次 now() 就是守卫拦下的',
+  );
+});
+
+test('诊断模块缺席是不记录的原因：同一 stall 装上诊断后必须记录', () => {
+  // M3-F7 的对照腿：证明上面的 0 条记录确实由「诊断模块不可用」导致，而不是
+  // 这条 stall 本来就不该上报（否则上一条用例的 0 条记录同样可以是别的理由）。
   const h = harness({ stallRecorded: false });
-  h.probe.begin('s6');
-  const entry = h.probe._liveEntry('s6');
-  entry.t_recv -= 500;
-  h.probe.markDispatched('s6');
-  flushFrames(h);
-  assert.equal(h.recorded.length, 0);
+  makeStall(h, 's6b');
+  assert.equal(h.recorded.length, 0, '诊断缺席时不记录');
+  const recorded = [];
+  h.window.PinvouAuthoritySyncDiagnostics = { record: (event, details) => recorded.push({ event, details }) };
+  makeStall(h, 's6b');
+  assert.equal(recorded.length, 1, '同一条 stall 在诊断可用时必须上报');
+  assert.equal(recorded[0].event, 'render_stage_stall');
+});
+
+// ── 2026-12-07 评审 M3-F3：markScheduled 整段此前零行为覆盖 ──
+// 把 render-stage-probe.js:235-238 的 markScheduled 整个函数体换成 no-op，30/30
+// 仍全绿：t_sched 只被 :268 当作派发新鲜度参考点（freshRef）消费，而唯一碰过它
+// 的用例是在 null 上做 `entry.t_sched -= 60000`——null 强制转成 -60000，同样
+// 触发 5s 上界，于是「markScheduled 到底有没有跑过」在该用例里不可区分。
+// 调度阶段一旦静默停章，后台条目的新鲜度参考点就从 t_sched 退化成 t_recv，
+// 哪些条目被判陈旧随之改变——诊断质量回归且零信号。
+
+test('markScheduled 盖章 t_sched，且首章有效', () => {
+  const h = harness();
+  h.probe.begin('sch1');
+  const entry = h.probe._liveEntry('sch1');
+  assert.equal(entry.t_sched, null, 'begin 不得预先盖章 t_sched');
+  const tRecv = entry.t_recv;
+  h.clock.advance(40);
+  h.probe.markScheduled('sch1');
+  assert.notEqual(entry.t_sched, null, 'markScheduled 必须盖上调度时刻');
+  assert.equal(entry.t_sched, h.clock.now(), 't_sched 必须是当前时钟');
+  assert.ok(entry.t_sched > tRecv, 't_sched 必须落在 t_recv 之后');
+  // 首章有效：重复调用（合并帧被重新排上）不得覆盖已有调度章。
+  const first = entry.t_sched;
+  h.clock.advance(40);
+  h.probe.markScheduled('sch1');
+  assert.equal(entry.t_sched, first, 't_sched 首章有效');
+  // 未知会话是 no-op，不得抛错。
+  h.probe.markScheduled('no-such-session');
+});
+
+test('t_sched 兼作派发新鲜度参考点：新鲜的调度章让陈旧接收时刻的条目仍可盖章', () => {
+  // 这一腿钉住 markScheduled 的**下游用途**：:268 的 freshRef 取 t_sched（缺失时
+  // 才退回 t_recv）。若 markScheduled 不再盖章，freshRef 退化为 t_recv，下面这条
+  // 「接收时刻已超 5s 上界、但调度章新鲜」的条目会被误判陈旧而静默收尾。
+  const h = harness();
+  h.probe.begin('sch2');
+  const entry = h.probe._liveEntry('sch2');
+  entry.t_recv -= 60000;              // 接收时刻拨回一分钟前（远超 5s 上界）
+  h.probe.markScheduled('sch2');      // 但调度章是新鲜的
+  assert.notEqual(entry.t_sched, null);
+  h.probe.markDispatched('sch2');
+  assert.notEqual(entry.t_dispatch, null,
+    '新鲜的调度章必须让陈旧接收时刻的条目仍能盖章（freshRef 取 t_sched）');
+});
+
+// ── 2026-12-07 评审 M3-F6 / C4-3：finalize 的隐藏豁免此前零覆盖 ──
+// 把 :103-108 的 `document.visibilityState === "hidden" && !entry.transitionFinalized`
+// 整块换成 false，30/30 全绿：隐藏期起源的条目已被 :114 的 hiddenOrigin 否决，
+// 而经 visibilitychange 转变收尾的条目带 transitionFinalized、本就绕过该豁免。
+// 唯一能区分的场景——**可见期起源、却在没有收到 visibilitychange 的情况下落进
+// 隐藏窗口**——原先没有任何用例。下面构造这个形状。
+
+test('可见期起源的条目在未收到 visibilitychange 的隐藏窗口内不上报（隐藏豁免腿）', () => {
+  const h = harness();
+  h.probe.begin('ex1');
+  const entry = h.probe._liveEntry('ex1');
+  assert.equal(entry.hiddenOrigin, false, '该条目必须可见期起源（否则会被 hiddenOrigin 提前否决）');
+  entry.t_recv -= 500;                // recv→dispatch 超阈值
+  // 窗口转为隐藏但**不派发** visibilitychange（事件在途/被合并掉）：
+  // 此时没有 transitionFinalized，隐藏豁免是唯一的拦截者。
+  h.document.visibilityState = 'hidden';
+  h.probe.markDispatched('ex1');      // 隐藏臂：t_frame = t_dispatch，当场 finalize
+  assert.equal(entry.finalized, true, '隐藏臂当场收尾');
+  assert.equal(h.recorded.length, 0,
+    '隐藏窗口内的时差不可信：未收到 visibilitychange 时也不得上报');
 });
 
 // ---- 2026-10-21 评审 P2 三条：隐藏窗口误报 / 上报节流 / rAF 句柄取消 ----

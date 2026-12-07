@@ -47,6 +47,19 @@ for (const [name, state] of [
   });
 }
 
+test('a rejected launch retires its private profile exactly once', async () => {
+  const scope = new FixtureScope();
+  const calls = { launch: 0, remove: 0 };
+  const primary = new Error('controlled launch rejection');
+  await assert.rejects(launchBrowser(async () => { calls.launch += 1; throw primary; }, {}, {
+    scope,
+    createDirectory: () => ({ path: 'synthetic-private-profile', remove: () => { calls.remove += 1; } }),
+  }), error => error === primary);
+  assert.deepEqual(calls, { launch: 1, remove: 1 });
+  await scope.close();
+  assert.deepEqual(calls, { launch: 1, remove: 1 });
+});
+
 test('an exited child still waits for its owned close observation and repeated cleanup is idempotent', async () => {
   const value = await fixture({ exitCode: 0 });
   const closing = value.browser.close();

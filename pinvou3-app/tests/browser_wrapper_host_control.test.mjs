@@ -1,3 +1,12 @@
+// FIXTURE SELF-TESTS — these legs provide NO product protection.
+//
+// Every leg here exercises tests/helpers/browser-wrapper-host-fixture.mjs and the fixture-scope teardown scaffolding only. No production module
+// (src-tauri/resources/common/bundle/mcp-servers/browser-wrapper.mjs or
+// browser-wrapper-protocol.mjs) is imported, read or spawned, so no regression
+// in the wrapper can turn any of them red. They must not be counted as wrapper
+// coverage; the wrapper-level guarantees live in
+// browser_wrapper_host_core_lifecycle.test.mjs (cross-platform) and
+// browser_wrapper_windows_lifecycle.test.mjs (win32-gated). The wrapper-level versions of these mechanics are win32-gated in browser_wrapper_windows_lifecycle.test.mjs.
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
