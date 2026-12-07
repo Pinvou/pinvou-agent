@@ -4661,7 +4661,8 @@ mod submit_gate_bound_tests {
 mod checked_steer_tests {
     use super::*;
     use deepseek_tui::config::Config;
-    use deepseek_tui::core::engine::{Engine, EngineConfig, SteerWithdrawal};
+    use deepseek_tui::core::engine::{CancelMode, Engine, EngineConfig, SteerWithdrawal};
+    use deepseek_tui::core::events::TurnOutcomeStatus;
     use deepseek_tui::core::model_client::ModelClient;
     use deepseek_tui::models::{MessageRequest, MessageResponse, StreamEvent};
     use deepseek_tui::route_runtime::resolve_runtime_route;
@@ -4708,7 +4709,7 @@ mod checked_steer_tests {
     }
 
     #[test]
-    fn checked_steer_rejects_an_old_generation_and_retires_live_input() {
+    fn host_successor_retires_checked_steer_and_preserves_unchecked_input() {
         crate::platform::test_support::with_temp_home("checked-steer", || {
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -4759,16 +4760,23 @@ mod checked_steer_tests {
                     let previous = engine.turn_lifecycle.reserve().unwrap();
                     let previous_generation = previous.turn_generation().unwrap();
                     drop(previous);
+                    assert_eq!(
+                        engine
+                            .try_steer_for_turn(previous_generation, "Idle input".into())
+                            .unwrap_err()
+                            .to_string(),
+                        "steer target changed"
+                    );
                     let route = resolve_runtime_route(
                         &api_config,
                         api_config.api_provider(),
                         Some(model.model()),
                     )
                     .unwrap();
-                    let op = Op::SendMessage {
-                        content: "Start the test".into(),
+                    let message = |content: &str| Op::SendMessage {
+                        content: content.into(),
                         mode: AppMode::Plan,
-                        route: Box::new(route),
+                        route: Box::new(route.clone()),
                         compaction: Box::default(),
                         goal_objective: None,
                         goal_token_budget: None,
@@ -4790,7 +4798,10 @@ mod checked_steer_tests {
                         submission_id: None,
                     };
                     let reservation = engine.turn_lifecycle.reserve().unwrap();
-                    engine.send_reserved_turn_op(op, reservation).await.unwrap();
+                    engine
+                        .send_reserved_turn_op(message("Start the test"), reservation)
+                        .await
+                        .unwrap();
                     tokio::time::timeout(Duration::from_secs(10), model.entered.notified())
                         .await
                         .expect("the real engine must be inside the fixture model");
@@ -4803,15 +4814,15 @@ mod checked_steer_tests {
                             .to_string(),
                         "steer target changed"
                     );
-                    let id = engine
+                    let checked = engine
                         .try_steer_for_turn(generation, "Checked input".into())
                         .unwrap();
                     assert_eq!(
                         engine.checked_steer_ids.lock().as_slice(),
-                        std::slice::from_ref(&id)
+                        std::slice::from_ref(&checked)
                     );
-                    engine.retire_checked_steers();
-                    assert!(engine.checked_steer_ids.lock().is_empty());
+                    let unchecked = engine.handle.steer("Unchecked input").await.unwrap();
+                    engine.cancel_current_with_mode(CancelMode::InterruptKeepInbox);
                     model.resume.notify_one();
 
                     let mut events = engine.handle.rx_event.write().await;
@@ -4822,18 +4833,66 @@ mod checked_steer_tests {
                                 .await
                                 .expect("engine event stream remains live")
                             {
-                                Event::SteerDropped { steer_id } if steer_id == id => break,
-                                Event::SteerCommitted { steer_id } if steer_id == id => {
-                                    panic!("a withdrawn steer was committed");
+                                Event::TurnComplete { status, .. } => {
+                                    assert_eq!(status, TurnOutcomeStatus::Interrupted);
+                                    break;
+                                }
+                                Event::SteerCommitted { steer_id }
+                                | Event::SteerDropped { steer_id }
+                                    if steer_id == checked || steer_id == unchecked =>
+                                {
+                                    panic!(
+                                        "interrupt must preserve both inputs until the next turn"
+                                    );
                                 }
                                 _ => {}
                             }
                         }
                     })
                     .await
-                    .expect("the foundation must drop the checked steer before shutdown");
+                    .expect("the original turn must finish after interrupt");
+                    engine.turn_lifecycle.finish_once(|| {}).unwrap();
+
+                    let successor = engine.turn_lifecycle.reserve().unwrap();
+                    engine
+                        .send_reserved_turn_op(message("Start the successor"), successor)
+                        .await
+                        .unwrap();
+                    assert!(engine.checked_steer_ids.lock().is_empty());
+                    tokio::time::timeout(Duration::from_secs(10), model.entered.notified())
+                        .await
+                        .expect("the successor must enter the model");
+                    model.resume.notify_one();
+
+                    tokio::time::timeout(Duration::from_secs(10), async {
+                        let mut checked_dropped = false;
+                        let mut unchecked_committed = false;
+                        while !checked_dropped || !unchecked_committed {
+                            match events
+                                .recv()
+                                .await
+                                .expect("engine event stream remains live")
+                            {
+                                Event::SteerDropped { steer_id } if steer_id == checked => {
+                                    checked_dropped = true;
+                                }
+                                Event::SteerCommitted { steer_id } if steer_id == unchecked => {
+                                    unchecked_committed = true;
+                                }
+                                Event::SteerCommitted { steer_id } if steer_id == checked => {
+                                    panic!("the checked steer committed in a successor turn");
+                                }
+                                Event::SteerDropped { steer_id } if steer_id == unchecked => {
+                                    panic!("the explicit interrupt must keep unchecked input");
+                                }
+                                _ => {}
+                            }
+                        }
+                    })
+                    .await
+                    .expect("the successor must settle both steers");
                     assert_eq!(
-                        engine.handle.withdraw_steer(&id),
+                        engine.handle.withdraw_steer(&checked),
                         SteerWithdrawal::NotPending
                     );
                     task.abort();
