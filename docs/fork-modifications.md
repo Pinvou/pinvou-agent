@@ -114,7 +114,9 @@
 - 既有作者本地 Windows 验证：`cargo test -p codewhale-tui --lib --locked sandbox::tests -- --test-threads=1` 通过 23 项（19 项 `sandbox::tests::*` + 4 项 `repl::sandbox::tests::*`；Linux 因 cfg 差异选择 26 项）。两个显式工具测试分别用系统 Python 3.14 和捆绑 Python 3.13.14 通过（共四次），另一个 Git Bash 环境探测通过一次。此前恢复原构造器时，两个工具测试在两种解释器下均失败，表现为 Python 中文乱码而 PowerShell 中文正常。格式、架构和快速指纹检查通过。这些是既有作者证据，不代表后续文档修订重新执行了原生测试。
 - 父仓 Windows regression 步骤新增执行默认值合并、shell 默认值接线及大小写覆盖三个确定性筛选器；每个筛选器都要求至少执行一项测试。`91e262ba2`（父仓提交，公开对象库不可解析，以下游 Actions run 为据）的远端 [Windows regression job](https://github.com/Pinvou/pinvou-agent/actions/runs/39761405525/job/119767350755) 已实际执行并通过这三个筛选器；该证据对应这个旧头及不变的底座，不代替后续提交的 CI。两个需 Python 的显式测试仍为作者本地证据。`pinvou3-clean` CI 仅 Ubuntu，不运行 Windows 限定回归。Linux 上的 `windows_shell_default_env_forces_python_pipe_stdio_utf8` 只验证 helper 返回值，不验证构造器接线；Windows 大小写覆盖逻辑也需原生 Windows 回归。上游 codewhale-hq/Codewhale#7041 是未来上游 Windows CI 的贡献路径，不证明该 CI 已执行。未验证客户设备、PowerShell 7 或安装包发布。
 
-## 0. 当前状态（2026-12-08）
+## 0. 当前状态（2026-12-11）
+
+> 本轮收口（评审 P2 确认，r17 复核仍立）：`verify-public-submodule` 是失败关闭门——gitlink 必须等于公开维护分支头；审计分支头（`1668e914f`）在 CodeWhale#154 上游合并前不可作为父仓钉面。本 PR 因此按既有过渡规则跟随公开维护头为子仓钉面（本波 rebase 时该头为 `44142616a`，即 #926 对齐后的公共面，含晚到用量持久化修复；本节下方的历史快照节按其各自时点原样保留），子仓侧限制审计随上游 #154 合并后在后续消费批进入；父仓侧限制改动（本节及 §3 的父仓登记）不受影响。本 PR 随后的父仓钉同步提交按同一规则把该头跟随至 rebase 时点的公开维护头 `cf38ab2c8`（见下）。
 
 - 当前公开维护头与父仓 gitlink：`8f6cdac70f52ca1f918f311bc4996dd05cdc8f93`（2026-12-11）。在 2026-12-10 头 `75b08f7e4` 上消费 3 个带 DCO 签署的公开维护提交（[CodeWhale #205](https://github.com/Pinvou/CodeWhale/pull/205)，把上游已发布的 serde_json 1.0.157 回移到 fork 根 lockfile；[#207](https://github.com/Pinvou/CodeWhale/pull/207)，Windows 凭据目录在 AV 瞬态锁下的打开重试；[#206](https://github.com/Pinvou/CodeWhale/pull/206)，Windows 凭据目录 DACL 重开并以核验属主为前提再施加保护 ACL）；早前批次仍为其祖先。父仓只消费已公开提交，不推进维护分支、不移动标签。
 - 实测历史：上游 v0.9.12 `dcd4c200f` 之上 145 个提交，r1 `1fafee7e2` 之上 130 个；142 个带 DCO sign-off。未签名的提交仍为 [Pinvou/CodeWhale#107](https://github.com/Pinvou/CodeWhale/pull/107) `f27672935`、[Pinvou/CodeWhale#116](https://github.com/Pinvou/CodeWhale/pull/116) `e9a7f48da1` 与 [Pinvou/CodeWhale#157](https://github.com/Pinvou/CodeWhale/pull/157) `687358f7e`（CodeWhale 仓 squash 合入未携带签署；父仓侧跟进提交带签署），2026-11-24 批的 21 个提交、2026-11-28 批的 7 个提交、2026-12-06 批的 6 个提交、2026-12-08 的兼容修复提交、2026-12-10 批的 7 个提交与 2026-12-11 的消费提交全部带签署，未签名集合不变；未签集合已不能由历史上两个提交所概括。保留已发布历史，不改写维护分支。
@@ -142,6 +144,13 @@
 - guard 同步：登记头 `cf38ab2c8`→`75b08f7e4`、提交数 135→142（r1 之上 120→127）、sign-off 132→139、未签名集合不变（#107/#116/#157）；实测 drift 588 files +154859/−55040（净 +99819）→ 633 files +184528/−51244（净 +133284）；`forkguard_*` 行为名 388→388（[#154](https://github.com/Pinvou/CodeWhale/pull/154) 将 64 KiB 边界钉原位翻转为 256 KiB）；guard `EXPECTED_HEAD`/`EXPECTED_COMMITS`、两份 fork-policy 与两份修改清单、MCP schema 契约的钉定 gitlink、THIRD_PARTY_NOTICES 与两处文档 gitlink 叙事链同步翻转。
 - MCP 契约镜像随 [#176](https://github.com/Pinvou/CodeWhale/pull/176) 和解：`strip_mfjs_advisory_keywords` 的引擎剥离集缩为注解三元组（title/$comment/$id），inclusive bounds 改为 fail-closed（`kimi_parameters_rejects_bounds_instead_of_stripping_real_constraints`）；`scripts/mcp-server-contract-smoke.py` 的 advisory 集同步缩为 3、契约测试的 bounds fixture 翻成 fail-closed 红钉并补 2026-12-10 对齐注记；捆绑 server schema 零触雷。
 - 父仓同批附带（依赖收口，属 cargo-deny 硬门首次扫到 fork 侧依赖树的暴露）：`p521` 0.14.0→0.14.1（RustCrypto elliptic-curves#2010，P-521 长 prehash 确定性 nonce 复用；经 `age` 0.13→`hpke` 0.15 传入，单锁 3 行补丁级升级，fork 侧跟进留 follow-up）。
+
+## 0. 历史快照（2026-11-16，已被上方 2026-11-28 节取代）
+
+- 维护候选头与父仓 gitlink：`42a4a9833fe3fcf178fc290bca2844f931137eae`（2026-11-16，#154 round-7 修复波后；census 151）；公开维护分支 `pinvou3-clean` 仍在 `687358f7e`；#154 快进合并后分支先行越过该钉（引用时为 `19d8d12e4`，或其已签名后继），父仓以跟进 roll 至实时头随之追平（追平前公开门禁保持红色）。#123 已合入为 `e5a8af221`，#124 为 `449edbf0b`，#129 为 `4e560354c`，#131 为 `e2a0e14fd`，#133 为 `4e75c6a07`，#134 为 `8a4719fd4`，#135 为 `11cba403d`；#136 为 `37be2844f`，#142 为 `78804c83e`，#148 为 `5f15cce57`，#150 为 `e972a9a05`，#152 为 `6f7a3a748`，#156 为 `8e8d52fdb`，#157 为 `687358f7e`，限制审计 #154 为 `42a4a9833`（squash `841fe98f` + 评审修复波 r1–r7，已 rebase 到 `pinvou3-clean` `687358f7e` 之上）。本轮维护分支以限制审计分支的 rebase 跟进（见 §3 表首行），父仓 gitlink 随之跟随。
+- 实测历史：上游 v0.9.12 `dcd4c200f` 之上 151 个提交，r1 `1fafee7e2` 之上 136 个；148 个带 DCO sign-off。未签名的提交为 #107 `f27672935`、#116 `e9a7f48da1` 与 #157 `687358f7e`（CodeWhale 仓 squash 合入未携带签署；父仓侧跟进提交带签署；限制审计 #154 的 51 个提交全部带签署），不能声称未签名集合有界于历史两项。保留已发布历史，不改写维护分支。
+- 不可变 tag `pinvou-v0.9.12-r3` 仍在 `61cb769be5b33abc64f64da4272f5b39a8b6c1fd`；r1 仍在 `1fafee7e26b60a59457a43bce50c63aa2ad9dbaf`。公开门禁仍要求 gitlink 等于维护头并验证 r3 标签，未放宽任何条件。
+- 实测 drift：577 files, +125293/-50424，净增 74869；301 个独立 `forkguard_*` 行为名（登记下限仍为 64）。原生 Windows 证据仅适用于原记录的执行提交，不扩展为本次集成树已执行；当前父仓 CI 和最终集成树审核仍须独立确认。
 
 ### 2026-12-06 公开维护头对齐（2026-12-06 批次 6 提交，`44142616`→`fc93cfb9`，含其后 2026-12-08 兼容修复 `cf38ab2c8`；来源 PR [pinvou-agent#959](https://github.com/Pinvou/pinvou-agent/pull/959)）
 
