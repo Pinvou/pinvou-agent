@@ -4198,7 +4198,9 @@ const ToolWelcomeCard = ({ toolId, t, onSend }) => {
                 {queued.map((q, index) => (
                   <div key={q.id}
                     className={`flex items-center gap-2 px-3 py-2 text-[12px] text-[#444746] dark:text-[#C4C7C5] ${index > 0 ? 'border-t border-black/[0.06] dark:border-white/10' : ''}`}>
-                    <span className="opacity-60 shrink-0">{t.queuedTag}</span>
+                    <span className={q.modeChanged ? "shrink-0 text-amber-800 dark:text-amber-300" : "opacity-60 shrink-0"}>
+                      {q.modeChanged ? t.queuedModeChanged : t.queuedTag}
+                    </span>
                     {queuedEdit && queuedEdit.id === q.id ? (
                       <textarea
                         data-testid={`queued-message-edit-${q.id}`}

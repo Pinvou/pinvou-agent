@@ -274,11 +274,7 @@
     // (pinvouSummonTicket,见 summonPinvou)只入账不写 UI(r3 审 m-minor:否则
     // 新会话里品/悟最长被静默吞 180s)。旧 settle 的 finally 命中同令牌时再赋
     // false 也幂等。
-    // 注意:本函数不止切 session 时跑——runSyncOnSession 后台同步(定时任务/记忆
-    // 运行等)也会借它临时换缓冲,守卫随之被放,等于"在途也允许再召唤"。后果只是
-    // 已接受的两次并发付费调用(dismiss 同代价);序号门保证无泄漏、无错窗注入
-    // (r4 审 m6 核过)。若要收紧成严格 session-switch 语义,在切走时 bump
-    // pinvouSummonTicket 即可让旧 settle 永不匹配。
+    // Temporary background projection saves and restores the visible review.
     state.pinvouSummoning = false;
     state.turnDirtyArtifacts = []; // turn 临时态,切 session 清空,别串到新 session
     state.turnPresentedArtifacts = [];
@@ -4533,10 +4529,44 @@
     notify();
   }
 
+  function isModeRejection(error) {
+    return error === "session_mode_changed" || error?.message === "session_mode_changed";
+  }
+
   // web+tauriInteraction 共享
   async function planStuckReplan(itemId) {
-    patchItemById(itemId, { resolved: true, statusLabel: bt("replanRequested") }); notify();
-    await sendMessage(bt("planStuckReplanPrompt"));
+    const sid = state.activeSessionId;
+    const item = state.chatItems.find(card => card.id === itemId);
+    if (!sid || !item || item.resolved) return;
+    const requested = bt("replanRequested");
+    const previousStatus = item.statusLabel;
+    // Hydration copies presentation cards and may assign a new row id.
+    // The private symbol survives that copy without entering published state.
+    const attempt = Symbol("replan");
+    item[attempt] = true;
+    patchItemById(itemId, { resolved: true, statusLabel: requested });
+    notify();
+    let declined = false;
+    try {
+      const result = state.activeSessionId === sid && await sendMessage(
+        bt("planStuckReplanPrompt"), undefined, undefined, undefined, { restoreToDraft: false },
+      );
+      declined = result === false;
+    } catch (error) {
+      if (!isModeRejection(error)) throw error;
+      declined = true;
+    } finally {
+      const cards = state.activeSessionId === sid ? state.chatItems : sessionStates.value[sid]?.chatItems;
+      const current = cards?.find(card => card[attempt]);
+      if (current) {
+        delete current[attempt];
+        if (declined && current.resolved && current.statusLabel === requested) {
+          Object.assign(current, { resolved: false, statusLabel: previousStatus });
+          notify();
+        }
+      }
+      delete item[attempt];
+    }
   }
 
   // web+tauriInteraction 共享
@@ -5391,23 +5421,43 @@
   // web+tauriChat 共享（FE14 wave 4）
   // §2 按勾选裁决:resolution 已由前端写回 review 对象(引用→sidecar),这里持久化 +
   // 把勾「让AI改」的条目走 B1 发定向修订指令(只改对应段落、禁全文重写)。Boss 驾驶,非自动。
-  async function resolvePinvouReview(resolutions, actions) {
-    // 检阅发生的会话归属捕获：persist 挂起期间用户可能切走，修订指令必须发回
-    // 检阅会话，不得漂进当前 active 会话（审计）。
+  async function resolvePinvouReview(resolutions, actions, expectedMode) {
+    const modal = state.pinvouModal;
+    if (!modal || modal.transferPending) return;
+    // Persistence and admission can both outlive the originating dialog.
     const reviewSid = state.activeSessionId;
-    // 弹窗只一个 review(state.pinvouModal.review),直接在它上面写 resolution——不靠 pos 定位
-    // (根治连续召唤 pos 重复串卡)。它和 sidecar entry.review 同引用,写它=写 sidecar。
-    const isWu = !!(state.pinvouModal && state.pinvouModal.coverage); // 关窗前取,供转交标品/悟
-    const review = state.pinvouModal && state.pinvouModal.review;
+    const review = modal.review;
     if (review && resolutions) {
       (review.recommendations || []).forEach(function (r, k) { if (resolutions.recs && resolutions.recs[k]) r.resolution = resolutions.recs[k]; });
       (review.issues || []).forEach(function (x, k) { if (resolutions.issues && resolutions.issues[k]) x.resolution = resolutions.issues[k]; });
       (review.coverage || []).forEach(function (g, k) { if (resolutions.coverage && resolutions.coverage[k]) g.resolution = resolutions.coverage[k]; });
     }
-    await persistPinvouReviews(); // 落盘,配合后端 preserve_resolutions 防覆盖
-    state.pinvouModal = null; // 裁决完关窗
+    modal.transferPending = true;
+    modal.transferError = null;
     notify();
-    if (!actions || !actions.length) return;
+    try {
+      await persistPinvouReviews();
+      if (state.activeSessionId !== reviewSid || state.pinvouModal !== modal) return;
+      const transferText = reviewTransferPrompt(actions || []);
+      if (reviewSid && transferText) {
+        const result = await sendMessage(transferText, { pinvouTransfer: modal.coverage ? "悟" : "品" }, undefined, expectedMode);
+        if (result === false) {
+          modal.transferError = "unsent";
+          return;
+        }
+      }
+      if (state.pinvouModal === modal) state.pinvouModal = null;
+    } catch (error) {
+      if (!isModeRejection(error)) throw error;
+      modal.requiresModeConfirmation = true;
+      modal.transferError = bt("sessionModeChanged");
+    } finally {
+      modal.transferPending = false;
+      notify();
+    }
+  }
+
+  function reviewTransferPrompt(actions) {
     // 按动作类型分组,组装一条 Boss 消息发给主 AI(Boss 驾驶,非自动回传):
     //   fix/verify=产物缺陷定向修订(verify 先核实);adopt=Boss 已定的决策;ask=让 AI 正式问。
     const fix = actions.filter(function (a) { return a.t === "fix"; });
@@ -5441,8 +5491,7 @@
       fill.forEach(function (a) { parts.push("- " + a.dimension + (a.suggestion ? "：" + a.suggestion : "")); });
       parts.push(bt("reviewFillFooter"));
     }
-    // 已切走则放弃发指令（修订指令属于检阅会话，漂进别的会话会误导其上下文）。
-    if (parts.length && reviewSid && state.activeSessionId === reviewSid) sendMessage(parts.join("\n"), { pinvouTransfer: isWu ? "悟" : "品" });
+    return parts.join("\n");
   }
 
   // web:158313+tauriSessions:47342 共享

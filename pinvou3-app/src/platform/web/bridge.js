@@ -1396,6 +1396,7 @@ function rollbackScheduledOpenActivation(snapshot) { return pinvouSharedweb().ro
     const bg = sessionStates[sid]; if (!bg) return;
     touchSessionBuffer(sid, bg, isScheduledRunSession(sid));
     const realId = state.activeSessionId;
+    const { pinvouModal, pinvouSummoning } = state;
     const draftComposer = realId ? "" : (state.composerDraft || "");
     // A null active id no longer guarantees an empty draft: WebUI can already
     // be showing an optimistic first message while its Session is being
@@ -1416,6 +1417,7 @@ function rollbackScheduledOpenActivation(snapshot) { return pinvouSharedweb().ro
       // its optimistic first message or unsent composer text.
       if (!realId) restoreBuffer.composerDraft = draftComposer;
       loadWorkingSetFrom(restoreBuffer);
+      Object.assign(state, { pinvouModal, pinvouSummoning });
     }
   }
   // 事件监听器统一入口:按 payload.session_id 路由同步逻辑;后台变更后补一次 notify 刷新列表。

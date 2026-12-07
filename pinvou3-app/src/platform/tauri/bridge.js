@@ -1168,6 +1168,7 @@ function recordPinvouSceneForMessage(sid, pos, scene) { return pinvouSharedtauri
     const bg = sessionStates[sid]; if (!bg) return;
     touchSessionBuffer(sid, bg, isScheduledRunSession(sid));
     const realId = state.activeSessionId;
+    const { pinvouModal, pinvouSummoning } = state;
     // 进入时就把【当前完整工作集】落进 restoreBuffer：realId 为 null（草稿态）
     // 时也要保存——草稿态可能已含乐观的 modeState（如刚打开的多智能体开关）、
     // 未发送文本，finally 里不能拿全新 freshBuffer 覆盖（否则开关状态被后台
@@ -1185,6 +1186,7 @@ function recordPinvouSceneForMessage(sid, pos, scene) { return pinvouSharedtauri
       // 恢复的是进入时的同一工作集对象（草稿态下保留乐观 modeState /
       // 未发送文本——saveWorkingSetTo 已含 composerDraft），不是全新 buffer。
       loadWorkingSetFrom(restoreBuffer);
+      Object.assign(state, { pinvouModal, pinvouSummoning });
     }
   }
   // Aux chat domain: reuses the injected pieces from chat/sessions (isBusyFor,
@@ -1843,7 +1845,7 @@ function composePlanMarkdown(snapshots) { return pinvouSharedtauriMain().compose
   const setBuiltinFeatureEnabled = settingsFeature.setBuiltinFeatureEnabled;
 
   const interactionFeature = installBridgeFeature("interaction", {
-    state, invoke, notify, bt,
+    state, sessionStates, invoke, notify, bt,
     addSystemItem, addAuthoritySyncNotice,
     addChatItem, timeStr,
     runSyncOnSession,
