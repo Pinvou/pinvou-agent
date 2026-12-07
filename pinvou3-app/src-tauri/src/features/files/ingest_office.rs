@@ -429,12 +429,19 @@ mod tests {
     }
 
     #[test]
-    fn distant_formula_span_sheet_keeps_values_without_formulas() {
-        // 若跨度守卫被移除，calamine 会对该 fixture 触发数百 GB 级稠密分配并
+    fn distant_formula_span_sheet_is_announced_without_values_or_formulas() {
+        // 若跨度守卫被移除，calamine 会对该 fixture 触发 PB 级稠密分配并
         // abort 整个测试进程（红=进程崩溃），而非普通断言失败。
+        // calamine 0.39 起，u32::MAX 行的远端公式单元格另使整表值读取
+        // 报 "row number overflow"：该表必须以表头 + 值不可用注记的形式
+        // 宣布（不静默丢弃），且公式注记整段跳过。
         let bytes = super::super::spreadsheet_structure::distant_formula_fixture();
         let txt = spreadsheet_text_from_bytes(&bytes, true).expect("ingest 应安全完成");
-        assert!(txt.contains("## 工作表：Map"), "值路径不受守卫影响");
+        assert!(txt.contains("## 工作表：Map"), "表头必须宣布该表存在");
+        assert!(
+            txt.contains("(values unavailable: "),
+            "0.39 值读取失败必须以注记宣布而非静默: {txt}"
+        );
         assert!(
             !txt.contains("### 工作表公式"),
             "超限公式的注记应整段跳过: {txt}"
