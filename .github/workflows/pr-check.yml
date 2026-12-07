@@ -820,6 +820,18 @@ jobs:
       - name: WebView compatibility audit (Safari 14 baseline)
         run: npm run audit:compat
 
+      # The fixture scope only files resource receipts, and browser-diagnostics
+      # only writes evidence, when both variables point at plain absolute
+      # directories that already exist. Create them here so the node --test run
+      # below actually produces the ledger and the diagnostics.
+      - name: 准备 fixture 回执台账与 fixture 根目录
+        run: |
+          ledger="${{ runner.temp }}/pinvou-ci-ledger"
+          fixture_root="${{ runner.temp }}/pinvou-ci-fixtures"
+          mkdir -p "$ledger" "$fixture_root"
+          echo "PINVOU_CI_RESOURCE_LEDGER=$ledger" >> "$GITHUB_ENV"
+          echo "PINVOU_CI_FIXTURE_ROOT=$fixture_root" >> "$GITHUB_ENV"
+
       - name: 前端逻辑测试 (pet 全套 + diff parser + markdown)
         run: npm test
 
