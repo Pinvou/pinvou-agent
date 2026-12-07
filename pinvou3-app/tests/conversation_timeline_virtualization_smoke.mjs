@@ -28,7 +28,8 @@ try {
     appType: 'mpa',
     logLevel: 'error',
     plugins: [react()],
-    server: { host: '127.0.0.1', port: 0, strictPort: false, watch: null },
+    // host/port/strictPort/watch are set by helpers/vite-fixture.mjs, which
+    // overrides every caller-supplied server key; passing them here is dead config.
   });
   await server.listen();
   const address = server.httpServer.address();

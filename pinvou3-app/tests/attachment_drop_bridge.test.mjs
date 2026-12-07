@@ -134,6 +134,10 @@ assert.equal(
 );
 
 const firstId = state.attachments[0].id;
+// The lifecycle sequence here is exactly [ingest, cancel]: pinning the length
+// keeps `.at(-1)` below equivalent to the positional `invokedCommands[1]`
+// form, so "cancel is the second lifecycle command" is still enforced.
+assert.equal(invokedCommands.length, 1, 'the draft upload issues exactly one lifecycle command before removal');
 api.removeAttachment(firstId);
 await new Promise(resolve => { setTimeout(resolve, 0); });
 assert.equal(
@@ -141,6 +145,10 @@ assert.equal(
   'cancel_draft_file_upload',
   'removal must cancel the in-flight upload as the trailing command',
 );
+// Pinning the length on both sides makes `.at(-1)` above exactly equivalent to
+// the positional `invokedCommands[1]`: the cancel is the SECOND lifecycle
+// command, not merely whichever command happens to trail.
+assert.equal(invokedCommands.length, 2, 'cancel must be the second lifecycle command');
 
 await api.uploadDeviceFiles([fakeFile()]);
 const attachment = state.attachments[0];

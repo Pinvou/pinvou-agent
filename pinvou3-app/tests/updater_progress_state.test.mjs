@@ -186,8 +186,12 @@ test('download failure removes pending work and ignores late progress events', a
 test('out-of-range progress payloads cap below the receipt-exclusive 100', () => {
   // Port disposition: the progress stream caps at 99 — an over-total payload
   // must not claim the success value that only the download receipt may
-  // publish; a negative payload is rejected outright and can never regress
-  // the already-published percentage.
+  // publish. The negative leg below is held by the monotonic guard at
+  // updater.js:46 (`nextProgress <= state.updateProgress`): a negative payload
+  // yields a negative nextProgress, which can never exceed an already-published
+  // non-negative percentage. It is NOT the `downloaded < 0` clause at
+  // updater.js:42 — that clause is unobservable from this baseline and is
+  // pinned separately below.
   const runtime = loadUpdaterFeature();
 
   runtime.emitProgress(1500, 1000);
@@ -199,8 +203,29 @@ test('out-of-range progress payloads cap below the receipt-exclusive 100', () =>
   negative.emitProgress(250, 1000);
   negative.emitProgress(-300, 1000);
   negative.flushTimers();
-  assert.equal(negative.state.updateProgress, 25, 'a negative payload must be rejected without regressing');
+  assert.equal(negative.state.updateProgress, 25, 'a negative payload must not regress the published percentage');
   assert.deepEqual(negative.notifications, [25], 'the coalesced publication must expose the last valid percentage');
+});
+
+test('a negative downloaded payload is rejected by the downloaded < 0 clause itself', () => {
+  // updater.js:42 rejects `downloaded < 0` outright, but from the shipped
+  // baseline (state.updateProgress = 0) that clause is unobservable: a negative
+  // payload always yields a negative nextProgress, so the monotonic guard at
+  // updater.js:46 already returns and masks it. The only window in which the
+  // clause is load-bearing is a baseline that is itself negative — an artificial
+  // precondition, stated here rather than hidden. Seeded that way, dropping
+  // `|| downloaded < 0` publishes nextProgress = -30 over the -50 baseline and
+  // schedules a notification; with the clause the payload is dropped outright.
+  const runtime = loadUpdaterFeature({ state: { updateProgress: -50 } });
+
+  runtime.emitProgress(-300, 1000);
+  assert.equal(runtime.state.updateProgress, -50,
+    'a negative downloaded payload must be rejected outright, not published over the baseline');
+  assert.equal(runtime.pendingTimerCount(), 0,
+    'a rejected negative payload must not schedule a coalesced publication');
+  runtime.flushTimers();
+  assert.deepEqual(runtime.notifications, [],
+    'a rejected negative payload must not notify the React tree');
 });
 
 test('progress percentages floor to the integer percentage below the cap', () => {

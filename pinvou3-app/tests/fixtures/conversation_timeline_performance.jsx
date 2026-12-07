@@ -67,12 +67,12 @@ function turns(count, suffix = '') {
   return Array.from({ length: count }, (_, index) => ({
     id: `turn-${index}`,
     status: 'completed',
-    userText: `用户消息 ${index}`,
+    userText: `User message ${index}`,
     items: [{
       id: `answer-${index}`,
       type: 'agent_message',
       status: 'completed',
-      text: `回答 ${index}：这是用于性能实验的 Markdown 文本，包含 **加粗**、\`code\` 和列表。${suffix}`,
+      text: `Answer ${index}: Markdown text for the performance experiment with **bold**, \`code\` and a list.${suffix}`,
     }],
   }));
 }

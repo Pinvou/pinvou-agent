@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import {
   DEFAULT_CLOSE_TIMEOUT_MS,
   FixtureScope,
@@ -169,6 +169,107 @@ test('a replaced owned directory path is still refused', () => {
   fs.mkdirSync(directory.path);
   assert.throws(() => directory.remove(), /owned fixture directory identity changed/u);
   fs.rmSync(directory.path, { recursive: true, force: true });
+});
+
+const scopeModule = new URL('./helpers/fixture-scope.mjs', import.meta.url).href;
+const browserFixtureModule = new URL('./helpers/browser-fixture.mjs', import.meta.url).href;
+
+test('an unconfirmed singleton cleanup at beforeExit never turns a green file red', t => {
+  // beforeExit runs after every test result was reported, so a cleanup failure
+  // must stay evidence on stderr instead of mutating the reported exit status.
+  const directory = ownedDirectory('before-exit-probe');
+  t.after(() => directory.remove());
+  const file = path.join(directory.path, 'before-exit.test.mjs');
+  fs.writeFileSync(file, [
+    "import test from 'node:test';",
+    `import { fixtureScope } from ${JSON.stringify(scopeModule)};`,
+    "test('passes', () => {});",
+    "fixtureScope.register({ kind: 'probe', id: 'unconfirmed', close() {}, verify: () => false });",
+  ].join('\n') + '\n');
+  // The child must run as its own top-level runner: inheriting the parent
+  // NODE_TEST_CONTEXT would turn it into a subtest and hide its report.
+  const env = { ...process.env };
+  delete env.NODE_TEST_CONTEXT;
+  const result = spawnSync(process.execPath, ['--test', file], { encoding: 'utf8', timeout: 60_000, env });
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.stdout, /pass 1/u);
+  assert.doesNotMatch(result.stdout, /test failed/u);
+});
+
+test('a tolerated browser launch failure keeps the process exit status', () => {
+  const source = [
+    `const { launchBrowser } = await import(${JSON.stringify(browserFixtureModule)});`,
+    "try { await launchBrowser(async () => { throw new Error('controlled launch failure'); }); }",
+    "catch (error) { console.log('TOLERATED:' + error.message); }",
+    "console.log('EXIT_CODE_AFTER_CATCH:' + String(process.exitCode));",
+  ].join('\n');
+  const result = spawnSync(process.execPath, ['--input-type=module', '--eval', source], { encoding: 'utf8', timeout: 60_000 });
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.stdout, /TOLERATED:controlled launch failure/u);
+  assert.match(result.stdout, /EXIT_CODE_AFTER_CATCH:undefined/u);
+});
+
+test('the beforeExit cleanup path is bounded by its own deadline', () => {
+  // Only the watchdog clock is accelerated; the real beforeExit hook runs.
+  const source = [
+    "const realTimer = globalThis.setTimeout;",
+    "globalThis.setTimeout = (fn, ms, ...args) => realTimer(fn, ms === 30_000 ? 25 : ms, ...args);",
+    `const { fixtureScope } = await import(${JSON.stringify(scopeModule)});`,
+    "fixtureScope.register({ kind: 'probe', id: 'stalled', closeTimeoutMs: 120_000, close() {}, verify: () => new Promise(() => {}) });",
+  ].join('\n');
+  const result = spawnSync(process.execPath, ['--input-type=module', '--eval', source], { encoding: 'utf8', timeout: 20_000 });
+  assert.equal(result.error, undefined, 'the beforeExit path must not hang');
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.stderr, /fixture exit cleanup deadline exceeded/u);
+});
+
+test('PINVOU_CI_FIXTURE_ROOT redirects owned directories and rejects unsafe roots', t => {
+  const root = ownedDirectory('fixture-root');
+  t.after(() => root.remove());
+  const previous = process.env.PINVOU_CI_FIXTURE_ROOT;
+  try {
+    const real = path.join(root.path, 'real');
+    fs.mkdirSync(real);
+    process.env.PINVOU_CI_FIXTURE_ROOT = real;
+    const redirected = ownedDirectory('redirected');
+    assert.ok(redirected.path.startsWith(real + path.sep), redirected.path);
+    redirected.remove();
+
+    const alias = path.join(root.path, 'alias');
+    fs.symlinkSync(real, alias, process.platform === 'win32' ? 'junction' : 'dir');
+    process.env.PINVOU_CI_FIXTURE_ROOT = alias;
+    assert.throws(() => ownedDirectory('through-alias'), /PINVOU_CI_FIXTURE_ROOT/u);
+
+    process.env.PINVOU_CI_FIXTURE_ROOT = 'relative-fixture-root';
+    assert.throws(() => ownedDirectory('relative'), /PINVOU_CI_FIXTURE_ROOT/u);
+
+    process.env.PINVOU_CI_FIXTURE_ROOT = path.join(root.path, 'missing');
+    assert.throws(() => ownedDirectory('missing'), /PINVOU_CI_FIXTURE_ROOT/u);
+  } finally {
+    if (previous === undefined) delete process.env.PINVOU_CI_FIXTURE_ROOT;
+    else process.env.PINVOU_CI_FIXTURE_ROOT = previous;
+  }
+});
+
+test('an unset ledger and fixture root write nothing to disk', t => {
+  const directory = ownedDirectory('no-write-probe');
+  t.after(() => directory.remove());
+  const fixtureRoot = path.join(directory.path, 'fixtures');
+  fs.mkdirSync(fixtureRoot);
+  const source = [
+    `const { fixtureScope, ownedDirectory } = await import(${JSON.stringify(scopeModule)});`,
+    "const directory = ownedDirectory('probe');",
+    "fixtureScope.register({ kind: 'probe', id: 'no-ledger', close() {}, remove: () => directory.remove() });",
+    "await fixtureScope.close();",
+    "console.log('CLOSED');",
+  ].join('\n');
+  const result = spawnSync(process.execPath, ['--input-type=module', '--eval', source], {
+    encoding: 'utf8', timeout: 60_000,
+    env: { ...process.env, PINVOU_CI_FIXTURE_ROOT: fixtureRoot, PINVOU_CI_RESOURCE_LEDGER: '' },
+  });
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.stdout, /CLOSED/u);
+  assert.deepEqual(fs.readdirSync(fixtureRoot), []);
 });
 
 test('durable receipts contain the lifecycle state without callbacks or environment data', async () => {

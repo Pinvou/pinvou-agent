@@ -1,3 +1,12 @@
+// FIXTURE SELF-TESTS — these legs provide NO product protection.
+//
+// Every leg here exercises tests/helpers/browser-wrapper-held-result.mjs only. No production module
+// (src-tauri/resources/common/bundle/mcp-servers/browser-wrapper.mjs or
+// browser-wrapper-protocol.mjs) is imported, read or spawned, so no regression
+// in the wrapper can turn any of them red. They must not be counted as wrapper
+// coverage; the wrapper-level guarantees live in
+// browser_wrapper_host_core_lifecycle.test.mjs (cross-platform) and
+// browser_wrapper_windows_lifecycle.test.mjs (win32-gated). Their value is pinning the diagnostic shape the Windows legs consume.
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { heldRequestResultDiagnostic, heldRequestAuthorizationDiagnostic } from './helpers/browser-wrapper-held-result.mjs';

@@ -370,6 +370,9 @@ async function clickExactButton(page, text) {
       personalSceneOnlyPayload &&
       personalSceneOnlyPayload.text === '运动' &&
       personalSceneOnlyPayload.scene === 'work:personal-workbench' &&
+      // 存在性必须单独钉：stripComposerMark 会把标记抹掉再比对，生产侧若整体
+      // 不再发出这个机器来源标记，下面两条剥离后的断言照样绿。
+      String(personalSceneOnlyPayload.payload || '').includes(SCENE_COMPOSER_MARK) &&
       /个人数字工作台/.test(stripComposerMark(personalSceneOnlyPayload.payload)) &&
       /用户需求：\n运动/.test(stripComposerMark(personalSceneOnlyPayload.payload)) &&
       !/个人数字工作台/.test(personalSceneOnlyPayload.userBubbleText || '') &&
@@ -401,6 +404,7 @@ async function clickExactButton(page, text) {
     personalTemplateReplacedPayload &&
       personalTemplateReplacedPayload.text === longCustomWorkbenchPrompt &&
       personalTemplateReplacedPayload.scene === 'work:personal-workbench' &&
+      String(personalTemplateReplacedPayload.payload || '').includes(SCENE_COMPOSER_MARK) &&
       /个人数字工作台/.test(stripComposerMark(personalTemplateReplacedPayload.payload)) &&
       stripComposerMark(personalTemplateReplacedPayload.payload).includes(`用户需求：\n${longCustomWorkbenchPrompt}`) &&
       personalTemplateReplacedPayload.textareaAfterSend === '',

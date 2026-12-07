@@ -1,9 +1,19 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import tls from 'node:tls';
 import { once } from 'node:events';
+import { spawnSync } from 'node:child_process';
 import { createConnection } from 'node:net';
 import test from 'node:test';
 import { createServer as createTcpServer } from './helpers/net-fixture.mjs';
+import { createServer as createHttpServer } from './helpers/http-fixture.mjs';
 import { createServer as createHttpsServer } from './helpers/https-fixture.mjs';
+import { ownedDirectory } from './helpers/fixture-scope.mjs';
+
+const httpFixture = new URL('./helpers/http-fixture.mjs', import.meta.url).href;
+const httpsFixture = new URL('./helpers/https-fixture.mjs', import.meta.url).href;
+const scopeFixture = new URL('./helpers/fixture-scope.mjs', import.meta.url).href;
 
 async function listen(server) {
   const ready = once(server, 'listening');
@@ -32,18 +42,104 @@ test('TCP fixture close waits for acknowledgement and leaves an independent list
     await once(client, 'close');
   } finally {
     client?.destroy();
-    await Promise.all([close(first), close(second)]);
+    // first is already retired: a second close now reports Node's own
+    // ERR_SERVER_NOT_RUNNING instead of a memoised success.
+    await close(second);
+    await assert.rejects(close(first), error => error.code === 'ERR_SERVER_NOT_RUNNING');
   }
 });
 
-test('HTTPS fixture preserves listen and close callback contracts', async () => {
+test('credential-less HTTPS fixture preserves listen and close callback contracts', async () => {
+  // The helper carries no certificate and none exists in the repository, so
+  // this leg pins the ownership contract only — never a TLS handshake.
   const server = createHttpsServer();
+  const port = await listen(server);
+  assert.ok(port > 0);
+  await close(server);
+  assert.equal(server.listening, false);
+  assert.equal(server.address(), null);
+});
+
+test('an HTTPS fixture without credentials cannot complete a TLS handshake', async () => {
+  const server = createHttpsServer();
+  const port = await listen(server);
+  const socket = tls.connect({ host: '127.0.0.1', port, rejectUnauthorized: false });
+  const [error] = await once(socket, 'error');
+  assert.equal(error.code, 'ERR_SSL_TLS_ALERT_HANDSHAKE_FAILURE');
+  socket.destroy();
+  await close(server);
+  assert.equal(server.listening, false);
+});
+
+test('an HTTPS fixture files its own receipt kind', t => {
+  const directory = ownedDirectory('https-receipt');
+  t.after(() => directory.remove());
+  const ledger = path.join(directory.path, 'receipts');
+  fs.mkdirSync(ledger);
+  const source = [
+    `const { createServer } = await import(${JSON.stringify(httpsFixture)});`,
+    `const { fixtureScope } = await import(${JSON.stringify(scopeFixture)});`,
+    "const server = createServer(() => {});",
+    "await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));",
+    "await fixtureScope.close();",
+  ].join('\n');
+  const result = spawnSync(process.execPath, ['--input-type=module', '--eval', source], {
+    env: { ...process.env, PINVOU_CI_RESOURCE_LEDGER: ledger }, encoding: 'utf8', timeout: 30_000,
+  });
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  const receipts = fs.readdirSync(ledger).map(name => JSON.parse(fs.readFileSync(path.join(ledger, name), 'utf8')));
+  assert.deepEqual(receipts.map(receipt => receipt.kind), ['https']);
+  assert.deepEqual(receipts.map(receipt => receipt.state), ['released']);
+});
+
+test('a second close reports Node ERR_SERVER_NOT_RUNNING instead of a memoised success', async () => {
+  const server = createTcpServer();
+  await listen(server);
+  await close(server);
+  await assert.rejects(close(server), error => error.code === 'ERR_SERVER_NOT_RUNNING');
+});
+
+test('an in-flight response cannot stall teardown past the connection grace period', async t => {
+  const server = createHttpServer((request, response) => {
+    response.writeHead(200, { 'content-type': 'text/plain' });
+    response.write('partial');
+    // Never end: an SSE/streaming shape that used to hold close() for the
+    // whole 30s fixture deadline and file a misleading unconfirmed receipt.
+  });
+  const port = await listen(server);
+  const client = createConnection({ host: '127.0.0.1', port });
+  t.after(() => client.destroy());
+  await once(client, 'connect');
+  client.write('GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n');
+  await once(client, 'data');
+  const started = Date.now();
   try {
-    assert.ok(await listen(server) > 0);
-    await close(server);
-    assert.equal(server.listening, false);
-    assert.equal(server.address(), null);
-  } finally {
-    await close(server);
-  }
+    await Promise.race([
+      close(server),
+      new Promise((_, reject) => { setTimeout(() => reject(new Error('teardown stalled')), 15_000); }),
+    ]);
+  } finally { client.destroy(); }
+  assert.ok(Date.now() - started < 15_000, 'an in-flight response must not stall teardown');
+  assert.equal(server.listening, false);
+});
+
+test('a callback-less close failure is reported without an uncaught exception', t => {
+  const directory = ownedDirectory('owned-server-ledger');
+  t.after(() => directory.remove());
+  const ledger = path.join(directory.path, 'receipts');
+  fs.mkdirSync(ledger);
+  const source = [
+    "import fs from 'node:fs';",
+    `const { createServer } = await import(${JSON.stringify(httpFixture)});`,
+    "const server = createServer(() => {});",
+    "await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));",
+    `fs.rmSync(${JSON.stringify(ledger)}, { recursive: true, force: true });`,
+    "server.close();",
+    "setTimeout(() => console.log('SURVIVED'), 100);",
+  ].join('\n');
+  const result = spawnSync(process.execPath, ['--input-type=module', '--eval', source], {
+    env: { ...process.env, PINVOU_CI_RESOURCE_LEDGER: ledger }, encoding: 'utf8', timeout: 30_000,
+  });
+  assert.match(result.stdout, /SURVIVED/u, result.stdout + result.stderr);
+  assert.doesNotMatch(result.stderr, /Emitted 'error' event on Server instance/u);
 });

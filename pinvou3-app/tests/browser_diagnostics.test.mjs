@@ -43,6 +43,20 @@ test('URL and error text discard credentials, query, fragments and common secret
   for (const value of ['confidential', 'another', 'password', 'third', 'fourth']) assert.ok(!text.includes(value), text);
 });
 
+test('secret redaction stays linear on adversarial JWT-shaped input', () => {
+  // 96k characters of repeated "eyJ" starts with no dot segment: the JWT
+  // alternative used to re-scan the whole tail from every start position.
+  const input = 'eyJa'.repeat(24_000);
+  const started = performance.now();
+  const text = diagnosticText(input, 1600);
+  const elapsed = performance.now() - started;
+  assert.ok(elapsed < 500, `redaction took ${elapsed}ms`);
+  assert.equal(text.length, 1600);
+  const token = diagnosticText('prefix eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJl suffix');
+  assert.ok(!token.includes('c2lnbmF0dXJl'), token);
+  assert.ok(token.includes('[redacted]'), token);
+});
+
 test('shared newPage captures browser errors and last DOM before close without reading headers or handles', async t => {
   const f = setup(t);const page = await f.browser.newPage();
   page.emit('console', { type: () => 'error', text: () => 'module failed token=private', args() { throw new Error('must not evaluate arguments'); } });

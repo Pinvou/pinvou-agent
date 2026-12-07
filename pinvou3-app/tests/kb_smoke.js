@@ -21,6 +21,12 @@ const puppeteer = loadPuppeteer();
 const CHROME = findBrowserExecutable();
 if (!CHROME) { console.error('SKIP: 未找到 chromium/chrome,可用 env CHROME=/path/to/chromium 指定'); process.exit(2); }
 const PROFILE = fs.mkdtempSync(path.join(os.tmpdir(), 'pinvou-kb-'));
+// Nothing else retires this directory: the smoke passes its own userDataDir, so
+// helpers/browser-fixture.mjs creates no owned directory for it. Retire it on
+// process exit (after finishFixtures has closed the browser) so no path leaks.
+process.on('exit', () => {
+  try { fs.rmSync(PROFILE, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch { /* ignore */ }
+});
 const MOCK_SHARE_LINK = 'pinvou-knowledge://share/mock-lan';
 
 function injectSource() {

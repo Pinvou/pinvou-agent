@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { findBrowserExecutable } from './helpers/browser-executable.mjs';
 
@@ -79,6 +81,19 @@ test('candidate ordering prefers machine-wide Chrome over per-user and POSIX ent
 
 test('no available browser remains unavailable to mandatory smoke callers', () => {
   assert.equal(findBrowserExecutable({ env: {}, exists: () => false }), undefined);
+});
+
+test('an unsupported Node runtime throws a distinguishable error instead of exiting the worker', () => {
+  // A required module must never call process.exit: the smokes turn this into
+  // their own SKIP contract instead of a mid-suite worker crash.
+  const bridge = fileURLToPath(new URL('./helpers/browser-executable.cjs', import.meta.url));
+  const result = spawnSync(process.execPath, [
+    '--no-experimental-require-module', '--input-type=commonjs', '--eval',
+    `try { require(${JSON.stringify(bridge)}); console.log('NO_THROW'); } catch (error) { console.log('THREW:' + error.code); }`,
+  ], { encoding: 'utf8', timeout: 30_000 });
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.doesNotMatch(result.stdout, /NO_THROW/u);
+  assert.match(result.stdout, /THREW:PINVOU_BROWSER_DISCOVERY_UNSUPPORTED_NODE/u);
 });
 
 test('the CJS bridge re-exports the ESM helper rather than re-implementing it', () => {

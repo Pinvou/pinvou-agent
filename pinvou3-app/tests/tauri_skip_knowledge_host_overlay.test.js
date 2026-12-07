@@ -99,13 +99,46 @@ test("skipKnowledgeHost=true：平台 overlay 被顶替，只摘掉 knowledge-ho
 
 test("非 Linux 平台：开关打开也不动平台 overlay", () => {
   withSwitch("1", () => {
-    // knowledge-host 只在 Linux 打包路径上，守卫丢了会把 Windows 的平台 overlay
-    // 也顶替一遍——那份里根本没有这条声明，白白把配置文件换成内联串。
+    // 局限披露：这条用例**区分不了**守卫在不在。今天非 Linux 的 overlay 里根本
+    // 没有 knowledge-host 声明，marker 一个都命中不了，所以
+    // platformConfigWithoutKnowledgeHost(win32) 原样返回文件路径（下面把它钉成
+    // 断言，免得有人再把这条用例读成「Linux 守卫被保护了」）。守卫真丢了，这条
+    // 用例照样绿。它钉的只是「打开开关不会扰动非 Linux 的 overlay 链」这一条性质，
+    // 真正钉守卫的是下面那条读 build.js 的用例。
+    const { platformConfigWithoutKnowledgeHost } = require("../scripts/tauri/build.js");
+    assert.equal(
+      platformConfigWithoutKnowledgeHost(platformConfigPath("win32")),
+      platformConfigPath("win32"),
+      "非 Linux overlay 声明不了 knowledge-host，摘除在那里是空操作——这正是上面那条用例无法区分守卫的原因",
+    );
     const specs = configSpecs(
       prepareTauriArgs(["build"], { ...LINUX, platform: "win32" }),
     );
     assert.equal(specs[0], platformConfigPath("win32"));
   });
+});
+
+test("Linux 守卫本身被钉住：非 Linux 平台不会走摘除分支", () => {
+  // 上一条用例钉不住守卫（marker 在非 Linux overlay 里命中不了，摘除是空操作），
+  // 所以守卫单独在这里钉：读 build.js 里 platform overlay 的组装点，要求摘除分支
+  // 必须同时满足 skipKnowledgeHost 与 platform === "linux"。切片两端都做存在性
+  // 守卫，锚点改名时必须变红而不是空断言。
+  const path = require("node:path");
+  const buildSource = fs.readFileSync(
+    path.join(__dirname, "..", "scripts", "tauri", "build.js"),
+    "utf8",
+  );
+  const start = buildSource.indexOf("const automaticConfigs = [");
+  assert.ok(start > 0, "platform overlay 的组装点必须存在");
+  const end = buildSource.indexOf("];", start);
+  assert.ok(end > start, "platform overlay 的组装点必须闭合");
+  const slice = buildSource.slice(start, end);
+  assert.ok(slice.length < 2000, "组装点切片必须保持有界");
+  assert.match(
+    slice,
+    /skipKnowledgeHost && platform === "linux"\s*\?\s*platformConfigWithoutKnowledgeHost\(platformConfig\)/u,
+    "摘除分支必须同时要求 skipKnowledgeHost 与 platform === \"linux\"",
+  );
 });
 
 test("不经 main() 的调用方：环境变量兜底仍然生效", () => {
