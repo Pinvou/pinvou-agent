@@ -68,6 +68,17 @@ test('Linux package embeds the host helper and standalone server build', () => {
   assert.match(eolAttribute, /: eol: lf$/u);
 });
 
+test('host helper completeness probe accepts every MODEL_ONNX_CANDIDATES entry', () => {
+  // model_layout.rs lists three ONNX candidates in priority order; the Linux
+  // helper's model_complete() must accept the same set, otherwise a directory
+  // holding only the third candidate (onnx/model.onnx) is misjudged as
+  // incomplete and the legacy migration copies an old root-level model in,
+  // which the loader then silently prefers.
+  assert.match(helper, /\[ -f "\$root\/model\.onnx" \] \|\|/u);
+  assert.match(helper, /\[ -f "\$root\/onnx\/model_int8\.onnx" \] \|\|/u);
+  assert.match(helper, /\[ -f "\$root\/onnx\/model\.onnx" \]; \} &&/u);
+});
+
 test('Linux dev stages an explicit user-owned host resource without weakening packages', () => {
   assert.match(helper, /^DEVELOPMENT_RESOURCE=0$/mu);
   const developmentHelper = developmentHelperSource(helper);

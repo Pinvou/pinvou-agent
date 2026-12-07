@@ -44,11 +44,17 @@ export function createNativeStreamHarness({ count = 2, events = eventSource, hos
     window.cancelAnimationFrame = id => jobs.delete(id);
   }
   const state = { activeSessionId: 's0', sessions: Array.from({ length: count }, (_, i) => ({ id: `s${i}` })) };
+  // 谓词实现盒。默认只有路由抑制；sandbox 建好后替换为**生产表达式本体**
+  // （从 bridge.js 的 isNotifySuppressed 定义切片求值）——生产行改名/挪动时
+  // 切片失配直接抛错（loud-fail，不允许静默漂移）。注意：harness 没有批处理
+  // 窗场景（下方 getter 恒 false），生产谓词里 startupNotificationBatching
+  // 腿的行为分流不在本 harness 的判别范围内。
+  const predicateBox = { impl: () => suppressed > 0 };
   const context = {
     state, sessionStates: sessions, turnUsageDirty: {},
     listen: (name, callback) => listeners.set(name, callback),
     invoke: async () => null, bt: key => key, timeStr: () => '12:00',
-    isNotifySuppressed: () => suppressed > 0,
+    isNotifySuppressed: (...args) => predicateBox.impl(...args),
     renderMarkdown(text) {
       renders.push({ sessionId: state.activeSessionId, at: now, length: text.length });
       return render(text);
@@ -106,7 +112,7 @@ export function createNativeStreamHarness({ count = 2, events = eventSource, hos
   context.runSyncOnSession = route;
   context.getBuffer = sid => { if (sid === state.activeSessionId) save(sid); return sessions[sid]; };
   const sandbox = vm.createContext({ window, Date, String, state, sessionStates: sessions,
-    startupNotificationBatching: false, refreshActiveStreamRender: null,
+    refreshActiveStreamRender: null,
     notificationQueue: [], notificationDispatching: false, subscriptionSliceRevision: 0,
     console: { ...console, error: (...args) => errors.push(args) },
     subscribers: [{ snapshot: () => {
@@ -120,6 +126,19 @@ export function createNativeStreamHarness({ count = 2, events = eventSource, hos
     ...(timers ? { setTimeout: later, clearTimeout: id => jobs.delete(id) } : {}),
   });
   Object.defineProperty(sandbox, 'suppressNotify', { get: () => suppressed > 0 });
+  // 生产谓词表达式引用 startupNotificationBatching 全局：sandbox 以恒 false
+  // getter 供其求值（生产 init 窗口为 true、finally 翻 false；harness 无该
+  // 场景，如需回归批处理窗行为先补夹具再引入开关）。
+  Object.defineProperty(sandbox, 'startupNotificationBatching', { get: () => false });
+  // 谓词盒换上生产本体：harness 的 isNotifySuppressed 从此就是 bridge.js 的
+  // 真实表达式，在 sandbox 全局（suppressNotify / startupNotificationBatching
+  // 两个 getter）上求值，表达式文本漂移在此 loud-fail。
+  {
+    const match = host.match(/isNotifySuppressed: function \(\) \{[^\n]*\}/);
+    if (!match) throw new Error('bridge.js isNotifySuppressed predicate not found (source drifted?)');
+    const expression = match[0].slice('isNotifySuppressed:'.length).trim().replace(/,$/, '');
+    predicateBox.impl = vm.runInContext(`(${expression})`, sandbox);
+  }
   vm.runInContext(sharedSource + '\n' + notificationSource(host) + '\n' + events, sandbox,
     { filename: fileURLToPath(new URL('src/platform/tauri/bridge/chat-events.js', app)) });
   context.notify = sandbox.notify;

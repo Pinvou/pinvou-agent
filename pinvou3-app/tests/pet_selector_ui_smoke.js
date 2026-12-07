@@ -1,39 +1,37 @@
 #!/usr/bin/env node
+const finishFixtures = require('./helpers/fixture-exit.cjs');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { startUiTestServer } = require('./ui_test_server');
 
+const { findBrowserExecutable } = require('./helpers/browser-executable.cjs');
+
 function loadPuppeteer() {
-  try { return require('puppeteer-core'); } catch { /* fall through */ }
-  const npx = path.join(os.homedir(), '.npm', '_npx');
-  if (fs.existsSync(npx)) {
-    for (const directory of fs.readdirSync(npx)) {
-      const candidate = path.join(npx, directory, 'node_modules', 'puppeteer-core');
-      if (fs.existsSync(candidate)) {
-        try { return require(candidate); } catch { /* try next */ }
-      }
-    }
-  }
+  try { return require('./helpers/puppeteer-fixture.cjs'); } catch { /* the helper already scanned the npx cache */ }
   throw new Error('找不到 puppeteer-core');
 }
 
 const puppeteer = loadPuppeteer();
-const CHROME = process.env.CHROME || [
-  'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
-  'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
-  'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
-  'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
-  '/usr/bin/chromium',
-  '/usr/bin/google-chrome',
-].find((candidate) => fs.existsSync(candidate));
+const CHROME = findBrowserExecutable();
 
 if (!CHROME) throw new Error('未找到 Chrome/Edge，可通过 CHROME 指定');
+
+// Pet settings scenarios use an existing local model, so model onboarding
+// does not isolate the sidebar before the smoke opens the settings page.
+const LOCAL_MODEL = {
+  id: 'pet-smoke-local',
+  name: 'Pet smoke local',
+  preset: 'local_vllm',
+  model: 'pet-smoke-local',
+  base_url: 'http://127.0.0.1:8000/v1',
+};
 
 function tauriMockSource({ failImages = false } = {}) {
   return `(function () {
     var handlers = Object.create(null);
     var selectedPet = 'lingling';
+    var localModel = ${JSON.stringify(LOCAL_MODEL)};
     function emit(name, payload) {
       return Promise.all((handlers[name] || []).slice().map(function (handler) {
         return handler({ payload: payload });
@@ -47,7 +45,13 @@ function tauriMockSource({ failImages = false } = {}) {
           if (args && args.id === 'langlang') return Promise.reject(new Error('simulated persistence failure'));
           selectedPet = args.id;
           return emit('pet:selected_changed', { selected_pet: selectedPet });
-        case 'get_effective_model_config': return Promise.resolve(null);
+        case 'get_effective_model_config': return Promise.resolve({
+          ...localModel, model_id: localModel.id, requires_user_api_key: false,
+        });
+        case 'list_models': return Promise.resolve({
+          models: [localModel], active_model_id: localModel.id,
+          default_model_ref: { source: 'LOCAL_CONFIG', saved_model_id: localModel.id },
+        });
         case 'list_sessions': return Promise.resolve([]);
         case 'get_super_permission_status': return Promise.resolve(false);
         case 'list_personas': return Promise.resolve([]);
@@ -384,7 +388,13 @@ async function main() {
             .catch((error) => sharedDispatchErrors.push(error.message));
           return null;
         }
-        case 'get_effective_model_config': return null;
+        case 'get_effective_model_config':
+          return { ...LOCAL_MODEL, model_id: LOCAL_MODEL.id, requires_user_api_key: false };
+        case 'list_models':
+          return {
+            models: [LOCAL_MODEL], active_model_id: LOCAL_MODEL.id,
+            default_model_ref: { source: 'LOCAL_CONFIG', saved_model_id: LOCAL_MODEL.id },
+          };
         case 'list_sessions': return [];
         case 'get_super_permission_status': return false;
         case 'list_personas': return [];
@@ -451,8 +461,8 @@ async function main() {
   }
 }
 
-// eslint-disable-next-line unicorn/prefer-top-level-await -- smoke script keeps its existing async main() structure
+// eslint-disable-next-line unicorn/prefer-top-level-await -- CommonJS script (no type:module): top-level await is unavailable; main().catch owns cleanup and the exit code
 main().catch((error) => {
   console.error('FAIL:', error && error.stack ? error.stack : error);
-  process.exit(1);
+  finishFixtures(1);
 });
