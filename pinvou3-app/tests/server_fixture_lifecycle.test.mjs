@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import tls from 'node:tls';
 import { once } from 'node:events';
 import { createConnection } from 'node:net';
+import { spawnSync } from 'node:child_process';
 import test from 'node:test';
 import { createServer as createTcpServer } from './helpers/net-fixture.mjs';
 import { createServer as createHttpServer } from './helpers/http-fixture.mjs';
@@ -92,5 +93,27 @@ test('an in-flight response cannot stall teardown past the connection grace peri
   } finally { client.destroy(); }
   assert.ok(Date.now() - started < 15_000, 'an in-flight response must not stall teardown');
   assert.equal(server.listening, false);
+});
+
+test('a callback-less close failure is reported without an uncaught exception', () => {
+  // The lease must never emit 'error' on a server that has no listener for it:
+  // that throws inside the rejection handler and kills the runner with an
+  // unattributable stack. A stubbed close() reproduces a real close failure
+  // without depending on any external recording subsystem.
+  const ownedServer = new URL('./helpers/owned-server.mjs', import.meta.url).href;
+  const source = [
+    "const { createServer } = await import('node:net');",
+    `const { ownServer } = await import(${JSON.stringify(ownedServer)});`,
+    'const server = createServer(() => {});',
+    'server.close = callback => { queueMicrotask(() => callback(new Error("simulated close failure"))); return server; };',
+    "ownServer(server, 'tcp');",
+    'server.close();',
+    "setTimeout(() => console.log('SURVIVED'), 100);",
+  ].join('\n');
+  const result = spawnSync(process.execPath, ['--input-type=module', '--eval', source], {
+    encoding: 'utf8', timeout: 30_000,
+  });
+  assert.match(result.stdout, /SURVIVED/u, result.stdout + result.stderr);
+  assert.doesNotMatch(result.stderr, /Emitted 'error' event on Server instance/u);
 });
 
