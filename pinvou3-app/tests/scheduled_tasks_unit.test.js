@@ -7087,6 +7087,7 @@ async function desktopBackgroundEventKeepsAnInFlightReviewTransfer() {
   const retry = bridge.state.get('interaction').pinvouModal;
   assert.equal(retry?.review.issues[0]?.resolution, 'modify');
   assert.equal(retry.transferPending, false);
+  assert.equal(retry.transferDispatching, false);
   assert.ok(retry.transferError);
   await bridge.interaction.syncModeState();
   const retryStarted = deferred();
@@ -7103,6 +7104,79 @@ async function desktopBackgroundEventKeepsAnInFlightReviewTransfer() {
   assert.deepEqual(submissions.map(args => [args.sessionId, args.expectedMode]), [
     [original, 'plan'], [original, 'yolo'], [original, 'plan'],
   ]);
+  assert.equal(bridge.state.get('interaction').pinvouModal, null);
+}
+
+async function desktopReviewCanCloseWhileSavingBeforeDispatch() {
+  const harness = createBridgeHarness();
+  const { bridge, handlers } = harness;
+  const session = 'review-transfer-close';
+  const firstSave = deferred();
+  const saveStarted = deferred();
+  const dispatch = deferred();
+  const dispatchStarted = deferred();
+  const submissions = [];
+  const issue = { text: 'Check the result' };
+  handlers.get_mode_state = () => ({ mode: 'plan' });
+  handlers.summon_pinvou = () => ({ issues: [{ ...issue }] });
+  handlers.chat = (args) => {
+    submissions.push(args);
+    dispatchStarted.resolve();
+    return dispatch.promise;
+  };
+  await bridge.lifecycle.init();
+  await bridge.sessions.switchToSession(session);
+  await bridge.interaction.summonPinvou();
+  await tick();
+  handlers.save_session_pinvou_reviews = (args) => {
+    saveStarted.resolve(args);
+    return firstSave.promise;
+  };
+  const decisions = { issues: ['modify'] };
+  const actions = [{ t: 'fix', text: issue.text }];
+  const closing = bridge.interaction.resolvePinvouReview(decisions, actions, 'plan');
+  const saving = await saveStarted.promise;
+  assert.equal(saving.sessionId, session);
+  assert.equal(saving.reviews[0].review.issues[0].resolution, 'modify');
+  const pendingSave = bridge.state.get('interaction').pinvouModal;
+  assert.equal(pendingSave?.transferPending, true);
+  assert.equal(Boolean(pendingSave?.transferDispatching), false);
+  bridge.interaction.dismissPinvouReview();
+  assert.equal(bridge.state.get('interaction').pinvouModal, null);
+  handlers.save_session_pinvou_reviews = () => {};
+  await bridge.interaction.summonPinvou();
+  assert.ok(bridge.state.get('interaction').pinvouModal?.review);
+  firstSave.resolve();
+  await closing;
+  assert.equal(submissions.length, 0, 'an intentionally closed review must not dispatch after saving');
+  const currentReview = bridge.state.get('interaction').pinvouModal?.review;
+  assert.ok(currentReview, 'late save must keep the newer modal');
+  assert.equal(currentReview.issues[0].resolution, undefined, 'late save must not change the newer review');
+
+  let notificationFailed = false;
+  const unsubscribe = bridge.state.subscribe('interaction', ({ pinvouModal }) => {
+    if (pinvouModal?.transferDispatching && !notificationFailed) {
+      notificationFailed = true;
+      throw new Error('subscriber failed before review dispatch');
+    }
+  });
+  await bridge.interaction.resolvePinvouReview(decisions, actions, 'plan');
+  unsubscribe();
+  assert.equal(notificationFailed, true);
+  assert.equal(submissions.length, 0, 'notification failure must not leave a send running behind an unsent error');
+  assert.equal(bridge.state.get('interaction').pinvouModal?.transferError, 'unsent');
+
+  const transferring = bridge.interaction.resolvePinvouReview(decisions, actions, 'plan');
+  await dispatchStarted.promise;
+  const pendingDispatch = bridge.state.get('interaction').pinvouModal;
+  assert.equal(pendingDispatch?.transferPending, true);
+  bridge.interaction.dismissPinvouReview();
+  assert.equal(bridge.state.get('interaction').pinvouModal?.transferDispatching, true,
+    'closing must not discard the review while the send result is still unknown');
+  await bridge.interaction.resolvePinvouReview(decisions, actions, 'plan');
+  assert.equal(submissions.length, 1, 'a second click while sending must not dispatch twice');
+  dispatch.resolve('admitted');
+  await transferring;
   assert.equal(bridge.state.get('interaction').pinvouModal, null);
 }
 
@@ -10174,6 +10248,7 @@ Promise.resolve()
   .then(() => webNavigationReopensReplanWithoutRestoringItsPrompt(true))
   .then(() => webNavigationReopensReplanWithoutRestoringItsPrompt(true, 'yolo'))
   .then(desktopBackgroundEventKeepsAnInFlightReviewTransfer)
+  .then(desktopReviewCanCloseWhileSavingBeforeDispatch)
   .then(desktopLightningDoesNotFallBackToItsOldMode)
   .then(() => desktopFailedNonHeadLightningPreservesQueue(false))
   .then(() => desktopFailedNonHeadLightningPreservesQueue(true))
