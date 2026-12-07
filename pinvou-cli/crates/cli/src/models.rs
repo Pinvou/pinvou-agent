@@ -3454,8 +3454,9 @@ const DISCOVER_OLLAMA_SHOW_BUDGET: Duration = Duration::from_secs(20);
 ///    probe.
 /// 2. HTML channel: the bare endpoint (the classic HTML SERP,
 ///    `<li class="b_algo">`) — requested for a transport error, a non-2xx
-///    status, a sniff-shaped body with zero results, or a blank body. A
-///    non-RSS, marker-free body is NOT re-requested: like the engine's
+///    status, a body that cannot be read or exceeds the 4 MiB cap, a
+///    sniff-shaped body with zero results, or a blank body. A non-RSS,
+///    marker-free body is NOT re-requested: like the engine's
 ///    `html_body` carry, it is judged by the HTML verdict directly (results
 ///    → `ok`, a clean resultless page → `http_error`), so the probe's final
 ///    row can never be green while the engine's carried-body parse comes up
@@ -5650,6 +5651,10 @@ fn run_bing_probe_at(client: &reqwest::blocking::Client, endpoint: &str) -> Sear
             // the shape check runs. A body that cannot be read is not a
             // shape verdict — the engine falls back to the HTML channel when
             // the RSS response never completes, and so does this lane.
+            // (The engine's own lane reads `text()` unbounded; the probe
+            // keeps its bounded-IO rule on BOTH channels — an over-cap body
+            // falls through to the refetch on channel 1 and reports
+            // `http_error` on channel 2.)
             match read_body_capped(response, PROBE_BODY_CAP_BYTES) {
                 BodyRead::Bytes(bytes) => {
                     // Scope note for the module's "body its own search path
@@ -5685,10 +5690,7 @@ fn run_bing_probe_at(client: &reqwest::blocking::Client, endpoint: &str) -> Sear
                         return SearchProbe {
                             ok: false,
                             code: "challenge_page",
-                            detail: Some(format!(
-                                "HTTP {}: Bing returned a bot challenge page",
-                                status.as_u16()
-                            )),
+                            detail: Some(probe_detail("challenge_page", status.as_u16())),
                             verified: VERIFIED_LIVE_PROBE,
                         };
                     }
@@ -5784,9 +5786,15 @@ fn probe_detail(code: &str, status: u16) -> String {
 }
 
 /// Whether a body is blank the way the engine's carry gate treats it
-/// (`body.trim().is_empty()` on its UTF-8-lossy text): whitespace-only, or
-/// empty. A non-UTF-8 non-empty body is not blank — the engine would have
-/// decoded it with replacement characters, which are content.
+/// (`body.trim().is_empty()`): whitespace-only, or empty. The engine's gate
+/// runs on `resp.text()`, which decodes per the response's DECLARED charset
+/// (a body that is whitespace-only in its declared charset — GBK
+/// `A1 A1` = U+3000, say — is blank for the engine, which then drops and
+/// refetches it); this probe checks the raw bytes as UTF-8 instead, so such
+/// a body counts as non-blank content and is carried. The simplification can
+/// only make the probe judge a body the engine would have re-fetched
+/// (pessimistic, probe-red/engine-green); it can never bless a probe-green
+/// verdict over a red engine.
 fn bytes_blank(bytes: &[u8]) -> bool {
     match std::str::from_utf8(bytes) {
         Ok(text) => text.trim().is_empty(),
@@ -6402,6 +6410,35 @@ mod tests {
             mock.ua_for("/search").as_deref(),
             Some(BING_PROBE_USER_AGENT),
             "the fallback request must carry the same fingerprint"
+        );
+    }
+
+    /// A truly blank 2xx channel-1 body (no rss envelope at all) is dropped
+    /// exactly like the engine's carry gate drops it, and the probe falls
+    /// through to the HTML refetch — the blank body must not be carried
+    /// into a silent `http_error` verdict.
+    #[test]
+    fn bing_probe_blank_rss_body_falls_through_to_the_html_refetch() {
+        let client = reqwest::blocking::Client::builder()
+            .build()
+            .expect("client builds");
+        let mock = spawn_probe_mock(&[
+            ("/search?format=rss", 200, ""),
+            ("/search", 200, BING_TEST_HTML_RESULT),
+        ]);
+        let endpoint = format!("{}/search", mock.base_url);
+        let probe = run_bing_probe_at(&client, &endpoint);
+        assert!(
+            probe.ok,
+            "the blank body must fall through to the working HTML lane (code {:?}, detail {:?})",
+            probe.code, probe.detail
+        );
+        assert_eq!(probe.code, "ok");
+        assert_eq!(mock.hits_for("/search?format=rss"), 1);
+        assert_eq!(
+            mock.hits_for("/search"),
+            1,
+            "the blank body must be refetched, not carried"
         );
     }
 
