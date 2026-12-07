@@ -1813,7 +1813,7 @@ test('pre-dispatch abandon paths resolve on the restore verdict (round-8 M1)', (
   assert.equal((chatSource.match(/if \(state\.activeSessionId !== sid\) \{\s*return abandonToOwnSession\(\);/g) || []).length, 4);
   assert.equal((webSource.match(/return abandonToOwnSession\(\);/g) || []).length, 2);
   assert.match(chatSource, /function abandonToOwnSession\(\) \{\s*abandonPreparedAttachments\(\);\s*return options\?\.restoreToDraft !== false && restoreSteerText\(sid, text\) \? "restored" : false;/);
-  assert.match(webSource, /function abandonToOwnSession\(\) \{\s*return restoreComposerText\(sid, text\) \? "restored" : false;/);
+  assert.match(webSource, /function abandonToOwnSession\(\) \{\s*return options\?\.restoreToDraft !== false && restoreComposerText\(sid, text\) \? "restored" : false;/);
   // Materialize abort: the scoped recovery restores the stripped body, and
   // a refs-only message (nothing restorable) resolves "restored" as well —
   // the abort semantics are unchanged and the caller's failure tail needs
