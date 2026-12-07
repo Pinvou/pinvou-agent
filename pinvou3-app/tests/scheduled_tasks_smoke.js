@@ -7,9 +7,6 @@ const finishFixtures = require('./helpers/fixture-exit.cjs');
  * scheduled-task page exposes four templates, creates/edits tasks immediately,
  * and opens running or completed conversations in the normal ChatView.
  */
-const fs = require('fs');
-const os = require('os');
-const path = require('path');
 function loadPuppeteer() {
   try { return require('./helpers/puppeteer-fixture.cjs'); } catch { /* the helper already scanned the npx cache */ }
   console.error('SKIP: puppeteer-core not found');
@@ -18,6 +15,9 @@ function loadPuppeteer() {
 const puppeteer = loadPuppeteer();
 const { startUiTestServer } = require('./ui_test_server');
 const { findBrowserExecutable } = require('./helpers/browser-executable.cjs');
+// The Chrome profile is a fixture resource: it must live under
+// PINVOU_CI_FIXTURE_ROOT and file a ledger receipt like every other fixture.
+const { fixtureScope, ownedDirectory } = require('./helpers/fixture-scope.mjs');
 const CHROME = findBrowserExecutable();
 if (!CHROME) {
   console.error('SKIP: missing chromium/chrome');
@@ -327,7 +327,17 @@ async function openScheduledNav(page) {
 
 (async () => {
   const { server, url } = await startUiTestServer();
-  const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'pinvou-scheduled-tasks-'));
+  // Registered before the browser launch, so the scope closes the browser first.
+  const profileDirectory = ownedDirectory('scheduled-tasks');
+  const profile = profileDirectory.path;
+  fixtureScope.register({
+    kind: 'chrome-profile',
+    close: async () => {},
+    verify: async () => true,
+    remove: () => profileDirectory.remove(),
+  });
+  // Backstop for a path that exits before the scope closes; remove() is idempotent.
+  process.on('exit', () => { try { profileDirectory.remove(); } catch { /* ignore */ } });
   const browser = await puppeteer.launch({
     executablePath: CHROME,
     headless: 'new',

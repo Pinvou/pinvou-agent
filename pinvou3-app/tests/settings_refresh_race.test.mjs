@@ -97,12 +97,23 @@ function boot(platform) {
   };
 }
 
+// Every test below parks on a `holdNext(...).entered` promise that settles ONLY
+// when production actually issues the held command. `node --test` has no default
+// per-test timeout and neither package.json (`test:node`) nor
+// .github/workflows/pr-check.yml passes `--test-timeout`, so a regression anywhere
+// in the `models:changed` -> `loadSettings` chain (e.g. dropping the
+// `await loadSettings();` in refreshChangedModels, src/platform/tauri/bridge/
+// settings.js:111) would turn a red test into a hung CI job that never reports.
+// The explicit `{ timeout: 10000 }` on every test is what converts that hang back
+// into a failure. Observed passing durations are single-digit milliseconds, so
+// 10 s leaves several orders of magnitude of headroom for loaded CI runners.
+//
 // The models:changed refresh family runs on the tauri lane only: web/bridge.js
 // ships the B form without the events models:changed listener (access-policy
 // verdict strips it), so its refresh legs were removed during open sync.
 for (const platform of ['tauri']) {
   for (const failure of [false, true]) {
-    test(`${platform}: delayed model refresh settings ${failure ? 'error' : 'response'} preserves a newer saved sidebar preference`, async () => {
+    test(`${platform}: delayed model refresh settings ${failure ? 'error' : 'response'} preserves a newer saved sidebar preference`, { timeout: 10000 }, async () => {
       const harness = boot(platform);
       const old = harness.holdNext();
       const refresh = harness.refresh();
@@ -117,7 +128,7 @@ for (const platform of ['tauri']) {
     });
   }
 
-  test(`${platform}: a successful search save also invalidates the old model refresh snapshot`, async () => {
+  test(`${platform}: a successful search save also invalidates the old model refresh snapshot`, { timeout: 10000 }, async () => {
     const harness = boot(platform);
     const old = harness.holdNext();
     const refresh = harness.refresh();
@@ -129,7 +140,7 @@ for (const platform of ['tauri']) {
   });
 
   for (const failure of [false, true]) {
-    test(`${platform}: settings reads across clusters keep the newer ${failure ? 'fallback' : 'snapshot'}`, async () => {
+    test(`${platform}: settings reads across clusters keep the newer ${failure ? 'fallback' : 'snapshot'}`, { timeout: 10000 }, async () => {
       const harness = boot(platform);
       const first = harness.holdNext();
       const refresh = harness.refresh();
@@ -149,7 +160,7 @@ for (const platform of ['tauri']) {
     });
   }
 
-  test(`${platform}: an older settings failure cannot replace a newer successful read`, async () => {
+  test(`${platform}: an older settings failure cannot replace a newer successful read`, { timeout: 10000 }, async () => {
     const harness = boot(platform);
     const old = harness.holdNext();
     const refresh = harness.refresh();
@@ -165,7 +176,7 @@ for (const platform of ['tauri']) {
   });
 
   for (const method of ['saveSettings', 'saveSearchSettings']) {
-    test(`${platform}: failed ${method} retains failure semantics and does not suppress a pending read`, async () => {
+    test(`${platform}: failed ${method} retains failure semantics and does not suppress a pending read`, { timeout: 10000 }, async () => {
       const harness = boot(platform);
       const old = harness.holdNext();
       const refresh = harness.refresh();
@@ -183,7 +194,7 @@ for (const platform of ['tauri']) {
 // Write serialization does not touch the stripped web events lane; keep both
 // platform legs.
 for (const platform of ['tauri', 'web']) {
-  test(`${platform}: settings writes remain serialized while background reads run independently`, async () => {
+  test(`${platform}: settings writes remain serialized while background reads run independently`, { timeout: 10000 }, async () => {
     const harness = boot(platform);
     const held = harness.holdNext(harness.writeCommand);
     const first = harness.settings.saveSettings({ sidebar: { date_grouping: false } });
@@ -199,7 +210,7 @@ for (const platform of ['tauri', 'web']) {
 }
 
 for (const failure of [false, true]) {
-  test(`tauri: pet events protect the new partial setting from a delayed ${failure ? 'error' : 'response'}`, async () => {
+  test(`tauri: pet events protect the new partial setting from a delayed ${failure ? 'error' : 'response'}`, { timeout: 10000 }, async () => {
     const harness = boot('tauri');
     const old = harness.holdNext();
     const refresh = harness.refresh();
@@ -215,7 +226,7 @@ for (const failure of [false, true]) {
   });
 }
 
-test('tauri: dedicated shortcut saves protect their partial settings mirror', async () => {
+test('tauri: dedicated shortcut saves protect their partial settings mirror', { timeout: 10000 }, async () => {
   const harness = boot('tauri');
   const old = harness.holdNext();
   const refresh = harness.refresh();

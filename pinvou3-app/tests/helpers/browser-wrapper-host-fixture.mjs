@@ -1,4 +1,5 @@
-import { unlinkSync, mkdirSync, watch } from 'node:fs';
+import { readFileSync, unlinkSync, mkdirSync, watch } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { readFile, readdir, writeFile, rename } from 'node:fs/promises';
 import { join } from 'node:path';
 import { Worker, MessageChannel, isMainThread, workerData } from 'node:worker_threads';
@@ -20,13 +21,34 @@ function hostControlPhaseDiagnostic(enabled, phase, exited) {
   } catch { /* diagnostics never replace primary failure or owned cleanup */ }
 }
 
-// The product's host-refresh deadline is not overridable from tests
-// (browser-wrapper.mjs: WINDOWS_TRUSTED_INPUT_REFRESH_TIMEOUT_MS = 400ms).
+// The product's host-refresh deadline is not overridable from tests. Derive it
+// from browser-wrapper.mjs itself instead of hard-coding a copy: a fixture-local
+// literal can only ever be asserted against itself, so shrinking the product
+// refresh budget would stay green.
+const WRAPPER_SOURCE = readFileSync(fileURLToPath(new URL(
+  '../../src-tauri/resources/common/bundle/mcp-servers/browser-wrapper.mjs',
+  import.meta.url,
+)), 'utf8');
+function productTrustedInputRefreshTimeoutMs() {
+  const windowMs = Number(
+    WRAPPER_SOURCE.match(/const WINDOWS_TRUSTED_INPUT_WINDOW_MS = (\d+);/)?.[1],
+  );
+  const heartbeatMs = Number(
+    WRAPPER_SOURCE.match(/const WINDOWS_TRUSTED_INPUT_HEARTBEAT_INTERVAL_MS = (\d+);/)?.[1],
+  );
+  const reserveMs = Number(
+    WRAPPER_SOURCE.match(/WINDOWS_TRUSTED_INPUT_HEARTBEAT_INTERVAL_MS - (\d+);/)?.[1],
+  );
+  if (![windowMs, heartbeatMs, reserveMs].every(Number.isSafeInteger)) {
+    throw new Error('browser host fixture could not derive the product trusted-input refresh deadline from browser-wrapper.mjs');
+  }
+  return windowMs - heartbeatMs - reserveMs;
+}
 // fs.watch notifications are hints only, so the fallback poll must leave many
 // attempts inside one deadline window: a lost or coalesced Windows event must
 // not cost more than a small fraction of it. Pin the relationship instead of
 // asserting it in a comment, and fail loudly if it is ever broken.
-export const HOST_REFRESH_DEADLINE_MS = 400;
+export const HOST_REFRESH_DEADLINE_MS = productTrustedInputRefreshTimeoutMs();
 export const HOST_POLL_INTERVAL_MS = 5;
 if (HOST_POLL_INTERVAL_MS * 8 > HOST_REFRESH_DEADLINE_MS) {
   throw new Error('browser host fixture poll interval leaves no headroom inside the product host-refresh deadline');

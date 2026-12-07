@@ -95,11 +95,9 @@ assert.doesNotMatch(
   /onDragDropEvent/,
   'desktop must not reinstall the native Tauri handler that blocks WebView2 drag feedback',
 );
-assert.doesNotMatch(
-  tauriAttachmentBridgeSource,
-  /PinvouAttachmentDropController\.install/,
-  'the platform bridge must not own drag routing globally',
-);
+// The "platform bridge must not consume drops outside the visible composer"
+// pin lives in attachment_drop_bridge.test.mjs (it loads the real artifacts.js
+// source); duplicating it here would give two files the same assertion.
 for (const [name, bridgeSource] of [
   ['Tauri', tauriBridgeSource],
   ['Web', webDomainAdapterSource],

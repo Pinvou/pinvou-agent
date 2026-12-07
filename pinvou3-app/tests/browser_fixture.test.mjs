@@ -19,11 +19,12 @@ function fixture(t) {
 }
 
 for (const failure of ['launch-rejected', 'missing-handle', 'handle-read-rejected']) {
-  test(`browser ${failure} preserves failure and never authorizes profile removal`, async t => {
+  test(`browser ${failure} preserves the failure and retires the never-started profile`, async t => {
+    // Retention exists for an unconfirmed LIVE resource. A launch that never
+    // returned a child handle owns nothing to confirm, so its private profile
+    // must be retired instead of leaking a pinvou-chrome-* directory forever.
     const lease = fixture(t);
     const primary = new Error('controlled launch or handle failure');
-    const diagnostics = [];
-    t.mock.method(console, 'error', (...args) => diagnostics.push(args));
     let launchCalls = 0;
     const launch = async options => {
       launchCalls++;
@@ -37,12 +38,11 @@ for (const failure of ['launch-rejected', 'missing-handle', 'handle-read-rejecte
     await assert.rejects(launchBrowser(launch, {}, lease), error => failure === 'missing-handle'
       ? /process handle is unavailable/.test(error.message) : error === primary);
     assert.equal(launchCalls, 1);
-    assert.equal(lease.removals(), 0);
-    assert.deepEqual(lease.receipts().map(({ state }) => state), ['unconfirmed']);
-    assert.match(diagnostics[0][1].message, /no child lifecycle handle/);
-    await assert.rejects(lease.scope.close(), /did not become clean/);
-    assert.equal(lease.removals(), 0);
-    assert.deepEqual(lease.receipts().map(({ state }) => state), ['unconfirmed']);
+    assert.equal(lease.removals(), 1);
+    assert.deepEqual(lease.receipts().map(({ state }) => state), ['released']);
+    await lease.scope.close();
+    assert.equal(lease.removals(), 1);
+    assert.deepEqual(lease.receipts().map(({ state }) => state), ['released']);
   });
 }
 

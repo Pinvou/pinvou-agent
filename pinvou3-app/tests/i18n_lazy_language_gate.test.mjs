@@ -439,7 +439,6 @@ test('引导兜底:首选语言 chunk 失败时降级装载 zh,渲染腿以中�
     // unicorn/no-unsafe-string-replacement 拦下($ 模式风险)。
     if (enStub) source = source.replace("en: () => import('./i18n/en.js'),", () => `en: () => ${enStub},`);
     if (zhStub) source = source.replace("zh: () => import('./i18n/zh.js'),", () => `zh: () => ${zhStub},`);
-    source = source.replace("import { dictZh } from './i18n/zh.js';", () => `import { dictZh } from '${zhUrl}';`);
     // Same helper as the failure-branch test above (a no-op on this tree's
     // i18n.js, which has no static relative imports).
     source = resolveStaticRelativeDeps(source);

@@ -5,9 +5,6 @@ const finishFixtures = require('./helpers/fixture-exit.cjs');
  * 点击真实 React UI。覆盖设置页 模型 →「ACP 管理」子页：标签页、新增/保存、
  * 一键切换、删除确认、导出警告、env 冲突警告、卸载确认弹窗。
  */
-const fs = require('fs');
-const os = require('os');
-const path = require('path');
 const { startUiTestServer } = require('./ui_test_server');
 const { findBrowserExecutable } = require('./helpers/browser-executable.cjs');
 
@@ -23,7 +20,21 @@ if (!CHROME) {
   console.error('SKIP: 未找到 chromium/chrome，可用 env CHROME=/path/to/chrome 指定');
   process.exit(2);
 }
-const PROFILE = fs.mkdtempSync(path.join(os.tmpdir(), 'pinvou-acp-providers-'));
+// The Chrome profile is a fixture resource. Passing our own userDataDir means
+// helpers/browser-fixture.mjs creates no owned directory, so without this the
+// profile would sit outside PINVOU_CI_FIXTURE_ROOT and file no ledger receipt.
+// Registered before the browser launch, so the scope closes the browser first.
+const { fixtureScope, ownedDirectory } = require('./helpers/fixture-scope.mjs');
+const profileDirectory = ownedDirectory('acp-providers');
+const PROFILE = profileDirectory.path;
+fixtureScope.register({
+  kind: 'chrome-profile',
+  close: async () => {},
+  verify: async () => true,
+  remove: () => profileDirectory.remove(),
+});
+// Backstop for a path that exits before the scope closes; remove() is idempotent.
+process.on('exit', () => { try { profileDirectory.remove(); } catch { /* ignore */ } });
 
 function injectSource() {
   return `(function () {
