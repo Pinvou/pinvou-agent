@@ -279,7 +279,8 @@ const expectedProtocolHashes = {
   // occupancy fix rebased on top: the per-request context_input_tokens
   // consumption rides in the shared payload body, so no lane signature moved.
   // Chat sends may pin the displayed mode; native steer may pin its originating turn.
-  chat: 'cc2f8e63f2466c7094af5e279534d9b28cb45829f8f837b9e718e5102b6b40ef',
+  // Keep the desktop chat and steer argument objects within their invoke signatures.
+  chat: '42d73fb94c9c0234fe6e1cff979f3761a45fa5dee206b8431327d6579587acdb',
   // Recomputed for the shared-helper dedup (see batch note above).
   dependencies: 'bcc3fb2ec60c5e80df5ac86bc8b4e14c810aa449d5ee5f4e3bc8ab1f32ffdff3',
   // Recomputed for #445 round-8: exitPlanToYolo accepts an explicit target

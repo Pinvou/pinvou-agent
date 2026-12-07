@@ -39,7 +39,9 @@ Combine attachments, personal knowledge, specialist personas, Skills, MCP tools,
 
 When you send a new message from the desktop Work composer, the app verifies the displayed mode against the session. If the app cannot read the session mode, the mode control shows **Mode unconfirmed**. If the mode changed before admission, check the refreshed mode and send again. Once admitted, the turn uses the verified mode even if the setting changes during preparation. The Code composer and editing or regenerating a previous turn use their existing send paths. By default, Work follow-ups wait in the queue while an edit, regeneration, or plan acceptance is in progress.
 
-Follow-ups sent before admission completes or composed in a different mode wait in the queue. The app withdraws pending checked follow-ups before submitting another turn. If an immediate follow-up fails, its message can return to the composer or remain queued. If the queue pauses on a mode change, check the mode and use the lightning button on that message to retry.
+Follow-ups sent before admission completes or composed in a different mode wait in the queue. The app withdraws pending checked follow-ups before the desktop host submits a new turn. If an immediate follow-up fails, its message can return to the composer or remain queued. If the queue pauses on a mode change, check the mode and use the lightning button on that message to retry.
+
+When you send review decisions to the AI from the desktop Work view, an immediate send refusal leaves the review open with your decisions so you can retry. If a queued review message later fails to send, it stays in the queue for retry.
 
 ### 🎨 Design: from a prompt to an editable visual
 
