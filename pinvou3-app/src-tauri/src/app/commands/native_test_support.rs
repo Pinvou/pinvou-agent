@@ -3,6 +3,7 @@
 
 use crate::features::assistant::engine_pool::EnginePool;
 use crate::features::sessions::SessionStore;
+use crate::platform::{paths, test_support::EnvRestore};
 use std::sync::Arc;
 use tauri::Manager;
 
@@ -15,6 +16,16 @@ pub(super) fn with_native_pool(
     // Keep Wry creation and isolated application data on the same dedicated thread.
     std::thread::spawn(move || {
         crate::platform::test_support::with_temp_home(&format!("pinvou-native-{fixture}"), || {
+            // Bridge startup also resolves the OS home for legacy prompt cleanup.
+            let profile = paths::pinvou3_home().join("user-profile");
+            std::fs::create_dir(&profile).unwrap();
+            let _home = EnvRestore::capture(&["USERPROFILE", "HOME"]);
+            // SAFETY: with_temp_home holds ENV_LOCK until this closure returns.
+            unsafe {
+                std::env::set_var("USERPROFILE", &profile);
+                std::env::set_var("HOME", &profile);
+            }
+            assert_eq!(paths::user_home_dir(), profile);
             let mut context = tauri::generate_context!();
             context.config_mut().app.windows.clear();
             context.config_mut().identifier =
