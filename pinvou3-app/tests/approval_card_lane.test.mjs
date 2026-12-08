@@ -1443,13 +1443,17 @@ try {
     assert.ok(askHits >= 3, `modeAskPersistFailed 文案必须三语齐备（实得 ${askHits} 处）`);
     const resendHits = (web.match(/editResendSyncPending:/g) || []).length;
     assert.ok(resendHits >= 3, `editResendSyncPending 文案必须三语齐备（实得 ${resendHits} 处）`);
-    // codex 道：切换 reject 必须先回读收敛原生控件再给「已生效但同步失败」注记。
-    // 尾部间隙容纳注记后的渲染 tick 提升（round-16 评审：独立切换无后续 lane
-    // 事件，注记须当场重投影）；round-32：注记锚随 durabilityNotice 旗更新
-    // （注记须在水合冲洗后存活）；齿在顺序——回读 invoke 先于注记、素错误面兜底。
+    // codex 道：切换 reject 必须先回读权威状态并按 preMode/requested/readback
+    // 三臂判别（评审 item 3，接主车道 handleModeSwitchFailure 契约）——
+    // get_mode_state 对缺失会话永不 Err，「失败 + 回读成功」证明不了已生效；
+    // 仅回读离开切换前档位（effective 臂）给「已生效但同步失败」注记，
+    // 写前拒绝/歧义/无锚点走普通失败回执；回读也失败才落素错误面。
+    // 尾部间隙容纳注记后的渲染 tick 提升（round-16 评审）；round-32：注记锚
+    // 随 durabilityNotice 旗更新（须在水合冲洗后存活）；齿在顺序——判别先于
+    // 注记、素错误面兜底。真值表与臂细目在 mode_switch_receipt.test.mjs。
     const codexSource = read('src', 'features', 'codex', 'CodexAcpView.jsx');
-    assert.match(codexSource, /\} catch \(err\) \{[\s\S]{0,460}?try \{\s*\n\s*await invoke\('get_mode_state', \{ sessionId: sid \}\);[\s\S]{0,300}?codexCopy\.modeSyncFailedEffective \+ err, \{ durabilityNotice: true \}\);[\s\S]{0,340}?\} catch \{ showError\(err\); \}/,
-      'codex 道切换失败必须先回读权威状态收敛控件，再给「已生效但同步失败」注记；回读也失败才落素错误面');
+    assert.match(codexSource, /\} catch \(err\) \{[\s\S]{0,1300}?const verdict = classifySwitchFailure\(preMode, target, refreshed \? refreshed\.mode : null\);[\s\S]{0,400}?codexCopy\.modeSyncFailedEffective \+ err, \{ durabilityNotice: true \}\);[\s\S]{0,900}?\} catch \{ showError\(err\); \}/,
+      'codex 道切换失败必须先回读并经 classifySwitchFailure 三臂判别：仅 effective 臂给「已生效但同步失败」注记；判别臂走普通失败回执；回读也失败才落素错误面（评审 item 3）');
     assert.match(codexSource, /codexCopy\.modeAskPersistFailed \+ switchOutcome\.ask_error/,
       'codex 道必须把 ask 半边作为未保存注记');
     // ===== 可执行栅栏（review P2 时序三态，评审点名的执行级复现口径）=====

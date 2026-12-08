@@ -67,6 +67,7 @@ import {
   needsYoloConfirmation,
   resolveNativeModeValue,
 } from './code-permission-state.js';
+import { classifySwitchFailure } from './mode-switch-receipt.js';
 import {
   canApplyNativeControlsRefresh,
   claimNativeControlsRefreshId,
@@ -1873,6 +1874,13 @@ export function CodexAcpView({
       return;
     }
     const isActiveTarget = sid === activeId;
+    // Failure-triage anchor (review item 3): the pre-dispatch mode of the
+    // pinned target, captured BEFORE the invoke. The chip click path always
+    // satisfies the ownership check; faces without a pinned target (the
+    // gate's confirm return to a non-active session, a controls refresh not
+    // yet landed) keep the conservative plain failure receipt.
+    const preMode = (isActiveTarget && nativeControlsSessionRef.current === sid
+      && nativeControls && nativeControls.mode) || null;
     setError('');
     try {
       // Auto (tri-mode per-action approval mode): no one-time confirmation gate (the gate is yolo-only).
@@ -1912,21 +1920,37 @@ export function CodexAcpView({
       }
       if (isActiveTarget) await refreshNativeControls(sid);
     } catch (err) {
-      // Convergence (review P2, receipt-equals-effective): the switch
-      // command rejects on the engine hot-sync failure AFTER the in-memory
-      // mode landed — re-read the authoritative state and converge the
-      // native controls, and say "effective but sync failed" instead of the
-      // bare error. When even the re-read fails (session gone / bridge
-      // down) keep the plain error surface.
+      // Failure triage (review item 3, the shared handleModeSwitchFailure
+      // contract): the mode commands reject in exactly two shapes — BEFORE
+      // the write (ensure_mode_target_session: the session was concurrently
+      // deleted between the click and the command, or a transient store read
+      // failure) and AFTER it (the engine hot-sync publish). get_mode_state
+      // NEVER rejects — a missing session returns a resolved default — so
+      // "failed command + successful readback" alone proves nothing: the old
+      // shape rendered the "switch is effective" receipt (with a
+      // durabilityNotice that survives hydration) while the refreshed chip
+      // itself was drawn back to the old mode. Classify on
+      // preMode / requested / readback instead; ONLY a readback that left
+      // the pre-dispatch mode earns the "effective but sync failed" receipt.
       try {
-        await invoke('get_mode_state', { sessionId: sid });
-        if (isActiveTarget) await refreshNativeControls(sid);
-        appendNativeSystemItem(getNativeLane(sid), codexCopy.modeSyncFailedEffective + err, { durabilityNotice: true });
-        // A standalone switch triggers no follow-up lane event, so without
-        // this bump the notice sits unrendered until an unrelated event
-        // (round-16 review: the tick only moves when applyNativeChatEvent
-        // reports a change).
-        setNativeLaneTick(tick => tick + 1);
+        // refreshNativeControls returns the controls object even when its
+        // ownership check fails (reused here instead of a second IPC read).
+        const refreshed = isActiveTarget ? await refreshNativeControls(sid) : null;
+        const verdict = classifySwitchFailure(preMode, target, refreshed ? refreshed.mode : null);
+        if (verdict === 'effective') {
+          appendNativeSystemItem(getNativeLane(sid), codexCopy.modeSyncFailedEffective + err, { durabilityNotice: true });
+          // A standalone switch triggers no follow-up lane event, so without
+          // this bump the notice sits unrendered until an unrelated event
+          // (round-16 review: the tick only moves when applyNativeChatEvent
+          // reports a change).
+          setNativeLaneTick(tick => tick + 1);
+        } else {
+          // rejected (write never landed) / ambiguous (same-mode request or
+          // missing readback) / unanchored (no pinned target): the plain
+          // failure receipt — no "effective" claim, no durabilityNotice.
+          appendNativeSystemItem(getNativeLane(sid), `${codexCopy.nativeModeSwitchFailed}${err && err.message ? err.message : err}`);
+          setNativeLaneTick(tick => tick + 1);
+        }
       } catch { showError(err); }
     }
   }

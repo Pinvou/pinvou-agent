@@ -95,6 +95,7 @@ const codexEn = {
   nativePlanSuperseded:'📜 Superseded by a newer plan', nativePlanHistorical:'📜 Past plan',
   nativePlanAcceptFailed:'⚠️ accept_plan failed: ', nativePlanDiscardFailed:'⚠️ discard_plan failed: ',
   nativeApprovalDecisionFailed:'⚠️ approval decision failed: ',
+  nativeModeSwitchFailed:'⚠️ Failed to switch mode: ',
   // tri-mode approval card terminal states / guardrail hard-deny notice (reason keys mapped on the frontend).
   nativeApprovalAllowed:'✅ Allowed', nativeApprovalAllowedSession:'✅ Allowed for this session', nativeApprovalDenied:'🚫 Denied', nativeApprovalCancelled:'✕ Cancelled', nativeApprovalShowFullInput:'Show full input',
   nativeApprovalOutcomeUnknown:'⚠️ Outcome unknown - check the session for the actual result',

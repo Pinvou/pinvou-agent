@@ -96,6 +96,7 @@ const codexZh = {
   nativePlanSuperseded:'📜 已被新方案覆盖', nativePlanHistorical:'📜 历史方案',
   nativePlanAcceptFailed:'⚠️ accept_plan 失败: ', nativePlanDiscardFailed:'⚠️ discard_plan 失败: ',
   nativeApprovalDecisionFailed:'⚠️ 审批决策失败: ',
+  nativeModeSwitchFailed:'⚠️ 模式切换失败: ',
   // tri-mode 审批卡终态 / 守卫硬拒通知（reason 稳定键在前端按键映射）。
   nativeApprovalAllowed:'✅ 已允许', nativeApprovalAllowedSession:'✅ 本会话允许', nativeApprovalDenied:'🚫 已拒绝', nativeApprovalCancelled:'✕ 已取消', nativeApprovalShowFullInput:'查看完整输入',
   nativeApprovalOutcomeUnknown:'⚠️ 结果未知——请以会话中的实际执行结果为准',
