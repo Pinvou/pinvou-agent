@@ -4451,7 +4451,7 @@
     if (!sid) { await setDraftMode("plan"); return; }
     try {
       const st = await invoke("set_plan_mode_next", { sessionId: sid });
-      applyAuthoritativeModeState(sid, st);
+      applyAuthoritativeModeState(sid, st, "plan");
     } catch (e) { addSystemItemFor(sid, bt("switchModeFailed") + e); }
     notify();
   }
@@ -4505,7 +4505,7 @@
   }
 
   // web+tauriInteraction 共享
-  async function exitPlanToYolo(targetSessionId) {
+  async function exitPlanToYolo(targetSessionId, options) {
     // The caller may pin the target session explicitly: the YOLO confirmation
     // gate issues the switch only after several await round-trips, by which
     // time the user may have switched away and the live active session is no
@@ -4525,7 +4525,7 @@
       // computed from the call text; parameterizing it requires recomputing the
       // interaction-feature digest in step).
       const st = await invoke("exit_plan_to_yolo", { sessionId: sid });
-      applyAuthoritativeModeState(sid, st);
+      applyAuthoritativeModeState(sid, st, options?.resumeQueued ? "yolo" : undefined);
     } catch (e) { addSystemItemFor(sid, bt("exitPlanFailed") + e); }
     notify();
   }

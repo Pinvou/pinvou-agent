@@ -1211,11 +1211,22 @@ function recordPinvouSceneForMessage(sid, pos, scene) { return pinvouSharedtauri
     if (!sid) return;
     modeStateEpochs[sid] = (modeStateEpochs[sid] || 0) + 1;
   }
-  function applyAuthoritativeModeState(sid, st) {
+  function applyAuthoritativeModeState(sid, st, confirmedMode) {
     bumpModeStateEpoch(sid);
+    let resumedQueue = false;
     runSyncOnSession(sid || state.activeSessionId, function () {
       state.modeState = { mode: st.mode ?? null, multiAgent: !!st.multi_agent };
+      // An explicit mode switch can resume parked messages in the mode
+      // they were originally queued for. A background mode refresh cannot.
+      if (sid && confirmedMode && st.mode === confirmedMode) {
+        for (const item of state.queued) {
+          if (!item.modeChanged || item.expectedMode !== confirmedMode) continue;
+          delete item.modeChanged;
+          resumedQueue = true;
+        }
+      }
     });
+    if (resumedQueue) flushQueued(sid);
   }
 
   // The draft-state (no active session) modeState: take the current lane's
@@ -2313,7 +2324,7 @@ function composePlanMarkdown(snapshots) { return pinvouSharedtauriMain().compose
       // Authoritative modeState read (exposed after review P1: main.jsx
       // pulls a fresh value when switching back from the code page to work,
       // so ChatView does not mount with a stale modeState)
-    syncModeState: () => syncModeState().then(() => notify()),
+    syncModeState: (queueConfirmation) => syncModeState(queueConfirmation).then(() => notify()),
       // Plan/YOLO
     acceptPlan,
     discardPlan,

@@ -3306,8 +3306,19 @@ const ToolWelcomeCard = ({ toolId, t, onSend }) => {
       // round-47 M5: the resolver body lives in features/chat/bound-draft-mode.js
       // (shared with main.jsx's chatLaneGrantMode) — one body, no drift twin.
       const boundDraftNoticeMode = () => boundDraftNoticeModeOf(bridge, bs);
-      async function handleModeChipSwitch(target, { isPlan }) {
+      const parkedQueueHead = bs?.queued?.[0];
+      const reconfirmCurrentMode = parkedQueueHead?.modeChanged
+        && parkedQueueHead.expectedMode === bs?.modeState?.mode;
+      async function handleModeChipSwitch(target, { isPlan, reconfirm }) {
         if (!bridge.available || !bridge.interaction) return;
+        if (reconfirm) {
+          if (reconfirmCurrentMode && activeSessionId) {
+            await bridge.interaction.syncModeState({
+              sessionId: activeSessionId, itemId: parkedQueueHead.id, mode: target,
+            });
+          }
+          return;
+        }
         if (target === 'plan' && !isPlan) {
           await bridge.interaction.setPlanModeNext();
           return;
@@ -4629,7 +4640,8 @@ const ToolWelcomeCard = ({ toolId, t, onSend }) => {
                       />
                     );
                   })()}
-                  <ComposerModeChip t={t} bs={bs} compact={composerCompact} onSwitch={handleModeChipSwitch} />
+                  <ComposerModeChip t={t} bs={bs} compact={composerCompact} onSwitch={handleModeChipSwitch}
+                    reconfirmCurrentMode={reconfirmCurrentMode} />
                   {/* Scheduled run conversations expose no swarm toggle:
                       the backend's swarm_mode_available excludes them (the
                       engine always assembles plain config there), so the

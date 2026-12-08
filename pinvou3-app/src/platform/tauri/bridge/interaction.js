@@ -60,8 +60,9 @@ async function toggleSuperPerm() { return pinvouSharedtauriInteraction().toggleS
   //    才返回"的顺序（审计意见），epoch 一并覆盖在途与已完成两种顺序。
   //    epoch 表与 bump/权威写回由 bridge.js 共享（评审 P1）：任何权威
   //    modeState 写回一律走 applyAuthoritativeModeState，禁止散点手工写。
-  async function syncModeState() {
+  async function syncModeState(queueConfirmation) {
     const sid = state.activeSessionId;
+    if (queueConfirmation && queueConfirmation.sessionId !== sid) return;
     if (!sid) {
       // Draft state: show the current lane's global default (two-lane
       // semantics), no longer a constant yolo.
@@ -83,7 +84,15 @@ async function toggleSuperPerm() { return pinvouSharedtauriInteraction().toggleS
         });
         return;
       }
-      state.modeState = { mode: ms.mode ?? null, multiAgent: !!ms.multi_agent };
+      const parkedHead = state.queued[0];
+      if (queueConfirmation && parkedHead?.modeChanged
+        && parkedHead.id === queueConfirmation.itemId
+        && parkedHead.expectedMode === queueConfirmation.mode
+        && ms.mode === queueConfirmation.mode) {
+        applyAuthoritativeModeState(sid, ms, queueConfirmation.mode);
+      } else {
+        state.modeState = { mode: ms.mode ?? null, multiAgent: !!ms.multi_agent };
+      }
     } catch {
       // get 失败同样不得用默认值覆盖已发生的权威改写。
       if ((modeStateEpochs[sid] || 0) !== epoch) return;
@@ -264,7 +273,9 @@ function isActionablePlanCard(sid, itemId, planId) { return pinvouSharedtauriInt
   // discardPlan / exitPlanToYolo payload 统一在 shared/bridge-shared-helpers.js
   // （web 车道同段逐字一致）；lane 只保留转发壳。
   async function discardPlan(itemId, planId) { return pinvouSharedtauriInteraction().discardPlan(itemId, planId); }
-  async function exitPlanToYolo(targetSessionId) { return pinvouSharedtauriInteraction().exitPlanToYolo(targetSessionId); }
+  async function exitPlanToYolo(targetSessionId, options) {
+    return pinvouSharedtauriInteraction().exitPlanToYolo(targetSessionId, options);
+  }
   // 灯泡 toggle：plan ↔ yolo
 async function setPlanModeNext() { return pinvouSharedtauriInteraction().setPlanModeNext(); }
   // 多智能体开关（ADR-0006）：模型列表下方的会话级开关。后端做名册装配
@@ -466,7 +477,7 @@ async function submitUserInput(itemId, toolCallId, answers, questions) { return 
       stopThinking,
       acceptPlan,
       discardPlan,
-      exitPlanToYolo,
+      exitPlanToYolo: (targetSessionId) => exitPlanToYolo(targetSessionId, { resumeQueued: true }),
       setPlanModeNext,
       setDraftMode,
       setModeLane,
