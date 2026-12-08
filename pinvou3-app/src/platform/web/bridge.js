@@ -5573,7 +5573,27 @@ function setModeLane(lane) { return pinvouSharedweb().setModeLane(lane); }
           };
         }
       }
-    } catch (e) { addSystemItem(bt("switchModeFailed") + e); }
+    } catch (e) {
+      addSystemItem(bt("switchModeFailed") + e);
+      // Reconcile the committed result (review item 2, the tauri lane's
+      // twin): a second draft click bumps modeDefaultsEpoch BEFORE its own
+      // outcome is known, so an earlier request that DID commit has its
+      // success response dropped by the stale-epoch check above. If the
+      // newer request then fails, the selector would keep showing a value
+      // NEITHER request committed while storage holds the first target.
+      // Epoch-guarded authoritative re-read (the setAskOnGuardrail /
+      // refreshModeDefaults discipline): capture before the read is issued,
+      // verify after it returns — an update landing inside the window wins,
+      // and a failed re-read keeps the current mirror.
+      const epochAtReconcile = modeDefaultsEpoch;
+      try {
+        const defaults = await invoke("get_mode_defaults");
+        if (defaults && epochAtReconcile === modeDefaultsEpoch) {
+          state.modeDefaults = defaults;
+          if (!state.activeSessionId) state.modeState = currentDraftModeState();
+        }
+      } catch { /* keep the current mirror; the notice above covers the failure */ }
+    }
     notify();
   }
 

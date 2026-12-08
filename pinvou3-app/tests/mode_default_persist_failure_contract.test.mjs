@@ -61,6 +61,8 @@ function loadTauriInteraction(invokeResponder) {
       calls.invoke.push([name, args]);
       if (invokeResponder) return invokeResponder(name, args);
       if (name === 'set_mode_default') return Promise.resolve(state.modeDefaults);
+      // 失败对账（评审 item 2）的权威重读：后端事实 = 当前存储的默认镜像。
+      if (name === 'get_mode_defaults') return Promise.resolve(state.modeDefaults);
       return Promise.resolve({ mode: 'yolo', multi_agent: false });
     },
     runSyncOnSession(sid, fn) { fn(); },
@@ -177,14 +179,18 @@ function bootWebBridge(invokeResponder) {
 const PERSIST_ERROR = new Error('save settings failed: settings.json is a directory');
 
 test('tauri: set_mode_default 持久化失败 → setDraftMode 保持权威态并显式报错', async () => {
-  const rt = loadTauriInteraction((name) => {
+  let rt;
+  rt = loadTauriInteraction((name) => {
     if (name === 'set_mode_default') return Promise.reject(PERSIST_ERROR);
+    // 失败对账（评审 item 2）的权威重读：单次失败时后端事实 = 旧默认，
+    // 重读收敛到同一值（显示面不变——本用例的断言口径）。
+    if (name === 'get_mode_defaults') return Promise.resolve(rt.state.modeDefaults);
     return Promise.resolve({ mode: 'yolo', multi_agent: false });
   });
   const beforeDefaults = JSON.stringify(rt.state.modeDefaults);
   await rt.api.setDraftMode('auto');
   assert.equal(JSON.stringify(rt.state.modeDefaults), beforeDefaults,
-    '保存失败不得把（旧/空）默认当成功收下：modeDefaults 不变');
+    '保存失败不得把（旧/空）默认当成功收下：modeDefaults 不变（失败对账读回同一权威值）');
   assert.equal(rt.state.modeState.mode, 'yolo',
     '草稿芯片不得画成 target：失败保持权威态（不切到 auto）');
   assert.equal(rt.state.pendingDraftMode, null, '失败不得暂存显式选择');
@@ -208,6 +214,8 @@ test('tauri: set_mode_default 成功 → modeDefaults 更新且草稿芯片画 t
 test('web: set_mode_default 持久化失败 → setDraftMode 保持权威态并显式报错', async () => {
   const rt = bootWebBridge((name) => {
     if (name === 'set_mode_default') return Promise.reject(PERSIST_ERROR);
+    // 失败对账（评审 item 2）的权威重读：单次失败时后端事实 = 旧默认。
+    if (name === 'get_mode_defaults') return Promise.resolve(rt.view().modeDefaults);
     return Promise.resolve(null);
   });
   // 未绑定 work 草稿的启动基线是解析后的默认档（当前为 auto）；target 取
@@ -239,3 +247,86 @@ test('web: set_mode_default 成功 → 草稿芯片画 target（对照）', asyn
   assert.deepEqual(view.modeDefaults, { work: 'plan', code: null });
   assert.equal(view.modeState.mode, 'plan', '成功切换草稿芯片画 target（现行为不变）');
 });
+
+// ── 评审 item 2：二次点击使首次已提交的成功失效（竞态对账）──────────────
+// 时序：点击 Plan（后端提交成功、响应延迟）→ 响应到达前点击 Yolo（入口
+// 先 bump epoch → 后端写失败）。旧代码：第一次请求的成功响应被陈旧 epoch
+// 丢弃、失败路径无任何权威重读 → 选择器停在两次请求都没提交的 yolo 上，
+// 而存储已是 plan。修复：失败路径发起 epoch 保护的 get_mode_defaults 对账，
+// 收敛到后端已提交的值。变异判别：删掉 catch 内对账块 → modeDefaults 停
+// 在 'yolo' → 下方两条用例红（tauri 与 web 双臂）。
+const SECOND_REQUEST_FAILURE = new Error('acquire settings lock failed: keychain unavailable');
+
+function raceResponder() {
+  let setModeDefaultCalls = 0;
+  const invokeNames = [];
+  return {
+    invokeNames,
+    responder(name, args) {
+      invokeNames.push(name);
+      if (name === 'set_mode_default') {
+        setModeDefaultCalls += 1;
+        if (setModeDefaultCalls === 1) {
+          // 首次请求（target plan）：后端已提交，响应延迟返回。
+          return new Promise(resolve => setTimeout(() => resolve({ work: 'plan', code: null }), 30));
+        }
+        if (setModeDefaultCalls === 2) {
+          // 二次请求（target yolo）：后端写失败（锁/keychain 类 Err）。
+          return new Promise((_, reject) => setTimeout(() => reject(SECOND_REQUEST_FAILURE), 20));
+        }
+        return Promise.resolve({ work: args.mode, code: null });
+      }
+      if (name === 'get_mode_defaults') return Promise.resolve({ work: 'plan', code: null });
+      return Promise.resolve({ mode: 'yolo', multi_agent: false });
+    },
+  };
+}
+
+test('tauri: 竞态——首写已提交、二次覆盖写失败 → 失败对账收敛到已提交值', async () => {
+  const race = raceResponder();
+  const rt = loadTauriInteraction(race.responder);
+  // 点击 1（plan）在途时点击 2（yolo）：入口先 bump epoch，首写成功响应
+  // 必被陈旧 epoch 丢弃——只有失败路径的对账能把显示拉回已提交值。
+  const first = rt.api.setDraftMode('plan');
+  const second = rt.api.setDraftMode('yolo');
+  await Promise.allSettled([first, second]);
+  assert.equal(rt.state.modeDefaults.work, 'plan',
+    '失败对账必须把镜像收敛到后端已提交的值（首次写已提交 plan；旧代码停留在点击前的 yolo）');
+  assert.equal(rt.state.modeState.mode, 'plan',
+    '草稿芯片经 currentDraftModeState 重推，显示已提交值（不再与存储脱节）');
+  const sys = rt.state.chatItems.filter(item => item.type === 'system');
+  assert.ok(sys.some(item => String(item.text).includes('switchModeFailed')),
+    '二次写失败的错误通告仍在（对账不吞错误）');
+  assert.ok(race.invokeNames.includes('get_mode_defaults'),
+    '失败路径必须发起一次权威重读（invoke 序列可观测）');
+  assert.deepEqual(race.invokeNames.filter(name => name === 'get_mode_defaults'), ['get_mode_defaults'],
+    '对账重读恰好一次（不发风暴）');
+});
+
+test('web: 竞态——首写已提交、二次覆盖写失败 → 失败对账收敛到已提交值', async () => {
+  const race = raceResponder();
+  const rt = bootWebBridge(race.responder);
+  const first = rt.flat.setDraftMode('plan');
+  const second = rt.flat.setDraftMode('yolo');
+  await Promise.allSettled([first, second]);
+  const view = rt.view();
+  assert.equal(view.modeDefaults.work, 'plan',
+    'web 孪生同形：失败对账必须把镜像收敛到后端已提交的值');
+  assert.equal(view.modeState.mode, 'plan',
+    'web 草稿芯片经 currentDraftModeState 重推，显示已提交值');
+  assert.ok(race.invokeNames.includes('get_mode_defaults'),
+    'web 失败路径必须发起一次权威重读');
+});
+
+// 对账的 epoch 纪律源码 pin（双桥）：捕获于重读发起前、校验于返回后——
+// 删掉校验（或只写死读回）变异仍会让在途更新的权威写被陈旧读取覆盖。
+for (const [label, source] of [
+  ['tauri interaction', readApp('src', 'platform', 'tauri', 'bridge', 'interaction.js')],
+  ['web bridge', readApp('src', 'platform', 'web', 'bridge.js')],
+]) {
+  assert.match(
+    source,
+    /const epochAtReconcile = modeDefaultsEpoch;\s*\n\s*try \{\s*\n\s*const defaults = await invoke\("get_mode_defaults"\);\s*\n\s*if \(defaults && epochAtReconcile === modeDefaultsEpoch\) \{\s*\n\s*state\.modeDefaults = defaults;\s*\n\s*if \(!state\.activeSessionId\) state\.modeState = currentDraftModeState\(\);/,
+    `${label}: setDraftMode 失败对账必须带 epoch 捕获-校验纪律（同 setAskOnGuardrail 的 P3 对账）`,
+  );
+}
