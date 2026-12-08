@@ -447,23 +447,41 @@ const ArtifactTileIcon = ({ name, tileCls = 'w-9 h-9 rounded-[10px]', glyphCls =
         setTab(key);
       }
 
+      // 纯导航动作（退出全屏 / 关闭面板）不得被 flush 的落定口径挡住
+      // （PR #940 审查 L08 P0）：保存持续失败时（例如 10MiB 大小拒绝——本
+      // 面板的 fullscreenDownloadReady 入口就是以这种持续失败为前提），
+      // saveNow 恒返回 false，全屏面板的唯一退出路径（本 toggle 与关闭按钮）
+      // 若仍要求落定，用户会被困在整屏 portal 里只能重启应用。
+      // 因此导航前仍尽力 flush 一次（把能落盘的内容落盘），但 flush 的结果
+      // ——包括失败与异常——一律不阻断导航。未落定的草稿不会因此丢失：
+      // saveNow 在写入前已按路径登记草稿缓存（rememberMarkdownDraft），重挂
+      // 面板会按路径恢复；卸载后的迟到结算由 editorMountedRef +
+      // mayDiscardMarkdownDraft 挡住，不会按路径清掉新实例的新稿。
+      // 破坏性动作（切换产物 preview、切换标签 handleTabSelect、换 session
+      // 丢弃选中）不受本函数影响，仍严格等待落定才交出控制权——它们会销毁
+      // 当前编辑上下文，必须先确知草稿已落盘。
+      async function navigateAfterBestEffortFlush(navigate) {
+        try {
+          await flushMarkdownPreview();
+        } catch {
+          // 保存通道异常同样不得阻断导航：用户必须始终能离开全屏。
+        }
+        navigate();
+      }
+
       async function handleClose() {
-        const ok = await flushMarkdownPreview();
-        if (ok) onClose?.();
+        await navigateAfterBestEffortFlush(() => onClose?.());
       }
 
       // 布局切换（侧栏↔全屏）即卸载重挂面板与编辑器（2026-11-28 评审 P2-②
       // 第三轮）：旧实例的在途保存若拖到新实例装载、用户续写之后才结算，
-      // 按路径清缓存就会清掉新稿。与 handleClose 同一纪律——先走 flush 的
-      // 落定口径（写入确成且草稿已落定，含转换器未就绪、只存在于编辑区的
-      // 未投影输入），未落定不交出控制权：编辑器保持打开呈现未保存/保存
-      // 失败状态，草稿交给防抖保存与就地重试，而不是被迟到结算清掉。
+      // 按路径清缓存就会清掉新稿——该风险由编辑器侧的 editorMountedRef 核对
+      // 承担（mayDiscardMarkdownDraft 要求本实例仍是活动编辑器），不再由这里
+      // 的落定闸门承担：闸门只会把持续保存失败的用户困在全屏里。
       // ChatView 的 onToggleFullscreen 按布尔直设目标态，等待窗口内的重复
       // 点击是幂等的。
       async function handleToggleFullscreen() {
-        const ok = await flushMarkdownPreview();
-        if (!ok) return;
-        onToggleFullscreen?.();
+        await navigateAfterBestEffortFlush(() => onToggleFullscreen?.());
       }
 
       // 编辑器保存/重读成功 → 更新预览与元信息（2026-11-27 评审 P2-2）。

@@ -7,7 +7,7 @@
 // localization can consume it without a second extraction; this module is
 // its only production consumer today and keeps re-exporting `errorCode` as
 // part of its public surface.
-import { errorCode, localizedErrorMessage } from '../../shared/user-facing-error.js';
+import { errorCode } from '../../shared/user-facing-error.js';
 
 // Round-37 F3 (review #455): the install channels' consent-failure marker,
 // mirroring `scope::CONSENT_SYNC_FAILURE_MARKER` on the Rust side (both pinned
@@ -109,41 +109,4 @@ function releaseBusy(busyId, toolId) {
   return busyId === toolId ? null : busyId;
 }
 
-function localizeConnectorAlert(alert, storeCopy, detailCopy) {
-  if (!alert || !alert.connectorAlert) return alert;
-  const toolId = alert.toolId;
-  const toolName = (storeCopy.toolNames && storeCopy.toolNames[toolId]) || toolId;
-  if (alert.connectorAlert === 'connected') {
-    return {
-      ...alert,
-      title: storeCopy.connectedTool(toolName),
-      subtitle: alert.showEnabled ? detailCopy.actions.enabled : '',
-    };
-  }
-  if (alert.connectorAlert === 'disconnected') {
-    return { ...alert, title: storeCopy.disconnectedTool(toolName), subtitle: '' };
-  }
-  // 'retry' = 后端在等上一个流程归还门闩,不是连接失败,别用失败文案吓人。
-  // - subtitle 必须非空:否则 TsAlert 会落到 installHint/removeHint 的兜底文案;
-  // - 关掉"新建会话"按钮:那是给"配置成功、需新建会话才生效"用的提示,
-  //   挂在"稍后重试"上语义不符。
-  if (alert.connectorAlert === 'retry') {
-    return {
-      ...alert,
-      title: storeCopy.connectBusy(toolName),
-      subtitle: storeCopy.connectBusyHint,
-      suppressNewChat: true,
-    };
-  }
-  return {
-    ...alert,
-    title: storeCopy.connectFailed(toolName),
-    subtitle: localizedErrorMessage(
-      { code: alert.errorCode },
-      storeCopy.connectorErrors,
-      storeCopy.connectorErrors.unknown,
-    ),
-  };
-}
-
-export { applyConnectorFailure, connectorErrorCopy, connectorErrorCodeForStep, connectorFailure, connectorUiStep, errorCode, localizeConnectorAlert, releaseBusy };
+export { applyConnectorFailure, connectorErrorCopy, connectorErrorCodeForStep, connectorFailure, connectorUiStep, errorCode, releaseBusy };
