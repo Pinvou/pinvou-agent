@@ -2,11 +2,11 @@ import { useMemo, useState } from 'react';
 import { RefreshCw, Search, X } from '../../components/icons.jsx';
 import {
   FILTER_VISIBLE_ROW_LIMIT,
+  draftEffectiveRoute,
   factSourceLabelKey,
   filterModelRows,
   formatTokensCount,
   keysHit,
-  effectiveRouteKey,
   modelDuplicationKeys,
   normalizeDiscoveredRows,
 } from './endpoint-model-picker-logic.js';
@@ -47,6 +47,9 @@ const PICKER_RENDER_CAP = 200;
  *   全部添加 button; the ACP line omits the prop and gets no batch button.
  * - `baseUrl` base URL the listing was probed with; keys the saved-model
  *   dedup (id + base_url).
+ * - `vendor` retained vendor stamp the row adds would save with
+ *   (round-16b zhuowp P2): the row route fold carries it so the picker's
+ *   saved/dedup judgment agrees with the landed record.
  * - `savedKeys` Set of saved-model keys (savedModelKeys()); matching rows are
  *   tagged 已保存 and their add button is disabled.
  * - `pickBusy` optional: a row-add save is in flight (round-3 review M3) —
@@ -62,7 +65,7 @@ const PICKER_RENDER_CAP = 200;
  * - `t` the i18n dictionary prop passed down the SettingsView tree (same
  *   pattern as ReasoningTierPicker; no direct i18n import here).
  */
-const EndpointModelPicker = ({ open, onClose, listing, loading, onPick, filterable = true, onAddAll, baseUrl, savedKeys, addNotice, pickBusy = false, endpointMode = '', preset = '', t }) => {
+const EndpointModelPicker = ({ open, onClose, listing, loading, onPick, filterable = true, onAddAll, baseUrl, savedKeys, addNotice, pickBusy = false, endpointMode = '', preset = '', vendor = '', t }) => {
   const settingsCopy = t.uiSettingsDetail;
   const [filterDraft, setFilterDraft] = useState('');
   // Rows pipeline memoized on [listing, filterDraft] (round-1 review M7):
@@ -95,7 +98,7 @@ const EndpointModelPicker = ({ open, onClose, listing, loading, onPick, filterab
     const seenKeys = new Set();
     let addable = 0;
     for (const row of rows) {
-      const rowKeys = modelDuplicationKeys(row.id, baseUrl, effectiveRouteKey(endpointMode, preset, row.id, baseUrl), preset);
+      const rowKeys = modelDuplicationKeys(row.id, baseUrl, draftEffectiveRoute(endpointMode, preset, row.id, baseUrl, vendor), preset);
       if (keysHit(rowKeys, seenKeys)) continue;
       for (const key of rowKeys) seenKeys.add(key);
       if (!savedSet) {
@@ -105,9 +108,9 @@ const EndpointModelPicker = ({ open, onClose, listing, loading, onPick, filterab
       if (!keysHit(rowKeys, savedSet)) addable += 1;
     }
     return addable;
-  }, [rows, savedSet, baseUrl, endpointMode, preset]);
+  }, [rows, savedSet, baseUrl, endpointMode, preset, vendor]);
   if (!open) return null;
-  const dupKeyOf = row => modelDuplicationKeys(row.id, baseUrl, effectiveRouteKey(endpointMode, preset, row.id, baseUrl), preset);
+  const dupKeyOf = row => modelDuplicationKeys(row.id, baseUrl, draftEffectiveRoute(endpointMode, preset, row.id, baseUrl, vendor), preset);
   // Status copy: map the serde ListingStatus onto the tri-lingual hints;
   // transport errors reuse the existing connectionMessages voices so a
   // timeout/DNS failure reads like the connection test next to the button.

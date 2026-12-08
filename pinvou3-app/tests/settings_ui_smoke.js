@@ -676,7 +676,7 @@ assert.match(
 );
 assert.match(
   settingsViewSource,
-  /const formPair = identityPair\(model\.trim\(\), baseUrl\.trim\(\), effectiveRouteKey\(endpointMode, preset, model\.trim\(\), baseUrl\.trim\(\)\), preset\);[\s\S]{0,700}const editingPair = initial && initial\.id\s*\n\s*\? identityPair\(initial\.model, initial\.base_url, savedModelEffectiveRoute\(initial\), initial\.preset\)\s*\n\s*: null;\s*\n\s*const savedOthers = savedIdentityPairs\(\(models \|\| \[\]\)\.filter\(saved => saved && saved\.id !== initial\.id\)\)\s*\n\s*\.filter\(other => !editingPair \|\| other\.exact !== editingPair\.exact\);/,
+  /const formPair = identityPair\(model\.trim\(\), baseUrl\.trim\(\), draftEffectiveRoute\(endpointMode, preset, model\.trim\(\), baseUrl\.trim\(\), vendor\), preset\);[\s\S]{0,700}const editingPair = initial && initial\.id\s*\n\s*\? identityPair\(initial\.model, initial\.base_url, savedModelEffectiveRoute\(initial\), initial\.preset\)\s*\n\s*: null;\s*\n\s*const savedOthers = savedIdentityPairs\(\(models \|\| \[\]\)\.filter\(saved => saved && saved\.id !== initial\.id\)\)\s*\n\s*\.filter\(other => !editingPair \|\| other\.exact !== editingPair\.exact\);/,
   'the form guard must build identity PAIRS over the saved list minus the edited record, then drop any pair sharing the edited record exact key (round-36 browser evidence: the detector-row edit path passes a draft id, so the record itself stayed in others and conflicted with itself, defeating the introduced test)',
 );
 assert.match(
@@ -754,7 +754,7 @@ assert.match(
 );
 assert.match(
   settingsViewSource,
-  /const formKeys = modelDuplicationKeys\(model\.trim\(\), baseUrl\.trim\(\), effectiveRouteKey\(endpointMode, preset, model\.trim\(\), baseUrl\.trim\(\)\), preset\);\s*if \(inFlightHits\(formKeys\)\) return;/,
+  /const formKeys = modelDuplicationKeys\(model\.trim\(\), baseUrl\.trim\(\), draftEffectiveRoute\(endpointMode, preset, model\.trim\(\), baseUrl\.trim\(\), vendor\), preset\);\s*if \(inFlightHits\(formKeys\)\) return;/,
   'doSave must refuse an identity already in flight from another entry (endpoint pick/batch/local row) — the ref-only shape cannot see across entries or remounts; the identity carries the effective wire route (r10 review P2) and BOTH identity keys (round-35 review P2)',
 );
 assert.match(
@@ -764,7 +764,7 @@ assert.match(
 );
 assert.match(
   settingsViewSource,
-  /const pickKeys = modelDuplicationKeys\(row\.id, baseUrl\.trim\(\), effectiveRouteKey\(endpointMode, preset, row\.id, baseUrl\.trim\(\)\), preset\);\s*if \(inFlightHits\(pickKeys\)\) return;/,
+  /const pickKeys = modelDuplicationKeys\(row\.id, baseUrl\.trim\(\), draftEffectiveRoute\(endpointMode, preset, row\.id, baseUrl\.trim\(\), vendor\), preset\);\s*if \(inFlightHits\(pickKeys\)\) return;/,
   'the endpoint pick must refuse an identity already in flight (the local-save-pending → endpoint re-add repro) and register its own — note rows key on row.id, the payload model field; the identity carries the effective wire route (r10 review P2) and BOTH identity keys (round-35 review P2)',
 );
 assert.match(

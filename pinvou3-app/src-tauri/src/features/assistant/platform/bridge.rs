@@ -1361,8 +1361,14 @@ impl Pinvou3Bridge {
             // entirely user-entered, with no model-name matching. The same
             // operator suppression as [`Self::uses_responses_wire`] applies,
             // landing the group on its vendor "openai" Chat route so this
-            // arm and the wire gate stay consistent.
-            ModelPreset::OpenaiResponses if !self.responses_wire_suppressed() => {
+            // arm and the wire gate stay consistent. Round-16b (zhuowp P2):
+            // an explicit per-record endpoint_mode yields the same way — a
+            // record explicitly configured for Chat keeps the vendor "openai"
+            // Chat route on both layers.
+            ModelPreset::OpenaiResponses
+                if !self.responses_wire_suppressed()
+                    && self.explicit_responses_mode() != Some(false) =>
+            {
                 RESPONSES_ROUTE_PROVIDER.to_string()
             }
             ModelPreset::OpenaiResponses => "openai".to_string(),
@@ -1381,6 +1387,29 @@ impl Pinvou3Bridge {
         std::env::var("DEEPSEEK_PROVIDER").is_ok()
             || std::env::var("DEEPSEEK_MODEL").is_ok()
             || is_official_deepseek_base_url(&self.base_url())
+    }
+
+    /// Explicit per-record wire declaration (round-16b, zhuowp P2): a
+    /// non-empty saved `endpoint_mode` is authoritative on the identity
+    /// ([`SavedModel::effective_route`] returns it verbatim, before any
+    /// derived arm) and must be authoritative on the wire too. Returns
+    /// `Some(true)` when the record explicitly declares the Responses wire
+    /// (`openai_responses` — the same string the identity books for the
+    /// preset-derived Responses route), `Some(false)` for any other
+    /// explicit declaration (Chat, full-Chat-Completions, Anthropic — none
+    /// of them is the Responses wire), and `None` when the record leaves
+    /// the mode empty and the derived arms decide. Consumed by
+    /// [`Self::uses_responses_wire`] and the `ModelPreset::OpenaiResponses`
+    /// arm of [`Self::provider`] so the wire gate and the engine landing
+    /// can never disagree — the same single-source rule the operator
+    /// suppression already follows.
+    fn explicit_responses_mode(&self) -> Option<bool> {
+        let mode = self
+            .effective_model()
+            .and_then(|m| m.endpoint_mode.as_deref())
+            .map(str::trim)
+            .filter(|mode| !mode.is_empty())?;
+        Some(mode.eq_ignore_ascii_case("openai_responses"))
     }
 
     /// Whether the current route switches to the OpenAI Responses wire (the
@@ -1403,9 +1432,19 @@ impl Pinvou3Bridge {
     /// prefix match); the official-DeepSeek endpoint guard likewise wins.
     /// [`Self::provider`]'s preset arm applies the same predicate, so the
     /// gate documented here is the sole decider of the engine landing.
+    ///
+    /// Round-16b (zhuowp P2): also yields to an explicit per-record
+    /// `endpoint_mode` ([`Self::explicit_responses_mode`]) — the identity
+    /// honors it before every derived arm, so an official OpenAI record
+    /// explicitly configured for Chat keeps the Chat wire instead of
+    /// silently riding Responses while dedup books the two records as
+    /// distinct identities for the same actual wire.
     fn uses_responses_wire(&self) -> bool {
         if self.responses_wire_suppressed() {
             return false;
+        }
+        if let Some(explicit) = self.explicit_responses_mode() {
+            return explicit;
         }
         let model = self.effective_model();
         let preset = model
@@ -10543,6 +10582,105 @@ mod tests {
             "openai",
             "gate and engine landing must agree under the pin"
         );
+    }
+
+    /// An explicit per-record `endpoint_mode` wins before every derived arm
+    /// (round-16b, zhuowp P2): the identity (`SavedModel::effective_route`)
+    /// honors it first, so the wire gate and the `OpenaiResponses` preset arm
+    /// must fold the same input — an official OpenAI record explicitly
+    /// configured for Chat keeps the Chat wire on BOTH layers, and an
+    /// explicit `openai_responses` declaration at a non-official host rides
+    /// the Responses wire the identity already books. Without the fold an
+    /// official-Chat record and a custom Responses entry for the same
+    /// (model, base_url) pass dedup as distinct identities while the bridge
+    /// lands both on the same named Responses route — two selectable rows,
+    /// one actual wire.
+    #[test]
+    fn explicit_endpoint_mode_wins_on_the_responses_wire() {
+        let (_lock, _env) = locked_env(&[
+            "DEEPSEEK_MODEL",
+            "DEEPSEEK_PROVIDER",
+            "DEEPSEEK_BASE_URL",
+            "DEEPSEEK_API_KEY",
+        ]);
+
+        // A. official OpenAI × GPT id × explicit `chat`: the derived arm
+        //    would flip this record to Responses; the explicit mode must win
+        //    on the identity, the wire gate, and the engine landing.
+        let mut a = fixture_bridge();
+        set_active_model(
+            &mut a,
+            ModelPreset::Openai,
+            "gpt-6-sol",
+            "https://api.openai.com/v1",
+            "k",
+        );
+        a.prefs.advanced.saved_models[0].endpoint_mode = Some("chat".into());
+        assert_eq!(
+            a.prefs.advanced.saved_models[0].effective_route(),
+            "chat",
+            "the identity books the explicit mode verbatim"
+        );
+        assert!(
+            !a.uses_responses_wire(),
+            "explicit chat must keep the Chat wire"
+        );
+        assert_eq!(a.engine_route_provider(), "openai");
+
+        // B. the same record without the explicit mode rides Responses (the
+        //    derived arm this pin guards) — proves A's suppression is the
+        //    endpoint_mode, not the fixture.
+        let mut b = fixture_bridge();
+        set_active_model(
+            &mut b,
+            ModelPreset::Openai,
+            "gpt-6-sol",
+            "https://api.openai.com/v1",
+            "k",
+        );
+        assert!(b.uses_responses_wire());
+        assert_eq!(b.engine_route_provider(), RESPONSES_ROUTE_PROVIDER);
+
+        // C. explicit `openai_responses` at a non-official host: the derived
+        //    arm cannot fire (aggregator), but the explicit declaration is
+        //    the same opt-in the custom Responses group encodes — identity
+        //    and wire agree on Responses.
+        let mut c = fixture_bridge();
+        set_active_model(
+            &mut c,
+            ModelPreset::OpenaiCompatible,
+            "gpt-6-sol",
+            "https://relay.example.test/v1",
+            "k",
+        );
+        c.prefs.advanced.saved_models[0].endpoint_mode = Some("openai_responses".into());
+        assert_eq!(
+            c.prefs.advanced.saved_models[0].effective_route(),
+            "openai_responses"
+        );
+        assert!(c.uses_responses_wire());
+        assert_eq!(c.engine_route_provider(), RESPONSES_ROUTE_PROVIDER);
+
+        // D. the custom Responses group with an explicit `chat` override:
+        //    the preset arm must yield the same way the gate does (the
+        //    group's by-definition opt-in loses to the record's explicit
+        //    mode, exactly like the operator suppression does).
+        let mut d = fixture_bridge();
+        set_active_model(
+            &mut d,
+            ModelPreset::OpenaiResponses,
+            "gpt-6-sol",
+            "https://relay.example.test/v1",
+            "k",
+        );
+        d.prefs.advanced.saved_models[0].endpoint_mode = Some("chat".into());
+        assert!(!d.uses_responses_wire());
+        assert_eq!(
+            d.provider(),
+            "openai",
+            "the OpenaiResponses arm yields to the explicit chat mode too"
+        );
+        assert_eq!(d.engine_route_provider(), "openai");
     }
 
     /// The Responses named-custom table must carry the keyless declaration

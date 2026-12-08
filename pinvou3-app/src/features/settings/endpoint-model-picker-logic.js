@@ -159,6 +159,23 @@ export function isOfficialOpenaiBaseUrl(baseUrl) {
   // sonar super-linear guard rejects the equivalent quantified pattern.
   let normalized = String(baseUrl || '').trim();
   while (normalized.endsWith('/')) normalized = normalized.slice(0, -1);
+  // Round-16b (zhuowp P2): the form side feeds this predicate the RAW
+  // endpoint input, which may be the full completion URL
+  // (`…/v1/chat/completions`) — persistence rewrites that to its base
+  // (strip_chat_completions_suffix, prefs/model.rs) before the record is
+  // ever listed, and the dedup URL key already folds the same suffix
+  // (normalizeBaseUrlKey). Fold it here too (idempotent loop — the native
+  // pipeline strips at several stages, each re-trimming the slash), or an
+  // official GPT entry typed by its completion URL derives a Chat route on
+  // the form side while the saved record derives Responses, and the
+  // identity splits around the same wire. The Rust arm needs no fold: it
+  // only ever sees the persistence-normalized stored base_url. The loop
+  // mirrors the Rust fold's shape: tail slashes first, then suffix strips
+  // that re-trim the exposed separator each round.
+  while (normalized.toLowerCase().endsWith('/chat/completions')) {
+    normalized = normalized.slice(0, -'/chat/completions'.length);
+    while (normalized.endsWith('/')) normalized = normalized.slice(0, -1);
+  }
   normalized = normalized.toLowerCase();
   while (normalized.endsWith('/v1')) normalized = normalized.slice(0, -3);
   return normalized === 'https://api.openai.com';
@@ -244,6 +261,37 @@ export function savedModelEffectiveRoute(model) {
     return 'openai_responses';
   }
   return effectiveRouteKey(record.endpoint_mode, record.preset, record.model, record.base_url);
+}
+
+/**
+ * Effective wire route of a FORM DRAFT (round-16b, zhuowp P2): the same
+ * fold as the saved record (savedModelEffectiveRoute) applied to the five
+ * inputs the form retains — endpoint_mode, preset, model, base_url AND the
+ * retained vendor stamp. The vendor-stamped leg only fires for records
+ * whose vendor says openai while the preset does not (CLI/native-created
+ * records can carry that pairing; UI catalog groups cannot), but editing
+ * such a record in the UI is a normal lane — and the draft must be judged
+ * through the SAME fold the save will land, or a vendor-stamped Responses
+ * entry is compared as Chat and can phantom-conflict with an unrelated
+ * Chat entry on the same (model, base_url), disabling Save for a legal
+ * edit. With an empty vendor this is exactly effectiveRouteKey (the vendor
+ * leg cannot fire), so every non-vendor draft keeps its existing key.
+ * @param {string|null|undefined} endpointMode Draft endpoint_mode ('' = derive from preset).
+ * @param {string|null|undefined} preset Draft preset id.
+ * @param {string|null|undefined} modelId Draft wire model id.
+ * @param {string|null|undefined} baseUrl Draft base URL (raw form input; the
+ *   official-host gate folds the completion-URL suffix itself).
+ * @param {string|null|undefined} vendor Retained vendor stamp (may be '').
+ * @returns {string} Route key ('' = default Chat Completions wire).
+ */
+export function draftEffectiveRoute(endpointMode, preset, modelId, baseUrl, vendor) {
+  return savedModelEffectiveRoute({
+    endpoint_mode: endpointMode || null,
+    preset: preset || null,
+    model: modelId,
+    base_url: baseUrl,
+    vendor: vendor || null,
+  });
 }
 
 /**
@@ -505,9 +553,12 @@ export function filterModelRows(rows, query) {
  * @param {string} [preset] - Preset the batch would be saved under (drives
  *   the scoped :latest fold; review P2).
  * @param {number} [limit] - Batch cap (default ADD_ALL_BATCH_LIMIT).
+ * @param {string} [vendor] - Retained vendor stamp the batch would save
+ *   with (round-16b zhuowp P2: the route fold must carry the same vendor
+ *   metadata the save lands — see draftEffectiveRoute).
  * @returns {{addable: Array, truncated: boolean, duplicates: number}} Batch plan; duplicates counts skipped rows.
  */
-export function splitBatchAdd(rows, savedKeys, baseUrl, endpointMode = '', preset = '', limit = ADD_ALL_BATCH_LIMIT) {
+export function splitBatchAdd(rows, savedKeys, baseUrl, endpointMode = '', preset = '', limit = ADD_ALL_BATCH_LIMIT, vendor = '') {
   const all = Array.isArray(rows) ? rows : [];
   const saved = savedKeys instanceof Set ? savedKeys : new Set();
   const seenInBatch = new Set();
@@ -518,7 +569,7 @@ export function splitBatchAdd(rows, savedKeys, baseUrl, endpointMode = '', prese
     // Round-13 (zhuowp P2): the route is PER-ROW now — the official OpenAI
     // preset rides the Responses wire for GPT ids on the official host
     // while non-GPT ids at the same URL keep the Chat wire.
-    const route = effectiveRouteKey(endpointMode, preset, row.id, baseUrl);
+    const route = draftEffectiveRoute(endpointMode, preset, row.id, baseUrl, vendor);
     const keys = modelDuplicationKeys(row.id, baseUrl, route, preset);
     if (keysHit(keys, saved) || keysHit(keys, seenInBatch)) {
       duplicates += 1;

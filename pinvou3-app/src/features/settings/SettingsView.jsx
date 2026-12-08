@@ -49,7 +49,7 @@ import { StatusChip } from './StatusChip.jsx';
 import EndpointModelPicker from './endpoint-model-picker.jsx';
 import {
   ADD_ALL_BATCH_LIMIT,
-  effectiveRouteKey,
+  draftEffectiveRoute,
   identityPair,
   keysHit,
   modelDuplicationKeys,
@@ -1101,7 +1101,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
         // 与本地行/表单保存互斥(复审 P2×2):本地保存待定时经正常界面操作
         // 切到端点行,同一 (model, base_url) 不得再落一次;注册表跨弹窗重开
         // 存活,重开后同样拒发。
-        const pickKeys = modelDuplicationKeys(row.id, baseUrl.trim(), effectiveRouteKey(endpointMode, preset, row.id, baseUrl.trim()), preset);
+        const pickKeys = modelDuplicationKeys(row.id, baseUrl.trim(), draftEffectiveRoute(endpointMode, preset, row.id, baseUrl.trim(), vendor), preset);
         if (inFlightHits(pickKeys)) return;
         // Write-side mirror of the row's savedKeys (review P2 r7): the
         // frozen confirmed identities block the add too, so a stale or
@@ -1162,7 +1162,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
         // addable in the confirm dialog (the loop's own book check would
         // skip it, but the dialog's addable count has to agree).
         for (const key of inFlightModelCreates.listedGenuine) batchSavedKeys.add(key);
-        const { addable, truncated } = splitBatchAdd(normalizeDiscoveredRows(endpointListing), batchSavedKeys, baseUrl.trim(), endpointMode, preset, ADD_ALL_BATCH_LIMIT);
+        const { addable, truncated } = splitBatchAdd(normalizeDiscoveredRows(endpointListing), batchSavedKeys, baseUrl.trim(), endpointMode, preset, ADD_ALL_BATCH_LIMIT, vendor);
         if (addable.length === 0) return;
         // round-5 审 m1(键盘可达的拆批):确认弹窗没有焦点陷阱,键盘用户可
         // 以在批量保存循环进行中改 URL(URL 变更清扫只摘弹窗,已开跑的循环
@@ -1268,7 +1268,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
           for (const row of addable) {
             // 快照 URL/preset(round-5 审 m1):循环期间改 URL 只影响下一轮,
             // 本批行永远落在确认时刻的端点上。
-            const rowKeys = modelDuplicationKeys(row.id, confirmBaseUrl, effectiveRouteKey(endpointMode, preset, row.id, confirmBaseUrl), preset);
+            const rowKeys = modelDuplicationKeys(row.id, confirmBaseUrl, draftEffectiveRoute(endpointMode, preset, row.id, confirmBaseUrl, vendor), preset);
             // 复审 P2 r5:实时镜像(模块级 live listed set)是本行的权威——
             // 闭包三源停在首次 await 前,重开弹窗在本行等待期间落库的同一
             // 身份只出现在实时镜像里。双键查册(round-35 review P2):exact
@@ -1458,7 +1458,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
         // 在途身份互斥(复审 P2×2):端点单行/批量或本地行添加在飞且身份相同
         // 时,本入口直接拒发——弹窗重开后 ref 全部清零,只有模块级注册表还
         // 记得这笔在途创建。
-        const formKeys = modelDuplicationKeys(model.trim(), baseUrl.trim(), effectiveRouteKey(endpointMode, preset, model.trim(), baseUrl.trim()), preset);
+        const formKeys = modelDuplicationKeys(model.trim(), baseUrl.trim(), draftEffectiveRoute(endpointMode, preset, model.trim(), baseUrl.trim(), vendor), preset);
         if (inFlightHits(formKeys)) return;
         const id = initial.__new ? makeModelId() : initial.id;
         const contextTokens = Number(contextWindow);
@@ -2104,7 +2104,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
       // The form's effective route is part of the identity (review P2): a
       // gateway can serve the same model at the same base URL under both
       // protocols, so the saved-key set and the form key must carry it.
-      const formKeys = modelDuplicationKeys(model.trim(), baseUrl.trim(), effectiveRouteKey(endpointMode, preset, model.trim(), baseUrl.trim()), preset);
+      const formKeys = modelDuplicationKeys(model.trim(), baseUrl.trim(), draftEffectiveRoute(endpointMode, preset, model.trim(), baseUrl.trim(), vendor), preset);
       // Round-36 review (J+zhuowp P2, pairwise introduced conflict): the
       // guard compares the OLD and PROPOSED identities against EVERY other
       // record — the edit blocks only when the proposed identity conflicts
@@ -2116,7 +2116,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
       // old identity is always introduced (blocked), and the edited
       // record's own confirmed entry cannot mask or be masked — the
       // pairwise test never sees it.
-      const formPair = identityPair(model.trim(), baseUrl.trim(), effectiveRouteKey(endpointMode, preset, model.trim(), baseUrl.trim()), preset);
+      const formPair = identityPair(model.trim(), baseUrl.trim(), draftEffectiveRoute(endpointMode, preset, model.trim(), baseUrl.trim(), vendor), preset);
       // The record BEING edited is excluded from the conflict universe by
       // its exact identity key — round-36 browser evidence showed the id
       // filter alone can leave the edited record itself inside `others`
@@ -2588,6 +2588,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
             onAddAll={handleAddAllEndpointModels}
             baseUrl={baseUrl.trim()}
             endpointMode={endpointMode}
+            vendor={vendor}
             preset={preset}
             savedKeys={(() => {
               // Round-36 review (zhuowp P2, round eleven): provenance

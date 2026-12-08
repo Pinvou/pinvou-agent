@@ -29,6 +29,7 @@ vm.runInContext(
   `this.factSourceLabelKey = factSourceLabelKey;\n` +
   `this.modelDuplicationKey = modelDuplicationKey;\n` +
   `this.effectiveRouteKey = effectiveRouteKey;\n` +
+  `this.draftEffectiveRoute = draftEffectiveRoute;\n` +
   `this.savedModelKeys = savedModelKeys;\n` +
   `this.normalizeDiscoveredRows = normalizeDiscoveredRows;\n` +
   `this.filterModelRows = filterModelRows;\n` +
@@ -46,6 +47,7 @@ const {
   modelDuplicationKey,
   modelDuplicationKeys,
   effectiveRouteKey,
+  draftEffectiveRoute,
   savedModelKeys,
   savedModelEffectiveRoute,
   isOpenaiResponsesWireModelId,
@@ -228,6 +230,103 @@ test('effectiveRouteKey folds the official OpenAI catalog entry to the Responses
   // Without model/URL context the arm stays off — preset="openai" alone
   // is still the Chat configuration for an unknown id.
   assert.equal(effectiveRouteKey(null, 'openai'), '');
+});
+test('isOfficialOpenaiBaseUrl folds the completion-URL suffix (round-16b zhuowp P2)', () => {
+  // Persistence rewrites a /chat/completions-suffixed URL to its base
+  // (strip_chat_completions_suffix) before the record is ever listed; the
+  // form side feeds this gate the RAW input, so the gate must fold the
+  // same suffix or an official GPT entry typed by its completion URL
+  // derives Chat on the form side while the saved record derives
+  // Responses — the identity splits around the same wire.
+  assert.equal(isOfficialOpenaiBaseUrl('https://api.openai.com/v1/chat/completions'), true);
+  assert.equal(isOfficialOpenaiBaseUrl('https://api.openai.com/Chat/Completions'), true, 'case-insensitive suffix');
+  assert.equal(
+    isOfficialOpenaiBaseUrl('https://api.openai.com/v1/chat/completions/chat/completions/'),
+    true,
+    'idempotent loop, mirroring the multi-stage native strip',
+  );
+  assert.equal(
+    isOfficialOpenaiBaseUrl('https://api.openai.com/v1/messages'),
+    false,
+    'only the completion-URL suffix folds — a foreign path never turns official',
+  );
+  assert.equal(
+    isOfficialOpenaiBaseUrl('https://relay.example.com/v1/chat/completions'),
+    false,
+    'the fold never turns a foreign host official',
+  );
+});
+test('effectiveRouteKey folds a full completion URL for the official host (round-16b zhuowp P2)', () => {
+  assert.equal(
+    effectiveRouteKey(null, 'openai', 'gpt-6.1-sol', 'https://api.openai.com/v1/chat/completions'),
+    'openai_responses',
+    'the completion-URL spelling of the official host rides Responses',
+  );
+  assert.equal(
+    effectiveRouteKey(null, 'openai', 'gpt-6.1-sol', 'https://relay.example.com/v1/chat/completions'),
+    '',
+    'a foreign host keeps the Chat wire at either spelling',
+  );
+});
+test('draftEffectiveRoute carries the retained vendor stamp (round-16b zhuowp P2)', () => {
+  // The record fold books vendor=openai × GPT id × official host as
+  // Responses even when the preset is not openai (CLI/native-created
+  // records can carry that pairing). The form draft must use the SAME
+  // fold the save lands, or editing such a record compares as Chat and
+  // can phantom-conflict with an unrelated Chat entry on the same
+  // (model, base_url), disabling Save for a legal edit.
+  assert.equal(
+    savedModelEffectiveRoute({
+      endpoint_mode: null,
+      preset: 'openai_compatible',
+      model: 'gpt-6.1-sol',
+      base_url: 'https://api.openai.com/v1',
+      vendor: 'openai',
+    }),
+    'openai_responses',
+    'the record fold books the vendor-stamped draft as Responses',
+  );
+  assert.equal(
+    draftEffectiveRoute(null, 'openai_compatible', 'gpt-6.1-sol', 'https://api.openai.com/v1', 'openai'),
+    'openai_responses',
+    'the draft fold agrees with the record fold',
+  );
+  assert.equal(
+    draftEffectiveRoute(null, 'openai_compatible', 'gpt-6.1-sol', 'https://api.openai.com/v1', ''),
+    '',
+    'an empty vendor keeps the Chat key — the vendor leg cannot fire',
+  );
+  assert.equal(
+    draftEffectiveRoute('chat', 'openai_compatible', 'gpt-6.1-sol', 'https://api.openai.com/v1', 'openai'),
+    'chat',
+    'an explicit mode wins before the vendor leg on both layers',
+  );
+});
+test('splitBatchAdd folds the vendor into the batch plan (round-16b zhuowp P2)', () => {
+  // A vendor-stamped official Responses record on disk (as the CLI lands
+  // it) must be skipped by the batch planner when the batch would save
+  // with the same retained vendor — otherwise the plan offers an add the
+  // identity dedup then counts as a duplicate.
+  const rows = normalizeDiscoveredRows({
+    models: [{ id: 'gpt-6.1-sol', context_window_tokens: 1050000, max_output_tokens: 128000 }],
+  });
+  const saved = savedModelKeys([{
+    id: 'saved-1',
+    preset: 'openai_compatible',
+    model: 'gpt-6.1-sol',
+    base_url: 'https://api.openai.com/v1',
+    vendor: 'openai',
+  }]);
+  assert.equal(
+    toHost(splitBatchAdd(rows, saved, 'https://api.openai.com/v1', '', 'openai_compatible', ADD_ALL_BATCH_LIMIT, 'openai')).addable.length,
+    0,
+    'the vendor-aware plan skips the record the vendor-less plan would offer',
+  );
+  assert.equal(
+    toHost(splitBatchAdd(rows, saved, 'https://api.openai.com/v1', '', 'openai_compatible', ADD_ALL_BATCH_LIMIT, '')).addable.length,
+    1,
+    'control: a vendor-less batch plan still offers the row (distinct identity)',
+  );
 });
 test('isOpenaiResponsesWireModelId mirrors the bridge prefix set', () => {
   // The prefix list must equal bridge.rs openai_responses_wire_model's
@@ -557,8 +656,8 @@ test('rows pipeline is memoized and the render is capped with an "N more" footer
   );
   assert.match(
     componentSource,
-    /const addableCount = useMemo\(\(\) => \{[\s\S]*?const rowKeys = modelDuplicationKeys\(row\.id, baseUrl, effectiveRouteKey\(endpointMode, preset, row\.id, baseUrl\), preset\);[\s\S]*?if \(keysHit\(rowKeys, seenKeys\)\) continue;[\s\S]*?if \(!savedSet\) \{\s*\n\s*addable \+= 1;[\s\S]*?\}, \[rows, savedSet, baseUrl, endpointMode, preset\]\);/,
-    'the addable count must be memoized on [rows, savedSet, baseUrl, endpointMode, preset] and counted over CONFIGURATIONS (rows), not key strings — one unsaved local row contributes a dual-key set and must not advertise itself twice (round-36 J P3); each row derives its own effective route (round-16 zhuowp P2: the official-host GPT arm is per-row, so a shared form-level route string would misfold mixed listings), the preset joins the memo with the scoped :latest alias',
+    /const addableCount = useMemo\(\(\) => \{[\s\S]*?const rowKeys = modelDuplicationKeys\(row\.id, baseUrl, draftEffectiveRoute\(endpointMode, preset, row\.id, baseUrl, vendor\), preset\);[\s\S]*?if \(keysHit\(rowKeys, seenKeys\)\) continue;[\s\S]*?if \(!savedSet\) \{\s*\n\s*addable \+= 1;[\s\S]*?\}, \[rows, savedSet, baseUrl, endpointMode, preset, vendor\]\);/,
+    'the addable count must be memoized on [rows, savedSet, baseUrl, endpointMode, preset, vendor] and counted over CONFIGURATIONS (rows), not key strings — one unsaved local row contributes a dual-key set and must not advertise itself twice (round-36 J P3); each row derives its own effective route (round-16 zhuowp P2: the official-host GPT arm is per-row, so a shared form-level route string would misfold mixed listings; round-16b zhuowp P2: the row fold carries the retained vendor stamp the save lands), the preset joins the memo with the scoped :latest alias',
   );
   assert.match(
     componentSource,
