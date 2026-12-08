@@ -3123,8 +3123,8 @@ jobs:
         run: npm --prefix pinvou3-app ci --prefer-offline --no-audit
 
       # TEMPORARY SELF-HEAL (round-6 CI investigation): tracked files under
-      # pinvu3-app/ have been vanishing mid-job on this leg —
-      # `pinvu3-app/package.json` and the pet test file, at varying points
+      # pinvou3-app/ have been vanishing mid-job on this leg —
+      # `pinvou3-app/package.json` and the pet test file, at varying points
       # (runs 48486619637, 148964137772, 148976718152 on node v24.23.0; the
       # checked-out merge ref provably contains them and run 1 on
       # v24.22.3 was intact). The deleter is host-side and asynchronous;
@@ -3133,12 +3133,12 @@ jobs:
       # image / Defender behavior is fixed (infra + #940 informed).
       - name: Restore checkout files deleted mid-job
         run: |
-          git status --porcelain -- pinvu3-app | Select-Object -First 20
-          git checkout -- pinvu3-app
+          git status --porcelain -- pinvou3-app | Select-Object -First 20
+          git checkout -- pinvou3-app
 
       # The pet gate is hermetic (Node built-ins only, staged temp roots).
       - name: Pet asset validation gate suite
-        run: node --test pinvu3-app/tests/pet_asset_validation_gate.test.mjs
+        run: node --test pinvou3-app/tests/pet_asset_validation_gate.test.mjs
 
       # One npm invocation per step: a multi-command pwsh run block only
       # reports the last command's exit code, so a harness that dies before
@@ -3173,12 +3173,12 @@ jobs:
       # diagnostics once #940 lands it.
       - name: Pet gate checkout-state diagnostic (post-runtime)
         run: |
-          Test-Path pinvu3-app/package.json
-          Test-Path pinvu3-app/tests/pet_asset_validation_gate.test.mjs
-          Get-ChildItem pinvu3-app -Name | Select-Object -First 25
+          Test-Path pinvou3-app/package.json
+          Test-Path pinvou3-app/tests/pet_asset_validation_gate.test.mjs
+          Get-ChildItem pinvou3-app -Name | Select-Object -First 25
 
       - name: Windows ACP bridge runtime smoke
-        run: npm --prefix pinvu3-app run test:codex-acp-windows-runtime
+        run: npm --prefix pinvou3-app run test:codex-acp-windows-runtime
 
   macos-codex-runtime-test:
     name: macos-codex-runtime-test
