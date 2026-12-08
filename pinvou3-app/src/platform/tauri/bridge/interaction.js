@@ -84,7 +84,7 @@ async function toggleSuperPerm() { return pinvouSharedtauriInteraction().toggleS
         });
         return;
       }
-      const parkedHead = state.queued[0];
+      const parkedHead = queueConfirmation && state.queued?.[0];
       if (queueConfirmation && parkedHead?.modeChanged
         && parkedHead.id === queueConfirmation.itemId
         && parkedHead.expectedMode === queueConfirmation.mode
