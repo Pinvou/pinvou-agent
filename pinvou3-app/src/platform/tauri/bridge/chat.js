@@ -983,12 +983,9 @@ function restoreUiTurnState(consumed) { return pinvouSharedtauriChatN31666().res
     }
 
     const preparation = consumeUiTurnState();
-    // surfaceFailure=true: a main-path failure (reserve conflict / command
-    // rejection) must reject up to ChatView — it has already cleared the
-    // composer and owns restoring the text; swallowing the error in the
-    // bridge would hollow out the "never silently lose a message" promise
-    // (fifth review round follow-up). With surfaceFailure, doSendFor either
-    // resolves(true) or throws — there is no false branch.
+    // A rejected submission reaches ChatView when it still owns the composer.
+    // After navigation, recover to the source session unless the caller owns
+    // recovery for an internally generated prompt.
     try {
       await doSendFor(
         sid,
@@ -1004,7 +1001,7 @@ function restoreUiTurnState(consumed) { return pinvouSharedtauriChatN31666().res
       if (state.activeSessionId === sid) {
         restoreUiTurnState(preparation.snapshot);
         notify();
-      } else if (sessionModeChanged(err)) {
+      } else if (options?.restoreToDraft !== false) {
         return abandonToOwnSession();
       } else {
         abandonPreparedAttachments();

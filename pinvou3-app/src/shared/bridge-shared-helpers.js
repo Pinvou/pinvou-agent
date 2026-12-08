@@ -5444,7 +5444,9 @@
         modal.transferDispatching = true;
         notify();
         if (state.activeSessionId !== reviewSid || state.pinvouModal !== modal) return;
-        const result = await sendMessage(transferText, { pinvouTransfer: modal.coverage ? "悟" : "品" }, undefined, expectedMode);
+        const result = await sendMessage(
+          transferText, { pinvouTransfer: modal.coverage ? "悟" : "品" }, undefined, expectedMode, { restoreToDraft: false },
+        );
         if (result === false) {
           modal.transferError = "unsent";
           return;
