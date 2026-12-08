@@ -4717,7 +4717,10 @@ mod tests {
         record_stderr_drain(
             &backend.stderr_drains,
             StderrDrain {
-                cancel,
+                // The gate assertions and the finish signal below still need
+                // a handle of their own: Arc is not Copy, and the registry
+                // takes ownership of its clone.
+                cancel: Arc::clone(&cancel),
                 worker: Some(worker),
             },
         );
