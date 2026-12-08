@@ -4395,6 +4395,44 @@ mod tests {
         Pinvou3Bridge::test_fixture(None)
     }
 
+    #[test]
+    fn engine_config_carries_model_recovery_preferences_and_home_directory() {
+        let home = tempfile::tempdir().unwrap();
+        let (_lock, _env) = locked_env(&["PINVOU3_HOME", "DEEPSEEK_API_KEY", "DEEPSEEK_BASE_URL"]);
+        // SAFETY: the shared environment lock covers the overrides and their cleanup.
+        unsafe {
+            std::env::set_var("PINVOU3_HOME", home.path());
+            std::env::set_var("DEEPSEEK_API_KEY", "local-fixture");
+            std::env::set_var("DEEPSEEK_BASE_URL", "http://127.0.0.1:9");
+        }
+        let mut bridge = fixture_bridge();
+        bridge.prefs.model_rate_limit_retry = deepseek_tui::config::RateLimitRetryPolicy {
+            max_attempts: 7,
+            recovery_budget_secs: 240,
+            initial_delay_secs: 3,
+            max_delay_secs: 17,
+        };
+
+        let config = bridge.build_dt_config();
+        let retry = config
+            .retry
+            .expect("retry policy from user preferences")
+            .rate_limit;
+        assert_eq!(
+            (
+                retry.max_attempts,
+                retry.recovery_budget_secs,
+                retry.initial_delay_secs,
+                retry.max_delay_secs,
+            ),
+            (7, 240, 3, 17)
+        );
+        assert_eq!(
+            config.rate_limit_recovery_dir,
+            Some(home.path().join("rate-limit-recovery"))
+        );
+    }
+
     /// Round-34 minor 13: the aux force-empty arm is load-bearing — a
     /// resolver that DOES return roots for an `aux-` id must still deliver
     /// an empty keychain (deleting the guard reds this).

@@ -80,6 +80,8 @@ ordinary network waits still consume that budget.
 
 Provider minimum deadlines persist under `~/.pinvou3/rate-limit-recovery/`,
 keyed by a digest of the quota scope, without credentials or request content.
+New provider deadlines go into the Pinvou directory after upgrading from the
+previous `~/.codewhale/rate-limit-recovery/` location.
 If the client cannot preserve a provider deadline, it stops automatic retries and
 reports the local storage error. Reset persistence does not start tasks. Pinvou's current interactive task policy
 uses user-driven continuation after an interrupted checkpoint; it does not
@@ -103,6 +105,8 @@ The desktop/web bridges and native code conversations show localized waiting
 and interrupted notices with the attempt count. When a notice is created or
 derived from stored history, it shows the attempt/reset time if it is in the
 future. Missing, invalid, or elapsed timestamps use the localized unknown time.
+Native code conversations reload saved recovery rows when reopened. Until then,
+the live view can show a recovery notice alongside its generic error card.
 Content-free recovery receipts are retained with the local timing timeline;
 the terminal event provides the end of cancelled or failed observations.
 A transport interruption notice only describes automatic recovery. A user

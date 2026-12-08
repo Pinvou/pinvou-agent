@@ -2110,6 +2110,10 @@ fn should_spawn_memory_review(enabled: bool, session_id: &str, capture_present: 
 }
 
 #[cfg(test)]
+#[path = "forwarder_native_tests.rs"]
+mod native_tests;
+
+#[cfg(test)]
 mod tests {
     use super::{memory_review_in_scope, should_spawn_memory_review};
 
@@ -2143,6 +2147,11 @@ mod tests {
         assert!(
             super::finish_child_recovery(&mut observations, "child-a", Status::Completed).is_none()
         );
+        let stopped = super::finish_child_recovery(&mut observations, "child-b", Status::Failed)
+            .expect("failed child must close its live recovery observation");
+        assert_eq!(stopped.state, "stopped");
+        assert!(stopped.next_retry_at_ms.is_none());
+        assert!(observations.is_empty());
     }
 
     #[tokio::test]
