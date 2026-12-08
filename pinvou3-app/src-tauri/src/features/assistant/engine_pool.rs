@@ -4887,6 +4887,19 @@ impl EnginePool {
             .collect::<Vec<_>>()
     }
 
+    #[cfg(test)]
+    #[allow(
+        dead_code,
+        reason = "The native chat command fixture runs only on Windows"
+    )]
+    pub(crate) async fn with_live_engine_table_locked_for_test<T>(
+        &self,
+        action: impl Future<Output = T>,
+    ) -> T {
+        let _entries = self.entries.lock().await;
+        action.await
+    }
+
     pub async fn set_disallowed_all(&self, tools: Vec<String>) {
         let targets = self.live_engine_targets().await;
         for (sid, engine) in targets {
