@@ -79,7 +79,17 @@ OFF）」列描述的是这一新增面的 OFF 行为，不是 Auto 档的总体
   旧二进制读新文件时丢弃未知旗——code 车道 `last_mode` 保持 None → 旧默认
   Plan（更严方向的陈旧）；work 车道 `work` 保持 None → 未绑定 plain 会话落
   旧默认 **Yolo 全自动（更宽方向）**：一次显式 Auto 全局默认在降级运行的
-  窗口内被静默放宽，恢复新二进制即复原，无持久丢失。
+  窗口内被静默放宽。**该放宽只限旧二进制的运行窗口，不再持久丢失**：显式
+  选择（两条车道的 Auto 位与显式 `ask_on_guardrail_default`）额外落在
+  `_lane_mode_defaults.json` 侧车——旧二进制从不读、从不重写的文件，因此旧
+  二进制的任意一次普通整文档保存（任意无关设置变更，或第二进程的 CLI
+  `settings set` / `models` 写）都不再持久丢弃它们；下一次新二进制启动把侧
+  车覆盖回 settings 旗之上（`SessionStore::from_paths`，侧车键在场即胜出，
+  键缺席保持 settings 旗，手改文件场景行为不变）。两次写入处于同一 settings
+  事务：侧车失败令整个事务失败（settings 不落、镜像不发布——与 settings
+  半边同一 fail-consistent 契约）；侧车写入后、settings 落盘前的崩溃留下
+  有界残窗（侧车持较新选择、settings 持较旧选择——新二进制读较新、旧二进
+  制读较旧，直到下一次显式切换）。
   **手改文件告警（round-34）**：一方 setter 永不写字面量，但手工编辑（或
   pre-fix 开发版）写入的 `"auto"` 残留会被任一次全文档保存（任意
   `settings set` / GUI 写）在保存时规范化折回伴随旗对（有效选择不变，

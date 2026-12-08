@@ -312,6 +312,32 @@ impl SessionStore {
         if mode_defaults_snapshot.work.is_none() {
             mode_defaults_snapshot.work = mode_defaults_snapshot.design;
         }
+        // Downgrade-durable overlay (review item 1): the explicit Auto lane
+        // choices and an explicit ask_on_guardrail_default ride the
+        // `_lane_mode_defaults.json` sidecar precisely because a pre-tri-mode
+        // binary's ordinary whole-document save drops the unknown settings
+        // flags (see the sidecar doc in mode_state.rs). The sidecar keys that
+        // ARE present win — after such a save they are the only surviving
+        // carrier of the choice; keys absent leave the settings flag as-is
+        // (the hand-edited-settings scenario keeps its current behavior).
+        // Boot-time only: no concurrent sidecar writer exists yet (every
+        // writer runs under the settings transaction lock), and the overlay
+        // must precede the mirror seeding below so every reader of this
+        // store — `mode_defaults()`, `code_permission_prefs[_view]`,
+        // `resolved_default_mode` — sees the overlaid values.
+        let mut code_permission_snapshot = prefs_snapshot.code_permission;
+        {
+            let lane_defaults_overlay = SessionStore::read_lane_mode_defaults_sidecar_overlay();
+            if let Some(work_auto) = lane_defaults_overlay.get("work_auto") {
+                mode_defaults_snapshot.work_auto = *work_auto;
+            }
+            if let Some(last_mode_auto) = lane_defaults_overlay.get("last_mode_auto") {
+                code_permission_snapshot.last_mode_auto = *last_mode_auto;
+            }
+            if let Some(ask_default) = lane_defaults_overlay.get("ask_on_guardrail_default") {
+                code_permission_snapshot.ask_on_guardrail_default = *ask_default;
+            }
+        }
         let store = Self {
             manager: Arc::new(manager),
             scheduled_profiles: Arc::new(RwLock::new(HashMap::new())),
@@ -337,7 +363,7 @@ impl SessionStore {
             session_workspaces: Arc::new(RwLock::new(HashMap::new())),
             code_session_predicate: Arc::new(RwLock::new(None)),
             session_mode_states: Arc::new(RwLock::new(HashMap::new())),
-            code_permission: Arc::new(RwLock::new(prefs_snapshot.code_permission)),
+            code_permission: Arc::new(RwLock::new(code_permission_snapshot)),
             mode_defaults: Arc::new(RwLock::new(mode_defaults_snapshot)),
             session_purged_hooks: Arc::new(RwLock::new(Vec::new())),
             session_deleted_hooks: Arc::new(RwLock::new(Vec::new())),

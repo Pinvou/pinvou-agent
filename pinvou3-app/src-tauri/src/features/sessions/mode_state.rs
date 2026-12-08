@@ -1679,6 +1679,49 @@ impl SessionStore {
                         prefs.mode_defaults.work = legacy;
                     }
                 }
+                // Downgrade-durable sidecar (review item 1): settings.json's
+                // `*_auto` companion flags are the ONLY carrier of an explicit
+                // Auto choice, and a pre-tri-mode binary's ordinary whole-doc
+                // save durably drops them (serde derives serialize only the
+                // writer's own struct — the unknown bools evaporate). The
+                // dedicated `_lane_mode_defaults.json` sidecar is a file old
+                // binaries never touch, so the explicit choice survives their
+                // saves; `from_paths` overlays it back on boot. The RMW runs
+                // inside the mutate closure — under the same USER_PREFS_LOCK +
+                // settings flock that serialize every transaction writer, so
+                // no additional io mutex is needed and the pair cannot
+                // interleave with `set_ask_on_guardrail_default`'s own sidecar
+                // RMW. A sidecar failure fails the whole transaction before
+                // `save_unlocked` (settings do not land, the mirror is never
+                // published) — the same fail-consistent contract
+                // `set_mode_default_persist_failure_propagates_and_keeps_mirror`
+                // pins for the settings half. Residual (documented in
+                // docs/safety-modes §3.1): a crash after the sidecar write but
+                // before the settings save leaves sidecar=new / settings=old —
+                // a new binary reads the newer choice, an old binary the older
+                // one, until the next explicit switch.
+                Self::mutate_lane_mode_defaults_sidecar(|entries| match lane {
+                    ModeLane::Code => {
+                        if auto_flag {
+                            entries.insert("last_mode_auto".to_string(), true) != Some(true)
+                        } else {
+                            entries.remove("last_mode_auto").is_some()
+                        }
+                    }
+                    ModeLane::Work => {
+                        if auto_flag {
+                            entries.insert("work_auto".to_string(), true) != Some(true)
+                        } else {
+                            entries.remove("work_auto").is_some()
+                        }
+                    }
+                })
+                .map_err(|error| {
+                    eprintln!(
+                        "[sessions] persist lane-default sidecar for {lane:?} failed: {error:#}"
+                    );
+                    error.to_string()
+                })?;
                 Ok(())
             },
             move || match lane {
@@ -2022,11 +2065,108 @@ impl SessionStore {
         UserPrefs::update_transaction_with_post_commit(
             |prefs| {
                 prefs.code_permission.ask_on_guardrail_default = enabled;
+                // Same downgrade-durable sidecar RMW as `set_mode_default`
+                // (review item 1, same-type finding): the explicit OFF choice
+                // rides only the `ask_on_guardrail_default` settings field
+                // (serde default true), so an old binary's ordinary save
+                // would durably revert it to the default ON. Both directions
+                // record the explicit value — absence in the sidecar means
+                // "never explicitly chosen", not "off".
+                Self::mutate_lane_mode_defaults_sidecar(|entries| {
+                    entries.insert("ask_on_guardrail_default".to_string(), enabled) != Some(enabled)
+                })
+                .map_err(|error| {
+                    eprintln!(
+                        "[sessions] persist lane-default sidecar for ask_on_guardrail_default failed: {error:#}"
+                    );
+                    error.to_string()
+                })?;
                 Ok(())
             },
             || self.code_permission.write().ask_on_guardrail_default = enabled,
         )?;
         Ok(self.code_permission_prefs_view())
+    }
+
+    // ===================== downgrade-durable lane-default sidecar =====================
+
+    /// The sidecar file name for the tri-mode lane defaults'
+    /// downgrade-durable companion bits (`_lane_mode_defaults.json`, beside
+    /// `_session_mode_states.json`).
+    ///
+    /// Why this file exists (review item 1): settings.json's `work_auto` /
+    /// `last_mode_auto` / `ask_on_guardrail_default` bools are unknown to a
+    /// pre-tri-mode binary, whose ordinary whole-document save (any GUI
+    /// settings change, or the CLI's `models add` / `settings set`) drops
+    /// them for good — serde derive re-serializes only the fields its own
+    /// struct knows. The legacy `work` / `last_mode` fields cannot carry the
+    /// choice either (`"auto"` as an enum literal fails the old binary's
+    /// whole-file parse). This sidecar is a file old binaries never read and
+    /// never write, so an explicit choice recorded here survives their saves;
+    /// `SessionStore::from_paths` overlays it over the settings flags at
+    /// boot. Same companion-table precedent as `_session_auto_modes.json`
+    /// (per-session explicit Auto flags).
+    pub(crate) fn lane_mode_defaults_sidecar_file_name() -> &'static str {
+        "_lane_mode_defaults.json"
+    }
+
+    /// Read-modify-write the lane-default sidecar. Keys present are the
+    /// explicit choices; a key's absence means "not explicitly chosen" and
+    /// falls back to the settings.json flag on the read side (hand-edited
+    /// settings keep their current behavior). An empty map deletes the file,
+    /// like every other sidecar.
+    ///
+    /// Locking: every caller runs inside a
+    /// `UserPrefs::update_transaction_with_post_commit` mutate closure, i.e.
+    /// under the process-local USER_PREFS_LOCK and the cross-process
+    /// settings.json flock — the same exclusion that serializes the settings
+    /// half of the same transaction, so the sidecar RMWs of
+    /// `set_mode_default` and `set_ask_on_guardrail_default` cannot
+    /// interleave (no separate io mutex; the settings lock is the stronger,
+    /// cross-process guarantee).
+    pub(crate) fn mutate_lane_mode_defaults_sidecar(
+        mutate: impl FnOnce(&mut std::collections::HashMap<String, bool>) -> bool,
+    ) -> anyhow::Result<()> {
+        crate::features::sessions::sidecars::mutate_json_map_file(
+            Self::lane_mode_defaults_sidecar_file_name(),
+            mutate,
+        )
+    }
+
+    /// Boot overlay for the lane-default sidecar: keys recorded by
+    /// `set_mode_default` / `set_ask_on_guardrail_default` win over the
+    /// settings.json flags read by `UserPrefs::load()` — after an old
+    /// binary's ordinary save those flags are gone, and the sidecar is the
+    /// only surviving carrier of the explicit choice. A key absent from the
+    /// sidecar leaves the settings flag untouched (hand-edit scenario
+    /// unchanged). Same read discipline as `read_session_auto_modes`: absent
+    /// file is the quiet norm; an unreadable/corrupt existing file fails
+    /// conservative (empty overlay, settings flags govern) but LOUD.
+    pub(crate) fn read_lane_mode_defaults_sidecar_overlay()
+    -> std::collections::HashMap<String, bool> {
+        let file = crate::platform::paths::sessions_root()
+            .join(Self::lane_mode_defaults_sidecar_file_name());
+        match std::fs::read_to_string(&file) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Default::default(),
+            Err(e) => {
+                eprintln!(
+                    "[sessions] read {} failed (explicit lane defaults fall back to settings.json flags) ({}): {e}",
+                    Self::lane_mode_defaults_sidecar_file_name(),
+                    file.display()
+                );
+                Default::default()
+            }
+            Ok(content) => match serde_json::from_str(&content) {
+                Ok(parsed) => parsed,
+                Err(error) => {
+                    eprintln!(
+                        "[sessions] corrupt {} (explicit lane defaults fall back to settings.json flags): {error}",
+                        Self::lane_mode_defaults_sidecar_file_name()
+                    );
+                    Default::default()
+                }
+            },
+        }
     }
 }
 

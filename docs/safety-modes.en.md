@@ -85,8 +85,18 @@ surface.
   in the downgrade direction**: an old binary reading a new file drops the unknown flag — the code lane's
   `last_mode` stays None → the old default Plan (staleness in the stricter direction); the work lane's `work`
   stays None → an unbound plain session falls to the old default **Yolo full-auto (the wider direction)**: an
-  explicit Auto global default is silently widened for the window in which a downgraded binary runs, and
-  restoring the new binary restores it, with no persistent loss.
+  explicit Auto global default is silently widened for the window in which a downgraded binary runs. **That
+  widening is bounded to the old binary's run window and no longer persists**: the explicit choices (both lanes'
+  Auto bits and an explicit `ask_on_guardrail_default`) are additionally recorded in the
+  `_lane_mode_defaults.json` sidecar, a file old binaries never read and never rewrite, so an old binary's
+  ordinary whole-document save (any unrelated settings change, or a CLI `settings set` / `models` write from a
+  second process) can no longer durably drop them; the next new-binary boot overlays the sidecar back over the
+  settings flags (`SessionStore::from_paths`, sidecar keys win, absent keys keep the settings flag so hand-edited
+  settings behave as before). Both writes land inside the same settings transaction: a sidecar failure fails the
+  whole transaction (settings unchanged, mirror unpublished — the same fail-consistent contract as the settings
+  half), and a crash between the sidecar write and the settings save leaves a bounded window where the sidecar
+  holds the newer choice and settings the older one (the new binary reads the newer, the old binary the older,
+  until the next explicit switch).
 - Write paths uniformly pass an existence gate (id shape + session existence, `ensure_mode_target_session`:
   the five commands `set_plan_mode_next`/`exit_plan_to_yolo`/`set_session_mode`/`set_ask_on_guardrail`/
   `discard_plan`), preventing direct IPC calls from minting entries/writing sidecars for arbitrary ids;

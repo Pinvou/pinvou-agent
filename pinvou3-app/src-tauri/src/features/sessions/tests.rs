@@ -5764,6 +5764,202 @@ fn set_mode_default_auto_persists_via_companion_flag_and_keeps_settings_legacy_p
     assert_eq!(reopened.mode_defaults().work, Some(SerializableMode::Auto));
 }
 
+/// Downgrade durability (review item 1): an explicit Auto lane default rides
+/// ONLY the `*_auto` companion flags in settings.json, and a pre-tri-mode
+/// binary's ordinary whole-document save (any unrelated GUI preference
+/// change, or a CLI `settings set`) drops those unknown bools for good —
+/// serde derive serializes just the fields its own struct knows. The
+/// `_lane_mode_defaults.json` sidecar is a file old writers never touch, so
+/// the explicit choices recorded there (both lanes' Auto bits plus the
+/// explicit ask_on_guardrail_default=false) must restore after simulating
+/// exactly such an unrelated old-binary save: read settings.json, delete the
+/// three flags (byte-equal to the old struct's Serialize output), flip an
+/// unrelated field (`language`) to prove the save really landed, write back,
+/// and reopen. Mutation (red): deleting the sidecar write OR the from_paths
+/// overlay read turns every assertion below into "never chosen" / serde
+/// default (work=None → not Auto, last_mode_auto=false → Plan-not-Auto view,
+/// ask default back to true).
+#[test]
+fn explicit_auto_lane_default_survives_a_simulated_older_version_save() {
+    let (store, _g) = isolated_store();
+    store
+        .set_mode_default(ModeLane::Work, SerializableMode::Auto)
+        .expect("persist work lane default");
+    store
+        .set_mode_default(ModeLane::Code, SerializableMode::Auto)
+        .expect("persist code lane default");
+    store
+        .set_ask_on_guardrail_default(false)
+        .expect("persist ask_on_guardrail_default=false");
+    // The sidecar now carries all three explicit choices.
+    let sidecar = paths::sessions_root().join("_lane_mode_defaults.json");
+    let sidecar_on_disk: std::collections::HashMap<String, bool> =
+        serde_json::from_str(&std::fs::read_to_string(&sidecar).expect("sidecar exists"))
+            .expect("sidecar parses");
+    assert_eq!(
+        sidecar_on_disk.get("work_auto"),
+        Some(&true),
+        "work lane's explicit Auto must be in the downgrade-durable sidecar"
+    );
+    assert_eq!(sidecar_on_disk.get("last_mode_auto"), Some(&true));
+    assert_eq!(
+        sidecar_on_disk.get("ask_on_guardrail_default"),
+        Some(&false)
+    );
+
+    // Simulate the pre-tri-mode binary's unrelated save: an old struct round
+    // -trips the document WITHOUT the three unknown flags, and carries an
+    // unrelated change (language). The legacy fields stay null ("never
+    // chosen" in the old vocabulary — the exact shape an old writer emits
+    // after reading this file).
+    let settings = crate::platform::paths::settings_path();
+    let mut old_writer_view: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&settings).expect("settings.json exists"))
+            .expect("settings.json parses");
+    old_writer_view["language"] = serde_json::json!("ja");
+    old_writer_view
+        .as_object_mut()
+        .expect("settings.json is an object")
+        .get_mut("mode_defaults")
+        .expect("mode_defaults present")
+        .as_object_mut()
+        .expect("mode_defaults is an object")
+        .remove("work_auto");
+    old_writer_view["code_permission"]
+        .as_object_mut()
+        .expect("code_permission is an object")
+        .remove("last_mode_auto");
+    old_writer_view["code_permission"]
+        .as_object_mut()
+        .expect("code_permission is an object")
+        .remove("ask_on_guardrail_default");
+    std::fs::write(
+        &settings,
+        serde_json::to_string_pretty(&old_writer_view).expect("serialize"),
+    )
+    .expect("old writer rewrites settings.json");
+
+    // The upgrade back to the new binary must restore every explicit choice
+    // from the sidecar the old writer could not touch.
+    let reopened = reopen_store(&store).expect("reopen after the simulated old-version save");
+    assert_eq!(
+        reopened.mode_defaults().work,
+        Some(SerializableMode::Auto),
+        "work lane's explicit Auto survives the old binary's unrelated save"
+    );
+    assert_eq!(
+        reopened.mode_defaults().code,
+        Some(SerializableMode::Auto),
+        "code lane's explicit Auto survives the old binary's unrelated save"
+    );
+    assert_eq!(
+        reopened.code_permission_prefs_view().last_mode,
+        Some(SerializableMode::Auto),
+        "the code lane view folds the restored companion bit back to Auto"
+    );
+    assert!(
+        !reopened.code_permission_prefs().ask_on_guardrail_default,
+        "the explicit ask_on_guardrail_default=false survives (not the serde default true)"
+    );
+    // Control arm proving the simulated save really rewrote the document:
+    // the unrelated field carried by the "old writer" is what the new binary
+    // reads back, and the flags really are gone from settings.json (only the
+    // sidecar can answer the assertions above).
+    assert_eq!(
+        crate::platform::prefs::UserPrefs::load().language,
+        crate::platform::prefs::Language::Ja,
+        "the unrelated old-writer change landed (the save was not a no-op)"
+    );
+    let raw = std::fs::read_to_string(&settings).expect("read rewritten settings.json");
+    let parsed: serde_json::Value = serde_json::from_str(&raw).expect("settings.json parses");
+    assert!(
+        parsed["mode_defaults"].get("work_auto").is_none()
+            && parsed["code_permission"].get("last_mode_auto").is_none()
+            && parsed["code_permission"]
+                .get("ask_on_guardrail_default")
+                .is_none(),
+        "precondition: the flags really vanished from settings.json — {raw}"
+    );
+}
+
+/// The sidecar only carries EXPLICIT Auto choices: an explicit Plan/Yolo
+/// switch (which rides the legacy `work`/`last_mode` fields that old writers
+/// preserve naturally) must clear its lane's sidecar key, or a later
+/// old-binary save + upgrade would resurrect Auto over the newer explicit
+/// choice. The ask_on_guardrail_default key keeps recording both directions
+/// (absence there means "never explicitly chosen", not a direction); it also
+/// keeps the file alive across the lane-key clears here — clearing the LAST
+/// key empties the map and the sidecar discipline deletes the file, which is
+/// safe for the same reason (absence falls back to the legacy fields that old
+/// writers preserve). Mutation (red): dropping the non-Auto remove arm keeps
+/// the key on disk and fails the read-back assert.
+#[test]
+fn explicit_non_auto_choice_clears_the_downgrade_durable_sidecar() {
+    let (store, _g) = isolated_store();
+    store
+        .set_mode_default(ModeLane::Work, SerializableMode::Auto)
+        .expect("work auto");
+    store
+        .set_mode_default(ModeLane::Code, SerializableMode::Auto)
+        .expect("code auto");
+    store.set_ask_on_guardrail_default(false).expect("ask off");
+    let sidecar = || {
+        let path = paths::sessions_root().join("_lane_mode_defaults.json");
+        let content = std::fs::read_to_string(&path).expect("sidecar exists");
+        let parsed: serde_json::Value = serde_json::from_str(&content).expect("sidecar parses");
+        parsed
+    };
+    assert_eq!(sidecar()["work_auto"], serde_json::json!(true));
+    assert_eq!(sidecar()["last_mode_auto"], serde_json::json!(true));
+    assert_eq!(
+        sidecar()["ask_on_guardrail_default"],
+        serde_json::json!(false)
+    );
+
+    // Explicit non-Auto choices clear their lane's key (both stay in the
+    // legacy vocabulary on settings.json).
+    store
+        .set_mode_default(ModeLane::Work, SerializableMode::Plan)
+        .expect("work plan");
+    store
+        .set_mode_default(ModeLane::Code, SerializableMode::Yolo)
+        .expect("code yolo");
+    let on_disk = sidecar();
+    assert!(
+        on_disk.get("work_auto").is_none(),
+        "the work lane's explicit Plan must clear its sidecar key: {on_disk}"
+    );
+    assert!(
+        on_disk.get("last_mode_auto").is_none(),
+        "the code lane's explicit Yolo must clear its sidecar key: {on_disk}"
+    );
+    assert_eq!(
+        on_disk["ask_on_guardrail_default"],
+        serde_json::json!(false),
+        "the ask key is independent of the lane clears: {on_disk}"
+    );
+    assert_eq!(
+        store.mode_defaults().work,
+        Some(SerializableMode::Plan),
+        "the explicit Plan reads back (Auto must not resurrect from the sidecar)"
+    );
+    assert_eq!(store.mode_defaults().code, Some(SerializableMode::Yolo));
+    // The ask default keeps recording both explicit directions.
+    store
+        .set_ask_on_guardrail_default(true)
+        .expect("ask default back on");
+    assert_eq!(
+        sidecar()["ask_on_guardrail_default"],
+        serde_json::json!(true),
+        "the explicit ON stays recorded (absence means never chosen, not off)"
+    );
+    // A later Auto choice re-records its lane's key.
+    store
+        .set_mode_default(ModeLane::Work, SerializableMode::Auto)
+        .expect("work auto again");
+    assert_eq!(sidecar()["work_auto"], serde_json::json!(true));
+}
+
 /// A plain chat session bound to a user working directory: its default mode
 /// aligns with the code safety posture (Plan on first use, following the code
 /// lane's global default); unbound plain sessions default to the tri-mode
