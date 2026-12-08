@@ -19,6 +19,10 @@
 use deepseek_tui::core::events::{Event, TurnOutcomeStatus};
 use deepseek_tui::error_taxonomy::ErrorEnvelope;
 
+// 生产符号：引擎事件消费侧的权威终态跟踪器（engine_support.rs）。断言它而不是
+// 本模块自建的 helper——自建 helper 只自证自话，任何生产漂移都不会让测试变红。
+use super::engine_support::{EngineTurnSignal, TurnCompletionTracker};
+
 /// Aggregate a finished scenario run (this copy keeps only the fields the
 /// three tests in this module read).
 struct TurnSummary {
@@ -77,10 +81,6 @@ fn validate_terminal_outcome(summary: &TurnSummary, strict: bool) -> Result<(), 
         )),
         None => Err("turn 未收到 TurnComplete 权威终态".to_string()),
     }
-}
-
-fn is_authoritative_turn_complete(event: &Event) -> bool {
-    matches!(event, Event::TurnComplete { .. })
 }
 
 #[test]
@@ -151,6 +151,44 @@ fn strict_mode_waits_for_turn_complete_after_error() {
         base_url: None,
     };
 
-    assert!(!is_authoritative_turn_complete(&error));
-    assert!(is_authoritative_turn_complete(&complete));
+    // 生产契约（engine_support.rs 的 TurnCompletionTracker）：致命 Event::Error
+    // 只是顾问性的——它不发布任何终态；权威终态只在 TurnComplete 到达时发布，
+    // 且缓存的致命错误补齐缺失的终态错误、终态只发布一次。
+    // 变红条件：让 Error 事件直接收口、丢掉 pending 致命错误的补齐、或让终态可
+    // 重复发布——任一改动都会打破严格模式「必须等权威 TurnComplete」的前提。
+    let mut tracker = TurnCompletionTracker::default();
+    assert_eq!(
+        tracker.on_started("turn-1".to_string()),
+        EngineTurnSignal::Started {
+            turn_id: "turn-1".to_string()
+        }
+    );
+
+    assert!(
+        matches!(&error, Event::Error { .. }),
+        "the advisory event must be an engine Error, not a terminal"
+    );
+    if let Event::Error { envelope, .. } = &error {
+        tracker.on_fatal_error(format!("{}: {}", envelope.code, envelope.message));
+    }
+
+    let (status, terminal_error) = match &complete {
+        Event::TurnComplete { status, error, .. } => (*status, error.clone()),
+        _ => panic!("the authoritative event must be a TurnComplete"),
+    };
+    assert_eq!(status, TurnOutcomeStatus::Failed);
+    assert_eq!(
+        tracker.on_terminal(status, terminal_error),
+        Some(EngineTurnSignal::Terminal {
+            turn_id: "turn-1".to_string(),
+            status: TurnOutcomeStatus::Failed,
+            error: Some("stream recovery failed".to_string()),
+        }),
+        "only the authoritative TurnComplete publishes the terminal signal"
+    );
+    assert_eq!(
+        tracker.on_terminal(status, None),
+        None,
+        "a duplicate TurnComplete must not publish a second terminal"
+    );
 }

@@ -977,7 +977,6 @@ mod tests {
             installed: true,
             content_fingerprint: Some("fp".to_string()),
             assets: Vec::new(),
-            credential_keys: vec!["KEY".to_string()],
             installed_at: "2026-08-20T00:00:00+00:00".to_string(),
             degraded: None,
             extra: serde_json::Map::new(),
