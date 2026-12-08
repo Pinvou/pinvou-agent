@@ -111,6 +111,7 @@ function injectSource() {
       {role:'assistant',content:[{type:'text',text:'\\u0060\\u0060\\u0060card-question\\n{"question":"继续执行？","options":["继续","取消"]}\\n\\u0060\\u0060\\u0060'}]}]}};
     function invoke(cmd,args){
       window.__TAURI_INVOKES__.push({cmd:cmd,args:args||{}});
+      const transfer=window.__REVIEW_TRANSFER_SMOKE__;
       switch(cmd){
         case 'get_settings': return Promise.resolve({theme:'liquid-light',language:'zh-Hans'});
         // localEmbedSupported must be explicit: the desktop bridge defaults
@@ -229,7 +230,9 @@ function injectSource() {
           return Promise.resolve(null);
         case 'set_plan_mode_next': return Promise.resolve({mode:'plan',plan_phase:'planning'});
         case 'exit_plan_to_yolo': return Promise.resolve({mode:'yolo',plan_phase:'none'});
-        case 'get_mode_state': return Promise.resolve({mode:'yolo',plan_phase:'none'});
+        case 'get_mode_state':
+          if(transfer?.mode===null) return Promise.reject('review smoke mode unavailable');
+          return Promise.resolve({mode:transfer?.mode||'yolo',plan_phase:'none'});
         case 'get_active_persona': return Promise.resolve(null);
         case 'session_mounted_collections_snapshot': return Promise.resolve({revision:MOUNTED_COLLECTIONS_REVISION,collections:MOUNTED_COLLECTIONS});
         case 'session_mounted_collections': return Promise.resolve(MOUNTED_COLLECTIONS);
@@ -262,6 +265,19 @@ function injectSource() {
         case 'list_workspace_files': return Promise.resolve([]);
         case 'get_session_persona_events': return Promise.resolve([]);
         case 'get_session_pinvou_reviews': return Promise.resolve([]);
+        case 'save_session_pinvou_reviews':
+          if(transfer){
+            transfer.saves+=1;
+            if(transfer.holdSave) return new Promise(resolve=>{transfer.releaseSave=resolve;});
+          }
+          return Promise.resolve(null);
+        case 'chat':
+          if(transfer?.closing) return Promise.reject('review smoke ended');
+          if(transfer) return new Promise((resolve,reject)=>{
+            transfer.calls.push(args);
+            transfer.rejectChat=reject;
+          });
+          return Promise.resolve(null);
         case 'summon_pinvou': return Promise.resolve({personas:[{id:'travel',label:'旅行规划',primary:true}],alternates:['budget'],trace:'看了下，有几点确认',recommendations:[{topic:'预算',pick:'中档',why:'稳妥'}],issues:[{severity:'high',kind:'quality',persona:'travel',text:'日期冲突',suggestion:'对齐'}],coverage:[],framework:[],risk:'medium',confidence:0.8});
         case 'load_session': return Promise.resolve(CONV[args&&args.id]||{metadata:{id:args&&args.id},messages:[],artifacts:[]});
         case 'get_session_timeline': return Promise.resolve([
@@ -309,6 +325,96 @@ async function expand(page) {
     const b = document.querySelector('[data-sidebar-toggle]') || document.querySelector('[title*="侧边栏"],[title*="展开"]');
     if (b) { b.click(); return true; }
     return false;
+  });
+}
+
+async function checkReviewTransferModal(page) {
+  return page.evaluate(async () => {
+    const bridge = window.TauriBridge;
+    const sid = bridge.state.getMany(['sessions']).activeSessionId;
+    const transfer = { mode: 'yolo', holdSave: true, saves: 0, calls: [] };
+    const dialog = () => document.querySelector('button[title="这次不处理，整张卡跳过"]')?.closest('.ts-modal-in');
+    const originalDialog = dialog();
+    const ownsDialog = () => originalDialog && dialog() === originalDialog
+      && bridge.state.getMany(['sessions']).activeSessionId === sid;
+    const close = () => dialog()?.querySelector('button[aria-label="跳过"]');
+    const send = () => [...(dialog()?.querySelectorAll('button') || [])]
+      .find(button => button.textContent.trim().startsWith('交给 AI 处理'));
+    const alert = () => dialog()?.querySelector('[role="alert"]');
+    const showsModeRejection = () => alert()?.textContent.includes('工作模式已变更或未能确认，请确认后重新发送。');
+    const shownMode = () => dialog()?.querySelector('strong')?.textContent;
+    const decisionsLocked = () => {
+      const buttons = [...(dialog()?.querySelectorAll('button') || [])].filter(button => button !== close());
+      return buttons.length === 6 && buttons.every(button => button.disabled);
+    };
+    const check = (ok, reason) => { if (!ok) throw new Error(reason); };
+    const clickBackdrop = async () => {
+      dialog().parentElement.click();
+      await new Promise(requestAnimationFrame);
+    };
+    window.__REVIEW_TRANSFER_SMOKE__ = transfer;
+    try {
+      check(sid && send() && !send().disabled, 'Expected an active review with an enabled transfer button');
+      await bridge.interaction.syncModeState();
+      send().click();
+      check(await window.__uiWait__(decisionsLocked), 'Review controls stayed enabled during persistence');
+      check(transfer.releaseSave && !close().disabled, 'Close should remain available while persisting');
+      await clickBackdrop();
+      check(dialog() && transfer.calls.length === 0, 'Backdrop dismissed the review or transfer started before persistence');
+
+      transfer.holdSave = false;
+      transfer.releaseSave();
+      check(await window.__uiWait__(() => transfer.rejectChat && close()?.disabled), 'Close should lock during dispatch');
+      check(decisionsLocked(), 'Review controls unlocked during dispatch');
+      await clickBackdrop();
+      check(dialog() && transfer.calls[0]?.sessionId === sid && transfer.calls[0]?.expectedMode === 'yolo',
+        'Backdrop dismissed the review or the first dispatch used the wrong session or mode');
+
+      transfer.mode = null;
+      transfer.rejectChat('session_mode_changed');
+      check(await window.__uiWait__(() => showsModeRejection() && shownMode() === '模式未确认' && send()?.disabled === false),
+        'Mode rejection did not reopen the review with an unconfirmed-mode alert');
+      send().click();
+      check(await window.__uiWait__(() => transfer.saves >= 2 && send() && !send().disabled),
+        'The unconfirmed retry did not settle');
+      check(transfer.calls.length === 1, 'The unconfirmed retry reached native chat');
+
+      transfer.mode = 'plan';
+      await bridge.interaction.syncModeState();
+      check(await window.__uiWait__(() => showsModeRejection() && shownMode() === 'Plan'),
+        'The review did not reflect the confirmed Plan mode');
+      transfer.holdSave = true;
+      transfer.releaseSave = null;
+      send().click();
+      check(await window.__uiWait__(() => transfer.releaseSave), 'The confirmed retry did not wait for persistence');
+      transfer.mode = 'yolo';
+      await bridge.interaction.syncModeState();
+      check(await window.__uiWait__(() => shownMode() === 'YOLO'), 'The visible mode did not update during the save');
+      check(transfer.calls.length === 1, 'The confirmed retry dispatched before persistence settled');
+      transfer.holdSave = false;
+      transfer.releaseSave();
+      check(await window.__uiWait__(() => transfer.calls.length === 2 && close()?.disabled),
+        'The confirmed retry did not reach native chat');
+      check(transfer.calls[1]?.sessionId === sid && transfer.calls[1]?.expectedMode === 'plan',
+        'The retry did not carry the confirmed mode and original session');
+      transfer.rejectChat('review smoke fixture rejection');
+      check(await window.__uiWait__(() => alert()?.textContent.includes('指令发送未完成') && send()?.disabled === false),
+        'A refused transfer did not show the retry alert');
+      await clickBackdrop();
+      check(await window.__uiWait__(() => !dialog()), 'Backdrop did not dismiss the settled review');
+      return { pass: true };
+    } catch (error) {
+      return { pass: false, error: error.message };
+    } finally {
+      transfer.closing = true;
+      transfer.holdSave = false;
+      transfer.releaseSave?.();
+      transfer.rejectChat?.('review smoke ended');
+      await window.__uiWait__(() => !ownsDialog() || !bridge.state.get('interaction').pinvouModal?.transferDispatching);
+      if (ownsDialog()) bridge.interaction.dismissPinvouReview();
+      delete window.__REVIEW_TRANSFER_SMOKE__;
+      await bridge.interaction.syncModeState();
+    }
   });
 }
 
@@ -2449,6 +2555,8 @@ async function expand(page) {
     return { trace: txt.includes('有几点确认'), adopt: txt.includes('采纳建议'), skip: txt.includes('跳过'), persona: txt.includes('旅行规划') };
   });
   rec('⑤ 品悟检阅卡本地化渲染(t 线程通)', modal.trace && modal.adopt && modal.skip, JSON.stringify(modal));
+  const reviewTransfer = await checkReviewTransferModal(page);
+  rec('⑤a Review transfer modal preserves controls and mode on retry', reviewTransfer.pass, reviewTransfer.error);
 
   // ⑥ composer 模式 chip:渲染 + 默认 YOLO + 下拉两项 + 点 Plan 真切到 Plan(防 setPlanModeNext 草稿态静默 return 回归)
   const chip = await page.evaluate(() => {
