@@ -329,7 +329,12 @@ async function setPlanModeNext() { return pinvouSharedtauriInteraction().setPlan
     notify();
   }
   // plan-stuck / fallback / execution-stuck 卡片动作
-async function planStuckReplan(itemId) { return pinvouSharedtauriInteraction().planStuckReplan(itemId); }
+  async function planStuckReplan(itemId) {
+    return pinvouSharedtauriInteraction().planStuckReplan(itemId, {
+      restoreToDraft: false,
+      requiredVisibleMode: "plan",
+    });
+  }
   async function planStuckGo(itemId, targetSessionId) {
     // The plan-stuck card's session is captured when the card is rendered;
     // gate callers pass it explicitly. A no-arg call (legacy) targets

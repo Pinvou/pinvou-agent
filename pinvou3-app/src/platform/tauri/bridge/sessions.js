@@ -874,6 +874,8 @@ function interruptedDisplayRange(item) { return pinvouSharedtauriSessionsN47342(
       if (hasLivePresentation) {
         context.currentStreamId = mergeHydratedChatItems(liveChatItems, liveCurrentStreamId);
       } else {
+        // The persisted transcript cannot restore a Plan-stuck retry card.
+        mergeHydratedChatItems(liveChatItems.filter((item) => item?.type === "plan_stuck"), 0);
         resetPendingAssistant();
       }
       saveWorkingSetTo(liveBuffer);
