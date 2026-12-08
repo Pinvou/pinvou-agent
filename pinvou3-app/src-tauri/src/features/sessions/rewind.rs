@@ -378,6 +378,34 @@ fn rewound_record_serialized_len(record: &RewoundTurnsRecord) -> usize {
         .unwrap_or(usize::MAX)
 }
 
+/// 回收已删除会话的孤儿备份记录（limits-audit review P2，删除会话配额泄漏）：
+/// purge 在删除提交之后被 flock 竞争跳过时（两个 try_lock 任一失败即跳过），
+/// 记录永无下一次删除来清理；预算执行的淘汰池从不核对 key 存活性，死会话的
+/// 最后一条（≤ 8 MiB）被永久钉死，最终把每次合法回退都顶成预算拒绝——而
+/// 占预算的会话已不存在，错误指引不可执行。本函数在 sidecar RMW 的同一把
+/// `REWIND_BACKUP_LOCK` + 跨进程 flock 窗口内、预算执行之前按
+/// [`SessionStore::durable_session_record_is_absent`]（fail-closed：非法 id
+/// 与 corrupt JSON 视为存在，review #463 语义）回收——JSON 不在即不可能再
+/// undo（restore 首步 load 即失败），记录是纯预算死重。返回是否有变化（由
+/// 调用方随本次写盘落盘，自愈；预检投影只消费回收结果，不落盘）。
+fn reclaim_orphan_rewound_entries(
+    map: &mut HashMap<String, Vec<RewoundTurnsRecord>>,
+    is_absent: &dyn Fn(&str) -> bool,
+) -> bool {
+    let before = map.len();
+    map.retain(|id, _| !is_absent(id));
+    let changed = map.len() != before;
+    if changed {
+        // Session ids are identifiers, not diagnostics: the count alone
+        // carries the diagnosis (CodeQL log-hygiene convention).
+        eprintln!(
+            "[sessions] reclaimed {} confirmed-orphan rewind backup entries from the sidecar",
+            before - map.len()
+        );
+    }
+    changed
+}
+
 /// 全局预算执行（r11 review M6，只在 truncate 追加点调用）：把 map 收紧到
 /// `budget` 字节内。淘汰次序：各会话 vec 只追加（push 在尾部），队首即该
 /// 会话最老记录，全局取 `rewound_at` 最小者（RFC3339 UTC，字典序 == 时间序）。
@@ -537,6 +565,13 @@ impl SessionStore {
         // 权威落点同一的 `enforce_rewound_map_budget`：Err 即该拒绝的
         // 精确复现，预检提前如实报错。
         let mut projected = load_rewound_turns_map_for_read()?;
+        // 预检同回收（limits-audit review P2）：否则预检会比可自愈的权威
+        // 落点更严——purge 被跳过的死会话条目在权威落点已被清掉，预检却
+        // 仍然按超预算拒绝，回退被卡在第一步。仅投影消费，不落盘（权威
+        // 落点的回收随本次写盘落盘）。
+        reclaim_orphan_rewound_entries(&mut projected, &|candidate| {
+            self.durable_session_record_is_absent(candidate)
+        });
         projected.entry(id.to_string()).or_default().push(record);
         enforce_rewound_map_budget(&mut projected, MAX_REWIND_TURNS_MAP_BYTES).context(
             "回退备份预算不足：投影入簿超限，已中止回退（transcript 未改动）；请删除或分叉旧会话释放备份预算",
@@ -638,6 +673,12 @@ impl SessionStore {
             // 跨进程 flock 由调用方的 `admission` guard 持有（见本方法文
             // 档）：此处再取必然与同进程已持描述符冲突，故不再取。
             let mut backups = load_rewound_turns_map()?;
+            // 孤儿回收（limits-audit review P2）：唯一增长点、同一锁窗口内
+            // 按 durable_session_record_is_absent 清掉 purge 被跳过留下的
+            // 死会话条目；回收随本次写盘自然落盘（自愈）。
+            reclaim_orphan_rewound_entries(&mut backups, &|candidate| {
+                self.durable_session_record_is_absent(candidate)
+            });
             let records = backups.entry(id.to_string()).or_default();
             records.push(record);
             if records.len() > MAX_REWIND_BACKUPS_PER_SESSION {
@@ -1478,6 +1519,15 @@ mod tests {
                     6_900_000,
                 )],
             );
+            // 填充会话必须是活会话（JSON 存在）：limits-audit review P2 起，
+            // 预算投影前会回收已确认孤儿（JSON 不在的会话），侧车里的纯
+            // 死记录会被自愈清掉，预算拒绝不再成立——本测试钉的是「活会话
+            // 挤爆预算」的拒绝边界，故每个填充会话落一个真实记录文件。
+            std::fs::write(
+                crate::platform::paths::sessions_root().join(format!("sess-fill-{i}.json")),
+                b"{}",
+            )
+            .expect("seed fill session record");
         }
         std::fs::write(
             &path,
@@ -1522,5 +1572,232 @@ mod tests {
             .precheck_rewind_truncate(&id, 1)
             .expect("without the seeded sidecar the same precheck succeeds");
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// 行为牙（limits-audit review P2，删除会话配额泄漏）：purge 在删除提交
+    /// 之后被锁竞争跳过时，死会话的备份记录成为永久孤儿并钉死全局预算（各
+    /// 会话最后一条永不淘汰，且淘汰池从不核对 key 存活性）。唯一增长点的
+    /// 两个预算调用点（预检投影 + truncate RMW）必须在同一锁窗口内按
+    /// `durable_session_record_is_absent`（fail-closed）回收孤儿：回收后
+    /// 预检与回退都成功，孤儿条目随本次写盘落盘消失（自愈），活会话记录
+    /// 原样保留。修复前：孤儿钉死预算 → 预检与 truncate 双双被拒（红）。
+    #[test]
+    fn orphan_records_are_reclaimed_under_budget_pressure() {
+        let (_lock, _env, tmp) = isolated_home();
+        let store = SessionStore::boot_with_scheduled_root(tmp.join("scheduled")).expect("boot");
+        // 四条死会话记录（~7.9MB ×4 ≈ 31.6MB，单条低于 8MiB 上限；对应
+        // 「purge 被跳过」的删除会话——`<home>/sessions/<id>.json` 不建）
+        // + 一条活会话小记录。孤儿钉死预算：新记录一入即超 32MiB。
+        let path = rewound_turns_path();
+        std::fs::create_dir_all(path.parent().expect("sessions root has a parent"))
+            .expect("create sessions root");
+        let mut seeded = HashMap::new();
+        for i in 0..4usize {
+            seeded.insert(
+                format!("sess-dead-{i}"),
+                vec![padded_rewound_record(
+                    &format!("2026-01-{:02}T00:00:00+00:00", i + 1),
+                    7_900_000,
+                )],
+            );
+        }
+        // 活会话：真实 JSON 存在（durable_session_record_is_absent = false），
+        // 其唯一 Undo 凭据不得被回收。
+        let live = store
+            .create_new("/model".into(), None, std::env::temp_dir())
+            .expect("create live session");
+        let live_id = live.metadata.id.clone();
+        seeded.insert(
+            live_id.clone(),
+            vec![padded_rewound_record("2026-02-01T00:00:00+00:00", 8)],
+        );
+        std::fs::write(
+            &path,
+            serde_json::to_vec_pretty(&seeded).expect("serialize seed"),
+        )
+        .expect("seed sidecar");
+        // 被回退的会话：两轮对话、尾部 ~2.2MB（预检与 truncate 的真实记录）。
+        let session = store
+            .create_new("/model".into(), None, std::env::temp_dir())
+            .expect("create target session");
+        let id = session.metadata.id.clone();
+        let messages = vec![
+            test_message("user", "第一轮".into()),
+            test_message("assistant", "答一".into()),
+            test_message("user", "第二轮".into()),
+            test_message("assistant", "x".repeat(2_200_000)),
+        ];
+        store.update_messages(&id, messages.clone()).expect("seed");
+
+        // 预检投影必须先回收孤儿（否则预检比可自愈的权威落点更严，回退仍
+        // 被拒在第一步）。修复前：投影超预算被拒（红）。
+        store
+            .precheck_rewind_truncate(&id, 1)
+            .expect("the precheck must reclaim confirmed-orphan records before its projection");
+        // 权威落点：RMW 段同一锁窗口内回收，回退成功；回收随本次写盘落盘。
+        let outcome = store
+            .truncate_to_user_turn(&id, 1, None)
+            .expect("orphan reclamation must free the budget so a valid rewind succeeds");
+        assert_eq!(outcome.rewound_turns, 1);
+
+        // sidecar 落盘态 == 内存态：死会话条目消失（自愈），活会话最后一条
+        // 原样保留，本次回退记录入簿。
+        let persisted: HashMap<String, Vec<RewoundTurnsRecord>> =
+            serde_json::from_slice(&std::fs::read(&path).expect("read sidecar")).expect("parse");
+        for i in 0..4usize {
+            assert!(
+                !persisted.contains_key(&format!("sess-dead-{i}")),
+                "the confirmed-orphan record must be reclaimed and not persisted"
+            );
+        }
+        assert_eq!(
+            persisted.get(&live_id).map(Vec::len),
+            Some(1),
+            "the live session's only Undo record must survive the reclaim"
+        );
+        assert_eq!(
+            persisted
+                .get(&live_id)
+                .and_then(|records| records.first())
+                .map(|record| record.rewound_at.as_str()),
+            Some("2026-02-01T00:00:00+00:00"),
+            "the surviving live record is byte-identical to the seed"
+        );
+        assert_eq!(
+            persisted.get(&id).map(Vec::len),
+            Some(1),
+            "the just-written backup record is present"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// 行为牙（limits-audit review P2）：回收只动「已确认孤儿」——活会话
+    /// （JSON 在）与不可判定会话（corrupt JSON、非法 id，fail-closed 视为
+    /// 存在）的记录在任何情况下都不得被回收。回收面过宽会把活会话唯一的
+    /// Undo 凭据静默抹掉。
+    #[test]
+    fn live_and_unverifiable_session_records_survive_the_reclaim() {
+        let (_lock, _env, tmp) = isolated_home();
+        let store = SessionStore::boot_with_scheduled_root(tmp.join("scheduled")).expect("boot");
+        let path = rewound_turns_path();
+        std::fs::create_dir_all(path.parent().expect("sessions root has a parent"))
+            .expect("create sessions root");
+        let live = store
+            .create_new("/model".into(), None, std::env::temp_dir())
+            .expect("create live session");
+        let live_id = live.metadata.id.clone();
+        let corrupt_id = "sess-corrupt".to_string();
+        // corrupt JSON：文件存在（metadata 命中）→ 不算孤儿（review #463
+        // 语义：解析失败不是删除）。
+        std::fs::write(
+            crate::platform::paths::sessions_root().join(format!("{corrupt_id}.json")),
+            b"{not json",
+        )
+        .expect("seed corrupt session record");
+        let mut seeded = HashMap::new();
+        seeded.insert(
+            live_id.clone(),
+            vec![padded_rewound_record("2026-02-01T00:00:00+00:00", 8)],
+        );
+        seeded.insert(
+            corrupt_id.clone(),
+            vec![padded_rewound_record("2026-02-02T00:00:00+00:00", 8)],
+        );
+        // 非法 id（charset 拒绝）→ fail-closed 视为存在 → 记录保留。
+        seeded.insert(
+            "bad/id".to_string(),
+            vec![padded_rewound_record("2026-02-03T00:00:00+00:00", 8)],
+        );
+        std::fs::write(
+            &path,
+            serde_json::to_vec_pretty(&seeded).expect("serialize seed"),
+        )
+        .expect("seed sidecar");
+        let session = store
+            .create_new("/model".into(), None, std::env::temp_dir())
+            .expect("create target session");
+        let id = session.metadata.id.clone();
+        store
+            .update_messages(
+                &id,
+                vec![
+                    test_message("user", "第一轮".into()),
+                    test_message("assistant", "答一".into()),
+                    test_message("user", "第二轮".into()),
+                    test_message("assistant", "答二".into()),
+                ],
+            )
+            .expect("seed");
+        store
+            .truncate_to_user_turn(&id, 1, None)
+            .expect("a live-only sidecar never trips the reclaim");
+        let persisted: HashMap<String, Vec<RewoundTurnsRecord>> =
+            serde_json::from_slice(&std::fs::read(&path).expect("read sidecar")).expect("parse");
+        assert_eq!(
+            persisted.get(&live_id).map(Vec::len),
+            Some(1),
+            "the live session's record must survive"
+        );
+        assert_eq!(
+            persisted.get(&corrupt_id).map(Vec::len),
+            Some(1),
+            "a corrupt JSON session is not a confirmed orphan (fail-closed)"
+        );
+        assert_eq!(
+            persisted.get("bad/id").map(Vec::len),
+            Some(1),
+            "an invalid id must be treated as present (fail-closed)"
+        );
+        assert_eq!(
+            persisted.get(&id).map(Vec::len),
+            Some(1),
+            "the just-written backup record is present"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// 契约钉（limits-audit review P2）：预检投影段与 truncate RMW 段都必须
+    /// 在预算执行之前调用孤儿回收——缺任何一处，该路径要么比可自愈的权威
+    /// 落点更严（预检：回退被拒在第一步），要么让孤儿继续钉死预算
+    /// （truncate：自愈失效）。与 m6 接线钉同一 scoped-scan 风格。
+    #[test]
+    fn orphan_reclaim_is_wired_before_both_budget_enforcements() {
+        let source = include_str!("rewind.rs");
+        // truncate RMW 段：locked 变体 → latest_rewound_turns_record。
+        let locked_start = source
+            .find("pub fn truncate_to_user_turn_locked")
+            .expect("the locked truncate variant must exist");
+        let locked_end = source[locked_start..]
+            .find("pub fn latest_rewound_turns_record")
+            .expect("the locked slice end marker must exist");
+        let locked = &source[locked_start..locked_start + locked_end];
+        let reclaim = locked
+            .find("reclaim_orphan_rewound_entries")
+            .expect("the truncate RMW segment must reclaim orphan records");
+        let enforce = locked
+            .find("enforce_rewound_map_budget(&mut backups")
+            .expect("the truncate budget enforcement must stay wired");
+        assert!(
+            reclaim < enforce,
+            "the truncate RMW must reclaim confirmed orphans BEFORE the budget runs (reclaiming after the refusal heals nothing)"
+        );
+        // 预检投影段：precheck → 公开 truncate 包装。
+        let pre_start = source
+            .find("pub fn precheck_rewind_truncate")
+            .expect("the precheck must exist");
+        let pre_end = source[pre_start..]
+            .find("pub fn truncate_to_user_turn")
+            .expect("the precheck slice end marker must exist");
+        let pre = &source[pre_start..pre_start + pre_end];
+        let reclaim = pre
+            .find("reclaim_orphan_rewound_entries")
+            .expect("the precheck projection must reclaim orphan records");
+        let enforce = pre
+            .find("enforce_rewound_map_budget(&mut projected")
+            .expect("the precheck budget enforcement must stay wired");
+        assert!(
+            reclaim < enforce,
+            "the precheck projection must reclaim confirmed orphans BEFORE its budget runs (otherwise the precheck is stricter than the self-healing authoritative landing)"
+        );
     }
 }
