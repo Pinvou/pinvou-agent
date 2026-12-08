@@ -179,13 +179,34 @@ pub(crate) fn is_official_openai_base_url(base_url: &str) -> bool {
 /// identity the wire never selected. Frontend mirror:
 /// endpoint-model-picker-logic.js `effectiveRouteKey`'s explicit branch
 /// (pinned mechanically by endpoint_model_picker.test.mjs).
-pub(crate) fn canonical_route_key(mode: &str, preset: ModelPreset) -> String {
+///
+/// The condition is VENDOR-BEFORE-PRESET (Jensen 15:16Z P2):
+/// `Bridge::provider()` resolves the saved `vendor` before its preset
+/// match, and only the `anthropic`|`claude` vendor arm is a Messages route —
+/// a record whose vendor maps to it rides Messages regardless of the
+/// preset, while a vendor that maps to a Chat provider (including
+/// `vendor = "openai"` on an Anthropic-preset record) rides Chat even
+/// though the preset alone would say Messages. Folding on the preset alone
+/// false-merges both directions.
+pub(crate) fn canonical_route_key(mode: &str, preset: ModelPreset, vendor: Option<&str>) -> String {
     match mode {
         "chat" | "full_chat_completions" => {
-            if preset == ModelPreset::Anthropic {
-                "anthropic_messages".to_string()
-            } else {
-                String::new()
+            match vendor
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(|value| value.to_ascii_lowercase())
+            {
+                Some(ref lowered) if lowered == "anthropic" || lowered == "claude" => {
+                    "anthropic_messages".to_string()
+                }
+                Some(_) => String::new(),
+                None => {
+                    if preset == ModelPreset::Anthropic {
+                        "anthropic_messages".to_string()
+                    } else {
+                        String::new()
+                    }
+                }
             }
         }
         other => other.to_string(),

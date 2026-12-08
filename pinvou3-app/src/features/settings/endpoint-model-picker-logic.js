@@ -209,7 +209,7 @@ export function isOfficialOpenaiBaseUrl(baseUrl) {
  * @param {string|null|undefined} [baseUrl] Endpoint base URL (Responses-arm gate).
  * @returns {string} Route key ('' = default Chat Completions wire).
  */
-export function effectiveRouteKey(endpointMode, preset, modelId, baseUrl) {
+export function effectiveRouteKey(endpointMode, preset, modelId, baseUrl, vendor) {
   const explicit = (endpointMode || '').trim().toLowerCase();
   if (explicit) {
     // Round-16b follow-up (Jensen+zhuowp P2): the explicit mode keeps its
@@ -219,17 +219,24 @@ export function effectiveRouteKey(endpointMode, preset, modelId, baseUrl) {
     // actually selects, or an explicit Chat record and an implicit Chat
     // record for the same (model, base_url) pass every dedup guard as
     // "distinct" while the bridge runs both on the same wire. CONDITIONED
-    // ON THE ACTUAL WIRE (Jensen 14:39Z P2): the Anthropic preset's
-    // dispatch is preset-owned — provider() returns the native Messages
-    // route without reading endpoint_mode — so a Messages record carrying a
-    // retained `chat` spelling folds to the Messages key, not the Chat key.
-    // Unknown modes keep their verbatim spelling (fail-safe distinctness);
-    // `responses`/`anthropic` families keep verbatim too — the engine's
-    // wire treatment does not follow the identity for those families today,
-    // so folding them here would book an identity the wire never selected.
-    // Rust mirror: prefs/model.rs canonical_route_key (pinned mechanically
-    // below).
+    // ON THE ACTUAL WIRE (Jensen 14:39Z P2), and the condition itself is
+    // VENDOR-BEFORE-PRESET (Jensen 15:16Z P2): `Bridge::provider()`
+    // resolves the saved vendor before its preset match, and only the
+    // `anthropic`|`claude` vendor arm is a native Messages route — a
+    // Messages record carrying a retained `chat` spelling folds to the
+    // Messages key whether that comes from its vendor or its preset, while
+    // a vendor that maps to a Chat provider (including `vendor = "openai"`
+    // on an Anthropic-preset record) folds to the empty Chat key even
+    // though the preset alone would say Messages. Unknown modes keep their
+    // verbatim spelling (fail-safe distinctness); `responses`/`anthropic`
+    // families keep verbatim too — the engine's wire treatment does not
+    // follow the identity for those families today, so folding them here
+    // would book an identity the wire never selected. Rust mirror:
+    // prefs/model.rs canonical_route_key (pinned mechanically below).
     if (explicit === 'chat' || explicit === 'full_chat_completions') {
+      const mapped = (vendor || '').trim().toLowerCase();
+      if (mapped === 'anthropic' || mapped === 'claude') return 'anthropic_messages';
+      if (mapped) return '';
       return preset === 'anthropic' ? 'anthropic_messages' : '';
     }
     return explicit;
@@ -273,7 +280,7 @@ export function effectiveRouteKey(endpointMode, preset, modelId, baseUrl) {
 export function savedModelEffectiveRoute(model) {
   const record = model || {};
   if ((record.endpoint_mode || '').trim()) {
-    return effectiveRouteKey(record.endpoint_mode, record.preset, record.model, record.base_url);
+    return effectiveRouteKey(record.endpoint_mode, record.preset, record.model, record.base_url, record.vendor);
   }
   if (record.preset !== 'openai'
     && typeof record.vendor === 'string'

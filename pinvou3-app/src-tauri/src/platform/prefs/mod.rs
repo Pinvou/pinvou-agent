@@ -626,13 +626,18 @@ impl SavedModel {
                 // Round-16b follow-up (Jensen+zhuowp P2): the explicit mode
                 // keeps its WIRE authority but not a private identity
                 // spelling — the Chat family's explicit spellings fold to
-                // the key of the wire the record actually selects (empty on
-                // the OpenAI family; the Messages key on the Anthropic
-                // preset, whose dispatch is preset-owned), or an explicit
-                // Chat record and an implicit Chat record for the same
-                // (model, base_url) pass every dedup guard as "distinct"
-                // while the bridge runs both on the same wire.
-                return canonical_route_key(&mode.to_lowercase(), self.preset);
+                // the key of the wire the record actually selects, resolved
+                // VENDOR-BEFORE-PRESET exactly like the dispatch
+                // (Jensen 15:16Z P2): only the `anthropic`|`claude` vendor
+                // arm and the vendor-less Anthropic preset arm are Messages
+                // routes; every other mapped vendor (including `openai` on
+                // an Anthropic-preset record) rides Chat. Without the vendor
+                // precedence the fold false-merges both directions.
+                return canonical_route_key(
+                    &mode.to_lowercase(),
+                    self.preset,
+                    self.vendor.as_deref(),
+                );
             }
         }
         match self.preset {
@@ -2649,6 +2654,42 @@ mod tests {
             claude_chat.effective_route(),
             claude_plain.effective_route(),
             "the spelling-retaining record and its no-mode sibling are one configuration"
+        );
+
+        // VENDOR-BEFORE-PRESET (Jensen 15:16Z P2): `Bridge::provider()`
+        // resolves the saved vendor before its preset match, so the fold
+        // must too — the preset alone false-merges both directions.
+        let mut vendor_anthropic = saved_record("va1", "shared-model", "https://relay.example/v1");
+        vendor_anthropic.preset = ModelPreset::OpenaiCompatible;
+        vendor_anthropic.vendor = Some("anthropic".into());
+        vendor_anthropic.endpoint_mode = Some("chat".into());
+        assert_eq!(
+            vendor_anthropic.effective_route(),
+            "anthropic_messages",
+            "a vendor that maps to the anthropic provider rides Messages regardless of the preset"
+        );
+        assert_ne!(
+            vendor_anthropic.effective_route(),
+            "",
+            "it must not collide with a genuine Chat record at the same gateway/model"
+        );
+        let mut vendor_openai_on_anthropic =
+            saved_record("va2", "shared-model", "https://relay.example/v1");
+        vendor_openai_on_anthropic.preset = ModelPreset::Anthropic;
+        vendor_openai_on_anthropic.vendor = Some("openai".into());
+        vendor_openai_on_anthropic.endpoint_mode = Some("chat".into());
+        assert_eq!(
+            vendor_openai_on_anthropic.effective_route(),
+            "",
+            "vendor selects OpenAI and the explicit mode suppresses Responses: the Chat key"
+        );
+        let mut vendorless_anthropic_plain =
+            saved_record("va3", "claude-opus-5-5", "https://relay.example/v1");
+        vendorless_anthropic_plain.preset = ModelPreset::Anthropic;
+        assert_ne!(
+            vendor_openai_on_anthropic.effective_route(),
+            vendorless_anthropic_plain.effective_route(),
+            "the reverse pair keeps distinct keys (vendor-selected Chat vs the vendorless Anthropic Messages sibling)"
         );
     }
 

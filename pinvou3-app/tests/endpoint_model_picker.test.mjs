@@ -325,12 +325,17 @@ test('effectiveRouteKey canonicalizes the explicit Chat family (round-16b follow
   const rustStart = rustSrc.indexOf('fn canonical_route_key(');
   assert.notStrictEqual(rustStart, -1, 'prefs/model.rs canonical_route_key moved — update this guard');
   const rustBody = rustSrc.slice(rustStart, rustSrc.indexOf('\n}', rustStart));
-  const rustSpellings = [...rustBody.matchAll(/"([^"]+)"/g)].map(m => m[1]).sort((a, b) => a.localeCompare(b));
-  // The extracted literals are the two Chat-family spellings PLUS the
-  // Anthropic fold target — all three are part of the cross-language
-  // contract (a spelling or target added on one side must land on the other).
-  const jsSpellings = ['chat', 'full_chat_completions', 'anthropic_messages'].sort((a, b) => a.localeCompare(b));
-  assert.deepStrictEqual(jsSpellings, rustSpellings, 'the Chat-family canonicalization map (and its Anthropic fold target) must match the Rust arm');
+  // Match-ARM spellings only: the arms sit on the single `"chat" | … =>`
+  // line — later lines carry vendor-literal comparisons that are not
+  // spellings, so scanning the whole body would over-match.
+  const armsLine = (rustBody.split('\n').find(line => /".*"\s*=>/.test(line)) || '');
+  const rustSpellings = [...armsLine.matchAll(/"([^"]+)"/g)].map(m => m[1]).sort((a, b) => a.localeCompare(b));
+  const jsSpellings = ['chat', 'full_chat_completions'].sort((a, b) => a.localeCompare(b));
+  assert.deepStrictEqual(jsSpellings, rustSpellings, 'the Chat-family canonicalization map must match the Rust match arms');
+  // The Anthropic Messages fold target is part of the cross-language
+  // contract too — both layers must carry it.
+  assert.ok(rustBody.includes('"anthropic_messages"'), 'the Rust arm carries the Anthropic Messages fold target');
+  assert.ok(String(effectiveRouteKey).includes("'anthropic_messages'"), 'the JS fold carries the Anthropic Messages fold target');
   // Convergence: an explicit Chat record and an implicit Chat record for
   // the same destination share ONE duplication key — the second save is
   // refused instead of landing two selectable rows for one wire.
@@ -358,6 +363,27 @@ test('effectiveRouteKey canonicalizes the explicit Chat family (round-16b follow
   assert.ok(keysHit(claudeChatKeys, claudePlainSaved), 'the spelling-retaining record and its no-mode sibling are one configuration');
   const genuineChatKeys = modelDuplicationKeys('claude-opus-5-5', 'https://relay.example/v1', '', 'openai_compatible');
   assert.ok(!keysHit(genuineChatKeys, claudePlainSaved), 'a genuine Chat configuration stays distinct from the Messages identity');
+  // VENDOR-BEFORE-PRESET (Jensen 15:16Z P2): the dispatch resolves the
+  // saved vendor before the preset match, so the fold must too — the
+  // preset alone false-merges both directions.
+  assert.equal(
+    effectiveRouteKey('chat', 'openai_compatible', 'shared-model', 'https://relay.example/v1', 'anthropic'),
+    'anthropic_messages',
+    'a vendor that maps to the anthropic provider rides Messages regardless of the preset',
+  );
+  assert.equal(
+    effectiveRouteKey('chat', 'anthropic', 'shared-model', 'https://relay.example/v1', 'openai'),
+    '',
+    'vendor selects OpenAI and the explicit mode suppresses Responses: the Chat key',
+  );
+  assert.equal(
+    effectiveRouteKey('CHAT', 'openai_compatible', 'shared-model', 'https://relay.example/v1', 'Claude'),
+    'anthropic_messages',
+    'the vendor match is case/whitespace-folded like the dispatch arm',
+  );
+  const vendorOpenaiKeys = modelDuplicationKeys('shared-model', 'https://relay.example/v1', effectiveRouteKey('chat', 'anthropic', 'shared-model', 'https://relay.example/v1', 'openai'), 'anthropic');
+  const vendorlessAnthropicSaved = savedModelKeys([{ id: 'va3', model: 'claude-opus-5-5', base_url: 'https://relay.example/v1', preset: 'anthropic' }]);
+  assert.ok(!keysHit(vendorOpenaiKeys, vendorlessAnthropicSaved), 'the reverse pair keeps distinct keys (Chat vs the vendorless Anthropic Messages sibling)');
 });
 test('splitBatchAdd folds the vendor into the batch plan (round-16b zhuowp P2)', () => {
   // A vendor-stamped official Responses record on disk (as the CLI lands
