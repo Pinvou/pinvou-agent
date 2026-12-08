@@ -562,6 +562,7 @@ export const dictZh = {
         appTitle: 'PINVOU 智能助手', winMin: '最小化', winMax: '最大化', winClose: '关闭',
         sidebarCollapse: '收起侧边栏', sidebarExpand: '展开侧边栏',
 
+        unsentDraftsTitle: '未发送的消息', restoreUnsentDraftHere: '放入当前草稿', discardUnsentDraft: '丢弃',
         queuedTag: '排队中', queuedModeChanged: '待确认模式', queuedCancel: '撤销', queuedPrioritize: '置顶为下一条', queuedEdit: '编辑排队消息',
         queuedSave: '保存', queuedEditCancel: '取消编辑', queuedActionFailed: '操作未完成，排队消息保持原样，请稍后重试', queuedEmpty: '消息内容不能为空', queuedEditInterrupted: '排队消息在编辑保存前离开队列，修改内容未生效',
         queueMsg: '发送到当前对话', queueMsgTip: '生成中发送：文字优先注入本轮（不可用时排队），附件一律排队',

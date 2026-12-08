@@ -53,7 +53,7 @@
   const STATE_SLICE_FIELDS = {
     platform: ["appVersion", "backendOnline", "platformCapabilities"],
     sessions: ["sessions", "archivedSessions", "activeSessionId", "sessionBusy", "draftEpoch", "draftWorkspacePath"],
-    chat: ["activeSkill", "artifacts", "artifactChange", "attachments", "busy", "chatItems", "compactionSeq", "compactionStarts", "compactingSessions", "composerDraft", "composerPrefill", "messages", "modeState", "planSnapshot", "queued", "thinking", "tokens", "turnDirtyArtifacts", "turnPresentedArtifacts", "turnTimeline"],
+    chat: ["activeSkill", "artifacts", "artifactChange", "attachments", "busy", "chatItems", "compactionSeq", "compactionStarts", "compactingSessions", "composerDraft", "composerDraftRevision", "composerPrefill", "messages", "modeState", "planSnapshot", "queued", "thinking", "tokens", "turnDirtyArtifacts", "turnPresentedArtifacts", "turnTimeline", "unsentDrafts"],
     voice: ["voiceInput", "voiceAsrSetup"],
     knowledge: ["kbModelSetup", "mountedCollection", "mountedCollections", "mountedRemoteCollections", "mountedCollectionsRevision"],
     scheduled: ["scheduledRunContext", "scheduledTaskAutoOpenId", "scheduledTaskBusyAction", "scheduledTaskCreationSessionId", "scheduledTaskDetail", "scheduledTaskError", "scheduledTaskErrorKind", "scheduledTaskLoading", "scheduledTaskPendingGuide", "scheduledTaskRecentRuns", "scheduledTaskRuns", "scheduledTasks", "scheduledTaskSelectionGeneration", "selectedScheduledTaskId"],
@@ -6468,6 +6468,32 @@
     return record;
   }
 
+  let unsentDraftId = 0;
+
+  function retainUnsentDraft(state, text, notify) {
+    if (!text) return false;
+    state.unsentDrafts = [...(state.unsentDrafts || []), { id: ++unsentDraftId, text }];
+    notify();
+    return true;
+  }
+
+  function takeUnsentDraft(state, id, notify, destination, setComposerDraft) {
+    const drafts = state.unsentDrafts || [];
+    const draft = drafts.find(entry => entry.id === id);
+    if (!draft) return false;
+    if (destination) {
+      if (state.activeSessionId !== destination.sessionId || state.draftEpoch !== destination.draftEpoch) return false;
+      const current = String(state.composerDraft || "");
+      const text = current ? current + "\n" + draft.text : draft.text;
+      if (text.length > destination.maxLength) return "too_long";
+      setComposerDraft(text);
+      state.composerDraftRevision = (state.composerDraftRevision || 0) + 1;
+    }
+    state.unsentDrafts = drafts.filter(entry => entry.id !== id);
+    notify();
+    return true;
+  }
+
   root.PinvouBridgeShared = Object.freeze({
     create: function (cluster, deps) {
       const factory = CLUSTERS[cluster];
@@ -6478,6 +6504,8 @@
     STATE_SLICE_FIELDS,
     // F-FE13-2：assistant_done 时间线记录构建器（无 deps，静态共享）。
     buildAssistantDoneTimelineRecord,
+    retainUnsentDraft,
+    takeUnsentDraft,
   });
 // eslint-disable-next-line unicorn/no-this-outside-of-class -- UMD root reference
 })(typeof window === "undefined" ? this : window);

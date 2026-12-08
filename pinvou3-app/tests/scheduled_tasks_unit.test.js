@@ -6836,24 +6836,32 @@ async function desktopSendChecksTheDisplayedMode() {
   assert.equal(submissions[2].expectedMode, 'plan');
 
   let steered = 0;
-  handlers.steer_chat = ({ expectedTurnGeneration }) => {
-    assert.equal(expectedTurnGeneration, '3');
+  handlers.steer_chat = () => {
     steered++;
     return 'steer-1';
   };
-  await bridge.chat.sendMessage('follow up in the running Plan turn', {}, null, 'plan');
-  await tick();
-  assert.equal(steered, 1, 'same-mode messages keep native steering');
-  await harness.emit('chat:steer_dropped', { session_id: sid, steer_id: 'steer-1' });
-  await tick();
+  assert.equal(await bridge.chat.sendMessage('follow up in the running Plan turn', {}, null, 'plan'), 'restored');
+  assert.equal(steered, 0, 'host-only turn identity cannot authorize native steering');
+  assert.equal(bridge.state.get('chat').queued.length, 0, 'uncertain follow-ups must wait for explicit resend');
+  const [followUp] = bridge.state.get('chat').unsentDrafts;
+  assert.equal(followUp.text, 'follow up in the running Plan turn');
+  assert.equal(submissions.length, 3);
   backendMode = 'yolo';
   await bridge.interaction.syncModeState();
   assert.equal(await bridge.chat.sendMessage('next YOLO turn', {}, null, 'yolo'), true);
-  assert.equal(steered, 1, 'do not steer a running Plan turn under a YOLO composer');
+  assert.equal(steered, 0, 'do not steer a running Plan turn under a YOLO composer');
   assert.equal(bridge.state.get('chat').queued[0].text, 'next YOLO turn');
   await harness.emit('chat:done', { session_id: sid, status: 'Completed' });
   await tick();
   assert.equal(submissions[3].expectedMode, 'yolo');
+  assert.equal(submissions.length, 4, 'turn completion must not resend the held follow-up');
+  await harness.emit('chat:done', { session_id: sid, status: 'Completed' });
+  assert.equal(await bridge.chat.sendMessage('follow-up delayed by preparation', { followUpSessionId: sid }, null, 'yolo'), 'restored');
+  assert.equal(submissions.length, 4, 'completion during preparation cannot turn a follow-up into a new send');
+  const destination = { sessionId: sid, draftEpoch: bridge.state.get('sessions').draftEpoch, maxLength: 100000 };
+  assert.equal(bridge.chat.takeUnsentDraft(followUp.id, destination), true);
+  assert.equal(await bridge.chat.sendMessage(bridge.chat.getComposerDraft(), {}, null, 'yolo'), true);
+  assert.equal(submissions[4].message, 'follow up in the running Plan turn');
   unsubscribe();
 }
 

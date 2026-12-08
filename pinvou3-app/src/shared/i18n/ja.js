@@ -559,6 +559,7 @@ const jaBase = {
         appTitle: 'PINVOU アシスタント', winMin: '最小化', winMax: '最大化', winClose: '閉じる',
         sidebarCollapse: 'サイドバーを折りたたむ', sidebarExpand: 'サイドバーを展開',
         
+        unsentDraftsTitle: '未送信メッセージ', restoreUnsentDraftHere: 'この下書きに戻す', discardUnsentDraft: '破棄',
         queuedTag: '待機中', queuedModeChanged: 'モード確認待ち', queuedCancel: '取り消し', queuedPrioritize: '次に送信', queuedEdit: '待機中のメッセージを編集',
         queuedSave: '保存', queuedEditCancel: '編集をキャンセル', queuedActionFailed: '操作を完了できませんでした。待機中のメッセージは変更されていません。後でもう一度お試しください。', queuedEmpty: 'メッセージを空にはできません', queuedEditInterrupted: 'キュー内のメッセージが保存前にキューから外れたため、編集内容は反映されませんでした',
         queueMsg: '現在の会話に送信', queueMsgTip: '生成中：テキストは可能ならこのターンに注入（不可時はキュー）、添付は常にキュー',

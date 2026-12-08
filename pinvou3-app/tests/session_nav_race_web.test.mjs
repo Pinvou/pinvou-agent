@@ -369,6 +369,47 @@ test('web admission rejection after navigation restores only the sending session
 )
 });
 
+test('web admission rejection retains text separately after the sending session is deleted', async () => {
+  const rt = bootWebBridge();
+  rt.setHandler('web_access_load_session_chunk', ({ id }) => chunkResponse({
+    metadata: { id, title: id }, messages: [], artifacts: [], transcript_revision: 1,
+  }));
+  const admission = rt.defer('admission');
+  rt.setHandler('web_access_chat', ({ sessionId }) => {
+    assert.equal(sessionId, 'source');
+    return admission.promise;
+  });
+  assert.equal(await rt.sessions.switchToSession('source'), true);
+  const send = rt.chat.sendMessage('unsent source text');
+  assert.equal(await rt.sessions.switchToSession('destination'), true);
+  rt.chat.setComposerDraft('destination text');
+  assert.equal(await rt.sessions.deleteSession('source'), true);
+  admission.reject(new Error('admission rejected'));
+
+  assert.equal(await send, 'restored');
+  assert.equal(rt.chat.getComposerDraft(), 'destination text');
+  const [draft] = rt.view().unsentDrafts;
+  assert.equal(draft.text, 'unsent source text');
+  const destination = { sessionId: 'destination', draftEpoch: rt.view().draftEpoch, maxLength: 100 };
+  assert.equal(rt.chat.takeUnsentDraft(draft.id, { ...destination, sessionId: 'other' }), false);
+  assert.equal(rt.chat.takeUnsentDraft(draft.id, { ...destination, maxLength: 2 }), 'too_long');
+  assert.equal(rt.view().unsentDrafts.length, 1);
+  assert.equal(rt.chat.getComposerDraft(), 'destination text');
+  assert.equal(rt.chat.takeUnsentDraft(draft.id, destination), true);
+  assert.equal(rt.chat.takeUnsentDraft(draft.id), false);
+  assert.equal(rt.view().unsentDrafts.length, 0);
+  assert.equal(rt.chat.getComposerDraft(), 'destination text\nunsent source text');
+
+  assert.equal(rt.chat.retainUnsentDraft('second source text'), true);
+  await rt.sessions.createNewSession();
+  rt.chat.setComposerDraft('new draft text');
+  const { draftEpoch, composerDraftRevision, unsentDrafts: [next] } = rt.view();
+  assert.equal(rt.chat.takeUnsentDraft(next.id, { sessionId: null, draftEpoch, maxLength: 100 }), true);
+  assert.equal(rt.view().draftEpoch, draftEpoch, 'restoring text must keep the new draft identity');
+  assert.equal(rt.view().composerDraftRevision, composerDraftRevision + 1);
+  assert.equal(rt.chat.getComposerDraft(), 'new draft text\nsecond source text');
+});
+
 test('web cold replay preserves first duplicate tool matching and cached session navigation', async () => {
   const rt = bootWebBridge();
   const loaded = [];

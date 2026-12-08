@@ -84,6 +84,14 @@ function setComposerDraft(value) { return pinvouSharedtauriChat().setComposerDra
     return true;
   }
 
+  function retainUnsentDraft(text) {
+    return window.PinvouBridgeShared.retainUnsentDraft(state, stripMentionBlockForComposerRestore(text), notify);
+  }
+
+  function takeUnsentDraft(id, destination) {
+    return window.PinvouBridgeShared.takeUnsentDraft(state, id, notify, destination, setComposerDraft);
+  }
+
   // Retained recovery for a task draft whose send was abandoned mid-await:
   // when the user moved on to another session (or the session creation
   // failed), the text cannot go into the unrelated active composer, so it is
@@ -365,7 +373,7 @@ function rebuiltQueuedMetaPayload(item, userText) { return pinvouSharedtauriChat
       recordAuthoritySyncDiagnostic("local_send_blocked_by_remote_sync", authoritySyncBufferSnapshot(sid, turnOwnerBuffer));
       return Promise.reject(new Error(bt("sessionSyncingTurn")));
     }
-    const admission = { mode: null };
+    const admission = { mode: null, requestedMode: expectedMode };
     if (turnOwnerBuffer) {
       turnOwnerBuffer.localTurnOwned = true;
       turnOwnerBuffer.localTurnAdmission = admission;
@@ -726,6 +734,9 @@ function pinvouSharedtauriChatN31666() {
     if (!isVisibleModeAllowed()) return false;
     const expectedMode = requiredVisibleMode ?? (composerMode === undefined ? state.modeState?.mode : composerMode);
     text = (text || "").trim();
+    if (meta?.followUpSessionId && state.activeSessionId !== meta.followUpSessionId) {
+      return options?.restoreToDraft !== false && retainUnsentDraft(text) ? "restored" : false;
+    }
     const readyAttachments = state.attachments.filter(function (a) { return a.status === "ready" && a.result; });
     if (!text && readyAttachments.length === 0) return false;
     if (!validSendModes.includes(expectedMode)) {
@@ -736,6 +747,23 @@ function pinvouSharedtauriChatN31666() {
     if (state.attachments.some(function (a) { return a.status === "parsing"; })) {
       addSystemItem(bt("attachStillParsing"));
       return false;
+    }
+
+    function holdUnverifiedFollowUp() {
+      // Even a confirmed host admission cannot identify the engine's active turn.
+      const body = stripMentionBlockForComposerRestore(text);
+      if (options?.restoreToDraft === false || !body) return false;
+      addSystemItem(bt("followUpRequiresResend"), { turnErrorNotice: true });
+      window.PinvouBridgeShared.retainUnsentDraft(state, body, notify);
+      return "restored";
+    }
+    const activeSid = state.activeSessionId;
+    const requestedTurnMode = sessionStates[activeSid]?.localTurnAdmission?.requestedMode;
+    const busyWithSameOrUnknownMode = activeSid && isBusyFor(activeSid) && (!requestedTurnMode || requestedTurnMode === expectedMode);
+    if (composerMode !== undefined && !requiredVisibleMode && !readyAttachments.length &&
+        !state.scheduledTaskPendingGuide && !queuedMetaNeedsAdmission(meta) &&
+        (meta?.followUpSessionId || busyWithSameOrUnknownMode)) {
+      return holdUnverifiedFollowUp();
     }
 
     if (!state.activeSessionId) {
@@ -806,7 +834,8 @@ function pinvouSharedtauriChatN31666() {
     // armed (round-8 M1).
     function abandonToOwnSession() {
       abandonPreparedAttachments();
-      return options?.restoreToDraft !== false && restoreSteerText(sid, text) ? "restored" : false;
+      if (options?.restoreToDraft === false) return false;
+      return restoreSteerText(sid, text) || retainUnsentDraft(text) ? "restored" : false;
     }
     try {
       await adoptManagedAttachments(readyAttachments, sid);
@@ -888,15 +917,15 @@ function restoreUiTurnState(consumed) { return pinvouSharedtauriChatN31666().res
         const steerEligible = !requiredVisibleMode && steerText === steerInputText &&
           !steerPreparation.restrictTools &&
           !queuedMetaNeedsAdmission(meta);
-        // Composer sends only steer a local turn admitted in the same mode.
-        // If the mode changed or the active turn is unverified, use normal admission.
         const admission = activeTurnBuffer?.localTurnAdmission;
-        const turnGeneration = admission?.generation;
-        const modeMatchesTurn = composerMode === undefined ||
-          (admission?.mode === expectedMode && typeof turnGeneration === "string");
-        if (!steerEligible || !modeMatchesTurn) {
+        const nextTurnMode = composerMode !== undefined && admission?.requestedMode && admission.requestedMode !== expectedMode;
+        if (!steerEligible || nextTurnMode) {
           queuePrepared(steerPreparation);
           return;
+        }
+        if (composerMode !== undefined) {
+          restoreUiTurnState(steerPreparation.snapshot);
+          return holdUnverifiedFollowUp();
         }
         // Clear the composer draft (mirrors sendMessage's success path).
         // setComposerDraft syncs the session buffer so switching away and back
@@ -939,7 +968,7 @@ function restoreUiTurnState(consumed) { return pinvouSharedtauriChatN31666().res
         // notify() throw ("Subscription state only supports arrays and plain
         // objects") and froze the whole streaming UI until the chip left the
         // queue at settlement.
-        rememberSteerSettlement(sid, queuedItem.id, steer(sid, steerText, composerMode === undefined ? undefined : turnGeneration).then(
+        rememberSteerSettlement(sid, queuedItem.id, steer(sid, steerText).then(
           function (steerId) {
             onSteerBackfill(queuedItem, sid, steerId);
             return { ok: true, steerId: steerId == null ? null : String(steerId) };
@@ -956,7 +985,8 @@ function restoreUiTurnState(consumed) { return pinvouSharedtauriChatN31666().res
     };
 
     if (isBusyFor(sid)) {
-      busySteerBranch();
+      const held = busySteerBranch();
+      if (held !== undefined) return held;
       settleAcceptedVoiceSubmission(meta, sid);
       return true;
     }
@@ -984,10 +1014,16 @@ function restoreUiTurnState(consumed) { return pinvouSharedtauriChatN31666().res
       return abandonToOwnSession();
     }
     if (!isVisibleModeAllowed()) return false;
-    if (isBusyFor(sid) || state.queued.length > 0) {
-      const racedQueuePreparation = consumeUiTurnState();
-      queuePrepared(racedQueuePreparation);
-      if (!isBusyFor(sid)) flushQueued(sid);
+    const busyAfterReconcile = isBusyFor(sid);
+    if (busyAfterReconcile || state.queued.length > 0) {
+      if (busyAfterReconcile && composerMode !== undefined) {
+        const held = busySteerBranch();
+        if (held !== undefined) return held;
+      } else {
+        const racedQueuePreparation = consumeUiTurnState();
+        queuePrepared(racedQueuePreparation);
+        if (!isBusyFor(sid)) flushQueued(sid);
+      }
       settleAcceptedVoiceSubmission(meta, sid);
       return true;
     }
@@ -2480,6 +2516,8 @@ function persistPinvouReviews() { return pinvouSharedtauriChat().persistPinvouRe
       retryFirstTurn,
       prefillComposer,
       restoreTaskDraft,
+      retainUnsentDraft,
+      takeUnsentDraft,
       removeQueued,
       prioritizeQueued,
       editQueued,

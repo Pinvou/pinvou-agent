@@ -3329,7 +3329,8 @@ function restoreUiTurnState(consumed) { return pinvouSharedwebN247496().restoreU
     // refs-only message restores nothing: resolve false so the caller's
     // non-dispatch recovery keeps its chips armed (round-8 M1).
     function abandonToOwnSession() {
-      return options?.restoreToDraft !== false && restoreComposerText(sid, text) ? "restored" : false;
+      if (options?.restoreToDraft === false) return false;
+      return restoreComposerText(sid, text) || retainUnsentDraft(text) ? "restored" : false;
     }
     function queuePrepared(prepared) {
       state.queued.push(makeQueuedMessage(
@@ -3448,6 +3449,14 @@ function prefillComposer(text, append) { return pinvouSharedweb().prefillCompose
     const current = String(buffer.composerDraft || "");
     buffer.composerDraft = current ? current + "\n" + value : value;
     return true;
+  }
+
+  function retainUnsentDraft(text) {
+    return window.PinvouBridgeShared.retainUnsentDraft(state, stripMentionBlockForComposerRestore(text), notify);
+  }
+
+  function takeUnsentDraft(id, destination) {
+    return window.PinvouBridgeShared.takeUnsentDraft(state, id, notify, destination, setComposerDraft);
   }
 
   // Retained recovery for a task draft whose send was abandoned mid-await:
@@ -6422,6 +6431,8 @@ function appendVoiceText(base, text) { return pinvouSharedweb().appendVoiceText(
     retryFirstTurn,
     prefillComposer,
     restoreTaskDraft,
+    retainUnsentDraft,
+    takeUnsentDraft,
     removeQueued,
     prioritizeQueued,
     editQueued,
