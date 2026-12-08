@@ -13,7 +13,7 @@ import { uninstallErrorCopy } from './uninstall-logic.js';
 import { MAX_SKILL_ZIP_BYTES, pickSkillDrop, fileToBase64 } from './skill-import-logic.js';
 import { invokeTauri, isTauriAvailable, tauriEvents } from '../../platform/tauri/client.js';
 import { can } from '../../shared/platform.js';
-import { applyConnectorFailure, CONNECT_CONSENT_SYNC_FAILURE_MARKER, CONNECT_GRANT_COMMIT_FAILURE_MARKER, CONSENT_SYNC_FAILURE_MARKER, connectorErrorCopy, connectorFailure, connectorUiStep, localizeConnectorAlert, releaseBusy } from './connector-ui-state.js';
+import { applyConnectorFailure, CONNECT_CONSENT_SYNC_FAILURE_MARKER, CONNECT_GRANT_COMMIT_FAILURE_MARKER, CONSENT_SYNC_FAILURE_MARKER, connectorErrorCopy, connectorFailure, connectorUiStep, releaseBusy } from './connector-ui-state.js';
 import { isImeComposing } from '../../shared/ime-guard.mjs';
 import { pathBasename } from '../../shared/path-utils.js';
 import { companionPackageMap } from '../../shared/companion-packages.js';
@@ -1238,13 +1238,12 @@ const withUiTimeout = (promise, timeoutMs, fallbackResult) => {
           setBusyId(busy => releaseBusy(busy, id));
         }
       };
-      // 导出为 zip 插件包：桌面端弹原生保存对话框，返回保存路径=成功；
-      // 返回 null=用户取消（静默）；抛错=失败。package_missing 条目目录已不在，禁用导出。
-      const handleExportRecycled = async (item) => {
-        if (!canMutateToolStore || !item || item.package_missing || busyRef.current) return;
-        setBusyId(item.id);
+      // 导出为 zip 插件包的共用主干（回收站条目与已安装卡片共用）：桌面端弹原生保存
+      // 对话框，返回保存路径=成功；返回 null=用户取消（静默）；抛错=失败。
+      const runPluginExport = async (command, id, busyKey, logLabel) => {
+        setBusyId(busyKey);
         try {
-          const savedPath = await invokeTauri('export_recycled_plugin', { id: item.id });
+          const savedPath = await invokeTauri(command, { id });
           if (savedPath) {
             // 标题只放文件名(完整路径在 280px 弹窗里装不下);路径降级为副标题,
             // 由 TsAlert 的 break-all 保证长路径断行不溢出。
@@ -1252,12 +1251,17 @@ const withUiTimeout = (promise, timeoutMs, fallbackResult) => {
             setAlert({ visible: true, loading: false, title: storeCopy.recycleExported(fileName), subtitle: String(savedPath), isInstall: false, isError: false });
           }
         } catch (e) {
-          console.error('export recycled plugin failed:', e);
+          console.error(`${logLabel} failed:`, e);
           setAlert({ visible: true, loading: false, title: storeCopy.operationFailedWith(String(e)), isInstall: false, isError: true });
         } finally {
           // 收尾只释放自己的槽位,防误清异步期间接手的别的操作(同 releaseBusy)。
-          setBusyId(busy => releaseBusy(busy, item.id));
+          setBusyId(busy => releaseBusy(busy, busyKey));
         }
+      };
+      // 回收站「导出」：package_missing 条目目录已不在，禁用导出。
+      const handleExportRecycled = async (item) => {
+        if (!canMutateToolStore || !item || item.package_missing || busyRef.current) return;
+        return runPluginExport('export_recycled_plugin', item.id, item.id, 'export recycled plugin');
       };
       // 已安装卡片「导出」：companion 技能卡先经 skillToMcp 映射为所属包 id（与可见性
       // 写入同口径，包 id 才是后端注册表主键）；提示复用回收站导出的同款模式
@@ -1265,20 +1269,7 @@ const withUiTimeout = (promise, timeoutMs, fallbackResult) => {
       const handleExportInstalled = async (tool) => {
         if (!canMutateToolStore || !tool || !tool.installed || tool.builtin || !tool.backendId || busyRef.current) return;
         const pkgId = skillToMcp[tool.backendId] || tool.backendId;
-        setBusyId(tool.backendId);
-        try {
-          const savedPath = await invokeTauri('export_installed_plugin', { id: pkgId });
-          if (savedPath) {
-            const fileName = pathBasename(savedPath, { fallback: String(savedPath) });
-            setAlert({ visible: true, loading: false, title: storeCopy.recycleExported(fileName), subtitle: String(savedPath), isInstall: false, isError: false });
-          }
-        } catch (e) {
-          console.error('export installed plugin failed:', e);
-          setAlert({ visible: true, loading: false, title: storeCopy.operationFailedWith(String(e)), isInstall: false, isError: true });
-        } finally {
-          // 收尾只释放自己的槽位,防误清异步期间接手的别的操作(同 releaseBusy)。
-          setBusyId(busy => releaseBusy(busy, tool.backendId));
-        }
+        return runPluginExport('export_installed_plugin', pkgId, tool.backendId, 'export installed plugin');
       };
       const [visibilityLoaded, setVisibilityLoaded] = useState(false);
       const loadHiddenByMode = () => {
@@ -2434,7 +2425,7 @@ const withUiTimeout = (promise, timeoutMs, fallbackResult) => {
 
       return (
         <div ref={storeRootRef} className="flex-1 flex flex-col w-full h-full relative z-10 overflow-hidden antialiased selection:bg-blue-200 dark:selection:bg-blue-900">
-          {createPortal(<TsAlert alert={localizeConnectorAlert(alert, storeCopy, detailCopy)} theme={theme} copy={storeCopy} onDismiss={() => setAlert(a => ({ ...a, visible: false }))} onCancelLoading={cancelOAuthLoading} onNewChat={() => { const tid = alert.toolId; setAlert(a => ({ ...a, visible: false })); if (onNewChat) onNewChat(tid); }} />, document.body)}
+          {createPortal(<TsAlert alert={alert} theme={theme} copy={storeCopy} onDismiss={() => setAlert(a => ({ ...a, visible: false }))} onCancelLoading={cancelOAuthLoading} onNewChat={() => { const tid = alert.toolId; setAlert(a => ({ ...a, visible: false })); if (onNewChat) onNewChat(tid); }} />, document.body)}
           {/* 拖放技能包 overlay:可接受拖放期间全屏提示(pointer-events-none 不挡点击) */}
           {dropActive && canMutateToolStore && (
             <div data-testid="tool-store-drop-overlay" className="fixed inset-0 z-[80] flex items-center justify-center pointer-events-none bg-blue-500/10">
@@ -2833,9 +2824,7 @@ const withUiTimeout = (promise, timeoutMs, fallbackResult) => {
                                   <p className="text-[13px] text-slate-500 dark:text-slate-400 truncate mt-0.5 font-medium">{tool.subtitle}</p>
                                   <div className="flex items-center gap-2 mt-1.5">
                                     <span className="text-[10px] font-semibold text-slate-400 dark:text-slate-500 bg-slate-100 dark:bg-slate-800 px-1.5 py-0.5 rounded uppercase tracking-wide">{(storeCopy.catalogTypes || {})[tool.type] || tool.type}</span>
-                                    {tool.internal ? (
-                                      <span className="text-[10px] font-semibold text-sky-700 dark:text-sky-300 bg-sky-100 dark:bg-sky-500/15 px-1.5 py-0.5 rounded-full">{storeCopy.internalDirect}</span>
-                                    ) : tool.authRequired && (
+                                    {tool.authRequired && (
                                       <span className="text-[10px] text-amber-500/80 dark:text-amber-400/80 flex items-center gap-0.5">
                                         <Zap size={10} /> {storeCopy.keyRequired}
                                       </span>
@@ -3050,13 +3039,6 @@ const withUiTimeout = (promise, timeoutMs, fallbackResult) => {
                       <span className="text-emerald-700 dark:text-emerald-300 font-semibold text-[15px]">{banner.text}</span>
                     </div>
                   ))}
-
-                  {selectedTool.internal && (
-                    <div className="mb-8 rounded-2xl border border-indigo-200/70 bg-indigo-50/70 p-4 dark:border-indigo-400/20 dark:bg-indigo-500/10">
-                      <p className="text-[14px] leading-relaxed text-slate-700 dark:text-slate-200">{storeCopy.internalDetailDesc}</p>
-                      <p className="mt-2 text-[12px] leading-relaxed text-indigo-700 dark:text-indigo-300">{storeCopy.internalUsageHint}</p>
-                    </div>
-                  )}
 
                   <div>
                     <h3 className="text-[19px] font-bold text-slate-900 dark:text-white mb-4">{storeCopy.aboutTitle}</h3>

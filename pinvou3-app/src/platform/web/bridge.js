@@ -1342,15 +1342,25 @@ function rollbackScheduledOpenActivation(snapshot) { return pinvouSharedweb().ro
     if (buf.busy) return;
     if (buf.loadedFromDisk && (!knownCount || buf.messages.length >= knownCount)) return;
     if (!buf.loadedFromDisk && (buf.messages.length || buf.chatItems.length) && (!knownCount || buf.messages.length >= knownCount)) return;
+    // 批次序写入资格(与桌面 lane bridge/sessions.js 同构)：同一空闲会话可能
+    // 并发两次后台读取(会话事件与辅助链路各自触发)。两次读取各自的验收都能
+    // 通过版本核对,但先发起的快照更旧;旧结果在新结果之后返回并提交,缓存正文
+    // 和时间线整体回退。读取发起即取批次序,提交前确认仍是最新一次发起的读取,
+    // 否则放弃——写入资格归最新读取;读取在途期间会话转入前台(active)的,提交
+    // 资格归前台路径。
+    buf.backgroundLoadSeq = (buf.backgroundLoadSeq || 0) + 1;
+    const loadSeq = buf.backgroundLoadSeq;
     const saved = await loadSessionForClient(sid, false);
     const savedCount = saved && saved.metadata ? Number(saved.metadata.message_count || 0) : 0;
     if ((buf.messages.length || buf.chatItems.length) && savedCount <= buf.messages.length) {
-      buf.loadedFromDisk = true;
+      if (loadSeq === buf.backgroundLoadSeq) buf.loadedFromDisk = true;
       return;
     }
     // 下载挂起期间后台回合可能已开始（busy 置位、直播流写入中）：此时用磁盘
     // 快照 hydrate 会截断正在流式生成的内容，必须复检后放弃（审计）。
     if (buf.busy || buf.remoteTurnActive) return;
+    // 写入资格验收:辅助读取之前先确认本次读取仍是最新、且会话仍在后台。
+    if (loadSeq !== buf.backgroundLoadSeq || sid === state.activeSessionId) return;
     // round-4 M-A(web twin)：与桌面 lane 同构——辅助读取先取齐进局部变量，
     // 最后一次 await 之后正式验收写入资格，hydrate 与提交收进无 await 的同步
     // 段。此前 hydrate 先行，辅助窗口内开轮/转前台的会话留下半 hydrated 缓冲
@@ -1365,9 +1375,10 @@ function rollbackScheduledOpenActivation(snapshot) { return pinvouSharedweb().ro
     // 首读早退同一口径跳过 hydration。
     if (buf.busy || buf.remoteTurnActive) return;
     if ((buf.messages.length || buf.chatItems.length) && savedCount <= buf.messages.length) {
-      buf.loadedFromDisk = true;
+      if (loadSeq === buf.backgroundLoadSeq) buf.loadedFromDisk = true;
       return;
     }
+    if (loadSeq !== buf.backgroundLoadSeq || sid === state.activeSessionId) return;
     // 同步提交段：以下到 loadedFromDisk 之间不得插入任何 await。
     hydrateWorkingSetFromSaved(buf, saved);
     buf.personaEvents = auxPersonaEvents;
@@ -2223,6 +2234,13 @@ function interruptedDisplayRange(item) { return pinvouSharedwebN158313().interru
     (liveChatItems || []).forEach(function (item) {
       const key = hydratedChatItemKey(item);
       const range = interruptedDisplayRange(item);
+      // start=-1 哨兵（interruptedDisplayRange 的轮次身份核验失败）：该保留
+      // 条目的归属轮确已不在权威重放中（典型：中断时锚在排队未准入的乐观
+      // 气泡上，其 messageIndex 永不落盘）。数字锚失配但身份核验通过的位置
+      // 变化（引擎前插运行时记录导致的下标漂移）已在 helper 内按新位置放行。
+      // 落盘 transcript 是权威，直接丢弃——绝不追加到会话末尾，否则旧轮文本
+      // 会出现在后续轮最终答复之后。与桌面 lane（bridge/sessions.js）同口径。
+      if (range && range.start < 0) return;
       let existingIndex = -1;
       if (range) {
         for (let rangeIndex = range.start; rangeIndex < range.end; rangeIndex++) {
@@ -3832,6 +3850,24 @@ function rebaseArtifactPathsForRebind(sid, paths) { return pinvouSharedweb().reb
     return window.PinvouBridgeMessages.isInternalRuntimeUserMessage(value);
   }
 
+  // 远端准入的场景气泡文本：剥掉载荷正文头部的来源标记（markSceneComposerBody
+  // 写入的机器契约，与历史重放同一发布器/同一顺序——提及块拼在场景包装之外，
+  // 标记剥在块之后）。未剥则气泡渲染出机器标记，用户编辑该气泡会逐字重发进
+  // 引擎。features 未装载发布器时按未剥处理（与重放一致）。
+  function remoteSceneBubbleText(sceneText) {
+    const trimmed = String(sceneText || "").trim();
+    if (!trimmed) return trimmed;
+    const scenePayload = window.__PINVOU_SCENE_PAYLOAD__;
+    const stripMark = scenePayload && scenePayload.stripSceneProvenanceMark;
+    const stripMentionBlock = window.__PINVOU_SESSION_MENTION__ && window.__PINVOU_SESSION_MENTION__.splitSessionMentionBlock || null;
+    const mentionSplit = stripMentionBlock ? stripMentionBlock(trimmed) : null;
+    if (mentionSplit && mentionSplit.matched) {
+      const rest = mentionSplit.text.trim();
+      const strippedRest = stripMark ? stripMark(rest) : rest;
+      return trimmed.slice(0, trimmed.length - mentionSplit.text.length) + strippedRest;
+    }
+    return stripMark ? stripMark(trimmed) : trimmed;
+  }
   function applyRemoteUserMessageEvent(e, force) {
     const payload = e && e.payload || {};
     const sid = payload.session_id || state.activeSessionId;
@@ -3914,7 +3950,7 @@ function rebaseArtifactPathsForRebind(sid, paths) { return pinvouSharedweb().reb
           flushPendingStreamRender();
           resetPendingAssistant();
         }
-        const userItem = { type: "user", text: sceneSplit ? sceneSplit.text : content, time: timeStr() };
+        const userItem = { type: "user", text: sceneSplit ? remoteSceneBubbleText(sceneSplit.text) : content, time: timeStr() };
         // 仅展示层，不进 messages/LLM（与本地发送的 uitem.pinvouScene 同一约定）。
         if (sceneSplit) userItem.pinvouScene = sceneSplit.scene;
         addChatItem(userItem);
@@ -3988,6 +4024,14 @@ function finalizeStreamingReasoning(index) { return pinvouSharedweb().finalizeSt
   // and throttled WebViews bounded. State is isolated per session so remote
   // background streams cannot overwrite the visible working set.
   function cancelPendingStreamNotify(sid) { return pinvouSharedweb().cancelPendingStreamNotify(sid); }
+  // Live suppression probe for scheduleStreamNotify: inside a background
+  // working set the immediate first-delta notify is suppressed, so the stream
+  // scheduler must fall through to its bounded frame instead. 谓词必须与
+  // immediateNotify() 的真实短路条件一致（suppressNotify ||
+  // startupNotificationBatching）——启动批处理窗内 notify 不发布，被吞的首
+  // delta 必须落到下面的合并帧，而不是既不发布也不排帧（与桌面 lane
+  // bridge.js 的 isNotifySuppressed 同口径）。
+  function isNotifySuppressed() { return suppressNotify || startupNotificationBatching; }
   function scheduleStreamNotify(sid, firstDelta) {
     // A first delta publishes immediately so the visible bubble paints
     // without waiting for a frame. Inside a background working set the
@@ -3995,7 +4039,7 @@ function finalizeStreamingReasoning(index) { return pinvouSharedweb().finalizeSt
     // session's first delta would never publish — a suppressed first delta
     // must fall through to the coalesced frame below, whose publish() runs
     // after the working set is restored and carries the accumulated text.
-    if (!sid || (firstDelta && !suppressNotify) || typeof setTimeout !== "function") {
+    if (!sid || (firstDelta && !isNotifySuppressed()) || typeof setTimeout !== "function") {
       notify();
       return;
     }
@@ -4758,7 +4802,11 @@ function enqueueSettingsWrite(write) { return pinvouSharedweb().enqueueSettingsW
   async function saveSettings(patch) {
     return enqueueSettingsWrite(async function () {
       try {
-        state.settings = await invoke("web_access_update_settings", { patch });
+        const settings = await invoke("web_access_update_settings", { patch });
+        // 写侧必须走 publishSettings：它作废在途 get_settings 的读序令牌，
+        // 否则在途 loadSettings 返回时会用旧快照覆盖刚保存的设置
+        // （可达路径 setActiveModel → await loadSettings()）。
+        window.PinvouBridgeShared.publishSettings(state, settings);
         await loadEffectiveModelConfig();
         notify();
         return true;
@@ -4771,11 +4819,11 @@ function enqueueSettingsWrite(write) { return pinvouSharedweb().enqueueSettingsW
   async function saveSearchSettings(search) {
     return enqueueSettingsWrite(async function () {
       try {
-        if (IS_WEB) {
-          state.settings = await invoke("web_access_update_settings", { patch: { search } });
-        } else {
-          state.settings = await invoke("update_search_settings", { search });
-        }
+        const settings = IS_WEB
+          ? await invoke("web_access_update_settings", { patch: { search } })
+          : await invoke("update_search_settings", { search });
+        // 同 saveSettings：写侧统一走 publishSettings 作废在途读序令牌。
+        window.PinvouBridgeShared.publishSettings(state, settings);
         await loadEffectiveModelConfig();
         notify();
         return true;

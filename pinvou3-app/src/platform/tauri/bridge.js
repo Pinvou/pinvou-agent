@@ -291,7 +291,6 @@ function renderMarkdown(text) { return pinvouSharedtauriMain().renderMarkdown(te
     defaultModelRef: null,
     currentSessionModelId: null, // 当前 active session 显式绑定的模型;null=跟随全局默认
     currentSessionModelRef: null,
-    pendingDraftModelRef: null,
     superPermEnabled: false,
     // Computer use (screenshot + keyboard/mouse control) authorization state. enabled is
     // the global switch (off by default);
@@ -1124,7 +1123,6 @@ function recordPinvouSceneForMessage(sid, pos, scene) { return pinvouSharedtauri
     // bridge; React never touches Tauri globals directly.
     dialogOpen,
     sessionStates,
-    pickDirectory,
     scheduledRunSessionOwners,
     personaPlaceholderTitles, turnUsageDirty,
     // Clean host-side per-session side tables when a session buffer is
@@ -2263,15 +2261,10 @@ function composePlanMarkdown(snapshots) { return pinvouSharedtauriMain().compose
     if (!selected) return [];
     return Array.isArray(selected) ? selected : [selected];
   }
-  // Shared system directory-picker scaffold for pickFolders /
-  // sessions.pickDraftWorkspace: returns null when the dialog is unavailable
-  // or the user cancels, otherwise the normalized array of selected paths.
-  async function pickDirectory() {
-    if (!dialogOpen) return null;
-    const selected = await dialogOpen({ directory: true, multiple: false, title: bt("pickFolderTitle") });
-    if (!selected) return null;
-    return Array.isArray(selected) ? selected : [selected];
-  }
+  // Every directory channel below owns its own dialog options (multiplicity +
+  // channel-matching title) and its own return shape, so there is no shared
+  // scaffold to hoist: pickFolders is the knowledge-base multi-select that
+  // normalizes to an array, the single-select channels return one path or null.
   async function pickFolders() {
     if (!dialogOpen) return [];
     const selected = await dialogOpen({ directory: true, multiple: true, title: bt("kbPickFolderTitle") });

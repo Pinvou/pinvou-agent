@@ -167,12 +167,15 @@ const APP_BRIDGE_STATE_DOMAINS = [
   'memory', 'remoteControl', 'updater', 'dependencies', 'projects', 'computerUse',
 ];
 
+// Pet events go out on the global Tauri event bus: the pet window subscribes
+// with the global `listen` (features/pet/PetWindow.jsx) and the desktop event
+// surface exposes only `listen`/`emit` (client.js tauriEvents), so every
+// caller here passes tauriEvents or null — there is no targeted-emit member to
+// prefer, and adding one would silently switch these events from broadcast to
+// window-scoped without any test failing.
 function emitPetEvent(ev, name, payload) {
   if (!ev) return Promise.resolve(false);
   try {
-    if (typeof ev.emitTo === 'function') {
-      return Promise.resolve(ev.emitTo('pet', name, payload));
-    }
     if (typeof ev.emit === 'function') {
       return Promise.resolve(ev.emit(name, payload));
     }

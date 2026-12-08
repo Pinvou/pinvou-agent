@@ -328,7 +328,6 @@ function rollbackScheduledOpenActivation(snapshot) { return pinvouSharedtauriSes
   function switchActiveTo(id, opts) {
     // 离开草稿（无论物化还是切去既有会话），未消费的开关寄存意图作废。
     state.pendingDraftMultiAgent = false;
-    state.pendingDraftModelRef = null;
     // Set the new active before touching the old buffer: the LRU
     // eviction triggered by touch relies on activeSessionId as the
     // backstop protecting the target session; touching the old one first
@@ -400,7 +399,6 @@ function rollbackScheduledOpenActivation(snapshot) { return pinvouSharedtauriSes
     state.scheduledTaskPendingGuide = null; // 换了对话,未发送的定时任务引导词作废
     // 新草稿从关闭状态开始：寄存意图作废，开关行显示同步复位。
     state.pendingDraftMultiAgent = false;
-    state.pendingDraftModelRef = null;
     state.currentSessionModelId = null;
     state.currentSessionModelRef = null;
     if (state.modeState && state.modeState.multiAgent) {
@@ -657,76 +655,19 @@ async function createNewSession() { return pinvouSharedtauriSessions().createNew
           draftOutcome.createdSessionId = meta.id;
           return null;
         }
-        // Keep this session unpublished until its explicit model is confirmed.
-        // Otherwise a second send can bypass ensureSession and use the default
-        // model while selection is pending, then lose its session on rollback.
-        const pendingModelRef = state.pendingDraftModelRef;
-        if (pendingModelRef) {
-          try {
-            if (pendingModelRef.source === "LOCAL_CONFIG") {
-              await invoke("set_session_model", {
-                sessionId: meta.id,
-                modelId: pendingModelRef.saved_model_id,
-              });
-            } else {
-              throw new Error("unsupported model selection source");
-            }
-          } catch {
-            if (!state.activeSessionId && draftOutcome.navToken === sessionSwitchRequestToken) {
-              draftOutcome.rollbackEpoch = Number(state.draftEpoch || 0);
-            }
-            // A newer navigation or model choice owns its own state. In
-            // particular, never delete a session adopted by a newer navigation.
-            if (state.activeSessionId || draftOutcome.navToken !== sessionSwitchRequestToken
-              || state.pendingDraftModelRef !== pendingModelRef) return null;
-            try {
-              await invoke("delete_session", { id: meta.id });
-            } catch {
-              // 空会话残留可手动删除，不掩盖模型选择失败。
-            }
-            draftOutcome.createdSessionId = null;
-            if (state.activeSessionId || draftOutcome.navToken !== sessionSwitchRequestToken
-              || state.pendingDraftModelRef !== pendingModelRef) return null;
-            // Nothing was consumed or published: keep the current draft and
-            // retry ownership rather than resetting its epoch or newer edits.
-            draftOutcome.rollbackEpoch = Number(state.draftEpoch || 0);
-            addSystemItem(bt("newChatFailed"));
-            await refreshHistoryList();
-            notify();
-            return null;
-          }
-        }
-        const currentBinding = captureDraftWorkspaceBinding();
-        const workspaceChanged = pendingModelRef && (
-          currentBinding.boundWorkspace !== boundWorkspace
-          || currentBinding.boundProjectId !== boundProjectId
-          || JSON.stringify(currentBinding.boundRoots) !== JSON.stringify(boundRoots));
-        if (state.activeSessionId || draftOutcome.navToken !== sessionSwitchRequestToken
-          || state.pendingDraftModelRef !== pendingModelRef || workspaceChanged) {
-          if (!sessionStates[meta.id]) {
-            sessionStates[meta.id] = freshBuffer();
-            sessionStates[meta.id].loadedFromDisk = true;
-          }
-          // A navigation may recover its original message in the background
-          // session. A newer model choice in the same draft keeps that draft.
-          if (draftOutcome.navToken !== sessionSwitchRequestToken) draftOutcome.createdSessionId = meta.id;
-          else if (!state.activeSessionId) draftOutcome.rollbackEpoch = Number(state.draftEpoch || 0);
-          return null;
-        }
         const pendingMultiAgent = state.pendingDraftMultiAgent === true;
         const stagedDraftMode = state.pendingDraftMode;
         state.pendingDraftMode = null;
         state.draftWorkspacePath = null;
         state.draftWorkspaceRoots = [];
         state.draftProjectId = null;
-        // Read after model confirmation: edits during the await belong to this
-        // draft and must follow it, not the pre-confirmation composer snapshot.
+        // Read after the create_session await: edits during the await belong to
+        // this draft and must follow it, not the pre-await composer snapshot.
         composerDraft = state.composerDraft || "";
         switchActiveTo(meta.id, { fresh: true });
         draftOutcome.createdSessionId = meta.id;
         state.composerDraft = composerDraft;
         sessionStates[meta.id].composerDraft = composerDraft;
-        if (pendingModelRef) state.currentSessionModelRef = pendingModelRef;
         if (state.activeSessionId !== meta.id || draftOutcome.navToken !== sessionSwitchRequestToken) return null;
         if (pendingMultiAgent) {
           try {
@@ -747,7 +688,6 @@ async function createNewSession() { return pinvouSharedtauriSessions().createNew
             const rollbackComposerDraft = state.composerDraft || "";
             enterDraft();
             state.composerDraft = rollbackComposerDraft;
-            state.pendingDraftModelRef = pendingModelRef;
             // This rollback is still the same logical draft, not user navigation.
             draftOutcome.rollbackEpoch = Number(state.draftEpoch || 0);
             // Restore the registered intent captured before the failure: the
@@ -1242,56 +1182,10 @@ function recentScheduledRunForSession(id) { return pinvouSharedtauriSessions().r
     }
   }
 
-  async function renameSession(id, title) {
-    invalidateScheduledRecentRunsForSession(id);
-    try {
-      await invoke("rename_session", { id, title });
-      const s = state.sessions.find(function (s) { return s.id === id; });
-      if (s) s.title = title;
-      state.scheduledTaskRecentRuns = (state.scheduledTaskRecentRuns || []).map(function (run) {
-        return run && run.sessionId === id ? Object.assign({}, run, { sessionTitle: title }) : run;
-      });
-      delete personaPlaceholderTitles[id]; // 用户主动命名后不再算卡牌占位,不被对话覆盖
-      notify();
-    } catch (e) {
-      console.warn("rename failed", e);
-    }
-  }
+  async function renameSession(id, title) { return pinvouSharedtauriSessions().renameSession(id, title); }
 
 
-  async function toggleSessionPinned(id, pinned) {
-    invalidateScheduledRecentRunsForSession(id);
-    const s = state.sessions.find(function (s) { return s.id === id; });
-    const scheduledRun = recentScheduledRunForSession(id);
-    const prev = s ? !!s.pinned : false;
-    const prevPinnedAt = s ? s.pinned_at : null;
-    const previousRunPinned = scheduledRun ? !!scheduledRun.pinned : false;
-    const previousRunPinnedAt = scheduledRun ? scheduledRun.pinnedAt : null;
-    if (s) {
-      s.pinned = !!pinned;
-      s.pinned_at = pinned ? new Date().toISOString() : null;
-    }
-    if (scheduledRun) {
-      scheduledRun.pinned = !!pinned;
-      scheduledRun.pinnedAt = pinned ? new Date().toISOString() : null;
-    }
-    notify();
-    try {
-      await invoke("set_session_pinned", { id, pinned: !!pinned });
-      await refreshHistoryList();
-    } catch (e) {
-      if (s) {
-        s.pinned = prev;
-        s.pinned_at = prevPinnedAt;
-      }
-      if (scheduledRun) {
-        scheduledRun.pinned = previousRunPinned;
-        scheduledRun.pinnedAt = previousRunPinnedAt;
-      }
-      console.warn("set_session_pinned failed", e);
-      await refreshHistoryList();
-    }
-  }
+  async function toggleSessionPinned(id, pinned) { return pinvouSharedtauriSessions().toggleSessionPinned(id, pinned); }
 
 
   // One-click full session log export: the backend opens the native save
@@ -1305,88 +1199,7 @@ function recentScheduledRunForSession(id) { return pinvouSharedtauriSessions().r
     return invoke("export_session", { id, defaultName, includeArtifacts: true });
   }
 
-  async function archiveSession(id) {
-    invalidateScheduledRecentRunsForSession(id);
-    const idx = state.sessions.findIndex(function (s) { return s.id === id; });
-    if (idx < 0) {
-      // 定时运行会话不在 state.sessions;收起 = 从侧边栏记录移除,进设置页归档列表。
-      const scheduledRun = recentScheduledRunForSession(id);
-      // Codex 等独立会话也不在 state.sessions；交给后端判定并刷新统一历史列表。
-      if (!scheduledRun) {
-        try {
-          await invoke("set_session_archived", { id, archived: true });
-          await refreshHistoryList();
-          return true;
-        } catch (e) {
-          console.warn("set_session_archived failed", e);
-          return false;
-        }
-      }
-      const previousRuns = state.scheduledTaskRecentRuns || [];
-      const wasViewingRun = state.activeSessionId === id;
-      const previousContext = state.scheduledRunContext;
-      // 归档等待期间的导航 token：失败回滚时「activeSessionId === null」不足以
-      // 证明无新导航——用户再进草稿也保持 null（enterDraft 只推进 token），
-      // 仅 token 未前移才允许把 active 拽回归档会话（三审 P1）。
-      const navToken = sessionSwitchRequestToken;
-      // 与普通会话收纳同语义:保留 buffer(还能从设置页还原后重开),但要离开当前视图。
-      if (wasViewingRun) saveWorkingSetTo(getBuffer(id));
-      state.scheduledTaskRecentRuns = previousRuns.filter(function (run) {
-        return !run || run.sessionId !== id;
-      });
-      leaveSessionView(id);
-      notify();
-      try {
-        await invoke("set_session_archived", { id, archived: true });
-        await refreshHistoryList();
-        return true;
-      } catch (e) {
-        state.scheduledTaskRecentRuns = previousRuns;
-        // 回滚 active 仅当用户没有新导航（leaveSessionView 已置 null）：
-        // await 期间切到别的会话/再进草稿都不得劫持 active（审计、三审 P1）。
-        if (wasViewingRun && state.activeSessionId === null
-            && navToken === sessionSwitchRequestToken) {
-          // active 与 scheduledRunContext 必须成对回滚,否则会落到
-          // 「active 有值但 context 空」的错位态(界面回任务列表却仍持有会话)。
-          state.activeSessionId = id;
-          state.scheduledRunContext = previousContext;
-          loadWorkingSetFrom(getBuffer(id));
-        }
-        console.warn("set_session_archived failed", e);
-        notify();
-        return false;
-      }
-    }
-    const s = state.sessions[idx];
-    const archived = Object.assign({}, s, { archived: true, archived_at: new Date().toISOString(), pinned: false, pinned_at: null });
-    const wasActive = state.activeSessionId === id;
-    // 与 scheduled 分支同源：失败回滚须以导航 token 证明「无新导航」——
-    // 归档等待期间再进草稿 activeSessionId 仍为 null（三审 P1）。
-    const navToken = sessionSwitchRequestToken;
-    if (wasActive) saveWorkingSetTo(getBuffer(id));
-    state.sessions.splice(idx, 1);
-    state.archivedSessions = [archived, ...(state.archivedSessions || []).filter(function (x) { return x.id !== id; })];
-    leaveSessionView(id);
-    notify();
-    try {
-      await invoke("set_session_archived", { id, archived: true });
-      await refreshHistoryList();
-      return true;
-    } catch (e) {
-      state.sessions.splice(idx, 0, s);
-      state.archivedSessions = (state.archivedSessions || []).filter(function (x) { return x.id !== id; });
-      // 回滚 active 仅当用户没有新导航（leaveSessionView 已置 null）：
-      // await 期间切到别的会话/再进草稿都不得劫持 active（审计、三审 P1）。
-      if (wasActive && state.activeSessionId === null
-          && navToken === sessionSwitchRequestToken) {
-        state.activeSessionId = id;
-        loadWorkingSetFrom(getBuffer(id));
-      }
-      console.warn("set_session_archived failed", e);
-      notify();
-      return false;
-    }
-  }
+  async function archiveSession(id) { return pinvouSharedtauriSessions().archiveSession(id); }
 
 
   async function restoreArchivedSession(id) { return pinvouSharedtauriSessions().restoreArchivedSession(id); }
