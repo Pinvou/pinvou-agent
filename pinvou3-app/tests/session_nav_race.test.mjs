@@ -375,133 +375,125 @@ test('archiveSession（scheduled run）：归档失败且无导航 → active/co
 
 
 // Coalesced callers still own the same draft token; a later user navigation
-// owns a different one. One native command response shape is exercised here
-// (`set_session_model` from LOCAL_CONFIG): this tree throws
-// "unsupported model selection source" for any other source
-// (bridge/sessions.js:666-672), so the loop holds a single entry and adding a
-// second shape would fail rather than widen coverage.
-for (const [source, command, modelRef] of [
-  ['LOCAL_CONFIG', 'set_session_model', {
-    source: 'LOCAL_CONFIG', saved_model_id: 'local-config',
-  }],
-]) {
-  for (const rejectSelection of [false, true]) {
-    for (const navigateAway of [false, true]) {
-      test(`coalesced typed selection keeps its renewed navigation owner: ${source}/${rejectSelection ? 'reject' : 'resolve'}/${navigateAway ? 'new-draft' : 'current'}`, async () => {
-        const rt = loadSessionsFeature();
-        rt.state.pendingDraftModelRef = modelRef;
-        rt.state.composerDraft = 'owned typed draft';
-        const originalEpoch = rt.state.draftEpoch;
-        const creation = rt.defer('create_session');
-        const selection = rt.defer(command);
-        const first = rt.api.ensureSession();
-        const second = rt.api.ensureSession();
-        assert.equal(rt.calls.invoke.filter(name => name === 'create_session').length, 1);
-        creation.resolve({ id: 'typed-created' });
-        await new Promise(resolve => { setImmediate(resolve); });
-        assert.equal(rt.calls.invoke.filter(name => name === command).length, 1);
-        assert.equal(rt.state.activeSessionId, null, 'model confirmation must precede active-session publication');
-        assert.equal(rt.state.pendingDraftModelRef, modelRef, 'the uncommitted draft keeps its selection');
-        const third = rt.api.ensureSession();
-        assert.equal(rt.calls.invoke.filter(name => name === 'create_session').length, 1);
-        if (navigateAway) {
-          await rt.api.createNewSession();
-          rt.state.composerDraft = 'later user draft';
-        }
-        const navigationEpoch = rt.state.draftEpoch;
-        if (rejectSelection) selection.reject(new Error('controlled model selection rejection'));
-        else selection.resolve(null);
-        const ids = await Promise.all([first, second, third]);
-        assert.deepEqual(ids, navigateAway || rejectSelection ? [null, null, null] : ['typed-created', 'typed-created', 'typed-created']);
-        assert.equal(rt.calls.invoke.filter(name => name === 'delete_session').length, rejectSelection && !navigateAway ? 1 : 0);
-        if (navigateAway) {
-          assert.equal(rt.state.activeSessionId, null);
-          assert.equal(rt.state.draftEpoch, navigationEpoch);
-          assert.equal(rt.state.composerDraft, 'later user draft');
-          assert.equal(rt.state.pendingDraftModelRef, null);
-        } else if (rejectSelection) {
-          assert.equal(rt.state.activeSessionId, null);
-          assert.equal(rt.state.draftEpoch, originalEpoch, 'a rejected unpublished session never consumed the draft');
-          assert.equal(rt.state.composerDraft, 'owned typed draft');
-          assert.deepEqual(rt.state.pendingDraftModelRef, modelRef);
-        } else {
-          assert.equal(rt.state.activeSessionId, 'typed-created');
-          assert.deepEqual(rt.state.currentSessionModelRef, modelRef);
-        }
-      });
-    }
-  }
-}
-
-for (const [source, command, modelRef] of [
-  ['LOCAL_CONFIG', 'set_session_model', { source: 'LOCAL_CONFIG', saved_model_id: 'intended-local-model' }],
-]) {
-  for (const outcome of ['resolve', 'reject', 'new-choice-resolve', 'new-choice-reject', 'new-workspace-resolve', 'new-workspace-reject']) {
-    const rejected = outcome.endsWith('reject');
-    const newChoice = outcome.startsWith('new-choice');
-    const newWorkspace = outcome.startsWith('new-workspace');
-    test(`real chat sends wait for draft model confirmation: ${source}/${outcome}`, async () => {
+// owns a different one. The explicit draft-model confirmation gate that used to
+// sit between create_session and publication is gone (PR #940 review: no
+// production code ever wrote state.pendingDraftModelRef, so the gate and the
+// workspace-changed leg keyed off it were unreachable). These legs pin the
+// contract that still exists: one materialization per coalesced burst, and a
+// newer navigation or a failed creation never hijacks the draft it does not own.
+for (const rejectCreation of [false, true]) {
+  for (const navigateAway of [false, true]) {
+    test(`coalesced materialization keeps its renewed navigation owner: ${rejectCreation ? 'reject' : 'resolve'}/${navigateAway ? 'new-draft' : 'current'}`, async () => {
       const rt = loadSessionsFeature();
-      rt.state.attachments = [];
-      rt.state.composerPrefill = { id: 0, text: '' };
-      rt.state.pendingDraftModelRef = modelRef;
-      if (newWorkspace) rt.api.setDraftWorkspace('/public/old', { projectId: 'old-project' });
-      vm.runInNewContext(fs.readFileSync(path.join(bridgeDir, 'chat.js'), 'utf8'), {
-        window: rt.root, console, setTimeout, clearTimeout,
-      });
-      const transportCalls = [];
-      const chat = rt.root.__PINVOU_TAURI_BRIDGE_FEATURES__.chat({
-        state: rt.state, sessionStates: rt.sessionStates,
-        ensureSession: rt.api.ensureSession, getBuffer: rt.api.getBuffer,
-        turnUsageDirty: {}, personaPlaceholderTitles: {}, itemIdSeq: 0,
-        notify() {}, safeConsoleInfo() {}, bt: key => key,
-        runSyncOnSession: (_id, fn) => fn(), startThinking() {}, touchSessionBuffer() {},
-        async invoke(name, args) { transportCalls.push({ name, args }); return null; },
-      });
+      rt.state.composerDraft = 'owned draft';
+      const originalEpoch = rt.state.draftEpoch;
       const creation = rt.defer('create_session');
-      const selection = rt.defer(command);
-      const first = chat.sendMessage('first user message', {});
-      creation.resolve({ id: 'typed-pending' });
-      await new Promise(resolve => { setImmediate(resolve); });
-      const second = chat.sendMessage('second user message', {});
-      await new Promise(resolve => { setImmediate(resolve); });
-      assert.equal(rt.state.activeSessionId, null);
-      assert.equal(transportCalls.length, 0, 'neither send reaches chat/steer IPC before confirmation');
-      assert.equal(rt.calls.invoke.filter(name => name === 'create_session').length, 1);
-      chat.setComposerDraft('third text not submitted');
-      const nextRef = { source: 'LOCAL_CONFIG', saved_model_id: 'later-explicit-choice' };
-      if (newChoice) rt.state.pendingDraftModelRef = nextRef;
-      if (newWorkspace) rt.api.setDraftWorkspace('/public/new', {
-        projectId: 'new-project', workspaceRoots: ['/public/new', '/public/extra'],
-      });
-      if (rejected) selection.reject(new Error('controlled model rejection'));
-      else selection.resolve(null);
-      const results = await Promise.all([first, second]);
-      if (rejected || newChoice || newWorkspace) {
-        assert.deepEqual(results, ['restored', 'restored']);
-        assert.equal(transportCalls.length, 0);
+      const first = rt.api.ensureSession();
+      const second = rt.api.ensureSession();
+      assert.equal(rt.calls.invoke.filter(name => name === 'create_session').length, 1,
+        'coalesced callers must share one create_session');
+      if (navigateAway) {
+        rt.api.enterDraft(); // 等待期间再进草稿：token 前移，在途物化必须中止
+        rt.state.composerDraft = 'later user draft';
+      }
+      const navigationEpoch = rt.state.draftEpoch;
+      if (rejectCreation) creation.reject(new Error('controlled creation failure'));
+      else creation.resolve({ id: 'typed-created' });
+      const ids = await Promise.all([first, second]);
+      assert.deepEqual(ids, navigateAway || rejectCreation ? [null, null] : ['typed-created', 'typed-created']);
+      assert.equal(rt.calls.invoke.filter(name => name === 'delete_session').length, 0,
+        'nothing was published, so there is nothing to delete');
+      if (navigateAway) {
+        assert.equal(rt.state.activeSessionId, null, 'the newer draft must not be hijacked');
+        assert.equal(rt.state.draftEpoch, navigationEpoch, 'the newer draft owns the epoch');
+        assert.equal(rt.state.composerDraft, 'later user draft');
+      } else if (rejectCreation) {
         assert.equal(rt.state.activeSessionId, null);
-        assert.ok(rt.state.composerPrefill.text.includes('first user message'));
-        assert.ok(rt.state.composerPrefill.text.includes('second user message'));
-        assert.ok(rt.state.composerPrefill.text.includes('third text not submitted'));
-        if (newChoice) assert.equal(rt.state.pendingDraftModelRef, nextRef);
-        if (newWorkspace) {
-          assert.equal(rt.state.draftWorkspacePath, '/public/new');
-          assert.equal(rt.state.draftProjectId, 'new-project');
-          assert.deepEqual(rt.state.draftWorkspaceRoots, ['/public/new', '/public/extra']);
-        }
+        assert.equal(rt.state.draftEpoch, originalEpoch, 'a failed creation never consumed the draft');
+        assert.equal(rt.state.composerDraft, 'owned draft');
       } else {
-        assert.equal(results[0], true);
-        assert.equal(rt.state.activeSessionId, 'typed-pending');
-        assert.equal(rt.state.currentSessionModelRef, modelRef);
-        assert.ok(transportCalls.some(call => call.name === 'chat' && call.args.sessionId === 'typed-pending'));
-        assert.ok(transportCalls.some(call => call.name === 'steer_chat'
-          && call.args.sessionId === 'typed-pending' && call.args.content === 'second user message'));
-        assert.equal(chat.getComposerDraft(), 'third text not submitted');
-        assert.equal(rt.sessionStates['typed-pending'].composerDraft, 'third text not submitted');
+        assert.equal(rt.state.activeSessionId, 'typed-created');
+        assert.equal(rt.state.composerDraft, 'owned draft');
       }
     });
   }
+}
+
+// Real sends must not reach transport before the session they target exists,
+// and a failed or superseded materialization must hand every queued text back
+// instead of dropping it. The draft-model confirmation gate that used to hold
+// the session unpublished is gone (see above), and with it the rollbackEpoch
+// branch that accumulated coalesced texts into state.composerDraft — so these
+// legs pin the recovery that actually remains: per-send handback to the
+// composer on a failed creation, and background-buffer recovery when a newer
+// navigation owns the draft.
+for (const outcome of ['resolve', 'reject', 'new-draft-resolve', 'new-draft-reject']) {
+  const rejected = outcome.endsWith('reject');
+  const newDraft = outcome.startsWith('new-draft');
+  test(`real chat sends materialize once and keep the draft: ${outcome}`, async () => {
+    const rt = loadSessionsFeature();
+    rt.state.attachments = [];
+    rt.state.composerPrefill = { id: 0, text: '' };
+    vm.runInNewContext(fs.readFileSync(path.join(bridgeDir, 'chat.js'), 'utf8'), {
+      window: rt.root, console, setTimeout, clearTimeout,
+    });
+    const transportCalls = [];
+    const chat = rt.root.__PINVOU_TAURI_BRIDGE_FEATURES__.chat({
+      state: rt.state, sessionStates: rt.sessionStates,
+      ensureSession: rt.api.ensureSession, getBuffer: rt.api.getBuffer,
+      turnUsageDirty: {}, personaPlaceholderTitles: {}, itemIdSeq: 0,
+      notify() {}, safeConsoleInfo() {}, bt: key => key,
+      runSyncOnSession: (_id, fn) => fn(), startThinking() {}, touchSessionBuffer() {},
+      async invoke(name, args) { transportCalls.push({ name, args }); return null; },
+    });
+    const creation = rt.defer('create_session');
+    const first = chat.sendMessage('first user message', {});
+    const second = chat.sendMessage('second user message', {});
+    // Let both sends reach ensureSession before the creation settles, so the
+    // coalescing credential (the in-flight promise) is the thing under test.
+    await new Promise(resolve => { setImmediate(resolve); });
+    if (newDraft) rt.api.enterDraft();
+    chat.setComposerDraft('third text not submitted');
+    if (rejected) creation.reject(new Error('controlled creation failure'));
+    else creation.resolve({ id: 'typed-pending' });
+    const results = await Promise.all([first, second]);
+    assert.equal(rt.calls.invoke.filter(name => name === 'create_session').length, 1,
+      'both sends must share one materialization');
+    if (rejected || newDraft) {
+      assert.deepEqual(results, ['restored', 'restored']);
+      assert.equal(transportCalls.length, 0, 'no send may reach transport without a session');
+      assert.equal(rt.state.activeSessionId, null, 'the newer draft must not be hijacked');
+      assert.equal(rt.state.composerDraft, 'third text not submitted',
+        'text typed during the await must survive the abort');
+      if (newDraft && !rejected) {
+        // Navigation already advanced and the creation did succeed: the aborted
+        // its session as a background buffer, and both queued texts recover
+        // there — never into the active composer of the newer draft.
+        assert.deepEqual(Object.keys(rt.sessionStates), ['typed-pending']);
+        assert.equal(rt.sessionStates['typed-pending'].composerDraft,
+          'first user message\nsecond user message');
+        assert.equal(rt.state.composerPrefill.id, 0,
+          'nothing may leak into the active composer of the newer draft');
+      } else {
+        // The draft is still alive, so each aborted send hands its own text
+        // back through prefillComposer in append mode (ChatView accumulates;
+        // the store keeps only the latest event, hence the id count).
+        assert.equal(rt.state.composerPrefill.id, 2,
+          'each aborted send must hand its text back to the composer');
+        assert.equal(rt.state.composerPrefill.append, true,
+          'the handback must append rather than clobber the live draft');
+        assert.equal(rt.state.composerPrefill.text, 'second user message');
+      }
+    } else {
+      assert.equal(results[0], true);
+      assert.equal(rt.state.activeSessionId, 'typed-pending');
+      assert.ok(transportCalls.some(call => call.name === 'chat' && call.args.sessionId === 'typed-pending'));
+      assert.ok(transportCalls.some(call => call.name === 'steer_chat'
+        && call.args.sessionId === 'typed-pending' && call.args.content === 'second user message'));
+      assert.equal(chat.getComposerDraft(), 'third text not submitted');
+      assert.equal(rt.sessionStates['typed-pending'].composerDraft, 'third text not submitted');
+    }
+  });
 }
 
 // ── Late background reads (2026-11-28 review P2): batch sequence gates the
