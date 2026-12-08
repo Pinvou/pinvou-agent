@@ -626,11 +626,13 @@ impl SavedModel {
                 // Round-16b follow-up (Jensen+zhuowp P2): the explicit mode
                 // keeps its WIRE authority but not a private identity
                 // spelling — the Chat family's explicit spellings fold to
-                // the same empty key the derived arm books, or an explicit
+                // the key of the wire the record actually selects (empty on
+                // the OpenAI family; the Messages key on the Anthropic
+                // preset, whose dispatch is preset-owned), or an explicit
                 // Chat record and an implicit Chat record for the same
                 // (model, base_url) pass every dedup guard as "distinct"
                 // while the bridge runs both on the same wire.
-                return canonical_route_key(&mode.to_lowercase());
+                return canonical_route_key(&mode.to_lowercase(), self.preset);
             }
         }
         match self.preset {
@@ -2617,6 +2619,36 @@ mod tests {
             relay.effective_route(),
             "",
             "an aggregator host keeps the Chat wire"
+        );
+
+        // The fold is conditioned on the ACTUAL selected wire (Jensen
+        // 14:39Z P2): the Anthropic preset's dispatch is preset-owned —
+        // provider() returns the native Messages route without reading
+        // endpoint_mode — so a Messages record carrying a retained `chat`
+        // spelling folds to the Messages key (shared with its no-mode
+        // Anthropic sibling), never to the empty Chat key it would
+        // otherwise collide with.
+        let mut claude_chat =
+            saved_record("claude1", "claude-opus-5-5", "https://relay.example/v1");
+        claude_chat.preset = ModelPreset::Anthropic;
+        claude_chat.endpoint_mode = Some("chat".into());
+        assert_eq!(
+            claude_chat.effective_route(),
+            "anthropic_messages",
+            "a retained Chat spelling on the Anthropic preset folds to the wire it actually rides"
+        );
+        assert_ne!(
+            claude_chat.effective_route(),
+            "",
+            "the Messages identity stays distinct from a genuine Chat configuration"
+        );
+        let mut claude_plain =
+            saved_record("claude2", "claude-opus-5-5", "https://relay.example/v1");
+        claude_plain.preset = ModelPreset::Anthropic;
+        assert_eq!(
+            claude_chat.effective_route(),
+            claude_plain.effective_route(),
+            "the spelling-retaining record and its no-mode sibling are one configuration"
         );
     }
 

@@ -215,16 +215,23 @@ export function effectiveRouteKey(endpointMode, preset, modelId, baseUrl) {
     // Round-16b follow-up (Jensen+zhuowp P2): the explicit mode keeps its
     // WIRE authority but not a private identity spelling — the Chat family's
     // explicit spellings (`chat`, the catalog's full-URL mode
-    // `full_chat_completions`) fold to the same empty key the derived arm
-    // books, or an explicit Chat record and an implicit Chat record for the
-    // same (model, base_url) pass every dedup guard as "distinct" while the
-    // bridge runs both on the same wire. Unknown modes keep their verbatim
-    // spelling (fail-safe distinctness); `responses`/`anthropic` families
-    // keep verbatim too — the engine's wire treatment does not follow the
-    // identity for those families today, so folding them here would book an
-    // identity the wire never selected. Rust mirror: prefs/model.rs
-    // canonical_route_key (pinned mechanically below).
-    if (explicit === 'chat' || explicit === 'full_chat_completions') return '';
+    // `full_chat_completions`) fold to the key of the wire the record
+    // actually selects, or an explicit Chat record and an implicit Chat
+    // record for the same (model, base_url) pass every dedup guard as
+    // "distinct" while the bridge runs both on the same wire. CONDITIONED
+    // ON THE ACTUAL WIRE (Jensen 14:39Z P2): the Anthropic preset's
+    // dispatch is preset-owned — provider() returns the native Messages
+    // route without reading endpoint_mode — so a Messages record carrying a
+    // retained `chat` spelling folds to the Messages key, not the Chat key.
+    // Unknown modes keep their verbatim spelling (fail-safe distinctness);
+    // `responses`/`anthropic` families keep verbatim too — the engine's
+    // wire treatment does not follow the identity for those families today,
+    // so folding them here would book an identity the wire never selected.
+    // Rust mirror: prefs/model.rs canonical_route_key (pinned mechanically
+    // below).
+    if (explicit === 'chat' || explicit === 'full_chat_completions') {
+      return preset === 'anthropic' ? 'anthropic_messages' : '';
+    }
     return explicit;
   }
   // Three-protocol fold (review P2): the Responses preset runs the

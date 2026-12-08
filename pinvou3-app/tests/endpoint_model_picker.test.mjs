@@ -326,14 +326,38 @@ test('effectiveRouteKey canonicalizes the explicit Chat family (round-16b follow
   assert.notStrictEqual(rustStart, -1, 'prefs/model.rs canonical_route_key moved — update this guard');
   const rustBody = rustSrc.slice(rustStart, rustSrc.indexOf('\n}', rustStart));
   const rustSpellings = [...rustBody.matchAll(/"([^"]+)"/g)].map(m => m[1]).sort((a, b) => a.localeCompare(b));
-  const jsSpellings = ['chat', 'full_chat_completions'].sort((a, b) => a.localeCompare(b));
-  assert.deepStrictEqual(jsSpellings, rustSpellings, 'the Chat-family canonicalization map must match the Rust arm');
+  // The extracted literals are the two Chat-family spellings PLUS the
+  // Anthropic fold target — all three are part of the cross-language
+  // contract (a spelling or target added on one side must land on the other).
+  const jsSpellings = ['chat', 'full_chat_completions', 'anthropic_messages'].sort((a, b) => a.localeCompare(b));
+  assert.deepStrictEqual(jsSpellings, rustSpellings, 'the Chat-family canonicalization map (and its Anthropic fold target) must match the Rust arm');
   // Convergence: an explicit Chat record and an implicit Chat record for
   // the same destination share ONE duplication key — the second save is
   // refused instead of landing two selectable rows for one wire.
   const explicitChatKeys = modelDuplicationKeys('gpt-6.1-sol', 'https://api.openai.com/v1', effectiveRouteKey('chat', 'openai_compatible'), 'openai_compatible');
   const implicitSaved = savedModelKeys([{ id: 'impl1', model: 'gpt-6.1-sol', base_url: 'https://api.openai.com/v1', preset: 'openai_compatible' }]);
   assert.ok(keysHit(explicitChatKeys, implicitSaved), 'the explicit Chat spelling hits the implicit Chat sibling identity');
+  // CONDITIONED ON THE ACTUAL WIRE (Jensen 14:39Z P2): the Anthropic
+  // preset's dispatch is preset-owned — provider() returns the native
+  // Messages route without reading endpoint_mode — so a Messages record
+  // carrying a retained `chat` spelling folds to the Messages key (shared
+  // with its no-mode sibling), never to the empty Chat key it would
+  // otherwise collide with.
+  assert.equal(
+    effectiveRouteKey('chat', 'anthropic'),
+    'anthropic_messages',
+    'a retained Chat spelling on the Anthropic preset folds to the wire it actually rides',
+  );
+  assert.equal(
+    effectiveRouteKey('full_chat_completions', 'anthropic'),
+    'anthropic_messages',
+    'the full-URL mode spelling folds the same way on the Anthropic preset',
+  );
+  const claudeChatKeys = modelDuplicationKeys('claude-opus-5-5', 'https://relay.example/v1', effectiveRouteKey('chat', 'anthropic'), 'anthropic');
+  const claudePlainSaved = savedModelKeys([{ id: 'claude2', model: 'claude-opus-5-5', base_url: 'https://relay.example/v1', preset: 'anthropic' }]);
+  assert.ok(keysHit(claudeChatKeys, claudePlainSaved), 'the spelling-retaining record and its no-mode sibling are one configuration');
+  const genuineChatKeys = modelDuplicationKeys('claude-opus-5-5', 'https://relay.example/v1', '', 'openai_compatible');
+  assert.ok(!keysHit(genuineChatKeys, claudePlainSaved), 'a genuine Chat configuration stays distinct from the Messages identity');
 });
 test('splitBatchAdd folds the vendor into the batch plan (round-16b zhuowp P2)', () => {
   // A vendor-stamped official Responses record on disk (as the CLI lands
