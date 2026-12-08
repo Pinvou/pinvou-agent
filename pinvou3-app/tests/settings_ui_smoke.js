@@ -1101,10 +1101,14 @@ assert.match(
   );
   const presets = pickerSource.indexOf("if (preset === 'openai_responses') return 'openai_responses';");
   const arm = pickerSource.search(armShape);
-  const vendorLeg = pickerSource.indexOf("record.vendor.trim().toLowerCase() === 'openai'");
+  // round-19: the record fold's vendor leg is vendor-FIRST (the dispatch
+  // resolves the vendor before the preset regardless of endpoint_mode), so
+  // the marker is the recognized-vendor lookup's openai participant in
+  // savedModelEffectiveRoute.
+  const vendorLeg = pickerSource.indexOf("mappedVendor === 'openai'");
   assert.ok(
     presets >= 0 && arm > presets && vendorLeg > arm,
-    'the fold order must be explicit endpoint_mode → preset folds → official-OpenAI arm, with the record fold carrying the vendor-stamped leg after the arm (mirror of bridge.rs uses_responses_wire: preset/vendor route × openai_responses_wire_model × is_official_openai_base_url)',
+    'the fold order must be explicit endpoint_mode → preset folds → official-OpenAI arm, with the record fold carrying the vendor-first leg after the arm (mirror of bridge.rs uses_responses_wire: the dispatch resolves the vendor before the preset, and the openai-vendor Responses remap keeps its participant × openai_responses_wire_model × is_official_openai_base_url)',
   );
 }
 assert.match(
