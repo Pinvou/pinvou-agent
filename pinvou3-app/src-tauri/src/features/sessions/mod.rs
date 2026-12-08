@@ -158,6 +158,11 @@ pub use self::scheduled::{
 // Only the benchmark-gated headless runner (agentic_task) mints headless ids
 // and warns about retention eviction, so both re-exports follow its gate.
 // Retention itself reaches `store` directly and needs neither.
+/// Re-export the cross-process rewind-backup flock for the rewind
+/// orchestration's operation-level admission token (limits-audit review P2):
+/// `rewind_to_turn` takes it before the backup precheck and holds it across
+/// precheck → restore → truncate. The rewind module itself stays private.
+pub(crate) use self::rewind::lock_rewound_turns_file;
 /// Re-export the headless session id prefix: the runner mints ids from it and
 /// retention keys the separate headless eviction budget on it, so the two must
 /// not drift into separate literals.
