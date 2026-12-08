@@ -459,11 +459,14 @@ pub async fn rewind_to_turn(
         .await
         .map_err(|error| format!("回滚检查点任务失败: {error}"))??;
         // 恢复回执的保留清单：clean 曾会物理删除这类文件（CR 指控 A），
-        // 现已暂存后放回；清单如实记日志供排查（前端 wire 形状不变）。
+        // 现已暂存后放回。日志只记数量——逐路径打印会把密钥文件的存放位置
+        // 明文带进 stderr 日志（CodeQL rust/cleartext-logging）；完整清单
+        // 可从该 checkpoint 的 staged 清单按需重建（check-ignore 判定在
+        // restore 时重跑），前端 wire 形状不变。
         if !outcome.preserved_secrets.is_empty() {
             eprintln!(
-                "[checkpoints] 本次回退保留了被排除的敏感文件（已原样放回）: {}",
-                outcome.preserved_secrets.join(", ")
+                "[checkpoints] 本次回退保留了 {} 个被排除的敏感文件（已原样放回）",
+                outcome.preserved_secrets.len()
             );
         }
         restored_checkpoint = Some(outcome.undo);
