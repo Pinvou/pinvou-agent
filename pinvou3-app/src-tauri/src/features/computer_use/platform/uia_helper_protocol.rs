@@ -446,4 +446,80 @@ mod tests {
             r#"{"role":"Edit","name":"pw","x":1,"y":2,"width":80,"height":20,"secure":true,"screening_hit":false,"binding":42}"#
         );
     }
+
+    /// (P2, review) The helper launch must restrict handle inheritance to
+    /// its OWN std handles: both Windows files are Windows-cfg'd, so this
+    /// cross-target source count is the only gate a non-Windows host (and
+    /// the unconditional CI legs) can execute. Without the handle list,
+    /// `bInheritHandles = TRUE` duplicates EVERY inheritable handle in the
+    /// parent's table — two overlapping per-session startups copy each
+    /// other's in-flight pipe child ends, and closing one session leaves
+    /// its reader thread waiting on an EOF the unrelated helper keeps
+    /// deferred until it exits.
+    #[test]
+    fn helper_launch_inherits_only_its_own_std_handles() {
+        let src = include_str!("virtual_display/windows_virtual.rs");
+        let production = src.split("mod tests {").next().unwrap_or("");
+        // Exactly one attribute list: the size probe plus the real
+        // initialization (a wider attribute set would re-open
+        // cross-launch inheritance).
+        assert_eq!(
+            production
+                .matches("InitializeProcThreadAttributeList(")
+                .count(),
+            2,
+            "the std-handle launch must build exactly one attribute list"
+        );
+        assert_eq!(
+            production.matches("UpdateProcThreadAttribute(").count(),
+            1,
+            "exactly ONE attribute update: the handle list itself"
+        );
+        assert_eq!(
+            production
+                .matches("PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize")
+                .count(),
+            1,
+            "the flag must be passed to exactly one attribute update (RED \
+             against a revert to the plain STARTUPINFOW shape; the import \
+             and the comment carry the bare identifier, the OS call alone \
+             carries the cast)"
+        );
+        assert!(
+            production
+                .matches("PROC_THREAD_ATTRIBUTE_HANDLE_LIST")
+                .count()
+                >= 2,
+            "the restriction must stay named in the launcher at least in \
+             its import and its comment"
+        );
+        assert_eq!(
+            production.matches("DeleteProcThreadAttributeList(").count(),
+            1,
+            "the guard drop must delete the list on EVERY launch path"
+        );
+        assert!(
+            production.contains("EXTENDED_STARTUPINFO_PRESENT"),
+            "the EXW layout declaration is what makes the list reach the OS"
+        );
+        assert!(
+            production.contains("let inherit_set = [stdin_read, stdout_write];"),
+            "the list must carry exactly THIS launch's two child ends — a              wider list (or omitting an end) re-opens the P2 leak or breaks              the helper's std wiring"
+        );
+        assert_eq!(
+            production
+                .matches("let inherit_handles = std_handles.is_some();")
+                .count(),
+            1,
+            "bInheritHandles stays TRUE exactly when the std triple is              present (a handle list only bites when inheritance itself is on)"
+        );
+        // uia 侧接线不变：spawn 的 std 三元组（null stderr）原样传入。
+        let helper = include_str!("uia_helper.rs");
+        let helper_production = helper.split("mod tests {").next().unwrap_or("");
+        assert!(
+            helper_production
+                .contains("Some([child_stdin_read, child_stdout_write, HANDLE::default()])"),
+            "the spawn's std-handle triple (null stderr) is unchanged by the fix"
+        );
+    }
 }

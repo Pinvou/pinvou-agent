@@ -143,10 +143,13 @@ use windows::Win32::System::StationsAndDesktops::{
     GetThreadDesktop, HDESK, OpenDesktopW, SetThreadDesktop,
 };
 use windows::Win32::System::Threading::{
-    AttachThreadInput, CREATE_SUSPENDED, CreateProcessW, GR_GDIOBJECTS, GR_USEROBJECTS,
-    GetCurrentProcess, GetCurrentThreadId, GetGuiResources, OpenProcess, PROCESS_INFORMATION,
-    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
-    QueryFullProcessImageNameW, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOW, TerminateProcess,
+    AttachThreadInput, CREATE_SUSPENDED, CreateProcessW, DeleteProcThreadAttributeList,
+    EXTENDED_STARTUPINFO_PRESENT, GR_GDIOBJECTS, GR_USEROBJECTS, GetCurrentProcess,
+    GetCurrentThreadId, GetGuiResources, InitializeProcThreadAttributeList,
+    LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcess, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+    PROCESS_INFORMATION, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+    QueryFullProcessImageNameW, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW,
+    TerminateProcess, UpdateProcThreadAttribute,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetFocus, MAPVK_VK_TO_VSC, MapVirtualKeyW, SetFocus, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN,
@@ -1603,6 +1606,35 @@ unsafe fn create_kill_on_close_job() -> Result<HANDLE, ComputerUseError> {
     }
 }
 
+/// RAII for the launch attribute list: `DeleteProcThreadAttributeList`
+/// must run on every path (success, spawn failure, and the fail-closed
+/// job-attachment aborts) or the backing buffer leaks. `Delete` is safe to
+/// call before the storage drops, and the guard owns both.
+struct LaunchAttributeListGuard {
+    list: Option<LPPROC_THREAD_ATTRIBUTE_LIST>,
+    // Byte-aligned-as-u64 backing storage; the list handle points into it,
+    // so the storage must outlive every OS use (it does: dropped only
+    // after `CreateProcessW` has returned and the guard dies together
+    // with the list).
+    storage: Vec<u64>,
+}
+impl LaunchAttributeListGuard {
+    fn adopt(&mut self, list: LPPROC_THREAD_ATTRIBUTE_LIST, storage: Vec<u64>) {
+        self.list = Some(list);
+        self.storage = storage;
+    }
+}
+impl Drop for LaunchAttributeListGuard {
+    fn drop(&mut self) {
+        if let Some(list) = self.list {
+            // SAFETY: the handle came from a successful
+            // `InitializeProcThreadAttributeList` and nothing uses it after
+            // this drop.
+            unsafe { DeleteProcThreadAttributeList(list) };
+        }
+    }
+}
+
 /// Launch one process ON the hidden desktop and contain it in the session
 /// job, in the fail-safe order: `CREATE_SUSPENDED` →
 /// `AssignProcessToJobObject` → `ResumeThread` — a process that cannot be
@@ -1630,10 +1662,13 @@ pub(crate) unsafe fn launch_suspended_in_job(
     unsafe {
         let mut desktop_buffer = desktop_path_wide;
         let mut command_buffer = to_wide(command_line);
-        let mut startup = STARTUPINFOW::default();
-        // The documented contract requires cb = sizeof(STARTUPINFOW); without
-        // it the system is free to ignore lpDesktop and start the process on
-        // the caller's desktop instead of the hidden one.
+        let mut startup_ex = STARTUPINFOEXW::default();
+        let startup = &mut startup_ex.StartupInfo;
+        // The documented contract requires cb = sizeof(STARTUPINFOW) on the
+        // plain layout; without it the system is free to ignore lpDesktop
+        // and start the process on the caller's desktop instead of the
+        // hidden one. A launch with an attribute list must declare the EXW
+        // layout instead (see below) — same field, wider size.
         startup.cb = core::mem::size_of::<STARTUPINFOW>() as u32;
         startup.lpDesktop = PWSTR::from_raw(desktop_buffer.as_mut_ptr());
         // Std-handle inheritance (the UIA helper's IPC pipes): BOTH halves
@@ -1642,16 +1677,78 @@ pub(crate) unsafe fn launch_suspended_in_job(
         // duplicates NO handle into the child, leaving the hStd* values
         // naming handles from the PARENT's table that are meaningless
         // there (the helper could neither read a request nor emit the
-        // ready line). The child ends are the only inheritable handles in
-        // this process's relevant set, so flipping the flag exposes
-        // nothing else. Windowed GUI launches pass None and keep the
+        // ready line). Windowed GUI launches pass None and keep the
         // no-inherit default.
+        //
+        // Inheritance must also stay LOCAL TO THIS LAUNCH (review P2):
+        // `bInheritHandles = TRUE` without a handle list duplicates EVERY
+        // inheritable handle in the parent's table, and the desktop helpers
+        // start on independent per-session workers — two overlapping
+        // startups used to copy the OTHER launch's in-flight pipe child
+        // ends into this helper, so closing that session left its reader
+        // thread waiting on an EOF this process kept deferred until an
+        // unrelated helper exited. `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`
+        // restricts the duplication to THIS launch's own std ends: the
+        // child ends are already flagged inheritable (make_inheritable_pipe),
+        // and `bInheritHandles` stays TRUE because a handle list only bites
+        // when inheritance itself is on. The null stderr end is wired by
+        // STARTF_USESTDHANDLES and deliberately not in the list.
         let inherit_handles = std_handles.is_some();
+        let mut launch_flags = CREATE_SUSPENDED;
+        let mut attributes = LaunchAttributeListGuard {
+            list: None,
+            storage: Vec::new(),
+        };
         if let Some([stdin_read, stdout_write, stderr_write]) = std_handles {
             startup.dwFlags |= STARTF_USESTDHANDLES;
             startup.hStdInput = stdin_read;
             startup.hStdOutput = stdout_write;
             startup.hStdError = stderr_write;
+            let mut size = 0usize;
+            // SAFETY: a NULL list makes the call a size probe; it only
+            // writes `size`.
+            unsafe { InitializeProcThreadAttributeList(None, 1, None, &mut size) };
+            let mut storage = vec![0u64; size.div_ceil(core::mem::size_of::<u64>())];
+            let list = LPPROC_THREAD_ATTRIBUTE_LIST(storage.as_mut_ptr().cast());
+            // SAFETY: `list` points at `storage` sized by the probe above;
+            // one attribute slot is enough because this launch adds exactly
+            // one.
+            unsafe { InitializeProcThreadAttributeList(Some(list), 1, None, &mut size) }.map_err(
+                |error| {
+                    ComputerUseError::failed(format!(
+                        "cannot initialize the launch attribute list: {error}"
+                    ))
+                },
+            )?;
+            // The listed handles must all be inheritable (the pipe factory
+            // guarantees it) and must live until `CreateProcessW` returns —
+            // both hold: the ends are alive in the caller's `ChildEndsGuard`
+            // across this call, and `inherit_set`/`storage` are locals on
+            // this frame.
+            let inherit_set = [stdin_read, stdout_write];
+            // SAFETY: `list` is initialized; the value points at the local
+            // two-element array with the OS-required element size.
+            unsafe {
+                UpdateProcThreadAttribute(
+                    list,
+                    0,
+                    PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+                    Some(std::ptr::from_ref(&inherit_set).cast::<core::ffi::c_void>()),
+                    core::mem::size_of::<[HANDLE; 2]>(),
+                    None,
+                    None,
+                )
+            }
+            .map_err(|error| {
+                ComputerUseError::failed(format!(
+                    "cannot restrict the launch to its own std handles: {error}"
+                ))
+            })?;
+            attributes.adopt(list, storage);
+            // The attribute list lives in STARTUPINFOEXW's tail — declare
+            // the EXW layout so the OS reads it.
+            startup.cb = core::mem::size_of::<STARTUPINFOEXW>() as u32;
+            launch_flags |= EXTENDED_STARTUPINFO_PRESENT;
         }
         let mut info = PROCESS_INFORMATION::default();
         let application_name = application.map(|path| PCWSTR(path.as_ptr()));
@@ -1661,10 +1758,10 @@ pub(crate) unsafe fn launch_suspended_in_job(
             None,
             None,
             inherit_handles,
-            CREATE_SUSPENDED,
+            launch_flags,
             None,
             PCWSTR::null(),
-            &startup,
+            &startup_ex.StartupInfo, // prefix-compatible: EXW when the list is set
             &mut info,
         )
         .map_err(|error| {
@@ -6395,6 +6492,27 @@ mod tests {
              the std-handle triple is present: without inheritance the OS \
              duplicates NO handle into the child and the helper's pipes never \
              reach it (the GUI launch sites pass None and keep the default)"
+        );
+        // (P2, review) Inheritance must stay LOCAL to one launch: the
+        // handle-list restriction is what keeps overlapping per-session
+        // startups from copying each other's in-flight pipe child ends
+        // (the cross-target twin of this count lives in
+        // uia_helper_protocol.rs so non-Windows hosts execute it too).
+        assert_eq!(
+            src.matches("UpdateProcThreadAttribute(").count(),
+            1,
+            "the std-handle launch must restrict inheritance through exactly \
+             one handle-list update; a revert to the plain STARTUPINFOW shape \
+             re-opens the cross-launch pipe-end leak"
+        );
+        assert!(
+            src.contains("let inherit_set = [stdin_read, stdout_write];"),
+            "the handle list must carry exactly THIS launch's two child ends"
+        );
+        assert!(
+            src.contains("EXTENDED_STARTUPINFO_PRESENT"),
+            "the EXW layout declaration is what makes the attribute list \
+             reach the OS"
         );
     }
 
