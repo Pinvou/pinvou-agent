@@ -307,7 +307,11 @@ const expectedProtocolHashes = {
   // the captured sid instead of the live-active projection (same value
   // today — the re-check and the invoke sit in one synchronous block — but
   // robust against a future await inserted between them).
-  interaction: '9374f357719678861469699fb54784955026d69d5bea0f05615268a0cb1322a4',
+  // Round-19 recompute (conscious): the failure reconcile in setDraftMode
+  // adds a get_mode_defaults invoke, and the decide-failure path adds a
+  // replayPendingApprovals invoke — the interaction domain's signature list
+  // grows by those two surfaces and nothing else.
+  interaction: 'ba01fe1de94976eee456fde999888f4e2c81de71d8ef01cdeec2afbdb13989af',
   // Recomputed for the shared-helper dedup (see batch note above).
   knowledge: 'f9e241acb18d04c8d5d7d71b18d3d0350c3264bbc50e896b0f21b0e036286868',
   // memory recomputed for the memory-maintenance feature: organize_memory +
@@ -477,9 +481,11 @@ const expectedProtocolHashes = {
   // inside the captured whole-file call spans (no command or event added or
   // removed); queuePrepared/tokenless-requeue notify containment comments
   // sit inside sendMessage's body, outside any captured call span.
-  // Recomputed on the merged recovery-integration source as well; no command
-  // or event surface changed.
-  webWireSurface: '110ab8b3ff5b55c42d8215b110d903fcc22a963db6b3fd51751f20b8199578e0',};
+  // Round-19 recompute on the merged recovery-integration source: the web
+  // twin's setDraftMode gained the same epoch-guarded get_mode_defaults
+  // reconcile as the tauri bridge; no event surface changed.
+  webWireSurface: 'b5740ec0d288666210153cc77af8c1da44ddabab0263c80abcbbd78f9c38f808',
+};
 
 for (const [domain, files] of Object.entries(protocolSources)) {
   const signatures = files.flatMap(file => {
