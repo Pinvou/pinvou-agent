@@ -1814,8 +1814,8 @@ test('pre-dispatch abandon paths resolve on the restore verdict (round-8 M1)', (
   const [webBeforeAdmission] = webSource.split('const accepted = await doSendFor(', 1);
   assert.equal((chatSource.match(/if \(state\.activeSessionId !== sid\) \{\s*return abandonToOwnSession\(\);/g) || []).length, 4);
   assert.equal((webBeforeAdmission.match(/return abandonToOwnSession\(\);/g) || []).length, 2);
-  assert.match(chatSource, /function abandonToOwnSession\(\) \{\s*abandonPreparedAttachments\(\);\s*return options\?\.restoreToDraft !== false && restoreSteerText\(sid, text\) \? "restored" : false;/);
-  assert.match(webSource, /function abandonToOwnSession\(\) \{\s*return options\?\.restoreToDraft !== false && restoreComposerText\(sid, text\) \? "restored" : false;/);
+  assert.match(chatSource, /function abandonToOwnSession\(\) \{\s*abandonPreparedAttachments\(\);\s*if \(options\?\.restoreToDraft === false\) return false;\s*return restoreSteerText\(sid, text\) \|\| retainUnsentDraft\(text\) \? "restored" : false;/);
+  assert.match(webSource, /function abandonToOwnSession\(\) \{\s*if \(options\?\.restoreToDraft === false\) return false;\s*return restoreComposerText\(sid, text\) \|\| retainUnsentDraft\(text\) \? "restored" : false;/);
   // Materialize abort: the scoped recovery restores the stripped body, and
   // a refs-only message (nothing restorable) resolves "restored" as well —
   // the abort semantics are unchanged and the caller's failure tail needs
@@ -3056,6 +3056,8 @@ test('an unmounted-window materialization is recorded by the send closure; the f
   refsRef.current = [...REFS];
   let sawPendingAtDispatch = false;
   const sendSandbox = {
+    activeSessionIdRef: { current: null },
+    draftEpochRef: { current: 3 },
     mentionDraftKeyRef: keyRef,
     sessionMentionEnabledRef: { current: true },
     mentionPendingDraftSendsRef: pendingDraftSends,
@@ -3276,6 +3278,7 @@ test('the plain send lane carries a real meta object through the whole funnel: t
     };
     const draftCleanup = runEffect({ activeSessionId: null, draftEpoch: 3 });
     refsRef.current = [...REFS];
+    const inputTextRef = { current: '正文' };
     const sandbox = {
       // settle tail + closure recording + both funnel layers
       composerMode: 'yolo',
@@ -3286,9 +3289,9 @@ test('the plain send lane carries a real meta object through the whole funnel: t
       canSend: true,
       chatVoice: null,
       inputText: '正文',
-      inputTextRef: { current: '正文' },
+      inputTextRef,
       constrainChatInput: (value) => ({ text: value, truncated: false }),
-      setInputText: (value) => { observed.textRestores.push(value); },
+      setInputText: (value) => { inputTextRef.current = value; observed.textRestores.push(value); },
       sessionMentionEnabled: true,
       buildSessionMentionBlock,
       dedupeSessionRefs,
@@ -3322,6 +3325,7 @@ test('the plain send lane carries a real meta object through the whole funnel: t
       setSceneStatusForSession: () => {},
       resolveSendCapabilityStatus: () => null,
       activeSessionId: null,
+      draftEpoch: 3,
       pendingModeScopeMigrationRef: { current: null },
       pinvouModeStateRef: { current: null },
       activeSessionIdRef: { current: null },
@@ -3388,7 +3392,7 @@ test('the plain send lane carries a real meta object through the whole funnel: t
     );
     assert.deepEqual(restoreSessionMentionDraft('draft:3'), []);
     // handleSend owns the text back on false (empty-vs-typed restore)
-    assert.ok(funnel.observed.prefills.includes('正文'), 'the caller-owned text recovery fires on false');
+    assert.ok(funnel.observed.textRestores.includes('正文'), 'the caller-owned text recovery fires on false');
     scrubKeys();
   }
 
@@ -3411,6 +3415,29 @@ test('the plain send lane carries a real meta object through the whole funnel: t
     assert.equal(materializationCarry('draft:3'), null, 'the entry settles');
     assert.ok(!funnel.observed.textRestores.includes('正文'), 'no composer re-restore: the bridge already placed the text');
     assert.equal(funnel.observed.prefills.length, 0, 'no prefill either');
+    scrubKeys();
+  }
+
+  // A completed preflight cannot use another conversation's composer after navigation.
+  {
+    const funnel = makeFunnel(true, null);
+    const { sandbox, observed } = funnel;
+    let active = { activeSessionId: null, draftEpoch: 3 };
+    let finishPreflight;
+    const recovery = [];
+    sandbox.bridge.state = { get: () => active };
+    sandbox.bridge.chat.retainUnsentDraft = text => { recovery.push(splitSessionMentionBlock(text).text); return true; };
+    sandbox.runSharedWelcomeOptIn = () => new Promise(resolve => { finishPreflight = resolve; });
+    const send = sandbox.handleSend();
+    active = { activeSessionId: 'OTHER', draftEpoch: 4 };
+    sandbox.activeSessionIdRef.current = 'OTHER';
+    sandbox.draftEpochRef.current = 4;
+    sandbox.inputTextRef.current = 'destination text';
+    finishPreflight({});
+    await send;
+    assert.equal(observed.plainMetaObject, null, 'the new conversation must not receive the request');
+    assert.deepEqual(recovery, ['正文']);
+    assert.equal(sandbox.inputTextRef.current, 'destination text');
     scrubKeys();
   }
 });

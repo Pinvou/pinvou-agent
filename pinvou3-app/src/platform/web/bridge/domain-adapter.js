@@ -132,7 +132,7 @@
     lifecycle: { init: flat.init },
     state: { get, getMany, subscribe, subscribeMany },
     platform: {},
-    chat: domain(["sendMessage", "sendMessageToSession", "getComposerDraft", "setComposerDraft", "retryFirstTurn", "prefillComposer", "restoreTaskDraft", "removeQueued", "prioritizeQueued", "editQueued", "cancelGeneration", "cancelShellTask"]),
+    chat: domain(["sendMessage", "sendMessageToSession", "getComposerDraft", "setComposerDraft", "retryFirstTurn", "prefillComposer", "restoreTaskDraft", "retainUnsentDraft", "takeUnsentDraft", "removeQueued", "prioritizeQueued", "editQueued", "cancelGeneration", "cancelShellTask"]),
     auxChat: domain([], {
       ensure: "auxChatEnsure",
       send: "auxChatSend",
