@@ -7021,7 +7021,7 @@ async function desktopBackgroundReplyUsesNativeSessionMode() {
   assert.equal(submissions[0].sessionId, sid);
 }
 
-async function desktopModeRejectionRestoresItsOwningDraft() {
+async function desktopRejectionRestoresItsOwningDraft(errorCode) {
   const harness = createBridgeHarness();
   const { bridge, handlers } = harness;
   const original = 'chat-origin-mode-mismatch';
@@ -7034,7 +7034,7 @@ async function desktopModeRejectionRestoresItsOwningDraft() {
   await tick();
   await bridge.sessions.switchToSession(active);
   bridge.chat.setComposerDraft('separate draft');
-  rejectSubmission(new Error('session_mode_changed'));
+  rejectSubmission(new Error(errorCode));
   assert.equal(await submission, 'restored');
   assert.equal(bridge.chat.getComposerDraft(), 'separate draft');
   await bridge.sessions.switchToSession(original);
@@ -7128,6 +7128,39 @@ async function desktopBackgroundEventKeepsAnInFlightReviewTransfer() {
     [original, 'plan'], [original, 'yolo'], [original, 'plan'],
   ]);
   assert.equal(bridge.state.get('interaction').pinvouModal, null);
+}
+
+async function desktopLateReviewFailureKeepsBothDrafts() {
+  const harness = createBridgeHarness();
+  const { bridge, handlers } = harness;
+  const origin = 'review-transfer-late-failure-origin';
+  const other = 'review-transfer-late-failure-other';
+  const dispatched = deferred();
+  const reply = deferred();
+  handlers.get_mode_state = () => ({ mode: 'plan' });
+  handlers.summon_pinvou = () => ({
+    issues: [{ title: 'Check the result' }], recommendations: [], coverage: [],
+  });
+  handlers.save_session_pinvou_reviews = () => null;
+  handlers.chat = (args) => {
+    dispatched.resolve(args);
+    return reply.promise;
+  };
+
+  await bridge.sessions.switchToSession(origin);
+  bridge.chat.setComposerDraft('source draft');
+  await bridge.interaction.summonPinvou(null, 'review');
+  const transfer = bridge.interaction.resolvePinvouReview(
+    { issues: ['modify'] }, [{ t: 'fix', text: 'Check the result' }], 'plan',
+  );
+  assert.equal((await dispatched.promise).sessionId, origin);
+  await bridge.sessions.switchToSession(other);
+  bridge.chat.setComposerDraft('separate draft');
+  reply.reject(new Error('session_turn_in_progress'));
+  await transfer;
+  assert.equal(bridge.chat.getComposerDraft(), 'separate draft');
+  await bridge.sessions.switchToSession(origin);
+  assert.equal(bridge.chat.getComposerDraft(), 'source draft');
 }
 
 async function desktopReviewCanCloseWhileSavingBeforeDispatch() {
@@ -10307,12 +10340,14 @@ Promise.resolve()
   .then(desktopLateRejectionKeepsSuccessorStreaming)
   .then(desktopQueueKeepsStaleHeadDuringModeRefresh)
   .then(desktopBackgroundReplyUsesNativeSessionMode)
-  .then(desktopModeRejectionRestoresItsOwningDraft)
+  .then(() => desktopRejectionRestoresItsOwningDraft('session_mode_changed'))
+  .then(() => desktopRejectionRestoresItsOwningDraft('session_turn_in_progress'))
   .then(desktopLateReplanRefusalRestoresTheCard)
   .then(webNavigationReopensReplanWithoutRestoringItsPrompt)
   .then(() => webNavigationReopensReplanWithoutRestoringItsPrompt(true))
   .then(() => webNavigationReopensReplanWithoutRestoringItsPrompt(true, 'yolo'))
   .then(desktopBackgroundEventKeepsAnInFlightReviewTransfer)
+  .then(desktopLateReviewFailureKeepsBothDrafts)
   .then(desktopReviewCanCloseWhileSavingBeforeDispatch)
   .then(webBackgroundEventKeepsAnInFlightReviewTransfer)
   .then(desktopLightningDoesNotFallBackToItsOldMode)
