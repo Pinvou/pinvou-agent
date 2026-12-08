@@ -159,15 +159,21 @@ test('a review awaiting persistence cannot send into a different conversation', 
   const destination = { review: {} };
   const state = { activeSessionId: 'session-a', pinvouModal: modal };
   const save = makeDeferredInvoke([]);
+  let sends = 0;
   const { resolvePinvouReview } = modeRetryCommands(state, {
     persistPinvouReviews: save.invoke,
-    sendMessage: () => assert.fail('a stale review must not send'),
+    sendMessage: async () => {
+      sends += 1;
+      return false;
+    },
   });
   const settle = resolvePinvouReview({ issues: ['modify'] }, [{ t: 'fix', text: 'repair' }]);
+  assert.equal(save.pending.length, 1);
   state.activeSessionId = 'session-b';
   state.pinvouModal = destination;
   save.pending[0].resolve();
   await settle;
+  assert.equal(sends, 0, 'a stale review must not send');
   assert.equal(state.pinvouModal, destination);
   assert.equal(modal.transferPending, false);
   assert.equal(modal.review.issues[0].resolution, 'modify');
