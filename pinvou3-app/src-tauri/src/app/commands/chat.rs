@@ -462,18 +462,19 @@ const STEER_CHAT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2
 ///   failure-recovery path
 /// - engine idle (no active turn to accept the steer) → Err; the frontend
 ///   takes its failure-recovery path
-/// - steer channel full → the foundation's `reserve_owned().await` suspends
-///   waiting for capacity (it does not error immediately); if the target
-///   turn changes while waiting, it reports "steer target changed". A wedged
+/// - with an expected generation, a changed turn or a full steer channel
+///   rejects the request without waiting for channel capacity
+/// - callers without a generation keep the legacy capacity wait. The
+///   foundation checks the target again before binding the request. A wedged
 ///   engine task that never drains is now bounded server-side too
 ///   (STEER_CHAT_TIMEOUT): the command settles Err with the specific
 ///   nothing-enqueued diagnosis before the frontend's own 25s fallback has
-///   given up. The timeout
-///   cancels the future at the `reserve_owned()` await, i.e. BEFORE a permit
-///   or registration exists — nothing was enqueued, so no `chat:steer_dropped`
-///   event is owed and the plain failure-recovery path (remove chip, restore
-///   composer) is the correct frontend reaction, same as the engine-absent
-///   Err.
+///   given up. The timeout cancels the future at the `reserve_owned()` await,
+///   i.e. BEFORE a permit or registration exists — nothing was enqueued, so
+///   no `chat:steer_dropped` event is owed and the plain failure-recovery
+///   path (remove chip, restore composer) is the correct frontend reaction,
+///   same as the engine-absent Err.
+)
 ///
 /// Returns the opaque steer id — the engine-generated ordinal, stamped by the
 /// pool with the engine generation (`e{gen}-steer-{n}`) so ids stay
