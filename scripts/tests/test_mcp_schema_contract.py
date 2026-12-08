@@ -174,7 +174,7 @@ SMOKE = ROOT / "scripts" / "mcp-server-contract-smoke.py"
 # terminal-tool hiding (#190); the mirrored Moonshot MFJS rules are unchanged.
 # 2026-12-06b: fc93cfb9 adds structured foreground-execution failure results
 # (#191); the mirrored Moonshot MFJS rules are unchanged.
-_PINNED_CODEWHALE_GITLINK = "fc93cfb924c75af6317c362d387a35283bdaf5b1"
+_PINNED_CODEWHALE_GITLINK = "cf38ab2c8ce3a2bf791bd9e86228790eb817459e"
 PPTX_SERVER = ROOT / "pinvou3-app" / "resources" / "mcp-servers" / "pptx" / "server.py"
 
 
