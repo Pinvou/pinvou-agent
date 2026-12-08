@@ -284,7 +284,15 @@ export function effectiveRouteKey(endpointMode, preset, modelId, baseUrl, vendor
     // prefs/model.rs canonical_route_key (pinned mechanically below).
     if (explicit === 'chat' || explicit === 'full_chat_completions') {
       const mapped = (vendor || '').trim().toLowerCase();
-      const recognized = VENDOR_ROUTE_BY_PROVIDER_GROUP[mapped];
+      // Own-property membership (Jensen 18:51Z P2): a plain object inherits
+      // 'constructor' and '__proto__', so a free-form stamp with either
+      // spelling must NOT read as a recognized route.
+      const recognized = Object.prototype.hasOwnProperty.call(
+        VENDOR_ROUTE_BY_PROVIDER_GROUP,
+        mapped,
+      )
+        ? VENDOR_ROUTE_BY_PROVIDER_GROUP[mapped]
+        : undefined;
       if (recognized !== undefined) return recognized;
       return preset === 'anthropic' ? 'anthropic_messages' : '';
     }
@@ -331,13 +339,30 @@ export function savedModelEffectiveRoute(model) {
   if ((record.endpoint_mode || '').trim()) {
     return effectiveRouteKey(record.endpoint_mode, record.preset, record.model, record.base_url, record.vendor);
   }
-  if (record.preset !== 'openai'
-    && typeof record.vendor === 'string'
-    && record.vendor.trim().toLowerCase() === 'openai'
+  // Omitted-mode arm (Jensen 18:51Z P2): the dispatch resolves the vendor
+  // BEFORE the preset regardless of endpoint_mode, so this arm applies the
+  // SAME recognized-vendor fold the explicit arm books — a vendor-owned
+  // Messages record and its retained-`chat` sibling must not split into two
+  // selectable rows for one wire, and a Chat-provider stamp must not ride a
+  // preset arm it never selects. Own-property membership keeps inherited
+  // names ('constructor'/'__proto__') unrecognized. The official catalog's
+  // Responses remap keeps its openai-vendor participant before the vendor's
+  // Chat default, exactly like the dispatch's is_openai_route fold.
+  const mappedVendor = (typeof record.vendor === 'string' ? record.vendor : '').trim().toLowerCase();
+  const vendorRoute = Object.prototype.hasOwnProperty.call(
+    VENDOR_ROUTE_BY_PROVIDER_GROUP,
+    mappedVendor,
+  )
+    ? VENDOR_ROUTE_BY_PROVIDER_GROUP[mappedVendor]
+    : undefined;
+  if (vendorRoute === 'anthropic_messages') return 'anthropic_messages';
+  if (vendorRoute !== undefined
+    && (mappedVendor === 'openai' || record.preset === 'openai')
     && isOpenaiResponsesWireModelId(record.model)
     && isOfficialOpenaiBaseUrl(record.base_url)) {
     return 'openai_responses';
   }
+  if (vendorRoute !== undefined) return vendorRoute;
   return effectiveRouteKey(record.endpoint_mode, record.preset, record.model, record.base_url);
 }
 

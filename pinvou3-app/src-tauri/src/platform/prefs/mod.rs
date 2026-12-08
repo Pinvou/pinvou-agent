@@ -335,7 +335,7 @@ pub use model::{
 // 会 E0364；此行同时把名字导入本模块作用域（effective_route 消费）。
 use model::{
     canonical_route_key, canonical_url_key, identify_coding_plan_endpoint, identity_ids_conflict,
-    migrated_minimax_base_url, strip_chat_completions_suffix,
+    migrated_minimax_base_url, strip_chat_completions_suffix, vendor_provider,
 };
 pub(crate) use model::{is_official_openai_base_url, openai_responses_wire_model};
 
@@ -640,24 +640,37 @@ impl SavedModel {
                 );
             }
         }
+        // 隐式臂同样走 vendor-first 折叠（round-19 JensenChen28 P2）：
+        // dispatch 对 vendor 的解析先于 preset、与 endpoint_mode 无关——
+        // 显式 `chat` 臂记下的 vendor-owned Messages 身份，省略 mode 的
+        // 同记录必须一致，否则原生/前端去重把一条线的两种配置收成两行。
+        // 识别集外的戳（含继承名语义之外的自由元数据）保持 preset 回退。
+        let lowered_vendor = self
+            .vendor
+            .as_deref()
+            .map(str::trim)
+            .filter(|vendor| !vendor.is_empty())
+            .map(|vendor| vendor.to_ascii_lowercase());
+        let vendor_route = lowered_vendor.as_deref().and_then(vendor_provider);
+        if vendor_route == Some("anthropic") {
+            return "anthropic_messages".to_string();
+        }
+        // 官方目录的 Responses 改派保持其 openai-vendor 参与者，先于
+        // vendor 的 Chat 默认（与 dispatch 的 is_openai_route 折叠同形）。
+        let is_openai_route = self.preset == ModelPreset::Openai || vendor_route == Some("openai");
+        if is_openai_route
+            && openai_responses_wire_model(&self.model)
+            && is_official_openai_base_url(&self.base_url)
+        {
+            return "openai_responses".to_string();
+        }
+        if vendor_route.is_some() {
+            return String::new();
+        }
         match self.preset {
             ModelPreset::OpenaiResponses => "openai_responses".to_string(),
             ModelPreset::Anthropic => "anthropic_messages".to_string(),
-            _ => {
-                let is_openai_route = self.preset == ModelPreset::Openai
-                    || self
-                        .vendor
-                        .as_deref()
-                        .is_some_and(|vendor| vendor.trim().eq_ignore_ascii_case("openai"));
-                if is_openai_route
-                    && openai_responses_wire_model(&self.model)
-                    && is_official_openai_base_url(&self.base_url)
-                {
-                    "openai_responses".to_string()
-                } else {
-                    String::new()
-                }
-            }
+            _ => String::new(),
         }
     }
 
@@ -2751,6 +2764,65 @@ mod tests {
             "",
             "a recognized Chat-provider vendor overrides the Anthropic preset exactly like the dispatch"
         );
+    }
+
+    /// 隐式臂的 vendor-first 折叠（round-19 JensenChen28 P2）：dispatch
+    /// 对 vendor 的解析先于 preset 且与 endpoint_mode 无关，同一记录的
+    /// 显式 `chat` 拼写与省略 mode 形式必须收敛为一个身份；识别集外的
+    /// 自由元数据保持 preset 回退；官方目录 Responses 改派的 openai
+    /// 参与者先于 vendor Chat 默认。
+    #[test]
+    fn effective_route_folds_the_vendor_in_the_omitted_mode_arm_too() {
+        // The flagged gap: vendor-owned Messages on a Chat preset, mode
+        // omitted — same identity as its retained-`chat` sibling.
+        let mut omitted = saved_record("omitted1", "claude-opus-5-5", "https://relay.example/v1");
+        omitted.preset = ModelPreset::OpenaiCompatible;
+        omitted.vendor = Some("anthropic".into());
+        assert_eq!(
+            omitted.effective_route(),
+            "anthropic_messages",
+            "vendor precedence owns the wire regardless of endpoint_mode"
+        );
+        let mut explicit = saved_record("explicit1", "claude-opus-5-5", "https://relay.example/v1");
+        explicit.preset = ModelPreset::OpenaiCompatible;
+        explicit.vendor = Some("anthropic".into());
+        explicit.endpoint_mode = Some("chat".into());
+        assert_eq!(
+            omitted.effective_route(),
+            explicit.effective_route(),
+            "the explicit and omitted-mode spellings of one vendor-owned record converge"
+        );
+        // A genuine Chat sibling at the same destination stays distinct.
+        let mut genuine = saved_record("genuine1", "claude-opus-5-5", "https://relay.example/v1");
+        genuine.preset = ModelPreset::OpenaiCompatible;
+        assert_ne!(omitted.effective_route(), genuine.effective_route());
+        // Vendor precedence reaches every preset arm.
+        let mut chat_on_anthropic = saved_record("ca1", "shared-model", "https://relay.example/v1");
+        chat_on_anthropic.preset = ModelPreset::Anthropic;
+        chat_on_anthropic.vendor = Some("deepseek".into());
+        assert_eq!(
+            chat_on_anthropic.effective_route(),
+            "",
+            "the dispatch maps the deepseek vendor before the preset: Chat"
+        );
+        let mut messages_on_responses =
+            saved_record("ra1", "shared-model", "https://relay.example/v1");
+        messages_on_responses.preset = ModelPreset::OpenaiResponses;
+        messages_on_responses.vendor = Some("claude".into());
+        assert_eq!(
+            messages_on_responses.effective_route(),
+            "anthropic_messages",
+            "the dispatch maps the claude vendor before the preset: Messages"
+        );
+        // The catalog's openai-vendor Responses remap is preserved.
+        let mut catalog = saved_record("cat1", "gpt-6.1-sol", "https://api.openai.com/v1");
+        catalog.preset = ModelPreset::OpenaiCompatible;
+        catalog.vendor = Some("openai".into());
+        assert_eq!(catalog.effective_route(), "openai_responses");
+        let mut official = saved_record("cat2", "gpt-6.1-sol", "https://api.openai.com/v1");
+        official.preset = ModelPreset::Openai;
+        official.vendor = Some("openai".into());
+        assert_eq!(official.effective_route(), "openai_responses");
     }
 
     /// effective_route 的 Responses 臂端点矩阵（round-16 zhuowp P2）：URL

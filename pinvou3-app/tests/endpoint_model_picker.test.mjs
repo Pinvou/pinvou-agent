@@ -458,6 +458,88 @@ test('effectiveRouteKey lets unrecognized vendors fall back to the preset (round
     );
   }
 });
+test('vendor lookup reads own properties only and the omitted-mode arm folds the vendor (round-19 JensenChen28 P2s)', async () => {
+  // P2-1: a plain object inherits 'constructor' and '__proto__' — a
+  // free-form stamp with either spelling must take the preset fallback,
+  // never a non-string route (the old index read threw
+  // `(route || '').trim is not a function` inside savedModelKeys).
+  assert.equal(
+    effectiveRouteKey('chat', 'anthropic', 'shared-model', 'https://relay.example/v1', 'constructor'),
+    'anthropic_messages',
+    "an inherited 'constructor' stamp is not a recognized vendor",
+  );
+  assert.equal(
+    effectiveRouteKey('chat', 'anthropic', 'shared-model', 'https://relay.example/v1', '__proto__'),
+    'anthropic_messages',
+    "an inherited '__proto__' stamp is not a recognized vendor",
+  );
+  assert.doesNotThrow(() => savedModelKeys([{
+    id: 'relay1',
+    model: 'shared-model',
+    base_url: 'https://relay.example/v1',
+    preset: 'anthropic',
+    vendor: 'constructor',
+    endpoint_mode: 'chat',
+  }]), 'inherited-name stamps must not break saved-model key generation');
+
+  // P2-2: the omitted-mode arm folds the vendor exactly like the explicit
+  // arm — the dispatch resolves the vendor before the preset regardless of
+  // endpoint_mode.
+  const explicit = savedModelKeys([{
+    id: 'va-explicit',
+    model: 'claude-opus-5-5',
+    base_url: 'https://relay.example/v1',
+    preset: 'openai_compatible',
+    vendor: 'anthropic',
+    endpoint_mode: 'chat',
+  }]);
+  const omitted = savedModelKeys([{
+    id: 'va-omitted',
+    model: 'claude-opus-5-5',
+    base_url: 'https://relay.example/v1',
+    preset: 'openai_compatible',
+    vendor: 'anthropic',
+  }]);
+  assert.equal(savedModelEffectiveRoute({ preset: 'openai_compatible', vendor: 'anthropic', model: 'claude-opus-5-5', base_url: 'https://relay.example/v1' }), 'anthropic_messages');
+  assert.ok(
+    keysHit(explicit, omitted),
+    'the explicit and omitted-mode spellings of the same vendor-owned Messages record are one configuration',
+  );
+  // A genuine Chat sibling at the same destination stays distinct.
+  const genuineChat = savedModelKeys([{
+    id: 'gc1',
+    model: 'claude-opus-5-5',
+    base_url: 'https://relay.example/v1',
+    preset: 'openai_compatible',
+  }]);
+  assert.ok(
+    !keysHit(explicit, genuineChat),
+    'the vendor-owned Messages identity stays distinct from a genuine Chat sibling',
+  );
+  // Vendor precedence reaches every preset arm: a Chat-provider stamp on a
+  // Messages preset books the Chat key the dispatch actually selects, and a
+  // Messages stamp on the Responses preset books Messages.
+  assert.equal(
+    savedModelEffectiveRoute({ preset: 'anthropic', vendor: 'deepseek', model: 'shared-model', base_url: 'https://relay.example/v1' }),
+    '',
+    'the dispatch maps the deepseek vendor before the preset: the Chat key',
+  );
+  assert.equal(
+    savedModelEffectiveRoute({ preset: 'openai_responses', vendor: 'claude', model: 'shared-model', base_url: 'https://relay.example/v1' }),
+    'anthropic_messages',
+    'the dispatch maps the claude vendor before the preset: Messages',
+  );
+  // The official catalog's Responses remap keeps its openai-vendor
+  // participant (openai vendor + responses-model id + official host).
+  assert.equal(
+    savedModelEffectiveRoute({ preset: 'openai_compatible', vendor: 'openai', model: 'gpt-6.1-sol', base_url: 'https://api.openai.com/v1' }),
+    'openai_responses',
+  );
+  assert.equal(
+    savedModelEffectiveRoute({ preset: 'openai', vendor: 'openai', model: 'gpt-6.1-sol', base_url: 'https://api.openai.com/v1' }),
+    'openai_responses',
+  );
+});
 test('splitBatchAdd folds the vendor into the batch plan (round-16b zhuowp P2)', () => {
   // A vendor-stamped official Responses record on disk (as the CLI lands
   // it) must be skipped by the batch planner when the batch would save
