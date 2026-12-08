@@ -621,6 +621,10 @@ fn admit_reserved_chat_mode(
 }
 
 #[cfg(test)]
+#[path = "chat/mode_admission_native_tests.rs"]
+mod mode_admission_native_tests;
+
+#[cfg(test)]
 mod mode_admission_tests {
     use super::{SerializableMode, SessionModeState, admit_reserved_chat_mode};
     use crate::features::assistant::engine::TurnLifecycle;
