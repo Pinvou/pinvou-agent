@@ -681,8 +681,11 @@ fn brew_install_failure(
 /// InstallChildGuard::register → post-spawn cancel recheck → emit_install_progress →
 /// InstallOutputReaders::spawn → 600s tokio timeout (diagnostics `<stage>:timeout`, tree kill,
 /// guard disarmed after the reap) → finish → diagnostics `<stage>:output` (output tail) →
-/// idempotent early success (guard disarmed) → cancel rewrite and the
+/// idempotent early success → cancel rewrite and the
 /// [`ManagedInstallStage::failure_detail`] bail on the failure exits.
+/// Every wait-exit arm disarms the child guard at the reap site, before the
+/// output tail: the tail is the only remaining await, and it can idle up to
+/// IDLE_TIMEOUT while an armed Drop would kill by a possibly recycled token.
 #[allow(clippy::too_many_arguments)]
 async fn run_managed_install(
     app: &AppHandle,
@@ -717,6 +720,16 @@ async fn run_managed_install(
     let status = match tokio::time::timeout(TIMEOUT, child.wait()).await {
         Ok(result) => {
             let status = result.context(stage.wait_context)?;
+            // Reaped: settle before any further await or fallible step, so an
+            // abort of this future or a panic inside the output tail can never
+            // drop the guard armed on a token the OS may already have handed
+            // to an unrelated process group (the unix token is the leader's
+            // pid used as the pgid, and a reaped leader with an empty group
+            // frees it). The tail below idles up to IDLE_TIMEOUT exactly when
+            // a descendant still holds the pipes, which is what keeps that
+            // window open — every exit arm therefore disarms here, not after
+            // the tail.
+            child_guard.disarm();
             if !status.success() {
                 // A failed leader's survivors are reclaimed here, not after
                 // the output tail: the tail idles up to IDLE_TIMEOUT when a
@@ -724,12 +737,11 @@ async fn run_managed_install(
                 // survivors — and a kill deferred behind it would fire on a
                 // token the OS may meanwhile have handed to an unrelated
                 // group (the unix token is the leader's pid). The managed
-                // tree keeps this kill inside its kernel-owned token, and
-                // disarming afterwards keeps the Drop from re-killing by the
-                // stale token. An idempotent-ok run normally leaves an empty
-                // group, which the reclaim treats as ESRCH.
+                // tree keeps this kill inside its kernel-owned token, and the
+                // disarm above keeps the Drop from re-killing by the stale
+                // token. An idempotent-ok run normally leaves an empty group,
+                // which the reclaim treats as ESRCH.
                 let _ = process_tree.terminate();
-                child_guard.disarm();
             }
             status
         }
@@ -763,7 +775,10 @@ async fn run_managed_install(
             .idempotent_ok
             .is_some_and(|is_done| is_done(&stdout, &stderr))
     {
-        child_guard.disarm();
+        // No disarm here: the guard already settled at the reap site above.
+        // Deferring it behind the output tail would leave the Drop armed on a
+        // possibly recycled token for the whole IDLE_TIMEOUT the tail can
+        // idle for.
         return Ok(());
     }
     // Managed-tree cancellation reaches here with a failure status: rewrite to cancelled semantics.
@@ -1056,9 +1071,22 @@ mod tests {
     /// tail: the tail idles up to IDLE_TIMEOUT exactly when a descendant
     /// holds the pipes — the case that has survivors — so a kill deferred
     /// behind it fires on a token the OS may have handed to an unrelated
-    /// group. Both wait-exit arms must also disarm the guard after the
-    /// reap, so the Drop never re-kills by a stale token while every
+    /// group. Every wait-exit arm must also disarm the guard at the reap
+    /// site, so the Drop never re-kills by a stale token while every
     /// behavioral test stays green.
+    ///
+    /// Contract change (review lane L15): the Ok arm now disarms
+    /// unconditionally at the reap point instead of only on the failure
+    /// exit and again after the tail. That restores the baseline's
+    /// settle-before-any-further-await discipline — the success path used
+    /// to keep the guard armed for the whole output tail, which idles up to
+    /// IDLE_TIMEOUT while a descendant holds the pipes, and an abort or a
+    /// panic in that window would have killpg'd a process group the OS may
+    /// already have recycled (the unix token is the reaped leader's pid).
+    /// The `disarm()` count inside the wait window therefore stays 2, but
+    /// its meaning changes: one unconditional Ok-arm disarm plus the timeout
+    /// arm's, and none left behind the tail. The positional assertions below
+    /// are what actually pin the new contract.
     #[test]
     fn failed_and_timed_out_installs_terminate_before_the_output_tail() {
         // include_str! embeds checkout bytes; Windows autocrlf must not change
@@ -1091,8 +1119,30 @@ mod tests {
         assert_eq!(
             body[wait..tail].matches("child_guard.disarm()").count(),
             2,
-            "both wait-exit arms must disarm the guard at the reap site; a \
-             missing disarm leaves the Drop kill armed on a stale token"
+            "the Ok arm (unconditionally, at the reap) and the timeout arm \
+             must disarm the guard inside the wait window; a missing disarm \
+             leaves the Drop kill armed on a stale token"
+        );
+        // The success exit must not be the one that disarms: pin the Ok arm's
+        // disarm *before* the failure branch, so only the failure exit
+        // terminates the tree and both exits are already settled.
+        let window = &body[wait..tail];
+        let before_branch = window
+            .find("if !status.success()")
+            .expect("the failure branch must exist");
+        assert_eq!(
+            window[..before_branch]
+                .matches("child_guard.disarm()")
+                .count(),
+            1,
+            "the reap site must settle the guard for the success exit too, \
+             before the output tail"
+        );
+        assert!(
+            !body[tail..].contains("child_guard.disarm()"),
+            "no disarm may be deferred behind the output tail: the tail \
+             idles up to IDLE_TIMEOUT and an armed Drop would kill by a \
+             possibly recycled token"
         );
     }
 
@@ -1512,10 +1562,12 @@ mod tests {
     pub(super) fn cancellation_between_start_and_tree_registration_is_not_lost() {
         let operations = Arc::new(parking_lot::Mutex::new(InstallOperationState::default()));
         let backend = AgentBackend::ClaudeAcp;
-        // Model a marker left by an already-finished operation. Starting the
-        // next operation must clear it as part of the same state transition
-        // that makes the operation visible to cancellation.
-        operations.lock().cancelled.insert(backend);
+        // A marker left by an already-finished operation is consumed at the
+        // install_agent entry, before the active window opens — that is where
+        // stale markers are cleared, never inside begin().
+        operations.lock().arm_cancel(backend);
+        assert!(operations.lock().take_cancelled(backend));
+        assert!(!operations.lock().is_cancelled(backend));
 
         let (started_tx, started_rx) = std::sync::mpsc::sync_channel(0);
         let (continue_tx, continue_rx) = std::sync::mpsc::sync_channel(0);
@@ -1524,10 +1576,6 @@ mod tests {
             let guard = AgentInstallGuard::try_start(&worker_operations, backend)
                 .expect("operation should start");
             assert!(worker_operations.lock().is_active(backend));
-            assert!(
-                !worker_operations.lock().is_cancelled(backend),
-                "a stale marker must not contaminate the new operation"
-            );
             started_tx.send(()).expect("publish start checkpoint");
 
             // This checkpoint represents the gap before spawn/register. The
@@ -1550,6 +1598,37 @@ mod tests {
             .expect("resume installer after cancellation");
         worker.join().expect("installer thread should finish");
 
+        assert!(!operations.lock().is_active(backend));
+        assert!(!operations.lock().is_cancelled(backend));
+    }
+
+    /// A cancel armed in the preflight window — the active window is already
+    /// registered, the external command's guard has not started yet, and there
+    /// is no process tree to terminate — must survive the operation start. The
+    /// spawn-time recheck in run_managed_install and the record-time
+    /// consumption are the only places allowed to consume it; clearing it
+    /// while publishing active would silently drop the user's cancel and let
+    /// the install run to completion (review lane L15).
+    #[test]
+    pub(super) fn preflight_cancellation_survives_the_operation_start() {
+        let operations = Arc::new(parking_lot::Mutex::new(InstallOperationState::default()));
+        let backend = AgentBackend::ClaudeAcp;
+        // Preflight window: no external command is active, so
+        // cancel_agent_install arms the marker without a tree to kill.
+        assert!(!operations.lock().is_active(backend));
+        operations.lock().arm_cancel(backend);
+        assert!(operations.lock().is_cancelled(backend));
+
+        let guard = AgentInstallGuard::try_start(&operations, backend).expect("should start");
+        assert!(
+            operations.lock().is_cancelled(backend),
+            "a preflight-window cancel must still be visible to the spawn-time \
+             recheck after the operation starts"
+        );
+        // The spawn-time recheck consumes it and terminates the tree; the
+        // failure exit then rewrites the run to cancelled.
+        assert!(operations.lock().take_cancelled(backend));
+        drop(guard);
         assert!(!operations.lock().is_active(backend));
         assert!(!operations.lock().is_cancelled(backend));
     }
