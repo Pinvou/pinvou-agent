@@ -1810,8 +1810,10 @@ test('pre-dispatch abandon paths resolve on the restore verdict (round-8 M1)', (
   // Switch-path abandons: refs-only resolves false so the caller keeps the
   // chips armed (four tauri sites, two web sites — each lane routes through
   // one abandonToOwnSession helper that owns the verdict-shaped return).
+  // Late Web rejection is covered in session_nav_race_web.test.mjs.
+  const [webBeforeAdmission] = webSource.split('const accepted = await doSendFor(', 1);
   assert.equal((chatSource.match(/if \(state\.activeSessionId !== sid\) \{\s*return abandonToOwnSession\(\);/g) || []).length, 4);
-  assert.equal((webSource.match(/return abandonToOwnSession\(\);/g) || []).length, 2);
+  assert.equal((webBeforeAdmission.match(/return abandonToOwnSession\(\);/g) || []).length, 2);
   assert.match(chatSource, /function abandonToOwnSession\(\) \{\s*abandonPreparedAttachments\(\);\s*return options\?\.restoreToDraft !== false && restoreSteerText\(sid, text\) \? "restored" : false;/);
   assert.match(webSource, /function abandonToOwnSession\(\) \{\s*return options\?\.restoreToDraft !== false && restoreComposerText\(sid, text\) \? "restored" : false;/);
   // Materialize abort: the scoped recovery restores the stripped body, and

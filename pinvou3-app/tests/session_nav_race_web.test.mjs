@@ -143,6 +143,7 @@ function bootWebBridge() {
     emit(name, payload) { (listeners[name] || []).forEach(fn => fn({ payload })); },
     fireWindow(type, detail) { windowObject.dispatchEvent({ type, detail }); },
     personas: api.personas,
+    chat: api.chat,
     sessions: api.sessions,
     interaction: api.interaction,
   };
@@ -156,6 +157,33 @@ function chunkResponse(saved) {
     data_base64: encoded.toString('base64'), eof: true,
   };
 }
+
+test('web admission rejection after navigation restores only the sending session draft', async () => {
+  const rt = bootWebBridge();
+  rt.setHandler('web_access_load_session_chunk', ({ id }) => chunkResponse({
+    metadata: { id, title: id }, messages: [], artifacts: [], transcript_revision: 1,
+  }));
+  const calls = [];
+  const admission = rt.defer('admission');
+  rt.setHandler('web_access_chat', args => {
+    calls.push(args.sessionId);
+    return admission.promise;
+  });
+  assert.equal(await rt.sessions.switchToSession('source'), true);
+  rt.chat.setComposerDraft('draft already in source');
+  const send = rt.chat.sendMessage('rejected text');
+  assert.deepEqual(calls, ['source']);
+  assert.equal(await rt.sessions.switchToSession('destination'), true);
+  rt.chat.setComposerDraft('draft already in destination');
+  admission.reject(new Error('admission rejected'));
+
+  assert.equal(await send, 'restored');
+  assert.equal(rt.view().activeSessionId, 'destination');
+  assert.equal(rt.chat.getComposerDraft(), 'draft already in destination');
+  assert.equal(await rt.sessions.switchToSession('source'), true);
+  assert.equal(rt.chat.getComposerDraft(), 'draft already in source\nrejected text');
+  assert.deepEqual(calls, ['source']);
+});
 
 test('web cold replay preserves first duplicate tool matching and cached session navigation', async () => {
   const rt = bootWebBridge();
