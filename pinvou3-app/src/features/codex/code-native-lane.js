@@ -1118,7 +1118,9 @@ export function projectNativeLane(lane, sessionId, options = {}) {
 export async function replayNativePendingApprovals({ lane, sessionId, fetchPendingApprovals, isStale }) {
   if (!lane || !sessionId || typeof fetchPendingApprovals !== 'function') return false;
   const terminalFence = lane.approvalReplayTerminalSeq || 0;
-  let pendingApprovals = null;
+  // No initializer: the try always assigns and the catch pins the null
+  // fallback — an initializer here is a dead store (no-useless-assignment).
+  let pendingApprovals;
   try {
     pendingApprovals = await fetchPendingApprovals(sessionId);
   } catch {
