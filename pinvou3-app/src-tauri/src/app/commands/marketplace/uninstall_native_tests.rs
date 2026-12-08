@@ -2,6 +2,7 @@
 #![cfg(windows)]
 
 use super::*;
+use crate::app::commands::native_test_support::with_native_pool;
 use crate::features::assistant::engine_pool::EnginePool;
 use crate::features::marketplace::{ConnectorScope, recycle_bin::RecycleBin, scope};
 use crate::features::sessions::SessionStore;
@@ -75,47 +76,9 @@ for line in sys.stdin:
     zip.finish().unwrap().into_inner()
 }
 
-fn with_native_pool(
-    check: impl FnOnce(&tauri::App, &SessionStore, &EnginePool, &tokio::runtime::Runtime)
-    + Send
-    + 'static,
-) {
-    // Keep Wry creation and the isolated home on the same dedicated thread.
-    std::thread::spawn(move || {
-        crate::platform::test_support::with_temp_home("pinvou-native-uninstall", || {
-            let mut context = tauri::generate_context!();
-            context.config_mut().app.windows.clear();
-            context.config_mut().identifier =
-                format!("org.pinvou.uninstalltest{}", std::process::id());
-            let app = tauri::Builder::<tauri::Wry>::default()
-                .any_thread()
-                .build(context)
-                .unwrap();
-            let store = SessionStore::boot().unwrap();
-            let pool = EnginePool::new_with_dependencies(
-                app.handle().clone(),
-                store.clone(),
-                Arc::new(|_, _| Vec::new()),
-                Arc::new(|_| Vec::new()),
-            )
-            .unwrap();
-            app.manage(store.clone());
-            app.manage(pool.clone());
-            let runtime = tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
-                .enable_all()
-                .build()
-                .unwrap();
-            check(&app, &store, &pool, &runtime);
-        });
-    })
-    .join()
-    .unwrap();
-}
-
 #[test]
 fn upload_uninstall_native_failed_receipt_preserves_package_and_configuration() {
-    with_native_pool(|app, store, pool, runtime| {
+    with_native_pool("uninstall", |app, store, pool, runtime| {
         runtime.block_on(async {
             use base64::Engine as _;
             let id = "native-failed-receipt";
@@ -193,7 +156,7 @@ fn upload_uninstall_native_failed_receipt_preserves_package_and_configuration() 
 
 #[test]
 fn upload_uninstall_native_late_busy_refusal_keeps_the_same_actor_usable() {
-    with_native_pool(|app, store, pool, runtime| {
+    with_native_pool("uninstall", |app, store, pool, runtime| {
         runtime.block_on(async {
             use base64::Engine as _;
             let id = "native-late-refusal";
@@ -302,7 +265,7 @@ impl Drop for BootGate {
 
 #[test]
 fn upload_uninstall_native_waits_for_an_evicted_real_engine() {
-    with_native_pool(|app, store, pool, runtime| {
+    with_native_pool("uninstall", |app, store, pool, runtime| {
         runtime.block_on(async {
             use base64::Engine as _;
             use deepseek_tui::core::engine::EngineRunCompletion;
