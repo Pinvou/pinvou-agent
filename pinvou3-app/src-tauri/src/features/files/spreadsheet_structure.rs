@@ -576,11 +576,14 @@ pub(super) fn distant_formula_fixture() -> Vec<u8> {
             "xl/_rels/workbook.xml.rels",
             r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#,
         ),
-        // 值全部聚在 A1，两个对角公式格把公式格张成撑到整表极限：
-        // calamine 的稠密物化会请求 2^32 × 16384 × 24 字节，必须被守卫拦截。
+        // 值全部聚在 A1，一个对角公式格把公式格张成撑到整表极限：
+        // 守卫若被移除，calamine 的稠密物化会请求 16384 × 1048576 × 24 字节，
+        // 必须被守卫拦截。极值取 Excel 规范上限行列（XFD1048576）——calamine
+        // 0.39 的值读取在 u32::MAX 行上会 RowNumberOverflow（行界 +1 溢出），
+        // 规范外的坐标进不了 0.39 的读取域，极限改取读取域内的真实最大。
         (
             "xl/worksheets/sheet1.xml",
-            r#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><f>SUM(1)</f><v>1</v></c></row><row r="4294967295"><c r="XFD4294967295"><f>SUM(1)</f></c></row></sheetData></worksheet>"#,
+            r#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><f>SUM(1)</f><v>1</v></c></row><row r="1048576"><c r="XFD1048576"><f>SUM(1)</f></c></row></sheetData></worksheet>"#,
         ),
     ])
 }
@@ -679,7 +682,7 @@ mod tests {
     fn distant_formula_cells_exceed_span_limit() {
         let limits = xlsx_formula_span_limits(&distant_formula_fixture()).unwrap();
         let &(rows, cols) = limits.get("Map").expect("恶意 fixture 应解析出 Map");
-        assert_eq!((rows, cols), (4_294_967_295, 16_384));
+        assert_eq!((rows, cols), (1_048_576, 16_384));
         assert!(rows.saturating_mul(cols) > MAX_FORMULA_SPAN_CELLS);
     }
 
