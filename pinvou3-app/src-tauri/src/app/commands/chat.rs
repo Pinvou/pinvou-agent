@@ -449,11 +449,10 @@ pub(crate) async fn chat_with_reservation(
 ///   failure-recovery path
 /// - engine idle (no active turn to accept the steer) → Err; the frontend
 ///   takes its failure-recovery path
-/// - steer channel full → the foundation's `reserve_owned().await` suspends
-///   waiting for capacity (it does not error immediately); if the target
-///   turn changes while waiting, it reports "steer target changed". A wedged
-///   engine task that never drains leaves this command unsettled for a long
-///   time — the frontend invoke already has a 25s fallback timeout.
+/// - with an expected generation, a changed turn or a full steer channel
+///   rejects the request without waiting for channel capacity
+/// - callers without a generation keep the legacy capacity wait. The
+///   foundation checks the target again before binding the request.
 ///
 /// Returns the opaque steer id — the engine-generated ordinal, stamped by the
 /// pool with the engine generation (`e{gen}-steer-{n}`) so ids stay

@@ -6815,17 +6815,21 @@ async function desktopSendChecksTheDisplayedMode() {
   assert.equal(bridge.state.get('chat').messages.length, 0);
 
   failRead = false;
+  await bridge.interaction.syncModeState();
+  assert.equal(publishedMode, 'plan');
   nextModeRead = {};
   await bridge.interaction.syncModeState();
-  assert.equal(publishedMode, null, 'a successful read without mode must not publish YOLO');
+  assert.strictEqual(publishedMode, null, 'a successful read without mode must clear the published Plan');
   await assert.rejects(bridge.chat.sendMessage('no confirmed mode'), /session_mode_changed/);
   nextModeRead = { mode: 'unrecognized-mode' };
   await bridge.interaction.syncModeState();
   await assert.rejects(bridge.chat.sendMessage('unknown mode value'), /session_mode_changed/);
 
+  await bridge.interaction.syncModeState();
+  assert.equal(publishedMode, 'plan');
   handlers.set_plan_mode_next = () => ({});
   await bridge.interaction.setPlanModeNext();
-  assert.equal(publishedMode, null, 'a mode-setting acknowledgement without mode must leave it unconfirmed');
+  assert.strictEqual(publishedMode, null, 'a mode-setting acknowledgement without mode must leave it unconfirmed');
   await assert.rejects(bridge.chat.sendMessage('unconfirmed mode acknowledgement'), /session_mode_changed/);
   assert.equal(submissions.length, 2, 'ambiguous authoritative replies must never call native chat');
 
