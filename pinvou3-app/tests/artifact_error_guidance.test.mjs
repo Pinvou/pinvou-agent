@@ -696,25 +696,44 @@ test('reload and save results commit only against the live editor session and ex
     'the retry must force the read so a dirty draft does not mask the read failure');
 });
 
-test('the fullscreen toggle confirms the save settlement before remounting the panel', () => {
-  // 2026-11-28 评审 P2-② 第三轮：布局切换是双实例条件渲染，切换即卸载
-  // 重挂面板与编辑器。旧实例的在途保存若拖到新实例装载、用户续写之后才
-  // 结算，会按路径清掉缓存里的新稿；新稿保存失败后再次切换就会彻底丢失。
-  // 切换必须先走 flush 的落定口径（写入确成且草稿已落定，含转换器未就绪
-  // 的未投影编辑区输入），未落定不交出控制权。
+test('the fullscreen toggle navigates after a best-effort flush', () => {
+  // PR #940 审查 L08 P0：保存持续失败时（例如 10MiB 大小拒绝——本面板的
+  // fullscreenDownloadReady 入口就以这种持续失败为前提），saveNow 恒返回 false，
+  // 全屏面板的唯一退出路径若仍要求 flush 落定，用户会被困在整屏 portal 里只能
+  // 重启应用。纯导航动作（退出全屏 / 关闭面板）因此只做尽力 flush：失败与异常
+  // 一律不阻断导航；未落定草稿由 saveNow 写入前按路径登记的草稿缓存恢复，
+  // 卸载后的迟到结算由编辑器侧的 editorMountedRef + mayDiscardMarkdownDraft 挡住。
   const panel = readSource('src', 'features', 'artifacts', 'ArtifactsPanel.jsx');
   assert.match(panel, /async function handleToggleFullscreen\(\)/,
-    'the toggle must be an async handler so the flush can be awaited');
-  // The hand-off statement itself belongs to the pinned body, so re-append it
-  // after the guarded exclusive slice.
-  const handoff = 'onToggleFullscreen?.();';
-  const toggleBody = `${sliceBetween(panel, 'async function handleToggleFullscreen()', handoff, 'fullscreen toggle handler')}${handoff}`;
-  assert.match(toggleBody, /const ok = await flushMarkdownPreview\(\);/,
-    'the toggle must confirm the flush settlement first');
-  assert.match(toggleBody, /if \(!ok\) return;/,
-    'an unsettled draft must keep the editor open instead of remounting');
+    'the toggle must stay an async handler so the best-effort flush can be awaited');
+  assert.match(panel, /async function navigateAfterBestEffortFlush\(navigate\) \{/,
+    'the pure navigation actions must share one best-effort flush helper');
+  const helper = sliceBetween(panel, 'async function navigateAfterBestEffortFlush(navigate) {',
+    'async function handleClose()', 'best-effort flush helper');
+  assert.match(helper, /try \{[\s\S]*await flushMarkdownPreview\(\);[\s\S]*\} catch \{/,
+    'the helper must attempt the flush and swallow a throwing save channel');
+  assert.match(helper, /navigate\(\);/,
+    'navigation must run regardless of the flush outcome');
+  assert.doesNotMatch(helper, /if \(!ok\) return;/,
+    'the settle gate must be gone, or a persistently failing save traps the user');
+  const toggleBody = sliceBetween(panel, 'async function handleToggleFullscreen()',
+    'function updateMarkdownPreview(', 'fullscreen toggle handler');
+  assert.match(toggleBody, /await navigateAfterBestEffortFlush\(\(\) => onToggleFullscreen\?\.\(\)\);/,
+    'the toggle must hand off through the best-effort helper');
+  const closeBody = sliceBetween(panel, 'async function handleClose()',
+    'async function handleToggleFullscreen()', 'close handler');
+  assert.match(closeBody, /await navigateAfterBestEffortFlush\(\(\) => onClose\?\.\(\)\);/,
+    'closing the panel is the same pure navigation and must not be gated either');
+  // Destructive actions destroy the editing context, so they must keep waiting
+  // for a settled flush — that is what keeps the best-effort navigation safe.
+  const tabBody = sliceBetween(panel, 'async function handleTabSelect(key) {',
+    'async function navigateAfterBestEffortFlush(navigate) {', 'tab select handler');
+  assert.match(tabBody, /const ok = await flushMarkdownPreview\(\);/,
+    'switching tabs destroys the editor and must still confirm the settlement');
+  assert.match(tabBody, /if \(!ok\) return;/,
+    'an unsettled draft must keep the editor open instead of switching tabs');
   assert.match(panel, /onClick=\{handleToggleFullscreen\}/,
-    'the toggle button must go through the confirmed handler');
+    'the toggle button must go through the handler');
   assert.doesNotMatch(panel, /onClick=\{onToggleFullscreen\}/,
     'the direct hand-off must be gone');
 });

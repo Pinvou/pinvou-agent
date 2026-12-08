@@ -315,6 +315,22 @@ test('持续卡顿按会话节流：同一会话 10 秒内不重复，不同会�
   assert.equal(h.recorded.length, 2, '另一会话的真实 stall 不被 t1 的节流压制');
 });
 
+test('节流记录随环形淘汰释放，已完成条目仍保留 10s 窗口', () => {
+  const h = harness();
+  makeStall(h, 'evicted');
+  assert.equal(h.recorded.length, 1, '首条 stall 落账');
+  makeStall(h, 'evicted');
+  assert.equal(h.recorded.length, 1, '条目完成后同会话节流仍然有效');
+  for (let i = 0; i < 64; i++) {
+    h.probe.begin(`other-${i}`);
+    h.probe.markDispatched(`other-${i}`);
+    flushFrames(h);
+  }
+  assert.equal(h.probe.snapshot().length, 64, '64 个其它周期已挤掉原会话');
+  makeStall(h, 'evicted');
+  assert.equal(h.recorded.length, 2, '会话被环形缓冲淘汰后节流记录一并释放');
+});
+
 // P2-1：隐藏→恢复可见不再产生横跨隐藏期的假 stall——窗口隐藏瞬间收尾武装条目。
 // r2 P2-5：旧版此处的 `h.flushFrames && h.flushFrames()` 是 no-op（flushFrames
 // 是模块函数而非 h 属性），「恢复可见补触发」分支从未真正执行。这里直接持有
