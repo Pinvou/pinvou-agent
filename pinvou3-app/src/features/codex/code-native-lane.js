@@ -1105,3 +1105,41 @@ export function projectNativeLane(lane, sessionId, options = {}) {
     modelServiceState: options.modelServiceState || null,
   });
 }
+
+/// get_pending_approvals 快照重放（评审 item 4）：loadSession 的挂起审批还原
+/// 块与 decide 失败路径的对账共用同一 helper——两处消费同一后端语义（登记表
+/// → 合成事件），实现漂移成两份会让对账与还原各自演化。同一终态代栅栏纪律：
+/// 围栏值在 fetch 前捕获、返回后比对，快照在途期间发生 turn 终态（chat:done
+/// 已清空后端登记表并在席落卡 cancelled）整批作废——迟到快照不得把已消亡的
+/// 审批当活卡插回。幂等：applyNativeChatEvent 按 approvalId 去重 + 已决
+/// tombstone 拦截，卡在场的重放是无副作用 no-op（decide 失败对账在无重载
+/// 场景正是这条臂）。`isStale` 供调用方注自己的作废检查（loadSession 的
+/// 请求序号守卫）；decide 失败对账不传。返回是否有插卡（可视变化）。
+export async function replayNativePendingApprovals({ lane, sessionId, fetchPendingApprovals, isStale }) {
+  if (!lane || !sessionId || typeof fetchPendingApprovals !== 'function') return false;
+  const terminalFence = lane.approvalReplayTerminalSeq || 0;
+  let pendingApprovals = null;
+  try {
+    pendingApprovals = await fetchPendingApprovals(sessionId);
+  } catch {
+    pendingApprovals = null; // best-effort recovery: a read failure must not block the caller
+  }
+  if (typeof isStale === 'function' && isStale()) return false;
+  if ((lane.approvalReplayTerminalSeq || 0) !== terminalFence) return false;
+  let changed = false;
+  ((pendingApprovals) || []).forEach(entry => {
+    if (!entry) return;
+    changed = applyNativeChatEvent(lane, 'chat:approval_required', {
+      session_id: sessionId,
+      approval_id: entry.approvalId,
+      tool_name: entry.toolName,
+      description: entry.description,
+      input: entry.input,
+      intent_summary: entry.intentSummary,
+      approval_key: entry.approvalKey,
+      approval_grouping_key: entry.approvalGroupingKey,
+      force_prompt: entry.forcePrompt,
+    }) || changed;
+  });
+  return changed;
+}

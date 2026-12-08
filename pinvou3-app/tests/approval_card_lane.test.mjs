@@ -38,7 +38,7 @@ copyFileSync(path.join(root, 'src', 'shared', 'shell-tools.mjs'), path.join(temp
 copyFileSync(path.join(root, 'src', 'shared', 'path-utils.js'), path.join(temp, 'shared', 'path-utils.js'));
 
 try {
-  const { applyNativeChatEvent, createNativeLane } = await import(
+  const { applyNativeChatEvent, createNativeLane, replayNativePendingApprovals } = await import(
     `${pathToFileURL(path.join(temp, 'features', 'codex', 'code-native-lane.js')).href}?t=${Date.now()}`
   );
 
@@ -250,6 +250,106 @@ try {
     applyNativeChatEvent(control, 'chat:approval_required', replayEntry);
     const controlCard = control.items.find(item => item.type === 'approval');
     assert.equal(controlCard.cardState, 'active', '无终态介入的重放仍正常插卡');
+  }
+
+  // ── 评审 item 4：共享重放 helper（还原 + decide 失败对账单一实现）运行时 ──
+  // 缺陷时序：点击决策 → 后端 remove_fenced 先摘登记再进引擎往返 → 期间
+  // loadSession 重水合（hydrate 清空 items、快照落在摘除窗口内查无此卡）→
+  // 确定性拒绝把登记放回（该臂无广播）→ 卡后端可重试、UI 不可见，直到下次
+  // 重载。修复：decide 失败臂重跑与还原块同一 helper（幂等 + 终态代栅栏）。
+  {
+    const replayQueryEntry = {
+      approvalId: 'ap-reconcile',
+      toolName: 'write_file',
+      description: 'write src/main.rs',
+      input: { path: 'src/main.rs' },
+      intentSummary: null,
+      approvalKey: 'k',
+      approvalGroupingKey: 'g',
+      forcePrompt: false,
+    };
+    const fetchOf = entry => async () => [entry];
+
+    // 1) 决策失败 + 在途重载清卡 → 对账重放恰好回插一张 active 未决卡。
+    {
+      const lane = createNativeLane();
+      applyNativeChatEvent(lane, 'chat:approval_required', {
+        session_id: 's1', approval_id: 'ap-reconcile', tool_name: 'write_file',
+        description: 'd', input: null, intent_summary: null,
+        approval_key: 'k', approval_grouping_key: 'g', force_prompt: false,
+      });
+      // 模拟重载：hydrate 后快照查无此卡 → lane 无审批项。
+      lane.items = [];
+      const changed = await replayNativePendingApprovals({
+        lane, sessionId: 's1', fetchPendingApprovals: fetchOf(replayQueryEntry),
+      });
+      assert.equal(changed, true, '对账重放报告插卡（可视变化需 bump tick）');
+      const cards = lane.items.filter(item => item.type === 'approval');
+      assert.equal(cards.length, 1, '决策窗口内的重载清卡后，对账恰好回插一张卡');
+      assert.equal(cards[0].cardState, 'active', '回插卡是可重试的活卡');
+      assert.equal(cards[0].resolved, false, '回插卡未决（后端已 restore 登记）');
+      assert.equal(cards[0].approvalId, 'ap-reconcile');
+    }
+
+    // 2) 幂等臂：卡仍在场（无重载场景）→ 重放去重命中，无重复卡。
+    {
+      const lane = createNativeLane();
+      applyNativeChatEvent(lane, 'chat:approval_required', {
+        session_id: 's1', approval_id: 'ap-reconcile', tool_name: 'write_file',
+        description: 'd', input: null, intent_summary: null,
+        approval_key: 'k', approval_grouping_key: 'g', force_prompt: false,
+      });
+      const changed = await replayNativePendingApprovals({
+        lane, sessionId: 's1', fetchPendingApprovals: fetchOf(replayQueryEntry),
+      });
+      assert.equal(changed, false, '卡在场时重放是 no-op（无可视变化）');
+      assert.equal(lane.items.filter(item => item.type === 'approval').length, 1,
+        '重放不产生重复卡（approvalId 去重）');
+    }
+
+    // 3) 终态代栅栏臂：快照在途发生 turn 终态（代数推进）→ 整批作废不插卡
+    // （防终态后迟到快照把已消亡审批当活卡复活）。
+    {
+      const lane = createNativeLane();
+      const fenceBefore = lane.approvalReplayTerminalSeq || 0;
+      const changed = await replayNativePendingApprovals({
+        lane,
+        sessionId: 's1',
+        fetchPendingApprovals: async () => {
+          // fetch 在途：chat:done 推进终态代（chat:done 消费者语义）。
+          lane.approvalReplayTerminalSeq = (lane.approvalReplayTerminalSeq || 0) + 1;
+          return [replayQueryEntry];
+        },
+      });
+      assert.equal(changed, false, '终态代已推进的整批快照必须作废');
+      assert.equal(lane.items.filter(item => item.type === 'approval').length, 0,
+        '作废批次不得插回活卡');
+      assert.equal(lane.approvalReplayTerminalSeq, fenceBefore + 1);
+    }
+
+    // 4) 空登记臂（unknown 结果：后端已摘除登记且不回填）→ fetch 为空不插卡。
+    {
+      const lane = createNativeLane();
+      lane.items = [];
+      const changed = await replayNativePendingApprovals({
+        lane, sessionId: 's1', fetchPendingApprovals: async () => [],
+      });
+      assert.equal(changed, false, '空登记表不插卡（unknown 臂不得复活卡）');
+      assert.equal(lane.items.filter(item => item.type === 'approval').length, 0);
+    }
+
+    // 5) 调用方作废臂（loadSession 的请求序号守卫经 isStale 注入）：整批作废。
+    {
+      const lane = createNativeLane();
+      const changed = await replayNativePendingApprovals({
+        lane,
+        sessionId: 's1',
+        fetchPendingApprovals: fetchOf(replayQueryEntry),
+        isStale: () => true,
+      });
+      assert.equal(changed, false, '调用方判废（会话已切走）时不得消费快照');
+      assert.equal(lane.items.filter(item => item.type === 'approval').length, 0);
+    }
   }
 
   // ── reviewer P3：512 淘汰必须保住在途快照窗口内的墓碑（主车道运行时）──
@@ -954,10 +1054,13 @@ try {
   }
   assert.match(codexView, /invoke\('decide_approval', \{ sessionId: sid, approvalId, decision \}\)/,
     '原生车道决策 invoke 必须显式携带 sessionId');
-  assert.match(codexView, /invoke\('get_pending_approvals', \{ sessionId: id \}\)/,
-    'loadSession 原生分支必须还原挂起审批卡');
-  assert.match(codexView, /applyNativeChatEvent\(lane, 'chat:approval_required', \{[\s\S]{0,400}?approval_id: entry\.approvalId/,
-    '还原按「查询 camelCase → 事件 snake_case」重灌（与 live 事件同一去重键）');
+  assert.match(codexView, /invoke\('get_pending_approvals', \{ sessionId: target \}\)/,
+    'loadSession 原生分支必须还原挂起审批卡（经共享重放 helper 的 fetch 依赖）');
+  // 「查询 camelCase → 事件 snake_case」重灌自评审 item 4 起收敛到共享 helper
+  // （code-native-lane.js），还原与 decide 失败对账共用同一去重键实现。
+  const nativeLaneReplaySrc = read('src', 'features', 'codex', 'code-native-lane.js');
+  assert.match(nativeLaneReplaySrc, /applyNativeChatEvent\(lane, 'chat:approval_required', \{[\s\S]{0,400}?approval_id: entry\.approvalId/,
+    '还原按「查询 camelCase → 事件 snake_case」重灌（与 live 事件同一去重键，helper 内）');
   assert.match(codexView, /if \(name === 'chat:mode_changed' && sessionId === activeIdRef\.current\) \{[\s\S]{0,600}?refreshNativeControls\(sessionId\)/,
     'mode_changed 经 refreshNativeControls 权威刷新（请求序号 + 归属保护）');
   // reviewer P3：原生开关失败不再回滚捕获旧值——两次相反写入都失败时各自
@@ -1743,13 +1846,17 @@ try {
     assert.match(chatEvents, /if \(approvalSeqMap\.size > 512\) \{\s*\n\s*for \(const candidate of approvalSeqMap\.keys\(\)\) \{\s*\n\s*if \(state\.approvalReplayInFlight &&\s*\n\s*\(state\.approvalReplayInFlight\.get\(candidate\) \|\| 0\) > 0\) continue;/,
       '终态代帽逐出必须跳过在途回放窗口的 sid（与 web 车道同口径,撕裂快照不得借重臂 0 复活）');
     // native 车道同款栅栏（评审 P3 残留）：bump 在 codex chat:done 终态清扫处，
-    // 消费在 CodexAcpView.loadSession 的 get_pending_approvals 重放（该分支的
-    // sessionLoadRequestRef 只守会话切换，守不住同会话的 turn 终态）。
+    // 消费在共享重放 helper replayNativePendingApprovals（评审 item 4 起：
+    // loadSession 还原块与 decide 失败对账共用同一 helper，终态代栅栏随之
+    // 收敛到 helper 内——sessionLoadRequestRef 只守会话切换，守不住同会话
+    // 的 turn 终态）。
     const nativeLaneSrc = read('src', 'features', 'codex', 'code-native-lane.js');
     assert.match(nativeLaneSrc, /lane\.approvalReplayTerminalSeq = \(lane\.approvalReplayTerminalSeq \|\| 0\) \+ 1;/,
       'codex 车道 chat:done 终态清扫必须推进审批重放代栅栏（CodexAcpView 消费）');
-    assert.match(codexView, /const terminalFence = lane\.approvalReplayTerminalSeq \|\| 0;/,
-      'codex 车道重放必须在快照发出前捕获终态代栅栏');
+    assert.match(nativeLaneSrc, /export async function replayNativePendingApprovals\(\{ lane, sessionId, fetchPendingApprovals, isStale \}\)/,
+      'codex 车道重放必须收敛到共享 helper（还原与对账单一实现，防漂移成两份）');
+    assert.match(nativeLaneSrc, /const terminalFence = lane\.approvalReplayTerminalSeq \|\| 0;/,
+      'codex 车道重放必须在快照发出前捕获终态代栅栏（helper 内）');
     // round-10 补钉：decideNativeApproval 的同步防重入闩（submitting 置位于
     // await 之前 + finally 释放）与 resolved 拒入此前零测试——删掉守卫全套
     // 保持绿（同一提交帧双击会派发两条 decide_approval；终态卡重入会派发
@@ -1762,8 +1869,33 @@ try {
     // native 车道墓碑 512 帽此前同样无钉（主车道墓碑有 512 行为回归）。
     assert.match(nativeLaneSrc, /if \(lane\.approvalTombstones\.size > 512\) \{[\s\S]{0,200}?lane\.approvalTombstones\.delete\(oldest\);/,
       'native 车道墓碑必须有界（512 最旧逐出，与主车道同口径）');
-    assert.match(codexView, /\(lane\.approvalReplayTerminalSeq \|\| 0\) !== terminalFence\) pendingApprovals = null;/,
+    assert.match(nativeLaneSrc, /\(lane\.approvalReplayTerminalSeq \|\| 0\) !== terminalFence\) return false;/,
       'codex 车道终态代已推进时整批快照必须作废（迟到的登记表不得插回活卡）');
+    // 评审 item 4：还原与对账必须共用同一 helper（实现漂移成两份会让
+    // decide 失败对账各自演化）；CodexAcpView 两个消费面 + 主车道孪生。
+    const loadSessionSlice = codexView.slice(
+      codexView.indexOf('async function loadSession'),
+      codexView.indexOf('// After merging a snapshot'),
+    );
+    assert.ok(loadSessionSlice.includes('async function loadSession'), '切片必须命中 loadSession');
+    assert.match(loadSessionSlice, /await replayNativePendingApprovals\(\{\s*\n\s*lane,\s*\n\s*sessionId: id,\s*\n\s*fetchPendingApprovals: target => invoke\('get_pending_approvals', \{ sessionId: target \}\),[\s\S]{0,300}?isStale: \(\) => sessionLoadRequestRef\.current !== requestId,/,
+      'loadSession 还原块必须走共享重放 helper（自带终态代栅栏 + 幂等去重，load 请求序号守卫经 isStale 注入）');
+    const decideSlice = codexView.slice(
+      codexView.indexOf('async function decideNativeApproval'),
+      codexView.indexOf('function markNativeApprovalResolved'),
+    );
+    assert.ok(decideSlice.includes('async function decideNativeApproval'), '切片必须命中 decideNativeApproval');
+    assert.match(decideSlice, /catch \(err\) \{[\s\S]{0,2400}?await replayNativePendingApprovals\(\{\s*\n\s*lane: getNativeLane\(sid\),\s*\n\s*sessionId: sid,\s*\n\s*fetchPendingApprovals: target => invoke\('get_pending_approvals', \{ sessionId: target \}\),/,
+      'decideNativeApproval 失败臂必须对账重放（确定性拒绝还原登记无事件；在途重载清卡后卡回位）');
+    const interactionSrc = read('src', 'platform', 'tauri', 'bridge', 'interaction.js');
+    assert.match(interactionSrc, /if \(!settledDuringAwait && typeof replayPendingApprovals === "function"\) \{\s*\n\s*try \{ await replayPendingApprovals\(sid\); \} catch \{ \/\* best-effort reconcile \*\/ \}\s*\n\s*\}/,
+      '主车道 decideApproval 失败臂必须对账重放（sessions.js 现成原语；终态让位臂不重读）');
+    const sessionsSrc = read('src', 'platform', 'tauri', 'bridge', 'sessions.js');
+    assert.match(sessionsSrc, /\n\s*replayPendingApprovals,/,
+      'sessions 特征必须导出重放原语（interaction 集群复用单一实现）');
+    const bridgeMainSrc = read('src', 'platform', 'tauri', 'bridge.js');
+    assert.match(bridgeMainSrc, /replayPendingApprovals: sessionsFeature\.replayPendingApprovals,/,
+      '宿主必须把 sessions 的重放原语注入 interaction 集群（decide 失败对账）');
   }
 
   console.log('approval_card_lane: ok');
