@@ -215,80 +215,15 @@ pub async fn accept_plan(
             .session_roots(&session_id)
             .map_err(|error| format!("解析会话根失败: {error:#}"))?;
         checkpoint_ledger_root = Some(roots.ledger.clone());
-        let store_count = store.inner().clone();
-        let sid_count = session_id.clone();
-        let checkpoint_ledger = roots.ledger.clone();
-        let checkpoint_execution = roots.execution.clone();
-        let label = display_content.clone();
-        let snapshot = tauri::async_runtime::spawn_blocking(move || {
-            if !crate::features::code_checkpoints::execution_root_within_snapshot_budget(
-                &checkpoint_execution,
-                &checkpoint_ledger,
-            ) {
-                return Ok(None);
-            }
-            // turn 序号用底座 era 口径计数（count_user_turns /
-            // user_turn_prompt_indices；tool_result 不计入），
-            // 计数失败（会话加载失败等）登记 None，前端按顺序兜底对齐。会话 JSON
-            // 读取是阻塞 IO，与快照同驻 spawn_blocking。
-            // 已知残留（mixed vintage）：turn 序号在落账时按**当时**的计数口径
-            // 盖戳且不随加载重算——本 PR 之前落账的旧戳按单消息口径计数，此后
-            // 按 era 口径计数。含「用户粘贴的压缩摘要头」的 post-provenance
-            // 历史里旧戳比 era 位置低一档：目标点查不到快照时退化为「仅回退
-            // 对话」（conversationOnly），undo 计数对不上时 fail-closed 禁用——
-            // 失败方向安全，但该场景的重放/回退体验有损；根治是快照重算或序号
-            // 下发，见 fork.rs 模块文档的残留清单。
-            //
-            // 第三条失败臂（review r2，同一残留家族）：前端跳过粘贴头轮次、
-            // 后端 era 计数包含它 → 检索表 first-wins 会把「点按粘贴头之后的
-            // 轮次」解析到**粘贴头那轮的快照**——恢复的代码与对话内部一致
-            // （同一边界），但比点击点早一轮：被静默丢弃的那轮可能含助手文件
-            // 编辑。此臂不 fail-closed、也不报错，只能靠这份文字披露；根治同上
-            // （后端下发序号后三臂同时消失）。
-            let turn_number = store_count
-                .load(&sid_count)
-                .map(|session| {
-                    crate::features::code_checkpoints::count_user_turns(&session.messages) + 1
-                })
-                .ok();
-            crate::features::code_checkpoints::create_checkpoint(
-                &checkpoint_ledger,
-                &checkpoint_execution,
-                turn_number,
-                crate::features::code_checkpoints::CheckpointKind::Turn,
-                &label,
-            )
-            .map(Some)
-        })
+        created_snapshot_id = super::checkpoints::create_turn_checkpoint(
+            store.inner(),
+            &session_id,
+            roots.ledger,
+            roots.execution,
+            display_content.clone(),
+            "accept_plan",
+        )
         .await;
-        created_snapshot_id = match snapshot {
-            Ok(Ok(Some(meta))) => Some(meta.id),
-            Ok(Ok(None)) => {
-                log::info!(
-                    "[pinvou3][accept_plan] checkpoint skipped sid={session_id}: execution root over snapshot size budget or not fully readable (see earlier checkpoint estimate log)"
-                );
-                None
-            }
-            Ok(Err(error)) => {
-                // git alias 冲突：与 chat.rs 同款 error 级显式上报（评审 M1）。
-                if format!("{error:#}").contains("alias") {
-                    log::error!(
-                        "[pinvou3][accept_plan] checkpoint failed (git alias conflict, session has no rewind entries) sid={session_id}: {error:#}"
-                    );
-                } else {
-                    log::warn!(
-                        "[pinvou3][accept_plan] checkpoint failed sid={session_id}: {error:#}"
-                    );
-                }
-                None
-            }
-            Err(error) => {
-                log::warn!(
-                    "[pinvou3][accept_plan] checkpoint task failed sid={session_id}: {error}"
-                );
-                None
-            }
-        };
     }
     let plan_claim = match store.claim_pending_plan(&session_id, &plan_id) {
         Ok(claim) => claim,
@@ -333,17 +268,13 @@ pub async fn accept_plan(
         session_id.clone(),
         |messages| Some(messages.len()),
         false,
+        Some(reservation.generation()),
     )
     .await;
     // 预约 epoch 冻结在 reserve 时刻(reserve 在登记之前,见上方 reserve_turn
-    // 早退),紧跟登记绑定、不跨 await:未提交认领按同一 epoch 精确收口本条目,
+    // 早退),随登记在同一次加锁内绑定:未提交认领按同一 epoch 精确收口本条目,
     // 提交令牌也按同一 epoch 反向绑定(与 chat.rs / memory.rs 同一口径,
     // 2026-11-26 review 指控 3 二轮:接受计划的路径此前漏绑,收口只能落队尾)。
-    crate::features::assistant::timing::bind_turn_epoch(
-        &session_id,
-        &timing_turn_id,
-        reservation.generation(),
-    );
     if let Err(error) = pool
         .send_reserved_user_message(
             &session_id,
@@ -461,9 +392,10 @@ pub async fn set_super_permission(
 
 #[cfg(test)]
 mod accept_plan_timing_tests {
-    /// 接受计划的登记必须紧跟预约 epoch 绑定(2026-11-26 review 指控 3 二轮):
+    /// 接受计划的登记必须带上预约 epoch(2026-11-26 review 指控 3 二轮):
     /// 该路径此前漏绑,未提交认领与提交令牌都只能落队尾——并发登记窗口里
-    /// 队尾可能属于别的轮次。绑定必须位于登记之后、发送 await 之前。
+    /// 队尾可能属于别的轮次。epoch 随登记在同一次加锁内绑定,登记必须位于
+    /// 发送 await 之前。
     #[test]
     fn accept_plan_binds_the_reservation_epoch_right_after_registration() {
         let source = include_str!("interaction.rs");
@@ -486,14 +418,8 @@ mod accept_plan_timing_tests {
             .find("super::sessions::start_turn_anchored_async(")
             .expect("accept_plan must register through start_turn_anchored");
         let bind_at = counted[register_at..]
-            .find("crate::features::assistant::timing::bind_turn_epoch(")
-            .expect("accept_plan must bind the reservation epoch right after registering");
-        assert!(
-            counted[register_at + bind_at..]
-                .find("reservation.generation()")
-                .is_some(),
-            "the binding must carry the frozen reservation epoch"
-        );
+            .find("Some(reservation.generation())")
+            .expect("accept_plan must register with the frozen reservation epoch");
         // Both offsets absolute: the register call spans several lines (the
         // async variant awaits the blocking-pool transcript read), so a
         // relative comparison would degenerate.

@@ -195,23 +195,33 @@ pub async fn list_sessions(
     projects: State<'_, crate::features::projects::ProjectStore>,
 ) -> Result<Vec<SessionListItem>, String> {
     let mut metas = store.list().map_err(|e| format!("list_sessions: {e:#}"))?;
-    metas.retain(|m| {
-        matches!(store.session_kind(&m.id), Ok(SessionKind::Chat))
-            && !acp_pool.is_acp_metadata(m)
-            // Native code sessions (code_session binding) belong to the code list, not the chat sidebar
-            && !acp_pool.agents().is_code_session(&m.id)
-            && !store.is_hidden(&m.id)
-    });
     // Round-47 M11: the per-session projection is disk-bound work — a sidecar
     // cold read plus compose_workspace_roots' canonicalize walk per extra
     // root, per bound session, on the once-per-turn-end refresh cadence
     // (session:list_changed / chat:done). It rides the blocking lane like
     // create_session's durable work (round-40 M7 / the #695 convention)
     // instead of stalling async-runtime tasks.
+    //
+    // The retain runs inside that same lane: session_kind is no longer a pure
+    // in-memory verdict — it stats the session record on disk
+    // (features/sessions/store.rs, "local Session record is not a file"), so
+    // the filter costs one blocking stat per listed session. Leaving it ahead
+    // of the handoff put N stats on async-runtime workers, contradicting the
+    // convention stated directly above. Moving it changes only which thread
+    // runs it, never the verdict: an unknown or unreadable id still yields
+    // Err, which the matches!(.., Ok(SessionKind::Chat)) gate drops.
     let store = store.inner().clone();
+    let pool = acp_pool.inner().clone();
     let agents = acp_pool.agents().clone();
     let projects = projects.inner().clone();
     crate::features::codex_acp::on_blocking_labeled("list_sessions", move || {
+        metas.retain(|m| {
+            matches!(store.session_kind(&m.id), Ok(SessionKind::Chat))
+                && !pool.is_acp_metadata(m)
+                // Native code sessions (code_session binding) belong to the code list, not the chat sidebar
+                && !pool.agents().is_code_session(&m.id)
+                && !store.is_hidden(&m.id)
+        });
         Ok(metas
             .into_iter()
             .map(|metadata| {
@@ -518,10 +528,12 @@ pub(crate) fn start_turn_anchored(
     session_id: &str,
     message_index: impl FnOnce(&[deepseek_tui::models::Message]) -> Option<usize>,
     anchor_pending_replacement: bool,
+    epoch: Option<u64>,
 ) -> String {
     let message_index = read_message_index(store, session_id, message_index);
-    let turn_id = crate::features::assistant::timing::start_turn_with_pending_replacement(
+    let turn_id = crate::features::assistant::timing::start_turn_registered(
         session_id,
+        epoch,
         anchor_pending_replacement,
     );
     // 绑定紧跟登记、不跨 await:按 timing id 命中,读取接口拿到的 live 标记与
@@ -545,6 +557,7 @@ pub(crate) async fn start_turn_anchored_async<F>(
     session_id: String,
     message_index: F,
     anchor_pending_replacement: bool,
+    epoch: Option<u64>,
 ) -> String
 where
     F: Fn(&[deepseek_tui::models::Message]) -> Option<usize> + Send + 'static,
@@ -555,8 +568,9 @@ where
     })
     .await
     .unwrap_or(None);
-    let turn_id = crate::features::assistant::timing::start_turn_with_pending_replacement(
+    let turn_id = crate::features::assistant::timing::start_turn_registered(
         &session_id,
+        epoch,
         anchor_pending_replacement,
     );
     // 绑定紧跟登记、不跨 await(见同步版的同一口径)。
@@ -672,7 +686,8 @@ mod start_turn_anchored_tests {
             .metadata
             .id;
 
-        let turn_id = start_turn_anchored(&store, &sid, |messages| Some(messages.len()), false);
+        let turn_id =
+            start_turn_anchored(&store, &sid, |messages| Some(messages.len()), false, None);
         assert_eq!(
             timing::in_flight_turns(&sid),
             vec![InFlightTurn {
@@ -684,7 +699,7 @@ mod start_turn_anchored_tests {
         );
 
         let missing = "session-never-created-anchored";
-        let turn_id = start_turn_anchored(&store, missing, |_| Some(7), false);
+        let turn_id = start_turn_anchored(&store, missing, |_| Some(7), false, None);
         assert_eq!(
             timing::in_flight_turns(missing),
             vec![InFlightTurn {
@@ -695,7 +710,7 @@ mod start_turn_anchored_tests {
             "an unreadable transcript must neither block the send nor invent an anchor"
         );
 
-        let turn_id = start_turn_anchored(&store, &sid, |_| None, false);
+        let turn_id = start_turn_anchored(&store, &sid, |_| None, false, None);
         assert_eq!(
             timing::in_flight_turns(&sid).last(),
             Some(&InFlightTurn {

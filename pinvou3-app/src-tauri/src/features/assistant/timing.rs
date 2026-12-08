@@ -205,7 +205,7 @@ pub struct TurnUsage {
 }
 
 pub fn start_turn(session_id: &str) -> String {
-    start_turn_with_pending_replacement(session_id, false)
+    start_turn_registered(session_id, None, false)
 }
 
 /// 编辑重发通道的登记入口:注册条目在 `user_start` 行落盘前就带上待替换标志。
@@ -218,10 +218,27 @@ pub fn start_turn_with_pending_replacement(
     session_id: &str,
     anchor_pending_replacement: bool,
 ) -> String {
+    start_turn_registered(session_id, None, anchor_pending_replacement)
+}
+
+/// 登记一轮，并可在**同一次加锁**内带上预约 epoch。
+///
+/// 此前登记与 `bind_turn_epoch` 是两次加锁，中间存在一个窗口：条目已存在却
+/// 没有任何身份。未提交认领落在这个窗口里时，无法区分「自己刚登记的条目」与
+/// 「另一条通道的未绑定条目」（计划执行的条目从不绑 epoch），epoch 未命中臂
+/// 只能二选一：要么摘走别人的条目把它记成本次的终态，要么把自己的条目留成
+/// 死登记。登记即绑定消除了这个歧义——属于预约轮次的条目从存在那一刻起就
+/// 可按 epoch 精确认领，未绑定的条目必然属于不绑 epoch 的通道。
+pub fn start_turn_registered(
+    session_id: &str,
+    epoch: Option<u64>,
+    anchor_pending_replacement: bool,
+) -> String {
     let turn_id = new_turn_id(session_id);
     if let Ok(mut map) = active_turns().lock() {
         let mut entry = ActiveTurnTiming::new(turn_id.clone());
         entry.anchor_pending_replacement = anchor_pending_replacement;
+        entry.epoch = epoch;
         map.entry(session_id.to_string())
             .or_default()
             .push_back(entry);
@@ -324,6 +341,10 @@ pub fn bind_turn_message_index(session_id: &str, turn_id: &str, message_index: u
 /// session queue tail, which mis-claims a turn registered after the cancelled
 /// one (2026-11-26 review 指控 3). Same by-timing-id lookup contract as
 /// `bind_turn_message_index`.
+///
+/// 发送路径已改为在登记时原子绑定（[`start_turn_registered`]），不再走这
+/// 两步；本函数保留给登记之后才得知 epoch 的条目，timing 自身的用例也用它
+/// 构造「先登记、后绑定」的对照形状。
 pub fn bind_turn_epoch(session_id: &str, turn_id: &str, epoch: u64) -> bool {
     active_turns()
         .lock()
@@ -625,14 +646,23 @@ fn finish_turn_internal(
 /// TurnComplete 原样回传——未开始的拒绝没有 TurnStarted 回声,提交令牌是
 /// 该终态唯一的所有权信号,弃用它退回按队尾选择会把拒绝记到另一条登记上,
 /// 2026-11-27 review 指控 6),未提交认领按发送方预约的 epoch
-/// (`bind_turn_epoch`)。明确的身份(提交令牌 / epoch)**未
-/// 命中时保留带着身份的登记**——队尾携带任何绑定(epoch/提交令牌)
-/// 都证明它属于别的轮次,把明确的异轮终态兜底到它上面就是把终态记错条目
-/// (2026-11-26 review 指控 3 二轮)。完全未绑定的队尾不在此列:发送路径
-/// 登记后同步绑定、不跨 await,认领不可能插进那个窗口,它只能是本次认领
-/// 自己的目标——也是它唯一的收口机会(取消认领的时序:发送方 future 丢弃
-/// 后没有别人替它收口)。全部身份都拿不到(会话级收口,无任何信号)才
-/// 回退队尾。各形态都只摘除认领到的那一条,不清空整个队列。
+/// (`bind_turn_epoch`)。
+///
+/// **契约(round-4 m-22/F1 的身份未命中修订)**:明确的身份(提交令牌 /
+/// epoch)未命中时**不摘任何条目**——包括完全未绑定的队尾。此前未命中会
+/// 摘走「完全未绑定的队尾」,理由是「发送路径登记后同步绑定、不跨 await,
+/// 认领插不进那个窗口」;该前提对定时通道不成立:计划执行的条目从不绑
+/// epoch(`start_turn` 到 `send_scheduled_message` 绑令牌之间隔着 engine
+/// spawn),同会话的交互轮在登记前被取消时,`finish_turn_by_epoch` 未命中
+/// 就会摘走定时轮的条目写成 `send_error`,其真实 `TurnComplete` 终态与
+/// usage 被静默丢弃。未命中的登记留给它自己的收口路径(引擎终态按提交
+/// 令牌、发送失败按 id、取消认领按 epoch)。
+///
+/// 身份缺位的两臂保持原状:会话级收口(`finish_turn_with_observation`,无
+/// 任何信号)无条件弹队尾;事件终态(`finish_turn_by_event` 在自主轮次上
+/// 令牌为 None)只摘完全未绑定的队尾——绑定过的队尾一定属于别的轮次,摘掉
+/// 会把自主轮的终态记到用户轮登记上。各形态都只摘除认领到的那一条,不清空
+/// 整个队列。
 ///
 /// 刻意不做幽灵回收:认领点之前的未绑定条目可能是「等 gate 的合法新登记」
 /// (编辑重发在登记后才取 turn gate),扫掉会把活登记变成无终态孤儿。每个
@@ -643,13 +673,12 @@ fn claim_turn_tail(
     session_id: &str,
     submission_id: Option<&str>,
     epoch: Option<u64>,
-    // round-4 m-22/F1：true 时即便完全没有身份信号也只允许摘「完全未绑定」
-    // 的队尾。事件终态(finish_turn_by_event)在自主轮次上令牌为 None,但那
-    // 不等于会话级收口——它自己的登记就是未绑定的,绑定了 epoch/令牌的队尾
-    // 一定属于别的轮次,摘掉会把自主轮的终态记到用户轮登记上(指控 3 的
-    // 文档承诺只对显式身份未命中的臂生效,身份缺位的臂此前绕过了它)。
-    // 仅会话级收口(finish_turn_with_observation,无任何信号的兜底路径)
-    // 保留无条件队尾。
+    // round-4 m-22/F1：身份缺位时,true 只允许摘「完全未绑定的队尾」。事件
+    // 终态(finish_turn_by_event)在自主轮次上令牌为 None,但那不等于会话级
+    // 收口——它自己的登记就是未绑定的,绑定了 epoch/令牌的队尾一定属于别的
+    // 轮次,摘掉会把自主轮的终态记到用户轮登记上。仅会话级收口
+    // (finish_turn_with_observation,无任何信号的兜底路径)保留无条件队尾。
+    // 明确身份未命中的臂不看这个开关:它一律不摘(见函数级注释)。
     unbound_tail_only: bool,
 ) -> Option<ActiveTurnTiming> {
     active_turns().lock().ok().and_then(|mut map| {
@@ -663,18 +692,26 @@ fn claim_turn_tail(
             .or_else(|| {
                 epoch.and_then(|epoch| queue.iter().rposition(|turn| turn.epoch == Some(epoch)))
             });
-        let index = explicit.or_else(|| {
-            if submission_id.is_none() && epoch.is_none() && !unbound_tail_only {
-                return queue.len().checked_sub(1);
+        let index = match explicit {
+            // 明确身份命中:只摘自己那一条。
+            Some(index) => index,
+            // 明确身份未命中:不摘任何条目,未绑定的队尾也不摘——它可能属于
+            // 另一个通道(定时轮从不绑 epoch),摘走就是把别人的条目记成
+            // 本次的终态(见函数级注释)。
+            None if submission_id.is_some() || epoch.is_some() => return None,
+            // 身份缺位:会话级收口无条件弹队尾;事件终态只摘完全未绑定的队尾
+            // (绑定过的队尾可证明属于别的轮次,留给其自身收口路径)。
+            None => {
+                let tail = queue.len().checked_sub(1)?;
+                if unbound_tail_only {
+                    let entry = &queue[tail];
+                    if entry.epoch.is_some() || entry.submission_id.is_some() {
+                        return None;
+                    }
+                }
+                tail
             }
-            // 明确身份未命中(或 unbound_tail_only):队尾若自带任何身份绑定,
-            // 可证明属于别的轮次,保留给其自身收口路径;完全未绑定的队尾是
-            // 本次认领唯一可能的目标,也是它唯一的收口机会(见函数级注释)。
-            queue.len().checked_sub(1).filter(|index| {
-                let tail = &queue[*index];
-                tail.epoch.is_none() && tail.submission_id.is_none()
-            })
-        })?;
+        };
         let claimed = queue.remove(index);
         if queue.is_empty() {
             map.remove(session_id);
@@ -687,8 +724,9 @@ fn claim_turn_tail(
 ///
 /// TurnComplete 原样回传提交令牌:按令牌命中 submit 时绑定
 /// (`bind_turn_submission_for_epoch`)的登记,弃用令牌退回按队尾选择会把
-/// 拒绝落到另一条登记上。令牌未命中时保留 `claim_turn_tail` 的既有守卫
-/// (携带身份的队尾让给其自身收口路径,完全未绑定的队尾照常收走)。
+/// 拒绝落到另一条登记上。令牌未命中时**不摘任何条目**(见
+/// `claim_turn_tail` 的契约修订):未绑定的队尾可能属于另一个通道,摘走就是
+/// 把别人的条目记成本次的终态。
 /// 自主轮次(令牌 None)同理按 `unbound_tail_only=true` 只摘完全未绑定的
 /// 队尾——事件终态不是会话级收口,绑定过的队尾属于别的轮次,不得被无信号
 /// 的终态顺路收走(round-4 m-22/F1);自主轮自己的登记从不绑定,仍由此收口。
@@ -721,10 +759,11 @@ pub fn finish_turn_by_event(
 ///
 /// `claim_unsubmitted_terminal_for_epoch` 已按 epoch 原子认领生命周期;timing
 /// 侧的条目在登记后由发送方绑定同一 epoch(`bind_turn_epoch`),这里按 epoch
-/// 命中即只收那一轮。epoch 没有对应条目(认领早于登记)或命中条目绑定的是
-/// 另一轮的 epoch 时,携带绑定的队尾登记保留给其自身收口路径;完全未绑定
-/// 的队尾是本次认领唯一可能的收口对象,照常收走(2026-11-26 review 指控 3
-/// 二轮)。
+/// 命中即只收那一轮。epoch 没有对应条目(认领早于登记)时**不摘任何条目**
+/// (2026-11-26 review 指控 3 二轮 + round-4 m-22/F1 修订):未绑定的队尾
+/// 可能属于从不绑 epoch 的定时通道,摘走会把定时轮条目写成 `send_error`,
+/// 其真实终态与 usage 被静默丢弃。发送方随后的失败分支按 timing id 落同款
+/// 终态,定时轮由自己的引擎终态按提交令牌收口。
 pub fn finish_turn_by_epoch(session_id: &str, epoch: u64, status: &str, error: Option<&str>) {
     let active_turn = claim_turn_tail(session_id, None, Some(epoch), true);
     let Some(active_turn) = active_turn else {
@@ -1113,32 +1152,66 @@ pub fn read_timeline(session_id: &str) -> std::io::Result<Vec<TimelineEvent>> {
     Ok(events)
 }
 
-/// 携带指定预约 epoch 的在飞条目的 timing id(按「有效预约」选 live 行用)。
+/// 「有效预约」在读取面的三态解析结果。
 ///
 /// 迟登记遮蔽(2026-11-27 review 指控 6):普通取消后再次发送,已作废的旧
 /// 请求可能迟于新轮登记——它的注册条目排在队列后段、行也更晚,按「最后一条
 /// 开行」选 live 会让无预约的迟登记遮住仍在飞的有效轮。会话当前预约 epoch
-/// (EnginePool 的 turn generation)命中的条目才是有效轮,读取面先经本函数
-/// 解析它的 timing id,再交 `mark_live_open_turn` 优先标记。
-pub fn preferred_live_turn_id(session_id: &str, epoch: Option<u64>) -> Option<String> {
-    let epoch = epoch?;
-    active_turns()
-        .lock()
-        .ok()?
-        .get(session_id)?
-        .iter()
-        .rev()
-        .find(|turn| turn.epoch == Some(epoch))
-        .map(|turn| turn.turn_id.clone())
+/// (EnginePool 的 turn generation)命中的条目才是有效轮。
+///
+/// **语义变化(round-4 m-22/F2 的接线修复)**:此前读取面用 `Option<String>`
+/// 表达解析结果,生产接线 `preferred_epoch.and_then(..)` 把「有有效预约、但
+/// 注册表里没有携带该 epoch 的条目」塌缩成 `None`,`mark_live_open_turn` 随即
+/// 回落「最后一条开启行」——正是 preferred 机制要击败的遮蔽规则,而那条
+/// round-4 断言钉的入参组合生产路径根本产生不了。本枚举把三态钉在类型上:
+/// 调用方无法再把「预约存在但未解析到条目」与「没有预约」混为一谈。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PreferredLiveTurn {
+    /// 调用方没有有效预约 epoch(自主轮次、池查询失败、计划执行等无预约
+    /// 发送):回落既有「最后一条开启行」规则。
+    Unrequested,
+    /// 有效预约命中一条注册条目:只标它。
+    Resolved(String),
+    /// 有效预约存在,但注册表里没有携带该 epoch 的条目(发送方登记与
+    /// `bind_turn_epoch` 之间的微窗口、该轮已被收口、或锁中毒):
+    /// **不得**回落「最后一条开启行」——本次读取不标任何行,等下一次读取
+    /// 条目就位后自然命中。
+    Unresolved,
+}
+
+/// 把会话当前预约 epoch 解析成读取面的三态 preferred(见 `PreferredLiveTurn`)。
+pub fn preferred_live_turn(session_id: &str, epoch: Option<u64>) -> PreferredLiveTurn {
+    let Some(epoch) = epoch else {
+        return PreferredLiveTurn::Unrequested;
+    };
+    // 锁中毒 / 会话无注册条目都属于「预约存在但解析不到条目」:宁可本次不标
+    // live,也不回落遮蔽规则。
+    let Ok(map) = active_turns().lock() else {
+        return PreferredLiveTurn::Unresolved;
+    };
+    let Some(queue) = map.get(session_id) else {
+        return PreferredLiveTurn::Unresolved;
+    };
+    match queue.iter().rev().find(|turn| turn.epoch == Some(epoch)) {
+        Some(turn) => PreferredLiveTurn::Resolved(turn.turn_id.clone()),
+        None => PreferredLiveTurn::Unresolved,
+    }
 }
 
 /// 给「仍在飞」的未闭合轮次打 live 标记:找到没有 assistant_done 配对的
 /// user_start,置 `live = true` 并带出该轮的 `message_index` 锚点;其余事件
 /// 不动。
 ///
-/// 选择规则:`preferred_turn_id` 命中一条无终态开行时优先标记它(有效预约
-/// 的轮次——迟登记的作废条目不得遮住仍在飞的轮,2026-11-27 review 指控 6);
-/// 未命中(自主轮次等无预约在飞)回退既有规则——最后一条无终态开行。
+/// 选择规则(`preferred` 三态,见 `PreferredLiveTurn`):
+///
+/// - `Resolved(id)`:只标该 id 的无终态开行(有效预约的轮次——迟登记的
+///   作废条目不得遮住仍在飞的轮,2026-11-27 review 指控 6);该行尚未落盘
+///   或已闭合时本次不标任何行。
+/// - `Unresolved`(有效预约存在、但注册表里没有携带该 epoch 的条目):
+///   **不标任何行**,绝不回落「最后一条开启行」——那正是 preferred 机制要
+///   击败的遮蔽规则,会把已作废的迟到登记标成 live(round-4 m-22/F2)。
+/// - `Unrequested`(自主轮次、池查询失败、计划执行等无预约发送):回退既有
+///   规则——最后一条无终态开行。
 ///
 /// `in_flight` 是注册表快照(`in_flight_turns` 的输出)。只标记 timing id
 /// 在快照里的那一条 —— 无终态且 turn 不活跃的记录是进程崩溃留下的孤儿,
@@ -1149,7 +1222,7 @@ pub fn preferred_live_turn_id(session_id: &str, epoch: Option<u64>) -> Option<St
 pub fn mark_live_open_turn(
     events: &mut [TimelineEvent],
     in_flight: &[InFlightTurn],
-    preferred_turn_id: Option<&str>,
+    preferred: &PreferredLiveTurn,
 ) {
     let closed: HashSet<&str> = events
         .iter()
@@ -1163,13 +1236,15 @@ pub fn mark_live_open_turn(
                 && !closed.contains(event.turn_id.as_str())
         })
     };
-    // 指控 6 的首选语义(round-4 m-22/F2)：preferred 命中即只标它；未命中
-    // (登记先于 user_start 落盘的微窗口，或该行写失败)不得回退「最后一条
-    // 开启行」——那正是 preferred 机制要击败的遮蔽规则，会把已作废的迟到
-    // 登记标成 live。preferred 缺席(None)的调用方保留旧回退。
-    let index = match preferred_turn_id {
-        Some(turn_id) => open_index_by_turn_id(turn_id),
-        None => events.iter().rposition(|event| {
+    // 指控 6 的首选语义(round-4 m-22/F2)：preferred 命中即只标它；预约存在
+    // 但未解析到条目(登记先于 user_start 落盘的微窗口、该行写失败、或条目
+    // 尚未绑定 epoch)不得回退「最后一条开启行」——那正是 preferred 机制要
+    // 击败的遮蔽规则，会把已作废的迟到登记标成 live。只有完全没有预约
+    // (Unrequested)的调用方保留旧回退。
+    let index = match preferred {
+        PreferredLiveTurn::Resolved(turn_id) => open_index_by_turn_id(turn_id),
+        PreferredLiveTurn::Unresolved => None,
+        PreferredLiveTurn::Unrequested => events.iter().rposition(|event| {
             event.event == "user_start" && !closed.contains(event.turn_id.as_str())
         }),
     };
@@ -2716,7 +2791,7 @@ mod tests {
             sample_event("t1", "user_start", 300),
             sample_event("t1", "assistant_done", 400),
         ];
-        mark_live_open_turn(&mut events, &t1, None);
+        mark_live_open_turn(&mut events, &t1, &PreferredLiveTurn::Unrequested);
         assert!(
             events.iter().all(|event| !event.live),
             "fully paired turns must stay unflagged"
@@ -2731,7 +2806,7 @@ mod tests {
             sample_event("t0", "assistant_done", 200),
             sample_event("t1", "user_start", 300),
         ];
-        mark_live_open_turn(&mut events, &t1, None);
+        mark_live_open_turn(&mut events, &t1, &PreferredLiveTurn::Unrequested);
         assert!(events[2].live, "the open turn must be flagged");
         assert_eq!(
             events[2].message_index,
@@ -2748,13 +2823,17 @@ mod tests {
             sample_event("orphan", "user_start", 50),
             sample_event("t1", "user_start", 300),
         ];
-        mark_live_open_turn(&mut events, &t1, None);
+        mark_live_open_turn(&mut events, &t1, &PreferredLiveTurn::Unrequested);
         assert!(!events[0].live, "older open turns must stay unflagged");
         assert!(events[1].live);
 
         // 发送方没有绑定下标:仍然打 live 标记,锚点省略(前端退回位置配对)。
         let mut events = vec![sample_event("t1", "user_start", 300)];
-        mark_live_open_turn(&mut events, &[in_flight("t1", None)], None);
+        mark_live_open_turn(
+            &mut events,
+            &[in_flight("t1", None)],
+            &PreferredLiveTurn::Unrequested,
+        );
         assert!(events[0].live);
         assert_eq!(events[0].message_index, None);
 
@@ -2763,7 +2842,7 @@ mod tests {
             sample_event("t0", "user_start", 100),
             sample_event("t1", "user_start", 300),
         ];
-        mark_live_open_turn(&mut events, &[], None);
+        mark_live_open_turn(&mut events, &[], &PreferredLiveTurn::Unrequested);
         assert!(
             events
                 .iter()
@@ -2777,7 +2856,7 @@ mod tests {
             sample_event("t0", "user_start", 100),
             sample_event("t9", "user_start", 300),
         ];
-        mark_live_open_turn(&mut events, &t1, None);
+        mark_live_open_turn(&mut events, &t1, &PreferredLiveTurn::Unrequested);
         assert!(
             events
                 .iter()
@@ -2786,36 +2865,70 @@ mod tests {
         );
 
         let mut events: Vec<TimelineEvent> = Vec::new();
-        mark_live_open_turn(&mut events, &t1, None);
+        mark_live_open_turn(&mut events, &t1, &PreferredLiveTurn::Unrequested);
         assert!(events.is_empty(), "empty timeline must stay empty");
     }
 
-    /// round-4 m-22/F2：preferred 命中失败(registry-before-row 微窗口或该行
-    /// 写盘失败)时不得回退「最后一条开启行」——那正是 preferred 机制要击败
-    /// 的遮蔽规则，取消后立刻重发的场景会把已作废的迟到登记标成 live。
-    /// preferred 缺席(None)的旧调用方仍走回退。
+    /// round-4 m-22/F2(接线修复后的生产可达形状):preferred 解析结果是三态
+    /// (`PreferredLiveTurn`),不再是会被 `and_then` 塌缩的 `Option`。
+    ///
+    /// - `Resolved` 命中 → 只标命中行;
+    /// - `Resolved` 未命中(该轮 user_start 行尚未落盘 / 写盘失败)→ 什么都不标;
+    /// - `Unresolved`(生产可达:会话有有效预约 epoch,但注册表里没有携带该
+    ///   epoch 的条目)→ **不得**回落「最后一条开启行」——那正是 preferred
+    ///   机制要击败的遮蔽规则,取消后立刻重发会把已作废的迟到登记标成 live;
+    /// - `Unrequested`(自主轮次 / 池查询失败 / 计划执行)→ 保留旧回退。
     #[test]
     fn mark_live_open_turn_preferred_miss_does_not_fall_back_to_last_open_row() {
-        // preferred 的 user_start 行尚未落盘，只有上一条作废开启行在场：
+        // Resolved 但该轮的行尚未落盘，只有上一条作废开启行在场：
         // 什么都不标（等下一次读取，行落盘后自然命中 preferred）。
         let mut events = vec![sample_event("t0", "user_start", 100)];
-        mark_live_open_turn(&mut events, &[in_flight("t1", Some(7))], Some("t1"));
+        mark_live_open_turn(
+            &mut events,
+            &[in_flight("t1", Some(7))],
+            &PreferredLiveTurn::Resolved("t1".to_string()),
+        );
         assert!(
             events.iter().all(|event| !event.live),
             "a preferred miss must not shadow onto the stale open row"
         );
 
-        // 对照：preferred 缺席时旧行为保留——最后一条开启行被标。
+        // 生产可达的未命中：预约存在、注册表里没有携带该 epoch 的条目（发送方
+        // 登记与 bind_turn_epoch 之间的微窗口，或该轮已被收口）。此前生产接线
+        // 把这一态塌缩成 None 并回落遮蔽规则——作废的迟到登记会被标成 live。
         let mut events = vec![sample_event("t0", "user_start", 100)];
-        mark_live_open_turn(&mut events, &[in_flight("t0", Some(5))], None);
-        assert!(events[0].live, "None preferred keeps the legacy fallback");
+        mark_live_open_turn(
+            &mut events,
+            &[in_flight("t0", Some(5))],
+            &PreferredLiveTurn::Unresolved,
+        );
+        assert!(
+            events.iter().all(|event| !event.live),
+            "an unresolved reservation must not fall back to the last open row"
+        );
 
-        // preferred 命中:行为不变——只标命中行。
+        // 对照：完全没有预约(Unrequested)时旧行为保留——最后一条开启行被标。
+        let mut events = vec![sample_event("t0", "user_start", 100)];
+        mark_live_open_turn(
+            &mut events,
+            &[in_flight("t0", Some(5))],
+            &PreferredLiveTurn::Unrequested,
+        );
+        assert!(
+            events[0].live,
+            "an unrequested preferred keeps the legacy fallback"
+        );
+
+        // Resolved 命中:行为不变——只标命中行。
         let mut events = vec![
             sample_event("t0", "user_start", 100),
             sample_event("t1", "user_start", 300),
         ];
-        mark_live_open_turn(&mut events, &[in_flight("t1", Some(7))], Some("t1"));
+        mark_live_open_turn(
+            &mut events,
+            &[in_flight("t1", Some(7))],
+            &PreferredLiveTurn::Resolved("t1".to_string()),
+        );
         assert!(!events[0].live && events[1].live);
     }
 
@@ -2890,7 +3003,11 @@ mod tests {
             !events[0].live,
             "read_timeline itself must stay transport-neutral"
         );
-        mark_live_open_turn(&mut events, &in_flight_turns(sid), None);
+        mark_live_open_turn(
+            &mut events,
+            &in_flight_turns(sid),
+            &PreferredLiveTurn::Unrequested,
+        );
         let wire = serde_json::to_value(&events[0]).unwrap();
         assert_eq!(wire["live"], json!(true));
         assert_eq!(wire["message_index"], json!(3));
@@ -3212,6 +3329,53 @@ mod tests {
         let _ = std::fs::remove_dir_all(tmp);
     }
 
+    /// 登记即绑定:预约轮次的条目从存在那一刻起就带着 epoch,未提交认领按同一
+    /// epoch 精确收口,不需要第二次加锁去补绑。登记与补绑分两步时,中间窗口里
+    /// 条目没有任何身份,epoch 未命中臂无法区分「自己刚登记的条目」与「另一条
+    /// 通道的未绑定条目」(计划执行从不绑 epoch),只能要么错摘要么留死登记。
+    #[test]
+    fn registration_carries_the_reservation_epoch_atomically() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let tmp = std::env::temp_dir().join(format!(
+            "pinvou3-timing-registered-epoch-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        // SAFETY: ENV_LOCK serializes process environment changes in tests.
+        unsafe { std::env::set_var("PINVOU3_HOME", &tmp) };
+
+        let sid = "session-registered-epoch";
+        let reserved = start_turn_registered(sid, Some(7), false);
+        // 另一条通道的未绑定条目排在它后面(计划执行的登记形状)。
+        let unbound = start_turn(sid);
+
+        finish_turn_by_epoch(sid, 7, "send_error", None);
+        assert!(
+            has_active_turn(sid),
+            "an unbound entry must survive an epoch claim"
+        );
+        let timeline = read_timeline(sid).unwrap();
+        let done: Vec<_> = timeline
+            .iter()
+            .filter(|e| e.event == "assistant_done")
+            .collect();
+        assert_eq!(done.len(), 1);
+        assert_eq!(
+            done[0].turn_id, reserved,
+            "the epoch claim finishes only the turn it registered"
+        );
+        assert_eq!(done[0].status.as_deref(), Some("send_error"));
+
+        // 未绑定的条目留给它自己的收口路径。
+        finish_turn_by_id(sid, &unbound, "Completed", None);
+        assert!(!has_active_turn(sid));
+
+        clear_session(sid);
+        let _ = std::fs::remove_dir_all(tmp);
+    }
+
     /// round-4 m-22/F1：令牌缺位的事件终态(自主轮次)只允许摘完全未绑定的
     /// 队尾。此前身份缺位臂无条件弹队尾——自启动轮的 TurnComplete 会把
     /// 用户轮的绑定登记当成自己的终态收掉：用户轮丢 assistant_done/usage，
@@ -3274,11 +3438,16 @@ mod tests {
         let _ = std::fs::remove_dir_all(tmp);
     }
 
-    /// epoch 未命中时:带身份绑定的队尾登记保留(它可证明属于别的轮次,
-    /// 其自身收口路径照常工作);完全未绑定的队尾是认领唯一可能的收口对象,
-    /// 照常收走——发送路径登记后同步绑定,认领插不进那个窗口。
+    /// 明确身份(epoch / 提交令牌)未命中时**不摘任何条目**——包括完全未绑定
+    /// 的队尾(round-4 m-22/F1 的契约修订)。
+    ///
+    /// 定时通道的条目从不绑 epoch(`start_turn` 到 `send_scheduled_message`
+    /// 绑令牌之间隔着 engine spawn);同会话的交互轮在登记前被取消时,此前
+    /// 「未命中即摘未绑定队尾」会把定时轮的条目摘走写成 `send_error`,其真实
+    /// `TurnComplete` 终态与 usage 被静默丢弃。未命中的登记留给自己的收口
+    /// 路径(引擎终态按提交令牌、发送失败按 id、取消认领按 epoch)。
     #[test]
-    fn epoch_claim_miss_keeps_identified_tail_releases_unbound_tail() {
+    fn epoch_claim_miss_claims_nothing_and_spares_the_unbound_tail() {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let tmp = std::env::temp_dir().join(format!(
             "pinvou3-timing-epoch-fallback-{}",
@@ -3319,10 +3488,32 @@ mod tests {
         assert_eq!(done.len(), 1);
         assert_eq!(done[0].turn_id, newer);
 
-        // 对照:完全未绑定的队尾(登记后、同步绑定之前的形状)仍由这次
-        // 认领收走——它是唯一的收口机会。
+        // 未绑定的队尾同样不得被异轮认领摘走:它可能是从不绑 epoch 的定时轮
+        // 登记,摘走就是把别人的条目记成 send_error。
         let unbound = start_turn(sid);
+        assert!(bind_turn_submission_id(sid, &unbound, "sub-scheduled"));
         finish_turn_by_epoch(sid, 9, "send_error", None);
+        assert!(
+            has_active_turn(sid),
+            "an identity miss must not claim an unbound tail entry either"
+        );
+        let timeline = read_timeline(sid).unwrap();
+        let done: Vec<_> = timeline
+            .iter()
+            .filter(|e| e.event == "assistant_done")
+            .collect();
+        assert_eq!(done.len(), 1, "no terminal may land on a foreign entry");
+        // 它自己的令牌仍能精确收口,真实终态与 usage 不再被静默丢弃。
+        finish_turn_by_event(
+            sid,
+            Some("sub-scheduled"),
+            "Completed",
+            None,
+            Some(TurnUsage {
+                input_tokens: 5,
+                ..Default::default()
+            }),
+        );
         assert!(!has_active_turn(sid));
         let timeline = read_timeline(sid).unwrap();
         let done: Vec<_> = timeline
@@ -3331,6 +3522,7 @@ mod tests {
             .collect();
         assert_eq!(done.len(), 2);
         assert_eq!(done[1].turn_id, unbound);
+        assert_eq!(done[1].status.as_deref(), Some("Completed"));
 
         clear_session(sid);
         let _ = std::fs::remove_dir_all(tmp);
@@ -3493,7 +3685,7 @@ mod tests {
             }]
         );
         let mut events = read_timeline(sid).unwrap();
-        mark_live_open_turn(&mut events, &in_flight, None);
+        mark_live_open_turn(&mut events, &in_flight, &PreferredLiveTurn::Unrequested);
         assert!(events[0].live);
         assert!(
             events[0].anchor_pending_replacement,
@@ -3546,7 +3738,11 @@ mod tests {
             "the registry entry carries the flag the moment the row is readable"
         );
         let mut events = read_timeline(sid).unwrap();
-        mark_live_open_turn(&mut events, &in_flight_turns(sid), None);
+        mark_live_open_turn(
+            &mut events,
+            &in_flight_turns(sid),
+            &PreferredLiveTurn::Unrequested,
+        );
         assert!(
             events
                 .last()
@@ -3627,18 +3823,20 @@ mod tests {
         let voided = start_turn(sid);
         assert!(bind_turn_epoch(sid, &voided, 3));
 
+        let preferred = preferred_live_turn(sid, Some(7));
         assert_eq!(
-            preferred_live_turn_id(sid, Some(7)).as_deref(),
-            Some(working.as_str()),
+            preferred,
+            PreferredLiveTurn::Resolved(working.clone()),
             "the current reservation resolves to the working turn"
+        );
+        assert_eq!(
+            preferred_live_turn(sid, None),
+            PreferredLiveTurn::Unrequested,
+            "no reservation means the legacy rule keeps applying"
         );
 
         let mut events = read_timeline(sid).unwrap();
-        mark_live_open_turn(
-            &mut events,
-            &in_flight_turns(sid),
-            preferred_live_turn_id(sid, Some(7)).as_deref(),
-        );
+        mark_live_open_turn(&mut events, &in_flight_turns(sid), &preferred);
         let flagged: Vec<&str> = events
             .iter()
             .filter(|event| event.live)
@@ -3650,9 +3848,25 @@ mod tests {
             "the working turn keeps the live flag; the late void entry does not shadow it"
         );
 
+        // 生产可达的未命中:会话有有效预约,但注册表里没有携带该 epoch 的条目
+        // (发送方登记与 bind_turn_epoch 之间的微窗口,或该轮已被收口)。读取面
+        // 不标任何行——不得回落「最后一条开行」把作废的迟到登记标成 live。
+        let unresolved = preferred_live_turn(sid, Some(99));
+        assert_eq!(unresolved, PreferredLiveTurn::Unresolved);
+        let mut events = read_timeline(sid).unwrap();
+        mark_live_open_turn(&mut events, &in_flight_turns(sid), &unresolved);
+        assert!(
+            events.iter().all(|event| !event.live),
+            "an unresolved reservation must not fall back to the last open row"
+        );
+
         // 无有效预约(自主轮次等):回落「最后一条开行」既有规则。
         let mut events = read_timeline(sid).unwrap();
-        mark_live_open_turn(&mut events, &in_flight_turns(sid), None);
+        mark_live_open_turn(
+            &mut events,
+            &in_flight_turns(sid),
+            &PreferredLiveTurn::Unrequested,
+        );
         assert!(
             events.last().is_some_and(|event| event.live),
             "without a preferred epoch the legacy last-open-row rule applies"
