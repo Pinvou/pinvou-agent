@@ -1933,7 +1933,11 @@ export function CodexAcpView({
       // itself was drawn back to the old mode. Classify on
       // preMode / requested / readback instead; ONLY a readback that left
       // the pre-dispatch mode earns the "effective but sync failed" receipt.
-      try {
+      // (The triage lives in its own closure: the switch dispatch above
+      // already sits at the complexity gate, and a separate function owns
+      // the receipt branches without changing their order or texts.)
+      const renderFailureReceipt = async () => {
+        try {
         // refreshNativeControls returns the controls object even when its
         // ownership check fails (reused here instead of a second IPC read).
         const refreshed = isActiveTarget ? await refreshNativeControls(sid) : null;
@@ -1953,6 +1957,8 @@ export function CodexAcpView({
           setNativeLaneTick(tick => tick + 1);
         }
       } catch { showError(err); }
+      };
+      await renderFailureReceipt();
     }
   }
 

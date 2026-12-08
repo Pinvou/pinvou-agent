@@ -1555,7 +1555,9 @@ try {
     // 随 durabilityNotice 旗更新（须在水合冲洗后存活）；齿在顺序——判别先于
     // 注记、素错误面兜底。真值表与臂细目在 mode_switch_receipt.test.mjs。
     const codexSource = read('src', 'features', 'codex', 'CodexAcpView.jsx');
-    assert.match(codexSource, /\} catch \(err\) \{[\s\S]{0,1300}?const verdict = classifySwitchFailure\(preMode, target, refreshed \? refreshed\.mode : null\);[\s\S]{0,400}?codexCopy\.modeSyncFailedEffective \+ err, \{ durabilityNotice: true \}\);[\s\S]{0,900}?\} catch \{ showError\(err\); \}/,
+    // round-19：判别体移入独立闭包（外层函数已抵复杂度门），钉窗放宽，
+    // 臂序/注记/兜底文本与齿序不变。
+    assert.match(codexSource, /\} catch \(err\) \{[\s\S]{0,1800}?const verdict = classifySwitchFailure\(preMode, target, refreshed \? refreshed\.mode : null\);[\s\S]{0,400}?codexCopy\.modeSyncFailedEffective \+ err, \{ durabilityNotice: true \}\);[\s\S]{0,900}?\} catch \{ showError\(err\); \}/,
       'codex 道切换失败必须先回读并经 classifySwitchFailure 三臂判别：仅 effective 臂给「已生效但同步失败」注记；判别臂走普通失败回执；回读也失败才落素错误面（评审 item 3）');
     assert.match(codexSource, /codexCopy\.modeAskPersistFailed \+ switchOutcome\.ask_error/,
       'codex 道必须把 ask 半边作为未保存注记');
