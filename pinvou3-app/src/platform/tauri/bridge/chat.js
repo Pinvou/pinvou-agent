@@ -716,7 +716,15 @@ function pinvouSharedtauriChatN31666() {
     // must not be admitted into whichever session is active now.
     if (voiceOwner && ((state.activeSessionId || null) !== voiceOwner.sessionId
       || (!voiceOwner.sessionId && Number(state.draftEpoch || 0) !== voiceOwner.draftEpoch))) return false;
-    const expectedMode = composerMode === undefined ? state.modeState?.mode : composerMode;
+    const requiredVisibleMode = options?.requiredVisibleMode;
+    function isVisibleModeAllowed() {
+      if (!requiredVisibleMode || state.modeState?.mode === requiredVisibleMode) return true;
+      addSystemItem(bt("sessionModeChanged"), { turnErrorNotice: true });
+      notify();
+      return false;
+    }
+    if (!isVisibleModeAllowed()) return false;
+    const expectedMode = requiredVisibleMode ?? (composerMode === undefined ? state.modeState?.mode : composerMode);
     text = (text || "").trim();
     const readyAttachments = state.attachments.filter(function (a) { return a.status === "ready" && a.result; });
     if (!text && readyAttachments.length === 0) return false;
@@ -812,6 +820,7 @@ function pinvouSharedtauriChatN31666() {
     if (state.activeSessionId !== sid) {
       return abandonToOwnSession();
     }
+    if (!isVisibleModeAllowed()) return false;
     const activeTurnBuffer = getBuffer(sid);
     // 展示文本：把附件 chip 名附在用户消息末尾
     const displayText = formatAttachmentDisplayText(text, readyAttachments);
@@ -847,7 +856,7 @@ function restoreUiTurnState(consumed) { return pinvouSharedtauriChatN31666().res
         attachmentsPayload,
         meta || null,
         prepared.restrictTools,
-      ), expectedMode });
+      ), expectedMode, ...(requiredVisibleMode ? { requiredVisibleMode } : {}) });
       state.attachments = state.attachments.filter(function (attachment) {
         return !readyAttachments.includes(attachment);
       });
@@ -876,7 +885,7 @@ function restoreUiTurnState(consumed) { return pinvouSharedtauriChatN31666().res
         const steerPreparation = consumeUiTurnState();
         const steerText = steerPreparation.payloadText;
         const steerInputText = text;
-        const steerEligible = steerText === steerInputText &&
+        const steerEligible = !requiredVisibleMode && steerText === steerInputText &&
           !steerPreparation.restrictTools &&
           !queuedMetaNeedsAdmission(meta);
         // Composer sends only steer a local turn admitted in the same mode.
@@ -974,6 +983,7 @@ function restoreUiTurnState(consumed) { return pinvouSharedtauriChatN31666().res
     if (state.activeSessionId !== sid) {
       return abandonToOwnSession();
     }
+    if (!isVisibleModeAllowed()) return false;
     if (isBusyFor(sid) || state.queued.length > 0) {
       const racedQueuePreparation = consumeUiTurnState();
       queuePrepared(racedQueuePreparation);
@@ -2263,6 +2273,15 @@ function persistPinvouReviews() { return pinvouSharedtauriChat().persistPinvouRe
     }
     if (index < 0) return false; // chip already gone (double click / cancelled) — naturally single-flight
     const item = q[index];
+    const requiredVisibleMode = item.requiredVisibleMode;
+    if (requiredVisibleMode &&
+        (expectedMode !== requiredVisibleMode || sessionMode(sid) !== requiredVisibleMode)) {
+      runSyncOnSession(sid, function () {
+        addSystemItem(bt("sessionModeChanged"), { turnErrorNotice: true });
+      });
+      notify();
+      return false;
+    }
     const precedingIds = new Set(q.slice(0, index).map(entry => entry?.id));
     q.splice(index, 1);
     let skipResend = false;

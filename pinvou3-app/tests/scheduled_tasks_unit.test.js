@@ -7041,6 +7041,97 @@ async function desktopRejectionRestoresItsOwningDraft(errorCode) {
   assert.equal(bridge.chat.getComposerDraft(), 'original draft');
 }
 
+async function desktopReplanRequiresVisiblePlanMode() {
+  const harness = createBridgeHarness();
+  const { bridge, handlers } = harness;
+  const session = 'plan-retry-visible-mode';
+  const submissions = [];
+  let nativeMode = 'plan';
+  handlers.get_mode_state = () => ({ mode: nativeMode });
+  handlers.chat = (args) => {
+    submissions.push(args);
+    return String(submissions.length);
+  };
+  handlers.cancel_generation = () => ({ generation: 1, terminal: true });
+  await bridge.sessions.switchToSession(session);
+  await harness.emit('chat:tool_end', {
+    session_id: session, id: 'plan-retry-tool', success: false, output: 'Tool unavailable in Plan mode',
+  });
+  const card = bridge.state.get('chat').chatItems.find((item) => item.type === 'plan_stuck');
+  assert.ok(card, 'the original Plan-stuck card must exist');
+
+  nativeMode = 'yolo';
+  await bridge.interaction.syncModeState();
+  assert.equal(bridge.state.get('chat').modeState.mode, 'yolo');
+  nativeMode = 'plan';
+  await bridge.interaction.planStuckReplan(card.id);
+  assert.equal(submissions.length, 0, 'visible YOLO must decline even if native Plan could admit the prompt');
+  assert.equal(bridge.state.get('chat').chatItems.find((item) => item.id === card.id)?.resolved, false);
+
+  await bridge.interaction.syncModeState();
+  await bridge.interaction.planStuckReplan(card.id);
+  assert.deepEqual(submissions.map(({ sessionId, expectedMode }) => [sessionId, expectedMode]), [[session, 'plan']]);
+
+  await harness.emit('chat:tool_end', {
+    session_id: session, id: 'plan-retry-next-tool', success: false, output: 'Tool unavailable in Plan mode',
+  });
+  const nextCard = bridge.state.get('chat').chatItems.find((item) => item.type === 'plan_stuck' && !item.resolved);
+  assert.ok(nextCard, 'the running Plan turn must have a new retry card');
+  bridge.chat.setComposerDraft('keep my draft');
+  await bridge.interaction.planStuckReplan(nextCard.id);
+  assert.equal(submissions.length, 1, 'the generated retry must wait for a fresh admission');
+  assert.equal(harness.calls.some((call) => call.cmd === 'steer_chat'), false);
+  assert.equal(bridge.chat.getComposerDraft(), 'keep my draft');
+  const retry = bridge.state.get('chat').queued.at(-1);
+  assert.equal(retry?.expectedMode, 'plan');
+  nativeMode = 'yolo';
+  await bridge.interaction.syncModeState();
+  assert.equal(await bridge.chat.interruptAndSendQueued(session, retry.id, 'yolo'), false);
+  assert.equal(await bridge.chat.interruptAndSendQueued(session, retry.id, 'plan'), false);
+  assert.equal(harness.calls.some((call) => call.cmd === 'cancel_generation'), false,
+    'the lightning action must decline outside Plan before cancelling the active turn');
+  assert.equal(bridge.state.get('chat').queued.at(-1)?.id, retry.id);
+  assert.equal(submissions.length, 1);
+  nativeMode = 'plan';
+  await bridge.interaction.syncModeState();
+  await harness.emit('chat:done', { session_id: session, status: 'Completed' });
+  await tick();
+  assert.deepEqual(submissions.map((entry) => entry.expectedMode), ['plan', 'plan']);
+}
+
+async function desktopQuietHydrationKeepsThePlanRetryCard() {
+  const harness = createBridgeHarness();
+  const { bridge, handlers } = harness;
+  const session = 'scheduled-plan-card-during-load';
+  const loading = deferred();
+  const loadStarted = deferred();
+  handlers.get_mode_state = () => ({ mode: 'plan' });
+  await bridge.sessions.switchToSession(session);
+  await harness.emit('chat:tool_end', {
+    session_id: session, id: 'scheduled-plan-tool', success: false, output: 'Tool unavailable in Plan mode',
+  });
+  assert.ok(bridge.state.get('chat').chatItems.some((item) => item.type === 'plan_stuck'));
+
+  handlers.load_session = () => {
+    loadStarted.resolve();
+    return loading.promise;
+  };
+  const task = { id: 'automation-plan-card', name: 'Plan task', mode: 'agent' };
+  const opening = bridge.scheduled.openScheduledRunChat(
+    { id: 'run-plan-card', automationId: task.id, sessionId: session, status: 'running', unread: false }, task,
+  );
+  await loadStarted.promise;
+  await harness.emit('chat:done', { session_id: session, generation: 1, status: 'Completed' });
+  assert.equal(bridge.state.get('chat').busy, false, 'the turn must finish during the durable load');
+  const originalCard = bridge.state.get('chat').chatItems.find((item) => item.type === 'plan_stuck');
+  assert.equal(originalCard?.resolved, false, 'the retry remains actionable when the turn completes');
+  loading.resolve({ metadata: { id: session, title: 'Plan task' }, messages: [], artifacts: [] });
+  assert.equal(await opening, true);
+  const cards = bridge.state.get('chat').chatItems.filter((item) => item.type === 'plan_stuck');
+  assert.equal(cards.length, 1, 'quiet hydration must preserve the retry card exactly once');
+  assert.equal(cards[0].resolved, false);
+}
+
 async function desktopLateReplanRefusalRestoresTheCard() {
   const harness = createBridgeHarness();
   const { bridge, handlers } = harness;
@@ -10342,6 +10433,8 @@ Promise.resolve()
   .then(desktopBackgroundReplyUsesNativeSessionMode)
   .then(() => desktopRejectionRestoresItsOwningDraft('session_mode_changed'))
   .then(() => desktopRejectionRestoresItsOwningDraft('session_turn_in_progress'))
+  .then(desktopReplanRequiresVisiblePlanMode)
+  .then(desktopQuietHydrationKeepsThePlanRetryCard)
   .then(desktopLateReplanRefusalRestoresTheCard)
   .then(webNavigationReopensReplanWithoutRestoringItsPrompt)
   .then(() => webNavigationReopensReplanWithoutRestoringItsPrompt(true))
