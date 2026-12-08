@@ -418,26 +418,22 @@ fn output_with_timeout_inner(
         ));
     }
 
-    // Success-path delivery. The stderr readback contract is the captured
-    // variant's (an incomplete readback is an error, never a short capture);
-    // a redirected stdout delivers empty because its bytes live in the
-    // caller's file.
-    let stderr = match read_capture(&stderr_file, limit) {
-        CaptureReadback::Failed(error) => {
-            return Err(format!(
-                "{program} subprocess capture readback failed: {error}"
-            ));
-        }
-        readback => marked_capture_bytes(readback),
-    };
-    Ok(Output {
-        status,
-        // 成功路径的 stdout 读回契约与 stdout_capture_bytes 一致：
-        // 重定向时无捕获（字节在调用方文件），贡献空输出；
-        // 捕获变体读回标记后的完整捕获。
-        stdout: stdout_capture_bytes(&stdout_capture, limit),
-        stderr,
-    })
+    // Success-path delivery. Both captures follow the captured variant's
+    // readback contract: a capture that could not be read back in full is an
+    // error, never bytes (see [`deliver_captures`] — a line parser drops the
+    // truncation marker as noise and would report a failed readback as "no
+    // changes"). A redirected stdout delivers empty because its bytes live in
+    // the caller's file.
+    match deliver_captures(stdout_capture.as_ref(), &stderr_file, limit) {
+        CaptureDelivery::ReadbackFailed(error) => Err(format!(
+            "{program} subprocess capture readback failed: {error}"
+        )),
+        CaptureDelivery::Output { stdout, stderr } => Ok(Output {
+            status,
+            stdout,
+            stderr,
+        }),
+    }
 }
 
 /// Best-effort stdout bytes for the error-message detail: the captured
@@ -606,18 +602,23 @@ enum CaptureDelivery {
 /// would come back empty and be reported as "no changes"). A clipped
 /// capture (a write landing between the post-exit re-check and the read) is
 /// delivered marked, as the boundary consumers expect.
+///
+/// `stdout_file` is `None` for the redirected-stdout variant: there is no
+/// stdout capture to read back, so stdout delivers empty and only the stderr
+/// readback can fail.
 fn deliver_captures(
-    stdout_file: &tempfile::NamedTempFile,
+    stdout_file: Option<&tempfile::NamedTempFile>,
     stderr_file: &tempfile::NamedTempFile,
+    limit: u64,
 ) -> CaptureDelivery {
-    let stdout = read_capture(stdout_file, MAX_CAPTURE_BYTES);
-    let stderr = read_capture(stderr_file, MAX_CAPTURE_BYTES);
+    let stdout = stdout_file.map(|file| read_capture(file, limit));
+    let stderr = read_capture(stderr_file, limit);
     match (stdout, stderr) {
-        (CaptureReadback::Failed(error), _) | (_, CaptureReadback::Failed(error)) => {
+        (Some(CaptureReadback::Failed(error)), _) | (_, CaptureReadback::Failed(error)) => {
             CaptureDelivery::ReadbackFailed(error)
         }
         (stdout, stderr) => CaptureDelivery::Output {
-            stdout: marked_capture_bytes(stdout),
+            stdout: stdout.map(marked_capture_bytes).unwrap_or_default(),
             stderr: marked_capture_bytes(stderr),
         },
     }
@@ -2708,11 +2709,52 @@ pub(crate) mod tests {
         stdout_file.write_all(b"record line\n").unwrap();
         std::fs::remove_file(stdout_file.path()).unwrap();
 
-        match deliver_captures(&stdout_file, &stderr_file) {
+        match deliver_captures(Some(&stdout_file), &stderr_file, MAX_CAPTURE_BYTES) {
             CaptureDelivery::ReadbackFailed(_) => {}
             CaptureDelivery::Output { stdout, .. } => panic!(
                 "a vanished capture must not deliver as output, got {} bytes",
                 stdout.len()
+            ),
+        }
+
+        // The stderr side is symmetric: a vanished stderr capture must fail
+        // the delivery too, never deliver as an empty stderr.
+        let mut stderr_file = tempfile::NamedTempFile::new().unwrap();
+        stderr_file.write_all(b"warning\n").unwrap();
+        let mut stdout_file = tempfile::NamedTempFile::new().unwrap();
+        stdout_file.write_all(b"record line\n").unwrap();
+        std::fs::remove_file(stderr_file.path()).unwrap();
+        match deliver_captures(Some(&stdout_file), &stderr_file, MAX_CAPTURE_BYTES) {
+            CaptureDelivery::ReadbackFailed(_) => {}
+            CaptureDelivery::Output { stderr, .. } => panic!(
+                "a vanished stderr capture must not deliver as output, got {} bytes",
+                stderr.len()
+            ),
+        }
+    }
+
+    /// The redirected-stdout variant has no stdout capture to read back: it
+    /// delivers empty stdout, and a vanished stderr capture still fails the
+    /// delivery instead of passing empty bytes as the child's output.
+    #[test]
+    fn redirected_stdout_delivers_empty_and_still_fails_on_stderr_readback() {
+        let stderr_file = tempfile::NamedTempFile::new().unwrap();
+        let CaptureDelivery::Output { stdout, stderr } =
+            deliver_captures(None, &stderr_file, MAX_CAPTURE_BYTES)
+        else {
+            panic!("a redirected stdout with a readable stderr must deliver as output");
+        };
+        assert!(stdout.is_empty());
+        assert_eq!(stderr, b"");
+
+        let mut stderr_file = tempfile::NamedTempFile::new().unwrap();
+        stderr_file.write_all(b"warning\n").unwrap();
+        std::fs::remove_file(stderr_file.path()).unwrap();
+        match deliver_captures(None, &stderr_file, MAX_CAPTURE_BYTES) {
+            CaptureDelivery::ReadbackFailed(_) => {}
+            CaptureDelivery::Output { stderr, .. } => panic!(
+                "a vanished stderr capture must not deliver as output, got {} bytes",
+                stderr.len()
             ),
         }
     }
@@ -2729,7 +2771,7 @@ pub(crate) mod tests {
             .write_all(&vec![b'a'; MAX_CAPTURE_BYTES as usize + 128])
             .unwrap();
         let CaptureDelivery::Output { stdout, stderr } =
-            deliver_captures(&stdout_file, &stderr_file)
+            deliver_captures(Some(&stdout_file), &stderr_file, MAX_CAPTURE_BYTES)
         else {
             panic!("a clipped capture must deliver as output");
         };
@@ -2745,7 +2787,7 @@ pub(crate) mod tests {
             .write_all(&vec![b'b'; MAX_CAPTURE_BYTES as usize])
             .unwrap();
         let CaptureDelivery::Output { stdout, stderr } =
-            deliver_captures(&stdout_file, &stderr_file)
+            deliver_captures(Some(&stdout_file), &stderr_file, MAX_CAPTURE_BYTES)
         else {
             panic!("exactly-at-limit output must deliver in full");
         };

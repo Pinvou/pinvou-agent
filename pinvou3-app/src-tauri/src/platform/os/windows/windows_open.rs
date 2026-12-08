@@ -12,6 +12,56 @@ use tests::shell_execute as ShellExecuteW;
 #[cfg(test)]
 use windows_sys::Win32::UI::WindowsAndMessaging::SHOW_WINDOW_CMD;
 
+/// `CoInitializeEx` success codes. Both mean *this* call joined the apartment
+/// (S_FALSE = it was already joined and the ref-count went up), so both must be
+/// paired with a `CoUninitialize` on the same thread.
+const COM_S_OK: i32 = 0;
+const COM_S_FALSE: i32 = 1;
+/// COM is already up on this thread under a *different* apartment model. The
+/// dispatch may continue, but this call owns no reference and must not release.
+const COM_RPC_E_CHANGED_MODE: i32 = 0x8001_0106u32 as i32;
+
+/// What a `CoInitializeEx` result means for the `ShellExecuteW` dispatch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ComApartment {
+    /// S_OK / S_FALSE: this call joined the apartment; pair a release.
+    Joined,
+    /// RPC_E_CHANGED_MODE: another apartment owns COM here; continue, and
+    /// leave the teardown to that apartment's owner.
+    Foreign,
+    /// A real failure (E_OUTOFMEMORY, CO_E_DLLNOTFOUND, E_INVALIDARG, …):
+    /// never dispatch.
+    Unavailable,
+}
+
+/// Classify a `CoInitializeEx` HRESULT.
+///
+/// Pure and platform-independent on purpose: the round-5 COM decision is the
+/// part that must stay correct, so it is unit-testable without touching the
+/// Win32 boundary. Anything that is neither S_OK/S_FALSE nor
+/// RPC_E_CHANGED_MODE is treated as a hard failure — `CoInitializeEx` has no
+/// other documented success code, and guessing would dispatch into a thread
+/// whose COM state is unknown.
+fn classify_com_init(hr: i32) -> ComApartment {
+    match hr {
+        COM_S_OK | COM_S_FALSE => ComApartment::Joined,
+        COM_RPC_E_CHANGED_MODE => ComApartment::Foreign,
+        _ => ComApartment::Unavailable,
+    }
+}
+
+/// Open `target` through its registered Windows association.
+///
+/// Threading model (round-5 review):
+/// * `ShellExecuteW` is a synchronous Win32 round trip that can block for as
+///   long as the shell handler takes, so this function must never run on a
+///   tokio worker. Every async caller wraps it in `spawn_blocking`
+///   (`app/commands/{artifacts,codex,files}.rs`); the sync Tauri commands
+///   that call it run on the main thread, which owns a message pump.
+/// * `CoInitializeEx` and the paired `CoUninitialize` both run inside this
+///   function, on the very thread that performs the dispatch, so the pair can
+///   never be split across threads — including when the caller moved the whole
+///   call onto a blocking-pool thread.
 pub fn open_target(target: impl AsRef<OsStr>, label: &str) -> Result<(), String> {
     let mut target: Vec<u16> = target.as_ref().encode_wide().collect();
     // Do not let a NUL truncate the destination, or an empty target open an
@@ -22,9 +72,10 @@ pub fn open_target(target: impl AsRef<OsStr>, label: &str) -> Result<(), String>
     target.push(0);
     // ShellExecuteW can delegate to COM-activated shell extensions, and the
     // Win32 contract requires COM initialized on the calling thread first
-    // (round-5 review M-B). Most callers are async Tauri commands running on
-    // tokio worker threads that never touch COM, so initialize it here.
-    let must_release = ensure_shell_com_initialized();
+    // (round-5 review M-B). A real COM failure must abort before the dispatch
+    // instead of silently calling ShellExecuteW on an uninitialized thread.
+    let apartment = ensure_shell_com_initialized()
+        .map_err(|reason| format!("系统打开失败({label}): {reason}"))?;
     // A null operation preserves the registered default verb (which need not
     // be "open"). Parameters stay null: the entire URL/path is one target,
     // never a command line interpreted by a shell.
@@ -41,7 +92,7 @@ pub fn open_target(target: impl AsRef<OsStr>, label: &str) -> Result<(), String>
             SW_SHOWNORMAL,
         ) as isize
     };
-    if must_release {
+    if apartment == ComApartment::Joined {
         release_shell_com();
     }
     if result <= 32 {
@@ -50,28 +101,35 @@ pub fn open_target(target: impl AsRef<OsStr>, label: &str) -> Result<(), String>
     Ok(())
 }
 
-/// Returns `true` when this call created or joined the apartment and the
-/// caller must pair a [`release_shell_com`] afterwards.
+/// Initialize COM for the dispatching thread and report what the caller owns.
+///
+/// `Ok(ComApartment::Joined)` means this call must pair a
+/// [`release_shell_com`] on the same thread; `Ok(ComApartment::Foreign)`
+/// means COM is up under another apartment and nothing may be released;
+/// `Err` is a real failure and the caller must not dispatch.
 #[cfg(not(test))]
-fn ensure_shell_com_initialized() -> bool {
+fn ensure_shell_com_initialized() -> Result<ComApartment, String> {
     use windows_sys::Win32::System::Com::{
         COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx,
     };
-    // Initialize STA (the documented safe form for ShellExecute). A thread
-    // that already joined an apartment reports S_FALSE (ref-counted — pair a
-    // release) or RPC_E_CHANGED_MODE (MTA — COM is up; leave the teardown to
-    // that apartment's owner).
+    // Initialize STA (the documented safe form for ShellExecute) on the
+    // thread that performs the dispatch below.
+    // SAFETY: pvreserved must be null per the API contract; the flags are the
+    // documented COINIT values. The result is an HRESULT, not an owned value.
     let hr = unsafe {
         CoInitializeEx(
             std::ptr::null(),
             (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
         )
     };
-    hr == 0 /* S_OK */ || hr == 1 /* S_FALSE */
+    match classify_com_init(hr) {
+        ComApartment::Unavailable => Err(format!("CoInitializeEx failed ({hr:#010x})")),
+        apartment => Ok(apartment),
+    }
 }
 
-/// Releases the COM apartment joined by a `true` return of
-/// [`ensure_shell_com_initialized`].
+/// Releases the COM apartment joined by an `Ok(ComApartment::Joined)` return
+/// of [`ensure_shell_com_initialized`].
 #[cfg(not(test))]
 fn release_shell_com() {
     use windows_sys::Win32::System::Com::CoUninitialize;
@@ -100,6 +158,8 @@ struct MockState {
     result: isize,
     calls: Vec<Call>,
     com_initialized: bool,
+    com_hr: i32,
+    com_released: usize,
 }
 
 #[cfg(test)]
@@ -110,14 +170,29 @@ thread_local! {
 #[cfg(test)]
 use std::cell::RefCell;
 
+/// Test stand-in for the real `CoInitializeEx`.
+///
+/// It records that the dispatch asked for COM and replays a scripted HRESULT
+/// through the **same** [`classify_com_init`] the production path uses, so
+/// the S_OK / S_FALSE / RPC_E_CHANGED_MODE / failure decision and the release
+/// pairing are genuinely exercised instead of being stubbed away.
 #[cfg(test)]
-fn ensure_shell_com_initialized() -> bool {
-    MOCK.with(|state| state.borrow_mut().com_initialized = true);
-    false
+fn ensure_shell_com_initialized() -> Result<ComApartment, String> {
+    let hr = MOCK.with(|state| {
+        let mut state = state.borrow_mut();
+        state.com_initialized = true;
+        state.com_hr
+    });
+    match classify_com_init(hr) {
+        ComApartment::Unavailable => Err(format!("CoInitializeEx failed ({hr:#010x})")),
+        apartment => Ok(apartment),
+    }
 }
 
 #[cfg(test)]
-fn release_shell_com() {}
+fn release_shell_com() {
+    MOCK.with(|state| state.borrow_mut().com_released += 1);
+}
 
 #[cfg(test)]
 mod tests {
@@ -126,16 +201,22 @@ mod tests {
     use windows_sys::Win32::UI::WindowsAndMessaging::SHOW_WINDOW_CMD;
     use windows_sys::core::PCWSTR;
 
+    const E_OUTOFMEMORY: i32 = 0x8007_000Eu32 as i32;
+    const E_INVALIDARG: i32 = 0x8007_0057u32 as i32;
+    const CO_E_DLLNOTFOUND: i32 = 0x8004_01F3u32 as i32;
+
     struct MockGuard(MockState);
 
     impl MockGuard {
-        fn new(result: isize) -> Self {
+        fn with_com(result: isize, com_hr: i32) -> Self {
             Self(MOCK.with(|state| {
                 state.replace(MockState {
                     active: true,
                     result,
                     calls: Vec::new(),
                     com_initialized: false,
+                    com_hr,
+                    com_released: 0,
                 })
             }))
         }
@@ -191,28 +272,125 @@ mod tests {
             state.calls.push(call);
             Some(state.result as HINSTANCE)
         });
-        if let Some(result) = mocked {
-            return result;
-        }
-        // Other application tests retain the real OS behavior. Only a guard
-        // on this test thread replaces the external native boundary.
-        // SAFETY: All arguments are forwarded unchanged from open_target.
-        unsafe {
-            windows_sys::Win32::UI::Shell::ShellExecuteW(
-                owner, operation, target, parameters, directory, show,
-            )
+        match mocked {
+            Some(result) => result,
+            // A test build must never reach the real ShellExecuteW: it would
+            // pop a browser/Explorer window during `cargo test`, and the COM
+            // pairing the production path relies on is not initialized here.
+            None => panic!("open_target must run under a MockGuard in test builds"),
         }
     }
 
-    fn invoke(target: &OsStr, result: isize) -> (Result<(), String>, Vec<Call>, bool) {
-        let guard = MockGuard::new(result);
+    /// Everything one dispatch attempt did, as recorded by the guard.
+    struct Dispatch {
+        outcome: Result<(), String>,
+        calls: Vec<Call>,
+        com_initialized: bool,
+        com_released: usize,
+    }
+
+    fn invoke(target: &OsStr, result: isize) -> Dispatch {
+        invoke_with_com(target, result, COM_S_OK)
+    }
+
+    fn invoke_with_com(target: &OsStr, result: isize, com_hr: i32) -> Dispatch {
+        let guard = MockGuard::with_com(result, com_hr);
         let outcome = open_target(target, "test-label");
-        let (calls, com_initialized) = MOCK.with(|state| {
+        let (calls, com_initialized, com_released) = MOCK.with(|state| {
             let mut state = state.borrow_mut();
-            (std::mem::take(&mut state.calls), state.com_initialized)
+            (
+                std::mem::take(&mut state.calls),
+                state.com_initialized,
+                state.com_released,
+            )
         });
         drop(guard);
-        (outcome, calls, com_initialized)
+        Dispatch {
+            outcome,
+            calls,
+            com_initialized,
+            com_released,
+        }
+    }
+
+    #[test]
+    fn com_init_classification_covers_success_changed_mode_and_failure() {
+        // Success: this call joined the apartment and owns a reference.
+        assert_eq!(classify_com_init(COM_S_OK), ComApartment::Joined);
+        assert_eq!(classify_com_init(COM_S_FALSE), ComApartment::Joined);
+        // Already-up under another apartment: continue, release nothing.
+        assert_eq!(
+            classify_com_init(COM_RPC_E_CHANGED_MODE),
+            ComApartment::Foreign
+        );
+        // Real failures: never dispatch.
+        for hr in [E_OUTOFMEMORY, E_INVALIDARG, CO_E_DLLNOTFOUND, -1] {
+            assert_eq!(
+                classify_com_init(hr),
+                ComApartment::Unavailable,
+                "HRESULT {hr:#010x} must not be treated as COM being up"
+            );
+        }
+        // The documented codes are the exact values the classification pins.
+        assert_eq!(COM_RPC_E_CHANGED_MODE, -2147417850);
+    }
+
+    #[test]
+    fn joined_apartment_pairs_exactly_one_release() {
+        for hr in [COM_S_OK, COM_S_FALSE] {
+            let dispatch = invoke_with_com(OsStr::new(r"C:\Some Folder\报告.pdf"), 33, hr);
+            dispatch.outcome.unwrap();
+            assert_eq!(dispatch.calls.len(), 1);
+            assert!(dispatch.com_initialized);
+            assert_eq!(
+                dispatch.com_released, 1,
+                "S_OK/S_FALSE must pair exactly one CoUninitialize"
+            );
+        }
+    }
+
+    #[test]
+    fn foreign_apartment_dispatches_without_releasing_com() {
+        let dispatch = invoke_with_com(
+            OsStr::new("https://example.invalid/#ticket=synthetic-only"),
+            33,
+            COM_RPC_E_CHANGED_MODE,
+        );
+        dispatch.outcome.unwrap();
+        assert_eq!(dispatch.calls.len(), 1);
+        assert!(dispatch.com_initialized);
+        assert_eq!(
+            dispatch.com_released, 0,
+            "RPC_E_CHANGED_MODE must not release an apartment this call never joined"
+        );
+    }
+
+    #[test]
+    fn real_com_failure_aborts_before_native_dispatch() {
+        for hr in [E_OUTOFMEMORY, E_INVALIDARG, CO_E_DLLNOTFOUND] {
+            let dispatch = invoke_with_com(
+                OsStr::new("https://example.invalid/#ticket=synthetic-private-value"),
+                33,
+                hr,
+            );
+            let error = dispatch.outcome.unwrap_err();
+            assert!(
+                dispatch.calls.is_empty(),
+                "a failed CoInitializeEx must not reach ShellExecuteW"
+            );
+            assert!(dispatch.com_initialized);
+            assert_eq!(dispatch.com_released, 0);
+            assert!(error.contains("test-label"));
+            assert!(error.contains("CoInitializeEx"));
+            assert!(!error.contains("example.invalid"));
+            assert!(!error.contains("synthetic-private-value"));
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "MockGuard")]
+    fn test_builds_never_reach_the_real_shell_api() {
+        open_target(OsStr::new("https://example.invalid/"), "test-label").unwrap();
     }
 
     #[test]
@@ -223,18 +401,18 @@ mod tests {
             r"C:\Some Folder\报告, [1].pdf",
             r"C:\Some Folder\资料",
         ] {
-            let (outcome, calls, com_initialized) = invoke(OsStr::new(target), 33);
-            outcome.unwrap();
+            let dispatch = invoke(OsStr::new(target), 33);
+            dispatch.outcome.unwrap();
             assert_eq!(
-                calls.len(),
+                dispatch.calls.len(),
                 1,
                 "public entry must dispatch to the native API"
             );
             assert!(
-                com_initialized,
+                dispatch.com_initialized,
                 "the native dispatch must be preceded by COM initialization"
             );
-            let call = &calls[0];
+            let call = &dispatch.calls[0];
             assert!(call.owner_is_null);
             assert!(call.operation.is_none(), "use the system default verb");
             assert_eq!(call.target, Some(target.encode_utf16().collect()));
@@ -248,31 +426,33 @@ mod tests {
     fn public_opener_reports_native_errors_without_disclosing_target() {
         let target = OsStr::new("https://example.invalid/#ticket=synthetic-private-value");
         for code in [0, 2, 5, 26, 27, 28, 29, 30, 31, 32] {
-            let (outcome, calls, com_initialized) = invoke(target, code);
-            let error = outcome.unwrap_err();
-            assert_eq!(calls.len(), 1);
+            let dispatch = invoke(target, code);
+            let error = dispatch.outcome.unwrap_err();
+            assert_eq!(dispatch.calls.len(), 1);
             assert!(
-                com_initialized,
+                dispatch.com_initialized,
                 "a dispatch attempt still initializes COM first"
             );
+            assert_eq!(dispatch.com_released, 1);
             assert!(error.contains("test-label"));
             assert!(error.contains(&format!("({code})")));
             assert!(!error.contains("example.invalid"));
             assert!(!error.contains("synthetic-private-value"));
         }
-        assert!(invoke(target, 33).0.is_ok());
+        assert!(invoke(target, 33).outcome.is_ok());
     }
 
     #[test]
     fn public_opener_rejects_empty_or_nul_targets_without_native_dispatch() {
         for target in ["", "https://example.invalid/\0another-target"] {
-            let (outcome, calls, com_initialized) = invoke(OsStr::new(target), 33);
-            let error = outcome.unwrap_err();
-            assert!(calls.is_empty());
+            let dispatch = invoke(OsStr::new(target), 33);
+            let error = dispatch.outcome.unwrap_err();
+            assert!(dispatch.calls.is_empty());
             assert!(
-                !com_initialized,
+                !dispatch.com_initialized,
                 "a rejected target must not touch COM at all"
             );
+            assert_eq!(dispatch.com_released, 0);
             assert!(error.contains("invalid target"));
             assert!(!error.contains("example.invalid"));
         }

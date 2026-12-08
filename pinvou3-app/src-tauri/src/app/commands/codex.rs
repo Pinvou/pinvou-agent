@@ -375,10 +375,12 @@ pub async fn open_codex_workspace_resource(
     let root = codex_workspace_root(Some(&session_id), None, &acp_pool)?;
     let path = workspace::resolve_workspace_resource(&root, &resource_path)
         .map_err(|error| format!("打开 Codex 工作区资源失败: {error:#}"))?;
-    crate::platform::os::open_target(
-        crate::platform::os::external_application_path(&path),
-        "Codex 工作区资源",
-    )
+    let target = crate::platform::os::external_application_path(&path);
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::platform::os::open_target(target, "Codex 工作区资源")
+    })
+    .await
+    .map_err(|error| format!("打开 Codex 工作区资源任务失败: {error}"))?
 }
 
 #[tauri::command]
@@ -484,10 +486,12 @@ pub async fn open_codex_workspace_file(
     let root = codex_workspace_root(session_id.as_deref(), workspace_path.as_deref(), &acp_pool)?;
     let path = workspace::resolve_workspace_file(&root, &relative_path)
         .map_err(|error| format!("打开 Codex 工作区文件失败: {error:#}"))?;
-    crate::platform::os::open_target(
-        crate::platform::os::external_application_path(&path),
-        "Codex 工作区文件",
-    )
+    let target = crate::platform::os::external_application_path(&path);
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::platform::os::open_target(target, "Codex 工作区文件")
+    })
+    .await
+    .map_err(|error| format!("打开 Codex 工作区文件任务失败: {error}"))?
 }
 
 #[tauri::command]
@@ -503,10 +507,12 @@ pub async fn reveal_codex_workspace_file(
     let directory = path
         .parent()
         .ok_or_else(|| format!("文件没有父目录: {}", path.display()))?;
-    crate::platform::os::open_target(
-        crate::platform::os::external_application_path(directory),
-        "Codex 工作区目录",
-    )
+    let target = crate::platform::os::external_application_path(directory);
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::platform::os::open_target(target, "Codex 工作区目录")
+    })
+    .await
+    .map_err(|error| format!("打开 Codex 工作区目录任务失败: {error}"))?
 }
 
 // 代码弹窗「新窗口打开」：校验工作区可读且目标文件存在，再交给单例阅读器窗口（tab 复用见 reader_window）。
