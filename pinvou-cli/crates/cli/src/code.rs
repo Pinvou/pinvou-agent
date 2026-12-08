@@ -5815,6 +5815,24 @@ fn resolve_rewind_plan(
         })
 }
 
+/// 披露恢复收尾的保留清单(与 app 侧 `checkpoints.rs` 同一口径):clean 波及的
+/// 敏感文件已暂存并原样放回,headless 运行同样需要知道哪些文件被放回。清单只
+/// 含相对执行根的路径——只披露路径列表,绝不打印文件内容。空清单不产生任何
+/// 输出(不得虚报)。
+///
+/// `rewind` 与 `undo` 共用本函数:两条路径都经 `restore_checkpoint` 恢复工作
+/// 树(clean + 敏感文件放回),披露不能只存在于其中一条(round-5 审 minor:
+/// 此前 CLI 只取 undo,清单被静默丢弃)。
+fn preserved_secrets_note(operation: &str, preserved_secrets: &[String]) -> Option<String> {
+    if preserved_secrets.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "[pinvou-cli] {operation} preserved excluded sensitive files (restored in place): {}",
+        preserved_secrets.join(", ")
+    ))
+}
+
 /// `code checkpoints rewind <session> <turn> --yes`: the headless mirror of
 /// the GUI `rewind_to_turn` orchestration — stale-snapshot reconciliation,
 /// checkpoint restore (auto PreRestore), transcript truncation with the
@@ -5891,14 +5909,10 @@ fn checkpoints_rewind(
         checkpoints::restore_checkpoint(&ledger, &execution, &checkpoint.id).map_err(|error| {
             crate::support::store_error("code", "checkpoints rewind", &checkpoint.id, error)
         })?;
-    // 与 app 侧一致(checkpoints.rs)披露保留清单:clean 波及的敏感文件已
-    // 暂存并原样放回,headless 运行同样需要知道哪些文件被放回(round-5 审
-    // minor:此前 CLI 只取 undo,清单被静默丢弃)。
-    if !outcome.preserved_secrets.is_empty() {
-        note!(
-            "[pinvou-cli] rewind preserved excluded sensitive files (restored in place): {}",
-            outcome.preserved_secrets.join(", ")
-        );
+    // 与 app 侧一致(checkpoints.rs)披露保留清单;口径见
+    // [`preserved_secrets_note`](rewind 与 undo 共用)。
+    if let Some(disclosure) = preserved_secrets_note("rewind", &outcome.preserved_secrets) {
+        note!("{disclosure}");
     }
     let undo = outcome.undo;
     // 2) Truncate the transcript to the end of turn N (backs up the removed
@@ -6078,9 +6092,14 @@ fn checkpoints_undo(session: &str, yes: bool, output: OutputMode) -> Result<CliO
     })?;
     let checkpoint_id = info.checkpoint_id.clone();
     if let Some(checkpoint_id) = checkpoint_id.as_deref() {
-        checkpoints::restore_checkpoint(&ledger, &execution, checkpoint_id).map_err(|error| {
-            crate::support::store_error("code", "checkpoints undo", checkpoint_id, error)
-        })?;
+        let outcome = checkpoints::restore_checkpoint(&ledger, &execution, checkpoint_id).map_err(
+            |error| crate::support::store_error("code", "checkpoints undo", checkpoint_id, error),
+        )?;
+        // 这条路径同样恢复工作树(clean + 敏感文件放回),披露必须与 rewind 同
+        // 口径:此前 `?;` 整体丢弃 RestoreOutcome,保留清单被静默丢弃。
+        if let Some(disclosure) = preserved_secrets_note("undo", &outcome.preserved_secrets) {
+            note!("{disclosure}");
+        }
     }
     let restored_messages = store.restore_rewound_turns(session).map_err(|error| {
         let detail = format!("{error:#}");
@@ -6387,5 +6406,54 @@ max_context_size = 1000
                 "an unrecognized message must pass through unchanged: {case:?}"
             );
         }
+    }
+
+    /// round-5 审 minor 的回归钉:`preserved_secrets` 披露此前只在 `rewind` 上
+    /// 实现,`checkpoints_undo` 用 `?;` 整体丢弃 `RestoreOutcome`,headless 运
+    /// 行无从得知哪些敏感文件被放回。两条路径必须共用同一口径,且只披露路径
+    /// 列表(清单本身只含相对执行根的路径,绝不打印文件内容)。
+    #[test]
+    fn preserved_secrets_disclosure_is_shared_by_rewind_and_undo_and_lists_paths_only() {
+        let paths = vec![".env".to_owned(), "config/secrets/api.key".to_owned()];
+        let tail = ".env, config/secrets/api.key";
+
+        // rewind 的既有输出逐字不变(本 PR 已实现的口径)。
+        assert_eq!(
+            preserved_secrets_note("rewind", &paths).expect("非空清单必须披露"),
+            format!(
+                "[pinvou-cli] rewind preserved excluded sensitive files (restored in place): \
+                 {tail}"
+            ),
+            "rewind 的既有披露格式不得改变"
+        );
+
+        // undo 与 rewind 同口径,只差操作名。
+        assert_eq!(
+            preserved_secrets_note("undo", &paths).expect("undo 同样必须披露"),
+            format!(
+                "[pinvou-cli] undo preserved excluded sensitive files (restored in place): \
+                 {tail}"
+            ),
+            "undo 必须与 rewind 同口径"
+        );
+
+        // 清单为空 = 本次恢复没有文件需要保留:不得虚报任何输出。
+        assert!(
+            preserved_secrets_note("undo", &[]).is_none(),
+            "空清单不得产生披露"
+        );
+
+        // 调用点钉:上面的 helper 单测挡不住 `checkpoints_undo` 再次退回 `?;`
+        // 丢弃整个 `RestoreOutcome`,所以直接钉住源码里的那一处调用(needle 用
+        // concat 拼出,避免匹配到本测试自身)。
+        let undo_call = concat!(
+            "preserved_secrets_note(\"undo\", ",
+            "&outcome.preserved_secrets)"
+        );
+        assert_eq!(
+            include_str!("code.rs").matches(undo_call).count(),
+            1,
+            "checkpoints_undo 必须经共享披露函数披露保留清单"
+        );
     }
 }

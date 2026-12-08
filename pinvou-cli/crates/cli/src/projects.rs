@@ -39,9 +39,12 @@
 //!   --clear-roots` (bare `--root` absence keeps the current roots).
 //! - `move` keeps the GUI's product decision that assignments only accept
 //!   chat sessions (scheduled-run sessions are managed from Scheduled), and
-//!   proves session existence through a real `SessionStore::load` because
-//!   `session_kind` alone reports Chat for unknown ids without touching the
-//!   disk.
+//!   still resolves existence through a real `SessionStore::load` FIRST:
+//!   `session_kind` now runs a strict record gate (id validation plus an
+//!   on-disk `is_file` check) and fails an unknown id instead of reporting
+//!   Chat for it, but its failure is classification-shaped, while this
+//!   surface's contract (and the GUI's move dialog) is the curated "does not
+//!   exist" failure naming the session — see the call site in [`move_session`].
 //! - `rebind` is the storage half of the GUI's `rebind_workspace_root`
 //!   (the broken-link repair after a project directory moved): the same
 //!   store writes through the same public store APIs and under the same
