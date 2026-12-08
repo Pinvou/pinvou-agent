@@ -502,6 +502,16 @@ mod tests {
             production.contains("EXTENDED_STARTUPINFO_PRESENT"),
             "the EXW layout declaration is what makes the list reach the OS"
         );
+        assert_eq!(
+            production
+                .matches("startup_ex.lpAttributeList = list;")
+                .count(),
+            1,
+            "the populated list must be BOUND into the STARTUPINFOEXW the OS \
+             reads — adopt alone only parks it in the RAII guard, and an EXW \
+             launch with a null lpAttributeList restricts nothing (RED \
+             against the unbound shape)"
+        );
         assert!(
             production.contains("let inherit_set = [stdin_read, stdout_write];"),
             "the list must carry exactly THIS launch's two child ends — a              wider list (or omitting an end) re-opens the P2 leak or breaks              the helper's std wiring"

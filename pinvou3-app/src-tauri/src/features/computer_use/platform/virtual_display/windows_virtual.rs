@@ -1746,8 +1746,13 @@ pub(crate) unsafe fn launch_suspended_in_job(
             })?;
             attributes.adopt(list, storage);
             // The attribute list lives in STARTUPINFOEXW's tail — declare
-            // the EXW layout so the OS reads it.
+            // the EXW layout AND bind the live list into the structure the
+            // OS actually reads: adopt only retains the allocation in the
+            // RAII guard, and an EXW launch whose lpAttributeList stays
+            // null hands Windows no restriction at all (round-11
+            // JensenChen28 P2).
             startup.cb = core::mem::size_of::<STARTUPINFOEXW>() as u32;
+            startup_ex.lpAttributeList = list;
             launch_flags |= EXTENDED_STARTUPINFO_PRESENT;
         }
         let mut info = PROCESS_INFORMATION::default();
@@ -6513,6 +6518,12 @@ mod tests {
             src.contains("EXTENDED_STARTUPINFO_PRESENT"),
             "the EXW layout declaration is what makes the attribute list \
              reach the OS"
+        );
+        assert_eq!(
+            src.matches("startup_ex.lpAttributeList = list;").count(),
+            1,
+            "the populated list must be bound into the STARTUPINFOEXW field \
+             the OS reads (a null member silently drops the restriction)"
         );
     }
 
