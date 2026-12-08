@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Static and behavioral regression checks for the scheduled-task frontend shell.
+ * Regression checks for scheduled tasks, the chat bridges, and review transfer.
  *
  * Run: node --test pinvou3-app/tests/scheduled_tasks_unit.test.js
  * The scheduled-task page now exposes four templates (three office templates + the
@@ -7280,6 +7280,53 @@ async function desktopLateReplanRefusalRestoresTheCard() {
   assert.equal(bridge.chat.getComposerDraft(), '');
 }
 
+async function desktopReviewTransferStaysQueuedAfterModeRefusal() {
+  const harness = createBridgeHarness();
+  const { bridge, handlers } = harness;
+  const sid = 'queued-review-refusal';
+  let nativeMode = 'plan';
+  const attempts = [];
+  handlers.get_mode_state = () => ({ mode: nativeMode });
+  handlers.summon_pinvou = () => ({ issues: [{ text: 'Check the fixture' }] });
+  handlers.chat = (args) => {
+    attempts.push(args);
+    // eslint-disable-next-line prefer-promise-reject-errors -- Match the native invoke boundary.
+    if (args.expectedMode !== nativeMode) return Promise.reject('session_mode_changed');
+    return String(attempts.length);
+  };
+  await bridge.lifecycle.init();
+  await bridge.sessions.switchToSession(sid);
+  await bridge.chat.sendMessage('start an existing turn', {}, null, 'plan');
+  await bridge.interaction.summonPinvou();
+  await tick();
+  await bridge.interaction.resolvePinvouReview(
+    { issues: ['modify'] }, [{ t: 'fix', text: 'Check the fixture' }],
+  );
+
+  const queued = bridge.state.get('chat').queued[0];
+  assert.equal(attempts.length, 1, 'the review transfer waits for the running turn');
+  assert.equal(queued?.meta?.pinvouTransfer, '品');
+  assert.equal(queued.expectedMode, 'plan');
+  const { id, payloadText, expectedMode } = queued;
+
+  nativeMode = 'yolo';
+  await harness.emit('chat:done', { session_id: sid, status: 'Completed' });
+  await tick();
+
+  const queue = bridge.state.get('chat').queued;
+  assert.equal(queue.length, 1, 'only the original review transfer remains queued');
+  const restored = queue[0];
+  assert.equal(attempts.length, 2, 'the review transfer is submitted once when the running turn ends');
+  assert.equal(attempts[1].sessionId, sid);
+  assert.equal(attempts[1].expectedMode, expectedMode);
+  assert.equal(attempts[1].message, payloadText);
+  assert.equal(restored.id, id);
+  assert.equal(restored.expectedMode, expectedMode);
+  assert.equal(restored.payloadText, payloadText);
+  assert.equal(restored.meta?.pinvouTransfer, '品');
+  assert.equal(restored.modeChanged, true, 'the refused review transfer stays parked for mode confirmation');
+}
+
 async function desktopBackgroundEventKeepsAnInFlightReviewTransfer() {
   const harness = createBridgeHarness();
   const { bridge, handlers } = harness;
@@ -10554,6 +10601,7 @@ Promise.resolve()
   .then(webNavigationReopensReplanWithoutRestoringItsPrompt)
   .then(() => webNavigationReopensReplanWithoutRestoringItsPrompt(true))
   .then(() => webNavigationReopensReplanWithoutRestoringItsPrompt(true, 'yolo'))
+  .then(desktopReviewTransferStaysQueuedAfterModeRefusal)
   .then(desktopBackgroundEventKeepsAnInFlightReviewTransfer)
   .then(desktopLateReviewFailureKeepsBothDrafts)
   .then(desktopReviewCanCloseWhileSavingBeforeDispatch)
