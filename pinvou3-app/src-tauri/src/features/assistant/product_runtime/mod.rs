@@ -362,11 +362,11 @@ impl EnginePoolRuntime {
             None => None,
         };
         let reservation = self.pool.reserve_turn(&input.session_id)?;
-        let turn_id = timing::start_turn(&input.session_id);
-        // 预约 epoch 冻结在 reserve 时刻,紧跟登记绑定、不跨 await:未提交认领
+        // 预约 epoch 冻结在 reserve 时刻,随登记在同一次加锁内绑定:未提交认领
         // 按同一 epoch 精确收口本条目(与 chat.rs 的交互发送路径同一口径,
         // 2026-11-26 review 指控 3)。
-        timing::bind_turn_epoch(&input.session_id, &turn_id, reservation.generation());
+        let turn_id =
+            timing::start_turn_registered(&input.session_id, Some(reservation.generation()), false);
         let send = match eval_policy {
             Some(policy) => {
                 self.pool
@@ -599,7 +599,7 @@ mod tests {
             .find("let reservation = self.pool.reserve_turn(&input.session_id)?;")
             .expect("submit must reserve the turn, propagating a rejection before anything is registered");
         let register = body
-            .find("timing::start_turn(")
+            .find("timing::start_turn_registered(")
             .expect("submit must register the turn");
         assert!(
             reserve < register,
@@ -611,7 +611,7 @@ mod tests {
             "submit must reserve exactly once"
         );
         assert_eq!(
-            body.matches("timing::start_turn(").count(),
+            body.matches("timing::start_turn_registered(").count(),
             1,
             "submit must register exactly once, after admission"
         );
