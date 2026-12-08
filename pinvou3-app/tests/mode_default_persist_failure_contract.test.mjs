@@ -179,8 +179,7 @@ function bootWebBridge(invokeResponder) {
 const PERSIST_ERROR = new Error('save settings failed: settings.json is a directory');
 
 test('tauri: set_mode_default 持久化失败 → setDraftMode 保持权威态并显式报错', async () => {
-  let rt;
-  rt = loadTauriInteraction((name) => {
+  const rt = loadTauriInteraction((name) => {
     if (name === 'set_mode_default') return Promise.reject(PERSIST_ERROR);
     // 失败对账（评审 item 2）的权威重读：单次失败时后端事实 = 旧默认，
     // 重读收敛到同一值（显示面不变——本用例的断言口径）。
@@ -268,11 +267,15 @@ function raceResponder() {
         setModeDefaultCalls += 1;
         if (setModeDefaultCalls === 1) {
           // 首次请求（target plan）：后端已提交，响应延迟返回。
-          return new Promise(resolve => setTimeout(() => resolve({ work: 'plan', code: null }), 30));
+          return new Promise(resolve => {
+            setTimeout(() => resolve({ work: 'plan', code: null }), 30);
+          });
         }
         if (setModeDefaultCalls === 2) {
           // 二次请求（target yolo）：后端写失败（锁/keychain 类 Err）。
-          return new Promise((_, reject) => setTimeout(() => reject(SECOND_REQUEST_FAILURE), 20));
+          return new Promise((_, reject) => {
+            setTimeout(() => reject(SECOND_REQUEST_FAILURE), 20);
+          });
         }
         return Promise.resolve({ work: args.mode, code: null });
       }

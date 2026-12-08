@@ -51,7 +51,7 @@ try {
   // 回读缺失（refresh 失败 / 非 null 但无 mode 字段）：歧义，同保守。
   assert.equal(classifySwitchFailure('plan', 'yolo', null), 'ambiguous',
     '无回读不得声称已生效');
-  assert.equal(classifySwitchFailure('plan', 'yolo', undefined), 'ambiguous');
+  assert.equal(classifySwitchFailure('plan', 'yolo'), 'ambiguous');
   // 无锚点面（preMode 或 requested 缺失：芯片归属检查失败、gate 回投非活动
   // 会话）：保守普通失败回执——比共享 helper 更收紧（后者无锚点且回读变化
   // 时仍渲染 effective；本判别无锚点绝不声称已生效，报告四臂真值表口径）。
