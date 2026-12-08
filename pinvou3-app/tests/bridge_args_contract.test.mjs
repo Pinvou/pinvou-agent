@@ -4,8 +4,9 @@
 // pins the JS-side payload TEXT, but no suite cross-checks the two sides:
 // renaming a Rust parameter sails through both (JS keys unchanged, Tauri v2
 // then silently delivers null for the renamed param at runtime). This test
-// extracts every literal-payload `invoke("cmd", { keys })` call from the
-// tauri bridge facades + the shared helpers, extracts every Rust command
+// extracts every literal-payload `invoke("cmd", { keys })` call from every
+// JS/JSX source under src/ (bridge facades, shared helpers AND the feature
+// layers), extracts every Rust command
 // definition (#[tauri::command] fns and command_passthrough! macro
 // registrations) with its parameter names, and asserts for each command:
 //   1. a Rust definition exists, and
@@ -84,9 +85,16 @@ function scanBalanced(source, openIndex) {
 // objects, missing payload) — those are counted separately below.
 function payloadKeys(callText) {
   const openParen = callText.indexOf('(');
-  const inner = callText.slice(openParen + 1);
-  const openBrace = inner.indexOf('{');
-  if (openBrace === -1) return null;
+  const inner = callText.slice(openParen + 1, callText.length - 1);
+  const args = splitTopLevel(inner);
+  // Command-only calls (`invoke("cmd")`) carry no payload keys to check. They
+  // are fully resolvable statically, so they must NOT be counted as dynamic —
+  // doing so hid every zero-argument command from the contract below.
+  if (args.length <= 1) return [];
+  // A payload that is not an object literal (variable / spread / computed)
+  // genuinely cannot be resolved statically.
+  if (!args[1].startsWith('{')) return null;
+  const openBrace = inner.indexOf(args[1]);
   // Match the closing brace of the payload object (string/depth aware).
   let depth = 0;
   let quote = null;
@@ -154,12 +162,13 @@ function camelToSnake(key) {
   return key.replace(/[A-Z]/g, (char) => `_${char.toLowerCase()}`);
 }
 
-function listFilesRecursive(directory, extension) {
+function listFilesRecursive(directory, extensions) {
+  const suffixes = Array.isArray(extensions) ? extensions : [extensions];
   const files = [];
   for (const entry of readdirSync(directory, { withFileTypes: true })) {
     const path = join(directory, entry.name);
-    if (entry.isDirectory()) files.push(...listFilesRecursive(path, extension));
-    else if (entry.name.endsWith(extension)) files.push(path);
+    if (entry.isDirectory()) files.push(...listFilesRecursive(path, suffixes));
+    else if (suffixes.some((suffix) => entry.name.endsWith(suffix))) files.push(path);
   }
   return files;
 }
@@ -255,17 +264,22 @@ function parseRustParams(argList) {
 }
 
 test('every literal-payload bridge invoke resolves to a Rust command with matching params', () => {
-  const jsFiles = [
-    join(ROOT, 'src', 'platform', 'tauri', 'bridge.js'),
-    ...listFilesRecursive(join(ROOT, 'src', 'platform', 'tauri', 'bridge'), '.js'),
-    join(ROOT, 'src', 'shared', 'bridge-shared-helpers.js'),
-  ];
+  // Every JS/JSX source under src/ — not just the tauri bridge facades. The
+  // previous three-path scan left 32 of the 207 non-web literal-payload invoke
+  // commands unvalidated (codex checkpoint/rewind, ACP login, marketplace, pet,
+  // scene-capability): exactly the calls a Rust parameter rename silently
+  // breaks. The web lane is included too — its `invoke` resolves the same
+  // `#[tauri::command]` surface, so leaving it out would only hide more drift.
+  const jsFiles = listFilesRecursive(join(ROOT, 'src'), ['.js', '.jsx', '.mjs']);
   const commandKeys = new Map();
   let dynamicCalls = 0;
   for (const path of jsFiles) {
     const source = readFileSync(path, 'utf8');
     for (const call of extractCalls(source, 'invoke')) {
-      const match = call.match(/^invoke\(\s*"([^"]+)"/);
+      // Both quote styles: single-quoted command names were silently dropped
+      // into the dynamic bucket before, which is where most feature-layer
+      // calls live.
+      const match = call.match(/^invoke\(\s*['"]([^'"]+)['"]/);
       if (!match) { dynamicCalls += 1; continue; }
       const keys = payloadKeys(call);
       if (keys === null) { dynamicCalls += 1; continue; }
@@ -279,15 +293,16 @@ test('every literal-payload bridge invoke resolves to a Rust command with matchi
   const injectedParams = new Set(['app', 'state', 'window', 'handle']);
   const missingCommands = [];
   const mismatchedArgs = [];
+  const exemptedArgs = [];
   for (const [command, keys] of commandKeys) {
     const params = rustCommands.get(command);
     if (!params) { missingCommands.push(command); continue; }
     const paramSet = new Set(params);
     for (const key of keys) {
       const snake = camelToSnake(key);
-      if (!paramSet.has(snake) && !injectedParams.has(snake)) {
-        mismatchedArgs.push(`${command}.${key} (→ ${snake})`);
-      }
+      if (paramSet.has(snake)) continue;
+      if (injectedParams.has(snake)) { exemptedArgs.push(`${command}.${key}`); continue; }
+      mismatchedArgs.push(`${command}.${key} (→ ${snake})`);
     }
   }
 
@@ -302,15 +317,27 @@ test('every literal-payload bridge invoke resolves to a Rust command with matchi
     'JS payload keys with no matching Rust parameter (Tauri v2 would deliver null)',
   );
 
-  // Pin the extraction coverage: a silent regression to zero here must fail
-  // loudly rather than pass vacuously.
-  assert.ok(
-    commandKeys.size >= 100,
-    `only ${commandKeys.size} literal-payload invoke commands extracted — extraction regressed`,
+  // The four Tauri-injected parameter names used to be an unconditional
+  // exemption: any payload key named app/state/window/handle skipped the check
+  // forever. Pin the exact set that relies on it (currently empty), so a new
+  // colliding payload key surfaces instead of hiding behind the exemption.
+  assert.deepEqual(
+    exemptedArgs.sort((a, b) => a.localeCompare(b)),
+    [],
+    'payload keys relying on the Tauri injection-name exemption',
+  );
+
+  // Exact extraction pins: a silent regression (narrowed scan set, dropped
+  // quote style, payload parsing giving up) must fail loudly rather than pass
+  // vacuously. Bump these deliberately when the call surface really changes.
+  assert.equal(
+    commandKeys.size,
+    213,
+    `literal-payload invoke commands extracted: ${commandKeys.size}`,
   );
 
   // Dynamic calls cannot be resolved statically; pin the count so new ones
   // are reviewed and moved to the literal set (or the pin is consciously
   // bumped).
-  assert.equal(dynamicCalls, 68, 'dynamic (non-literal) invoke call count changed');
+  assert.equal(dynamicCalls, 35, 'dynamic (non-literal) invoke call count changed');
 });

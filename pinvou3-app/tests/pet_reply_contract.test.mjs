@@ -64,6 +64,32 @@ const markdownRenderer = readFileSync(path.join(here, '..', 'src', 'shared', 'ma
 // 在 USE_PROFILES 缺省会放进整个 SVG/MathML 标签集。
 assert.match(petMarkdown, /SANITIZE_OPTIONS/);
 assert.match(markdownRenderer, /export const SANITIZE_OPTIONS/);
+// 负向不变量（恢复自 round-4 被删的 `doesNotMatch(petMarkdown, /FORBID_TAGS/)`）：
+// pet 窗口只允许全额复用渲染器导出的 SANITIZE_OPTIONS，不得在本地再拼宽白名单
+// 或自带一份禁列表。任一改动会让下面四条变红：
+//   · `{ ...SANITIZE_OPTIONS, ALLOWED_TAGS: [...] }` / `ALLOWED_ATTR: [...]`
+//     （借用后放宽，残留的 `/SANITIZE_OPTIONS/` 正向钉对这种形状仍为绿）；
+//   · 本地再声明一份 FORBID_TAGS / FORBID_ATTR（历史上 pet 副本漏了 u 标志，
+//     就是双写的实际事故面）；
+//   · 本地再声明 USE_PROFILES（会静默漂成 DOMPurify 默认的 HTML+SVG+MathML）。
+// 禁令扫描只看代码行（pet-markdown.js 的注释里就写着这些字面量）。
+const petMarkdownCode = petMarkdown
+  .split('\n')
+  .map((line) => { const at = line.indexOf('//'); return at === -1 ? line : line.slice(0, at); })
+  .join('\n');
+assert.doesNotMatch(petMarkdownCode, /ALLOWED_TAGS/);
+assert.doesNotMatch(petMarkdownCode, /ALLOWED_ATTR/);
+assert.doesNotMatch(petMarkdownCode, /FORBID_TAGS/);
+assert.doesNotMatch(petMarkdownCode, /FORBID_ATTR/);
+assert.doesNotMatch(petMarkdownCode, /USE_PROFILES/);
+// 净化调用必须原样消费单一来源对象：spread / Object.assign / 三元兜底都会让
+// 本地放宽从上面五条字面量扫描里溜过去，这一行按调用形状钉死。
+assert.match(
+  petMarkdownCode,
+  /return DOMPurify\.sanitize\(html, SANITIZE_OPTIONS\);/,
+  'pet markdown must sanitize with the shared SANITIZE_OPTIONS object verbatim',
+);
+assert.match(markdownRenderer, /export const SANITIZE_OPTIONS/);
 assert.match(petWindow, /event\.key === ['"]Enter['"] && !event\.shiftKey/);
 assert.match(petWindow, /event\.key === ['"]Escape['"]/);
 assert.match(petWindow, /useAutoResizeTextarea\(/);

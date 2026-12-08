@@ -272,20 +272,25 @@ test('auto-title contract: both bridges name the session from the stripped body 
   // invoke. The stale shared-body duplicate was deleted in the round-4
   // review (its header had drifted from the tauri lane, which carried three
   // hardening rounds the shared copy lacked), so the behavioral half now
-  // runs the live tauri lane body (with its `.value` state cells) and the
-  // "both bridges" leg is pinned structurally below: each lane file must
-  // keep its T4 body and consume the published parsers.
+  // runs the live tauri lane body (with its `.value` state cells); the
+  // "both bridges" leg now runs the web lane body behaviorally too, and the
+  // structural pins below keep each lane file's T4 body and its consumption
+  // of the published parsers.
   const BODY = '把配色用到 PPT 里';
+  const TAURI_LANE = '../src/platform/tauri/bridge.js';
+  const WEB_LANE = '../src/platform/web/bridge.js';
   const invokes = [];
-  const runTitle = async (firstUserText) => {
+  // `userTexts` is the whole user transcript (one text per user turn) so the
+  // carry-forward semantics below can be driven, not just single-message cases.
+  const runTitle = async (userTexts, lane = TAURI_LANE) => {
     invokes.length = 0;
     const laneSource = readFileSync(
-      new URL('../src/platform/tauri/bridge.js', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
+      new URL(lane, import.meta.url), 'utf8').replace(/\r\n/g, '\n');
     const fn = extractNamedFunction(laneSource, 'async function persistMessagesFor(sid)');
     const state = {
       activeSessionId: 'sess-1',
       sessions: [{ id: 'sess-1', title: '新对话' }],
-      messages: [{ role: 'user', content: [{ type: 'text', text: firstUserText }] }],
+      messages: userTexts.map((text) => ({ role: 'user', content: [{ type: 'text', text }] })),
       artifacts: [],
     };
     const sandbox = {
@@ -314,26 +319,68 @@ test('auto-title contract: both bridges name the session from the stripped body 
     return invokes.filter(([name]) => name === 'rename_session').map(([, args]) => args.title);
   };
   assert.deepEqual(
-    await runTitle(buildSessionMentionBlock(REFS) + BODY),
+    await runTitle([buildSessionMentionBlock(REFS) + BODY]),
     [BODY],
     'the injection block never feeds auto-naming',
   );
   assert.deepEqual(
-    await runTitle(buildSessionMentionBlock(REFS)),
+    await runTitle([buildSessionMentionBlock(REFS)]),
     [],
     'a refs-only message never names the session',
   );
   assert.deepEqual(
-    await runTitle(buildSessionMessageBlock({ sessionId: 'src0001', title: '源会话' }, BODY)),
+    await runTitle([buildSessionMessageBlock({ sessionId: 'src0001', title: '源会话' }, BODY)]),
     [BODY],
     'the delivered-message sender header never feeds auto-naming (round-19 MAJOR-3: the strip must come off the message global, not the mention one)',
   );
   assert.deepEqual(
-    await runTitle(buildSessionMessageBlock({ sessionId: null, title: null }, BODY)),
+    await runTitle([buildSessionMessageBlock({ sessionId: null, title: null }, BODY)]),
     [BODY],
     'the unattributed sender header never feeds auto-naming either',
   );
-  assert.deepEqual(await runTitle(BODY), [BODY], 'plain bodies pass through');
+  assert.deepEqual(await runTitle([BODY]), [BODY], 'plain bodies pass through');
+  // 顺延语义（两个 lane 本体都有，之前完全没有行为覆盖）：剥离后为空的首条 user
+  // 轮次不得终止搜索——下一条可展示的 user 消息命名会话。改成「只取首条 user」
+  // 或「遇到空轮次即 return」都会让这条变红。
+  assert.deepEqual(
+    await runTitle([buildSessionMentionBlock(REFS), BODY]),
+    [BODY],
+    'a user turn that strips to nothing must not stop the search: the next displayable user turn names the session',
+  );
+
+  // ── web lane 行为级覆盖（恢复）──────────────────────────────────────────────
+  // 本 PR 把 web lane 的 persistMessagesFor 从转发壳换成了完整本体；只剩存在性
+  // 检查时，「web 本体丢弃 split 结果」「web 本体不再剥离题名」「web 本体把引用
+  // 块写进标题」这些漂移都不会变红，所以这里按 web 自己的语义跑真本体。
+  // 注意两个 lane 的分歧登记（fork-modifications §12）是「官方 lane 本体 vs
+  // helpers/upstream 版」——两个 lane 本体自身在本 PR 之后逐字一致（仅注释不
+  // 同），因此 web 同样是「落空顺延」而不是「只取首条 user」。
+  assert.deepEqual(
+    await runTitle([buildSessionMentionBlock(REFS) + BODY], WEB_LANE),
+    [BODY],
+    'web lane: the injection block never feeds auto-naming',
+  );
+  assert.deepEqual(
+    await runTitle([buildSessionMentionBlock(REFS)], WEB_LANE),
+    [],
+    'web lane: a refs-only message never names the session',
+  );
+  assert.deepEqual(
+    await runTitle([buildSessionMessageBlock({ sessionId: 'src0001', title: '源会话' }, BODY)], WEB_LANE),
+    [BODY],
+    'web lane: the delivered-message sender header never feeds auto-naming',
+  );
+  assert.deepEqual(
+    await runTitle([buildSessionMessageBlock({ sessionId: null, title: null }, BODY)], WEB_LANE),
+    [BODY],
+    'web lane: the unattributed sender header never feeds auto-naming either',
+  );
+  assert.deepEqual(await runTitle([BODY], WEB_LANE), [BODY], 'web lane: plain bodies pass through');
+  assert.deepEqual(
+    await runTitle([buildSessionMentionBlock(REFS), BODY], WEB_LANE),
+    [BODY],
+    'web lane: a stripped-empty user turn carries forward to the next displayable user turn',
+  );
   // 移植版处置（T4a/T4b，fork-modifications §12 登记的分歧）：persistMessagesFor
   // 的 lane 本体不再壳化转发共享基座——官方 lane 本体的自动标题按 user 轮次
   // 落空顺延，helpers/upstream 版只取首条 user，上游采纳前两侧 lane 各自保留

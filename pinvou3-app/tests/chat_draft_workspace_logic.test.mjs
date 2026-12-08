@@ -108,14 +108,6 @@ function loadSessionsFeature(overrides) {
     scheduledRunSessionOwners: {},
     personaPlaceholderTitles: {},
   }, overrides || {});
-  // Mirrors the bridge's hoisted pickDirectory scaffold: normalized single-select
-  // array over the harness-provided dialogOpen override.
-  context.pickDirectory = async options => {
-    if (!context.dialogOpen) return null;
-    const selected = await context.dialogOpen(options);
-    if (!selected) return null;
-    return Array.isArray(selected) ? selected : [selected];
-  };
   const api = factory(context);
   return {
     api, state, sessionStates, calls, storage,

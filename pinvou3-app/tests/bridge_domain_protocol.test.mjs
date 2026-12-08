@@ -412,7 +412,15 @@ const expectedProtocolHashes = {
   // ({ id: id } → { id }), .slice() → spread, binding-less catch and the
   // removal of the byte-duplicate delegating wrappers (implementations stay
   // in the shared base) shift the raw digest; command surface unchanged.
-  sessions: '3752a3a72dcfa7a53ea10f66ef4e2623e96d6428182212af3091fe6e03caf0c3',
+  // Recomputed for the fresh-review dedup: renameSession / toggleSessionPinned /
+  // archiveSession now forward to the shared lane's tauriSessions cluster instead
+  // of carrying byte-duplicate bodies, so the rename_session / set_session_pinned /
+  // set_session_archived invokes they owned left this file — every one of them
+  // still executes through the shared base, whose own pin below is unchanged.
+  // The unreachable draft-model binding was deleted in the same wave, taking its
+  // set_session_model invoke and one rollback delete_session duplicate with it.
+  // Net 28 -> 21 signatures; no command left the runtime surface.
+  sessions: 'c15fe7e4be3e5d21277bb175258fe9c4fdf1acd182b548c9bcb376ebde0c2f82',
   // Recomputed for the dead-code cleanup: the dead saveSettingsAndRestart
   // wrapper (save_settings_and_restart invoke) was removed — no production
   // caller; the plain saveSettings + restart_app path stays the update route.

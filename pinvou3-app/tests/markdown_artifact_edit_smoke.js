@@ -501,6 +501,35 @@ async function rec(results, name, pass, detail) {
     JSON.stringify({ hasEditable: removed.hasEditable, text: removed.text.slice(0, 160) }),
   );
 
+  // PR #940 审查 L08 P0 回归：此刻写回恒被拒绝（__MD_EXISTS__ === false），
+  // saveNow 持续返回 false。全屏面板的进入/退出是纯导航动作，不得被 flush
+  // 的落定口径吞掉——否则用户被困在整屏 portal 里只能重启应用。
+  await page.evaluate(() => {
+    document.querySelector('[data-testid="artifact-fullscreen-toggle"]')?.click();
+  });
+  await sleep(600);
+  const enteredFullscreen = await page.evaluate(() => !!document.querySelector('[data-testid="artifact-fullscreen-panel"]'));
+  await rec(
+    results,
+    'enters fullscreen while saves keep failing',
+    enteredFullscreen,
+    JSON.stringify({ enteredFullscreen }),
+  );
+  await page.evaluate(() => {
+    document.querySelector('[data-testid="artifact-fullscreen-panel"] [data-testid="artifact-fullscreen-toggle"]')?.click();
+  });
+  await sleep(600);
+  const exitedFullscreen = await page.evaluate(() => ({
+    fullscreen: !!document.querySelector('[data-testid="artifact-fullscreen-panel"]'),
+    sidePanel: !!document.querySelector('[data-testid="artifact-side-panel"]'),
+  }));
+  await rec(
+    results,
+    'exits fullscreen while saveNow keeps returning false',
+    !exitedFullscreen.fullscreen && exitedFullscreen.sidePanel,
+    JSON.stringify(exitedFullscreen),
+  );
+
   if (pageErrors.length) {
     await rec(results, 'no browser page errors', false, pageErrors.slice(0, 3).join(' | '));
   }

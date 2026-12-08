@@ -834,7 +834,7 @@ assert.match(webBridge,
   /invoke\("web_access_list_sessions"\)[\s\S]*?"web_access_list_archived_sessions"/,
   'Web history refreshes must use path-redacted session list commands');
 assert.match(remoteControlCommands,
-  /fn web_workspace_result[\s\S]*?format!\("web_workspace_\{\}_failed", operation\.as_str\(\)\)[\s\S]*?web_access_list_codex_workspace[\s\S]*?web_workspace_result\(WebWorkspaceOperation::Listing, result\)[\s\S]*?web_access_search_codex_workspace[\s\S]*?web_workspace_result\(WebWorkspaceOperation::Search, result\)[\s\S]*?web_access_preview_codex_workspace_file[\s\S]*?web_workspace_result\(WebWorkspaceOperation::Preview, result\)[\s\S]*?web_access_get_codex_workspace_changes[\s\S]*?web_workspace_result\(WebWorkspaceOperation::Changes, result\)[\s\S]*?web_access_get_codex_workspace_diff[\s\S]*?web_workspace_result\(WebWorkspaceOperation::Diff, result\)/,
+  /fn web_operation_result[\s\S]*?format!\("\{prefix\}_\{operation\}_failed"\)[\s\S]*?fn web_workspace_result[\s\S]*?web_operation_result\(\s*"Web code workspace",\s*"web_workspace",\s*operation\.as_str\(\),\s*result,?\s*\)[\s\S]*?web_access_list_codex_workspace[\s\S]*?web_workspace_result\(WebWorkspaceOperation::Listing, result\)[\s\S]*?web_access_search_codex_workspace[\s\S]*?web_workspace_result\(WebWorkspaceOperation::Search, result\)[\s\S]*?web_access_preview_codex_workspace_file[\s\S]*?web_workspace_result\(WebWorkspaceOperation::Preview, result\)[\s\S]*?web_access_get_codex_workspace_changes[\s\S]*?web_workspace_result\(WebWorkspaceOperation::Changes, result\)[\s\S]*?web_access_get_codex_workspace_diff[\s\S]*?web_workspace_result\(WebWorkspaceOperation::Diff, result\)/,
   'Web workspace RPC failures must not return host paths embedded in native errors');
 assert.match(remoteControlCommands,
   /web_access_get_codex_acp_timeline[\s\S]*?web_acp_result\(WebAcpOperation::Timeline/,
@@ -1175,8 +1175,15 @@ assert.doesNotMatch(webBridge, /async function saveSearchSettingsAndRestart/,
   'the desktop-only restart wrapper must stay off the web bridge');
 assert.match(main, /const saved = isWeb[\s\S]{0,180}saveSearchSettings\(search\)[\s\S]{0,180}saveSearchSettingsAndRestart\(search\)/,
   'the shared UI must save without requesting a desktop restart in WebUI');
-assert.match(webBridge, /state\.settings = await invoke\("web_access_update_settings"/,
+// The write paths publish through the shared publishSettings instead of
+// assigning state.settings inline: it applies the backend's canonical settings
+// AND invalidates in-flight get_settings read tokens, so a slow background
+// loadSettings can no longer overwrite a just-saved snapshot.
+assert.match(webBridge,
+  /const settings = await invoke\("web_access_update_settings", \{ patch \}\)[\s\S]{0,400}publishSettings\(state, settings\)/,
   'WebUI must keep the canonical settings returned by the desktop backend');
+assert.equal((webBridge.match(/publishSettings\(state, settings\)/g) || []).length, 2,
+  'both web settings write paths (saveSettings / saveSearchSettings) must publish the canonical backend settings');
 assert.match(webBridge, /web_access_update_settings", \{ patch: \{ (?:search: search|search) \} \}/,
   'WebUI search saves must send a narrow patch instead of a full settings snapshot');
 assert.match(remoteControlCommands, /web_access_update_settings\([\s\S]{0,120}patch: super::settings::WebSettingsPatch,[\s\S]{0,80}\) -> Result<UserPrefs, String>/,
