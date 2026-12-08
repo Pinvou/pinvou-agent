@@ -524,10 +524,27 @@ test('vendor lookup reads own properties only and the omitted-mode arm folds the
     '',
     'the dispatch maps the deepseek vendor before the preset: the Chat key',
   );
+  // The preset's Responses gate precedes the vendor fold
+  // (uses_responses_wire first in engine_route_provider): a claude stamp on
+  // the openai_responses preset really rides Responses.
   assert.equal(
     savedModelEffectiveRoute({ preset: 'openai_responses', vendor: 'claude', model: 'shared-model', base_url: 'https://relay.example/v1' }),
-    'anthropic_messages',
-    'the dispatch maps the claude vendor before the preset: Messages',
+    'openai_responses',
+    "the preset's Responses gate runs before the vendor fold",
+  );
+  // The catalog remap's openai participant is the LITERAL openai stamp —
+  // canonical aliases that map to the openai provider stay Chat.
+  assert.equal(
+    savedModelEffectiveRoute({ preset: 'openai_compatible', vendor: 'qwen', model: 'gpt-6.1-sol', base_url: 'https://api.openai.com/v1' }),
+    '',
+    'a mapped alias is not the remap literal openai participant: Chat',
+  );
+  // And the remap beats the vendor's Messages fold when its participant
+  // (openai preset included) fires.
+  assert.equal(
+    savedModelEffectiveRoute({ preset: 'openai', vendor: 'claude', model: 'gpt-6.1-sol', base_url: 'https://api.openai.com/v1' }),
+    'openai_responses',
+    "the Openai preset's remap runs before the vendor's Messages fold",
   );
   // The official catalog's Responses remap keeps its openai-vendor
   // participant (openai vendor + responses-model id + official host).

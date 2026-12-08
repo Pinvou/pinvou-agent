@@ -640,11 +640,29 @@ impl SavedModel {
                 );
             }
         }
-        // 隐式臂同样走 vendor-first 折叠（round-19 JensenChen28 P2）：
-        // dispatch 对 vendor 的解析先于 preset、与 endpoint_mode 无关——
-        // 显式 `chat` 臂记下的 vendor-owned Messages 身份，省略 mode 的
-        // 同记录必须一致，否则原生/前端去重把一条线的两种配置收成两行。
-        // 识别集外的戳（含继承名语义之外的自由元数据）保持 preset 回退。
+        // 隐式臂镜像 engine_route_provider 的真实合成（round-19
+        // JensenChen28 两条 P2）：uses_responses_wire 先于 provider——
+        // ① OpenaiResponses preset 的 Responses 门先于一切 vendor 解析
+        // （bridge.rs:1433，vendor=claude 也改派 Responses 线）；
+        // ② 官方目录改派的 openai 参与者是字面量 openai 戳或 Openai
+        // preset（qwen/gemini 等别名映射不是该门的参与者，bridge.rs:1436
+        // -1439）；随后才是 provider 的 vendor-first 折叠——识别 vendor
+        // 先于 preset（显式 `chat` 臂与省略 mode 的同记录收敛为同一身份，
+        // 识别集外的戳保持 preset 回退）。
+        if self.preset == ModelPreset::OpenaiResponses {
+            return "openai_responses".to_string();
+        }
+        let is_openai_route = self.preset == ModelPreset::Openai
+            || self
+                .vendor
+                .as_deref()
+                .is_some_and(|vendor| vendor.trim().eq_ignore_ascii_case("openai"));
+        if is_openai_route
+            && openai_responses_wire_model(&self.model)
+            && is_official_openai_base_url(&self.base_url)
+        {
+            return "openai_responses".to_string();
+        }
         let lowered_vendor = self
             .vendor
             .as_deref()
@@ -655,20 +673,10 @@ impl SavedModel {
         if vendor_route == Some("anthropic") {
             return "anthropic_messages".to_string();
         }
-        // 官方目录的 Responses 改派保持其 openai-vendor 参与者，先于
-        // vendor 的 Chat 默认（与 dispatch 的 is_openai_route 折叠同形）。
-        let is_openai_route = self.preset == ModelPreset::Openai || vendor_route == Some("openai");
-        if is_openai_route
-            && openai_responses_wire_model(&self.model)
-            && is_official_openai_base_url(&self.base_url)
-        {
-            return "openai_responses".to_string();
-        }
         if vendor_route.is_some() {
             return String::new();
         }
         match self.preset {
-            ModelPreset::OpenaiResponses => "openai_responses".to_string(),
             ModelPreset::Anthropic => "anthropic_messages".to_string(),
             _ => String::new(),
         }
@@ -2796,7 +2804,10 @@ mod tests {
         let mut genuine = saved_record("genuine1", "claude-opus-5-5", "https://relay.example/v1");
         genuine.preset = ModelPreset::OpenaiCompatible;
         assert_ne!(omitted.effective_route(), genuine.effective_route());
-        // Vendor precedence reaches every preset arm.
+        // Vendor precedence reaches the provider layer (a Chat-provider
+        // stamp on the Anthropic preset), but NOT the preset-owned
+        // Responses gates: uses_responses_wire runs BEFORE provider() in
+        // engine_route_provider.
         let mut chat_on_anthropic = saved_record("ca1", "shared-model", "https://relay.example/v1");
         chat_on_anthropic.preset = ModelPreset::Anthropic;
         chat_on_anthropic.vendor = Some("deepseek".into());
@@ -2805,16 +2816,36 @@ mod tests {
             "",
             "the dispatch maps the deepseek vendor before the preset: Chat"
         );
-        let mut messages_on_responses =
+        // round-19 22:48Z P2-A: the OpenaiResponses preset's gate precedes
+        // vendor dispatch (bridge.rs uses_responses_wire) — a claude stamp
+        // on it really rides the Responses wire, so the identity books
+        // Responses; the genuinely-Messages configuration is its
+        // explicit-`chat` sibling.
+        let mut responses_on_claude =
             saved_record("ra1", "shared-model", "https://relay.example/v1");
-        messages_on_responses.preset = ModelPreset::OpenaiResponses;
-        messages_on_responses.vendor = Some("claude".into());
+        responses_on_claude.preset = ModelPreset::OpenaiResponses;
+        responses_on_claude.vendor = Some("claude".into());
         assert_eq!(
-            messages_on_responses.effective_route(),
-            "anthropic_messages",
-            "the dispatch maps the claude vendor before the preset: Messages"
+            responses_on_claude.effective_route(),
+            "openai_responses",
+            "the preset's Responses gate runs before the vendor fold"
         );
-        // The catalog's openai-vendor Responses remap is preserved.
+        // round-19 22:48Z P2-B: the catalog remap's openai participant is
+        // the LITERAL openai stamp (or the Openai preset) — canonical
+        // aliases that merely map to the openai provider (qwen and friends)
+        // do not qualify and stay Chat.
+        let mut alias_on_official =
+            saved_record("alias1", "gpt-6.1-sol", "https://api.openai.com/v1");
+        alias_on_official.preset = ModelPreset::OpenaiCompatible;
+        alias_on_official.vendor = Some("qwen".into());
+        assert_eq!(
+            alias_on_official.effective_route(),
+            "",
+            "a mapped alias is not the remap's literal openai participant: Chat"
+        );
+        // The catalog's openai-vendor Responses remap is preserved, and it
+        // beats the vendor's Messages fold when its literal participant
+        // (or the Openai preset) fires.
         let mut catalog = saved_record("cat1", "gpt-6.1-sol", "https://api.openai.com/v1");
         catalog.preset = ModelPreset::OpenaiCompatible;
         catalog.vendor = Some("openai".into());
@@ -2823,6 +2854,14 @@ mod tests {
         official.preset = ModelPreset::Openai;
         official.vendor = Some("openai".into());
         assert_eq!(official.effective_route(), "openai_responses");
+        let mut claude_on_openai = saved_record("cat3", "gpt-6.1-sol", "https://api.openai.com/v1");
+        claude_on_openai.preset = ModelPreset::Openai;
+        claude_on_openai.vendor = Some("claude".into());
+        assert_eq!(
+            claude_on_openai.effective_route(),
+            "openai_responses",
+            "the Openai preset's remap runs before the vendor's Messages fold"
+        );
     }
 
     /// effective_route 的 Responses 臂端点矩阵（round-16 zhuowp P2）：URL
