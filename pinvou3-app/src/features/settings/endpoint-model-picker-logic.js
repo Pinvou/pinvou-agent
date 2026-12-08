@@ -134,6 +134,48 @@ const normalizeBaseUrlKey = baseUrl => {
  * @param {string|null|undefined} modelId Wire model id.
  * @returns {boolean} Whether the id matches the catalog Responses prefix set.
  */
+/**
+ * Vendor stamps the engine dispatch resolves BEFORE the preset match
+ * (prefs/model.rs `vendor_provider`, consumed by bridge.rs
+ * `Bridge::provider`): the value is the identity route key the record
+ * actually rides (`''` = a Chat provider; `'anthropic_messages'` = the
+ * native Messages arm). A vendor MISSING from this map is unrecognized —
+ * the dispatch maps it to `None` and continues to the preset match, so
+ * the identity fold takes the same preset fallback (Jensen 16:18Z P2;
+ * booking every nonempty stamp as Chat falsely collides an unknown relay
+ * on an Anthropic preset with a vendorless Chat sibling at the same
+ * (model, base_url)). The siliconflow CN/COM fork is resolved from the
+ * base URL by the dispatch; both spellings ride Chat either way, so one
+ * entry covers it. Mechanical cross-language pin:
+ * endpoint_model_picker.test.mjs extracts the Rust match-arm spellings
+ * and compares them with this map's keys.
+ */
+export const VENDOR_ROUTE_BY_PROVIDER_GROUP = {
+  deepseek: '',
+  kimi: '',
+  moonshot: '',
+  glm: '',
+  zai: '',
+  zhipu: '',
+  minimax: '',
+  openrouter: '',
+  siliconflow: '',
+  mimo: '',
+  xiaomi: '',
+  'xiaomi-mimo': '',
+  doubao: '',
+  volcengine: '',
+  anthropic: 'anthropic_messages',
+  claude: 'anthropic_messages',
+  xai: '',
+  grok: '',
+  qwen: '',
+  tencent: '',
+  openai: '',
+  gemini: '',
+  google: '',
+};
+
 export function isOpenaiResponsesWireModelId(modelId) {
   const lower = String(modelId || '').trim().toLowerCase();
   return lower.startsWith('gpt-6')
@@ -227,7 +269,14 @@ export function effectiveRouteKey(endpointMode, preset, modelId, baseUrl, vendor
     // Messages key whether that comes from its vendor or its preset, while
     // a vendor that maps to a Chat provider (including `vendor = "openai"`
     // on an Anthropic-preset record) folds to the empty Chat key even
-    // though the preset alone would say Messages. Unknown modes keep their
+    // though the preset alone would say Messages. RECOGNIZED-VENDORS-ONLY
+    // (Jensen 16:18Z P2): the dispatch maps a vendor outside the
+    // recognized table (prefs/model.rs `vendor_provider`) to `None` and
+    // CONTINUES to its preset match — unknown relay stamps on an
+    // Anthropic-preset record still ride native Messages at runtime, so
+    // booking their empty Chat key falsely collides them with a vendorless
+    // Chat sibling at the same (model, base_url). Unknown vendor metadata
+    // takes the same preset fallback as the dispatch. Unknown modes keep their
     // verbatim spelling (fail-safe distinctness); `responses`/`anthropic`
     // families keep verbatim too — the engine's wire treatment does not
     // follow the identity for those families today, so folding them here
@@ -235,8 +284,8 @@ export function effectiveRouteKey(endpointMode, preset, modelId, baseUrl, vendor
     // prefs/model.rs canonical_route_key (pinned mechanically below).
     if (explicit === 'chat' || explicit === 'full_chat_completions') {
       const mapped = (vendor || '').trim().toLowerCase();
-      if (mapped === 'anthropic' || mapped === 'claude') return 'anthropic_messages';
-      if (mapped) return '';
+      const recognized = VENDOR_ROUTE_BY_PROVIDER_GROUP[mapped];
+      if (recognized !== undefined) return recognized;
       return preset === 'anthropic' ? 'anthropic_messages' : '';
     }
     return explicit;

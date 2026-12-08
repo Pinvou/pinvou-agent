@@ -2693,6 +2693,66 @@ mod tests {
         );
     }
 
+    /// RECOGNIZED-VENDORS-ONLY（Jensen 16:18Z P2）：dispatch 把识别表外的
+    /// vendor 映射为 `None` 并继续 preset 匹配——未知中继戳（如
+    /// `relay-team`）在 Anthropic preset 上运行时仍走原生 Messages。身份
+    /// 若把任意非空 vendor 一律记为空 Chat 键，就会错记该记录的实际线，
+    /// 并在同 (model, base_url) 上与无 vendor 的 Chat 兄弟假性相撞。
+    /// 未识别的 vendor 元数据必须走与 dispatch 相同的 preset 回退；
+    /// 识别集（而非"非空即映射"）是判定门槛。
+    #[test]
+    fn effective_route_lets_unrecognized_vendors_fall_back_to_the_preset() {
+        // The thread witness: {preset: anthropic, vendor: "relay-team",
+        // endpoint_mode: "chat"} rides native Messages (vendor → None →
+        // preset match), so the identity books the Messages key.
+        let mut relay_chat = saved_record("relay1", "shared-model", "https://relay.example/v1");
+        relay_chat.preset = ModelPreset::Anthropic;
+        relay_chat.vendor = Some("relay-team".into());
+        relay_chat.endpoint_mode = Some("chat".into());
+        assert_eq!(
+            relay_chat.effective_route(),
+            "anthropic_messages",
+            "an unrecognized vendor takes the preset fallback the dispatch takes"
+        );
+
+        // The false-collision witness: a vendorless openai_compatible Chat
+        // record at the same (model, base_url) keeps the empty Chat key and
+        // no longer meets the relay record's identity.
+        let mut vendorless_chat = saved_record("chat1", "shared-model", "https://relay.example/v1");
+        vendorless_chat.preset = ModelPreset::OpenaiCompatible;
+        assert_ne!(
+            relay_chat.effective_route(),
+            vendorless_chat.effective_route(),
+            "the unknown-vendor Messages record stays distinct from the vendorless Chat sibling"
+        );
+
+        // The fallback is preset-owned: the same stamp on a Chat preset
+        // keeps the Chat key (dispatch → preset → Chat wire).
+        let mut relay_chat_on_openai =
+            saved_record("relay2", "shared-model", "https://relay.example/v1");
+        relay_chat_on_openai.preset = ModelPreset::OpenaiCompatible;
+        relay_chat_on_openai.vendor = Some("relay-team".into());
+        relay_chat_on_openai.endpoint_mode = Some("chat".into());
+        assert_eq!(
+            relay_chat_on_openai.effective_route(),
+            "",
+            "an unrecognized vendor on a Chat preset still books the Chat key"
+        );
+
+        // A recognized Chat-provider stamp keeps its Chat override (the
+        // recognized set, not merely any nonblank string, gates the
+        // fallback).
+        let mut deepseek_chat = saved_record("ds1", "shared-model", "https://relay.example/v1");
+        deepseek_chat.preset = ModelPreset::Anthropic;
+        deepseek_chat.vendor = Some("deepseek".into());
+        deepseek_chat.endpoint_mode = Some("chat".into());
+        assert_eq!(
+            deepseek_chat.effective_route(),
+            "",
+            "a recognized Chat-provider vendor overrides the Anthropic preset exactly like the dispatch"
+        );
+    }
+
     /// effective_route 的 Responses 臂端点矩阵（round-16 zhuowp P2）：URL
     /// 归一与 bridge `is_official_openai_base_url` 逐字同折（trim→剥尾斜杠
     /// →ASCII 小写→剥重复 /v1），vendor 腿大小写不敏感，显式

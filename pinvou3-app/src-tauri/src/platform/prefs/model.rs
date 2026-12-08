@@ -188,28 +188,82 @@ pub(crate) fn is_official_openai_base_url(base_url: &str) -> bool {
 /// `vendor = "openai"` on an Anthropic-preset record) rides Chat even
 /// though the preset alone would say Messages. Folding on the preset alone
 /// false-merges both directions.
+///
+/// The vendor resolution is RECOGNIZED-VENDORS-ONLY (Jensen 16:18Z P2):
+/// `Bridge::provider()` maps a vendor outside [`vendor_provider`] to `None`
+/// and CONTINUES to its preset match — an unknown relay stamp on an
+/// Anthropic-preset record still rides native Messages at runtime. Booking
+/// every nonempty vendor as the empty Chat key mis-books such a record and
+/// falsely collides it with a vendorless Chat sibling at the same
+/// (model, base_url). Unmapped vendor metadata must take the same preset
+/// fallback the dispatch takes; `vendor_provider` is the single source both
+/// layers fold through.
 pub(crate) fn canonical_route_key(mode: &str, preset: ModelPreset, vendor: Option<&str>) -> String {
     match mode {
         "chat" | "full_chat_completions" => {
-            match vendor
+            let lowered = vendor
                 .map(str::trim)
                 .filter(|value| !value.is_empty())
-                .map(|value| value.to_ascii_lowercase())
-            {
-                Some(ref lowered) if lowered == "anthropic" || lowered == "claude" => {
-                    "anthropic_messages".to_string()
-                }
+                .map(|value| value.to_ascii_lowercase());
+            match lowered.as_deref().and_then(vendor_provider) {
+                Some("anthropic") => "anthropic_messages".to_string(),
                 Some(_) => String::new(),
-                None => {
-                    if preset == ModelPreset::Anthropic {
-                        "anthropic_messages".to_string()
-                    } else {
-                        String::new()
-                    }
-                }
+                // Unrecognized (or absent) vendor metadata: the dispatch
+                // falls through to the preset match, so the identity does
+                // too.
+                None => preset_route_key(preset),
             }
         }
         other => other.to_string(),
+    }
+}
+
+/// Preset-owned route of the dispatch's final fallback (the wire a record
+/// rides when no recognized vendor claims it).
+fn preset_route_key(preset: ModelPreset) -> String {
+    if preset == ModelPreset::Anthropic {
+        "anthropic_messages".to_string()
+    } else {
+        String::new()
+    }
+}
+
+/// Single source of the vendor→provider table the engine dispatch resolves
+/// BEFORE the preset match (`bridge.rs Bridge::provider`). `None` = the
+/// vendor is not recognized and the dispatch continues to the preset — the
+/// identity fold (`canonical_route_key`) must treat it the same way. The
+/// siliconflow CN fork is resolved by the caller (it needs the base URL);
+/// both spellings ride the Chat wire either way.
+/// Mechanical cross-language pin: endpoint_model_picker.test.mjs extracts
+/// the match-arm spellings below and compares them with the JS map.
+pub(crate) fn vendor_provider(vendor_lowered: &str) -> Option<&'static str> {
+    match vendor_lowered {
+        "deepseek" => Some("deepseek"),
+        "kimi" | "moonshot" => Some("moonshot"),
+        "glm" | "zai" | "zhipu" => Some("zai"),
+        "minimax" => Some("minimax"),
+        // Aggregators have dedicated foundation routes
+        // (reasoning_content replay, thinking toggle at off, and
+        // OpenRouter's effort passthrough); routing by the saved
+        // vendor keeps those semantics instead of degrading to the
+        // generic openai wire (catalog groups added 2026-09-28).
+        "openrouter" => Some("openrouter"),
+        "siliconflow" => Some("siliconflow"),
+        "mimo" | "xiaomi" | "xiaomi-mimo" => Some("xiaomi-mimo"),
+        "doubao" | "volcengine" => Some("volcengine"),
+        // Anthropic uses the foundation's built-in anthropic provider
+        // (native Messages protocol, x-api-key auth) and must not fall
+        // into the OpenAI Chat Completions route.
+        "anthropic" | "claude" => Some("anthropic"),
+        "xai" | "grok" => Some("xai"),
+        // DashScope, Tencent Coding Plan, and Gemini have no
+        // corresponding built-in provider yet; keep the OpenAI Chat
+        // Completions wire route (Gemini officially offers an
+        // OpenAI-compatible endpoint), with the explicit
+        // reasoning_stream_style below preserving the separate
+        // thinking field.
+        "qwen" | "tencent" | "openai" | "gemini" | "google" => Some("openai"),
+        _ => None,
     }
 }
 

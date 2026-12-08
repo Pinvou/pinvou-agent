@@ -35,7 +35,8 @@ vm.runInContext(
   `this.filterModelRows = filterModelRows;\n` +
   `this.splitBatchAdd = splitBatchAdd;\n` +
   `this.FILTER_VISIBLE_ROW_LIMIT = FILTER_VISIBLE_ROW_LIMIT;\n` +
-  `this.ADD_ALL_BATCH_LIMIT = ADD_ALL_BATCH_LIMIT;\n`,
+  `this.ADD_ALL_BATCH_LIMIT = ADD_ALL_BATCH_LIMIT;\n` +
+  `this.VENDOR_ROUTE_BY_PROVIDER_GROUP = VENDOR_ROUTE_BY_PROVIDER_GROUP;\n`,
   ctx,
   { filename: srcPath },
 );
@@ -57,6 +58,7 @@ const {
   splitBatchAdd,
   FILTER_VISIBLE_ROW_LIMIT,
   ADD_ALL_BATCH_LIMIT,
+  VENDOR_ROUTE_BY_PROVIDER_GROUP,
 } = ctx;
 
 // vm 里创建的数组/对象/Set 属于另一个 realm,与宿主字面量 deepStrictEqual 会因
@@ -384,6 +386,77 @@ test('effectiveRouteKey canonicalizes the explicit Chat family (round-16b follow
   const vendorOpenaiKeys = modelDuplicationKeys('shared-model', 'https://relay.example/v1', effectiveRouteKey('chat', 'anthropic', 'shared-model', 'https://relay.example/v1', 'openai'), 'anthropic');
   const vendorlessAnthropicSaved = savedModelKeys([{ id: 'va3', model: 'claude-opus-5-5', base_url: 'https://relay.example/v1', preset: 'anthropic' }]);
   assert.ok(!keysHit(vendorOpenaiKeys, vendorlessAnthropicSaved), 'the reverse pair keeps distinct keys (Chat vs the vendorless Anthropic Messages sibling)');
+});
+test('effectiveRouteKey lets unrecognized vendors fall back to the preset (round-16b Jensen 16:18Z P2)', () => {
+  // The dispatch maps a vendor outside the recognized table to `None` and
+  // CONTINUES to its preset match — {preset:'anthropic', vendor:'relay-team',
+  // endpoint_mode:'chat'} rides native Messages at runtime. The identity
+  // must book the Messages key, not the empty Chat key that falsely
+  // collides with a vendorless Chat sibling at the same (model, base_url).
+  assert.equal(
+    effectiveRouteKey('chat', 'anthropic', 'shared-model', 'https://relay.example/v1', 'relay-team'),
+    'anthropic_messages',
+    'an unrecognized vendor takes the preset fallback the dispatch takes',
+  );
+  const relayKeys = modelDuplicationKeys(
+    'shared-model',
+    'https://relay.example/v1',
+    effectiveRouteKey('chat', 'anthropic', 'shared-model', 'https://relay.example/v1', 'relay-team'),
+    'anthropic',
+  );
+  const vendorlessChatSaved = savedModelKeys([{
+    id: 'chat1',
+    model: 'shared-model',
+    base_url: 'https://relay.example/v1',
+    preset: 'openai_compatible',
+  }]);
+  assert.ok(
+    !keysHit(relayKeys, vendorlessChatSaved),
+    'the unknown-vendor Messages record stays distinct from the vendorless Chat sibling',
+  );
+  assert.equal(
+    effectiveRouteKey('chat', 'openai_compatible', 'shared-model', 'https://relay.example/v1', 'relay-team'),
+    '',
+    'the same stamp on a Chat preset still books the Chat key (preset fallback)',
+  );
+  assert.equal(
+    effectiveRouteKey('chat', 'anthropic', 'shared-model', 'https://relay.example/v1', 'deepseek'),
+    '',
+    'a recognized Chat-provider vendor keeps overriding the Anthropic preset',
+  );
+  // Mechanical cross-language pin: the recognized vendor table itself must
+  // match the Rust dispatch arm (prefs/model.rs vendor_provider) — a vendor
+  // added on one side would otherwise silently drift on the other, and the
+  // two layers would disagree about which stamps take the preset fallback.
+  const rustSrc = fs.readFileSync(
+    path.join(root, 'src-tauri', 'src', 'platform', 'prefs', 'model.rs'),
+    'utf8',
+  );
+  const fnStart = rustSrc.indexOf('pub(crate) fn vendor_provider(');
+  assert.notStrictEqual(fnStart, -1, 'prefs/model.rs vendor_provider moved — update this guard');
+  const fnBody = rustSrc.slice(fnStart, rustSrc.indexOf('\n}', fnStart));
+  // Vendor spellings sit LEFT of the match arrow; provider values sit right
+  // of it and must not leak into the vendor set.
+  const rustVendors = [];
+  for (const line of fnBody.split('\n')) {
+    const arrow = line.indexOf('=>');
+    if (arrow === -1) continue;
+    for (const match of line.slice(0, arrow).matchAll(/"([^"]+)"/g)) rustVendors.push(match[1]);
+  }
+  const jsVendors = Object.keys(VENDOR_ROUTE_BY_PROVIDER_GROUP);
+  assert.deepStrictEqual(
+    [...jsVendors].sort((a, b) => a.localeCompare(b)),
+    [...new Set(rustVendors)].sort((a, b) => a.localeCompare(b)),
+    'the recognized vendor table must match the Rust dispatch arm',
+  );
+  // The Messages arms are the same spellings on both layers.
+  for (const vendor of ['anthropic', 'claude']) {
+    assert.equal(VENDOR_ROUTE_BY_PROVIDER_GROUP[vendor], 'anthropic_messages');
+    assert.ok(
+      new RegExp(`"${vendor}"`).test(fnBody),
+      `${vendor} stays a Messages vendor in the Rust arm`,
+    );
+  }
 });
 test('splitBatchAdd folds the vendor into the batch plan (round-16b zhuowp P2)', () => {
   // A vendor-stamped official Responses record on disk (as the CLI lands

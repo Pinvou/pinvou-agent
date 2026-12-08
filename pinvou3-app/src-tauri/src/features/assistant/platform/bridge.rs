@@ -1249,38 +1249,19 @@ impl Pinvou3Bridge {
             .map(str::trim)
             .filter(|vendor| !vendor.is_empty())
         {
-            let provider = match vendor.to_ascii_lowercase().as_str() {
-                "deepseek" => Some("deepseek"),
-                "kimi" | "moonshot" => Some("moonshot"),
-                "glm" | "zai" | "zhipu" => Some("zai"),
-                "minimax" => Some("minimax"),
-                // Aggregators have dedicated foundation routes
-                // (reasoning_content replay, thinking toggle at off, and
-                // OpenRouter's effort passthrough); routing by the saved
-                // vendor keeps those semantics instead of degrading to the
-                // generic openai wire (catalog groups added 2026-09-28).
-                "openrouter" => Some("openrouter"),
-                "siliconflow" => Some(if is_siliconflow_cn_base_url(&self.base_url()) {
-                    "siliconflow-cn"
-                } else {
-                    "siliconflow"
-                }),
-                "mimo" | "xiaomi" | "xiaomi-mimo" => Some("xiaomi-mimo"),
-                "doubao" | "volcengine" => Some("volcengine"),
-                // Anthropic uses the foundation's built-in anthropic provider
-                // (native Messages protocol, x-api-key auth) and must not fall
-                // into the OpenAI Chat Completions route.
-                "anthropic" | "claude" => Some("anthropic"),
-                "xai" | "grok" => Some("xai"),
-                // DashScope, Tencent Coding Plan, and Gemini have no
-                // corresponding built-in provider yet; keep the OpenAI Chat
-                // Completions wire route (Gemini officially offers an
-                // OpenAI-compatible endpoint), with the explicit
-                // reasoning_stream_style below preserving the separate
-                // thinking field.
-                "qwen" | "tencent" | "openai" | "gemini" | "google" => Some("openai"),
-                _ => None,
-            };
+            // Single-source vendor table (prefs::model::vendor_provider):
+            // the identity fold (canonical_route_key) resolves the SAME
+            // table, and an unrecognized vendor returns None here — the
+            // dispatch continues to the preset match below, and the identity
+            // must take that same preset fallback (Jensen 16:18Z P2).
+            let provider =
+                prefs::model::vendor_provider(&vendor.to_ascii_lowercase()).map(|provider| {
+                    if provider == "siliconflow" && is_siliconflow_cn_base_url(&self.base_url()) {
+                        "siliconflow-cn"
+                    } else {
+                        provider
+                    }
+                });
             if let Some(provider) = provider {
                 return provider.to_string();
             }
