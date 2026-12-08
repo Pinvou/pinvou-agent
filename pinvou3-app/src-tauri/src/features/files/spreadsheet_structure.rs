@@ -936,18 +936,23 @@ mod tests {
             cells.next_formula().unwrap().unwrap().get_position(),
             (0, 0)
         );
-        // calamine 0.39(RUSTSEC-2026-0628)取出 A1 公式后,在真实行号越界处
-        // 以 RowNumberOverflow 拒读余下行(0.38 尚能取出对角格)。三种恶意
-        // .rels 变体下失败点一致,证明变体没有改变读取器解析的工作簿,
-        // 守卫与读取器的镜像关系保持成立;值路径的整表拒读契约由
-        // ingest_office 的 overflow_row_sheet_is_skipped_without_panic 固定。
-        let error = cells
+        // calamine 0.39(RUSTSEC-2026-0628 修复版)对本 fixture 的对角格
+        // 照常产出:该格在真实行号 (1048575,16383),处于 0.39 的读取域内,
+        // 第二次 next_formula 取到的就是这一格本身——三种恶意 .rels 变体
+        // 下取点一致,证明变体没有改变读取器解析的工作簿,守卫与读取器的
+        // 镜像关系保持成立。RowNumberOverflow 的整表拒读契约针对的是
+        // 读取域之外的行号(u32::MAX 行),由 overflow_row_fixture 一族
+        // 固定(含 ingest_office 的
+        // overflow_row_sheet_is_skipped_without_panic),与本 fixture 的
+        // 读取域内角格是两条独立语义,不得混用。
+        let corner = cells
             .next_formula()
-            .expect_err("0.39 应以行号溢出拒读余下内容")
-            .to_string();
-        assert!(
-            error.contains("row number overflow"),
-            "unexpected reader error: {error}"
+            .expect("0.39 应继续产出余下公式")
+            .expect("读取域内的对角格应可读");
+        assert_eq!(
+            corner.get_position(),
+            (1_048_575, 16_383),
+            "恶意 .rels 变体不得改变读取器解析的工作簿"
         );
     }
 
