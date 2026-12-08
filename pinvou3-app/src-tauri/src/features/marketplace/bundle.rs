@@ -750,8 +750,7 @@ fn parse_credential_target(target: &str) -> CredentialTarget {
 
 /// 从 MCP ToolManifest 收敛凭据声明（修复方案一）：config_fields → credentials，
 /// secret_env/secret_headers 按 target 映射（env/bearer），required 语义保留。
-/// `pub(crate)`：存储层 `store::legacy_mcp_records` 复用同一推导取凭据 key。
-pub(crate) fn tool_credentials(tool: &super::ToolManifest) -> Vec<CredentialSpec> {
+fn tool_credentials(tool: &super::ToolManifest) -> Vec<CredentialSpec> {
     dedup_credential_declarations(tool, |key, target, required, _| CredentialSpec {
         key,
         target,

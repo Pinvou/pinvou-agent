@@ -9,6 +9,10 @@
 
 use std::path::Path;
 
+// 内容侧私钥检测用基座 `pinvou-knowledge` 的共享实现（同一套 marker / 8 KiB 头窗 /
+// 「证书不算」规则），不在本模块另抄一份 —— 安全原语双份会随基座演进静默漂移。
+use pinvou_knowledge::looks_like_secret_material;
+
 use super::{IngestResult, binary_placeholder, estimate_tokens, redacted_secret_placeholder};
 
 /// 已知文本扩展名（txt/md/json/csv/...）的摄入：读字节 → 私钥内容兜底 → 统一解码。
@@ -95,26 +99,6 @@ pub(super) fn sniff_text_or_binary(
         byte_size,
         warning: encoding_warning,
     }
-}
-
-/// 内容侧私钥检测:捕获改了名 / 无扩展名 / 套了 .txt 外壳的私钥(如 `id_rsa`、
-/// `server-key`、`backup.txt` 里贴了 PEM)。PEM 私钥头和 OpenSSH magic 都在文件开头,
-/// 故只看前 8 KiB 即可。**不**匹配 `-----BEGIN CERTIFICATE-----`(证书可公开)。
-pub(super) fn looks_like_secret_material(bytes: &[u8]) -> bool {
-    const MARKERS: &[&[u8]] = &[
-        b"-----BEGIN PRIVATE KEY-----",
-        b"-----BEGIN RSA PRIVATE KEY-----",
-        b"-----BEGIN DSA PRIVATE KEY-----",
-        b"-----BEGIN EC PRIVATE KEY-----",
-        b"-----BEGIN OPENSSH PRIVATE KEY-----",
-        b"-----BEGIN ENCRYPTED PRIVATE KEY-----",
-        b"-----BEGIN PGP PRIVATE KEY BLOCK-----",
-        b"openssh-key-v1",
-    ];
-    let head = &bytes[..bytes.len().min(8192)];
-    MARKERS
-        .iter()
-        .any(|m| head.windows(m.len()).any(|w| w == *m))
 }
 
 /// 对字节内容做嗅探,判定是文本还是二进制。只看前 `SNIFF_BYTES` 字节即可下结论
