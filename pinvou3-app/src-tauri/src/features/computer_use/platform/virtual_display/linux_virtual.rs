@@ -490,10 +490,23 @@ impl StderrDrain {
 /// swept the registry, and a registration arriving then must not
 /// resurrect an uncancelled worker — `closed` rejects (and immediately
 /// cancels) every registration that lands past the sweep.
+///
+/// `load` is the single open-capacity authority (round-9 review P2, the
+/// reservation model): every admitted open takes exactly one reservation
+/// at the gate, in the same locked critical section that checks the cap;
+/// the handoff decision point converts it into a published worker (the
+/// count does not change) or releases it when no worker will exist; a
+/// finished worker's prune releases it; and Stop's rotation retires the
+/// whole generation's reservations together with the registry. This
+/// closes the leader-death -> worker-publish window where neither
+/// `children` nor `workers` could observe the retained load and an open
+/// at the cap boundary could over-admit — at the cost of a dead leader
+/// briefly still holding its slot until its handoff decides.
 #[derive(Default)]
 struct StderrDrainRegistry {
     closed: bool,
     workers: Vec<StderrDrain>,
+    load: usize,
 }
 
 /// Lock the drain registry, surviving a poisoned mutex (the worker body
@@ -507,25 +520,61 @@ fn lock_stderr_drains(
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// Prune finished workers and release their reservations (their pipe hit
+/// EOF: the retained work they covered is done). The caller holds the
+/// registry lock; past the lifecycle fence there is nothing left to
+/// account. Returns the count of the still-active workers.
+fn prune_finished_and_release_locked(registry: &mut StderrDrainRegistry) -> usize {
+    if registry.closed {
+        return 0;
+    }
+    let before = registry.workers.len();
+    registry.workers.retain(|worker| !worker.is_finished());
+    registry.load = registry
+        .load
+        .saturating_sub(before - registry.workers.len());
+    registry.workers.len()
+}
+
+/// Release one open-capacity reservation: the launch failed after
+/// admission, or the handoff decided no drain worker will exist (every
+/// writer already gone inside the settle/poll window, or the worker spawn
+/// failed). A no-op past the lifecycle fence — Stop/Drop already retired
+/// the whole generation's reservations together with the registry.
+fn release_stderr_drain_slot(drains: &std::sync::Mutex<StderrDrainRegistry>) {
+    let mut registry = lock_stderr_drains(drains);
+    if registry.closed {
+        return;
+    }
+    registry.load = registry.load.saturating_sub(1);
+}
+
 /// Prune finished workers and record a new one. Repeated opens must not
 /// accumulate finished handles: every push first drops the workers whose
-/// thread has already exited (their pipe hit EOF), and an incoming handle
-/// that is ITSELF already finished is dropped instead of appended — the
-/// registry holds at most the still-writing survivors.
+/// thread has already exited (their pipe hit EOF, releasing their
+/// reservations), and an incoming handle that is ITSELF already finished
+/// is dropped instead of appended, its reservation released with it — the
+/// registry holds at most the still-writing survivors. The push CONVERTS
+/// the caller's outstanding admission reservation into this worker: it
+/// adds no load of its own, and every caller (the early-exit handoff and
+/// the post-reap handoff) holds exactly one from passing the open gate.
 fn record_stderr_drain(drains: &std::sync::Mutex<StderrDrainRegistry>, drain: StderrDrain) {
     let mut registry = lock_stderr_drains(drains);
     if registry.closed {
         // Lifecycle fence: past Stop/Drop the sink contract is gone; the
         // worker is cancelled immediately (its next pass check ends it) and
-        // the handle is dropped detached.
+        // the handle is dropped detached. The admission reservation it
+        // carried is retired with the closed generation.
         drain
             .cancel
             .store(true, std::sync::atomic::Ordering::SeqCst);
         return;
     }
-    registry.workers.retain(|existing| !existing.is_finished());
+    prune_finished_and_release_locked(&mut registry);
     if !drain.is_finished() {
         registry.workers.push(drain);
+    } else {
+        registry.load = registry.load.saturating_sub(1);
     }
 }
 
@@ -1053,44 +1102,44 @@ impl VirtualX11Backend {
         self.write_pidfile_warn();
     }
 
-    /// The `open` entry's bounded-launch gate (R8 minor): prune unverifiable
-    /// records first (dead or pid-recycled children stop counting against
-    /// the cap), then refuse to launch past [`MAX_OPEN_CHILDREN`]. The
-    /// error names no program (redaction contract). Split from `open_app`
-    /// so the cap is drivable — and pinnable — without spawning Xvfb; the
-    /// decision itself is the shared [`open_capacity_rejected`] (one pinned
-    /// home for the cap semantic on every stack).
-    /// Drop finished drain workers (their thread already exited at EOF)
-    /// and return the count of the still-active ones. The open gate counts
-    /// this beside the recorded apps (round-9 review P2) so retained
-    /// diagnostic work stays inside the launch limit until it completes —
-    /// without ever cancelling it (diagnostics for still-running apps are
-    /// preserved).
-    fn prune_finished_stderr_drains(&mut self) -> usize {
-        let mut registry = lock_stderr_drains(&self.stderr_drains);
-        if registry.closed {
-            return 0;
-        }
-        registry.workers.retain(|worker| !worker.is_finished());
-        registry.workers.len()
-    }
-
+    /// The `open` entry's bounded-launch gate (R8 minor): refuse to launch
+    /// past [`MAX_OPEN_CHILDREN`]. The error names no program (redaction
+    /// contract). Split from `open_app` so the cap is drivable — and
+    /// pinnable — without spawning Xvfb; the decision itself is the shared
+    /// [`open_capacity_rejected`] (one pinned home for the cap semantic on
+    /// every stack).
+    /// Round-9 review P2, the reservation model: the capacity authority is
+    /// the drain registry's `load`, and the whole decision — prune finished
+    /// workers (releasing their reservations), read the outstanding load,
+    /// take exactly one reservation for this launch — happens inside ONE
+    /// critical section on that registry. Every admitted launch is covered
+    /// by its reservation from admission through the reaper handoff, so the
+    /// leader-death -> worker-publish window (a reaped leader whose worker
+    /// is not yet published) can no longer make two observations disagree
+    /// and over-admit past the cap. A dead leader briefly still holds its
+    /// slot until its handoff decides — never double-counted, and released
+    /// the moment the handoff knows. `children` is pruned beside it for
+    /// kill/pidfile truthfulness only; it no longer feeds the cap.
     fn ensure_open_capacity(&mut self) -> Result<(), ComputerUseError> {
         self.prune_dead_children();
+        let mut registry = lock_stderr_drains(&self.stderr_drains);
+        if registry.closed {
+            // Generation retired (Stop rotated the registry / Drop): no
+            // retained load is left to count.
+            return Ok(());
+        }
+        let active_workers = prune_finished_and_release_locked(&mut registry);
         // Round-9 review P2: outstanding diagnostic drains are load too —
-        // each holds a thread and a pipe until its last writer exits, and
-        // an app that exited early behind a surviving descendant leaves
-        // exactly such a worker behind. Count the still-active workers next
-        // to the recorded apps (finished ones prune first, the same
-        // live-only pass the cap gives records) so later opens reject while
-        // the session carries the retained work instead of failing from
-        // unaccounted resources past a cap that looked available.
-        // Diagnostics for still-running apps are preserved — the count
-        // never cancels anything.
-        let active_drains = self.prune_finished_stderr_drains();
-        let recorded = self.children.len() + active_drains;
+        // each holds a thread and a pipe until its last writer exits — and
+        // since the reservation model the load covers the whole retained
+        // set: published workers, live leaders, and launches in the handoff
+        // window alike. Later opens reject while the session carries that
+        // work instead of failing from unaccounted resources past a cap
+        // that looked available. Diagnostics for still-running apps are
+        // preserved — nothing here cancels anything.
+        let recorded = registry.load;
         if open_capacity_rejected(recorded) {
-            return Err(ComputerUseError::failed(if active_drains == 0 {
+            return Err(ComputerUseError::failed(if active_workers == 0 {
                 format!(
                     "open: the session already has {MAX_OPEN_CHILDREN} apps recorded as \
                      running on the isolated display; stop the session or let some \
@@ -1105,6 +1154,10 @@ impl VirtualX11Backend {
                 )
             }));
         }
+        // Admit: exactly one reservation now covers this launch until its
+        // handoff converts it into a published worker, releases it (no
+        // worker will exist), or the generation's Stop rotation retires it.
+        registry.load += 1;
         Ok(())
     }
 
@@ -1115,8 +1168,10 @@ impl VirtualX11Backend {
     /// implicitly kills every X client of the dead server; pruning keeps the
     /// recorded children truthful, and the pidfile catches up at the next
     /// write (record_child, the respawn spawn, the reaper-failure fallback).
-    /// Called on the respawn path and at the open gate (the cap counts LIVE
-    /// records only).
+    /// Called on the respawn path and at the open gate (the prune serves the
+    /// kill/pidfile bookkeeping only — the capacity accounting lives in the
+    /// drain registry's reservations, so a pruned record does not free a
+    /// launch slot; the handoff decision does).
     fn prune_dead_children(&mut self) {
         let before = self.children.len();
         self.children.retain(child_identity_matches);
@@ -2610,7 +2665,14 @@ impl ComputerUseBackend for VirtualX11Backend {
         // BEFORE the old sweep: late registrations of the old generation
         // land on the old Arc during this window and are fenced by its
         // closed flag; simply reopening the old registry would revive the
-        // late-registration race.
+        // late-registration race. The rotation is also the capacity
+        // model's "session generation retires" arm: every outstanding
+        // open-capacity reservation of the old generation (admitted
+        // launches between admission and their handoff, plus published
+        // workers) is retired wholesale with the registry — the fresh
+        // generation starts at load 0, and the old Arc's closed fence
+        // turns every late handoff release/publish into a no-op /
+        // cancel-on-arrival.
         let old_drains = std::mem::replace(
             &mut self.stderr_drains,
             Arc::new(std::sync::Mutex::new(StderrDrainRegistry::default())),
@@ -2666,12 +2728,20 @@ impl ComputerUseBackend for VirtualX11Backend {
         // against it.
         command.current_dir(crate::platform::paths::user_home_dir());
         std_process_group_leader(&mut command);
-        let mut child = command.spawn().map_err(|error| {
-            // The program name is model free text — never echo it into an
-            // error (it lands in the audit log with the record; same contract
-            // as the chord/typed-text redaction).
-            ComputerUseError::failed(format!("open: cannot spawn the requested program: {error}"))
-        })?;
+        let mut child = match command.spawn() {
+            Ok(child) => child,
+            Err(error) => {
+                // The launch never materialized: the admission reservation
+                // converted into nothing, so it is released here.
+                release_stderr_drain_slot(&self.stderr_drains);
+                // The program name is model free text — never echo it into an
+                // error (it lands in the audit log with the record; same contract
+                // as the chord/typed-text redaction).
+                return Err(ComputerUseError::failed(format!(
+                    "open: cannot spawn the requested program: {error}"
+                )));
+            }
+        };
         let pid = child.id();
         // Read the kill identity BEFORE anything can reap the Child: the
         // held, unreaped handle pins the pid (this file's own held-handle
@@ -2755,10 +2825,13 @@ impl ComputerUseBackend for VirtualX11Backend {
                         );
                     }
                     Err(error) => {
-                        // The failed spawn dropped the closure, and with it the
-                        // read end: the straggler gets EPIPE on its next write.
-                        // Its parent — the app that was opened — is gone already,
-                        // so nothing that was launched for the model is lost.
+                        // No worker will exist, so the handoff releases the
+                        // admission reservation. The failed spawn dropped the
+                        // closure, and with it the read end: the straggler gets
+                        // EPIPE on its next write. Its parent — the app that
+                        // was opened — is gone already, so nothing that was
+                        // launched for the model is lost.
+                        release_stderr_drain_slot(&self.stderr_drains);
                         log::warn!(
                             "[computer_use] virtual display: cannot spawn the open_app stderr \
                              drain thread ({error}); a process that inherited the exited app's \
@@ -2766,6 +2839,11 @@ impl ComputerUseBackend for VirtualX11Backend {
                         );
                     }
                 }
+            } else {
+                // Every writer already exited inside the settle window: the
+                // pipe is gone, nothing is retained, and the admission
+                // reservation is released.
+                release_stderr_drain_slot(&self.stderr_drains);
             }
             return Ok(pid);
         }
@@ -2810,14 +2888,18 @@ impl ComputerUseBackend for VirtualX11Backend {
             self.write_pidfile_warn();
         }
         if killed_by_fallback {
-            // The reaper-failure path just killed this app: nothing of it
-            // stays recorded (a dead pid in the recorded-children list is
+            // The reaper-failure path just killed this app, and no reaper
+            // thread exists to make the handoff decision — the dropped
+            // closure took the stderr read end with it — so the admission
+            // reservation is released here. Nothing of the launch stays
+            // recorded (a dead pid in the recorded-children list is
             // dead weight — every identity gate would only ever skip it) and
             // the log states the real outcome instead of "launched" for an
             // app we killed (R16). The RECEIPT must not claim a running pid
             // either (R18): a success would make the model judge the
             // follow-up screenshot against a desktop it believes holds the
             // app.
+            release_stderr_drain_slot(&self.stderr_drains);
             log::warn!(
                 "[computer_use] virtual display: killed and reaped {} on {} \
                  (pid {pid}) after the reaper-thread failure",
@@ -2911,6 +2993,11 @@ fn reap_and_drain(
         std::thread::sleep(OPEN_WATCH_POLL);
     }
     let _ = child.wait();
+    // The handoff decision point: the launch's open-capacity reservation is
+    // settled HERE, by the only party that knows whether a worker will be
+    // published. A published worker converts the reservation (the count does
+    // not change); every no-worker outcome releases it, so the leader-death
+    // -> worker-publish window stays covered by exactly one reservation.
     if stderr.is_some() {
         match spawn_stderr_drain_worker(stderr) {
             Ok((cancel, worker)) => {
@@ -2923,10 +3010,12 @@ fn reap_and_drain(
                 );
             }
             Err(error) => {
+                // No worker will exist: release the admission reservation.
                 // The failed spawn dropped the closure, and with it the
                 // read end: the straggler gets EPIPE on its next write.
                 // Its parent — the app that was opened — is reaped already,
                 // so nothing that was launched for the model is lost.
+                release_stderr_drain_slot(&drains);
                 log::warn!(
                     "[computer_use] virtual display: cannot spawn the post-reap stderr \
                      drain worker ({error}); a process that inherited the exited app's \
@@ -2934,6 +3023,11 @@ fn reap_and_drain(
                 );
             }
         }
+    } else {
+        // The pipe hit EOF inside the poll loop (every writer gone): no
+        // worker will exist, so the handoff releases the admission
+        // reservation.
+        release_stderr_drain_slot(&drains);
     }
 }
 
@@ -4300,36 +4394,33 @@ mod tests {
         }
     }
 
-    /// The `open` cap pin (R8 minor): MAX_OPEN_CHILDREN live records must
+    /// The `open` cap pin (R8 minor): a cap of admitted launches must
     /// refuse another launch with the count-only error, and one freed slot
     /// must pass — removing the gate from `ensure_open_capacity` (or the
-    /// call in `open_app`) fails the first assertion. The records point at
-    /// ONE real live process with its real start time, so the prune pass in
-    /// the gate keeps them (the cap applies to live apps only).
+    /// call in `open_app`) fails the first assertion. The cap counts the
+    /// drain registry's reservations (one taken per admission, held from
+    /// admission through the handoff), so the fill is MAX_OPEN_CHILDREN
+    /// admissions and freeing a slot is exactly the handoff's release
+    /// decision.
     #[test]
     fn open_capacity_refuses_past_the_cap_and_passes_below() {
         let dir = tempfile::Builder::new()
             .prefix("pinvou3-cu-open-cap-")
             .tempdir()
             .expect("temp session dir");
-        let mut sleeper = Command::new("sleep")
-            .arg("30")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn sleep fixture");
-        let pid = sleeper.id();
-        let _leak_guard = KillOnDrop(pid);
-        let starttime = process_starttime(pid).expect("read the fixture's start time");
         let mut backend = backend_with_wm(None, dir.path());
-        backend.children = (0..MAX_OPEN_CHILDREN)
-            .map(|_| ChildRecord {
-                pid,
-                program: "sleep".to_string(),
-                starttime,
-            })
-            .collect();
+        for _ in 0..MAX_OPEN_CHILDREN {
+            backend
+                .ensure_open_capacity()
+                .expect("each admission below the cap must pass");
+        }
+        {
+            let registry = lock_stderr_drains(&backend.stderr_drains);
+            assert_eq!(
+                registry.load, MAX_OPEN_CHILDREN,
+                "each admission must hold exactly one reservation"
+            );
+        }
         let error = backend
             .ensure_open_capacity()
             .err()
@@ -4338,55 +4429,45 @@ mod tests {
             error.to_string().contains("32 apps recorded as running"),
             "the cap error must carry the count-only wording (no program text): {error}"
         );
-        // One slot free → the gate passes (no spawn happened; the records
-        // survive the prune because they verify against the live fixture).
-        backend.children.pop();
+        // One slot freed (the handoff decided no worker will exist) → the
+        // gate passes, and the passing gate itself takes the new launch's
+        // reservation.
+        release_stderr_drain_slot(&backend.stderr_drains);
         backend
             .ensure_open_capacity()
             .expect("below the cap the gate passes");
-        assert_eq!(
-            backend.children.len(),
-            MAX_OPEN_CHILDREN - 1,
-            "the prune must keep live verified records"
-        );
-        let _ = sleeper.kill();
-        let _ = sleeper.wait();
+        {
+            let registry = lock_stderr_drains(&backend.stderr_drains);
+            assert_eq!(
+                registry.load, MAX_OPEN_CHILDREN,
+                "the freed slot is back to one held reservation for the new launch"
+            );
+        }
     }
 
     /// Round-9 review P2: outstanding diagnostic drains are load the cap
-    /// must see — cap-minus-one live records plus two still-active drain
-    /// workers must REFUSE the launch (pre-fix they passed, leaving the
-    /// retained work unaccounted), the refusal names the retained drains,
-    /// and once the drains complete the same gate passes without touching
-    /// the diagnostics of anything still running.
+    /// must see — a cap full of reservations where two have already been
+    /// converted into still-active drain workers must REFUSE the next
+    /// launch (pre-fix the retained work was unaccounted), the refusal
+    /// names the retained drains, and once the drains complete their
+    /// reservations are released with the prune so the same gate passes
+    /// without touching the diagnostics of anything still running.
     #[test]
     fn open_capacity_counts_retained_diagnostic_drains_toward_the_cap() {
         let dir = tempfile::Builder::new()
             .prefix("pinvou3-cu-open-drains-")
             .tempdir()
             .expect("temp session dir");
-        let mut sleeper = Command::new("sleep")
-            .arg("30")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn sleep fixture");
-        let pid = sleeper.id();
-        let _leak_guard = KillOnDrop(pid);
-        let starttime = process_starttime(pid).expect("read the fixture's start time");
         let mut backend = backend_with_wm(None, dir.path());
-        backend.children = (0..MAX_OPEN_CHILDREN - 1)
-            .map(|_| ChildRecord {
-                pid,
-                program: "sleep".to_string(),
-                starttime,
-            })
-            .collect();
-        // Two still-active drain workers: sleeping on their own cancel
-        // tokens (a real worker sleeps on it between bounded passes).
+        // Two retained drain workers, each behind its own admission (the
+        // handoff's conversion: publishing a worker spends its launch's
+        // reservation, it does not add another). They sleep on their own
+        // cancel tokens (a real worker sleeps on it between bounded passes).
         let mut cancels = Vec::new();
         for _ in 0..2 {
+            backend
+                .ensure_open_capacity()
+                .expect("each admission below the cap must pass");
             let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let loop_cancel = Arc::clone(&cancel);
             let worker = std::thread::Builder::new()
@@ -4405,22 +4486,28 @@ mod tests {
                 },
             );
         }
+        for _ in 0..MAX_OPEN_CHILDREN - 2 {
+            backend
+                .ensure_open_capacity()
+                .expect("each admission below the cap must pass");
+        }
         let error = backend
             .ensure_open_capacity()
             .err()
-            .expect("cap-minus-one live records plus two retained drains must refuse");
+            .expect("a cap full of reservations with two retained drains must refuse");
         assert!(
             error.to_string().contains("retained diagnostic drains"),
             "the combined refusal must name the retained drains: {error}"
         );
-        // The drains complete (their writers exited): the same gate passes
-        // and nothing was cancelled before that.
+        // The drains complete (their writers exited): the next gate pass
+        // prunes them, releases their reservations, and passes. Nothing was
+        // cancelled before that.
         for cancel in &cancels {
             cancel.store(true, std::sync::atomic::Ordering::SeqCst);
         }
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
-            if backend.prune_finished_stderr_drains() == 0 {
+            if prune_finished_drains(&backend.stderr_drains) == 0 {
                 break;
             }
             assert!(
@@ -4432,20 +4519,25 @@ mod tests {
         backend
             .ensure_open_capacity()
             .expect("with the retained drains completed the gate passes");
-        assert_eq!(
-            backend.children.len(),
-            MAX_OPEN_CHILDREN - 1,
-            "the live records stay untouched by the drain accounting"
-        );
-        let _ = sleeper.kill();
-        let _ = sleeper.wait();
+        {
+            let registry = lock_stderr_drains(&backend.stderr_drains);
+            assert!(
+                registry.workers.is_empty() && registry.load == MAX_OPEN_CHILDREN - 1,
+                "the finished drains' reservations were released and the passing \
+                 gate took one for the new launch"
+            );
+        }
     }
 
     /// The prune half of the open gate (R11: the cap fixture's records are
-    /// all live, so removing `prune_dead_children` used to survive it): a
-    /// cap-full list holding one dead record must PASS the gate (the dead
-    /// record stops counting) and shrink, so the cap really counts LIVE
-    /// apps only.
+    /// all live, so removing `prune_dead_children` used to survive it),
+    /// updated for the reservation model: dead records are still pruned —
+    /// the kill/pidfile bookkeeping stays truthful and live verified
+    /// records survive — but pruning no longer FREES capacity. The dead
+    /// leader's admission reservation holds until the reaper handoff
+    /// decides (the release below), so a cap-full session refuses even
+    /// with a prunable record in the list: "dead means uncounted" became
+    /// "released at the handoff decision" (round-9 review P2 window).
     #[test]
     fn open_capacity_prunes_dead_records_before_the_gate() {
         let dir = tempfile::Builder::new()
@@ -4473,9 +4565,13 @@ mod tests {
         }
         let _ = dead.wait();
         let mut backend = backend_with_wm(None, dir.path());
-        // cap-1 live records (all the same verified fixture pid) + 1 dead
-        // record = the full cap: WITHOUT the prune the gate refuses, with
-        // it the launch passes.
+        // A cap full of admissions beside the children list: cap-1 live
+        // records (all the same verified fixture pid) + 1 dead record.
+        for _ in 0..MAX_OPEN_CHILDREN {
+            backend
+                .ensure_open_capacity()
+                .expect("each admission below the cap must pass");
+        }
         let mut children: Vec<ChildRecord> = (0..MAX_OPEN_CHILDREN - 1)
             .map(|_| ChildRecord {
                 pid,
@@ -4489,9 +4585,16 @@ mod tests {
             starttime: process_starttime(dead_pid).unwrap_or(0),
         });
         backend.children = children;
-        backend
+        // The gate prunes the dead record (kill bookkeeping) but must still
+        // REFUSE: the dead-but-unhandoffed leader's reservation holds.
+        let error = backend
             .ensure_open_capacity()
-            .expect("the pruned gate must pass at a cap-full list with one dead record");
+            .err()
+            .expect("the dead leader's reservation must hold until its handoff decides");
+        assert!(
+            error.to_string().contains("32 apps recorded as running"),
+            "the refusal carries the count-only wording (no published drain): {error}"
+        );
         assert_eq!(
             backend.children.len(),
             MAX_OPEN_CHILDREN - 1,
@@ -4501,8 +4604,164 @@ mod tests {
             backend.children.iter().all(|record| record.pid == pid),
             "only the live verified records remain"
         );
+        // The handoff decision — no writer survived the reap — releases the
+        // reservation, and the same gate passes (the live records stay
+        // untouched by the reservation accounting).
+        release_stderr_drain_slot(&backend.stderr_drains);
+        backend
+            .ensure_open_capacity()
+            .expect("the handoff's release frees the slot");
+        assert_eq!(
+            backend.children.len(),
+            MAX_OPEN_CHILDREN - 1,
+            "the live records stay untouched by the reservation accounting"
+        );
         let _ = sleeper.kill();
         let _ = sleeper.wait();
+    }
+
+    /// The discriminating pin for the round-9 P2 handoff window: between
+    /// the leader's death (reaped — its children record is prunable) and
+    /// the reaper thread publishing the drain worker, the launch was
+    /// visible to NEITHER old observation, so an open at the cap boundary
+    /// read an under-count and over-admitted. Under the reservation model
+    /// the admission reservation covers exactly this window: a cap-full
+    /// gate refuses while the dead leader's handoff has not decided, and
+    /// the handoff's release decision reopens the slot immediately.
+    #[test]
+    fn open_reservation_holds_through_the_handoff_window() {
+        let dir = tempfile::Builder::new()
+            .prefix("pinvou3-cu-open-window-")
+            .tempdir()
+            .expect("temp session dir");
+        // The window state as a fixture: a leader that is already reaped
+        // (its /proc entry is gone, so the gate's prune drops its record)
+        // while no drain worker is published yet.
+        let mut dead = exited_child();
+        let dead_pid = dead.id();
+        // Wait for the exit so the prune observes the zombie deterministically.
+        for _ in 0..200 {
+            if matches!(dead.try_wait(), Ok(Some(_))) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let _ = dead.wait();
+        let mut backend = backend_with_wm(None, dir.path());
+        // Fill the cap through the admissions themselves: each takes
+        // exactly one reservation in the same critical section that checked
+        // the cap (pre-fix these passes left no state behind).
+        for _ in 0..MAX_OPEN_CHILDREN {
+            backend
+                .ensure_open_capacity()
+                .expect("each admission below the cap must pass");
+        }
+        // The leader died after admission, before its handoff: its record
+        // sits in children, prunable by the next gate pass.
+        backend.children = vec![ChildRecord {
+            pid: dead_pid,
+            program: "true".to_string(),
+            starttime: process_starttime(dead_pid).unwrap_or(0),
+        }];
+        // Pre-fix this gate read `pruned children (0) + published workers
+        // (0)` and ADMITTED past a full cap; the reservation model must
+        // refuse while the handoff has not decided.
+        let error = backend
+            .ensure_open_capacity()
+            .err()
+            .expect("the reservation must hold through the handoff window");
+        assert!(
+            error.to_string().contains("32 apps recorded as running"),
+            "the refusal carries the count-only wording (no published drain): {error}"
+        );
+        // The handoff decision — no writer survived the reap — releases the
+        // reservation, and the same gate admits again.
+        release_stderr_drain_slot(&backend.stderr_drains);
+        backend
+            .ensure_open_capacity()
+            .expect("the handoff's release frees the slot immediately");
+    }
+
+    /// The reservation's release arm for completed work: a published drain
+    /// worker keeps the slot its launch took (the handoff conversion must
+    /// not double-count), the gate stays shut while the work runs, and the
+    /// prune that observes the finished worker releases the reservation —
+    /// the same gate then passes.
+    #[test]
+    fn open_reservation_releases_when_the_drain_work_finishes() {
+        let dir = tempfile::Builder::new()
+            .prefix("pinvou3-cu-open-release-")
+            .tempdir()
+            .expect("temp session dir");
+        let mut backend = backend_with_wm(None, dir.path());
+        // A full cap minus one of plain admissions, then the last slot
+        // admitted and converted into a still-active drain worker (the
+        // reaper handoff's shape).
+        for _ in 0..MAX_OPEN_CHILDREN - 1 {
+            backend
+                .ensure_open_capacity()
+                .expect("each admission below the cap must pass");
+        }
+        backend
+            .ensure_open_capacity()
+            .expect("the last slot admits");
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let loop_cancel = Arc::clone(&cancel);
+        let worker = std::thread::Builder::new()
+            .spawn(move || {
+                while !loop_cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                    std::thread::sleep(OPEN_WATCH_POLL);
+                }
+            })
+            .expect("test worker");
+        record_stderr_drain(
+            &backend.stderr_drains,
+            StderrDrain {
+                cancel,
+                worker: Some(worker),
+            },
+        );
+        {
+            let registry = lock_stderr_drains(&backend.stderr_drains);
+            assert!(
+                registry.workers.len() == 1 && registry.load == MAX_OPEN_CHILDREN,
+                "the handoff conversion must spend the launch's reservation, \
+                 never add a second"
+            );
+        }
+        let error = backend
+            .ensure_open_capacity()
+            .err()
+            .expect("a retained drain at the cap must refuse the next launch");
+        assert!(
+            error.to_string().contains("retained diagnostic drains"),
+            "the combined refusal must name the retained drains: {error}"
+        );
+        // The work finishes (its writer exited): the prune that observes it
+        // releases the reservation, and the same gate passes.
+        cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if prune_finished_drains(&backend.stderr_drains) == 0 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the finished drain must prune promptly"
+            );
+            std::thread::sleep(OPEN_WATCH_POLL);
+        }
+        {
+            let registry = lock_stderr_drains(&backend.stderr_drains);
+            assert_eq!(
+                registry.load,
+                MAX_OPEN_CHILDREN - 1,
+                "the finished worker's reservation is released with the prune"
+            );
+        }
+        backend
+            .ensure_open_capacity()
+            .expect("the released slot admits again");
     }
 
     /// The just-spawned WM must be recorded in the pidfile BEFORE the
@@ -4769,6 +5028,15 @@ mod tests {
             !prod.contains("cannot spawn the requested program: {program}"),
             "the spawn failure must not interpolate the model-supplied program name"
         );
+    }
+
+    /// Test-side drain sweep over a backend's registry: prune the finished
+    /// workers (releasing their capacity reservations with them) and return
+    /// the count of the still-active ones — the same locked pass the open
+    /// gate performs.
+    fn prune_finished_drains(drains: &std::sync::Mutex<StderrDrainRegistry>) -> usize {
+        let mut registry = lock_stderr_drains(drains);
+        prune_finished_and_release_locked(&mut registry)
     }
 
     /// An already-exited child (exits within milliseconds of spawn; the
@@ -7774,6 +8042,70 @@ mod open_launch_tests {
         }
         cancel_and_join_stderr_drains(&fresh);
         new_cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+
+        // Step 6 — the capacity half of the same transition (the
+        // reservation model, round-9 review P2): outstanding open-capacity
+        // reservations are generation state, so Stop's rotation retires
+        // them wholesale — the fresh registry starts at load 0 and the gate
+        // admits again immediately, while a late old-generation handoff
+        // release is a fenced no-op that must not touch the fresh
+        // generation's accounting. Driven through the real release path
+        // (`release_os_grant`), not the raw mem::replace simulation above.
+        let dir = tempfile::Builder::new()
+            .prefix("pinvou3-cu-stop-reserve-")
+            .tempdir()
+            .expect("temp session dir");
+        let mut backend = idle_backend(dir.path(), &dir.path().join("auth"), false);
+        for _ in 0..MAX_OPEN_CHILDREN {
+            backend
+                .ensure_open_capacity()
+                .expect("each admission below the cap must pass");
+        }
+        let old_generation = Arc::clone(&backend.stderr_drains);
+        {
+            let registry = lock_stderr_drains(&backend.stderr_drains);
+            assert_eq!(
+                registry.load, MAX_OPEN_CHILDREN,
+                "each admission holds exactly one reservation before Stop"
+            );
+        }
+        backend.release_os_grant().expect("the Stop release");
+        {
+            let registry = lock_stderr_drains(&backend.stderr_drains);
+            assert!(
+                !registry.closed && registry.load == 0,
+                "the rotated-in generation starts open and unloaded"
+            );
+        }
+        backend
+            .ensure_open_capacity()
+            .expect("the fresh generation admits immediately after Stop");
+        {
+            let registry = lock_stderr_drains(&backend.stderr_drains);
+            assert_eq!(
+                registry.load, 1,
+                "the post-Stop admission holds its reservation on the fresh generation"
+            );
+        }
+        // A late old-generation handoff release lands fenced: a no-op that
+        // leaves both the retired generation's stale load and the fresh
+        // generation's accounting untouched.
+        release_stderr_drain_slot(&old_generation);
+        {
+            let registry = lock_stderr_drains(&old_generation);
+            assert!(
+                registry.closed && registry.load == MAX_OPEN_CHILDREN,
+                "the retired generation keeps its stale load fenced off"
+            );
+        }
+        {
+            let registry = lock_stderr_drains(&backend.stderr_drains);
+            assert_eq!(
+                registry.load, 1,
+                "the fenced late release must not touch the fresh generation"
+            );
+        }
+        cancel_and_join_stderr_drains(&backend.stderr_drains);
     }
 
     #[test]
