@@ -7003,6 +7003,111 @@ async function desktopQueueKeepsStaleHeadDuringModeRefresh() {
   finishRefresh({ mode });
 }
 
+async function desktopQueueResumesInItsConfirmedMode() {
+  const harness = createBridgeHarness();
+  const { bridge, handlers } = harness;
+  const sid = 'chat-confirm-queue-mode';
+  let mode = 'yolo';
+  const admitted = [];
+  handlers.get_mode_state = () => ({ mode });
+  handlers.set_plan_mode_next = () => { throw new Error('mode_switch_failed'); };
+  handlers.exit_plan_to_yolo = () => ({ mode: 'yolo' });
+  handlers.chat = ({ message, expectedMode }) => {
+    if (expectedMode !== mode) throw new Error('session_mode_changed');
+    admitted.push({ message, expectedMode });
+    return String(admitted.length);
+  };
+  await bridge.sessions.switchToSession(sid);
+  await bridge.chat.sendMessage('active YOLO', {}, null, 'yolo');
+  mode = 'plan';
+  await bridge.interaction.syncModeState();
+  await bridge.chat.sendMessage('first queued Plan', {}, null, 'plan');
+  await bridge.chat.sendMessage('second queued Plan', {}, null, 'plan');
+
+  mode = 'yolo';
+  await harness.emit('chat:done', { session_id: sid, status: 'Completed' });
+  await tick();
+  const queue = () => bridge.state.get('chat').queued;
+  assert.equal(queue()[0]?.modeChanged, true, 'native refusal parks the queue head');
+  await bridge.interaction.exitPlanToYolo(sid);
+  await bridge.interaction.setPlanModeNext();
+  assert.equal(queue()[0]?.modeChanged, true, 'other modes and failed switches cannot resume the head');
+  assert.equal(admitted.length, 1);
+
+  mode = 'plan';
+  await bridge.interaction.syncModeState();
+  assert.equal(queue()[0]?.modeChanged, true, 'a background refresh does not confirm a resend');
+  assert.equal(admitted.length, 1);
+
+  const parked = queue()[0];
+  await bridge.interaction.syncModeState({ sessionId: sid, itemId: parked.id + 1, mode: 'plan' });
+  assert.equal(admitted.length, 1, 'a replaced queue head cannot reuse the click');
+
+  // Execute the actual menu callback and its ChatView handler with the bridge
+  // harness. Selecting the current Plan mode must read, not reset the plan.
+  const controls = fs.readFileSync(path.join(__dirname, '..', 'src', 'features', 'chat', 'composer-controls.jsx'), 'utf8');
+  const switchBody = controls.slice(controls.indexOf('async function switchTo(target)'), controls.indexOf('const optCls', controls.indexOf('async function switchTo(target)')));
+  const handlerBody = indexHtml.slice(indexHtml.indexOf('const parkedQueueHead = '), indexHtml.indexOf('// The plan-stuck card', indexHtml.indexOf('const parkedQueueHead = ')));
+  assert.match(indexHtml, /<ComposerModeChip[^>]+onSwitch=\{handleModeChipSwitch\}[^>]+reconfirmCurrentMode=\{reconfirmCurrentMode\}/);
+  const bs = bridge.state.get('chat');
+  const selectMode = vm.runInNewContext(
+    handlerBody + '\nconst onSwitch = handleModeChipSwitch;\n' + switchBody + '\nswitchTo',
+    {
+      bs, bridge, activeSessionId: sid, ms: bs.modeState, isPlan: true,
+      busy: false, setOpen() {},
+    },
+  );
+  const callsBeforeClick = harness.calls.length;
+  await selectMode('plan');
+  await tick();
+  assert.ok(harness.calls.slice(callsBeforeClick).some((call) => call.cmd === 'get_mode_state'));
+  assert.equal(harness.calls.slice(callsBeforeClick).some((call) => call.cmd === 'set_plan_mode_next'), false);
+  assert.deepEqual(admitted[1], { message: 'first queued Plan', expectedMode: 'plan' });
+  assert.equal(queue()[0]?.text, 'second queued Plan');
+  await harness.emit('chat:done', { session_id: sid, status: 'Completed' });
+  await tick();
+  assert.deepEqual(admitted[2], { message: 'second queued Plan', expectedMode: 'plan' });
+  assert.equal(queue().length, 0);
+}
+
+async function desktopPlanContinueDoesNotConfirmQueuedYolo() {
+  const harness = createBridgeHarness();
+  const { bridge, handlers } = harness;
+  const sid = 'chat-plan-continue-parked-queue';
+  let mode = 'plan';
+  const admitted = [];
+  handlers.list_sessions = () => [{ id: sid, title: 'Plan continuation' }];
+  handlers.get_mode_state = () => ({ mode });
+  handlers.exit_plan_to_yolo = () => { mode = 'yolo'; return { mode }; };
+  handlers.chat = ({ message, expectedMode }) => {
+    if (expectedMode !== mode) throw new Error('session_mode_changed');
+    admitted.push({ message, expectedMode });
+    return String(admitted.length);
+  };
+  await bridge.lifecycle.init();
+  await bridge.sessions.switchToSession(sid);
+  await bridge.chat.sendMessage('active Plan', {}, null, 'plan');
+  mode = 'yolo';
+  await bridge.interaction.syncModeState();
+  await bridge.chat.sendMessage('queued YOLO', {}, null, 'yolo');
+  mode = 'plan';
+  await harness.emit('chat:done', { session_id: sid, status: 'Completed' });
+  await tick();
+  await harness.emit('chat:tool_end', {
+    session_id: sid, id: 'plan-continue-tool', success: false, output: 'Tool unavailable in Plan mode',
+  });
+  const card = bridge.state.get('chat').chatItems.find((item) => item.type === 'plan_stuck');
+  assert.ok(card);
+  await bridge.interaction.planStuckGo(card.id, sid);
+  assert.equal(bridge.state.get('chat').queued[0]?.modeChanged, true,
+    'a Plan card action must not confirm a separate parked message');
+  assert.equal(admitted.length, 1);
+
+  await bridge.interaction.exitPlanToYolo(sid);
+  await tick();
+  assert.deepEqual(admitted[1], { message: 'queued YOLO', expectedMode: 'yolo' });
+}
+
 async function desktopBackgroundReplyUsesNativeSessionMode() {
   const harness = createBridgeHarness();
   const { bridge, handlers } = harness;
@@ -10430,6 +10535,8 @@ Promise.resolve()
   .then(desktopQueueIgnoresLateModeAcknowledgments)
   .then(desktopLateRejectionKeepsSuccessorStreaming)
   .then(desktopQueueKeepsStaleHeadDuringModeRefresh)
+  .then(desktopQueueResumesInItsConfirmedMode)
+  .then(desktopPlanContinueDoesNotConfirmQueuedYolo)
   .then(desktopBackgroundReplyUsesNativeSessionMode)
   .then(() => desktopRejectionRestoresItsOwningDraft('session_mode_changed'))
   .then(() => desktopRejectionRestoresItsOwningDraft('session_turn_in_progress'))
