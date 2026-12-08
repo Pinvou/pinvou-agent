@@ -10618,8 +10618,8 @@ mod tests {
         a.prefs.advanced.saved_models[0].endpoint_mode = Some("chat".into());
         assert_eq!(
             a.prefs.advanced.saved_models[0].effective_route(),
-            "chat",
-            "the identity books the explicit mode verbatim"
+            "",
+            "the identity books the canonical empty Chat key (round-16b follow-up: explicit and implicit Chat are one spelling); the WIRE still follows the explicit declaration below"
         );
         assert!(
             !a.uses_responses_wire(),

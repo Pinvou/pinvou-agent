@@ -334,7 +334,7 @@ pub use model::{
 // pub(crate) 再导出（bridge 消费）：谓词本体 pub(crate)，挂进上面的 pub use
 // 会 E0364；此行同时把名字导入本模块作用域（effective_route 消费）。
 use model::{
-    canonical_url_key, identify_coding_plan_endpoint, identity_ids_conflict,
+    canonical_route_key, canonical_url_key, identify_coding_plan_endpoint, identity_ids_conflict,
     migrated_minimax_base_url, strip_chat_completions_suffix,
 };
 pub(crate) use model::{is_official_openai_base_url, openai_responses_wire_model};
@@ -613,13 +613,24 @@ impl SavedModel {
     /// is_openai_route 三事实折叠），身份必须同折——否则官方
     /// `gpt-6.1-sol` 条目与经自定义 Responses 表单落库的同目的地记录各存
     /// 一行。非 GPT id、非官方主机保持 Chat 线；显式 endpoint_mode 仍优先
-    /// 于推导臂。两谓词迁自 bridge.rs（单一定义，见 model.rs）。
+    /// 于推导臂（线的权威），但不再持有私有身份拼写——Chat 族显式拼写
+    /// （`chat`/`full_chat_completions`）经 canonical_route_key 折到派生臂
+    /// 的空键，显式与隐式 Chat 在同一 (model, base_url) 收敛为一个身份
+    /// （round-16b follow-up, Jensen+zhuowp P2）。两谓词迁自 bridge.rs
+    /// （单一定义，见 model.rs）。
     /// 与前端 effectiveRouteKey / savedModelEffectiveRoute 同一契约。
     pub fn effective_route(&self) -> String {
         if let Some(mode) = self.endpoint_mode.as_deref() {
             let mode = mode.trim();
             if !mode.is_empty() {
-                return mode.to_lowercase();
+                // Round-16b follow-up (Jensen+zhuowp P2): the explicit mode
+                // keeps its WIRE authority but not a private identity
+                // spelling — the Chat family's explicit spellings fold to
+                // the same empty key the derived arm books, or an explicit
+                // Chat record and an implicit Chat record for the same
+                // (model, base_url) pass every dedup guard as "distinct"
+                // while the bridge runs both on the same wire.
+                return canonical_route_key(&mode.to_lowercase());
             }
         }
         match self.preset {
@@ -2544,11 +2555,23 @@ mod tests {
         );
 
         // A genuinely different configured wire stays distinct: the explicit
-        // Chat configuration of the same id/URL.
+        // Chat configuration of the same id/URL rides the Chat wire, so it
+        // resolves onto neither the saved Responses row nor anything else —
+        // but its identity spelling converges to the empty key
+        // (round-16b follow-up, Jensen+zhuowp P2): an explicit Chat record
+        // and an implicit Chat record for the same destination are ONE
+        // configuration, and the native dedup must refuse the second row
+        // instead of admitting two selectable rows for one wire.
         let mut chat_explicit = saved_record("chat1", "gpt-6.1-sol", "https://api.openai.com/v1");
         chat_explicit.preset = ModelPreset::Openai;
         chat_explicit.endpoint_mode = Some("chat".into());
-        assert_eq!(chat_explicit.effective_route(), "chat");
+        assert_eq!(chat_explicit.effective_route(), "");
+        let implicit_chat = saved_record("chat2", "gpt-6.1-sol", "https://api.openai.com/v1");
+        assert_eq!(
+            chat_explicit.effective_route(),
+            implicit_chat.effective_route(),
+            "explicit and implicit Chat fold to one identity spelling"
+        );
         assert!(
             prefs
                 .resolve_model_identity(
@@ -2561,8 +2584,16 @@ mod tests {
             "the explicit Chat configuration is a distinct identity from the saved Responses row"
         );
         prefs
+            .upsert_model(implicit_chat)
+            .expect("the implicit Chat record lands");
+        prefs
             .upsert_model(chat_explicit)
-            .expect("the genuinely Chat configuration lands as its own record");
+            .expect_err("the explicit Chat spelling of the same Chat destination is refused");
+        assert_eq!(
+            prefs.advanced.saved_models.len(),
+            2,
+            "the explicit Chat spelling folds onto the implicit Chat row (one record per wire)"
+        );
 
         // Non-GPT ids at the official host keep the Chat identity (the arm
         // gates on the catalog Responses prefix set).
@@ -2642,8 +2673,8 @@ mod tests {
         record.endpoint_mode = Some("chat".into());
         assert_eq!(
             record.effective_route(),
-            "chat",
-            "an explicit endpoint_mode beats the vendor-stamped arm (J round-16 P3 parity)"
+            "",
+            "an explicit endpoint_mode beats the vendor-stamped arm on the WIRE (J round-16 P3 parity); the identity spelling folds to the empty Chat key (round-16b follow-up, Jensen+zhuowp P2)"
         );
         record.endpoint_mode = None;
         assert_eq!(

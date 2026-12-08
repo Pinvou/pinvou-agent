@@ -150,6 +150,34 @@ pub(crate) fn is_official_openai_base_url(base_url: &str) -> bool {
     matches!(normalized.as_str(), "https://api.openai.com")
 }
 
+/// Canonical identity spelling of an explicit `endpoint_mode` (round-16b
+/// follow-up, Jensen+zhuowp P2). The identity's protocol dimension is the
+/// effective WIRE, not the configuration spelling: the Chat family has two
+/// explicit spellings that ride the same Chat wire the derived arm books as
+/// the empty key — `chat` and the catalog's full-URL mode
+/// `full_chat_completions` — so both fold to the empty key and an explicit
+/// Chat record can no longer sit beside an implicit Chat record for the
+/// same (model, base_url) as two selectable rows for one wire. Wire
+/// authority is unaffected (bridge `explicit_responses_mode` still honors
+/// the record's declaration); only the identity spelling converges.
+///
+/// Unknown modes keep their verbatim spelling — fail-safe distinctness for
+/// spellings this fold has not learned. `responses`/`openai_responses` and
+/// `anthropic`/`anthropic_messages` also keep their verbatim spellings for
+/// now: the engine's wire treatment does not follow the identity for those
+/// families today (Anthropic dispatch is preset-owned; a literal
+/// `responses` mode is not recognized by `explicit_responses_mode`), so
+/// folding their spellings here would book an identity the wire never
+/// selected. Frontend mirror: endpoint-model-picker-logic.js
+/// `effectiveRouteKey`'s explicit branch (pinned mechanically by
+/// endpoint_model_picker.test.mjs).
+pub(crate) fn canonical_route_key(mode: &str) -> String {
+    match mode {
+        "chat" | "full_chat_completions" => String::new(),
+        other => other.to_string(),
+    }
+}
+
 /// GPT-model predicate for "the Responses API supports function calling"
 /// under OpenAI's official wording (whether the OpenAI preset switches to
 /// the Responses wire for a model id).

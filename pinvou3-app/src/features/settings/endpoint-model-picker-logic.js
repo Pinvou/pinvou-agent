@@ -211,7 +211,22 @@ export function isOfficialOpenaiBaseUrl(baseUrl) {
  */
 export function effectiveRouteKey(endpointMode, preset, modelId, baseUrl) {
   const explicit = (endpointMode || '').trim().toLowerCase();
-  if (explicit) return explicit;
+  if (explicit) {
+    // Round-16b follow-up (Jensen+zhuowp P2): the explicit mode keeps its
+    // WIRE authority but not a private identity spelling — the Chat family's
+    // explicit spellings (`chat`, the catalog's full-URL mode
+    // `full_chat_completions`) fold to the same empty key the derived arm
+    // books, or an explicit Chat record and an implicit Chat record for the
+    // same (model, base_url) pass every dedup guard as "distinct" while the
+    // bridge runs both on the same wire. Unknown modes keep their verbatim
+    // spelling (fail-safe distinctness); `responses`/`anthropic` families
+    // keep verbatim too — the engine's wire treatment does not follow the
+    // identity for those families today, so folding them here would book an
+    // identity the wire never selected. Rust mirror: prefs/model.rs
+    // canonical_route_key (pinned mechanically below).
+    if (explicit === 'chat' || explicit === 'full_chat_completions') return '';
+    return explicit;
+  }
   // Three-protocol fold (review P2): the Responses preset runs the
   // Responses wire, the anthropic preset runs the native Messages wire,
   // and every other preset runs Chat Completions. Messages and Chat are

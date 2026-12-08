@@ -298,9 +298,42 @@ test('draftEffectiveRoute carries the retained vendor stamp (round-16b zhuowp P2
   );
   assert.equal(
     draftEffectiveRoute('chat', 'openai_compatible', 'gpt-6.1-sol', 'https://api.openai.com/v1', 'openai'),
-    'chat',
-    'an explicit mode wins before the vendor leg on both layers',
+    '',
+    'an explicit Chat mode wins before the vendor leg on both layers; the identity spelling folds to the empty Chat key (round-16b follow-up, Jensen+zhuowp P2)',
   );
+});
+test('effectiveRouteKey canonicalizes the explicit Chat family (round-16b follow-up, Jensen+zhuowp P2)', () => {
+  // The explicit mode keeps its WIRE authority but not a private identity
+  // spelling: an explicit Chat record and an implicit Chat record for the
+  // same (model, base_url) ride the same wire, so both must book the empty
+  // key or the dedup guards admit two selectable rows for one wire.
+  assert.equal(effectiveRouteKey('chat', 'openai_compatible'), '');
+  assert.equal(effectiveRouteKey('  CHAT  ', 'openai_compatible'), '', 'case/whitespace folds first');
+  assert.equal(effectiveRouteKey('full_chat_completions', 'openai_compatible'), '', "the catalog's full-URL mode rides the same Chat wire");
+  // Unknown modes keep their verbatim spelling (fail-safe distinctness),
+  // and the non-Chat families keep theirs — the engine's wire treatment
+  // does not follow the identity for those spellings today.
+  assert.equal(effectiveRouteKey('legacy_unknown_mode', 'openai_compatible'), 'legacy_unknown_mode');
+  assert.equal(effectiveRouteKey('Anthropic', 'openai_compatible'), 'anthropic');
+  // Mechanical cross-language pin: extract the Chat-family spellings from
+  // prefs/model.rs canonical_route_key and compare with the JS literals —
+  // a spelling added on one side would otherwise silently drift on the other.
+  const rustSrc = fs.readFileSync(
+    path.join(root, 'src-tauri', 'src', 'platform', 'prefs', 'model.rs'),
+    'utf8',
+  );
+  const rustStart = rustSrc.indexOf('fn canonical_route_key(');
+  assert.notStrictEqual(rustStart, -1, 'prefs/model.rs canonical_route_key moved — update this guard');
+  const rustBody = rustSrc.slice(rustStart, rustSrc.indexOf('\n}', rustStart));
+  const rustSpellings = [...rustBody.matchAll(/"([^"]+)"/g)].map(m => m[1]).sort((a, b) => a.localeCompare(b));
+  const jsSpellings = ['chat', 'full_chat_completions'].sort((a, b) => a.localeCompare(b));
+  assert.deepStrictEqual(jsSpellings, rustSpellings, 'the Chat-family canonicalization map must match the Rust arm');
+  // Convergence: an explicit Chat record and an implicit Chat record for
+  // the same destination share ONE duplication key — the second save is
+  // refused instead of landing two selectable rows for one wire.
+  const explicitChatKeys = modelDuplicationKeys('gpt-6.1-sol', 'https://api.openai.com/v1', effectiveRouteKey('chat', 'openai_compatible'), 'openai_compatible');
+  const implicitSaved = savedModelKeys([{ id: 'impl1', model: 'gpt-6.1-sol', base_url: 'https://api.openai.com/v1', preset: 'openai_compatible' }]);
+  assert.ok(keysHit(explicitChatKeys, implicitSaved), 'the explicit Chat spelling hits the implicit Chat sibling identity');
 });
 test('splitBatchAdd folds the vendor into the batch plan (round-16b zhuowp P2)', () => {
   // A vendor-stamped official Responses record on disk (as the CLI lands
@@ -383,7 +416,7 @@ test('the official catalog entry and the custom Responses form share one identit
   const saved = savedModelKeys([official, chatExplicit]);
   assert.equal(saved.size, 2, 'two configured wires for one destination stay two identities: ' + [...saved].join(' | '));
   assert.equal(savedModelEffectiveRoute(official), 'openai_responses', 'the official entry folds to the Responses wire');
-  assert.equal(savedModelEffectiveRoute(chatExplicit), 'chat', 'the explicit Chat configuration keeps its wire');
+  assert.equal(savedModelEffectiveRoute(chatExplicit), '', 'the explicit Chat configuration keeps its WIRE (vs the Responses sibling); the identity spelling folds to the empty Chat key');
   // The custom Responses form's incoming identity for the same destination
   // hits the official entry's key (refused), not the Chat one.
   const responsesFormKeys = modelDuplicationKeys(
@@ -436,8 +469,8 @@ test('savedModelEffectiveRoute carries the vendor-stamped leg (bridge is_openai_
   // configured wire.
   assert.equal(
     savedModelEffectiveRoute({ id: 'v5', model: 'gpt-6', base_url: 'https://api.openai.com/v1', preset: 'openai_compatible', endpoint_mode: 'chat', vendor: 'openai' }),
-    'chat',
-    'an explicit Chat configuration beats the vendor-stamped Responses derivation',
+    '',
+    'an explicit Chat configuration beats the vendor-stamped Responses derivation on the WIRE; the identity spelling folds to the empty Chat key (round-16b follow-up)',
   );
   assert.equal(
     savedModelEffectiveRoute({ id: 'v6', model: 'gpt-6', base_url: 'https://api.openai.com/v1', preset: 'openai_compatible', endpoint_mode: '  Anthropic_Messages ', vendor: 'OpenAI' }),
