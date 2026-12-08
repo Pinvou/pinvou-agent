@@ -3402,6 +3402,9 @@ function restoreUiTurnState(consumed) { return pinvouSharedwebN247496().restoreU
       settleAcceptedVoiceSubmission(meta, sid);
       return true;
     }
+    if (state.activeSessionId !== sid) {
+      return abandonToOwnSession();
+    }
     // Admission rejected (notice already surfaced by doSendFor): nothing was
     // dispatched, so the cleared composer draft is the caller's to restore
     // (issue #406 — it used to resolve undefined here and the draft was
