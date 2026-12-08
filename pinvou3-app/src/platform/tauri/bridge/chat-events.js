@@ -297,6 +297,24 @@ function pinvouSharedtauriChatEvents() {
   // 只是包了一层路由,所以 active session 行为零变化。
   const isInternalRuntimeUserMessage = context.isInternalRuntimeUserMessage;
 
+  // 远端准入的场景气泡文本：剥掉载荷正文头部的来源标记（markSceneComposerBody
+  // 写入的机器契约，与历史重放同一发布器/同一顺序——提及块拼在场景包装之外，
+  // 标记剥在块之后）。未剥则气泡渲染出机器标记，用户编辑该气泡会逐字重发进
+  // 引擎。features 未装载发布器时按未剥处理（与重放一致）。
+  function remoteSceneBubbleText(sceneText) {
+    const trimmed = String(sceneText || "").trim();
+    if (!trimmed) return trimmed;
+    const scenePayload = window.__PINVOU_SCENE_PAYLOAD__;
+    const stripMark = scenePayload && scenePayload.stripSceneProvenanceMark;
+    const stripMentionBlock = window.__PINVOU_SESSION_MENTION__ && window.__PINVOU_SESSION_MENTION__.splitSessionMentionBlock || null;
+    const mentionSplit = stripMentionBlock ? stripMentionBlock(trimmed) : null;
+    if (mentionSplit && mentionSplit.matched) {
+      const rest = mentionSplit.text.trim();
+      const strippedRest = stripMark ? stripMark(rest) : rest;
+      return trimmed.slice(0, trimmed.length - mentionSplit.text.length) + strippedRest;
+    }
+    return stripMark ? stripMark(trimmed) : trimmed;
+  }
   function applyRemoteUserMessageEvent(e, force) {
     const payload = e && e.payload || {};
     const sid = payload.session_id || state.activeSessionId;
@@ -387,7 +405,7 @@ function pinvouSharedtauriChatEvents() {
         }
         const userItem = {
           type: "user",
-          text: sceneSplit ? sceneSplit.text : content,
+          text: sceneSplit ? remoteSceneBubbleText(sceneSplit.text) : content,
           time: timeStr(),
           runtimeContextUpdatesBefore: userBuffer.runtimeContextUpdatesPending || 0,
         };

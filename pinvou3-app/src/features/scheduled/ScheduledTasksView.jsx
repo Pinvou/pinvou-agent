@@ -47,6 +47,9 @@ import memoryOrganizeImage from '../../assets/scheduled/memory-organize.jpg';
  * @property {string} empty - Empty list placeholder copy.
  */
 
+    // 新建/编辑表单的兜底 RRULE（工作日 8:00）：taskForm 与新建表单重置共用同一常量。
+    const DEFAULT_TASK_RRULE = 'FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR;BYHOUR=8;BYMINUTE=0';
+
     // 点模板即激活（开箱即用）：工作间由任务自动分配，不再需要选目录或先暂停。
     // Display copy (name/description/prompt) is covered in three languages by
     // scheduledCopy.templateMap (see visibleSuggestions); only the structural fields needed for creation live here.
@@ -610,7 +613,7 @@ import memoryOrganizeImage from '../../assets/scheduled/memory-organize.jpg';
           id: task.id,
           name: task.name || '',
           prompt: task.prompt || '',
-          rrule: task.rrule || 'FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR;BYHOUR=8;BYMINUTE=0',
+          rrule: task.rrule || DEFAULT_TASK_RRULE,
           model: task.model || (activeModel && activeModel.model) || '',
           modelId: modelIdForTask(task),
         };
@@ -769,7 +772,7 @@ import memoryOrganizeImage from '../../assets/scheduled/memory-organize.jpg';
         setCreateForm({
           name: '',
           prompt: '',
-          rrule: 'FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR;BYHOUR=8;BYMINUTE=0',
+          rrule: DEFAULT_TASK_RRULE,
         });
       }
 
