@@ -262,11 +262,174 @@ where
 /// deserialize via `ModelSelectionRef`'s compat layer).
 type StoredModelBinding = ModelSelectionRef;
 
+/// Durable `_session_models.json` content, split into what this build can
+/// decode and what it must carry through untouched.
+#[derive(Debug, Default)]
+struct SessionModelsFile {
+    /// Every entry this build resolved to a [`ModelSelectionRef`].
+    decoded: HashMap<String, StoredModelBinding>,
+    /// Entries whose on-disk shape must be written back verbatim: an unknown
+    /// `source` (the closed-source `ACCOUNT_PLATFORM`, see
+    /// `platform/prefs/mod.rs`), or a shape carrying no saved-model id at
+    /// all. Rewriting them as `LOCAL_CONFIG` would downgrade their
+    /// provenance, and dropping them would lose the binding.
+    preserved: serde_json::Map<String, serde_json::Value>,
+    /// At least one entry was a legacy bare saved-model id, so the file is
+    /// not in the shape this build writes and a load-time rewrite normalizes
+    /// it (the pre-existing migration).
+    needs_normalization: bool,
+}
+
+/// Decode one `_session_models.json` value.
+///
+/// Two shapes must survive here instead of failing the whole file: the
+/// legacy bare saved-model id, and a tagged object whose `source` this build
+/// does not know. A whole-file `HashMap<String, ModelSelectionRef>` decode
+/// turns either into a parse error, and the mutation loader answers a parse
+/// error by quarantining the file — taking every other session's binding
+/// with it, unrecoverably. An object with no `saved_model_id` is left
+/// undecoded rather than guessed at, and preserved verbatim by the writer.
+fn decode_model_binding(value: &serde_json::Value) -> Option<StoredModelBinding> {
+    match value {
+        serde_json::Value::String(saved_model_id) => {
+            Some(ModelSelectionRef::local(saved_model_id.clone()))
+        }
+        serde_json::Value::Object(fields) => fields
+            .get("saved_model_id")
+            .and_then(serde_json::Value::as_str)
+            .map(ModelSelectionRef::local),
+        _ => None,
+    }
+}
+
+/// Parse `_session_models.json` leniently, entry by entry. Only content
+/// that is not a JSON object is an error, which keeps the
+/// quarantine-then-refuse contract for real corruption.
+fn parse_session_models(content: &str) -> Result<SessionModelsFile, serde_json::Error> {
+    let serde_json::Value::Object(entries) = serde_json::from_str::<serde_json::Value>(content)?
+    else {
+        return Err(serde::de::Error::custom(format!(
+            "{SESSION_MODELS_FILE} is not a JSON object"
+        )));
+    };
+    let mut parsed = SessionModelsFile::default();
+    for (id, entry) in entries {
+        let canonical = matches!(
+            &entry,
+            serde_json::Value::Object(fields)
+                if fields.get("source").and_then(serde_json::Value::as_str)
+                    == Some("LOCAL_CONFIG")
+        );
+        match decode_model_binding(&entry) {
+            Some(selection) => {
+                if matches!(&entry, serde_json::Value::String(_)) {
+                    parsed.needs_normalization = true;
+                } else if !canonical {
+                    // 未知 source：解出 id 供本构建使用，但磁盘形状原样保留，
+                    // 不把来源降级写成 LOCAL_CONFIG。
+                    parsed.preserved.insert(id.clone(), entry);
+                }
+                parsed.decoded.insert(id, selection);
+            }
+            None => {
+                eprintln!(
+                    "[sessions] {SESSION_MODELS_FILE}: entry kept verbatim, \
+                     no saved_model_id to decode"
+                );
+                parsed.preserved.insert(id, entry);
+            }
+        }
+    }
+    Ok(parsed)
+}
+
+/// Persist the decoded bindings plus every entry whose shape must survive
+/// untouched, sorted by id so a rewrite is deterministic. An empty result
+/// deletes the file, matching the save path's "empty map removes the file".
+fn write_session_models_file(
+    file: &std::path::Path,
+    decoded: &HashMap<String, StoredModelBinding>,
+    preserved: &serde_json::Map<String, serde_json::Value>,
+) -> Result<()> {
+    let mut ids: Vec<&String> = decoded.keys().chain(preserved.keys()).collect();
+    ids.sort();
+    ids.dedup();
+    let mut out = serde_json::Map::new();
+    for id in ids {
+        let entry = if let Some(raw) = preserved.get(id) {
+            raw.clone()
+        } else if let Some(selection) = decoded.get(id) {
+            serde_json::to_value(selection).context("serialize per-session model bindings")?
+        } else {
+            continue;
+        };
+        out.insert(id.clone(), entry);
+    }
+    if out.is_empty() {
+        return match std::fs::remove_file(file) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+            Err(error) => {
+                Err(anyhow::Error::new(error).context(format!("remove {}", file.display())))
+            }
+        };
+    }
+    let json = serde_json::to_string_pretty(&serde_json::Value::Object(out))
+        .context("serialize per-session model bindings")?;
+    crate::platform::filesystem::atomic_write_private(file, json.as_bytes())
+        .with_context(|| format!("persist {SESSION_MODELS_FILE} failed"))
+}
+
+/// Read-modify-write `_session_models.json` through the lenient parse: a
+/// legacy bare string or an unknown `source` keeps its binding instead of
+/// quarantining the whole file, and only real corruption is refused.
+fn mutate_session_models_file_at<F>(file: &std::path::Path, mutate: F) -> Result<()>
+where
+    F: FnOnce(&mut HashMap<String, StoredModelBinding>) -> bool,
+{
+    let mut parsed = if file.exists() {
+        let content =
+            std::fs::read_to_string(file).with_context(|| format!("read {SESSION_MODELS_FILE}"))?;
+        parse_session_models(&content).map_err(|error| {
+            // Quarantine-then-refuse, same contract as `mutate_json_file`:
+            // only content that is not a JSON object reaches here now.
+            let note = match crate::platform::filesystem::quarantine_corrupt_file(file) {
+                Ok(quarantine) => {
+                    format!("; corrupt bytes quarantined at {}", quarantine.display())
+                }
+                Err(quarantine_error) => format!("; quarantining failed ({quarantine_error})"),
+            };
+            anyhow::Error::new(error).context(format!("parse {SESSION_MODELS_FILE}{note}"))
+        })?
+    } else {
+        SessionModelsFile::default()
+    };
+    // Snapshot before the mutation: a binding this mutation changes must
+    // lose its verbatim shape (and a removed one must leave the file), while
+    // everything else keeps the shape another build wrote.
+    let before = parsed.decoded.clone();
+    if !mutate(&mut parsed.decoded) {
+        return Ok(());
+    }
+    parsed
+        .preserved
+        .retain(|id, _| parsed.decoded.get(id) == before.get(id));
+    write_session_models_file(file, &parsed.decoded, &parsed.preserved)
+}
+
+fn mutate_session_models_file<F>(mutate: F) -> Result<()>
+where
+    F: FnOnce(&mut HashMap<String, StoredModelBinding>) -> bool,
+{
+    let file = crate::platform::paths::sessions_root().join(SESSION_MODELS_FILE);
+    mutate_session_models_file_at(&file, mutate)
+}
+
 pub(crate) fn apply_session_model_ref_mutation(
     id: &str,
     model_ref: Option<&ModelSelectionRef>,
 ) -> Result<()> {
-    mutate_json_map_file(SESSION_MODELS_FILE, |entries| match model_ref {
+    mutate_session_models_file(|entries| match model_ref {
         Some(selection) => {
             entries.insert(id.to_string(), selection.clone()).as_ref() != Some(selection)
         }
@@ -277,7 +440,7 @@ pub(crate) fn apply_session_model_ref_mutation(
 
 /// Retention removes only the requested bindings, preserving other provenance.
 pub(crate) fn remove_session_models_locked(ids: &[&str]) -> Result<()> {
-    mutate_json_map_file::<StoredModelBinding, _>(SESSION_MODELS_FILE, |entries| {
+    mutate_session_models_file(|entries| {
         let mut changed = false;
         for id in ids {
             changed |= entries.remove(*id).is_some();
@@ -446,9 +609,9 @@ impl SessionStore {
     pub fn durable_session_model_ref(&self, id: &str) -> Option<ModelSelectionRef> {
         let file = crate::platform::paths::sessions_root().join(SESSION_MODELS_FILE);
         let durable = match std::fs::read_to_string(&file) {
-            Ok(content) => serde_json::from_str::<HashMap<String, ModelSelectionRef>>(&content)
+            Ok(content) => parse_session_models(&content)
                 .ok()
-                .and_then(|entries| entries.get(id).cloned()),
+                .and_then(|parsed| parsed.decoded.get(id).cloned()),
             // Absent is authoritative — the mutation path removes the file
             // when its last entry goes away.
             Err(error) if error.kind() == ErrorKind::NotFound => None,
@@ -559,15 +722,22 @@ impl SessionStore {
             Ok(c) => c,
             Err(_) => return,
         };
-        match serde_json::from_str::<HashMap<String, ModelSelectionRef>>(&content) {
-            Ok(map) => {
-                let legacy_wire_format = serde_json::from_str::<serde_json::Value>(&content)
-                    .ok()
-                    .and_then(|value| value.as_object().cloned())
-                    .is_some_and(|values| values.values().any(serde_json::Value::is_string));
-                *self.session_models.write() = map;
-                if legacy_wire_format {
-                    self.save_session_models();
+        match parse_session_models(&content) {
+            Ok(SessionModelsFile {
+                decoded,
+                preserved,
+                needs_normalization,
+            }) => {
+                *self.session_models.write() = decoded;
+                if needs_normalization {
+                    // 迁移写回必须带上无法解码/未知 source 的条目：整表覆盖
+                    // （save_session_models）会把它们丢掉。
+                    let _io = self.session_models_io.lock();
+                    if let Err(error) =
+                        write_session_models_file(&file, &self.session_models.read(), &preserved)
+                    {
+                        eprintln!("[sessions] save_session_models failed: {error:#}");
+                    }
                 }
             }
             Err(e) => eprintln!("[sessions] load_session_models failed: {e}"),
@@ -779,5 +949,94 @@ impl SessionStore {
         {
             *self.hidden_sessions.write() = hidden_sessions;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A legacy bare saved-model id and a closed-source `ACCOUNT_PLATFORM`
+    /// entry must both decode, and neither may fail the whole file: the
+    /// strict `HashMap<String, ModelSelectionRef>` decode would.
+    #[test]
+    fn lenient_parse_keeps_legacy_strings_and_unknown_sources() {
+        let content = r#"{
+            "legacy": "model-a",
+            "current": {"source": "LOCAL_CONFIG", "saved_model_id": "model-b"},
+            "closed": {"source": "ACCOUNT_PLATFORM", "saved_model_id": "model-c"},
+            "shapeless": {"source": "ACCOUNT_PLATFORM"}
+        }"#;
+
+        let parsed = parse_session_models(content).expect("no whole-file parse error");
+
+        assert_eq!(parsed.decoded.len(), 3);
+        assert_eq!(
+            parsed.decoded["legacy"],
+            ModelSelectionRef::local("model-a")
+        );
+        assert_eq!(
+            parsed.decoded["current"],
+            ModelSelectionRef::local("model-b")
+        );
+        assert_eq!(
+            parsed.decoded["closed"],
+            ModelSelectionRef::local("model-c")
+        );
+        assert!(parsed.needs_normalization);
+        // 未知 source 与无 id 的条目原样保留；规范形状与裸串可被规范化。
+        assert!(parsed.preserved.contains_key("closed"));
+        assert!(parsed.preserved.contains_key("shapeless"));
+        assert!(!parsed.preserved.contains_key("current"));
+        assert!(!parsed.preserved.contains_key("legacy"));
+    }
+
+    /// The mutation path must not quarantine a file whose entries it cannot
+    /// fully decode: the surviving bindings stay usable and the unknown
+    /// shapes stay on disk.
+    #[test]
+    fn model_sidecar_mutation_preserves_instead_of_quarantining() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(SESSION_MODELS_FILE);
+        std::fs::write(
+            &file,
+            r#"{"legacy":"model-a","closed":{"source":"ACCOUNT_PLATFORM","saved_model_id":"model-c"},"shapeless":{"source":"ACCOUNT_PLATFORM"}}"#,
+        )
+        .unwrap();
+
+        mutate_session_models_file_at(&file, |entries| {
+            entries
+                .insert("fresh".to_string(), ModelSelectionRef::local("model-d"))
+                .is_none()
+        })
+        .expect("a legacy / unknown-source file must not be refused");
+
+        let written: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(written["legacy"]["saved_model_id"], "model-a");
+        assert_eq!(written["fresh"]["saved_model_id"], "model-d");
+        assert_eq!(written["closed"]["source"], "ACCOUNT_PLATFORM");
+        assert_eq!(written["closed"]["saved_model_id"], "model-c");
+        assert_eq!(written["shapeless"]["source"], "ACCOUNT_PLATFORM");
+
+        let names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(
+            names.len(),
+            1,
+            "the file must not be quarantined aside: {names:?}"
+        );
+    }
+
+    /// Real corruption keeps the quarantine-then-refuse contract.
+    #[test]
+    fn corrupt_model_sidecar_still_refuses_the_mutation() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(SESSION_MODELS_FILE);
+        std::fs::write(&file, "not json").unwrap();
+
+        assert!(mutate_session_models_file_at(&file, |_| true).is_err());
     }
 }

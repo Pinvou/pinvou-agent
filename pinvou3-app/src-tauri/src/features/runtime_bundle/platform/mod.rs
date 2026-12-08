@@ -2526,7 +2526,6 @@ mod tests {
                         degraded: None,
                         assets: Vec::new(),
                         extra: serde_json::Map::new(),
-                        credential_keys: Vec::new(),
                     })
                     .unwrap();
 
@@ -2593,7 +2592,6 @@ mod tests {
                         degraded: None,
                         assets: Vec::new(),
                         extra: serde_json::Map::new(),
-                        credential_keys: Vec::new(),
                     })
                     .unwrap();
                 drop(held);

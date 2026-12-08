@@ -2011,6 +2011,13 @@ mod tests {
             "the first arg is the released package script, got {script:?}"
         );
         assert_eq!(
+            args.iter()
+                .filter(|arg| arg.starts_with("--sessions-dir="))
+                .count(),
+            1,
+            "exactly one relocated-home --sessions-dir= arg (round-9 minor 15)"
+        );
+        assert_eq!(
             args.last().map(String::as_str),
             Some(format!("--only-session={parent_id}").as_str()),
             "args end with the parent pin in the = form (dash-immune)"

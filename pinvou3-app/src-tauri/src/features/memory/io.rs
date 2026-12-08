@@ -1598,23 +1598,6 @@ pub fn confirm_pending_memory(id: &str) -> io::Result<Option<MemoryWriteEvent>> 
             profile.normalize();
             write_json_atomic(&profile_path(), &profile)?;
         }
-        "recent_work" => {
-            let _ = upsert_recent_work_unlocked(RecentWorkPatch {
-                id: None,
-                title: item.content.clone(),
-                summary: if item.topic.is_empty() {
-                    None
-                } else {
-                    Some(item.topic.clone())
-                },
-                source: Some(if item.source.is_empty() {
-                    "memory_candidate".to_string()
-                } else {
-                    item.source.clone()
-                }),
-                ttl_days: None,
-            })?;
-        }
         "current_focus" | "recent_activity" => {
             let _ = upsert_timed_memory_unlocked(
                 &item.kind,

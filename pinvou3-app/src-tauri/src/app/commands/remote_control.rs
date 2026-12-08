@@ -169,22 +169,16 @@ pub(super) fn web_session_result<T, E: std::fmt::Display>(
     operation: WebSessionOperation,
     result: Result<T, E>,
 ) -> Result<T, String> {
-    result.map_err(|error| {
-        // 原生链（store 链内嵌宿主路径）在折叠前先落桌面日志，浏览器只收稳定码。
-        log::warn!(
-            "[remote_control] Web session {} failed: {error:#}",
-            operation.as_str()
-        );
-        format!("web_session_{}_failed", operation.as_str())
-    })
+    // 原生链（store 链内嵌宿主路径）在折叠前先落桌面日志，浏览器只收稳定码。
+    web_operation_result("Web session", "web_session", operation.as_str(), result)
 }
 
 /// Fold an already-materialized native error into its stable
 /// `web_session_{operation}_failed` wire code. Companion to
 /// [`web_session_result`] for call sites that hold the error outside a
 /// `Result` (e.g. after combining a rollback failure): the raw chain is
-/// desktop-log-only, the browser receives the code. Mirrors the
-/// `web_*_result` helpers' log-and-format shape directly — the helper
+/// desktop-log-only, the browser receives the code. Mirrors
+/// [`web_operation_result`]'s log-and-format shape directly — the helper
 /// only ever receives `Err`, and `unwrap_err` is denied in production code.
 fn fold_web_session_error(operation: WebSessionOperation, error: String) -> String {
     log::warn!(
@@ -226,36 +220,23 @@ fn fold_web_chat_error(error: String) -> String {
     fold_web_session_error(WebSessionOperation::Chat, error)
 }
 
-// 源码钉（round-14 评审 P3）：图片能力拒绝透传臂必须在 busy 臂之前存在——
-// 删除透传臂后此钉即红（锁定测试的透传断言同守）。
-// 注意：`fold_web_chat_error` 的生产体以 `image_input_unsupported` 前缀开头
-// 判定，锁定测试断言 UNSUPPORTED/UNKNOWN 原文透传。
-const IMAGE_PASSTHROUGH_ARM: &str = "if error.starts_with(\"image_input_unsupported\")";
-
 fn web_workspace_result<T, E: std::fmt::Display>(
     operation: WebWorkspaceOperation,
     result: Result<T, E>,
 ) -> Result<T, String> {
-    result.map_err(|error| {
-        log::warn!(
-            "[remote_control] Web workspace {} failed: {error:#}",
-            operation.as_str()
-        );
-        format!("web_workspace_{}_failed", operation.as_str())
-    })
+    web_operation_result(
+        "Web code workspace",
+        "web_workspace",
+        operation.as_str(),
+        result,
+    )
 }
 
 fn web_acp_result<T, E: std::fmt::Display>(
     operation: WebAcpOperation,
     result: Result<T, E>,
 ) -> Result<T, String> {
-    result.map_err(|error| {
-        log::warn!(
-            "[remote_control] Web ACP {} failed: {error:#}",
-            operation.as_str()
-        );
-        format!("web_acp_{}_failed", operation.as_str())
-    })
+    web_operation_result("Web ACP", "web_acp", operation.as_str(), result)
 }
 
 /// The Web access bridge answers only to the main desktop WebView: browser
@@ -2066,16 +2047,21 @@ pub async fn web_access_render_artifact_visual(
 #[cfg(test)]
 mod tests {
     use super::{
-        IMAGE_PASSTHROUGH_ARM, WebAcpOperation, WebSavedSession, WebSessionMetadata,
-        WebSessionOperation, WebWorkspaceOperation, ensure_owned_session_download_id,
-        ensure_web_artifact_file_size, ensure_web_artifact_response,
-        ensure_web_chat_session_supported, fold_web_chat_error, fold_web_session_error,
-        is_main_webview_label, web_acp_agent_id, web_acp_result, web_artifact_storage_path,
-        web_session_result, web_workspace_result,
+        WebAcpOperation, WebSavedSession, WebSessionMetadata, WebSessionOperation,
+        WebWorkspaceOperation, ensure_owned_session_download_id, ensure_web_artifact_file_size,
+        ensure_web_artifact_response, ensure_web_chat_session_supported, fold_web_chat_error,
+        fold_web_session_error, is_main_webview_label, web_acp_agent_id, web_acp_result,
+        web_artifact_storage_path, web_session_result, web_workspace_result,
     };
     use deepseek_tui::session_manager::{SavedSession, create_saved_session};
     use serde_json::{Value, json};
     use std::path::Path;
+
+    // 源码钉（round-14 评审 P3）：图片能力拒绝透传臂必须在 busy 臂之前存在——
+    // 删除透传臂后此钉即红（锁定测试的透传断言同守）。
+    // 注意：`fold_web_chat_error` 的生产体以 `image_input_unsupported` 前缀开头
+    // 判定，锁定测试断言 UNSUPPORTED/UNKNOWN 原文透传。
+    const IMAGE_PASSTHROUGH_ARM: &str = "if error.starts_with(\"image_input_unsupported\")";
 
     #[test]
     fn cancel_download_gate_uses_the_mint_side_ownership_rule() {

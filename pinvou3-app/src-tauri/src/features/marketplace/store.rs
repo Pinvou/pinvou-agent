@@ -166,9 +166,6 @@ pub struct BundleRecord {
     /// the whole load by the file's fail-loud rule (never silently rebuilt).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub assets: Vec<AssetEntry>,
-    /// 凭据引用（只有 key；凭据本体在 keyring，永不落盘 —— §4 规则 3）
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub credential_keys: Vec<String>,
     /// 安装时间，RFC3339/ISO8601 UTC（对齐 SessionMetadata.updated_at 的 chrono 惯例）
     pub installed_at: String,
     /// `Degraded` 异常态（§3.2：登记在、资源缺）的原因；修复动作统一为按来源
@@ -191,7 +188,6 @@ impl BundleRecord {
             installed: true,
             content_fingerprint: None,
             assets: Vec::new(),
-            credential_keys: Vec::new(),
             installed_at: now_iso8601(),
             degraded: None,
             extra: serde_json::Map::new(),
@@ -340,7 +336,6 @@ impl BundleStore {
                         content_fingerprint: record
                             .content_fingerprint
                             .or_else(|| existing.content_fingerprint.clone()),
-                        credential_keys: record.credential_keys,
                         installed_at: existing.installed_at.clone(),
                         degraded: record.degraded,
                         extra: existing.extra.clone(),
@@ -812,8 +807,8 @@ fn collect_legacy_records() -> Result<Vec<BundleRecord>, String> {
     out.extend(legacy_skill_records()?);
     out.extend(legacy_cli_records());
     // id 去重（保序留先）：MCP 包与其同名 companion 技能（pptx↔pptx）会各扫到一次，
-    // 终态模型里它们是同一个包（§5.2「一个包 = 一张卡」），MCP 侧记录含凭据声明，
-    // 信息更全，故排在前面的 MCP 记录优先。
+    // 终态模型里它们是同一个包（§5.2「一个包 = 一张卡」），排在前面的 MCP 记录优先
+    // （保序去重的确定性取舍；凭据声明由 `bundle::tool_credentials` 现算，不落盘）。
     let mut seen = std::collections::HashSet::new();
     out.retain(|r| seen.insert(r.id.clone()));
     Ok(out)
@@ -826,26 +821,12 @@ fn legacy_mcp_records() -> Result<Vec<BundleRecord>, String> {
     if installed.is_empty() {
         return Ok(Vec::new());
     }
-    let manifests = manager.available_tools();
     let now = now_iso8601();
     Ok(installed
         .into_iter()
-        .map(|id| {
-            let credential_keys = manifests
-                .iter()
-                .find(|m| m.id == id)
-                .map(|m| {
-                    bundle::tool_credentials(m)
-                        .into_iter()
-                        .map(|c| c.key)
-                        .collect()
-                })
-                .unwrap_or_default();
-            BundleRecord {
-                installed_at: now.clone(),
-                credential_keys,
-                ..BundleRecord::installed_now(id, BundleSource::Preset)
-            }
+        .map(|id| BundleRecord {
+            installed_at: now.clone(),
+            ..BundleRecord::installed_now(id, BundleSource::Preset)
         })
         .collect())
 }
@@ -1031,7 +1012,6 @@ mod tests {
             installed: true,
             content_fingerprint: None,
             assets: Vec::new(),
-            credential_keys: Vec::new(),
             installed_at: "2026-08-14T00:00:00+00:00".to_string(),
             degraded: None,
             extra: serde_json::Map::new(),
@@ -1062,7 +1042,6 @@ mod tests {
                 sha256: "deadbeef".to_string(),
                 ..AssetRef::default()
             })];
-            full.credential_keys = vec!["LARK_APP_ID".to_string()];
             full.degraded = Some("reason".to_string());
             store.upsert(full.clone()).unwrap();
             store

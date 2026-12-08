@@ -156,7 +156,11 @@ fn read_formula_zip_text<R: Read + Seek>(
     paths: &HashMap<String, String>,
     path: &str,
 ) -> Result<Option<String>, String> {
-    let key = path.to_ascii_lowercase();
+    // 查询键必须与缓存键（见 [`xlsx_formula_span_limits`] 的 paths 构造）
+    // 用同一套归一化：先 `\`→`/` 再小写。只做小写时，反斜杠形式的 rels
+    // Target 查不到条目，守卫把该表当成「无公式跨度」放行（fail-open），
+    // 而读取器仍会打开它。
+    let key = path.replace('\\', "/").to_ascii_lowercase();
     let path = paths.get(&key).map(String::as_str).unwrap_or(path);
     read_zip_text(archive, path)
 }
@@ -1075,6 +1079,63 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    /// 反斜杠 rels Target：查询键与缓存键必须同样做 `\`→`/` 归一化，
+    /// 否则守卫查不到工作表条目、把该表当成无公式跨度放行。
+    #[test]
+    fn guard_resolves_backslash_relationship_target() {
+        let bytes = xlsx_fixture(&[
+            ("[Content_Types].xml", TEST_CONTENT_TYPES),
+            (
+                "_rels/.rels",
+                r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#,
+            ),
+            (
+                "xl/workbook.xml",
+                r#"<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Map" sheetId="1" r:id="rId1"/></sheets></workbook>"#,
+            ),
+            (
+                "xl/_rels/workbook.xml.rels",
+                r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets\sheet1.xml"/></Relationships>"#,
+            ),
+            (
+                "xl/worksheets/sheet1.xml",
+                r#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="2"><c r="B2"><f>A1</f></c></row></sheetData></worksheet>"#,
+            ),
+        ]);
+        let limits = xlsx_formula_span_limits(&bytes).unwrap();
+        assert_eq!(limits.get("Map"), Some(&(2, 2)));
+    }
+
+    /// 反斜杠 rels Target 不能绕过跨度守卫：对角公式格必须仍被计入跨度。
+    #[test]
+    fn backslash_relationship_target_does_not_bypass_span_guard() {
+        let bytes = xlsx_fixture(&[
+            ("[Content_Types].xml", TEST_CONTENT_TYPES),
+            (
+                "_rels/.rels",
+                r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#,
+            ),
+            (
+                "xl/workbook.xml",
+                r#"<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Map" sheetId="1" r:id="rId1"/></sheets></workbook>"#,
+            ),
+            (
+                "xl/_rels/workbook.xml.rels",
+                r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets\sheet1.xml"/></Relationships>"#,
+            ),
+            (
+                "xl/worksheets/sheet1.xml",
+                r#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><f>SUM(1)</f><v>1</v></c></row><row r="4294967295"><c r="XFD4294967295"><f>SUM(1)</f></c></row></sheetData></worksheet>"#,
+            ),
+        ]);
+        let limits = xlsx_formula_span_limits(&bytes).unwrap();
+        let &(rows, cols) = limits
+            .get("Map")
+            .expect("反斜杠 Target 下守卫仍须解析出 Map");
+        assert_eq!((rows, cols), (4_294_967_295, 16_384));
+        assert!(rows.saturating_mul(cols) > MAX_FORMULA_SPAN_CELLS);
     }
 
     #[test]
