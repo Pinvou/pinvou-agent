@@ -127,7 +127,7 @@ test('enumerateForPublish: a concurrent delete of an already-read row omits no l
   const db = makeRows(500);
   const enumerated = [];
   let pages = 0;
-  const { documents, capped } = await enumerateForPublish(async cursor => {
+  const { capped } = await enumerateForPublish(async cursor => {
     if (pages === 1) {
       // Concurrent delete of rank-5 (already read in page 0), autocommit:
       // the next SELECT sees the new snapshot.
@@ -159,7 +159,9 @@ test('enumerateForPublish: the production transport is a Promise (invokeTauri)',
   let calls = 0;
   const { documents, capped } = await enumerateForPublish(async cursor => {
     calls += 1;
-    await new Promise(resolve => setTimeout(resolve, 0));
+    await new Promise(resolve => {
+      setTimeout(resolve, 0);
+    });
     return cursor ? [] : page;
   }, { pageSize: 2, cap: 10 });
   assert.deepEqual(documents, page, 'the promised first page must enumerate intact');

@@ -586,7 +586,8 @@ impl SessionStore {
     /// 准入锁（预检之前取得），直接调 locked 变体传入 guard，两处共享同一
     /// 实现。锁序：flock → `scheduled_mutation` → `REWIND_BACKUP_LOCK`；
     /// 与反悔路径（mutation → REWIND → flock，10s 有界等待）不会构成无界
-    /// 死锁（见 [`lock_rewound_turns_file`] 文档）。
+    /// 死锁（见 `lock_rewound_turns_file` 文档；crate 内符号，不入公开文档
+    /// 链接——rustdoc::private_intra_doc_links 在 -D warnings 下是硬门）。
     pub fn truncate_to_user_turn(
         &self,
         id: &str,
