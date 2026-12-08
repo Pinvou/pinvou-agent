@@ -112,6 +112,57 @@ try {
   assert.deepEqual(repeatedRecovery.turns[0].presentation.map(item => item.legacyItem.id), [103, 104]);
   assert.deepEqual(repeatedRecovery.turns[1].presentation.map(item => item.legacyItem.id), [106]);
 
+  const steeredRecoveryItems = [
+    ...recoveryItems,
+    { id: 105, type: 'user', text: 'First steer', steeredMidTurn: true },
+    { id: 106, type: 'system', text: 'Same recovery during steer', modelRecovery: interruptedRecovery },
+    { id: 107, type: 'system', text: 'Child recovery during steer', modelRecovery: { ...interruptedRecovery, agent_id: 'child-agent' } },
+    { id: 112, type: 'system', text: 'Waiting recovery during steer', modelRecovery: { ...interruptedRecovery, state: 'waiting' } },
+    { id: 108, type: 'user', text: 'Final steer', steeredMidTurn: true },
+    { id: 109, type: 'system', text: 'Same recovery before terminal', modelRecovery: interruptedRecovery },
+    { id: 110, type: 'user', text: 'Separate request' },
+    { id: 111, type: 'system', text: 'Reused operation ID', modelRecovery: interruptedRecovery },
+  ];
+  const steeredRecoveryEvents = [
+    ...recoveryEvents,
+    { event: 'user_start', turn_id: 'separate-turn', timestamp: 1010 },
+    { event: 'model_recovery', turn_id: 'separate-turn', timestamp: 1011, model_recovery: interruptedRecovery },
+  ];
+  const steeredRecovery = projectDeepSeekConversation({
+    chatItems: steeredRecoveryItems,
+    timelineEvents: steeredRecoveryEvents,
+    language: 'en',
+  }).turns;
+  assert.match(steeredRecovery[2].userError.message, /3\/20/);
+  assert.ok(!steeredRecovery[0].userError && !steeredRecovery[1].userError);
+  assert.deepEqual(steeredRecovery.map(turn => turn.presentation.map(item => item.legacyItem.id)), [
+    [103, 104], [107, 112], [], [111],
+  ]);
+
+  const busyAfterSteer = projectDeepSeekConversation({
+    chatItems: steeredRecoveryItems,
+    timelineEvents: steeredRecoveryEvents,
+    busy: true,
+    language: 'en',
+  }).turns;
+  assert.match(busyAfterSteer[0].userError.message, /3\/20/);
+  assert.equal(busyAfterSteer[3].status, 'running');
+  assert.deepEqual(busyAfterSteer.map(turn => turn.presentation.map(item => item.legacyItem.id)), [
+    [103, 104], [107, 112], [], [111],
+  ]);
+
+  const trailingSteerWithCard = projectDeepSeekConversation({
+    chatItems: steeredRecoveryItems.slice(0, -2),
+    timelineEvents: recoveryEvents,
+    busy: true,
+    language: 'en',
+  }).turns;
+  assert.match(trailingSteerWithCard[0].userError.message, /3\/20/);
+  assert.equal(trailingSteerWithCard[2].status, 'running');
+  assert.deepEqual(trailingSteerWithCard.map(turn => turn.presentation.map(item => item.legacyItem.id)), [
+    [103, 104], [107, 112], [],
+  ]);
+
   assert.equal(externalMarkdownUrl('http://localhost:8080/'), 'http://localhost:8080/');
   assert.equal(externalMarkdownUrl('https://example.com/demo'), 'https://example.com/demo');
   assert.equal(externalMarkdownUrl('javascript:alert(1)'), '');

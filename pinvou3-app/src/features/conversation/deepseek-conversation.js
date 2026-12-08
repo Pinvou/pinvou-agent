@@ -274,10 +274,10 @@ function assignDeepSeekTimelines(userTurns, timelineEvents, busy, options) {
 // terminal arrives on the admitted turn's record — but visually the task
 // ended at the run's TAIL (the last steered continuation), and only the tail
 // should carry the badge (live feedback: stamping every turn before an
-// insertion point duplicated the terminal down the whole run). While busy
-// nothing has a terminal, so nothing moves and the run stays badge-less
-// except the active indicator on the trailing turn.
-function transferSteeredRunTerminals(turns) {
+// insertion point duplicated the terminal down the whole run). While busy,
+// a typed card on a settled head keeps its existing placement.
+function transferSteeredRunTerminals(turns, busy) {
+  const visibleRecoveryIds = new Map();
   let start = 0;
   while (start < turns.length) {
     let end = start;
@@ -288,25 +288,34 @@ function transferSteeredRunTerminals(turns) {
       const head = turns[start];
       const tail = turns[end];
       if (head.lifecycleKnown && head.completedAt) {
-        tail.status = head.status;
-        tail.error = head.error;
-        tail.userError = head.userError;
-        tail.startedAt = head.startedAt;
-        tail.completedAt = head.completedAt;
-        tail.usage = head.usage;
-        tail.lifecycleKnown = true;
-        for (let clear = start; clear < end; clear += 1) {
-          turns[clear].status = 'completed';
-          turns[clear].error = null;
-          turns[clear].userError = null;
-          turns[clear].completedAt = null;
-          turns[clear].usage = null;
-          turns[clear].lifecycleKnown = false;
+        const recoveryId = head.userError?.recoveryOperationId;
+        if (recoveryId) {
+          for (let index = start; index <= end; index += 1) {
+            visibleRecoveryIds.set(turns[index], recoveryId);
+          }
+        }
+        if (!busy) {
+          tail.status = head.status;
+          tail.error = head.error;
+          tail.userError = head.userError;
+          tail.startedAt = head.startedAt;
+          tail.completedAt = head.completedAt;
+          tail.usage = head.usage;
+          tail.lifecycleKnown = true;
+          for (let clear = start; clear < end; clear += 1) {
+            turns[clear].status = 'completed';
+            turns[clear].error = null;
+            turns[clear].userError = null;
+            turns[clear].completedAt = null;
+            turns[clear].usage = null;
+            turns[clear].lifecycleKnown = false;
+          }
         }
       }
     }
     start = end + 1;
   }
+  return visibleRecoveryIds;
 }
 
 /**
@@ -414,7 +423,7 @@ export function projectDeepSeekConversation({
   }
 
   assignDeepSeekTimelines(userTurns, timelineEvents, busy, { language, modelServiceState });
-  if (!busy) transferSteeredRunTerminals(turns);
+  const steeredRunRecoveryIds = transferSteeredRunTerminals(turns, busy);
 
   const activeTurn = turns[turns.length - 1];
   if (activeTurn && busy) {
@@ -439,9 +448,9 @@ export function projectDeepSeekConversation({
   }
 
   for (const turn of turns) {
-    // A typed terminal card replaces its own turn's foreground notice.
+    // A typed terminal card replaces its engine turn's foreground notice.
     // A later turn can reuse the same operation ID.
-    const renderedRecoveryId = turn.userError?.recoveryOperationId;
+    const renderedRecoveryId = turn.userError?.recoveryOperationId ?? steeredRunRecoveryIds.get(turn);
     const visibleItems = renderedRecoveryId
       ? turn.items.filter(item => {
         const receipt = item.legacyItem?.modelRecovery;
