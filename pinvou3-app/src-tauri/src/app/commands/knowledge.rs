@@ -373,6 +373,8 @@ async_command_passthrough!(
         collection_id: i64,
         limit: Option<usize>,
         offset: Option<usize>,
+        after_name: Option<String>,
+        after_id: Option<i64>,
     ) -> Result<Vec<Document>, String>
 );
 async_command_passthrough!(

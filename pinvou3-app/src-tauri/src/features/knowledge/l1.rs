@@ -402,6 +402,39 @@ impl L1Store {
         rows.collect()
     }
 
+    /// publish 枚举专用 keyset 页（limits-audit review P2）：游标 = 上一页
+    /// 末行的 `(name, id)`，谓词按排序键的值比较（`d.name > ?2 OR (d.name =
+    /// ?2 AND d.id > ?3)`），与 [`Self::list_documents`] 的 `ORDER BY d.name,
+    /// d.id` 全序同一口径。已读行被并发删除（`kb_remove_document` / 整集删除
+    /// / CLI 删除通道）不会移动未读行的键位，位置 OFFSET 跨独立快照的漏行
+    /// 形态（读缝）在此不存在；并发新增与快照语义同级，两种分页都不保证。
+    /// 展示表继续用 [`Self::list_documents`]（OFFSET），本方法只服务 publish
+    /// 的全量枚举路径。`limit: 0` 沿用同一 clamp 政策（隐式 500 行页）。
+    pub fn list_documents_after(
+        &self,
+        collection_id: i64,
+        limit: usize,
+        after_name: &str,
+        after_id: i64,
+    ) -> rusqlite::Result<Vec<Document>> {
+        let c = self.conn.lock();
+        let lim = if limit == 0 {
+            500
+        } else {
+            limit.min(crate::features::knowledge::store::SEARCH_LIMIT_CAP)
+        } as i64;
+        let sql = "SELECT d.id,d.collection_id,c.name,d.path,d.name,d.ext,d.size,d.mtime,d.parse_status,d.n_chunks \
+                   FROM documents d JOIN collections c ON c.id=d.collection_id \
+                   WHERE d.collection_id=?1 AND (d.name > ?2 OR (d.name = ?2 AND d.id > ?3)) \
+                   ORDER BY d.name, d.id LIMIT ?4";
+        let mut stmt = c.prepare(sql)?;
+        let rows = stmt.query_map(
+            params![collection_id, after_name, after_id, lim],
+            Self::document_from_row,
+        )?;
+        rows.collect()
+    }
+
     /// 按 id 读取当前知识集内的一份文档。`collection_id` 是权限边界：即使调用方猜到
     /// 其他知识集的 document id，也不会拿到路径或内容。
     pub fn document_in_collection(
@@ -1284,6 +1317,149 @@ mod tests {
             l1.document_chunk_window(other, doc, 0, 8)
                 .unwrap()
                 .is_empty()
+        );
+    }
+
+    /// publish 枚举的 keyset 页（limits-audit review P2）：页间并发删行（CLI
+    /// 删除通道是现实威胁模型）不得漏掉任何未读行——游标按 (name, id) 排序
+    /// 键推进，已读行被删不动未读行的键位；位置 OFFSET 的读缝漏行形态在此
+    /// 不存在。对照组在独立 fixture 上以同一删除时机复现 OFFSET 的「计数
+    /// 对、成员错」。同时钉住 cursor 页不含任何已读键。
+    #[test]
+    fn list_documents_after_enumeration_survives_concurrent_deletion() {
+        let l1 = mem();
+        let page_size = 10usize;
+        // 26 行：doc-00..doc-25（零填充，字典序 == 数值序），id 随插入递增。
+        let seed = |cid: i64| -> Vec<i64> {
+            (0..26usize)
+                .map(|i| {
+                    l1.upsert_document(
+                        cid,
+                        &format!("/tmp/doc-{i:02}.md"),
+                        &format!("doc-{i:02}.md"),
+                        Some("md"),
+                        10,
+                        0,
+                    )
+                    .unwrap()
+                })
+                .collect()
+        };
+
+        // ── keyset 场景 ──
+        let cid = l1.create_collection("publish-keyset", None, None).unwrap();
+        let ids = seed(cid);
+        // 首页：空游标（"" / 0）= 无 keyset 谓词，等价于 OFFSET 0 的第一页。
+        let page0 = l1.list_documents_after(cid, page_size, "", 0).unwrap();
+        assert_eq!(page0.len(), page_size);
+        assert_eq!(page0[0].name, "doc-00.md");
+        let last = page0.last().unwrap();
+        let cursor = (last.name.clone(), last.id);
+        assert_eq!(cursor.0, "doc-09.md");
+
+        // 并发删一个已读行（首页内的 doc-00，现实通道：kb_remove_document /
+        // CLI 删除）。下一次 SELECT 是独立快照，能看到新状态。
+        let deleted_id = ids[0];
+        assert!(l1.remove_document(deleted_id).unwrap());
+
+        // 游标页：不含任何已读键（(name, id) 全序严格大于游标）。
+        let page1 = l1
+            .list_documents_after(cid, page_size, &cursor.0, cursor.1)
+            .unwrap();
+        assert_eq!(page1.len(), page_size);
+        assert!(
+            page1.iter().all(|d| {
+                d.name.as_str() > cursor.0.as_str() || (d.name == cursor.0 && d.id > cursor.1)
+            }),
+            "a cursor page must never repeat an already-read key"
+        );
+
+        // 全量枚举（首页 + 游标推进到空页）不得漏掉任何存活行；唯一多出的
+        // 成员是「读取时仍存活、其后被并发删除」的那一行（快照语义固有，
+        // 逐项上传失败兜底）——对照组里 OFFSET 还额外漏一行存活行。
+        let mut seen: Vec<i64> = page0.iter().map(|d| d.id).collect();
+        let mut advancing = page1;
+        while !advancing.is_empty() {
+            seen.extend(advancing.iter().map(|d| d.id));
+            let last = advancing.last().unwrap();
+            let (name, id) = (last.name.clone(), last.id);
+            advancing = l1.list_documents_after(cid, page_size, &name, id).unwrap();
+        }
+        let mut live: Vec<i64> = l1
+            .list_documents(cid, 0, 0)
+            .unwrap()
+            .into_iter()
+            .map(|d| d.id)
+            .collect();
+        live.sort_unstable();
+        let missing: Vec<i64> = live
+            .iter()
+            .filter(|id| !seen.contains(id))
+            .copied()
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "keyset enumeration must not omit any live row, missed: {missing:?}"
+        );
+        let extra: Vec<i64> = seen
+            .iter()
+            .filter(|id| !live.contains(id))
+            .copied()
+            .collect();
+        assert_eq!(
+            extra,
+            vec![deleted_id],
+            "the only extra member is the read-then-deleted row (queued because it was live when read)"
+        );
+
+        // ── 对照组（独立 fixture，同一删除时机）：位置 OFFSET 的漏行形态 ──
+        let cid = l1.create_collection("publish-offset", None, None).unwrap();
+        let offset_ids = seed(cid);
+        let page0 = l1.list_documents(cid, page_size, 0).unwrap();
+        assert_eq!(page0.len(), page_size);
+        // 同一并发删除时机：第一页读完、第二页读取之前。
+        assert!(l1.remove_document(offset_ids[0]).unwrap());
+        let mut offset_seen: Vec<i64> = page0.iter().map(|d| d.id).collect();
+        let mut offset = page_size;
+        loop {
+            let page = l1.list_documents(cid, page_size, offset).unwrap();
+            offset_seen.extend(page.iter().map(|d| d.id));
+            if page.len() < page_size {
+                break;
+            }
+            offset += page.len();
+        }
+        let mut control_live: Vec<i64> = l1
+            .list_documents(cid, 0, 0)
+            .unwrap()
+            .into_iter()
+            .map(|d| d.id)
+            .collect();
+        control_live.sort_unstable();
+        let missing: Vec<i64> = control_live
+            .iter()
+            .filter(|id| !offset_seen.contains(id))
+            .copied()
+            .collect();
+        let stale: Vec<i64> = offset_seen
+            .iter()
+            .filter(|id| !control_live.contains(id))
+            .copied()
+            .collect();
+        assert_eq!(
+            offset_seen.len(),
+            control_live.len(),
+            "the control group reproduces the count-cancels trap"
+        );
+        assert_eq!(
+            missing,
+            vec![offset_ids[10]],
+            "the row that fell into the read gap must be omitted by OFFSET paging"
+        );
+        assert_eq!(
+            stale,
+            vec![offset_ids[0]],
+            "the concurrently deleted row must still appear in the OFFSET queue"
         );
     }
 

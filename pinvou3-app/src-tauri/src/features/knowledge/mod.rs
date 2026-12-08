@@ -1411,18 +1411,28 @@ pub fn kb_collection_add_sources(
 }
 
 /// 列出知识集文档（collectionId<=0 列出全部知识集，给「知识库内文件」表）。
-/// `offset` 为可选分页起点（缺省 0，旧前端不传即保持原行为）；GUI 以固定
-/// limit=200、每页按返回条数递增 offset 翻页，避免大库整表一次性渲染。
+/// `offset` 为可选分页起点（缺省 0，旧前端不传即保持原行为）；GUI 展示表以
+/// 固定 limit=200、每页按返回条数递增 offset 翻页，避免大库整表一次性渲染。
+/// `after_name` + `after_id` 同时提供时改走 keyset 游标页（limits-audit
+/// review P2）：publish 的全量枚举以 (name, id) 排序键推进，页间并发删行
+/// 不产生位置 OFFSET 的读缝漏行；Tauri 对缺省参数注入 None，旧调用方零改动。
 pub async fn kb_documents(
     state: State<'_, KnowledgeService>,
     collection_id: i64,
     limit: Option<usize>,
     offset: Option<usize>,
+    after_name: Option<String>,
+    after_id: Option<i64>,
 ) -> Result<Vec<Document>, String> {
     let l1 = state.l1().clone();
     spawn_db(move || {
-        l1.list_documents(collection_id, limit.unwrap_or(0), offset.unwrap_or(0))
-            .map_err(|e| e.to_string())
+        if let (Some(after_name), Some(after_id)) = (after_name, after_id) {
+            l1.list_documents_after(collection_id, limit.unwrap_or(0), &after_name, after_id)
+                .map_err(|e| e.to_string())
+        } else {
+            l1.list_documents(collection_id, limit.unwrap_or(0), offset.unwrap_or(0))
+                .map_err(|e| e.to_string())
+        }
     })
     .await
 }

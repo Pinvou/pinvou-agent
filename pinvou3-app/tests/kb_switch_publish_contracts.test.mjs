@@ -2,6 +2,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
+import { enumerateForPublish } from '../src/features/remote-knowledge/publishEnumeration.js';
+
 const read = (...segments) =>
   readFileSync(new URL(`../${segments.join('/')}`, import.meta.url), 'utf8');
 
@@ -41,21 +43,31 @@ test('review P2 publish enumeration: exhausting the page cap fails loudly', () =
   );
 });
 
-test('review P2 full enumeration: preparePublish pages kb_documents until a short page', () => {
+test('limits-audit P2: preparePublish enumerates kb_documents by keyset cursor', () => {
+  // Every kb_documents call is an independent snapshot; a positional OFFSET
+  // skips the survivor of a concurrent delete of an already-read row (count
+  // right, membership wrong). The publish request must carry the (name, id)
+  // keyset cursor instead, and the positional advance must be gone from the
+  // publish path.
   assert.match(
     remoteView,
-    /for \(let pages = 0; pages < KB_PUBLISH_PAGE_CAP; pages \+= 1\) \{[\s\S]{0,400}?invokeTauri\('kb_documents', \{[\s\S]{0,200}?offset,\s*\n\s*\}\) \|\| \[\];[\s\S]{0,200}?if \(page\.length < KB_PUBLISH_PAGE_SIZE\) \{\s*\n\s*capped = false;\s*\n\s*break;/,
-    'publish preparation must enumerate with an advancing offset until a CONFIRMED short page (limit: 0 is backend-clamped to an implicit 500-row page)',
+    /enumerateForPublish\(\s*cursor => invokeTauri\('kb_documents', \{[\s\S]{0,300}?afterName: cursor\.name, afterId: cursor\.id/,
+    'preparePublish must page kb_documents with the (name, id) keyset cursor (afterName/afterId), never a positional offset',
   );
   assert.match(
     remoteView,
-    /let capped = true;/,
-    'a cap-exhausted loop must default to overflow (only a confirmed short page proves completeness)',
+    /\.\.\.\(cursor \? \{ afterName: cursor\.name, afterId: cursor\.id \} : \{\}\),/,
+    'the first page must carry no cursor predicate (null cursor = plain first page)',
   );
   assert.doesNotMatch(
     remoteView,
-    /invokeTauri\('kb_documents', \{\s*\n\s*collectionId: localCollection\.id,\s*\n\s*limit: 0,\s*\n\s*\}\)/,
-    'the single-shot limit: 0 call must be gone (it silently omitted documents beyond the implicit page)',
+    /offset \+= page\.length/,
+    'the positional advance must be gone from publish preparation (independent-snapshot OFFSET pages skip rows shifted by a concurrent delete)',
+  );
+  assert.match(
+    remoteView,
+    /\{ pageSize: KB_PUBLISH_PAGE_SIZE, cap: KB_PUBLISH_PAGE_CAP \}/,
+    'the enumeration must run under the pinned audited page size and cap',
   );
 
   // r18 review: the enumeration values themselves had no pin (every shape
@@ -70,5 +82,130 @@ test('review P2 full enumeration: preparePublish pages kb_documents until a shor
     remoteView,
     /const KB_PUBLISH_PAGE_CAP = 100;/,
     'publish enumeration runaway cap must stay at its audited 100-page value',
+  );
+  // The pure function must advance by sort key, not by position.
+  const enumerator = read('src', 'features', 'remote-knowledge', 'publishEnumeration.js');
+  assert.match(
+    enumerator,
+    /cursor = \{ name: last\.name, id: last\.id \};/,
+    'the keyset advance must be sort-key based (deleting read rows cannot move unread rows\u2019 keys)',
+  );
+  assert.doesNotMatch(
+    enumerator,
+    /offset/,
+    'the pure enumeration must carry no positional-offset logic',
+  );
+});
+
+// ── Behavior pins (limits-audit P2): enumerateForPublish against real
+// keyset semantics, with a concurrent delete of an already-read row between
+// pages. Mirrors SQL: ORDER BY d.name, d.id, first page = no predicate, next
+// pages = (name, id) > cursor, page size 200, stop at first short page.
+
+const PAGE = 200;
+
+function makeRows(n) {
+  const rows = [];
+  for (let i = 0; i < n; i += 1) {
+    // Zero-padded names so lexicographic == numeric; unique id tiebreaker.
+    rows.push({ id: i + 1, name: `doc-${String(i).padStart(6, '0')}` });
+  }
+  return rows;
+}
+
+// The actual SELECT semantics: value-based keyset predicate over the *live*
+// set — deleting the cursor row itself between pages still leaves every
+// unread row reachable.
+const keysetFetchPage = (db, pageSize = PAGE) => cursor => {
+  const after = !cursor
+    ? db
+    : db.filter(r => r.name > cursor.name || (r.name === cursor.name && r.id > cursor.id));
+  return after.slice(0, pageSize);
+};
+
+test('enumerateForPublish: a concurrent delete of an already-read row omits no live row', () => {
+  const db = makeRows(500);
+  const enumerated = [];
+  let pages = 0;
+  const { documents, capped } = enumerateForPublish(cursor => {
+    if (pages === 1) {
+      // Concurrent delete of rank-5 (already read in page 0), autocommit:
+      // the next SELECT sees the new snapshot.
+      const victim = db.find(r => r.id === 6);
+      db.splice(db.indexOf(victim), 1);
+    }
+    pages += 1;
+    const page = keysetFetchPage(db)(cursor);
+    enumerated.push(...page.map(r => r.id));
+    return page;
+  }, { pageSize: PAGE, cap: 100 });
+  assert.equal(capped, false, 'the short final page must prove completeness');
+  const enumeratedSet = new Set(enumerated);
+  const live = new Set(db.map(r => r.id));
+  const missing = [...live].filter(id => !enumeratedSet.has(id));
+  const stale = [...enumeratedSet].filter(id => !live.has(id));
+  assert.deepEqual(missing, [], 'no live document may be omitted from the publish queue (the OFFSET trap)');
+  // A row read while live and deleted afterwards still appears — inherent
+  // snapshot semantics (the row was queued at read time); the fix targets
+  // OMISSIONS, and per-item upload failures already tolerate this.
+  assert.deepEqual(stale, [6], 'the read-then-deleted row is queued because it was live when read');
+});
+
+test('enumerateForPublish control group: positional OFFSET paging under the same delete skips a live row', () => {
+  // The pre-fix shape, on the identical fixture: advance by returned length.
+  const db = makeRows(500);
+  const enumerated = [];
+  let offset = 0;
+  let pages = 0;
+  for (;;) {
+    if (pages === 1) {
+      const victim = db.find(r => r.id === 6);
+      db.splice(db.indexOf(victim), 1);
+    }
+    pages += 1;
+    const page = db.slice(offset, offset + PAGE);
+    enumerated.push(...page.map(r => r.id));
+    if (page.length < PAGE) break;
+    offset += page.length;
+  }
+  const enumeratedSet = new Set(enumerated);
+  const live = new Set(db.map(r => r.id));
+  assert.equal(enumeratedSet.size, live.size, 'the counts cancel (the old trap: count right)');
+  const missing = [...live].filter(id => !enumeratedSet.has(id));
+  const stale = [...enumeratedSet].filter(id => !live.has(id));
+  assert.deepEqual(missing, [201], 'the survivor that fell into the read gap is silently omitted');
+  assert.deepEqual(stale, [6], 'the deleted row stays in the queue');
+});
+
+test('enumerateForPublish: cap exhaustion reports capped instead of fake completeness', () => {
+  // A collection larger than cap * pageSize with full pages throughout: the
+  // loop must end with capped=true (the caller's overflow error decides).
+  const db = makeRows(300);
+  const { documents, capped } = enumerateForPublish(
+    cursor => keysetFetchPage(db, 100)(cursor),
+    { pageSize: 100, cap: 2 },
+  );
+  assert.equal(capped, true, 'cap exhaustion must stay capped (no short page seen)');
+  assert.equal(documents.length, 200, 'exactly cap * pageSize rows enumerated');
+});
+
+test('enumerateForPublish: a deleted cursor row does not strand the enumeration', () => {
+  // Value-based predicates keep unread rows reachable even when the cursor
+  // row itself is deleted between pages.
+  const db = makeRows(50);
+  const { documents, capped } = enumerateForPublish(cursor => {
+    if (cursor && cursor.name === 'doc-000009') {
+      const victim = db.find(r => r.name === cursor.name);
+      db.splice(db.indexOf(victim), 1);
+    }
+    return keysetFetchPage(db)(cursor);
+  }, { pageSize: 10, cap: 100 });
+  assert.equal(capped, false);
+  const live = new Set(db.map(r => r.id));
+  const enumeratedSet = new Set(documents.map(r => r.id));
+  assert.deepEqual(
+    [...live].filter(id => !enumeratedSet.has(id)),
+    [],
+    'deleting the cursor row must not skip the successor row',
   );
 });
