@@ -531,8 +531,8 @@
   }
 
   // web+tauriMain 共享
-  // Stream deltas can defer publication. Child recovery receipts can update
-  // the session's presentation without claiming a foreground turn.
+  // Background stream deltas can defer publication with deferBackgroundNotify.
+  // Child recovery receipts can update presentation with presentationOnly.
   function onSessionEvent(e, fn, options) {
     const sid = (e && e.payload && e.payload.session_id) || state.activeSessionId;
     if (sid) {

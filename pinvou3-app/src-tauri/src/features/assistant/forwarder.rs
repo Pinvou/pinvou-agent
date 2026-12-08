@@ -50,8 +50,13 @@ fn finish_child_recovery(
     Some(receipt)
 }
 
-fn publish_model_recovery(app: &tauri::AppHandle, session_id: &str, receipt: &RecoveryReceipt) {
-    crate::features::assistant::timing::record_model_recovery(session_id, receipt);
+fn publish_model_recovery(
+    app: &tauri::AppHandle,
+    store: &SessionStore,
+    session_id: &str,
+    receipt: &RecoveryReceipt,
+) {
+    crate::features::assistant::timing::record_model_recovery(store, session_id, receipt);
     let payload = json!({ "session_id": session_id, "error": "Rate limit exceeded: model recovery state changed", "model_recovery": receipt });
     let _ = app.emit("chat:transient_error", payload.clone());
     crate::features::remote_control::forward_app_event(app, "chat:transient_error", payload);
@@ -429,7 +434,7 @@ pub(crate) fn spawn_event_forwarder(
         let mut current_turn_id: Option<String> = None;
         let mut child_recovery_observations = ChildRecoveryObservations {
             pending: ChildRecoveryReceipts::new(),
-            publish_stopped: |receipt| publish_model_recovery(&app, &session_id, receipt),
+            publish_stopped: |receipt| publish_model_recovery(&app, &store, &session_id, receipt),
         };
         let mut startup_first_output_recorded = false;
         // Dedupe memory for MCP boot receipts: the engine re-reports on every
@@ -1049,8 +1054,9 @@ pub(crate) fn spawn_event_forwarder(
                         &id,
                         activity.worker_status,
                     ) {
-                        publish_model_recovery(&app, &session_id, &receipt);
+                        publish_model_recovery(&app, &store, &session_id, &receipt);
                         crate::features::assistant::timing::record_agent_recovery_terminal(
+                            &store,
                             &session_id,
                             &id,
                             deepseek_tui::tools::subagent::agent_worker_status_name(
@@ -1102,8 +1108,9 @@ pub(crate) fn spawn_event_forwarder(
                             message.agent_id(),
                             status,
                         ) {
-                            publish_model_recovery(&app, &session_id, &receipt);
+                            publish_model_recovery(&app, &store, &session_id, &receipt);
                             crate::features::assistant::timing::record_agent_recovery_terminal(
+                                &store,
                                 &session_id,
                                 message.agent_id(),
                                 deepseek_tui::tools::subagent::agent_worker_status_name(status),
@@ -1995,7 +2002,7 @@ pub(crate) fn spawn_event_forwarder(
                             child_recovery_observations.pending.remove(agent_id);
                         }
                     }
-                    publish_model_recovery(&app, &session_id, &receipt);
+                    publish_model_recovery(&app, &store, &session_id, &receipt);
                 }
                 Event::Status { message } => {
                     log::debug!(

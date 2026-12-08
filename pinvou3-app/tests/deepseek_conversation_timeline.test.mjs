@@ -72,6 +72,15 @@ try {
   assert.ok(historicalRecovery[0].userError.message.includes('Reported retry time is unknown'));
   assert.equal(historicalRecovery[0].modelRecovery.next_retry_at_ms, elapsedRetryTime);
 
+  const recoveryWithMalformedRow = pairDeepSeekTimeline([
+    ...recoveryEvents.slice(0, 2),
+    { event: 'model_recovery', turn_id: 'recovery-turn', timestamp: 1001 },
+    { event: 'model_recovery', turn_id: 'recovery-turn', timestamp: 1001, model_recovery: null },
+    recoveryEvents[2],
+  ], { language: 'en' })[0];
+  assert.equal(recoveryWithMalformedRow.modelRecovery, interruptedRecovery);
+  assert.equal(recoveryWithMalformedRow.userError.recoveryOperationId, interruptedRecovery.operation_id);
+
   const recoveryItems = [
     { id: 101, type: 'user', text: 'Request' },
     { id: 102, type: 'system', text: 'Foreground recovery', modelRecovery: interruptedRecovery },
@@ -86,6 +95,22 @@ try {
   assert.deepEqual(terminalProjection.presentation.map(item => item.legacyItem.id), [103, 104]);
   const pendingProjection = projectRecovery(recoveryEvents.slice(0, 2));
   assert.deepEqual(pendingProjection.presentation.map(item => item.legacyItem.id), [102, 103, 104]);
+
+  const repeatedRecovery = projectDeepSeekConversation({
+    chatItems: [
+      ...recoveryItems,
+      { id: 105, type: 'user', text: 'Request' },
+      { id: 106, type: 'system', text: 'Recovery after resending', modelRecovery: interruptedRecovery },
+    ],
+    timelineEvents: [
+      ...recoveryEvents,
+      { event: 'user_start', turn_id: 'repeated-turn', timestamp: 1010 },
+      { event: 'model_recovery', turn_id: 'repeated-turn', timestamp: 1011, model_recovery: interruptedRecovery },
+    ],
+    language: 'en',
+  });
+  assert.deepEqual(repeatedRecovery.turns[0].presentation.map(item => item.legacyItem.id), [103, 104]);
+  assert.deepEqual(repeatedRecovery.turns[1].presentation.map(item => item.legacyItem.id), [106]);
 
   assert.equal(externalMarkdownUrl('http://localhost:8080/'), 'http://localhost:8080/');
   assert.equal(externalMarkdownUrl('https://example.com/demo'), 'https://example.com/demo');

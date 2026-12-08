@@ -186,7 +186,8 @@ export function pairDeepSeekTimeline(events = [], options = {}) {
       records.push(record);
     }
     if (event.event === 'model_recovery') {
-      if (!event.model_recovery?.agent_id) record.modelRecovery = event.model_recovery;
+      const receipt = event.model_recovery;
+      if (receipt && !receipt.agent_id) record.modelRecovery = receipt;
       continue;
     }
     if (event.event === 'user_start') {
@@ -437,16 +438,16 @@ export function projectDeepSeekConversation({
     };
   }
 
-  const renderedRecoveryIds = new Set(turns.map(turn => turn.userError?.recoveryOperationId).filter(Boolean));
   for (const turn of turns) {
-    // A typed terminal card already presents this foreground operation.
-    // Keep the live notice if the corresponding timing record has not arrived.
-    const visibleItems = renderedRecoveryIds.size
+    // A typed terminal card replaces its own turn's foreground notice.
+    // A later turn can reuse the same operation ID.
+    const renderedRecoveryId = turn.userError?.recoveryOperationId;
+    const visibleItems = renderedRecoveryId
       ? turn.items.filter(item => {
         const receipt = item.legacyItem?.modelRecovery;
         return receipt?.state !== 'interrupted'
           || receipt.agent_id
-          || !renderedRecoveryIds.has(receipt.operation_id);
+          || receipt.operation_id !== renderedRecoveryId;
       })
       : turn.items;
     turn.presentation = presentConversationItems(visibleItems);

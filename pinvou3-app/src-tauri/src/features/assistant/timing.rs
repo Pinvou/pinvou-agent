@@ -15,6 +15,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use chrono::Utc;
+
+use crate::features::sessions::SessionStore;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -511,8 +513,17 @@ pub fn record_milestone_meta(session_id: &str, milestone: &str, meta: serde_json
     append_event(session_id, entry);
 }
 
+fn append_recovery_event(store: &SessionStore, session_id: &str, entry: serde_json::Value) {
+    // Deletion takes this gate before removing the durable record and its sidecars.
+    let _mutation = store.scheduled_mutation.lock();
+    if store.chat_session_record_present(session_id) == Some(true) {
+        append_event(session_id, entry);
+    }
+}
+
 /// Persist content-free recovery receipts beside the existing resumable transcript.
 pub fn record_model_recovery(
+    store: &SessionStore,
     session_id: &str,
     receipt: &deepseek_tui::core::events::RecoveryReceipt,
 ) {
@@ -532,7 +543,8 @@ pub fn record_model_recovery(
     let Some(turn_id) = turn_id else {
         return;
     };
-    append_event(
+    append_recovery_event(
+        store,
         session_id,
         json!({ "event": "model_recovery", "session_id": session_id, "turn_id": turn_id,
         "timestamp": now_ms(), "ts": Utc::now().to_rfc3339(), "model_recovery": receipt }),
@@ -540,8 +552,14 @@ pub fn record_model_recovery(
 }
 
 /// Persist typed child termination without copying progress text or task content.
-pub fn record_agent_recovery_terminal(session_id: &str, agent_id: &str, status: &str) {
-    append_event(
+pub fn record_agent_recovery_terminal(
+    store: &SessionStore,
+    session_id: &str,
+    agent_id: &str,
+    status: &str,
+) {
+    append_recovery_event(
+        store,
         session_id,
         json!({
             "event": "model_recovery_terminal", "session_id": session_id,
@@ -889,10 +907,18 @@ mod tests {
     use super::*;
     use crate::platform::paths::tests::ENV_LOCK;
 
+    fn create_recovery_fixture() -> (SessionStore, String) {
+        let home = crate::platform::paths::pinvou3_home();
+        let store = SessionStore::boot_with_scheduled_root(home.join("scheduled")).unwrap();
+        let session = store.create_new("fixture".into(), None, home).unwrap();
+        (store, session.metadata.id)
+    }
+
     #[test]
     fn model_recovery_off_turn_child_has_durable_independent_ownership() {
         crate::platform::test_support::with_temp_home("model-recovery-off-turn", || {
-            let sid = "off-turn-recovery";
+            let (store, id) = create_recovery_fixture();
+            let sid = id.as_str();
             let receipt = deepseek_tui::core::events::RecoveryReceipt {
                 agent_id: Some("child-fixture".into()),
                 operation_id: Some("child-operation".into()),
@@ -902,10 +928,10 @@ mod tests {
                 next_retry_at_ms: Some(1900000000000),
                 state: "waiting".into(),
             };
-            record_model_recovery(sid, &receipt);
+            record_model_recovery(&store, sid, &receipt);
             let unrelated = start_turn(sid);
-            record_model_recovery(sid, &receipt);
-            record_agent_recovery_terminal(sid, "child-fixture", "cancelled");
+            record_model_recovery(&store, sid, &receipt);
+            record_agent_recovery_terminal(&store, sid, "child-fixture", "cancelled");
             let events = read_timeline(sid).unwrap();
             let observed: Vec<_> = events
                 .iter()
@@ -935,7 +961,8 @@ mod tests {
     #[test]
     fn model_recovery_roundtrips_on_current_timing_turn() {
         crate::platform::test_support::with_temp_home("model-recovery-timing", || {
-            let sid = "recovery-current-turn";
+            let (store, id) = create_recovery_fixture();
+            let sid = id.as_str();
             let stale = start_turn(sid);
             let current = start_turn(sid);
             let receipt = deepseek_tui::core::events::RecoveryReceipt {
@@ -947,7 +974,7 @@ mod tests {
                 next_retry_at_ms: Some(1900000000000),
                 state: "interrupted".into(),
             };
-            record_model_recovery(sid, &receipt);
+            record_model_recovery(&store, sid, &receipt);
             finish_turn(sid, "Interrupted", Some("Rate limit exceeded: fixture"));
             let events = read_timeline(sid).unwrap();
             let recovery = events
@@ -969,6 +996,21 @@ mod tests {
                 1900000000000_i64
             );
             clear_session(sid);
+        });
+    }
+
+    #[test]
+    fn recovery_events_respect_session_deletion() {
+        crate::platform::test_support::with_temp_home("model-recovery-delete", || {
+            let (store, id) = create_recovery_fixture();
+            record_agent_recovery_terminal(&store, &id, "child-fixture", "cancelled");
+            assert_eq!(read_timeline(&id).unwrap().len(), 1);
+
+            store.delete(&id).unwrap();
+            record_agent_recovery_terminal(&store, &id, "child-fixture", "cancelled");
+            let path = crate::platform::paths::session_timing_events(&id);
+            assert!(!path.parent().unwrap().exists());
+            assert!(read_timeline(&id).unwrap().is_empty());
         });
     }
 
