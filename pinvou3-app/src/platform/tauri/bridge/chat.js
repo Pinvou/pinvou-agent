@@ -1001,10 +1001,10 @@ function restoreUiTurnState(consumed) { return pinvouSharedtauriChatN31666().res
       if (state.activeSessionId === sid) {
         restoreUiTurnState(preparation.snapshot);
         notify();
-      } else if (options?.restoreToDraft !== false) {
-        return abandonToOwnSession();
-      } else {
+      } else if (options?.restoreToDraft === false) {
         abandonPreparedAttachments();
+      } else {
+        return abandonToOwnSession();
       }
       throw err;
     }
