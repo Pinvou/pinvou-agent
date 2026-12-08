@@ -59,6 +59,7 @@ import {
   hydrateNativeLane,
   nativeModelServiceContext,
   projectNativeLane,
+  replayNativePendingApprovals,
   removeLocalUserMessage,
 } from './code-native-lane.js';
 import {
@@ -2174,33 +2175,19 @@ export function CodexAcpView({
           }
         }
         // tri-mode approval-card restoration: the same "pending registry → synthetic event" approach
-        // as user_input; applyNativeChatEvent dedups idempotently by approvalId. The query returns a
-        // serde camelCase PendingApproval, re-fed in the event payload's snake_case shape.
-        const terminalFence = lane.approvalReplayTerminalSeq || 0;
-        let pendingApprovals = await invoke('get_pending_approvals', { sessionId: id })
-          .catch(() => null);
-        if (sessionLoadRequestRef.current !== requestId) return null;
-        // Replay terminal-generation fence (review P3, mirroring the main lane's chat-events/sessions
-        // approvalReplayTerminalSeq): if a turn terminal lands while the snapshot is in flight, chat:done
-        // has already cleared the backend registry and settled in-place cards to cancelled — the late
-        // snapshot's return would re-insert engine-side dead approvals as active cards (their decisions
-        // would only get approval-not-found), so the whole batch is invalidated. sessionLoadRequestRef only
-        // guards session switches, not the same session's turn terminal; tombstones only block single decided ids.
-        if ((lane.approvalReplayTerminalSeq || 0) !== terminalFence) pendingApprovals = null;
-        ((pendingApprovals) || []).forEach(entry => {
-          if (!entry) return;
-          applyNativeChatEvent(lane, 'chat:approval_required', {
-            session_id: id,
-            approval_id: entry.approvalId,
-            tool_name: entry.toolName,
-            description: entry.description,
-            input: entry.input,
-            intent_summary: entry.intentSummary,
-            approval_key: entry.approvalKey,
-            approval_grouping_key: entry.approvalGroupingKey,
-            force_prompt: entry.forcePrompt,
-          });
+        // as user_input; the shared replay helper (review item 4) carries the terminal-generation
+        // fence and the idempotent dedup — the decide-failure reconcile consumes the same helper so
+        // restoration and reconciliation cannot drift into two implementations.
+        await replayNativePendingApprovals({
+          lane,
+          sessionId: id,
+          fetchPendingApprovals: target => invoke('get_pending_approvals', { sessionId: target }),
+          // The load-scoped request guard stays here (only guards session
+          // switches, not the same session's turn terminal — the helper's
+          // terminal fence covers that; tombstones cover single decided ids).
+          isStale: () => sessionLoadRequestRef.current !== requestId,
         });
+        if (sessionLoadRequestRef.current !== requestId) return null;
         await refreshNativeControls(id);
         if (sessionLoadRequestRef.current !== requestId) return null;
         setNativeLaneTick(tick => tick + 1);
@@ -3651,6 +3638,25 @@ export function CodexAcpView({
       // stays clickable with no feedback (round-16 review).
       setNativeLaneTick(tick => tick + 1);
       if (sid === activeIdRef.current) showError(err);
+      // Reconcile (review item 4): a reload/hydration landing inside the
+      // decision window wiped the lane (hydrate rebuilds from SavedSession
+      // and approval cards are live-only), while the deterministic-refusal
+      // arm has meanwhile put the registry entry back WITHOUT any broadcast
+      // — the retryable card is backend-present but UI-invisible until the
+      // next loadSession. Re-run the same snapshot replay the restoration
+      // path uses (one shared helper, no drift): idempotent via the
+      // approvalId dedup + decided-id tombstones; the terminal fence guards
+      // a mid-window turn terminal. No reload → the card is present → dedup
+      // no-op; the unknown-outcome arm dropped the entry → empty fetch →
+      // nothing resurrected; deterministic refusal → the card returns. The
+      // backend restore precedes the command Err, so this fetch observes the
+      // final registry state.
+      const restored = await replayNativePendingApprovals({
+        lane: getNativeLane(sid),
+        sessionId: sid,
+        fetchPendingApprovals: target => invoke('get_pending_approvals', { sessionId: target }),
+      });
+      if (restored) setNativeLaneTick(tick => tick + 1);
     } finally {
       if (card) card.submitting = false;
       setRespondingSessionId(current => current === sid ? null : current);

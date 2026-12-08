@@ -40,6 +40,9 @@ function pinvouSharedtauriInteraction() {
     const bumpModeStateEpoch = context.bumpModeStateEpoch;
     const applyAuthoritativeModeState = context.applyAuthoritativeModeState;
     const currentDraftModeState = context.currentDraftModeState;
+    // sessions 车道的审批重放原语（评审 item 4；bridge.js 注入，测试 harness
+    // 可缺席）：decideApproval 失败对账复用切会话路径的同一实现。
+    const replayPendingApprovals = context.replayPendingApprovals;
 
   // ── Super permission ─────────────────────────────────────────────
 async function refreshSuperPerm() { return pinvouSharedtauriInteraction().refreshSuperPerm(); }
@@ -662,6 +665,18 @@ async function planStuckReplan(itemId) { return pinvouSharedtauriInteraction().p
         }
       });
       if (!settledDuringAwait) addSystemItemFor(sid, bt("approvalDecisionFailed") + e);
+      // Reconcile (review item 4, the codex lane's shared backend semantics):
+      // a reload/hydration landing inside the decision window can clear the
+      // card while the deterministic-refusal arm has restored the registry
+      // entry WITHOUT any broadcast — the retryable card would stay hidden
+      // until the next session switch. Re-run the sessions lane's own replay
+      // primitive (dedup by approvalId + tombstones + terminal fence; an
+      // intact lane makes it a no-op). Skipped when the card settled during
+      // the await — that settle came from another surface's decision or the
+      // terminal sweep, not this click's refusal path.
+      if (!settledDuringAwait && typeof replayPendingApprovals === "function") {
+        try { await replayPendingApprovals(sid); } catch { /* best-effort reconcile */ }
+      }
     }
     notify();
   }

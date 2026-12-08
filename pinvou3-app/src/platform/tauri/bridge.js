@@ -1892,6 +1892,12 @@ function composePlanMarkdown(snapshots) { return pinvouSharedtauriMain().compose
     addSystemItem, addAuthoritySyncNotice,
     addChatItem, timeStr,
     runSyncOnSession,
+    // Approval-replay primitive owned by the sessions cluster (review item
+    // 4): the decideApproval failure reconcile re-runs the same replay the
+    // session-switch path uses (dedup + tombstones + terminal fence), so a
+    // card cleared by a mid-decision reload is restored by the same
+    // idempotent implementation.
+    replayPendingApprovals: sessionsFeature.replayPendingApprovals,
     modeStateEpochs, bumpModeStateEpoch,
     applyAuthoritativeModeState,
     currentDraftModeState,

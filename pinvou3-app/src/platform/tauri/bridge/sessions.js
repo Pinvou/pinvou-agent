@@ -1385,6 +1385,11 @@ async function restoreArchivedSession(id) { return pinvouSharedtauriSessions().r
       mergeHydratedChatItems,
       switchToSessionInternal,
       switchToSession,
+      // Shared with the interaction cluster (review item 4): the decide-
+      // failure reconcile re-runs this same replay primitive (tombstone /
+      // in-flight window / terminal fence included) — restoration and
+      // reconciliation consume one implementation, not two.
+      replayPendingApprovals,
       openScheduledRunChatOnce,
       openScheduledRunChat,
       exitScheduledRunChat,

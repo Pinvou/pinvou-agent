@@ -5887,9 +5887,12 @@ fn explicit_auto_lane_default_survives_a_simulated_older_version_save() {
 /// preserve naturally) must clear its lane's sidecar key, or a later
 /// old-binary save + upgrade would resurrect Auto over the newer explicit
 /// choice. The ask_on_guardrail_default key keeps recording both directions
-/// (absence there means "never explicitly chosen", not a direction).
-/// Mutation (red): dropping the non-Auto remove arm keeps the key on disk
-/// and fails the read-back assert.
+/// (absence there means "never explicitly chosen", not a direction); it also
+/// keeps the file alive across the lane-key clears here — clearing the LAST
+/// key empties the map and the sidecar discipline deletes the file, which is
+/// safe for the same reason (absence falls back to the legacy fields that old
+/// writers preserve). Mutation (red): dropping the non-Auto remove arm keeps
+/// the key on disk and fails the read-back assert.
 #[test]
 fn explicit_non_auto_choice_clears_the_downgrade_durable_sidecar() {
     let (store, _g) = isolated_store();
@@ -5899,6 +5902,7 @@ fn explicit_non_auto_choice_clears_the_downgrade_durable_sidecar() {
     store
         .set_mode_default(ModeLane::Code, SerializableMode::Auto)
         .expect("code auto");
+    store.set_ask_on_guardrail_default(false).expect("ask off");
     let sidecar = || {
         let path = paths::sessions_root().join("_lane_mode_defaults.json");
         let content = std::fs::read_to_string(&path).expect("sidecar exists");
@@ -5907,6 +5911,10 @@ fn explicit_non_auto_choice_clears_the_downgrade_durable_sidecar() {
     };
     assert_eq!(sidecar()["work_auto"], serde_json::json!(true));
     assert_eq!(sidecar()["last_mode_auto"], serde_json::json!(true));
+    assert_eq!(
+        sidecar()["ask_on_guardrail_default"],
+        serde_json::json!(false)
+    );
 
     // Explicit non-Auto choices clear their lane's key (both stay in the
     // legacy vocabulary on settings.json).
@@ -5924,6 +5932,11 @@ fn explicit_non_auto_choice_clears_the_downgrade_durable_sidecar() {
     assert!(
         on_disk.get("last_mode_auto").is_none(),
         "the code lane's explicit Yolo must clear its sidecar key: {on_disk}"
+    );
+    assert_eq!(
+        on_disk["ask_on_guardrail_default"],
+        serde_json::json!(false),
+        "the ask key is independent of the lane clears: {on_disk}"
     );
     assert_eq!(
         store.mode_defaults().work,
