@@ -33,6 +33,11 @@ pub async fn get_session_timeline(
     // 旧请求可能迟于新轮登记)不得按「最后一条开行」遮住仍在飞的有效轮
     // (2026-11-27 review 指控 6)。epoch 在进入阻塞读之前解析一次;池查询
     // 失败按无偏好处理,回落既有「最后一条开行」规则。
+    //
+    // 语义变化(round-4 m-22/F2 的接线修复):epoch 的解析结果以三态
+    // (`PreferredLiveTurn`)传入可测主体,不再用 `and_then` 把「预约存在但
+    // 注册表里没有对应登记」塌缩成 None —— 那会让读取面回落「最后一条
+    // 开行」,正是指控 6 要击败的遮蔽规则。
     let preferred_epoch = pool.current_turn_generation(&session_id);
     // 注册表快照在读完文件之后再取：start_turn 先登记再写行,若快照早于读文件,
     // 夹在两者之间登记的轮次会读到一条没有 live 标记的在飞行,直到下次刷新
@@ -54,13 +59,12 @@ fn session_timeline_events(
 ) -> std::io::Result<Vec<crate::features::assistant::timing::TimelineEvent>> {
     crate::features::assistant::timing::read_timeline(session_id).map(|mut events| {
         let in_flight = crate::features::assistant::timing::in_flight_turns(session_id);
-        let preferred_turn_id = preferred_epoch.and_then(|epoch| {
-            crate::features::assistant::timing::preferred_live_turn_id(session_id, Some(epoch))
-        });
+        let preferred =
+            crate::features::assistant::timing::preferred_live_turn(session_id, preferred_epoch);
         crate::features::assistant::timing::mark_live_open_turn(
             &mut events,
             &in_flight,
-            preferred_turn_id.as_deref(),
+            &preferred,
         );
         events
     })
@@ -288,7 +292,7 @@ mod tests {
     /// 有效预约 epoch 的接线(2026-11-27 review 指控 6):命令从 EnginePool
     /// 解析当前预约 epoch 传入可测主体,有效轮被优先标记,迟登记的作废条目
     /// 不遮蔽。可测主体收 epoch(非 turn id),解析在 timing 侧
-    /// (`preferred_live_turn_id`)完成——与生产形状一致。
+    /// (`preferred_live_turn`)完成——与生产形状一致。
     #[test]
     fn session_timeline_events_prefers_the_valid_reservation_epoch() {
         let (_env_guard, _env_restore) =
@@ -322,6 +326,28 @@ mod tests {
             "the valid reservation wins over the later-registered void entry"
         );
         assert_eq!(events.len(), 2);
+
+        clear_session(sid);
+        let _ = std::fs::remove_dir_all(tmp);
+    }
+
+    /// 生产可达的未命中(指控 6 的 round-4 接线修复):会话有有效预约 epoch、
+    /// 但注册表里没有携带该 epoch 的条目时,读取面不得回落「最后一条开启行」
+    /// ——此前 `and_then` 把这一态塌缩成 None,迟登记的作废条目会被标成 live。
+    #[test]
+    fn session_timeline_events_does_not_fall_back_on_an_unresolved_epoch() {
+        let (_env_guard, _env_restore, tmp) = timing_home("unresolved");
+
+        let sid = "session-unresolved-epoch";
+        let voided = start_turn(sid);
+        assert!(bind_turn_epoch(sid, &voided, 3));
+
+        let events = super::session_timeline_events(sid, Some(9)).expect("unresolved read");
+        assert_eq!(events.len(), 1);
+        assert!(
+            events.iter().all(|event| !event.live),
+            "an unresolved reservation epoch must not fall back to the last open row"
+        );
 
         clear_session(sid);
         let _ = std::fs::remove_dir_all(tmp);
