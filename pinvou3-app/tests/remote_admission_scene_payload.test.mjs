@@ -10,7 +10,7 @@ import test from 'node:test';
 import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
 
-import { splitScenePayload } from '../src/features/chat/scene-payload.js';
+import { sceneTitleSource, splitScenePayload, stripSceneProvenanceMark } from '../src/features/chat/scene-payload.js';
 import {
   SUFFIX_SCENE_ROUTES,
   createDataVisualizationMessageMeta,
@@ -19,7 +19,7 @@ import {
 } from '../src/features/chat/work-scene-routes.js';
 import { createVisualPosterMessageMeta } from '../src/features/chat/visual-poster-scene.js';
 import { createPersonalWorkbenchMessageMeta } from '../src/features/chat/personal-workbench-scene.js';
-import { buildSessionMentionBlock } from '../src/features/chat/session-mention.js';
+import { buildSessionMentionBlock, splitSessionMentionBlock } from '../src/features/chat/session-mention.js';
 
 const appRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const read = (...parts) => fs.readFileSync(path.join(appRoot, ...parts), 'utf8');
@@ -32,7 +32,14 @@ function loadAdmission(runtime, { publisher = false } = {}) {
   const window = {};
   const context = vm.createContext({ window, console });
   vm.runInContext(read('src', 'shared', 'bridge-messages.js'), context, { filename: 'bridge-messages.js' });
-  if (publisher) window.__PINVOU_SCENE_PAYLOAD__ = { splitScenePayload };
+  // Mirror the real publishers (features/chat/scene-payload.js and
+  // features/chat/session-mention.js) key-for-key, so the lane's own
+  // provenance-mark stripping and mention split run against the shipped
+  // implementations instead of a partial stub.
+  if (publisher) {
+    window.__PINVOU_SCENE_PAYLOAD__ = { splitScenePayload, sceneTitleSource, stripSceneProvenanceMark };
+    window.__PINVOU_SESSION_MENTION__ = { buildSessionMentionBlock, splitSessionMentionBlock };
+  }
   const source = read(...(runtime === 'web'
     ? ['src', 'platform', 'web', 'bridge.js']
     : ['src', 'platform', 'tauri', 'bridge', 'chat-events.js']));
@@ -68,6 +75,20 @@ function loadAdmission(runtime, { publisher = false } = {}) {
     timeStr: () => '12:00',
     addChatItem(item) { item.id = state.chatItems.length + 1; state.chatItems.push(item); },
   });
+  // The provenance-mark stripper is a standalone function right above the
+  // admission handler; lift its real source too — it is part of the shipped
+  // admission path (the bubble text must never carry the machine mark).
+  const helperSignature = '  function remoteSceneBubbleText(sceneText) {';
+  const helperStart = source.indexOf(helperSignature);
+  const helperEnd = source.indexOf('\n  function ', helperStart + helperSignature.length);
+  assert.ok(
+    helperStart > 0 && helperEnd > helperStart,
+    `${runtime}: remoteSceneBubbleText must stay a standalone function above applyRemoteUserMessageEvent`,
+  );
+  context.remoteSceneBubbleText = vm.runInContext(
+    `(${source.slice(helperStart, helperEnd).trim()})`,
+    context,
+  );
   const apply = vm.runInContext(`(${source.slice(start, end).trim()})`, context);
   return {
     // Each admission resets the lane, so none is dropped as a duplicate.

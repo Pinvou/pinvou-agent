@@ -53,6 +53,34 @@ assert.match(
   'done/error 收尾必须按 toolId 限定作用域',
 );
 
+// ── 3b. 契约：done 与 error 两条分支各自释放（恢复逐分支形状钉）──────────────
+// 上面块级的 doesNotMatch + 单次 match 只覆盖「误清」方向：任一分支停止释放
+// （漏清）时块内仍剩另一条释放，块级 match 照样为绿。这里把两条分支切出来各自
+// 钉一次——删掉 done 或 error 任意一侧的释放都会让对应的断言变红。
+const doneBranchAt = factoryBlock.indexOf("if (ph === 'done') {");
+const errorBranchAt = factoryBlock.indexOf("} else if (ph === 'error') {");
+assert.ok(
+  doneBranchAt > 0 && errorBranchAt > doneBranchAt,
+  'useConnectorFlowSubscription must keep both the done and the error phase branches',
+);
+// 错误分支以 `prevPhase = ph;` 收尾，用它做上界，避免把工厂后半段无关代码算进来。
+const errorBranchEnd = factoryBlock.indexOf('prevPhase = ph;', errorBranchAt);
+assert.ok(errorBranchEnd > errorBranchAt, 'error 分支必须以 prevPhase 推进收尾');
+const doneBranch = factoryBlock.slice(doneBranchAt, errorBranchAt);
+const errorBranch = factoryBlock.slice(errorBranchAt, errorBranchEnd);
+assert.match(
+  doneBranch,
+  /setBusyId\(busy => releaseBusy\(busy, toolId\)\)/,
+  '晚到的 done 事件必须释放自己的忙碌槽位（缺了这一条，工具会一直卡在忙碌态）',
+);
+assert.match(
+  errorBranch,
+  /setBusyId\(busy => releaseBusy\(busy, toolId\)\)/,
+  '晚到的 error 事件必须释放自己的忙碌槽位（缺了这一条，失败的工具会一直卡在忙碌态）',
+);
+assert.doesNotMatch(doneBranch, /setBusyId\(null\)/, 'done 分支不得无条件清空共享 busyId');
+assert.doesNotMatch(errorBranch, /setBusyId\(null\)/, 'error 分支不得无条件清空共享 busyId');
+
 // ── 8. 启动闸门：busy 期间拒绝重叠启动，防止 setBusyId(id) 抢占他人槽位 ──────
 // （回流社区 pinvou-agent#548 不变量②：释放侧已由上文 1、3 节钉住，这里钉住
 // 启动侧。）禁令扫描剥掉行注释只看代码行；正向钉住用原始源码。
