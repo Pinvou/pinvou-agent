@@ -17,22 +17,26 @@
 /**
  * Enumerate every document of a collection for publish, page by page.
  *
- * @param {(cursor: {name: string, id: number} | null) => Array<{name: string, id: number}>} fetchPage
- *   Returns one page for the given cursor (`null` = first page, no keyset
- *   predicate) or a falsy/throwing transport failure.
+ * @param {(cursor: {name: string, id: number} | null) => Array<{name: string, id: number}> | Promise<Array<{name: string, id: number}>>} fetchPage
+ *   Returns (or resolves with) one page for the given cursor (`null` = first
+ *   page, no keyset predicate) or a falsy/throwing transport failure. The
+ *   production transport is the Tauri invoke (`kb_documents`), a Promise —
+ *   every page is awaited.
  * @param {{pageSize: number, cap: number}} limits
  *   `pageSize` is the confirmed-full-page length, `cap` the runaway guard.
  *   Both must be the audited literals the component pins (200 / 100).
- * @returns {{documents: Array, capped: boolean}}
- *   `capped` stays true unless a CONFIRMED short page proves the enumeration
- *   complete — only the caller decides how a capped result fails.
+ * @returns {Promise<{documents: Array, capped: boolean}>}
+ *   Resolves once a CONFIRMED short page proves the enumeration complete —
+ *   only the caller decides how a capped result fails.
  */
-export function enumerateForPublish(fetchPage, { pageSize, cap }) {
+export async function enumerateForPublish(fetchPage, { pageSize, cap }) {
   const documents = [];
   let cursor = null;
   let capped = true;
   for (let pages = 0; pages < cap; pages += 1) {
-    const page = fetchPage(cursor) || [];
+    // The only production caller passes the async Tauri invoke: await the
+    // page before spreading, or the first valid page throws on a Promise.
+    const page = (await fetchPage(cursor)) || [];
     documents.push(...page);
     if (page.length < pageSize) {
       capped = false;

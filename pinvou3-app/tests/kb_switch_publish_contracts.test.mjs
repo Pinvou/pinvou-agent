@@ -123,11 +123,11 @@ const keysetFetchPage = (db, pageSize = PAGE) => cursor => {
   return after.slice(0, pageSize);
 };
 
-test('enumerateForPublish: a concurrent delete of an already-read row omits no live row', () => {
+test('enumerateForPublish: a concurrent delete of an already-read row omits no live row', async () => {
   const db = makeRows(500);
   const enumerated = [];
   let pages = 0;
-  const { documents, capped } = enumerateForPublish(cursor => {
+  const { documents, capped } = await enumerateForPublish(async cursor => {
     if (pages === 1) {
       // Concurrent delete of rank-5 (already read in page 0), autocommit:
       // the next SELECT sees the new snapshot.
@@ -151,6 +151,21 @@ test('enumerateForPublish: a concurrent delete of an already-read row omits no l
   assert.deepEqual(stale, [6], 'the read-then-deleted row is queued because it was live when read');
 });
 
+test('enumerateForPublish: the production transport is a Promise (invokeTauri)', async () => {
+  // The only production caller passes `cursor => invokeTauri('kb_documents',
+  // ...)`, a Promise — the helper must await every page or the first valid
+  // page throws TypeError on the spread (round-19 JensenChen28 P1).
+  const page = [{ name: 'a', id: 1 }, { name: 'b', id: 2 }];
+  let calls = 0;
+  const { documents, capped } = await enumerateForPublish(async cursor => {
+    calls += 1;
+    await new Promise(resolve => setTimeout(resolve, 0));
+    return cursor ? [] : page;
+  }, { pageSize: 2, cap: 10 });
+  assert.deepEqual(documents, page, 'the promised first page must enumerate intact');
+  assert.equal(capped, false, 'the promised short page must prove completeness');
+  assert.equal(calls, 2, 'the loop must advance onto the promised second page');
+});
 test('enumerateForPublish control group: positional OFFSET paging under the same delete skips a live row', () => {
   // The pre-fix shape, on the identical fixture: advance by returned length.
   const db = makeRows(500);
@@ -177,23 +192,23 @@ test('enumerateForPublish control group: positional OFFSET paging under the same
   assert.deepEqual(stale, [6], 'the deleted row stays in the queue');
 });
 
-test('enumerateForPublish: cap exhaustion reports capped instead of fake completeness', () => {
+test('enumerateForPublish: cap exhaustion reports capped instead of fake completeness', async () => {
   // A collection larger than cap * pageSize with full pages throughout: the
   // loop must end with capped=true (the caller's overflow error decides).
   const db = makeRows(300);
-  const { documents, capped } = enumerateForPublish(
-    cursor => keysetFetchPage(db, 100)(cursor),
+  const { documents, capped } = await enumerateForPublish(
+    async cursor => keysetFetchPage(db, 100)(cursor),
     { pageSize: 100, cap: 2 },
   );
   assert.equal(capped, true, 'cap exhaustion must stay capped (no short page seen)');
   assert.equal(documents.length, 200, 'exactly cap * pageSize rows enumerated');
 });
 
-test('enumerateForPublish: a deleted cursor row does not strand the enumeration', () => {
+test('enumerateForPublish: a deleted cursor row does not strand the enumeration', async () => {
   // Value-based predicates keep unread rows reachable even when the cursor
   // row itself is deleted between pages.
   const db = makeRows(50);
-  const { documents, capped } = enumerateForPublish(cursor => {
+  const { documents, capped } = await enumerateForPublish(async cursor => {
     if (cursor && cursor.name === 'doc-000009') {
       const victim = db.find(r => r.name === cursor.name);
       db.splice(db.indexOf(victim), 1);

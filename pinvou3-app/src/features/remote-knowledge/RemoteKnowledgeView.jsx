@@ -1119,7 +1119,7 @@ function RemoteKnowledgeView({ t, localEmbedSupported }) {
       // 溢出判定（review P2）：只有「确认短页」才能证明枚举完整。安全帽
       // 跑满仍是整页 = 无法证明（后端没有同口径的集合大小上限可比对），
       // 按不完整如实报错，绝不按「完整」准备发布。
-      const { documents: localDocuments, capped } = enumerateForPublish(cursor => invokeTauri('kb_documents', {
+      const { documents: localDocuments, capped } = await enumerateForPublish(cursor => invokeTauri('kb_documents', {
         collectionId: localCollection.id,
         limit: KB_PUBLISH_PAGE_SIZE,
         ...(cursor ? { afterName: cursor.name, afterId: cursor.id } : {}),
