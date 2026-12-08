@@ -1751,15 +1751,18 @@ struct InstallOperationState {
 }
 
 impl InstallOperationState {
+    /// Publishes `active` and nothing else — it must never touch `cancelled`.
+    /// The external command's guard starts *after* the preflight window that
+    /// `InstallActiveGuard` opens at the `install_agent` entry
+    /// (`refresh_agent_cli_probe` / `status_for_async` / `preflight_install`
+    /// sit in between), so a cancel armed in that window belongs to this very
+    /// run: it must stay visible to the spawn-time recheck and to the
+    /// record-time consumption. Clearing markers here would silently drop such
+    /// a cancel and let the install run to completion. Markers left over by an
+    /// earlier run are consumed at the `install_agent` entry instead, before
+    /// the active window opens.
     fn begin(&mut self, backend: AgentBackend) -> bool {
-        if !self.active.insert(backend) {
-            return false;
-        }
-        // This cleanup and publishing `active` share one lock. A cancellation
-        // that observes the new operation can only run after this point and
-        // therefore can never be mistaken for a stale marker and removed.
-        self.cancelled.remove(&backend);
-        true
+        self.active.insert(backend)
     }
 
     fn request_cancel(&mut self, backend: AgentBackend) -> bool {
@@ -2898,7 +2901,9 @@ impl AcpPool {
             );
             bail!("{} 正在通过 Homebrew 安装，请稍候", backend.display_name());
         };
-        // try_start 在发布 active 的同一临界区清理旧取消标记；发布后的取消不会丢失。
+        // try_start 只发布 active，绝不清理取消标记：预检期（InstallActiveGuard 已注册、
+        // 外部命令尚未 spawn）到达的取消必须活到 spawn 补检与收口时的消费；过期标记由
+        // install_agent 入口在打开活跃窗口之前统一清理。
         diagnostics::write(
             &operation_id,
             "homebrew:start",
@@ -3304,7 +3309,9 @@ impl AcpPool {
             diagnostics::write(&operation_id, "npm:already_installing", "result=rejected");
             bail!("{} 正在升级，请稍候", backend.display_name());
         };
-        // try_start 在发布 active 的同一临界区清理旧取消标记；发布后的取消不会丢失。
+        // try_start 只发布 active，绝不清理取消标记：预检期（InstallActiveGuard 已注册、
+        // 外部命令尚未 spawn）到达的取消必须活到 spawn 补检与收口时的消费；过期标记由
+        // install_agent 入口在打开活跃窗口之前统一清理。
         // Rename the old binary installed by the official script and move it
         // aside first: only when the script path is the currently resolved,
         // effective CLI is the new version npm installs into the global
@@ -3446,7 +3453,9 @@ impl AcpPool {
             );
             bail!("{} 正在安装，请稍候", backend.display_name());
         };
-        // try_start 在发布 active 的同一临界区清理旧取消标记；发布后的取消不会丢失。
+        // try_start 只发布 active，绝不清理取消标记：预检期（InstallActiveGuard 已注册、
+        // 外部命令尚未 spawn）到达的取消必须活到 spawn 补检与收口时的消费；过期标记由
+        // install_agent 入口在打开活跃窗口之前统一清理。
         // 升级前把官方脚本目标路径的旧二进制改名移开：Claude 官方 install
         // 子命令检测到「已存在 native installation」时会跳过覆盖却仍输出成功
         // （假成功，实测）。移开后脚本走全新安装路径；脚本失败时恢复旧文件，
@@ -6534,6 +6543,85 @@ mod tests {
             false,
             false,
             idle - Duration::from_secs(1)
+        ));
+    }
+
+    /// A card from an older generation must not hold the current
+    /// generation's stall watchdog open, even while it still sits in the
+    /// shared pending maps: a dead generation's handler can still be polled
+    /// after the cancel sweeps, and its late insert would otherwise keep the
+    /// replacement's watchdog open until the user answers a card for a
+    /// runtime that no longer exists. The source-shape probe in
+    /// lifecycle_wiring_is_per_spawn_and_generation_scoped only pins that the
+    /// call site names the predicate; this test pins what the predicate
+    /// actually decides, so narrowing it to a generation-only or session-only
+    /// comparison fails here.
+    #[test]
+    fn pending_cards_await_decisions_only_for_their_own_generation() {
+        let session_id = "pinvou-session".to_string();
+        let card = |generation: u64| PendingPermission {
+            view: CodexAcpPendingPermission {
+                session_id: session_id.clone(),
+                tool_call_id: "tool-1".to_string(),
+                request: Value::Null,
+            },
+            option_ids: Vec::new(),
+            activity: stall::new_activity_clock(),
+            generation,
+            response_tx: oneshot::channel().0,
+        };
+        let elicitation = |generation: u64| PendingElicitation {
+            view: CodexAcpPendingElicitation {
+                session_id: session_id.clone(),
+                elicitation_id: "elicit-1".to_string(),
+                request: Value::Null,
+            },
+            activity: stall::new_activity_clock(),
+            generation,
+            response_tx: oneshot::channel().0,
+        };
+
+        // A permission card left behind by the dead generation 7: the
+        // replacement runtime (generation 8) must not wait on it.
+        let permissions = HashMap::from([("k".to_string(), card(7))]);
+        assert!(generation_awaits_user_decision(
+            7,
+            "pinvou-session",
+            &permissions,
+            &HashMap::new()
+        ));
+        assert!(!generation_awaits_user_decision(
+            8,
+            "pinvou-session",
+            &permissions,
+            &HashMap::new()
+        ));
+        assert!(!generation_awaits_user_decision(
+            7,
+            "other-session",
+            &permissions,
+            &HashMap::new()
+        ));
+
+        // Same contract for an elicitation card left by generation 9.
+        let elicitations = HashMap::from([("e".to_string(), elicitation(9))]);
+        assert!(generation_awaits_user_decision(
+            9,
+            "pinvou-session",
+            &HashMap::new(),
+            &elicitations
+        ));
+        assert!(!generation_awaits_user_decision(
+            10,
+            "pinvou-session",
+            &HashMap::new(),
+            &elicitations
+        ));
+        assert!(!generation_awaits_user_decision(
+            9,
+            "other-session",
+            &HashMap::new(),
+            &elicitations
         ));
     }
 

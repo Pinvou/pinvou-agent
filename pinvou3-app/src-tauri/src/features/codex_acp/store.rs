@@ -3192,6 +3192,24 @@ mod tests {
             Some(second_workspace.as_path())
         );
         assert!(!after_retry.mode.is_code());
+        // ...and the retry reaches the durable file too, not just memory. This
+        // is the other half of the persist-before-publish contract: without
+        // these, a writer that publishes in memory and only persists on the
+        // failure path ("memory says bound, disk says previous binding") would
+        // stay green — the failure leg above only pins disk for the FAILED
+        // attempt, and the sidecar assertion below passes either way because a
+        // stale sidecar is tolerated until the next startup scan.
+        let durable_after_retry: AgentStoreFile =
+            serde_json::from_slice(&fs::read(store.path()).expect("read binding after retry"))
+                .expect("parse binding after retry");
+        let retried_record = &durable_after_retry.sessions["session-atomic"];
+        assert_eq!(retried_record.backend, AgentBackend::CodexAcp);
+        assert_eq!(retried_record.workspace_kind, CodexWorkspaceKind::Project);
+        assert_eq!(
+            retried_record.workspace_path.as_deref(),
+            Some(second_workspace.as_path())
+        );
+        assert!(!retried_record.mode.is_code());
         assert!(read_code_session_sidecar(store.path(), "session-atomic").is_none());
     }
 

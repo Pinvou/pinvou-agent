@@ -132,24 +132,12 @@ pub(super) fn prepare_codex_prompt(
     })
 }
 
-/// 扩展名 → 图片 MIME 的唯一映射表：附件内嵌与工作区图片预览共用，取两处
-/// 原有表格的超集。返回 None 表示表外扩展名，由调用方决定回退或拒绝。
+/// 附件内嵌与工作区图片预览共用的扩展名 → 图片 MIME 查询。单一来源是
+/// `platform::filesystem::IMAGE_MIME_TABLE`（本模块不再手抄扩展名表，避免与
+/// `files::visual_preview` / `codex_acp::workspace` 的分类路径静默分歧）。
+/// 返回 None 表示表外扩展名，由调用方决定回退或拒绝。
 pub(super) fn image_mime_type(path: &Path) -> Option<&'static str> {
-    match path
-        .extension()
-        .and_then(|value| value.to_str())
-        .unwrap_or_default()
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "png" => Some("image/png"),
-        "jpg" | "jpeg" => Some("image/jpeg"),
-        "gif" => Some("image/gif"),
-        "webp" => Some("image/webp"),
-        "svg" => Some("image/svg+xml"),
-        "bmp" => Some("image/bmp"),
-        _ => None,
-    }
+    crate::platform::filesystem::image_mime_type(path)
 }
 
 /// Codex 图片附件仅接受栅格格式：svg/bmp 虽在共享 MIME 表内（工作区预览用），
