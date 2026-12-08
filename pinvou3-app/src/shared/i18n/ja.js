@@ -95,6 +95,7 @@ const codexJa = {
   nativePlanSuperseded:'📜 新しいプランで上書きされました', nativePlanHistorical:'📜 過去のプラン',
   nativePlanAcceptFailed:'⚠️ accept_plan に失敗: ', nativePlanDiscardFailed:'⚠️ discard_plan に失敗: ',
   nativeApprovalDecisionFailed:'⚠️ 承認判断に失敗: ',
+  nativeModeSwitchFailed:'⚠️ モード切替に失敗: ',
   // tri-mode 承認カードの終状態 / ガードレール拒否通知（安定 reason キーをフロント側で対応付け）。
   nativeApprovalAllowed:'✅ 許可済み', nativeApprovalAllowedSession:'✅ このセッションでは許可済み', nativeApprovalDenied:'🚫 拒否済み', nativeApprovalCancelled:'✕ キャンセル済み', nativeApprovalShowFullInput:'入力全文を表示',
   nativeApprovalOutcomeUnknown:'⚠️ 結果不明 - セッションでの実際の結果を確認してください',
