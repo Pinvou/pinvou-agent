@@ -112,11 +112,18 @@ def acquire_output_lock(output):
             raise RuntimeError(
                 f"another evaluation run holds {lock} (no flock on this platform; "
                 "remove the lock after confirming it is dead)")
-        os.write(fd, f"{os.getpid()}:{int(time.time())}\n".encode("utf-8"))
         # fd 保持打开并登记（round-7 评审 m-3）：release 靠这份登记在正常
         # 退出时移除锁文件——O_EXCL 协议下所有权就是路径本身，不移除会让
         # 顺序的下一次运行被自己上一轮的残留锁拒绝。
+        # 先登记后写签名（round-8 评审）：写失败时走 release 路径关闭 fd
+        # 并移除残锁；原先先写后登记，os.write 一败既泄漏 fd，又留下无
+        # 人持有、无人能解锁的 O_EXCL 残锁，后续运行全被拒绝。
         _HELD_LOCKS[lock] = fd
+        try:
+            os.write(fd, f"{os.getpid()}:{int(time.time())}\n".encode("utf-8"))
+        except OSError:
+            release_output_lock(lock)
+            raise
         return lock
     for _attempt in range(3):
         fd = os.open(lock, os.O_RDWR | os.O_CREAT, 0o600)
@@ -548,6 +555,8 @@ def _run_locked(args, output):
     manifest = {"variant": args.variant, "binary_sha256": binary_hash,
                 "suite_sha256": suite_hash, "model_ids": args.model_id,
                 "grader_revision": grader_revision, "grader_sources": grader_sources,
+                # 不对称故意为之：repetitions 钉死因运行计划分母依赖它（见上）；
+                # scenarios 并集是基线既有行为，manifest 如实反映已覆盖场景。
                 "scenarios": [case for case in CASES if case in selected_cases or case in previous_cases],
                 "repetitions": args.repetitions,
                 "settings_policy": "configured models, isolated home, memory off, max_steps=40",
