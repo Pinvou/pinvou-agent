@@ -3051,12 +3051,15 @@ class CiGatePolicyTests(unittest.TestCase):
         # (1) scripts/ci-memory-setup.sh is executed by seven filter groups'
         # legs; a script-only edit must route to every leg that runs it
         # (r2 review minor: the round-1 fixwave legs were unpinned, so
-        # deleting any routing entry stayed green).
+        # deleting any routing entry stayed green). Judged on
+        # extractor-extracted entries, not raw group text (round-8 review):
+        # a 14-space comment spelling the literal must not keep a deleted
+        # entry green.
         for group in ("rust_code", "rust_full", "cli_rust", "knowledge_rust",
                       "release_contract", "frontend", "relay"):
             self.assertIn(
                 "scripts/ci-memory-setup.sh",
-                _dorny_filter_group(changes, group),
+                _extract_quoted_paths(_dorny_filter_group(changes, group)),
                 f"the {group} filter must route scripts/ci-memory-setup.sh",
             )
         # (2) the lockfile registry guard is executed by the rust-test leg, so
@@ -3068,7 +3071,12 @@ class CiGatePolicyTests(unittest.TestCase):
         # PRESENCE in the rust-test job — nothing else fails if the step is
         # deleted.
         rust_full_filter = _dorny_filter_group(changes, "rust_full")
-        self.assertIn("scripts/test-registry-guard.py", rust_full_filter)
+        # Extracted entries, not raw text (round-8 review): a 14-space
+        # comment spelling the literal must not keep a deleted entry green.
+        self.assertIn(
+            "scripts/test-registry-guard.py",
+            _extract_quoted_paths(rust_full_filter),
+        )
         # Round-6 review m-8: the suite file is fast-gate-only — keep it out
         # of EVERY route group, not just rust_full (a sneak into another leg
         # would re-run a full compile for no behavioral delta).
@@ -3091,11 +3099,13 @@ class CiGatePolicyTests(unittest.TestCase):
         # knowledge_rust (the loongarch OR-arm only — the knowledge-rust job
         # itself never executes the script). Every other group's legs are
         # linux-windows-macos legs that never run it; a sneak re-runs a full
-        # compile for no behavioral delta.
+        # compile for no behavioral delta. Presence pins judge
+        # extractor-extracted entries, not raw group text (round-8 review) —
+        # a comment spelling the literal must not keep a deleted entry green.
         for group in ("rust_full", "cli_rust", "knowledge_rust"):
             self.assertIn(
                 "scripts/ci-rust-disk.py",
-                _dorny_filter_group(changes, group),
+                _extract_quoted_paths(_dorny_filter_group(changes, group)),
                 f"the {group} filter must route scripts/ci-rust-disk.py",
             )
         for group in route_groups:
@@ -3891,9 +3901,13 @@ df() { :; }
         # Anchor on the 12-space-indented dorny filter key (not the 8-space outputs
         # mapping) and capture only the entry lines of that one filter group, so
         # moving the ps1 route into another filter fails this assertion.
-        windows_codex_filter = _dorny_filter_group(changes, "windows_codex")
+        # Extracted entries, not raw text (round-8 review): a comment spelling
+        # the literal must not keep a deleted entry green.
+        windows_codex_filter = _extract_quoted_paths(
+            _dorny_filter_group(changes, "windows_codex")
+        )
         self.assertIn(
-            "windows_python_dependency_contract.ps1",
+            "pinvou3-app/tests/windows_python_dependency_contract.ps1",
             windows_codex_filter,
         )
         # The VC++ temp-preflight pins inside windows_runtime_packaging_contract.test.js
@@ -3921,7 +3935,11 @@ df() { :; }
             "windows_rustup_repair: ${{ steps.filter.outputs.windows_rustup_repair }}",
             changes,
         )
-        repair_filter = _dorny_filter_group(changes, "windows_rustup_repair")
+        # Extracted entries, not raw text (round-8 review): a comment spelling
+        # a trigger literal must not keep a deleted entry green.
+        repair_filter = _extract_quoted_paths(
+            _dorny_filter_group(changes, "windows_rustup_repair")
+        )
         for trigger in (
             ".github/workflows/pr-check.yml",
             "pinvou3-app/scripts/ci/**",

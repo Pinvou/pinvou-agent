@@ -217,12 +217,15 @@ class ReleaseLinuxFloorPolicyTests(unittest.TestCase):
         # Pre-extraction arch equality gate (r1 review: fail closed before
         # dpkg-deb -x when the deb control field disagrees with the caller's
         # expected arch; loong family spellings normalize). The gate pins and
-        # the ordering indexes judge the comment-stripped source (r3 review
-        # minor, same polarity as _without_inline_comments positive pins):
-        # a gate disabled by commenting out its lines must turn the pin red,
-        # not ride on comment text (demonstrated live against the raw-text
-        # variant before the fix).
-        live = _without_yaml_comments(source)
+        # the ordering indexes judge the inline-comment-stripped source
+        # (round-8 review corrected the helper: whole-line-only stripping let
+        # a deleted gate line survive as a trailing comment on another live
+        # line and keep the pin green — the opposite of the r3 intent, which
+        # is _without_inline_comments' documented purpose): a gate disabled
+        # by commenting out its lines must turn the pin red, not ride on
+        # comment text (demonstrated live against the raw-text variant
+        # before the fix).
+        live = _without_inline_comments(source)
         self.assertIn('package_arch="$(dpkg-deb -f "$deb_path" Architecture)"', live)
         self.assertIn('normalize_arch() { case "$1" in loongarch64) echo loong64 ;; *) echo "$1" ;; esac; }', live)
         self.assertIn('[ "$(normalize_arch "$package_arch")" = "$(normalize_arch "$expected_arch")" ] || {', live)
