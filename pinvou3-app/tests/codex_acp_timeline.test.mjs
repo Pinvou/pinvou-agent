@@ -1073,6 +1073,9 @@ try {
     && codexView.includes('const sessionSyncing = Boolean(activeId && !sessionReady && sessionLoading);')
     && codexView.includes('if (activeId && !sessionReady) return false;')
     && codexView.includes('!sessionReady ||')
+    // round-7 审 T-6:disabled 的 editPreview 前缀合取项原先由基础钉携带,
+    // 重锚时被丢——去掉它,语音任务编辑预览期间发送按钮会重新可用。
+    && codexView.includes('disabled={!!nativeVoice.editPreview || !sessionReady ||')
     && !codexView.includes('setError(codexCopy.sessionSyncing)')
     && !codexView.includes('throw new Error(codexCopy.sessionSyncing)'),
   'ACP session restoration must show a loading state and suppress sending without reporting a red error');

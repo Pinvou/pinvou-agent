@@ -153,9 +153,12 @@ fn strict_mode_waits_for_turn_complete_after_error() {
 
     // 生产契约（engine_support.rs 的 TurnCompletionTracker）：致命 Event::Error
     // 只是顾问性的——它不发布任何终态；权威终态只在 TurnComplete 到达时发布，
-    // 且缓存的致命错误补齐缺失的终态错误、终态只发布一次。
-    // 变红条件：让 Error 事件直接收口、丢掉 pending 致命错误的补齐、或让终态可
-    // 重复发布——任一改动都会打破严格模式「必须等权威 TurnComplete」的前提。
+    // 且终态只发布一次。注意（round-7 审 T-9）：本用例的 TurnComplete 自带
+    // error 字段，「缓存致命错误补齐缺失终态错误」那条腿并不在此执行——
+    // 它由 engine.rs lifecycle_waits_for_authoritative_terminal_and_
+    // deduplicates_it（on_terminal(Failed, None) → 补齐为 fatal）覆盖。
+    // 变红条件：让 Error 事件直接收口、或让终态可重复发布——任一改动都会
+    // 打破严格模式「必须等权威 TurnComplete」的前提。
     let mut tracker = TurnCompletionTracker::default();
     assert_eq!(
         tracker.on_started("turn-1".to_string()),

@@ -182,6 +182,14 @@ test('the strong-confirm flag and the stay-open gate survive refactors', () => {
     /onClick=\{\(\) => onConfirm\(!!warnExisting, runRebindWorkspace\)\}/,
     'the confirm button must forward the strong-confirm flag, not a constant',
   );
+  // round-7 审 T-8:main.jsx 的端口注入包装此前无任何测试引用
+  //（rebind_carryover_retry 注释引用的 rebind_lazy_action.test.mjs 并不存在）
+  // ——丢弃或改名注入端口会让重绑在运行时静默缺依赖。钉住注入清单本身。
+  assert.match(
+    read('src/app/main.jsx'),
+    /const confirmRebindWorkspace = \(confirmExisting, runRebindWorkspace\) =>\n\s*runRebindWorkspace\(confirmExisting, \{\n\s*bridge, rebindDraft, projectOpsBusy, setProjectOpsBusy, setRebindDraft, setSettingsToast, t, refreshCodexSessions,\n\s*\}\);/,
+    'main.jsx must inject the full dependency-port set into the rebind action',
+  );
   // review #463 round-17 SF-8: the former `!{0,2}` also matched
   // `onConfirm(!warnExisting)` — the one mutation that silently inverts the
   // strong-confirm handshake. Only the exact double-bang form is accepted

@@ -2222,6 +2222,7 @@ mod tests {
             "pub fn web_access_rpc_begin(",
             "pub fn web_access_rpc_respond(",
             "pub fn web_access_publish_event(",
+            "pub fn web_access_list_host_files(",
         ] {
             let start = source
                 .find(fn_name)

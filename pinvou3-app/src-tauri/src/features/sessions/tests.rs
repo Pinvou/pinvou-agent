@@ -4677,6 +4677,75 @@ fn session_model_update_rolls_back_memory_when_sidecar_write_fails() {
     );
 }
 
+/// round-7 review T-1: a parse failure on a READABLE model sidecar must fall
+/// to the boot-time cache — the reader's docstring promises "a stale answer
+/// still beats inventing an absence", and the only alternative reading
+/// (absent file → authoritative None) applies to a MISSING file, not an
+/// unparseable one.
+#[test]
+fn durable_model_ref_falls_back_to_cache_on_corrupt_sidecar() {
+    let (store, _guard) = isolated_store();
+    store
+        .set_session_model_id("corrupt-side-test", Some("cached-model".to_string()))
+        .expect("persist initial model");
+    let sidecar = paths::sessions_root().join("_session_models.json");
+    std::fs::write(&sidecar, "not-json{").expect("corrupt the sidecar bytes");
+
+    assert_eq!(
+        store.durable_session_model_ref("corrupt-side-test"),
+        Some(ModelSelectionRef::local("cached-model")),
+        "parse failure on a readable sidecar must fall to the cache"
+    );
+    // The missing file stays authoritative-absent (the save path removes the
+    // file exactly when its map empties).
+    std::fs::remove_file(&sidecar).expect("remove sidecar");
+    assert_eq!(store.durable_session_model_ref("corrupt-side-test"), None);
+}
+
+/// round-6 M-2 regression needle: the durable sidecar READERS take the
+/// per-file io mutex for their whole read, not just the writers. Removing
+/// only the reader-side acquisition leaves every behavioral test green
+/// (empirically mutated), so the lock scope is pinned positionally here.
+#[test]
+fn durable_sidecar_readers_hold_the_io_mutex() {
+    for (source, reader_marker, mutex_line, label) in [
+        (
+            include_str!("sidecars.rs"),
+            "pub fn durable_session_model_ref",
+            "let _io = self.session_models_io.lock();",
+            "durable_session_model_ref must hold session_models_io",
+        ),
+        (
+            include_str!("mode_state.rs"),
+            "pub fn durable_mode_entry",
+            "let _io = self.session_mode_states_io.lock();",
+            "durable_mode_entry must hold session_mode_states_io",
+        ),
+    ] {
+        let start = source
+            .find(reader_marker)
+            .unwrap_or_else(|| panic!("{label}: reader fn missing"));
+        let body = &source[start..];
+        // The reader body ends at the next same-indentation fn item; a
+        // column-0 `}` would never match an indented body and a
+        // run-to-EOF slice would match the writers' lock lines instead.
+        let end = ["\n    pub fn ", "\n    fn "]
+            .iter()
+            .filter_map(|marker| {
+                body[reader_marker.len()..]
+                    .find(marker)
+                    .map(|offset| reader_marker.len() + offset)
+            })
+            .min()
+            .unwrap_or(body.len());
+        let reader_body = &body[..end];
+        assert!(
+            reader_body.contains(mutex_line),
+            "{label}: the io-mutex acquisition is missing from the reader body",
+        );
+    }
+}
+
 // ===================== code-mode rewind: conversation truncation + sidecar backup (rewind.rs) =====================
 
 fn tool_result_message(id: &str) -> Message {

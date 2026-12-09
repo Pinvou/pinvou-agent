@@ -6453,5 +6453,16 @@ max_context_size = 1000
             1,
             "checkpoints_undo 必须经共享披露函数披露保留清单"
         );
+        // round-7 审 T-2:只钉 undo 挡不住 `checkpoints_rewind` 退回丢弃
+        // `RestoreOutcome`——rewind 调用点同样钉住,两条路径缺一即红。
+        let rewind_call = concat!(
+            "preserved_secrets_note(\"rewind\", ",
+            "&outcome.preserved_secrets)"
+        );
+        assert_eq!(
+            include_str!("code.rs").matches(rewind_call).count(),
+            1,
+            "checkpoints_rewind 必须经共享披露函数披露保留清单"
+        );
     }
 }

@@ -3553,6 +3553,45 @@ mod tests {
         assert_eq!(done.len(), 3);
         assert_eq!(done[2].turn_id, bare);
 
+        // 判别形状补充(round-7):**仅绑定提交令牌**的队尾对无令牌的事件终
+        // 态同样免疫。守卫臂是 `epoch.is_some() || submission_id.is_some()`
+        // ——只丢掉 submission 半边仍能让上面所有段保持绿色(经验突变证
+        // 实),只有这个形状钉住它:无令牌的 finish_turn_by_event 不得摘走
+        // 已绑定提交令牌的队尾。
+        let sub_only = start_turn(sid);
+        assert!(bind_turn_submission_id(sid, &sub_only, "sub-only-bound"));
+        finish_turn_by_event(sid, None, "Failed", None, None);
+        assert!(
+            has_active_turn(sid),
+            "a token-less event terminal must not claim a submission-bound tail entry"
+        );
+        let timeline = read_timeline(sid).unwrap();
+        let done: Vec<_> = timeline
+            .iter()
+            .filter(|e| e.event == "assistant_done")
+            .collect();
+        assert_eq!(done.len(), 3, "no terminal may land on the bound tail");
+        // 它自己的令牌精确收口。
+        finish_turn_by_event(
+            sid,
+            Some("sub-only-bound"),
+            "Completed",
+            None,
+            Some(TurnUsage {
+                input_tokens: 7,
+                ..Default::default()
+            }),
+        );
+        assert!(!has_active_turn(sid));
+        let timeline = read_timeline(sid).unwrap();
+        let done: Vec<_> = timeline
+            .iter()
+            .filter(|e| e.event == "assistant_done")
+            .collect();
+        assert_eq!(done.len(), 4);
+        assert_eq!(done[3].turn_id, sub_only);
+        assert_eq!(done[3].status.as_deref(), Some("Completed"));
+
         clear_session(sid);
         let _ = std::fs::remove_dir_all(tmp);
     }

@@ -2137,6 +2137,26 @@ mod native_tests;
 
 #[cfg(test)]
 mod tests {
+    // round-7 审 T-10:TurnCompletionTracker 的接线是无行为测试可达的——
+    // 单元测试直接驱动 tracker,卸掉 spawn_event_forwarder 里这两处
+    // on_terminal/on_fatal_error 调用,全部 tracker 测试仍然全绿。用源码
+    // 针钉住接线本身。
+    #[test]
+    fn forwarder_wires_the_completion_tracker() {
+        let source = include_str!("forwarder.rs");
+        let on_terminal = concat!("turn_tracker.on_terminal(terminal_status, terminal_error)");
+        assert_eq!(
+            source.matches(on_terminal).count(),
+            2,
+            "both authoritative terminal arms must feed TurnCompletionTracker::on_terminal",
+        );
+        let on_fatal = "turn_tracker.on_fatal_error(";
+        assert!(
+            source.contains(on_fatal),
+            "advisory fatal errors must feed TurnCompletionTracker::on_fatal_error",
+        );
+    }
+
     use super::{memory_review_in_scope, should_spawn_memory_review};
 
     #[test]

@@ -163,8 +163,9 @@ pub(super) fn xlsx_formula_span_limits(bytes: &[u8]) -> FormulaSpanLimits {
         // only the bounded readers in calamine's detection chain.
         return FormulaSpanLimits::NotApplicable;
     };
-    let Some(workbook) =
-        read_formula_zip_text(&mut archive, &paths, &format!("{base}{name}")).ok().flatten()
+    let Some(workbook) = read_formula_zip_text(&mut archive, &paths, &format!("{base}{name}"))
+        .ok()
+        .flatten()
     else {
         return FormulaSpanLimits::Limits(None);
     };
@@ -217,10 +218,7 @@ pub(super) fn xlsx_formula_span_limits(bytes: &[u8]) -> FormulaSpanLimits {
 /// unlimited. Values are still extracted; only the formula annotations
 /// degrade. Non-OOXML bytes (`NotApplicable`) are always allowed — the
 /// formats they denote carry prebuilt bounded ranges.
-pub(super) fn formula_extraction_allowed(
-    limits: &FormulaSpanLimits,
-    sheet_name: &str,
-) -> bool {
+pub(super) fn formula_extraction_allowed(limits: &FormulaSpanLimits, sheet_name: &str) -> bool {
     match limits {
         FormulaSpanLimits::NotApplicable => true,
         FormulaSpanLimits::Limits(None) => false,
@@ -1062,15 +1060,15 @@ mod tests {
     #[test]
     fn non_ooxml_bytes_have_no_formula_span_limits() {
         // "not a zip" bytes cannot reach calamine's Xlsx reader at all (OLE2/garbage
-// → bounded readers only), so the guard is not applicable, not blocking.
-assert!(matches!(
-    xlsx_formula_span_limits(b"not a zip"),
-    FormulaSpanLimits::NotApplicable
-));
-assert!(formula_extraction_allowed(
-    &xlsx_formula_span_limits(b"not a zip"),
-    "any sheet"
-));
+        // → bounded readers only), so the guard is not applicable, not blocking.
+        assert!(matches!(
+            xlsx_formula_span_limits(b"not a zip"),
+            FormulaSpanLimits::NotApplicable
+        ));
+        assert!(formula_extraction_allowed(
+            &xlsx_formula_span_limits(b"not a zip"),
+            "any sheet"
+        ));
     }
 
     #[test]

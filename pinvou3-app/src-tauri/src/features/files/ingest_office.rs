@@ -252,10 +252,7 @@ fn spreadsheet_text_from_bytes(
         // gate. Non-OOXML bytes (XLS/ODS) are guard-exempt by design:
         // calamine's formula ranges for those readers are prebuilt at open
         // time and grid-bounded.
-        if super::spreadsheet_structure::formula_extraction_allowed(
-            &formula_span_limits,
-            &name,
-        ) {
+        if super::spreadsheet_structure::formula_extraction_allowed(&formula_span_limits, &name) {
             match wb.worksheet_formula(&name) {
                 Ok(formulas) => append_formula_annotations(&mut out, &name, &formulas),
                 Err(error) => log::warn!("spreadsheet formula extraction failed: {error}"),

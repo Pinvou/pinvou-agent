@@ -2378,7 +2378,20 @@ fn memory_reasoning_controls_never_write_sampling_parameters() {
     let start = source
         .find("pub(super) fn apply_memory_review_reasoning_controls")
         .expect("applier definition present");
-    let region = &source[start..];
+    // Bound the scan to THIS function: scanning to EOF would false-fail on
+    // any later function in the file that legitimately touches sampling
+    // fields (round-7 review T-11).
+    let body_start = source[start..].find('{').expect("applier body present") + start + 1;
+    let end = ["\npub(super) fn ", "\npub(crate) fn ", "\npub fn ", "\nfn "]
+        .iter()
+        .filter_map(|marker| {
+            source[body_start..]
+                .find(marker)
+                .map(|offset| body_start + offset)
+        })
+        .min()
+        .unwrap_or(source.len());
+    let region = &source[body_start..end];
     assert!(
         !region.contains("\"temperature\""),
         "memory reasoning controls must not write a temperature field"

@@ -50,7 +50,8 @@ assert.deepEqual(
 );
 
 // 2. The dialog-loaded action keeps the ids and passes them to the bridge.
-// Root-to-action render binding is pinned by rebind_lazy_action.test.mjs.
+// Root-to-action render binding is pinned by rebind_dialog_contract.test.mjs
+// (round-7 review T-8: this comment previously cited a nonexistent file).
 const actionSource = read('features/projects/rebind-workspace-action.js');
 assert.match(
   actionSource,

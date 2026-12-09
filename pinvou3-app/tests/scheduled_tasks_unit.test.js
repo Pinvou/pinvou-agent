@@ -497,6 +497,9 @@ assert.ok(
     /onContextMenu=\{openContextMenu\}/.test(indexHtml) &&
     // 合并后 RecentItem 的置顶按钮取 onClick 箭头包装（closeMenu 后再 toggle），
     // 守卫与 toggle 语义不变（D2 NavigationComponents MERGE-3WAY）。
+    // round-7 审 T-7:两个变体（会话行 + 紧凑卡片）的置顶按钮都必须整体挂在
+    // `onTogglePinned &&` 短路之下——处理器缺位时按钮不存在，而非裸调用。
+    (indexHtml.match(/onTogglePinned && <button/g) || []).length >= 2 &&
     /onTogglePinned\(chat\.id, !chat\.pinned\)/.test(indexHtml) &&
     /setConfirming\(true\)/.test(indexHtml) &&
     /renameSession\(id, title\)/.test(indexHtml),
