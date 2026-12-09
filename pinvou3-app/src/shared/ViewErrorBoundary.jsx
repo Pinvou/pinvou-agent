@@ -6,7 +6,6 @@ import React from 'react';
 // 默认整页口径(viewLoadFailed/viewReload);variant="panel" 是面板槽位口径
 // (panelLoadFailed,嵌进面板位而非占满视图,ChatView 懒面板等局部挂载用)。
 // `heading` overrides the default title (the settings boundary keeps its own failure heading; all others fall back to viewLoadFailed).
-// `detail` overrides the raw error message body (设置页边界固定展示友好文案 settingsLoadFailedDetail，不外抛错误堆栈)。
 // `resetKey`: when it changes (e.g. the app shell switches views), a tripped
 // boundary clears its error so the next view renders normally. Without it, the
 // app shell's single persistent view boundary stays tripped forever after one
@@ -75,7 +74,7 @@ export class ViewErrorBoundary extends React.Component {
           <div className="max-w-[800px] rounded-2xl border p-5 bg-white border-[#DDE3EA] text-[#1F1F1F] dark:bg-[#1F2023] dark:border-[#333537] dark:text-[#E8EAED]">
             <div className="text-[18px] font-semibold mb-2">{this.props.heading || copy.viewLoadFailed}</div>
             <div className="text-[13px] leading-relaxed text-[#444746] dark:text-[#C4C7C5]">
-              {this.props.detail || message}
+              {message}
             </div>
             <button
               type="button"
