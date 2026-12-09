@@ -481,7 +481,17 @@ fn push_text_attachment_section(
             && inline_spent.saturating_add(a.token_estimate) <= ATTACH_TOTAL_BUDGET_TOKENS;
         if fits {
             *inline_spent = inline_spent.saturating_add(a.token_estimate);
-            if read_only_tools {
+            if let Some(warning) = &a.warning {
+                // markdown+warning 并存 = 抽取只剩诊断注记/部分内容（例如电子
+                // 表格全部工作表的值读取失败、CSV 回退也失败后留下的注记）：
+                // 代码块**不是文件完整内容**，不得宣称「无需再读」，且抽取警
+                // 告必须保留——否则短诊断会被贴上完整内容标签、警告被吞掉
+                // （round-25 review P2）。
+                out.push_str(&format!(
+                    "**注意:以下代码块不是该文件的完整内容(抽取出现问题),仅供参考;\
+                     完整内容请用 `read` 或 `file_search` 重新读取。**\n⚠️ {warning}\n"
+                ));
+            } else if read_only_tools {
                 out.push_str(
                     "**以下代码块是文件完整内容,可直接使用,不需要再调 `read` 或 `file_search` 重新读取。**\
                      当前会话只有只读工具;不要请求 write、edit、bash 或代码执行动作。\n",
@@ -510,6 +520,11 @@ fn push_text_attachment_section(
                 reference_absolute,
                 read_only_tools,
             );
+            // 路径/预览模式同样保留抽取警告——预览只是片段,警告说明抽取本身
+            // 出过问题（round-25 review P2 同源）。
+            if let Some(warning) = &a.warning {
+                out.push_str(&format!("⚠️ {warning}\n"));
+            }
         }
     } else if let Some(warning) = &a.warning {
         out.push_str(&format!("⚠️ {warning}\n"));
