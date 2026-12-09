@@ -5629,6 +5629,142 @@ fn set_mode_default_persist_failure_propagates_and_keeps_mirror() {
     assert_eq!(store.mode_defaults().code, Some(SerializableMode::Plan));
 }
 
+/// Recoverable commit boundary (zhuowp 04:06Z P2, first finding): the
+/// sidecar RMW inside the mutate closure lands BEFORE the main settings
+/// save, so a failed save used to leave sidecar=new / settings=old and the
+/// boot overlay let the FAILED operation take effect on the next start.
+/// The journal+restore path must put the prior entry back: an explicit
+/// Auto choice must survive a later failed switch unchanged, and the
+/// recovered successful switch must clear it again (control arm).
+/// Mutation (red): deleting the restore block fails the first assert (the
+/// sidecar loses the Auto flag while the switch reported failure).
+#[test]
+fn set_mode_default_failed_save_restores_the_sidecar_entry() {
+    let (store, _g) = isolated_store();
+    store
+        .set_mode_default(ModeLane::Code, SerializableMode::Auto)
+        .expect("the explicit Auto choice lands");
+    assert_eq!(
+        SessionStore::read_lane_mode_defaults_sidecar_overlay()
+            .get("last_mode_auto")
+            .copied(),
+        Some(true),
+        "the sidecar carries the explicit Auto choice"
+    );
+    // settings.json becomes a directory: the main save fails AFTER the
+    // sidecar RMW inside the mutate closure has already removed the flag.
+    let settings = crate::platform::paths::settings_path();
+    std::fs::remove_file(&settings).ok();
+    std::fs::create_dir_all(&settings).expect("blocker fixture");
+    let error = store
+        .set_mode_default(ModeLane::Code, SerializableMode::Yolo)
+        .expect_err("the failed switch must propagate");
+    assert!(
+        error.contains("save settings failed"),
+        "the propagated error is the persistence failure: {error}"
+    );
+    assert_eq!(
+        SessionStore::read_lane_mode_defaults_sidecar_overlay()
+            .get("last_mode_auto")
+            .copied(),
+        Some(true),
+        "a failed switch must restore the prior sidecar entry — the failed          operation must not take effect on the next boot"
+    );
+    // Control arm: the recovered successful switch clears the flag again.
+    std::fs::remove_dir_all(&settings).ok();
+    store
+        .set_mode_default(ModeLane::Code, SerializableMode::Yolo)
+        .expect("recovered write succeeds");
+    assert_eq!(
+        SessionStore::read_lane_mode_defaults_sidecar_overlay()
+            .get("last_mode_auto")
+            .copied(),
+        None,
+        "the recovered non-Auto switch removes the flag as usual"
+    );
+}
+
+/// Same-type finding (JensenChen28 PRRT_kwDOTiCXoM7BXumv): BOTH sidecar-carrying
+/// paths must roll the sidecar back when the settings commit fails — the
+/// explicit Auto lane default (covered above through the store's own runtime)
+/// and the ask-on-guardrail toggle. This test also covers the REOPEN shape the
+/// thread asked for: after the failed toggle, a fresh store boot overlays the
+/// sidecar, so a leaked write would show up as the rejected value on the new
+/// store's view. Mutation (red): deleting the ask restore block fails the
+/// second assert.
+#[test]
+fn set_ask_on_guardrail_default_failed_save_restores_and_reopens_clean() {
+    let (store, _g) = isolated_store();
+    store
+        .set_ask_on_guardrail_default(false)
+        .expect("the explicit OFF toggle lands");
+    assert_eq!(
+        SessionStore::read_lane_mode_defaults_sidecar_overlay()
+            .get("ask_on_guardrail_default")
+            .copied(),
+        Some(false),
+        "the sidecar carries the explicit OFF choice"
+    );
+    // settings.json becomes a directory: the sidecar RMW inside the mutate
+    // closure lands, then the main save fails.
+    let settings = crate::platform::paths::settings_path();
+    std::fs::remove_file(&settings).ok();
+    std::fs::create_dir_all(&settings).expect("blocker fixture");
+    let error = store
+        .set_ask_on_guardrail_default(true)
+        .expect_err("the failed toggle must propagate");
+    assert!(
+        error.contains("save settings failed"),
+        "the propagated error is the persistence failure: {error}"
+    );
+    assert_eq!(
+        SessionStore::read_lane_mode_defaults_sidecar_overlay()
+            .get("ask_on_guardrail_default")
+            .copied(),
+        Some(false),
+        "a failed toggle must restore the prior sidecar entry"
+    );
+    // REOPEN shape: a fresh store must NOT see the rejected ON value.
+    drop(store);
+    let reopened = SessionStore::boot_with_scheduled_root(
+        crate::platform::paths::sessions_root()
+            .parent()
+            .expect("sessions root has a parent")
+            .join("scheduled-reopen"),
+    )
+    .expect("reopen after the failed toggle");
+    assert!(
+        !reopened
+            .code_permission_prefs_view()
+            .ask_on_guardrail_default,
+        "the reopened store must keep the prior OFF choice, not the rejected ON"
+    );
+}
+
+/// Authoritative-readback flag (zhuowp 04:06Z P2, third finding): the mode
+/// state view's receipt classifier may only trust a readback from a
+/// MATERIALIZED session entry — `mode_state` synthesizes a fallback for an
+/// absent id, and a fallback that differs from the pre-switch mode must not
+/// be mistaken for the write's effect. Mutation (red): dropping the
+/// contains_key from mode_state_session_present fails the first assert.
+#[test]
+fn mode_state_session_present_distinguishes_materialized_entries() {
+    let (store, _g) = isolated_store();
+    with_code_sessions(&store, &["msp-1"]);
+    // Materializing the session records its mode-state entry.
+    store
+        .set_mode("msp-1", SerializableMode::Yolo)
+        .expect("the switch lands");
+    assert!(
+        store.mode_state_session_present("msp-1"),
+        "a materialized session reports present"
+    );
+    assert!(
+        !store.mode_state_session_present("msp-never-materialized"),
+        "an absent id reports absent even though mode_state synthesizes a          fallback for it"
+    );
+}
+
 /// Effective execution mode projection (review zhuowp 5780927743 third
 /// finding): `post_accept_mode` must mirror `claim_pending_plan`'s restore
 /// line — a Plan entered from Auto resumes Auto (the web face must refuse

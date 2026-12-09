@@ -1634,6 +1634,11 @@ export function CodexAcpView({
       mountedId: mountedId ?? null,
       // 读取失败兜底走全局默认（首次使用 → Plan 只读），不回退写死 yolo。
       mode: (modeState && modeState.mode) || nativeModeFallback(codePermPrefs),
+      // 权威读回（zhuowp 04:06Z P2 第三项）：只有会话真实物化
+      // （session_present）且读取成功时才携带模式值——显示兜底与缺失会话
+      // 的 resolved 默认都不是对本次切换写入的权威回读，回执判别只信这个
+      // 字段；display `mode` 保持兜底语义不变。
+      modeReadback: modeState && modeState.session_present ? (modeState.mode ?? null) : null,
       multiAgent: Boolean(modeState && modeState.multi_agent),
       multiAgentAvailable: Boolean(modeState && modeState.multi_agent_available),
       // Per-session "ask on guardrail hit" (tri-mode): backend default_true; on read failure / older
@@ -1940,8 +1945,17 @@ export function CodexAcpView({
         try {
         // refreshNativeControls returns the controls object even when its
         // ownership check fails (reused here instead of a second IPC read).
+        // The classifier consumes the AUTHORITATIVE readback only
+        // (`modeReadback`: a real, materialized-session mode read) — the
+        // display `mode` collapses read failures into the global-default
+        // fallback and a missing session resolves a synthesized default,
+        // and either substituting for the readback let a REJECTED write
+        // whose fallback merely differed from the pre-switch mode earn the
+        // durable "switch is effective" receipt (zhuowp 04:06Z P2, third
+        // finding). A non-authoritative readback classifies 'ambiguous' —
+        // the conservative plain-failure receipt.
         const refreshed = isActiveTarget ? await refreshNativeControls(sid) : null;
-        const verdict = classifySwitchFailure(preMode, target, refreshed ? refreshed.mode : null);
+        const verdict = classifySwitchFailure(preMode, target, refreshed ? refreshed.modeReadback : null);
         if (verdict === 'effective') {
           appendNativeSystemItem(getNativeLane(sid), codexCopy.modeSyncFailedEffective + err, { durabilityNotice: true });
           // A standalone switch triggers no follow-up lane event, so without

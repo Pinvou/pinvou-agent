@@ -38,6 +38,14 @@ pub struct SessionModeStateView {
     /// approval-card decision surface). The gate now reads this projection
     /// and refuses such accepts with the same face as its Auto rejection.
     post_accept_mode: SerializableMode,
+    /// Whether the id has a MATERIALIZED mode-state entry. When false, the
+    /// flattened `state` is the store's synthesized fallback (the session is
+    /// absent — concurrently deleted between a switch click and the command,
+    /// or a bogus id), and a failure-receipt classifier must treat the mode
+    /// as NON-authoritative for the attempted write (zhuowp 04:06Z P2,
+    /// third finding: a fallback that merely differs from the pre-switch
+    /// mode used to earn the durable "switch is effective" receipt).
+    session_present: bool,
 }
 
 #[tauri::command]
@@ -47,10 +55,12 @@ pub async fn get_mode_state(
     pool: State<'_, EnginePool>,
 ) -> Result<SessionModeStateView, String> {
     let state = store.mode_state(&session_id);
+    let session_present = store.mode_state_session_present(&session_id);
     Ok(SessionModeStateView {
         post_accept_mode: state.post_accept_mode(),
         state,
         multi_agent_available: pool.swarm_mode_available(&session_id),
+        session_present,
     })
 }
 
@@ -1168,6 +1178,7 @@ mod get_mode_state_view_wire_tests {
             post_accept_mode: state.post_accept_mode(),
             state,
             multi_agent_available,
+            session_present: true,
         })
         .expect("the view must serialize")
     }
