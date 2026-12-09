@@ -381,6 +381,31 @@ def _frontend_filter_paths(changes):
     )[0]
 
 
+def _dorny_filter_group_names(changes):
+    """changes 映射内组层（12 空格缩进）的全部组名：从 filters: | 字面块
+    起按映射边界结构化枚举——异缩进的「新组」落不进字面块、也就不构成
+    组；文件别处的同缩进键不会被扫成幽灵组（round-9 评审：全文件 12 空
+    格键正则扫捕同时有这两类盲区）。"""
+    lines = changes.splitlines()
+    start = None
+    for number, line in enumerate(lines):
+        if re.fullmatch(r" {10}filters: \|(?:\s*)", line):
+            start = number + 1
+            break
+    if start is None:
+        raise AssertionError("dorny filters literal block not found")
+    names = []
+    for line in lines[start:]:
+        if line.strip() and not line.startswith(" " * 12):
+            break  # dedent ends the literal block
+        match = re.fullmatch(r" {12}(\S+):\s*", line)
+        if match:
+            names.append(match.group(1))
+    if not names:
+        raise AssertionError("no route groups found under the filters block")
+    return names
+
+
 def _dorny_filter_group(changes, group):
     """按 12 空格缩进锚定 dorny filter 组,只取该组的条目行。"""
     return re.search(
@@ -3049,8 +3074,7 @@ class CiGatePolicyTests(unittest.TestCase):
         # Round-6 review m-8: the suite file is fast-gate-only — keep it out
         # of EVERY route group, not just rust_full (a sneak into another leg
         # would re-run a full compile for no behavioral delta).
-        route_groups = re.findall(r"\n            (\S+):\n", changes)
-        self.assertTrue(route_groups, "changes filter groups not found")
+        route_groups = _dorny_filter_group_names(changes)
         for group in route_groups:
             self.assertNotIn(
                 "scripts/tests/test_registry_guard.py",
