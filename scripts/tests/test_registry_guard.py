@@ -114,16 +114,6 @@ class RealTreeRequiredPinResolutionTests(unittest.TestCase):
         lib_rs = SCRIPT.parents[1] / "pinvou3-app" / "src-tauri" / "src" / "lib.rs"
         if not lib_rs.is_file():
             self.skipTest("pinvou3-app/src-tauri/src/lib.rs is unavailable")
-        # Vacuous-pass floor (round-4 review): every pin-resolution check
-        # below iterates REQUIRED_PINS, so an emptied list passes silently
-        # while the guard gates nothing. Round-6 review m-8: the floor only
-        # caught wholesale emptying — deleting a single entry silently
-        # dropped one consent-critical pin with no trace. Pin the exact
-        # fleet size instead: removing or adding an entry has to update this
-        # number in the same reviewed change.
-        self.assertEqual(
-            len(guard.REQUIRED_PINS), 63, "required-pin fleet size drifted"
-        )
         by_path, unattributable, attributable = guard._scan_graph()
         missing = [pin for pin in guard.REQUIRED_PINS if pin not in attributable]
         self.assertEqual(
@@ -137,6 +127,26 @@ class RealTreeRequiredPinResolutionTests(unittest.TestCase):
             pin for pin in guard.REQUIRED_PINS if pin.rsplit("::", 1)[-1] in unattributable
         ]
         self.assertEqual([], unmodellable)
+
+
+class RequiredPinFloorTests(unittest.TestCase):
+    """Vacuous-pass floor (round-4 review): every pin-resolution check in
+    RealTreeRequiredPinResolutionTests iterates REQUIRED_PINS, so an emptied
+    list passes silently while the guard gates nothing. Round-6 review m-8:
+    the floor only caught wholesale emptying — deleting a single entry
+    silently dropped one consent-critical pin with no trace. Pin the exact
+    fleet size instead: removing or adding an entry has to update this
+    number in the same reviewed change. Round-8 review: the floor lives in
+    its own always-running test — the real-tree suite skips entirely when
+    pinvou3-app/src-tauri/src/lib.rs is absent (sparse checkout), which
+    silently retired the floor there; the floor needs only the module
+    import, not the tree."""
+
+    def test_required_pin_fleet_size_holds_without_the_tree(self):
+        # No tree access, no skip path: runs wherever the suite runs.
+        self.assertEqual(
+            len(guard.REQUIRED_PINS), 63, "required-pin fleet size drifted"
+        )
 
 
 class GuardFixture(unittest.TestCase):
@@ -1044,6 +1054,33 @@ class DuplicateRegistrationTests(unittest.TestCase):
         self.assertIn(
             "required pin registered more than once: a::tests::dup x2", err
         )
+
+    def test_duplicated_required_pins_have_dedicated_message(self):
+        # Round-8: the duplicate-REQUIRED_PINS refusal in main() was the
+        # only unpinned branch — this suite's own discipline is "pin the
+        # branch so it is load-bearing". A duplicated pin passes silently
+        # (the registry hit counts once and the loop processes the twin as
+        # a second identical pass), so main() must fail loud on its own
+        # list. Removing the refusal degrades to a silent pass here.
+        code, err = self._run_main(
+            ["a::tests::dup"],
+            source=(
+                "#[cfg(test)]\n"
+                "mod a {\n"
+                "    mod tests {\n"
+                "        #[test]\n"
+                "        fn dup() {}\n"
+                "    }\n"
+                "}\n"
+            ),
+            required=["a::tests::dup", "a::tests::dup"],
+        )
+        self.assertEqual(code, 1)
+        self.assertIn(
+            "duplicate REQUIRED_PINS entries (a duplicated pin hides its twin)",
+            err,
+        )
+        self.assertIn("a::tests::dup x2", err)
 
     def test_same_name_in_distinct_modules_is_not_a_duplicate(self):
         # Full-path keying: two modules may each carry a same-named test —
