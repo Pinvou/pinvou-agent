@@ -79,6 +79,26 @@ mod sealed {
 /// 后完成的旧快照会覆盖先完成的新值。所有偏好读写和字段级事务都必须经过此锁。
 static USER_PREFS_LOCK: Mutex<()> = Mutex::new(());
 
+#[cfg(test)]
+static FAIL_SETTINGS_SAVES_FOR_TEST: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+pub(crate) struct SettingsSaveFailureGuard;
+
+#[cfg(test)]
+impl Drop for SettingsSaveFailureGuard {
+    fn drop(&mut self) {
+        FAIL_SETTINGS_SAVES_FOR_TEST.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn fail_settings_saves_for_test() -> SettingsSaveFailureGuard {
+    FAIL_SETTINGS_SAVES_FOR_TEST.store(true, std::sync::atomic::Ordering::SeqCst);
+    SettingsSaveFailureGuard
+}
+
 fn lock_user_prefs() -> MutexGuard<'static, ()> {
     USER_PREFS_LOCK
         .lock()
@@ -1618,6 +1638,10 @@ impl UserPrefs {
     }
 
     fn save_unlocked(&self) -> std::io::Result<()> {
+        #[cfg(test)]
+        if FAIL_SETTINGS_SAVES_FOR_TEST.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(std::io::Error::other("injected settings save failure"));
+        }
         let path = super::paths::settings_path();
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -1723,8 +1747,8 @@ impl UserPrefs {
 
     /// Same critical section and `post_commit` hook as
     /// [`Self::update_transaction_with_post_commit`], plus an
-    /// `on_commit_failure` hook that runs when `save_unlocked()` fails,
-    /// while both locks are STILL HELD.
+    /// `on_commit_failure` hook that runs when the mutate closure or
+    /// `save_unlocked()` fails, while both locks are STILL HELD.
     ///
     /// The hook exists for in-lock rollback of keyring writes the mutate
     /// closure already made (a Replace that captured the previous secret
