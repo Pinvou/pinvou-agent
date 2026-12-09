@@ -13,6 +13,14 @@ import importlib.util
 import json
 from pathlib import Path
 import subprocess
+def _reject_json_constant(value):
+    # 回执行里的 NaN/Infinity/-Infinity 不是运行器能产出的值（elapsed 是
+    # round 过的浮点）：按不可读行处理而不是流入统计（round-9 评审——
+    # NaN 经 median 传成 verdict=complete，且 json.dumps 落盘裸 NaN，
+    # 破坏下游严格 JSON 重读）。
+    raise ValueError(f"non-finite JSON constant {value}")
+
+
 import sys
 
 try:
@@ -139,7 +147,7 @@ def audit(directory):
     receipt_numbers = []
     for number, line in enumerate(receipt_lines, 1):
         try:
-            row = json.loads(line)
+            row = json.loads(line, parse_constant=_reject_json_constant)
         except ValueError as error:
             raise ValueError(f"{receipt_file}:{number}: unreadable receipt line ({error})") from error
         rows.append(row)
