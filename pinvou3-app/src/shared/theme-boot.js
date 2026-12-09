@@ -14,6 +14,8 @@
 // The canvas colour comes from the script tag's data-dark-bg attribute so each
 // window can match its own dark root background and avoid a shade pop at mount.
 (function () {
+  // biome-ignore lint/suspicious/noRedundantUseStrict: verbatim classic-script artifact; strict mode is part of the payload (round-7 review: a lint-cleanup pass stripped this directive from every classic script it touched; the sessions lane was restored alone)
+  "use strict";
 
   const script = document.currentScript;
   const darkBackground = (script && script.dataset.darkBg) || '#131314';

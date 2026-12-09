@@ -6,6 +6,8 @@
  * 缺少原生注入的独立预览仅导出 available:false 和安全渲染器，不提供后端能力。
  */
 (function () {
+  // biome-ignore lint/suspicious/noRedundantUseStrict: verbatim classic-script artifact; strict mode is part of the payload (round-7 review: a lint-cleanup pass stripped this directive from every classic script it touched; the sessions lane was restored alone)
+  "use strict";
 
 let pinvouSharedtauriMainCache = null;
 // steered sidecar 钩子与 tauriSessions create（bridge/sessions.js）同形同体：
