@@ -311,7 +311,7 @@ const expectedProtocolHashes = {
   // adds a get_mode_defaults invoke, and the decide-failure path adds a
   // replayPendingApprovals invoke — the interaction domain's signature list
   // grows by those two surfaces and nothing else.
-  interaction: 'ba01fe1de94976eee456fde999888f4e2c81de71d8ef01cdeec2afbdb13989af',
+  interaction: 'f5db12929d2c0e7e0ac7ad9fe4d27d8e6d4c02f4df88caaa407a94d1796de813',
   // Recomputed for the shared-helper dedup (see batch note above).
   knowledge: 'f9e241acb18d04c8d5d7d71b18d3d0350c3264bbc50e896b0f21b0e036286868',
   // memory recomputed for the memory-maintenance feature: organize_memory +

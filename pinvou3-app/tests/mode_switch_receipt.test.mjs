@@ -98,8 +98,11 @@ try {
     '普通失败臂不得声称已生效、不得带 durabilityNotice');
   // 判别入口存在于 catch（变异判别：把 catch 改回"重读成功即 effective"
   // 会移除 classifySwitchFailure 调用与 effective/else 两臂 → 上面两条红）。
-  assert.match(switchFn, /const verdict = classifySwitchFailure\(preMode, target, refreshed \? refreshed\.mode : null\);/,
-    '判别入参必须携带回读（refreshNativeControls 复用，避免二次 IPC）');
+  assert.match(
+    switchFn,
+    /const verdict = classifySwitchFailure\(preMode, target, refreshed \? refreshed\.modeReadback : null\);/,
+    '判别消费权威读回 modeReadback 而非显示兜底 mode：显示兜底/缺失会话 resolved 默认替换读回会让被拒写入挣得持久「已生效」回执（zhuowp 04:06Z P2 第三项）',
+  );
 
   // i18n 三语齐备（UI 文案必须走 src/shared/i18n 且 zh/en/ja 同键）。
   for (const [file, copy] of [

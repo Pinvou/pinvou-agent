@@ -27,7 +27,7 @@ mkdirSync(path.join(temp, 'features', 'conversation'), { recursive: true });
 mkdirSync(path.join(temp, 'features', 'codex'), { recursive: true });
 mkdirSync(path.join(temp, 'features', 'multiagent'), { recursive: true });
 mkdirSync(path.join(temp, 'shared'), { recursive: true });
-for (const file of ['conversation-model.js', 'deepseek-conversation.js']) {
+for (const file of ['conversation-model.js', 'deepseek-conversation.js', 'model-recovery.js']) {
   copyFileSync(path.join(root, 'src', 'features', 'conversation', file), path.join(temp, 'features', 'conversation', file));
 }
 copyFileSync(path.join(root, 'src', 'features', 'codex', 'code-native-lane.js'), path.join(temp, 'features', 'codex', 'code-native-lane.js'));
@@ -35,6 +35,7 @@ copyFileSync(path.join(root, 'src', 'features', 'codex', 'acp-state.js'), path.j
 copyFileSync(path.join(root, 'src', 'features', 'multiagent', 'spawn-aggregation.mjs'), path.join(temp, 'features', 'multiagent', 'spawn-aggregation.mjs'));
 copyFileSync(path.join(root, 'src', 'shared', 'internal-message.mjs'), path.join(temp, 'shared', 'internal-message.mjs'));
 copyFileSync(path.join(root, 'src', 'shared', 'shell-tools.mjs'), path.join(temp, 'shared', 'shell-tools.mjs'));
+copyFileSync(path.join(root, 'src', 'shared', 'i18n.js'), path.join(temp, 'shared', 'i18n.js'));
 copyFileSync(path.join(root, 'src', 'shared', 'path-utils.js'), path.join(temp, 'shared', 'path-utils.js'));
 
 try {
@@ -1557,8 +1558,8 @@ try {
     const codexSource = read('src', 'features', 'codex', 'CodexAcpView.jsx');
     // round-19：判别体移入独立闭包（外层函数已抵复杂度门），钉窗放宽，
     // 臂序/注记/兜底文本与齿序不变。
-    assert.match(codexSource, /\} catch \(err\) \{[\s\S]{0,1800}?const verdict = classifySwitchFailure\(preMode, target, refreshed \? refreshed\.mode : null\);[\s\S]{0,400}?codexCopy\.modeSyncFailedEffective \+ err, \{ durabilityNotice: true \}\);[\s\S]{0,900}?\} catch \{ showError\(err\); \}/,
-      'codex 道切换失败必须先回读并经 classifySwitchFailure 三臂判别：仅 effective 臂给「已生效但同步失败」注记；判别臂走普通失败回执；回读也失败才落素错误面（评审 item 3）');
+    assert.match(codexSource, /\} catch \(err\) \{[\s\S]{0,2600}?const verdict = classifySwitchFailure\(preMode, target, refreshed \? refreshed\.modeReadback : null\);[\s\S]{0,400}?codexCopy\.modeSyncFailedEffective \+ err, \{ durabilityNotice: true \}\);[\s\S]{0,900}?\} catch \{ showError\(err\); \}/,
+      'codex 道切换失败必须先回读并经 classifySwitchFailure 三臂判别：判别消费权威读回 modeReadback（真实物化会话的读取值）而非显示兜底 mode——显示兜底/缺失会话 resolved 默认替换读回会让被拒写入挣得持久「已生效」回执（zhuowp 04:06Z P2 第三项）；仅 effective 臂给「已生效但同步失败」注记；判别臂走普通失败回执；回读也失败才落素错误面（评审 item 3）');
     assert.match(codexSource, /codexCopy\.modeAskPersistFailed \+ switchOutcome\.ask_error/,
       'codex 道必须把 ask 半边作为未保存注记');
     // ===== 可执行栅栏（review P2 时序三态，评审点名的执行级复现口径）=====
