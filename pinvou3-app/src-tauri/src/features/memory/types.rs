@@ -4,7 +4,7 @@
 //! clean_* 分类器做归一化）。topic/kind 归一化是纯字符串映射，被 io 与
 //! llm_review 共用，也集中在此。
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -69,10 +69,6 @@ pub(super) fn default_profile_version() -> u32 {
     PROFILE_VERSION
 }
 
-pub(super) fn default_pending_status() -> String {
-    "pending_confirm".to_string()
-}
-
 pub(super) fn default_recent_status() -> String {
     "active".to_string()
 }
@@ -87,8 +83,6 @@ pub struct MemoryProfile {
     pub identity: ProfileIdentity,
     #[serde(default)]
     pub conventions: ProfileConventions,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub pending_sensitive_identity: BTreeMap<String, PendingSensitiveIdentity>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -109,15 +103,6 @@ pub struct ProfileConventions {
     pub number_usage: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub style_notes: Vec<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct PendingSensitiveIdentity {
-    pub value: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub source: String,
-    #[serde(default = "default_pending_status")]
-    pub status: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -382,12 +367,6 @@ impl MemoryProfile {
             .map(|s| clean_scalar(s))
             .filter(|s| !s.is_empty())
             .collect();
-        self.pending_sensitive_identity.retain(|_, item| {
-            item.value = clean_scalar(&item.value);
-            item.source = clean_scalar(&item.source);
-            item.status = clean_scalar(&item.status);
-            !item.value.is_empty()
-        });
     }
 }
 

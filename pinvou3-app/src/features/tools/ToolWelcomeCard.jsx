@@ -1,6 +1,22 @@
 import { useState } from 'react';
 import { ChevronRight, Sparkles } from '../../components/icons.jsx';
 import { localizeTool, tsToolsData, tsToolWelcomeData } from './tool-common.jsx';
+// round-7 审 B-15:欢迎卡首句截取必须跨语言。旧实现 split('。') 在英文描述
+// （无中文句号）上截不到任何内容，英文用户看到整段两三句外加一个中文句号。
+// 句末判定覆盖中英文标点； '.' 仅在句末（后跟空白或串尾）才计，避免把
+// "e.g."、".docx" 之类的内部点误当句界。
+const WELCOME_SENTENCE_END = /[。！？!?]/;
+const firstSentence = (text) => {
+  const source = String(text || '');
+  for (let i = 0; i < source.length; i += 1) {
+    const char = source[i];
+    if (WELCOME_SENTENCE_END.test(char)) return source.slice(0, i + 1);
+    if (char === '.' && (i + 1 >= source.length || /\s/.test(source[i + 1]))) {
+      return source.slice(0, i + 1);
+    }
+  }
+  return source;
+};
 
 const ToolWelcomeCard = ({ toolId, t, onSend }) => {
       const [hovered, setHovered] = useState(null);
@@ -35,7 +51,7 @@ const ToolWelcomeCard = ({ toolId, t, onSend }) => {
             </div>
             <div className="p-5">
               <p className={`leading-relaxed text-[15px] ${'text-slate-600 dark:text-slate-300'}`}>
-                {tool.desc.split('。')[0]}。{t.uiChat.naturalQuestion}
+                {firstSentence(tool.desc)}{t.uiChat.naturalQuestion}
               </p>
               <div className="flex items-center my-5">
                 <div className={`flex-grow h-px ${'bg-gradient-to-r from-transparent via-slate-200 to-transparent dark:bg-gradient-to-r dark:from-transparent dark:via-[#3A3A3C] dark:to-transparent'}`}></div>
