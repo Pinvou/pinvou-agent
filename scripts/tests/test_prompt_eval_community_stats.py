@@ -820,10 +820,6 @@ class CorruptPlanFixtureDegradationTests(PlanFixturesMixin, unittest.TestCase):
         self.assertEqual(degraded, [("candidate", "profile-a", 0, "artifact")])
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class SummaryReadPathNamingTests(unittest.TestCase):
     """round-6 评审 m-4 族：汇总侧裸读取失败点名路径/行号；manifest 目录
     不得落进 legacy 分支伪装成历史档案；community CLI 守卫干净退出。"""
@@ -878,3 +874,50 @@ class SummaryReadPathNamingTests(unittest.TestCase):
             self.assertIn("--repetitions must be >= 1",
                           result.stderr.decode("utf-8", "replace"))
             self.assertNotIn("Traceback", result.stderr.decode("utf-8", "replace"))
+
+    def test_eval_summarize_undecodable_receipt_names_file(self):
+        # round-7 评审 M-2：read_text 解码整份回执，坏字节在逐行解析前抛出；
+        # 诊断必须点名文件，而不是裸 UnicodeDecodeError。
+        scripts = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "results.jsonl").write_bytes(b'{"ok": 1}\n\xff raw tail\n')
+            result = subprocess.run(
+                [sys.executable, str(scripts / "summarize-prompt-eval.py"), str(root / "results.jsonl")],
+                capture_output=True, timeout=60)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("results.jsonl: undecodable receipts",
+                          result.stderr.decode("utf-8", "replace"))
+
+    def test_community_summarize_names_corrupt_receipt(self):
+        # round-7 评审 M-2：community 汇总主循环原先裸 json.loads 列举推导，
+        # 坏行/坏字节都不点名文件。坏行点名文件与行号。
+        scripts = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            good = '{"model_id": "m", "variant": "v", "repetition": 0, "scenario": "s", "turn": 0}'
+            (root / "results.jsonl").write_text(good + "\n{oops\n", encoding="utf-8")
+            result = subprocess.run(
+                [sys.executable, str(scripts / "summarize-prompt-community.py"),
+                 str(root / "results.jsonl"), "--repetitions", "1"],
+                capture_output=True, timeout=60)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("results.jsonl:2: unreadable receipt line",
+                          result.stderr.decode("utf-8", "replace"))
+
+    def test_community_summarize_undecodable_receipt_names_file(self):
+        scripts = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "results.jsonl").write_bytes(b'{"ok": 1}\n\xff raw tail\n')
+            result = subprocess.run(
+                [sys.executable, str(scripts / "summarize-prompt-community.py"),
+                 str(root / "results.jsonl"), "--repetitions", "1"],
+                capture_output=True, timeout=60)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("results.jsonl: undecodable receipts",
+                          result.stderr.decode("utf-8", "replace"))
+
+
+if __name__ == "__main__":
+    unittest.main()
