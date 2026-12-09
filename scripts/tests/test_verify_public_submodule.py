@@ -60,7 +60,10 @@ class PublicSubmoduleVerifierTests(unittest.TestCase):
                       # round-4 review mutation gap: the four TLS CA override
                       # channels are stripped the same way — the fake call
                       # fails if any of them survives into the remote op.
-                      if [[ -n "${{SSL_CERT_FILE:-}}" || -n "${{SSL_CERT_DIR:-}}" || -n "${{GIT_SSL_CAINFO:-}}" || -n "${{GIT_SSL_CAPATH:-}}" ]]; then exit 128; fi
+                      # round-7 review m-2: GIT_SSL_VERSION is the last
+                      # ambient TLS knob (cannot forge trust, but can force a
+                      # tlsv1.0 downgrade that modern servers reject).
+                      if [[ -n "${{SSL_CERT_FILE:-}}" || -n "${{SSL_CERT_DIR:-}}" || -n "${{GIT_SSL_CAINFO:-}}" || -n "${{GIT_SSL_CAPATH:-}}" || -n "${{GIT_SSL_VERSION:-}}" ]]; then exit 128; fi
                       # round-5 review minor 3: the -c override family is part
                       # of the same hardening; dropping any of these flags
                       # (e.g. the HTTP/1.1 pin) fails this guard instead of
@@ -169,6 +172,7 @@ class PublicSubmoduleVerifierTests(unittest.TestCase):
                 env["SSL_CERT_DIR"] = "/nonexistent-evil-ca-dir"
                 env["GIT_SSL_CAINFO"] = "/nonexistent-evil-ca.pem"
                 env["GIT_SSL_CAPATH"] = "/nonexistent-evil-ca-dir"
+                env["GIT_SSL_VERSION"] = "tlsv1.0"
             env["PINVOU_FAKE_GIT_SCENARIO"] = scenario
             env["PINVOU_FAKE_GIT_STATE"] = str(state_file)
             env["PINVOU_FAKE_GIT_CALLS"] = str(calls_file)
