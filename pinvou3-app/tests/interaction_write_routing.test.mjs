@@ -488,7 +488,13 @@ test('并发两次 setDraftMode：先落盘的后写生效，陈旧的先写响�
   rt.state.modeLane = 'work';
   const respA = Promise.withResolvers();
   const respB = Promise.withResolvers();
-  rt.invokeQueue = { set_mode_default: [respA.promise, respB.promise] };
+  rt.invokeQueue = {
+    set_mode_default: [respA.promise, respB.promise],
+    // 陈旧回执臂（96fc807cbc）对被拦下的陈旧成功响应发起权威重读：后端
+    // 真相 = 后写的 plan（A 先提交 yolo，B 后提交覆盖）。重读观测真相后
+    // 陈旧 yolo 依旧不得回写——镜像与存储仍收敛到 plan。
+    get_mode_defaults: [Promise.resolve({ work: 'plan', code: 'yolo' })],
+  };
   const pa = rt.api.setDraftMode('yolo');        // bump → 1, epochAtWrite = 1
   const pb = rt.api.setDraftMode('plan');        // bump → 2, epochAtWrite = 2
   await microtaskFlush();
@@ -496,7 +502,7 @@ test('并发两次 setDraftMode：先落盘的后写生效，陈旧的先写响�
   respA.resolve({ work: 'yolo', code: 'yolo' }); // 先写后返回（陈旧响应）
   await Promise.all([pa, pb]);
   assert.equal(rt.state.modeDefaults.work, 'plan',
-    '后写的默认值必须存活，不得被先写的陈旧响应覆盖');
+    '后写的默认值必须存活，不得被先写的陈旧响应覆盖（权威重读亦收敛到 plan）');
   assert.equal(rt.state.modeState.mode, 'plan',
     '草稿显示停留在后写（陈旧响应的草稿臂同样被 epoch 拦下）');
 });

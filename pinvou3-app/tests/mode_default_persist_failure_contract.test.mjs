@@ -302,8 +302,12 @@ test('tauri: 竞态——首写已提交、二次覆盖写失败 → 失败对�
     '二次写失败的错误通告仍在（对账不吞错误）');
   assert.ok(race.invokeNames.includes('get_mode_defaults'),
     '失败路径必须发起一次权威重读（invoke 序列可观测）');
-  assert.deepEqual(race.invokeNames.filter(name => name === 'get_mode_defaults'), ['get_mode_defaults'],
-    '对账重读恰好一次（不发风暴）');
+  // 本场景恰好两次，各归其臂、不发风暴：失败臂（二次写 reject）一次 + 陈旧回执臂
+  // （首次写成功响应被陈旧 epoch 拦下，96fc807cbc 起同走权威重读）一次。
+  // 每臂至多一次、不循环——次数随臂型走，不再钉死单次。
+  assert.deepEqual(race.invokeNames.filter(name => name === 'get_mode_defaults'),
+    ['get_mode_defaults', 'get_mode_defaults'],
+    '失败臂 + 陈旧回执臂各重读恰好一次（不发风暴）');
 });
 
 test('web: 竞态——首写已提交、二次覆盖写失败 → 失败对账收敛到已提交值', async () => {

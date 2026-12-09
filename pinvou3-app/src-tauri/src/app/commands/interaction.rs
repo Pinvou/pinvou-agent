@@ -1223,7 +1223,7 @@ mod get_mode_state_view_wire_tests {
     }
 
     #[test]
-    fn view_keys_are_the_flattened_state_plus_the_two_extras() {
+    fn view_keys_are_the_flattened_state_plus_the_extras() {
         let mut state = SessionModeState::default();
         state.mode = SerializableMode::Plan;
         let state_keys = serde_json::to_value(&state)
@@ -1242,11 +1242,12 @@ mod get_mode_state_view_wire_tests {
         let mut expected = state_keys;
         expected.insert("multi_agent_available".to_string());
         expected.insert("post_accept_mode".to_string());
+        expected.insert("session_present".to_string());
         assert_eq!(
             view_keys, expected,
             "the view's wire keys must be exactly the flattened state keys plus \
-             `multi_agent_available` and `post_accept_mode` (snake_case) — a serde rename or \
-             an un-flattened shape breaks the web/desktop readers"
+             `multi_agent_available`, `post_accept_mode` and `session_present` (snake_case) — \
+             a serde rename or an un-flattened shape breaks the web/desktop readers"
         );
     }
 }
