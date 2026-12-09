@@ -1231,12 +1231,15 @@ jobs:
           # Package list audited per-package on 2026-09-15: gtk/soup/x11 are installed
           # transitively via webkit-dev; librsvg2-dev is not needed for the build; libssl-dev (openssl-sys is not vendored)
           # and appindicator (tray) must be kept.
+          # libclang-dev: libspa-sys uses bindgen at build time — same
+          # rationale as the cli legs; install it explicitly rather than
+          # relying on the runner image (round-9 review).
           sudo apt-get install -y --no-install-recommends \
             libwebkit2gtk-4.1-dev \
             libssl-dev \
             libayatana-appindicator3-dev \
             libpipewire-0.3-dev libdrm-dev libgbm-dev libegl-dev \
-            build-essential pkg-config cmake
+            build-essential pkg-config cmake libclang-dev
           # Reduce footprint at the source: orphan dependencies, apt cache packages, and index lists do not stay on the build disk.
           sudo apt-get autoremove -y --purge
           sudo apt-get clean
@@ -1478,12 +1481,15 @@ jobs:
           # Package list audited per-package on 2026-09-15: gtk/soup/x11 are installed
           # transitively via webkit-dev; librsvg2-dev is not needed for the build; libssl-dev (openssl-sys is not vendored)
           # and appindicator (tray) must be kept.
+          # libclang-dev: libspa-sys uses bindgen at build time — same
+          # rationale as the cli legs; install it explicitly rather than
+          # relying on the runner image (round-9 review).
           sudo apt-get install -y --no-install-recommends \
             libwebkit2gtk-4.1-dev \
             libssl-dev \
             libayatana-appindicator3-dev \
             libpipewire-0.3-dev libdrm-dev libgbm-dev libegl-dev \
-            build-essential pkg-config cmake lld \
+            build-essential pkg-config cmake lld libclang-dev \
             time
           # Reduce footprint at the source: orphan dependencies, apt cache packages, and index lists do not stay on the build disk.
           sudo apt-get autoremove -y --purge
