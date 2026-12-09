@@ -40,7 +40,12 @@ function distribution(values, invertedCount = 0) {
 }
 
 function optionalNumber(value) {
-  return value == null ? null : Number(value);
+  // Strict: the sidecar is app-written i64 epoch milliseconds, so anything
+  // that is not a finite JSON number is corrupt input, not a coerceable
+  // value. `Number(true)`/`Number([])` used to fabricate 1/0 ms samples
+  // (probed); those now degrade to a null pair, which surfaces as a legacy
+  // row (`-`, smaller n) — the same fail-visible direction as the clamps.
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
 }
 
 async function timingFiles(input) {
