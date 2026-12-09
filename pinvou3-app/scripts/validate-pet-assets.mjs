@@ -17,7 +17,17 @@ const registryPath = path.join(appRoot, 'src', 'features', 'pet', 'pet-registry.
 const assetRoot = path.join(appRoot, 'src', 'assets', 'pet');
 const expectedIds = ['lingling', 'langlang', 'ace-taffy'];
 const atlasRowsByVersion = Object.freeze({ 1: 9, 2: 11 });
-const releaseMode = process.argv.slice(2).includes('--release');
+// Exact-match relay from tauri.conf.json beforeBuildCommand (`--release`).
+// Unknown arguments refuse instead of being ignored: a typo in the relay
+// (`--Release`, `-r`) must not silently downgrade the release gate — the
+// placeholder and SHA-distinctness legs would be skipped without a sound.
+const argvFlags = process.argv.slice(2);
+const unknownFlags = argvFlags.filter((flag) => flag !== '--release');
+if (unknownFlags.length > 0) {
+  console.error(`pet asset validation refused: unrecognized arguments: ${unknownFlags.join(', ')}`);
+  process.exit(2);
+}
+const releaseMode = argvFlags.includes('--release');
 const errors = [];
 
 function check(condition, message) {
@@ -88,10 +98,13 @@ async function loadRegistry(registrySource, manifest) {
 
   // A function replacer, not a string: a manifest description containing a
   // `$`-sequence would otherwise be expanded as a replacement pattern.
-  // `$'`/`$\`` corrupt the injected module structure and fail the import
-  // (loud); `$&` slips inside the JSON string and silently corrupts the
-  // inlined manifest copy, so a string replacer could make the gate pass on
-  // a manifest that never reaches the app verbatim.
+  // `$'` corrupts the injected module structure and fails the import (loud);
+  // `` $` `` is silent only while the import line is the file's first line
+  // (the pre-match text it splices in is empty — any content added above it
+  // turns the corruption loud); `$&` and `$$` slip inside the JSON string
+  // and silently corrupt the inlined manifest copy, so a string replacer
+  // could make the gate pass on a manifest that never reaches the app
+  // verbatim. The behavioral leg below pins the loud direction.
   const executableSource = registrySource.replace(
     importLine,
     () => `const manifest = ${JSON.stringify(manifest)};`,
@@ -129,14 +142,29 @@ function webpDimensions(buffer) {
     throw new Error('invalid WebP RIFF header');
   }
 
+  // The declared RIFF payload must fit the actual file: a header-valid stub
+  // declaring more than it carries is a truncated/corrupt download, not a
+  // servable image.
+  if (buffer.readUInt32LE(4) + 8 > buffer.length) {
+    throw new Error('WebP RIFF declared size exceeds the actual file length');
+  }
+
   let offset = 12;
+  let extendedCanvas;
   while (offset + 8 <= buffer.length) {
     const type = buffer.toString('ascii', offset, offset + 4);
     const size = buffer.readUInt32LE(offset + 4);
     const data = offset + 8;
+    if (data + size > buffer.length) {
+      throw new Error('WebP chunk data exceeds the actual file length');
+    }
 
+    // An extended-format file records its canvas in VP8X, but the canvas
+    // alone is not an image: a VP8X-only stub with junk instead of a VP8/VP8L
+    // payload declared the right dimensions and passed this gate (probed).
+    // The canvas is kept and only returned once a real image chunk follows.
     if (type === 'VP8X' && size >= 10) {
-      return {
+      extendedCanvas = {
         width: 1 + buffer.readUIntLE(data + 4, 3),
         height: 1 + buffer.readUIntLE(data + 7, 3),
       };
@@ -157,6 +185,9 @@ function webpDimensions(buffer) {
     }
 
     offset = data + size + (size % 2);
+  }
+  if (extendedCanvas) {
+    throw new Error('WebP declares extended dimensions but carries no VP8/VP8L image payload');
   }
   throw new Error('WebP dimensions were not found');
 }
@@ -207,10 +238,15 @@ async function main() {
     try {
       // Same symlink discipline as the asset reads below: a registered slot
       // pointing outside the tree must fail the gate, not cross-check
-      // whatever the link targets.
+      // whatever the link targets. The isFile() check extends the same
+      // fail-closed posture to non-regular files: readFile on a FIFO with
+      // no writer blocks forever, wedging the release build instead of
+      // failing it (probed).
       const packageStat = await lstat(packagePath);
       if (packageStat.isSymbolicLink()) {
         errors.push(`symlinked entry is not allowed in the pet asset tree: ${path.relative(assetRoot, packagePath).replaceAll('\\', '/')}`);
+      } else if (!packageStat.isFile()) {
+        errors.push(`registered slot is not a regular file: ${path.relative(assetRoot, packagePath).replaceAll('\\', '/')}`);
       } else {
         const packageManifest = JSON.parse(await readFile(packagePath, 'utf8'));
         check(packageManifest.id === id, `${id} pet.json id must match the manifest`);
@@ -226,7 +262,10 @@ async function main() {
         );
       }
     } catch (error) {
-      errors.push(`${id} pet.json is invalid or missing: ${error.message}`);
+      // The message embeds Node's raw error, whose path is rendered with
+      // native separators; normalize so Windows reports the same shape the
+      // symlink messages above do (the CI leg pins the forward-slash form).
+      errors.push(`${id} pet.json is invalid or missing: ${error.message.replaceAll('\\', '/')}`);
     }
 
     for (const [kind, filePath] of [['cover', coverPath], ['atlas', atlasPath]]) {
@@ -234,9 +273,14 @@ async function main() {
         // Same symlink discipline as the unregistered-atlas scan: a
         // registered slot pointing outside the tree must fail the gate, not
         // validate whatever the link targets (readFile follows symlinks).
+        // isFile() covers the same non-regular-file wedge as above.
         const fileStat = await lstat(filePath);
         if (fileStat.isSymbolicLink()) {
           errors.push(`symlinked entry is not allowed in the pet asset tree: ${path.relative(assetRoot, filePath).replaceAll('\\', '/')}`);
+          continue;
+        }
+        if (!fileStat.isFile()) {
+          errors.push(`registered slot is not a regular file: ${path.relative(assetRoot, filePath).replaceAll('\\', '/')}`);
           continue;
         }
         const buffer = await readFile(filePath);
@@ -262,7 +306,9 @@ async function main() {
           );
         }
       } catch (error) {
-        errors.push(`${id} ${kind} is invalid or missing: ${error.message}`);
+        // Same separator normalization as the pet.json catch above: the raw
+        // Node message renders paths with native separators on Windows.
+        errors.push(`${id} ${kind} is invalid or missing: ${error.message.replaceAll('\\', '/')}`);
       }
     }
   }
@@ -282,7 +328,11 @@ async function main() {
   }
 
   if (releaseMode) {
-    for (const pet of manifest) {
+    // Guard the iteration: a manifest that is not an array already failed
+    // validateManifest above, but the raw value flowing into this loop used
+    // to crash with a bare TypeError (discarding every accumulated error
+    // message) instead of reaching the formatted report below (probed).
+    for (const pet of Array.isArray(manifest) ? manifest : []) {
       check(pet.placeholder === false, `${pet.id || 'unknown'} is still marked as a placeholder`);
     }
     const hashes = atlasBuffers.map(([id, buffer]) => [
