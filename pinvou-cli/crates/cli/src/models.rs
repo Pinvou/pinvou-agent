@@ -5845,18 +5845,39 @@ fn find_bytes_from(haystack: &[u8], from: usize, needle: &[u8]) -> Option<usize>
 }
 
 /// Parser-shaped HTML acceptance (round-20 review P2): the engine's title
-/// regex needs an `<li class=\"b_algo\">` card whose `<h2>` carries
-/// `<a href=\"X\">` with a NON-EMPTY X — a heading-only card (the old
-/// positive fixture's shape) parses to ZERO results, so the success verdict
-/// must not bless it. Byte-level scan, same case-sensitivity as the other
+/// regex is `<h2[^>]*>.*?<a[^>]*href=\"X\"[^>]*>(T)</a>` over each
+/// `<li class=\"b_algo\">` card block — the anchor only participates when a
+/// complete `<h2>` opener PRECEDES it in the card. A heading-only card (the
+/// old positive fixture's shape), an anchor in a `<p>`, or an anchor placed
+/// before the card's only heading all parse to ZERO results, so the success
+/// verdict must not bless any of them (round-23 review P2 pinned the two
+/// missing shapes). Byte-level scan, same case-sensitivity as the other
 /// needles.
 fn html_block_has_usable_result(bytes: &[u8]) -> bool {
     const CARD: &[u8] = b"<li class=\"b_algo";
+    const HEADING: &[u8] = b"<h2";
     const ANCHOR_OPEN: &[u8] = b"<a href=\"";
     let mut cursor = 0;
     while let Some(card_at) = find_bytes_from(bytes, cursor, CARD) {
         let next_card = find_bytes_from(bytes, card_at + CARD.len(), CARD).unwrap_or(bytes.len());
-        let mut scan = card_at + CARD.len();
+        // The engine pairs an anchor with a heading, so anchors scanned
+        // before the card's first `<h2` opener can never match its title
+        // regex. The opener also needs its closing `>` (`<h2[^>]*>`).
+        let heading_at = match find_bytes_from(bytes, card_at + CARD.len(), HEADING) {
+            Some(at) if at < next_card => at,
+            _ => {
+                cursor = card_at + CARD.len();
+                continue;
+            }
+        };
+        let heading_end = match find_bytes_from(bytes, heading_at + HEADING.len(), b">") {
+            Some(at) if at < next_card => at,
+            _ => {
+                cursor = card_at + CARD.len();
+                continue;
+            }
+        };
+        let mut scan = heading_end + 1;
         while let Some(anchor_at) = find_bytes_from(bytes, scan, ANCHOR_OPEN) {
             if anchor_at >= next_card {
                 break;
@@ -6189,13 +6210,22 @@ mod tests {
     /// the comparison constant-false, so every genuine result page was
     /// reported as `http_error` with exit 1. The non-ignored unit test keeps
     /// the live-lane check honest (the endpoint test itself stays
-    /// `#[ignore]` — no network in CI).
+    /// `#[ignore]` — no network in CI). Round-20/23 review P2: acceptance is
+    /// parser-shaped now, so the needle is necessary but not sufficient — a
+    /// real result page carries the heading-anchored card the pinned parser
+    /// consumes, while marker-only fragments (a bare card, a heading-only
+    /// card) stay unshaped exactly like the zero-result parses they are.
     #[test]
     fn bing_shape_check_matches_a_real_result_page() {
-        let page = b"<html><body><ul><li class=\"b_algo\"><h2>Result</h2></li></ul></body></html>";
+        let page = b"<html><body><ul><li class=\"b_algo\"><h2>\
+                     <a href=\"https://example.com\">Result</a></h2></li></ul></body></html>";
         assert!(body_carries_result_element(page));
-        // Attribute-bearing variants share the leading fragment.
-        assert!(body_carries_result_element(b"<li class=\"b_algo h-4\">"));
+        // Attribute-bearing variants share the leading fragment; the anchor
+        // carries the href needle the parser needs.
+        assert!(body_carries_result_element(
+            b"<li class=\"b_algo h-4\"><h2>\
+              <a href=\"https://example.com\">R</a></h2></li>"
+        ));
         // Consent/captcha pages (2xx, no result element) stay unshaped, as
         // do hostile near-misses.
         assert!(!body_carries_result_element(
@@ -6203,10 +6233,16 @@ mod tests {
         ));
         assert!(!body_carries_result_element(b"<li class=\"b_alg\">"));
         assert!(!body_carries_result_element(b""));
-        // The plain quote-terminated form (the original needle's shape) and
-        // a needle-sized body, the boundary the old windows(17) missed.
-        assert!(body_carries_result_element(b"<li class=\"b_algo\""));
-        assert!(body_carries_result_element(b"<li class=\"b_algo"));
+        // Marker-only shapes the needle HITS but the pinned parser reduces
+        // to zero results: a bare card fragment (the needle-sized boundary
+        // the old windows(17) missed — still hit by the needle itself, which
+        // is what keeps the anchored page above honest) and the old
+        // heading-only fixture.
+        assert!(!body_carries_result_element(b"<li class=\"b_algo\""));
+        assert!(!body_carries_result_element(b"<li class=\"b_algo"));
+        assert!(!body_carries_result_element(
+            b"<html><body><ul><li class=\"b_algo\"><h2>Result</h2></li></ul></body></html>"
+        ));
     }
 
     /// The RSS channel (the engine lane's preferred `format=rss` answer)
@@ -6447,6 +6483,37 @@ mod tests {
             );
             assert_eq!(probe.code, "http_error");
             assert_eq!(mock.hits_for("/search"), 1, "the engine's fallback fires");
+        }
+
+        // Round-23 review P2 negative controls: the heading CONTEXT is
+        // mandatory. The pinned engine's title regex pairs the anchor with
+        // an `<h2>` opener (`<h2[^>]*>.*?<a ...>`), so an anchor in a `<p>`
+        // (no heading anywhere) and an anchor placed BEFORE the card's only
+        // heading both parse to zero results — neither may bless the card.
+        for page in [
+            "<html><body><ul><li class=\"b_algo\"><p>\
+             <a href=\"https://example.com\">Result</a></p></li></ul></body></html>",
+            "<html><body><ul><li class=\"b_algo\">\
+             <a href=\"https://example.com\">Result</a><h2>Result</h2>\
+             </li></ul></body></html>",
+        ] {
+            let mock =
+                spawn_probe_mock(&[("/search?format=rss", 200, page), ("/search", 200, page)]);
+            let endpoint = format!("{}/search", mock.base_url);
+            let probe = run_bing_probe_at(&client, &endpoint);
+            assert!(
+                !probe.ok,
+                "an anchor outside a heading must not bless the card ({page:?}; \
+                 code {:?}, detail {:?})",
+                probe.code, probe.detail
+            );
+            assert_eq!(probe.code, "http_error");
+            assert_eq!(mock.hits_for("/search?format=rss"), 1);
+            assert_eq!(
+                mock.hits_for("/search"),
+                0,
+                "the carried body classifies without a refetch"
+            );
         }
     }
 
