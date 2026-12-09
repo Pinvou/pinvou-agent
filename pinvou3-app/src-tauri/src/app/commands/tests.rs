@@ -3046,7 +3046,13 @@ fn edit_intent_on_a_vanished_unoccupied_id_is_rejected_too() {
 #[test]
 fn anthropic_and_chat_presets_are_distinct_identities_at_null_mode() {
     crate::platform::test_support::with_temp_home("save-protocol-identity", || {
-        seed_model_deletion_prefs(&[model_deletion_test_model("m-chat", true)]);
+        // An ordinary gateway: the official DeepSeek endpoint folds every
+        // protocol to one Chat identity (pinned by the convergence controls
+        // below), so the distinct-identity witness needs a host where the
+        // preset metadata still decides the wire.
+        let mut chat_seed = model_deletion_test_model("m-chat", true);
+        chat_seed.base_url = "https://gateway.test".to_string();
+        seed_model_deletion_prefs(&[chat_seed]);
         // Same (model, base_url), both endpoint_mode=null: the Messages
         // preset dispatches the Anthropic Messages wire while the chat
         // preset runs Chat Completions — two legal configurations for one
@@ -3057,7 +3063,7 @@ fn anthropic_and_chat_presets_are_distinct_identities_at_null_mode() {
             "name": "Model m-messages",
             "preset": "anthropic",
             "model": "deepseek-v4-pro",
-            "base_url": "https://api.deepseek.com"
+            "base_url": "https://gateway.test"
         });
         let model: SavedModel =
             serde_json::from_value(anthropic_json).expect("deserialize anthropic fixture");
@@ -3089,7 +3095,7 @@ fn anthropic_and_chat_presets_are_distinct_identities_at_null_mode() {
             "name": "Model m-again",
             "preset": "anthropic",
             "model": "deepseek-v4-pro",
-            "base_url": "https://api.deepseek.com"
+            "base_url": "https://gateway.test"
         }))
         .expect("deserialize second anthropic fixture");
         let persisted_again = super::settings::save_model_inner(again, None, &store)
@@ -3107,6 +3113,52 @@ fn anthropic_and_chat_presets_are_distinct_identities_at_null_mode() {
         assert!(
             store.ops().iter().all(|op| !op.starts_with("set:")),
             "no keyring write may run on any keyless lane: {:?}",
+            store.ops()
+        );
+    });
+}
+
+#[test]
+fn official_deepseek_endpoint_folds_keyless_protocol_metadata_into_one_identity() {
+    crate::platform::test_support::with_temp_home("save-official-deepseek-converge", || {
+        seed_model_deletion_prefs(&[model_deletion_test_model("m-chat", true)]);
+        // The official DeepSeek endpoint dispatches Chat Completions no
+        // matter what protocol metadata a client record carries, so the
+        // identity must converge the same way: a keyless Messages add at
+        // that host folds onto the existing chat record instead of landing
+        // as a second record with a route nothing dispatches.
+        let model: SavedModel = serde_json::from_value(serde_json::json!({
+            "id": "m-messages",
+            "name": "Model m-messages",
+            "preset": "anthropic",
+            "model": "deepseek-v4-pro",
+            "base_url": "https://api.deepseek.com"
+        }))
+        .expect("deserialize official-host messages fixture");
+        let store = crate::platform::credential_store::RecordingCredentialStore::new();
+
+        let persisted = super::settings::save_model_inner(model, None, &store)
+            .expect("a keyless Messages add at the official host must fold, not fail");
+
+        assert_eq!(
+            persisted, "m-chat",
+            "the add folds onto the existing chat record's id"
+        );
+        let prefs = UserPrefs::load();
+        assert_eq!(
+            prefs.advanced.saved_models.len(),
+            1,
+            "no second record may appear at the converged identity"
+        );
+        let chat = prefs.model_by_id("m-chat").expect("chat record survives");
+        assert!(
+            chat.name == "Model m-chat",
+            "the existing record is kept, not overwritten: {:?}",
+            chat.name
+        );
+        assert!(
+            store.ops().iter().all(|op| !op.starts_with("set:")),
+            "no keyring write may run on the keyless fold lane: {:?}",
             store.ops()
         );
     });
