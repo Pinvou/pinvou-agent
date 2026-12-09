@@ -4,7 +4,6 @@
 //! real user's `~/.pinvou3`. The LLM test is ignored by default, matching the
 //! existing L1 harness convention.
 
-use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -15,9 +14,8 @@ use deepseek_tui::core::engine::spawn_engine;
 use deepseek_tui::core::events::Event;
 use pinvou3_lib::features::assistant::platform::bridge::{Pinvou3Bridge, paths};
 use pinvou3_lib::features::memory::{
-    self, MemoryProfile, MemorySuggestion, PendingSensitiveIdentity, ProfileConventions,
-    ProfileIdentity, ProfilePatch, RecentWorkItem, RecentWorkPatch, TimedMemoryItem,
-    WorkContextFile,
+    self, MemoryProfile, MemorySuggestion, ProfileConventions, ProfileIdentity, ProfilePatch,
+    RecentWorkItem, RecentWorkPatch, TimedMemoryItem, WorkContextFile,
 };
 
 const DEFAULT_VLLM_BASE_URL: &str = "http://127.0.0.1:8000/v1";
@@ -95,16 +93,6 @@ fn write_profile_fixture(profile: &MemoryProfile) {
 fn setup_memory_fixture(name: &str) -> (EnvGuard, PathBuf) {
     let (env, root) = setup_isolated_home(name);
 
-    let mut pending = BTreeMap::new();
-    pending.insert(
-        "id_card".to_string(),
-        PendingSensitiveIdentity {
-            value: "身份证 110101199001010000".to_string(),
-            source: "test".to_string(),
-            status: "pending_confirm".to_string(),
-        },
-    );
-
     let profile = MemoryProfile {
         version: 1,
         updated_at: "2026-07-06T00:00:00Z".to_string(),
@@ -118,7 +106,9 @@ fn setup_memory_fixture(name: &str) -> (EnvGuard, PathBuf) {
             number_usage: "GB/T 15835".to_string(),
             style_notes: vec!["回答先给结论".to_string(), "称呼用户为林主任".to_string()],
         },
-        pending_sensitive_identity: pending,
+        // pending_sensitive_identity scaffolding removed (round-7 review B-9):
+        // the type no longer carries a pending-sensitive channel, so the
+        // never-leaks assertions below hold structurally.
     };
     write_profile_fixture(&profile);
 

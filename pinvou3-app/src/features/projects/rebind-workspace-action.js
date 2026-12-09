@@ -9,8 +9,7 @@ export async function runRebindWorkspace(confirmExisting, {
         // Clear the previous attempt's inline error/busy hint so it does
         // not stack with this run's result.
         setRebindDraft(prev => prev && { ...prev, error: null, busySessionIds: null });
-        // Feed the previous report's post-busy ids back (review #463
-        // F-Major): a session an earlier run moved and reported post-busy is
+        // Feed the previous report's post-busy ids back: a session an earlier run moved and reported post-busy is
         // routed by the backend into the same to-lane retry population as a
         // healthy session, so without the feed-back a busy-refused carryover
         // session would appear in NO report field and the dialog would close
@@ -26,12 +25,11 @@ export async function runRebindWorkspace(confirmExisting, {
           const postBusy = (report && report.post_busy_session_ids) ? report.post_busy_session_ids.length : 0;
           // The dialog stays open whenever the report still has something the
           // user must act on — failed sessions to retry, or sessions whose
-          // runtime the idle gate refused (round-8 MAJOR-2: closing on the
+          // runtime the idle gate refused (closing on the
           // post-busy-only case left "retry once when idle" with no entry
           // point, because the unavailable-root badge disappears once the root
           // has moved — the badge renders strictly off the `available` wire
-          // field, the backend's per-root is_dir() stat; review #463 round-14
-          // B1 restored it after main #566 dropped it and badged every root).
+          // field, the backend's per-root is_dir() stat).
           // Rerunning the backend with the same from/to converges
           // (the snapshot includes unsynced sessions; already-rebound ones are
           // no-ops). The post-busy ids are kept for the next retry's
@@ -40,7 +38,7 @@ export async function runRebindWorkspace(confirmExisting, {
             setRebindDraft(prev => prev && {
               ...prev,
               // The run proceeded past the fence: the old-root warning is
-              // consumed (review #463 round-14 should-fix 3) — a later
+              // consumed  — a later
               // reappearance of the old root must re-arm the strong confirm.
               warnExisting: false,
               partial: {
@@ -58,7 +56,7 @@ export async function runRebindWorkspace(confirmExisting, {
             } else {
               // A retry after everything already converged (or a root with
               // no sessions at all) returns an empty report; "Rebound 0"
-              // would read as a failure (review #463 minor).
+              // would read as a failure .
               setSettingsToast(t.uiProjects.rebindUpToDate);
             }
           }
@@ -66,25 +64,24 @@ export async function runRebindWorkspace(confirmExisting, {
             // Failure is not swallowed: the session list self-heals via the
             // session:list_changed event, but a silent gap after an explicit
             // failure must stay visible for troubleshooting
-            // (review #463 minor).
+            // .
             console.warn('refresh sessions after rebind failed', error);
           });
         } catch (error) {
-          // Typed-marker matching (finding 11 / Minor 7 / round-8 M4): the
+          // Typed-marker matching : the
           // backend prefixes every user-reachable outcome with a stable ASCII
           // marker and we match only that prefix, never human copy. The mapping
           // lives in a pure helper so both halves of the contract are unit
-          // tested (review #463 round-8 minor 10).
+          // tested .
           const classified = classifyRebindError(error, t);
-          // Carryover honesty (review #463 round-14 should-fix 1): a
+          // Carryover honesty : a
           // roots-commit failure carries this run's moved ids as an error
           // suffix — the session lanes were already durable at `to`. Feed
           // them into the retry's post-busy carryover, or a refused eviction
           // of an already-rebound session is dropped (untouched this run,
           // carryover empty) and the dialog closes "up to date" with an
           // old-cwd runtime still resident.
-          // The suffix ids UNION with the previous carryover (review #463
-          // round-15 Major 1): replacing would drop a still-busy carryover
+          // The suffix ids UNION with the previous carryover: replacing would drop a still-busy carryover
           // session from a prior run — it can never re-enter
           // rebound_session_ids (a converged to-lane session routes to
           // retry_evict_candidates only), so the next retry would close the
@@ -101,13 +98,13 @@ export async function runRebindWorkspace(confirmExisting, {
                   prev.partial && prev.partial.postBusyIds,
                   classified.reboundIds,
                 );
-                // Spread first, counts after (review #463 round-17 SF-4): a
+                // Spread first, counts after : a
                 // trailing spread dragged the PREVIOUS run's rebound/failed
                 // counts into this error state — a mixed-run report where
                 // the same id could appear in two contradicting rows. This
                 // arm's only honest counts are the merged carryover. The
                 // spread tolerates a null partial natively (object spread
-                // ignores null/undefined; round-18 Blocker 1 — the explicit
+                // ignores null/undefined; the explicit
                 // `|| {}` fallback trips unicorn/no-useless-fallback-in-spread).
                 return {
                   ...prev.partial,
@@ -131,10 +128,10 @@ export async function runRebindWorkspace(confirmExisting, {
             // (Minor 7): map it to i18n copy; only session ids follow the
             // marker, and they are shown verbatim for troubleshooting.
             // warnExisting is kept as-is out of deliberate conservatism
-            // (round-20 minor 14): both busy emission sites actually fire
+            // : both busy emission sites actually fire
             // AFTER the old-root check, so the flag is already consumed —
             // keeping it costs ZERO extra confirm round-trips (the comment
-            // previously claimed one; inverted per round-24 minor 18).
+            // previously claimed one; inverted per .
             setRebindDraft(prev => prev && {
               ...prev,
               busySessionIds: classified.busySessionIds,
@@ -143,12 +140,11 @@ export async function runRebindWorkspace(confirmExisting, {
             });
           } else if (classified.kind === 'copy') {
             // Consume the old-root warning ONLY when the run actually
-            // proceeded past the old-root check (round-17 SF-4): IN_PROGRESS
+            // proceeded past the old-root check : IN_PROGRESS
             // / TO_ROOT / TO_NESTED / TO_UNUSABLE all classify as `copy` and
             // all fire BEFORE require_confirm_existing, and clearing on them
             // would let a re-appeared old root ride the stale flag silently.
-            // Clearing on a genuine post-fence failure (review #463 round-14
-            // should-fix 3) still re-arms the strong confirm on a later
+            // Clearing on a genuine post-fence failure still re-arms the strong confirm on a later
             // reappearance of the old root.
             setRebindDraft(prev => prev && {
               ...prev,
@@ -157,16 +153,16 @@ export async function runRebindWorkspace(confirmExisting, {
               ...(carryoverPartial ? { partial: carryoverPartial(prev) } : {}),
             });
           } else {
-            // Log hygiene (review #463 round-14 should-fix 5): the raw error
+            // Log hygiene : the raw error
             // chain embeds host paths; it is shown in the dialog verbatim by
             // design, but stays out of the console. The classified kind is
             // the path-free diagnostic.
             console.warn('rebind workspace failed:', classified.kind);
             // On failure keep the dialog open with the error inline
-            // (review #463 M7): in-place display persists and sits next to
+            // : in-place display persists and sits next to
             // the retry; an unmapped backend error is shown verbatim as a
             // diagnostic detail rather than guessed at. Its provenance is
-            // unknown (round-17 SF-4), so the strong-confirm flag is kept:
+            // unknown , so the strong-confirm flag is kept:
             // an extra confirm round-trip at worst, never a skipped one.
             setRebindDraft(prev => prev && {
               ...prev,

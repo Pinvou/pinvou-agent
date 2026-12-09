@@ -283,9 +283,10 @@ pub fn bind_turn_submission_id(session_id: &str, turn_id: &str, submission_id: &
 
 /// Bind the submission correlation token onto the entry carrying `epoch`.
 ///
-/// `send_reserved_turn_op` 在 submit 前调用：预约 epoch 由发送方在登记后绑定
-/// （`bind_turn_epoch`），令牌由 op 构造时铸造（`op_submission_id`），二者在
-/// 生命周期锁外各自就位、在引擎 `TurnStarted` 回声之前完成链接。
+/// `send_reserved_turn_op` 在 submit 前调用：预约 epoch 在登记时已由
+/// `start_turn_registered` 同锁冻结进条目（生产路径不再走 test-only 的
+/// `bind_turn_epoch`，round-7 审 D-5 修正过时叙述），令牌由 op 构造时铸造
+/// （`op_submission_id`），在引擎 `TurnStarted` 回声之前完成链接。
 pub fn bind_turn_submission_for_epoch(session_id: &str, epoch: u64, submission_id: &str) -> bool {
     if submission_id.is_empty() {
         return false;
