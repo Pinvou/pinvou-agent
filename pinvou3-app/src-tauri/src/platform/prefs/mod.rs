@@ -1579,6 +1579,37 @@ impl UserPrefs {
         F: FnOnce(&mut Self) -> Result<(), String>,
         C: FnOnce(),
     {
+        Self::update_transaction_with_recovery(mutate, post_commit, || ())
+    }
+
+    /// Same read-modify-write critical section as
+    /// [`Self::update_transaction_with_post_commit`], plus an `on_failure`
+    /// hook that runs when the mutate closure or the disk save fails, BEFORE
+    /// the prefs lock or the settings.json flock is released.
+    ///
+    /// The hook exists for compensating writes to companion stores that a
+    /// failing transaction's mutate closure already mutated durably (the
+    /// lane-default sidecar): those writes land the moment the closure runs,
+    /// so an operation the caller reports as failed must not keep them — but
+    /// the rollback must share this critical section (JensenChen28 10:52Z
+    /// P2). A rollback outside the lock opens an unlocked read-modify-write
+    /// window on the same file the next successful writer touches: a toggle
+    /// that commits between this failure and its rollback would be erased
+    /// when the stale pre-transaction snapshot is restored. Under the lock
+    /// the failed transaction is totally ordered — every other writer either
+    /// committed entirely before this one (its value is part of the state
+    /// the mutate closure's journal captured) or blocks until after the
+    /// restore completed.
+    pub fn update_transaction_with_recovery<F, C, R>(
+        mutate: F,
+        post_commit: C,
+        on_failure: R,
+    ) -> Result<Self, String>
+    where
+        F: FnOnce(&mut Self) -> Result<(), String>,
+        C: FnOnce(),
+        R: FnOnce(),
+    {
         let _guard = lock_user_prefs();
         let _file_lock = lock_settings_file()
             .map_err(|error| format!("acquire settings lock failed: {error}"))?;
@@ -1590,10 +1621,15 @@ impl UserPrefs {
         if migration.has_failures() {
             return Err(CREDENTIAL_STORE_UNAVAILABLE_ERROR.to_string());
         }
-        mutate(&mut prefs)?;
-        prefs
-            .save_unlocked()
-            .map_err(|error| format!("save settings failed: {error:#}"))?;
+        let outcome = mutate(&mut prefs).and_then(|()| {
+            prefs
+                .save_unlocked()
+                .map_err(|error| format!("save settings failed: {error:#}"))
+        });
+        if let Err(error) = outcome {
+            on_failure();
+            return Err(error);
+        }
         post_commit();
         // 返回再次从磁盘解析的规范化结果，保证桥接层内存状态与实际持久化内容一致。
         Ok(Self::load_unlocked_with_migration(false).0)

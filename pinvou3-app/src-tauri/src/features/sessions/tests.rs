@@ -5741,6 +5741,102 @@ fn set_ask_on_guardrail_default_failed_save_restores_and_reopens_clean() {
     );
 }
 
+/// Lock-boundary schedules (JensenChen28 10:52Z P2: "the sequential test
+/// does not cover this schedule"). The journal and the rollback share the
+/// transaction's critical section, so a writer that commits while a failing
+/// switch is in flight is impossible — every schedule the runtime can
+/// produce serializes the two transactions whole. These two tests pin the
+/// observable contract of that serialization for the schedules a failed
+/// toggle participates in: its restore reads committed state (including the
+/// other key's), and a following writer starts from the restored state.
+#[test]
+fn failed_switch_restore_reads_a_committed_same_key_choice() {
+    let (store, _g) = isolated_store();
+    // The committed same-key writer runs FIRST: its Auto choice is part of
+    // the durable state the failing switch's journal snapshots (the journal
+    // runs under the lock, at mutate time — not before the lock was
+    // acquired).
+    store
+        .set_mode_default(ModeLane::Code, SerializableMode::Auto)
+        .expect("the committed Auto choice lands");
+    let settings = crate::platform::paths::settings_path();
+    std::fs::remove_file(&settings).ok();
+    std::fs::create_dir_all(&settings).expect("blocker fixture");
+    store
+        .set_mode_default(ModeLane::Code, SerializableMode::Yolo)
+        .expect_err("the switch must fail while the blocker is up");
+    assert_eq!(
+        SessionStore::read_lane_mode_defaults_sidecar_overlay()
+            .get("last_mode_auto")
+            .copied(),
+        Some(true),
+        "the failed switch's restore must keep the committed Auto choice, \
+         not a stale pre-lock snapshot"
+    );
+    std::fs::remove_dir_all(&settings).ok();
+    // The next committed writer starts from the restored state: it removes
+    // the flag and nothing resurrects it.
+    store
+        .set_mode_default(ModeLane::Code, SerializableMode::Yolo)
+        .expect("the following writer commits cleanly");
+    assert_eq!(
+        SessionStore::read_lane_mode_defaults_sidecar_overlay()
+            .get("last_mode_auto")
+            .copied(),
+        None,
+        "the committed non-Auto choice must stand after the failed toggle"
+    );
+}
+
+#[test]
+fn cross_key_failures_restore_only_their_own_sidecar_key() {
+    let (store, _g) = isolated_store();
+    // Both keys carry committed choices: Auto for the code lane, explicit
+    // OFF for the guardrail ask.
+    store
+        .set_mode_default(ModeLane::Code, SerializableMode::Auto)
+        .expect("the Auto choice lands");
+    store
+        .set_ask_on_guardrail_default(false)
+        .expect("the OFF choice lands");
+    let settings = crate::platform::paths::settings_path();
+    std::fs::remove_file(&settings).ok();
+    std::fs::create_dir_all(&settings).expect("blocker fixture");
+    // The mode-default switch fails: its rollback must touch only
+    // last_mode_auto — an ask restore over this failure would drop the
+    // committed OFF choice.
+    store
+        .set_mode_default(ModeLane::Code, SerializableMode::Yolo)
+        .expect_err("the mode switch must fail while the blocker is up");
+    let overlay = || SessionStore::read_lane_mode_defaults_sidecar_overlay();
+    assert_eq!(
+        overlay().get("last_mode_auto").copied(),
+        Some(true),
+        "the failed mode switch restores its own key"
+    );
+    assert_eq!(
+        overlay().get("ask_on_guardrail_default").copied(),
+        Some(false),
+        "the failed mode switch must not drop the committed ask choice"
+    );
+    // The ask toggle fails the same way: its rollback restores only the ask
+    // key and leaves the mode key's committed value in place.
+    store
+        .set_ask_on_guardrail_default(true)
+        .expect_err("the ask toggle must fail while the blocker is up");
+    assert_eq!(
+        overlay().get("ask_on_guardrail_default").copied(),
+        Some(false),
+        "the failed ask toggle restores its own key"
+    );
+    assert_eq!(
+        overlay().get("last_mode_auto").copied(),
+        Some(true),
+        "the failed ask toggle must not drop the committed mode choice"
+    );
+    std::fs::remove_dir_all(&settings).ok();
+}
+
 /// Authoritative-readback flag (zhuowp 04:06Z P2, third finding): the mode
 /// state view's receipt classifier may only trust a readback from a
 /// MATERIALIZED session entry — `mode_state` synthesizes a fallback for an

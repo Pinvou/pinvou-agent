@@ -1673,148 +1673,141 @@ impl SessionStore {
             Some(mode)
         };
         let auto_flag = mode == SerializableMode::Auto;
-        // Journal the sidecar entry BEFORE the transaction (zhuowp 04:06Z P2,
-        // first finding): the sidecar RMW inside the mutate closure is DURABLE
-        // the moment it lands, and a failed main save must not let the
-        // reported-as-failed operation take effect via the boot overlay. The
-        // journal must precede the transaction because the failed switch's
-        // own mutate closure may already have dropped the key — an Auto→
-        // non-Auto switch empties the map and mutate_json_file DELETES the
-        // file — so a post-failure read would see the post-mutation absence,
-        // not the durable pre-transaction state. The read is the ordinary
-        // overlay read; this function is the only writer of these two keys
-        // under USER_PREFS_LOCK, so no concurrent writer can slip between the
-        // journal and the restore.
         let sidecar_key = match lane {
             ModeLane::Code => "last_mode_auto",
             ModeLane::Work => "work_auto",
         };
-        let prior_sidecar = Self::read_lane_mode_defaults_sidecar_overlay()
-            .get(sidecar_key)
-            .copied();
-        // Mirror publication goes through post_commit (round-11 review): same critical-section semantics as confirm_code_yolo /
-        // set_ask_on_guardrail_default — if the mirror were written outside the lock, two interleaved
-        // transactions could leave mirror/disk on different commits, and reads would be split until restart. On
-        // commit failure the mirror is not published (this run answers stale values until the next successful commit, consistent with disk);
-        // the failure propagates along the command return path (review 5780647695): on bridge/frontend failure the authoritative
-        // state is kept and the error surfaced, instead of accepting the old default as success while drawing the chip as the target.
-        let outcome = UserPrefs::update_transaction_with_post_commit(
-            move |prefs| {
-                match lane {
+        // Recoverable commit boundary (zhuowp 04:06Z P2 first finding,
+        // JensenChen28 10:52Z P2 lock boundary): the sidecar RMW in the
+        // mutate closure is DURABLE the moment it lands, so a failed main
+        // save must roll it back — an operation reported as failed must not
+        // take effect via the boot overlay. The journal and the rollback
+        // both run INSIDE the transaction's critical section: the journal is
+        // the first statement of the mutate closure (under USER_PREFS_LOCK +
+        // the settings flock, so no concurrent toggle can commit between the
+        // snapshot and the RMW below — the journal is exactly the state this
+        // transaction overwrites), and the rollback runs in the helper's
+        // on_failure hook, which is still under both locks. Restoring
+        // outside the lock (the earlier shape) opened an unlocked RMW window:
+        // a toggle committing between this failure and its rollback was
+        // erased by the stale pre-transaction snapshot. The journal must also
+        // precede THIS closure's sidecar RMW — an Auto→non-Auto switch
+        // empties the map and mutate_json_file DELETES the file, so any
+        // later read would see the post-mutation absence, not the durable
+        // pre-transaction state.
+        let journal = std::rc::Rc::new(std::cell::RefCell::new(None::<bool>));
+        let outcome = {
+            let journal_for_mutate = std::rc::Rc::clone(&journal);
+            UserPrefs::update_transaction_with_recovery(
+                move |prefs| {
+                    *journal_for_mutate.borrow_mut() =
+                        Self::read_lane_mode_defaults_sidecar_overlay()
+                            .get(sidecar_key)
+                            .copied();
+                    match lane {
+                        ModeLane::Code => {
+                            prefs.code_permission.last_mode_auto = auto_flag;
+                            prefs.code_permission.last_mode = legacy;
+                        }
+                        ModeLane::Work => {
+                            prefs.mode_defaults.work_auto = auto_flag;
+                            prefs.mode_defaults.work = legacy;
+                        }
+                    }
+                    // Downgrade-durable sidecar (review item 1): settings.json's
+                    // `*_auto` companion flags are the ONLY carrier of an explicit
+                    // Auto choice, and a pre-tri-mode binary's ordinary whole-doc
+                    // save durably drops them (serde derives serialize only the
+                    // writer's own struct — the unknown bools evaporate). The
+                    // dedicated `_lane_mode_defaults.json` sidecar is a file old
+                    // binaries never touch, so the explicit choice survives their
+                    // saves; `from_paths` overlays it back on boot. The RMW runs
+                    // inside the mutate closure — under the same USER_PREFS_LOCK +
+                    // settings flock that serialize every transaction writer, so
+                    // no additional io mutex is needed and the pair cannot
+                    // interleave with `set_ask_on_guardrail_default`'s own sidecar
+                    // RMW. A sidecar failure fails the whole transaction before
+                    // `save_unlocked` (settings do not land, the mirror is never
+                    // published) — the same fail-consistent contract
+                    // `set_mode_default_persist_failure_propagates_and_keeps_mirror`
+                    // pins for the settings half. Residual (documented in
+                    // docs/safety-modes §3.1): a crash after the sidecar write but
+                    // before the settings save leaves sidecar=new / settings=old —
+                    // a new binary reads the newer choice, an old binary the older
+                    // one, until the next explicit switch.
+                    Self::mutate_lane_mode_defaults_sidecar(|entries| match lane {
+                        ModeLane::Code => {
+                            if auto_flag {
+                                entries.insert("last_mode_auto".to_string(), true) != Some(true)
+                            } else {
+                                entries.remove("last_mode_auto").is_some()
+                            }
+                        }
+                        ModeLane::Work => {
+                            if auto_flag {
+                                entries.insert("work_auto".to_string(), true) != Some(true)
+                            } else {
+                                entries.remove("work_auto").is_some()
+                            }
+                        }
+                    })
+                    .map_err(|error| {
+                        eprintln!(
+                            "[sessions] persist lane-default sidecar for {lane:?} failed: {error:#}"
+                        );
+                        error.to_string()
+                    })?;
+                    Ok(())
+                },
+                // Mirror publication goes through post_commit (round-11 review):
+                // inside the critical section it is totally ordered against
+                // concurrent transactions, and on commit failure the mirror is
+                // not published (this run answers stale values until the next
+                // successful commit, consistent with disk); the failure itself
+                // propagates along the command return path (review 5780647695)
+                // so the authoritative state is kept and the error surfaced.
+                move || match lane {
                     ModeLane::Code => {
-                        prefs.code_permission.last_mode_auto = auto_flag;
-                        prefs.code_permission.last_mode = legacy;
+                        let mut cp = self.code_permission.write();
+                        cp.last_mode_auto = auto_flag;
+                        cp.last_mode = legacy;
                     }
                     ModeLane::Work => {
-                        prefs.mode_defaults.work_auto = auto_flag;
-                        prefs.mode_defaults.work = legacy;
+                        let mut md = self.mode_defaults.write();
+                        md.work_auto = auto_flag;
+                        md.work = legacy;
                     }
-                }
-                // Downgrade-durable sidecar (review item 1): settings.json's
-                // `*_auto` companion flags are the ONLY carrier of an explicit
-                // Auto choice, and a pre-tri-mode binary's ordinary whole-doc
-                // save durably drops them (serde derives serialize only the
-                // writer's own struct — the unknown bools evaporate). The
-                // dedicated `_lane_mode_defaults.json` sidecar is a file old
-                // binaries never touch, so the explicit choice survives their
-                // saves; `from_paths` overlays it back on boot. The RMW runs
-                // inside the mutate closure — under the same USER_PREFS_LOCK +
-                // settings flock that serialize every transaction writer, so
-                // no additional io mutex is needed and the pair cannot
-                // interleave with `set_ask_on_guardrail_default`'s own sidecar
-                // RMW. A sidecar failure fails the whole transaction before
-                // `save_unlocked` (settings do not land, the mirror is never
-                // published) — the same fail-consistent contract
-                // `set_mode_default_persist_failure_propagates_and_keeps_mirror`
-                // pins for the settings half. Residual (documented in
-                // docs/safety-modes §3.1): a crash after the sidecar write but
-                // before the settings save leaves sidecar=new / settings=old —
-                // a new binary reads the newer choice, an old binary the older
-                // one, until the next explicit switch.
-                Self::mutate_lane_mode_defaults_sidecar(|entries| match lane {
-                    ModeLane::Code => {
-                        if auto_flag {
-                            entries.insert("last_mode_auto".to_string(), true) != Some(true)
-                        } else {
-                            entries.remove("last_mode_auto").is_some()
-                        }
+                },
+                move || {
+                    // The rollback is an idempotent RMW under the same lock
+                    // pair (the on_failure hook runs before they release), so
+                    // it cannot interleave with another writer: anything that
+                    // committed before this transaction is part of the
+                    // journaled snapshot, anything after blocks until the
+                    // restore is done. A restore IO failure keeps the
+                    // original error and leaves the crash-window residual in
+                    // place (logged, same disclosure as docs/safety-modes
+                    // §3.1).
+                    let prior = *journal.borrow();
+                    if let Err(restore_error) = Self::mutate_lane_mode_defaults_sidecar(
+                        |entries| match prior {
+                            Some(value) => entries.insert(sidecar_key.to_string(), value)
+                                != Some(value),
+                            None => entries.remove(sidecar_key).is_some(),
+                        },
+                    ) {
+                        eprintln!(
+                            "[sessions] restore lane-default sidecar for {lane:?} after a failed save also failed: {restore_error:#}"
+                        );
                     }
-                    ModeLane::Work => {
-                        if auto_flag {
-                            entries.insert("work_auto".to_string(), true) != Some(true)
-                        } else {
-                            entries.remove("work_auto").is_some()
-                        }
-                    }
-                })
-                .map_err(|error| {
-                    eprintln!(
-                        "[sessions] persist lane-default sidecar for {lane:?} failed: {error:#}"
-                    );
-                    error.to_string()
-                })?;
-                Ok(())
-            },
-            move || match lane {
-                ModeLane::Code => {
-                    let mut cp = self.code_permission.write();
-                    cp.last_mode_auto = auto_flag;
-                    cp.last_mode = legacy;
-                }
-                ModeLane::Work => {
-                    let mut md = self.mode_defaults.write();
-                    md.work_auto = auto_flag;
-                    md.work = legacy;
-                }
-            },
-        )
-        .map(|_| ())
-        .map_err(|error| {
-            eprintln!("[sessions] persist mode default for {lane:?} failed: {error}");
-            error
-        });
-        // Recoverable commit boundary (zhuowp 04:06Z P2, first finding): the sidecar RMW
-        // inside the mutate closure is DURABLE the moment it lands, so a
-        // main-save failure after it would leave sidecar=new /
-        // settings=old — and the boot overlay would let an operation this
-        // call just reported as FAILED take effect on the next start (the
-        // crash-window residual, reached without a crash). Journal the
-        // prior entry and restore it when the transaction fails; the
-        // restore is an idempotent RMW under the same lock pair, so it
-        // cannot interleave with another writer. A restore IO failure keeps
-        // the original error and leaves the crash-window residual in place
-        // (logged, same disclosure as docs/safety-modes §3.1).
-        if outcome.is_err() {
-            let sidecar_key = match lane {
-                ModeLane::Code => "last_mode_auto",
-                ModeLane::Work => "work_auto",
-            };
-            // `prior_sidecar` was journaled BEFORE the transaction: the
-            // failed switch's own mutate closure may already have REMOVED the
-            // key (an Auto→non-Auto switch drops the flag, and an emptied map
-            // deletes the FILE inside mutate_json_file), so reading the
-            // sidecar after the failure would see the post-mutation absence,
-            // not the durable pre-transaction state — the restore would then
-            // faithfully restore nothing and the failed Auto choice would
-            // still take effect on the next boot (the exact defect the test
-            // pins).
-            if let Err(restore_error) =
-                Self::mutate_lane_mode_defaults_sidecar(|entries| match prior_sidecar {
-                    Some(value) => {
-                        if entries.insert(sidecar_key.to_string(), value) != Some(value) {
-                            true
-                        } else {
-                            false
-                        }
-                    }
-                    None => entries.remove(sidecar_key).is_some(),
-                })
-            {
-                eprintln!(
-                    "[sessions] restore lane-default sidecar for {lane:?} after a failed save also failed: {restore_error:#}"
-                );
-            }
-        }
+                },
+            )
+            .map(|_| ())
+            .map_err(|error| {
+                eprintln!("[sessions] persist mode default for {lane:?} failed: {error}");
+                error
+            })
+        };
         outcome
     }
 
@@ -2137,53 +2130,62 @@ impl SessionStore {
         // settings.json (this value alternates, so idempotency cannot be relied on — unlike
         // confirm_code_yolo's always-true write).
         // Same recoverable commit boundary as `set_mode_default` (JensenChen28
-        // PRRT_kwDOTiCXoM7BXumv, same-type finding): journal the sidecar entry
-        // BEFORE the transaction and restore it when the transaction fails —
-        // the sidecar RMW inside the closure is durable the moment it lands,
-        // and a failed save must not let the reported-as-failed toggle take
-        // effect via the boot overlay. An insert of the SAME value reports no
-        // change (the mutate helper skips the write), which keeps the
-        // no-op-toggle path from touching the file at all.
-        let prior_ask = Self::read_lane_mode_defaults_sidecar_overlay()
-            .get("ask_on_guardrail_default")
-            .copied();
-        let outcome = UserPrefs::update_transaction_with_post_commit(
-            |prefs| {
-                prefs.code_permission.ask_on_guardrail_default = enabled;
-                // Same downgrade-durable sidecar RMW as `set_mode_default`
-                // (review item 1, same-type finding): the explicit OFF choice
-                // rides only the `ask_on_guardrail_default` settings field
-                // (serde default true), so an old binary's ordinary save
-                // would durably revert it to the default ON. Both directions
-                // record the explicit value — absence in the sidecar means
-                // "never explicitly chosen", not "off".
-                Self::mutate_lane_mode_defaults_sidecar(|entries| {
-                    entries.insert("ask_on_guardrail_default".to_string(), enabled) != Some(enabled)
-                })
-                .map_err(|error| {
-                    eprintln!(
-                        "[sessions] persist lane-default sidecar for ask_on_guardrail_default failed: {error:#}"
-                    );
-                    error.to_string()
-                })?;
-                Ok(())
-            },
-            || self.code_permission.write().ask_on_guardrail_default = enabled,
-        );
-        if outcome.is_err() {
-            if let Err(restore_error) =
-                Self::mutate_lane_mode_defaults_sidecar(|entries| match prior_ask {
-                    Some(value) => {
-                        entries.insert("ask_on_guardrail_default".to_string(), value) != Some(value)
+        // PRRT_kwDOTiCXoM7BXumv same-type finding, 10:52Z P2 lock boundary):
+        // the journal is the first statement of the mutate closure and the
+        // rollback runs in the helper's on_failure hook — both inside the
+        // transaction's critical section, so no concurrent toggle can commit
+        // between the snapshot and the restore and erase a committed choice.
+        // An insert of the SAME value reports no change (the mutate helper
+        // skips the write), which keeps the no-op-toggle path from touching
+        // the file at all.
+        let journal = std::rc::Rc::new(std::cell::RefCell::new(None::<bool>));
+        let outcome = {
+            let journal_for_mutate = std::rc::Rc::clone(&journal);
+            UserPrefs::update_transaction_with_recovery(
+                |prefs| {
+                    *journal_for_mutate.borrow_mut() =
+                        Self::read_lane_mode_defaults_sidecar_overlay()
+                            .get("ask_on_guardrail_default")
+                            .copied();
+                    prefs.code_permission.ask_on_guardrail_default = enabled;
+                    // Same downgrade-durable sidecar RMW as `set_mode_default`
+                    // (review item 1, same-type finding): the explicit OFF choice
+                    // rides only the `ask_on_guardrail_default` settings field
+                    // (serde default true), so an old binary's ordinary save
+                    // would durably revert it to the default ON. Both directions
+                    // record the explicit value — absence in the sidecar means
+                    // "never explicitly chosen", not "off".
+                    Self::mutate_lane_mode_defaults_sidecar(|entries| {
+                        entries.insert("ask_on_guardrail_default".to_string(), enabled)
+                            != Some(enabled)
+                    })
+                    .map_err(|error| {
+                        eprintln!(
+                            "[sessions] persist lane-default sidecar for ask_on_guardrail_default failed: {error:#}"
+                        );
+                        error.to_string()
+                    })?;
+                    Ok(())
+                },
+                || self.code_permission.write().ask_on_guardrail_default = enabled,
+                move || {
+                    let prior = *journal.borrow();
+                    if let Err(restore_error) =
+                        Self::mutate_lane_mode_defaults_sidecar(|entries| match prior {
+                            Some(value) => {
+                                entries.insert("ask_on_guardrail_default".to_string(), value)
+                                    != Some(value)
+                            }
+                            None => entries.remove("ask_on_guardrail_default").is_some(),
+                        })
+                    {
+                        eprintln!(
+                            "[sessions] restore ask_on_guardrail_default sidecar after a failed save also failed: {restore_error:#}"
+                        );
                     }
-                    None => entries.remove("ask_on_guardrail_default").is_some(),
-                })
-            {
-                eprintln!(
-                    "[sessions] restore ask_on_guardrail_default sidecar after a failed save also failed: {restore_error:#}"
-                );
-            }
-        }
+                },
+            )
+        };
         outcome?;
         Ok(self.code_permission_prefs_view())
     }
@@ -2217,13 +2219,16 @@ impl SessionStore {
     /// like every other sidecar.
     ///
     /// Locking: every caller runs inside a
-    /// `UserPrefs::update_transaction_with_post_commit` mutate closure, i.e.
+    /// `UserPrefs::update_transaction_with_recovery` mutate closure (or the
+    /// equivalent `update_transaction_with_post_commit` shape), i.e.
     /// under the process-local USER_PREFS_LOCK and the cross-process
     /// settings.json flock — the same exclusion that serializes the settings
     /// half of the same transaction, so the sidecar RMWs of
     /// `set_mode_default` and `set_ask_on_guardrail_default` cannot
     /// interleave (no separate io mutex; the settings lock is the stronger,
-    /// cross-process guarantee).
+    /// cross-process guarantee). The failure-time rollbacks run in the
+    /// helper's on_failure hook, which is still inside that critical
+    /// section.
     pub(crate) fn mutate_lane_mode_defaults_sidecar(
         mutate: impl FnOnce(&mut std::collections::HashMap<String, bool>) -> bool,
     ) -> anyhow::Result<()> {
