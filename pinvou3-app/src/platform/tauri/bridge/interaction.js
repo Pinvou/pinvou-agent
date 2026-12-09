@@ -183,7 +183,12 @@ function setModeLane(lane) { return pinvouSharedtauriInteraction().setModeLane(l
         // re-read. The read is issued after this commit, so it observes it
         // unless an even newer write already re-committed (whose own outcome
         // reconciles again); a failed re-read keeps the current mirror.
-        const epochAtReconcile = modeDefaultsEpoch;
+        // Bump at issue (the refreshModeDefaults discipline): a reconcile read
+        // invalidates any earlier in-flight reconcile read, so a delayed older
+        // snapshot cannot land after a newer accepted read and revert the
+        // mirror behind the storage (JensenChen28 11:51Z P2, reversed
+        // reread-response order).
+        const epochAtReconcile = ++modeDefaultsEpoch;
         try {
           const defaults = await invoke("get_mode_defaults");
           if (defaults && epochAtReconcile === modeDefaultsEpoch) {
@@ -205,7 +210,12 @@ function setModeLane(lane) { return pinvouSharedtauriInteraction().setModeLane(l
       // verify after it returns — an update landing inside the window wins,
       // and a failed re-read keeps the current mirror (the notice above
       // already covers the failure).
-      const epochAtReconcile = modeDefaultsEpoch;
+      // Bump at issue (the refreshModeDefaults discipline): a reconcile read
+        // invalidates any earlier in-flight reconcile read, so a delayed older
+        // snapshot cannot land after a newer accepted read and revert the
+        // mirror behind the storage (JensenChen28 11:51Z P2, reversed
+        // reread-response order).
+        const epochAtReconcile = ++modeDefaultsEpoch;
       try {
         const defaults = await invoke("get_mode_defaults");
         if (defaults && epochAtReconcile === modeDefaultsEpoch) {

@@ -334,25 +334,23 @@ test('web: 竞态——首写已提交、二次覆盖写失败 → 失败对账�
 // 读（失败臂同款纪律）。变异判别：删掉 else 对账块 → 本组用例双桥全红。
 function lateCommitResponder() {
   let setModeDefaultCalls = 0;
-  let getModeDefaultsCalls = 0;
   const invokeNames = [];
   return {
     invokeNames,
-    responder(name, args) {
+    responder(name) {
       invokeNames.push(name);
       if (name === 'set_mode_default') {
         setModeDefaultCalls += 1;
         if (setModeDefaultCalls === 1) {
           // 首次请求（target auto）：提交在响应前完成，但响应延迟到二次
           // 失败臂的对账重读落地之后（受控传输 promise）。
-          return new Promise(resolve => setTimeout(() => resolve({ work: 'auto', code: null }), 60));
+          return new Promise(resolve => { setTimeout(() => resolve({ work: 'auto', code: null }), 60); });
         }
         // 二次请求（target yolo）：首写事务仍在途时于锁获取处失败。
-        return new Promise((_, reject) => setTimeout(() => reject(SECOND_REQUEST_FAILURE), 20));
+        return new Promise((_, reject) => { setTimeout(() => reject(SECOND_REQUEST_FAILURE), 20); });
       }
       if (name === 'get_mode_defaults') {
-        getModeDefaultsCalls += 1;
-        if (getModeDefaultsCalls === 1) {
+        if (invokeNames.filter(n => n === 'get_mode_defaults').length === 1) {
           // 二次失败臂的对账重读：受控窗口内首写尚未落盘，后端事实仍是
           // 旧默认 plan。
           return Promise.resolve({ work: 'plan', code: null });
@@ -390,15 +388,83 @@ test('web: 迟到成功——旧写提交晚于失败臂对账 → 陈旧成功�
     'web 草稿芯片显示已提交值');
 });
 
-// 对账的 epoch 纪律源码 pin（双桥）：捕获于重读发起前、校验于返回后——
-// 删掉校验（或只写死读回）变异仍会让在途更新的权威写被陈旧读取覆盖。
+// ── JensenChen28 11:51Z P2：倒序对账响应 → 发起 bump 作废在途旧读 ──────
+// 时序：二次失败臂的重读 R1 先发起、响应延迟（读到旧默认 plan）；首写提交、
+// 陈旧成功臂的重读 R2 后发起、立即返回 auto 并落镜；延迟的 R1 后到——发起
+// bump 使 R1 的 epoch 校验失败，plan 不得回写（存储与选择器保持 auto）。
+// 变异判别：删掉发起 bump（退回 `const epochAtReconcile = modeDefaultsEpoch`
+// 的无序捕获）→ 延迟 R1 过校验、镜像回写 plan → 本组用例双桥全红。
+function reversedRereadsResponder() {
+  let setModeDefaultCalls = 0;
+  let getModeDefaultsCalls = 0;
+  const invokeNames = [];
+  return {
+    invokeNames,
+    responder(name) {
+      invokeNames.push(name);
+      if (name === 'set_mode_default') {
+        setModeDefaultCalls += 1;
+        if (setModeDefaultCalls === 1) {
+          // 首次请求（target auto）：提交在响应前完成，响应延迟 40ms。
+          return new Promise(resolve => { setTimeout(() => resolve({ work: 'auto', code: null }), 40); });
+        }
+        // 二次请求（target yolo）：20ms 失败，先于首写响应。
+        return new Promise((_, reject) => { setTimeout(() => reject(SECOND_REQUEST_FAILURE), 20); });
+      }
+      if (name === 'get_mode_defaults') {
+        getModeDefaultsCalls += 1;
+        if (getModeDefaultsCalls === 1) {
+          // R1（失败臂）：20ms 时发起，读到旧默认 plan，但响应延迟到 R2
+          // 落镜之后（80ms）。
+          return new Promise(resolve => { setTimeout(() => resolve({ work: 'plan', code: null }), 80); });
+        }
+        // R2（陈旧成功臂）：40ms 首写响应落地后发起，立即返回已提交 auto。
+        return Promise.resolve({ work: 'auto', code: null });
+      }
+      return Promise.resolve({ mode: 'yolo', multi_agent: false });
+    },
+  };
+}
+
+test('tauri: 倒序对账响应——延迟的旧重读不得回写新读已落的镜像', async () => {
+  const rev = reversedRereadsResponder();
+  const rt = loadTauriInteraction(rev.responder);
+  const first = rt.api.setDraftMode('auto');
+  const second = rt.api.setDraftMode('yolo');
+  await Promise.allSettled([first, second]);
+  await new Promise(resolve => setTimeout(resolve, 120));
+  assert.equal(rt.state.modeDefaults.work, 'auto',
+    'R1 后到不得回写 plan：发起 bump 已使其 epoch 校验失败（无序捕获会回写旧值）');
+  assert.equal(rt.state.modeState.mode, 'auto',
+    '草稿芯片保持已提交值 auto');
+});
+
+test('web: 倒序对账响应——延迟的旧重读不得回写新读已落的镜像', async () => {
+  const rev = reversedRereadsResponder();
+  const rt = bootWebBridge(rev.responder);
+  const first = rt.flat.setDraftMode('auto');
+  const second = rt.flat.setDraftMode('yolo');
+  await Promise.allSettled([first, second]);
+  await new Promise(resolve => setTimeout(resolve, 120));
+  const view = rt.view();
+  assert.equal(view.modeDefaults.work, 'auto',
+    'web 孪生同形：R1 后到不得回写 plan');
+  assert.equal(view.modeState.mode, 'auto',
+    'web 草稿芯片保持已提交值 auto');
+});
+
+// 对账的 epoch 纪律源码 pin（双桥）：发起即 bump（++，同 refreshModeDefaults
+// 的读序纪律）、校验于返回后——发起 bump 使后发起的权威重读作废在途的更早
+// 重读（JensenChen28 11:51Z P2：两臂共享 epoch 不排序读取，延迟的旧快照会
+// 在新读落地后回写旧值）。删掉 bump（退回无序捕获）或删掉校验（只写死读回）
+// 变异仍分别让倒序响应回写 / 在途权威写被陈旧读取覆盖。
 for (const [label, source] of [
   ['tauri interaction', readApp('src', 'platform', 'tauri', 'bridge', 'interaction.js')],
   ['web bridge', readApp('src', 'platform', 'web', 'bridge.js')],
 ]) {
   assert.match(
     source,
-    /const epochAtReconcile = modeDefaultsEpoch;\s*\n\s*try \{\s*\n\s*const defaults = await invoke\("get_mode_defaults"\);\s*\n\s*if \(defaults && epochAtReconcile === modeDefaultsEpoch\) \{\s*\n\s*state\.modeDefaults = defaults;\s*\n\s*if \(!state\.activeSessionId\) state\.modeState = currentDraftModeState\(\);/,
-    `${label}: setDraftMode 失败对账必须带 epoch 捕获-校验纪律（同 setAskOnGuardrail 的 P3 对账）`,
+    /const epochAtReconcile = \+\+modeDefaultsEpoch;\s*\n\s*try \{\s*\n\s*const defaults = await invoke\("get_mode_defaults"\);\s*\n\s*if \(defaults && epochAtReconcile === modeDefaultsEpoch\) \{\s*\n\s*state\.modeDefaults = defaults;\s*\n\s*if \(!state\.activeSessionId\) state\.modeState = currentDraftModeState\(\);/,
+    `${label}: setDraftMode 失败对账必须带发起即 bump 的 epoch 捕获-校验纪律（读序化）`,
   );
 }
