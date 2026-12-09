@@ -325,6 +325,71 @@ test('web: 竞态——首写已提交、二次覆盖写失败 → 失败对账�
     'web 失败路径必须发起一次权威重读');
 });
 
+
+// ── JensenChen28 10:52Z P2：迟到成功丢弃 → 陈旧成功臂对账 ─────────────
+// 时序：点击 auto（提交在途、响应延迟）→ 响应到达前点击 yolo（于锁获取处
+// 失败，失败臂对账重读到旧默认 plan）→ 首写提交、其成功响应被陈旧 epoch
+// 丢弃。旧代码直接丢弃该成功回执：镜像停在 plan，存储已是 auto——选择器
+// 与存储脱节直到无关刷新。修复：stale-success 臂发起 epoch 保护的权威重
+// 读（失败臂同款纪律）。变异判别：删掉 else 对账块 → 本组用例双桥全红。
+function lateCommitResponder() {
+  let setModeDefaultCalls = 0;
+  let getModeDefaultsCalls = 0;
+  const invokeNames = [];
+  return {
+    invokeNames,
+    responder(name, args) {
+      invokeNames.push(name);
+      if (name === 'set_mode_default') {
+        setModeDefaultCalls += 1;
+        if (setModeDefaultCalls === 1) {
+          // 首次请求（target auto）：提交在响应前完成，但响应延迟到二次
+          // 失败臂的对账重读落地之后（受控传输 promise）。
+          return new Promise(resolve => setTimeout(() => resolve({ work: 'auto', code: null }), 60));
+        }
+        // 二次请求（target yolo）：首写事务仍在途时于锁获取处失败。
+        return new Promise((_, reject) => setTimeout(() => reject(SECOND_REQUEST_FAILURE), 20));
+      }
+      if (name === 'get_mode_defaults') {
+        getModeDefaultsCalls += 1;
+        if (getModeDefaultsCalls === 1) {
+          // 二次失败臂的对账重读：受控窗口内首写尚未落盘，后端事实仍是
+          // 旧默认 plan。
+          return Promise.resolve({ work: 'plan', code: null });
+        }
+        // 迟到成功臂的对账重读：首写已提交，后端事实 = auto。
+        return Promise.resolve({ work: 'auto', code: null });
+      }
+      return Promise.resolve({ mode: 'yolo', multi_agent: false });
+    },
+  };
+}
+
+test('tauri: 迟到成功——旧写提交晚于失败臂对账 → 陈旧成功臂对账收敛到已提交值', async () => {
+  const late = lateCommitResponder();
+  const rt = loadTauriInteraction(late.responder);
+  const first = rt.api.setDraftMode('auto');
+  const second = rt.api.setDraftMode('yolo');
+  await Promise.allSettled([first, second]);
+  assert.equal(rt.state.modeDefaults.work, 'auto',
+    '迟到成功臂的对账必须把镜像收敛到后端已提交的值（旧代码丢弃该回执后停在 plan）');
+  assert.equal(rt.state.modeState.mode, 'auto',
+    '草稿芯片经对账重推，显示已提交值（不再与存储脱节）');
+});
+
+test('web: 迟到成功——旧写提交晚于失败臂对账 → 陈旧成功臂对账收敛到已提交值', async () => {
+  const late = lateCommitResponder();
+  const rt = bootWebBridge(late.responder);
+  const first = rt.flat.setDraftMode('auto');
+  const second = rt.flat.setDraftMode('yolo');
+  await Promise.allSettled([first, second]);
+  const view = rt.view();
+  assert.equal(view.modeDefaults.work, 'auto',
+    'web 孪生同形：迟到成功臂的对账必须收敛到已提交值');
+  assert.equal(view.modeState.mode, 'auto',
+    'web 草稿芯片显示已提交值');
+});
+
 // 对账的 epoch 纪律源码 pin（双桥）：捕获于重读发起前、校验于返回后——
 // 删掉校验（或只写死读回）变异仍会让在途更新的权威写被陈旧读取覆盖。
 for (const [label, source] of [
