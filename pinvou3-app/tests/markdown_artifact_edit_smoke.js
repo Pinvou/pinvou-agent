@@ -135,6 +135,17 @@ function injectSource() {
 }
 
 const sleep = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
+// Poll-with-deadline for DOM transitions (the repo's smoke pattern): a fixed
+// sleep both flakes on slow renders and hides ordering bugs. Failure mode is
+// a false red, never a masked pass.
+const waitFor = async (probe, timeoutMs = 8000) => {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await probe()) return true;
+    await sleep(150);
+  }
+  return await probe();
+};
 
 async function clickText(page, text) {
   return page.evaluate((needle) => {
@@ -507,8 +518,7 @@ async function rec(results, name, pass, detail) {
   await page.evaluate(() => {
     document.querySelector('[data-testid="artifact-fullscreen-toggle"]')?.click();
   });
-  await sleep(600);
-  const enteredFullscreen = await page.evaluate(() => !!document.querySelector('[data-testid="artifact-fullscreen-panel"]'));
+  const enteredFullscreen = await waitFor(() => page.evaluate(() => !!document.querySelector('[data-testid="artifact-fullscreen-panel"]')));
   await rec(
     results,
     'enters fullscreen while saves keep failing',
@@ -518,11 +528,13 @@ async function rec(results, name, pass, detail) {
   await page.evaluate(() => {
     document.querySelector('[data-testid="artifact-fullscreen-panel"] [data-testid="artifact-fullscreen-toggle"]')?.click();
   });
-  await sleep(600);
-  const exitedFullscreen = await page.evaluate(() => ({
-    fullscreen: !!document.querySelector('[data-testid="artifact-fullscreen-panel"]'),
-    sidePanel: !!document.querySelector('[data-testid="artifact-side-panel"]'),
-  }));
+  // 退出是纯导航动作:落定条件是「整屏 portal 消失且侧栏面板仍在」,轮询
+  // 直到该状态或超时(超时落下原值,断言照常红)。
+  const exitedFullscreen = (await waitFor(() => page.evaluate(() => {
+    const fullscreen = !!document.querySelector('[data-testid="artifact-fullscreen-panel"]');
+    const sidePanel = !!document.querySelector('[data-testid="artifact-side-panel"]');
+    return !fullscreen && sidePanel ? { fullscreen, sidePanel } : null;
+  }))) || { fullscreen: true, sidePanel: false };
   await rec(
     results,
     'exits fullscreen while saveNow keeps returning false',

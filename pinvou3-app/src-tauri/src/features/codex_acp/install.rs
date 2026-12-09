@@ -683,9 +683,12 @@ fn brew_install_failure(
 /// guard disarmed after the reap) → finish → diagnostics `<stage>:output` (output tail) →
 /// idempotent early success → cancel rewrite and the
 /// [`ManagedInstallStage::failure_detail`] bail on the failure exits.
-/// Every wait-exit arm disarms the child guard at the reap site, before the
-/// output tail: the tail is the only remaining await, and it can idle up to
-/// IDLE_TIMEOUT while an armed Drop would kill by a possibly recycled token.
+/// Every *reaped* wait-exit arm disarms the child guard at the reap site,
+/// before the output tail: the tail is the only remaining await, and it can
+/// idle up to IDLE_TIMEOUT while an armed Drop would kill by a possibly
+/// recycled token. The wait-error arm exits earlier and keeps the guard
+/// armed on purpose — the child was never reaped, so a fail-closed reclaim
+/// is still what should happen.
 #[allow(clippy::too_many_arguments)]
 async fn run_managed_install(
     app: &AppHandle,
