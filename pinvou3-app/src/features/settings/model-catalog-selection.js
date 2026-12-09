@@ -14,9 +14,12 @@ export const LOCAL_CONFIG_SOURCE = 'LOCAL_CONFIG';
 // ("no selection" on both sides); a null and a non-null ref never do.
 //
 /**
- * @param {{ source: string, saved_model_id: string | null }} a
- * @param {{ source: string, saved_model_id: string | null }} b
- * @returns {boolean}
+ * Structural equality of two model-selection references (same source and
+ * same saved-model id), used to decide whether a picker selection actually
+ * changed before persisting.
+ * @param {{ source: string, saved_model_id: string | null }} a left reference
+ * @param {{ source: string, saved_model_id: string | null }} b right reference
+ * @returns {boolean} true when both carry the same source and saved model
  */
 export function sameModelSelectionRef(a, b) {
   if (a === b) return true;
