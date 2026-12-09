@@ -4510,6 +4510,19 @@
         addSystemItemFor(sid, failCopy + error);
         return;
       }
+      if (requestedMode != null && effectiveMode !== requestedMode) {
+        // Third-mode readback on an ANCHORED face (JensenChen28 10:52Z P2,
+        // same contract as the receipt classifier): the session now sits at
+        // a mode this failed dispatch never requested — that is ANOTHER
+        // switch's landed write, not this command's effect, so claiming
+        // "effective" would credit the rejected target for someone else's
+        // switch. The guard stays armed and the plain failure copy renders.
+        // The no-anchor face (target could not be pinned) keeps the
+        // changed-readback effective arm below — the documented asymmetry:
+        // the chip-ownership classifier has anchors there and is tighter.
+        addSystemItemFor(sid, failCopy + error);
+        return;
+      }
       applyAuthoritativeModeState(sid, currentMode);
       addSystemItemFor(sid, bt("modeSyncFailedEffective") + error);
     } catch {
