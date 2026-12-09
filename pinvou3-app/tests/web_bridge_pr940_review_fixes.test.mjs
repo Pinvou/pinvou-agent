@@ -9,6 +9,8 @@ const webBridgeRoot = path.join(root, 'src', 'platform', 'web');
 const webSource = fs.readFileSync(path.join(webBridgeRoot, 'bridge.js'), 'utf8');
 const tauriChatEventsSource = fs.readFileSync(
   path.join(root, 'src', 'platform', 'tauri', 'bridge', 'chat-events.js'), 'utf8');
+const sharedHelpersSource = fs.readFileSync(
+  path.join(root, 'src', 'shared', 'bridge-shared-helpers.js'), 'utf8');
 
 // 取出某个具名函数体（到下一个顶层缩进的收尾大括号为止）。
 function functionSlice(source, header) {
@@ -166,3 +168,14 @@ assert.equal(flat.getState().settings.marker, 'saved',
   'an in-flight get_settings must not overwrite settings the user just saved');
 
 console.log('web bridge PR #940 review fixes passed');
+
+// ── round-7 审 B-2：模型解析失败清掉陈旧的生效配置快照 ────────────────
+{
+  const slice = functionSlice(sharedHelpersSource, 'async function loadEffectiveModelConfig(sessionId) {');
+  assert.match(slice, /model_selection_unavailable/,
+    'the resolution failure must be distinguished from transport failures');
+  assert.match(slice, /state\.effectiveModelConfig = null;/,
+    'an unavailable model selection must clear the stale snapshot instead of pinning the deleted model');
+  assert.match(slice, /if \(String\(error && error\.message \|\| error\)\.includes\('model_selection_unavailable'\)\) \{\n\s*state\.effectiveModelConfig = null;\n\s*notify\(\);\n\s*\}\n\s*return false;/,
+    'the unavailable branch clears and notifies; all other failures keep the snapshot untouched');
+}
