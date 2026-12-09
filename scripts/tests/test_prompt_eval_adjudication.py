@@ -2,6 +2,7 @@
 
 import importlib.util
 from pathlib import Path
+import tempfile
 import unittest
 
 
@@ -184,16 +185,11 @@ class TranscriptAdjudicationTests(unittest.TestCase):
         self.assertTrue(adjudication.apply([row], [annotation])[0]["passed"])
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class ReceiptReadNamingTests(unittest.TestCase):
     """round-7 评审 M-2：裁决入口的裸 read_text/json.loads 对坏字节与坏行
     都点名路径（与 summarize/audit 收口同口径）。"""
 
     def test_undecodable_receipt_names_path(self):
-        import tempfile
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "results.jsonl"
             path.write_bytes(b'{"ok": 1}\n\xff raw tail\n')
@@ -201,17 +197,33 @@ class ReceiptReadNamingTests(unittest.TestCase):
                 adjudication.read_jsonl_named(path)
 
     def test_corrupt_line_names_file_and_line(self):
-        import tempfile
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "results.jsonl"
-            path.write_text('{"ok": 1}\n{oops\n', encoding="utf-8")
+            good = '{"model_id": "m", "variant": "v", "repetition": 0, "scenario": "s", "turn": 0}'
+            path.write_text(good + "\n{oops\n", encoding="utf-8")
             with self.assertRaisesRegex(ValueError, r"results\.jsonl:2: unreadable line"):
                 adjudication.read_jsonl_named(path)
 
     def test_annotations_get_the_same_naming(self):
-        import tempfile
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "annotations.jsonl"
             path.write_bytes(b"\xff{oops\n")
             with self.assertRaisesRegex(ValueError, r"annotations\.jsonl: undecodable receipts"):
                 adjudication.read_jsonl_named(path)
+
+    def test_missing_key_field_names_file_and_line(self):
+        # round-8 评审 minor：JSON 合法但缺 KEY_FIELD 的回执行原先要到 apply
+        # 的 key(row) 才裸 KeyError 出局且不带路径。读取端按
+        # {path}:{number}: receipt row missing field 口径点名（与 summarize
+        # 同收口）。
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "results.jsonl"
+            good = '{"model_id": "m", "variant": "v", "repetition": 0, "scenario": "s", "turn": 0}'
+            bad = '{"model_id": "m", "variant": "v", "scenario": "s", "turn": 0}'
+            path.write_text(good + "\n" + bad + "\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, r"results\.jsonl:2: receipt row missing field 'repetition'"):
+                adjudication.read_jsonl_named(path)
+
+
+if __name__ == "__main__":
+    unittest.main()
