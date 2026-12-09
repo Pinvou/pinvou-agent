@@ -23,7 +23,11 @@ HOST_SPAWN_ENV = {"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sb
 
 
 def run_isolated(argv, **kwargs):
-    """以净化后的最小宿主环境运行 bwrap（沙箱内 env 由 --setenv 全量提供）。"""
+    """以净化后的最小宿主环境运行 bwrap（沙箱内 env 由 --setenv 全量提供）。
+
+    调用方传入的 ``env`` 会被这份最小环境整体覆盖而非合并（round-7 评审
+    nit）：沙箱内进程环境只由 ``--setenv`` 提供，宿主侧自定义 env 没有
+    消费者——需要透传时经显式参数走，不要依赖 kwargs["env"]。"""
     kwargs["env"] = HOST_SPAWN_ENV
     return subprocess.run(argv, **kwargs)
 

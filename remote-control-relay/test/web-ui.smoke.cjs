@@ -144,6 +144,19 @@ const LOCAL_MODEL = {
   preset: 'local_vllm',
   model: 'webui-smoke-local',
   base_url: 'http://127.0.0.1:8000/v1',
+  // Always-serialized SavedModel tail + ModelListItem wrappers (round-7
+  // review m): the list_models row on the live wire always carries these,
+  // so the stub row carries them at their live values instead of leaning
+  // on undefined-reads-falsey. image_capability_override is the enum
+  // default (Pinvou, snake_case); credential_state 'missing' is
+  // CredentialState::Missing; readonly/system are constant false in the
+  // From<SavedModel> impl; kind: Option is skipped when None and omitted
+  // here on that same rule.
+  image_capability_override: 'pinvou',
+  credential_state: 'missing',
+  has_secret: false,
+  readonly: false,
+  system: false,
 };
 
 function minimalRpcResult(command, args = {}) {
