@@ -179,10 +179,6 @@ class TurnAccountingTests(unittest.TestCase):
                 self.assertEqual(result["passed"], trace and notes)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class ReadPathNamingTests(unittest.TestCase):
     """round-6 评审 m-4 族：audit 侧裸读取失败必须点名路径/行号，
     与 manifest 读取端的既有口径一致；目录与坏行不得以裸异常出局。"""
@@ -270,3 +266,20 @@ class ReceiptReadNamingTests(unittest.TestCase):
             (root / "manifest.json").write_text(json.dumps({"scenarios": ["artifact"]}), encoding="utf-8")
             with self.assertRaisesRegex(ValueError, r"manifest\.json: run manifest missing model_ids"):
                 audit.audit(root)
+
+    def test_model_id_absent_from_manifest_names_receipt_file(self):
+        # round-8 评审 minor：model_id 不在 manifest 时 models.index 裸
+        # ValueError（'ghost' is not in list）不带路径，多目录审计无从定位。
+        # 点名回执文件与行号。
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            row = self._receipt_row()
+            row["model_id"] = "ghost"
+            (root / "results.jsonl").write_text(json.dumps(row) + "\n", encoding="utf-8")
+            (root / "manifest.json").write_text(json.dumps({"model_ids": ["m1"]}), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, r"results\.jsonl:1: receipt row model_id 'ghost'"):
+                audit.audit(root)
+
+
+if __name__ == "__main__":
+    unittest.main()
