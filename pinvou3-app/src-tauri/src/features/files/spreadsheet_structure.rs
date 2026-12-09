@@ -15,9 +15,11 @@ const MAX_MERGED_RANGES: usize = 1_024;
 const MAX_XML_ENTRY_BYTES: u64 = 32 * 1024 * 1024;
 
 /// 上限单个工作表公式格张成面积。calamine 的 `worksheet_formula` 会按公式格
-/// `r` 属性极值把 `Range<String>` 物化成稠密网格（`Range::from_sparse`），
-/// 恶意文件两个对角公式格即可触发 PB 级单次分配并 abort 宿主进程，必须在
-/// 调用前按内容预扫跨度。
+/// 位置把 `Range<String>` 物化成稠密网格（`Range::from_sparse`）：0.39 对
+/// 越过 1e8 格的跨度返回干净错误，但在上限以内会按极值做一次
+/// `vec![String::default(); len]` 分配（本守卫的 4M 格约 96 MB，calamine
+/// 自身最坏可达 ~2.4 GB，内存受限主机仍可被 OOM 杀死）。必须在调用前按
+/// 内容预扫跨度，把物化上限压回本仓库的策略值。
 pub(super) const MAX_FORMULA_SPAN_CELLS: u64 = 4 * 1024 * 1024;
 
 #[derive(Debug, Default)]
@@ -124,12 +126,15 @@ pub(super) fn xlsx_structure_annotations(bytes: &[u8]) -> Result<Option<String>,
 /// legitimately ingested `.xls`/`.ods` file.
 #[derive(Debug)]
 pub(super) enum FormulaSpanLimits {
-    /// The bytes cannot reach the Xlsx reader at all: not a zip container
-    /// (OLE2 `.xls`), or a zip with no resolvable root officeDocument (an
-    /// `.ods` package keeps its manifest under `META-INF/`). calamine's
-    /// `Xlsx::new` fails on exactly the same inputs (read_package_relationships
-    /// requires root `_rels/.rels` → officeDocument), so `worksheet_formula`
-    /// can only run on the bounded readers.
+    /// The bytes cannot reach any dense formula reader: not a zip container
+    /// (OLE2 `.xls`), or a zip with no resolvable root officeDocument and no
+    /// `xl/workbook.bin` (an `.ods` package keeps its manifest under
+    /// `META-INF/`). calamine's auto-detection tries Xls → Xlsx → Xlsb →
+    /// Ods; `Xlsx::new` fails on the same no-root-rels inputs, but the chain
+    /// then reaches `Xlsb`, which opens a zip from the hardcoded
+    /// `xl/workbook.bin` and never consults the root relationships — a dense
+    /// reader that must stay guarded (see the `xl/workbook.bin` check in
+    /// [`xlsx_formula_span_limits`]).
     NotApplicable,
     /// An OOXML package. `Some` carries the per-sheet spans; `None` means
     /// the guard could not run at all (a >`MAX_XML_ENTRY_BYTES` entry, a
@@ -159,8 +164,16 @@ pub(super) fn xlsx_formula_span_limits(bytes: &[u8]) -> FormulaSpanLimits {
         );
     }
     let Ok((base, name)) = workbook_location(&mut archive, &paths) else {
-        // No root officeDocument: `Xlsx::new` fails the same way, leaving
-        // only the bounded readers in calamine's detection chain.
+        // No root officeDocument: `Xlsx::new` fails the same way — but the
+        // detection chain continues to `Xlsb`, a dense reader that opens a
+        // zip from the hardcoded `xl/workbook.bin` and never consults the
+        // root relationships. A package carrying that entry is therefore
+        // Xlsb-shaped: unknown span, fail closed. Genuine ODS packages
+        // (content.xml + `META-INF/manifest.xml`, no `xl/workbook.bin`) and
+        // OLE2 containers keep the exemption.
+        if paths.contains_key("xl/workbook.bin") {
+            return FormulaSpanLimits::Limits(None);
+        }
         return FormulaSpanLimits::NotApplicable;
     };
     let Some(workbook) = read_formula_zip_text(&mut archive, &paths, &format!("{base}{name}"))
@@ -337,31 +350,55 @@ fn office_document_target(element: &BytesStart<'_>) -> Result<Option<String>, St
     }
 }
 
-/// 工作表内公式格的跨度 `(rows, cols)`，取自带 `r` 属性且含 `<f>` 子元素的
-/// 单元格极值。无 `r` 属性的单元格在 calamine 中按顺序递推定位，跨度受 XML
-/// 条目体积约束，无需纳入守卫。
+/// 工作表内公式格的跨度 `(rows, cols)`。定位完全镜像 calamine
+/// `XlsxCellReader::next_formula` 的递推（cells_reader.rs）：`<row r="…">`
+/// 设定运行行号（列号不变），`</row>` 将运行行号 +1 并清零列号；带 `r`
+/// 属性的 `<c>` 设定自身坐标并把运行列号拨到该列，无 `r` 属性的 `<c>` 落在
+/// （运行行号, 运行列号）；每个 `<c>` 结束后运行列号 +1。因此单个
+/// `<row r="1048576">` 属性即可把后续所有无 `r` 属性的公式格搬到极远处——
+/// 无 `r` 单元格同样受攻击者控制，必须纳入跨度，"跨度受 XML 条目体积约束"
+/// 的旧论断只对显式 `r` 单元格成立。解析失败的行/列引用在 calamine 中会让
+/// 整张表的公式读取报错（不产出任何公式），守卫侧按保守方向忽略该单元格。
 /// `None` = the span could not be computed (the XML does not parse): the
 /// sheet stays unknown-span and blocked. The reader mirrors calamine's own
-/// `xml_reader` config (`check_end_names = false`) so the guard walks the
-/// same document the reader walks — with end-tag checking left on, a
-/// mismatched end tag placed before distant formula cells would abort the
-/// guard's walk early with a tiny partial span while the reader continued
-/// to the attacker-shaped cells.
+/// `xml_reader` config (`check_end_names = false`,
+/// `expand_empty_elements = true`) so the guard walks the same document the
+/// reader walks — with end-tag checking left on, a mismatched end tag
+/// placed before distant formula cells would abort the guard's walk early
+/// with a tiny partial span while the reader continued to the
+/// attacker-shaped cells, and with empty-element expansion left off a
+/// self-closing `<c/>` would shift the reader's running column without
+/// moving the guard's.
 fn formula_cell_span(xml: &str) -> Option<(u64, u64)> {
     let mut reader = Reader::from_str(xml);
     let config = reader.config_mut();
     config.trim_text(true);
     config.check_end_names = false;
+    config.expand_empty_elements = true;
     let mut max_row = 0u64;
     let mut max_col = 0u64;
+    let mut running_row = 0u64;
+    let mut running_col = 0u64;
     let mut current_cell: Option<(u64, u64)> = None;
     let mut formula_cell: Option<(u64, u64)> = None;
     loop {
         match reader.read_event() {
             Ok(Event::Start(element)) => match element.local_name().as_ref() {
+                "row" => {
+                    if let Some(row) = attr(&element, "r").and_then(|value| value.parse().ok()) {
+                        running_row = row;
+                    }
+                }
                 "c" => {
-                    current_cell =
-                        attr(&element, "r").and_then(|reference| parse_cell_reference(&reference));
+                    current_cell = match attr(&element, "r")
+                        .and_then(|reference| parse_cell_reference(&reference))
+                    {
+                        Some((row, col)) => {
+                            running_col = col;
+                            Some((row, col))
+                        }
+                        None => Some((running_row, running_col)),
+                    };
                 }
                 "f" => formula_cell = current_cell,
                 _ => {}
@@ -369,13 +406,26 @@ fn formula_cell_span(xml: &str) -> Option<(u64, u64)> {
             Ok(Event::Empty(element)) if element.local_name().as_ref() == "f" => {
                 formula_cell = current_cell;
             }
-            Ok(Event::End(element)) if element.local_name().as_ref() == "c" => {
-                if let Some((row, col)) = formula_cell.take() {
-                    max_row = max_row.max(row);
-                    max_col = max_col.max(col);
+            Ok(Event::End(element)) => match element.local_name().as_ref() {
+                "c" => {
+                    if let Some((row, col)) = formula_cell.take() {
+                        max_row = max_row.max(row);
+                        max_col = max_col.max(col);
+                    }
+                    // calamine advances the running column once per cell
+                    // (explicit-r and r-less alike — next_formula's
+                    // `self.col_index += 1` runs on the shared cell path).
+                    running_col += 1;
+                    current_cell = None;
                 }
-                current_cell = None;
-            }
+                "row" => {
+                    // `</row>`: calamine bumps the running row and resets
+                    // the running column (the End(row) arm).
+                    running_row += 1;
+                    running_col = 0;
+                }
+                _ => {}
+            },
             Ok(Event::Eof) => break,
             // Parse failure = unknown span, not a partial span: returning
             // the rows counted so far would unlock a sheet whose real
@@ -445,6 +495,21 @@ fn attr(element: &BytesStart<'_>, key: &str) -> Option<String> {
                 .ok()
                 .map(|value| value.into_owned())
         })
+}
+
+/// Last attribute with `key`'s local name wins — the mirror of calamine's
+/// raw-attribute overwrite loops (e.g. `read_workbook`'s `rel_id`), where a
+/// later same-local-name attribute replaces an earlier one.
+fn attr_last(element: &BytesStart<'_>, key: &str) -> Option<String> {
+    let mut found = None;
+    for attribute in element.attributes().with_checks(false).flatten() {
+        if attribute.key.local_name().as_ref() == key {
+            if let Ok(value) = attribute.normalized_value(XmlVersion::Implicit1_0) {
+                found = Some(value.into_owned());
+            }
+        }
+    }
+    found
 }
 
 fn color(element: &BytesStart<'_>) -> Option<String> {
@@ -579,7 +644,14 @@ fn parse_sheets(xml: &str) -> Result<Vec<(String, String)>, String> {
             Ok(Event::Start(element) | Event::Empty(element))
                 if element.local_name().as_ref() == "sheet" =>
             {
-                if let (Some(name), Some(id)) = (attr(&element, "name"), attr(&element, "id")) {
+                // calamine's read_workbook overwrites `rel_id` while looping
+                // the raw attributes, so the LAST attribute whose local name
+                // is `id` wins; the guard must mirror that (a
+                // `<sheet name="A" id="rIdSmall" r:id="rIdHuge"/>` element is
+                // valid XML, and resolving rIdSmall while the reader opens
+                // rIdHuge would pin the wrong sheet's span).
+                if let (Some(name), Some(id)) = (attr(&element, "name"), attr_last(&element, "id"))
+                {
                     sheets.push((name, id));
                 }
             }
@@ -1258,6 +1330,91 @@ mod tests {
         ));
     }
 
+    /// 无 `r` 属性的公式格必须按 calamine 的运行位置递推定位：单个
+    /// `<row r="…">` 属性即可把后续所有无 `r` 单元格搬到极远行，旧口径
+    /// （只看显式 `r` 极值）会把真实跨度低估成 (1, 95) 并放行稠密物化。
+    #[test]
+    fn r_less_formula_cells_follow_the_reader_position_recurrence() {
+        // Recurrence basics: an explicit `r` sets the running column, every
+        // cell-end advances it once, an r-less cell sits at (running row,
+        // running column), and `</row>` bumps the row and resets the column.
+        let basics = "<worksheet><sheetData>\
+            <row r=\"2\"><c r=\"A1\"><f>1</f></c><c><f>1</f></c></row>\
+            <row><c><f>1</f></c></row>\
+            </sheetData></worksheet>";
+        // A1=(0,0) sets running col 0 → advance to 1; r-less cell at (2,1);
+        // `</row>` → row 3, col 0; next r-less cell at (3,0). The explicit-r
+        // max is (0,0) but the recurrence places the last cell at (3,0).
+        assert_eq!(formula_cell_span(basics), Some((4, 2)));
+
+        // Self-closing cells also advance the running column (the reader
+        // config expands empty elements), so a run of `<c/>` placeholders
+        // shifts every later r-less formula cell.
+        let placeholders = "<worksheet><sheetData>\
+            <row><c r=\"A1\"/><c/><c/><c><f>1</f></c></row>\
+            </sheetData></worksheet>";
+        // A1 sets col 0 → advance 1; two bare `<c/>` advance to 3; the
+        // formula cell sits at (0,3) → span (1, 4).
+        assert_eq!(formula_cell_span(placeholders), Some((1, 4)));
+
+        // The attack shape: one cheap `<row r="1048576">` attribute moves
+        // 95 r-less formula cells to row 1048576 — well under calamine's
+        // own 1e8-cell ceiling but far past this guard's 4M-cell policy.
+        // The old explicit-r-only span saw (1, 1) and allowed the sheet.
+        let mut attack = String::from(
+            "<worksheet><sheetData><row r=\"1\"><c r=\"A1\"><f>1</f></c></row>\
+             <row r=\"1048576\">",
+        );
+        for _ in 0..95 {
+            attack.push_str("<c><f>1</f></c>");
+        }
+        attack.push_str("</row></sheetData></worksheet>");
+        let (rows, cols) = formula_cell_span(&attack).expect("attack sheet XML must parse");
+        assert_eq!((rows, cols), (1048577, 95));
+        assert!(rows.saturating_mul(cols) > MAX_FORMULA_SPAN_CELLS);
+
+        // Through the real fixture path the sheet is recorded with the
+        // mirrored span and blocked by the policy limit.
+        let workbook_xml = r#"<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheets><sheet name="Attack" sheetId="1" r:id="rId1" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"/></sheets></workbook>"#;
+        let attack_fixture = xlsx_fixture(&[
+            ("[Content_Types].xml", TEST_CONTENT_TYPES),
+            (
+                "_rels/.rels",
+                r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#,
+            ),
+            ("xl/workbook.xml", workbook_xml),
+            (
+                "xl/_rels/workbook.xml.rels",
+                r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#,
+            ),
+            ("xl/worksheets/sheet1.xml", &attack),
+        ]);
+        let limits = xlsx_formula_span_limits(&attack_fixture);
+        let FormulaSpanLimits::Limits(Some(map)) = &limits else {
+            panic!("OOXML fixture must produce a span map");
+        };
+        assert_eq!(map.get("Attack"), Some(&(1048577, 95)));
+        assert!(!formula_extraction_allowed(&limits, "Attack"));
+    }
+
+    /// `<sheet>` 的关系 id 采用 calamine 的"最后一个同名属性获胜"口径：
+    /// `<sheet name="A" id="rIdSmall" r:id="rIdHuge"/>` 是合法 XML，
+    /// 守卫若取首个 id 会给 rIdHuge 指向的大表钉上 rIdSmall 的小跨度。
+    #[test]
+    fn duplicate_sheet_id_attributes_take_the_last_one() {
+        let xml = "<workbook><sheet name=\"A\" id=\"rIdSmall\" r:id=\"rIdHuge\"/></workbook>";
+        assert_eq!(
+            parse_sheets(xml),
+            Ok(vec![("A".to_string(), "rIdHuge".to_string())])
+        );
+        // Reversed order mirrors the same rule.
+        let reversed = "<workbook><sheet name=\"A\" r:id=\"rIdHuge\" id=\"rIdSmall\"/></workbook>";
+        assert_eq!(
+            parse_sheets(reversed),
+            Ok(vec![("A".to_string(), "rIdSmall".to_string())])
+        );
+    }
+
     /// 适用性判定：非 zip 字节（OLE2 `.xls`）与含 `content.xml`、无根
     /// officeDocument 的 zip（`.ods` 形态）都必须落到 `NotApplicable`，
     /// 公式注释照常提取；而带合法根 `_rels/.rels` 的包即使 workbook 条目
@@ -1282,6 +1439,22 @@ mod tests {
             FormulaSpanLimits::NotApplicable
         ));
 
+        // Xlsb shape: a zip whose only workbook entry is the hardcoded
+        // `xl/workbook.bin` and which carries no root `_rels/.rels`.
+        // `Xlsx::new` fails exactly like the ODS shape, but calamine's
+        // detection chain continues into `Xlsb` — a dense reader that never
+        // consults the root relationships — so the guard must fail closed
+        // instead of exempting.
+        let xlsb = xlsx_fixture(&[("xl/workbook.bin", "not-a-real-biff12-payload")]);
+        assert!(matches!(
+            xlsx_formula_span_limits(&xlsb),
+            FormulaSpanLimits::Limits(None)
+        ));
+        assert!(!formula_extraction_allowed(
+            &xlsx_formula_span_limits(&xlsb),
+            "any sheet"
+        ));
+
         // OOXML shape with a missing workbook entry: root rels resolve, so
         // the dense Xlsx path is reachable — whole-map failure blocks all.
         let broken = xlsx_fixture(&[
@@ -1301,9 +1474,11 @@ mod tests {
         ));
     }
 
-    /// 守卫读表必须镜像 calamine 的 `xml_reader` 配置（`check_end_names =
-    /// false`）：错配的结束标签不能让守卫提前中止、用残缺跨度放行远端
-    /// 公式格；无法解析的工作表 XML 一律视为未知跨度拦截。
+    /// 错配的结束标签（远端公式格之前的尾部残缺）：calamine 的读取配置
+    /// 关闭了 `check_end_names`，守卫必须镜像同一配置，并把任何解析失败
+    /// 落为未知跨度（`None`，整表拦截），而不是带着残缺的部分跨度放行。
+    /// 本 fixture 钉住的是"解析失败 → 未知跨度"这一 fail-closed 方向；
+    /// 守卫整体的存在性由单元测试（span map / fail-closed 表）钉住。
     #[test]
     fn mismatched_end_tag_does_not_bypass_span_guard() {
         // Huge-span sheet whose XML carries a mismatched end tag before the

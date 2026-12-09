@@ -430,8 +430,9 @@ mod tests {
 
     #[test]
     fn distant_formula_span_sheet_keeps_values_without_formulas() {
-        // 若跨度守卫被移除，calamine 会对该 fixture 触发数百 GB 级稠密分配并
-        // abort 整个测试进程（红=进程崩溃），而非普通断言失败。
+        // 守卫缺席时，calamine 0.39 会按该 fixture 的极值跨度做一次约
+        // 2.4 GB 的稠密分配（越过其 1e8 格上限则为干净错误）；守卫在场时
+        // 超限公式的注记按策略整段跳过——本测试断言值路径不受影响。
         let bytes = super::super::spreadsheet_structure::distant_formula_fixture();
         let txt = spreadsheet_text_from_bytes(&bytes, true).expect("ingest 应安全完成");
         assert!(txt.contains("## 工作表：Map"), "值路径不受守卫影响");
