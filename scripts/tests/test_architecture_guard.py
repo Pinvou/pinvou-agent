@@ -434,6 +434,37 @@ class ArchitectureGuardUnitTests(unittest.TestCase):
             ),
         )
 
+    def test_partial_rule_removal_fails_with_the_designed_message(self):
+        # round-9 评审：只删登记表条目、留写出场点的部分删除原先在扫描期
+        # 裸 KeyError 出局——compare() 的「未经退役删除检测规则」命名消息
+        # 永远轮不到出现。写出场点统一经 _rule() 取计数器：登记缺失即以此
+        # 命名 ValueError 失败（守卫缺席时本钉收到 KeyError，红）。
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            rust_root = root / "pinvou3-app/src-tauri/src"
+            alpha = rust_root / "features/alpha/mod.rs"
+            alpha.parent.mkdir(parents=True)
+            (rust_root / "lib.rs").write_text(
+                '#[path = "features/alpha/mod.rs"]\nmod feature_alpha;\n',
+                encoding="utf-8",
+            )
+            alpha.write_text("use crate::features as domains; use domains::*;\n",
+                             encoding="utf-8")
+            # 对照腿：登记完好时计数器照常出数。
+            rules, _ = self.guard.scan_rust(root)
+            self.assertGreaterEqual(
+                rules["rust_crate_root_glob_imports"][
+                    "pinvou3-app/src-tauri/src/features/alpha/mod.rs"], 1)
+            reduced = tuple(name for name in self.guard.RUST_RULE_KEYS
+                            if name != "rust_crate_root_glob_imports")
+            with patch.object(self.guard, "RUST_RULE_KEYS", reduced):
+                with self.assertRaisesRegex(
+                    ValueError,
+                    r"detection rule removed from the scanner without "
+                    r"retirement: rust_crate_root_glob_imports",
+                ):
+                    self.guard.scan_rust(root)
+
     def test_rust_scanner_finds_upward_dependency_cycle_and_platform_leaks(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
@@ -524,7 +555,7 @@ class ArchitectureGuardUnitTests(unittest.TestCase):
         # round-7 review m-1: the census anchors this rule's KEY, not its
         # detector body, and the rule was the only one with no
         # violation-firing test — no baseline debt exists on either branch,
-        # so deleting the pinjou-cli/crates scan loop left the census green,
+        # so deleting the pinvou-cli/crates scan loop left the census green,
         # plain compare green, and the ratchet green while all future real
         # violations became permanently invisible. Plant the violation
         # shapes the three patterns exist for and assert the counter fires.
@@ -550,11 +581,11 @@ class ArchitectureGuardUnitTests(unittest.TestCase):
             self.assertEqual(
                 2, counter["pinvou-cli/crates/cli/src/main.rs"],
                 "the CLI detector must count qualified tauri/deepseek_tui "
-                "references in pinjou-cli/crates and ignore comments",
+                "references in pinvou-cli/crates and ignore comments",
             )
             self.assertEqual(
                 2, sum(counter.values()),
-                "only the pinjou-cli/crates file counts; the out-of-tree "
+                "only the pinvou-cli/crates file counts; the out-of-tree "
                 "reference must not",
             )
 
