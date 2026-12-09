@@ -82,11 +82,10 @@ test('Linux dev stages an explicit user-owned host resource without weakening pa
   });
   assert.match(buildScript, /prepareKnowledgeHost\(\{ development: true \}\)/u);
   assert.match(buildScript, /additionalConfigs\.push\(developmentHost\.configSpec\)/u);
-  // The marker injection must stay a function replacer. (`$VAR` sequences in
-  // the searched source are never interpreted — only `$`-sequences in the
-  // REPLACEMENT literal are — so the point is future-proofing: a function
-  // replacer stays verbatim even if a future literal picks up `$`-sequences
-  // that a string replacer would expand as replacement patterns.)
+  // The marker injection must stay a function replacer: the helper is a
+  // shell script dense with `"$VAR"` sequences, and a string replacer would
+  // reinterpret any `$`-sequence a future literal picks up as a replacement
+  // pattern instead of inserting it verbatim.
   assert.match(
     knowledgeHostBuildScript,
     /source\.replace\(DEVELOPMENT_MARKER,\s*\(\) => 'DEVELOPMENT_RESOURCE=1'\)/u,
