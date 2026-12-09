@@ -151,9 +151,17 @@ def acquire_output_lock(output):
         raise RuntimeError(
             f"{lock} kept changing under acquisition; refusing to join a "
             "possible double-hold")
-    os.ftruncate(fd, 0)
-    os.write(fd, f"{os.getpid()}:{int(time.time())}\n".encode("utf-8"))
+    # 先登记后写签名（round-9 评审，与无 fcntl 分支同口径）：写失败
+    # （ENOSPC/EIO）时走 release 路径解锁并关闭 fd。原先先写后登记，
+    # os.write 一败既泄漏 fd，又让本进程的 flock 存活到进程退出——
+    # 进程内后续 acquire 全部被自己拒绝。
     _HELD_LOCKS[lock] = fd
+    try:
+        os.ftruncate(fd, 0)
+        os.write(fd, f"{os.getpid()}:{int(time.time())}\n".encode("utf-8"))
+    except OSError:
+        release_output_lock(lock)
+        raise
     return lock
 
 

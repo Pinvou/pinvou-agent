@@ -409,6 +409,66 @@ class OutputLockTests(unittest.TestCase):
             self.assertIn(str(os.getpid()), lock.read_text())
             suite.release_output_lock(acquired)
 
+    def test_fcntl_write_failure_releases_the_lock_via_release_path(self):
+        # round-9 评审：fcntl 分支原先先写后登记，os.write 一败（ENOSPC/
+        # EIO）异常直穿——fd 泄漏、flock 存活到进程退出，进程内后续
+        # acquire 全部被自己拒绝（PROBE-C 形状）。修复后写失败必须走
+        # release 路径：登记回滚、fd 关闭、内核锁释放。判别性断言是
+        # 同进程立刻重新拿锁——守卫缺席时第二次 acquire 红。
+        import fcntl
+
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "out"
+            output.mkdir()
+            lock = output / "run.lock"
+            real_write = os.write
+            failed = {"done": False}
+
+            def failing_write(fd, data):
+                if not failed["done"]:
+                    failed["done"] = True
+                    raise OSError(28, "No space left on device")
+                return real_write(fd, data)
+
+            with patch.object(suite.os, "write", failing_write):
+                with self.assertRaisesRegex(OSError, "No space left on device"):
+                    suite.acquire_output_lock(output)
+            self.assertNotIn(lock, suite._HELD_LOCKS,
+                             "failed write must not leave the lock registered")
+            reacquired = suite.acquire_output_lock(output)
+            self.assertIn(lock, suite._HELD_LOCKS)
+            suite.release_output_lock(reacquired)
+
+    def test_no_fcntl_write_failure_routes_through_release(self):
+        # round-8 评审（024dfa0527）的回归钉：无 fcntl 分支先登记后写，
+        # 写失败走 release——关闭 fd 并移除残锁（O_EXCL 协议下所有权就是
+        # 路径本身，残锁会让顺序的下一次运行被拒绝）。回退到「先写后登记
+        # 且不路由 release」的旧形状时，残锁断言红。
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "out"
+            output.mkdir()
+            lock = output / "run.lock"
+            real_write = os.write
+            failed = {"done": False}
+
+            def failing_write(fd, data):
+                if not failed["done"]:
+                    failed["done"] = True
+                    raise OSError(28, "No space left on device")
+                return real_write(fd, data)
+
+            with patch.object(suite, "fcntl", None, create=True), \
+                    patch.object(suite.os, "write", failing_write):
+                with self.assertRaisesRegex(OSError, "No space left on device"):
+                    suite.acquire_output_lock(output)
+            self.assertFalse(lock.exists(),
+                             "failed no-fcntl write must remove the stranded lock")
+            self.assertNotIn(lock, suite._HELD_LOCKS)
+            with patch.object(suite, "fcntl", None, create=True):
+                reacquired = suite.acquire_output_lock(output)
+                suite.release_output_lock(reacquired)
+                self.assertFalse(lock.exists())
+
 
 class CheckCodeZeroTests(unittest.TestCase):
     def test_zero_test_runs_are_not_a_pass(self):
