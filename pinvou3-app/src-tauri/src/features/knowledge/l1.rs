@@ -402,37 +402,38 @@ impl L1Store {
         rows.collect()
     }
 
-    /// publish 枚举专用 keyset 页（limits-audit review P2）：游标 = 上一页
-    /// 末行的 `(name, id)`，谓词按排序键的值比较（`d.name > ?2 OR (d.name =
-    /// ?2 AND d.id > ?3)`），与 [`Self::list_documents`] 的 `ORDER BY d.name,
-    /// d.id` 全序同一口径。已读行被并发删除（`kb_remove_document` / 整集删除
-    /// / CLI 删除通道）不会移动未读行的键位，位置 OFFSET 跨独立快照的漏行
-    /// 形态（读缝）在此不存在；并发新增与快照语义同级，两种分页都不保证。
-    /// 展示表继续用 [`Self::list_documents`]（OFFSET），本方法只服务 publish
-    /// 的全量枚举路径。`limit: 0` 沿用同一 clamp 政策（隐式 500 行页）。
-    pub fn list_documents_after(
+    /// publish 全量枚举专用单查询快照（limits-audit review P2）：整个枚举 =
+    /// 一次 SELECT，在 `self.conn.lock()` 保护下执行，对库自身的全部写方
+    /// （导入 / 删除通道同进程经同一互斥串行）天然构成一致快照。此前的
+    /// keyset 分页修好了位置 OFFSET 的读缝漏行，但每页仍是独立快照——页间
+    /// 「删一加一」的成员漂移（队列保留已删源、混入或遗漏其替换行）仍以
+    /// 「计数对、成员错」的形态穿过短页完整性证明；单查询语义下该形态在
+    /// 构造上不存在。展示表继续用 [`Self::list_documents`]（OFFSET），本
+    /// 方法只服务 publish 的全量枚举路径。
+    ///
+    /// `cap` 是硬上界（runaway guard）：结果行数超过 `cap` 时 `capped=true`
+    /// 并截断为 `(name, id)` 全序的前 `cap` 行（确定性前缀），由调用方如实
+    /// 报告不完整，绝不按「完整」准备发布。LIMIT 以 clamp 构造（与
+    /// [`Self::list_documents`] 同一 cast 政策：usize→i64 裸转换会在
+    /// `cap+1` 溢出时回绕成负数，SQLite 读作无界，整表物化）。
+    pub fn list_documents_snapshot(
         &self,
         collection_id: i64,
-        limit: usize,
-        after_name: &str,
-        after_id: i64,
-    ) -> rusqlite::Result<Vec<Document>> {
+        cap: usize,
+    ) -> rusqlite::Result<(Vec<Document>, bool)> {
         let c = self.conn.lock();
-        let lim = if limit == 0 {
-            500
-        } else {
-            limit.min(crate::features::knowledge::store::SEARCH_LIMIT_CAP)
-        } as i64;
+        let lim = i64::try_from(cap.saturating_add(1)).unwrap_or(i64::MAX);
         let sql = "SELECT d.id,d.collection_id,c.name,d.path,d.name,d.ext,d.size,d.mtime,d.parse_status,d.n_chunks \
                    FROM documents d JOIN collections c ON c.id=d.collection_id \
-                   WHERE d.collection_id=?1 AND (d.name > ?2 OR (d.name = ?2 AND d.id > ?3)) \
-                   ORDER BY d.name, d.id LIMIT ?4";
+                   WHERE d.collection_id=?1 \
+                   ORDER BY d.name, d.id LIMIT ?2";
         let mut stmt = c.prepare(sql)?;
-        let rows = stmt.query_map(
-            params![collection_id, after_name, after_id, lim],
-            Self::document_from_row,
-        )?;
-        rows.collect()
+        let mut rows: Vec<Document> = stmt
+            .query_map(params![collection_id, lim], Self::document_from_row)?
+            .collect::<rusqlite::Result<_>>()?;
+        let capped = rows.len() > cap;
+        rows.truncate(cap);
+        Ok((rows, capped))
     }
 
     /// 按 id 读取当前知识集内的一份文档。`collection_id` 是权限边界：即使调用方猜到
@@ -1320,146 +1321,116 @@ mod tests {
         );
     }
 
-    /// publish 枚举的 keyset 页（limits-audit review P2）：页间并发删行（CLI
-    /// 删除通道是现实威胁模型）不得漏掉任何未读行——游标按 (name, id) 排序
-    /// 键推进，已读行被删不动未读行的键位；位置 OFFSET 的读缝漏行形态在此
-    /// 不存在。对照组在独立 fixture 上以同一删除时机复现 OFFSET 的「计数
-    /// 对、成员错」。同时钉住 cursor 页不含任何已读键。
+    /// publish 全量枚举的单查询快照（limits-audit review P2）：一次 SELECT
+    /// 返回 (name, id) 全序下的完整成员——快照一致性由「单条语句 + conn
+    /// 互斥」在构造上成立，页间删一加一的成员漂移（keyset 分页的残留形态）
+    /// 无从发生。cap 溢出必须截断为确定性前缀并如实置 capped=true；恰好
+    /// cap 行不得误报 capped；空集如实返回空且 capped=false。
     #[test]
-    fn list_documents_after_enumeration_survives_concurrent_deletion() {
+    fn list_documents_snapshot_is_one_ordered_bounded_read() {
         let l1 = mem();
-        let page_size = 10usize;
         // 26 行：doc-00..doc-25（零填充，字典序 == 数值序），id 随插入递增。
-        let seed = |cid: i64| -> Vec<i64> {
-            (0..26usize)
-                .map(|i| {
-                    l1.upsert_document(
-                        cid,
-                        &format!("/tmp/doc-{i:02}.md"),
-                        &format!("doc-{i:02}.md"),
-                        Some("md"),
-                        10,
-                        0,
-                    )
-                    .unwrap()
-                })
-                .collect()
-        };
-
-        // ── keyset 场景 ──
-        let cid = l1.create_collection("publish-keyset", None, None).unwrap();
-        let ids = seed(cid);
-        // 首页：空游标（"" / 0）= 无 keyset 谓词，等价于 OFFSET 0 的第一页。
-        let page0 = l1.list_documents_after(cid, page_size, "", 0).unwrap();
-        assert_eq!(page0.len(), page_size);
-        assert_eq!(page0[0].name, "doc-00.md");
-        let last = page0.last().unwrap();
-        let cursor = (last.name.clone(), last.id);
-        assert_eq!(cursor.0, "doc-09.md");
-
-        // 并发删一个已读行（首页内的 doc-00，现实通道：kb_remove_document /
-        // CLI 删除）。下一次 SELECT 是独立快照，能看到新状态。
-        let deleted_id = ids[0];
-        assert!(l1.remove_document(deleted_id).unwrap());
-
-        // 游标页：不含任何已读键（(name, id) 全序严格大于游标）。
-        let page1 = l1
-            .list_documents_after(cid, page_size, &cursor.0, cursor.1)
+        let cid = l1
+            .create_collection("publish-snapshot", None, None)
             .unwrap();
-        assert_eq!(page1.len(), page_size);
+        let ids: Vec<i64> = (0..26usize)
+            .map(|i| {
+                l1.upsert_document(
+                    cid,
+                    &format!("/tmp/doc-{i:02}.md"),
+                    &format!("doc-{i:02}.md"),
+                    Some("md"),
+                    10,
+                    0,
+                )
+                .unwrap()
+            })
+            .collect();
+
+        // 完整快照：cap 大于行数 → 全部行按 (name, id) 全序返回，capped=false。
+        let (documents, capped) = l1.list_documents_snapshot(cid, 100).unwrap();
+        assert!(!capped, "a cap above the row count must read as complete");
+        assert_eq!(documents.len(), 26);
+        let names: Vec<&str> = documents.iter().map(|d| d.name.as_str()).collect();
+        let mut sorted = names.clone();
+        sorted.sort_unstable();
+        assert_eq!(names, sorted, "the snapshot must be in (name, id) order");
+        assert_eq!(
+            documents[0].name, "doc-00.md",
+            "the order must be by (name, id), matching the publish enumeration contract"
+        );
+        let mut snapshot_ids: Vec<i64> = documents.iter().map(|d| d.id).collect();
+        snapshot_ids.sort_unstable();
+        let mut expected_ids = ids.clone();
+        expected_ids.sort_unstable();
+        assert_eq!(snapshot_ids, expected_ids, "no live row may be omitted");
+
+        // cap 溢出：截断为 (name, id) 全序的确定性前缀，capped=true 如实上报。
+        let (prefix, capped) = l1.list_documents_snapshot(cid, 10).unwrap();
+        assert!(capped, "a result above the cap must read as truncated");
+        assert_eq!(prefix.len(), 10);
+        assert_eq!(prefix[0].name, "doc-00.md");
+        assert_eq!(prefix[9].name, "doc-09.md");
         assert!(
-            page1.iter().all(|d| {
-                d.name.as_str() > cursor.0.as_str() || (d.name == cursor.0 && d.id > cursor.1)
-            }),
-            "a cursor page must never repeat an already-read key"
+            prefix
+                .iter()
+                .all(|d| documents[0..10].iter().any(|full| full.id == d.id)),
+            "the truncated snapshot must be the exact (name, id) prefix of the full one"
         );
 
-        // 全量枚举（首页 + 游标推进到空页）不得漏掉任何存活行；唯一多出的
-        // 成员是「读取时仍存活、其后被并发删除」的那一行（快照语义固有，
-        // 逐项上传失败兜底）——对照组里 OFFSET 还额外漏一行存活行。
-        let mut seen: Vec<i64> = page0.iter().map(|d| d.id).collect();
-        let mut advancing = page1;
-        while !advancing.is_empty() {
-            seen.extend(advancing.iter().map(|d| d.id));
-            let last = advancing.last().unwrap();
-            let (name, id) = (last.name.clone(), last.id);
-            advancing = l1.list_documents_after(cid, page_size, &name, id).unwrap();
-        }
-        let mut live: Vec<i64> = l1
-            .list_documents(cid, 0, 0)
-            .unwrap()
-            .into_iter()
-            .map(|d| d.id)
-            .collect();
-        live.sort_unstable();
-        let missing: Vec<i64> = live
-            .iter()
-            .filter(|id| !seen.contains(id))
-            .copied()
-            .collect();
-        assert!(
-            missing.is_empty(),
-            "keyset enumeration must not omit any live row, missed: {missing:?}"
-        );
-        let extra: Vec<i64> = seen
-            .iter()
-            .filter(|id| !live.contains(id))
-            .copied()
-            .collect();
-        assert_eq!(
-            extra,
-            vec![deleted_id],
-            "the only extra member is the read-then-deleted row (queued because it was live when read)"
-        );
+        // cap 恰好等于行数：不溢出，capped=false（LIMIT cap+1 的判定口径）。
+        let (exact, capped) = l1.list_documents_snapshot(cid, 26).unwrap();
+        assert!(!capped, "exactly-cap results must not read as truncated");
+        assert_eq!(exact.len(), 26);
 
-        // ── 对照组（独立 fixture，同一删除时机）：位置 OFFSET 的漏行形态 ──
-        let cid = l1.create_collection("publish-offset", None, None).unwrap();
-        let offset_ids = seed(cid);
-        let page0 = l1.list_documents(cid, page_size, 0).unwrap();
-        assert_eq!(page0.len(), page_size);
-        // 同一并发删除时机：第一页读完、第二页读取之前。
-        assert!(l1.remove_document(offset_ids[0]).unwrap());
-        let mut offset_seen: Vec<i64> = page0.iter().map(|d| d.id).collect();
-        let mut offset = page_size;
-        loop {
-            let page = l1.list_documents(cid, page_size, offset).unwrap();
-            offset_seen.extend(page.iter().map(|d| d.id));
-            if page.len() < page_size {
-                break;
-            }
-            offset += page.len();
-        }
-        let mut control_live: Vec<i64> = l1
-            .list_documents(cid, 0, 0)
-            .unwrap()
-            .into_iter()
-            .map(|d| d.id)
-            .collect();
-        control_live.sort_unstable();
-        let missing: Vec<i64> = control_live
-            .iter()
-            .filter(|id| !offset_seen.contains(id))
-            .copied()
-            .collect();
-        let stale: Vec<i64> = offset_seen
-            .iter()
-            .filter(|id| !control_live.contains(id))
-            .copied()
-            .collect();
-        assert_eq!(
-            offset_seen.len(),
-            control_live.len(),
-            "the control group reproduces the count-cancels trap"
+        // 退化 cap=0：LIMIT 1 读到 1 行 > 0 → capped=true 且空集，绝不假装完整。
+        let (empty, capped) = l1.list_documents_snapshot(cid, 0).unwrap();
+        assert!(
+            capped,
+            "cap=0 over a non-empty collection must read as truncated"
         );
+        assert!(empty.is_empty());
+
+        // 空知识集：空集 + capped=false（诚实空态，与「帽满截断」可区分）。
+        let other = l1
+            .create_collection("publish-snapshot-empty", None, None)
+            .unwrap();
+        let (none, capped) = l1.list_documents_snapshot(other, 10).unwrap();
+        assert!(!capped);
+        assert!(none.is_empty());
+
+        // 集合边界：另一集合的行不得混入（collection_id 是权限边界）。
+        l1.upsert_document(other, "/tmp/foreign.md", "doc-00.md", Some("md"), 10, 0)
+            .unwrap();
+        let (documents, _) = l1.list_documents_snapshot(cid, 100).unwrap();
         assert_eq!(
-            missing,
-            vec![offset_ids[10]],
-            "the row that fell into the read gap must be omitted by OFFSET paging"
+            documents.len(),
+            26,
+            "a sibling collection's rows must not leak in"
         );
+    }
+
+    /// 快照形状钉（limits-audit review P2）：整个枚举 = 一次 SELECT——方法
+    /// 体内恰好一条 prepare（无分页循环、无 OFFSET）。多一页读取就多一个
+    /// 并发写窗口，「删一加一」成员漂移正是从页间窗口进来的。
+    #[test]
+    fn list_documents_snapshot_is_a_single_query_by_shape() {
+        let source = include_str!("l1.rs");
+        let start = source
+            .find("pub fn list_documents_snapshot")
+            .expect("the snapshot reader must exist");
+        let end = source[start..]
+            .find("pub fn document_in_collection")
+            .expect("the next public fn must exist");
+        let body = &source[start..start + end];
         assert_eq!(
-            stale,
-            vec![offset_ids[0]],
-            "the concurrently deleted row must still appear in the OFFSET queue"
+            body.matches(".prepare(").count(),
+            1,
+            "the snapshot must be exactly one prepared query (a page loop re-opens the inter-page write window)"
+        );
+        assert!(
+            !body.contains("OFFSET"),
+            "the snapshot must carry no positional paging"
         );
     }
 

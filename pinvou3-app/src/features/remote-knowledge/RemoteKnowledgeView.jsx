@@ -12,7 +12,7 @@ import { copyClipboardText } from '../../shared/clipboard.js';
 import { formatBytes } from '../../shared/format-number.js';
 import { pathBasename } from '../../shared/path-utils.js';
 import { applyDocumentDelta, stableAccentColor } from '../../shared/knowledge-utils.js';
-import { enumerateForPublish } from './publishEnumeration.js';
+import { preparePublishQueue } from './publishEnumeration.js';
 import remoteKnowledgeHeroImage from '../../assets/remote-knowledge/remote-knowledge-hero.webp';
 
 const panel = 'border border-[#ececf1] bg-white dark:border-white/10 dark:bg-[#1E1F20]';
@@ -1101,35 +1101,28 @@ function RemoteKnowledgeView({ t, localEmbedSupported }) {
     pollTimedOut: false,
   })));
 
-  // Publish enumeration page size + safety cap (review P2, full
-  // enumeration): `kb_documents` with `limit: 0` is deliberately clamped by
-  // the backend to an implicit 500-row page (memory guard), so a single
-  // call silently truncated large collections — documents beyond the first
-  // page were never queued and the reported count looked complete. Pages
-  // advance by (name, id) keyset cursor (limits-audit review P2): each
-  // kb_documents call is an independent snapshot, so a positional OFFSET
-  // skips the survivor of a concurrent delete of an already-read row (count
-  // right, membership wrong); the cap is a runaway guard.
+  // Publish enumeration bound (review P2, one-shot snapshot): publish
+  // preparation reads the whole collection in ONE `kb_documents_for_publish`
+  // query — a consistent snapshot under the store's own mutex. The paged
+  // enumerations (positional OFFSET, then the keyset cursor) read each page
+  // as an independent snapshot, so a removal + re-import between pages
+  // could keep the removed source in the queue while including or omitting
+  // its replacement, yet still report the enumeration complete. `cap` is
+  // the audited runaway guard, total rows across the whole enumeration.
   const KB_PUBLISH_PAGE_SIZE = 200;
   const KB_PUBLISH_PAGE_CAP = 100;
   async function preparePublish() {
     const localCollection = localCollections.find(item => String(item.id) === String(publishCollectionId));
     if (!localCollection || !selectedServerId) return;
     const prepared = await run('prepare-publish', async () => {
-      // 溢出判定（review P2）：只有「确认短页」才能证明枚举完整。安全帽
-      // 跑满仍是整页 = 无法证明（后端没有同口径的集合大小上限可比对），
-      // 按不完整如实报错，绝不按「完整」准备发布。
-      const { documents: localDocuments, capped } = await enumerateForPublish(cursor => invokeTauri('kb_documents', {
+      // 空集与溢出都在共享消费器里如实拒绝（后端 capped 标志判定截断），
+      // 绝不按「完整」准备发布。
+      const localDocuments = await preparePublishQueue(invokeTauri, {
         collectionId: localCollection.id,
-        limit: KB_PUBLISH_PAGE_SIZE,
-        ...(cursor ? { afterName: cursor.name, afterId: cursor.id } : {}),
-      }), { pageSize: KB_PUBLISH_PAGE_SIZE, cap: KB_PUBLISH_PAGE_CAP });
-      if (!localDocuments?.length) throw new Error(t.remoteKbPublishEmpty);
-      if (capped) {
-        throw new Error(t.remoteKbPublishEnumerationCapped
-          .split('{count}').join(String(localDocuments.length))
-          .split('{cap}').join(String(KB_PUBLISH_PAGE_CAP * KB_PUBLISH_PAGE_SIZE)));
-      }
+        cap: KB_PUBLISH_PAGE_CAP * KB_PUBLISH_PAGE_SIZE,
+        emptyMessage: t.remoteKbPublishEmpty,
+        cappedMessage: t.remoteKbPublishEnumerationCapped,
+      });
       return { localCollection, localDocuments };
     });
     if (!prepared) return;

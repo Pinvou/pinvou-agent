@@ -373,9 +373,15 @@ async_command_passthrough!(
         collection_id: i64,
         limit: Option<usize>,
         offset: Option<usize>,
-        after_name: Option<String>,
-        after_id: Option<i64>,
     ) -> Result<Vec<Document>, String>
+);
+async_command_passthrough!(
+    knowledge_domain,
+    kb_documents_for_publish(
+        state: State<'_, KnowledgeService>,
+        collection_id: i64,
+        cap: Option<usize>,
+    ) -> Result<KbPublishEnumeration, String>
 );
 async_command_passthrough!(
     knowledge_domain,

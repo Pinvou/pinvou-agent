@@ -2,13 +2,14 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
-import { enumerateForPublish } from '../src/features/remote-knowledge/publishEnumeration.js';
+import { preparePublishQueue } from '../src/features/remote-knowledge/publishEnumeration.js';
 
 const read = (...segments) =>
   readFileSync(new URL(`../${segments.join('/')}`, import.meta.url), 'utf8');
 
 const knowledgeView = read('src', 'features', 'knowledge', 'KnowledgeView.jsx');
 const remoteView = read('src', 'features', 'remote-knowledge', 'RemoteKnowledgeView.jsx');
+const publishQueue = read('src', 'features', 'remote-knowledge', 'publishEnumeration.js');
 
 test('review P2 stale rows: loadDocs stamps the in-flight target at entry', () => {
   assert.match(
@@ -35,194 +36,155 @@ test('review P2 stale rows: rows paint only for the collection that actually lan
   );
 });
 
-test('review P2 publish enumeration: exhausting the page cap fails loudly', () => {
+test('review P2 publish: the capped refusal stays wired in the snapshot consumer', () => {
   assert.match(
-    remoteView,
-    /if \(capped\) \{\s*\n\s*throw new Error\(t\.remoteKbPublishEnumerationCapped/,
-    'hitting the page cap must raise the explicit overflow error instead of preparing a supposedly complete publish',
+    publishQueue,
+    /if \(capped\) \{\s*\n\s*throw new Error\(cappedMessage/,
+    'hitting the backend cap must raise the explicit overflow error instead of preparing a supposedly complete publish',
   );
 });
 
-test('limits-audit P2: preparePublish enumerates kb_documents by keyset cursor', () => {
-  // Every kb_documents call is an independent snapshot; a positional OFFSET
-  // skips the survivor of a concurrent delete of an already-read row (count
-  // right, membership wrong). The publish request must carry the (name, id)
-  // keyset cursor instead, and the positional advance must be gone from the
-  // publish path.
+test('limits-audit P2: preparePublish consumes ONE kb_documents_for_publish snapshot', () => {
+  // Paged enumerations (positional OFFSET, then the keyset cursor) read
+  // each page as an independent snapshot; a removal + re-import between
+  // pages could keep the removed source in the queue while including or
+  // omitting its replacement, yet still report the enumeration complete
+  // (count right, membership wrong). The whole enumeration must be one
+  // backend query — a consistent snapshot by construction.
   assert.match(
     remoteView,
-    /enumerateForPublish\(\s*cursor => invokeTauri\('kb_documents', \{[\s\S]{0,300}?afterName: cursor\.name, afterId: cursor\.id/,
-    'preparePublish must page kb_documents with the (name, id) keyset cursor (afterName/afterId), never a positional offset',
+    /preparePublishQueue\(invokeTauri, \{/,
+    'preparePublish must go through the single-snapshot consumer',
   );
   assert.match(
     remoteView,
-    /\.\.\.\(cursor \? \{ afterName: cursor\.name, afterId: cursor\.id \} : \{\}\),/,
-    'the first page must carry no cursor predicate (null cursor = plain first page)',
+    /cap: KB_PUBLISH_PAGE_CAP \* KB_PUBLISH_PAGE_SIZE,/,
+    'the snapshot request must carry the audited total-row cap',
+  );
+  assert.match(
+    remoteView,
+    /emptyMessage: t\.remoteKbPublishEmpty,/,
+    'the empty-collection refusal must keep its i18n copy',
+  );
+  assert.match(
+    remoteView,
+    /cappedMessage: t\.remoteKbPublishEnumerationCapped,/,
+    'the capped refusal must keep its i18n copy',
   );
   assert.doesNotMatch(
     remoteView,
-    /offset \+= page\.length/,
-    'the positional advance must be gone from publish preparation (independent-snapshot OFFSET pages skip rows shifted by a concurrent delete)',
+    /enumerateForPublish|afterName|afterId|invokeTauri\('kb_documents'/,
+    'the paged keyset enumeration must be gone from the publish path (each page was an independent snapshot)',
+  );
+  assert.doesNotMatch(
+    publishQueue,
+    /for \(|while \(|afterName|cursor/,
+    'the consumer must carry no page loop or keyset cursor (one query, no inter-page write window)',
   );
   assert.match(
-    remoteView,
-    /\{ pageSize: KB_PUBLISH_PAGE_SIZE, cap: KB_PUBLISH_PAGE_CAP \}/,
-    'the enumeration must run under the pinned audited page size and cap',
+    publishQueue,
+    /invoke\('kb_documents_for_publish'/,
+    'the consumer must call the dedicated one-shot snapshot command',
   );
 
   // r18 review: the enumeration values themselves had no pin (every shape
   // assertion is written against the constants), so 200→2 / 100→1 shipped
-  // green. Pin the audited values.
+  // green. Pin the audited values (now combined into the total-row cap).
   assert.match(
     remoteView,
     /const KB_PUBLISH_PAGE_SIZE = 200;/,
-    'publish enumeration page size must stay at its audited 200-row value',
+    'the publish enumeration row bound must stay at its audited 200 value',
   );
   assert.match(
     remoteView,
     /const KB_PUBLISH_PAGE_CAP = 100;/,
-    'publish enumeration runaway cap must stay at its audited 100-page value',
-  );
-  // The pure function must advance by sort key, not by position.
-  const enumerator = read('src', 'features', 'remote-knowledge', 'publishEnumeration.js');
-  assert.match(
-    enumerator,
-    /cursor = \{ name: last\.name, id: last\.id \};/,
-    'the keyset advance must be sort-key based (deleting read rows cannot move unread rows\u2019 keys)',
-  );
-  assert.doesNotMatch(
-    enumerator,
-    /offset/,
-    'the pure enumeration must carry no positional-offset logic',
+    'the publish enumeration runaway multiplier must stay at its audited 100 value',
   );
 });
 
-// ── Behavior pins (limits-audit P2): enumerateForPublish against real
-// keyset semantics, with a concurrent delete of an already-read row between
-// pages. Mirrors SQL: ORDER BY d.name, d.id, first page = no predicate, next
-// pages = (name, id) > cursor, page size 200, stop at first short page.
+// ── Behavior pins (limits-audit P2): preparePublishQueue against the
+// single-snapshot contract, with the Tauri transport mocked. The backend
+// answers with the whole collection (its `capped` flag honest), so the
+// consumer's only jobs are: exactly one transport call, refuse empty, and
+// refuse truncated — never queue a partial snapshot as complete.
 
-const PAGE = 200;
+const snap = n => Array.from({ length: n }, (_, i) => ({
+  id: i + 1,
+  path: `/tmp/doc-${String(i).padStart(6, '0')}.md`,
+  name: `doc-${String(i).padStart(6, '0')}.md`,
+}));
 
-function makeRows(n) {
-  const rows = [];
-  for (let i = 0; i < n; i += 1) {
-    // Zero-padded names so lexicographic == numeric; unique id tiebreaker.
-    rows.push({ id: i + 1, name: `doc-${String(i).padStart(6, '0')}` });
-  }
-  return rows;
-}
-
-// The actual SELECT semantics: value-based keyset predicate over the *live*
-// set — deleting the cursor row itself between pages still leaves every
-// unread row reachable.
-const keysetFetchPage = (db, pageSize = PAGE) => cursor => {
-  const after = !cursor
-    ? db
-    : db.filter(r => r.name > cursor.name || (r.name === cursor.name && r.id > cursor.id));
-  return after.slice(0, pageSize);
-};
-
-test('enumerateForPublish: a concurrent delete of an already-read row omits no live row', async () => {
-  const db = makeRows(500);
-  const enumerated = [];
-  let pages = 0;
-  const { capped } = await enumerateForPublish(async cursor => {
-    if (pages === 1) {
-      // Concurrent delete of rank-5 (already read in page 0), autocommit:
-      // the next SELECT sees the new snapshot.
-      const victim = db.find(r => r.id === 6);
-      db.splice(db.indexOf(victim), 1);
-    }
-    pages += 1;
-    const page = keysetFetchPage(db)(cursor);
-    enumerated.push(...page.map(r => r.id));
-    return page;
-  }, { pageSize: PAGE, cap: 100 });
-  assert.equal(capped, false, 'the short final page must prove completeness');
-  const enumeratedSet = new Set(enumerated);
-  const live = new Set(db.map(r => r.id));
-  const missing = [...live].filter(id => !enumeratedSet.has(id));
-  const stale = [...enumeratedSet].filter(id => !live.has(id));
-  assert.deepEqual(missing, [], 'no live document may be omitted from the publish queue (the OFFSET trap)');
-  // A row read while live and deleted afterwards still appears — inherent
-  // snapshot semantics (the row was queued at read time); the fix targets
-  // OMISSIONS, and per-item upload failures already tolerate this.
-  assert.deepEqual(stale, [6], 'the read-then-deleted row is queued because it was live when read');
-});
-
-test('enumerateForPublish: the production transport is a Promise (invokeTauri)', async () => {
-  // The only production caller passes `cursor => invokeTauri('kb_documents',
-  // ...)`, a Promise — the helper must await every page or the first valid
-  // page throws TypeError on the spread (round-19 JensenChen28 P1).
-  const page = [{ name: 'a', id: 1 }, { name: 'b', id: 2 }];
-  let calls = 0;
-  const { documents, capped } = await enumerateForPublish(async cursor => {
-    calls += 1;
-    await new Promise(resolve => {
-      setTimeout(resolve, 0);
-    });
-    return cursor ? [] : page;
-  }, { pageSize: 2, cap: 10 });
-  assert.deepEqual(documents, page, 'the promised first page must enumerate intact');
-  assert.equal(capped, false, 'the promised short page must prove completeness');
-  assert.equal(calls, 2, 'the loop must advance onto the promised second page');
-});
-test('enumerateForPublish control group: positional OFFSET paging under the same delete skips a live row', () => {
-  // The pre-fix shape, on the identical fixture: advance by returned length.
-  const db = makeRows(500);
-  const enumerated = [];
-  let offset = 0;
-  let pages = 0;
-  for (;;) {
-    if (pages === 1) {
-      const victim = db.find(r => r.id === 6);
-      db.splice(db.indexOf(victim), 1);
-    }
-    pages += 1;
-    const page = db.slice(offset, offset + PAGE);
-    enumerated.push(...page.map(r => r.id));
-    if (page.length < PAGE) break;
-    offset += page.length;
-  }
-  const enumeratedSet = new Set(enumerated);
-  const live = new Set(db.map(r => r.id));
-  assert.equal(enumeratedSet.size, live.size, 'the counts cancel (the old trap: count right)');
-  const missing = [...live].filter(id => !enumeratedSet.has(id));
-  const stale = [...enumeratedSet].filter(id => !live.has(id));
-  assert.deepEqual(missing, [201], 'the survivor that fell into the read gap is silently omitted');
-  assert.deepEqual(stale, [6], 'the deleted row stays in the queue');
-});
-
-test('enumerateForPublish: cap exhaustion reports capped instead of fake completeness', async () => {
-  // A collection larger than cap * pageSize with full pages throughout: the
-  // loop must end with capped=true (the caller's overflow error decides).
-  const db = makeRows(300);
-  const { documents, capped } = await enumerateForPublish(
-    async cursor => keysetFetchPage(db, 100)(cursor),
-    { pageSize: 100, cap: 2 },
-  );
-  assert.equal(capped, true, 'cap exhaustion must stay capped (no short page seen)');
-  assert.equal(documents.length, 200, 'exactly cap * pageSize rows enumerated');
-});
-
-test('enumerateForPublish: a deleted cursor row does not strand the enumeration', async () => {
-  // Value-based predicates keep unread rows reachable even when the cursor
-  // row itself is deleted between pages.
-  const db = makeRows(50);
-  const { documents, capped } = await enumerateForPublish(async cursor => {
-    if (cursor && cursor.name === 'doc-000009') {
-      const victim = db.find(r => r.name === cursor.name);
-      db.splice(db.indexOf(victim), 1);
-    }
-    return keysetFetchPage(db)(cursor);
-  }, { pageSize: 10, cap: 100 });
-  assert.equal(capped, false);
-  const live = new Set(db.map(r => r.id));
-  const enumeratedSet = new Set(documents.map(r => r.id));
+test('preparePublishQueue: the whole enumeration is ONE kb_documents_for_publish call', async () => {
+  const documents = snap(3);
+  const calls = [];
+  const result = await preparePublishQueue(async (command, args) => {
+    calls.push({ command, args });
+    return { documents, capped: false };
+  }, { collectionId: 7, cap: 20000, emptyMessage: 'EMPTY', cappedMessage: 'CAPPED' });
+  assert.deepEqual(result, documents, 'the queue is exactly the snapshot\u2019s documents');
+  assert.equal(calls.length, 1, 'the whole enumeration must be one transport call (a second call re-opens the inter-page write window)');
   assert.deepEqual(
-    [...live].filter(id => !enumeratedSet.has(id)),
-    [],
-    'deleting the cursor row must not skip the successor row',
+    calls[0],
+    { command: 'kb_documents_for_publish', args: { collectionId: 7, cap: 20000 } },
+    'the snapshot request must carry the collection id and the audited cap',
   );
+});
+
+test('preparePublishQueue: an empty snapshot refuses with the empty copy', async () => {
+  await assert.rejects(
+    preparePublishQueue(async () => ({ documents: [], capped: false }), {
+      collectionId: 1,
+      cap: 10,
+      emptyMessage: 'EMPTY',
+      cappedMessage: 'CAPPED',
+    }),
+    /EMPTY/,
+    'no documents must refuse the publish instead of silently queueing nothing',
+  );
+});
+
+test('preparePublishQueue: a falsy transport response counts as empty (no fake completeness)', async () => {
+  // The paged enumeration tolerated a falsy page; the snapshot consumer
+  // must treat an absent payload the same way — refuse, never pretend the
+  // collection was enumerated.
+  await assert.rejects(
+    preparePublishQueue(async () => undefined, {
+      collectionId: 1,
+      cap: 10,
+      emptyMessage: 'EMPTY',
+      cappedMessage: 'CAPPED',
+    }),
+    /EMPTY/,
+  );
+});
+
+test('preparePublishQueue: a capped snapshot refuses with {count} and {cap} substituted', async () => {
+  const documents = snap(200);
+  await assert.rejects(
+    preparePublishQueue(async () => ({ documents, capped: true }), {
+      collectionId: 1,
+      cap: 20000,
+      emptyMessage: 'EMPTY',
+      cappedMessage: 'stopped after {count} documents (cap {cap})',
+    }),
+    error => {
+      assert.equal(
+        error.message,
+        'stopped after 200 documents (cap 20000)',
+        'the capped refusal must quote the truncated row count and the total cap',
+      );
+      return true;
+    },
+  );
+});
+
+test('preparePublishQueue: an uncapped snapshot passes through at full size', async () => {
+  const documents = snap(200);
+  const result = await preparePublishQueue(async () => ({ documents, capped: false }), {
+    collectionId: 2,
+    cap: 20000,
+    emptyMessage: 'EMPTY',
+    cappedMessage: 'CAPPED',
+  });
+  assert.deepEqual(result, documents, 'a complete snapshot queues verbatim');
 });

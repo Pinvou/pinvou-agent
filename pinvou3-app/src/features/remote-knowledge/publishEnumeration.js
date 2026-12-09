@@ -1,52 +1,51 @@
-// Publish enumeration over a local collection's documents (limits-audit
-// review P2): pages `kb_documents` by advancing a (name, id) keyset cursor,
-// not a positional OFFSET.
+// Publish preparation consumes ONE backend snapshot (limits-audit review
+// P2): the whole enumeration is a single `kb_documents_for_publish` query,
+// not client-side paging.
 //
-// Why not OFFSET: every `kb_documents` call is an independent autocommit
-// snapshot, so a concurrent deletion of an already-read row shifts every
-// later row up one rank in the stable (name, id) order. The next OFFSET page
-// then serves the rows that moved into the read window and skips the
-// survivor that fell into the gap — the loop's short-page stop still
-// "proves" completeness because the omitted live row and the stale deleted
-// row cancel out in the count (count right, membership wrong). A keyset
-// cursor advances by sort key: deleting read rows cannot move unread rows'
-// keys, so no unread row can fall into a gap. Concurrent insertions are not
-// ordered against the enumeration either way — the same snapshot semantics
-// OFFSET pages already had.
+// Why one query: every page of a paged enumeration is an independent
+// autocommit snapshot. The original positional OFFSET paging skipped the
+// survivor of a concurrent delete (count right, membership wrong); the
+// keyset advance fixed that skip but still read membership page by page, so
+// a removal + re-import between pages could keep the removed source in the
+// queue while including or omitting its replacement — and the loop's
+// short-page stop still "proved" completeness. A single query, executed
+// under the store's own write mutex, is a consistent snapshot by
+// construction: no inter-page window, no membership drift. The backend
+// reports `capped` when its bound is exceeded and the consumer refuses
+// instead of preparing an incomplete publish.
 
 /**
- * Enumerate every document of a collection for publish, page by page.
+ * Consume ONE backend snapshot as the publish upload queue's source list,
+ * refusing empty and truncated results.
  *
- * @param {(cursor: {name: string, id: number} | null) => Array<{name: string, id: number}> | Promise<Array<{name: string, id: number}>>} fetchPage
- *   Returns (or resolves with) one page for the given cursor (`null` = first
- *   page, no keyset predicate) or a falsy/throwing transport failure. The
- *   production transport is the Tauri invoke (`kb_documents`), a Promise —
- *   every page is awaited.
- * @param {{pageSize: number, cap: number}} limits
- *   `pageSize` is the confirmed-full-page length, `cap` the runaway guard.
- *   Both must be the audited literals the component pins (200 / 100).
- * @returns {Promise<{documents: Array, capped: boolean}>}
- *   Resolves once a CONFIRMED short page proves the enumeration complete —
- *   only the caller decides how a capped result fails.
+ * @param {(command: string, args: object) => Promise<{documents: Array, capped: boolean} | undefined>} invoke
+ *   The Tauri transport; the production caller passes `invokeTauri`. A
+ *   falsy/undefined response counts as an empty snapshot — it refuses
+ *   rather than faking completeness.
+ * @param {{collectionId: number, cap: number, emptyMessage: string, cappedMessage: string}} options
+ *   `cap` is the audited total-row bound the component pins (runaway
+ *   guard). The messages are the already-translated i18n copies;
+ *   `{count}` / `{cap}` in `cappedMessage` are substituted here.
+ * @returns {Promise<Array>} The snapshot's documents, publish-ready.
+ * @throws {Error} `emptyMessage` when the snapshot has no documents;
+ *   `cappedMessage` (with `{count}` = truncated row count, `{cap}` = the
+ *   bound) when the backend reports the bound was exceeded.
  */
-export async function enumerateForPublish(fetchPage, { pageSize, cap }) {
-  const documents = [];
-  let cursor = null;
-  let capped = true;
-  for (let pages = 0; pages < cap; pages += 1) {
-    // The only production caller passes the async Tauri invoke: await the
-    // page before spreading, or the first valid page throws on a Promise.
-    const page = (await fetchPage(cursor)) || [];
-    documents.push(...page);
-    if (page.length < pageSize) {
-      capped = false;
-      break;
-    }
-    // Keyset advance: sort-key position, independent of row shifts. The
-    // predicate is value-based, so deleting the cursor row itself between
-    // pages still leaves every unread row reachable.
-    const last = page[page.length - 1];
-    cursor = { name: last.name, id: last.id };
+export async function preparePublishQueue(invoke, {
+  collectionId,
+  cap,
+  emptyMessage,
+  cappedMessage,
+}) {
+  const { documents = [], capped = false } = (await invoke('kb_documents_for_publish', {
+    collectionId,
+    cap,
+  })) || {};
+  if (!documents.length) throw new Error(emptyMessage);
+  if (capped) {
+    throw new Error(cappedMessage
+      .split('{count}').join(String(documents.length))
+      .split('{cap}').join(String(cap)));
   }
-  return { documents, capped };
+  return documents;
 }

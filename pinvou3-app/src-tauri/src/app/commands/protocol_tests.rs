@@ -240,6 +240,7 @@ command_protocol!(
         "kb_index_resume",
         "kb_index_retry_file",
         "kb_documents",
+        "kb_documents_for_publish",
         "kb_remove_document",
         "kb_embed_info",
         "kb_search",

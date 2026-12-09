@@ -2081,6 +2081,7 @@ pub fn run() {
             commands::knowledge::kb_index_resume,
             commands::knowledge::kb_index_retry_file,
             commands::knowledge::kb_documents,
+            commands::knowledge::kb_documents_for_publish,
             commands::knowledge::kb_remove_document,
             commands::knowledge::kb_embed_info,
             commands::knowledge::kb_model_status,

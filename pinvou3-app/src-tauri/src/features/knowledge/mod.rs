@@ -1413,28 +1413,54 @@ pub fn kb_collection_add_sources(
 /// 列出知识集文档（collectionId<=0 列出全部知识集，给「知识库内文件」表）。
 /// `offset` 为可选分页起点（缺省 0，旧前端不传即保持原行为）；GUI 展示表以
 /// 固定 limit=200、每页按返回条数递增 offset 翻页，避免大库整表一次性渲染。
-/// `after_name` + `after_id` 同时提供时改走 keyset 游标页（limits-audit
-/// review P2）：publish 的全量枚举以 (name, id) 排序键推进，页间并发删行
-/// 不产生位置 OFFSET 的读缝漏行；Tauri 对缺省参数注入 None，旧调用方零改动。
 pub async fn kb_documents(
     state: State<'_, KnowledgeService>,
     collection_id: i64,
     limit: Option<usize>,
     offset: Option<usize>,
-    after_name: Option<String>,
-    after_id: Option<i64>,
 ) -> Result<Vec<Document>, String> {
     let l1 = state.l1().clone();
     spawn_db(move || {
-        if let (Some(after_name), Some(after_id)) = (after_name, after_id) {
-            l1.list_documents_after(collection_id, limit.unwrap_or(0), &after_name, after_id)
-                .map_err(|e| e.to_string())
-        } else {
-            l1.list_documents(collection_id, limit.unwrap_or(0), offset.unwrap_or(0))
-                .map_err(|e| e.to_string())
-        }
+        l1.list_documents(collection_id, limit.unwrap_or(0), offset.unwrap_or(0))
+            .map_err(|e| e.to_string())
     })
     .await
+}
+
+/// publish 全量枚举的返回：单查询快照的行集 + 截断标志。`capped=true` =
+/// 结果被安全帽截断、成员不完整，调用方必须如实拒绝发布，绝不按「完整」
+/// 准备上传队列。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KbPublishEnumeration {
+    pub documents: Vec<Document>,
+    pub capped: bool,
+}
+
+/// 缺省安全帽：与前端钉死的 audited 上界同值（100 页 × 200 行的旧口径
+/// 折算成一次性枚举的总行数上界）。仅兜底未传 `cap` 的调用方；生产前端
+/// 恒显式传入。
+const KB_PUBLISH_SNAPSHOT_DEFAULT_CAP: usize = 20_000;
+
+/// publish 准备专用：以**一次查询**读取整个集合的文档快照（limits-audit
+/// review P2）。此前的 publish 走逐页 `kb_documents` keyset 分页——每页独立
+/// 快照，页间「删一加一」会让队列保留已删源、混入或遗漏其替换行，却仍以
+/// 短页证明「枚举完整」。单查询快照在存储互斥保护下构成一致读，成员漂移
+/// 形态在构造上消失；`cap` 溢出经 `capped` 如实上报。展示表分页继续走
+/// [`kb_documents`]。
+pub async fn kb_documents_for_publish(
+    state: State<'_, KnowledgeService>,
+    collection_id: i64,
+    cap: Option<usize>,
+) -> Result<KbPublishEnumeration, String> {
+    let l1 = state.l1().clone();
+    let cap = cap.unwrap_or(KB_PUBLISH_SNAPSHOT_DEFAULT_CAP);
+    spawn_db(move || {
+        l1.list_documents_snapshot(collection_id, cap)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map(|(documents, capped)| KbPublishEnumeration { documents, capped })
 }
 pub async fn kb_remove_document(
     state: State<'_, KnowledgeService>,
