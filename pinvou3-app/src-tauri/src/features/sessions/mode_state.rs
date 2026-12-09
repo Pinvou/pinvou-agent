@@ -213,6 +213,13 @@ impl SessionStore {
     /// for an unreadable file, where a stale answer still beats inventing an
     /// absence.
     pub fn durable_mode_entry(&self, id: &str) -> Option<SerializableMode> {
+        // The io mutex spans the writers' whole read→fsync→rename RMW
+        // (`set_mode_and_persist` and friends), so reading without it can
+        // observe the pre-write file mid-window and hand the mode restore a
+        // value the user has already replaced — the divergence above, caused
+        // by the reader meant to prevent it. Nothing under this call
+        // re-locks the mutex.
+        let _io = self.session_mode_states_io.lock();
         let file = crate::platform::paths::sessions_root().join("_session_mode_states.json");
         match std::fs::read_to_string(&file) {
             // A parse failure falls through to the cache rather than

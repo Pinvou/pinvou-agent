@@ -26,6 +26,10 @@ const endpointPickerSource = fs.readFileSync(
   path.join(__dirname, '..', 'src', 'features', 'settings', 'endpoint-model-picker.jsx'),
   'utf8',
 );
+const chatViewSource = fs.readFileSync(
+  path.join(__dirname, '..', 'src', 'features', 'chat', 'ChatView.jsx'),
+  'utf8',
+);
 const settingsI18nSources = ['zh', 'en', 'ja'].map((lang) => fs.readFileSync(
   path.join(__dirname, '..', 'src', 'shared', 'i18n', `${lang}.js`),
   'utf8',
@@ -539,6 +543,11 @@ assert.match(
   endpointPayloadSource,
   /auth_mode: noAuthActive \? 'none' : null/,
   'the picker row payload must persist the keyless declaration via auth_mode with the same noAuthActive caliber as the key-drop pin above (round-5: the stale raw-noAuth pin here has been red on the branch since the noAuthActive move — a managed-endpoint URL must not be declared keyless even with the switch on, or a picker-added record re-demands credentials at the chat gate despite the keyless declaration)',
+);
+assert.match(
+  chatViewSource,
+  /<ComposerModelSelector t=\{t\} bs=\{bs\} sessionModelId=\{bs && bs\.currentSessionModelId\}/,
+  'the chat-lane model chip must receive the session model binding (round-6: without sessionModelId the effectiveRef chain fell through the never-populated currentSessionModelRef to defaultModelRef, so the chip labeled the global default while the backend resolved the session ref first at send time, alreadySelected miscompared, and the reasoning-effort-only save landed on the default record instead of the session model)',
 );
 assert.match(
   endpointPayloadSource,

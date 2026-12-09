@@ -151,6 +151,24 @@ pub(super) fn xlsx_formula_span_limits(bytes: &[u8]) -> Option<HashMap<String, (
     Some(limits)
 }
 
+/// Whether `worksheet_formula` may run for `sheet_name`. Fail-closed by
+/// design: the guard exists to keep calamine's formula Range from
+/// dense-materializing attacker-shaped coordinates, so a sheet whose span
+/// could not be computed (a >`MAX_XML_ENTRY_BYTES` entry, a non-UTF-8 zip
+/// name, a mirror-strict relationship attribute — all drop the entry or the
+/// whole map above) must be treated as over-limit, never as unlimited.
+/// Values are still extracted; only the formula annotations degrade.
+pub(super) fn formula_extraction_allowed(
+    limits: Option<&HashMap<String, (u64, u64)>>,
+    sheet_name: &str,
+) -> bool {
+    match limits.and_then(|limits| limits.get(sheet_name)) {
+        Some(&(rows, cols)) => rows.saturating_mul(cols) <= MAX_FORMULA_SPAN_CELLS,
+        // Both "the guard could not run" and "this sheet's span is unknown".
+        None => false,
+    }
+}
+
 fn read_formula_zip_text<R: Read + Seek>(
     archive: &mut zip::ZipArchive<R>,
     paths: &HashMap<String, String>,
@@ -1111,6 +1129,31 @@ mod tests {
         ]);
         let limits = xlsx_formula_span_limits(&bytes).unwrap();
         assert_eq!(limits.get("Map"), Some(&(2, 2)));
+    }
+
+    /// 提取判定必须 fail-closed：守卫整体失败（`None`）与单表跨度未知
+    ///（map 缺表名——超限条目、非 UTF-8 名、镜像严格属性都会走到这里）
+    /// 都要拦下 `worksheet_formula`，只有"算出了跨度且不超限"才放行。
+    #[test]
+    fn formula_extraction_is_fail_closed_on_unknown_spans() {
+        let mut limits = HashMap::new();
+        limits.insert("ok".to_string(), (10u64, 10u64));
+        limits.insert("huge".to_string(), (4_294_967_295u64, 16_384u64));
+        // Boundary stays exactly on the existing consumer contract (`<=`):
+        // 256 rows × 16384 cols == MAX_FORMULA_SPAN_CELLS is allowed, one
+        // more row is not.
+        limits.insert("at_limit".to_string(), (256u64, 16_384u64));
+        limits.insert("past_limit".to_string(), (257u64, 16_384u64));
+        let limits = Some(limits);
+        assert!(formula_extraction_allowed(limits.as_ref(), "ok"));
+        assert!(formula_extraction_allowed(limits.as_ref(), "at_limit"));
+        assert!(!formula_extraction_allowed(limits.as_ref(), "past_limit"));
+        assert!(!formula_extraction_allowed(limits.as_ref(), "huge"));
+        // Sheet present but its span unknown → blocked, not unlocked.
+        assert!(!formula_extraction_allowed(limits.as_ref(), "dropped_entry"));
+        // Whole-guard failure (non-OOXML bytes, >32 MiB entry, non-UTF-8
+        // zip name) → blocked for every sheet.
+        assert!(!formula_extraction_allowed(None, "ok"));
     }
 
     /// 反斜杠 rels Target 不能绕过跨度守卫：对角公式格必须仍被计入跨度。

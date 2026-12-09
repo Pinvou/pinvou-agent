@@ -4559,7 +4559,13 @@ const openChatExternalUrl = (url) => {
                       the backend's swarm_mode_available excludes them (the
                       engine always assembles plain config there), so the
                       entry hides up front instead of erroring on click. */}
-                  <ComposerModelSelector t={t} bs={bs} onGotoSettings={onGotoModelSettings || onGotoSettings} compact={composerCompact} multiAgentAvailable={!scheduledRunContext} />
+                  {/* The chip must bind to the session's model, not the global
+                      default: the backend resolves the session ref first at
+                      send time, so without this prop the selector falls
+                      through the never-populated currentSessionModelRef to
+                      defaultModelRef and shows (and reasoning-saves to) the
+                      wrong model. */}
+                  <ComposerModelSelector t={t} bs={bs} sessionModelId={bs && bs.currentSessionModelId} onGotoSettings={onGotoModelSettings || onGotoSettings} compact={composerCompact} multiAgentAvailable={!scheduledRunContext} />
                   <ComposerToolMenu t={t} onGotoTools={onGotoTools} compact={composerCompact} activeSkill={bs && bs.activeSkill} />
                   <ComposerKbSelector t={t} bs={bs} compact={composerCompact} />
                 </div>

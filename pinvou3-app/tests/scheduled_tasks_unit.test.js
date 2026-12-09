@@ -375,6 +375,11 @@ assert.ok(
   'scheduled run history rows should route through the host handler (code-mode exit + scheduled-view fallback)'
 );
 assert.ok(
+  !/<button[^>]*opacity-0[^>]*aria-label=\{scheduledCopy\.view\(/.test(indexHtml) &&
+    !/<button[^>]*aria-label=\{scheduledCopy\.view\([^>]*opacity-0/.test(indexHtml),
+  'no hidden button may carry the scheduled-view aria-label: the browser smoke pins row hover stability via button[aria-label^="查看定时任务"], and a document-first invisible element (1px, opacity-0, no handler) makes the sameNode/:hover assertions pass tautologically against the never-remounting page root (round-6: the port shipped exactly such a button as the first child of the page root, vacating the check)'
+);
+assert.ok(
   !/data-testid="scheduled-run-mode"/.test(indexHtml) &&
     !/data-testid="scheduled-live-mode"/.test(indexHtml) &&
     /function scheduledTaskBackendInput\(input\)/.test(tauriBridge) &&

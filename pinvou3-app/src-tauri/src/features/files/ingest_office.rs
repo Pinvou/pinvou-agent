@@ -244,19 +244,21 @@ fn spreadsheet_text_from_bytes(
             out.push('\n');
         }
         out.push('\n');
-        let formula_span = formula_span_limits
-            .as_ref()
-            .and_then(|limits| limits.get(&name));
-        if formula_span.is_none_or(|&(rows, cols)| {
-            rows.saturating_mul(cols) <= super::spreadsheet_structure::MAX_FORMULA_SPAN_CELLS
-        }) {
+        // Fail-closed: an absent limit (guard could not run, or this
+        // sheet's entry was dropped by a read failure) must block formula
+        // extraction, not unlock it — `worksheet_formula` is the dense-
+        // materialization surface the span guard exists to gate.
+        if super::spreadsheet_structure::formula_extraction_allowed(
+            formula_span_limits.as_ref(),
+            &name,
+        ) {
             match wb.worksheet_formula(&name) {
                 Ok(formulas) => append_formula_annotations(&mut out, &name, &formulas),
                 Err(error) => log::warn!("spreadsheet formula extraction failed: {error}"),
             }
         } else {
             log::warn!(
-                "spreadsheet formula extraction skipped for sheet {name}: formula cell span exceeds limit"
+                "spreadsheet formula extraction skipped for sheet {name}: formula cell span exceeds limit or could not be computed"
             );
         }
     }

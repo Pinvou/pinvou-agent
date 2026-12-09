@@ -607,11 +607,24 @@ impl SessionStore {
     /// inventing an absence), while an absent file is authoritative because
     /// the save path removes the file exactly when the map empties.
     pub fn durable_session_model_ref(&self, id: &str) -> Option<ModelSelectionRef> {
+        // The io mutex spans the writers' whole read→fsync→rename RMW
+        // (`set_session_model_ref`, the retention purge's batch removal), so
+        // reading without it can observe the pre-write file mid-window and
+        // answer the restore with a pin the user has already replaced —
+        // exactly the stale-restore divergence this reader exists to prevent.
+        // Nothing under this call re-locks the mutex, so taking it here is
+        // safe (see `scheduled_profile_model_id` → `scheduled_profiles.read()`).
+        let _io = self.session_models_io.lock();
         let file = crate::platform::paths::sessions_root().join(SESSION_MODELS_FILE);
         let durable = match std::fs::read_to_string(&file) {
-            Ok(content) => parse_session_models(&content)
-                .ok()
-                .and_then(|parsed| parsed.decoded.get(id).cloned()),
+            Ok(content) => match parse_session_models(&content) {
+                Ok(parsed) => parsed.decoded.get(id).cloned(),
+                // A parse failure falls to the cache rather than reporting
+                // an absence the file does not actually state — the same
+                // fallback `durable_mode_entry` uses for its corrupt-file
+                // read.
+                Err(_) => self.session_models.read().get(id).cloned(),
+            },
             // Absent is authoritative — the mutation path removes the file
             // when its last entry goes away.
             Err(error) if error.kind() == ErrorKind::NotFound => None,

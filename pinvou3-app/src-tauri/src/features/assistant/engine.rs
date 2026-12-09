@@ -1438,7 +1438,7 @@ impl TurnLifecycle {
             return false;
         }
         // 生命周期认领已按 epoch 原子完成;timing 侧条目登记后由发送方绑定
-        // 同一 epoch(`bind_turn_epoch`),按 epoch 精确收口,不再按会话弹队尾
+        // 同一 epoch(登记时由 `start_turn_registered` 同锁绑定),按 epoch 精确收口,不再按会话弹队尾
         // ——晚登记的后续轮次不会被这次取消顺手抹掉(2026-11-26 review 指控 3)。
         crate::features::assistant::timing::finish_turn_by_epoch(
             session_id,

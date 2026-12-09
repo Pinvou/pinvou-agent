@@ -29,7 +29,7 @@ enum ComApartment {
     /// RPC_E_CHANGED_MODE: another apartment owns COM here; continue, and
     /// leave the teardown to that apartment's owner.
     Foreign,
-    /// A real failure (E_OUTOFMEMORY, CO_E_DLLNOTFOUND, E_INVALIDARG, …):
+    /// A real failure (E_OUTOFMEMORY, CO_E_CLASSSTRING, E_INVALIDARG, …):
     /// never dispatch.
     Unavailable,
 }
@@ -203,7 +203,11 @@ mod tests {
 
     const E_OUTOFMEMORY: i32 = 0x8007_000Eu32 as i32;
     const E_INVALIDARG: i32 = 0x8007_0057u32 as i32;
-    const CO_E_DLLNOTFOUND: i32 = 0x8004_01F3u32 as i32;
+    // windows-sys 0.61 Foundation: 0x800401F3 is CO_E_CLASSSTRING
+    // ("Invalid class string"); the DLLNOTFOUND constant is 0x800401F8.
+    // Only the label was wrong - the classification maps any non-S_OK/
+    // S_FALSE/CHANGED_MODE HRESULT to the same failure arm.
+    const CO_E_CLASSSTRING: i32 = 0x8004_01F3u32 as i32;
 
     struct MockGuard(MockState);
 
@@ -324,7 +328,7 @@ mod tests {
             ComApartment::Foreign
         );
         // Real failures: never dispatch.
-        for hr in [E_OUTOFMEMORY, E_INVALIDARG, CO_E_DLLNOTFOUND, -1] {
+        for hr in [E_OUTOFMEMORY, E_INVALIDARG, CO_E_CLASSSTRING, -1] {
             assert_eq!(
                 classify_com_init(hr),
                 ComApartment::Unavailable,
@@ -367,7 +371,7 @@ mod tests {
 
     #[test]
     fn real_com_failure_aborts_before_native_dispatch() {
-        for hr in [E_OUTOFMEMORY, E_INVALIDARG, CO_E_DLLNOTFOUND] {
+        for hr in [E_OUTOFMEMORY, E_INVALIDARG, CO_E_CLASSSTRING] {
             let dispatch = invoke_with_com(
                 OsStr::new("https://example.invalid/#ticket=synthetic-private-value"),
                 33,
