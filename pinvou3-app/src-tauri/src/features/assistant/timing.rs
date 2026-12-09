@@ -2746,6 +2746,8 @@ mod tests {
             ts: format!("1970-01-01T00:00:{timestamp:02}Z"),
             status: None,
             error: None,
+            model_recovery: None,
+            agent_id: None,
             usage: None,
             live: false,
             message_index: None,
