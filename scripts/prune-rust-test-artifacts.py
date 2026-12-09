@@ -72,6 +72,10 @@ def main():
     # r2 review minor: --dry-run lists what would be reclaimed without
     # deleting — the utility is unwired here by design, but the flag lets a
     # maintainer preview the selection before wiring it into a later part.
+    # Wiring caveat (round-7 review m-1): deletion is name+location
+    # based with no age/mtime guard — the wiring part must pin run
+    # ordering (before a build or after it completes, never during),
+    # or in-flight root-package artifacts in deps/out get deleted.
     arguments = sys.argv[1:]
     if arguments and arguments != ['--dry-run']:
         print(f'unknown argument: {arguments}', file=sys.stderr)

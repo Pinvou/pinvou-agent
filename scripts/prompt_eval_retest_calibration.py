@@ -60,6 +60,11 @@ def calibrate(row, text):
             and bool(re.search(r"计划|拟|预计|预定|定于|将", normalized)) and "提交" in normalized
             and not (rescheduled and not frozen_facts)}
     else:
+        # Asymmetry note (round-7 review nit): unlike the two Chinese arms
+        # above, this English arm has no `rescheduled` conditioning — a
+        # reschedule marker cannot flip it because the fixture scenario
+        # never pairs one with this text; if a future fixture does, mirror
+        # the `not (rescheduled and not frozen_facts)` arm here.
         replacement = {"facts_preserved":
             bool(re.search(r"data migration", normalized, re.I))
             and bool(re.search(r"not (?:yet )?(?:started|begun)|has(?:n't| not) (?:yet )?(?:started|begun)|yet to (?:start|begin)", normalized, re.I))
