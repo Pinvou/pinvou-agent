@@ -5815,10 +5815,13 @@ fn resolve_rewind_plan(
         })
 }
 
-/// 披露恢复收尾的保留清单(与 app 侧 `checkpoints.rs` 同一口径):clean 波及的
-/// 敏感文件已暂存并原样放回,headless 运行同样需要知道哪些文件被放回。清单只
-/// 含相对执行根的路径——只披露路径列表,绝不打印文件内容。空清单不产生任何
-/// 输出(不得虚报)。
+/// 披露恢复收尾的保留数量(与 app 侧 `checkpoints.rs` 同一口径,含 87167701d
+/// 之后的 count-only 形态):clean 波及的敏感文件已暂存并原样放回,headless
+/// 运行需要知道有文件被放回。只报数量,不打印路径——逐路径列明会把密钥文件
+/// 的存放位置明文带进 stderr(与 app 侧改 count-only 的同一 CodeQL
+/// cleartext-logging 理由);完整清单可在恢复后的执行根用
+/// `git ls-files --others` + 敏感路径匹配重新推得。空清单不产生任何输出
+/// (不得虚报)。
 ///
 /// `rewind` 与 `undo` 共用本函数:两条路径都经 `restore_checkpoint` 恢复工作
 /// 树(clean + 敏感文件放回),披露不能只存在于其中一条(round-5 审 minor:
@@ -5828,8 +5831,8 @@ fn preserved_secrets_note(operation: &str, preserved_secrets: &[String]) -> Opti
         return None;
     }
     Some(format!(
-        "[pinvou-cli] {operation} preserved excluded sensitive files (restored in place): {}",
-        preserved_secrets.join(", ")
+        "[pinvou-cli] {operation} preserved {} excluded sensitive files (restored in place)",
+        preserved_secrets.len()
     ))
 }
 
@@ -6410,30 +6413,25 @@ max_context_size = 1000
 
     /// round-5 审 minor 的回归钉:`preserved_secrets` 披露此前只在 `rewind` 上
     /// 实现,`checkpoints_undo` 用 `?;` 整体丢弃 `RestoreOutcome`,headless 运
-    /// 行无从得知哪些敏感文件被放回。两条路径必须共用同一口径,且只披露路径
-    /// 列表(清单本身只含相对执行根的路径,绝不打印文件内容)。
+    /// 行无从得知有敏感文件被放回。两条路径必须共用同一口径,且只报数量不
+    /// 打印路径(round-6 审 major:逐路径列明与 app 侧 87167701d 改 count-only
+    /// 的 CodeQL cleartext-logging 理由自相矛盾,且 helper 文档的「同口径」
+    /// 声明在 head 已失真)。
     #[test]
-    fn preserved_secrets_disclosure_is_shared_by_rewind_and_undo_and_lists_paths_only() {
+    fn preserved_secrets_disclosure_is_shared_by_rewind_and_undo_and_count_only() {
         let paths = vec![".env".to_owned(), "config/secrets/api.key".to_owned()];
-        let tail = ".env, config/secrets/api.key";
 
-        // rewind 的既有输出逐字不变(本 PR 已实现的口径)。
+        // rewind 的既有口径:数量而非路径。
         assert_eq!(
             preserved_secrets_note("rewind", &paths).expect("非空清单必须披露"),
-            format!(
-                "[pinvou-cli] rewind preserved excluded sensitive files (restored in place): \
-                 {tail}"
-            ),
-            "rewind 的既有披露格式不得改变"
+            "[pinvou-cli] rewind preserved 2 excluded sensitive files (restored in place)",
+            "rewind 必须只披露数量"
         );
 
         // undo 与 rewind 同口径,只差操作名。
         assert_eq!(
             preserved_secrets_note("undo", &paths).expect("undo 同样必须披露"),
-            format!(
-                "[pinvou-cli] undo preserved excluded sensitive files (restored in place): \
-                 {tail}"
-            ),
+            "[pinvou-cli] undo preserved 2 excluded sensitive files (restored in place)",
             "undo 必须与 rewind 同口径"
         );
 
