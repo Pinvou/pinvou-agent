@@ -308,6 +308,54 @@ function tauriCommandIndex(args) {
   return -1;
 }
 
+// The CLI's value-taking shorts; a token's first such short owns the rest of
+// the token (clap's attached-value rule).
+const SHORT_VALUE_CHARS = new Set(["b", "c", "f", "r", "t"]);
+
+/**
+ * Expand a clap combined-short group into the value its value-taking short
+ * carries, if any. Clap merges boolean shorts and one value-taking short in
+ * a single token: `-dc x`, `-dcx` and `-dc=x` all feed `x` to `--config`
+ * (probed on the pinned CLI: `bundle -dc '{'` → "invalid value '{' for
+ * '--config <CONFIG>'"). Bytes before the value short are boolean shorts;
+ * the value short takes the rest of the token (one leading `=` stripped) or,
+ * when nothing follows it in the token, the NEXT token. Without this
+ * expansion a staging config carried as `-dc <path>` was invisible to every
+ * argv scanner below — the gate missed it and the legacy path silently
+ * degraded the staging (probed end-to-end, round-5 fix).
+ *
+ * @param {string[]} args Full argument list passed to tauri.
+ * @param {number} index Index of the group token.
+ * @param {string} flagChar The value-taking short character to expand.
+ * @returns {{value: string, consumesNext: boolean} | null} The group value,
+ *   or null when the token is not a group carrying `flagChar`.
+ */
+function shortGroupValue(args, index, flagChar) {
+  const token = args[index];
+  if (token.length < 3 || !token.startsWith("-") || token[1] === "-") return null;
+  // A value short in the first position owns the whole remainder (the
+  // attached-short branches handle that spelling); this helper only expands
+  // groups whose value short sits behind boolean shorts.
+  if (SHORT_VALUE_CHARS.has(token[1])) return null;
+  const at = token.indexOf(flagChar, 2);
+  if (at === -1) return null;
+  // Another value short between position 1 and `at` would own the rest of
+  // the token upstream, leaving nothing for `flagChar` — mirror that by not
+  // recognizing the member. Unknown shorts there are rejected by the CLI at
+  // arg-parse, so any classification is moot for them.
+  for (const ch of token.slice(2, at)) {
+    if (SHORT_VALUE_CHARS.has(ch)) return null;
+  }
+  let value = token.slice(at + 1);
+  if (value.startsWith("=")) value = value.slice(1);
+  if (value.length === 0) {
+    // `-dc` with the value in the next token — clap takes it from there; a
+    // missing next token is the CLI's "a value is required" error.
+    return { value: args[index + 1] ?? "", consumesNext: true };
+  }
+  return { value, consumesNext: false };
+}
+
 function configSpecs(args) {
   const specs = [];
   for (let index = 0; index < args.length; index += 1) {
@@ -316,7 +364,13 @@ function configSpecs(args) {
       specs.push(args[index + 1]);
       index += 1;
     } else if (args[index].startsWith("--config=")) {
-      specs.push(args[index].slice("--config=".length));
+      const value = args[index].slice("--config=".length);
+      // Same empty-value verdict as `-c=`: an empty spec is the one shape
+      // no scanner can classify, and the CLI fails it at config read
+      // ("failed to read configuration file"), so refuse here like the
+      // attached short does instead of pushing an invisible "" spec.
+      if (!value) throw new Error("--config 缺少配置值");
+      specs.push(value);
     } else if (args[index].startsWith("-c=")) {
       // clap strips the `=` from an attached short value, so `-c=x` applies
       // config x exactly like `--config x` (probed on the pinned CLI: the
@@ -330,6 +384,17 @@ function configSpecs(args) {
       // `windowsBundleTargets` already reads for `-b`; the pinned CLI
       // applies it as the config, so the gate must see it too.
       specs.push(args[index].slice(2));
+    } else {
+      const group = shortGroupValue(args, index, "c");
+      if (group) {
+        // Combined-short group member (`-dc x`, `-dcx`, `-dc=x`): the CLI
+        // applies the value exactly like `--config x`, so the gate must see
+        // it too. An empty value (`-dc=`) is the CLI's "a value is
+        // required" arg-parse error, same verdict as `-c=`.
+        if (!group.value) throw new Error("--config 缺少配置值");
+        specs.push(group.value);
+        if (group.consumesNext) index += 1;
+      }
     }
   }
   return specs;
@@ -360,6 +425,18 @@ function windowsBundleTargets(args) {
     } else if (argument.startsWith("-b") && argument.length > 2) {
       // clap-legal attached-short value: `-bnsis`.
       explicit.push(argument.slice(2));
+    } else {
+      const group = shortGroupValue(args, index, "b");
+      if (group) {
+        // Combined-short group member (`-db nsis`, `-dbnsis`, `-db=nsis`):
+        // upstream reads bundles=nsis exactly like `-b nsis` (probed), so
+        // the target scan must see it or `-db nsis` would resolve to the
+        // default [msi, nsis] and mislead both the exactly-nsis gate and
+        // the installer staging. An empty value (`-db=`) filters to
+        // nothing and hits the same refusal as `--bundles ,`.
+        explicit.push(group.value);
+        if (group.consumesNext) index += 1;
+      }
     }
   }
   if (explicit.length === 0 || explicit.includes("all")) return ["msi", "nsis"];
@@ -426,10 +503,11 @@ function stagedRelativeFiles(root) {
     for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
       const relative = prefix ? `${prefix}/${entry.name}` : entry.name;
       if (entry.isSymbolicLink()) {
-        // The ps1 authority stages plain files (it refuses reparse points);
-        // a symlink would make the set comparison below blind to a target
-        // swapped after collection. Throw — the caller turns any walk error
-        // into a refusal.
+        // The ps1 stages via `robocopy /E`, which follows links rather than
+        // refusing them, so this walk is the only symlink refusal in the
+        // staging pipeline. A symlink would make the set comparison below
+        // blind to a target swapped after collection. Throw — the caller
+        // turns any walk error into a refusal.
         throw new Error(`unexpected symlink in the staged tree: ${relative}`);
       }
       if (entry.isDirectory()) walk(path.join(directory, entry.name), relative);
@@ -597,13 +675,19 @@ function assertValidatedNsisStaging({ tauriRoot = TAURI_ROOT } = {}) {
  * pinned CLI), so a raw-textual miss would silently delegate the real staging
  * config to the legacy double-staging path — the overlay injection ahead of
  * the caller's `--config` that makes its null overrides delete the runtime's
- * resource mappings. With resolution-first every OS-equivalent spelling of
- * the staging config engages the gate; a spec that resolves elsewhere is
- * refused by the canonical-path check; the only fail-open shape left is a
- * spec whose resolved path does not end-anchor the suffix at all, i.e. a
- * genuinely different file that is not the staging config. An invocation on
- * any other subcommand that carries a suffix-matching config is refused,
- * never delegated to the legacy path. The verification throws rather than
+ * resource mappings. `path.resolve` is purely lexical, so resolution-first
+ * alone still misses alias spellings the CLI's file reads open as the real
+ * staging config — a symlinked parent segment (`alias → src-tauri`, spelled
+ * `-c alias/target/release/nsis-stage/…`, probed end-to-end) or the Win32
+ * normalization classes (trailing dot/space, `::$DATA`, 8.3 short names).
+ * Those are closed by a second pass: a spec whose basename resembles the
+ * staging config's engages the gate when `fs.realpathSync` proves it names
+ * the same file as the canonical config. An alias whose realpath differs —
+ * a same-named copy at another path — keeps riding the legacy path by
+ * design (the gate's contract is the staged file's identity; recorded
+ * follow-up together with inline JSON). An invocation on any other
+ * subcommand that carries a suffix-matching config is refused, never
+ * delegated to the legacy path. The verification throws rather than
  * returning false: refusing is the only safe answer when the staging cannot
  * be confirmed.
  *
@@ -630,12 +714,41 @@ function usesValidatedNsisStaging(args, options = {}) {
     spec,
     path.resolve(path.dirname(tauriRoot), spec.replaceAll("\\", "/")),
   ]);
-  const matches = resolvedSpecs.filter(([, resolved]) =>
-    `/${resolved.replaceAll("\\", "/")}`.toLowerCase().endsWith(NSIS_STAGING_CONFIG_SUFFIX));
+  // Realpath identity for the alias spellings `path.resolve` cannot
+  // normalize (see the JSDoc). Resolved lazily: on a clean checkout the
+  // canonical config does not exist and no spec names it, so the common
+  // path never touches the filesystem.
+  const realpathOf = (resolved) => {
+    try {
+      return fs.realpathSync.native(resolved);
+    } catch {
+      return null;
+    }
+  };
+  const canonicalRealPath = realpathOf(canonical);
+  const stagingBasename = path.basename(canonical).toLowerCase();
+  const resemblesStagingConfig = (resolved) => {
+    const base = resolved.replaceAll("\\", "/").split("/").pop()
+      .toLowerCase().split("::")[0].replace(/[.\s]+$/g, "");
+    return base === stagingBasename;
+  };
+  const matches = resolvedSpecs.filter(([, resolved]) => {
+    if (`/${resolved.replaceAll("\\", "/")}`.toLowerCase().endsWith(NSIS_STAGING_CONFIG_SUFFIX)) {
+      return true;
+    }
+    if (!resemblesStagingConfig(resolved)) return false;
+    // An alias spelling of some other file must not widen the gate: engage
+    // only when both paths resolve to the same file. A missing file stays
+    // false — the CLI cannot open it either, so the legacy path dies loudly.
+    const specRealPath = realpathOf(resolved);
+    return specRealPath !== null && canonicalRealPath !== null
+      && samePath(specRealPath, canonicalRealPath);
+  });
   if (matches.length === 0) return false;
 
   for (const [spec, resolved] of matches) {
-    if (!samePath(resolved, canonical)) {
+    const identity = realpathOf(resolved) ?? resolved;
+    if (!samePath(identity, canonicalRealPath ?? canonical)) {
       throw new Error(
         `Refusing to skip Windows runtime staging: --config ${spec} is not the`
         + ` NSIS staging config ${canonical}.`,
@@ -701,6 +814,57 @@ function usesValidatedNsisStaging(args, options = {}) {
  * @returns {{args: string[], noBundle: boolean}} The args without the
  *   request, and whether at least one `none` request was found.
  */
+/**
+ * Every bundle-type word a `-b` spelling carries in a single token, for the
+ * conflict scan below: the attached-short forms (`-bnsis`, `-bnsis,deb`) and
+ * the combined-short group forms (`-dbnsis` — boolean shorts before `b`
+ * carry no value, so the same real-type check applies; left unscanned the
+ * token would sit next to the injected `--no-bundle`, where upstream
+ * silently lets `--no-bundle` win).
+ *
+ * @param {string} argument A single argv token.
+ * @returns {string[]} The comma-separated bundle-type words, possibly empty.
+ */
+function attachedOrGroupBundleValues(argument) {
+  if (argument.startsWith("-b") && argument.length > 2) {
+    return argument.slice(2).split(",");
+  }
+  if (
+    argument.length > 2
+    && argument.startsWith("-")
+    && argument[1] !== "-"
+    && !SHORT_VALUE_CHARS.has(argument[1])
+  ) {
+    const at = argument.indexOf("b", 2);
+    if (at !== -1 && ![...argument.slice(2, at)].some((ch) => SHORT_VALUE_CHARS.has(ch))) {
+      return argument.slice(at + 1).replace(/^=/, "").split(",");
+    }
+  }
+  return [];
+}
+
+/**
+ * Whether the token is a combined-short group whose value short is `b` with
+ * the value in the NEXT token (`-db nsis`): upstream applies that value as
+ * the bundles request, so next to an absorbed `--no-bundle` it is the same
+ * silent win the conflict scan exists for. The attached forms
+ * (`-dbnsis`, `-db=nsis,deb`) carry their value words inside the token and
+ * are covered by `attachedOrGroupBundleValues`.
+ *
+ * @param {string} argument A single argv token.
+ * @returns {boolean} Whether the token is a space-form `b` group.
+ */
+function isSpaceFormGroupBundles(argument) {
+  if (argument.length < 3 || !argument.startsWith("-") || argument[1] === "-") return false;
+  if (SHORT_VALUE_CHARS.has(argument[1])) return false;
+  const at = argument.indexOf("b", 2);
+  if (at === -1) return false;
+  for (const ch of argument.slice(2, at)) {
+    if (SHORT_VALUE_CHARS.has(ch)) return false;
+  }
+  return argument.slice(at + 1).replace(/^=/, "") === "";
+}
+
 function extractBundlesNone(args) {
   const rest = [];
   let none = false;
@@ -723,7 +887,17 @@ function extractBundlesNone(args) {
     ) {
       none = true;
     } else {
-      rest.push(argument);
+      // Combined-short group member carrying the wrapper-owned request
+      // (`-dbnone`, or `-db none` — boolean shorts before `b`, probed
+      // upstream as bundles=none). Same absorption family as `-bnone`; any
+      // other group value is a real bundle request and stays for the CLI.
+      const group = shortGroupValue(args, index, "b");
+      if (group && group.value === "none") {
+        none = true;
+        if (group.consumesNext) index += 1;
+      } else {
+        rest.push(argument);
+      }
     }
   }
   return { args: rest, noBundle: none };
@@ -816,14 +990,22 @@ function bundlesNonePlan(args) {
           || argument === "-b"
           || argument.startsWith("--bundles=")
           || argument.startsWith("-b=")
-          // clap-legal attached-short value (`-bmsi`, `-bnsis,deb`): the
-          // same spelling family `extractBundlesNone` reads for `-bnone`.
-          // Left unscanned it would sit next to the injected `--no-bundle`,
-          // where the CLI silently lets --no-bundle win — so scan the value
-          // for a real bundle type like the other spellings. Case variants
-          // (`-bNone`) stay behind: upstream rejects them at arg-parse.
-          || (argument.startsWith("-b") && argument.length > 2
-            && argument.slice(2).split(",").some((value) => CLI_BUNDLE_TYPES.has(value))));
+          // clap-legal attached-short value (`-bmsi`, `-bnsis,deb`) and the
+          // combined-short group members (`-dbnsis`, `-db=nsis,deb`): the
+          // same spelling families `extractBundlesNone` reads for `-bnone`/
+          // `-dbnone`. Left unscanned they would sit next to the injected
+          // `--no-bundle`, where the CLI silently lets --no-bundle win — so
+          // scan the value for a real bundle type like the other spellings.
+          // Case variants (`-bNone`) stay behind: upstream rejects them at
+          // arg-parse.
+          || attachedOrGroupBundleValues(argument)
+            .some((value) => CLI_BUNDLE_TYPES.has(value))
+          // Combined-short space form (`-db` with the value in the next
+          // token): the group is another bundles spelling whose value the
+          // CLI applies, so it conflicts like the bare flags above. Its
+          // value word sits in the next token, so the real-type scan above
+          // cannot see it.
+          || isSpaceFormGroupBundles(argument));
         if (conflicting) throw bundlesNoneConflictError();
         // The space-separated continuation of the absorbed spelling, same
         // conflict: `--bundles none deb` is one multi-value option upstream,
@@ -848,13 +1030,26 @@ function bundlesNonePlan(args) {
             throw bundlesNoneConflictError();
           }
           if (
-            args[index] === "-bnone"
-            && CLI_BUNDLE_TYPES.has(args[index + 1])
+            (
+              args[index] === "-bnone"
+              || shortGroupValue(args, index, "b")?.value === "none"
+            )
+            && CLI_BUNDLE_TYPES.has(
+              // `-bnone deb`/`-dbnone deb` take the continuation from the
+              // next token; the group-space form `-db none deb` takes it
+              // from the one after (the group consumed `none`).
+              shortGroupValue(args, index, "b")?.consumesNext
+                ? args[index + 2]
+                : args[index + 1],
+            )
           ) {
-            // Attached-short spelling of the absorbed request, same
-            // continuation conflict: `-bnone deb` upstream is `-b none deb`
-            // — one multi-value option — and the absorbed `none` would leave
-            // `deb` as a bare runner positional.
+            // Attached-short or group spelling of the absorbed request,
+            // same continuation conflict. Probed on the pinned CLI,
+            // upstream rejects `-bnone deb` outright at arg-parse
+            // ("unexpected argument 'deb' found" — an attached short takes
+            // exactly one value, so `deb` becomes a positional); the throw
+            // is belt-and-braces over-refusal kept for the group
+            // spellings, whose upstream verdict is the same rejection.
             throw bundlesNoneConflictError();
           }
         }
