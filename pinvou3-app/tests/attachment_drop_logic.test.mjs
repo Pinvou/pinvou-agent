@@ -82,7 +82,7 @@ assert.match(
 );
 assert.equal(
   (tauriChatBridgeSource.match(
-    /if \(state\.activeSessionId !== sid\) \{\s*return abandonToOwnSession\(\);/g,
+    /if \(composerSource\.deleted \|\| state\.activeSessionId !== sid\) \{\s*return abandonToOwnSession\(\);/g,
   ) || []).length,
   4,
   'every navigation-interrupted send branch must release attachments and route its return on the restore verdict (#406; round-8 M1 — refs-only resolves false so the caller keeps the chips armed), leaving no stale chip for the next session',

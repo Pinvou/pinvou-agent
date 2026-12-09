@@ -2173,6 +2173,9 @@
   }
   function applyDeletedSession(id) {
     if (typeof id !== "string" || !id) return false;
+    for (const source of activeComposerSends.get(state) || []) {
+      if (source.sessionId === id) source.deleted = true;
+    }
     invalidateScheduledRecentRunsForSession(id);
     purgeSessionBuffer(id);
     state.sessions = state.sessions.filter(function (session) { return session.id !== id; });
@@ -6363,6 +6366,25 @@
     return record;
   }
 
+  // A late event may recreate a buffer after deletion. Track the source
+  // independently for the lifetime of each pending composer send.
+  const activeComposerSends = new WeakMap();
+  async function trackComposerSend(state, send) {
+    let pending = activeComposerSends.get(state);
+    if (!pending) {
+      pending = new Set();
+      activeComposerSends.set(state, pending);
+    }
+    const source = { sessionId: state.activeSessionId, deleted: false };
+    pending.add(source);
+    try {
+      return await send(source);
+    } finally {
+      pending.delete(source);
+      if (!pending.size) activeComposerSends.delete(state);
+    }
+  }
+
   let unsentDraftId = 0;
 
   function retainUnsentDraft(state, text, notify) {
@@ -6399,6 +6421,7 @@
     STATE_SLICE_FIELDS,
     // F-FE13-2：assistant_done 时间线记录构建器（无 deps，静态共享）。
     buildAssistantDoneTimelineRecord,
+    trackComposerSend,
     retainUnsentDraft,
     takeUnsentDraft,
   });

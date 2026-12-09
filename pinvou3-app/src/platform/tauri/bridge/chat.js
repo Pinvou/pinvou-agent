@@ -710,8 +710,13 @@ function rebuiltQueuedMetaPayload(item, userText) { return pinvouSharedtauriChat
   //                restore, the voice lane's restoreTaskDraft retry).
   // Main-path send failures still throw (surfaceFailure) and the caller
   // restores through its catch.
+  function sendMessage(text, meta, voiceOwner, composerMode, options) {
+    return window.PinvouBridgeShared.trackComposerSend(state, composerSource =>
+      sendComposerMessage(text, meta, voiceOwner, composerMode, options, composerSource));
+  }
+
   // eslint-disable-next-line sonarjs/cognitive-complexity -- single send state machine (ownership guard + first-turn materialization + busy steer); split tracked separately
-  async function sendMessage(text, meta, voiceOwner, composerMode, options) {let pinvouSharedtauriChatN31666Cache = null;
+  async function sendComposerMessage(text, meta, voiceOwner, composerMode, options, composerSource) {let pinvouSharedtauriChatN31666Cache = null;
 function pinvouSharedtauriChatN31666() {
   if (!pinvouSharedtauriChatN31666Cache) pinvouSharedtauriChatN31666Cache = window.PinvouBridgeShared.create("tauriChat:31666", { state, sid: { get value() { return sid; } } });
   return pinvouSharedtauriChatN31666Cache;
@@ -813,6 +818,7 @@ function pinvouSharedtauriChatN31666() {
       if (meta) meta.materializedSessionId = materialized;
     }
     const sid = state.activeSessionId;
+    composerSource.sessionId = sid;
     // An async writeback/task send explicitly carries its operationId: hand it
     // to the submission gate before the bridge resolves the current session
     // (the first turn's backend admission associates the real session).
@@ -835,18 +841,19 @@ function pinvouSharedtauriChatN31666() {
     function abandonToOwnSession() {
       abandonPreparedAttachments();
       if (options?.restoreToDraft === false) return false;
-      return restoreSteerText(sid, text) || retainUnsentDraft(text) ? "restored" : false;
+      if (!composerSource.deleted && restoreSteerText(sid, text)) return "restored";
+      return retainUnsentDraft(text) ? "restored" : false;
     }
     try {
       await adoptManagedAttachments(readyAttachments, sid);
     } catch (error) {
-      if (state.activeSessionId !== sid) {
+      if (composerSource.deleted || state.activeSessionId !== sid) {
         return abandonToOwnSession();
       }
       addSystemItem(bt("deviceUploadFailed") + String(error && error.message ? error.message : error));
       return false;
     }
-    if (state.activeSessionId !== sid) {
+    if (composerSource.deleted || state.activeSessionId !== sid) {
       return abandonToOwnSession();
     }
     if (!isVisibleModeAllowed()) return false;
@@ -1001,7 +1008,7 @@ function restoreUiTurnState(consumed) { return pinvouSharedtauriChatN31666().res
     }
     if (activeTurnBuffer && activeTurnBuffer.remoteTurnActive &&
         !(await reconcileRemoteTurn(sid))) {
-      if (state.activeSessionId !== sid) {
+      if (composerSource.deleted || state.activeSessionId !== sid) {
         return abandonToOwnSession();
       }
       recordAuthoritySyncDiagnostic("remote_sync_blocked_action", Object.assign({
@@ -1010,7 +1017,7 @@ function restoreUiTurnState(consumed) { return pinvouSharedtauriChatN31666().res
       addAuthoritySyncNotice(bt("remoteTurnSyncing"));
       return false;
     }
-    if (state.activeSessionId !== sid) {
+    if (composerSource.deleted || state.activeSessionId !== sid) {
       return abandonToOwnSession();
     }
     if (!isVisibleModeAllowed()) return false;
@@ -1044,7 +1051,7 @@ function restoreUiTurnState(consumed) { return pinvouSharedtauriChatN31666().res
         expectedMode,
       );
     } catch (err) {
-      if (state.activeSessionId === sid) {
+      if (!composerSource.deleted && state.activeSessionId === sid) {
         restoreUiTurnState(preparation.snapshot);
         notify();
       } else if (options?.restoreToDraft === false) {
