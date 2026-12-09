@@ -1812,10 +1812,10 @@ test('pre-dispatch abandon paths resolve on the restore verdict (round-8 M1)', (
   // one abandonToOwnSession helper that owns the verdict-shaped return).
   // Late Web rejection is covered in session_nav_race_web.test.mjs.
   const [webBeforeAdmission] = webSource.split('const accepted = await doSendFor(', 1);
-  assert.equal((chatSource.match(/if \(state\.activeSessionId !== sid\) \{\s*return abandonToOwnSession\(\);/g) || []).length, 4);
-  assert.equal((webBeforeAdmission.match(/return abandonToOwnSession\(\);/g) || []).length, 2);
-  assert.match(chatSource, /function abandonToOwnSession\(\) \{\s*abandonPreparedAttachments\(\);\s*if \(options\?\.restoreToDraft === false\) return false;\s*return restoreSteerText\(sid, text\) \|\| retainUnsentDraft\(text\) \? "restored" : false;/);
-  assert.match(webSource, /function abandonToOwnSession\(\) \{\s*if \(options\?\.restoreToDraft === false\) return false;\s*return restoreComposerText\(sid, text\) \|\| retainUnsentDraft\(text\) \? "restored" : false;/);
+  assert.equal((chatSource.match(/if \(composerSource\.deleted \|\| state\.activeSessionId !== sid\) \{\s*return abandonToOwnSession\(\);/g) || []).length, 4);
+  assert.equal((webBeforeAdmission.match(/if \(composerSource\.deleted \|\| state\.activeSessionId !== sid\) \{\s*(?:(?:\/\/[^\n]*)\n\s*)*return abandonToOwnSession\(\);/g) || []).length, 2);
+  assert.match(chatSource, /function abandonToOwnSession\(\) \{\s*abandonPreparedAttachments\(\);\s*if \(options\?\.restoreToDraft === false\) return false;\s*if \(!composerSource\.deleted && restoreSteerText\(sid, text\)\) return "restored";\s*return retainUnsentDraft\(text\) \? "restored" : false;/);
+  assert.match(webSource, /function abandonToOwnSession\(\) \{\s*if \(options\?\.restoreToDraft === false\) return false;\s*if \(!composerSource\.deleted && restoreComposerText\(sid, text\)\) return "restored";\s*return retainUnsentDraft\(text\) \? "restored" : false;/);
   // Materialize abort: the scoped recovery restores the stripped body, and
   // a refs-only message (nothing restorable) resolves "restored" as well —
   // the abort semantics are unchanged and the caller's failure tail needs

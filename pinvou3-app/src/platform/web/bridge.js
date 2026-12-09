@@ -3213,8 +3213,13 @@ function rebuiltQueuedMetaPayload(item, userText) { return pinvouSharedweb().reb
   // - false        nothing dispatched and the text was NOT restored
   //                (notice-only early returns / admission rejected) — the
   //                caller owns putting the draft back.
+  function sendMessage(text, meta, voiceOwner, _composerMode, options) {
+    return window.PinvouBridgeShared.trackComposerSend(state, composerSource =>
+      sendComposerMessage(text, meta, voiceOwner, _composerMode, options, composerSource));
+  }
+
   // eslint-disable-next-line sonarjs/cognitive-complexity -- single send state machine mirroring the tauri lane (ownership guard + first-turn materialization + admission); split tracked separately
-  async function sendMessage(text, meta, voiceOwner, _composerMode, options) {let pinvouSharedwebN247496Cache = null;
+  async function sendComposerMessage(text, meta, voiceOwner, _composerMode, options, composerSource) {let pinvouSharedwebN247496Cache = null;
 function pinvouSharedwebN247496() {
   if (!pinvouSharedwebN247496Cache) pinvouSharedwebN247496Cache = window.PinvouBridgeShared.create("web:247496", { state, sid: { get value() { return sid; } } });
   return pinvouSharedwebN247496Cache;
@@ -3293,6 +3298,7 @@ function pinvouSharedwebN247496() {
       if (meta) meta.materializedSessionId = materialized;
     }
     const sid = state.activeSessionId;
+    composerSource.sessionId = sid;
     // In-bridge submission gate (mirrors the tauri chat bridge): any future
     // dispatch path carrying a voice operation id parks here, so a cancel
     // racing the send waits for admission instead of recording a
@@ -3330,7 +3336,8 @@ function restoreUiTurnState(consumed) { return pinvouSharedwebN247496().restoreU
     // non-dispatch recovery keeps its chips armed (round-8 M1).
     function abandonToOwnSession() {
       if (options?.restoreToDraft === false) return false;
-      return restoreComposerText(sid, text) || retainUnsentDraft(text) ? "restored" : false;
+      if (!composerSource.deleted && restoreComposerText(sid, text)) return "restored";
+      return retainUnsentDraft(text) ? "restored" : false;
     }
     function queuePrepared(prepared) {
       state.queued.push(makeQueuedMessage(
@@ -3359,7 +3366,7 @@ function restoreUiTurnState(consumed) { return pinvouSharedwebN247496().restoreU
     }
     if (activeTurnBuffer && activeTurnBuffer.remoteTurnActive &&
         !(await reconcileRemoteTurn(sid))) {
-      if (state.activeSessionId !== sid) {
+      if (composerSource.deleted || state.activeSessionId !== sid) {
         // The user navigated away during the hydrate: the text goes back to
         // the session it was typed in (buffer draft), never into the session
         // now on screen (issue #406).
@@ -3373,7 +3380,7 @@ function restoreUiTurnState(consumed) { return pinvouSharedwebN247496().restoreU
     }
     // The authoritative hydrate above is asynchronous. Never let an input that
     // originated in Session A drift into Session B if the user navigated away.
-    if (state.activeSessionId !== sid) {
+    if (composerSource.deleted || state.activeSessionId !== sid) {
       return abandonToOwnSession();
     }
     if (!isVisibleModeAllowed()) return false;
@@ -3403,7 +3410,7 @@ function restoreUiTurnState(consumed) { return pinvouSharedwebN247496().restoreU
       settleAcceptedVoiceSubmission(meta, sid);
       return true;
     }
-    if (state.activeSessionId !== sid) {
+    if (composerSource.deleted || state.activeSessionId !== sid) {
       return abandonToOwnSession();
     }
     // Admission rejected (notice already surfaced by doSendFor): nothing was
