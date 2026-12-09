@@ -34,14 +34,15 @@
 // outside a registered cover slot (a stray `newpet/cover.webp` and a stray
 // `notes.txt` still ride through; no consumer globs the tree,
 // pet-registry.js imports exact paths). Also beyond this gate's claim:
-// WebP container semantics beyond the header dimensions (VP8X flags such as
-// alpha/animation, RIFF declared-size vs actual bytes, chunk ordering), extra
-// keys in pet.json, whether each registered loader's import path points at
+// WebP container semantics beyond the dimensions/size legs below (VP8X flags
+// such as alpha/animation, chunk ordering, ALPH sidecars), extra keys in
+// pet.json, whether each registered loader's import path points at
 // its OWN pet's assets (a cross-wired loader passes every leg here — the
 // paths are hand-written imports in pet-registry.js), and the Windows-side
-// filesystem semantics of the symlink and case legs (junctions and
-// case-insensitive lookups are exercised only in the Windows release job,
-// not by these Linux fixtures).
+// filesystem semantics of the symlink and case legs: these Linux fixtures
+// cannot observe the `\\`→`/` message normalization (Linux never emits
+// backslashes) or the unprivileged-skip path; the suite also runs on the
+// windows-codex-runtime-test CI leg, where those legs are live.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -54,11 +55,38 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const appRoot = path.resolve(here, '..');
 const realAssetRoot = path.join(appRoot, 'src', 'assets', 'pet');
 
-// Minimal RIFF/WEBP/VP8X container: the validator only parses the chunk
-// headers (webpDimensions reads the VP8X canvas fields), so a synthetic
-// header is enough to exercise the dimension gates without shipping image
-// data.
+// Minimal RIFF/WEBP/VP8X+VP8 container. The validator reads the VP8X canvas
+// fields but refuses a VP8X-only file (no image payload — a header-valid
+// stub with junk once passed the gate), so the fixture carries a minimal
+// lossy `VP8 ` chunk with the same dimensions. The canvas fields stay
+// authoritative for the dimension legs.
 function vp8xWebp(width, height) {
+  const vp8x = Buffer.alloc(18);
+  vp8x.write('VP8X', 0, 'ascii');
+  vp8x.writeUInt32LE(10, 4); // VP8X chunk payload size
+  vp8x.writeUInt8(0, 8); // flags: no exotic EXIF/XMP/alpha legs
+  // Canvas dims at payload+4/+7 (3 bytes each), same offsets the validator reads.
+  vp8x.writeUIntLE(width - 1, 12, 3);
+  vp8x.writeUIntLE(height - 1, 15, 3);
+  const vp8 = Buffer.alloc(18);
+  vp8.write('VP8 ', 0, 'ascii');
+  vp8.writeUInt32LE(10, 4); // VP8 chunk payload size
+  vp8[8 + 3] = 0x9d; // start code, same layout vp8Webp pins below
+  vp8[8 + 4] = 0x01;
+  vp8[8 + 5] = 0x2a;
+  vp8.writeUInt16LE(width & 0x3fff, 8 + 6);
+  vp8.writeUInt16LE(height & 0x3fff, 8 + 8);
+  const header = Buffer.alloc(12);
+  header.write('RIFF', 0, 'ascii');
+  header.writeUInt32LE(vp8x.length + vp8.length, 4); // RIFF payload size = file size - 8
+  header.write('WEBP', 8, 'ascii');
+  return Buffer.concat([header, vp8x, vp8]);
+}
+
+// The VP8X-only stub shape: declares extended canvas dimensions but carries
+// no VP8/VP8L image payload. Used to pin the no-payload refusal (a
+// header-valid stub with junk bytes once passed both modes).
+function vp8xOnlyWebp(width, height) {
   const buffer = Buffer.alloc(30);
   buffer.write('RIFF', 0, 'ascii');
   buffer.writeUInt32LE(22, 4); // RIFF payload size = file size - 8
@@ -106,6 +134,10 @@ function stageAppRoot(t) {
   // redirect. Not importing the shared module also keeps its process-level
   // beforeExit/SIGINT/SIGTERM handlers out of this plain node:test file.
   const base = process.env.PINVOU_CI_FIXTURE_ROOT || os.tmpdir();
+  // The redirect is test-only and ambient-valued: create the base when a
+  // developer points it at a not-yet-existing directory, so the failure is
+  // not a bare ENOENT from inside mkdtempSync.
+  fs.mkdirSync(base, { recursive: true });
   const root = fs.mkdtempSync(path.join(base, 'pinvou-pet-gate-'));
   t.after(() => {
     fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
@@ -189,6 +221,86 @@ test('a cover with an unparsable WebP header must fail the gate', (t) => {
   const result = runValidator(staged);
   assert.equal(result.status, 1, 'a non-WebP cover must fail closed');
   assert.match(result.stderr, /langlang cover is invalid or missing: invalid WebP RIFF header/);
+});
+
+test('a header-valid WebP stub with no image payload must fail both modes', (t) => {
+  // A VP8X chunk declaring the right canvas dimensions followed by junk once
+  // passed normal AND release mode: the parser returned the canvas dims
+  // without ever requiring an image payload chunk (probed round-5). The
+  // no-payload refusal closes that; both modes are pinned because the
+  // release gate is the one that ships.
+  for (const args of [[], ['--release']]) {
+    const staged = stageAppRoot(t);
+    fs.writeFileSync(
+      path.join(staged.assetRoot, 'langlang', 'cover.webp'),
+      vp8xOnlyWebp(192, 208),
+    );
+    const result = runValidator(staged, { args });
+    assert.equal(result.status, 1, `a VP8X-only stub must fail closed (args: ${args})`);
+    assert.match(
+      result.stderr,
+      /langlang cover is invalid or missing: WebP declares extended dimensions but carries no VP8\/VP8L image payload/,
+    );
+  }
+});
+
+test('a WebP whose declared RIFF size exceeds the file must fail the gate', (t) => {
+  // Truncated-download shape: the header and a payload chunk are present but
+  // the RIFF declared size promises bytes that are not there.
+  const staged = stageAppRoot(t);
+  const truncated = vp8xWebp(192, 208);
+  truncated.writeUInt32LE(truncated.length, 4); // declared payload > actual
+  fs.writeFileSync(path.join(staged.assetRoot, 'langlang', 'cover.webp'), truncated);
+  const result = runValidator(staged);
+  assert.equal(result.status, 1, 'a declared-size mismatch must fail closed');
+  assert.match(
+    result.stderr,
+    /langlang cover is invalid or missing: WebP RIFF declared size exceeds the actual file length/,
+  );
+});
+
+test('a non-regular file at a registered slot must fail the gate without hanging', (t) => {
+  // readFile on a FIFO with no writer blocks forever; the lstat legs only
+  // refused symlinks, so a named pipe at a registered slot wedged the
+  // release build instead of failing it (probed round-5). mkfifo is a
+  // coreutils tool: hosts without it skip (the Windows CI leg covers the
+  // symlink legs instead).
+  const probe = spawnSync('mkfifo', ['--version'], { encoding: 'utf8' });
+  if (probe.error || probe.status !== 0) {
+    t.skip('mkfifo is not available on this host');
+    return;
+  }
+  const staged = stageAppRoot(t);
+  const fifoPath = path.join(staged.assetRoot, 'lingling', 'cover.webp');
+  fs.rmSync(fifoPath);
+  assert.equal(spawnSync('mkfifo', [fifoPath]).status, 0);
+  const result = runValidator(staged);
+  assert.equal(result.status, 1, 'a FIFO at a registered slot must fail closed');
+  assert.match(result.stderr, /registered slot is not a regular file: lingling\/cover\.webp/);
+});
+
+test('a manifest that is not an array must produce the formatted report in release mode', (t) => {
+  // A scalar manifest fails validateManifest, but the raw value used to flow
+  // into the release placeholder loop and crash with a bare TypeError —
+  // discarding every accumulated error message before the report printed
+  // (probed round-5). The gate must fail closed with the real errors named.
+  const staged = stageAppRoot(t);
+  const manifestPath = path.join(staged.root, 'src', 'features', 'pet', 'pet-manifest.json');
+  fs.writeFileSync(manifestPath, '5\n');
+  const result = runValidator(staged, { args: ['--release'] });
+  assert.equal(result.status, 1, 'a scalar manifest must fail closed');
+  assert.match(result.stderr, /manifest must be an array/);
+  assert.doesNotMatch(result.stderr, /TypeError/);
+});
+
+test('unrecognized arguments must refuse instead of silently downgrading the gate', (t) => {
+  // The release legs (placeholder, SHA distinctness) only run under an
+  // exact `--release`; a typo'd relay (`--Release`, `-r`) used to be ignored
+  // and run normal mode with exit 0. Unknown flags now refuse at entry.
+  const staged = stageAppRoot(t);
+  const result = runValidator(staged, { args: ['--Release'] });
+  assert.equal(result.status, 2, 'an unknown flag must refuse with a distinct exit code');
+  assert.match(result.stderr, /unrecognized arguments: --Release/);
 });
 
 test('a pet.json that disagrees with the manifest must fail the gate', (t) => {
@@ -371,9 +483,9 @@ test('a pet still marked as a placeholder must fail the release gate', (t) => {
 
 test('the registry injection must replace through a function', () => {
   // A string replacer would expand `$`-sequences from the user-editable
-  // manifest description into the injected registry source. `$'`/`` $` ``
-  // corrupt the module structure and fail the import (loud); `$&` slips
-  // inside the JSON string and silently corrupts the inlined manifest copy —
+  // manifest description into the injected registry source. `$'` corrupts
+  // the module structure and fails the import (loud); `$&` and `$$` slip
+  // inside the JSON string and silently corrupt the inlined manifest copy —
   // the worse direction, a gate pass on a manifest that never reaches the
   // app verbatim. The behavioral pin below covers the outcome; this shape
   // pin keeps a revert visible even if a refactor renames the identifiers
@@ -388,9 +500,10 @@ test('the registry injection must replace through a function', () => {
 
 test('a manifest description carrying $-sequences must still pass the gate', (t) => {
   // Behavioral leg of the function-replacer pin: with the old string
-  // replacer, `$&`/`$'`/`` $` `` from the description were expanded into the
-  // injected registry source (`$&` silently inside the JSON string, the
-  // other two loudly). The staged copy runs the real injection end to end,
+  // replacer, `$&`/`$'`/`` $` ``/`$$` from the description were expanded
+  // into the injected registry source (`$&`/`$$` silently inside the JSON
+  // string, `$'` loudly, `` $` `` silently only while the import line is
+  // the file's first). The staged copy runs the real injection end to end,
   // so a revert to a string replacer turns this red on outcome.
   const staged = stageAppRoot(t);
   const manifestPath = path.join(staged.root, 'src', 'features', 'pet', 'pet-manifest.json');
@@ -409,10 +522,12 @@ test('a manifest description carrying $-sequences must still pass the gate', (t)
 });
 
 test('a symlinked registered cover slot must fail the gate', (t) => {
-  // The unregistered-atlas scan refuses symlinked entries it walks past, but
-  // the per-id read loop runs first and readFile FOLLOWS symlinks: without
-  // its own lstat check a registered cover pointing at a valid external
-  // WebP was silently validated (only the scan failed it afterwards).
+  // Outcome pin: the per-id lstat and the unregistered-atlas scan both
+  // refuse the link, and (probed round-5) they emit the identical message,
+  // so this fixture cannot isolate the per-id check by output alone. Its
+  // real function is the fail-closed outcome — readFile must never follow
+  // the link and cross-check the target's content — which the scan alone
+  // only catches after the read already happened.
   const staged = stageAppRoot(t);
   const coverPath = path.join(staged.assetRoot, 'lingling', 'cover.webp');
   fs.rmSync(coverPath);
@@ -423,6 +538,12 @@ test('a symlinked registered cover slot must fail the gate', (t) => {
 });
 
 test('a symlinked pet.json must fail the gate', (t) => {
+  // Same outcome pin as the cover slot above, plus the one distinguishing
+  // assertion the two refusal layers allow: when the per-id lstat is
+  // removed, the scan's identical symlink line still appears but the
+  // pet.json cross-check errors ("must match the manifest") appear with it
+  // — readFile followed the link and validated the target's content. Their
+  // absence is what proves the read never happened.
   const staged = stageAppRoot(t);
   const packagePath = path.join(staged.assetRoot, 'langlang', 'pet.json');
   fs.rmSync(packagePath);
@@ -430,6 +551,7 @@ test('a symlinked pet.json must fail the gate', (t) => {
   const result = runValidator(staged);
   assert.equal(result.status, 1, 'a symlinked pet.json must fail closed');
   assert.match(result.stderr, /symlinked entry is not allowed in the pet asset tree: langlang\/pet\.json/);
+  assert.doesNotMatch(result.stderr, /must match the manifest/);
 });
 
 test('a symlinked asset root must fail the gate', (t) => {
