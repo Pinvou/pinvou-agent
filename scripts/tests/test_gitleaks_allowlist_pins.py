@@ -242,5 +242,97 @@ class SharedGroupsAreValueAnchoredTests(unittest.TestCase):
                          "this census as part of the reviewed change")
 
 
+class SharedGroupScopeCensusTests(unittest.TestCase):
+    def test_shared_group_paths_and_target_rules_are_pinned_exactly(self):
+        # Round-9 review (mutations M8/M9 survived): each shared group's
+        # anchor list is equality-pinned above, but its PATHS and
+        # targetRules were unpinned — widening a path (say the browser
+        # group's features/browser/.*\.rs to the whole src-tauri tree) or
+        # appending a targetRule (jwt, aws-access-token) kept every pin
+        # green while widening what the group exempts. Pin both by
+        # equality per description; the private-key group's path set is
+        # already equality-pinned above.
+        expected_paths = {
+            "Pinned upstream connector documentation uses synthetic IDs and tokens": [
+                r'''^pinvou3-app/src-tauri/resources/common/bundle/dingtalk-skills/dws/references/products/doc(?:/doc-info)?\.md$''',
+                r'''^pinvou3-app/src-tauri/resources/common/bundle/(?:lark-skills|skills)/lark-im/references/lark-im-reactions\.md$''',
+                r'''^pinvou3-app/src-tauri/resources/common/bundle/(?:lark-skills|skills)/lark-base/references/lark-base-app-block-data-config\.md$''',
+            ],
+            "Credential persistence tests use explicit non-production test keys": [
+                r'''^pinvou3-app/src-tauri/src/(?:platform/)?prefs(?:/.+)?\.rs$''',
+                r'''^pinvou3-app/src-tauri/src/app/commands/tests\.rs$''',
+            ],
+            "CLI provider-slot tests use an explicit non-production test key": [
+                r'''^pinvou-cli/crates/cli/tests/code_contract\.rs$''',
+            ],
+            "CLI models keyring rotation tests use explicit non-production test keys": [
+                r'''^pinvou-cli/crates/cli/tests/models_contract\.rs$''',
+            ],
+            "Browser wrapper tests and browser-feature test constants use sequential hex tokens": [
+                r'''^pinvou3-app/src-tauri/src/features/browser/.*\.rs$''',
+                r'''^pinvou3-app/tests/browser_wrapper_.*\.test\.mjs$''',
+            ],
+            "Redaction unit-test corpus uses deliberately realistic but synthetic credential shapes": [
+                r'''^pinvou3-app/tests/chat_turn_error_isolation\.test\.mjs$''',
+            ],
+            "localStorage key name, not a credential": [
+                r'''^pinvou3-app/src/features/chat/ChatView\.jsx$''',
+                r'''^pinvou3-app/src/features/codex/CodexAcpView\.jsx$''',
+            ],
+            "Code comment documenting the redaction regex with an example value": [
+                r'''^pinvou3-app/src/shared/model-service-errors\.js$''',
+            ],
+            "Marketplace reconcile fixtures carry env-var NAME placeholders, not credentials": [
+                r'''^pinvou3-app/src-tauri/src/features/marketplace/mod\.rs$''',
+            ],
+            "Credential redaction unit-test corpus uses deliberately synthetic Slack token shapes": [
+                r'''^pinvou3-app/src-tauri/src/platform/credential_store\.rs$''',
+            ],
+            "Audited evaluation content digests, never arbitrary manifest values": [
+                r'''^docs/prompt-optimization-evaluation/(?:extension-manifest-v2\.4\.5-(?:ornith-local|glm-cloud)|manifest-community-(?:ornith-local|glm-cloud)|manifest-v2\.4\.5-(?:ornith-local|glm-cloud)|source-manifest-v2\.4\.5|supplemental-api-v2\.3-manifest)\.json$''',
+            ],
+        }
+        expected_rules = {
+            description: ["generic-api-key"]
+            for description in expected_paths
+        }
+        expected_rules["Redaction unit-test corpus uses deliberately realistic but synthetic credential shapes"] = [
+            "generic-api-key",
+            "jwt",
+        ]
+        expected_rules["Credential redaction unit-test corpus uses deliberately synthetic Slack token shapes"] = [
+            "slack-legacy-workspace-token",
+        ]
+        shared = [
+            g for g in load_groups() if g.get("targetRules") != ["private-key"]
+        ]
+        actual_paths = {g["description"]: g.get("paths") for g in shared}
+        actual_rules = {g["description"]: g.get("targetRules") for g in shared}
+        self.assertEqual(
+            expected_paths, actual_paths,
+            "the shared-group allowlist paths changed; update this census "
+            "as part of the reviewed change",
+        )
+        self.assertEqual(
+            expected_rules, actual_rules,
+            "the shared-group targetRules changed; update this census "
+            "as part of the reviewed change",
+        )
+
+
+class DefaultRulesRemainEnabledTests(unittest.TestCase):
+    def test_extend_use_default_stays_true(self):
+        # Round-9 review: there are no custom [[rules]] — the scan is the
+        # upstream default ruleset gated by [extend]. Flipping useDefault
+        # to false neuters the whole scan while every allowlist pin above
+        # stays green (the workflow gate only requires "commits scanned"),
+        # so the single most destructive config edit must be pinned.
+        with CONFIG_PATH.open("rb") as handle:
+            config = tomllib.load(handle)
+        self.assertTrue(config["extend"]["useDefault"],
+                        "useDefault=false disables the entire upstream "
+                        "ruleset and must never ship silently")
+
+
 if __name__ == "__main__":
     unittest.main()
