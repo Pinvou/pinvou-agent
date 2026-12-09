@@ -432,7 +432,7 @@ test('tauri: 倒序对账响应——延迟的旧重读不得回写新读已落�
   const first = rt.api.setDraftMode('auto');
   const second = rt.api.setDraftMode('yolo');
   await Promise.allSettled([first, second]);
-  await new Promise(resolve => setTimeout(resolve, 120));
+  await new Promise((resolve) => { setTimeout(resolve, 120); });
   assert.equal(rt.state.modeDefaults.work, 'auto',
     'R1 后到不得回写 plan：发起 bump 已使其 epoch 校验失败（无序捕获会回写旧值）');
   assert.equal(rt.state.modeState.mode, 'auto',
@@ -445,7 +445,7 @@ test('web: 倒序对账响应——延迟的旧重读不得回写新读已落的
   const first = rt.flat.setDraftMode('auto');
   const second = rt.flat.setDraftMode('yolo');
   await Promise.allSettled([first, second]);
-  await new Promise(resolve => setTimeout(resolve, 120));
+  await new Promise((resolve) => { setTimeout(resolve, 120); });
   const view = rt.view();
   assert.equal(view.modeDefaults.work, 'auto',
     'web 孪生同形：R1 后到不得回写 plan');
