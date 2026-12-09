@@ -68,13 +68,19 @@ class PrivateKeyExemptionShapeTests(unittest.TestCase):
         )
         self.assertEqual("AND", group.get("condition"))
         self.assertEqual("line", group.get("regexTarget"))
-        paths = "".join(group.get("paths", []))
-        for expected in (
-            "features/files/file_ingest",
-            "features/files/text_decode",
-            "pinvou-knowledge/src/lib",
-        ):
-            self.assertIn(expected, paths)
+        # Round-7 review m-3: the path set is pinned by EQUALITY, not
+        # membership — assertIn stayed green while an added path (say the
+        # whole Tauri tree) quietly exempted private-key findings there, and
+        # the line matcher exempts any string-literal-shaped BEGIN line, so
+        # path widening is a real vector.
+        self.assertEqual(
+            [
+                r'''^pinvou3-app/src-tauri/src/features/files/file_ingest\.rs$''',
+                r'''^pinvou3-app/src-tauri/src/features/files/text_decode\.rs$''',
+                r'''^pinvou-knowledge/src/lib\.rs$''',
+            ],
+            group.get("paths"),
+        )
 
     def test_private_key_regexes_cannot_silently_vanish_or_widen(self):
         # Round-5 review minor 4: these are shape-pins — deleting the
@@ -126,12 +132,77 @@ class SharedGroupsAreValueAnchoredTests(unittest.TestCase):
                 )
                 # A fully-anchored registered value is a literal or a bounded
                 # alternation; an unbounded wildcard (^x-.*$) would re-widen
-                # the exemption to every value sharing the prefix.
+                # the exemption to every value sharing the prefix. Round-7
+                # review m-3: the old `\.[*+]` scan only caught `.*`/`.+` —
+                # `^sk-x[a-z0-9]*$` (mutation M7) stayed green while re-widening
+                # the anchor to every suffix-sharing value. Ban EVERY unbounded
+                # or any-char shape: unescaped `*`, `+`, and bare `.` (any
+                # char), plus any `{` quantifier at all (open-ended `{n,}`
+                # outright, and even bounded `{n,m}` has no place in a
+                # literal-value anchor — the legitimate flexibility is `|`
+                # alternation of literals and bounded `?` groups, both still
+                # allowed).
                 self.assertNotRegex(
                     pattern,
-                    r"\.[*+]",
+                    r"(?<!\\)[*+.{]",
                     (group["description"], pattern, "unbounded wildcard anchor"),
                 )
+
+    def test_shared_group_anchor_sets_are_pinned_exactly(self):
+        # Round-7 review m-3 (mutation M15): the non-empty check was the only
+        # group-1 value pin, so dropping a single registered value stayed
+        # green. Pin each shared group's exact anchor list — any value drop,
+        # swap, or addition is a reviewed change and must land here too.
+        expected = {
+            "Pinned upstream connector documentation uses synthetic IDs and tokens": [
+                r'''^(?:wo1g3x54FzVEJ5yE|rBGBr2r1HmwanAGW)$''',
+                r'''^Pd6l2Z7V8ZWydl7M$''',
+                r'''^YhljsPiGfUgnVAg9urvRFd-BvSqRLxxxx$''',
+                r'''^A2f5boKjfazMzesI9zKbmugTc4T$''',
+            ],
+            "Credential persistence tests use explicit non-production test keys": [
+                r'''^sk-(?:test|legacy|custom|once)-secret-1234567890$''',
+            ],
+            "CLI provider-slot tests use an explicit non-production test key": [
+                r'''^sk-test-slots-1234567890$''',
+            ],
+            "CLI models keyring rotation tests use explicit non-production test keys": [
+                r'''^sk-rotate-(?:first|second)-1234567890$''',
+            ],
+            "Browser wrapper tests and browser-feature test constants use sequential hex tokens": [
+                r'''^(?:0123456789abcdef|fedcba9876543210)$''',
+            ],
+            "Redaction unit-test corpus uses deliberately realistic but synthetic credential shapes": [
+                r'''^(?:rt_live_abc123def456ghi789|pat_abcdefgh1234|GOCSPX-abcdef1234567890)$''',
+                r'''^(?:AIzaSyB3dEfGhIjKlMnOpQrStUvWxYz012345|1234-5678-abcd-ef01)$''',
+                r'''^(?:1a2b3c4d5e6f7g8h9i0j|abc123def456ghijkl|1//0abcDEFghiJKL)$''',
+                r'''^(?:dXNlcjpwYXNz|sk-abcdef1234567890|sk-proj-secret123XYZ|sk-abcdefghijklmnopqrstuvwxyz)$''',
+                r'''^eyJhbGciOiJIUzI1NiJ9\.eyJzdWIiOiIxMjM0NTY3ODkwIn0\.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c$''',
+            ],
+            "localStorage key name, not a credential": [
+                r'''^pinvou_conversation_ui_v2$''',
+            ],
+            "Code comment documenting the redaction regex with an example value": [
+                r'''^abc123def456$''',
+            ],
+            "Marketplace reconcile fixtures carry env-var NAME placeholders, not credentials": [
+                r'''^PINVOU3_MCP_SECRET_PATSNAP_KEY$''',
+            ],
+            "Credential redaction unit-test corpus uses deliberately synthetic Slack token shapes": [
+                r'''^xox[ar]-shortexample$''',
+            ],
+            "Audited evaluation content digests, never arbitrary manifest values": [
+                r'''^(?:32de7566388daa48cd7c10625c59c6bff98c12a95b9d44388a40cfbdf656b6cd|4ab992b92fa5ac8d2b4862571340651186860f8ce7bb02d2b3e2555db04b7a03|1821d16da48d4d847156cbe3a0fad28a41be4ed922f786403bf065166550d37c|70dbb8b69ae34adc421157c749c0ac4e2a03d1fffe1a36256a4dee5eb049678b)$''',
+            ],
+        }
+        actual = {
+            group["description"]: group.get("regexes")
+            for group in load_groups()
+            if group.get("targetRules") != ["private-key"]
+        }
+        self.assertEqual(expected, actual,
+                         "the shared-group allowlist anchors changed; update "
+                         "this census as part of the reviewed change")
 
 
 if __name__ == "__main__":
