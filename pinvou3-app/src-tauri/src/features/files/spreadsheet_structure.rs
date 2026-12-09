@@ -22,6 +22,17 @@ const MAX_XML_ENTRY_BYTES: u64 = 32 * 1024 * 1024;
 /// 内容预扫跨度，把物化上限压回本仓库的策略值。
 pub(super) const MAX_FORMULA_SPAN_CELLS: u64 = 4 * 1024 * 1024;
 
+/// 守卫侧同时追踪的数组公式区间上限。合法工作表的数组锚点以个位数计；超出
+/// 即视为攻击者形状（守卫的区间×单元格成员判定成本必须自封顶），整表按
+/// 未知跨度 fail closed。
+const MAX_ARRAY_FORMULA_RANGES: usize = 256;
+
+/// calamine `get_row_column` 的网格界（xlsx/mod.rs `MAX_ROWS`/`MAX_COLUMNS`，
+/// 1 基）折算的 0 基上界；越界引用在 reader 里是解析错误（中止整表公式
+/// 读取），守卫按同方向处理。
+const GRID_MAX_ROW: u64 = 1_048_575;
+const GRID_MAX_COLUMN: u64 = 16_383;
+
 #[derive(Debug, Default)]
 struct Fill {
     pattern: Option<String>,
@@ -359,6 +370,13 @@ fn office_document_target(element: &BytesStart<'_>) -> Result<Option<String>, St
 /// 无 `r` 单元格同样受攻击者控制，必须纳入跨度，"跨度受 XML 条目体积约束"
 /// 的旧论断只对显式 `r` 单元格成立。解析失败的行/列引用在 calamine 中会让
 /// 整张表的公式读取报错（不产出任何公式），守卫侧按保守方向忽略该单元格。
+/// 另外两处同族镜像：数组公式（`<f t="array" ref="…">`）的 ref 区间端点
+/// ——reader 会给区间内每一个被走到的单元格（含无 `<f>` 的占位格）产出
+/// 公式文本并进入 `worksheet_formula` 的推送集，守卫必须把「区间 ∩ 被走
+/// 到的单元格」折进跨度，否则一个 4KB 锚点即可让物化逃出预扫；关系表
+/// `Id`/`Target` 与工作表 `r:id` 取 raw 属性（calamine 的 `get_attrs!` /
+/// `iter_raw_attrs` 不做实体解码或空白归一化，而 `normalized_value` 会把
+/// `&#49;` 解成 `1`、把制表符归一成空格——解码碰撞能让守卫量错工作表）。
 /// `None` = the span could not be computed (the XML does not parse): the
 /// sheet stays unknown-span and blocked. The reader mirrors calamine's own
 /// `xml_reader` config (`check_end_names = false`,
@@ -372,7 +390,10 @@ fn office_document_target(element: &BytesStart<'_>) -> Result<Option<String>, St
 fn formula_cell_span(xml: &str) -> Option<(u64, u64)> {
     let mut reader = Reader::from_str(xml);
     let config = reader.config_mut();
-    config.trim_text(true);
+    // trim_text(false)：数组公式的文本判空必须镜像 reader 的未裁剪累积
+    // （calamine `read_formula` 原样累积 Text；trim 后的纯空白锚点会让守卫
+    // 漏掉一个 reader 实际会传播的 ref 区间）。守卫其余分支不读文本。
+    config.trim_text(false);
     config.check_end_names = false;
     config.expand_empty_elements = true;
     let mut max_row = 0u64;
@@ -381,11 +402,23 @@ fn formula_cell_span(xml: &str) -> Option<(u64, u64)> {
     let mut running_col = 0u64;
     let mut current_cell: Option<(u64, u64)> = None;
     let mut formula_cell: Option<(u64, u64)> = None;
+    // 数组公式区间（0 基闭区间角点，`Dimensions::new` 归一化后）。
+    let mut active_arrays: Vec<((u64, u64), (u64, u64))> = Vec::new();
+    // Start(f) → End(f) 之间累积"是否出现过文本"——reader 只有非空文本的
+    // 数组锚点才会传播（空文本区间给每个格产出空串，进不了推送集）。
+    let mut pending_array: Option<((u64, u64), (u64, u64), bool)> = None;
     loop {
         match reader.read_event() {
             Ok(Event::Start(element)) => match element.local_name().as_ref() {
                 "row" => {
-                    if let Some(row) = attr(&element, "r").and_then(|value| value.parse().ok()) {
+                    // calamine 的 `get_row(r)` 产出 0 基行号（`checked_sub(1)`），
+                    // `</row>` 后 +1——运行行号必须同样落在 0 基，否则无 `r`
+                    // 占位格与数组 ref 区间（0 基角点）的成员判定错位一行，
+                    // 恰好漏掉区间末行（reader 仍会推送该行的公式文本）。
+                    if let Some(row) = attr(&element, "r")
+                        .and_then(|value| value.parse::<u64>().ok())
+                        .and_then(|value| value.checked_sub(1))
+                    {
                         running_row = row;
                     }
                 }
@@ -400,17 +433,58 @@ fn formula_cell_span(xml: &str) -> Option<(u64, u64)> {
                         None => Some((running_row, running_col)),
                     };
                 }
-                "f" => formula_cell = current_cell,
+                "f" => {
+                    formula_cell = current_cell;
+                    match array_formula_range(&element) {
+                        Ok(Some(range)) => pending_array = Some((range.0, range.1, false)),
+                        Ok(None) => pending_array = None,
+                        // reader 在同一解析点报错并中止整表公式读取
+                        // （无产出），守卫按同方向整表未知跨度处理。
+                        Err(()) => return None,
+                    }
+                }
                 _ => {}
             },
             Ok(Event::Empty(element)) if element.local_name().as_ref() == "f" => {
+                // 自闭合 `<f/>` 无文本：reader 推送空串区间，格值仍为空、
+                // 进不了 `worksheet_formula` 的推送集，跨度不受影响。
                 formula_cell = current_cell;
+                pending_array = None;
+            }
+            Ok(Event::Text(text)) => {
+                if let Some((_, _, saw_text)) = pending_array.as_mut() {
+                    if !text.is_empty() {
+                        *saw_text = true;
+                    }
+                }
+            }
+            Ok(Event::GeneralRef(_)) => {
+                // 实体引用展开至少一个字符（reader 的
+                // `unescape_entity_to_buffer` 同向累积）。
+                if let Some((_, _, saw_text)) = pending_array.as_mut() {
+                    *saw_text = true;
+                }
             }
             Ok(Event::End(element)) => match element.local_name().as_ref() {
                 "c" => {
                     if let Some((row, col)) = formula_cell.take() {
                         max_row = max_row.max(row);
                         max_col = max_col.max(col);
+                    } else if let Some((row, col)) = current_cell {
+                        // 无自有 `<f>` 的单元格：reader 落到
+                        // `array_formula_at(pos)`——区间内即产出公式文本并
+                        // 被推送（cells_reader.rs:489-501），必须折进跨度。
+                        if active_arrays.iter().any(
+                            |&((start_row, start_col), (end_row, end_col))| {
+                                row >= start_row
+                                    && row <= end_row
+                                    && col >= start_col
+                                    && col <= end_col
+                            },
+                        ) {
+                            max_row = max_row.max(row);
+                            max_col = max_col.max(col);
+                        }
                     }
                     // calamine advances the running column once per cell
                     // (explicit-r and r-less alike — next_formula's
@@ -418,11 +492,27 @@ fn formula_cell_span(xml: &str) -> Option<(u64, u64)> {
                     running_col += 1;
                     current_cell = None;
                 }
+                "f" => {
+                    if let Some((start, end, saw_text)) = pending_array.take() {
+                        if saw_text {
+                            if active_arrays.len() >= MAX_ARRAY_FORMULA_RANGES {
+                                // 区间数超帽：守卫自身的成员判定成本必须封顶
+                                // （reader 侧成本由其解析的 XML 体量约束），
+                                // 按整表未知跨度 fail closed。
+                                return None;
+                            }
+                            active_arrays.push((start, end));
+                        }
+                    }
+                }
                 "row" => {
                     // `</row>`: calamine bumps the running row and resets
                     // the running column (the End(row) arm).
                     running_row += 1;
                     running_col = 0;
+                    // 区间终点行已越过运行行的不会再命中后续单元格
+                    // （reader 的 `array_formula_at` retain 同向）。
+                    active_arrays.retain(|(_, end)| end.0 >= running_row);
                 }
                 _ => {}
             },
@@ -453,6 +543,50 @@ fn parse_cell_reference(reference: &str) -> Option<(u64, u64)> {
     }
     let row: u64 = reference[digits..].parse().ok()?;
     Some((row.checked_sub(1)?, columns.checked_sub(1)?))
+}
+
+/// 镜像 calamine `get_row_column`（含网格界）：解析单个 A1 角点为 0 基
+/// 坐标，越界/畸形返回 `None`（reader 同点报错）。
+fn parse_grid_cell(reference: &str) -> Option<(u64, u64)> {
+    let (row, column) = parse_cell_reference(reference)?;
+    (row <= GRID_MAX_ROW && column <= GRID_MAX_COLUMN).then_some((row, column))
+}
+
+/// 镜像 calamine `get_dimension`：`:` 分隔的 1-2 个角点，`Dimensions::new`
+/// 逐轴取 min/max 归一化（reversed `C5:A1` 合法）。
+fn parse_dimension_range(range: &str) -> Option<((u64, u64), (u64, u64))> {
+    let corners = range
+        .split(':')
+        .map(parse_grid_cell)
+        .collect::<Option<Vec<_>>>()?;
+    match corners.len() {
+        0 => None,
+        1 => Some((corners[0], corners[0])),
+        2 => {
+            let start = corners[0];
+            let end = corners[1];
+            Some((
+                (start.0.min(end.0), start.1.min(end.1)),
+                (start.0.max(end.0), start.1.max(end.1)),
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// `<f>` 起始标签的数组公式区间。属性取 raw 值、首匹配（镜像 reader 的
+/// `get_attrs!(e, "t" => t, "si" => si, "ref" => ref_)`——`iter_raw_attrs`
+/// 不做实体解码或空白归一化）。`Ok(None)` = 非数组公式或 `t="array"` 但
+/// 无 `ref`（reader 同点静默跳过、不推送区间）；`Err(())` = 数组公式但
+/// `ref` 畸形/越界（`get_dimension` 报错中止整表公式读取，无产出）。
+fn array_formula_range(element: &BytesStart<'_>) -> Result<Option<((u64, u64), (u64, u64))>, ()> {
+    if attr_raw(element, "t").as_deref() != Some("array") {
+        return Ok(None);
+    }
+    let Some(range) = attr_raw(element, "ref") else {
+        return Ok(None);
+    };
+    Ok(parse_dimension_range(&range))
 }
 
 /// 注记文本会拼进 ingest 正文「一行 = 一条记录」的行网格，控制空白必须与值
@@ -497,16 +631,27 @@ fn attr(element: &BytesStart<'_>, key: &str) -> Option<String> {
         })
 }
 
-/// Last attribute with `key`'s local name wins — the mirror of calamine's
-/// raw-attribute overwrite loops (e.g. `read_workbook`'s `rel_id`), where a
-/// later same-local-name attribute replaces an earlier one.
-fn attr_last(element: &BytesStart<'_>, key: &str) -> Option<String> {
+/// Raw (未归一化、未解码) 属性值，首匹配——镜像 calamine `get_attrs!` 的
+/// `iter_raw_attrs` 语义（关系表 Id/Target、`<f>` 的 t/ref 都走它：reader
+/// 不做实体解码，也不做制表符/换行空白归一化；`normalized_value` 会把
+/// `&#49;` 解成 `1`、把制表符归一成空格，解码碰撞会让守卫把键折叠到
+/// reader 眼里互不相同的条目上）。
+fn attr_raw(element: &BytesStart<'_>, key: &str) -> Option<String> {
+    element
+        .attributes()
+        .with_checks(false)
+        .flatten()
+        .find(|attribute| attribute.key.local_name().as_ref() == key)
+        .map(|attribute| attribute.value.into_owned())
+}
+
+/// raw 属性值、末匹配——镜像 calamine `read_workbook` 的 raw 属性覆写循环
+/// （sheet 的 name/id 都是整圈迭代后覆盖）。
+fn attr_raw_last(element: &BytesStart<'_>, key: &str) -> Option<String> {
     let mut found = None;
     for attribute in element.attributes().with_checks(false).flatten() {
         if attribute.key.local_name().as_ref() == key {
-            if let Ok(value) = attribute.normalized_value(XmlVersion::Implicit1_0) {
-                found = Some(value.into_owned());
-            }
+            found = Some(attribute.value.into_owned());
         }
     }
     found
@@ -623,7 +768,14 @@ fn parse_relationship_targets(xml: &str) -> Result<HashMap<String, String>, Stri
             Ok(Event::Start(element) | Event::Empty(element))
                 if element.local_name().as_ref() == "Relationship" =>
             {
-                if let (Some(id), Some(target)) = (attr(&element, "Id"), attr(&element, "Target")) {
+                // raw Id/Target：reader 的 `read_relationships` 以 raw 值为键
+                // （`get_attrs!` → `iter_raw_attrs`），HashMap 插入让同 Id 的
+                // 后一个元素覆盖前一个；解码（`&#49;` → `1`）或空白归一化
+                // （制表符 → 空格）都会制造 reader 眼里不存在的键碰撞，把
+                // 守卫引向与 reader 不同的工作表。
+                if let (Some(id), Some(target)) =
+                    (attr_raw(&element, "Id"), attr_raw(&element, "Target"))
+                {
                     targets.insert(id, target);
                 }
             }
@@ -649,11 +801,30 @@ fn parse_sheets(xml: &str) -> Result<Vec<(String, String)>, String> {
                 // is `id` wins; the guard must mirror that (a
                 // `<sheet name="A" id="rIdSmall" r:id="rIdHuge"/>` element is
                 // valid XML, and resolving rIdSmall while the reader opens
-                // rIdHuge would pin the wrong sheet's span).
-                if let (Some(name), Some(id)) = (attr(&element, "name"), attr_last(&element, "id"))
-                {
-                    sheets.push((name, id));
-                }
+                // rIdHuge would pin the wrong sheet's span). Both values are
+                // read raw: the reader's `iter_raw_attrs` does not decode
+                // entities or normalize attribute whitespace, so a decoded
+                // guard key (`rId&#49;` → `rId1`) could collide entries the
+                // reader keeps distinct. The name goes through the same
+                // raw+unescape pipeline as the reader's `decode_attr`
+                // (unescape without whitespace normalization — a literal
+                // tab in a sheet name must stay a tab or the guard's key
+                // diverges from the reader's resolved name).
+                let Some(id) = attr_raw_last(&element, "id") else {
+                    continue;
+                };
+                let Some(name) = attr_raw_last(&element, "name") else {
+                    continue;
+                };
+                let name = match quick_xml::escape::unescape(&name) {
+                    Ok(decoded) => decoded.into_owned(),
+                    Err(_) => {
+                        // reader 的 decode_attr 在同点报错，整个 workbook
+                        // 读取失败——任何工作表都不会被打开。
+                        return Err("解析 XLSX 工作表名失败: 实体解码错误".to_string());
+                    }
+                };
+                sheets.push((name, id));
             }
             Ok(Event::Eof) => break,
             Err(error) => return Err(format!("解析 XLSX 工作表失败: {error}")),
@@ -1151,6 +1322,171 @@ mod tests {
         assert!(rows.saturating_mul(cols) > MAX_FORMULA_SPAN_CELLS);
     }
 
+    /// 一个 ~4KB 的数组公式锚点（`<f t="array" ref="A1:ALP100000">`）+ 一行
+    /// 无 `<f>` 的占位格：reader（calamine cells_reader.rs:489-501）给 ref
+    /// 区间内每个被走到的单元格产出公式文本并推入 `worksheet_formula`，稠密
+    /// 物化按推送集的包围盒分配——守卫若只数带 `<f>` 的锚点（跨度 (1,1)），
+    /// 物化按 (100000, 1000) ≈ 1e8 格 ≈ 2.4 GB 逃出预扫。修复后守卫把
+    /// 「区间 ∩ 被走到的占位格」折进跨度，必须拦截。
+    #[test]
+    fn array_formula_ref_extends_the_reader_span() {
+        let placeholders = "<c/>".repeat(1000);
+        let worksheet = format!(
+            r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><f t="array" ref="A1:ALP100000">SUM(1)</f><v>1</v></c></row><row r="100000">{placeholders}</row></sheetData></worksheet>"#
+        );
+        let bytes = xlsx_fixture(&[
+            ("[Content_Types].xml", TEST_CONTENT_TYPES),
+            (
+                "_rels/.rels",
+                r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#,
+            ),
+            (
+                "xl/workbook.xml",
+                r#"<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Map" sheetId="1" r:id="rId1"/></sheets></workbook>"#,
+            ),
+            (
+                "xl/_rels/workbook.xml.rels",
+                r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#,
+            ),
+            ("xl/worksheets/sheet1.xml", &worksheet),
+        ]);
+        let limits = xlsx_formula_span_limits(&bytes);
+        let FormulaSpanLimits::Limits(Some(map)) = &limits else {
+            panic!("OOXML fixture 应产出 Limits(Some(_))");
+        };
+        let &(rows, cols) = map.get("Map").expect("锚点与占位格都应计入跨度");
+        assert_eq!(
+            (rows, cols),
+            (100_000, 1_000),
+            "ref 区间内被走到的占位格必须折进跨度（reader 同样会推送它们）"
+        );
+        assert!(!formula_extraction_allowed(&limits, "Map"));
+    }
+
+    /// 精确镜像（而非无条件折叠）：ref 终点在 XML 里没有对应行时，reader
+    /// 走不到那些格子、推送集仍只有锚点——守卫必须放行（区间外的格子不存在）。
+    #[test]
+    fn array_ref_beyond_walked_extent_stays_exact() {
+        let worksheet = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><f t="array" ref="A1:XFD1048576">SUM(1)</f><v>1</v></c></row></sheetData></worksheet>"#;
+        let bytes = xlsx_fixture(&[
+            ("[Content_Types].xml", TEST_CONTENT_TYPES),
+            (
+                "_rels/.rels",
+                r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#,
+            ),
+            (
+                "xl/workbook.xml",
+                r#"<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Map" sheetId="1" r:id="rId1"/></sheets></workbook>"#,
+            ),
+            (
+                "xl/_rels/workbook.xml.rels",
+                r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#,
+            ),
+            ("xl/worksheets/sheet1.xml", worksheet),
+        ]);
+        let limits = xlsx_formula_span_map(&bytes);
+        assert_eq!(
+            limits.get("Map"),
+            Some(&(1, 1)),
+            "走不到的区间角落不能凭空折进跨度（reader 推送集只有锚点）"
+        );
+    }
+
+    /// 纯空白锚点文本：reader 的 `read_formula` 未裁剪累积（trim_text=false），
+    /// `Some(" ")` 仍会让区间内占位格拿到非空公式文本并被推送；守卫的文本
+    /// 判空必须同口径（trim 后会漏掉整个区间）。
+    #[test]
+    fn whitespace_array_anchor_still_propagates() {
+        let worksheet = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><f t="array" ref="B2:C3"> </f><v>1</v></c></row><row r="2"><c/><c/></row></sheetData></worksheet>"#;
+        let bytes = xlsx_fixture(&[
+            ("[Content_Types].xml", TEST_CONTENT_TYPES),
+            (
+                "_rels/.rels",
+                r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#,
+            ),
+            (
+                "xl/workbook.xml",
+                r#"<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Map" sheetId="1" r:id="rId1"/></sheets></workbook>"#,
+            ),
+            (
+                "xl/_rels/workbook.xml.rels",
+                r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#,
+            ),
+            ("xl/worksheets/sheet1.xml", worksheet),
+        ]);
+        // 无 r 占位格落在 (1,0)/(1,1)，其中 (1,1)=B2 在 ref 区间内。
+        let limits = xlsx_formula_span_map(&bytes);
+        assert_eq!(
+            limits.get("Map"),
+            Some(&(2, 2)),
+            "空白锚点仍传播区间：B2 占位格必须计入跨度"
+        );
+    }
+
+    /// 关系表 Id 解码碰撞：reader 以 raw 值为键（`get_attrs!` →
+    /// `iter_raw_attrs`，不展开 `&#49;`），守卫若用 `normalized_value` 解码
+    /// 则两条 Id 折叠到同一个键、后写者胜——守卫去量 tiny.xml 而 reader 打开
+    /// huge.xml，物化逃出预扫。修复后守卫与 reader 同键（raw），必须拦下
+    /// reader 实际打开的 huge 工作表。
+    #[test]
+    fn relationship_id_entity_collision_pins_the_readers_sheet() {
+        let huge_worksheet = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><f>SUM(1)</f><v>1</v></c></row><row r="1048576"><c r="XFD1048576"><f>SUM(1)</f></c></row></sheetData></worksheet>"#;
+        let tiny_worksheet = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><f>SUM(1)</f></c></row></sheetData></worksheet>"#;
+        let bytes = xlsx_fixture(&[
+            ("[Content_Types].xml", TEST_CONTENT_TYPES),
+            (
+                "_rels/.rels",
+                r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#,
+            ),
+            (
+                "xl/workbook.xml",
+                r#"<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Map" sheetId="1" r:id="rId1"/></sheets></workbook>"#,
+            ),
+            (
+                "xl/_rels/workbook.xml.rels",
+                r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/huge.xml"/><Relationship Id="rId&#49;" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/tiny.xml"/></Relationships>"#,
+            ),
+            ("xl/worksheets/huge.xml", huge_worksheet),
+            ("xl/worksheets/tiny.xml", tiny_worksheet),
+        ]);
+        let limits = xlsx_formula_span_limits(&bytes);
+        assert!(
+            !formula_extraction_allowed(&limits, "Map"),
+            "sheet r:id=\"rId1\" 的 raw 键必须解析到 huge.xml（reader 同键）"
+        );
+    }
+
+    /// 空白归一化碰撞变体：`normalized_value` 把属性里的制表符归一成空格，
+    /// reader 的 raw 键不作归一化——守卫若走归一化值，两条 raw 互异的 Id 在
+    /// 守卫侧折叠、后写者胜。修复后同 raw 键。
+    #[test]
+    fn relationship_id_whitespace_collision_pins_the_readers_sheet() {
+        let huge_worksheet = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><f>SUM(1)</f><v>1</v></c></row><row r="1048576"><c r="XFD1048576"><f>SUM(1)</f></c></row></sheetData></worksheet>"#;
+        let tiny_worksheet = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><f>SUM(1)</f></c></row></sheetData></worksheet>"#;
+        let bytes = xlsx_fixture(&[
+            ("[Content_Types].xml", TEST_CONTENT_TYPES),
+            (
+                "_rels/.rels",
+                r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#,
+            ),
+            (
+                "xl/workbook.xml",
+                r#"<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Map" sheetId="1" r:id="rId&#32;1"/></sheets></workbook>"#,
+            ),
+            (
+                "xl/_rels/workbook.xml.rels",
+                r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId&#32;1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/huge.xml"/><Relationship Id="rId	1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/tiny.xml"/></Relationships>"#,
+            ),
+            ("xl/worksheets/huge.xml", huge_worksheet),
+            ("xl/worksheets/tiny.xml", tiny_worksheet),
+        ]);
+        let limits = xlsx_formula_span_limits(&bytes);
+        assert!(
+            !formula_extraction_allowed(&limits, "Map"),
+            "raw 键 `rId&#32;1` 必须解析到 huge.xml（reader 同键，未经空白归一化）"
+        );
+    }
+
     #[test]
     fn guard_resolves_nonstandard_base_folder() {
         assert_workbook_location("deep/workbook.xml");
@@ -1342,10 +1678,14 @@ mod tests {
             <row r=\"2\"><c r=\"A1\"><f>1</f></c><c><f>1</f></c></row>\
             <row><c><f>1</f></c></row>\
             </sheetData></worksheet>";
-        // A1=(0,0) sets running col 0 → advance to 1; r-less cell at (2,1);
-        // `</row>` → row 3, col 0; next r-less cell at (3,0). The explicit-r
-        // max is (0,0) but the recurrence places the last cell at (3,0).
-        assert_eq!(formula_cell_span(basics), Some((4, 2)));
+        // A1=(0,0) sets running col 0 → advance to 1; r-less cell at (1,1)
+        // (the running row mirrors the reader's 0-based `get_row("2") = 1`);
+        // `</row>` → row 2, col 0; next r-less cell at (2,0). The explicit-r
+        // max is (0,0) but the recurrence places the last cell at (2,0) —
+        // the exact reader span (from_sparse bounds (0,0)-(2,1) → (3, 2));
+        // the old (4, 2) pin carried a one-row drift from keeping the
+        // `<row r>` attribute 1-based.
+        assert_eq!(formula_cell_span(basics), Some((3, 2)));
 
         // Self-closing cells also advance the running column (the reader
         // config expands empty elements), so a run of `<c/>` placeholders
@@ -1370,7 +1710,7 @@ mod tests {
         }
         attack.push_str("</row></sheetData></worksheet>");
         let (rows, cols) = formula_cell_span(&attack).expect("attack sheet XML must parse");
-        assert_eq!((rows, cols), (1048577, 95));
+        assert_eq!((rows, cols), (1048576, 95));
         assert!(rows.saturating_mul(cols) > MAX_FORMULA_SPAN_CELLS);
 
         // Through the real fixture path the sheet is recorded with the
@@ -1393,7 +1733,7 @@ mod tests {
         let FormulaSpanLimits::Limits(Some(map)) = &limits else {
             panic!("OOXML fixture must produce a span map");
         };
-        assert_eq!(map.get("Attack"), Some(&(1048577, 95)));
+        assert_eq!(map.get("Attack"), Some(&(1048576, 95)));
         assert!(!formula_extraction_allowed(&limits, "Attack"));
     }
 

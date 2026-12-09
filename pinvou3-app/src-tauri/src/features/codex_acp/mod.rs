@@ -5130,38 +5130,6 @@ impl AcpPool {
         Ok(())
     }
 
-    async fn cancel_pending_permissions_for_runtime(&self, runtime: &AcpSession) {
-        let mut pending = self.pending_permissions.lock().await;
-        let keys = pending
-            .iter()
-            .filter(|(_, request)| Arc::ptr_eq(&request.activity, &runtime.activity))
-            .map(|(key, _)| key.clone())
-            .collect::<Vec<_>>();
-        for key in keys {
-            if let Some(request) = pending.remove(&key) {
-                let _ = request.respond(RequestPermissionResponse::new(
-                    RequestPermissionOutcome::Cancelled,
-                ));
-            }
-        }
-    }
-
-    async fn cancel_pending_elicitations_for_runtime(&self, runtime: &AcpSession) {
-        let mut pending = self.pending_elicitations.lock().await;
-        let keys = pending
-            .iter()
-            .filter(|(_, request)| Arc::ptr_eq(&request.activity, &runtime.activity))
-            .map(|(key, _)| key.clone())
-            .collect::<Vec<_>>();
-        for key in keys {
-            if let Some(request) = pending.remove(&key) {
-                let _ = request
-                    .response_tx
-                    .send(CreateElicitationResponse::new(ElicitationAction::Cancel));
-            }
-        }
-    }
-
     async fn cancel_pending_permissions(&self, session_id: &str) {
         let bridge = self
             .sessions
@@ -5302,9 +5270,17 @@ impl AcpPool {
                 let was_running = runtime.lifecycle.is_running();
                 // Finalize before the first await: resolve cards from either
                 // the stalled or exited generation before the replacement
-                // watchdog observes shared pending maps.
-                self.cancel_pending_permissions_for_runtime(&runtime).await;
-                self.cancel_pending_elicitations_for_runtime(&runtime).await;
+                // watchdog observes shared pending maps. Settlement goes
+                // through the runtime's own bridge (same invariant as the
+                // rebind reclaim below): the frontend clears its pending
+                // permission/elicitation panels only on the per-card
+                // `permission_resolved` / `elicitation_resolved` events, so
+                // draining the maps without emitting would leave live prompts
+                // on screen for a runtime that no longer holds them.
+                self.cancel_pending_permissions_with_bridge(session_id, Some(&runtime.bridge))
+                    .await;
+                self.cancel_pending_elicitations_with_bridge(session_id, Some(&runtime.bridge))
+                    .await;
                 if was_running {
                     // Repeated stalls in one window request replacement. The first
                     // stall remains conservative because long work can look wedged.
@@ -6684,6 +6660,22 @@ mod tests {
             "a two-minute-stable reuse must clear the session's crash \
              budget; without the clear, a runtime that only fails every few \
              minutes stays throttled forever"
+        );
+        // The Dead arm settles a stalled/exited generation's cards through
+        // that runtime's own bridge: the frontend clears its pending panels
+        // only on the per-card `permission_resolved`/`elicitation_resolved`
+        // events, so a bridge-less settle (the `_for_runtime` helpers the
+        // port briefly used here) drains the maps while leaving live prompts
+        // on screen for a runtime that no longer holds them.
+        assert!(
+            missing[dead_start..].contains(
+                "cancel_pending_permissions_with_bridge(session_id, Some(&runtime.bridge))"
+            ) && missing[dead_start..].contains(
+                "cancel_pending_elicitations_with_bridge(session_id, Some(&runtime.bridge))"
+            ),
+            "the Dead arm must emit per-card cancelled events through the \
+             dying runtime's own bridge; settling the maps without the emit \
+             leaves unanswerable prompts on screen"
         );
         let restart = production_body(src, "async fn restart_agent_sessions");
         assert!(
