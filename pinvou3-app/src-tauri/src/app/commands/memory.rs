@@ -1831,3 +1831,41 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod edit_last_turn_epoch_tests {
+    /// 编辑重发的登记必须携带冻结的预约 epoch(round-8 审:与 chat.rs 同类
+    /// 的源码钉——该参数此前无钉,回退成 None 会以同样形态重开 2026-11-26
+    /// 修复的并发登记竞态;编辑重发替换历史内容,误收口的破坏面更大)。
+    #[test]
+    fn edit_last_turn_binds_the_reservation_epoch_at_registration() {
+        let source = include_str!("memory.rs");
+        let start = source
+            .find("pub async fn edit_last_turn(")
+            .expect("edit_last_turn command must exist");
+        let body = &source[start..];
+        let end = [
+            "\n#[tauri::command]",
+            "\n#[cfg(test)]",
+            "\npub async fn ",
+            "\npub fn ",
+            "\nfn ",
+        ]
+        .iter()
+        .filter_map(|delimiter| body.find(delimiter))
+        .min()
+        .expect("edit_last_turn body must be terminated");
+        let counted = crate::platform::test_support::comment_filtered(&body[..end]);
+        let register_at = counted
+            .find("super::sessions::start_turn_anchored_async(")
+            .expect("edit_last_turn must register through the anchored variant");
+        let bind_abs = register_at
+            + counted[register_at..]
+                .find("Some(reservation.generation())")
+                .expect("edit_last_turn must register with the frozen reservation epoch");
+        assert!(
+            register_at < bind_abs,
+            "the epoch binding must follow the registration call site"
+        );
+    }
+}

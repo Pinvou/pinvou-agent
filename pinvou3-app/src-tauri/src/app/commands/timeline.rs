@@ -388,3 +388,37 @@ mod tests {
         let _ = std::fs::remove_dir_all(tmp);
     }
 }
+
+#[cfg(test)]
+mod timeline_epoch_wiring_tests {
+    /// get_session_timeline 必须把池查询的有效预约 epoch 真实传入可测主体
+    /// (round-8 审:该接线此前无源码钉;退回 None 会让读取面静默回落
+    /// 「最后一条开行」,正是 2026-11-27 指控 6 要击败的遮蔽规则)。
+    #[test]
+    fn get_session_timeline_wires_the_pool_generation_through() {
+        let source = include_str!("timeline.rs");
+        let start = source
+            .find("pub async fn get_session_timeline")
+            .expect("timeline command must exist");
+        let body = &source[start..];
+        let end = [
+            "\n#[tauri::command]",
+            "\n#[cfg(test)]",
+            "\nfn ",
+            "\npub async fn ",
+            "\npub fn ",
+        ]
+        .iter()
+        .filter_map(|delimiter| body.find(delimiter))
+        .min()
+        .map_or(body.len(), |offset| offset);
+        let counted = crate::platform::test_support::comment_filtered(&body[..end]);
+        let query_at = counted
+            .find("pool.current_turn_generation(&session_id)")
+            .expect("the command must query the pool's current generation");
+        let wire_at = counted[query_at..]
+            .find("session_timeline_events(&session_id, preferred_epoch)")
+            .expect("the resolved epoch must be passed into the measurable body");
+        assert!(wire_at > 0, "the wiring must follow the pool query");
+    }
+}

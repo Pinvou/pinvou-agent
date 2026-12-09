@@ -624,3 +624,45 @@ mod attachment_record_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod chat_send_timing_tests {
+    /// 聊天发送的登记必须携带冻结的预约 epoch(round-8 审:该参数此前无
+    /// 源码钉;回退成 None 会让未提交认领退回「弹尾」形态,重开 2026-11-26
+    /// 修复的并发登记窗口竞态)。interaction.rs 的同名钉只盖 accept_plan,
+    /// 这里盖最高频的发送路径。
+    #[test]
+    fn chat_send_binds_the_reservation_epoch_at_registration() {
+        let source = include_str!("chat.rs");
+        let start = source
+            .find("pub async fn chat(")
+            .expect("chat command must exist");
+        let body = &source[start..];
+        let end = [
+            "\n#[tauri::command]",
+            "\n#[cfg(test)]",
+            "\npub async fn ",
+            "\npub fn ",
+        ]
+        .iter()
+        .filter_map(|delimiter| body.find(delimiter))
+        .min()
+        .map_or(body.len(), |offset| offset);
+        let counted = crate::platform::test_support::comment_filtered(&body[..end]);
+        let register_at = counted
+            .find("super::sessions::start_turn_anchored_count_async(")
+            .expect("chat must register through the count-variant anchor");
+        let bind_abs = register_at
+            + counted[register_at..]
+                .find("Some(reservation.generation())")
+                .expect("chat must register with the frozen reservation epoch");
+        let send_abs = bind_abs
+            + counted[bind_abs..]
+                .find(".send_reserved_user_message(")
+                .expect("chat must submit through the reserved send");
+        assert!(
+            register_at < bind_abs && bind_abs < send_abs,
+            "the epoch binding must precede the reserved send"
+        );
+    }
+}

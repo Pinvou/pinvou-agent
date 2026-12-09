@@ -925,7 +925,14 @@ impl SessionStore {
         }
         let path = self.manager.sessions_dir().join(format!("{id}.json"));
         match std::fs::metadata(&path) {
-            Ok(metadata) => Ok(!metadata.is_file()),
+            // 只有"干净不存在"才算 missing;目录/悬链占据记录路径时按
+            // 本函数 doc 的承诺如实报错(与 session_kind 的非文件口径
+            // 一致)——下游 delete_session 依赖这个响亮失败,静默判缺失
+            // 会让清理类调用绕过守护。
+            Ok(metadata) if metadata.is_file() => Ok(false),
+            Ok(_) => Err(anyhow::Error::msg(format!(
+                "session record path is not a regular file: {id}"
+            ))),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
             Err(error) => {
                 Err(anyhow::Error::new(error).context(format!("classify local Session {id}")))
@@ -1505,7 +1512,11 @@ impl SessionStore {
             .with_context(|| format!("load_session({id}) for transcript CAS"))?;
         let current_revision = transcript_revision(&session.messages)?;
         if current_revision != expected_revision {
-            bail!("session_revision_conflict: 会话内容已在远程控制编辑期间发生变化");
+            // 裸错误码,不加人类可读后缀:web 桥按精确文本匹配
+            // WEB_TURN_ERROR_KEYS 映射本地化文案(bridge.js),带后缀的字符串
+            // 会静默脱靶、把原文直接渲染进 en/ja 界面;人读细节走 log。
+            log::warn!("transcript CAS 拒绝过期修订: 会话内容已在远程控制编辑期间发生变化");
+            bail!("session_revision_conflict");
         }
         if looks_like_truncating_overwrite(&session.messages, &messages) {
             bail!(

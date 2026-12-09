@@ -4726,6 +4726,15 @@ fn session_record_missing_distinguishes_absent_from_present() {
     );
     assert!(store.session_record_missing("../escape").is_err());
     assert!(store.session_record_missing("").is_err());
+    // 目录占据记录路径:按 doc 承诺响亮报错,而不是静默判缺失
+    // (delete 类调用依赖这个失败方向,防止被守护绕过)。
+    let record_path = store.manager.sessions_dir().join(format!("{id}.json"));
+    std::fs::remove_file(&record_path).expect("移走真实记录");
+    std::fs::create_dir(&record_path).expect("放置目录占据者");
+    assert!(
+        store.session_record_missing(&id).is_err(),
+        "a directory squatting on the record path must fail loudly, not read as missing"
+    );
 }
 
 /// round-7 review T-1: a parse failure on a READABLE model sidecar must fall

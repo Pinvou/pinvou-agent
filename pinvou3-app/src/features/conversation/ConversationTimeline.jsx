@@ -920,7 +920,6 @@ function ConversationUserQuotes({ quotes, hasBody }) {
   );
 }
 
-// eslint-disable-next-line sonarjs/cognitive-complexity -- legacy view/state aggregator; splitting needs a dedicated design (complexity measured on the merged port, not a regression introduced by this branch)
 function ConversationTurnView({
   turn,
   virtualized = false,

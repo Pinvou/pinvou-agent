@@ -1177,6 +1177,11 @@ export default function PetWindow({
     event.stopPropagation();
     // eslint-disable-next-line react-hooks/immutability -- 命令式拖拽状态机:取消即作废整次拖拽,不落任何缩放
     drag.ended = true;
+    // 排队中的缩放读数一并作废:flushResizeScale 的循环只看 pendingScale,
+    // 不清空它的话,最后一次 pointermove 排队的读数会在取消后仍发往 IPC,
+    // 视觉缩放违背「取消即放弃」。(persist 标记本就只在 pointerup 置真,
+    // 取消路径的误发不会持久化,但视觉仍会变。)
+    drag.pendingScale = null;
     if (resizeRef.current === drag) resizeRef.current = null;
   };
 
