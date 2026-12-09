@@ -520,6 +520,44 @@ class ArchitectureGuardUnitTests(unittest.TestCase):
                 ],
             )
 
+    def test_cli_scanner_fires_on_reaches_past_lib(self):
+        # round-7 review m-1: the census anchors this rule's KEY, not its
+        # detector body, and the rule was the only one with no
+        # violation-firing test — no baseline debt exists on either branch,
+        # so deleting the pinjou-cli/crates scan loop left the census green,
+        # plain compare green, and the ratchet green while all future real
+        # violations became permanently invisible. Plant the violation
+        # shapes the three patterns exist for and assert the counter fires.
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            cli_src = root / "pinvou-cli/crates/cli/src"
+            cli_src.mkdir(parents=True)
+            (cli_src / "main.rs").write_text(
+                "fn main() {\n"
+                "    let app = tauri::Builder::default();\n"
+                "    deepseek_tui::run(app);\n"
+                "    // tauri::inside_a_comment_must_not_count\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            # A file outside the scanned subtree must not count.
+            outside = root / "docs"
+            outside.mkdir()
+            (outside / "note.rs").write_text("tauri::reference();\n", encoding="utf-8")
+
+            rules, _ = self.guard.scan_rust(root)
+            counter = rules["rust_cli_reaches_past_pinvou3_lib"]
+            self.assertEqual(
+                2, counter["pinvou-cli/crates/cli/src/main.rs"],
+                "the CLI detector must count qualified tauri/deepseek_tui "
+                "references in pinjou-cli/crates and ignore comments",
+            )
+            self.assertEqual(
+                2, sum(counter.values()),
+                "only the pinjou-cli/crates file counts; the out-of-tree "
+                "reference must not",
+            )
+
     def test_crate_root_aliases_resolve_across_grouped_and_nested_use_trees(self):
         cases = [
             (
