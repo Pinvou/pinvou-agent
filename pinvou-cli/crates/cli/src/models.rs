@@ -5830,10 +5830,138 @@ fn bytes_blank(bytes: &[u8]) -> bool {
 /// `BROWSER_USER_AGENT`, `BING_ENDPOINT` — see [`BING_SEARCH_ENDPOINT`]):
 /// when the engine adds or changes a result shape, this check must follow.
 fn body_carries_result_element(bytes: &[u8]) -> bool {
-    const RESULT_MARKER: &[u8] = b"<li class=\"b_algo";
-    bytes_contain_needle(bytes, RESULT_MARKER)
-        || (bytes_contain_needle(bytes, BING_RSS_ROOT_NEEDLE)
-            && bytes_contain_needle(bytes, BING_RSS_ITEM_NEEDLE))
+    html_block_has_usable_result(bytes) || rss_feed_has_usable_item(bytes)
+}
+
+/// Find the first offset of `needle` at or after `from`.
+fn find_bytes_from(haystack: &[u8], from: usize, needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || from >= haystack.len() {
+        return None;
+    }
+    haystack[from..]
+        .windows(needle.len())
+        .position(|window| window == needle)
+        .map(|at| at + from)
+}
+
+/// Parser-shaped HTML acceptance (round-20 review P2): the engine's title
+/// regex needs an `<li class=\"b_algo\">` card whose `<h2>` carries
+/// `<a href=\"X\">` with a NON-EMPTY X — a heading-only card (the old
+/// positive fixture's shape) parses to ZERO results, so the success verdict
+/// must not bless it. Byte-level scan, same case-sensitivity as the other
+/// needles.
+fn html_block_has_usable_result(bytes: &[u8]) -> bool {
+    const CARD: &[u8] = b"<li class=\"b_algo";
+    const ANCHOR_OPEN: &[u8] = b"<a href=\"";
+    let mut cursor = 0;
+    while let Some(card_at) = find_bytes_from(bytes, cursor, CARD) {
+        let next_card = find_bytes_from(bytes, card_at + CARD.len(), CARD).unwrap_or(bytes.len());
+        let mut scan = card_at + CARD.len();
+        while let Some(anchor_at) = find_bytes_from(bytes, scan, ANCHOR_OPEN) {
+            if anchor_at >= next_card {
+                break;
+            }
+            // The engine's title capture needs a NON-EMPTY href AND
+            // non-empty anchor text before `</a>` (normalize_text drops an
+            // empty title) — a heading-only card or an empty-text anchor
+            // parses to zero results.
+            let href_at = anchor_at + ANCHOR_OPEN.len();
+            let Some(close_quote) = find_bytes_from(bytes, href_at, b"\"") else {
+                break;
+            };
+            let has_href = close_quote > href_at;
+            let has_text = match find_bytes_from(bytes, close_quote + 1, b">") {
+                Some(tag_end) if tag_end < next_card => {
+                    match find_bytes_from(bytes, tag_end + 1, b"</a>") {
+                        Some(text_end) if text_end < next_card => bytes[tag_end + 1..text_end]
+                            .iter()
+                            .any(|byte| !byte.is_ascii_whitespace()),
+                        _ => false,
+                    }
+                }
+                _ => false,
+            };
+            if has_href && has_text {
+                return true;
+            }
+            scan = anchor_at + ANCHOR_OPEN.len();
+        }
+        cursor = card_at + CARD.len();
+    }
+    false
+}
+
+/// Parser-shaped RSS acceptance (round-20 review P2): an `<item>` block
+/// whose `<link>` carries a non-empty trimmed URL — the engine trims before
+/// treating the link as present AND before storing it, so a link-less item
+/// parses to zero results.
+fn rss_feed_has_usable_item(bytes: &[u8]) -> bool {
+    const ITEM: &[u8] = b"<item";
+    const LINK: &[u8] = b"<link";
+    const LINK_CLOSE: &[u8] = b"</link>";
+    if !bytes_contain_needle(bytes, BING_RSS_ROOT_NEEDLE) && !bytes_contain_needle(bytes, ITEM) {
+        return false;
+    }
+    const TITLE: &[u8] = b"<title";
+    const TITLE_CLOSE: &[u8] = b"</title>";
+    let mut cursor = 0;
+    while let Some(item_at) = find_bytes_from(bytes, cursor, ITEM) {
+        let next_item = find_bytes_from(bytes, item_at + ITEM.len(), ITEM).unwrap_or(bytes.len());
+        // The title is MANDATORY (an unmatched title drops the whole item):
+        // the prologue-trimmed challenge feed's link-bearing item carries no
+        // `<title>` and parses to zero results.
+        let mut title_scan = item_at + ITEM.len();
+        let mut has_title = false;
+        while let Some(title_at) = find_bytes_from(bytes, title_scan, TITLE) {
+            if title_at >= next_item {
+                break;
+            }
+            let Some(tag_end) = find_bytes_from(bytes, title_at + TITLE.len(), b">") else {
+                break;
+            };
+            if tag_end >= next_item {
+                break;
+            }
+            let Some(close_at) = find_bytes_from(bytes, tag_end + 1, TITLE_CLOSE) else {
+                break;
+            };
+            if close_at >= next_item {
+                break;
+            }
+            if bytes[tag_end + 1..close_at]
+                .iter()
+                .any(|byte| !byte.is_ascii_whitespace())
+            {
+                has_title = true;
+                break;
+            }
+            title_scan = title_at + TITLE.len();
+        }
+        if !has_title {
+            cursor = item_at + ITEM.len();
+            continue;
+        }
+        let mut scan = item_at + ITEM.len();
+        while let Some(link_at) = find_bytes_from(bytes, scan, LINK) {
+            if link_at >= next_item {
+                break;
+            }
+            let content_at = link_at + LINK.len();
+            let Some(close_at) = find_bytes_from(bytes, content_at, LINK_CLOSE) else {
+                break;
+            };
+            if close_at > content_at
+                && bytes[content_at..close_at]
+                    .iter()
+                    .any(|byte| !byte.is_ascii_whitespace())
+            {
+                return true;
+            }
+            scan = close_at + LINK_CLOSE.len();
+        }
+        cursor = item_at + ITEM.len();
+    }
+    false
 }
 
 /// The probe-side counterpart of the engine's `looks_like_bing_rss`
@@ -6175,8 +6303,18 @@ mod tests {
     const BING_TEST_RSS_RESULT: &str = "<rss version=\"2.0\"><channel><item>\
          <title>t</title><link>https://example.com</link></item></channel></rss>";
     const BING_TEST_EMPTY_RSS: &str = "<rss version=\"2.0\"><channel></channel></rss>";
-    const BING_TEST_HTML_RESULT: &str =
+    // Round-20 review P2: the positive SERP fixture carries the shape the
+    // pinned parser actually ACCEPTS (an `<h2>` with an anchored, non-empty
+    // href); the old heading-only shape parses to zero results and is kept
+    // as its own body for the unsuccessful path.
+    const BING_TEST_HTML_RESULT: &str = "<html><body><ul><li class=\"b_algo\"><h2>\
+         <a href=\"https://example.com\">Result</a></h2></li></ul></body></html>";
+    const BING_TEST_HTML_HEADLESS: &str =
         "<html><body><ul><li class=\"b_algo\"><h2>Result</h2></li></ul></body></html>";
+    // An RSS item with a title but no link: the engine's RSS parser drops it
+    // (a link is mandatory), so the probe must not bless the feed either.
+    const BING_TEST_RSS_LINKLESS: &str =
+        "<rss version=\"2.0\"><channel><item><title>t</title></item></channel></rss>";
     const BING_TEST_CHALLENGE_HTML: &str = "<html><body>Our systems have detected \
          unusual traffic; please verify you are human.</body></html>";
 
@@ -6219,6 +6357,92 @@ mod tests {
             Some(BING_PROBE_USER_AGENT),
             "the RSS request must carry the engine's pinned fingerprint"
         );
+    }
+
+    /// Round-20 review P2, the UNUSUAL path: a body that carries the
+    /// result MARKERS but no result the pinned parser ACCEPTS (a
+    /// heading-only b_algo card, a link-less RSS item) must not report
+    /// `ok` — the marker-level verdict blessed shapes the engine parses to
+    /// zero results and let the probe skip the fallback the engine takes.
+    /// Both probes run to their final channel (channel 2's plain SERP
+    /// answer, also marker-only) and fail as `http_error`, exactly like the
+    /// engine answering "no results".
+    #[test]
+    fn bing_probe_marker_only_bodies_fail_instead_of_passing() {
+        let client = reqwest::blocking::Client::builder()
+            .build()
+            .expect("client builds");
+        // Channel 1 answers with the heading-only card; the probe must fall
+        // through to channel 2 (whose answer is marker-only too) and fail —
+        // the engine takes the same fallback (zero accepted results).
+        let mock = spawn_probe_mock(&[
+            ("/search?format=rss", 200, BING_TEST_HTML_HEADLESS),
+            ("/search", 200, BING_TEST_HTML_HEADLESS),
+        ]);
+        let endpoint = format!("{}/search", mock.base_url);
+        let probe = run_bing_probe_at(&client, &endpoint);
+        assert!(
+            !probe.ok,
+            "a heading-only b_algo card is not a usable result (code {:?}, detail {:?})",
+            probe.code, probe.detail
+        );
+        assert_eq!(probe.code, "http_error");
+        assert_eq!(mock.hits_for("/search?format=rss"), 1);
+        // The engine CARRIES an HTML-SERP-shaped channel-1 body into
+        // channel-2 semantics (html_body = Some(body), no refetch — only a
+        // BLANK body is dropped), so the carry-classified answer fires
+        // without a second request.
+        assert_eq!(
+            mock.hits_for("/search"),
+            0,
+            "the carried body classifies without a refetch"
+        );
+
+        // The RSS shortcut has the same mismatch: an item without a usable
+        // link parses to zero results, so the probe must fall through too.
+        let mock = spawn_probe_mock(&[
+            ("/search?format=rss", 200, BING_TEST_RSS_LINKLESS),
+            ("/search", 200, BING_TEST_HTML_HEADLESS),
+        ]);
+        let endpoint = format!("{}/search", mock.base_url);
+        let probe = run_bing_probe_at(&client, &endpoint);
+        assert!(
+            !probe.ok,
+            "a link-less RSS item is not a usable result (code {:?}, detail {:?})",
+            probe.code, probe.detail
+        );
+        assert_eq!(probe.code, "http_error");
+        assert_eq!(mock.hits_for("/search"), 1, "the engine's fallback fires");
+    }
+
+    /// Round-20 review P2, the ORDINARY path with the same fixtures: the
+    /// anchored SERP card passes, and a link-bearing RSS item passes — the
+    /// parser acceptance upgrade must not turn genuinely usable bodies red.
+    #[test]
+    fn bing_probe_anchored_serp_and_linked_rss_still_pass() {
+        let client = reqwest::blocking::Client::builder()
+            .build()
+            .expect("client builds");
+        let mock = spawn_probe_mock(&[
+            ("/search?format=rss", 200, BING_TEST_RSS_RESULT),
+            ("/search", 200, BING_TEST_HTML_RESULT),
+        ]);
+        let endpoint = format!("{}/search", mock.base_url);
+        let probe = run_bing_probe_at(&client, &endpoint);
+        assert!(probe.ok, "a linked RSS item must pass ({:?})", probe.detail);
+        assert_eq!(probe.code, "ok");
+        let mock = spawn_probe_mock(&[
+            ("/search?format=rss", 200, BING_TEST_EMPTY_RSS),
+            ("/search", 200, BING_TEST_HTML_RESULT),
+        ]);
+        let endpoint = format!("{}/search", mock.base_url);
+        let probe = run_bing_probe_at(&client, &endpoint);
+        assert!(
+            probe.ok,
+            "an anchored SERP card must pass on the HTML lane ({:?})",
+            probe.detail
+        );
+        assert_eq!(probe.code, "ok");
     }
 
     /// The engine's short-circuit, mirrored: an RSS-channel answer with NO
