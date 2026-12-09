@@ -5849,16 +5849,20 @@ fn find_bytes_from(haystack: &[u8], from: usize, needle: &[u8]) -> Option<usize>
 /// opener's closing `>` and the FIRST following `</li>`, and its title regex
 /// is `<h2[^>]*>.*?<a[^>]*href=\"X\"[^>]*>(T)</a>` over that block — the
 /// anchor only participates when a complete `<h2>` opener PRECEDES it INSIDE
-/// the same completed block. A heading-only card, an anchor in a `<p>`, an
-/// anchor before the card's only heading, or a heading/anchor pair the
-/// card's `</li>` splits apart all parse to ZERO results, so the success
-/// verdict must not bless any of them (round-23/24 review P2 pinned the
-/// missing shapes). Byte-level scan, same case-sensitivity as the other
-/// needles.
+/// the same completed block, and the anchor's href may carry ordinary
+/// attributes before it (`<a class=\"title\" href=...>` matches the engine's
+/// `<a[^>]*href=...>`; the old literal `<a href=\"` needle rejected such
+/// engine-valid markup and reported a healthy lane unhealthy — round-25
+/// review P2). A heading-only card, an anchor in a `<p>`, an anchor before
+/// the card's only heading, or a heading/anchor pair the card's `</li>`
+/// splits apart all parse to ZERO results, so the success verdict must not
+/// bless any of them (round-23/24 review P2 pinned the missing shapes).
+/// Byte-level scan, same case-sensitivity as the other needles.
 fn html_block_has_usable_result(bytes: &[u8]) -> bool {
     const CARD: &[u8] = b"<li class=\"b_algo";
     const HEADING: &[u8] = b"<h2";
-    const ANCHOR_OPEN: &[u8] = b"<a href=\"";
+    const ANCHOR: &[u8] = b"<a";
+    const HREF_KEY: &[u8] = b"href=\"";
     const BLOCK_CLOSE: &[u8] = b"</li>";
     let mut cursor = 0;
     while let Some(card_at) = find_bytes_from(bytes, cursor, CARD) {
@@ -5886,17 +5890,36 @@ fn html_block_has_usable_result(bytes: &[u8]) -> bool {
             _ => continue,
         };
         let mut scan = heading_end + 1;
-        while let Some(anchor_at) = find_bytes_from(bytes, scan, ANCHOR_OPEN) {
+        while let Some(anchor_at) = find_bytes_from(bytes, scan, ANCHOR) {
             if anchor_at >= block_end {
                 break;
             }
-            // The engine's title capture needs a NON-EMPTY href AND
-            // non-empty anchor text before `</a>` (normalize_text drops an
-            // empty title) — a heading-only card or an empty-text anchor
-            // parses to zero results.
-            let href_at = anchor_at + ANCHOR_OPEN.len();
+            // The engine's title anchor is `<a[^>]*href="X"[^>]*>(T)</a>`:
+            // the href must sit in the SAME opening tag as `<a` (no `>`
+            // between them), attributes before it included.
+            let Some(tag_close) = find_bytes_from(bytes, anchor_at + ANCHOR.len(), b">") else {
+                scan = anchor_at + ANCHOR.len();
+                continue;
+            };
+            if tag_close >= block_end {
+                scan = anchor_at + ANCHOR.len();
+                continue;
+            }
+            let href_at = match find_bytes_from(bytes, anchor_at + ANCHOR.len(), HREF_KEY) {
+                Some(at) if at < tag_close => at + HREF_KEY.len(),
+                _ => {
+                    scan = anchor_at + ANCHOR.len();
+                    continue;
+                }
+            };
+            // The engine's title capture needs a NON-EMPTY href
+            // (`([^"]+)`) still inside the card block, AND non-empty anchor
+            // text before `</a>` (normalize_text drops an empty title) — a
+            // heading-only card or an empty-text anchor parses to zero
+            // results.
             let Some(close_quote) = find_bytes_from(bytes, href_at, b"\"") else {
-                break;
+                scan = anchor_at + ANCHOR.len();
+                continue;
             };
             let has_href = close_quote > href_at && close_quote < block_end;
             let has_text = match find_bytes_from(bytes, close_quote + 1, b">") {
@@ -5913,7 +5936,7 @@ fn html_block_has_usable_result(bytes: &[u8]) -> bool {
             if has_href && has_text {
                 return true;
             }
-            scan = anchor_at + ANCHOR_OPEN.len();
+            scan = anchor_at + ANCHOR.len();
         }
     }
     false
@@ -6232,6 +6255,14 @@ mod tests {
         assert!(body_carries_result_element(
             b"<li class=\"b_algo h-4\"><h2>\
               <a href=\"https://example.com\">R</a></h2></li>"
+        ));
+        // Round-25 review P2: ordinary attributes BEFORE the href are
+        // engine-valid (`<a[^>]*href=...>`); the anchor needle must find the
+        // href inside the same opening tag instead of demanding the literal
+        // `<a href="` prefix.
+        assert!(body_carries_result_element(
+            b"<li class=\"b_algo\"><h2>\
+              <a class=\"title\" href=\"https://example.com\">R</a></h2></li>"
         ));
         // Consent/captcha pages (2xx, no result element) stay unshaped, as
         // do hostile near-misses.
@@ -6559,6 +6590,31 @@ mod tests {
             probe.detail
         );
         assert_eq!(probe.code, "ok");
+
+        // Round-25 review P2: ordinary attributes before the href are
+        // engine-valid (`<a[^>]*href=...>`) — an attr-bearing anchor must
+        // pass the probe on its own (the old literal needle reported the
+        // healthy lane as http_error).
+        let attr_anchor_page = "<html><body><ul><li class=\"b_algo\"><h2>\
+             <a class=\"title\" href=\"https://example.test/result\">Example</a>\
+             </h2></li></ul></body></html>";
+        let mock = spawn_probe_mock(&[
+            ("/search?format=rss", 200, attr_anchor_page),
+            ("/search", 200, BING_TEST_HTML_HEADLESS),
+        ]);
+        let endpoint = format!("{}/search", mock.base_url);
+        let probe = run_bing_probe_at(&client, &endpoint);
+        assert!(
+            probe.ok,
+            "an attribute-bearing result anchor must pass ({:?}, detail {:?})",
+            probe.code, probe.detail
+        );
+        assert_eq!(probe.code, "ok");
+        assert_eq!(
+            mock.hits_for("/search"),
+            0,
+            "no fallback after an attr-anchor result"
+        );
     }
 
     /// The engine's short-circuit, mirrored: an RSS-channel answer with NO
