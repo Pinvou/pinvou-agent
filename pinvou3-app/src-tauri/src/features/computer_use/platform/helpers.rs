@@ -258,7 +258,7 @@ pub(crate) fn sanitize_name(name: &str, max_chars: usize) -> String {
 /// test while CSS text layout and JS line splitting both honour them, so a
 /// label carrying one could forge a second `ui_tree` node line or break the
 /// consent dialog's target line in two.
-fn is_line_breaking(c: char) -> bool {
+pub(super) fn is_line_breaking(c: char) -> bool {
     c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')
 }
 
@@ -276,7 +276,7 @@ fn is_line_breaking(c: char) -> bool {
 /// the braille blank): they are invisible or blank in isolation, so letting
 /// them reach the consent dialog's target line shows the user a label that
 /// reads as the plain term while the matcher splits differently.
-fn is_invisible_formatting(c: char) -> bool {
+pub(super) fn is_invisible_formatting(c: char) -> bool {
     matches!(c,
         '\u{00AD}'
         | '\u{034F}'
