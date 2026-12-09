@@ -11,14 +11,9 @@ from collections import Counter
 import hashlib
 import importlib.util
 import json
-import os
 from pathlib import Path
 import subprocess
 import time
-
-import prompt_eval_community_cases as cases
-import prompt_eval_sandbox as sandbox
-from prompt_eval_model_proxy import ModelProxy
 import uuid
 
 
@@ -29,12 +24,33 @@ def load(name, filename):
     return module
 
 
+try:
+    import prompt_eval_community_cases as cases
+    import prompt_eval_sandbox as sandbox
+    from prompt_eval_model_proxy import ModelProxy
+except ModuleNotFoundError:
+    # 库形态加载（round-9 评审：汇总端经 spec_from_file_location 反解
+    # trial_id）时 scripts/ 不在 sys.path——同 summarize-prompt-community
+    # 的口径改为文件路径加载。
+    cases = load("prompt_eval_community_cases", "prompt_eval_community_cases.py")
+    sandbox = load("prompt_eval_sandbox", "prompt_eval_sandbox.py")
+    ModelProxy = load("prompt_eval_model_proxy", "prompt_eval_model_proxy.py").ModelProxy
+
+
 legacy = load("legacy_prompt_eval", "eval-prompt-suite.py")
 audit = load("prompt_audit", "audit-prompt-eval.py")
 provenance = legacy.provenance
 legacy.subprocess = sandbox.VerifierSubprocess
 audit.subprocess = sandbox.VerifierSubprocess
 cases.subprocess = sandbox.VerifierSubprocess
+
+
+def trial_id(variant, repetition, case):
+    # trial 目录名契约（round-9 评审）：sha256("<variant>:<repetition>:<case>")
+    # 截 16 个 hex 字符。公式此前在驱动（写端）与汇总端（读端）各手写一份，
+    # 静默漂移会把完成度归账错置到错误的 trial 上——汇总端反解必须调用本
+    # 函数，而不是再抄一遍公式。
+    return hashlib.sha256(f"{variant}:{repetition}:{case}".encode()).hexdigest()[:16]
 
 
 def digest(path):
@@ -181,8 +197,7 @@ def _run_locked(args, output, extension=None, extension_kind=None):
         for index, case in enumerate(chosen):
             order = list(variants) if (repetition + index) % 2 == 0 else list(reversed(variants))
             for variant in order:
-                trial_id = hashlib.sha256(f"{variant}:{repetition}:{case}".encode()).hexdigest()[:16]
-                root = output / "trials" / f"trial-{trial_id}"
+                root = output / "trials" / f"trial-{trial_id(variant, repetition, case)}"
                 home = root / "home"
                 cf = root / "case.json"
                 if cf.exists():

@@ -880,6 +880,28 @@ class CorruptPlanFixtureDegradationTests(PlanFixturesMixin, unittest.TestCase):
         self.assertNotEqual(strict.returncode, 0,
                             "--strict must refuse a degraded community layout")
 
+    def test_trial_inversion_calls_the_driver_trial_id_not_a_local_formula(self):
+        # round-9 评审 B-2：trial 目录名公式此前在驱动（写端）与汇总端
+        # （读端）各手写一份——静默漂移会把完成度归账错置到错误的 trial。
+        # 汇总端必须调用驱动端 trial_id()：替换驱动端公式后归账键跟着变，
+        # 证明反解走的是活函数而不是本地复写。
+        root, _ = self.community_corrupt_layout(json.dumps({"prompts": ["p", "p"]}))
+        original = legacy.community_driver.trial_id
+        real_name = f"trial-{original('baseline', 0, 'artifact')}"
+        try:
+            legacy.community_driver.trial_id = (
+                lambda variant, repetition, case:
+                "deadbeefdeadbeef" if variant == "baseline" else "feedfacefeedface")
+            (root / "trials" / real_name).rename(root / "trials" / "trial-deadbeefdeadbeef")
+            counts, degraded = legacy.planned_turn_counts(
+                root, json.loads((root / "manifest.json").read_text(encoding="utf-8")))
+        finally:
+            legacy.community_driver.trial_id = original
+        self.assertEqual(
+            counts, {("baseline", "profile-a", 0, "artifact"): 2},
+            "community_trial_counts must invert names via the driver's "
+            "live trial_id(), not a locally re-derived formula")
+
     def test_file_shaped_trial_dir_degrades_instead_of_masquerading_complete(self):
         # round-9 评审：声明过的 trial 名被换成普通文件时，community 遍历
         # 原先 `entry.is_dir()` 为假即静默跳过——完整性对账跌进 missing 弱
