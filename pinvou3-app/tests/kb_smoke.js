@@ -89,6 +89,12 @@ function injectSource() {
         case 'kb_search': return Promise.resolve(FILES);
         case 'kb_collection_list': return Promise.resolve(COLLS);
         case 'kb_documents': return Promise.resolve((args&&args.collectionId>0)?DOCS:DOCS);
+        // 发布预备读取整集单快照(publishEnumeration.js):返回 {documents,
+        // capped} 形状,capped:true 时消费端必须如实拒绝发布。
+        case 'kb_documents_for_publish': return Promise.resolve({
+          documents: DOCS.filter(doc => doc.collectionId === args?.collectionId),
+          capped: false,
+        });
         case 'kb_index_status':
           // 复审 P2 的竞态闸门(一次性):测试置 __KB_GATE_INDEX__ 后,下一个
           // 状态请求挂起并自动清旗——保证被持的 tick 闭包确定捕获的是切集
