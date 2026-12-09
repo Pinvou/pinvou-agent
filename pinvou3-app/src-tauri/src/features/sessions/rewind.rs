@@ -62,16 +62,21 @@ static REWIND_BACKUP_LOCK: Mutex<()> = Mutex::new(());
 /// (limits-audit review P2 added the second): inside a sidecar RMW it is
 /// taken while `REWIND_BACKUP_LOCK` is already held (leaf lock, unchanged),
 /// and as the rewind orchestration's operation-level admission token
-/// (`rewind_to_turn`, [`SessionStore::truncate_to_user_turn`]) it is taken
+/// (`rewind_to_turn`, [`SessionStore::truncate_to_user_turn`], and the undo
+/// direction's `undo_last_rewind` /
+/// [`SessionStore::restore_rewound_turns`]) it is taken
 /// BEFORE any
-/// in-process lock and held across precheck → restore → truncate, so a
+/// in-process lock and held across precheck → restore → truncate (forward)
+/// and precheck → code restore → transcript restore (undo), so a
 /// concurrent second rewind is refused at the precheck entry — before any
 /// irreversible change — instead of after the workspace restore. The two
 /// orders cannot cycle into an unbounded deadlock: the admission holder's
 /// later in-process acquisitions only meet peers whose own flock wait is
 /// bounded ([`REWIND_BACKUP_LOCK_WAIT`]) or who degrade on `try_lock`
-/// (purge). `pub(crate)` (re-exported from `features::sessions`) so the
-/// orchestration command can take the same lock. The RMW cost is pinned by the
+/// (purge). `pub` (re-exported from `features::sessions`) so the desktop
+/// orchestration command and the product CLI — a separate crate, whose
+/// rewind/undo entries take the same admission before their first
+/// irreversible change — can both acquire the same lock. The RMW cost is pinned by the
 /// byte budgets below: at a full 32 MiB map one round trip is a ~32 MiB
 /// parse plus a serialize and an atomic write — tens-to-hundreds of
 /// milliseconds under both locks, not the millisecond scale of the
@@ -89,7 +94,7 @@ static REWIND_BACKUP_LOCK: Mutex<()> = Mutex::new(());
 /// stays untouched.
 const REWIND_BACKUP_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
-pub(crate) fn lock_rewound_turns_file() -> Result<std::fs::File> {
+pub fn lock_rewound_turns_file() -> Result<std::fs::File> {
     let path = rewound_turns_path().with_extension("json.lock");
     let file =
         open_lock_file().with_context(|| format!("打开回退备份锁失败: {}", path.display()))?;
@@ -741,21 +746,48 @@ impl SessionStore {
     /// 内重新校验；不满足则如实报错、不动磁盘。调用方（编排命令）应在动代码
     /// （restore checkpoint）之前先用 `resolve_rewind_undo_state` 完成同样的预检
     /// （含 revision 与绑定快照核实），把「代码已反悔、对话未反悔」的窗口压到最小。
+    ///
+    /// 公开路径自取跨进程 flock 作为操作级准入令牌（limits-audit review P2）
+    /// 后委托 [`Self::restore_rewound_turns_locked`]；编排命令（桌面
+    /// `undo_last_rewind` / CLI `code checkpoints undo`）必须在恢复工作区
+    /// **之前**自取同一把准入锁（与 forward rewind 同序），再直调 locked
+    /// 变体传入 guard——「先改文件、后在 restore_rewound_turns 里排队等锁」
+    /// 的旧序会让不同执行根的重叠写方在代码已反悔之后才把对话恢复顶回
+    /// （10s 有界等待超时），留下树已反悔、对话未反悔的部分状态。锁序：
+    /// flock → `scheduled_mutation` → `REWIND_BACKUP_LOCK`，与
+    /// [`Self::truncate_to_user_turn`] 的准入→RMW 完全一致，两方向无倒置。
     pub fn restore_rewound_turns(&self, id: &str) -> Result<usize> {
+        let admission = lock_rewound_turns_file()?;
+        self.restore_rewound_turns_locked(id, &admission)
+    }
+
+    /// [`Self::restore_rewound_turns`] 的共享主体：`admission` 是调用方已
+    /// 持有的操作级跨进程 flock（limits-audit review P2）。本方法内部不再
+    /// 重复取该 flock——同一进程第二个 open file description 的 flock 必
+    /// 冲突，重复取锁等于自我 10s 超时——两段 sidecar 访问仅保留进程内
+    /// `REWIND_BACKUP_LOCK`。反悔条件复核与消费语义与公开路径逐字相同；
+    /// 持准入锁期间无写方能改写 sidecar，两段之间的重读因此保持正确。
+    pub fn restore_rewound_turns_locked(
+        &self,
+        id: &str,
+        _admission: &std::fs::File,
+    ) -> Result<usize> {
         let _mutation = self.scheduled_mutation.lock();
         if self.is_scheduled_session(id)? {
             bail!("Cannot undo rewind for scheduled-run session '{id}'");
         }
         validate_session_id(id)?;
-        // 第一段（r11 review M5）：只在 map 读取时持有两把锁，随后立即释放，
-        // 与 truncate_to_user_turn 的 RMW 作用域同一形状。transcript 持久化
-        // 会触发 retention 清理，而清理删除会话时会走到
-        // purge_rewound_turns_backups——若把非重入的 REWIND_BACKUP_LOCK 持有
-        // 跨过持久化，清理线程会与自身死锁（scheduled_mutation 被一起钉死，
-        // 进程内全部会话写挂起）。
+        // 第一段（r11 review M5）：只在 map 读取时持有进程内备份锁，随后
+        // 立即释放，与 truncate_to_user_turn_locked 的 RMW 作用域同一形状。
+        // 跨进程 flock 由调用方的 `admission` guard 持有（见本方法文档）：
+        // 此处再取必然与同进程已持描述符冲突。transcript 持久化会触发
+        // retention 清理，而清理删除会话时会走到 purge_rewound_turns_backups
+        // ——若把非重入的 REWIND_BACKUP_LOCK 持有跨过持久化，清理线程会与
+        // 自身死锁（scheduled_mutation 被一起钉死，进程内全部会话写挂起）。
+        // purge 在准入锁持有期内改用 try_lock 自降级（跳过 = 孤儿记录，
+        // 文档化最坏情形，与 forward rewind 的准入持有期同一代价）。
         let record = {
             let _backup_guard = REWIND_BACKUP_LOCK.lock();
-            let _cross_process = lock_rewound_turns_file()?;
             load_rewound_turns_map()?
                 .get(id)
                 .and_then(|records| records.last().cloned())
@@ -803,7 +835,10 @@ impl SessionStore {
         {
             let consume = || -> Result<()> {
                 let _backup_guard = REWIND_BACKUP_LOCK.lock();
-                let _cross_process = lock_rewound_turns_file()?;
+                // 跨进程 flock 由调用方的 `admission` guard 持有：此处不再取
+                // （同进程第二描述符必冲突）。map 仍按既有纪律重读而非复用
+                // 第一段的副本（复合身份消费的重读语义不变）——准入锁持有期
+                // 内本无写方能落盘改写 sidecar，重读是纵深防御。
                 let mut backups = load_rewound_turns_map()?;
                 if let Some(records) = backups.get_mut(id) {
                     // 只借身份字段（removed_messages 已在上方并入 transcript，
@@ -1421,6 +1456,132 @@ mod tests {
             !body.contains("lock_rewound_turns_file()"),
             "the locked variant must never re-acquire the cross-process flock (same-process second descriptor conflicts = self-timeout under the held admission lock)"
         );
+    }
+
+    /// 契约钉（limits-audit review P2，undo 方向）：restore 的 locked 变体
+    /// 与 truncate 的 locked 变体同一纪律——接受调用方持有的准入 guard、保留
+    /// 进程内 REWIND_BACKUP_LOCK、绝不重复取跨进程 flock（自取 = 自我 10s
+    /// 超时 = 持准入锁的编排命令死锁）。切片从 locked 变体签名起到 purge
+    /// 为止（覆盖两段 sidecar 访问：读取段与消费段）。
+    #[test]
+    fn locked_restore_variant_never_reacquires_the_flock() {
+        let source = include_str!("rewind.rs");
+        let start = source
+            .find("pub fn restore_rewound_turns_locked")
+            .expect("the locked restore variant must exist");
+        let end = source[start..]
+            .find("pub(crate) fn purge_rewound_turns_backups")
+            .expect("the slice end marker must exist");
+        let body = &source[start..start + end];
+        assert!(
+            body.contains("_admission: &std::fs::File"),
+            "the locked restore variant must receive the caller-held admission guard"
+        );
+        assert!(
+            body.contains("REWIND_BACKUP_LOCK.lock()"),
+            "both sidecar segments must keep the in-process backup mutex"
+        );
+        assert!(
+            !body.contains("lock_rewound_turns_file()"),
+            "the locked restore variant must never re-acquire the cross-process flock (same-process second descriptor conflicts = self-timeout under the held admission lock)"
+        );
+    }
+
+    /// 行为牙（limits-audit review P2，undo 方向）：编排命令持操作级准入
+    /// flock 直调 restore 的 locked 变体必须成功——不得重复取该 flock，也
+    /// 不得与进程内 REWIND_BACKUP_LOCK 死锁。反悔照常：消息回到截断前、
+    /// 记录按复合身份消费。
+    #[test]
+    fn locked_restore_runs_under_a_held_admission_lock() {
+        let (_lock, _env, tmp) = isolated_home();
+        let store = SessionStore::boot_with_scheduled_root(tmp.join("scheduled")).expect("boot");
+        let session = store
+            .create_new("/model".into(), None, std::env::temp_dir())
+            .expect("create");
+        let id = session.metadata.id.clone();
+        store
+            .update_messages(
+                &id,
+                vec![
+                    test_message("user", "第一轮".into()),
+                    test_message("assistant", "答一".into()),
+                    test_message("user", "第二轮".into()),
+                    test_message("assistant", "答二".into()),
+                ],
+            )
+            .expect("seed");
+        store
+            .truncate_to_user_turn(&id, 1, None)
+            .expect("seed the rewind backup record");
+        let admission = lock_rewound_turns_file().expect("admission flock");
+        let restored = store.restore_rewound_turns_locked(&id, &admission).expect(
+            "the locked restore must run under the held admission lock without re-acquiring it",
+        );
+        assert_eq!(restored, 2);
+        assert!(
+            store
+                .latest_rewound_turns_record(&id)
+                .expect("read")
+                .is_none(),
+            "the consumed record must leave no undoable rewind behind"
+        );
+        drop(admission);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// 行为牙（limits-audit review P2，undo 方向）：另一位写方持准入 flock
+    /// 时，公开 restore（自取锁路径）必须停在准入锁上——等待期间 transcript
+    /// 原样、不消费记录，释放后同一调用成功。这正是「反悔编排先取准入锁」
+    /// 要消灭的形态在 store 层的镜像：旧序里这段等待发生在代码已反悔之后。
+    /// 下界采样点（600ms）远小于 10s 有界等待——worker 若未停驻只可能已经
+    /// 成功，断言即红。
+    #[test]
+    fn public_restore_parks_while_a_peer_holds_the_admission_lock() {
+        let (_lock, _env, tmp) = isolated_home();
+        let store = SessionStore::boot_with_scheduled_root(tmp.join("scheduled")).expect("boot");
+        let session = store
+            .create_new("/model".into(), None, std::env::temp_dir())
+            .expect("create");
+        let id = session.metadata.id.clone();
+        store
+            .update_messages(
+                &id,
+                vec![
+                    test_message("user", "第一轮".into()),
+                    test_message("assistant", "答一".into()),
+                    test_message("user", "第二轮".into()),
+                    test_message("assistant", "答二".into()),
+                ],
+            )
+            .expect("seed");
+        store
+            .truncate_to_user_turn(&id, 1, None)
+            .expect("seed the rewind backup record");
+        let peer = lock_rewound_turns_file().expect("peer admission flock");
+        let worker = {
+            let store = store.clone();
+            let id = id.clone();
+            std::thread::spawn(move || store.restore_rewound_turns(&id))
+        };
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        assert!(
+            !worker.is_finished(),
+            "the public restore must be parked on the peer's admission flock (its only other exit before 10s is success, which would mean the flock was not taken)"
+        );
+        assert!(
+            store
+                .latest_rewound_turns_record(&id)
+                .expect("read")
+                .is_some(),
+            "a parked restore must not consume the record (nothing changes while waiting)"
+        );
+        drop(peer);
+        let restored = worker
+            .join()
+            .expect("no panic")
+            .expect("restore succeeds once the peer releases the admission lock");
+        assert_eq!(restored, 2);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     /// 隔离家目录 + 已启动 store 的测试夹具（r18 评审：precheck 的行为

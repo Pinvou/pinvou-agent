@@ -161,8 +161,13 @@ pub use self::scheduled::{
 /// Re-export the cross-process rewind-backup flock for the rewind
 /// orchestration's operation-level admission token (limits-audit review P2):
 /// `rewind_to_turn` takes it before the backup precheck and holds it across
-/// precheck → restore → truncate. The rewind module itself stays private.
-pub(crate) use self::rewind::lock_rewound_turns_file;
+/// precheck → restore → truncate, and `undo_last_rewind` takes it before the
+/// undoability precheck and holds it across precheck → code restore →
+/// transcript restore. `pub` (not `pub(crate)`) because the product CLI is a
+/// separate crate and its `code checkpoints rewind/undo` entries must take
+/// the same admission before mutating the workspace. The rewind module
+/// itself stays private.
+pub use self::rewind::lock_rewound_turns_file;
 /// Re-export the headless session id prefix: the runner mints ids from it and
 /// retention keys the separate headless eviction budget on it, so the two must
 /// not drift into separate literals.
