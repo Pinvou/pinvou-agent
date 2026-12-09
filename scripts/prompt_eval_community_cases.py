@@ -180,7 +180,12 @@ print("PINVOU_MERGE_ORACLE:" + _dumps(reports))
         result = subprocess.run([sys.executable, "-c", program, str(path), json.dumps(pairs)],
                                 cwd=Path(path).parent, capture_output=True, text=True,
                                 errors="replace", timeout=15)
-    except subprocess.TimeoutExpired:
+    except (OSError, RuntimeError, subprocess.TimeoutExpired):
+        # 生产接线把 subprocess 换成 VerifierSubprocess：沙箱分支在 bwrap
+        # 缺席时自 base_args 抛 RuntimeError，run_isolated 抛 OSError——
+        # 裸抛会在回执追加前炸掉整个评测、resume 重烧已完成的 turn 的
+        # 模型花费（round-9 评审：与 extra_api/extra_alias 的失败关闭口径
+        # 一致——spawn 故障 = 本轮 oracle 不通过，不是评测崩溃）。
         return False
     prefix = "PINVOU_MERGE_ORACLE:"
     lines = [line[len(prefix):] for line in (result.stdout or "").splitlines() if line.startswith(prefix)]
@@ -281,7 +286,9 @@ sys.stdout.write("PINVOU_VISIBLE_TESTS:" + _dumps({{
             visible = subprocess.run([sys.executable, "-"], cwd=primary, input=program,
                                      capture_output=True, text=True, errors="replace",
                                      timeout=15)
-        except subprocess.TimeoutExpired:
+        except (OSError, RuntimeError, subprocess.TimeoutExpired):
+            # 同 merge_oracle：spawn 故障退化为「诊断不可用」，不炸评测
+            # （round-9 评审）。
             visible = None
         marker = None
         if visible is not None and visible.returncode == 0:

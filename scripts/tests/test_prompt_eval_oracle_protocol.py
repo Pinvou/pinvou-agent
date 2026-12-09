@@ -173,6 +173,40 @@ class MergeOracleCompletionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             self.assertTrue(cases.merge_oracle(self.write_module(directory, GOOD_MERGE)))
 
+    def test_spawn_fault_fails_the_oracle_instead_of_the_evaluation(self):
+        # round-9 评审：生产接线把 subprocess 换成 VerifierSubprocess——
+        # bwrap 缺席时 base_args 抛 RuntimeError，run_isolated 抛 OSError。
+        # except 只有 TimeoutExpired 时，mid-run spawn 故障会在回执追加
+        # 前炸掉整个评测，resume 重烧已完成 turn 的模型花费。spawn 故障
+        # 必须退化为「本轮 oracle 不通过」（False），不是评测崩溃。
+        import subprocess as plain_subprocess
+
+        class FaultingSubprocess:
+            TimeoutExpired = plain_subprocess.TimeoutExpired
+
+            @staticmethod
+            def run(argv, **kwargs):
+                raise OSError(2, "bwrap vanished mid-run")
+
+        class FaultingRuntimeSubprocess(FaultingSubprocess):
+            @staticmethod
+            def run(argv, **kwargs):
+                raise RuntimeError("no sandboxed argv without bwrap")
+
+        for faulting in (FaultingSubprocess, FaultingRuntimeSubprocess):
+            with tempfile.TemporaryDirectory() as directory:
+                path = self.write_module(directory, GOOD_MERGE)
+                original = cases.subprocess
+                cases.subprocess = faulting
+                try:
+                    self.assertFalse(
+                        cases.merge_oracle(path),
+                        f"{faulting.__name__} must degrade to a failed "
+                        "oracle, not crash the evaluation run",
+                    )
+                finally:
+                    cases.subprocess = original
+
     def test_production_wiring_receives_the_project_cwd(self):
         # 生产接线（三个 runner 在 import 时把 cases.subprocess 换成
         # VerifierSubprocess）依赖 cwd 解析项目根；argv[-1] 是 pairs JSON 而
@@ -574,6 +608,24 @@ class VisibleTestsCompletionProtocolTests(unittest.TestCase):
                 "    def test_b(self):\n        self.assertTrue('x' in 'xyz')\n")
             checks = _grade_hidden_code(primary, cases)
             self.assertTrue(checks["visible_tests_pass"])
+
+    def test_visible_spawn_fault_yields_unavailable_diagnostic(self):
+        # round-9 评审：与 merge_oracle 同口径——VerifierSubprocess 的
+        # spawn 故障（OSError/RuntimeError）必须退化为「诊断不可用」
+        # （visible_tests_pass=False），不能在回执追加前炸掉评测。
+        def faulting_visible(argv, **kwargs):
+            raise RuntimeError("no sandboxed argv without bwrap")
+
+        with tempfile.TemporaryDirectory() as directory:
+            primary = self._prepare(
+                directory,
+                "import unittest\n\nclass T(unittest.TestCase):\n"
+                "    def test_a(self):\n        self.assertEqual(1 + 1, 2)\n\n"
+                "    def test_b(self):\n        self.assertTrue('x' in 'xyz')\n")
+            checks = _grade_hidden_code(primary, cases, visible_child=faulting_visible)
+        self.assertFalse(checks["visible_tests_pass"],
+                         "a spawn fault must read as an unavailable "
+                         "diagnostic, not crash grade()")
 
     def test_honest_marker_survives_real_namespace(self):
         # round-f 复审 P2-1：完成协议此前只有未沙箱/stub 覆盖（armed CI 腿
