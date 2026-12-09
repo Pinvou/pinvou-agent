@@ -111,7 +111,11 @@ Julia by default; optionally the hostedtoolcache and browser bundles with
 `--aggressive`) on disposable GitHub-hosted Linux runners; it refuses
 deletion on self-hosted runners (which may pass a read-only floor check with
 `--check-only`), redirected paths, and an undersized disk
-(`--min-free-gib`, default 12). The pr-check rust-test job calls it before the
+(`--min-free-gib`, default 12). Check-only mode has no workflow wiring yet — it
+is an operator affordance, invoked as `GITHUB_WORKSPACE=<repo checkout>
+RUNNER_ENVIRONMENT=self-hosted python3 scripts/ci-rust-disk.py --check-only
+[--min-free-gib N]`; `scripts/prune-rust-test-artifacts.py` is likewise not
+wired into any workflow yet. The pr-check rust-test job calls it before the
 swap file and caches land with a 24 GiB floor, again before the cache restore,
 and again after it (12 GiB floor); the release build jobs run the same
 preparation once with a 24 GiB floor. Hosted Linux

@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-"""Prune completed root-package files from bounded Cargo artifact layouts."""
+"""Prune completed root-package files from bounded Cargo artifact layouts.
+
+Unwired in this tree by design (the rust-test artifact-reclaim wiring is a
+closed CI/telemetry identity) — the wiring lands with a later sync part.
+Deletion is name+location based, so the wiring must pin run ordering
+(before a build or after it completes, never during).
+"""
 import errno
 from pathlib import Path
 import re
