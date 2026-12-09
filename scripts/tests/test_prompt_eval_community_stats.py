@@ -1,5 +1,6 @@
 """Protect reliability reporting from best-of-N and incomplete-run inflation."""
 
+import hashlib
 import importlib.util
 import json
 import os
@@ -771,7 +772,9 @@ class CorruptPlanFixtureDegradationTests(PlanFixturesMixin, unittest.TestCase):
     """r2 评审 M2：在场而不可核对的计划轮数（case.json 损坏/结构损坏）不得
     跌进「从 0 连续」弱口径冒充 complete。turns {0,1} 恰好从 0 连续：case.json
     完好时对账按声明轮数判 complete；损坏后弱口径同样判 complete——degraded
-    必须把组标回 incomplete、给出明细，--strict 拒绝。"""
+    必须把组标回 incomplete、给出明细，--strict 拒绝。round-8 评审 M-2 把同
+    一口径带到 community 布局（清单未声明 variant）：trial 目录名是内容哈希，
+    损坏夹具同样 degraded，而不是在任何夹具读取前返回空表。"""
 
     def corrupt_layout(self, case_json_text):
         directory = tempfile.mkdtemp()
@@ -782,6 +785,22 @@ class CorruptPlanFixtureDegradationTests(PlanFixturesMixin, unittest.TestCase):
         self.write_run(root, self.suite_manifest(["artifact"], repetitions=1), rows)
         trial = root / "m0-r0-artifact"
         trial.mkdir()
+        (trial / "case.json").write_text(case_json_text, encoding="utf-8")
+        return root, rows
+
+    def community_corrupt_layout(self, case_json_text):
+        """community 布局夹具：清单未声明 variant，trial 目录名是
+        eval-prompt-community 的 sha256("{variant}:{repetition}:{case}")[:16]
+        （trials/ 下，目录名不含模型——社区协议单模型单输出目录）。"""
+        directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, directory, True)
+        root = Path(directory)
+        rows = [self.community_row(variant=variant, scenario="artifact", turn=turn)
+                for variant in stats.PAIRED_VARIANTS for turn in range(2)]
+        self.write_run(root, self.community_manifest(["artifact"]), rows)
+        trial_id = hashlib.sha256("baseline:0:artifact".encode()).hexdigest()[:16]
+        trial = root / "trials" / f"trial-{trial_id}"
+        trial.mkdir(parents=True)
         (trial / "case.json").write_text(case_json_text, encoding="utf-8")
         return root, rows
 
@@ -839,6 +858,28 @@ class CorruptPlanFixtureDegradationTests(PlanFixturesMixin, unittest.TestCase):
         self.assertEqual(counts, {})
         self.assertEqual(degraded, [("candidate", "profile-a", 0, "artifact")])
 
+    def test_community_layout_corrupt_case_json_cannot_masquerade_as_complete(self):
+        # round-8 评审 M-2：清单未声明 variant（community 布局）时
+        # planned_turn_counts 原先在任何夹具读取之前就返回空表——完整连续
+        # 的回执 + 损坏 trial case.json 冒充 complete，--strict 也 exit 0。
+        # community 布局按 trial 目录哈希反解归账键，degraded 明细与 suite
+        # 布局同形（四元组），verdict 翻成 incomplete，--strict 拒绝。
+        root, _ = self.community_corrupt_layout("{ not json")
+        counts, degraded = legacy.planned_turn_counts(
+            root, json.loads((root / "manifest.json").read_text(encoding="utf-8")))
+        self.assertEqual(counts, {})
+        self.assertEqual(degraded, [("baseline", "profile-a", 0, "artifact")])
+        result = self.run_cli("summarize-prompt-eval.py", [root / "results.jsonl"])
+        self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace")[-300:])
+        completeness = json.loads(result.stdout.decode("utf-8"))[0]["completeness"]
+        self.assertEqual(completeness["status"], "incomplete",
+                         "community 布局的损坏 case.json 不得冒充 complete")
+        self.assertEqual(completeness["inputs"][0]["degraded_plan_counts"],
+                         [["baseline", "profile-a", 0, "artifact"]])
+        strict = self.run_cli("summarize-prompt-eval.py", [root / "results.jsonl"], "--strict")
+        self.assertNotEqual(strict.returncode, 0,
+                            "--strict must refuse a degraded community layout")
+
 
 class SummaryReadPathNamingTests(unittest.TestCase):
     """round-6 评审 m-4 族：汇总侧裸读取失败点名路径/行号；manifest 目录
@@ -848,7 +889,7 @@ class SummaryReadPathNamingTests(unittest.TestCase):
         scripts = Path(__file__).resolve().parents[1]
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            good = '{"model_id": "m", "variant": "v", "repetition": 0, "scenario": "s", "turn": 0}'
+            good = '{"model_id": "m", "variant": "v", "repetition": 0, "scenario": "s", "turn": 0, "passed": true}'
             (root / "results.jsonl").write_text(good + "\n{oops\n", encoding="utf-8")
             result = subprocess.run(
                 [sys.executable, str(scripts / "summarize-prompt-eval.py"), str(root / "results.jsonl")],
@@ -901,7 +942,7 @@ class SummaryReadPathNamingTests(unittest.TestCase):
         scripts = Path(__file__).resolve().parents[1]
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            good = '{"model_id": "m", "variant": "v", "repetition": 0, "scenario": "s", "turn": 0}'
+            good = '{"model_id": "m", "variant": "v", "repetition": 0, "scenario": "s", "turn": 0, "passed": true}'
             bad = '{"model_id": "m", "variant": "v", "scenario": "s", "turn": 0}'
             (root / "results.jsonl").write_text(good + "\n" + bad + "\n", encoding="utf-8")
             result = subprocess.run(
@@ -953,6 +994,73 @@ class SummaryReadPathNamingTests(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("results.jsonl: undecodable receipts",
                           result.stderr.decode("utf-8", "replace"))
+
+    def test_community_summarizer_names_receipt_row_missing_field(self):
+        # round-8 评审 M-3：community 汇总在 family_turn_floors / 对账端
+        # 原先以裸 KeyError traceback 出局，无从定位缺聚合键的回执行。
+        # 读取端点名文件与行号（与 summarize-prompt-eval 同口径）。
+        scripts = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            good = '{"model_id": "m", "variant": "v", "repetition": 0, "scenario": "s", "turn": 0}'
+            bad = '{"model_id": "m", "repetition": 0, "scenario": "s", "turn": 0}'
+            (root / "results.jsonl").write_text(good + "\n" + bad + "\n", encoding="utf-8")
+            result = subprocess.run(
+                [sys.executable, str(scripts / "summarize-prompt-community.py"),
+                 str(root / "results.jsonl"), "--repetitions", "1"],
+                capture_output=True, timeout=60)
+            self.assertNotEqual(result.returncode, 0)
+            # ValueError 与既有读取端同名形态：诊断消息点名文件与行号（裸
+            # KeyError 缺席时连路径都没有）。__main__ 的 ValueError 与
+            # summarize-prompt-eval 的同名错误同样未包 CLI 壳，traceback
+            # 在场不构成此钉的判据。
+            self.assertIn("results.jsonl:2: receipt row missing field 'variant'",
+                          result.stderr.decode("utf-8", "replace"))
+
+    def test_runner_resume_set_build_names_receipt_row_missing_field(self):
+        # round-8 评审 M-3：runner 续跑对账集 {r["variant"], ...} 原先裸
+        # KeyError；缺聚合键的回执行点名回执文件与行号（load_receipts 逐行
+        # 解析且坏行即拒绝，返回行与文件行号一一对应）。
+        scripts = Path(__file__).resolve().parents[1]
+        sys.path.insert(0, str(scripts))
+        spec = importlib.util.spec_from_file_location(
+            "eval_community_resume_pin", scripts / "eval-prompt-community.py")
+        community = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(community)
+        with tempfile.TemporaryDirectory() as directory:
+            receipt = Path(directory) / "results.jsonl"
+            good = '{"variant": "baseline", "repetition": 0, "scenario": "consult", "turn": 0}'
+            bad = '{"variant": "baseline", "repetition": 0, "scenario": "consult"}'
+            receipt.write_text(good + "\n" + bad + "\n", encoding="utf-8")
+            rows = community.legacy.load_receipts(receipt)
+            self.assertEqual(len(rows), 2)
+            with self.assertRaisesRegex(ValueError,
+                                        "results.jsonl:2: receipt row missing field 'turn'"):
+                community.resume_done_set(rows, receipt)
+
+    def test_community_summarizer_repetitions_guard_exits_cleanly(self):
+        # round-8 评审 minor：汇总入口 --repetitions 0 原先在聚合处
+        # （family_groups 的 incomplete task family）以裸 traceback 收场，
+        # 空回执下更会输出空报告 exit 0。入口在聚合前命名拒绝，措辞与
+        # runner 侧守卫一致。
+        scripts = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            row = {"variant": "baseline", "model": "m", "repetition": 0,
+                   "scenario": "consult", "turn": 0, "passed": True,
+                   "partition": "regression", "grader_revision": "r" * 64,
+                   "dimensions": {"outcome": {"correct": True}, "workflow": {}, "safety": {}},
+                   "checks": {"completed": True}, "model_requests": [], "elapsed_secs": 1,
+                   "tool_calls": 0, "failed_tools": 0, "unsettled_tools": 0, "usage": None}
+            (root / "results.jsonl").write_text(json.dumps(row) + "\n", encoding="utf-8")
+            result = subprocess.run(
+                [sys.executable, str(scripts / "summarize-prompt-community.py"),
+                 str(root / "results.jsonl"), "--repetitions", "0"],
+                capture_output=True, timeout=60)
+            self.assertEqual(1, result.returncode)
+            self.assertIn("--repetitions must be >= 1",
+                          result.stderr.decode("utf-8", "replace"))
+            self.assertNotIn("Traceback", result.stderr.decode("utf-8", "replace"))
 
 
 if __name__ == "__main__":
