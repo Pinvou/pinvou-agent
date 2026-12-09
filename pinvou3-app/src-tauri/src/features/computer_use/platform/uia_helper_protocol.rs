@@ -513,8 +513,28 @@ mod tests {
              against the unbound shape)"
         );
         assert!(
-            production.contains("let inherit_set = [stdin_read, stdout_write];"),
-            "the list must carry exactly THIS launch's two child ends — a              wider list (or omitting an end) re-opens the P2 leak or breaks              the helper's std wiring"
+            production.contains("attributes.handle_values = [stdin_read, stdout_write];"),
+            "the list must carry exactly THIS launch's two child ends — a \
+             wider list (or omitting an end) re-opens the P2 leak or breaks \
+             the helper's std wiring"
+        );
+        assert!(
+            production.contains("handle_values: [HANDLE; 2],"),
+            "the attribute VALUE must live in the guard that owns the list: \
+             Win32 reads it until DeleteProcThreadAttributeList, and a \
+             setup-block local is dropped before CreateProcessW runs"
+        );
+        let adopt_at = production
+            .find("attributes.adopt(list, storage);")
+            .expect("the guard must adopt the initialized list");
+        let update_at = production
+            .find("UpdateProcThreadAttribute(")
+            .expect("the handle-list update must be present");
+        assert!(
+            adopt_at < update_at,
+            "ownership must be taken BEFORE the fallible update so a failed \
+             UpdateProcThreadAttribute still runs DeleteProcThreadAttributeList \
+             in the guard's Drop (no initialized-list leak)"
         );
         assert_eq!(
             production
