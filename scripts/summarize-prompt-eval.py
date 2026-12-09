@@ -37,6 +37,14 @@ import statistics
 import sys
 
 
+def _reject_json_constant(value):
+    # 回执行里的 NaN/Infinity/-Infinity 不是运行器能产出的值（elapsed 是
+    # round 过的浮点）：按不可读行处理而不是流入统计（round-9 评审——
+    # NaN 经 median 传成 verdict=complete，且 json.dumps 落盘裸 NaN，
+    # 破坏下游严格 JSON 重读）。
+    raise ValueError(f"non-finite JSON constant {value}")
+
+
 _spec = importlib.util.spec_from_file_location(
     "prompt_family_stats", Path(__file__).with_name("summarize-prompt-community.py"))
 family_stats = importlib.util.module_from_spec(_spec)
@@ -177,7 +185,15 @@ def community_trial_counts(directory, manifest):
     counts = {}
     degraded = []
     for entry in sorted(trials.iterdir()):
-        key = keys_by_trial.get(entry.name) if entry.is_dir() else None
+        if not entry.is_dir():
+            # 与 suite 布局同口径（round-9 评审）：声明过的 trial 名被换成
+            # 普通文件时计划轮数不可判定——同入 degraded，而不是静默跳过
+            # 让该 trial 冒充 complete（--strict 放行）。
+            declared = keys_by_trial.get(entry.name)
+            if declared is not None:
+                degraded.append(declared)
+            continue
+        key = keys_by_trial.get(entry.name)
         if key is None:
             continue
         fixture = entry / "case.json"
@@ -302,7 +318,7 @@ def main():
             raise ValueError(f"{path}: undecodable receipts ({error})") from error
         for number, line in enumerate(lines, 1):
             try:
-                row = json.loads(line)
+                row = json.loads(line, parse_constant=_reject_json_constant)
             except ValueError as error:
                 raise ValueError(f"{path}:{number}: unreadable receipt line ({error})") from error
             # 去重/分组键用稳定 id（model_id，缺失时回退 model 兼容旧回执）；

@@ -12,6 +12,14 @@ import sys
 import importlib.util
 
 
+def _reject_json_constant(value):
+    # 回执行里的 NaN/Infinity/-Infinity 不是运行器能产出的值（elapsed 是
+    # round 过的浮点）：按不可读行处理而不是流入统计（round-9 评审——
+    # NaN 经 median 传成 verdict=complete，且 json.dumps 落盘裸 NaN，
+    # 破坏下游严格 JSON 重读）。
+    raise ValueError(f"non-finite JSON constant {value}")
+
+
 _spec = importlib.util.spec_from_file_location(
     "stats_provenance", Path(__file__).with_name("prompt_eval_provenance.py"))
 provenance = importlib.util.module_from_spec(_spec)
@@ -349,7 +357,7 @@ if __name__ == "__main__":
             if not line.strip():
                 continue
             try:
-                row = json.loads(line)
+                row = json.loads(line, parse_constant=_reject_json_constant)
             except ValueError as error:
                 raise ValueError(f"{path}:{number}: unreadable receipt line ({error})") from error
             # 缺聚合键的回执行在读取端点名文件与行号（round-8 评审 M-3，与

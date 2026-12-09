@@ -880,6 +880,32 @@ class CorruptPlanFixtureDegradationTests(PlanFixturesMixin, unittest.TestCase):
         self.assertNotEqual(strict.returncode, 0,
                             "--strict must refuse a degraded community layout")
 
+    def test_file_shaped_trial_dir_degrades_instead_of_masquerading_complete(self):
+        # round-9 评审：声明过的 trial 名被换成普通文件时，community 遍历
+        # 原先 `entry.is_dir()` 为假即静默跳过——完整性对账跌进 missing 弱
+        # 口径，--strict 放行（suite 布局对同一损坏形状早已同入 degraded，
+        # 这是布局不对称的另一半）。与损坏 case.json 同口径：degraded、
+        # verdict 翻 incomplete、--strict 拒绝。
+        root, _ = self.community_corrupt_layout(json.dumps({"prompts": ["p", "p"]}))
+        trial_id = hashlib.sha256("baseline:0:artifact".encode()).hexdigest()[:16]
+        trial = root / "trials" / f"trial-{trial_id}"
+        shutil.rmtree(trial)
+        trial.write_text("not a directory", encoding="utf-8")
+        counts, degraded = legacy.planned_turn_counts(
+            root, json.loads((root / "manifest.json").read_text(encoding="utf-8")))
+        self.assertEqual(counts, {})
+        self.assertEqual(degraded, [("baseline", "profile-a", 0, "artifact")],
+                         "a declared trial swapped to a regular file must "
+                         "land in degraded, not be skipped")
+        result = self.run_cli("summarize-prompt-eval.py", [root / "results.jsonl"])
+        self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace")[-300:])
+        completeness = json.loads(result.stdout.decode("utf-8"))[0]["completeness"]
+        self.assertEqual(completeness["status"], "incomplete",
+                         "a file-shaped trial dir must not reconcile to complete")
+        strict = self.run_cli("summarize-prompt-eval.py", [root / "results.jsonl"], "--strict")
+        self.assertNotEqual(strict.returncode, 0,
+                            "--strict must refuse a file-shaped trial dir")
+
 
 class SummaryReadPathNamingTests(unittest.TestCase):
     """round-6 评审 m-4 族：汇总侧裸读取失败点名路径/行号；manifest 目录
@@ -897,6 +923,26 @@ class SummaryReadPathNamingTests(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("results.jsonl:2: unreadable receipt line",
                           result.stderr.decode("utf-8", "replace"))
+
+    def test_nan_receipt_row_is_an_unreadable_line_not_a_complete_verdict(self):
+        # round-9 评审：回执行里的 NaN 经 json.loads 放行、median 传成
+        # verdict=complete，且 json.dumps 落盘裸 NaN 破坏下游严格 JSON。
+        # NaN 不是运行器能产出的值——读取端按不可读行点名文件与行号。
+        scripts = Path(__file__).resolve().parents[1]
+        for script, reader in (("summarize-prompt-eval.py", "receipts"),
+                               ("summarize-prompt-community.py", "receipts")):
+            with tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                good = '{"model_id": "m", "variant": "v", "repetition": 0, "scenario": "s", "turn": 0, "passed": true}'
+                nan_row = good[:-1] + ', "elapsed_secs": NaN}'
+                (root / "results.jsonl").write_text(good + "\n" + nan_row + "\n", encoding="utf-8")
+                result = subprocess.run(
+                    [sys.executable, str(scripts / script), str(root / "results.jsonl")],
+                    capture_output=True, timeout=60)
+                self.assertNotEqual(result.returncode, 0, script)
+                stderr = result.stderr.decode("utf-8", "replace")
+                self.assertIn("results.jsonl:2: unreadable receipt line", stderr, script)
+                self.assertIn("non-finite JSON constant NaN", stderr, script)
 
     def test_manifest_directory_is_named_not_treated_as_legacy(self):
         with tempfile.TemporaryDirectory() as directory:
