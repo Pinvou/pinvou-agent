@@ -18,11 +18,14 @@ because the inflation and the deflation cancel. Against
      REQUIRED_PINS when a new consent/rollback-critical pin lands.
 
 Platform caveat (review #455 round-30 m10, re-derived r2 review; count
-corrected round-3 review): two REQUIRED_PINs are `#[cfg(unix)]`-gated (both
-need an unreadable-file fixture: sessions/import.rs and
-features/marketplace/mod.rs), and two more are
-`#[cfg(target_os = "linux")]`-gated (non-UTF-8 spool
-premises are APFS-EILSEQ-impossible on macOS), so a local run misses pins on
+corrected round-3 review, re-census round-7 review): three REQUIRED_PINs are
+`#[cfg(unix)]`-gated (each needs an unreadable-file or mode-dependent
+fixture: sessions/import.rs, features/marketplace/mod.rs, and the
+recycle-bin secrets-restore pin), and three more are
+`#[cfg(target_os = "linux")]`-gated (the two non-UTF-8 spool
+pins — premises are APFS-EILSEQ-impossible on macOS — and the
+virtual-display pin behind its module's linux gate), so a local run misses
+pins on
 any non-Linux host — `cfg(unix)` holds on macOS for the first pair, the Linux
 pair needs Linux; the CI rust-test leg that wires this guard is Linux, where
 every configuration resolves. The registry scope is the pinvou3-app/src-tauri
@@ -227,9 +230,10 @@ def list_tests():
     # This repo lists default features + benchmark-hooks because its CI legs
     # build that way (the closed fork keeps default features off; its guard
     # carries the matching no-default-features spelling). No REQUIRED_PIN is
-    # feature-gated (two are #[cfg(unix)]-gated and the two scheduled spool
-    # pins are #[cfg(target_os = "linux")]-gated, all expected to resolve on
-    # the Linux CI where this guard is wired).
+    # feature-gated (three are #[cfg(unix)]-gated and three are
+    # #[cfg(target_os = "linux")]-gated: the two scheduled spool pins and
+    # the virtual-display pin behind its module's linux gate, all expected
+    # to resolve on the Linux CI where this guard is wired).
     # Accepted for compatibility with the sync series' CI variant, which
     # runs this guard under an opt-level=0 memory override this repo's
     # workflows do not set. Unset retains ordinary local/other-job behavior.
@@ -876,7 +880,12 @@ def _path_wired_mods(stripped, lines, stacks, path, plain_file, child_dir, file_
             # cfg_attr refusal below never ran for a mid-line head, so that
             # form slipped through to the same substitution (maintainer
             # four-control 0/1/0/1, rounds 20–22).
-            if _mid_line_path_head(stripped[i], stripped[i + 1 :]):
+            # The r2 perf-review guard (see the #[ignore] twin below): the
+            # probe only matters for a line that can carry an attribute head,
+            # and building the whole-file suffix slice per line was the only
+            # quadratic term in the scan — the twin got the one-token guard,
+            # this call site (round-7 review m-4) did not.
+            if "#" in stripped[i] and _mid_line_path_head(stripped[i], stripped[i + 1 :]):
                 raise SystemExit(
                     "test-registry-guard: #[path] attribute head (direct or "
                     f"cfg_attr-wrapped) at {path}:{i + 1} appears mid-line "
@@ -1471,6 +1480,19 @@ def main():
         )
     paths = list_tests()
     failures = []
+
+    # REQUIRED_PINS itself must not carry a duplicate entry (round-7 review
+    # nit): a duplicated pin passes silently — the registry hit counts once
+    # and the loop processes the twin as a second identical pass; only the
+    # suite's floor catches it, and a local guard run should fail loud on
+    # its own list.
+    pin_counts = collections.Counter(REQUIRED_PINS)
+    pin_duplicates = sorted(p for p, n in pin_counts.items() if n > 1)
+    if pin_duplicates:
+        failures.append(
+            "duplicate REQUIRED_PINS entries (a duplicated pin hides its "
+            "twin):\n" + "\n".join(f"  {p} x{pin_counts[p]}" for p in pin_duplicates)
+        )
 
     counts = collections.Counter(paths)
     duplicates = sorted(p for p, n in counts.items() if n > 1)
