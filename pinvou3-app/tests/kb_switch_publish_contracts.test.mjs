@@ -148,7 +148,7 @@ test('preparePublishQueue: a falsy transport response counts as empty (no fake c
   // must treat an absent payload the same way — refuse, never pretend the
   // collection was enumerated.
   await assert.rejects(
-    preparePublishQueue(async () => undefined, {
+    preparePublishQueue(async () => null, {
       collectionId: 1,
       cap: 10,
       emptyMessage: 'EMPTY',
