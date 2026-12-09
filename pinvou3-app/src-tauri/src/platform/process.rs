@@ -244,7 +244,7 @@ pub(crate) fn output_with_timeout(
     timeout: Duration,
 ) -> Result<Output, String> {
     std_process_group_leader(&mut command);
-    output_with_timeout_inner(command, timeout, false, None)
+    output_with_timeout_inner(command, timeout, false, None, None)
 }
 
 /// Capture a subprocess with a wall-clock timeout and terminate its process tree
@@ -258,7 +258,24 @@ pub(crate) fn output_with_timeout_and_kill_tree(
     timeout: Duration,
 ) -> Result<Output, String> {
     std_process_group_leader(&mut command);
-    output_with_timeout_inner(command, timeout, true, None)
+    output_with_timeout_inner(command, timeout, true, None, None)
+}
+
+/// Same bounded run as [`output_with_timeout_and_kill_tree`], with the
+/// child's stdin sourced from the caller's already-open file instead of the
+/// null device. Feeding a *regular file* cannot block (the kernel satisfies
+/// reads without the parent's involvement), so the wall-clock timeout and
+/// kill-tree semantics are unaffected; a pipe here would deadlock against
+/// this helper's capture polling once its buffer fills. The caller owns the
+/// file's permissions and lifetime — this wrapper neither reads nor removes
+/// it.
+pub(crate) fn output_with_stdin_file_and_kill_tree(
+    mut command: Command,
+    stdin: std::fs::File,
+    timeout: Duration,
+) -> Result<Output, String> {
+    std_process_group_leader(&mut command);
+    output_with_timeout_inner(command, timeout, true, None, Some(stdin))
 }
 
 /// Same bounded run as [`output_with_timeout_and_kill_tree`], with the
@@ -277,7 +294,7 @@ pub(crate) fn output_with_stdout_redirect_and_kill_tree(
     timeout: Duration,
 ) -> Result<Output, String> {
     std_process_group_leader(&mut command);
-    output_with_timeout_inner(command, timeout, true, Some(stdout))
+    output_with_timeout_inner(command, timeout, true, Some(stdout), None)
 }
 
 fn output_with_timeout_inner(
@@ -285,6 +302,7 @@ fn output_with_timeout_inner(
     timeout: Duration,
     kill_tree_on_timeout: bool,
     stdout_redirect: Option<std::fs::File>,
+    stdin_file: Option<std::fs::File>,
 ) -> Result<Output, String> {
     let program = command.get_program().to_string_lossy().into_owned();
     let limit = MAX_CAPTURE_BYTES;
@@ -335,6 +353,11 @@ fn output_with_timeout_inner(
                 .stdin(Stdio::null())
                 .stdout(Stdio::from(stdout_target));
         }
+    }
+    // Applied after both arms so a caller-supplied stdin file wins over the
+    // null default the arms install (the arms only mean "no caller stdin").
+    if let Some(stdin) = stdin_file {
+        command.stdin(Stdio::from(stdin));
     }
     let (mut child, managed_tree) =
         spawn_managed_std(command).map_err(|error| format!("spawn {program} failed: {error}"))?;

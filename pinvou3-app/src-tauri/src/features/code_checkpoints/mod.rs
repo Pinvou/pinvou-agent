@@ -540,6 +540,7 @@ fn git_bounded(
     repo: &Path,
     work_tree: Option<&Path>,
     arguments: &[&str],
+    stdin_path: Option<&Path>,
     run_error: impl Fn(&str) -> anyhow::Error,
 ) -> Result<std::process::Output> {
     let run_bounded = || {
@@ -550,14 +551,27 @@ fn git_bounded(
         }
         platform::constrain_git(&mut command);
         command.args(arguments);
-        crate::platform::process::output_with_timeout_and_kill_tree(command, GIT_COMMAND_TIMEOUT)
-            .map_err(|error| run_error(&error))
+        let output = match stdin_path {
+            Some(path) => match std::fs::File::open(path) {
+                Ok(file) => crate::platform::process::output_with_stdin_file_and_kill_tree(
+                    command,
+                    file,
+                    GIT_COMMAND_TIMEOUT,
+                ),
+                Err(error) => Err(format!("open stdin spill: {error}")),
+            },
+            None => crate::platform::process::output_with_timeout_and_kill_tree(
+                command,
+                GIT_COMMAND_TIMEOUT,
+            ),
+        };
+        output.map_err(|error| run_error(&error))
     };
     run_git_with_stale_lock_retry(run_bounded, repo)
 }
 
 fn git(repo: &Path, work_tree: &Path, arguments: &[&str]) -> Result<std::process::Output> {
-    git_bounded(repo, Some(work_tree), arguments, |error| {
+    git_bounded(repo, Some(work_tree), arguments, None, |error| {
         anyhow::anyhow!("failed to run git {}: {error}", arguments.join(" "))
     })
 }
@@ -1836,10 +1850,17 @@ fn stage_rescue_candidates(
 }
 
 /// One-shot ignored set for the rescue candidates (round-7 review P-2): a
-/// single `git check-ignore --pathspec-from-file` replaces one process spawn
-/// per candidate. Failure keeps the set empty — the conservative direction,
+/// single `git check-ignore -z --stdin` replaces one process spawn per
+/// candidate. Failure keeps the set empty — the conservative direction,
 /// identical to how the per-path probe treated a spawn failure (every
 /// candidate counts as not-ignored and gets staged for rescue).
+///
+/// `--stdin` 是 check-ignore 唯一支持的批量形态：`--pathspec-from-file`
+/// 旗标只属于 add/mv/rm/commit/reset/status，check-ignore 会以 exit 129
+/// 拒绝它们，本批量探针曾因此在所有 git 版本上退化为恒空集（每个候选被
+/// 当作未忽略而整体暂存，2026-12-09 评审亲证）。候选仍写 0600 暂存文件
+/// 作为子进程标准输入源（`Stdio::from(File)`，见 [`git_bounded`]），避
+/// 免管道写入与超时守护互锁。
 fn batch_check_ignored(
     repo: &Path,
     execution_root: &Path,
@@ -1852,11 +1873,12 @@ fn batch_check_ignored(
     let mut pathspec = candidates.join("\0");
     pathspec.push('\0');
     fs::write(spill.path(), pathspec.as_bytes()).context("写 check-ignore pathspec 暂存失败")?;
-    let pathspec_arg = format!("--pathspec-from-file={}", spill.path().to_string_lossy());
-    let output = git(
+    let output = git_bounded(
         repo,
-        execution_root,
-        &["check-ignore", "-z", "--pathspec-file-nul", &pathspec_arg],
+        Some(execution_root),
+        &["check-ignore", "-z", "--stdin"],
+        Some(spill.path()),
+        |error| anyhow::anyhow!("failed to run git check-ignore: {error}"),
     )?;
     let mut ignored = std::collections::HashSet::new();
     // git 语义：0 = 有 ignored 命中（stdout 列出），1 = 无一命中（空集），
@@ -2150,7 +2172,7 @@ fn reinstate_rescued_secret_files(
 /// 与写路径共用陈旧锁清扫重试：被超时 kill 的 git 会留下
 /// `refs/checkpoints/*.lock`，无清扫时删 ref 永久失败，ref 与其对象泄漏。
 fn git_ref(repo: &Path, arguments: &[&str]) -> Result<std::process::Output> {
-    git_bounded(repo, None, arguments, |error| {
+    git_bounded(repo, None, arguments, None, |error| {
         anyhow::anyhow!("执行 git {} 失败: {error}", arguments.join(" "))
     })
 }
@@ -3513,6 +3535,53 @@ mod tests {
             outcome.preserved_secrets.is_empty(),
             "ignored 文件无需暂存，回执清单应为空: {:?}",
             outcome.preserved_secrets
+        );
+    }
+
+    /// 暂存批处理探针的直接钉：被 git 忽略的候选（无翻转场景）不得进入
+    /// 暂存。批次探针失效（如 `git check-ignore` 不支持的批量旗标导致恒
+    /// 空集）时，ignored 候选会被当作未忽略而整体暂存——端到端测试看不
+    /// 出来（下游 per-path 分区会在放回前丢弃仍 ignored 的副本），只有
+    /// 本函数的返回值与明文副本的落盘能区分两种实现。
+    #[test]
+    fn rescue_staging_skips_ignored_candidates_without_a_flip() {
+        if !git_available() {
+            return;
+        }
+        let ledger = TestDir::new("rescue-batch-ledger");
+        let exec = TestDir::new("rescue-batch-exec");
+        // 工作区 `.gitignore` 的 `!.env` 否定规则覆盖 info/exclude 的敏感
+        // 模式：`.env` 命中敏感匹配但 git 视角**未忽略**（clean 会波及，
+        // 必须暂存）；`server.pem` 命中 `*.pem` 且仍被忽略（无需暂存）。
+        exec.write(".gitignore", "!.env\n");
+        exec.write(".env", "TOKEN=1\n");
+        exec.write("server.pem", "-----BEGIN CERTIFICATE-----\n");
+        let _first = create_checkpoint(
+            ledger.path(),
+            exec.path(),
+            Some(1),
+            CheckpointKind::Turn,
+            "t1",
+        )
+        .unwrap();
+
+        let repo = repo_dir(ledger.path());
+        eprintln!(
+            "DEBUG global excludesfile: {:?}",
+            git(
+                &repo,
+                exec.path(),
+                &["config", "--get", "core.excludesfile"]
+            )
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        );
+        let keep = TestDir::new("rescue-batch-keep");
+        let staged = stage_rescue_candidates(&repo, exec.path(), keep.path()).unwrap();
+        assert_eq!(staged, vec![".env"], "ignored 候选不得进入暂存清单");
+        assert!(keep.path().join(".env").is_file(), "未忽略候选应已落盘");
+        assert!(
+            !keep.path().join("server.pem").exists(),
+            "ignored 候选的明文副本不得落盘"
         );
     }
 
