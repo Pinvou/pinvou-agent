@@ -621,7 +621,6 @@ export function CodexAcpView({
   sessions = EMPTY_SESSIONS,
   activeId = null,
   draftEpoch = 0,
-  relayLaunch = null,
   onActiveSessionChange,
   onSessionsChange,
   onSwitchHomeMode,
@@ -884,7 +883,6 @@ export function CodexAcpView({
   const deviceFileInputRef = useRef(null);
   const cancelledAttachmentIdsRef = useRef(new Set());
   const skipNextActiveLoadRef = useRef(null);
-  const relayLaunchConsumedRef = useRef('');
   const sessionLoadRequestRef = useRef(0);
   /** @type {import('react').MutableRefObject<ReturnType<typeof createAcpEventSeqTracker> | null>} */
   const acpEventSeqTrackerRef = useRef(null);
@@ -2356,14 +2354,6 @@ export function CodexAcpView({
       )),
     });
   }
-
-  useEffect(() => {
-    if (!relayLaunch || relayLaunch.sessionId !== activeId || relayLaunchConsumedRef.current === relayLaunch.key) return;
-    relayLaunchConsumedRef.current = relayLaunch.key;
-    setDraft(String(relayLaunch.prompt || ''));
-    Promise.all((relayLaunch.materialPaths || []).map(path => addAttachmentByPath(path, activeId))).catch(showError);
-  // eslint-disable-next-line react-hooks/exhaustive-deps -- relay-launch edge only: addAttachmentByPath/showError identities churn every render and completing them would retrigger the launch ingest; the consumed-key guard owns re-run suppression
-  }, [activeId, relayLaunch]);
 
   async function pickAttachments() {
     setAttachmentMenuOpen(false);
