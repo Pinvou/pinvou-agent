@@ -504,7 +504,9 @@ function assignDeepSeekTimelines(userTurns, timelineEvents, busy, options) {
   // the live turn from the anchor, and the record must keep falling through
   // to the positional rules as it always did.
   const slotsKnown = userTurns.every(
-    turn => Number.isSafeInteger(turn.userItem.messageIndex),
+    // 与 buildUserTurnAnchors/线性回退的同款守卫一致：userItem 为空（构造
+    // 期未挂上的中间态）按「槽位未知」处理，不读 undefined 的属性。
+    turn => turn.userItem && Number.isSafeInteger(turn.userItem.messageIndex),
   );
   const lastSlotIndex = slotsKnown && userTurns.length
     ? userTurns[userTurns.length - 1].userItem.messageIndex

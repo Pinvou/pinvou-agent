@@ -142,16 +142,11 @@ export function AssistantMessageActions({ resolveText, copy, onRetry }) {
     resetStatusLater();
   };
 
-  const copyResponseToClipboard = async value => {
-    const copied = await copyClipboardText(value);
-    return copied;
-  };
-
   const handleCopy = async () => {
     let copied;
     try {
       const value = await responseText();
-      copied = await copyResponseToClipboard(value);
+      copied = await copyClipboardText(value);
     } catch {
       copied = false;
     }
@@ -214,7 +209,7 @@ export function AssistantMessageActions({ resolveText, copy, onRetry }) {
     }
   };
 
-  const copyForShare = async () => copyResponseToClipboard(await responseText());
+  const copyForShare = async () => copyClipboardText(await responseText());
 
   const handleSystemShare = async () => {
     closeMenu('share', true);
@@ -230,14 +225,14 @@ export function AssistantMessageActions({ resolveText, copy, onRetry }) {
         showFeedback(copy.shareSuccess);
         return;
       }
-      const copied = await copyResponseToClipboard(value);
+      const copied = await copyClipboardText(value);
       showFeedback(copied ? copy.shareUnavailable : copy.shareFailed, !copied);
     } catch {
       // responseText 可能因 turndown chunk 拉取失败 reject——此时 catch 里再调
       // copyForShare() 会二次 reject 逃出 catch(unhandled rejection 且无反馈)。
       // 只复用 try 里已解析成功的 value 复制;连 value 都没有时如实报分享失败。
       try {
-        const copied = value === null ? false : await copyResponseToClipboard(value);
+        const copied = value === null ? false : await copyClipboardText(value);
         showFeedback(copied ? copy.shareUnavailable : copy.shareFailed, !copied);
       } catch {
         showFeedback(copy.shareFailed, true);

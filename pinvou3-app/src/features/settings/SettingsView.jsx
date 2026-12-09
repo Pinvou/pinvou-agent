@@ -3108,12 +3108,7 @@ function hasStoredCredential(record) {
         const credentials = (bs && bs.settings && bs.settings.search && bs.settings.search.credentials) || {};
         return credentials[provider] || {};
       };
-      const searchHasKey = provider => {
-        if (provider === 'bing') return true;
-        const credential = searchCredentialFor(provider);
-        const state = credential.credential_state || (credential.has_secret ? 'configured' : 'missing');
-        return !!credential.has_secret || state === 'configured' || state === 'env_override';
-      };
+      const searchHasKey = provider => provider === 'bing' || hasStoredCredential(searchCredentialFor(provider));
       const newModelDraft = preset => {
         const defs = MODEL_PRESET_DEFS[preset] || MODEL_PRESET_DEFS.deepseek;
         return {

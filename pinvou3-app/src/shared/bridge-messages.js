@@ -393,7 +393,6 @@
       const language = state.settings && state.settings.language;
       const userError = helper.build(raw || error, {
         language,
-        modelServiceState: state,
         providerLabel: helper.providerLabelFromState(state, language),
         terminal: payload.terminal !== false,
       });

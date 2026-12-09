@@ -155,10 +155,8 @@ pub fn nvidia_smi_candidates() -> Vec<&'static str> {
     Vec::new()
 }
 
-// docker_candidates 不在本文件定义：macos/mod.rs 的 `pub use super::unsupported::*`
-// glob 继承 unsupported 桩（同为裸名 "docker"）。此前这里有一份逐字相同的副本但
-// 未入 macos/mod.rs 的显式清单——死代码，且与 loongarch 轮暴露的"新增 platform/os
-// 接口漏再导出"是同一形态的隐患（round-22 评审 P3），删副本保单一来源。
+// 注：本文件没有 docker_candidates——全树也不存在 "docker" 平台接口（unsupported
+// 桩与之同名一说为移植期误记，round-9 审已核对 base 与 head 均无此符号）。
 
 /// `command_exists` is spawn-faithful here even though it also scans
 /// `extra_lookup_dirs()`: `lib.rs` `ensure_release_env` prepends every one of those

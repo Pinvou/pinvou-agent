@@ -1668,8 +1668,25 @@ pub fn restore_checkpoint(
     fs::create_dir_all(&keep_dir).context("创建恢复暂存目录失败（回退已中止，工作区未动）")?;
     let staged_secrets = stage_rescue_candidates(&repo, &execution_root, &keep_dir)
         .context("暂存待保留的敏感文件失败（回退已中止，工作区文件未动）")?;
-    git_ok(&repo, &execution_root, &["checkout-index", "-f", "-a"])
-        .context("写回 checkpoint 文件失败")?;
+    if let Err(checkout_error) = git_ok(&repo, &execution_root, &["checkout-index", "-f", "-a"]) {
+        // 原件仍在（clean 未执行），暂存副本是冗余明文：先尝试清理账本里的
+        // 副本；清不掉就把目录位置写进错误——绝不让明文副本无披露地滞留
+        // （round-9 审：此前的 `?` 直接返回，副本静默滞留到 600s reaper）。
+        let cleanup = fs::remove_dir_all(&keep_dir);
+        bail!(
+            "写回 checkpoint 文件失败（回退已中止；敏感文件副本{}，暂存目录 {}）: {checkout_error:#}{}",
+            if cleanup.is_ok() {
+                "已清理"
+            } else {
+                "清理失败，副本保留"
+            },
+            keep_dir.display(),
+            cleanup
+                .err()
+                .map(|error| format!("；清理错误 {error:#}"))
+                .unwrap_or_default(),
+        );
+    }
     // 2026-11-27 评审 P2（保留判断两阶段统一）：checkout-index 会把快照跟踪
     // 的 .gitignore 写回工作区，可能翻转未跟踪敏感文件的 ignored 状态——
     // 写回前判「ignored」（clean 不波及、无需暂存）的文件，clean 眼里可能
@@ -1842,7 +1859,14 @@ fn stage_rescue_candidates(
             fs::create_dir_all(parent)
                 .with_context(|| format!("创建恢复暂存目录失败: {}", parent.display()))?;
         }
-        fs::copy(&absolute, &destination)
+        // fs::copy 会沿用源文件权限（工作区明文通常 0644）；账本里的副本与
+        // 其余明文暂存物统一 0600 口径——先建 0600 目标文件再流式拷内容
+        // （create_secret_file 的 cfg(unix) 留在 platform 层）。
+        let mut source = fs::File::open(&absolute)
+            .with_context(|| format!("打开待保留的敏感文件失败: {path}"))?;
+        let mut destination_file = crate::platform::filesystem::create_secret_file(&destination)
+            .with_context(|| format!("创建待保留的敏感文件副本失败: {path}"))?;
+        std::io::copy(&mut source, &mut destination_file)
             .with_context(|| format!("暂存待保留的敏感文件失败: {path}"))?;
         staged.push(path.clone());
     }

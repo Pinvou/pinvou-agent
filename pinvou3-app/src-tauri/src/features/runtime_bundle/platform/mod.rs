@@ -78,8 +78,6 @@ pub(crate) use crate::platform::connector_skills::{
 /// 0.23: wecom-cli 升 1.1.0：技能树按上游服务模型重排为 14 个（msg→message、
 ///       schedule→calendar，新增 disk/doc-manage/email/media/shared/sheet/smartpage），
 ///       旧目录（wecomcli-msg/wecomcli-schedule）启动门控时清理。
-/// 0.24: Windows Python MCP 第三方依赖改为清单锁定、用户目录按需安装；升级时
-///       刷新内嵌清单，依赖迁移在引擎读取 mcp.json 前执行并可重试。
 /// 0.25: wecom sheet/smartsheet/smartpage routing-rule unification and
 ///       fixes, plus calendar/meeting/email/message/media doc-audit
 ///       fixes (15 findings; all registered in NOTICE-wecom.md). Takes
@@ -98,6 +96,14 @@ pub(crate) use crate::platform::connector_skills::{
 ///       order and skipped numbers stay safe. Skill trees are excluded
 ///       from the content hash, so the semantic bump is required for
 ///       connected users to refresh at startup.
+/// 0.27: dws doc-audit fixes, 11 findings. The dws skill tree is excluded from the
+///       instructions content hash like the other connector trees, so
+///       connected installs skip re-extraction unless the semantic base
+///       changes. Lands after 0.28 (lark-skills #365), the 0.26
+///       re-take (tmeet #362), and the 0.25 re-take (wecom #366) are
+///       already on main; the extracted-VERSION gate is inequality-only,
+///       so 0.25 -> 0.27 still changes the build VERSION and triggers
+///       startup re-extraction.
 /// 0.28: lark-skills doc audit fixes, 31 findings across eight packs
 ///       (registered in lark-skills/NOTICE.md, including review fixes
 ///       aligned with CLI v1.0.87 ground truth). Version takes the next
@@ -474,10 +480,10 @@ pub const LOCALE_CLOSER_JA: &str = "## 言語再確認\n\n\
 /// `<turn_meta>` 的权限与沙箱姿态,Plan 段与无人值守约束由 `build_send_message_op`
 /// 每 turn `<system-reminder>` 注入;本块保留显式授权与拒绝后的恢复边界。
 ///
-/// (史料,防重蹈:句尾曾有「phase rules」尾巴,是 phase 时代残留;b891b2f 删它属正确清理。
-/// 我一度误以为删它致 GUI 首请求采歪、还恢复过(8e20f16)——实为 **gongwen MCP 工具才是
-/// 真因**(用户移除 gongwen 即不漂、删 phase 也不漂),phase 是被其开关混淆的红鲱鱼。
-/// git 二分时 gongwen 开关状态不一致 → 误判。详见 memory。)
+/// (史料,防重蹈:句尾曾有「phase rules」尾巴,是 phase 时代残留,删它属正确清理。
+/// 当年误判「删它致 GUI 首请求采歪」的真因是 gongwen MCP 工具与 phase 开关在
+/// git 二分里的状态不一致——移除 gongwen 即不漂、删 phase 也不漂,phase 是
+/// 被混淆的红鲱鱼;本注释自带完整因果,勿再引外部个人笔记。)
 pub const MODE_EXECUTE_MD: &str = "\
 ## Mode: Execute
 
@@ -2859,6 +2865,9 @@ mod tests {
                 "other": {"command": "other", "env": {"PINVOU3_SESSION_ARTIFACTS": "unchanged"}}
             }});
             std::fs::write(&bundle.mcp_json, base.to_string()).unwrap();
+            // pptx 现在与 gongwen 同走安装版本核验（pre-flag 脚本会静默忽略
+            // 会话参数）——fixture 必须先释放核验过的脚本。
+            mcp_catalog::ensure_package_released("pptx").unwrap();
 
             let mut configs = Vec::new();
             for id in ["controlled-chat-a", "controlled-chat-b"] {
@@ -2911,6 +2920,120 @@ mod tests {
             let config: serde_json::Value =
                 serde_json::from_slice(&std::fs::read(profile).unwrap()).unwrap();
             assert_eq!(config["servers"]["pptx"], custom["servers"]["pptx"]);
+        });
+    }
+
+    /// 中断升级/手改留下的旧 `--session-artifacts-dir=` 必须被剥掉：带着它
+    /// 进 profile 会把别的目录当本会话产物目录。剥掉后 6 参形状恢复可识别，
+    /// profile 里恰好只剩本会话的正确旗标（round-9 审 fail-open）。
+    #[test]
+    fn work_mcp_profile_strips_stale_session_artifacts_arg() {
+        crate::platform::test_support::with_temp_home("pinvou3-work-pptx-stale-arg", || {
+            let bundle = Pinvou3Bundle::paths();
+            std::fs::create_dir_all(bundle.mcp_json.parent().unwrap()).unwrap();
+            mcp_catalog::ensure_package_released("pptx").unwrap();
+            let script = paths::bundle_mcp_package_dir("pptx").join("server.py");
+            let site_packages = paths::marketplace_python_envs_dir()
+                .join("b".repeat(64))
+                .join("site-packages");
+            let mut base = serde_json::json!({"servers": {
+                "pptx": {"command": paths::python_command(), "args": ["-I", "-S", "-B", paths::bundle_mcp_python_runner(), site_packages, script]}
+            }});
+            base["servers"]["pptx"]["args"] = serde_json::json!([
+                "-I",
+                "-S",
+                "-B",
+                paths::bundle_mcp_python_runner(),
+                site_packages,
+                script,
+                "--session-artifacts-dir=/stale/other-session",
+            ]);
+            std::fs::write(&bundle.mcp_json, base.to_string()).unwrap();
+
+            let profile = bundle.work_mode_mcp_config_path_for_session("stale-arg-a");
+            assert_ne!(profile, bundle.mcp_json);
+            let config: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&profile).unwrap()).unwrap();
+            let args = config["servers"]["pptx"]["args"].as_array().unwrap();
+            assert_eq!(args.len(), 7, "stale arg stripped, correct one appended");
+            assert_eq!(
+                args[6],
+                format!(
+                    "--session-artifacts-dir={}",
+                    paths::session_artifacts_dir("stale-arg-a").display()
+                )
+            );
+            assert!(
+                args.iter()
+                    .all(|arg| arg.as_str() != Some("/stale/other-session")),
+                "the stale directory must not survive into the profile"
+            );
+        });
+    }
+
+    /// 命令与脚本校验都通过但 argv 形状无法核验（多出一个无关参数）时，
+    /// 按 Err 收敛到 base + 披露（pptx_session_profile_unavailable），不再把
+    /// 「未核验 argv + 无产物隔离」静默装进 profile。
+    #[test]
+    fn work_mcp_profile_rejects_unrecognized_pptx_argv() {
+        crate::platform::test_support::with_temp_home("pinvou3-work-pptx-bad-argv", || {
+            let bundle = Pinvou3Bundle::paths();
+            std::fs::create_dir_all(bundle.mcp_json.parent().unwrap()).unwrap();
+            mcp_catalog::ensure_package_released("pptx").unwrap();
+            let script = paths::bundle_mcp_package_dir("pptx").join("server.py");
+            let site_packages = paths::marketplace_python_envs_dir()
+                .join("c".repeat(64))
+                .join("site-packages");
+            let base = serde_json::json!({"servers": {
+                "pptx": {"command": paths::python_command(), "args": ["-I", "-S", "-B", paths::bundle_mcp_python_runner(), site_packages, script, "--verbose"]}
+            }});
+            std::fs::write(&bundle.mcp_json, base.to_string()).unwrap();
+
+            let profile = bundle.work_mode_mcp_config_path_for_session("bad-argv-a");
+            assert_eq!(
+                profile, bundle.mcp_json,
+                "unrecognized argv must fall back to base"
+            );
+            assert_eq!(
+                bundle
+                    .resolve_work_mode_mcp_fallback("bad-argv-a", &bundle.mcp_json)
+                    .err(),
+                Some("pptx_session_profile_unavailable")
+            );
+        });
+    }
+
+    /// pptx 现在与 gongwen 同走安装版本核验：盘上脚本与目录清单不符（陈旧
+    /// 部署）→ Err → base + 披露。pre-flag 脚本会静默忽略会话参数，所以
+    /// 「核验失败还追加旗标」等于无声的隔离丢失（round-9 审）。
+    #[test]
+    fn work_mcp_profile_rejects_stale_pptx_script_revision() {
+        crate::platform::test_support::with_temp_home("pinvou3-work-pptx-stale-script", || {
+            let bundle = Pinvou3Bundle::paths();
+            std::fs::create_dir_all(bundle.mcp_json.parent().unwrap()).unwrap();
+            mcp_catalog::ensure_package_released("pptx").unwrap();
+            let script = paths::bundle_mcp_package_dir("pptx").join("server.py");
+            // 篡改盘上脚本,模拟陈旧部署（核验以盘上内容为准）。
+            std::fs::write(&script, "print('stale')\n").unwrap();
+            let site_packages = paths::marketplace_python_envs_dir()
+                .join("d".repeat(64))
+                .join("site-packages");
+            let base = serde_json::json!({"servers": {
+                "pptx": {"command": paths::python_command(), "args": ["-I", "-S", "-B", paths::bundle_mcp_python_runner(), site_packages, script]}
+            }});
+            std::fs::write(&bundle.mcp_json, base.to_string()).unwrap();
+
+            let profile = bundle.work_mode_mcp_config_path_for_session("stale-script-a");
+            assert_eq!(
+                profile, bundle.mcp_json,
+                "stale revision must fall back to base"
+            );
+            assert_eq!(
+                bundle
+                    .resolve_work_mode_mcp_fallback("stale-script-a", &bundle.mcp_json)
+                    .err(),
+                Some("pptx_session_profile_unavailable")
+            );
         });
     }
 

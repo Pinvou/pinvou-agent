@@ -284,7 +284,6 @@ function timeStr() { return pinvouSharedtauriChat().timeStr(); }
       return Promise.reject(new Error(bt("sessionSyncingTurn")));
     }
     if (turnOwnerBuffer) {
-      turnOwnerBuffer.timelineReadEpoch = (turnOwnerBuffer.timelineReadEpoch || 0) + 1;
       turnOwnerBuffer.localTurnOwned = true;
       turnOwnerBuffer.remoteTurnActive = false;
       turnOwnerBuffer.remoteTerminalSeen = false;
@@ -322,8 +321,6 @@ function timeStr() { return pinvouSharedtauriChat().timeStr(); }
         turnOwnerBuffer.timelineTurnSeq = (turnOwnerBuffer.timelineTurnSeq || 0) + 1;
         const localTurnId = "ui_" + sid + "_" + submittedAt + "_" + turnOwnerBuffer.timelineTurnSeq;
         submittedTimelineAnchor = {
-          knownStartIds: timeline.filter(function (event) { return event && event.event === "user_start"; })
-            .map(function (event) { return event.turn_id; }),
           submittedAt,
           localTurnId,
         };

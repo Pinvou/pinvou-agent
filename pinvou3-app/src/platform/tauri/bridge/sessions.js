@@ -912,7 +912,6 @@ function interruptedDisplayRange(item) { return pinvouSharedtauriSessionsN47342(
       await loadMemoryOverview({ rehydratePending: true });
       if (requestToken !== sessionSwitchRequestToken || state.activeSessionId !== id) return false;
       notify();
-      if (requestToken !== sessionSwitchRequestToken || state.activeSessionId !== id) return false;
       reconcileArtifacts(id); // 对账磁盘产物(fire-and-forget)
       return true;
     }
@@ -1009,8 +1008,9 @@ function interruptedDisplayRange(item) { return pinvouSharedtauriSessionsN47342(
     await syncMountedCollection();
     await loadMemoryOverview({ rehydratePending: true });
     if (requestToken !== sessionSwitchRequestToken || state.activeSessionId !== saved.metadata.id) return false;
+    // 相邻两次同谓词复检只保留一处（round-9 审：与上方 notify 前的复检
+    // 逐字重复，两次检查之间无 await，第二处永不产生新信息）。
     notify();
-    if (requestToken !== sessionSwitchRequestToken || state.activeSessionId !== saved.metadata.id) return false;
     reconcileArtifacts(id); // 对账磁盘产物(修重启/跟踪遗漏导致的面板缺文件)
     return true;
   }
@@ -1220,8 +1220,6 @@ function recentScheduledRunForSession(id) { return pinvouSharedtauriSessions().r
       registerScheduledRunOwner,
       scheduledRunOwnerVisibleRank,
       scheduledRunOwnerPriority,
-      isProtectedScheduledRunOwner,
-      pruneScheduledRunSessionOwner,
       pruneScheduledRunSessionOwners,
       isScheduledRunTerminal,
       rememberScheduledRunOwner,

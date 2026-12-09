@@ -222,10 +222,13 @@ impl SessionStore {
     }
 
     /// Test-only boot over an isolated scheduled root (all callers are
-    /// `cfg(test)`). Mirrors [`Self::boot_for_process_startup`] by converging
-    /// the legacy binding table explicitly inside `boot_inner_with`, before
-    /// retention runs (round-7 review D-5: this comment previously claimed
-    /// the migration ran "after the shared boot sequence").
+    /// `cfg(test)`). NOTE the deliberate divergence from
+    /// [`Self::boot_for_process_startup`]: the test path converges the
+    /// legacy binding table inside `boot_inner_with` (before retention);
+    /// the production path runs retention inside the shared boot and only
+    /// migrates after it returns (self-healing — the migration skips ids
+    /// whose record is gone and keeps the legacy file). The round-7 "this
+    /// mirrors production" claim was wrong about the production side.
     #[cfg(test)]
     pub(crate) fn boot_with_scheduled_root(scheduled_root: PathBuf) -> Result<Self> {
         Self::boot_inner_with(scheduled_root, false, true)
@@ -608,9 +611,8 @@ impl SessionStore {
     /// for the store's own create/recovery paths.
     pub(crate) fn save(&self, session: &SavedSession) -> Result<PathBuf> {
         let _mutation = self.scheduled_mutation.lock();
-        if self.is_scheduled_session(&session.metadata.id)? {
-            return self.persist_then_reconcile(session, "committed save");
-        }
+        // 两分支曾按 scheduled/chat 分流（闭源侧事件串不同）；本树两条腿的
+        // 实际行为完全一致，收敛为单一调用（round-9 审）。
         self.persist_then_reconcile(session, "session save")
     }
 
@@ -1496,6 +1498,10 @@ impl SessionStore {
         Ok(())
     }
 
+    // 本树仅测试调用（forwarder 的调用点全在 #[cfg(test)]）；生产写入走
+    // update_messages/transcript 主路径。闭源 fork 控制器 lane 的存活面按
+    // 测试门保留（round-9 审）。
+    #[cfg(test)]
     pub fn compare_and_swap_messages(
         &self,
         id: &str,
@@ -1570,6 +1576,10 @@ impl SessionStore {
     /// snapshot alive in an `Arc` for the terminal path without a second deep
     /// copy; the transcript clone into the durable record happens here, once
     /// per persist.
+    // 生产面只有 persist_chat_engine_state_with_commit（forwarder.rs）；本
+    // 无 admit 豁免的便捷形仅测试使用（round-9 审），按兄弟分类助手的口径
+    // 挂测试门。
+    #[cfg(test)]
     pub fn persist_chat_engine_state(
         &self,
         id: &str,

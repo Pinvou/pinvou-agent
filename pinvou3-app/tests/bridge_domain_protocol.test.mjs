@@ -369,7 +369,7 @@ const expectedProtocolHashes = {
   // ({ requestId: requestId } → { requestId }), binding-less catch and
   // Array.from/[...]-style rewrites inside the captured listener/invoke spans
   // shift the raw digest; command surface unchanged.
-  remoteControl: 'fc7ce300cf2a3e961dab31fc8cc927b4ecd8ad5e0e1c334c6756d6f26d17deaf',
+  remoteControl: '1a9ba4b7f89115abc31e9c964a8022b075cc1d17698778e5db69f104e8fd0dfc',
   // Recomputed for the shared-helper dedup (see batch note above).
   // Recomputed for the lane-merge wave 3: createScheduledTask
   // (create_scheduled_task), autoCreateScheduledTaskDraft,

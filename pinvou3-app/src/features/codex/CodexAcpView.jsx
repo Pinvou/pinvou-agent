@@ -1,9 +1,8 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { isImeComposing } from '../../shared/ime-guard.mjs';
-import { useAutoResizeTextarea } from '../../hooks/useAutoResizeTextarea.js';
 import {
   Brain, Check, ChevronDown, FileText, FolderOpen, GitBranch, MessageSquare, Monitor, Paperclip,
-  Plus, RefreshCw, Send, Sparkles, StopCircle, Upload, User,
+  RefreshCw, Send, Sparkles, StopCircle, Upload, User,
 } from '../../components/icons.jsx';
 import { AcpAgentLogo } from './AcpAgentLogo.jsx';
 import { CodexWorkspacePanel } from './CodexWorkspacePanel.jsx';
@@ -364,7 +363,6 @@ function CodexComposerConfigSelect({
   title,
   unsetLabel,
   testId,
-  footerAction,
 }) {
   const [open, setOpen] = useState(false);
   const triggerRef = useRef(null);
@@ -432,19 +430,6 @@ function CodexComposerConfigSelect({
             </button>
           );
         })}
-        {footerAction && (
-          <>
-            <div className="my-1 mx-2 h-px bg-black/5 dark:bg-white/10" />
-            <button
-              type="button"
-              onClick={() => { setOpen(false); footerAction.onClick(); }}
-              className="group flex w-full items-center gap-2.5 rounded-xl px-3 py-2.5 text-left text-[13px] text-gray-700 transition-colors hover:bg-[#007AFF] hover:text-white dark:text-gray-200"
-            >
-              <Plus size={15} className="shrink-0 text-gray-400 group-hover:text-white/90" />
-              <span className="min-w-0 truncate">{footerAction.label}</span>
-            </button>
-          </>
-        )}
       </ComposerPopover>
     </div>
   );
@@ -766,9 +751,6 @@ export function CodexAcpView({
     try {
       const next = await checkoutAcpWorkspaceBranch({
         sessionId: activeId || null,
-    modelId: isNativeAgent ? (activeId
-      ? (nativeControlsSessionRef.current === activeId ? nativeControls.modelId : null)
-      : nativeDraftControls.modelId) : null,
         workspacePath: branchWorkspacePath,
         branch,
         mode: mode || 'carry',
@@ -875,9 +857,6 @@ export function CodexAcpView({
   const lastScrollHeightRef = useRef(0);
   const composerRef = useRef(null);
   const voiceComposerTextareaRef = composerRef;
-  // Auto-grow the composer with its content, clamped to the code page's 48-192px band;
-  // the textarea keeps overflow scrolling once the clamp height is reached.
-  useAutoResizeTextarea(voiceComposerTextareaRef, draft, { min: 48, max: 192 });
   const attachmentIdRef = useRef(0);
   const attachmentMenuTriggerRef = useRef(null);
   const deviceFileInputRef = useRef(null);
@@ -911,6 +890,10 @@ export function CodexAcpView({
   const draftEpochRef = useRef(draftEpoch);
   const activeIdRef = useRef(activeId);
   const lastActiveSessionIdRef = useRef(activeId);
+  // Auto-grow the composer with its content, clamped to the code page's 48-192px band;
+  // the textarea keeps overflow scrolling once the clamp height is reached.
+  // Runs as a layout effect (before paint) and also re-runs on session
+  // switches/loading so the composer resets to the right height per session.
   useLayoutEffect(() => {
     const element = composerRef.current;
     if (!element) return;
@@ -2525,10 +2508,6 @@ export function CodexAcpView({
     voiceBusy: nativeVoiceBusy || working || activeRuntimeBusy,
     workspaceId: draftWorkspacePath || activeId || 'temporary',
     sessionId: activeId || null,
-    modelId: isNativeAgent ? (activeId
-      ? (nativeControlsSessionRef.current === activeId ? nativeControls.modelId : null)
-      : nativeDraftControls.modelId) : null,
-    modelRef: isNativeAgent && !activeId ? nativeDraftControls.modelRef : null,
     getDraft: () => draft,
     setDraft,
     appendDraft: bridge.voice.appendVoiceText,
@@ -4738,7 +4717,6 @@ export function CodexAcpView({
             initialAgentId={subagentPanel.agentId}
             selectionRequestId={subagentPanel.selectionRequestId}
             t={t}
-            theme={theme}
             language={nativeModelServiceLanguage}
             modelServiceState={nativeModelServiceState}
             onClose={closeSubagentPanel}

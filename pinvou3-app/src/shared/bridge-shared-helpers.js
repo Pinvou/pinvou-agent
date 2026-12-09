@@ -107,10 +107,10 @@
     projects: ["projectsList", "projectsAssignmentDegradedAt"],
   };
 
-  // Config-only refreshes and selection reads share config ordering, while
-  // a later background refresh must not discard a pending selection ID.
+  // Config refreshes share config ordering: a read begun in the active
+  // session survives only until the next read re-registers the token.
   const modelReadTokens = new WeakMap();
-  function beginModelRead(state, sessionId, includesSelection = false) {
+  function beginModelRead(state, sessionId) {
     let tokens = modelReadTokens.get(state);
     if (!tokens) {
       tokens = {};
@@ -118,13 +118,9 @@
     }
     const token = {};
     const sameSession = () => (state.activeSessionId || null) === sessionId;
-    if (sameSession()) {
-      tokens.config = token;
-      if (includesSelection) tokens.selection = token;
-    }
+    if (sameSession()) tokens.config = token;
     return {
       configIsCurrent: () => sameSession() && tokens.config === token,
-      selectionIsCurrent: () => sameSession() && tokens.selection === token,
     };
   }
 
@@ -5135,8 +5131,8 @@
     try {
       const config = await invoke("get_effective_model_config", { sessionId: requestedSessionId });
       // 双守卫并存（合并保全双方）：main #2495 的读取序号拦住同会话内的
-      // 迟到响应；本 PR 的 beginModelRead 纪元进一步覆盖会话切换与选择
-      // 变化。任一失配都不得覆盖当前覆盖层状态。
+      // 迟到响应；beginModelRead 纪元进一步覆盖会话切换。任一失配都不得
+      // 覆盖当前覆盖层状态。
       if (seq !== modelConfigurationReadSequence || !read.configIsCurrent()) return false;
       state.effectiveModelConfig = config;
     } catch (error) {

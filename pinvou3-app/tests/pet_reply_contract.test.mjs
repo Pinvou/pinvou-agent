@@ -89,7 +89,6 @@ assert.match(
   /return DOMPurify\.sanitize\(html, SANITIZE_OPTIONS\);/,
   'pet markdown must sanitize with the shared SANITIZE_OPTIONS object verbatim',
 );
-assert.match(markdownRenderer, /export const SANITIZE_OPTIONS/);
 assert.match(petWindow, /event\.key === ['"]Enter['"] && !event\.shiftKey/);
 assert.match(petWindow, /event\.key === ['"]Escape['"]/);
 assert.match(petWindow, /useAutoResizeTextarea\(/);

@@ -5149,7 +5149,9 @@ impl AcpPool {
         let mut cancelled = Vec::new();
         for key in keys {
             if let Some(request) = pending.remove(&key) {
-                stall::mark_activity(&request.activity);
+                // respond() 出口自带活动时钟刷新；这里不再显式补一次
+                //（round-9 审：同一次回复两次 mark_activity）。elicitation 臂
+                // 走裸 response_tx，仍需自己的 mark。
                 cancelled.push(request.view.tool_call_id.clone());
                 let _ = request.respond(RequestPermissionResponse::new(
                     RequestPermissionOutcome::Cancelled,

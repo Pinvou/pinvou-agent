@@ -346,7 +346,11 @@ pub fn bind_turn_message_index(session_id: &str, turn_id: &str, message_index: u
 /// 发送路径已改为在登记时原子绑定（[`start_turn_registered`]），不再走这
 /// 两步；本函数保留给登记之后才得知 epoch 的条目，timing 自身的用例也用它
 /// 构造「先登记、后绑定」的对照形状。
-pub fn bind_turn_epoch(session_id: &str, turn_id: &str, epoch: u64) -> bool {
+// 生产发送路径一律经 start_turn_registered 原子绑定；本函数仅 timing 自身
+// 用例构造「先登记、后绑定」对照形使用（round-9 审），按 claim_unsubmitted_
+// terminal 的同一口径挂测试门。
+#[cfg(test)]
+pub(crate) fn bind_turn_epoch(session_id: &str, turn_id: &str, epoch: u64) -> bool {
     active_turns()
         .lock()
         .ok()

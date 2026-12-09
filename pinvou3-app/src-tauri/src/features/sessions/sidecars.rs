@@ -712,6 +712,10 @@ impl SessionStore {
     /// Whole-map save of the per-session model overrides. Boot-time format
     /// migrations and tests use this path; interactive and retention
     /// mutations use the id-level helpers so concurrent entries survive.
+    // 整表覆盖会丢未知 source/畸形条目（load 侧的迁移写回特意走
+    // write_session_models_file）；本文件唯一的调用方 save_session_models
+    // 仅测试使用，两个面一并挂测试门（round-9 审）。
+    #[cfg(test)]
     pub(crate) fn persist_session_models(
         models: &HashMap<String, ModelSelectionRef>,
     ) -> Result<()> {
@@ -730,8 +734,9 @@ impl SessionStore {
             .with_context(|| format!("persist per-session model bindings to {}", file.display()))
     }
 
-    /// Persist the boot-time migration under the same file mutex as the
-    /// interactive and retention read-modify-write paths.
+    /// 整表覆盖保存：仅测试使用（生产写回走 write_session_models_file 的
+    /// 无损形态，见 load_session_models 的迁移臂）。
+    #[cfg(test)]
     pub fn save_session_models(&self) {
         let _io = self.session_models_io.lock();
         if let Err(error) = Self::persist_session_models(&self.session_models.read()) {
