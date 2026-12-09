@@ -480,6 +480,16 @@ fingerprints=(
   "APP|Pet gate refuses symlinked registered slots        |pinvou3-app/scripts/validate-pet-assets.mjs|const fileStat = await lstat(filePath);"
   "APP|Codex bridge patch replaces through a function      |pinvou3-app/scripts/tauri/codex-bridge.js|() => hiddenSpawn"
   "APP|Knowledge host marker replaces through a function  |pinvou3-app/scripts/tauri/knowledge-host.js|() => 'DEVELOPMENT_RESOURCE=1'"
+  # 2026-12-09 round-5 批次：别名拼写 realpath 匹配、combined-short 组展开、
+  # pet 门载荷/常规文件/分隔符腿、严格时间戳读取、stripped 副本 inset 扫描。
+  "APP|Staging alias spellings match by realpath          |pinvou3-app/scripts/tauri/build.js|const canonicalRealPath = realpathOf(canonical);"
+  "APP|Combined-short groups feed the argv scanners       |pinvou3-app/scripts/tauri/build.js|function shortGroupValue(args, index, flagChar)"
+  "APP|Space-form group bundles conflict with none        |pinvou3-app/scripts/tauri/build.js|isSpaceFormGroupBundles(argument)"
+  "APP|Pet gate refuses non-regular registered slots      |pinvou3-app/scripts/validate-pet-assets.mjs|registered slot is not a regular file"
+  "APP|Pet gate requires a WebP image payload chunk       |pinvou3-app/scripts/validate-pet-assets.mjs|carries no VP8/VP8L image payload"
+  "APP|Pet gate normalizes the catch-leg message paths    |pinvou3-app/scripts/validate-pet-assets.mjs|is invalid or missing: \${error.message.replaceAll"
+  "APP|Report reads stamps as strict finite numbers       |pinvou3-app/scripts/engine-startup-report.mjs|typeof value === 'number' && Number.isFinite(value)"
+  "APP|Inset scan runs on the stripped copy               |pinvou3-app/scripts/audit-compat.mjs|const scan = stripCssCommentsAndStrings(code);"
 )
 
 for fp in "${fingerprints[@]}"; do

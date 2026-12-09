@@ -581,11 +581,11 @@ jobs:
               - 'pinvou3-app/scripts/tauri/codex-bridge.js'
               - 'pinvou3-app/scripts/tauri/effective-config.js'
               - 'pinvou3-app/scripts/tauri/windows-runtime.js'
-              # The pet-asset gate suite runs on this Windows leg: its symlink
-              # and case-insensitivity legs are unobservable on the Linux
-              # frontend-test lane (path.relative emits '/' there, so the
-              # message normalization is a no-op, and Dirent reports the
-              # same shapes for every link type).
+              # The pet-asset gate suite runs on this Windows leg: the legs
+              # it cannot observe on the Linux frontend-test lane are the
+              # `\\`→`/` message normalization (Linux never emits backslashes)
+              # and the unprivileged-symlink skip path — the symlink and
+              # case-insensitivity fixtures themselves run and pass on Linux.
               - 'pinvou3-app/scripts/validate-pet-assets.mjs'
               - 'pinvou3-app/tests/pet_asset_validation_gate.test.mjs'
               - 'pinvou3-app/src-tauri/config/platforms/windows/runtime/**'
@@ -3141,10 +3141,10 @@ jobs:
       - name: NSIS resource staging contract
         run: npm --prefix pinvou3-app run test:nsis-resource-staging
 
-      # The gate's symlink and case-insensitivity legs are only observable
-      # under Windows filesystem semantics (the Linux lane cannot see them):
-      # its symlink fixtures skip themselves on a runner without symlink
-      # privilege instead of failing.
+      # The gate's `\\`→`/` message-normalization legs are only observable
+      # under Windows filesystem semantics (Linux never emits backslashes in
+      # the raw Node error paths); its symlink fixtures skip themselves on a
+      # runner without symlink privilege instead of failing.
       - name: Pet asset validation gate suite
         run: node --test pinvou3-app/tests/pet_asset_validation_gate.test.mjs
 
