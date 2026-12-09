@@ -1004,13 +1004,15 @@ own; #941 keeps the corpus and is stacked on this branch.
   `url()` body no longer double-counts copied whitespace (line/excerpt
   attribution drifted for every later violation in the same file), and
   `layer(` inside an `@import`'s `supports(...)` condition is no longer
-  flagged. The `@import` prelude scan is linear again and the per-violation
-  line lookup in `auditDistCss` is no longer quadratic. Not changed here, and
-  the same false-positive class the walk fixes remains in the sibling inset
-  scan (it still runs on the raw code, so a `content:"… inset: 0 …"` string
-  or a license comment can phantom-match): recorded as a follow-up — the
-  stripper already preserves offsets 1:1, so the fix is to run that scan over
-  the stripped copy.
+  flagged. The `@import` prelude reader is hand-rolled like the walk (the
+  base regex scan there was already linear; the single-pass cursor trades a
+  small constant factor for the detection semantics and a never-exponential
+  prelude), and the per-violation line lookup in `auditDistCss` is no longer
+  quadratic. The sibling inset scan still ran on the raw code at this point
+  (a `content:"…;inset:…"` string or a license comment could phantom-match);
+  recorded as a follow-up and closed in the round-5 wave below by running
+  that scan over the stripped copy (the stripper already preserves offsets
+  1:1, so attribution is unchanged).
 - `scripts/engine-startup-report.mjs`: ingests `engine_turn_started_timestamp`
   (`src-tauri/src/features/assistant/timing.rs`) and reports
   `ready_to_turn_started_ms` / `turn_started_to_first_output_ms`. Both stamps
@@ -1081,10 +1083,11 @@ own; #941 keeps the corpus and is stacked on this branch.
   (`scripts/`, `src/features/pet/`, `src/assets/pet/`) in a temp directory and
   runs the staged copy. `PINVOU_CI_FIXTURE_ROOT` is test-only: it can redirect
   that base, it defaults to `os.tmpdir()` when unset, and no production script
-  reads it. The stacked corpus PR #941 does not define the variable (its
-  `tests/helpers/fixture-scope.mjs` is a receipt/close-budget helper that
-  deliberately reads no environment); the shared-helper integration of the
-  variable lands with #965.
+  reads it. The stacked corpus PR #941 carries the variable only inside its
+  pre-split seed copies of these fixtures (its `tests/helpers/fixture-scope.mjs`
+  is a receipt/close-budget helper that deliberately reads no environment);
+  the restack onto this branch supersedes those seed copies, and the
+  shared-helper integration of the variable lands with #965.
 - Two base contract tests pin `build.js` text, so their anchors move with the
   gate in this PR: `tests/windows_runtime_packaging_contract.test.js` (the
   dev-only ONNX staging arm, and the positive build/bundle arm which now pins
@@ -1216,10 +1219,10 @@ additions:
 
 - `usesValidatedNsisStaging` matches on the RESOLVED spec: `path.resolve`
   collapses dot segments, duplicate separators and trailing separators before
-  the end-anchor comparison, so every OS-equivalent spelling engages the gate
-  and refuses on foreign doors; the only fail-open shape left is a resolved
-  path that genuinely does not end-anchor the suffix (a different file). The
-  JSDoc outcome map is rewritten accordingly.
+  the end-anchor comparison, so every lexical OS-equivalent spelling engages
+  the gate and refuses on foreign doors. (Two alias classes still missed —
+  symlinked parent segments and Win32 normalization names — closed in the
+  round-5 wave below.) The JSDoc outcome map is rewritten accordingly.
 - `configSpecs` recognizes the clap-legal attached-short config spellings
   (`-c=v`, `-cv`; probed on the pinned CLI: both reach the config reader) and
   refuses an empty `-c=` like a missing `--config` value, so the gate and the
@@ -1242,15 +1245,18 @@ additions:
   `windows.nsis.installerHooks`): a tampered staging config could otherwise
   widen the merge (e.g. re-add `bundle.targets`) from inside the config the
   skip path trusts, past the argv-verified exactly-nsis gate. The staged-tree
-  walk refuses symlinks (the ps1 authority already refuses reparse points),
-  and the verification JSDoc states the residual local-tamper TOCTOU window.
+  walk refuses symlinks — the ps1 stages via `robocopy /E`, which follows
+  links rather than refusing them, so this walk is the only symlink refusal
+  in the staging pipeline — and the verification JSDoc states the residual
+  local-tamper TOCTOU window.
 - `validate-pet-assets.mjs` extends the symlink discipline to the read legs:
   a registered `cover.webp`/`spritesheet.webp`/`pet.json` slot pointing
   outside the tree is refused by `lstat` before `readFile` follows it, and a
   symlinked asset ROOT is refused (the scan's refusal was one level deep).
   The registry-injection comment and its test pin now state the correct
-  causality: `$'`/`` $` `` corrupt the module loudly, `$&` corrupts the
-  inlined manifest silently — the worse direction.
+  causality: `$'` corrupts the module loudly; `` $` `` is silent only while
+  the import line is the file's first; `$&` corrupts the inlined manifest
+  silently — the worse direction.
 - Fingerprints: the registered script behaviors above now carry APP-side
   anchors in `scripts/fork-guard.sh` (14 needles across the gate, the
   parsers, the report clamp, the walk, the pet legs and the replacers) —
@@ -1266,21 +1272,162 @@ additions:
   through `metricCell`. The cross-build `main()` refusal test now skips
   itself explicitly on a host that carries a real `nsis-stage` tree instead
   of trusting the documented host-state assumption.
+- Also shipped in this wave (previously misfiled under the follow-ups
+  bullet): the pet-gate suite now runs on the `windows-codex-runtime-test`
+  CI leg (its symlink fixtures skip themselves on a runner without symlink
+  privilege), closing the earlier red-nowhere gap for the `\\`→`/`
+  separator normalization — the case-insensitive `.webp` compare is
+  platform-independent and was already exercised on Linux; the
+  spelling-completeness matrix in `tests/tauri_effective_config.test.js`
+  nets every CLI-applied spelling of each wrapper-owned token to its owning
+  scanner; the audit-compat attribution pins cover newline-carrying `url()`
+  bodies and hex escapes.
 - Recorded follow-ups, not fixed here: extract the hand-maintained argv
   spelling mirror (`tauriCommandIndex`/`configSpecs`/`windowsBundleTargets`/
   `extractBundlesNone`) into one classification pass (this PR's own history
-  — space-form, `-bnone`, `-c=` — shows the drift cost); extract the on-disk
+  — space-form, `-bnone`, `-c=`, and in round-5 the combined-short groups —
+  shows the drift cost); scope `tauriCommandIndex`'s value-flag mirror to
+  build/bundle argv or extend it to the dev subcommand's value flags (it
+  currently mirrors `tauri build --help` only, so a dev value flag whose
+  value reads `build` mis-detects the subcommand); teach the four argv
+  scanners to stop at a bare `--` separator; extract the on-disk
   staging verifier into `scripts/tauri/nsis-stage.js` (the staging path is
   currently encoded three times in build.js); a staging-config COPY carried
   at another path (or inline JSON with null-override content) still rides the
   legacy path by design — the gate's contract is the staged file's identity,
-  so this belongs with the recorded `stageId` cross-check above;
-  `isAtRulePosition`'s backward whitespace walk is worst-case quadratic on
-  adversarial blanked runs (bounded in practice). The pet-gate suite now
-  runs on the `windows-codex-runtime-test` CI leg (its symlink fixtures
-  skip themselves on a runner without symlink privilege), closing the
-  earlier red-nowhere gap for the separator normalization and the
-  case-insensitive `.webp` compare; the spelling-completeness matrix in
-  `tests/tauri_effective_config.test.js` nets every CLI-applied spelling of
-  each wrapper-owned token to its owning scanner, and the audit-compat
-  attribution pins cover newline-carrying `url()` bodies and hex escapes.
+  so this belongs with the recorded `stageId` cross-check above.
+  `isAtRulePosition`'s backward whitespace walk was recorded as
+  worst-case quadratic; measurement (round-5) shows it is amortized-linear
+  (the walk stops at the previous non-space byte, and `@` is non-space —
+  worst measured spike 39 ms at 4 MB), so it is not a debt.
+
+Round-5 review wave (2026-12-09, same PR): a fresh 16-lane re-review on the
+restacked tree (`f2959989a`) found the round-4 closure incomplete on two
+spelling axes and the new pet gate's CI leg red on Windows. Every fix below
+was probed personally before landing (live pinned-CLI argv probes, an
+end-to-end symlinked-parent replay, and the Windows CI logs); the new pins
+are RED against the pre-fix code and PASS on the fixed tree:
+
+- `scripts/tauri/build.js` (alias spellings, probed end-to-end): a staging
+  config reached through a symlinked parent segment (`alias → src-tauri`,
+  spelled `-c alias/target/release/nsis-stage/tauri.nsis-stage.conf.json`)
+  lexically missed the resolved-spec end-anchor while the CLI's file reads
+  opened the real staging config — the gate silently returned false and the
+  legacy path produced the installer without the runtime. The same class
+  covers the Win32 normalization names (`trailing dot/space`, `::$DATA`,
+  8.3 short names). The matcher now compares `fs.realpathSync.native()`
+  identity for every spec whose basename resembles the staging config's
+  (case-folded, `::$DATA`-stripped, trailing dots/spaces stripped): a spec
+  that realpaths to the canonical config engages the gate on any spelling;
+  an alias that realpaths elsewhere keeps riding the legacy path by design
+  (the gate's contract stays the staged file's identity — the recorded
+  copy-at-another-path follow-up is unchanged); a non-existent file stays
+  false (the CLI cannot open it either). The round-4 JSDoc claim that the
+  only fail-open shape is "a genuinely different file" was false for these
+  classes and is rewritten.
+- `scripts/tauri/build.js` (combined-short groups, probed on the pinned
+  CLI): clap merges boolean shorts with one value-taking short in a single
+  token — `-dc x`, `-dcx`, `-dc=x` all feed `x` to `--config`, and `-db
+  nsis`/`-dbnsis` feed `nsis` to `--bundles` — and none of the four argv
+  scanners saw them, so a staging config carried as `-dc <path>` was
+  invisible to the gate and door refusal alike (the same silent legacy
+  degradation). A shared `shortGroupValue` expansion now feeds the group
+  values into `configSpecs`, `windowsBundleTargets` and
+  `extractBundlesNone` (a value short in the first position still owns the
+  whole remainder; another value short before the scanned one suppresses
+  the member, mirroring clap); the `--bundles none` conflict scan covers
+  the group spellings next to the injected `--no-bundle`
+  (`attachedOrGroupBundleValues` for the attached forms,
+  `isSpaceFormGroupBundles` for the space forms); empty group values
+  (`-dc=`, `-db=`) refuse like their standalone spellings, and the long
+  `--config=` empty value refuses too (it used to push an invisible `""`
+  spec).
+- `scripts/validate-pet-assets.mjs` (the Windows CI red + hardening):
+  the ENOENT/pet.json catch legs embedded Node's raw error, whose paths
+  render with native separators on Windows — the gate's own CI leg failed
+  on `langlang\spritesheet.webp` while the fixture pinned the
+  forward-slash form (the round-2 fix normalized only the symlink
+  messages). Both catch legs now normalize like their siblings. The
+  registered-slot `lstat` legs additionally require a REGULAR file:
+  `readFile` on a FIFO with no writer blocks forever and wedged the
+  release build (probed). `webpDimensions` refuses a RIFF declared size
+  larger than the actual file and requires a real `VP8 `/`VP8L` payload
+  chunk before returning VP8X canvas dimensions (a header-valid stub with
+  junk bytes once passed both modes, probed). The release-mode placeholder
+  loop guards a non-array manifest (a scalar manifest crashed with a bare
+  TypeError, discarding every accumulated error, probed), and unknown argv
+  refuses with exit 2 instead of silently running normal mode (a typo'd
+  `--Release` relay used to skip the placeholder and SHA legs at exit 0).
+  The `$`-causality comment is corrected again (`` $` `` is silent only
+  while the import line is first; `$$` corrupts silently too — probed).
+- `scripts/engine-startup-report.mjs`: `optionalNumber` is strict (a
+  finite JSON number or null). `Number(true)`/`Number([])` fabricated 1/0 ms
+  samples from corrupt sidecar values (probed); corrupt stamps now degrade
+  to legacy rows, the same fail-visible direction as the clamps.
+- `scripts/audit-compat.mjs`: the inset scan runs over the stripped copy
+  (closing a recorded follow-up) — a `content:"a;inset:0"` string, a
+  license header quoting `;inset:`, and a `url( ;inset:0 )` body no longer
+  phantom-match; attribution is unchanged by the 1:1 offset invariant.
+  The residual false-negative classes on malformed input are documented
+  in the scan rationale (an unterminated `(`/`[` component swallows the
+  rest per CSS error recovery; a bare ident token ending right before `@`
+  is not a rule start — `q@layer …`; neither shape is emitted by
+  lightningcss). The `isAtRulePosition` "worst-case quadratic" record is
+  downgraded: measurement shows the walk amortizes linear (39 ms at 4 MB).
+- `scripts/tauri/build.js` comment corrections: the staged-tree walk's
+  "the ps1 authority refuses reparse points" rationale was unsupported
+  (the ps1 stages via `robocopy /E`, which follows links — the walk is the
+  only link refusal), and the `-bnone deb` continuation comment claimed a
+  multi-value upstream reading the pinned CLI does not have (probed:
+  `bundle -bnsis msi` rejects the trailing token at arg-parse — the
+  conflict throw is belt-and-braces over-refusal).
+- `.github/workflows/pr-check.yml` comments corrected: the pet gate's
+  Linux-unobservable legs are the `\\`→`/` message normalization and the
+  unprivileged-symlink skip path (the symlink and case fixtures themselves
+  run and pass on Linux).
+- `docs/engine-startup-observation.md`: the `-` cell condition is
+  restated (a row carrying `engine_turn_started_timestamp` but no first
+  output is excluded from the second column without being legacy; a
+  smaller `n=` is itself a signal).
+- Pinned (all RED against the pre-fix tree): the combined-short matrix
+  rows (config × 3 forms engaging the gate and refusing on `build`; bundle
+  × 3 keeping the skip path; `-dbnsis,msi` refusing; `-dbnone`/`-db none`
+  absorption; `-dbnsis`/`-db nsis` conflicts next to `--no-bundle`; empty
+  `-dc=`/`--config=` refusals), the symlinked-parent alias (engages on
+  `bundle`, refuses on `build`, engages through `-dc`, lexical control
+  — skips itself without symlink privilege), the VP8X-only stub refusing
+  in both modes, the RIFF declared-size refusal, the FIFO slot refusal
+  (skips itself without `mkfifo`), the release-mode scalar-manifest
+  report, the unknown-argv refusal, corrupt timestamps degrading to
+  legacy rows, the inset stripped-copy suppressions, the widened
+  unterminated-prelude wall-clock fixture (the 8k shape left the
+  reverted implementation only ~3x over the bound — a faster CI host
+  could absorb it; 24k fails it >10x), the widened multiline `url()`
+  attribution fixture (a 2-space body could never cross the newline under
+  the reverted padding; 48 does), the strengthened symlinked-pet.json pin
+  (asserts the cross-check errors are absent, distinguishing the per-id
+  lstat from the scan's identical message), the two short comma-list rows,
+  and the `PINVOU_CI_FIXTURE_ROOT` base creation.
+- This register now also carries the comment/test-only ride-alongs the PR
+  body itemized without a register entry (the pinned-version reference
+  bumps 2.12.4→2.12.6 / 2.10.4→2.10.6, the `parseArgs` anchor tightening,
+  the cross-build TEMP_ROOT consolidation, the five
+  `tauri_effective_config.test.js` harness adaptations including the
+  undisclosed-to-this-file conditional Windows-overlay validation block at
+  its `runtime/7zip` fixture, and the one production zh→en comment in
+  `validate-pet-assets.mjs`) — behavior-neutral, listed so the register is
+  the single complete source of truth.
+- Recorded follow-ups, not fixed here: everything carried from round-4
+  (the `stageId` cross-check; the copy-at-another-path and inline-JSON
+  rides by design; the `nsis-stage.js` extraction; the argv
+  classification-pass extraction, now with the combined-short history as
+  further drift evidence; `tauriCommandIndex` dev-flag scoping and `--`
+  handling), plus: exclude inverted samples from the clamped distributions
+  and extend the clamp discipline to the pre-existing acquisition pairs
+  (`ready_to_first_output` and the send pairs still clamp silently without
+  an inverted counter, so a decomposition sum mismatch cannot be
+  attributed); gate the report's verdict-driving `total_ms` against
+  negative/absurd producer values (a corrupted producer currently yields
+  the healthiest verdict — probed); `auditHtmlInlineScripts`' quadratic
+  inline-script regex and the `suppressedLines` per-marker scan (both
+  pre-existing, measured, bounded).
