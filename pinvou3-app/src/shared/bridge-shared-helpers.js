@@ -5139,9 +5139,20 @@
       // 变化。任一失配都不得覆盖当前覆盖层状态。
       if (seq !== modelConfigurationReadSequence || !read.configIsCurrent()) return false;
       state.effectiveModelConfig = config;
-    } catch {
+    } catch (error) {
       // A transport failure does not replace an authoritative config snapshot
       // (the stale-sequence guard above also resolved to false; identical).
+      // A resolution failure is different: the backend hard-errors
+      // `model_selection_unavailable` when the referenced model record no
+      // longer resolves (e.g. it was just deleted). Keeping the old snapshot
+      // would pin a deleted model into every panel that reads it — clear it
+      // (consumers already handle absence via their default resolution
+      // paths) so the deleted model cannot outlive its record.
+      if (seq !== modelConfigurationReadSequence || !read.configIsCurrent()) return false;
+      if (String(error && error.message || error).includes('model_selection_unavailable')) {
+        state.effectiveModelConfig = null;
+        notify();
+      }
       return false;
     }
     notify();

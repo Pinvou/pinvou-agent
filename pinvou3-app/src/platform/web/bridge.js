@@ -1369,7 +1369,11 @@ function rollbackScheduledOpenActivation(snapshot) { return pinvouSharedweb().ro
     const auxPersonaEvents = await loadPersonaEventsForSession(sid);
     const auxPinvouReviews = await loadPinvouReviewsForSession(sid);
     const auxPinvouSceneEvents = await syncPinvouSceneEventsForSession(sid);
-    const auxTurnTimeline = (await invoke("get_session_timeline", { sessionId: sid }).catch(() => [])) || [];
+    // round-7 审 B-14:时间线读取沿用 sidecar 读取的「降级但不出声禁止」
+    // 口径——损坏的时间线不能伪装成「无历史」。降级仍返回 []。
+    const auxTurnTimeline = await invoke("get_session_timeline", { sessionId: sid })
+      .catch(function (error) { reportSidecarReadFailure("turn timeline", sid, error); return []; })
+      .then(function (timeline) { return timeline || []; });
     // 最后一次 await 之后的正式验收：辅助窗口内开轮/已收尾/转前台的，超窗口
     // 旧结果不得落盘或置 loadedFromDisk；已收尾(正文计数不落后磁盘快照)的按
     // 首读早退同一口径跳过 hydration。
@@ -2331,7 +2335,7 @@ function interruptedDisplayRange(item) { return pinvouSharedwebN158313().interru
         loadSessionForClient(id, false),
         loadPersonaEventsForSession(id),
         loadPinvouReviewsForSession(id),
-        invoke("get_session_timeline", { sessionId: id }).catch(function () { return []; }),
+        invoke("get_session_timeline", { sessionId: id }).catch(function (error) { reportSidecarReadFailure("turn timeline", id, error); return []; }),
       ]);
       saved = primary[0];
       personaEvents = primary[1] || [];
@@ -3530,14 +3534,37 @@ function restoreUiTurnState(consumed) { return pinvouSharedwebN247496().restoreU
     }
 
     const preparation = consumeUiTurnState();
-    const accepted = await doSendFor(
-      sid,
-      preparation.payloadText,
-      displayText,
-      attachmentsPayload,
-      meta,
-      preparation.restrictTools,
-    );
+    // round-7 审 B-6（tauri 镜像）:采纳后的附件 chip 在发送失败/准入拒绝
+    // 后留在全局草稿条上会跨会话渲染并携带离场会话的记录；恢复采纳前的
+    // 草稿记录（后端 adopt_upload 幂等）。
+    const preSendAttachmentResults = readyAttachments.map(function (a) { return a.result; });
+    const restoreDraftAttachmentResults = function () {
+      let restored = false;
+      readyAttachments.forEach(function (chip, index) {
+        const pre = preSendAttachmentResults[index];
+        if (pre && chip.result && chip.result !== pre
+          && Object.prototype.hasOwnProperty.call(chip.result, "__pinvouManagedAttachmentSessionId")) {
+          chip.result = pre;
+          restored = true;
+        }
+      });
+      if (restored) notify();
+      return restored;
+    };
+    let accepted;
+    try {
+      accepted = await doSendFor(
+        sid,
+        preparation.payloadText,
+        displayText,
+        attachmentsPayload,
+        meta,
+        preparation.restrictTools,
+      );
+    } catch (err) {
+      restoreDraftAttachmentResults();
+      throw err;
+    }
     if (accepted) {
       // Do not clear files selected while the admission RPC was in flight.
       state.attachments = state.attachments.filter(function (attachment) {
@@ -3552,6 +3579,7 @@ function restoreUiTurnState(consumed) { return pinvouSharedwebN247496().restoreU
     // (issue #406 — it used to resolve undefined here and the draft was
     // silently lost).
     restoreUiTurnState(preparation.snapshot);
+    restoreDraftAttachmentResults();
     notify();
     return false;
   }

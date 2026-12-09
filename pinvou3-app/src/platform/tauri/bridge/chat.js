@@ -903,6 +903,25 @@ function restoreUiTurnState(consumed) { return pinvouSharedtauriChatN31666().res
     }
 
     const preparation = consumeUiTurnState();
+    // round-7 审 B-6:采纳后的附件 chip 若在发送失败后留在全局草稿条上，
+    // 会渲染进用户随后切到的任意会话，且下次发送跳过再采纳、携带离场会
+    // 话的记录。发送前抓取采纳前的 result 快照，失败路径把已采纳的 chip
+    // 还原成草稿记录（后端 adopt_upload 对同一 uploadId 幂等，原会话可
+    // 无损重发）。
+    const preSendAttachmentResults = readyAttachments.map(function (a) { return a.result; });
+    const restoreDraftAttachmentResults = function () {
+      let restored = false;
+      readyAttachments.forEach(function (chip, index) {
+        const pre = preSendAttachmentResults[index];
+        if (pre && chip.result && chip.result !== pre
+          && Object.prototype.hasOwnProperty.call(chip.result, "__pinvouManagedAttachmentSessionId")) {
+          chip.result = pre;
+          restored = true;
+        }
+      });
+      if (restored) notify();
+      return restored;
+    };
     // surfaceFailure=true: a main-path failure (reserve conflict / command
     // rejection) must reject up to ChatView — it has already cleared the
     // composer and owns restoring the text; swallowing the error in the
@@ -923,8 +942,9 @@ function restoreUiTurnState(consumed) { return pinvouSharedtauriChatN31666().res
     } catch (err) {
       if (state.activeSessionId === sid) {
         restoreUiTurnState(preparation.snapshot);
-        notify();
       }
+      restoreDraftAttachmentResults();
+      notify();
       throw err;
     }
     state.attachments = state.attachments.filter(function (attachment) {

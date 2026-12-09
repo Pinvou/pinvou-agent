@@ -4677,6 +4677,28 @@ fn session_model_update_rolls_back_memory_when_sidecar_write_fails() {
     );
 }
 
+/// round-7 review B-1: the delete gate's idempotency probe must treat a
+/// clean on-disk NotFound as "missing" (idempotent delete), an existing
+/// chat record as present, a scheduled run as present, and a malformed id
+/// as its own error — never as missing.
+#[test]
+fn session_record_missing_distinguishes_absent_from_present() {
+    let (store, _guard) = isolated_store();
+    let session = store
+        .create_new("/model".into(), None, std::env::temp_dir())
+        .expect("create chat");
+    let id = session.metadata.id.clone();
+    assert!(!store.session_record_missing(&id).expect("existing chat"));
+    assert!(
+        store
+            .session_record_missing("no-such-session-id")
+            .expect("absent record"),
+        "a clean NotFound must read as missing so delete stays idempotent"
+    );
+    assert!(store.session_record_missing("../escape").is_err());
+    assert!(store.session_record_missing("").is_err());
+}
+
 /// round-7 review T-1: a parse failure on a READABLE model sidecar must fall
 /// to the boot-time cache — the reader's docstring promises "a stale answer
 /// still beats inventing an absence", and the only alternative reading

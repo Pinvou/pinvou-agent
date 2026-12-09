@@ -806,6 +806,8 @@ const OutputLivePreview = ({ o, onOpen, outPreviewCache, runQueuedPreview, remem
       const [confirmDoc, setConfirmDoc] = useState(null); // 待从知识库移除的文档,null=无
       const [removeDocError, setRemoveDocError] = useState('');
       const [collError, setCollError] = useState(''); // 知识集创建/更新/删除失败提示(round-4 m-4)
+      // round-7 审 B-5:创建/更新在飞标志,双击防重。
+      const [collSaving, setCollSaving] = useState(false);
       const [embedInfo, setEmbedInfo] = useState(kbCache.embedInfo);
       const [kbModel, setKbModel] = useState(kbCache.model); // embedding 模型部署状态(null=未知)
       const [kbCat, setKbCat] = useState('all'); // 知识库分类筛选 tab
@@ -988,7 +990,10 @@ const OutputLivePreview = ({ o, onOpen, outPreviewCache, runQueuedPreview, remem
       // 创建/删除失败必须显式告警并停在原状态(round-4 m-4)：静默吞掉后关弹窗/清选中
       // + 重载,失败与成功不可分辨——破坏性操作静默失败是最危险的交互。
       const createColl = async () => {
-        if (!newColl || !newColl.name.trim()) return;
+        if (!newColl || !newColl.name.trim() || collSaving) return;
+        // round-7 审 B-5:创建/更新期间禁用提交（RemoteKnowledgeView 同位
+        // 面板以 isBusy 守卫）——后端无名称唯一性约束，双击会建出同名重复。
+        setCollSaving(true);
         const name = newColl.name.trim(), category = (newColl.category || '').trim() || null;
         try {
           if (newColl.id) {
@@ -998,8 +1003,10 @@ const OutputLivePreview = ({ o, onOpen, outPreviewCache, runQueuedPreview, remem
           }
         } catch (error) {
           setCollError(`${t.kbCollSaveFailed}: ${String((error && error.message) || error)}`);
+          setCollSaving(false);
           return;
         }
+        setCollSaving(false);
         setCollError(''); setNewColl(null); loadColls();
         if (newColl.id && activeColl && activeColl.id === newColl.id) setActiveColl({ ...activeColl, name, category });
       };
@@ -1762,7 +1769,7 @@ const OutputLivePreview = ({ o, onOpen, outPreviewCache, runQueuedPreview, remem
               {collError && <div role="alert" className="mb-3 rounded-xl bg-[#d63a3a]/[0.08] px-3 py-2 text-[12px] text-[#b72f2f] dark:text-[#ff8a80]">{collError}</div>}
               <div className="flex justify-end gap-2">
                 <button type="button" onClick={() => setNewColl(null)} className={`px-4 py-2 rounded-full text-[13px] ${card} ${muted}`}>{t.kbCancel}</button>
-                <button type="button" onClick={createColl} className={`px-4 py-2 rounded-full text-[13px] font-medium ${accent}`}>{newColl.id ? t.kbSave : t.kbCreate}</button>
+                <button type="button" disabled={collSaving} onClick={createColl} className={`px-4 py-2 rounded-full text-[13px] font-medium ${accent}`}>{newColl.id ? t.kbSave : t.kbCreate}</button>
               </div>
             </KbDialog>
           )}

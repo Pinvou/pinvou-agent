@@ -4316,7 +4316,9 @@ const App = () => {
                   activeModelId={bs && bs.activeModelId}
                   onSaveModel={(m, options) => bridge.available && bridge.models.saveModel(m, options)}
                   onDeleteModel={(m) => { if (bridge.available) bridge.models.deleteModel(m.id).catch((error) => setSettingsToast({ text: `${t.uiSettingsDetail.modelDeleteFailed}: ${error && error.message || error}`, duration: 8000 })); }}
-                  onSetActiveModel={(id) => bridge.available && bridge.models.setActiveModel(id)}
+                  // round-7 审 B-3:浮空 promise 静默吞掉 set_active_model 失败
+                  // （单选点不动、无任何反馈）；同排的 deleteModel 已带 catch+toast。
+                  onSetActiveModel={(id) => { if (bridge.available) bridge.models.setActiveModel(id).catch((error) => setSettingsToast({ text: `${t.uiSettingsDetail.modelSwitchFailed}: ${error && error.message || error}`, duration: 8000 })); }}
                   onSaveSearchConfig={handleSaveSearchConfig}
                   onConfirmSearchConfig={handleConfirmSearchConfig}
                   onMemoryEnabledChange={handleSetMemoryEnabled}

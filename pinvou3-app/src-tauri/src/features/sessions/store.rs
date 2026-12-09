@@ -879,6 +879,27 @@ impl SessionStore {
         }
     }
 
+    /// Distinguish "no record on disk" from a real classification failure.
+    /// A missing record makes delete idempotent (see `delete`'s
+    /// NotFound-tolerant contract above); a directory at the record path or
+    /// an inaccessible parent must still fail loudly, so only a clean
+    /// NotFound counts as missing. Scheduled runs carry their own on-disk
+    /// store and are never "missing" here.
+    pub fn session_record_missing(&self, id: &str) -> Result<bool> {
+        validate_session_id(id)?;
+        if self.is_scheduled_session(id)? {
+            return Ok(false);
+        }
+        let path = self.manager.sessions_dir().join(format!("{id}.json"));
+        match std::fs::metadata(&path) {
+            Ok(metadata) => Ok(!metadata.is_file()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
+            Err(error) => {
+                Err(anyhow::Error::new(error).context(format!("classify local Session {id}")))
+            }
+        }
+    }
+
     pub fn session_kind(&self, id: &str) -> Result<SessionKind> {
         validate_session_id(id)?;
         if self.is_scheduled_session(id)? {

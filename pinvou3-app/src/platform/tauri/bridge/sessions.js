@@ -299,7 +299,11 @@ function rollbackScheduledOpenActivation(snapshot) { return pinvouSharedtauriSes
     const auxPinvouReviews = await loadPinvouReviewsForSession(sid);
     const auxPinvouSceneEvents = await syncPinvouSceneEventsForSession(sid);
     const auxSteeredMessages = await syncSteeredMessagesForSession(sid);
-    const auxTurnTimeline = (await invoke("get_session_timeline", { sessionId: sid }).catch(() => [])) || [];
+    // round-7 审 B-14:时间线读取沿用同块内 sidecar 读取的「降级但不出声
+    // 禁止」口径——损坏的时间线不能伪装成「无历史」。降级仍返回 []。
+    const auxTurnTimeline = await invoke("get_session_timeline", { sessionId: sid })
+      .catch((error) => { reportSidecarReadFailure("turn timeline", sid, error); return []; })
+      .then((timeline) => timeline || []);
     // 最后一次 await 之后的正式验收：超窗口的旧结果不得落盘或置 loadedFromDisk。
     if (buf.busy || buf.remoteTurnActive) return;
     if (buf.messages.length && savedCount <= buf.messages.length) {

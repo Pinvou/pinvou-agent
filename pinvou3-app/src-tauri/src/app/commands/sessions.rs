@@ -1602,6 +1602,29 @@ pub async fn delete_session(
     pool: State<'_, EnginePool>,
     acp_pool: State<'_, crate::features::codex_acp::AcpPool>,
 ) -> Result<(), String> {
+    // Idempotent delete (round-7 review B-1): the store contract treats an
+    // already-missing record as success (an earlier delete or an interrupted
+    // cleanup), but the classification gate turned that into an error card
+    // on every stale-sidebar delete. A clean NotFound routes through the
+    // store's NotFound-tolerant delete — reclaiming orphaned
+    // workspace/artifact directories — and mirrors the deleted event so
+    // stale UI entries clean up; corrupt state (a directory at the record
+    // path, an unreadable parent) still fails loudly.
+    if store
+        .session_record_missing(&id)
+        .map_err(|e| format!("delete_session({id}): {e:#}"))?
+    {
+        let store_ref = store.inner().clone();
+        let missing_id = id.clone();
+        tokio::task::spawn_blocking(move || store_ref.delete(&missing_id))
+            .await
+            .map_err(|e| format!("delete_session({id}): join {e}"))?
+            .map_err(|e| format!("delete_session({id}): {e:#}"))?;
+        let payload = serde_json::json!({ "id": id });
+        let _ = app.emit("session:deleted", payload.clone());
+        crate::features::remote_control::forward_app_event(&app, "session:deleted", payload);
+        return Ok(());
+    }
     let result = match store
         .session_kind(&id)
         .map_err(|e| format!("delete_session({id}): {e:#}"))?
