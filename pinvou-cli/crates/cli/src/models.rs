@@ -5844,42 +5844,50 @@ fn find_bytes_from(haystack: &[u8], from: usize, needle: &[u8]) -> Option<usize>
         .map(|at| at + from)
 }
 
-/// Parser-shaped HTML acceptance (round-20 review P2): the engine's title
-/// regex is `<h2[^>]*>.*?<a[^>]*href=\"X\"[^>]*>(T)</a>` over each
-/// `<li class=\"b_algo\">` card block — the anchor only participates when a
-/// complete `<h2>` opener PRECEDES it in the card. A heading-only card (the
-/// old positive fixture's shape), an anchor in a `<p>`, or an anchor placed
-/// before the card's only heading all parse to ZERO results, so the success
-/// verdict must not bless any of them (round-23 review P2 pinned the two
+/// Parser-shaped HTML acceptance (round-20 review P2): the engine's result
+/// regex captures each card block between the `<li class=\"b_algo\">`
+/// opener's closing `>` and the FIRST following `</li>`, and its title regex
+/// is `<h2[^>]*>.*?<a[^>]*href=\"X\"[^>]*>(T)</a>` over that block — the
+/// anchor only participates when a complete `<h2>` opener PRECEDES it INSIDE
+/// the same completed block. A heading-only card, an anchor in a `<p>`, an
+/// anchor before the card's only heading, or a heading/anchor pair the
+/// card's `</li>` splits apart all parse to ZERO results, so the success
+/// verdict must not bless any of them (round-23/24 review P2 pinned the
 /// missing shapes). Byte-level scan, same case-sensitivity as the other
 /// needles.
 fn html_block_has_usable_result(bytes: &[u8]) -> bool {
     const CARD: &[u8] = b"<li class=\"b_algo";
     const HEADING: &[u8] = b"<h2";
     const ANCHOR_OPEN: &[u8] = b"<a href=\"";
+    const BLOCK_CLOSE: &[u8] = b"</li>";
     let mut cursor = 0;
     while let Some(card_at) = find_bytes_from(bytes, cursor, CARD) {
-        let next_card = find_bytes_from(bytes, card_at + CARD.len(), CARD).unwrap_or(bytes.len());
+        cursor = card_at + CARD.len();
+        // The engine's capture bounds: the opener also needs its closing
+        // `>` (`[^>]*>`), and the block ends at the first `</li>` —
+        // content after it belongs to a sibling element, never to this
+        // card.
+        let Some(opener_end) = find_bytes_from(bytes, card_at + CARD.len(), b">") else {
+            continue;
+        };
+        let Some(block_end) = find_bytes_from(bytes, opener_end + 1, BLOCK_CLOSE) else {
+            continue;
+        };
         // The engine pairs an anchor with a heading, so anchors scanned
-        // before the card's first `<h2` opener can never match its title
-        // regex. The opener also needs its closing `>` (`<h2[^>]*>`).
-        let heading_at = match find_bytes_from(bytes, card_at + CARD.len(), HEADING) {
-            Some(at) if at < next_card => at,
-            _ => {
-                cursor = card_at + CARD.len();
-                continue;
-            }
+        // before the block's first `<h2` opener can never match its title
+        // regex (`<h2[^>]*>.*?<a ...>`). The opener also needs its
+        // closing `>`.
+        let heading_at = match find_bytes_from(bytes, opener_end + 1, HEADING) {
+            Some(at) if at < block_end => at,
+            _ => continue,
         };
         let heading_end = match find_bytes_from(bytes, heading_at + HEADING.len(), b">") {
-            Some(at) if at < next_card => at,
-            _ => {
-                cursor = card_at + CARD.len();
-                continue;
-            }
+            Some(at) if at < block_end => at,
+            _ => continue,
         };
         let mut scan = heading_end + 1;
         while let Some(anchor_at) = find_bytes_from(bytes, scan, ANCHOR_OPEN) {
-            if anchor_at >= next_card {
+            if anchor_at >= block_end {
                 break;
             }
             // The engine's title capture needs a NON-EMPTY href AND
@@ -5890,11 +5898,11 @@ fn html_block_has_usable_result(bytes: &[u8]) -> bool {
             let Some(close_quote) = find_bytes_from(bytes, href_at, b"\"") else {
                 break;
             };
-            let has_href = close_quote > href_at;
+            let has_href = close_quote > href_at && close_quote < block_end;
             let has_text = match find_bytes_from(bytes, close_quote + 1, b">") {
-                Some(tag_end) if tag_end < next_card => {
+                Some(tag_end) if tag_end < block_end => {
                     match find_bytes_from(bytes, tag_end + 1, b"</a>") {
-                        Some(text_end) if text_end < next_card => bytes[tag_end + 1..text_end]
+                        Some(text_end) if text_end < block_end => bytes[tag_end + 1..text_end]
                             .iter()
                             .any(|byte| !byte.is_ascii_whitespace()),
                         _ => false,
@@ -5907,7 +5915,6 @@ fn html_block_has_usable_result(bytes: &[u8]) -> bool {
             }
             scan = anchor_at + ANCHOR_OPEN.len();
         }
-        cursor = card_at + CARD.len();
     }
     false
 }
@@ -6490,12 +6497,19 @@ mod tests {
         // an `<h2>` opener (`<h2[^>]*>.*?<a ...>`), so an anchor in a `<p>`
         // (no heading anywhere) and an anchor placed BEFORE the card's only
         // heading both parse to zero results — neither may bless the card.
+        // Round-24 review P2: the engine's result regex captures the card
+        // block only through the FIRST `</li>`, so a heading and an anchor
+        // the block close splits apart are a zero-result parse too — the
+        // outside-card anchor must not be found by extending the scan past
+        // the card.
         for page in [
             "<html><body><ul><li class=\"b_algo\"><p>\
              <a href=\"https://example.com\">Result</a></p></li></ul></body></html>",
             "<html><body><ul><li class=\"b_algo\">\
              <a href=\"https://example.com\">Result</a><h2>Result</h2>\
              </li></ul></body></html>",
+            "<li class=\"b_algo\"><h2>Heading</h2></li>\
+             <p><a href=\"https://example.com\">Result</a></p>",
         ] {
             let mock =
                 spawn_probe_mock(&[("/search?format=rss", 200, page), ("/search", 200, page)]);
