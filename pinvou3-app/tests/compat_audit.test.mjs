@@ -180,6 +180,30 @@ test('the auditor flags inset shorthand that survives into dist CSS (Safari 14.0
   }
 });
 
+test('the inset scan runs over the stripped copy, not the raw text', () => {
+  // The inset regex used to run over the raw stylesheet: a `content` string
+  // or license comment quoting `;inset:` flagged a declaration browsers
+  // never see (probed round-5, same false-positive class the context walk
+  // fixed for @layer). The scan now shares the stripped copy with the walk;
+  // the 1:1 offset invariant keeps the excerpt and line attribution exact.
+  const distDir = fs.mkdtempSync(path.join(os.tmpdir(), 'compat-audit-inset-scan-'));
+  try {
+    fs.mkdirSync(path.join(distDir, 'assets'), { recursive: true });
+    fs.writeFileSync(path.join(distDir, 'assets', 'main.css'), [
+      'a{content:"a;inset:0"}b{c:d}',
+      '/*;inset:0 license header*/c{d:e}',
+      'd{background:url( ;inset:0 )}',
+      'e{inset:0}',
+    ].join('\n'));
+    const violations = hermeticAudit({ distDir });
+    assert.equal(violations.length, 1, `only the real declaration must fire; got: ${JSON.stringify(violations)}`);
+    assert.match(violations[0], /^dist:main\.css:4: inset shorthand survives the build/);
+    assert.match(violations[0], /inset:0/);
+  } finally {
+    fs.rmSync(distDir, { recursive: true, force: true });
+  }
+});
+
 test('the auditor flags @layer blocks that survive into dist CSS (Safari 14.0 contract)', () => {
   // Cascade layers ship in Safari 15.4+ and lightningcss does not flatten
   // them at cssTarget safari14: a Tailwind 4 build puts most of its output
@@ -448,8 +472,11 @@ test('the import-prelude scan stays linear on an unterminated prelude', { timeou
     assert.ok(elapsed < 2000, `the audit must stay linear; took ${elapsed}ms`);
 
     // Unterminated: every `@import` sits at a rule-start byte and no `;`
-    // exists, so each prelude consumes to EOF.
-    fs.writeFileSync(path.join(assetsDir, 'main.css'), '@import }'.repeat(8000));
+    // exists, so each prelude consumes to EOF. Sized so the reverted
+    // per-candidate rescan (measured ~6.3 s at 8k repeats) fails this bound
+    // by a wide margin on a fast CI host too — at 8k the mutant measured
+    // only ~3x over the bound, which a faster host can absorb.
+    fs.writeFileSync(path.join(assetsDir, 'main.css'), '@import }'.repeat(24000));
     started = Date.now();
     const unterminated = auditDistCss(assetsDir);
     elapsed = Date.now() - started;
@@ -595,7 +622,11 @@ test('the url() lexer keeps 1:1 offsets and value positions never fire', () => {
     // Newlines INSIDE the url() body are the same 1:1-offset contract: a
     // body padded from `url(` instead of the body start shifts every later
     // offset by the padding width and misattributes the next violation.
-    const multiline = 'a{background:url(\n  x\n)}\n@layer demo{b{color:red}}\n';
+    // The body whitespace run is wide enough that the reverted padding
+    // shifts the match across the `@layer` line's newline (with a 2-space
+    // body the drift could never cross it and the mutant stayed green,
+    // probed round-5).
+    const multiline = `a{background:url(\n${' '.repeat(48)}\n)}\n@layer demo{b{color:red}}\n`;
     fs.writeFileSync(path.join(distDir, 'assets', 'main.css'), multiline);
     const multilineTrueLine = multiline.split('\n').findIndex((line) => /@layer/i.test(line)) + 1;
     const multilineAttributed = hermeticAudit({ distDir });
