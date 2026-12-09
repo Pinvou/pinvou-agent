@@ -175,7 +175,11 @@ export function pairDeepSeekTimeline(events = [], options = {}) {
     if (!record) {
       record = {
         id,
-        // eslint-disable-next-line unicorn/prefer-number-is-safe-integer -- kept as-is: widening to safe-integer check would silently change accepted payloads
+        // 有意放宽到 isInteger(比 isSafeInteger 接受面更宽):转发层标记非
+        // 安全整数也不丢弃记录;真正用于数组下标前,pairedTurnIndex 会再用
+        // Number.isSafeInteger 复检(下方),消费面始终安全——原注释把收窄/
+        // 放宽方向写反了,现按实际语义更正(round-8 审)。
+        // eslint-disable-next-line unicorn/prefer-number-is-safe-integer -- acceptance here is deliberately wider (isInteger); the consumer re-guards with isSafeInteger before any indexing (see pairedTurnIndex)
       turnIndex: Number.isInteger(event.ui_turn_index) ? event.ui_turn_index : null,
         startedAt: null,
         completedAt: null,

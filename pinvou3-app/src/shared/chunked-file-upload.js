@@ -71,13 +71,6 @@
   }
 
   async function uploadFile(options) {
-    function observePhase(phase) {
-      // Optional, content-free observers must never change upload semantics.
-      try {
-        if (options && typeof options.onPhase === "function") options.onPhase(phase);
-      } catch { /* no-op by design; see surrounding context */ }
-    }
-    observePhase("validation");
     const file = options && options.file;
     // file is duck-typed (test stubs / host-injected); the negative check guards a
     // fake object whose .size the type system cannot vouch for.
@@ -117,16 +110,13 @@
     }
 
     try {
-      observePhase("read");
       if (integrity) {
         sha256Hex = await fileSha256Hex(file);
       }
       while (offset < file.size) {
         const end = Math.min(offset + CHUNK_BYTES, file.size);
-        observePhase("read");
         const bytes = new Uint8Array(await file.slice(offset, end).arrayBuffer());
         assertActive();
-        observePhase(end === file.size ? "commit" : "upload");
         result = await options.sendChunk({
           uploadId: id,
           fileName: file.name || "attachment",
@@ -143,7 +133,6 @@
         }
       }
       assertActive();
-      observePhase("result");
       if (typeof options.validateResult === "function" && !options.validateResult(result)) {
         const invalidResult = new Error("upload did not return a valid attachment");
         invalidResult.code = "device_upload_invalid_result";

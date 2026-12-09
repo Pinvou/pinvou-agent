@@ -95,6 +95,13 @@ pub fn open_target(target: impl AsRef<OsStr>, label: &str) -> Result<(), String>
     if apartment == ComApartment::Joined {
         release_shell_com();
     }
+    // INVARIANT (no-panic window): between a successful `ensure_shell_com_
+    // initialized` and the `release_shell_com()` above, only the extern
+    // "C" ShellExecuteW call, an `as isize` cast and a Copy-enum compare may
+    // appear — none can unwind, so the release cannot be skipped. Inserting
+    // any fallible/panicking operation here would leak an apartment
+    // reference on a reused worker thread (CoUninitialize never runs); add
+    // a drop guard instead if that ever becomes necessary.
     if result <= 32 {
         return Err(format!("系统打开失败({label}): ShellExecuteW ({result})"));
     }
