@@ -23,12 +23,13 @@ their source input happens to declare. A group a manifest declares with no
 rows of its own keeps that declared gap attributed to the declaring input:
 another input supplying the group's records marks the merged group
 "incomplete" instead of "complete" (round-19 review P2). --strict turns
-any non-complete verdict into a refusal. Receipt sets without any manifest
-stay readable and are marked "legacy".
+any non-complete verdict other than legacy into a refusal. Receipt sets
+without any manifest stay readable and are marked "legacy".
 """
 
 import argparse
 from collections import defaultdict
+import hashlib
 import json
 import importlib.util
 from pathlib import Path
@@ -101,8 +102,9 @@ def planned_turn_counts(directory, manifest):
     文件）。键带清单声明的变体（round-17 评审 P2）：计划核对按变体分别
     进行，turn_counts 必须与 (variant, model, repetition, scenario) 对账
     键同形。未启动的 trial 无此文件，不计入——其对账项由 gaps 的 missing
-    覆盖。清单未声明 variant（community 驱动的 trials/ 布局）返回空表，
-    保持弱口径。
+    覆盖。清单未声明 variant（community 驱动的 trials/ 布局）交给
+    community_trial_counts：trial 目录名是内容哈希，按声明计划反解归账键，
+    损坏夹具同入 degraded，而不是空表弱口径（round-8 评审 M-2）。
 
     返回 (counts, degraded)（r2 评审 M2）：在场而不可核对的 trial——
     case.json 损坏（JSON/OSError）或 prompts 缺失/为空——计入 degraded，
@@ -110,7 +112,7 @@ def planned_turn_counts(directory, manifest):
     「从 0 连续」弱口径冒充 complete。"""
     variant = manifest.get("variant")
     if not variant:
-        return {}, []
+        return community_trial_counts(directory, manifest)
     counts = {}
     degraded = []
     for index, model in enumerate(manifest.get("model_ids") or []):
@@ -138,6 +140,63 @@ def planned_turn_counts(directory, manifest):
                     # 在场但结构损坏（无 prompts / 空列表）：计划轮数同样
                     # 不可核对，与解析失败同入 degraded。
                     degraded.append(key)
+    return counts, degraded
+
+
+def community_trial_counts(directory, manifest):
+    """community 布局（清单未声明 variant）的 trial 计划轮数对账（round-8
+    评审 M-2）：eval-prompt-community 驱动的 trial 目录是
+    trials/trial-<sha256("{variant}:{repetition}:{case}")[:16]>/case.json
+    （eval-prompt-community 的 trial_id 公式；目录名不含模型——社区协议单
+    模型单输出目录）。哈希不可逆：按清单声明的 scenarios × repetitions ×
+    配对变体（community 协议恒为 baseline/candidate，PAIRED_VARIANTS）重算
+    trial 名反解归账键；对不上声明计划的目录不归属（外来 trial 由回执侧
+    unplanned/run_mismatch 通道负责）。在场 case.json 可核对时计入 counts，
+    损坏/非常规文件/结构损坏与 suite 布局同入 degraded——否则完整连续的
+    回执在「从 0 连续」弱口径下冒充 complete，--strict 也放行。
+
+    返回与 planned_turn_counts 同形的 (counts, degraded)，degraded 项为
+    (variant, model, repetition, scenario) 四元组，下游 JSON 渲染同构。"""
+    scenarios = manifest.get("scenarios") or []
+    models = (manifest.get("model_ids")
+              or ([manifest["model_id"]] if manifest.get("model_id") else []))
+    if not scenarios or len(models) != 1:
+        # 归账键需要单一模型与声明场景；缺结构时回执侧对账本就以
+        # unstructured/legacy 处理（input_plan_gaps 返回 None）。
+        return {}, []
+    trials = directory / "trials"
+    if not trials.is_dir():
+        return {}, []
+    keys_by_trial = {}
+    for variant in family_stats.PAIRED_VARIANTS:
+        for repetition in range(manifest.get("repetitions") or 0):
+            for case in scenarios:
+                trial_id = hashlib.sha256(
+                    f"{variant}:{repetition}:{case}".encode()).hexdigest()[:16]
+                keys_by_trial[f"trial-{trial_id}"] = (variant, models[0], repetition, case)
+    counts = {}
+    degraded = []
+    for entry in sorted(trials.iterdir()):
+        key = keys_by_trial.get(entry.name) if entry.is_dir() else None
+        if key is None:
+            continue
+        fixture = entry / "case.json"
+        if not fixture.exists():
+            continue
+        if not fixture.is_file():
+            # 与 suite 布局同口径：在场但不是普通文件（被换成目录等），
+            # 计划轮数不可判定，计入 degraded。
+            degraded.append(key)
+            continue
+        try:
+            prompts = json.loads(fixture.read_text(encoding="utf-8")).get("prompts")
+        except (ValueError, OSError):
+            degraded.append(key)
+            continue
+        if isinstance(prompts, list) and prompts:
+            counts[key] = len(prompts)
+        else:
+            degraded.append(key)
     return counts, degraded
 
 
@@ -256,6 +315,10 @@ def main():
                 repetition = row["repetition"]
                 scenario = row["scenario"]
                 turn = row["turn"]
+                # summarize() 的通过统计直接索引 passed（round-8 评审 minor）：
+                # 缺键同样在读取端点名文件与行号，而不是在聚合深处抛无路径
+                # 的 KeyError。
+                row["passed"]
             except KeyError as error:
                 raise ValueError(
                     f"{path}:{number}: receipt row missing field {error}") from error

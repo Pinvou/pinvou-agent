@@ -18,6 +18,11 @@ provenance = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(provenance)
 
 
+# 社区协议的配对变体（eval-prompt-community 驱动恒以这两个变体把
+# baseline/candidate 写进同一份回执；配对聚合只接受这两侧）。
+PAIRED_VARIANTS = ("baseline", "candidate")
+
+
 def percentile(values, q):
     values = sorted(values)
     if not values:
@@ -273,7 +278,7 @@ def summarize(rows, repetitions=5):
         # 单侧变体整组缺席此前被误报成「配对跨运行」：真正缺的是该变体的
         # 组，不是运行身份混入（r3 复审 minor；run_id 为 None 的历史语料
         # 不受影响——两侧都在场时仍走下方跨运行核对）。
-        missing_variants = [name for name in ("baseline", "candidate")
+        missing_variants = [name for name in PAIRED_VARIANTS
                             if (model, name) not in group_run]
         if missing_variants:
             raise ValueError(f"paired comparison for {model!r} lacks a "
@@ -316,6 +321,12 @@ if __name__ == "__main__":
     parser.add_argument("receipts", type=Path, nargs="+")
     parser.add_argument("--repetitions", type=int, default=5)
     args = parser.parse_args()
+    if args.repetitions < 1:
+        # 聚合前钉住分母（round-8 评审 minor，与 runner 侧守卫同措辞）：
+        # 0 或负数在空回执下会输出空报告 exit 0，在有余回执时以
+        # family_groups 的裸 ValueError traceback 收场。
+        raise SystemExit("--repetitions must be >= 1 "
+                         "(0 or negative runs nothing and still exits 0)")
     cross_check_manifest_repetitions(args.receipts, args.repetitions)
     # 逐份输入按其自身运行计划核对完成度（round-16 评审 P2）：社区汇总的
     # 契约是「完整配对试验」（模块 docstring），计划不满足即拒绝——声明了
@@ -338,9 +349,23 @@ if __name__ == "__main__":
             if not line.strip():
                 continue
             try:
-                part.append(json.loads(line))
+                row = json.loads(line)
             except ValueError as error:
                 raise ValueError(f"{path}:{number}: unreadable receipt line ({error})") from error
+            # 缺聚合键的回执行在读取端点名文件与行号（round-8 评审 M-3，与
+            # summarize-prompt-eval 同口径）：family_turn_floors /
+            # input_plan_gaps / family_groups 的裸 KeyError 无从定位是哪份
+            # 回执的哪一行。
+            try:
+                model_key(row)
+                row["variant"]
+                row["repetition"]
+                row["scenario"]
+                row["turn"]
+            except KeyError as error:
+                raise ValueError(
+                    f"{path}:{number}: receipt row missing field {error}") from error
+            part.append(row)
         # 注入计划轮数下限（round-3 复审 minor）：截断族在逐份计划对账阶段
         # 即以结构化 gaps 拒绝，而不是到 family_groups 才裸 ValueError。
         gaps = input_plan_gaps(path, part, turn_counts=family_turn_floors(part))

@@ -65,6 +65,20 @@ def register_extension_manifest(output, extension, kind):
     legacy.write(manifest, json.dumps(extension, indent=2))
 
 
+def resume_done_set(rows, receipt):
+    """续跑已收轮次的对账集。results.jsonl 由 load_receipts 逐行解析（坏行
+    即点名拒绝），返回的行与文件行号一一对应——enumerate(rows, 1) 就是行
+    号。缺聚合键的回执行在读取端点名文件与行号（round-8 评审 M-3，与两个
+    汇总器的读取端同口径）：裸 KeyError 让续跑前的对账无从定位坏行。"""
+    done = set()
+    for number, row in enumerate(rows, 1):
+        try:
+            done.add((row["variant"], row["repetition"], row["scenario"], row["turn"]))
+        except KeyError as error:
+            raise ValueError(f"{receipt}:{number}: receipt row missing field {error}") from error
+    return done
+
+
 def run(args, extension=None, extension_kind=None):
     if getattr(args, "repetitions", 1) < 1:
         # 0 或负数会空跑整轮评测并 exit 0：一个手滑的负数看起来就是一次
@@ -162,7 +176,7 @@ def _run_locked(args, output, extension=None, extension_kind=None):
     # 的运行不在输出目录留下阻挡合法启动的 manifest（round-14 评审 P3）。
     if extension is not None:
         register_extension_manifest(output, extension, extension_kind or "suite")
-    done = {(r["variant"], r["repetition"], r["scenario"], r["turn"]) for r in rows}
+    done = resume_done_set(rows, receipt)
     for repetition in range(args.repetitions):
         for index, case in enumerate(chosen):
             order = list(variants) if (repetition + index) % 2 == 0 else list(reversed(variants))

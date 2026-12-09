@@ -208,6 +208,25 @@ class EvaluationOracleTests(unittest.TestCase):
                 self.assertEqual(checks["correct_example"], expected, text)
 
 
+class NumericTokenTests(unittest.TestCase):
+    """直接钉 numeric_tokens 的 token 形态（评审 P3 残留回归面）。
+
+    千分位折叠只认 ASCII 逗号的「整数段 + 恰三位」整体形态：全角「，」是
+    中文列举分隔符，不得参与折叠（旧规则 re.sub(r"(?<=\\d)[,，](?=\\d{3}...)"
+    会把 2，000 融合成 2000）；小数后紧跟的 ASCII 逗号同样是列举分隔符，
+    不得融合成越界 token（旧规则把 0.8,100 融合成 0.8100）。判别形态：对
+    基线 7a6a73893f 的旧实现，全角/小数后逗号断言必红。"""
+
+    def test_full_width_and_decimal_commas_are_separators_not_thousands(self):
+        self.assertEqual(suite.numeric_tokens("2，000"), {"2", "000"})
+        self.assertEqual(suite.numeric_tokens("0.8,100"), {"0.8", "100"})
+
+    def test_grouped_integer_folds_and_trailing_zeros_drop(self):
+        self.assertEqual(suite.numeric_tokens("1,234,567"), {"1234567"})
+        self.assertEqual(suite.numeric_tokens("1.500"), {"1.5"})
+        self.assertEqual(suite.numeric_tokens("80.00"), {"80"})
+
+
 class OutputLockTests(unittest.TestCase):
     def test_live_holder_blocks_and_dead_holder_lock_is_taken_over(self):
         # round-4 评审：所有权由内核 flock 仲裁。存活持有者（本进程另一
@@ -433,6 +452,14 @@ class CheckCodeZeroTests(unittest.TestCase):
 
 
 class CheckCodeStaleBytecodeTests(unittest.TestCase):
+    # 预热子进程继承 PYTHONDONTWRITEBYTECODE=1/-B 时写不出 pyc，「预热必须
+    # 真实产生 pyc」的前置断言会假红——本类钉的是陈旧字节码窗口，不是
+    # 字节码写入能力本身。
+    STALE_BYTECODE_REQUIRES_WRITABLE_CACHE = unittest.skipIf(
+        sys.dont_write_bytecode,
+        "warmup subprocess cannot produce pyc under PYTHONDONTWRITEBYTECODE=1/-B")
+
+    @STALE_BYTECODE_REQUIRES_WRITABLE_CACHE
     def test_same_second_same_size_rewrite_is_graded_from_disk(self):
         # 评审 P2：pyc 新鲜度只看源 mtime（秒）+ size。好代码先跑出 pyc，
         # 再同秒同尺寸改写成错代码并把 mtime 拨回 pyc 记录值——陈旧字节码
@@ -472,6 +499,7 @@ class CheckCodeStaleBytecodeTests(unittest.TestCase):
             os.utime(source, (stale_mtime, stale_mtime))
             self.assertTrue(suite.check_code(root), "陈旧坏 pyc 不得把好代码判成 FAIL")
 
+    @STALE_BYTECODE_REQUIRES_WRITABLE_CACHE
     def test_readonly_cache_is_force_removed_not_trusted(self):
         # Round-3 review MAJOR-1: the previous cleanup used
         # rmtree(ignore_errors=True), so a __pycache__ the model chmod'ed
