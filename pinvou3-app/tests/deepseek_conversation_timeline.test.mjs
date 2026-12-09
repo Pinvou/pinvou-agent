@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import assert from 'node:assert/strict';
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -14,7 +14,7 @@ const sharedDir = path.join(temp, 'shared');
 mkdirSync(conversationDir, { recursive: true });
 mkdirSync(sharedDir, { recursive: true });
 writeFileSync(path.join(temp, 'package.json'), '{"type":"module"}\n');
-for (const file of ['conversation-model.js', 'deepseek-conversation.js']) {
+for (const file of ['conversation-model.js', 'deepseek-conversation.js', 'model-recovery.js']) {
   copyFileSync(
     path.join(root, 'src', 'features', 'conversation', file),
     path.join(conversationDir, file),
@@ -33,6 +33,9 @@ vm.runInThisContext(
   { filename: 'model-service-errors.js' },
 );
 
+copyFileSync(path.join(root, 'src', 'shared', 'i18n.js'), path.join(temp, 'shared', 'i18n.js'));
+cpSync(path.join(root, 'src', 'shared', 'i18n'), path.join(temp, 'shared', 'i18n'), { recursive: true });
+
 try {
   const { pairDeepSeekTimeline, projectDeepSeekConversation } = await import(
     `${pathToFileURL(path.join(conversationDir, 'deepseek-conversation.js')).href}?t=${Date.now()}`
@@ -50,6 +53,116 @@ try {
   } = await import(
     `${pathToFileURL(path.join(conversationDir, 'conversation-model.js')).href}?t=${Date.now()}`
   );
+  const { ensureLanguage } = await import(pathToFileURL(path.join(sharedDir, 'i18n.js')).href);
+  await ensureLanguage('en');
+  const elapsedRetryTime = 1001;
+  const interruptedRecovery = {
+    state: 'interrupted', operation_id: 'foreground-operation', attempt: 3,
+    max_attempts: 20, next_retry_at_ms: elapsedRetryTime,
+  };
+  const recoveryEvents = [
+    { event: 'user_start', turn_id: 'recovery-turn', timestamp: 1000 },
+    { event: 'model_recovery', turn_id: 'recovery-turn', timestamp: 1001, model_recovery: interruptedRecovery },
+    { event: 'assistant_done', turn_id: 'recovery-turn', timestamp: 1002, status: 'Interrupted', error: 'Rate limit exceeded: fixture' },
+  ];
+  const historicalRecovery = pairDeepSeekTimeline(recoveryEvents, { language: 'en' });
+  assert.equal(historicalRecovery.length, 1);
+  assert.equal(historicalRecovery[0].status, 'Interrupted');
+  assert.ok(historicalRecovery[0].userError.message.includes('3/20'));
+  assert.ok(historicalRecovery[0].userError.message.includes('Reported retry time is unknown'));
+  assert.equal(historicalRecovery[0].modelRecovery.next_retry_at_ms, elapsedRetryTime);
+
+  const recoveryWithMalformedRow = pairDeepSeekTimeline([
+    ...recoveryEvents.slice(0, 2),
+    { event: 'model_recovery', turn_id: 'recovery-turn', timestamp: 1001 },
+    { event: 'model_recovery', turn_id: 'recovery-turn', timestamp: 1001, model_recovery: null },
+    recoveryEvents[2],
+  ], { language: 'en' })[0];
+  assert.equal(recoveryWithMalformedRow.modelRecovery, interruptedRecovery);
+  assert.equal(recoveryWithMalformedRow.userError.recoveryOperationId, interruptedRecovery.operation_id);
+
+  const recoveryItems = [
+    { id: 101, type: 'user', text: 'Request' },
+    { id: 102, type: 'system', text: 'Foreground recovery', modelRecovery: interruptedRecovery },
+    { id: 103, type: 'system', text: 'Other recovery', modelRecovery: { ...interruptedRecovery, operation_id: 'other-operation' } },
+    { id: 104, type: 'system', text: 'Child recovery', modelRecovery: { ...interruptedRecovery, agent_id: 'child-agent' } },
+  ];
+  const projectRecovery = timelineEvents => projectDeepSeekConversation({
+    chatItems: recoveryItems, timelineEvents, language: 'en',
+  }).turns[0];
+  const terminalProjection = projectRecovery(recoveryEvents);
+  assert.match(terminalProjection.userError.message, /3\/20/);
+  assert.deepEqual(terminalProjection.presentation.map(item => item.legacyItem.id), [103, 104]);
+  const pendingProjection = projectRecovery(recoveryEvents.slice(0, 2));
+  assert.deepEqual(pendingProjection.presentation.map(item => item.legacyItem.id), [102, 103, 104]);
+
+  const repeatedRecovery = projectDeepSeekConversation({
+    chatItems: [
+      ...recoveryItems,
+      { id: 105, type: 'user', text: 'Request' },
+      { id: 106, type: 'system', text: 'Recovery after resending', modelRecovery: interruptedRecovery },
+    ],
+    timelineEvents: [
+      ...recoveryEvents,
+      { event: 'user_start', turn_id: 'repeated-turn', timestamp: 1010 },
+      { event: 'model_recovery', turn_id: 'repeated-turn', timestamp: 1011, model_recovery: interruptedRecovery },
+    ],
+    language: 'en',
+  });
+  assert.deepEqual(repeatedRecovery.turns[0].presentation.map(item => item.legacyItem.id), [103, 104]);
+  assert.deepEqual(repeatedRecovery.turns[1].presentation.map(item => item.legacyItem.id), [106]);
+
+  const steeredRecoveryItems = [
+    ...recoveryItems,
+    { id: 105, type: 'user', text: 'First steer', steeredMidTurn: true },
+    { id: 106, type: 'system', text: 'Same recovery during steer', modelRecovery: interruptedRecovery },
+    { id: 107, type: 'system', text: 'Child recovery during steer', modelRecovery: { ...interruptedRecovery, agent_id: 'child-agent' } },
+    { id: 112, type: 'system', text: 'Waiting recovery during steer', modelRecovery: { ...interruptedRecovery, state: 'waiting' } },
+    { id: 108, type: 'user', text: 'Final steer', steeredMidTurn: true },
+    { id: 109, type: 'system', text: 'Same recovery before terminal', modelRecovery: interruptedRecovery },
+    { id: 110, type: 'user', text: 'Separate request' },
+    { id: 111, type: 'system', text: 'Reused operation ID', modelRecovery: interruptedRecovery },
+  ];
+  const steeredRecoveryEvents = [
+    ...recoveryEvents,
+    { event: 'user_start', turn_id: 'separate-turn', timestamp: 1010 },
+    { event: 'model_recovery', turn_id: 'separate-turn', timestamp: 1011, model_recovery: interruptedRecovery },
+  ];
+  const steeredRecovery = projectDeepSeekConversation({
+    chatItems: steeredRecoveryItems,
+    timelineEvents: steeredRecoveryEvents,
+    language: 'en',
+  }).turns;
+  assert.match(steeredRecovery[2].userError.message, /3\/20/);
+  assert.ok(!steeredRecovery[0].userError && !steeredRecovery[1].userError);
+  assert.deepEqual(steeredRecovery.map(turn => turn.presentation.map(item => item.legacyItem.id)), [
+    [103, 104], [107, 112], [], [111],
+  ]);
+
+  const busyAfterSteer = projectDeepSeekConversation({
+    chatItems: steeredRecoveryItems,
+    timelineEvents: steeredRecoveryEvents,
+    busy: true,
+    language: 'en',
+  }).turns;
+  assert.match(busyAfterSteer[0].userError.message, /3\/20/);
+  assert.equal(busyAfterSteer[3].status, 'running');
+  assert.deepEqual(busyAfterSteer.map(turn => turn.presentation.map(item => item.legacyItem.id)), [
+    [103, 104], [107, 112], [], [111],
+  ]);
+
+  const trailingSteerWithCard = projectDeepSeekConversation({
+    chatItems: steeredRecoveryItems.slice(0, -2),
+    timelineEvents: recoveryEvents,
+    busy: true,
+    language: 'en',
+  }).turns;
+  assert.match(trailingSteerWithCard[0].userError.message, /3\/20/);
+  assert.equal(trailingSteerWithCard[2].status, 'running');
+  assert.deepEqual(trailingSteerWithCard.map(turn => turn.presentation.map(item => item.legacyItem.id)), [
+    [103, 104], [107, 112], [],
+  ]);
+
   assert.equal(externalMarkdownUrl('http://localhost:8080/'), 'http://localhost:8080/');
   assert.equal(externalMarkdownUrl('https://example.com/demo'), 'https://example.com/demo');
   assert.equal(externalMarkdownUrl('javascript:alert(1)'), '');

@@ -10,6 +10,58 @@ use super::*;
 use crate::features::assistant::engine_pool::{EnginePool, stamp_steer_generation};
 use deepseek_tui::session_manager::SavedSession;
 
+type RecoveryReceipt = deepseek_tui::core::events::RecoveryReceipt;
+type ChildRecoveryReceipts = std::collections::HashMap<String, RecoveryReceipt>;
+
+struct ChildRecoveryObservations<F: FnMut(&RecoveryReceipt)> {
+    pending: ChildRecoveryReceipts,
+    publish_stopped: F,
+}
+
+impl<F: FnMut(&RecoveryReceipt)> Drop for ChildRecoveryObservations<F> {
+    fn drop(&mut self) {
+        // Reclaim can abort the forwarder without closing the event stream
+        // normally. End its waiting notices without claiming the workers exited.
+        for (_, mut receipt) in self.pending.drain() {
+            receipt.state = "stopped".into();
+            receipt.next_retry_at_ms = None;
+            (self.publish_stopped)(&receipt);
+        }
+    }
+}
+
+fn finish_child_recovery(
+    observations: &mut ChildRecoveryReceipts,
+    agent_id: &str,
+    status: deepseek_tui::tools::subagent::AgentWorkerStatus,
+) -> Option<RecoveryReceipt> {
+    use deepseek_tui::tools::subagent::AgentWorkerStatus as Status;
+    if !status.is_terminal() {
+        return None;
+    }
+    let mut receipt = observations.remove(agent_id)?;
+    receipt.state = match status {
+        Status::Completed => "recovered",
+        Status::Cancelled => "cancelled",
+        _ => "stopped",
+    }
+    .into();
+    receipt.next_retry_at_ms = None;
+    Some(receipt)
+}
+
+fn publish_model_recovery(
+    app: &tauri::AppHandle,
+    store: &SessionStore,
+    session_id: &str,
+    receipt: &RecoveryReceipt,
+) {
+    crate::features::assistant::timing::record_model_recovery(store, session_id, receipt);
+    let payload = json!({ "session_id": session_id, "error": "Rate limit exceeded: model recovery state changed", "model_recovery": receipt });
+    let _ = app.emit("chat:transient_error", payload.clone());
+    crate::features::remote_control::forward_app_event(app, "chat:transient_error", payload);
+}
+
 /// Own persistence and notification on the blocking worker, rather than on
 /// the cancellable forwarder awaiting it. Reclaim can retire queued saves;
 /// once admitted, a save always publishes its exact durable revision before
@@ -380,6 +432,10 @@ pub(crate) fn spawn_event_forwarder(
             .try_state::<EnginePool>()
             .map(|pool| pool.inner().clone());
         let mut current_turn_id: Option<String> = None;
+        let mut child_recovery_observations = ChildRecoveryObservations {
+            pending: ChildRecoveryReceipts::new(),
+            publish_stopped: |receipt| publish_model_recovery(&app, &store, &session_id, receipt),
+        };
         let mut startup_first_output_recorded = false;
         // Dedupe memory for MCP boot receipts: the engine re-reports on every
         // real turn, so only failure-set changes are persisted (see
@@ -993,6 +1049,21 @@ pub(crate) fn spawn_event_forwarder(
                     activity,
                     ..
                 } if owner_session_id == session_id => {
+                    if let Some(receipt) = finish_child_recovery(
+                        &mut child_recovery_observations.pending,
+                        &id,
+                        activity.worker_status,
+                    ) {
+                        publish_model_recovery(&app, &store, &session_id, &receipt);
+                        crate::features::assistant::timing::record_agent_recovery_terminal(
+                            &store,
+                            &session_id,
+                            &id,
+                            deepseek_tui::tools::subagent::agent_worker_status_name(
+                                activity.worker_status,
+                            ),
+                        );
+                    }
                     let payload = json!({
                         "session_id": session_id,
                         "agent_id": id,
@@ -1024,6 +1095,28 @@ pub(crate) fn spawn_event_forwarder(
                     // 审计是应用账本：绑了项目目录的原生代码会话写会话私有目录，
                     // 不污染用户项目；其余会话账本根与执行根相同，行为不变。
                     let ws = bridge.audit_workspace(&session_id, &execution_workspace);
+                    let terminal_status = match &message {
+                        MM::Completed { .. } => Some(AgentWorkerStatus::Completed),
+                        MM::Failed { .. } => Some(AgentWorkerStatus::Failed),
+                        MM::Interrupted { .. } => Some(AgentWorkerStatus::Interrupted),
+                        MM::Cancelled { .. } => Some(AgentWorkerStatus::Cancelled),
+                        _ => None,
+                    };
+                    if let Some(status) = terminal_status {
+                        if let Some(receipt) = finish_child_recovery(
+                            &mut child_recovery_observations.pending,
+                            message.agent_id(),
+                            status,
+                        ) {
+                            publish_model_recovery(&app, &store, &session_id, &receipt);
+                            crate::features::assistant::timing::record_agent_recovery_terminal(
+                                &store,
+                                &session_id,
+                                message.agent_id(),
+                                deepseek_tui::tools::subagent::agent_worker_status_name(status),
+                            );
+                        }
+                    }
                     match message {
                         MM::Started { agent_id, .. } => {
                             if let Some(turn_id) = current_turn_id.as_deref() {
@@ -1889,23 +1982,27 @@ pub(crate) fn spawn_event_forwarder(
                     );
                 }
                 Event::ModelRecovery { receipt } => {
-                    // Bounded model rate-limit recovery (CodeWhale#141): the
-                    // engine retries the throttled request itself and reports
-                    // each autonomous recovery step. The turn stays alive and
-                    // the terminal events keep flowing, so this only surfaces
-                    // as an operational log line here, mirroring the engine's
-                    // parity face field-for-field (its Status message drops
-                    // the identity fields too); a dedicated UI surface that
-                    // also carries agent_id/turn_id would be a follow-up
-                    // product decision.
-                    log::info!(
-                        "[pinvou3][chat] model recovery sid={}: {} attempt {}/{} next_retry_at_ms={:?}",
-                        session_id,
-                        receipt.state,
-                        receipt.attempt,
-                        receipt.max_attempts,
-                        receipt.next_retry_at_ms
-                    );
+                    if receipt
+                        .turn_id
+                        .as_deref()
+                        .is_some_and(|turn_id| current_turn_id.as_deref() != Some(turn_id))
+                    {
+                        continue;
+                    }
+                    if let Some(agent_id) = &receipt.agent_id {
+                        if receipt.state == "waiting" {
+                            child_recovery_observations
+                                .pending
+                                .insert(agent_id.clone(), receipt.clone());
+                        } else if child_recovery_observations
+                            .pending
+                            .get(agent_id)
+                            .is_some_and(|pending| pending.operation_id == receipt.operation_id)
+                        {
+                            child_recovery_observations.pending.remove(agent_id);
+                        }
+                    }
+                    publish_model_recovery(&app, &store, &session_id, &receipt);
                 }
                 Event::Status { message } => {
                     log::debug!(
@@ -2013,8 +2110,103 @@ fn should_spawn_memory_review(enabled: bool, session_id: &str, capture_present: 
 }
 
 #[cfg(test)]
+#[path = "forwarder_native_tests.rs"]
+mod native_tests;
+
+#[cfg(test)]
 mod tests {
     use super::{memory_review_in_scope, should_spawn_memory_review};
+
+    #[test]
+    fn model_recovery_child_terminal_closes_only_that_live_observation() {
+        use deepseek_tui::tools::subagent::AgentWorkerStatus as Status;
+        let mut observations = super::ChildRecoveryReceipts::new();
+        let receipt = super::RecoveryReceipt {
+            agent_id: Some("child-a".into()),
+            operation_id: Some("operation-a".into()),
+            turn_id: None,
+            attempt: 2,
+            max_attempts: 20,
+            next_retry_at_ms: Some(1900000000000),
+            state: "waiting".into(),
+        };
+        observations.insert("child-a".into(), receipt.clone());
+        let mut second = receipt;
+        second.agent_id = Some("child-b".into());
+        observations.insert("child-b".into(), second);
+        assert!(
+            super::finish_child_recovery(&mut observations, "child-a", Status::Running).is_none()
+        );
+        let terminal =
+            super::finish_child_recovery(&mut observations, "child-a", Status::Cancelled).unwrap();
+        assert_eq!(terminal.state, "cancelled");
+        assert_eq!(terminal.operation_id.as_deref(), Some("operation-a"));
+        assert_eq!(terminal.attempt, 2);
+        assert!(terminal.next_retry_at_ms.is_none());
+        assert!(observations.contains_key("child-b"));
+        assert!(
+            super::finish_child_recovery(&mut observations, "child-a", Status::Completed).is_none()
+        );
+        let stopped = super::finish_child_recovery(&mut observations, "child-b", Status::Failed)
+            .expect("failed child must close its live recovery observation");
+        assert_eq!(stopped.state, "stopped");
+        assert!(stopped.next_retry_at_ms.is_none());
+        assert!(observations.is_empty());
+    }
+
+    #[tokio::test]
+    async fn model_recovery_forwarder_abort_settles_only_waiting_children() {
+        use deepseek_tui::tools::subagent::AgentWorkerStatus as Status;
+
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let (stopped_tx, mut stopped_rx) = tokio::sync::mpsc::unbounded_channel();
+        let observer = tokio::spawn(async move {
+            let mut observations = super::ChildRecoveryObservations {
+                pending: super::ChildRecoveryReceipts::new(),
+                publish_stopped: |receipt: &super::RecoveryReceipt| {
+                    let _ = stopped_tx.send(receipt.clone());
+                },
+            };
+            let waiting = super::RecoveryReceipt {
+                agent_id: Some("waiting-child".into()),
+                operation_id: Some("waiting-operation".into()),
+                turn_id: None,
+                attempt: 3,
+                max_attempts: 20,
+                next_retry_at_ms: Some(1900000000000),
+                state: "waiting".into(),
+            };
+            let mut completed = waiting.clone();
+            completed.agent_id = Some("completed-child".into());
+            completed.operation_id = Some("completed-operation".into());
+            observations.pending.insert("waiting-child".into(), waiting);
+            observations
+                .pending
+                .insert("completed-child".into(), completed);
+            assert!(
+                super::finish_child_recovery(
+                    &mut observations.pending,
+                    "completed-child",
+                    Status::Completed,
+                )
+                .is_some()
+            );
+            let _ = ready_tx.send(());
+            std::future::pending::<()>().await;
+        });
+
+        ready_rx.await.unwrap();
+        observer.abort();
+        assert!(observer.await.unwrap_err().is_cancelled());
+        let stopped = stopped_rx.try_recv().unwrap();
+        assert_eq!(stopped.agent_id.as_deref(), Some("waiting-child"));
+        assert_eq!(stopped.operation_id.as_deref(), Some("waiting-operation"));
+        assert_eq!(stopped.state, "stopped");
+        assert_eq!(stopped.attempt, 3);
+        assert_eq!(stopped.max_attempts, 20);
+        assert!(stopped.next_retry_at_ms.is_none());
+        assert!(stopped_rx.try_recv().is_err());
+    }
 
     /// Round-15 MAJOR-4: aux sessions are out of scope for the global memory
     /// review; every other session class keeps the existing behavior.

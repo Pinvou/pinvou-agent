@@ -27,11 +27,9 @@ use crate::platform::paths;
 
 use super::scheduled::ChatEngineState;
 use super::transcript::{looks_like_truncating_overwrite, transcript_revision};
-use super::validators::{generate_session_id, persisted_system_prompt, validate_session_id};
-// Only the benchmark-gated helper below consults the record path, so the
-// import must share its cfg to stay unused-warning-clean in plain builds.
-#[cfg(any(feature = "benchmark-hooks", test))]
-use super::validators::chat_session_file;
+use super::validators::{
+    chat_session_file, generate_session_id, persisted_system_prompt, validate_session_id,
+};
 use super::{
     CodeSessionPredicate, ExecutionRootResolver, SessionDeletedHook, SessionKind,
     SessionPurgedHook, SessionRoots, SessionStore, session_roots_for,
@@ -1511,7 +1509,6 @@ impl SessionStore {
     /// (round-37 review doc fix). The plain
     /// `exists()` probe folds a permission fault or EIO into "absent", which
     /// would sweep a live session's directory under its surviving record.
-    #[cfg(any(feature = "benchmark-hooks", test))]
     pub(crate) fn chat_session_record_present(&self, id: &str) -> Option<bool> {
         let path = validate_session_id(id)
             .ok()

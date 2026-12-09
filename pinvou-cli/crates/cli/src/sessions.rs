@@ -1039,10 +1039,12 @@ fn render_markdown(id: &str, value: &serde_json::Value) -> String {
 /// Event whitelist from `timing::parse_timeline_line` (base events plus the
 /// benchmark observation events the CLI build enables).
 fn is_timeline_event(value: &serde_json::Value) -> bool {
-    const EVENTS: [&str; 12] = [
+    const EVENTS: [&str; 14] = [
         "user_start",
         "assistant_done",
         "context_snapshot",
+        "model_recovery",
+        "model_recovery_terminal",
         "engine_turn_started",
         "first_message_delta",
         "first_tool_call_started",

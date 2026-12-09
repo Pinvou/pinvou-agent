@@ -649,23 +649,35 @@ fn sessions_timeline_reads_timing_events_and_tolerates_missing_file() {
             "{{\"event\":\"user_start\",\"session_id\":\"{id}\",\"turn_id\":\"t2\",\"timestamp\":2000,\"ts\":\"t2-start\"}}\n\
              {{\"event\":\"assistant_done\",\"session_id\":\"{id}\",\"turn_id\":\"t2\",\"timestamp\":3000,\"ts\":\"t2-done\",\"status\":\"ok\"}}\n\
              {{\"event\":\"user_start\",\"session_id\":\"{id}\",\"turn_id\":\"t1\",\"timestamp\":1000,\"ts\":\"t1-start\"}}\n\
+             {{\"event\":\"model_recovery\",\"session_id\":\"{id}\",\"turn_id\":\"t2\",\"timestamp\":2400,\"ts\":\"1970-01-01T00:00:02.400Z\",\"model_recovery\":{{\"state\":\"waiting\",\"attempt\":2,\"max_attempts\":20,\"operation_id\":\"fixture-operation\",\"turn_id\":\"fixture-turn\",\"next_retry_at_ms\":4800}}}}\n\
+             {{\"event\":\"model_recovery_terminal\",\"session_id\":\"{id}\",\"turn_id\":\"agent:worker\",\"timestamp\":2500,\"ts\":\"1970-01-01T00:00:02.500Z\",\"agent_id\":\"worker\",\"status\":\"cancelled\"}}\n\
+             {{\"event\":\"future_event\",\"session_id\":\"{id}\",\"turn_id\":\"t2\",\"timestamp\":2700,\"ts\":\"1970-01-01T00:00:02.700Z\"}}\n\
              not-json-at-all\n"
         ),
     )
     .unwrap();
 
-    // Events come back ascending by timestamp; the corrupt line is skipped.
+    // Known events come back ascending, while malformed and unknown records are skipped.
     let value = run_json(&["pinvou", "sessions", "timeline", &id]);
     let events = value["events"].as_array().unwrap();
-    assert_eq!(events.len(), 3);
+    assert_eq!(events.len(), 5);
     assert_eq!(events[0]["turn_id"], "t1");
-    assert_eq!(events[2]["event"], "assistant_done");
-    assert_eq!(events[2]["status"], "ok");
+    assert_eq!(events[2]["event"], "model_recovery");
+    assert_eq!(events[2]["model_recovery"]["attempt"], 2);
+    assert_eq!(
+        events[2]["model_recovery"]["operation_id"],
+        "fixture-operation"
+    );
+    assert_eq!(events[3]["event"], "model_recovery_terminal");
+    assert_eq!(events[3]["agent_id"], "worker");
+    assert_eq!(events[4]["event"], "assistant_done");
+    assert_eq!(events[4]["status"], "ok");
 
     let outcome = run(&["pinvou", "sessions", "timeline", &id]).expect("human timeline");
     let lines: Vec<&str> = outcome.stdout.lines().collect();
-    assert_eq!(lines.len(), 3);
+    assert_eq!(lines.len(), 5);
     assert!(lines[0].contains("t1-start"));
+    assert!(lines[3].contains("model_recovery_terminal"));
 }
 
 /// The sidecar layer's `set_pinned` / `set_hidden` USED to return `()`:
@@ -1613,8 +1625,8 @@ fn timeline_event_whitelist_equals_the_foundation_set() {
     const FOUNDATION_TIMING_RS: &str =
         include_str!("../../../../pinvou3-app/src-tauri/src/features/assistant/timing.rs");
 
-    let cli_list = quoted_region(CLI_SESSIONS_RS, "const EVENTS: [&str; 12] = [", "];")
-        .expect("CLI EVENTS table shape");
+    let cli_list =
+        quoted_region(CLI_SESSIONS_RS, "const EVENTS:", "];").expect("CLI EVENTS table shape");
     let cli_events: BTreeSet<&str> = string_literals(cli_list);
 
     // The foundation admits base events plus (under the CLI's enabled
@@ -1622,7 +1634,7 @@ fn timeline_event_whitelist_equals_the_foundation_set() {
     // lists are scanned and unioned.
     let mut foundation_events: BTreeSet<&str> = BTreeSet::new();
     for marker in [
-        "let is_base_event = matches!(event,",
+        "let is_base_event = matches!(",
         "let is_observation_event = matches!(",
     ] {
         let region = matches_region(FOUNDATION_TIMING_RS, marker)

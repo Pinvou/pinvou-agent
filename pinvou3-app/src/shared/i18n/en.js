@@ -1314,3 +1314,14 @@ Object.assign(dictEn.uiAcpProviders, {
   fetchModels:'Fetch models', fetchingModels:'Fetching models…',
   fetchUnavailable:'This build cannot fetch model lists yet',
 });
+
+Object.assign(dictEn.uiChat, {
+  modelRecoveryWaiting: 'Model service rate limited, {attempt}/{max} attempts. Next attempt: {time}. Use Stop to cancel waiting.',
+  modelRecoveryChildWaiting: 'Model service rate limited, {attempt}/{max} attempts. Next attempt: {time}. Waiting for recovery.',
+  modelRecoveryInterrupted: 'Automatic rate-limit recovery ended after {attempt}/{max} attempts. Reported retry time is {time}.',
+  modelRecoveryUnknownTime: 'unknown',
+});
+
+Object.assign(dictEn.uiChat, { modelRecoveryAgent: 'Subtask {agent}: ' });
+
+Object.assign(dictEn.uiChat, { modelRecoveryChildStopped: 'Rate-limit waiting ended.', modelRecoveryCancelled: 'Rate-limit waiting cancelled.', modelRecoveryStopped: 'Rate-limit waiting ended. See this turn’s result.' });

@@ -1321,3 +1321,14 @@ Object.assign(dictJa.uiAcpProviders, {
   fetchModels:'モデル一覧を取得', fetchingModels:'モデル一覧を取得中…',
   fetchUnavailable:'このバージョンではまだモデル一覧を取得できません',
 });
+
+Object.assign(dictJa.uiChat, {
+  modelRecoveryWaiting: 'モデルサービスのレート制限です（{attempt}/{max} 回）。次の試行：{time}。「停止」で待機を取り消せます。',
+  modelRecoveryChildWaiting: 'モデルサービスのレート制限です（{attempt}/{max} 回）。次の試行：{time}。回復を待機しています。',
+  modelRecoveryInterrupted: 'レート制限からの自動復旧は終了しました（{attempt}/{max} 回試行）。通知された再試行時刻は {time} です。',
+  modelRecoveryUnknownTime: '不明',
+});
+
+Object.assign(dictJa.uiChat, { modelRecoveryAgent: 'サブタスク {agent}：' });
+
+Object.assign(dictJa.uiChat, { modelRecoveryChildStopped: 'レート制限の待機が終了しました。', modelRecoveryCancelled: 'レート制限の待機を取り消しました。', modelRecoveryStopped: 'レート制限の待機が終了しました。このターンの結果を確認してください。' });

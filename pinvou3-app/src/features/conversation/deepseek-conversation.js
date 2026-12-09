@@ -1,3 +1,4 @@
+import { recoveryNotice } from './model-recovery.js';
 import {
   countsAsFailedOperation,
   isOperationItemType,
@@ -162,7 +163,7 @@ export function timelineDisplayError(error, options = {}) {
  */
 export function pairDeepSeekTimeline(events = [], options = {}) {
   const ordered = [...events]
-    .filter(event => event && event.turn_id && ['user_start', 'assistant_done'].includes(event.event))
+    .filter(event => event && event.turn_id && ['user_start', 'assistant_done', 'model_recovery'].includes(event.event))
     .sort((left, right) => Number(left.timestamp || 0) - Number(right.timestamp || 0));
   const records = [];
   const byId = new Map();
@@ -184,6 +185,11 @@ export function pairDeepSeekTimeline(events = [], options = {}) {
       byId.set(id, record);
       records.push(record);
     }
+    if (event.event === 'model_recovery') {
+      const receipt = event.model_recovery;
+      if (receipt && !receipt.agent_id) record.modelRecovery = receipt;
+      continue;
+    }
     if (event.event === 'user_start') {
       record.startedAt = Number(event.timestamp || 0) || event.ts || null;
       if (Number.isSafeInteger(event.ui_turn_index)) record.turnIndex = event.ui_turn_index;
@@ -193,6 +199,14 @@ export function pairDeepSeekTimeline(events = [], options = {}) {
       record.status = normalizeTurnStatus(event.status, true);
       record.error = timelineDisplayError(event.error, options);
       record.userError = timelineUserError(event, options);
+      if (record.status === 'Interrupted' && record.modelRecovery?.state === 'interrupted' && record.userError) {
+        const message = recoveryNotice(record.modelRecovery, options.language);
+        record.userError = { ...record.userError, kind: 'rate_limit' };
+        if (message) {
+          record.userError.message = message;
+          record.userError.recoveryOperationId = record.modelRecovery.operation_id;
+        }
+      }
       record.usage = timelineUsage(event.usage);
     }
   }
@@ -260,10 +274,10 @@ function assignDeepSeekTimelines(userTurns, timelineEvents, busy, options) {
 // terminal arrives on the admitted turn's record — but visually the task
 // ended at the run's TAIL (the last steered continuation), and only the tail
 // should carry the badge (live feedback: stamping every turn before an
-// insertion point duplicated the terminal down the whole run). While busy
-// nothing has a terminal, so nothing moves and the run stays badge-less
-// except the active indicator on the trailing turn.
-function transferSteeredRunTerminals(turns) {
+// insertion point duplicated the terminal down the whole run). While busy,
+// a typed card on a settled head keeps its existing placement.
+function transferSteeredRunTerminals(turns, busy) {
+  const visibleRecoveryIds = new Map();
   let start = 0;
   while (start < turns.length) {
     let end = start;
@@ -274,25 +288,34 @@ function transferSteeredRunTerminals(turns) {
       const head = turns[start];
       const tail = turns[end];
       if (head.lifecycleKnown && head.completedAt) {
-        tail.status = head.status;
-        tail.error = head.error;
-        tail.userError = head.userError;
-        tail.startedAt = head.startedAt;
-        tail.completedAt = head.completedAt;
-        tail.usage = head.usage;
-        tail.lifecycleKnown = true;
-        for (let clear = start; clear < end; clear += 1) {
-          turns[clear].status = 'completed';
-          turns[clear].error = null;
-          turns[clear].userError = null;
-          turns[clear].completedAt = null;
-          turns[clear].usage = null;
-          turns[clear].lifecycleKnown = false;
+        const recoveryId = head.userError?.recoveryOperationId;
+        if (recoveryId) {
+          for (let index = start; index <= end; index += 1) {
+            visibleRecoveryIds.set(turns[index], recoveryId);
+          }
+        }
+        if (!busy) {
+          tail.status = head.status;
+          tail.error = head.error;
+          tail.userError = head.userError;
+          tail.startedAt = head.startedAt;
+          tail.completedAt = head.completedAt;
+          tail.usage = head.usage;
+          tail.lifecycleKnown = true;
+          for (let clear = start; clear < end; clear += 1) {
+            turns[clear].status = 'completed';
+            turns[clear].error = null;
+            turns[clear].userError = null;
+            turns[clear].completedAt = null;
+            turns[clear].usage = null;
+            turns[clear].lifecycleKnown = false;
+          }
         }
       }
     }
     start = end + 1;
   }
+  return visibleRecoveryIds;
 }
 
 /**
@@ -384,7 +407,6 @@ export function projectDeepSeekConversation({
   }
 
   for (const turn of turns) {
-    turn.presentation = presentConversationItems(turn.items);
     const operations = turn.items.filter(item => isOperationItemType(item.type));
     turn.operationCount = operations.length;
     turn.failedOperationCount = operations.filter(countsAsFailedOperation).length;
@@ -401,7 +423,7 @@ export function projectDeepSeekConversation({
   }
 
   assignDeepSeekTimelines(userTurns, timelineEvents, busy, { language, modelServiceState });
-  if (!busy) transferSteeredRunTerminals(turns);
+  const steeredRunRecoveryIds = transferSteeredRunTerminals(turns, busy);
 
   const activeTurn = turns[turns.length - 1];
   if (activeTurn && busy) {
@@ -423,6 +445,21 @@ export function projectDeepSeekConversation({
       used: Number(tokens.input || 0),
       size: Number(tokens.max || 0),
     };
+  }
+
+  for (const turn of turns) {
+    // A typed terminal card replaces its engine turn's foreground notice.
+    // A later turn can reuse the same operation ID.
+    const renderedRecoveryId = turn.userError?.recoveryOperationId ?? steeredRunRecoveryIds.get(turn);
+    const visibleItems = renderedRecoveryId
+      ? turn.items.filter(item => {
+        const receipt = item.legacyItem?.modelRecovery;
+        return receipt?.state !== 'interrupted'
+          || receipt.agent_id
+          || receipt.operation_id !== renderedRecoveryId;
+      })
+      : turn.items;
+    turn.presentation = presentConversationItems(visibleItems);
   }
 
   return {
