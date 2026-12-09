@@ -11,7 +11,7 @@ import {
   sessionTitlePresentation,
 } from '../attachments/attachment-message.js';
 import { formatDateGroupLabel, formatSessionDate, localDateKey } from '../../shared/date-utils.js';
-import { runSessionBatch, sessionRoute } from '../../shared/session-management.js';
+import { sessionRoute } from '../../shared/session-management.js';
 import { compareSessionsByRecentUpdate, filterSessionsByTab, groupSessionsByLocalDate, sessionListComparator } from '../../shared/session-list-pipeline.js';
 import { isDefaultChatTitle } from '../../shared/i18n.js';
 
@@ -138,9 +138,9 @@ export const SearchView = ({ theme, history, t, language, archived = EMPTY_ARCHI
   });
   const toggleSelectAll = () => setSelectedIds(allVisibleSelected ? new Set() : new Set(visibleIds));
   const switchPanel = (toArchived) => { setShowArchived(toArchived); exitBatch(); };
-  const runBatchArchive = () => { if (onArchiveMany) { onArchiveMany([...selectedIds], runSessionBatch); } exitBatch(); };
-  const runBatchDelete = () => { if (onDeleteMany) { onDeleteMany([...selectedIds], runSessionBatch); } exitBatch(); };
-  const runBatchRestore = () => { if (onRestoreMany) { onRestoreMany([...selectedIds], runSessionBatch); } exitBatch(); };
+  const runBatchArchive = () => { if (onArchiveMany) { onArchiveMany([...selectedIds]); } exitBatch(); };
+  const runBatchDelete = () => { if (onDeleteMany) { onDeleteMany([...selectedIds]); } exitBatch(); };
+  const runBatchRestore = () => { if (onRestoreMany) { onRestoreMany([...selectedIds]); } exitBatch(); };
 
   const handlePickDate = (key) => {
     setSelectedDate(key);
