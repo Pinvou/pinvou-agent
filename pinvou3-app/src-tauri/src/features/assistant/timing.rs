@@ -434,16 +434,6 @@ pub(crate) fn has_extra_queued_turns(session_id: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Capture the timing owner before asynchronous preparation or delivery.
-pub(crate) fn current_turn_id(session_id: &str) -> Option<String> {
-    active_turns()
-        .lock()
-        .ok()?
-        .get(session_id)?
-        .back()
-        .map(|turn| turn.turn_id.clone())
-}
-
 /// 旧调用点(无 usage):落盘不带 usage 字段,reader API 反序列化为 None。
 /// 保留是为了不强迫所有调用点同步升级(按会话收口的调用方见
 /// `finish_turn_by_id` 的说明;发送失败分支一律走那一个)。

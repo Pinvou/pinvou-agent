@@ -270,7 +270,13 @@ function useComposerVoiceInput(adapter) {
       // writeback.
       throw createVoiceTaskSendError();
     }
-    if (typeof current.sendTask !== 'function' || taskSendInFlightRef.current) return;
+    // 同口径的兄弟分支：sendTask 缺面（该 surface 根本发不了任务）或上一次
+    // 发送仍在途（本次转写从未送达）时静默 return，会让链路按「任务已发送」
+    // 完成写回——与上方 gate-throw 修的是同一类假成功，同样必须把失败抛回
+    // 桥层（草稿保留在输入框，用户手动重发）。
+    if (typeof current.sendTask !== 'function' || taskSendInFlightRef.current) {
+      throw createVoiceTaskSendError();
+    }
     const accepted = await deliverVoiceTask(current, outgoing, context, taskSendInFlightRef);
     if (!accepted) {
       // When send's guard returns silently, the user still must see the failure: keep the
