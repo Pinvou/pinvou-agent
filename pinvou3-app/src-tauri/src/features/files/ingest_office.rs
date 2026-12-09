@@ -195,7 +195,8 @@ fn spreadsheet_text_from_bytes(
 
     // calamine 对 XLSX 公式 Range 按公式格极值做稠密物化（见
     // spreadsheet_structure::MAX_FORMULA_SPAN_CELLS），必须先按内容预扫跨度；
-    // XLS/ODS 是打开时预构建、网格有界，返回 None 即无需守卫。
+    // XLS/ODS 是打开时预构建、网格有界，守卫返回 NotApplicable 直接放行
+    // （见 FormulaSpanLimits 的适用性区分）。
     let formula_span_limits = super::spreadsheet_structure::xlsx_formula_span_limits(bytes);
 
     let cell = |c: &Data| -> String {
@@ -244,12 +245,15 @@ fn spreadsheet_text_from_bytes(
             out.push('\n');
         }
         out.push('\n');
-        // Fail-closed: an absent limit (guard could not run, or this
-        // sheet's entry was dropped by a read failure) must block formula
-        // extraction, not unlock it — `worksheet_formula` is the dense-
-        // materialization surface the span guard exists to gate.
+        // Fail-closed: an OOXML package whose limit is absent (guard could
+        // not run, or this sheet's entry was dropped by a read failure)
+        // must block formula extraction, not unlock it — `worksheet_formula`
+        // is the dense-materialization surface the span guard exists to
+        // gate. Non-OOXML bytes (XLS/ODS) are guard-exempt by design:
+        // calamine's formula ranges for those readers are prebuilt at open
+        // time and grid-bounded.
         if super::spreadsheet_structure::formula_extraction_allowed(
-            formula_span_limits.as_ref(),
+            &formula_span_limits,
             &name,
         ) {
             match wb.worksheet_formula(&name) {

@@ -113,27 +113,76 @@ pub(super) fn xlsx_structure_annotations(bytes: &[u8]) -> Result<Option<String>,
     Ok((!rendered.is_empty()).then_some(rendered))
 }
 
-/// 每表公式格跨度 `(rows, cols)`（按表名索引）。`None` 表示 bytes 不是
-/// OOXML 工作簿：calamine 对 XLS/ODS 的公式 Range 是打开时预构建、网格有界，
-/// 无需守卫。工作表路径解析完全镜像 calamine 自身逻辑（基目录取自根
-/// `_rels/.rels` 的 officeDocument Target），非 `xl/` 布局无法绕过守卫。
-pub(super) fn xlsx_formula_span_limits(bytes: &[u8]) -> Option<HashMap<String, (u64, u64)>> {
-    let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).ok()?;
+/// Formula-span guard applicability plus the per-sheet spans.
+///
+/// The split matters: calamine's auto-detection tries Xls → Xlsx → Xlsb →
+/// Ods, and only the Xlsx reader's `worksheet_formula` walks worksheet XML
+/// densely (the surface this guard exists to bound). Xls and Ods expose
+/// ranges that are prebuilt at open time and grid-bounded, so for those
+/// formats the guard is genuinely not applicable — treating them as
+/// "unknown span" would silently drop every formula annotation from every
+/// legitimately ingested `.xls`/`.ods` file.
+#[derive(Debug)]
+pub(super) enum FormulaSpanLimits {
+    /// The bytes cannot reach the Xlsx reader at all: not a zip container
+    /// (OLE2 `.xls`), or a zip with no resolvable root officeDocument (an
+    /// `.ods` package keeps its manifest under `META-INF/`). calamine's
+    /// `Xlsx::new` fails on exactly the same inputs (read_package_relationships
+    /// requires root `_rels/.rels` → officeDocument), so `worksheet_formula`
+    /// can only run on the bounded readers.
+    NotApplicable,
+    /// An OOXML package. `Some` carries the per-sheet spans; `None` means
+    /// the guard could not run at all (a >`MAX_XML_ENTRY_BYTES` entry, a
+    /// non-UTF-8 zip name, a mirror-strict relationship parse failure) and
+    /// every sheet must be treated as unknown-span.
+    Limits(Option<HashMap<String, (u64, u64)>>),
+}
+
+/// Per-sheet formula-cell span `(rows, cols)` (by sheet name) for an OOXML
+/// package. Worksheet path resolution fully mirrors calamine's own logic
+/// (base directory taken from the root `_rels/.rels` officeDocument
+/// Target), so a non-`xl/` layout cannot bypass the guard.
+pub(super) fn xlsx_formula_span_limits(bytes: &[u8]) -> FormulaSpanLimits {
+    let Ok(mut archive) = zip::ZipArchive::new(Cursor::new(bytes)) else {
+        return FormulaSpanLimits::NotApplicable;
+    };
     let mut paths = HashMap::with_capacity(archive.len());
     for path in archive.file_names() {
-        let path = path.ok()?;
+        // A name that cannot be mirrored on the lookup side may still be an
+        // OOXML package, so this fails closed rather than guessing ODS.
+        let Some(path) = path.ok() else {
+            return FormulaSpanLimits::Limits(None);
+        };
         paths.insert(
             path.replace('\\', "/").to_ascii_lowercase(),
             path.to_string(),
         );
     }
-    let (base, name) = workbook_location(&mut archive, &paths).ok()?;
-    let workbook = read_formula_zip_text(&mut archive, &paths, &format!("{base}{name}")).ok()??;
-    let relationships =
-        read_formula_zip_text(&mut archive, &paths, &format!("{base}_rels/{name}.rels")).ok()??;
-    let relationship_targets = parse_relationship_targets(&relationships).ok()?;
+    let Ok((base, name)) = workbook_location(&mut archive, &paths) else {
+        // No root officeDocument: `Xlsx::new` fails the same way, leaving
+        // only the bounded readers in calamine's detection chain.
+        return FormulaSpanLimits::NotApplicable;
+    };
+    let Some(workbook) =
+        read_formula_zip_text(&mut archive, &paths, &format!("{base}{name}")).ok().flatten()
+    else {
+        return FormulaSpanLimits::Limits(None);
+    };
+    let Some(relationships) =
+        read_formula_zip_text(&mut archive, &paths, &format!("{base}_rels/{name}.rels"))
+            .ok()
+            .flatten()
+    else {
+        return FormulaSpanLimits::Limits(None);
+    };
+    let Ok(relationship_targets) = parse_relationship_targets(&relationships) else {
+        return FormulaSpanLimits::Limits(None);
+    };
+    let Ok(sheets) = parse_sheets(&workbook) else {
+        return FormulaSpanLimits::Limits(None);
+    };
     let mut limits = HashMap::new();
-    for (sheet_name, relationship_id) in parse_sheets(&workbook).ok()? {
+    for (sheet_name, relationship_id) in sheets {
         let Some(target) = relationship_targets.get(&relationship_id) else {
             continue;
         };
@@ -145,27 +194,41 @@ pub(super) fn xlsx_formula_span_limits(bytes: &[u8]) -> Option<HashMap<String, (
         let Ok(Some(xml)) = read_formula_zip_text(&mut archive, &paths, &path) else {
             continue;
         };
-        let (rows, cols) = formula_cell_span(&xml);
+        // Duplicate `<sheet name="X">` declarations: calamine resolves names
+        // with a first-match find, so the first workbook entry owns the
+        // name — record only it (insert-if-absent).
+        if limits.contains_key(&sheet_name) {
+            continue;
+        }
+        // A span that cannot be computed stays absent: the sheet is then
+        // unknown-span and blocked, never unlocked.
+        let Some((rows, cols)) = formula_cell_span(&xml) else {
+            continue;
+        };
         limits.insert(sheet_name, (rows, cols));
     }
-    Some(limits)
+    FormulaSpanLimits::Limits(Some(limits))
 }
 
 /// Whether `worksheet_formula` may run for `sheet_name`. Fail-closed by
-/// design: the guard exists to keep calamine's formula Range from
-/// dense-materializing attacker-shaped coordinates, so a sheet whose span
-/// could not be computed (a >`MAX_XML_ENTRY_BYTES` entry, a non-UTF-8 zip
-/// name, a mirror-strict relationship attribute — all drop the entry or the
-/// whole map above) must be treated as over-limit, never as unlimited.
-/// Values are still extracted; only the formula annotations degrade.
+/// design for OOXML packages: the guard exists to keep calamine's formula
+/// Range from dense-materializing attacker-shaped coordinates, so a sheet
+/// whose span could not be computed must be treated as over-limit, never as
+/// unlimited. Values are still extracted; only the formula annotations
+/// degrade. Non-OOXML bytes (`NotApplicable`) are always allowed — the
+/// formats they denote carry prebuilt bounded ranges.
 pub(super) fn formula_extraction_allowed(
-    limits: Option<&HashMap<String, (u64, u64)>>,
+    limits: &FormulaSpanLimits,
     sheet_name: &str,
 ) -> bool {
-    match limits.and_then(|limits| limits.get(sheet_name)) {
-        Some(&(rows, cols)) => rows.saturating_mul(cols) <= MAX_FORMULA_SPAN_CELLS,
-        // Both "the guard could not run" and "this sheet's span is unknown".
-        None => false,
+    match limits {
+        FormulaSpanLimits::NotApplicable => true,
+        FormulaSpanLimits::Limits(None) => false,
+        FormulaSpanLimits::Limits(Some(limits)) => match limits.get(sheet_name) {
+            Some(&(rows, cols)) => rows.saturating_mul(cols) <= MAX_FORMULA_SPAN_CELLS,
+            // The guard ran but this sheet's span is unknown.
+            None => false,
+        },
     }
 }
 
@@ -279,9 +342,18 @@ fn office_document_target(element: &BytesStart<'_>) -> Result<Option<String>, St
 /// 工作表内公式格的跨度 `(rows, cols)`，取自带 `r` 属性且含 `<f>` 子元素的
 /// 单元格极值。无 `r` 属性的单元格在 calamine 中按顺序递推定位，跨度受 XML
 /// 条目体积约束，无需纳入守卫。
-fn formula_cell_span(xml: &str) -> (u64, u64) {
+/// `None` = the span could not be computed (the XML does not parse): the
+/// sheet stays unknown-span and blocked. The reader mirrors calamine's own
+/// `xml_reader` config (`check_end_names = false`) so the guard walks the
+/// same document the reader walks — with end-tag checking left on, a
+/// mismatched end tag placed before distant formula cells would abort the
+/// guard's walk early with a tiny partial span while the reader continued
+/// to the attacker-shaped cells.
+fn formula_cell_span(xml: &str) -> Option<(u64, u64)> {
     let mut reader = Reader::from_str(xml);
-    reader.config_mut().trim_text(true);
+    let config = reader.config_mut();
+    config.trim_text(true);
+    config.check_end_names = false;
     let mut max_row = 0u64;
     let mut max_col = 0u64;
     let mut current_cell: Option<(u64, u64)> = None;
@@ -307,11 +379,14 @@ fn formula_cell_span(xml: &str) -> (u64, u64) {
                 current_cell = None;
             }
             Ok(Event::Eof) => break,
-            Err(_) => break,
+            // Parse failure = unknown span, not a partial span: returning
+            // the rows counted so far would unlock a sheet whose real
+            // extent the guard never saw.
+            Err(_) => return None,
             _ => {}
         }
     }
-    (max_row.saturating_add(1), max_col.saturating_add(1))
+    Some((max_row.saturating_add(1), max_col.saturating_add(1)))
 }
 
 /// A1 风格引用 → 零基 `(row, col)`；畸形输入返回 `None`。
@@ -641,6 +716,16 @@ pub(super) fn synthetic_xlsx_fixture() -> Vec<u8> {
     bytes.into_inner()
 }
 
+/// Test-side extractor: the Limits(Some(map)) arm of the guard, panicking on
+/// anything else so fixture intent stays loud.
+#[cfg(test)]
+fn xlsx_formula_span_map(bytes: &[u8]) -> HashMap<String, (u64, u64)> {
+    match xlsx_formula_span_limits(bytes) {
+        FormulaSpanLimits::Limits(Some(map)) => map,
+        other => panic!("expected per-sheet limits, got {other:?}"),
+    }
+}
+
 #[cfg(test)]
 fn xlsx_fixture(files: &[(&str, &str)]) -> Vec<u8> {
     use std::io::Write;
@@ -782,7 +867,7 @@ mod tests {
 
     #[test]
     fn formula_span_limits_track_formula_cells_only() {
-        let limits = xlsx_formula_span_limits(&synthetic_xlsx_fixture()).unwrap();
+        let limits = xlsx_formula_span_map(&synthetic_xlsx_fixture());
         // 只有 D3/D4 带公式；值格 A1/C2 不参与张成。
         assert_eq!(limits.get("Map"), Some(&(4, 4)));
     }
@@ -792,7 +877,7 @@ mod tests {
         use calamine::Reader;
 
         let bytes = folded_formula_fixture();
-        let limits = xlsx_formula_span_limits(&bytes).unwrap();
+        let limits = xlsx_formula_span_map(&bytes);
         let mut workbook = calamine::open_workbook_auto_from_rs(Cursor::new(bytes)).unwrap();
         let name = workbook.sheet_names()[0].clone();
         assert_eq!(name, "Fold\nX");
@@ -842,7 +927,7 @@ mod tests {
                 .map(|(name, xml)| (name.as_str(), xml.as_str()))
                 .collect();
             let bytes = xlsx_fixture(&files);
-            let limits = xlsx_formula_span_limits(&bytes).unwrap();
+            let limits = xlsx_formula_span_map(&bytes);
             let mut workbook = calamine::open_workbook_auto_from_rs(Cursor::new(bytes)).unwrap();
             let name = workbook.sheet_names()[0].clone();
             let position = if layout == "duplicate" {
@@ -887,7 +972,7 @@ mod tests {
             .map(|(name, xml)| (name.as_str(), xml.as_str()))
             .collect();
         let bytes = xlsx_fixture(&files);
-        let limits = xlsx_formula_span_limits(&bytes).unwrap();
+        let limits = xlsx_formula_span_map(&bytes);
         let mut workbook = calamine::open_workbook_auto_from_rs(Cursor::new(bytes)).unwrap();
         let name = workbook.sheet_names()[0].clone();
         assert_eq!(limits.get(&name), Some(&(1, 1)));
@@ -940,7 +1025,7 @@ mod tests {
             .map(|(name, xml)| (name.as_str(), xml.as_str()))
             .collect();
         let bytes = xlsx_fixture(&files);
-        let limits = xlsx_formula_span_limits(&bytes).unwrap();
+        let limits = xlsx_formula_span_map(&bytes);
         let (rows, cols) = limits["Map"];
         assert!(rows.saturating_mul(cols) > MAX_FORMULA_SPAN_CELLS);
 
@@ -976,12 +1061,21 @@ mod tests {
 
     #[test]
     fn non_ooxml_bytes_have_no_formula_span_limits() {
-        assert!(xlsx_formula_span_limits(b"not a zip").is_none());
+        // "not a zip" bytes cannot reach calamine's Xlsx reader at all (OLE2/garbage
+// → bounded readers only), so the guard is not applicable, not blocking.
+assert!(matches!(
+    xlsx_formula_span_limits(b"not a zip"),
+    FormulaSpanLimits::NotApplicable
+));
+assert!(formula_extraction_allowed(
+    &xlsx_formula_span_limits(b"not a zip"),
+    "any sheet"
+));
     }
 
     #[test]
     fn distant_formula_cells_exceed_span_limit() {
-        let limits = xlsx_formula_span_limits(&distant_formula_fixture()).unwrap();
+        let limits = xlsx_formula_span_map(&distant_formula_fixture());
         let &(rows, cols) = limits.get("Map").expect("恶意 fixture 应解析出 Map");
         assert_eq!((rows, cols), (1_048_576, 16_384));
         assert!(rows.saturating_mul(cols) > MAX_FORMULA_SPAN_CELLS);
@@ -1025,7 +1119,7 @@ mod tests {
                 r#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="2"><c r="B2"><f>A1</f></c></row></sheetData></worksheet>"#,
             ),
         ]);
-        let limits = xlsx_formula_span_limits(&bytes).unwrap();
+        let limits = xlsx_formula_span_map(&bytes);
         assert_eq!(limits.get("Base"), Some(&(2, 2)));
         let mut workbook = calamine::open_workbook_auto_from_rs(Cursor::new(bytes)).unwrap();
         let formulas = calamine::Reader::worksheet_formula(&mut workbook, "Base").unwrap();
@@ -1127,13 +1221,14 @@ mod tests {
                 r#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="2"><c r="B2"><f>A1</f></c></row></sheetData></worksheet>"#,
             ),
         ]);
-        let limits = xlsx_formula_span_limits(&bytes).unwrap();
+        let limits = xlsx_formula_span_map(&bytes);
         assert_eq!(limits.get("Map"), Some(&(2, 2)));
     }
 
-    /// 提取判定必须 fail-closed：守卫整体失败（`None`）与单表跨度未知
-    ///（map 缺表名——超限条目、非 UTF-8 名、镜像严格属性都会走到这里）
-    /// 都要拦下 `worksheet_formula`，只有"算出了跨度且不超限"才放行。
+    /// 提取判定必须 fail-closed：OOXML 包的守卫整体失败（`Limits(None)`）
+    /// 与单表跨度未知（map 缺表名——超限条目、非 UTF-8 名、镜像严格属性
+    /// 都会走到这里）都要拦下 `worksheet_formula`，只有"算出了跨度且不超
+    /// 限"才放行；`NotApplicable`（非 OOXML 字节）例外放行。
     #[test]
     fn formula_extraction_is_fail_closed_on_unknown_spans() {
         let mut limits = HashMap::new();
@@ -1144,19 +1239,182 @@ mod tests {
         // more row is not.
         limits.insert("at_limit".to_string(), (256u64, 16_384u64));
         limits.insert("past_limit".to_string(), (257u64, 16_384u64));
-        let limits = Some(limits);
-        assert!(formula_extraction_allowed(limits.as_ref(), "ok"));
-        assert!(formula_extraction_allowed(limits.as_ref(), "at_limit"));
-        assert!(!formula_extraction_allowed(limits.as_ref(), "past_limit"));
-        assert!(!formula_extraction_allowed(limits.as_ref(), "huge"));
+        let limits = FormulaSpanLimits::Limits(Some(limits));
+        assert!(formula_extraction_allowed(&limits, "ok"));
+        assert!(formula_extraction_allowed(&limits, "at_limit"));
+        assert!(!formula_extraction_allowed(&limits, "past_limit"));
+        assert!(!formula_extraction_allowed(&limits, "huge"));
         // Sheet present but its span unknown → blocked, not unlocked.
+        assert!(!formula_extraction_allowed(&limits, "dropped_entry"));
+        // Whole-guard failure (>32 MiB entry, non-UTF-8 zip name,
+        // unparseable workbook XML) → blocked for every sheet.
         assert!(!formula_extraction_allowed(
-            limits.as_ref(),
-            "dropped_entry"
+            &FormulaSpanLimits::Limits(None),
+            "ok"
         ));
-        // Whole-guard failure (non-OOXML bytes, >32 MiB entry, non-UTF-8
-        // zip name) → blocked for every sheet.
-        assert!(!formula_extraction_allowed(None, "ok"));
+        // Non-OOXML bytes (OLE2 XLS, ODS package) are exempt: calamine's
+        // formula ranges for those readers are prebuilt and grid-bounded.
+        assert!(formula_extraction_allowed(
+            &FormulaSpanLimits::NotApplicable,
+            "ok"
+        ));
+    }
+
+    /// 适用性判定：非 zip 字节（OLE2 `.xls`）与含 `content.xml`、无根
+    /// officeDocument 的 zip（`.ods` 形态）都必须落到 `NotApplicable`，
+    /// 公式注释照常提取；而带合法根 `_rels/.rels` 的包即使 workbook 条目
+    /// 缺失/损坏也必须整包拦截。
+    #[test]
+    fn formula_guard_scope_matches_calamine_auto_detection() {
+        // OLE2 compound-file magic: calamine opens this through the Xls
+        // reader (prebuilt bounded ranges), never the dense Xlsx path.
+        let mut ole2 = vec![0xD0u8, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
+        ole2.extend(std::iter::repeat_n(0u8, 512 - ole2.len()));
+        assert!(matches!(
+            xlsx_formula_span_limits(&ole2),
+            FormulaSpanLimits::NotApplicable
+        ));
+
+        // ODS shape: a zip with `content.xml` and a mimetype entry but no
+        // root `_rels/.rels` — `Xlsx::new` fails on the missing root
+        // relationships, leaving the bounded Ods reader.
+        let ods = xlsx_fixture(&[("content.xml", "<office:document-content/>")]);
+        assert!(matches!(
+            xlsx_formula_span_limits(&ods),
+            FormulaSpanLimits::NotApplicable
+        ));
+
+        // OOXML shape with a missing workbook entry: root rels resolve, so
+        // the dense Xlsx path is reachable — whole-map failure blocks all.
+        let broken = xlsx_fixture(&[
+            ("[Content_Types].xml", TEST_CONTENT_TYPES),
+            (
+                "_rels/.rels",
+                r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#,
+            ),
+        ]);
+        assert!(matches!(
+            xlsx_formula_span_limits(&broken),
+            FormulaSpanLimits::Limits(None)
+        ));
+        assert!(!formula_extraction_allowed(
+            &xlsx_formula_span_limits(&broken),
+            "any sheet"
+        ));
+    }
+
+    /// 守卫读表必须镜像 calamine 的 `xml_reader` 配置（`check_end_names =
+    /// false`）：错配的结束标签不能让守卫提前中止、用残缺跨度放行远端
+    /// 公式格；无法解析的工作表 XML 一律视为未知跨度拦截。
+    #[test]
+    fn mismatched_end_tag_does_not_bypass_span_guard() {
+        // Huge-span sheet whose XML carries a mismatched end tag before the
+        // distant formula cells: the reader (calamine) tolerates it, so the
+        // guard must too — and must still see the distant cell.
+        let bytes = xlsx_fixture(&[
+            ("[Content_Types].xml", TEST_CONTENT_TYPES),
+            (
+                "_rels/.rels",
+                r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#,
+            ),
+            (
+                "xl/workbook.xml",
+                r#"<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Trap" sheetId="1" r:id="rId1"/></sheets></workbook>"#,
+            ),
+            (
+                "xl/_rels/workbook.xml.rels",
+                r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#,
+            ),
+            (
+                "xl/worksheets/sheet1.xml",
+                r#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData></sheetMismatch><row r="300"><c r="B300"><f>A1</f></c></row></sheetData></worksheet>"#,
+            ),
+        ]);
+        // The guard walks the same event stream the reader walks
+        // (check_end_names = false): the mismatched end tag shifts the open
+        // element stack, so the walk errors at the document end — after the
+        // distant cells were seen, exactly where calamine's own reader
+        // errors. The span is therefore unknown, not a tiny partial one:
+        // the entry is absent and the sheet is blocked.
+        let FormulaSpanLimits::Limits(Some(limits)) = xlsx_formula_span_limits(&bytes) else {
+            panic!("per-sheet map expected: only the Trap sheet's span is unknown");
+        };
+        assert!(!limits.contains_key("Trap"));
+        assert!(!formula_extraction_allowed(
+            &FormulaSpanLimits::Limits(Some(limits)),
+            "Trap"
+        ));
+    }
+
+    /// 截断的工作表 XML：quick-xml 对截断按 Eof 结束（非 Err），守卫记录
+    /// 的跨度恰好是前缀单元格的跨度。这不是绕过——读取器在同一前缀上同
+    /// 样停止，不存在"守卫少看而读取器多看"的材料化窗口；真正的攻击形
+    /// 态（错配结束标签把守卫提前打断）由 mismatched_end_tag 用例拦截。
+    #[test]
+    fn truncated_worksheet_xml_stays_on_the_reader_prefix() {
+        let bytes = xlsx_fixture(&[
+            ("[Content_Types].xml", TEST_CONTENT_TYPES),
+            (
+                "_rels/.rels",
+                r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#,
+            ),
+            (
+                "xl/workbook.xml",
+                r#"<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Cut" sheetId="1" r:id="rId1"/></sheets></workbook>"#,
+            ),
+            (
+                "xl/_rels/workbook.xml.rels",
+                r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#,
+            ),
+            (
+                "xl/worksheets/sheet1.xml",
+                r#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="2"><c r="B2"><f>A1"#,
+            ),
+        ]);
+        let limits = xlsx_formula_span_map(&bytes);
+        // The unterminated `<c>` never closes, so the truncated row counts
+        // on neither side: the span is empty for both the guard and the
+        // reader, which stops at the same incomplete row.
+        assert_eq!(limits.get("Cut"), Some(&(1, 1)));
+    }
+
+    /// 重复的 `<sheet name="X">` 声明：calamine 按首个匹配解析，守卫必须
+    /// 同样记录首个条目的跨度——后一条目的小跨度不能给前一条目的大跨度
+    /// 放行。
+    #[test]
+    fn duplicate_sheet_names_record_the_first_entry() {
+        let bytes = xlsx_fixture(&[
+            ("[Content_Types].xml", TEST_CONTENT_TYPES),
+            (
+                "_rels/.rels",
+                r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#,
+            ),
+            (
+                "xl/workbook.xml",
+                r#"<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Dup" sheetId="1" r:id="rId1"/><sheet name="Dup" sheetId="2" r:id="rId2"/></sheets></workbook>"#,
+            ),
+            (
+                "xl/_rels/workbook.xml.rels",
+                r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/huge.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/tiny.xml"/></Relationships>"#,
+            ),
+            (
+                "xl/worksheets/huge.xml",
+                r#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="5000000"><c r="B5000000"><f>A1</f></c></row></sheetData></worksheet>"#,
+            ),
+            (
+                "xl/worksheets/tiny.xml",
+                r#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="2"><c r="B2"><f>A1</f></c></row></sheetData></worksheet>"#,
+            ),
+        ]);
+        let limits = xlsx_formula_span_map(&bytes);
+        // First workbook entry wins: the over-cap span (cell B5000000 →
+        // 5000000×2 cells > MAX_FORMULA_SPAN_CELLS) is recorded, never the
+        // tiny one from the second declaration.
+        assert_eq!(limits.get("Dup"), Some(&(5000000, 2)));
+        assert!(!formula_extraction_allowed(
+            &FormulaSpanLimits::Limits(Some(limits)),
+            "Dup"
+        ));
     }
 
     /// 反斜杠 rels Target 不能绕过跨度守卫：对角公式格必须仍被计入跨度。
@@ -1181,7 +1439,7 @@ mod tests {
                 r#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><f>SUM(1)</f><v>1</v></c></row><row r="4294967295"><c r="XFD4294967295"><f>SUM(1)</f></c></row></sheetData></worksheet>"#,
             ),
         ]);
-        let limits = xlsx_formula_span_limits(&bytes).unwrap();
+        let limits = xlsx_formula_span_map(&bytes);
         let &(rows, cols) = limits
             .get("Map")
             .expect("反斜杠 Target 下守卫仍须解析出 Map");
