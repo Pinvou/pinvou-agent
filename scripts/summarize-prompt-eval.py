@@ -230,6 +230,10 @@ def main():
             lines = path.read_text(encoding="utf-8").splitlines()
         except OSError as error:
             raise ValueError(f"{path}: unreadable receipts ({error})") from error
+        except UnicodeDecodeError as error:
+            # read_text 解码整份文件：坏字节在逐行 json.loads 之前就抛出，
+            # 不带路径（round-7 评审 M-2）。与 OSError 同层点名文件。
+            raise ValueError(f"{path}: undecodable receipts ({error})") from error
         for number, line in enumerate(lines, 1):
             try:
                 row = json.loads(line)

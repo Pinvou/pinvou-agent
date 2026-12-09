@@ -58,7 +58,7 @@ def register_extension_manifest(output, extension, kind):
         # 裸 JSONDecodeError 不说哪个文件坏了）。
         try:
             registered = json.loads(manifest.read_text(encoding="utf-8"))
-        except json.JSONDecodeError as exc:
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
             raise ValueError(f"{manifest}: unreadable extension manifest JSON: {exc}") from exc
         if registered != extension:
             raise ValueError(f"resume requires identical {kind} extension")
@@ -176,7 +176,7 @@ def _run_locked(args, output, extension=None, extension_kind=None):
                     # 诊断要点名路径（round-4 评审 nit，与 summarizer 侧一致）。
                     try:
                         saved = json.loads(cf.read_text(encoding="utf-8"))
-                    except json.JSONDecodeError as exc:
+                    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
                         raise ValueError(f"{cf}: unreadable trial case JSON: {exc}") from exc
                     request, prompts, before, snapshot = (saved[k] for k in ["request", "prompts", "before", "snapshot"])
                     # A resumed process owns a fresh proxy capability. Refresh
@@ -185,7 +185,7 @@ def _run_locked(args, output, extension=None, extension_kind=None):
                         settings_path = home / "settings.json"
                         try:
                             config = json.loads(settings_path.read_text(encoding="utf-8"))
-                        except json.JSONDecodeError as exc:
+                        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
                             raise ValueError(f"{settings_path}: unreadable isolated settings JSON: {exc}") from exc
                         config["advanced"]["saved_models"] = [profile]
                         config["advanced"]["active_model_id"] = args.model_id
@@ -215,7 +215,7 @@ def _run_locked(args, output, extension=None, extension_kind=None):
                         prior_path = root / f"response-{turn}.json"
                         try:
                             prior = json.loads(prior_path.read_text(encoding="utf-8"))
-                        except json.JSONDecodeError as exc:
+                        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
                             raise ValueError(f"{prior_path}: unreadable trial response JSON: {exc}") from exc
                         if prior.get("session_id"):
                             request["session_id"] = prior["session_id"]

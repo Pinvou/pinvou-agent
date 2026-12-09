@@ -233,3 +233,40 @@ class ReadPathNamingTests(unittest.TestCase):
             report = {"session_id": "session"}
             with self.assertRaisesRegex(ValueError, "home/sessions/session.json: unreadable"):
                 audit.turn_blocks(root, report, 0)
+
+
+class ReceiptReadNamingTests(unittest.TestCase):
+    """round-7 评审 M-2：read_text 解码整份回执，坏字节在逐行解析前抛出且
+    不带路径；manifest 缺 model_ids 与 response 读取同族裸失败也点名。"""
+
+    @staticmethod
+    def _receipt_row():
+        return {"model_id": "m1", "repetition": 0, "scenario": "artifact",
+                "turn": 1, "passed": True, "tool_calls": 0, "failed_tools": 0,
+                "tool_names": [], "checks": {}, "usage": None, "model_requests": []}
+
+    def test_undecodable_receipt_names_path(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "results.jsonl").write_bytes(b'{"ok": 1}\n\xff raw tail\n')
+            with self.assertRaisesRegex(ValueError, r"results\.jsonl: undecodable receipts"):
+                audit.audit(root)
+
+    def test_corrupt_response_names_path(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "results.jsonl").write_text(json.dumps(self._receipt_row()) + "\n", encoding="utf-8")
+            (root / "manifest.json").write_text(json.dumps({"model_ids": ["m1"]}), encoding="utf-8")
+            trial = root / "m0-r0-artifact"
+            trial.mkdir()
+            (trial / "response-1.json").write_bytes(b"\xff{oops")
+            with self.assertRaisesRegex(ValueError, r"response-1\.json: unreadable response"):
+                audit.audit(root)
+
+    def test_manifest_missing_model_ids_names_manifest(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "results.jsonl").write_text(json.dumps(self._receipt_row()) + "\n", encoding="utf-8")
+            (root / "manifest.json").write_text(json.dumps({"scenarios": ["artifact"]}), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, r"manifest\.json: run manifest missing model_ids"):
+                audit.audit(root)

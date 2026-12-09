@@ -121,6 +121,9 @@ def audit(directory):
         receipt_lines = receipt_file.read_text(encoding="utf-8").splitlines()
     except OSError as error:
         raise ValueError(f"{receipt_file}: unreadable receipts ({error})") from error
+    except UnicodeDecodeError as error:
+        # 整份解码坏字节在逐行解析前抛出且不带路径（round-7 评审 M-2）。
+        raise ValueError(f"{receipt_file}: undecodable receipts ({error})") from error
     rows = []
     for number, line in enumerate(receipt_lines, 1):
         try:
@@ -132,12 +135,19 @@ def audit(directory):
     except (OSError, ValueError) as error:
         raise ValueError(f"{directory / 'manifest.json'}: unreadable run manifest "
                          f"({error})") from error
-    models = manifest["model_ids"]
+    try:
+        models = manifest["model_ids"]
+    except KeyError as error:
+        raise ValueError(f"{directory / 'manifest.json'}: run manifest missing "
+                         f"model_ids ({error})") from error
     for original in rows:
         row = dict(original)
         root = directory / f"m{models.index(row['model_id'])}-r{row['repetition']}-{row['scenario']}"
         report_path = root / f"response-{row['turn']}.json"
-        report = json.loads(report_path.read_text(encoding="utf-8")) if report_path.exists() else {}
+        try:
+            report = json.loads(report_path.read_text(encoding="utf-8")) if report_path.exists() else {}
+        except (OSError, ValueError) as error:
+            raise ValueError(f"{report_path}: unreadable response ({error})") from error
         blocks = turn_blocks(root, report, row["turn"])
         events = tool_events(blocks)
         names = [event["name"] for event in events]

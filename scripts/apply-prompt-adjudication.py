@@ -155,6 +155,27 @@ def apply(rows, annotations, include_semantic_checks=False, archive_run_id=None)
     return result
 
 
+def read_jsonl_named(path):
+    """回执/标注读取端统一点名（round-7 评审 M-2）：read_text 解码整份文件，
+    坏字节在逐行 json.loads 之前抛出且不带路径；逐行解析失败点名文件与行号。
+    与 summarize/audit 的收口同口径。"""
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError as error:
+        raise ValueError(f"{path}: unreadable receipts ({error})") from error
+    except UnicodeDecodeError as error:
+        raise ValueError(f"{path}: undecodable receipts ({error})") from error
+    rows = []
+    for number, line in enumerate(lines, 1):
+        if not line.strip():
+            continue
+        try:
+            rows.append(json.loads(line))
+        except ValueError as error:
+            raise ValueError(f"{path}:{number}: unreadable line ({error})") from error
+    return rows
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("receipts", type=Path, nargs="+")
@@ -166,10 +187,8 @@ if __name__ == "__main__":
     args = parser.parse_args()
     # 回执/标注为 UTF-8 写出物：读取端同钉 UTF-8，保证非 UTF-8 locale 下
     # 判定输入不漂移（round-g P3，与 round-f「读取端钉 UTF-8」同一收口类）。
-    rows = [json.loads(line) for p in args.receipts
-            for line in p.read_text(encoding="utf-8").splitlines() if line.strip()]
-    annotations = [json.loads(line) for line in
-                   args.annotations.read_text(encoding="utf-8").splitlines() if line.strip()]
+    rows = [row for p in args.receipts for row in read_jsonl_named(p)]
+    annotations = read_jsonl_named(args.annotations)
     # 输出端同样钉 UTF-8（2026-11-27 评审 P3）：裁决行含非 ASCII 备注，
     # stdout 编码跟随 locale 时 C locale 下会 UnicodeEncodeError（或被环境
     # 转写成替换符），下游汇总固定按 UTF-8 读回即漂移。交接两端同码。
