@@ -178,7 +178,7 @@ function collectRustCommands() {
   for (const path of listFilesRecursive(join(ROOT, 'src-tauri', 'src'), '.rs')) {
     const source = readFileSync(path, 'utf8');
     for (const match of source.matchAll(
-      /#\[tauri::command\]\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+([a-z_][\w]*)\s*\(/g,
+      /#\[tauri::command(?:\(async\))?\]\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+([a-z_][\w]*)\s*\(/g,
     )) {
       const name = match[1];
       if (commands.has(name)) continue;
@@ -270,22 +270,27 @@ test('every literal-payload bridge invoke resolves to a Rust command with matchi
   // scene-capability): exactly the calls a Rust parameter rename silently
   // breaks. The web lane is included too — its `invoke` resolves the same
   // `#[tauri::command]` surface, so leaving it out would only hide more drift.
-  const jsFiles = listFilesRecursive(join(ROOT, 'src'), ['.js', '.jsx', '.mjs']);
+  const jsFiles = listFilesRecursive(join(ROOT, 'src'), ['.js', '.jsx', '.mjs', '.html']);
   const commandKeys = new Map();
   let dynamicCalls = 0;
   for (const path of jsFiles) {
     const source = readFileSync(path, 'utf8');
-    for (const call of extractCalls(source, 'invoke')) {
-      // Both quote styles: single-quoted command names were silently dropped
-      // into the dynamic bucket before, which is where most feature-layer
-      // calls live.
-      const match = call.match(/^invoke\(\s*['"]([^'"]+)['"]/);
-      if (!match) { dynamicCalls += 1; continue; }
-      const keys = payloadKeys(call);
-      if (keys === null) { dynamicCalls += 1; continue; }
-      const known = commandKeys.get(match[1]) ?? new Set();
-      keys.forEach((key) => known.add(key));
-      commandKeys.set(match[1], known);
+    for (const callee of ['invoke', 'invokeTauri']) {
+      for (const call of extractCalls(source, callee)) {
+        // Both quote styles: single-quoted command names were silently
+        // dropped into the dynamic bucket before, which is where most
+        // feature-layer calls live. invokeTauri is client.js's verbatim
+        // passthrough to the same #[tauri::command] surface (round-6: the
+        // scan was blind to that entire lane — 118 commands with no
+        // bare-invoke site anywhere).
+        const match = call.match(new RegExp('^' + callee + '\\(\\s*[\'"]([^\'"]+)[\'"]'));
+        if (!match) { dynamicCalls += 1; continue; }
+        const keys = payloadKeys(call);
+        if (keys === null) { dynamicCalls += 1; continue; }
+        const known = commandKeys.get(match[1]) ?? new Set();
+        keys.forEach((key) => known.add(key));
+        commandKeys.set(match[1], known);
+      }
     }
   }
 
@@ -332,12 +337,12 @@ test('every literal-payload bridge invoke resolves to a Rust command with matchi
   // vacuously. Bump these deliberately when the call surface really changes.
   assert.equal(
     commandKeys.size,
-    213,
+    325,
     `literal-payload invoke commands extracted: ${commandKeys.size}`,
   );
 
   // Dynamic calls cannot be resolved statically; pin the count so new ones
   // are reviewed and moved to the literal set (or the pin is consciously
   // bumped).
-  assert.equal(dynamicCalls, 35, 'dynamic (non-literal) invoke call count changed');
+  assert.equal(dynamicCalls, 60, 'dynamic (non-literal) invoke call count changed');
 });
