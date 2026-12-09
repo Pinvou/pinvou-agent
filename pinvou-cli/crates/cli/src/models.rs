@@ -5946,7 +5946,18 @@ fn rss_feed_has_usable_item(bytes: &[u8]) -> bool {
             if link_at >= next_item {
                 break;
             }
-            let content_at = link_at + LINK.len();
+            // Content starts AFTER the opening tag's `>` — `<link` alone
+            // stops at the delimiter, and measuring from there counts the
+            // `>` itself as content, blessing an empty `<link></link>`
+            // (round-22 review P2: the engine trims the inner URL to empty
+            // and drops the item).
+            let Some(tag_end) = find_bytes_from(bytes, link_at + LINK.len(), b">") else {
+                break;
+            };
+            if tag_end >= next_item {
+                break;
+            }
+            let content_at = tag_end + 1;
             let Some(close_at) = find_bytes_from(bytes, content_at, LINK_CLOSE) else {
                 break;
             };
@@ -6413,6 +6424,30 @@ mod tests {
         );
         assert_eq!(probe.code, "http_error");
         assert_eq!(mock.hits_for("/search"), 1, "the engine's fallback fires");
+
+        // Round-22 review P2 negative controls: an EMPTY link and a
+        // whitespace-only link both trim to zero — neither may bless the
+        // feed (the opening-tag delimiter must not count as content).
+        for feed in [
+            "<rss version=\"2.0\"><channel><item><title>ok</title><link></link>\
+             </item></channel></rss>",
+            "<rss version=\"2.0\"><channel><item><title>ok</title><link>   </link>\
+             </item></channel></rss>",
+        ] {
+            let mock = spawn_probe_mock(&[
+                ("/search?format=rss", 200, feed),
+                ("/search", 200, BING_TEST_HTML_HEADLESS),
+            ]);
+            let endpoint = format!("{}/search", mock.base_url);
+            let probe = run_bing_probe_at(&client, &endpoint);
+            assert!(
+                !probe.ok,
+                "an empty/whitespace link must not bless the feed ({feed:?}; code {:?}, detail {:?})",
+                probe.code, probe.detail
+            );
+            assert_eq!(probe.code, "http_error");
+            assert_eq!(mock.hits_for("/search"), 1, "the engine's fallback fires");
+        }
     }
 
     /// Round-20 review P2, the ORDINARY path with the same fixtures: the
