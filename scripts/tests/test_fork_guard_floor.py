@@ -44,5 +44,46 @@ class ForkGuardFloorTest(unittest.TestCase):
         self.assertEqual(int(failure.group(1)), floor, "失败消息的下限与条件不一致")
 
 
+class ForkGuardRegisterRowsTest(unittest.TestCase):
+    @staticmethod
+    def _register_rows(text):
+        """fingerprints=( … ) 数组内的登记行（theme|desc|file|pat）。"""
+        match = re.search(r"^fingerprints=\(\n(.*?)^\)$", text, re.S | re.M)
+        if match is None:
+            return None
+        rows = []
+        for line in match.group(1).splitlines():
+            stripped = line.strip()
+            if not stripped or not stripped.endswith('"') or not stripped.startswith('"'):
+                continue
+            fields = stripped.strip('"').split("|")
+            rows.append(fields)
+        return rows
+
+    def test_register_rows_are_well_formed_and_unique(self):
+        # round-9 评审（突变幸存者 m-A）：fbfbf90029 的去重——每个针
+        # （file|pat）恰好登记一次——没有钉。指纹层只对「针消失」红，对
+        # 重复登记永远绿：合并/冲突解决悄悄重新引入字节等值重复行（或
+        # 上轮删除的 () 孪生行）时，全绿照旧。本钉把「每行 3 个 | 的
+        # 良构形状」与「file+pat 唯一」一起钉死。
+        text = FORK_GUARD.read_text(encoding="utf-8")
+        rows = self._register_rows(text)
+        self.assertIsNotNone(rows, "fork-guard.sh 缺少 fingerprints=( 数组")
+        self.assertTrue(rows, "fingerprints=( 数组为空")
+        seen = {}
+        for fields in rows:
+            self.assertEqual(
+                len(fields), 4,
+                f"登记行必须是 theme|desc|file|pat（3 个 |），得到 {len(fields)} 个字段: {fields}",
+            )
+            key = (fields[2], fields[3])
+            self.assertNotIn(
+                key, seen,
+                f"登记针重复: {key}（重复登记会让指纹层对同一行为红两次、"
+                "并对删除行的去重回归全绿）",
+            )
+            seen[key] = True
+
+
 if __name__ == "__main__":
     unittest.main()
