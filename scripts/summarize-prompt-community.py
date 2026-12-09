@@ -325,8 +325,22 @@ if __name__ == "__main__":
     # 把两组冒充成 complete。旁无 manifest 的历史档案保持可读。
     rows = []
     for path in args.receipts:
-        part = [json.loads(line) for line
-                in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        # 读取端点名（round-7 评审 M-2，与 summarize-prompt-eval 同口径）：
+        # 整份解码坏字节与逐行解析失败都点名文件（及行号）。
+        try:
+            lines = path.read_text(encoding="utf-8").splitlines()
+        except OSError as error:
+            raise ValueError(f"{path}: unreadable receipts ({error})") from error
+        except UnicodeDecodeError as error:
+            raise ValueError(f"{path}: undecodable receipts ({error})") from error
+        part = []
+        for number, line in enumerate(lines, 1):
+            if not line.strip():
+                continue
+            try:
+                part.append(json.loads(line))
+            except ValueError as error:
+                raise ValueError(f"{path}:{number}: unreadable receipt line ({error})") from error
         # 注入计划轮数下限（round-3 复审 minor）：截断族在逐份计划对账阶段
         # 即以结构化 gaps 拒绝，而不是到 family_groups 才裸 ValueError。
         gaps = input_plan_gaps(path, part, turn_counts=family_turn_floors(part))
