@@ -101,7 +101,8 @@ pub(super) fn admit_prompt_turn(
     finish_prompt_admission(busy, session_id, touch_activity)
 }
 
-pub(super) fn finish_prompt_admission(
+// 仅本模块 admit_prompt_turn 调用（round-9 审：拆分遗留的 pub(super) 面）。
+fn finish_prompt_admission(
     busy: &AtomicBool,
     session_id: &str,
     touch_activity: impl FnOnce() -> Result<()>,
@@ -189,7 +190,12 @@ impl AcpPool {
             }
             errors
         })
-        .await?;
+        .await
+        // 持久化 worker panic（JoinError）不向上传播：apply 已生效，向上抛错
+        // 会让调用方对已生效的变更报失败并跳过 config_change_applied 发射。
+        // 记入 errors 走同一条告警口径（base 为 warn-and-continue；round-9 审）。
+        .map_err(|join_error| format!("会话配置: 持久化任务失败 {join_error:#}"))
+        .unwrap_or_else(|error| vec![error]);
         if !errors.is_empty() {
             let message = errors.join("；");
             eprintln!(

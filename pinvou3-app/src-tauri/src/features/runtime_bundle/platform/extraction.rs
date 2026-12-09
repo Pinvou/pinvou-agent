@@ -40,6 +40,15 @@ fn bind_work_session_artifact_output(
     else {
         return Ok(false);
     };
+    // 中断的升级或手改会在 args 里留下旧的 `--session-artifacts-dir=`：带着它
+    // 进入会话 profile 会把别的会话（或共享目录）当成本会话产物目录——先把
+    // 既有同款参数剥掉，本函数追加的才是唯一一个（round-9 审 fail-open）。
+    if let Some(args) = server.get_mut("args").and_then(|args| args.as_array_mut()) {
+        args.retain(|arg| {
+            arg.as_str()
+                .is_none_or(|arg| !arg.starts_with("--session-artifacts-dir"))
+        });
+    }
     let Ok(entry) = serde_json::from_value::<deepseek_tui::mcp::McpServerConfig>(
         serde_json::Value::Object(server.clone()),
     ) else {
@@ -83,7 +92,11 @@ fn bind_work_session_artifact_output(
         {
             script
         }
-        _ => return Ok(false),
+        // 命令/脚本校验都过了还落在这里 = 内置服务器的 argv 被改成无法核验的
+        // 形状。按 Ok(false) 放行会把「未核验的 argv + 无产物隔离」静默装进
+        // 会话 profile（fail-open）——现在按 Err 收敛到 base + 披露，与下方
+        // 版本核验失败同一出口（round-9 审）。
+        _ => return Err(()),
     };
     let script = std::path::Path::new(script);
     let managed = paths::bundle_mcp_package_dir(package).join("server.py");
@@ -96,9 +109,11 @@ fn bind_work_session_artifact_output(
         return Ok(false);
     }
     // An interrupted upgrade can leave the legacy registration or an
-    // outdated managed script in place. The old Gongwen server ignores the
-    // session argument, so only launch the verified installed revision.
-    let managed_gongwen = if package == "gongwen" {
+    // outdated managed script in place. Pre-flag scripts (old Gongwen, and
+    // every pptx revision) silently ignore the session argument, so scoping
+    // an unverified on-disk script would append a flag that does nothing —
+    // only launch the verified installed revision, for both packages.
+    let pinned_managed_script = if matches!(package, "gongwen" | "pptx") {
         let spec = mcp_catalog::spec_for_builtin_probe(package).ok_or(())?;
         let installed_dir = managed.parent().ok_or(())?;
         for (name, source) in spec.files {
@@ -122,7 +137,7 @@ fn bind_work_session_artifact_output(
     let Some(args) = server.get_mut("args").and_then(|args| args.as_array_mut()) else {
         return Ok(false);
     };
-    if let Some(script) = managed_gongwen {
+    if let Some(script) = pinned_managed_script {
         *args.last_mut().ok_or(())? = serde_json::json!(script);
     }
     args.push(serde_json::json!(format!(
