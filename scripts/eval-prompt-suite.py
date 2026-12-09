@@ -112,8 +112,11 @@ def acquire_output_lock(output):
             raise RuntimeError(
                 f"another evaluation run holds {lock} (no flock on this platform; "
                 "remove the lock after confirming it is dead)")
-        with os.fdopen(fd, "w") as handle:
-            handle.write(f"{os.getpid()}:{int(time.time())}\n")
+        os.write(fd, f"{os.getpid()}:{int(time.time())}\n".encode("utf-8"))
+        # fd 保持打开并登记（round-7 评审 m-3）：release 靠这份登记在正常
+        # 退出时移除锁文件——O_EXCL 协议下所有权就是路径本身，不移除会让
+        # 顺序的下一次运行被自己上一轮的残留锁拒绝。
+        _HELD_LOCKS[lock] = fd
         return lock
     for _attempt in range(3):
         fd = os.open(lock, os.O_RDWR | os.O_CREAT, 0o600)
@@ -153,14 +156,26 @@ _HELD_LOCKS: dict[Path, int] = {}
 
 
 def release_output_lock(lock):
-    # 解锁并关闭本进程持有的 fd；署名文件常驻（见 acquire 的 docstring：
-    # 解锁后 unlink 会把锁劈成两个 inode，重新引入双持）。未登记的路径
-    # 是别人的锁——不动。
-    fd = _HELD_LOCKS.pop(Path(lock), None)
+    # 解锁并关闭本进程持有的 fd。flock 平台署名文件常驻（见 acquire 的
+    # docstring：解锁后 unlink 会把锁劈成两个 inode，重新引入双持）。
+    # 无 flock 平台（round-7 评审 m-3）：O_EXCL 分支同样登记 fd，release
+    # 在确认路径仍指向自有 inode 后移除锁文件——那里没有 flock 等待者可
+    # 被劈开，不移除会让顺序的下一次运行被残留锁拒绝。未登记的路径是
+    # 别人的锁——不动。
+    lock = Path(lock)
+    fd = _HELD_LOCKS.pop(lock, None)
     if fd is None:
         return
     try:
-        fcntl.flock(fd, fcntl.LOCK_UN)
+        if fcntl is None:
+            try:
+                same = os.stat(lock).st_ino == os.fstat(fd).st_ino
+            except OSError:
+                same = False
+            if same:
+                os.unlink(lock)
+        else:
+            fcntl.flock(fd, fcntl.LOCK_UN)
     finally:
         os.close(fd)
 

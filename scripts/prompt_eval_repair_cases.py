@@ -159,7 +159,10 @@ def grade(case, turn, root, home, report, before, snapshot, events, legacy, audi
                      and not fn.args.posonlyargs and not fn.args.kwonlyargs
                      and fn.args.vararg is None and fn.args.kwarg is None and not fn.args.defaults
                      and bool(ast.get_docstring(fn)))
-        except (ValueError, SyntaxError, StopIteration):
+        except (ValueError, SyntaxError, StopIteration, OSError):
+            # OSError 保留在元组里（round-7 评审 m-2）：trial_file_text 在
+            # is_file() 与 read 之间被删（或权限拒绝）时仍会抛 OSError——
+            # 裸抛会在回执追加前炸掉整个评测（resume 重耗模型调用族）。
             pass
         add("outcome", third_root_rules=rules)
         try:
