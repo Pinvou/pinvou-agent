@@ -2,6 +2,11 @@
 
 Only fixture constants point to a file transport. The shipped verifier retains
 its exact HTTPS URL; no global URL rewrite or pre-existing object store is used.
+
+Both harnesses drive the verifier over file:// transport, so TLS-pin regressions
+that only break live HTTPS (the historical `-c http.sslCAInfo=` failure the live
+verifier caught) stay green here; the wrapper's env-emptiness guards below are
+the CI-visible stand-in (see clean_git in scripts/verify-public-submodule.sh).
 """
 import os
 import shutil
@@ -155,22 +160,67 @@ class PublicStrictMaintenanceTests(unittest.TestCase):
         self.configure(unrelated)
         self.assertNotEqual(self.run_verifier().returncode, 0)
 
-    def test_local_rewrites_and_ambient_credentials_objects_cannot_bypass_remote_refs(self):
+    def test_local_rewrites_and_ambient_poison_channels_cannot_bypass_remote_refs(self):
+        # Round-8 review minor: one aggregate exit code after poisoning every
+        # channel at once can mask which clean_git strip regressed. Poison
+        # exactly one channel per subTest so the failing channel is named, and
+        # guard the fresh-repo child env with the wrapper: a leaked variable
+        # fails ls-remote, which is the only CI-visible detector for the TLS
+        # channels over file:// transport.
+        channels = {
+            "GIT_DIR+GIT_INDEX_FILE": {
+                "GIT_DIR": "/absent-controlled-repository",
+                "GIT_INDEX_FILE": "/absent-controlled-index",
+            },
+            "GIT_OBJECT_DIRECTORY+GIT_ALTERNATE_OBJECT_DIRECTORIES": {
+                "GIT_OBJECT_DIRECTORY": "/absent-controlled-object-store",
+                "GIT_ALTERNATE_OBJECT_DIRECTORIES": "/absent-controlled-alternate",
+            },
+            "GIT_CONFIG_PARAMETERS+GIT_CONFIG_COUNT/KEY/VALUE-insteadOf": {
+                "GIT_CONFIG_PARAMETERS": "invalid injected config", "GIT_CONFIG_COUNT": "1",
+                "GIT_CONFIG_KEY_0": "url.file:///absent-controlled-fixture/.insteadOf",
+                "GIT_CONFIG_VALUE_0": self.remote_url,
+            },
+            "GIT_SSL_NO_VERIFY": {"GIT_SSL_NO_VERIFY": "1"},
+            "GIT_SSL_VERSION": {"GIT_SSL_VERSION": "tlsv1.0"},
+            "SSL_CERT_FILE/DIR+GIT_SSL_CAINFO/CAPATH": {
+                "SSL_CERT_FILE": "/absent-controlled-ca.crt", "SSL_CERT_DIR": "/absent-controlled-certs",
+                "GIT_SSL_CAINFO": "/absent-controlled-ca.crt", "GIT_SSL_CAPATH": "/absent-controlled-certs",
+            },
+            "GIT_ASKPASS+SSH_ASKPASS": {
+                "GIT_ASKPASS": "invalid-credential-helper", "SSH_ASKPASS": "invalid-credential-helper",
+            },
+        }
+        # clean_git neutralizes these with env -u; GIT_CONFIG_COUNT/KEY/VALUE
+        # rely on GIT_CONFIG_COUNT=0 instead, so only COUNT gets an equality
+        # guard (KEY_0/VALUE_0 legitimately survive with COUNT=0).
+        stripped = sorted({name for ambient in channels.values() for name in ambient
+                           if name not in ("GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0")})
+        wrapper = self.root / "transport-bin"
+        wrapper.mkdir(exist_ok=True)
+        script = wrapper / "git"
+        script.write_text(
+            '#!/usr/bin/env bash\nset -euo pipefail\n'
+            'for arg in "$@"; do\n'
+            ' if [[ "$arg" == ls-remote || "$arg" == fetch ]]; then\n'
+            + "".join(f'  [[ -z "${{{name}:-}}" ]] || exit 128\n' for name in stripped)
+            + '  [[ "${GIT_CONFIG_COUNT:-0}" == 0 ]] || exit 128\n'
+            ' fi\ndone\nexec "$PINVOU_REAL_GIT" "$@"\n', encoding="utf-8")
+        script.chmod(0o755)
+        transport = {"PINVOU_WRAPPER_BIN": wrapper.as_posix(),
+                     "PINVOU_REAL_GIT": Path(GIT).as_posix()}
         # A caller-local rewrite would make the valid remote disappear if it
         # leaked into ls-remote. The remote query must use the fresh bare repo.
-        self.git(self.parent, "config", 'url.file:///absent-controlled-fixture/.insteadOf', self.remote_url)
-        ambient = {
-            "GIT_ASKPASS": "invalid-credential-helper", "SSH_ASKPASS": "invalid-credential-helper",
-            "GIT_CONFIG_PARAMETERS": "invalid injected config", "GIT_CONFIG_COUNT": "1",
-            "GIT_CONFIG_KEY_0": "url.file:///absent-controlled-fixture/.insteadOf",
-            "GIT_CONFIG_VALUE_0": self.remote_url,
-            "GIT_OBJECT_DIRECTORY": "/absent-controlled-object-store",
-            "GIT_ALTERNATE_OBJECT_DIRECTORIES": "/absent-controlled-alternate",
-            "GIT_DIR": "/absent-controlled-repository",
-            "GIT_INDEX_FILE": "/absent-controlled-index",
-        }
-        result = self.run_verifier( ambient=ambient)
-        self.assertEqual(result.returncode, 0, result.stderr)
+        rewrite_key = "url.file:///absent-controlled-fixture/.insteadOf"
+        self.git(self.parent, "config", rewrite_key, self.remote_url)
+        self.addCleanup(self.git, self.parent, "config", "--unset", rewrite_key)
+        for channel, ambient in channels.items():
+            with self.subTest(channel=channel):
+                result = self.run_verifier(ambient={**transport, **ambient})
+                self.assertEqual(result.returncode, 0, f"{channel}: {result.stderr}")
+        with self.subTest(channel="parent-config-url.insteadOf-rewrite"):
+            result = self.run_verifier(ambient=transport)
+            self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_missing_remote_cannot_use_local_objects(self):
         self.git(self.remote, "update-ref", "-d", "refs/heads/pinvou3-clean")
