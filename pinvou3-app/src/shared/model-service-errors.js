@@ -1,4 +1,6 @@
 (function () {
+  // biome-ignore lint/suspicious/noRedundantUseStrict: verbatim classic-script artifact; strict mode is part of the payload (round-7 review: a lint-cleanup pass stripped this directive from every classic script it touched; the sessions lane was restored alone)
+  "use strict";
 
   // Redaction placeholder follows the UI language: technical details must
   // not mix Chinese into en/ja interfaces.
