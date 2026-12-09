@@ -1108,7 +1108,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
           provider_kind: providerKind || null,
           vendor: vendor || null,
           endpoint_mode: endpointMode || null,
-          auth_mode: !isLocalPreset && !isCodingPlan && noAuth ? 'none' : null,
+          auth_mode: noAuthActive ? 'none' : null,
           image_capability_override: imageCapability || 'pinvou',
           vision_model_id: null,
           reasoning_effort: null,
