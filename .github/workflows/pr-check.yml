@@ -284,12 +284,22 @@ jobs:
               # (fast-gate's unconditional `unittest discover` does), so a
               # route would re-trigger this leg's full compile for no
               # behavioral delta.
+              # Round-7 review M-1: the rust-test and rust-loongarch64-check
+              # legs execute this disk-precheck script, but it had no route —
+              # a script-only PR ran no leg that exercises the real
+              # sudo-env/disk-threshold wiring (the fast-gate unittest covers
+              # logic, not wiring). Same class as the guard entry above.
+              - 'scripts/ci-rust-disk.py'
               - 'pinvou3-app/src-tauri/**/*.rs'
               - '!pinvou3-app/src-tauri/src/features/feedback/**'
               - '!pinvou3-app/src-tauri/src/features/personas/**'
               - '!pinvou3-app/src-tauri/src/features/pet/**'
             cli_rust:
               - 'scripts/ci-memory-setup.sh'
+              # Round-7 review M-1: cli-test executes this disk-precheck
+              # script; without the route a script-only PR skips the one leg
+              # that runs it (same class as the ci-memory-setup entry above).
+              - 'scripts/ci-rust-disk.py'
               - 'pinvou-cli/**/*.rs'
               - 'pinvou-cli/**/Cargo.toml'
               - 'pinvou-cli/**/Cargo.lock'
@@ -395,6 +405,12 @@ jobs:
               # script-only PR must re-run the leg that runs it (same gap
               # class the rust_code/rust_full/cli_rust entries above cover).
               - 'scripts/ci-memory-setup.sh'
+              # Round-7 review M-1: this group gates the
+              # rust-loongarch64-check leg (condition rust_full||cli_rust||
+              # knowledge_rust), and that leg executes the disk-precheck
+              # script — a knowledge-only PR touching it must still run the
+              # leg (same gap class as the ci-memory-setup entry above).
+              - 'scripts/ci-rust-disk.py'
               - '.github/workflows/pr-check.yml'
             knowledge_dependencies:
               - 'scripts/guard-webpki-roots-exception.py'

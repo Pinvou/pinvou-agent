@@ -3050,6 +3050,32 @@ class CiGatePolicyTests(unittest.TestCase):
                 f"the suite file is fast-gate-only; routing it into {group} "
                 "re-runs that leg for nothing",
             )
+        # (2b) scripts/ci-rust-disk.py is executed by the rust-test, cli-test,
+        # and rust-loongarch64-check legs (round-7 review M-1: it was the one
+        # executed script with NO changes-filter route, so a script-only PR
+        # ran no leg that exercises the real sudo-env/disk-threshold wiring —
+        # fast-gate's unittest covers logic, not wiring). Route it into
+        # exactly the three groups whose legs run it: rust_full (rust-test +
+        # the loongarch OR-arm), cli_rust (cli-test + the loongarch OR-arm),
+        # knowledge_rust (the loongarch OR-arm only — the knowledge-rust job
+        # itself never executes the script). Every other group's legs are
+        # linux-windows-macos legs that never run it; a sneak re-runs a full
+        # compile for no behavioral delta.
+        for group in ("rust_full", "cli_rust", "knowledge_rust"):
+            self.assertIn(
+                "scripts/ci-rust-disk.py",
+                _dorny_filter_group(changes, group),
+                f"the {group} filter must route scripts/ci-rust-disk.py",
+            )
+        for group in route_groups:
+            if group in ("rust_full", "cli_rust", "knowledge_rust"):
+                continue
+            self.assertNotIn(
+                "scripts/ci-rust-disk.py",
+                _dorny_filter_group(changes, group),
+                f"no {group} leg executes scripts/ci-rust-disk.py; routing it "
+                "there re-runs that leg for nothing",
+            )
         self.assertIn(
             "python3 scripts/test-registry-guard.py",
             _extract_job_block(self.pr_workflow, "rust-test"),
