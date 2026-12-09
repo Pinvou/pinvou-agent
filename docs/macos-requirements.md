@@ -107,7 +107,7 @@ xcode-select --install
   ```
   Developer ID + 公证（notarization）凭证将在后续 PR 接入，届时可省去此步并启用 Hardened Runtime（路线见 `pinvou3-app/src-tauri/packaging/macos/entitlements.plist` 顶部注释）。
 
-- **应用内更新为占位实现（OTA 尚未启用）**：本仓的应用内更新为占位实现——更新检查恒返回无可用更新，下载/安装返回「当前平台暂不支持应用内更新」，当前不存在线上 OTA 通道。本地打包校验脚本（`scripts/run-mac-verify.sh`）覆盖本地编译、单测、依赖探测与 bundle/plist 字段校验（含 CFBundleIdentifier / PlistBuddy），但不做任何 OTA / manifest / 签名校验；`latest.json` manifest 机制在 `features/updater/mod.rs` 中仅为历史设计（未实施）。将来启用 OTA（如经 pinvou.com 分发域名下发 manifest + dmg）时，需引入 manifest 离线签名（minisign / Developer ID）+ 客户端验签，不能仅靠 sha256 自校验——否则攻击者若控制分发域名，理论上可投递伪造的更新。
+- **应用内更新为占位实现（OTA 尚未启用）**：本仓的应用内更新为占位实现——更新检查恒返回无可用更新，下载/安装返回 `in-app updates are not supported on this platform`（`features/updater/platform/unsupported.rs` 的后端原文，无中文文案），当前不存在线上 OTA 通道。本地打包校验脚本（`scripts/run-mac-verify.sh`）覆盖本地编译、单测、依赖探测与 bundle/plist 字段校验（含 CFBundleIdentifier / PlistBuddy），但不做任何 OTA / manifest / 签名校验；`latest.json` manifest 机制在 `features/updater/mod.rs` 中仅为历史设计（未实施）。将来启用 OTA（如经 pinvou.com 分发域名下发 manifest + dmg）时，需引入 manifest 离线签名（minisign / Developer ID）+ 客户端验签，不能仅靠 sha256 自校验——否则攻击者若控制分发域名，理论上可投递伪造的更新。
 
 - **Keychain 授权提示**：macOS 与 Linux/Windows 采用同一安全策略，API Key 优先写入系统凭据存储（macOS Keychain）；仅在系统凭据存储确实不可用时回退文件存储。当前 ad-hoc 签名的开发/测试构建身份不稳定，重建后可能再次触发 Keychain 授权提示；接入稳定签名身份后可改善这一体验。
 

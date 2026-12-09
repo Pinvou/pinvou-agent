@@ -8,7 +8,7 @@
 
 官方构建同批对齐改动中涉及 workspace 字段的半块改动（未进入公共对齐提交 `624c384941`）被判定为破坏性，刻意不取：`session.metadata.workspace` 保持由 profile 派生的既有语义。
 
-核算合同：`engine_total_tokens` 是该引擎自 spawn 起的累计用量，不是逐次增量；合并结果替换持久化总额，过期的 base 允许把总额调低，因此每次重 spawn 都必须从持久化总额重读基线。饱和钳制与"替换而非 max()"的语义均由回归测试钉住（base + engine 溢出饱和于 `u64::MAX`；过期基线 `{100, 5}` → 105）。枚举与共享编码已登记为 `scripts/fork-guard.sh` 的 APP 指纹，防止未来的死代码清扫或对齐同步无声移除内核：
+核算合同：`engine_total_tokens` 是该引擎自 spawn 起的累计用量，不是逐次增量；合并结果替换持久化总额，过期的 base 允许把总额调低，因此每次重 spawn 都必须从持久化总额重读基线。饱和钳制与"替换而非 max()"的语义均由回归测试钉住（base + engine 溢出饱和于 `u64::MAX`；过期基线 `{100, 5}` → 105）。枚举、共享编码与跨重启回归测试均已登记为 `scripts/fork-guard.sh` 的 APP 指纹，防止未来的死代码清扫或对齐同步无声移除内核：
 
 ```sh
 cargo test --manifest-path pinvou3-app/src-tauri/Cargo.toml --lib scheduled_engine

@@ -8,7 +8,7 @@ The producer is deliberately unwired on both sides: neither this tree nor the of
 
 The workspace-field half-hunk in the same official-build alignment batch (excluded from the public alignment commit `624c384941`) was judged broken and is deliberately not ported: `session.metadata.workspace` keeps its existing profile-derived semantics.
 
-Accounting contract: `engine_total_tokens` is usage accumulated since that engine spawned, never a per-update delta; the combined result replaces the persisted total, and a stale base may lower it, so every re-spawn must reload the base from the persisted total. The saturating clamp and the replace-not-max() semantics are both pinned by a regression test (base + engine saturates at `u64::MAX`; stale base `{100, 5}` → 105). The enum and the shared encoding are registered as APP fingerprints in `scripts/fork-guard.sh`, keeping a future sweep or alignment sync from silently removing the kernel:
+Accounting contract: `engine_total_tokens` is usage accumulated since that engine spawned, never a per-update delta; the combined result replaces the persisted total, and a stale base may lower it, so every re-spawn must reload the base from the persisted total. The saturating clamp and the replace-not-max() semantics are both pinned by a regression test (base + engine saturates at `u64::MAX`; stale base `{100, 5}` → 105). The enum, the shared encoding, and the restart regression test are registered as APP fingerprints in `scripts/fork-guard.sh`, keeping a future sweep or alignment sync from silently removing the kernel:
 
 ```sh
 cargo test --manifest-path pinvou3-app/src-tauri/Cargo.toml --lib scheduled_engine

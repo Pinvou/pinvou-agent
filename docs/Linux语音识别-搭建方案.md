@@ -14,7 +14,7 @@ Linux 上语音输入要过三关，前两关是代码、第三关是引擎：
 | 关 | 问题 | 修法 | 位置 |
 |---|---|---|---|
 | ① 录音权限 | webkit2gtk webview 默认拒绝 `getUserMedia` | setup 里挂 `permission-request`，只放行 UserMedia | `src-tauri/src/lib.rs` + `Cargo.toml`(webkit2gtk) |
-| ② 错误文案 | 报错写「请在 Windows 权限中…」、技术黑话 | 改中性大白话 + 失败横条加「去依赖体检」按钮 | `tauri-bridge.js` / `index.html` / `linux_system.rs` |
+| ② 错误文案 | 报错写「请在 Windows 权限中…」、技术黑话 | 改中性大白话 + 失败横条加「去依赖体检」按钮 | `tauri-bridge.js`（2026-06 单文件桥，现已分层为 `src/shared/bridge-shared-helpers.js` 等） / `index.html` / `linux_system.rs` |
 | ③ 识别引擎 | Linux 没有 ASR 引擎/模型 | 用开源 **SenseVoice.cpp**（llama.cpp 系 gguf）+ shim 接入 | `scripts/asr/` |
 
 ## 二、引擎：SenseVoice.cpp
