@@ -1777,7 +1777,11 @@ fn stage_rescue_candidates(
         );
     }
     let file = fs::File::open(spill.path()).context("open checkpoint untracked listing spill")?;
-    let mut staged = Vec::new();
+    // 第一遍（round-7 审 P-2）：先收集全部通过过滤的候选（敏感匹配、存在、
+    // 非符号链接），再用一次 `git check-ignore --pathspec-from-file` 批量判
+    // ignored——旧实现每候选起一个 git 进程（每个 5-15ms），大候选集上一
+    // 次回退要付 O(N) 次进程启动。
+    let mut candidates: Vec<String> = Vec::new();
     for_each_listing_record(std::io::BufReader::new(file), |path| {
         if path.is_empty() || !secret_path_matches(path) {
             return Ok(());
@@ -1798,9 +1802,13 @@ fn stage_rescue_candidates(
         if metadata.file_type().is_symlink() {
             return Ok(());
         }
-        let ignored = git(repo, execution_root, &["check-ignore", "-q", "--", path])
-            .map(|output| output.status.success())
-            .unwrap_or(false);
+        candidates.push(path.to_string());
+        Ok(())
+    })?;
+    let ignored_set = batch_check_ignored(repo, execution_root, &candidates)?;
+    let mut staged = Vec::new();
+    for path in &candidates {
+        let ignored = ignored_set.contains(path.as_str());
         if ignored {
             if flip_dirs.is_none() {
                 flip_dirs = Some(snapshot_ignore_flip_dirs(repo, execution_root)?);
@@ -1810,10 +1818,11 @@ fn stage_rescue_candidates(
             // 的 None 分支跳过忽略恢复检查，与「不阻断回退」的函数主旨一致。
             if let Some(flip_dirs) = flip_dirs.as_deref() {
                 if !ignore_flip_possible(path, flip_dirs) {
-                    return Ok(());
+                    continue;
                 }
             }
         }
+        let absolute = execution_root.join(path);
         let destination = keep_dir.join(path);
         if let Some(parent) = destination.parent() {
             fs::create_dir_all(parent)
@@ -1821,10 +1830,47 @@ fn stage_rescue_candidates(
         }
         fs::copy(&absolute, &destination)
             .with_context(|| format!("暂存待保留的敏感文件失败: {path}"))?;
-        staged.push(path.to_string());
-        Ok(())
-    })?;
+        staged.push(path.clone());
+    }
     Ok(staged)
+}
+
+/// One-shot ignored set for the rescue candidates (round-7 review P-2): a
+/// single `git check-ignore --pathspec-from-file` replaces one process spawn
+/// per candidate. Failure keeps the set empty — the conservative direction,
+/// identical to how the per-path probe treated a spawn failure (every
+/// candidate counts as not-ignored and gets staged for rescue).
+fn batch_check_ignored(
+    repo: &Path,
+    execution_root: &Path,
+    candidates: &[String],
+) -> Result<std::collections::HashSet<String>> {
+    if candidates.is_empty() {
+        return Ok(std::collections::HashSet::new());
+    }
+    let spill = CheckpointSpill::create(repo)?;
+    let mut pathspec = candidates.join("\0");
+    pathspec.push('\0');
+    fs::write(spill.path(), pathspec.as_bytes()).context("写 check-ignore pathspec 暂存失败")?;
+    let pathspec_arg = format!("--pathspec-from-file={}", spill.path().to_string_lossy());
+    let output = git(
+        repo,
+        execution_root,
+        &["check-ignore", "-z", "--pathspec-file-nul", &pathspec_arg],
+    )?;
+    let mut ignored = std::collections::HashSet::new();
+    // git 语义：0 = 有 ignored 命中（stdout 列出），1 = 无一命中（空集），
+    // 其余 = 真实失败 → 保守空集。
+    if output.status.code().is_some_and(|code| code > 1) {
+        return Ok(ignored);
+    }
+    for record in output.stdout.split(|byte| *byte == 0u8) {
+        if record.is_empty() {
+            continue;
+        }
+        ignored.insert(String::from_utf8_lossy(record).into_owned());
+    }
+    Ok(ignored)
 }
 
 /// 快照跟踪的 `.gitignore` 中，与其写回前生效内容不一致的目录前缀集。这些

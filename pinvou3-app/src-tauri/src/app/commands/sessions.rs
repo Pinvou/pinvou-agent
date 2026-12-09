@@ -584,6 +584,46 @@ where
     turn_id
 }
 
+/// Count-only twin of [`start_turn_anchored_async`] for the append-send
+/// paths whose anchor is exactly `messages.len()` (chat send, plan accept):
+/// the durable metadata count answers it at a byte-scan cost instead of a
+/// full transcript parse (round-7 review P-1). A missing/zero/unreadable
+/// count falls back to the authoritative full load, so legacy records and
+/// genuinely empty transcripts behave exactly as before.
+pub(crate) async fn start_turn_anchored_count_async(
+    store: SessionStore,
+    session_id: String,
+    anchor_pending_replacement: bool,
+    epoch: Option<u64>,
+) -> String {
+    let counted_session_id = session_id.clone();
+    let index = tokio::task::spawn_blocking(move || {
+        store
+            .durable_message_count(&counted_session_id)
+            .or_else(|| {
+                store
+                    .load(&counted_session_id)
+                    .ok()
+                    .map(|session| session.messages.len())
+            })
+    })
+    .await
+    .unwrap_or(None);
+    let turn_id = crate::features::assistant::timing::start_turn_registered(
+        &session_id,
+        epoch,
+        anchor_pending_replacement,
+    );
+    if let Some(message_index) = index {
+        crate::features::assistant::timing::bind_turn_message_index(
+            &session_id,
+            &turn_id,
+            message_index,
+        );
+    }
+    turn_id
+}
+
 /// The anchor's message index: None when the session cannot be loaded (the
 /// timing entry still registers, without a message anchor).
 fn read_message_index(

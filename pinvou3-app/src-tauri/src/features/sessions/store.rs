@@ -223,7 +223,9 @@ impl SessionStore {
 
     /// Test-only boot over an isolated scheduled root (all callers are
     /// `cfg(test)`). Mirrors [`Self::boot_for_process_startup`] by converging
-    /// the legacy binding table explicitly after the shared boot sequence.
+    /// the legacy binding table explicitly inside `boot_inner_with`, before
+    /// retention runs (round-7 review D-5: this comment previously claimed
+    /// the migration ran "after the shared boot sequence").
     #[cfg(test)]
     pub(crate) fn boot_with_scheduled_root(scheduled_root: PathBuf) -> Result<Self> {
         Self::boot_inner_with(scheduled_root, false, true)
@@ -877,6 +879,37 @@ impl SessionStore {
         for hook in hooks {
             hook(id);
         }
+    }
+
+    /// Cheap durable message count for the send-path anchor (round-7 review
+    /// P-1): deserializes only the metadata projection of the record — serde
+    /// skips the messages array without building `Message` values, so a
+    /// multi-megabyte transcript costs a byte scan instead of a full parse.
+    /// Every in-repo writer maintains
+    /// `metadata.message_count == messages.len()` (update_messages, engine
+    /// persist, admitted display, fork, import all set it), so this matches
+    /// what `load` would count. `None` = record absent/unreadable/zero —
+    /// the caller falls back to the full load (a zero count is
+    /// indistinguishable from a legacy record without the field, and the
+    /// full load is trivial for an empty transcript).
+    pub fn durable_message_count(&self, id: &str) -> Option<usize> {
+        if validate_session_id(id).is_err() {
+            return None;
+        }
+        let path = self.manager.sessions_dir().join(format!("{id}.json"));
+        let bytes = std::fs::read(path).ok()?;
+        #[derive(serde::Deserialize)]
+        struct RecordProjection {
+            metadata: RecordMetadataProjection,
+        }
+        #[derive(serde::Deserialize)]
+        struct RecordMetadataProjection {
+            #[serde(default)]
+            message_count: usize,
+        }
+        let projection: RecordProjection = serde_json::from_slice(&bytes).ok()?;
+        let count = projection.metadata.message_count;
+        (count > 0).then_some(count)
     }
 
     /// Distinguish "no record on disk" from a real classification failure.

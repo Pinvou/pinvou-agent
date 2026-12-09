@@ -512,9 +512,9 @@ pub async fn move_session_to_project(
     sessions: State<'_, SessionStore>,
     acp_pool: State<'_, AcpPool>,
 ) -> Result<MoveSessionOutcome, String> {
-    // 先确认会话真实存在:session_kind 对未知 id 不触盘、直接返回 Chat,
-    // 单靠它会把无效 id 写进归属表,因此像 set_session_pinned 一样补一次
-    // 真实 load。scheduled-run 的拒绝是归属域自身的产品决策(归属表只收
+    // 先确认会话真实存在:session_kind 现在对未知 id 硬失败（classify 拒绝，
+    // round-3 c632e6091 起），单靠它无法区分「不存在」与「损坏」,因此像
+    // set_session_pinned 一样补一次真实 load。scheduled-run 的拒绝是归属域自身的产品决策(归属表只收
     // chat 会话)——兄弟元数据命令(delete/rename/pin)并不拒绝
     // scheduled-run,此处不与它们同口径。
     // Aux conversations are anchored to their main session (round-34

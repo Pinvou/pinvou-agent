@@ -4677,6 +4677,35 @@ fn session_model_update_rolls_back_memory_when_sidecar_write_fails() {
     );
 }
 
+/// round-7 review P-1: the metadata projection used by the send-path count
+/// anchor must stay in lockstep with what `load` counts across the write
+/// surface — update_messages, engine persist, and the missing-record case.
+#[test]
+fn durable_message_count_tracks_the_durable_transcript() {
+    let (store, _guard) = isolated_store();
+    let session = store
+        .create_new("/model".into(), None, std::env::temp_dir())
+        .expect("create");
+    let id = session.metadata.id.clone();
+    store
+        .update_messages(&id, vec![user_text("one"), user_text("two")])
+        .expect("update messages");
+    assert_eq!(
+        store.durable_message_count(&id),
+        Some(2),
+        "metadata projection must match load().messages.len() after update_messages"
+    );
+    assert_eq!(
+        store.durable_message_count(&id),
+        store.load(&id).ok().map(|s| s.messages.len()),
+    );
+    assert_eq!(
+        store.durable_message_count("no-such-session"),
+        None,
+        "absent records fall back to the caller's full-load path"
+    );
+}
+
 /// round-7 review B-1: the delete gate's idempotency probe must treat a
 /// clean on-disk NotFound as "missing" (idempotent delete), an existing
 /// chat record as present, a scheduled run as present, and a malformed id

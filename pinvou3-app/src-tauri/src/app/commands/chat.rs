@@ -357,10 +357,11 @@ pub(crate) async fn chat_with_reservation(
     }
     let send_started_at = std::time::Instant::now();
     // 追加发送:本轮用户消息即将落在会话记录的末尾,该下标作为在飞轮次的锚点。
-    let timing_turn_id = super::sessions::start_turn_anchored_async(
+    // round-7 审 P-1:锚点就是 messages.len()，走元数据投影的计数变体，
+    // 免掉每条发送一次的全量转写读+解析（大转写每次发送 10-150ms）。
+    let timing_turn_id = super::sessions::start_turn_anchored_count_async(
         store.clone(),
         sid.clone(),
-        |messages| Some(messages.len()),
         false,
         Some(reservation.generation()),
     )

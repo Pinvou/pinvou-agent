@@ -1038,7 +1038,7 @@ function recordPinvouSceneForMessage(sid, pos, scene) { return pinvouSharedtauri
     voice: function () { return voiceFeature; },
     state, invoke, TAURI,
     // sessionStates（B/A 共有字段）：chat.js 的后台工作集/队列读它；A 版与
-    // remoteProxyDrafts 同行，剥离远控键时勿随行丢失（sync 修复）。
+    // 独立常量（旧 remoteProxyDrafts 概念已随闭源链剥离），剥离远控键时勿随行丢失（sync 修复）。
     sessionStates,
     turnUsageDirty,
     personaPlaceholderTitles,

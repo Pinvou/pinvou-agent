@@ -3823,6 +3823,14 @@ impl EnginePool {
     /// persisted handoff acceptance path: refuses when the session's current
     /// binding (or, for a clearing switch, the global default) moved since
     /// the caller observed it, or when a turn is in flight.
+    ///
+    /// Disclosure (round-7 review T-12): no in-repo caller passes the
+    /// `if_idle`/`expected_*` guards today — the GUI lanes take the legacy
+    /// unfenced [`Self::switch_session_model`]. The fenced path exists for
+    /// the public command surface (`set_session_model`, which remote-control
+    /// allowlists) and parity with the persisted-handoff acceptance CAS; the
+    /// core is extracted for direct testability. Wire a GUI caller or a
+    /// direct test before extending its semantics.
     pub async fn switch_idle_session_model(
         &self,
         session_id: &str,

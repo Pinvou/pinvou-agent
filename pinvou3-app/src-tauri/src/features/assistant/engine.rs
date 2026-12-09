@@ -2486,8 +2486,9 @@ impl AppEngine {
             _ => anyhow::bail!("reserved turn requires a user-message operation"),
         };
         reservation.prepare_actual_user_content(actual_user_content)?;
-        // 提交令牌沿预约 epoch 反向绑进 timing 登记(发送方在登记后绑定同一
-        // epoch):此后引擎 TurnStarted 回声该令牌时,forwarder 能把引擎轮 id
+        // 提交令牌沿预约 epoch 反向绑进 timing 登记(epoch 已随登记同锁冻结,
+        // 生产路径不再事后绑定——round-7 审 D-5 修正过时叙述):此后引擎
+        // TurnStarted 回声该令牌时,forwarder 能把引擎轮 id
         // 精确绑到这条登记上,终态与 usage 按身份认领,不再依赖队尾(2026-11-26
         // review 指控 3 二轮)。绑定发生在 submit 之前,TurnStarted 不可能抢跑。
         if let Some(token) = submission_id.as_deref() {

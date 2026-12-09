@@ -263,10 +263,10 @@ pub async fn accept_plan(
         super::multiagent::MatchSource(&plan_markdown),
     );
     // 接受计划是一条追加发送的用户消息:落在会话记录末尾,该下标作为在飞轮次的锚点。
-    let timing_turn_id = super::sessions::start_turn_anchored_async(
+    // round-7 审 P-1:同 chat 发送路径，锚点=messages.len() 走计数变体。
+    let timing_turn_id = super::sessions::start_turn_anchored_count_async(
         store.inner().clone(),
         session_id.clone(),
-        |messages| Some(messages.len()),
         false,
         Some(reservation.generation()),
     )
@@ -414,8 +414,11 @@ mod accept_plan_timing_tests {
         .min()
         .map_or(body.len(), |offset| offset);
         let counted = crate::platform::test_support::comment_filtered(&body[..end]);
+        // round-7 审 P-1:计划接受与聊天发送同为追加发送（锚点 = messages
+        // .len()），改走元数据投影的计数变体 start_turn_anchored_count_async
+        // ——注册时序不变，这里钉的「登记→绑 epoch→submit」次序照旧成立。
         let register_at = counted
-            .find("super::sessions::start_turn_anchored_async(")
+            .find("super::sessions::start_turn_anchored_count_async(")
             .expect("accept_plan must register through start_turn_anchored");
         let bind_at = counted[register_at..]
             .find("Some(reservation.generation())")
