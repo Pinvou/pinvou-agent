@@ -692,9 +692,17 @@ export function auditDistCss(assetsDir) {
     // source prefix up to its offset, which is quadratic in the number of
     // violations on a minified single-line stylesheet.
     const lineNumber = indexedLineNumber(code);
+    // The stripped copy is computed once and shared by every scan below
+    // (the inset shorthand included): comments, quoted strings and url()
+    // token bodies cannot carry a real `inset:` declaration, and running
+    // the regex over the raw text flagged `content:"a;inset:0"` and license
+    // headers containing `;inset:` (probed). The replacement is
+    // space-padded with the 1:1 offset invariant, so match indexes and the
+    // excerpt/line attribution below are identical on either copy.
+    const scan = stripCssCommentsAndStrings(code);
     const pattern = /(^|[{};\s])inset\s*:/g;
     let match;
-    while ((match = pattern.exec(code)) !== null) {
+    while ((match = pattern.exec(scan)) !== null) {
       const excerpt = code.slice(Math.max(0, match.index - 40), match.index + 50).replaceAll(/\s+/g, ' ');
       violations.push(
         `dist:${name}:${lineNumber(match.index)}: inset shorthand survives the build — Safari 14.0 cannot parse it (needs 14.1); context: …${excerpt}…`,
@@ -715,7 +723,11 @@ export function auditDistCss(assetsDir) {
     // `@layered` is an ident) with block/declaration-context tracking, so
     // `@layer` tokens inside custom-property value blocks, behind escaped
     // terminators, or after a `;` inside function blocks do not fire either.
-    // Covers the block/anonymous/statement `@layer`
+    // Residual false negatives on malformed input: an unterminated `(`/`[`
+    // component swallows the rest of the sheet per CSS error recovery, and
+    // a bare ident token ending right before `@` (`q@layer …`) is not a
+    // rule start — neither shape is emitted by lightningcss. Covers the
+    // block/anonymous/statement `@layer`
     // forms, case-insensitively (CSS at-keywords are ASCII case-insensitive).
     // The import form (`@import … layer|layer(name)`) carries no `@layer`
     // substring, so the @import preludes are parsed separately: the prelude
@@ -726,7 +738,6 @@ export function auditDistCss(assetsDir) {
     // layer clause after it fires — `layer(` inside the URL never does and
     // the clause is caught in any position (after supports(), before/after
     // the media query, bare or named).
-    const scan = stripCssCommentsAndStrings(code);
     // One context walk collects both keywords; the violation line numbers
     // come from a shared index instead of a per-violation prefix scan.
     const atRules = findAtRulePositions(scan);
