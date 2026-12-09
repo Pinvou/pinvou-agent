@@ -39,11 +39,18 @@ try {
     'requested≠preMode 且回读不变 = 写前拒绝实证（不得渲染 effective）');
   assert.equal(classifySwitchFailure('yolo', 'plan', 'yolo'), 'rejected',
     '反方向同判（Yolo→Plan 被拒）');
-  // 写已落地、仅热同步失败：回读离开切换前档位——唯一允许渲染
+  // 写已落地、仅热同步失败：回读 == requested——唯一允许渲染
   // modeSyncFailedEffective（durabilityNotice）的臂。
   assert.equal(classifySwitchFailure('plan', 'yolo', 'yolo'), 'effective',
     '回读 = requested ≠ preMode：写已落地，"已生效但同步失败"回执');
   assert.equal(classifySwitchFailure('auto', 'yolo', 'yolo'), 'effective');
+  // 第三档位回读（JensenChen28 10:52Z P2）：回读 ≠ preMode 但 ≠ requested
+  // ——那是另一次切换的落地，与本失败无关，绝不能把被拒目标记功到别人的
+  // 切换上（旧臂对任何 ≠ preMode 的回读都返回 effective，此处钉收紧）。
+  assert.equal(classifySwitchFailure('plan', 'auto', 'yolo'), 'ambiguous',
+    'pre=Plan、被拒目标=Auto、权威回读=Yolo：不得声称被拒目标已生效');
+  assert.equal(classifySwitchFailure('plan', 'yolo', 'auto'), 'ambiguous',
+    '第三档位回读（非 requested）：歧义');
   // 歧义：同档请求回读不变（写可能已落地且发布失败，也可能没落地）——
   // 保守普通失败回执，不声称已生效。
   assert.equal(classifySwitchFailure('plan', 'plan', 'plan'), 'ambiguous',

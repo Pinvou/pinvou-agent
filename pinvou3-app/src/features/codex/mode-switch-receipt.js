@@ -11,16 +11,18 @@
 
 /// 判别结果（渲染臂）：
 /// - 'rejected'   写前拒绝实证（requested ≠ preMode 且回读仍为 preMode）
-/// - 'effective'  写已落地、仅热同步失败（回读 ≠ preMode）→ 唯一允许渲染
+/// - 'effective'  写已落地、仅热同步失败（回读 == requested）→ 唯一允许渲染
 ///                "已生效但同步失败"回执（durabilityNotice）的臂
-/// - 'ambiguous'  回读不变但无法证明写前拒绝（同档请求 preMode === target，
-///                或回读缺失）→ 保守普通失败回执（不声称已生效）
+/// - 'ambiguous'  回读无法归因于本切换（回读不变，或回读是第三档位——那是
+///                另一次切换的落地，与本失败无关；JensenChen28 10:52Z P2：
+///                旧臂对任何 ≠ preMode 的回读都声称 effective，会把被拒目标
+///                记功到别人的切换上）→ 保守普通失败回执（不声称已生效）
 /// - 'unanchored' 无锚点面（芯片归属检查失败 / preMode 或 target 缺失）→
 ///                保守普通失败回执
 export function classifySwitchFailure(preMode, requestedMode, effectiveMode) {
   if (preMode == null || requestedMode == null) return 'unanchored';
   if (effectiveMode == null) return 'ambiguous';
   if (requestedMode !== preMode && effectiveMode === preMode) return 'rejected';
-  if (effectiveMode !== preMode) return 'effective';
+  if (requestedMode !== preMode && effectiveMode === requestedMode) return 'effective';
   return 'ambiguous';
 }
