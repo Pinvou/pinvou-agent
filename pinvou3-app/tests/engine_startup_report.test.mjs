@@ -158,9 +158,9 @@ test('equal timestamps are a genuine zero, not an inversion', async () => {
   // FALSE — a `<=` mutation would mislabel it as an anomaly.
   const root = await mkdtemp(path.join(os.tmpdir(), 'pinvou-engine-turn-equal-'));
   try {
-    const session = path.join(root, 'private-session-id');
-    await mkdir(session);
-    await writeFile(path.join(session, 'timing_events.jsonl'), startupTurn('eq-turn', 'cold', 420, {
+    const dir = path.join(root, 'private-session-id');
+    await mkdir(dir);
+    await writeFile(path.join(dir, 'timing_events.jsonl'), startupTurn('eq-turn', 'cold', 420, {
       start: 1_000,
       ready: 1_505,
       turnStarted: 1_505,
@@ -175,6 +175,47 @@ test('equal timestamps are a genuine zero, not an inversion', async () => {
     assert.equal(samples[0].turn_started_to_first_output_inverted, false);
   } finally {
     await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('corrupt timestamp values degrade to legacy rows instead of fabricating samples', async () => {
+  // The sidecar is app-written i64 epoch milliseconds; the strict reader
+  // must treat anything that is not a finite JSON number as corrupt.
+  // `Number(true)`/`Number([])` used to fabricate 1/0 ms samples (probed
+  // round-5); a numeric string was silently accepted. All of them now
+  // produce a null pair, which surfaces as a legacy row (smaller n) — the
+  // same fail-visible direction as the clamps. A revert to bare Number()
+  // turns this red: `true` would produce ready_to_turn_started_ms = 1.
+  const corrupt = [
+    ['boolean-true', true],
+    ['empty-array', []],
+    ['numeric-string', '1490'],
+  ];
+  for (const [label, value] of corrupt) {
+    const root = await mkdtemp(path.join(os.tmpdir(), `pinvou-engine-corrupt-${label}-`));
+    try {
+      const session = path.join(root, 'private-session-id');
+      await mkdir(session);
+      const events = turnEvents(`corrupt-${label}`, 'cold', 420, 1_000).split('\n')
+        .map((line) => {
+          const event = JSON.parse(line);
+          if (event.engine_startup) {
+            event.engine_startup.engine_turn_started_timestamp = value;
+          }
+          return JSON.stringify(event);
+        })
+        .join('\n');
+      await writeFile(path.join(session, 'timing_events.jsonl'), events);
+      const samples = await collectEngineStartupSamples(root);
+      assert.equal(samples.length, 1, `${label}: the turn must still collect`);
+      assert.equal(samples[0].engineTurnStarted ?? null, null, `${label}: the corrupt stamp must read as absent`);
+      assert.equal(samples[0].ready_to_turn_started_ms ?? null, null,
+        `${label}: a corrupt stamp must yield a legacy pair, not a fabricated duration`);
+      assert.equal(samples[0].ready_to_turn_started_inverted, false,
+        `${label}: a legacy pair must not be flagged inverted`);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
   }
 });
 

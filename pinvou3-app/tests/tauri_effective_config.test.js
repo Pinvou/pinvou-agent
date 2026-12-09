@@ -156,6 +156,12 @@ assert.deepEqual(
   fs.rmSync(root, { recursive: true, force: true });
 }
 
+// Hermeticity stub for the linux/darwin/default-architecture fixtures:
+// without it the default stageWindowsRuntime call would exercise the real
+// windows-runtime module on every host. Disclosed side effect (round-5):
+// the stub also drops this file's only implicit pin of
+// stageWindowsRuntime's off-win32 null guard — the windows contracts cover
+// the win32 side; nothing pins that guard directly.
 const noRuntime = () => null;
 
 // Windows 工具链与 rustc stack wrapper 的行为契约(隔离 RUSTUP_HOME、账号
@@ -598,6 +604,47 @@ assert.throws(
   /缺少配置值/u,
   "an empty attached `-c=` value must refuse like a missing --config value",
 );
+assert.throws(
+  () => configSpecs(["--config="]),
+  /缺少配置值/u,
+  "an empty long-form `--config=` value must refuse like its short form",
+);
+// Combined-short group members (`-dc x`, `-dcx`, `-dc=x`): clap merges the
+// boolean shorts with one value-taking short, and the pinned CLI applies the
+// value exactly like `--config x` (probed: `bundle -dc '{'` → "invalid value
+// '{' for '--config <CONFIG>'"). A staging config carried this way used to be
+// invisible to every scanner — the gate missed it and the legacy path
+// silently degraded the staging (probed end-to-end through a symlinked
+// parent segment, round-5 fix).
+for (const groupSpelling of [
+  ["-dc", validatedNsisOverlay],
+  ["-dc" + validatedNsisOverlay],
+  ["-dc=" + validatedNsisOverlay],
+]) {
+  assert.equal(
+    usesValidatedNsisStaging(
+      ["bundle", "--bundles", "nsis", ...groupSpelling],
+      { verify: () => {} },
+    ),
+    true,
+    `the ${JSON.stringify(groupSpelling[0])} combined-short config spelling must engage the gate`,
+  );
+  assert.throws(
+    () => usesValidatedNsisStaging(["build", ...groupSpelling]),
+    /serves only the `tauri bundle` flow/u,
+    `the ${JSON.stringify(groupSpelling[0])} combined-short config spelling must refuse on the build door`,
+  );
+}
+assert.deepEqual(
+  configSpecs(["bundle", "-db", "nsis", "-dc", "x"]),
+  ["x"],
+  "a `-b` group member must not be misread as a config; only the `-c` member carries the value",
+);
+assert.throws(
+  () => configSpecs(["bundle", "-dc="]),
+  /缺少配置值/u,
+  "an empty combined-short `-dc=` value must refuse like `-c=`",
+);
 // Spelling completeness matrix: every CLI-applied spelling of each
 // wrapper-owned token must reach the scanner that owns its decision. This
 // is the net under the per-spelling pins above — the drift bugs this PR's
@@ -624,15 +671,22 @@ for (const configSpelling of [
 }
 // Bundle-type spellings keep the skip path for exactly-nsis; only the
 // multi-value space form can hide a second type in its value run (the `=`
-// and attached forms take one value, so a trailing `msi` becomes a
-// positional the CLI rejects at arg-parse — loud, out of the gate's
-// contract), while comma lists hide one in every spelling:
+// and attached forms take exactly one value upstream — probed on the pinned
+// CLI: `bundle -bnsis msi` rejects the trailing token at arg-parse with
+// "unexpected argument 'msi' found", so nothing bundles and the wrapper's
+// single-value read is safe), while comma lists hide one in every spelling:
 for (const nsisSpelling of [
   ["--bundles", "nsis"],
   ["-b", "nsis"],
   ["--bundles=nsis"],
   ["-b=nsis"],
   ["-bnsis"],
+  // Combined-short group members: upstream reads `-db nsis`/`-dbnsis`
+  // exactly like `-b nsis` (probed), so the target scan must see them or
+  // `-db nsis` would resolve to the default [msi, nsis].
+  ["-db", "nsis"],
+  ["-dbnsis"],
+  ["-db=nsis"],
 ]) {
   assert.equal(
     usesValidatedNsisStaging(
@@ -663,6 +717,52 @@ assert.throws(
   ),
   /serves only the nsis bundle/u,
   "a comma list hiding msi must refuse at the target gate",
+);
+assert.throws(
+  () => usesValidatedNsisStaging(
+    ["bundle", "-b", "nsis,msi", "--config", validatedNsisOverlay],
+  ),
+  /serves only the nsis bundle/u,
+  "a short space-form comma list hiding msi must refuse at the target gate",
+);
+assert.throws(
+  () => usesValidatedNsisStaging(
+    ["bundle", "-b=nsis,msi", "--config", validatedNsisOverlay],
+  ),
+  /serves only the nsis bundle/u,
+  "a short equals-form comma list hiding msi must refuse at the target gate",
+);
+assert.throws(
+  () => usesValidatedNsisStaging(
+    ["bundle", "-dbnsis,msi", "--config", validatedNsisOverlay],
+  ),
+  /serves only the nsis bundle/u,
+  "a combined-short comma list hiding msi must refuse at the target gate",
+);
+assert.throws(
+  () => bundlesNonePlan(["build", "--bundles", "none", "-dbnsis"]),
+  /conflicting --bundles requests/u,
+  "a combined-short real type next to an absorbed none must refuse",
+);
+assert.throws(
+  () => bundlesNonePlan(["build", "--bundles", "none", "-db", "nsis"]),
+  /conflicting --bundles requests/u,
+  "a combined-short space-form real type next to an absorbed none must refuse",
+);
+assert.deepEqual(
+  extractBundlesNone(["build", "-dbnone"]),
+  { args: ["build"], noBundle: true },
+  "the combined-short -dbnone spelling must be absorbed like -bnone",
+);
+assert.deepEqual(
+  extractBundlesNone(["build", "-db", "none"]),
+  { args: ["build"], noBundle: true },
+  "the combined-short space-form -db none spelling must be absorbed",
+);
+assert.deepEqual(
+  extractBundlesNone(["build", "-dbnsis"]),
+  { args: ["build", "-dbnsis"], noBundle: false },
+  "a combined-short real-type value must stay for the CLI (not be absorbed as none)",
 );
 assert.throws(
   () => usesValidatedNsisStaging(
@@ -1421,6 +1521,60 @@ assert.throws(
   /is not the NSIS staging config/u,
   "only the canonical staging config may take the skip path",
 );
+
+// Alias spellings the lexical resolver cannot normalize: `path.resolve` is
+// purely lexical, so a symlinked parent segment (`alias → src-tauri`,
+// spelled `-c alias/target/release/nsis-stage/…`) leaves the text
+// non-end-anchored while the CLI's file reads still open the REAL staging
+// config — probed end-to-end round-5, where the gate silently returned
+// false and the legacy path degraded the staging. The matcher must compare
+// realpaths for every spec whose basename resembles the staging config's.
+// A same-named copy at another path keeps riding the legacy path by design
+// (the gate's contract is the staged file's identity — recorded
+// follow-up), and the realpath seam needs no symlink privilege beyond this
+// fixture, so hosts without it skip the block loudly.
+{
+  const aliasSpec = "alias/target/release/nsis-stage/tauri.nsis-stage.conf.json";
+  let linked = true;
+  try {
+    fs.symlinkSync(NSIS_TAURI_ROOT, path.join(NSIS_STAGING_ROOT, "alias"), "dir");
+  } catch {
+    linked = false;
+    console.log("    # skipped: symlink privilege unavailable for the alias fixture");
+  }
+  if (linked) {
+    writeNsisStaging();
+    assert.equal(
+      usesValidatedNsisStaging(
+        ["bundle", "--bundles", "nsis", "-c", aliasSpec],
+        { tauriRoot: NSIS_TAURI_ROOT, verify: () => {} },
+      ),
+      true,
+      "a staging config reached through a symlinked parent segment must engage the gate",
+    );
+    assert.throws(
+      () => usesValidatedNsisStaging(["build", "-c", aliasSpec], { tauriRoot: NSIS_TAURI_ROOT }),
+      /serves only the `tauri bundle` flow/u,
+      "an alias spelling must refuse on the build door like the canonical spelling",
+    );
+    assert.equal(
+      usesValidatedNsisStaging(
+        ["bundle", "--bundles", "nsis", "-dc", aliasSpec],
+        { tauriRoot: NSIS_TAURI_ROOT, verify: () => {} },
+      ),
+      true,
+      "the alias spelling must also engage through a combined-short -dc group",
+    );
+    assert.equal(
+      usesValidatedNsisStaging(
+        ["bundle", "--bundles", "nsis", "-c", "src-tauri/../src-tauri/target/release/nsis-stage/tauri.nsis-stage.conf.json"],
+        { tauriRoot: NSIS_TAURI_ROOT, verify: () => {} },
+      ),
+      true,
+      "the canonical file through a lexical spelling must still engage (control)",
+    );
+  }
+}
 
 // Windows-legal case and separator variants of the staging path must still
 // trip the gate: a case-sensitive suffix test would fail open to the legacy
