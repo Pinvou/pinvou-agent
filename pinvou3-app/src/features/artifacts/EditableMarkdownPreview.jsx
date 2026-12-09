@@ -440,10 +440,10 @@ const EditableMarkdownPreview = forwardRef(function EditableMarkdownPreview({
     // (2026-11-27 评审 P2-3)。净零编辑(打字后又撤销回基线)走缓存模块的
     // 「干净预览不登记」不变式——删除既有记录而不是照登记:记录的基线仍与
     // 磁盘吻合,留着会把撤销前的内容当可恢复草稿,重挂时把用户的撤销吞掉。
-    if (next !== lastSavedRef.current) {
-      rememberMarkdownDraft(artifact?.path, next, lastSavedRef.current);
-    } else {
+    if (next === lastSavedRef.current) {
       discardMarkdownDraft(artifact?.path);
+    } else {
+      rememberMarkdownDraft(artifact?.path, next, lastSavedRef.current);
     }
     setDraft(next);
     if (!aiInputOpen) setSelectionUi(null);
