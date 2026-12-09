@@ -175,8 +175,8 @@ jobs:
           cd "$tmp"
           cargo init --name wrapper_smoke
           mkdir -p .cargo scripts
-          cp "$GITHUB_WORKSPACE/pinvou3-app/src-tauri/scripts/rustc-stack-wrapper" scripts/ 2>/dev/null || true
-          cp "$GITHUB_WORKSPACE/pinvou3-app/src-tauri/scripts/rustc-stack-wrapper.rs" scripts/ 2>/dev/null || true
+          cp "$GITHUB_WORKSPACE/pinvou3-app/src-tauri/scripts/rustc-stack-wrapper" scripts/
+          cp "$GITHUB_WORKSPACE/pinvou3-app/src-tauri/scripts/rustc-stack-wrapper.rs" scripts/
           chmod +x scripts/rustc-stack-wrapper 2>/dev/null || true
           # 直接执行 wrapper,第一个参数是 env:输出应包含注入后的 RUST_MIN_STACK
           unset RUST_MIN_STACK
