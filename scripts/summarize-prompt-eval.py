@@ -118,7 +118,14 @@ def planned_turn_counts(directory, manifest):
             for case in manifest.get("scenarios") or []:
                 key = (variant, model, repetition, case)
                 fixture = directory / f"m{index}-r{repetition}-{case}" / "case.json"
+                if not fixture.exists():
+                    continue
                 if not fixture.is_file():
+                    # 在场但不是普通文件（如被换成目录）：计划轮数同样不可
+                    # 判定，与损坏 case.json 同入 degraded，而不是按未启动
+                    # trial 跌进 missing 弱口径冒充 complete（round-7 评审
+                    # m-2；community 侧 manifest_of 对同形输入直接拒绝）。
+                    degraded.append(key)
                     continue
                 try:
                     prompts = json.loads(fixture.read_text(encoding="utf-8")).get("prompts")
@@ -241,12 +248,23 @@ def main():
                 raise ValueError(f"{path}:{number}: unreadable receipt line ({error})") from error
             # 去重/分组键用稳定 id（model_id，缺失时回退 model 兼容旧回执）；
             # model 显示名不参与聚合（round-i 评审，与 community 汇总同口径）。
-            key = (row["variant"], family_stats.model_key(row), row["repetition"], row["scenario"], row["turn"])
+            # 缺字段点名文件与行号（round-7 评审 m-4）：JSON 合法但 schema
+            # 缺键时裸 KeyError 无从定位是哪份回执的哪一行。
+            try:
+                variant = row["variant"]
+                model = family_stats.model_key(row)
+                repetition = row["repetition"]
+                scenario = row["scenario"]
+                turn = row["turn"]
+            except KeyError as error:
+                raise ValueError(
+                    f"{path}:{number}: receipt row missing field {error}") from error
+            key = (variant, model, repetition, scenario, turn)
             if key in keys:
                 raise ValueError(f"duplicate receipt: {key}")
             keys.add(key)
             part.append(row)
-            groups[(row["variant"], family_stats.model_key(row))].append(row)
+            groups[(variant, model)].append(row)
         manifest = family_stats.manifest_of(path)
         if manifest is not None:
             # 逐份输入按其自身运行计划核对完成度（round-16 评审 P2）：中断

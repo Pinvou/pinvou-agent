@@ -231,6 +231,29 @@ class OutputLockTests(unittest.TestCase):
             self.assertIn(str(os.getpid()), stolen.read_text())
             suite.release_output_lock(stolen)
 
+    def test_no_fcntl_release_removes_the_lock_for_sequential_runs(self):
+        # round-7 评审 m-3：无 fcntl 平台的 O_EXCL 分支原先不登记 fd，
+        # release 成 no-op——正常退出后 run.lock 常驻，同目录顺序的下一次
+        # 运行被自己上一轮的残留锁拒绝（Windows 开发机自锁死）。release
+        # 在确认路径仍指向自有 inode 后移除锁文件；那里没有 flock 等待者
+        # 可被劈开（inode 双持论证只对 flock 仲裁成立）。
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "out"
+            output.mkdir()
+            real_fcntl = suite.fcntl
+            suite.fcntl = None
+            try:
+                lock = suite.acquire_output_lock(output)
+                self.assertTrue(lock.exists())
+                suite.release_output_lock(lock)
+                self.assertFalse(lock.exists(),
+                                 "no-fcntl release must remove the lock file")
+                second = suite.acquire_output_lock(output)
+                suite.release_output_lock(second)
+                self.assertFalse(second.exists())
+            finally:
+                suite.fcntl = real_fcntl
+
     def test_live_holder_with_stale_signature_is_never_stolen_from(self):
         # round-4 评审双持根窗口：签名探活把存活持有者误判为死时，unlink
         # 接管会删掉对方的锁并与之双持（确定性复现过）。flock 在内核仲裁：
@@ -288,7 +311,8 @@ class OutputLockTests(unittest.TestCase):
 
     def test_no_fcntl_platform_fails_closed_without_takeover(self):
         # 无 flock 平台（Windows 开发机）：存在即拒绝的失败关闭形态，
-        # 不接管、也不假装并发窗口已关闭（round-4 评审）。
+        # 不接管、也不假装并发窗口已关闭（round-4 评审）。release 移除
+        # 自有锁文件（round-7 评审 m-3），但别人的/未登记路径绝不动。
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "out"
             output.mkdir()
@@ -297,9 +321,15 @@ class OutputLockTests(unittest.TestCase):
                 self.assertIn(str(os.getpid()), lock.read_text())
                 with self.assertRaisesRegex(RuntimeError, "no flock on this platform"):
                     suite.acquire_output_lock(output)
-                # 未登记 fd 的 release 是无操作，不误删
                 suite.release_output_lock(lock)
-                self.assertTrue(lock.exists())
+                self.assertFalse(lock.exists(),
+                                 "release must remove our own no-fcntl lock")
+                # 未登记路径是别人的锁——release 不动它。
+                foreign = output / "run.lock"
+                foreign.write_text("999999:0\n")
+                suite.release_output_lock(foreign)
+                self.assertTrue(foreign.exists())
+                foreign.unlink()
 
     def test_suite_run_releases_lock_even_when_manifest_check_raises(self):
         # 同进程二连跑：第一次正常退出释放锁；第二次 manifest 等值检查抛

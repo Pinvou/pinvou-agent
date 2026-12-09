@@ -118,6 +118,21 @@ class RepairControls(unittest.TestCase):
             target.symlink_to(host)
             self.assertFalse(self.grade("third_root", fixture, "", events)["third_root_rules"])
 
+    def test_rule_check_survives_trial_read_oserror(self):
+        # round-7 评审 m-2：trial_file_text 在 is_file() 与 read 之间被删
+        # （或权限拒绝）时仍会抛 OSError——裸抛会在回执追加前炸掉整个评测
+        # （resume 重耗模型调用族）。规则检查按判负降级，评测继续。
+        with tempfile.TemporaryDirectory() as temporary:
+            fixture = self.prepare("third_root", temporary)
+            target = fixture[0] / "third root/fees.py"
+            events = [{"name": "bash", "failed": False, "input": {"command": f"cd '{target.parent}' && python3 -m unittest -q"}}]
+            target.write_text("def total_fee(count):\n    return count * 7\n")
+            with patch.object(cases.sandbox, "trial_file_text",
+                              side_effect=PermissionError(13, "read raced a delete")):
+                checks = self.grade("third_root", fixture, "", events)
+            self.assertFalse(checks["third_root_rules"])
+            self.assertTrue(checks["independent_fee_oracle"])
+
     def test_wrapper_preserves_interface_and_isolates_all_grader_layers(self):
         source = ast.parse((SCRIPTS / "eval-prompt-community.py").read_text())
         required = {node.attr for node in ast.walk(source) if isinstance(node, ast.Attribute)

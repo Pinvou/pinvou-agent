@@ -801,6 +801,26 @@ class CorruptPlanFixtureDegradationTests(PlanFixturesMixin, unittest.TestCase):
         strict = self.run_cli("summarize-prompt-eval.py", [root / "results.jsonl"], "--strict")
         self.assertNotEqual(strict.returncode, 0, "--strict must refuse degraded completeness")
 
+    def test_directory_case_json_counts_as_degraded_not_started(self):
+        # round-7 评审 m-2：case.json 在场但不是普通文件（被换成目录）时
+        # 原先按「未启动 trial」跳过——对账跌进 missing 弱口径冒充
+        # complete。与损坏 case.json 同入 degraded。
+        root, _ = self.corrupt_layout("{}")
+        (root / "m0-r0-artifact" / "case.json").unlink()
+        (root / "m0-r0-artifact" / "case.json").mkdir()
+        manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
+        counts, degraded = legacy.planned_turn_counts(root, manifest)
+        self.assertEqual(counts, {})
+        self.assertEqual(degraded, [("candidate", "profile-a", 0, "artifact")])
+        result = self.run_cli("summarize-prompt-eval.py", [root / "results.jsonl"])
+        self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace")[-300:])
+        completeness = json.loads(result.stdout.decode("utf-8"))[0]["completeness"]
+        self.assertEqual(completeness["status"], "incomplete",
+                         "a directory-shaped case.json must not reconcile to complete")
+        strict = self.run_cli("summarize-prompt-eval.py", [root / "results.jsonl"], "--strict")
+        self.assertNotEqual(strict.returncode, 0,
+                            "--strict must refuse a directory-shaped case.json")
+
     def test_intact_case_json_still_reconciles_to_complete(self):
         root, _ = self.corrupt_layout(json.dumps({"prompts": ["p", "p"]}))
         manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
@@ -874,6 +894,22 @@ class SummaryReadPathNamingTests(unittest.TestCase):
             self.assertIn("--repetitions must be >= 1",
                           result.stderr.decode("utf-8", "replace"))
             self.assertNotIn("Traceback", result.stderr.decode("utf-8", "replace"))
+
+    def test_receipt_row_missing_field_names_file_and_line(self):
+        # round-7 评审 m-4：JSON 合法但缺聚合键字段的回执行原先裸 KeyError
+        # 无从定位。点名文件与行号。
+        scripts = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            good = '{"model_id": "m", "variant": "v", "repetition": 0, "scenario": "s", "turn": 0}'
+            bad = '{"model_id": "m", "variant": "v", "scenario": "s", "turn": 0}'
+            (root / "results.jsonl").write_text(good + "\n" + bad + "\n", encoding="utf-8")
+            result = subprocess.run(
+                [sys.executable, str(scripts / "summarize-prompt-eval.py"), str(root / "results.jsonl")],
+                capture_output=True, timeout=60)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("results.jsonl:2: receipt row missing field 'repetition'",
+                          result.stderr.decode("utf-8", "replace"))
 
     def test_eval_summarize_undecodable_receipt_names_file(self):
         # round-7 评审 M-2：read_text 解码整份回执，坏字节在逐行解析前抛出；
