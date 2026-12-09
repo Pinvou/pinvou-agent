@@ -76,7 +76,7 @@ anyhow = { version = "1.0", optional = true }
 # graph's 0.23 copy arrives via age, pem 4 (rcgen 0.14) and reqwest 0.13.
 # Revisit the split once the upstreams realign on one line.
 base64 = "0.22"
-# 0.38 修 RUSTSEC-2026-0436（CFB/OLE2 解析器 panic/无界分配）；0.39 修 calamine
+# 0.38 修 RUSTSEC-2026-0436（CFB/OLE2 解析器 panic/无界分配）；0.39 修 RUSTSEC-2026-0628 / calamine
 # issue #818（.xls/.xlsb/.ods 旧式读取器的长度/偏移/计数不设界；xlsx 为通告的
 # fuzz 面），与 pinvou3-app 同步收敛单版本。
 # 0.40 起 ODS 错误单元格不再按字符串读出（"#DIV/0!" 等伪装成普通字符串），
