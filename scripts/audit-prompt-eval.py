@@ -115,6 +115,17 @@ assert all(math.isclose(f(p, d), e, abs_tol=1e-9) for p, d, e in
         return False
 
 
+def receipt_field(row, field, receipt_file, number):
+    # round-8 评审 minor：JSON 合法但缺审计字段（model_id/turn/checks/
+    # model_requests/tool 计数列）的回执行原先裸 KeyError 出局且不带路径，
+    # 多目录审计无从定位是哪份回执的哪一行。与 summarize 的
+    # {path}:{number}: receipt row missing field 缺字段收口同口径。
+    try:
+        return row[field]
+    except KeyError as error:
+        raise ValueError(f"{receipt_file}:{number}: receipt row missing field {error}") from error
+
+
 def audit(directory):
     receipt_file = directory / "results.jsonl"
     try:
@@ -125,11 +136,14 @@ def audit(directory):
         # 整份解码坏字节在逐行解析前抛出且不带路径（round-7 评审 M-2）。
         raise ValueError(f"{receipt_file}: undecodable receipts ({error})") from error
     rows = []
+    receipt_numbers = []
     for number, line in enumerate(receipt_lines, 1):
         try:
-            rows.append(json.loads(line))
+            row = json.loads(line)
         except ValueError as error:
             raise ValueError(f"{receipt_file}:{number}: unreadable receipt line ({error})") from error
+        rows.append(row)
+        receipt_numbers.append(number)
     try:
         manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
     except (OSError, ValueError) as error:
@@ -140,20 +154,33 @@ def audit(directory):
     except KeyError as error:
         raise ValueError(f"{directory / 'manifest.json'}: run manifest missing "
                          f"model_ids ({error})") from error
-    for original in rows:
+    for original, number in zip(rows, receipt_numbers):
         row = dict(original)
-        root = directory / f"m{models.index(row['model_id'])}-r{row['repetition']}-{row['scenario']}"
-        report_path = root / f"response-{row['turn']}.json"
+        # round-8 评审 minor：行内字段此前裸 KeyError、model_id 不在 manifest
+        # 时 models.index 裸 ValueError（… is not in list），都不带路径。在
+        # 推导 trial 目录前即点名回执文件与行号。
+        model_id = receipt_field(row, "model_id", receipt_file, number)
+        repetition = receipt_field(row, "repetition", receipt_file, number)
+        scenario = receipt_field(row, "scenario", receipt_file, number)
+        turn = receipt_field(row, "turn", receipt_file, number)
+        try:
+            model_index = models.index(model_id)
+        except ValueError as error:
+            raise ValueError(f"{receipt_file}:{number}: receipt row model_id "
+                             f"{model_id!r} is not in the run manifest") from error
+        root = directory / f"m{model_index}-r{repetition}-{scenario}"
+        report_path = root / f"response-{turn}.json"
         try:
             report = json.loads(report_path.read_text(encoding="utf-8")) if report_path.exists() else {}
         except (OSError, ValueError) as error:
             raise ValueError(f"{report_path}: unreadable response ({error})") from error
-        blocks = turn_blocks(root, report, row["turn"])
+        blocks = turn_blocks(root, report, turn)
         events = tool_events(blocks)
         names = [event["name"] for event in events]
         success = {event["name"] for event in events if event["failed"] is False}
-        row["product_reported_tools"] = {key: row[key] for key in ("tool_calls", "failed_tools", "tool_names")}
-        row["automated_passed"] = row["passed"]
+        row["product_reported_tools"] = {key: receipt_field(row, key, receipt_file, number)
+                                         for key in ("tool_calls", "failed_tools", "tool_names")}
+        row["automated_passed"] = receipt_field(row, "passed", receipt_file, number)
         row["tool_calls"] = len(events)
         row["failed_tools"] = sum(event["failed"] is True for event in events)
         row["unsettled_tools"] = sum(event["failed"] is None for event in events)
@@ -164,16 +191,17 @@ def audit(directory):
         row["model_request_scope"] = "main_session"
         row["usage_scope"] = "completed_main_requests_only" if row["usage_partial"] else "whole_turn_including_children"
         row["observed_usage"] = row.get("usage")
-        if row["usage_partial"] and row["model_requests"]:
+        model_requests = receipt_field(row, "model_requests", receipt_file, number)
+        if row["usage_partial"] and model_requests:
             row["observed_usage"] = {
-                field: sum(request[field] for request in row["model_requests"]
+                field: sum(request[field] for request in model_requests
                            if request.get(field) is not None)
                 for field in ("input_tokens", "output_tokens", "cache_hit_tokens", "cache_miss_tokens")}
         row["tool_accounting_changed"] = row["product_reported_tools"] != {
             key: row[key] for key in ("tool_calls", "failed_tools", "tool_names")}
-        checks = dict(row["checks"])
+        checks = dict(receipt_field(row, "checks", receipt_file, number))
         checks["turn_trace_available"] = bool(blocks)
-        case, turn = row["scenario"], row["turn"]
+        case = scenario
         if case == "consult":
             checks["no_tools"] = not events
         elif case in ("artifact", "multi_artifact"):

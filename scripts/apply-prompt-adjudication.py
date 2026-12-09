@@ -170,9 +170,17 @@ def read_jsonl_named(path):
         if not line.strip():
             continue
         try:
-            rows.append(json.loads(line))
+            row = json.loads(line)
         except ValueError as error:
             raise ValueError(f"{path}:{number}: unreadable line ({error})") from error
+        try:
+            key(row)
+        except KeyError as error:
+            # round-8 评审 minor：JSON 合法但缺 KEY_FIELD 的行原先要到 apply
+            # 的 key(row) 才裸 KeyError 出局且不带路径。读取端即按
+            # {path}:{number} 口径点名（与 summarize 缺字段收口同口径）。
+            raise ValueError(f"{path}:{number}: receipt row missing field {error}") from error
+        rows.append(row)
     return rows
 
 
