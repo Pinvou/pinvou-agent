@@ -597,6 +597,39 @@ class ValidateCommitRangeTests(unittest.TestCase):
         self.assertTrue(errors)
         self.assertIn("first line must be", errors[0])
 
+    def test_shallow_in_depth_non_merge_never_probes_raw_parents(self) -> None:
+        # round-7 review m-2: a shallow graft zeroes the ENTIRE parent list
+        # only at the boundary; an in-depth commit carries its real parent
+        # in %P. The old shape called _raw_parents for every record with <=1
+        # %P parent — one cat-file spawn per commit, defeating the batched
+        # spawn bound in exactly the mode the bound was written for
+        # (measured: 503 spawns on a 500-commit shallow chain vs 4 in a
+        # full clone). The `not parents` guard bounds the probe to boundary
+        # records without changing any verdict.
+        with (
+            patch.object(
+                validate_commit_msg, "git_commit_exists", side_effect=[False, False]
+            ),
+            patch.object(
+                validate_commit_msg, "_in_shallow_clone", return_value=True
+            ),
+            patch.object(validate_commit_msg, "_raw_parents") as raw_parents,
+            patch.object(validate_commit_msg, "git") as git_mock,
+        ):
+            git_mock.return_value = self.commit_record(
+                "a1b2c3d4e5f6a7b8",
+                "parent",
+                "Test User",
+                "test@example.com",
+                "fix real in-depth commit",
+            )
+
+            errors = validate_commit_msg.validate_range("missing-base", "head")
+
+        raw_parents.assert_not_called()
+        self.assertTrue(errors)
+        self.assertIn("first line must be", errors[0])
+
     def test_raw_parents_reads_only_the_commit_header(self) -> None:
         # `_raw_parents` must scan only the header of the raw object: a
         # non-merge commit whose BODY carried a forged `parent <40-hex>`

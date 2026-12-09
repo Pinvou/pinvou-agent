@@ -138,7 +138,15 @@ def git_commit_exists(revision: str) -> bool:
 
 
 def validate_file(path: Path) -> list[str]:
-    return validate_text(path.read_text(encoding="utf-8"), str(path))
+    # round-7 review m-2 family: a raw-byte message file (a MERGE_MSG
+    # produced from a raw-byte commit is producible via a merge) raised a
+    # bare UnicodeDecodeError traceback on the hook path; fail as a named
+    # validation error instead — same exit path as a content fault.
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as error:
+        return [f"{path}: unreadable commit message file ({error})"]
+    return validate_text(text, str(path))
 
 
 def _in_shallow_clone() -> bool:
@@ -272,9 +280,13 @@ def _records_per_commit(revision: str, cutoff_known: bool) -> list[tuple[str, st
 
 
 def validate_range(base: str, head: str) -> list[str]:
+    # Probed once and threaded through both consumers (round-7 review nit:
+    # the missing-base branch and the per-record loop each called
+    # _in_shallow_clone, costing a redundant rev-parse spawn).
+    shallow = _in_shallow_clone()
     if git_commit_exists(base):
         revision = f"{base}..{head}"
-    elif _in_shallow_clone():
+    elif shallow:
         # Shallow clones may not have the base or the legacy cutoff object;
         # fall back to the `head^!` revision (head with all parents excluded
         # — exactly the one commit) rather than letting `git log` fail on a
@@ -302,7 +314,7 @@ def validate_range(base: str, head: str) -> list[str]:
         log_args.extend(("--not", LEGACY_HISTORY_CUTOFF))
     commit_log = git(*log_args)
     errors: list[str] = []
-    shallow = _in_shallow_clone()
+    # `shallow` was probed at the top of validate_range (single rev-parse).
 
     records = _batch_records(commit_log)
     if records is None:
@@ -315,9 +327,16 @@ def validate_range(base: str, head: str) -> list[str]:
     for commit, parents, author_name, author_email, raw in records:
         if len(parents.split()) > 1:
             continue
-        if shallow and len(_raw_parents(commit)) > 1:
+        if shallow and not parents and len(_raw_parents(commit)) > 1:
             # Shallow boundary: %P was grafted to empty even though the raw
             # object is a merge — keep the merge exemption (round-12 review).
+            # The `not parents` guard (round-7 review m-2) bounds the
+            # _raw_parents spawn to boundary records only: a shallow graft
+            # zeroes the ENTIRE parent list, so an in-depth non-merge commit
+            # carries its real (single) parent in %P and needs no probe —
+            # calling _raw_parents there reintroduced one cat-file spawn per
+            # commit and defeated the batched-log spawn bound in exactly the
+            # mode the bound was written for.
             continue
         if (author_name, author_email) in TRUSTED_BOT_AUTHORS:
             continue
