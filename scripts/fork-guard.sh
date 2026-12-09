@@ -30,7 +30,9 @@ EXPECTED_UPSTREAM="dcd4c200f72f0c1ffd60d8e7f6850313db879fc5"
 # AV locks), and CodeWhale#206 (Windows credentials dir DACL retry with
 # verified-owner check before applying the protected ACL) merged, plus the
 # 2026-12 fork-carried Bing search hardening batch
-# (rss-first dual channel, ensearch relevance retry, challenge short-circuit).
+# (rss-first dual channel, ensearch relevance retry, challenge short-circuit,
+# deadline-anchored retry cut, round-4 disclosure follow-up) reviewed on
+# CodeWhale#192.
 EXPECTED_HEAD="d94bfc07e6c94bfad6b4c6e4d95d63e5837eea93"
 EXPECTED_COMMITS=159
 # Published maintenance base of this integration.
@@ -201,7 +203,7 @@ fingerprints=(
   "T2|API 搜索后备链直接落到 Bing          |CodeWhale/crates/tui/src/tools/web/backend.rs|forkguard_api_provider_chain_tail_is_bing"
   "T2|搜索全失败提供可操作配置提示          |CodeWhale/crates/tui/src/tools/web/backend.rs|all_unavailable_returns_actionable_error_without_private_details"
   # 2026-12-03 批次：Bing 搜索面硬化随 gitlink 推进登记——RSS-first 双通道、
-  # ensearch 定向相关性重试、挑战检测短路；指纹钉 web_search.rs 三条行为回归。
+  # ensearch 定向相关性重试、挑战检测短路及后续评审轮；指纹钉七条行为回归。
   "T2|Bing RSS 通道首选失败回退 HTML        |CodeWhale/crates/tui/src/tools/web_search.rs|fn forkguard_bing_rss_channel_is_tried_first"
   "T2|ensearch 相关性重试写入 degraded 收据 |CodeWhale/crates/tui/src/tools/web_search.rs|fn forkguard_bing_relevance_retry_records_receipt"
   "T2|Bing 挑战短路可操作错误不回退         |CodeWhale/crates/tui/src/tools/web_search.rs|fn forkguard_bing_challenge_is_actionable_not_silent"
