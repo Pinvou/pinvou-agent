@@ -289,8 +289,12 @@ const expectedProtocolHashes = {
   // consumption rides in the shared payload body, so no lane signature moved.
   // Recomputed for the sync merge (D2 MERGE-3WAY): the chat invoke gains the
   // optional titleText argument (scene-title naming chain adopted from A;
-  // open Rust chat.rs registers title_text per D1b).
-  chat: 'acadd0504d5c9b8324cf4f6e333081daa26b848d551dd1defc0dfcda294794a4',
+  // open Rust chat.rs registers title_text per D1b). Recomputed again for the
+  // 2026-12-09 restack onto #939's rebased tip: the captured chat-file span
+  // now also carries the rate-limit recovery additions merged from main
+  // (#830); the send payload surface itself is unchanged (titleText remains
+  // the only payload delta vs main).
+  chat: '5359b40894737123d57768dd274ac050587a3bff883e91ddc18345f8364cb80d',
   // Recomputed for the shared-helper dedup (see batch note above).
   dependencies: 'bcc3fb2ec60c5e80df5ac86bc8b4e14c810aa449d5ee5f4e3bc8ab1f32ffdff3',
   // Recomputed for #445 round-8: exitPlanToYolo accepts an explicit target
