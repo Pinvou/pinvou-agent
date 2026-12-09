@@ -156,15 +156,12 @@
       // Keep the desktop indicator in sync with the actual browser connection.
       // The access endpoint is intentionally persistent, so `active` only means
       // that the QR/link remains valid; it does not mean a phone is connected.
-      // 事件载荷是瘦身视图（round-8 复审 P2）：token 载体键不是缺省而是显式
-      // 「无值」（Option 序列化为 null、relay_url 序列化为空串），先按
-      // mergeWebAccessEventStatus 跳过这些键合并非敏感字段保持指示同步，再走
-      // 有接收方校验（require_main_webview）的 invoke 拉全量；非主窗 WebView
-      // invoke 被拒，敏感字段不离开校验路径。
+      // 事件载荷是全量状态视图：配对 URL/QR 等 token 载体键随活动端点携带
+      // 真值（载荷由后端 emit_to("main") 定向主窗口），mergeWebAccessEventStatus
+      // 直接合并即可保持指示同步，无需再走 invoke 拉全量。
       const statusListenerReady = listen("web_access:status", function (event) {
         state.webAccess = mergeWebAccessEventStatus(state.webAccess, eventPayload(event));
         notify();
-        refreshRemoteControlStatus().catch(function () {});
       });
 
       try {
@@ -189,26 +186,25 @@
     let webAccessIntentSeq = 0;
     let webAccessStatusSeq = 0;
 
-    // 瘦身事件载荷里的 token 载体键（配对 URL/QR/endpoint、relay 地址）。
+    // web_access:status 载荷里的 token 载体键（配对 URL/QR/endpoint、relay 地址）。
     const WEB_ACCESS_TOKEN_KEYS = ["url", "qr_data_url", "endpoint_id", "relay_url"];
 
-    // web_access:status 事件合并（CR P3，event_view 瘦身的既有副作用）：
-    // Rust event_view 把四个 token 载体键序列化成显式「无值」（null / 空串），
-    // 裸 Object.assign 会把这些 null 盖进 state——一次无关状态翻转（如手机
-    // 断连）就把已渲染的配对 URL/QR 跌回占位盒，直到下一次全量状态查询才
-    // 恢复。合并时四个键只在真值（非 undefined/null/空串）时覆盖；其余
-    // 非敏感字段照常合并。全量查询路径不走此守卫——那里没有瘦身键。
+    // web_access:status 事件合并：事件载荷是全量状态视图——活动端点时四个
+    // token 载体键携带真值，端点移除的终态载荷四键为显式无值且 active=false。
+    // 合并时四个键只在真值（非 undefined/null/空串）时覆盖，防止防御性/旧
+    // 格式载荷把占位值盖进 state；其余非敏感字段照常合并。全量查询路径
+    // 不走此守卫——那里键值总是完整。
     //
     // 终止态区分（评审③ P2）：这套保留策略只服务「仍活动的断连」——手机
     // 断开时 Rust 侧 endpoint 仍在（active 保持 true），QR/链接继续有效，
     // 旧配对卡必须留住。而 revoked/stopped/idle 是端点已移除的终态：Rust
-    // 的状态查询恒返回无值四键，瘦身事件的 active 恒为 false；此时继续
-    // 保留旧卡，设置页会在「已撤销」状态章旁边同屏渲染已失效的配对信息，
-    // 且全量状态查询的 IPC 窗口内（延迟或失败）没有更正来源。合并按
-    // active === false 判定端点已移除，把四个保留键落为显式无值；active
-    // 缺失（防御/旧载荷）或 true 时维持既有保留。受保护的 web_access_status
-    // 查询与刷新失败分支不动——失败按上次已确认终态展示，而终态本身已经
-    // 先于查询在本合并落地，失败不可能把旧卡复活。
+    // 的状态载荷恒返回无值四键、active 恒为 false；此时继续保留旧卡，
+    // 设置页会在「已撤销」状态章旁边同屏渲染已失效的配对信息，且状态查询
+    // 的 IPC 窗口内（延迟或失败）没有更正来源。合并按 active === false 判定
+    // 端点已移除，把四个保留键落为显式无值；active 缺失（防御/旧载荷）或
+    // true 时维持既有保留。受保护的 web_access_status 查询与刷新失败分支
+    // 不动——失败按上次已确认终态展示，而终态本身已经先于查询在本合并
+    // 落地，失败不可能把旧卡复活。
     function mergeWebAccessEventStatus(current, payload) {
       const merged = Object.assign({}, current, payload || {});
       const endpointGone = !!payload && payload.active === false;

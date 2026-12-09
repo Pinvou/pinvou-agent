@@ -268,14 +268,9 @@ mod tests {
     use crate::features::codex_acp::providers::{ProviderWireApi, fixture_target, writer_test_dir};
 
     fn tmp_dir() -> PathBuf {
-        let test = std::thread::current()
-            .name()
-            .unwrap_or_default()
-            .replace(['/', '\\', ':'], "_");
-        let dir = std::env::temp_dir().join(format!("kimi-writer-test-{test}"));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        dir
+        // 与共享 writer_test_dir 同形（providers/mod.rs）；直接委托避免双份
+        // 目录约定漂移（round-9 审）。
+        writer_test_dir("kimi-writer-test")
     }
 
     fn target(provider_id: &str) -> ProviderTarget {

@@ -179,11 +179,11 @@ pub async fn download_asr_model(
     spec: AsrModelSpec,
 ) -> Result<PathBuf, String> {
     std::fs::create_dir_all(asr_dir()).map_err(|e| format!("创建 ASR 目录失败: {e}"))?;
-    let dest = model_download_path();
-    debug_assert_eq!(
-        dest.file_name().and_then(|name| name.to_str()),
-        Some(spec.filename)
-    );
+    // 目标按调用方传入的 spec 派生（round-9 审：此前硬编码
+    // model_download_path() = 当前模型的文件名，未来传非当前 spec 的调用方
+    // 会把别的模型权重写到当前模型名下，sha 校验还恰好通过）。当前唯一调用
+    // 方 download_current_model 传 current_model_spec()，路径不变。
+    let dest = asr_dir().join(spec.filename);
     if model_file_verified(&dest, &spec) {
         return Ok(dest);
     }

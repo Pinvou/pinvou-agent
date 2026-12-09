@@ -56,7 +56,8 @@ test('the remote owner-model download entry is capability-gated, fail closed', (
   // 为 kb_smoke 钉住的外部契约），锚点随之带上该 prop。
   assert.match(
     knowledgeSource,
-    /<RemoteKnowledgeView t=\{t\} embedded localEmbedSupported=\{localEmbedSupported\} \/>/,
+    // embedded 布局在 RemoteKnowledgeView 内部硬编码（组件不收 embedded 形参——round-9 清理：调用点不再透传无人消费的 prop）。
+    /<RemoteKnowledgeView t=\{t\} localEmbedSupported=\{localEmbedSupported\} \/>/,
   );
   // 按钮被能力门隐藏时，宿主（本机）的状态行必须给出平台解释，而不是让
   // 「尚未下载」悬空；非宿主观看者看到的仍是宿主的真实状态（remoteKbModelMissing）。
