@@ -681,38 +681,6 @@ fn install_work_mode_browser_server(
 mod tests {
     use super::*;
 
-    fn tempdir() -> String {
-        // 叠加 pid + 进程内原子计数器:pid 保证跨进程唯一(双终端 cargo test),
-        // unique_suffix 保证进程内唯一(纯纳秒会碰撞;曾因两个 bundle 测试落同纳秒,
-        // 临时目录同名 → 互相删文件)。与 scheduled/tasks.rs::temp_home 一致。
-        let id = format!(
-            "{}-{}",
-            std::process::id(),
-            crate::bridge::paths::tests::unique_suffix()
-        );
-        // `std::env::temp_dir` already honors the platform's temporary-dir
-        // convention. A literal `/tmp` is not the same location on Windows
-        // after `PINVOU3_HOME` passes through `platform_compat_path`, which can
-        // split this fixture across two drives.
-        std::env::temp_dir()
-            .join(format!("pinvou3-bundle-test-{id}"))
-            .to_string_lossy()
-            .into_owned()
-    }
-
-    /// Removes a test fixture directory and unsets `PINVOU3_HOME` in-process.
-    ///
-    /// Contract: the caller must hold `bridge::paths::tests::ENV_LOCK` for the
-    /// whole call — only that lock serializes the unconditional `remove_var`
-    /// against tests that set the variable under it. A test that never sets
-    /// `PINVOU3_HOME` must not borrow this helper; remove its directory
-    /// directly instead.
-    fn cleanup(dir: &str) {
-        // SAFETY: holding platform::paths::tests::ENV_LOCK; env writes serialized in-process.
-        unsafe { std::env::remove_var("PINVOU3_HOME") };
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
     use crate::features::marketplace::ENGINE_OWNED_MCP_SERVER_KEYS;
     use crate::platform::credential_store::{
         CredentialError, CredentialReference, CredentialStore,

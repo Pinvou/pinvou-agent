@@ -1,10 +1,10 @@
 // 「composer 无正文、仅附件」的场景发送补进模型载荷的本地化提示（ChatView
 // 发送路径的 t.uiChatScenes.attachmentPrompt，2026-11-28 评审 P3）。
-// 文案单一来源：i18n 三语词典（界面消费）与 features/chat/scene-payload.js
-// 的题名指纹（回放识别）同引本模块——回放凭整句等值识别「composer 原文为
-// 空」，把首附件名用作题名，而不是把界面提示当成用户原文存成标题。
-// 维护约定：改文案只改这里；三语 key 齐全由 ui_language_coverage 奇偶校验
-// 断言兜底。文案随版本漂移时，旧转写里逐字节对不上的旧提示不再被识别，
+// 文案参照源：回放侧的题名指纹（features/chat/scene-payload.js）与旧转写
+// 兜底直接引用本模块；i18n 三语词典（界面消费方）各自持有独立字面量，与
+// 本模块的逐字节等值由 ui_language_coverage 的对照断言强制（round-7 审
+// B-13 勘误：旧注释称词典「同引本模块」，实际词典不 import 这里——改文案
+// 时须同时改词典三处，漏改任一语言会在该测试变红）。文案随版本漂移时，旧转写里逐字节对不上的旧提示不再被识别，
 // 题名回退为解包文本（与该文案引入前的行为一致）。
 export const SCENE_ATTACHMENT_PROMPT_COPY = {
   zh: '请根据附件内容继续处理。',
