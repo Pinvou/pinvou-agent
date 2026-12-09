@@ -113,6 +113,14 @@
 - 不可变 tag `pinvou-v0.9.12-r3` 仍在 `61cb769be5b33abc64f64da4272f5b39a8b6c1fd`；r1 仍在 `1fafee7e26b60a59457a43bce50c63aa2ad9dbaf`。公开门禁仍要求 gitlink 等于维护头并验证 r3 标签，未放宽任何条件。
 - 实测 drift：588 files, +154859/-55040，净增 99819；388 个独立 `forkguard_*` 行为名（登记下限仍为 64）。原生 Windows 证据仅适用于原记录的执行提交，不扩展为本次集成树已执行；当前父仓 CI 和最终集成树审核仍须独立确认。
 
+### 2026-12-06 公开维护头对齐（2026-12-06 批次 6 提交，`44142616`→`fc93cfb9`，含其后 2026-12-08 兼容修复 `cf38ab2c8`；来源 PR [pinvou-agent#959](https://github.com/Pinvou/pinvou-agent/pull/959)）
+
+- 公共门禁仍要求父仓 gitlink 等于公开维护头。公开维护分支沿 6 个带 DCO 签署的提交从 `44142616` 推进到 `fc93cfb9`，其后一个已签署兼容修复（[Pinvou/CodeWhale#201](https://github.com/Pinvou/CodeWhale/pull/201) squash）收尾到 `cf38ab2c8`；本批按既定过渡规则只更新消费点，保留 r3 标签及全部门禁；基线 `44142616` 仍是新头祖先。
+- 批次内容：OAuth 响应 issuer 校验（[#181](https://github.com/Pinvou/CodeWhale/pull/181)）、base-URL authority 收敛到 WHATWG 边界（[#182](https://github.com/Pinvou/CodeWhale/pull/182)）、OAuth refresh 间保留配额（[#186](https://github.com/Pinvou/CodeWhale/pull/186)）、image 工具结果保留在 wire（[#189](https://github.com/Pinvou/CodeWhale/pull/189)）、Plan 模式隐藏终端工具（[#190](https://github.com/Pinvou/CodeWhale/pull/190)）、前台执行失败保留结构化结果（[#191](https://github.com/Pinvou/CodeWhale/pull/191)）；其后的兼容修复在 legacy DeepSeek 兼容主机上保留 Chat（[#201](https://github.com/Pinvou/CodeWhale/pull/201)）。
+- guard 同步：登记头 `44142616`→`cf38ab2c8`、提交数 128→135（r1 之上 113→120）、sign-off 125→132、未签名集合不变（#107/#116/#157）；实测 drift 585 files +151334/−54626（净 +96708）→ 588 files +154859/−55040（净 +99819）；`forkguard_*` 行为名 384→388；guard `EXPECTED_HEAD`/`EXPECTED_COMMITS`、两份 fork-policy 与两份修改清单、MCP schema 契约的钉定 gitlink 同步翻转。
+- 父仓同批附带（依赖收口，同属来源 PR）：calamine 0.38→0.39（RUSTSEC-2026-0628，`pinjou-knowledge` optional 依赖与应用工作区，双锁重生成）；yanked pin-project-lite 0.2.17→0.2.19；age 0.12.1→0.13.0（RUSTSEC-2026-0620，curve25519-dalek AVX-512 算术缺陷；`legacy` feature 显式启用，既有调用点零改动）；`pinjou-cli` 锁随路径依赖重生成。calamine 0.39 的行边界硬化由父仓吸收：u32::MAX 行使 range 构造溢出、整 sheet 返回 Err(RowNumberOverflow) 被跳过，敌对极值从域外 u32::MAX 行移至 Excel 规范上限 XFD1048576（远端公式跨度回归保持覆盖）。
+- 验证：fork-guard --fast 全过（388 个独立行为名）、architecture-guard、check-doc-anchors、ci-fork-link-check、sync-version `--check` 在合并树上通过；父仓 CI（fast-gate、gitleaks、commit-message、Signed-off commits）全绿。
+
 ### 2026-11-28 公开维护头对齐（2026-11-28 批次 7 提交，`cc2adf8`→`44142616`；来源 PR [pinvou-agent#926](https://github.com/Pinvou/pinvou-agent/pull/926)）
 
 - 公共门禁仍要求父仓 gitlink 等于公开维护头；公开维护分支沿 7 个带 DCO 签署的提交从 `cc2adf8` 推进到 `44142616`，本批按既定过渡规则只更新消费点，保留 r3 标签及全部门禁；基线 `cc2adf8` 仍是新头祖先。
