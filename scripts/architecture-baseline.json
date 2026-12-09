@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "generated_from": "3d56ede0f8df1b33a9d9a32dc477d9d60c2b11b1",
+  "generated_from": "389c8e8c06f7e78e227852ab9ce2b06a5f36d4a2",
   "rules": {
     "common_platform_binaries": {},
     "frontend_feature_imports_app": {},
@@ -15,7 +15,7 @@
       "assistant->connectors": 2,
       "assistant->knowledge": 1,
       "assistant->marketplace": 77,
-      "assistant->remote_control": 23,
+      "assistant->remote_control": 24,
       "assistant->runtime_bundle": 1,
       "connectors->marketplace": 116,
       "connectors->runtime_bundle": 4,
