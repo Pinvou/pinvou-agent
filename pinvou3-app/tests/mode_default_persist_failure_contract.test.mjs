@@ -453,18 +453,83 @@ test('web: 倒序对账响应——延迟的旧重读不得回写新读已落的
     'web 草稿芯片保持已提交值 auto');
 });
 
-// 对账的 epoch 纪律源码 pin（双桥）：发起即 bump（++，同 refreshModeDefaults
-// 的读序纪律）、校验于返回后——发起 bump 使后发起的权威重读作废在途的更早
-// 重读（JensenChen28 11:51Z P2：两臂共享 epoch 不排序读取，延迟的旧快照会
-// 在新读落地后回写旧值）。删掉 bump（退回无序捕获）或删掉校验（只写死读回）
-// 变异仍分别让倒序响应回写 / 在途权威写被陈旧读取覆盖。
+// ── JensenChen28 13:24Z P2：旧失败读不得作废新成功写收据 ─────────────
+// 时序：点击 auto（后端写失败）→ 点击 yolo（后端提交成功、响应延迟 60ms）。
+// 旧失败臂的对账重读读到 plan；随后 yolo 的成功收据落镜——拆分后写所有权
+// epoch 不被读触碰，成功直收成立（不强制补一发 GET）；对账读若在成功收据
+// 之后返回，receipts 落定校验使其弃读。变异判别：退回共享 bump（读触写权
+// 重计数器）→ yolo 收据被误判陈旧、强制补 GET（本断言第二发 GET + 若补读
+// 返回 plan 则镜像回写）→ 双桥全红。
+function olderFailureNewerSuccessResponder() {
+  let setModeDefaultCalls = 0;
+  let getModeDefaultsCalls = 0;
+  const invokeNames = [];
+  return {
+    invokeNames,
+    responder(name) {
+      invokeNames.push(name);
+      if (name === 'set_mode_default') {
+        setModeDefaultCalls += 1;
+        if (setModeDefaultCalls === 1) {
+          // 旧写（target auto）：后端写失败，20ms 报错。
+          return new Promise((_, reject) => { setTimeout(() => reject(SECOND_REQUEST_FAILURE), 20); });
+        }
+        // 新写（target yolo）：后端提交成功，响应延迟到旧失败臂对账之后。
+        return new Promise(resolve => { setTimeout(() => resolve({ work: 'yolo', code: null }), 60); });
+      }
+      if (name === 'get_mode_defaults') {
+        getModeDefaultsCalls += 1;
+        if (getModeDefaultsCalls === 1) {
+          // 旧失败臂的对账重读：此刻 yolo 尚未落盘，后端事实 = plan。
+          return Promise.resolve({ work: 'plan', code: null });
+        }
+        // 新写若被迫补读（旧代码路径）：返回 plan 以放大变异判别。
+        return Promise.resolve({ work: 'plan', code: null });
+      }
+      return Promise.resolve({ mode: 'yolo', multi_agent: false });
+    },
+  };
+}
+
+for (const [label, boot] of [
+  ['tauri', (responder) => { const rt = loadTauriInteraction(responder); return { rt, run: (t) => rt.api.setDraftMode(t) }; }],
+  ['web', (responder) => { const rt = bootWebBridge(responder); return { rt, run: (t) => rt.flat.setDraftMode(t) }; }],
+]) {
+  test(`${label}: 旧失败读不得作废新成功写收据（直收无补读）`, async () => {
+    const c = olderFailureNewerSuccessResponder();
+    const h = boot(c.responder);
+    const first = h.run('auto');
+    const second = h.run('yolo');
+    await Promise.allSettled([first, second]);
+    await new Promise((resolve) => { setTimeout(resolve, 100); });
+    const view = label === 'tauri' ? h.rt.state : h.rt.view();
+    assert.equal(view.modeDefaults.work, 'yolo',
+      '新写的有效成功收据必须直收落镜（旧代码误判陈旧、镜像停在 plan）');
+    assert.equal(view.modeState.mode, 'yolo',
+      '草稿芯片显示新写已提交值');
+    assert.deepEqual(c.invokeNames.filter(n => n === 'get_mode_defaults'),
+      ['get_mode_defaults'],
+      '新写不得被迫补一发权威重读（旧代码读触写权 bump 会触发）');
+  });
+}
+
+// 对账纪律源码 pin（双桥，13:24Z 拆分后）：读序走独立 reconcileSeq 计数器、
+// 写收据落定走 receiptsLanded 计数器、写所有权 epoch 不被读触碰——三捕获
+// 齐校验。删掉任一捕获的变异分别放行：倒序响应回写（无 seq 校验）、旧失败
+// 读作废新成功写收据（无 receipts 校验，被迫多一发 GET）、在途权威写被陈
+// 旧读取覆盖（无 epoch 校验）。
 for (const [label, source] of [
   ['tauri interaction', readApp('src', 'platform', 'tauri', 'bridge', 'interaction.js')],
   ['web bridge', readApp('src', 'platform', 'web', 'bridge.js')],
 ]) {
   assert.match(
     source,
-    /const epochAtReconcile = \+\+modeDefaultsEpoch;\s*\n\s*try \{\s*\n\s*const defaults = await invoke\("get_mode_defaults"\);\s*\n\s*if \(defaults && epochAtReconcile === modeDefaultsEpoch\) \{\s*\n\s*state\.modeDefaults = defaults;\s*\n\s*if \(!state\.activeSessionId\) state\.modeState = currentDraftModeState\(\);/,
-    `${label}: setDraftMode 失败对账必须带发起即 bump 的 epoch 捕获-校验纪律（读序化）`,
+    /const reconcileSeqAtRead = \+\+modeDefaultsReconcileSeq;\s*\n\s*const epochAtReconcile = modeDefaultsEpoch;\s*\n\s*const receiptsAtRead = modeDefaultsReceiptsLanded;\s*\n\s*try \{\s*\n\s*const defaults = await invoke\("get_mode_defaults"\);\s*\n\s*if \(defaults && reconcileSeqAtRead === modeDefaultsReconcileSeq &&\s*\n\s*epochAtReconcile === modeDefaultsEpoch &&\s*\n\s*receiptsAtRead === modeDefaultsReceiptsLanded\) \{\s*\n\s*state\.modeDefaults = defaults;\s*\n\s*if \(!state\.activeSessionId\) state\.modeState = currentDraftModeState\(\);/,
+    `${label}: setDraftMode 对账必须带 seq/epoch/receipts 三捕获校验（读序独立于写所有权）`,
   );
+  // 写收据落定必须在三个着陆点各自 bump（成功直收、陈旧成功臂、失败臂），
+  // 且成功直收不得被读侧 bump 侵染（13:24Z P2 的写所有权保全口径）。
+  const landings = (source.match(/modeDefaultsReceiptsLanded \+= 1;/g) || []).length;
+  assert.ok(landings >= 3,
+    `${label}: 写收据落定计数器必须至少在三处着陆点 bump（实得 ${landings}）`);
 }
