@@ -122,6 +122,15 @@ async function toggleSuperPerm() { return pinvouSharedtauriInteraction().toggleS
   // class the syncModeState epoch guards cover, on the draft surface
   // (round-8 L7-2; the body's disclosure named only setDraftMode).
   let modeDefaultsEpoch = 0;
+  // Write receipts that have fully LANDED (response processed: booked,
+  // reconciled, or superseded). A reconcile read issued while a write is
+  // still pending must not book: that pending write may commit after the
+  // read's backend snapshot, and its receipt landing inside the read's
+  // window proves the commit postdates the read (JensenChen28 13:24Z P2).
+  let modeDefaultsReceiptsLanded = 0;
+  // Reconcile-read issue sequence: orders reconciliation reads among
+  // themselves independently from the write-ownership epoch (13:24Z P2).
+  let modeDefaultsReconcileSeq = 0;
   async function refreshModeDefaults() {
     const epochAtRead = ++modeDefaultsEpoch;
     try {
@@ -171,6 +180,7 @@ function setModeLane(lane) { return pinvouSharedtauriInteraction().setModeLane(l
             multiAgent: !!(state.modeState && state.modeState.multiAgent),
           };
         }
+        modeDefaultsReceiptsLanded += 1;
       } else {
         // THIS write committed while a newer click was still outstanding —
         // the newer click bumped the epoch before this response landed, and
@@ -188,10 +198,25 @@ function setModeLane(lane) { return pinvouSharedtauriInteraction().setModeLane(l
         // snapshot cannot land after a newer accepted read and revert the
         // mirror behind the storage (JensenChen28 11:51Z P2, reversed
         // reread-response order).
-        const epochAtReconcile = ++modeDefaultsEpoch;
+        modeDefaultsReceiptsLanded += 1;
+        // Read sequencing runs on its OWN counter (JensenChen28 13:24Z P2):
+        // bumping the write-ownership epoch from a read made an older failed
+        // write's reconciliation discard a newer write's valid success
+        // receipt (its epochAtWrite no longer matched, forcing an extra GET
+        // whose failure would leave the mirror at a value NEITHER write
+        // committed). A later-issued reconcile read still invalidates an
+        // earlier in-flight one (11:51Z P2, reversed reread responses), and
+        // the receipts-landed capture drops this read if any pending write's
+        // receipt lands inside the read window (its commit then postdates
+        // this read's backend snapshot).
+        const reconcileSeqAtRead = ++modeDefaultsReconcileSeq;
+        const epochAtReconcile = modeDefaultsEpoch;
+        const receiptsAtRead = modeDefaultsReceiptsLanded;
         try {
           const defaults = await invoke("get_mode_defaults");
-          if (defaults && epochAtReconcile === modeDefaultsEpoch) {
+          if (defaults && reconcileSeqAtRead === modeDefaultsReconcileSeq &&
+              epochAtReconcile === modeDefaultsEpoch &&
+              receiptsAtRead === modeDefaultsReceiptsLanded) {
             state.modeDefaults = defaults;
             if (!state.activeSessionId) state.modeState = currentDraftModeState();
           }
@@ -199,6 +224,7 @@ function setModeLane(lane) { return pinvouSharedtauriInteraction().setModeLane(l
       }
     } catch (e) {
       addSystemItem(bt("switchModeFailed") + e);
+      modeDefaultsReceiptsLanded += 1;
       // Reconcile the committed result (review item 2): a second draft click
       // bumps modeDefaultsEpoch BEFORE its own outcome is known, so an
       // earlier request that DID commit has its success response dropped by
@@ -215,10 +241,24 @@ function setModeLane(lane) { return pinvouSharedtauriInteraction().setModeLane(l
         // snapshot cannot land after a newer accepted read and revert the
         // mirror behind the storage (JensenChen28 11:51Z P2, reversed
         // reread-response order).
-        const epochAtReconcile = ++modeDefaultsEpoch;
+        modeDefaultsReceiptsLanded += 1;
+      // Read sequencing runs on its OWN counter (JensenChen28 13:24Z P2):
+      // bumping the write-ownership epoch from a read made an older failed
+      // write's reconciliation discard a newer write's valid success
+      // receipt (its epochAtWrite no longer matched, forcing an extra GET
+      // whose failure would leave the mirror at a value NEITHER write
+      // committed). A later-issued reconcile read still invalidates an
+      // earlier in-flight one (11:51Z P2, reversed reread responses), and
+      // the receipts-landed capture drops this read if any pending write's
+      // receipt lands inside the read window.
+      const reconcileSeqAtRead = ++modeDefaultsReconcileSeq;
+      const epochAtReconcile = modeDefaultsEpoch;
+      const receiptsAtRead = modeDefaultsReceiptsLanded;
       try {
         const defaults = await invoke("get_mode_defaults");
-        if (defaults && epochAtReconcile === modeDefaultsEpoch) {
+        if (defaults && reconcileSeqAtRead === modeDefaultsReconcileSeq &&
+            epochAtReconcile === modeDefaultsEpoch &&
+            receiptsAtRead === modeDefaultsReceiptsLanded) {
           state.modeDefaults = defaults;
           if (!state.activeSessionId) state.modeState = currentDraftModeState();
         }
