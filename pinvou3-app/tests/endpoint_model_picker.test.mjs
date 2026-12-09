@@ -52,6 +52,7 @@ const {
   savedModelKeys,
   savedModelEffectiveRoute,
   isOpenaiResponsesWireModelId,
+  isOfficialDeepSeekBaseUrl,
   isOfficialOpenaiBaseUrl,
   normalizeDiscoveredRows,
   filterModelRows,
@@ -256,6 +257,64 @@ test('isOfficialOpenaiBaseUrl folds the completion-URL suffix (round-16b zhuowp 
     isOfficialOpenaiBaseUrl('https://relay.example.com/v1/chat/completions'),
     false,
     'the fold never turns a foreign host official',
+  );
+});
+test('isOfficialDeepSeekBaseUrl mirrors the moved Rust predicate', () => {
+  assert.equal(isOfficialDeepSeekBaseUrl('https://api.deepseek.com/v1'), true);
+  assert.equal(isOfficialDeepSeekBaseUrl('https://api.deepseek.com/beta/'), true);
+  assert.equal(isOfficialDeepSeekBaseUrl('https://api.deepseek.com'), true);
+  assert.equal(
+    isOfficialDeepSeekBaseUrl('https://api.deepseek.com.evil.test/v1'),
+    false,
+    'an aggregator host never turns official',
+  );
+});
+test('savedModelEffectiveRoute converges the official DeepSeek override (zhuowp 03:29Z P2 + JensenChen28 03:47Z P2)', () => {
+  // The bridge provider selection pins deepseek on the official base
+  // BEFORE reading vendor metadata, and suppresses the Responses remap
+  // there — a vendor=claude openai_compatible record and a Deepseek-preset
+  // record ride the SAME DeepSeek Chat wire, so the identity must converge
+  // on the empty Chat key (they used to split into anthropic_messages vs
+  // '', two selectable rows for one runtime route).
+  assert.equal(
+    savedModelEffectiveRoute({
+      preset: 'openai_compatible',
+      vendor: 'claude',
+      model: 'deepseek-v4-pro',
+      base_url: 'https://api.deepseek.com/v1',
+    }),
+    '',
+    'the official base overrides the vendor fold',
+  );
+  assert.equal(
+    savedModelEffectiveRoute({
+      preset: 'deepseek',
+      model: 'deepseek-v4-pro',
+      base_url: 'https://api.deepseek.com/v1',
+    }),
+    '',
+    'the Deepseek-preset record keeps the Chat key',
+  );
+  assert.equal(
+    savedModelEffectiveRoute({
+      endpoint_mode: 'anthropic_messages',
+      preset: 'openai_compatible',
+      vendor: 'claude',
+      model: 'deepseek-v4-pro',
+      base_url: 'https://api.deepseek.com',
+    }),
+    '',
+    'an explicit mode yields to the dispatch override on the official base',
+  );
+  assert.equal(
+    savedModelEffectiveRoute({
+      preset: 'openai_compatible',
+      vendor: 'claude',
+      model: 'claude-opus-5-5',
+      base_url: 'https://api.deepseek.com.evil.test/v1',
+    }),
+    'anthropic_messages',
+    'an aggregator host keeps the vendor-owned Messages fold',
   );
 });
 test('effectiveRouteKey folds a full completion URL for the official host (round-16b zhuowp P2)', () => {

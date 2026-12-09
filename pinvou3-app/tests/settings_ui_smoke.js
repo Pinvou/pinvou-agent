@@ -1111,6 +1111,22 @@ assert.match(
     'the fold order must be explicit endpoint_mode → preset folds → official-OpenAI arm, with the record fold carrying the vendor-first leg after the arm (mirror of bridge.rs uses_responses_wire: the dispatch resolves the vendor before the preset, and the openai-vendor Responses remap keeps its participant × openai_responses_wire_model × is_official_openai_base_url)',
   );
 }
+// The official DeepSeek override must sit FIRST in savedModelEffectiveRoute
+// (zhuowp 03:29Z P2 + JensenChen28 03:47Z P2): the dispatch pins deepseek
+// on that base BEFORE reading endpoint_mode/vendor metadata and suppresses
+// the Responses remap there, so the identity fold must converge every
+// record shape on the empty Chat key instead of splitting a
+// vendor-stamped openai_compatible record from a Deepseek-preset record.
+{
+  const pickerSource = fs.readFileSync(path.join(__dirname, '..', 'src', 'features', 'settings', 'endpoint-model-picker-logic.js'), 'utf8');
+  const fnAt = pickerSource.indexOf('export function savedModelEffectiveRoute(');
+  const override = pickerSource.indexOf("if (isOfficialDeepSeekBaseUrl(record.base_url)) return '';", fnAt);
+  const explicitArm = pickerSource.indexOf("if ((record.endpoint_mode || '').trim()) {", fnAt);
+  assert.ok(
+    fnAt >= 0 && override > fnAt && explicitArm > override,
+    'savedModelEffectiveRoute must run the official DeepSeek override before the explicit endpoint_mode arm (the dispatch pins deepseek on that base before reading either), converging vendor-stamped/preset/explicit-mode records on the Chat key',
+  );
+}
 assert.match(
   settingsViewSource,
   /inFlightModelCreates\.acceptedAbsence = new Set\(\);/,

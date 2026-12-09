@@ -224,6 +224,31 @@ export function isOfficialOpenaiBaseUrl(baseUrl) {
 }
 
 /**
+ * Official-DeepSeek endpoint check — the JS mirror of the Rust
+ * `prefs::model::is_official_deepseek_base_url` (verbatim normalization
+ * order: trailing slashes, then the case-sensitive `/beta` and `/v1`
+ * strips, then lowercase). This is the bridge provider selection's FIRST
+ * arm: on the official base the provider is pinned to deepseek before any
+ * vendor metadata is read and the Responses remap stays suppressed, so
+ * the identity fold must converge `vendor = claude`
+ * `openai_compatible` records and Deepseek-preset records on the same
+ * DeepSeek Chat key instead of growing two selectable rows for one
+ * runtime route.
+ * @param {string|null|undefined} baseUrl Endpoint base URL.
+ * @returns {boolean} Whether the URL is the official DeepSeek endpoint.
+ */
+export function isOfficialDeepSeekBaseUrl(baseUrl) {
+  // Loop form, not regex: trim_end_matches strips the suffix REPEATEDLY
+  // (Rust semantics), and the sonar super-linear guard rejects the
+  // equivalent quantified pattern.
+  let normalized = String(baseUrl || '').trim();
+  while (normalized.endsWith('/')) normalized = normalized.slice(0, -1);
+  while (normalized.endsWith('/beta')) normalized = normalized.slice(0, -'/beta'.length);
+  while (normalized.endsWith('/v1')) normalized = normalized.slice(0, -'/v1'.length);
+  return normalized.toLowerCase() === 'https://api.deepseek.com';
+}
+
+/**
  * Effective wire route of a model configuration (review P2 r10): the
  * identity's protocol dimension is the ACTUAL wire, not endpoint_mode as a
  * proxy. endpoint_mode is authoritative when set; otherwise the preset
@@ -336,6 +361,14 @@ export function effectiveRouteKey(endpointMode, preset, modelId, baseUrl, vendor
  */
 export function savedModelEffectiveRoute(model) {
   const record = model || {};
+  // Official DeepSeek override FIRST (zhuowp 03:29Z P2 + JensenChen28
+  // 03:47Z P2 independent witness, mirror of the Rust effective_route's first arm): the dispatch pins provider=deepseek
+  // on the official base before reading endpoint_mode or vendor metadata,
+  // and the Responses remap is suppressed there — every record on this
+  // base rides the DeepSeek Chat wire, so the identity converges on the
+  // empty Chat key regardless of a retained claude stamp, an
+  // openai_responses preset, or an explicit mode spelling.
+  if (isOfficialDeepSeekBaseUrl(record.base_url)) return '';
   if ((record.endpoint_mode || '').trim()) {
     return effectiveRouteKey(record.endpoint_mode, record.preset, record.model, record.base_url, record.vendor);
   }

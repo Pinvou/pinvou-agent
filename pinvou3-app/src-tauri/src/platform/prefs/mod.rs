@@ -337,7 +337,9 @@ use model::{
     canonical_route_key, canonical_url_key, identify_coding_plan_endpoint, identity_ids_conflict,
     migrated_minimax_base_url, strip_chat_completions_suffix, vendor_provider,
 };
-pub(crate) use model::{is_official_openai_base_url, openai_responses_wire_model};
+pub(crate) use model::{
+    is_official_deepseek_base_url, is_official_openai_base_url, openai_responses_wire_model,
+};
 
 /// 用户对某条 [`SavedModel`] 图片输入能力的显式覆盖(模型设置页「图片输入能力」,
 /// 设计 §6.3/§7.3)。`Pinvou` = 走能力解析链(内置已验证表→Unknown);
@@ -620,6 +622,18 @@ impl SavedModel {
     /// （单一定义，见 model.rs）。
     /// 与前端 effectiveRouteKey / savedModelEffectiveRoute 同一契约。
     pub fn effective_route(&self) -> String {
+        // 官方 DeepSeek 端点的 provider 优先级（zhuowp 03:29Z P2 +
+        // JensenChen28 03:47Z P2 独立印证）：`bridge::provider` 的第一臂在
+        // 读任何 vendor 元数据之前直接命中官方 DeepSeek base（provider 恒
+        // 为 deepseek），Responses 重映射在该端点同样被压制——带
+        // `vendor = claude` 的 openai_compatible 记录与 Deepseek preset
+        // 记录实际都跑 DeepSeek Chat 线。身份必须同折到 Chat 空键，否则
+        // 同一运行时路由以两条可选项入库（目录重复行）。该臂先于显式
+        // endpoint_mode：dispatch 在此端点不读 mode，线是 deepseek 引擎的
+        // Chat 线。
+        if is_official_deepseek_base_url(&self.base_url) {
+            return String::new();
+        }
         if let Some(mode) = self.endpoint_mode.as_deref() {
             let mode = mode.trim();
             if !mode.is_empty() {
@@ -2931,6 +2945,74 @@ mod tests {
             record.effective_route(),
             "anthropic_messages",
             "an explicit endpoint_mode wins over every derived arm"
+        );
+    }
+
+    /// 官方 DeepSeek 端点的 provider 优先级（zhuowp 03:29Z P2 +
+    /// JensenChen28 03:47Z P2）：`bridge::provider` 的第一臂把官方 base
+    /// 的 provider 钉成 deepseek——vendor 元数据被跳过、Responses 重映射
+    /// 被压制，带 `vendor = claude` 的 openai_compatible 记录与 Deepseek
+    /// preset 记录都跑同一条 DeepSeek Chat 线。身份必须同折到 Chat 空键
+    /// （两者此前折叠成 anthropic_messages vs 空=两条可选项指向同一运行
+    /// 时路由），且显式 mode 与 OpenaiResponses preset 在此端点同样让位
+    /// 于 dispatch 的硬覆盖；非官方主机保持原折叠。
+    #[test]
+    fn effective_route_converges_the_official_deepseek_endpoint_override() {
+        let mut vendor_stamped = saved_record(
+            "ds-vendor",
+            "deepseek-v4-pro",
+            "https://api.deepseek.com/v1",
+        );
+        vendor_stamped.preset = ModelPreset::OpenaiCompatible;
+        vendor_stamped.vendor = Some("claude".into());
+        let mut deepseek_preset = saved_record(
+            "ds-preset",
+            "deepseek-v4-pro",
+            "https://api.deepseek.com/v1",
+        );
+        deepseek_preset.preset = ModelPreset::Deepseek;
+        assert_eq!(
+            vendor_stamped.effective_route(),
+            "",
+            "the official base overrides the vendor fold (the dispatch reads deepseek first)"
+        );
+        assert_eq!(
+            deepseek_preset.effective_route(),
+            "",
+            "the Deepseek preset record keeps the Chat key"
+        );
+        // The two configuration spellings are ONE runtime route.
+        assert_eq!(
+            vendor_stamped.effective_route(),
+            deepseek_preset.effective_route()
+        );
+
+        // The override also beats the Responses gate and an explicit mode:
+        // the dispatch suppresses the remap and ignores the mode there.
+        let mut responses_at_deepseek =
+            saved_record("ds-resp", "gpt-6.1-sol", "https://api.deepseek.com");
+        responses_at_deepseek.preset = ModelPreset::OpenaiResponses;
+        assert_eq!(
+            responses_at_deepseek.effective_route(),
+            "",
+            "the official DeepSeek override precedes the Responses gate (remap suppressed)"
+        );
+        vendor_stamped.endpoint_mode = Some("anthropic_messages".into());
+        assert_eq!(
+            vendor_stamped.effective_route(),
+            "",
+            "an explicit mode yields to the dispatch override on the official base"
+        );
+        // Normalization mirrors the moved predicate: trailing slash, /beta
+        // and /v1 all fold; a non-official host keeps the old fold.
+        vendor_stamped.endpoint_mode = None;
+        vendor_stamped.base_url = "https://api.deepseek.com/beta/".into();
+        assert_eq!(vendor_stamped.effective_route(), "");
+        vendor_stamped.base_url = "https://api.deepseek.com.evil.test/v1".into();
+        assert_eq!(
+            vendor_stamped.effective_route(),
+            "anthropic_messages",
+            "an aggregator host keeps the vendor-owned Messages fold"
         );
     }
 

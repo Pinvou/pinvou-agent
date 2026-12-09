@@ -150,6 +150,34 @@ pub(crate) fn is_official_openai_base_url(base_url: &str) -> bool {
     matches!(normalized.as_str(), "https://api.openai.com")
 }
 
+/// Official-DeepSeek endpoint check — the provider-selection FIRST arm
+/// (`bridge::provider` returns `deepseek` before any vendor metadata is
+/// read, and the Responses remap stays suppressed there). Moved here from
+/// bridge.rs (2026-12-09) so the identity fold
+/// (`SavedModel::effective_route`) and the dispatch share one definition,
+/// the same single-source pattern as [`is_official_openai_base_url`] —
+/// otherwise an `openai_compatible` record carrying a retained
+/// `vendor = claude` stamp and a Deepseek-preset record for the same
+/// official base fold to DIFFERENT identities while the dispatch sends
+/// both down the same DeepSeek Chat wire (two selectable rows for one
+/// runtime route).
+pub(crate) fn is_official_deepseek_base_url(base_url: &str) -> bool {
+    // Verbatim move from bridge.rs (normalization order preserved: the
+    // suffix strips stay case-sensitive and lowercase runs last).
+    // api.deepseeki.com used to be in this list; removed on 2026-09-11:
+    // the official documentation never listed the domain, and the
+    // community reported it as a non-resolvable unofficial domain
+    // (deepseek-ai/awesome-deepseek-agent#311), so it must not trigger the
+    // official DeepSeek provider/model-name rewriting.
+    let normalized = base_url
+        .trim()
+        .trim_end_matches('/')
+        .trim_end_matches("/beta")
+        .trim_end_matches("/v1")
+        .to_ascii_lowercase();
+    matches!(normalized.as_str(), "https://api.deepseek.com")
+}
+
 /// Canonical identity spelling of an explicit `endpoint_mode` (round-16b
 /// follow-up, Jensen+zhuowp P2). The identity's protocol dimension is the
 /// effective WIRE, not the configuration spelling: the Chat family has two

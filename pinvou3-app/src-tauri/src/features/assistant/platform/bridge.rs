@@ -19,7 +19,9 @@ pub(crate) use crate::features::runtime_bundle::platform as bundle;
 use crate::features::sessions;
 pub use crate::platform::paths;
 pub use crate::platform::prefs;
-use crate::platform::prefs::{is_official_openai_base_url, openai_responses_wire_model};
+use crate::platform::prefs::{
+    is_official_deepseek_base_url, is_official_openai_base_url, openai_responses_wire_model,
+};
 
 use std::{collections::HashMap, path::PathBuf, sync::Arc};
 
@@ -233,21 +235,12 @@ fn configure_provider(
     }
 }
 
-fn is_official_deepseek_base_url(base_url: &str) -> bool {
-    let normalized = base_url
-        .trim()
-        .trim_end_matches('/')
-        .trim_end_matches("/beta")
-        .trim_end_matches("/v1")
-        .to_ascii_lowercase();
-    // api.deepseeki.com used to be in this list; removed on 2026-09-11: the
-    // official documentation never listed the domain, and the community
-    // reported it as a non-resolvable unofficial domain
-    // (deepseek-ai/awesome-deepseek-agent#311),
-    // so it must not trigger the official DeepSeek provider/model-name
-    // rewriting.
-    matches!(normalized.as_str(), "https://api.deepseek.com")
-}
+// `is_official_deepseek_base_url` moved to `prefs::model` (2026-12-09) so
+// the identity fold (`SavedModel::effective_route`) shares the provider
+// selection's FIRST arm as one definition — a vendor=claude
+// `openai_compatible` record and a Deepseek-preset record on the official
+// base both dispatch to DeepSeek Chat, and their identities must fold the
+// same way instead of growing two selectable rows for one runtime route.
 
 /// Conversation key for engine configs that carry no session identity
 /// (global bridge clones, preview/headless builds). Session-bound bridges
