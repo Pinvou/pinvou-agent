@@ -483,8 +483,10 @@ const expectedProtocolHashes = {
   // sit inside sendMessage's body, outside any captured call span.
   // Round-19 recompute on the merged recovery-integration source: the web
   // twin's setDraftMode gained the same epoch-guarded get_mode_defaults
-  // reconcile as the tauri bridge; no event surface changed.
-  webWireSurface: 'b5740ec0d288666210153cc77af8c1da44ddabab0263c80abcbbd78f9c38f808',
+  // reconcile as the tauri bridge; no event surface changed. (The hash below
+  // initially pinned the pre-twin file — the stale-receipt arm now actually
+  // carries that reconcile, one get_mode_defaults invoke richer.)
+  webWireSurface: '374a2dd780e94b7d8eeb9d7232f26715b91fe7f5cd4196b2054857bd6f27120c',
 };
 
 for (const [domain, files] of Object.entries(protocolSources)) {

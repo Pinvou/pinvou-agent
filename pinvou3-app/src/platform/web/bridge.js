@@ -5572,6 +5572,25 @@ function setModeLane(lane) { return pinvouSharedweb().setModeLane(lane); }
             askOnGuardrail: true,
           };
         }
+      } else {
+        // Stale-receipt arm, the tauri lane's twin (zhuowp 04:06Z P2, second
+        // finding): THIS write committed while a newer click was still
+        // outstanding — the newer click bumped the epoch before this response
+        // landed, and if that newer request then FAILED, its reconcile re-read
+        // ran BEFORE this commit and booked a value NEITHER request committed
+        // while storage holds THIS target. Reconcile the same way the failure
+        // path below does — an epoch-guarded authoritative re-read; the read
+        // is issued after this commit, so it observes it unless an even newer
+        // write already re-committed (whose own outcome reconciles again); a
+        // failed re-read keeps the current mirror.
+        const epochAtReconcile = modeDefaultsEpoch;
+        try {
+          const defaults = await invoke("get_mode_defaults");
+          if (defaults && epochAtReconcile === modeDefaultsEpoch) {
+            state.modeDefaults = defaults;
+            if (!state.activeSessionId) state.modeState = currentDraftModeState();
+          }
+        } catch { /* keep the current mirror; a later refresh reconciles */ }
       }
     } catch (e) {
       addSystemItem(bt("switchModeFailed") + e);
