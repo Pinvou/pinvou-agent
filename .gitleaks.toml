@@ -9,8 +9,11 @@ useDefault = true
 # (2026-11-02 review closure: line-target prefixes could swallow an
 # unregistered extended value found on the same line). The only exception is
 # the private-key marker group below, whose findings extract a multi-line
-# blob; it anchors the secret's start instead and is limited to the
-# private-key rule, whose secret by definition begins with the BEGIN marker.
+# blob that cannot be value-anchored; it intentionally KEEPS a line-target
+# matcher over main's exact path set (round-7 review: anchoring the secret's
+# start was measured to exempt every private-key finding in the scoped
+# files, including raw pasted keys — see the group's own comment for the
+# r2-M1 measurement).
 # Each group documents why the flagged content is not a real credential. The
 # CI scan runs with --log-opts starting at the same legacy cutoff as
 # scripts/validate-commit-msg.py (LEGACY_HISTORY_CUTOFF), so pre-baseline
