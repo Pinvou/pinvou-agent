@@ -1617,6 +1617,14 @@ struct LaunchAttributeListGuard {
     // after `CreateProcessW` has returned and the guard dies together
     // with the list).
     storage: Vec<u64>,
+    // The HANDLE_LIST attribute VALUE: Win32 keeps reading these bytes from
+    // `UpdateProcThreadAttribute` until `DeleteProcThreadAttributeList`
+    // runs, so the array must live in the same guard that owns the list.
+    // A setup-block local hands `CreateProcessW` — which runs OUTSIDE that
+    // block — a dangling pointer (round-r12 review P2). Defaults to null
+    // handles for the windowed launches that build no list; the std-handle
+    // launch overwrites it before adopting the list.
+    handle_values: [HANDLE; 2],
 }
 impl LaunchAttributeListGuard {
     fn adopt(&mut self, list: LPPROC_THREAD_ATTRIBUTE_LIST, storage: Vec<u64>) {
@@ -1698,6 +1706,7 @@ pub(crate) unsafe fn launch_suspended_in_job(
         let mut attributes = LaunchAttributeListGuard {
             list: None,
             storage: Vec::new(),
+            handle_values: [HANDLE(std::ptr::null_mut()); 2],
         };
         if let Some([stdin_read, stdout_write, stderr_write]) = std_handles {
             startup.dwFlags |= STARTF_USESTDHANDLES;
@@ -1720,20 +1729,28 @@ pub(crate) unsafe fn launch_suspended_in_job(
                     ))
                 },
             )?;
-            // The listed handles must all be inheritable (the pipe factory
-            // guarantees it) and must live until `CreateProcessW` returns —
-            // both hold: the ends are alive in the caller's `ChildEndsGuard`
-            // across this call, and `inherit_set`/`storage` are locals on
-            // this frame.
-            let inherit_set = [stdin_read, stdout_write];
-            // SAFETY: `list` is initialized; the value points at the local
-            // two-element array with the OS-required element size.
+            // Take ownership BEFORE the fallible update (review P2): a
+            // failed `UpdateProcThreadAttribute` then still runs
+            // `DeleteProcThreadAttributeList` in the guard's Drop, instead
+            // of leaking the initialized list. The listed handles must all
+            // be inheritable (the pipe factory guarantees it) and must live
+            // until `CreateProcessW` returns — both hold now: the ends are
+            // alive in the caller's `ChildEndsGuard` across this call, and
+            // `handle_values`/`storage` live in the guard on THIS frame,
+            // past `CreateProcessW` (the old setup-block local
+            // `inherit_set` dropped before the spawn, handing the OS a
+            // dangling attribute value).
+            attributes.handle_values = [stdin_read, stdout_write];
+            attributes.adopt(list, storage);
+            // SAFETY: `list` is initialized and owned by the guard; the
+            // value points at the guard's stable two-element array with the
+            // OS-required element size.
             unsafe {
                 UpdateProcThreadAttribute(
                     list,
                     0,
                     PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
-                    Some(std::ptr::from_ref(&inherit_set).cast::<core::ffi::c_void>()),
+                    Some(std::ptr::from_ref(&attributes.handle_values).cast::<core::ffi::c_void>()),
                     core::mem::size_of::<[HANDLE; 2]>(),
                     None,
                     None,
@@ -1744,7 +1761,6 @@ pub(crate) unsafe fn launch_suspended_in_job(
                     "cannot restrict the launch to its own std handles: {error}"
                 ))
             })?;
-            attributes.adopt(list, storage);
             // The attribute list lives in STARTUPINFOEXW's tail — declare
             // the EXW layout AND bind the live list into the structure the
             // OS actually reads: adopt only retains the allocation in the
@@ -6511,8 +6527,27 @@ mod tests {
              re-opens the cross-launch pipe-end leak"
         );
         assert!(
-            src.contains("let inherit_set = [stdin_read, stdout_write];"),
-            "the handle list must carry exactly THIS launch's two child ends"
+            src.contains("attributes.handle_values = [stdin_read, stdout_write];"),
+            "the handle list must carry exactly THIS launch's two child ends, \
+             stored in the guard's stable array"
+        );
+        assert!(
+            src.contains("handle_values: [HANDLE; 2],"),
+            "the attribute VALUE must live in the guard that owns the list: \
+             Win32 reads it until DeleteProcThreadAttributeList, and a \
+             setup-block local is dropped before CreateProcessW runs"
+        );
+        let adopt_at = src
+            .find("attributes.adopt(list, storage);")
+            .expect("the guard must adopt the initialized list");
+        let update_at = src
+            .find("UpdateProcThreadAttribute(")
+            .expect("the handle-list update must be present");
+        assert!(
+            adopt_at < update_at,
+            "ownership must be taken BEFORE the fallible update so a failed \
+             UpdateProcThreadAttribute still runs DeleteProcThreadAttributeList \
+             in the guard's Drop (no initialized-list leak)"
         );
         assert!(
             src.contains("EXTENDED_STARTUPINFO_PRESENT"),
