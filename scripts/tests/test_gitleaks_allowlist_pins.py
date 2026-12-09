@@ -6,6 +6,7 @@ scan itself would have caught either reversion. These pins read the
 checked-in config and fail closed on those shapes."""
 
 import re
+import tempfile
 import tomllib
 import unittest
 from pathlib import Path
@@ -15,8 +16,8 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 CONFIG_PATH = REPO_ROOT / ".gitleaks.toml"
 
 
-def load_groups() -> list[dict]:
-    with CONFIG_PATH.open("rb") as handle:
+def load_groups(path: Path = CONFIG_PATH) -> list[dict]:
+    with path.open("rb") as handle:
         config = tomllib.load(handle)
     return config["allowlists"]
 
@@ -100,6 +101,42 @@ class PrivateKeyExemptionShapeTests(unittest.TestCase):
             ],
             group.get("regexes"),
         )
+
+    def test_exactly_one_private_key_allowlist_group_is_defined(self):
+        # Round-8 review minor: every pin above reaches the private-key
+        # group through next(...) — first match wins — and both shared-group
+        # passes skip targetRules == ["private-key"], so the review's
+        # mutation (appending a second private-key allowlist group) left
+        # all five pins green. Pin the multiplicity itself: the config
+        # defines exactly one private-key group. The detection is proven
+        # against a mutated temp copy because the checked-in config is the
+        # file being protected.
+        private_key_groups = [
+            g for g in load_groups() if g.get("targetRules") == ["private-key"]
+        ]
+        self.assertEqual(1, len(private_key_groups))
+        with tempfile.TemporaryDirectory() as directory:
+            mutated = Path(directory) / "gitleaks-duplicated.toml"
+            mutated.write_text(
+                CONFIG_PATH.read_text(encoding="utf-8")
+                + "\n[[allowlists]]\n"
+                'description = "appended second private-key group '
+                '(round-8 mutation)"\n'
+                'targetRules = ["private-key"]\n',
+                encoding="utf-8",
+            )
+            duplicated = [
+                g
+                for g in load_groups(mutated)
+                if g.get("targetRules") == ["private-key"]
+            ]
+            self.assertEqual(
+                2,
+                len(duplicated),
+                "the appended duplicate must be counted — this is exactly "
+                "what turns the pin above red if a second private-key "
+                "group is added to the checked-in config",
+            )
 
 
 class SharedGroupsAreValueAnchoredTests(unittest.TestCase):
