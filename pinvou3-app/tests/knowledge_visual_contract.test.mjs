@@ -150,3 +150,35 @@ test('a rejected deliverables refresh renders an error with retry over the last 
     assert.match(source, /kbOutRetry: '/);
   }
 });
+
+test('partial spreadsheet indexing surfaces in the shared KB upload and replace results', async () => {
+  // 后端 ready + parseWarnings 非空 = 可检索但不完整(如被跳过的工作表)。
+  // 分类器必须给 partial 状态而不是普通 success,轮询与上传两处共用;
+  // 行内呈现告警详情与 amber 徽标,汇总文案单列,替换成功文案区分完整/部分
+  // (remote-PR review P2: 部分索引不得伪装成无声成功)。
+  assert.match(
+    remoteKnowledgeSource,
+    /const partial = Array\.isArray\(document\?\.parseWarnings\) && document\.parseWarnings\.length > 0;/,
+  );
+  assert.match(
+    remoteKnowledgeSource,
+    /document\?\.status === 'ready' \? \(partial \? 'partial' : 'success'\)/,
+  );
+  assert.match(remoteKnowledgeSource, /base === 'partial' \? 'duplicate_partial'/);
+  assert.match(remoteKnowledgeSource, /function uploadedPartialWarning\(document\)/);
+  assert.match(remoteKnowledgeSource, /warning: uploadedPartialWarning\(document\)/);
+  assert.match(remoteKnowledgeSource, /\{item\.warning && <p /);
+  assert.match(remoteKnowledgeSource, /partial: t\.remoteKbUploadPartial, duplicate_partial: t\.remoteKbUploadExistingPartial/);
+  assert.match(remoteKnowledgeSource, /t\.remoteKbUploadPartialSummary\.replace\('\{count\}'/);
+  assert.match(
+    remoteKnowledgeSource,
+    /text: partial \? t\.remoteKbReplacedPartial : t\.remoteKbReplaced/,
+  );
+  for (const lang of ['zh', 'en', 'ja']) {
+    const source = await readFile(new URL(`../src/shared/i18n/${lang}.js`, import.meta.url), 'utf8');
+    assert.match(source, /remoteKbUploadPartial:\s*'/);
+    assert.match(source, /remoteKbUploadExistingPartial:\s*'/);
+    assert.match(source, /remoteKbUploadPartialSummary:\s*'/);
+    assert.match(source, /remoteKbReplacedPartial:\s*'/);
+  }
+});
