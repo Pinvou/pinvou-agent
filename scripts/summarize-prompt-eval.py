@@ -29,7 +29,6 @@ without any manifest stay readable and are marked "legacy".
 
 import argparse
 from collections import defaultdict
-import hashlib
 import json
 import importlib.util
 from pathlib import Path
@@ -49,6 +48,13 @@ _spec = importlib.util.spec_from_file_location(
     "prompt_family_stats", Path(__file__).with_name("summarize-prompt-community.py"))
 family_stats = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(family_stats)
+
+# 写端命名契约（round-9 评审）：trial 目录名由驱动端 trial_id() 定义，读端
+# 反解调用同一函数而不是复写公式（漂移会静默错置完成度归账）。
+_community_driver_spec = importlib.util.spec_from_file_location(
+    "prompt_community_driver", Path(__file__).with_name("eval-prompt-community.py"))
+community_driver = importlib.util.module_from_spec(_community_driver_spec)
+_community_driver_spec.loader.exec_module(community_driver)
 
 
 def percentile(values, fraction):
@@ -179,9 +185,8 @@ def community_trial_counts(directory, manifest):
     for variant in family_stats.PAIRED_VARIANTS:
         for repetition in range(manifest.get("repetitions") or 0):
             for case in scenarios:
-                trial_id = hashlib.sha256(
-                    f"{variant}:{repetition}:{case}".encode()).hexdigest()[:16]
-                keys_by_trial[f"trial-{trial_id}"] = (variant, models[0], repetition, case)
+                keys_by_trial[f"trial-{community_driver.trial_id(variant, repetition, case)}"] = (
+                    variant, models[0], repetition, case)
     counts = {}
     degraded = []
     for entry in sorted(trials.iterdir()):
