@@ -2,11 +2,14 @@
 //! x11rb capture) — the disruption-free computer_use target.
 //!
 //! One session = one `~/.pinvou3/computer-use/vd/<uniq>/` directory holding a
-//! 0600 Xauthority cookie file and a `pidfile.json` written IMMEDIATELY after
-//! each Xvfb spawn (before readiness) so a crash anywhere afterwards leaves a
-//! sweepable record. Input goes through `xdotool` with `DISPLAY`/`XAUTHORITY`
-//! set per call; capture opens a fresh x11rb connection per call and does a
-//! full-root `GetImage`.
+//! `pidfile.json` written IMMEDIATELY after each Xvfb spawn (before
+//! readiness) so a crash anywhere afterwards leaves a sweepable record, plus
+//! a 0600 Xauthority cookie file — inside that directory, or under
+//! `$XDG_RUNTIME_DIR` as `xauth_pinvou3-vd-<name>` when that exists (the one
+//! location a snap-confined client can read; see
+//! [`authority_file_path`]). Input goes through `xdotool` with
+//! `DISPLAY`/`XAUTHORITY` set per call; capture opens a fresh x11rb
+//! connection per call and does a full-root `GetImage`.
 //!
 //! Bounded-wall-clock residual (R12 review note): the x11rb deadlines here
 //! (`READY_TIMEOUT`, `WM_CHECK_GRACE`) are enforced BETWEEN connection
@@ -78,7 +81,7 @@
 use std::io::{ErrorKind, Read as _};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStderr, Command, ExitStatus, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -101,7 +104,8 @@ use super::super::super::types::{
 use super::super::helpers::{
     DRAG_PRESS_SETTLE_MS, DRAG_STEP_DELAY_MS, DRAG_STEPS, HOLD_CANCEL_POLL_MS, MAX_OPEN_CHILDREN,
     MAX_SCROLL_CLICKS, TypeRun, combine_drag_errors, combine_hold_errors, drag_waypoints,
-    logged_program, normalize_typed_newlines, open_capacity_rejected, split_type_runs,
+    is_invisible_formatting, is_line_breaking, logged_program, normalize_typed_newlines,
+    open_capacity_rejected, split_type_runs,
 };
 use super::VirtualAvailability;
 use crate::platform::os::{kill_pid_tree, try_make_private_dir};
@@ -137,8 +141,21 @@ const MULTI_CLICK_DELAY_MS: &str = "40";
 const AUTH_PROTOCOL_NAME: &[u8] = b"MIT-MAGIC-COOKIE-1";
 /// X11 `FamilyLocal` (X.h): auth entries for local (unix socket) connections.
 const FAMILY_LOCAL: u16 = 256;
-/// Session dir layout: `~/.pinvou3/computer-use/vd/<name>/{Xauthority,pidfile.json}`.
+/// Session dir layout: `~/.pinvou3/computer-use/vd/<name>/pidfile.json` plus
+/// the cookie file — `Xauthority` inside it, or `xauth_pinvou3-vd-<name>`
+/// under `$XDG_RUNTIME_DIR` when that exists ([`authority_file_path`]).
 const AUTHORITY_FILE_NAME: &str = "Xauthority";
+/// File-name prefix of a cookie file relocated out of the session dir (the
+/// session dir's own name follows it). `$XDG_RUNTIME_DIR` is the one place
+/// both plain and snap-confined X clients may read the cookie from: the
+/// session dir is a dot-directory of `$HOME` (denied by the snap `home`
+/// interface), the snap `x11` interface grants
+/// `owner /run/user/[0-9]*/xauth_* r` under the runtime dir (KDE's Xwayland
+/// auth naming — the one rule this relocation rides; the same plug snippet
+/// also grants `.Xauthority` and mutter patterns), and `snap run` relocates
+/// an unreadable XAUTHORITY only when it sits under `/tmp`. The prefix is
+/// that glob; the session name keeps concurrent sessions apart.
+const RELOCATED_AUTHORITY_PREFIX: &str = "xauth_pinvou3-";
 const PIDFILE_NAME: &str = "pidfile.json";
 const VD_ROOT_SUBPATH: [&str; 2] = ["computer-use", "vd"];
 /// WM candidates, first found wins; absence is fine (noted in capabilities).
@@ -168,6 +185,24 @@ const DISPLAYFD_CHUNK: usize = 16;
 const DISPLAYFD_MAX_OUTPUT: usize = 64;
 /// Cap for error-message subprocess stderr excerpts.
 const STDERR_EXCERPT_CHARS: usize = 200;
+/// How long `open_app` watches a just-spawned app for an exit before it
+/// counts as running. Long enough for a launcher to refuse the environment
+/// and quit — snap's launcher exits in ~50 ms, an X server refusal in ~150
+/// ms — short enough not to visibly delay a healthy launch.
+const OPEN_EARLY_EXIT_WINDOW: Duration = Duration::from_millis(1500);
+/// Poll step of the early-exit watch.
+const OPEN_WATCH_POLL: Duration = Duration::from_millis(20);
+/// After an early exit, how long the stderr pipe may keep yielding bytes
+/// before the note is cut (a writer the app handed its stderr on keeps the
+/// pipe open).
+const OPEN_STDERR_SETTLE: Duration = Duration::from_millis(300);
+/// Bytes of the app's stderr kept while watching; the note quotes the tail.
+const OPEN_STDERR_TAIL_BYTES: usize = 2048;
+/// Round-2 review (J P2 + zhuowp P2): one [`drain_available`] pass reads at
+/// most this many chunks before returning "pipe still open" so the watch
+/// loop's launch deadline, time limits and cancellation stay observable
+/// against an always-ready producer (O_NONBLOCK bounds blocking, not work).
+const DRAIN_PASS_MAX_CHUNKS: usize = 64;
 static SESSION_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 // ---------------------------------------------------------------------------
@@ -314,7 +349,9 @@ struct PidFile {
     /// The X display string, e.g. `":42"`. `""` in the post-spawn
     /// pre-readiness form (the number is only known after `-displayfd`).
     display: String,
-    /// Path of the 0600 Xauthority cookie file in the session dir.
+    /// Path of the 0600 cookie file: in the session dir, or relocated under
+    /// `$XDG_RUNTIME_DIR` ([`authority_file_path`]) — the sweep removes a
+    /// relocated one itself, the dir removal covers the in-dir form.
     auth_path: String,
     /// Group-leader pids of every `open_app` application. The WM is NOT in
     /// this list — it is `wm_pid`: Stop must not wind the WM down (it is
@@ -376,8 +413,13 @@ pub(crate) struct VirtualX11Backend {
     cookie: [u8; 16],
     /// Xauthority `FamilyLocal` address (the machine hostname).
     hostname: String,
-    /// The 0600 cookie file inside [`Self::session_dir`].
+    /// The 0600 cookie file — inside [`Self::session_dir`], or relocated
+    /// under `$XDG_RUNTIME_DIR` ([`authority_file_path`]).
     auth_path: PathBuf,
+    /// The cookie file lives OUTSIDE the session dir, so the dir removal
+    /// alone would strand it: Drop removes it itself. Decided once at
+    /// creation (the runtime dir is probed then, never re-read at teardown).
+    authority_relocated: bool,
     /// The display string (`":N"`), known only after the displayfd read.
     display: String,
     /// The Xvfb child; held so death is detectable via `try_wait` (reaping
@@ -406,8 +448,190 @@ pub(crate) struct VirtualX11Backend {
     /// every input action — the app's own PATH additions cannot substitute
     /// it). Resolved once at creation.
     xdotool_path: PathBuf,
+    /// Advisories for the action just executed, drained by the tool layer
+    /// onto that action's success receipt (the shared `take_warnings`
+    /// channel; today only `open_app`'s early-exit note). They ride the
+    /// receipt — never an `Err`, which the audit log stores verbatim —
+    /// because the note quotes the opened program's own output, which may
+    /// echo its model-supplied name and arguments.
+    warnings: Vec<String>,
     /// Request-scoped cancel flag (see the trait docs).
     cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// Bounded ownership for the surviving-descendant stderr drain workers
+    /// (round-7 review P2x2): a handed-off app that outlives its launcher
+    /// keeps writing diagnostics to the app's stderr pipe, so the reader is
+    /// retained in an OWNED worker instead of being dropped at leader exit
+    /// (a dropped read end would kill the app's next write with SIGPIPE) or
+    /// left detached (an early-exiting launcher's quiet successor would
+    /// otherwise retain a thread and a pipe that Stop never sees). The
+    /// registry is pruned of finished workers on every push, Stop cancels
+    /// and joins it, and Drop cancels without joining (teardown must not
+    /// block on an app that is still running).
+    stderr_drains: Arc<std::sync::Mutex<StderrDrainRegistry>>,
+}
+
+/// One owned stderr drain worker plus its cancellation flag. See
+/// [`VirtualX11Backend::stderr_drains`].
+struct StderrDrain {
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl StderrDrain {
+    fn is_finished(&self) -> bool {
+        self.worker
+            .as_ref()
+            .is_some_and(|worker| worker.is_finished())
+    }
+}
+
+/// The backend's drain registry plus its lifecycle fence (round-9 review
+/// P2): a detached reaper can finish reaping its leader AFTER Stop or Drop
+/// swept the registry, and a registration arriving then must not
+/// resurrect an uncancelled worker — `closed` rejects (and immediately
+/// cancels) every registration that lands past the sweep.
+///
+/// `load` is the single open-capacity authority (round-9 review P2, the
+/// reservation model): every admitted open takes exactly one reservation
+/// at the gate, in the same locked critical section that checks the cap;
+/// the handoff decision point converts it into a published worker (the
+/// count does not change) or releases it when no worker will exist; a
+/// finished worker's prune releases it; and Stop's rotation retires the
+/// whole generation's reservations together with the registry. This
+/// closes the leader-death -> worker-publish window where neither
+/// `children` nor `workers` could observe the retained load and an open
+/// at the cap boundary could over-admit — at the cost of a dead leader
+/// briefly still holding its slot until its handoff decides.
+#[derive(Default)]
+struct StderrDrainRegistry {
+    closed: bool,
+    workers: Vec<StderrDrain>,
+    load: usize,
+}
+
+/// Lock the drain registry, surviving a poisoned mutex (the worker body
+/// performs reads only; a poisoned registry still needs prune/push/join to
+/// keep its ownership contract).
+fn lock_stderr_drains(
+    drains: &std::sync::Mutex<StderrDrainRegistry>,
+) -> std::sync::MutexGuard<'_, StderrDrainRegistry> {
+    drains
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Prune finished workers and release their reservations (their pipe hit
+/// EOF: the retained work they covered is done). The caller holds the
+/// registry lock; past the lifecycle fence there is nothing left to
+/// account. Returns the count of the still-active workers.
+fn prune_finished_and_release_locked(registry: &mut StderrDrainRegistry) -> usize {
+    if registry.closed {
+        return 0;
+    }
+    let before = registry.workers.len();
+    registry.workers.retain(|worker| !worker.is_finished());
+    registry.load = registry
+        .load
+        .saturating_sub(before - registry.workers.len());
+    registry.workers.len()
+}
+
+/// Release one open-capacity reservation: the launch failed after
+/// admission, or the handoff decided no drain worker will exist (every
+/// writer already gone inside the settle/poll window, or the worker spawn
+/// failed). A no-op past the lifecycle fence — Stop/Drop already retired
+/// the whole generation's reservations together with the registry.
+fn release_stderr_drain_slot(drains: &std::sync::Mutex<StderrDrainRegistry>) {
+    let mut registry = lock_stderr_drains(drains);
+    if registry.closed {
+        return;
+    }
+    registry.load = registry.load.saturating_sub(1);
+}
+
+/// Prune finished workers and record a new one. Repeated opens must not
+/// accumulate finished handles: every push first drops the workers whose
+/// thread has already exited (their pipe hit EOF, releasing their
+/// reservations), and an incoming handle that is ITSELF already finished
+/// is dropped instead of appended, its reservation released with it — the
+/// registry holds at most the still-writing survivors. The push CONVERTS
+/// the caller's outstanding admission reservation into this worker: it
+/// adds no load of its own, and every caller (the early-exit handoff and
+/// the post-reap handoff) holds exactly one from passing the open gate.
+fn record_stderr_drain(drains: &std::sync::Mutex<StderrDrainRegistry>, drain: StderrDrain) {
+    let mut registry = lock_stderr_drains(drains);
+    if registry.closed {
+        // Lifecycle fence: past Stop/Drop the sink contract is gone; the
+        // worker is cancelled immediately (its next pass check ends it) and
+        // the handle is dropped detached. The admission reservation it
+        // carried is retired with the closed generation.
+        drain
+            .cancel
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        return;
+    }
+    prune_finished_and_release_locked(&mut registry);
+    if !drain.is_finished() {
+        registry.workers.push(drain);
+    } else {
+        registry.load = registry.load.saturating_sub(1);
+    }
+}
+
+/// Cancel every drain worker and join it. Each worker checks the flag
+/// between bounded passes, so the join completes within one pass of the
+/// flag (never an unbounded wait). The fence closes: registrations landing
+/// after this sweep are cancelled on arrival.
+fn cancel_and_join_stderr_drains(drains: &std::sync::Mutex<StderrDrainRegistry>) {
+    let mut registry = lock_stderr_drains(drains);
+    registry.closed = true;
+    for drain in registry.workers.iter() {
+        drain
+            .cancel
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    for mut drain in registry.workers.drain(..) {
+        if let Some(worker) = drain.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+/// Cancel every drain worker without joining. Drop must stay
+/// non-blocking: a handed-off app may legitimately outlive the backend, so
+/// the workers are only told to stop (their next pass check ends them) and
+/// the handles are dropped detached. The fence closes with the sweep.
+fn cancel_stderr_drains_without_join(drains: &std::sync::Mutex<StderrDrainRegistry>) {
+    let mut registry = lock_stderr_drains(drains);
+    registry.closed = true;
+    for drain in registry.workers.iter() {
+        drain
+            .cancel
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    registry.workers.clear();
+}
+
+/// Spawn the owned bounded drain worker for one app's stderr pipe.
+/// Non-blocking fd + [`drain_stderr_bounded`]: the pipe is drained (a
+/// surviving writer never sees a closed read end) until every writer is
+/// gone (EOF), Stop cancels the worker, or the pass budget throttles the
+/// loop.
+fn spawn_stderr_drain_worker(
+    mut stderr: Option<ChildStderr>,
+) -> std::io::Result<(
+    Arc<std::sync::atomic::AtomicBool>,
+    std::thread::JoinHandle<()>,
+)> {
+    if let Some(stderr) = stderr.as_mut() {
+        set_fd_nonblocking(stderr.as_raw_fd());
+    }
+    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = Arc::clone(&cancel);
+    let worker = std::thread::Builder::new()
+        .name("cu-vd-app-stderr".to_string())
+        .spawn(move || drain_stderr_bounded(stderr, &flag))?;
+    Ok((cancel, worker))
 }
 
 impl VirtualX11Backend {
@@ -435,11 +659,15 @@ impl VirtualX11Backend {
         })?;
         let cookie = generate_cookie()?;
         let session_dir = fresh_session_dir()?;
+        let hostname = local_hostname();
+        let (auth_path, authority_relocated) =
+            resolve_authority_path(&session_dir, &hostname, &cookie);
         let mut backend = Self {
-            auth_path: session_dir.join(AUTHORITY_FILE_NAME),
+            authority_relocated,
+            auth_path,
             session_dir,
             cookie,
-            hostname: local_hostname(),
+            hostname,
             display: String::new(),
             xvfb: None,
             wm: None,
@@ -447,7 +675,9 @@ impl VirtualX11Backend {
             wm_lost: std::sync::atomic::AtomicBool::new(false),
             xdotool_path,
             children: Vec::new(),
+            warnings: Vec::new(),
             cancel: None,
+            stderr_drains: Arc::new(std::sync::Mutex::new(StderrDrainRegistry::default())),
         };
         backend.spawn_stack()?;
         Ok(backend)
@@ -872,22 +1102,62 @@ impl VirtualX11Backend {
         self.write_pidfile_warn();
     }
 
-    /// The `open` entry's bounded-launch gate (R8 minor): prune unverifiable
-    /// records first (dead or pid-recycled children stop counting against
-    /// the cap), then refuse to launch past [`MAX_OPEN_CHILDREN`]. The
-    /// error names no program (redaction contract). Split from `open_app`
-    /// so the cap is drivable — and pinnable — without spawning Xvfb; the
-    /// decision itself is the shared [`open_capacity_rejected`] (one pinned
-    /// home for the cap semantic on every stack).
+    /// The `open` entry's bounded-launch gate (R8 minor): refuse to launch
+    /// past [`MAX_OPEN_CHILDREN`]. The error names no program (redaction
+    /// contract). Split from `open_app` so the cap is drivable — and
+    /// pinnable — without spawning Xvfb; the decision itself is the shared
+    /// [`open_capacity_rejected`] (one pinned home for the cap semantic on
+    /// every stack).
+    /// Round-9 review P2, the reservation model: the capacity authority is
+    /// the drain registry's `load`, and the whole decision — prune finished
+    /// workers (releasing their reservations), read the outstanding load,
+    /// take exactly one reservation for this launch — happens inside ONE
+    /// critical section on that registry. Every admitted launch is covered
+    /// by its reservation from admission through the reaper handoff, so the
+    /// leader-death -> worker-publish window (a reaped leader whose worker
+    /// is not yet published) can no longer make two observations disagree
+    /// and over-admit past the cap. A dead leader briefly still holds its
+    /// slot until its handoff decides — never double-counted, and released
+    /// the moment the handoff knows. `children` is pruned beside it for
+    /// kill/pidfile truthfulness only; it no longer feeds the cap.
     fn ensure_open_capacity(&mut self) -> Result<(), ComputerUseError> {
         self.prune_dead_children();
-        if open_capacity_rejected(self.children.len()) {
-            return Err(ComputerUseError::failed(format!(
-                "open: the session already has {MAX_OPEN_CHILDREN} apps recorded as \
-                 running on the isolated display; stop the session or let some \
-                 apps exit before opening more"
-            )));
+        let mut registry = lock_stderr_drains(&self.stderr_drains);
+        if registry.closed {
+            // Generation retired (Stop rotated the registry / Drop): no
+            // retained load is left to count.
+            return Ok(());
         }
+        let active_workers = prune_finished_and_release_locked(&mut registry);
+        // Round-9 review P2: outstanding diagnostic drains are load too —
+        // each holds a thread and a pipe until its last writer exits — and
+        // since the reservation model the load covers the whole retained
+        // set: published workers, live leaders, and launches in the handoff
+        // window alike. Later opens reject while the session carries that
+        // work instead of failing from unaccounted resources past a cap
+        // that looked available. Diagnostics for still-running apps are
+        // preserved — nothing here cancels anything.
+        let recorded = registry.load;
+        if open_capacity_rejected(recorded) {
+            return Err(ComputerUseError::failed(if active_workers == 0 {
+                format!(
+                    "open: the session already has {MAX_OPEN_CHILDREN} apps recorded as \
+                     running on the isolated display; stop the session or let some \
+                     apps exit before opening more"
+                )
+            } else {
+                format!(
+                    "open: the session already carries {recorded} running apps and \
+                     retained diagnostic drains on the isolated display (cap \
+                     {MAX_OPEN_CHILDREN}); stop the session or let some apps exit \
+                     before opening more"
+                )
+            }));
+        }
+        // Admit: exactly one reservation now covers this launch until its
+        // handoff converts it into a published worker, releases it (no
+        // worker will exist), or the generation's Stop rotation retires it.
+        registry.load += 1;
         Ok(())
     }
 
@@ -896,8 +1166,12 @@ impl VirtualX11Backend {
     /// or the pid number was recycled and no longer matches the recorded
     /// identity — unverifiable, hence unsafely killable). A server respawn
     /// implicitly kills every X client of the dead server; pruning keeps the
-    /// pidfile's children list truthful. Called on the respawn path and at
-    /// the open gate (the cap counts LIVE records only).
+    /// recorded children truthful, and the pidfile catches up at the next
+    /// write (record_child, the respawn spawn, the reaper-failure fallback).
+    /// Called on the respawn path and at the open gate (the prune serves the
+    /// kill/pidfile bookkeeping only — the capacity accounting lives in the
+    /// drain registry's reservations, so a pruned record does not free a
+    /// launch slot; the handoff decision does).
     fn prune_dead_children(&mut self) {
         let before = self.children.len();
         self.children.retain(child_identity_matches);
@@ -974,7 +1248,7 @@ impl VirtualX11Backend {
     }
 
     /// Write the 0600 Xauthority file for `number` ("" = placeholder).
-    fn write_xauthority(&self, number: &str) -> Result<(), ComputerUseError> {
+    fn write_xauthority(&mut self, number: &str) -> Result<(), ComputerUseError> {
         let entry = build_xauthority_entry(
             FAMILY_LOCAL,
             self.hostname.as_bytes(),
@@ -982,18 +1256,15 @@ impl VirtualX11Backend {
             AUTH_PROTOCOL_NAME,
             &self.cookie,
         );
-        // Same primitive as the pidfile (tmp+fsync+rename, 0600 by
-        // construction): the secret-bearing file never carries a
-        // creation-mode window, and the rewrite with the real display
-        // number cannot leave a truncated auth DB for a server that loads
-        // `-auth` while the placeholder entry is being replaced.
-        crate::platform::filesystem::atomic_write_private(&self.auth_path, &entry).map_err(
-            |error| {
-                ComputerUseError::failed(format!(
-                    "cannot write the virtual display Xauthority file: {error}"
-                ))
-            },
-        )
+        let (auth_path, authority_relocated) = write_xauthority_with_fallback(
+            &self.auth_path,
+            self.authority_relocated,
+            &self.session_dir,
+            &entry,
+        )?;
+        self.auth_path = auth_path;
+        self.authority_relocated = authority_relocated;
+        Ok(())
     }
 
     /// One x11rb connection to the virtual display with our cookie. Fresh
@@ -1294,6 +1565,27 @@ impl Drop for VirtualX11Backend {
         // every kill is attempted — a crash mid-teardown must leave the
         // pidfile behind so sweep_orphans can finish the job.
         self.kill_recorded_processes();
+        // Round-7 review P2: cancel the diagnostic drain workers without
+        // joining — a handed-off app may legitimately outlive the backend,
+        // so teardown must not block on it; the workers end at their next
+        // cancellation check and their handles are dropped detached.
+        cancel_stderr_drains_without_join(&self.stderr_drains);
+        // A cookie relocated out of the session dir is ours alone to
+        // remove; the dir removal below covers the in-dir one. If that
+        // removal FAILS, keep the pidfile (inside the session dir) — same
+        // contract as the crash-mid-teardown note above — so sweep_orphans
+        // retries the cookie and the dir instead of this teardown deleting
+        // the only record that names the stranded 0600 secret.
+        if self.authority_relocated {
+            if let Err(error) = std::fs::remove_file(&self.auth_path) {
+                log::warn!(
+                    "[computer_use] virtual display: cannot remove the relocated cookie {} \
+                     ({error}); leaving the session dir for the sweep to retry",
+                    self.auth_path.display()
+                );
+                return;
+            }
+        }
         let _ = std::fs::remove_dir_all(&self.session_dir);
     }
 }
@@ -1302,21 +1594,18 @@ impl Drop for VirtualX11Backend {
 // Pure helpers (unit-pinned below)
 // ---------------------------------------------------------------------------
 
-/// Assemble the child environment for `open_app`: pin the virtual display and
-/// force every toolkit to its X11 backend, REMOVE the host Wayland session
-/// variables so a GUI app cannot escape onto the user's session, and REDIRECT
-/// the D-Bus session bus into the session dir. Everything else is inherited.
-/// Pure function of (command, display, auth, session_dir) so the exact key
-/// set is unit-pinned.
+/// The session-bus address every opened app is pointed at: a socket path
+/// inside the session dir that nothing ever listens on.
+fn redirected_session_bus_address(session_dir: &Path) -> String {
+    format!("unix:path={}", session_dir.join("bus").display())
+}
+
+/// Assemble the child environment for a DIRECTLY spawned `open_app` program:
+/// everything in [`apply_open_env_without_bus`], plus the D-Bus session-bus
+/// redirection. Pure function of (command, display, auth, session_dir) so
+/// the exact key set is unit-pinned.
 fn apply_open_env(command: &mut Command, display: &str, auth_path: &Path, session_dir: &Path) {
-    command.env("DISPLAY", display);
-    command.env("XAUTHORITY", auth_path);
-    command.env("GDK_BACKEND", "x11");
-    command.env("QT_QPA_PLATFORM", "xcb");
-    command.env("SDL_VIDEODRIVER", "x11");
-    command.env("OZONE_PLATFORM", "x11");
-    command.env("ELECTRON_OZONE_PLATFORM_HINT", "x11");
-    command.env("LIBGL_ALWAYS_SOFTWARE", "1");
+    apply_open_env_without_bus(command, display, auth_path);
     // Session-bus redirection: without this, children inherit the app host's
     // DBUS_SESSION_BUS_ADDRESS (or resolve it via XDG_RUNTIME_DIR) and the
     // first `notify-send` from an opened app pops a notification on the
@@ -1332,8 +1621,25 @@ fn apply_open_env(command: &mut Command, display: &str, auth_path: &Path, sessio
     // sockets) are disclosed in the capabilities notes instead.
     command.env(
         "DBUS_SESSION_BUS_ADDRESS",
-        format!("unix:path={}", session_dir.join("bus").display()),
+        redirected_session_bus_address(session_dir),
     );
+}
+
+/// The `open_app` environment minus the session-bus redirection: pin the
+/// virtual display and force every toolkit to its X11 backend, REMOVE the
+/// host Wayland session variables so a GUI app cannot escape onto the user's
+/// session. Everything else is inherited. The bus is set separately because
+/// a snap launch hands it to the APP only, not to the scope wrapper in front
+/// of it ([`snap_scope_command`]).
+fn apply_open_env_without_bus(command: &mut Command, display: &str, auth_path: &Path) {
+    command.env("DISPLAY", display);
+    command.env("XAUTHORITY", auth_path);
+    command.env("GDK_BACKEND", "x11");
+    command.env("QT_QPA_PLATFORM", "xcb");
+    command.env("SDL_VIDEODRIVER", "x11");
+    command.env("OZONE_PLATFORM", "x11");
+    command.env("ELECTRON_OZONE_PLATFORM_HINT", "x11");
+    command.env("LIBGL_ALWAYS_SOFTWARE", "1");
     // Wayland escape hatches: removing the session variables is NOT
     // sufficient by itself — a raw libwayland client with no WAYLAND_DISPLAY
     // falls back to the DEFAULT socket name (`wayland-0`) inside
@@ -1349,6 +1655,129 @@ fn apply_open_env(command: &mut Command, display: &str, auth_path: &Path, sessio
     command.env_remove("WAYLAND_SOCKET");
     command.env_remove("MOZ_ENABLE_WAYLAND");
     command.env_remove("XDG_SESSION_TYPE");
+}
+
+/// The directories `snap` populates with one launcher per installed snap:
+/// Ubuntu's `/snap/bin`, and the snapd package layout used on Fedora/Arch
+/// (whose PATH entries resolve `/var/lib/snapd/snap/bin` first).
+const SNAP_BIN_DIRS: [&str; 2] = ["/snap/bin", "/var/lib/snapd/snap/bin"];
+
+/// The snap a resolved `open_app` program is, named the way `snap run`
+/// names it: `(instance, app)` → the security tag `snap.<instance>.<app>`.
+///
+/// `<launcher-dir>/<name>` entries are symlinks to `/usr/bin/snap`; the
+/// multicall wrapper hands `<name>` to `snap run`, which splits it at the
+/// FIRST `.` (`snap.SplitSnapApp`) and defaults the app to the instance name
+/// (`chromium` → `snap.chromium.chromium`, `chromium.chromedriver` →
+/// `snap.chromium.chromedriver`). The caller resolves a bare program name through
+/// the same PATH walk the availability probe uses, and takes a path as given.
+/// Anything not directly under one of [`SNAP_BIN_DIRS`] answers `None` — it
+/// is not launched through `snap run`, so it needs no tracking scope.
+///
+/// Known gap, kept out of scope on purpose: a parallel-installed snap
+/// (`firefox_roger`) would need `SplitSnapApp`'s `InstanceSnap` instance-key
+/// stripping, which is not reimplemented here — such a snap derives a
+/// mismatched tag, the scope-skip fails, and the launch dies at the launcher
+/// with the early-exit note reporting it.
+fn snap_launch_tag(resolved: &Path) -> Option<(String, String)> {
+    let parent = resolved.parent()?;
+    if !SNAP_BIN_DIRS.iter().any(|dir| parent == Path::new(dir)) {
+        return None;
+    }
+    let name = resolved.file_name().and_then(std::ffi::OsStr::to_str)?;
+    if name.is_empty() {
+        return None;
+    }
+    let (instance, app) = name.split_once('.').unwrap_or((name, name));
+    if instance.is_empty() || app.is_empty() {
+        return None;
+    }
+    Some((instance.to_string(), app.to_string()))
+}
+
+/// The `open_app` command for a snap launcher: a `systemd-run --user --scope`
+/// around the program, named after the security tag `snap run` will look for.
+///
+/// Why the scope: `snap run` (non-root) tracks every app in a transient
+/// user scope it creates over the D-Bus SESSION bus before exec'ing the app
+/// (`sandbox/cgroup.CreateTransientScopeForTracking`), and on newer snap
+/// bases a tracking failure is fatal (the upstream gate sends `core26` and
+/// any unlisted base to the fatal branch; the `core22`/`core24` desktop
+/// bases log it best-effort) — `snap run` exits 46 "cannot track
+/// application process" without ever starting the app. The redirected bus
+/// the app must see ([`apply_open_env`]) is dead by design, so a snap handed
+/// that environment died at the launcher: Ubuntu's default `chromium` and
+/// `firefox` never appeared on the display. `snap run` skips its own scope
+/// when the CALLER already sits in one named `snap.<tag>-*.scope`
+/// (`ConfirmSystemdAppTracking`), so the engine creates it here — over the
+/// engine's own working bus, which only `systemd-run` sees. The dead address
+/// reaches the app alone: `env` sets it INSIDE the scope, right before the
+/// exec chain that `systemd-run`, `env`, `snap run`, snap-confine and the
+/// app all go through in place — `systemd-run --scope` moves its own process
+/// into the new scope and execs rather than forking, so the app keeps the
+/// one pid `open_app` records, reaps, watches and group-kills like any
+/// direct launch. The app is not pointed at the user's bus — the only
+/// address in its environment is the dead one — and the live
+/// `xvfb_live_snap_app_*` test observes no socket to the real one across
+/// the opened app's whole process tree. (A same-uid app that defies the
+/// redirect and opens `$XDG_RUNTIME_DIR/bus` itself stays a pre-existing
+/// exposure: the runtime dir is inherited by design, as `apply_open_env`
+/// already discloses for the direct-spawn path.)
+///
+/// `None` when `systemd-run` or `env` is not on PATH: the caller then spawns
+/// the program directly (the snap dies at its launcher as before, now with
+/// the early-exit note saying why).
+fn snap_scope_command(
+    program: &Path,
+    args: &[String],
+    display: &str,
+    auth_path: &Path,
+    session_dir: &Path,
+    tag: &(String, String),
+    systemd_run: Option<PathBuf>,
+    env: Option<PathBuf>,
+) -> Option<Command> {
+    let systemd_run = systemd_run?;
+    let env = env?;
+    // The hex tail keeps concurrent launches of one snap in separate scopes.
+    let unit = format!("snap.{}.{}-{}", tag.0, tag.1, uuid::Uuid::new_v4().simple());
+    let mut command = Command::new(systemd_run);
+    command.args(snap_scope_argv(
+        &unit,
+        &env,
+        &redirected_session_bus_address(session_dir),
+        program,
+        args,
+    ));
+    // Everything but the bus rides the environment `systemd-run` hands down.
+    apply_open_env_without_bus(&mut command, display, auth_path);
+    Some(command)
+}
+
+/// The argv of [`snap_scope_command`]: `systemd-run` creates the scope
+/// named `snap.<tag>-<tail>` (it appends the `.scope` suffix) and runs
+/// `env`, which points the app at the dead bus right before the exec chain
+/// the launcher and the app go through in place. Pure, so the exact argv is
+/// unit-pinned.
+fn snap_scope_argv(
+    unit: &str,
+    env: &Path,
+    bus_address: &str,
+    program: &Path,
+    args: &[String],
+) -> Vec<String> {
+    let mut argv = vec![
+        "--user".to_string(),
+        "--scope".to_string(),
+        "--quiet".to_string(),
+        format!("--unit={unit}"),
+        "--".to_string(),
+        env.display().to_string(),
+        format!("DBUS_SESSION_BUS_ADDRESS={bus_address}"),
+        program.display().to_string(),
+    ];
+    argv.extend(args.iter().cloned());
+    argv
 }
 
 /// The extra argv a WM candidate needs. `mutter` ≥ 3.30 defaults to its
@@ -1631,6 +2060,155 @@ fn read_display_number(mut stream: &UnixStream) -> Result<u16, ComputerUseError>
             text.chars().take(STDERR_EXCERPT_CHARS).collect::<String>()
         ))
     })
+}
+
+/// Where the session's cookie file lives: `Xauthority` in the session dir,
+/// or `xauth_pinvou3-<session dir name>` under `XDG_RUNTIME_DIR` when that
+/// names an existing directory.
+///
+/// The relocation exists for snap-confined apps (Ubuntu's default `chromium`
+/// and `firefox`). Launched on the display they died on "Authorization
+/// required" before drawing anything: the session dir is a dot-directory of
+/// `$HOME`, which the snap `home` interface denies, and `snap run` copies an
+/// unreadable XAUTHORITY to a readable place only when it sits under `/tmp`
+/// (`cmd_run.go` `migrateXauthority`). Under the runtime dir the snap `x11`
+/// interface allows the `xauth_*` name family, so the same 0600
+/// file in the same 0700-protected directory class serves plain and
+/// confined clients alike. Without a usable runtime dir (no systemd session)
+/// the in-dir file stays: plain apps work as before, confined ones fail
+/// with the early-exit note instead of a silent black screen.
+///
+/// Residue windows (bounded): a crash before the first pidfile write, or a
+/// runtime-dir change before a crash sweep, can strand such a cookie where
+/// no sweep names it; `/run/user/<uid>` is a tmpfs wiped at logout, which
+/// caps the residue's lifetime.
+/// Round-2 review (zhuowp P2): resolve the cookie path with a WRITE probe —
+/// the runtime dir can pass the [`dir_is_writable`] check yet fail the real
+/// write (a full filesystem on the login runtime dir while the session fs is
+/// writable), which used to abort the whole display stack for ordinary
+/// non-Snap apps. The relocation is optional: a failed probe write falls
+/// back to the private in-session path (the probe writes the same
+/// placeholder entry the spawn writes first, so the success path is the
+/// normal flow; the failure path leaves nothing behind).
+/// Writes one Xauthority entry at the preferred (possibly relocated) path;
+/// when that write fails and the cookie WAS relocated, retries at the
+/// private session path and reports the final `(path, relocated)` state so
+/// the caller can keep its authority state consistent. (Round-7 review P2:
+/// the relocation's filesystem can fail AFTER the creation-time probe
+/// succeeded — a runtime tmpfs filling up, quota — while the private
+/// session dir stays writable; the display must fall back instead of
+/// failing ordinary non-Snap app startup, and lazy restarts must keep the
+/// fallback available through the same helper.)
+fn write_xauthority_with_fallback(
+    preferred: &Path,
+    authority_relocated: bool,
+    session_dir: &Path,
+    entry: &[u8],
+) -> Result<(PathBuf, bool), ComputerUseError> {
+    match crate::platform::filesystem::atomic_write_private(preferred, entry) {
+        Ok(()) => Ok((preferred.to_path_buf(), authority_relocated)),
+        Err(preferred_error) if authority_relocated => {
+            let in_dir = session_dir.join(AUTHORITY_FILE_NAME);
+            crate::platform::filesystem::atomic_write_private(&in_dir, entry).map_err(
+                |fallback_error| {
+                    ComputerUseError::failed(format!(
+                        "cannot write the virtual display Xauthority file: preferred \
+                         {preferred_error}; session fallback {fallback_error}"
+                    ))
+                },
+            )?;
+            log::warn!(
+                "[computer_use] virtual display: relocated cookie write failed \
+                 ({preferred_error}); the display cookie falls back to {}",
+                in_dir.display()
+            );
+            Ok((in_dir, false))
+        }
+        Err(error) => Err(ComputerUseError::failed(format!(
+            "cannot write the virtual display Xauthority file: {error}"
+        ))),
+    }
+}
+
+fn resolve_authority_path(session_dir: &Path, hostname: &str, cookie: &[u8]) -> (PathBuf, bool) {
+    let in_dir = session_dir.join(AUTHORITY_FILE_NAME);
+    let relocated = authority_file_path(session_dir);
+    if relocated == in_dir {
+        return (in_dir, false);
+    }
+    let probe = build_xauthority_entry(
+        FAMILY_LOCAL,
+        hostname.as_bytes(),
+        b"",
+        AUTH_PROTOCOL_NAME,
+        cookie,
+    );
+    match crate::platform::filesystem::atomic_write_private(&relocated, &probe) {
+        Ok(()) => (relocated, true),
+        Err(error) => {
+            log::warn!(
+                "[computer_use] virtual display: cannot write the relocated cookie {} ({error});                  using the private session path instead",
+                relocated.display()
+            );
+            (in_dir, false)
+        }
+    }
+}
+
+fn authority_file_path(session_dir: &Path) -> PathBuf {
+    let in_session_dir = session_dir.join(AUTHORITY_FILE_NAME);
+    let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR") else {
+        return in_session_dir;
+    };
+    let runtime_dir = PathBuf::from(runtime_dir);
+    // Never created on demand: a runtime dir this process would have to
+    // make is not the login session's, and the sweep could not tell its
+    // cookie files from anyone else's. And only one this process can write:
+    // an unwritable runtime dir would fail the cookie write, and with it the
+    // whole display stack — the in-dir cookie keeps plain apps working there.
+    // XDG also requires an absolute path: a relative one would make every
+    // consumer (cookie write, `-auth`, Drop, the sweep's parent compare)
+    // resolve against the engine's CWD, which is nobody's contract.
+    if !runtime_dir.is_absolute() || !runtime_dir.is_dir() || !dir_is_writable(&runtime_dir) {
+        return in_session_dir;
+    }
+    // The dir name is `vd-<millis>-<counter>` by construction (a valid file
+    // name); a non-UTF-8 or rootless name keeps the in-dir file.
+    let Some(name) = session_dir.file_name().and_then(std::ffi::OsStr::to_str) else {
+        return in_session_dir;
+    };
+    runtime_dir.join(format!("{RELOCATED_AUTHORITY_PREFIX}{name}"))
+}
+
+/// Whether this process may create files in the existing directory `dir`
+/// (`access(2)` with the real uid/gid, so a set-id host does not fool it).
+fn dir_is_writable(dir: &Path) -> bool {
+    let Ok(path) = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()) else {
+        return false;
+    };
+    // SAFETY: `path` is a valid NUL-terminated C string that outlives the
+    // call; access(2) only inspects path metadata and touches no memory.
+    unsafe { libc::access(path.as_ptr(), libc::W_OK) == 0 }
+}
+
+/// Whether `path` is a cookie file this module could have relocated: a
+/// direct child of the CURRENT `XDG_RUNTIME_DIR` carrying the relocation
+/// prefix. The sweep acts on a path read back from disk, so it deletes only
+/// what matches this shape — a pidfile that names any other file is left
+/// for its owner.
+fn is_relocated_authority_path(path: &Path) -> bool {
+    let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR") else {
+        return false;
+    };
+    if path.parent() != Some(Path::new(&runtime_dir)) {
+        return false;
+    }
+    path.file_name()
+        .and_then(std::ffi::OsStr::to_str)
+        .is_some_and(|name| {
+            name.len() > RELOCATED_AUTHORITY_PREFIX.len()
+                && name.starts_with(RELOCATED_AUTHORITY_PREFIX)
+        })
 }
 
 /// Create `~/.pinvou3/computer-use/vd/<uniq>/` with 0700.
@@ -2073,6 +2651,33 @@ impl ComputerUseBackend for VirtualX11Backend {
     fn release_os_grant(&mut self) -> Result<(), ComputerUseError> {
         let children = std::mem::take(&mut self.children);
         let killed = kill_verified_children(&children);
+        // Round-7 review P2: own the diagnostic drain workers at Stop too —
+        // an early-exiting launcher's quiet successor (or a handed-off app
+        // whose leader was reaped) otherwise keeps a detached drain thread
+        // and pipe alive across Stop. Each worker exits within one bounded
+        // pass of the flag, so the join below never waits unboundedly.
+        // Round-9 review P2: the backend is intentionally reusable (the
+        // release contract keeps Xvfb/WM alive for the next grant), so Stop
+        // ROTATES to a fresh open registry instead of leaving the closed
+        // one in place — a legitimate handoff registered after a
+        // re-grant would otherwise arrive cancelled and close its stderr
+        // reader (SIGPIPE again, past the first Stop). Rotation happens
+        // BEFORE the old sweep: late registrations of the old generation
+        // land on the old Arc during this window and are fenced by its
+        // closed flag; simply reopening the old registry would revive the
+        // late-registration race. The rotation is also the capacity
+        // model's "session generation retires" arm: every outstanding
+        // open-capacity reservation of the old generation (admitted
+        // launches between admission and their handoff, plus published
+        // workers) is retired wholesale with the registry — the fresh
+        // generation starts at load 0, and the old Arc's closed fence
+        // turns every late handoff release/publish into a no-op /
+        // cancel-on-arrival.
+        let old_drains = std::mem::replace(
+            &mut self.stderr_drains,
+            Arc::new(std::sync::Mutex::new(StderrDrainRegistry::default())),
+        );
+        cancel_and_join_stderr_drains(&old_drains);
         // Empty the recorded list in the pidfile: the pids are dead by our
         // own hand, so a crash sweep must never consider them (pid recycling).
         self.write_pidfile_warn();
@@ -2084,58 +2689,176 @@ impl ComputerUseBackend for VirtualX11Backend {
         Ok(())
     }
 
+    fn take_warnings(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.warnings)
+    }
+
     fn open_app(&mut self, program: &str, args: &[String]) -> Result<u32, ComputerUseError> {
         self.ensure_server()?;
         validate_open_program(program)?;
         validate_open_args(args)?;
         self.ensure_open_capacity()?;
-        let mut command = Command::new(program);
-        command.args(args);
-        apply_open_env(
-            &mut command,
+        // Deliberately no clearing of a stranded advisory at this gate: the
+        // tool layer drains the pocket after every executed action (renders
+        // on success, discards on error), so a leftover can only exist when
+        // a drain was skipped — and the take_warnings contract for that
+        // residual is that it rides the NEXT executed action's receipt.
+        // Clearing here would turn that documented misattribution into a
+        // silent loss.
+        let mut command = open_command(
+            program,
+            args,
             &self.display,
-            &self.auth_path,
+            Path::new(&self.auth_path),
             &self.session_dir,
         );
         // Stdio hygiene (the Xvfb/WM/xdotool spawns all bound theirs): an
         // opened app holding the engine's inherited stdout/stderr write end
         // would delay upstream EOF/liveness detection indefinitely and a
-        // verbose app would write into the engine's journal.
+        // verbose app would write into the engine's journal. stderr alone is
+        // a pipe to THIS process — what the early-exit note quotes — and the
+        // reaper thread keeps it drained for the app's whole life, so a
+        // verbose app never blocks on a full pipe.
         command
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stderr(Stdio::piped());
         // GUI apps expect the home directory as their working directory, not
         // wherever the engine happened to start; relative arguments resolve
         // against it.
         command.current_dir(crate::platform::paths::user_home_dir());
         std_process_group_leader(&mut command);
-        let mut child = command.spawn().map_err(|error| {
-            // The program name is model free text — never echo it into an
-            // error (it lands in the audit log with the record; same contract
-            // as the chord/typed-text redaction).
-            ComputerUseError::failed(format!("open: cannot spawn the requested program: {error}"))
-        })?;
+        let mut child = match command.spawn() {
+            Ok(child) => child,
+            Err(error) => {
+                // The launch never materialized: the admission reservation
+                // converted into nothing, so it is released here.
+                release_stderr_drain_slot(&self.stderr_drains);
+                // The program name is model free text — never echo it into an
+                // error (it lands in the audit log with the record; same contract
+                // as the chord/typed-text redaction).
+                return Err(ComputerUseError::failed(format!(
+                    "open: cannot spawn the requested program: {error}"
+                )));
+            }
+        };
         let pid = child.id();
-        // Read the kill identity BEFORE the reaper thread takes the Child:
-        // the held, unreaped handle pins the pid (this file's own held-handle
+        // Read the kill identity BEFORE anything can reap the Child: the
+        // held, unreaped handle pins the pid (this file's own held-handle
         // invariant), so the start time read here belongs to OUR child. The
         // post-hand-off read raced the reaper — an immediately-exiting child
         // reaped inside that window freed the pid, and a recycled pid's
         // start time was recorded as ours, making every later identity gate
-        // verify and group-kill an unrelated process (R12).
+        // verify and group-kill an unrelated process (R12). The early-exit
+        // watch below reaps on exit too, hence the read comes first.
         let starttime = process_starttime(pid).unwrap_or(0);
+        let mut stderr = child.stderr.take();
+        if let Some(stderr) = stderr.as_mut() {
+            set_fd_nonblocking(stderr.as_raw_fd());
+        }
+        // Early-exit watch. A GUI launch that is going to fail fails fast —
+        // a launcher refusing the environment, a missing display, an
+        // unknown flag — and the old receipt ("spawned … (pid N)") plus a
+        // black screenshot said nothing about it: one Ubuntu snap browser
+        // was re-launched 22 times in a single session that way. Bounded by
+        // OPEN_EARLY_EXIT_WINDOW and cut short by a cancel; the worker
+        // thread polls, it never blocks on the app.
+        let launched = Instant::now();
+        let mut tail = Vec::new();
+        let mut early_exit = None;
+        while launched.elapsed() < OPEN_EARLY_EXIT_WINDOW {
+            drain_available(&mut stderr, &mut tail);
+            match child.wait_timeout(OPEN_WATCH_POLL) {
+                Ok(Some(status)) => {
+                    early_exit = Some((status, launched.elapsed()));
+                    break;
+                }
+                Ok(None) => {}
+                Err(_) => break,
+            }
+            if self
+                .cancel
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::SeqCst))
+            {
+                break;
+            }
+        }
+        if let Some((status, elapsed)) = early_exit {
+            // The app is reaped already and was never recorded, so the
+            // identity gates and the pidfile have nothing to forget. The
+            // writer is gone unless the app handed its stderr on; let the
+            // pipe settle briefly so the note carries the whole tail.
+            let settle = Instant::now() + OPEN_STDERR_SETTLE;
+            while drain_available(&mut stderr, &mut tail) && Instant::now() < settle {
+                std::thread::sleep(OPEN_WATCH_POLL);
+            }
+            log::info!(
+                "[computer_use] virtual display: {} on {} (pid {pid}) exited {} ms after \
+                 launch with {status}",
+                logged_program(program),
+                self.display,
+                elapsed.as_millis()
+            );
+            // The receipt, not an Err: the note quotes the app's own output,
+            // which may echo its model-supplied name and arguments, and the
+            // audit log stores error text verbatim. The tool layer renders
+            // this on the success receipt (which it does not audit).
+            self.warnings.push(early_exit_note(elapsed, status, &tail));
+            if stderr.is_some() {
+                // A lingering writer still holds the other end: keep the
+                // pipe drained for as long as it lives — inside an OWNED
+                // worker now (round-7 review P2): the early branch returns
+                // without record_child, so an unowned worker here would sit
+                // outside both Stop and the live-app accounting; the
+                // registry gives the diagnostics bounded ownership across
+                // repeated opens (finished workers are pruned on every
+                // push) and Stop (cancel + join).
+                match spawn_stderr_drain_worker(stderr.take()) {
+                    Ok((cancel, worker)) => {
+                        record_stderr_drain(
+                            &self.stderr_drains,
+                            StderrDrain {
+                                cancel,
+                                worker: Some(worker),
+                            },
+                        );
+                    }
+                    Err(error) => {
+                        // No worker will exist, so the handoff releases the
+                        // admission reservation. The failed spawn dropped the
+                        // closure, and with it the read end: the straggler gets
+                        // EPIPE on its next write. Its parent — the app that
+                        // was opened — is gone already, so nothing that was
+                        // launched for the model is lost.
+                        release_stderr_drain_slot(&self.stderr_drains);
+                        log::warn!(
+                            "[computer_use] virtual display: cannot spawn the open_app stderr \
+                             drain thread ({error}); a process that inherited the exited app's \
+                             stderr will fail on its next write to it"
+                        );
+                    }
+                }
+            } else {
+                // Every writer already exited inside the settle window: the
+                // pipe is gone, nothing is retained, and the admission
+                // reservation is released.
+                release_stderr_drain_slot(&self.stderr_drains);
+            }
+            return Ok(pid);
+        }
         // Detached reaper (the pidfile contract needs the pid, which
         // spawn_detached_and_reap does not return, so this mirrors its
         // reaper-thread pattern instead of calling it): ownership of the
         // Child moves into the thread, so the app is reaped whenever it exits
-        // and the worker thread never blocks on it.
+        // and the worker thread never blocks on it. The same thread drains
+        // the app's stderr until every writer is gone.
+        self.record_child(program, pid, starttime);
         let mut killed_by_fallback = false;
+        let stderr_drains = Arc::clone(&self.stderr_drains);
         if let Err(error) = std::thread::Builder::new()
             .name("cu-vd-app-reaper".to_string())
-            .spawn(move || {
-                let _ = child.wait();
-            })
+            .spawn(move || reap_and_drain(child, stderr, stderr_drains))
         {
             // Thread-spawn failure dropped the closure that owned the Child
             // handle: without this fallback the app pid lingers as an
@@ -2159,15 +2882,24 @@ impl ComputerUseBackend for VirtualX11Backend {
                 }
                 std::thread::sleep(Duration::from_millis(20));
             }
+            // The record written above is dead weight now: drop it and
+            // rewrite the pidfile, as if the app had never been recorded.
+            self.prune_dead_children();
+            self.write_pidfile_warn();
         }
         if killed_by_fallback {
-            // The reaper-failure path just killed this app: record nothing
-            // (a dead pid in the recorded-children list is dead weight —
-            // every identity gate would only ever skip it) and state the
-            // real outcome instead of logging "launched" for an app we
-            // killed (R16). The RECEIPT must not claim a running pid either
-            // (R18): a success would make the model judge the follow-up
-            // screenshot against a desktop it believes holds the app.
+            // The reaper-failure path just killed this app, and no reaper
+            // thread exists to make the handoff decision — the dropped
+            // closure took the stderr read end with it — so the admission
+            // reservation is released here. Nothing of the launch stays
+            // recorded (a dead pid in the recorded-children list is
+            // dead weight — every identity gate would only ever skip it) and
+            // the log states the real outcome instead of "launched" for an
+            // app we killed (R16). The RECEIPT must not claim a running pid
+            // either (R18): a success would make the model judge the
+            // follow-up screenshot against a desktop it believes holds the
+            // app.
+            release_stderr_drain_slot(&self.stderr_drains);
             log::warn!(
                 "[computer_use] virtual display: killed and reaped {} on {} \
                  (pid {pid}) after the reaper-thread failure",
@@ -2180,20 +2912,389 @@ impl ComputerUseBackend for VirtualX11Backend {
                  running, so use the follow-up screenshot to confirm the \
                  desktop state and try again",
             ));
-        } else {
-            self.record_child(program, pid, starttime);
-            // The program text is model-supplied; it renders ONLY through
-            // `logged_program` (Debug escaping keeps a control character from
-            // forging subsequent log lines — the redaction contract, pinned by
-            // `recorded_program_names_never_render_plain_in_logs`).
-            log::info!(
-                "[computer_use] virtual display: launched {} on {} (pid {pid})",
-                logged_program(program),
-                self.display
-            );
         }
+        // The program text is model-supplied; it renders ONLY through
+        // `logged_program` (Debug escaping keeps a control character from
+        // forging subsequent log lines — the redaction contract, pinned by
+        // `recorded_program_names_never_render_plain_in_logs`).
+        log::info!(
+            "[computer_use] virtual display: launched {} on {} (pid {pid})",
+            logged_program(program),
+            self.display
+        );
         Ok(pid)
     }
+}
+
+/// Bounded-poll read-and-discard on the app's stderr until every writer is
+/// gone (EOF) or `cancel` fires. Owned by the backend's drain registry (the
+/// early-exit handoff and the post-reap handoff alike): EOF releases the
+/// worker on its own, Stop's cancellation ends it within one bounded pass,
+/// and [`drain_available`]'s per-pass chunk budget keeps a fast writer from
+/// starving the cancellation check. Generic over the reader so the pass
+/// semantics stay unit-testable without a real `ChildStderr`.
+fn drain_stderr_bounded<R: std::io::Read>(
+    mut stderr: Option<R>,
+    cancel: &std::sync::atomic::AtomicBool,
+) {
+    let mut sink = Vec::new();
+    loop {
+        // Stop's cancellation ends the worker between passes (and the
+        // cancellable pass ends early between chunks, so a slow writer
+        // cannot stretch one pass past Stop's bounded join). EOF or hard
+        // error: no writer can produce more bytes, the worker is done on
+        // its own. "Still open" keeps it polling (and draining) until the
+        // writers finish.
+        if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        if !drain_available_cancellable(&mut stderr, &mut sink, Some(cancel)) {
+            return;
+        }
+        std::thread::sleep(OPEN_WATCH_POLL);
+    }
+}
+
+/// The detached reaper for one opened app: poll-reap the leader while
+/// draining its stderr in BOUNDED passes, never blocking on the pipe's EOF.
+/// Round-2 review (zhuowp P2 + J P2): the old drain-to-EOF-first order made
+/// the reap depend on every stderr writer dying — a launcher that exits
+/// while a descendant holds the descriptor stayed a zombie with a retained
+/// thread and pipe per launch, accumulating across launches (the live-app
+/// cap and Stop skip an already-exited leader). Polling reaps the leader as
+/// soon as it exits regardless of who holds the fd; the bounded passes keep
+/// the pipe from filling the worker's time. The retained-tail cap bounds
+/// memory.
+/// Round-7 review (zhuowp P2 + J P2, the SIGPIPE handoff): leader exit must
+/// NOT retract the read end — an ordinary GUI launcher can survive the
+/// startup watch, hand stderr on to the real application, and exit, and the
+/// app's next diagnostic write to a closed read end terminates it with
+/// SIGPIPE. After the leader is reaped the reader moves into an OWNED
+/// bounded drain worker (the backend's registry): the surviving writer
+/// keeps a safe sink until every writer is gone (EOF) or Stop cancels the
+/// worker, and the pipe/thread resources stay bounded and joined by Stop
+/// instead of dangling detached.
+fn reap_and_drain(
+    mut child: Child,
+    mut stderr: Option<ChildStderr>,
+    drains: Arc<std::sync::Mutex<StderrDrainRegistry>>,
+) {
+    if let Some(stderr) = stderr.as_mut() {
+        set_fd_nonblocking(stderr.as_raw_fd());
+    }
+    let mut sink = Vec::new();
+    loop {
+        drain_available(&mut stderr, &mut sink);
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {}
+            Err(_) => break,
+        }
+        std::thread::sleep(OPEN_WATCH_POLL);
+    }
+    let _ = child.wait();
+    // The handoff decision point: the launch's open-capacity reservation is
+    // settled HERE, by the only party that knows whether a worker will be
+    // published. A published worker converts the reservation (the count does
+    // not change); every no-worker outcome releases it, so the leader-death
+    // -> worker-publish window stays covered by exactly one reservation.
+    if stderr.is_some() {
+        match spawn_stderr_drain_worker(stderr) {
+            Ok((cancel, worker)) => {
+                record_stderr_drain(
+                    &drains,
+                    StderrDrain {
+                        cancel,
+                        worker: Some(worker),
+                    },
+                );
+            }
+            Err(error) => {
+                // No worker will exist: release the admission reservation.
+                // The failed spawn dropped the closure, and with it the
+                // read end: the straggler gets EPIPE on its next write.
+                // Its parent — the app that was opened — is reaped already,
+                // so nothing that was launched for the model is lost.
+                release_stderr_drain_slot(&drains);
+                log::warn!(
+                    "[computer_use] virtual display: cannot spawn the post-reap stderr \
+                     drain worker ({error}); a process that inherited the exited app's \
+                     stderr will fail on its next write to it"
+                );
+            }
+        }
+    } else {
+        // The pipe hit EOF inside the poll loop (every writer gone): no
+        // worker will exist, so the handoff releases the admission
+        // reservation.
+        release_stderr_drain_slot(&drains);
+    }
+}
+
+/// Read whatever the app's stderr holds right now into `tail` (kept to the
+/// last [`OPEN_STDERR_TAIL_BYTES`]). Returns whether the pipe is still
+/// open: at EOF and on a hard error alike the reader is dropped, since
+/// neither will ever yield more bytes.
+fn drain_available<R: std::io::Read>(stderr: &mut Option<R>, tail: &mut Vec<u8>) -> bool {
+    drain_available_cancellable(stderr, tail, None)
+}
+
+/// Cancellation-aware variant: an OWNED drain worker (round-7 review P2)
+/// checks its Stop flag between chunks, so a slow writer cannot stretch one
+/// budgeted pass (up to DRAIN_PASS_MAX_CHUNKS reads at the writer's own
+/// cadence) past Stop's bounded join. The reaper/launch paths pass `None`
+/// and keep the plain per-pass budget semantics.
+fn drain_available_cancellable<R: std::io::Read>(
+    stderr: &mut Option<R>,
+    tail: &mut Vec<u8>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> bool {
+    let Some(reader) = stderr else {
+        return false;
+    };
+    let mut buf = [0u8; 4096];
+    // Round-2 review (J P2 + zhuowp P2): a per-pass chunk budget bounds the
+    // WORK, not just the retained tail — an always-ready producer could
+    // otherwise keep this pass reading forever and starve the caller's
+    // launch-deadline, settling-window and cancellation checks. When the
+    // budget runs out the pass returns "pipe still open" and KEEPS the
+    // reader: the next poll (or the reaper) continues from there.
+    let mut chunks = 0usize;
+    loop {
+        if let Some(cancel) = cancel {
+            if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                return true;
+            }
+        }
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(read) => {
+                tail.extend_from_slice(&buf[..read]);
+                let overflow = tail.len().saturating_sub(OPEN_STDERR_TAIL_BYTES);
+                if overflow > 0 {
+                    tail.drain(..overflow);
+                }
+                chunks += 1;
+                if chunks >= DRAIN_PASS_MAX_CHUNKS {
+                    return true;
+                }
+            }
+            Err(error) if error.kind() == ErrorKind::WouldBlock => return true,
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    *stderr = None;
+    false
+}
+
+/// `O_NONBLOCK` on a just-opened stderr pipe, so the watch loop's reads
+/// never park the worker thread.
+fn set_fd_nonblocking(fd: std::os::unix::io::RawFd) {
+    // SAFETY: `fd` is a live fd owned by the caller's `ChildStderr`; the two
+    // fcntl calls only read and set that fd's status flags.
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags != -1 {
+            let _ = libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+        }
+    }
+}
+
+/// The model-facing note for an app that exited inside the watch window:
+/// when, with what status, and the tail of what it wrote to stderr — the
+/// launcher's own words are what make the failure actionable ("cannot track
+/// application process", "Authorization required", an unknown flag). A
+/// non-zero exit claims the display is empty; an exit-0 claims nothing — it
+/// is just as likely a wrapper that handed off (`sh -c 'app &'`, a daemon
+/// launcher) as a legitimate quick exit, so the note only reports the exit
+/// and defers the verdict to the follow-up screenshot. The excerpt is
+/// whitespace-collapsed, control-character-free and capped at
+/// [`STDERR_EXCERPT_CHARS`]; it rides the success receipt only (see
+/// `open_app`).
+fn early_exit_note(elapsed: Duration, status: ExitStatus, tail: &[u8]) -> String {
+    let head = if status.success() {
+        format!(
+            "the program exited {} ms after launch (exit status: 0); if it was a \
+             launcher or wrapper, what it started may still be running, so use the \
+             follow-up screenshot to confirm the desktop state",
+            elapsed.as_millis()
+        )
+    } else {
+        format!(
+            "the program exited {} ms after launch ({status}) and is not running on the \
+             display",
+            elapsed.as_millis()
+        )
+    };
+    match stderr_excerpt(tail) {
+        Some(excerpt) => format!("{head}. Its last output: {excerpt}"),
+        None => format!("{head} (it printed nothing)"),
+    }
+}
+
+/// `text` without its ANSI escape sequences: CSI (`ESC [ … final byte
+/// 0x40-0x7E`), OSC (`ESC ] … BEL` or `ESC \\`) and the two-character
+/// escapes. Anything malformed is dropped up to the point it is recognised
+/// in — this only feeds a capped excerpt, it is not a terminal. An ESC that
+/// does not terminate an OSC (no ST backslash follows) starts the next
+/// sequence, so the outer loop re-reads it instead of letting the ST
+/// backslash or the next introducer leak through as text.
+fn strip_ansi_escapes(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] != '\x1b' {
+            out.push(chars[i]);
+            i += 1;
+            continue;
+        }
+        i += 1;
+        match chars.get(i) {
+            Some('[') => {
+                i += 1;
+                while i < chars.len() && !('\x40'..='\x7e').contains(&chars[i]) {
+                    i += 1;
+                }
+                // Consume the final byte; at EOF there is nothing left.
+                i += 1;
+            }
+            Some(']') => {
+                i += 1;
+                while i < chars.len() {
+                    match chars[i] {
+                        '\x07' => {
+                            i += 1;
+                            break;
+                        }
+                        '\x1b' if chars.get(i + 1) == Some(&'\\') => {
+                            i += 2;
+                            break;
+                        }
+                        // An ESC that is not an ST belongs to the next
+                        // sequence: leave it for the outer loop.
+                        '\x1b' => break,
+                        _ => i += 1,
+                    }
+                }
+            }
+            // Two-character escape: the ESC is consumed above.
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The last [`STDERR_EXCERPT_CHARS`] of `tail` as one line: newlines, tabs
+/// and control characters collapse to single spaces (a control character
+/// must not forge structure in the receipt), as do the invisible-formatting
+/// characters the consent-label sanitizers already treat as structure-forging
+/// (bidi overrides, zero-width marks — the same classes
+/// `helpers::is_invisible_formatting` enumerates), ANSI colour codes vanish
+/// whole (a colourising launcher must not spend the cap on them), as do
+/// bytes that are not valid UTF-8 (lossy-decoded to U+FFFD — a binary writer
+/// has nothing quotable); a leading ellipsis marks a cut. `None` when
+/// nothing printable was written.
+fn stderr_excerpt(tail: &[u8]) -> Option<String> {
+    let mut collapsed = String::new();
+    let mut pending_space = false;
+    for ch in strip_ansi_escapes(&String::from_utf8_lossy(tail)).chars() {
+        let ch = if ch == '\t'
+            || ch == '\u{FFFD}'
+            || is_line_breaking(ch)
+            || is_invisible_formatting(ch)
+        {
+            ' '
+        } else {
+            ch
+        };
+        if ch == ' ' {
+            pending_space = !collapsed.is_empty();
+            continue;
+        }
+        if pending_space {
+            collapsed.push(' ');
+            pending_space = false;
+        }
+        collapsed.push(ch);
+    }
+    if collapsed.is_empty() {
+        return None;
+    }
+    let count = collapsed.chars().count();
+    if count <= STDERR_EXCERPT_CHARS {
+        return Some(collapsed);
+    }
+    let kept: String = collapsed
+        .chars()
+        .skip(count - STDERR_EXCERPT_CHARS)
+        .collect();
+    Some(format!("…{kept}"))
+}
+
+/// The command `open_app` spawns: the program itself, or — for a snap
+/// launcher — the tracking scope around it ([`snap_scope_command`]). The
+/// resolved program is only consulted for that decision; a direct spawn
+/// still execs `program` exactly as given.
+fn open_command(
+    program: &str,
+    args: &[String],
+    display: &str,
+    auth_path: &Path,
+    session_dir: &Path,
+) -> Command {
+    open_command_with(
+        program,
+        args,
+        display,
+        auth_path,
+        session_dir,
+        find_on_path_full,
+        find_on_path_full,
+    )
+}
+
+/// [`open_command`] with the two PATH walks injected (the production
+/// caller passes the one probe-and-spawn resolver for both): `resolve`
+/// maps a bare program name to its executable, `tool` locates the scope
+/// wrapper's two binaries. A program containing a path separator is taken
+/// as given, like the spawn does.
+fn open_command_with(
+    program: &str,
+    args: &[String],
+    display: &str,
+    auth_path: &Path,
+    session_dir: &Path,
+    resolve: impl Fn(&str) -> Option<PathBuf>,
+    tool: impl Fn(&str) -> Option<PathBuf>,
+) -> Command {
+    let resolved = if program.contains('/') {
+        Some(PathBuf::from(program))
+    } else {
+        resolve(program)
+    };
+    if let Some(resolved) = resolved {
+        if let Some(tag) = snap_launch_tag(&resolved) {
+            let scoped = snap_scope_command(
+                &resolved,
+                args,
+                display,
+                auth_path,
+                session_dir,
+                &tag,
+                tool("systemd-run"),
+                tool("env"),
+            );
+            if let Some(scoped) = scoped {
+                return scoped;
+            }
+        }
+    }
+    let mut command = Command::new(program);
+    command.args(args);
+    apply_open_env(&mut command, display, auth_path, session_dir);
+    command
 }
 
 impl VirtualX11Backend {
@@ -2650,6 +3751,30 @@ fn sweep_orphans_with(argv0_of: impl Fn(u32) -> Option<String>) {
                         record.pid,
                         logged_program(&record.program)
                     );
+                }
+            }
+        }
+        // A cookie file the dead session relocated out of its dir is not
+        // covered by the dir removal below. Only the shape this module
+        // writes is touched (the pidfile is read back from disk).
+        let auth_path = Path::new(&file.auth_path);
+        if !auth_path.starts_with(&dir) && is_relocated_authority_path(auth_path) {
+            // Round-2 review (zhuowp P3): a FAILED unlink must keep the
+            // ownership record — sweeping the dir/pidfile here would lose
+            // the retry owner and strand the relocated cookie forever (the
+            // same contract the Drop path already honors). Leave the record
+            // for the next sweep pass, which retries the cookie first.
+            if let Err(error) = std::fs::remove_file(auth_path) {
+                // Round-2 review (J P3): an ALREADY-ABSENT cookie is finished
+                // cleanup, not a failure — a prior pass may have removed the
+                // cookie but failed the dir removal. Accept NotFound and keep
+                // consuming the record; other errors keep the retry owner.
+                if error.kind() != ErrorKind::NotFound {
+                    log::warn!(
+                        "[computer_use] virtual display: cannot remove the relocated cookie {}: {error}; keeping the session record for a retry sweep",
+                        auth_path.display()
+                    );
+                    continue;
                 }
             }
         }
@@ -3269,36 +4394,33 @@ mod tests {
         }
     }
 
-    /// The `open` cap pin (R8 minor): MAX_OPEN_CHILDREN live records must
+    /// The `open` cap pin (R8 minor): a cap of admitted launches must
     /// refuse another launch with the count-only error, and one freed slot
     /// must pass — removing the gate from `ensure_open_capacity` (or the
-    /// call in `open_app`) fails the first assertion. The records point at
-    /// ONE real live process with its real start time, so the prune pass in
-    /// the gate keeps them (the cap applies to live apps only).
+    /// call in `open_app`) fails the first assertion. The cap counts the
+    /// drain registry's reservations (one taken per admission, held from
+    /// admission through the handoff), so the fill is MAX_OPEN_CHILDREN
+    /// admissions and freeing a slot is exactly the handoff's release
+    /// decision.
     #[test]
     fn open_capacity_refuses_past_the_cap_and_passes_below() {
         let dir = tempfile::Builder::new()
             .prefix("pinvou3-cu-open-cap-")
             .tempdir()
             .expect("temp session dir");
-        let mut sleeper = Command::new("sleep")
-            .arg("30")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn sleep fixture");
-        let pid = sleeper.id();
-        let _leak_guard = KillOnDrop(pid);
-        let starttime = process_starttime(pid).expect("read the fixture's start time");
         let mut backend = backend_with_wm(None, dir.path());
-        backend.children = (0..MAX_OPEN_CHILDREN)
-            .map(|_| ChildRecord {
-                pid,
-                program: "sleep".to_string(),
-                starttime,
-            })
-            .collect();
+        for _ in 0..MAX_OPEN_CHILDREN {
+            backend
+                .ensure_open_capacity()
+                .expect("each admission below the cap must pass");
+        }
+        {
+            let registry = lock_stderr_drains(&backend.stderr_drains);
+            assert_eq!(
+                registry.load, MAX_OPEN_CHILDREN,
+                "each admission must hold exactly one reservation"
+            );
+        }
         let error = backend
             .ensure_open_capacity()
             .err()
@@ -3307,26 +4429,115 @@ mod tests {
             error.to_string().contains("32 apps recorded as running"),
             "the cap error must carry the count-only wording (no program text): {error}"
         );
-        // One slot free → the gate passes (no spawn happened; the records
-        // survive the prune because they verify against the live fixture).
-        backend.children.pop();
+        // One slot freed (the handoff decided no worker will exist) → the
+        // gate passes, and the passing gate itself takes the new launch's
+        // reservation.
+        release_stderr_drain_slot(&backend.stderr_drains);
         backend
             .ensure_open_capacity()
             .expect("below the cap the gate passes");
-        assert_eq!(
-            backend.children.len(),
-            MAX_OPEN_CHILDREN - 1,
-            "the prune must keep live verified records"
+        {
+            let registry = lock_stderr_drains(&backend.stderr_drains);
+            assert_eq!(
+                registry.load, MAX_OPEN_CHILDREN,
+                "the freed slot is back to one held reservation for the new launch"
+            );
+        }
+    }
+
+    /// Round-9 review P2: outstanding diagnostic drains are load the cap
+    /// must see — a cap full of reservations where two have already been
+    /// converted into still-active drain workers must REFUSE the next
+    /// launch (pre-fix the retained work was unaccounted), the refusal
+    /// names the retained drains, and once the drains complete their
+    /// reservations are released with the prune so the same gate passes
+    /// without touching the diagnostics of anything still running.
+    #[test]
+    fn open_capacity_counts_retained_diagnostic_drains_toward_the_cap() {
+        let dir = tempfile::Builder::new()
+            .prefix("pinvou3-cu-open-drains-")
+            .tempdir()
+            .expect("temp session dir");
+        let mut backend = backend_with_wm(None, dir.path());
+        // Two retained drain workers, each behind its own admission (the
+        // handoff's conversion: publishing a worker spends its launch's
+        // reservation, it does not add another). They sleep on their own
+        // cancel tokens (a real worker sleeps on it between bounded passes).
+        let mut cancels = Vec::new();
+        for _ in 0..2 {
+            backend
+                .ensure_open_capacity()
+                .expect("each admission below the cap must pass");
+            let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let loop_cancel = Arc::clone(&cancel);
+            let worker = std::thread::Builder::new()
+                .spawn(move || {
+                    while !loop_cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                        std::thread::sleep(OPEN_WATCH_POLL);
+                    }
+                })
+                .expect("test worker");
+            cancels.push(Arc::clone(&cancel));
+            record_stderr_drain(
+                &backend.stderr_drains,
+                StderrDrain {
+                    cancel,
+                    worker: Some(worker),
+                },
+            );
+        }
+        for _ in 0..MAX_OPEN_CHILDREN - 2 {
+            backend
+                .ensure_open_capacity()
+                .expect("each admission below the cap must pass");
+        }
+        let error = backend
+            .ensure_open_capacity()
+            .err()
+            .expect("a cap full of reservations with two retained drains must refuse");
+        assert!(
+            error.to_string().contains("retained diagnostic drains"),
+            "the combined refusal must name the retained drains: {error}"
         );
-        let _ = sleeper.kill();
-        let _ = sleeper.wait();
+        // The drains complete (their writers exited): the next gate pass
+        // prunes them, releases their reservations, and passes. Nothing was
+        // cancelled before that.
+        for cancel in &cancels {
+            cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if prune_finished_drains(&backend.stderr_drains) == 0 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the finished drains must prune promptly"
+            );
+            std::thread::sleep(OPEN_WATCH_POLL);
+        }
+        backend
+            .ensure_open_capacity()
+            .expect("with the retained drains completed the gate passes");
+        {
+            let registry = lock_stderr_drains(&backend.stderr_drains);
+            assert!(
+                registry.workers.is_empty() && registry.load == MAX_OPEN_CHILDREN - 1,
+                "the finished drains' reservations were released and the passing \
+                 gate took one for the new launch"
+            );
+        }
     }
 
     /// The prune half of the open gate (R11: the cap fixture's records are
-    /// all live, so removing `prune_dead_children` used to survive it): a
-    /// cap-full list holding one dead record must PASS the gate (the dead
-    /// record stops counting) and shrink, so the cap really counts LIVE
-    /// apps only.
+    /// all live, so removing `prune_dead_children` used to survive it),
+    /// updated for the reservation model: dead records are still pruned —
+    /// the kill/pidfile bookkeeping stays truthful and live verified
+    /// records survive — but pruning no longer FREES capacity. The dead
+    /// leader's admission reservation holds until the reaper handoff
+    /// decides (the release below), so a cap-full session refuses even
+    /// with a prunable record in the list: "dead means uncounted" became
+    /// "released at the handoff decision" (round-9 review P2 window).
     #[test]
     fn open_capacity_prunes_dead_records_before_the_gate() {
         let dir = tempfile::Builder::new()
@@ -3354,9 +4565,13 @@ mod tests {
         }
         let _ = dead.wait();
         let mut backend = backend_with_wm(None, dir.path());
-        // cap-1 live records (all the same verified fixture pid) + 1 dead
-        // record = the full cap: WITHOUT the prune the gate refuses, with
-        // it the launch passes.
+        // A cap full of admissions beside the children list: cap-1 live
+        // records (all the same verified fixture pid) + 1 dead record.
+        for _ in 0..MAX_OPEN_CHILDREN {
+            backend
+                .ensure_open_capacity()
+                .expect("each admission below the cap must pass");
+        }
         let mut children: Vec<ChildRecord> = (0..MAX_OPEN_CHILDREN - 1)
             .map(|_| ChildRecord {
                 pid,
@@ -3370,9 +4585,16 @@ mod tests {
             starttime: process_starttime(dead_pid).unwrap_or(0),
         });
         backend.children = children;
-        backend
+        // The gate prunes the dead record (kill bookkeeping) but must still
+        // REFUSE: the dead-but-unhandoffed leader's reservation holds.
+        let error = backend
             .ensure_open_capacity()
-            .expect("the pruned gate must pass at a cap-full list with one dead record");
+            .err()
+            .expect("the dead leader's reservation must hold until its handoff decides");
+        assert!(
+            error.to_string().contains("32 apps recorded as running"),
+            "the refusal carries the count-only wording (no published drain): {error}"
+        );
         assert_eq!(
             backend.children.len(),
             MAX_OPEN_CHILDREN - 1,
@@ -3382,8 +4604,167 @@ mod tests {
             backend.children.iter().all(|record| record.pid == pid),
             "only the live verified records remain"
         );
+        // The handoff decision — no writer survived the reap — releases the
+        // reservation, and the same gate passes (the live records stay
+        // untouched by the reservation accounting).
+        release_stderr_drain_slot(&backend.stderr_drains);
+        backend
+            .ensure_open_capacity()
+            .expect("the handoff's release frees the slot");
+        assert_eq!(
+            backend.children.len(),
+            MAX_OPEN_CHILDREN - 1,
+            "the live records stay untouched by the reservation accounting"
+        );
         let _ = sleeper.kill();
         let _ = sleeper.wait();
+    }
+
+    /// The discriminating pin for the round-9 P2 handoff window: between
+    /// the leader's death (reaped — its children record is prunable) and
+    /// the reaper thread publishing the drain worker, the launch was
+    /// visible to NEITHER old observation, so an open at the cap boundary
+    /// read an under-count and over-admitted. Under the reservation model
+    /// the admission reservation covers exactly this window: a cap-full
+    /// gate refuses while the dead leader's handoff has not decided, and
+    /// the handoff's release decision reopens the slot immediately.
+    #[test]
+    fn open_reservation_holds_through_the_handoff_window() {
+        let dir = tempfile::Builder::new()
+            .prefix("pinvou3-cu-open-window-")
+            .tempdir()
+            .expect("temp session dir");
+        // The window state as a fixture: a leader that is already reaped
+        // (its /proc entry is gone, so the gate's prune drops its record)
+        // while no drain worker is published yet.
+        let mut dead = exited_child();
+        let dead_pid = dead.id();
+        // Wait for the exit so the prune observes the zombie deterministically.
+        for _ in 0..200 {
+            if matches!(dead.try_wait(), Ok(Some(_))) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let _ = dead.wait();
+        let mut backend = backend_with_wm(None, dir.path());
+        // Fill the cap through the admissions themselves: each takes
+        // exactly one reservation in the same critical section that checked
+        // the cap (pre-fix these passes left no state behind).
+        for _ in 0..MAX_OPEN_CHILDREN {
+            backend
+                .ensure_open_capacity()
+                .expect("each admission below the cap must pass");
+        }
+        // The leader died after admission, before its handoff: its record
+        // sits in children, prunable by the next gate pass.
+        backend.children = vec![ChildRecord {
+            pid: dead_pid,
+            program: "true".to_string(),
+            starttime: process_starttime(dead_pid).unwrap_or(0),
+        }];
+        // Pre-fix this gate read `pruned children (0) + published workers
+        // (0)` and ADMITTED past a full cap; the reservation model must
+        // refuse while the handoff has not decided.
+        let error = backend
+            .ensure_open_capacity()
+            .err()
+            .expect("the reservation must hold through the handoff window");
+        assert!(
+            error.to_string().contains("32 apps recorded as running"),
+            "the refusal carries the count-only wording (no published drain): {error}"
+        );
+        // The handoff decision — no writer survived the reap — releases the
+        // reservation, and the same gate admits again.
+        release_stderr_drain_slot(&backend.stderr_drains);
+        backend
+            .ensure_open_capacity()
+            .expect("the handoff's release frees the slot immediately");
+    }
+
+    /// The reservation's release arm for completed work: a published drain
+    /// worker keeps the slot its launch took (the handoff conversion must
+    /// not double-count), the gate stays shut while the work runs, and the
+    /// prune that observes the finished worker releases the reservation —
+    /// the same gate then passes.
+    #[test]
+    fn open_reservation_releases_when_the_drain_work_finishes() {
+        let dir = tempfile::Builder::new()
+            .prefix("pinvou3-cu-open-release-")
+            .tempdir()
+            .expect("temp session dir");
+        let mut backend = backend_with_wm(None, dir.path());
+        // A full cap minus one of plain admissions, then the last slot
+        // admitted and converted into a still-active drain worker (the
+        // reaper handoff's shape).
+        for _ in 0..MAX_OPEN_CHILDREN - 1 {
+            backend
+                .ensure_open_capacity()
+                .expect("each admission below the cap must pass");
+        }
+        backend
+            .ensure_open_capacity()
+            .expect("the last slot admits");
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let loop_cancel = Arc::clone(&cancel);
+        let worker = std::thread::Builder::new()
+            .spawn(move || {
+                while !loop_cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                    std::thread::sleep(OPEN_WATCH_POLL);
+                }
+            })
+            .expect("test worker");
+        record_stderr_drain(
+            &backend.stderr_drains,
+            StderrDrain {
+                // The gate assertions and the finish signal below still need
+                // a handle of their own: Arc is not Copy, and the registry
+                // takes ownership of its clone.
+                cancel: Arc::clone(&cancel),
+                worker: Some(worker),
+            },
+        );
+        {
+            let registry = lock_stderr_drains(&backend.stderr_drains);
+            assert!(
+                registry.workers.len() == 1 && registry.load == MAX_OPEN_CHILDREN,
+                "the handoff conversion must spend the launch's reservation, \
+                 never add a second"
+            );
+        }
+        let error = backend
+            .ensure_open_capacity()
+            .err()
+            .expect("a retained drain at the cap must refuse the next launch");
+        assert!(
+            error.to_string().contains("retained diagnostic drains"),
+            "the combined refusal must name the retained drains: {error}"
+        );
+        // The work finishes (its writer exited): the prune that observes it
+        // releases the reservation, and the same gate passes.
+        cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if prune_finished_drains(&backend.stderr_drains) == 0 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the finished drain must prune promptly"
+            );
+            std::thread::sleep(OPEN_WATCH_POLL);
+        }
+        {
+            let registry = lock_stderr_drains(&backend.stderr_drains);
+            assert_eq!(
+                registry.load,
+                MAX_OPEN_CHILDREN - 1,
+                "the finished worker's reservation is released with the prune"
+            );
+        }
+        backend
+            .ensure_open_capacity()
+            .expect("the released slot admits again");
     }
 
     /// The just-spawned WM must be recorded in the pidfile BEFORE the
@@ -3617,9 +4998,10 @@ mod tests {
         );
         assert_eq!(
             prod.matches("logged_program(program)").count(),
-            2,
-            "both model-supplied program log sites — the launch log AND the \
-             reaper-failure kill log (R16) — must render through logged_program"
+            3,
+            "all three model-supplied program log sites — the launch log, the \
+             early-exit log AND the reaper-failure kill log (R16) — must render \
+             through logged_program"
         );
         assert!(
             prod.contains("virtual display: launched {} on"),
@@ -3651,6 +5033,15 @@ mod tests {
         );
     }
 
+    /// Test-side drain sweep over a backend's registry: prune the finished
+    /// workers (releasing their capacity reservations with them) and return
+    /// the count of the still-active ones — the same locked pass the open
+    /// gate performs.
+    fn prune_finished_drains(drains: &std::sync::Mutex<StderrDrainRegistry>) -> usize {
+        let mut registry = lock_stderr_drains(drains);
+        prune_finished_and_release_locked(&mut registry)
+    }
+
     /// An already-exited child (exits within milliseconds of spawn; the
     /// verify loop's 100 ms ticks absorb the exec window).
     fn exited_child() -> Child {
@@ -3668,13 +5059,16 @@ mod tests {
             cookie: [0u8; 16],
             hostname: "host".to_string(),
             auth_path: dir.join("auth"),
+            authority_relocated: false,
             display: ":99".to_string(),
             xvfb: None,
             wm: child,
             wm_program: Some("mutter"),
             children: Vec::new(),
+            stderr_drains: Arc::new(std::sync::Mutex::new(StderrDrainRegistry::default())),
             xdotool_path: PathBuf::from("/usr/bin/xdotool"),
             wm_lost: std::sync::atomic::AtomicBool::new(false),
+            warnings: Vec::new(),
             cancel: None,
         }
     }
@@ -3782,13 +5176,16 @@ mod tests {
             cookie: [0u8; 16],
             hostname: "host".to_string(),
             auth_path: home.vd_root().join("vanished-auth"),
+            authority_relocated: false,
             display: ":99".to_string(),
             xvfb: Some(exited_child()),
             wm: None,
             wm_program: None,
             children: Vec::new(),
+            stderr_drains: Arc::new(std::sync::Mutex::new(StderrDrainRegistry::default())),
             xdotool_path: PathBuf::from("/usr/bin/xdotool"),
             wm_lost: std::sync::atomic::AtomicBool::new(false),
+            warnings: Vec::new(),
             cancel: None,
         };
         // The child exits within milliseconds of spawn; wait for the exit so
@@ -3833,13 +5230,16 @@ mod tests {
             cookie: [0u8; 16],
             hostname: "host".to_string(),
             auth_path: home.vd_root().join("vanished-auth"),
+            authority_relocated: false,
             display: ":99".to_string(),
             xvfb: Some(exited_child()),
             wm: None,
             wm_program: None,
             children: Vec::new(),
+            stderr_drains: Arc::new(std::sync::Mutex::new(StderrDrainRegistry::default())),
             xdotool_path: PathBuf::from("/usr/bin/xdotool"),
             wm_lost: std::sync::atomic::AtomicBool::new(false),
+            warnings: Vec::new(),
             cancel: None,
         };
         // Wait for the exit so the first observation deterministically reaps.
@@ -5188,5 +6588,1625 @@ mod xvfb_live_tests {
         );
         backend.release_os_grant().expect("cleanup release");
         wait_until_gone(app_pid, "the opened app (cleanup)");
+    }
+
+    /// Whether this test process runs without an AppArmor profile label.
+    /// Winding a snap app down is a plain group kill, and a snap profile only
+    /// accepts signals from `unconfined` peers: an agent sandbox that runs
+    /// its shell under a named profile (label `zcode (unconfined)`, the
+    /// kernel still denies the signal with `peer="zcode"`) can launch the
+    /// snap but never stop it, so the snap test skips there instead of
+    /// leaving a browser behind. A machine without AppArmor reads
+    /// "unconfined" too.
+    fn process_is_unconfined() -> bool {
+        std::fs::read_to_string("/proc/self/attr/current")
+            .map(|label| label.trim() == "unconfined")
+            .unwrap_or(true)
+    }
+
+    /// Inodes of the unix sockets at `path` per `/proc/net/unix`
+    /// (`Num RefCount Protocol Flags Type St Inode Path`). `None` when the
+    /// table cannot be read.
+    fn unix_socket_inodes_at(path: &str) -> Option<std::collections::HashSet<u64>> {
+        let table = std::fs::read_to_string("/proc/net/unix").ok()?;
+        Some(
+            table
+                .lines()
+                .skip(1)
+                .filter_map(|line| {
+                    let fields: Vec<&str> = line.split_whitespace().collect();
+                    (fields.len() >= 8 && fields[7] == path)
+                        .then(|| fields[6].parse().ok())
+                        .flatten()
+                })
+                .collect(),
+        )
+    }
+
+    /// The pids of the tree rooted at `root` (itself included) that hold one
+    /// of `inodes` — read from each `/proc/<pid>/fd/*` `socket:[inode]` link.
+    /// A process or fd entry that cannot be read is skipped: it belongs to
+    /// the tree only transiently, if at all.
+    fn tree_socket_holders(root: u32, inodes: &std::collections::HashSet<u64>) -> Vec<u32> {
+        let mut parents: Vec<(u32, u32)> = Vec::new();
+        for entry in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
+            let Some(pid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+                continue;
+            };
+            // ppid is the first field after the ")"-closed comm.
+            let rest = stat.rsplit_once(')').map_or("", |(_, rest)| rest);
+            if let Some(ppid) = rest.split_whitespace().nth(1).and_then(|f| f.parse().ok()) {
+                parents.push((pid, ppid));
+            }
+        }
+        let mut tree = vec![root];
+        let mut index = 0;
+        while index < tree.len() {
+            let current = tree[index];
+            index += 1;
+            tree.extend(
+                parents
+                    .iter()
+                    .filter(|(_, ppid)| *ppid == current)
+                    .map(|(pid, _)| *pid),
+            );
+        }
+        let mut holders = Vec::new();
+        for pid in tree {
+            let Ok(fds) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
+                continue;
+            };
+            for fd in fds.into_iter().flatten() {
+                let link = std::fs::read_link(fd.path()).ok();
+                let inode = link.as_ref().and_then(|link| {
+                    link.to_str()?
+                        .strip_prefix("socket:[")?
+                        .strip_suffix(']')?
+                        .parse()
+                        .ok()
+                });
+                if inode.is_some_and(|inode| inodes.contains(&inode)) {
+                    holders.push(pid);
+                    break;
+                }
+            }
+        }
+        holders.sort_unstable();
+        holders.dedup();
+        holders
+    }
+
+    /// An app that dies right away must SAY so on the receipt. The old
+    /// receipt ("spawned … (pid N)") plus a black screenshot sent one model
+    /// into 22 identical relaunches of a snap browser; the note carries the
+    /// exit status and the app's own last words instead.
+    #[test]
+    #[ignore]
+    fn xvfb_live_open_reports_an_early_exit_on_the_receipt() {
+        let home = IsolatedHome::take("live-early-exit");
+        if !live_ready(&home) {
+            return;
+        }
+        if !find_on_path("sh") {
+            eprintln!("skipping: sh is not on PATH");
+            return;
+        }
+        let mut backend = VirtualX11Backend::new().expect("virtual backend creation");
+        let started = Instant::now();
+        let pid = backend
+            .open_app(
+                "sh",
+                &[
+                    "-c".to_string(),
+                    "echo 'launcher refused: no tracking scope' >&2; exit 46".to_string(),
+                ],
+            )
+            .expect("the spawn itself succeeds");
+        assert!(
+            started.elapsed() < OPEN_EARLY_EXIT_WINDOW + Duration::from_secs(5),
+            "the watch must stop at the exit, not run out the window"
+        );
+        let warnings = backend.take_warnings();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        let note = &warnings[0];
+        assert!(
+            note.contains("exited") && note.contains("exit status: 46"),
+            "status and timing must reach the model: {note}"
+        );
+        assert!(
+            note.contains("launcher refused: no tracking scope"),
+            "the app's own last output must reach the model: {note}"
+        );
+        assert!(
+            backend.take_warnings().is_empty(),
+            "the note is drained exactly once"
+        );
+        assert!(
+            !backend.children.iter().any(|child| child.pid == pid),
+            "an app that exited inside the window is never recorded"
+        );
+        backend.release_os_grant().expect("cleanup release");
+    }
+
+    /// The watch must not slander a healthy launch: an app still running
+    /// when the window closes is recorded as before and carries no note.
+    #[test]
+    #[ignore]
+    fn xvfb_live_open_of_a_living_app_carries_no_early_exit_note() {
+        let home = IsolatedHome::take("live-no-early-exit");
+        if !live_ready(&home) {
+            return;
+        }
+        if !find_on_path("xmessage") {
+            eprintln!("skipping: xmessage is not installed on this machine");
+            return;
+        }
+        let mut backend = VirtualX11Backend::new().expect("virtual backend creation");
+        let app_pid = backend
+            .open_app("xmessage", &["still running".to_string()])
+            .expect("open xmessage");
+        assert!(
+            backend.take_warnings().is_empty(),
+            "a living app must not be reported as exited"
+        );
+        assert!(
+            backend.children.iter().any(|child| child.pid == app_pid),
+            "a living app is recorded like before"
+        );
+        backend.release_os_grant().expect("cleanup release");
+        wait_until_gone(app_pid, "the opened app (cleanup)");
+    }
+
+    /// With a login session the cookie leaves the session dir for
+    /// `$XDG_RUNTIME_DIR` (the one place a snap-confined client can read it
+    /// from) and must not outlive the backend.
+    #[test]
+    #[ignore]
+    fn xvfb_live_relocated_cookie_lives_under_the_runtime_dir_and_is_removed_on_drop() {
+        let home = IsolatedHome::take("live-relocated-cookie");
+        if !live_ready(&home) {
+            return;
+        }
+        let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from) else {
+            eprintln!("skipping: XDG_RUNTIME_DIR is not set (no login session)");
+            return;
+        };
+        if !runtime_dir.is_dir() {
+            eprintln!("skipping: XDG_RUNTIME_DIR is not a directory");
+            return;
+        }
+        let backend = VirtualX11Backend::new().expect("virtual backend creation");
+        let auth_path = backend.auth_path.clone();
+        assert_eq!(
+            auth_path.parent(),
+            Some(runtime_dir.as_path()),
+            "the cookie must sit directly under the runtime dir"
+        );
+        assert!(backend.authority_relocated);
+        let mode = std::fs::metadata(&auth_path)
+            .expect("cookie written")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "the relocated cookie stays owner-only");
+        drop(backend);
+        assert!(
+            !auth_path.exists(),
+            "Drop must not strand the relocated cookie"
+        );
+    }
+
+    /// The case behind the snap scope: Ubuntu's snap `chromium` under the
+    /// isolated environment. Launched plainly it died at `snap run` (exit
+    /// 46, no tracking scope over the dead bus); launched through the
+    /// engine-made scope it runs — inside `snap.<instance>.<app>-*.scope`,
+    /// still pointed at the DEAD bus and the relocated cookie.
+    #[test]
+    #[ignore]
+    fn xvfb_live_snap_app_runs_inside_its_tracking_scope() {
+        let home = IsolatedHome::take("live-snap-scope");
+        if !live_ready(&home) {
+            return;
+        }
+        if !process_is_unconfined() {
+            eprintln!(
+                "skipping: this process carries an AppArmor label ({:?}); it could launch \
+                 the snap but not stop it",
+                std::fs::read_to_string("/proc/self/attr/current").unwrap_or_default()
+            );
+            return;
+        }
+        let Some(resolved) = find_on_path_full("chromium") else {
+            eprintln!("skipping: chromium is not installed on this machine");
+            return;
+        };
+        let Some(tag) = snap_launch_tag(&resolved) else {
+            eprintln!("skipping: chromium is not a snap on this machine");
+            return;
+        };
+        let (Some(systemd_run), Some(env)) =
+            (find_on_path_full("systemd-run"), find_on_path_full("env"))
+        else {
+            eprintln!("skipping: systemd-run/env are not on PATH");
+            return;
+        };
+        // A user manager that answers is machine state (absent in CI
+        // containers): probe it the way the launch will use it.
+        let probe = Command::new(&systemd_run)
+            .args([
+                "--user",
+                "--scope",
+                "--quiet",
+                &format!("--unit=pinvou3-cu-probe-{}", std::process::id()),
+                "--",
+            ])
+            .arg(&env)
+            .arg("true")
+            .output();
+        if !matches!(&probe, Ok(output) if output.status.success()) {
+            eprintln!("skipping: systemd-run --user cannot create a scope here");
+            return;
+        }
+        let mut backend = VirtualX11Backend::new().expect("virtual backend creation");
+        let pid = backend
+            .open_app(
+                "chromium",
+                &[
+                    "--no-sandbox".to_string(),
+                    "--disable-gpu".to_string(),
+                    format!(
+                        "--user-data-dir=/tmp/pinvou3-cu-live-chromium-{}",
+                        std::process::id()
+                    ),
+                    "--window-size=800,600".to_string(),
+                    "about:blank".to_string(),
+                ],
+            )
+            .expect("open chromium");
+        let warnings = backend.take_warnings();
+        assert!(
+            warnings.is_empty(),
+            "the snap must survive its launcher inside the scope: {warnings:?}"
+        );
+        // `/proc/<pid>/cgroup` names the scope `snap run` found itself in.
+        let prefix = format!("/snap.{}.{}-", tag.0, tag.1);
+        let mut cgroup = String::new();
+        for _ in 0..50 {
+            if let Ok(text) = std::fs::read_to_string(format!("/proc/{pid}/cgroup")) {
+                cgroup = text;
+            }
+            if cgroup.contains(&prefix) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(
+            cgroup.contains(&prefix) && cgroup.contains(".scope"),
+            "the app must run inside the engine-created scope, got: {cgroup}"
+        );
+        // Isolation is intact. `/proc/<pid>/environ` cannot answer that
+        // for a browser (Chrome overwrites the area at startup), so look at
+        // what the app actually CONNECTED to: no process of its tree may
+        // hold a socket on the user's real session bus.
+        match std::env::var("DBUS_SESSION_BUS_ADDRESS")
+            .ok()
+            .and_then(|address| address.strip_prefix("unix:path=").map(str::to_string))
+        {
+            Some(real_bus) => match unix_socket_inodes_at(&real_bus) {
+                Some(inodes) if !inodes.is_empty() => {
+                    let mut holders = Vec::new();
+                    for _ in 0..30 {
+                        holders = tree_socket_holders(pid, &inodes);
+                        if !holders.is_empty() {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                    assert!(
+                        holders.is_empty(),
+                        "processes of the opened snap hold a socket to the real session bus \
+                         ({real_bus}): {holders:?}"
+                    );
+                }
+                _ => eprintln!(
+                    "note: the real session bus ({real_bus}) is not observable here; \
+                     socket check skipped"
+                ),
+            },
+            None => eprintln!(
+                "note: DBUS_SESSION_BUS_ADDRESS is not a unix:path= address here; \
+                 socket check skipped"
+            ),
+        }
+        backend.release_os_grant().expect("cleanup release");
+        wait_until_gone(pid, "the opened app (cleanup)");
+    }
+}
+
+/// `open_app` launch mechanics that need no display: the snap tracking
+/// scope, the relocated cookie file, and the early-exit note.
+#[cfg(test)]
+mod open_launch_tests {
+    use super::test_support::IsolatedHome;
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::io::Read;
+    use std::os::unix::process::ExitStatusExt as _;
+
+    /// Points `XDG_RUNTIME_DIR` at a temp dir for the test's duration (the
+    /// backend and the sweep read it per call). `IsolatedHome` holds
+    /// ENV_LOCK for the whole lifetime, so the write is serialized.
+    struct RuntimeDir {
+        previous: Option<std::ffi::OsString>,
+        dir: PathBuf,
+        home: PathBuf,
+        _isolation: IsolatedHome,
+    }
+
+    impl RuntimeDir {
+        fn take(tag: &str) -> Self {
+            let isolation = IsolatedHome::take(tag);
+            let dir = isolation.home.join("runtime");
+            std::fs::create_dir_all(&dir).expect("create the fake runtime dir");
+            let previous = std::env::var_os("XDG_RUNTIME_DIR");
+            // SAFETY: ENV_LOCK is held by the IsolatedHome inside this value.
+            unsafe { std::env::set_var("XDG_RUNTIME_DIR", &dir) };
+            Self {
+                previous,
+                dir,
+                home: isolation.home.clone(),
+                _isolation: isolation,
+            }
+        }
+    }
+
+    impl Drop for RuntimeDir {
+        fn drop(&mut self) {
+            // SAFETY: ENV_LOCK is still held (fields drop after this).
+            unsafe {
+                match self.previous.take() {
+                    Some(value) => std::env::set_var("XDG_RUNTIME_DIR", value),
+                    None => std::env::remove_var("XDG_RUNTIME_DIR"),
+                }
+            }
+        }
+    }
+
+    /// A backend value for Drop-driven tests: nothing live, the given dir
+    /// as the session dir, and the cookie state under test.
+    fn idle_backend(session_dir: &Path, auth_path: &Path, relocated: bool) -> VirtualX11Backend {
+        VirtualX11Backend {
+            session_dir: session_dir.to_path_buf(),
+            cookie: [0u8; 16],
+            hostname: "host".to_string(),
+            auth_path: auth_path.to_path_buf(),
+            authority_relocated: relocated,
+            display: ":99".to_string(),
+            xvfb: None,
+            wm: None,
+            wm_program: None,
+            wm_lost: std::sync::atomic::AtomicBool::new(false),
+            children: Vec::new(),
+            stderr_drains: Arc::new(std::sync::Mutex::new(StderrDrainRegistry::default())),
+            xdotool_path: PathBuf::from("/usr/bin/xdotool"),
+            warnings: Vec::new(),
+            cancel: None,
+        }
+    }
+
+    /// `(explicitly set keys, explicitly removed keys)` of a Command's env.
+    fn env_of(command: &Command) -> (BTreeMap<String, String>, Vec<String>) {
+        let mut set = BTreeMap::new();
+        let mut removed = Vec::new();
+        for (key, value) in command.get_envs() {
+            match value {
+                Some(value) => {
+                    set.insert(
+                        key.to_string_lossy().into_owned(),
+                        value.to_string_lossy().into_owned(),
+                    );
+                }
+                None => removed.push(key.to_string_lossy().into_owned()),
+            }
+        }
+        (set, removed)
+    }
+
+    /// The scope wrapper must reach the engine's REAL bus (that is the
+    /// point of the scope) while everything else the app environment pins
+    /// rides along for it to hand down.
+    fn assert_wrapper_env(command: &Command) {
+        let (set, removed) = env_of(command);
+        assert_eq!(
+            set.get("DBUS_SESSION_BUS_ADDRESS"),
+            None,
+            "the bus must NOT be set on the wrapper: only the app gets the dead address"
+        );
+        assert!(
+            !removed.iter().any(|key| key == "DBUS_SESSION_BUS_ADDRESS"),
+            "nor removed: systemd-run needs the inherited real one"
+        );
+        let expected: &[(&str, &str)] = &[
+            ("DISPLAY", ":42"),
+            ("XAUTHORITY", "/tmp/vd-auth"),
+            ("GDK_BACKEND", "x11"),
+            ("QT_QPA_PLATFORM", "xcb"),
+            ("SDL_VIDEODRIVER", "x11"),
+            ("OZONE_PLATFORM", "x11"),
+            ("ELECTRON_OZONE_PLATFORM_HINT", "x11"),
+            ("LIBGL_ALWAYS_SOFTWARE", "1"),
+        ];
+        for (key, value) in expected {
+            assert_eq!(set.get(*key).map(String::as_str), Some(*value), "{key}");
+        }
+        assert_eq!(set.len(), expected.len(), "nothing beyond the pinned keys");
+        let mut removed_sorted = removed.clone();
+        removed_sorted.sort();
+        assert_eq!(
+            removed_sorted,
+            [
+                "MOZ_ENABLE_WAYLAND",
+                "WAYLAND_DISPLAY",
+                "WAYLAND_SOCKET",
+                "XDG_SESSION_TYPE"
+            ]
+        );
+    }
+
+    #[test]
+    fn snap_launch_tag_follows_the_naming_snap_run_derives() {
+        let tag = |resolved: &str| snap_launch_tag(Path::new(resolved));
+        assert_eq!(
+            tag("/snap/bin/chromium"),
+            Some(("chromium".to_string(), "chromium".to_string()))
+        );
+        assert_eq!(
+            tag("/snap/bin/chromium.chromedriver"),
+            Some(("chromium".to_string(), "chromedriver".to_string()))
+        );
+        // SplitSnapApp splits at the FIRST dot: everything after it is the app.
+        assert_eq!(
+            tag("/snap/bin/a.b.c"),
+            Some(("a".to_string(), "b.c".to_string()))
+        );
+        assert_eq!(
+            tag("/snap/bin/firefox"),
+            Some(("firefox".to_string(), "firefox".to_string()))
+        );
+        // The second launcher-dir layout (Fedora/Arch snapd package).
+        assert_eq!(
+            tag("/var/lib/snapd/snap/bin/chromium"),
+            Some(("chromium".to_string(), "chromium".to_string()))
+        );
+        assert_eq!(
+            tag("/snap/bin/firefox"),
+            Some(("firefox".to_string(), "firefox".to_string()))
+        );
+        // Not launched through `snap run`: inside the snap's own tree, a
+        // non-snap binary, or a malformed entry name.
+        assert_eq!(tag("/snap/chromium/current/bin/chromium"), None);
+        assert_eq!(tag("/usr/bin/chromium"), None);
+        assert_eq!(tag("/snap/bin"), None);
+        assert_eq!(tag("/snap/bin/.chromium"), None);
+        assert_eq!(tag("/snap/bin/chromium."), None);
+    }
+
+    #[test]
+    fn snap_scope_argv_pins_the_wrapper_shape() {
+        let argv = snap_scope_argv(
+            "snap.chromium.chromium-0123abcd",
+            Path::new("/usr/bin/env"),
+            "unix:path=/tmp/vd-session/bus",
+            Path::new("/snap/bin/chromium"),
+            &["--no-sandbox".to_string(), "about:blank".to_string()],
+        );
+        assert_eq!(
+            argv,
+            [
+                "--user",
+                "--scope",
+                "--quiet",
+                "--unit=snap.chromium.chromium-0123abcd",
+                "--",
+                "/usr/bin/env",
+                "DBUS_SESSION_BUS_ADDRESS=unix:path=/tmp/vd-session/bus",
+                "/snap/bin/chromium",
+                "--no-sandbox",
+                "about:blank",
+            ]
+        );
+    }
+
+    #[test]
+    fn snap_scope_command_keeps_the_session_bus_off_the_wrapper_environment() {
+        let command = snap_scope_command(
+            Path::new("/snap/bin/chromium"),
+            &[],
+            ":42",
+            Path::new("/tmp/vd-auth"),
+            Path::new("/tmp/vd-session"),
+            &("chromium".to_string(), "chromium".to_string()),
+            Some(PathBuf::from("/usr/bin/systemd-run")),
+            Some(PathBuf::from("/usr/bin/env")),
+        )
+        .expect("both wrapper binaries present");
+        assert_eq!(command.get_program(), "/usr/bin/systemd-run");
+        assert_wrapper_env(&command);
+        // Either wrapper binary missing: no scope, the caller spawns direct.
+        for (systemd_run, env) in [
+            (None, Some(PathBuf::from("/usr/bin/env"))),
+            (Some(PathBuf::from("/usr/bin/systemd-run")), None),
+        ] {
+            assert!(
+                snap_scope_command(
+                    Path::new("/snap/bin/chromium"),
+                    &[],
+                    ":42",
+                    Path::new("/tmp/vd-auth"),
+                    Path::new("/tmp/vd-session"),
+                    &("chromium".to_string(), "chromium".to_string()),
+                    systemd_run,
+                    env,
+                )
+                .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn open_command_routes_a_snap_launcher_through_the_scope_and_the_rest_directly() {
+        let resolve = |name: &str| Some(PathBuf::from(format!("/snap/bin/{name}")));
+        let tool = |name: &str| Some(PathBuf::from(format!("/usr/bin/{name}")));
+        let scoped = open_command_with(
+            "chromium",
+            &["--no-sandbox".to_string()],
+            ":42",
+            Path::new("/tmp/vd-auth"),
+            Path::new("/tmp/vd-session"),
+            resolve,
+            tool,
+        );
+        assert_eq!(scoped.get_program(), "/usr/bin/systemd-run");
+        assert_wrapper_env(&scoped);
+
+        // A direct spawn is unchanged: the program as given, and the dead
+        // bus ON its environment (the exact key set open_env_pins_exact_keys
+        // pins).
+        let direct = open_command_with(
+            "xeyes",
+            &[],
+            ":42",
+            Path::new("/tmp/vd-auth"),
+            Path::new("/tmp/vd-session"),
+            |name| Some(PathBuf::from(format!("/usr/bin/{name}"))),
+            tool,
+        );
+        assert_eq!(direct.get_program(), "xeyes");
+        let (set, _) = env_of(&direct);
+        assert_eq!(
+            set.get("DBUS_SESSION_BUS_ADDRESS").map(String::as_str),
+            Some("unix:path=/tmp/vd-session/bus")
+        );
+    }
+
+    #[test]
+    fn open_command_falls_back_to_a_direct_spawn_without_the_wrapper_tools() {
+        let resolve = |name: &str| Some(PathBuf::from(format!("/snap/bin/{name}")));
+        let direct = open_command_with(
+            "chromium",
+            &[],
+            ":42",
+            Path::new("/tmp/vd-auth"),
+            Path::new("/tmp/vd-session"),
+            resolve,
+            // No systemd-run on this machine.
+            |name: &str| (name != "systemd-run").then(|| PathBuf::from(format!("/usr/bin/{name}"))),
+        );
+        assert_eq!(direct.get_program(), "chromium");
+        let (set, _) = env_of(&direct);
+        assert_eq!(
+            set.get("DBUS_SESSION_BUS_ADDRESS").map(String::as_str),
+            Some("unix:path=/tmp/vd-session/bus")
+        );
+    }
+
+    #[test]
+    fn authority_file_path_moves_the_cookie_under_a_usable_runtime_dir() {
+        let runtime = RuntimeDir::take("authority-relocate");
+        let session = runtime.home.join("vd-7");
+        assert_eq!(
+            authority_file_path(&session),
+            runtime.dir.join("xauth_pinvou3-vd-7")
+        );
+    }
+
+    #[test]
+    fn authority_file_path_stays_in_the_session_dir_without_a_usable_runtime_dir() {
+        let runtime = RuntimeDir::take("authority-fallback");
+        let session = runtime.home.join("vd-8");
+        // A runtime dir that does not exist is never created on demand.
+        // SAFETY: ENV_LOCK is held by `runtime` for this whole test.
+        unsafe { std::env::set_var("XDG_RUNTIME_DIR", runtime.home.join("absent")) };
+        assert_eq!(
+            authority_file_path(&session),
+            session.join(AUTHORITY_FILE_NAME)
+        );
+        // SAFETY: ENV_LOCK is held by `runtime` for this whole test.
+        unsafe { std::env::remove_var("XDG_RUNTIME_DIR") };
+        assert_eq!(
+            authority_file_path(&session),
+            session.join(AUTHORITY_FILE_NAME)
+        );
+        // A relative runtime dir is not the login session's (XDG requires an
+        // absolute path); trusting it would make every consumer resolve
+        // against the engine's CWD.
+        // SAFETY: ENV_LOCK is held by `runtime` for this whole test.
+        unsafe { std::env::set_var("XDG_RUNTIME_DIR", "relative-runtime") };
+        assert_eq!(
+            authority_file_path(&session),
+            session.join(AUTHORITY_FILE_NAME)
+        );
+        // SAFETY: ENV_LOCK is held by `runtime` for this whole test.
+        unsafe { std::env::remove_var("XDG_RUNTIME_DIR") };
+        // A runtime dir this process cannot write to is no better than none.
+        // Root writes anywhere, so the leg needs an unprivileged run.
+        let locked = runtime.home.join("locked-runtime");
+        std::fs::create_dir_all(&locked).expect("locked runtime dir");
+        let mut permissions = std::fs::metadata(&locked).expect("metadata").permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o555);
+        std::fs::set_permissions(&locked, permissions).expect("lock the dir");
+        // SAFETY: ENV_LOCK is held by `runtime` for this whole test.
+        unsafe { std::env::set_var("XDG_RUNTIME_DIR", &locked) };
+        let unwritable_falls_back =
+            authority_file_path(&session) == session.join(AUTHORITY_FILE_NAME);
+        // SAFETY: ENV_LOCK is held by `runtime` for this whole test.
+        unsafe { std::env::remove_var("XDG_RUNTIME_DIR") };
+        let _ = std::fs::set_permissions(&locked, {
+            let mut permissions = std::fs::metadata(&locked).expect("metadata").permissions();
+            std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o700);
+            permissions
+        });
+        // SAFETY: geteuid(2) reads a process attribute and touches no memory.
+        let privileged = unsafe { libc::geteuid() } == 0;
+        if privileged {
+            eprintln!("note: running as root, the unwritable-runtime-dir leg cannot be exercised");
+        } else {
+            assert!(
+                unwritable_falls_back,
+                "an unwritable runtime dir must fall back to the session dir"
+            );
+        }
+    }
+
+    #[test]
+    fn relocated_authority_shape_gate_accepts_only_our_own_files() {
+        let runtime = RuntimeDir::take("authority-shape");
+        let under = |name: &str| runtime.dir.join(name);
+        assert!(is_relocated_authority_path(&under("xauth_pinvou3-vd-1")));
+        // Someone else's file, a bare prefix, a nested path, or a cookie
+        // outside the runtime dir: none is ours to delete.
+        assert!(!is_relocated_authority_path(&under("xauth_pinvou3-")));
+        assert!(!is_relocated_authority_path(&under("xauth_")));
+        assert!(!is_relocated_authority_path(&under("gdm/Xauthority")));
+        assert!(!is_relocated_authority_path(&under("Xauthority")));
+        assert!(!is_relocated_authority_path(
+            &runtime.home.join("xauth_pinvou3-vd-1")
+        ));
+    }
+
+    /// Round-2 review (zhuowp P2): the relocation probe writes the real
+    /// placeholder entry on success (the normal flow) and FALLS BACK to the
+    /// private in-session path when the actual write fails (the probe's
+    /// dir_is_writable pre-check cannot catch a full filesystem). The
+    /// fallback leaves nothing behind and keeps ordinary apps working.
+    #[test]
+    fn resolve_authority_path_falls_back_when_the_relocation_write_fails() {
+        let runtime = RuntimeDir::take("resolve-fallback");
+        let session = runtime.home.join("vd-1");
+        std::fs::create_dir_all(&session).expect("session dir");
+        let hostname = local_hostname();
+        let cookie = [0u8; 16];
+
+        // Healthy runtime dir: the relocated path is used and the probe
+        // entry is really written (the spawn rewrites it with the number).
+        let (path, relocated) = resolve_authority_path(&session, &hostname, &cookie);
+        assert!(relocated, "a writable runtime dir relocates the cookie");
+        assert_eq!(
+            path,
+            runtime
+                .dir
+                .join(format!("{RELOCATED_AUTHORITY_PREFIX}vd-1"))
+        );
+        assert!(path.exists(), "the probe placeholder is on disk");
+
+        // A full filesystem on the runtime dir: make the relocated write
+        // fail while the session fs stays writable. Fill via the probe
+        // file itself: cap the runtime dir with a read-only FILES mode is
+        // not enough (dir_is_writable would reject), so instead plant a
+        // DIRECTORY at the relocated path of a SECOND session —
+        // atomic_write_private fails with EISDIR even though the dir
+        // passed access(W_OK).
+        let session2 = runtime.home.join("vd-2");
+        std::fs::create_dir_all(&session2).expect("session dir 2");
+        let blocked = runtime
+            .dir
+            .join(format!("{RELOCATED_AUTHORITY_PREFIX}vd-2"));
+        std::fs::create_dir_all(&blocked).expect("plant the blocker");
+        let (path2, relocated2) = resolve_authority_path(&session2, &hostname, &cookie);
+        assert!(
+            !relocated2,
+            "the failed relocation write must fall back to the session path"
+        );
+        assert_eq!(path2, session2.join(AUTHORITY_FILE_NAME));
+        assert!(
+            !path2.exists() || path2 == session2.join(AUTHORITY_FILE_NAME),
+            "nothing is written outside the fallback contract"
+        );
+    }
+
+    /// Round-2 review (zhuowp P3): the first sweep that cannot unlink a
+    /// relocated cookie must KEEP the session dir/pidfile (the retry owner)
+    /// — a failed cookie removal followed by record loss strands the cookie
+    /// forever. A later sweep (permissions restored) retries the cookie and
+    /// consumes the record.
+    #[test]
+    fn sweep_failure_keeps_the_record_and_a_later_sweep_retries_the_cookie() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let runtime = RuntimeDir::take("sweep-cookie-retry");
+        let vd_root = runtime.home.join("computer-use").join("vd");
+        std::fs::create_dir_all(&vd_root).expect("vd root");
+        let session = vd_root.join("vd-1");
+        std::fs::create_dir_all(&session).expect("session dir");
+        let cookie = runtime.dir.join("xauth_pinvou3-vd-1");
+        std::fs::write(&cookie, [0u8; 54]).expect("plant the cookie");
+        let pidfile = format!(
+            r#"{{"xvfb_pid":0,"wm_pid":null,"display":"","auth_path":{},"children":[],"started_at":1}}"#,
+            serde_json::Value::String(cookie.display().to_string())
+        );
+        std::fs::write(session.join(PIDFILE_NAME), pidfile).expect("pidfile");
+
+        // Make the cookie un-unlinkable: its PARENT dir read-only. The
+        // lock file inside the runtime dir must already exist so the sweep
+        // can still walk the tree.
+        let runtime_dir_mode = std::fs::metadata(&runtime.dir)
+            .unwrap()
+            .permissions()
+            .mode();
+        std::fs::set_permissions(&runtime.dir, std::fs::Permissions::from_mode(0o555))
+            .expect("make the runtime dir read-only");
+        sweep_orphans_with(|_| None);
+        std::fs::set_permissions(
+            &runtime.dir,
+            std::fs::Permissions::from_mode(runtime_dir_mode),
+        )
+        .expect("restore the runtime dir permissions");
+
+        assert!(
+            cookie.exists(),
+            "the stranded cookie must survive the failed sweep"
+        );
+        assert!(
+            session.join(PIDFILE_NAME).exists(),
+            "the pidfile (the retry owner) must survive the failed sweep"
+        );
+
+        // A later sweep with the failure gone retries the cookie and
+        // consumes the record.
+        sweep_orphans_with(|_| None);
+        assert!(!cookie.exists(), "the retry sweep removes the cookie");
+        assert!(!session.exists(), "the retry sweep consumes the record");
+    }
+
+    #[test]
+    fn sweep_removes_the_relocated_cookie_of_a_dead_session_and_nothing_else() {
+        let runtime = RuntimeDir::take("sweep-relocated");
+        // The sweep walks `<home>/computer-use/vd/*`.
+        let vd_root = runtime.home.join("computer-use").join("vd");
+        std::fs::create_dir_all(&vd_root).expect("vd root");
+        let session = vd_root.join("vd-1");
+        std::fs::create_dir_all(&session).expect("session dir");
+        let cookie = runtime.dir.join("xauth_pinvou3-vd-1");
+        std::fs::write(&cookie, [0u8; 54]).expect("plant the cookie");
+        // A bystander with our naming but no pidfile behind it: another
+        // live session's cookie.
+        let bystander = runtime.dir.join("xauth_pinvou3-vd-2");
+        std::fs::write(&bystander, [0u8; 54]).expect("plant the bystander");
+        // A file that is not ours, named by a pidfile all the same.
+        let foreign = runtime.home.join("not-ours");
+        std::fs::write(&foreign, b"keep").expect("plant the foreign file");
+        let pidfile = |auth_path: &Path| {
+            format!(
+                r#"{{"xvfb_pid":0,"wm_pid":null,"display":"","auth_path":{},"children":[],"started_at":1}}"#,
+                serde_json::Value::String(auth_path.display().to_string())
+            )
+        };
+        std::fs::write(session.join(PIDFILE_NAME), pidfile(&cookie)).expect("pidfile");
+        let other = vd_root.join("vd-2");
+        std::fs::create_dir_all(&other).expect("other session dir");
+        std::fs::write(other.join(PIDFILE_NAME), pidfile(&foreign)).expect("pidfile");
+
+        sweep_orphans_with(|_| None);
+
+        assert!(!session.exists(), "the dead session dir is swept");
+        assert!(!cookie.exists(), "its relocated cookie goes with it");
+        assert!(bystander.exists(), "an unreferenced cookie is left alone");
+        assert!(!other.exists());
+        assert!(foreign.exists(), "a path that is not ours is never deleted");
+    }
+
+    #[test]
+    fn drop_removes_a_relocated_cookie_but_never_an_in_dir_one_by_name() {
+        let runtime = RuntimeDir::take("drop-relocated");
+        let session = runtime.home.join("vd-9");
+        std::fs::create_dir_all(&session).expect("session dir");
+        let cookie = runtime.dir.join("xauth_pinvou3-vd-9");
+        std::fs::write(&cookie, [0u8; 54]).expect("plant the cookie");
+        drop(idle_backend(&session, &cookie, true));
+        assert!(
+            !cookie.exists(),
+            "Drop must not strand the relocated cookie"
+        );
+        assert!(!session.exists(), "the session dir goes too");
+        assert!(runtime.dir.exists(), "the runtime dir itself is not ours");
+
+        // In-dir cookie (the pre-relocation shape): the dir removal covers
+        // it and `authority_relocated` is false.
+        let session = runtime.home.join("vd-10");
+        std::fs::create_dir_all(&session).expect("session dir");
+        let in_dir = session.join(AUTHORITY_FILE_NAME);
+        std::fs::write(&in_dir, [0u8; 54]).expect("plant the in-dir cookie");
+        drop(idle_backend(&session, &in_dir, false));
+        assert!(!in_dir.exists() && !session.exists());
+    }
+
+    /// A relocated cookie Drop cannot remove must not have its only record
+    /// deleted: the pidfile survives so sweep_orphans retries the cookie and
+    /// the dir (the same contract as a crash mid-teardown).
+    #[test]
+    fn drop_keeps_the_pidfile_when_the_relocated_cookie_cannot_be_removed() {
+        let runtime = RuntimeDir::take("drop-cookie-retry");
+        // The sweep walks `<home>/computer-use/vd/*`.
+        let vd_root = runtime.home.join("computer-use").join("vd");
+        std::fs::create_dir_all(&vd_root).expect("vd root");
+        let session = vd_root.join("vd-11");
+        std::fs::create_dir_all(&session).expect("session dir");
+        let cookie = runtime.dir.join("xauth_pinvou3-vd-11");
+        std::fs::write(&cookie, [0u8; 54]).expect("plant the cookie");
+        let pidfile = format!(
+            r#"{{"xvfb_pid":0,"wm_pid":null,"display":"","auth_path":{},"children":[],"started_at":1}}"#,
+            serde_json::Value::String(cookie.display().to_string())
+        );
+        std::fs::write(session.join(PIDFILE_NAME), pidfile).expect("pidfile");
+        // Lock the runtime dir so the cookie's unlink fails (root bypasses
+        // directory permissions, so the blocked-removal leg needs an
+        // unprivileged run).
+        let mut permissions = std::fs::metadata(&runtime.dir)
+            .expect("metadata")
+            .permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o555);
+        std::fs::set_permissions(&runtime.dir, permissions).expect("lock the runtime dir");
+        drop(idle_backend(&session, &cookie, true));
+        // SAFETY: geteuid(2) reads a process attribute, touches no memory.
+        let privileged = unsafe { libc::geteuid() } == 0;
+        // Restore before asserting: the sweep needs the runtime dir writable.
+        let mut permissions = std::fs::metadata(&runtime.dir)
+            .expect("metadata")
+            .permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o700);
+        std::fs::set_permissions(&runtime.dir, permissions).expect("unlock the runtime dir");
+        if privileged {
+            eprintln!("note: running as root, the blocked-removal leg cannot be exercised");
+        } else {
+            assert!(
+                session.exists(),
+                "the pidfile must survive a failed cookie removal, for the sweep to retry"
+            );
+        }
+        // Either way, the sweep finishes the job from the surviving pidfile.
+        sweep_orphans_with(|_| None);
+        assert!(!cookie.exists(), "the sweep removes the stranded cookie");
+        assert!(!session.exists(), "and then the session dir");
+    }
+
+    #[test]
+    fn early_exit_note_names_the_timing_status_and_the_last_output() {
+        let status = ExitStatus::from_raw(46 << 8);
+        let note = early_exit_note(
+            Duration::from_millis(50),
+            status,
+            b"2026/12/01 cmd_run.go:1861: notice\ninternal error: cannot track application process\n",
+        );
+        assert_eq!(
+            note,
+            "the program exited 50 ms after launch (exit status: 46) and is not running on \
+             the display. Its last output: 2026/12/01 cmd_run.go:1861: notice internal error: \
+             cannot track application process"
+        );
+        // Nothing written: said so, no empty quote.
+        assert_eq!(
+            early_exit_note(Duration::from_millis(30), status, b"\n\t \n"),
+            "the program exited 30 ms after launch (exit status: 46) and is not running on \
+             the display (it printed nothing)"
+        );
+        // A signal death reads as one.
+        assert!(
+            early_exit_note(Duration::from_millis(5), ExitStatus::from_raw(9), b"")
+                .contains("signal: 9")
+        );
+        // An exit-0 is ambiguous (a wrapper that handed off): claim nothing
+        // about the desktop, defer to the screenshot.
+        assert!(
+            early_exit_note(Duration::from_millis(40), ExitStatus::from_raw(0), b"").starts_with(
+                "the program exited 40 ms after launch (exit status: 0); if it was a \
+                     launcher or wrapper, what it started may still be running"
+            ),
+            "an exit-0 note must not claim the display is empty"
+        );
+        assert!(
+            !early_exit_note(Duration::from_millis(40), ExitStatus::from_raw(0), b"")
+                .contains("is not running"),
+            "an exit-0 note must not claim the display is empty"
+        );
+    }
+
+    #[test]
+    fn stderr_excerpt_is_one_clean_capped_line_keeping_the_end() {
+        // Newlines, tabs and escape/control sequences collapse to spaces.
+        assert_eq!(
+            stderr_excerpt(b"\x1b[31mERROR:\x1b[0m\tMissing X server\n  or $DISPLAY \n"),
+            Some("ERROR: Missing X server or $DISPLAY".to_string())
+        );
+        assert_eq!(stderr_excerpt(b""), None);
+        assert_eq!(
+            stderr_excerpt(&[0xff, 0xfe, 0x00]),
+            None,
+            "bytes that are not text carry nothing quotable"
+        );
+        // Over the cap: the END survives (a failure names its reason last),
+        // behind a cut marker, and never a control character.
+        let long: String = "x".repeat(STDERR_EXCERPT_CHARS + 40) + " the reason";
+        let excerpt = stderr_excerpt(long.as_bytes()).expect("content");
+        assert!(excerpt.starts_with('…'));
+        assert!(excerpt.ends_with("the reason"));
+        assert_eq!(
+            excerpt.chars().count(),
+            1 + STDERR_EXCERPT_CHARS,
+            "marker plus exactly the cap"
+        );
+        assert_eq!(
+            stderr_excerpt(b"\x07\x1b"),
+            None,
+            "bare escapes carry nothing quotable"
+        );
+        // An OSC terminated by ESC \ (ST) vanishes whole — the ST backslash
+        // is part of the sequence, not text.
+        assert_eq!(
+            stderr_excerpt(b"\x1b]0;window title\x1b\\done\n"),
+            Some("done".to_string())
+        );
+        // An OSC-ending ESC that starts a NEW sequence (no ST backslash)
+        // hands over: the next CSI vanishes whole too.
+        assert_eq!(
+            stderr_excerpt(b"\x1b]0;title\x1b[31mred\x1b[0m plain\n"),
+            Some("red plain".to_string())
+        );
+        // Invisible formatting (bidi overrides, zero-width marks) and the
+        // Unicode line/paragraph separators collapse like control
+        // characters: none may forge structure in the receipt.
+        assert_eq!(
+            stderr_excerpt("error\u{202E}tpyrcne\u{202C} missing".as_bytes()),
+            Some("error tpyrcne missing".to_string())
+        );
+        assert_eq!(
+            stderr_excerpt("a\u{200B}b\u{2028}c".as_bytes()),
+            Some("a b c".to_string())
+        );
+    }
+
+    /// A reader that yields `WouldBlock` while "empty", like a non-blocking
+    /// pipe.
+    struct Trickle {
+        chunks: Vec<Vec<u8>>,
+        exhausted: bool,
+    }
+
+    impl Read for Trickle {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.chunks.is_empty() {
+                return if self.exhausted {
+                    Ok(0)
+                } else {
+                    Err(std::io::Error::from(std::io::ErrorKind::WouldBlock))
+                };
+            }
+            let chunk = self.chunks.remove(0);
+            buf[..chunk.len()].copy_from_slice(&chunk);
+            Ok(chunk.len())
+        }
+    }
+
+    /// Round-2 review (J P2 + zhuowp P2): an ALWAYS-READY reader (a chunk
+    /// for every read call, never WouldBlock) must not hold a pass forever —
+    /// the per-pass chunk budget returns "pipe still open" with the reader
+    /// kept, so the watch loop's deadline/cancellation checks stay
+    /// observable; the tail cap still bounds the retained bytes.
+    #[test]
+    fn drain_available_pass_is_budgeted_against_an_always_ready_reader() {
+        struct AlwaysReady;
+        impl std::io::Read for AlwaysReady {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                for byte in buf.iter_mut() {
+                    *byte = b'x';
+                }
+                Ok(buf.len())
+            }
+        }
+        let mut reader = Some(AlwaysReady);
+        let mut tail = Vec::new();
+        assert!(
+            drain_available(&mut reader, &mut tail),
+            "budget exhaustion reports the pipe still open (reader kept for the next pass)"
+        );
+        assert_eq!(
+            tail.len(),
+            OPEN_STDERR_TAIL_BYTES,
+            "the retained tail stays capped no matter how much streamed"
+        );
+        assert!(reader.is_some(), "the reader must survive a budgeted pass");
+        // A second pass makes the same bounded progress (the caller can keep
+        // polling; nothing about the budget consumes the reader).
+        assert!(drain_available(&mut reader, &mut tail));
+        assert_eq!(tail.len(), OPEN_STDERR_TAIL_BYTES);
+    }
+
+    #[test]
+    fn drain_available_keeps_the_tail_and_reports_whether_the_pipe_still_open() {
+        let mut reader = Some(Trickle {
+            chunks: vec![b"first ".to_vec(), b"second".to_vec()],
+            exhausted: false,
+        });
+        let mut tail = Vec::new();
+        assert!(
+            drain_available(&mut reader, &mut tail),
+            "still open: WouldBlock"
+        );
+        assert_eq!(tail, b"first second");
+        assert!(drain_available(&mut reader, &mut tail), "empty, not closed");
+        assert_eq!(tail, b"first second");
+        reader.as_mut().expect("reader kept while open").exhausted = true;
+        assert!(!drain_available(&mut reader, &mut tail), "EOF closes it");
+        assert!(reader.is_none(), "the reader is dropped at EOF");
+        assert!(
+            !drain_available(&mut reader, &mut tail),
+            "a closed pipe stays closed"
+        );
+
+        // The tail keeps only the last OPEN_STDERR_TAIL_BYTES.
+        let mut reader = Some(Trickle {
+            chunks: vec![vec![b'a'; OPEN_STDERR_TAIL_BYTES + 10], b"tail".to_vec()],
+            exhausted: false,
+        });
+        let mut tail = Vec::new();
+        drain_available(&mut reader, &mut tail);
+        assert_eq!(tail.len(), OPEN_STDERR_TAIL_BYTES);
+        assert!(tail.ends_with(b"tail"));
+    }
+
+    /// Endless producer for the cancellation fixture: every pass reports
+    /// "pipe still open", so only the flag can end the worker.
+    struct EndlessWriter;
+    impl std::io::Read for EndlessWriter {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            for byte in buf.iter_mut() {
+                *byte = b'x';
+            }
+            Ok(buf.len())
+        }
+    }
+
+    /// One-shot producer for the EOF fixture.
+    struct ExhaustedWriter;
+    impl std::io::Read for ExhaustedWriter {
+        fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+            Ok(0)
+        }
+    }
+
+    #[test]
+    fn drain_stderr_bounded_ends_at_eof_without_waiting_for_a_writer() {
+        // Round-7 review P2: EOF (every writer gone) is the worker's own
+        // natural end — it must not park on a closed pipe.
+        // The worker consumes the Option by value; EOF release of the reader
+        // itself is pinned by the drain_available test above.
+        let reader = Some(ExhaustedWriter);
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        drain_stderr_bounded(reader, &cancel);
+    }
+
+    #[test]
+    fn drain_stderr_bounded_honours_cancellation_with_a_live_writer() {
+        // Round-7 review P2: Stop's cancellation must end the worker even
+        // while a surviving writer keeps the pipe open — bounded passes +
+        // the flag check, never an unbounded wait.
+        let reader = Some(EndlessWriter);
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stopper = Arc::clone(&cancel);
+        let stopper_thread = std::thread::spawn(move || {
+            std::thread::sleep(OPEN_WATCH_POLL * 2);
+            stopper.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        let started = std::time::Instant::now();
+        drain_stderr_bounded(reader, &cancel);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "the cancellation check must end the worker promptly"
+        );
+        stopper_thread.join().expect("stopper thread");
+    }
+
+    #[test]
+    fn record_stderr_drain_prunes_finished_workers_on_every_push() {
+        // Round-7 review P2: repeated opens (early handoffs, post-reap
+        // handoffs) must not accumulate finished worker handles — every
+        // push first drops the workers whose thread already exited, so the
+        // registry holds at most the still-writing survivors.
+        let drains = Arc::new(std::sync::Mutex::new(StderrDrainRegistry::default()));
+        let finished = {
+            let worker = std::thread::Builder::new()
+                .spawn(|| {})
+                .expect("test worker");
+            std::thread::sleep(OPEN_WATCH_POLL * 2);
+            StderrDrain {
+                cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                worker: Some(worker),
+            }
+        };
+        record_stderr_drain(&drains, finished);
+        let running_cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker_cancel = Arc::clone(&running_cancel);
+        let running_worker = std::thread::Builder::new()
+            .spawn(move || {
+                while !worker_cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                    std::thread::sleep(OPEN_WATCH_POLL);
+                }
+            })
+            .expect("test worker");
+        record_stderr_drain(
+            &drains,
+            StderrDrain {
+                cancel: Arc::clone(&running_cancel),
+                worker: Some(running_worker),
+            },
+        );
+        // A finished worker pushes the prune again.
+        let another_finished = {
+            let worker = std::thread::Builder::new()
+                .spawn(|| {})
+                .expect("test worker");
+            std::thread::sleep(OPEN_WATCH_POLL * 2);
+            StderrDrain {
+                cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                worker: Some(worker),
+            }
+        };
+        record_stderr_drain(&drains, another_finished);
+        {
+            let registry = lock_stderr_drains(&drains);
+            assert_eq!(
+                registry.workers.len(),
+                1,
+                "finished workers are pruned — including an incoming already-finished handle — and only the still-running survivor stays"
+            );
+            assert!(
+                !registry.workers[0].is_finished(),
+                "the running worker is kept"
+            );
+        }
+        cancel_and_join_stderr_drains(&drains);
+        {
+            let registry = lock_stderr_drains(&drains);
+            assert!(
+                registry.closed && registry.workers.is_empty(),
+                "Stop closes the fence and drains the registry"
+            );
+        }
+        running_cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[test]
+    fn cancel_and_join_stderr_drains_ends_running_workers_promptly() {
+        // Round-7 review P2: Stop owns the workers — cancel + join must
+        // complete within a bounded window even though a writer would keep
+        // the pipe open forever.
+        let drains = Arc::new(std::sync::Mutex::new(StderrDrainRegistry::default()));
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker_cancel = Arc::clone(&cancel);
+        let worker = std::thread::Builder::new()
+            .spawn(move || {
+                // Simulates an always-open writer: only the flag can end it.
+                while !worker_cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                    std::thread::sleep(OPEN_WATCH_POLL);
+                }
+            })
+            .expect("test worker");
+        record_stderr_drain(
+            &drains,
+            StderrDrain {
+                cancel: Arc::clone(&cancel),
+                worker: Some(worker),
+            },
+        );
+        let started = std::time::Instant::now();
+        cancel_and_join_stderr_drains(&drains);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "cancel+join completes within one pass of the flag"
+        );
+        {
+            let registry = lock_stderr_drains(&drains);
+            assert!(registry.closed && registry.workers.is_empty());
+        }
+        cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[test]
+    fn record_stderr_drain_after_the_fence_cancels_on_arrival() {
+        // Round-9 review P2: a detached reaper can land its registration
+        // after Stop/Drop swept the registry — the fence must cancel that
+        // worker immediately instead of letting it run unowned. The worker
+        // runs on the SAME token the registration carries, so the
+        // assertion observes actual termination, not just the flag.
+        let drains = Arc::new(std::sync::Mutex::new(StderrDrainRegistry::default()));
+        let late_cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let loop_cancel = Arc::clone(&late_cancel);
+        let worker = std::thread::Builder::new()
+            .spawn(move || {
+                while !loop_cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                    std::thread::sleep(OPEN_WATCH_POLL);
+                }
+            })
+            .expect("test worker");
+        // Close the fence BEFORE the registration lands.
+        cancel_and_join_stderr_drains(&drains);
+        record_stderr_drain(
+            &drains,
+            StderrDrain {
+                cancel: Arc::clone(&late_cancel),
+                worker: Some(worker),
+            },
+        );
+        {
+            let registry = lock_stderr_drains(&drains);
+            assert!(
+                registry.closed && registry.workers.is_empty(),
+                "the late registration is rejected"
+            );
+        }
+        // The rejected worker was cancelled on arrival with its own token:
+        // joining proves it actually exited.
+        let started = std::time::Instant::now();
+        while !late_cancel.load(std::sync::atomic::Ordering::SeqCst)
+            && started.elapsed() < std::time::Duration::from_secs(5)
+        {
+            std::thread::sleep(OPEN_WATCH_POLL);
+        }
+        assert!(
+            late_cancel.load(std::sync::atomic::Ordering::SeqCst),
+            "a fenced-off registration arrives cancelled"
+        );
+    }
+
+    #[test]
+    fn stop_rotates_to_a_fresh_open_registry_and_the_old_generation_stays_closed() {
+        // Round-9 review P2: the backend is reused across grants, so Stop
+        // must rotate to a fresh OPEN registry (a new handoff after a
+        // re-grant stays drainable) while the old generation remains closed
+        // for its detached reapers' late registrations. The simulation
+        // exercises BOTH steps of the actual release transition: the
+        // rotation first installs the fresh registry (a late old-generation
+        // registration lands into the still-open old Arc), then the sweep
+        // closes the old generation and cancels what landed.
+        let mut registry_slot = Arc::new(std::sync::Mutex::new(StderrDrainRegistry::default()));
+        let fresh = Arc::new(std::sync::Mutex::new(StderrDrainRegistry::default()));
+
+        // Step 1 — the rotation: mem::replace installs the fresh registry.
+        let old_generation = std::mem::replace(&mut registry_slot, Arc::clone(&fresh));
+        {
+            let registry = lock_stderr_drains(&old_generation);
+            assert!(
+                !registry.closed,
+                "the old generation is still open right after the rotation"
+            );
+        }
+
+        // Step 2 — a late old-generation registration lands into the
+        // still-open old Arc (the race window). Its completion is observed
+        // through a shared flag: the worker sets it when its loop ends.
+        let late_exited = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let late_cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let late_loop_cancel = Arc::clone(&late_cancel);
+        let late_loop_exited = Arc::clone(&late_exited);
+        let late_worker = std::thread::Builder::new()
+            .spawn(move || {
+                while !late_loop_cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                    std::thread::sleep(OPEN_WATCH_POLL);
+                }
+                late_loop_exited.store(true, std::sync::atomic::Ordering::SeqCst);
+            })
+            .expect("test worker");
+        record_stderr_drain(
+            &old_generation,
+            StderrDrain {
+                cancel: Arc::clone(&late_cancel),
+                worker: Some(late_worker),
+            },
+        );
+        {
+            let registry = lock_stderr_drains(&old_generation);
+            assert!(
+                !registry.closed && registry.workers.len() == 1,
+                "the late registration lands into the still-open old generation"
+            );
+        }
+
+        // Step 3 — the release sweep closes the old generation, cancels and
+        // joins what landed (the sweep owns the handle, so no
+        // use-after-move is involved in observing termination).
+        cancel_and_join_stderr_drains(&old_generation);
+        {
+            let registry = lock_stderr_drains(&old_generation);
+            assert!(
+                registry.closed && registry.workers.is_empty(),
+                "the sweep closes the old generation and clears the landed worker"
+            );
+        }
+        let started = std::time::Instant::now();
+        while !late_exited.load(std::sync::atomic::Ordering::SeqCst)
+            && started.elapsed() < std::time::Duration::from_secs(5)
+        {
+            std::thread::sleep(OPEN_WATCH_POLL);
+        }
+        assert!(
+            late_exited.load(std::sync::atomic::Ordering::SeqCst),
+            "the swept late worker actually terminated"
+        );
+
+        // Step 4 — a registration landing after the sweep is rejected
+        // cancelled on arrival; its completion is observed the same way.
+        let post_exited = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let post_cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let post_loop_cancel = Arc::clone(&post_cancel);
+        let post_loop_exited = Arc::clone(&post_exited);
+        let post_worker = std::thread::Builder::new()
+            .spawn(move || {
+                while !post_loop_cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                    std::thread::sleep(OPEN_WATCH_POLL);
+                }
+                post_loop_exited.store(true, std::sync::atomic::Ordering::SeqCst);
+            })
+            .expect("test worker");
+        record_stderr_drain(
+            &old_generation,
+            StderrDrain {
+                cancel: Arc::clone(&post_cancel),
+                worker: Some(post_worker),
+            },
+        );
+        {
+            let registry = lock_stderr_drains(&old_generation);
+            assert!(
+                registry.closed && registry.workers.is_empty(),
+                "a post-sweep registration is rejected"
+            );
+        }
+        let started = std::time::Instant::now();
+        while !post_exited.load(std::sync::atomic::Ordering::SeqCst)
+            && started.elapsed() < std::time::Duration::from_secs(5)
+        {
+            std::thread::sleep(OPEN_WATCH_POLL);
+        }
+        assert!(
+            post_exited.load(std::sync::atomic::Ordering::SeqCst),
+            "the rejected post-sweep worker terminates (cancelled on arrival)"
+        );
+
+        // Step 5 — a fresh admission into the rotated slot stays OPEN and
+        // owned (the reuse contract: a handoff after a re-grant must stay
+        // drainable).
+        let new_cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let new_worker_cancel = Arc::clone(&new_cancel);
+        let new_worker = std::thread::Builder::new()
+            .spawn(move || {
+                while !new_worker_cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                    std::thread::sleep(OPEN_WATCH_POLL);
+                }
+            })
+            .expect("test worker");
+        record_stderr_drain(
+            &fresh,
+            StderrDrain {
+                cancel: Arc::clone(&new_cancel),
+                worker: Some(new_worker),
+            },
+        );
+        {
+            let registry = lock_stderr_drains(&fresh);
+            assert!(
+                !registry.closed && registry.workers.len() == 1,
+                "the fresh generation stays open and owns the new handoff"
+            );
+        }
+        cancel_and_join_stderr_drains(&fresh);
+        new_cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+
+        // Step 6 — the capacity half of the same transition (the
+        // reservation model, round-9 review P2): outstanding open-capacity
+        // reservations are generation state, so Stop's rotation retires
+        // them wholesale — the fresh registry starts at load 0 and the gate
+        // admits again immediately, while a late old-generation handoff
+        // release is a fenced no-op that must not touch the fresh
+        // generation's accounting. Driven through the real release path
+        // (`release_os_grant`), not the raw mem::replace simulation above.
+        let dir = tempfile::Builder::new()
+            .prefix("pinvou3-cu-stop-reserve-")
+            .tempdir()
+            .expect("temp session dir");
+        let mut backend = idle_backend(dir.path(), &dir.path().join("auth"), false);
+        for _ in 0..MAX_OPEN_CHILDREN {
+            backend
+                .ensure_open_capacity()
+                .expect("each admission below the cap must pass");
+        }
+        let old_generation = Arc::clone(&backend.stderr_drains);
+        {
+            let registry = lock_stderr_drains(&backend.stderr_drains);
+            assert_eq!(
+                registry.load, MAX_OPEN_CHILDREN,
+                "each admission holds exactly one reservation before Stop"
+            );
+        }
+        backend.release_os_grant().expect("the Stop release");
+        {
+            let registry = lock_stderr_drains(&backend.stderr_drains);
+            assert!(
+                !registry.closed && registry.load == 0,
+                "the rotated-in generation starts open and unloaded"
+            );
+        }
+        backend
+            .ensure_open_capacity()
+            .expect("the fresh generation admits immediately after Stop");
+        {
+            let registry = lock_stderr_drains(&backend.stderr_drains);
+            assert_eq!(
+                registry.load, 1,
+                "the post-Stop admission holds its reservation on the fresh generation"
+            );
+        }
+        // A late old-generation handoff release lands fenced: a no-op that
+        // leaves both the retired generation's stale load and the fresh
+        // generation's accounting untouched.
+        release_stderr_drain_slot(&old_generation);
+        {
+            let registry = lock_stderr_drains(&old_generation);
+            assert!(
+                registry.closed && registry.load == MAX_OPEN_CHILDREN,
+                "the retired generation keeps its stale load fenced off"
+            );
+        }
+        {
+            let registry = lock_stderr_drains(&backend.stderr_drains);
+            assert_eq!(
+                registry.load, 1,
+                "the fenced late release must not touch the fresh generation"
+            );
+        }
+        cancel_and_join_stderr_drains(&backend.stderr_drains);
+    }
+
+    #[test]
+    fn write_xauthority_with_fallback_moves_the_cookie_home_when_the_relocated_store_fails_later() {
+        // Round-7 review P2: the relocated store can fail AFTER the
+        // creation-time probe succeeded (runtime tmpfs fills up, quota); a
+        // later write must fall back to the private session file and flip
+        // the authority state, not fail the display.
+        let session = tempfile::Builder::new()
+            .prefix("vd-auth-fallback-session-")
+            .tempdir()
+            .expect("session tempdir");
+        let runtime = tempfile::Builder::new()
+            .prefix("vd-auth-fallback-runtime-")
+            .tempdir()
+            .expect("runtime tempdir");
+        let relocated = runtime.path().join("vd-cookie-fixture");
+        let entry_a = b"entry-a".to_vec();
+        let entry_b = b"entry-b".to_vec();
+
+        // Creation-time probe equivalent: the relocated write succeeds.
+        let (path, still_relocated) =
+            write_xauthority_with_fallback(&relocated, true, session.path(), &entry_a)
+                .expect("the preferred write succeeds while the store is healthy");
+        assert_eq!(path, relocated);
+        assert!(still_relocated);
+        assert_eq!(std::fs::read(&relocated).expect("relocated bytes"), entry_a);
+
+        // The store goes unhealthy later (read-only runtime dir: the atomic
+        // write's temp file cannot be created there).
+        let mut permissions = std::fs::metadata(runtime.path()).unwrap().permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o500);
+        std::fs::set_permissions(runtime.path(), permissions).expect("read-only runtime dir");
+
+        let (path, still_relocated) =
+            write_xauthority_with_fallback(&relocated, true, session.path(), &entry_b)
+                .expect("the session fallback keeps the display alive");
+        let in_dir = session.path().join(AUTHORITY_FILE_NAME);
+        assert_eq!(path, in_dir, "the final authority path is the session file");
+        assert!(!still_relocated, "the relocation flag flips with the home");
+        assert_eq!(
+            std::fs::read(&in_dir).expect("session bytes"),
+            entry_b,
+            "the session file carries the newest entry"
+        );
+        // The server already loaded its entry from the relocated file; that
+        // file is left as-is (never truncated by the fallback).
+        assert_eq!(std::fs::read(&relocated).expect("relocated bytes"), entry_a);
+
+        // Restore the mode so the tempdir cleanup can remove the dir.
+        let mut permissions = std::fs::metadata(runtime.path()).unwrap().permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o700);
+        std::fs::set_permissions(runtime.path(), permissions).expect("restore runtime dir");
+    }
+
+    #[test]
+    fn write_xauthority_with_fallback_stays_put_while_the_preferred_store_is_healthy() {
+        let session = tempfile::Builder::new()
+            .prefix("vd-auth-stay-session-")
+            .tempdir()
+            .expect("session tempdir");
+        let runtime = tempfile::Builder::new()
+            .prefix("vd-auth-stay-runtime-")
+            .tempdir()
+            .expect("runtime tempdir");
+        let relocated = runtime.path().join("vd-cookie-fixture");
+        let entry = b"entry".to_vec();
+        let (path, still_relocated) =
+            write_xauthority_with_fallback(&relocated, true, session.path(), &entry)
+                .expect("healthy store keeps the relocation");
+        assert_eq!(path, relocated);
+        assert!(still_relocated);
+        assert!(
+            !session.path().join(AUTHORITY_FILE_NAME).exists(),
+            "no session copy is written while the preferred store works"
+        );
+    }
+
+    #[test]
+    fn write_xauthority_with_fallback_stays_fatal_when_nothing_is_relocated() {
+        // Round-7 review P2, control: the fallback exists only for the
+        // optional relocation — an in-session write failure must stay fatal.
+        let session = tempfile::Builder::new()
+            .prefix("vd-auth-fatal-session-")
+            .tempdir()
+            .expect("session tempdir");
+        let in_dir = session.path().join(AUTHORITY_FILE_NAME);
+        let entry = b"entry".to_vec();
+        let mut permissions = std::fs::metadata(session.path()).unwrap().permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o500);
+        std::fs::set_permissions(session.path(), permissions).expect("read-only session dir");
+        let outcome = write_xauthority_with_fallback(&in_dir, false, session.path(), &entry);
+        let mut permissions = std::fs::metadata(session.path()).unwrap().permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o700);
+        std::fs::set_permissions(session.path(), permissions).expect("restore session dir");
+        assert!(
+            outcome.is_err(),
+            "an in-session failure without relocation stays fatal"
+        );
     }
 }
