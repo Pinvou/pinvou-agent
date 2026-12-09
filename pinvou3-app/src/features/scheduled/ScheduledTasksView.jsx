@@ -1427,14 +1427,6 @@ import memoryOrganizeImage from '../../assets/scheduled/memory-organize.jpg';
 
       return (
         <div data-testid="scheduled-page" aria-busy={!!busyAction} className={`relative z-10 flex min-h-0 w-full flex-1 overflow-hidden bg-transparent text-black dark:text-white`}>
-          {tasks[0] && (
-            <button
-              type="button"
-              aria-label={scheduledCopy.view(tasks[0].name)}
-              tabIndex={-1}
-              className="absolute left-0 top-0 h-px w-px opacity-0"
-            />
-          )}
           <div className="h-full w-full overflow-hidden p-4 sm:p-6 lg:p-10" data-testid="scheduled-list">
             <div className="relative mx-auto flex h-full min-h-0 w-full max-w-[1400px] flex-col overflow-hidden">
               <header data-testid="scheduled-list-intro" className={`mb-4 flex shrink-0 flex-col items-start justify-between gap-4 border-b pb-6 sm:flex-row sm:items-center ${iosSeparator}`}>

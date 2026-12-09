@@ -758,7 +758,8 @@ pub fn finish_turn_by_event(
 /// 未提交认领的 timing 收口:按发送方预约的 epoch 精确取条目。
 ///
 /// `claim_unsubmitted_terminal_for_epoch` 已按 epoch 原子认领生命周期;timing
-/// 侧的条目在登记后由发送方绑定同一 epoch(`bind_turn_epoch`),这里按 epoch
+/// 侧的条目在**登记时同一把锁内**就带上了发送方预约的 epoch
+/// (`start_turn_registered`,`bind_turn_epoch` 仅存测试调用),这里按 epoch
 /// 命中即只收那一轮。epoch 没有对应条目(认领早于登记)时**不摘任何条目**
 /// (2026-11-26 review 指控 3 二轮 + round-4 m-22/F1 修订):未绑定的队尾
 /// 可能属于从不绑 epoch 的定时通道,摘走会把定时轮条目写成 `send_error`,
@@ -3523,6 +3524,34 @@ mod tests {
         assert_eq!(done.len(), 2);
         assert_eq!(done[1].turn_id, unbound);
         assert_eq!(done[1].status.as_deref(), Some("Completed"));
+
+        // 判别形状(round-6):显式身份未命中 + **完全未绑定**的队尾(无提交
+        // 令牌、无 epoch)。旧契约的「未命中即摘 queue.len()-1 队尾」回退臂
+        // 恰好只在这种形状下认领——上面两段在旧代码下也全绿(已识别队尾旧
+        // 代码本就放过),这一段才钉住真正的行为变更:未命中的 epoch 认领必须
+        // 连完全未绑定的队尾一起放过,把收口留给真实终态路径。
+        let bare = start_turn(sid);
+        finish_turn_by_epoch(sid, 9, "send_error", None);
+        assert!(
+            has_active_turn(sid),
+            "an epoch miss must not claim a fully unbound tail entry (the pre-registration bind fallback did)"
+        );
+        let timeline = read_timeline(sid).unwrap();
+        let done: Vec<_> = timeline
+            .iter()
+            .filter(|e| e.event == "assistant_done")
+            .collect();
+        assert_eq!(done.len(), 2, "the miss writes no terminal anywhere");
+        // 裸条目自己的按 id 收口仍然完整。
+        finish_turn_by_id(sid, &bare, "send_error", None);
+        assert!(!has_active_turn(sid));
+        let timeline = read_timeline(sid).unwrap();
+        let done: Vec<_> = timeline
+            .iter()
+            .filter(|e| e.event == "assistant_done")
+            .collect();
+        assert_eq!(done.len(), 3);
+        assert_eq!(done[2].turn_id, bare);
 
         clear_session(sid);
         let _ = std::fs::remove_dir_all(tmp);
