@@ -1304,6 +1304,30 @@ impl UserPrefs {
                 "[pinvou3-app] invalid model_rate_limit_retry in settings.json; using bounded defaults for this field"
             );
         }
+        // Same posture for the typed default-model reference: a malformed or
+        // foreign-source tagged value (closed build's ACCOUNT_PLATFORM arm, a
+        // truncated write) would otherwise fail the whole UserPrefs parse and
+        // the next transaction would persist the default snapshot — the
+        // durable wipe this module hardened `model_rate_limit_retry` against.
+        // The field is Option with a container-level serde(default), so
+        // dropping the key degrades to "no typed default" (the same outcome
+        // the migration stamps for an unresolvable legacy id). Session
+        // sidecars already decode unknown sources leniently; this closes the
+        // settings.json side of the same hazard.
+        if let Some(advanced) = value
+            .get_mut("advanced")
+            .and_then(|advanced| advanced.as_object_mut())
+        {
+            let invalid_ref = advanced.get("default_model_ref").is_some_and(|reference| {
+                serde_json::from_value::<ModelSelectionRef>(reference.clone()).is_err()
+            });
+            if invalid_ref {
+                advanced.remove("default_model_ref");
+                eprintln!(
+                    "[pinvou3-app] invalid default_model_ref in settings.json; dropping the typed default for this field"
+                );
+            }
+        }
         let has_language = value
             .as_object()
             .is_some_and(|settings| settings.contains_key("language"));
@@ -5354,6 +5378,67 @@ mod tests {
                 parsed.prefs.model_rate_limit_retry.max_attempts,
                 expected_attempts
             );
+        }
+    }
+
+    /// settings.json 的 typed default 引用走同一 file-only 兼容口径(round-8
+    /// 审):闭源 ACCOUNT_PLATFORM 标签、缺 saved_model_id 的残缺 tag、错误
+    /// 类型都只丢该字段并回落「无 typed default」,绝不因整份 UserPrefs 解析
+    /// 失败而在下一次事务里把默认快照写回(持久化清空全部偏好)。直接解码
+    /// 仍保持严格。
+    #[test]
+    fn invalid_default_model_ref_is_dropped_without_wiping_prefs() {
+        let make_doc = |reference: serde_json::Value| -> serde_json::Value {
+            let mut doc = serde_json::to_value(UserPrefs::default()).unwrap();
+            doc["theme"] = serde_json::json!("liquid-dark");
+            doc["language"] = serde_json::json!("ja");
+            doc["advanced"]["default_model_ref"] = reference;
+            doc
+        };
+        let bad_shapes = [
+            serde_json::json!({"source": "ACCOUNT_PLATFORM", "account_model_id": "am-1"}),
+            serde_json::json!({"source": "LOCAL_CONFIG"}),
+            serde_json::json!({"source": "LOCAL_CONFIG", "saved_model_id": 7}),
+            serde_json::json!({"source": 3, "saved_model_id": "m-1"}),
+            serde_json::json!(42),
+            serde_json::json!([{"source": "LOCAL_CONFIG", "saved_model_id": "m-1"}]),
+        ];
+        for bad in bad_shapes {
+            let doc = make_doc(bad);
+            // File-only fallback must never become a lenient Deserialize impl.
+            assert!(serde_json::from_value::<UserPrefs>(doc.clone()).is_err());
+            let raw = serde_json::to_string(&doc).unwrap();
+            let parsed = UserPrefs::parse_settings_with_state(Some(&raw), Some("en-US"));
+            assert!(parsed.allow_normalization_persist);
+            assert_eq!(parsed.prefs.theme, Theme::LiquidDark);
+            assert_eq!(parsed.prefs.language, Language::Ja);
+            assert!(
+                parsed.prefs.advanced.default_model_ref.is_none(),
+                "invalid shape must degrade to no typed default: {raw}"
+            );
+        }
+        // Positive controls: current tagged shape and the legacy bare id both
+        // keep the reference (and the rest of the document with it).
+        for (reference, expected_id) in [
+            (
+                serde_json::json!({"source": "LOCAL_CONFIG", "saved_model_id": "m-1"}),
+                "m-1",
+            ),
+            (serde_json::json!("m-legacy"), "m-legacy"),
+        ] {
+            let doc = make_doc(reference);
+            let raw = serde_json::to_string(&doc).unwrap();
+            let parsed = UserPrefs::parse_settings_with_state(Some(&raw), Some("en-US"));
+            assert_eq!(
+                parsed
+                    .prefs
+                    .advanced
+                    .default_model_ref
+                    .as_ref()
+                    .map(|reference| reference.runtime_saved_model_id().to_string()),
+                Some(expected_id.to_string()),
+            );
+            assert!(parsed.allow_normalization_persist);
         }
     }
 

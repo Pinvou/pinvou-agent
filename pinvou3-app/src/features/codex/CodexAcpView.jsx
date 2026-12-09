@@ -1066,6 +1066,10 @@ export function CodexAcpView({
   // mode 由后端 get_mode_state 驱动（code 会话首次默认 Plan），不写死初值。
   const [nativeControls, setNativeControls] = useState({
     modelId: null,
+    // modelRef 保持恒 null:refreshNativeControls 不产出它(开树没有闭源侧
+    // 的引用 getter),resolveNativeModelRef 的 controls 臂因此休眠,活动会
+    // 话的 chip 引用回落 sessionModelId 的 legacyRef(round-6 M-1 修复)。
+    // 留字段位仅为保持解析器臂形与闭源对齐,若未来补真实 getter 再启用。
     modelRef: null,
     mountedId: null,
     mode: CODE_MODE_FALLBACK,

@@ -179,3 +179,23 @@ console.log('web bridge PR #940 review fixes passed');
   assert.match(slice, /if \(String\(error && error\.message \|\| error\)\.includes\('model_selection_unavailable'\)\) \{\n\s*state\.effectiveModelConfig = null;\n\s*notify\(\);\n\s*\}\n\s*return false;/,
     'the unavailable branch clears and notifies; all other failures keep the snapshot untouched');
 }
+
+// ── round-8 follow-ups:steered 气泡不入 ui_turn_index;桌面权威刷新让位新本地锚点 ──
+{
+  const chatSource = fs.readFileSync(
+    path.join(root, 'src', 'platform', 'tauri', 'bridge', 'chat.js'), 'utf8');
+  const counterSlice = functionSlice(sharedHelpersSource, 'function visibleUserTurnIndex() {');
+  assert.match(counterSlice, /!item\.steeredMidTurn/,
+    'the shared ui_turn_index counter must exclude steered injection bubbles (the projection excludes them, counting them silently degrades exact pairing)');
+  const anchorCount = chatSource.match(
+    /ui_turn_index: Math\.max\(0, state\.chatItems\.filter\(function \(item\) \{ return item && item\.type === "user" && !item\.steeredMidTurn; \}\)\.length - 1\)/);
+  assert.ok(anchorCount,
+    'the local send anchor must count only non-steered user bubbles');
+  const refreshSlice = functionSlice(tauriChatEventsSource, 'function refreshAuthoritativeTurnTimeline(sessionId) {');
+  assert.match(refreshSlice, /const readStartedAt = Date\.now\(\);/,
+    'the authoritative refresh must stamp its read start');
+  assert.match(refreshSlice, /freshLocalStart/,
+    'a local user_start newer than the read must defer the wholesale replace (native lane epoch discipline)');
+  assert.match(refreshSlice, /if \(freshLocalStart\) return;/,
+    'the fresh-local gate must sit before the commit');
+}

@@ -1984,6 +1984,10 @@ function timeStr() { return pinvouSharedweb().timeStr(); }
   // session 在首次有实质内容(发消息 / 加卡牌,见 ensureSession)时才物化——这样会话列表里
   // 永远不会堆积没用过的空「新对话」(ChatGPT/Claude 式 lazy session)。
   function enterDraft() {
+    // 新草稿从关闭状态开始:模型 chip 同步复位(与 tauri sessions.js
+    // enterDraft 的同步清空对齐;此前 web 只靠 ChatView 异步
+    // loadSessionModel(null) 往返复位,期间 chip 短暂显示上一会话绑定)。
+    state.currentSessionModelId = null;
     state.chatItems.forEach(function (item) {
       if (item && item.clientMessageId) {
         const submission = firstTurnSubmissions[item.clientMessageId];

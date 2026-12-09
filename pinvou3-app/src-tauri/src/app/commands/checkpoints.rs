@@ -739,6 +739,44 @@ pub async fn undo_last_rewind(
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    /// 保留敏感文件的披露在 app 两侧都是 count-only(与 CLI 侧
+    /// preserved_secrets_note 同理,CodeQL cleartext-logging):rewind 与
+    /// undo 两个调用点各恰好一次,且格式串只嵌数量、不嵌路径。CLI 侧已有
+    /// 同形针(code.rs 6418+),这里补 app 侧——回归成逐路径打印必须红。
+    #[test]
+    fn preserved_secrets_disclosures_are_count_only_and_on_both_paths() {
+        let source = include_str!("checkpoints.rs");
+        // concat! 拆词防 include_str 自匹配(CLI 侧同款手法)。
+        let rewind_text = concat!("本次回退保留了 {} 个被排除的敏感", "文件");
+        let undo_text = concat!("本次反悔保留了 {} 个被排除的敏感", "文件");
+        // 两个调用点各恰好一次:恢复(rewind)与撤销(undo)。
+        assert_eq!(
+            source.matches(rewind_text).count(),
+            1,
+            "rewind disclosure must stay a single count-only site"
+        );
+        assert_eq!(
+            source.matches(undo_text).count(),
+            1,
+            "undo disclosure must stay a single count-only site"
+        );
+        // count-only:全文件恰好两处插值 len()(两条路径各一),回归成逐路径
+        // 打印或整清单插值必然改变计数。
+        assert_eq!(
+            source
+                .matches(concat!("preserved_secrets", ".len()"))
+                .count(),
+            2,
+            "exactly the two disclosure sites may interpolate the count"
+        );
+        assert!(
+            !source.contains(concat!("preserved_secrets", ":?"))
+                && !source.contains(concat!("{preserved_", "secrets}")),
+            "path-level or whole-list logging must not return"
+        );
+    }
+
     // Message came from the commands prelude while save_session_messages was
     // alive; the prelude re-export died with it, so the test helpers import
     // it directly.

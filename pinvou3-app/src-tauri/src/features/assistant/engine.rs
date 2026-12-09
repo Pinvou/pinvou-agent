@@ -1326,6 +1326,9 @@ impl TurnLifecycle {
 
     /// 原子认领一个尚未提交给 Engine 的 reservation，并在终态发出期间关闭
     /// admission 闸门，避免上一轮迟到的 `chat:done` 清掉新一轮 busy 状态。
+    /// 生产路径一律走 `_for_epoch`(显式身份);本无 epoch 变体只剩测试调用
+    /// (round-8 审:恢复丢失的 `#[cfg(test)]`,不把测试面编译进生产)。
+    #[cfg(test)]
     pub(crate) fn claim_unsubmitted_terminal(&self) -> bool {
         self.claim_unsubmitted_terminal_impl(None)
     }

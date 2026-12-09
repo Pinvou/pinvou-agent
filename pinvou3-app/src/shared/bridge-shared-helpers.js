@@ -5817,7 +5817,10 @@
 
   // web+tauriChatEvents 共享（FE14 wave 5：chat 事件 lane 的 DI 对）
   function visibleUserTurnIndex() {
-    const count = state.chatItems.filter(function (item) { return item && item.type === "user"; }).length;
+    // 排除 steered 注入气泡(type user 但 steeredMidTurn=true):投影的
+    // userTurns 不含它们,计入会使其后发送的 ui_turn_index 越过投影下标,
+    // indexedTurnIndex 精确配对静默降级为队尾池。
+    const count = state.chatItems.filter(function (item) { return item && item.type === "user" && !item.steeredMidTurn; }).length;
     return Math.max(0, count - 1);
   }
 

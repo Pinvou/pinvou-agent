@@ -183,6 +183,11 @@ function pinvouSharedtauriChatEvents() {
     // 权威时间线，避免明明已完成却漏掉状态徽标与耗时。读取失败时保留本地投影。
     function refreshAuthoritativeTurnTimeline(sessionId) {
       if (!sessionId) return Promise.resolve(false);
+      // 读取发起时刻:排队续发的本地 user_start 在读盘期间追加(chat 发送
+      // 先本地登记再等 IPC),其时间戳晚于本时刻且不在快照里 → 提交前让位,
+      // 避免整表替换吞掉新开轮的本地锚点直到该轮 done(round-8 审:对齐
+      // 原生 lane 的 epoch 纪律)。
+      const readStartedAt = Date.now();
       return invoke("get_session_timeline", { sessionId })
         .then(function (authoritative) {
           if (!Array.isArray(authoritative) || authoritative.length === 0) return false;
@@ -191,6 +196,16 @@ function pinvouSharedtauriChatEvents() {
             // 不允许一次短暂的旧磁盘快照把刚收到的本地终态倒退回“执行中”。
             // 正常后端已保证先落盘再发事件；这层同时保护旧版本和异常 I/O 时序。
             if (authoritativeTimelineMissesKnownCompletion(state.turnTimeline, authoritative)) return;
+            const authoritativeStarts = Object.create(null);
+            (Array.isArray(authoritative) ? authoritative : []).forEach(function (event) {
+              if (event && event.turn_id && event.event === "user_start") authoritativeStarts[event.turn_id] = true;
+            });
+            const freshLocalStart = (state.turnTimeline || []).some(function (event) {
+              return event && event.event === "user_start" && event.turn_id &&
+                !authoritativeStarts[event.turn_id] &&
+                Number(event.timestamp || 0) > readStartedAt;
+            });
+            if (freshLocalStart) return;
             const localLatest = latestTimelineCompletion(state.turnTimeline);
             const authoritativeLatest = latestTimelineCompletion(authoritative);
             // timing sidecar 是 best-effort；若权威快照明显旧于刚收到的本地终态，

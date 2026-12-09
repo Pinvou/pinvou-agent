@@ -331,7 +331,10 @@ function timeStr() { return pinvouSharedtauriChat().timeStr(); }
         state.turnTimeline = [...timeline, {
           event: "user_start", turn_id: localTurnId, timestamp: submittedAt,
           ts: new Date(submittedAt).toISOString(),
-          ui_turn_index: Math.max(0, state.chatItems.filter(function (item) { return item && item.type === "user"; }).length - 1),
+          // 只数非 steered 的 user 气泡:steered 注入(type user 但
+          // steeredMidTurn=true)不进投影的 userTurns,计入会让其后每次发送
+          // 的 ui_turn_index 超出投影下标,精确配对静默降级为队尾池。
+          ui_turn_index: Math.max(0, state.chatItems.filter(function (item) { return item && item.type === "user" && !item.steeredMidTurn; }).length - 1),
         }];
         state.activeTurnTimelineId = localTurnId;
       }

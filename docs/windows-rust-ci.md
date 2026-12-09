@@ -209,6 +209,7 @@ order:
     - `features::system_tray::`
     - `aborted_install_future_reclaims_orphans_but_success_disarm_preserves_them`
     - `platform::os::windows::`
+    - `platform::os::windows::windows_open::tests::`(模块级过滤器的补强:整删 windows_open 测试时,兄弟模块测试会让模块级过滤器仍然匹配,专属过滤器保证该组测试自己被点名执行)
     - `windows_attachment_runtime_stays_security_gated`
 
 16. (`regression`) `pinvou-cli Windows-gated unit tests`: the `pinvou-cli`

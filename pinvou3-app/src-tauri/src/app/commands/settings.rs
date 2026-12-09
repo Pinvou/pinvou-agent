@@ -1947,6 +1947,10 @@ fn apply_general_settings_patch(current: &mut UserPrefs, patch: GeneralSettingsP
         advanced.default_model_ref = current.advanced.default_model_ref.clone();
         advanced.default_model_selection_revision =
             current.advanced.default_model_selection_revision.clone();
+        // 上下文选择回执同区保护(round-8 审):回执由 record_explicit_model_context_selection
+        // 在真实保存路径写入,普通设置补丁(主题/语言等,advanced 快照可能早于
+        // 回执)不得整块抹掉——首个移植过来的能力探测消费方会读到空 map。
+        advanced.model_store_context_repairs = current.advanced.model_store_context_repairs.clone();
         current.advanced = advanced;
     }
 }
@@ -3086,6 +3090,11 @@ mod tests {
         current.migrate_models();
         current.search.provider = SearchProvider::Metaso;
         current.pet.enabled = true;
+        // 上下文选择回执:普通设置补丁不得抹掉(round-8 审)。
+        current
+            .advanced
+            .model_store_context_repairs
+            .insert("m-1".to_string(), "context_window_tokens=32768".to_string());
         let saved_models = current.advanced.saved_models.clone();
         let active_model_id = current.advanced.active_model_id.clone();
 
@@ -3104,6 +3113,11 @@ mod tests {
         assert!(current.pet.enabled);
         assert_eq!(current.advanced.saved_models, saved_models);
         assert_eq!(current.advanced.active_model_id, active_model_id);
+        assert_eq!(
+            current.advanced.model_store_context_repairs.get("m-1"),
+            Some(&"context_window_tokens=32768".to_string()),
+            "普通设置补丁不得抹掉上下文选择回执"
+        );
     }
 
     #[test]
