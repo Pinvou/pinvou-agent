@@ -114,6 +114,25 @@ class ValidateCommitTextTests(unittest.TestCase):
         self.assertIn("description must contain a letter", errors[0])
 
 
+class ValidateFileTests(unittest.TestCase):
+    def test_raw_byte_message_file_is_named_as_error(self) -> None:
+        """Round-8 review minor: the raw-byte path in validate_file (a
+        MERGE_MSG produced from a raw-byte commit is producible via a merge)
+        had no coverage — a regression back to a bare UnicodeDecodeError
+        traceback on the hook path would have slipped silently. A message
+        file with an invalid UTF-8 byte must fail as a NAMED validation
+        error carrying the file path, not crash."""
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory, "COMMIT_EDITMSG")
+            path.write_bytes(b"feat: raw byte \xff subject\n")
+
+            errors = validate_commit_msg.validate_file(path)
+
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn(str(path), errors[0])
+        self.assertIn("unreadable commit message file", errors[0])
+
+
 class ValidateCommitRangeTests(unittest.TestCase):
     def setUp(self) -> None:
         # These tests mock `git` and run against FAKE object ids — inside a
@@ -158,7 +177,7 @@ class ValidateCommitRangeTests(unittest.TestCase):
             patch.object(validate_commit_msg, "git") as git_mock,
         ):
             git_mock.return_value = self.commit_record(
-                "0123456789abcdef",
+                "0123456789abcdef0123456789abcdef01234567",
                 "parent-one parent-two",
                 "Test User",
                 "test@example.com",
@@ -183,7 +202,7 @@ class ValidateCommitRangeTests(unittest.TestCase):
             patch.object(validate_commit_msg, "git") as git_mock,
         ):
             git_mock.return_value = self.commit_record(
-                "0123456789abcdef",
+                "0123456789abcdef0123456789abcdef01234567",
                 "parent",
                 "Test User",
                 "test@example.com",
@@ -212,7 +231,7 @@ class ValidateCommitRangeTests(unittest.TestCase):
             patch.object(validate_commit_msg, "git") as git_mock,
         ):
             git_mock.return_value = self.commit_record(
-                "0123456789abcdef",
+                "0123456789abcdef0123456789abcdef01234567",
                 "parent",
                 "Test User",
                 "test@example.com",
@@ -249,7 +268,7 @@ class ValidateCommitRangeTests(unittest.TestCase):
             patch.object(validate_commit_msg, "git") as git_mock,
         ):
             git_mock.return_value = self.commit_record(
-                "0123456789abcdef",
+                "0123456789abcdef0123456789abcdef01234567",
                 "parent",
                 "Test User",
                 "test@example.com",
@@ -282,7 +301,7 @@ class ValidateCommitRangeTests(unittest.TestCase):
             patch.object(validate_commit_msg, "git") as git_mock,
         ):
             git_mock.return_value = self.commit_record(
-                "0123456789abcdef",
+                "0123456789abcdef0123456789abcdef01234567",
                 "parent",
                 "Test User",
                 "test@example.com",
@@ -313,7 +332,7 @@ class ValidateCommitRangeTests(unittest.TestCase):
             patch.object(validate_commit_msg, "git") as git_mock,
         ):
             git_mock.return_value = self.commit_record(
-                "0123456789abcdef",
+                "0123456789abcdef0123456789abcdef01234567",
                 "parent",
                 "Test User",
                 "test@example.com",
@@ -342,7 +361,7 @@ class ValidateCommitRangeTests(unittest.TestCase):
             "\n"
             "not-a-type: separator in body\x1eembedded\n\ntrailer section\n"
         )
-        batch = self.cat_file_batch_stream([("0123456789abcdef", raw_object)])
+        batch = self.cat_file_batch_stream([("0123456789abcdef0123456789abcdef01234567", raw_object)])
         with (
             patch.object(
                 validate_commit_msg, "git_commit_exists", side_effect=[True, True]
@@ -358,17 +377,81 @@ class ValidateCommitRangeTests(unittest.TestCase):
         ):
             git_mock.side_effect = [
                 # batched stream: the embedded \x1e splits the record
-                "\0".join(("0123456789abcdef", "", "Test User", "test@example.com",
+                "\0".join(("0123456789abcdef0123456789abcdef01234567", "", "Test User", "test@example.com",
                             "not-a-type: separator in body"))
                 + "\x1eembedded\n\ntrailer section\n\x1e",
                 # structural fallback commit list
-                "0123456789abcdef\n",
+                "0123456789abcdef0123456789abcdef01234567\n",
             ]
             errors = validate_commit_msg.validate_range("base", "head")
         # 同一批提交仍被校验：坏主题按标准多行格式点名（前缀带提交短哈希）。
         self.assertEqual(len(errors), 4, errors)
         self.assertTrue(errors[0].startswith("0123456789ab "), errors[0])
         self.assertIn("not-a-type", errors[0])
+
+    def test_nul_fabricated_tail_record_falls_back_to_structural_reads(self) -> None:
+        """Round-8 review minor: a message tail carrying >=4 NUL bytes makes
+        split("\\x00", 4) yield exactly 5 well-shaped fields, so the batched
+        parser would trust a record fabricated from prose — whose attacker-
+        chosen parent field even buys the merge skip — and never reach the
+        structural fallback that validates the FULL subject. The lead field
+        must look like a full git object id; a non-hex hash must send the
+        whole stream to the structural reader, where the overlong subject is
+        still rejected."""
+        long_subject = "feat: " + "z" * 60
+        raw_object = (
+            "tree 0000000000000000000000000000000000000000\n"
+            "author Test User <test@example.com> 0 +0000\n"
+            "committer Test User <test@example.com> 0 +0000\n"
+            "\n"
+            f"{long_subject}\n"
+        )
+        batch = self.cat_file_batch_stream(
+            [("0123456789abcdef0123456789abcdef01234567", raw_object)]
+        )
+        with (
+            patch.object(
+                validate_commit_msg, "git_commit_exists", side_effect=[True, True]
+            ),
+            patch.object(validate_commit_msg, "git") as git_mock,
+            patch.object(
+                validate_commit_msg.subprocess,
+                "run",
+                return_value=subprocess.CompletedProcess(
+                    args=("git", "cat-file", "--batch"), returncode=0, stdout=batch
+                ),
+            ),
+        ):
+            git_mock.side_effect = [
+                # batched stream: the final tail piece splits into exactly 5
+                # fields, but its lead field is prose, not a git object id —
+                # and its fabricated parents claim a merge.
+                self.commit_record(
+                    "0123456789abcdef0123456789abcdef01234567",
+                    "parent",
+                    "Test User",
+                    "test@example.com",
+                    "feat: a legitimate short subject",
+                )
+                + "\0".join(
+                    (
+                        "not-a-git-object-id",
+                        "parent-one parent-two",
+                        "Test User",
+                        "test@example.com",
+                        long_subject,
+                    )
+                )
+                + "\x1e",
+                # structural fallback commit list
+                "0123456789abcdef0123456789abcdef01234567\n",
+            ]
+            errors = validate_commit_msg.validate_range("base", "head")
+        # The fabricated record must not be trusted: the structural fallback
+        # re-reads the real object and the overlong subject is still named.
+        self.assertTrue(
+            any("50 characters or fewer" in error for error in errors), errors
+        )
 
     @staticmethod
     def _plumb_history(repo: Path, subjects: list[bytes]) -> list[str]:
@@ -486,7 +569,7 @@ class ValidateCommitRangeTests(unittest.TestCase):
             patch.object(validate_commit_msg, "git") as git_mock,
         ):
             git_mock.return_value = self.commit_record(
-                "fedcba9876543210",
+                "fedcba9876543210fedcba9876543210fedcba98",
                 "parent",
                 "Test User",
                 "test@example.com",
@@ -523,7 +606,7 @@ class ValidateCommitRangeTests(unittest.TestCase):
             patch.object(validate_commit_msg, "git") as git_mock,
         ):
             git_mock.return_value = self.commit_record(
-                "fedcba9876543210",
+                "fedcba9876543210fedcba9876543210fedcba98",
                 "parent",
                 "dependabot[bot]",
                 "attacker@example.com",
@@ -556,7 +639,7 @@ class ValidateCommitRangeTests(unittest.TestCase):
             patch.object(validate_commit_msg, "git") as git_mock,
         ):
             git_mock.return_value = self.commit_record(
-                "0123456789abcdef",
+                "0123456789abcdef0123456789abcdef01234567",
                 "",  # grafted away at the shallow boundary
                 "GitHub",
                 "noreply@github.com",
@@ -566,7 +649,7 @@ class ValidateCommitRangeTests(unittest.TestCase):
             self.assertEqual(
                 validate_commit_msg.validate_range("missing-base", "head"), []
             )
-        raw_parents.assert_called_once_with("0123456789abcdef")
+        raw_parents.assert_called_once_with("0123456789abcdef0123456789abcdef01234567")
 
     def test_shallow_boundary_non_merge_still_validated(self) -> None:
         # The raw-object check must not become a blanket exemption: a
@@ -585,7 +668,7 @@ class ValidateCommitRangeTests(unittest.TestCase):
             patch.object(validate_commit_msg, "git") as git_mock,
         ):
             git_mock.return_value = self.commit_record(
-                "fedcba9876543210",
+                "fedcba9876543210fedcba9876543210fedcba98",
                 "parent",
                 "Test User",
                 "test@example.com",
@@ -617,7 +700,7 @@ class ValidateCommitRangeTests(unittest.TestCase):
             patch.object(validate_commit_msg, "git") as git_mock,
         ):
             git_mock.return_value = self.commit_record(
-                "a1b2c3d4e5f6a7b8",
+                "a1b2c3d4e5f6a7b8a1b2c3d4e5f6a7b8a1b2c3d4",
                 "parent",
                 "Test User",
                 "test@example.com",

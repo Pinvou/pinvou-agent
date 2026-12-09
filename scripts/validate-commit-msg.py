@@ -32,6 +32,8 @@ SUBJECT_RE = re.compile(
 )
 
 GITHUB_PR_SUFFIX_RE = re.compile(r" \(#\d+\)$")
+# Full git object id as %H emits it: lowercase hex, SHA-1 (40) or SHA-256 (64).
+GIT_OBJECT_ID_RE = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 PROHIBITED_DESCRIPTIONS = {
     "update",
     "fix bug",
@@ -196,14 +198,19 @@ def _batch_records(commit_log: str) -> list[tuple[str, str, str, str, str]] | No
     """Split the batched log stream into record tuples, or None when any
     record is malformed. A message embedding the \x1e record separator
     splits its own record (r2 review minor: the batched stream then raised a
-    bare RuntimeError instead of reporting the message fault)."""
+    bare RuntimeError instead of reporting the message fault). The lead
+    field must look like the full object id %H emitted: a message tail with
+    >=4 NUL bytes would otherwise split into exactly 5 fields and be
+    trusted as a fabricated record — skipping the structural fallback whose
+    size-exact re-read validates the FULL subject (round-8 review; current
+    git refuses NUL-carrying objects, older gits did not)."""
     records: list[tuple[str, str, str, str, str]] = []
     for record in commit_log.split("\x1e"):
         record = record.strip("\r\n")
         if not record:
             continue
         fields = record.split("\x00", 4)
-        if len(fields) != 5:
+        if len(fields) != 5 or GIT_OBJECT_ID_RE.fullmatch(fields[0]) is None:
             return None
         records.append((fields[0], fields[1], fields[2], fields[3], fields[4]))
     return records
