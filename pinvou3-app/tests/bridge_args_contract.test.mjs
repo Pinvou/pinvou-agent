@@ -80,13 +80,45 @@ function scanBalanced(source, openIndex) {
   return { end: -1 };
 }
 
+// Strip JS line/block comments while leaving string contents intact, so an
+// apostrophe inside a call-site comment (`/* user's id */) can neither open
+// nor close a quote during payload parsing below.
+function stripJsComments(text) {
+  let out = '';
+  let quote = null;
+  for (let i = 0; i < text.length; i += 1) {
+    const char = text[i];
+    const next = text[i + 1];
+    if (quote) {
+      out += char;
+      if (char === '\\') { out += next ?? ''; i += 1; continue; }
+      if (char === quote) quote = null;
+      continue;
+    }
+    if (char === '"' || char === "'" || char === '`') { quote = char; out += char; continue; }
+    if (char === '/' && next === '/') {
+      while (i < text.length && text[i] !== '\n') i += 1;
+      out += ' ';
+      continue;
+    }
+    if (char === '/' && next === '*') {
+      const end = text.indexOf('*/', i + 2);
+      i = end === -1 ? text.length : end + 2;
+      out += ' ';
+      continue;
+    }
+    out += char;
+  }
+  return out;
+}
+
 // Top-level object-literal keys of the payload: `{ a, b: expr, "c": ... }`.
 // Returns null for non-literal payloads (variables, spreads of computed
 // objects, missing payload) — those are counted separately below.
 function payloadKeys(callText) {
   const openParen = callText.indexOf('(');
-  const inner = callText.slice(openParen + 1, callText.length - 1);
-  const args = splitTopLevel(inner);
+  const inner = stripJsComments(callText.slice(openParen + 1, callText.length - 1));
+  const args = splitTopLevel(inner, false);
   // Command-only calls (`invoke("cmd")`) carry no payload keys to check. They
   // are fully resolvable statically, so they must NOT be counted as dynamic —
   // doing so hid every zero-argument command from the contract below.
@@ -94,13 +126,14 @@ function payloadKeys(callText) {
   // A payload that is not an object literal (variable / spread / computed)
   // genuinely cannot be resolved statically.
   if (!args[1].startsWith('{')) return null;
-  const openBrace = inner.indexOf(args[1]);
-  // Match the closing brace of the payload object (string/depth aware).
+  // First top-level `{` after the command argument opens the payload; match
+  // its closing brace (string/depth aware) on the comment-stripped text.
+  let openBrace = -1;
   let depth = 0;
   let quote = null;
   let escaped = false;
   let close = -1;
-  for (let i = openBrace; i < inner.length; i += 1) {
+  for (let i = 0; i < inner.length; i += 1) {
     const char = inner[i];
     if (quote) {
       if (escaped) escaped = false;
@@ -109,14 +142,13 @@ function payloadKeys(callText) {
       continue;
     }
     if (char === '"' || char === "'" || char === '`') { quote = char; continue; }
-    if (char === '{' || char === '(' || char === '[') depth += 1;
-    else if (char === '}' || char === ')' || char === ']') {
-      depth -= 1;
-      if (depth === 0 && char === '}') { close = i; break; }
-    }
+    if (char === '{') { if (depth === 0 && openBrace === -1) openBrace = i; depth += 1; continue; }
+    if (char === '}') { depth -= 1; if (depth === 0 && openBrace !== -1) { close = i; break; } continue; }
+    if (char === '(' || char === '[') depth += 1;
+    else if (char === ')' || char === ']') depth -= 1;
   }
-  if (close === -1) return null;
-  const segments = splitTopLevel(inner.slice(openBrace + 1, close));
+  if (openBrace === -1 || close === -1) return null;
+  const segments = splitTopLevel(inner.slice(openBrace + 1, close), false);
   const keys = [];
   for (const segment of segments) {
     const match = segment.match(/^(?:"((?:[^"\\]|\\.)*)"|'([^']+)'|([A-Za-z_$][\w$]*))\s*(?::|$)/);
@@ -126,7 +158,11 @@ function payloadKeys(callText) {
   return keys;
 }
 
-function splitTopLevel(text) {
+// Top-level comma split. `rustLifetimes` enables the Rust reading of an
+// apostrophe (`'_`, `'a` are lifetimes, not char quotes — see balancedArgs);
+// JS call text must use plain quote handling or every single-quoted
+// `invoke('cmd', { … })` payload is swallowed as one opaque string.
+function splitTopLevel(text, rustLifetimes) {
   const segments = [];
   let depth = 0;
   let quote = null;
@@ -141,11 +177,12 @@ function splitTopLevel(text) {
       else if (char === quote) quote = null;
       continue;
     }
-    // Rust lifetimes (`'_`, `'a`) are not string quotes (see balancedArgs).
     if (char === `'`) {
-      const next = text[i + 1];
-      if (next === '\\' || text[i + 2] === `'`) { quote = char; current += char; continue; }
-      if (/[A-Za-z_]/.test(next || '')) { current += char; continue; }
+      if (rustLifetimes) {
+        const next = text[i + 1];
+        if (next === '\\' || text[i + 2] === `'`) { quote = char; current += char; continue; }
+        if (/[A-Za-z_]/.test(next || '')) { current += char; continue; }
+      }
       quote = char; current += char; continue;
     }
     if (char === '"' || char === '`') { quote = char; current += char; continue; }
@@ -256,7 +293,7 @@ function balancedArgs(source, openParen) {
 // are skipped so fully-qualified types cannot fabricate parameters).
 function parseRustParams(argList) {
   const params = [];
-  for (const segment of splitTopLevel(argList)) {
+  for (const segment of splitTopLevel(argList, true)) {
     const match = segment.match(/^\s*(?:mut\s+)?([a-z_][\w]*)\s*:(?!:)/);
     if (match) params.push(match[1]);
   }
@@ -281,7 +318,7 @@ test('every literal-payload bridge invoke resolves to a Rust command with matchi
         // dropped into the dynamic bucket before, which is where most
         // feature-layer calls live. invokeTauri is client.js's verbatim
         // passthrough to the same #[tauri::command] surface (round-6: the
-        // scan was blind to that entire lane — 118 commands with no
+        // scan was blind to that entire lane — 111 commands with no
         // bare-invoke site anywhere).
         const match = call.match(new RegExp('^' + callee + '\\(\\s*[\'"]([^\'"]+)[\'"]'));
         if (!match) { dynamicCalls += 1; continue; }
@@ -337,12 +374,12 @@ test('every literal-payload bridge invoke resolves to a Rust command with matchi
   // vacuously. Bump these deliberately when the call surface really changes.
   assert.equal(
     commandKeys.size,
-    325,
+    324,
     `literal-payload invoke commands extracted: ${commandKeys.size}`,
   );
 
   // Dynamic calls cannot be resolved statically; pin the count so new ones
   // are reviewed and moved to the literal set (or the pin is consciously
   // bumped).
-  assert.equal(dynamicCalls, 60, 'dynamic (non-literal) invoke call count changed');
+  assert.equal(dynamicCalls, 62, 'dynamic (non-literal) invoke call count changed');
 });
