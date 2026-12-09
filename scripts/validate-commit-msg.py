@@ -229,7 +229,18 @@ def _split_author_identity(author_line: str) -> tuple[str, str]:
     return rest[:open_angle].strip(), rest[open_angle + 1:close_angle]
 
 
-def _records_per_commit(revision: str, cutoff_known: bool) -> list[tuple[str, str, str, str, str]]:
+def _commit_ids(revision: str, cutoff_known: bool) -> list[str]:
+    """The message-free commit list for the revision, newest first — the
+    only stream no message byte can corrupt."""
+    args = ["log", "--format=%H", revision]
+    if cutoff_known:
+        args.extend(("--not", LEGACY_HISTORY_CUTOFF))
+    return git(*args).split()
+
+
+def _records_per_commit(
+    revision: str, cutoff_known: bool, commits: list[str] | None = None
+) -> list[tuple[str, str, str, str, str]]:
     """Structural fallback for separator-embedding fields: the commit list
     comes from a message-free format and every field is read from a single
     `git cat-file --batch` stream with size-exact framing, so no byte inside
@@ -238,10 +249,8 @@ def _records_per_commit(revision: str, cutoff_known: bool) -> list[tuple[str, st
     message OR AUTHOR NAME embedded the \x1e separator forced 2 spawns per
     commit — ~34x the batched path at 2k commits, attacker-servable latency
     on a public repo's PR gate (round-4 review). Same commits, same fields."""
-    args = ["log", "--format=%H", revision]
-    if cutoff_known:
-        args.extend(("--not", LEGACY_HISTORY_CUTOFF))
-    commits = git(*args).split()
+    if commits is None:
+        commits = _commit_ids(revision, cutoff_known)
     if not commits:
         return []
     request = "".join(f"{commit}\n" for commit in commits)
@@ -324,6 +333,18 @@ def validate_range(base: str, head: str) -> list[str]:
     # `shallow` was probed at the top of validate_range (single rev-parse).
 
     records = _batch_records(commit_log)
+    if records is not None:
+        # The round-8 shape gate stops prose-tail fabrications whose lead is
+        # not an object id, but a message embedding `\x1e <40-hex> \0 \0
+        # \0 \0` still fabricates a WELL-SHAPED record with attacker-chosen
+        # parents — and the real commit's subject line keeps only its
+        # truncated prefix (round-9 review, reproduced false pass). The lead
+        # sequence itself is checkable against the one stream no message
+        # byte can corrupt: it must equal the message-free commit list for
+        # this revision, in order, or the whole stream goes to the
+        # structural reader.
+        if [record[0] for record in records] != _commit_ids(revision, cutoff_known):
+            records = None
     if records is None:
         # A message embedding the \x1e separator corrupts the batched
         # framing; re-read structurally (fail-closed both ways — the
