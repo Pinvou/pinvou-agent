@@ -141,7 +141,8 @@ const sleep = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
 const waitFor = async (probe, timeoutMs = 8000) => {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    if (await probe()) return true;
+    const value = await probe();
+    if (value) return value;
     await sleep(150);
   }
   return await probe();
