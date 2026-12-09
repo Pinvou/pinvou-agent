@@ -176,23 +176,26 @@ class ValidateCommitRangeTests(unittest.TestCase):
             ),
             patch.object(validate_commit_msg, "git") as git_mock,
         ):
-            git_mock.return_value = self.commit_record(
+            git_mock.side_effect = self._git_serving_id_list(self.commit_record(
                 "0123456789abcdef0123456789abcdef01234567",
                 "parent-one parent-two",
                 "Test User",
                 "test@example.com",
                 "Merge branch 'main'",
-            )
+            ), "0123456789abcdef0123456789abcdef01234567")
 
             self.assertEqual(validate_commit_msg.validate_range("base", "head"), [])
 
-        git_mock.assert_called_once_with(
+        # Round-9 review: the batched log call is joined by one message-free
+        # id-list probe used to judge the record leads — two log calls total.
+        git_mock.assert_any_call(
             "log",
             "--format=%H%x00%P%x00%an%x00%ae%x00%B%x1e",
             "base..head",
             "--not",
             validate_commit_msg.LEGACY_HISTORY_CUTOFF,
         )
+        self.assertEqual(git_mock.call_count, 2)
 
     def test_range_works_when_legacy_cutoff_is_not_in_clean_history(self) -> None:
         with (
@@ -201,21 +204,24 @@ class ValidateCommitRangeTests(unittest.TestCase):
             ),
             patch.object(validate_commit_msg, "git") as git_mock,
         ):
-            git_mock.return_value = self.commit_record(
+            git_mock.side_effect = self._git_serving_id_list(self.commit_record(
                 "0123456789abcdef0123456789abcdef01234567",
                 "parent",
                 "Test User",
                 "test@example.com",
                 "chore: initialize community source",
-            )
+            ), "0123456789abcdef0123456789abcdef01234567")
 
             self.assertEqual(validate_commit_msg.validate_range("base", "head"), [])
 
-        git_mock.assert_called_once_with(
+        # Round-9 review: the batched log call is joined by one message-free
+        # id-list probe used to judge the record leads — two log calls total.
+        git_mock.assert_any_call(
             "log",
             "--format=%H%x00%P%x00%an%x00%ae%x00%B%x1e",
             "base..head",
         )
+        self.assertEqual(git_mock.call_count, 2)
 
     def test_missing_base_validates_head_alone_in_shallow_clone(self) -> None:
         with (
@@ -230,13 +236,13 @@ class ValidateCommitRangeTests(unittest.TestCase):
             ),
             patch.object(validate_commit_msg, "git") as git_mock,
         ):
-            git_mock.return_value = self.commit_record(
+            git_mock.side_effect = self._git_serving_id_list(self.commit_record(
                 "0123456789abcdef0123456789abcdef01234567",
                 "parent",
                 "Test User",
                 "test@example.com",
                 "fix: keep the community gate hermetic",
-            )
+            ), "0123456789abcdef0123456789abcdef01234567")
 
             self.assertEqual(
                 validate_commit_msg.validate_range("missing-base", "head"), []
@@ -246,11 +252,14 @@ class ValidateCommitRangeTests(unittest.TestCase):
         # a bare `head` would walk every grafted ancestor and mis-flag old
         # nonconforming commits the legacy cutoff would have grandfathered
         # (the round-5 review regression for the shallow-clone fallback).
-        git_mock.assert_called_once_with(
+        # Round-9 review: the batched log call is joined by one message-free
+        # id-list probe used to judge the record leads — two log calls total.
+        git_mock.assert_any_call(
             "log",
             "--format=%H%x00%P%x00%an%x00%ae%x00%B%x1e",
             "head^!",
         )
+        self.assertEqual(git_mock.call_count, 2)
 
     def test_missing_base_with_present_cutoff_still_excludes_cutoff(self) -> None:
         # Shallow-clone combo (F, T): base absent but the legacy cutoff object
@@ -267,25 +276,28 @@ class ValidateCommitRangeTests(unittest.TestCase):
             ),
             patch.object(validate_commit_msg, "git") as git_mock,
         ):
-            git_mock.return_value = self.commit_record(
+            git_mock.side_effect = self._git_serving_id_list(self.commit_record(
                 "0123456789abcdef0123456789abcdef01234567",
                 "parent",
                 "Test User",
                 "test@example.com",
                 "fix: keep the community gate hermetic",
-            )
+            ), "0123456789abcdef0123456789abcdef01234567")
 
             self.assertEqual(
                 validate_commit_msg.validate_range("missing-base", "head"), []
             )
 
-        git_mock.assert_called_once_with(
+        # Round-9 review: the batched log call is joined by one message-free
+        # id-list probe used to judge the record leads — two log calls total.
+        git_mock.assert_any_call(
             "log",
             "--format=%H%x00%P%x00%an%x00%ae%x00%B%x1e",
             "head^!",
             "--not",
             validate_commit_msg.LEGACY_HISTORY_CUTOFF,
         )
+        self.assertEqual(git_mock.call_count, 2)
 
     def test_missing_base_on_full_clone_still_validates_whole_lineage(self) -> None:
         # Round-3 review minor: the r2 fallback armed `head^!` on EVERY
@@ -300,25 +312,28 @@ class ValidateCommitRangeTests(unittest.TestCase):
             ),
             patch.object(validate_commit_msg, "git") as git_mock,
         ):
-            git_mock.return_value = self.commit_record(
+            git_mock.side_effect = self._git_serving_id_list(self.commit_record(
                 "0123456789abcdef0123456789abcdef01234567",
                 "parent",
                 "Test User",
                 "test@example.com",
                 "fix: keep the community gate hermetic",
-            )
+            ), "0123456789abcdef0123456789abcdef01234567")
 
             self.assertEqual(
                 validate_commit_msg.validate_range("missing-base", "head"), []
             )
 
-        git_mock.assert_called_once_with(
+        # Round-9 review: the batched log call is joined by one message-free
+        # id-list probe used to judge the record leads — two log calls total.
+        git_mock.assert_any_call(
             "log",
             "--format=%H%x00%P%x00%an%x00%ae%x00%B%x1e",
             "head",
             "--not",
             validate_commit_msg.LEGACY_HISTORY_CUTOFF,
         )
+        self.assertEqual(git_mock.call_count, 2)
 
     def test_missing_base_and_cutoff_on_full_clone_walks_whole_lineage(self) -> None:
         # Full clone (F, F) is anomalous for CI but must not silently narrow:
@@ -331,23 +346,26 @@ class ValidateCommitRangeTests(unittest.TestCase):
             ),
             patch.object(validate_commit_msg, "git") as git_mock,
         ):
-            git_mock.return_value = self.commit_record(
+            git_mock.side_effect = self._git_serving_id_list(self.commit_record(
                 "0123456789abcdef0123456789abcdef01234567",
                 "parent",
                 "Test User",
                 "test@example.com",
                 "fix: keep the community gate hermetic",
-            )
+            ), "0123456789abcdef0123456789abcdef01234567")
 
             self.assertEqual(
                 validate_commit_msg.validate_range("missing-base", "head"), []
             )
 
-        git_mock.assert_called_once_with(
+        # Round-9 review: the batched log call is joined by one message-free
+        # id-list probe used to judge the record leads — two log calls total.
+        git_mock.assert_any_call(
             "log",
             "--format=%H%x00%P%x00%an%x00%ae%x00%B%x1e",
             "head",
         )
+        self.assertEqual(git_mock.call_count, 2)
 
     def test_separator_embedding_message_falls_back_to_structural_reads(self) -> None:
         """r2 评审 minor：正文嵌入 \x1e 记录分隔符的提交此前把批式流撕成
@@ -452,6 +470,79 @@ class ValidateCommitRangeTests(unittest.TestCase):
         self.assertTrue(
             any("50 characters or fewer" in error for error in errors), errors
         )
+
+    def test_hex_lead_fabricated_record_falls_back_to_structural_reads(self) -> None:
+        """Round-9 review (reproduced false pass): the round-8 shape gate only
+        rejects prose-tail fabrications whose lead is NOT an object id. A
+        message embedding `\\x1e <40-hex> \\0 \\0 \\0 \\0` fabricates a
+        WELL-SHAPED record - hex lead, attacker-chosen merge parents, and the
+        real commit's subject survives only as the truncated prefix, so the
+        >50-char gate passed on prose. The lead sequence must equal the
+        message-free commit list, in order, or the stream goes to the
+        structural reader (where the overlong subject is still named)."""
+        long_subject = "feat: " + "z" * 60
+        raw_object = (
+            "tree 0000000000000000000000000000000000000000\n"
+            "author Test User <test@example.com> 0 +0000\n"
+            "committer Test User <test@example.com> 0 +0000\n"
+            "\n"
+            f"{long_subject}\n"
+        )
+        batch = self.cat_file_batch_stream(
+            [("0123456789abcdef0123456789abcdef01234567", raw_object)]
+        )
+        with (
+            patch.object(
+                validate_commit_msg, "git_commit_exists", side_effect=[True, True]
+            ),
+            patch.object(validate_commit_msg, "git") as git_mock,
+            patch.object(
+                validate_commit_msg.subprocess,
+                "run",
+                return_value=subprocess.CompletedProcess(
+                    args=("git", "cat-file", "--batch"), returncode=0, stdout=batch
+                ),
+            ),
+        ):
+            git_mock.side_effect = [
+                # batched stream: the fabricated tail's lead IS a full object
+                # id, so the shape gate alone cannot catch it - only the
+                # lead-vs-id-list comparison can.
+                self.commit_record(
+                    "0123456789abcdef0123456789abcdef01234567",
+                    "parent",
+                    "Test User",
+                    "test@example.com",
+                    "feat: a legitimate short subject",
+                )
+                + "\0".join(
+                    (
+                        "ffffffffffffffffffffffffffffffffffffffff",
+                        "parent-one parent-two",
+                        "Test User",
+                        "test@example.com",
+                        long_subject,
+                    )
+                )
+                + "\x1e",
+                # id-list probe: the one stream no message byte can corrupt
+                "0123456789abcdef0123456789abcdef01234567\n",
+                # structural fallback re-fetches the same id list
+                "0123456789abcdef0123456789abcdef01234567\n",
+            ]
+            errors = validate_commit_msg.validate_range("base", "head")
+        self.assertTrue(
+            any("50 characters or fewer" in error for error in errors), errors
+        )
+
+    @staticmethod
+    def _git_serving_id_list(record_text: str, lead: str):
+        """validate_range probes the message-free id list (--format=%H) to
+        judge the batched stream's lead sequence (round-9 review); every
+        other git call is the batched record stream. Serve both."""
+        def fake_git(*args: str) -> str:
+            return f"{lead}\n" if "--format=%H" in args else record_text
+        return fake_git
 
     @staticmethod
     def _plumb_history(repo: Path, subjects: list[bytes]) -> list[str]:
@@ -568,13 +659,13 @@ class ValidateCommitRangeTests(unittest.TestCase):
             ),
             patch.object(validate_commit_msg, "git") as git_mock,
         ):
-            git_mock.return_value = self.commit_record(
+            git_mock.side_effect = self._git_serving_id_list(self.commit_record(
                 "fedcba9876543210fedcba9876543210fedcba98",
                 "parent",
                 "Test User",
                 "test@example.com",
                 "fix missing separator",
-            )
+            ), "fedcba9876543210fedcba9876543210fedcba98")
 
             errors = validate_commit_msg.validate_range("base", "head")
 
@@ -588,13 +679,13 @@ class ValidateCommitRangeTests(unittest.TestCase):
             ),
             patch.object(validate_commit_msg, "git") as git_mock,
         ):
-            git_mock.return_value = self.commit_record(
+            git_mock.side_effect = self._git_serving_id_list(self.commit_record(
                 "69de49cc7d1d81159e219c3d6b6494f9fc6859a7",
                 "parent",
                 "dependabot[bot]",
                 "49699333+dependabot[bot]@users.noreply.github.com",
                 "chore(deps): bump dompurify from 3.4.2 to 3.4.12",
-            )
+            ), "69de49cc7d1d81159e219c3d6b6494f9fc6859a7")
 
             self.assertEqual(validate_commit_msg.validate_range("base", "head"), [])
 
@@ -605,13 +696,13 @@ class ValidateCommitRangeTests(unittest.TestCase):
             ),
             patch.object(validate_commit_msg, "git") as git_mock,
         ):
-            git_mock.return_value = self.commit_record(
+            git_mock.side_effect = self._git_serving_id_list(self.commit_record(
                 "fedcba9876543210fedcba9876543210fedcba98",
                 "parent",
                 "dependabot[bot]",
                 "attacker@example.com",
                 "fix missing separator",
-            )
+            ), "fedcba9876543210fedcba9876543210fedcba98")
 
             errors = validate_commit_msg.validate_range("base", "head")
 
@@ -638,13 +729,13 @@ class ValidateCommitRangeTests(unittest.TestCase):
             ) as raw_parents,
             patch.object(validate_commit_msg, "git") as git_mock,
         ):
-            git_mock.return_value = self.commit_record(
+            git_mock.side_effect = self._git_serving_id_list(self.commit_record(
                 "0123456789abcdef0123456789abcdef01234567",
                 "",  # grafted away at the shallow boundary
                 "GitHub",
                 "noreply@github.com",
                 "Merge pull request #1 from branch",
-            )
+            ), "0123456789abcdef0123456789abcdef01234567")
 
             self.assertEqual(
                 validate_commit_msg.validate_range("missing-base", "head"), []
@@ -667,13 +758,13 @@ class ValidateCommitRangeTests(unittest.TestCase):
             ),
             patch.object(validate_commit_msg, "git") as git_mock,
         ):
-            git_mock.return_value = self.commit_record(
+            git_mock.side_effect = self._git_serving_id_list(self.commit_record(
                 "fedcba9876543210fedcba9876543210fedcba98",
                 "parent",
                 "Test User",
                 "test@example.com",
                 "fix missing separator",
-            )
+            ), "fedcba9876543210fedcba9876543210fedcba98")
 
             errors = validate_commit_msg.validate_range("missing-base", "head")
 
@@ -699,13 +790,13 @@ class ValidateCommitRangeTests(unittest.TestCase):
             patch.object(validate_commit_msg, "_raw_parents") as raw_parents,
             patch.object(validate_commit_msg, "git") as git_mock,
         ):
-            git_mock.return_value = self.commit_record(
+            git_mock.side_effect = self._git_serving_id_list(self.commit_record(
                 "a1b2c3d4e5f6a7b8a1b2c3d4e5f6a7b8a1b2c3d4",
                 "parent",
                 "Test User",
                 "test@example.com",
                 "fix real in-depth commit",
-            )
+            ), "a1b2c3d4e5f6a7b8a1b2c3d4e5f6a7b8a1b2c3d4")
 
             errors = validate_commit_msg.validate_range("missing-base", "head")
 
