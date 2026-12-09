@@ -516,58 +516,6 @@ test('the per-violation line lookup stays off the quadratic prefix scan', { time
   }
 });
 
-test('the per-violation line lookup stays off the quadratic prefix scan', { timeout: 20000 }, () => {
-  // Thousands of `inset:` violations on ONE line: the per-violation
-  // lineOfOffset(code, offset) lookup re-scans the source prefix per match
-  // (quadratic — seconds at this size), while the shared indexedLineNumber
-  // index is linear (tens of milliseconds). Timed via auditDistCss like the
-  // import-prelude pin above; no other scan in the file is sensitive to this
-  // shape, so the wall clock is what discriminates.
-  const distDir = fs.mkdtempSync(path.join(os.tmpdir(), 'compat-audit-line-'));
-  try {
-    const assetsDir = path.join(distDir, 'assets');
-    fs.mkdirSync(assetsDir, { recursive: true });
-    fs.writeFileSync(path.join(assetsDir, 'main.css'), 'a{;inset:0}'.repeat(32000));
-    const started = Date.now();
-    const violations = auditDistCss(assetsDir);
-    const elapsed = Date.now() - started;
-    assert.equal(
-      violations.length,
-      32000,
-      `every inset shorthand must fire; got ${violations.length}`,
-    );
-    assert.ok(elapsed < 2000, `the line lookup must stay linear; took ${elapsed}ms`);
-  } finally {
-    fs.rmSync(distDir, { recursive: true, force: true });
-  }
-});
-
-test('the per-violation line lookup stays off the quadratic prefix scan', { timeout: 20000 }, () => {
-  // Thousands of `inset:` violations on ONE line: the per-violation
-  // lineOfOffset(code, offset) lookup re-scans the source prefix per match
-  // (quadratic — seconds at this size), while the shared indexedLineNumber
-  // index is linear (tens of milliseconds). Timed via auditDistCss like the
-  // import-prelude pin above; no other scan in the file is sensitive to this
-  // shape, so the wall clock is what discriminates.
-  const distDir = fs.mkdtempSync(path.join(os.tmpdir(), 'compat-audit-line-'));
-  try {
-    const assetsDir = path.join(distDir, 'assets');
-    fs.mkdirSync(assetsDir, { recursive: true });
-    fs.writeFileSync(path.join(assetsDir, 'main.css'), 'a{;inset:0}'.repeat(32000));
-    const started = Date.now();
-    const violations = auditDistCss(assetsDir);
-    const elapsed = Date.now() - started;
-    assert.equal(
-      violations.length,
-      32000,
-      `every inset shorthand must fire; got ${violations.length}`,
-    );
-    assert.ok(elapsed < 2000, `the line lookup must stay linear; took ${elapsed}ms`);
-  } finally {
-    fs.rmSync(distDir, { recursive: true, force: true });
-  }
-});
-
 test('the audit fails closed when a dist layer is absent or empty', () => {
   // The presence guards are the CLI's only defense against green-lighting an
   // audit whose dist layers were never produced: every layer runAudit scans
