@@ -466,9 +466,9 @@ its owning project's **full root set at that moment**.
   command layer skips both the live-engine push and the
   `session:list_changed` event, so runtime state cannot diverge from disk.
 - Over-grant windows surface instead of staying silent: a live push that
-  fails (or is refused by the post-`handle_for` busy recheck) sets
-  `live_push_failed` on the applied outcome; a failed sidecar rewrite
-  (index committed, disk copy stale) sets
+  fails (or is refused by the post-`handle_for` busy recheck)
+  sets `live_push_failed` on the applied outcome; a failed
+  sidecar rewrite (index committed, disk copy stale) sets
   `sidecar_stale`. The engine keeps the previous set until the next
   spawn/resume; a later index loss can briefly resurrect the pre-align set.
 - Store scope: the native lane writes both binding stores (agent record +
