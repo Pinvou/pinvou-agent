@@ -4876,16 +4876,6 @@ impl AcpPool {
         Ok(runtime.info(&self.agents, pending_permissions, pending_elicitations))
     }
 
-    /// Read-only busy probe used by the remote-control task adapter (DEV-13).
-    /// It never spawns a session: an unknown session is simply not busy.
-    pub async fn is_session_busy(&self, session_id: &str) -> bool {
-        self.sessions
-            .lock()
-            .await
-            .get(session_id)
-            .is_some_and(|session| session.busy.load(Ordering::Acquire))
-    }
-
     /// 一次性模型探针：切换/删除 Provider（或恢复官方）后，草稿态会话本不连接
     /// ACP；这里用一个即用即弃的 pinvou 会话真实 spawn 一次，借 session/new 的
     /// 上报拿到新 Provider 的真实模型/配置列表，供前端刷新草稿快照。探针是

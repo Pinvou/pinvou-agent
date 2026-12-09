@@ -305,12 +305,7 @@ pub fn take_turn_capture(session_id: &str) -> Option<TurnMemoryCapture> {
     if capture.user.trim().is_empty() {
         return None;
     }
-    Some(TurnMemoryCapture {
-        user: capture.user,
-        assistant: capture.assistant,
-        tool_summaries: capture.tool_summaries,
-        delivery_complete: capture.delivery_complete,
-    })
+    Some(capture)
 }
 
 /// 中断/会话回收时丢弃该 session 的进行中 turn capture，避免进程级 store 永久驻留。

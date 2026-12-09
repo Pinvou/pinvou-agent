@@ -288,10 +288,23 @@ function hasStoredCredential(record) {
         finally { setActionBusy(false); }
       }
 
+      // Escape closes the layered dialog: the rotate-confirm overlay first, then the
+      // modal itself. Skipped while an action is in flight so an in-progress call is
+      // never discarded mid-flight.
+      useEffect(() => {
+        const onModalKeyDown = (e) => {
+          if (e.key !== 'Escape' || actionBusy) return;
+          if (refreshConfirmOpen) setRefreshConfirmOpen(false);
+          else onClose();
+        };
+        window.addEventListener('keydown', onModalKeyDown);
+        return () => window.removeEventListener('keydown', onModalKeyDown);
+      }, [actionBusy, refreshConfirmOpen, onClose]);
+
       if (!canManageWebAccess) return null;
 
       return (
-        // biome-ignore lint/a11y/useKeyWithClickEvents: background click-to-close layer; the close button remains the keyboard-accessible path
+        // biome-ignore lint/a11y/useKeyWithClickEvents: background click-to-close layer; keyboard path handled by the Escape listener and the close button
         <div role="dialog" aria-modal="true" aria-label={remoteCopy.title} className="fixed inset-0 z-[90] flex items-center justify-center p-4 bg-black/45" onClick={onClose}>
           {/* biome-ignore lint/a11y/useKeyWithClickEvents: click-bubbling stop layer; keyboard events need no bubbling */}
           {/* biome-ignore lint/a11y/noStaticElementInteractions: click-bubbling stop layer; non-interactive container */}

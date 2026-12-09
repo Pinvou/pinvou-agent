@@ -1,3 +1,7 @@
+// 协议字符串在这份源码里出现两次:主世界的这份 const(派发/校验用)与下方
+// 内联运行时里的字面量(脚本模板经 toString 注入页面,拿不到主世界变量,
+// 也不再吃 IIFE 实参——round-9 审清掉了那个被静默丢弃的实参)。两份拷贝由
+// tests/design_runtime_logic.test.js 双侧钉住,单侧改名必红。
 const DESIGN_MESSAGE_TYPES = {
   READY: 'pinvou:design-runtime-ready',
   ELEMENT_SELECTED: 'pinvou:design-element-selected',
@@ -716,7 +720,7 @@ function buildDesignRuntimeScript() {
     } catch (error) {
       post(TYPES.ERROR, { error: String(error && error.message || error) });
     }
-  }.toString()})(${JSON.stringify(DESIGN_MESSAGE_TYPES)});`;
+  }.toString()})();`;
 }
 
 export {

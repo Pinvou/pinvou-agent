@@ -330,14 +330,6 @@ pub(super) struct TopicReconciliation {
 }
 
 #[derive(Debug, Clone, Default)]
-pub(super) struct TurnCapture {
-    pub(super) user: String,
-    pub(super) assistant: String,
-    pub(super) tool_summaries: Vec<String>,
-    pub(super) delivery_complete: bool,
-}
-
-#[derive(Debug, Clone, Default)]
 pub struct TurnMemoryCapture {
     pub user: String,
     pub assistant: String,

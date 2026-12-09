@@ -1,5 +1,7 @@
 //! LLM 后台记忆复盘：触发判别、提示词、chat/completions 调用、响应清洗与
-//! 自动落库，以及纯启发式的 turn 候选发现（不走 LLM 的兜底）。
+//! 自动落库。（本开源树没有启发式 turn 候选兜底：LLM 失败直接返回 Err，
+//! 由 forwarder 侧按失败处理；测试模块里的确定性抽取函数是休眠面，
+//! 生产路径未接线——文档先前宣称的「启发式兜底」并不存在，round-9 审。）
 //!
 //! 抽离自 `mod.rs`。`review_turn_candidates_with_llm` 是 pub 入口；诊断日志、
 //! reasoning dialect 控制、JSON 解析与候选清洗等 helper 集中在本模块内。
@@ -880,7 +882,8 @@ pub(super) fn sanitize_llm_memory_item(
         _ => io::TIMED_TEXT_MAX_CHARS,
     };
     let mut content = super::util::clean_candidate_sentence(&raw.content, content_cap);
-    let _reason = clean_text(&raw.reason, 120);
+    // 提示词要求每个候选带 reason（闭源口径一致），但开源树的落库面不收
+    // 纳该字段——解析后不绑定，避免假装消费（round-9 审）。
     if content.is_empty() || looks_sensitive(&content) {
         return None;
     }

@@ -173,11 +173,16 @@ window.addEventListener('pinvou:chat-round-committed', (event) => {
           });
       }
       async function pick(modelRef) {
+        // 基线口径：点击行先关弹层、清掉上一条模型留下的分层保存错误——busy
+        // 翻转后点击不能把过期列表留在屏幕上，失败的 effort 保存错误也不能
+        // 渗到下一个模型的分层选择器下面。
+        setOpen(false);
+        setEffortSaveError('');
         if (busy || !canSwitchModels || modelSwitchPending.current) return;
         const owner = activeSessionId;
         setModelSwitchError(false);
         const alreadySelected = sameModelSelectionRef(modelRef, effectiveRef);
-        if (alreadySelected) { setOpen(false); return; }
+        if (alreadySelected) return;
         modelSwitchPending.current = true;
         try {
           if (onSwitchModelRef) {

@@ -819,8 +819,11 @@ function authoritySyncBufferSnapshot(sid, buf) { return pinvouSharedtauriMain().
     },
   };
   // T4b 保留 lane 本体（不壳化）：官方 bt 在 BT_TABLE 之外叠加 uiDictionary
-  // （init 时由 useBridge 注入 CHAT_RECOVERY_COPY）兜底——后端语言 chunk 懒载
-  // 窗口内 steerFailedLost 仍按当前语言出文案（zap_withdraw_window 钉住）；
+  // 兜底——后端语言 chunk 懒载窗口内 steerFailedLost 仍按当前语言出文案
+  // （zap_withdraw_window 钉住）。本树的两个 init 调用方（useBridge/main.jsx）
+  // 均未传注入参数，uiDictionary 恒为 null，该臂当前是休眠面：产品文案实际
+  // 全部来自下方硬编码 BT_TABLE（三语齐备）；字典里的 steerFailedLost 同名键
+  // 同样无人消费（round-9 审），留作未来接线时的既定形状。
   // 上游 bt 为纯簇转发、无此分支，上游采纳前不回退。
   function bt(key) {
     const lang = state.settings && state.settings.language;
@@ -1957,7 +1960,14 @@ function composePlanMarkdown(snapshots) { return pinvouSharedtauriMain().compose
 
   async function cancelShellTask(sessionId, taskId) {
     if (!sessionId || !taskId) throw new Error("Missing shell task identity");
-    return invoke("cancel_shell_task", { sessionId, taskId });
+    try {
+      await invoke("cancel_shell_task", { sessionId, taskId });
+    } finally {
+      // 取消成功与否都要拉一次 shell 轮询：后台任务的轮询循环可能已因预算
+      // 耗尽而停摆，shell 管理器不发事件，没有这次主动 poll 卡片会一直停在
+      // "运行中"（web 双子保持同一形态）。
+      scheduleShellPoll(sessionId, true);
+    }
   }
 
   const chatEventsFeature = installBridgeFeature("chat-events", {
