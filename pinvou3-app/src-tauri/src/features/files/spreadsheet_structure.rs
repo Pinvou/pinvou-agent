@@ -1150,7 +1150,10 @@ mod tests {
         assert!(!formula_extraction_allowed(limits.as_ref(), "past_limit"));
         assert!(!formula_extraction_allowed(limits.as_ref(), "huge"));
         // Sheet present but its span unknown → blocked, not unlocked.
-        assert!(!formula_extraction_allowed(limits.as_ref(), "dropped_entry"));
+        assert!(!formula_extraction_allowed(
+            limits.as_ref(),
+            "dropped_entry"
+        ));
         // Whole-guard failure (non-OOXML bytes, >32 MiB entry, non-UTF-8
         // zip name) → blocked for every sheet.
         assert!(!formula_extraction_allowed(None, "ok"));

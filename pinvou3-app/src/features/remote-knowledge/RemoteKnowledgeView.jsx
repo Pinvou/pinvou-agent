@@ -2281,7 +2281,7 @@ function RemoteKnowledgeView({ t, localEmbedSupported }) {
           >
             {localCollections.length ? (
               <select
-                // biome-ignore lint/a11y/noAutofocus: focus the collection selector as soon as the dialog opens; focus is the selection intent
+                // biome-ignore lint/a11y/noAutofocus: the collection selector keeps focus on open — it is the selection entry point of this dialog, so autofocusing it is the intended safe default (not the confirmation-dialog pattern this rule usually guards)
                 autoFocus
                 className={field}
                 value={publishCollectionId}
@@ -2374,7 +2374,7 @@ function RemoteKnowledgeView({ t, localEmbedSupported }) {
           >
             <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
               <button
-                // biome-ignore lint/a11y/noAutofocus: confirmation dialog focuses the cancel button by default; existing protection against accidental dangerous actions
+                // biome-ignore lint/a11y/noAutofocus: confirmation dialog focuses the safe (cancel) action by default
                 autoFocus
                 type="button"
                 data-testid={`${confirmation.testId || 'remote-action-confirm'}-cancel`}

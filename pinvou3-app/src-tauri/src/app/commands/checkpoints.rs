@@ -674,12 +674,22 @@ pub async fn undo_last_rewind(
     if let Some(checkpoint_id) = undo_info.checkpoint_id.clone() {
         let ledger_restore = ledger.clone();
         let execution_restore = execution.clone();
-        tauri::async_runtime::spawn_blocking(move || {
+        let outcome = tauri::async_runtime::spawn_blocking(move || {
             checkpoints::restore_checkpoint(&ledger_restore, &execution_restore, &checkpoint_id)
                 .map_err(|error| format!("恢复回滚点失败: {error:#}"))
         })
         .await
         .map_err(|error| format!("恢复回滚点任务失败: {error}"))??;
+        // 反悔同样会把 clean 波及的敏感文件原样放回,披露不能只存在于
+        // rewind 一条路径(round-6 审;与 CLI 侧 preserved_secrets_note 的
+        // 修复同理由)。日志记数量即可——逐路径打印是 rewind 侧已按 CodeQL
+        // cleartext-logging 收掉的模式,完整清单可从 staged 清单按需重建。
+        if !outcome.preserved_secrets.is_empty() {
+            eprintln!(
+                "[checkpoints] 本次反悔保留了 {} 个被排除的敏感文件(已原样放回)",
+                outcome.preserved_secrets.len()
+            );
+        }
     }
     // 2) 恢复对话：被截消息追加回 transcript 尾部并删 sidecar 记录（阻塞 IO
     //    移出 async worker）。此步失败 = 代码已反悔而对话未反悔——如实报错

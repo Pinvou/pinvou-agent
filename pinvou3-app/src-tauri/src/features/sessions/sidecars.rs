@@ -20,6 +20,11 @@
 
 use std::collections::HashMap;
 use std::io::ErrorKind;
+use std::sync::OnceLock;
+
+/// Process-wide latch so the shapeless-entry diagnostic prints once instead
+/// of once per parse (the parse runs on every durable read and RMW).
+static SHAPELESS_ENTRY_WARNED: OnceLock<std::sync::atomic::AtomicBool> = OnceLock::new();
 
 use super::SessionStore;
 use crate::platform::prefs::ModelSelectionRef;
@@ -332,10 +337,19 @@ fn parse_session_models(content: &str) -> Result<SessionModelsFile, serde_json::
                 parsed.decoded.insert(id, selection);
             }
             None => {
-                eprintln!(
-                    "[sessions] {SESSION_MODELS_FILE}: entry kept verbatim, \
-                     no saved_model_id to decode"
-                );
+                // parse_session_models runs on every durable read and every
+                // mutation RMW, so this diagnostic must not re-print per
+                // call: one line per process is enough to notice a
+                // shapeless entry, the file itself keeps it verbatim.
+                if !SHAPELESS_ENTRY_WARNED
+                    .get_or_init(|| std::sync::atomic::AtomicBool::new(false))
+                    .swap(true, std::sync::atomic::Ordering::Relaxed)
+                {
+                    eprintln!(
+                        "[sessions] {SESSION_MODELS_FILE}: entry kept verbatim, \
+                         no saved_model_id to decode (further occurrences silenced)"
+                    );
+                }
                 parsed.preserved.insert(id, entry);
             }
         }
