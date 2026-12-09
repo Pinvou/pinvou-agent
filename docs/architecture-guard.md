@@ -16,6 +16,12 @@ python scripts/architecture-guard.py
 - Rust feature 不得反向依赖 `app`。
 - Rust `platform` 不得反向依赖 `app` 或 `features`。
 - Rust feature 不得新增或扩大循环依赖，也不得增加现有循环内部的依赖边和引用。
+- crate 根的 glob 导入（`use crate::x::*;` 形态）、crate 根别名的歧义
+  跨文件解析、以及无法唯一归账的模块路径声明（`#[path]`/内联 `mod` 的
+  歧义组合）逐一计数（`rust_crate_root_glob_imports` /
+  `rust_crate_root_alias_ambiguous` / `rust_module_path_ambiguous`）：
+  它们是词法解析器的可计数不确定性，登记上限内允许存量、新增即红
+  （2026-12 随开放树重推导增补，扫描器换成逐词法解析器后可见）。
 - 平台 `target_os` 分支应位于 platform adapter 或组合根；PowerShell、注册表、
   `xdg-open` 等实现细节应位于 platform adapter。合理例外按下文显式登记。
 - `#[tauri::command]` 必须位于 `app/commands/` 路径下，`generate_handler!` 条目以

@@ -842,14 +842,14 @@ def scan_frontend(root: Path) -> dict[str, Counter[str]]:
                     target = frontend_import_target(match.group(1), resolved, src_root)
                     if target and target.is_relative_to(app_root):
                         feature = resolved.relative_to(feature_root).parts[0]
-                        rules["frontend_feature_imports_app"][f"{feature}->{match.group(1)}"] += 1
+                        _rule(rules, "frontend_feature_imports_app")[f"{feature}->{match.group(1)}"] += 1
         if not resolved.is_relative_to(platform_root):
             count = len(tauri_pattern.findall(text))
             if count:
-                rules["frontend_tauri_global_outside_platform"][relative] += count
+                _rule(rules, "frontend_tauri_global_outside_platform")[relative] += count
         count = len(user_agent_pattern.findall(text))
         if count:
-            rules["frontend_user_agent_platform_detection"][relative] += count
+            _rule(rules, "frontend_user_agent_platform_detection")[relative] += count
     return rules
 
 
@@ -1056,21 +1056,36 @@ def count_platform_cfgs(text: str) -> int:
     return count
 
 
+RUST_RULE_KEYS = (
+    "rust_feature_depends_on_app",
+    "rust_crate_root_glob_imports",
+    "rust_crate_root_alias_ambiguous",
+    "rust_module_path_ambiguous",
+    "rust_platform_depends_on_upper_layer",
+    "rust_cyclic_feature_dependencies",
+    "rust_target_cfg_outside_adapter",
+    "rust_platform_details_outside_adapter",
+    "rust_tauri_commands_outside_app",
+    "rust_tauri_handler_outside_app",
+    "rust_external_group_kill_spawn",
+    "rust_cli_reaches_past_pinvou3_lib",
+)
+
+
+def _rule(rules, name):
+    """写出端统一取计数器：登记表删除了规则而写出场点仍在时，以此
+    命名失败代替裸 KeyError——compare() 的同文案（「未经退役删除检测
+    规则」）由此在扫描期即出现，而不是等移除完整到能进 compare
+    （round-9 评审）。"""
+    counter = rules.get(name)
+    if counter is None:
+        raise ValueError(
+            f"detection rule removed from the scanner without retirement: {name}")
+    return counter
+
+
 def scan_rust(root: Path) -> tuple[dict[str, Counter[str]], list[list[str]]]:
-    rules: dict[str, Counter[str]] = {
-        "rust_feature_depends_on_app": Counter(),
-        "rust_crate_root_glob_imports": Counter(),
-        "rust_crate_root_alias_ambiguous": Counter(),
-        "rust_module_path_ambiguous": Counter(),
-        "rust_platform_depends_on_upper_layer": Counter(),
-        "rust_cyclic_feature_dependencies": Counter(),
-        "rust_target_cfg_outside_adapter": Counter(),
-        "rust_platform_details_outside_adapter": Counter(),
-        "rust_tauri_commands_outside_app": Counter(),
-        "rust_tauri_handler_outside_app": Counter(),
-        "rust_external_group_kill_spawn": Counter(),
-        "rust_cli_reaches_past_pinvou3_lib": Counter(),
-    }
+    rules: dict[str, Counter[str]] = {name: Counter() for name in RUST_RULE_KEYS}
     rust_root = root / "pinvou3-app/src-tauri/src"
     rust_files = list(source_files(root, "pinvou3-app/src-tauri/src", {".rs"}))
     module_paths, ambiguous_module_paths, aliases = rust_module_paths(rust_files, rust_root)
@@ -1087,7 +1102,7 @@ def scan_rust(root: Path) -> tuple[dict[str, Counter[str]], list[list[str]]]:
         crate_root_alias_references(lib_text, aliases, (), exported)
         macro_risk = rust_root_macro_alias_risk(lib_text)
         if macro_risk:
-            rules["rust_crate_root_alias_ambiguous"][normalize(lib_rs, root)] += macro_risk
+            _rule(rules, "rust_crate_root_alias_ambiguous")[normalize(lib_rs, root)] += macro_risk
         for local, canonical in exported.items():
             if local in aliases and aliases[local] != canonical:
                 ambiguous_module_paths.add(lib_rs)
@@ -1129,22 +1144,22 @@ def scan_rust(root: Path) -> tuple[dict[str, Counter[str]], list[list[str]]]:
         module_path = module_paths[resolved]
         layer_path = canonical_crate_module_path(module_path, aliases)
         if resolved in ambiguous_module_paths:
-            rules["rust_module_path_ambiguous"][relative] += 1
+            _rule(rules, "rust_module_path_ambiguous")[relative] += 1
         references = crate_references(text, aliases, module_path, extern_aliases)
         for layer, target in references:
             if target == "<alias-ambiguous>":
-                rules["rust_crate_root_alias_ambiguous"][relative] += 1
+                _rule(rules, "rust_crate_root_alias_ambiguous")[relative] += 1
             elif target == "*":
-                rules["rust_crate_root_glob_imports"][relative] += 1
+                _rule(rules, "rust_crate_root_glob_imports")[relative] += 1
             elif layer == "features" and target == ROOT_MODULE:
-                rules["rust_crate_root_glob_imports"][relative] += 1
+                _rule(rules, "rust_crate_root_glob_imports")[relative] += 1
         if len(layer_path) >= 2 and layer_path[0] == "features":
             source_feature = layer_path[1]
             for layer, target in references:
                 if target == "*" or (layer == "features" and target == ROOT_MODULE):
                     continue
                 if layer == "app":
-                    rules["rust_feature_depends_on_app"][f"{source_feature}->{target}"] += 1
+                    _rule(rules, "rust_feature_depends_on_app")[f"{source_feature}->{target}"] += 1
                 elif layer == "features" and target != source_feature:
                     graph[source_feature].add(target)
                     feature_edge_counts[(source_feature, target)] += 1
@@ -1153,7 +1168,7 @@ def scan_rust(root: Path) -> tuple[dict[str, Counter[str]], list[list[str]]]:
                 if target == "*":
                     continue
                 if layer in {"app", "features"}:
-                    rules["rust_platform_depends_on_upper_layer"][
+                    _rule(rules, "rust_platform_depends_on_upper_layer")[
                         f"{relative}->{layer}::{target}"
                     ] += 1
         target_count = count_platform_cfgs(text)
@@ -1162,7 +1177,7 @@ def scan_rust(root: Path) -> tuple[dict[str, Counter[str]], list[list[str]]]:
             and not target_cfg_allowed(relative)
             and not file_exception_allowed(text, "target-cfg")
         ):
-            rules["rust_target_cfg_outside_adapter"][relative] += target_count
+            _rule(rules, "rust_target_cfg_outside_adapter")[relative] += target_count
         if (
             not platform_detail_allowed(relative)
             and not file_exception_allowed(text, "platform-detail")
@@ -1171,15 +1186,15 @@ def scan_rust(root: Path) -> tuple[dict[str, Counter[str]], list[list[str]]]:
                 len(pattern.findall(text)) for pattern in platform_detail_patterns
             )
             if detail_count:
-                rules["rust_platform_details_outside_adapter"][relative] += detail_count
+                _rule(rules, "rust_platform_details_outside_adapter")[relative] += detail_count
         command_count = len(tauri_command_pattern.findall(text))
         if command_count and "/app/commands/" not in f"/{relative}":
-            rules["rust_tauri_commands_outside_app"][relative] += command_count
+            _rule(rules, "rust_tauri_commands_outside_app")[relative] += command_count
         external_kill_count = sum(
             len(pattern.findall(text)) for pattern in external_group_kill_patterns
         )
         if external_kill_count:
-            rules["rust_external_group_kill_spawn"][relative] += external_kill_count
+            _rule(rules, "rust_external_group_kill_spawn")[relative] += external_kill_count
         for handler in tauri_handler_pattern.findall(text):
             for entry in re.findall(
                 r"(?:^|,)\s*([A-Za-z_][A-Za-z0-9_:]*)\s*(?=,|$)", handler
@@ -1187,7 +1202,7 @@ def scan_rust(root: Path) -> tuple[dict[str, Counter[str]], list[list[str]]]:
                 if not entry.startswith("commands::") and not entry.startswith(
                     "crate::app::commands::"
                 ):
-                    rules["rust_tauri_handler_outside_app"][f"{relative}:{entry}"] += 1
+                    _rule(rules, "rust_tauri_handler_outside_app")[f"{relative}:{entry}"] += 1
     # The CLI crates reach the app through the pinvou3_lib surface only: no
     # direct foundation (deepseek_tui) or Tauri references, so the headless
     # build cannot silently couple to the GUI stack or skip the app's own
@@ -1208,15 +1223,15 @@ def scan_rust(root: Path) -> tuple[dict[str, Counter[str]], list[list[str]]]:
             len(pattern.findall(code_lines)) for pattern in cli_reference_patterns
         )
         if reference_count:
-            rules["rust_cli_reaches_past_pinvou3_lib"][normalize(path, root)] += (
-                reference_count
-            )
+            _rule(rules, "rust_cli_reaches_past_pinvou3_lib")[
+                normalize(path, root)
+            ] += reference_count
 
     cycles = strongly_connected_components(graph)
     for source_target, count in feature_edge_counts.items():
         source, target = source_target
         if any({source, target}.issubset(set(cycle)) for cycle in cycles):
-            rules["rust_cyclic_feature_dependencies"][f"{source}->{target}"] = count
+            _rule(rules, "rust_cyclic_feature_dependencies")[f"{source}->{target}"] = count
     return rules, cycles
 
 
@@ -1237,7 +1252,7 @@ def scan_resources(root: Path) -> dict[str, Counter[str]]:
         except OSError:
             continue
         if magic.startswith(b"MZ") or magic == b"\x7fELF":
-            rules["common_platform_binaries"][normalize(path, root)] += 1
+            _rule(rules, "common_platform_binaries")[normalize(path, root)] += 1
     return rules
 
 
@@ -1503,7 +1518,13 @@ def parse_args() -> argparse.Namespace:
 def main() -> int:
     args = parse_args()
     root = args.root.resolve()
-    state = current_state(root)
+    try:
+        state = current_state(root)
+    except ValueError as error:
+        # 扫描期完整性失败（round-9 评审：登记表删除了规则而写出场点
+        # 仍在）以命名消息退出，不再裸 KeyError 栈回溯。
+        print(f"architecture guard: {error}", file=sys.stderr)
+        return 2
     if args.print_current:
         print(json.dumps(state, indent=2, ensure_ascii=False))
         return 0
