@@ -208,6 +208,10 @@ test('Web navigation retains only the live child receipt during remote terminal 
 
 test('Web routes late child recovery to an unopened session without claiming a foreground turn', async () => {
   const rt = bootWebBridge();
+  // sendMessage passes the posture admission gate: resolve a non-Auto posture
+  // (this scenario exercises recovery routing, not the gate; fail-closed
+  // refuses the turn when the lookup resolves null).
+  rt.setHandler('get_mode_state', async () => ({ mode: 'plan' }));
   rt.setHandler('web_access_load_session_chunk', ({ id }) => savedWithParentTurn(id));
   assert.equal(await rt.sessions.switchToSession('other'), true);
   rt.emit('chat:transient_error', childRecoveryPayload('parent'));
@@ -246,6 +250,10 @@ test('Web recovery terminal settles the foreground notice without settling a liv
 
 test('Web recovery send retains a waiting child and removes a settled child notice', async () => {
   const rt = bootWebBridge();
+  // Posture admission gate (see the late-child-recovery test above): a
+  // resolvable non-Auto posture admits the turn; unhandled invokes resolve
+  // null and the fail-closed gate would refuse it.
+  rt.setHandler('get_mode_state', async () => ({ mode: 'plan' }));
   rt.setHandler('web_access_load_session_chunk', ({ id }) => savedWithParentTurn(id));
   await rt.sessions.switchToSession('parent');
   rt.emit('chat:transient_error', childRecoveryPayload('parent'));
@@ -287,11 +295,17 @@ for (const operation of ['append', 'edit_last']) {
 
 test('Web recovery rejected edit retains new child receipts without resurrecting a recovered one', async () => {
   const rt = bootWebBridge();
+  // editLastTurn/sendMessage both pass the posture admission gate: resolve a
+  // non-Auto posture (see the late-child-recovery test above).
+  rt.setHandler('get_mode_state', async () => ({ mode: 'plan' }));
   rt.setHandler('web_access_load_session_chunk', ({ id }) => savedWithParentTurn(id));
   await rt.sessions.switchToSession('parent');
   rt.emit('chat:transient_error', childRecoveryPayload('parent'));
   const edit = rt.defer('edit_last_turn');
   const result = rt.interaction.editLastTurn('Replacement');
+  // The posture gate resolves get_mode_state before admission raises busy;
+  // let that async lookup settle before asserting the busy latch.
+  await new Promise((resolve) => { setImmediate(resolve); });
   try {
     assert.equal(rt.view().busy, true);
     assert.equal(rt.view().chatItems.filter(modelRecovery.isActiveChildRecoveryNotice).length, 1);

@@ -17,7 +17,7 @@ mkdirSync(path.join(temp, 'features', 'conversation'), { recursive: true });
 mkdirSync(path.join(temp, 'features', 'codex'), { recursive: true });
 mkdirSync(path.join(temp, 'features', 'multiagent'), { recursive: true });
 mkdirSync(path.join(temp, 'shared'), { recursive: true });
-for (const file of ['conversation-model.js', 'deepseek-conversation.js']) {
+for (const file of ['conversation-model.js', 'deepseek-conversation.js', 'model-recovery.js']) {
   copyFileSync(path.join(root, 'src', 'features', 'conversation', file), path.join(temp, 'features', 'conversation', file));
 }
 copyFileSync(path.join(root, 'src', 'features', 'codex', 'code-native-lane.js'), path.join(temp, 'features', 'codex', 'code-native-lane.js'));
@@ -25,6 +25,7 @@ copyFileSync(path.join(root, 'src', 'features', 'multiagent', 'spawn-aggregation
 copyFileSync(path.join(root, 'src', 'shared', 'internal-message.mjs'), path.join(temp, 'shared', 'internal-message.mjs'));
 copyFileSync(path.join(root, 'src', 'shared', 'shell-tools.mjs'), path.join(temp, 'shared', 'shell-tools.mjs'));
 copyFileSync(path.join(root, 'src', 'shared', 'path-utils.js'), path.join(temp, 'shared', 'path-utils.js'));
+copyFileSync(path.join(root, 'src', 'shared', 'i18n.js'), path.join(temp, 'shared', 'i18n.js'));
 
 try {
   const {
