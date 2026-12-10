@@ -956,7 +956,7 @@ mod tests {
         download_knowledge_model_candidate_with(
             &reqwest::Client::new(),
             &candidate,
-            &[base_url.clone()],
+            std::slice::from_ref(&base_url),
             &manifest,
             |value| progress.push(value),
             || false,
@@ -1005,7 +1005,7 @@ mod tests {
         let result = download_knowledge_model_candidate_with(
             &reqwest::Client::new(),
             &candidate,
-            &[base_url.clone()],
+            std::slice::from_ref(&base_url),
             &[KnowledgeModelFile {
                 source_path: "config.json",
                 destination_path: "config.json",
@@ -1321,7 +1321,7 @@ mod tests {
         let result = download_knowledge_model_candidate_with(
             &reqwest::Client::new(),
             &candidate,
-            &[base_url.clone()],
+            std::slice::from_ref(&base_url),
             &[KnowledgeModelFile {
                 source_path: "config.json",
                 destination_path: "config.json",
