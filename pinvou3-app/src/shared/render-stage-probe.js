@@ -193,6 +193,12 @@
   // 挂在 begin（探针最高频入口）上摊销，任何会话的后续活动都会清其它 sid
   // 的滞留条目。
   function sweepStaleThrottled() {
+    // lastStallRecordAt 与环形缓冲同周期修剪：会话 id 消失于 currentBySession
+    // 后不再需要节流窗口（有界口径覆盖全部状态存储，round-10 审）。
+    const throttleKeys = Object.keys(lastStallRecordAt);
+    for (let i = 0; i < throttleKeys.length; i++) {
+      if (!currentBySession[throttleKeys[i]]) delete lastStallRecordAt[throttleKeys[i]];
+    }
     const keys = Object.keys(currentBySession);
     for (let i = 0; i < keys.length; i++) {
       const entry = currentBySession[keys[i]];

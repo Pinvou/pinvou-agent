@@ -390,7 +390,10 @@ impl Drop for Fixture {
         };
         self.process.take();
         if !exited && let Some(temporary) = self.temporary.take() {
-            // The outer owned process scope removes this only after its Job is empty.
+            // Intentionally retained for post-mortem: keep() only disables the
+            // RAII deletion and nothing else removes this directory — a
+            // failed-run fixture (with its identity receipt) survives for
+            // manual inspection of the unverified-exit case.
             let _quarantine = temporary.keep();
             eprintln!("retention directory quarantined until the outer scope retires");
         }

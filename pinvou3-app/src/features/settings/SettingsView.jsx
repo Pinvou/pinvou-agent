@@ -574,7 +574,7 @@ function hasStoredCredential(record) {
         trimInputs: true,
         noAuth,
       });
-       
+
       function normalizeConnectionTestResult(value, isCodingPlanProvider) {
         if (value && typeof value === 'object' && !Array.isArray(value)) {
           const code = String(value.code || (value.ok ? 'ok' : 'unknown'));
@@ -707,7 +707,7 @@ function hasStoredCredential(record) {
           setBaseUrlPortError(null);
           return true;
         }
-        const port = /^\d+$/.test(trimmed) ? Number(trimmed) : NaN;  
+        const port = /^\d+$/.test(trimmed) ? Number(trimmed) : NaN;
         if (!Number.isSafeInteger(port) || port < 1 || port > 65535) {
           setBaseUrlPortError(settingsCopy.localPortInvalid);
           return false;
@@ -2799,7 +2799,7 @@ function hasStoredCredential(record) {
       );
     };
 
-     
+
         // eslint-disable-next-line no-unused-vars, sonarjs/cognitive-complexity -- contract slot parameters kept; the settings page aggregates many form branches, splitting needs a dedicated design
     const SettingsView = ({ activeTheme, colorScheme, onColorSchemeChange, language, setLanguage, superPerm, setSuperPerm, taskCompletedNotif, setTaskCompletedNotif, inputNeededNotif, setInputNeededNotif, setSettingsToast, searchProvider, setSearchProvider, enabledSearchProviders = DEFAULT_ENABLED_SEARCH_PROVIDERS, onAddSearchProvider, onDeleteSearchProvider, searchApiKey: _searchApiKey, setSearchApiKey, searchHasSavedKey: _searchHasSavedKey, savedModels, activeModelId, onSaveModel, onDeleteModel, onSetActiveModel, onSaveSearchConfig, onConfirmSearchConfig, onMemoryEnabledChange, onPetEnabledChange, searchNeedsRestart: _searchNeedsRestart, languageNeedsRestart: _languageNeedsRestart, bs, t, sidebarDateGrouping = true, onSidebarDateGroupingChange, chatStreamingAnimation = true, onChatStreamingAnimationChange, updateFocusTick, onCloseSettings, initialSection = 'general' }) => {
       const settingsCopy = /** @type {typeof t.uiSettingsDetail} */ (t.uiSettingsDetail);
@@ -2924,7 +2924,7 @@ function hasStoredCredential(record) {
       useEffect(() => {
         if (!canUseComputerUse || !bridge.available || !bridge.computerUse) return;
         bridge.computerUse.refreshStatus(bs && bs.activeSessionId).catch(() => {});
-         
+
       // eslint-disable-next-line react-hooks/exhaustive-deps -- dependency list manually reviewed: completing it would cause duplicate requests or polling loops
       }, []);
       useEffect(() => {

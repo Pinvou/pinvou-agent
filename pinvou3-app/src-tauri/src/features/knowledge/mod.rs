@@ -70,7 +70,6 @@ pub struct ScanState {
     /// 渲染它。上游 #566 曾在无 CLI 消费的树上删字段,本仓 CLI 在用,恢复。
     pub roots: Vec<String>,
     pub scanned: u64,
-    pub started_at: i64,
     /// Raw entries enumerated pre-prune. The GUI ignores this; the headless
     /// `scan start` stall bound watches it because a pruned-heavy tree can
     /// legitimately spend the whole stall window between two countable
@@ -1878,7 +1877,6 @@ mod tests {
         let state = Mutex::new(ScanState {
             roots: Vec::new(),
             raw_seen: 0,
-            started_at: 0,
             running: true,
             phase: "scanning".into(),
             scanned: 7,

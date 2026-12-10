@@ -820,10 +820,14 @@ try {
   'search and fetch cards must preserve their actual tool names instead of translated titles');
   assert.ok(!conversationView.includes('`搜索“${query.length') && !conversationView.includes('`抓取 ${details.target}`'),
     'search and fetch tool names must not be replaced by Chinese action phrases');
-  assert.ok(conversationView.includes('const [open, setOpen] = useState(false)')
-    && !conversationView.includes('setOpen(autoOpen)')
-    && !chatView.includes('shouldAutoOpenToolGroup='),
-  'tool groups must keep a user-owned expansion state instead of opening and closing with execution status');
+  // ToolGroup 的运行契约（round-10 审）：mount 时以 running 初始化、运行
+  // 起步一次性自动展开（wasRunning 渲染期闩），此后尊重用户手动收起——
+  // 不再随 running 收尾自动收起。运行中的 auto-open 闩是 ToolGroup 独有
+  // 形态，pin 住它的存在；其余组仍用 useState(false) 的纯用户态。
+  assert.ok(conversationView.includes('const [open, setOpen] = useState(running);')
+    && conversationView.includes('const [wasRunning, setWasRunning] = useState(running);')
+    && conversationView.includes('if (running && !wasRunning) {'),
+  'tool groups must keep the one-shot running-onset auto-expand latch and honor user collapse afterwards');
   assert.ok(chatView.includes('const transition = transitionConversationScrollState({')
     && chatView.includes('autoScrollRef.current = transition.following'),
     'DeepSeek streaming must pause auto-follow while the user reads history');

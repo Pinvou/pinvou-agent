@@ -300,7 +300,6 @@ const OutputLivePreview = ({ o, onOpen, outPreviewCache, runQueuedPreview, remem
           if (!visible) { setPv({ idle: true }); return () => { alive = false; }; }
           // 本机知识文件不是 Session 产物；Web 端不读取任意主机路径。
           if (isWeb) { setPv({ kind: 'fallback' }); return () => { alive = false; }; }
-           
           setPv({ loading: true });
           setFrameReady(false);
           const timer = setTimeout(() => {
@@ -1790,7 +1789,7 @@ const OutputLivePreview = ({ o, onOpen, outPreviewCache, runQueuedPreview, remem
                 </div>
               )}
       {/* eslint-disable-next-line sonarjs/no-unenclosed-multiline-block -- single-line blocks are this file's existing style; bulk re-wrapping would flood the diff */}
-              <button type="button" onClick={() => { setAddToKb(null); if (!outputsOnly) setSub('kb'); setNewColl({ name: '', category: '' }); }} className={`w-full px-4 py-2.5 rounded-xl text-[13px] font-medium ${soft}`}>+ {t.kbNewColl}</button>
+              <button type="button" onClick={() => { setAddToKb(null); if (!outputsOnly) setSub('kb'); setNewColl({ name: '', category: '' }); setCollError(''); }} className={`w-full px-4 py-2.5 rounded-xl text-[13px] font-medium ${soft}`}>+ {t.kbNewColl}</button>
             </KbDialog>
           )}
 

@@ -21,6 +21,9 @@ const LONGPRESS_MS = 350;
       };
       const onPointerDown = (e) => {
         if (e.button !== 0 || !kind) return;
+        // 会话行把拖拽 handler 挂在行标签按钮上（其自身标 data-drag-surface，
+        // 不可跳过）；其余按钮/输入（pin、more、confirm…）不带该标记，按下
+        // 即跳过，动作点击不会被拖拽接管。
         if (e.target && e.target.closest && e.target.closest('button:not([data-drag-surface]),input')) return;
         const rect = e.currentTarget.getBoundingClientRect();
         startRef.current = { x: e.clientX, y: e.clientY, rect };
@@ -57,9 +60,5 @@ const LONGPRESS_MS = 350;
       };
       return { handlers: { onPointerDown, onPointerMove, onPointerUp, onPointerCancel: clearPress }, guardClick };
     };
-
-    // ==========================================
-    // Render
-    // ==========================================
 
 export { useLongPressDrag };

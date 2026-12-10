@@ -2166,17 +2166,20 @@ fn index_finished(state: &IndexState, output: OutputMode) -> Result<CliOutcome, 
 }
 
 /// The JSON payload both index reporters share: the store state with the
-/// CLI's derived `phase` inserted (the app's job state carries no phase
-/// string — see [`display_phase`]).
+/// CLI's derived `phase` inserted. The app's `ImportJobState` now persists
+/// its own finer `phase` ("parsing"); the CLI deliberately overwrites it
+/// with its display vocabulary ("running") to keep this output contract
+/// stable across the app's state redesign — see [`display_phase`].
 fn index_payload(state: &IndexState) -> serde_json::Value {
     let mut value = serde_json::to_value(state).unwrap_or_default();
     value["phase"] = serde_json::json!(display_phase(state));
     value
 }
 
-/// The app's job state carries no phase string; derive the CLI's display
-/// phase from the surviving flags so the command's output contract (human
-/// and JSON) stays stable across the app's state redesign. `cancelled` is
+/// The CLI derives its display phase from the surviving flags — deliberately
+/// overriding the app's persisted finer-grained phase vocabulary so the
+/// command's output contract (human and JSON) stays stable across the app's
+/// state redesign. `cancelled` is
 /// part of that contract: without it a cancelled job (running=false with a
 /// job_id) is indistinguishable from a finished one, and a client polling
 /// until `done` would treat a cancelled import as completed.
@@ -2262,11 +2265,13 @@ mod phase_tests {
             failed_files: Vec::new(),
             // Timestamps nothing in these phase-derivation fixtures reads;
             // 0 keeps them a coherent "unset" epoch value.
-            started_at: 0,
             finished_at: 0,
+        started_at: 0,
         };
-        // The persisted phase carries the same vocabulary display_phase
-        // derives; mirror it so the fixture row stays self-consistent.
+        // Fixture-only mirror: display_phase derives "running" for a running
+        // flag while the app persists "parsing"; nothing under test reads
+        // `phase`, so this keeps the row shape-valid without asserting a
+        // real-vocabulary equivalence.
         state.phase = display_phase(&state).to_owned();
         state
     }

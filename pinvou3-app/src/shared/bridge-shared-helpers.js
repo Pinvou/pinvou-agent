@@ -45,10 +45,9 @@
     return !!candidate && typeof candidate === "object" && "value" in candidate;
   }
 
-  // Official removed the shared STATE_SLICE_FIELDS registry from this file
-  // (it lives locally in tauri/bridge.js and web/bridge/domain-adapter.js —
-  // locked by tests/bridge_state_domains.test.mjs); theirs' copy has no
-  // consumer on this tree, so it stays removed.
+  // 共享 STATE_SLICE_FIELDS 注册表保留在本文件：两条 lane 都经 create()
+  // 消费同一份（tests/bridge_state_domains.test.mjs 锁定「lane 不得本地
+  // 复制」的相反契约）。闭源树把它收进了 lane 本地——本仓不跟随。
 
   // 稳定语音错误码 → 三语文案键（原 tauri voice.js 与 web bridge.js 逐字同表，随
   // normalizeVoiceError 一并上收为模块级常量；两 lane 只读，无 deps）。
@@ -3280,7 +3279,9 @@
   async function compactNow() {
     const sid = state.activeSessionId;
     if (!sid) return;
-    try { await invoke("compact_now", { sessionId: state.activeSessionId }); } catch (e) {
+    // 调用也用入口时捕获的 sid：await 期间用户切会话的话，compact 应打在
+    // 发起压缩的会话上，错误通知也落在同一条会话（round-10 审）。
+    try { await invoke("compact_now", { sessionId: sid }); } catch (e) {
       const compactErr = String(e || "");
       addSystemItemFor(sid, bt("compactFail") + ": " + (compactErr.includes("session_engine_not_running") ? bt("compactInactive") : compactErr));
     }
@@ -6682,7 +6683,7 @@
     },
     // FE14 wave 5：双 lane 共享的桥接状态切片字段注册表（见上方注释）。
     STATE_SLICE_FIELDS,
-    beginModelRead,
+
     publishSettings,
     // F-FE13-2：assistant_done 时间线记录构建器（无 deps，静态共享）。
     buildAssistantDoneTimelineRecord,

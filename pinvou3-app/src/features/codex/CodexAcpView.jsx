@@ -1249,7 +1249,6 @@ export function CodexAcpView({
   }, []);
   const closeSubagentPanel = useCallback(() => {
     rememberScrollBeforeRightPanelChange();
-     
     setSubagentPanel(null);
   }, [rememberScrollBeforeRightPanelChange]);
   const toggleWorkspacePanel = useCallback(() => {
@@ -2548,7 +2547,6 @@ export function CodexAcpView({
         bridge.voice.cancelVoiceInput();
       }
     };
-     
   }, []);
 
   function handlePaste(event) {
@@ -3018,9 +3016,12 @@ export function CodexAcpView({
     const materializingDraft = !targetId;
     let operation = beginAcpSendOperation(targetId);
     if (!operation) return false;
-    if (voiceOperationId) bridge.voice.beginVoiceSubmission(voiceOperationId);
     setError('');
     try {
+      // 与下方守卫形态统一（bridge.voice?.…）：begin 移入 try——若某个
+      // bridge 变体没有 voice 面，未守卫的 begin 会在 finally 之外抛出、
+      // 跳过 finishAcpSendOperation 漏掉发送操作令牌（round-10 审）。
+      if (voiceOperationId) bridge.voice?.beginVoiceSubmission(voiceOperationId);
       if (!targetId) {
         const created = await createSession({
           shouldActivate: () => canApplyAcpSendOperation(operation),
@@ -3105,7 +3106,7 @@ export function CodexAcpView({
       setError(codexCopy.loginRequiredBeforeSend);
       return false;
     }
-    if (attachments.some(attachment => ['parsing', 'uploading'].includes(attachment.status))) {
+    if (attachments.some(isPendingAcpAttachment)) {
       setError(codexCopy.attachmentsParsing);
       return false;
     }

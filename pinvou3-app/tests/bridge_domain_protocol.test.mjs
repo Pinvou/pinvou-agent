@@ -557,7 +557,7 @@ for (const [domain, files] of Object.entries(protocolSources)) {
 // duplicate (header drift, superseded by the T4 lane bodies) was deleted —
 // its save_session_artifacts + rename_session call sites leave the shared
 // base; both live lane bodies keep them.
-const expectedSharedBaseHash = 'd63d332cafab1bc3c0a94ca3cb3f519cd8bdfe073a49941f933176a9e362cc84';
+const expectedSharedBaseHash = '81246f7cd006bb017597aa010338b706af33ab5f2035bb15bd319484af253288';
 const sharedBaseSource = fs.readFileSync(path.join(root, 'src', 'shared', 'bridge-shared-helpers.js'), 'utf8');
 const sharedBaseSignatures = [
   ...extractCalls(sharedBaseSource, 'invoke').map(call => `shared/bridge-shared-helpers.js:invoke:${call}`),

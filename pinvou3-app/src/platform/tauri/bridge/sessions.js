@@ -94,8 +94,9 @@ function pinvouSharedtauriSessions() {
   let scheduledRunOwnerTouchClock = 0;
   const scheduledRunOpenInFlight = Object.create(null);
   let sessionSwitchRequestToken = 0;
-  // Navigation marker only: the record and transcript remain owned by
-  // SessionStore. This prevents local working-set persistence for a proxy.
+  // 有界旁表：LRU 驱逐会话时暂存未发出的 composer 草稿，重建工作集时
+  // 恢复、purge 时失效。记录与转写仍归 SessionStore 所有；这里只管草稿
+  // （round-10 审：原注释被换成 remote-proxy 导航语义，与结构无关）。
   const evictedSessionDrafts = Object.create(null);
   // Factory scope so the shared scheduleHistoryRefresh cell (deps literal)
   // can close over them.
@@ -480,7 +481,10 @@ async function createNewSession() { return pinvouSharedtauriSessions().createNew
       });
       sessionStates[meta.id] = freshBuffer();
       sessionStates[meta.id].loadedFromDisk = true;
-      await refreshHistoryList();
+      // 刷新历史列表的失败不得伪装成"创建失败"：此时真实会话已在后端
+      // 存在且本地已注册，返回 null 会让调用方按发送失败契约重复创建
+      // （round-10 审）。
+      try { await refreshHistoryList(); } catch (e) { console.warn("background history refresh failed", e); }
       return meta.id;
     } catch (e) {
       console.warn("background create_session failed", e);

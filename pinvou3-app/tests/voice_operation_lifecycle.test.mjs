@@ -891,8 +891,8 @@ test("sends: dispatched sends settle their voice operation as accepted in both l
   );
   assert.match(
     codexSource,
-    /if \(voiceOperationId\) bridge\.voice\.beginVoiceSubmission\(voiceOperationId\);[\s\S]{0,200}?try \{[\s\S]{0,200}?if \(!targetId\) \{/,
-    "an ACP send parks its voice operation before dispatch — existing sessions keep the park, first-turn sends park on the draft target",
+    /try \{[\s\S]{0,400}?if \(voiceOperationId\) bridge\.voice\?\.beginVoiceSubmission\(voiceOperationId\);[\s\S]{0,200}?if \(!targetId\) \{/,
+    "an ACP send parks its voice operation before dispatch, inside the try so a missing voice surface cannot skip the finish — existing sessions keep the park, first-turn sends park on the draft target",
   );
   assert.match(
     codexSource,

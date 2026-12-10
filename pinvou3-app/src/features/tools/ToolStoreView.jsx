@@ -1484,7 +1484,9 @@ const withUiTimeout = (promise, timeoutMs, fallbackResult) => {
             ? authState?.status === 'connected'
             : (t.backendId ? (bs ? bs.installed : (toolStates[t.backendId] || false)) : false),
           authStatus: authState?.status || 'not_installed',
-          authMessage: authState?.message || '',
+          // authMessage/mcpConfigured/oauthTokenPresent 是闭源树的读侧契约位（开源
+// 树无人读取）——保留字段形状供上游对照，勿删（round-10 审：补披露注释）。
+authMessage: authState?.message || '',
           mcpConfigured: !!authState?.mcp_configured,
           oauthTokenPresent: !!authState?.oauth_token_present,
           // OAuth MCP 暂不下发 actions（后端 ready 未纳入 token 态），走 TsActionBtn

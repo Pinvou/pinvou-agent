@@ -203,11 +203,6 @@ pub const BLOCKED_PREFIXES: &[&str] = &[
     "/etc/sudoers",
     "/etc/ssh/",
     "/root/",
-    // macOS 的 root 用户家目录（`/root/` 在 macOS 上的对位物）；与
-    // `/root/` 同类的系统账户凭据存放区。回流必要支撑（community #876）：
-    // CLI 的生产别名钉 `/private/var/root/...` 经 `/private/{etc,var,tmp}`
-    // 别名展开后命中本表。
-    "/var/root/",
     "/var/log/auth",
     // 轮转日志(auth.log.1 / auth.log.2.gz / …)与上述备份家族是无法逐
     // 一枚举的开放家族:末分量 `*` 表示该分量按组件前缀匹配(清单自律

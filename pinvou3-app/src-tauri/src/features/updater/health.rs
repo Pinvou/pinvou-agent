@@ -90,7 +90,16 @@ fn read_record(path: &Path) -> Result<Option<UpdateHealthRecord>, String> {
             MAX_UPDATE_HEALTH_BYTES
         ));
     }
-    let payload = std::fs::read(path).map_err(|error| format!("读取更新健康状态失败: {error}"))?;
+    // 读走平台私有读原语（O_NOFOLLOW + 普通文件门 + 有界读）：元数据检查
+    // 与实际读取之间的换文件窗口由读侧自检兜底（round-10 审 TOCTOU）。
+    let payload = crate::platform::filesystem::read_private_data_file_bytes(path)
+        .map_err(|error| format!("读取更新健康状态失败: {error}"))?;
+    if payload.len() as u64 > MAX_UPDATE_HEALTH_BYTES {
+        return Err(format!(
+            "更新健康状态超过 {} bytes 上限",
+            MAX_UPDATE_HEALTH_BYTES
+        ));
+    }
     let record: UpdateHealthRecord = serde_json::from_slice(&payload)
         .map_err(|error| format!("解析更新健康状态失败: {error}"))?;
     validate_record(record).map(Some)
@@ -353,7 +362,10 @@ mod tests {
         }
     }
 
+    // 2000 次真实 fs 探针的延迟分布观测：断言为零（仅打印），跑进默认
+    // cargo test 只添 CI 噪声——#[ignore] 收口，需要观测时手动跑。
     #[test]
+    #[ignore = "latency benchmark: 2000 real fs probes, asserts nothing beyond read_record success"]
     fn missing_marker_probe_reports_manual_latency_distribution() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(UPDATE_HEALTH_FILE);

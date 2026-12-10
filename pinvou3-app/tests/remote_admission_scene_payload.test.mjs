@@ -119,9 +119,9 @@ const sceneSends = [
 // 头部 startsWith 剥离曾把机器标记漏进气泡与题名（round-10 审 M-10）。
 const guidePrefix = '请补全下面任务所需的信息：';
 const guideMarkedPayload = createDocumentWritingMessageMeta('写一份通知')
-  .pinvouPayloadText.replace('写一份通知', markSceneComposerBody('写一份通知', '(附件)'));
+  .pinvouPayloadText.replace('写一份通知', () => markSceneComposerBody('写一份通知', '(附件)'));
 const guidePromptPayload = createDocumentWritingMessageMeta('写一份通知')
-  .pinvouPayloadText.replace('写一份通知', markSceneComposerBody('', '(附件)'));
+  .pinvouPayloadText.replace('写一份通知', () => markSceneComposerBody('', '(附件)'));
 
 for (const runtime of ['tauri', 'web']) {
   test(`${runtime}: a guide-prefixed scene send keeps the machine mark out of the bubble`, () => {
