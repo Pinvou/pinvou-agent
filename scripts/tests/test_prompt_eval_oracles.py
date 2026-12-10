@@ -621,6 +621,63 @@ class CheckCodeStaleBytecodeTests(unittest.TestCase):
             finally:
                 suite._force_remove_tree = original
 
+class ResumeManifestShapeTests(unittest.TestCase):
+    """round-10 评审（P1）：续跑清单读取端的损坏形状收口——JSON 合法但
+    顶层不是对象（null/[]/42）与同族漏网的 scenarios 裸 KeyError 都必须
+    点名 manifest，而不是裸 AttributeError/TypeError/KeyError traceback。"""
+
+    @staticmethod
+    def _runnable_args(root):
+        template = root / "template"
+        template.mkdir(exist_ok=True)
+        (template / "settings.json").write_text(json.dumps({"advanced": {
+            "saved_models": [{"id": "fixture", "model": "synthetic-no-provider"}]}}))
+        binary = root / "synthetic-binary"
+        binary.write_text("not executed; subprocess is stubbed")
+        return SimpleNamespace(output=root / "output", home_template=template,
+                               model_id=["fixture"], binary=binary,
+                               cases="untrusted_data", variant="candidate", repetitions=1)
+
+    def test_non_object_resume_manifest_names_the_file(self):
+        # round-10 评审（P1）：续跑清单 JSON 合法但顶层不是对象（null/[]/
+        # 42）时，下游 .get/下标以裸 AttributeError/TypeError 出局且不带
+        # 路径——读取端必须与 JSON 损坏同口径命名拒绝。
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            args = self._runnable_args(root)
+            result = SimpleNamespace(stdout="invalid raw receipt\n",
+                                     stderr="synthetic stderr", returncode=1)
+            with patch.object(suite.subprocess, "run", return_value=result), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                suite.run(args)
+            manifest = root / "output" / "manifest.json"
+            self.assertTrue(manifest.exists())
+            for text in ("null", "[]", "42"):
+                manifest.write_text(text, encoding="utf-8")
+                with self.assertRaisesRegex(
+                        ValueError, r"manifest\.json: run manifest is not a JSON object"):
+                    suite.run(args)
+
+    def test_missing_scenarios_names_the_manifest(self):
+        # round-10 评审（P1）：漂移键缺键已由 round-6 的命名 KeyError 收口，
+        # 紧邻的 previous_cases = old["scenarios"] 是同族漏网——补进同一
+        # try 后缺 scenarios 也点名 manifest，而不是裸 KeyError traceback。
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            args = self._runnable_args(root)
+            result = SimpleNamespace(stdout="invalid raw receipt\n",
+                                     stderr="synthetic stderr", returncode=1)
+            with patch.object(suite.subprocess, "run", return_value=result), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                suite.run(args)
+            manifest = json.loads((root / "output" / "manifest.json").read_text())
+            del manifest["scenarios"]
+            (root / "output" / "manifest.json").write_text(json.dumps(manifest))
+            with self.assertRaisesRegex(
+                    ValueError, r"manifest\.json: run manifest missing key 'scenarios'"):
+                suite.run(args)
+
+
 if __name__ == "__main__":
     unittest.main()
 

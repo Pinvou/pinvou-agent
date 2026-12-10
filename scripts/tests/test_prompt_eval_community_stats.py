@@ -1164,6 +1164,27 @@ class SummaryReadPathNamingTests(unittest.TestCase):
             self.assertIn("results.jsonl:2: receipt row missing field 'variant'",
                           result.stderr.decode("utf-8", "replace"))
 
+    def test_stored_resume_manifest_rejects_non_object(self):
+        # round-10 评审（P1）：community 续跑清单 JSON 合法但顶层不是对象
+        # 时 stored.get 以裸 AttributeError 出局且不带路径——与 JSON 损坏
+        # 同口径命名拒绝（提取的 stored_resume_manifest 直测）。
+        scripts = Path(__file__).resolve().parents[1]
+        sys.path.insert(0, str(scripts))
+        spec = importlib.util.spec_from_file_location(
+            "eval_community_resume_shape_pin", scripts / "eval-prompt-community.py")
+        community = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(community)
+        with tempfile.TemporaryDirectory() as directory:
+            mf = Path(directory) / "manifest.json"
+            mf.write_text("null", encoding="utf-8")
+            with self.assertRaisesRegex(
+                    ValueError, r"manifest\.json: run manifest is not a JSON object"):
+                community.stored_resume_manifest(mf)
+            mf.write_text("{ not json", encoding="utf-8")
+            with self.assertRaisesRegex(
+                    ValueError, r"manifest\.json: unreadable run manifest JSON"):
+                community.stored_resume_manifest(mf)
+
     def test_runner_resume_set_build_names_receipt_row_missing_field(self):
         # round-8 评审 M-3：runner 续跑对账集 {r["variant"], ...} 原先裸
         # KeyError；缺聚合键的回执行点名回执文件与行号（load_receipts 逐行

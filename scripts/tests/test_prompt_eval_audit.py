@@ -272,6 +272,22 @@ class ReceiptReadNamingTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, r"response-1\.json: unreadable response"):
                 audit.audit(root)
 
+    def test_non_object_session_transcript_names_path(self):
+        # round-10 评审（P1）：会话转录 JSON 合法但顶层不是对象时
+        # ["messages"] 以裸 TypeError 出局且不被 (ValueError, KeyError)
+        # 捕获——与解析失败/缺键同口径点名文件（runner 路径上这是一个
+        # resume 前重烧向量）。与 session-id 遍历钉同口径直调 turn_blocks。
+        with tempfile.TemporaryDirectory() as directory:
+            trial = Path(directory)
+            (trial / "case.json").write_text(json.dumps({"prompts": ["p"]}), encoding="utf-8")
+            sessions = trial / "home" / "sessions"
+            sessions.mkdir(parents=True)
+            for text in ("null", "[]", "42"):
+                (sessions / "session.json").write_text(text, encoding="utf-8")
+                with self.assertRaisesRegex(
+                        ValueError, r"home/sessions/session\.json: unreadable session transcript"):
+                    audit.turn_blocks(trial, {"session_id": "session"}, 0)
+
     def test_manifest_missing_model_ids_names_manifest(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

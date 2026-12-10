@@ -45,6 +45,19 @@ audit.subprocess = sandbox.VerifierSubprocess
 cases.subprocess = sandbox.VerifierSubprocess
 
 
+def stored_resume_manifest(mf):
+    """续跑清单读取端（round-10 评审）：与 suite 驱动同口径——JSON 损坏
+    与顶层非对象（null/[]/42，stored.get 会以裸 AttributeError 出局且不
+    带路径）都命名拒绝。"""
+    try:
+        stored = json.loads(mf.read_text(encoding="utf-8"))
+    except ValueError as error:
+        raise ValueError(f"{mf}: unreadable run manifest JSON ({error})") from error
+    if not isinstance(stored, dict):
+        raise ValueError(f"{mf}: run manifest is not a JSON object")
+    return stored
+
+
 def trial_id(variant, repetition, case):
     # trial 目录名契约（round-9 评审）：sha256("<variant>:<repetition>:<case>")
     # 截 16 个 hex 字符。公式此前在驱动（写端）与汇总端（读端）各手写一份，
@@ -168,10 +181,7 @@ def _run_locked(args, output, extension=None, extension_kind=None):
     # 另占字段。（升版本前的输出目录没有 run_id 位，下面的 stored != manifest
     # 等值核对会先拒绝——不存在「延用旧内容哈希」的兼容路径。）
     if mf.exists():
-        try:
-            stored = json.loads(mf.read_text(encoding="utf-8"))
-        except ValueError as error:
-            raise ValueError(f"{mf}: unreadable run manifest JSON ({error})") from error
+        stored = stored_resume_manifest(mf)
         manifest["run_id"] = stored.get("run_id") or provenance.run_id(manifest)
         if stored != manifest:
             raise ValueError("resume requires identical protocol, sources, binaries and model")
