@@ -698,7 +698,7 @@ import memoryOrganizeImage from '../../assets/scheduled/memory-organize.jpg';
           result = await flushTextEdits();
           await saveChainRef.current.catch(() => {});
         }
-        return !!(!Object.keys(pendingPatchRef.current).length && (!result || result.ok !== false));
+        return !Object.keys(pendingPatchRef.current).length && (!result || result.ok !== false);
       }
 
       function editTextField(key, value) {

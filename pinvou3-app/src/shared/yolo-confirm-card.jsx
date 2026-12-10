@@ -11,6 +11,15 @@ import { createPortal } from 'react-dom';
 import { cardBtnCls } from './card-buttons.mjs';
 
 // copy = { title, body, hint, ok, cancel } (the i18n keys differ per side; the caller maps them).
+/**
+ * @param {object} props
+ * @param {'dark'|'light'} props.theme
+ * @param {{ title: string, body: string, hint?: string, ok: string, cancel: string }} props.copy
+ * @param {string|null} props.error
+ * @param {boolean} props.busy
+ * @param {() => void} props.onConfirm
+ * @param {() => void} props.onCancel
+ */
 export function YoloConfirmCard({ theme, copy, error, busy, onConfirm, onCancel }) {
   const isDark = theme === 'dark';
   const dialogRef = useRef(/** @type {HTMLDivElement|null} */(null));
@@ -35,7 +44,7 @@ export function YoloConfirmCard({ theme, copy, error, busy, onConfirm, onCancel 
   // controls. Re-registering the listener is harmless and has no focus side
   // effects.
   useEffect(() => {
-    const onKey = (e) => {
+    const onKey = (/** @type {KeyboardEvent} */ e) => {
       if (e.key === 'Escape' && !busy) {
         e.preventDefault();
         onCancel();
