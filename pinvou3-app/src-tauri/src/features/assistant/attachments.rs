@@ -424,15 +424,43 @@ fn push_large_attachment_section(
         }
     };
     let (preview, total_lines) = attachment_preview(md);
+    // 抽取出过问题的超限附件（复审 P2，与 inline 臂的 round-25 review P2
+    // 同源）：落盘产物只是抽取诊断/残留片段。若仍宣称「完整内容已是纯文本」
+    // 并给出统计/聚合引导，模型会把诊断文本当全量数据作答。此处明确该路径
+    // 不是完整内容，并撤下数据集分析引导；抽取警告随后仍按原样附在段尾。
+    let extraction_degraded = a.warning.is_some();
+    let staged_note = if extraction_degraded {
+        format!(
+            "**注意:该文件抽取出现问题,路径 `{}` 落盘的只是抽取诊断/残留内容(共 {} 行),\
+             不是文件完整内容,不得当作数据集使用;完整内容请用 `read` 或 `file_search` \
+             重新读取原文件。**",
+            read_path, total_lines
+        )
+    } else {
+        format!(
+            "完整内容已是纯文本,共 {} 行,路径: `{}`",
+            total_lines, read_path
+        )
+    };
     out.push_str(&format!(
         "⚠️ 此文件约 ~{} tokens,过大,完整内容**没有**嵌入本消息。你只看到下面的开头预览,\
          **绝不能**只凭预览回答涉及全文/全表的问题。\n\
-         完整内容已是纯文本,共 {} 行,路径: `{}`\n\
+         {}\n\
          预览(仅开头几行):\n```\n{}```\n\
          需要完整内容时:\n",
-        a.token_estimate, total_lines, read_path, preview
+        a.token_estimate, staged_note, preview
     ));
-    if read_only_tools {
+    if extraction_degraded {
+        // 退化附件不提供「把落盘产物当数据集分析」的引导；只保留工具形态约束。
+        if read_only_tools {
+            out.push_str("- 当前会话只有只读工具;不要请求 bash、代码执行、write 或 edit\n");
+        } else {
+            out.push_str(
+                "- 如需保存修改版本,用 `write` 以相对路径写到当前工作区(即每轮元信息的 \
+                 `Current workspace` 目录);不要把上述落盘诊断当作数据集统计或聚合\n",
+            );
+        }
+    } else if read_only_tools {
         out.push_str(
             "- 通读/定位:用 `read(path=..., offset=..., limit=...)` 分页;输出截断时增加 offset 续读\n\
              - 当前会话只有只读工具;不要请求 bash、代码执行、write 或 edit\n",
@@ -756,7 +784,7 @@ pub(crate) fn prepare_native_user_message_in_dir(
 
 #[cfg(test)]
 mod read_only_prompt_tests {
-    use super::build_read_only_message_with_attachments;
+    use super::{build_message_with_attachments, build_read_only_message_with_attachments};
     use crate::features::files::file_ingest::IngestResult;
 
     fn attachment(markdown: String, token_estimate: u32) -> IngestResult {
@@ -801,6 +829,44 @@ mod read_only_prompt_tests {
         assert!(prompt.contains("不要请求 bash、代码执行、write 或 edit"));
         assert!(!prompt.contains("bash(command="));
         assert!(!prompt.contains("`write`"));
+    }
+
+    #[test]
+    fn degraded_large_attachment_labels_the_staged_diagnostics() {
+        // 复审 P2：预算耗尽时，抽取只剩诊断/残留的超限附件仍会走落盘段。
+        // 落盘路径不得顶着「完整内容」标签（小模型会把诊断文本当全量数据
+        // 作答），且两工具形态都不得保留数据集分析引导；抽取警告仍附段尾。
+        let workspace = tempfile::tempdir().unwrap();
+        let mut degraded = attachment("抽取诊断:所有工作表的值读取失败\n".repeat(200), 50_000);
+        degraded.warning = Some("spreadsheet extraction failed; only diagnostics retained".into());
+        let read_only = build_read_only_message_with_attachments(
+            "inspect".into(),
+            vec![degraded.clone()],
+            workspace.path(),
+            true,
+        );
+        assert!(!read_only.contains("完整内容已是纯文本"));
+        assert!(read_only.contains("不是文件完整内容"));
+        assert!(read_only.contains("不得当作数据集使用"));
+        assert!(read_only.contains("spreadsheet extraction failed"));
+        assert!(read_only.contains("不要请求 bash、代码执行、write 或 edit"));
+        assert!(!read_only.contains("bash(command="));
+
+        let with_tools =
+            build_message_with_attachments("inspect".into(), vec![degraded], workspace.path());
+        assert!(with_tools.contains("不是文件完整内容"));
+        assert!(with_tools.contains("不得当作数据集使用"));
+        assert!(!with_tools.contains("bash(command="));
+
+        // 健康超限附件不受影响：落盘路径仍是完整内容标签 + 数据集分析引导。
+        let healthy = build_read_only_message_with_attachments(
+            "inspect".into(),
+            vec![attachment("row\n".repeat(20_000), 50_000)],
+            workspace.path(),
+            true,
+        );
+        assert!(healthy.contains("完整内容已是纯文本"));
+        assert!(healthy.contains("read(path=..., offset=..., limit=...)"));
     }
 
     #[test]
