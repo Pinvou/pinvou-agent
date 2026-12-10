@@ -203,6 +203,19 @@ class ReadPathNamingTests(unittest.TestCase):
                 r"results\.jsonl:2: unreadable receipt line.*non-finite JSON constant NaN"):
                 audit.audit(root)
 
+    def test_overflow_numeral_row_is_an_unreadable_line(self):
+        # round-9 评审：1e400 不是运行器能产出的值（elapsed 是 round 过的
+        # 浮点）——经 json.loads 放行会流进统计并让 json.dumps 落盘裸
+        # 1e400。读取端按不可读行点名文件与行号。
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "results.jsonl").write_text(
+                '{"model_id": "m1"}\n{"elapsed_secs": 1e400}\n', encoding="utf-8")
+            with self.assertRaisesRegex(
+                ValueError,
+                r"results\.jsonl:2: unreadable receipt line.*non-finite JSON number 1e400"):
+                audit.audit(root)
+
     def test_manifest_directory_names_path_instead_of_raw_oserror(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

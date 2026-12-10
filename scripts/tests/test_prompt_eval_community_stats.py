@@ -1044,6 +1044,25 @@ class SummaryReadPathNamingTests(unittest.TestCase):
                 stderr = result.stderr.decode("utf-8", "replace")
                 self.assertIn("results.jsonl:2: unreadable receipt line", stderr, script)
                 self.assertIn("non-finite JSON constant NaN", stderr, script)
+    def test_overflow_numeral_receipt_row_is_an_unreadable_line(self):
+        # round-10 评审（N1）：1e400 形状的合法 JSON 数字词法不触发
+        # parse_constant（json 只对 NaN/Infinity 字面量调用它），却解析成
+        # inf 流入统计、再以裸 Infinity 落进汇总输出——此前 exit 0。
+        # 逐 float 词法拒绝非有限值，溢出行走与 NaN 同一条「不可读行」。
+        scripts = Path(__file__).resolve().parents[1]
+        for script in ("summarize-prompt-eval.py", "summarize-prompt-community.py"):
+            with tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                good = '{"model_id": "m", "variant": "v", "repetition": 0, "scenario": "s", "turn": 0, "passed": true}'
+                overflow_row = good[:-1] + ', "elapsed_secs": 1e400}'
+                (root / "results.jsonl").write_text(good + "\n" + overflow_row + "\n", encoding="utf-8")
+                result = subprocess.run(
+                    [sys.executable, str(scripts / script), str(root / "results.jsonl")],
+                    capture_output=True, timeout=60)
+                self.assertNotEqual(result.returncode, 0, script)
+                stderr = result.stderr.decode("utf-8", "replace")
+                self.assertIn("results.jsonl:2: unreadable receipt line", stderr, script)
+                self.assertIn("non-finite JSON number 1e400", stderr, script)
 
     def test_manifest_directory_is_named_not_treated_as_legacy(self):
         with tempfile.TemporaryDirectory() as directory:
