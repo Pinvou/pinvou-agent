@@ -5,10 +5,10 @@ description = "Pinvou 可复用知识库核心与自包含服务器"
 authors = ["pinvou"]
 license = "MIT"
 # edition 2024: aligned with the CodeWhale foundation and pinvou3-app;
-# requires rustc >= 1.85 — MSRV 1.90 aligned with the sibling workspaces
-# (the tauri 2.12 line sets their floor).
+# requires rustc >= 1.85 — MSRV 1.92 aligned with the sibling workspaces
+# (the tauri 2.13 line sets their floor).
 edition = "2024"
-rust-version = "1.90"
+rust-version = "1.92"
 default-run = "pinvou-knowledge-server"
 
 [lib]
@@ -67,18 +67,28 @@ server = [
 
 [dependencies]
 anyhow = { version = "1.0", optional = true }
-# Direct use stays on 0.22 (same line as age and the app's codewhale-tui); the
-# graph also carries a 0.23 copy via pem 4 (rcgen 0.14.10) and reqwest 0.13.
+# Hold on 0.22: this graph's remaining 0.22 requirers are hf-hub's embedded
+# stack behind fastembed (reqwest 0.12, ureq 2.12, ort-sys build-dep); the
+# full app-side chain is documented in pinvou3-app/src-tauri/Cargo.toml's
+# base64 note. age 0.13 no longer requires 0.22 — it moved to ^0.23, and the
+# graph's 0.23 copy arrives via age, pem 4 (rcgen 0.14) and reqwest 0.13.
 # Revisit the split once the upstreams realign on one line.
 base64 = "0.22"
 # 0.38 修 RUSTSEC-2026-0436（CFB/OLE2 解析器 panic/无界分配），与 pinvou3-app 同步收敛单版本。
-calamine = { version = "0.39", optional = true }
+# 0.40 起 ODS 错误单元格不再按字符串读出（"#DIV/0!" 等伪装成普通字符串），
+# 而是作为 Data::Error(CellErrorType) 出现（未识别的本地化错误文本经
+# CellErrorType::Other 原样保留）；parser.rs 的 cell_text 显式补 Data::Error
+# 臂，按错误渲染错误标记，不再当普通字符串。
+calamine = { version = "0.40", optional = true }
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde"], optional = true }
 encoding_rs = { version = "0.8", optional = true }
+# Hold 0.12: parking_lot 0.13 需要 rustc 1.95，高于本 workspace 的 1.92 地板；
+# 地板上移后再跟进。
 parking_lot = { version = "0.12", optional = true }
 rand = "0.10"
 # rusqlite 0.43 与底座 cc2adf8 对齐：libsqlite3-sys links="sqlite3" 全图唯一，
-# 必须与 pinvou3-tauri 同窗口跟进（CodeWhale#170 下游契约）。
+# 必须与 pinvou3-tauri 同窗口跟进（CodeWhale#170 下游契约）；0.44 需与
+# CodeWhale 同窗口，本仓不可单动。
 rusqlite = { version = "0.43.0", features = ["bundled"], optional = true }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", optional = true }
@@ -88,13 +98,13 @@ tokio = { version = "1.49", features = ["full"], optional = true }
 url = { version = "2", optional = true }
 
 axum = { version = "0.8", features = ["multipart"], optional = true }
-axum-server = { version = "0.8", default-features = false, features = ["tls-rustls"], optional = true }
+axum-server = { version = "0.9", default-features = false, features = ["tls-rustls"], optional = true }
 age = { version = "0.13", default-features = false, features = ["legacy"], optional = true }
 clap = { version = "4", features = ["derive", "env"], optional = true }
 flate2 = { version = "1", optional = true }
 futures-util = { version = "0.3", optional = true }
 mime_guess = { version = "2", optional = true }
-mdns-sd = { version = "0.21", optional = true }
+mdns-sd = { version = "0.22", optional = true }
 # 0.15 collapses with mdns-sd's transitive if-addrs into a single version (the former =0.14.0 pin forced two).
 # Only the server-gated tls.rs uses this crate directly; mdns-sd reads
 # interfaces at runtime through its own transitive if-addrs copy.
@@ -116,9 +126,11 @@ wait-timeout = { version = "0.2", optional = true }
 # fastembed applies to BOTH target tables below (same version hold; only the
 # feature set differs per platform). fastembed 5+ (7.5.0 as of 2026-10) pins
 # ort 2.0.0-rc.10..rc.15 prebuilt ONNX Runtime: rc.10 macOS minos 13.3, rc.11+
-# drops the x86_64-apple-darwin prebuilt, rc.13 needs glibc 2.38, and rc.14/15
-# additionally declare rust-version 1.92 > MSRV 1.90 — all violate the macOS 11
-# / Ubuntu 22.04 (glibc 2.35) / MSRV floors. Held at 4 until ort prebuilts comply.
+# drops the x86_64-apple-darwin prebuilt, and rc.13 needs glibc 2.38 — all
+# violate the macOS 11 / Ubuntu 22.04 (glibc 2.35) floors, which alone hold
+# this pin. rc.14/15 also declare rust-version 1.92; with the workspace MSRV
+# now at 1.92 that no longer exceeds the floor, so MSRV is not part of the
+# hold rationale. Held at 4 until ort prebuilts comply.
 [target.'cfg(windows)'.dependencies]
 fastembed = { version = "4", optional = true, default-features = false, features = ["ort-load-dynamic"] }
 

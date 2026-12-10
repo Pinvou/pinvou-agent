@@ -184,6 +184,11 @@ fn parse_spreadsheet(path: &Path) -> Result<String, String> {
 fn cell_text(value: &Data) -> String {
     match value {
         Data::Empty => String::new(),
+        // calamine 0.40 起 ODS 错误单元格不再伪装成 Data::String，而是
+        // Data::Error(CellErrorType)。按错误渲染其标记（"#DIV/0!" 等；未识别
+        // 的本地化错误文本经 CellErrorType::Other 原样保留），使错误在抽取
+        // 文本中保持可见，不再把错误单元格当普通字符串。
+        Data::Error(_) => value.to_string(),
         _ => value.to_string(),
     }
 }
