@@ -108,10 +108,10 @@
 
 ## 0. 当前状态（2026-12-11）
 
-- 当前公开维护头与父仓 gitlink：`285d1d99bd53aef09315a6c61b8ec934607bad30`（2026-12-11）。在 2026-12-10 头 `75b08f7e4` 上消费 2 个带 DCO 签署的公开维护提交（[CodeWhale #205](https://github.com/Pinvou/CodeWhale/pull/205)，把上游已发布的 serde_json 1.0.157 回移到 fork 根 lockfile；[#207](https://github.com/Pinvou/CodeWhale/pull/207)，Windows 凭据目录在 AV 瞬态锁下的打开重试）；早前批次仍为其祖先。父仓只消费已公开提交，不推进维护分支、不移动标签。
-- 实测历史：上游 v0.9.12 `dcd4c200f` 之上 144 个提交，r1 `1fafee7e2` 之上 129 个；141 个带 DCO sign-off。未签名的提交仍为 [Pinvou/CodeWhale#107](https://github.com/Pinvou/CodeWhale/pull/107) `f27672935`、[Pinvou/CodeWhale#116](https://github.com/Pinvou/CodeWhale/pull/116) `e9a7f48da1` 与 [Pinvou/CodeWhale#157](https://github.com/Pinvou/CodeWhale/pull/157) `687358f7e`（CodeWhale 仓 squash 合入未携带签署；父仓侧跟进提交带签署），2026-11-24 批的 21 个提交、2026-11-28 批的 7 个提交、2026-12-06 批的 6 个提交、2026-12-08 的兼容修复提交、2026-12-10 批的 7 个提交与 2026-12-11 的消费提交全部带签署，未签名集合不变；未签集合已不能由历史上两个提交所概括。保留已发布历史，不改写维护分支。
+- 当前公开维护头与父仓 gitlink：`8f6cdac70f52ca1f918f311bc4996dd05cdc8f93`（2026-12-11）。在 2026-12-10 头 `75b08f7e4` 上消费 3 个带 DCO 签署的公开维护提交（[CodeWhale #205](https://github.com/Pinvou/CodeWhale/pull/205)，把上游已发布的 serde_json 1.0.157 回移到 fork 根 lockfile；[#207](https://github.com/Pinvou/CodeWhale/pull/207)，Windows 凭据目录在 AV 瞬态锁下的打开重试；[#206](https://github.com/Pinvou/CodeWhale/pull/206)，Windows 凭据目录 DACL 重开并以核验属主为前提再施加保护 ACL）；早前批次仍为其祖先。父仓只消费已公开提交，不推进维护分支、不移动标签。
+- 实测历史：上游 v0.9.12 `dcd4c200f` 之上 145 个提交，r1 `1fafee7e2` 之上 130 个；142 个带 DCO sign-off。未签名的提交仍为 [Pinvou/CodeWhale#107](https://github.com/Pinvou/CodeWhale/pull/107) `f27672935`、[Pinvou/CodeWhale#116](https://github.com/Pinvou/CodeWhale/pull/116) `e9a7f48da1` 与 [Pinvou/CodeWhale#157](https://github.com/Pinvou/CodeWhale/pull/157) `687358f7e`（CodeWhale 仓 squash 合入未携带签署；父仓侧跟进提交带签署），2026-11-24 批的 21 个提交、2026-11-28 批的 7 个提交、2026-12-06 批的 6 个提交、2026-12-08 的兼容修复提交、2026-12-10 批的 7 个提交与 2026-12-11 的消费提交全部带签署，未签名集合不变；未签集合已不能由历史上两个提交所概括。保留已发布历史，不改写维护分支。
 - 不可变 tag `pinvou-v0.9.12-r3` 仍在 `61cb769be5b33abc64f64da4272f5b39a8b6c1fd`；r1 仍在 `1fafee7e26b60a59457a43bce50c63aa2ad9dbaf`。公开门禁仍要求 gitlink 等于维护头并验证 r3 标签，未放宽任何条件。
-- 实测 drift：634 files, +184555/-51250，净增 133305；388 个独立 `forkguard_*` 行为名（登记下限仍为 64）。原生 Windows 证据仅适用于原记录的执行提交，不扩展为本次集成树已执行；当前父仓 CI 和最终集成树审核仍须独立确认。
+- 实测 drift：634 files, +184852/-51280，净增 133572；388 个独立 `forkguard_*` 行为名（登记下限仍为 64）。原生 Windows 证据仅适用于原记录的执行提交，不扩展为本次集成树已执行；当前父仓 CI 和最终集成树审核仍须独立确认。
 
 ### 2026-12-11 公开维护头对齐（2 提交，`75b08f7e4`→`285d1d99b`；来源 PR [pinvou-agent#972](https://github.com/Pinvou/pinvou-agent/pull/972)）
 
@@ -120,6 +120,13 @@
 - 依赖面披露：父仓三个 lockfile 的 `serde_json` 1.0.157、serde 家族去 yank（1.0.230）与 `syn` 重钉已由父仓 [pinvou-agent#968](https://github.com/Pinvou/pinvou-agent/pull/968) 先行落地，本 PR 不携带 lockfile 改动、无 `Cargo.toml` 变更；src-tauri 与 pinvou-cli 的 cargo-deny advisories 硬门在该树上为绿。
 - MCP 契约镜像重钉：`_PINNED_CODEWHALE_GITLINK` `75b08f7e4`→`285d1d99b` 并附对齐注记（#205 只动 fork 自身 lock、#207 只动 `xai_credentials.rs` 的 Windows 打开重试，工具 schema 面零变化）；fast-gate 内的 gitlink tripwire 保持可红。
 - 验证：`fork-guard.sh --fast`（388 个独立行为名）、`verify-public-submodule.sh` 过渡期断言、`architecture-guard.py`、`scripts/tests` 全量 python/mjs 电池（含 MCP schema 契约镜像 83/83）在重钉后的树上通过；src-tauri、pinvou-knowledge、pinvou-cli 三个 workspace 的 `cargo check --locked` 通过。
+
+### 2026-12-11b 公开维护头对齐（1 提交，`285d1d99bd`→`8f6cdac70f`；随父仓依赖全面刷新批次 [pinvou-agent#973](https://github.com/Pinvou/pinvou-agent/pull/973)）
+
+- 公共门禁仍要求父仓 gitlink 等于公开维护头。公开维护分支沿 1 个带 DCO 签署的提交从 `285d1d99bd` 推进到 `8f6cdac70f`：[Pinvou/CodeWhale#206](https://github.com/Pinvou/CodeWhale/pull/206) squash，Windows 凭据目录打开被拒时仅以 DACL 权限重试，并在施加受保护 ACL 前核验目录属主为当前用户（`xai_credentials.rs` 及其测试，另含 fork-ci 文档面）；本批按既定过渡规则只更新消费点，保留 r3 标签及全部门禁；基线 `285d1d99bd` 仍是新头祖先。
+- guard 同步：登记头 `285d1d99bd`→`8f6cdac70f`、提交数 144→145（r1 之上 129→130）、sign-off 141→142、未签名集合不变（#107/#116/#157）；实测 drift 634 files +184555/−51250（净 +133305）→ 634 files +184852/−51280（净 +133572；累计口径移动 +297/−30，而 #206 自身 diff 为三文件 +327/−60——其改写的部分行是 base 之后新增的行，在累计口径中相互抵消）；`forkguard_*` 行为名 388→388；guard `EXPECTED_HEAD`/`EXPECTED_COMMITS`、两份 fork-policy 与两份修改清单、THIRD_PARTY_NOTICES 与 auto-compact/Windows 手册的 gitlink 叙事链、MCP schema 契约的钉定 gitlink 同步翻转。
+- MCP 契约镜像：#206 只动 `xai_credentials.rs` 的 Windows 打开/属主核验，工具 schema 面零变化；契约测试钉定 gitlink 同步翻转。
+- 验证：fork-guard --fast、verify-public-submodule、check-doc-anchors、mcp-server-contract-smoke 在合并树上通过（收尾轮复核）。
 
 ### 2026-12-10 公开维护头对齐（2026-12-10 批次 7 提交，`cf38ab2c8`→`75b08f7e4`；来源 PR [pinvou-agent#971](https://github.com/Pinvou/pinvou-agent/pull/971)）
 
