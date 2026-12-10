@@ -41,7 +41,7 @@ pinvou3 是一个本地算力桌面智能助手：`pinvou3-app/` 提供 Tauri 2.
 	branch = pinvou3-clean
 ```
 
-> 当前主干实际为：`[submodule "CodeWhale"]`（`path = CodeWhale`，无 `branch` 字段）+ `[submodule "private-runtimes/windows"]`（Windows 私有运行时，`update = none`；快照块 `branch` 字段指向内部仓分支（2026-11-20 r23 订正：公开仓 `Pinvou/CodeWhale` 现有同名分支 `pinvou3-clean` 且恰钉订正时点的现行 gitlink（r23 订正时点为 `687358f7efde`，2026-11-28 对齐批次后为 `44142616aa`；2026-12-08 对齐后已前移至 `cf38ab2c8`，见 `docs/fork-policy.md` §0），公开可解——「不随本仓库发布」仅指父仓快照原文，勿误读为该分支不可解）；快照块 `url` 字段亦已由内部 fork 地址改写为公开镜像，非快照原文）。
+> 当前主干实际为：`[submodule "CodeWhale"]`（`path = CodeWhale`，无 `branch` 字段）+ `[submodule "private-runtimes/windows"]`（Windows 私有运行时，`update = none`；快照块 `branch` 字段指向内部仓分支（2026-11-20 r23 订正：公开仓 `Pinvou/CodeWhale` 现有同名分支 `pinvou3-clean` 且恰钉订正时点的现行 gitlink（r23 订正时点为 `687358f7efde`，2026-11-28 对齐批次后为 `44142616aa`；2026-12-08 对齐后已前移至 `cf38ab2c8`；2026-12-10 对齐后已前移至 `75b08f7e4`，见 `docs/fork-policy.md` §0），公开可解——「不随本仓库发布」仅指父仓快照原文，勿误读为该分支不可解）；快照块 `url` 字段亦已由内部 fork 地址改写为公开镜像，非快照原文）。
 
 首次克隆或当前目录为空时先执行：
 
@@ -275,7 +275,7 @@ Windows 风险：
 |---|---|
 | library facade | pinvou3-app 需要把底座作为库调用 |
 | tool blocklist | Qwen3.6 可见工具需精简，且要防 tool_search 绕过（⚠️ 快照条目：blocklist 已于 2026-08-11 退役，现行以 `PINVOU3_ALLOWED_TOOLS` 正向白名单治理，见 `docs/tool-governance.md`） |
-| append_file / 大产物保护 | 本地慢 vLLM 和大文件生成依赖分块写（⚠️ 快照口径：`append_file` 系已退役工具名，分块写语义现行由 canonical `write` 64KiB 硬帽与分块写引导承接） |
+| append_file / 大产物保护 | 本地慢 vLLM 和大文件生成依赖分块写（⚠️ 快照口径：`append_file` 系已退役工具名，分块写语义现行由 canonical `write` 256KiB 硬帽与分块写引导承接） |
 | YOLO careful hook | 危险命令在 YOLO 下也要拦 |
 | project_context / skills 路径收窄 | GUI 助手不应乱读其他 AI 工具上下文 |
 | static prompt composer | pinvou3 用它密封系统 prompt，防上游新增块泄漏 |

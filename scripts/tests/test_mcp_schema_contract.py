@@ -22,18 +22,21 @@ upstream and is outside this mirror's scope):
   本文档中未被提及，则表示当前 MFJS 尚未提供官方支持……我们不保证它们能在
   最终的结构化输出中产生稳定、符合预期的结果" (mfjs-spec.zh.md, fetched
   2026-11-05);
-- the advisory keywords the document cannot express (title, $comment, $id,
-  minLength, maxLength, minimum, maximum, minItems, maxItems — the
-  annotation group is named outright: "暂不支持 title、$comment 等描述性
+- the advisory keywords the document cannot express (title, $comment, $id —
+  the annotation group is named outright: "暂不支持 title、$comment 等描述性
   元数据") are STRIPPED before validation, engine-side
-  (strip_mfjs_advisory_keywords) and in this mirror: removal is either
-  semantics-lossless (annotations) or loses only soft constraints (bounds),
-  so the tool still ships and the Moonshot wire carries only the documented
-  set — a schema carrying them is green here, not red, while other
-  providers keep receiving the full schema (malformed advisory values are
-  stripped too: kimi_parameters_strips_bounds_instead_of_rejecting_them);
+  (strip_mfjs_advisory_keywords) and in this mirror: removal is
+  semantics-lossless, so the tool still ships and the Moonshot wire carries
+  only the documented set — a schema carrying them is green here, not red,
+  while other providers keep receiving the full schema;
+- since CodeWhale #176 the inclusive bound keywords (minLength, maxLength,
+  minimum, maximum, minItems, maxItems) are no longer stripped:
+  kimi_parameters_rejects_bounds_instead_of_stripping_real_constraints
+  pins them as real constraints that fail closed (UnsupportedKeyword drops
+  the whole tool), and this mirror now treats them as fail-closed too;
 - the fail-closed set keeps the whole-tool drop: pattern, format, $schema,
-  prefixItems, exclusive bounds, and every other unlisted keyword has no
+  prefixItems, exclusive bounds, the inclusive bounds (above), and every
+  other unlisted keyword has no
   removal equivalent ("暂不支持使用 prefixItems 或 unevaluatedItems 等方式
   模拟实现元组", "暂不支持如 exclusiveMinimum，exclusiveMaximum，
   minContains, maxContains 等复杂校验定义") and the validator silently
@@ -174,7 +177,14 @@ SMOKE = ROOT / "scripts" / "mcp-server-contract-smoke.py"
 # terminal-tool hiding (#190); the mirrored Moonshot MFJS rules are unchanged.
 # 2026-12-06b: fc93cfb9 adds structured foreground-execution failure results
 # (#191); the mirrored Moonshot MFJS rules are unchanged.
-_PINNED_CODEWHALE_GITLINK = "cf38ab2c8ce3a2bf791bd9e86228790eb817459e"
+# 2026-12-10: 75b08f7e4 consumes CodeWhale #176 (Moonshot tool contracts):
+# strip_mfjs_advisory_keywords shrinks to the annotation set
+# (title/$comment/$id) and the inclusive bound keywords now fail closed
+# (kimi_parameters_rejects_bounds_instead_of_stripping_real_constraints);
+# the mirror's advisory tuple shrinks to three and the bounds fixtures flip
+# to fail-closed pins. #179's provider-neutral tool_schema_policy (default
+# auto) does not touch this face.
+_PINNED_CODEWHALE_GITLINK = "75b08f7e4379652b4b862ff7e40767ba082ccf15"
 PPTX_SERVER = ROOT / "pinvou3-app" / "resources" / "mcp-servers" / "pptx" / "server.py"
 
 
@@ -738,39 +748,51 @@ class SchemaContractWalkerTest(unittest.TestCase):
              "properties": {"n": {"type": "number", "default": 1.5}}}))
 
     def test_advisory_keywords_are_stripped_not_shipped(self):
-        # The advisory set is exactly the nine keywords the engine removes
-        # (title, $comment, $id, minLength, maxLength, minimum, maximum,
-        # minItems, maxItems); everything else on these nodes is documented
-        # (enum/default/description) and still validated after the strip.
+        # The advisory set is exactly the three annotation keywords the
+        # engine removes (title, $comment, $id); everything else on these
+        # nodes is documented (enum/default/description) and still validated
+        # after the strip.
         self.assertIsNone(_contract_message(
             {"type": "object",
              "properties": {"s": {"type": "string", "default": "x", "enum": ["x"],
-                                  "minLength": 1, "maxLength": 5, "title": "S"},
-                            "i": {"type": "integer", "default": 3, "enum": [3],
-                                  "minimum": -3, "maximum": 9},
-                            "a": {"type": "array", "items": {"type": "string"},
-                                  "minItems": 1, "maxItems": 5},
+                                  "title": "S"},
+                            "i": {"type": "integer", "default": 3, "enum": [3]},
+                            "a": {"type": "array", "items": {"type": "string"}},
                             "b": {"type": "boolean", "default": False},
                             "c": {"type": "string", "$comment": "hint",
                                   "$id": "https://example.invalid/s"}}}))
 
-    def test_malformed_advisory_bounds_are_stripped_not_rejected(self):
-        # The engine strips the bound keywords before validating any value
-        # (kimi_parameters_strips_bounds_instead_of_rejecting_them), so a
-        # malformed bound — foreign type placement, out-of-range literal,
-        # inverted range, explicit null — loses only the soft constraint
-        # and the tool ships. Red under the pre-strip mirror that validated
-        # bound values as if the document listed them.
-        self.assertIsNone(_contract_message(
-            {"type": "object",
-             "properties": {
-                 "a": {"type": "array", "items": {"type": "string"},
-                       "minLength": 1},
-                 "s": {"type": "string", "minLength": -1},
-                 "n": {"type": "number", "minimum": 5, "maximum": 1},
-                 "z": {"type": "number", "minimum": None},
-                 "t": {"type": "string", "minLength": None, "maxLength": 5},
-             }}))
+    def test_inclusive_bounds_fail_closed_instead_of_being_stripped(self):
+        # Since CodeWhale #176 the engine keeps the inclusive bound keywords
+        # as real constraints and fails closed instead of stripping them
+        # (kimi_parameters_rejects_bounds_instead_of_stripping_real_
+        # constraints), so the mirror drops the whole tool here too — even a
+        # well-formed bound, and a fortiori a malformed one (foreign type
+        # placement, out-of-range literal, inverted range, explicit null).
+        # Red under the pre-#176 mirror that stripped bounds as soft
+        # constraints and shipped the tool.
+        scalar_offenders = {"minLength": ("string", 1), "maxLength": ("string", 5),
+                            "minimum": ("number", 1), "maximum": ("number", 5)}
+        for keyword, (node_type, value) in scalar_offenders.items():
+            schema = {"type": "object",
+                      "properties": {"x": {"type": node_type, keyword: value}}}
+            message = _contract_message(schema)
+            self.assertIsNotNone(message, f"{keyword} must fail closed")
+            self.assertIn("unsupported keyword", message)
+        for keyword in ("minItems", "maxItems"):
+            schema = {"type": "object",
+                      "properties": {"x": {"type": "array",
+                                           "items": {"type": "string"},
+                                           keyword: 1}}}
+            message = _contract_message(schema)
+            self.assertIsNotNone(message, f"{keyword} must fail closed")
+            self.assertIn("unsupported keyword", message)
+        for malformed in ({"type": "string", "minLength": -1},
+                          {"type": "number", "minimum": None}):
+            schema = {"type": "object", "properties": {"x": malformed}}
+            message = _contract_message(schema)
+            self.assertIsNotNone(message, "a malformed bound fails closed too")
+            self.assertIn("unsupported keyword", message)
 
     def test_malformed_annotation_is_stripped_and_description_still_checked(self):
         # Annotations are stripped wholesale (values included), so a
