@@ -74,6 +74,10 @@ function connectorErrorCopy(errors, code) {
   return typeof copy === 'string' ? copy : '';
 }
 
+// 后端阶段 → 前端流程步的映射：authorize 失败发生在二维码已出之后，仍把
+// 卡片标红在 qr 步；register 阶段只有从 qr 步进入的才回 qr（直接 connect
+// 的注册失败标 connect）——删掉这段映射注释曾让下一个读者以为可以简化成
+// 直通（round-10 审：恢复 load-bearing 说明）。
 function connectorUiStep(flow, phase) {
   const active = String((flow && flow.active) || '').trim().toLowerCase();
   const normalizedPhase = String(phase || '').trim().toLowerCase();

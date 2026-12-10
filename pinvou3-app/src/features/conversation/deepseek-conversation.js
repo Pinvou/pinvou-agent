@@ -180,7 +180,7 @@ export function pairDeepSeekTimeline(events = [], options = {}) {
         // Number.isSafeInteger 复检(下方),消费面始终安全——原注释把收窄/
         // 放宽方向写反了,现按实际语义更正(round-8 审)。
         // eslint-disable-next-line unicorn/prefer-number-is-safe-integer -- acceptance here is deliberately wider (isInteger); the consumer re-guards with isSafeInteger before any indexing (see pairedTurnIndex)
-      turnIndex: Number.isInteger(event.ui_turn_index) ? event.ui_turn_index : null,
+          turnIndex: Number.isInteger(event.ui_turn_index) ? event.ui_turn_index : null,
         startedAt: null,
         completedAt: null,
         status: 'incomplete',
@@ -188,7 +188,7 @@ export function pairDeepSeekTimeline(events = [], options = {}) {
         error: null,
         userError: null,
         usage: null,
-            liveTurn: false,
+        liveTurn: false,
         messageIndex: null,
         anchorPendingReplacement: false,
       };
@@ -208,7 +208,10 @@ export function pairDeepSeekTimeline(events = [], options = {}) {
       // 重载后的客户端 / 未亲见 turn 开始的查看方 busy=false,没有这个标记
       // 就会把在飞轮次误渲染成「已中断」徽章(2026-11-23 实证:浏览器后台
       // 标签被卸载,回前台重载后假中断,turn 实际还在跑)。
-      record.liveTurn = event.live === true;
+      // 单调置位：迟到的重复 user_start 行（同键稳定排序靠后）不得抹掉
+      // 已成立的在飞标记——与下方 messageIndex/anchorPendingReplacement
+      // 的防迟到口径一致（round-10 审）。
+      if (event.live === true) record.liveTurn = true;
       // 随 live 标记一起下发的锚点:本轮用户消息在会话记录里的下标,与用户
       // 气泡的 messageIndex、附件账本的 message_index 是同一个键。Rust 侧是
       // u64,负数只会来自畸形输入——按没有锚点处理,否则下界匹配会命中第一条
@@ -457,7 +460,7 @@ function assignDeepSeekTimelines(userTurns, timelineEvents, busy, options) {
           error: null,
           userError: null,
           usage: null,
-                lifecycleKnown: false,
+            lifecycleKnown: false,
         });
         // Only a row that was found through its ANCHOR takes the turn out of
         // the positional pool. An indexed open row is the bridge's own, and

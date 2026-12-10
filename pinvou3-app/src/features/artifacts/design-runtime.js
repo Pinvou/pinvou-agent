@@ -95,16 +95,6 @@ function buildDesignRuntimeScript() {
       return tag;
     }
 
-    function breadcrumbs(element) {
-      const items = [];
-      let current = element;
-      while (current && current.nodeType === 1 && current !== document.documentElement && items.length < 8) {
-        items.unshift(selectorPart(current));
-        current = current.parentElement;
-      }
-      return items;
-    }
-
     function elementId(element) {
       if (!element || !element.setAttribute) return '';
       let id = element.getAttribute(DATA_ID);
@@ -351,7 +341,6 @@ function buildDesignRuntimeScript() {
         label: elementLabel(element),
         tagName: element.tagName.toLowerCase(),
         className: element.className && typeof element.className === 'string' ? element.className : '',
-        breadcrumbs: breadcrumbs(element),
         // Full text is load-bearing here: the inspector's editable text input is
         // seeded from this field, and commitText sends the draft back verbatim —
         // seeding a truncated prefix would commit "prefix + one char" and destroy

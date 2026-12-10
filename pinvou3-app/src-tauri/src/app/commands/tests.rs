@@ -1,5 +1,5 @@
 // Command-layer tests borrow platform::paths::tests::ENV_LOCK (a std Mutex) to serialize global env; cargo test runs on multiple threads, but env-writing tests are serialized by the mutex, and within a current_thread runtime holding the lock across await has no reentrant path, so it cannot deadlock.
-// architecture-guard: allow-target-cfg -- artifact 调用链需 Windows 独占句柄；模型保存集成回归需 Linux 商店真实数据库与平台校验
+// architecture-guard: allow-target-cfg -- artifact 调用链需 Windows 独占句柄；Unix 文件权限断言按平台原生语义跑
 
 use super::prelude::*;
 use super::{
