@@ -127,6 +127,11 @@ assert.match(
   "the packaged ACP Bridge must hide the Codex CLI process it starts on Windows",
 );
 assert.match(
+  bridgeBuildScript,
+  /\.replace\(\s*visibleSpawn,\s*\(\) => hiddenSpawn\)/,
+  "the entrypoint patch must replace through a function so `$`-sequences in the replacement literal stay inert",
+);
+assert.match(
   codexAcpInstall,
   /fn resolve_codex_cli\([\s\S]*?platform::codex_official_install_path\(\)/,
   "Windows must discover the official installer path without relying on a restarted PATH",
