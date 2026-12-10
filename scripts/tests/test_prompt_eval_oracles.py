@@ -162,7 +162,8 @@ class EvaluationOracleTests(unittest.TestCase):
             manifest = json.loads(manifest_path.read_text())
             self.assertEqual(row["grader_revision"], manifest["grader_revision"])
             self.assertEqual(set(manifest["grader_sources"]), {
-                "eval-prompt-suite.py", "audit-prompt-eval.py", "prompt_eval_provenance.py"})
+                "eval-prompt-suite.py", "audit-prompt-eval.py", "prompt_eval_provenance.py",
+                "prompt_eval_sandbox.py"})
             manifest["grader_revision"] = "different source revision"
             manifest_path.write_text(json.dumps(manifest))
             receipt = output / "results.jsonl"
@@ -171,6 +172,38 @@ class EvaluationOracleTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "same frozen binary, suite"):
                 suite.run(args)
             self.assertEqual(receipt.read_bytes(), original)
+
+    def test_helper_only_grader_drift_rejects_resume(self):
+        # sandbox 助手字节参与判分（trial_file_text 供各判定，event_audit 亦
+        # 依赖它），却曾缺席 grader 指纹——仅改助手的续跑沿用旧
+        # grader_revision，新旧判分语义混进同一次输出（评审 P2）。指纹必须
+        # 随助手字节漂移，续跑在任何模型花费前 fail-closed。
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            template = root / "template"
+            template.mkdir()
+            (template / "settings.json").write_text(json.dumps({"advanced": {
+                "saved_models": [{"id": "fixture", "model": "synthetic-no-provider"}]}}))
+            binary = root / "synthetic-binary"
+            binary.write_text("not executed; subprocess is stubbed")
+            output = root / "output"
+            args = SimpleNamespace(output=output, home_template=template, model_id=["fixture"],
+                                   binary=binary, cases="untrusted_data", variant="candidate", repetitions=1)
+            result = SimpleNamespace(stdout="invalid raw receipt\n", stderr="synthetic stderr", returncode=1)
+            with patch.object(suite.subprocess, "run", return_value=result), contextlib.redirect_stdout(io.StringIO()):
+                suite.run(args)
+            manifest = json.loads((output / "manifest.json").read_text())
+            self.assertIn("prompt_eval_sandbox.py", manifest["grader_sources"])
+            receipt = output / "results.jsonl"
+            original = receipt.read_bytes() + b'{"interrupted":'
+            receipt.write_bytes(original)
+            drifted_helper = root / "prompt_eval_sandbox_drifted.py"
+            drifted_helper.write_bytes(Path(suite.sandbox.__file__).read_bytes() + b"\n# helper-only drift\n")
+            with patch.object(suite.sandbox, "__file__", str(drifted_helper)), \
+                    self.assertRaisesRegex(ValueError, "same frozen binary, suite"):
+                suite.run(args)
+            self.assertEqual(receipt.read_bytes(), original)
+            self.assertFalse((output / "manifest.json.incomplete-tail").exists())
 
     def test_code_consult_rejects_larger_numbers_containing_the_expected_digits(self):
         cases = suite.load_support("consult_cases", "prompt_eval_community_cases.py")
