@@ -263,11 +263,28 @@ test('a non-regular file at a registered slot must fail the gate without hanging
   // readFile on a FIFO with no writer blocks forever; the lstat legs only
   // refused symlinks, so a named pipe at a registered slot wedged the
   // release build instead of failing it (probed round-5). mkfifo is a
-  // coreutils tool: hosts without it skip (the Windows CI leg covers the
-  // symlink legs instead).
-  const probe = spawnSync('mkfifo', ['--version'], { encoding: 'utf8' });
-  if (probe.error || probe.status !== 0) {
-    t.skip('mkfifo is not available on this host');
+  // coreutils tool, but AVAILABILITY is not EFFECTIVITY: Git-for-Windows
+  // runners ship mkfifo on PATH yet the FIFO it reports creating is not
+  // Node-visible (the round-6 CI red — the gate then rightly reported the
+  // ENOENT the test was not about). Probe effectivity instead: stage a
+  // probe FIFO and require lstat to report one, else skip loudly (the
+  // Windows CI leg covers the symlink legs instead).
+  const probeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pinvou-fifo-probe-'));
+  let fifoWorks = false;
+  try {
+    const probePath = path.join(probeDir, 'probe.fifo');
+    if (spawnSync('mkfifo', [probePath]).status === 0) {
+      try {
+        fifoWorks = fs.lstatSync(probePath).isFIFO();
+      } catch {
+        fifoWorks = false;
+      }
+    }
+  } finally {
+    fs.rmSync(probeDir, { recursive: true, force: true });
+  }
+  if (!fifoWorks) {
+    t.skip('mkfifo cannot create a Node-visible FIFO on this host');
     return;
   }
   const staged = stageAppRoot(t);
@@ -423,27 +440,31 @@ test('a tampered manifest must fail the gate', (t) => {
 
 // Creating the fixture symlinks needs filesystem privilege on Windows; a
 // runner without it skips the leg loudly instead of failing the suite (the
-// Windows CI leg runs these where the privilege exists).
+// Windows CI leg runs these where the privilege exists). Returns false
+// after the skip so the caller can abort the test body — throwing here
+// used to render the skip as a diagnostic failure line.
 function linkOrSkip(t, target, linkPath, type) {
   try {
     fs.symlinkSync(target, linkPath, type);
   } catch (error) {
     if (error.code === 'EPERM' || error.code === 'EACCES') {
       t.skip(`runner without symlink privilege (${error.code}); the leg needs it to stage the fixture`);
+      return false;
     }
     throw error;
   }
+  return true;
 }
 
 test('a symlinked stray atlas must fail the gate scan', (t) => {
   // readdir(withFileTypes) reports a symlink as neither file nor directory,
   // so the scan used to skip symlinked files and directories entirely.
   const staged = stageAppRoot(t);
-  linkOrSkip(t,
+  if (!linkOrSkip(t,
     path.join(staged.assetRoot, 'lingling', 'spritesheet.webp'),
     path.join(staged.assetRoot, 'lingling', 'stray-link.webp'),
     'file',
-  );
+  )) return;
   const result = runValidator(staged);
   assert.equal(result.status, 1, 'a symlinked stray atlas must fail closed');
   assert.match(result.stderr, /symlinked entry is not allowed in the pet asset tree: lingling\/stray-link\.webp/);
@@ -451,7 +472,7 @@ test('a symlinked stray atlas must fail the gate scan', (t) => {
 
 test('a symlinked directory must fail the gate scan', (t) => {
   const staged = stageAppRoot(t);
-  linkOrSkip(t, path.join(staged.assetRoot, 'lingling'), path.join(staged.assetRoot, 'linked-pet'), 'dir');
+  if (!linkOrSkip(t, path.join(staged.assetRoot, 'lingling'), path.join(staged.assetRoot, 'linked-pet'), 'dir')) return;
   const result = runValidator(staged);
   assert.equal(result.status, 1, 'a symlinked pet directory must fail closed');
   assert.match(result.stderr, /symlinked entry is not allowed in the pet asset tree: linked-pet/);
