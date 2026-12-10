@@ -540,8 +540,11 @@ def _run_locked(args, output):
             digest.update(chunk)
     binary_hash = digest.hexdigest()
     suite_hash = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+    # sandbox 助手字节参与判分（trial_file_text 供各判定、event_audit 亦依赖
+    # 它），缺席指纹会让仅改助手的续跑沿用旧 grader_revision 混行（评审 P2）。
     grader_sources, grader_revision = provenance.source_identity(
-        (Path(__file__), Path(event_audit.__file__), Path(provenance.__file__)))
+        (Path(__file__), Path(event_audit.__file__), Path(provenance.__file__),
+         Path(sandbox.__file__)))
     manifest_file = output / "manifest.json"
     previous_cases = []
     run_id = None
