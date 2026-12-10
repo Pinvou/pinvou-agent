@@ -110,7 +110,7 @@ def summarize(rows, require_complete_families=True):
     }
 
 
-def planned_turn_counts(directory, manifest):
+def planned_turn_counts(directory, manifest, manifest_path=None):
     """suite 布局的计划轮数：output/m{model_index}-r{repetition}-{case}/case.json
     的 prompts 长度即该 trial 的计划轮数（运行器在逐 turn 回执之前落盘该
     文件）。键带清单声明的变体（round-17 评审 P2）：计划核对按变体分别
@@ -126,14 +126,24 @@ def planned_turn_counts(directory, manifest):
     「从 0 连续」弱口径冒充 complete。"""
     variant = manifest.get("variant")
     if not variant:
-        return community_trial_counts(directory, manifest)
+        return community_trial_counts(directory, manifest, manifest_path)
     counts = {}
     degraded = []
     for index, model in enumerate(manifest.get("model_ids") or []):
         for repetition in range(manifest.get("repetitions") or 0):
             for case in manifest.get("scenarios") or []:
                 key = (variant, model, repetition, case)
-                fixture = directory / f"m{index}-r{repetition}-{case}" / "case.json"
+                trial_dir = directory / f"m{index}-r{repetition}-{case}"
+                fixture = trial_dir / "case.json"
+                if not trial_dir.is_dir():
+                    # 声明过的 trial 目录被换成普通文件时 fixture.exists()
+                    # 为假，原先按「未启动 trial」静默跳过（community 布局
+                    # 对同一形状 round-9 已入 degraded，suite 布局漏了这一
+                    # 半——round-10 评审）：目录在但不是目录 → 同入
+                    # degraded；真缺失 → 未启动，维持跳过。
+                    if trial_dir.exists():
+                        degraded.append(key)
+                    continue
                 if not fixture.exists():
                     continue
                 if not fixture.is_file():
@@ -144,20 +154,24 @@ def planned_turn_counts(directory, manifest):
                     degraded.append(key)
                     continue
                 try:
-                    prompts = json.loads(fixture.read_text(encoding="utf-8")).get("prompts")
+                    data = json.loads(fixture.read_text(encoding="utf-8"))
                 except (ValueError, OSError):
                     degraded.append(key)
                     continue
+                # JSON 合法但顶层不是对象（null/[]/42）：.get 会以裸
+                # AttributeError 出局且不带路径（round-10 评审）——与解析
+                # 失败同入 degraded，而不是崩溃。
+                prompts = data.get("prompts") if isinstance(data, dict) else None
                 if isinstance(prompts, list) and prompts:
                     counts[key] = len(prompts)
                 else:
-                    # 在场但结构损坏（无 prompts / 空列表）：计划轮数同样
-                    # 不可核对，与解析失败同入 degraded。
+                    # 在场但结构损坏（无 prompts / 空列表 / 非对象顶层）：
+                    # 计划轮数同样不可核对，与解析失败同入 degraded。
                     degraded.append(key)
     return counts, degraded
 
 
-def community_trial_counts(directory, manifest):
+def community_trial_counts(directory, manifest, manifest_path=None):
     """community 布局（清单未声明 variant）的 trial 计划轮数对账（round-8
     评审 M-2）：eval-prompt-community 驱动的 trial 目录是
     trials/trial-<sha256("{variant}:{repetition}:{case}")[:16]>/case.json
@@ -174,10 +188,20 @@ def community_trial_counts(directory, manifest):
     scenarios = manifest.get("scenarios") or []
     models = (manifest.get("model_ids")
               or ([manifest["model_id"]] if manifest.get("model_id") else []))
-    if not scenarios or len(models) != 1:
-        # 归账键需要单一模型与声明场景；缺结构时回执侧对账本就以
+    if not scenarios:
+        # 未声明场景：没有任何可对账的 trial，回执侧对账本就以
         # unstructured/legacy 处理（input_plan_gaps 返回 None）。
         return {}, []
+    if len(models) != 1:
+        # 声明了 model_ids 却非单模型（round-10 评审）：归账键不可构造，
+        # 而回执侧 input_plan_gaps 只在缺 scenarios/model_ids 时才按无
+        # 清单处理——静默返回空表会让损坏 trial case.json 对 --strict
+        # 隐身。仓内没有写入方产出该形状（community driver 声明单
+        # model_id）；命名拒绝优于静默跳过。
+        shown = str(manifest_path) if manifest_path is not None else "community manifest"
+        raise ValueError(
+            f"{shown}: community layout reconciles exactly one model_id, "
+            f"manifest declares {len(models)}")
     trials = directory / "trials"
     if not trials.is_dir():
         return {}, []
@@ -210,10 +234,13 @@ def community_trial_counts(directory, manifest):
             degraded.append(key)
             continue
         try:
-            prompts = json.loads(fixture.read_text(encoding="utf-8")).get("prompts")
+            data = json.loads(fixture.read_text(encoding="utf-8"))
         except (ValueError, OSError):
             degraded.append(key)
             continue
+        # JSON 合法但顶层不是对象（null/[]/42）：与 suite 布局同口径，
+        # .get 会以裸 AttributeError 出局且不带路径——同入 degraded。
+        prompts = data.get("prompts") if isinstance(data, dict) else None
         if isinstance(prompts, list) and prompts:
             counts[key] = len(prompts)
         else:
@@ -356,7 +383,13 @@ def main():
             # completeness 字段 + stderr 警告），--strict 改为拒绝。声明了
             # 计划而回执为空时没有可标记的输出行，一律拒绝。manifest 缺
             # scenarios/model_ids 时 gaps 为 None：按无清单输入处理。
-            turn_counts, degraded_plans = planned_turn_counts(path.parent, manifest)
+            try:
+                turn_counts, degraded_plans = planned_turn_counts(
+                    path.parent, manifest, manifest_path=path)
+            except ValueError as error:
+                # 布局拒绝（如声明多模型的 community 清单，round-10 评审）
+                # 走 CLI 的命名退出约定，而不是裸 traceback。
+                raise SystemExit(str(error)) from error
             gaps = family_stats.input_plan_gaps(
                 path, part, turn_counts=turn_counts)
             if gaps is None:
