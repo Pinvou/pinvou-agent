@@ -500,6 +500,19 @@ def request_metrics(home, session_id):
             if event.get("event") == "model_request_metric"]
 
 
+def stored_run_manifest(manifest_file):
+    """续跑清单读取端（round-10 评审）：JSON 损坏与顶层非对象（null/[]/
+    42，下游 .get/下标会以裸 AttributeError/TypeError 出局且不带路径）
+    都按同一命名口径拒绝——多目录续跑必须能定位是哪份坏 manifest。"""
+    try:
+        old = json.loads(manifest_file.read_text(encoding="utf-8"))
+    except ValueError as error:
+        raise ValueError(f"{manifest_file}: unreadable run manifest JSON ({error})") from error
+    if not isinstance(old, dict):
+        raise ValueError(f"{manifest_file}: run manifest is not a JSON object")
+    return old
+
+
 def run(args):
     # 守卫前置：先于 manifest 落盘。否则 --repetitions 0 的中止运行会留下
     # manifest，其 scenarios 成为下次 resume 的 previous_cases，静默扩大范围。
@@ -533,16 +546,17 @@ def _run_locked(args, output):
     previous_cases = []
     run_id = None
     if manifest_file.exists():
-        try:
-            old = json.loads(manifest_file.read_text(encoding="utf-8"))
-        except ValueError as error:
-            raise ValueError(f"{manifest_file}: unreadable run manifest JSON ({error})") from error
+        old = stored_run_manifest(manifest_file)
         # repetitions 一并钉入恢复契约（round-16 评审 P2，与 community 驱动的
         # 「resume requires identical protocol」同口径）：改 --repetitions 续跑
         # 会改写运行计划的分母、保留旧次数的已完成记录——原计划、已完成记录
         # 与未执行项就此失配，汇总/裁决按新 manifest 核对即错位。需要更多次
         # 数时应另起新输出目录（新运行身份）。
         try:
+            # scenarios 的读取与漂移表达式同受命名 KeyError 收口（round-10
+            # 评审：漂移键缺键已点名，紧邻的 scenarios 裸 KeyError 是同族
+            # 漏网——补齐同口径）。
+            previous_cases = old["scenarios"]
             drifted = (old["binary_sha256"] != binary_hash or old["variant"] != args.variant
                        or old.get("suite_sha256") != suite_hash
                        or old.get("grader_revision") != grader_revision
@@ -555,7 +569,6 @@ def _run_locked(args, output):
         if drifted:
             raise ValueError("resume requires the same frozen binary, suite, variant, "
                              "models and repetitions")
-        previous_cases = old["scenarios"]
         # round-14 评审 P2-2：续跑复用持久化的运行身份。（升版本前的输出
         # 目录根本没有 run_id 位：下面的逐字段 resume 契约会先拒绝，fail-
         # closed 于任何模型花费之前——不存在「延用旧哈希」的兼容路径。）

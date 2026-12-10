@@ -50,7 +50,13 @@ def turn_blocks(root, report, turn):
     except (OSError, ValueError, KeyError) as error:
         raise ValueError(f"{case_file}: unreadable trial case ({error})") from error
     try:
-        messages = json.loads(session_text)["messages"]
+        data = json.loads(session_text)
+        # JSON 合法但顶层不是对象（null/[]/42）：["messages"] 以裸 TypeError
+        # 出局且不被 (ValueError, KeyError) 捕获（round-10 评审）——与解析
+        # 失败/缺键同口径点名文件。
+        messages = data["messages"] if isinstance(data, dict) else None
+        if messages is None:
+            raise KeyError("messages")
     except (ValueError, KeyError) as error:
         raise ValueError(
             f"home/sessions/{session_id}.json: unreadable session transcript ({error})"
