@@ -75,6 +75,75 @@ fn apply_pet_window_policy_impl(window: &tauri::WebviewWindow) {
     ns_window.setLevel(NSStatusWindowLevel);
 }
 
+/// character-anchor 路径的原子提交：入参是调用方按人物屏幕锚点算好的最终
+/// 物理矩形（tauri 物理 px，y-down 顶边原点）。NSWindow frame 一律是
+/// Cocoa 逻辑点（y-up 左下原点）——尺寸按 scale_factor 折算；原点的 y 翻转
+/// 以本屏 visibleFrame 顶边为参考（调用方的 work_area 钳制与本屏
+/// visibleFrame 同屏同界）：窗口顶边的 Cocoa y = vf 顶 - (物理顶边 -
+/// work_area 顶物理)/sf，再减去新高度得 Cocoa origin。无监视器信息时按
+/// work_area 顶 = 0 退化（屏顶参考）。
+pub(crate) fn resize_pet_window_at_rect(
+    window: &tauri::WebviewWindow,
+    physical_size: (u32, u32),
+    physical_position: (i32, i32),
+) {
+    if objc2::MainThreadMarker::new().is_some() {
+        resize_at_rect_impl(window, physical_size, physical_position);
+    } else {
+        let app = window.app_handle().clone();
+        let window = window.clone();
+        if let Err(error) = app.run_on_main_thread(move || {
+            resize_at_rect_impl(&window, physical_size, physical_position);
+        }) {
+            eprintln!("[pet] macOS 原子设置窗口 frame 失败: {error}");
+        }
+    }
+}
+
+fn resize_at_rect_impl(
+    window: &tauri::WebviewWindow,
+    (width, height): (u32, u32),
+    (position_x, position_y): (i32, i32),
+) {
+    use objc2::rc::Retained;
+    use objc2_app_kit::NSWindow;
+    use objc2_foundation::{NSPoint, NSRect, NSSize};
+
+    let raw: *mut std::ffi::c_void = match window.ns_window() {
+        Ok(pointer) => pointer,
+        Err(_) => return,
+    };
+    // SAFETY: same as resize_pet_window_impl — raw comes from tauri's
+    // ns_window() and the window handle keeps the NSWindow alive; all
+    // setFrame_display calls run on the main thread via the dispatch above.
+    let Some(ns_window): Option<Retained<NSWindow>> =
+        (unsafe { Retained::retain_autoreleased(raw.cast()) })
+    else {
+        return;
+    };
+    let sf = window.scale_factor().unwrap_or(1.0);
+    let new_w = width as f64 / sf;
+    let new_h = height as f64 / sf;
+    let cur = ns_window.frame();
+    let cocoa_work_area_top = match ns_window.screen() {
+        Some(screen) => {
+            let vf = screen.visibleFrame();
+            vf.origin.y + vf.size.height
+        }
+        None => cur.origin.y + cur.size.height,
+    };
+    let work_area_top_physical = window
+        .current_monitor()
+        .ok()
+        .flatten()
+        .map(|monitor| monitor.work_area().position.y as f64)
+        .unwrap_or(0.0);
+    let origin_x = position_x as f64 / sf;
+    let origin_y = cocoa_work_area_top - (position_y as f64 - work_area_top_physical) / sf - new_h;
+    let frame = NSRect::new(NSPoint::new(origin_x, origin_y), NSSize::new(new_w, new_h));
+    ns_window.setFrame_display(frame, true);
+}
+
 fn resize_pet_window_impl(
     window: &tauri::WebviewWindow,
     logical_size: (f64, f64),
