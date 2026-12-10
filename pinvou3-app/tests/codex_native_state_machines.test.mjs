@@ -599,7 +599,7 @@ try {
     assert.equal(runtimeOperationFor(operations, 'unknown-agent'), '', 'an agent without an operation resolves to empty');
     assert.equal(runtimeOperationFor(operations, ''), '', 'empty agent id resolves to empty');
     assert.equal(runtimeOperationFor(operations, null), '');
-    assert.equal(runtimeOperationFor(operations, undefined), '');
+    assert.equal(runtimeOperationFor(operations), '');
     assert.equal(runtimeOperationFor(null, 'codex-agent'), '', 'no operations record resolves to empty');
     assert.equal(runtimeOperationFor(undefined, 'codex-agent'), '');
     assert.equal(runtimeOperationFor({}, 'codex-agent'), '');
