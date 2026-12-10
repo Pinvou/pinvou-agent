@@ -1,6 +1,6 @@
 # Pinvou 对 CodeWhale 底座的 fork 维护策略
 
-> 最后更新：2026-12-10。父仓按现有过渡规则对齐 CodeWhale 公开维护头。此前 2026-11-28 对齐在 2026-11 批次基线 cc2adf8ef9 之上消费 7 个已合入提交，将公开维护头推进到 44142616aa（web Node 下限对齐 lint 工具链 #172、印尼语指南携带 fork 注记 #173、MSRV 注释与 advisory 豁免对齐 lock #174、TUI k3.1 上限行大小写不敏感匹配 #175、schema-less MCP 工具空对象 schema 各 lane 恢复 #177、本地默认测试栈对齐 CI 16 MiB 下限 #178、host 事件保留工具取消 #180）；父仓按严格公开维护头门禁对齐。
+> 最后更新：2026-12-11。父仓按现有过渡规则对齐 CodeWhale 公开维护头。此前 2026-11-28 对齐在 2026-11 批次基线 cc2adf8ef9 之上消费 7 个已合入提交，将公开维护头推进到 44142616aa（web Node 下限对齐 lint 工具链 #172、印尼语指南携带 fork 注记 #173、MSRV 注释与 advisory 豁免对齐 lock #174、TUI k3.1 上限行大小写不敏感匹配 #175、schema-less MCP 工具空对象 schema 各 lane 恢复 #177、本地默认测试栈对齐 CI 16 MiB 下限 #178、host 事件保留工具取消 #180）；父仓按严格公开维护头门禁对齐。2026-12-10 对齐沿 cf38ab2c8 之上 7 个提交推进到 75b08f7e43（来源 pinvou-agent#971）；2026-12-11 在其上消费 serde_json 1.0.157 安全回移 CodeWhale#205 与 Windows 凭据目录打开重试 CodeWhale#207，推进到 285d1d99b1。
 > 配套：`docs/fork-modifications.md`、`scripts/fork-guard.sh`、`docs/底座升级验收清单.md`
 > English: [`docs/fork-policy.en.md`](fork-policy.en.md)
 
@@ -8,10 +8,10 @@
 
 ## 0. 当前维护基线与验证边界
 
-- 当前公开维护头与父仓 gitlink：`75b08f7e4379652b4b862ff7e40767ba082ccf15`（2026-12-10）。在 2026-12-08 头 `cf38ab2c8` 上消费 7 个带 DCO 签署的公开维护提交（[CodeWhale #81](https://github.com/Pinvou/CodeWhale/pull/81), [#82](https://github.com/Pinvou/CodeWhale/pull/82), [#85](https://github.com/Pinvou/CodeWhale/pull/85), [#154](https://github.com/Pinvou/CodeWhale/pull/154), [#202](https://github.com/Pinvou/CodeWhale/pull/202), [#176](https://github.com/Pinvou/CodeWhale/pull/176), [#179](https://github.com/Pinvou/CodeWhale/pull/179) squash）；早前批次仍为其祖先。父仓只消费已公开提交，不推进维护分支、不移动标签。
-- 实测历史：上游 v0.9.12 `dcd4c200f` 之上 142 个提交，r1 `1fafee7e2` 之上 127 个；139 个带 DCO sign-off。未签名的提交仍为 [Pinvou/CodeWhale#107](https://github.com/Pinvou/CodeWhale/pull/107) `f27672935`、[Pinvou/CodeWhale#116](https://github.com/Pinvou/CodeWhale/pull/116) `e9a7f48da1` 与 [Pinvou/CodeWhale#157](https://github.com/Pinvou/CodeWhale/pull/157) `687358f7e`（CodeWhale 仓 squash 合入未携带签署；父仓侧跟进提交带签署），2026-11-24 批的 21 个提交、2026-11-28 批的 7 个提交、2026-12-06 批的 6 个提交、2026-12-08 的兼容修复提交、2026-12-10 批的 7 个提交全部带签署，未签名集合不变；未签集合已不能由历史上两个提交所概括。保留已发布历史，不改写维护分支。
+- 当前公开维护头与父仓 gitlink：`285d1d99bd53aef09315a6c61b8ec934607bad30`（2026-12-11）。在 2026-12-10 头 `75b08f7e4` 上消费 2 个带 DCO 签署的公开维护提交（[CodeWhale #205](https://github.com/Pinvou/CodeWhale/pull/205)，把上游已发布的 serde_json 1.0.157 回移到 fork 根 lockfile；[#207](https://github.com/Pinvou/CodeWhale/pull/207)，Windows 凭据目录在 AV 瞬态锁下的打开重试）；早前批次仍为其祖先。父仓只消费已公开提交，不推进维护分支、不移动标签。
+- 实测历史：上游 v0.9.12 `dcd4c200f` 之上 144 个提交，r1 `1fafee7e2` 之上 129 个；141 个带 DCO sign-off。未签名的提交仍为 [Pinvou/CodeWhale#107](https://github.com/Pinvou/CodeWhale/pull/107) `f27672935`、[Pinvou/CodeWhale#116](https://github.com/Pinvou/CodeWhale/pull/116) `e9a7f48da1` 与 [Pinvou/CodeWhale#157](https://github.com/Pinvou/CodeWhale/pull/157) `687358f7e`（CodeWhale 仓 squash 合入未携带签署；父仓侧跟进提交带签署），2026-11-24 批的 21 个提交、2026-11-28 批的 7 个提交、2026-12-06 批的 6 个提交、2026-12-08 的兼容修复提交、2026-12-10 批的 7 个提交与 2026-12-11 的消费提交全部带签署，未签名集合不变；未签集合已不能由历史上两个提交所概括。保留已发布历史，不改写维护分支。
 - 不可变 tag `pinvou-v0.9.12-r3` 仍在 `61cb769be5b33abc64f64da4272f5b39a8b6c1fd`；r1 仍在 `1fafee7e26b60a59457a43bce50c63aa2ad9dbaf`。公开门禁仍要求 gitlink 等于维护头并验证 r3 标签，未放宽任何条件。
-- 实测 drift：633 files, +184528/-51244，净增 133284；388 个独立 `forkguard_*` 行为名（登记下限仍为 64）。原生 Windows 证据仅适用于原记录的执行提交，不扩展为本次集成树已执行；当前父仓 CI 和最终集成树审核仍须独立确认。
+- 实测 drift：634 files, +184555/-51250，净增 133305；388 个独立 `forkguard_*` 行为名（登记下限仍为 64）。原生 Windows 证据仅适用于原记录的执行提交，不扩展为本次集成树已执行；当前父仓 CI 和最终集成树审核仍须独立确认。
 
 - 升级前公开回退点是不可变 tag `pinvou-v0.9.5-r13`，head `f853f8f1566c57e6be40d5439a222a932aa79ef5`；同 SHA 的本地 branch `backup/pre-v0.9.12-sync` 只作便利引用。
 - r1 已成为可消费的受保护基线；rN 收口时父仓 gitlink、维护分支和不可变 tag 指向同一 commit。

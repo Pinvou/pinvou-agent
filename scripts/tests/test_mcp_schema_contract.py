@@ -177,14 +177,11 @@ SMOKE = ROOT / "scripts" / "mcp-server-contract-smoke.py"
 # terminal-tool hiding (#190); the mirrored Moonshot MFJS rules are unchanged.
 # 2026-12-06b: fc93cfb9 adds structured foreground-execution failure results
 # (#191); the mirrored Moonshot MFJS rules are unchanged.
-# 2026-12-10: 75b08f7e4 consumes CodeWhale #176 (Moonshot tool contracts):
-# strip_mfjs_advisory_keywords shrinks to the annotation set
-# (title/$comment/$id) and the inclusive bound keywords now fail closed
-# (kimi_parameters_rejects_bounds_instead_of_stripping_real_constraints);
-# the mirror's advisory tuple shrinks to three and the bounds fixtures flip
-# to fail-closed pins. #179's provider-neutral tool_schema_policy (default
-# auto) does not touch this face.
-_PINNED_CODEWHALE_GITLINK = "75b08f7e4379652b4b862ff7e40767ba082ccf15"
+# 2026-12-11: 285d1d99b consumes CodeWhale #205 (backport of the published
+# serde_json 1.0.157 into the fork's own Cargo.lock, clearing
+# RUSTSEC-2026-0649/-0650/-0659) and #207 (Windows owned-credentials dir
+# open retry in xai_credentials.rs); no tool-schema face moves.
+_PINNED_CODEWHALE_GITLINK = "285d1d99bd53aef09315a6c61b8ec934607bad30"
 PPTX_SERVER = ROOT / "pinvou3-app" / "resources" / "mcp-servers" / "pptx" / "server.py"
 
 

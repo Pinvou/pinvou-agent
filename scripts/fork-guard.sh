@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# CodeWhale v0.9.12 clean re-fork guard: 142 maintenance commits (EXPECTED_COMMITS), ten maintained themes (r3 closed at pinvou-v0.9.12-r3; inside a transition window the head may lead the tag).
+# CodeWhale v0.9.12 clean re-fork guard: 144 maintenance commits (EXPECTED_COMMITS), ten maintained themes (r3 closed at pinvou-v0.9.12-r3; inside a transition window the head may lead the tag).
 set -uo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -24,8 +24,12 @@ EXPECTED_UPSTREAM="dcd4c200f72f0c1ffd60d8e7f6850313db879fc5"
 # archive on delete, repo-wide limits audit incl. the 256 KiB File write
 # cap, nonexistent DeepSeek compat host removal, Moonshot tool contracts,
 # and the provider-neutral tool schema policy split) merged.
-EXPECTED_HEAD="75b08f7e4379652b4b862ff7e40767ba082ccf15"
-EXPECTED_COMMITS=142
+# and CodeWhale#205 (backport of the published serde_json 1.0.157 into
+# the fork's own lock, clearing RUSTSEC-2026-0649/-0650/-0659) merged.
+# and CodeWhale#207 (Windows owned-credentials dir open retry under
+# transient AV locks) merged.
+EXPECTED_HEAD="285d1d99bd53aef09315a6c61b8ec934607bad30"
+EXPECTED_COMMITS=144
 # Published maintenance base of this integration.
 MAINTENANCE_BASE="11cba403dc6bd6ca5c4dca55042785b03449ac8e"
 # The immutable r1 closure must remain an ancestor of the registered head.
