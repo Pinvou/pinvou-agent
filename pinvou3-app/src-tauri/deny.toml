@@ -17,31 +17,11 @@ version = 2
 # 真漏洞(anyhow RUSTSEC-2026-0190、crossbeam-epoch RUSTSEC-2026-0204)已通过 cargo update
 # 修掉(anyhow 1.0.104 / crossbeam-epoch 0.9.20),不再命中。
 ignore = [
-    # RUSTSEC-2026-0387 (crypto-bigint secret-dependent branches) added
-    # 2026-10-24: the advisory covers the locked crypto-bigint 0.5.5, reached
-    # transitively via the age 0.12.1 encryption stack (p256 0.13.2 →
-    # elliptic-curve 0.13.8; hpke 0.12.0 sits alongside p256 in the same
-    # stack). The patched line (>= 0.7.6) is semver-unreachable:
-    # elliptic-curve pins crypto-bigint ^0.5 (cargo update -p crypto-bigint
-    # --precise 0.7.6 fails; 0.5.5 is the newest 0.5.x) and age /
-    # elliptic-curve / p256 are all already at their latest in-constraint
-    # releases. Practical exposure is low: the affected constant-time branches
-    # sit behind local file encryption (knowledge backup / shared-knowledge
-    # host restore) in a desktop app, not a network-facing primitive. First
-    # tripped CI on 2026-10-24 — the first cargo-deny execution after main's
-    # last green run (2026-10-23T18:52Z); the gate is path-gated to
-    # dependency/policy changes, and every such PR fails while the advisory
-    # is live. Remove this entry once an upstream release lets the graph
-    # resolve crypto-bigint >= 0.7.6 — update the pinning parent
-    # (age/elliptic-curve) first, then run `cargo update -p crypto-bigint`.
-    # Consolidated with #777: the app's only age usage is
-    # `age::x25519::Identity` (src/app/commands/shared_knowledge_host.rs);
-    # pinvou-knowledge's backup path uses the fuller Encryptor/Decryptor API
-    # but is likewise x25519-only. X25519 arithmetic is curve25519-dalek, so
-    # the affected NIST-curve ops are linked but not on an executed path;
-    # pinvou-knowledge's CI deny run reuses this config via
-    # `--config pinvou3-app/src-tauri/deny.toml`.
-    "RUSTSEC-2026-0387",
+    # RUSTSEC-2026-0387 (crypto-bigint) entry removed 2026-12-11: the graph
+    # now resolves crypto-bigint 0.7.12 (>= 0.7.6) after the age 0.13 /
+    # elliptic-curve 0.14 upstream releases; `cargo deny check advisories`
+    # reports advisory-not-detected on all three locks (verified with the CI
+    # command form).
     # RUSTSEC-2026-0543 (chrono unmaintained) added 2026-11-17: a
     # maintenance-status advisory, not a vulnerability — it matches every
     # chrono version, the DB lists no patched release (cargo deny prints
@@ -62,32 +42,11 @@ ignore = [
     # off chrono (jiff/time), then confirm with `cargo deny check advisories`
     # (src-tauri + the knowledge run reusing this config via --config).
     "RUSTSEC-2026-0543",
-    # RUSTSEC-2026-0620 (curve25519-dalek AVX-512 backend scalar
-    # multiplication arithmetic bug) added 2026-11-30: the advisory covers
-    # the locked curve25519-dalek 4.1.3 (introduced 1.1.0, fixed 5.1.0),
-    # reached transitively via the age 0.12.1 encryption stack —
-    # x25519-dalek 2.0.1 is the only parent of curve25519-dalek in both the
-    # knowledge and src-tauri lock graphs. The patched line (>= 5.1.0) is
-    # semver-unreachable: x25519-dalek 2.x (2.0.1 is the newest 2.x) pins
-    # curve25519-dalek ^4, the 4.x line ends at unpatched 4.1.3 (so
-    # `cargo update -p curve25519-dalek` is a no-op), and ^5 support only
-    # exists in x25519-dalek 3.0.0, which no published age release allows —
-    # age 0.12.1 is the newest age and requires x25519-dalek ^2 (crates.io
-    # index verified 2026-11-30). Practical exposure is nil here, twice
-    # over: the advisory states the x-only multiplication used in
-    # x25519-dalek is unaffected (the 0387 entry above already documents
-    # that this repo's age usage is x25519-only), and the affected backend
-    # on 4.0.0–4.1.3 selects only under nightly — the advisory's own
-    # workaround table lists "compile on stable" for that range, and every
-    # build in this repo uses the stable toolchain. First tripped CI on
-    # 2026-11-30 (PR #927 run 46339202951, PR #839 runs, and main's
-    # merge-group run 46336797473 for PR #916) — the first cargo-deny
-    # execution after main's last green run (2026-11-28T09:57Z, run
-    # 46132878256); the advisory was published 2026-11-29T12:00Z in
-    # between. Remove this entry once an upstream age release lets the
-    # graph resolve curve25519-dalek >= 5.1.0 — update age first, then run
-    # `cargo update -p curve25519-dalek` (expect x25519-dalek 3.x to enter).
-    "RUSTSEC-2026-0620",
+    # RUSTSEC-2026-0620 (curve25519-dalek) entry removed 2026-12-11: the
+    # graph now resolves curve25519-dalek 5.1.0 (>= 5.1.0) alongside the age
+    # 0.13 / x25519-dalek 3 stack; `cargo deny check advisories` reports
+    # advisory-not-detected on all three locks (verified with the CI command
+    # form).
     # GTK3 的 RUSTSEC-2024-0415 ignore 已在 main 移除（#705，2026-10）：
     # advisory 不再匹配锁定的 gtk 0.18.2（cargo deny 报 advisory-not-detected），
     # 本 PR 仅保留此备注。gtk 0.18 仍是 wry 0.57 的强制版本（GTK3 hold 不变），
