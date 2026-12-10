@@ -571,11 +571,14 @@ run_pinned_client_route_tests || fail=1
 # discipline: a rename or deletion is a loud failure, not a silent no-op.
 run_pinned_todo_schema_tests() {
   local test output
+  # --exact + full test path（round-10 评审）：裸名子串过滤下，后缀改名
+  # （NAME_cases）仍被子串命中并报 "1 passed"——改名逃逸。--exact 需要全
+  # 路径（fb0b7c9d92 实测解析：tools::todo::tests）。
   for test in \
-    todo_item_status_is_optional_with_a_pending_default \
-    work_update_treats_a_missing_status_as_pending; do
+    tools::todo::tests::todo_item_status_is_optional_with_a_pending_default \
+    tools::todo::tests::work_update_treats_a_missing_status_as_pending; do
     output=$( cd "$CODEWHALE" && cargo test -p codewhale-tui --lib --locked \
-      "$test" -- --test-threads=1 2>&1 ) || { printf '%s\n' "$output"; return 1; }
+      "$test" -- --exact --test-threads=1 2>&1 ) || { printf '%s\n' "$output"; return 1; }
     if ! grep -Eq 'test result: ok\. 1 passed; 0 failed' <<<"$output"; then
       printf '%s\n' "$output"
       red "❌ pinned test $test did not run (renamed or deleted?)"
@@ -606,11 +609,13 @@ run_pinned_tool_schema_policy_tests || fail=1
 # 条目；同样不落入 forkguard_ 过滤器，按名钉住防止改名或删除后静默 no-op。
 run_pinned_session_reader_tests() {
   local test output
+  # --exact + 全路径（round-10 评审，与 todo 对同口径）：子串过滤的后缀
+  # 改名逃逸在此同样成立（fb0b7c9d92 实测解析：tools::registry::tests）。
   for test in \
-    mcp_read_helpers_remain_auto_and_eagerly_loaded \
-    mcp_actions_require_approval_with_exact_helper_matching; do
+    tools::registry::tests::mcp_read_helpers_remain_auto_and_eagerly_loaded \
+    tools::registry::tests::mcp_actions_require_approval_with_exact_helper_matching; do
     output=$( cd "$CODEWHALE" && cargo test -p codewhale-tui --lib --locked \
-      "$test" -- --test-threads=1 2>&1 ) || { printf '%s\n' "$output"; return 1; }
+      "$test" -- --exact --test-threads=1 2>&1 ) || { printf '%s\n' "$output"; return 1; }
     if ! grep -Eq 'test result: ok\. 1 passed; 0 failed' <<<"$output"; then
       printf '%s\n' "$output"
       red "❌ pinned test $test did not run (renamed or deleted?)"
@@ -636,7 +641,10 @@ run_pinned_cap_test() {
   output=$( cd "$APP" && cargo test --lib --locked --features benchmark-hooks \
     features::assistant::platform::bridge::tests::engine_config_has_no_tool_call_cap \
     -- --exact --test-threads=1 2>&1 ) || { printf '%s\n' "$output"; return 1; }
-  if ! grep -q '1 passed' <<<"$output"; then
+  # 与 todo/session-reader 兄弟同口径的整行判定（round-10 评审）：裸
+  # '1 passed' 会放过 "11 passed" 形态；--exact 下今日不可能，但兄弟
+  # 已收紧，此处消除复制粘贴回的形状差。
+  if ! grep -Eq 'test result: ok\. 1 passed; 0 failed' <<<"$output"; then
     printf '%s\n' "$output"
     red "❌ pinned test engine_config_has_no_tool_call_cap did not run (renamed or deleted?)"
     return 1
