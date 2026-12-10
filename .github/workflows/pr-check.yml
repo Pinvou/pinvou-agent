@@ -3146,9 +3146,12 @@ jobs:
       # the raw Node error paths); its symlink fixtures skip themselves on a
       # runner without symlink privilege instead of failing, and the FIFO
       # fixture probes mkfifo EFFECTIVITY (Git-for-Windows ships an mkfifo
-      # whose FIFO is not Node-visible) instead of mere availability.
+      # whose FIFO is not Node-visible) instead of mere availability. This
+      # step invokes node directly: an `npm --prefix` invocation here hit an
+      # intermittent Windows ENOENT on pinvu3-app/package.json (run 48486619637)
+      # four identical sibling invocations earlier in the same job read it fine.
       - name: Pet asset validation gate suite
-        run: npm --prefix pinvu3-app run test:pet-asset-gate
+        run: node --test pinvu3-app/tests/pet_asset_validation_gate.test.mjs
 
       - name: Windows ACP bridge runtime smoke
         run: npm --prefix pinvou3-app run test:codex-acp-windows-runtime
