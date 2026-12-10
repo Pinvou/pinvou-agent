@@ -479,15 +479,6 @@ fn resize_pet_window_at_character_anchor(
     });
     // 定位一律用请求值:请求值已经过 pet_window_effective_size 与 GTK 真实
     // 钳制对齐;X11 resize 异步生效,此刻回读多为旧值,不能参与定位数学。
-    let _ = win.set_size(tauri::PhysicalSize::new(width, height));
-    if let Ok(size) = win.inner_size() {
-        if (size.width, size.height) != (width, height) {
-            eprintln!(
-                "[pet resize] requested {width}x{height} readback {}x{} (async, stale ok)",
-                size.width, size.height
-            );
-        }
-    }
     let (x, y) = character_anchor_position(
         (
             (screen_anchor.0 - local_x * sf).round() as i32,
@@ -496,7 +487,17 @@ fn resize_pet_window_at_character_anchor(
         (width, height),
         work_area,
     );
-    let _ = win.set_position(tauri::PhysicalPosition::new(x, y));
+    // 尺寸与原点的提交收敛在 platform 层:macOS 单次 setFrame 原子提交,
+    // 消除拖拽缩放每一步的人物闪现一帧(round-10 审 M-8)。
+    super::platform::resize_pet_window_at_rect(win, (width, height), (x, y));
+    if let Ok(size) = win.inner_size() {
+        if (size.width, size.height) != (width, height) {
+            eprintln!(
+                "[pet resize] requested {width}x{height} readback {}x{} (async, stale ok)",
+                size.width, size.height
+            );
+        }
+    }
 }
 
 /// 缩放桌宠:右下角拉伸保持人物可见区域左上角不动;右键菜单缩放保持底边中点不动。
