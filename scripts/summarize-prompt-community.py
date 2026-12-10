@@ -73,11 +73,13 @@ def planned_family_turns(scenario):
 
 
 def family_turn_floors(rows):
-    """逐份输入的计划轮数下限表（round-3 复审 minor）：社区回执没有逐
-    trial 的 case.json，按 planned_family_turns 为每个在场计划项注入对账
-    口径，让尾截断的多轮族（只有 turn0）在 input_plan_gaps 阶段就被结构
-    化拒绝，而不是到 family_groups 才以裸 ValueError traceback 出局。
-    口径与 family_groups 的相等判定同源，不引入新的拒绝面。"""
+    """逐份输入的计划轮数下限表（round-3 复审 minor）：按
+    planned_family_turns 为每个在场计划项注入下限口径，让尾截断的多轮族
+    （只有 turn0）在 input_plan_gaps 阶段就被结构化拒绝，而不是到
+    family_groups 才以裸 ValueError traceback 出局。口径与 family_groups
+    的相等判定同源，不引入新的拒绝面。（round-10 评审措辞修正：community
+    driver 实际逐 trial 写 case.json——本入口只按下限对账，逐 trial 的
+    完整损坏降级契约由 summarize-prompt-eval 的 --strict 入口持有。）"""
     floors = {}
     for row in rows:
         key = (row["variant"], model_key(row), row["repetition"], row["scenario"])

@@ -1743,8 +1743,11 @@ jobs:
           # webkit-dev chain does not pull in.
           # libclang-dev: libspa-sys uses bindgen at build time — install its
           # shared library explicitly rather than relying on the runner image.
-          # Named-zone DST contracts need tzdata even when the runner defaults
-          # to UTC; chrono otherwise falls back to UTC for a missing zone file.
+          # tzdata: belt-and-braces for chrono's Local resolution — the CLI
+          # suite's only named-zone-dependent contract test deliberately pins
+          # a POSIX TZ string (EST5EDT,M3.2.0/2,M11.1.0/2) and needs no host
+          # zone files; the fast-gate zonefile assert below is the mechanical
+          # guard for the DST suite (round-10 review comment accuracy).
           sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
             libwebkit2gtk-4.1-dev \
             libssl-dev \
@@ -1927,7 +1930,9 @@ jobs:
           # and appindicator (tray) must be kept.
           # libclang-dev: libspa-sys uses bindgen at build time — install its
           # shared library explicitly rather than relying on the runner image.
-          # Keep named-zone data available for the matching CLI test contract.
+          # Keep this block byte-identical with cli-test's: the CLI suite's
+          # only TZ contract test pins a POSIX TZ string needing no host
+          # zone data — tzdata here is belt-and-braces (round-10 review).
           sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
             libwebkit2gtk-4.1-dev \
             libssl-dev \

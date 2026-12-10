@@ -4,10 +4,13 @@ useDefault = true
 # Allowlists are scoped as tightly as possible: a specific file (or test-tree
 # path) AND a specific synthetic value. Every group matches against the
 # *extracted secret* (regexTarget = "secret") with a fully anchored regex
-# (^value$), so an allowlist can only ever exempt the exact registered value —
-# a longer value that merely shares a registered prefix is reported as usual
-# (2026-11-02 review closure: line-target prefixes could swallow an
-# unregistered extended value found on the same line). The only exception is
+# (^value$), so an allowlist can only ever exempt the exact registered value;
+# an extended value at an allowed path is reported whenever the extension
+# lands inside gitleaks' *extracted* secret (a longer value that shares a
+# registered prefix but stays outside the extraction is the residual shape —
+# round-10 review wording fix: the guarantee is about the extracted secret,
+# not the raw line). (2026-11-02 review closure: line-target prefixes could
+# swallow an unregistered extended value found on the same line). The only exception is
 # the private-key marker group below, whose findings extract a multi-line
 # blob that cannot be value-anchored; it intentionally KEEPS a line-target
 # matcher over main's exact path set (round-7 review: anchoring the secret's
