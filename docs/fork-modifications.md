@@ -106,12 +106,19 @@
 - 既有作者本地 Windows 验证：`cargo test -p codewhale-tui --lib --locked sandbox::tests -- --test-threads=1` 通过 23 项（19 项 `sandbox::tests::*` + 4 项 `repl::sandbox::tests::*`；Linux 因 cfg 差异选择 26 项）。两个显式工具测试分别用系统 Python 3.14 和捆绑 Python 3.13.14 通过（共四次），另一个 Git Bash 环境探测通过一次。此前恢复原构造器时，两个工具测试在两种解释器下均失败，表现为 Python 中文乱码而 PowerShell 中文正常。格式、架构和快速指纹检查通过。这些是既有作者证据，不代表后续文档修订重新执行了原生测试。
 - 父仓 Windows regression 步骤新增执行默认值合并、shell 默认值接线及大小写覆盖三个确定性筛选器；每个筛选器都要求至少执行一项测试。`91e262ba2`（父仓提交，公开对象库不可解析，以下游 Actions run 为据）的远端 [Windows regression job](https://github.com/Pinvou/pinvou-agent/actions/runs/39761405525/job/119767350755) 已实际执行并通过这三个筛选器；该证据对应这个旧头及不变的底座，不代替后续提交的 CI。两个需 Python 的显式测试仍为作者本地证据。`pinvou3-clean` CI 仅 Ubuntu，不运行 Windows 限定回归。Linux 上的 `windows_shell_default_env_forces_python_pipe_stdio_utf8` 只验证 helper 返回值，不验证构造器接线；Windows 大小写覆盖逻辑也需原生 Windows 回归。上游 codewhale-hq/Codewhale#7041 是未来上游 Windows CI 的贡献路径，不证明该 CI 已执行。未验证客户设备、PowerShell 7 或安装包发布。
 
-## 0. 当前状态（2026-12-08）
+## 0. 当前状态（2026-12-10）
 
-- 当前公开维护头与父仓 gitlink：`cf38ab2c8ce3a2bf791bd9e86228790eb817459e`（2026-12-08）。在 2026-11-28 基线 `44142616a` 上消费 6 个带 DCO 签署的公开维护提交（[CodeWhale #181](https://github.com/Pinvou/CodeWhale/pull/181), [#182](https://github.com/Pinvou/CodeWhale/pull/182), [#186](https://github.com/Pinvou/CodeWhale/pull/186), [#189](https://github.com/Pinvou/CodeWhale/pull/189), [#190](https://github.com/Pinvou/CodeWhale/pull/190), [#191](https://github.com/Pinvou/CodeWhale/pull/191)）与紧随其后的 legacy DeepSeek 兼容主机 Chat 兼容修复（`cf38ab2c8`，[CodeWhale #201](https://github.com/Pinvou/CodeWhale/pull/201) squash）；早前批次仍为其祖先。父仓只消费已公开提交，不推进维护分支、不移动标签。
-- 实测历史：上游 v0.9.12 `dcd4c200f` 之上 135 个提交，r1 `1fafee7e2` 之上 120 个；132 个带 DCO sign-off。未签名的提交仍为 [Pinvou/CodeWhale#107](https://github.com/Pinvou/CodeWhale/pull/107) `f27672935`、[Pinvou/CodeWhale#116](https://github.com/Pinvou/CodeWhale/pull/116) `e9a7f48da1` 与 [Pinvou/CodeWhale#157](https://github.com/Pinvou/CodeWhale/pull/157) `687358f7e`（CodeWhale 仓 squash 合入未携带签署；父仓侧跟进提交带签署），2026-11-24 批的 21 个提交、2026-11-28 批的 7 个提交、2026-12-06 批的 6 个提交与其后的兼容修复提交全部带签署，未签名集合不变；未签集合已不能由历史上两个提交所概括。保留已发布历史，不改写维护分支。
+- 当前公开维护头与父仓 gitlink：`75b08f7e4379652b4b862ff7e40767ba082ccf15`（2026-12-10）。在 2026-12-08 头 `cf38ab2c8` 上消费 7 个带 DCO 签署的公开维护提交（[CodeWhale #81](https://github.com/Pinvou/CodeWhale/pull/81), [#82](https://github.com/Pinvou/CodeWhale/pull/82), [#85](https://github.com/Pinvou/CodeWhale/pull/85), [#154](https://github.com/Pinvou/CodeWhale/pull/154), [#202](https://github.com/Pinvou/CodeWhale/pull/202), [#176](https://github.com/Pinvou/CodeWhale/pull/176), [#179](https://github.com/Pinvou/CodeWhale/pull/179) squash）；早前批次仍为其祖先。父仓只消费已公开提交，不推进维护分支、不移动标签。
+- 实测历史：上游 v0.9.12 `dcd4c200f` 之上 142 个提交，r1 `1fafee7e2` 之上 127 个；139 个带 DCO sign-off。未签名的提交仍为 [Pinvou/CodeWhale#107](https://github.com/Pinvou/CodeWhale/pull/107) `f27672935`、[Pinvou/CodeWhale#116](https://github.com/Pinvou/CodeWhale/pull/116) `e9a7f48da1` 与 [Pinvou/CodeWhale#157](https://github.com/Pinvou/CodeWhale/pull/157) `687358f7e`（CodeWhale 仓 squash 合入未携带签署；父仓侧跟进提交带签署），2026-11-24 批的 21 个提交、2026-11-28 批的 7 个提交、2026-12-06 批的 6 个提交、2026-12-08 的兼容修复提交、2026-12-10 批的 7 个提交全部带签署，未签名集合不变；未签集合已不能由历史上两个提交所概括。保留已发布历史，不改写维护分支。
 - 不可变 tag `pinvou-v0.9.12-r3` 仍在 `61cb769be5b33abc64f64da4272f5b39a8b6c1fd`；r1 仍在 `1fafee7e26b60a59457a43bce50c63aa2ad9dbaf`。公开门禁仍要求 gitlink 等于维护头并验证 r3 标签，未放宽任何条件。
-- 实测 drift：588 files, +154859/-55040，净增 99819；388 个独立 `forkguard_*` 行为名（登记下限仍为 64）。原生 Windows 证据仅适用于原记录的执行提交，不扩展为本次集成树已执行；当前父仓 CI 和最终集成树审核仍须独立确认。
+- 实测 drift：633 files, +184528/-51244，净增 133284；388 个独立 `forkguard_*` 行为名（登记下限仍为 64）。原生 Windows 证据仅适用于原记录的执行提交，不扩展为本次集成树已执行；当前父仓 CI 和最终集成树审核仍须独立确认。
+
+### 2026-12-10 公开维护头对齐（2026-12-10 批次 7 提交，`cf38ab2c8`→`75b08f7e4`；来源 PR [pinvou-agent#971](https://github.com/Pinvou/pinvou-agent/pull/971)）
+
+- 公共门禁仍要求父仓 gitlink 等于公开维护头。公开维护分支沿 7 个带 DCO 签署的提交从 `cf38ab2c8` 推进到 `75b08f7e4`：[Pinvou/CodeWhale#81](https://github.com/Pinvou/CodeWhale/pull/81) 共享导出 skills 安装安全检查（开放中的父仓 [pinvou-agent#653](https://github.com/Pinvou/pinvou-agent/pull/653) 拟采纳等价子集，其落地独立于本批）、[#82](https://github.com/Pinvou/CodeWhale/pull/82) memory 写入时拒绝敏感笔记、[#85](https://github.com/Pinvou/CodeWhale/pull/85) 删除 automation 时归档终端运行、[#154](https://github.com/Pinvou/CodeWhale/pull/154) 全仓 limits 审计（File 写入硬上限 64 KiB→256 KiB 并补齐缺失超时）、[#202](https://github.com/Pinvou/CodeWhale/pull/202) 移除不存在的 `api.deepseeki.com` 兼容主机、[#176](https://github.com/Pinvou/CodeWhale/pull/176) Moonshot 工具契约强化、[#179](https://github.com/Pinvou/CodeWhale/pull/179) 供应商中立 `tool_schema_policy` 拆分（默认 `auto`，引擎行为不变）；本批按既定过渡规则只更新消费点，保留 r3 标签及全部门禁；基线 `cf38ab2c8` 仍是新头祖先。
+- guard 同步：登记头 `cf38ab2c8`→`75b08f7e4`、提交数 135→142（r1 之上 120→127）、sign-off 132→139、未签名集合不变（#107/#116/#157）；实测 drift 588 files +154859/−55040（净 +99819）→ 633 files +184528/−51244（净 +133284）；`forkguard_*` 行为名 388→388（[#154](https://github.com/Pinvou/CodeWhale/pull/154) 将 64 KiB 边界钉原位翻转为 256 KiB）；guard `EXPECTED_HEAD`/`EXPECTED_COMMITS`、两份 fork-policy 与两份修改清单、MCP schema 契约的钉定 gitlink、THIRD_PARTY_NOTICES 与两处文档 gitlink 叙事链同步翻转。
+- MCP 契约镜像随 [#176](https://github.com/Pinvou/CodeWhale/pull/176) 和解：`strip_mfjs_advisory_keywords` 的引擎剥离集缩为注解三元组（title/$comment/$id），inclusive bounds 改为 fail-closed（`kimi_parameters_rejects_bounds_instead_of_stripping_real_constraints`）；`scripts/mcp-server-contract-smoke.py` 的 advisory 集同步缩为 3、契约测试的 bounds fixture 翻成 fail-closed 红钉并补 2026-12-10 对齐注记；捆绑 server schema 零触雷。
+- 父仓同批附带（依赖收口，属 cargo-deny 硬门首次扫到 fork 侧依赖树的暴露）：`p521` 0.14.0→0.14.1（RustCrypto elliptic-curves#2010，P-521 长 prehash 确定性 nonce 复用；经 `age` 0.13→`hpke` 0.15 传入，单锁 3 行补丁级升级，fork 侧跟进留 follow-up）。
 
 ### 2026-12-06 公开维护头对齐（2026-12-06 批次 6 提交，`44142616`→`fc93cfb9`，含其后 2026-12-08 兼容修复 `cf38ab2c8`；来源 PR [pinvou-agent#959](https://github.com/Pinvou/pinvou-agent/pull/959)）
 
@@ -214,7 +221,7 @@
 |---|---|---|
 | 上游已有，删除 fork | 会话 snapshot/recovery、edit-last-turn、post-compaction tokens、route budget、严格直连模型大小写、JSON 容器修复、厂商原生搜索、Windows UTF-8、provider pin 等 | 采用上游实现和测试，不复制旧代码 |
 | 语义迁移 | `Yolo`/`Auto` 模式、全局 reasoning、旧 custom-tools/disabled-skills 接口 | 映射到 `Agent` + approval/trust、逐轮 `Op::SendMessage` reasoning、`ExtraTools` 与显式 Skills 根 |
-| 继续保留 | 宿主 facade/route limits、可靠 steer 与批量取消、MCP secret resolver、raw worker ledger、逐轮最终分发安全、64 KiB File 上限、prompt ownership（含 locale bookend 瘦身接线，只约束回复语言、不约束思考语言）、Automation conversation/schema/lifecycle | 重写到 v0.9.12 当前 Engine/Task/Prompt 结构并增加结果式测试 |
+| 继续保留 | 宿主 facade/route limits、可靠 steer 与批量取消、MCP secret resolver、raw worker ledger、逐轮最终分发安全、256 KiB File 上限、prompt ownership（含 locale bookend 瘦身接线，只约束回复语言、不约束思考语言）、Automation conversation/schema/lifecycle | 重写到 v0.9.12 当前 Engine/Task/Prompt 结构并增加结果式测试 |
 | 继续保留但默认关闭 | r13 benchmark eval controls | 在 v0.9.12 架构上恢复无歧义 missing-read-action repair；仅由 benchmark feature 显式启用，桌面默认路径关闭，父仓 `benchmark-hooks` 负责编排与观测。final-only-after-tool-budget 自 `450fb08a3`（2026-09-29，[pinvou-agent#504](https://github.com/Pinvou/pinvou-agent/pull/504)）起宿主不再 arm（工具调用轮数上限已整体移除，budget 永不耗尽，arm 是死代码），底座侧机制与其 forkguard 测试保留，作为未来上游化/删除决策的候选 |
 | 继续保留 | [Pinvou/CodeWhale#35](https://github.com/Pinvou/CodeWhale/pull/35) API 搜索链直接以 Bing 收尾的覆盖 | 配置型 API backend 失败后直接落到免密 Bing。DuckDuckGo 的内部 Bing fallback 只覆盖空结果/challenge，不覆盖连接失败；在 DuckDuckGo 不可达的网络中把它作为外层尾部会提前返回错误，因此恢复直接 Bing 尾部并以结果式测试锁定全部 API provider |
 | 采用上游删除 | stuck/read-repeat/coaching guards | 接受上游 `b39cf5650` 的处置：旧 stuck 指纹不含结果摘要，会把活跃 job 的重复 poll 误判为无进展；不恢复旧 guard 或相关环境开关，继续依靠有限 `max_steps`、每轮墙钟和取消边界（宿主自 `450fb08a3` 起不设工具调用轮数预算） |
@@ -383,7 +390,7 @@
 - `TurnToolSecurityPolicy` 把精确工具白名单、只读动作与 trusted external paths 下沉到每轮执行。
 - 受限轮禁止动态工具、MCP、子智能体和未授权控制操作；新的显式用户消息才可安装替代权限。
 - 工具在最终 backend dispatch 前再次做 exact/read-only 校验；Full Access 也不能绕过 non-bypassable approval。
-- `File` 的旧/低层写入入口保留 64 KiB 硬上限；受限日志和审计不记录参数、结果或错误私密内容。
+- `File` 的旧/低层写入入口保留硬上限（2026-12-10 批 [CodeWhale #154](https://github.com/Pinvou/CodeWhale/pull/154) 将 64 KiB 放宽为 256 KiB，工具描述同步）；受限日志和审计不记录参数、结果或错误私密内容。
 - execpolicy deny 表达力 phase-2（[Pinvou/CodeWhale#37](https://github.com/Pinvou/CodeWhale/pull/37)）：cmd.exe 单字母斜杠旗标（`/f` 形）可跳过而多字符 `/tmp` 类 POSIX 路径保持位置匹配；规则中段 `*` 通配零或多个命令令牌（DFS 有界）；deny 命令词单向折叠一个 `.exe` 后缀；rooted（`/`、`~/`、Windows 盘符）File 路径规则经分隔符/大小写折叠后精确匹配工作区外调用；规则集经 `Arc<RwLock>` 跨克隆活共享（`set_ruleset` 对全部派生执行器生效），`approved_for_session` 刻意克隆私有；subagent 工具调用在执行信封之后过与主线相同的 execpolicy 门（`Block` 镜像主线拒绝文案，`Prompt` 按继承的 auto-approve 姿态裁决），堵住「主线被拒转交子代理」的绕过口。均为嵌入方通用能力，候选上游化。
 - 工具结果可经 `ToolResult.metadata["images"]`（文件路径数组）把图片产物交给视觉模型（[Pinvou/CodeWhale#48](https://github.com/Pinvou/CodeWhale/pull/48)）：引擎回合循环按与用户附件相同的 `<image path>` 三元组追加到工具结果消息，单结果上限 2 张、5 MB 共享上限、坏图/超数降级为纯文本并 `warn`，错误路径结果不附图；wire builder、会话持久化、压缩与非视觉路由剥离因走既有 `ImageUrl` 块路径而零改动。computer-use 截图回传的基础。
 - 模型面文档与工具门控对齐（[Pinvou/CodeWhale#31](https://github.com/Pinvou/CodeWhale/pull/31)/[Pinvou/CodeWhale#41](https://github.com/Pinvou/CodeWhale/pull/41)/[Pinvou/CodeWhale#50](https://github.com/Pinvou/CodeWhale/pull/50)）：finance 工具两端点 host 前置过 `NetworkPolicyDecider`（`Deny`/未决 `Prompt` fail-closed，与 web_search/speech 同构错误形状）；verifier 背景 metadata 不再教退役工具名 `exec_shell_wait`；notify 工具对 `[notifications].method = "off"` 的合同有回归钉（配置 off 静默但工具结果仍报成功、settings 安装时机、方法变体 round-trip）；Bash 工具描述与 `command` 字段指引由与执行同一 shell dispatcher 派生（PowerShell/Bash/sh/zsh/cmd/fish 各有具体语法指引，Windows PowerShell 不再收到 login-shell 措辞）。
@@ -404,8 +411,8 @@
 - `forkguard_api_provider_chain_tail_is_bing`
 - `all_unavailable_returns_actionable_error_without_private_details`
 - `forkguard_mcp_secret_resolver_supplies_values_without_process_env_writes`
-- `forkguard_write_primitive_enforces_the_64kib_boundary`
-- `forkguard_write_file_enforces_the_64kib_boundary`
+- `forkguard_write_primitive_enforces_the_256kib_boundary`
+- `forkguard_write_file_enforces_the_256kib_boundary`
 - `forkguard_benchmark_controls_are_explicit_and_default_off`
 - `forkguard_benchmark_repairs_only_unambiguous_read_actions`
 - `forkguard_benchmark_repairs_read_schema_and_attachments`

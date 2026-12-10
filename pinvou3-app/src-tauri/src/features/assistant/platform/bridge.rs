@@ -2499,6 +2499,10 @@ impl Pinvou3Bridge {
             // enumerates the default shape; the real per-session keychain is
             // assigned in `build_engine_config_for_session_roots`.
             workspace_roots: _,
+            // Engine-owned tool-schema policy knob (fork #179): pass the
+            // engine default (`auto`) through untouched; a host-side UI lane
+            // lands separately and never via this bridge.
+            tool_schema_policy,
         } = EngineConfig::default();
 
         // Hooks have two consumption paths: turn_loop runs ToolCallBefore
@@ -2574,6 +2578,9 @@ impl Pinvou3Bridge {
             memory_path: paths::memory_path(),
             locale_tag: self.locale_tag().to_string(),
             strict_tool_mode: false,
+            // Engine default (`auto`) passed through from the destructure
+            // above: the host takes no policy override here.
+            tool_schema_policy,
             // pinvou3's Chinese users are already in a Chinese context; the
             // /translate path is not used
             translation_enabled: false,
