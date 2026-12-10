@@ -113,6 +113,13 @@ async function loadRegistry(registrySource, manifest) {
   return import(dataUrl);
 }
 
+// One message shape for every symlink refusal: the tree-relative path is
+// separator-normalized so Windows reports the same forward-slash form the
+// CI leg pins (the raw relative path carries native separators there).
+function symlinkRefusal(filePath) {
+  return `symlinked entry is not allowed in the pet asset tree: ${path.relative(assetRoot, filePath).replaceAll('\\', '/')}`;
+}
+
 async function listWebpFiles(directory) {
   const entries = await readdir(directory, { withFileTypes: true });
   const files = [];
@@ -122,7 +129,7 @@ async function listWebpFiles(directory) {
       // Fail closed. For a symlink both isFile() and isDirectory() are false,
       // so a symlinked file or directory would be invisible to this scan and
       // could carry an unregistered atlas (or point outside the asset tree).
-      errors.push(`symlinked entry is not allowed in the pet asset tree: ${path.relative(assetRoot, entryPath).replaceAll('\\', '/')}`);
+      errors.push(symlinkRefusal(entryPath));
       continue;
     }
     if (entry.isDirectory()) {
@@ -206,7 +213,10 @@ async function main() {
   try {
     manifest = JSON.parse(await readFile(manifestPath, 'utf8'));
   } catch (error) {
-    errors.push(`cannot read manifest: ${error.message}`);
+    // Same separator normalization as every per-pet message: the raw Node
+    // message renders paths with native separators on Windows, and these
+    // legs can embed the asset-root path.
+    errors.push(`cannot read manifest: ${error.message.replaceAll('\\', '/')}`);
     manifest = [];
   }
   const manifestIds = validateManifest(manifest);
@@ -216,7 +226,7 @@ async function main() {
     const registrySource = await readFile(registryPath, 'utf8');
     registry = await loadRegistry(registrySource, manifest);
   } catch (error) {
-    errors.push(`cannot load registry: ${error.message}`);
+    errors.push(`cannot load registry: ${error.message.replaceAll('\\', '/')}`);
   }
 
   if (registry) {
@@ -244,7 +254,7 @@ async function main() {
       // failing it (probed).
       const packageStat = await lstat(packagePath);
       if (packageStat.isSymbolicLink()) {
-        errors.push(`symlinked entry is not allowed in the pet asset tree: ${path.relative(assetRoot, packagePath).replaceAll('\\', '/')}`);
+        errors.push(symlinkRefusal(packagePath));
       } else if (!packageStat.isFile()) {
         errors.push(`registered slot is not a regular file: ${path.relative(assetRoot, packagePath).replaceAll('\\', '/')}`);
       } else {
@@ -276,7 +286,7 @@ async function main() {
         // isFile() covers the same non-regular-file wedge as above.
         const fileStat = await lstat(filePath);
         if (fileStat.isSymbolicLink()) {
-          errors.push(`symlinked entry is not allowed in the pet asset tree: ${path.relative(assetRoot, filePath).replaceAll('\\', '/')}`);
+          errors.push(symlinkRefusal(filePath));
           continue;
         }
         if (!fileStat.isFile()) {
@@ -324,7 +334,9 @@ async function main() {
       `unregistered atlas files found or registered atlases missing: ${actualAtlases.join(', ')}`,
     );
   } catch (error) {
-    errors.push(`cannot scan pet assets: ${error.message}`);
+    // Separator normalization like every sibling catch (this leg can embed
+    // the asset-root path, which carries native separators on Windows).
+    errors.push(`cannot scan pet assets: ${error.message.replaceAll('\\', '/')}`);
   }
 
   if (releaseMode) {
