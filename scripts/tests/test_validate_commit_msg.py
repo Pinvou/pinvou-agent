@@ -525,9 +525,12 @@ class ValidateCommitRangeTests(unittest.TestCase):
                     )
                 )
                 + "\x1e",
-                # id-list probe: the one stream no message byte can corrupt
-                "0123456789abcdef0123456789abcdef01234567\n",
-                # structural fallback re-fetches the same id list
+                # id-list probe: the one stream no message byte can corrupt.
+                # The structural fallback REUSES this fetched list (round-10:
+                # the commits parameter is now wired at the call site) — a
+                # re-fetch here would exhaust the side-effect list and error
+                # this test, which is exactly the born-red shape for the
+                # reuse wiring.
                 "0123456789abcdef0123456789abcdef01234567\n",
             ]
             errors = validate_commit_msg.validate_range("base", "head")
@@ -593,8 +596,9 @@ class ValidateCommitRangeTests(unittest.TestCase):
                 return real_run(cmd, *args, **kwargs)
 
             def counting_output(cmd, *args, **kwargs):
-                if isinstance(cmd, tuple) and cmd and cmd[0] == "git":
-                    spawns.append(tuple(cmd))
+                # 不在此处记录：check_output 内部会走被 counting_run 包住的
+                # run——双记会把同一 spawn 计两次（round-10 评审：记录数 ≠
+                # 真实 spawn 数）。真实计数只由 counting_run 收集。
                 return real_output(cmd, *args, **kwargs)
 
             with (
@@ -777,8 +781,8 @@ class ValidateCommitRangeTests(unittest.TestCase):
         # in %P. The old shape called _raw_parents for every record with <=1
         # %P parent — one cat-file spawn per commit, defeating the batched
         # spawn bound in exactly the mode the bound was written for
-        # (measured: 503 spawns on a 500-commit shallow chain vs 4 in a
-        # full clone). The `not parents` guard bounds the probe to boundary
+        # (measured: 503 spawns on a 500-commit shallow chain vs 5 in a
+        # full clone — the round-9 lead probe added the one id-list call). The `not parents` guard bounds the probe to boundary
         # records without changing any verdict.
         with (
             patch.object(
