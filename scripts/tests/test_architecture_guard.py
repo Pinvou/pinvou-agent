@@ -162,6 +162,34 @@ class ArchitectureGuardUnitTests(unittest.TestCase):
         self.assertTrue(any("edge" in failure for failure in failures))
         self.assertTrue(any("cycle is new or wider" in failure for failure in failures))
 
+    def test_state_from_git_selects_the_stdin_archive_for_tar(self):
+        # Native Windows tar defaults to the tape device when no archive is
+        # named, so the stdin extraction must select `-f -` explicitly
+        # (review P2: `--base-ref` failed there before re-measurement). The
+        # argv contract is captured from the real call path, and the
+        # archive|extract pipeline is run end to end over a fixture ref.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            subtree = root / "pinvou3-app" / "src"
+            subtree.mkdir(parents=True)
+            (subtree / "sample.js").write_text("export const sample = 1;\n")
+            git = ["git", "-c", "user.name=fixture", "-c", "user.email=fixture@example.com"]
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            subprocess.run([*git, "add", "pinvou3-app/src/sample.js"], cwd=root, check=True)
+            subprocess.run([*git, "commit", "-q", "-m", "fixture"], cwd=root, check=True)
+            argvs = []
+            real_popen = subprocess.Popen
+            def recording_popen(argv, *args, **kwargs):
+                argvs.append(list(argv))
+                return real_popen(argv, *args, **kwargs)
+            with patch.object(self.guard.subprocess, "Popen", side_effect=recording_popen):
+                state = self.guard.state_from_git(root, "HEAD")
+            self.assertIsNotNone(state)
+            tar_commands = [argv for argv in argvs if argv[:1] == ["tar"]]
+            self.assertEqual(1, len(tar_commands))
+            archive_flag = tar_commands[0].index("-f")
+            self.assertEqual("-", tar_commands[0][archive_flag + 1])
+
     def test_wholesale_rule_removal_fails_closed_in_both_modes(self):
         # Round-4 review MAJOR-1: the ratchet iterates only candidate rules
         # and plain compare only sees the union of measured and baseline

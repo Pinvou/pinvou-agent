@@ -147,7 +147,9 @@ def state_from_git(root: Path, ref: str) -> dict | None:
             stderr=subprocess.PIPE,
         )
         extract = subprocess.Popen(
-            ["tar", "-x", "-C", str(target_root)],
+            # Native Windows tar defaults to the tape device unless the
+            # archive is selected explicitly; stdin piping must pass -f -.
+            ["tar", "-x", "-f", "-", "-C", str(target_root)],
             stdin=archive.stdout,
             stderr=subprocess.PIPE,
         )
