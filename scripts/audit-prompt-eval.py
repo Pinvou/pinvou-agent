@@ -119,7 +119,13 @@ assert all(math.isclose(f(p, d), e, abs_tol=1e-9) for p, d, e in
     try:
         return subprocess.run([sys.executable, "-c", program], cwd=root,
                               capture_output=True, timeout=10).returncode == 0
-    except subprocess.TimeoutExpired:
+    except (OSError, RuntimeError, subprocess.TimeoutExpired):
+        # 与 merge_oracle/visible-tests 的 round-9 口径同族（round-10 评审
+        # MAJOR-1）：生产接线把 subprocess 换成 VerifierSubprocess——沙箱
+        # 分支在 bwrap 缺席时自 base_args 抛 RuntimeError，run_isolated 抛
+        # OSError。except 只有 TimeoutExpired 时，mid-run spawn 故障会在
+        # 回执追加前炸掉整个评测、resume 重烧已完成 turn 的模型花费。
+        # spawn 故障 = 本轮 oracle 不通过，不是评测崩溃。
         return False
 
 

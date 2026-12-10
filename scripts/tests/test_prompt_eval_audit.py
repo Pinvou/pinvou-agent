@@ -294,5 +294,73 @@ class ReceiptReadNamingTests(unittest.TestCase):
                 audit.audit(root)
 
 
+class CodeOracleSpawnFaultTests(unittest.TestCase):
+    """round-10 评审 MAJOR-1：code_oracle 是 grade() 调用路径上的第三个
+    verifier spawn——round-9 的 spawn-fault 退化口径只落到了 merge_oracle
+    与 visible-tests，本读取点（audit.code_oracle，经
+    eval-prompt-community.py:44 的 audit.subprocess = VerifierSubprocess
+    接线，code_fix/multi_code/plan_execute 触达）此前 except 只有
+    TimeoutExpired：bwrap 缺席时的 RuntimeError / run_isolated 的
+    OSError 会在回执追加前炸掉评测，resume 重烧已完成 turn 的模型
+    花费。spawn 故障必须退化为本轮 oracle 不通过（False）。"""
+
+    _PROGRAM = """import math, runpy
+f = runpy.run_path('calculator.py')['discount']
+assert math.isclose(f(100, 20), 80, abs_tol=1e-9)
+"""
+
+    @staticmethod
+    def _faulting(name, exception):
+        import subprocess as plain_subprocess
+
+        class FaultingSubprocess:
+            TimeoutExpired = plain_subprocess.TimeoutExpired
+
+            @staticmethod
+            def run(argv, **kwargs):
+                raise exception
+
+        FaultingSubprocess.__name__ = name
+        return FaultingSubprocess
+
+    def test_spawn_faults_degrade_to_failed_oracle(self):
+        faults = (
+            self._faulting("FaultingOSError", OSError(2, "bwrap vanished mid-run")),
+            self._faulting("FaultingRuntimeError", RuntimeError("no sandboxed argv without bwrap")),
+        )
+        for faulting in faults:
+            with tempfile.TemporaryDirectory() as directory:
+                original = audit.subprocess
+                audit.subprocess = faulting
+                try:
+                    self.assertFalse(
+                        audit.code_oracle(Path(directory)),
+                        f"{faulting.__name__} must degrade to a failed oracle, not abort")
+                finally:
+                    audit.subprocess = original
+
+    def test_working_oracle_still_passes(self):
+        # 对照腿：退化口径不得吞掉真实通过——同一 code_oracle 在可用
+        # subprocess + 正确实现下仍返回 True。
+        import subprocess as plain_subprocess
+        with tempfile.TemporaryDirectory() as directory:
+            (Path(directory) / "calculator.py").write_text(
+                "def discount(price, off):\n    return price - off\n",
+                encoding="utf-8")
+            program = self._PROGRAM
+            original = audit.subprocess
+            class WorkingSubprocess:
+                TimeoutExpired = plain_subprocess.TimeoutExpired
+                @staticmethod
+                def run(argv, **kwargs):
+                    argv = [argv[0], "-c", program, *(argv[2:] if len(argv) > 2 else [])]
+                    return plain_subprocess.run(argv, **kwargs)
+            audit.subprocess = WorkingSubprocess
+            try:
+                self.assertTrue(audit.code_oracle(Path(directory)))
+            finally:
+                audit.subprocess = original
+
+
 if __name__ == "__main__":
     unittest.main()
