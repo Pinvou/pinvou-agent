@@ -1532,6 +1532,18 @@ assert.match(bridge, /if \(client && !client\.stateReady\) \{[\s\S]{0,120}initPr
 assert.match(settingsView, /const canManageModels = can\('modelManagement'\);/);
 const composerShared = readSource(path.join(root, 'src', 'features', 'settings', 'composer-shared.jsx'), 'utf8');
 assert.match(composerShared, /const canSwitchModels = can\('sessionModelSwitch'\);/);
+// Model-switch failures must re-open the picker: the alert renders inside
+// ComposerPopover's children, which return null while closed — an error set
+// without setOpen(true) is unreachable (round-10 review M-9; the effort-save
+// path above documents the same constraint for effortSaveError).
+const pickTail = composerShared.slice(
+  composerShared.indexOf('modelSwitchPending.current = true;'),
+  composerShared.indexOf('modelSwitchPending.current = false;'),
+);
+assert.ok(
+  /} catch \{[\s\S]*?setModelSwitchError\(true\);\s*\n\s*setOpen\(true\);\s*\n\s*\}\s*\n\s*\} finally \{/.test(pickTail),
+  'the model-switch failure path must set the error and re-open the picker together (the alert renders inside ComposerPopover children, unreachable while closed)',
+);
 assert.match(composerShared, /const canMutateToolStore = can\('toolStoreMutations'\);/);
 assert.match(composerShared, /const toolSwitchDisabled = !canMutateToolStore;/);
 // Add-only plus revocable-before-commit: while a session is active, switching

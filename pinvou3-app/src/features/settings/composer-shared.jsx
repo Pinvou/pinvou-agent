@@ -197,7 +197,16 @@ window.addEventListener('pinvou:chat-round-committed', (event) => {
           }
           if (owner === modelSelectionOwner.current) setOpen(false);
         } catch {
-          if (owner === modelSelectionOwner.current) setModelSwitchError(true);
+          // 失败时重新展开弹层：modelSwitchError 的 alert 渲染在
+          // ComposerPopover 的 children 里，弹层关闭时整棵子树不渲染——
+          // 不重开的话用户只会看到弹层收起、模型没换、没有任何报错
+          // （与上方 effortSaveError「失败保留弹层」的注释同一约束，
+          // round-10 审 M-9）。模型未换成，列表仍是当前数据，重开无
+          // stale 风险。
+          if (owner === modelSelectionOwner.current) {
+            setModelSwitchError(true);
+            setOpen(true);
+          }
         } finally {
           modelSwitchPending.current = false;
         }
