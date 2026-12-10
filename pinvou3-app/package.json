@@ -115,6 +115,7 @@
     "test:pet-activation-guard": "node tests/pet_activation_guard_logic.test.mjs",
     "test:pet-navigation": "node tests/pet_navigation_contract.test.mjs",
     "test:pet-bootstrap": "node tests/pet_bootstrap_isolation.test.mjs",
+    "test:pet-asset-gate": "node --test tests/pet_asset_validation_gate.test.mjs",
     "validate:pet-assets": "node scripts/validate-pet-assets.mjs",
     "test:i18n-no-zh-literals": "node tests/i18n_no_zh_literals.test.mjs",
     "test:pinvou-mode-state": "node tests/pinvou_mode_state.test.js",
