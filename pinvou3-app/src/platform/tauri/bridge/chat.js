@@ -641,7 +641,13 @@ function timeStr() { return pinvouSharedtauriChat().timeStr(); }
       || (!voiceOwner.sessionId && Number(state.draftEpoch || 0) !== voiceOwner.draftEpoch))) return false;
     if (!meta || !meta.voiceOperationId) {
       const voiceOperationId = voice().getVoiceOperationId && voice().getVoiceOperationId(state.activeSessionId, "chat");
-      if (voiceOperationId) meta = Object.assign({}, meta || {}, { voiceOperationId });
+      if (voiceOperationId) {
+        // 原地补写：调用方持有同一对象，send 完成后还要读 meta.materializedSessionId
+        // 记入物化账（换新对象会让回执落在调用方看不见的副本上，已提交草稿的
+        // 物化丢失、恢复判定降级——round-10 审 M-11）。
+        if (meta) meta.voiceOperationId = voiceOperationId;
+        else meta = { voiceOperationId };
+      }
     }
 let pinvouSharedtauriChatN31666Cache = null;
 function pinvouSharedtauriChatN31666() {
