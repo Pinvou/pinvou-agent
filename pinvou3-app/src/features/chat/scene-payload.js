@@ -217,13 +217,24 @@ function isSceneAttachmentPromptText(text) {
   return Object.values(SCENE_ATTACHMENT_PROMPT_COPY).includes(text);
 }
 
-// 展示还原：剥掉载荷正文头部的来源标记（机器契约，见
+// 展示还原：剥掉载荷里的来源标记（机器契约，见
 // shared/scene-attachment-prompt-copy.js 的标记约定）。无标记原样返回。
 // 桥侧共享投影（bridge-shared-helpers 的重放渲染）经 window 全局消费。
+// 标记按首次出现剥离而非头部 startsWith：单一生产点把标记写在正文头部，
+// 但桥侧的 scheduled-task 引导文案拼在场景包装之外（guide + wrapper），
+// 标记因此可能落在载荷中段——头部剥离会让机器标记漏进重放气泡与题名
+// （round-10 审 M-10）。producer 每次发送只写一个标记，其后同形字符串
+// 只能是用户手打的相似文本，必须保留。
 export function stripSceneProvenanceMark(text) {
   const raw = String(text || '');
-  if (raw.startsWith(SCENE_ATTACHMENT_PROMPT_MARK)) return raw.slice(SCENE_ATTACHMENT_PROMPT_MARK.length);
-  if (raw.startsWith(SCENE_COMPOSER_MARK)) return raw.slice(SCENE_COMPOSER_MARK.length);
+  const promptAt = raw.indexOf(SCENE_ATTACHMENT_PROMPT_MARK);
+  const composerAt = raw.indexOf(SCENE_COMPOSER_MARK);
+  if (promptAt >= 0 && (composerAt < 0 || promptAt < composerAt)) {
+    return raw.slice(0, promptAt) + raw.slice(promptAt + SCENE_ATTACHMENT_PROMPT_MARK.length);
+  }
+  if (composerAt >= 0) {
+    return raw.slice(0, composerAt) + raw.slice(composerAt + SCENE_COMPOSER_MARK.length);
+  }
   return raw;
 }
 
@@ -246,13 +257,20 @@ export function sceneTitleSource(payload) {
     // 结果因此可能带块前缀。块不是用户正文、永不进题名（与桥侧消费链和
     // chat.rs first_send_title_source 同链），题名源先剥块再判来源。
     const text = splitSessionMentionBlock(split.text.trim()).text.trim();
-    // 新转写：载荷正文头部的来源标记是权威信号（markSceneComposerBody 单一
-    // 生产点），文案漂移免疫——auto-attachment-prompt = composer 无正文（正文
+    // 新转写：来源标记是权威信号（markSceneComposerBody 单一生产点），
+    // 文案漂移免疫——auto-attachment-prompt = composer 无正文（正文
     // 是界面补入的本地化提示）；composer = 用户手输正文（即使逐字等于提示句，
-    // 2026-11-28 评审 P3 后半：判空会用首附件名顶掉真实输入）。
-    if (text.startsWith(SCENE_ATTACHMENT_PROMPT_MARK)) return { text: '', attachmentNames: names };
-    if (text.startsWith(SCENE_COMPOSER_MARK)) {
-      return { text: text.slice(SCENE_COMPOSER_MARK.length).trim(), attachmentNames: names };
+    // 2026-11-28 评审 P3 后半：判空会用首附件名顶掉真实输入）。判定与剥离
+    // 按首次出现而非头部 startsWith：scheduled-task 引导文案拼在场景包装
+    // 之外，标记可能落在载荷中段（round-10 审 M-10）——题名不得残留机器
+    // 标记；引导前缀暂留在题名里（guide 感知的题名裁剪随其消费方落地）。
+    const promptAt = text.indexOf(SCENE_ATTACHMENT_PROMPT_MARK);
+    const composerAt = text.indexOf(SCENE_COMPOSER_MARK);
+    if (promptAt >= 0 && (composerAt < 0 || promptAt < composerAt)) {
+      return { text: '', attachmentNames: names };
+    }
+    if (composerAt >= 0) {
+      return { text: stripSceneProvenanceMark(text).trim(), attachmentNames: names };
     }
     // 旧转写（无标记）：空 composer 的场景附件发送凭整句等值指纹识别——载荷
     // 里的「正文」是界面补入的本地化提示而非用户原文，按空原文处理，首附件
