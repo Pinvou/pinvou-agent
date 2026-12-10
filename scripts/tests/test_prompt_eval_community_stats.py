@@ -928,6 +928,85 @@ class CorruptPlanFixtureDegradationTests(PlanFixturesMixin, unittest.TestCase):
         self.assertNotEqual(strict.returncode, 0,
                             "--strict must refuse a file-shaped trial dir")
 
+    def test_non_object_case_json_degrades_instead_of_crashing(self):
+        # round-10 评审（P1）：JSON 合法但顶层不是对象（null/[]/42）时
+        # .get("prompts") 以裸 AttributeError 出局且不带路径——claimed
+        # contract「损坏 case.json 降级」不含该形状。两个布局的同族读取
+        # 点都必须与解析失败同入 degraded，而不是崩溃。
+        for text in ("null", "[]", "42"):
+            root, _ = self.corrupt_layout(text)
+            counts, degraded = legacy.planned_turn_counts(
+                root, json.loads((root / "manifest.json").read_text(encoding="utf-8")))
+            self.assertEqual(counts, {}, f"non-object case.json {text!r} must not count")
+            self.assertEqual(degraded, [("candidate", "profile-a", 0, "artifact")],
+                             f"non-object case.json {text!r} must degrade, not crash")
+        root, _ = self.community_corrupt_layout("null")
+        counts, degraded = legacy.planned_turn_counts(
+            root, json.loads((root / "manifest.json").read_text(encoding="utf-8")))
+        self.assertEqual(degraded, [("baseline", "profile-a", 0, "artifact")],
+                         "community twin must degrade a non-object case.json too")
+
+    def test_file_shaped_suite_trial_dir_degrades(self):
+        # round-10 评审（P2）：suite 布局声明过的 trial 目录被换成普通文件
+        # 时 fixture.exists() 为假，原先按「未启动」静默跳过——community
+        # 布局 round-9 已收同一形状，这是布局不对称的另一半。与损坏
+        # case.json 同口径：degraded、verdict 翻 incomplete、--strict 拒绝。
+        root, _ = self.corrupt_layout(json.dumps({"prompts": ["p", "p"]}))
+        trial = root / "m0-r0-artifact"
+        shutil.rmtree(trial)
+        trial.write_text("not a directory", encoding="utf-8")
+        counts, degraded = legacy.planned_turn_counts(
+            root, json.loads((root / "manifest.json").read_text(encoding="utf-8")))
+        self.assertEqual(counts, {})
+        self.assertEqual(degraded, [("candidate", "profile-a", 0, "artifact")],
+                         "a suite-layout trial swapped to a regular file must "
+                         "land in degraded, not be skipped as not-started")
+        result = self.run_cli("summarize-prompt-eval.py", [root / "results.jsonl"])
+        completeness = json.loads(result.stdout.decode("utf-8"))[0]["completeness"]
+        self.assertEqual(completeness["status"], "incomplete",
+                         "a file-shaped suite trial must not reconcile to complete")
+        strict = self.run_cli("summarize-prompt-eval.py", [root / "results.jsonl"], "--strict")
+        self.assertNotEqual(strict.returncode, 0,
+                            "--strict must refuse a file-shaped suite trial")
+
+    def test_missing_suite_trial_still_skips_as_not_started(self):
+        # 对照腿（守卫的变异检测）：真缺失的 trial 目录维持「未启动跳过」
+        # 语义——file-shaped 守卫不得把缺失也拉进 degraded。
+        root, _ = self.corrupt_layout(json.dumps({"prompts": ["p", "p"]}))
+        counts, degraded = legacy.planned_turn_counts(
+            root, json.loads((root / "manifest.json").read_text(encoding="utf-8")))
+        self.assertEqual(counts, {("candidate", "profile-a", 0, "artifact"): 2})
+        self.assertEqual(degraded, [])
+
+    def test_community_layout_with_plural_models_refuses_loudly(self):
+        # round-10 评审（P3）：清单未声明 variant 且声明多 model_ids 时，
+        # community_trial_counts 原先静默返回空表——归账键不可构造，但
+        # 回执侧 input_plan_gaps 只在缺 scenarios/model_ids 时才按无清单
+        # 处理，损坏 trial case.json 就此对 --strict 隐身。没有仓内写入
+        # 方产出该形状；命名拒绝优于静默。
+        directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, directory, True)
+        root = Path(directory)
+        rows = [self.community_row(variant=variant, scenario="artifact", turn=turn)
+                for variant in stats.PAIRED_VARIANTS for turn in range(2)]
+        self.write_run(root, {"scenarios": ["artifact"], "repetitions": 1,
+                              "model_ids": ["profile-a", "profile-b"]}, rows)
+        trial_id = hashlib.sha256("baseline:0:artifact".encode()).hexdigest()[:16]
+        trial = root / "trials" / f"trial-{trial_id}"
+        trial.mkdir(parents=True)
+        (trial / "case.json").write_text("{ not json", encoding="utf-8")
+        with self.assertRaisesRegex(
+                ValueError, r"manifest\.json: community layout reconciles exactly one model_id"):
+            legacy.planned_turn_counts(
+                root, {"scenarios": ["artifact"], "repetitions": 1,
+                       "model_ids": ["profile-a", "profile-b"]},
+                manifest_path=root / "manifest.json")
+        default = self.run_cli("summarize-prompt-eval.py", [root / "results.jsonl"])
+        self.assertNotEqual(default.returncode, 0,
+                            "an ambiguous community layout must refuse, not silently skip")
+        self.assertIn("community layout reconciles exactly one model_id",
+                      default.stderr.decode("utf-8", "replace"))
+
 
 class SummaryReadPathNamingTests(unittest.TestCase):
     """round-6 评审 m-4 族：汇总侧裸读取失败点名路径/行号；manifest 目录
