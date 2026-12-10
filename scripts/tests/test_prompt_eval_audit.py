@@ -190,6 +190,15 @@ class ReadPathNamingTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, r"results\.jsonl:2: unreadable receipt line"):
                 audit.audit(root)
 
+    def test_receipt_field_missing_key_names_file_and_line(self):
+        # round-10 评审（M2 覆盖缺口）：audit 的 receipt_field 缺审计字段
+        # 命名收口（round-8）是同族里唯一没有变异钉的成员——sibling 工具
+        # （adjudication/community summarizer）的同形命名均有钉。直调钉住
+        # {path}:{number} 形态：删掉命名包装（裸 KeyError）本钉即红。
+        with self.assertRaisesRegex(
+                ValueError, r"results\.jsonl:2: receipt row missing field 'ghost'"):
+            audit.receipt_field({"model_id": "m1"}, "ghost", "results.jsonl", 2)
+
     def test_nan_receipt_row_is_an_unreadable_line(self):
         # round-9 评审：NaN 不是运行器能产出的值（elapsed 是 round 过的
         # 浮点）——经 json.loads 放行会流进统计并让 json.dumps 落盘裸
