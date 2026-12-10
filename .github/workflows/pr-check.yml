@@ -3122,24 +3122,21 @@ jobs:
       - name: 安装构建依赖
         run: npm --prefix pinvou3-app ci --prefer-offline --no-audit
 
-      # TEMPORARY DIAGNOSTIC (round-6 CI investigation): since the parent
-      # advance to 24f816d1e, `pinvu3-app/package.json` and the whole
-      # `pinvu3-app/tests/` subtree vanish mid-job on this leg right after
-      # the Windows runtime/nsis contract steps (runs 48486619637,
-      # 148964137772, 148976718152 — the checked-out merge ref provably
-      # contains them, and both paths Test-Path False right after the nsis
-      # step). This pre-runtime snapshot + the pet step running BEFORE the
-      # runtime contracts localize the deletion window for the parent-side
-      # fix; remove once #940 lands it.
-      - name: Pet gate checkout-state diagnostic (pre-runtime)
+      # TEMPORARY SELF-HEAL (round-6 CI investigation): tracked files under
+      # pinvu3-app/ have been vanishing mid-job on this leg —
+      # `pinvu3-app/package.json` and the pet test file, at varying points
+      # (runs 48486619637, 148964137772, 148976718152 on node v24.23.0; the
+      # checked-out merge ref provably contains them and run 1 on
+      # v24.22.3 was intact). The deleter is host-side and asynchronous;
+      # this step prints what vanished and restores every tracked file
+      # before the pet gate consumes the tree. Remove once the runner
+      # image / Defender behavior is fixed (infra + #940 informed).
+      - name: Restore checkout files deleted mid-job
         run: |
-          Test-Path pinvu3-app/package.json
-          Test-Path pinvu3-app/tests/pet_asset_validation_gate.test.mjs
+          git status --porcelain -- pinvu3-app | Select-Object -First 20
+          git checkout -- pinvu3-app
 
-      # The pet gate is hermetic (Node built-ins only, staged temp roots),
-      # so it runs BEFORE the Windows runtime contracts: those steps have
-      # been leaving the checkout partially deleted since the parent's
-      # round-9 fixwave, and the pet leg must not inherit that.
+      # The pet gate is hermetic (Node built-ins only, staged temp roots).
       - name: Pet asset validation gate suite
         run: node --test pinvu3-app/tests/pet_asset_validation_gate.test.mjs
 
