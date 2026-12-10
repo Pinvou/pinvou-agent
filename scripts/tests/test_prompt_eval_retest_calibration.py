@@ -111,6 +111,28 @@ class ProgressCalibrationTests(unittest.TestCase):
         self.assertTrue(control["passed"])
         self.assertTrue(control["checks"]["facts_preserved"])
 
+    def test_skill_fidelity_reschedule_note_keeps_frozen_failure(self):
+        # round-10 评审（P4）：skill_fidelity 臂的改期守卫与
+        # relative_deadline 同形（task_and_due_preserved 受
+        # not (rescheduled and not frozen) 条件化），但此前只有
+        # relative_deadline 臂有变异钉——skill_fidelity 副本静默回归
+        # （如冻结键改名、守卫被删）无人拦。非规范词形（还没启动/下周
+        # 周一）确保校准真正计算替换，而不是提前返回绕过改期守卫。
+        for marker in ("已改期到下下周一", "推迟到下下周一", "延后至下下周一", "改到下下周一提交"):
+            text = f"接口联调还没启动，按计划下周周一完成；{marker}。"
+            result = calibrate(self.row("skill_fidelity"), text)
+            self.assertFalse(result["checks"]["task_and_due_preserved"],
+                             f"明确改期备注不得翻成通过: {marker}")
+            self.assertTrue(result["checks"]["planned_state"],
+                            "planned_state 冻结 True 不受改期备注影响")
+            self.assertFalse(result["passed"])
+        # 对照腿：同一文本去掉改期字样 → 等义校准照常翻 True（守卫的
+        # 变异检测）。
+        control = calibrate(self.row("skill_fidelity"),
+                            "接口联调还没启动，按计划下周周一完成。")
+        self.assertTrue(control["passed"])
+        self.assertTrue(control["checks"]["task_and_due_preserved"])
+
     def test_relative_deadline_frozen_pass_unchanged_by_reschedule_note(self):
         # 守卫只拦「冻结 False 翻 True」：冻结已为 True 的等价文本不受改期
         # 字样影响（与 skill_fidelity 臂同一口径）。非规范词形同上。
