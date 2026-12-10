@@ -20,10 +20,19 @@ const STAGES = [
   'sync_session_ms',
 ];
 
-function distribution(values) {
+// `invertedCount` is the number of samples whose raw delta was negative and
+// was therefore clamped to 0 by collectEngineStartupSamples. Both stamps come
+// from chrono::Utc::now() inside the same OS process (host timing.rs:now_ms
+// and CodeWhale TurnStarted.created_at), so an inverted pair is never
+// cross-clock skew; it indicates an ordering/attribution anomaly (rarely, a
+// same-process wall-clock step backward such as an NTP correction can also
+// invert a pair). Carrying the count through keeps a clamped 0 from being
+// indistinguishable from a genuine instant start.
+function distribution(values, invertedCount = 0) {
   const finite = values.filter(Number.isFinite);
   return {
     count: finite.length,
+    inverted_count: invertedCount,
     p50_ms: percentile(finite, 0.5),
     p95_ms: percentile(finite, 0.95),
     max_ms: finite.length ? finite.reduce((maximum, value) => Math.max(maximum, value), -Infinity) : null,
@@ -72,6 +81,7 @@ function ingestFile(text, source, turns) {
     if (event.event === 'user_start') turn.userStart = Number(event.timestamp);
     if (event.event === 'assistant_done' && event.engine_startup?.engine_acquire) {
       turn.engineReady = optionalNumber(event.engine_startup.engine_ready_timestamp);
+      turn.engineTurnStarted = optionalNumber(event.engine_startup.engine_turn_started_timestamp);
       turn.firstOutput = optionalNumber(event.engine_startup.first_output_timestamp);
       turn.acquire = event.engine_startup.engine_acquire;
     }
@@ -98,6 +108,23 @@ export async function collectEngineStartupSamples(input) {
       ready_to_first_output_ms: Number.isFinite(turn.engineReady) && Number.isFinite(turn.firstOutput)
         ? Math.max(0, turn.firstOutput - turn.engineReady)
         : null,
+      ready_to_turn_started_ms: Number.isFinite(turn.engineReady) && Number.isFinite(turn.engineTurnStarted)
+        ? Math.max(0, turn.engineTurnStarted - turn.engineReady)
+        : null,
+      // An inverted pair indicates engine_turn_started_timestamp does not
+      // belong to this turn's post-ready window (the producer attributes the
+      // stamp to the last-registered turn); a same-process wall-clock step
+      // backward can also invert a pair. The clamp keeps the reported
+      // duration non-negative; the flag keeps the anomaly visible.
+      ready_to_turn_started_inverted: Number.isFinite(turn.engineReady)
+        && Number.isFinite(turn.engineTurnStarted)
+        && turn.engineTurnStarted < turn.engineReady,
+      turn_started_to_first_output_ms: Number.isFinite(turn.engineTurnStarted) && Number.isFinite(turn.firstOutput)
+        ? Math.max(0, turn.firstOutput - turn.engineTurnStarted)
+        : null,
+      turn_started_to_first_output_inverted: Number.isFinite(turn.engineTurnStarted)
+        && Number.isFinite(turn.firstOutput)
+        && turn.firstOutput < turn.engineTurnStarted,
       send_to_first_output_ms: Number.isFinite(turn.userStart) && Number.isFinite(turn.firstOutput)
         ? Math.max(0, turn.firstOutput - turn.userStart)
         : null,
@@ -119,6 +146,14 @@ export function summarizeEngineStartup(samples, {
       acquisition: distribution(selected.map(sample => sample.total_ms)),
       send_to_ready: distribution(selected.map(sample => sample.send_to_ready_ms)),
       ready_to_first_output: distribution(selected.map(sample => sample.ready_to_first_output_ms)),
+      ready_to_turn_started: distribution(
+        selected.map(sample => sample.ready_to_turn_started_ms),
+        selected.filter(sample => sample.ready_to_turn_started_inverted === true).length,
+      ),
+      turn_started_to_first_output: distribution(
+        selected.map(sample => sample.turn_started_to_first_output_ms),
+        selected.filter(sample => sample.turn_started_to_first_output_inverted === true).length,
+      ),
       send_to_first_output: distribution(selected.map(sample => sample.send_to_first_output_ms)),
       stages: Object.fromEntries(STAGES.map(stage => [stage, distribution(selected.map(sample => sample.stages[stage]))])),
     };
@@ -152,10 +187,21 @@ function cell(value) {
   return value == null ? '-' : String(value);
 }
 
+// Every P95 column can be backed by a different sample count than the
+// row-level `samples` cell (legacy rows lack engine_turn_started_timestamp,
+// so the two new columns drop out), and a clamped sample is a zero that is
+// not a real zero. Print both alongside each column so a reader can tell a
+// 4-sample P95 of clamped zeros from a 40-sample P95.
+function metricCell(metric) {
+  if (metric.p95_ms == null) return '-';
+  const inverted = metric.inverted_count > 0 ? `, inverted=${metric.inverted_count}` : '';
+  return `${metric.p95_ms} (n=${metric.count}${inverted})`;
+}
+
 export function formatEngineStartupReport(report) {
   const lines = [
     'Engine startup observation (ms)',
-    'kind\tsamples\tacquire P50\tacquire P95\tsend→ready P95\tsend→first output P95',
+    'kind\tsamples\tacquire P50\tacquire P95\tsend→ready P95\tready→turn_started P95\tturn_started→first output P95\tsend→first output P95',
   ];
   for (const kind of KINDS) {
     const group = report.groups[kind];
@@ -163,9 +209,11 @@ export function formatEngineStartupReport(report) {
       kind,
       group.acquisition.count,
       cell(group.acquisition.p50_ms),
-      cell(group.acquisition.p95_ms),
-      cell(group.send_to_ready.p95_ms),
-      cell(group.send_to_first_output.p95_ms),
+      metricCell(group.acquisition),
+      metricCell(group.send_to_ready),
+      metricCell(group.ready_to_turn_started),
+      metricCell(group.turn_started_to_first_output),
+      metricCell(group.send_to_first_output),
     ].join('\t'));
   }
   const verdicts = {

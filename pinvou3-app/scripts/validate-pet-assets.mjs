@@ -1,12 +1,19 @@
 #!/usr/bin/env node
 import { createHash } from 'node:crypto';
-import { readFile, readdir } from 'node:fs/promises';
+import { lstat, readFile, readdir } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const appRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const manifestPath = path.join(appRoot, 'src', 'features', 'pet', 'pet-manifest.json');
 const registryPath = path.join(appRoot, 'src', 'features', 'pet', 'pet-registry.js');
+// The asset root is derived from this script's own location and is NOT
+// overridable by the environment. This script is the release asset gate
+// (src-tauri/tauri.conf.json beforeBuildCommand runs it with --release) and
+// part of `npm test`, so an ambient variable that redirects it would let a
+// build validate a different tree than the one it ships. The gate test stages
+// a complete app root (scripts/ + src/features/pet/ + src/assets/pet/) in a
+// temp directory and runs the staged copy of this script instead.
 const assetRoot = path.join(appRoot, 'src', 'assets', 'pet');
 const expectedIds = ['lingling', 'langlang', 'ace-taffy'];
 const atlasRowsByVersion = Object.freeze({ 1: 9, 2: 11 });
@@ -79,10 +86,15 @@ async function loadRegistry(registrySource, manifest) {
   check(registrySource.includes(importLine), 'registry must import the manifest SSOT');
   if (!registrySource.includes(importLine)) return null;
 
+  // A function replacer, not a string: a manifest description containing a
+  // `$`-sequence would otherwise be expanded as a replacement pattern.
+  // `$'`/`$\`` corrupt the injected module structure and fail the import
+  // (loud); `$&` slips inside the JSON string and silently corrupts the
+  // inlined manifest copy, so a string replacer could make the gate pass on
+  // a manifest that never reaches the app verbatim.
   const executableSource = registrySource.replace(
     importLine,
-    // eslint-disable-next-line unicorn/no-unsafe-string-replacement -- replacement value is a controlled literal
-    `const manifest = ${JSON.stringify(manifest)};`,
+    () => `const manifest = ${JSON.stringify(manifest)};`,
   );
   const dataUrl = `data:text/javascript;base64,${Buffer.from(executableSource).toString('base64')}`;
   return import(dataUrl);
@@ -93,9 +105,18 @@ async function listWebpFiles(directory) {
   const files = [];
   for (const entry of entries) {
     const entryPath = path.join(directory, entry.name);
+    if (entry.isSymbolicLink()) {
+      // Fail closed. For a symlink both isFile() and isDirectory() are false,
+      // so a symlinked file or directory would be invisible to this scan and
+      // could carry an unregistered atlas (or point outside the asset tree).
+      errors.push(`symlinked entry is not allowed in the pet asset tree: ${path.relative(assetRoot, entryPath).replaceAll('\\', '/')}`);
+      continue;
+    }
     if (entry.isDirectory()) {
       files.push(...await listWebpFiles(entryPath));
-    } else if (entry.isFile() && entry.name.endsWith('.webp')) {
+    } else if (entry.isFile() && entry.name.toLowerCase().endsWith('.webp')) {
+      // Case-insensitive: a stray `stray.WEBP` is still a WebP asset and must
+      // not ride through the unregistered-atlas scan on a case-only rename.
       files.push(entryPath);
     }
   }
@@ -141,6 +162,15 @@ function webpDimensions(buffer) {
 }
 
 async function main() {
+  // The scan below refuses symlinked ENTRIES one level down, but a symlinked
+  // asset ROOT would swap the whole validated tree from under the gate.
+  try {
+    const rootStat = await lstat(assetRoot);
+    check(!rootStat.isSymbolicLink(), 'the pet asset root itself must not be a symlink');
+  } catch {
+    // Missing root: the per-id reads below report the actionable ENOENT.
+  }
+
   let manifest;
   try {
     manifest = JSON.parse(await readFile(manifestPath, 'utf8'));
@@ -175,24 +205,40 @@ async function main() {
     const packagePath = path.join(assetRoot, id, 'pet.json');
 
     try {
-      const packageManifest = JSON.parse(await readFile(packagePath, 'utf8'));
-      check(packageManifest.id === id, `${id} pet.json id must match the manifest`);
-      check(packageManifest.displayName === pet?.name, `${id} pet.json displayName must match the manifest`);
-      check(packageManifest.description === pet?.description, `${id} pet.json description must match the manifest`);
-      check(
-        packageManifest.spriteVersionNumber === pet?.spriteVersionNumber,
-        `${id} pet.json spriteVersionNumber must match the manifest`,
-      );
-      check(
-        packageManifest.spritesheetPath === 'spritesheet.webp',
-        `${id} pet.json spritesheetPath must be spritesheet.webp`,
-      );
+      // Same symlink discipline as the asset reads below: a registered slot
+      // pointing outside the tree must fail the gate, not cross-check
+      // whatever the link targets.
+      const packageStat = await lstat(packagePath);
+      if (packageStat.isSymbolicLink()) {
+        errors.push(`symlinked entry is not allowed in the pet asset tree: ${path.relative(assetRoot, packagePath).replaceAll('\\', '/')}`);
+      } else {
+        const packageManifest = JSON.parse(await readFile(packagePath, 'utf8'));
+        check(packageManifest.id === id, `${id} pet.json id must match the manifest`);
+        check(packageManifest.displayName === pet?.name, `${id} pet.json displayName must match the manifest`);
+        check(packageManifest.description === pet?.description, `${id} pet.json description must match the manifest`);
+        check(
+          packageManifest.spriteVersionNumber === pet?.spriteVersionNumber,
+          `${id} pet.json spriteVersionNumber must match the manifest`,
+        );
+        check(
+          packageManifest.spritesheetPath === 'spritesheet.webp',
+          `${id} pet.json spritesheetPath must be spritesheet.webp`,
+        );
+      }
     } catch (error) {
       errors.push(`${id} pet.json is invalid or missing: ${error.message}`);
     }
 
     for (const [kind, filePath] of [['cover', coverPath], ['atlas', atlasPath]]) {
       try {
+        // Same symlink discipline as the unregistered-atlas scan: a
+        // registered slot pointing outside the tree must fail the gate, not
+        // validate whatever the link targets (readFile follows symlinks).
+        const fileStat = await lstat(filePath);
+        if (fileStat.isSymbolicLink()) {
+          errors.push(`symlinked entry is not allowed in the pet asset tree: ${path.relative(assetRoot, filePath).replaceAll('\\', '/')}`);
+          continue;
+        }
         const buffer = await readFile(filePath);
         if (kind === 'atlas') {
           atlasBuffers.push([id, buffer]);
@@ -206,8 +252,9 @@ async function main() {
             );
           }
         } else {
-          // 封面同样必须是合法 WebP 且为单帧规格——否则改名充数的坏文件
-          // 能通过发布校验,直到设置页才暴露"封面加载失败"。
+          // The cover must be a valid WebP at the single-frame spec too:
+          // otherwise a renamed junk file passes the release gate and only
+          // surfaces as "cover failed to load" on the settings page.
           const dimensions = webpDimensions(buffer);
           check(
             dimensions.width === 192 && dimensions.height === 208,

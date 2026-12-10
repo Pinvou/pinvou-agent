@@ -11,7 +11,7 @@ import {
   summarizeEngineStartup,
 } from '../scripts/engine-startup-report.mjs';
 
-function turnEvents(turn, kind, total, start = 1_000) {
+function turnEvents(turn, kind, total, start = 1_000, { includeTurnStarted = true } = {}) {
   return [
     { event: 'user_start', turn_id: turn, timestamp: start },
     {
@@ -20,6 +20,7 @@ function turnEvents(turn, kind, total, start = 1_000) {
       timestamp: start + total + 100,
       engine_startup: {
         engine_ready_timestamp: start + total + 5,
+        ...(includeTurnStarted ? { engine_turn_started_timestamp: start + total + 15 } : {}),
         first_output_timestamp: start + total + 45,
         engine_acquire: {
           kind,
@@ -42,14 +43,136 @@ test('collects fixed startup phases without exposing turn identifiers', async ()
       turnEvents('secret-turn', 'cold', 420),
       '{broken json',
       turnEvents('warm-turn', 'reused', 20, 2_000),
+      turnEvents('legacy-turn', 'reused', 30, 3_000, { includeTurnStarted: false }),
     ].join('\n'));
 
     const samples = await collectEngineStartupSamples(root);
-    assert.deepEqual(samples.map(sample => sample.kind), ['cold', 'reused']);
+    assert.deepEqual(samples.map(sample => sample.kind), ['cold', 'reused', 'reused']);
     assert.equal(samples[0].send_to_ready_ms, 425);
     assert.equal(samples[0].ready_to_first_output_ms, 40);
+    assert.equal(samples[0].ready_to_turn_started_ms, 10);
+    assert.equal(samples[0].turn_started_to_first_output_ms, 30);
+    assert.equal(samples[2].ready_to_turn_started_ms, null);
+    assert.equal(samples[2].turn_started_to_first_output_ms, null);
     assert.equal(JSON.stringify(samples).includes('secret-turn'), false);
     assert.equal(JSON.stringify(samples).includes('private-session-id'), false);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+function startupTurn(turn, kind, total, { ready, turnStarted, firstOutput, start = 1_000 }) {
+  return [
+    JSON.stringify({ event: 'user_start', turn_id: turn, timestamp: start }),
+    JSON.stringify({
+      event: 'assistant_done',
+      turn_id: turn,
+      timestamp: firstOutput,
+      engine_startup: {
+        engine_ready_timestamp: ready,
+        engine_turn_started_timestamp: turnStarted,
+        first_output_timestamp: firstOutput,
+        engine_acquire: { kind, total_ms: total, runtime_lock_ms: 1, prepare_model_ms: 2, spawn_engine_ms: total - 3 },
+      },
+    }),
+  ].join('\n');
+}
+
+test('an inverted ready/turn_started pair clamps to zero and stays visible', async () => {
+  // Both stamps come from chrono::Utc::now() inside the same OS process: the
+  // host side is timing.rs:now_ms (engine_ready_timestamp /
+  // first_output_timestamp) and the engine side is CodeWhale's
+  // TurnStarted.created_at. There is no second clock, so an inverted pair is
+  // NOT cross-clock skew — it indicates that engine_turn_started_timestamp
+  // does not belong to this turn's post-ready window (the producer attributes
+  // it to the last-registered turn; a same-process wall-clock step backward
+  // is the rarer alternative). The clamp keeps reported durations
+  // non-negative; the inverted flag keeps the anomaly from being hidden as a
+  // plausible 0.
+  const root = await mkdtemp(path.join(os.tmpdir(), 'pinvou-engine-turn-order-'));
+  try {
+    const session = path.join(root, 'private-session-id');
+    await mkdir(session);
+    await writeFile(path.join(session, 'timing_events.jsonl'), [
+      JSON.stringify({ event: 'user_start', turn_id: 'oo-turn', timestamp: 1_000 }),
+      JSON.stringify({
+        event: 'assistant_done',
+        turn_id: 'oo-turn',
+        timestamp: 1_520,
+        engine_startup: {
+          engine_ready_timestamp: 1_505,
+          engine_turn_started_timestamp: 1_495,
+          first_output_timestamp: 1_545,
+          engine_acquire: {
+            kind: 'cold',
+            total_ms: 420,
+            runtime_lock_ms: 1,
+            prepare_model_ms: 2,
+            spawn_engine_ms: 417,
+          },
+        },
+      }),
+    ].join('\n'));
+    const samples = await collectEngineStartupSamples(root);
+    assert.equal(samples.length, 1);
+    assert.equal(samples[0].ready_to_turn_started_ms, 0,
+      'an inverted ready/turn_started pair must clamp, not go negative');
+    assert.equal(samples[0].turn_started_to_first_output_ms, 50);
+    assert.equal(samples[0].ready_to_turn_started_inverted, true,
+      'the clamped sample must be flagged as inverted, not merged with a real 0');
+    assert.equal(samples[0].turn_started_to_first_output_inverted, false);
+    assert.equal(JSON.stringify(samples).includes('private-session-id'), false);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('an inverted turn_started/first_output pair clamps to zero and stays visible', async () => {
+  // The second new metric has its own clamp; removing it must turn this red.
+  const root = await mkdtemp(path.join(os.tmpdir(), 'pinvou-engine-output-order-'));
+  try {
+    const session = path.join(root, 'private-session-id');
+    await mkdir(session);
+    await writeFile(path.join(session, 'timing_events.jsonl'), startupTurn('oo-output', 'cold', 420, {
+      start: 1_000,
+      ready: 1_505,
+      turnStarted: 1_515,
+      firstOutput: 1_500,
+    }));
+    const samples = await collectEngineStartupSamples(root);
+    assert.equal(samples.length, 1);
+    assert.equal(samples[0].ready_to_turn_started_ms, 10);
+    assert.equal(samples[0].turn_started_to_first_output_ms, 0,
+      'an inverted turn_started/first_output pair must clamp, not go negative');
+    assert.equal(samples[0].turn_started_to_first_output_inverted, true);
+    assert.equal(samples[0].ready_to_turn_started_inverted, false);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('equal timestamps are a genuine zero, not an inversion', async () => {
+  // The flags compare with strict `<`: a real `turn_started == ready` sample
+  // (sub-ms truncation of the engine's nanosecond stamp can floor two events
+  // onto the same millisecond) must report duration 0 with the inverted flag
+  // FALSE — a `<=` mutation would mislabel it as an anomaly.
+  const root = await mkdtemp(path.join(os.tmpdir(), 'pinvou-engine-turn-equal-'));
+  try {
+    const session = path.join(root, 'private-session-id');
+    await mkdir(session);
+    await writeFile(path.join(session, 'timing_events.jsonl'), startupTurn('eq-turn', 'cold', 420, {
+      start: 1_000,
+      ready: 1_505,
+      turnStarted: 1_505,
+      firstOutput: 1_545,
+    }));
+    const samples = await collectEngineStartupSamples(root);
+    assert.equal(samples.length, 1);
+    assert.equal(samples[0].ready_to_turn_started_ms, 0);
+    assert.equal(samples[0].ready_to_turn_started_inverted, false,
+      'equal stamps are a genuine zero and must not be flagged inverted');
+    assert.equal(samples[0].turn_started_to_first_output_ms, 40);
+    assert.equal(samples[0].turn_started_to_first_output_inverted, false);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -61,6 +184,8 @@ test('requires enough cold and reused samples before confirming an issue', () =>
     total_ms,
     send_to_ready_ms: total_ms,
     ready_to_first_output_ms: 50,
+    ready_to_turn_started_ms: 10,
+    turn_started_to_first_output_ms: 40,
     send_to_first_output_ms: total_ms + 50,
     stages: {},
   });
@@ -79,6 +204,12 @@ test('requires enough cold and reused samples before confirming an issue', () =>
   assert.equal(confirmed.verdict, 'cold_start_issue_confirmed');
   assert.equal(confirmed.groups.cold.acquisition.p50_ms, 350);
   assert.equal(confirmed.groups.cold.acquisition.p95_ms, 500);
+  // The two new distributions must be aggregated, not just collected: deleting
+  // either summarizeEngineStartup line must turn this red.
+  assert.equal(confirmed.groups.cold.ready_to_turn_started.count, 2);
+  assert.equal(confirmed.groups.cold.ready_to_turn_started.p95_ms, 10);
+  assert.equal(confirmed.groups.cold.turn_started_to_first_output.count, 2);
+  assert.equal(confirmed.groups.cold.turn_started_to_first_output.p95_ms, 40);
   assert.match(formatEngineStartupReport(confirmed), /Issue confirmed/u);
 
   const weakCeiling = summarizeEngineStartup([
@@ -91,13 +222,71 @@ test('requires enough cold and reused samples before confirming an issue', () =>
   assert.match(formatEngineStartupReport(weakCeiling), /Prewarming not recommended/u);
 });
 
+test('the report prints both new columns with their own sample and inverted counts', () => {
+  const sample = (kind, total_ms, overrides = {}) => ({
+    kind,
+    total_ms,
+    send_to_ready_ms: total_ms,
+    ready_to_first_output_ms: 50,
+    ready_to_turn_started_ms: 10,
+    turn_started_to_first_output_ms: 40,
+    send_to_first_output_ms: total_ms + 50,
+    stages: {},
+    ...overrides,
+  });
+  // One legacy row (no engine_turn_started_timestamp -> both new metrics null)
+  // and one clamped row, so the new columns are backed by fewer samples than
+  // the row-level `samples` cell and carry a non-zero inverted count.
+  const report = summarizeEngineStartup([
+    sample('cold', 500, { ready_to_turn_started_ms: 0, ready_to_turn_started_inverted: true }),
+    sample('cold', 400, { ready_to_turn_started_ms: null, turn_started_to_first_output_ms: null }),
+    sample('reused', 10),
+    sample('reused', 20),
+  ], { minSamples: 2, coldP95ThresholdMs: 300 });
+
+  assert.equal(report.groups.cold.acquisition.count, 2);
+  assert.equal(report.groups.cold.ready_to_turn_started.count, 1);
+  assert.equal(report.groups.cold.ready_to_turn_started.inverted_count, 1);
+  assert.equal(report.groups.cold.turn_started_to_first_output.count, 1);
+  assert.equal(report.groups.cold.turn_started_to_first_output.inverted_count, 0);
+
+  const lines = formatEngineStartupReport(report).split('\n');
+  const header = lines[1].split('\t');
+  assert.equal(header.length, 8, 'the header must define every printed column');
+  assert.ok(header.includes('ready→turn_started P95'), 'the ready→turn_started column must be printed');
+  assert.ok(header.includes('turn_started→first output P95'), 'the turn_started→first output column must be printed');
+  const cold = lines.find((line) => line.startsWith('cold\t')).split('\t');
+  assert.equal(cold.length, header.length, 'every row must have one field per header column');
+  const readyToTurnStarted = cold[header.indexOf('ready→turn_started P95')];
+  assert.equal(readyToTurnStarted, '0 (n=1, inverted=1)',
+    'a clamped P95 must print its own sample count and inverted count');
+  const turnStartedToOutput = cold[header.indexOf('turn_started→first output P95')];
+  assert.equal(turnStartedToOutput, '40 (n=1)',
+    'a low-sample P95 must print its own sample count');
+  const reused = lines.find((line) => line.startsWith('reused\t')).split('\t');
+  assert.equal(reused[header.indexOf('ready→turn_started P95')], '10 (n=2)',
+    'an unclamped column must still print its sample count');
+  // Every P95 column goes through metricCell, not just the two new ones: a
+  // pre-existing column reverting to a bare P95 used to keep the row-length
+  // assertion green while dropping its sample count.
+  const metricColumns = header.filter((label) => label.endsWith('P95'));
+  assert.equal(metricColumns.length, 5, 'the report must print exactly five P95 columns');
+  for (const label of metricColumns) {
+    assert.match(
+      cold[header.indexOf(label)],
+      /\(n=\d+/u,
+      `the ${label} column must print its sample count like the new columns`,
+    );
+  }
+});
+
 test('rejects missing and non-finite numeric CLI arguments', () => {
   assert.throws(() => parseArgs(['--cold-p95-ms', 'NaN']), /requires a number/u);
   assert.throws(() => parseArgs(['--cold-p95-ms']), /requires a number/u);
   assert.throws(() => parseArgs(['--min-samples', '1.5']), /requires an integer/u);
   assert.throws(() => parseArgs(['--min-samples', '0']), /not less than 1/u);
-  assert.throws(() => parseArgs(['--min-improvement-percent', '101']), /0 to 100/u);
-  assert.throws(() => parseArgs(['--input', '--json']), /requires a path/u);
+  assert.throws(() => parseArgs(['--min-improvement-percent', '101']), /in the range 0 to 100/u);
+  assert.throws(() => parseArgs(['--input', '--json']), /--input requires a path/u);
   assert.equal(parseArgs(['--min-samples', '42']).minSamples, 42);
 });
 
@@ -107,6 +296,8 @@ test('computes max without spreading an unbounded sample array', () => {
     total_ms: index,
     send_to_ready_ms: index,
     ready_to_first_output_ms: 1,
+    ready_to_turn_started_ms: 0,
+    turn_started_to_first_output_ms: 1,
     send_to_first_output_ms: index + 1,
     stages: {},
   }));
