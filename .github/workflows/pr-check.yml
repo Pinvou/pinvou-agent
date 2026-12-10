@@ -3144,9 +3144,11 @@ jobs:
       # The gate's `\\`→`/` message-normalization legs are only observable
       # under Windows filesystem semantics (Linux never emits backslashes in
       # the raw Node error paths); its symlink fixtures skip themselves on a
-      # runner without symlink privilege instead of failing.
+      # runner without symlink privilege instead of failing, and the FIFO
+      # fixture probes mkfifo EFFECTIVITY (Git-for-Windows ships an mkfifo
+      # whose FIFO is not Node-visible) instead of mere availability.
       - name: Pet asset validation gate suite
-        run: node --test pinvou3-app/tests/pet_asset_validation_gate.test.mjs
+        run: npm --prefix pinvu3-app run test:pet-asset-gate
 
       - name: Windows ACP bridge runtime smoke
         run: npm --prefix pinvou3-app run test:codex-acp-windows-runtime
