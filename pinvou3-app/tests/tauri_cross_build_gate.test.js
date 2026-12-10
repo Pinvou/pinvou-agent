@@ -121,10 +121,16 @@ test("不是交叉构建就不该拦", () => {
   assert.deepEqual(crossBuildViolations(cross({ platform: "darwin" })), []);
 });
 
-test("targetArchitecture 认得两种写法", () => {
+test("targetArchitecture 认得 CLI 应用到的全部写法", () => {
   assert.equal(targetArchitecture(["build", "--target", "aarch64-unknown-linux-gnu"]), "arm64");
   assert.equal(targetArchitecture(["build", "--target=x86_64-unknown-linux-gnu"]), "x64");
-  // 最后一次出现生效，与 cargo 的覆盖语义一致；两种写法必须参加同一场
+  // 短式三种（round-6）：`-t X`、`-t=X`、`-tX` 都是 clap 合法拼写且被 CLI
+  // 应用（探测过）。提取层此前只读长式，`-t <三元组>` 的交叉构建会静默拿
+  // 到宿主架构的 overlay 和 sidecar——正是本闸门要防的静默错包方向。
+  assert.equal(targetArchitecture(["build", "-t", "aarch64-unknown-linux-gnu"]), "arm64");
+  assert.equal(targetArchitecture(["build", "-t=x86_64-unknown-linux-gnu"]), "x64");
+  assert.equal(targetArchitecture(["build", "-taarch64-unknown-linux-gnu"]), "arm64");
+  // 最后一次出现生效，与 cargo 的覆盖语义一致；长式短式必须参加同一场
   // 「谁在后面谁赢」，不能各算各的。
   assert.equal(
     targetArchitecture([
@@ -144,6 +150,23 @@ test("targetArchitecture 认得两种写法", () => {
     ]),
     "x64",
   );
+  assert.equal(
+    targetArchitecture([
+      "build",
+      "-t",
+      "x86_64-unknown-linux-gnu",
+      "--target=aarch64-unknown-linux-gnu",
+    ]),
+    "arm64",
+  );
+  assert.equal(
+    targetArchitecture([
+      "build",
+      "--target=x86_64-unknown-linux-gnu",
+      "-taarch64-unknown-linux-gnu",
+    ]),
+    "arm64",
+  );
   // 没传 --target 就是原生构建，回 null 让调用方用 process.arch，原行为不变。
   assert.equal(targetArchitecture(["build"]), null);
 });
@@ -156,6 +179,9 @@ test("--target 没跟值：报「少了值」，不要把下一个 flag 当三�
     ["build", "--target"],
     ["build", "--target", "--bundles", "deb"],
     ["build", "--target="],
+    // 短式的同款空值（round-6）：报错文案要点名 --target（长式名）。
+    ["build", "-t"],
+    ["build", "-t="],
   ]) {
     assert.throws(
       // 解析阶段就该拒，跟宿主是什么平台/架构无关，所以这里不传 options。
@@ -211,6 +237,11 @@ test("loongarch64 是映射表里的正式 Linux 目标架构", () => {
   // 宿主也不会再落进「无从判断是否交叉」的回落分支。
   assert.equal(
     targetArchitecture(["build", "--target=loongarch64-unknown-linux-gnu"], LINUX_X64),
+    "loong64",
+  );
+  // 短式同款（round-6）：映射表对五种写法一视同仁。
+  assert.equal(
+    targetArchitecture(["build", "-t", "loongarch64-unknown-linux-gnu"], LINUX_X64),
     "loong64",
   );
   assert.equal(
