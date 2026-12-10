@@ -1,6 +1,6 @@
 const assert = require("node:assert/strict");
-const crypto = require("node:crypto");
 const { EventEmitter } = require("node:events");
+const crypto = require("node:crypto");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
@@ -13,6 +13,8 @@ const {
 } = require("../scripts/tauri/effective-config.js");
 const {
   TARGET_MACHINE_ARCHITECTURES,
+  TAURI_VALUE_FLAGS,
+  assertValidatedNsisStaging,
   chromeDevtoolsMcpEnvironment,
   configSpecs,
   prepareCodexBridge,
@@ -22,9 +24,14 @@ const {
   runTauri,
   tauriRuntimeEnvironment,
   tauriCommandIndex,
+  usesValidatedNsisStaging,
   supportsChromeDevtoolsMcp,
+  windowsBundleTargets,
+  bundlesNonePlan,
+  extractBundlesNone,
 } = require("../scripts/tauri/build.js");
 const {
+  APP_ROOT,
   platformArchitectureConfigPath,
   platformConfigPath,
 } = require("../scripts/tauri/platform-config.js");
@@ -149,6 +156,12 @@ assert.deepEqual(
   fs.rmSync(root, { recursive: true, force: true });
 }
 
+const noRuntime = () => null;
+
+// Windows 工具链与 rustc stack wrapper 的行为契约(隔离 RUSTUP_HOME、账号
+// 探针/隔离修复、wrapper 编译/缓存/显式优先)已统一移入
+// tests/windows_rust_toolchain_contract.test.js(node:test),此处不再重复。
+
 let preparedBridge = null;
 prepareCodexBridge({
   platform: "linux",
@@ -183,13 +196,12 @@ assert.equal(
   "Linux 不应准备 Windows Codex Bridge",
 );
 
-// ---- Cross builds: targetArch -> PINVOU3_BRIDGE_TARGET_ARCH mapping and injection ----
+// ---- 交叉构建：targetArch -> PINVOU3_BRIDGE_TARGET_ARCH 的映射与注入 ----
 //
-// This chain is how cross builds prepare the bridge: build.js parses the Node
-// notation targetArch from `--target`, codex-bridge.js maps it to a machine
-// name in the environment, and the bridge script picks the Node distribution by
-// that word. A reversed or missing mapping never fails the build; it silently
-// prepares the wrong architecture, so every entry is pinned here.
+// 这条链是交叉构建备料的核心机制：build.js 从 `--target` 解析出 node 记法的
+// targetArch，codex-bridge.js 把它映射成 machine 名注入环境变量，备料脚本按这个
+// 词挑 Node 官方发行包。映射写反或丢键都不会让构建失败，只会**静默**备错架构的
+// 料，所以这里必须逐项钉死。
 function capturedBridgeSpawn(options) {
   let captured = null;
   prepareCodexBridge({
@@ -207,23 +219,23 @@ const hostBridgeSpawn = capturedBridgeSpawn({
   platform: "linux",
   env: bridgeEnvFixture,
 });
-// Non-cross builds fall back to uname -m: the rest of the environment passes
-// through unchanged (deepEqual) but as a copy, because this path must drop a
-// leftover PINVOU3_BRIDGE_TARGET_ARCH without touching the caller's object.
+// 非交叉构建回落到 uname -m：其余环境变量原样透传（deepEqual），但必须是复制的
+// 新对象——prepareCodexBridge 在这条路径上要清掉调用环境里可能残留的
+// PINVOU3_BRIDGE_TARGET_ARCH，不能动调用方的对象。
 assert.deepEqual(
   hostBridgeSpawn.options.env,
   bridgeEnvFixture,
-  "a non-cross build must pass the environment through so the script falls back to uname -m",
+  "非交叉构建必须原样透传环境，让备料脚本回落到 uname -m",
 );
 assert.notEqual(
   hostBridgeSpawn.options.env,
   bridgeEnvFixture,
-  "the environment must be passed as a copy, never the caller's object",
+  "透传必须走副本，不能把调用方的 env 对象直接交给子进程改动",
 );
 assert.equal(
   hostBridgeSpawn.options.env.PINVOU3_BRIDGE_TARGET_ARCH,
   undefined,
-  "without targetArch no target architecture may be injected",
+  "不传 targetArch 时不能注入目标架构",
 );
 
 const injectedBridgeMachines = new Set();
@@ -241,12 +253,12 @@ for (const [targetArch, machine] of [
     assert.equal(
       crossBridgeSpawn.options.env.PINVOU3_BRIDGE_TARGET_ARCH,
       machine,
-      `cross building to ${targetArch} on ${platform} must inject ${machine}`,
+      `${platform} 上交叉到 ${targetArch} 必须注入 ${machine}`,
     );
     assert.equal(
       crossBridgeSpawn.options.env.PINVOU_TEST_ENV,
       "kept",
-      "injecting the target architecture must keep the rest of the environment",
+      "注入目标架构不能把其余环境变量丢掉",
     );
     injectedBridgeMachines.add(crossBridgeSpawn.options.env.PINVOU3_BRIDGE_TARGET_ARCH);
   }
@@ -254,16 +266,15 @@ for (const [targetArch, machine] of [
 assert.equal(
   bridgeEnvFixture.PINVOU3_BRIDGE_TARGET_ARCH,
   undefined,
-  "injection must copy the environment, never mutate the caller's env",
+  "注入必须复制一份环境，不能就地污染调用方的 env",
 );
-// An arch the machine map does not know falls back to host behavior: the rest
-// of the environment passes through (as a copy), and a leftover
-// PINVOU3_BRIDGE_TARGET_ARCH from the caller's shell must be dropped. That
-// variable is the script's manual switch; passing a leftover value through
-// would prepare another architecture's Node for a non-cross build while the
-// overlay still follows process.arch. The counter-example is riscv64, a
-// plausible future architecture that would turn this test red when supported
-// (loongarch64 graduated to the machine map; it injects loongarch64 above).
+// machine 映射里没有的记法回落宿主行为：其余环境变量原样透传（复制，不就地污染），
+// 且必须清掉调用环境里可能残留的 PINVOU3_BRIDGE_TARGET_ARCH——那是备料脚本的手动
+// 开关，shell 里残留它时若原样透传，非交叉构建会被按残留值备出另一架构的 Node，
+// 而 overlay 仍按 process.arch 挑，静默错包只是换了个入口。
+// 反例现在用 riscv64（loongarch64 已进入 machine 映射，上面的循环就在注入它）；
+// riscv64 是相对主流的目标，哪天真被支持，用它会把这个反例用例本身撞红，还得
+// 回头改测试。
 const leftoverBridgeEnv = { ...bridgeEnvFixture, PINVOU3_BRIDGE_TARGET_ARCH: "x86_64" };
 const fallbackBridgeEnv = capturedBridgeSpawn({
   platform: "linux",
@@ -273,28 +284,27 @@ const fallbackBridgeEnv = capturedBridgeSpawn({
 assert.deepEqual(
   fallbackBridgeEnv,
   bridgeEnvFixture,
-  "the fallback passes the rest through and must drop a leftover PINVOU3_BRIDGE_TARGET_ARCH",
+  "回落时其余环境变量原样透传，残留的 PINVOU3_BRIDGE_TARGET_ARCH 必须被清掉",
 );
 assert.notEqual(
   fallbackBridgeEnv,
   leftoverBridgeEnv,
-  "the fallback must also copy the environment",
+  "回落也必须复制一份环境，不能就地污染调用方的 env",
 );
 assert.equal(
   leftoverBridgeEnv.PINVOU3_BRIDGE_TARGET_ARCH,
   "x86_64",
-  "the leftover belongs to the caller: only the copy may be cleaned",
+  "残留值是调用方环境的一部分，只能清副本，不能动调用方的对象",
 );
 
-// Every injected word must be in the bridge script's target list, on both OSes.
+// 注入的词必须落在备料脚本的目标词表里，两个 OS 都要。
 //
-// This pins the Darwin alias: triples spell macOS arm64 as aarch64
-// (aarch64-apple-darwin) while macOS `uname -m` reports arm64. A script that
-// only accepted `Darwin-arm64` would fail a manual single-architecture build on
-// a darwin host; CI only uses universal-apple-darwin (nothing injected), so no
-// other test would notice.
+// 这是 Darwin 别名那条回归的钉子：三元组里 macOS 的 arm64 写作 aarch64
+//（aarch64-apple-darwin），而 macOS 的 `uname -m` 返回 arm64。脚本只收
+// `Darwin-arm64` 时，darwin 宿主上手工单架构构建会落到 `*)` 硬失败——CI 只用
+// universal-apple-darwin（不注入），所以这个洞当时没被任何用例照到。
 const bridgeScriptSource = fs.readFileSync(
-  path.join(__dirname, "..", "scripts", "prepare-codex-bridge-runtime.sh"),
+  path.join(APP_ROOT, "scripts", "prepare-codex-bridge-runtime.sh"),
   "utf8",
 );
 const bridgeTargetDispatch = bridgeScriptSource.match(
@@ -302,7 +312,7 @@ const bridgeTargetDispatch = bridgeScriptSource.match(
 )?.[1];
 assert.ok(
   bridgeTargetDispatch,
-  "the bridge script must keep its $OS_NAME-$TARGET_MACHINE target dispatch",
+  "备料脚本必须保留按 $OS_NAME-$TARGET_MACHINE 分派的目标词表",
 );
 const acceptedBridgeTargets = new Set(
   (bridgeTargetDispatch.match(/^[ \t]*[A-Za-z0-9_|-]+\)/gmu) ?? []).flatMap((label) =>
@@ -317,32 +327,34 @@ for (const machine of injectedBridgeMachines) {
     if (osName === "Darwin" && !["aarch64", "x86_64"].includes(machine)) continue;
     assert.ok(
       acceptedBridgeTargets.has(`${osName}-${machine}`),
-      `the bridge script must accept ${osName}-${machine}, or cross builds fall into *)`,
+      `备料脚本的目标词表必须认得 ${osName}-${machine}，否则交叉构建会落到 *) 硬失败`,
     );
   }
 }
-// The dispatch above only checks which targets are accepted; it never proves
-// that $TARGET_MACHINE is fed from the injected variable. A refactor that
-// re-derives it from `uname -m` alone would pass everything above and package
-// the host architecture's Node again - the original cross-build bug.
+
+// 上面那组分派检查只证明「哪些目标词被接受」，证明不了 `$TARGET_MACHINE` 真是拿
+// 注入的变量喂的。哪天重构回落成只按 `uname -m` 推导，上面照样全绿，包里的
+// Bridge node 又变回宿主架构——正是交叉构建那个原始 bug。
 assert.match(
   bridgeScriptSource,
   /TARGET_MACHINE="\$\{PINVOU3_BRIDGE_TARGET_ARCH:-/u,
-  "the bridge script must derive TARGET_MACHINE from PINVOU3_BRIDGE_TARGET_ARCH (host fallback), or cross builds package a host-architecture Node",
+  "备料脚本必须从 PINVOU3_BRIDGE_TARGET_ARCH（回落宿主）推导 TARGET_MACHINE，"
+    + "否则交叉构建会打出宿主架构的 Node",
 );
 
-// Adding an architecture must extend build.js's table and codex-bridge.js's
-// machine map together.
+// 扩展新架构时，build.js 的词表和 codex-bridge.js 的 machine 映射必须同步扩展。
 //
-// The loop above hard-codes the arm64->aarch64 / loong64->loongarch64 /
-// x64->x86_64 pairs and pins the values; adding a new architecture to
-// TARGET_MACHINE_ARCHITECTURES without touching the machine map would keep
-// it green. That is the hole: machine becomes undefined, nothing is
-// injected, the script falls back to `uname -m` and the package ships a
-// host-architecture bridge Node with no error. So both sides are derived
-// from the sources here: every Node arch the table can produce, whether
-// prepareCodexBridge really injects something for it, and whether the
-// injected word is in the script's target list.
+// 上面那组用例把 arm64→aarch64 / loong64→loongarch64 / x64→x86_64 逐项写死，
+// 钉的是**映射值对不对**；但因为对照表是硬编码的，往 TARGET_MACHINE_ARCHITECTURES
+// 里加一个新架构而不动 machine 映射，上面照样全绿。而那正是要防的洞：machine 落成
+// undefined → 环境变量不注入 → 备料脚本回落 `uname -m` 按**宿主**架构备 Node →
+// 包里的 Bridge node 是宿主架构，全程零报错，恰是要消灭的静默错包。
+//
+// 所以这条断言两头都**从源码派生**，不硬编码任何架构名：
+//   左边 = build.js 的 TARGET_MACHINE_ARCHITECTURES 能产出的全部 node arch；
+//   右边 = 真跑一次 prepareCodexBridge、看它到底注没注入（即 machine 映射的键）；
+//   再顺着链条查一层 = 注入的那个词必须在备料脚本的目标词表里。
+// 任何一处漏改，这里就红。
 for (const targetArch of new Set(Object.values(TARGET_MACHINE_ARCHITECTURES))) {
   const injected = capturedBridgeSpawn({
     platform: "linux",
@@ -351,9 +363,9 @@ for (const targetArch of new Set(Object.values(TARGET_MACHINE_ARCHITECTURES))) {
   }).options.env.PINVOU3_BRIDGE_TARGET_ARCH;
   assert.ok(
     injected,
-    `build.js TARGET_MACHINE_ARCHITECTURES can produce ${targetArch}, but the machine map in`
-      + " codex-bridge.js lacks it: cross builds would silently prepare a host-architecture"
-      + " Node. Both tables must change together.",
+    `build.js 的 TARGET_MACHINE_ARCHITECTURES 能解析出 ${targetArch}，但 `
+      + `codex-bridge.js 的 machine 映射里没有它：交叉构建会静默按宿主架构备 Node。`
+      + "两张表必须一起改。",
   );
   for (const osName of ["Linux", "Darwin"]) {
     // darwin Node distributions exist only for aarch64/x86_64; a machine
@@ -363,22 +375,23 @@ for (const targetArch of new Set(Object.values(TARGET_MACHINE_ARCHITECTURES))) {
     if (osName === "Darwin" && !["aarch64", "x86_64"].includes(injected)) continue;
     assert.ok(
       acceptedBridgeTargets.has(`${osName}-${injected}`),
-      `${targetArch} injects ${injected}, which the bridge script does not accept on ${osName};`
-        + " cross builds would fall into *)",
+      `${targetArch} 注入的 ${injected} 不在备料脚本的目标词表里（${osName}），`
+        + "交叉构建会落到 *) 硬失败",
     );
   }
 }
 
-// One more derived link: every target architecture build.js can produce must
-// have a Linux architecture overlay in platform-config.js. Otherwise
-// platformArchitectureConfigPath returns null and prepareTauriArgs silently
-// skips the whole architecture overlay - only this assertion would notice.
+// 派生链再补一环：每个 build.js 能解析出的目标架构，platform-config.js 的
+// ARCHITECTURE_CONFIG_NAMES.linux 必须有对应的 overlay。漏配时
+// platformArchitectureConfigPath 返回 null，prepareTauriArgs 的
+// `if (architectureConfig)` 把整层架构 overlay **静默**跳过——上面那组映射断言
+// 照绿，只有这条能照到。反例机器段在 gate 测试里，那边用 armv7（loongarch64 已是映射表里的正式架构）。
 for (const targetArch of new Set(Object.values(TARGET_MACHINE_ARCHITECTURES))) {
   assert.ok(
     platformArchitectureConfigPath("linux", targetArch) !== null,
-    `build.js TARGET_MACHINE_ARCHITECTURES can produce ${targetArch}, but platform-config.js`
-      + " has no Linux architecture overlay for it: the overlay would be skipped silently."
-      + " Both tables must change together.",
+    `build.js 的 TARGET_MACHINE_ARCHITECTURES 能解析出 ${targetArch}，但 `
+      + `platform-config.js 的 ARCHITECTURE_CONFIG_NAMES.linux 里没有它：整层架构 `
+      + "overlay 会被静默跳过。两张表必须一起改。",
   );
 }
 
@@ -388,17 +401,35 @@ assert.doesNotThrow(() => requireWrapper({ [WRAPPER_ENV]: "1" }));
 const linuxStartupOverlay = linuxStartupWindowConfigSpec();
 const buildArgs = prepareTauriArgs(
   ["--verbose", "build", "--bundles", "deb"],
-  { platform: "linux", architecture: "x64" },
+  { platform: "linux", stageRuntime: noRuntime },
 );
 assert.equal(tauriCommandIndex(buildArgs), 1, "build command may follow global options");
+// Value-taking flags must shadow their next token: `--config build` used to
+// make the subcommand scan land on the flag's VALUE, misrouting every gate
+// that reads the subcommand. The skip set is load-bearing for the
+// validated-staging detector above, so it is pinned directly — every member
+// of the set, not just the two historically asserted flags: deleting any
+// other member (e.g. `-t`) used to pass the whole suite silently.
+for (const valueFlag of TAURI_VALUE_FLAGS) {
+  assert.equal(
+    tauriCommandIndex([valueFlag, "build", "bundle"]),
+    2,
+    `the value of ${valueFlag} must never be mistaken for the subcommand`,
+  );
+}
+assert.equal(tauriCommandIndex(["build"]), 0, "a bare subcommand is found directly");
+assert.equal(tauriCommandIndex(["--verbose"]), -1, "no subcommand means no index");
+// architecture 没显式传时默认 process.arch，期望值跟着宿主走：别硬编码 x64，
+// 否则这条断言在 arm64 宿主上预存红，而这个文件是顶层脚本式断言、首错即中断，
+// 会把它后面的所有断言（含本 PR 新增的接线断言）一起截断。
 assert.deepEqual(configSpecs(buildArgs), [
   platformConfigPath("linux"),
   linuxStartupOverlay,
-  platformArchitectureConfigPath("linux", "x64"),
+  platformArchitectureConfigPath("linux", process.arch),
 ]);
 const linuxArmArgs = prepareTauriArgs(
   ["build", "--bundles", "deb"],
-  { platform: "linux", architecture: "arm64" },
+  { platform: "linux", architecture: "arm64", stageRuntime: noRuntime },
 );
 assert.deepEqual(configSpecs(linuxArmArgs), [
   platformConfigPath("linux"),
@@ -410,38 +441,305 @@ const explicitOverlay = "custom-signing.json";
 const windowsRuntimeOverlay = "target/windows-runtime/tauri.generated.conf.json";
 const bundleArgs = prepareTauriArgs(
   ["bundle", "-c", explicitOverlay],
-  { platform: "win32", stageRuntime: () => null },
+  { platform: "win32", stageRuntime: () => "runtime.generated.json" },
 );
 assert.deepEqual(configSpecs(bundleArgs), [
   platformConfigPath("win32"),
+  "runtime.generated.json",
   explicitOverlay,
 ]);
-const windowsCodexArgs = prepareTauriArgs(
-  ["build", "-c", explicitOverlay],
+const windowsDescriptorArgs = prepareTauriArgs(
+  ["bundle", "-c", explicitOverlay],
   {
     platform: "win32",
     stageRuntime: () => ({ configPath: windowsRuntimeOverlay }),
     additionalConfigs: [WINDOWS_BRIDGE_CONFIG_PATH],
   },
 );
-assert.deepEqual(configSpecs(windowsCodexArgs), [
+// 钉住完整合并顺序：runtime overlay 必须先于 additionalConfigs 注入，否则调用方
+// 显式 config 里的 null 覆盖语义会随注入顺序改变。
+assert.deepEqual(configSpecs(windowsDescriptorArgs), [
   platformConfigPath("win32"),
   windowsRuntimeOverlay,
   WINDOWS_BRIDGE_CONFIG_PATH,
   explicitOverlay,
 ]);
+const validatedNsisOverlay =
+  "src-tauri/target/release/nsis-stage/tauri.nsis-stage.conf.json";
+let stagedRuntimeCallCount = 0;
+const validatedNsisArgs = prepareTauriArgs(
+  ["bundle", "--bundles", "nsis", "--config", validatedNsisOverlay, "--config", explicitOverlay],
+  {
+    platform: "win32",
+    stageRuntime: () => {
+      stagedRuntimeCallCount += 1;
+      return windowsRuntimeOverlay;
+    },
+    // The staging on disk is what the real gate verifies; this case pins the
+    // argv wiring only, so the verification seam is stubbed.
+    verifyValidatedNsisStaging: () => {},
+  },
+);
+assert.equal(
+  usesValidatedNsisStaging(validatedNsisArgs, { verify: () => {} }),
+  true,
+);
+assert.equal(stagedRuntimeCallCount, 0);
+assert.deepEqual(configSpecs(validatedNsisArgs), [
+  platformConfigPath("win32"),
+  validatedNsisOverlay,
+  explicitOverlay,
+]);
+// The staging config must never reach the legacy path through another
+// subcommand door: there the wrapper re-stages the runtime and injects the
+// runtime overlay ahead of the caller's --config, so the staging config's
+// null overrides would delete the runtime's resource mappings from the
+// merged config and package installers without the runtime (the merge is
+// last-write-wins). Refusing — not delegating — is the only safe answer;
+// no shipped npm script passes the staging config to `build`.
+assert.throws(
+  () => usesValidatedNsisStaging(["build", "--config", validatedNsisOverlay]),
+  /serves only the `tauri bundle` flow/u,
+  "a staging config carried by `build` must refuse, not fall back to the"
+    + " legacy path",
+);
+assert.throws(
+  () => usesValidatedNsisStaging(["dev", "--config", validatedNsisOverlay]),
+  /serves only the `tauri bundle` flow/u,
+  "a staging config carried by `dev` must refuse, not fall back",
+);
+// The subcommand refusal precedes the bundle-target check: even an
+// nsis-only request on the wrong door refuses with the flow error.
+assert.throws(
+  () => usesValidatedNsisStaging(["build", "--config", validatedNsisOverlay, "--bundles", "nsis"]),
+  /serves only the `tauri bundle` flow/u,
+  "an nsis-only request must still arrive through `tauri bundle`",
+);
+// The canonical-path check is subcommand-agnostic: a spec that
+// end-anchor-matches the staging suffix but resolves elsewhere refuses on
+// any door instead of failing open to the legacy path.
+assert.throws(
+  () => usesValidatedNsisStaging(["build", "--config", `foo/${validatedNsisOverlay}`]),
+  /is not the NSIS staging config/u,
+  "a suffix-matching but non-canonical config must refuse on the build door too",
+);
+// The detector must trip on the real package.json argv, not just this
+// test's hand-built spelling: a suffix constant drifting away from the
+// bundling script would silently downgrade every real bundle:nsis run
+// to the legacy re-staging path.
+const bundleNsisScript = JSON.parse(
+  fs.readFileSync(path.join(__dirname, "..", "package.json"), "utf8"),
+).scripts["bundle:nsis"];
+const bundleNsisArgv = bundleNsisScript
+  .split("&&")
+  .map((segment) => segment.trim())
+  .filter((segment) => segment.startsWith("node scripts/tauri/build.js "))
+  .map((segment) => segment.slice("node scripts/tauri/build.js ".length).split(/\s+/u))
+  .flat();
+assert.equal(
+  usesValidatedNsisStaging(bundleNsisArgv, { verify: () => {} }),
+  true,
+  "the real bundle:nsis script argv must trip the validated-staging gate",
+);
+// Fail-open boundary: a config path merely containing the staging suffix
+// (not ending with it) must keep the legacy path, so a widened includes()
+// match cannot skip runtime validation.
+assert.equal(
+  usesValidatedNsisStaging(["bundle", "--config", `${validatedNsisOverlay}.bak`]),
+  false,
+  "a config path containing but not ending with the staging suffix must not trip the gate",
+);
+// The suffix match runs on the RESOLVED spec, not the raw spelling: the CLI
+// loads `nsis-stage/./tauri…`, `release/../release/nsis-stage/tauri…` and
+// `release//nsis-stage/tauri…` as the same file as the canonical spelling
+// (probed on the pinned CLI), so a raw-textual miss would silently delegate
+// the real staging config to the legacy path — the overlay injection that
+// makes its null overrides delete the runtime's mappings. Every
+// OS-equivalent spelling must engage the gate (bundle door) and refuse on
+// any other door, exactly like the canonical spelling.
+for (const deviantSpelling of [
+  validatedNsisOverlay.replace("nsis-stage/", "nsis-stage/./"),
+  validatedNsisOverlay.replace("release/", "release/../release/"),
+  validatedNsisOverlay.replace("release/", "release//"),
+  `${validatedNsisOverlay}/`,
+]) {
+  assert.equal(
+    usesValidatedNsisStaging(
+      ["bundle", "--bundles", "nsis", "--config", deviantSpelling],
+      { verify: () => {} },
+    ),
+    true,
+    `the OS-equivalent spelling ${deviantSpelling} must engage the gate on the bundle door`,
+  );
+  assert.throws(
+    () => usesValidatedNsisStaging(["build", "--config", deviantSpelling]),
+    /serves only the `tauri bundle` flow/u,
+    `the OS-equivalent spelling ${deviantSpelling} must refuse on the build door, not fail open`,
+  );
+}
+// The clap-legal attached-short config spellings reach the same config
+// reader (`-c=x` strips the `=`, `-cx` attaches the value), so they must be
+// visible to the gate like `--config x`.
+assert.throws(
+  () => usesValidatedNsisStaging(["build", "-c=" + validatedNsisOverlay]),
+  /serves only the `tauri bundle` flow/u,
+  "an attached `-c=` staging config must refuse on the build door",
+);
+assert.equal(
+  usesValidatedNsisStaging(
+    ["bundle", "--bundles", "nsis", "-c" + validatedNsisOverlay],
+    { verify: () => {} },
+  ),
+  true,
+  "an attached `-c` staging config must trip the gate on the bundle door",
+);
+assert.throws(
+  () => configSpecs(["-c="]),
+  /缺少配置值/u,
+  "an empty attached `-c=` value must refuse like a missing --config value",
+);
+// Spelling completeness matrix: every CLI-applied spelling of each
+// wrapper-owned token must reach the scanner that owns its decision. This
+// is the net under the per-spelling pins above — the drift bugs this PR's
+// history caught (the space-form `--bundles` run, `-bnone`, `-c=`) were all
+// single-spelling omissions, so a new spelling family must land in every
+// scanner at once.
+// Config spellings — the pinned CLI applies all five as one config value,
+// so all five must engage the gate:
+for (const configSpelling of [
+  ["--config", validatedNsisOverlay],
+  ["-c", validatedNsisOverlay],
+  ["--config=" + validatedNsisOverlay],
+  ["-c=" + validatedNsisOverlay],
+  ["-c" + validatedNsisOverlay],
+]) {
+  assert.equal(
+    usesValidatedNsisStaging(
+      ["bundle", "--bundles", "nsis", ...configSpelling],
+      { verify: () => {} },
+    ),
+    true,
+    `the ${JSON.stringify(configSpelling[0])} config spelling must engage the gate`,
+  );
+}
+// Bundle-type spellings keep the skip path for exactly-nsis; only the
+// multi-value space form can hide a second type in its value run (the `=`
+// and attached forms take one value, so a trailing `msi` becomes a
+// positional the CLI rejects at arg-parse — loud, out of the gate's
+// contract), while comma lists hide one in every spelling:
+for (const nsisSpelling of [
+  ["--bundles", "nsis"],
+  ["-b", "nsis"],
+  ["--bundles=nsis"],
+  ["-b=nsis"],
+  ["-bnsis"],
+]) {
+  assert.equal(
+    usesValidatedNsisStaging(
+      ["bundle", ...nsisSpelling, "--config", validatedNsisOverlay],
+      { verify: () => {} },
+    ),
+    true,
+    `the ${JSON.stringify(nsisSpelling[0])} bundle spelling must keep the skip path for exactly-nsis`,
+  );
+}
+assert.throws(
+  () => usesValidatedNsisStaging(
+    ["bundle", "--bundles", "nsis", "msi", "--config", validatedNsisOverlay],
+  ),
+  /serves only the nsis bundle/u,
+  "a space-form value run hiding msi must refuse at the target gate",
+);
+assert.throws(
+  () => usesValidatedNsisStaging(
+    ["bundle", "-b", "nsis", "msi", "--config", validatedNsisOverlay],
+  ),
+  /serves only the nsis bundle/u,
+  "a space-form short value run hiding msi must refuse at the target gate",
+);
+assert.throws(
+  () => usesValidatedNsisStaging(
+    ["bundle", "--bundles=nsis,msi", "--config", validatedNsisOverlay],
+  ),
+  /serves only the nsis bundle/u,
+  "a comma list hiding msi must refuse at the target gate",
+);
+assert.throws(
+  () => usesValidatedNsisStaging(
+    ["bundle", "-bnsis,msi", "--config", validatedNsisOverlay],
+  ),
+  /serves only the nsis bundle/u,
+  "an attached comma list hiding msi must refuse at the target gate",
+);
+// The none-request family must be absorbed wholesale by the plan, case
+// variants excepted:
+for (const noneSpelling of [
+  ["--bundles", "none"],
+  ["-b", "none"],
+  ["--bundles=none"],
+  ["-b=none"],
+  ["-bnone"],
+]) {
+  assert.deepEqual(
+    extractBundlesNone(["build", ...noneSpelling]),
+    { args: ["build"], noBundle: true },
+    `the ${JSON.stringify(noneSpelling[0])} none spelling must be absorbed`,
+  );
+}
+// A staging config with no subcommand token still refuses (the door
+// refusal's "subcommand: none" row), never degrading to the legacy path:
+assert.throws(
+  () => usesValidatedNsisStaging(["--config", validatedNsisOverlay]),
+  /subcommand: none/u,
+  "a suffix-matching config with no subcommand must refuse, not fall back",
+);
+// Missing-value refusals at end-of-argv, per parser:
+assert.throws(() => configSpecs(["--config"]), /缺少配置值/u,
+  "a dangling --config must refuse");
+assert.throws(() => configSpecs(["-c"]), /缺少配置值/u,
+  "a dangling -c must refuse");
+assert.throws(() => windowsBundleTargets(["--bundles"]), /缺少 bundle 类型/u,
+  "a dangling --bundles must refuse");
+assert.throws(() => windowsBundleTargets(["-b"]), /缺少 bundle 类型/u,
+  "a dangling -b must refuse");
+// Repeated flags accumulate across spelling pairs instead of shadowing:
 assert.deepEqual(
-  prepareTauriArgs(["dev"], { platform: "linux" }),
+  windowsBundleTargets(["--bundles", "nsis", "--bundles", "msi"]),
+  ["nsis", "msi"],
+  "repeated --bundles space forms must accumulate",
+);
+assert.deepEqual(
+  windowsBundleTargets(["-b=nsis", "--bundles=msi"]),
+  ["nsis", "msi"],
+  "repeated --bundles `=` forms must accumulate",
+);
+const windowsCodexArgs = prepareTauriArgs(
+  ["build", "-c", explicitOverlay],
+  {
+    platform: "win32",
+    // 这里只验证 Codex Bridge overlay 顺序；私有 runtime staging 由上一个用例
+    // 和独立 Windows 发布契约覆盖，不能让通用 Windows Rust CI 依赖私有仓凭据。
+    stageRuntime: noRuntime,
+    additionalConfigs: [WINDOWS_BRIDGE_CONFIG_PATH],
+  },
+);
+assert.deepEqual(configSpecs(windowsCodexArgs), [
+  platformConfigPath("win32"),
+  WINDOWS_BRIDGE_CONFIG_PATH,
+  explicitOverlay,
+]);
+assert.deepEqual(
+  prepareTauriArgs(["dev"], { platform: "linux", stageRuntime: noRuntime }),
   ["dev", "--config", linuxStartupOverlay],
   "Linux dev must hide the main window until the first React commit",
 );
 assert.deepEqual(
-  prepareTauriArgs(["dev"], { platform: "win32" }),
+  prepareTauriArgs(["dev"], { platform: "win32", stageRuntime: noRuntime }),
   ["dev"],
   "Windows dev must not receive packaging overlays",
 );
 assert.deepEqual(
-  configSpecs(prepareTauriArgs(["dev", "-c", explicitOverlay], { platform: "linux" })),
+  configSpecs(prepareTauriArgs(["dev", "-c", explicitOverlay], { platform: "linux", stageRuntime: noRuntime })),
   [linuxStartupOverlay, explicitOverlay],
   "explicit Linux dev overlays must override the automatic cold-start overlay",
 );
@@ -502,10 +800,33 @@ assert.match(
   /if \(isDev\)[\s\S]*?prepareWindowsCodexBridge\(\)/,
   "Windows dev must prepare the ACP Bridge without packaging overlays",
 );
-// Pin the order, not the exact line: preparation must happen before the
-// resource manifest is written, or the bundle fails with a missing resource.
-// Cross builds may pass options (target architecture, pre-built engine), so
-// the pin is the packaging-path call itself, not an argument-less one.
+// What is pinned here is "the direct npm/Tauri entry injects the Windows
+// compiler stack wrapper, and does so before the Tauri CLI runs" — not the
+// exact statement main() ends with. A verbatim `return runTauri(preparedArgs,
+// { environment: tauriEnvironment });` pin went red on a semantically
+// equivalent refactor (assigning or awaiting the exit code) while claiming to
+// pin stack-wrapper injection, so the call and its ordering are checked
+// instead.
+const stackWrapperCall =
+  "prepareWindowsRustcStackWrapper({ environment: tauriEnvironment })";
+const stackWrapperIndex = buildSource.indexOf(stackWrapperCall);
+assert.ok(
+  stackWrapperIndex >= 0,
+  "the direct npm/Tauri entry must inject the Windows compiler stack wrapper",
+);
+const runTauriAfterWrapper = buildSource.indexOf("runTauri(", stackWrapperIndex);
+assert.ok(
+  runTauriAfterWrapper > stackWrapperIndex,
+  "the stack wrapper must be injected before the Tauri CLI is spawned",
+);
+// 这条要钉的是**顺序**：备料必须发生在清单生成之前，否则 bundle 会以
+// 「安装包资源不存在」失败。
+//
+// 原先它是逐字匹配那一行的写法（`if (process.env.PINVOU3_SKIP_LINUX_ASR !== "1")
+// prepareLinuxAsrRuntime();`）。那样任何等价重构都会把它弄红，而真正要守的顺序
+// 反倒没被检查——把开关读取上移成局部常量就是这么撞上的。改成按位置比较。
+// 交叉构建可能给备料调用传选项（目标架构、预构建引擎），所以钉的是打包路径上的
+// 这次调用本身，而不是无参形态。
 assert.ok(
   buildSource.includes("prepareLinuxAsrRuntime("),
   "Linux packaging must still prepare the SenseVoice runtime",
@@ -514,9 +835,9 @@ assert.ok(
   buildSource.indexOf("prepareLinuxAsrRuntime(") < buildSource.indexOf("writeEffectiveArtifacts("),
   "Linux packaging must prepare the architecture-specific SenseVoice runtime before manifest generation",
 );
-// The knowledge host also has a dev-path call (`development: true`), so a
-// bare prepareKnowledgeHost( match cannot prove the packaging path is wired:
-// pin the packaging-path guard, and the before-manifest ordering with it.
+// 共享知识库还有一条 dev 路径的调用（`development: true`），所以裸的
+// prepareKnowledgeHost( 匹配证明不了打包路径已接线：钉打包路径的守卫，连同
+// 「清单生成之前」的顺序一起。
 assert.match(
   buildSource,
   /if \(!skipKnowledgeHost\) prepareKnowledgeHost\(/u,
@@ -527,25 +848,23 @@ assert.ok(
     < buildSource.indexOf("writeEffectiveArtifacts("),
   "Linux packaging must prepare the knowledge host before manifest generation",
 );
-// Cross builds must be able to skip ASR (SenseVoice only builds natively).
+// 交叉构建要能显式跳过 ASR（SenseVoice 只能在目标架构上原生构建）。
 assert.match(buildSource, /skipLinuxAsr/u, "the ASR step must stay skippable for cross builds");
-// The mapping tests above prove that a given targetArch injects the right
-// word; this pins the other end of the wiring: the parsed target architecture
-// is handed to the bridge preparation. Loose on purpose (targetArch anywhere in
-// the call) so equivalent refactors pass while a broken chain fails.
+// 上面那组用例只证明「给了 targetArch 就会注入正确的词」；这条补上另一头的接线：
+// 解析出来的目标架构确实被交给了 Bridge 备料。断得松（只要求同一次调用里出现
+// targetArch），等价重构不会误伤，而整条链断掉会红。
 assert.match(
   buildSource,
   /prepareCodexBridge\([^)]*targetArch/u,
-  "the bridge must be prepared for the parsed target architecture, or cross builds silently package a host-architecture Node",
+  "Bridge 必须按解析出的目标架构备料，否则交叉构建会静默备一份宿主架构的料",
 );
-// The loose pin above matches the property key, so it would also accept the
-// wrong value (`{ targetArch: hostArch }`). Forbid the host architecture
-// inside the call: in main() the only argument that may reach the bridge is
-// the parsed target.
+// 上面那条断言只要同一次调用里出现 targetArch 就过，所以 `{ targetArch: hostArch }`
+// 这种错值也能混过去。这里反向禁止宿主架构出现在调用里：main() 里能交给 Bridge
+// 的只能是解析出来的目标。
 assert.doesNotMatch(
   buildSource,
   /prepareCodexBridge\([^)]*hostArch/u,
-  "the bridge must not be prepared for the host architecture, or cross builds silently package a host-architecture Node",
+  "Bridge 不得按宿主架构备料，否则交叉构建会静默打出宿主架构的 Node",
 );
 const preparedBrowserPlatforms = [];
 for (const platform of ["win32", "darwin", "linux"]) {
@@ -600,7 +919,6 @@ assert.deepEqual(
   "packaged Windows builds must resolve chrome-devtools-mcp only from the app resource directory",
 );
 let tauriInvocation = null;
-const tauriEnvironment = { PINVOU_TEST_ENV: "kept" };
 const tauriLogs = [];
 const fakeTauriChild = new EventEmitter();
 fakeTauriChild.pid = 4242;
@@ -609,7 +927,7 @@ let heartbeatCallback = null;
 let heartbeatCleared = false;
 let heartbeatUnrefed = false;
 const tauriResult = runTauri(["build"], {
-  environment: tauriEnvironment,
+  environment: { PINVOU_TEST_ENV: "kept" },
   spawnChild: (command, args, options) => {
     tauriInvocation = { command, args, options };
     return fakeTauriChild;
@@ -635,28 +953,38 @@ assert.match(tauriInvocation.args[0], /@tauri-apps[\\/]cli[\\/]tauri\.js$/);
 assert.equal(tauriInvocation.args[1], "build");
 assert.equal(tauriInvocation.options.env[WRAPPER_ENV], "1");
 assert.equal(tauriInvocation.options.env.PINVOU_TEST_ENV, "kept");
+const ortEnvironment = tauriRuntimeEnvironment(
+  { onnxRuntimeDylib: "C:\\runtime\\onnxruntime.dll" },
+  { PINVOU_TEST_ENV: "kept" },
+);
+assert.equal(ortEnvironment.PINVOU_TEST_ENV, "kept");
+assert.equal(ortEnvironment.ORT_DYLIB_PATH, "C:\\runtime\\onnxruntime.dll");
 assert.match(tauriLogs[0], /pid=4242, phase=build/);
 currentTime = 61_000;
 heartbeatCallback();
 assert.match(tauriLogs[1], /phase=build, elapsed=1m 1s/);
 fakeTauriChild.emit("exit", 0, null);
-assert.equal(heartbeatCleared, true, "the heartbeat must stop once the Tauri CLI exits");
+assert.equal(
+  heartbeatCleared,
+  true,
+  "the heartbeat must stop once the Tauri CLI exits",
+);
 assert.equal(
   heartbeatUnrefed,
   true,
   "the heartbeat timer must be unrefed so it cannot keep the build process alive",
 );
 assert.match(tauriLogs[2], /phase=build, elapsed=1m 1s, exit=0/);
-async function verifyTauriExitCode() {
-  try {
-    assert.equal(await tauriResult, 0);
-  } catch (error) {
+// eslint-disable-next-line unicorn/prefer-top-level-await -- CommonJS 脚本直跑（package.json 无 type:module），无法使用顶层 await；then/catch 承担退出码与错误兜底语义
+tauriResult.then(
+  (exitCode) => assert.equal(exitCode, 0),
+  (error) => {
     console.error(error);
     process.exitCode = 1;
-  }
-}
-void verifyTauriExitCode();
-// A dev run must report its own phase instead of the generic "command" label.
+  },
+);
+
+// dev 运行必须报告自己的阶段,而不是落进泛化的 "command" 标签。
 const devLogs = [];
 const devChild = new EventEmitter();
 devChild.pid = 4243;
@@ -669,21 +997,14 @@ const devResult = runTauri(["dev"], {
 assert.match(devLogs[0], /pid=4243, phase=dev/);
 devChild.emit("exit", 0, null);
 assert.match(devLogs[1], /phase=dev, elapsed=0s, exit=0/);
-async function verifyDevExitCode() {
-  try {
-    assert.equal(await devResult, 0);
-  } catch (error) {
+// eslint-disable-next-line unicorn/prefer-top-level-await -- CommonJS 脚本直跑（package.json 无 type:module），无法使用顶层 await；then/catch 承担退出码与错误兜底语义
+devResult.then(
+  (exitCode) => assert.equal(exitCode, 0),
+  (error) => {
     console.error(error);
     process.exitCode = 1;
-  }
-}
-void verifyDevExitCode();
-const ortEnvironment = tauriRuntimeEnvironment(
-  { onnxRuntimeDylib: "C:\\runtime\\onnxruntime.dll" },
-  tauriEnvironment,
+  },
 );
-assert.equal(ortEnvironment.PINVOU_TEST_ENV, "kept");
-assert.equal(ortEnvironment.ORT_DYLIB_PATH, "C:\\runtime\\onnxruntime.dll");
 
 const linux = composeEffectiveConfig([
   platformConfigPath("linux"),
@@ -696,7 +1017,7 @@ assert.match(linux.build.beforeBuildCommand, /require-wrapper\.js build/);
 assert.match(
   linux.build.beforeBuildCommand,
   /npm run build:ui/,
-  "release build must resolve Vite from the repository dependencies",
+  "release build must resolve Vite from repository dependencies",
 );
 assert.doesNotMatch(
   linux.build.beforeBuildCommand,
@@ -930,5 +1251,303 @@ const nullRemoval = mergeConfig(
   { bundle: { resources: { runtime: null, staged: "" } } },
 );
 assert.deepEqual(nullRemoval.bundle.resources, { common: "common-target", staged: "" });
+
+// The private runtime stays optional in Linux/default CI. When it has been
+// staged by a Windows build, validate the exact generated overlay as well.
+const generatedRuntimeConfig = path.join(
+  APP_ROOT,
+  "src-tauri",
+  "target",
+  "windows-runtime",
+  "tauri.generated.conf.json",
+);
+if (fs.existsSync(generatedRuntimeConfig)) {
+  const windows = composeEffectiveConfig([
+    platformConfigPath("win32"),
+    generatedRuntimeConfig,
+  ]).effectiveConfig;
+  const windowsManifest = buildResourceManifest(windows, { platform: "win32" });
+  const destinations = windowsManifest.files.map((file) => file.destination);
+  for (const requiredPrefix of [
+    "runtime/7zip/",
+    "runtime/asr/",
+    "runtime/node/",
+    "runtime/onnxruntime/",
+    "runtime/pandoc/",
+    "runtime/poppler/",
+    "runtime/python/",
+    "runtime/tesseract/",
+  ]) {
+    assert.ok(
+      destinations.some((destination) => destination.startsWith(requiredPrefix)),
+      `staged Windows resource manifest must contain ${requiredPrefix}`,
+    );
+  }
+}
+
+// ---- NSIS validated-staging gate: the skip path must be verified, not trusted ----
+//
+// The gate skips stage-runtime.ps1 and drops the runtime resource overlay, so
+// its precondition is "the staging on disk is valid". npm script ordering
+// cannot prove that to build.js, so the detector re-checks the staging and
+// refuses instead of falling back to the legacy double-staging path.
+
+const NSIS_STAGING_ROOT = fs.mkdtempSync(path.join(os.tmpdir(), "pinvou-nsis-stage-"));
+const NSIS_TAURI_ROOT = path.join(NSIS_STAGING_ROOT, "src-tauri");
+const NSIS_STAGING_SPEC =
+  "src-tauri/target/release/nsis-stage/tauri.nsis-stage.conf.json";
+const NSIS_HOOKS_REFERENCE = "target/release/nsis-stage/installer-hooks.nsh";
+
+/**
+ * Materialize a complete NSIS staging tree under `NSIS_TAURI_ROOT`.
+ * @param {object} [overrides] Fields to change from the valid baseline.
+ * @returns {void}
+ */
+function writeNsisStaging(overrides = {}) {
+  const stagingRoot = path.join(NSIS_TAURI_ROOT, "target", "release", "nsis-stage");
+  const resourcesRoot = path.join(stagingRoot, "resources");
+  fs.rmSync(path.join(NSIS_TAURI_ROOT, "target"), { recursive: true, force: true });
+  const files = overrides.files ?? ["runtime/node/node.exe", "runtime/node/npm-cli.js"];
+  fs.mkdirSync(path.join(resourcesRoot, "runtime", "node"), { recursive: true });
+  for (const file of files) {
+    const target = path.join(resourcesRoot, ...file.split("/"));
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.writeFileSync(target, "staged");
+  }
+  fs.mkdirSync(path.join(NSIS_TAURI_ROOT, "target", "release"), { recursive: true });
+  fs.writeFileSync(path.join(NSIS_TAURI_ROOT, "target", "release", "pinvou3-tauri.exe"), "exe");
+  fs.writeFileSync(path.join(stagingRoot, "installer-hooks.nsh"), "; hooks");
+  const vcRedist = path.join(
+    NSIS_TAURI_ROOT,
+    "target",
+    "windows-runtime",
+    "nsis",
+    "vc_redist",
+    "VC_redist.x64.exe",
+  );
+  fs.mkdirSync(path.dirname(vcRedist), { recursive: true });
+  fs.writeFileSync(vcRedist, "vc");
+  const source = overrides.source ?? "target/windows-runtime/node/";
+  fs.writeFileSync(
+    path.join(stagingRoot, "manifest.json"),
+    JSON.stringify({
+      schemaVersion: overrides.schemaVersion ?? 3,
+      installerHooks: overrides.manifestHooks ?? NSIS_HOOKS_REFERENCE,
+      files,
+      mappings: [{ source, destination: "runtime/node", files: overrides.mappingFiles ?? files }],
+    }),
+  );
+  fs.writeFileSync(
+    path.join(stagingRoot, "tauri.nsis-stage.conf.json"),
+    JSON.stringify({
+      bundle: {
+        resources: overrides.resources ?? { [source]: null },
+        windows: { nsis: { installerHooks: overrides.configHooks ?? NSIS_HOOKS_REFERENCE } },
+      },
+    }),
+  );
+}
+
+const stagingArgv = ["bundle", "--bundles", "nsis", "--config", NSIS_STAGING_SPEC];
+
+writeNsisStaging();
+assert.equal(
+  usesValidatedNsisStaging(stagingArgv, { tauriRoot: NSIS_TAURI_ROOT }),
+  true,
+  "a complete, consistent staging must take the validated-staging skip path",
+);
+assert.doesNotThrow(() => assertValidatedNsisStaging({ tauriRoot: NSIS_TAURI_ROOT }));
+
+for (const [label, mutate] of [
+  ["the staging manifest is missing", () => fs.rmSync(
+    path.join(NSIS_TAURI_ROOT, "target", "release", "nsis-stage", "manifest.json"),
+  )],
+  ["the staged file set no longer matches the manifest", () => fs.writeFileSync(
+    path.join(NSIS_TAURI_ROOT, "target", "release", "nsis-stage", "resources", "runtime", "node", "extra.dll"),
+    "staged",
+  )],
+  ["the VC++ redistributable is missing", () => fs.rmSync(
+    path.join(NSIS_TAURI_ROOT, "target", "windows-runtime", "nsis", "vc_redist", "VC_redist.x64.exe"),
+  )],
+  ["the staging config re-adds a resource mapping", () => writeNsisStaging({
+    resources: { "target/windows-runtime/node/": "runtime/node" },
+  })],
+  ["the staging manifest schema is outdated", () => writeNsisStaging({ schemaVersion: 2 })],
+  ["the installer hooks reference drifted", () => writeNsisStaging({ configHooks: "target/release/other.nsh" })],
+  ["the staging config carries keys outside the ps1 shape", () => {
+    const configPath = path.join(NSIS_TAURI_ROOT, "target", "release", "nsis-stage", "tauri.nsis-stage.conf.json");
+    const config = JSON.parse(fs.readFileSync(configPath, "utf8"));
+    config.bundle.targets = ["nsis", "msi"];
+    fs.writeFileSync(configPath, JSON.stringify(config));
+  }],
+  ["the staged tree carries a symlink", () => fs.symlinkSync(
+    path.join(NSIS_TAURI_ROOT, "target", "release", "nsis-stage", "resources", "runtime", "node", "node.exe"),
+    path.join(NSIS_TAURI_ROOT, "target", "release", "nsis-stage", "resources", "runtime", "node", "link.dll"),
+  )],
+]) {
+  writeNsisStaging();
+  mutate();
+  assert.throws(
+    () => usesValidatedNsisStaging(stagingArgv, { tauriRoot: NSIS_TAURI_ROOT }),
+    /Refusing to skip Windows runtime staging/u,
+    `the gate must refuse when ${label}`,
+  );
+}
+
+// An empty staged inventory can never be a real runtime staging, and the
+// set-equality checks alone would accept one: the manifest floor must fire
+// before the skip path is granted.
+writeNsisStaging({ files: [], mappingFiles: [] });
+assert.throws(
+  () => usesValidatedNsisStaging(stagingArgv, { tauriRoot: NSIS_TAURI_ROOT }),
+  /lists no staged files/u,
+  "the gate must refuse an empty staging manifest inventory",
+);
+
+// A staging config that is not the canonical one must never reach the skip
+// path, even though its name ends with the same suffix.
+writeNsisStaging();
+const decoyRoot = path.join(NSIS_STAGING_ROOT, "decoy", "src-tauri");
+fs.mkdirSync(path.join(decoyRoot, "target", "release", "nsis-stage"), { recursive: true });
+fs.writeFileSync(
+  path.join(decoyRoot, "target", "release", "nsis-stage", "tauri.nsis-stage.conf.json"),
+  "{}",
+);
+assert.throws(
+  () => usesValidatedNsisStaging(
+    ["bundle", "--config", `${path.relative(path.dirname(NSIS_TAURI_ROOT), decoyRoot)}/target/release/nsis-stage/tauri.nsis-stage.conf.json`],
+    { tauriRoot: NSIS_TAURI_ROOT },
+  ),
+  /is not the NSIS staging config/u,
+  "only the canonical staging config may take the skip path",
+);
+
+// Windows-legal case and separator variants of the staging path must still
+// trip the gate: a case-sensitive suffix test would fail open to the legacy
+// double-staging path there.
+{
+  const savedPlatform = Object.getOwnPropertyDescriptor(process, "platform");
+  try {
+    Object.defineProperty(process, "platform", { value: "win32", configurable: true });
+    assert.equal(
+      usesValidatedNsisStaging(
+        ["bundle", "--bundles", "nsis", "--config", "SRC-TAURI\\TARGET\\Release\\NSIS-Stage\\Tauri.NSIS-Stage.Conf.Json"],
+        { verify: () => {} },
+      ),
+      true,
+      "a Windows case/separator variant of the staging config must not fail open",
+    );
+  } finally {
+    Object.defineProperty(process, "platform", savedPlatform);
+  }
+}
+
+// The validated staging serves the NSIS bundle only: the staging config's
+// resource mappings are nulled and the runtime overlay is skipped, so any
+// other resolved bundle target would package silently without the runtime.
+// The explicit flag, a combined list (comma and space spellings — `--bundles`
+// is a multi-value option upstream, so `nsis msi` is one request carrying
+// both), and the config-driven default (windowsBundleTargets resolves a
+// missing --bundles to msi+nsis) must all refuse instead of falling back to
+// the legacy double-staging path.
+writeNsisStaging();
+for (const [label, argv] of [
+  ["a combined nsis+msi request",
+    ["bundle", "--bundles", "nsis,msi", "--config", NSIS_STAGING_SPEC]],
+  ["a space-separated nsis msi request",
+    ["bundle", "--bundles", "nsis", "msi", "--config", NSIS_STAGING_SPEC]],
+  ["an msi-only request",
+    ["bundle", "--bundles", "msi", "--config", NSIS_STAGING_SPEC]],
+  ["the default config-driven bundle targets",
+    ["bundle", "--config", NSIS_STAGING_SPEC]],
+]) {
+  assert.throws(
+    () => usesValidatedNsisStaging(argv, { tauriRoot: NSIS_TAURI_ROOT }),
+    /serves only the nsis bundle/u,
+    `the gate must refuse when the staging config meets ${label}`,
+  );
+}
+// The wrapper's remaining nsis spellings (`-b=` and the clap-legal attached
+// short form) must resolve to exactly nsis and keep the skip path open.
+for (const argv of [
+  ["bundle", "-b=nsis", "--config", NSIS_STAGING_SPEC],
+  ["bundle", "-bnsis", "--config", NSIS_STAGING_SPEC],
+]) {
+  assert.equal(
+    usesValidatedNsisStaging(argv, { tauriRoot: NSIS_TAURI_ROOT }),
+    true,
+    `the nsis-only spelling ${JSON.stringify(argv[1])} must keep the skip path`,
+  );
+}
+// Explicit value tokens that filter to nothing (upstream rejects them at
+// arg-parse) must refuse in the parser instead of resolving to an
+// unrepresentable empty target list.
+assert.throws(
+  () => windowsBundleTargets(["--bundles", ","]),
+  /值不包含任何 bundle 类型/u,
+  "a comma-only --bundles value must refuse instead of resolving to []",
+);
+assert.throws(
+  () => windowsBundleTargets(["-b="]),
+  /值不包含任何 bundle 类型/u,
+  "an empty attached -b value must refuse instead of resolving to []",
+);
+// The attached-short none spelling is wrapper-owned like its siblings: the
+// absorber reads it (it never reaches the CLI), and a real bundle type
+// continued after it is the same conflict the space and `=` forms scan for.
+assert.deepEqual(
+  extractBundlesNone(["build", "-bnone"]),
+  { args: ["build"], noBundle: true },
+  "the attached-short -bnone spelling must be absorbed like --bundles none",
+);
+assert.deepEqual(
+  extractBundlesNone(["build", "-bNone"]),
+  { args: ["build", "-bNone"], noBundle: false },
+  "a case-variant attached value is not the wrapper-owned request and must"
+    + " reach the CLI's value validation",
+);
+assert.throws(
+  () => bundlesNonePlan(["build", "-bnone", "deb"]),
+  /conflicting --bundles requests/u,
+  "a real bundle type continued after an absorbed -bnone must refuse",
+);
+// The conflict scan must also see the clap-legal attached-short REAL-type
+// spellings (`-bmsi`, `-bnsis,deb`): left unscanned they would sit next to
+// the injected `--no-bundle`, where the CLI silently lets --no-bundle win
+// and the requested bundles disappear at exit 0. Case variants stay behind:
+// upstream rejects them at arg-parse (loud), so they are not silent wins.
+assert.throws(
+  () => bundlesNonePlan(["build", "--bundles", "none", "-bmsi"]),
+  /conflicting --bundles requests/u,
+  "an attached-short real type next to an absorbed none must refuse",
+);
+assert.throws(
+  () => bundlesNonePlan(["build", "--bundles", "none", "-bnsis,deb"]),
+  /conflicting --bundles requests/u,
+  "an attached-short comma list next to an absorbed none must refuse",
+);
+assert.deepEqual(
+  extractBundlesNone(["build", "--bundles", "none", "-bNone"]).args,
+  ["build", "-bNone"],
+  "a case-variant attached value must still pass through to the CLI's validation",
+);
+assert.equal(
+  usesValidatedNsisStaging(stagingArgv, { tauriRoot: NSIS_TAURI_ROOT }),
+  true,
+  "the exact nsis request must still take the skip path after the target refusals",
+);
+
+// --validate-only must exit 0 without spawning the Tauri CLI.
+{
+  const result = require("node:child_process").spawnSync(
+    process.execPath,
+    [path.join(__dirname, "..", "scripts", "tauri", "build.js"), "--validate-only"],
+    { cwd: path.join(__dirname, ".."), encoding: "utf8" },
+  );
+  assert.equal(result.status, 0, `--validate-only must exit 0: ${result.stderr}`);
+  assert.doesNotMatch(result.stdout, /Tauri CLI started/u);
+}
+
+fs.rmSync(NSIS_STAGING_ROOT, { recursive: true, force: true });
 
 console.log("tauri effective config and installer resource manifest: ok");

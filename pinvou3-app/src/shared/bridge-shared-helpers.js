@@ -4457,9 +4457,8 @@
       // 第二把尺子若无条件放行就把 aux-chat 赖以成立的隔离不变量打穿了——
       // 全工具链的普通发送通道会绕过 auxChatSend 的 restrictTools 直进 aux
       // 会话（第二十轮评审 P2）。今天没有调用方传 aux id，这里把防线钉回去。
-      || (!auxChatIsAuxSession(sid)
-          // biome-ignore lint/suspicious/noPrototypeBuiltins: Safari 14 floor; Object.hasOwn is unavailable and this call is already the safe form
-          && Object.prototype.hasOwnProperty.call(sessionStates.value, sid));
+      // biome-ignore lint/suspicious/noPrototypeBuiltins: Safari 14 floor; Object.hasOwn is unavailable and this call is already the safe form
+      || (!auxChatIsAuxSession(sid) && Object.prototype.hasOwnProperty.call(sessionStates.value, sid));
     if (!exists) throw new Error(bt("targetSessionMissing"));
 
     await ensureSessionBufferLoaded(sid);

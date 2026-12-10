@@ -1445,15 +1445,20 @@ assert.ok(
 );
 assert.match(
   buildScript,
-  /isDev && process\.platform === "win32" \? stageWindowsOnnxRuntime\(\) : null/,
+  /isDev && process\.platform === "win32"\s*\?\s*stageWindowsOnnxRuntime\(\)\s*:\s*null/u,
   "Windows dev must stage only the pinned ONNX Runtime before starting Tauri",
 );
 // Positive anchor: only a build/bundle command may widen into the full
 // packaging runtime. A negative "(hasTauriBuildCommand || isDev)" scan would
-// also hit the unrelated Windows toolchain-check gate above.
+// also hit the unrelated Windows toolchain-check gate above. The detector
+// call is hoisted above the build/dev gate (the door refusal runs on every
+// subcommand), and the widened arm reads its single result
+// (`? (validatedNsisStaging ? describeWindowsRuntime()
+// : stageWindowsRuntime())`), so the anchor pins that expression together
+// with the hoisted call feeding it.
 assert.match(
   buildScript,
-  /hasTauriBuildCommand && process\.platform === "win32"\s*\?\s*stageWindowsRuntime\(\)/u,
+  /const validatedNsisStaging = usesValidatedNsisStaging\(args\);\s*const windowsRuntime = hasTauriBuildCommand && process\.platform === "win32"\s*\?\s*\(\s*validatedNsisStaging\s*\?\s*describeWindowsRuntime\(\)\s*:\s*stageWindowsRuntime\(\)/u,
   "only a build/bundle command must stage the complete packaging runtime",
 );
 assert.match(

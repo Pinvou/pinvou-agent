@@ -463,6 +463,23 @@ fingerprints=(
   "APP|scheduled EngineCumulative accounting variant         |pinvou3-app/src-tauri/src/features/sessions/scheduled.rs|EngineCumulative {"
   "APP|shared scheduled lifetime-total encoding              |pinvou3-app/src-tauri/src/features/sessions/retention.rs|fn scheduled_lifetime_total(base_total_tokens: u64, engine_total_tokens: u64) -> u64"
   "APP|scheduled token-accounting contract regression       |pinvou3-app/src-tauri/src/features/sessions/tests.rs|fn scheduled_engine_token_accounting_preserves_persisted_totals_across_restarts"
+  # 2026-12-09 批次：#963 把 fork 登记过的打包/脚本行为搬进指纹层。此前登记
+  # （docs/fork-modifications.md）与行为测试都在，但 scripts/ 侧零指纹——
+  # 守卫对这批行为完全失明。以下每条钉一个行为簇的行为承载源行。
+  "APP|NSIS staging suffix is the detector contract        |pinvou3-app/scripts/tauri/build.js|const NSIS_STAGING_CONFIG_SUFFIX ="
+  "APP|NSIS staging config match resolves the spec first   |pinvou3-app/scripts/tauri/build.js|const resolvedSpecs = configSpecs(args).map"
+  "APP|NSIS staging gate refuses foreign doors             |pinvou3-app/scripts/tauri/build.js|with the staging config, or the regular build"
+  "APP|NSIS staging on-disk verify fails closed            |pinvou3-app/scripts/tauri/build.js|the staging manifest lists no staged files."
+  "APP|NSIS staging config key set is closed               |pinvou3-app/scripts/tauri/build.js|must hold exactly"
+  "APP|Tauri value flags cannot shadow the subcommand      |pinvou3-app/scripts/tauri/build.js|const TAURI_VALUE_FLAGS = new Set(["
+  "APP|Bundles empty value run refuses                     |pinvou3-app/scripts/tauri/build.js|--bundles 值不包含任何 bundle 类型"
+  "APP|Attached-short real bundle conflicts with none      |pinvou3-app/scripts/tauri/build.js|CLI_BUNDLE_TYPES.has(value)"
+  "APP|Startup report clamps inverted turn pairs           |pinvou3-app/scripts/engine-startup-report.mjs|ready_to_turn_started_inverted"
+  "APP|Compat audit walk tracks declaration position       |pinvou3-app/scripts/audit-compat.mjs|nextIdentAtDeclStart"
+  "APP|Pet gate refuses a symlinked asset root            |pinvou3-app/scripts/validate-pet-assets.mjs|the pet asset root itself must not be a symlink"
+  "APP|Pet gate refuses symlinked registered slots        |pinvou3-app/scripts/validate-pet-assets.mjs|const fileStat = await lstat(filePath);"
+  "APP|Codex bridge patch replaces through a function      |pinvou3-app/scripts/tauri/codex-bridge.js|() => hiddenSpawn"
+  "APP|Knowledge host marker replaces through a function  |pinvou3-app/scripts/tauri/knowledge-host.js|() => 'DEVELOPMENT_RESOURCE=1'"
 )
 
 for fp in "${fingerprints[@]}"; do

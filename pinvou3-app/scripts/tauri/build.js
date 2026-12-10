@@ -22,10 +22,18 @@ const { prepareKnowledgeHost } = require("./knowledge-host.js");
 const { WRAPPER_ENV } = require("./require-wrapper.js");
 const { stageWindowsInstaller } = require("./windows-installer.js");
 const {
+  describeWindowsRuntime,
   stageWindowsOnnxRuntime,
   stageWindowsRuntime,
 } = require("./windows-runtime.js");
 
+const TAURI_ROOT = path.join(APP_ROOT, "src-tauri");
+// The staging config path is spelled out in three places (this file,
+// stage-resources.ps1 and the package.json bundle:nsis scripts); the suffix
+// below is the detector's half of that contract.
+const NSIS_STAGING_CONFIG_SUFFIX =
+  "/src-tauri/target/release/nsis-stage/tauri.nsis-stage.conf.json";
+const NSIS_STAGING_HOOKS_REFERENCE = "target/release/nsis-stage/installer-hooks.nsh";
 const RUST_TOOLCHAIN_CONFIG_PATH = path.join(APP_ROOT, "src-tauri", "rust-toolchain.toml");
 const RUST_TOOLCHAIN_SCRIPT_PATH = path.join(
   APP_ROOT,
@@ -270,8 +278,34 @@ function prepareWindowsRustcStackWrapper(
   return { path: wrapperPath, source: needsCompilation ? "compiled" : "cached" };
 }
 
+// Value-taking Tauri flags whose next token must never be mistaken for the
+// subcommand: `--config build` would otherwise shadow a real `bundle`.
+// Complete set of the pinned CLI's value-taking flags (`tauri build --help`):
+// a missing member lets its value shadow a real subcommand (`-t build bundle`
+// mis-detects the command index and misplaces the injected overlays).
+const TAURI_VALUE_FLAGS = new Set([
+  "--bundles",
+  "--config",
+  "--features",
+  "--target",
+  "--runner",
+  "-b",
+  "-c",
+  "-f",
+  "-r",
+  "-t",
+]);
+
 function tauriCommandIndex(args) {
-  return args.findIndex((argument) => argument === "build" || argument === "bundle");
+  for (let index = 0; index < args.length; index += 1) {
+    const argument = args[index];
+    if (TAURI_VALUE_FLAGS.has(argument)) {
+      index += 1;
+      continue;
+    }
+    if (argument === "build" || argument === "bundle") return index;
+  }
+  return -1;
 }
 
 function configSpecs(args) {
@@ -283,6 +317,19 @@ function configSpecs(args) {
       index += 1;
     } else if (args[index].startsWith("--config=")) {
       specs.push(args[index].slice("--config=".length));
+    } else if (args[index].startsWith("-c=")) {
+      // clap strips the `=` from an attached short value, so `-c=x` applies
+      // config x exactly like `--config x` (probed on the pinned CLI: the
+      // value reaches the config reader). An empty one is the CLI's
+      // "a value is required" arg-parse error.
+      const value = args[index].slice("-c=".length);
+      if (!value) throw new Error("--config 缺少配置值");
+      specs.push(value);
+    } else if (args[index].startsWith("-c") && args[index].length > 2) {
+      // clap-legal attached-short value, `-cx` — the same spelling family
+      // `windowsBundleTargets` already reads for `-b`; the pinned CLI
+      // applies it as the config, so the gate must see it too.
+      specs.push(args[index].slice(2));
     }
   }
   return specs;
@@ -294,14 +341,338 @@ function windowsBundleTargets(args) {
     const argument = args[index];
     if (argument === "--bundles" || argument === "-b") {
       if (!args[index + 1]) throw new Error(`${argument} 缺少 bundle 类型`);
-      explicit.push(args[index + 1]);
-      index += 1;
+      // `--bundles` is a multi-value option upstream (`-b, --bundles
+      // [<BUNDLES>...]`, "Space or comma separated list of bundles"), so the
+      // value run continues until the next `-`-prefixed token. Consuming
+      // only the first value would let `--bundles nsis msi` read as
+      // nsis-only and walk through the validated-staging target gate.
+      let cursor = index + 1;
+      while (cursor < args.length && !args[cursor].startsWith("-")) {
+        explicit.push(args[cursor]);
+        cursor += 1;
+      }
+      index = cursor - 1;
     } else if (argument.startsWith("--bundles=")) {
       explicit.push(argument.slice("--bundles=".length));
+    } else if (argument.startsWith("-b=")) {
+      // Same spellings `extractBundlesNone` recognizes for `none`.
+      explicit.push(argument.slice("-b=".length));
+    } else if (argument.startsWith("-b") && argument.length > 2) {
+      // clap-legal attached-short value: `-bnsis`.
+      explicit.push(argument.slice(2));
     }
   }
   if (explicit.length === 0 || explicit.includes("all")) return ["msi", "nsis"];
-  return [...new Set(explicit.flatMap((value) => value.split(",")).filter(Boolean))];
+  const parsed = [...new Set(explicit.flatMap((value) => value.split(",")).filter(Boolean))];
+  if (parsed.length === 0) {
+    // `--bundles ,` and `-b=` carry explicit value tokens that filter to
+    // nothing; the CLI rejects them at arg-parse ("a value is required for
+    // '--bundles [<BUNDLES>...]' but none was supplied", probed), so fail
+    // here with the same verdict instead of handing callers an
+    // unrepresentable empty target list.
+    throw new Error(`--bundles 值不包含任何 bundle 类型: ${explicit.join(", ")}`);
+  }
+  return parsed;
+}
+
+/**
+ * Byte-wise string order, so every list compared below is sorted by the same
+ * total order regardless of the host locale.
+ *
+ * @param {string} left First string.
+ * @param {string} right Second string.
+ * @returns {number} Negative, zero or positive.
+ */
+function byByteOrder(left, right) {
+  if (left < right) return -1;
+  return left > right ? 1 : 0;
+}
+
+/**
+ * Whether two paths name the same file. Windows paths are compared
+ * case-insensitively (a case variant of the staging config is a legal argv
+ * spelling there); every other platform compares exactly.
+ *
+ * @param {string} left First path.
+ * @param {string} right Second path.
+ * @returns {boolean} Whether both name the same file.
+ */
+function samePath(left, right) {
+  return process.platform === "win32"
+    ? left.toLowerCase() === right.toLowerCase()
+    : left === right;
+}
+
+/**
+ * Whether two string lists are exactly equal, element by element.
+ *
+ * @param {string[]} left First list.
+ * @param {string[]} right Second list.
+ * @returns {boolean} Whether both lists have the same length and content.
+ */
+function sameStringList(left, right) {
+  return left.length === right.length && left.every((value, index) => value === right[index]);
+}
+
+/**
+ * Every file below `root`, as sorted POSIX-style relative paths.
+ *
+ * @param {string} root Directory to walk.
+ * @returns {string[]} Sorted relative file paths.
+ */
+function stagedRelativeFiles(root) {
+  const files = [];
+  const walk = (directory, prefix) => {
+    for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+      const relative = prefix ? `${prefix}/${entry.name}` : entry.name;
+      if (entry.isSymbolicLink()) {
+        // The ps1 authority stages plain files (it refuses reparse points);
+        // a symlink would make the set comparison below blind to a target
+        // swapped after collection. Throw — the caller turns any walk error
+        // into a refusal.
+        throw new Error(`unexpected symlink in the staged tree: ${relative}`);
+      }
+      if (entry.isDirectory()) walk(path.join(directory, entry.name), relative);
+      else files.push(relative);
+    }
+  };
+  walk(root, "");
+  return files.sort(byByteOrder);
+}
+
+/**
+ * Verify the on-disk NSIS staging that the validated-staging path depends on.
+ *
+ * The skip path (no `stage-runtime.ps1`, no runtime resource overlay) is only
+ * correct when `stage-resources.ps1` has already collected the pre-signed
+ * resources and nulled the original Tauri resource mappings. npm script
+ * ordering is not something build.js can observe, so this re-checks the parts
+ * of `stage-resources.ps1 -ValidateOnly` that decide whether skipping is
+ * safe, and throws instead of returning false: a suffix-matching config whose
+ * staging cannot be confirmed must never fall back to the legacy path, which
+ * would re-enumerate and re-verify the pre-signed binaries the NSIS hook owns.
+ *
+ * Deliberately not re-checked: the byte-for-byte installer-hooks regeneration
+ * (it needs the base hooks template and PowerShell's exact CRLF rendering).
+ * `stage-resources.ps1 -ValidateOnly` stays the authority for that, and this
+ * function never reports a staging valid when any input could not be read.
+ * The CLI re-reads the staged tree later in the same run; a file swapped
+ * between this check and that read is a local-tamper window this check
+ * cannot close (both processes run with the caller's own privileges).
+ *
+ * @param {{tauriRoot?: string}} [options] The `src-tauri` root to validate.
+ * @throws {Error} The staging is missing, unreadable or inconsistent.
+ */
+function assertValidatedNsisStaging({ tauriRoot = TAURI_ROOT } = {}) {
+  const releaseRoot = path.join(tauriRoot, "target", "release");
+  const stagingRoot = path.join(releaseRoot, "nsis-stage");
+  const stagingResourcesRoot = path.join(stagingRoot, "resources");
+  const stagingConfigPath = path.join(stagingRoot, "tauri.nsis-stage.conf.json");
+  const installerHooksPath = path.join(stagingRoot, "installer-hooks.nsh");
+  const manifestPath = path.join(stagingRoot, "manifest.json");
+  const mainBinaryPath = path.join(releaseRoot, "pinvou3-tauri.exe");
+  const vcRedistPath = path.join(
+    tauriRoot,
+    "target",
+    "windows-runtime",
+    "nsis",
+    "vc_redist",
+    "VC_redist.x64.exe",
+  );
+  const refuse = (detail) => {
+    throw new Error(
+      `Refusing to skip Windows runtime staging: ${detail}`
+      + " Run 'npm run build:nsis:stage' and 'stage-resources.ps1 -ValidateOnly' first.",
+    );
+  };
+
+  for (const [requiredPath, kind, label] of [
+    [mainBinaryPath, "file", "the release executable"],
+    [stagingResourcesRoot, "directory", "the staged resource tree"],
+    [stagingConfigPath, "file", "the staging config"],
+    [installerHooksPath, "file", "the generated installer hooks"],
+    [manifestPath, "file", "the staging manifest"],
+    [vcRedistPath, "file", "the VC++ redistributable"],
+  ]) {
+    const stat = fs.statSync(requiredPath, { throwIfNoEntry: false });
+    const present = kind === "directory" ? stat?.isDirectory() : stat?.isFile();
+    if (!present) refuse(`NSIS staging is incomplete, missing ${label}: ${requiredPath}.`);
+  }
+
+  let manifest;
+  try {
+    manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+  } catch (error) {
+    refuse(`the staging manifest could not be parsed: ${error.message}.`);
+  }
+  if (manifest?.schemaVersion !== 3) {
+    refuse(`the staging manifest schema is not 3 (found ${manifest?.schemaVersion}).`);
+  }
+  if (manifest.installerHooks !== NSIS_STAGING_HOOKS_REFERENCE) {
+    refuse("the staging manifest does not reference the generated installer hooks.");
+  }
+  const expectedFiles = Array.isArray(manifest.files)
+    ? [...manifest.files].sort(byByteOrder)
+    : null;
+  const mappedFiles = Array.isArray(manifest.mappings)
+    ? manifest.mappings.flatMap((mapping) => mapping?.files ?? []).sort(byByteOrder)
+    : null;
+  if (!expectedFiles || !mappedFiles || !sameStringList(expectedFiles, mappedFiles)) {
+    refuse("the staging mapping inventory does not exactly cover the staged file set.");
+  }
+  if (expectedFiles.length === 0) {
+    // Stricter than the ps1 authority (stage-resources.ps1 -ValidateOnly only
+    // demands mapping coverage): an empty inventory can never be a real
+    // runtime staging, and the set-equality checks would happily accept one.
+    refuse("the staging manifest lists no staged files.");
+  }
+
+  let actualFiles;
+  try {
+    actualFiles = stagedRelativeFiles(stagingResourcesRoot);
+  } catch (error) {
+    refuse(`the staged resource tree could not be enumerated: ${error.message}.`);
+  }
+  if (!sameStringList(expectedFiles, actualFiles)) {
+    refuse("the staged file set changed after collection.");
+  }
+
+  let stagingConfig;
+  try {
+    stagingConfig = JSON.parse(fs.readFileSync(stagingConfigPath, "utf8"));
+  } catch (error) {
+    refuse(`the staging config could not be parsed: ${error.message}.`);
+  }
+  // The staging config participates in the CLI's config merge, so its key set
+  // is constrained to exactly what stage-resources.ps1 writes. Anything else
+  // (e.g. a re-added `bundle.targets`) would widen the merge from inside the
+  // config the skip path trusts, past the argv-verified exactly-nsis target
+  // gate.
+  const stagingConfigShape = [
+    [stagingConfig, ["bundle"], "top level"],
+    [stagingConfig?.bundle, ["resources", "windows"], "bundle"],
+    [stagingConfig?.bundle?.windows, ["nsis"], "bundle.windows"],
+    [stagingConfig?.bundle?.windows?.nsis, ["installerHooks"], "bundle.windows.nsis"],
+  ];
+  for (const [node, expectedKeys, label] of stagingConfigShape) {
+    if (
+      !node
+      || typeof node !== "object"
+      || Array.isArray(node)
+      || !sameStringList(Object.keys(node).sort(byByteOrder), expectedKeys)
+    ) {
+      refuse(`the staging config's ${label} must hold exactly: ${expectedKeys.join(", ")}.`);
+    }
+  }
+  if (stagingConfig.bundle.windows.nsis.installerHooks !== NSIS_STAGING_HOOKS_REFERENCE) {
+    refuse("the staging config does not reference the generated installer hooks.");
+  }
+  const overrides = stagingConfig?.bundle?.resources;
+  if (!overrides || typeof overrides !== "object" || Array.isArray(overrides)) {
+    refuse("the staging config does not remove the original Tauri resource mappings.");
+  }
+  const declaredSources = Object.keys(overrides).sort(byByteOrder);
+  const mappedSources = manifest.mappings.map((mapping) => mapping?.source).sort(byByteOrder);
+  if (
+    !sameStringList(declaredSources, mappedSources)
+    || Object.values(overrides).some((value) => value !== null)
+  ) {
+    refuse("the staging config must only remove the original Tauri resource mappings.");
+  }
+}
+
+/**
+ * Whether this invocation targets the pre-validated NSIS staging.
+ *
+ * True only when the subcommand is `bundle`, one of the `--config` specs is
+ * exactly the staging config, the resolved bundle targets are exactly nsis
+ * (the staging config's nulled resource mappings must never leak into another
+ * bundle), and the staging on disk passes `assertValidatedNsisStaging`.
+ *
+ * Matching runs on the RESOLVED spec (`path.resolve` collapses `.`/`..` dot
+ * segments, duplicate separators and trailing separators), then compares
+ * case-insensitively with normalized separators. Resolution-first closes the
+ * spelling holes of the raw-string end-anchor: the CLI loads `foo/./bar`,
+ * `foo//bar` and `foo/x/../bar` as the same file as `foo/bar` (probed on the
+ * pinned CLI), so a raw-textual miss would silently delegate the real staging
+ * config to the legacy double-staging path — the overlay injection ahead of
+ * the caller's `--config` that makes its null overrides delete the runtime's
+ * resource mappings. With resolution-first every OS-equivalent spelling of
+ * the staging config engages the gate; a spec that resolves elsewhere is
+ * refused by the canonical-path check; the only fail-open shape left is a
+ * spec whose resolved path does not end-anchor the suffix at all, i.e. a
+ * genuinely different file that is not the staging config. An invocation on
+ * any other subcommand that carries a suffix-matching config is refused,
+ * never delegated to the legacy path. The verification throws rather than
+ * returning false: refusing is the only safe answer when the staging cannot
+ * be confirmed.
+ *
+ * @param {string[]} args Full argument list passed to tauri.
+ * @param {{tauriRoot?: string, verify?: Function}} [options] Root and
+ *   verification seam; tests inject a stub, production uses the real check.
+ * @returns {boolean} Whether the validated-staging skip path applies.
+ * @throws {Error} A suffix-matching config whose staging is not valid, whose
+ *   bundle targets are not exactly nsis, whose subcommand is not `bundle`,
+ *   or whose --config points elsewhere.
+ */
+function usesValidatedNsisStaging(args, options = {}) {
+  const tauriRoot = options.tauriRoot ?? TAURI_ROOT;
+  const verify = options.verify ?? (() => assertValidatedNsisStaging({ tauriRoot }));
+
+  const canonical = path.join(
+    tauriRoot,
+    "target",
+    "release",
+    "nsis-stage",
+    "tauri.nsis-stage.conf.json",
+  );
+  const resolvedSpecs = configSpecs(args).map((spec) => [
+    spec,
+    path.resolve(path.dirname(tauriRoot), spec.replaceAll("\\", "/")),
+  ]);
+  const matches = resolvedSpecs.filter(([, resolved]) =>
+    `/${resolved.replaceAll("\\", "/")}`.toLowerCase().endsWith(NSIS_STAGING_CONFIG_SUFFIX));
+  if (matches.length === 0) return false;
+
+  for (const [spec, resolved] of matches) {
+    if (!samePath(resolved, canonical)) {
+      throw new Error(
+        `Refusing to skip Windows runtime staging: --config ${spec} is not the`
+        + ` NSIS staging config ${canonical}.`,
+      );
+    }
+  }
+  // The staging config only serves the NSIS installer, and only through
+  // `tauri bundle`: on any other subcommand the legacy path re-runs staging
+  // and injects the runtime overlay ahead of the caller's --config, so the
+  // staging config's null overrides would then delete the runtime's resource
+  // mappings from the merged config and package installers without the
+  // runtime. Refuse rather than fall back.
+  const commandIndex = tauriCommandIndex(args);
+  if (commandIndex < 0 || args[commandIndex] !== "bundle") {
+    throw new Error(
+      `Refusing to skip Windows runtime staging: the NSIS staging config`
+      + ` serves only the \`tauri bundle\` flow (subcommand:`
+      + ` ${commandIndex >= 0 ? args[commandIndex] : "none"}). Run`
+      + " `npm run bundle:nsis` with the staging config, or the regular build"
+      + " flow without it.",
+    );
+  }
+  // The staging config's resource mappings are nulled and the runtime overlay
+  // is skipped, so any other resolved bundle target would package silently
+  // without the runtime. Refuse rather than fall back — the legacy path would
+  // re-stage the runtime the NSIS hook already owns.
+  const resolvedTargets = windowsBundleTargets(args);
+  if (resolvedTargets.length !== 1 || resolvedTargets[0] !== "nsis") {
+    throw new Error(
+      `Refusing to skip Windows runtime staging: the validated NSIS staging`
+      + ` serves only the nsis bundle (resolved targets: ${resolvedTargets.join(", ")}).`
+      + " Run the regular build flow without the staging config for any other"
+      + " bundle target.",
+    );
+  }
+  verify();
+  return true;
 }
 
 /**
@@ -309,7 +680,7 @@ function windowsBundleTargets(args) {
  * least one was present.
  *
  * `none` is a value owned by this wrapper, not by the Tauri CLI: the pinned
- * @tauri-apps/cli 2.12.4 rejects it at arg-parse time ("error: invalid value
+ * @tauri-apps/cli 2.12.6 rejects it at arg-parse time ("error: invalid value
  * 'none'" — its `--bundles` possible values on Linux are deb/rpm/appimage),
  * and tauri-bundler could not bundle it anyway (`binary_arch()` has no
  * LoongArch variant and panics on the loongarch64 triple). It means "run the
@@ -321,10 +692,10 @@ function windowsBundleTargets(args) {
  * `true`"), which `prepareTauriArgs` injects in its place.
  *
  * Accepted spellings mirror `windowsBundleTargets` (`--bundles none`,
- * `-b none`, plus the `=` forms). A `none` mixed with real bundle types
- * (`--bundles none,deb`) is deliberately NOT absorbed: it stays in the args
- * and fails at the CLI's value validation, exactly like any other unknown
- * bundle type, instead of silently degrading to no-bundle.
+ * `-b none`, the `=` forms, and the attached-short `-bnone`). A `none` mixed
+ * with real bundle types (`--bundles none,deb`) is deliberately NOT absorbed:
+ * it stays in the args and fails at the CLI's value validation, exactly like
+ * any other unknown bundle type, instead of silently degrading to no-bundle.
  *
  * @param {string[]} args Full argument list passed to tauri.
  * @returns {{args: string[], noBundle: boolean}} The args without the
@@ -344,6 +715,11 @@ function extractBundlesNone(args) {
     } else if (
       argument === "--bundles=none"
       || argument === "-b=none"
+      // Attached-short value, same spelling `windowsBundleTargets` reads:
+      // only the exact lowercase `none` is the wrapper-owned request; any
+      // other attached value (including case variants) fails upstream's
+      // value validation.
+      || (argument.startsWith("-b") && argument.length > 2 && argument.slice(2) === "none")
     ) {
       none = true;
     } else {
@@ -381,8 +757,8 @@ function bundlesNoneConflictError() {
 }
 
 /**
- * Bundle-type words the pinned @tauri-apps/cli 2.12.4 accepts for `--bundles`:
- * the `PackageType::short_name()` values of tauri-bundler 2.10.4, exposed as
+ * Bundle-type words the pinned @tauri-apps/cli 2.12.6 accepts for `--bundles`:
+ * the `PackageType::short_name()` values of tauri-bundler 2.10.6, exposed as
  * the CLI's BundleFormat value enum (verified against the CLI source; the
  * --help listing filters them by host platform and hides `updater`, but the
  * value parser accepts the full set on every host). The wrapper needs the
@@ -439,7 +815,15 @@ function bundlesNonePlan(args) {
           argument === "--bundles"
           || argument === "-b"
           || argument.startsWith("--bundles=")
-          || argument.startsWith("-b="));
+          || argument.startsWith("-b=")
+          // clap-legal attached-short value (`-bmsi`, `-bnsis,deb`): the
+          // same spelling family `extractBundlesNone` reads for `-bnone`.
+          // Left unscanned it would sit next to the injected `--no-bundle`,
+          // where the CLI silently lets --no-bundle win — so scan the value
+          // for a real bundle type like the other spellings. Case variants
+          // (`-bNone`) stay behind: upstream rejects them at arg-parse.
+          || (argument.startsWith("-b") && argument.length > 2
+            && argument.slice(2).split(",").some((value) => CLI_BUNDLE_TYPES.has(value))));
         if (conflicting) throw bundlesNoneConflictError();
         // The space-separated continuation of the absorbed spelling, same
         // conflict: `--bundles none deb` is one multi-value option upstream,
@@ -461,6 +845,16 @@ function bundlesNonePlan(args) {
             (args[index] === "--bundles=none" || args[index] === "-b=none")
             && CLI_BUNDLE_TYPES.has(args[index + 1])
           ) {
+            throw bundlesNoneConflictError();
+          }
+          if (
+            args[index] === "-bnone"
+            && CLI_BUNDLE_TYPES.has(args[index + 1])
+          ) {
+            // Attached-short spelling of the absorbed request, same
+            // continuation conflict: `-bnone deb` upstream is `-b none deb`
+            // — one multi-value option — and the absorbed `none` would leave
+            // `deb` as a bare runner positional.
             throw bundlesNoneConflictError();
           }
         }
@@ -748,6 +1142,8 @@ function prepareTauriArgs(
     architecture = process.arch,
     stageRuntime = stageWindowsRuntime,
     additionalConfigs = [],
+    tauriRoot = TAURI_ROOT,
+    verifyValidatedNsisStaging,
     // Normally both skip switches arrive as parameters: `main()` reads the
     // environment once and the gate, the preparation steps and the overlay
     // removal here all use that one result. Reading the variables again here
@@ -822,7 +1218,18 @@ function prepareTauriArgs(
         : architectureConfig,
     );
   }
-  const stagedRuntime = stageRuntime({ platform });
+  // The validated-staging path skips both the runtime re-staging and the
+  // runtime resource overlay: the NSIS installer hook owns the pre-signed
+  // binaries, and injecting the original mappings again would make Tauri
+  // enumerate and verify them. The detector re-verifies the staging on disk
+  // and refuses when it cannot confirm it, so a direct build.js invocation
+  // cannot reach this skip without a valid staging.
+  const stagedRuntime = usesValidatedNsisStaging(prepared, {
+    tauriRoot,
+    verify: verifyValidatedNsisStaging,
+  })
+    ? null
+    : stageRuntime({ platform });
   const runtimeConfig =
     typeof stagedRuntime === "string" ? stagedRuntime : stagedRuntime?.configPath;
   if (runtimeConfig) automaticConfigs.push(runtimeConfig);
@@ -835,7 +1242,7 @@ function prepareTauriArgs(
   // --no-bundle there) and for a contradictory second spelling, and `dev`
   // falls through on purpose (it never bundles, so stripping IS the
   // requested semantics). Translate the absorbed `--bundles none` request
-  // into the flag the pinned @tauri-apps/cli 2.12.4 actually accepts
+  // into the flag the pinned @tauri-apps/cli 2.12.6 actually accepts
   // (verified against `tauri build --help`: `--no-bundle`, "Skip the
   // bundling step even if `bundle > active` is `true`"). The compiled
   // binary stays at the cargo target dir (`target/<triple>/release/`) for
@@ -995,7 +1402,10 @@ async function main() {
   const validateOnly = args[0] === "--validate-only";
   if (validateOnly) args.shift();
 
-  if (validateOnly) return;
+  // Smoke-exit for contract tests: validates nothing, runs no gate. The
+  // on-disk staging verification lives in `assertValidatedNsisStaging`, and
+  // `-ValidateOnly` on stage-resources.ps1 is the hooks authority.
+  if (validateOnly) return 0;
 
   const isDev = args.includes("dev");
   const hasTauriBuildCommand = tauriCommandIndex(args) >= 0;
@@ -1025,15 +1435,23 @@ async function main() {
   if (process.platform === "win32" && (hasTauriBuildCommand || isDev)) {
     await ensureWindowsRustToolchain();
   }
+  // The detector runs on every subcommand and platform: the door refusal is
+  // the documented contract, and a suffix-matching staging config must never
+  // silently degrade to the legacy path (its null overrides would delete the
+  // runtime's resource mappings from any merge that carries them). Its true
+  // result only steers the Windows build doors below.
   // Windows 的 fastembed 使用动态 ONNX Runtime。正式包 staging 完整运行时并通过
   // resource overlay 携带 DLL；dev 只校验并展开 ONNX 组件，避免为 UI 开发准备无关工具。
-  const windowsRuntime =
-    hasTauriBuildCommand && process.platform === "win32"
-      ? stageWindowsRuntime()
-      : null;
-  const windowsDevRuntime =
-    isDev && process.platform === "win32" ? stageWindowsOnnxRuntime() : null;
-  if (windowsRuntime && hasTauriBuildCommand) {
+  const validatedNsisStaging = usesValidatedNsisStaging(args);
+  const windowsRuntime = hasTauriBuildCommand && process.platform === "win32"
+    ? (validatedNsisStaging
+        ? describeWindowsRuntime()
+        : stageWindowsRuntime())
+    : null;
+  const windowsDevRuntime = isDev && process.platform === "win32"
+    ? stageWindowsOnnxRuntime()
+    : null;
+  if (windowsRuntime) {
     stageWindowsInstaller({
       bundleTargets: windowsBundleTargets(args),
       runtime: windowsRuntime,
@@ -1130,30 +1548,29 @@ async function main() {
     tauriRuntimeEnvironment(windowsRuntime || windowsDevRuntime),
   );
   prepareWindowsRustcStackWrapper({ environment: tauriEnvironment });
-  process.exitCode = await runTauri(preparedArgs, { environment: tauriEnvironment });
+  return runTauri(preparedArgs, { environment: tauriEnvironment });
 }
 
 if (require.main === module) {
-  void runBuild();
-}
-
-async function runBuild() {
-  try {
-    await main();
-  } catch (error) {
+  main().then((exitCode) => {
+    process.exitCode = exitCode;
+  // eslint-disable-next-line unicorn/prefer-top-level-await -- this CommonJS script runs directly (package.json has no type:module), so top-level await is unavailable; then/catch carry the exit code and the error fallback.
+  }).catch((error) => {
     console.error(`[build] ${error.message}`);
     process.exitCode = 1;
-  }
+  });
 }
 
 module.exports = {
   // Exported for tests: the tables that must change together when adding an
   // architecture are checked by assertions derived from this one.
   TARGET_MACHINE_ARCHITECTURES,
+  TAURI_VALUE_FLAGS,
+  assertValidatedNsisStaging,
   architectureConfigWithoutAsr,
   configWithoutResources,
-  configSpecs,
   configureIsolatedWindowsRustToolchain,
+  configSpecs,
   crossBuildViolations,
   bundlesNonePlan,
   extractBundlesNone,
@@ -1163,14 +1580,13 @@ module.exports = {
   ensureWindowsRustToolchain,
   formatElapsed,
   main,
-  pinnedRustToolchainChannel,
   prepareChromeDevtoolsMcp,
   prepareChromeDevtoolsMcpForPlatform,
   prepareCodexBridge,
   prepareKnowledgeHost,
   prepareLinuxAsrRuntime,
-  prepareWindowsCodexBridge,
   prepareWindowsRustcStackWrapper,
+  prepareWindowsCodexBridge,
   stageWindowsInstaller,
   stageWindowsOnnxRuntime,
   stageWindowsRuntime,
@@ -1179,7 +1595,9 @@ module.exports = {
   supportsChromeDevtoolsMcp,
   targetTriple,
   tauriRuntimeEnvironment,
+  pinnedRustToolchainChannel,
   tauriCommandIndex,
+  usesValidatedNsisStaging,
   windowsBundleTargets,
   windowsRustHostTriple,
 };

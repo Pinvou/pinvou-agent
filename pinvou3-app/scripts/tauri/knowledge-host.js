@@ -72,7 +72,10 @@ function developmentHelperSource(source) {
   if (occurrences !== 1) {
     throw new Error('共享知识库 helper 缺少唯一的开发资源标记');
   }
-  return source.replace(DEVELOPMENT_MARKER, 'DEVELOPMENT_RESOURCE=1');
+  // Function replacer: the returned string is inserted verbatim, so a
+  // `$`-sequence can never be interpreted as a replacement pattern even if
+  // the literal changes later.
+  return source.replace(DEVELOPMENT_MARKER, () => 'DEVELOPMENT_RESOURCE=1');
 }
 
 function knowledgeHostDevelopmentConfigSpec() {
