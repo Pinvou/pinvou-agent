@@ -11,6 +11,7 @@ import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
 
 import { sceneTitleSource, splitScenePayload, stripSceneProvenanceMark } from '../src/features/chat/scene-payload.js';
+import { markSceneComposerBody } from '../src/shared/scene-attachment-prompt-copy.js';
 import {
   SUFFIX_SCENE_ROUTES,
   createDataVisualizationMessageMeta,
@@ -112,6 +113,37 @@ const sceneSends = [
   ['视觉海报', createVisualPosterMessageMeta('做一张发布会海报'), '做一张发布会海报'],
   ['个人工作台', createPersonalWorkbenchMessageMeta('运动'), '运动'],
 ];
+
+// 桥侧发送把 scheduled-task 引导文案拼在场景包装之外（chat.js / web bridge:
+// guide + "\n\n" + payload）——重放载荷的 composer 标记因此落在载荷中段，
+// 头部 startsWith 剥离曾把机器标记漏进气泡与题名（round-10 审 M-10）。
+const guidePrefix = '请补全下面任务所需的信息：';
+const guideMarkedPayload = createDocumentWritingMessageMeta('写一份通知')
+  .pinvouPayloadText.replace('写一份通知', markSceneComposerBody('写一份通知', '(附件)'));
+const guidePromptPayload = createDocumentWritingMessageMeta('写一份通知')
+  .pinvouPayloadText.replace('写一份通知', markSceneComposerBody('', '(附件)'));
+
+for (const runtime of ['tauri', 'web']) {
+  test(`${runtime}: a guide-prefixed scene send keeps the machine mark out of the bubble`, () => {
+    const h = loadAdmission(runtime, { publisher: true });
+    assert.equal(h.admit(`${guidePrefix}\n\n${guideMarkedPayload}`), true, 'the admission is accepted');
+    const bubble = h.lastBubble();
+    assert.ok(bubble && bubble.text.includes('写一份通知'), 'the user words survive: ' + JSON.stringify(bubble && bubble.text));
+    assert.ok(
+      bubble && !bubble.text.includes('⟦pinvu:'),
+      `the machine mark must not reach the bubble: ${JSON.stringify(bubble && bubble.text)}`,
+    );
+  });
+}
+
+test('sceneTitleSource strips a mid-text composer mark and keeps the prompt classification', () => {
+  const composer = sceneTitleSource(`${guidePrefix}\n\n${guideMarkedPayload}`);
+  assert.ok(composer, 'the marked payload still classifies as a composer scene');
+  assert.ok(!composer.text.includes('⟦pinvu:'), `title must not carry the mark: ${JSON.stringify(composer.text)}`);
+  assert.ok(composer.text.includes('写一份通知'), 'the composer words survive');
+  const prompt = sceneTitleSource(`${guidePrefix}\n\n${guidePromptPayload}`);
+  assert.ok(prompt && prompt.text === '', 'the auto-attachment-prompt leg stays empty-body even mid-text');
+});
 
 for (const runtime of ['tauri', 'web']) {
   test(`${runtime}: a scene payload admitted from another device renders as the user's own words`, () => {
