@@ -333,6 +333,7 @@ def validate_range(base: str, head: str) -> list[str]:
     # `shallow` was probed at the top of validate_range (single rev-parse).
 
     records = _batch_records(commit_log)
+    commit_ids = None
     if records is not None:
         # The round-8 shape gate stops prose-tail fabrications whose lead is
         # not an object id, but a message embedding `\x1e <40-hex> \0 \0
@@ -343,14 +344,21 @@ def validate_range(base: str, head: str) -> list[str]:
         # byte can corrupt: it must equal the message-free commit list for
         # this revision, in order, or the whole stream goes to the
         # structural reader.
-        if [record[0] for record in records] != _commit_ids(revision, cutoff_known):
+        commit_ids = _commit_ids(revision, cutoff_known)
+        if [record[0] for record in records] != commit_ids:
             records = None
     if records is None:
         # A message embedding the \x1e separator corrupts the batched
         # framing; re-read structurally (fail-closed both ways — the
         # fallback validates the same commits and surfaces the real
-        # message fault instead of a parse RuntimeError).
-        records = _records_per_commit(revision, cutoff_known)
+        # message fault instead of a parse RuntimeError). The lead check
+        # already fetched the message-free commit list when the records
+        # were well-shaped — hand it over instead of spawning a second
+        # id-list probe on the adversarial path (round-10 review: the
+        # commits parameter existed but no caller passed it, so the
+        # round-9 message's "reuses the fetched list" was not true at
+        # the call site).
+        records = _records_per_commit(revision, cutoff_known, commits=commit_ids)
 
     for commit, parents, author_name, author_email, raw in records:
         if len(parents.split()) > 1:
