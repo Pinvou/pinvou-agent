@@ -274,12 +274,12 @@ pub const CODEX_ACP_VERSION: &str = "1.1.5";
 const CODEX_ACP_PACKAGE: &str = "@agentclientprotocol/codex-acp";
 /// Bundled codex-acp adapter pin. Kept separate from the legacy managed
 /// runtime directory schema above so session diagnostics report the truth.
-const CODEX_ACP_ADAPTER_VERSION: &str = "2.2.2";
+const CODEX_ACP_ADAPTER_VERSION: &str = "2.13.0";
 /// Bundled `claude-agent-acp` version. It must match the pin in
 /// `scripts/codex-bridge-runtime/package.json` and its lockfile because this
 /// value is written to session `acp-state.json` as the declared adapter version.
 /// `forkguard_declared_adapter_versions_match_the_bridge_pin` pins the invariant.
-pub const CLAUDE_ACP_VERSION: &str = "0.95.0";
+pub const CLAUDE_ACP_VERSION: &str = "0.116.0";
 const CLAUDE_ACP_PACKAGE: &str = "@agentclientprotocol/claude-agent-acp";
 const KIMI_ACP_PACKAGE: &str = "kimi acp";
 /// Single source of the persisted ACP session-model string
