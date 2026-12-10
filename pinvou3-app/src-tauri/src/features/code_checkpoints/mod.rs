@@ -1706,8 +1706,8 @@ pub fn restore_checkpoint(
         .join(RESTORE_KEEP_DIR)
         .join(&undo.id);
     ensure_private_dir(&keep_dir).context("创建恢复暂存目录失败（回退已中止，工作区未动）")?;
-    let staged_secrets = stage_rescue_candidates(&repo, &execution_root, &keep_dir).map_err(
-        |error| {
+    let staged_secrets =
+        stage_rescue_candidates(&repo, &execution_root, &keep_dir).map_err(|error| {
             // 暂存中途失败：已落账本的明文副本此刻全是冗余（原件都还活着），
             // 与 checkout 失败分支同向清理；清不掉就把目录位置写进错误
             // （round-10 审：此前静默滞留到 600s reaper）。
@@ -1720,8 +1720,7 @@ pub fn restore_checkpoint(
                     "清理失败，明文副本滞留"
                 }
             ))
-        },
-    )?;
+        })?;
     if let Err(checkout_error) = git_ok(&repo, &execution_root, &["checkout-index", "-f", "-a"]) {
         // 原件仍在（clean 未执行），暂存副本是冗余明文：先尝试清理账本里的
         // 副本；清不掉就把目录位置写进错误——绝不让明文副本无披露地滞留
@@ -1879,7 +1878,9 @@ fn stage_rescue_candidates(
             return Ok(());
         }
         let Ok(path) = std::str::from_utf8(record) else {
-            bail!("待保留的敏感文件路径含非 UTF-8 字节；回退已在改写工作区前中止，原文件不会被波及");
+            bail!(
+                "待保留的敏感文件路径含非 UTF-8 字节；回退已在改写工作区前中止，原文件不会被波及"
+            );
         };
         let absolute = execution_root.join(path);
         // 符号链接不暂存：fs::copy 会跟随链接，把目标（工作区外的任意文件）
@@ -1937,8 +1938,7 @@ fn stage_rescue_candidates(
         let mut source = fs::File::open(&absolute).context("打开待保留的敏感文件失败")?;
         let mut destination_file = crate::platform::filesystem::create_secret_file(&destination)
             .context("创建待保留的敏感文件副本失败")?;
-        std::io::copy(&mut source, &mut destination_file)
-            .context("暂存待保留的敏感文件失败")?;
+        std::io::copy(&mut source, &mut destination_file).context("暂存待保留的敏感文件失败")?;
         staged.push(entry.clone());
     }
     Ok(staged)
@@ -2996,16 +2996,26 @@ mod tests {
         let exec = TestDir::new("nonutf8-exec");
         exec.write("ok.txt", "v1\n");
         exec.write(".gitignore", "!*.pem\n");
-        let secret_name =
-            std::path::PathBuf::from(std::ffi::OsStr::from_bytes(b"na\xffve.pem"));
+        let secret_name = std::path::PathBuf::from(std::ffi::OsStr::from_bytes(b"na\xffve.pem"));
         std::fs::write(exec.path().join(&secret_name), b"TOKEN=before\n").unwrap();
-        let first =
-            create_checkpoint(ledger.path(), exec.path(), Some(1), CheckpointKind::Turn, "t1")
-                .unwrap();
+        let first = create_checkpoint(
+            ledger.path(),
+            exec.path(),
+            Some(1),
+            CheckpointKind::Turn,
+            "t1",
+        )
+        .unwrap();
         exec.write("ok.txt", "v2\n");
         std::fs::write(exec.path().join(&secret_name), b"TOKEN=after\n").unwrap();
-        create_checkpoint(ledger.path(), exec.path(), Some(2), CheckpointKind::Turn, "t2")
-            .unwrap();
+        create_checkpoint(
+            ledger.path(),
+            exec.path(),
+            Some(2),
+            CheckpointKind::Turn,
+            "t2",
+        )
+        .unwrap();
 
         let error = restore_checkpoint(ledger.path(), exec.path(), &first.id).unwrap_err();
         let rendered = format!("{error:#}");
@@ -3022,8 +3032,7 @@ mod tests {
         // 敏感文件原件完好。
         let after = std::fs::read(exec.path().join(&secret_name)).unwrap();
         assert_eq!(
-            after,
-            b"TOKEN=after\n",
+            after, b"TOKEN=after\n",
             "非 UTF-8 敏感文件必须在改写前中止的回退中原样存活"
         );
     }
@@ -3043,9 +3052,14 @@ mod tests {
         exec.write("ok.txt", "v1\n");
         exec.write(".gitignore", "!.env\n");
         exec.write(".env", "TOKEN=before\n");
-        let first =
-            create_checkpoint(ledger.path(), exec.path(), Some(1), CheckpointKind::Turn, "t1")
-                .unwrap();
+        let first = create_checkpoint(
+            ledger.path(),
+            exec.path(),
+            Some(1),
+            CheckpointKind::Turn,
+            "t1",
+        )
+        .unwrap();
         exec.write("ok.txt", "v2\n");
         exec.write(".env", "TOKEN=after\n");
         // 显式钉 0644：umask 变体下 TestDir 默认写入可能是 0600/0660，
@@ -3055,8 +3069,14 @@ mod tests {
             std::fs::Permissions::from_mode(0o644),
         )
         .unwrap();
-        create_checkpoint(ledger.path(), exec.path(), Some(2), CheckpointKind::Turn, "t2")
-            .unwrap();
+        create_checkpoint(
+            ledger.path(),
+            exec.path(),
+            Some(2),
+            CheckpointKind::Turn,
+            "t2",
+        )
+        .unwrap();
 
         let outcome = restore_checkpoint(ledger.path(), exec.path(), &first.id).unwrap();
         assert_eq!(outcome.preserved_secrets, vec![".env".to_string()]);
@@ -3800,8 +3820,7 @@ mod tests {
         let repo = repo_dir(ledger.path());
         let keep = TestDir::new("rescue-batch-keep");
         let staged = stage_rescue_candidates(&repo, exec.path(), keep.path()).unwrap();
-        let staged_paths: Vec<&str> =
-            staged.iter().map(|entry| entry.relative.as_str()).collect();
+        let staged_paths: Vec<&str> = staged.iter().map(|entry| entry.relative.as_str()).collect();
         assert_eq!(staged_paths, vec![".env"], "ignored 候选不得进入暂存清单");
         assert!(keep.path().join(".env").is_file(), "未忽略候选应已落盘");
         assert!(
