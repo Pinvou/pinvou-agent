@@ -897,7 +897,7 @@ fn code_session_owner_alive(agents: &SessionAgentStore, session_id: &str) -> boo
         store::OwnerRecordState::ProbeError(kind) => {
             eprintln!(
                 "[pinvou3-app] code session owner probe failed for session {}, treating it as live (io kind: {kind})",
-                session_log_fingerprint(session_id)
+                session_log_fingerprint(&session_id)
             );
             true
         }
@@ -1003,7 +1003,8 @@ fn restore_code_native_sessions_from_sidecars(
             if store::remove_code_session_sidecar(agents.path(), &session_id) {
                 summary.cleaned += 1;
                 eprintln!(
-                    "[pinvou3-app] removed leftover native code session sidecar for ACP session {session_id}"
+                    "[pinvou3-app] removed leftover native code session sidecar for ACP session {}",
+                    session_log_fingerprint(&session_id)
                 );
             }
             continue;
@@ -1023,7 +1024,8 @@ fn restore_code_native_sessions_from_sidecars(
             if store::remove_code_session_sidecar(agents.path(), &session_id) {
                 summary.cleaned_ghost_sidecars += 1;
                 eprintln!(
-                    "[pinvou3-app] removed ghost native code session sidecar for deleted session {session_id}"
+                    "[pinvou3-app] removed ghost native code session sidecar for deleted session {}",
+                    session_log_fingerprint(&session_id)
                 );
             }
             continue;
@@ -1038,11 +1040,15 @@ fn restore_code_native_sessions_from_sidecars(
         match agents.restore_missing_code_session_record(&session_id) {
             Ok(true) => {
                 summary.restored += 1;
-                eprintln!("[pinvou3-app] recovered native code session index for {session_id}");
+                eprintln!(
+                    "[pinvou3-app] recovered native code session index for {}",
+                    session_log_fingerprint(&session_id)
+                );
             }
             Ok(false) => {}
             Err(error) => eprintln!(
-                "[pinvou3-app] native code session {session_id} remains degraded: {error:#}"
+                "[pinvou3-app] native code session {} remains degraded: {error:#}",
+                session_log_fingerprint(&session_id)
             ),
         }
     }

@@ -255,6 +255,9 @@ const ToolOutput = ({ item, t }) => {
               // eslint-disable-next-line unicorn/prefer-number-coercion -- market fields may carry unit suffixes; keep the permissive parseFloat like the price field below
               if (k.includes(keyword)) return Number.parseFloat(obj[k]);
             }
+            // undefined（不是 null/0）：StockQuoteCard 的涨跌渲染对缺失值
+            // 按「无数据」处理——null 会在 null.toFixed 上崩、0 会被 >= 0
+            // 当成零涨幅；消费方依赖 undefined 回退语义。
             return undefined; // eslint-disable-line unicorn/no-useless-undefined -- the consumer depends on undefined fallback semantics
           };
           const mapped = {

@@ -1061,12 +1061,20 @@ export default function PetWindow({
           activityHeight: activityHeightRef.current,
           persist: pending.persist,
         });
-        if (drag.pendingScale == null && resizeRef.current === drag && actual > 0) {
+        // 终态也采纳最后一次已确认的原生 scale：pointercancel 作废排队值后
+        // DOM 停在乐观值、原生停在最后一次完成的 IPC——采纳让它回同步，否则
+        // 视觉偏差持续到下一次拖拽的首个 IPC 才自愈（round-10 审，仅视觉）。
+        if (
+          drag.pendingScale == null &&
+          (resizeRef.current === drag || drag.ended) &&
+          actual > 0
+        ) {
           scaleRef.current = actual;
           setScale(actual);
         }
-      } catch {
+      } catch (error) {
         drag.pendingScale = null;
+        console.error('[pet resize] set_pet_scale failed', error);
         break;
       }
     }

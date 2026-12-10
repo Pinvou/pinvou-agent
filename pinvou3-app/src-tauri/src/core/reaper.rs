@@ -123,7 +123,7 @@ pub(crate) fn start_idle_reaper<P, F, Fut>(
             let round =
                 tauri::async_runtime::spawn(async move { round_reap_round(round_pool).await });
             if let Err(error) = round.await {
-                eprintln!("[{log_label}] 空闲巡检单轮失败（已隔离，下轮继续）: {error}");
+                log::warn!("[{log_label}] 空闲巡检单轮失败（已隔离，下轮继续）: {error}");
             }
         }
     });
