@@ -346,14 +346,23 @@ function shortGroupValue(args, index, flagChar) {
   for (const ch of token.slice(2, at)) {
     if (SHORT_VALUE_CHARS.has(ch)) return null;
   }
-  let value = token.slice(at + 1);
-  if (value.startsWith("=")) value = value.slice(1);
-  if (value.length === 0) {
+  const rest = token.slice(at + 1);
+  if (rest.startsWith("=")) {
+    // `-dc=x` applies x exactly like `--config x` (the `=` is stripped).
+    // `-dc=` alone is an explicitly EMPTY value: the CLI fails it at
+    // value/config read and never applies the next token (probed on the
+    // pinned CLI: `bundle -dc= x` dies on the empty config value), so
+    // return the empty value for the caller to refuse WITHOUT consuming
+    // the next token — consuming it would make the gate verify a config
+    // the CLI never loads.
+    return { value: rest.slice(1), consumesNext: false };
+  }
+  if (rest.length === 0) {
     // `-dc` with the value in the next token — clap takes it from there; a
     // missing next token is the CLI's "a value is required" error.
     return { value: args[index + 1] ?? "", consumesNext: true };
   }
-  return { value, consumesNext: false };
+  return { value: rest, consumesNext: false };
 }
 
 function configSpecs(args) {
@@ -374,8 +383,9 @@ function configSpecs(args) {
     } else if (args[index].startsWith("-c=")) {
       // clap strips the `=` from an attached short value, so `-c=x` applies
       // config x exactly like `--config x` (probed on the pinned CLI: the
-      // value reaches the config reader). An empty one is the CLI's
-      // "a value is required" arg-parse error.
+      // value reaches the config reader). An empty one fails the CLI's
+      // config read ("invalid value '' for '--config <CONFIG>'") — refuse
+      // here with the same verdict instead of pushing an invisible "" spec.
       const value = args[index].slice("-c=".length);
       if (!value) throw new Error("--config 缺少配置值");
       specs.push(value);
@@ -389,8 +399,9 @@ function configSpecs(args) {
       if (group) {
         // Combined-short group member (`-dc x`, `-dcx`, `-dc=x`): the CLI
         // applies the value exactly like `--config x`, so the gate must see
-        // it too. An empty value (`-dc=`) is the CLI's "a value is
-        // required" arg-parse error, same verdict as `-c=`.
+        // it too. An attached-empty value (`-dc=`) fails the CLI's config
+        // read like `-c=`, and must not consume the next token (the CLI
+        // never applies it).
         if (!group.value) throw new Error("--config 缺少配置值");
         specs.push(group.value);
         if (group.consumesNext) index += 1;
@@ -432,8 +443,9 @@ function windowsBundleTargets(args) {
         // upstream reads bundles=nsis exactly like `-b nsis` (probed), so
         // the target scan must see it or `-db nsis` would resolve to the
         // default [msi, nsis] and mislead both the exactly-nsis gate and
-        // the installer staging. An empty value (`-db=`) filters to
-        // nothing and hits the same refusal as `--bundles ,`.
+        // the installer staging. An attached-empty value (`-db=`) pushes
+        // "" — without the next token, which the CLI never applies — and
+        // filters to nothing, hitting the same refusal as `--bundles ,`.
         explicit.push(group.value);
         if (group.consumesNext) index += 1;
       }
@@ -680,12 +692,15 @@ function assertValidatedNsisStaging({ tauriRoot = TAURI_ROOT } = {}) {
  * staging config — a symlinked parent segment (`alias → src-tauri`, spelled
  * `-c alias/target/release/nsis-stage/…`, probed end-to-end) or the Win32
  * normalization classes (trailing dot/space, `::$DATA`, 8.3 short names).
- * Those are closed by a second pass: a spec whose basename resembles the
- * staging config's engages the gate when `fs.realpathSync` proves it names
- * the same file as the canonical config. An alias whose realpath differs —
- * a same-named copy at another path — keeps riding the legacy path by
- * design (the gate's contract is the staged file's identity; recorded
- * follow-up together with inline JSON). An invocation on any other
+ * Those are closed by identity: every existing spec also engages the gate
+ * when `fs.realpathSync` resolves it to the same file as the canonical
+ * config — differently-named symlinks and 8.3 filename aliases included
+ * (round-6: the identity check used to be pre-gated on exact basename
+ * resemblance, which silently excluded exactly those two classes). A spec
+ * that realpaths elsewhere — a copy under another name — or that does not
+ * exist keeps riding the legacy path by design (the gate's contract is the
+ * staged file's identity; recorded follow-up together with inline JSON).
+ * An invocation on any other
  * subcommand that carries a suffix-matching config is refused, never
  * delegated to the legacy path. The verification throws rather than
  * returning false: refusing is the only safe answer when the staging cannot
@@ -715,9 +730,10 @@ function usesValidatedNsisStaging(args, options = {}) {
     path.resolve(path.dirname(tauriRoot), spec.replaceAll("\\", "/")),
   ]);
   // Realpath identity for the alias spellings `path.resolve` cannot
-  // normalize (see the JSDoc). Resolved lazily: on a clean checkout the
-  // canonical config does not exist and no spec names it, so the common
-  // path never touches the filesystem.
+  // normalize (see the JSDoc). Cost is bounded by the config specs actually
+  // present: one realpath probe per spec plus one for the canonical path —
+  // zero on a config-less invocation, one failed probe on a clean checkout
+  // where the canonical config does not exist yet.
   const realpathOf = (resolved) => {
     try {
       return fs.realpathSync.native(resolved);
@@ -726,20 +742,21 @@ function usesValidatedNsisStaging(args, options = {}) {
     }
   };
   const canonicalRealPath = realpathOf(canonical);
-  const stagingBasename = path.basename(canonical).toLowerCase();
-  const resemblesStagingConfig = (resolved) => {
-    const base = resolved.replaceAll("\\", "/").split("/").pop()
-      .toLowerCase().split("::")[0].replace(/[.\s]+$/g, "");
-    return base === stagingBasename;
-  };
   const matches = resolvedSpecs.filter(([, resolved]) => {
     if (`/${resolved.replaceAll("\\", "/")}`.toLowerCase().endsWith(NSIS_STAGING_CONFIG_SUFFIX)) {
       return true;
     }
-    if (!resemblesStagingConfig(resolved)) return false;
-    // An alias spelling of some other file must not widen the gate: engage
-    // only when both paths resolve to the same file. A missing file stays
-    // false — the CLI cannot open it either, so the legacy path dies loudly.
+    // Identity, not name. Every existing spec engages the gate when it
+    // realpaths to the same file as the canonical config — differently
+    // named symlinks and the Win32 filename normalization classes (8.3
+    // aliases like `TAURIN~1.JSON`, `::$DATA`, trailing dots/spaces)
+    // included. Round-6: this identity pass used to be pre-gated on exact
+    // basename resemblance, which silently excluded a differently-named
+    // symlink and the 8.3 filename aliases from the gate — both rode the
+    // legacy path while the CLI opened the real staging config. A spec
+    // that realpaths elsewhere (a copy under another name) or that does
+    // not exist stays out: the CLI either opens a different file or none
+    // at all, so the legacy path is the correct verdict for both.
     const specRealPath = realpathOf(resolved);
     return specRealPath !== null && canonicalRealPath !== null
       && samePath(specRealPath, canonicalRealPath);
@@ -934,10 +951,13 @@ function bundlesNoneConflictError() {
  * Bundle-type words the pinned @tauri-apps/cli 2.12.6 accepts for `--bundles`:
  * the `PackageType::short_name()` values of tauri-bundler 2.10.6, exposed as
  * the CLI's BundleFormat value enum (verified against the CLI source; the
- * --help listing filters them by host platform and hides `updater`, but the
- * value parser accepts the full set on every host). The wrapper needs the
- * cross-platform set to recognize a space-separated continuation of an
- * absorbed `--bundles none` request (see `bundlesNonePlan`).
+ * --help listing filters them by host platform and hides `updater`). The
+ * value parser is platform-gated too (probed round-6: `-b dmg`/`-b all`
+ * fail arg-parse on Linux; only `updater` applies everywhere), so this
+ * set is deliberately a SUPERSET: its only use is the none-conflict scan
+ * below, where over-matching merely refuses argv the CLI rejects anyway,
+ * while under-matching would let a real type sit next to the injected
+ * `--no-bundle` and silently drop the bundle request.
  */
 const CLI_BUNDLE_TYPES = new Set([
   "app",
@@ -1045,11 +1065,11 @@ function bundlesNonePlan(args) {
           ) {
             // Attached-short or group spelling of the absorbed request,
             // same continuation conflict. Probed on the pinned CLI,
-            // upstream rejects `-bnone deb` outright at arg-parse
-            // ("unexpected argument 'deb' found" — an attached short takes
-            // exactly one value, so `deb` becomes a positional); the throw
-            // is belt-and-braces over-refusal kept for the group
-            // spellings, whose upstream verdict is the same rejection.
+            // upstream rejects `-bnone deb` outright at arg-parse — the
+            // `none` value fails validation first ("invalid value 'none'
+            // for '--bundles [<BUNDLES>...]'"), and the group spellings
+            // die the same way — so the throw is belt-and-braces
+            // over-refusal: the CLI never completes such an invocation.
             throw bundlesNoneConflictError();
           }
         }
@@ -1099,7 +1119,8 @@ const HOST_FALLBACK_TARGET_TRIPLES = new Set(["universal-apple-darwin"]);
 function targetTriple(args) {
   let triple = null;
   for (let i = 0; i < args.length; i += 1) {
-    if (args[i] === "--target") {
+    const argument = args[i];
+    if (argument === "--target" || argument === "-t") {
       // A missing value, or a next token that is another flag, is reported as
       // such; otherwise `--bundles` would be parsed as the machine segment and
       // the error would point at a non-existent architecture problem.
@@ -1112,10 +1133,28 @@ function targetTriple(args) {
       }
       triple = value;
       i += 1;
-    } else if (args[i].startsWith("--target=")) {
-      const value = args[i].slice("--target=".length);
+    } else if (argument.startsWith("--target=")) {
+      const value = argument.slice("--target=".length);
       if (!value) throw new Error("--target= must be followed by a target triple; the value is empty.");
       triple = value;
+    } else if (argument.startsWith("-t=")) {
+      // clap strips the `=` from an attached short value, so `-t=x` applies
+      // target x exactly like `--target x` (same spelling family `-c=`
+      // already reads).
+      const value = argument.slice("-t=".length);
+      if (!value) {
+        throw new Error(
+          "-t= must be followed by a target triple (a --target spelling);"
+            + " the value is empty.",
+        );
+      }
+      triple = value;
+    } else if (argument.startsWith("-t") && argument.length > 2) {
+      // clap-legal attached-short value, `-taarch64-...`: the pinned CLI
+      // applies it exactly like `--target` (probed round-6 — extraction
+      // used to read only the long forms, so `-t <triple>` cross builds
+      // silently picked the host architecture's overlays and sidecars).
+      triple = argument.slice(2);
     }
   }
   return triple;
@@ -1129,9 +1168,10 @@ function targetTriple(args) {
  * overlay, which references resources of the wrong architecture and misses
  * what the target overlay actually packages.
  *
- * Reuses the `--target` parsing of `targetTriple` (accepts `--target X` and
- * `--target=X`, last occurrence wins). Returns null without `--target`, so
- * callers fall back to `process.arch` and the native build is unchanged.
+ * Reuses the `--target` parsing of `targetTriple` (accepts `--target X`,
+ * `--target=X`, `-t X`, `-t=X` and the attached `-tX`, last occurrence
+ * wins). Returns null without a target, so callers fall back to
+ * `process.arch` and the native build is unchanged.
  *
  * An unknown machine segment (`riscv64gc-...`, `armv7-...`) must not return
  * null as well: the cross-build gate lets `!targetArch` through, so overlays,
