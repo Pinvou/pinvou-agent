@@ -489,7 +489,11 @@ fingerprints=(
   "APP|Pet gate requires a WebP image payload chunk       |pinvou3-app/scripts/validate-pet-assets.mjs|carries no VP8/VP8L image payload"
   "APP|Pet gate normalizes the catch-leg message paths    |pinvou3-app/scripts/validate-pet-assets.mjs|is invalid or missing: \${error.message.replaceAll"
   "APP|Report reads stamps as strict finite numbers       |pinvou3-app/scripts/engine-startup-report.mjs|typeof value === 'number' && Number.isFinite(value)"
-  "APP|Inset scan runs on the stripped copy               |pinvou3-app/scripts/audit-compat.mjs|const scan = stripCssCommentsAndStrings(code);"
+  "APP|Inset scan runs on the stripped copy               |pinvou3-app/scripts/audit-compat.mjs|while ((match = pattern.exec(scan)) !== null) {"
+  # Round-6 (2026-12-10): 3 anchors pin the new behavior lines.
+  "APP|Target short spellings feed the architecture gate |pinvou3-app/scripts/tauri/build.js|argument.startsWith(\"-t\") && argument.length > 2"
+  "APP|Attached-empty group values refuse without next    |pinvou3-app/scripts/tauri/build.js|return { value: rest.slice(1), consumesNext: false };"
+  "APP|Pet symlink refusals share one normalized message   |pinvou3-app/scripts/validate-pet-assets.mjs|function symlinkRefusal(filePath) {"
 )
 
 for fp in "${fingerprints[@]}"; do
