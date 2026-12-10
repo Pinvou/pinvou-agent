@@ -16,6 +16,17 @@ def _reject_json_constant(value):
     # 破坏下游严格 JSON 重读）。
     raise ValueError(f"non-finite JSON constant {value}")
 
+def _reject_nonfinite_float(text):
+    # 1e400 形状的合法 JSON 数字词法不触发 parse_constant（json 只对
+    # NaN/Infinity/-Infinity 字面量调用它），却解析成 inf 流入统计、再以
+    # 裸 Infinity 落进汇总输出（round-10 评审）。逐 float 词法拒绝非有限
+    # 值，让溢出行走与 NaN 同一条「不可读行」收口。
+    value = float(text)
+    if value != value or value == float("inf") or value == float("-inf"):
+        raise ValueError(f"non-finite JSON number {text}")
+    return value
+
+
 
 import sys
 from pathlib import Path
@@ -178,7 +189,8 @@ def read_jsonl_named(path):
         if not line.strip():
             continue
         try:
-            row = json.loads(line, parse_constant=_reject_json_constant)
+            row = json.loads(line, parse_constant=_reject_json_constant,
+                            parse_float=_reject_nonfinite_float)
         except ValueError as error:
             raise ValueError(f"{path}:{number}: unreadable line ({error})") from error
         try:

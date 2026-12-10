@@ -215,6 +215,17 @@ class ReceiptReadNamingTests(unittest.TestCase):
                 ValueError, r"results\.jsonl:2: unreadable line.*non-finite JSON constant NaN"):
                 adjudication.read_jsonl_named(path)
 
+    def test_overflow_numeral_row_is_an_unreadable_line(self):
+        # round-9 评审：1e400 不是运行器能产出的值——读取端按不可读行点名
+        # 文件与行号，而不是把 1e400 带进标注绑定与再输出。
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "results.jsonl"
+            good = '{"model_id": "m", "variant": "v", "repetition": 0, "scenario": "s", "turn": 0}'
+            path.write_text(good + '\n{"elapsed_secs": 1e400}\n', encoding="utf-8")
+            with self.assertRaisesRegex(
+                ValueError, r"results\.jsonl:2: unreadable line.*non-finite JSON number 1e400"):
+                adjudication.read_jsonl_named(path)
+
     def test_annotations_get_the_same_naming(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "annotations.jsonl"
