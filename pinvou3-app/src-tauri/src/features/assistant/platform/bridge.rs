@@ -2501,10 +2501,6 @@ impl Pinvou3Bridge {
             // enumerates the default shape; the real per-session keychain is
             // assigned in `build_engine_config_for_session_roots`.
             workspace_roots: _,
-            // Engine-owned tool-schema policy knob (fork #179): the host
-            // bridge pins it to `Relaxed` below (the independent host-side
-            // policy lane), so the engine default is not passed through.
-            tool_schema_policy: _,
         } = EngineConfig::default();
 
         // Hooks have two consumption paths: turn_loop runs ToolCallBefore
