@@ -516,6 +516,7 @@ export function resolveAcpSessionControls(info) {
     : [];
   const configIds = new Set(configOptions.map(option => String(option.id || '')));
   const modeOption = configOptions.find(option => option.id === 'mode');
+  const directModels = Array.isArray(info && info.models) ? info.models : [];
 
   return {
     configOptions,
@@ -526,7 +527,7 @@ export function resolveAcpSessionControls(info) {
     ),
     fallbackModels: configIds.has('model')
       ? []
-      : (Array.isArray(info && info.models) ? info.models : []),
+      : directModels,
     fallbackModes: configIds.has('mode')
       ? null
       : (info && info.modes || null),

@@ -1419,6 +1419,8 @@ function RemoteKnowledgeView({ t, localEmbedSupported }) {
   }
 
   const activeShares = ownerShares.filter(item => !item.stoppedAt && item.expiresAt > Date.now() / 1000); // eslint-disable-line react-hooks/purity -- expiry is computed relative to the current time; the list only renders while the panel is open
+  const ownerModelStatusInk = ownerModelStatus?.error ? 'text-[#d63a3a] dark:text-[#ff8a80]' : muted;
+  const hostModelStatusInk = isLocalHostOwner && !localEmbedReady ? muted : ownerModelStatusInk;
 
   return (
     <div
@@ -2146,7 +2148,7 @@ function RemoteKnowledgeView({ t, localEmbedSupported }) {
                             后端原始诊断——宿主面板的下载入口本就被能力门隐藏，
                             残留目录的加载失败只是同一事实的英文回声，不该用
                             诊断文本顶掉用户语言里的解释（其余场景诊断仍优先）。 */}
-                        <p className={`mt-1 text-[13px] leading-5 ${isLocalHostOwner && !localEmbedReady ? muted : (ownerModelStatus?.error ? 'text-[#d63a3a] dark:text-[#ff8a80]' : muted)}`}>{isLocalHostOwner && !localEmbedReady ? t.kbEmbedUnsupported : (ownerModelStatus?.error || (ownerModelStatus?.ready ? t.remoteKbModelReady : ownerModelStatus?.downloading ? t.remoteKbModelDownloading : t.remoteKbModelMissing))}</p>
+                        <p className={`mt-1 text-[13px] leading-5 ${hostModelStatusInk}`}>{isLocalHostOwner && !localEmbedReady ? t.kbEmbedUnsupported : (ownerModelStatus?.error || (ownerModelStatus?.ready ? t.remoteKbModelReady : ownerModelStatus?.downloading ? t.remoteKbModelDownloading : t.remoteKbModelMissing))}</p>
                       </div>
                       {/* 下载入口被 localEmbedReady 隐藏时（本机平台无本地嵌入，下载
                           在宿主侧也注定被拒），状态行改用平台不支持说明而不是让

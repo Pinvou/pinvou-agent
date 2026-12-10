@@ -43,7 +43,7 @@ const ComposerKbSelector = ({
       ? bs.mountedCollections
       : ((bs && bs.mountedCollection != null) ? [{ collectionId: bs.mountedCollection, enabled: true }] : []))
     : (mountedIdProp == null ? [] : [{ collectionId: mountedIdProp, enabled: true }]);
-  const remoteMountedSource = explicitMountState ? [] : ((bs && Array.isArray(bs.mountedRemoteCollections)) ? bs.mountedRemoteCollections : []);
+  const remoteMountedSource = explicitMountState || !(bs && Array.isArray(bs.mountedRemoteCollections)) ? [] : bs.mountedRemoteCollections;
   const mountedSource = [
     ...localMountedSource.map(entry => (typeof entry === 'object' ? { ...entry, source: 'local' } : { collectionId: entry, enabled: true, source: 'local' })),
     ...remoteMountedSource.map(entry => ({ ...entry, source: 'remote' })),

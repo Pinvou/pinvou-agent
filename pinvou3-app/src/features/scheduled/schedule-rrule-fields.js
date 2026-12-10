@@ -207,7 +207,7 @@ export function buildRrule(currentRrule, key, value) {
     const previousDays = normalizeScheduleDays(previousEditor.days);
     const presetDays = previousDays.join(',');
     const inheritedPreset = presetDays === 'MO,TU,WE,TH,FR' || presetDays === 'MO,TU,WE,TH,FR,SA,SU';
-    const weeklyDays = inheritedPreset ? [previousEditor.day || 'MO'] : (previousDays.length ? previousDays : [previousEditor.day || 'MO']);
+    const weeklyDays = inheritedPreset || !previousDays.length ? [previousEditor.day || 'MO'] : previousDays;
     return `FREQ=WEEKLY;BYDAY=${weeklyDays.join(',')};BYHOUR=${Number(hour || 0)};BYMINUTE=${Number(minute || 0)}`;
   }
   const days = editor.repeat === 'daily' ? 'MO,TU,WE,TH,FR,SA,SU'
