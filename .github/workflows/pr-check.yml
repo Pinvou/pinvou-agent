@@ -28,6 +28,8 @@ name: PR Check
 #   rust-lint: clippy-driver artifacts are not reusable by the test
 #   compilers). Warn-visible until the pinvou-cli [lints] table and the
 #   measured debt cleanup land; fails closed on compile errors either way.
+#   cargo-deny 仅在 cli 依赖或策略路径变化时追加（cli 图经 src-tauri path
+#   依赖是 app/knowledge 图的超集），共享 deny.toml 与 webpki 锁图守卫。
 # - rust-lint:Draft 只跑 fmt；Ready/Queue 跑 clippy；main push 无条件跑(刷新
 #   rust-lint-v2 存档)；cargo-deny 仅在依赖或策略路径变化时追加，三项均无
 #   continue-on-error。
@@ -165,7 +167,7 @@ jobs:
       - name: Node.js
         uses: actions/setup-node@v7
         with:
-          node-version: "24"
+          node-version: "26"
 
       - name: 版本与 CI 路由脚本测试
         run: >-
@@ -205,6 +207,7 @@ jobs:
       cli_rust: ${{ steps.filter.outputs.cli_rust }}
       knowledge_rust: ${{ steps.filter.outputs.knowledge_rust }}
       knowledge_dependencies: ${{ steps.filter.outputs.knowledge_dependencies }}
+      cli_dependencies: ${{ steps.filter.outputs.cli_dependencies }}
       release_contract: ${{ steps.filter.outputs.release_contract }}
       pet: ${{ steps.filter.outputs.pet }}
       frontend: ${{ steps.filter.outputs.frontend }}
@@ -378,6 +381,13 @@ jobs:
               - 'scripts/tests/test_webpki_roots_exception.py'
               - 'pinvou-knowledge/Cargo.toml'
               - 'pinvou-knowledge/Cargo.lock'
+              - 'pinvou3-app/src-tauri/deny.toml'
+              - '.github/workflows/pr-check.yml'
+            cli_dependencies:
+              - 'scripts/guard-webpki-roots-exception.py'
+              - 'scripts/tests/test_webpki_roots_exception.py'
+              - 'pinvou-cli/Cargo.toml'
+              - 'pinvou-cli/Cargo.lock'
               - 'pinvou3-app/src-tauri/deny.toml'
               - '.github/workflows/pr-check.yml'
             release_contract:
@@ -760,7 +770,7 @@ jobs:
 
       - uses: actions/setup-node@v7
         with:
-          node-version: "24"
+          node-version: "26"
           cache: npm
           cache-dependency-path: |
             pinvou3-app/package-lock.json
@@ -870,7 +880,7 @@ jobs:
 
       - uses: actions/setup-node@v7
         with:
-          node-version: "24"
+          node-version: "26"
           # No npm cache here: the install is seconds and setup-node would
           # still write a 107MB PR-scoped cache copy per run (invisible to
           # other PRs — pure quota weight). Same policy as release-contract-test.
@@ -898,7 +908,7 @@ jobs:
 
       - uses: actions/setup-node@v7
         with:
-          node-version: "24"
+          node-version: "26"
           # No npm cache here: a PR-scoped copy is never shared cross-PR, so
           # it is pure quota weight. Unlike relay-test this install is the
           # full pinvou3-app tree (~1 min, not seconds) — the quota win is
@@ -1213,7 +1223,7 @@ jobs:
 
       # pinvou-knowledge clippy hard gate lives in the knowledge-rust job: the
       # standalone workspace is compiled and linted there in a single shared
-      # cache instead of once more here (cargo shear below still covers both
+      # cache instead of once more here (cargo shear below covers all three
       # workspaces statically).
 
       # rustdoc hard gate: the module-level documentation map once accumulated 46
@@ -1242,11 +1252,12 @@ jobs:
         uses: taiki-e/install-action@v2
         with:
           tool: cargo-shear@1.14.0
-      - name: cargo shear (hard gate, both workspaces)
+      - name: cargo shear (hard gate, three workspaces)
         if: ${{ env.RUN_HEAVY_RUST_CHECKS == 'true' && needs.changes.outputs.rust_code == 'true' }}
         run: |
           cargo shear --deny-warnings pinvou3-app/src-tauri
           cargo shear --deny-warnings pinvou-knowledge
+          cargo shear --deny-warnings pinvou-cli
 
       # dump_system_prompt is isolated behind the dev-tools feature: the
       # default lib/clippy/test targets never compile it. Its compile contract
@@ -1475,7 +1486,7 @@ jobs:
         if: ${{ github.event_name != 'push' }}
         uses: actions/setup-node@v7
         with:
-          node-version: "24"
+          node-version: "26"
           cache: npm
           # Same two-lockfile key as frontend-test/windows-codex-runtime-test:
           # one shared npm cache namespace instead of per-job keys fragmenting
@@ -1921,6 +1932,32 @@ jobs:
         run: >-
           cargo check --manifest-path pinvou-cli/Cargo.toml
           --workspace --all-targets --no-default-features --locked
+
+      # Dependency/policy gate for the CLI workspace graph (which is a superset
+      # of the app and knowledge graphs via the src-tauri path dependency).
+      # Mirrors the knowledge-rust deny pair: version-pinned install-action,
+      # the lock-graph guard before the --locked scan, and the shared deny
+      # config. Gated on cli_dependencies so only dependency/policy paths
+      # spend the resolve.
+      - name: cargo-deny
+        if: ${{ needs.changes.outputs.cli_dependencies == 'true' }}
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny@0.20.2
+
+      - name: Python for dependency exception guard
+        if: ${{ needs.changes.outputs.cli_dependencies == 'true' }}
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: cargo deny check
+        if: ${{ needs.changes.outputs.cli_dependencies == 'true' }}
+        shell: bash
+        working-directory: .
+        run: |
+          python3 scripts/guard-webpki-roots-exception.py
+          cargo deny --locked --manifest-path pinvou-cli/Cargo.toml --config pinvou3-app/src-tauri/deny.toml check advisories licenses bans sources
 
   windows-rust-test:
     name: windows-rust-test (${{ matrix.phase }})
@@ -3088,7 +3125,7 @@ jobs:
       - name: Node.js
         uses: actions/setup-node@v7
         with:
-          node-version: "24"
+          node-version: "26"
           cache: npm
           # Same two-lockfile key as frontend-test/rust-test: one shared npm
           # cache namespace instead of per-job keys.
@@ -3149,7 +3186,7 @@ jobs:
       - name: Node.js
         uses: actions/setup-node@v7
         with:
-          node-version: "24"
+          node-version: "26"
 
       - name: 准备 macOS universal ACP Bridge
         run: ./pinvou3-app/scripts/prepare-codex-bridge-runtime.sh
@@ -3177,7 +3214,7 @@ jobs:
       - name: Node.js
         uses: actions/setup-node@v7
         with:
-          node-version: "24"
+          node-version: "26"
 
       - name: Install the configured Rust toolchain
         shell: pwsh

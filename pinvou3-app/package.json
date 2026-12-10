@@ -3,6 +3,9 @@
   "version": "1.0.4",
   "description": "品悟智能助手桌面应用",
   "private": true,
+  "engines": {
+    "node": ">=20"
+  },
   "scripts": {
     "tauri": "node scripts/tauri/build.js",
     "dev": "node scripts/tauri/build.js dev",

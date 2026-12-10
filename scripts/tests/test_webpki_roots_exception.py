@@ -274,7 +274,7 @@ class WebpkiCiContractTests(unittest.TestCase):
     def verify_workflow(self, workflow):
         workflow = '\n'.join(line for line in workflow.splitlines()
                              if not line.lstrip().startswith('#')) + '\n'
-        self.assertEqual(len(cargo_deny_commands(workflow)), 2,
+        self.assertEqual(len(cargo_deny_commands(workflow)), 3,
                          'a new cargo-deny entry must join this guarded-entry contract')
         cases = [
             ("knowledge-rust", "cargo deny check", "needs.changes.outputs.knowledge_dependencies == 'true'",
@@ -282,6 +282,9 @@ class WebpkiCiContractTests(unittest.TestCase):
              "cargo deny --locked --manifest-path pinvou-knowledge/Cargo.toml --config pinvou3-app/src-tauri/deny.toml check advisories licenses bans sources"),
             ("rust-lint", "cargo deny check (hard gate)", "env.RUN_HEAVY_RUST_CHECKS == 'true' && needs.changes.outputs.rust_dependencies == 'true'",
              "python3 ../../scripts/guard-webpki-roots-exception.py", "cargo deny --locked check advisories licenses bans sources"),
+            ("cli-lint", "cargo deny check", "needs.changes.outputs.cli_dependencies == 'true'",
+             "python3 scripts/guard-webpki-roots-exception.py",
+             "cargo deny --locked --manifest-path pinvou-cli/Cargo.toml --config pinvou3-app/src-tauri/deny.toml check advisories licenses bans sources"),
         ]
         for job, step_name, condition, guard, deny in cases:
             block = job_block(workflow, job)
@@ -301,10 +304,10 @@ class WebpkiCiContractTests(unittest.TestCase):
             self.assertEqual(re.findall(r'^        shell: (.*)$', scan, re.M), ['bash'],
                              'pin the built-in fail-fast shell above job/workflow defaults')
             self.assertEqual(re.findall(r'^        working-directory: (.*)$', scan, re.M),
-                             ['.' if job == 'knowledge-rust' else 'pinvou3-app/src-tauri'],
+                             ['.' if job in ('knowledge-rust', 'cli-lint') else 'pinvou3-app/src-tauri'],
                              'pin the audited lock and configuration directory')
         changes = job_block(workflow, 'changes')
-        for group in ['rust_dependencies', 'knowledge_dependencies']:
+        for group in ['rust_dependencies', 'knowledge_dependencies', 'cli_dependencies']:
             block = re.search(rf'^            {group}:\n(.*?)(?=^            \w+:|\Z)', changes, re.M | re.S)[1]
             for path in ['scripts/guard-webpki-roots-exception.py', 'scripts/tests/test_webpki_roots_exception.py']:
                 self.assertIn(f"- '{path}'", block)
@@ -339,7 +342,8 @@ class WebpkiCiContractTests(unittest.TestCase):
     def test_scan_working_directories_cannot_drift_or_inherit_defaults(self):
         workflow = WORKFLOW.read_text(encoding='utf-8')
         for job, step_name in [('knowledge-rust', 'cargo deny check'),
-                               ('rust-lint', 'cargo deny check (hard gate)')]:
+                               ('rust-lint', 'cargo deny check (hard gate)'),
+                               ('cli-lint', 'cargo deny check')]:
             scan = next(step for step in job_block(workflow, job).split('\n      - ')
                         if step.startswith(f'name: {step_name}\n'))
             for directory in ['', '        working-directory: pinvou-knowledge\n']:
@@ -373,14 +377,15 @@ class WebpkiCiContractTests(unittest.TestCase):
                 # a shell-quoted YAML approximation.
                 changed = workflow + ('\n  unguarded-audit:\n    steps:\n'
                                       f'      - run: {json.dumps(command)}\n')
-                self.assertEqual(len(cargo_deny_commands(changed)), 3)
+                self.assertEqual(len(cargo_deny_commands(changed)), 4)
                 with self.assertRaisesRegex(AssertionError, 'new cargo-deny entry'):
                     self.verify_workflow(changed)
 
     def test_guarded_scans_cannot_inherit_a_non_fail_fast_shell(self):
         workflow = WORKFLOW.read_text(encoding='utf-8')
         for job, step_name in [('knowledge-rust', 'cargo deny check'),
-                               ('rust-lint', 'cargo deny check (hard gate)')]:
+                               ('rust-lint', 'cargo deny check (hard gate)'),
+                               ('cli-lint', 'cargo deny check')]:
             for defaults in ['    defaults:\n      run:\n        shell: bash {0}\n',
                              '    defaults: {run: {shell: "bash {0}"}}\n']:
                 with self.subTest(job=job, defaults=defaults):
@@ -402,7 +407,8 @@ class WebpkiCiContractTests(unittest.TestCase):
         for replacement in ['', '        shell: bash {0}\n', '        shell: sh\n',
                             '        shell: python\n']:
             for job, step_name in [('knowledge-rust', 'cargo deny check'),
-                                   ('rust-lint', 'cargo deny check (hard gate)')]:
+                                   ('rust-lint', 'cargo deny check (hard gate)'),
+                               ('cli-lint', 'cargo deny check')]:
                 with self.subTest(job=job, replacement=replacement):
                     scan = next(step for step in job_block(changed, job).split('\n      - ')
                                 if step.startswith(f'name: {step_name}\n'))
