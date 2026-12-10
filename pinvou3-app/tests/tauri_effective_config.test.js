@@ -423,6 +423,16 @@ for (const valueFlag of TAURI_VALUE_FLAGS) {
     `the value of ${valueFlag} must never be mistaken for the subcommand`,
   );
 }
+// The loop above iterates the set itself, so deleting a member only shrinks
+// it — round-6 mutation checks proved deleting `-t` or `--config` passed the
+// whole suite silently. Pin the membership against a hard-coded list so a
+// deletion fails loudly instead.
+assert.deepEqual(
+  [...TAURI_VALUE_FLAGS].sort((left, right) => (left < right ? -1 : left > right ? 1 : 0)),
+  ["--bundles", "--config", "--features", "--runner", "--target", "-b", "-c", "-f", "-r", "-t"],
+  "TAURI_VALUE_FLAGS membership drifted: a deleted member lets its value"
+    + " shadow a real subcommand again",
+);
 assert.equal(tauriCommandIndex(["build"]), 0, "a bare subcommand is found directly");
 assert.equal(tauriCommandIndex(["--verbose"]), -1, "no subcommand means no index");
 // architecture 没显式传时默认 process.arch，期望值跟着宿主走：别硬编码 x64，
@@ -644,6 +654,20 @@ assert.throws(
   () => configSpecs(["bundle", "-dc="]),
   /缺少配置值/u,
   "an empty combined-short `-dc=` value must refuse like `-c=`",
+);
+// Round-6: `-dc=` with a FOLLOWING token must refuse WITHOUT consuming it —
+// the CLI strips the `=`, fails on the empty config value, and never
+// applies the next token (probed: `bundle -dc= x` dies on the empty value).
+// Consuming the token made the gate verify a config the CLI never loads.
+assert.throws(
+  () => configSpecs(["bundle", "-dc=", "following.json"]),
+  /缺少配置值/u,
+  "an attached-empty group value must refuse without consuming the next token",
+);
+assert.deepEqual(
+  configSpecs(["bundle", "-dc", "taken.json"]),
+  ["taken.json"],
+  "the bare group form still takes its value from the next token (control)",
 );
 // Spelling completeness matrix: every CLI-applied spelling of each
 // wrapper-owned token must reach the scanner that owns its decision. This
@@ -1528,9 +1552,11 @@ assert.throws(
 // non-end-anchored while the CLI's file reads still open the REAL staging
 // config — probed end-to-end round-5, where the gate silently returned
 // false and the legacy path degraded the staging. The matcher must compare
-// realpaths for every spec whose basename resembles the staging config's.
-// A same-named copy at another path keeps riding the legacy path by design
-// (the gate's contract is the staged file's identity — recorded
+// realpaths for EVERY existing spec — identity, not name: round-6 found
+// the realpath pass pre-gated on exact basename resemblance, which let a
+// differently-named symlink (and a Win32 8.3 filename alias) silently ride
+// the legacy path. A copy at another path keeps riding the legacy path by
+// design (the gate's contract is the staged file's identity — recorded
 // follow-up), and the realpath seam needs no symlink privilege beyond this
 // fixture, so hosts without it skip the block loudly.
 {
@@ -1565,6 +1591,41 @@ assert.throws(
       true,
       "the alias spelling must also engage through a combined-short -dc group",
     );
+    // Round-6 MAJOR pin: the identity pass must not be pre-gated on the
+    // basename. A DIFFERENTLY-NAMED symlink to the canonical config used to
+    // return false before the realpath comparison ran — the CLI opened the
+    // real staging config while the legacy path re-staged and shipped the
+    // MSI (default targets [msi, nsis]) without the runtime. This row is
+    // RED against the pre-gate matcher and green here; the Win32 8.3
+    // filename-alias class (`TAURIN~1.JSON`) is the same shape and stays
+    // Linux-unobservable.
+    const aliasFilePath = path.join(NSIS_STAGING_ROOT, "stage.json");
+    let fileLinked = true;
+    try {
+      fs.symlinkSync(
+        path.join(NSIS_TAURI_ROOT, "target", "release", "nsis-stage", "tauri.nsis-stage.conf.json"),
+        aliasFilePath,
+        "file",
+      );
+    } catch {
+      fileLinked = false;
+      console.log("    # skipped: symlink privilege unavailable for the alias-file fixture");
+    }
+    if (fileLinked) {
+      assert.equal(
+        usesValidatedNsisStaging(
+          ["bundle", "--bundles", "nsis", "-c", "stage.json"],
+          { tauriRoot: NSIS_TAURI_ROOT, verify: () => {} },
+        ),
+        true,
+        "a differently-named symlink to the staging config must engage the gate",
+      );
+      assert.throws(
+        () => usesValidatedNsisStaging(["build", "-c", "stage.json"], { tauriRoot: NSIS_TAURI_ROOT }),
+        /serves only the `tauri bundle` flow/u,
+        "the differently-named symlink must refuse on the build door too",
+      );
+    }
     assert.equal(
       usesValidatedNsisStaging(
         ["bundle", "--bundles", "nsis", "-c", "src-tauri/../src-tauri/target/release/nsis-stage/tauri.nsis-stage.conf.json"],
@@ -1645,6 +1706,14 @@ assert.throws(
   () => windowsBundleTargets(["-b="]),
   /值不包含任何 bundle 类型/u,
   "an empty attached -b value must refuse instead of resolving to []",
+);
+// Round-6: an attached-empty GROUP value (`-db=`) must also refuse — and
+// never consume the next token as the bundles value (the CLI fails the
+// empty value and never applies what follows).
+assert.throws(
+  () => windowsBundleTargets(["bundle", "-db=", "nsis"]),
+  /值不包含任何 bundle 类型/u,
+  "an attached-empty group bundles value must refuse without consuming the next token",
 );
 // The attached-short none spelling is wrapper-owned like its siblings: the
 // absorber reads it (it never reaches the CLI), and a real bundle type
