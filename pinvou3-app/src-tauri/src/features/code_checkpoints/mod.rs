@@ -244,6 +244,46 @@ pub struct RestoreOutcome {
     pub preserved_secrets: Vec<String>,
 }
 
+/// 一个待保留敏感文件的暂存条目：相对执行根的路径 + 源文件的 Unix 模式
+/// （放回时还原——暂存副本统一 0600，「原样放回」不能让文件静默变 0600，
+/// round-10 审）。非 Unix 平台无模式位，放回保持 0600。
+#[derive(Debug, Clone)]
+pub(crate) struct StagedSecret {
+    relative: String,
+    #[cfg(unix)]
+    original_mode: u32,
+}
+
+impl AsRef<str> for StagedSecret {
+    fn as_ref(&self) -> &str {
+        &self.relative
+    }
+}
+
+#[cfg(unix)]
+fn original_unix_mode(metadata: &std::fs::Metadata) -> u32 {
+    std::os::unix::fs::PermissionsExt::mode(&metadata.permissions())
+}
+
+#[cfg(not(unix))]
+fn original_unix_mode(_metadata: &std::fs::Metadata) {}
+
+/// `create_dir_all` + Unix 0700 收口：账本私有树内目录统一 0700（0600 文件
+/// 口径的目录侧对应）。只用于账本侧；工作区目录一律 `create_dir_all` 裸建，
+/// 不能动用户项目的权限面。
+fn ensure_private_dir(path: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(path)?;
+    #[cfg(unix)]
+    {
+        std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
+
 fn checkpoints_dir(ledger_root: &Path) -> PathBuf {
     ledger_root.join("checkpoints")
 }
@@ -700,7 +740,7 @@ fn git_listing_spilled(
             .write(true)
             .truncate(true)
             .open(spill.path())
-            .with_context(|| format!("open private checkpoint spill {}", spill.path().display()))?;
+            .context("open private checkpoint spill")?;
         let mut command = isolated_git_command();
         command.arg(format!("--git-dir={}", repo.display()));
         command.arg(format!("--work-tree={}", work_tree.display()));
@@ -1665,9 +1705,23 @@ pub fn restore_checkpoint(
     let keep_dir = checkpoints_dir(ledger_root)
         .join(RESTORE_KEEP_DIR)
         .join(&undo.id);
-    fs::create_dir_all(&keep_dir).context("创建恢复暂存目录失败（回退已中止，工作区未动）")?;
-    let staged_secrets = stage_rescue_candidates(&repo, &execution_root, &keep_dir)
-        .context("暂存待保留的敏感文件失败（回退已中止，工作区文件未动）")?;
+    ensure_private_dir(&keep_dir).context("创建恢复暂存目录失败（回退已中止，工作区未动）")?;
+    let staged_secrets = stage_rescue_candidates(&repo, &execution_root, &keep_dir).map_err(
+        |error| {
+            // 暂存中途失败：已落账本的明文副本此刻全是冗余（原件都还活着），
+            // 与 checkout 失败分支同向清理；清不掉就把目录位置写进错误
+            // （round-10 审：此前静默滞留到 600s reaper）。
+            let cleanup = fs::remove_dir_all(&keep_dir);
+            error.context(format!(
+                "暂存待保留的敏感文件失败（回退已中止，工作区未动；副本{}）",
+                if cleanup.is_ok() {
+                    "已清理"
+                } else {
+                    "清理失败，明文副本滞留"
+                }
+            ))
+        },
+    )?;
     if let Err(checkout_error) = git_ok(&repo, &execution_root, &["checkout-index", "-f", "-a"]) {
         // 原件仍在（clean 未执行），暂存副本是冗余明文：先尝试清理账本里的
         // 副本；清不掉就把目录位置写进错误——绝不让明文副本无披露地滞留
@@ -1696,15 +1750,13 @@ pub fn restore_checkpoint(
     // 判非 ignored 的进入放回清单，仍 ignored 的就地丢弃明文副本。本步不
     // 引入新的可失败分支（check-ignore 失败按「会被清理」的保守方向处理），
     // 「改写前失败 = 工作区不动」的语义保持不变。
-    let preserved_secrets =
-        partition_staged_secrets(&repo, &execution_root, &staged_secrets, &keep_dir);
+    let preserved = partition_staged_secrets(&repo, &execution_root, &staged_secrets, &keep_dir);
     // 2026-11-27 评审 P2：清理成败都进恢复处置——clean 失败不再跳过放回。
     // 暂存副本可能是仅存数据；失败路径仍尝试放回，并如实报告已完成的阶段
     // （checkpoint 已写回、新建文件未清理、敏感文件去向）与暂存目录位置。
     if let Err(clean_error) = git_ok(&repo, &execution_root, RESTORE_CLEAN_ARGS) {
-        let reinstated =
-            reinstate_rescued_secret_files(&execution_root, &keep_dir, &preserved_secrets);
-        let kept = if preserved_secrets.is_empty() {
+        let reinstated = reinstate_rescued_secret_files(&execution_root, &keep_dir, &preserved);
+        let kept = if preserved.is_empty() {
             "无待放回文件"
         } else if reinstated.is_ok() {
             "已放回"
@@ -1723,9 +1775,7 @@ pub fn restore_checkpoint(
                 .unwrap_or_default()
         );
     }
-    if let Err(error) =
-        reinstate_rescued_secret_files(&execution_root, &keep_dir, &preserved_secrets)
-    {
+    if let Err(error) = reinstate_rescued_secret_files(&execution_root, &keep_dir, &preserved) {
         // clean 已执行：原件已不在，暂存副本是唯一数据。如实报错并保留暂存
         // 目录供手工取回——静默吞掉等于数据丢失。
         bail!(
@@ -1739,7 +1789,10 @@ pub fn restore_checkpoint(
     }
     Ok(RestoreOutcome {
         undo,
-        preserved_secrets,
+        preserved_secrets: preserved
+            .iter()
+            .map(|entry| entry.relative.clone())
+            .collect(),
     })
 }
 
@@ -1785,13 +1838,17 @@ const RESTORE_KEEP_DIR: &str = "restore-keeps";
 /// 路径的失败面（2026-11-28 评审 P2：无条件执行曾让没有任何待保留文件的
 /// 工作区也中止在规则对象比较上）。
 ///
+/// 路径含非 UTF-8 字节的敏感文件（unpaired-surrogate 名称等）无法经
+/// String 寻址暂存——记录命中敏感模式时回退在改写工作区之前响亮中止
+/// （round-10 审 M-1：静默跳过会让 `clean -fd` 把原件连副本一起毁掉）。
+///
 /// 本函数的任何失败都发生在 checkout-index 之前，回退整体中止、工作区
 /// 未动（调用方给错误加上「工作区文件未动」语境）。
 fn stage_rescue_candidates(
     repo: &Path,
     execution_root: &Path,
     keep_dir: &Path,
-) -> Result<Vec<String>> {
+) -> Result<Vec<StagedSecret>> {
     // 翻转集惰性到「首个初判 ignored 的候选」才计算（见函数 doc）。
     let mut flip_dirs: Option<Vec<String>> = None;
     let spill = CheckpointSpill::create(repo)?;
@@ -1812,34 +1869,46 @@ fn stage_rescue_candidates(
     // 非符号链接），再用一次 `git check-ignore --pathspec-from-file` 批量判
     // ignored——旧实现每候选起一个 git 进程（每个 5-15ms），大候选集上一
     // 次回退要付 O(N) 次进程启动。
-    let mut candidates: Vec<String> = Vec::new();
-    for_each_listing_record(std::io::BufReader::new(file), |path| {
-        if path.is_empty() || !secret_path_matches(path) {
+    let mut candidates: Vec<StagedSecret> = Vec::new();
+    for_each_listing_record(std::io::BufReader::new(file), |record| {
+        // 敏感模式匹配对 lossy 形态做（invalid 字节只影响名称中段，`.pem`
+        // 类通配后缀匹配不受影响）；随后 raw 记录必须可解码，否则按上面
+        // 的函数级契约中止回退。
+        let lossy_path = String::from_utf8_lossy(record);
+        if lossy_path.is_empty() || !secret_path_matches(&lossy_path) {
             return Ok(());
         }
+        let Ok(path) = std::str::from_utf8(record) else {
+            bail!("待保留的敏感文件路径含非 UTF-8 字节；回退已在改写工作区前中止，原文件不会被波及");
+        };
         let absolute = execution_root.join(path);
         // 符号链接不暂存：fs::copy 会跟随链接，把目标（工作区外的任意文件）
         // 的内容拷进账本反而扩大秘密暴露面；丢一个链接的代价远小于此
-        // （快照侧对符号链接同样按保守方向处理）。枚举后已消失的路径
-        // （并发删除竞态、非 UTF-8 文件名的 mangled 副本）按无需保留跳过；
-        // 其余 lstat 失败如实失败——clean 尚未执行，中止回退不丢任何文件。
+        // （快照侧对符号链接同样按保守方向处理）。FIFO/套接字/设备文件
+        // 同样跳过：open() 会在 FIFO 上阻塞到有写入方出现，把整次回退
+        // 卡死在工作区锁内（round-10 审），且这类路径不在快照域内。枚举后
+        // 已消失的路径（并发删除竞态）按无需保留跳过；其余 lstat 失败如实
+        // 失败——clean 尚未执行，中止回退不丢任何文件。错误不携带路径：
+        // 敏感文件的位置不进错误链，与 count-only 披露同口径。
         let metadata = match fs::symlink_metadata(&absolute) {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(error) => {
-                return Err(error).with_context(|| format!("读取待保留文件元数据失败: {path}"));
-            }
+            Err(error) => return Err(error).context("读取待保留文件元数据失败"),
         };
-        if metadata.file_type().is_symlink() {
+        if !metadata.is_file() {
             return Ok(());
         }
-        candidates.push(path.to_string());
+        candidates.push(StagedSecret {
+            relative: path.to_string(),
+            original_mode: original_unix_mode(&metadata),
+        });
         Ok(())
     })?;
-    let ignored_set = batch_check_ignored(repo, execution_root, &candidates)?;
+    let ignored_set = batch_check_ignored(repo, execution_root, &candidates);
     let mut staged = Vec::new();
-    for path in &candidates {
-        let ignored = ignored_set.contains(path.as_str());
+    for entry in &candidates {
+        let path = entry.relative.as_str();
+        let ignored = ignored_set.contains(path);
         if ignored {
             if flip_dirs.is_none() {
                 flip_dirs = Some(snapshot_ignore_flip_dirs(repo, execution_root)?);
@@ -1856,19 +1925,21 @@ fn stage_rescue_candidates(
         let absolute = execution_root.join(path);
         let destination = keep_dir.join(path);
         if let Some(parent) = destination.parent() {
-            fs::create_dir_all(parent)
+            // 账本私有树内的暂存目录统一 0700（0600 文件口径的目录侧）。
+            ensure_private_dir(parent)
                 .with_context(|| format!("创建恢复暂存目录失败: {}", parent.display()))?;
         }
         // fs::copy 会沿用源文件权限（工作区明文通常 0644）；账本里的副本与
         // 其余明文暂存物统一 0600 口径——先建 0600 目标文件再流式拷内容
-        // （create_secret_file 的 cfg(unix) 留在 platform 层）。
-        let mut source = fs::File::open(&absolute)
-            .with_context(|| format!("打开待保留的敏感文件失败: {path}"))?;
+        // （create_secret_file 的 cfg(unix) 留在 platform 层）。错误不携带
+        // 路径：敏感文件的位置不进错误链，与 count-only 披露同口径
+        // （round-10 审 M-12）。
+        let mut source = fs::File::open(&absolute).context("打开待保留的敏感文件失败")?;
         let mut destination_file = crate::platform::filesystem::create_secret_file(&destination)
-            .with_context(|| format!("创建待保留的敏感文件副本失败: {path}"))?;
+            .context("创建待保留的敏感文件副本失败")?;
         std::io::copy(&mut source, &mut destination_file)
-            .with_context(|| format!("暂存待保留的敏感文件失败: {path}"))?;
-        staged.push(path.clone());
+            .context("暂存待保留的敏感文件失败")?;
+        staged.push(entry.clone());
     }
     Ok(staged)
 }
@@ -1888,27 +1959,49 @@ fn stage_rescue_candidates(
 fn batch_check_ignored(
     repo: &Path,
     execution_root: &Path,
-    candidates: &[String],
-) -> Result<std::collections::HashSet<String>> {
+    candidates: &[impl AsRef<str>],
+) -> std::collections::HashSet<String> {
     if candidates.is_empty() {
-        return Ok(std::collections::HashSet::new());
+        return std::collections::HashSet::new();
     }
-    let spill = CheckpointSpill::create(repo)?;
-    let mut pathspec = candidates.join("\0");
+    // 暂存/子进程的任何失败都按契约降级为空集（doc：「失败保持空集——
+    // 保守方向」，每个候选按未 ignored 处理：暂存侧全量暂存、partition
+    // 侧全量放回，多暂存/多放回无害，漏暂存会丢数据）。
+    let spill = match CheckpointSpill::create(repo) {
+        Ok(spill) => spill,
+        Err(error) => {
+            log::warn!("check-ignore pathspec 暂存创建失败，按空集处理: {error:#}");
+            return std::collections::HashSet::new();
+        }
+    };
+    let mut pathspec = candidates
+        .iter()
+        .map(|candidate| candidate.as_ref())
+        .collect::<Vec<_>>()
+        .join("\0");
     pathspec.push('\0');
-    fs::write(spill.path(), pathspec.as_bytes()).context("写 check-ignore pathspec 暂存失败")?;
-    let output = git_bounded(
+    if let Err(error) = fs::write(spill.path(), pathspec.as_bytes()) {
+        log::warn!("check-ignore pathspec 暂存写入失败，按空集处理: {error:#}");
+        return std::collections::HashSet::new();
+    }
+    let output = match git_bounded(
         repo,
         Some(execution_root),
         &["check-ignore", "-z", "--stdin"],
         Some(spill.path()),
         |error| anyhow::anyhow!("failed to run git check-ignore: {error}"),
-    )?;
+    ) {
+        Ok(output) => output,
+        Err(error) => {
+            log::warn!("git check-ignore 探针失败，按空集处理: {error:#}");
+            return std::collections::HashSet::new();
+        }
+    };
     let mut ignored = std::collections::HashSet::new();
     // git 语义：0 = 有 ignored 命中（stdout 列出），1 = 无一命中（空集），
     // 其余 = 真实失败 → 保守空集。
     if output.status.code().is_some_and(|code| code > 1) {
-        return Ok(ignored);
+        return ignored;
     }
     for record in output.stdout.split(|byte| *byte == 0u8) {
         if record.is_empty() {
@@ -1916,7 +2009,7 @@ fn batch_check_ignored(
         }
         ignored.insert(String::from_utf8_lossy(record).into_owned());
     }
-    Ok(ignored)
+    ignored
 }
 
 /// 快照跟踪的 `.gitignore` 中，与其写回前生效内容不一致的目录前缀集。这些
@@ -1972,7 +2065,12 @@ fn snapshot_ignore_flip_dirs(repo: &Path, execution_root: &Path) -> Result<Vec<S
     let file = fs::File::open(spill.path()).context("open checkpoint gitignore listing spill")?;
     let mut flip_dirs: Vec<String> = Vec::new();
     let mut seen: Vec<(String, String)> = Vec::new();
-    for_each_listing_record(std::io::BufReader::new(file), |record| {
+    for_each_listing_record(std::io::BufReader::new(file), |raw_record| {
+        // lossy 解码即可：`.gitignore` 后缀是 ASCII，invalid 字节只出现在
+        // 名称中段（mangled 名与真实候选的 lossy 前缀比对只会多暂存，
+        // 保守方向）。
+        let record = String::from_utf8_lossy(raw_record);
+        let record = record.as_ref();
         // `ls-files -s -z` 记录形如「<mode> <oid> <stage>\t<path>\0」；
         // 无制表符的行按噪音跳过（读侧契约：坏记录报错而非猜）。
         let Some((meta, path)) = record.split_once('\t') else {
@@ -2118,24 +2216,27 @@ fn ignore_flip_possible(path: &str, flip_dirs: &[String]) -> bool {
 fn partition_staged_secrets(
     repo: &Path,
     execution_root: &Path,
-    staged: &[String],
+    staged: &[StagedSecret],
     keep_dir: &Path,
-) -> Vec<String> {
-    let mut preserved = Vec::new();
-    for path in staged {
-        let ignored = git(repo, execution_root, &["check-ignore", "-q", "--", path])
-            .map(|output| output.status.success())
-            .unwrap_or(false);
-        if ignored {
-            // clean 不波及 ignored 文件，明文副本的使命在判断成立的瞬间
-            // 结束——立即丢弃，明文只在必要时进账本（尽力而为；残留由
-            // keep_dir 收尾统一清理）。
-            let _ = fs::remove_file(keep_dir.join(path));
-            continue;
-        }
-        preserved.push(path.clone());
-    }
-    preserved
+) -> Vec<StagedSecret> {
+    // 一次批量判链取代每候选一个 git 进程（与暂存侧同一引擎、同一工作区
+    // 状态，语义逐字节相同）；失败按「会被清理」的保守方向处理：多放回
+    // 一次无害，漏放回丢数据。
+    let ignored_set = batch_check_ignored(repo, execution_root, staged);
+    staged
+        .iter()
+        .filter(|entry| {
+            let ignored = ignored_set.contains(entry.relative.as_str());
+            if ignored {
+                // clean 不波及 ignored 文件，明文副本的使命在判断成立的
+                // 瞬间结束——立即丢弃，明文只在必要时进账本（尽力而为；
+                // 残留由 keep_dir 收尾统一清理）。
+                let _ = fs::remove_file(keep_dir.join(&entry.relative));
+            }
+            !ignored
+        })
+        .cloned()
+        .collect()
 }
 
 /// 逐记录流读 NUL 分隔的 `git ls-files -z` 清单 spill，对每条记录调用
@@ -2146,7 +2247,7 @@ fn partition_staged_secrets(
 /// （[`RAW_STATUS_RECORD_LIMIT`] 的同一论证），越界是报错而不是截断解析。
 fn for_each_listing_record(
     mut reader: impl std::io::BufRead,
-    mut visit: impl FnMut(&str) -> Result<()>,
+    mut visit: impl FnMut(&[u8]) -> Result<()>,
 ) -> Result<()> {
     use std::io::{BufRead as _, Read as _};
 
@@ -2168,7 +2269,9 @@ fn for_each_listing_record(
         if record.last() == Some(&0) {
             record.pop();
         }
-        visit(&String::from_utf8_lossy(&record))?;
+        // raw 字节交回调用方：敏感路径过滤需要区分「可解码路径」与
+        // 「仅 lossy 可匹配的非 UTF-8 记录」（round-10 审 M-1）。
+        visit(&record)?;
     }
     Ok(())
 }
@@ -2178,16 +2281,29 @@ fn for_each_listing_record(
 fn reinstate_rescued_secret_files(
     execution_root: &Path,
     keep_dir: &Path,
-    preserved: &[String],
+    preserved: &[StagedSecret],
 ) -> Result<()> {
-    for path in preserved {
-        let destination = execution_root.join(path);
+    for entry in preserved {
+        let destination = execution_root.join(&entry.relative);
         if let Some(parent) = destination.parent() {
+            // 工作区内的目标目录只建不改权——这些目录可能是用户项目的
+            // 既有目录（如 src/），0700 会破坏工作区权限面。
             fs::create_dir_all(parent)
                 .with_context(|| format!("重建目标目录失败: {}", parent.display()))?;
         }
-        fs::copy(keep_dir.join(path), &destination)
-            .with_context(|| format!("放回被保留的敏感文件失败: {path}"))?;
+        // 错误不携带路径：敏感文件的位置不进错误链（round-10 审 M-12）。
+        fs::copy(keep_dir.join(&entry.relative), &destination)
+            .context("放回被保留的敏感文件失败")?;
+        // 暂存副本统一 0600；「原样放回」要把源文件的 Unix 模式一并还原
+        // （round-10 审：fs::copy 沿副本权限，会让放回后的文件静默变
+        // 0600）。还原失败不致命——内容已归位，尽力而为。
+        #[cfg(unix)]
+        {
+            let _ = std::fs::set_permissions(
+                &destination,
+                std::os::unix::fs::PermissionsExt::from_mode(entry.original_mode),
+            );
+        }
     }
     Ok(())
 }
@@ -2860,6 +2976,98 @@ mod tests {
         assert!(
             leftovers.is_empty(),
             "放回成功后不得残留明文暂存副本: {leftovers:?}"
+        );
+    }
+
+    /// 非 UTF-8 字节命名的敏感文件（unpaired surrogate、二进制杂散字节）：
+    /// `ls-files -z` 的 raw 记录命中敏感模式却无法经 String 寻址暂存——
+    /// 静默跳过会让 `clean -fd` 毁掉原件（copy 阶段的 mangled NotFound
+    /// 跳过），restore 仍报成功（round-10 审 M-1）。修复后回退在改写
+    /// 工作区之前响亮中止：原文件与普通文件都保持回退前状态。把中止退回
+    /// 「按 mangled NotFound 跳过」本钉红（.env 消失且回退成功）。
+    #[test]
+    #[cfg(unix)]
+    fn non_utf8_secret_name_aborts_restore_before_rewrite() {
+        use std::os::unix::ffi::OsStrExt as _;
+        if !git_available() {
+            return;
+        }
+        let ledger = TestDir::new("nonutf8-ledger");
+        let exec = TestDir::new("nonutf8-exec");
+        exec.write("ok.txt", "v1\n");
+        exec.write(".gitignore", "!*.pem\n");
+        let secret_name =
+            std::path::PathBuf::from(std::ffi::OsStr::from_bytes(b"na\xffve.pem"));
+        std::fs::write(exec.path().join(&secret_name), b"TOKEN=before\n").unwrap();
+        let first =
+            create_checkpoint(ledger.path(), exec.path(), Some(1), CheckpointKind::Turn, "t1")
+                .unwrap();
+        exec.write("ok.txt", "v2\n");
+        std::fs::write(exec.path().join(&secret_name), b"TOKEN=after\n").unwrap();
+        create_checkpoint(ledger.path(), exec.path(), Some(2), CheckpointKind::Turn, "t2")
+            .unwrap();
+
+        let error = restore_checkpoint(ledger.path(), exec.path(), &first.id).unwrap_err();
+        let rendered = format!("{error:#}");
+        assert!(
+            rendered.contains("非 UTF-8"),
+            "错误必须如实说明中止原因: {rendered}"
+        );
+        // 中止发生在 checkout-index 之前：普通文件保持回退前状态。
+        assert_eq!(
+            exec.read("ok.txt").as_deref(),
+            Some("v2\n"),
+            "改写前的中止必须保持工作区未动"
+        );
+        // 敏感文件原件完好。
+        let after = std::fs::read(exec.path().join(&secret_name)).unwrap();
+        assert_eq!(
+            after,
+            b"TOKEN=after\n",
+            "非 UTF-8 敏感文件必须在改写前中止的回退中原样存活"
+        );
+    }
+
+    /// 「原样放回」包括权限位：暂存副本统一 0600，fs::copy 会沿副本权限
+    /// ——放回后的文件曾静默从 0644 变 0600（round-10 审）。修复后暂存
+    /// 期捕获源模式、放回时还原。删除模式还原本钉红（.env 放回后 0600）。
+    #[test]
+    #[cfg(unix)]
+    fn reinstated_secret_keeps_its_original_mode() {
+        use std::os::unix::fs::PermissionsExt as _;
+        if !git_available() {
+            return;
+        }
+        let ledger = TestDir::new("mode-ledger");
+        let exec = TestDir::new("mode-exec");
+        exec.write("ok.txt", "v1\n");
+        exec.write(".gitignore", "!.env\n");
+        exec.write(".env", "TOKEN=before\n");
+        let first =
+            create_checkpoint(ledger.path(), exec.path(), Some(1), CheckpointKind::Turn, "t1")
+                .unwrap();
+        exec.write("ok.txt", "v2\n");
+        exec.write(".env", "TOKEN=after\n");
+        // 显式钉 0644：umask 变体下 TestDir 默认写入可能是 0600/0660，
+        // 固定成「非 0600」才有判别力。
+        std::fs::set_permissions(
+            exec.path().join(".env"),
+            std::fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        create_checkpoint(ledger.path(), exec.path(), Some(2), CheckpointKind::Turn, "t2")
+            .unwrap();
+
+        let outcome = restore_checkpoint(ledger.path(), exec.path(), &first.id).unwrap();
+        assert_eq!(outcome.preserved_secrets, vec![".env".to_string()]);
+        let mode = std::fs::metadata(exec.path().join(".env"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(
+            mode & 0o777,
+            0o644,
+            "放回的敏感文件必须还原源文件的 0644，而不是暂存副本的 0600"
         );
     }
 
@@ -3590,18 +3798,11 @@ mod tests {
         .unwrap();
 
         let repo = repo_dir(ledger.path());
-        eprintln!(
-            "DEBUG global excludesfile: {:?}",
-            git(
-                &repo,
-                exec.path(),
-                &["config", "--get", "core.excludesfile"]
-            )
-            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-        );
         let keep = TestDir::new("rescue-batch-keep");
         let staged = stage_rescue_candidates(&repo, exec.path(), keep.path()).unwrap();
-        assert_eq!(staged, vec![".env"], "ignored 候选不得进入暂存清单");
+        let staged_paths: Vec<&str> =
+            staged.iter().map(|entry| entry.relative.as_str()).collect();
+        assert_eq!(staged_paths, vec![".env"], "ignored 候选不得进入暂存清单");
         assert!(keep.path().join(".env").is_file(), "未忽略候选应已落盘");
         assert!(
             !keep.path().join("server.pem").exists(),

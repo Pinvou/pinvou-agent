@@ -404,76 +404,183 @@ fn formula_cell_span(xml: &str) -> Option<(u64, u64)> {
     let mut formula_cell: Option<(u64, u64)> = None;
     // 数组公式区间（0 基闭区间角点，`Dimensions::new` 归一化后）。
     let mut active_arrays: Vec<((u64, u64), (u64, u64))> = Vec::new();
-    // Start(f) → End(f) 之间累积"是否出现过文本"——reader 只有非空文本的
-    // 数组锚点才会传播（空文本区间给每个格产出空串，进不了推送集）。
+    // Start(f) → 第一个 End(f) 之间累积"是否出现过文本"——reader 只有非空
+    // 文本的数组锚点才会传播（空文本区间给每个格产出空串，进不了推送集）。
     let mut pending_array: Option<((u64, u64), (u64, u64), bool)> = None;
+    // 以下三个状态镜像 reader 的单元格循环结构
+    // （`next_cell_formula_record_impl`）：
+    // - cell_open：`<c>` 已开未闭。reader 的外层循环只见真正的格边界，
+    //   嵌套或杂散的 c/f/v/is 事件到不了它——守卫同样置之不理。
+    // - f_open：`<f>` 已开。reader 的 `read_formula` 累积文本直到第一个
+    //   `</f>`（check_end_names=false，嵌套 `<f>` 的闭标签正是那个
+    //   "第一个"），属性在 Start(f) 处从外层元素一次性读定——嵌套 `<f>`
+    //   的事件全部忽略（重读属性或重置区间都会丢掉 reader 仍会推送的
+    //   外层 ref 区间）。
+    // - swallow：`<v>`/`<is>` 子树被 `read_to_end_into` 整体吞掉，内部任何
+    //   事件（包括嵌套 `<c r="A1"/>` 重锚）都到不了单元格循环；同名嵌套
+    //   按开元素的深度计数收束。
+    let mut cell_open = false;
+    let mut f_open = 0usize;
+    let mut swallow: Vec<Vec<u8>> = Vec::new();
     loop {
         match reader.read_event() {
-            Ok(Event::Start(element)) => match element.local_name().as_ref() {
-                "row" => {
-                    // calamine 的 `get_row(r)` 产出 0 基行号（`checked_sub(1)`），
-                    // `</row>` 后 +1——运行行号必须同样落在 0 基，否则无 `r`
-                    // 占位格与数组 ref 区间（0 基角点）的成员判定错位一行，
-                    // 恰好漏掉区间末行（reader 仍会推送该行的公式文本）。
-                    if let Some(row) = attr(&element, "r")
-                        .and_then(|value| value.parse::<u64>().ok())
-                        .and_then(|value| value.checked_sub(1))
-                    {
-                        running_row = row;
+            Ok(Event::Start(element)) => {
+                let name = element.local_name().as_ref().as_bytes().to_vec();
+                if let Some(opener) = swallow.last() {
+                    // 吞咽中：只跟踪与开启元素同名的嵌套（read_to_end_into
+                    // 的同名深度计数），其余事件丢弃。
+                    if name == *opener {
+                        swallow.push(name);
                     }
+                    continue;
                 }
-                "c" => {
-                    current_cell = match attr(&element, "r")
-                        .and_then(|reference| parse_cell_reference(&reference))
-                    {
-                        Some((row, col)) => {
-                            running_col = col;
-                            Some((row, col))
+                if f_open > 0 {
+                    // `<f>` 内部：reader 的 read_formula 循环只累积文本/
+                    // 实体（下方 Text/GeneralRef 臂处理），Start 一律忽略
+                    // ——嵌套 `<f>` 不得重读属性或重置锚点区间。
+                    continue;
+                }
+                if cell_open {
+                    // 格内（f 未开）：
+                    // - `<f>`：属性在 Start 处从本元素一次性读定
+                    //   （attrs_last 镜像 `get_attrs!(f, "t"/"si"/"ref")`），
+                    //   文本累积交给下方 Text/GeneralRef 臂、收束交给第一个
+                    //   End(f)。
+                    // - `<v>`/`<is>`：整树吞掉（read_to_end_into）。
+                    // - 其余 Start 元素在 reader 是 UnexpectedNode 错误
+                    //   （无产出）——忽略同向。
+                    if name == b"f" {
+                        formula_cell = current_cell;
+                        f_open = 1;
+                        pending_array = match attrs_last(&element, ["t", "si", "ref"]) {
+                            Ok([t, si, ref_]) => {
+                                let _ = si;
+                                match array_formula_range_from(t.as_deref(), ref_.as_deref()) {
+                                    Ok(Some(range)) => Some((range.0, range.1, false)),
+                                    Ok(None) => None,
+                                    // reader 在同一解析点报错并中止整表公式
+                                    // 读取（无产出），守卫按同方向整表未知
+                                    // 跨度处理。
+                                    Err(()) => return None,
+                                }
+                            }
+                            Err(()) => return None,
+                        };
+                        continue;
+                    }
+                    if name == b"v" || name == b"is" {
+                        swallow.push(name);
+                    }
+                    continue;
+                }
+                match name.as_slice() {
+                    b"row" => {
+                        // calamine 的 `get_row(r)` 产出 0 基行号
+                        // （`checked_sub(1)`），`</row>` 后 +1——运行行号必须
+                        // 同样落在 0 基，否则无 `r` 占位格与数组 ref 区间
+                        // （0 基角点）的成员判定错位一行，恰好漏掉区间末行
+                        // （reader 仍会推送该行的公式文本）。
+                        if let Some(row) = attr(&element, "r")
+                            .and_then(|value| value.parse::<u64>().ok())
+                            .and_then(|value| value.checked_sub(1))
+                        {
+                            running_row = row;
                         }
-                        None => Some((running_row, running_col)),
-                    };
-                }
-                "f" => {
-                    formula_cell = current_cell;
-                    match array_formula_range(&element) {
-                        Ok(Some(range)) => pending_array = Some((range.0, range.1, false)),
-                        Ok(None) => pending_array = None,
-                        // reader 在同一解析点报错并中止整表公式读取
-                        // （无产出），守卫按同方向整表未知跨度处理。
-                        Err(()) => return None,
                     }
+                    b"c" => {
+                        // 镜像 `get_attrs!(c, "r"/"s"/"t")`（attrs_last）：
+                        // 重复 `r` 属性时 reader 取末匹配——首匹配会让守卫
+                        // 把格位留在原地，量远小于 reader 实际物化的位置。
+                        cell_open = true;
+                        current_cell = match attrs_last(&element, ["r", "s", "t"]) {
+                            Ok(values) => values[0]
+                                .as_deref()
+                                .and_then(parse_cell_reference)
+                                .map(|(row, col)| {
+                                    running_col = col;
+                                    Some((row, col))
+                                })
+                                .unwrap_or_else(|| Some((running_row, running_col))),
+                            Err(()) => return None,
+                        };
+                    }
+                    // 格外的 f/v/is：reader 外层循环无对应臂，忽略。
+                    _ => {}
                 }
-                _ => {}
-            },
-            Ok(Event::Empty(element)) if element.local_name().as_ref() == "f" => {
-                // 自闭合 `<f/>` 无文本：reader 推送空串区间，格值仍为空、
-                // 进不了 `worksheet_formula` 的推送集，跨度不受影响。
-                formula_cell = current_cell;
-                pending_array = None;
             }
+            // expand_empty_elements=true：自闭合标签已展开为 Start+End 对，
+            // 本走查不会收到 Empty 事件（reader 同配置）。
+            Ok(Event::Empty(_)) => {}
             Ok(Event::Text(text)) => {
-                if let Some((_, _, saw_text)) = pending_array.as_mut() {
-                    if !text.is_empty() {
-                        *saw_text = true;
+                if f_open > 0 && swallow.is_empty() {
+                    if let Some((_, _, saw_text)) = pending_array.as_mut() {
+                        if !text.is_empty() {
+                            *saw_text = true;
+                        }
                     }
                 }
             }
             Ok(Event::GeneralRef(_)) => {
                 // 实体引用展开至少一个字符（reader 的
                 // `unescape_entity_to_buffer` 同向累积）。
-                if let Some((_, _, saw_text)) = pending_array.as_mut() {
-                    *saw_text = true;
+                if f_open > 0 && swallow.is_empty() {
+                    if let Some((_, _, saw_text)) = pending_array.as_mut() {
+                        *saw_text = true;
+                    }
                 }
             }
-            Ok(Event::End(element)) => match element.local_name().as_ref() {
-                "c" => {
+            Ok(Event::End(element)) => {
+                let name = element.local_name().as_ref().as_bytes().to_vec();
+                if let Some(opener) = swallow.last() {
+                    if name == *opener {
+                        swallow.pop();
+                    }
+                    continue;
+                }
+                if f_open > 0 {
+                    // reader 的 read_formula 在第一个 `</f>` 处收束——提交
+                    // 锚点区间；其后多余的 `</f>`（外层闭标签）到不了
+                    // reader 的单元格循环，忽略。
+                    if name == b"f" {
+                        if let Some((start, end, saw_text)) = pending_array.take() {
+                            if saw_text {
+                                if active_arrays.len() >= MAX_ARRAY_FORMULA_RANGES {
+                                    // 区间数超帽：守卫自身的成员判定成本必须
+                                    // 封顶（reader 侧成本由其解析的 XML 体量
+                                    // 约束），按整表未知跨度 fail closed。
+                                    return None;
+                                }
+                                active_arrays.push((start, end));
+                            }
+                        }
+                        f_open = 0;
+                    }
+                    continue;
+                }
+                if !cell_open {
+                    // reader 外层循环的 End 臂只认 row/sheetData（c 在
+                    // cell_open 分支处理）；杂散闭标签（无开启的 `</c>`、
+                    // `</f>`）到不了 reader 的单元格循环，忽略。
+                    if name == b"row" {
+                        running_row += 1;
+                        running_col = 0;
+                    }
+                    continue;
+                }
+                if name == b"c" {
+                    cell_open = false;
                     if let Some((row, col)) = formula_cell.take() {
                         max_row = max_row.max(row);
                         max_col = max_col.max(col);
                     } else if let Some((row, col)) = current_cell {
-                        // 无自有 `<f>` 的单元格：reader 落到
-                        // `array_formula_at(pos)`——区间内即产出公式文本并
-                        // 被推送（cells_reader.rs:489-501），必须折进跨度。
+                        // 无自有 `<f>` 的格：reader 落到
+                        // `array_formula_at(pos)`——retain 以"被走查格的
+                        // 行"为键、惰性发生在成员判定之前
+                        // （cells_reader.rs:493-501）。空 `<row r="..."/>`
+                        // 行不触发格走查，也就不触发 retain——把 retain
+                        // 放在 `</row>`（按运行行）会提前丢弃 reader 仍然
+                        // 生效的区间。
+                        active_arrays.retain(|&(_, end)| end.0 >= row);
                         if active_arrays.iter().any(
                             |&((start_row, start_col), (end_row, end_col))| {
                                 row >= start_row
@@ -487,35 +594,14 @@ fn formula_cell_span(xml: &str) -> Option<(u64, u64)> {
                         }
                     }
                     // calamine advances the running column once per cell
-                    // (explicit-r and r-less alike — next_formula's
-                    // `self.col_index += 1` runs on the shared cell path).
+                    // (explicit-r and r-less alike — the shared cell
+                    // path's `self.col_index += 1`).
                     running_col += 1;
                     current_cell = None;
                 }
-                "f" => {
-                    if let Some((start, end, saw_text)) = pending_array.take() {
-                        if saw_text {
-                            if active_arrays.len() >= MAX_ARRAY_FORMULA_RANGES {
-                                // 区间数超帽：守卫自身的成员判定成本必须封顶
-                                // （reader 侧成本由其解析的 XML 体量约束），
-                                // 按整表未知跨度 fail closed。
-                                return None;
-                            }
-                            active_arrays.push((start, end));
-                        }
-                    }
-                }
-                "row" => {
-                    // `</row>`: calamine bumps the running row and resets
-                    // the running column (the End(row) arm).
-                    running_row += 1;
-                    running_col = 0;
-                    // 区间终点行已越过运行行的不会再命中后续单元格
-                    // （reader 的 `array_formula_at` retain 同向）。
-                    active_arrays.retain(|(_, end)| end.0 >= running_row);
-                }
-                _ => {}
-            },
+                // 格内未闭 c 直接 `</row>`：reader 卡在内层格循环直到
+                // Eof 报错（无产出），忽略该事件同向安全。
+            }
             Ok(Event::Eof) => break,
             // Parse failure = unknown span, not a partial span: returning
             // the rows counted so far would unlock a sheet whose real
@@ -574,19 +660,23 @@ fn parse_dimension_range(range: &str) -> Option<((u64, u64), (u64, u64))> {
     }
 }
 
-/// `<f>` 起始标签的数组公式区间。属性取 raw 值、首匹配（镜像 reader 的
-/// `get_attrs!(e, "t" => t, "si" => si, "ref" => ref_)`——`iter_raw_attrs`
-/// 不做实体解码或空白归一化）。`Ok(None)` = 非数组公式或 `t="array"` 但
-/// 无 `ref`（reader 同点静默跳过、不推送区间）；`Err(())` = 数组公式但
-/// `ref` 畸形/越界（`get_dimension` 报错中止整表公式读取，无产出）。
-fn array_formula_range(element: &BytesStart<'_>) -> Result<Option<((u64, u64), (u64, u64))>, ()> {
-    if attr_raw(element, "t").as_deref() != Some("array") {
+/// `<f>` 起始标签的数组公式区间判定，属性值来自 [`attrs_last`]（逐条镜像
+/// reader 的 `get_attrs!(e, "t" => t, "si" => si, "ref" => ref_)`——raw 完整
+/// 键名、末匹配胜出、found 计数早退）。`Ok(None)` = 非数组公式或
+/// `t="array"` 但无 `ref`（reader 同点静默跳过、不推送区间）；`Err(())` =
+/// 数组公式但 `ref` 畸形/越界（`get_dimension` 报错中止整表公式读取，
+/// 无产出）。
+fn array_formula_range_from(
+    t_attr: Option<&str>,
+    ref_attr: Option<&str>,
+) -> Result<Option<((u64, u64), (u64, u64))>, ()> {
+    if t_attr != Some("array") {
         return Ok(None);
     }
-    let Some(range) = attr_raw(element, "ref") else {
+    let Some(range) = ref_attr else {
         return Ok(None);
     };
-    Ok(parse_dimension_range(&range))
+    Ok(parse_dimension_range(range))
 }
 
 /// 注记文本会拼进 ingest 正文「一行 = 一条记录」的行网格，控制空白必须与值
@@ -631,18 +721,31 @@ fn attr(element: &BytesStart<'_>, key: &str) -> Option<String> {
         })
 }
 
-/// Raw (未归一化、未解码) 属性值，首匹配——镜像 calamine `get_attrs!` 的
-/// `iter_raw_attrs` 语义（关系表 Id/Target、`<f>` 的 t/ref 都走它：reader
-/// 不做实体解码，也不做制表符/换行空白归一化；`normalized_value` 会把
-/// `&#49;` 解成 `1`、把制表符归一成空格，解码碰撞会让守卫把键折叠到
-/// reader 眼里互不相同的条目上）。
-fn attr_raw(element: &BytesStart<'_>, key: &str) -> Option<String> {
-    element
-        .attributes()
-        .with_checks(false)
-        .flatten()
-        .find(|attribute| attribute.key.local_name().as_ref() == key)
-        .map(|attribute| attribute.value.into_owned())
+/// Raw（未解码、未归一化）属性读取——逐条镜像 calamine `get_attrs!`
+/// （cells_reader.rs:418、xlsx/mod.rs:824）：原始完整键名相等匹配（带前缀的
+/// 键不匹配），每个键的每次出现都覆盖前值（末匹配胜出），`found` 计数把
+/// 重复键也计入——凑齐全部键位即刻停走，其后的属性不再读取。畸形属性项在
+/// reader 侧经 `?` 中止整个读取（无产出），守卫按同方向整表放弃（`Err`）。
+fn attrs_last<const N: usize>(
+    element: &BytesStart<'_>,
+    keys: [&str; N],
+) -> Result<[Option<String>; N], ()> {
+    let mut values: [Option<String>; N] = std::array::from_fn(|_| None);
+    let mut found = 0usize;
+    for attribute in element.attributes().with_checks(false) {
+        let Ok(attribute) = attribute else {
+            return Err(());
+        };
+        let key = attribute.key.as_ref();
+        if let Some(slot) = keys.iter().position(|candidate| *candidate == key) {
+            values[slot] = Some(attribute.value.into_owned());
+            found += 1;
+            if found == N {
+                break;
+            }
+        }
+    }
+    Ok(values)
 }
 
 /// raw 属性值、末匹配——镜像 calamine `read_workbook` 的 raw 属性覆写循环
@@ -769,17 +872,31 @@ fn parse_relationship_targets(xml: &str) -> Result<HashMap<String, String>, Stri
                 if element.local_name().as_ref() == "Relationship" =>
             {
                 // raw Id/Target：reader 的 `read_relationships` 以 raw 值为键
-                // （`get_attrs!` → `iter_raw_attrs`），HashMap 插入让同 Id 的
-                // 后一个元素覆盖前一个；解码（`&#49;` → `1`）或空白归一化
-                // （制表符 → 空格）都会制造 reader 眼里不存在的键碰撞，把
+                // （`get_attrs!(e, "Id"/"Type"/"Target")` → `iter_raw_attrs`），
+                // HashMap 插入让同 Id 的后一个元素覆盖前一个；解码
+                // （`&#49;` → `1`）或空白归一化（制表符 → 空格）都会制造
+                // reader 眼里不存在的键碰撞。属性读取逐条镜像 `get_attrs!`
+                // （attrs_last：末匹配胜出 + found 计数早退）——重复
+                // `Target` 属性时 reader 取停走前的最后一个，首匹配会把
                 // 守卫引向与 reader 不同的工作表。
-                if let (Some(id), Some(target)) =
-                    (attr_raw(&element, "Id"), attr_raw(&element, "Target"))
-                {
-                    targets.insert(id, target);
+                match attrs_last(&element, ["Id", "Type", "Target"]) {
+                    Ok([id, rel_type, target]) => {
+                        let _ = rel_type;
+                        if let Some(id) = id {
+                            // reader 同点：target 缺失按 unwrap_or_default
+                            // 以空串入表（后续按该 id 解析到空路径 → 打开
+                            // 失败），守卫保持同键同值。
+                            targets.insert(id, target.unwrap_or_default());
+                        }
+                    }
+                    Err(()) => return Err("解析 XLSX relationships 属性失败".to_string()),
                 }
             }
-            Ok(Event::Eof) => break,
+            // reader 在第一个 `</Relationships>` 处收束（xlsx/mod.rs:831）；
+            // 其后第二个 `<Relationships>` 块对同 id 的重定义到不了 reader
+            // ——守卫若读到 Eof 就会被重定义引向更小的表。
+            Ok(Event::End(element)) if element.local_name().as_ref() == "Relationships" => break,
+            Ok(Event::Eof) => return Err("XLSX relationships 在闭合前结束".to_string()),
             Err(error) => return Err(format!("解析 XLSX relationships 失败: {error}")),
             _ => {}
         }
@@ -1484,6 +1601,183 @@ mod tests {
         assert!(
             !formula_extraction_allowed(&limits, "Map"),
             "raw 键 `rId&#32;1` 必须解析到 huge.xml（reader 同键，未经空白归一化）"
+        );
+    }
+
+    /// 最小受守卫工作簿：sheet 名固定 Map / r:id=rId1，工作表关系表与
+    /// 附加文件由用例给足，便于逐洞构造敌意包。
+    #[cfg(test)]
+    fn guarded_package(workbook_rels: &str, extra_files: &[(&str, &str)]) -> Vec<u8> {
+        let mut files = vec![
+            ("[Content_Types].xml", TEST_CONTENT_TYPES.to_string()),
+            (
+                "_rels/.rels",
+                r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#.to_string(),
+            ),
+            (
+                "xl/workbook.xml",
+                r#"<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Map" sheetId="1" r:id="rId1"/></sheets></workbook>"#.to_string(),
+            ),
+            ("xl/_rels/workbook.xml.rels", workbook_rels.to_string()),
+        ];
+        files.extend(
+            extra_files
+                .iter()
+                .map(|(path, content)| (*path, content.to_string())),
+        );
+        let refs: Vec<(&str, &str)> = files
+            .iter()
+            .map(|(path, content)| (*path, content.as_str()))
+            .collect();
+        xlsx_fixture(&refs)
+    }
+
+    /// 远端公式格把张成撑到 (100000, 1004) ≈ 1.004 亿格（> 4M 预扫帽）。
+    #[cfg(test)]
+    const HUGE_WORKSHEET: &str = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><f>SUM(1)</f><v>1</v></c></row><row r="100000"><c r="ALP100000"><f>SUM(1)</f></c></row></sheetData></worksheet>"#;
+
+    #[cfg(test)]
+    const TINY_WORKSHEET: &str = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><f>SUM(1)</f></c></row></sheetData></worksheet>"#;
+
+    #[cfg(test)]
+    const STANDARD_WORKBOOK_RELS: &str = r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#;
+
+    /// `get_attrs!` 末匹配镜像（`<f>` 的重复 `ref`）：reader 的 3 键读取对
+    /// 每个键的每次出现都覆盖前值（attrs.rs:153-182 的 `get_attrs!` 宏），
+    /// 重复 `ref` 时取最后一个——首匹配会把守卫钉在小区间上，而 reader
+    /// 会推送大区间内被走查的格。
+    #[test]
+    fn duplicate_f_ref_takes_the_readers_last() {
+        let worksheet = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><f t="array" ref="B2:C3" ref="A2:ALP100000">1</f><v>1</v></c></row><row r="100000"><c r="ALP100000"/></row></sheetData></worksheet>"#;
+        let bytes = guarded_package(
+            STANDARD_WORKBOOK_RELS,
+            &[("xl/worksheets/sheet1.xml", worksheet)],
+        );
+        let limits = xlsx_formula_span_limits(&bytes);
+        assert_eq!(
+            xlsx_formula_span_map(&bytes).get("Map"),
+            Some(&(100_000, 1_004)),
+            "末匹配 ref=A2:ALP100000：走到的远端格必须折进跨度"
+        );
+        assert!(!formula_extraction_allowed(&limits, "Map"));
+    }
+
+    /// `get_attrs!` 末匹配镜像（`<c>` 的重复 `r`）：格位置读取同样是 3 键
+    /// `get_attrs!(c, "r"/"s"/"t")`（cells_reader.rs:278/352/555，末匹配 +
+    /// 计数早退）——重复 `r` 时 reader 以最后一个定位，首匹配把守卫的
+    /// 格位留在原地。
+    #[test]
+    fn duplicate_cell_r_takes_the_readers_last() {
+        let worksheet = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" r="ALP100000"><f>SUM(1)</f></c></row></sheetData></worksheet>"#;
+        let bytes = guarded_package(
+            STANDARD_WORKBOOK_RELS,
+            &[("xl/worksheets/sheet1.xml", worksheet)],
+        );
+        let limits = xlsx_formula_span_limits(&bytes);
+        assert_eq!(
+            xlsx_formula_span_map(&bytes).get("Map"),
+            Some(&(100_000, 1_004)),
+            "末匹配 r=ALP100000：公式格必须落在 reader 实际推送的位置"
+        );
+        assert!(!formula_extraction_allowed(&limits, "Map"));
+    }
+
+    /// 关系表只在第一个 `</Relationships>` 块内读取（xlsx/mod.rs:831 同款
+    /// 收束）：其后第二个块对同 id 的重定义到不了 reader——守卫若读到
+    /// Eof，重定义会把守卫引向 tiny 而 reader 打开 huge。
+    #[test]
+    fn second_relationships_block_never_reaches_the_guard() {
+        let rels = r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/huge.xml"/></Relationships><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/tiny.xml"/></Relationships>"#;
+        let bytes = guarded_package(
+            rels,
+            &[
+                ("xl/worksheets/huge.xml", HUGE_WORKSHEET),
+                ("xl/worksheets/tiny.xml", TINY_WORKSHEET),
+            ],
+        );
+        let limits = xlsx_formula_span_limits(&bytes);
+        assert!(
+            !formula_extraction_allowed(&limits, "Map"),
+            "rId1 必须解析到第一块的 huge.xml（reader 同款收束）"
+        );
+    }
+
+    /// 区间 retain 惰性镜像：reader 只在真正走查到无自有公式的格时
+    /// （`array_formula_at(pos)`，cells_reader.rs:493-501）以该格行为键做
+    /// retain——空 `<row r="..."/>` 行不触发格走查，区间必须存活到远端
+    /// 格。放在 `</row>`（按运行行）会把区间提前丢弃。
+    #[test]
+    fn empty_row_does_not_retire_array_ranges() {
+        let worksheet = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><f t="array" ref="A2:ALP100000">1</f><v>1</v></c></row><row r="5000000"/><row r="100000"><c r="ALP100000"/></row></sheetData></worksheet>"#;
+        let bytes = guarded_package(
+            STANDARD_WORKBOOK_RELS,
+            &[("xl/worksheets/sheet1.xml", worksheet)],
+        );
+        let limits = xlsx_formula_span_limits(&bytes);
+        assert_eq!(
+            xlsx_formula_span_map(&bytes).get("Map"),
+            Some(&(100_000, 1_004)),
+            "远端走查格落在区间内且区间未被空行提前丢弃，必须折进跨度"
+        );
+        assert!(!formula_extraction_allowed(&limits, "Map"));
+    }
+
+    /// 嵌套 `<f>` 不重读属性：reader 的 `read_formula` 忽略嵌套 Start、在
+    /// 第一个 `</f>` 处收束并沿用外层元素的 t/ref（cells_reader.rs:886-903）
+    /// ——守卫若在嵌套 `<f>` 处重置区间，reader 仍会推送的外层 ref 就逃出
+    /// 预扫。
+    #[test]
+    fn nested_f_keeps_the_outer_array_range() {
+        let worksheet = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><f t="array" ref="A2:ALP100000"><f>x</f></f><v>1</v></c></row><row r="100000"><c r="ALP100000"/></row></sheetData></worksheet>"#;
+        let bytes = guarded_package(
+            STANDARD_WORKBOOK_RELS,
+            &[("xl/worksheets/sheet1.xml", worksheet)],
+        );
+        let limits = xlsx_formula_span_limits(&bytes);
+        assert_eq!(
+            xlsx_formula_span_map(&bytes).get("Map"),
+            Some(&(100_000, 1_004)),
+            "外层 ref 区间与嵌套文本（saw_text）都必须存活到远端格"
+        );
+        assert!(!formula_extraction_allowed(&limits, "Map"));
+    }
+
+    /// `<v>`/`<is>` 子树被 reader 的 `read_to_end_into` 整体吞掉
+    /// （cells_reader.rs:877-885）——其内部嵌套的 `<c r="A1"/>` 到不了
+    /// 单元格循环；守卫若据其重锚当前格，外层远端格位就永远折不进跨度。
+    #[test]
+    fn value_subtree_hides_nested_cells() {
+        let worksheet = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><f>SUM(1)</f><v>1</v></c></row><row r="100000"><c r="ALP100000"><v><c r="A1"/></v><f>SUM(1)</f></c></row></sheetData></worksheet>"#;
+        let bytes = guarded_package(
+            STANDARD_WORKBOOK_RELS,
+            &[("xl/worksheets/sheet1.xml", worksheet)],
+        );
+        let limits = xlsx_formula_span_limits(&bytes);
+        assert_eq!(
+            xlsx_formula_span_map(&bytes).get("Map"),
+            Some(&(100_000, 1_004)),
+            "外层格位 (99999,1003) 必须折进跨度（嵌套 <c> 在 reader 眼里不存在）"
+        );
+        assert!(!formula_extraction_allowed(&limits, "Map"));
+    }
+
+    /// 关系表元素的重复 `Target` 属性：`get_attrs!` 对每个键的每次出现都
+    /// 覆盖（attrs.rs:153-182），无 `Type` 时 found 计数靠 Target 自身凑
+    /// 齐 3——reader 取停走前的最后一个 Target。首匹配会把守卫引向 tiny。
+    #[test]
+    fn duplicate_relationship_target_takes_the_readers_last() {
+        let rels = r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Target="worksheets/tiny.xml" Target="worksheets/huge.xml"/></Relationships>"#;
+        let bytes = guarded_package(
+            rels,
+            &[
+                ("xl/worksheets/huge.xml", HUGE_WORKSHEET),
+                ("xl/worksheets/tiny.xml", TINY_WORKSHEET),
+            ],
+        );
+        let limits = xlsx_formula_span_limits(&bytes);
+        assert!(
+            !formula_extraction_allowed(&limits, "Map"),
+            "末匹配 Target=huge.xml：守卫必须量 reader 实际打开的工作表"
         );
     }
 
