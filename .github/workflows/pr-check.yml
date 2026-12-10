@@ -3122,6 +3122,27 @@ jobs:
       - name: 安装构建依赖
         run: npm --prefix pinvou3-app ci --prefer-offline --no-audit
 
+      # TEMPORARY DIAGNOSTIC (round-6 CI investigation): since the parent
+      # advance to 24f816d1e, `pinvu3-app/package.json` and the whole
+      # `pinvu3-app/tests/` subtree vanish mid-job on this leg right after
+      # the Windows runtime/nsis contract steps (runs 48486619637,
+      # 148964137772, 148976718152 — the checked-out merge ref provably
+      # contains them, and both paths Test-Path False right after the nsis
+      # step). This pre-runtime snapshot + the pet step running BEFORE the
+      # runtime contracts localize the deletion window for the parent-side
+      # fix; remove once #940 lands it.
+      - name: Pet gate checkout-state diagnostic (pre-runtime)
+        run: |
+          Test-Path pinvu3-app/package.json
+          Test-Path pinvu3-app/tests/pet_asset_validation_gate.test.mjs
+
+      # The pet gate is hermetic (Node built-ins only, staged temp roots),
+      # so it runs BEFORE the Windows runtime contracts: those steps have
+      # been leaving the checkout partially deleted since the parent's
+      # round-9 fixwave, and the pet leg must not inherit that.
+      - name: Pet asset validation gate suite
+        run: node --test pinvu3-app/tests/pet_asset_validation_gate.test.mjs
+
       # One npm invocation per step: a multi-command pwsh run block only
       # reports the last command's exit code, so a harness that dies before
       # its assertions would be masked by the next command's success.
@@ -3146,26 +3167,21 @@ jobs:
       # the raw Node error paths); its symlink fixtures skip themselves on a
       # runner without symlink privilege instead of failing, and the FIFO
       # fixture probes mkfifo EFFECTIVITY (Git-for-Windows ships an mkfifo
-      # whose FIFO is not Node-visible) instead of mere availability. This
-      # step invokes node directly: an `npm --prefix` invocation here hit an
-      # intermittent Windows ENOENT on pinvu3-app/package.json (run 48486619637)
-      # four identical sibling invocations earlier in the same job read it fine.
-      # TEMPORARY DIAGNOSTIC (round-6 CI investigation): the pet test file
-      # and pinvu3-app/package.json have gone missing mid-job on this leg
-      # (runs 48486619637/148964137772) although the checked-out merge ref
-      # provably contains them. Remove once the deletion window is found.
-      - name: Pet gate checkout-state diagnostic
+      # whose FIFO is not Node-visible) instead of mere availability.
+      # TEMPORARY DIAGNOSTIC (round-6 CI investigation): the post-runtime
+      # half of the bisect — the pre-runtime diagnostic right after npm ci
+      # reports both paths True; reading False here localizes the deletion
+      # to the Windows runtime/nsis contract steps above (present since the
+      # parent advance to 24f816d1e; #940 owes the fix). Remove both
+      # diagnostics once #940 lands it.
+      - name: Pet gate checkout-state diagnostic (post-runtime)
         run: |
-          git rev-parse HEAD
-          git status --porcelain | Select-Object -First 5
           Test-Path pinvu3-app/package.json
           Test-Path pinvu3-app/tests/pet_asset_validation_gate.test.mjs
-          Get-ChildItem pinvu3-app/tests -Name -Filter 'pet_asset*'
-      - name: Pet asset validation gate suite
-        run: node --test pinvu3-app/tests/pet_asset_validation_gate.test.mjs
+          Get-ChildItem pinvu3-app -Name | Select-Object -First 25
 
       - name: Windows ACP bridge runtime smoke
-        run: npm --prefix pinvou3-app run test:codex-acp-windows-runtime
+        run: npm --prefix pinvu3-app run test:codex-acp-windows-runtime
 
   macos-codex-runtime-test:
     name: macos-codex-runtime-test
