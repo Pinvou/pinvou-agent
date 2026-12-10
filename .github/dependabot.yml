@@ -1,0 +1,93 @@
+# Dependabot refresh cadence. Deliberately scoped:
+# - No `submodules` ecosystem: the CodeWhale gitlink is advanced through the
+#   manual fork-guard flow (fingerprints + behavior tests + guard script);
+#   automated submodule PRs would bypass that guard.
+# - Each ecosystem entry is a separate schedule stream, all weekly, capped at
+#   5 open PRs each. Minor/patch updates are grouped into one PR per
+#   ecosystem; major updates always open their own PR.
+version: 2
+updates:
+  # Reusable workflows and SHA-pinned actions across all workflows.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      minor-and-patch:
+        update-types:
+          - "minor"
+          - "patch"
+
+  # Frontend application.
+  - package-ecosystem: npm
+    directory: /pinvou3-app
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      minor-and-patch:
+        update-types:
+          - "minor"
+          - "patch"
+
+  # Remote-control relay service.
+  - package-ecosystem: npm
+    directory: /remote-control-relay
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      minor-and-patch:
+        update-types:
+          - "minor"
+          - "patch"
+
+  # Vendored codex bridge runtime sources (staged by
+  # pinvou3-app/scripts/prepare-codex-bridge-runtime.sh).
+  - package-ecosystem: npm
+    directory: /pinvou3-app/scripts/codex-bridge-runtime
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      minor-and-patch:
+        update-types:
+          - "minor"
+          - "patch"
+
+  # Tauri engine workspace.
+  - package-ecosystem: cargo
+    directory: /pinvou3-app/src-tauri
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      minor-and-patch:
+        update-types:
+          - "minor"
+          - "patch"
+
+  # Standalone knowledge server crate.
+  - package-ecosystem: cargo
+    directory: /pinvou-knowledge
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      minor-and-patch:
+        update-types:
+          - "minor"
+          - "patch"
+
+  # CLI workspace.
+  - package-ecosystem: cargo
+    directory: /pinvou-cli
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      minor-and-patch:
+        update-types:
+          - "minor"
+          - "patch"
