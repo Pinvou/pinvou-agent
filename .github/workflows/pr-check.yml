@@ -3150,6 +3150,17 @@ jobs:
       # step invokes node directly: an `npm --prefix` invocation here hit an
       # intermittent Windows ENOENT on pinvu3-app/package.json (run 48486619637)
       # four identical sibling invocations earlier in the same job read it fine.
+      # TEMPORARY DIAGNOSTIC (round-6 CI investigation): the pet test file
+      # and pinvu3-app/package.json have gone missing mid-job on this leg
+      # (runs 48486619637/148964137772) although the checked-out merge ref
+      # provably contains them. Remove once the deletion window is found.
+      - name: Pet gate checkout-state diagnostic
+        run: |
+          git rev-parse HEAD
+          git status --porcelain | Select-Object -First 5
+          Test-Path pinvu3-app/package.json
+          Test-Path pinvu3-app/tests/pet_asset_validation_gate.test.mjs
+          Get-ChildItem pinvu3-app/tests -Name -Filter 'pet_asset*'
       - name: Pet asset validation gate suite
         run: node --test pinvu3-app/tests/pet_asset_validation_gate.test.mjs
 
