@@ -26,6 +26,10 @@ import reactHooks from 'eslint-plugin-react-hooks';
 import importX from 'eslint-plugin-import-x';
 import jsdoc from 'eslint-plugin-jsdoc';
 import unicorn from 'eslint-plugin-unicorn';
+// TypeScript 6/7 hold (2026-12 deps sweep): ts-api-utils (pulled in by
+// eslint-plugin-sonarjs) and madge/typescript-estree fail at module load on
+// TypeScript 6+; the JS tooling ecosystem pins the TS5 API. Stay on the TS
+// 5.x line until those packages declare support for the new majors.
 import sonarjs from 'eslint-plugin-sonarjs';
 import nPlugin from 'eslint-plugin-n';
 import eslintReact from '@eslint-react/eslint-plugin';
@@ -250,7 +254,7 @@ export default defineConfig([
     plugins: { n: nPlugin, jsdoc, unicorn, sonarjs, 'import-x': importX },
     settings: {
       'import-x/resolver': { node: { extensions: ['.js', '.mjs'] } },
-      // CI runs Node 24; local dev tracks latest 22.x (>= 22.16, where
+      // CI runs Node 26; local dev tracks latest 22.x (>= 22.16, where
       // import.meta.dirname landed). Pinning the n plugin to that dev floor
       // stops it from falling back to its built-in >=16 floor and flagging
       // every modern builtin.

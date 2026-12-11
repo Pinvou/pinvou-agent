@@ -73,6 +73,9 @@ serde = { version = "1.0", features = ["derive"] }
 semver = "1"
 toml = "1"
 log = "0.4"
+# Tauri 3 hold (2026-12 sweep): the 3.x line is alpha-only with no OS-floor
+# commitments; macOS 11 / glibc 2.35 remain the shipped floors — revisit after
+# a stable 3.x declares them.
 tauri = { version = "2.13", features = ["unstable"] }
 tauri-plugin-log = "2"
 tauri-plugin-dialog = "2"
