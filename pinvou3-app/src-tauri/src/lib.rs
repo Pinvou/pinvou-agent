@@ -5,16 +5,11 @@ mod core;
 pub mod features;
 pub mod platform;
 
-// The Windows unit-test harness imports TaskDialogIndirect. Link the same
-// Common Controls v6 manifest resource as the Tauri executable so the loader
-// can start the harness before any Rust test code runs.
-#[cfg(all(test, target_os = "windows", target_env = "msvc"))]
-#[link(
-    name = "pinvou3_lib_test_resource",
-    kind = "static",
-    modifiers = "+whole-archive"
-)]
-unsafe extern "C" {}
+// The Windows unit-test harness imports TaskDialogIndirect and needs the
+// Common Controls v6 manifest. tauri-build 2.8 links the resource into every
+// artifact (compile_for_everything), including this harness, so no cfg(test)
+// #[link] is needed anymore; the former pinvou3_lib_test_resource workaround
+// now duplicates the resource and breaks the test link under lld-link.
 
 use std::io::Write as _;
 
