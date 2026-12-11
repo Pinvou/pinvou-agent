@@ -1190,7 +1190,24 @@ pub fn preferred_live_turn(session_id: &str, epoch: Option<u64>) -> PreferredLiv
     };
     match queue.iter().rev().find(|turn| turn.epoch == Some(epoch)) {
         Some(turn) => PreferredLiveTurn::Resolved(turn.turn_id.clone()),
-        None => PreferredLiveTurn::Unresolved,
+        None => {
+            // round-11 审：队列里一个携带 epoch 的条目都没有时回落
+            // Unrequested（末条开启行规则）。典型场景：计划执行的轮次以
+            // 无 epoch 形态注册（`start_turn`），提交后读取面携带的却是
+            // 提交时划定的预约 epoch——原样 Unresolved 会让「计划执行 ⇒
+            // Unrequested」的分支在生产永远不可达，运行中的自动化在
+            // 重载/后台恢复后永远拿不到 live 标记。队列里没有 epoch 条目，
+            // 就不存在会被遮蔽的 epoch 命中；Unresolved 臂防御的两个场景
+            // （发送方登记与 bind 之间的微窗口、陈旧 epoch 条目遮蔽——
+            // 迟登记作废条目会把已作废轮次标成 live）都以存在 Some(_)
+            // 条目为前提，防御不变。
+            let any_bound = queue.iter().any(|turn| turn.epoch.is_some());
+            if any_bound {
+                PreferredLiveTurn::Unresolved
+            } else {
+                PreferredLiveTurn::Unrequested
+            }
+        }
     }
 }
 
@@ -1203,9 +1220,14 @@ pub fn preferred_live_turn(session_id: &str, epoch: Option<u64>) -> PreferredLiv
 /// - `Resolved(id)`:只标该 id 的无终态开行(有效预约的轮次——迟登记的
 ///   作废条目不得遮住仍在飞的轮,2026-11-27 review 指控 6);该行尚未落盘
 ///   或已闭合时本次不标任何行。
-/// - `Unresolved`(有效预约存在、但注册表里没有携带该 epoch 的条目):
-///   **不标任何行**,绝不回落「最后一条开启行」——那正是 preferred 机制要
-///   击败的遮蔽规则,会把已作废的迟到登记标成 live(round-4 m-22/F2)。
+/// - `Unresolved`(有效预约存在、且注册表里有携带 epoch 的条目但没有命中
+///   该 epoch 的):**不标任何行**,绝不回落「最后一条开启行」——那正是
+///   preferred 机制要击败的遮蔽规则,会把已作废的迟到登记标成 live
+///   (round-4 m-22/F2)。
+/// - `Unresolved` 的例外(round-11 审):注册表条目**全部**不带 epoch 时
+///   (典型:计划执行的轮次以无 epoch 形态注册,而读取面携带提交时划定的
+///   预约 epoch),按 `Unrequested` 回落——没有 epoch 条目就不存在会被
+///   遮蔽的命中,原样不标会让「计划执行」分支在生产永远不可达。
 /// - `Unrequested`(自主轮次、池查询失败、计划执行等无预约发送):回退既有
 ///   规则——最后一条无终态开行。
 ///
@@ -3941,7 +3963,66 @@ mod tests {
         let _ = std::fs::remove_dir_all(tmp);
     }
 
-    /// 未开始的拒绝按提交令牌收口(2026-11-27 review 指控 6):TurnComplete
+    /// round-11 审：全无 epoch 条目的队列（计划执行的轮次以 `start_turn`
+    /// 无 epoch 形态注册，提交后读取面携带提交时划定的预约 epoch）回落
+    /// `Unrequested`——原样不标会让「计划执行」分支在生产永不可达，运行中
+    /// 的自动化在重载后渲染成已中断。队列一旦存在任何 epoch 条目，未命中
+    /// 仍必须 Unresolved（遮蔽防御不变）。
+    #[test]
+    fn scheduled_epochless_queue_falls_back_but_bound_miss_stays_unresolved() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let tmp = std::env::temp_dir().join(format!(
+            "pinvou3-timing-sched-fallback-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        // SAFETY: ENV_LOCK serializes process environment changes in tests.
+        unsafe { std::env::set_var("PINVOU3_HOME", &tmp) };
+
+        // 混合队列：计划轮（无 epoch）+ 携带 epoch 的条目。未命中仍是
+        // Unresolved——遮蔽防御以「存在 epoch 条目」为前提，不受影响。
+        let sid_mixed = "session-sched-mixed";
+        let _scheduled = start_turn(sid_mixed);
+        let bound = start_turn(sid_mixed);
+        assert!(bind_turn_epoch(sid_mixed, &bound, 3));
+        assert_eq!(
+            preferred_live_turn(sid_mixed, Some(99)),
+            PreferredLiveTurn::Unresolved,
+            "a miss with bound entries present must stay unresolved"
+        );
+
+        // 纯计划队列：全部条目无 epoch → 回落 Unrequested，末条开行（就是
+        // 运行中的计划轮）拿到 live 标记。
+        let sid_sched = "session-sched-pure";
+        let scheduled = start_turn(sid_sched);
+        assert_eq!(
+            preferred_live_turn(sid_sched, Some(7)),
+            PreferredLiveTurn::Unrequested,
+            "an epochless queue must fall back to the legacy rule"
+        );
+        let mut events = read_timeline(sid_sched).unwrap();
+        mark_live_open_turn(
+            &mut events,
+            &in_flight_turns(sid_sched),
+            &PreferredLiveTurn::Unrequested,
+        );
+        let flagged: Vec<&str> = events
+            .iter()
+            .filter(|event| event.live)
+            .map(|event| event.turn_id.as_str())
+            .collect();
+        assert_eq!(
+            flagged,
+            vec![scheduled.as_str()],
+            "the running scheduled turn must receive the live flag on reload"
+        );
+
+        clear_session(sid_mixed);
+        clear_session(sid_sched);
+        let _ = std::fs::remove_dir_all(tmp);
+    }
     /// 原样回传提交令牌,弃用令牌退回按队尾选择会把拒绝记到别的登记上;
     /// 按令牌命中 submit 时绑定的条目,另一条登记不受影响。令牌未命中时
     /// 携带身份的队尾保留给其自身收口路径(既有守卫不变)。
