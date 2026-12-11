@@ -731,12 +731,15 @@ test('a symlinked asset root must fail the gate', (t) => {
 });
 
 test('the suite did not silently skip whole fixture families (skip guard)', () => {
-  // Seven legs can legitimately skip: five symlink fixtures on a runner
-  // without symlink privilege and two mkfifo fixtures without an effective
-  // mkfifo. Anything beyond that means whole families stopped running, so
-  // the suite went green while testing nothing — fail loudly instead.
+  // Round-8 bound fix: the comment said seven symlink legs + two mkfifo
+  // fixtures (nine skippable sites — there are seven `linkOrSkip` call
+  // sites and two mkfifo probes) while the guard allowed five, so a
+  // symlink-unprivileged runner false-red the suite on legitimate skips.
+  // The bound now matches the real skippable-site census; anything beyond
+  // nine means whole families stopped running, so the suite went green
+  // while testing nothing — fail loudly instead.
   assert.ok(
-    skipCount <= 5,
+    skipCount <= 9,
     `${skipCount} legs skipped: whole fixture families are not running on this host`,
   );
 });
