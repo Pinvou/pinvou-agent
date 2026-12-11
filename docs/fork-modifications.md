@@ -2078,3 +2078,33 @@ noted as mutant-survivability nets.
   registers a loud skip off win32; `tests/codex_acp_windows_contract.test.js`
   exercises the `validateNodeRuntime` no-options default (round-9's
   `spawn = spawnSync` default had zero coverage).
+
+## 2026-12-11 shared-cluster realign (split out of the #941 corpus)
+
+Two production behavior changes the #941 corpus was authored against, split
+into this PR so the behavior can be reviewed on its own; the corpus keeps the
+fuller reconciled suites and is stacked on this branch. Both changes carry
+same-PR behavior pins (`tests/stall_throttle_ring_retention.test.mjs`,
+`tests/queued_envelope_block_prefix.test.mjs`, RED-proven against the pre-fix
+code) and fingerprint needles in `scripts/fork-guard.sh`.
+
+- `src/shared/render-stage-probe.js`: `sweepStaleThrottled` retained the 10s
+  per-session stall-throttle window only while the sid was in
+  `currentBySession`; `finalize` deletes the entry there, so the first `begin`
+  after a finalize wiped the window and a sustained-stalling session
+  re-recorded on every stream cycle — flooding the bounded authority-sync
+  diagnostics stream, the exact positive-feedback loop the throttle exists to
+  prevent. The window is now retained until the sid leaves the 64-entry ring
+  buffer (`ringSessionIds` sweep), matching the bounded-state rationale of the
+  round-10 audit; strictly fewer records are emitted.
+- `src/shared/bridge-shared-helpers.js`: `provenanceAwarePayloadEnvelope`
+  gated the block-aware `<block><mark><body>` path behind
+  `bare === requested`, but `stripSceneProvenanceMark` strips the first mark
+  anywhere in the string, so `bare === requested` implies zero marks and the
+  inner `strippedRest !== rest` requirement was unsatisfiable — the whole
+  branch was dead code. A queued text starting with the canonical mention
+  block and carrying a strippable mark mid-payload (scheduled-task guide
+  prefix ahead of the block) took the misanchoring bare path and was refused.
+  The mention block is now detected independently of the strip result
+  (`hasBlockPrefix`); the branch body is unchanged and still byte-verifies the
+  payload body, so every previously-working input keeps its exact behavior.
