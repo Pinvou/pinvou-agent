@@ -1082,7 +1082,8 @@ own; #941 keeps the corpus and is stacked on this branch.
   (still per-violation `lineOfOffset`). Round-6 note: the adjacent
   suppression lookup inside `auditSource` WAS converted to the shared
   `indexedLineNumber` index in this PR (perf-only, behavior-identical —
-  disclosed below in the round-6 ride-alongs); only the violation push
+  disclosed in the round-5 section's ride-along bullet, whose itemization
+  round-6 completed); only the violation push
   path remains per-violation.
 - `tests/pet_asset_validation_gate.test.mjs` stages a complete app root
   (`scripts/`, `src/features/pet/`, `src/assets/pet/`) in a temp directory and
@@ -1096,8 +1097,9 @@ own; #941 keeps the corpus and is stacked on this branch.
 - Two base contract tests pin `build.js` text, so their anchors move with the
   gate in this PR: `tests/windows_runtime_packaging_contract.test.js` (the
   dev-only ONNX staging arm, and the positive build/bundle arm which now pins
-  the `usesValidatedNsisStaging(args) ? describeWindowsRuntime() :
-  stageWindowsRuntime()` expression) and
+  the gate's hoisted detector result — the ternary
+  `validatedNsisStaging ? describeWindowsRuntime() : stageWindowsRuntime()`
+  reading the single `usesValidatedNsisStaging(args)` call — and) and
   `tests/windows_rust_toolchain_contract.test.js` (the toolchain-before-staging
   ordering anchor, and the Tauri-entry wrapper injection anchor which now pins
   `return runTauri(...)`). The stacked corpus PR carries the rest of
@@ -1241,6 +1243,9 @@ additions:
   (`-t`, `-r`, `--runner`; `-t build bundle` previously mis-detected the
   subcommand index). The set is exported and pinned member-by-member —
   deleting any member previously passed the whole suite silently.
+  Round-6 note: that first pin iterated the set itself, so deleting a
+  member only shrank the loop; it was replaced by a hard-coded membership
+  `deepEqual` (see the round-6 wave).
 - The `--bundles none` conflict scan covers the attached-short real-type
   spellings (`-bmsi`, `-bnsis,deb`): unscanned, they sat next to the injected
   `--no-bundle`, where the CLI silently lets `--no-bundle` win and the
@@ -1532,3 +1537,129 @@ pre-fix code):
   stamps (a corrupt `true` currently fabricates a plausible sample);
   hard-code the unbounded number flags' range tails in the `parseArgs`
   message anchors (substring anchors currently admit a finite-max mutant).
+
+## Round-7 review wave (2026-12-11)
+
+A fresh 14-lane review on the tree re-planted onto the parent's round-10 tip
+(`4fca8ae85`) reproduced one P0 and one MAJOR scanner hole plus a set of edge
+classes; every fix below landed with its own pin (mutation-checked where
+noted), and the first bullet supersedes the round-6 verification narrative
+about the Windows CI leg:
+
+- `.github/workflows/pr-check.yml` (P0, record correction): the round-6 CI
+  commits spelled the app directory `pinvu3-app` (missing the `o`) on 9
+  lines — the self-heal step, the pet-gate step, the post-runtime
+  diagnostic, and a no-op-looking rewrite of the ACP smoke line. The real
+  directory is `pinvou3-app`, so `git checkout -- pinvu3-app` exited 1 on
+  every run (a pathspec error even on a pristine tree), the pet-gate and
+  ACP steps pointed at a nonexistent directory, and every `Test-Path`
+  diagnostic was born typo'd and printed False on every run. The
+  "intermittent Windows npm ENOENT" that started the round-6
+  vanishing-files investigation was this typo: the first misspelled commit
+  landed one commit before the run its successor cites, and the sibling
+  invocations that "read it fine" were the correctly spelled ones. The
+  host-side deleter and runner-image theories, the pre/post bisect, and
+  the "#940 owes the fix" hand-off are invalidated by this — the claimed
+  "pre-runtime diagnostic reports both paths True" cannot have come from
+  any run of these commits. The self-heal and diagnostic steps are removed
+  (their premise is gone), the ACP smoke line is restored, and the pet
+  gate runs through the sibling `npm --prefix` pattern (which also makes
+  the round-5 bullet above true). #940 owes no fix for this.
+- `scripts/tauri/build.js` (MAJOR, probed on the pinned CLI):
+  `targetTriple` missed the combined-short group spellings (`-dt X`,
+  `-dtX`, `-dt=X`) — round 6 closed the bare short forms and stopped
+  there, while `configSpecs`/`windowsBundleTargets`/`extractBundlesNone`
+  all carry the group expansion. A `-dt <triple>` cross build returned
+  null and shipped host-architecture overlays and sidecars with a
+  cross-arch main binary — the same wrong-package direction. The group arm
+  now reads all three forms (an attached-empty `-dt=` refuses like `-t=`
+  and never consumes the next token), with last-wins, loongarch64 and
+  `-bt` suppression rows. Mutation-checked: the new rows are RED against
+  the round-6 shape.
+- `scripts/tauri/build.js`: all four argv scanners (`tauriCommandIndex`,
+  `configSpecs`, `windowsBundleTargets`, `targetTriple`) stop at a bare
+  `--` and `extractBundlesNone` switches to pass-through there (it builds
+  the argv the CLI receives). Post-`--` tokens are positionals upstream,
+  so `bundle -- --config <staging> --bundles nsis` used to engage the gate
+  on a merged config that carries no staging overrides — installers
+  without the runtime. Refusing to see post-`--` flags is the safe
+  direction on every door; this closes the bare-`--` follow-up recorded
+  under round-4. Mutation-checked.
+- `scripts/tauri/build.js`: `windowsBundleTargets` no longer refuses a
+  dangling `--bundles`/`-b` at end-of-argv — `[<BUNDLES>...]` is a
+  multi-value option upstream and a zero-value request proceeds with the
+  default targets (probed); an explicit empty-string token stays refused.
+  The old refusal pins are inverted to pin the CLI-accurate verdict.
+- `scripts/tauri/build.js`: dev detection is value-aware —
+  `args.includes("dev")` (any flag VALUE spelled `dev`) became a
+  `tauriSubcommand` scan that skips value-taking-flag values, skips flag
+  tokens and stops at `--`; `tauriPhase` reads the same scan, so
+  `tauri -v dev` no longer logs `phase=command`.
+- `scripts/validate-pet-assets.mjs`: the release placeholder loop also
+  guards null (non-object) array elements (a `[null]` manifest still
+  crashed with the bare TypeError the round-5 comment claims was fixed);
+  the WebP chunk walk stays inside the DECLARED RIFF container (a
+  VP8X-only declared region followed by a trailing fake VP8L used to
+  return the fake chunk's dimensions — a header-valid junk file could pass
+  the cover leg outright; the fixtures' `vp8xWebp` builder was itself
+  under-declaring by the 4-byte WEBP marker, which the old walk masked);
+  the unregistered-atlas scan flags non-regular entries (a stray FIFO
+  named `*.webp` was silently invisible while the slot legs refuse the
+  same entry type); the manifest and registry reads refuse symlinks
+  through the shared helper; and a registry without a `PET_LOADERS`
+  export reports a formatted refusal instead of a bare TypeError.
+- `scripts/audit-compat.mjs`: `completesAtKeyword` accepts the anonymous
+  statement `@layer;` (valid CSS per css-cascade-5; the base scan flagged
+  it) — a directly-attached `;` is a token boundary while identifier
+  characters still extend the keyword. The walk's rationale comment
+  records the two conservative malformed-input divergences (a bare `{}`
+  component block in a plain declaration value re-opening rule-list
+  position; mismatched closers popping arbitrary frames) alongside the
+  documented false-negative direction — both fire in the base scan too,
+  so neither is a regression.
+- Pins: the runTauri exit-code propagation is pinned by value (both fake
+  children emitted `exit(0, null)`, so a constant-0 mutant passed the
+  whole suite silently while `main()` writes exactly that resolved value
+  to `process.exitCode`); the remaining three `linkOrSkip` call sites now
+  return after the skip (an unprivileged host used to render
+  `not ok … # SKIP` with a green exit, masking real regressions in those
+  legs); the pet suite gains a skip-tally guard (growth past the seven
+  legitimately skippable legs is red, not green-but-hollow); the
+  cross-build host-state `t.skip` returns instead of running on; the
+  conditional runtime/7zip block and the staged-symlink mutation skip
+  loudly (the latter via a privilege probe) instead of silently not
+  running or false-failing on unprivileged hosts; a win32-gated probe
+  pins `fs.realpathSync.native`'s Win32 normalization classes (8.3 short
+  name, trailing dot, `::$DATA`) that the realpath identity closure stands
+  on; the windows-runtime step anchor is `$`-anchored
+  (`test:windows-runtime-manifest` shared the prefix); the
+  nested-compound guard pins the `@layer` violation kind; and the vacuous
+  `engineTurnStarted` sample assertion (a field production never emits)
+  is dropped.
+- Corrections in place: the round-1 ternary wording now names the hoisted
+  form it actually pins; the round-4 `TAURI_VALUE_FLAGS` pin bullet notes
+  the round-6 hard-coded replacement superseded the iterating loop; the
+  round-1 pointer to the suppression-lookup disclosure now names the
+  round-5 ride-along bullet; the `knip.json` `ignoreBinaries: ["mkfifo"]`
+  ride-along (the pet fixture spawns mkfifo, and knip parses entry sources
+  for spawned binaries) is itemized here for the first time; and the
+  round-5 anchor batch is now counted (8 needles — 74 base + 14 + 8 + 3 =
+  99 before this wave).
+- Fingerprints: 14 new APP anchors pin the `--` stops, the bundles value
+  run, the attached-short none absorption and config spellings, the target
+  group arm, the dev scan, the WebP declared-container clamp, the
+  non-regular scan leg, the manifest lstat, the loader-map guard, the
+  `[null]` guard, the anonymous-`@layer` acceptance and the inverted cell;
+  the walk anchor is repinned from the shared `nextIdentAtDeclStart`
+  variable (13 matches — a partial revert of one registered walk behavior
+  kept it green) to the unique declaration-classification decision line,
+  and the space-form group-conflict anchor is repinned to its call site
+  (the bare call name matched its own dead declaration) — 113 anchors on
+  this wave's tree; the APP layer counts 115 with the parent's
+  relaxed-schema pair (round-11 of #940, advanced through this rebase).
+- Recorded follow-ups added, not fixed here:
+  `assertValidatedNsisStaging` validates manifest/config self-consistency
+  only, never against the base config — a crafted pair that consistently
+  lies about a nulled source key passes verification and silently drops
+  that resource from the merge (a distinct vector from the recorded
+  per-file sha256; same local-tamper trust family, fold together).
