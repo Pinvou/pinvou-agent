@@ -18,6 +18,11 @@ import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
 import { isActiveChildRecoveryNotice } from '../src/features/conversation/model-recovery.js';
 
+// 本文件所有用例都在 await deferred/异步窗口；某个 defer 永不解歧会让整个
+// node --test 进程挂死（runner 没有 per-file 超时）。与
+// settings_refresh_race.test.mjs 同一口径：每腿显式 10s 上限，回归快速失败。
+const LEG_TIMEOUT_MS = 10_000;
+
 const here = path.dirname(fileURLToPath(import.meta.url));
 const bridgeDir = path.join(here, '..', 'src', 'platform', 'tauri', 'bridge');
 
@@ -112,7 +117,7 @@ function loadSessionsFeature(overrides) {
 
 // ── ensureSession：再进草稿不劫持 ──────────────────────────
 
-test('desktop recovery slow disk hydration retains a cached child notice of a terminal run', async () => {
+test('desktop recovery slow disk hydration retains a cached child notice of a terminal run', { timeout: LEG_TIMEOUT_MS }, async () => {
   let renders = 0;
   const rt = loadSessionsFeature({ rerenderFromMessages() { renders += 1; } });
   rt.state.activeSessionId = 'other';
@@ -133,7 +138,7 @@ test('desktop recovery slow disk hydration retains a cached child notice of a te
   assert.equal(rt.state.chatItems.filter(isActiveChildRecoveryNotice).length, 1);
 });
 
-test('new draft cannot revive an older coalesced draft creation', async () => {
+test('new draft cannot revive an older coalesced draft creation', { timeout: LEG_TIMEOUT_MS }, async () => {
   const rt = loadSessionsFeature();
   const creation = rt.defer('create_session');
   const first = rt.api.ensureSession();
@@ -150,7 +155,7 @@ test('new draft cannot revive an older coalesced draft creation', async () => {
 // 输入未发送文本 / 选了工作目录时，enterDraft 的工作集清空会把内容原地吞掉。
 // protectUserDraft 见「未物化草稿 + 用户内容」必须拒答 null，内容原地保留。
 
-test('protected materialization refuses a content-bearing draft and keeps text and workspace', async () => {
+test('protected materialization refuses a content-bearing draft and keeps text and workspace', { timeout: LEG_TIMEOUT_MS }, async () => {
   const rt = loadSessionsFeature();
   rt.state.composerDraft = '采样窗口里新写的未发送草稿';
   rt.state.draftWorkspacePath = '/tmp/选中的工作目录';
@@ -162,7 +167,7 @@ test('protected materialization refuses a content-bearing draft and keeps text a
   assert.equal(rt.state.activeSessionId, null);
 });
 
-test('protected materialization refuses a workspace-only draft', async () => {
+test('protected materialization refuses a workspace-only draft', { timeout: LEG_TIMEOUT_MS }, async () => {
   const rt = loadSessionsFeature();
   rt.state.draftWorkspacePath = '/tmp/ws-only';
   const refused = await rt.api.materializeSession({ protectUserDraft: true });
@@ -171,7 +176,7 @@ test('protected materialization refuses a workspace-only draft', async () => {
   assert.equal(rt.state.draftWorkspacePath, '/tmp/ws-only');
 });
 
-test('protected materialization still materializes an empty draft', async () => {
+test('protected materialization still materializes an empty draft', { timeout: LEG_TIMEOUT_MS }, async () => {
   const rt = loadSessionsFeature();
   const creation = rt.defer('create_session');
   const pending = rt.api.materializeSession({ protectUserDraft: true });
@@ -180,7 +185,7 @@ test('protected materialization still materializes an empty draft', async () => 
   assert.equal(rt.state.activeSessionId, 'created-local');
 });
 
-test('protected materialization ignores content inside an active session', async () => {
+test('protected materialization ignores content inside an active session', { timeout: LEG_TIMEOUT_MS }, async () => {
   const rt = loadSessionsFeature();
   rt.state.activeSessionId = 'local-a';
   rt.state.composerDraft = '活动会话里的未发送文本';
@@ -190,7 +195,7 @@ test('protected materialization ignores content inside an active session', async
   assert.equal(await pending, 'created-local');
 });
 
-test('unprotected materialization keeps the explicit-entry semantics', async () => {
+test('unprotected materialization keeps the explicit-entry semantics', { timeout: LEG_TIMEOUT_MS }, async () => {
   const rt = loadSessionsFeature();
   rt.state.composerDraft = '显式入口前的旧草稿';
   rt.state.draftWorkspacePath = '/tmp/旧目录';
@@ -208,7 +213,7 @@ test('unprotected materialization keeps the explicit-entry semantics', async () 
 // 选项只创建 + 登记（sessionStates buffer + refreshHistoryList 侧栏注册），
 // 不进草稿、不切工作集，返回真实 sid 供调用方后台钉定发送。
 
-test('background materialization failure stays silent on the user session', async () => {
+test('background materialization failure stays silent on the user session', { timeout: LEG_TIMEOUT_MS }, async () => {
   const rt = loadSessionsFeature();
   rt.state.activeSessionId = 'local-b';
   rt.state.chatItems = [{ type: 'user', text: 'B 的正文', id: 'b-1' }];
@@ -228,7 +233,7 @@ test('background materialization failure stays silent on the user session', asyn
 // 压缩等）随之改道。桌面桥必须显式 setActive:false，与 Web 宿主
 // web_access_create_session（Some(false)）同契；前台物化保持缺省激活不变。
 
-test('background materialization invokes create_session with setActive false', async () => {
+test('background materialization invokes create_session with setActive false', { timeout: LEG_TIMEOUT_MS }, async () => {
   const createCalls = [];
   const rt = loadSessionsFeature({ invoke(name, args) {
     if (name === 'create_session') {
@@ -253,7 +258,7 @@ test('background materialization invokes create_session with setActive false', a
   assert.equal(rt.state.activeSessionId, 'local-b', '前端活动目标仍停在 B');
 });
 
-test('foreground materialization keeps the backend activation default', async () => {
+test('foreground materialization keeps the backend activation default', { timeout: LEG_TIMEOUT_MS }, async () => {
   const createCalls = [];
   const rt = loadSessionsFeature({ invoke(name, args) {
     if (name === 'create_session') {
@@ -269,7 +274,7 @@ test('foreground materialization keeps the backend activation default', async ()
     '前台物化保持后端缺省激活，不得传 setActive:false（负向对照）');
 });
 
-test('ensureSession：create_session 等待期间再进草稿 → 不物化、返回 null', async () => {
+test('ensureSession：create_session 等待期间再进草稿 → 不物化、返回 null', { timeout: LEG_TIMEOUT_MS }, async () => {
   const rt = loadSessionsFeature();
   const create = rt.defer('create_session');
   const p = rt.api.ensureSession();
@@ -281,7 +286,7 @@ test('ensureSession：create_session 等待期间再进草稿 → 不物化、�
   assert.equal(rt.sessionStates['chat-new'].loadedFromDisk, true);
 });
 
-test('ensureSession：无导航 → 正常物化返回 meta.id', async () => {
+test('ensureSession：无导航 → 正常物化返回 meta.id', { timeout: LEG_TIMEOUT_MS }, async () => {
   const rt = loadSessionsFeature();
   const create = rt.defer('create_session');
   const p = rt.api.ensureSession();
@@ -290,7 +295,7 @@ test('ensureSession：无导航 → 正常物化返回 meta.id', async () => {
   assert.equal(rt.state.activeSessionId, 'chat-ok');
 });
 
-test('ensureSession：尾部 await 期间再进草稿 → 返回 null 不漂移', async () => {
+test('ensureSession：尾部 await 期间再进草稿 → 返回 null 不漂移', { timeout: LEG_TIMEOUT_MS }, async () => {
   const rt = loadSessionsFeature();
   const create = rt.defer('create_session');
   const list = rt.defer('list_sessions'); // 挂住尾部链，制造真实 await 窗口
@@ -303,7 +308,7 @@ test('ensureSession：尾部 await 期间再进草稿 → 返回 null 不漂移'
   assert.equal(rt.state.activeSessionId, null);
 });
 
-test('ensureSession：create_session 等待期间切到既有会话 → 返回 null（既有行为保持）', async () => {
+test('ensureSession：create_session 等待期间切到既有会话 → 返回 null（既有行为保持）', { timeout: LEG_TIMEOUT_MS }, async () => {
   const rt = loadSessionsFeature();
   const create = rt.defer('create_session');
   const p = rt.api.ensureSession();
@@ -316,7 +321,7 @@ test('ensureSession：create_session 等待期间切到既有会话 → 返回 n
 
 // ── archiveSession：失败回滚不劫持新草稿 ──────────────────────────
 
-test('archiveSession（普通会话）：归档失败但等待期间再进草稿 → 不回滚 active', async () => {
+test('archiveSession（普通会话）：归档失败但等待期间再进草稿 → 不回滚 active', { timeout: LEG_TIMEOUT_MS }, async () => {
   const rt = loadSessionsFeature();
   rt.state.sessions = [{ id: 'chat-a', title: 'A' }];
   rt.state.activeSessionId = 'chat-a';
@@ -331,7 +336,7 @@ test('archiveSession（普通会话）：归档失败但等待期间再进草稿
   assert.equal(rt.state.sessions.length, 1, '会话列表仍按失败语义回滚恢复');
 });
 
-test('archiveSession（普通会话）：归档失败且无导航 → 回滚 active（既有行为保持）', async () => {
+test('archiveSession（普通会话）：归档失败且无导航 → 回滚 active（既有行为保持）', { timeout: LEG_TIMEOUT_MS }, async () => {
   const rt = loadSessionsFeature();
   rt.state.sessions = [{ id: 'chat-a', title: 'A' }];
   rt.state.activeSessionId = 'chat-a';
@@ -343,7 +348,7 @@ test('archiveSession（普通会话）：归档失败且无导航 → 回滚 act
   assert.equal(rt.state.activeSessionId, 'chat-a', '无新导航时仍应回滚恢复 active');
 });
 
-test('archiveSession（scheduled run）：归档失败但等待期间再进草稿 → 不回滚 active/context', async () => {
+test('archiveSession（scheduled run）：归档失败但等待期间再进草稿 → 不回滚 active/context', { timeout: LEG_TIMEOUT_MS }, async () => {
   const rt = loadSessionsFeature();
   rt.state.activeSessionId = 'sched-run-1';
   rt.state.scheduledRunContext = { sessionId: 'sched-run-1' };
@@ -359,7 +364,7 @@ test('archiveSession（scheduled run）：归档失败但等待期间再进草�
   assert.equal(rt.state.scheduledRunContext, null, 'context 也不得成对回滚');
 });
 
-test('archiveSession（scheduled run）：归档失败且无导航 → active/context 成对回滚（既有行为保持）', async () => {
+test('archiveSession（scheduled run）：归档失败且无导航 → active/context 成对回滚（既有行为保持）', { timeout: LEG_TIMEOUT_MS }, async () => {
   const rt = loadSessionsFeature();
   rt.state.activeSessionId = 'sched-run-1';
   rt.state.scheduledRunContext = { sessionId: 'sched-run-1' };
@@ -513,7 +518,7 @@ for (const outcome of ['resolve', 'reject', 'new-draft-resolve', 'new-draft-reje
 // recently started read; otherwise it is abandoned. If the session moves to
 // the foreground while a read is in flight, write eligibility belongs to the
 // foreground path and background reads never commit.
-test('a late background read must not roll a newer committed buffer back', async () => {
+test('a late background read must not roll a newer committed buffer back', { timeout: LEG_TIMEOUT_MS }, async () => {
   const rt = loadSessionsFeature();
   rt.state.activeSessionId = 'local-a';
   rt.state.sessions = [{ id: 'bg-edit', message_count: 2 }];
@@ -557,7 +562,7 @@ test('a late background read must not roll a newer committed buffer back', async
 // （无条件拒绝一切后台读取）同样能通过。本腿锁定守卫的另一向：会话始终留在
 // 后台、批次序也仍是最新一次读取时，读取必须真的提交正文并置 loadedFromDisk。
 // 无条件拒绝会在这里变红，从而把「守卫」与「什么都拒绝」区分开。
-test('a background read that still owns the write credential must commit', async () => {
+test('a background read that still owns the write credential must commit', { timeout: LEG_TIMEOUT_MS }, async () => {
   const rt = loadSessionsFeature();
   rt.state.activeSessionId = 'local-a'; // 目标会话全程留在后台
   rt.state.sessions = [{ id: 'bg-edit', message_count: 2 }];
@@ -582,7 +587,7 @@ test('a background read that still owns the write credential must commit', async
     'a committed read must mark the buffer disk-loaded');
 });
 
-test('a background read that lost the session to the foreground must not commit', async () => {
+test('a background read that lost the session to the foreground must not commit', { timeout: LEG_TIMEOUT_MS }, async () => {
   const rt = loadSessionsFeature();
   rt.state.activeSessionId = 'local-a';
   rt.state.sessions = [{ id: 'bg-edit', message_count: 2 }];
@@ -605,31 +610,30 @@ test('a background read that lost the session to the foreground must not commit'
     'the abandoned read must not mark the buffer disk-loaded either');
 });
 
-// ── web 镜像已知缺陷台账（round-941 review X4-6）───────────────────────────
+// ── web 镜像已知缺陷台账（2026-12-11 评审核对后更新）──────────────────────
 // 本文件只锁定 tauri lane（platform/tauri/bridge/sessions.js）。web 桥
-// （platform/web/bridge.js）是独立文本镜像，以下四处 hydration 缺陷在本树
-// 尚未修复，因此无法写成会红的断言——改成 test.todo 显式登记：缺陷修好或
-// 回退时这里会变成需要处理的待办，而不是继续静默。test.todo 不计入 pass/fail。
-// 修好后请把对应条目换成真正的 test(...)（并把本注释一并删掉）。
+// （platform/web/bridge.js）是独立文本镜像。移植时登记的四处 web hydration
+// 缺陷已按当前树核对：其中三处在基座提交 0c06ab52a（"dedupe bridge
+// forwarding and dead state"）中已修复，只剩一处仍活——台账从四处 test.todo
+// 缩减为一处，其余三处改为交叉引用已落地的 web 覆盖。
+//
+// 已修复（在 web/bridge.js 核实存在，不再登记为缺陷）：
+// - start=-1 哨兵丢弃：web mergeHydratedChatItems 内已有
+//   `if (range && range.start < 0) return;`（bridge.js:2251，函数起于 :2226；
+//   tauri 同款在 bridge/sessions.js:834）。哨兵行为已由
+//   interrupted_display_hydration.test.mjs 的双 lane 腿在 web 上真实执行。
+// - backgroundLoadSeq 批次序守卫：web ensureSessionBufferLoaded 已取批次序
+//   （bridge.js:1351-1352）并按其门控提交（:1356/:1382）。
+// - 提交时刻前台复核：web 在两次提交门前复核
+//   `loadSeq !== buf.backgroundLoadSeq || sid === state.activeSessionId`
+//   （bridge.js:1363/:1385）。
+// 这两道竞态守卫的行为腿目前仍是 desktop 专属（本文件的 defer 驱动腿）；
+// web 腿经 bootWebBridge 的 per-command deferred 可移植，登记为后续项。
 
-// 缺陷 1：start=-1 哨兵丢弃缺失。tauri sessions.js:884 在 mergeHydratedChatItems
-// 里 `if (range && range.start < 0) return;`——轮次身份核验失败的保留条目直接
-// 丢弃，绝不追加到会话末尾；web bridge.js:2207-2258 的同名函数没有这一行。
-test.todo('web: mergeHydratedChatItems must drop start=-1 sentinel items (bridge.js:2207-2258 vs tauri sessions.js:884)');
-
-// 缺陷 2：loadedFromDisk 与 loadWorkingSetFrom 顺序颠倒。tauri sessions.js:1040-1041
-// 先 `sessionStates[id].loadedFromDisk = true;` 再 `loadWorkingSetFrom(...)`；web
-// bridge.js:2412-2415 反过来（先镜像、且中间还插了一次 state.messages 赋值），
-// 活动工作集会一直持有未确认标记——首载历史后立即中断时已确认序号记录不上。
-test.todo('web: slow-path rehydration must set loadedFromDisk before mirroring the working set (bridge.js:2412-2415 vs tauri sessions.js:1040-1041)');
-
-// 缺陷 3：缺少 backgroundLoadSeq 批次序守卫。tauri sessions.js:266,267,275,295,304,307
-// 取批次序并在新读取发起后放弃旧读取；web bridge.js:1336-1385 的
-// ensureSessionBufferLoaded 完全没有 backgroundLoadSeq，两次并发后台读取的
-// 旧快照可以回退缓存正文与时间线。
-test.todo('web: ensureSessionBufferLoaded must gate commits on a backgroundLoadSeq batch sequence (bridge.js:1336-1385 vs tauri sessions.js:266,267,275,295,304,307)');
-
-// 缺陷 4：缺少提交时刻的前台复核。web bridge.js:1336-1385 只在入口处
-// `if (sid === state.activeSessionId) return;`，辅助读取窗口内会话转入前台后
-// 仍会提交；tauri 在最后一次 await 之后复核 `sid === state.activeSessionId`。
-test.todo('web: ensureSessionBufferLoaded must re-check foreground ownership at commit time (bridge.js:1336-1385 vs tauri sessions.js:295,307)');
+// 仍活的缺陷 1（唯一）：loadedFromDisk 与 loadWorkingSetFrom 顺序颠倒。
+// tauri sessions.js:995-996 先 `sessionStates[id].loadedFromDisk = true;` 再
+// `loadWorkingSetFrom(...)`（理由注释 :991-994）；web bridge.js:2442-2444
+// 反过来（先镜像，中间还插了一次 state.messages 赋值），活动工作集会一直
+// 持有未确认标记——首载历史后立即中断时已确认序号记录不上。缺陷修好或
+// 回退时这里会变成需要处理的待办。test.todo 不计入 pass/fail。
+test.todo('web: slow-path rehydration must set loadedFromDisk before mirroring the working set (bridge.js:2442-2444 vs tauri sessions.js:995-996)');
