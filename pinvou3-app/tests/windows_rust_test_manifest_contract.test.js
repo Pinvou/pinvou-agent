@@ -53,9 +53,17 @@ assert.ok(
 );
 // The section scan stops at the next section header so a `[` inside a value
 // (e.g. `features = []`) cannot hide a cc line further down the same section.
+// A missing header must fail loudly instead of slicing a vacuous 1-char
+// string that the doesNotMatch below would pass.
+const buildDependenciesStart = cargoManifest.indexOf("[build-dependencies]");
+assert.notEqual(
+  buildDependenciesStart,
+  -1,
+  "[build-dependencies] must stay declared: tauri-build drives the compile",
+);
 const buildDependencies = cargoManifest.slice(
-  cargoManifest.indexOf("[build-dependencies]"),
-  cargoManifest.indexOf("\n[", cargoManifest.indexOf("[build-dependencies]") + 1),
+  buildDependenciesStart,
+  cargoManifest.indexOf("\n[", buildDependenciesStart + 1),
 );
 assert.doesNotMatch(
   buildDependencies,
