@@ -84,7 +84,7 @@ test("cargo-shear gate routes on rust_code so orphan .rs files cannot bypass it"
   // cargo-shear detects unlinked source files as well as unused dependencies,
   // so gating it only on rust_dependencies lets an orphan .rs file added
   // without Cargo metadata changes skip the gate entirely.
-  for (const stepName of ["Install cargo-shear", "cargo shear (hard gate, both workspaces)"]) {
+  for (const stepName of ["Install cargo-shear", "cargo shear (hard gate, three workspaces)"]) {
     const condition = stepCondition(workflow, stepName);
     assert.match(
       condition,
