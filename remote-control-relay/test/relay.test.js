@@ -1407,44 +1407,97 @@ test("a non-numeric heartbeat falls back instead of a 1 ms NaN tick", async (t) 
 
 test("clamps a sub-floor heartbeat to the five second floor", async (t) => {
   // A finite value below the floor must be clamped, not passed through or
-  // replaced by the fallback: measure the cadence between two pings, which
-  // is phase-independent (the first ping can land anywhere in the cycle).
-  // The heartbeat timer starts when the relay process boots, so the first
-  // ping lands 0-5 s after the socket opens and the second 5 s later: the
-  // worst case is ~10 s. The deadline leaves several intervals of slack
-  // because CI runners under load (this suite spawns and kills one relay
-  // per test) can delay ticks by seconds; a deadline near the worst case
-  // turned the test flaky on the merge queue. Widened 30 s -> 60 s on
-  // 2026-12-11 (#973): the shared fleet loader stalled the relay's 5 s
-  // ticker past 20 s twice in a row under load; ws 8.23.2 carries no
-  // ping/pong semantics change (changelog audited), so the cadence
-  // assertion stays and only the patience budget grows.
+  // replaced by the fallback. The clamp has two layers:
+  //  1. Deterministic: the boot banner prints the effective value
+  //     (`heartbeat=<n>ms`), which must already read 5000 — no wall clock.
+  //  2. Behavioral: measure the cadence between two pings, which is
+  //     phase-independent (the first ping can land anywhere in the cycle).
+  //     The heartbeat timer starts when the relay process boots, so the
+  //     first ping lands 0-5 s after the socket opens and the second 5 s
+  //     later: the worst case is ~10 s.
+  // An absolute CI budget turned this probe flaky on the merge queue: it
+  // failed identically at a 30 s budget and again at 60 s (#973), because
+  // the real failure mode is budget-invariant and two-process. If this test
+  // process stalls >5 s while a ping is in flight, its auto-pong is late and
+  // the relay terminates a client that misses one tick (the server.js
+  // ping/terminate loop); the probe then sees no further pings no matter how
+  // large the budget is. Three guards turn that failure into fast,
+  // self-describing outcomes instead of a silent budget burn:
+  //  - the deterministic banner assert below (the clamp itself needs no
+  //    wall clock);
+  //  - a close handler that surfaces a terminate immediately;
+  //  - bounded retries: each attempt opens a fresh connection with a fresh
+  //    pong budget, so one transient scheduling stall cannot fail the test;
+  //    a per-attempt *idle* watchdog (reset by every observed ping) bounds
+  //    each attempt instead of an absolute deadline. The cadence assertion
+  //    itself is unchanged.
   const isolated = await spawnRelay({ HEARTBEAT_INTERVAL_MS: "1000" });
   try {
-    const ws = await openSocket(isolated.wsUrl);
-    t.after(() => closeSocket(ws));
-    const pings = [];
-    const deadline = performance.now();
-    ws.on("ping", () => pings.push(performance.now()));
-    await new Promise((resolve, reject) => {
-      // Both timers must clear on either exit path: an interval left running
-      // would hold the test process open after a rejection.
-      const timer = setTimeout(() => {
-        clearInterval(poll);
-        reject(new Error(
-          `expected 2 heartbeat pings within 60 s, saw ${pings.length}`
-          + ` after ${Math.round(performance.now() - deadline)} ms`,
-        ));
-      }, 60000);
-      const poll = setInterval(() => {
-        if (pings.length >= 2) {
-          clearInterval(poll);
-          clearTimeout(timer);
-          resolve();
-        }
-      }, 100);
-    });
-    const cadence = pings[1] - pings[0];
+    const bootedHeartbeat = /\bheartbeat=(\d+)ms/.exec(isolated.output());
+    assert.ok(bootedHeartbeat, "boot banner does not print the heartbeat value");
+    assert.equal(
+      Number(bootedHeartbeat[1]), 5000,
+      `relay booted with heartbeat=${bootedHeartbeat[1]}ms`
+      + ` — the 1000 ms input was not clamped to the 5 s floor`,
+    );
+    const IDLE_BUDGET_MS = 30000;
+    const MAX_PROBES = 3;
+    const attempts = [];
+    let cadence = null;
+    for (let attempt = 1; attempt <= MAX_PROBES && cadence === null; attempt++) {
+      const ws = await openSocket(isolated.wsUrl);
+      t.after(() => closeSocket(ws));
+      const pings = [];
+      try {
+        await new Promise((resolve, reject) => {
+          // Every timer and listener must clear on either exit path: a
+          // leftover timer would hold the test process open, a leftover
+          // listener could reject the already-settled probe.
+          let idleTimer;
+          const cleanup = () => {
+            clearTimeout(idleTimer);
+            ws.off("ping", onPing);
+            ws.off("close", onClose);
+          };
+          const armIdle = () => {
+            clearTimeout(idleTimer);
+            idleTimer = setTimeout(() => {
+              cleanup();
+              reject(new Error(
+                `heartbeat pings stalled: saw ${pings.length} ping(s),`
+                + ` none for ${IDLE_BUDGET_MS} ms (idle watchdog)`,
+              ));
+            }, IDLE_BUDGET_MS);
+          };
+          const onPing = () => {
+            pings.push(performance.now());
+            if (pings.length >= 2) {
+              cleanup();
+              resolve();
+              return;
+            }
+            armIdle();
+          };
+          const onClose = () => {
+            cleanup();
+            reject(new Error(
+              `relay closed the socket after ${pings.length} ping(s) — the`
+              + ` missed-pong terminate (late pong under load) reads like this`,
+            ));
+          };
+          ws.on("ping", onPing);
+          ws.on("close", onClose);
+          armIdle();
+        });
+        cadence = pings[1] - pings[0];
+      } catch (error) {
+        attempts.push(`attempt ${attempt}: ${error.message}`);
+        closeSocket(ws);
+      }
+    }
+    assert.ok(cadence !== null,
+      `no stable heartbeat probe connection in ${MAX_PROBES} attempts:`
+      + ` ${attempts.join("; ")}`);
     assert.ok(cadence >= 4500 && cadence <= 9000,
       `heartbeat cadence ${Math.round(cadence)} ms — expected the 5 s floor`);
   } finally {
