@@ -669,6 +669,46 @@ assert.deepEqual(
   ["taken.json"],
   "the bare group form still takes its value from the next token (control)",
 );
+// Round-7: a bare `--` ends the options upstream (clap's end-of-options
+// rule) — everything after it is a positional the CLI never applies as a
+// flag. The scanners must stop classifying there. Refusing to see them is
+// the safe direction on every door: a post-`--` staging config must NOT
+// engage the gate (the CLI never loads it; engaging would take the skip
+// path for a merged config that carries no staging overrides — installers
+// without the runtime), a post-`--` `nsis` must not enable the exactly-nsis
+// skip, and a post-`--` `none` must not be absorbed into an injected
+// `--no-bundle`. Without the stop the wrapper rewrites or skips on argv the
+// CLI runs verbatim.
+assert.deepEqual(
+  configSpecs(["build", "--", "--config", "somewhere.json"]),
+  [],
+  "a post-`--` --config is a positional, not a config the CLI applies",
+);
+assert.deepEqual(
+  windowsBundleTargets(["build", "--", "--bundles", "nsis"]),
+  ["msi", "nsis"],
+  "a post-`--` --bundles nsis must not enable the exactly-nsis skip path",
+);
+assert.equal(
+  usesValidatedNsisStaging(
+    ["bundle", "--", "--config", validatedNsisOverlay, "--bundles", "nsis"],
+    { verify: () => {} },
+  ),
+  false,
+  "a staging config spelled after -- must not engage the gate",
+);
+assert.deepEqual(
+  extractBundlesNone(["build", "--", "--bundles", "none"]),
+  { args: ["build", "--", "--bundles", "none"], noBundle: false },
+  "a post-`--` none request is a positional: pass it through unabsorbed",
+);
+assert.equal(tauriCommandIndex(["--", "build"]), -1,
+  "a post-`--` build is a positional, not the subcommand");
+assert.deepEqual(
+  bundlesNonePlan(["build", "--", "--bundles", "none"]),
+  { args: ["build", "--", "--bundles", "none"], noBundle: false },
+  "the plan must not translate a post-`--` none request into --no-bundle",
+);
 // Spelling completeness matrix: every CLI-applied spelling of each
 // wrapper-owned token must reach the scanner that owns its decision. This
 // is the net under the per-spelling pins above — the drift bugs this PR's
