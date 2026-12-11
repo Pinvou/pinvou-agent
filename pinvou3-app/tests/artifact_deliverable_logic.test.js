@@ -338,7 +338,7 @@ function evalIsDeliverable(snippet, label) {
     "web exact-path updates must leave the newer same-named card untouched");
 
   const GATE = 'if (dbMutation !== "edit" && isDeliverable(dap)) writtenArtifacts[dap] = true;';
-  // T0-b: the replay pre-scan moved into the shared core; the isDeliverable
+  // The replay pre-scan moved into the shared core; the isDeliverable
   // gate lives in helpers and each lane keeps only the delegation wrapper.
   const helpersSrc = fs.readFileSync(path.join(appRoot, "src", "shared", "bridge-shared-helpers.js"), "utf8");
   assert.ok(helpersSrc.includes(GATE), "shared/bridge-shared-helpers.js 回放预扫兜底补卡应带 isDeliverable 门控");

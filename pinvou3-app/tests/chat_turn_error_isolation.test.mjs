@@ -871,7 +871,7 @@ assert.equal('errorCode' in uncodedState.chatItems[0].userError, false, 'no code
 const terminalSandbox = { window: {}, Date };
 vm.runInNewContext(modelServiceErrorsSource, terminalSandbox, { filename: 'model-service-errors.js' });
 vm.runInNewContext(bridgeMessagesSource, terminalSandbox, { filename: 'bridge-messages.js' });
-// T0-b: turn-terminal.js now forwards to the shared builder, so the helpers
+// turn-terminal.js now forwards to the shared builder, so the helpers
 // payload must be resident in this sandbox too (upstream harness parity).
 vm.runInNewContext(read('src', 'shared', 'bridge-shared-helpers.js'), terminalSandbox, { filename: 'shared/bridge-shared-helpers.js' });
 vm.runInNewContext(webTurnTerminalSource, terminalSandbox, { filename: 'turn-terminal.js' });
@@ -1032,8 +1032,8 @@ assert.match(
 );
 assert.match(chatEventsSource, /turnErrorNotice && item\.text === notice/);
 assert.match(chatEventsSource, /addSystemItem\(notice, \{ turnErrorNotice: true \}\)/);
-// T0-b: the live-hydration filter moved into the shared payload; the
-// debtsweep L4 backflow further moved the whole reconcile body there, so the
+// The live-hydration filter moved into the shared payload, and the
+// follow-up shared-payload migration moved the whole reconcile body there, so the
 // lane delegation is now the shared commitReconciledWorkingSet call — pin
 // that plus the shared predicate body instead of any inline copy.
 assert.match(

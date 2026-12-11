@@ -118,7 +118,7 @@ test('the cache discard is licensed only for a settled draft on a still-mounted 
 // test, breaking the {text, baseline} pairing still fails 5, and removing the
 // baseline gate still fails 1.
 
-// ── 2026-11-28 评审 第六轮 P2：旧保存收尾会撤销同一 Markdown 较新重读 ──
+// ── 评审修正：旧保存收尾会撤销同一 Markdown 较新重读 ──
 //
 // 写入确认推进保存版本之后、保存侧元信息返回之前，同文件的外部更新可以
 // 先完成一轮重读：成功采用（编辑器基线与面板已随新磁盘内容更新）或读取
