@@ -19,14 +19,18 @@
 // Scope: the negative fixtures below pin the cover dimension gate (both
 // bounds), the atlas width and height legs, the WebP header parse path
 // (RIFF/WEBP rejection, the VP8X canvas read, and the lossy `VP8 ` chunk read
-// including its start-code check), the ENOENT legs (missing cover), the
-// pet.json displayName cross-check, the unregistered-atlas scan (stray file,
-// missing registered file, symlinked file, symlinked directory, case-variant
-// `*.WEBP`), the manifest key-set/shape checks, the release-mode placeholder
-// leg, the function-replacer shape of the registry injection (its `$`-sequence
-// inertness is only observable at the source level while the shipped manifest
-// carries no `$`), and the fact that a corrupted tree fails both normal and
-// `--release` mode regardless of the environment.
+// including its start-code check), the declared-container clamp (a trailing
+// fake chunk past the declared RIFF payload is not parsed), the ENOENT legs
+// (missing cover), the pet.json displayName cross-check, the
+// unregistered-atlas scan (stray file, missing registered file, symlinked
+// file, symlinked directory, non-regular entry, case-variant `*.WEBP`), the
+// manifest key-set/shape checks (scalar manifest and a `[null]` element both
+// reach the formatted report), the manifest/registry symlink refusals, the
+// PET_LOADERS-missing-export formatted refusal, the release-mode placeholder
+// leg, the function-replacer shape of the registry injection (its
+// `$`-sequence inertness is only observable at the source level while the
+// shipped manifest carries no `$`), and the fact that a corrupted tree fails
+// both normal and `--release` mode regardless of the environment.
 // NOT pinned: the registry loader-key set, the manifest ID-set/ID-order legs,
 // the pet.json id/description/spriteVersionNumber/spritesheetPath legs, the
 // release atlas SHA-256 distinctness leg (covers are not hash-checked), and
@@ -78,7 +82,12 @@ function vp8xWebp(width, height) {
   vp8.writeUInt16LE(height & 0x3fff, 8 + 8);
   const header = Buffer.alloc(12);
   header.write('RIFF', 0, 'ascii');
-  header.writeUInt32LE(vp8x.length + vp8.length, 4); // RIFF payload size = file size - 8
+  // RIFF payload size = file size - 8 = the 4-byte 'WEBP' marker + both
+  // chunks. (This used to write the chunk bytes alone, under-declaring by
+  // 4: the pre-clamp walk never noticed because it walked to buffer.length,
+  // and the declared-size walk now refuses the shape — real encoders always
+  // declare the exact size, so the fixtures must too.)
+  header.writeUInt32LE(4 + vp8x.length + vp8.length, 4);
   header.write('WEBP', 8, 'ascii');
   return Buffer.concat([header, vp8x, vp8]);
 }
@@ -307,6 +316,130 @@ test('a manifest that is not an array must produce the formatted report in relea
   const result = runValidator(staged, { args: ['--release'] });
   assert.equal(result.status, 1, 'a scalar manifest must fail closed');
   assert.match(result.stderr, /manifest must be an array/);
+  assert.doesNotMatch(result.stderr, /TypeError/);
+});
+
+test('a `[null]` manifest element must reach the formatted report in release mode', (t) => {
+  // The non-array guard fixed the whole-value crash, but a JSON array can
+  // also carry null elements: member access on one used to crash the release
+  // placeholder loop with the same bare TypeError, discarding the
+  // accumulated report. A non-object element is not a releasable pet, so it
+  // fails the same check and the formatted errors still print.
+  const staged = stageAppRoot(t);
+  const manifestPath = path.join(staged.root, 'src', 'features', 'pet', 'pet-manifest.json');
+  fs.writeFileSync(manifestPath, '[null]\n');
+  const result = runValidator(staged, { args: ['--release'] });
+  assert.equal(result.status, 1, 'a `[null]` manifest must fail closed');
+  assert.match(result.stderr, /unknown is still marked as a placeholder/);
+  assert.doesNotMatch(result.stderr, /TypeError/);
+});
+
+test('a VP8X-only declared region with a trailing fake VP8L must refuse the stub', (t) => {
+  // The chunk walk used to run to buffer.length, so bytes past the declared
+  // RIFF payload were parsed: a VP8X-only stub followed by a trailing fake
+  // VP8L chunk (with plausible dimensions) returned the fake chunk's
+  // dimensions instead of refusing the no-payload stub — a header-valid
+  // junk file could pass the cover leg outright. The walk now stays inside
+  // the declared container, so the trailing chunk is invisible and the stub
+  // refusal fires.
+  const staged = stageAppRoot(t);
+  const fake = Buffer.alloc(13);
+  fake.write('VP8L', 0, 'ascii');
+  fake.writeUInt32LE(5, 4);
+  fake[8] = 0x2f; // lossless signature
+  const bits = (207 - 1) << 14 | (191 - 1); // 192x208 in the VP8L 14-bit fields
+  fake.writeUInt32LE(bits, 9);
+  const coverPath = path.join(staged.assetRoot, 'lingling', 'cover.webp');
+  fs.rmSync(coverPath);
+  fs.writeFileSync(coverPath, Buffer.concat([vp8xOnlyWebp(192, 208), fake]));
+  const result = runValidator(staged);
+  assert.equal(result.status, 1, 'a trailing-fake-chunk stub must fail closed');
+  assert.match(
+    result.stderr,
+    /lingling cover is invalid or missing: WebP declares extended dimensions but carries no VP8\/VP8L image payload/,
+  );
+});
+
+test('a stray FIFO named *.webp must fail the scan instead of riding through silently', (t) => {
+  // The scan collected only regular files, so a FIFO/socket/device named
+  // `*.webp` was silently invisible while the registered-slot legs refuse
+  // the same entry type — an inconsistent posture the review flagged. The
+  // scan never reads entries (no wedge), but a non-regular entry is not a
+  // servable asset either, so it is flagged like a symlink. mkfifo
+  // EFFECTIVITY is probed exactly like the registered-slot FIFO leg above.
+  const probeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pinvou-fifo-probe-'));
+  let fifoWorks = false;
+  try {
+    const probePath = path.join(probeDir, 'probe.fifo');
+    if (spawnSync('mkfifo', [probePath]).status === 0) {
+      try {
+        fifoWorks = fs.lstatSync(probePath).isFIFO();
+      } catch {
+        fifoWorks = false;
+      }
+    }
+  } finally {
+    fs.rmSync(probeDir, { recursive: true, force: true });
+  }
+  if (!fifoWorks) {
+    t.skip('mkfifo cannot create a Node-visible FIFO on this host');
+    return;
+  }
+  const staged = stageAppRoot(t);
+  const fifoPath = path.join(staged.assetRoot, 'stray.webp');
+  assert.equal(spawnSync('mkfifo', [fifoPath]).status, 0);
+  const result = runValidator(staged);
+  assert.equal(result.status, 1, 'a stray FIFO webp must fail closed');
+  assert.match(
+    result.stderr,
+    /non-regular entry is not allowed in the pet asset tree: stray\.webp/,
+  );
+});
+
+test('a symlinked manifest must fail the gate', (t) => {
+  // The asset-tree reads all lstat before reading; the manifest and the
+  // registry are part of the same shipped tree and used to be read through
+  // symlinks without a sound. The refusal message reuses the shared helper,
+  // so the tree-relative path points outside the asset root (../../...).
+  const staged = stageAppRoot(t);
+  const manifestPath = path.join(staged.root, 'src', 'features', 'pet', 'pet-manifest.json');
+  fs.rmSync(manifestPath);
+  if (!linkOrSkip(t, path.join(appRoot, 'package.json'), manifestPath, 'file')) return;
+  const result = runValidator(staged);
+  assert.equal(result.status, 1, 'a symlinked manifest must fail closed');
+  assert.match(
+    result.stderr,
+    /symlinked entry is not allowed in the pet asset tree: \.\.\/\.\.\/features\/pet\/pet-manifest\.json/,
+  );
+});
+
+test('a symlinked registry must fail the gate', (t) => {
+  const staged = stageAppRoot(t);
+  const registryPath = path.join(staged.root, 'src', 'features', 'pet', 'pet-registry.js');
+  fs.rmSync(registryPath);
+  if (!linkOrSkip(t, path.join(appRoot, 'package.json'), registryPath, 'file')) return;
+  const result = runValidator(staged);
+  assert.equal(result.status, 1, 'a symlinked registry must fail closed');
+  assert.match(
+    result.stderr,
+    /symlinked entry is not allowed in the pet asset tree: \.\.\/\.\.\/features\/pet\/pet-registry\.js/,
+  );
+});
+
+test('a registry without a PET_LOADERS export must produce the formatted report', (t) => {
+  // Object.keys(registry.PET_LOADERS) used to crash with a bare TypeError
+  // when the registry module did not export the loader map, discarding the
+  // accumulated report. The import line must stay so the SSOT check still
+  // passes and the crash class (not the import check) is what is pinned.
+  const staged = stageAppRoot(t);
+  const registryPath = path.join(staged.root, 'src', 'features', 'pet', 'pet-registry.js');
+  fs.writeFileSync(
+    registryPath,
+    "import manifest from './pet-manifest.json';\nexport const DEFAULT_PET_ID = manifest[0]?.id ?? 'lingling';\n",
+  );
+  const result = runValidator(staged);
+  assert.equal(result.status, 1, 'a loader-less registry must fail closed');
+  assert.match(result.stderr, /registry must export a PET_LOADERS loader map/);
   assert.doesNotMatch(result.stderr, /TypeError/);
 });
 
