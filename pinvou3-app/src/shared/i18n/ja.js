@@ -875,9 +875,11 @@ dictJa.uiSettingsView = {
   detectFailed: '検出に失敗しました',
   modelLabel: 'モデル',
   codingPlanModelIdPlaceholder: '例：glm-5',
+  searchProviderBing: 'Bing',
   searchProviderMetaso: 'Metaso',
   searchProviderBocha: 'Bocha',
   searchProviderBaidu: 'Baidu',
+  searchProviderTavily: 'Tavily',
 };
 
 dictJa.uiArtifacts = {

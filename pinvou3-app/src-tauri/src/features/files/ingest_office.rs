@@ -142,22 +142,19 @@ pub(super) fn ingest_spreadsheet(
     byte_size: u64,
     kind: &str,
 ) -> IngestResult {
-    // (markdown, warning)：calamine 成功取全表；失败回退 LibreOffice CSV（仅首个工作表）。
-    let (markdown, warning) = match spreadsheet_all_sheets_text(path) {
-        Ok(body) if !body.trim().is_empty() => (Some(body), None),
-        other => {
-            let fb_err = other.err();
-            match libreoffice_convert_text(path, "csv:Text - txt - csv (StarCalc)", "csv") {
-                Ok(content) => (
-                    Some(format!(
-                        "> 注：表格解析回退到 CSV，若原文件含多个工作表，此处仅含首个工作表。\n\n{content}"
-                    )),
-                    None,
-                ),
-                Err(e) => (None, Some(fb_err.unwrap_or(e))),
-            }
-        }
-    };
+    // (markdown, warning)：calamine 取到「至少一个工作表的值」才算成功；
+    // 抽取只余诊断注记（全部工作表的值读取都失败）时必须保留回退资格
+    // ——诊断注记让 body 非空，却不含任何值，若按原样成功返回，回退
+    // 就永远不会发生，而附件消费者会把 Some(markdown) 渲染成「完整内
+    // 容」（round-20 review P2）。回退也失败时：注记照留（工作表级原
+    // 因是用户的证据），但如实带 warning——markdown 是诊断不是完整值。
+    // 「有值」≠「完整」：部分工作表读出值、其余工作表仅余值不可用注记
+    // 的混合工作簿同样按成功返回，warning 必须如实携带不完整（复审
+    // P2：另一 sheet 的注记可能落在附件预览窗口之外，结构化信号才能
+    // 同时抵达 inline 与落盘两个消费者）。
+    let (markdown, warning) = spreadsheet_ingest_result(spreadsheet_all_sheets_text(path), || {
+        libreoffice_convert_text(path, "csv:Text - txt - csv (StarCalc)", "csv")
+    });
     let token_estimate = markdown.as_deref().map(estimate_tokens).unwrap_or(0);
     IngestResult {
         kind: kind.into(),
@@ -170,10 +167,60 @@ pub(super) fn ingest_spreadsheet(
     }
 }
 
+/// 电子表格抽取的 (markdown, warning) 裁决。纯函数：`calamine` 是全表
+/// 抽取结果 `(正文, 是否至少一个工作表读出值, 值不可用注记的工作表数)`，
+/// `csv_fallback` 惰性执行——只在 calamine 未给出值路径时才真正发起
+/// soffice 导出（成功路径绝不为它付出一次进程开销）。
+///
+/// 裁决规则（round-20 P2 + 复审 workbook-completeness P2）：
+/// - 全部已宣布工作表都读出值 → 正文即完整内容，warning=None；
+/// - 混合工作簿（部分工作表仅余值不可用注记）→ 按成功返回（有值的
+///   工作表保留不触发回退），但 warning 必须声明正文不是完整内容——
+///   注记虽在正文中，附件预览窗口可能截掉它，结构化 warning 才能同时
+///   抵达 inline 与落盘两个附件消费者；
+/// - 无值路径 → 回退 CSV：产物是首个工作表的有损导出（多表文件必不
+///   完整），同样携带 warning；回退也失败 → 诊断注记照留并带原始
+///   warning（工作表级原因是用户的证据，markdown 是诊断不是完整值）。
+fn spreadsheet_ingest_result(
+    calamine: Result<(String, bool, usize), String>,
+    csv_fallback: impl FnOnce() -> Result<String, String>,
+) -> (Option<String>, Option<String>) {
+    match calamine {
+        Ok((body, true, 0)) if !body.trim().is_empty() => (Some(body), None),
+        Ok((body, true, unavailable)) if !body.trim().is_empty() => (
+            Some(body),
+            Some(format!(
+                "部分工作表的值读取失败，{unavailable} 个工作表仅余注记；正文不是文件完整内容"
+            )),
+        ),
+        other => {
+            // Clone the original error instead of consuming `other` — the
+            // diagnostics arm below still needs the extraction body.
+            let fb_err = other.as_ref().err().cloned();
+            match csv_fallback() {
+                Ok(content) => (
+                    Some(format!(
+                        "> 注：表格解析回退到 CSV，若原文件含多个工作表，此处仅含首个工作表。\n\n{content}"
+                    )),
+                    // 回退产物只是首个工作表的导出，未必含全部工作表——
+                    // 正文里的注记不足以让附件消费者撤下「完整内容」宣称。
+                    Some("表格解析失败，已回退 CSV；导出仅含首个工作表，不是文件完整内容".into()),
+                ),
+                Err(e) => match other {
+                    Ok((diagnostics, _, _)) if !diagnostics.trim().is_empty() => {
+                        (Some(diagnostics), Some(fb_err.unwrap_or(e)))
+                    }
+                    _ => (None, Some(fb_err.unwrap_or(e))),
+                },
+            }
+        }
+    }
+}
+
 /// calamine 读电子表格全部工作表 → 逐行文本。每个工作表加 `## 工作表：名` 小标题，
 /// 每行用 ` | ` 连接非空尾部单元格（去掉行尾连续空单元格），整行空则跳过。
 /// 单元格内换行折成空格，避免破坏「一行 = 一条记录」的语义（利于切块/检索）。
-fn spreadsheet_all_sheets_text(path: &Path) -> Result<String, String> {
+fn spreadsheet_all_sheets_text(path: &Path) -> Result<(String, bool, usize), String> {
     let bytes = std::fs::read(path).map_err(|e| format!("读取文件失败: {e}"))?;
     let preserve_xlsx_structure = path
         .extension()
@@ -183,10 +230,15 @@ fn spreadsheet_all_sheets_text(path: &Path) -> Result<String, String> {
 }
 
 /// 抽取核心（接收字节，便于单测喂 fixture）。见 [`spreadsheet_all_sheets_text`]。
+/// 返回 `(正文, 是否至少一个工作表读出值, 值不可用注记的工作表数)`：
+/// bool = 回退资格（诊断注记不算「值」——它让抽取非空却不含任何值，
+/// round-20 review P2 要求回退资格据此判定）；usize = 混合工作簿的
+/// 「有值但不完整」信号（复审 workbook-completeness P2 要求与「有值」
+/// 分开携带，附件消费者据此不得把部分证据当完整内容）。
 fn spreadsheet_text_from_bytes(
     bytes: &[u8],
     preserve_xlsx_structure: bool,
-) -> Result<String, String> {
+) -> Result<(String, bool, usize), String> {
     // DataType trait 提供 Data::is_empty()（calamine 0.26 是 trait 方法，非固有）。
     use calamine::{Data, DataType, Reader, open_workbook_auto_from_rs};
 
@@ -210,21 +262,35 @@ fn spreadsheet_text_from_bytes(
     };
 
     let mut out = String::new();
+    let mut values_sheets = 0usize;
+    let mut unavailable_sheets = 0usize;
     let names: Vec<String> = wb.sheet_names().clone();
     for name in names {
         let range = match wb.worksheet_range(&name) {
             Ok(r) => r,
             // calamine 0.37 turns some malformed cells (e.g. boolean text
-            // other than 0/1/true/false) into a whole-range read error;
-            // keep the remaining sheets, but never drop one silently.
+            // other than 0/1/true/false) into a whole-range read error, and
+            // calamine 0.39 additionally rejects whole-range reads whose
+            // row indices overflow its row-number space ("row number
+            // overflow" — a distant-formula sheet with a row near u32::MAX).
+            // Either way the sheet must be announced with a reason, never
+            // dropped silently: the header is the user's evidence the sheet
+            // existed and its values did not survive the read.
             Err(error) => {
                 log::warn!("spreadsheet sheet {name} skipped: {error}");
+                unavailable_sheets += 1;
+                out.push_str("## 工作表：");
+                out.push_str(&name);
+                out.push('\n');
+                out.push_str(&format!("(values unavailable: {error})\n\n"));
                 continue;
             }
         };
         if range.is_empty() {
             continue;
         }
+        // 空表（零行）不算「读出值」——它与全表失败一样只该保留回退资格。
+        values_sheets += 1;
         out.push_str("## 工作表：");
         out.push_str(&name);
         out.push('\n');
@@ -261,7 +327,7 @@ fn spreadsheet_text_from_bytes(
             Err(error) => log::warn!("XLSX structure extraction failed: {error}"),
         }
     }
-    Ok(out)
+    Ok((out, values_sheets > 0, unavailable_sheets))
 }
 
 fn append_formula_annotations(
@@ -377,7 +443,8 @@ mod tests {
         // （实测 4-sheet 散热报告只抽到首页、CPU/温升数据全失）。calamine 必须把
         // 全部工作表逐行抽出。fixture 是 3-sheet 合成表（Cover/配置表/温升表）。
         let bytes = include_bytes!("../../../test-fixtures/multi_sheet.xlsx");
-        let txt = spreadsheet_text_from_bytes(bytes, true).expect("calamine 应能解析 fixture");
+        let (txt, _values, _unavailable) =
+            spreadsheet_text_from_bytes(bytes, true).expect("calamine 应能解析 fixture");
         // 三个工作表标题都要在
         assert!(txt.contains("## 工作表：Cover"), "缺 Cover sheet");
         assert!(
@@ -401,7 +468,8 @@ mod tests {
     #[test]
     fn spreadsheet_appends_structure_and_expanded_shared_formulas() {
         let bytes = super::super::spreadsheet_structure::synthetic_xlsx_fixture();
-        let txt = spreadsheet_text_from_bytes(&bytes, true).expect("应能解析合成 XLSX");
+        let (txt, _values, _unavailable) =
+            spreadsheet_text_from_bytes(&bytes, true).expect("应能解析合成 XLSX");
 
         assert!(txt.contains("### 工作表公式：Map"));
         assert!(txt.contains("D3: =SUM(A1:B1)"));
@@ -424,7 +492,9 @@ mod tests {
         // 若跨度守卫被移除，calamine 会对该 fixture 触发数百 GB 级稠密分配并
         // abort 整个测试进程（红=进程崩溃），而非普通断言失败。
         let bytes = super::super::spreadsheet_structure::distant_formula_fixture();
-        let txt = spreadsheet_text_from_bytes(&bytes, true).expect("ingest 应安全完成");
+        let (txt, values_sheets, _unavailable) =
+            spreadsheet_text_from_bytes(&bytes, true).expect("ingest 应安全完成");
+        assert!(values_sheets, "规范内极限表格应保留值路径: {txt}");
         assert!(txt.contains("## 工作表：Map"), "值路径不受守卫影响");
         assert!(
             !txt.contains("### 工作表公式"),
@@ -433,9 +503,122 @@ mod tests {
     }
 
     #[test]
+    fn row_overflow_sheet_is_announced_without_values_or_formulas() {
+        // u32::MAX 行使 calamine 0.39 的整表值读取报 row number overflow：
+        // 该表必须以表头 + 值不可用注记宣布，且公式注记整段跳过。
+        let bytes = super::super::spreadsheet_structure::row_overflow_formula_fixture();
+        let (txt, values_sheets, unavailable) =
+            spreadsheet_text_from_bytes(&bytes, true).expect("ingest 应安全完成");
+        // 抽取只余诊断注记时 values 标志必须为 false，保留 CSV 回退资格。
+        assert!(!values_sheets, "零值抽取不得记成功（回退资格）: {txt}");
+        assert_eq!(unavailable, 1, "值不可用注记的工作表必须计数: {txt}");
+        assert!(txt.contains("## 工作表：Map"), "表头必须宣布该表存在");
+        assert!(
+            txt.contains("(values unavailable: "),
+            "0.39 值读取失败必须以注记宣布而非静默: {txt}"
+        );
+        assert!(
+            !txt.contains("### 工作表公式"),
+            "溢出表格的公式注记应整段跳过: {txt}"
+        );
+    }
+
+    #[test]
+    fn mixed_values_and_overflow_sheet_is_flagged_incomplete() {
+        // 复审 workbook-completeness P2：一个工作表读出值、另一个工作表仅余
+        // 值不可用注记——「有值」成功路径必须与「完整」分开携带，否则附件
+        // 消费者会把部分证据当完整内容（另一 sheet 的注记可能落在预览窗口外）。
+        let bytes = super::super::spreadsheet_structure::mixed_values_and_overflow_fixture();
+        let (txt, values_sheets, unavailable) =
+            spreadsheet_text_from_bytes(&bytes, true).expect("ingest 应安全完成");
+        assert!(values_sheets, "Data 表有值，不得触发回退: {txt}");
+        assert_eq!(unavailable, 1, "Map 表的值读取溢出必须计数: {txt}");
+        assert!(txt.contains("cpu-a | 83.6"), "有值表的内容照常抽出: {txt}");
+        assert!(
+            txt.contains("(values unavailable: "),
+            "溢出表仍以注记宣布: {txt}"
+        );
+
+        // 裁决层：混合工作簿按成功返回（保留值内容），但 warning 必须声明
+        // 正文不是完整内容，且计数进入文案。
+        let (markdown, warning) =
+            super::spreadsheet_ingest_result(Ok((txt.clone(), true, unavailable)), || {
+                panic!("值路径成功时绝不允许发起 CSV 回退")
+            });
+        assert_eq!(markdown.as_deref(), Some(txt.as_str()));
+        let warning = warning.expect("混合工作簿必须携带不完整 warning");
+        assert!(warning.contains("部分工作表的值读取失败"), "{warning}");
+        assert!(warning.contains("1 个工作表仅余注记"), "{warning}");
+        assert!(warning.contains("不是文件完整内容"), "{warning}");
+    }
+
+    #[test]
+    fn spreadsheet_ingest_result_verdicts() {
+        // 全部工作表都有值：正文即完整内容，warning=None（原契约不变）。
+        let (markdown, warning) =
+            super::spreadsheet_ingest_result(Ok(("body".into(), true, 0)), || {
+                panic!("完整成功路径不允许触发回退")
+            });
+        assert_eq!(markdown.as_deref(), Some("body"));
+        assert!(warning.is_none(), "完整内容不得误报 warning: {warning:?}");
+
+        // calamine 无值路径 → CSV 回退成功：注记照留，warning 必须声明
+        // 产物仅含首个工作表（复审 P2 的第二条路径）。
+        let (markdown, warning) =
+            super::spreadsheet_ingest_result(Ok((String::new(), false, 2)), || {
+                Ok("host,temp\ncpu-a,83.6".into())
+            });
+        let markdown = markdown.expect("回退成功必须有产物");
+        assert!(markdown.contains("> 注：表格解析回退到 CSV"), "{markdown}");
+        let warning = warning.expect("CSV 回退产物必须携带不完整 warning");
+        assert!(warning.contains("回退 CSV"), "{warning}");
+        assert!(warning.contains("仅含首个工作表"), "{warning}");
+
+        // 回退也失败：诊断注记照留并带原始错误（工作表级原因是用户的证据）。
+        let (markdown, warning) = super::spreadsheet_ingest_result(
+            Ok(("(values unavailable: boom)".into(), false, 1)),
+            || Err("soffice 不可用".into()),
+        );
+        assert_eq!(markdown.as_deref(), Some("(values unavailable: boom)"));
+        assert_eq!(warning.as_deref(), Some("soffice 不可用"));
+
+        // 两者皆空：markdown=None，warning=原始错误。
+        let (markdown, warning) =
+            super::spreadsheet_ingest_result(Err("calamine 解析失败".into()), || {
+                Err("soffice 也不可用".into())
+            });
+        assert!(markdown.is_none());
+        assert_eq!(warning.as_deref(), Some("calamine 解析失败"));
+    }
+
+    #[test]
+    fn ingest_spreadsheet_partial_workbook_carries_warning_end_to_end() {
+        // 端到端：ingest_spreadsheet 把混合工作簿的不完整信号写进
+        // IngestResult.warning——附件 inline/落盘两个消费者据此撤下
+        // 「完整内容」宣称（值路径成功，无需 soffice）。
+        let bytes = super::super::spreadsheet_structure::mixed_values_and_overflow_fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mixed.xlsx");
+        std::fs::write(&path, &bytes).unwrap();
+        let result = super::ingest_spreadsheet(
+            &path,
+            "mixed.xlsx".into(),
+            path.display().to_string(),
+            bytes.len() as u64,
+            "xlsx",
+        );
+        assert!(result.markdown.is_some(), "值路径必须有正文");
+        let warning = result
+            .warning
+            .expect("混合工作簿的 IngestResult 必须携带 warning");
+        assert!(warning.contains("不是文件完整内容"), "{warning}");
+    }
+
+    #[test]
     fn formula_annotations_fold_control_whitespace() {
         let bytes = super::super::spreadsheet_structure::folded_formula_fixture();
-        let txt = spreadsheet_text_from_bytes(&bytes, true).expect("应能解析 fixture");
+        let (txt, _values, _unavailable) =
+            spreadsheet_text_from_bytes(&bytes, true).expect("应能解析 fixture");
         assert!(txt.contains("### 工作表公式：Fold X"), "{txt}");
         assert!(txt.contains("A1: =SUM(1) + 2"), "{txt}");
         assert!(!txt.contains("=SUM(1)\n"), "公式文本不得携带原始换行");

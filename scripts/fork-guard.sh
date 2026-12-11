@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# CodeWhale v0.9.12 clean re-fork guard: 145 maintenance commits (EXPECTED_COMMITS), ten maintained themes (r3 closed at pinvou-v0.9.12-r3; inside a transition window the head may lead the tag).
+# CodeWhale v0.9.12 clean re-fork guard: 159 maintenance commits (EXPECTED_COMMITS), ten maintained themes (r3 closed at pinvou-v0.9.12-r3; inside a transition window the head may lead the tag).
 set -uo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -18,8 +18,8 @@ EXPECTED_UPSTREAM="dcd4c200f72f0c1ffd60d8e7f6850313db879fc5"
 # and CodeWhale#181/#182/#186/#189/#190 (OAuth response issuer validation,
 # WHATWG base-URL authority, quota retention across OAuth refresh, image
 # tool results kept on the wire, Plan-mode terminal-tool hiding), and
-# CodeWhale#191 (structured foreground-execution failure results) merged.
-# and CodeWhale#81/#82/#85/#154/#202/#176/#179 (skill-install safety
+# CodeWhale#191 (structured foreground-execution failure results), and
+# CodeWhale#81/#82/#85/#154/#202/#176/#179 (skill-install safety
 # primitive sharing, sensitive-note refusal at write time, terminal run
 # archive on delete, repo-wide limits audit incl. the 256 KiB File write
 # cap, nonexistent DeepSeek compat host removal, Moonshot tool contracts,
@@ -28,9 +28,13 @@ EXPECTED_UPSTREAM="dcd4c200f72f0c1ffd60d8e7f6850313db879fc5"
 # the fork's own lock, clearing RUSTSEC-2026-0649/-0650/-0659),
 # CodeWhale#207 (Windows owned-credentials dir open retry under transient
 # AV locks), and CodeWhale#206 (Windows credentials dir DACL retry with
-# verified-owner check before applying the protected ACL) merged.
-EXPECTED_HEAD="8f6cdac70f52ca1f918f311bc4996dd05cdc8f93"
-EXPECTED_COMMITS=145
+# verified-owner check before applying the protected ACL) merged, plus the
+# 2026-12 fork-carried Bing search hardening batch
+# (rss-first dual channel, ensearch relevance retry, challenge short-circuit,
+# deadline-anchored retry cut, round-4 disclosure follow-up, domain-gated
+# batch acceptance/replacement and probe budget) reviewed on CodeWhale#192.
+EXPECTED_HEAD="7ae1f6545df0cf21d35d09418a39106344561453"
+EXPECTED_COMMITS=161
 # Published maintenance base of this integration.
 MAINTENANCE_BASE="11cba403dc6bd6ca5c4dca55042785b03449ac8e"
 # The immutable r1 closure must remain an ancestor of the registered head.
@@ -198,6 +202,11 @@ fingerprints=(
   "T2|禁用 MCP 与未知工具错误不可区分       |CodeWhale/crates/tui/src/core/engine/turn_loop.rs|forkguard_denied_mcp_tool_error_matches_the_unknown_tool_error"
   "T2|API 搜索后备链直接落到 Bing          |CodeWhale/crates/tui/src/tools/web/backend.rs|forkguard_api_provider_chain_tail_is_bing"
   "T2|搜索全失败提供可操作配置提示          |CodeWhale/crates/tui/src/tools/web/backend.rs|all_unavailable_returns_actionable_error_without_private_details"
+  # 2026-12-03 批次：Bing 搜索面硬化随 gitlink 推进登记——RSS-first 双通道、
+  # ensearch 定向相关性重试、挑战检测短路及后续评审轮；指纹钉七条行为回归。
+  "T2|Bing RSS 通道首选失败回退 HTML        |CodeWhale/crates/tui/src/tools/web_search.rs|fn forkguard_bing_rss_channel_is_tried_first"
+  "T2|ensearch 相关性重试写入 degraded 收据 |CodeWhale/crates/tui/src/tools/web_search.rs|fn forkguard_bing_relevance_retry_records_receipt"
+  "T2|Bing 挑战短路可操作错误不回退         |CodeWhale/crates/tui/src/tools/web_search.rs|fn forkguard_bing_challenge_is_actionable_not_silent"
   "T2|宿主 Shell owner+session 入口      |CodeWhale/crates/tui/src/tools/shell.rs|pub fn execute_with_options_env_for_owner_and_session("
   "T2|评测控制默认关闭且显式启用          |CodeWhale/crates/tui/src/core/ops.rs|forkguard_benchmark_controls_are_explicit_and_default_off"
   "T2|评测只修复无歧义只读调用            |CodeWhale/crates/tui/src/core/engine/turn_loop.rs|forkguard_benchmark_repairs_only_unambiguous_read_actions"

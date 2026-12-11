@@ -184,7 +184,21 @@ SMOKE = ROOT / "scripts" / "mcp-server-contract-smoke.py"
 # 2026-12-11b: 8f6cdac70 consumes CodeWhale #206 (Windows credentials dir
 # DACL retry with a verified-owner check in xai_credentials.rs); no
 # tool-schema face moves.
-_PINNED_CODEWHALE_GITLINK = "8f6cdac70f52ca1f918f311bc4996dd05cdc8f93"
+# 2026-12-11c: d94bfc07e6 adds the fork-carried bing-search-hardening
+# review batch (CodeWhale #192, rebased onto 8f6cdac70); it touches only
+# tools/web_search.rs, tools/web/{scrape,backend,contract}.rs, the
+# CHANGELOG and docs/ENVIRONMENTS.md — no MCP/MFJS face moves, so the
+# mirror constants below keep their shipped-face pins unchanged and only
+# this gitlink pin re-blesses.
+# 2026-12-11d: e52ed3c403 adds the batch's review-fix round (two review
+# P2s): the rss probe budget, the carried-empty plain-SERP refetch and the
+# caller-domain batch/retry gates touch only tools/web_search.rs — no
+# MCP/MFJS face moves; only this gitlink pin re-blesses.
+# 2026-12-11e: 7ae1f6545d adds the follow-up review round: the carried
+# answer domain gate (web_search.rs only) and a reshaped slow-channel
+# regression fixture — no MCP/MFJS face moves; only this gitlink pin
+# re-blesses.
+_PINNED_CODEWHALE_GITLINK = "7ae1f6545df0cf21d35d09418a39106344561453"
 PPTX_SERVER = ROOT / "pinvou3-app" / "resources" / "mcp-servers" / "pptx" / "server.py"
 
 
