@@ -429,7 +429,14 @@ function windowsBundleTargets(args) {
     // applied by the CLI, so it must not enable the exactly-nsis skip path.
     if (argument === "--") break;
     if (argument === "--bundles" || argument === "-b") {
-      if (!args[index + 1]) throw new Error(`${argument} 缺少 bundle 类型`);
+      // `[<BUNDLES>...]` is a multi-value option upstream: a flag with NO
+      // following token supplies zero values and the CLI proceeds with the
+      // default targets (probed: `build -b --config x` dies at the config
+      // read, never "a value is required"), so a trailing `-b` must not
+      // refuse an invocation the CLI runs — falling through with nothing
+      // collected yields the default target list below. An explicit
+      // empty-string token stays refused (an unrepresentable value).
+      if (args[index + 1] === "") throw new Error(`${argument} 缺少 bundle 类型`);
       // `--bundles` is a multi-value option upstream (`-b, --bundles
       // [<BUNDLES>...]`, "Space or comma separated list of bundles"), so the
       // value run continues until the next `-`-prefixed token. Consuming

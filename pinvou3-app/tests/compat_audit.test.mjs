@@ -245,6 +245,14 @@ test('the auditor flags anonymous, statement, and import-layer survivors too', (
     assert.match(anonymous[0], /^dist:main\.css:1: @layer survives the build/);
 
     fs.writeFileSync(path.join(distDir, 'assets', 'main.css'), [
+      '@layer;',
+      '@media (min-width:640px){.ok{display:block}}',
+    ].join('\n'));
+    const anonymousStatement = hermeticAudit({ distDir });
+    assert.equal(anonymousStatement.length, 1, `exactly the anonymous statement must be reported; got: ${JSON.stringify(anonymousStatement)}`);
+    assert.match(anonymousStatement[0], /^dist:main\.css:1: @layer survives the build/);
+
+    fs.writeFileSync(path.join(distDir, 'assets', 'main.css'), [
       '@layer base, utilities;',
       '@media (min-width:640px){.ok{display:block}}',
     ].join('\n'));
