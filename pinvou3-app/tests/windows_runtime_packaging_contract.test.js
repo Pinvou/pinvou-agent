@@ -112,6 +112,7 @@ const runtimeScript = readApp(
 // their raw anchors — a block comment opened anywhere before the slice still
 // blanks the guard inside it and the resolve guards fire loud red.
 const runtimeScriptStripped = stripPowerShellComments(runtimeScript);
+const initScriptStripped = stripPowerShellComments(initScript);
 const pythonDependencyRuntimeTest = readApp(
   "tests",
   "windows_python_dependency_contract.ps1",
@@ -270,7 +271,7 @@ assert.match(
 // inside Test-VerifiedStageReusable: token presence alone is satisfied by the
 // function definitions, and probe-verified deletion of BOTH call sites used to
 // keep every assertion green (fake-green reuse of an unverified tree).
-const reuseSlice = runtimeScript.slice(reusableStageStart, freshStageStart);
+const reuseSlice = runtimeScriptStripped.slice(reusableStageStart, freshStageStart);
 const reuseTreeCheck = reuseSlice.indexOf(
   "Test-StagedFilesAgainstTrustedManifest -Root $stagingRoot -TrustedEntries $Manifest.stagedFiles",
 );
@@ -403,11 +404,6 @@ assert.match(
   "the resolver's release-manifest gate must reach its throw through the full four-clause condition (a tolerant or short-circuited form leaves the resolver reading a manifest schema it does not understand)",
 );
 assert.doesNotMatch(
-  releaseManifestReaderCode,
-  /-and \$false|\$false -and|-or \$true|\$true -or/u,
-  "the resolver's release-manifest gate must not gain a short-circuit that voids its condition",
-);
-assert.doesNotMatch(
   releaseManifestReader,
   /schemaVersion\s*-\w+\s*1\b/u,
   "the resolver's release-manifest gate must not gain a secondary literal version",
@@ -417,14 +413,9 @@ assert.doesNotMatch(
 // schema. Ban the short-circuit in this reader, exactly as the manifest-hash
 // gate, the containment/reparse guards and the binding gate already do.
 assert.doesNotMatch(
-  stripPowerShellComments(releaseManifestReader),
+  releaseManifestReaderCode,
   /-and \$false|\$false -and|-or \$true|\$true -or/u,
   "the resolver's release-manifest schema gate must not gain a short-circuit that voids its condition",
-);
-assert.match(
-  releaseAssetsScript,
-  /\[int\]\$manifest\.schemaVersion -ne 2/u,
-  "the transport's manifest gate must stay a single literal comparison rejecting any schema other than 2 (a tolerant -notin @(1, 2) form dodges the doesNotMatch below, so only the positive pin closes it)",
 );
 assert.doesNotMatch(
   releaseAssetsScript,
@@ -468,9 +459,9 @@ assert.doesNotMatch(
 // disagree (fail-closed, but nothing below forces the two readers to move
 // together unless both literals are pinned).
 assert.match(
-  releaseAssetsScript,
+  releaseAssetsStripped,
   /\[int\]\$manifest\.schemaVersion -ne 2/u,
-  "the transport must gate the same schemaVersion 2 literal as the resolver's release-manifest reader",
+  "the transport must gate the same schemaVersion 2 literal as the resolver's release-manifest reader (a tolerant -notin @(1, 2) form dodges the doesNotMatch above, so only the positive pin closes it, and the gate must survive a block comment)",
 );
 assert.match(runtimeManifestContract, /Manifest\.stagedFiles/u);
 assert.match(runtimeScript, /runtime-manifest-contract\.ps1/u);
@@ -551,12 +542,12 @@ assert.ok(
   "the stage manifest and its digest-bound marker must be written before the tree is published to its final staging root",
 );
 assert.match(
-  runtimeScript,
+  runtimeScriptStripped,
   /\$verifiedStagedFiles = Test-StagedFilesAgainstTrustedManifest -Root \$temporaryRoot -TrustedEntries \$Manifest\.stagedFiles/u,
-  "fresh staging must capture the trust-anchor verification result for stage-manifest reuse",
+  "fresh staging must capture the trust-anchor verification result for stage-manifest reuse (a block-commented capture would silently re-hash or reuse unverified hashes)",
 );
 assert.match(
-  runtimeScript,
+  runtimeScriptStripped,
   /Write-StageManifest -Root \$temporaryRoot -KnownFiles \$verifiedStagedFiles/u,
   "the stage manifest must reuse the hashes the trust-anchor verification already computed instead of re-hashing the whole tree",
 );
@@ -752,11 +743,11 @@ assert.match(
   "the init script must load the Release transport from the same scripts directory",
 );
 assert.match(
-  initScript,
+  initScriptStripped,
   /Sync-RuntimeReleaseAssets -RuntimeRoot \$runtimeRoot/u,
-  "submodule initialization must materialize payloads through the pinned Release sync",
+  "submodule initialization must materialize payloads through the pinned Release sync (a block-commented sync would silently skip payload materialization)",
 );
-assert.match(initScript, /-Lock \$runtimeLock -Commit \$expectedCommit/u);
+assert.match(initScriptStripped, /-Lock \$runtimeLock -Commit \$expectedCommit/u);
 assert.match(
   releaseAssetsScript,
   /component -ceq 'onnxruntime'/u,
@@ -836,14 +827,14 @@ assert.ok(
   "both lock holders must keep the same default 120s waiter timeout (the documented fail-and-retry contract)",
 );
 assert.match(
-  runtimeScript,
+  runtimeScriptStripped,
   /^\$resolverLock = Enter-ResolverLock$/mu,
-  "the lock call site must invoke the shared 120s default (no per-call -TimeoutSeconds override)",
+  "the lock call site must invoke the shared 120s default (no per-call -TimeoutSeconds override); a block-commented acquisition must not leave the resolver running unlocked",
 );
 assert.match(
-  initScript,
+  initScriptStripped,
   /^\$resolverLock = Enter-RuntimeResolverLock$/mu,
-  "the lock call site must invoke the shared 120s default (no per-call -TimeoutSeconds override)",
+  "the lock call site must invoke the shared 120s default (no per-call -TimeoutSeconds override); a block-commented acquisition must not leave init running unlocked",
 );
 assert.equal(
   (runtimeScript.match(/Write-Utf8Atomically -Path \$sourceVerificationMarkerPath/gu) || []).length,
@@ -1149,19 +1140,19 @@ assert.match(
   /Hash\.ToLowerInvariant\(\) -cne \[string\]\$Lock\.manifest\.sha256/u,
   "the on-disk manifest hash must be compared with -cne so a mismatch fails closed, not with an inverted equality check",
 );
-const cacheCopy = releaseAssetsScript.indexOf("[IO.File]::Copy($cached, $temporary, $false)");
-const cacheReVerify = releaseAssetsScript.indexOf(
+const cacheCopy = releaseAssetsStripped.indexOf("[IO.File]::Copy($cached, $temporary, $false)");
+const cacheReVerify = releaseAssetsStripped.indexOf(
   "Test-RuntimeReleaseFile -Path $temporary -Entry $entry)) { throw 'Runtime cache changed while copying.' }",
 );
-const cachePublish = releaseAssetsScript.indexOf(
+const cachePublish = releaseAssetsStripped.indexOf(
   "Move-RuntimeReleaseFile -Temporary $temporary -Destination $target",
 );
 assert.ok(
   cacheCopy >= 0 && cacheCopy < cacheReVerify && cacheReVerify < cachePublish,
-  "the cached asset must be size+hash re-verified between the copy and its publication into the payload tree",
+  "the cached asset must be size+hash re-verified between the copy and its publication into the payload tree (a block-commented re-verify would publish unverified bytes)",
 );
 assert.ok(
-  [...releaseAssetsScript.matchAll(/-ge 2GB/gu)].length >= 2,
+  [...releaseAssetsStripped.matchAll(/-ge 2GB/gu)].length >= 2,
   "both the request guard and the manifest-entry guard must keep the 2GiB per-file cap",
 );
 assert.match(
