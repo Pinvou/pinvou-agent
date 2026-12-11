@@ -5383,6 +5383,48 @@ fn rewind_truncates_at_turn_boundary_with_interleaved_tool_results() {
     assert_eq!(record.removed_messages, messages[4..]);
 }
 
+/// r52-T1 behavioral pin (the step-budget notice exclusion, truncate leg):
+/// the soft-landing notice the foundation persists with ExternalUser
+/// provenance (role=user text) is not a turn boundary. When the notice rides
+/// at the end of turn 1, the keep=1 cut must land on the second real user
+/// prompt (the notice stays in the kept segment, surviving with turn 1), and
+/// rewound_turns = 1. Deleting the cut filter turns this test red (the
+/// notice is miscounted as a boundary: the cut lands on the notice itself,
+/// rewound_turns=2, and turn 2 lingers).
+#[test]
+fn rewind_truncation_excludes_step_budget_notification_from_boundaries() {
+    let (store, _g) = isolated_store();
+    let session = store
+        .create_new("/model".into(), None, std::env::temp_dir())
+        .expect("create");
+    let id = session.metadata.id.clone();
+    let messages = vec![
+        user_text("第一轮"),
+        assistant_text("答一"),
+        user_text("Step budget soft landing: 已在步数预算 80% 处收束本轮"),
+        user_text("第二轮"),
+        assistant_text("答二"),
+    ];
+    store
+        .update_messages(&id, messages.clone())
+        .expect("seed transcript");
+
+    let outcome = store
+        .truncate_to_user_turn(&id, 1, None)
+        .expect("rewind to turn 1");
+
+    assert_eq!(
+        outcome.rewound_turns, 1,
+        "the notice is not a boundary: only turn 2 is cut (the miscounting caliber would report 2)"
+    );
+    let kept = store.load(&id).expect("load").messages;
+    assert_eq!(
+        kept,
+        messages[..3],
+        "keep=1 keeps all of turn 1 plus its closing notice (the cut lands on the second real prompt)"
+    );
+}
+
 /// New-writer/old-reader compatibility (round-7 review P2): older binaries
 /// define `RewoundTurnsRecord` with a REQUIRED `originalRevision` (no serde
 /// default), and the CLI shares this sidecar with the desktop app. A map
@@ -5652,6 +5694,118 @@ fn restore_rewound_turns_round_trips_messages_and_consumes_record() {
             .is_none()
     );
     assert!(store.restore_rewound_turns(&id).is_err());
+}
+
+/// Two undo rounds each consume exactly their own record (fingerprint
+/// removal, not position-based popping): truncate → undo → truncate again →
+/// undo must remove one record per undo in order and end with an empty
+/// sidecar. Going red if removal ever matches more than the fingerprint or
+/// pops a fixed position.
+#[test]
+fn undo_consumes_exactly_one_record_per_round_across_two_rounds() {
+    let (store, _g) = isolated_store();
+    let session = store
+        .create_new("/model".into(), None, std::env::temp_dir())
+        .expect("create");
+    let id = session.metadata.id.clone();
+    let messages = vec![
+        user_text("第一轮"),
+        assistant_text("答一"),
+        user_text("第二轮"),
+        assistant_text("答二"),
+        user_text("第三轮"),
+        assistant_text("答三"),
+    ];
+    store
+        .update_messages(&id, messages.clone())
+        .expect("seed transcript");
+
+    store.truncate_to_user_turn(&id, 1, None).expect("rewind 1");
+    assert_eq!(rewound_records(&id).len(), 1);
+    let first_fingerprint = {
+        let records = rewound_records(&id);
+        (
+            records[0].rewound_at.clone(),
+            records[0].truncated_revision.clone(),
+        )
+    };
+    store.restore_rewound_turns(&id).expect("undo 1");
+    assert!(
+        store
+            .latest_rewound_turns_record(&id)
+            .expect("read")
+            .is_none(),
+        "first undo must consume its own record"
+    );
+    assert_eq!(
+        store.load(&id).expect("load").messages,
+        messages,
+        "transcript must return to full history after first undo"
+    );
+
+    store.truncate_to_user_turn(&id, 2, None).expect("rewind 2");
+    let records = rewound_records(&id);
+    assert_eq!(records.len(), 1);
+    assert_ne!(
+        (
+            records[0].rewound_at.clone(),
+            records[0].truncated_revision.clone()
+        ),
+        first_fingerprint,
+        "second rewind record must carry a fresh fingerprint"
+    );
+    store.restore_rewound_turns(&id).expect("undo 2");
+    assert!(
+        store
+            .latest_rewound_turns_record(&id)
+            .expect("read")
+            .is_none(),
+        "second undo must consume its own record"
+    );
+    assert_eq!(store.load(&id).expect("load").messages, messages);
+}
+
+/// r46 P1-2 (review): the undo pop phase must not consume the stale
+/// whole-map snapshot taken before `persist_then_reconcile`. The r46
+/// MAJOR-4 lock scoping releases the backup locks across the persist, so a
+/// peer (CLI undo, another GUI window, a concurrent rewind's push) may
+/// modify the map in that window; popping the stale snapshot's tail and
+/// persisting it whole is a last-writer-wins lost update. The pop must
+/// reload the latest map under the reacquired locks and remove exactly the
+/// consumed record by its fingerprint.
+#[test]
+fn undo_pop_reloads_the_map_under_reacquired_locks() {
+    let rewind = include_str!("rewind.rs");
+    let start = rewind
+        .find("pub fn restore_rewound_turns_detailed")
+        .expect("undo fn must exist");
+    let rest = &rewind[start..];
+    let body_end = ["\n    fn ", "\n    pub fn ", "\n    pub(crate) fn "]
+        .iter()
+        .filter_map(|marker| rest[1..].find(marker).map(|index| index + 1))
+        .min()
+        .unwrap_or(rest.len());
+    let body = &rest[..body_end];
+    assert!(
+        body.contains("let mut latest = load_rewound_turns_map()?;"),
+        "the pop phase must reload the latest map under the reacquired locks",
+    );
+    assert!(
+        body.contains("one.rewound_at == record.rewound_at"),
+        "the consumed record must be matched by fingerprint",
+    );
+    assert!(
+        !body.contains("records.pop()"),
+        "the undo path must not blind-pop a tail (r46 P1-2)",
+    );
+    assert!(
+        !body.contains("persist_rewound_turns_map(&backups)"),
+        "the stale pre-persist snapshot must never be persisted back",
+    );
+    assert!(
+        !body.contains("Some((record, backups))"),
+        "the stale snapshot must not be carried out of the lock scope",
+    );
 }
 
 /// A new turn sent after the rewind → undo is impossible; errors truthfully
