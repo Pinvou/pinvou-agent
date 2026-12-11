@@ -253,7 +253,7 @@
 |---|---|---|
 | 上游已有，删除 fork | 会话 snapshot/recovery、edit-last-turn、post-compaction tokens、route budget、严格直连模型大小写、JSON 容器修复、厂商原生搜索、Windows UTF-8、provider pin 等 | 采用上游实现和测试，不复制旧代码 |
 | 语义迁移 | `Yolo`/`Auto` 模式、全局 reasoning、旧 custom-tools/disabled-skills 接口 | 映射到 `Agent` + approval/trust、逐轮 `Op::SendMessage` reasoning、`ExtraTools` 与显式 Skills 根 |
-| 继续保留 | 宿主 facade/route limits、可靠 steer 与批量取消、MCP secret resolver、raw worker ledger、逐轮最终分发安全、64 KiB File 上限、prompt ownership（含 locale bookend 瘦身接线，只约束回复语言、不约束思考语言）、Automation conversation/schema/lifecycle | 重写到 v0.9.12 当前 Engine/Task/Prompt 结构并增加结果式测试 |
+| 继续保留 | 宿主 facade/route limits、可靠 steer 与批量取消、MCP secret resolver、raw worker ledger、逐轮最终分发安全、256 KiB File 上限、prompt ownership（含 locale bookend 瘦身接线，只约束回复语言、不约束思考语言）、Automation conversation/schema/lifecycle | 重写到 v0.9.12 当前 Engine/Task/Prompt 结构并增加结果式测试 |
 | 继续保留但默认关闭 | r13 benchmark eval controls | 在 v0.9.12 架构上恢复无歧义 missing-read-action repair；仅由 benchmark feature 显式启用，桌面默认路径关闭，父仓 `benchmark-hooks` 负责编排与观测。final-only-after-tool-budget 自 `450fb08a3`（2026-09-29，[pinvou-agent#504](https://github.com/Pinvou/pinvou-agent/pull/504)）起宿主不再 arm（工具调用轮数上限已整体移除，budget 永不耗尽，arm 是死代码），底座侧机制与其 forkguard 测试保留，作为未来上游化/删除决策的候选 |
 | 继续保留 | [Pinvou/CodeWhale#35](https://github.com/Pinvou/CodeWhale/pull/35) API 搜索链直接以 Bing 收尾的覆盖 | 配置型 API backend 失败后直接落到免密 Bing。DuckDuckGo 的内部 Bing fallback 只覆盖空结果/challenge，不覆盖连接失败；在 DuckDuckGo 不可达的网络中把它作为外层尾部会提前返回错误，因此恢复直接 Bing 尾部并以结果式测试锁定全部 API provider |
 | 采用上游删除 | stuck/read-repeat/coaching guards | 接受上游 `b39cf5650` 的处置：旧 stuck 指纹不含结果摘要，会把活跃 job 的重复 poll 误判为无进展；不恢复旧 guard 或相关环境开关，继续依靠有限 `max_steps`、每轮墙钟和取消边界（宿主自 `450fb08a3` 起不设工具调用轮数预算） |
@@ -423,7 +423,7 @@
 - `TurnToolSecurityPolicy` 把精确工具白名单、只读动作与 trusted external paths 下沉到每轮执行。
 - 受限轮禁止动态工具、MCP、子智能体和未授权控制操作；新的显式用户消息才可安装替代权限。
 - 工具在最终 backend dispatch 前再次做 exact/read-only 校验；Full Access 也不能绕过 non-bypassable approval。
-- `File` 的旧/低层写入入口保留 64 KiB 硬上限；受限日志和审计不记录参数、结果或错误私密内容。
+- `File` 的旧/低层写入入口保留硬上限（2026-12-10 批 [CodeWhale #154](https://github.com/Pinvou/CodeWhale/pull/154) 将 64 KiB 放宽为 256 KiB，工具描述同步）；受限日志和审计不记录参数、结果或错误私密内容。
 - execpolicy deny 表达力 phase-2（[Pinvou/CodeWhale#37](https://github.com/Pinvou/CodeWhale/pull/37)）：cmd.exe 单字母斜杠旗标（`/f` 形）可跳过而多字符 `/tmp` 类 POSIX 路径保持位置匹配；规则中段 `*` 通配零或多个命令令牌（DFS 有界）；deny 命令词单向折叠一个 `.exe` 后缀；rooted（`/`、`~/`、Windows 盘符）File 路径规则经分隔符/大小写折叠后精确匹配工作区外调用；规则集经 `Arc<RwLock>` 跨克隆活共享（`set_ruleset` 对全部派生执行器生效），`approved_for_session` 刻意克隆私有；subagent 工具调用在执行信封之后过与主线相同的 execpolicy 门（`Block` 镜像主线拒绝文案，`Prompt` 按继承的 auto-approve 姿态裁决），堵住「主线被拒转交子代理」的绕过口。均为嵌入方通用能力，候选上游化。
 - 工具结果可经 `ToolResult.metadata["images"]`（文件路径数组）把图片产物交给视觉模型（[Pinvou/CodeWhale#48](https://github.com/Pinvou/CodeWhale/pull/48)）：引擎回合循环按与用户附件相同的 `<image path>` 三元组追加到工具结果消息，单结果上限 2 张、5 MB 共享上限、坏图/超数降级为纯文本并 `warn`，错误路径结果不附图；wire builder、会话持久化、压缩与非视觉路由剥离因走既有 `ImageUrl` 块路径而零改动。computer-use 截图回传的基础。
 - 模型面文档与工具门控对齐（[Pinvou/CodeWhale#31](https://github.com/Pinvou/CodeWhale/pull/31)/[Pinvou/CodeWhale#41](https://github.com/Pinvou/CodeWhale/pull/41)/[Pinvou/CodeWhale#50](https://github.com/Pinvou/CodeWhale/pull/50)）：finance 工具两端点 host 前置过 `NetworkPolicyDecider`（`Deny`/未决 `Prompt` fail-closed，与 web_search/speech 同构错误形状）；verifier 背景 metadata 不再教退役工具名 `exec_shell_wait`；notify 工具对 `[notifications].method = "off"` 的合同有回归钉（配置 off 静默但工具结果仍报成功、settings 安装时机、方法变体 round-trip）；Bash 工具描述与 `command` 字段指引由与执行同一 shell dispatcher 派生（PowerShell/Bash/sh/zsh/cmd/fish 各有具体语法指引，Windows PowerShell 不再收到 login-shell 措辞）。
@@ -444,8 +444,8 @@
 - `forkguard_api_provider_chain_tail_is_bing`
 - `all_unavailable_returns_actionable_error_without_private_details`
 - `forkguard_mcp_secret_resolver_supplies_values_without_process_env_writes`
-- `forkguard_write_primitive_enforces_the_64kib_boundary`
-- `forkguard_write_file_enforces_the_64kib_boundary`
+- `forkguard_write_primitive_enforces_the_256kib_boundary`
+- `forkguard_write_file_enforces_the_256kib_boundary`
 - `forkguard_benchmark_controls_are_explicit_and_default_off`
 - `forkguard_benchmark_repairs_only_unambiguous_read_actions`
 - `forkguard_benchmark_repairs_read_schema_and_attachments`
