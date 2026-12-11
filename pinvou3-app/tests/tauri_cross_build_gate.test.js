@@ -152,6 +152,9 @@ test("targetArchitecture 认得 CLI 应用到的全部写法", () => {
   // `-bt`：b 是取值短位且在首位，整个 token 归 b（bundles 拿到 "t"），
   // t 的成员被压制——不能把 "t" 当三元组提取出来。
   assert.equal(targetArchitecture(["build", "-bt"]), null);
+  // `--` 之后的 token 是位置参数（round-7）：CLI 不会把 `-t` 应用成目标，
+  // 提取层也绝不能看到它——看到了就会按目标架构选 overlay。
+  assert.equal(targetArchitecture(["build", "--", "-t", "aarch64-unknown-linux-gnu"]), null);
   // 最后一次出现生效，与 cargo 的覆盖语义一致；长式短式必须参加同一场
   // 「谁在后面谁赢」，不能各算各的。
   assert.equal(
