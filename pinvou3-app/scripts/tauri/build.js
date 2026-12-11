@@ -1104,8 +1104,10 @@ const TARGET_MACHINE_ARCHITECTURES = {
 const HOST_FALLBACK_TARGET_TRIPLES = new Set(["universal-apple-darwin"]);
 
 /**
- * Extract the `--target <triple>` value (`--target X` or `--target=X`); the
- * last occurrence wins, matching cargo's override semantics.
+ * Extract the `--target <triple>` value (`--target X`, `--target=X`, `-t X`,
+ * `-t=X`, the attached `-tX`, or the combined-short group members `-dt X`,
+ * `-dtX`, `-dt=X`); the last occurrence wins, matching cargo's override
+ * semantics.
  *
  * The parsing rules and their error messages are shared with
  * `targetArchitecture`, which consumes the machine segment. `main()` also uses
@@ -1155,6 +1157,29 @@ function targetTriple(args) {
       // used to read only the long forms, so `-t <triple>` cross builds
       // silently picked the host architecture's overlays and sidecars).
       triple = argument.slice(2);
+    } else {
+      const group = shortGroupValue(args, i, "t");
+      if (group) {
+        // Combined-short group member (`-dt X`, `-dtX`, `-dt=X`): the pinned
+        // CLI applies the value exactly like `--target X` (probed round-7:
+        // `build -dt <triple> -b bogusv` dies on the -b value validation, so
+        // the triple was consumed). Round 6 closed the bare short forms and
+        // stopped there — the group spellings kept extracting null, and a
+        // `-dt <triple>` cross build silently picked the host
+        // architecture's overlays and sidecars, the same wrong-package
+        // direction. An attached-empty group value (`-dt=`) fails the CLI
+        // at value validation like `-t=` and must NOT consume the next
+        // token (the CLI never applies it); the same verdict covers `-dt`
+        // with no next argument.
+        if (!group.value) {
+          throw new Error(
+            "--target must be followed by a target triple (e.g. aarch64-unknown-linux-gnu);"
+              + " the combined-short spelling (-dt= / -dt without a next argument) is empty.",
+          );
+        }
+        triple = group.value;
+        if (group.consumesNext) i += 1;
+      }
     }
   }
   return triple;
@@ -1169,9 +1194,10 @@ function targetTriple(args) {
  * what the target overlay actually packages.
  *
  * Reuses the `--target` parsing of `targetTriple` (accepts `--target X`,
- * `--target=X`, `-t X`, `-t=X` and the attached `-tX`, last occurrence
- * wins). Returns null without a target, so callers fall back to
- * `process.arch` and the native build is unchanged.
+ * `--target=X`, `-t X`, `-t=X`, the attached `-tX` and the combined-short
+ * group members `-dt X`/`-dtX`/`-dt=X`, last occurrence wins). Returns null
+ * without a target, so callers fall back to `process.arch` and the native
+ * build is unchanged.
  *
  * An unknown machine segment (`riscv64gc-...`, `armv7-...`) must not return
  * null as well: the cross-build gate lets `!targetArch` through, so overlays,
