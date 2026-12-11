@@ -321,13 +321,77 @@ test('the report prints both new columns with their own sample and inverted coun
 });
 
 test('rejects missing and non-finite numeric CLI arguments', () => {
-  assert.throws(() => parseArgs(['--cold-p95-ms', 'NaN']), /requires a number/u);
-  assert.throws(() => parseArgs(['--cold-p95-ms']), /requires a number/u);
-  assert.throws(() => parseArgs(['--min-samples', '1.5']), /requires an integer/u);
-  assert.throws(() => parseArgs(['--min-samples', '0']), /not less than 1/u);
-  assert.throws(() => parseArgs(['--min-improvement-percent', '101']), /in the range 0 to 100/u);
+  // Round-8: the anchors pin the FULL message tails. The old substring
+  // anchors (`/requires a number/`) admitted a mutant that added a
+  // `maximum` to an unbounded flag — the tail changes from
+  // "not less than 0" to "in the range 0 to <max>" and the anchor must go
+  // red on that so a range addition is a conscious test change.
+  assert.throws(
+    () => parseArgs(['--cold-p95-ms', 'NaN']),
+    /--cold-p95-ms requires a number not less than 0$/u,
+  );
+  assert.throws(() => parseArgs(['--cold-p95-ms']), /--cold-p95-ms requires a number not less than 0$/u);
+  assert.throws(() => parseArgs(['--min-samples', '1.5']), /--min-samples requires an integer not less than 1$/u);
+  assert.throws(() => parseArgs(['--min-samples', '0']), /--min-samples requires an integer not less than 1$/u);
+  assert.throws(
+    () => parseArgs(['--min-improvement-percent', '101']),
+    /--min-improvement-percent requires a number in the range 0 to 100$/u,
+  );
   assert.throws(() => parseArgs(['--input', '--json']), /--input requires a path/u);
   assert.equal(parseArgs(['--min-samples', '42']).minSamples, 42);
+  // --cold-p95-ms has no upper bound today (any finite ms threshold is
+  // accepted); pin that so adding one changes this row loudly.
+  assert.equal(parseArgs(['--cold-p95-ms', String(Number.MAX_SAFE_INTEGER)]).coldP95ThresholdMs,
+    Number.MAX_SAFE_INTEGER);
+});
+
+test('a corrupt user_start timestamp degrades to legacy rows (round-8)', async () => {
+  // user_start is strict-parsed like the three engine stamps now: a
+  // corrupt sidecar value used to fabricate a plausible sample through
+  // Number-coercion (`true` became 1 ms). The acquisition pairs that read
+  // user_start drop out (legacy `-` cells) while the engine-internal pairs
+  // are unaffected, and the row itself still counts.
+  const root = await mkdtemp(path.join(os.tmpdir(), 'pinvou-user-start-corrupt-'));
+  try {
+    const session = path.join(root, 'private-session-id');
+    await mkdir(session);
+    await writeFile(path.join(session, 'timing_events.jsonl'), [
+      JSON.stringify({ event: 'user_start', turn_id: 'c-turn', timestamp: true }),
+      JSON.stringify({
+        event: 'assistant_done',
+        turn_id: 'c-turn',
+        timestamp: 1_520,
+        engine_startup: {
+          engine_ready_timestamp: 1_505,
+          engine_turn_started_timestamp: 1_510,
+          first_output_timestamp: 1_545,
+          engine_acquire: {
+            kind: 'cold',
+            total_ms: 420,
+            runtime_lock_ms: 1,
+            prepare_model_ms: 2,
+            reclaim_ms: 3,
+            finalize_bridge_ms: 4,
+            tool_setup_ms: 5,
+            materialize_skills_ms: 6,
+            spawn_engine_ms: 7,
+            load_session_ms: 8,
+            sync_session_ms: 9,
+          },
+        },
+      }),
+    ].join('\n'));
+    const samples = await collectEngineStartupSamples(root);
+    assert.equal(samples.length, 1);
+    assert.equal(samples[0].send_to_ready_ms, null,
+      'a corrupt user_start must drop the send→ready pair, not fabricate a sample');
+    assert.equal(samples[0].send_to_first_output_ms, null,
+      'a corrupt user_start must drop the send→first-output pair too');
+    assert.equal(samples[0].ready_to_turn_started_ms, 5,
+      'engine-internal pairs are unaffected by the corrupt user_start');
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });
 
 test('computes max without spreading an unbounded sample array', () => {
