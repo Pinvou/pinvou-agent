@@ -1658,6 +1658,46 @@ mod tests {
         command
     }
 
+    /// round-11 审：disarm 必须当场注销注册表条目（base `settle_reaped` 的
+    /// 纪律）。条目若存活到 output-tail（可空闲至 IDLE_TIMEOUT），tail 期间
+    /// 的取消命令会捕获过期 token，Unix 侧 `kill(-pgid)` 命中被操作系统
+    /// 重新分配的无关进程组。变异检测：把 disarm 改回只压 armed 旗标时，
+    /// disarm 后的捕获从 None 变回 Some，本钉变红。
+    #[test]
+    fn disarmed_guard_unregisters_so_late_cancel_captures_nothing() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let operations = Arc::new(parking_lot::Mutex::new(InstallOperationState::default()));
+            let children = Arc::new(parking_lot::Mutex::new(HashMap::new()));
+            let backend = AgentBackend::ClaudeAcp;
+            let _operation = AgentInstallGuard::try_start(&operations, backend).unwrap();
+            let (mut child, tree) =
+                crate::platform::process::spawn_managed_tokio(owned_install_fixture())
+                    .await
+                    .unwrap();
+            let mut registration = InstallChildGuard::register(&children, backend, tree);
+            let before = capture_cancelled_install_tree(&operations, &children, backend)
+                .unwrap()
+                .expect("armed 注册期取消必须捕获到树");
+            registration.disarm();
+            drop(registration);
+            let after = capture_cancelled_install_tree(&operations, &children, backend).unwrap();
+            assert!(
+                after.is_none(),
+                "disarm 后 tail 窗口的取消不得再捕获过期 token"
+            );
+            // 与 late_cancel 同款收尾：captured 副本仍是第一终结者。
+            before.terminate().unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(5), child.wait())
+                .await
+                .unwrap()
+                .unwrap();
+        });
+    }
+
     #[test]
     fn late_cancel_terminates_only_captured_old_install_tree() {
         let runtime = tokio::runtime::Builder::new_current_thread()

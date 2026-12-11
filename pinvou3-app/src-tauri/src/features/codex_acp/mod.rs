@@ -1939,6 +1939,16 @@ impl InstallChildGuard {
     }
 
     fn disarm(&mut self) {
+        // round-11 审：disarm 不只压掉 Drop 的回收，还要当场注销注册表条目
+        // （base `settle_reaped` 的原纪律：被 wait 收割的领导进程 pid 已不再
+        // 命名任何活进程）。条目若存活到函数出口，output-tail（后代占着
+        // 管道时可空闲至 IDLE_TIMEOUT）期间的取消命令会经
+        // `capture_cancelled_install_tree` 捕获这条过期 token，Unix 侧
+        // `kill(-pgid)` 将命中被操作系统重新分配给无关进程组的 pgid——
+        // 所有托管子进程都是 `process_group(0)`，撞上同类托管 spawn 的
+        // 概率不小。注销后 tail 期间的取消捕获为 None；Drop 的同名移除
+        // 保持幂等，wait-error 臂不经过这里、仍按 fail-closed 原样武装。
+        self.install_children.lock().remove(&self.backend);
         self.armed = false;
     }
 }
