@@ -146,9 +146,9 @@ try {
     // A teardown error must not replace the primary failure, but a leaked
     // browser / vite directory must stay visible when one already exists.
     if (process.exitCode === 1) {
-      console.error('WARN (fixture teardown):', teardownErrors[0]?.stack || teardownErrors[0]);
+      for (const teardownError of teardownErrors) console.error('WARN (fixture teardown):', teardownError?.stack || teardownError);
     } else {
-      console.error('FAIL (fixture teardown):', teardownErrors[0]?.stack || teardownErrors[0]);
+      for (const teardownError of teardownErrors) console.error('FAIL (fixture teardown):', teardownError?.stack || teardownError);
       process.exitCode = 1;
     }
   }
