@@ -1558,10 +1558,40 @@ function formatElapsed(milliseconds) {
   ].filter(Boolean).join(" ");
 }
 
+/**
+ * The first bare token of the argv — the subcommand the CLI applies, under
+ * the same scanning rules as `tauriCommandIndex`: values of value-taking
+ * flags are skipped (`--features dev build` is a BUILD with a cargo feature
+ * named `dev`, not a dev run), flag tokens are skipped, and a bare `--` ends
+ * the options. Returns null when no bare token exists.
+ *
+ * `main()` used to detect dev mode with `args.includes("dev")`, which is
+ * value-blind: any flag value spelled exactly `dev` (`-c dev`, a future
+ * `--features dev`) flipped the wrapper into dev mode — dev-only
+ * preparation and the development knowledge-host config merged into a
+ * packaged build's effective config.
+ *
+ * @param {string[]} args Full argument list.
+ * @returns {string|null} The subcommand token, or null.
+ */
+function tauriSubcommand(args) {
+  for (let index = 0; index < args.length; index += 1) {
+    const argument = args[index];
+    // Post-`--` tokens are positionals: none of them is the subcommand.
+    if (argument === "--") break;
+    if (TAURI_VALUE_FLAGS.has(argument)) {
+      index += 1;
+      continue;
+    }
+    if (!argument.startsWith("-")) return argument;
+  }
+  return null;
+}
+
 function tauriPhase(preparedArgs) {
-  if (preparedArgs[0] === "dev") return "dev";
-  const commandIndex = tauriCommandIndex(preparedArgs);
-  return commandIndex >= 0 ? preparedArgs[commandIndex] : "command";
+  const subcommand = tauriSubcommand(preparedArgs);
+  if (subcommand === "dev") return "dev";
+  return subcommand === "build" || subcommand === "bundle" ? subcommand : "command";
 }
 
 // Runs the Tauri CLI asynchronously and prints a periodic heartbeat (PID,
@@ -1695,7 +1725,9 @@ async function main() {
   // `-ValidateOnly` on stage-resources.ps1 is the hooks authority.
   if (validateOnly) return 0;
 
-  const isDev = args.includes("dev");
+  // Value-aware (see tauriSubcommand): a flag VALUE spelled `dev` used to
+  // flip the wrapper into dev mode via the bare token search.
+  const isDev = tauriSubcommand(args) === "dev";
   const hasTauriBuildCommand = tauriCommandIndex(args) >= 0;
   // Fail fast on a never-succeedable `--bundles none` request before any
   // preparation work: `bundle` + none (and a real bundle type requested next
@@ -1885,6 +1917,8 @@ module.exports = {
   tauriRuntimeEnvironment,
   pinnedRustToolchainChannel,
   tauriCommandIndex,
+  tauriSubcommand,
+  tauriPhase,
   usesValidatedNsisStaging,
   windowsBundleTargets,
   windowsRustHostTriple,

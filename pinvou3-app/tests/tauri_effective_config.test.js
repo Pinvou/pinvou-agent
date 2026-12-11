@@ -24,6 +24,8 @@ const {
   runTauri,
   tauriRuntimeEnvironment,
   tauriCommandIndex,
+  tauriSubcommand,
+  tauriPhase,
   usesValidatedNsisStaging,
   supportsChromeDevtoolsMcp,
   windowsBundleTargets,
@@ -439,6 +441,37 @@ assert.deepEqual(
 );
 assert.equal(tauriCommandIndex(["build"]), 0, "a bare subcommand is found directly");
 assert.equal(tauriCommandIndex(["--verbose"]), -1, "no subcommand means no index");
+// Round-7: dev detection is value-aware (tauriSubcommand replaces the bare
+// args.includes("dev")). A flag VALUE spelled `dev` used to flip the wrapper
+// into dev mode - dev-only preparation and the development knowledge-host
+// config merged into a packaged build's effective config. The repo's cargo
+// features have no `dev` member today, so the shadow needs a subcommand-
+// level flag value, but the wrapper must not depend on that accident.
+assert.equal(tauriSubcommand(["dev"]), "dev");
+assert.equal(
+  tauriSubcommand(["--features", "dev", "build"]),
+  "build",
+  "a flag VALUE spelled dev must not flip the wrapper into dev mode",
+);
+assert.equal(tauriSubcommand(["build", "--features", "dev"]), "build");
+assert.equal(
+  tauriSubcommand(["-v", "dev"]),
+  "dev",
+  "a root boolean short before the subcommand must not hide it",
+);
+assert.equal(
+  tauriSubcommand(["-cdev", "build"]),
+  "build",
+  "an attached short VALUE must not be mistaken for the subcommand",
+);
+assert.equal(tauriSubcommand(["--", "dev"]), null, "a post-`--` dev is a positional");
+assert.equal(tauriSubcommand([]), null);
+// The phase label reads the same value-aware scan: `tauri -v dev` used to
+// log phase=command while the dev branch injected correctly.
+assert.equal(tauriPhase(["dev"]), "dev");
+assert.equal(tauriPhase(["-v", "dev"]), "dev", "the phase label must see through root boolean shorts");
+assert.equal(tauriPhase(["--verbose", "build"]), "build");
+assert.equal(tauriPhase(["--config", "x"]), "command");
 // architecture 没显式传时默认 process.arch，期望值跟着宿主走：别硬编码 x64，
 // 否则这条断言在 arm64 宿主上预存红，而这个文件是顶层脚本式断言、首错即中断，
 // 会把它后面的所有断言（含本 PR 新增的接线断言）一起截断。
