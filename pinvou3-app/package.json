@@ -4,7 +4,7 @@
   "description": "品悟智能助手桌面应用",
   "private": true,
   "engines": {
-    "node": ">=20"
+    "node": "^22.22.2 || >=24.15.0"
   },
   "scripts": {
     "tauri": "node scripts/tauri/build.js",
