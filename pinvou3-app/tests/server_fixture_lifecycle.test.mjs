@@ -57,10 +57,19 @@ test('an HTTPS fixture without credentials cannot complete a TLS handshake', asy
   const server = createHttpsServer();
   const port = await listen(server);
   const socket = tls.connect({ host: '127.0.0.1', port, rejectUnauthorized: false });
-  const [error] = await once(socket, 'error');
-  assert.equal(error.code, 'ERR_SSL_TLS_ALERT_HANDSHAKE_FAILURE');
-  socket.destroy();
-  await close(server);
+  try {
+    const [error] = await once(socket, 'error');
+    // The alert code's spelling is Node-version dependent (Node 22 prefixes
+    // the SSL/ segment; newer builds omit it). The contract is "the handshake
+    // fails with a TLS alert", not one literal string.
+    assert.match(error.code, /^ERR_SSL_(SSL\/)?TLS_ALERT_HANDSHAKE_FAILURE$/u);
+  } finally {
+    // Cleanup must run even when the assertion fails: a leaked listening
+    // server keeps the event loop alive past the beforeExit safety net and
+    // hangs the whole node --test run after its results were already printed.
+    socket.destroy();
+    await close(server).catch(error => { console.error(error); });
+  }
   assert.equal(server.listening, false);
 });
 
