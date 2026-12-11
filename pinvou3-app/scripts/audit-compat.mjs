@@ -486,7 +486,14 @@ function completesAtKeyword(scan, index, keyword) {
 // plain declaration value re-opens rule-list position, so a later `@layer`
 // in the same value is flagged; and mismatched closers pop arbitrary frames
 // (`}` popping a component frame), which can resurface a `@layer` an
-// unclosed `(` should have swallowed. The documented residual
+// unclosed `(` should have swallowed. Round 8 adds the same class's
+// remaining shapes: a `--x:{…}` block directly inside an at-rule
+// (grouping) frame (`@media s{--x:{@layer q{b:c}}}`) or at the stylesheet
+// top level re-opens rule-list position the same way, and an escape-led
+// custom property (`\--x:{…}`) is not seen as a `--*` declaration at all —
+// lightningcss recovers or normalizes every one of these to a shape the
+// walk handles, so all stay unreachable from real build output. The
+// documented residual
 // false-negative direction (an unclosed `(`/`[` swallowing the rest) is the
 // opposite side of the same malformed-input class.
 //   - a `{` opens a rule body at the stylesheet top level, inside a rule
