@@ -33,11 +33,11 @@ use super::types::{
     normalize_work_context_topic,
 };
 use super::util::{
-    clean_candidate_sentence, clean_id, clean_scalar, clean_text, file_lifecycle_lock,
-    invalid_data, json_lines_are_valid, looks_sensitive, looks_sensitive_or_task_like, parse_time,
-    read_text_recovering, read_text_recovering_unlocked, recover_directory_json_files_unlocked,
-    stable_id_from_text, stable_id_with_prefix, write_json_atomic, write_json_atomic_unlocked,
-    write_text_atomic,
+    clean_candidate_sentence, clean_id, clean_scalar, clean_text, contains_memory_block_marker,
+    file_lifecycle_lock, invalid_data, json_lines_are_valid, looks_sensitive,
+    looks_sensitive_or_task_like, parse_time, read_text_recovering, read_text_recovering_unlocked,
+    recover_directory_json_files_unlocked, stable_id_from_text, stable_id_with_prefix,
+    write_json_atomic, write_json_atomic_unlocked, write_text_atomic,
 };
 
 pub(super) fn write_lock() -> &'static Mutex<()> {
@@ -2313,6 +2313,17 @@ pub(super) fn pending_item_from_suggestion(
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "memory candidate content is empty",
+        ));
+    }
+    // round-11 审：suggest_memory 是内容入块的正式入口，必须与其他内容
+    // 通道（llm_review.rs / organize.rs / CLI memory add）执行同一条
+    // `<pinvou_user_memory>` 边界规则——含标记的候选一旦被用户确认落库，
+    // render 会原样插进模型可见块，等于持久化的跨会话注入。在候选入口
+    // 拒绝（单咽喉点），而不是在每个确认/写入分支各补一道。
+    if contains_memory_block_marker(&content) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "memory candidate contains a prompt-block marker",
         ));
     }
     let invalid = if matches!(
