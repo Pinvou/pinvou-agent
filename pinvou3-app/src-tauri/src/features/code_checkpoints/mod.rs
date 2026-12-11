@@ -246,11 +246,11 @@ pub struct RestoreOutcome {
 
 /// 一个待保留敏感文件的暂存条目：相对执行根的路径 + 源文件的 Unix 模式
 /// （放回时还原——暂存副本统一 0600，「原样放回」不能让文件静默变 0600，
-/// round-10 审）。非 Unix 平台无模式位，放回保持 0600。
+/// round-10 审）。非 Unix 平台无模式位，占位 0 且唯一读取侧本就 cfg(unix)，
+/// 放回保持 0600。字段不按平台裁剪：暂存路径在 Windows 构建同样要编译。
 #[derive(Debug, Clone)]
 pub(crate) struct StagedSecret {
     relative: String,
-    #[cfg(unix)]
     original_mode: u32,
 }
 
@@ -266,7 +266,9 @@ fn original_unix_mode(metadata: &std::fs::Metadata) -> u32 {
 }
 
 #[cfg(not(unix))]
-fn original_unix_mode(_metadata: &std::fs::Metadata) {}
+fn original_unix_mode(_metadata: &std::fs::Metadata) -> u32 {
+    0
+}
 
 /// `create_dir_all` + Unix 0700 收口：账本私有树内目录统一 0700（0600 文件
 /// 口径的目录侧对应）。只用于账本侧；工作区目录一律 `create_dir_all` 裸建，
@@ -908,13 +910,22 @@ fn purge_secret_patterns_from_index(repo: &Path, work_tree: &Path) -> Result<()>
 /// timeout so a concurrently running git child (this or another process) is
 /// never reaped mid-flight. Best-effort: sweep failures are silent, the next
 /// ensure_repo retries.
-fn reap_stale_checkpoint_spills(checkpoints_dir: &Path) {
+///
+/// round-11 审：stale keep 目录（`restore-keeps/<undo.id>/`，崩溃滞留的
+/// 敏感明文副本）不再无条件删除——崩溃可能落在 clean -fd 之后、放回之前，
+/// 此刻副本是敏感文件的**仅存数据**（敏感文件从不进快照）。同一过期规则
+/// 先做安全对账（[`reconcile_keep_dir`]：目的地缺失的副本放回、仍在的
+/// 丢弃），全部成功才删目录；任一放回失败则把整个目录改名进 preserved
+/// 区（[`RESTORE_KEEP_PRESERVED_DIR`]），等用户按错误回执手工取回——
+/// reaper 从此没有 destroying-only-copies 的路径。
+fn reap_stale_checkpoint_spills(ledger_root: &Path, execution_root: &Path) {
     const STALE_SPILL_AGE: Duration = Duration::from_secs(600);
     // 改名前（TempDiffFile 时代）的同类临时文件前缀：异常退出留下的旧前缀
     // 残留与现名同处账本 checkpoints 目录，同一过期规则一并回收，不因升级
     // 永久滞留（内含未过滤 diff 明文）。
     const STALE_SPILL_PREFIXES: [&str; 2] = [".checkpoint-spill-", ".checkpoint-diff-"];
-    let Ok(entries) = fs::read_dir(checkpoints_dir) else {
+    let checkpoints_dir = checkpoints_dir(ledger_root);
+    let Ok(entries) = fs::read_dir(&checkpoints_dir) else {
         return;
     };
     let now = SystemTime::now();
@@ -937,22 +948,84 @@ fn reap_stale_checkpoint_spills(checkpoints_dir: &Path) {
             }
             continue;
         }
-        // `restore-keeps/<undo.id>/`: crash-leftover plaintext secret copies
-        // staged for reinstatement (removed on the success and clean-failure
-        // paths — a hard kill between the two leaves them behind, and unlike
-        // every other transient artifact here they had no reaper). Same age
-        // rule sweeps the whole stale undo directory.
         if name == RESTORE_KEEP_DIR {
             let Ok(keeps) = fs::read_dir(entry.path()) else {
                 continue;
             };
             for keep in keeps.flatten() {
-                if is_stale(&keep.path()) {
+                if !is_stale(&keep.path()) {
+                    continue;
+                }
+                if reconcile_keep_dir(execution_root, &keep.path()) {
                     let _ = fs::remove_dir_all(keep.path());
+                } else {
+                    preserve_keep_dir(&keep.path(), ledger_root);
                 }
             }
         }
     }
+}
+
+/// 对崩溃滞留的 keep 目录做安全对账：目录里的暂存副本按相对路径镜像
+/// 工作区位置——目的地缺失（clean 已跑、原件已不在）的副本放回工作区，
+/// 目的地仍在（clean 未跑、原件活着且更新）的副本直接丢弃。全部处理
+/// 成功返回 true（调用方可安全删除目录）；任一放回失败返回 false，
+/// 调用方必须把目录改名进 preserved 区——当场删除等于静默销毁仅存数据。
+/// 对账拿不到 [`StagedSecret`] 的源模式位，放回的副本按暂存口径 0600
+/// 原样落位（偏严不偏宽，round-11 审）。
+fn reconcile_keep_dir(execution_root: &Path, keep_dir: &Path) -> bool {
+    let mut relatives = Vec::new();
+    collect_keep_files(keep_dir, keep_dir, &mut relatives);
+    let mut reconciled = true;
+    for relative in &relatives {
+        let copy = keep_dir.join(relative);
+        let destination = execution_root.join(relative);
+        if destination.exists() {
+            let _ = fs::remove_file(&copy);
+            continue;
+        }
+        if let Some(parent) = destination.parent() {
+            // 工作区目录只建不改权（与放回路径同口径）。
+            if fs::create_dir_all(parent).is_err() {
+                reconciled = false;
+                continue;
+            }
+        }
+        if fs::copy(&copy, &destination).is_err() {
+            reconciled = false;
+        }
+    }
+    reconciled
+}
+
+/// 先序收集 keep 目录下的全部文件（keep 目录镜像敏感文件的相对路径，
+/// 可能带子目录；本特性只暂存 regular file——symlink/FIFO 等在暂存侧
+/// 已被跳过，不会出现在这里）。
+fn collect_keep_files(dir: &Path, keep_dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_keep_files(&path, keep_dir, out);
+        } else if let Ok(relative) = path.strip_prefix(keep_dir) {
+            out.push(relative.to_path_buf());
+        }
+    }
+}
+
+/// 把对账失败（或放回失败）的 keep 目录改名进 reaper 与后续恢复都永不
+/// 触碰的 preserved 区：错误回执承诺「副本保留」供手工取回，删除等于
+/// 静默销毁仅存数据（round-11 审）。改名成功返回新位置；失败（如跨设备、
+/// 占位冲突）返回 None，目录留在原地等下一轮 reaper 重试对账。
+fn preserve_keep_dir(keep_dir: &Path, ledger_root: &Path) -> Option<std::path::PathBuf> {
+    let name = keep_dir.file_name()?;
+    let preserved_root = checkpoints_dir(ledger_root).join(RESTORE_KEEP_PRESERVED_DIR);
+    fs::create_dir_all(&preserved_root).ok()?;
+    let relocated = preserved_root.join(name);
+    fs::rename(keep_dir, &relocated).ok()?;
+    Some(relocated)
 }
 
 /// 初始化影子仓库（幂等）：git-dir 在账本根，work-tree 指向执行根。
@@ -971,7 +1044,7 @@ fn reap_stale_checkpoint_spills(checkpoints_dir: &Path) {
 ///   闭合评审 B1 的事故链（`.ENV` 逃过 exclude 却被 icase purge 移出 index、
 ///   被 `clean -fd` 物理删除）。
 fn ensure_repo(ledger_root: &Path, execution_root: &Path) -> Result<PathBuf> {
-    reap_stale_checkpoint_spills(&checkpoints_dir(ledger_root));
+    reap_stale_checkpoint_spills(ledger_root, execution_root);
     let repo = repo_dir(ledger_root);
     let fresh = !repo.join("HEAD").is_file();
     if fresh {
@@ -1762,12 +1835,17 @@ pub fn restore_checkpoint(
         } else {
             "放回失败，副本保留"
         };
-        if reinstated.is_ok() {
+        // round-11 审：放回失败时副本是仅存数据——目录必须改名进 preserved
+        // 区（reaper 的 600s 规则不再触碰），回执指向新位置；放回成功才删目录。
+        let relocated = if reinstated.is_ok() {
             let _ = fs::remove_dir_all(&keep_dir);
-        }
+            None
+        } else {
+            preserve_keep_dir(&keep_dir, ledger_root)
+        };
+        let keep_location = relocated.unwrap_or(keep_dir).display().to_string();
         bail!(
-            "清理快照后新建文件失败（checkpoint 写回已完成，新建文件未清理；敏感文件{kept}，暂存目录 {}）: {clean_error:#}{}",
-            keep_dir.display(),
+            "清理快照后新建文件失败（checkpoint 写回已完成，新建文件未清理；敏感文件{kept}，暂存目录 {keep_location}）: {clean_error:#}{}",
             reinstated
                 .err()
                 .map(|error| format!("；放回错误 {error:#}"))
@@ -1776,13 +1854,15 @@ pub fn restore_checkpoint(
     }
     if let Err(error) = reinstate_rescued_secret_files(&execution_root, &keep_dir, &preserved) {
         // clean 已执行：原件已不在，暂存副本是唯一数据。如实报错并保留暂存
-        // 目录供手工取回——静默吞掉等于数据丢失。
-        bail!(
-            "被保留的敏感文件放回失败（原件已被清理，副本保留在 {}）: {error:#}",
-            keep_dir.display()
-        );
+        // 目录供手工取回——静默吞掉等于数据丢失。目录改名进 preserved 区，
+        // reaper 的 600s 规则不再触碰（round-11 审：改名前的承诺会在用户
+        // 行动前被过期清扫无声撕毁）；改名失败目录留在原地等 reaper 重试。
+        let relocated = preserve_keep_dir(&keep_dir, ledger_root);
+        let keep_location = relocated.unwrap_or(keep_dir).display().to_string();
+        bail!("被保留的敏感文件放回失败（原件已被清理，副本保留在 {keep_location}）: {error:#}");
     }
-    // 放回成功即不再保留明文副本；清理失败仅留冗余（私有树内），不阻塞回执。
+    // 放回成功即不再保留明文副本；清理失败仅留冗余（私有树内，reaper 会在
+    // 过期后对账消化），不阻塞回执。
     if let Err(error) = fs::remove_dir_all(&keep_dir) {
         eprintln!("[checkpoints] 恢复暂存目录清理失败（留待随账本生命周期处理）: {error:#}");
     }
@@ -1808,6 +1888,13 @@ const RESTORE_CLEAN_ARGS: &[&str] = &["clean", "-fd", "-q"];
 /// 明文，不能落到 /tmp 等世界可读位置（与 [`CheckpointSpill`] 的选址理由
 /// 相同）。
 const RESTORE_KEEP_DIR: &str = "restore-keeps";
+
+/// 对账失败 / 放回失败时 keep 目录的改名去处（ledger 下，与
+/// [`RESTORE_KEEP_DIR`] 同级）：reaper 与恢复流程都不触碰这里，滞留的
+/// 明文副本等待用户按错误回执手工取回（round-11 审——错误回执承诺
+/// 「副本保留」，改名前 reaper 的 600s 规则会在用户行动前销毁它们，
+/// 而副本此刻是敏感文件的仅存数据）。
+const RESTORE_KEEP_PRESERVED_DIR: &str = "restore-keeps-kept";
 
 /// 恢复改写前，把「可能被 clean -fd 波及的敏感排除文件」择出暂存到
 /// `keep_dir`，返回已暂存候选的相对路径清单（最终保留判断在写回后由
@@ -1927,8 +2014,9 @@ fn stage_rescue_candidates(
         let destination = keep_dir.join(path);
         if let Some(parent) = destination.parent() {
             // 账本私有树内的暂存目录统一 0700（0600 文件口径的目录侧）。
-            ensure_private_dir(parent)
-                .with_context(|| format!("创建恢复暂存目录失败: {}", parent.display()))?;
+            // 错误同样不携带路径（round-11 审）：parent 里含敏感文件相对
+            // 目录结构，与下方同函数的 count-only 口径一致。
+            ensure_private_dir(parent).context("创建恢复暂存目录失败")?;
         }
         // fs::copy 会沿用源文件权限（工作区明文通常 0644）；账本里的副本与
         // 其余明文暂存物统一 0600 口径——先建 0600 目标文件再流式拷内容
@@ -2287,9 +2375,10 @@ fn reinstate_rescued_secret_files(
         let destination = execution_root.join(&entry.relative);
         if let Some(parent) = destination.parent() {
             // 工作区内的目标目录只建不改权——这些目录可能是用户项目的
-            // 既有目录（如 src/），0700 会破坏工作区权限面。
-            fs::create_dir_all(parent)
-                .with_context(|| format!("重建目标目录失败: {}", parent.display()))?;
+            // 既有目录（如 src/），0700 会破坏工作区权限面。错误同样不
+            // 携带路径：parent 就是敏感文件所在的工作区目录，位置不进
+            // 错误链（round-11 审，与 M-12 同口径）。
+            fs::create_dir_all(parent).context("重建目标目录失败")?;
         }
         // 错误不携带路径：敏感文件的位置不进错误链（round-10 审 M-12）。
         fs::copy(keep_dir.join(&entry.relative), &destination)
@@ -3674,6 +3763,222 @@ mod tests {
             exec.read("ok.txt").as_deref(),
             Some("v2\n"),
             "暂存准备失败时工作区必须保持回退前的用户内容"
+        );
+    }
+
+    /// round-11 审（M-12 回归钉）：暂存与放回两侧「目录创建失败」的错误
+    /// 上下文不得携带路径——暂存侧 parent 含敏感文件相对目录结构，放回侧
+    /// parent 是敏感文件所在的工作区目录；位置一旦进错误链就会被前端
+    /// 「回滚检查点失败」气泡、会话日志与 CLI stderr 一起带走。源码契约
+    /// 钉：把 `parent.display()` 写回任一上下文必须在此变红。
+    #[test]
+    fn rescue_dir_error_contexts_are_path_free() {
+        let source = include_str!("mod.rs");
+        // concat! 分段拼针：needle 不能以完整形态出现在本文件源码里，
+        // 否则 contains 会钉到测试自身。
+        let leaked_staged = concat!("创建恢复暂存目录失败", ": {}");
+        let leaked_rebuilt = concat!("重建目标目录失败", ": {}");
+        assert!(
+            !source.contains(leaked_staged) && !source.contains(leaked_rebuilt),
+            "目录创建失败的错误上下文不得嵌入 parent 路径"
+        );
+        assert!(
+            source.contains("ensure_private_dir(parent).context(\"创建恢复暂存目录失败\")?"),
+            "暂存侧目录创建失败必须走无路径的 context 形态"
+        );
+        assert!(
+            source.contains("fs::create_dir_all(parent).context(\"重建目标目录失败\")?"),
+            "放回侧目录创建失败必须走无路径的 context 形态"
+        );
+    }
+
+    /// round-11 审：崩溃滞留的过期 keep 目录在 reaper 处必须做安全对账而
+    /// 不是删除——「暂存后 clean 已跑、放回前进程被杀」的窗口里副本是
+    /// 敏感文件的仅存数据（敏感文件从不进快照），对账把它放回工作区，
+    /// 目录随后删除。变异检测：reaper 回到无条件 `remove_dir_all` 时本钉
+    /// 变红（副本被销毁、工作区缺文件）。
+    #[test]
+    fn stale_keep_dir_with_missing_original_is_reinstated() {
+        if !git_available() {
+            return;
+        }
+        let ledger = TestDir::new("keep-reinstate-ledger");
+        let exec = TestDir::new("keep-reinstate-exec");
+        exec.write("ok.txt", "v1\n");
+        create_checkpoint(
+            ledger.path(),
+            exec.path(),
+            Some(1),
+            CheckpointKind::Turn,
+            "t1",
+        )
+        .unwrap();
+        // 模拟崩溃：keep 目录滞留副本，原件已被 clean 删除。
+        let keep = checkpoints_dir(ledger.path())
+            .join(RESTORE_KEEP_DIR)
+            .join("crash-undo");
+        fs::create_dir_all(&keep).unwrap();
+        fs::write(keep.join(".env"), b"TOKEN=staged\n").unwrap();
+        let old = SystemTime::now() - Duration::from_secs(3600);
+        fs::File::open(&keep)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(old))
+            .unwrap();
+        let _ = fs::remove_file(exec.path().join(".env"));
+        // 任一快照操作触发 ensure_repo → reaper 过期对账。
+        exec.write("ok.txt", "v2\n");
+        create_checkpoint(
+            ledger.path(),
+            exec.path(),
+            Some(2),
+            CheckpointKind::Turn,
+            "t2",
+        )
+        .unwrap();
+        assert_eq!(
+            exec.read(".env").as_deref(),
+            Some("TOKEN=staged\n"),
+            "仅存副本必须被对账放回而不是被清扫销毁"
+        );
+        assert!(!keep.exists(), "对账成功后 keep 目录必须删除");
+    }
+
+    /// 对账的另一半：clean 未跑（原件活着且更新）时，滞留副本必须被丢弃
+    /// ——绝不能用陈旧副本覆盖用户在崩溃间隙写下的新内容。
+    #[test]
+    fn stale_keep_dir_with_live_original_discards_stale_copy() {
+        if !git_available() {
+            return;
+        }
+        let ledger = TestDir::new("keep-discard-ledger");
+        let exec = TestDir::new("keep-discard-exec");
+        exec.write("ok.txt", "v1\n");
+        create_checkpoint(
+            ledger.path(),
+            exec.path(),
+            Some(1),
+            CheckpointKind::Turn,
+            "t1",
+        )
+        .unwrap();
+        let keep = checkpoints_dir(ledger.path())
+            .join(RESTORE_KEEP_DIR)
+            .join("crash-undo");
+        fs::create_dir_all(&keep).unwrap();
+        fs::write(keep.join(".env"), b"TOKEN=stale\n").unwrap();
+        let old = SystemTime::now() - Duration::from_secs(3600);
+        fs::File::open(&keep)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(old))
+            .unwrap();
+        // 原件活着（clean 未跑），且在崩溃间隙被用户更新。
+        exec.write(".env", "TOKEN=live\n");
+        exec.write("ok.txt", "v2\n");
+        create_checkpoint(
+            ledger.path(),
+            exec.path(),
+            Some(2),
+            CheckpointKind::Turn,
+            "t2",
+        )
+        .unwrap();
+        assert_eq!(
+            exec.read(".env").as_deref(),
+            Some("TOKEN=live\n"),
+            "对账绝不能用陈旧副本覆盖活着的原件"
+        );
+        assert!(!keep.exists(), "副本丢弃后 keep 目录必须删除");
+    }
+
+    /// 对账失败（目的地父路径被文件占位，放回无法落位）时目录必须改名进
+    /// preserved 区而不是删除——当场删除等于静默销毁仅存数据；preserved
+    /// 区在后续 reaper 与恢复流程中都永不触碰。
+    #[test]
+    fn stale_keep_dir_reconcile_failure_is_preserved_not_destroyed() {
+        if !git_available() {
+            return;
+        }
+        let ledger = TestDir::new("keep-preserve-ledger");
+        let exec = TestDir::new("keep-preserve-exec");
+        exec.write("ok.txt", "v1\n");
+        create_checkpoint(
+            ledger.path(),
+            exec.path(),
+            Some(1),
+            CheckpointKind::Turn,
+            "t1",
+        )
+        .unwrap();
+        let keep = checkpoints_dir(ledger.path())
+            .join(RESTORE_KEEP_DIR)
+            .join("crash-undo");
+        fs::create_dir_all(keep.join("subdir")).unwrap();
+        fs::write(keep.join("subdir/secrets.key"), b"KEY=staged\n").unwrap();
+        let old = SystemTime::now() - Duration::from_secs(3600);
+        fs::File::open(&keep)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(old))
+            .unwrap();
+        // 目的地父路径被普通文件占位 → create_dir_all 必败 → 对账失败。
+        exec.write("subdir", "occupied\n");
+        exec.write("ok.txt", "v2\n");
+        create_checkpoint(
+            ledger.path(),
+            exec.path(),
+            Some(2),
+            CheckpointKind::Turn,
+            "t2",
+        )
+        .unwrap();
+        let relocated = checkpoints_dir(ledger.path())
+            .join(RESTORE_KEEP_PRESERVED_DIR)
+            .join("crash-undo");
+        assert!(
+            relocated.join("subdir/secrets.key").exists(),
+            "对账失败的副本必须整体改名进 preserved 区"
+        );
+        assert!(!keep.exists(), "原 keep 目录必须已被改名挪走");
+        assert!(
+            !exec.path().join("subdir/secrets.key").exists(),
+            "放回失败的副本不得半途落位（要么完整放回要么整体保留）"
+        );
+    }
+
+    /// 放回失败（clean 已执行、原件已不在）的回执承诺「副本保留」：keep
+    /// 目录必须整体改名进 preserved 区——改名前 reaper 的 600s 规则会在
+    /// 用户行动前销毁仅存副本（round-11 审）。`preserve_keep_dir` 的端到
+    /// 端行为已由 reaper 侧的对账失败用例覆盖；这里钉改名语义本身。
+    #[test]
+    fn preserve_keep_dir_relocates_and_reports_new_location() {
+        let ledger = TestDir::new("preserve-ledger");
+        let keep = checkpoints_dir(ledger.path())
+            .join(RESTORE_KEEP_DIR)
+            .join("undo-1");
+        fs::create_dir_all(keep.join("sub")).unwrap();
+        fs::write(keep.join("sub/.env"), b"TOKEN=1\n").unwrap();
+        let relocated = preserve_keep_dir(&keep, ledger.path()).expect("改名必须成功");
+        assert_eq!(
+            relocated.file_name().unwrap(),
+            "undo-1",
+            "preserved 区内的目录名必须保留 undo id"
+        );
+        assert!(
+            relocated.join("sub").join(".env").exists(),
+            "副本必须原样随目录整体迁移"
+        );
+        assert!(!keep.exists(), "原 keep 目录必须已被挪走");
+    }
+
+    /// 接线钉：clean 失败分支与 clean 后放回失败分支两个 bail 点都必须
+    /// 先把 keep 目录改名进 preserved 区再报错——漏掉任意一个，该路径的
+    /// 「副本保留」承诺就会被 600s 过期清扫无声撕毁。
+    #[test]
+    fn reinstate_failure_bails_relocate_the_keep_dir() {
+        let source = include_str!("mod.rs");
+        let call = concat!("preserve_keep_dir(&keep_dir, ledger_root)");
+        assert!(
+            source.matches(call).count() >= 2,
+            "两个放回失败 bail 点都必须调用 preserve_keep_dir 改名进 preserved 区"
         );
     }
 

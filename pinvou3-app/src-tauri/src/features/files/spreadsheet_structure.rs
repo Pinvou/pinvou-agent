@@ -2452,4 +2452,3 @@ mod tests {
         assert_eq!(label, "background indexed:6 4");
     }
 }
-
