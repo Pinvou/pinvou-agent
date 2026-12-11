@@ -255,6 +255,13 @@ for (const command of [
   // stash / checkout): desktop-only, the web client rejects them explicitly.
   'list_codex_workspace_branches',
   'checkout_codex_workspace_branch',
+  // The five checkpoint commands must remain desktop-only (shadow-git restore
+  // is not exposed to remote browser clients).
+  'list_checkpoints',
+  'checkpoint_diff',
+  'rewind_to_turn',
+  'rewind_undo_state',
+  'undo_last_rewind',
   // Clipboard reads are desktop-privacy surface: the paste fallback runs on
   // the desktop host only; web pastes go through the device-upload path.
   'paste_clipboard_image',
@@ -816,6 +823,33 @@ assert.match(remoteControlCommands,
 assert.match(commands,
   /pub async fn list_codex_acp_sessions_for_web[\s\S]*?acp_pool\.is_acp_metadata\(metadata\)[\s\S]*?redact_codex_session_list_item_for_web/,
   'the Web code-session list must contain ACP sessions only');
+assert.match(rustCommandBlock(commands, 'chat'),
+  /require_active_sid[\s\S]{0,80}if acp_pool\.is_acp\(&sid\) \{\s*return Err\(ACP_CHAT_LANE_REJECTED\.to_string\(\)\);/,
+  'chat() must reject ACP sessions at its own entry (after require_active_sid)');
+assert.match(rustCommandBlock(commands, 'accept_plan'),
+  /if acp_pool\.is_acp\(&session_id\) \{\s*return Err\(super::chat::ACP_CHAT_LANE_REJECTED\.to_string\(\)\);/,
+  'accept_plan() must reject ACP sessions with the shared lane-rejected literal');
+assert.match(rustCommandBlock(remoteControlCommands, 'web_access_chat_for_session'),
+  /if acp_pool\.is_acp\(&session_id\) \{\s*return Err\(super::chat::ACP_CHAT_LANE_REJECTED\.to_string\(\)\);/,
+  'web_access_chat_for_session must reject ACP sessions before reserving a native-engine turn');
+assert.match(rustCommandBlock(commands, 'compact_now'),
+  /if acp_pool\.is_acp\(&sid\) \{\s*return Err\(super::chat::ACP_CHAT_LANE_REJECTED\.to_string\(\)\);/,
+  'compact_now must reject ACP sessions before EnginePool rewrites their history');
+assert.match(rustCommandBlock(commands, 'edit_last_turn'),
+  /if acp_pool\.is_acp\(&sid\) \{\s*return Err\(super::chat::ACP_CHAT_LANE_REJECTED\.to_string\(\)\);/,
+  'edit_last_turn must reject ACP sessions before the reserve-truncate-resend path runs');
+assert.match(
+  (() => {
+    const i = commands.indexOf('pub(crate) async fn chat_with_reservation(');
+    const body = commands.slice(i, commands.indexOf('\n}', i) + 2);
+    return body;
+  })(),
+  /if acp_pool\.is_acp\(&sid\) \{\s*return Err\(ACP_CHAT_LANE_REJECTED\.to_string\(\)\);/,
+  'chat_with_reservation must self-check the ACP lane inside the seam',
+);
+assert.match(rustCommandBlock(commands, 'web_access_list_archived_sessions'),
+  /sessions\.retain\(\|s\| !acp_pool\.is_acp\(&s\.metadata\.id\)\)/,
+  'web_access_list_archived_sessions must retain ACP sessions out of the archived list');
 assert.match(remoteControlCommands,
   /struct WebSavedSession[\s\S]*?metadata: deepseek_tui::session_manager::SessionMetadata[\s\S]*?messages:[\s\S]*?artifacts:[\s\S]*?transcript_revision:/,
   'chunked Web session downloads must use an explicit browser field allowlist');

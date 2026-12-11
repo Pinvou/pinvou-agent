@@ -8,6 +8,11 @@ use crate::features::assistant::engine::TurnReservation;
 use crate::features::assistant::engine_pool::user_display_message;
 use crate::features::assistant::image_capability::{EffectiveImageCapability, ImageInputMode};
 
+/// Shared refusal copy for ACP sessions sent through native chat commands
+/// (`chat`, `chat_with_reservation`, `accept_plan`, `compact_now`,
+/// `edit_last_turn`, and the remote_control web seam).
+pub(crate) const ACP_CHAT_LANE_REJECTED: &str = "ACP 代码会话必须通过独立代码页面发送";
+
 /// 图片输入不受支持的稳定错误码(设计 §9.2 Unsupported):前端按码匹配,
 /// 码后为用户可操作指引。改码字符串必须同步前端匹配处
 /// (platform/tauri/bridge/chat.js、platform/web/bridge.js)。
@@ -55,7 +60,7 @@ pub async fn chat(
     // 回退到全局 active_id。每条消息按各自 session 取 mode/phase/skill,送到对应 engine。
     let sid = require_active_sid(session_id, &store)?;
     if acp_pool.is_acp(&sid) {
-        return Err("ACP 代码会话必须通过独立代码页面发送".to_string());
+        return Err(ACP_CHAT_LANE_REJECTED.to_string());
     }
     let reservation = pool
         .reserve_turn(&sid)
@@ -67,6 +72,7 @@ pub async fn chat(
         restrict_tools,
         reservation,
         &pool,
+        &acp_pool,
         &store,
         &app,
     )
@@ -82,11 +88,17 @@ pub(crate) async fn chat_with_reservation(
     restrict_tools: Option<bool>,
     reservation: TurnReservation,
     pool: &EnginePool,
+    acp_pool: &crate::features::codex_acp::AcpPool,
     store: &SessionStore,
     app: &AppHandle,
 ) -> Result<(), String> {
     if message.trim().is_empty() && attachments.as_ref().is_none_or(|a| a.is_empty()) {
         return Err("empty message".to_string());
+    }
+    // Enforce the ACP lane invariant inside the shared seam itself so future
+    // callers cannot accidentally bypass outer entry gates.
+    if acp_pool.is_acp(&sid) {
+        return Err(ACP_CHAT_LANE_REJECTED.to_string());
     }
     // 默认标题会话用首条消息自动命名（原生代码会话与 ACP 同一语义）。
     // 命名失败不阻断发送——标题是展示层信息，正文投递才是关键路径。
