@@ -130,6 +130,28 @@ test("targetArchitecture 认得 CLI 应用到的全部写法", () => {
   assert.equal(targetArchitecture(["build", "-t", "aarch64-unknown-linux-gnu"]), "arm64");
   assert.equal(targetArchitecture(["build", "-t=x86_64-unknown-linux-gnu"]), "x64");
   assert.equal(targetArchitecture(["build", "-taarch64-unknown-linux-gnu"]), "arm64");
+  // 组合短式三种（round-7）：`-dt X`、`-dtX`、`-dt=X` 与 `-dc`/`-db` 同族，
+  // 都是 clap 合法拼写且被 CLI 应用（探测过：`build -dt <三元组> -b bogusv`
+  // 死在 -b 的值校验上，说明三元组已被消费）。round-6 只补到裸短式为止，
+  // `-dt <三元组>` 的提取仍然返回 null——和 `-t` 当年一模一样的静默错包。
+  // 前置布尔短位 d；「另一个取值短位在前面时压制成员」的规则由
+  // shortGroupValue 统一承担（下面的 `-bt` 反例）。
+  assert.equal(targetArchitecture(["build", "-dt", "aarch64-unknown-linux-gnu"]), "arm64");
+  assert.equal(targetArchitecture(["build", "-dtx86_64-unknown-linux-gnu"]), "x64");
+  assert.equal(targetArchitecture(["build", "-dt=aarch64-unknown-linux-gnu"]), "arm64");
+  // 组合短式也必须参加「谁在后面谁赢」。
+  assert.equal(
+    targetArchitecture([
+      "build",
+      "-dt",
+      "x86_64-unknown-linux-gnu",
+      "--target=aarch64-unknown-linux-gnu",
+    ]),
+    "arm64",
+  );
+  // `-bt`：b 是取值短位且在首位，整个 token 归 b（bundles 拿到 "t"），
+  // t 的成员被压制——不能把 "t" 当三元组提取出来。
+  assert.equal(targetArchitecture(["build", "-bt"]), null);
   // 最后一次出现生效，与 cargo 的覆盖语义一致；长式短式必须参加同一场
   // 「谁在后面谁赢」，不能各算各的。
   assert.equal(
@@ -182,6 +204,10 @@ test("--target 没跟值：报「少了值」，不要把下一个 flag 当三�
     // 短式的同款空值（round-6）：报错文案要点名 --target（长式名）。
     ["build", "-t"],
     ["build", "-t="],
+    // 组合短式的同款空值（round-7）：`-dt=` 是显式空值，CLI 在值校验处
+    // 拒绝且绝不应用下一个 token；`-dt` 没有下一个参数同理。
+    ["build", "-dt"],
+    ["build", "-dt="],
   ]) {
     assert.throws(
       // 解析阶段就该拒，跟宿主是什么平台/架构无关，所以这里不传 options。
@@ -242,6 +268,11 @@ test("loongarch64 是映射表里的正式 Linux 目标架构", () => {
   // 短式同款（round-6）：映射表对五种写法一视同仁。
   assert.equal(
     targetArchitecture(["build", "-t", "loongarch64-unknown-linux-gnu"], LINUX_X64),
+    "loong64",
+  );
+  // 组合短式同款（round-7）。
+  assert.equal(
+    targetArchitecture(["build", "-dtloongarch64-unknown-linux-gnu"], LINUX_X64),
     "loong64",
   );
   assert.equal(
