@@ -102,7 +102,8 @@ export function createDiagnosticWriter(ledger, limits = LIMITS) {
       },
       finish(extra = {}) {
         // Diagnostic data deliberately has a different format from mandatory
-        // lifecycle *.json receipts. The existing job artifact uploads both.
+        // lifecycle *.json receipts. The frontend-test job checks the ledger
+        // non-empty and uploads it, diagnostics included, as an artifact.
         try { write('summary.txt', JSON.stringify({ schema: 1, capture: 'last-state-before-close', bytes, events: Math.min(events, limits.events), omitted, ...extra }, null, 2) + '\n', false, true); } catch { /* preserve cleanup and the original test result */ }
       },
     };
