@@ -156,9 +156,9 @@
 - MCP 契约镜像随 [#176](https://github.com/Pinvou/CodeWhale/pull/176) 和解：`strip_mfjs_advisory_keywords` 的引擎剥离集缩为注解三元组（title/$comment/$id），inclusive bounds 改为 fail-closed（`kimi_parameters_rejects_bounds_instead_of_stripping_real_constraints`）；`scripts/mcp-server-contract-smoke.py` 的 advisory 集同步缩为 3、契约测试的 bounds fixture 翻成 fail-closed 红钉并补 2026-12-10 对齐注记；捆绑 server schema 零触雷。
 - 父仓同批附带（依赖收口，属 cargo-deny 硬门首次扫到 fork 侧依赖树的暴露）：`p521` 0.14.0→0.14.1（RustCrypto elliptic-curves#2010，P-521 长 prehash 确定性 nonce 复用；经 `age` 0.13→`hpke` 0.15 传入，单锁 3 行补丁级升级，fork 侧跟进留 follow-up）。
 
-### 本分支过渡窗口状态（2026-12-10，fork 携带 bing 评审头 `32bbf9e60e8`，随本 PR 登记）
+### 本分支过渡窗口状态（2026-12-10 rebase 前登记快照；本轮 rebase 已把 gitlink 推进至 `d94bfc07e6`，当前口径见第 0 节）
 
-- 当前 fork 线头与父仓 gitlink：`32bbf9e60e823d2ce133c6c4e5971351bf4dd432`（2026-12-10）。在 2026-12-10 公开维护头 `75b08f7e4379652b4b862ff7e40767ba082ccf15` 之上新增 14 个带 DCO 签署的 fork 携带提交（Bing 搜索面硬化批次及其评审修复轮与 round-4 披露跟进，行为登记见「T2 增补」节）。该批次的 CodeWhale 侧公开 PR（[CodeWhale#192](https://github.com/Pinvou/CodeWhale/pull/192)）已发布、尚在评审；`75b08f7e4` 保留父仓主线已消费的公开维护批次（含 #81/#82/#85/#154/#202/#176/#179），gitlink 处于过渡窗口——`#192` 合入公开维护分支后按登记口径重钉恢复。
+- Rebase 前 fork 线头与父仓 gitlink：`32bbf9e60e823d2ce133c6c4e5971351bf4dd432`（2026-12-10 快照）。在 2026-12-10 公开维护头 `75b08f7e4379652b4b862ff7e40767ba082ccf15` 之上新增 14 个带 DCO 签署的 fork 携带提交（Bing 搜索面硬化批次及其评审修复轮与 round-4 披露跟进，行为登记见「T2 增补」节）。该批次的 CodeWhale 侧公开 PR（[CodeWhale#192](https://github.com/Pinvou/CodeWhale/pull/192)）已发布、尚在评审；`75b08f7e4` 保留父仓主线已消费的公开维护批次（含 #81/#82/#85/#154/#202/#176/#179），gitlink 处于过渡窗口——`#192` 合入公开维护分支后按登记口径重钉恢复。
 - 实测历史：上游 v0.9.12 `dcd4c200f` 之上 156 个提交，r1 `1fafee7e2` 之上 141 个；153 个带 DCO sign-off。未签名的提交仍为 #107 `f27672935`、#116 `e9a7f48da1` 与 #157 `687358f7e`；main 已消费的公开维护批次与 Bing 线的 14 个提交全部带签署，未签名集合不变。保留已发布历史，不改写维护分支。
 - 不可变 tag `pinvou-v0.9.12-r3` 仍在 `61cb769be5b33abc64f64da4272f5b39a8b6c1fd`；r1 仍在 `1fafee7e26b60a59457a43bce50c63aa2ad9dbaf`。公开门禁仍要求 gitlink 等于维护头并验证 r3 标签，未放宽任何条件。
 - 实测 drift：634 files, +187095/-51353，净增 135742；395 个独立 `forkguard_*` 行为名（登记下限仍为 64）。原生 Windows 证据仅适用于原记录的执行提交，不扩展为本次集成树已执行；当前父仓 CI 和最终集成树审核仍须独立确认。
