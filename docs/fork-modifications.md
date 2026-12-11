@@ -1623,8 +1623,12 @@ about the Windows CI leg:
   to `process.exitCode`); the remaining three `linkOrSkip` call sites now
   return after the skip (an unprivileged host used to render
   `not ok … # SKIP` with a green exit, masking real regressions in those
-  legs); the pet suite gains a skip-tally guard (growth past the seven
-  legitimately skippable legs is red, not green-but-hollow); the
+  legs; round-8 census correction: the suite has SEVEN `linkOrSkip` call
+  sites in total — one fixed in round 6, these three in round 7, and the
+  other three already returned); the pet suite gains a skip-tally guard
+  (round-8 bound correction: nine legitimately skippable sites — seven
+  symlink `linkOrSkip` legs plus two mkfifo probes; growth past that is
+  red, not green-but-hollow); the
   cross-build host-state `t.skip` returns instead of running on; the
   conditional runtime/7zip block and the staged-symlink mutation skip
   loudly (the latter via a privilege probe) instead of silently not
@@ -1663,3 +1667,126 @@ about the Windows CI leg:
   lies about a nulled source key passes verification and silently drops
   that resource from the merge (a distinct vector from the recorded
   per-file sha256; same local-tamper trust family, fold together).
+
+## Round-8 review wave (2026-12-12)
+
+A fresh 18-lane review on the tree planted at the parent's round-11 tip
+(`f843385189`). All fixes below were probed against the pinned CLI 2.12.6
+or live fixtures before landing; the new pins are RED against the pre-fix
+code (mutation-checked) and PASS on the fixed tree.
+
+- `scripts/tauri/build.js` (P2, probed end to end): a second `--config`
+  spec merging AFTER the staging config neutralized the gate — an inline
+  JSON `{"bundle":{"windows":{"nsis":{"installerHooks":null}}}}` (schema-
+  valid after the merge) passed next to the staging config engaged the
+  skip path while the last-wins merge deleted the hooks key: makensis ran
+  hookless, the staged resources were never embedded, exit 0. The refusal
+  is position-aware by design: the wrapper's own platform config merges
+  BEFORE the caller's staging config on the real `bundle:nsis` flow, and a
+  spec merging before cannot neutralize (every staging key wins the
+  last-wins merge), so only non-matching specs after the LAST staging
+  match are refused; duplicate spellings of the staging config itself are
+  idempotent and stay allowed.
+- `scripts/tauri/build.js` (P2, probed): `TAURI_VALUE_FLAGS` mirrored only
+  `tauri build --help` — the dev-only value flags
+  (`--additional-watch-folders`, `--port`) were missing, so a dev folder
+  named `build` flipped a dev run into the build branch (probed: `dev
+  --additional-watch-folders build` passes CLI arg-parse and the wrapper
+  read `build` as the subcommand; a staging config carried the same way
+  engaged the skip path on a dev run). The set now covers all three
+  subcommand helps, and a new differential test
+  (`tests/tauri_cli_flag_differential.test.js`) pins both classification
+  tables against the installed CLI's own `--help` output at CI time.
+- `scripts/tauri/build.js` (probed on the pinned CLI): the group space
+  form is the same multi-value option upstream (`build -db nsis msi` dies
+  on 'msi' as the SECOND bundles value), but the scanner read only the
+  first value — the round-2 space-form hole reborn in group form, walking
+  the exactly-nsis gate on an nsis+msi request on Windows. The group form
+  now consumes the run like the bare flag, a valueless group (dangling
+  `-db`, `-db -c x`) resolves the default targets like the bare dangling
+  flag, and `-d=c` (`=` behind boolean shorts, CLI-rejected) passes
+  through unclassified. An empty token anywhere in a multi-value run is
+  refused, not only in the immediate-next position.
+- `scripts/tauri/build.js` (probed): `-`-leading tokens can never be flag
+  values upstream (`build --target -d` → "a value is required"), so the
+  config and target scanners refuse them instead of classifying a
+  flag-looking token as a value; a repeated `--target` is refused — the
+  pinned CLI is single-valued there ("cannot be used multiple times",
+  unlike cargo's own `--target`) and the old last-wins extraction silently
+  rewrote that verdict. Subcommand scans skip a combined-short group's
+  space-form value (`tauriSubcommand(["-dc","dev","build"])` returned
+  "dev"; upstream applies "dev" as the config value).
+- `scripts/tauri/build.js`: hard links are path-invisible to realpath, so
+  a hard link to the canonical staging config rode the legacy path while
+  the CLI opened the same inode — the silent runtime-less direction. The
+  identity pass gained an inode comparison (nonzero inodes, equal device
+  ids) beside the realpath pass, and the staged-tree walk refuses
+  non-regular entries (a name-consistent FIFO used to pass and would have
+  wedged makensis `File /a /r` forever). The copy-case and realpath-cost
+  JSDoc claims that the round-8 audit falsified are rewritten.
+- `scripts/engine-startup-report.mjs`: `user_start` is strict-parsed like
+  the three engine stamps (a corrupt `true` used to fabricate a 1 ms
+  sample through Number-coercion).
+- `tests/pet_asset_validation_gate.test.mjs` (round-8 audit): the
+  skip-tally guard allowed five skips while its own comment counted seven
+  symlink legs — the real census is nine skippable sites (seven symlink
+  `linkOrSkip` legs + two mkfifo probes), and the bound now matches it
+  (the old bound false-red a symlink-unprivileged runner).
+- `tests/compat_audit.test.mjs`: the inset wall-clock fixture resized
+  32k → 100k violations — the reverted scan measured only ~3.4x over the
+  1000 ms bound at 32k on the round-8 host; at 100k it fails by >10x while
+  the pass side stays in the tens of milliseconds.
+- `scripts/audit-compat.mjs` (comment-only): the residual-divergence note
+  now enumerates the round-8 malformed-only false-positive shapes (a
+  `--x:{…}` block inside an at-rule grouping frame or at the stylesheet
+  top level; an escape-led `\--x:{…}` custom property) — all
+  conservative-direction and unreachable from lightningcss output.
+- Pins: the group space-run refusal (RED against the first-value scanner),
+  the valueless-group default-target rows, mid-run empty refusals, the
+  `-`-leading value refusals (config long/short/group, target long/short/
+  group), the `-d=c` no-spec row, the repeated-`--target` refusal matrix
+  (inverting the false last-wins rows), the dev-flag subcommand rows, the
+  group-value subcommand rows, the multi-config refusal (after-position,
+  both inline-JSON and file shapes) with the before-position boundary row
+  and the duplicate-staging allowed row, the hard-link engagement rows,
+  the FIFO and symlink walk-refusal message pins (effectivity-probed), the
+  full-tail parseArgs anchors plus the no-upper-bound row, the corrupt
+  `user_start` legacy-row fixture, and the enlarged inset wall-clock
+  fixture. The comment-accuracy sweep corrected the copy-case justification
+  ("the CLI opens the copy"), the hard-link rationale, the "Complete set"
+  flag comment, the mid-run empty-token comment, and the realpath-cost
+  arithmetic, and restored the module.exports order the round-6 commits
+  had re-sorted (behavior-neutral noise).
+
+### CLI bump re-validation runbook
+
+The pins prove wrapper/CLI parity only at authoring time. When
+`@tauri-apps/cli` moves (the dependency is pinned `^2.12.6`, so bumps
+arrive via routine lockfile refresh), re-validate in this order:
+
+1. `node --test tests/tauri_cli_flag_differential.test.js` — the
+   differential pin parses the new CLI's own help output and fails on any
+   value-flag drift; update `TAURI_VALUE_FLAGS`/`SHORT_VALUE_CHARS` and
+   the membership pin together with it.
+2. Re-probe the spelling matrices against the new CLI and update the rows
+   (config × long/short/attached/`=`/group; bundle × same + none-family +
+   multi-value run; target × same + repeats; dangling values; bare `--`).
+   A grammar change makes rows silently wrong, not red — this step has no
+   automated net.
+3. Re-check the verdict-stage comments quoting CLI error strings (config
+   read vs arg-parse stage, `invalid value` wordings) — they drift with
+   the CLI's internal failure ordering.
+4. Re-probe the door/merge semantics the gate leans on: config merge
+   order (last wins), inline JSON acceptance, optional-multi `-b`/`-f`
+   shapes, post-`--` positional rules.
+5. `./scripts/fork-guard.sh --fast` pins build.js text, not the CLI — no
+   CLI-coupled churn there, but run it after any build.js edit.
+
+Recorded follow-ups added in this wave, not fixed here: extend the
+content-based classification idea (checking the merged effective config
+via `composeEffectiveConfig` instead of mirroring argv) from an
+extraction follow-up to the target design — it would make the gate
+spelling-agnostic by construction and delete the mirror's load-bearing
+role; fold the register's sha256/`stageId`/consistently-lying-pair trust
+family into it. The Windows identity classes (drive-letter case, `\\?\`
+prefix forms) remain code-level-only residuals.
