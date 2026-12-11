@@ -463,6 +463,43 @@ fingerprints=(
   "APP|scheduled EngineCumulative accounting variant         |pinvou3-app/src-tauri/src/features/sessions/scheduled.rs|EngineCumulative {"
   "APP|shared scheduled lifetime-total encoding              |pinvou3-app/src-tauri/src/features/sessions/retention.rs|fn scheduled_lifetime_total(base_total_tokens: u64, engine_total_tokens: u64) -> u64"
   "APP|scheduled token-accounting contract regression       |pinvou3-app/src-tauri/src/features/sessions/tests.rs|fn scheduled_engine_token_accounting_preserves_persisted_totals_across_restarts"
+
+  # 2026-12-07 批次：CodeWhale #183 把 DeepSeek/xAI strict schema 整形面登记为
+  # fork-retained（docs/fork-modifications.md「CodeWhale #183」节）。本组按名钉住该面
+  # 在 PR 头 `3981a176c9` 上真实存在的结果式行为钉——改名或删除立即响红；是否真的执行
+  # 由第 2 层的 `forkguard_` 过滤器与 run_pinned_strict_pattern_tests 的「1 passed」
+  # 纪律验证。每一行都在该头逐条核对过（源码命中 + `cargo test <名>` 恰好 1 passed）。
+  # 注意：路径相对父仓根解析，随父仓 gitlink 抬到含 #183 的头之后才转绿；在 gitlink
+  # 仍钉在旧头的过渡窗口内它们是红的（与 Layer 0 同因）。
+  # 订正记录：本批次早先钉的是 `tests/schema_sanitize_forkguard.rs` 与 Split A 的十条
+  # 钉名，那些产物只存在于从未进入 PR 栈的 lane 分支（fix/183-H-fork-policy-docs、
+  # fix/183-A-strict-blockers），在 #183/#184/#185 任何头上都不存在，指纹因此恒红。
+  # 现整体改钉落地头上的真实名字。
+  "T2|strict 整形 forkguard 钉模块接线            |CodeWhale/crates/tui/src/tools/schema_sanitize.rs|mod strict_fixwave_r43_coverage {"
+  "T2|覆盖率臂需单一共同见证（forkguard_ 钉）     |CodeWhale/crates/tui/src/tools/schema_sanitize.rs|fn forkguard_node_pins_cover_branch_needs_one_common_witness"
+  "T2|覆盖率臂保留真共同见证                     |CodeWhale/crates/tui/src/tools/schema_sanitize.rs|fn forkguard_node_pins_cover_branch_accepts_a_genuine_common_witness"
+  "T2|覆盖率臂保留两侧空见证                     |CodeWhale/crates/tui/src/tools/schema_sanitize.rs|fn forkguard_node_pins_cover_branch_keeps_both_vacuous_halves"
+  "T2|交叉见证 union 端到端保持失败关闭          |CodeWhale/crates/tui/src/tools/schema_sanitize.rs|fn forkguard_the_crossed_witness_union_stays_fail_closed_end_to_end"
+  "T2|配对判官拒绝无 pin 的相异字符串域对       |CodeWhale/crates/tui/src/tools/schema_sanitize.rs|fn pinfree_pattern_pairs_refuse"
+  "T2|配对判官拒绝引用定义间的相异无 pin 域     |CodeWhale/crates/tui/src/tools/schema_sanitize.rs|fn ref_definitions_with_differing_pinfree_patterns_refuse_the_pair"
+  "T2|配对判官预算耗尽时失败关闭                 |CodeWhale/crates/tui/src/tools/schema_sanitize.rs|fn pair_judge_fails_closed_once_the_call_budget_is_exhausted"
+  "T2|配对判官拒绝带判定兄弟的引用侧             |CodeWhale/crates/tui/src/tools/schema_sanitize.rs|fn ref_side_union_sibling_fails_closed_at_the_pair"
+  "T2|xAI 缺陷遍历超分支上限时弃权               |CodeWhale/crates/tui/src/tools/schema_sanitize.rs|fn oversized_union_defect_walk_abstains_to_pass_through"
+  "T2|xAI pin 集上限弃权走直通                  |CodeWhale/crates/tui/src/tools/schema_sanitize.rs|fn pinned_set_caps_abstain_to_pass_through"
+  "T2|不可判 pattern 不得认证其成员              |CodeWhale/crates/tui/src/tools/schema_sanitize.rs|fn strict_mode_fails_closed_on_an_enum_beside_an_unjudgeable_pattern"
+  "T2|漂移筛除 pattern 失败关闭                  |CodeWhale/crates/tui/src/tools/schema_sanitize.rs|fn screened_drift_patterns_fail_closed_like_the_family"
+  "T2|wire 语法错误 pattern 失败关闭             |CodeWhale/crates/tui/src/tools/schema_sanitize.rs|fn strict_mode_fails_closed_on_a_junk_pattern_value"
+  "T2|可判 pattern 的 enum 成员照常放行          |CodeWhale/crates/tui/src/tools/schema_sanitize.rs|fn strict_mode_keeps_an_enum_whose_members_match_the_pattern"
+  "T2|wrapper 见证拒绝三路皆空的多重集           |CodeWhale/crates/tui/src/tools/schema_sanitize.rs|fn wrapper_witness_refuses_a_jointly_empty_multipleof_trio"
+  "T2|wrapper 见证保留可满足的单重集             |CodeWhale/crates/tui/src/tools/schema_sanitize.rs|fn wrapper_witness_keeps_a_satisfiable_single_multipleof_domain"
+  "T2|悬空 \$recursiveRef 失败关闭                |CodeWhale/crates/tui/src/tools/schema_sanitize.rs|fn a_dangling_recursive_ref_fails_closed"
+  "T2|无 properties 闭包拒绝带键成员             |CodeWhale/crates/tui/src/tools/schema_sanitize.rs|fn a_properties_less_closure_refuses_a_member_carrying_a_key"
+  "T2|不合规 ipv4/ipv6 失败关闭                  |CodeWhale/crates/tui/src/tools/schema_sanitize.rs|fn non_conforming_network_formats_fail_closed"
+  "T2|成员不得清除大于自身的 multipleOf          |CodeWhale/crates/tui/src/tools/schema_sanitize.rs|fn a_member_never_clears_a_multipleof_larger_than_itself"
+  "T2|浮点拼写的整数按 integer 判定              |CodeWhale/crates/tui/src/tools/schema_sanitize.rs|fn a_float_spelled_integral_number_is_an_integer"
+  "T2|空值折叠不得放宽 unevaluated 闭包           |CodeWhale/crates/tui/src/tools/schema_sanitize.rs|fn the_collapse_never_widens_an_unevaluated_closure"
+  "T2|无 applicator 时闭包仍可合并               |CodeWhale/crates/tui/src/tools/schema_sanitize.rs|fn a_closure_beside_no_applicator_still_merges"
+  "T2|提示注入名字片段中性化                     |CodeWhale/crates/tui/src/tools/schema_sanitize.rs|fn note_name_fragment"
 )
 
 for fp in "${fingerprints[@]}"; do
@@ -529,6 +566,42 @@ run_pinned_tool_schema_policy_tests() {
   done
 }
 run_pinned_tool_schema_policy_tests || fail=1
+
+# The round-43 result-style pins that are NOT forkguard_-named, so neither
+# Layer 2 filter above selects them (the four coverage pins carry the
+# forkguard_ prefix and are selected by the generic filter). Pin them by
+# name with the same "1 passed" discipline: a rename or deletion is a loud
+# failure, not a silent no-op. Every name below was verified against the PR
+# head `3981a176c9` (source hit + exactly one test run).
+run_pinned_strict_pattern_tests() {
+  local test output
+  for test in \
+    strict_mode_fails_closed_on_an_enum_beside_an_unjudgeable_pattern \
+    screened_drift_patterns_fail_closed_like_the_family \
+    strict_mode_fails_closed_on_a_junk_pattern_value \
+    strict_mode_keeps_an_enum_whose_members_match_the_pattern \
+    wrapper_witness_refuses_a_jointly_empty_multipleof_trio \
+    wrapper_witness_keeps_a_satisfiable_single_multipleof_domain \
+    a_dangling_recursive_ref_fails_closed \
+    a_properties_less_closure_refuses_a_member_carrying_a_key \
+    non_conforming_network_formats_fail_closed \
+    a_member_never_clears_a_multipleof_larger_than_itself \
+    a_float_spelled_integral_number_is_an_integer \
+    the_collapse_never_widens_an_unevaluated_closure \
+    a_closure_beside_no_applicator_still_merges \
+    pinfree_pattern_pairs_refuse \
+    pair_judge_fails_closed_once_the_call_budget_is_exhausted \
+    oversized_union_defect_walk_abstains_to_pass_through; do
+    output=$( cd "$CODEWHALE" && cargo test -p codewhale-tui --lib --locked \
+      "$test" -- --test-threads=1 2>&1 ) || { printf '%s\n' "$output"; return 1; }
+    if ! grep -q '1 passed' <<<"$output"; then
+      printf '%s\n' "$output"
+      red "❌ pinned test $test did not run (renamed or deleted?)"
+      return 1
+    fi
+  done
+}
+run_pinned_strict_pattern_tests || fail=1
 
 echo
 bold "── 第 3 层：pinvou3-app forkguard 回归 ──"

@@ -265,7 +265,8 @@
 
 | Commit | 主题 | 说明 |
 |---|---|---|
-| `cc2adf8ef` | T2 修复 | 工具 schema 收口（即 `builtin-toolset-contract.md` 的 T11 主题）：Moonshot 工具 schema 按已发布 MFJS 文档精确重写——advisory 关键字剥离（`strip_mfjs_advisory_keywords`）、空 items 修复（`remove_empty_mfjs_items_schemas`）、scalar const→enum 转换（string/number/integer 含类型推断；bool/null/object/array 仍失败关闭）、预算对齐 walle conf.go 默认值（anyOf 10→500 等），嵌套多分支 allOf 保持失败关闭（`UnsupportedNestedAllOf`）；pptx schema fixture 与 engine 测试随附。父仓同 PR 完成 close-out re-pin：guard 登记头/census、镜像与单元测试注记、gitlink 钉一并翻转至已发布面；[Pinvou/CodeWhale#147](https://github.com/Pinvou/CodeWhale/pull/147)（DeepSeek 面）上游已关闭未合并，不在本镜像范围 ([Pinvou/CodeWhale#143](https://github.com/Pinvou/CodeWhale/pull/143)) |
+| `3981a176c9`（PR #183 评审头；合入时按实际合并 SHA 重钉） | T2/T11 | DeepSeek/xAI/Kimi strict schema 整形面在 fork 内收口：配对可满足性判官 `schema_pair_satisfiable`（`STRICT_PAIR_JUDGE_MAX_DEPTH` 深度 + `STRICT_PAIR_JUDGE_CALL_BUDGET` 调用预算双重有界，`$ref` 链解析，预算耗尽时在存在判定约束的一侧失败关闭）、顶层字符串域（`pattern`/`format`）不可判拒绝及其「可证相同 / 带 pin」保留侧、xAI union 缺陷遍历的分支上限 `XAI_DEFECT_BRANCH_CAP` / 配对证明预算 `XAI_DEFECT_PAIR_PROOF_CAP` / 字节门 `XAI_REHEARSAL_MAX_SCHEMA_BYTES` 三重上限、strict gate 判定 memo（定宽 SipHash 摘要键 + `STRICT_GATE_MEMO_MAX_ENTRIES` 256 条上限 + 满表逐条淘汰）、canonicalizer 三处前缀缓存字节稳定性修复。父仓同 PR 配套（docs/fork-policy.md §3）：`scripts/fork-guard.sh` 新增 25 条 T2 指纹（逐条在该头核对命中）、`forkguard_*` 结果式行为名 4 条（`strict_fixwave_r43_coverage` 模块内的覆盖率臂钉，由第 2 层 `cargo test ... forkguard_` 选取）、`run_pinned_strict_pattern_tests` 以「1 passed」纪律执行 16 条非 `forkguard_` 命名的 round-43 钉、单文件软上限保留记录与减量顺序（见 §12 与「CodeWhale #183」节）。评审期另落两笔修复：`1734a69f52`（round-43 九项）与 `3981a176c9`（覆盖率臂单一共同见证）。**上游义务未关闭**：§2 判定表第 3 行（所有 CodeWhale embedder 都受益 → 从最新 upstream main 提上游 PR）仍适用于本面的通用半边，详见「CodeWhale #183」节的减量顺序第 1 条 (#183) |
+| `cc2adf8ef` | T2 修复 | 工具 schema 收口（即 `builtin-toolset-contract.md` 的 T11 主题）：Moonshot 工具 schema 按已发布 MFJS 文档精确重写——advisory 关键字剥离（`strip_mfjs_advisory_keywords`）、空 items 修复（`remove_empty_mfjs_items_schemas`）、scalar const→enum 转换（string/number/integer 含类型推断；bool/null/object/array 仍失败关闭）、预算对齐 walle conf.go 默认值（anyOf 10→500 等），嵌套多分支 allOf 保持失败关闭（`UnsupportedNestedAllOf`）；pptx schema fixture 与 engine 测试随附。父仓同 PR 完成 close-out re-pin：guard 登记头/census、镜像与单元测试注记、gitlink 钉一并翻转至已发布面；[Pinvou/CodeWhale#147](https://github.com/Pinvou/CodeWhale/pull/147)（DeepSeek 面）上游已关闭未合并，不在本镜像范围——该处置自 2026-12-07 起被 CodeWhale #183 取代：DeepSeek/xAI strict 整形面改为 fork-retained，理由与未关闭的上游义务见「CodeWhale #183」节 ([Pinvou/CodeWhale#143](https://github.com/Pinvou/CodeWhale/pull/143)) |
 | `e14f25733` | T2 修复 | Anthropic 输入 schema 原样下发（verbatim），Anthropic wire 不再经 Moonshot 面改写；provider 面收尾之一 ([Pinvou/CodeWhale#146](https://github.com/Pinvou/CodeWhale/pull/146)) |
 | `d39ebb862` | deps | rusqlite 0.43.0（soundness fixes 线；rust-version 1.89 地板同步）；父仓同 PR 抬 `pinvou3-app/src-tauri` 工作区的 `pinvou-knowledge` 声明并重锁（bundled libsqlite3-sys 带 links 键，双 major 不能共存）([Pinvou/CodeWhale#170](https://github.com/Pinvou/CodeWhale/pull/170)) |
 | `78e7b7227` | deps | [Pinvou/CodeWhale#165](https://github.com/Pinvou/CodeWhale/pull/165)/[Pinvou/CodeWhale#167](https://github.com/Pinvou/CodeWhale/pull/167) 之后的依赖卫生收尾 ([Pinvou/CodeWhale#168](https://github.com/Pinvou/CodeWhale/pull/168)) |
@@ -567,6 +568,35 @@
 8. 父仓先迁移到明确 re-export API，再分批收窄当前 18 个 `pub mod` 兼容 facade。
 9. 上游提供完整 static-composer/explicit-skills-root 契约后删除 T3 patch。
 10. 每次上游 release 重新核对已吸收项，不保留兼容壳。
+
+### 2026-12-07 追加：CodeWhale #183 的单文件软上限保留记录
+
+`crates/tui/src/tools/schema_sanitize.rs` 在 #183 评审头 `3981a176c9` 上为 29,586 行
+（base 10,409 行），远超 §1.2 的单文件 fork-distinct 改动 200 行软上限；PR 整体
+9 个文件 +32,454 / −8,635。（早先登记的 35,624 行与 +31,714 / −8,630 与栈上任何头
+都不符，已按实测更正。）
+按 §1.2「超过不是自动拒绝，但必须记录保留原因和减量顺序」登记如下。
+
+保留原因（§1.1 第 5 档）：
+
+1. 判官必须与底座的工具准备生命周期原子完成：strict gate 在 `prepare_tools_for_strict_mode`
+   内对每个工具跑 7 遍全树遍历 + 2 次深克隆 + 判官调用，memo 键、预算池与逐轮 `tool_choice`
+   都挂在同一次准备上；拆到 app/Skill/MCP 会形成第二套状态源，预算与 memo 语义无法跨层一致。
+2. 失败关闭的方向必须在底座内生效：配对判官、覆盖率臂与组合臂的「无实例则不 ship `strict: true`」
+   是逐工具 fail-closed 判定，app 层只能看到结果、无法在判定中途收口。
+3. 本面与已登记的 T11 Moonshot 面（#143）共用同一份 `schema_sanitize.rs` 与同一套
+   `forkguard_*` 行为名；拆成独立文件会把同一 provider-schema 引擎切成两份可漂移的副本。
+
+减量顺序（按此顺序执行，不并行）：
+
+1. **上游化通用半边**：`strict_tool_mode_for_route` 路线门（fork-new，上游 0 命中）之外的
+   通用整形遍历与配对判官，按 §5 从最新 `upstream/main` 建净分支、一项通用语义一个 PR
+   提交 `Hmbown/CodeWhale`；提交前按 §5 扫描 `pinvou|qwen|vllm|gb10` 并清除私有 fixture 注释。
+   本 PR 未执行此步，因此 §2 第 3 行的上游义务**仍然开放**。
+2. 上游吸收后删除 fork 侧重复实现，仅保留 Pinvou 私有语义（若有）。
+3. 把 `schema_sanitize.rs` 按面（strict / xAI / Kimi / canonicalize）切成独立模块，
+   使单文件软上限重新可评估；本 PR 未做（属结构重构，不与行为修复同批）。
+4. 每次上游 release 复核已吸收项。
 
 ### 有意分歧登记
 
@@ -976,3 +1006,108 @@ Official 的骨架拆分 composer、受限 AGENTS.md 注入链、无人值守 sh
 Rust 行为按 Official 现状手工落位：`tool_policy::PINVOU3_ALWAYS_LOADED_TOOLS` 增加 `mcp_pinvou3_present_artifact`（deny 仍优先；code 模式由 `SessionPolicy::unavailable_tools` 隐藏，不扩权）；`engine.rs` 的 `SCHEDULED_TURN_REMINDER` 换为三行无人值守契约（目标不改写、授权范围内直接推进且不发起等待用户确认的操作、缺条件或授权时如实报告阻塞后结束本轮），`unattended_disallowed_tools` 与对应 shield 测试增加 `request_user_input`（保留 Official 既有 MESSAGING/registry 条目）；`session_policy.rs` 的 `PLAN_REMINDER` 换为 todo_write 提交方案步骤契约并补三处文案断言；`bridge.rs` 在 project rules 注入后、execution root 已绑定时追加 `pinvou3:project-rule-scopes` inline 注入（已加载规则按来源路径作用域生效 + 附加根与更深层规则按需发现的 caveat，中英双语），新增 `project_rules_keep_additional_roots_for_on_demand_discovery` 并按来源改写 symlink/多根断言；`runtime_bundle/platform/mod.rs` 的 `MODE_EXECUTE_MD` 改为跟随本轮 `<turn_meta>` 权限/沙箱姿态、拒绝后仅在授权或运行时条件实际变化时重议且不换通道绕过，`MEMORY_SECTION_MD`/`MEMORY_OFF_NOTICE_MD` 改为「未取得保存结果前不断言已持久保存」，composer/canonical 测试随新语义改写（骨架占位顺序含「验证与交付」节、code 模式不再携带 auto-approval 宿主注、canonical 断言按新骨架）。
 
 行为回归：`artifact_delivery_is_loaded_without_widening_code_mode_tools`、`unattended_turn_denies_scheduled_task_write_family`（含 `request_user_input`）、`plan_reminder_is_same_text_for_both_modes_for_now`、`project_rules_keep_additional_roots_for_on_demand_discovery`、`code_session_project_rules_rejects_symlinked_agents_md`（含附加根不注入）、`shared_skeleton_keeps_mode_placeholder_rows_in_place`、`code_instructions_preserve_core_permissions_without_a_host_override`、`mode_execute_defers_to_read_only_turn_reminders`、`work_instructions_use_canonical_tools_without_hidden_bash_surface`、`work_instructions_include_browser_capability_section`。fork-guard 指纹层新增 10 条 T3（钉 CodeWhale 字符串，gitlink `f1eb10ef` 已含全部目标串）与 8 条 APP 指纹；来源的「Registry start preserves bounded fallback」needle Official 已有等价登记，未重复添加。不修改底座 gitlink 或底座行为。bundle 版本处置：instructions 四文件受 `BUNDLE_INSTRUCTIONS_HASH` 覆盖，`BUNDLE_VERSION` 哈希位随内容自动变化，已装机启动即整包刷新；`present_artifact_server.py` 与内置技能内容不参与哈希，但前者每次启动按 `write_if_changed` 内容比对重写（同 0.35 登记），后者随本次版本变化一并刷新，故不 bump 语义版本槽位（与来源 PR 及 mod.rs 版本登记惯例一致）。
+
+## CodeWhale #183 fork-retained face: DeepSeek/xAI strict schema shaping（2026-12-07 登记）
+
+本节登记 CodeWhale PR #183（`feat(tui): hold DeepSeek strict shaping to the documented subset`，
+评审头 `3981a176c9`，base `origin/pinvou3-clean` @ `fc93cfb924`）在父仓侧的 fork 义务。
+PR 本身只改 CodeWhale 子模块；按 docs/fork-policy.md §6，gitlink 抬升、fork 文档、guard 与
+升级报告都在父仓侧，因此本节与 `scripts/fork-guard.sh` 的指纹更新必须与子模块 PR 同批落地。
+
+### 处置变更：DeepSeek 面由「上游开放」改为 fork-retained
+
+§3 表首行与「CodeWhale baseline follow to cc2adf8ef」两处原本记载「#147（DeepSeek 面）仍上游
+开放，不在本镜像范围」。#183 把该面落在 fork 内，处置因此变更。**这不是对 §2 判定表第 3 行的
+否决**：docs/fork-policy.md §2 仍把「所有 CodeWhale embedder 都受益」路由到「从最新 upstream
+main 提上游 PR」，本 PR 的 `engine.rs` 注释自述其修复的是 provider-generic 缺陷，通用半边
+（`strict_tool_mode_for_route` 路线门之外的整形遍历与配对判官）**仍然欠一个上游 PR**。
+登记在此的理由是 §1.1 第 5 档与 §12 的保留记录，而不是判定该面不可上游化。
+
+### 保留内容（fork-distinct）
+
+- `crates/tui/src/tools/schema_sanitize.rs`：配对可满足性判官 `schema_pair_satisfiable`
+  （`STRICT_PAIR_JUDGE_MAX_DEPTH`=128 与 `STRICT_PAIR_JUDGE_CALL_BUDGET`=1024 双重有界；
+  `$ref` 链经 `resolved_branch_definition` 解析；预算耗尽时在任一侧带判定约束时失败关闭，
+  两侧皆无约束时保持兼容）；顶层字符串域不可判拒绝
+  `pair_sides_carry_unjudgeable_string_domains`（可证相同与带 pin 两侧保留）；xAI union
+  缺陷遍历的 `XAI_DEFECT_BRANCH_CAP`=500 / `XAI_DEFECT_PAIR_PROOF_CAP`=20,000 /
+  `XAI_REHEARSAL_MAX_SCHEMA_BYTES`=120,000 三重上限；strict gate memo
+  （`STRICT_GATE_MEMO_MAX_SCHEMA_BYTES`=120,000 准入门、定宽 SipHash 摘要键、
+  `STRICT_GATE_MEMO_MAX_ENTRIES`=256 条上限、满表逐条淘汰）。
+- `crates/tui/src/core/engine.rs` / `crates/tui/src/tools/subagent/mod.rs`：
+  `strict_tool_mode_for_route` 的两处调用点接线（路线门本体来自已合入的 #182）。
+- `crates/tui/src/tools/schema_canonicalize.rs`：`dependencies` 名表排序、
+  `dependencies`/`dependentRequired` 排他遍历与 `$def` 臂三处前缀缓存字节稳定性修复
+  （PR body 已披露为超出 strict 车道范围；`registry.rs` 对所有 provider 无条件调用
+  `canonicalize_schema`，因此这三处影响全 provider）。
+
+### 关键测试与 guard 接线（按落地头实测）
+
+栈上没有独立的 `forkguard` 钉文件：`crates/tui/src/tools/schema_sanitize/tests/` 下只有
+base 侧迁来的 `schema_sanitize_restored_pins.rs`。fork-guard 的接线因此分三路：
+
+- **第 2 层 `forkguard_` 过滤器**：4 条结果式行为钉带 `forkguard_` 前缀，位于
+  `schema_sanitize.rs` 的 `strict_fixwave_r43_coverage` 模块（覆盖率臂单一共同见证的拒绝、
+  真共同见证保留侧、两侧空见证保留侧、交叉见证 union 端到端不回归）。
+- **按名钉**：`run_pinned_strict_pattern_tests` 以「1 passed」纪律执行 16 条不以 `forkguard_`
+  命名的 round-43 结果式钉（`cargo test <filter>` 零命中时退出 0，故必须显式校验）。
+- **亚秒级指纹层**：25 条 T2 指纹把上述两路的名字钉住，改名或删除立即响红。
+
+每一行都在评审头 `3981a176c9` 上逐条核对过（源码命中 + `cargo test <名>` 恰好 1 passed；
+指纹 25/25 命中）。测试规模实测：`schema_sanitize.rs` 内 `#[test]` 515 条（base 160），
+另有 `schema_sanitize_restored_pins.rs` 80 条。
+
+**订正记录**：本节早先登记的 `tests/schema_sanitize_forkguard.rs`（7 条 `forkguard_*` 名）
+与 Split A 的 10 条钉名，只存在于从未进入 PR 栈的 lane 分支
+（`fix/183-H-fork-policy-docs`、`fix/183-A-strict-blockers`），在 #183/#184/#185 任何头上
+都不存在；按它们写的 13 条指纹因此恒红。已整体改钉落地头上的真实名字。
+
+### round-43 评审修复波次（`1734a69f52`）
+
+从零开始的 26 条独立评审线在该头上实证了九处缺陷，同一笔提交收口（各自带保留侧钉）：
+
+- **B1** `wrapper_witness` 以三路 PAIRWISE 判决合成联合可满足性，而收窄该合成的三处守卫
+  只读顶层键。`multipleOf` 域是格（Helly 数为 3，区间界才是 2），故逐对相交仍可能联合为空：
+  `{1..=20, 2|x}` 旁 `3|x` 与 `5|x` 逐对共享 10/20、6/12/18 与 15，联合需要
+  `lcm(2,3,5)=30 > 20`。改为递归的不可证域筛查（深度 16），数值界仍按 Helly 2 放行。
+- **B3** `compiled_documented_pattern` 对「无 pattern」与「有 pattern 但无法变成判官」都返回
+  `None`，取值漏斗把两者都读成「无字符串约束」。现在带而未判的 pattern 直接拒绝。
+- **L09** 空值折叠把分支的 `unevaluatedProperties: false` 提升到根，读到根 `allOf` 注解后
+  闭包重新作用域，`{"a":1}` 由 authored-FAIL 翻成 merged-PASS（validator 实证，影响全 provider）。
+- **L07** 悬空 `$recursiveRef` 过去通过所有臂；**L08** 无 properties 的 pin 对象分支忽略
+  `additionalProperties: false`；**L11** `ipv4`/`ipv6` 判官是裸字符类，接受 `:::::::`、
+  `01.1.1.1` 与 21 位八位组；**L12B** 成员可清除绝对值大于自身的 `multipleOf`；
+  **L04B** 浮点拼写的整数（`1.0`）被拒为 integer；**L01** `xai_dead_oneof_note` 把 schema 作者
+  提供的名字直接拼进模型可读的工具描述，现经共享的 `note_name_fragment` 中性化并限长。
+
+### 覆盖率臂单一共同见证（`3981a176c9`）与可用性代价
+
+`node_pins_cover_branch` 原先让节点半边与分支半边各自 `.any()` 再取 AND，两个见证可以不是
+同一个值：节点 `enum:[{n:15},{n:5}]` 旁 `n:{minimum:10}`、分支同枚举旁 `n:{maximum:10}` 时，
+节点半边由 `{n:5}` 见证、分支半边由 `{n:15}` 见证，而没有任何值同时清两侧——探针实测该臂
+在修复前返回 `true`。现在两侧都 pin 时必须存在一个共同见证；两侧各自空见证的既有语义不变。
+
+**pattern 弃权反转的可用性代价（必须随登记一并说明）**：判官无法编译的 `pattern` 现在即使其
+pin 成员在 wire 读法下确实可满足，也会失去 strict 模式。读者若只看到「PR 宣称的例外消失了」
+会误判为回归；此处登记的是被接受的权衡：在 `strict: true` 上携带不可判约束是押注未记录的
+wire 行为，失败关闭是本仓的既定方向。
+
+**可达性（如实登记）**：共同见证这一项目前是**潜在**不健全而非已证实的线上 400——探针的两个
+端到端 union（交叉对与双交叉分支）在修复前仍 ship `strict: None`，因为另一条臂先拒绝它们。
+修它的理由是该臂自身的契约正是 `strict: true` 可安全下发的前提。
+
+**覆盖缺口（如实登记）**：round-43 的结果式钉多数不以 `forkguard_` 命名，第 2 层的
+`cargo test ... forkguard_` 过滤器选不到它们；本 PR 的补法与 #148 的 todo schema 钉同形
+（指纹层按名钉 + `run_pinned_strict_pattern_tests` 的「1 passed」纪律）。这**不等于** §3
+第 3 项要求的 `forkguard_*` 结果式行为测试；把它们改名为 `forkguard_` 前缀即可并入通用
+过滤器，本 PR 未做该改名（覆盖率臂的 4 条已直接带前缀）。
+
+### 父仓侧未完成项（阻塞 §3 第 5 项）
+
+1. `scripts/fork-guard.sh` Layer 0 在本分支钉 `EXPECTED_HEAD=44142616a` / `EXPECTED_COMMITS=128`
+   （来自本分支基线；#183 登记提交自身未改 Layer 0）。父仓当前 CodeWhale 检出为 `687358f7e`，
+   `--fast` 因此在 Layer 0 仍红（HEAD 与登记头不符），并因同一原因在 `T6 可缩容 launch gate 模块`
+   指纹上红。本 PR 新增的 25 条 T2 指纹相对父仓根解析，同样要等 gitlink 抬到含 #183 的头才转绿。
+   Layer 0 的登记头/census 属公开维护头门禁，必须与 gitlink 抬升同批一致（docs/fork-policy.md §6 第 2 项）。
+2. 因此 docs/fork-policy.md §3 第 5 项「`./scripts/fork-guard.sh --fast` 通过」在本 PR
+   落地时**无法满足**，且该不满足与 #183 无关（base 状态下已红）。
