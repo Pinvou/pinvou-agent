@@ -28,6 +28,12 @@ export function spawnNdjsonChild({
   let exitedAt = null;
   let closedAt = null;
   let stdoutBytes = 0;
+  // Diagnostics embed the child's stderr verbatim; a chatty child (the
+  // wrapper logs phase diagnostics on every lifecycle edge) would grow this
+  // without bound for the whole child lifetime. Keep the last 64 KiB - far
+  // above any assertion content the consumers match on - plus the running
+  // byte count so truncation stays visible.
+  const STDERR_TAIL_BYTES = 64 * 1024;
   let stderrBytes = 0;
   let lastStdoutAt = null;
   let malformedLines = 0;
@@ -92,7 +98,7 @@ export function spawnNdjsonChild({
     return waiter;
   };
 
-  child.stderr?.on('data', (chunk) => { stderrBytes += chunk.length; stderrOutput += chunk; });
+  child.stderr?.on('data', (chunk) => { stderrBytes += chunk.length; stderrOutput = (stderrOutput + chunk).slice(-STDERR_TAIL_BYTES); });
   // Decode incrementally: a multi-byte character split across chunks must not
   // be replaced by U+FFFD before the line is parsed.
   const stdoutDecoder = new StringDecoder('utf8');
@@ -142,6 +148,12 @@ export function spawnNdjsonChild({
     // Preserve the numeric main caller and the labelled per-request options.
     const { timeoutMs: requestTimeoutMs = timeoutMs, label = method } =
       typeof options === 'number' ? { timeoutMs: options } : options ?? {};
+    // setTimeout(fn, 0/-5/n) fires on the next tick and would report an
+    // instant bogus timeout; every other budget in the fixture helpers
+    // validates, so the per-request override does too.
+    if (!Number.isSafeInteger(requestTimeoutMs) || requestTimeoutMs < 1) {
+      throw new Error(`ndjson request budget must be a positive integer (ms); got ${requestTimeoutMs}`);
+    }
     const id = nextId++;
     const requestedAt = performance.now();
     const cpuAtRequest = process.cpuUsage();

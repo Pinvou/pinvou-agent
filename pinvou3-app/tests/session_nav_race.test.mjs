@@ -145,7 +145,7 @@ test('new draft cannot revive an older coalesced draft creation', async () => {
   assert.equal(rt.state.activeSessionId, null);
 });
 
-// ── materializeSession 草稿内容保护（round-38 review P2，诊断直达）──
+// ── materializeSession 草稿内容保护（诊断直达）──
 // 设备页排查动作在 prompt 采样 resolve 后才物化；等待窗口里用户新建对话并
 // 输入未发送文本 / 选了工作目录时，enterDraft 的工作集清空会把内容原地吞掉。
 // protectUserDraft 见「未物化草稿 + 用户内容」必须拒答 null，内容原地保留。

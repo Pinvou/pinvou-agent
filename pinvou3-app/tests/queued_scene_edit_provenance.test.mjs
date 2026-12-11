@@ -57,7 +57,7 @@ function loadSharedHelpers() {
 
 const { shared } = loadSharedHelpers();
 
-// 四类后缀场景（CR 点名）与其正文撞路由文案的常见短输入。
+// 四类后缀场景与其正文撞路由文案的常见短输入。
 const suffixScenes = [
   {
     name: 'document-writing',
@@ -117,7 +117,7 @@ function applyQueuedEdit(item, rebuiltPayload, rebuiltMetaPayload, edited) {
   item.meta = Object.assign({}, item.meta, { pinvouPayloadText: rebuiltMetaPayload });
 }
 
-test('CR P2 repro: busy-queued document send survives editing a boilerplate-colliding title', () => {
+test('busy-queued document send survives editing a boilerplate-colliding title', () => {
   const item = queueSceneSend(createDocumentWritingMessageMeta, '标题', SCENE_ATTACHMENT_PROMPT_COPY.zh);
   // 标记前缀让正文失去首部定位；「标题」又撞路由文案——修复前信封为 null，
   // 保存被拒（rebuild 返回 null），旧文本按旧载荷发出。

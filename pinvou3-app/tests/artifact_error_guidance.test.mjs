@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { artifactErrorCode, artifactErrorText } from '../src/shared/artifact-utils.js';
-// 2026-12-07 评审 M3-F1 / N-2：三语词典按**模块导出值**断言，而不是对源文本
+// 2026-12-07 评审：三语词典按**模块导出值**断言，而不是对源文本
 // 跑正则。文本正则无法区分「活着的词条」与「被注释掉的词条」——把
 // i18n/ja.js:1327 或 i18n/zh.js:1189 的 artifactPreview 块整体加 `// ` 前缀或
 // 包进 /* … */ 后，四个 locale 用例照样全绿（只有整块删除才会红）。zh 是主
@@ -46,7 +46,7 @@ function sliceBetween(source, startNeedle, endNeedle, label) {
   return source.slice(start, end);
 }
 
-// 2026-12-07 评审 M-16 / N-9 / C4-1：上面的守卫只拒绝 indexOf === -1。若结束
+// 2026-12-07 评审：上面的守卫只拒绝 indexOf === -1。若结束
 // 锚点在源里出现**多次**，锚点被改名或删除时 indexOf 会落到更靠后的那一次，
 // end > start 依然成立，切片静默变宽成「从这里到文件尾」——正是 PR 自称已消除
 // 的缺陷形态，而本文件 :16-25 的注释还告诉维护者这个守卫是权威的。
