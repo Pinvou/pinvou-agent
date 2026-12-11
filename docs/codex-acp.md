@@ -45,7 +45,10 @@ ACP 会话仍使用独立的 ACP 事件、权限和持久化链路，不进入 C
    `codex-acp-1.1.5` 目录名是兼容既有安装的运行时布局版本，不代表适配器版本。桥接 npm 侧
    `@agentclientprotocol/sdk` 方法面经复核严格增量（2.13.2 相对配对基线 2.0.1 零移除方法），
    Rust `agent-client-protocol` 因此保持 `=2.2.0`；claude-agent-acp 的 `initialize` 握手由
-   macOS/Windows runtime smoke 覆盖，完整会话流 QA 仍是发布前门。
+   macOS/Windows runtime smoke 覆盖，完整会话流 QA 仍是发布前门。两侧适配器各自的 sdk 配对：
+   claude-agent-acp 0.116.0 直配 sdk 2.13.2（即上述证据本身）；codex-acp 2.13.0 经上游
+   `~2.12.0` 声明嵌套 sdk 2.12.1——其中 1.9.0→2.0.1 是 main 上两种适配器共存于同一 Rust pin 的
+   既有跨度，2.0.1→2.12.1 落在上述 2.0.1→2.13.2 严格增量证据覆盖之内。
 5. 输入消息即可使用流式回答、思考、工具步骤、计划、权限选择、停止生成和会话恢复。
 
 ## 会话与权限状态

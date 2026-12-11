@@ -103,6 +103,11 @@ order:
     `mt.exe`: `muda` statically imports `TaskDialogIndirect`, which exists only
     in the Common-Controls v6 side-by-side assembly, and Windows ignores a
     side-by-side `<exe>.manifest` once `link.exe` embedded a default one.
+    Since tauri-build 2.8 (`compile_for_everything`) the harness also receives
+    the manifest resource — the build-side test-resource archive that used to
+    supply it was removed in the same sweep — so this re-pin is redundant
+    belt-and-braces: it is a post-link PE edit and cannot reproduce the
+    duplicate resource-object link error that removal closed.
 13. (`regression`, `pwsh`) Run `python scripts/ci-windows-imports-diagnose.py` on `PINVOU3_TEST_EXE`
     — a non-blocking PE import-table diagnostic (`continue-on-error`), after
     step 12 so the embedded manifest exempts SxS DLLs such as `comctl32`.

@@ -324,7 +324,11 @@
 //! (`paths_mut` removal, non-`Copy` `Config`, Windows `MetaEvent` removal)
 //! are unused here, the default event-kind filter was restored to the 8.x
 //! semantics this module's coarse `EventKind` admission relies on, and the
-//! no-debouncer wiring is unchanged. Re-derive on any future lockfile bump.
+//! no-debouncer wiring is unchanged. One more 9.0.0 delta lives inside the
+//! macOS failure-mode path above: FSEvents registration failures moved from
+//! `ErrorKind::Generic` to the new `ErrorKind::WatchStartFailed`, and this
+//! module matches only `ErrorKind::MaxFilesWatch`, which is retained — so
+//! no matching site changes. Re-derive on any future lockfile bump.
 
 #![allow(dead_code)] // library-first: spawn has no production caller before wiring (see the note above)
 
