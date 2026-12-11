@@ -436,11 +436,18 @@ test('a closed nested selector compound must not poison sibling layer detection'
       'a{b{color:red}@layer real{b{color:red}}}',
     );
     const violations = auditDistCss(assetsDir);
+    const names = violations.map((violation) => violation.slice('dist:'.length).replace(/:.*/, '')).sort((a, b) => a.localeCompare(b));
     assert.deepEqual(
-      violations.map((violation) => violation.slice('dist:'.length).replace(/:.*/, '')).sort((a, b) => a.localeCompare(b)),
+      names,
       ['control.css', 'poisoned.css'],
       `both sibling layers must fire; got: ${JSON.stringify(violations)}`,
     );
+    // Kind pin: auditDistCss can only emit @layer violations for these
+    // fixtures today, but naming the kind keeps the guard honest if the
+    // violation surface ever grows.
+    for (const violation of violations) {
+      assert.match(violation, /@layer survives the build/, `expected a @layer violation kind: ${violation}`);
+    }
   } finally {
     fs.rmSync(distDir, { recursive: true, force: true });
   }
