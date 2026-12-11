@@ -4209,7 +4209,9 @@ df() { :; }
             "node setup is only consumed by the bundle_chain-gated smoke; "
             "gating it the same way stops paying npm ci on unrelated pushes",
         )
-        self.assertIn("node-version: '24'", node_step)
+        # 2026-12-11 (#973): the bundle smoke moved to node 26 alongside every
+        # other frontend leg; the pin tracks the workflow quoting exactly.
+        self.assertIn('node-version: "26"', node_step)
         self.assertIn(
             "cache-dependency-path: pinvou3-app/package-lock.json", node_step
         )
