@@ -109,6 +109,73 @@ test('a malformed stdout line with nothing pending is still surfaced, not droppe
   assert.deepEqual((await driver.request('echo', { afterDroppedLine: true })).result, { afterDroppedLine: true });
 });
 
+const malformedFloodSource = `
+  import { createInterface } from 'node:readline';
+  for (let i = 0; i < 200; i++) process.stdout.write('GARBAGE FLOOD LINE ' + i + '\\n');
+  createInterface({ input: process.stdin }).on('line', line => {
+    const message = JSON.parse(line);
+    if (message.method === 'hold') return;
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: message.id, result: message.params }) + '\\n');
+  });
+`;
+
+test('a garbage-line flood keeps the excerpt store bounded while the dropped counter stays exact', { timeout: 20_000 }, async t => {
+  const driver = spawnNdjsonChild({ args: ['--input-type=module', '-e', malformedFloodSource], timeoutMs: 60_000 });
+  t.after(confirmedChildStopper(driver.child, stopNdjsonChild));
+  assert.ok(await waitFor(() => driver.diagnostic().malformedLines === 200), 'every dropped line must be counted');
+  assert.equal(driver.droppedLineCount(), 200, 'the dropped counter must equal the true number of dropped lines');
+  assert.equal(driver.diagnostic().malformedLines, driver.droppedLineCount());
+  const excerpts = driver.droppedLines();
+  assert.ok(excerpts.length <= 50, `the excerpt store must stay bounded (held ${excerpts.length})`);
+  assert.equal(excerpts.length, 50, 'the store must keep the first 50 of 200 dropped line excerpts');
+  assert.deepEqual(excerpts.map(entry => entry.line), Array.from({ length: 50 }, (_, i) => `GARBAGE FLOOD LINE ${i}`));
+  assert.deepEqual((await driver.request('echo', { afterFlood: true })).result, { afterFlood: true });
+});
+
+const stderrFloodSource = `
+  import { createInterface } from 'node:readline';
+  createInterface({ input: process.stdin }).on('line', line => {
+    const message = JSON.parse(line);
+    if (message.method === 'flood') {
+      const chunk = '诊断'.repeat(1000);
+      for (let i = 0; i < 30; i++) process.stderr.write(chunk);
+      process.stderr.write('STDERR FLOOD FINAL MARKER 诊断\\n');
+      return;
+    }
+    if (message.method === 'hold') return;
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: message.id, result: message.params }) + '\\n');
+  });
+`;
+
+test('a multibyte stderr flood keeps a byte-bounded tail with a true byte count', { timeout: 20_000 }, async t => {
+  const driver = spawnNdjsonChild({ args: ['--input-type=module', '-e', stderrFloodSource], timeoutMs: 60_000 });
+  t.after(confirmedChildStopper(driver.child, stopNdjsonChild));
+  const expectedTotal = 30 * Buffer.byteLength('诊断'.repeat(1000)) + Buffer.byteLength('STDERR FLOOD FINAL MARKER 诊断\n');
+  driver.notify('flood');
+  assert.ok(await waitFor(() => driver.diagnostic().stderrBytes === expectedTotal),
+    `the byte count must reach the true total of ${expectedTotal} bytes`);
+  assert.equal(driver.diagnostic().stderrBytes, expectedTotal);
+  const tail = driver.stderrText();
+  const tailBytes = Buffer.byteLength(tail);
+  // Re-encoding the decoded tail can inflate it by at most two bytes: the
+  // 65536-byte cut may split one leading three-byte character whose remainder
+  // decodes to a single U+FFFD (3 bytes when re-encoded).
+  assert.ok(tailBytes <= 65_538, `the retained tail must stay within 64 KiB (held ${tailBytes} bytes)`);
+  // The retained raw bytes must be exactly the last 64 KiB of the stream, so
+  // the decoded tail must equal a decode of that exact slice.
+  const fullStream = Buffer.concat([
+    ...Array.from({ length: 30 }, () => Buffer.from('诊断'.repeat(1000))),
+    Buffer.from('STDERR FLOOD FINAL MARKER 诊断\n'),
+  ]);
+  assert.equal(tail, fullStream.subarray(-65_536).toString('utf8'), 'the tail must hold the raw final 64 KiB of stderr');
+  assert.ok(tail.includes('STDERR FLOOD FINAL MARKER 诊断\n'), 'the final-portion content must survive truncation');
+  // Every chunk and the marker are multiples of three bytes, so the only
+  // character boundary the 65536-byte cut can split is the leading one; at
+  // most that single character may decode to U+FFFD.
+  const replacementChars = tail.match(/\uFFFD/g) || [];
+  assert.ok(replacementChars.length <= 1, `at most the truncation-split character may be replaced (found ${replacementChars.length})`);
+});
+
 const exitSource = `
   import { createInterface } from 'node:readline';
   createInterface({ input: process.stdin }).on('line', line => {
