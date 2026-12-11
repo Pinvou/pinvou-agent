@@ -318,6 +318,13 @@
 //! signal. To change the root set, the thread still needs a stop interface
 //! first (#869); do not stack `spawn` calls — [`is_active`] tells the
 //! wiring side whether a watcher is currently armed.
+//!
+//! 2026-12 dependency sweep (#973): notify moved to 9.0.0. The failure-mode
+//! derivations above were anchored on 8.2.2; the 9.0.0 breaking changes
+//! (`paths_mut` removal, non-`Copy` `Config`, Windows `MetaEvent` removal)
+//! are unused here, the default event-kind filter was restored to the 8.x
+//! semantics this module's coarse `EventKind` admission relies on, and the
+//! no-debouncer wiring is unchanged. Re-derive on any future lockfile bump.
 
 #![allow(dead_code)] // library-first: spawn has no production caller before wiring (see the note above)
 
