@@ -156,6 +156,9 @@ function initializeClaudeBridge() {
     });
     child.stderr.on("data", (chunk) => {
       stderrBytes += chunk.length;
+      // Unlike tests/helpers/ndjson-child-driver.mjs (which keeps the LAST
+      // 64Ki), this deliberately keeps the FIRST 64Ki: the [acp-startup]
+      // probe lines arrive first and are all that finish() parses below.
       if (stderr.length < 64 * 1024) stderr += chunk.toString().slice(0, 64 * 1024 - stderr.length);
     });
     child.stdout.on("data", (chunk) => {
