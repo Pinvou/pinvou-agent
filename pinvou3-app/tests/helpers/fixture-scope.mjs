@@ -11,10 +11,17 @@ import { randomUUID } from 'node:crypto';
 export const DEFAULT_CLOSE_TIMEOUT_MS = 30_000;
 export const MAX_CLOSE_TIMEOUT_MS = 120_000;
 
+// Last-resort hang guard: one unref'd deadline per scope, armed at the first
+// registration and only force-exiting while the scope was never closed. Generous
+// enough for the slowest legitimate suite (real-browser teardown legs run well
+// under a minute); small enough to turn a silent CI hang into a loud failure.
+const REGISTRATION_BACKSTOP_MS = 600_000;
+
 // Test resources only. Download/build caches never belong to this scope.
 export class FixtureScope {
   #resources = [];
   #closing;
+  #backstop;
   register({ kind, id = randomUUID(), close, verify = async () => true, remove = async () => {}, closeTimeoutMs = DEFAULT_CLOSE_TIMEOUT_MS }) {
     if (this.#closing) throw new Error('fixture scope is already closing');
     if (typeof id !== 'string' || typeof kind !== 'string' || !/^[a-zA-Z0-9_-]{1,80}$/.test(id) || !/^[a-z][a-z0-9-]{0,40}$/.test(kind) || typeof close !== 'function'
@@ -37,7 +44,23 @@ export class FixtureScope {
       await remove();
     })();
     const release = async () => { await closeOnly(); await destroy(); };
-    this.#resources.push({ closeOnly, destroy });
+    this.#resources.push({ kind, id, closeOnly, destroy });
+    // The exit/signal deadlines below can only arm once beforeExit fires, and
+    // beforeExit cannot fire while a leaked ref'd handle (an un-destroyed
+    // server, a wedged child) keeps the event loop busy - exactly the failure
+    // shape that turns one red test into a silent, unattributable runner hang.
+    // This backstop is armed unref'd at registration time and only fires when
+    // the process is STILL alive with the scope never closed: a clean run
+    // drains, hits beforeExit, and exits long before it; a hung run degrades
+    // to a loud forced exit carrying the resource receipts instead.
+    this.#backstop ||= setTimeout(() => {
+      if (stopping || !this.#resources.length) return;
+      console.error('fixture registration backstop exceeded: the process is still alive with the scope never closed (a leaked ref\'d handle keeps the event loop busy so beforeExit cannot fire); resource receipts retained:');
+      for (const resource of this.#resources) console.error(`  - ${resource.kind} ${resource.id}`);
+      console.error('the leaking resource may also sit outside this scope; force-exiting with the reported verdict intact');
+      process.exit(process.exitCode || 1);
+    }, REGISTRATION_BACKSTOP_MS);
+    this.#backstop.unref();
     return release;
   }
   close() {
