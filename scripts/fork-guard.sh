@@ -475,7 +475,7 @@ fingerprints=(
   "APP|Bundles empty value run refuses                     |pinvou3-app/scripts/tauri/build.js|--bundles 值不包含任何 bundle 类型"
   "APP|Attached-short real bundle conflicts with none      |pinvou3-app/scripts/tauri/build.js|CLI_BUNDLE_TYPES.has(value)"
   "APP|Startup report clamps inverted turn pairs           |pinvou3-app/scripts/engine-startup-report.mjs|ready_to_turn_started_inverted"
-  "APP|Compat audit walk tracks declaration position       |pinvou3-app/scripts/audit-compat.mjs|nextIdentAtDeclStart"
+  "APP|Compat audit walk tracks declaration position       |pinvou3-app/scripts/audit-compat.mjs|identLen === 0 ? '' : identCustom ? 'custom' : 'plain'"
   "APP|Pet gate refuses a symlinked asset root            |pinvou3-app/scripts/validate-pet-assets.mjs|the pet asset root itself must not be a symlink"
   "APP|Pet gate refuses symlinked registered slots        |pinvou3-app/scripts/validate-pet-assets.mjs|const fileStat = await lstat(filePath);"
   "APP|Codex bridge patch replaces through a function      |pinvou3-app/scripts/tauri/codex-bridge.js|() => hiddenSpawn"
@@ -484,7 +484,7 @@ fingerprints=(
   # pet 门载荷/常规文件/分隔符腿、严格时间戳读取、stripped 副本 inset 扫描。
   "APP|Staging alias spellings match by realpath          |pinvou3-app/scripts/tauri/build.js|const canonicalRealPath = realpathOf(canonical);"
   "APP|Combined-short groups feed the argv scanners       |pinvou3-app/scripts/tauri/build.js|function shortGroupValue(args, index, flagChar)"
-  "APP|Space-form group bundles conflict with none        |pinvou3-app/scripts/tauri/build.js|isSpaceFormGroupBundles(argument)"
+  "APP|Space-form group bundles conflict with none        |pinvou3-app/scripts/tauri/build.js|isSpaceFormGroupBundles(argument));"
   "APP|Pet gate refuses non-regular registered slots      |pinvou3-app/scripts/validate-pet-assets.mjs|registered slot is not a regular file"
   "APP|Pet gate requires a WebP image payload chunk       |pinvou3-app/scripts/validate-pet-assets.mjs|carries no VP8/VP8L image payload"
   "APP|Pet gate normalizes the catch-leg message paths    |pinvou3-app/scripts/validate-pet-assets.mjs|is invalid or missing: \${error.message.replaceAll"
@@ -494,6 +494,26 @@ fingerprints=(
   "APP|Target short spellings feed the architecture gate |pinvou3-app/scripts/tauri/build.js|argument.startsWith(\"-t\") && argument.length > 2"
   "APP|Attached-empty group values refuse without next    |pinvou3-app/scripts/tauri/build.js|return { value: rest.slice(1), consumesNext: false };"
   "APP|Pet symlink refusals share one normalized message   |pinvou3-app/scripts/validate-pet-assets.mjs|function symlinkRefusal(filePath) {"
+  # Round-7 (2026-12-11): fresh review wave on the parent round-10 tip. The
+  # argv scanners gained the bare `--` stop, the target group arm, the
+  # zero-value `-b` verdict, and a value-aware dev scan; the pet gate gained
+  # the declared-container clamp, the non-regular scan leg, the manifest/
+  # registry lstat legs and the loader-map guard; the audit walk accepts the
+  # anonymous `@layer;` statement; the report prints the inverted cell.
+  "APP|Config scanner stops at the end-of-options mark     |pinvou3-app/scripts/tauri/build.js|if (args[index] === \"--\") break;"
+  "APP|None absorption stops at the end-of-options mark    |pinvou3-app/scripts/tauri/build.js|let endOfOptions = false;"
+  "APP|Bundles value run consumes the space-separated run  |pinvou3-app/scripts/tauri/build.js|while (cursor < args.length && !args[cursor].startsWith(\"-\"))"
+  "APP|Attached-short none absorption reads the token tail |pinvou3-app/scripts/tauri/build.js|argument.slice(2) === \"none\""
+  "APP|Config attached-short spellings reach the scanners  |pinvou3-app/scripts/tauri/build.js|args[index].startsWith(\"-c\") && args[index].length > 2"
+  "APP|Target group spellings feed the architecture gate   |pinvou3-app/scripts/tauri/build.js|shortGroupValue(args, i, \"t\")"
+  "APP|Dev detection reads the value-aware subcommand      |pinvou3-app/scripts/tauri/build.js|function tauriSubcommand(args)"
+  "APP|WebP chunk walk stays inside the declared container |pinvou3-app/scripts/validate-pet-assets.mjs|const riffEnd = 8 + buffer.readUInt32LE(4);"
+  "APP|Pet scan flags non-regular entries like symlinks    |pinvou3-app/scripts/validate-pet-assets.mjs|non-regular entry is not allowed in the pet asset tree"
+  "APP|Pet manifest read refuses a symlinked manifest      |pinvou3-app/scripts/validate-pet-assets.mjs|const manifestStat = await lstat(manifestPath);"
+  "APP|Registry loader map absence reports formatted       |pinvou3-app/scripts/validate-pet-assets.mjs|registry must export a PET_LOADERS loader map"
+  "APP|Release placeholder guard covers null elements      |pinvou3-app/scripts/validate-pet-assets.mjs|const isObject = pet !== null"
+  "APP|Audit accepts the anonymous layer statement         |pinvou3-app/scripts/audit-compat.mjs|return code === BYTE_OPEN_BRACE || code === BYTE_SEMICOLON;"
+  "APP|Report prints the inverted suffix only when counted |pinvou3-app/scripts/engine-startup-report.mjs|, inverted="
 )
 
 for fp in "${fingerprints[@]}"; do
