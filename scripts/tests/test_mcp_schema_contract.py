@@ -181,7 +181,10 @@ SMOKE = ROOT / "scripts" / "mcp-server-contract-smoke.py"
 # serde_json 1.0.157 into the fork's own Cargo.lock, clearing
 # RUSTSEC-2026-0649/-0650/-0659) and #207 (Windows owned-credentials dir
 # open retry in xai_credentials.rs); no tool-schema face moves.
-_PINNED_CODEWHALE_GITLINK = "285d1d99bd53aef09315a6c61b8ec934607bad30"
+# 2026-12-11b: 8f6cdac70 consumes CodeWhale #206 (Windows credentials dir
+# DACL retry with a verified-owner check in xai_credentials.rs); no
+# tool-schema face moves.
+_PINNED_CODEWHALE_GITLINK = "8f6cdac70f52ca1f918f311bc4996dd05cdc8f93"
 PPTX_SERVER = ROOT / "pinvou3-app" / "resources" / "mcp-servers" / "pptx" / "server.py"
 
 
