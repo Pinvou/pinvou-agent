@@ -84,6 +84,7 @@ fn native_forwarder_persists_only_current_recovery_and_settles_terminal_once() {
                     store,
                     Pinvou3Bridge::test_fixture(None),
                     workspace,
+                    None,
                     session_id.clone(),
                     turn_events,
                     None,

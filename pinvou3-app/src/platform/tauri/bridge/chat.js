@@ -74,7 +74,17 @@ function setComposerDraft(value) { return pinvouSharedtauriChat().setComposerDra
       const current = String(state.composerDraft || "");
       setComposerDraft(current ? current + "\n" + value : value);
       state.draftEpoch = (state.draftEpoch || 0) + 1;
-      notify();
+      // Round-34 review (steer containment, M1 family): the draft is already
+      // written when this fires — a subscriber exception must not escape the
+      // recovery/settlement caller. The steer failure callback would reject
+      // the handle whose contract is never to reject, and the sendMessage
+      // restore leg would double-restore through its own catch. Render
+      // converges on the next notify.
+      try {
+        notify();
+      } catch {
+        /* restored draft renders on the next notify */
+      }
       return true;
     }
     const buffer = sessionStates[sid];
@@ -493,6 +503,20 @@ function rebuiltQueuedMetaPayload(item, userText) { return pinvouSharedtauriChat
   // 本轮跑完(或被停止)后,若该 session 不忙且有排队消息 → 严格按 FIFO
   // 只发送队首一条。剩余消息留给后续 turn 的 done 继续逐条触发，避免把用户
   // 连续输入的多个独立任务合并成一个模型请求。
+  // Round-33 review M1 (family): the shared containment for every
+  // accepted-lane re-drain caller — the entry arm parks the head before
+  // rethrowing a subscriber exception, and that rethrow must not escape an
+  // accepted enqueue/mutation/settlement (the caller would misreport the
+  // accepted state as failed while the queued copy still dispatches on a
+  // later trigger). The parked head waits for the next flush trigger.
+  function flushQueuedContainingThrow(sid) {
+    try {
+      flushQueued(sid);
+    } catch {
+      /* head parked by the entry arm; next trigger re-drives */
+    }
+  }
+
   function flushQueued(sid) {
     // Interrupt in flight: queued messages yield — the interrupt message goes
     // first (otherwise flush would reserve the turn and the interrupt itself
@@ -517,7 +541,18 @@ function rebuiltQueuedMetaPayload(item, userText) { return pinvouSharedtauriChat
     const displayText = item.displayText == null
       ? formatAttachmentDisplayText(item.text, attachments)
       : item.displayText;
-    notify();
+    // Entry-arm throw safety (symmetric with the web lane's round-32 fix;
+    // review JensenChen28 2026-11-28 P2): notify() deliberately rethrows
+    // subscriber exceptions, and with the head already shifted a throw here
+    // would escape flushQueued with the item unreferenced — never
+    // dispatched, never re-queued, silently lost. Park it back at the FIFO
+    // head and rethrow; the next flush trigger re-runs from a full queue.
+    try {
+      notify();
+    } catch (error) {
+      q.unshift(item);
+      throw error;
+    }
     doSendFor(sid, item.payloadText == null ? item.text : item.payloadText, displayText, attachments, item.meta || null, !!item.restrictTools, true)
       .catch(function () {
         const retryQueue = sid === state.activeSessionId
@@ -632,11 +667,28 @@ function rebuiltQueuedMetaPayload(item, userText) { return pinvouSharedtauriChat
       const steerFailedKey = steerTimedOut
         ? (steerFailureNoticeRestored ? "steerFailedTimedOut" : "steerFailedQueuedTimedOut")
         : (steerFailureNoticeRestored ? "steerFailed" : "steerFailedQueued");
+      // Round-34 review (steer containment, M1 family): the notice is the
+      // failure verdict — addSystemItem notifies after adding the item, and
+      // that exception must not escape the settlement callback either. The
+      // item itself already landed; render converges on the next notify.
       runSyncOnSession(sid, function () {
-        addSystemItem("⚠️ " + bt(steerFailedKey));
+        try {
+          addSystemItem("⚠️ " + bt(steerFailedKey));
+        } catch {
+          /* notice item already added; renders on the next notify */
+        }
       });
     }
-    notify();
+    // Round-34 review (steer containment, M1 family): this handler IS the
+    // settlement rejection path — a subscriber exception here escapes before
+    // the {ok:false} verdict and rejects the handle whose documented contract
+    // is never to reject (it doubles as the zap gate), skipping the
+    // compensating drain below. Render refresh happens on the next notify.
+    try {
+      notify();
+    } catch {
+      /* failure render happens on the next notify */
+    }
     // The turn may have ended inside the 25s wait window: its chat:done flush
     // was yielded by the then-steered queue head (flushQueued's q[0].steered
     // check) and nothing will retrigger after the chip is degraded/removed —
@@ -644,7 +696,13 @@ function rebuiltQueuedMetaPayload(item, userText) { return pinvouSharedtauriChat
     // review round). Suppressed on the timeout verdict (round-26 asto m3):
     // the degraded chip would auto-send with delivery unproven; the late
     // withdrawal/event reconciliation settles it once the truth is known.
-    if (!steerTimedOut && !isBusyFor(sid)) flushQueued(sid);
+    if (!steerTimedOut && !isBusyFor(sid)) {
+      // Round-33 review M1 (family): the entry arm parks the head before
+      // rethrowing a subscriber exception; that rethrow must not escape the
+      // failure handler — the steer settlement handle must never reject and
+      // the failure notice above must stay the only verdict. The head waits
+      flushQueuedContainingThrow(sid);
+    }
   }
 
   // Return protocol (issue #406 — ChatView clears the composer before the
@@ -806,7 +864,15 @@ function restoreUiTurnState(consumed) { return pinvouSharedtauriChatN31666().res
       state.attachments = state.attachments.filter(function (attachment) {
         return !readyAttachments.includes(attachment);
       });
-      notify();
+      // Round-33 review M1: the chip is already queued — a subscriber
+      // exception here must not reject an accepted send (the caller's catch
+      // would restore the very text that just queued, and a re-send would
+      // duplicate the turn). Render refresh happens on the next notify.
+      try {
+        notify();
+      } catch {
+        /* queued chip renders on the next notify */
+      }
     }
 
     // Mid-turn inject (steer): sending text while busy → the chip enters the
@@ -865,7 +931,17 @@ function restoreUiTurnState(consumed) { return pinvouSharedtauriChatN31666().res
           cancelled: false,
         });
         state.queued.push(queuedItem);
-        notify();
+        // Round-34 review (steer containment, M1 family): the steered chip is
+        // retained and the settlement handle registers right below — a
+        // subscriber exception here must not reject the accepted send while
+        // the unregistered chip stays parked (flushQueued skips steered
+        // chips, so nothing would ever deliver it, and the zap gate has no
+        // handle to await). Render refresh happens on the next notify.
+        try {
+          notify();
+        } catch {
+          /* steered chip renders on the next notify */
+        }
         // Backfill/failure recovery are extracted into module-level functions
         // (explicit parameters), also keeping sendMessage's cognitive
         // complexity under the lint threshold. The settlement handle doubles
@@ -904,7 +980,12 @@ function restoreUiTurnState(consumed) { return pinvouSharedtauriChatN31666().res
     if (state.queued.length > 0) {
       const queuedPreparation = consumeUiTurnState();
       queuePrepared(queuedPreparation);
-      flushQueued(sid);
+      // Round-33 review M1: the send is ACCEPTED here (the text is queued).
+      // The drain's entry arm parks the head before rethrowing a subscriber
+      // exception; that rethrow must not reject an accepted send — the
+      // caller's catch would restore the very text that just queued, and the
+      // queued copy still dispatches on a later trigger, duplicating the
+      flushQueuedContainingThrow(sid);
       settleAcceptedVoiceSubmission(meta, sid);
       return true;
     }
@@ -925,7 +1006,12 @@ function restoreUiTurnState(consumed) { return pinvouSharedtauriChatN31666().res
     if (isBusyFor(sid) || state.queued.length > 0) {
       const racedQueuePreparation = consumeUiTurnState();
       queuePrepared(racedQueuePreparation);
-      if (!isBusyFor(sid)) flushQueued(sid);
+      // Round-33 review M1 (family): accepted-lane containment — a drain
+      // throw (the entry arm parks the head first) must not reject an
+      // already-queued send; the head waits for the next flush trigger.
+      if (!isBusyFor(sid)) {
+        flushQueuedContainingThrow(sid);
+      }
       settleAcceptedVoiceSubmission(meta, sid);
       return true;
     }
@@ -1210,7 +1296,12 @@ function prefillComposer(text, append) { return pinvouSharedtauriChat().prefillC
       return true;
     } finally {
       delete queueMutationInFlight[sid];
-      if (!isBusyFor(sid)) flushQueued(sid);
+      // Round-33 review M1 (family): a drain throw here would replace the
+      // mutation's true result with a rejection; the entry arm parks the
+      // head, which waits for the next trigger.
+      if (!isBusyFor(sid)) {
+        flushQueuedContainingThrow(sid);
+      }
     }
   }
 
@@ -1423,7 +1514,12 @@ function persistPinvouReviews() { return pinvouSharedtauriChat().persistPinvouRe
       item.steered = false;
       item.steerId = null;
       notify();
-      if (!isBusyFor(sid)) flushQueued(sid);
+      // Round-33 review M1 (family): contain the drain throw — this is the
+      // tail of a detached withdrawal completion, so an escape would become
+      // an unhandled rejection; the parked head waits for the next trigger.
+      if (!isBusyFor(sid)) {
+        flushQueuedContainingThrow(sid);
+      }
     });
   });
   function clearSteerSettleWatchdog(sid, steerId) {
@@ -1793,7 +1889,12 @@ function persistPinvouReviews() { return pinvouSharedtauriChat().persistPinvouRe
       // onSteerFailure does (round-20 M1: the restored branch also spliced
       // the steered queue head, and its chat:done flush was consumed by the
       // steer).
-      if (!isBusyFor(sid)) flushQueued(sid);
+      // Round-33 review M1 (family): contain the compensation drain's
+      // entry-arm rethrow so the trailing notify below still runs — the
+      // chip state changed above and the render must converge.
+      if (!isBusyFor(sid)) {
+        flushQueuedContainingThrow(sid);
+      }
     }
     notify();
   }
@@ -2306,7 +2407,12 @@ function persistPinvouReviews() { return pinvouSharedtauriChat().persistPinvouRe
       // asynchronously and its outcome is unknown now — if the retry also
       // fails, flush's internal catch silently re-queues the chip, and a
       // conditional notice would leave the user with zero feedback.
-      if (!isBusyFor(sid)) flushQueued(sid);
+      // Round-33 review M1 (family): contain the drain throw so the
+      // documented boolean contract holds; the parked head waits for the
+      // next trigger.
+      if (!isBusyFor(sid)) {
+        flushQueuedContainingThrow(sid);
+      }
       return false;
     }
   }

@@ -40,6 +40,9 @@ function pinvouSharedtauriInteraction() {
     const bumpModeStateEpoch = context.bumpModeStateEpoch;
     const applyAuthoritativeModeState = context.applyAuthoritativeModeState;
     const currentDraftModeState = context.currentDraftModeState;
+    // sessions 车道的审批重放原语（评审 item 4；bridge.js 注入，测试 harness
+    // 可缺席）：decideApproval 失败对账复用切会话路径的同一实现。
+    const replayPendingApprovals = context.replayPendingApprovals;
 
   // ── Super permission ─────────────────────────────────────────────
 async function refreshSuperPerm() { return pinvouSharedtauriInteraction().refreshSuperPerm(); }
@@ -81,16 +84,28 @@ async function toggleSuperPerm() { return pinvouSharedtauriInteraction().toggleS
       if ((modeStateEpochs[sid] || 0) !== epoch) return;
       if (state.activeSessionId !== sid) {
         runSyncOnSession(sid, function () {
-          state.modeState = { mode: ms.mode || "yolo", multiAgent: !!ms.multi_agent };
+          state.modeState = {
+            // tri-mode: the targeted-write branch's fallback uses the same worst-direction-safe
+            // auto as the active branch, no longer falling back to the widest yolo (round-9, aligned with the sibling branch).
+            mode: ms.mode || "auto",
+            multiAgent: !!ms.multi_agent,
+            askOnGuardrail: ms.ask_on_guardrail == null ? true : !!ms.ask_on_guardrail,
+          };
         });
         return;
       }
-      state.modeState = { mode: ms.mode || "yolo", multiAgent: !!ms.multi_agent };
+      state.modeState = {
+        // tri-mode: the default fallback matches the backend's resolved default (unbound
+        // plain → auto), no longer displaying the widest yolo (round-2 M family: a read-failure fallback is the worst-direction lie).
+        mode: ms.mode || "auto",
+        multiAgent: !!ms.multi_agent,
+        askOnGuardrail: ms.ask_on_guardrail == null ? true : !!ms.ask_on_guardrail,
+      };
     } catch {
       // get 失败同样不得用默认值覆盖已发生的权威改写。
       if ((modeStateEpochs[sid] || 0) !== epoch) return;
       if (state.activeSessionId !== sid) return;
-      state.modeState = { mode: "yolo", multiAgent: false };
+      state.modeState = { mode: "auto", multiAgent: false, askOnGuardrail: true };
     }
   }
 
@@ -100,12 +115,29 @@ async function toggleSuperPerm() { return pinvouSharedtauriInteraction().toggleS
   // already-materialized session writes only that session's own record
   // (set_plan_mode_next and other per-session commands no longer leak into
   // globals in the backend).
+  // Draft-defaults writes get an epoch like the session reads: a
+  // get_mode_defaults issued BEFORE an in-flight setDraftMode (or
+  // setMultiAgentMode's draft branch) must not land after it and overwrite
+  // the just-written default with the pre-switch value — same staleness
+  // class the syncModeState epoch guards cover, on the draft surface
+  // (round-8 L7-2; the body's disclosure named only setDraftMode).
+  let modeDefaultsEpoch = 0;
+  // Write receipts that have fully LANDED (response processed: booked,
+  // reconciled, or superseded). A reconcile read issued while a write is
+  // still pending must not book: that pending write may commit after the
+  // read's backend snapshot, and its receipt landing inside the read's
+  // window proves the commit postdates the read (JensenChen28 13:24Z P2).
+  let modeDefaultsReceiptsLanded = 0;
+  // Reconcile-read issue sequence: orders reconciliation reads among
+  // themselves independently from the write-ownership epoch (13:24Z P2).
+  let modeDefaultsReconcileSeq = 0;
   async function refreshModeDefaults() {
+    const epochAtRead = ++modeDefaultsEpoch;
     try {
       const defaults = await invoke("get_mode_defaults");
-      if (defaults) state.modeDefaults = defaults;
+      if (defaults && epochAtRead === modeDefaultsEpoch) state.modeDefaults = defaults;
     } catch { /* 读取失败保留旧值/缺省，不打扰交互 */ }
-    if (!state.activeSessionId) {
+    if (!state.activeSessionId && epochAtRead === modeDefaultsEpoch) {
       state.modeState = currentDraftModeState();
       notify();
     }
@@ -120,21 +152,118 @@ function setModeLane(lane) { return pinvouSharedtauriInteraction().setModeLane(l
   // materialization (the backend resolves only the code lane default for bound
   // sessions, never the work one).
   async function setDraftMode(target) {
+    // Any draft-default WRITE invalidates in-flight defaults reads (round-8
+    // L7-2 staleness discipline).
+    modeDefaultsEpoch += 1;
+    // The write's own response obeys the same discipline as the sibling read
+    // path above: capture the epoch after the invalidating bump and verify
+    // before applying — a defaults read issued after this write bumped the
+    // epoch again, and this stale response must not overwrite the fresher
+    // value that read lands (round-9).
+    const epochAtWrite = modeDefaultsEpoch;
     const boundDraft = !!state.draftWorkspacePath;
     // Bound drafts always write the code lane; unbound drafts follow the
     // current lane (two lanes, work/code; design was merged into work, #428).
     const lane = boundDraft || state.modeLane === "code" ? "code" : "work";
     try {
       const defaults = await invoke("set_mode_default", { lane, mode: target });
-      if (defaults) state.modeDefaults = defaults;
-      if (boundDraft) state.pendingDraftMode = target;
-      if (!state.activeSessionId) {
-        state.modeState = {
-          mode: target,
-          multiAgent: !!(state.modeState && state.modeState.multiAgent),
-        };
+      // The whole post-await body obeys the epoch, not just the defaults
+      // write (round-10 review): an out-of-order earlier write's response
+      // must not re-pin pendingDraftMode or flip the draft display back to
+      // its target after a fresher write already landed.
+      if (epochAtWrite === modeDefaultsEpoch) {
+        if (defaults) state.modeDefaults = defaults;
+        if (boundDraft) state.pendingDraftMode = target;
+        if (!state.activeSessionId) {
+          state.modeState = {
+            mode: target,
+            multiAgent: !!(state.modeState && state.modeState.multiAgent),
+          };
+        }
+        modeDefaultsReceiptsLanded += 1;
+      } else {
+        // THIS write committed while a newer click was still outstanding —
+        // the newer click bumped the epoch before this response landed, and
+        // if that newer request then FAILED, its reconcile re-read below ran
+        // BEFORE this commit and booked a value NEITHER request committed
+        // while storage holds THIS target: dropping the stale receipt
+        // entirely left the stored default and the selector apart until some
+        // unrelated refresh (zhuowp 04:06Z P2, second finding). Reconcile the
+        // same way the failure path does — an epoch-guarded authoritative
+        // re-read. The read is issued after this commit, so it observes it
+        // unless an even newer write already re-committed (whose own outcome
+        // reconciles again); a failed re-read keeps the current mirror.
+        // Bump at issue (the refreshModeDefaults discipline): a reconcile read
+        // invalidates any earlier in-flight reconcile read, so a delayed older
+        // snapshot cannot land after a newer accepted read and revert the
+        // mirror behind the storage (JensenChen28 11:51Z P2, reversed
+        // reread-response order).
+        modeDefaultsReceiptsLanded += 1;
+        // Read sequencing runs on its OWN counter (JensenChen28 13:24Z P2):
+        // bumping the write-ownership epoch from a read made an older failed
+        // write's reconciliation discard a newer write's valid success
+        // receipt (its epochAtWrite no longer matched, forcing an extra GET
+        // whose failure would leave the mirror at a value NEITHER write
+        // committed). A later-issued reconcile read still invalidates an
+        // earlier in-flight one (11:51Z P2, reversed reread responses), and
+        // the receipts-landed capture drops this read if any pending write's
+        // receipt lands inside the read window (its commit then postdates
+        // this read's backend snapshot).
+        const reconcileSeqAtRead = ++modeDefaultsReconcileSeq;
+        const epochAtReconcile = modeDefaultsEpoch;
+        const receiptsAtRead = modeDefaultsReceiptsLanded;
+        try {
+          const defaults = await invoke("get_mode_defaults");
+          if (defaults && reconcileSeqAtRead === modeDefaultsReconcileSeq &&
+              epochAtReconcile === modeDefaultsEpoch &&
+              receiptsAtRead === modeDefaultsReceiptsLanded) {
+            state.modeDefaults = defaults;
+            if (!state.activeSessionId) state.modeState = currentDraftModeState();
+          }
+        } catch { /* keep the current mirror; a later refresh reconciles */ }
       }
-    } catch (e) { addSystemItem(bt("switchModeFailed") + e); }
+    } catch (e) {
+      addSystemItem(bt("switchModeFailed") + e);
+      modeDefaultsReceiptsLanded += 1;
+      // Reconcile the committed result (review item 2): a second draft click
+      // bumps modeDefaultsEpoch BEFORE its own outcome is known, so an
+      // earlier request that DID commit has its success response dropped by
+      // the stale-epoch check above. If the newer request then fails, the
+      // selector would keep showing a value NEITHER request committed while
+      // storage holds the first target. Epoch-guarded authoritative re-read,
+      // the same discipline setAskOnGuardrail's P3 reconcile and
+      // refreshModeDefaults already use: capture before the read is issued,
+      // verify after it returns — an update landing inside the window wins,
+      // and a failed re-read keeps the current mirror (the notice above
+      // already covers the failure).
+      // Bump at issue (the refreshModeDefaults discipline): a reconcile read
+        // invalidates any earlier in-flight reconcile read, so a delayed older
+        // snapshot cannot land after a newer accepted read and revert the
+        // mirror behind the storage (JensenChen28 11:51Z P2, reversed
+        // reread-response order).
+        modeDefaultsReceiptsLanded += 1;
+      // Read sequencing runs on its OWN counter (JensenChen28 13:24Z P2):
+      // bumping the write-ownership epoch from a read made an older failed
+      // write's reconciliation discard a newer write's valid success
+      // receipt (its epochAtWrite no longer matched, forcing an extra GET
+      // whose failure would leave the mirror at a value NEITHER write
+      // committed). A later-issued reconcile read still invalidates an
+      // earlier in-flight one (11:51Z P2, reversed reread responses), and
+      // the receipts-landed capture drops this read if any pending write's
+      // receipt lands inside the read window.
+      const reconcileSeqAtRead = ++modeDefaultsReconcileSeq;
+      const epochAtReconcile = modeDefaultsEpoch;
+      const receiptsAtRead = modeDefaultsReceiptsLanded;
+      try {
+        const defaults = await invoke("get_mode_defaults");
+        if (defaults && reconcileSeqAtRead === modeDefaultsReconcileSeq &&
+            epochAtReconcile === modeDefaultsEpoch &&
+            receiptsAtRead === modeDefaultsReceiptsLanded) {
+          state.modeDefaults = defaults;
+          if (!state.activeSessionId) state.modeState = currentDraftModeState();
+        }
+      } catch { /* keep the current mirror; the notice above covers the failure */ }
+    }
     notify();
   }
 
@@ -263,7 +392,8 @@ function isActionablePlanCard(sid, itemId, planId) { return pinvouSharedtauriInt
     notify();
   }
   // discardPlan / exitPlanToYolo payload 统一在 shared/bridge-shared-helpers.js
-  // （web 车道同段逐字一致）；lane 只保留转发壳。
+  // （web 车道同段逐字一致）；lane 只保留转发壳。回执收敛/派发序栅栏/结算
+  // 受理门在共享实现内（tri-mode settlement machinery, review P2）。
   async function discardPlan(itemId, planId) { return pinvouSharedtauriInteraction().discardPlan(itemId, planId); }
   async function exitPlanToYolo(targetSessionId) { return pinvouSharedtauriInteraction().exitPlanToYolo(targetSessionId); }
   // 灯泡 toggle：plan ↔ yolo
@@ -287,8 +417,10 @@ async function setPlanModeNext() { return pinvouSharedtauriInteraction().setPlan
         // 后端返回为准。
         state.pendingDraftMultiAgent = !!enabled;
         state.modeState = {
-          mode: (state.modeState && state.modeState.mode) || "yolo",
+          // tri-mode: the default fallback uses the same worst-direction-safe auto as the active branch (round-9).
+          mode: (state.modeState && state.modeState.mode) || "auto",
           multiAgent: !!enabled,
+          askOnGuardrail: (state.modeState && state.modeState.askOnGuardrail) !== false,
         };
         // 草稿分支会从 try 内提前返回，走不到函数末尾的 notify()。
         // 必须在这里主动发布快照，否则拨杆只能等下一次无关状态事件才刷新。
@@ -304,8 +436,10 @@ async function setPlanModeNext() { return pinvouSharedtauriInteraction().setPlan
       // 丢弃，权威值由下方 set_multi_agent_mode 返回后写回（审计意见）。
       bumpModeStateEpoch(sid);
       state.modeState = {
-        mode: (state.modeState && state.modeState.mode) || "yolo",
+        // tri-mode: the default fallback uses the same worst-direction-safe auto as the active branch (round-9).
+        mode: (state.modeState && state.modeState.mode) || "auto",
         multiAgent: !!enabled,
+        askOnGuardrail: (state.modeState && state.modeState.askOnGuardrail) !== false,
       };
       notify();
       try {
@@ -316,8 +450,10 @@ async function setPlanModeNext() { return pinvouSharedtauriInteraction().setPlan
         // 全局 modeState 会把回滚砸进别的会话、报错落错聊天（复核 P1）。
         runOnSession(sid, function () {
           state.modeState = {
-            mode: (state.modeState && state.modeState.mode) || "yolo",
+            // tri-mode: the rollback fallback likewise takes the worst-direction-safe auto (round-9).
+            mode: (state.modeState && state.modeState.mode) || "auto",
             multiAgent: previousMultiAgent,
+            askOnGuardrail: (state.modeState && state.modeState.askOnGuardrail) !== false,
           };
           addSystemItem(bt("switchModeFailed") + invokeError);
         });
@@ -343,8 +479,51 @@ async function planStuckReplan(itemId) { return pinvouSharedtauriInteraction().p
       ? targetSessionId
       : state.activeSessionId;
     if (!sid) return;
-    patchItemById(itemId, { resolved: true }); notify();
-    await exitPlanToYolo(sid);
+    // In-flight re-entry guard + mark handled only after the submit (same discipline as planStuckGoAuto
+    // below, review P2 shape): the wait window spans one backend round trip; without a synchronous latch a
+    // second click dispatches a duplicate mode switch / duplicate follow-up turn. The old shape set resolved:true
+    // before the await — a rejected exitPlanToYolo left the card action-stripped and the exception unhandled (an
+    // unhandled onClick rejection); failure now restores clickability and surfaces a targeted notice.
+    let stuck = null;
+    runSyncOnSession(sid, function () {
+      // The type must match the producer verbatim (chat-events drops the card as "plan_stuck"; the
+      // web lane consumes the same string): a "planStuck" spelling drift here once left the latch
+      // permanently dead on production data with double-click double-dispatch while tests seeded the
+      // fake shape and stayed green. tests/interaction_write_routing's latch-producer type pin locks this contract.
+      stuck = state.chatItems.find(function (candidate) {
+        return candidate && candidate.type === "plan_stuck" && candidate.id === itemId;
+      }) || null;
+    });
+    if (stuck && (stuck.submitting || stuck.resolved)) return;
+    patchItemByIdFor(sid, itemId, { submitting: true }); notify();
+    const switchAttempt = pinvouSharedtauriInteraction().beginModeSwitchAttempt();
+    let preSwitchMode = null;
+    runSyncOnSession(sid, function () { preSwitchMode = state.modeState && state.modeState.mode; });
+    try {
+      // Direct invoke (the planStuckGoAuto pattern): the shared exitPlanToYolo
+      // wrapper swallows failures internally (exitPlanFailed system item),
+      // so a rejected switch is undetectable through it — commit-marking
+      // needs the rejection to keep the card actionable.
+      const outcome = await invoke("exit_plan_to_yolo", { sessionId: sid });
+      // Settlement acceptance BEFORE projection/notice/card completion
+      // (review P2): a stale success must neither write its old state back
+      // nor commit this card nor queue the follow-up turn — a newer switch
+      // already owns the session's posture; the card stays un-resolved.
+      if (!pinvouSharedtauriInteraction().settleModeSwitchSuccess(sid, switchAttempt)) {
+        patchItemByIdFor(sid, itemId, { submitting: false }); notify();
+        return;
+      }
+      const st = outcome && outcome.state ? outcome.state : outcome;
+      applyAuthoritativeModeState(sid, st);
+      if (outcome && outcome.persist_error) {
+        addSystemItemFor(sid, bt("modePersistFailed") + outcome.persist_error);
+      }
+    } catch (e) {
+      patchItemByIdFor(sid, itemId, { submitting: false });
+      await pinvouSharedtauriInteraction().handleModeSwitchFailure(sid, e, bt("exitPlanFailed"), switchAttempt, preSwitchMode, "yolo"); notify();
+      return;
+    }
+    patchItemByIdFor(sid, itemId, { resolved: true, submitting: false }); notify();
     // 补充指令必须发往触发会话：await exitPlanToYolo 期间用户可能已切走，
     // 直接 sendMessage 会把"继续执行"发到切换后的会话（审计遗漏补修）。
     // sendMessageToSession 校验失败（会话已删/对账中）会 throw，必须接住并
@@ -352,6 +531,234 @@ async function planStuckReplan(itemId) { return pinvouSharedtauriInteraction().p
     try {
       await sendMessageToSession(sid, bt("planStuckGoPrompt"));
     } catch (e) { addSystemItemFor(sid, bt("planContinueFailed") + e); notify(); }
+  }
+  // The plan-stuck card's continue-in-Auto (tri-mode): the same follow-up instruction as planStuckGo,
+  // but the switch target is Auto (per-action approval) instead of Yolo — the UI layer's one-time
+  // confirmation gate only applies to yolo, Auto passes no gate. The sid capture / targeted write-back follow the same contract as planStuckGo.
+  async function planStuckGoAuto(itemId, targetSessionId) {
+    const sid = typeof targetSessionId === 'string' && targetSessionId
+      ? targetSessionId
+      : state.activeSessionId;
+    if (!sid) return;
+    // In-flight re-entry guard (the decideApproval/setMultiAgentMode pattern): the wait window of
+    // "mark handled only after the switch commits" (reviewer P2) spans one hot-sync round trip;
+    // without a synchronous latch a second click dispatches a duplicate set_session_mode and a
+    // duplicate queued follow-up turn. The catch keeps the card actionable and surfaces the error.
+    let stuck = null;
+    runSyncOnSession(sid, function () {
+      stuck = state.chatItems.find(function (candidate) {
+        return candidate && candidate.type === "plan_stuck" && candidate.id === itemId;
+      }) || null;
+    });
+    if (stuck && (stuck.submitting || stuck.resolved)) return;
+    patchItemByIdFor(sid, itemId, { submitting: true }); notify();
+    const switchAttempt = pinvouSharedtauriInteraction().beginModeSwitchAttempt();
+    let preSwitchMode = null;
+    runSyncOnSession(sid, function () { preSwitchMode = state.modeState && state.modeState.mode; });
+    try {
+      const outcome = await invoke("set_session_mode", { sessionId: sid, mode: "auto" });
+      // Settlement acceptance BEFORE projection/notice/card completion
+      // (review P2): a stale success must neither write its old state back
+      // nor commit this card nor queue the follow-up turn; the card stays
+      // un-resolved and the follow-up send is skipped below.
+      if (!pinvouSharedtauriInteraction().settleModeSwitchSuccess(sid, switchAttempt)) {
+        patchItemByIdFor(sid, itemId, { submitting: false }); notify();
+        return;
+      }
+      const st = outcome && outcome.state ? outcome.state : outcome;
+      applyAuthoritativeModeState(sid, st);
+      if (outcome && outcome.persist_error) {
+        // Durability note (review round-r8 P2): the switch IS effective
+        // (the broadcast converged every surface); what failed is the
+        // sidecar persist, so the follow-up turn still runs under the new
+        // mode while a reopen would restore the previous one.
+        addSystemItemFor(sid, bt("modePersistFailed") + outcome.persist_error);
+      }
+      if (outcome && outcome.ask_error) {
+        addSystemItemFor(sid, bt("modeAskPersistFailed") + outcome.ask_error);
+      }
+      patchItemByIdFor(sid, itemId, { resolved: true, submitting: false }); notify();
+    } catch (e) {
+      patchItemByIdFor(sid, itemId, { submitting: false });
+      await pinvouSharedtauriInteraction().handleModeSwitchFailure(sid, e, bt("switchModeFailed"), switchAttempt, preSwitchMode, "auto"); notify(); return;
+    }
+    try { await sendMessageToSession(sid, bt("planStuckGoPrompt")); }
+    catch (e) { addSystemItemFor(sid, bt("planContinueFailed") + e); notify(); }
+  }
+
+  // ── tri-mode unified mode switch / per-session ask-on-guardrail / approval-card decision ──────────
+  // The sid capture follows the exitPlanToYolo contract: callers may pin the target session
+  // explicitly; a no-arg call reads live-active. Authoritative write-backs all go through applyAuthoritativeModeState (the shared epoch table).
+  async function setSessionMode(targetSessionId, mode, askOnGuardrail) {
+    const sid = typeof targetSessionId === 'string' && targetSessionId
+      ? targetSessionId
+      : state.activeSessionId;
+    if (!sid) return;
+    const switchAttempt = pinvouSharedtauriInteraction().beginModeSwitchAttempt();
+    let preSwitchMode = null;
+    runSyncOnSession(sid, function () { preSwitchMode = state.modeState && state.modeState.mode; });
+    try {
+      const args = { sessionId: sid, mode };
+      // Optional parameter: carried only when passed explicitly (undefined never hits the wire, keeping the protocol fingerprint minimal).
+      if (askOnGuardrail === true || askOnGuardrail === false) args.askOnGuardrail = askOnGuardrail;
+      // The switch outcome folds the durability signal (review round-r8 P2):
+      // `state` is the authoritative post-switch mode; `persist_error` means
+      // the mode is EFFECTIVE but not persisted — an "unsaved" note, not a
+      // failure (the chip stays on the new mode; a reopen restores the old).
+      const outcome = await invoke("set_session_mode", args);
+      // Settlement acceptance BEFORE any projection or notice (review P2):
+      // a stale success — a newer switch already settled — must not write
+      // its old state back or emit its durability/ask notes.
+      if (!pinvouSharedtauriInteraction().settleModeSwitchSuccess(sid, switchAttempt)) { notify(); return; }
+      const st = outcome && outcome.state ? outcome.state : outcome;
+      applyAuthoritativeModeState(sid, st);
+      if (outcome && outcome.persist_error) {
+        addSystemItemFor(sid, bt("modePersistFailed") + outcome.persist_error);
+      }
+      // The ask half rides the outcome (review P2, receipt-equals-effective):
+      // an ask-write failure used to turn the whole command into Err after
+      // the broadcast — the UI said "failed" while the mode was effective
+      // and every chip had converged. It is an unsaved-setting note.
+      if (outcome && outcome.ask_error) {
+        addSystemItemFor(sid, bt("modeAskPersistFailed") + outcome.ask_error);
+      }
+    } catch (e) { await pinvouSharedtauriInteraction().handleModeSwitchFailure(sid, e, bt("switchModeFailed"), switchAttempt, preSwitchMode, mode); }
+    notify();
+  }
+  // Per-session "ask on guardrail hit" toggle: optimistic flip (the backend hot-syncs the engine's
+  // safety posture, which can take a while); on failure, roll back and notify on the triggering
+  // session (the setMultiAgentMode optimistic pattern). The optimistic write goes through
+  // runSyncOnSession(sid): an explicit sid parameter is also valid (not just live-active) — a bare
+  // global write would land the flip on the new session's face in the one-beat-lagging switch window (round-13 review).
+  async function setAskOnGuardrail(targetSessionId, enabled) {
+    const sid = typeof targetSessionId === 'string' && targetSessionId
+      ? targetSessionId
+      : state.activeSessionId;
+    if (!sid) return;
+    let previousAsk = true;
+    runSyncOnSession(sid, function () {
+      previousAsk = (state.modeState && state.modeState.askOnGuardrail) !== false;
+      bumpModeStateEpoch(sid);
+      state.modeState = {
+        mode: (state.modeState && state.modeState.mode) || "auto",
+        multiAgent: !!(state.modeState && state.modeState.multiAgent),
+        askOnGuardrail: !!enabled,
+      };
+    });
+    notify();
+    try {
+      const st = await invoke("set_ask_on_guardrail", { sessionId: sid, enabled: !!enabled });
+      applyAuthoritativeModeState(sid, st);
+    } catch (e) {
+      runOnSession(sid, function () {
+        state.modeState = {
+          mode: (state.modeState && state.modeState.mode) || "auto",
+          multiAgent: !!(state.modeState && state.modeState.multiAgent),
+          askOnGuardrail: previousAsk,
+        };
+        addSystemItem(bt("switchModeFailed") + e);
+      });
+      // Reconcile from the persisted source of truth (reviewer P3): two
+      // opposite toggles that BOTH fail would each restore their captured
+      // optimistic value, leaving the chip showing enabled while the durable
+      // setting is disabled. The authoritative re-read converges the chip to
+      // what the backend actually kept; a re-read failure must not mask the
+      // original error, so the rollback value above stays the fallback.
+      // The syncModeState epoch discipline: captured before the re-read is issued, verified after
+      // the await returns — an authoritative chat:mode_changed broadcast landing in the window has
+      // bumped the epoch, making this read stale: skip the write-back (keep the rollback value above; the
+      // authoritative value already landed via the convergence point, else the old snapshot would punch it back until the next event — round-7 recheck).
+      const epoch = modeStateEpochs[sid] || 0;
+      try {
+        const ms = await invoke("get_mode_state", { sessionId: sid });
+        if ((modeStateEpochs[sid] || 0) === epoch) applyAuthoritativeModeState(sid, ms);
+      } catch { /* keep the optimistic rollback value */ }
+    }
+    notify();
+  }
+  // Approval-card decision round-trip (decide_approval): sid is captured at entry (the user may switch
+  // sessions during the await; writes must be targeted back to the triggering session — the acceptPlan
+  // contract). Optimistically marked submitting; success writes the terminal state (localized terminal copy mapped from cardState by the render layer), failure restores active.
+  async function decideApproval(approvalId, decision, targetSessionId) {
+    const sid = typeof targetSessionId === 'string' && targetSessionId
+      ? targetSessionId
+      : state.activeSessionId;
+    if (!sid || !approvalId) return;
+    let card = null;
+    runSyncOnSession(sid, function () {
+      card = state.chatItems.find(function (candidate) {
+        return candidate && candidate.type === "approval" && candidate.approvalId === approvalId;
+      }) || null;
+    });
+    if (!card || card.resolved) return;
+    // In-flight re-entry guard (the setMultiAgentMode pattern): a double-click faster than the
+    // re-render dispatches a second decide_approval; once the first has succeeded, the second
+    // only gets "approval not found" and pushes a failure notice into the session stream.
+    if (card.submitting) return;
+    const previous = { resolved: !!card.resolved, cardState: card.cardState || "active" };
+    runSyncOnSession(sid, function () { card.submitting = true; });
+    notify();
+    try {
+      await invoke("decide_approval", { sessionId: sid, approvalId, decision });
+      runSyncOnSession(sid, function () {
+        card.submitting = false;
+        card.resolved = true;
+        card.cardState = decision === "deny" ? "denied"
+          : decision === "allow_for_session" ? "allowed_session" : "allowed";
+        card.statusLabel = "";
+      });
+    } catch (e) {
+      let settledDuringAwait = false;
+      runSyncOnSession(sid, function () {
+        card.submitting = false;
+        // M5: terminal cleanup (chat:done) may already have settled the card to cancelled in
+        // place during the await. Before restoring pre-call state we must yield to the terminal
+        // state — otherwise a cancelled card revives clickable and every later click appends
+        // another failure notice. A chat:approval_resolved echo likewise does not override decided
+        // cards (echo handling applies to undecided cards only).
+        // Unknown terminal (host P2): the backend broadcasts the decision "unknown" convergence
+        // event before returning Err; when the event lands first the card is already in the undecidable
+        // unknown state — restoring pre-call active would flip it back to clickable (re-inviting a click
+        // on a possibly consumed decision), so we must yield. When the event lands later this restores as usual and the convergence event then rewrites the card to unknown (undecided cards only); both arrival orders converge to undecidable.
+        if (card.cardState === "unknown") return;
+        if (card.resolved) {
+          // The card settled while our decide_approval was in flight
+          // (another surface's decision or the turn-terminal sweep won
+          // the race): our click is moot and the backend rejection is the
+          // expected echo of it — appending a failure notice under a
+          // visibly settled card would describe a failure that never
+          // happened (round-24 review L07-F1).
+          settledDuringAwait = true;
+        } else {
+          card.resolved = previous.resolved;
+          card.cardState = previous.cardState;
+        }
+      });
+      if (!settledDuringAwait) addSystemItemFor(sid, bt("approvalDecisionFailed") + e);
+      // Reconcile (review item 4, the codex lane's shared backend semantics):
+      // a reload/hydration landing inside the decision window can clear the
+      // card while the deterministic-refusal arm has restored the registry
+      // entry WITHOUT any broadcast — the retryable card would stay hidden
+      // until the next session switch. Re-run the sessions lane's own replay
+      // primitive (dedup by approvalId + tombstones + terminal fence; an
+      // intact lane makes it a no-op). Skipped when the card settled during
+      // the await — that settle came from another surface's decision or the
+      // terminal sweep, not this click's refusal path.
+      if (!settledDuringAwait && typeof replayPendingApprovals === "function") {
+        try { await replayPendingApprovals(sid); } catch { /* best-effort reconcile */ }
+      }
+    }
+    notify();
+  }
+  // The session's currently pending approval cards (for remount / session-switch recovery).
+  // Read failures are treated as empty — recovery is best-effort and must not block session switches.
+  async function getPendingApprovals(targetSessionId) {
+    const sid = typeof targetSessionId === 'string' && targetSessionId
+      ? targetSessionId
+      : state.activeSessionId;
+    if (!sid) return [];
+    try { return await invoke("get_pending_approvals", { sessionId: sid }) || []; }
+    catch { return []; }
   }
 
   // ── 用户交互卡 ───────────────────────────────────────────────────
@@ -373,6 +780,16 @@ async function submitUserInput(itemId, toolCallId, answers, questions) { return 
     newText = (newText || "").trim();
     if (!newText) return;
     const sid = state.activeSessionId;
+    // Edit resend waits for the effective mode (review P2, receipt-equals-
+    // effective): this session's LAST switch failed its engine hot-sync —
+    // the resend turn would execute under a live posture the engine never
+    // confirmed. Refuse with a retryable note until a successful re-switch
+    // clears the mark (see the shared handleModeSwitchFailure contract).
+    if (pinvouSharedtauriInteraction().editResendSyncBlocked(sid)) {
+      addSystemItemFor(sid, bt("editResendSyncPending"));
+      notify();
+      return;
+    }
     const editBuffer = getBuffer(sid);
     // 编辑前先收敛远端对账(与 web bridge 的 editLastTurn 对齐):失败对账
     // 状态下编辑会被陈旧 committed 事件重武装旧 revision,污染新一轮。
@@ -426,7 +843,7 @@ async function submitUserInput(itemId, toolCallId, answers, questions) { return 
     notify();
     turnUsageDirty[sid] = false; // 编辑重跑=新一轮，同 doSendFor 重置口径保护（用捕获的 sid，web 对齐）
     try {
-      await invoke("edit_last_turn", { newMessage: newText, sessionId: state.activeSessionId });
+      await invoke("edit_last_turn", { newMessage: newText, sessionId: sid });
       // 编辑重跑 = 后端受理新一轮：未提交的「打开」转正锁死（同 doSendFor）。
       try { window.PinvouToolStoreEvents.notifyChatRoundCommitted(); } catch { /* silently ignored */ }
     } catch (e) {
@@ -455,6 +872,12 @@ async function submitUserInput(itemId, toolCallId, answers, questions) { return 
       runOnSession,
       addSystemItemFor,
       patchItemByIdFor,
+      // Deletion sweep forwarder (round-16 review): the host's buffer-purge
+      // hook drops this cluster's per-sid mode-sync side tables (switch
+      // attempts, settlement fences, unresolved-edit guards) for the
+      // deleted/evicted id — the interaction cluster has no
+      // applyDeletedSession caller of its own.
+      purgeModeSyncStateForSession: function (id) { return pinvouSharedtauriInteraction().purgeModeSyncStateForSession(id); },
       startThinking,
       thinkingTool,
       thinkingIdle,
@@ -471,6 +894,11 @@ async function submitUserInput(itemId, toolCallId, answers, questions) { return 
       setMultiAgentMode,
       planStuckReplan,
       planStuckGo,
+      planStuckGoAuto,
+      setSessionMode,
+      setAskOnGuardrail,
+      decideApproval,
+      getPendingApprovals,
       submitUserInput,
       cancelUserInput,
       editLastTurn,

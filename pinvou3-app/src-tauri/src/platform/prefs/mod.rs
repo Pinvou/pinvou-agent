@@ -896,9 +896,12 @@ pub struct PetPrefs {
     pub enabled: bool,
 }
 
-/// serde default for [`ComputerUsePrefs::prefer_virtual_display`]: the
-/// isolated virtual display is preferred by default ("whenever possible",
-/// user-confirmed scope decision) — opting OUT is the explicit user action.
+/// serde default for [`ComputerUsePrefs::prefer_virtual_display`] and
+/// [`CodePermissionPrefs::ask_on_guardrail_default`]: true — the isolated
+/// virtual display is preferred by default ("whenever possible",
+/// user-confirmed scope decision, opting OUT is the explicit user action),
+/// and the guardrail ask defaults to on (opting OUT is the explicit user
+/// action).
 fn default_true() -> bool {
     true
 }
@@ -980,15 +983,75 @@ impl Default for ChatPrefs {
 /// Not exposed in the settings UI; writes go through field-level
 /// transactions (same as PetPrefs); per-session mode is stored separately in
 /// `sessions/_session_mode_states.json` (see `features::sessions`).
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+/// Legacy-vocabulary guard for the lane-default mode fields: an unknown
+/// mode string (a variant written by a NEWER binary, or a hand-edited file)
+/// must degrade to "never chosen" instead of failing the whole settings.json
+/// parse — a parse failure falls back to system-locale defaults for every
+/// unrelated preference, and the next settings save then durably rewrites
+/// them. Known variants parse normally; anything else reads as None.
+/// The degradation logs (round-5 review minor): a silent skip would make the
+/// reset default undiagnosable — the load-side discipline every other
+/// loader in this file follows.
+fn deserialize_lenient_mode<'de, D>(deserializer: D) -> Result<Option<SerializableMode>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    match Option::<SerializableMode>::deserialize(deserializer) {
+        Ok(mode) => Ok(mode),
+        Err(_) => {
+            eprintln!(
+                "[prefs] unknown lane-default mode value degraded to \"never chosen\" (newer binary or hand-edited settings.json)"
+            );
+            Ok(None)
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CodePermissionPrefs {
     /// The code lane's global default mode (written on an explicit
     /// draft-state switch). None = code mode has never been used.
+    /// Tri-mode (M2): an explicit Auto choice is deliberately NOT written
+    /// here — a pre-tri-mode binary hits an unknown enum variant and its
+    /// whole-settings parse falls back to defaults (the next save then
+    /// durably rewrites them). Auto rides [`Self::last_mode_auto`] instead;
+    /// this field only ever carries the legacy Plan/Yolo vocabulary.
+    #[serde(default, deserialize_with = "deserialize_lenient_mode")]
     pub last_mode: Option<SerializableMode>,
+    /// Tri-mode companion for [`Self::last_mode`]: the code lane's global
+    /// default is explicitly Auto. Old binaries drop the unknown bool and
+    /// resolve `last_mode` (None → Plan) for the run — a one-time, safe
+    /// (stricter) staleness, not data loss. New binaries read this flag as
+    /// `Auto` and it wins over a stale `design` fold.
+    #[serde(default)]
+    pub last_mode_auto: bool,
     /// One-shot yolo confirmation ("full read/write of the project directory,
     /// shell execution allowed, no step-by-step approval") flag.
     pub yolo_confirmed: bool,
+    /// Tri-mode safety: the global "ask on guardrail hit" default new
+    /// sessions seed their per-session `ask_on_guardrail` from (sessions
+    /// absent from `_ask_on_guardrail.json` follow it). Default ON — the
+    /// safe posture is a card on a guardrail hit; turning it off is the
+    /// explicit "silent hard-deny" choice. Both default paths must agree on
+    /// true (serde field default for old settings.json AND
+    /// `Default::default()` for fresh installs / the container spread in
+    /// `defaults_for_system_locale`), hence the manual `Default` impl — a
+    /// derived one would materialize `false` on the fresh-install path and
+    /// silently disarm every new session's guardrail cards.
+    #[serde(default = "default_true")]
+    pub ask_on_guardrail_default: bool,
+}
+
+impl Default for CodePermissionPrefs {
+    fn default() -> Self {
+        Self {
+            last_mode: None,
+            last_mode_auto: false,
+            yolo_confirmed: false,
+            ask_on_guardrail_default: default_true(),
+        }
+    }
 }
 
 /// The work lane's global default mode.
@@ -996,12 +1059,25 @@ pub struct CodePermissionPrefs {
 /// lane keeps an independent global default; written only by an explicit
 /// draft-state switch in the matching lane, never touched by switches inside
 /// already-materialized sessions.
-/// None = the lane was never explicitly chosen → default Yolo (matching the
-/// historical plain default).
+/// None = the lane was never explicitly chosen → the unbound-plain default
+/// (tri-mode: Auto; the backend resolves it in
+/// `features::sessions::mode_state::SessionStore::resolved_default_mode`).
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ModeDefaultPrefs {
+    /// Tri-mode (M2): an explicit Auto choice rides [`Self::work_auto`] —
+    /// this legacy field only ever carries Plan/Yolo, so pre-tri-mode
+    /// binaries keep parsing the file (see `deserialize_lenient_mode` for
+    /// the hand-edited/newer-file guard). The boot-time `design` fold only
+    /// fires when this field is None; the `get_mode_defaults` view lets
+    /// [`Self::work_auto`] win over a stale fold.
+    #[serde(default, deserialize_with = "deserialize_lenient_mode")]
     pub work: Option<SerializableMode>,
+    /// Tri-mode companion for [`Self::work`]: the work lane's global default
+    /// is explicitly Auto. Old binaries drop the unknown bool; new binaries
+    /// read it as Auto (frontend applies it to sessions at materialization).
+    #[serde(default)]
+    pub work_auto: bool,
     /// Kept only for backward-compatible reads of legacy settings.json (the
     /// design lane was merged into work): at startup, if work is empty this
     /// field backfills the work in-memory mirror (read fold, see
@@ -1012,6 +1088,7 @@ pub struct ModeDefaultPrefs {
     /// unrelated preferences write dropped this field, one write plus a
     /// restart before the user explicitly sets work would leave the fold
     /// without a source and silently lose the explicitly chosen default.
+    #[serde(default, deserialize_with = "deserialize_lenient_mode")]
     pub design: Option<SerializableMode>,
 }
 
@@ -1414,6 +1491,27 @@ impl UserPrefs {
             model.normalize_route_limits();
         }
         normalized.sanitize_plaintext_api_keys();
+        // Tri-mode (round-34 L25): a hand-edited (or dev-build-written) "auto"
+        // literal in the legacy lane fields must not survive a whole-document
+        // round-trip — a pre-tri-mode binary fails the WHOLE settings.json
+        // parse on that variant and falls back to system-locale defaults for
+        // every unrelated preference (the failure mode the companion-flag
+        // contract exists to prevent). First-party setters never write the
+        // literal, so the fold only fires on foreign input; it preserves the
+        // effective choice by moving it into the canonical companion pair
+        // (the exact shape `set_mode_default` writes). The legacy `design`
+        // fold source is deliberately untouched — it has no companion and
+        // dropping it would silently lose an explicitly chosen default (see
+        // its field doc); the hand-edit caveat is documented in
+        // docs/safety-modes §3.1.
+        if normalized.mode_defaults.work == Some(SerializableMode::Auto) {
+            normalized.mode_defaults.work = None;
+            normalized.mode_defaults.work_auto = true;
+        }
+        if normalized.code_permission.last_mode == Some(SerializableMode::Auto) {
+            normalized.code_permission.last_mode = None;
+            normalized.code_permission.last_mode_auto = true;
+        }
         // UserPrefs is plain data (no map keys or custom Serialize failure
         // paths), so serialization should never fail; still fall back to
         // error propagation instead of panicking.
@@ -1481,6 +1579,37 @@ impl UserPrefs {
         F: FnOnce(&mut Self) -> Result<(), String>,
         C: FnOnce(),
     {
+        Self::update_transaction_with_recovery(mutate, post_commit, || ())
+    }
+
+    /// Same read-modify-write critical section as
+    /// [`Self::update_transaction_with_post_commit`], plus an `on_failure`
+    /// hook that runs when the mutate closure or the disk save fails, BEFORE
+    /// the prefs lock or the settings.json flock is released.
+    ///
+    /// The hook exists for compensating writes to companion stores that a
+    /// failing transaction's mutate closure already mutated durably (the
+    /// lane-default sidecar): those writes land the moment the closure runs,
+    /// so an operation the caller reports as failed must not keep them — but
+    /// the rollback must share this critical section (JensenChen28 10:52Z
+    /// P2). A rollback outside the lock opens an unlocked read-modify-write
+    /// window on the same file the next successful writer touches: a toggle
+    /// that commits between this failure and its rollback would be erased
+    /// when the stale pre-transaction snapshot is restored. Under the lock
+    /// the failed transaction is totally ordered — every other writer either
+    /// committed entirely before this one (its value is part of the state
+    /// the mutate closure's journal captured) or blocks until after the
+    /// restore completed.
+    pub fn update_transaction_with_recovery<F, C, R>(
+        mutate: F,
+        post_commit: C,
+        on_failure: R,
+    ) -> Result<Self, String>
+    where
+        F: FnOnce(&mut Self) -> Result<(), String>,
+        C: FnOnce(),
+        R: FnOnce(),
+    {
         let _guard = lock_user_prefs();
         let _file_lock = lock_settings_file()
             .map_err(|error| format!("acquire settings lock failed: {error}"))?;
@@ -1492,10 +1621,15 @@ impl UserPrefs {
         if migration.has_failures() {
             return Err(CREDENTIAL_STORE_UNAVAILABLE_ERROR.to_string());
         }
-        mutate(&mut prefs)?;
-        prefs
-            .save_unlocked()
-            .map_err(|error| format!("save settings failed: {error:#}"))?;
+        let outcome = mutate(&mut prefs).and_then(|()| {
+            prefs
+                .save_unlocked()
+                .map_err(|error| format!("save settings failed: {error:#}"))
+        });
+        if let Err(error) = outcome {
+            on_failure();
+            return Err(error);
+        }
         post_commit();
         // 返回再次从磁盘解析的规范化结果，保证桥接层内存状态与实际持久化内容一致。
         Ok(Self::load_unlocked_with_migration(false).0)
@@ -4252,6 +4386,149 @@ mod tests {
         }
     }
 
+    /// M2 read side: an unknown mode variant (written by a newer binary, or
+    /// hand-edited) degrades that field to "never chosen" instead of failing
+    /// the whole settings.json parse — a parse failure falls back to
+    /// system-locale defaults for every unrelated preference and the next
+    /// save durably rewrites them. The probe variant must not exist in ANY
+    /// binary ("turbo"): "auto" is a legal variant for THIS binary — the
+    /// writer never emits it into these fields, which is the store-level
+    /// test's contract, not the deserializer's.
+    #[test]
+    fn unknown_mode_variant_degrades_to_never_chosen_not_whole_file_failure() {
+        let parsed = UserPrefs::parse_settings_with_state(
+            Some(
+                r#"{"language":"en","mode_defaults":{"work":"turbo","design":"plan"},"code_permission":{"last_mode":"turbo","yolo_confirmed":true}}"#,
+            ),
+            Some("en-US"),
+        );
+        assert!(
+            parsed.allow_normalization_persist,
+            "a lenient field degradation is not a parse failure"
+        );
+        assert_eq!(parsed.prefs.mode_defaults.work, None);
+        assert_eq!(
+            parsed.prefs.mode_defaults.design,
+            Some(crate::core::mode_state::SerializableMode::Plan)
+        );
+        assert_eq!(parsed.prefs.code_permission.last_mode, None);
+        assert!(parsed.prefs.code_permission.yolo_confirmed);
+    }
+
+    /// M2 write side: the explicit-Auto serialization rides the `*_auto`
+    /// companion flags; the legacy `last_mode`/`work` fields only ever
+    /// serialize Plan/Yolo/null, so pre-tri-mode binaries keep parsing the
+    /// file. Any reintroduction of `Some(Auto)` into the legacy fields turns
+    /// the `"auto"`-free serialization red.
+    #[test]
+    fn auto_choice_serializes_via_companion_flags_not_legacy_vocabulary() {
+        let mut cp = CodePermissionPrefs::default();
+        cp.last_mode_auto = true;
+        let json = serde_json::to_string(&cp).expect("serialize");
+        assert!(json.contains("\"last_mode_auto\":true"), "{json}");
+        assert!(json.contains("\"last_mode\":null"), "{json}");
+        assert!(
+            !json.contains("\"auto\""),
+            "legacy vocabulary must never carry the auto literal: {json}"
+        );
+
+        let mut md = ModeDefaultPrefs::default();
+        md.work_auto = true;
+        let json = serde_json::to_string(&md).expect("serialize");
+        assert!(json.contains("\"work_auto\":true"), "{json}");
+        assert!(!json.contains("\"auto\""), "{json}");
+
+        // Round-trip: the companion flags survive a save/load cycle.
+        let (cp, md): (CodePermissionPrefs, ModeDefaultPrefs) =
+            serde_json::from_str(&serde_json::to_string(&(cp, md)).expect("serialize"))
+                .expect("round-trip");
+        assert!(cp.last_mode_auto && md.work_auto);
+    }
+
+    /// Round-34 review L25: a hand-edited "auto" literal in the legacy lane
+    /// fields must not survive a whole-document round-trip. First-party
+    /// setters never write the literal, but any unrelated settings write
+    /// re-persists the whole document — and a pre-tri-mode binary fails the
+    /// WHOLE settings.json parse on that variant, falling back to locale
+    /// defaults for every unrelated preference. The save-time fold moves the
+    /// literal into the canonical companion pair (effective Auto preserved)
+    /// while untouched fields — including the legacy `design` fold source —
+    /// round-trip verbatim.
+    #[test]
+    fn hand_edited_auto_literal_folds_into_the_companion_pair_on_save() {
+        let _env_guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let old_home = std::env::var_os("PINVOU3_HOME");
+        let tmp = std::env::temp_dir().join(format!(
+            "pinvou3-prefs-auto-literal-fold-{}-{}",
+            std::process::id(),
+            crate::platform::paths::tests::unique_suffix()
+        ));
+        // SAFETY: holding the crate-level ENV_LOCK (acquired on this test's first line); env writes are serialized.
+        unsafe { std::env::set_var("PINVOU3_HOME", &tmp) };
+
+        // Hand-edit shape: the literal in both legacy fields, companion flags
+        // absent (exactly what a pre-fix dev build or a manual edit writes).
+        std::fs::create_dir_all(
+            super::super::paths::settings_path()
+                .parent()
+                .expect("settings dir"),
+        )
+        .expect("create settings dir");
+        std::fs::write(
+            super::super::paths::settings_path(),
+            r#"{"language":"en","mode_defaults":{"work":"auto","design":"plan"},"code_permission":{"last_mode":"auto","yolo_confirmed":true}}"#,
+        )
+        .expect("seed hand-edited settings");
+
+        // An unrelated write (the CLI `settings set …` shape) —
+        // the round-trip that used to re-persist the literal. Search prefs
+        // are inert under the save-time normalizations (memory state is
+        // locale-policy-managed).
+        UserPrefs::update_transaction(|prefs| {
+            prefs.search.provider = SearchProvider::Tavily;
+            Ok(())
+        })
+        .expect("unrelated transaction should save");
+
+        let saved = std::fs::read_to_string(super::super::paths::settings_path())
+            .expect("settings should exist");
+        assert!(
+            !saved.contains("\"auto\""),
+            "the hand-edited literal must not survive a round-trip: {saved}"
+        );
+        let parsed = UserPrefs::load();
+        assert!(
+            parsed.mode_defaults.work.is_none() && parsed.mode_defaults.work_auto,
+            "work must fold into the canonical companion pair"
+        );
+        assert!(
+            parsed.code_permission.last_mode.is_none() && parsed.code_permission.last_mode_auto,
+            "last_mode must fold into the canonical companion pair"
+        );
+        assert_eq!(
+            parsed.mode_defaults.design,
+            Some(crate::core::mode_state::SerializableMode::Plan),
+            "the untouched design fold source must round-trip verbatim"
+        );
+        assert!(
+            parsed.code_permission.yolo_confirmed,
+            "unrelated fields must survive the whole-document write"
+        );
+        assert_eq!(
+            parsed.search.provider,
+            SearchProvider::Tavily,
+            "the transaction's own change must land"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+        match old_home {
+            // SAFETY: holding the crate-level ENV_LOCK (acquired on this test's first line); env writes are serialized.
+            Some(value) => unsafe { std::env::set_var("PINVOU3_HOME", value) },
+            // SAFETY: same as above; removal serialized under ENV_LOCK.
+            None => unsafe { std::env::remove_var("PINVOU3_HOME") },
+        }
+    }
+
     #[test]
     fn missing_settings_do_not_allow_normalization_persist() {
         let parsed = UserPrefs::parse_settings_with_state(None, Some("en-US"));
@@ -4423,11 +4700,17 @@ mod tests {
         let prefs = UserPrefs::default();
         assert!(prefs.code_permission.last_mode.is_none());
         assert!(!prefs.code_permission.yolo_confirmed);
+        // Tri-mode safety: the ask-on-guardrail default is ON on every
+        // default path — serde-missing field AND Default::default() (fresh
+        // install / container spread) — the safe posture is a card on a
+        // guardrail hit.
+        assert!(prefs.code_permission.ask_on_guardrail_default);
 
         // 旧 settings.json 没有 code_permission 字段 → serde default 兼容读出。
         let legacy: UserPrefs = serde_json::from_str(r#"{"theme":"genesis"}"#).unwrap();
         assert!(legacy.code_permission.last_mode.is_none());
         assert!(!legacy.code_permission.yolo_confirmed);
+        assert!(legacy.code_permission.ask_on_guardrail_default);
 
         // 写过的值能回读（mode 与 get_mode_state 协议同用 snake_case）。
         let json = r#"{"code_permission":{"last_mode":"yolo","yolo_confirmed":true}}"#;
@@ -4440,6 +4723,12 @@ mod tests {
         let serialized = serde_json::to_string(&parsed.code_permission).unwrap();
         assert!(serialized.contains("\"last_mode\":\"yolo\""));
         assert!(serialized.contains("\"yolo_confirmed\":true"));
+        // An explicit opt-out round-trips (and the two default paths agree:
+        // a written object without the field still reads true, above).
+        let opted_out: UserPrefs =
+            serde_json::from_str(r#"{"code_permission":{"ask_on_guardrail_default":false}}"#)
+                .unwrap();
+        assert!(!opted_out.code_permission.ask_on_guardrail_default);
     }
 
     #[test]
