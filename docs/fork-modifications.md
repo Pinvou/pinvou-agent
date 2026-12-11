@@ -28,6 +28,14 @@
 - 不复用 main 原来的 load-after-spawn 错误分支：其 wrapper 已无调用前提，改由守卫覆盖全部未公开退出路径。Drop 同步 cancel、abort forwarder、按 CancelSubAgents→Shutdown 尝试入队；仅 Shutdown 未送达时，在不持 turn gate 的后台接入 main 的 `bounded_teardown_shutdown`（首发最多 5s，后续重试最多 60s）。含 CancelSubAgents 的剩余操作仍按原 FIFO 有界重试；闭包持有旧 AppEngine，保留其 bridge/私有 Skills，不引用 pool 或新实例。
 - 保留 main 两个 Shutdown 通道结果测试；将旧“两处 hydration wrapper 调用”静态钉迁到 preload→spawn→custody→try_sync→publish 顺序和守卫实际有界接线，并补充真实 AppEngine mailbox 满载/单剩 Shutdown、资源托管及不误伤 resident 回归。无 runtime 时继续同步 best effort、不 panic；入队不等于 provider 已 join，持续卡死仍可能留下旧引擎任务。
 
+## T2 增补：工具 schema 策略独立于工具调用选择（依赖 CodeWhale #176/#179，均已合入公开维护分支）
+
+- 状态：已随底座合入（依赖解除）。[Pinvou/CodeWhale#176](https://github.com/Pinvou/CodeWhale/pull/176) 与 [Pinvou/CodeWhale#179](https://github.com/Pinvou/CodeWhale/pull/179) 均已合入公开维护分支；父仓 gitlink 改钉实际公开维护提交 `75b08f7e4379652b4b862ff7e40767ba082ccf15`（含 #176 的 Moonshot 工具契约改动与 #179 的策略拆分，v0.9.12 上游之上 142 个提交），过渡窗口与候选 gitlink 登记（原 `d46430704359cd41817811054188803f280c091d`）随之回收；公开维护头与父仓基线仍以第 0 节为准。
+- 底座策略：`tool_schema_policy = "auto" | "relaxed"` 独立于 `strict_tool_mode`。`auto` 保留逐工具 `strict` 值及既有严格准备流程；`relaxed` 在 Engine 层将每个选中工具设为 `Tool.strict = Some(false)`，跳过额外严格 schema 准备并保留选中 schema，且不改变 `tool_choice`。父请求、deferred 激活、preview 与子代理共用同一投影；显式 `Op::SetToolSchemaPolicy` 负责运行时 reload，普通 route install 不覆盖宿主自有 `EngineConfig` 策略。Provider 各自的 schema normalization 与 strict 字段移除规则继续生效，因此不宣称所有 provider 都收到 `function.strict = false` 或逐字不变的 wire schema。
+- 宿主接入：Pinvou 固定 `strict_tool_mode = false` 与 `tool_schema_policy = ToolSchemaPolicy::Relaxed`，即自动工具选择与宽松 schema 解耦；仅在显式 `EngineConfig` 构造处设置，不复制到 `DtConfig` 形成第二事实源。新增 `forkguard_relaxed_tool_schema_preserves_automatic_tool_choice`，同时钉住两项配置。此策略不改变工具白名单、权限或执行边界。
+- guard 同步：APP 指纹钉宿主 `Relaxed` 构造与结果测试；T2 指纹钉 `ToolSchemaPolicy::Relaxed` 投影、策略/tool_choice 独立性、Moonshot registry-to-wire 及子代理 surface。第 2 层新增三个非 `forkguard_` 命名测试的 pinned runner，逐一要求 `1 passed`，防止改名或删除后静默 no-op。
+- 验证边界：CodeWhale #179 的完整 Clippy 与排除既有环境失败后的 workspace 测试证据由该 PR 记录；宿主侧实际执行 `forkguard_relaxed_tool_schema_preserves_automatic_tool_choice`（1 passed）、`cargo fmt --check`、`./scripts/fork-guard.sh --fast`（全部新旧指纹通过，仅候选 gitlink/提交数与尚未推进的公开基线检查不符）及后续父仓适用门禁。未进行 live provider 调用；候选通过不等于公开维护头或最终集成树已验收。
+
 ## 已合入维护分支：压缩检查点角色兼容性
 
 - T7：将带类型的 Agent 拓扑检查点放到最近一次真实用户输入之后、该轮 assistant/tool 链之前，包括压缩摘要位于链尾的情况。Chat Completions 发送前把结构化识别的当前格式摘要移到其保留轮次之前，并把该摘要与拓扑检查点合并进这条 user 出站消息；普通用户引用摘要标记不会触发重排。修复范围是压缩流程自身产生的尾部 `tool -> user`，客户报错原文为 `SSE stream request failed: HTTP 400 Bad Request: response_role: "user"`（SSE 载体）；存储历史及工具调用/结果 ID 不变，会话固定的系统前缀也不变。
