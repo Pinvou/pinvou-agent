@@ -407,6 +407,8 @@ fingerprints=(
   "APP|MCP secret 经 resolver 钩子下发  |pinvou3-app/src-tauri/src/features/marketplace/mod.rs|pub fn install_mcp_secret_resolver()"
   "APP|进程 env 写收口到启动窗口         |pinvou3-app/src-tauri/src/lib.rs|pub(crate) fn startup_process_env()"
   "APP|工具卡隐藏内部 runtime suffix    |pinvou3-app/src/shared/bridge-shared-helpers.js|function stripInternalToolRuntimeSuffix("
+  "APP|信封按块前缀独立于剥除识别       |pinvou3-app/src/shared/bridge-shared-helpers.js|if (bare === requested || hasBlockPrefix) {"
+  "APP|卡顿节流窗口保留至环形淘汰       |pinvou3-app/src/shared/render-stage-probe.js|if (!ringSessionIds.has(throttleKeys[i])) delete lastStallRecordAt[throttleKeys[i]];"
   "APP|落盘编辑截断与底座同口径           |pinvou3-app/src-tauri/src/features/sessions/tests.rs|fn forkguard_admitted_display_fallback_edit_cuts_before_trailing_tool_result"
   "APP|不支持的新用户内容不回退旧轮       |pinvou3-app/src-tauri/src/features/sessions/tests.rs|fn forkguard_admitted_display_fallback_does_not_skip_unsupported_user_turn"
   "APP|Shell 任务按稳定来源对账         |pinvou3-app/src-tauri/src/features/assistant/shell_output.rs|fn forkguard_shell_monitor_assigns_identical_commands_by_stable_origin"
