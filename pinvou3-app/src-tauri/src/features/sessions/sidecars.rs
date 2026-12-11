@@ -895,6 +895,12 @@ impl SessionStore {
     /// in-memory cache, which is also what a failed pin-clear rolls back
     /// to), the same reader retention's sweep uses.
     pub fn durable_pinned_sessions(&self) -> Option<std::collections::HashSet<String>> {
+        // round-11 审：与 durable_session_model_ref / durable_mode_entry 同一
+        // 修复类——读者持 per-file io mutex，避免读到 set_pinned 的
+        // read→fsync→rename 窗口内的改前文件。保留判定由 retention sweep
+        // 消费（pin = keep-forever），读到陈旧集会让 sweep 淘汰用户刚钉的
+        // 会话，丢失方向不可恢复。
+        let _io = self.pinned_sessions_io.lock();
         let file = crate::platform::paths::sessions_root().join(PINNED_SESSIONS_FILE);
         let parsed = std::fs::read_to_string(&file).ok().and_then(|content| {
             parse_timestamped_id_map(&content, "pinned_at", "load_pinned_sessions")

@@ -526,8 +526,10 @@ pub async fn move_session_to_project(
                 .to_string(),
         );
     }
-    ensure_chat_session(&sessions, &session_id, "move_session_to_project")
-        .map_err(|e| format!("move_session_to_project: {e}"))?;
+    // ensure_chat_session 的每条错误已自带 `{action}: ` 前缀（含 classify
+    // 失败），这里不再包一层同名前缀——此前渲染成
+    // "move_session_to_project: move_session_to_project: …"（round-11 审）。
+    ensure_chat_session(&sessions, &session_id, "move_session_to_project")?;
     sessions
         .load(&session_id)
         .map_err(|e| format!("move_session_to_project({session_id}): {e:#}"))?;

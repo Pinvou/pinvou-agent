@@ -38,8 +38,8 @@ export async function runRebindWorkspace(confirmExisting, {
             setRebindDraft(prev => prev && {
               ...prev,
               // The run proceeded past the fence: the old-root warning is
-              // consumed  — a later
-              // reappearance of the old root must re-arm the strong confirm.
+              // consumed there — a later reappearance of the old root must
+              // re-arm the strong confirm.
               warnExisting: false,
               partial: {
                 rebound,
@@ -56,7 +56,8 @@ export async function runRebindWorkspace(confirmExisting, {
             } else {
               // A retry after everything already converged (or a root with
               // no sessions at all) returns an empty report; "Rebound 0"
-              // would read as a failure .
+              // would read as a failure to the user, so the up-to-date toast
+              // names the real outcome instead.
               setSettingsToast(t.uiProjects.rebindUpToDate);
             }
           }
@@ -127,11 +128,11 @@ export async function runRebindWorkspace(confirmExisting, {
             // Busy rejection is the fence's high-frequency happy path
             // (Minor 7): map it to i18n copy; only session ids follow the
             // marker, and they are shown verbatim for troubleshooting.
-            // warnExisting is kept as-is out of deliberate conservatism
-            // : both busy emission sites actually fire
-            // AFTER the old-root check, so the flag is already consumed —
-            // keeping it costs ZERO extra confirm round-trips (the comment
-            // previously claimed one; inverted per .
+            // warnExisting is kept as-is out of deliberate conservatism,
+            // not because the confirm would re-fire: both busy emission
+            // sites actually fire AFTER the old-root check, so the flag is
+            // already consumed by then — keeping it costs zero extra
+            // confirm round-trips.
             setRebindDraft(prev => prev && {
               ...prev,
               busySessionIds: classified.busySessionIds,

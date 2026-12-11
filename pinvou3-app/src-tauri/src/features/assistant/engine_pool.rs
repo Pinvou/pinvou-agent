@@ -4222,6 +4222,12 @@ impl EnginePool {
     /// timing turn second, then submit — an entry without its own reservation,
     /// since the reservation must already exist when the timing turn is
     /// registered).
+    ///
+    /// round-11 审：唯一调用方在 `product_runtime`（本身
+    /// `benchmark-hooks`/test 门控），普通生产构建里本入口不可达——与
+    /// 邻座的 `send_admitted_eval_user_message` 同门控，防 dead_code
+    /// 警告在 `-D warnings` 下破门。
+    #[cfg(any(feature = "benchmark-hooks", test))]
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn send_admitted_user_message(
         &self,

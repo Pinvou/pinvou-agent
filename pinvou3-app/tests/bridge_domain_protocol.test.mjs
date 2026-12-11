@@ -222,8 +222,10 @@ const expectedProtocolHashes = {
   // terminal.js cancel_shell_task invoke, and the two dead listeners.
   // save_session_artifacts/rename_session stay reachable via bridge.js
   // orchestration paths (the session-switch persist flow issues both), while
-  // save_session_messages had no remaining caller, so its Rust command is
-  // retired with it; the exposed bridge.chat API is unchanged).
+  // save_session_messages has no remaining JS caller in this tree, but its
+  // Rust command stays registered as a port-parity surface (lib.rs handler +
+  // protocol_tests.rs sessions_protocol pin); the exposed bridge.chat API is
+  // unchanged).
   // Recomputed for the shared-helper dedup (see batch note above).
   // Retired with the behavior telemetry client: the trackSceneBehavior helper
   // (scene_triggered track_behavior_event invoke) was removed, so the chat

@@ -1159,7 +1159,7 @@ function hasStoredCredential(record) {
         }
       }
       function makeModelId() {
-      // eslint-disable-next-line react-hooks/purity, sonarjs/pseudo-random -- id generation via Date.now/Math.random is existing behavior, runs only once at creation
+      // eslint-disable-next-line react-hooks/purity -- id generation via Date.now/Math.random is existing behavior, runs only once at creation
         return 'm_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
       }
       function localCandidateRows(result) {

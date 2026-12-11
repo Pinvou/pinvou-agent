@@ -2266,7 +2266,7 @@ mod phase_tests {
             // Timestamps nothing in these phase-derivation fixtures reads;
             // 0 keeps them a coherent "unset" epoch value.
             finished_at: 0,
-        started_at: 0,
+            started_at: 0,
         };
         // Fixture-only mirror: display_phase derives "running" for a running
         // flag while the app persists "parsing"; nothing under test reads

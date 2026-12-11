@@ -616,7 +616,6 @@
           10_000 * 2 ** (this.desktopGoneRetries - DESKTOP_GONE_FAST_RETRIES),
         );
       }
-      // eslint-disable-next-line sonarjs/pseudo-random -- not security-sensitive: reconnect backoff jitter (±20%); only affects retry pacing
       const delay = Math.round(base * (0.8 + Math.random() * 0.4));
       this.reconnectAttempt += 1;
       this.reconnectTimer = window.setTimeout(() => {
