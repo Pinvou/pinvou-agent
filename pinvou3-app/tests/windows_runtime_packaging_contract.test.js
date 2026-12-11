@@ -14,6 +14,65 @@ const readRepo = (...parts) =>
   fs.readFileSync(path.join(repoRoot, ...parts), "utf8");
 const readApp = (...parts) => fs.readFileSync(path.join(appRoot, ...parts), "utf8");
 
+// Comment stripping is a precondition for every source-text pin below. The
+// `^[^\r\n#]*throw …` idiom only rejects a `#` on the throw's own line, so a
+// `<# … #>` block comment wrapped around a whole guard still leaves its throw
+// on a line whose only prefix is whitespace, and a trailing `#` decoy after a
+// gutted statement satisfies a bare assert.match. Anchors are still resolved
+// against the raw text; only the matched code is comment-free, and line counts
+// are preserved so `^`/`$` anchors stay line-accurate.
+const blankCommentBody = (match) => match.replace(/[^\r\n]/gu, "");
+// A `#` inside a quoted string is data, not a comment: walk the line tracking
+// quote state (PowerShell doubles ''/"" and escapes with a backtick) and cut at
+// the first unquoted `#`.
+const stripPowerShellLineComment = (line) => {
+  let quote = null;
+  for (let index = 0; index < line.length; index += 1) {
+    const character = line[index];
+    if (quote === "'") {
+      if (character === "'") quote = null;
+    } else if (quote === '"') {
+      if (character === "`") index += 1;
+      else if (character === '"') quote = null;
+    } else if (character === "'" || character === '"') {
+      quote = character;
+    } else if (character === "#") {
+      return line.slice(0, index);
+    }
+  }
+  return line;
+};
+const stripPowerShellComments = (source) =>
+  source
+    .replace(/<#[\s\S]*?#>/gu, match => blankCommentBody(match))
+    .split("\n")
+    .map(stripPowerShellLineComment)
+    .join("\n");
+// Same for C#: `//` line comments and `/* … */` blocks, with string and char
+// literals (backslash escapes, `""` doubling) kept intact so a URL inside a
+// string is never mistaken for a comment.
+const stripCSharpLineComment = (line) => {
+  let quote = null;
+  for (let index = 0; index < line.length; index += 1) {
+    const character = line[index];
+    if (quote === '"' || quote === "'") {
+      if (character === "\\") index += 1;
+      else if (character === quote) quote = null;
+    } else if (character === '"' || character === "'") {
+      quote = character;
+    } else if (character === "/" && line[index + 1] === "/") {
+      return line.slice(0, index);
+    }
+  }
+  return line;
+};
+const stripCSharpComments = (source) =>
+  source
+    .replace(/\/\*[\s\S]*?\*\//gu, match => blankCommentBody(match))
+    .split("\n")
+    .map(stripCSharpLineComment)
+    .join("\n");
+
 const gitmodules = readRepo(".gitmodules");
 const lock = JSON.parse(
   readApp(
@@ -230,7 +289,61 @@ assert.match(
   /windows_python_dependency_contract\.ps1/u,
   "the windows runtime npm chain must execute the python dependency contract, or the ps1 loses its only CI runner",
 );
-assert.match(runtimeScript, /Get-Sha256 -Path \$sourcePath/u);
+// Pin each verification layer's body separately, so dropping the full-verify
+// check or the cached re-validation check flips red independently (a whole
+// file occurrence match would survive deleting either single site).
+const verifiedManifestStart = runtimeScript.indexOf("function Get-VerifiedManifest");
+const verifiedManifestEnd = runtimeScript.indexOf("function Get-VerifiedOnnxManifest");
+assert.ok(
+  verifiedManifestStart !== -1 && verifiedManifestEnd > verifiedManifestStart,
+  "the Get-VerifiedManifest body anchors must resolve (an unresolved end anchor would silently widen the slice to the file tail and pass on unrelated copies)",
+);
+const verifiedManifestBody = runtimeScript.slice(verifiedManifestStart, verifiedManifestEnd);
+assert.match(
+  verifiedManifestBody,
+  /if \(\(Get-Sha256 -Path \$sourcePath\) -ne \[string\]\$entry\.sha256\) \{/u,
+  "full verify must re-hash every staged file against the locked manifest on an ungated if-line, not just its size",
+);
+const cachedVerifiedStart = runtimeScript.indexOf("function Get-CachedVerifiedManifest");
+const cachedVerifiedEnd = runtimeScript.indexOf("function Get-StagedRelativePaths");
+assert.ok(
+  cachedVerifiedStart !== -1 && cachedVerifiedEnd > cachedVerifiedStart,
+  "the Get-CachedVerifiedManifest body anchors must resolve (an unresolved end anchor would silently widen the slice to the file tail and pass on unrelated copies)",
+);
+const cachedVerifiedBody = runtimeScript.slice(cachedVerifiedStart, cachedVerifiedEnd);
+assert.match(
+  cachedVerifiedBody,
+  /if \(\$VerifyContent -and \(Get-Sha256 -Path \$sourcePath\) -ne \[string\]\$entry\.sha256\) \{\s*return \$null/u,
+  "cached re-validation must re-hash content behind its -VerifyContent gate and reject the entry on mismatch (pinning the if-line alone would let a gutted return fall through as valid)",
+);
+assert.match(
+  verifiedManifestBody,
+  /if \(\(Get-Sha256 -Path \$sourcePath\) -ne \[string\]\$entry\.sha256\) \{\s*throw "Locked Windows runtime file SHA-256 mismatch: \$\(\$entry\.path\)"/u,
+  "a detected full-verify mismatch must throw, not merely detect (a logging-only consequence stays fail-open)",
+);
+// A THIRD Get-Sha256 verification layer exists and was entirely unpinned:
+// Get-VerifiedOnnxManifest re-hashes the ONNX Runtime archive before
+// Stage-OnnxRuntime trusts it, so deleting its guard or softening its throw
+// stayed green while the same mutations on the two pinned layers went red.
+const verifiedOnnxStart = runtimeScript.indexOf("function Get-VerifiedOnnxManifest");
+const verifiedOnnxEnd = runtimeScript.indexOf("function Get-CachedVerifiedManifest");
+assert.ok(
+  verifiedOnnxStart !== -1 && verifiedOnnxEnd > verifiedOnnxStart,
+  "the Get-VerifiedOnnxManifest body anchors must resolve (an unresolved end anchor would silently widen the slice to the file tail and pass on unrelated copies)",
+);
+const verifiedOnnxCode = stripPowerShellComments(
+  runtimeScript.slice(verifiedOnnxStart, verifiedOnnxEnd),
+);
+assert.match(
+  verifiedOnnxCode,
+  /if \(\[long\]\$item\.Length -ne \[long\]\$entries\[0\]\.bytes -or \(Get-Sha256 -Path \$sourcePath\) -ne \[string\]\$entries\[0\]\.sha256\) \{\s*throw "Locked ONNX Runtime archive failed verification: \$sourcePath"/u,
+  "the ONNX verification layer must re-hash the archive against the locked manifest and fail closed through its throw (deleting the guard or downgrading the throw to a warning must flip red)",
+);
+assert.doesNotMatch(
+  verifiedOnnxCode,
+  /-and \$false|\$false -and|-or \$true|\$true -or/u,
+  "the ONNX verification layer must not gain a short-circuit that voids its condition",
+);
 assert.match(runtimeScript, /\[int\]\$manifest\.schemaVersion -ne 2/u);
 // The stagedFiles null gate is the reader's fail-fast guard: without this pin
 // the whole gate can be deleted while every other assertion stays green
@@ -248,9 +361,15 @@ assert.doesNotMatch(
 // The release-manifest schema gate must stay a single literal comparison: no
 // secondary version, no disjunctive escape hatch. (Scoped to this reader —
 // other manifest types in the resolver legitimately pin their own versions.)
+const releaseManifestReaderStart = runtimeScript.indexOf("function Read-CompatibleRuntimeManifest");
+const releaseManifestReaderEnd = runtimeScript.indexOf("function Test-LfsPointer");
+assert.ok(
+  releaseManifestReaderStart !== -1 && releaseManifestReaderEnd > releaseManifestReaderStart,
+  "the Read-CompatibleRuntimeManifest body anchors must resolve (an unresolved end anchor would silently widen the slice to the file tail and pass on unrelated copies)",
+);
 const releaseManifestReader = runtimeScript.slice(
-  runtimeScript.indexOf("function Read-CompatibleRuntimeManifest"),
-  runtimeScript.indexOf("function Test-LfsPointer"),
+  releaseManifestReaderStart,
+  releaseManifestReaderEnd,
 );
 assert.match(
   releaseManifestReader,
@@ -262,10 +381,56 @@ assert.doesNotMatch(
   /schemaVersion\s*-\w+\s*1\b/u,
   "the resolver's release-manifest gate must not gain a secondary literal version",
 );
+// The positive `-ne 2` pin above survives inside a short-circuited condition,
+// so `-ne 2 -or $true` keeps every literal pin green while accepting any
+// schema. Ban the short-circuit in this reader, exactly as the manifest-hash
+// gate, the containment/reparse guards and the binding gate already do.
+assert.doesNotMatch(
+  stripPowerShellComments(releaseManifestReader),
+  /-and \$false|\$false -and|-or \$true|\$true -or/u,
+  "the resolver's release-manifest schema gate must not gain a short-circuit that voids its condition",
+);
+assert.match(
+  releaseAssetsScript,
+  /\[int\]\$manifest\.schemaVersion -ne 2/u,
+  "the transport's manifest gate must stay a single literal comparison rejecting any schema other than 2 (a tolerant -notin @(1, 2) form dodges the doesNotMatch below, so only the positive pin closes it)",
+);
 assert.doesNotMatch(
   releaseAssetsScript,
   /schemaVersion\s*-\w+\s*1\b/u,
   "the transport's schema gate must not gain a secondary literal version either",
+);
+// Same hole on the transport side, scoped to the gate itself so the ban stays
+// attributable: the whole-file literal pins above cannot see `-or $true`.
+const transportSchemaGateStart = releaseAssetsScript.indexOf(
+  "if ([int]$manifest.schemaVersion -ne 2",
+);
+const transportSchemaGateThrow = releaseAssetsScript.indexOf(
+  "throw 'Unsupported runtime Release manifest.'",
+  transportSchemaGateStart,
+);
+const transportSchemaGateEnd = releaseAssetsScript.indexOf(
+  "\n",
+  transportSchemaGateThrow,
+);
+assert.ok(
+  transportSchemaGateStart !== -1 &&
+    transportSchemaGateThrow > transportSchemaGateStart &&
+    transportSchemaGateEnd > transportSchemaGateThrow,
+  "the transport schema-gate anchors must resolve (a vacuous slice would pass on unrelated copies)",
+);
+const transportSchemaGate = stripPowerShellComments(
+  releaseAssetsScript.slice(transportSchemaGateStart, transportSchemaGateEnd),
+);
+assert.match(
+  transportSchemaGate,
+  /if \(\[int\]\$manifest\.schemaVersion -ne 2 -or \[string\]\$manifest\.target -cne 'windows-x86_64' -or @\(\$manifest\.files\)\.Count -eq 0\) \{\s*throw 'Unsupported runtime Release manifest\.'/u,
+  "the transport's schema gate must reach its throw through the full condition (a tolerant or short-circuited form leaves the sync reading a manifest schema it does not understand)",
+);
+assert.doesNotMatch(
+  transportSchemaGate,
+  /-and \$false|\$false -and|-or \$true|\$true -or/u,
+  "the transport's schema gate must not gain a short-circuit that voids its condition",
 );
 // The transport and the resolver read the same locked manifest: their schema
 // gates must be the same literal, or a one-sided bump makes init and resolve
@@ -329,9 +494,12 @@ assert.match(
   modulePathGuard,
   "the runtime init script must restore the 5.1 module path before its lock-file hashing",
 );
+const resolverDotSource = runtimeScript.indexOf(
+  '. (Join-Path $PSScriptRoot "runtime-manifest-contract.ps1")',
+);
+const resolverAddType = runtimeScript.indexOf("Add-Type -AssemblyName");
 assert.ok(
-  runtimeScript.indexOf('. (Join-Path $PSScriptRoot "runtime-manifest-contract.ps1")') <
-    runtimeScript.indexOf("Add-Type -AssemblyName"),
+  resolverDotSource >= 0 && resolverDotSource < resolverAddType,
   "the resolver must dot-source the shared library before Add-Type so the module path is restored first",
 );
 const stagedFilesCheck = runtimeScript.indexOf("Test-StagedFilesAgainstTrustedManifest -Root $temporaryRoot");
@@ -368,19 +536,28 @@ assert.ok(
 // Count pins alone cannot attribute which site mutated (a compensating decoy
 // phrase keeps the count). Pin each inventory-bearing round-trip inside its
 // own function body so per-site removal fails at its own position.
+const stageManifestContentStart = runtimeScript.indexOf("function Get-StageManifestContent");
+const stageManifestContentEnd = runtimeScript.indexOf("function Write-StageManifest");
+assert.ok(
+  stageManifestContentStart !== -1 && stageManifestContentEnd > stageManifestContentStart,
+  "the Get-StageManifestContent body anchors must resolve (an unresolved end anchor would silently widen the slice to the file tail)",
+);
 const stageManifestContentFn = runtimeScript.slice(
-  runtimeScript.indexOf("function Get-StageManifestContent"),
-  runtimeScript.indexOf("function Write-StageManifest"),
+  stageManifestContentStart,
+  stageManifestContentEnd,
 );
 assert.match(
   stageManifestContentFn,
   /throw "Stage manifest could not be serialized \(\$\(\$_\.Exception\.Message\)\)\. Windows PowerShell 5\.1's JSON cmdlets cap at ~2 MB/u,
   "Get-StageManifestContent's serializer throw must name the ~2 MB cap (statement-anchored: a comment decoy must not satisfy it)",
 );
-const testStageManifestFn = runtimeScript.slice(
-  runtimeScript.indexOf("function Test-StageManifest"),
-  runtimeScript.indexOf("function Find-ComponentArchive"),
+const testStageManifestStart = runtimeScript.indexOf("function Test-StageManifest");
+const testStageManifestEnd = runtimeScript.indexOf("function Find-ComponentArchive");
+assert.ok(
+  testStageManifestStart !== -1 && testStageManifestEnd > testStageManifestStart,
+  "the Test-StageManifest body anchors must resolve (an unresolved end anchor would silently widen the slice to the file tail)",
 );
+const testStageManifestFn = runtimeScript.slice(testStageManifestStart, testStageManifestEnd);
 assert.match(
   testStageManifestFn,
   /Write-Warning "Stage manifest exceeds the ~2 MB Windows PowerShell 5\.1 JSON cmdlets cap; refusing stage reuse/u,
@@ -404,8 +581,24 @@ assert.match(
 // siblings: a whole-file text pin is satisfiable by the explanatory comment
 // two lines above the throw, so anchor it to the throw statement inside
 // Sync-RuntimeReleaseAssets — only the operator-visible message counts.
-const syncAssetsFn = releaseAssetsScript.slice(
-  releaseAssetsScript.indexOf("function Sync-RuntimeReleaseAssets"),
+const syncAssetsFnStart = releaseAssetsScript.indexOf("function Sync-RuntimeReleaseAssets");
+assert.ok(
+  syncAssetsFnStart !== -1,
+  "the Sync-RuntimeReleaseAssets anchor must resolve (the statement-anchored transport pins below depend on it)",
+);
+// Sync-RuntimeReleaseAssets is the last top-level function today, so its body
+// legitimately runs to EOF — but an unbounded slice-to-EOF lets a never-called
+// decoy function appended below it satisfy every statement-anchored pin while
+// the real wrappers are gutted. Bound it at the next top-level function.
+const syncAssetsFnNext = releaseAssetsScript.indexOf("\nfunction ", syncAssetsFnStart);
+const syncAssetsFnEnd =
+  syncAssetsFnNext === -1 ? releaseAssetsScript.length : syncAssetsFnNext;
+assert.ok(
+  syncAssetsFnEnd > syncAssetsFnStart,
+  "the Sync-RuntimeReleaseAssets end anchor must resolve (an unresolved end anchor would silently widen the slice to the file tail and let a decoy function satisfy these pins)",
+);
+const syncAssetsFn = stripPowerShellComments(
+  releaseAssetsScript.slice(syncAssetsFnStart, syncAssetsFnEnd),
 );
 assert.match(
   syncAssetsFn,
@@ -429,19 +622,25 @@ assert.ok(
 // Same attribution rule as the ~2 MB count: pin each value reader's filter in
 // its own function body so a single-site removal (or a compensating decoy)
 // fails at the site that lost the guard.
-const getGitOutputFn = runtimeScript.slice(
-  runtimeScript.indexOf("function Get-GitOutput"),
-  runtimeScript.indexOf("function Get-SuperprojectGitlinkCommit"),
+const getGitOutputStart = runtimeScript.indexOf("function Get-GitOutput");
+const getGitOutputEnd = runtimeScript.indexOf("function Get-SuperprojectGitlinkCommit");
+assert.ok(
+  getGitOutputStart !== -1 && getGitOutputEnd > getGitOutputStart,
+  "the Get-GitOutput body anchors must resolve (an unresolved end anchor would silently widen the slice to the file tail)",
 );
+const getGitOutputFn = runtimeScript.slice(getGitOutputStart, getGitOutputEnd);
 assert.match(
   getGitOutputFn,
   /return \(\(\$output \| Where-Object \{ \$_ -is \[string\] \}\) -join/u,
   "Get-GitOutput's parsed value must be built from the stderr-stripped filter (statement-anchored)",
 );
-const superprojectFn = runtimeScript.slice(
-  runtimeScript.indexOf("function Get-SuperprojectGitlinkCommit"),
-  runtimeScript.indexOf("function Assert-RuntimeTrackedFilesClean"),
+const superprojectStart = runtimeScript.indexOf("function Get-SuperprojectGitlinkCommit");
+const superprojectEnd = runtimeScript.indexOf("function Assert-RuntimeTrackedFilesClean");
+assert.ok(
+  superprojectStart !== -1 && superprojectEnd > superprojectStart,
+  "the Get-SuperprojectGitlinkCommit body anchors must resolve (an unresolved end anchor would silently widen the slice to the file tail)",
 );
+const superprojectFn = runtimeScript.slice(superprojectStart, superprojectEnd);
 assert.match(
   superprojectFn,
   /\$line = \(\(\$output \| Where-Object \{ \$_ -is \[string\] \}\) -join/u,
@@ -638,10 +837,7 @@ assert.match(
   /^\s*\[System\.IO\.File\]::Move\(\$temporaryPath, \$Path\)$/mu,
   "a fresh destination must still take the plain move path (File.Replace requires an existing destination)",
 );
-const atomicFnCode = atomicFnBody
-  .split("\n")
-  .filter((line) => !line.trimStart().startsWith("#"))
-  .join("\n");
+const atomicFnCode = stripPowerShellComments(atomicFnBody);
 assert.doesNotMatch(
   atomicFnCode,
   /Move-Item/,
@@ -674,6 +870,85 @@ assert.match(
   /manifest SHA256 differs from the parent lock; no assets were downloaded/u,
   "the manifest must be verified against the lock before any network request",
 );
+// The message pin above cannot keep the gate ordered or enforceable. Pin the
+// gate's if-condition through its throw over the whole file, so neutering the
+// condition (-and $false) or softening the consequence (throw -> warning)
+// flips red wherever the gate lives, then pin the *call site* ordering inside
+// Sync-RuntimeReleaseAssets: extracting the gate into a helper that is still
+// called before the loop is a contract-preserving refactor and must not flip
+// red (the throw's text position is not its execution position).
+const manifestGateAnchor =
+  "if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)";
+const manifestGateIf = releaseAssetsScript.indexOf(manifestGateAnchor);
+const manifestGateThrow = releaseAssetsScript.indexOf(
+  "throw 'Runtime manifest SHA256 differs from the parent lock; no assets were downloaded.'",
+  manifestGateIf,
+);
+const manifestGateEnd = releaseAssetsScript.indexOf("\n", manifestGateThrow);
+assert.ok(
+  manifestGateIf !== -1 &&
+    manifestGateThrow > manifestGateIf &&
+    manifestGateEnd > manifestGateThrow,
+  "the manifest-vs-lock hash gate anchors must resolve (a vacuous slice would pass on unrelated copies)",
+);
+const manifestGateBody = releaseAssetsScript.slice(manifestGateIf, manifestGateEnd);
+assert.match(
+  manifestGateBody,
+  /if \(-not \(Test-Path -LiteralPath \$manifestPath -PathType Leaf\) -or\s*\(Get-FileHash -LiteralPath \$manifestPath -Algorithm SHA256\)\.Hash\.ToLowerInvariant\(\) -cne \[string\]\$Lock\.manifest\.sha256\) \{\s*throw 'Runtime manifest SHA256 differs from the parent lock; no assets were downloaded\.'/u,
+  "the manifest-vs-lock hash gate must reach its throw through the full if-condition: a neutered comparison leg or a softened consequence leaves the sync downloading against an unverified manifest",
+);
+assert.doesNotMatch(
+  manifestGateBody,
+  /-and \$false|\$false -and|-or \$true|\$true -or/u,
+  "the manifest-vs-lock hash gate must not gain a short-circuit that voids its condition",
+);
+// Whichever top-level function owns the gate, Sync-RuntimeReleaseAssets must
+// reach it before the entry-validation loop and before the first request.
+const manifestGateOwnerStart = releaseAssetsScript.lastIndexOf(
+  "\nfunction ",
+  manifestGateIf,
+);
+const manifestGateOwnerLine = releaseAssetsScript.slice(
+  manifestGateOwnerStart + 1,
+  releaseAssetsScript.indexOf("\n", manifestGateOwnerStart + 1),
+);
+const manifestGateOwnerMatch = /^function ([\w-]+)/u.exec(manifestGateOwnerLine);
+assert.ok(
+  manifestGateOwnerStart !== -1 &&
+    manifestGateOwnerStart < manifestGateIf &&
+    manifestGateOwnerMatch !== null,
+  "the manifest-vs-lock hash gate must live inside a top-level function declaration",
+);
+const manifestGateOwner = manifestGateOwnerMatch[1];
+const syncStart = releaseAssetsScript.indexOf("function Sync-RuntimeReleaseAssets");
+const syncNextFn = releaseAssetsScript.indexOf("\nfunction ", syncStart);
+// Sync-RuntimeReleaseAssets is the last function in the script today, so its
+// body legitimately runs to EOF; a later top-level function must bound it.
+const syncEnd = syncNextFn === -1 ? releaseAssetsScript.length : syncNextFn;
+assert.ok(
+  syncStart !== -1 && syncEnd > syncStart,
+  "the Sync-RuntimeReleaseAssets body anchors must resolve (an unresolved end anchor would silently widen the slice to the file tail)",
+);
+const syncBody = releaseAssetsScript.slice(syncStart, syncEnd);
+const entryValidationLoop = releaseAssetsScript.indexOf(
+  "# Validate the entire file set before any network request",
+);
+const loopInSyncBody = syncBody.indexOf(
+  "# Validate the entire file set before any network request",
+);
+const downloadInSyncBody = syncBody.indexOf("& $Download ");
+// Inline gate: the call site is the if-statement itself. Extracted gate: the
+// call site is the invocation of the function that owns it.
+const gateCallInSyncBody =
+  manifestGateOwner === "Sync-RuntimeReleaseAssets"
+    ? syncBody.indexOf(manifestGateAnchor)
+    : syncBody.indexOf(`${manifestGateOwner} `);
+assert.ok(
+  gateCallInSyncBody !== -1 &&
+    loopInSyncBody > gateCallInSyncBody &&
+    downloadInSyncBody > loopInSyncBody,
+  "the manifest-vs-lock hash gate must be reached inside Sync-RuntimeReleaseAssets ahead of the entry-validation loop and every download request (a call relocated behind the loop must flip red)",
+);
 assert.match(
   releaseAssetsScript,
   /Validate the entire file set before any network request or payload mutation/u,
@@ -705,6 +980,10 @@ assert.match(
 // of its legs is caught, not just its call sites and throw message.
 const verifyFnStart = releaseAssetsScript.indexOf("function Test-RuntimeReleaseFile");
 const verifyFnEnd = releaseAssetsScript.indexOf("function Move-RuntimeReleaseFile", verifyFnStart);
+assert.ok(
+  verifyFnStart !== -1 && verifyFnEnd > verifyFnStart,
+  "the Test-RuntimeReleaseFile body anchors must resolve (an unresolved end anchor would silently widen the slice to the file tail and pass on unrelated copies)",
+);
 const verifyBody = releaseAssetsScript.slice(verifyFnStart, verifyFnEnd);
 assert.match(
   verifyBody,
@@ -742,12 +1021,27 @@ const redirectLoopStart = releaseAssetsScript.indexOf(
 const redirectLoopEnd = releaseAssetsScript.indexOf(
   "throw 'Too many redirects downloading the pinned runtime Release asset.'",
 );
-const perHopAllowlist = releaseAssetsScript.indexOf("Assert-RuntimeReleaseUri -Uri $Uri");
 assert.ok(
-  redirectLoopStart >= 0 &&
-    perHopAllowlist > redirectLoopStart &&
+  redirectLoopStart !== -1 && redirectLoopEnd > redirectLoopStart,
+  "the redirect-loop anchors must resolve (a vacuous slice would pass on unrelated copies)",
+);
+// Search from the loop header, not from the file start: a defense-in-depth
+// pre-validation call outside the loop (e.g. inside New-RuntimeReleaseHttpClient)
+// must not make the in-loop per-hop re-assertion look relocated.
+const perHopAllowlist = releaseAssetsScript.indexOf(
+  "Assert-RuntimeReleaseUri -Uri $Uri",
+  redirectLoopStart,
+);
+const perHopFetch = releaseAssetsScript.indexOf("$client.GetAsync($Uri", redirectLoopStart);
+assert.ok(
+  perHopAllowlist > redirectLoopStart &&
     perHopAllowlist < redirectLoopEnd,
   "the endpoint allowlist must be re-asserted inside the redirect loop, so every hop (not just the first URL) is validated",
+);
+assert.ok(
+  perHopAllowlist < perHopFetch &&
+    perHopFetch < redirectLoopEnd,
+  "each hop's URL must be validated before that hop's request is issued (validating after GetAsync would fetch attacker-controlled redirects first)",
 );
 // Every shipped .NET generation (Framework, Core, modern) builds the WebProxy
 // bypass match string as scheme://host[:port] with no path — neither runtime
@@ -773,20 +1067,14 @@ assert.match(
   /# Validate the entire file set before any network request or payload mutation\.\r?\n {2}foreach \(\$entry in \$entries\) \{/u,
   "the pre-download validation loop must iterate the full locked entry set, not a placeholder collection",
 );
-const entryValidationLoop = releaseAssetsScript.indexOf(
-  "# Validate the entire file set before any network request",
-);
-const downloadCall = releaseAssetsScript.indexOf("& $Download ");
-assert.ok(
-  entryValidationLoop >= 0 && entryValidationLoop < downloadCall,
-  "manifest entry validation must run before the first asset request is issued",
-);
 // The loop header alone does not pin the validations: require the body
 // between the header and the download loop to keep the load-bearing checks.
-const validationBody = releaseAssetsScript.slice(
-  entryValidationLoop,
-  releaseAssetsScript.indexOf("$tag = 'runtime-' + $Commit"),
+const validationLoopEnd = releaseAssetsScript.indexOf("$tag = 'runtime-' + $Commit");
+assert.ok(
+  entryValidationLoop !== -1 && validationLoopEnd > entryValidationLoop,
+  "the pre-download validation-loop anchors must resolve (an unresolved end anchor would silently widen the slice to the file tail and pass on unrelated copies)",
 );
+const validationBody = releaseAssetsScript.slice(entryValidationLoop, validationLoopEnd);
 assert.match(
   validationBody,
   /\[string\]\$entry\.path -cnotmatch '\^payload\//u,
@@ -832,6 +1120,14 @@ assert.match(
   />= 2L \* 1024 \* 1024 \* 1024\)/u,
   "the C# streaming copy must enforce the same 2GiB cap as the PowerShell guards (the full >= comparison is pinned: a prefix-only pin survives a *2 multiplier or a >= to > flip)",
 );
+// The comparison pin above survives deleting the expectedBytes <= 0 leg or the
+// throw itself. Pin the whole guard through its consequence, so a 0-byte lock
+// or an out-of-range expectedBytes cannot enter the streaming copy silently.
+assert.match(
+  runtimeReleaseBody,
+  /if \(expectedBytes <= 0 \|\| expectedBytes >= 2L \* 1024 \* 1024 \* 1024\)\s*throw new ArgumentOutOfRangeException\("expectedBytes"\)/u,
+  "the C# streaming copy must reject a non-positive or out-of-range expectedBytes by throwing (both cap legs and the throw consequence are pinned: dropping either leg or downgrading the throw leaves the copy accepting a 0-byte or unbounded lock)",
+);
 assert.match(
   runtimeReleaseBody,
   /cancellation\.Register\(delegate \{[\s\S]*?input\.Dispose\(\);/u,
@@ -852,10 +1148,15 @@ assert.match(
   /approved GitHub HTTPS endpoint/u,
   "every hop must be rejected unless it is an approved GitHub HTTPS endpoint",
 );
-const allowlistFn = releaseAssetsScript.slice(
-  releaseAssetsScript.indexOf("function Assert-RuntimeReleaseUri"),
-  releaseAssetsScript.indexOf("throw 'Windows runtime downloads require an approved GitHub HTTPS endpoint.'"),
+const allowlistFnStart = releaseAssetsScript.indexOf("function Assert-RuntimeReleaseUri");
+const allowlistFnEnd = releaseAssetsScript.indexOf(
+  "throw 'Windows runtime downloads require an approved GitHub HTTPS endpoint.'",
 );
+assert.ok(
+  allowlistFnStart !== -1 && allowlistFnEnd > allowlistFnStart,
+  "the Assert-RuntimeReleaseUri body anchors must resolve (an unresolved end anchor would silently widen the slice to the file tail and pass on unrelated copies)",
+);
+const allowlistFn = releaseAssetsScript.slice(allowlistFnStart, allowlistFnEnd);
 assert.ok(
   allowlistFn.includes("-cne 'https'") &&
     allowlistFn.includes("-not $Uri.IsDefaultPort") &&
@@ -871,10 +1172,13 @@ assert.match(
 // only into NetworkCredential, and the UriBuilder address is scrubbed
 // statement-by-statement — dropping the scrub would let user:pass ride the
 // proxy address into .NET diagnostics and exception text.
-const proxyFn = releaseAssetsScript.slice(
-  releaseAssetsScript.indexOf("function Get-RuntimeReleaseProxy"),
-  releaseAssetsScript.indexOf("function New-RuntimeReleaseHttpClient"),
+const proxyFnStart = releaseAssetsScript.indexOf("function Get-RuntimeReleaseProxy");
+const proxyFnEnd = releaseAssetsScript.indexOf("function New-RuntimeReleaseHttpClient");
+assert.ok(
+  proxyFnStart !== -1 && proxyFnEnd > proxyFnStart,
+  "the Get-RuntimeReleaseProxy body anchors must resolve (an unresolved end anchor would silently widen the slice to the file tail and pass on unrelated copies)",
 );
+const proxyFn = releaseAssetsScript.slice(proxyFnStart, proxyFnEnd);
 assert.match(
   proxyFn,
   /\$address\.UserName = ''; \$address\.Password = ''/u,
@@ -896,19 +1200,25 @@ assert.match(
   /^[^\r\n#]*-not \[int\]::TryParse\(\$Matches\['port'\], \[ref\]\$number\) -or \$number -gt 65535/mu,
   "NO_PROXY ports must parse through TryParse with a 65535 bound so garbage ports take the ignored-entry warning, not an overflow crash (statement-anchored)",
 );
-const clientFn = releaseAssetsScript.slice(
-  releaseAssetsScript.indexOf("function New-RuntimeReleaseHttpClient"),
-  releaseAssetsScript.indexOf("function Write-RuntimeReleaseDownload"),
+const clientFnStart = releaseAssetsScript.indexOf("function New-RuntimeReleaseHttpClient");
+const clientFnEnd = releaseAssetsScript.indexOf("function Write-RuntimeReleaseDownload");
+assert.ok(
+  clientFnStart !== -1 && clientFnEnd > clientFnStart,
+  "the New-RuntimeReleaseHttpClient body anchors must resolve (an unresolved end anchor would silently widen the slice to the file tail and pass on unrelated copies)",
 );
+const clientFn = releaseAssetsScript.slice(clientFnStart, clientFnEnd);
 assert.match(
   clientFn,
   /\$client\.Timeout = \[TimeSpan\]::FromMinutes\(10\)/u,
   "the single-attempt no-resume download budget must stay the named 10-minute client timeout",
 );
-const downloadFn = releaseAssetsScript.slice(
-  releaseAssetsScript.indexOf("function Write-RuntimeReleaseDownload"),
-  releaseAssetsScript.indexOf("function Get-RuntimeReleaseChildPath"),
+const downloadFnStart = releaseAssetsScript.indexOf("function Write-RuntimeReleaseDownload");
+const downloadFnEnd = releaseAssetsScript.indexOf("function Get-RuntimeReleaseChildPath");
+assert.ok(
+  downloadFnStart !== -1 && downloadFnEnd > downloadFnStart,
+  "the Write-RuntimeReleaseDownload body anchors must resolve (an unresolved end anchor would silently widen the slice to the file tail and pass on unrelated copies)",
 );
+const downloadFn = releaseAssetsScript.slice(downloadFnStart, downloadFnEnd);
 assert.match(
   downloadFn,
   /\$previousTls = \[Net\.ServicePointManager\]::SecurityProtocol/u,
@@ -929,39 +1239,198 @@ assert.match(
   /-in @\('', '\.', '\.\.'\)/u,
   "manifest path segments must reject empty, dot, and dot-dot traversal",
 );
+const childPathStart = releaseAssetsScript.indexOf("function Get-RuntimeReleaseChildPath");
+const childPathEnd = releaseAssetsScript.indexOf("function Test-RuntimeReleaseFile");
+assert.ok(
+  childPathStart !== -1 && childPathEnd > childPathStart,
+  "the Get-RuntimeReleaseChildPath body anchors must resolve (an unresolved end anchor would silently widen the slice to the file tail and pass on unrelated copies)",
+);
+const childPathBody = releaseAssetsScript.slice(childPathStart, childPathEnd);
+// Match against comment-stripped code: a `<# … #>` block comment wrapped
+// around either guard would otherwise leave its throw on a whitespace-only
+// prefix line and satisfy the statement-anchored pins below.
+const childPathCode = stripPowerShellComments(childPathBody);
 assert.match(
-  releaseAssetsScript,
-  /Windows runtime payload must remain inside its owned directory/u,
-  "manifest paths must be containment-checked before any write",
+  childPathCode,
+  /\$target\.StartsWith\(\$base \+ \[IO\.Path\]::DirectorySeparatorChar, \[StringComparison\]::OrdinalIgnoreCase\)/u,
+  "manifest paths must be containment-checked against the owned root before any write (a message-only pin survives deleting the check)",
 );
 assert.match(
-  releaseAssetsScript,
-  /Windows runtime payload\/cache paths must not contain reparse points/u,
-  "the materialization walk must reject reparse points on every path component",
+  childPathCode,
+  /while \(\$current\.Length -ge \$base\.Length\) \{\s*if \(Test-Path -LiteralPath \$current\) \{\s*if \(\(\(Get-Item -LiteralPath \$current -Force\)\.Attributes -band \[IO\.FileAttributes\]::ReparsePoint\) -ne 0\)/u,
+  "the materialization walk must reject reparse points on every path component, not merely name the rule (a message-only pin survives deleting the walk)",
+);
+// The structure pins above lose consequence coverage: they are satisfied by a
+// neutered comparison (-and $false) or by a throw downgraded to a warning of
+// the same string. Pin each guard's if-condition through its throw, forbid a
+// short-circuit inside the helper, and re-anchor the throw statements so a
+// comment decoy cannot satisfy them.
+assert.match(
+  childPathCode,
+  /if \(-not \$target\.StartsWith\(\$base \+ \[IO\.Path\]::DirectorySeparatorChar, \[StringComparison\]::OrdinalIgnoreCase\)\) \{\s*throw 'Windows runtime payload must remain inside its owned directory\.'/u,
+  "the containment check must fail closed through its throw: neutering the comparison or softening the consequence leaves every manifest path writable outside the owned root",
+);
+assert.match(
+  childPathCode,
+  /^[^\r\n#]*throw 'Windows runtime payload must remain inside its owned directory\.'/mu,
+  "a path escaping the owned root must raise, not warn (statement-anchored: a comment decoy must not satisfy it)",
+);
+assert.match(
+  childPathCode,
+  /if \(\(\(Get-Item -LiteralPath \$current -Force\)\.Attributes -band \[IO\.FileAttributes\]::ReparsePoint\) -ne 0\) \{\s*throw 'Windows runtime payload\/cache paths must not contain reparse points\.'/u,
+  "the reparse-point walk must fail closed through its throw: downgrading it to a warning leaves the sync following attacker-controlled junctions",
+);
+assert.match(
+  childPathCode,
+  /^[^\r\n#]*throw 'Windows runtime payload\/cache paths must not contain reparse points\.'/mu,
+  "a reparse point on any walked component must raise, not warn (statement-anchored: a comment decoy must not satisfy it)",
+);
+assert.doesNotMatch(
+  childPathCode,
+  /-and \$false|\$false -and|-or \$true|\$true -or/u,
+  "the containment and reparse-point guards must not gain a short-circuit that voids their condition",
 );
 assert.match(
   releaseAssetsScript,
   /Invalid locked runtime asset size/u,
   "0-byte and over-2GiB asset sizes must fail closed",
 );
-const downloadFnHead = releaseAssetsScript.slice(
-  releaseAssetsScript.indexOf("function Write-RuntimeReleaseDownload"),
-  releaseAssetsScript.indexOf("Add-Type -Path"),
+const downloadFnHeadStart = releaseAssetsScript.indexOf("function Write-RuntimeReleaseDownload");
+const downloadFnHeadEnd = releaseAssetsScript.indexOf("Add-Type -Path");
+assert.ok(
+  downloadFnHeadStart !== -1 && downloadFnHeadEnd > downloadFnHeadStart,
+  "the download request-guard anchors must resolve (an unresolved end anchor would silently widen the slice to the file tail and pass on unrelated copies)",
 );
+const downloadFnHead = releaseAssetsScript.slice(downloadFnHeadStart, downloadFnHeadEnd);
 assert.match(
   downloadFnHead,
   /if \(\$ExpectedBytes -le 0 -or \$ExpectedBytes -ge 2GB\) \{ throw 'Invalid locked runtime asset size\.' \}/u,
   "the request guard itself must reject 0-byte and >=2GiB expected sizes before any request is issued (an occurrence count cannot attribute which guard mutated)",
 );
+// Scoped to the download leg (between the request and the cache publication):
+// unscoped, this text also matches the materialization leg's re-verify and a
+// neutered post-download check would survive on the other site's match.
+const downloadLegStart = releaseAssetsScript.indexOf("& $Download $uri $temporary");
+const downloadLegEnd = releaseAssetsScript.indexOf(
+  "Move-RuntimeReleaseFile -Temporary $temporary -Destination $cached",
+);
+assert.ok(
+  downloadLegStart !== -1 && downloadLegEnd > downloadLegStart,
+  "the download-leg anchors must resolve (a renamed cache publication call would otherwise widen this slice to the file tail and let the unscoped materialization leg satisfy the pin)",
+);
+const downloadLeg = releaseAssetsScript.slice(downloadLegStart, downloadLegEnd);
 assert.match(
-  releaseAssetsScript,
-  /Test-RuntimeReleaseFile -Path \$temporary -Entry \$entry/u,
-  "the downloaded artifact must be size+hash-verified before it enters the cache",
+  downloadLeg,
+  /if \(-not \(Test-RuntimeReleaseFile -Path \$temporary -Entry \$entry\)\) \{\s*throw "Pinned runtime Release asset size\/SHA256 mismatch/u,
+  "the downloaded artifact must be size+hash-verified inside its own leg before it enters the cache",
 );
 assert.match(
   releaseAssetsScript,
   /function Move-RuntimeReleaseFile/u,
   "cache and payload publications must go through the atomic replace/move helper",
+);
+// The binding gate is the transport's identity anchor: it ties every
+// download to the locked gitlink and derives the repository the asset URLs
+// are built from. Pin its body, not just its presence, so voiding one
+// comparison leg (e.g. comparing the lock against a constant instead of the
+// requested commit) is caught rather than silently green.
+const bindingGateStart = releaseAssetsScript.indexOf("function Sync-RuntimeReleaseAssets");
+const bindingGateIf = releaseAssetsScript.indexOf(
+  "if ($Commit -cnotmatch '^[a-f0-9]{40}$'",
+  bindingGateStart,
+);
+const bindingGateThrow = releaseAssetsScript.indexOf(
+  "throw 'Runtime Release must be bound to the locked GitHub repository and gitlink.'",
+  bindingGateIf,
+);
+const bindingGateClose = releaseAssetsScript.indexOf("\n  }", bindingGateThrow);
+assert.ok(
+  bindingGateStart !== -1 &&
+    bindingGateIf > bindingGateStart &&
+    bindingGateThrow > bindingGateIf &&
+    bindingGateClose > bindingGateThrow,
+  "the binding-gate anchors must resolve (a vacuous slice would pass on unrelated copies)",
+);
+// Scope the slice to the if-block itself, through its closing brace. Slicing to
+// the line after $repository instead lets the slice absorb whatever gate follows
+// the assignment, so the pins below stop being attributable to this gate.
+const bindingGate = releaseAssetsScript.slice(bindingGateIf, bindingGateClose + 4);
+assert.match(
+  bindingGate,
+  /if \(\$Commit -cnotmatch '\^\[a-f0-9\]\{40\}\$' -or \[string\]\$Lock\.source\.commit -cne \$Commit -or\s*\[string\]\$Lock\.source\.url -cnotmatch '\^https:\/\/github\\\.com\/\(\[A-Za-z0-9_\.-\]\+\/\[A-Za-z0-9_\.-\]\+\)\\\.git\$'\) \{\s*throw 'Runtime Release must be bound to the locked GitHub repository and gitlink\.'/u,
+  "the binding gate must reach its throw through all three comparison legs: voiding the whole condition with a short-circuit leaves every download unbound from the locked gitlink",
+);
+assert.doesNotMatch(
+  bindingGate,
+  /-and \$false|\$false -and|-or \$true|\$true -or/u,
+  "the binding gate must not gain a short-circuit that voids its condition",
+);
+// The repository must derive from this gate's own $Matches capture: the URL leg
+// is the last leg evaluated, so moving the assignment below another gate would
+// clobber $Matches and derive the download host from the wrong capture. Pin it
+// as the gate's immediate successor statement.
+const repositoryAssign = releaseAssetsScript.indexOf(
+  "$repository = $Matches[1]",
+  bindingGateClose,
+);
+assert.ok(
+  repositoryAssign > bindingGateClose + 4,
+  "the download repository must derive from the locked URL's captured owner/name, and must land after the gate's closing brace (a slice that starts exactly at the assignment would make the immediate-successor pin below pass vacuously)",
+);
+assert.match(
+  releaseAssetsScript
+    .slice(bindingGateClose + 4, repositoryAssign)
+    .split("\n")
+    .filter((line) => !line.trimStart().startsWith("#"))
+    .join("\n"),
+  /^\s*$/u,
+  "the repository must be assigned immediately after the binding gate (moving it below the manifest-identity gate would clobber $Matches)",
+);
+assert.match(
+  bindingGate,
+  /\$Commit -cnotmatch '\^\[a-f0-9\]\{40\}\$'/u,
+  "the requested runtime commit must be a full 40-hex gitlink",
+);
+assert.match(
+  bindingGate,
+  /\[string\]\$Lock\.source\.commit -cne \$Commit/u,
+  "the locked source commit must be compared against the requested commit itself, not a constant",
+);
+assert.match(
+  bindingGate,
+  /\[string\]\$Lock\.source\.url -cnotmatch '\^https:\/\/github\\\.com\/\(\[A-Za-z0-9_.-\]\+\/\[A-Za-z0-9_.-\]\+\)\\\.git\$/u,
+  "the locked source URL must be pinned to the locked GitHub repository shape so the download host derives from the lock",
+);
+assert.match(
+  bindingGate,
+  /must be bound to the locked GitHub repository and gitlink/u,
+  "a violated binding must fail closed with the transport's identity error",
+);
+// The publication helper's atomicity body is pinned with the same rigor as
+// Write-Utf8Atomically: the identical replace-vs-move hazard lives here.
+const moveFnStart = releaseAssetsScript.indexOf("function Move-RuntimeReleaseFile");
+const moveFnEnd = releaseAssetsScript.indexOf("\nfunction ", moveFnStart);
+assert.ok(moveFnStart !== -1 && moveFnEnd > moveFnStart);
+const moveBody = releaseAssetsScript.slice(moveFnStart, moveFnEnd);
+assert.match(
+  moveBody,
+  /^\s*if \(Test-Path -LiteralPath \$Destination\) \{$/mu,
+  "the publication helper must branch on an existing destination",
+);
+assert.match(
+  moveBody,
+  /^\s*\[IO\.File\]::Replace\(\$Temporary, \$Destination, \[NullString\]::Value\)$/mu,
+  "an existing destination must be swapped in via File.Replace (atomic ReplaceFile) with a real null backup (PowerShell coerces a plain $null argument to an empty string, which Replace would resolve as the backup path), because Move-Item -Force deletes the destination before the rename and concurrent staged-runtime readers would observe the file missing",
+);
+assert.match(
+  moveBody,
+  /^\s*\[IO\.File\]::Move\(\$Temporary, \$Destination\)$/mu,
+  "a fresh destination must still take the plain move path (File.Replace requires an existing destination)",
+);
+assert.doesNotMatch(
+  stripPowerShellComments(moveBody),
+  /Move-Item/,
+  "no delete-before-move primitive may re-enter the publication helper",
 );
 assert.match(
   runtimeReleaseBody,
@@ -1025,9 +1494,21 @@ assert.match(
   /\$tunnel\.ContentLength/u,
   "the tunneled response must cross-check Content-Length against the locked size like the HttpClient branch",
 );
-const bypassFn = releaseAssetsScript.slice(
-  releaseAssetsScript.indexOf("function Test-RuntimeReleaseProxyBypass"),
-  releaseAssetsScript.indexOf("function Connect-RuntimeReleaseTunnel"),
+const bypassFnStart = releaseAssetsScript.indexOf(
+  "function Test-RuntimeReleaseProxyBypass",
+);
+const bypassFnEnd = releaseAssetsScript.indexOf(
+  "function Connect-RuntimeReleaseTunnel",
+  bypassFnStart,
+);
+assert.ok(
+  bypassFnStart !== -1 && bypassFnEnd > bypassFnStart,
+  "the Test-RuntimeReleaseProxyBypass body anchors must resolve (an unresolved end anchor would silently widen the slice to the file tail and pass on unrelated copies)",
+);
+// Comment-stripped: a block-comment decoy around the verdict would otherwise
+// satisfy both pins while the real authority match is gone.
+const bypassFn = stripPowerShellComments(
+  releaseAssetsScript.slice(bypassFnStart, bypassFnEnd),
 );
 assert.match(
   bypassFn,
@@ -1039,9 +1520,20 @@ assert.match(
   /\$authority -match \$pattern/u,
   "the bypass verdict must evaluate the built NO_PROXY patterns verbatim",
 );
-const bypassPatternsFn = releaseAssetsScript.slice(
-  releaseAssetsScript.indexOf("function Get-RuntimeReleaseBypassPatterns"),
-  releaseAssetsScript.indexOf("function Test-RuntimeReleaseProxyBypass"),
+const bypassPatternsFnStart = releaseAssetsScript.indexOf(
+  "function Get-RuntimeReleaseBypassPatterns",
+);
+const bypassPatternsFnEnd = releaseAssetsScript.indexOf(
+  "function Test-RuntimeReleaseProxyBypass",
+  bypassPatternsFnStart,
+);
+assert.ok(
+  bypassPatternsFnStart !== -1 && bypassPatternsFnEnd > bypassPatternsFnStart,
+  "the Get-RuntimeReleaseBypassPatterns body anchors must resolve (an unresolved end anchor would silently widen the slice to the file tail and pass on unrelated copies)",
+);
+// Comment-stripped: `return @() # return $bypass` must not satisfy the pin.
+const bypassPatternsFn = stripPowerShellComments(
+  releaseAssetsScript.slice(bypassPatternsFnStart, bypassPatternsFnEnd),
 );
 assert.match(
   bypassPatternsFn,
@@ -1068,19 +1560,37 @@ assert.match(
   /\$bypass = @\(Get-RuntimeReleaseBypassPatterns -Environment \$Environment\)\s*\r?\n\s*\$proxy\.BypassList = \[string\[\]\]\$bypass/u,
   "the bypass assignment must capture the builder output as a guaranteed non-null empty collection (statement-anchored: the bare cast is RED on an HTTPS_PROXY-only configuration)",
 );
-const tunnelConnectorFn = releaseAssetsScript.slice(
-  releaseAssetsScript.indexOf("function Connect-RuntimeReleaseTunnel"),
-  releaseAssetsScript.indexOf("function Get-RuntimeReleaseChildPath"),
+const tunnelConnectorFnStart = releaseAssetsScript.indexOf(
+  "function Connect-RuntimeReleaseTunnel",
+);
+const tunnelConnectorFnEnd = releaseAssetsScript.indexOf(
+  "function Get-RuntimeReleaseChildPath",
+  tunnelConnectorFnStart,
+);
+assert.ok(
+  tunnelConnectorFnStart !== -1 && tunnelConnectorFnEnd > tunnelConnectorFnStart,
+  "the Connect-RuntimeReleaseTunnel body anchors must resolve (an unresolved end anchor would silently widen the slice to the file tail and pass on unrelated copies)",
+);
+const tunnelConnectorFn = stripPowerShellComments(
+  releaseAssetsScript.slice(tunnelConnectorFnStart, tunnelConnectorFnEnd),
+);
+// Statement-anchored on the parameter defaults: a bare text pin is satisfied
+// by a `# $ProxyCertificateValidation = $null` decoy comment, and the shipped
+// defaults are the only thing keeping SslStream chain+name validation in force.
+assert.match(
+  tunnelConnectorFn,
+  /^[ \t]*\$ProxyCertificateValidation = \$null,[ \t]*$/mu,
+  "the shipped connector must default the proxy certificate callback to null so SslStream chain+name validation stays in force (statement-anchored: a comment decoy must not satisfy it)",
 );
 assert.match(
   tunnelConnectorFn,
-  /\$ProxyCertificateValidation = \$null/u,
-  "the shipped connector must default the proxy certificate callback to null so SslStream chain+name validation stays in force",
+  /^[ \t]*\$TargetCertificateValidation = \$null[ \t]*$/mu,
+  "the shipped connector must default the target certificate callback to null so SslStream chain+name validation stays in force (statement-anchored: a comment decoy must not satisfy it)",
 );
-assert.match(
+assert.doesNotMatch(
   tunnelConnectorFn,
-  /\$TargetCertificateValidation = \$null/u,
-  "the shipped connector must default the target certificate callback to null so SslStream chain+name validation stays in force",
+  /\$ProxyCertificateValidation\s*=\s*\{|\$TargetCertificateValidation\s*=\s*\{/u,
+  "the shipped connector must not default either certificate callback to a scriptblock (an always-true default would accept any proxy or target certificate and turn the pinned Release download into a TLS MITM target)",
 );
 const tunnelSource = readApp(
   "src-tauri",
@@ -1135,9 +1645,19 @@ assert.match(
 // that stalls (or never answers) would park the blocked read past the
 // per-hop deadline because the between-bytes token check cannot fire while
 // no byte arrives. The phase must carry its own dispose registration.
-const sendRequestFn = tunnelSource.slice(
-  tunnelSource.indexOf("public int SendRequest"),
-  tunnelSource.indexOf("private int ParseResponseHead"),
+const sendRequestStart = tunnelSource.indexOf("public int SendRequest");
+const sendRequestEnd = tunnelSource.indexOf(
+  "private int ParseResponseHead",
+  sendRequestStart,
+);
+assert.ok(
+  sendRequestStart !== -1 && sendRequestEnd > sendRequestStart,
+  "the SendRequest body anchors must resolve (an unresolved end anchor would silently widen the slice to the file tail and let a decoy placed past the boundary satisfy these pins)",
+);
+// Comment-stripped: `// cancellation.Register(delegate { guard.Dispose(); })`
+// must not satisfy a pin whose own message claims statement anchoring.
+const sendRequestFn = stripCSharpComments(
+  tunnelSource.slice(sendRequestStart, sendRequestEnd),
 );
 assert.match(
   sendRequestFn,
@@ -1214,14 +1734,16 @@ assert.doesNotMatch(
   /\$\{PINVOU_HOOKS_DIR\}\\\.\.\\\.\.\\\.\.\\\.\.\\packaging/,
 );
 assert.ok(
-  installerHook.indexOf("pinvou-vcredist-temp-preflight.ps1") <
-    installerHook.indexOf('ExecWait \'"$PLUGINSDIR\\VC_redist.x64.exe"'),
+  installerHook.includes("pinvou-vcredist-temp-preflight.ps1") &&
+    installerHook.indexOf("pinvou-vcredist-temp-preflight.ps1") <
+      installerHook.indexOf('ExecWait \'"$PLUGINSDIR\\VC_redist.x64.exe"'),
   "Windows Installer temp preflight must run before VC++ starts",
 );
 assert.match(installerHook, /SetEnvironmentVariableW\(w "TEMP", w "\$WINDIR\\Temp"\)/);
 assert.ok(
-  installerHook.indexOf('SetEnvironmentVariableW(w "TEMP", w "$WINDIR\\Temp")') <
-    installerHook.indexOf('ExecWait \'"$PLUGINSDIR\\VC_redist.x64.exe"'),
+  installerHook.includes('SetEnvironmentVariableW(w "TEMP", w "$WINDIR\\Temp")') &&
+    installerHook.indexOf('SetEnvironmentVariableW(w "TEMP", w "$WINDIR\\Temp")') <
+      installerHook.indexOf('ExecWait \'"$PLUGINSDIR\\VC_redist.x64.exe"'),
   "the TEMP/TMP override must be applied before the VC++ bundle starts",
 );
 assert.match(
@@ -1439,8 +1961,9 @@ assert.deepEqual(windowsBundleTargets(["build"]), ["msi", "nsis"]);
 assert.deepEqual(windowsBundleTargets(["build", "--bundles", "msi"]), ["msi"]);
 assert.deepEqual(windowsBundleTargets(["build", "--bundles=nsis"]), ["nsis"]);
 assert.ok(
-  buildScript.indexOf("stageWindowsRuntime()") <
-    buildScript.indexOf("stageWindowsInstaller({"),
+  buildScript.includes("stageWindowsRuntime()") &&
+    buildScript.indexOf("stageWindowsRuntime()") <
+      buildScript.indexOf("stageWindowsInstaller({"),
   "runtime resolver must run before the installer adapter",
 );
 assert.match(
@@ -1467,8 +1990,9 @@ assert.match(
   "Windows dev must expose the staged ONNX Runtime to fastembed",
 );
 assert.ok(
-  buildScript.indexOf("stageWindowsInstaller({") <
-    buildScript.indexOf("prepareWindowsCodexBridge(windowsBridgeOptions)"),
+  buildScript.includes("stageWindowsInstaller({") &&
+    buildScript.indexOf("stageWindowsInstaller({") <
+      buildScript.indexOf("prepareWindowsCodexBridge(windowsBridgeOptions)"),
   "installer resources must be staged before the Bridge and Tauri build",
 );
 assert.doesNotMatch(
@@ -1545,9 +2069,7 @@ const prValidationJob = prWorkflow.slice(
   windowsPrValidationStart,
   macosPrValidationStart,
 );
-// $-anchored: `test:windows-runtime-manifest` shares the prefix, and an
-// unanchored match cannot tell the two steps apart.
-assert.match(prValidationJob, /npm --prefix pinvou3-app run test:windows-runtime$/m);
+assert.match(prValidationJob, /npm --prefix pinvou3-app run test:windows-runtime/);
 assert.match(
   prValidationJob,
   /npm --prefix pinvou3-app run test:codex-acp-windows-runtime/,

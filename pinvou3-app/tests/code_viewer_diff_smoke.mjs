@@ -6,21 +6,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import react from '@vitejs/plugin-react';
-import * as puppeteer from 'puppeteer-core';
-import { createServer } from 'vite';
+import * as puppeteer from './helpers/puppeteer-fixture.mjs';
+import { createServer } from './helpers/vite-fixture.mjs';
+import { findBrowserExecutable } from './helpers/browser-executable.mjs';
 
 const appRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const chrome = process.env.CHROME || [
-  'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
-  'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
-  'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
-  'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
-  '/snap/bin/chromium',
-  '/usr/bin/chromium',
-  '/usr/bin/chromium-browser',
-  '/usr/bin/google-chrome',
-  '/usr/bin/google-chrome-stable',
-].find((candidate) => fs.existsSync(candidate));
+const chrome = findBrowserExecutable();
 
 if (!chrome) {
   console.error('SKIP: 未找到 Chrome/Edge，可通过 CHROME 指定');
@@ -42,9 +33,9 @@ try {
     appType: 'mpa',
     logLevel: 'error',
     plugins: [react()],
-    // One-shot smoke page: file watching is never used and only ENOSPC-flakes
-    // server startup on hosts with low inotify limits.
-    server: { host: '127.0.0.1', port: 0, strictPort: false, watch: null },
+    // No server options here on purpose: tests/helpers/vite-fixture.mjs
+    // unconditionally overrides host, port, strictPort, hmr, ws and watch, so
+    // passing them would be dead, misleading config.
   });
   await vite.listen();
   const address = vite.httpServer.address();
@@ -140,7 +131,21 @@ try {
   console.error('FAIL:', error?.stack || error);
   process.exitCode = 1;
 } finally {
-  if (browser) await browser.close();
-  if (vite) await vite.close();
-  fs.rmSync(profile, { recursive: true, force: true });
+  // Teardown legs are independent: one rejecting close must not skip the
+  // rest (leaking the vite cache dir / chrome profile) or replace the
+  // original failure with a secondary stack.
+  const teardownErrors = [];
+  if (browser) { try { await browser.close(); } catch (error) { teardownErrors.push(error); } }
+  if (vite) { try { await vite.close(); } catch (error) { teardownErrors.push(error); } }
+  try { fs.rmSync(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch (error) { teardownErrors.push(error); }
+  if (teardownErrors.length > 0) {
+    // A teardown error must not replace the primary failure, but a leaked
+    // browser / vite directory must stay visible when one already exists.
+    if (process.exitCode === 1) {
+      console.error('WARN (fixture teardown):', teardownErrors[0]?.stack || teardownErrors[0]);
+    } else {
+      console.error('FAIL (fixture teardown):', teardownErrors[0]?.stack || teardownErrors[0]);
+      process.exitCode = 1;
+    }
+  }
 }

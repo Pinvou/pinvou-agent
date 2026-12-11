@@ -288,6 +288,49 @@ export default defineConfig([
       'n/hashbang': 'off',
     },
   },
+  // CommonJS helpers are loaded with require(). Parsing them as ES modules
+  // lets import/export and top-level await lint clean while Node rejects them
+  // at runtime, and prefer-top-level-await actively pushes toward that syntax.
+  {
+    files: ['tests/**/*.cjs', 'scripts/**/*.cjs'],
+    languageOptions: {
+      ecmaVersion: 2024,
+      sourceType: 'commonjs',
+      globals: { ...globals.node, ...globals.browser },
+    },
+    plugins: { n: nPlugin, jsdoc, unicorn, sonarjs, 'import-x': importX },
+    settings: {
+      'import-x/resolver': { node: { extensions: ['.js', '.mjs', '.cjs'] } },
+      n: { version: '>=22.16.0 <23' },
+    },
+    rules: {
+      ...js.configs.recommended.rules,
+      ...nPlugin.configs['flat/recommended-script'].rules,
+      ...importX.configs.recommended.rules,
+      'no-var': 'error',
+      'prefer-const': 'error',
+      eqeqeq: ['error', 'smart'],
+      'no-throw-literal': 'error',
+      'no-promise-executor-return': 'error',
+      'prefer-promise-reject-errors': 'error',
+      'no-useless-catch': 'error',
+      'object-shorthand': ['error', 'properties'],
+      'unicorn/no-useless-undefined': 'error',
+      'unicorn/prefer-includes': 'error',
+      'unicorn/prefer-spread': 'error',
+      'unicorn/no-unsafe-string-replacement': 'error',
+      // Top-level await is a syntax error in CommonJS.
+      'unicorn/prefer-top-level-await': 'off',
+      'unicorn/no-lonely-if': 'error',
+      'unicorn/require-array-sort-compare': 'error',
+      'n/no-process-exit': 'off',
+      'n/no-unsupported-features/node-builtins': [
+        'error',
+        { ignores: ['localStorage', 'navigator'] },
+      ],
+      'n/hashbang': 'off',
+    },
+  },
   // eslint.config.mjs is linted too (it used to fall through every block and
   // got `rules: {}` from --print-config). It imports the lint plugins
   // themselves, and import-x cannot parse their dual ESM/CJS entries — it

@@ -5,23 +5,15 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import react from '@vitejs/plugin-react';
-import * as puppeteer from 'puppeteer-core';
-import { createServer } from 'vite';
+import * as puppeteer from './helpers/puppeteer-fixture.mjs';
+import { createServer } from './helpers/vite-fixture.mjs';
+import { findBrowserExecutable } from './helpers/browser-executable.mjs';
 
 const appRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const chrome = process.env.CHROME || [
-  '/snap/bin/chromium',
-  '/usr/bin/chromium',
-  '/usr/bin/chromium-browser',
-  '/usr/bin/google-chrome',
-  '/usr/bin/google-chrome-stable',
-  '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-  'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
-  'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
-].find(candidate => fs.existsSync(candidate));
+const chrome = findBrowserExecutable();
 
 if (!chrome) {
-  console.error('SKIP: chromium/chrome not found; set env CHROME=/path/to/chromium');
+  console.error('SKIP: 未找到 chromium/chrome，可用 env CHROME=/path/to/chromium 指定');
   process.exit(2);
 }
 
@@ -36,7 +28,8 @@ try {
     appType: 'mpa',
     logLevel: 'error',
     plugins: [react()],
-    server: { host: '127.0.0.1', port: 0, strictPort: false, watch: null },
+    // host/port/strictPort/watch are set by helpers/vite-fixture.mjs, which
+    // overrides every caller-supplied server key; passing them here is dead config.
   });
   await server.listen();
   const address = server.httpServer.address();
@@ -138,8 +131,25 @@ try {
     `crossing the threshold drifted between attach and paint: ${crossing.immediateScrollTop}px -> ${crossing.settledScrollTop}px`);
 
   console.log('conversation timeline virtualization smoke passed', JSON.stringify({ longTimeline, completionMigration }));
+} catch (error) {
+  console.error('FAIL:', error?.stack || error);
+  process.exitCode = 1;
 } finally {
-  await browser?.close().catch(() => {});
-  await server?.close().catch(() => {});
-  fs.rmSync(profile, { recursive: true, force: true });
+  // Teardown legs are independent: one rejecting close must not skip the
+  // rest (leaking the chrome profile) or replace the original failure with
+  // a secondary stack.
+  const teardownErrors = [];
+  if (browser) { try { await browser.close(); } catch (error) { teardownErrors.push(error); } }
+  if (server) { try { await server.close(); } catch (error) { teardownErrors.push(error); } }
+  try { fs.rmSync(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch (error) { teardownErrors.push(error); }
+  if (teardownErrors.length > 0) {
+    // A teardown error must not replace the primary failure, but a leaked
+    // browser / vite directory must stay visible when one already exists.
+    if (process.exitCode === 1) {
+      console.error('WARN (fixture teardown):', teardownErrors[0]?.stack || teardownErrors[0]);
+    } else {
+      console.error('FAIL (fixture teardown):', teardownErrors[0]?.stack || teardownErrors[0]);
+      process.exitCode = 1;
+    }
+  }
 }

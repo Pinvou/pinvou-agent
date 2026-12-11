@@ -1,21 +1,16 @@
-// Skipping the shared knowledge host must also remove its resource
-// declaration from the platform overlay.
+// 跳过共享知识库服务时，平台 overlay 里那条资源声明必须跟着被摘掉。
 //
-// Counterpart of `tauri_skip_asr_overlay.test.js`: that file pins the ASR
-// declaration in the architecture layer, this one the `knowledge-host/`
-// declaration in the platform layer. Pure-function tests are not enough for
-// either: with correct functions but wrong wiring (a misspelled switch, a lost
-// Linux guard, the replacement not swapped in) nothing fails:
-//   - clean tree: the directory is missing, zero files are enumerated and the
-//     package silently lacks the server;
-//   - dirty tree: a server from an earlier host-architecture build is
-//     packaged for the other architecture.
-// Both surface only when a user reaches the shared knowledge base on a device,
-// so these tests go through the real `prepareTauriArgs` and assert on the
-// `--config` list it returns.
+// 与 `tauri_skip_asr_overlay.test.js` 对称的一条：那边钉的是**架构**层的 ASR 声明，
+// 这边钉的是**平台**层的 `knowledge-host/` 声明。两条都只有纯函数单测是不够的——
+// 纯函数对了、接线错了（开关名写串、Linux 守卫丢了、忘了把摘过的那份换回去），
+// 表现同样是**不报错**：
+//   - 干净树：目录不存在，资源枚举出零个文件，包里静默缺 server；
+//   - 脏树：目录里躺着上次**宿主架构**构建留下的 server，被原样打进另一个架构的包。
+// 两种都要等用户在设备上用到共享知识库才暴露。所以这里走真正的 `prepareTauriArgs`，
+// 从它吐出来的 `--config` 列表上做断言。
 //
-// Why the overlay is replaced instead of layering `{key: null}` is argued once,
-// in the `configWithoutResources` doc comment in build.js.
+// 为什么摘的手法是「顶替整个 overlay」而不是「叠一层把那条键置 null」，论证在
+// build.js 的 `configWithoutResources` 头注释里，唯一一份，这里不复述。
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const test = require("node:test");
@@ -27,21 +22,21 @@ const BASE = ["build", "--target", "aarch64-unknown-linux-gnu"];
 const LINUX = { platform: "linux", architecture: "x64", stageRuntime: () => null };
 const SWITCH = "PINVOU3_SKIP_KNOWLEDGE_HOST";
 
-/** An overlay is either a file path or an inline JSON string starting with `{`. */
+/** overlay 既可能是文件路径也可能是内联 JSON 串，用开头的 `{` 区分。 */
 const isInline = (spec) => spec.trim().startsWith("{");
 
-/** Resource sources declared by an inline overlay; file paths are not expanded. */
+/** 某个 overlay 声明的全部资源源路径；文件路径版本不在这里展开。 */
 function inlineResourceSources(spec) {
   return isInline(spec) ? Object.keys(JSON.parse(spec)?.bundle?.resources || {}) : [];
 }
 
 /**
- * Run assertions under the given switch value and restore the environment.
+ * 在指定开关下跑一段断言，跑完还原环境。
  *
- * The switch must be saved and restored: it acts on the same `--config` list,
- * and one leftover value makes later tests read the previous test's state.
- * @param {string|undefined} value Switch value; undefined unsets it.
- * @param {() => void} body Assertions.
+ * 开关必须存档还原：它作用在同一批 `--config` 上，漏还原一次就会让后面的用例读到
+ * 上一个用例的残留，表现是「单跑全过、一起跑就红」。
+ * @param {string|undefined} value 开关值，缺省即删除该变量。
+ * @param {() => void} body 断言体。
  */
 function withSwitch(value, body) {
   const saved = process.env[SWITCH];
@@ -55,16 +50,15 @@ function withSwitch(value, body) {
   }
 }
 
-test("by default the platform overlay stays a file path and declares knowledge-host", () => {
+test("默认不跳过：平台 overlay 原样走文件路径，knowledge-host 照常声明", () => {
   withSwitch(undefined, () => {
     const specs = configSpecs(prepareTauriArgs(BASE, LINUX));
     assert.equal(
       specs[0],
       platformConfigPath("linux"),
-      "the platform overlay comes first and, unskipped, is the file path itself",
+      "平台 overlay 必须排在最前、且不跳过时原样用配置文件路径",
     );
-    // No inline overlay may declare knowledge-host (that would mean the
-    // replacement kicked in when it should not).
+    // 内联 overlay 里也不该冒出 knowledge-host（那说明顶替在不该生效时生效了）。
     assert.deepEqual(
       specs.flatMap(inlineResourceSources).filter((source) => source.includes("knowledge-host")),
       [],
@@ -72,63 +66,102 @@ test("by default the platform overlay stays a file path and declares knowledge-h
   });
 });
 
-test("skipKnowledgeHost=true replaces the platform overlay minus only knowledge-host", () => {
+test("skipKnowledgeHost=true：平台 overlay 被顶替，只摘掉 knowledge-host 那条", () => {
   withSwitch(undefined, () => {
-    // Explicit parameter: this is how main() wires it (read once, passed down).
+    // 显式传参——这正是 main() 的接线方式：开关只在入口读一次，再传下来。
     const specs = configSpecs(prepareTauriArgs(BASE, { ...LINUX, skipKnowledgeHost: true }));
     const platformOverlay = specs[0];
-    assert.ok(isInline(platformOverlay), "skipping must replace the platform overlay with inline JSON");
+    assert.ok(isInline(platformOverlay), "跳过时平台 overlay 应该被顶替成内联 JSON");
 
-    // Replacement, not addition: the file path must not stay next to the
-    // inline version, or merging would bring the declaration back.
+    // 顶替不是追加：文件路径版不能与内联版并存，否则合并时那条声明又被并回来。
     assert.ok(
       !specs.includes(platformConfigPath("linux")),
-      "the platform overlay file path must be replaced, not kept next to the inline version",
+      "平台 overlay 的文件路径必须被替换掉，不能与内联版本并存",
     );
 
-    // The main risk of replacing a whole config is dropping keys, so compare
-    // layer by layer: only the knowledge-host resource may be missing.
+    // 顶替整份配置最大的风险是**丢键**，所以逐层比对原文件：只能少 knowledge-host
+    // 那一条资源，其余任何字段都得原样留下。
     const original = JSON.parse(fs.readFileSync(platformConfigPath("linux"), "utf8"));
     const replaced = JSON.parse(platformOverlay);
-    assert.deepEqual(Object.keys(replaced), Object.keys(original), "top-level keys must survive");
-    assert.deepEqual(
-      Object.keys(replaced.bundle),
-      Object.keys(original.bundle),
-      "bundle keys must survive",
-    );
+    assert.deepEqual(Object.keys(replaced), Object.keys(original), "顶层字段不能丢");
+    assert.deepEqual(Object.keys(replaced.bundle), Object.keys(original.bundle), "bundle 字段不能丢");
     assert.deepEqual(
       Object.keys(replaced.bundle.resources),
       Object.keys(original.bundle.resources).filter((source) => !source.includes("knowledge-host")),
-      "every other resource declaration must remain, in the original order",
+      "除 knowledge-host 外的资源声明必须逐条、按原顺序留下",
     );
     assert.ok(
       Object.keys(original.bundle.resources).some((source) => source.includes("knowledge-host")),
-      "the platform overlay must declare knowledge-host, or this test asserts nothing",
+      "平台 overlay 里本来就该有 knowledge-host 声明，否则这条测试等于没断言",
     );
   });
 });
 
-test("non-Linux platforms: the switch leaves the platform overlay untouched", () => {
+test("非 Linux 平台：开关打开也不动平台 overlay", () => {
   withSwitch("1", () => {
-    // knowledge-host is only on the Linux packaging path. Off Linux the
-    // removal is currently a no-op (no overlay declares it), so this cannot
-    // distinguish a guarded from an unguarded switch today; what it pins is
-    // that setting the switch never disturbs the non-Linux overlay chain,
-    // which the `platform === "linux"` guard keeps true even if a future
-    // non-Linux overlay ever gains a matching declaration.
-    const specs = configSpecs(prepareTauriArgs(["build"], { ...LINUX, platform: "win32" }));
+    // 局限披露：这条用例**区分不了**守卫在不在。今天非 Linux 的 overlay 里根本
+    // 没有 knowledge-host 声明，marker 一个都命中不了，所以
+    // platformConfigWithoutKnowledgeHost(win32) 原样返回文件路径（下面把它钉成
+    // 断言，免得有人再把这条用例读成「Linux 守卫被保护了」）。守卫真丢了，这条
+    // 用例照样绿。它钉的只是「打开开关不会扰动非 Linux 的 overlay 链」这一条性质，
+    // 真正钉守卫的是下面那条读 build.js 的用例。
+    const { platformConfigWithoutKnowledgeHost } = require("../scripts/tauri/build.js");
+    assert.equal(
+      platformConfigWithoutKnowledgeHost(platformConfigPath("win32")),
+      platformConfigPath("win32"),
+      "非 Linux overlay 声明不了 knowledge-host，摘除在那里是空操作——这正是上面那条用例无法区分守卫的原因",
+    );
+    const specs = configSpecs(
+      prepareTauriArgs(["build"], { ...LINUX, platform: "win32" }),
+    );
     assert.equal(specs[0], platformConfigPath("win32"));
   });
 });
 
-test("the knowledge-host marker removes the knowledge-host declaration and nothing wider", () => {
-  // The marker is a substring match. Widening it (say `knowledge-host` to
-  // `knowledge`) would silently drop unrelated declarations from the platform
-  // overlay, and the layer-by-layer test above cannot see that: the tracked
-  // overlay happens to contain no near-miss key. This synthetic overlay
-  // supplies the near-miss witness. The test goes through the production
-  // wrapper so the marker string pinned here is the one the build actually
-  // uses.
+test("Linux 守卫本身被钉住：非 Linux 平台不会走摘除分支", () => {
+  // 上一条用例钉不住守卫（marker 在非 Linux overlay 里命中不了，摘除是空操作），
+  // 所以守卫单独在这里钉：读 build.js 里 platform overlay 的组装点，要求摘除分支
+  // 必须同时满足 skipKnowledgeHost 与 platform === "linux"。切片两端都做存在性
+  // 守卫，锚点改名时必须变红而不是空断言。
+  const path = require("node:path");
+  const buildSource = fs.readFileSync(
+    path.join(__dirname, "..", "scripts", "tauri", "build.js"),
+    "utf8",
+  );
+  const start = buildSource.indexOf("const automaticConfigs = [");
+  assert.ok(start > 0, "platform overlay 的组装点必须存在");
+  const end = buildSource.indexOf("];", start);
+  assert.ok(end > start, "platform overlay 的组装点必须闭合");
+  const slice = buildSource.slice(start, end);
+  assert.ok(slice.length < 2000, "组装点切片必须保持有界");
+  assert.match(
+    slice,
+    /skipKnowledgeHost && platform === "linux"\s*\?\s*platformConfigWithoutKnowledgeHost\(platformConfig\)/u,
+    "摘除分支必须同时要求 skipKnowledgeHost 与 platform === \"linux\"",
+  );
+});
+
+test("不经 main() 的调用方：环境变量兜底仍然生效", () => {
+  withSwitch("1", () => {
+    const specs = configSpecs(prepareTauriArgs(BASE, LINUX));
+    assert.ok(isInline(specs[0]), "没显式传参时应回落到 PINVOU3_SKIP_KNOWLEDGE_HOST");
+    assert.deepEqual(
+      inlineResourceSources(specs[0]).filter((source) => source.includes("knowledge-host")),
+      [],
+    );
+  });
+  withSwitch("0", () => {
+    // 只认 "1"：别的值一律当没开，免得 `PINVOU3_SKIP_KNOWLEDGE_HOST=0` 反而跳过。
+    assert.equal(configSpecs(prepareTauriArgs(BASE, LINUX))[0], platformConfigPath("linux"));
+  });
+});
+
+test("knowledge-host 的 marker 只摘 knowledge-host 那条，不能摘得更宽", () => {
+  // marker 是**子串**匹配。把它放宽（比如 `knowledge-host` 放宽成 `knowledge`）
+  // 会把平台 overlay 里名字沾边的声明一起误摘，而上面那条逐层比对的用例看不见
+  // 这种事：纳入版本控制的 overlay 里恰好没有近似的键。这份合成的 overlay 就是
+  // 来当这个「擦边证人」的。用例走生产包装函数，保证这里钉住的 marker 就是
+  // 构建真正用的那一个。
   const { platformConfigWithoutKnowledgeHost } = require("../scripts/tauri/build.js");
   const os = require("node:os");
   const path = require("node:path");
@@ -145,24 +178,9 @@ test("the knowledge-host marker removes the knowledge-host declaration and nothi
     assert.deepEqual(
       Object.keys(result.bundle.resources),
       ["resources/platforms/linux/asr/", "resources/platforms/linux/knowledge-assets/"],
-      "only the knowledge-host declaration may be removed",
+      "只许摘掉 knowledge-host 那条声明",
     );
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
-});
-
-test("callers that bypass main(): the environment default still applies", () => {
-  withSwitch("1", () => {
-    const specs = configSpecs(prepareTauriArgs(BASE, LINUX));
-    assert.ok(isInline(specs[0]), "without the parameter PINVOU3_SKIP_KNOWLEDGE_HOST applies");
-    assert.deepEqual(
-      inlineResourceSources(specs[0]).filter((source) => source.includes("knowledge-host")),
-      [],
-    );
-  });
-  withSwitch("0", () => {
-    // Only "1" counts; any other value is off, so `=0` never skips.
-    assert.equal(configSpecs(prepareTauriArgs(BASE, LINUX))[0], platformConfigPath("linux"));
-  });
 });

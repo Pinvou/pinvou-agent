@@ -2,8 +2,12 @@
  * Session-mention restore / steer-loss behavioral tests (PR #586 review
  * round-8 M1/M2/M3).
  *
- * Loaded with the REAL bridge-shared-helpers.js and the REAL tauri chat.js
- * feature factory in a vm context, stubbing only the lane-level deps:
+ * Official adaptation: this suite drives the tauri chat.js feature factory in
+ * a vm context, stubbing only the lane-level deps. chat.js is not standalone —
+ * its shared function bodies live in bridge-shared-helpers.js, which
+ * loadChatFeature evaluates in the same context first; the envelope helpers
+ * are read from the factory's own exports rather than from a
+ * PinvouBridgeShared cluster instance:
  * - the onSteerFailure branch table must route the failure notice on the
  *   restoreSteerText verdict: a refs-only message strips to "" (nothing is
  *   restored), so the chip degrades to a plain queued entry and the
@@ -32,22 +36,12 @@ const BT = {
 };
 
 function makeVmRoot() {
-  const root = {
+  // Only builds the window root. loadChatFeature creates the actual vm context
+  // around it; an earlier version also created — and immediately discarded — a
+  // context here, which did nothing.
+  return {
     __PINVOU_SESSION_MENTION__: { splitSessionMentionBlock },
   };
-  const context = vm.createContext({
-    window: root,
-    globalThis: root,
-    setTimeout,
-    clearTimeout,
-    console,
-  });
-  vm.runInContext(
-    readNormalized('src', 'shared', 'bridge-shared-helpers.js'),
-    context,
-    { filename: 'src/shared/bridge-shared-helpers.js' },
-  );
-  return root;
 }
 
 // Windows-CRLF portability (round-20 zhuowp): normalize source reads so
@@ -62,6 +56,7 @@ function loadChatFeature(root) {
     clearTimeout,
     console,
   });
+  // #566 共享模块移植：chat.js 的共享函数体在 bridge-shared-helpers.js，先于工厂加载。
   vm.runInContext(
     readNormalized('src', 'shared', 'bridge-shared-helpers.js'),
     context,
@@ -104,18 +99,16 @@ function makeHarness({ ensureSession, invoke } = {}) {
     getBuffer() { return null; },
     timeStr() { return ''; },
   });
-  // System notices land in the chat slice via the shared cluster's own
+  // System notices land in the chat slice via the chat feature's own
   // addChatItem — read them from the state, not from injected stubs.
   const notices = () => state.chatItems.filter(i => i && i.type === 'system').map(i => i.text);
-  const shared = root.PinvouBridgeShared.create('tauriChat', {
-    state,
-    sessionStates,
-    invoke: () => Promise.resolve({}),
-    notify() {},
-    bt(key) { return BT[key] === undefined ? key : BT[key]; },
-    messageHasToolBlock() { return false; },
-    summonPinvou() {},
-  });
+  // Official 适配：shared 不再来自 PinvouBridgeShared 集群 —— 信封函数族由
+  // 自包含 chat.js 本体导出（见 chat.js 导出清单）。
+  const shared = {
+    queuedPayloadEnvelope: api.queuedPayloadEnvelope,
+    rebuiltQueuedPayload: api.rebuiltQueuedPayload,
+    stripMentionBlockForComposerRestore: api.stripMentionBlockForComposerRestore,
+  };
   return { state, sessionStates, notices, shared, api };
 }
 

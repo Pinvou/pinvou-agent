@@ -30,7 +30,11 @@ function atomicWriteJson(path, value) {
   renameSync(temporary, path);
 }
 
-async function waitUntil(predicate, message, timeoutMs = 2_000) {
+// Same contract as browser_wrapper_windows_lifecycle.test.mjs: call sites wait
+// for cross-process observables (tombstones, request files, host counters)
+// whose only requirement is to eventually appear, so the default budget
+// absorbs loaded CI runners instead of pinning scheduler speed.
+async function waitUntil(predicate, message, timeoutMs = 10_000) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     if (predicate()) return;
@@ -67,12 +71,26 @@ function createFakeHost(root) {
     });
   };
 
+  const heldCoreRequests = [];
+
   const timer = setInterval(() => {
     if (!existsSync(requestDirectory) || state.failure) return;
     try {
       for (const name of readdirSync(requestDirectory)) {
         if (!name.endsWith('.json') || handled.has(name)) continue;
-        const request = JSON.parse(readFileSync(join(requestDirectory, name), 'utf8'));
+        let raw;
+        try {
+          raw = readFileSync(join(requestDirectory, name), 'utf8');
+        } catch (error) {
+          // The wrapper removes a request file when it publishes a cancellation
+          // tombstone, and two legs deliberately wait for exactly that removal.
+          // A tick that readdir'd a name which then vanished must treat it as
+          // "nothing to handle yet" instead of a terminal host failure, exactly
+          // like tests/helpers/browser-wrapper-host-fixture.mjs does.
+          if (['ENOENT', 'EPERM', 'EACCES', 'EBUSY'].includes(error?.code)) continue;
+          throw error;
+        }
+        const request = JSON.parse(raw);
         handled.add(name);
         state.lastRequest = request;
 
@@ -90,7 +108,19 @@ function createFakeHost(root) {
 
         state.coreCalls += 1;
         state.lastCoreRequestId = request.request_id;
-        if (state.mode === 'blocked-core') continue;
+        if (state.mode === 'blocked-core') {
+          heldCoreRequests.push(request);
+          continue;
+        }
+        if (state.mode === 'mismatched-acknowledgement') {
+          state.committedEffects += 1;
+          respond(request, {
+            ok: false,
+            error: 'browser/host-ledger-rejected',
+            idempotency_key: `${request.idempotency_key}-forged`,
+          });
+          continue;
+        }
         if (state.mode === 'lifecycle-failure' || !state.workspaceRunning) {
           respond(request, { ok: false, error: 'browser/workspace-unavailable' });
           continue;
@@ -121,6 +151,15 @@ function createFakeHost(root) {
     stopWorkspace() {
       state.workspaceRunning = false;
     },
+    releaseBlockedCore() {
+      for (const request of heldCoreRequests.splice(0)) {
+        state.committedEffects += 1;
+        respond(request, {
+          ok: true,
+          result: { content: [{ type: 'text', text: 'host core ok' }] },
+        });
+      }
+    },
     close() {
       clearInterval(timer);
       if (state.failure) throw state.failure;
@@ -137,10 +176,12 @@ function driveWrapper(root, env = {}) {
       PINVOU3_BROWSER_SESSION_TOKEN: SESSION_TOKEN,
       ...env,
     },
+    collectResponses: true,
   });
   return {
     ...driver,
     stderr: driver.stderrText,
+    frames: driver.responses,
     requestWithId(method, params = {}) {
       const request = driver.startRequest(method, params);
       return {
@@ -161,12 +202,37 @@ async function initializeWrapper(wrapper, clientName) {
   return initialized;
 }
 
+// Independent teardown legs: a throwing host.close() or a failing
+// post-shutdown assertion must neither skip child termination and directory
+// removal nor replace the primary body failure.
+async function finishLeg({ primary, host, wrapper, root, checks = [] }) {
+  const errors = [];
+  try { host.close(); } catch (error) { errors.push(error); }
+  try { await stopNdjsonChild(wrapper.child); } catch (error) { errors.push(error); }
+  for (const check of checks) {
+    try { check(); } catch (error) { errors.push(error); }
+  }
+  try {
+    rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  } catch (error) { errors.push(error); }
+  if (primary) {
+    for (const error of errors) {
+      console.error('host core teardown failed after a primary failure', error);
+    }
+    throw primary;
+  }
+  if (errors.length) {
+    throw new AggregateError(errors, 'host core fixture teardown failed');
+  }
+}
+
 test('same Host Core wrapper recovers once after host stop without retrying committed failures', async () => {
   const root = mkdtempSync(join(tmpdir(), 'pinvou-host-core-lifecycle-'));
   mkdirSync(root, { recursive: true });
   const host = createFakeHost(root);
   const wrapper = driveWrapper(root);
 
+  let primary;
   try {
     const initialized = await initializeWrapper(wrapper, 'host-core-lifecycle-test');
     assert.equal(initialized.result.serverInfo.name, 'pinvou-browser-core');
@@ -276,18 +342,21 @@ test('same Host Core wrapper recovers once after host stop without retrying comm
       false,
       'action failures and pure transport termination must not become persistent availability errors',
     );
-  } finally {
-    host.close();
-    await stopNdjsonChild(wrapper.child);
-    if (host.state.lastRequest?.wrapper_instance_nonce) {
+  } catch (error) { primary = error; }
+  await finishLeg({
+    primary,
+    host,
+    wrapper,
+    root,
+    checks: [() => {
+      if (!host.state.lastRequest?.wrapper_instance_nonce) return;
       assert.equal(existsSync(join(
         root,
         'host-requests',
         `${SESSION_TOKEN}-${host.state.lastRequest.wrapper_instance_nonce}.heartbeat`,
       )), false, 'graceful shutdown must revoke the wrapper instance heartbeat');
-    }
-    rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
-  }
+    }],
+  });
 });
 
 test('Host Core cancellation writes a durable tombstone for an in-flight native tool', async () => {
@@ -296,6 +365,7 @@ test('Host Core cancellation writes a durable tombstone for an in-flight native 
   const host = createFakeHost(root);
   const wrapper = driveWrapper(root);
 
+  let primary;
   try {
     await initializeWrapper(wrapper, 'host-core-cancel-test');
     host.state.mode = 'blocked-core';
@@ -330,17 +400,19 @@ test('Host Core cancellation writes a durable tombstone for an in-flight native 
     assert.equal(tombstone.reason, 'client-cancelled');
     assert.equal(tombstone.request_id, host.state.lastCoreRequestId);
     assert.equal(host.state.committedEffects, 0);
+    assert.equal(
+      wrapper.frames.some((frame) => frame.id === call.id),
+      false,
+      'no stdout frame may answer a cancelled request id',
+    );
     await sleep(100);
     assert.equal(
       existsSync(join(root, 'last-error.json')),
       false,
       'ordinary MCP cancellation must not persist a browser availability error',
     );
-  } finally {
-    host.close();
-    await stopNdjsonChild(wrapper.child);
-    rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
-  }
+  } catch (error) { primary = error; }
+  await finishLeg({ primary, host, wrapper, root });
 });
 
 test('Host Core stdin shutdown tombstones an in-flight native tool before exit', async () => {
@@ -349,6 +421,7 @@ test('Host Core stdin shutdown tombstones an in-flight native tool before exit',
   const host = createFakeHost(root);
   const wrapper = driveWrapper(root);
 
+  let primary;
   try {
     await initializeWrapper(wrapper, 'host-core-stdin-shutdown-test');
     host.state.mode = 'blocked-core';
@@ -374,7 +447,7 @@ test('Host Core stdin shutdown tombstones an in-flight native tool before exit',
     if (wrapper.child.exitCode == null && wrapper.child.signalCode == null) {
       await Promise.race([
         new Promise((resolve) => wrapper.child.once('exit', resolve)),
-        sleep(2_000).then(() => { throw new Error('Host Core wrapper did not exit promptly'); }),
+        sleep(10_000, undefined, { ref: false }).then(() => { throw new Error('Host Core wrapper did not exit promptly'); }),
       ]);
     }
     assert.equal(JSON.parse(readFileSync(tombstonePath, 'utf8')).reason, 'client-cancelled');
@@ -384,11 +457,8 @@ test('Host Core stdin shutdown tombstones an in-flight native tool before exit',
       false,
       'stdin closure must not persist a browser availability error',
     );
-  } finally {
-    host.close();
-    await stopNdjsonChild(wrapper.child);
-    rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
-  }
+  } catch (error) { primary = error; }
+  await finishLeg({ primary, host, wrapper, root });
 });
 
 test('Host Core mutation timeout is a non-retryable commit-unknown result', async () => {
@@ -399,6 +469,7 @@ test('Host Core mutation timeout is a non-retryable commit-unknown result', asyn
     PINVOU3_BROWSER_HOST_CORE_REQUEST_TIMEOUT_MS: '100',
   });
 
+  let primary;
   try {
     await initializeWrapper(wrapper, 'host-core-timeout-test');
     host.state.mode = 'commit-without-response';
@@ -431,6 +502,23 @@ test('Host Core mutation timeout is a non-retryable commit-unknown result', asyn
       () => existsSync(join(root, 'host-requests', `${stem}.cancelled`)),
       'the timed-out mutation did not publish a host tombstone',
     );
+    // A response the host publishes after the timeout tombstone must be
+    // quarantined: the wrapper keeps sweeping the response path while the
+    // tombstone exists, so a late response can never be consumed as a fresh
+    // result by this or a later request.
+    const lateResponsePath = join(root, 'host-requests', `${stem}.response`);
+    atomicWriteJson(lateResponsePath, {
+      protocol_version: 3,
+      request_id: host.state.lastCoreRequestId,
+      idempotency_key: `${SESSION_TOKEN}/${host.state.lastCoreRequestId}`,
+      ok: true,
+      result: { content: [{ type: 'text', text: 'late host core ok' }] },
+    });
+    await waitUntil(
+      () => !existsSync(lateResponsePath),
+      'a host response published after the timeout tombstone must be quarantined',
+      4_000,
+    );
     await sleep(250);
     assert.equal(host.state.coreCalls - before.coreCalls, 1, 'timeout must not redispatch');
 
@@ -445,11 +533,8 @@ test('Host Core mutation timeout is a non-retryable commit-unknown result', asyn
       false,
       'a transport timeout and its later recovery must not poison the next conversation',
     );
-  } finally {
-    host.close();
-    await stopNdjsonChild(wrapper.child);
-    rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
-  }
+  } catch (error) { primary = error; }
+  await finishLeg({ primary, host, wrapper, root });
 });
 
 test('Host Core tab-navigation uncertainty is a structured non-retryable outcome', async () => {
@@ -458,6 +543,7 @@ test('Host Core tab-navigation uncertainty is a structured non-retryable outcome
   const host = createFakeHost(root);
   const wrapper = driveWrapper(root);
 
+  let primary;
   try {
     await initializeWrapper(wrapper, 'host-core-navigation-unknown-test');
     host.state.mode = 'terminal-failure-after-effect';
@@ -483,9 +569,194 @@ test('Host Core tab-navigation uncertainty is a structured non-retryable outcome
     assert.equal(outcome.result.structuredContent.hostOperation, 'core_tool');
     assert.equal(host.state.coreCalls - before.coreCalls, 1);
     assert.equal(host.state.committedEffects - before.committedEffects, 1);
-  } finally {
-    host.close();
-    await stopNdjsonChild(wrapper.child);
-    rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
-  }
+  } catch (error) { primary = error; }
+  await finishLeg({ primary, host, wrapper, root });
 });
+test('Host Core never dispatches a queued request cancelled before its turn', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'pinvou-host-core-queued-cancel-'));
+  mkdirSync(root, { recursive: true });
+  const host = createFakeHost(root);
+  const wrapper = driveWrapper(root);
+  let primary;
+
+  try {
+    await initializeWrapper(wrapper, 'host-core-queued-cancel-test');
+    host.state.mode = 'blocked-core';
+
+    const first = wrapper.requestWithId('tools/call', {
+      name: 'click',
+      arguments: { pageId: 0, uid: 'button-in-flight' },
+    });
+    void first.response.catch(() => {});
+    await waitUntil(
+      () => typeof host.state.lastCoreRequestId === 'string',
+      'the fake host never observed the first core_tool request',
+    );
+    assert.equal(host.state.coreCalls, 1);
+
+    // The second call is queued behind the blocked first one, so cancelling it
+    // now must keep it out of the host entirely: suppressing only the eventual
+    // stdout response would still let a native click reach a real page.
+    const queued = wrapper.requestWithId('tools/call', {
+      name: 'click',
+      arguments: { pageId: 0, uid: 'button-cancelled-while-queued' },
+    });
+    void queued.response.catch(() => {});
+    wrapper.notify('notifications/cancelled', { requestId: queued.id });
+    // stdin is consumed in order, so an answered ping proves the wrapper has
+    // already processed the cancellation notification.
+    await wrapper.request('ping', {});
+
+    host.state.mode = 'normal';
+    host.releaseBlockedCore();
+    await waitUntil(
+      () => host.state.committedEffects === 1,
+      'the unblocked first request was never answered',
+    );
+    await sleep(300);
+
+    assert.equal(
+      host.state.coreCalls,
+      1,
+      'a request cancelled while still queued must never be dispatched to the host',
+    );
+    assert.equal(
+      host.state.committedEffects,
+      1,
+      'only the first request may commit; the cancelled queued request commits nothing',
+    );
+    assert.equal(
+      wrapper.frames.some((frame) => frame.id === queued.id),
+      false,
+      'no stdout frame may answer a cancelled request id',
+    );
+    first.stopWaiting();
+    queued.stopWaiting();
+  } catch (error) { primary = error; }
+  await finishLeg({ primary, host, wrapper, root });
+});
+
+test('Host Core never redispatches a committed mutation whose host acknowledgement is mismatched', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'pinvou-host-core-mismatched-ack-'));
+  mkdirSync(root, { recursive: true });
+  const host = createFakeHost(root);
+  const wrapper = driveWrapper(root);
+  let primary;
+
+  try {
+    await initializeWrapper(wrapper, 'host-core-mismatched-ack-test');
+    host.state.mode = 'mismatched-acknowledgement';
+    const before = {
+      coreCalls: host.state.coreCalls,
+      committedEffects: host.state.committedEffects,
+    };
+
+    const outcome = await wrapper.request('tools/call', {
+      name: 'click',
+      arguments: { pageId: 0, uid: 'forged-acknowledgement' },
+    });
+
+    // Host Core has no structured commit-unknown result for a malformed
+    // acknowledgement (the structured outcome exists on the Windows proxy
+    // path), so the pinned contract here is that the possibly-committed
+    // mutation is never replayed and never reported as a success.
+    assert.equal(outcome.result, undefined, 'a mismatched acknowledgement must not become a result');
+    assert.match(outcome.error.message, /idempotency_key/);
+    assert.equal(
+      host.state.coreCalls - before.coreCalls,
+      1,
+      'the committed mutation must never be redispatched',
+    );
+    assert.equal(host.state.committedEffects - before.committedEffects, 1);
+    await sleep(250);
+    assert.equal(host.state.coreCalls - before.coreCalls, 1);
+    assert.equal(
+      existsSync(join(root, 'last-error.json')),
+      false,
+      'an unusable acknowledgement is not a persistent availability error',
+    );
+  } catch (error) { primary = error; }
+  await finishLeg({ primary, host, wrapper, root });
+});
+
+test('Host Core shutdown runs one barrier even when a second trigger arrives', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'pinvou-host-core-shutdown-reentry-'));
+  mkdirSync(root, { recursive: true });
+  const host = createFakeHost(root);
+  const wrapper = driveWrapper(root, { PINVOU3_BROWSER_LIFECYCLE_DIAGNOSTICS: '1' });
+  let primary;
+
+  try {
+    await initializeWrapper(wrapper, 'host-core-shutdown-reentry-test');
+    host.state.mode = 'blocked-core';
+
+    const call = wrapper.requestWithId('tools/call', {
+      name: 'click',
+      arguments: { pageId: 0, uid: 'button-before-double-shutdown' },
+    });
+    void call.response.catch(() => {});
+    await waitUntil(
+      () => typeof host.state.lastCoreRequestId === 'string',
+      'the fake host never observed the core_tool request',
+    );
+
+    // stdin closure and SIGTERM are two independent shutdown triggers. The
+    // second one must reuse the barrier the first one published instead of
+    // running the shutdown body (and its process.exit) a second time.
+    wrapper.child.stdin.end();
+    wrapper.child.kill('SIGTERM');
+    if (wrapper.child.exitCode == null && wrapper.child.signalCode == null) {
+      await Promise.race([
+        new Promise((resolve) => wrapper.child.once('exit', resolve)),
+        sleep(10_000, undefined, { ref: false }).then(() => {
+          throw new Error('Host Core wrapper did not exit promptly');
+        }),
+      ]);
+    }
+    call.stopWaiting();
+
+    const entered = wrapper.stderr().split('"phase":"shutdown-entered"').length - 1;
+    assert.equal(
+      entered,
+      1,
+      'a second shutdown trigger must reuse the first barrier, not start a second shutdown body',
+    );
+    assert.equal(host.state.committedEffects, 0);
+  } catch (error) { primary = error; }
+  await finishLeg({ primary, host, wrapper, root });
+});
+
+test('Host Core request timeout clamps every out-of-range configuration to 25000ms', async () => {
+  // One leg per rejected configuration, driven concurrently so the four
+  // 25-second product timeouts overlap instead of adding up.
+  await Promise.all(['0', '49', '25001', 'abc'].map(async (configured) => {
+    const root = mkdtempSync(join(tmpdir(), 'pinvou-host-core-timeout-clamp-'));
+    mkdirSync(root, { recursive: true });
+    const host = createFakeHost(root);
+    const wrapper = driveWrapper(root, {
+      PINVOU3_BROWSER_HOST_CORE_REQUEST_TIMEOUT_MS: configured,
+    });
+    let primary;
+
+    try {
+      await initializeWrapper(wrapper, `host-core-timeout-clamp-${configured}`);
+      host.state.mode = 'commit-without-response';
+      const timedOut = await wrapper.request(
+        'tools/call',
+        { name: 'click', arguments: { pageId: 0, uid: `clamp-${configured}` } },
+        { timeoutMs: 45_000 },
+      );
+      assert.equal(
+        timedOut.result.structuredContent.errorCode,
+        'browser/action-commit-unknown-after-host-timeout',
+      );
+      assert.match(
+        timedOut.result.structuredContent.hostError,
+        /exceeded 25000ms/,
+        `PINVOU3_BROWSER_HOST_CORE_REQUEST_TIMEOUT_MS=${configured} must clamp to 25000ms`,
+      );
+    } catch (error) { primary = error; }
+    await finishLeg({ primary, host, wrapper, root });
+  }));
+});
+

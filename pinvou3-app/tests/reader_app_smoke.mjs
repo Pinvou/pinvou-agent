@@ -4,21 +4,13 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import react from '@vitejs/plugin-react';
-import * as puppeteer from 'puppeteer-core';
-import { createServer } from 'vite';
+import * as puppeteer from './helpers/puppeteer-fixture.mjs';
+import { createServer } from './helpers/vite-fixture.mjs';
+import { navigateFixture } from './helpers/navigate-fixture.mjs';
+import { findBrowserExecutable } from './helpers/browser-executable.mjs';
 
 const appRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const chrome = process.env.CHROME || [
-  'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
-  'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
-  'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
-  'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
-  '/snap/bin/chromium',
-  '/usr/bin/chromium',
-  '/usr/bin/chromium-browser',
-  '/usr/bin/google-chrome',
-  '/usr/bin/google-chrome-stable',
-].find((candidate) => fs.existsSync(candidate));
+const chrome = findBrowserExecutable();
 
 if (!chrome) {
   console.error('SKIP: 未找到 Chrome/Edge，可通过 CHROME 指定');
@@ -62,10 +54,14 @@ try {
   const pageErrors = [];
   page.on('pageerror', (error) => pageErrors.push(error.message));
   await page.setViewport({ width: 1000, height: 700, deviceScaleFactor: 1 });
-  await page.goto(url, { waitUntil: 'domcontentloaded' });
 
   // 建窗前 pending 队列拉取：main.py tab 打开并加载预览。
-  await page.waitForFunction(() => document.body.innerText.includes("print('main.py')"), { timeout: 10000 });
+  // Shared-host Docker interface changes can interrupt a loopback module GET.
+  // Recover only that initial load, before any event, click or assertion runs.
+  await navigateFixture(page, url, signal => page.waitForFunction(
+    () => document.body.innerText.includes("print('main.py')"),
+    { timeout: 10000, signal },
+  ), { waitUntil: 'domcontentloaded' });
   const pendingCalls = await page.evaluate(() => window.__invokeLog.filter((entry) => entry.command === 'take_code_reader_pending'));
   assert(pendingCalls.length === 1, '启动时应拉取一次 pending 队列', pendingCalls);
   const previewCalls = await page.evaluate(() => window.__invokeLog.filter((entry) => entry.command === 'preview_codex_workspace_file'));
@@ -114,7 +110,22 @@ try {
   console.error('FAIL:', error?.stack || error);
   process.exitCode = 1;
 } finally {
-  if (browser) await browser.close();
-  if (vite) await vite.close();
-  fs.rmSync(profile, { recursive: true, force: true });
+  // Teardown legs are independent: one rejecting close must not skip the
+  // rest (leaking the vite cache dir / chrome profile) or replace the
+  // original failure with a secondary stack.
+  const teardownErrors = [];
+  if (browser) { try { await browser.close(); } catch (error) { teardownErrors.push(error); } }
+  if (vite) { try { await vite.close(); } catch (error) { teardownErrors.push(error); } }
+  try { fs.rmSync(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch (error) { teardownErrors.push(error); }
+  if (teardownErrors.length > 0) {
+    // A teardown error must not replace the primary failure, but a leaked
+    // browser / vite directory must stay visible when one already exists.
+    if (process.exitCode === 1) {
+      console.error('WARN (fixture teardown):', teardownErrors[0]?.stack || teardownErrors[0]);
+    } else {
+      console.error('FAIL (fixture teardown):', teardownErrors[0]?.stack || teardownErrors[0]);
+      process.exitCode = 1;
+    }
+  }
 }
+

@@ -1,0 +1,333 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { spawnSync } from 'node:child_process';
+import { createServer, prepareFixtureModules } from './helpers/vite-fixture.mjs';
+import { OWNED_DIRECTORY_REMOVAL } from './helpers/fixture-scope.mjs';
+
+const root = fileURLToPath(new URL('..', import.meta.url));
+const config = { root, configFile: false, logLevel: 'error', optimizeDeps: { noDiscovery: true } };
+
+// Teardown legs are independent: every leg runs even when another rejects, and
+// a teardown failure is reported only when the primary run was green, so it can
+// never mask the original failure.
+async function runTeardownLegs(legs) {
+  const errors = [];
+  for (const leg of legs) {
+    try { await leg(); } catch (error) { errors.push(error); }
+  }
+  return errors;
+}
+
+function surfaceTeardown(primary, teardownErrors) {
+  if (primary) {
+    for (const error of teardownErrors) console.error('vite fixture teardown failed after a primary failure', error);
+    throw primary;
+  }
+  if (teardownErrors.length) throw new AggregateError(teardownErrors, 'vite fixture teardown failed');
+}
+
+test('module readiness includes a delayed static dependency before a browser case starts', async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'pinvou-vite-module-crawl-'));
+  fs.writeFileSync(path.join(directory, 'entry.js'), "import {value} from './dependency.js'; export {value};");
+  fs.writeFileSync(path.join(directory, 'dependency.js'), 'export const value = 1;');
+  let dependencyTransformed = false;
+  const server = await createServer({ ...config, root: directory, plugins: [{
+    name: 'controlled-delayed-dependency',
+    async transform(_code, id) {
+      if (id.endsWith('/dependency.js')) {
+        await new Promise(resolve => { setTimeout(resolve, 80); });
+        dependencyTransformed = true;
+      }
+    },
+  }], server: { middlewareMode: true } });
+  let primary;
+  try {
+    await prepareFixtureModules(server, ['/entry.js']);
+    assert.equal(dependencyTransformed, true, 'listener/entry readiness alone is insufficient');
+    assert.ok((await server.environments.client.moduleGraph.getModuleByUrl('/dependency.js')).transformResult);
+    await assert.rejects(prepareFixtureModules(server, ['/absent.js']), /Failed to load url|does not exist/u);
+  } catch (error) { primary = error; }
+  const teardownErrors = await runTeardownLegs([
+    () => server.close(),
+    async () => fs.rmSync(directory, OWNED_DIRECTORY_REMOVAL),
+  ]);
+  surfaceTeardown(primary, teardownErrors);
+});
+
+test('module readiness waits for later entries after Vite first crawl has settled', async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'pinvou-vite-later-crawl-'));
+  fs.writeFileSync(path.join(directory, 'early.js'), 'export const early = true;');
+  fs.writeFileSync(path.join(directory, 'late.js'), "import './dependency.js'; export const late = true;");
+  fs.writeFileSync(path.join(directory, 'dependency.js'), 'export const dependency = true;');
+  let dependencyTransformed = false;
+  const server = await createServer({ ...config, root: directory, plugins: [{
+    name: 'controlled-later-static-dependency',
+    async transform(_code, id) {
+      if (id.endsWith('/dependency.js')) {
+        await new Promise(resolve => { setTimeout(resolve, 100); });
+        dependencyTransformed = true;
+      }
+    },
+  }], server: { middlewareMode: true } });
+  let primary;
+  try {
+    await prepareFixtureModules(server, ['/early.js']);
+    // Vite resolves this once. It is no longer a barrier for the new graph.
+    await server.environments.client.waitForRequestsIdle();
+    await prepareFixtureModules(server, ['/late.js']);
+    assert.equal(dependencyTransformed, true, 'a settled initial crawl must not report later imports ready');
+  } catch (error) { primary = error; }
+  const teardownErrors = await runTeardownLegs([
+    () => server.close(),
+    async () => fs.rmSync(directory, OWNED_DIRECTORY_REMOVAL),
+  ]);
+  surfaceTeardown(primary, teardownErrors);
+});
+
+test('later static preparation handles re-exports and cycles without loading lazy branches', async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'pinvou-vite-static-graph-'));
+  fs.writeFileSync(path.join(directory, 'early.js'), 'export const early = true;');
+  fs.writeFileSync(path.join(directory, 'entry.js'), "import './cycle.js'; export { value } from './shared.js'; export const lazy = () => import('./lazy.js');");
+  fs.writeFileSync(path.join(directory, 'cycle.js'), "import './entry.js'; import './shared.js';");
+  fs.writeFileSync(path.join(directory, 'shared.js'), 'export const value = 1;');
+  fs.writeFileSync(path.join(directory, 'lazy.js'), 'export const lazy = true;');
+  const transformed = new Set();
+  const server = await createServer({ ...config, root: directory, plugins: [{
+    name: 'controlled-static-graph',
+    async transform(_code, id) {
+      if (id.endsWith('/shared.js')) await new Promise(resolve => { setTimeout(resolve, 80); });
+      transformed.add(path.basename(id));
+    },
+  }], server: { middlewareMode: true } });
+  let primary;
+  try {
+    await prepareFixtureModules(server, ['/early.js']);
+    await prepareFixtureModules(server, ['/entry.js']);
+    assert.ok(['entry.js', 'cycle.js', 'shared.js'].every(name => transformed.has(name)));
+    assert.equal(transformed.has('lazy.js'), false, 'setup must not execute or eagerly prepare a case-triggered lazy import');
+  } catch (error) { primary = error; }
+  const teardownErrors = await runTeardownLegs([
+    () => server.close(),
+    async () => fs.rmSync(directory, OWNED_DIRECTORY_REMOVAL),
+  ]);
+  surfaceTeardown(primary, teardownErrors);
+});
+
+test('a later deep static transform failure remains a setup failure', async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'pinvou-vite-static-error-'));
+  fs.writeFileSync(path.join(directory, 'early.js'), 'export const early = true;');
+  fs.writeFileSync(path.join(directory, 'entry.js'), "import './dependency.js';");
+  fs.writeFileSync(path.join(directory, 'dependency.js'), 'export const value = 1;');
+  const server = await createServer({ ...config, root: directory, logLevel: 'silent', plugins: [{
+    name: 'controlled-late-static-failure',
+    async transform(_code, id) {
+      if (id.endsWith('/dependency.js')) {
+        await new Promise(resolve => { setTimeout(resolve, 80); });
+        throw new Error('controlled late static transform failure');
+      }
+    },
+  }], server: { middlewareMode: true } });
+  let primary;
+  try {
+    await prepareFixtureModules(server, ['/early.js']);
+    await assert.rejects(prepareFixtureModules(server, ['/entry.js']), /controlled late static transform failure/u);
+  } catch (error) { primary = error; }
+  const teardownErrors = await runTeardownLegs([
+    () => server.close(),
+    async () => fs.rmSync(directory, OWNED_DIRECTORY_REMOVAL),
+  ]);
+  surfaceTeardown(primary, teardownErrors);
+});
+
+test('module setup propagates failure, enforces one bounded deadline and never retries', async () => {
+  const failure = new Error('controlled fixture transform failure');
+  let calls = 0;
+  const server = { environments: { client: {
+    transformRequest() { calls++; throw failure; },
+    waitForRequestsIdle() { throw new Error('must not report readiness after a failed transform'); },
+  } } };
+  await assert.rejects(prepareFixtureModules(server, ['/entry.js']), error => error === failure);
+  assert.equal(calls, 1);
+  server.environments.client.transformRequest = async () => ({ code: 'entry' });
+  server.environments.client.waitForRequestsIdle = () => new Promise(() => {});
+  await assert.rejects(prepareFixtureModules(server, ['/entry.js'], { timeoutMs: 20 }), /setup budget exceeded/u);
+  for (const entry of ['https://example.org/x.js', '//example.org/x.js', '/../x.js', '/x.js?fetch']) {
+    await assert.rejects(prepareFixtureModules(server, [entry]), /root-relative paths/u);
+  }
+});
+
+test('two middleware fixtures have private optimizer output and no default WebSocket listener', async () => {
+  const servers = [];
+  let primary;
+  try {
+    servers.push(await createServer({ ...config, server: { middlewareMode: true } }));
+    servers.push(await createServer({ ...config, server: { middlewareMode: true } }));
+    assert.notEqual(servers[0].config.cacheDir, servers[1].config.cacheDir);
+    for (const server of servers) {
+      assert.equal(server.config.server.hmr, false);
+      assert.equal(server.config.server.ws, false);
+      assert.ok(fs.existsSync(server.config.cacheDir));
+    }
+    await servers[0].close();
+    await servers[0].close();
+    assert.equal(fs.existsSync(servers[0].config.cacheDir), false);
+    assert.equal(fs.existsSync(servers[1].config.cacheDir), true);
+  } catch (error) { primary = error; }
+  const results = await Promise.allSettled(servers.map(server => server.close()));
+  surfaceTeardown(primary, results.filter(result => result.status === 'rejected').map(result => result.reason));
+});
+
+test('two HTTP fixtures bind distinct dynamic ports and closing one leaves the other alive', async () => {
+  const servers = [];
+  let primary;
+  try {
+    for (let index = 0; index < 2; index++) {
+      const server = await createServer(config);
+      servers.push(server);
+      await server.listen();
+    }
+    const ports = servers.map(server => server.httpServer.address().port);
+    assert.notEqual(ports[0], ports[1]);
+    // Vite injects its browser client even with hmr:false. It must be able to
+    // connect on each fixture's HTTP port, without a separate fixed listener.
+    for (const port of ports) {
+      const socket = new WebSocket(`ws://127.0.0.1:${port}/`, 'vite-hmr');
+      try {
+        await new Promise((resolve, reject) => {
+          const timer = setTimeout(() => reject(new Error('owned Vite WebSocket did not connect')), 5000);
+          socket.addEventListener('open', () => { clearTimeout(timer); resolve(); }, { once: true });
+          socket.addEventListener('error', () => { clearTimeout(timer); reject(new Error('owned Vite WebSocket failed')); }, { once: true });
+        });
+      } finally { socket.close(); }
+    }
+    await servers[0].close();
+    assert.equal(servers[0].httpServer.listening, false);
+    assert.equal(servers[1].httpServer.listening, true);
+    const response = await fetch(`http://127.0.0.1:${ports[1]}/__fixture_lifecycle_ping__`);
+    assert.equal(response.status, 404);
+  } catch (error) { primary = error; }
+  const results = await Promise.allSettled(servers.map(server => server.close()));
+  surfaceTeardown(primary, results.filter(result => result.status === 'rejected').map(result => result.reason));
+});
+
+// 开源侧无 scripts/ci-fixture-process.py（官方侧 CI 进程树所有权 harness，
+// S5 判定留在官方侧不分发），其 receipt/cleanup_failed 探针用例随宿主剥离；
+// 其余用例（含 fixture-scope 自身的 signal/peer 清理四态）不依赖该脚本。
+
+for (const mode of ['http', 'middleware', 'mixed', 'beforeExit']) {
+  test(`native Vite and signal-exit wait for shared peer cleanup: ${mode}`, () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'pinvou-vite-signal-probe-'));
+    try {
+      const scope = new URL('./helpers/fixture-scope.mjs', import.meta.url).href;
+      const vite = new URL('./helpers/vite-fixture.mjs', import.meta.url).href;
+      const source = `
+        import {fixtureScope} from ${JSON.stringify(scope)};
+        import {createServer} from ${JSON.stringify(vite)};
+        fixtureScope.register({kind:'probe',id:'peer',
+          async close(){
+            ${mode === 'beforeExit' ? "process.emit('SIGTERM');" : ''}
+            await new Promise(resolve=>setImmediate(resolve));console.log('PEER_CLOSED');},
+          remove(){console.log('PEER_REMOVED');}});
+        const servers=[];
+        for(let i=0;i<2;i++){
+          const server=await createServer({...${JSON.stringify(config)},
+            server:{middlewareMode:${JSON.stringify(['middleware', 'beforeExit'].includes(mode))}}});
+          ${['middleware', 'beforeExit'].includes(mode) ? '' : 'await server.listen();'}servers.push(server);
+        }
+        ${mode === 'beforeExit' ? "process.emit('beforeExit',0);" : mode === 'mixed'
+          ? "process.emit('SIGINT');process.emit('SIGTERM');"
+          : "if(process.platform==='win32')process.emit('SIGTERM');else process.kill(process.pid,'SIGTERM');"}
+      `;
+      // 外层预算须严格大于 fixture-scope 的 30s 强退看门狗，慢机上方 SIGKILL 才不会抢先于内层强退。
+      const result = spawnSync(process.execPath, ['--input-type=module', '-e', source], {
+        env: { ...process.env }, encoding: 'utf8', timeout: 60_000, windowsHide: true,
+      });
+      assert.equal(result.status, mode === 'mixed' ? 130 : 143, result.stderr);
+      assert.match(result.stdout, /PEER_CLOSED/);
+      assert.match(result.stdout, /PEER_REMOVED/);
+    } finally { fs.rmSync(directory, OWNED_DIRECTORY_REMOVAL); }
+  });
+}
+
+test('a failed setup must not leave an unconfirmed resource behind', async () => {
+  // 反例（round-6 评审）：createViteServer 抛错时旧 verify 以 setupFailed 中毒，
+  // closeOnly 永远不确认 → destroy 跳过 → 从未启动的服务器泄漏一个
+  // pinvou-vite-* 缓存目录。
+  // 修复后：从未启动 = 无需确认 = 关闭确认通过、目录随 remove 退役。
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'pinvou-vite-setup-fail-'));
+  const fixtureModule = fileURLToPath(new URL('./helpers/vite-fixture.mjs', import.meta.url));
+  const scopeModule = fileURLToPath(new URL('./helpers/fixture-scope.mjs', import.meta.url));
+  const source = `
+    import { createServer } from ${JSON.stringify(fixtureModule)};
+    import { fixtureScope } from ${JSON.stringify(scopeModule)};
+    try {
+      await createServer({ root: ${JSON.stringify(root)}, configFile: false, logLevel: 'error',
+        plugins: [{ name: 'controlled-setup-boom', configureServer() { throw new Error('boom'); } }] });
+      console.log('UNEXPECTED_SETUP_SUCCESS');
+    } catch (error) {
+      console.log('SETUP_FAILED:', error.message);
+    }
+    await fixtureScope.close();
+    console.log('SCOPE_CLOSED');
+  `;
+  try {
+    const result = spawnSync(process.execPath, ['--input-type=module', '-e', source], {
+      env: { ...process.env },
+      encoding: 'utf8', timeout: 60_000, windowsHide: true,
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /SETUP_FAILED: boom/);
+    assert.doesNotMatch(result.stdout, /UNEXPECTED_SETUP_SUCCESS/);
+    assert.match(result.stdout, /SCOPE_CLOSED/);
+    assert.doesNotMatch(result.stderr, /was not confirmed/u);
+  } finally { fs.rmSync(directory, OWNED_DIRECTORY_REMOVAL); }
+});
+
+test('teardown overlapping an unsettled setup confirms nothing and still closes the started server', () => {
+  // Counter-example: teardown begins while createViteServer is unsettled. The
+  // previous verify passed immediately, so it deleted the cacheDir a starting
+  // server still needed, filed a released receipt and memoised release(); a
+  // later server.close() then never closed the native server and the bound port
+  // survived.
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'pinvou-vite-inflight-'));
+  const gate = path.join(directory, 'release-gate');
+  const fixtureModule = fileURLToPath(new URL('./helpers/vite-fixture.mjs', import.meta.url));
+  const scopeModule = fileURLToPath(new URL('./helpers/fixture-scope.mjs', import.meta.url));
+  const source = `
+    import fs from 'node:fs';
+    import { createServer } from ${JSON.stringify(fixtureModule)};
+    import { fixtureScope } from ${JSON.stringify(scopeModule)};
+    const gate = ${JSON.stringify(gate)};
+    const pending = createServer({ root: ${JSON.stringify(root)}, configFile: false, logLevel: 'error',
+      optimizeDeps: { noDiscovery: true },
+      plugins: [{ name: 'controlled-in-flight-setup', async configureServer(server) {
+        // Bind a real port while setup is still unsettled, then hold it.
+        await server.listen();
+        while (!fs.existsSync(gate)) await new Promise(resolve => setTimeout(resolve, 10));
+      } }] });
+    pending.catch(() => {});
+    const closing = fixtureScope.close();
+    closing.catch(() => {});
+    await new Promise(resolve => setTimeout(resolve, 300));
+    fs.writeFileSync(gate, 'release');
+    const server = await pending;
+    await closing;
+    console.log('LISTENING_AFTER_CLOSE:' + server.httpServer.listening);
+    // Every marker is already published and the scope is closed. Exit now so a
+    // leaked listener cannot turn this assertion into a spawnSync timeout.
+    process.exit(0);
+  `;
+  try {
+    const result = spawnSync(process.execPath, ['--input-type=module', '-e', source], {
+      env: { ...process.env },
+      encoding: 'utf8', timeout: 60_000, windowsHide: true,
+    });
+    assert.match(result.stdout, /LISTENING_AFTER_CLOSE:false/,
+      'a server that did start must always be closed, leaving no bound port');
+    assert.equal(result.status, 0, result.stderr);
+  } finally { fs.rmSync(directory, OWNED_DIRECTORY_REMOVAL); }
+});

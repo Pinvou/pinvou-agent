@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+const finishFixtures = require('./helpers/fixture-exit.cjs');
 /**
  * Scheduled tasks UI smoke test.
  *
@@ -6,26 +7,18 @@
  * scheduled-task page exposes four templates, creates/edits tasks immediately,
  * and opens running or completed conversations in the normal ChatView.
  */
-const fs = require('fs');
-const os = require('os');
-const path = require('path');
-const puppeteer = require('puppeteer-core');
+function loadPuppeteer() {
+  try { return require('./helpers/puppeteer-fixture.cjs'); } catch { /* the helper already scanned the npx cache */ }
+  console.error('SKIP: puppeteer-core not found');
+  process.exit(2);
+}
+const puppeteer = loadPuppeteer();
 const { startUiTestServer } = require('./ui_test_server');
-const CHROME = process.env.CHROME ||
-  [
-    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-    '/Applications/Chromium.app/Contents/MacOS/Chromium',
-    '/snap/bin/chromium',
-    '/usr/bin/chromium',
-    '/usr/bin/chromium-browser',
-    '/usr/bin/google-chrome',
-    '/usr/bin/google-chrome-stable',
-    'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
-    'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
-    process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, 'Google', 'Chrome', 'Application', 'chrome.exe') : '',
-    'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
-    'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe'
-  ].filter(Boolean).find(p => fs.existsSync(p));
+const { findBrowserExecutable } = require('./helpers/browser-executable.cjs');
+// The Chrome profile is a fixture resource: it must live under
+// PINVOU_CI_FIXTURE_ROOT and file a ledger receipt like every other fixture.
+const { fixtureScope, ownedDirectory } = require('./helpers/fixture-scope.mjs');
+const CHROME = findBrowserExecutable();
 if (!CHROME) {
   console.error('SKIP: missing chromium/chrome');
   process.exit(2);
@@ -332,10 +325,19 @@ async function openScheduledNav(page) {
   return true;
 }
 
-// eslint-disable-next-line unicorn/prefer-top-level-await -- smoke script keeps its existing async main() structure
 (async () => {
   const { server, url } = await startUiTestServer();
-  const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'pinvou-scheduled-tasks-'));
+  // Registered before the browser launch, so the scope closes the browser first.
+  const profileDirectory = ownedDirectory('scheduled-tasks');
+  const profile = profileDirectory.path;
+  fixtureScope.register({
+    kind: 'chrome-profile',
+    close: async () => {},
+    verify: async () => true,
+    remove: () => profileDirectory.remove(),
+  });
+  // Backstop for a path that exits before the scope closes; remove() is idempotent.
+  process.on('exit', () => { try { profileDirectory.remove(); } catch { /* ignore */ } });
   const browser = await puppeteer.launch({
     executablePath: CHROME,
     headless: 'new',
@@ -1387,7 +1389,11 @@ async function openScheduledNav(page) {
       customCreationClicked, customCreationBeforeSubmit, customCreationState, openChatClicked, preSend,
       chatAutoCreateState, weeklyMultiSelectState, sevenDayState, lastDayGuardState, rruleRoundTripState, intervalDisplayBefore, intervalDisplayAfter, intervalEditState, explicitAnchorState, errors
     }, null, 2));
-    process.exit(1);
+    return finishFixtures(1);
   }
   console.log('PASS scheduled tasks UI');
-})();
+// eslint-disable-next-line unicorn/prefer-top-level-await -- CommonJS 脚本直跑（package.json 无 type:module），无法使用顶层 await；catch 兜底承担清理与退出码语义
+})().catch(e => {
+  console.error('FATAL', e.stack || e);
+  finishFixtures(1);
+});
