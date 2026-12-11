@@ -1414,7 +1414,11 @@ test("clamps a sub-floor heartbeat to the five second floor", async (t) => {
   // worst case is ~10 s. The deadline leaves several intervals of slack
   // because CI runners under load (this suite spawns and kills one relay
   // per test) can delay ticks by seconds; a deadline near the worst case
-  // turned the test flaky on the merge queue.
+  // turned the test flaky on the merge queue. Widened 30 s -> 60 s on
+  // 2026-12-11 (#973): the shared fleet loader stalled the relay's 5 s
+  // ticker past 20 s twice in a row under load; ws 8.23.2 carries no
+  // ping/pong semantics change (changelog audited), so the cadence
+  // assertion stays and only the patience budget grows.
   const isolated = await spawnRelay({ HEARTBEAT_INTERVAL_MS: "1000" });
   try {
     const ws = await openSocket(isolated.wsUrl);
@@ -1428,10 +1432,10 @@ test("clamps a sub-floor heartbeat to the five second floor", async (t) => {
       const timer = setTimeout(() => {
         clearInterval(poll);
         reject(new Error(
-          `expected 2 heartbeat pings within 30 s, saw ${pings.length}`
+          `expected 2 heartbeat pings within 60 s, saw ${pings.length}`
           + ` after ${Math.round(performance.now() - deadline)} ms`,
         ));
-      }, 30000);
+      }, 60000);
       const poll = setInterval(() => {
         if (pings.length >= 2) {
           clearInterval(poll);
