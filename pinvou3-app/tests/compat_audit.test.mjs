@@ -502,29 +502,34 @@ test('the import-prelude scan stays linear on an unterminated prelude', { timeou
   }
 });
 
-test('the per-violation line lookup stays off the quadratic prefix scan', { timeout: 20000 }, () => {
+test('the per-violation line lookup stays off the quadratic prefix scan', { timeout: 120000 }, () => {
   // Thousands of `inset:` violations on ONE line: the per-violation
   // lineOfOffset(code, offset) lookup re-scans the source prefix per match
   // (quadratic — seconds at this size), while the shared indexedLineNumber
   // index is linear (tens of milliseconds). Timed via auditDistCss like the
   // import-prelude pin above; no other scan in the file is sensitive to this
-  // shape, so the wall clock is what discriminates.
+  // shape, so the wall clock is what discriminates. Round-8 resized the
+  // fixture 32k -> 100k violations: the round-8 host measured the reverted
+  // scan at only ~3.4x over the 1000 ms bound at 32k, thin enough for a
+  // fast CI core to slip under; at 100k the reverted scan fails by >10x
+  // while the pass side stays in the tens-of-milliseconds range.
+  const count = 100_000;
   const distDir = fs.mkdtempSync(path.join(os.tmpdir(), 'compat-audit-line-'));
   try {
     const assetsDir = path.join(distDir, 'assets');
     fs.mkdirSync(assetsDir, { recursive: true });
-    fs.writeFileSync(path.join(assetsDir, 'main.css'), 'a{;inset:0}'.repeat(32000));
+    fs.writeFileSync(path.join(assetsDir, 'main.css'), 'a{;inset:0}'.repeat(count));
     const started = Date.now();
     const violations = auditDistCss(assetsDir);
     const elapsed = Date.now() - started;
     assert.equal(
       violations.length,
-      32000,
+      count,
       `every inset shorthand must fire; got ${violations.length}`,
     );
-    // 1000 ms vs a ~10-70 ms actual keeps a 14-100x pass-side margin while the
-    // reverted quadratic prefix scan (measured 5.3-13.7 s across hosts) fails
-    // by >5x — the fail side is what must discriminate on a fast CI host too.
+    // 1000 ms vs a ~30-100 ms actual keeps a >10x pass-side margin while the
+    // reverted quadratic prefix scan fails by >10x at this size — the fail
+    // side is what must discriminate on a fast CI host too.
     assert.ok(elapsed < 1000, `the line lookup must stay linear; took ${elapsed}ms`);
   } finally {
     fs.rmSync(distDir, { recursive: true, force: true });
