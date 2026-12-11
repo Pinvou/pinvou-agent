@@ -370,9 +370,15 @@ pub(crate) fn bind_turn_epoch(session_id: &str, turn_id: &str, epoch: u64) -> bo
 /// does not contain yet (edit-resend: the anchor names the replaced entry,
 /// the replacement lands only after engine admission).
 ///
-/// Cleared by `clear_anchor_pending_replacement` once the replacement is on
-/// disk; the read face carries the flag on the live row so a cold viewer does
-/// not pair the anchor against its stale content snapshot.
+/// Production publishes the flag atomically at registration
+/// (`start_turn_with_pending_replacement` / `start_turn_anchored(..., true,
+/// ...)`); this per-turn mutator has no production caller and exists for the
+/// tests below. Cleared by admission via
+/// `clear_admitted_anchor_pending_replacement` (round-11 审：原 doc 引用的
+/// `clear_anchor_pending_replacement` 并不存在); the read face carries the
+/// flag on the live row so a cold viewer does not pair the anchor against
+/// its stale content snapshot.
+#[cfg(any(feature = "benchmark-hooks", test))]
 pub fn mark_anchor_pending_replacement(session_id: &str, turn_id: &str) -> bool {
     active_turns()
         .lock()
