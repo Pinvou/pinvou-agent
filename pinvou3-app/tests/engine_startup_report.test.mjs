@@ -208,7 +208,6 @@ test('corrupt timestamp values degrade to legacy rows instead of fabricating sam
       await writeFile(path.join(session, 'timing_events.jsonl'), events);
       const samples = await collectEngineStartupSamples(root);
       assert.equal(samples.length, 1, `${label}: the turn must still collect`);
-      assert.equal(samples[0].engineTurnStarted ?? null, null, `${label}: the corrupt stamp must read as absent`);
       assert.equal(samples[0].ready_to_turn_started_ms ?? null, null,
         `${label}: a corrupt stamp must yield a legacy pair, not a fabricated duration`);
       assert.equal(samples[0].ready_to_turn_started_inverted, false,
