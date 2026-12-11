@@ -2315,10 +2315,13 @@ jobs:
           Write-Host "Windows Rust 测试 exe: $testExe"
 
       # 0xc0000139 根因(已由诊断定位):muda 静态导入 TaskDialogIndirect,该符号仅
-      # 存在于 Common-Controls v6 side-by-side 程序集;主 exe 由 tauri-build 嵌入声明该
-      # 依赖的清单,而 cargo test 的 pinvou3_lib-*.exe 没有 v6 依赖声明。
-      # link.exe 已给测试 exe 嵌入默认清单,Windows 会优先使用内嵌资源而忽略同目录
-      # <exe>.manifest；因此必须用 runner 自带的 Windows SDK mt.exe 更新 resource #1。
+      # 存在于 Common-Controls v6 side-by-side 程序集;link.exe 会给测试 exe 嵌入
+      # 默认清单,Windows 优先使用内嵌资源而忽略同目录 <exe>.manifest。
+      # 清单来源现状(2026-12 起):tauri-build 2.8 的 compile_for_everything 已把
+      # 清单资源链接进包括测试 harness 在内的每个目标,build.rs 侧旧的测试资源
+      # 归档 workaround 因此移除(重复 resource obj 会被 lld-link 拒绝)。下面
+      # mt.exe 对 resource #1 的重嵌入属于链接后 PE 编辑,冗余但无害,保留作
+      # belt-and-braces。
       - name: Windows 测试 exe 嵌入 Common-Controls v6 清单
         if: ${{ matrix.phase == 'regression' }}
         shell: pwsh

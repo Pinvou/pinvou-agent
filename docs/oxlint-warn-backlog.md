@@ -14,7 +14,10 @@ resolution) and sits in the `correctness` category, so it would be an
 error at default severity. It fires **17 sites across 7 files** on the
 2026-12-11 tree (re-measure from `pinvou3-app/` with
 `npx oxlint src -f unix | grep memo-dependencies | cut -d: -f1 | sort | uniq -c`
-before editing):
+before editing). For the whole-tree census: `npx oxlint src` reported
+**445 warnings, 0 errors** at the 2026-12-12 re-measure (323 files, 291
+rules) — this section's memo-dependencies count is the tracked subset of
+that total:
 
 - `src/features/chat/ChatView.jsx` × 10 (lines ≈1417, 1596, 1797, 2496,
   2544, 2563, 2854, 2894, 2940, 2981)
