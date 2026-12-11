@@ -14,7 +14,8 @@ use crate::model::{
     PAGE_LIMIT_CAP, SearchHit, ShareRecord, SourceChunk, TrashedDocument,
 };
 
-const SCHEMA_VERSION: i64 = 3;
+// 4: documents.parse_warnings(部分索引告警,见 ensure_parse_warnings_schema)。
+const SCHEMA_VERSION: i64 = 4;
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const VECTOR_SIGNATURE_BITS: u32 = 16;
 const VECTOR_SIGNATURE_RADIUS: u32 = 3;
@@ -93,7 +94,8 @@ CREATE TABLE IF NOT EXISTS documents (
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL,
     deleted_at INTEGER,
-    error TEXT
+    error TEXT,
+    parse_warnings TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_remote_documents_collection
     ON documents(collection_id, deleted_at, updated_at DESC);
@@ -193,6 +195,9 @@ pub(crate) struct DocumentIndexUpdate<'a> {
     pub sha256: &'a str,
     pub chunks: &'a [String],
     pub vectors: &'a [Vec<f32>],
+    /// 部分索引告警(如被跳过的工作表)。非空时文档仍落 `ready`,但携带
+    /// 告警上浮,绝不静默伪装成完整索引。
+    pub warnings: &'a [String],
 }
 
 struct NewDocument<'a> {
@@ -244,6 +249,7 @@ impl Store {
         configure_connection(&connection)?;
         connection.execute_batch(SCHEMA)?;
         ensure_vector_signature_schema(&connection)?;
+        ensure_parse_warnings_schema(&connection)?;
         connection.execute_batch(&format!("PRAGMA user_version={SCHEMA_VERSION};"))?;
         Ok(Self {
             conn: Arc::new(Mutex::new(connection)),
@@ -257,6 +263,7 @@ impl Store {
         configure_connection(&connection)?;
         connection.execute_batch(SCHEMA)?;
         ensure_vector_signature_schema(&connection)?;
+        ensure_parse_warnings_schema(&connection)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(connection)),
             read_path: None,
@@ -590,7 +597,8 @@ impl Store {
             "AND deleted_at IS NULL"
         };
         let sql = format!(
-            "SELECT id,collection_id,name,ext,size,sha256,status,n_chunks,deleted_at,error \
+            "SELECT id,collection_id,name,ext,size,sha256,status,n_chunks,deleted_at,error,\
+             parse_warnings \
              FROM documents WHERE collection_id=?1 {filter} ORDER BY created_at DESC,id DESC \
              LIMIT ?2 OFFSET ?3"
         );
@@ -621,7 +629,7 @@ impl Store {
         self.with_read_connection(|connection| {
             let mut statement = connection.prepare(
                 "SELECT d.id,d.collection_id,d.name,d.ext,d.size,d.sha256,d.status,d.n_chunks,\
-                 d.deleted_at,d.error,c.name \
+                 d.deleted_at,d.error,d.parse_warnings,c.name \
                  FROM documents d JOIN collections c ON c.id=d.collection_id \
                  WHERE d.deleted_at IS NOT NULL AND c.deleted_at IS NULL \
                  ORDER BY d.deleted_at DESC,d.id DESC LIMIT ?1 OFFSET ?2",
@@ -629,7 +637,7 @@ impl Store {
             let rows = statement.query_map(params![limit, offset], |row| {
                 Ok(TrashedDocument {
                     document: map_document(row)?,
-                    collection_name: row.get(10)?,
+                    collection_name: row.get(11)?,
                 })
             })?;
             rows.collect()
@@ -647,7 +655,8 @@ impl Store {
             "AND deleted_at IS NULL"
         };
         let sql = format!(
-            "SELECT id,collection_id,name,ext,size,sha256,status,n_chunks,deleted_at,error,storage_path \
+            "SELECT id,collection_id,name,ext,size,sha256,status,n_chunks,deleted_at,error,\
+             parse_warnings,storage_path \
              FROM documents WHERE id=?1 {filter}"
         );
         self.with_read_connection(|connection| {
@@ -655,7 +664,7 @@ impl Store {
                 .query_row(&sql, params![id], |row| {
                     Ok(StoredDocument {
                         document: map_document(row)?,
-                        storage_path: row.get(10)?,
+                        storage_path: row.get(11)?,
                     })
                 })
                 .optional()
@@ -677,7 +686,7 @@ impl Store {
         }
         let sql = format!(
             "SELECT d.id,d.collection_id,d.name,d.ext,d.size,d.sha256,d.status,d.n_chunks,\
-             d.deleted_at,d.error FROM documents d \
+             d.deleted_at,d.error,d.parse_warnings FROM documents d \
              JOIN collections c ON c.id=d.collection_id WHERE d.id IN ({}) \
              AND d.deleted_at IS NULL AND c.deleted_at IS NULL ORDER BY d.id",
             id_list(&ids)
@@ -721,9 +730,12 @@ impl Store {
                 ])?;
             }
         }
+        // 告警以 JSON 数组落列;序列化 &[&str] 不会失败,fallback 到空串
+        // (空串即"完整索引")只是防御。
+        let warnings_json = serde_json::to_string(update.warnings).unwrap_or_default();
         transaction.execute(
             "UPDATE documents SET name=?2,ext=?3,storage_path=?4,size=?5,sha256=?6,status='ready',\
-             n_chunks=?7,updated_at=?8,error=NULL WHERE id=?1",
+             n_chunks=?7,parse_warnings=?8,updated_at=?9,error=NULL WHERE id=?1",
             params![
                 id,
                 update.name,
@@ -732,6 +744,7 @@ impl Store {
                 update.size,
                 update.sha256,
                 update.chunks.len() as i64,
+                warnings_json,
                 now()
             ],
         )?;
@@ -1682,6 +1695,26 @@ fn ensure_vector_signature_schema(connection: &Connection) -> rusqlite::Result<(
     Ok(())
 }
 
+// pinvou-knowledge <=1.0.4 的库没有 documents.parse_warnings 列;SCHEMA 的
+// CREATE TABLE IF NOT EXISTS 对既有库不生效,必须在此补列(与
+// ensure_vector_signature_schema 同一迁移形态),否则部分索引告警无处落库。
+fn ensure_parse_warnings_schema(connection: &Connection) -> rusqlite::Result<()> {
+    let has_warnings = {
+        let mut statement = connection.prepare("PRAGMA table_info(documents)")?;
+        let column_names = statement
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        column_names.iter().any(|name| name == "parse_warnings")
+    };
+    if !has_warnings {
+        connection.execute(
+            "ALTER TABLE documents ADD COLUMN parse_warnings TEXT NOT NULL DEFAULT ''",
+            [],
+        )?;
+    }
+    Ok(())
+}
+
 fn vector_signature(vector: &[f32]) -> i64 {
     let mut signature = 0i64;
     for bit in 0..VECTOR_SIGNATURE_BITS {
@@ -1759,6 +1792,7 @@ fn map_collection(row: &rusqlite::Row<'_>) -> rusqlite::Result<Collection> {
 }
 
 fn map_document(row: &rusqlite::Row<'_>) -> rusqlite::Result<Document> {
+    let parse_warnings: String = row.get(10)?;
     Ok(Document {
         id: row.get(0)?,
         collection_id: row.get(1)?,
@@ -1773,6 +1807,9 @@ fn map_document(row: &rusqlite::Row<'_>) -> rusqlite::Result<Document> {
         updated_at: 0,
         deleted_at: row.get(8)?,
         error: row.get(9)?,
+        // 列存 JSON 数组;解析失败(理论上不可能,列只由 replace_document_index
+        // 写入)回退为空,绝不让脏数据伪装成"有告警"。
+        parse_warnings: serde_json::from_str(&parse_warnings).unwrap_or_default(),
         already_exists: false,
     })
 }
@@ -2051,6 +2088,7 @@ mod tests {
                     sha256: "source-sha",
                     chunks: &chunks,
                     vectors: &vectors,
+                    warnings: &[],
                 },
             )
             .unwrap();
@@ -2235,6 +2273,7 @@ mod tests {
                         sha256: "sha",
                         chunks: &chunks,
                         vectors: &vectors,
+                        warnings: &[],
                     },
                 )
                 .is_err()
@@ -2368,6 +2407,7 @@ mod tests {
                     sha256: "semantic-sha",
                     chunks: &chunks,
                     vectors: &[stored_vector],
+                    warnings: &[],
                 },
             )
             .unwrap();
@@ -2411,6 +2451,7 @@ mod tests {
                     sha256: "sha",
                     chunks: &chunks,
                     vectors: &vectors,
+                    warnings: &[],
                 },
             )
             .unwrap();
@@ -2704,6 +2745,7 @@ mod tests {
                     sha256: "first-sha",
                     chunks: &chunks,
                     vectors: &vectors,
+                    warnings: &[],
                 },
             )
             .unwrap();
@@ -2883,6 +2925,7 @@ mod tests {
                     sha256: "sha",
                     chunks: &chunks,
                     vectors: &vectors,
+                    warnings: &[],
                 },
             )
             .unwrap();
@@ -2899,5 +2942,135 @@ mod tests {
         // exist, and the retained set keeps the best ones first.
         assert_eq!(hits.len(), super::MAX_VECTOR_CANDIDATE_HEAP);
         assert_eq!(hits.iter().filter(|hit| hit.score > 0.0).count(), total / 2);
+    }
+
+    // 部分索引告警随 ready 状态落库,并从每一条文档读路径(单查/分页/批量
+    // 状态轮询)上浮:文档不是无声的 ready,也不是 failed——status='ready'
+    // 加非空 parse_warnings 是"可检索但不完整"的唯一表达;后续完整重索引
+    // 必须清掉旧告警(replace_document_index 同时是替换路径的落库口)。
+    #[test]
+    fn partial_index_lands_ready_with_warnings_on_every_read_path() {
+        let store = Store::in_memory().unwrap();
+        let collection = store.create_collection("表格", None).unwrap();
+        let document = store
+            .insert_document(
+                collection.id,
+                "book.xlsx",
+                Some("xlsx"),
+                "managed-book",
+                9,
+                "book-sha",
+            )
+            .unwrap();
+        let chunks = vec!["good sheet cells".to_string()];
+        let vectors = vec![vec![1.0_f32, 0.0]];
+        let warnings = vec!["工作表 broken 已跳过: overflow".to_string()];
+        store
+            .replace_document_index(
+                document.id,
+                DocumentIndexUpdate {
+                    name: "book.xlsx",
+                    ext: Some("xlsx"),
+                    storage_path: "managed-book",
+                    size: 9,
+                    sha256: "book-sha",
+                    chunks: &chunks,
+                    vectors: &vectors,
+                    warnings: &warnings,
+                },
+            )
+            .unwrap();
+
+        let stored = store.document(document.id, false).unwrap().unwrap();
+        assert_eq!(stored.document.status, "ready");
+        assert_eq!(stored.document.error, None);
+        assert_eq!(
+            stored.document.parse_warnings,
+            vec!["工作表 broken 已跳过: overflow".to_string()],
+            "a partial index must not land as a silent ready"
+        );
+        let listed = store
+            .list_documents_page(collection.id, false, None, 0)
+            .unwrap();
+        assert_eq!(listed[0].parse_warnings, stored.document.parse_warnings);
+        let by_ids = store.documents_by_ids(&[document.id]).unwrap();
+        assert_eq!(by_ids[0].parse_warnings, stored.document.parse_warnings);
+
+        store
+            .replace_document_index(
+                document.id,
+                DocumentIndexUpdate {
+                    name: "book.xlsx",
+                    ext: Some("xlsx"),
+                    storage_path: "managed-book",
+                    size: 9,
+                    sha256: "book-sha-2",
+                    chunks: &chunks,
+                    vectors: &vectors,
+                    warnings: &[],
+                },
+            )
+            .unwrap();
+        let complete = store.document(document.id, false).unwrap().unwrap();
+        assert!(
+            complete.document.parse_warnings.is_empty(),
+            "a complete reindex must clear stale warnings"
+        );
+    }
+
+    // 迁移:<=1.0.4 的库 documents 表没有 parse_warnings 列;Store::open 必须
+    // 补列而不是指望 SCHEMA(CREATE TABLE IF NOT EXISTS 对既有表不生效)。
+    #[test]
+    fn legacy_database_gains_the_parse_warnings_column_on_open() {
+        let root = tempfile::tempdir().unwrap();
+        let db = root.path().join("knowledge.db");
+        {
+            let connection = Connection::open(&db).unwrap();
+            connection
+                .execute(
+                    "CREATE TABLE documents (
+                        id INTEGER PRIMARY KEY,
+                        collection_id INTEGER NOT NULL,
+                        name TEXT NOT NULL,
+                        ext TEXT,
+                        storage_path TEXT NOT NULL,
+                        size INTEGER NOT NULL,
+                        sha256 TEXT NOT NULL,
+                        status TEXT NOT NULL DEFAULT 'pending',
+                        n_chunks INTEGER NOT NULL DEFAULT 0,
+                        created_at INTEGER NOT NULL,
+                        updated_at INTEGER NOT NULL,
+                        deleted_at INTEGER,
+                        error TEXT
+                    )",
+                    [],
+                )
+                .unwrap();
+        }
+        let store = Store::open(&db).unwrap();
+        let collection = store.create_collection("旧库", None).unwrap();
+        let document = store
+            .insert_document(collection.id, "legacy.txt", Some("txt"), "m", 1, "sha")
+            .unwrap();
+        let chunks = vec!["content".to_string()];
+        let vectors = vec![vec![1.0_f32, 0.0]];
+        let warnings = vec!["工作表 broken 已跳过: overflow".to_string()];
+        store
+            .replace_document_index(
+                document.id,
+                DocumentIndexUpdate {
+                    name: "legacy.txt",
+                    ext: Some("txt"),
+                    storage_path: "m",
+                    size: 1,
+                    sha256: "sha",
+                    chunks: &chunks,
+                    vectors: &vectors,
+                    warnings: &warnings,
+                },
+            )
+            .unwrap();
+        let stored = store.document(document.id, false).unwrap().unwrap();
+        assert_eq!(stored.document.parse_warnings.len(), 1);
     }
 }

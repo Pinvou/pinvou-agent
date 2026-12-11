@@ -13,7 +13,23 @@ const MAX_PARSE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_EXTRACTED_TEXT_BYTES: usize = 64 * 1024 * 1024;
 const EXTERNAL_PARSER_TIMEOUT: Duration = Duration::from_secs(120);
 
-pub fn parse_document(path: &Path) -> Result<String, String> {
+/// 解析产物:正文与部分索引告警。告警非空(如某张工作表被跳过)时索引仍
+/// 可用,但只覆盖文件的部分内容,必须随文档记录与上传/替换结果上浮,不得
+/// 让部分索引伪装成无告警的完整索引。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParsedDocument {
+    pub text: String,
+    pub warnings: Vec<String>,
+}
+
+fn complete_document(text: String) -> ParsedDocument {
+    ParsedDocument {
+        text,
+        warnings: Vec::new(),
+    }
+}
+
+pub fn parse_document(path: &Path) -> Result<ParsedDocument, String> {
     let metadata = std::fs::metadata(path).map_err(|error| format!("读取文件失败: {error}"))?;
     if metadata.len() > MAX_PARSE_BYTES {
         return Err(format!(
@@ -30,14 +46,20 @@ pub fn parse_document(path: &Path) -> Result<String, String> {
         "txt" | "md" | "markdown" | "csv" | "tsv" | "json" | "jsonl" | "yaml" | "yml" | "toml"
         | "xml" | "html" | "htm" | "log" | "ini" | "conf" | "rs" | "py" | "js" | "jsx" | "ts"
         | "tsx" | "java" | "c" | "h" | "cpp" | "hpp" | "go" | "sh" | "ps1" | "sql" => {
-            read_text(path)
+            read_text(path).map(complete_document)
         }
-        "xlsx" | "xls" | "xlsb" | "ods" => parse_spreadsheet(path),
-        "pdf" => run_text_command("pdftotext", &[path.as_os_str(), "-".as_ref()]),
+        "xlsx" | "xls" | "xlsb" | "ods" => {
+            parse_spreadsheet(path).map(|(text, warnings)| ParsedDocument { text, warnings })
+        }
+        "pdf" => {
+            run_text_command("pdftotext", &[path.as_os_str(), "-".as_ref()]).map(complete_document)
+        }
         "doc" | "docx" | "odt" | "rtf" | "ppt" | "pptx" | "odp" | "epub" => {
-            parse_office(path, &ext)
+            parse_office(path, &ext).map(complete_document)
         }
-        "png" | "jpg" | "jpeg" | "bmp" | "tif" | "tiff" | "webp" => parse_image_ocr(path),
+        "png" | "jpg" | "jpeg" | "bmp" | "tif" | "tiff" | "webp" => {
+            parse_image_ocr(path).map(complete_document)
+        }
         _ => Err(format!("暂不支持解析 .{ext} 文件")),
     }
 }
@@ -155,14 +177,25 @@ fn libreoffice_convert(
     Ok((staging, output))
 }
 
-fn parse_spreadsheet(path: &Path) -> Result<String, String> {
+fn parse_spreadsheet(path: &Path) -> Result<(String, Vec<String>), String> {
     let mut workbook = open_workbook_auto(path).map_err(|error| error.to_string())?;
     let sheets = workbook.sheet_names().to_vec();
     let mut output = String::new();
+    let mut warnings = Vec::new();
     for sheet in sheets {
-        let range = workbook
-            .worksheet_range(&sheet)
-            .map_err(|error| format!("工作表 {sheet}: {error}"))?;
+        let range = match workbook.worksheet_range(&sheet) {
+            Ok(range) => range,
+            Err(error) => {
+                // calamine 0.39（RUSTSEC-2026-0628 加固）对溢出行号的整张表
+                // 直接拒读，0.38 仍会取出格式良好的单元格。一张敌意表不再让
+                // 整个文档解析失败：响亮地跳过该表并保留其余工作表（与
+                // pinvou3-app ingest_office 的 overflow 跳过语义一致），
+                // 绝不静默丢弃。告警随解析产物上浮（文档记录 + 上传/替换
+                // 结果），不再只写 stderr。
+                warnings.push(format!("工作表 {sheet} 已跳过: {error}"));
+                continue;
+            }
+        };
         output.push_str("\n## ");
         output.push_str(&sheet);
         output.push('\n');
@@ -178,7 +211,7 @@ fn parse_spreadsheet(path: &Path) -> Result<String, String> {
             }
         }
     }
-    Ok(output)
+    Ok((output, warnings))
 }
 
 fn cell_text(value: &Data) -> String {
@@ -276,9 +309,85 @@ fn read_bounded(mut reader: impl Read) -> std::io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// xlsx 字节级测试夹具:parser 与 service 的部分索引测试共用,避免复制
+/// zip 组装代码。构建方式与 app 的 spreadsheet_structure 测试同构
+/// (stored entries, no shared strings)。
+#[cfg(test)]
+pub(crate) mod test_fixtures {
+    use std::io::{Cursor, Write as _};
+    use std::path::Path;
+    use zip::write::SimpleFileOptions;
+
+    pub(crate) const XLSX_CONTENT_TYPES: &str = r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/></Types>"#;
+
+    pub(crate) const ROOT_RELS: &str = r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#;
+
+    // 含溢出行号(4294967295)的敌意表:calamine 0.39 对整表直接拒读,
+    // 用于触发"跳过 + 告警"路径。
+    pub(crate) const OVERFLOW_SHEET_XML: &str = r#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><v>1</v></c></row><row r="4294967295"><c r="XFD4294967295"><v>2</v></c></row></sheetData></worksheet>"#;
+
+    pub(crate) const GOOD_SHEET_XML: &str = r#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><v>42</v></c></row></sheetData></worksheet>"#;
+
+    /// sheets: (name, relationship id) pairs, in workbook order.
+    pub(crate) fn workbook_xml(sheets: &[(&str, &str)]) -> String {
+        let entries = sheets
+            .iter()
+            .enumerate()
+            .map(|(index, (name, rel_id))| {
+                format!(
+                    r#"<sheet name="{name}" sheetId="{}" r:id="{rel_id}"/>"#,
+                    index + 1
+                )
+            })
+            .collect::<String>();
+        format!(
+            r#"<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>{entries}</sheets></workbook>"#
+        )
+    }
+
+    /// rels: (relationship id, worksheet target) pairs.
+    pub(crate) fn workbook_rels_xml(rels: &[(&str, &str)]) -> String {
+        let entries = rels
+            .iter()
+            .map(|(id, target)| {
+                format!(
+                    r#"<Relationship Id="{id}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="{target}"/>"#
+                )
+            })
+            .collect::<String>();
+        format!(
+            r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{entries}</Relationships>"#
+        )
+    }
+
+    pub(crate) fn xlsx_bytes(files: &[(&str, &str)]) -> Vec<u8> {
+        let mut bytes = Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut bytes);
+            let options = SimpleFileOptions::default();
+            for (path, content) in files {
+                zip.start_file(path, options).unwrap();
+                zip.write_all(content.as_bytes()).unwrap();
+            }
+            zip.finish().unwrap();
+        }
+        bytes.into_inner()
+    }
+
+    pub(crate) fn write_xlsx(dir: &Path, name: &str, files: &[(&str, &str)]) -> std::path::PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, xlsx_bytes(files)).unwrap();
+        path
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::decode_text_bytes;
+    use super::test_fixtures::{
+        GOOD_SHEET_XML, OVERFLOW_SHEET_XML, ROOT_RELS, XLSX_CONTENT_TYPES, workbook_rels_xml,
+        workbook_xml, write_xlsx,
+    };
+    use super::{decode_text_bytes, parse_spreadsheet};
 
     #[test]
     fn decodes_utf16_with_bom_and_without_bom_when_byte_order_is_clear() {
@@ -287,5 +396,88 @@ mod tests {
             "AB"
         );
         assert_eq!(decode_text_bytes(vec![0, b'A', 0, b'B']).unwrap(), "AB");
+    }
+
+    // calamine 0.39（RUSTSEC-2026-0628 加固）对溢出行号的整张表直接拒读，
+    // 0.38 仍会取出格式良好的单元格。一张敌意表不得让整个文档解析失败：
+    // 解析器响亮地跳过它（与 pinvou3-app ingest_office 的 overflow 语义
+    // 一致），其余格式良好的工作表照常提取——且跳过必须以告警形式随解析
+    // 产物上浮，不得只写 stderr。
+    #[test]
+    fn overflow_row_sheet_is_skipped_with_a_warning_and_well_formed_sheets_survive() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_xlsx(
+            dir.path(),
+            "overflow.xlsx",
+            &[
+                ("[Content_Types].xml", XLSX_CONTENT_TYPES),
+                ("_rels/.rels", ROOT_RELS),
+                (
+                    "xl/workbook.xml",
+                    workbook_xml(&[("broken", "rId1"), ("good", "rId2")]).as_str(),
+                ),
+                (
+                    "xl/_rels/workbook.xml.rels",
+                    workbook_rels_xml(&[
+                        ("rId1", "worksheets/sheet1.xml"),
+                        ("rId2", "worksheets/sheet2.xml"),
+                    ])
+                    .as_str(),
+                ),
+                ("xl/worksheets/sheet1.xml", OVERFLOW_SHEET_XML),
+                ("xl/worksheets/sheet2.xml", GOOD_SHEET_XML),
+            ],
+        );
+
+        let (text, warnings) = parse_spreadsheet(&path).unwrap();
+        assert!(
+            text.contains("## good"),
+            "well-formed sheet must survive a hostile sibling sheet: {text}"
+        );
+        assert!(text.contains("42"), "good sheet cells must extract: {text}");
+        assert!(
+            !text.contains("## broken"),
+            "the hostile sheet must be skipped, not rendered as an empty sheet: {text}"
+        );
+        assert_eq!(
+            warnings.len(),
+            1,
+            "the skipped sheet must surface as a warning: {warnings:?}"
+        );
+        assert!(
+            warnings[0].contains("broken"),
+            "the warning must name the skipped sheet: {warnings:?}"
+        );
+    }
+
+    // 完整可读的工作簿是基线:不携带任何告警,替换完整性闸据此判定
+    // "旧索引完整"。
+    #[test]
+    fn fully_readable_workbook_completes_without_warnings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_xlsx(
+            dir.path(),
+            "complete.xlsx",
+            &[
+                ("[Content_Types].xml", XLSX_CONTENT_TYPES),
+                ("_rels/.rels", ROOT_RELS),
+                (
+                    "xl/workbook.xml",
+                    workbook_xml(&[("only", "rId1")]).as_str(),
+                ),
+                (
+                    "xl/_rels/workbook.xml.rels",
+                    workbook_rels_xml(&[("rId1", "worksheets/sheet1.xml")]).as_str(),
+                ),
+                ("xl/worksheets/sheet1.xml", GOOD_SHEET_XML),
+            ],
+        );
+
+        let (text, warnings) = parse_spreadsheet(&path).unwrap();
+        assert!(text.contains("42"), "the only sheet must extract: {text}");
+        assert!(
+            warnings.is_empty(),
+            "a fully readable workbook must not carry warnings: {warnings:?}"
+        );
     }
 }

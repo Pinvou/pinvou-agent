@@ -29,14 +29,25 @@ const JOIN_FEEDBACK_SETTLE_MS = 550;
 // Backend document status → queue state (one mapping shared by upload finalization and polling): ready→success,
 // failed→index_failed, everything else (submitting/indexing)→pending_index; duplicate=true
 // selects the "same path already exists" variant (duplicate / duplicate_failed / duplicate_pending).
+// ready + non-empty parseWarnings → partial (searchable but only part of the file was indexed);
+// a partial index must never render as a plain success.
 function classifyUploadedDocument(document, duplicate) {
-  const base = document?.status === 'ready' ? 'success'
+  const partial = Array.isArray(document?.parseWarnings) && document.parseWarnings.length > 0;
+  const base = document?.status === 'ready' ? (partial ? 'partial' : 'success')
     : document?.status === 'failed' ? 'index_failed'
       : 'pending_index';
   if (!duplicate) return base;
   return base === 'success' ? 'duplicate'
-    : base === 'index_failed' ? 'duplicate_failed'
-      : 'duplicate_pending';
+    : base === 'partial' ? 'duplicate_partial'
+      : base === 'index_failed' ? 'duplicate_failed'
+        : 'duplicate_pending';
+}
+
+// First backend parse warning (e.g. a skipped worksheet) for the per-file detail line; empty when complete.
+function uploadedPartialWarning(document) {
+  return document?.status === 'ready' && Array.isArray(document?.parseWarnings)
+    ? (document.parseWarnings[0] || '')
+    : '';
 }
 const danger = `${button} text-[#d63a3a] hover:bg-[#d63a3a]/10 hover:text-[#b72f2f] dark:text-[#ff8a80] dark:hover:text-[#ff8a80]`;
 const iconButton = 'grid h-8 w-8 shrink-0 place-items-center rounded-full text-[#444746] transition-colors hover:bg-[#E1E5EA] dark:text-[#C4C7C5] dark:hover:bg-[#333537] disabled:cursor-not-allowed disabled:opacity-45';
@@ -1231,6 +1242,7 @@ function RemoteKnowledgeView({ t, localEmbedSupported }) {
           documentId: document?.id,
           status: classifyUploadedDocument(document, duplicate),
           error: document?.status === 'failed' ? (document.error || t.remoteKbUploadIndexFailed) : '',
+          warning: uploadedPartialWarning(document),
           pollTimedOut: false,
         };
       } catch (error) {
@@ -1265,6 +1277,7 @@ function RemoteKnowledgeView({ t, localEmbedSupported }) {
             ...item,
             status: classifyUploadedDocument(document, item.status === 'duplicate_pending'),
             error: document?.status === 'failed' ? (document.error || t.remoteKbUploadIndexFailed) : '',
+            warning: uploadedPartialWarning(document),
           };
         }
       });
@@ -1297,11 +1310,13 @@ function RemoteKnowledgeView({ t, localEmbedSupported }) {
     }
     const completed = counts.success || 0;
     const existing = counts.duplicate || 0;
+    const partial = (counts.partial || 0) + (counts.duplicate_partial || 0);
     const processing = (counts.pending_index || 0) + (counts.duplicate_pending || 0);
     const failed = (counts.index_failed || 0) + (counts.duplicate_failed || 0) + (counts.failed || 0);
     const summary = [
       completed ? t.remoteKbUploadSuccess.replace('{count}', () => String(completed)) : '',
       existing ? t.remoteKbUploadExistingSummary.replace('{count}', () => String(existing)) : '',
+      partial ? t.remoteKbUploadPartialSummary.replace('{count}', () => String(partial)) : '',
       processing ? t.remoteKbUploadProcessingSummary.replace('{count}', () => String(processing)) : '',
       failed ? t.remoteKbUploadFailedSummary.replace('{count}', () => String(failed)) : '',
     ].filter(Boolean).join(' · ');
@@ -1366,12 +1381,17 @@ function RemoteKnowledgeView({ t, localEmbedSupported }) {
   async function replaceDocument(document) {
     const path = await openTauriDialog({ multiple: false, directory: false });
     if (!path) return;
+    // run() itself reports failures; the success copy is chosen here because a
+    // replacement that only partially parsed must not announce a clean success.
     const updated = await run('replace', () => invokeTauri('remote_kb_replace_document', {
       serverId: selectedServerId,
       documentId: document.id,
       path,
-    }), t.remoteKbReplaced);
-    if (updated) await Promise.all([
+    }));
+    if (!updated) return;
+    const partial = Array.isArray(updated.parseWarnings) && updated.parseWarnings.length > 0;
+    setNotice({ type: 'success', text: partial ? t.remoteKbReplacedPartial : t.remoteKbReplaced });
+    await Promise.all([
       loadCollections(selectedServerId),
       loadDocuments(selectedServerId, selectedCollectionId, true),
     ]);
@@ -2310,16 +2330,17 @@ function RemoteKnowledgeView({ t, localEmbedSupported }) {
                   <div className="min-w-0 flex-1">
                     <p className={`truncate text-[12.5px] font-semibold ${ink}`} title={item.path}>{item.name}</p>
                     {item.error && <p className="mt-0.5 truncate text-[11px] text-[#d63a3a] dark:text-[#ff8a80]" title={item.error}>{item.error}</p>}
+                    {item.warning && <p className="mt-0.5 truncate text-[11px] text-[#96600F] dark:text-[#eab66f]" title={item.warning}>{item.warning}</p>}
                   </div>
                   {item.status !== 'queued' && (
-                      <span className={`inline-flex shrink-0 items-center gap-1.5 text-[11.5px] ${['success', 'duplicate'].includes(item.status) ? 'text-[#0F7A40] dark:text-[#7DD3A8]' : ['failed', 'index_failed', 'duplicate_failed'].includes(item.status) ? 'text-[#d63a3a] dark:text-[#ff8a80]' : ['pending_index', 'duplicate_pending'].includes(item.status) ? 'text-[#96600F] dark:text-[#eab66f]' : muted}`}>
+                      <span className={`inline-flex shrink-0 items-center gap-1.5 text-[11.5px] ${['success', 'duplicate'].includes(item.status) ? 'text-[#0F7A40] dark:text-[#7DD3A8]' : ['failed', 'index_failed', 'duplicate_failed'].includes(item.status) ? 'text-[#d63a3a] dark:text-[#ff8a80]' : ['partial', 'duplicate_partial', 'pending_index', 'duplicate_pending'].includes(item.status) ? 'text-[#96600F] dark:text-[#eab66f]' : muted}`}>
                       {item.status === 'uploading' && <RefreshCw size={13} className="animate-spin" />}
                       {['success', 'duplicate'].includes(item.status) && <CheckCircle2 size={13} />}
-                      {['failed', 'index_failed', 'duplicate_failed'].includes(item.status) && <AlertTriangle size={13} />}
+                      {['partial', 'duplicate_partial', 'failed', 'index_failed', 'duplicate_failed'].includes(item.status) && <AlertTriangle size={13} />}
                       {(item.status === 'pending_index' || item.status === 'duplicate_pending') && !item.pollTimedOut && <RefreshCw size={13} className="animate-spin" />}
                       {(item.status === 'pending_index' || item.status === 'duplicate_pending') && item.pollTimedOut
                         ? (item.status === 'duplicate_pending' ? t.remoteKbUploadExistingStillIndexing : t.remoteKbUploadStillIndexing)
-                        : { uploading: t.remoteKbUploadingFile, success: t.remoteKbUploadDone, duplicate: t.remoteKbUploadExisting, pending_index: t.remoteKbUploadPendingIndex, duplicate_pending: t.remoteKbUploadExistingIndexing, index_failed: t.remoteKbUploadIndexFailed, duplicate_failed: t.remoteKbUploadExistingFailed, failed: t.remoteKbUploadFailed }[item.status]}
+                        : { uploading: t.remoteKbUploadingFile, success: t.remoteKbUploadDone, duplicate: t.remoteKbUploadExisting, partial: t.remoteKbUploadPartial, duplicate_partial: t.remoteKbUploadExistingPartial, pending_index: t.remoteKbUploadPendingIndex, duplicate_pending: t.remoteKbUploadExistingIndexing, index_failed: t.remoteKbUploadIndexFailed, duplicate_failed: t.remoteKbUploadExistingFailed, failed: t.remoteKbUploadFailed }[item.status]}
                     </span>
                   )}
                 </div>
@@ -2327,7 +2348,7 @@ function RemoteKnowledgeView({ t, localEmbedSupported }) {
             </div>
             {uploadHasStarted && (
               <div className="mt-4 h-1.5 overflow-hidden rounded-full bg-[#e8ebf0] dark:bg-white/10">
-                <div className="h-full rounded-full bg-[#0B57D0] transition-[width] duration-300 dark:bg-[#A8C7FA]" style={{ width: `${uploadQueue.length ? (uploadQueue.filter(item => ['success', 'duplicate', 'index_failed', 'duplicate_failed', 'failed'].includes(item.status) || item.pollTimedOut).length / uploadQueue.length) * 100 : 0}%` }} />
+                <div className="h-full rounded-full bg-[#0B57D0] transition-[width] duration-300 dark:bg-[#A8C7FA]" style={{ width: `${uploadQueue.length ? (uploadQueue.filter(item => ['success', 'duplicate', 'partial', 'duplicate_partial', 'index_failed', 'duplicate_failed', 'failed'].includes(item.status) || item.pollTimedOut).length / uploadQueue.length) * 100 : 0}%` }} />
               </div>
             )}
             <div className="mt-5 flex justify-end gap-2">

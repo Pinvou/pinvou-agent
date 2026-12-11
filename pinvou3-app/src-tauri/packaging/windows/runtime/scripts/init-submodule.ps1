@@ -1,5 +1,6 @@
 param(
-  [switch]$ForceLfsPull,
+  [Alias("ForceLfsPull")]
+  [switch]$ForceDownload,
   [switch]$CacheKeyOnly,
   [switch]$OnnxOnly,
   [switch]$ImportFunctionsOnly
@@ -36,8 +37,9 @@ $runtimeRoot = Join-Path $repoRoot $runtimePath
 $runtimeLockPath = Join-Path $repoRoot "pinvou3-app\src-tauri\config\platforms\windows\runtime\x86_64.lock.json"
 $resolverCacheRoot = Join-Path $repoRoot "pinvou3-app\src-tauri\target\windows-runtime"
 $resolverLockPath = Join-Path $resolverCacheRoot ".resolver.lock"
-$lfsStorageRoot = Join-Path $resolverCacheRoot "lfs-storage"
-$cacheSchema = "v5"
+$releaseCacheRoot = Join-Path $resolverCacheRoot "release-assets"
+$cacheSchema = "v6"
+. (Join-Path $PSScriptRoot "release-assets.ps1")
 
 function Invoke-Git {
   param(
@@ -72,12 +74,14 @@ function Invoke-Git {
   if ($exitCode -ne 0) {
     throw "$FailureMessage $($output -join ' ')"
   }
+  # Successful stderr is retained in the value on purpose (pinned by the
+  # cache-behavior contract); value callers strip it at their parse site.
   return @($output)
 }
 
 function Get-GitlinkCommit {
   $lines = Invoke-Git -WorkingDirectory $repoRoot -Arguments @("ls-files", "--stage", "--", $runtimePath) -FailureMessage "Unable to inspect the Windows runtime gitlink."
-  $line = ($lines -join "`n").Trim()
+  $line = (($lines | Where-Object { $_ -is [string] }) -join "`n").Trim()
   if ($line -notmatch "^160000 ([0-9a-fA-F]{40}) 0`t") {
     throw "Windows runtime gitlink is missing or unresolved: $runtimePath"
   }
@@ -95,44 +99,20 @@ function Get-CurrentRuntimeCommit {
   if (-not (Test-Path -LiteralPath (Join-Path $runtimeRoot ".git"))) {
     return ""
   }
-  $output = & git -C $runtimeRoot rev-parse HEAD 2>$null
-  if ($LASTEXITCODE -ne 0) {
+  # Windows PowerShell 5.1 converts native stderr into ErrorRecord objects;
+  # under the script's Stop default a benign git stderr line (e.g. a
+  # dubious-ownership notice) would abort before the empty-commit fallback
+  # can run. Only git's exit code may decide the outcome.
+  $previousPreference = $ErrorActionPreference
+  try {
+    $ErrorActionPreference = 'Continue'
+    $output = @(& git -C $runtimeRoot rev-parse HEAD 2>$null)
+    $code = $LASTEXITCODE
+  } finally { $ErrorActionPreference = $previousPreference }
+  if ($code -ne 0) {
     return ""
   }
   return ($output -join "`n").Trim().ToLowerInvariant()
-}
-
-function Test-LfsPointer {
-  param([string]$Path)
-
-  if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
-    return $true
-  }
-  $item = Get-Item -LiteralPath $Path
-  if ($item.Length -gt 1024) {
-    return $false
-  }
-  $firstLine = Get-Content -LiteralPath $Path -TotalCount 1 -ErrorAction SilentlyContinue
-  return [string]$firstLine -eq "version https://git-lfs.github.com/spec/v1"
-}
-
-function Get-LfsTrackedPaths {
-  $trackedPaths = Invoke-Git -WorkingDirectory $runtimeRoot -Arguments @("lfs", "ls-files", "-n") -FailureMessage "Unable to list Windows runtime Git LFS files."
-  return @(
-    $trackedPaths |
-      ForEach-Object { [string]$_ } |
-      Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
-  )
-}
-
-function Get-LfsPointerPaths {
-  return @(
-    Get-LfsTrackedPaths |
-      Where-Object {
-        $fullPath = Join-Path $runtimeRoot $_.Replace('/', '\')
-        Test-LfsPointer -Path $fullPath
-      }
-  )
 }
 
 function Update-RuntimeSubmoduleWithoutLfsSmudge {
@@ -197,34 +177,12 @@ try {
     Write-Host "Reused private Windows runtime submodule checkout: $expectedCommit"
   }
 
-  New-Item -ItemType Directory -Path $lfsStorageRoot -Force | Out-Null
-  $pointerPaths = if ($ForceLfsPull) { @(Get-LfsTrackedPaths) } else { @(Get-LfsPointerPaths) }
-  if ($OnnxOnly) {
-    $pointerPaths = @($pointerPaths | Where-Object { $_ -like "*/onnxruntime-win-x64-*-runtime.zip" })
-  }
-  if ($ForceLfsPull -or $pointerPaths.Count -gt 0) {
-    $lfsArguments = @("-c", "lfs.storage=$lfsStorageRoot", "lfs", "pull")
-    if ($OnnxOnly -or (-not $ForceLfsPull -and $pointerPaths.Count -gt 0)) {
-      $lfsArguments += "--include=$($pointerPaths -join ',')"
-      $lfsArguments += "--exclude="
-    }
-    Invoke-Git -WorkingDirectory $runtimeRoot -Arguments $lfsArguments -FailureMessage "Unable to materialize Git LFS objects for the private Windows runtime submodule." | Out-Null
-
-    $remainingPointers = if ($OnnxOnly) {
-      @($pointerPaths | Where-Object { Test-LfsPointer -Path (Join-Path $runtimeRoot $_.Replace('/', '\')) })
-    } else {
-      @(Get-LfsPointerPaths)
-    }
-    if ($remainingPointers.Count -gt 0) {
-      throw "Git LFS objects remain unmaterialized: $($remainingPointers -join ', ')"
-    }
-    Write-Host ("Materialized Windows runtime Git LFS files: {0}" -f $pointerPaths.Count)
-  } else {
-    Write-Host "Reused materialized Windows runtime Git LFS files; git lfs pull was skipped."
-  }
+  $runtimeLock = Get-Content -LiteralPath $runtimeLockPath -Raw -Encoding UTF8 | ConvertFrom-Json
+  Sync-RuntimeReleaseAssets -RuntimeRoot $runtimeRoot -CacheRoot $releaseCacheRoot `
+    -Lock $runtimeLock -Commit $expectedCommit -OnnxOnly:$OnnxOnly -ForceDownload:$ForceDownload
 
   Write-Host "Windows runtime Jenkins cache key: $cacheKey"
-  Write-Host "Windows runtime external Git LFS storage: $lfsStorageRoot"
+  Write-Host "Windows runtime verified Release cache: $releaseCacheRoot"
   Write-Output "PINVOU3_WINDOWS_RUNTIME_CACHE_KEY=$cacheKey"
 } finally {
   if ($null -ne $resolverLock) {

@@ -1,0 +1,410 @@
+# Release transport for the immutable manifest selected by the parent gitlink.
+# No credentials, latest-release lookup, or Git LFS downloads are used here.
+function Assert-RuntimeReleaseUri {
+  param([Uri]$Uri)
+  if ($Uri.Scheme -cne 'https' -or -not $Uri.IsDefaultPort -or
+      $Uri.UserInfo -or $Uri.Host -notin @('github.com', 'release-assets.githubusercontent.com', 'objects.githubusercontent.com', 'github-releases.githubusercontent.com')) {
+    throw 'Windows runtime downloads require an approved GitHub HTTPS endpoint.'
+  }
+}
+
+function Get-RuntimeReleaseProxy {
+  param([System.Collections.IDictionary]$Environment = [Environment]::GetEnvironmentVariables())
+  $setting = [string]$Environment['HTTPS_PROXY']
+  if (-not $setting) { $setting = [string]$Environment['https_proxy'] }
+  if (-not $setting) { return $null }
+  $uri = $null
+  if (-not [Uri]::TryCreate($setting, [UriKind]::Absolute, [ref]$uri) -or $uri.Scheme -notin @('http', 'https')) {
+    throw 'Windows runtime HTTPS_PROXY must specify an HTTP(S) proxy.'
+  }
+  $address = [UriBuilder]::new($uri)
+  $address.UserName = ''; $address.Password = ''
+  $proxy = [Net.WebProxy]::new($address.Uri)
+  if ($uri.UserInfo) {
+    $parts = $uri.UserInfo.Split(':', 2)
+    try {
+      $name = [Uri]::UnescapeDataString($parts[0])
+      $secret = if ($parts.Count -gt 1) { [Uri]::UnescapeDataString($parts[1]) } else { '' }
+    } catch {
+      # A malformed percent-escape throws mid-decode; keep the raw value out
+      # of the failure text and name the fix instead.
+      throw 'Windows runtime HTTPS_PROXY userinfo contains an invalid percent-escape.'
+    }
+    $proxy.Credentials = [Net.NetworkCredential]::new($name, $secret)
+  }
+  # @() guarantees a non-null empty collection: the builder emits nothing
+  # for an absent/empty/all-ignored NO_PROXY, and the bare pipeline
+  # expression collapses that to $null, which WebProxy.BypassList rejects
+  # on the shipped Framework host (round-9 review P2 — a valid
+  # HTTPS_PROXY-only configuration must not throw before any download).
+  $bypass = @(Get-RuntimeReleaseBypassPatterns -Environment $Environment)
+  $proxy.BypassList = [string[]]$bypass
+  return $proxy
+}
+
+function Get-RuntimeReleaseBypassPatterns {
+  # The NO_PROXY bypass patterns, evaluated INDEPENDENTLY of HTTPS_PROXY
+  # (round-9 review P2): an operator who configured only NO_PROXY still
+  # asked those hosts to connect directly — a matching hop must bypass the
+  # Windows default proxy even when no explicit proxy override exists,
+  # while an unmatched hop keeps the system default.
+  param([System.Collections.IDictionary]$Environment = [Environment]::GetEnvironmentVariables())
+  $noProxy = [string]$Environment['NO_PROXY']
+  if (-not $noProxy) { $noProxy = [string]$Environment['no_proxy'] }
+  $bypass = @()
+  foreach ($value in $noProxy.Split(',')) {
+    $entry = $value.Trim()
+    if (-not $entry) { continue }
+    if ($entry -eq '*') { $bypass += '.*'; continue }
+    # NO_PROXY entries may carry a scheme prefix ("https://host"); strip it so
+    # such entries still bypass, matching what the Git/Node transports accept.
+    # The scheme class must be quantified, or only two-character schemes match
+    # and "https://host" falls through to the ignored-entry warning below.
+    # Strip into $bare and keep $entry raw, so the ignored-entry warning shows
+    # the literal text the operator configured instead of the stripped rest.
+    $bare = $entry -replace '^[A-Za-z][A-Za-z0-9+.-]+://', ''
+    if ($bare -match '^(?<host>\*?\.?[A-Za-z0-9_.-]+)(?::(?<port>[0-9]+))?$') {
+      $hostName = $Matches['host'].TrimStart('*', '.')
+      $scheme = 'https?://'
+      $port = '(?::[0-9]+)?'
+      if ($Matches['port']) {
+        # The port class in the entry regex is unbounded, so a garbage entry
+        # like host:99999999999 must fall to the ignored-entry warning below
+        # rather than overflow the integer cast and abort the whole sync.
+        $number = 0
+        if (-not [int]::TryParse($Matches['port'], [ref]$number) -or $number -gt 65535) {
+          Write-Host "NO_PROXY entry '$entry' was ignored: unsupported format for the Windows runtime bypass list."
+          continue
+        }
+        if ($number -eq 443) { $scheme = 'https://'; $port = '(?::443)?' }
+        elseif ($number -eq 80) { $scheme = 'http://'; $port = '(?::80)?' }
+        else { $port = ':' + [Regex]::Escape($Matches['port']) }
+      }
+      # Every shipped .NET generation (Framework, Core, modern) builds the
+      # System.Net.WebProxy bypass match string as "<scheme>://<host>[:port]"
+      # with no path, so a bare-authority $ anchor would already match on all
+      # of them. Keep the unanchored (?:/|$) tail anyway as belt-and-braces:
+      # it also matches should a future runtime ever match the full request
+      # URI, at no cost today.
+      $bypass += '^' + $scheme + '(?:[^/:]+\.)*' + [Regex]::Escape($hostName) + $port + '(?:/|$)'
+    } else {
+      # Report instead of silently proxying an entry the operator asked to
+      # bypass (bare IPv6 literals are not supported by this bypass list).
+      Write-Host "NO_PROXY entry '$entry' was ignored: unsupported format for the Windows runtime bypass list."
+    }
+  }
+  return $bypass
+}
+
+function Test-RuntimeReleaseProxyBypass {
+  # Manual-tunnel and HttpClient-branch bypass semantics: the request
+  # authority "<scheme>://<host>[:<port>]" (port omitted on the scheme
+  # default) is matched against the NO_PROXY bypass patterns (built by
+  # Get-RuntimeReleaseBypassPatterns). A matched pattern (or the '*'
+  # catch-all) means the target connects directly and never sees a proxy —
+  # configured or system default.
+  param([string[]]$Patterns, [Uri]$Uri)
+  $authority = '{0}://{1}' -f $Uri.Scheme, $Uri.Host
+  if (-not $Uri.IsDefaultPort) { $authority += ':' + $Uri.Port }
+  foreach ($pattern in @($Patterns)) {
+    if ($null -eq $pattern -or -not $pattern) { continue }
+    if ($authority -match $pattern) { return $true }
+  }
+  return $false
+}
+
+function New-RuntimeReleaseHttpClient {
+  # The proxy is resolved once per download and handed in, so the redirect
+  # loop can re-evaluate the bypass list per hop. Three modes (round-9
+  # review P2): -Proxy set rides the explicit WebProxy; -Direct marks an
+  # explicit NO_PROXY bypass and must turn UseProxy OFF — Proxy=$null alone
+  # leaves the handler's default UseProxy=$true, which hands the hop to the
+  # process/system default proxy (the old explicit WebProxy carried its own
+  # bypass decision; a null proxy does not); with no environment override at
+  # all neither switch is set and the handler keeps its system defaults.
+  param(
+    $Proxy,
+    [switch]$Direct
+  )
+  Add-Type -AssemblyName System.Net.Http
+  $handler = New-Object System.Net.Http.HttpClientHandler
+  $handler.AllowAutoRedirect = $false
+  # .NET Framework does not consume HTTPS_PROXY automatically, unlike the
+  # existing Git/Node download tools. Preserve the Runner's explicit routing.
+  if ($Direct) {
+    $handler.UseProxy = $false
+  } elseif ($null -ne $Proxy) {
+    $handler.Proxy = $Proxy; $handler.UseProxy = $true
+  }
+  $client = New-Object System.Net.Http.HttpClient($handler)
+  # Single-attempt, no resume: each redirect hop and its body copy share one
+  # 10-minute budget (Write-RuntimeReleaseDownload's $deadline), and any
+  # transient drop restarts only that file -- completed files stay in the
+  # sha256-keyed cache. Current asset sizes need ~100 KB/s; revisit with a
+  # Range-resume design before an asset class approaches the 2 GiB cap
+  # (2 GiB over 10 minutes needs ~29 Mbps sustained).
+  $client.Timeout = [TimeSpan]::FromMinutes(10)
+  $client.DefaultRequestHeaders.UserAgent.ParseAdd('pinvou-windows-runtime/1')
+  # HttpClient owns the handler and releases it when the caller disposes it.
+  return $client
+}
+
+function Write-RuntimeReleaseDownload {
+  param([Uri]$Uri, [string]$Destination, [long]$ExpectedBytes)
+  if ($ExpectedBytes -le 0 -or $ExpectedBytes -ge 2GB) { throw 'Invalid locked runtime asset size.' }
+  if (-not ('Pinvou.RuntimeRelease.Body' -as [type])) {
+    Add-Type -Path (Join-Path $PSScriptRoot 'RuntimeReleaseBody.cs')
+  }
+  if (-not ('Pinvou.RuntimeRelease.Tunnel' -as [type])) {
+    Add-Type -Path (Join-Path $PSScriptRoot 'RuntimeReleaseTunnel.cs')
+  }
+  $proxy = Get-RuntimeReleaseProxy
+  # NO_PROXY is evaluated independently of HTTPS_PROXY (round-9 review P2):
+  # an operator who configured only NO_PROXY still asked those hosts to
+  # connect directly, so a matching hop bypasses the Windows default proxy
+  # too. Unmatched hops keep whatever the system default provides.
+  $bypassPatterns = Get-RuntimeReleaseBypassPatterns
+  $previousTls = [Net.ServicePointManager]::SecurityProtocol
+  [Net.ServicePointManager]::SecurityProtocol = $previousTls -bor [Net.SecurityProtocolType]::Tls12
+  try {
+    for ($redirect = 0; $redirect -le 5; $redirect++) {
+      Assert-RuntimeReleaseUri -Uri $Uri
+      # Preserve the existing per-hop budget, extending it through the body.
+      $deadline = [Threading.CancellationTokenSource]::new([TimeSpan]::FromMinutes(10))
+      # The transport is re-selected on every hop: a redirect may move the
+      # target between hosts whose NO_PROXY verdicts differ, and the tunnel
+      # branch itself exists because a TLS-to-proxy HTTPS_PROXY address fails
+      # at request time on the HttpClient branch (.NET Framework hosts).
+      $bypassed = Test-RuntimeReleaseProxyBypass -Patterns $bypassPatterns -Uri $Uri
+      $tunnel = $null
+      $response = $null
+      $client = $null
+      $status = $null
+      try {
+        if ($null -ne $proxy -and -not $bypassed -and [string]$proxy.Address.Scheme -ceq 'https') {
+          $tunnel = Connect-RuntimeReleaseTunnel -Proxy $proxy -Target $Uri -Cancellation $deadline.Token
+          $status = $tunnel.SendRequest($Uri, 'pinvou-windows-runtime/1', $deadline.Token)
+        } else {
+          $client = New-RuntimeReleaseHttpClient -Proxy $(if ($null -ne $proxy -and -not $bypassed) { $proxy } else { $null }) -Direct:($bypassed)
+          $response = $client.GetAsync($Uri, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead, $deadline.Token).GetAwaiter().GetResult()
+          $status = [int]$response.StatusCode
+        }
+        if ($status -in @(301, 302, 303, 307, 308)) {
+          $location = if ($null -ne $tunnel) { [string]$tunnel.Headers['Location'] } else { [string]$response.Headers.Location }
+          if (-not $location) { throw 'Runtime asset redirect has no location.' }
+          $Uri = [Uri]::new($Uri, $location)
+          continue
+        }
+        if ($status -ne 200) { throw "Runtime Release download failed with HTTP $status for $Uri." }
+        $length = if ($null -ne $tunnel) { $tunnel.ContentLength } else { $response.Content.Headers.ContentLength }
+        if ($null -ne $length -and $length -ne $ExpectedBytes) { throw 'Runtime Release Content-Length differs from the locked size.' }
+        $body = $null
+        if ($null -ne $tunnel) {
+          $body = $tunnel.BodyStream
+        } else {
+          $pendingStream = $response.Content.ReadAsStreamAsync()
+          $pendingStream.Wait($deadline.Token)
+          $body = $pendingStream.GetAwaiter().GetResult()
+        }
+        $output = $null
+        try {
+          $output = [IO.File]::Open($Destination, [IO.FileMode]::CreateNew)
+          [Pinvou.RuntimeRelease.Body]::Copy($body, $output, $ExpectedBytes, $deadline.Token)
+        } finally {
+          if ($null -ne $output) { $output.Dispose() }
+          # The tunnel owns and disposes its stream in the hop's finally.
+          if ($null -eq $tunnel) { $body.Dispose() }
+        }
+        return
+      } finally {
+        if ($null -ne $tunnel) { $tunnel.Dispose() }
+        if ($null -ne $response) { $response.Dispose() }
+        if ($null -ne $client) { $client.Dispose() }
+        $deadline.Dispose()
+      }
+    }
+    throw 'Too many redirects downloading the pinned runtime Release asset.'
+  } finally {
+    [Net.ServicePointManager]::SecurityProtocol = $previousTls
+  }
+}
+
+function Connect-RuntimeReleaseTunnel {
+  # Bridges the resolved proxy to the TLS-to-proxy CONNECT tunnel. .NET
+  # Framework's ServicePointManager rejects https-scheme proxies outright
+  # ("does not support proxies with the https scheme"), so a hop whose proxy
+  # address is https cannot ride the HttpClient branch; this wrapper carries
+  # the proxy endpoint and its decoded Basic credentials into
+  # Pinvou.RuntimeRelease.Tunnel. The shipped path passes no certificate
+  # validation callbacks: the proxy and target certificates are validated by
+  # the SslStream defaults (chain + name) exactly like the HttpClient branch.
+  # The callback parameters exist only for the transport behavior fixture,
+  # which must trust its own throwaway certificate.
+  param(
+    $Proxy, [Uri]$Target, $Cancellation,
+    $ProxyCertificateValidation = $null,
+    $TargetCertificateValidation = $null
+  )
+  if (-not ('Pinvou.RuntimeRelease.Tunnel' -as [type])) {
+    Add-Type -Path (Join-Path $PSScriptRoot 'RuntimeReleaseTunnel.cs')
+  }
+  $credentials = $Proxy.Credentials -as [Net.NetworkCredential]
+  $userName = $null
+  $secret = $null
+  if ($null -ne $credentials) { $userName = $credentials.UserName; $secret = $credentials.Password }
+  $targetPort = if ($Target.IsDefaultPort) {
+    if ([string]$Target.Scheme -ceq 'https') { 443 } else { 80 }
+  } else {
+    $Target.Port
+  }
+  return [Pinvou.RuntimeRelease.Tunnel]::Connect(
+    [string]$Proxy.Address.Host, [int]$Proxy.Address.Port,
+    [string]$Target.Host, [int]$targetPort,
+    $userName, $secret, $Cancellation,
+    $ProxyCertificateValidation, $TargetCertificateValidation)
+}
+
+function Get-RuntimeReleaseChildPath {
+  param([string]$Root, [string]$Relative)
+  if ($Relative -cnotmatch '^[A-Za-z0-9_-][A-Za-z0-9_./-]*$' -or
+      @($Relative.Split('/') | Where-Object { $_ -in @('', '.', '..') }).Count -gt 0) {
+    throw 'Invalid path in the pinned Windows runtime manifest.'
+  }
+  $base = [IO.Path]::GetFullPath($Root).TrimEnd('\', '/')
+  $target = [IO.Path]::GetFullPath((Join-Path $base $Relative.Replace('/', [IO.Path]::DirectorySeparatorChar)))
+  if (-not $target.StartsWith($base + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) {
+    throw 'Windows runtime payload must remain inside its owned directory.'
+  }
+  $current = $target
+  while ($current.Length -ge $base.Length) {
+    if (Test-Path -LiteralPath $current) {
+      if (((Get-Item -LiteralPath $current -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+        throw 'Windows runtime payload/cache paths must not contain reparse points.'
+      }
+    }
+    if ($current -eq $base) { break }
+    $current = Split-Path -Parent $current
+  }
+  return $target
+}
+
+function Test-RuntimeReleaseFile {
+  param([string]$Path, $Entry)
+  if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $false }
+  if ((Get-Item -LiteralPath $Path).Length -ne [long]$Entry.bytes) { return $false }
+  return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant() -ceq [string]$Entry.sha256
+}
+
+function Move-RuntimeReleaseFile {
+  param([string]$Temporary, [string]$Destination)
+  if (Test-Path -LiteralPath $Destination) {
+    [IO.File]::Replace($Temporary, $Destination, [NullString]::Value)
+  } else {
+    [IO.File]::Move($Temporary, $Destination)
+  }
+}
+
+function Sync-RuntimeReleaseAssets {
+  param(
+    [string]$RuntimeRoot, [string]$CacheRoot, $Lock, [string]$Commit,
+    [switch]$OnnxOnly, [switch]$ForceDownload,
+    # Test seam only: a custom downloader skips the host allowlist by design;
+    # integrity stays fail-closed because every fetched byte is size+SHA-256
+    # re-verified before it enters the cache or the payload tree.
+    [scriptblock]$Download = { param($Uri, $Destination, $ExpectedBytes) Write-RuntimeReleaseDownload -Uri $Uri -Destination $Destination -ExpectedBytes $ExpectedBytes }
+  )
+  if ($Commit -cnotmatch '^[a-f0-9]{40}$' -or [string]$Lock.source.commit -cne $Commit -or
+      [string]$Lock.source.url -cnotmatch '^https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)\.git$') {
+    throw 'Runtime Release must be bound to the locked GitHub repository and gitlink.'
+  }
+  $repository = $Matches[1]
+  if ([string]$Lock.manifest.path -cne 'windows-runtime.manifest.json' -or
+      [string]$Lock.manifest.sha256 -cnotmatch '^[a-f0-9]{64}$') {
+    throw 'Invalid locked Windows runtime manifest identity.'
+  }
+  $manifestPath = Get-RuntimeReleaseChildPath -Root $RuntimeRoot -Relative 'windows-runtime.manifest.json'
+  if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf) -or
+      (Get-FileHash -LiteralPath $manifestPath -Algorithm SHA256).Hash.ToLowerInvariant() -cne [string]$Lock.manifest.sha256) {
+    throw 'Runtime manifest SHA256 differs from the parent lock; no assets were downloaded.'
+  }
+  $manifestJson = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8
+  try {
+    $manifest = $manifestJson | ConvertFrom-Json
+  } catch {
+    # Windows PowerShell 5.1's JSON cmdlets cap at ~2 MB; name the real cause
+    # instead of surfacing the raw serializer error (same as the NSIS staging
+    # manifest wraps).
+    throw "Windows runtime manifest could not be parsed ($($_.Exception.Message)). Windows PowerShell 5.1's JSON cmdlets cap at ~2 MB."
+  }
+  if ([int]$manifest.schemaVersion -ne 2 -or [string]$manifest.target -cne 'windows-x86_64' -or @($manifest.files).Count -eq 0) {
+    throw 'Unsupported runtime Release manifest.'
+  }
+  $names = @{}
+  $entries = @($manifest.files)
+  # Validate the entire file set before any network request or payload mutation.
+  foreach ($entry in $entries) {
+    if ([string]$entry.path -cnotmatch '^payload/' -or [string]$entry.sha256 -cnotmatch '^[a-f0-9]{64}$' -or
+        [long]$entry.bytes -le 0 -or [long]$entry.bytes -ge 2GB) {
+      throw 'Invalid runtime Release payload identity.'
+    }
+    $null = Get-RuntimeReleaseChildPath -Root $RuntimeRoot -Relative ([string]$entry.path)
+    $name = [IO.Path]::GetFileName([string]$entry.path)
+    if ($names.ContainsKey($name)) { throw 'Runtime Release asset names must be unique.' }
+    $names[$name] = $true
+  }
+  if ($OnnxOnly) {
+    # Keep this selector in sync with the staging consumer: resolve-runtime's
+    # Get-VerifiedOnnxManifest selects the ONNX archive by the path glob
+    # "*/onnxruntime-win-x64-*-runtime.zip" instead of the component tag. A
+    # manifest satisfying one selector but not the other passes init and then
+    # fails staging with a confusing error.
+    $entries = @($entries | Where-Object { [string]$_.component -ceq 'onnxruntime' })
+    if ($entries.Count -ne 1) { throw 'The runtime manifest must declare exactly one ONNX asset.' }
+  }
+  $tag = 'runtime-' + $Commit
+  foreach ($entry in $entries) {
+    $target = Get-RuntimeReleaseChildPath -Root $RuntimeRoot -Relative ([string]$entry.path)
+    $name = [IO.Path]::GetFileName([string]$entry.path)
+    if (-not $ForceDownload -and (Test-RuntimeReleaseFile -Path $target -Entry $entry)) { continue }
+    $cached = Get-RuntimeReleaseChildPath -Root $CacheRoot -Relative ([string]$entry.sha256)
+    New-Item -ItemType Directory -Path $CacheRoot -Force | Out-Null
+    if ($ForceDownload -or -not (Test-RuntimeReleaseFile -Path $cached -Entry $entry)) {
+      $temporary = $cached + '.download-' + [Guid]::NewGuid().ToString('N')
+      try {
+        $uri = [Uri]("https://github.com/$repository/releases/download/$tag/$name")
+        try {
+          & $Download $uri $temporary ([long]$entry.bytes)
+        } catch {
+          # Name the asset: a bare .NET cancellation message cannot be
+          # attributed across the multi-GB assets this loop may fetch.
+          throw "Downloading pinned runtime Release asset '$name' failed: $($_.Exception.Message)"
+        }
+        if (-not (Test-RuntimeReleaseFile -Path $temporary -Entry $entry)) {
+          throw "Pinned runtime Release asset size/SHA256 mismatch: $name"
+        }
+        Move-RuntimeReleaseFile -Temporary $temporary -Destination $cached
+      } finally {
+        # A temp held by a scanner must not replace the in-flight failure with
+        # a cleanup error (same policy as resolve-runtime's cleanup paths).
+        if (Test-Path -LiteralPath $temporary) { Remove-Item -LiteralPath $temporary -Force -ErrorAction SilentlyContinue }
+      }
+    }
+    New-Item -ItemType Directory -Path (Split-Path -Parent $target) -Force | Out-Null
+    $temporary = $target + '.materialize-' + [Guid]::NewGuid().ToString('N')
+    try {
+      try {
+        [IO.File]::Copy($cached, $temporary, $false)
+        if (-not (Test-RuntimeReleaseFile -Path $temporary -Entry $entry)) { throw 'Runtime cache changed while copying.' }
+        Move-RuntimeReleaseFile -Temporary $temporary -Destination $target
+      } catch {
+        # Name the asset here too: the materialization copy can fail on its
+        # own (scanner lock, cache drift) and a bare IOException cannot be
+        # attributed across the multi-GB assets this loop may fetch.
+        throw "Materializing pinned runtime Release asset '$name' failed: $($_.Exception.Message)"
+      }
+    } finally {
+      if (Test-Path -LiteralPath $temporary) { Remove-Item -LiteralPath $temporary -Force -ErrorAction SilentlyContinue }
+    }
+  }
+  Write-Host ("Verified Windows runtime Release assets: {0}; tag: {1}" -f $entries.Count, $tag)
+}

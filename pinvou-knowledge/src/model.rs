@@ -188,6 +188,12 @@ pub struct Document {
     pub updated_at: i64,
     pub deleted_at: Option<i64>,
     pub error: Option<String>,
+    /// 部分索引告警(如被跳过的工作表)。空 = 完整索引;非空时文档仍是
+    /// `ready`(可检索),但必须让用户看到索引只覆盖部分内容。序列化仅在
+    /// 非空时下发,旧客户端未知键忽略;旧服务端缺键由 serde default 兜底
+    /// (见 wire_compat_tests 的 parseWarnings 方向钉)。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parse_warnings: Vec<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub already_exists: bool,
 }
@@ -379,6 +385,7 @@ mod wire_compat_tests {
             updated_at: 0,
             deleted_at: None,
             error: None,
+            parse_warnings: Vec::new(),
             already_exists: false,
         };
         let grant = DeviceGrant {
@@ -416,6 +423,61 @@ mod wire_compat_tests {
         }
     }
 
+    // parseWarnings 是新增的可选方向键:完整索引(告警为空)不得出现在
+    // 线上(旧客户端零感知);部分索引下发 parseWarnings,旧服务端缺键时
+    // serde default 兜底为空,绝不让新客户端把缺失键误读成有告警。
+    #[test]
+    fn document_parse_warnings_stay_off_the_wire_until_partial() {
+        let mut document = Document {
+            id: 1,
+            collection_id: 1,
+            name: "d.xlsx".into(),
+            ext: Some("xlsx".into()),
+            size: 0,
+            sha256: String::new(),
+            status: "ready".into(),
+            n_chunks: 1,
+            created_at: 0,
+            updated_at: 0,
+            deleted_at: None,
+            error: None,
+            parse_warnings: vec!["工作表 broken 已跳过: overflow".into()],
+            already_exists: false,
+        };
+        let partial = serde_json::to_value(&document).unwrap();
+        assert_eq!(
+            partial.get("parseWarnings"),
+            Some(&serde_json::Value::from(vec![
+                "工作表 broken 已跳过: overflow".to_string()
+            ])),
+            "a partial index must carry its warnings on the wire"
+        );
+        document.parse_warnings.clear();
+        let complete = serde_json::to_value(&document).unwrap();
+        assert!(
+            complete.get("parseWarnings").is_none(),
+            "a complete index must not add the key to the wire at all"
+        );
+        // 旧服务端(1.0.4 及更早)永不下发该键:缺键反序列化为空告警。
+        let legacy: Document = serde_json::from_value(serde_json::json!({
+            "id": 1,
+            "collectionId": 1,
+            "name": "d.xlsx",
+            "ext": "xlsx",
+            "size": 0,
+            "sha256": "",
+            "status": "ready",
+            "nChunks": 1,
+            "deletedAt": null,
+            "error": null,
+        }))
+        .unwrap();
+        assert!(
+            legacy.parse_warnings.is_empty(),
+            "missing key from a legacy server must deserialize as no warnings"
+        );
+    }
+
     // 回收站文档条目的官方线形:collectionName 与文档字段并列在同一层
     // (serde(flatten) 摊平),绝不能出现嵌套 "document" 包装——其他测试
     // 都经同一 Rust 结构往返,改回嵌套序列化它们依然全绿,只有对着
@@ -437,6 +499,7 @@ mod wire_compat_tests {
                 updated_at: 0,
                 deleted_at: Some(123),
                 error: None,
+                parse_warnings: Vec::new(),
                 already_exists: false,
             },
             collection_name: "知识集".into(),
