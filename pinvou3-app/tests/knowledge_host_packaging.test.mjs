@@ -55,9 +55,16 @@ const modelLayoutSource = readFileSync(
 function rustStringArray(source, name) {
   const declaration = source.indexOf(`pub const ${name}: [&str;`);
   assert.ok(declaration > 0, `${name} must be declared in model_layout.rs`);
-  const open = source.indexOf('[', declaration);
+  // The '[' after the declaration is the type bracket (`[&str; N]`); the
+  // literal's own '[' is the one after the assignment '='. Anchoring on the
+  // assignment keeps the slice correct even if a quoted '[' ever appears
+  // inside the type annotation.
+  const assignment = source.indexOf('=', declaration);
+  assert.ok(assignment > declaration, `${name} must declare an array literal`);
+  const open = source.indexOf('[', assignment);
+  assert.ok(open > assignment, `${name} must assign a literal array`);
   const close = source.indexOf('];', open);
-  assert.ok(open > declaration && close > open, `${name} must be a closed array literal`);
+  assert.ok(close > open, `${name} must be a closed array literal`);
   const literals = [...source.slice(open + 1, close).matchAll(/"([^"]+)"/gu)].map((match) => match[1]);
   assert.ok(literals.length > 0, `${name} must not parse as an empty list`);
   return literals;
