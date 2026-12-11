@@ -42,7 +42,10 @@ ACP 会话仍使用独立的 ACP 事件、权限和持久化链路，不进入 C
    经用户确认后安装/升级（安装来源判定与各渠道升级命令见
    [`multi-agent-acp.md`](./multi-agent-acp.md) 安装矩阵）；用户拒绝时保持不可用，
    不静默安装第二份副本。随包 codex-acp Bridge 版本固定为 `2.13.0`（2026-12-11 随依赖刷新批次自 2.2.2 升级）；本地
-   `codex-acp-1.1.5` 目录名是兼容既有安装的运行时布局版本，不代表适配器版本。
+   `codex-acp-1.1.5` 目录名是兼容既有安装的运行时布局版本，不代表适配器版本。桥接 npm 侧
+   `@agentclientprotocol/sdk` 方法面经复核严格增量（2.13.2 相对配对基线 2.0.1 零移除方法），
+   Rust `agent-client-protocol` 因此保持 `=2.2.0`；claude-agent-acp 的 `initialize` 握手由
+   macOS/Windows runtime smoke 覆盖，完整会话流 QA 仍是发布前门。
 5. 输入消息即可使用流式回答、思考、工具步骤、计划、权限选择、停止生成和会话恢复。
 
 ## 会话与权限状态

@@ -51,8 +51,8 @@ docker run --rm -it \
 
 容器内默认是 root，Cargo 主目录为 `/root/.cargo`。先装基础工具与 Tauri Linux 构建
 依赖（`curl`/`ca-certificates` 等基础工具为本地容器自装、不在 CI 列表；Tauri 依赖部分与 CI 的 ubuntu-22.04 发布打包腿包集合与顺序一致、非逐字节同文（续行/空白渲染不尽相同），含 `lld`；pr-check 腿另装（仅 rust-test 腿）
-`time`。CI 另经 `RUSTFLAGS -C link-arg=-fuse-ld=lld` 注入 lld 链接器：rustc ≥1.94 的
-x86_64 已自链 rust-lld，该 flag 实际作用于 arm64 与旧工具链——本地大链接建议照做），
+`time`。CI 另经 `RUSTFLAGS -C link-arg=-fuse-ld=lld` 注入 lld 链接器：rustc ≥1.90 的
+x86_64 已自链 rust-lld（1.90 起 rust-lld 成为 x86_64-unknown-linux-gnu 默认链接器；仓库 MSRV 1.94 只是当前下限，勿以它反推该开关点），该 flag 实际作用于 arm64 与旧工具链——本地大链接建议照做），
 再装 Rust 与 Node——22.04 系统源的 rustc
 过旧（仓库 MSRV 为 1.94，见 `pinvou3-app/src-tauri/Cargo.toml`；2026-12-11 依赖刷新前为 1.90），必须走 rustup：
 

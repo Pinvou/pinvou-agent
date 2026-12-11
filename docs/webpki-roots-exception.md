@@ -33,6 +33,10 @@ RustSec 在 2026-10-21 修订了 [RUSTSEC-2026-0381](https://github.com/RustSec/
 命令。此守卫没有固定所有 TLS 包。主锁之外的测试 harness 锁和 CodeWhale
 submodule 锁不在本守卫覆盖范围，不能把主锁验证当作它们的扫描结果。
 包装层消失或版本改变时应重新评审，并移除或更新专用守卫，不能直接跳过。
+审计提示：勿因名称相近而把 `webpki-root-certs` 误读为本例外钉定对象——它随常规
+范围内升级（2026-12-11 依赖刷新中自 1.0.11 升至 1.0.12），其版本由锁文件与公告
+扫描照常覆盖；提到“webpki-roots hold”的提交信息（如 #973）均指 `webpki-roots`
+本身，不含 `webpki-root-certs`。
 
 **裸 `cargo deny` 不会执行上述图变更守卫**，但会正常扫描这些公告。
 CI 的三个共享策略入口（`knowledge-rust`、`rust-lint` 与 `cli-lint`）在同一个
