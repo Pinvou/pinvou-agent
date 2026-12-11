@@ -33,8 +33,8 @@ EXPECTED_UPSTREAM="dcd4c200f72f0c1ffd60d8e7f6850313db879fc5"
 # (rss-first dual channel, ensearch relevance retry, challenge short-circuit,
 # deadline-anchored retry cut, round-4 disclosure follow-up, domain-gated
 # batch acceptance/replacement and probe budget) reviewed on CodeWhale#192.
-EXPECTED_HEAD="e52ed3c4039888266a05afd348ab68405dd38a2e"
-EXPECTED_COMMITS=160
+EXPECTED_HEAD="7ae1f6545df0cf21d35d09418a39106344561453"
+EXPECTED_COMMITS=161
 # Published maintenance base of this integration.
 MAINTENANCE_BASE="11cba403dc6bd6ca5c4dca55042785b03449ac8e"
 # The immutable r1 closure must remain an ancestor of the registered head.
