@@ -284,7 +284,7 @@ it — the check leg's manifest checks and the regression leg's filtered CLI
 test runs — so its target directory needs caching here; before that every
 run cold-compiled the CLI tree on the slowest leg). Node/npm setup is absent —
 under the debug profile tauri's `generate_context!` uses `devUrl`, `dist/`
-is never packaged, and `build.rs` only depends on `tauri-build`/`cc` —
+is never packaged, and `build.rs` only depends on `tauri-build` —
 saving 3-5 minutes per run.
 
 ## Link memory on the hosted runner
