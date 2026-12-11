@@ -139,15 +139,16 @@ test("targetArchitecture 认得 CLI 应用到的全部写法", () => {
   assert.equal(targetArchitecture(["build", "-dt", "aarch64-unknown-linux-gnu"]), "arm64");
   assert.equal(targetArchitecture(["build", "-dtx86_64-unknown-linux-gnu"]), "x64");
   assert.equal(targetArchitecture(["build", "-dt=aarch64-unknown-linux-gnu"]), "arm64");
-  // 组合短式也必须参加「谁在后面谁赢」。
-  assert.equal(
-    targetArchitecture([
+  // 组合短式与长式的重复同样拒绝（round-8，见下方拒绝矩阵的说明）。
+  assert.throws(
+    () => targetArchitecture([
       "build",
       "-dt",
       "x86_64-unknown-linux-gnu",
       "--target=aarch64-unknown-linux-gnu",
     ]),
-    "arm64",
+    /--target/u,
+    "重复的 --target 必须拒绝（与 CLI 判决一致）",
   );
   // `-bt`：b 是取值短位且在首位，整个 token 归 b（bundles 拿到 "t"），
   // t 的成员被压制——不能把 "t" 当三元组提取出来。
@@ -155,43 +156,23 @@ test("targetArchitecture 认得 CLI 应用到的全部写法", () => {
   // `--` 之后的 token 是位置参数（round-7）：CLI 不会把 `-t` 应用成目标，
   // 提取层也绝不能看到它——看到了就会按目标架构选 overlay。
   assert.equal(targetArchitecture(["build", "--", "-t", "aarch64-unknown-linux-gnu"]), null);
-  // 最后一次出现生效，与 cargo 的覆盖语义一致；长式短式必须参加同一场
-  // 「谁在后面谁赢」，不能各算各的。
-  assert.equal(
-    targetArchitecture([
-      "build",
-      "--target",
-      "x86_64-unknown-linux-gnu",
-      "--target=aarch64-unknown-linux-gnu",
-    ]),
-    "arm64",
-  );
-  assert.equal(
-    targetArchitecture([
-      "build",
-      "--target=aarch64-unknown-linux-gnu",
-      "--target",
-      "x86_64-unknown-linux-gnu",
-    ]),
-    "x64",
-  );
-  assert.equal(
-    targetArchitecture([
-      "build",
-      "-t",
-      "x86_64-unknown-linux-gnu",
-      "--target=aarch64-unknown-linux-gnu",
-    ]),
-    "arm64",
-  );
-  assert.equal(
-    targetArchitecture([
-      "build",
-      "--target=x86_64-unknown-linux-gnu",
-      "-taarch64-unknown-linux-gnu",
-    ]),
-    "arm64",
-  );
+  // round-8（探测修正）：`--target` 不是多值选项——pinned CLI 在 arg-parse 处
+  // 直接拒绝第二次出现（"the argument '--target <TARGET>' cannot be used
+  // multiple times"，与 cargo 自己的可重复 --target 不同）。原先提取层的
+  // 「谁在后面谁赢」是对 CLI 判决的静默改写，这里改为拒绝，拼写组合全查。
+  for (const args of [
+    ["build", "--target", "x86_64-unknown-linux-gnu", "--target=aarch64-unknown-linux-gnu"],
+    ["build", "--target=aarch64-unknown-linux-gnu", "--target", "x86_64-unknown-linux-gnu"],
+    ["build", "-t", "x86_64-unknown-linux-gnu", "--target=aarch64-unknown-linux-gnu"],
+    ["build", "--target=x86_64-unknown-linux-gnu", "-taarch64-unknown-linux-gnu"],
+    ["build", "-dt", "x86_64-unknown-linux-gnu", "-t=aarch64-unknown-linux-gnu"],
+  ]) {
+    assert.throws(
+      () => targetArchitecture(args),
+      /--target/u,
+      `重复的 --target 必须拒绝（与 CLI 判决一致）：${args.join(" ")}`,
+    );
+  }
   // 没传 --target 就是原生构建，回 null 让调用方用 process.arch，原行为不变。
   assert.equal(targetArchitecture(["build"]), null);
 });
@@ -211,6 +192,11 @@ test("--target 没跟值：报「少了值」，不要把下一个 flag 当三�
     // 拒绝且绝不应用下一个 token；`-dt` 没有下一个参数同理。
     ["build", "-dt"],
     ["build", "-dt="],
+    // round-8：`-` 开头的 token 绝不是值（长式已探测：`build --target -d` →
+    // "a value is required"），单短式与组合短式同理。
+    ["build", "--target", "-d"],
+    ["build", "-t", "-d"],
+    ["build", "-dt", "-d"],
   ]) {
     assert.throws(
       // 解析阶段就该拒，跟宿主是什么平台/架构无关，所以这里不传 options。

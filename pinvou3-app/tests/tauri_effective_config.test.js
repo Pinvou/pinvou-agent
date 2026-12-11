@@ -435,9 +435,23 @@ for (const valueFlag of TAURI_VALUE_FLAGS) {
 // deletion fails loudly instead.
 assert.deepEqual(
   [...TAURI_VALUE_FLAGS].sort((left, right) => (left < right ? -1 : left > right ? 1 : 0)),
-  ["--bundles", "--config", "--features", "--runner", "--target", "-b", "-c", "-f", "-r", "-t"],
+  [
+    "--additional-watch-folders",
+    "--bundles",
+    "--config",
+    "--features",
+    "--port",
+    "--runner",
+    "--target",
+    "-b",
+    "-c",
+    "-f",
+    "-r",
+    "-t",
+  ],
   "TAURI_VALUE_FLAGS membership drifted: a deleted member lets its value"
-    + " shadow a real subcommand again",
+    + " shadow a real subcommand again (round 8: the set must cover ALL"
+    + " subcommand helps, not only `tauri build --help`)",
 );
 assert.equal(tauriCommandIndex(["build"]), 0, "a bare subcommand is found directly");
 assert.equal(tauriCommandIndex(["--verbose"]), -1, "no subcommand means no index");
@@ -466,6 +480,42 @@ assert.equal(
 );
 assert.equal(tauriSubcommand(["--", "dev"]), null, "a post-`--` dev is a positional");
 assert.equal(tauriSubcommand([]), null);
+// Round-8 P2: the mirror previously listed only `tauri build --help`'s
+// value flags, so a dev-only value flag's VALUE (`--additional-watch-folders
+// build`, probed legal on the pinned CLI) flipped a dev run into the build
+// branch — dev-only preparation and packaging overlays spliced into a dev
+// argv. Both rows are RED against the build-help-only mirror.
+// The misfire is on the build/bundle index scan (`tauriSubcommand` already
+// returned `dev` correctly when `dev` led): the pre-round-8 index read the
+// watch-folder VALUE as the subcommand (probed: index 2 instead of none).
+assert.equal(
+  tauriCommandIndex(["dev", "--additional-watch-folders", "build"]),
+  -1,
+  "a dev-only value flag's VALUE (build) must not flip a dev run to the build branch",
+);
+assert.equal(
+  tauriCommandIndex(["dev", "--port", "bundle"]),
+  -1,
+  "the dev-only --port value must not shadow the subcommand index either",
+);
+assert.equal(
+  tauriSubcommand(["dev", "--additional-watch-folders", "build"]),
+  "dev",
+  "the value-aware subcommand scan must also see through the dev value flags",
+);
+// Round-8: a combined-short group whose value short is last (`-dc x`) takes
+// its value from the NEXT token; the value was mistaken for the subcommand
+// (probed wrapper verdict: tauriSubcommand(["-dc","dev","build"]) → "dev").
+assert.equal(
+  tauriSubcommand(["-dc", "dev", "build"]),
+  "build",
+  "a group-short's space-form VALUE must not be mistaken for the subcommand",
+);
+assert.equal(
+  tauriCommandIndex(["-dc", "build", "bundle"]),
+  2,
+  "the group value run must not shadow the real subcommand index",
+);
 // The phase label reads the same value-aware scan: `tauri -v dev` used to
 // log phase=command while the dev branch injected correctly.
 assert.equal(tauriPhase(["dev"]), "dev");
@@ -520,8 +570,13 @@ assert.deepEqual(configSpecs(windowsDescriptorArgs), [
 const validatedNsisOverlay =
   "src-tauri/target/release/nsis-stage/tauri.nsis-stage.conf.json";
 let stagedRuntimeCallCount = 0;
+// Round-8: the caller's staging config must be the LAST --config — a
+// config merging after it could null the staging overrides (the
+// position-aware gate refusal pins that), so the wiring pin carries the
+// staging spec last. The injection-ordering claim this row pins (runtime
+// overlay before the caller's configs) is unchanged.
 const validatedNsisArgs = prepareTauriArgs(
-  ["bundle", "--bundles", "nsis", "--config", validatedNsisOverlay, "--config", explicitOverlay],
+  ["bundle", "--bundles", "nsis", "--config", explicitOverlay, "--config", validatedNsisOverlay],
   {
     platform: "win32",
     stageRuntime: () => {
@@ -540,8 +595,8 @@ assert.equal(
 assert.equal(stagedRuntimeCallCount, 0);
 assert.deepEqual(configSpecs(validatedNsisArgs), [
   platformConfigPath("win32"),
-  validatedNsisOverlay,
   explicitOverlay,
+  validatedNsisOverlay,
 ]);
 // The staging config must never reach the legacy path through another
 // subcommand door: there the wrapper re-stages the runtime and injects the
@@ -899,6 +954,22 @@ assert.throws(() => configSpecs(["--config"]), /缺少配置值/u,
   "a dangling --config must refuse");
 assert.throws(() => configSpecs(["-c"]), /缺少配置值/u,
   "a dangling -c must refuse");
+// Round-8: a `-`-leading token can never be a config value (clap refuses it
+// with "a value is required for '--config <CONFIG>'", probed for the long
+// form: `build --config -bnsis`), for the long spelling, the bare short,
+// and the group form alike. All three rows are RED against the pre-round-8
+// scanner, which classified the flag-looking token as a spec.
+assert.throws(() => configSpecs(["build", "--config", "-bnsis"]), /缺少配置值/u,
+  "a -leading token must refuse as a missing --config value");
+assert.throws(() => configSpecs(["build", "-c", "-bnsis"]), /缺少配置值/u,
+  "a -leading token must refuse as a missing -c value");
+assert.throws(() => configSpecs(["build", "-dc", "-bnsis"]), /缺少配置值/u,
+  "a -leading token must refuse as a missing -dc group value");
+// Round-8: `-d=c` (`=` after boolean shorts only) is rejected by the CLI
+// outright ("unexpected argument '-=' "), so the scanner must not classify
+// the following token as the group's value.
+assert.deepEqual(configSpecs(["build", "-d=c", "staging.json"]), [],
+  "an =-after-boolean-short group spelling is CLI-rejected and carries no config");
 // A dangling --bundles/-b at end-of-argv supplies ZERO values upstream
 // ([<BUNDLES>...] is a multi-value option; probed round-7: the CLI proceeds
 // with the default targets and never prints "a value is required"), so the
@@ -910,6 +981,41 @@ assert.deepEqual(windowsBundleTargets(["-b"]), ["msi", "nsis"],
   "a dangling -b is a zero-value request upstream: default targets");
 assert.throws(() => windowsBundleTargets(["--bundles", ""]), /缺少 bundle 类型/u,
   "an explicit empty-string bundle token stays unrepresentable");
+// Round-8: the group spelling is the SAME multi-value option upstream
+// (probed: `build -db nsis msi` dies on 'msi' as the SECOND bundles value),
+// so its space form must consume the whole run too — the old first-value
+// read resolved [nsis] and walked the exactly-nsis gate on an nsis+msi
+// request. Both rows are RED against the pre-round-8 scanner.
+assert.throws(
+  () => usesValidatedNsisStaging(
+    ["bundle", "-db", "nsis", "msi", "--config", validatedNsisOverlay],
+  ),
+  /serves only the nsis bundle/u,
+  "a group space-form value run hiding msi must refuse at the target gate",
+);
+assert.deepEqual(
+  windowsBundleTargets(["build", "-db", "nsis", "msi"]),
+  ["nsis", "msi"],
+  "the group spelling must consume the same multi-value run as the bare flag",
+);
+// A valueless group (dangling `-db`, or a `-`-leading next token) supplies
+// ZERO values upstream exactly like the bare dangling flag (probed round 8:
+// `build -db -c x` and a dangling `-db` both proceed), so the scanner must
+// resolve the default targets instead of classifying the next flag as a
+// bundle type or refusing.
+assert.deepEqual(windowsBundleTargets(["build", "-db"]), ["msi", "nsis"],
+  "a dangling -db is a zero-value request upstream: default targets");
+assert.deepEqual(windowsBundleTargets(["build", "-db", "-c", "x"]), ["msi", "nsis"],
+  "a -db group followed by a flag is a zero-value request: default targets");
+// Round-8: an empty token anywhere in a multi-value run is refused — the
+// CLI rejects "" at value validation, so filtering it out silently
+// pretended to accept a request the CLI never ran (the old check fired
+// only in the immediate-next position).
+assert.throws(() => windowsBundleTargets(["--bundles", "nsis", "", "msi"]),
+  /缺少 bundle 类型/u,
+  "an empty token mid-run stays unrepresentable");
+assert.throws(() => windowsBundleTargets(["-db", "nsis", ""]), /缺少 bundle 类型/u,
+  "an empty token in a group value run stays unrepresentable");
 // Repeated flags accumulate across spelling pairs instead of shadowing:
 assert.deepEqual(
   windowsBundleTargets(["--bundles", "nsis", "--bundles", "msi"]),
@@ -1647,6 +1753,59 @@ for (const [label, mutate, { needsSymlinkPrivilege = false } = {}] of stagingMut
   );
 }
 
+// The walk's own refusal messages are part of the pipeline's contract: the
+// symlink refusal is the only symlink refusal in the staging pipeline, and
+// round 8 added the non-regular refusal (a name-consistent FIFO used to
+// pass the any-non-directory-is-a-file push; makensis ships the tree with
+// `File /a /r` and would block forever reading a writer-less FIFO). Pin
+// both by message, not just by the generic refusal prefix. The FIFO leg
+// needs an EFFECTIVE mkfifo — Git-for-Windows ships one whose FIFO is not
+// Node-visible, so the probe requires `lstat().isFIFO()` (the pet suite's
+// effectivity precedent) and skips loudly without one.
+let fifoEffective;
+{
+  const { spawnSync } = require("node:child_process");
+  const probeDir = fs.mkdtempSync(path.join(os.tmpdir(), "pinvou-fifo-probe-"));
+  const probePath = path.join(probeDir, "probe");
+  const probe = spawnSync("mkfifo", [probePath], { timeout: 10_000 });
+  try {
+    fifoEffective = probe.status === 0 && fs.lstatSync(probePath).isFIFO();
+  } catch {
+    fifoEffective = false;
+  }
+  fs.rmSync(probeDir, { recursive: true, force: true });
+  if (!fifoEffective) {
+    console.log("    # skipped: no effective mkfifo; the staged-FIFO message leg cannot run");
+  }
+}
+if (symlinkPrivilege) {
+  writeNsisStaging();
+  fs.symlinkSync(
+    path.join(NSIS_TAURI_ROOT, "target", "release", "nsis-stage", "resources", "runtime", "node", "node.exe"),
+    path.join(NSIS_TAURI_ROOT, "target", "release", "nsis-stage", "resources", "runtime", "node", "link.dll"),
+  );
+  assert.throws(
+    () => usesValidatedNsisStaging(stagingArgv, { tauriRoot: NSIS_TAURI_ROOT }),
+    /unexpected symlink in the staged tree/u,
+    "the walk's symlink refusal must carry its own message",
+  );
+}
+if (fifoEffective) {
+  writeNsisStaging();
+  const { spawnSync } = require("node:child_process");
+  const fifoPath = path.join(NSIS_TAURI_ROOT, "target", "release", "nsis-stage", "resources", "runtime", "node", "pipe.fifo");
+  const made = spawnSync("mkfifo", [fifoPath], { timeout: 10_000 });
+  if (made.status === 0 && fs.lstatSync(fifoPath).isFIFO()) {
+    assert.throws(
+      () => usesValidatedNsisStaging(stagingArgv, { tauriRoot: NSIS_TAURI_ROOT }),
+      /unexpected non-regular staged entry/u,
+      "the walk must refuse a name-consistent FIFO with its own message",
+    );
+  } else {
+    console.log("    # skipped: mkfifo ineffective in the staging tree; the FIFO message leg cannot run");
+  }
+}
+
 // An empty staged inventory can never be a real runtime staging, and the
 // set-equality checks alone would accept one: the manifest floor must fire
 // before the skip path is granted.
@@ -1674,6 +1833,93 @@ assert.throws(
   /is not the NSIS staging config/u,
   "only the canonical staging config may take the skip path",
 );
+
+// Round-8 P2 (probed end to end): the gate identity-checks only the
+// staging-matching specs, but the CLI merges EVERY --config in argv order
+// (last wins). A second, non-matching config next to the staging config —
+// e.g. an inline JSON nulling installerHooks, which is schema-valid after
+// the merge — used to engage the skip path while the merge deleted the
+// hooks key: makensis ran hookless and the staged resources were never
+// embedded, at exit 0. All three rows are RED against the pre-round-8
+// gate, which returned true for the first shape. Duplicate spellings OF
+// the staging config itself are idempotent under the null-deletes merge
+// and stay allowed (the fourth row pins that boundary).
+writeNsisStaging();
+assert.throws(
+  () => usesValidatedNsisStaging(
+    ["bundle", "--bundles", "nsis", "--config", NSIS_STAGING_SPEC,
+     "--config", '{"bundle":{"windows":{"nsis":{"installerHooks":null}}}}'],
+    { tauriRoot: NSIS_TAURI_ROOT, verify: () => {} },
+  ),
+  /merge AFTER the NSIS staging config/u,
+  "a second inline config next to the staging config must refuse (merge neutralization)",
+);
+assert.throws(
+  () => usesValidatedNsisStaging(
+    ["bundle", "--bundles", "nsis", "--config", NSIS_STAGING_SPEC, "--config", "other.conf.json"],
+    { tauriRoot: NSIS_TAURI_ROOT, verify: () => {} },
+  ),
+  /merge AFTER the NSIS staging config/u,
+  "a second file config next to the staging config must refuse too",
+);
+// Position boundary: a non-matching spec merging BEFORE the staging config
+// cannot neutralize it (every key the staging config sets wins the
+// last-wins merge), and the wrapper's own platform config legitimately
+// merges before it on the real `bundle:nsis` flow — the refusal is
+// position-aware by design and this row pins that boundary.
+assert.equal(
+  usesValidatedNsisStaging(
+    ["bundle", "--bundles", "nsis", "--config", "other.conf.json", "--config", NSIS_STAGING_SPEC],
+    { tauriRoot: NSIS_TAURI_ROOT, verify: () => {} },
+  ),
+  true,
+  "a foreign config merging BEFORE the staging config cannot neutralize it and stays allowed",
+);
+assert.equal(
+  usesValidatedNsisStaging(
+    ["bundle", "--bundles", "nsis", "--config", NSIS_STAGING_SPEC, "--config", NSIS_STAGING_SPEC],
+    { tauriRoot: NSIS_TAURI_ROOT, verify: () => {} },
+  ),
+  true,
+  "duplicate spellings of the staging config itself stay allowed (idempotent merge)",
+);
+
+// Round-8: a hard link to the canonical config is path-invisible to
+// realpath (the alias resolves to itself, not to the canonical path), so it
+// used to ride the legacy path while the CLI opened the SAME inode — the
+// legacy verdict re-injects the runtime overlay ahead of the staging
+// nulls, the silent runtime-less direction. The inode comparison
+// (nonzero inodes, equal device ids) closes it; rows are RED against the
+// realpath-only identity. Hard links need no privilege on the CI
+// filesystems; a host without link support skips the block loudly.
+{
+  writeNsisStaging();
+  let hardLinked = true;
+  try {
+    fs.linkSync(
+      path.join(NSIS_TAURI_ROOT, "target", "release", "nsis-stage", "tauri.nsis-stage.conf.json"),
+      path.join(NSIS_STAGING_ROOT, "hardlink-conf.json"),
+    );
+  } catch {
+    hardLinked = false;
+    console.log("    # skipped: hard links unavailable for the hardlink fixture");
+  }
+  if (hardLinked) {
+    assert.equal(
+      usesValidatedNsisStaging(
+        ["bundle", "--bundles", "nsis", "-c", "hardlink-conf.json"],
+        { tauriRoot: NSIS_TAURI_ROOT, verify: () => {} },
+      ),
+      true,
+      "a hard link to the canonical staging config must engage the gate (inode identity)",
+    );
+    assert.throws(
+      () => usesValidatedNsisStaging(["build", "-c", "hardlink-conf.json"], { tauriRoot: NSIS_TAURI_ROOT }),
+      /serves only the `tauri bundle` flow/u,
+      "the hard-link alias must refuse on the build door like every identity match",
+    );
+  }
+}
 
 // Alias spellings the lexical resolver cannot normalize: `path.resolve` is
 // purely lexical, so a symlinked parent segment (`alias → src-tauri`,
