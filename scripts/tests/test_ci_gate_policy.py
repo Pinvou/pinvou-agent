@@ -1447,6 +1447,7 @@ class CiGatePolicyTests(unittest.TestCase):
             "rust_dependencies",
             "rust_full",
             "cli_rust",
+            "cli_dependencies",
             "knowledge_rust",
             "knowledge_dependencies",
             "release_contract",
@@ -4305,6 +4306,98 @@ df() { :; }
             "exactly the knowledge-rust, rust-lint and cli-lint call sites "
             "must install cargo-deny, all at exactly the pinned version, "
             "and no other workflow may install it at all",
+        )
+
+    def test_cargo_shear_hard_gate_pins_three_workspace_run_lines(self):
+        # 2026-12-11 (#973): the shear hard-gate step was renamed and extended
+        # to all three workspaces — that extension closed the gap that let
+        # yanked p521 0.14.0 ride in the CLI lock. The routing test pins the
+        # step NAME, but an edit that keeps the name and deletes the
+        # `pinvou-cli` line re-opens the exact gap while every other pin
+        # stays green. Pin the run lines themselves (and the pinned install
+        # that feeds them), so dropping a workspace from the hard gate fails
+        # here.
+        rust_lint = _extract_job_block(
+            _without_yaml_comments(self.pr_workflow), "rust-lint"
+        )
+        shear_step = _step_named(
+            rust_lint, "cargo shear (hard gate, three workspaces)"
+        )
+        self.assertListEqual(
+            [
+                "cargo shear --deny-warnings pinvou3-app/src-tauri",
+                "cargo shear --deny-warnings pinvou-knowledge",
+                "cargo shear --deny-warnings pinvou-cli",
+            ],
+            [
+                line.strip()
+                for line in shear_step.splitlines()
+                if line.strip().startswith("cargo shear")
+            ],
+            "the three-workspace shear hard gate must run over exactly the "
+            "app, knowledge and CLI graphs — removing a line silently "
+            "re-opens the lock-skew gap this step exists to close",
+        )
+        install_step = _step_named(rust_lint, "Install cargo-shear")
+        self.assertIn("cargo-shear@1.14.0", install_step)
+        # Provisioning must precede the gate it feeds.
+        self.assertLess(
+            rust_lint.index("- name: Install cargo-shear"),
+            rust_lint.index("- name: cargo shear (hard gate, three workspaces)"),
+        )
+
+    def test_cli_dependencies_filter_and_deny_wiring_is_pinned(self):
+        # 2026-12-11 (#973): cli-lint gained the cargo-deny pair gated on a
+        # new `cli_dependencies` paths-filter output. The job-level `if:` is
+        # pinned verbatim by GATE_JOB_LEVEL_IFS; this test pins the wiring
+        # that feeds it — the output mapping and the filter group's
+        # membership — because deleting either makes `cli_dependencies`
+        # permanently empty: the deny gate then never fires on
+        # dependency-policy-only PRs while every other pin stays green.
+        changes = _without_yaml_comments(_changes_block(self.pr_workflow))
+        self.assertIn(
+            "cli_dependencies: ${{ steps.filter.outputs.cli_dependencies }}",
+            changes,
+            "the output mapping must exist or the filter can never gate "
+            "cli-lint's deny pair",
+        )
+        cli_paths = _dorny_filter_group(changes, "cli_dependencies")
+        for entry in (
+            "- 'scripts/guard-webpki-roots-exception.py'",
+            "- 'scripts/tests/test_webpki_roots_exception.py'",
+            "- 'pinvou-cli/Cargo.toml'",
+            "- 'pinvou-cli/Cargo.lock'",
+            "- 'pinvou3-app/src-tauri/deny.toml'",
+            "- '.github/workflows/pr-check.yml'",
+        ):
+            self.assertIn(entry, cli_paths)
+        cli_lint = _extract_job_block(
+            _without_yaml_comments(self.pr_workflow), "cli-lint"
+        )
+        deny_condition = "needs.changes.outputs.cli_dependencies == 'true'"
+        for step_name in (
+            "cargo-deny",
+            "Python for dependency exception guard",
+            "cargo deny check",
+        ):
+            self.assertIn(
+                deny_condition,
+                _step_named(cli_lint, step_name),
+                f"the {step_name!r} step must stay gated on cli_dependencies; "
+                "ungating it makes dependency-policy PRs pay the resolve on "
+                "every unrelated change",
+            )
+        deny_check = _step_named(cli_lint, "cargo deny check")
+        self.assertIn(
+            "python3 scripts/guard-webpki-roots-exception.py", deny_check
+        )
+        self.assertIn(
+            "cargo deny --locked --manifest-path pinvou-cli/Cargo.toml "
+            "--config pinvou3-app/src-tauri/deny.toml check advisories "
+            "licenses bans sources",
+            deny_check,
+            "the CLI deny scan must keep the guard-first, --locked, shared-"
+            "config shape of the other two deny legs",
         )
 
     def test_macos_lld_linker_wiring_is_pinned(self):
