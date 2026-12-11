@@ -38,7 +38,14 @@ function extractCalls(source, callee) {
       continue;
     }
     const { end } = scanBalanced(source, cursor + needle.length - 1);
-    if (end === -1) break;
+    if (end === -1) {
+      // round-11 审：一次无法解出的括号配对（如正则字面量里含未闭合的
+      // 引号打开了伪引用态）此前会放弃整个文件的余下扫描——其后新增的
+      // invoke 会在 324/62 总数钉之外静默漏检。改为只跳过这一个命中点，
+      // 从命中点之后继续扫描；解不出本身仍是当前树零命中的不变量。
+      cursor += needle.length;
+      continue;
+    }
     calls.push(source.slice(cursor, end + 1));
     cursor = end + 1;
   }

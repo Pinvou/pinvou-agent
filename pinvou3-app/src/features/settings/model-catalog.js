@@ -2047,7 +2047,10 @@ function selectorSubLabel(m, t) {
   if (m.preset !== 'local_vllm' && String(m.alias || '').trim()) return m.model || m.name || '';
   const localModelNameFn = t && t.uiSettingsDetail && t.uiSettingsDetail.localModelName;
   if (localUserNamed(m, localModelNameFn)) return m.model;   // 主=name -> 副=model
-  if (customUserNamed(m, t)) return m.model;                 // 主=name -> 副=model
+  // round-11 审：手输名默认取 wire id 的表单行（doSave 的 saveName 缺省
+  // = model.trim()）主label已是该 id，副label再回 m.model 会渲染两次
+  // 同一个 id——此时保持 base 口径，回落 provider 归属。
+  if (customUserNamed(m, t) && m.name !== m.model) return m.model; // 主=name -> 副=model
   if (isPresetModel(m)) return providerLabelForModel(m, t);  // 主=name/title -> 副=provider 归属
   // 自定义:主=model -> 副=provider 归属
   if (m.preset === 'local_vllm') return localModelNameFn ? localModelNameFn(m.model) : m.model;

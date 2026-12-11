@@ -92,8 +92,14 @@ fn read_record(path: &Path) -> Result<Option<UpdateHealthRecord>, String> {
     }
     // 读走平台私有读原语（O_NOFOLLOW + 普通文件门 + 有界读）：元数据检查
     // 与实际读取之间的换文件窗口由读侧自检兜底（round-10 审 TOCTOU）。
-    let payload = crate::platform::filesystem::read_private_data_file_bytes(path)
-        .map_err(|error| format!("读取更新健康状态失败: {error}"))?;
+    // round-11 审：读取预算收口在本文件自己的 16 KiB 门，而不是原语的
+    // 16 MiB 默认档——换文件窗口内被换成 ≤16 MiB 的大文件时，读侧只
+    // 分配本文件预算的量再如实拒绝。
+    let payload = crate::platform::filesystem::read_private_data_file_bytes_within(
+        path,
+        MAX_UPDATE_HEALTH_BYTES,
+    )
+    .map_err(|error| format!("读取更新健康状态失败: {error}"))?;
     if payload.len() as u64 > MAX_UPDATE_HEALTH_BYTES {
         return Err(format!(
             "更新健康状态超过 {} bytes 上限",
