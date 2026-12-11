@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // sendMessageToSession 的存在性「双尺子」此前只有浏览器 smoke 覆盖（无 Chrome
 // 即 SKIP）：把放宽的第二把尺子还原掉，node 套件照绿，而医生排查直达发送在
-// 真实机器上会撞"目标会话不存在"（第八轮评审 P2）。本文件把两把尺子与配套的
+// 真实机器上会撞"目标会话不存在"（医生排查直达发送场景）。本文件把两把尺子与配套的
 // 回收纪律钉进 node 套件：
 //   1) 后端列表命中（常规路径：pet 回复等，目标来自列表）；
 //   2) 本地已有 buffer——**本端刚物化**的会话由 switchActiveTo 直接建 buffer，
@@ -26,7 +26,7 @@ const sessionsBridge = readFileSync(
 );
 
 // 只检查 sendMessageToSession 函数体（起点到下一个同级函数声明），避免文件里
-// 其他 sessions.some 用法稀释断言。函数正文自 FE14 wave 5 起收敛在
+// 其他 sessions.some 用法稀释断言。函数正文已收敛在
 // shared/bridge-shared-helpers.js（web+tauriChat 共享），lane 侧只剩薄包装；
 // sessionStates 在共享正文里是 cell 依赖（.value）。
 const start = chatBridge.indexOf('async function sendMessageToSession');
@@ -46,8 +46,8 @@ assert.match(
 );
 // 第二把尺子必须排除 aux id：aux 会话就住 sessionStates（后端把它们过滤在
 // list_sessions 之外），无条件放行会把 aux-chat 的隔离不变量（sendMessageToSession
-// 要求 sid ∈ state.sessions，auxChatSend 才带 restrictTools）打穿（第二十轮评审
-// P2）。把 `!auxChatIsAuxSession(sid) &&` 守卫删掉时本断言必须变红。
+// 要求 sid ∈ state.sessions，auxChatSend 才带 restrictTools）打穿。把
+// `!auxChatIsAuxSession(sid) &&` 守卫删掉时本断言必须变红。
 assert.match(
   sendBody,
   /!auxChatIsAuxSession\(sid\)\s*\n?[\s\S]{0,40}&&\s*Object\.prototype\.hasOwnProperty\.call\(sessionStates\.value, sid\)/,
@@ -59,7 +59,7 @@ assert.ok(purgeStart >= 0, 'purgeSessionBuffer not found in sessions.js');
 const purgeBody = sessionsBridge.slice(purgeStart, purgeStart + 400);
 assert.match(purgeBody, /delete sessionStates\[/, 'real deletion must drop the buffer');
 
-// 真删除路径的 purge 调用点（round-22 评审 P2 补钉）：上一版只钉了
+// 真删除路径的 purge 调用点：上一版只钉了
 // purgeSessionBuffer 的函数体——把 applyDeletedSession 里的调用删掉、
 // "已删除会话不得被第 2 把尺子放行"的快失败语义就只剩后端拒绝兜底，本文件
 // 照绿。函数体形状钉：purge 必须先于 sessions 过滤（先清 buffer 再摘列表，

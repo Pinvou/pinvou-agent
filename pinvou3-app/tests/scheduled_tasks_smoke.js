@@ -15,8 +15,9 @@ function loadPuppeteer() {
 const puppeteer = loadPuppeteer();
 const { startUiTestServer } = require('./ui_test_server');
 const { findBrowserExecutable } = require('./helpers/browser-executable.cjs');
-// The Chrome profile is a fixture resource: it must live under
-// PINVOU_CI_FIXTURE_ROOT and file a ledger receipt like every other fixture.
+// The Chrome profile is a fixture resource: registered with the shared
+// fixture scope (with a process-exit backstop), so the scope closes the
+// browser before retiring the directory.
 const { fixtureScope, ownedDirectory } = require('./helpers/fixture-scope.mjs');
 const CHROME = findBrowserExecutable();
 if (!CHROME) {

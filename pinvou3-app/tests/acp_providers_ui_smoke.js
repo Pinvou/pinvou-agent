@@ -21,9 +21,9 @@ if (!CHROME) {
   process.exit(2);
 }
 // The Chrome profile is a fixture resource. Passing our own userDataDir means
-// helpers/browser-fixture.mjs creates no owned directory, so without this the
-// profile would sit outside PINVOU_CI_FIXTURE_ROOT and file no ledger receipt.
-// Registered before the browser launch, so the scope closes the browser first.
+// helpers/browser-fixture.mjs creates no owned directory, so register it with
+// the shared fixture scope ourselves. Registered before the browser launch,
+// so the scope closes the browser first.
 const { fixtureScope, ownedDirectory } = require('./helpers/fixture-scope.mjs');
 const profileDirectory = ownedDirectory('acp-providers');
 const PROFILE = profileDirectory.path;

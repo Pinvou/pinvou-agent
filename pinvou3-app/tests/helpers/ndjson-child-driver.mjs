@@ -39,10 +39,35 @@ export function spawnNdjsonChild({
   child.once('spawn', () => { spawnedAt = performance.now(); });
   child.once('exit', () => { state.exited = true; exitedAt = performance.now(); });
   child.once('close', () => { state.closed = true; closedAt = performance.now(); });
+  // Spawn failures (ENOENT, EACCES, ...) emit 'error' with no 'exit'/'close'
+  // on some paths. Without a listener the event throws uncaught and kills the
+  // runner; with one, the error is recorded, surfaced, and every pending
+  // request settles promptly instead of waiting out its deadline.
+  let spawnError = null;
+  child.on('error', (error) => {
+    spawnError = error;
+    process.stderr.write(`[ndjson-child-driver] child error: ${error.message}\n`);
+    for (const id of [...pending.keys()]) {
+      const waiter = retire(id);
+      if (!waiter) continue;
+      const failure = new Error(`ndjson child error before answering request ${id}; ${error.message}`);
+      failure.childDiagnostic = diagnostic();
+      waiter.promise?.catch(() => {});
+      waiter.reject(failure);
+    }
+  });
+  // Writing to a child that already died surfaces as an async EPIPE on stdin.
+  // Without a listener that is an uncaught exception; with one, the write is
+  // recorded and the pending requests settle through the 'close' handler that
+  // follows the child's death.
+  child.stdin?.on('error', (error) => {
+    process.stderr.write(`[ndjson-child-driver] child stdin error: ${error.message}\n`);
+  });
   // Counters and lifecycle only: never serialize protocol messages or env.
   const diagnostic = () => ({
     pid: child.pid ?? null,
     spawned: spawnedAt !== null,
+    spawnError: spawnError ? spawnError.message : null,
     spawnElapsedMs: spawnedAt === null ? null : spawnedAt - startedAt,
     ageMs: performance.now() - startedAt,
     exited: exitedAt !== null,

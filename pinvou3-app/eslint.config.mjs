@@ -292,7 +292,7 @@ export default defineConfig([
   // lets import/export and top-level await lint clean while Node rejects them
   // at runtime, and prefer-top-level-await actively pushes toward that syntax.
   {
-    files: ['tests/**/*.cjs', 'scripts/**/*.cjs'],
+    files: ['tests/**/*.cjs'],
     languageOptions: {
       ecmaVersion: 2024,
       sourceType: 'commonjs',
