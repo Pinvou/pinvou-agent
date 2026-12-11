@@ -371,10 +371,23 @@ const releaseManifestReader = runtimeScript.slice(
   releaseManifestReaderStart,
   releaseManifestReaderEnd,
 );
+// Comment-stripped copy: the gate pins below are statement pins, so a comment
+// quoting the gate text (or a block-commented-out gate) must not satisfy them.
+const releaseManifestReaderCode = stripPowerShellComments(releaseManifestReader);
 assert.match(
-  releaseManifestReader,
+  releaseManifestReaderCode,
   /\[int\]\$manifest\.schemaVersion -ne 2/u,
   "the resolver's release-manifest gate must reject any other schema version",
+);
+assert.match(
+  releaseManifestReaderCode,
+  /if \(\s*\[int\]\$manifest\.schemaVersion -ne 2 -or\s*\[string\]\$manifest\.target -ne \[string\]\$lock\.target -or\s*-not \$manifest\.stagedFiles -or\s*@\(\$manifest\.stagedFiles\)\.Count -eq 0\s*\)\s*\{\s*throw "Windows runtime submodule manifest schema or target is incompatible\."/u,
+  "the resolver's release-manifest gate must reach its throw through the full four-clause condition (a tolerant or short-circuited form leaves the resolver reading a manifest schema it does not understand)",
+);
+assert.doesNotMatch(
+  releaseManifestReaderCode,
+  /-and \$false|\$false -and|-or \$true|\$true -or/u,
+  "the resolver's release-manifest gate must not gain a short-circuit that voids its condition",
 );
 assert.doesNotMatch(
   releaseManifestReader,
@@ -546,8 +559,11 @@ const stageManifestContentFn = runtimeScript.slice(
   stageManifestContentStart,
   stageManifestContentEnd,
 );
+// Statement pins match the comment-stripped body: a comment quoting the throw
+// text (or a block-commented-out body) must not satisfy them.
+const stageManifestContentCode = stripPowerShellComments(stageManifestContentFn);
 assert.match(
-  stageManifestContentFn,
+  stageManifestContentCode,
   /throw "Stage manifest could not be serialized \(\$\(\$_\.Exception\.Message\)\)\. Windows PowerShell 5\.1's JSON cmdlets cap at ~2 MB/u,
   "Get-StageManifestContent's serializer throw must name the ~2 MB cap (statement-anchored: a comment decoy must not satisfy it)",
 );
@@ -558,22 +574,27 @@ assert.ok(
   "the Test-StageManifest body anchors must resolve (an unresolved end anchor would silently widen the slice to the file tail)",
 );
 const testStageManifestFn = runtimeScript.slice(testStageManifestStart, testStageManifestEnd);
+const testStageManifestCode = stripPowerShellComments(testStageManifestFn);
 assert.match(
-  testStageManifestFn,
+  testStageManifestCode,
   /Write-Warning "Stage manifest exceeds the ~2 MB Windows PowerShell 5\.1 JSON cmdlets cap; refusing stage reuse/u,
   "Test-StageManifest's refuse-reuse warning must name the ~2 MB cap (statement-anchored)",
 );
 // Both manifest path vocabularies must be normalized to forward slashes
 // before they become dictionary keys: the trusted snapshot is written with
 // forward slashes, so a raw backslash key would decline reuse forever (a
-// fail-safe but permanent restage loop). Both loops must normalize — dropping
-// either side desynchronizes the dictionaries.
-assert.ok(
-  (testStageManifestFn.match(/\.Replace\('\\', '\/'\)/gu) || []).length >= 2,
-  "Test-StageManifest must normalize both the trusted and cached manifest paths to forward slashes (counts both dictionary loops)",
+// fail-safe but permanent restage loop). Both loops carry the identical
+// normalization statement, so the pin is an exact count on the
+// comment-stripped body: a compensating comment decoy is stripped away (the
+// raw-slice count used to stay green with one real site deleted), and a
+// block-commented-out site drops the count below two.
+assert.equal(
+  (testStageManifestCode.match(/\.Replace\('\\', '\/'\)/gu) || []).length,
+  2,
+  "Test-StageManifest must normalize both the trusted and cached manifest paths to forward slashes (exactly the two dictionary-loop sites)",
 );
 assert.match(
-  releaseManifestReader,
+  releaseManifestReaderCode,
   /throw "Windows runtime manifest could not be parsed \(\$\(\$_\.Exception\.Message\)\)\. Windows PowerShell 5\.1's JSON cmdlets cap at ~2 MB/u,
   "Read-CompatibleRuntimeManifest's parse throw must name the ~2 MB cap (statement-anchored)",
 );
@@ -822,22 +843,25 @@ const atomicFnStart = runtimeScript.indexOf("function Write-Utf8Atomically");
 const atomicFnEnd = runtimeScript.indexOf("\nfunction ", atomicFnStart);
 assert.ok(atomicFnStart !== -1 && atomicFnEnd > atomicFnStart);
 const atomicFnBody = runtimeScript.slice(atomicFnStart, atomicFnEnd);
+// Structure pins match the comment-stripped body: block-commenting the real
+// statements out leaves the raw text verbatim (only `<#`/`#>` are added), so
+// raw-slice `^\s*` anchors would stay green while the writer is a no-op.
+const atomicFnCode = stripPowerShellComments(atomicFnBody);
 assert.match(
-  atomicFnBody,
+  atomicFnCode,
   /^\s*if \(Test-Path -LiteralPath \$Path -PathType Leaf\) \{$/mu,
   "the atomic writer must branch on an existing destination",
 );
 assert.match(
-  atomicFnBody,
+  atomicFnCode,
   /^\s*\[System\.IO\.File\]::Replace\(\$temporaryPath, \$Path, \[NullString\]::Value\)$/mu,
   "an existing destination must be swapped in via File.Replace (atomic ReplaceFile) with a real null backup (PowerShell coerces a plain $null argument to an empty string, which Replace would resolve as the backup path), because Move-Item -Force deletes the destination before the rename and the unlocked descriptor readers in scripts/tauri/windows-runtime.js would observe the file missing",
 );
 assert.match(
-  atomicFnBody,
+  atomicFnCode,
   /^\s*\[System\.IO\.File\]::Move\(\$temporaryPath, \$Path\)$/mu,
   "a fresh destination must still take the plain move path (File.Replace requires an existing destination)",
 );
-const atomicFnCode = stripPowerShellComments(atomicFnBody);
 assert.doesNotMatch(
   atomicFnCode,
   /Move-Item/,
@@ -1412,23 +1436,25 @@ const moveFnStart = releaseAssetsScript.indexOf("function Move-RuntimeReleaseFil
 const moveFnEnd = releaseAssetsScript.indexOf("\nfunction ", moveFnStart);
 assert.ok(moveFnStart !== -1 && moveFnEnd > moveFnStart);
 const moveBody = releaseAssetsScript.slice(moveFnStart, moveFnEnd);
+// Same comment-stripped matching as the atomic writer above.
+const moveBodyCode = stripPowerShellComments(moveBody);
 assert.match(
-  moveBody,
+  moveBodyCode,
   /^\s*if \(Test-Path -LiteralPath \$Destination\) \{$/mu,
   "the publication helper must branch on an existing destination",
 );
 assert.match(
-  moveBody,
+  moveBodyCode,
   /^\s*\[IO\.File\]::Replace\(\$Temporary, \$Destination, \[NullString\]::Value\)$/mu,
   "an existing destination must be swapped in via File.Replace (atomic ReplaceFile) with a real null backup (PowerShell coerces a plain $null argument to an empty string, which Replace would resolve as the backup path), because Move-Item -Force deletes the destination before the rename and concurrent staged-runtime readers would observe the file missing",
 );
 assert.match(
-  moveBody,
+  moveBodyCode,
   /^\s*\[IO\.File\]::Move\(\$Temporary, \$Destination\)$/mu,
   "a fresh destination must still take the plain move path (File.Replace requires an existing destination)",
 );
 assert.doesNotMatch(
-  stripPowerShellComments(moveBody),
+  moveBodyCode,
   /Move-Item/,
   "no delete-before-move primitive may re-enter the publication helper",
 );
