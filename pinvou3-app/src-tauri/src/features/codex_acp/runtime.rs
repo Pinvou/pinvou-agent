@@ -21,6 +21,12 @@ use wait_timeout::ChildExt;
 /// JSON-RPC error instead of an in-stream agent_message_chunk. Raising the
 /// floor still requires a separate compatibility change with its own
 /// migration path for existing installations.
+///
+/// 2026-12-11: the bundled codex-acp rose to 2.13.0, which declares
+/// `@openai/codex ^0.172.0`, widening the below-declared-range span to
+/// 0.144.6-0.172.0. That calibration was performed against 2.2.2; the floor
+/// stays unchanged pending re-validation of 2.13.0 against 0.144.6, which
+/// rides the bridge's full session-flow release QA.
 pub const MIN_CODEX_VERSION: &str = "0.144.6";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]

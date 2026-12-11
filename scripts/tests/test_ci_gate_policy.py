@@ -539,6 +539,36 @@ _CLI_LEG_JOB_IF = (
     ")\n"
     "}}"
 )
+# cli-lint 与 cli-test 同形,外加 cli_dependencies 腿:dependency-policy-only
+# PR(deny.toml/guard 脚本/pr-check.yml)必须在合并前到达 cargo-deny 步,
+# 与 rust-lint 的"deny.toml 策略改动不静默漏检"契约同构(2026-12-11 评审:
+# 此前 job 触发落后于步级门)。
+_CLI_LINT_JOB_IF = (
+    "${{\n"
+    "!cancelled() &&\n"
+    "github.event.action != 'closed' &&\n"
+    "(\n"
+    "github.event_name == 'push' ||\n"
+    "(\n"
+    "github.event_name == 'merge_group' &&\n"
+    "(\n"
+    "needs.changes.outputs.cli_rust == 'true' ||\n"
+    "needs.changes.outputs.rust_full == 'true' ||\n"
+    "needs.changes.outputs.cli_dependencies == 'true'\n"
+    ")\n"
+    ") ||\n"
+    "(\n"
+    "github.event_name == 'pull_request' &&\n"
+    "github.event.pull_request.draft == false &&\n"
+    "(\n"
+    "needs.changes.outputs.cli_rust == 'true' ||\n"
+    "needs.changes.outputs.rust_full == 'true' ||\n"
+    "needs.changes.outputs.cli_dependencies == 'true'\n"
+    ")\n"
+    ")\n"
+    ")\n"
+    "}}"
+)
 # rust-loongarch64-check 的路由与 cli-test/macos-cli-check 同形(push 无条件、
 # merge_group/ready PR 按 rust_full/cli_rust/knowledge_rust),差异只在输出
 # 集合:该 leg 交叉检查三个 workspace,所以知识库变更也触发它。
@@ -680,7 +710,7 @@ GATE_JOB_LEVEL_IFS = {
         "}}"
     ),
     "cli-test": _CLI_LEG_JOB_IF,
-    "cli-lint": _CLI_LEG_JOB_IF,
+    "cli-lint": _CLI_LINT_JOB_IF,
     "windows-rust-test": _RUST_FULL_JOB_IF,
     "macos-rust-check": _RUST_FULL_JOB_IF,
     "macos-codex-runtime-test": (
@@ -4249,11 +4279,12 @@ df() { :; }
         self.assertIn('MACOSX_DEPLOYMENT_TARGET: "11.0"', macos_job)
 
     def test_cargo_deny_installs_stay_version_pinned(self):
-        # cargo-deny is a hard dependency gate on two jobs (knowledge-rust
-        # and rust-lint). install-action defaults to the tool's latest
+        # cargo-deny is a hard dependency gate on three jobs (knowledge-rust,
+        # rust-lint and cli-lint — the third added 2026-12-11, #973).
+        # install-action defaults to the tool's latest
         # release when the version is unversioned, so an upstream CLI or
         # lint-semantics change would flip a hard gate nondeterministically
-        # (same rationale as the cargo-shear pin). The two call sites keep
+        # (same rationale as the cargo-shear pin). The three call sites keep
         # in sync by comment only, so pin the exact set of live cargo-deny
         # install lines across ALL workflow files; the value catcher is a
         # regex, so quoted or oddly-spelled values are still collected and

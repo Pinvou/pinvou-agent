@@ -123,11 +123,12 @@ export default defineConfig([
       // cycle graph instead of one edge at a time.
 
       // ---- jsdoc: check what exists, don't demand new prose ----
-      // eslint-plugin-jsdoc is pinned exactly (65.3.2) in package.json: 65.4.x
-      // switches @es-joy/jsdoccomment to ~1.0.0 and adds @es-joy/escodegen,
-      // dragging in three lagging duplicate families (@es-joy/jsdoccomment,
-      // comment-parser, jsdoc-type-pratt-parser) for a lint-only minor. Bump
-      // it deliberately and recount lock duplicates when you do.
+      // eslint-plugin-jsdoc is pinned exactly in package.json (65.7.5 since
+      // 2026-12-11, #973; was 65.3.2). The caution below was heeded at the
+      // bump: the @es-joy/escodegen tree (plus nested source-map/get-tsconfig
+      // copies) did arrive, but the three lagging duplicate families
+      // (@es-joy/jsdoccomment, comment-parser, jsdoc-type-pratt-parser)
+      // kept their copy counts. Recount lock duplicates on any further bump.
       ...jsdoc.configs['recommended-typescript-flavor'].rules,
       'jsdoc/require-jsdoc': 'off', // retrofitting ~1.9k doc blocks is churn, not signal
       'jsdoc/require-param': 'off',

@@ -26,7 +26,7 @@ ignore = [
     # maintenance-status advisory, not a vulnerability — it matches every
     # chrono version, the DB lists no patched release (cargo deny prints
     # "Solution: No safe upgrade is available!"), and the upstream
-    # recommendation is migrating to jiff/time. The locked chrono 0.4.45 is
+    # recommendation is migrating to jiff/time. The locked chrono 0.4.46 is
     # a direct, actively-used dependency in all three workspaces (app
     # SessionMetadata.updated_at timestamps, cli record ordering/stamps,
     # knowledge server-gated optional dep since #887), so no lockfile bump
@@ -49,7 +49,8 @@ ignore = [
     # form).
     # GTK3 的 RUSTSEC-2024-0415 ignore 已在 main 移除（#705，2026-10）：
     # advisory 不再匹配锁定的 gtk 0.18.2（cargo deny 报 advisory-not-detected），
-    # 本 PR 仅保留此备注。gtk 0.18 仍是 wry 0.57 的强制版本（GTK3 hold 不变），
+    # 本 PR 仅保留此备注。2026-12-11 起锁图为 gtk 0.19.0 / wry 0.58（GTK3 hold
+    # 本身不变，gtk-rs 0.19 线仍是 gtk3 绑定），
     # 若未来 advisory 重新覆盖锁图，advisories 检查会直接报错，届时再评估加回。
     # RUSTSEC-2026-0194 (quick-xml quadratic complexity) and
     # RUSTSEC-2026-0195 (NsReader memory exhaustion) no longer match:
@@ -90,10 +91,11 @@ ignore = [
 # 把噪声挡在 CI 之外;真漏洞仍由上面的 ignore 显式管理 + cargo update 修复。
 unmaintained = "workspace"
 # unsound 是独立的 informational 类别,cargo-deny 0.20 默认同为 "workspace";
-# 写明以示有意为之:它(而非上面的 unmaintained 行)屏蔽的是传递依赖里的
-# glib 0.18.5 RUSTSEC-2024-0429(VariantStrIter unsound,Dependabot #13/#35),
-# 由 wry 0.57 → gtk ^0.18 钉住,修复版 glib 0.20 要等 GTK3 hold 解除;
-# unsound="all" 探针恰好只命中它。GTK hold 移动时在此重评。
+# 写明以示有意为之。历史动因是 wry 0.57 → gtk ^0.18 钉住的 glib 0.18.5
+# RUSTSEC-2024-0429(VariantStrIter unsound,Dependabot #13/#35),unsound="all"
+# 探针恰好只命中它;2026-12-11 tauri 2.13/wry 0.58 把锁图移到 glib 0.22.11,
+# 该实例已不在图中,workspace 档位继续为传递依赖里潜在的同类 unsound 噪声
+# 兜底(真命中会出现在 deny 输出里,届时显式管理)。GTK hold 移动时在此重评。
 unsound = "workspace"
 # Restored to "deny": the supported non-yanked dependency update this block
 # waited for has landed — calamine 0.38 with a single zip 9.1.0 in the graph —

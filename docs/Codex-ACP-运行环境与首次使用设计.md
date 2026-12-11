@@ -7,7 +7,7 @@
 > （含 §9 `RuntimeFailureKind` 失败分类）与 `codex-runtime://status` 事件**未被采纳**，
 > 现行实现为 `CodexAcpStatus` 布尔状态契约 + `acp:install-progress` 事件（§10 的 `CodexRuntimeGate`
 > 全量门控 UI 同样未被采纳，现行仅保留轻量运行时提示）；§6.1 的 Node 22.x / codex-acp
-> 1.1.5 基线已过时（现行 Bridge 钉扎 Node 24.22.1、codex-acp 适配器 2.2.2（claude-agent-acp 另钉 0.95.0））；§11 的 `prepare_codex_acp` /
+> 1.1.5 基线已过时（现行 Bridge 钉扎 Node 24.24.0、codex-acp 适配器 2.13.0（claude-agent-acp 另钉 0.116.0）——2026-12-11 依赖刷新批次更新，旧值 24.22.1/2.2.2/0.95.0）；§11 的 `prepare_codex_acp` /
 > `login_codex_acp` 未落库（现行命令为 `install_acp_agent` / `login_acp_agent` /
 > `submit_acp_agent_login_code` / `open_acp_agent_login_url`）；§13 的**托管 Codex 下载**供应链
 > （签名发布索引 / CDN 托管产物）未被采纳——本地构建的 staging / manifest 校验已随现行
@@ -275,7 +275,7 @@ codex:           0.x.y
 platform:        linux-x64 / linux-arm64
 ```
 
-> 注（归档时现状）：现行 Bridge 实际钉扎 Node 24.22.1、codex-acp 适配器 2.2.2
+> 注（归档时现状）：现行 Bridge 实际钉扎 Node 24.24.0、codex-acp 适配器 2.13.0（2026-12-11 依赖刷新批次更新，归档时为 24.22.1/2.2.2）
 > （`pinvou3-app/scripts/prepare-codex-bridge-runtime.sh`（Node、codex-acp、claude-agent-acp、claude-agent-sdk 四个版本均钉于该脚本），适配器另钉于 `features/codex_acp/mod.rs`）；
 > 运行目录名 `codex-acp-1.1.5` 不代表适配器版本，见 `docs/codex-acp.md`。托管 Codex Runtime
 > 下载未采纳，Codex 由用户自行安装（脚本/brew/npm，应用内引导）。

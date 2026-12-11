@@ -8,8 +8,9 @@ pub mod platform;
 // The Windows unit-test harness imports TaskDialogIndirect and needs the
 // Common Controls v6 manifest. tauri-build 2.8 links the resource into every
 // artifact (compile_for_everything), including this harness, so no cfg(test)
-// #[link] is needed anymore; the former pinvou3_lib_test_resource workaround
-// now duplicates the resource and breaks the test link under lld-link.
+// #[link] is needed anymore; re-archiving the resource here would duplicate
+// it on the test link line and break under lld-link (see
+// windows_rust_test_manifest_contract.test.js, which pins the absence).
 
 use std::io::Write as _;
 

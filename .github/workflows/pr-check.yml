@@ -1782,10 +1782,11 @@ jobs:
   # to the pinvou-cli workspace. This job runs clippy on every CLI-triggering
   # PR, Merge Queue combined tree, and main push.
   # Scope decision — warn-visible only, deliberately NOT `-D warnings` yet:
-  # the workspace carries a three-digit clippy warning count on this tree
-  # (round-48 review measured 114: ~70 in crates/cli/src lib code, the rest
-  # in test targets — the count drifts as waves land; the point is the
-  # order of magnitude), so a deny gate would ship red on this very PR. The app crate went through the same sequence
+  # the workspace's clippy warning count on this tree is small and drifts
+  # as waves land (round-48 review measured 114; 2026-12-11 re-measure on
+  # the #973 tree: 1 warn-level `needless_option_as_deref`), so the debt
+  # is nearly paid and the deny flip is close. Until the flip lands, the
+  # warn-visible gate still fails closed on compile errors. The app crate went through the same sequence
   # (see its rust-lint comment): pay the debt, then flip. Lint configuration
   # belongs in pinvou-cli/Cargo.toml [lints] — a per-repository convention
   # (never CLI -W/-D, to avoid divergence from local runs) for which crates
@@ -1805,7 +1806,11 @@ jobs:
     needs: changes
     # Same trigger set as cli-test: ready cli_rust/rust_full PRs, the
     # matching Merge Queue combined tree, and main push (cumulative
-    # verification independent of a single push's paths-filter).
+    # verification independent of a single push's paths-filter), plus
+    # cli_dependencies: a dependency-policy-only PR (deny.toml / guard
+    # scripts / pr-check.yml) must reach the cargo-deny steps pre-merge,
+    # mirroring rust-lint's "deny.toml 策略改动不静默漏检" contract
+    # (2026-12-11 review: the job trigger previously lagged the step gate).
     if: >-
       ${{
         !cancelled() &&
@@ -1816,7 +1821,8 @@ jobs:
             github.event_name == 'merge_group' &&
             (
               needs.changes.outputs.cli_rust == 'true' ||
-              needs.changes.outputs.rust_full == 'true'
+              needs.changes.outputs.rust_full == 'true' ||
+              needs.changes.outputs.cli_dependencies == 'true'
             )
           ) ||
           (
@@ -1824,7 +1830,8 @@ jobs:
             github.event.pull_request.draft == false &&
             (
               needs.changes.outputs.cli_rust == 'true' ||
-              needs.changes.outputs.rust_full == 'true'
+              needs.changes.outputs.rust_full == 'true' ||
+              needs.changes.outputs.cli_dependencies == 'true'
             )
           )
         )
