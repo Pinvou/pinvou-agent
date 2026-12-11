@@ -67,10 +67,13 @@ export function createNativeStreamHarness({ count = 2, events = eventSource, hos
     window.cancelAnimationFrame = id => jobs.delete(id);
   }
   const state = { activeSessionId: 's0', sessions: Array.from({ length: count }, (_, i) => ({ id: `s${i}` })) };
-  // 谓词实现盒。默认只有路由抑制；sandbox 建好后替换为**生产表达式本体**
-  // （从 bridge.js 的 isNotifySuppressed 定义切片求值）——生产行改名/挪动时
-  // 切片失配直接抛错（loud-fail，不允许静默漂移）。注意：harness 没有批处理
-  // 窗场景（下方 getter 恒 false），生产谓词里 startupNotificationBatching
+  // 谓词实现盒。默认只有路由抑制；sandbox 建好后若能从 bridge.js 切出
+  // isNotifySuppressed 定义并求值成功，就替换为**生产表达式本体**。切片失配
+  // 在这里不抛错：本模块还被 scripts/native-stream-performance.mjs 用来回放
+  // 历史 host 源码，因此静默退回兜底谓词，并把来源暴露为
+  // predicateSource='harness-fallback'；切片漂移由 native_stream_scheduling
+  // 测试断言 predicateSource === 'production' 响亮拦截。注意：harness 没有批
+  // 处理窗场景（下方 getter 恒 false），生产谓词里 startupNotificationBatching
   // 腿的行为分流不在本 harness 的判别范围内。
   const predicateBox = { impl: () => suppressed > 0 };
   const context = {

@@ -94,12 +94,21 @@ test('an in-flight response cannot stall teardown past the connection grace peri
   client.write('GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n');
   await once(client, 'data');
   const started = Date.now();
+  let stallTimer;
   try {
     await Promise.race([
       close(server),
-      new Promise((_, reject) => { setTimeout(() => reject(new Error('teardown stalled')), 15_000); }),
+      new Promise((_, reject) => {
+        stallTimer = setTimeout(() => reject(new Error('teardown stalled')), 15_000);
+      }),
     ]);
-  } finally { client.destroy(); }
+  } finally {
+    // When close() wins the race, the loser's refed timeout would otherwise
+    // stay scheduled for its full 15s and hold the loop open well past the
+    // end of this file.
+    clearTimeout(stallTimer);
+    client.destroy();
+  }
   assert.ok(Date.now() - started < 15_000, 'an in-flight response must not stall teardown');
   assert.equal(server.listening, false);
 });
