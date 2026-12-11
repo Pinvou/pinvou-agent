@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { artifactErrorCode, artifactErrorText } from '../src/shared/artifact-utils.js';
-// 评审修正：三语词典按**模块导出值**断言，而不是对源文本
+// 三语词典按**模块导出值**断言，而不是对源文本
 // 跑正则。文本正则无法区分「活着的词条」与「被注释掉的词条」——把
 // i18n/ja.js:1327 或 i18n/zh.js:1189 的 artifactPreview 块整体加 `// ` 前缀或
 // 包进 /* … */ 后，四个 locale 用例照样全绿（只有整块删除才会红）。zh 是主
@@ -46,7 +46,7 @@ function sliceBetween(source, startNeedle, endNeedle, label) {
   return source.slice(start, end);
 }
 
-// 锚点唯一性评审修正：上面的守卫只拒绝 indexOf === -1。若结束
+// 锚点唯一性：上面的守卫只拒绝 indexOf === -1。若结束
 // 锚点在源里出现**多次**，锚点被改名或删除时 indexOf 会落到更靠后的那一次，
 // end > start 依然成立，切片静默变宽成「从这里到文件尾」——正是 PR 自称已消除
 // 的缺陷形态，而本文件 :16-25 的注释还告诉维护者这个守卫是权威的。
@@ -133,7 +133,7 @@ test('guidance copy keeps the read-failure fallback semantics in every locale', 
 });
 
 test('over-limit guidance names the open action users can find in the current view', () => {
-  // 2026-11-28 评审 P3：超限指引让用户「下载已保存的版本」，但产物面板
+  // 超限指引让用户「下载已保存的版本」，但产物面板
   // （全屏与侧栏）里取用已保存版本的操作都叫「打开」（t.apBtnOpen，两处
   // 都走 openArtifactExternal），当前视图找不到「下载」这个操作名。三语
   // 文案必须与界面一致，且不得再指向不存在的下载动作。
@@ -172,7 +172,7 @@ test('the four consumers render the localized label on errorCode hits and keep t
   // ArtifactsPanel / FilePreviewModal:errorCode 命中 → artifactPreview.* 文案,
   // 否则回落 readFail/readFailed(裸码直显路径已消失)。
   const panel = readSource('src', 'features', 'artifacts', 'ArtifactsPanel.jsx');
-  // 2026-12-07 评审 M3-F2：原先是**整文件** assert.match——把真正的渲染点
+  // 原先是**整文件** assert.match——把真正的渲染点
   // （ArtifactsPanel.jsx:682）掏空成 {t.apReadFail(pv.error)}、再在别处留一份
   // 同样文本的诱饵（注释、第二个组件、死分支），整套件照样全绿。这里改为
   // 钉在 renderContent 的错误分支切片上：诱饵在切片外，掏空真渲染点即红。
@@ -205,7 +205,7 @@ test('the four consumers render the localized label on errorCode hits and keep t
 });
 
 test('editor error text keeps the classification for actual Error shapes', () => {
-  // 评审场景：Web 桥拒绝是标准 Error 对象——旧实现先 String(error) 得到
+  // Web 桥拒绝是标准 Error 对象——旧实现先 String(error) 得到
   // "Error: web_artifact_edit_too_large"，前缀让稳定码 startsWith 失配，
   // 用户错过「改用下载」指引。save 与 reload 两条路径都必须经
   // artifactErrorText 归一化后再查码。
@@ -239,7 +239,7 @@ test('over-limit guidance names the saved copy in all three locales', () => {
   }
 });
 
-// ── 2026-11-27 评审：重读路径区分读取故障与编辑冲突（P2-2/4 第二轮）──
+// ── 重读路径区分读取故障与编辑冲突──
 
 // The controller's own statement order and commit gates are owned by
 // tests/markdown_editor_reload_logic.test.mjs, which imports and executes
@@ -279,7 +279,7 @@ test('the editor delegates reloadFromDisk to the controller with current-path st
 });
 
 test('the read-failure leg stays out of the controller and the editor wiring', () => {
-  // 2026-11-28 评审 P2-⑤：读取故障没有「保存」语义。旧实现按编辑器是否脏
+  // 读取故障没有「保存」语义。旧实现按编辑器是否脏
   // 分流——等待窗口内落地的编辑让读错误呈现「保存失败」并把面板转入冲突
   // 提示；修复后 catch 一律返回 'read_failed'，reportReadError 分支删除。
   // 「catch 返回 read_failed、不按脏分流」由 markdown_editor_reload_logic
@@ -294,7 +294,7 @@ test('the read-failure leg stays out of the controller and the editor wiring', (
 });
 
 test('the editor owns the generation slot and advances the save version at its commit points', () => {
-  // 2026-11-28 评审 P2-①② 第二轮：代际槽与保存版本号都必须是编辑器实例
+  // 代际槽与保存版本号都必须是编辑器实例
   // 持有的 ref——跨面板重渲存续；换文件重挂 effect 推进两者（作废旧选择
   // 的在途读取、使早于重挂启动的读取按过期作废）；保存提交推进保存版本，
   // 供控制器在应用前核对等待窗口内是否发生过保存。
@@ -349,7 +349,7 @@ test('the editor owns the generation slot and advances the save version at its c
 });
 
 test('the save commit advances the baseline and version at write confirmation, before the metadata await', () => {
-  // 2026-11-28 评审 P2-② 第四轮：旧口径在保存侧 artifactInfo 返回后才推进
+  // 旧口径在保存侧 artifactInfo 返回后才推进
   // 保存版本——两侧元信息倒序返回（重读侧先返回）时，重读的提交核对看到
   // 的仍是旧版本号；用户此时已把草稿编辑回旧基线的话，脏检查同样通过，
   // 旧正文被采用替换可见内容，并被随后的保存结算当作待保存草稿续记
@@ -370,7 +370,7 @@ test('the save commit advances the baseline and version at write confirmation, b
 });
 
 test('editor flush wiring gates the panel delivery on the settled flush check', () => {
-  // 2026-11-28 评审 P2-③ 第二轮：flush（关闭/切换前的兜底保存）写的是发起
+  // flush（关闭/切换前的兜底保存）写的是发起
   // 那一刻的快照；写入等待窗口内继续输入时最新草稿并未落盘——把 saveNow
   // 原样当 flush 会让关闭/切换带着未保存内容继续。flush 必须在写入确成后
   // 按同一落定口径（复用保存确认计划）重新核对当前草稿。
@@ -434,7 +434,7 @@ test('image preview errors keep the shared classification', () => {
   assert.match(modal, /preview\.imageErrorCode && labels\[preview\.imageErrorCode\]\) \|\| labels\.imageReadFailed/);
 });
 
-// ── 2026-11-27 评审：桌面写命令的大小拒绝接同一「已保存副本」指引 ──
+// ── 桌面写命令的大小拒绝接同一「已保存副本」指引 ──
 
 test('desktop save-size rejection text classifies to the saved-copy guidance', () => {
   // 桌面/IPC 写命令（artifacts.rs write_artifact_text_impl 的 10MiB 上限）
@@ -468,13 +468,13 @@ test('the desktop save-size guidance key exists in all three locales and names t
   }
 });
 
-// ── 2026-11-27 评审：全屏↔侧栏切换保留草稿 + 全屏就地下载动作 ──
+// ── 全屏↔侧栏切换保留草稿 + 全屏就地下载动作 ──
 
 test('the editor registers the unsaved draft and clears it only on save success', () => {
   // 全屏↔侧栏是 ChatView 的双实例条件渲染：切换即卸载重挂，持续保存失败
   // 时卸载兜底保存救不回草稿。编辑器必须把未落盘草稿（连同磁盘基线）登记
   // 进模块缓存（逐键覆盖），等待 turndown 投影的零宽拨动不登记；保存成功
-  // 且确已保存「当前」草稿才清除（P2-3 第二轮：缓存只存未保存内容，基线
+  // 且确已保存「当前」草稿才清除（缓存只存未保存内容，基线
   // 取磁盘，写入等待窗口内的新输入留在缓存）。
   const editor = readSource('src', 'features', 'artifacts', 'EditableMarkdownPreview.jsx');
   assert.match(editor, /import \{ discardMarkdownDraft, rememberMarkdownDraft \} from '\.\/markdown-draft-cache\.mjs';/,
@@ -485,7 +485,7 @@ test('the editor registers the unsaved draft and clears it only on save success'
     /rememberMarkdownDraft\(artifact\?\.path, content, lastSavedRef\.current\);/,
     'the in-flight draft (with its disk baseline) must be cached before the write',
   );
-  // 2026-11-28 评审 P2-③：确认保存结果必须按写入窗口内的草稿状态定夺——
+  // 确认保存结果必须按写入窗口内的草稿状态定夺——
   // 落盘的是发起保存那一刻的快照，新输入（含未投影的编辑区输入）不得被
   // 旧文本重绘抹掉，也不得呈现「已保存」。处置由纯函数结算驱动；第六轮
   // 收紧参照基线：落定看「当前草稿是否已被本轮写入覆盖」（以活动已保存
@@ -596,10 +596,10 @@ test('the fullscreen preview keeps an in-place download action', () => {
     'the action must reuse the same open/download channel as the sidebar footer');
 });
 
-// ── 2026-11-28 评审：切换产物后，在途重读/保存结果不得投给当前预览（P2-①）──
+// ── 切换产物后，在途重读/保存结果不得投给当前预览──
 
 test('reload and save results commit only against the live editor session and exact selection', () => {
-  // 2026-11-28 评审 P2-① 第三轮：提交点必须核对「稳定的编辑器身份」与
+  // 提交点必须核对「稳定的编辑器身份」与
   // 「选中文件身份」两把钥匙。旧实现按 ref 对象判断实例——useImperativeHandle
   // 在依赖变化时重建句柄（面板每次渲染都换 onSaved/onReloaded → saveNow →
   // 句柄），读取等待窗口内的普通重渲染就会把同一编辑器误判成新实例，首次
@@ -650,7 +650,7 @@ test('reload and save results commit only against the live editor session and ex
     /if \(!isOwnedByCurrentEditor\(\{ callbackSession: forSession, liveSession: mdEditorSessionRef\.current, callbackPath: forPath, livePath: selRef\.current\?\.path \}\)\) return;/,
     'the commit gate must check the session key and the exact path key',
   );
-  // 2026-11-28 评审 P2-① 第四轮：发起时固定身份。旧写法在回调执行时才读
+  // 发起时固定身份。旧写法在回调执行时才读
   // mdEditorSessionRef.current——等待元信息期间同路径重开（切换菜单重选
   // 当前项）会重挂编辑器并推进会话号，旧编辑器迟到的保存/重读结果执行时
   // 读到的已是新会话号，双钥匙核对自我认证通过，旧结果仍覆盖当前预览基线
@@ -697,7 +697,7 @@ test('reload and save results commit only against the live editor session and ex
 });
 
 test('the fullscreen toggle navigates after a best-effort flush', () => {
-  // PR #940 审查 L08 P0：保存持续失败时（例如 10MiB 大小拒绝——本面板的
+  // PR #940 指出的场景：保存持续失败时（例如 10MiB 大小拒绝——本面板的
   // fullscreenDownloadReady 入口就以这种持续失败为前提），saveNow 恒返回 false，
   // 全屏面板的唯一退出路径若仍要求 flush 落定，用户会被困在整屏 portal 里只能
   // 重启应用。纯导航动作（退出全屏 / 关闭面板）因此只做尽力 flush：失败与异常
@@ -739,7 +739,7 @@ test('the fullscreen toggle navigates after a best-effort flush', () => {
 });
 
 test('a late settlement from an unmounted editor cannot clear the path-keyed draft cache', () => {
-  // 2026-11-28 评审 P2-② 第三轮：旧编辑器的保存结算只比较自己的草稿，随
+  // 旧编辑器的保存结算只比较自己的草稿，随
   // 后按路径清缓存——卸载兜底保存或在途保存若在新实例续写之后结算，新稿
   // 被一并清掉。清退必须以「本编辑器仍是挂载中的活动实例」为前提；卸载后
   // 的迟到结算跳过清退没有副作用，过期记录由 peek 的基线对账自会淘汰。
@@ -762,7 +762,7 @@ test('a late settlement from an unmounted editor cannot clear the path-keyed dra
 });
 
 test('the save settlement yields panel delivery and cache rebase to a newer reload', () => {
-  // 评审修正：旧保存收尾会撤销同一 Markdown 较新重读的
+  // 旧保存收尾会撤销同一 Markdown 较新重读的
   // 状态。写入确认推进保存版本之后、保存侧元信息返回之前，同文件的外部
   // 更新可以先完成重读：成功采用（编辑器基线与面板已随新磁盘内容更新）
   // 或读取故障（面板呈现重试入口）。收尾必须在写入确认点固定「已知悉的

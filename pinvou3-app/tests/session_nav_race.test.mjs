@@ -206,7 +206,7 @@ test('unprotected materialization keeps the explicit-entry semantics', { timeout
   assert.equal(rt.calls.invoke.filter(name => name === 'create_session').length, 1);
 });
 
-// ── materializeSession 后台物化（评审 P2 处置）──
+// ── materializeSession 后台物化（处置意见落地）──
 // prompt 窗口决算发现用户已切到既有会话 B：B 非空使 protectUserDraft 拦不住，
 // 前台物化的 enterDraft + switchActiveTo 会把活动工作集切到新诊断会话并
 // notify——订阅快照携带诊断会话的正文，B 的视图在 ChatView 被顶掉。background
@@ -226,7 +226,7 @@ test('background materialization failure stays silent on the user session', { ti
   assert.equal(rt.state.composerDraft, '');
 });
 
-// ── 后台物化不得抢占后端活动会话（评审 P2：setActive 契约）──
+// ── 后台物化不得抢占后端活动会话（setActive 契约）──
 // 前端工作集停在 B 只是半边契约：create_session 的 set_active 后端缺省
 // unwrap_or(true)（src-tauri app/commands/sessions.rs），缺省调用会静默把
 // SessionStore.active 切到诊断会话——按活动会话键控的后端操作（定时记忆
@@ -557,7 +557,7 @@ test('a late background read must not roll a newer committed buffer back', { tim
     'the late read must not restore its older timeline either');
 });
 
-// 负向对照（round-941 review M2-3）：上面的「转前台必须放弃」是单向断言——
+// 负向对照：上面的「转前台必须放弃」是单向断言——
 // 把提交资格写成 `if (loadSeq !== buf.backgroundLoadSeq || true) return;`
 // （无条件拒绝一切后台读取）同样能通过。本腿锁定守卫的另一向：会话始终留在
 // 后台、批次序也仍是最新一次读取时，读取必须真的提交正文并置 loadedFromDisk。
@@ -610,7 +610,7 @@ test('a background read that lost the session to the foreground must not commit'
     'the abandoned read must not mark the buffer disk-loaded either');
 });
 
-// ── web 镜像已知缺陷台账（2026-12-11 评审核对后更新）──────────────────────
+// ── web 镜像已知缺陷台账──────────────────────
 // 本文件只锁定 tauri lane（platform/tauri/bridge/sessions.js）。web 桥
 // （platform/web/bridge.js）是独立文本镜像。移植时登记的四处 web hydration
 // 缺陷已按当前树核对：其中三处在基座提交 0c06ab52a（"dedupe bridge

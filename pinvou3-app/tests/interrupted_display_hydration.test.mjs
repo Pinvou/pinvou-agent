@@ -5,9 +5,9 @@
 // 「最后一条用户气泡」——排队未准入的乐观气泡也会当选,其 messageIndex 永不
 // 落盘;对账合并时 ordinal 兜底把锚点解析到**更新的轮**,未命中即被追加到
 // 会话最末尾。首轮修复:数字锚失配→哨兵丢弃;空 reasoning 不保留。
-// 二轮评审(#2866 r2)修正：数字锚失配 ≠ 所属轮失效——发送侧编号=客户端消息
+// 修正：数字锚失配 ≠ 所属轮失效——发送侧编号=客户端消息
 // 数组下标,权威重放=持久消息数组下标,引擎前插不显示的运行时记录会让同一条
-// 用户消息的下标整体后移。三轮评审(#2866 r3)定稿身份判定准则（不错归 > 保留率）：
+// 用户消息的下标整体后移。定稿身份判定准则（不错归 > 保留率）：
 // 数字锚命中原下标且气泡文本与锚文本一致=位置未变(保留);原下标无用户气泡
 // (下标漂移)且 ordinal+锚文本双校验命中=位置变化(保留,按新位置锚定);核验
 // 失败=所属轮失效(哨兵丢弃,绝不追加到会话末尾)——含两种反例:原下标被不同
@@ -16,7 +16,7 @@
 // 只在记录端确认工作集含完整历史前缀(workingSetFromDisk)时才落账——后台局部
 // 缓冲的序号 0 在完整重放后指向最早的历史轮,裸序号不得跨重放比对;冷加载慢
 // 路径必须先落 loadedFromDisk 再镜像(否则首载后立即中断时已确认序号落不了账)。
-// 四轮评审(#2866 r4)补证据冲突准则：数字锚命中且文本一致时仍须与已落账的可
+// 补证据冲突准则：数字锚命中且文本一致时仍须与已落账的可
 // 信 ordinal 交叉核验（保存时刻下标与序号必指同一条气泡）——两轮同文、引擎
 // 前插使重放用户下标整体后移、旧下标被前一轮同文气泡占用时,文本一致会误导
 // 数字锚接受前一轮气泡(反例③,片段错插前一轮);下标与序号指向不同轮(含序号
@@ -232,11 +232,11 @@ for (const runtime of ['tauri', 'web']) {
     assert.ok(!state.chatItems.some(item => item.text === 'ambiguous tail'));
   });
 
-  test(`${runtime}: partial-buffer ordinal 0 must not hit the earliest history round and text-only identity is dropped (r3)`, () => {
+  test(`${runtime}: partial-buffer ordinal 0 must not hit the earliest history round and text-only identity is dropped`, () => {
     const { state, merge } = loadLaneMerge(runtime);
     // Web 后台会话首次接收远端消息：浏览器尚未加载历史时局部缓冲里唯一的
     // 用户气泡记序号 0（未确认前缀，实际落账为 -1）；完整重放后序号 0 指向
-    // 最早历史轮（基线缺陷）。评审三轮（反例②）后文本唯一命中不再构成定位
+    // 最早历史轮（基线缺陷）。（反例②）后文本唯一命中不再构成定位
     // 依据——此处「锚文本命中远端轮」与「原轮已消失、只剩更早同文历史轮」
     // 从合并函数视角不可区分 → 宁弃不错归：既不进最早历史轮（基线缺陷），
     // 也不凭文本回补进远端轮，整体丢弃。
@@ -277,7 +277,7 @@ for (const runtime of ['tauri', 'web']) {
 
   test(`${runtime}: index reoccupied by another round's bubble is turnover, not drift (r3 counterexample 1)`, () => {
     const { state, merge } = loadLaneMerge(runtime);
-    // #2866 评审三轮反例①：重放后原下标 0 被第一轮气泡（不同文本）占用，
+    // 反例①：重放后原下标 0 被第一轮气泡（不同文本）占用，
     // 保存的锚文本指向第二轮（ordinal 1 + 文本在第二轮双校验均成立——正是
     // 这组「证据齐备」的输入暴露了裸下标锚的错归）。数字锚只认下标不认文本
     // 时，第二轮的中断进度被插进第一轮。
@@ -301,7 +301,7 @@ for (const runtime of ['tauri', 'web']) {
 
   test(`${runtime}: text-only unique match must not anchor a vanished round into an older same-text round (r3 counterexample 2)`, () => {
     const { state, merge } = loadLaneMerge(runtime);
-    // #2866 评审三轮反例②：中断时锚定的轮已从重放消失（编辑/分叉/压缩），
+    // 反例②：中断时锚定的轮已从重放消失（编辑/分叉/压缩），
     // 只剩更早的一条同文历史消息。无数字锚（-1）、无可信序号（局部缓冲 -1），
     // 锚文本唯一命中那条历史消息——文本相同 ≠ 同一轮，文本回退把进度插进
     // 历史消息所在轮即错归。快照无邻位上下文可佐证命中处身份 → 丢弃。
@@ -319,9 +319,9 @@ for (const runtime of ['tauri', 'web']) {
     assert.ok(!state.chatItems.some(item => item.text === 'orphan progress'));
   });
 
-  test(`${runtime}: same-text older round occupying the numeric anchor conflicts with the trusted ordinal (r4)`, () => {
+  test(`${runtime}: same-text older round occupying the numeric anchor conflicts with the trusted ordinal`, () => {
     const { state, merge } = loadLaneMerge(runtime);
-    // #2866 评审四轮反例③：两轮同发「继续」、第二轮中断。发送侧锚 = 客户端
+    // 反例③：两轮同发「继续」、第二轮中断。发送侧锚 = 客户端
     // 下标 2 + 可信序号 1（workingSetFromDisk 确认后落账）；引擎前插运行时
     // 记录使重放用户下标 0、2 → 2、4，旧下标 2 被第一轮同文气泡占用。数字
     // 锚命中原下标且文本一致就接受、跳过可信序号时，第二轮片段被插进第一轮
@@ -345,7 +345,7 @@ for (const runtime of ['tauri', 'web']) {
     assert.ok(secondRoundUserIndex >= 0, 'replay stays intact');
   });
 
-  test(`${runtime}: anchor hit and trusted ordinal pointing at different rounds is dropped even when the ordinal target reads differently (r4)`, () => {
+  test(`${runtime}: anchor hit and trusted ordinal pointing at different rounds is dropped even when the ordinal target reads differently`, () => {
     const { state, merge } = loadLaneMerge(runtime);
     // 证据冲突的另一形态：数字锚命中第一轮（文本一致），可信序号 1 指向第
     // 二轮且该轮文本与锚文本不同。保存时刻下标与序号必然指同一条气泡（都是
@@ -365,7 +365,7 @@ for (const runtime of ['tauri', 'web']) {
     assert.ok(!state.chatItems.some(item => item.text === 'round-one stray tail'));
   });
 
-  test(`${runtime}: anchor hit with a trusted ordinal that no longer resolves in replay is dropped (r4)`, () => {
+  test(`${runtime}: anchor hit with a trusted ordinal that no longer resolves in replay is dropped`, () => {
     const { state, merge } = loadLaneMerge(runtime);
     // 可信序号在重放中越界（重放只剩 2 条用户气泡，序号 5 不存在）：无法把
     // 序号证据落到任何一条气泡上，下标命中处身份不可核实 → 丢弃。序号只在
@@ -385,7 +385,7 @@ for (const runtime of ['tauri', 'web']) {
   });
 
   test(`${runtime}: cold disk hydration confirms the history prefix before mirroring it`, { skip: runtime === 'web' && 'live web defect: the slow path mirrors before confirming (loadWorkingSetFrom at bridge.js:2442 before loadedFromDisk at :2444; desktop order sessions.js:995-996)' }, async () => {
-    // #2866 评审三轮待核项（冷加载时序）：桌面/web 慢路径此前先
+    // 冷加载时序缺陷：桌面/web 慢路径此前先
     // loadWorkingSetFrom（镜像确认位=false）再把 loadedFromDisk 落到缓冲上，
     // 活动工作集一直持有未确认标记——首载历史后立即中断时已确认的序号永远
     // 落不了账。用两条 lane 的慢路径源码块在真实共享 loadWorkingSetFrom 上
@@ -397,7 +397,7 @@ for (const runtime of ['tauri', 'web']) {
   });
 
   test(`${runtime}: first-load interrupt records the confirmed ordinal and replay keeps the tail in its round`, { skip: runtime === 'web' && 'same live web defect as the cold-hydration leg: confirm bit lands after the mirror (web/bridge.js:2442-2444 vs sessions.js:995-996)' }, async () => {
-    // 评审三轮待核项端到端：冷加载（真实慢路径块）→ 立即中断（真实 preserve，
+    // 冷加载时序端到端：冷加载（真实慢路径块）→ 立即中断（真实 preserve，
     // 已确认序号落账——修复前镜像位 false 时恒为 -1）→ 权威重放（引擎前插
     // 运行时记录，下标整体 +1）→ 真实 merge 按 ordinal+锚文本双校验把尾部
     // 放回原轮：不丢弃、不错归他轮、不越过锚点轮。
@@ -642,7 +642,7 @@ for (const runtime of ['tauri', 'web']) {
     assert.ok(tailIndex < thirdUserIndex, 'tail must not leak past the next turn');
   });
 
-  test(`${runtime}: anchor hit and trusted ordinal agreeing on the same bubble keep position-stable retention (r4)`, () => {
+  test(`${runtime}: anchor hit and trusted ordinal agreeing on the same bubble keep position-stable retention`, () => {
     const { state, merge } = loadLaneMerge(runtime);
     // 位置稳定正例（与反例③同文碰撞形态互为对照）：重放无下标漂移，数字锚
     // 2 命中的就是第二轮气泡本身；可信序号 1 与命中气泡的用户序号一致 →

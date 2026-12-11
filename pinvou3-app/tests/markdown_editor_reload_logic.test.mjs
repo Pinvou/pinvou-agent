@@ -1,5 +1,4 @@
-// Markdown 编辑器重读/草稿缓存的行为测试（2026-11-27 评审 P2-2/3/4；
-// 2026-11-28 评审 P2-①② 第二轮深化）。
+// Markdown 编辑器重读/草稿缓存的行为测试。
 //
 // 与 artifact_error_guidance.test.mjs 的源码契约互补：这里直接执行被抽取的
 // 纯逻辑模块（重读结果映射、草稿缓存、重读控制器），用可编程的假桥模拟
@@ -10,14 +9,14 @@
 // - 两个异步等待之后、替换内容之前复核当前文件与当前草稿，覆盖尚未
 //   转成 Markdown 的编辑区输入（P2-4）；
 // - 代际令牌由编辑器实例持有的稳定槽承载，跨「重渲换控制器」仍约束
-//   并发读取；换选择即推进作废（P2-① 第二轮）；
+//   并发读取；换选择即推进作废）；
 // - 等待窗口内发生保存提交（保存版本推进）的读取在应用前按过期作废，
-//   不得把刚保存的内容从界面上撤回（P2-② 第二轮）；
+//   不得把刚保存的内容从界面上撤回；
 // - 等待窗口内出现过更新的磁盘通知（含因脏稿未发起读取的）的读取在
 //   应用前按过期作废，不再用旧正文覆盖磁盘更新、清掉较新横幅
-//   （2026-11-28 评审 P2）；删除通知（不发起新读取）同样推进序号，
+//   ；删除通知（不发起新读取）同样推进序号，
 //   脏稿撤销回基线后旧读取不得提交删除前正文、不得清掉删除警告
-//   （2026-11-28 评审 P2 删除分支）。
+//   （删除分支）。
 // - 保存写入在飞（已发出、未确认）期间发起/返回的重读在提交点按过期
 //   作废——撤回编辑让脏检查通过时，读取拿到的正文可能是这次写入已落盘
 //   的内容，照常采用会把写入内容盖回编辑区、再由写入结算清掉撤回草稿
@@ -64,7 +63,7 @@ test('stale reload keeps the banner untouched', () => {
 test('draft cache records keep the text with the disk baseline', () => {
   discardMarkdownDraft('/tmp/pinvou-test/a.md');
   rememberMarkdownDraft('/tmp/pinvou-test/a.md', '草稿内容', '磁盘基线');
-  // peekMarkdownDraftRecord 已被上游收回模块私有（round-4 卫生；公开面只剩
+  // peekMarkdownDraftRecord 已被上游收回模块私有（上游卫生整改收回；公开面只剩
   // peekRestorableMarkdownDraft）：记录的 {text, baseline} 配对语义改经公开
   // 面钉——基线一致时逐字恢复草稿文本，即记录同时保住了 text 与 baseline；
   // discard 后公开面回落 undefined，即记录确被清除。
@@ -107,7 +106,7 @@ test('a draft matching the unchanged disk baseline restores verbatim', () => {
 });
 
 test('lifecycle: failed save, panel switch restores the draft, next save clears it', () => {
-  // 评审 P2-3 要求的「写入失败后切换再保存」：保存失败时草稿留在缓存
+  // 必须覆盖的「写入失败后切换再保存」：保存失败时草稿留在缓存
   // （基线=磁盘），切换全屏/侧栏重挂后按同一基线恢复且保持脏；再次保存
   // 确已落盘当前草稿才清缓存。
   const path = '/tmp/pinvou-test/retry-save.md';
@@ -142,8 +141,7 @@ test('the cache is keyed per path and bounded', () => {
 // generationSlot 模拟编辑器实例持有的 useRef 槽：跨 createMarkdownReload 调用
 // （即跨「面板重渲换控制器」）存续；savedVersion 模拟编辑器的保存版本号；
 // state.writeInFlight 模拟编辑器的「写入发出→确认」在飞标记（CR 6102416659
-// P2）；notifySeqSlot 模拟面板登记的「当前文件最新磁盘通知序号」槽（2026-11-28
-// 评审 P2），与编辑器向控制器注入 notifySeqRef 的接线一致。
+// P2）；notifySeqSlot 模拟面板登记的「当前文件最新磁盘通知序号」槽，与编辑器向控制器注入 notifySeqRef 的接线一致。
 function makeHarness({ path = '/tmp/pinvou-test/live.md', initial } = {}) {
   const state = {
     path,
@@ -204,7 +202,7 @@ test('a clean reload adopts the disk text and info', async () => {
   assert.deepEqual(h.state.adopted, { text: '磁盘文本', info: { size: 9, modified: 1 } });
 });
 
-// 2026-12-07 评审 M3-F5：下面五个「入口必须拒绝」的用例在守卫被改坏时不是变红，
+// 下面五个「入口必须拒绝」的用例在守卫被改坏时不是变红，
 // 而是**挂死**——它们 await 一个本应在入口短路返回的重读，且从不放行任何 gate
 // 兜底。node --test 没有默认单测超时，于是这类回归会一路跑到 CI job 级超时，
 // 表现为「卡住」而不是一条可读的失败。实测：把 markdown-reload-controller.mjs:65
@@ -297,7 +295,7 @@ test('a clean read failure reports read_failed without the save-failed state', a
 });
 
 test('a read failure stays read_failed even when edits landed during the wait', async () => {
-  // 2026-11-28 评审 P2-⑤：读故障与未保存编辑是两个独立状态。旧实现把
+  // 读故障与未保存编辑是两个独立状态。旧实现把
   // 「等待窗口内变脏」的读失败分流成保存失败（置 error 态 + 返回 false，
   // 面板随之转入冲突提示）；修复后统一按读取故障呈现，草稿保持自身脏状态。
   const h = makeHarness();
@@ -310,7 +308,7 @@ test('a read failure stays read_failed even when edits landed during the wait', 
 });
 
 test('a forced reload on a dirty editor that fails to read still reports read_failed', async () => {
-  // 2026-11-28 评审 P2-⑤：force 越过入口脏检查后读取失败，同样没有「保存」
+  // force 越过入口脏检查后读取失败，同样没有「保存」
   // 语义——不得借道未保存编辑呈现保存失败。
   const h = makeHarness();
   h.state.dirty = true;
@@ -321,7 +319,7 @@ test('a forced reload on a dirty editor that fails to read still reports read_fa
   assert.equal(result, 'read_failed');
 });
 
-// ── 2026-11-28 评审 P2-②：同文件并发读取的代际约束 ──
+// ── 同文件并发读取的代际约束 ──
 
 test('an earlier-started read cannot overwrite a newer already-adopted result', async () => {
   const h = makeHarness();
@@ -409,7 +407,7 @@ test('an empty disk text adopts as an empty string', async () => {
 });
 
 test('a falsy artifactInfo resolution falls back to the configured fallbackInfo', async () => {
-  // 2026-12-07 评审 M3-F4：markdown-reload-controller.mjs:74 的
+  // markdown-reload-controller.mjs:74 的
   // `info = (await fetchInfo(before.path)) || fallbackInfo;` 此前零覆盖——把
   // `|| fallbackInfo` 删掉，49/49 全绿。唯一走 info 失败路径的用例
   // （'an empty disk text adopts as an empty string'）是 **reject** infoGate，
@@ -443,7 +441,7 @@ test('a null artifactInfo resolution falls back to the configured fallbackInfo',
 });
 
 test('retry loop: first failure, repeated failure, then success clears the banner', async () => {
-  // 评审 P2-2 要求覆盖的三步：首次失败显示重试 → 再次失败横幅仍在 →
+  // 必须覆盖的三步：首次失败显示重试 → 再次失败横幅仍在 →
   // 重试成功清横幅并应用磁盘文本。
   const h = makeHarness();
   const reload = createMarkdownReload(h.deps);
@@ -473,7 +471,7 @@ test('retry loop: first failure, repeated failure, then success clears the banne
   assert.deepEqual(h.state.adopted, { text: '重读成功的磁盘文本', info: { size: 10, modified: 3 } });
 });
 
-// ── 2026-11-28 评审 P2-①② 第二轮：代际槽随编辑器实例存续 + 保存版本核对 ──
+// ── 代际槽随编辑器实例存续 + 保存版本核对 ──
 
 test('a re-render-swapped controller shares the generation slot, so the older read cannot win', async () => {
   // P2-①：面板每次渲染都会创建新的重读回调，编辑器随之更换控制器实例。
@@ -548,7 +546,7 @@ test('a save during a failed read stays silent instead of showing the retry bann
 });
 
 test('a write confirmed while both metadata waits are pending voids the read before its metadata returns', async () => {
-  // P2-② 第四轮（两侧元信息倒序返回 · 重读侧先返回）：重读已取得旧正文、
+  // （两侧元信息倒序返回 · 重读侧先返回）：重读已取得旧正文、
   // 双方元信息都在途时，一次自动保存完成写入（磁盘已落定新内容），保存侧
   // 元信息仍在途；用户再把草稿编辑回旧基线，编辑器重新干净。旧口径在保存
   // 侧元信息返回后才推进保存版本——这个窗口内重读元信息先返回，版本与脏
@@ -569,7 +567,7 @@ test('a write confirmed while both metadata waits are pending voids the read bef
 });
 
 test('a settled save whose metadata returned first still voids the late reload commit', async () => {
-  // P2-② 第四轮（倒序 · 保存侧先返回）：写入确认即推进版本后，保存侧
+  // （倒序 · 保存侧先返回）：写入确认即推进版本后，保存侧
   // 元信息返回、保存完整结算（编辑器干净、版本保持推进）；重读元信息之后
   // 才返回。提交核对同样按过期作废——两种返回顺序下结论一致。
   const h = makeHarness();
@@ -697,7 +695,7 @@ test('the editor arms the write-in-flight flag around the save write and injects
   assert.ok(failureClearAt > catchAt, 'the flag must also clear when the write fails');
 });
 
-// ── 2026-11-28 评审 P2：较晚的外部更新使旧读取失效（文件通知序号核对）──
+// ── 较晚的外部更新使旧读取失效（文件通知序号核对）──
 //
 // 同一文件原显示 A。外部更新 B 的读取拿到正文后等待元信息；此刻输入 D，
 // 随后磁盘更新 C 的通知到达——第二次重读因编辑器脏稿在入口早退，没有
@@ -767,7 +765,7 @@ test('a forced retry voided by a newer notification keeps the retry entry instea
   assert.equal(h.state.adopted, null);
 });
 
-// ── 2026-11-28 评审 P2 删除分支：删除通知先失效在途读取 ──
+// ── 删除通知先失效在途读取 ──
 //
 // 与上面的更新通知同一竞态窗口，但通知是「删除」：删除分支不发起新一轮
 // 读取（按脏稿保留编辑器 + 呈现删除警告，或直接呈现已删除占位后早退），
@@ -804,7 +802,7 @@ test('a delete notification voids the in-flight read even after the draft is und
 test('without a delete-branch registration the undo lets the pre-delete body commit and clear the warning', async () => {
   // 变异负控（删除分支不登记序号的旧行为）：同一时序下提交点的位置、保存
   // 版本、序号、脏检查全部通过——删除前正文被采用替换可见内容，且 true →
-  // 'clear' 会让 onReloaded 的收尾清掉刚呈现的删除警告，正是评审复现的
+  // 'clear' 会让 onReloaded 的收尾清掉刚呈现的删除警告，正是实际复现的
   // 「提交删除前正文 + 警告清除」。钉住机制本身：登记一旦失效，本用例的
   // 结果立即从 'stale'/无采用翻转为提交 + 清警告。
   const h = makeHarness();
@@ -873,7 +871,7 @@ test('the panel wires its notify-sequence ref into the markdown preview', () => 
   );
 });
 
-// ── 2026-11-28 评审 P2-① 第三轮：回调归属 = 编辑器会话 + 原始路径 ──
+// ── 回调归属 = 编辑器会话 + 原始路径 ──
 //
 // 面板的保存/重读提交点在异步等待结束后核对「发起方是否仍是当前预览的
 // 所有者」。旧实现只按归一化路径（sameArtifactPath 的小写归一）核对：同
@@ -924,7 +922,7 @@ test('ownership: another file is dropped even if the session key somehow matched
 });
 
 test('ownership: the callback identity must be fixed at initiation, not read at execution', () => {
-  // 2026-11-28 评审 P2-① 第四轮：归属核对的入参若在回调执行时才反查当前
+  // 归属核对的入参若在回调执行时才反查当前
   // 会话号，等于让迟到结果自我认证——等待元信息期间同文件重开（切换菜单
   // 重选当前项）重挂编辑器并推进会话号，执行时读到的已是新会话号，旧结果
   // 照常通过并覆盖当前预览。回调闭包必须携带发起时固定下来的身份值

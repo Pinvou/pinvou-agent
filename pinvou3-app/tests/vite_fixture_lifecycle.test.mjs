@@ -215,7 +215,7 @@ test('two HTTP fixtures bind distinct dynamic ports and closing one leaves the o
 });
 
 // 开源侧无 scripts/ci-fixture-process.py（官方侧 CI 进程树所有权 harness，
-// S5 判定留在官方侧不分发），其 receipt/cleanup_failed 探针用例随宿主剥离；
+// 不随开源侧分发），其 receipt/cleanup_failed 探针用例随宿主剥离；
 // 其余用例（含 fixture-scope 自身的 signal/peer 清理四态）不依赖该脚本。
 
 for (const mode of ['http', 'middleware', 'mixed', 'beforeExit']) {
@@ -254,7 +254,7 @@ for (const mode of ['http', 'middleware', 'mixed', 'beforeExit']) {
 }
 
 test('a failed setup must not leave an unconfirmed resource behind', async () => {
-  // 反例（round-6 评审）：createViteServer 抛错时旧 verify 以 setupFailed 中毒，
+  // 反例：createViteServer 抛错时旧 verify 以 setupFailed 中毒，
   // closeOnly 永远不确认 → destroy 跳过 → 从未启动的服务器泄漏一个
   // pinvou-vite-* 缓存目录。
   // 修复后：从未启动 = 无需确认 = 关闭确认通过、目录随 remove 退役。
