@@ -605,31 +605,28 @@ test('a background read that lost the session to the foreground must not commit'
     'the abandoned read must not mark the buffer disk-loaded either');
 });
 
-// ── web 镜像已知缺陷台账（round-941 review X4-6）───────────────────────────
+// ── web 镜像缺陷台账（round-941 review X4-6；按当前树核实修订）──────────────
 // 本文件只锁定 tauri lane（platform/tauri/bridge/sessions.js）。web 桥
-// （platform/web/bridge.js）是独立文本镜像，以下四处 hydration 缺陷在本树
-// 尚未修复，因此无法写成会红的断言——改成 test.todo 显式登记：缺陷修好或
-// 回退时这里会变成需要处理的待办，而不是继续静默。test.todo 不计入 pass/fail。
-// 修好后请把对应条目换成真正的 test(...)（并把本注释一并删掉）。
-
-// 缺陷 1：start=-1 哨兵丢弃缺失。tauri sessions.js:884 在 mergeHydratedChatItems
-// 里 `if (range && range.start < 0) return;`——轮次身份核验失败的保留条目直接
-// 丢弃，绝不追加到会话末尾；web bridge.js:2207-2258 的同名函数没有这一行。
-test.todo('web: mergeHydratedChatItems must drop start=-1 sentinel items (bridge.js:2207-2258 vs tauri sessions.js:884)');
-
-// 缺陷 2：loadedFromDisk 与 loadWorkingSetFrom 顺序颠倒。tauri sessions.js:1040-1041
-// 先 `sessionStates[id].loadedFromDisk = true;` 再 `loadWorkingSetFrom(...)`；web
-// bridge.js:2412-2415 反过来（先镜像、且中间还插了一次 state.messages 赋值），
-// 活动工作集会一直持有未确认标记——首载历史后立即中断时已确认序号记录不上。
-test.todo('web: slow-path rehydration must set loadedFromDisk before mirroring the working set (bridge.js:2412-2415 vs tauri sessions.js:1040-1041)');
-
-// 缺陷 3：缺少 backgroundLoadSeq 批次序守卫。tauri sessions.js:266,267,275,295,304,307
-// 取批次序并在新读取发起后放弃旧读取；web bridge.js:1336-1385 的
-// ensureSessionBufferLoaded 完全没有 backgroundLoadSeq，两次并发后台读取的
-// 旧快照可以回退缓存正文与时间线。
-test.todo('web: ensureSessionBufferLoaded must gate commits on a backgroundLoadSeq batch sequence (bridge.js:1336-1385 vs tauri sessions.js:266,267,275,295,304,307)');
-
-// 缺陷 4：缺少提交时刻的前台复核。web bridge.js:1336-1385 只在入口处
-// `if (sid === state.activeSessionId) return;`，辅助读取窗口内会话转入前台后
-// 仍会提交；tauri 在最后一次 await 之后复核 `sid === state.activeSessionId`。
-test.todo('web: ensureSessionBufferLoaded must re-check foreground ownership at commit time (bridge.js:1336-1385 vs tauri sessions.js:295,307)');
+// （platform/web/bridge.js）是独立文本镜像。台账最初登记四处 web hydration
+// 缺陷；按当前树逐条核实：前三处已在生产修复，对应 web 覆盖由
+// interrupted_display_hydration.test.mjs 的双 lane 循环（哨兵腿）与桌面 lane
+// 本文件的两个竞态腿（批次序/前台复核，生产注释自标「web twin」同构）持有，
+// 本文件不再保留过期 todo。仅剩的一处活缺陷仍以 test.todo 登记：缺陷修好或
+// 回退时这里会变成需要处理的待办，而不是继续静默。test.todo 不计入
+// pass/fail；修好后请把对应条目换成真正的 test(...)（并把本注释一并删掉）。
+//
+// 已修复（核实行号，2026-12-11 树）：
+// 1. start=-1 哨兵丢弃：tauri sessions.js:834 与 web bridge.js:2251 的
+//    mergeHydratedChatItems 均有 `if (range && range.start < 0) return;`。
+// 3. backgroundLoadSeq 批次序守卫：web bridge.js:1351-1352 取批次序，
+//    :1363/:1385 提交前复核「仍是最新读取」。
+// 4. 提交时刻的前台复核：web bridge.js:1363/:1385 复核
+//    `sid === state.activeSessionId`（最后一次 await 之后）。
+//
+// 缺陷 2（仍活）：loadedFromDisk 与 loadWorkingSetFrom 顺序颠倒。tauri
+// sessions.js:995-996 先 `sessionStates[id].loadedFromDisk = true;` 再
+// `loadWorkingSetFrom(...)`（附 #2866 理由注释：确认位必须先落缓冲）；web
+// bridge.js:2442-2444 反过来（:2442 先镜像、:2443 中间还插了一次
+// state.messages 赋值、:2444 才落确认位）——活动工作集会一直持有未确认
+// 标记，首载历史后立即中断时已确认序号记录不上。
+test.todo('web: slow-path rehydration must set loadedFromDisk before mirroring the working set (bridge.js:2442-2444 vs tauri sessions.js:995-996)');

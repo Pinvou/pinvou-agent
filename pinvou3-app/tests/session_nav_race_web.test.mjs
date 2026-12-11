@@ -688,28 +688,30 @@ test('web discardPlan：成功路径必须回写 planResolutionConfirmed（tauri
 // ── Legacy snapshot pass-through: the web side of the 2026-11-28 review P2
 // scenario ──
 //
-// Disclosure — this is a KNOWN, UNFIXED web-lane gap, not deliberate
-// desktop-only behaviour. web/bridge.js:1336 `ensureSessionBufferLoaded` has
-// neither of the two guards desktop bridge/sessions.js gained:
+// Ledger note (verified against the current tree, 2026-12-11) — the two
+// guards this file once disclosed as a KNOWN, UNFIXED web-lane gap are both
+// present in web/bridge.js `ensureSessionBufferLoaded` now:
 //
-//   * no batch sequencing (`buf.backgroundLoadSeq` / `loadSeq`): two
-//     concurrent background reads of the same idle session can both pass the
-//     post-await acceptance window (`buf.busy` / `buf.remoteTurnActive` / the
-//     saved-count early exit) and commit in either order, so a late older
-//     snapshot can still roll an already-committed buffer's messages,
-//     chatItems and turnTimeline back.
-//   * no commit-time foreground-ownership guard: `sid === state.activeSessionId`
-//     is only checked at entry, before every await, so a read that started in
-//     the background can still commit after the session moved to the
-//     foreground.
+//   * batch sequencing (`buf.backgroundLoadSeq` / `loadSeq`) is taken at
+//     :1351-1352 and re-checked before commit at :1363 and :1385 — a late
+//     older snapshot can no longer roll an already-committed buffer's
+//     messages, chatItems and turnTimeline back.
+//   * commit-time foreground-ownership re-check: :1363 and :1385 re-check
+//     `sid === state.activeSessionId` after the final await, marked "web
+//     twin" in the source comments.
 //
-// The behavioural tests pinning both guards are therefore desktop-exclusive
+// The behavioural pins for both guards run on the desktop lane
 // (session_nav_race.test.mjs: "a late background read must not roll a newer
-// committed buffer back" / "a background read that lost the session to the
-// foreground must not commit"). What this file can still lock on web is
-// narrower: a snapshot carrying no revision field of its own passes the cold
-// read straight through, its timeline is rendered, and nothing is diagnosed
-// or gated.
+// committed buffer back" / "a background read that still owns the write
+// credential must commit" / "a background read that lost the session to the
+// foreground must not commit") — web bridge.js deliberately keeps the guards
+// isomorphic to the desktop lane ("与桌面 lane 同构"). The web lane reaches
+// ensureSessionBufferLoaded only through the aux/persona chain, so
+// deterministic web race twins through that chain are a recorded follow-up;
+// their absence here is a harness limitation, not a narrowing of the guards.
+// What this file still locks on web: a snapshot carrying no revision field of
+// its own passes the cold read straight through, its timeline is rendered,
+// and nothing is diagnosed or gated.
 test('web cold read keeps the legacy pass-through when the snapshot itself has no revision', async () => {
   const rt = bootWebBridge();
   const chunkLoads = [];

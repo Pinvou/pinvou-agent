@@ -136,37 +136,38 @@ function runColdDiskHydration(runtime) {
   return { state, cells, shared, context, sessionStates, runSlowPath };
 }
 
-// The web legs of the following 13 cases are absent from this tree. That is
-// NOT a lane-shape narrowing: the web lane still carries two live product
-// defects that this corpus exists to prevent, and both remain UNFIXED in
-// src/platform/web/bridge.js. Dropping the web legs hides them; it does not
-// resolve them.
+// The 13 cases below run on both lanes. A port-time ledger (round-941 review
+// X4-6) had dropped the web legs on the premise that web still carried two
+// hydration defects; the ledger went stale — at the current tree three of the
+// four tracked web defects are fixed in src/platform/web/bridge.js, so the
+// web legs run here again and pass:
 //
-// 1. Missing sentinel drop (11 legs). tauri drops the untrustworthy fragment
-//    with `if (range && range.start < 0) return;` (bridge/sessions.js:884).
-//    web's lane-local mergeHydratedChatItems has no such line, so a failed
-//    round-identity check falls through to the `range.end <
-//    state.chatItems.length` splice and the stale fragment is INSERTED near
-//    the session end instead of dropped — exactly the #1.0.2 report this
-//    file's header describes ("旧进度文本出现在最终答复之后"). The shared
-//    helper that produces the sentinel states the contract for BOTH lanes
-//    ("返回 start=-1 哨兵供两个 lane 的 mergeHydratedChatItems 丢弃该条目"),
-//    so this is a web defect, not deliberate web behaviour. Those eleven legs
-//    additionally pin the A-form anchor-identity/ordinal machine
-//    (afterUserOrdinal family), which the registered web deviation reverted
-//    to the B form.
-// 2. Inverted loadedFromDisk order (2 legs). tauri sets
-//    `sessionStates[id].loadedFromDisk = true` BEFORE `loadWorkingSetFrom`
-//    (bridge/sessions.js); web loads the working set first and sets the
-//    confirm bit after (web/bridge.js). tauri's own comment says the confirm
-//    bit must land first, otherwise an interruption right after the first
-//    history load can never record the confirmed ordinal.
+// 1. Sentinel drop — FIXED. tauri (bridge/sessions.js:834) and web
+//    (web/bridge.js:2251) both drop the untrustworthy fragment with
+//    `if (range && range.start < 0) return;` inside mergeHydratedChatItems;
+//    the shared helper's contract ("返回 start=-1 哨兵供两个 lane 的
+//    mergeHydratedChatItems 丢弃该条目") now holds on both lanes, and the
+//    eleven sentinel legs — including the A-form anchor-identity/ordinal
+//    machine — are green on web.
+// 2. Inverted loadedFromDisk order (2 legs, skipped on web below) — STILL
+//    LIVE. tauri sets `sessionStates[id].loadedFromDisk = true` BEFORE
+//    `loadWorkingSetFrom` (bridge/sessions.js:995-996, with the #2866
+//    rationale comment); web loads the working set first (web/bridge.js:2442),
+//    assigns state.messages (2443) and sets the confirm bit last (2444).
+//    tauri's own comment says the confirm bit must land first, otherwise an
+//    interruption right after the first history load can never record the
+//    confirmed ordinal. The two ordering legs stay desktop-only until the
+//    inversion is fixed; the ledger entry lives in session_nav_race.test.mjs
+//    (test.todo), and this file's header (确认位必须先落缓冲) states the
+//    contract for whichever lane fixes it.
 //
-// Verified by widening this loop to ['tauri', 'web']: tauri 13/13 pass, web
-// 13/13 fail (11 sentinel legs + 2 ordering legs). Fixing either defect is a
-// source change outside this file's ownership; the tauri lane keeps every
-// leg, so its cases stay.
-for (const runtime of ['tauri']) {
+// The batch-sequence and commit-time foreground guards of
+// web ensureSessionBufferLoaded (web/bridge.js:1351-1352, :1363, :1385) are
+// also fixed at the current tree; their behavioural pins run on the desktop
+// lane (session_nav_race.test.mjs) — the web lane exposes
+// ensureSessionBufferLoaded only through the aux/persona chain, so its
+// deterministic race twins are a recorded follow-up, not a narrowing.
+for (const runtime of ['tauri', 'web']) {
   test(`${runtime}: stale numeric anchor without verifiable identity is dropped, never appended at the end`, () => {
     const { state, merge } = loadLaneMerge(runtime);
     state.chatItems = rebuild([
@@ -392,7 +393,7 @@ for (const runtime of ['tauri']) {
     assert.ok(!state.chatItems.some(item => item.text === 'unverifiable tail'));
   });
 
-  test(`${runtime}: cold disk hydration confirms the history prefix before mirroring it`, async () => {
+  test(`${runtime}: cold disk hydration confirms the history prefix before mirroring it`, { skip: runtime === 'web' && 'loadedFromDisk ordering inversion is still live on web (bridge.js:2442-2444 vs tauri sessions.js:995-996); restored when the inversion is fixed' }, async () => {
     // #2866 评审三轮待核项（冷加载时序）：桌面/web 慢路径此前先
     // loadWorkingSetFrom（镜像确认位=false）再把 loadedFromDisk 落到缓冲上，
     // 活动工作集一直持有未确认标记——首载历史后立即中断时已确认的序号永远
@@ -404,7 +405,7 @@ for (const runtime of ['tauri']) {
     assert.equal(state.workingSetFromDisk, true, 'active working set must mirror the confirmed prefix (ordinals recordable on a first-load interrupt)');
   });
 
-  test(`${runtime}: first-load interrupt records the confirmed ordinal and replay keeps the tail in its round`, async () => {
+  test(`${runtime}: first-load interrupt records the confirmed ordinal and replay keeps the tail in its round`, { skip: runtime === 'web' && 'depends on the web loadedFromDisk ordering fix (bridge.js:2442-2444 vs tauri sessions.js:995-996); restored when the inversion is fixed' }, async () => {
     // 评审三轮待核项端到端：冷加载（真实慢路径块）→ 立即中断（真实 preserve，
     // 已确认序号落账——修复前镜像位 false 时恒为 -1）→ 权威重放（引擎前插
     // 运行时记录，下标整体 +1）→ 真实 merge 按 ordinal+锚文本双校验把尾部
