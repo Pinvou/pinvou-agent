@@ -172,6 +172,7 @@ async function dismiss(page) {
 
 (async () => {
   const { url } = await startUiTestServer();
+  let teardownFailed = false;
   const browser = await puppeteer.launch({ executablePath: CHROME, headless: 'new', args: ['--no-sandbox'] });
   let page;
   try {
@@ -437,9 +438,19 @@ async function dismiss(page) {
       !document.querySelector('[data-testid="recycle-bin-load-failed"]')
       && document.body.innerText.includes('回收站是空的')));
   } finally {
-    await browser.close();
+    // The teardown leg is independent of the primary verdict: a rejecting
+    // close must not replace the primary failure (the .catch below would
+    // print only the secondary stack), and when the primary verdict is clean
+    // a leaked browser must still fail the run — so the failure folds into
+    // the finish call instead of a clobbered process.exitCode.
+    try {
+      await browser.close();
+    } catch (teardownError) {
+      console.error(failures ? 'WARN (fixture teardown):' : 'FAIL (fixture teardown):', teardownError?.stack || teardownError);
+      teardownFailed = true;
+    }
   }
   console.log(failures ? `\n❌ ${failures} FAIL` : '\n✅ ALL PASS');
-  finishFixtures(failures ? 1 : 0);
+  finishFixtures(failures || teardownFailed ? 1 : 0);
 // eslint-disable-next-line unicorn/prefer-top-level-await -- smoke script keeps its existing async main() structure
 })().catch(e => { console.error(e); finishFixtures(1); });

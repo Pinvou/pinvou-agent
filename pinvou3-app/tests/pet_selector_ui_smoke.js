@@ -9,13 +9,18 @@ const { findBrowserExecutable } = require('./helpers/browser-executable.cjs');
 
 function loadPuppeteer() {
   try { return require('./helpers/puppeteer-fixture.cjs'); } catch { /* the helper already scanned the npx cache */ }
-  throw new Error('找不到 puppeteer-core');
+  // The skip contract (run-frontend-smokes.mjs) is a line-start SKIP: marker
+  // plus exit 2, not a thrown error: an uncaught exception exits 1, which the
+  // runner retries once and then fails the whole browser gate on a machine
+  // that merely has no browser installed.
+  console.error('SKIP: 找不到 puppeteer-core');
+  process.exit(2);
 }
 
 const puppeteer = loadPuppeteer();
 const CHROME = findBrowserExecutable();
 
-if (!CHROME) throw new Error('未找到 Chrome/Edge，可通过 CHROME 指定');
+if (!CHROME) { console.error('SKIP: 未找到 Chrome/Edge，可通过 CHROME 指定'); process.exit(2); }
 
 // Pet settings scenarios use an existing local model, so model onboarding
 // does not isolate the sidebar before the smoke opens the settings page.
