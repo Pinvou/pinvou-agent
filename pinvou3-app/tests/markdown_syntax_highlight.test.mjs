@@ -245,10 +245,10 @@ for (const selector of [
 }
 
 // #701 T4a/T4b 壳化：两条 lane 的 renderMarkdown 均已委托共享基座，委托链本体
-// 只在 helpers；lane 侧的簇转发（cluster 访问器名 pinvouSharedtauriMain() /
-// pinvouSharedweb()）由 tests/markdown_bridge_fallback_safety.test.mjs
-// （Case 4）单独持有。本文件只钉 ConversationTimeline 的 import 形态，不重复
-// 钉那两个访问器名：改名时两处同时变红而行为毫无变化，收益为负。
+// 只在 helpers；lane 侧的簇转发形态由 tests/markdown_bridge_fallback_safety.test.mjs
+// （Case 4）以 pinvouShared 前缀钉住（不钉完整访问器名）。本文件只钉
+// ConversationTimeline 的 import 形态，不重复钉那两个访问器名：改名时两处同时
+// 变红而行为毫无变化，收益为负。
 assert.match(
   readApp('src', 'features', 'conversation', 'ConversationTimeline.jsx'),
   /import \{ renderMarkdown \} from '\.\.\/\.\.\/shared\/markdown-renderer\.js'/u,

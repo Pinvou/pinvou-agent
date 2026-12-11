@@ -38,7 +38,9 @@ export function commitRichTextFrame(container, html, options) {
         }
       } }, react(),
     ],
-    server: { host: '127.0.0.1', port: 0, watch: null },
+    // helpers/vite-fixture.mjs unconditionally overrides host, port,
+    // strictPort, hmr, ws and watch, so passing them here would be dead,
+    // misleading config (one-shot smoke page: watching is never used).
   });
   await server.listen();
   browser = await puppeteer.launch({ executablePath: chrome, headless: true, args: ['--no-sandbox', '--disable-gpu'] });
