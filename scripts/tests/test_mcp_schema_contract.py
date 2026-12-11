@@ -190,7 +190,11 @@ SMOKE = ROOT / "scripts" / "mcp-server-contract-smoke.py"
 # CHANGELOG and docs/ENVIRONMENTS.md — no MCP/MFJS face moves, so the
 # mirror constants below keep their shipped-face pins unchanged and only
 # this gitlink pin re-blesses.
-_PINNED_CODEWHALE_GITLINK = "d94bfc07e6c94bfad6b4c6e4d95d63e5837eea93"
+# 2026-12-11d: e52ed3c403 adds the batch's review-fix round (two review
+# P2s): the rss probe budget, the carried-empty plain-SERP refetch and the
+# caller-domain batch/retry gates touch only tools/web_search.rs — no
+# MCP/MFJS face moves; only this gitlink pin re-blesses.
+_PINNED_CODEWHALE_GITLINK = "e52ed3c4039888266a05afd348ab68405dd38a2e"
 PPTX_SERVER = ROOT / "pinvou3-app" / "resources" / "mcp-servers" / "pptx" / "server.py"
 
 

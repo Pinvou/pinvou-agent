@@ -31,10 +31,10 @@ EXPECTED_UPSTREAM="dcd4c200f72f0c1ffd60d8e7f6850313db879fc5"
 # verified-owner check before applying the protected ACL) merged, plus the
 # 2026-12 fork-carried Bing search hardening batch
 # (rss-first dual channel, ensearch relevance retry, challenge short-circuit,
-# deadline-anchored retry cut, round-4 disclosure follow-up) reviewed on
-# CodeWhale#192.
-EXPECTED_HEAD="d94bfc07e6c94bfad6b4c6e4d95d63e5837eea93"
-EXPECTED_COMMITS=159
+# deadline-anchored retry cut, round-4 disclosure follow-up, domain-gated
+# batch acceptance/replacement and probe budget) reviewed on CodeWhale#192.
+EXPECTED_HEAD="e52ed3c4039888266a05afd348ab68405dd38a2e"
+EXPECTED_COMMITS=160
 # Published maintenance base of this integration.
 MAINTENANCE_BASE="11cba403dc6bd6ca5c4dca55042785b03449ac8e"
 # The immutable r1 closure must remain an ancestor of the registered head.
