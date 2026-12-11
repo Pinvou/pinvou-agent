@@ -158,6 +158,16 @@ test('a replaced owned directory path is still refused', () => {
   const directory = ownedDirectory('replaced');
   fs.rmSync(directory.path, { recursive: true, force: true });
   fs.mkdirSync(directory.path);
+  // dev/ino alone cannot carry this leg on ext4 (the freed inode is reused by
+  // the immediately recreated directory); the creation-time sentinel file is
+  // what detects the replacement on every filesystem.
+  assert.throws(() => directory.remove(), /owned fixture directory identity changed/u);
+  fs.rmSync(directory.path, { recursive: true, force: true });
+});
+
+test('a tampered sentinel content is refused even when the inode matches', () => {
+  const directory = ownedDirectory('tampered');
+  fs.writeFileSync(path.join(directory.path, '.pinvou-owned-sentinel'), 'not-the-creation-token');
   assert.throws(() => directory.remove(), /owned fixture directory identity changed/u);
   fs.rmSync(directory.path, { recursive: true, force: true });
 });
