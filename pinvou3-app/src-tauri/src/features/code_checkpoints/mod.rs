@@ -41,6 +41,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
+use std::sync::atomic::AtomicU64;
 use serde::{Deserialize, Serialize};
 
 mod platform;
@@ -648,15 +649,24 @@ struct CheckpointSpill {
     path: PathBuf,
 }
 
+/// Spill 名称的进程内序列号：同刻纳秒 + 同 pid 的两次创建不再同名
+/// （create+truncate 语义下同名即互相截断，见 [`CheckpointSpill::create`]）。
+static SPILL_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
 impl CheckpointSpill {
     fn create(repo: &Path) -> Result<Self> {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
+        // round-12 审：纳秒时钟在并发创建时可能同刻（虚拟机/时钟回拨），
+        // 而 create_secret_file 是 create+truncate 非 O_EXCL——碰撞即互相
+        // 截断。进程内序列号补足唯一性（与 platform 的
+        // private_atomic_temp_name 同一理由同一形状）。
+        let sequence = SPILL_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let spill_dir = repo.parent().unwrap_or(repo).to_path_buf();
         let path = spill_dir.join(format!(
-            ".checkpoint-spill-{}-{nanos}.tmp",
+            ".checkpoint-spill-{}-{nanos}-{sequence}.tmp",
             std::process::id()
         ));
         let spill = CheckpointSpill { path };
@@ -914,8 +924,9 @@ fn purge_secret_patterns_from_index(repo: &Path, work_tree: &Path) -> Result<()>
 /// round-11 审：stale keep 目录（`restore-keeps/<undo.id>/`，崩溃滞留的
 /// 敏感明文副本）不再无条件删除——崩溃可能落在 clean -fd 之后、放回之前，
 /// 此刻副本是敏感文件的**仅存数据**（敏感文件从不进快照）。同一过期规则
-/// 先做安全对账（[`reconcile_keep_dir`]：目的地缺失的副本放回、仍在的
-/// 丢弃），全部成功才删目录；任一放回失败则把整个目录改名进 preserved
+/// 先做安全对账（[`reconcile_keep_dir`]：目的地缺失的副本放回；仍在的逐
+/// 字节比对，相同才丢弃——round-12 审收窄 existence-only 启发），全部
+/// 成功才删目录；任一放回/比对失败则把整个目录改名进 preserved
 /// 区（[`RESTORE_KEEP_PRESERVED_DIR`]），等用户按错误回执手工取回——
 /// reaper 从此没有 destroying-only-copies 的路径。
 fn reap_stale_checkpoint_spills(ledger_root: &Path, execution_root: &Path) {
@@ -967,9 +978,12 @@ fn reap_stale_checkpoint_spills(ledger_root: &Path, execution_root: &Path) {
 }
 
 /// 对崩溃滞留的 keep 目录做安全对账：目录里的暂存副本按相对路径镜像
-/// 工作区位置——目的地缺失（clean 已跑、原件已不在）的副本放回工作区，
-/// 目的地仍在（clean 未跑、原件活着且更新）的副本直接丢弃。全部处理
-/// 成功返回 true（调用方可安全删除目录）；任一放回失败返回 false，
+/// 工作区位置。round-12 审收窄 round-11 的 existence-only 启发——目的地
+/// 缺失（clean 已跑、原件已不在）的副本放回工作区；目的地仍在时逐字节
+/// 比对：相同 = 可证明的冗余副本，丢弃；不同 = 原件位置被重建/改写，
+/// 副本可能是仅存的 pre-crash 明文，绝不可静默销毁，整目录送 preserved
+/// 区供人工取回；目的地是 symlink（含悬空）一律拒绝对账写入。全部处理
+/// 成功返回 true（调用方可安全删除目录）；任一放回/比对失败返回 false，
 /// 调用方必须把目录改名进 preserved 区——当场删除等于静默销毁仅存数据。
 /// 对账拿不到 [`StagedSecret`] 的源模式位，放回的副本按暂存口径 0600
 /// 原样落位（偏严不偏宽，round-11 审）。
@@ -980,9 +994,36 @@ fn reconcile_keep_dir(execution_root: &Path, keep_dir: &Path) -> bool {
     for relative in &relatives {
         let copy = keep_dir.join(relative);
         let destination = execution_root.join(relative);
-        if destination.exists() {
-            let _ = fs::remove_file(&copy);
-            continue;
+        // round-12 审：destination 只用 symlink_metadata 分类——`exists()`
+        // 会跟随链接，悬空 symlink 会被误判「目的地缺失」而把明文穿链写到
+        // 任意目标（暂存侧在 round-10 就跳过 symlink，写回侧必须同口径）。
+        match destination.symlink_metadata() {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                // 写回拒绝穿链：明文不得落在工作区外的任意路径。目录整体
+                // 进 preserved 区供人工比对。
+                reconciled = false;
+                continue;
+            }
+            Ok(_) => {
+                // 目的地仍在：逐字节比对收窄 round-11 的 existence-only 启发。
+                // 相同 = 可证明的冗余副本（原件活着、内容未变），丢弃；
+                // 不同 = clean 后原件位置被重建（或原件在崩溃间隙被改写），
+                // 副本可能是仅存的 pre-crash 明文，绝不可静默销毁——整目录
+                // 送 preserved 区供人工取回。代价：这类目录从此无人自动
+                // 清理（preserved 区 reaper 永不触碰），换取「不销毁仅存
+                // 数据」这条更强的承诺；比对失败（读不动）同向处理。
+                match files_equal(&copy, &destination) {
+                    Ok(true) => {
+                        let _ = fs::remove_file(&copy);
+                        continue;
+                    }
+                    Ok(false) | Err(_) => {
+                        reconciled = false;
+                        continue;
+                    }
+                }
+            }
+            Err(_) => {}
         }
         if let Some(parent) = destination.parent() {
             // 工作区目录只建不改权（与放回路径同口径）。
@@ -996,6 +1037,32 @@ fn reconcile_keep_dir(execution_root: &Path, keep_dir: &Path) -> bool {
         }
     }
     reconciled
+}
+
+/// 流式逐字节比较（64 KiB 块，长度先行）：keep 副本与工作区原件都可能
+/// 很大，整读进内存不可取。读失败按「不等」由调用方保守处理。
+fn files_equal(a: &Path, b: &Path) -> std::io::Result<bool> {
+    use std::io::Read as _;
+    let mut left = fs::File::open(a)?;
+    let mut right = fs::File::open(b)?;
+    if left.metadata()?.len() != right.metadata()?.len() {
+        return Ok(false);
+    }
+    let mut buf_a = [0u8; 64 * 1024];
+    let mut buf_b = [0u8; 64 * 1024];
+    loop {
+        let read_a = left.read(&mut buf_a)?;
+        let read_b = right.read(&mut buf_b)?;
+        if read_a != read_b {
+            return Ok(false);
+        }
+        if read_a == 0 {
+            return Ok(true);
+        }
+        if buf_a[..read_a] != buf_b[..read_b] {
+            return Ok(false);
+        }
+    }
 }
 
 /// 先序收集 keep 目录下的全部文件（keep 目录镜像敏感文件的相对路径，
@@ -1022,7 +1089,10 @@ fn collect_keep_files(dir: &Path, keep_dir: &Path, out: &mut Vec<std::path::Path
 fn preserve_keep_dir(keep_dir: &Path, ledger_root: &Path) -> Option<std::path::PathBuf> {
     let name = keep_dir.file_name()?;
     let preserved_root = checkpoints_dir(ledger_root).join(RESTORE_KEEP_PRESERVED_DIR);
-    fs::create_dir_all(&preserved_root).ok()?;
+    // preserved 区与账本其他私有目录同口径 0700（round-12 审：此前裸
+    // create_dir_all，落在 0700 的账本根下虽然被父目录挡住，仍不应偏离
+    // 本模块自己的私有目录约定）。
+    ensure_private_dir(&preserved_root).ok()?;
     let relocated = preserved_root.join(name);
     fs::rename(keep_dir, &relocated).ok()?;
     Some(relocated)
@@ -1798,15 +1868,23 @@ pub fn restore_checkpoint(
         // 原件仍在（clean 未执行），暂存副本是冗余明文：先尝试清理账本里的
         // 副本；清不掉就把目录位置写进错误——绝不让明文副本无披露地滞留
         // （round-9 审：此前的 `?` 直接返回，副本静默滞留到 600s reaper）。
+        // round-12 审：目录位置只在副本真的滞留时披露（round-10/11 的
+        // 「清不掉才写位置」设计意图在此落地——清理成功仍写路径，等于把
+        // 私有树布局无谓地交给 UI 气泡/日志）。checkout-index -f -a 不是
+        // 原子操作（实测会在部分文件已写回后才失败），错误措辞必须如实
+        // 说明「可能已部分写回」并指路撤销恢复，而不是声称「回退已中止」。
         let cleanup = fs::remove_dir_all(&keep_dir);
+        let stranded = cleanup.is_err().then(|| keep_dir.display().to_string());
         bail!(
-            "写回 checkpoint 文件失败（回退已中止；敏感文件副本{}，暂存目录 {}）: {checkout_error:#}{}",
+            "写回 checkpoint 文件失败（回退未完成，工作区可能已部分写回，可用撤销恢复回退前状态；敏感文件副本{}{}）: {checkout_error:#}{}",
             if cleanup.is_ok() {
                 "已清理"
             } else {
                 "清理失败，副本保留"
             },
-            keep_dir.display(),
+            stranded
+                .map(|location| format!("，暂存目录 {location}"))
+                .unwrap_or_default(),
             cleanup
                 .err()
                 .map(|error| format!("；清理错误 {error:#}"))
@@ -1837,15 +1915,22 @@ pub fn restore_checkpoint(
         };
         // round-11 审：放回失败时副本是仅存数据——目录必须改名进 preserved
         // 区（reaper 的 600s 规则不再触碰），回执指向新位置；放回成功才删目录。
+        // round-12 审：目录位置只在副本真的滞留（放回失败且改名失败留原地）
+        // 时披露——放回成功后目录已删除，错误里再写位置等于指向一个不存在
+        // 的目录，也把私有树布局无谓地交给 UI/日志。
         let relocated = if reinstated.is_ok() {
             let _ = fs::remove_dir_all(&keep_dir);
             None
         } else {
             preserve_keep_dir(&keep_dir, ledger_root)
         };
-        let keep_location = relocated.unwrap_or(keep_dir).display().to_string();
+        let stranded_location = (reinstated.is_err())
+            .then(|| relocated.unwrap_or(keep_dir).display().to_string());
         bail!(
-            "清理快照后新建文件失败（checkpoint 写回已完成，新建文件未清理；敏感文件{kept}，暂存目录 {keep_location}）: {clean_error:#}{}",
+            "清理快照后新建文件失败（checkpoint 写回已完成，新建文件未清理；敏感文件{kept}{}）: {clean_error:#}{}",
+            stranded_location
+                .map(|location| format!("，暂存目录 {location}"))
+                .unwrap_or_default(),
             reinstated
                 .err()
                 .map(|error| format!("；放回错误 {error:#}"))
@@ -2380,6 +2465,17 @@ fn reinstate_rescued_secret_files(
             // 错误链（round-11 审，与 M-12 同口径）。
             fs::create_dir_all(parent).context("重建目标目录失败")?;
         }
+        // round-12 审：写回侧防穿链——destination 若是 symlink（含悬空，
+        // `exists()` 会误判缺失），fs::copy 会穿链把明文写进任意目标；
+        // 拒绝后走既有放回失败路径（目录进 preserved 区），明文绝不落到
+        // 工作区外的任意位置。错误不携带路径（round-10 审 M-12）。
+        if destination
+            .symlink_metadata()
+            .map(|meta| meta.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            bail!("放回目标位置被符号链接占用，拒绝穿链写入");
+        }
         // 错误不携带路径：敏感文件的位置不进错误链（round-10 审 M-12）。
         fs::copy(keep_dir.join(&entry.relative), &destination)
             .context("放回被保留的敏感文件失败")?;
@@ -2519,6 +2615,17 @@ pub(crate) fn git_available() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// round-12 审（B-2 回归修复）：回拨 mtime 的测试助手统一走
+    /// filetime——keep **目录**在 Windows 上无法用 std `File::open` 打开
+    /// （CreateFile 需要 FILE_FLAG_BACKUP_SEMANTICS，std 句柄也没有
+    /// FILE_WRITE_ATTRIBUTES 访问位；此前 Unix-only 写法让
+    /// stale_keep_dir_reconcile_failure_is_preserved_not_destroyed 在
+    /// windows-rust-test (regression) 上确定性崩溃）。文件与目录同入口，
+    /// 消灭「测试只在 Linux 跑得动」的写法漂移。
+    fn backdate_mtime(path: &Path, modified: SystemTime) {
+        filetime::set_file_mtime(path, filetime::FileTime::from_system_time(modified)).unwrap();
+    }
 
     /// Round-12 复审 P2:快照路径的暂存之后必须紧跟 purge。工作树
     /// `.gitignore` 的否定规则(`!.env`)按 gitignore(5) 优先级压过
@@ -2868,10 +2975,7 @@ mod tests {
         fs::write(&lock, b"left by a killed git").unwrap();
         // 锁龄回拨到两个预算之外，跨过「确证陈旧」阈值。
         let stale = std::time::SystemTime::now() - 2 * GIT_COMMAND_TIMEOUT;
-        let file = fs::File::options().write(true).open(&lock).unwrap();
-        file.set_times(std::fs::FileTimes::new().set_modified(stale))
-            .unwrap();
-        drop(file);
+        backdate_mtime(&lock, stale);
 
         git_ref(&repo, &["update-ref", "-d", &ref_name]).expect("陈旧 ref 锁应被清扫并重试成功");
         assert!(!lock.exists(), "陈旧 ref 锁应被清扫");
@@ -3820,10 +3924,7 @@ mod tests {
         fs::create_dir_all(&keep).unwrap();
         fs::write(keep.join(".env"), b"TOKEN=staged\n").unwrap();
         let old = SystemTime::now() - Duration::from_secs(3600);
-        fs::File::open(&keep)
-            .unwrap()
-            .set_times(std::fs::FileTimes::new().set_modified(old))
-            .unwrap();
+        backdate_mtime(&keep, old);
         let _ = fs::remove_file(exec.path().join(".env"));
         // 任一快照操作触发 ensure_repo → reaper 过期对账。
         exec.write("ok.txt", "v2\n");
@@ -3843,15 +3944,16 @@ mod tests {
         assert!(!keep.exists(), "对账成功后 keep 目录必须删除");
     }
 
-    /// 对账的另一半：clean 未跑（原件活着且更新）时，滞留副本必须被丢弃
-    /// ——绝不能用陈旧副本覆盖用户在崩溃间隙写下的新内容。
+    /// round-12 审：clean 未跑但原件在崩溃间隙被改写（副本与目的地内容
+    /// 不同）时，滞留副本可能是仅存的 pre-crash 明文——绝不可静默销毁，
+    /// 整目录送 preserved 区；工作区原件不受任何影响。
     #[test]
-    fn stale_keep_dir_with_live_original_discards_stale_copy() {
+    fn stale_keep_dir_with_rebuilt_destination_preserves_the_copy() {
         if !git_available() {
             return;
         }
-        let ledger = TestDir::new("keep-discard-ledger");
-        let exec = TestDir::new("keep-discard-exec");
+        let ledger = TestDir::new("keep-preserve-ledger");
+        let exec = TestDir::new("keep-preserve-exec");
         exec.write("ok.txt", "v1\n");
         create_checkpoint(
             ledger.path(),
@@ -3867,10 +3969,7 @@ mod tests {
         fs::create_dir_all(&keep).unwrap();
         fs::write(keep.join(".env"), b"TOKEN=stale\n").unwrap();
         let old = SystemTime::now() - Duration::from_secs(3600);
-        fs::File::open(&keep)
-            .unwrap()
-            .set_times(std::fs::FileTimes::new().set_modified(old))
-            .unwrap();
+        backdate_mtime(&keep, old);
         // 原件活着（clean 未跑），且在崩溃间隙被用户更新。
         exec.write(".env", "TOKEN=live\n");
         exec.write("ok.txt", "v2\n");
@@ -3887,7 +3986,142 @@ mod tests {
             Some("TOKEN=live\n"),
             "对账绝不能用陈旧副本覆盖活着的原件"
         );
-        assert!(!keep.exists(), "副本丢弃后 keep 目录必须删除");
+        assert!(
+            !keep.exists(),
+            "差异副本必须整体改名进 preserved 区，原位置必须消失"
+        );
+        let relocated = checkpoints_dir(ledger.path())
+            .join(RESTORE_KEEP_PRESERVED_DIR)
+            .join("crash-undo");
+        assert_eq!(
+            fs::read(relocated.join(".env")).unwrap(),
+            b"TOKEN=stale\n".to_vec(),
+            "差异副本必须原样进入 preserved 区供人工比对"
+        );
+    }
+
+    /// round-12 审：目的地仍在且副本逐字节相同 = 可证明的冗余（原件活着、
+    /// 内容未变），对账丢弃副本并删除 keep 目录——existence-only 启发在
+    /// 「相同」分支上保持 round-11 行为。
+    #[test]
+    fn stale_keep_dir_with_identical_destination_discards_redundant_copy() {
+        if !git_available() {
+            return;
+        }
+        let ledger = TestDir::new("keep-identical-ledger");
+        let exec = TestDir::new("keep-identical-exec");
+        exec.write("ok.txt", "v1\n");
+        create_checkpoint(
+            ledger.path(),
+            exec.path(),
+            Some(1),
+            CheckpointKind::Turn,
+            "t1",
+        )
+        .unwrap();
+        let keep = checkpoints_dir(ledger.path())
+            .join(RESTORE_KEEP_DIR)
+            .join("crash-undo");
+        fs::create_dir_all(&keep).unwrap();
+        fs::write(keep.join(".env"), b"TOKEN=same\n").unwrap();
+        let old = SystemTime::now() - Duration::from_secs(3600);
+        backdate_mtime(&keep, old);
+        // 原件活着，且内容与滞留副本逐字节相同。
+        exec.write(".env", "TOKEN=same\n");
+        exec.write("ok.txt", "v2\n");
+        create_checkpoint(
+            ledger.path(),
+            exec.path(),
+            Some(2),
+            CheckpointKind::Turn,
+            "t2",
+        )
+        .unwrap();
+        assert_eq!(
+            exec.read(".env").as_deref(),
+            Some("TOKEN=same\n"),
+            "原件内容必须保持不变"
+        );
+        assert!(
+            !keep.exists(),
+            "冗余副本（逐字节相同）丢弃后 keep 目录必须删除"
+        );
+        assert!(
+            !checkpoints_dir(ledger.path())
+                .join(RESTORE_KEEP_PRESERVED_DIR)
+                .join("crash-undo")
+                .exists(),
+            "冗余副本不得进入 preserved 区"
+        );
+    }
+
+    /// round-12 审：destination 是 symlink（fs::copy 会穿链写入任意目标）
+    /// 时对账必须拒绝写入——整目录送 preserved 区，链接目标不被创建。
+    #[test]
+    fn stale_keep_dir_symlink_destination_is_preserved_not_written_through() {
+        if !git_available() {
+            return;
+        }
+        let ledger = TestDir::new("keep-symlink-ledger");
+        let exec = TestDir::new("keep-symlink-exec");
+        exec.write("ok.txt", "v1\n");
+        create_checkpoint(
+            ledger.path(),
+            exec.path(),
+            Some(1),
+            CheckpointKind::Turn,
+            "t1",
+        )
+        .unwrap();
+        let keep = checkpoints_dir(ledger.path())
+            .join(RESTORE_KEEP_DIR)
+            .join("crash-undo");
+        fs::create_dir_all(&keep).unwrap();
+        fs::write(keep.join(".env"), b"TOKEN=staged\n").unwrap();
+        let old = SystemTime::now() - Duration::from_secs(3600);
+        backdate_mtime(&keep, old);
+        // 目的地是悬空 symlink：exists() 会误判「缺失」，只有
+        // symlink_metadata 能拦住穿链写入。
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(
+            exec.path().join("escaped-target").join("inside.env"),
+            exec.path().join(".env"),
+        )
+        .unwrap();
+        #[cfg(not(unix))]
+        exec.write(".env", "TOKEN=live\n");
+        exec.write("ok.txt", "v2\n");
+        create_checkpoint(
+            ledger.path(),
+            exec.path(),
+            Some(2),
+            CheckpointKind::Turn,
+            "t2",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            assert!(
+                !exec.path().join("escaped-target").join("inside.env").exists(),
+                "明文不得穿链写入 symlink 目标"
+            );
+            assert!(
+                !exec.path().join(".env").exists(),
+                "悬空 symlink 必须原样保留"
+            );
+        }
+        assert!(
+            !keep.exists(),
+            "symlink 目的地必须触发整目录保护性改名"
+        );
+        assert!(
+            checkpoints_dir(ledger.path())
+                .join(RESTORE_KEEP_PRESERVED_DIR)
+                .join("crash-undo")
+                .join(".env")
+                .exists(),
+            "滞留副本必须进入 preserved 区"
+        );
     }
 
     /// 对账失败（目的地父路径被文件占位，放回无法落位）时目录必须改名进
@@ -3915,10 +4149,7 @@ mod tests {
         fs::create_dir_all(keep.join("subdir")).unwrap();
         fs::write(keep.join("subdir/secrets.key"), b"KEY=staged\n").unwrap();
         let old = SystemTime::now() - Duration::from_secs(3600);
-        fs::File::open(&keep)
-            .unwrap()
-            .set_times(std::fs::FileTimes::new().set_modified(old))
-            .unwrap();
+        backdate_mtime(&keep, old);
         // 目的地父路径被普通文件占位 → create_dir_all 必败 → 对账失败。
         exec.write("subdir", "occupied\n");
         exec.write("ok.txt", "v2\n");
@@ -5329,12 +5560,7 @@ mod tests {
         let fresh = dir.join(".checkpoint-spill-1-200.tmp");
         fs::write(&fresh, b"live git output").unwrap();
         let old = SystemTime::now() - Duration::from_secs(3600);
-        fs::OpenOptions::new()
-            .write(true)
-            .open(&stale)
-            .unwrap()
-            .set_times(std::fs::FileTimes::new().set_modified(old))
-            .unwrap();
+        backdate_mtime(&stale, old);
         create_checkpoint(
             ledger.path(),
             exec.path(),
@@ -5369,12 +5595,7 @@ mod tests {
         let fresh = dir.join(".checkpoint-diff-1-200.tmp");
         fs::write(&fresh, b"live legacy diff").unwrap();
         let old = SystemTime::now() - Duration::from_secs(3600);
-        fs::OpenOptions::new()
-            .write(true)
-            .open(&stale)
-            .unwrap()
-            .set_times(std::fs::FileTimes::new().set_modified(old))
-            .unwrap();
+        backdate_mtime(&stale, old);
         create_checkpoint(
             ledger.path(),
             exec.path(),

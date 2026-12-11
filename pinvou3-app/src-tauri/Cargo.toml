@@ -54,6 +54,13 @@ cc = "1"
 # paused clock (#[tokio::test(start_paused = true)]) instead of sleeping the
 # real 2s REBIND_EVICT_GATE_TIMEOUT.
 tokio = { version = "1.49", features = ["test-util"] }
+# Checkpoint tests backdate modification times on keep DIRECTORIES: std
+# `File::open` cannot open a directory on Windows (CreateFile needs
+# FILE_FLAG_BACKUP_SEMANTICS, and a std handle lacks FILE_WRITE_ATTRIBUTES),
+# while std OpenOptions cannot express that access combination. filetime
+# (already resolved transitively in Cargo.lock) issues the correct raw
+# CreateFileW call on Windows and plain utimensat elsewhere.
+filetime = "0.2"
 
 [dependencies]
 pinvou-knowledge = { path = "../../pinvou-knowledge", default-features = false, features = ["client", "discovery"] }
