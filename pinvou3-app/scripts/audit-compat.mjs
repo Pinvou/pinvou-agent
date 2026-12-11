@@ -457,7 +457,14 @@ function completesAtKeyword(scan, index, keyword) {
   if (next >= scan.length) return keyword === '@import';
   const code = scan.charCodeAt(next);
   if (isSpaceByte(code)) return true;
-  if (keyword === '@layer') return code === BYTE_OPEN_BRACE;
+  if (keyword === '@layer') {
+    // `@layer;` (anonymous statement, no space before the `;`) is valid CSS
+    // per css-cascade-5 and the base scan flagged it — accepting only
+    // whitespace and `{` made it a false negative. A directly-attached `;`
+    // is still a token boundary, while an identifier character extends the
+    // keyword (`@layerx` tokenizes as one unknown at-rule, never @layer).
+    return code === BYTE_OPEN_BRACE || code === BYTE_SEMICOLON;
+  }
   return code === BYTE_DOUBLE_QUOTE || code === BYTE_SINGLE_QUOTE;
 }
 
@@ -472,6 +479,16 @@ function completesAtKeyword(scan, index, keyword) {
 // `@layer` substrings sit right after a `{`/`;` byte. The walk therefore
 // tracks context:
 //   - `(`/`[` always open component context — no at-rule starts inside;
+//
+// Residual conservative divergences on MALFORMED input (lightningcss never
+// emits these shapes; both fire in the base scan too, so they are
+// conservative-direction, not regressions): a bare `{}` component block in a
+// plain declaration value re-opens rule-list position, so a later `@layer`
+// in the same value is flagged; and mismatched closers pop arbitrary frames
+// (`}` popping a component frame), which can resurface a `@layer` an
+// unclosed `(` should have swallowed. The documented residual
+// false-negative direction (an unclosed `(`/`[` swallowing the rest) is the
+// opposite side of the same malformed-input class.
 //   - a `{` opens a rule body at the stylesheet top level, inside a rule
 //     body with no declaration open, or after a non-custom `ident:` (CSS
 //     nesting re-opens a rule there, so nested real layers stay detected);

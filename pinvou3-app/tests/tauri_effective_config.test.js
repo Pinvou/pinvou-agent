@@ -899,10 +899,17 @@ assert.throws(() => configSpecs(["--config"]), /缺少配置值/u,
   "a dangling --config must refuse");
 assert.throws(() => configSpecs(["-c"]), /缺少配置值/u,
   "a dangling -c must refuse");
-assert.throws(() => windowsBundleTargets(["--bundles"]), /缺少 bundle 类型/u,
-  "a dangling --bundles must refuse");
-assert.throws(() => windowsBundleTargets(["-b"]), /缺少 bundle 类型/u,
-  "a dangling -b must refuse");
+// A dangling --bundles/-b at end-of-argv supplies ZERO values upstream
+// ([<BUNDLES>...] is a multi-value option; probed round-7: the CLI proceeds
+// with the default targets and never prints "a value is required"), so the
+// scanner must resolve the default list instead of refusing a legal
+// invocation. An explicit empty-string token stays refused.
+assert.deepEqual(windowsBundleTargets(["--bundles"]), ["msi", "nsis"],
+  "a dangling --bundles is a zero-value request upstream: default targets");
+assert.deepEqual(windowsBundleTargets(["-b"]), ["msi", "nsis"],
+  "a dangling -b is a zero-value request upstream: default targets");
+assert.throws(() => windowsBundleTargets(["--bundles", ""]), /缺少 bundle 类型/u,
+  "an explicit empty-string bundle token stays unrepresentable");
 // Repeated flags accumulate across spelling pairs instead of shadowing:
 assert.deepEqual(
   windowsBundleTargets(["--bundles", "nsis", "--bundles", "msi"]),
