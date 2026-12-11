@@ -72,6 +72,15 @@ export const OWNED_DIRECTORY_REMOVAL = Object.freeze({ recursive: true, force: t
 
 export function ownedDirectory(label) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), `pinvou-${label}-`));
+  // dev/ino alone cannot prove identity on Linux: ext4 reuses the freed inode
+  // for an immediately recreated directory, so a replaced path passes the
+  // numeric comparison and the guard would remove a directory it does not
+  // own. A creation-time sentinel file pins content the replacement cannot
+  // inherit; the numeric check stays as a second layer (cheap, and catches
+  // cross-device swaps the sentinel would also see).
+  const token = randomUUID();
+  const sentinelPath = path.join(root, '.pinvou-owned-sentinel');
+  fs.writeFileSync(sentinelPath, token);
   const identity = fs.lstatSync(root, { bigint: true });
   return {
     path: root,
@@ -82,6 +91,17 @@ export function ownedDirectory(label) {
       const current = fs.lstatSync(root, { bigint: true, throwIfNoEntry: false });
       if (current === undefined) return;
       if (!current.isDirectory() || current.isSymbolicLink() || current.dev !== identity.dev || current.ino !== identity.ino) {
+        throw new Error('owned fixture directory identity changed');
+      }
+      let sentinelToken;
+      try {
+        sentinelToken = fs.readFileSync(sentinelPath, 'utf8');
+      } catch {
+        // Same dev/ino but no sentinel: the directory was replaced (the
+        // inode was reused for a fresh directory on ext4-style filesystems).
+        throw new Error('owned fixture directory identity changed');
+      }
+      if (sentinelToken !== token) {
         throw new Error('owned fixture directory identity changed');
       }
       // force only tolerates an already-gone path; the identity guard above
@@ -115,15 +135,31 @@ async function stop(signal) {
       process.exit(process.exitCode || 0);
     }, 30_000);
   }
+  let closeFailed = false;
   stopping ||= fixtureScope.close().catch(error => {
     console.error(error);
     // A cleanup failure at ordinary completion stays evidence on stderr: the
     // reported results already carry the verdict, and a smoke that tolerates a
     // launch failure must keep its own exit contract.
     if (signal) process.exitCode = process.exitCode || 1;
+    closeFailed = true;
   });
   await stopping;
-  if (!signal) clearTimeout(exitDeadline);
+  if (!signal) {
+    clearTimeout(exitDeadline);
+    if (closeFailed) {
+      // A failed close can leave ref'd handles alive (a wedged child, an
+      // un-destroyed server). beforeExit has already fired and cannot run
+      // again, so re-arm the deadline unref'd: a clean loop still exits
+      // immediately, a leaked handle is force-exited with its receipts
+      // retained instead of hanging the runner past its reported verdict.
+      exitDeadline = setTimeout(() => {
+        console.error('fixture exit cleanup deadline exceeded; unfinished resource receipts retained');
+        process.exit(process.exitCode || 1);
+      }, 30_000);
+      exitDeadline.unref();
+    }
+  }
   if (signal) {
     clearTimeout(signalDeadline);
     // exitCode alone cannot stop a listener left alive by a failed close.
