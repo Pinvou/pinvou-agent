@@ -13,6 +13,13 @@ export async function launchBrowser(launchNative, options = {}, { scope = fixtur
   // A rejected launch may already have spawned a child without returning its
   // handle; only the outer process supervisor can retire that child scope.
   let handleObtained = false;
+  // A launch that resolved but returned no process handle cannot be stopped
+  // through the confirmed-child path. Best-effort the library's own close():
+  // if it succeeds nothing is left running and the profile is retired; if it
+  // fails a browser may still be alive, and deleting its userDataDir under a
+  // running Chrome is worse than leaking it — retain the directory (warned)
+  // for the outer process supervisor or the OS temp sweep.
+  let childHandleMissing = false;
   try { release = scope.register({
     kind: 'browser',
     close: async () => {
@@ -20,7 +27,13 @@ export async function launchBrowser(launchNative, options = {}, { scope = fixtur
       await stop();
     },
     verify: async () => !handleObtained || !browser?.connected,
-    remove: () => directory?.remove(),
+    remove: () => {
+      if (childHandleMissing) {
+        console.warn('Browser fixture could not close a handle-less browser; retaining the profile directory for the outer supervisor to retire');
+        return;
+      }
+      return directory?.remove();
+    },
   }); } catch (primary) {
     try { directory?.remove(); } catch (cleanup) {
       throw new AggregateError([primary, cleanup], 'Browser fixture registration and directory retirement failed', { cause: cleanup });
@@ -31,7 +44,16 @@ export async function launchBrowser(launchNative, options = {}, { scope = fixtur
     browser = await launchNative({ ...options, ...(directory ? { userDataDir: directory.path } : {}) });
     const nativeClose = browser.close.bind(browser);
     const child = browser.process();
-    if (!child) throw new Error('fixture browser process handle is unavailable');
+    if (!child) {
+      childHandleMissing = true;
+      try {
+        await browser.close();
+        childHandleMissing = false;
+      } catch (closeError) {
+        console.error('Browser fixture could not close a handle-less browser; retaining its profile directory', closeError);
+      }
+      throw new Error('fixture browser process handle is unavailable');
+    }
     // Every owned handle needs an observed close, even after exit.
     // exitCode/nativeClose cannot prove stdio retirement; a missed
     // acknowledgement or unobserved historical close fails closed.
