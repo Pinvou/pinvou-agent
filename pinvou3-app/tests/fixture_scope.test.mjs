@@ -7,6 +7,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import {
   DEFAULT_CLOSE_TIMEOUT_MS,
   FixtureScope,
+  fixtureScope,
   MAX_CLOSE_TIMEOUT_MS,
   OWNED_DIRECTORY_REMOVAL,
   ownedDirectory,
@@ -393,4 +394,44 @@ test('durable receipts contain the lifecycle state without callbacks or environm
     assert.equal(receipt.state, 'released');
     assert.deepEqual(Object.keys(receipt).sort(((a, b) => (a < b ? -1 : a > b ? 1 : 0))), ['id', 'kind', 'pid', 'schema', 'state']);
   } finally { fs.rmSync(directory, { recursive: true }); }
+});
+
+test('the ambient CI ledger receives receipts from the shared scope', { skip: process.env.PINVOU_CI_RESOURCE_LEDGER ? false : 'PINVOU_CI_RESOURCE_LEDGER is only configured in CI' }, async () => {
+  // The CI job asserts its ledger is non-empty after the suite; this leg pins
+  // the other half of that contract: when the variable is configured, the
+  // shared singleton must actually file durable receipts into it, so a silent
+  // recording regression fails CI instead of returning the subsystem to its
+  // dormant state. Locally the variable is unset and the leg skips rather
+  // than inventing a ledger to write into.
+  const ledger = process.env.PINVOU_CI_RESOURCE_LEDGER;
+  const id = `ambient-${process.pid}`;
+  const receipt = path.join(ledger, `${id}.json`);
+  const release = fixtureScope.register({ kind: 'probe', id, close() {} });
+  try {
+    assert.equal(JSON.parse(fs.readFileSync(receipt, 'utf8')).state, 'registered');
+  } finally {
+    await release();
+  }
+  assert.equal(JSON.parse(fs.readFileSync(receipt, 'utf8')).state, 'released');
+});
+
+test('a vanishing ledger turns a receipt-recording failure into an AggregateError', async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'pinvou-ledger-vanish-'));
+  try {
+    const scope = new FixtureScope({ ledger: directory });
+    const release = scope.register({ kind: 'probe', id: 'vanish', close() {} });
+    fs.rmSync(directory, { recursive: true, force: true });
+    // Both the verdict report and the receipt write now fail with ENOENT; the
+    // close failure must survive as an AggregateError carrying both, not as a
+    // bare crash, a swallowed receipt failure, or a memoised success.
+    await assert.rejects(release(), error => {
+      assert.equal(error.name, 'AggregateError');
+      assert.match(error.message, /fixture close and receipt recording failed/u);
+      assert.equal(error.errors.length, 2);
+      for (const inner of error.errors) assert.match(inner.message, /ENOENT/u);
+      return true;
+    });
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
 });

@@ -120,6 +120,13 @@ export class FixtureScope {
   }
 }
 
+// Test-only environment contract (set by the CI frontend-test job, see
+// .github/workflows/pr-check.yml): PINVOU_CI_RESOURCE_LEDGER is the directory
+// the shared scope files its durable lifecycle receipts into, and
+// PINVOU_CI_FIXTURE_ROOT redirects ownedDirectory() bases below. Both stay
+// inert when unset, so local runs write nothing; when set, receipt production
+// is pinned by tests (fixture_scope.test.mjs) and by the CI job's non-empty
+// ledger check after the suite.
 export const fixtureScope = new FixtureScope({ ledger: process.env.PINVOU_CI_RESOURCE_LEDGER });
 
 // Shared owned-directory retirement options. Windows file handles (Defender,
