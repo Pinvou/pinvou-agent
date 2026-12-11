@@ -21,7 +21,7 @@ const readApp = (...parts) => fs.readFileSync(path.join(appRoot, ...parts), "utf
 // gutted statement satisfies a bare assert.match. Anchors are still resolved
 // against the raw text; only the matched code is comment-free, and line counts
 // are preserved so `^`/`$` anchors stay line-accurate.
-const blankCommentBody = (match) => match.replace(/[^\r\n]/gu, "");
+const blankCommentBody = (match) => match.replace(/[^\r\n]/gu, " ");
 // A `#` inside a quoted string is data, not a comment: walk the line tracking
 // quote state (PowerShell doubles ''/"" and escapes with a backtick) and cut at
 // the first unquoted `#`.
@@ -37,7 +37,11 @@ const stripPowerShellLineComment = (line) => {
     } else if (character === "'" || character === '"') {
       quote = character;
     } else if (character === "#") {
-      return line.slice(0, index);
+      // Pad the removed tail so offsets stay identical to the raw text: the
+      // guards below match slices of the pre-stripped file at raw offsets,
+      // which is what lets a block comment opened OUTSIDE a slice still blank
+      // the guard inside it.
+      return line.slice(0, index).padEnd(line.length, " ");
     }
   }
   return line;
@@ -61,7 +65,7 @@ const stripCSharpLineComment = (line) => {
     } else if (character === '"' || character === "'") {
       quote = character;
     } else if (character === "/" && line[index + 1] === "/") {
-      return line.slice(0, index);
+      return line.slice(0, index).padEnd(line.length, " ");
     }
   }
   return line;
@@ -103,6 +107,11 @@ const runtimeScript = readApp(
   "scripts",
   "resolve-runtime.ps1",
 );
+// Pre-stripped copies: offsets are identical to the raw text (blanking pads,
+// never removes), so the guards below match slices of the stripped file at
+// their raw anchors — a block comment opened anywhere before the slice still
+// blanks the guard inside it and the resolve guards fire loud red.
+const runtimeScriptStripped = stripPowerShellComments(runtimeScript);
 const pythonDependencyRuntimeTest = readApp(
   "tests",
   "windows_python_dependency_contract.ps1",
@@ -148,14 +157,17 @@ const releaseAssetsScript = readApp(
   "scripts",
   "release-assets.ps1",
 );
-const runtimeReleaseBody = readApp(
+const releaseAssetsStripped = stripPowerShellComments(releaseAssetsScript);
+// Stripped so a block comment cannot disable the expectedBytes guard while
+// the text pins keep matching it; anchors elsewhere stay raw.
+const runtimeReleaseBody = stripCSharpComments(readApp(
   "src-tauri",
   "packaging",
   "windows",
   "runtime",
   "scripts",
   "RuntimeReleaseBody.cs",
-);
+));
 const installerHook = readApp(
   "src-tauri",
   "packaging",
@@ -298,7 +310,10 @@ assert.ok(
   verifiedManifestStart !== -1 && verifiedManifestEnd > verifiedManifestStart,
   "the Get-VerifiedManifest body anchors must resolve (an unresolved end anchor would silently widen the slice to the file tail and pass on unrelated copies)",
 );
-const verifiedManifestBody = runtimeScript.slice(verifiedManifestStart, verifiedManifestEnd);
+const verifiedManifestBody = runtimeScriptStripped.slice(
+  verifiedManifestStart,
+  verifiedManifestEnd,
+);
 assert.match(
   verifiedManifestBody,
   /if \(\(Get-Sha256 -Path \$sourcePath\) -ne \[string\]\$entry\.sha256\) \{/u,
@@ -310,7 +325,10 @@ assert.ok(
   cachedVerifiedStart !== -1 && cachedVerifiedEnd > cachedVerifiedStart,
   "the Get-CachedVerifiedManifest body anchors must resolve (an unresolved end anchor would silently widen the slice to the file tail and pass on unrelated copies)",
 );
-const cachedVerifiedBody = runtimeScript.slice(cachedVerifiedStart, cachedVerifiedEnd);
+const cachedVerifiedBody = runtimeScriptStripped.slice(
+  cachedVerifiedStart,
+  cachedVerifiedEnd,
+);
 assert.match(
   cachedVerifiedBody,
   /if \(\$VerifyContent -and \(Get-Sha256 -Path \$sourcePath\) -ne \[string\]\$entry\.sha256\) \{\s*return \$null/u,
@@ -437,7 +455,7 @@ const transportSchemaGate = stripPowerShellComments(
 );
 assert.match(
   transportSchemaGate,
-  /if \(\[int\]\$manifest\.schemaVersion -ne 2 -or \[string\]\$manifest\.target -cne 'windows-x86_64' -or @\(\$manifest\.files\)\.Count -eq 0\) \{\s*throw 'Unsupported runtime Release manifest\.'/u,
+  /if \(\[int\]\$manifest\.schemaVersion -ne 2\s*-or\s*\[string\]\$manifest\.target -cne 'windows-x86_64'\s*-or\s*@\(\$manifest\.files\)\.Count -eq 0\) \{\s*throw 'Unsupported runtime Release manifest\.'/u,
   "the transport's schema gate must reach its throw through the full condition (a tolerant or short-circuited form leaves the sync reading a manifest schema it does not understand)",
 );
 assert.doesNotMatch(
@@ -915,7 +933,10 @@ assert.ok(
     manifestGateEnd > manifestGateThrow,
   "the manifest-vs-lock hash gate anchors must resolve (a vacuous slice would pass on unrelated copies)",
 );
-const manifestGateBody = releaseAssetsScript.slice(manifestGateIf, manifestGateEnd);
+const manifestGateBody = releaseAssetsStripped.slice(
+  manifestGateIf,
+  manifestGateEnd,
+);
 assert.match(
   manifestGateBody,
   /if \(-not \(Test-Path -LiteralPath \$manifestPath -PathType Leaf\) -or\s*\(Get-FileHash -LiteralPath \$manifestPath -Algorithm SHA256\)\.Hash\.ToLowerInvariant\(\) -cne \[string\]\$Lock\.manifest\.sha256\) \{\s*throw 'Runtime manifest SHA256 differs from the parent lock; no assets were downloaded\.'/u,
@@ -954,12 +975,15 @@ assert.ok(
   "the Sync-RuntimeReleaseAssets body anchors must resolve (an unresolved end anchor would silently widen the slice to the file tail)",
 );
 const syncBody = releaseAssetsScript.slice(syncStart, syncEnd);
+// Code anchors, not the comment above the loop: a comment reword or removal
+// must not false-red the ordering pins. The first `foreach ($entry in
+// $entries)` in the file is the validation loop (the download loop comes
+// after `$tag`); if a future edit moves that header, validationBody's own
+// body pins fail loudly instead of silently re-slicing.
 const entryValidationLoop = releaseAssetsScript.indexOf(
-  "# Validate the entire file set before any network request",
+  "foreach ($entry in $entries) {",
 );
-const loopInSyncBody = syncBody.indexOf(
-  "# Validate the entire file set before any network request",
-);
+const loopInSyncBody = syncBody.indexOf("foreach ($entry in $entries) {");
 const downloadInSyncBody = syncBody.indexOf("& $Download ");
 // Inline gate: the call site is the if-statement itself. Extracted gate: the
 // call site is the invocation of the function that owns it.
@@ -973,11 +997,12 @@ assert.ok(
     downloadInSyncBody > loopInSyncBody,
   "the manifest-vs-lock hash gate must be reached inside Sync-RuntimeReleaseAssets ahead of the entry-validation loop and every download request (a call relocated behind the loop must flip red)",
 );
-assert.match(
-  releaseAssetsScript,
-  /Validate the entire file set before any network request or payload mutation/u,
-  "every manifest entry must be validated before the download loop starts",
-);
+// (The former comment-text pin — "# Validate the entire file set …" plus a
+// two-space indent before the foreach — pinned a production comment, so a
+// comment cleanup false-red it while a placeholder collection survived. The
+// adjacency pin below carries the substance: the loop header iterating the
+// full locked entry set is immediately followed by the payload-identity
+// validation, and the ordering pin above keeps it ahead of every download.)
 assert.match(
   releaseAssetsScript,
   /Pinned runtime Release asset size\/SHA256 mismatch/u,
@@ -1087,9 +1112,9 @@ assert.match(
   "NO_PROXY entries that cannot be parsed must be reported instead of being silently proxied",
 );
 assert.match(
-  releaseAssetsScript,
-  /# Validate the entire file set before any network request or payload mutation\.\r?\n {2}foreach \(\$entry in \$entries\) \{/u,
-  "the pre-download validation loop must iterate the full locked entry set, not a placeholder collection",
+  releaseAssetsStripped,
+  /foreach \(\$entry in \$entries\) \{\s*if \(\[string\]\$entry\.path -cnotmatch '\^payload\/'/u,
+  "the pre-download validation loop must iterate the full locked entry set with the payload-identity check as its first body statement (a placeholder collection or a detached validation must flip red; the stripped source keeps a reworded comment from false-reding the adjacency)",
 );
 // The loop header alone does not pin the validations: require the body
 // between the header and the download loop to keep the load-bearing checks.
@@ -1378,7 +1403,10 @@ assert.ok(
 // Scope the slice to the if-block itself, through its closing brace. Slicing to
 // the line after $repository instead lets the slice absorb whatever gate follows
 // the assignment, so the pins below stop being attributable to this gate.
-const bindingGate = releaseAssetsScript.slice(bindingGateIf, bindingGateClose + 4);
+const bindingGate = releaseAssetsStripped.slice(
+  bindingGateIf,
+  bindingGateClose + 4,
+);
 assert.match(
   bindingGate,
   /if \(\$Commit -cnotmatch '\^\[a-f0-9\]\{40\}\$' -or \[string\]\$Lock\.source\.commit -cne \$Commit -or\s*\[string\]\$Lock\.source\.url -cnotmatch '\^https:\/\/github\\\.com\/\(\[A-Za-z0-9_\.-\]\+\/\[A-Za-z0-9_\.-\]\+\)\\\.git\$'\) \{\s*throw 'Runtime Release must be bound to the locked GitHub repository and gitlink\.'/u,
@@ -1402,7 +1430,7 @@ assert.ok(
   "the download repository must derive from the locked URL's captured owner/name, and must land after the gate's closing brace (a slice that starts exactly at the assignment would make the immediate-successor pin below pass vacuously)",
 );
 assert.match(
-  releaseAssetsScript
+  releaseAssetsStripped
     .slice(bindingGateClose + 4, repositoryAssign)
     .split("\n")
     .filter((line) => !line.trimStart().startsWith("#"))
