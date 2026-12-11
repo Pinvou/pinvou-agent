@@ -2372,24 +2372,24 @@
     if (requestedIndex < 0) return null;
     const anchors = [];
     const bare = stripMark(requested);
-    if (bare === requested) {
-      // <block><mark><body> shape: the send path re-prepends the canonical
-      // mention block onto pinvouPayloadText ahead of the marked body, so
-      // the mark cannot be stripped off the whole requested text — read it
-      // from the remainder after the block instead (same skip the
-      // block-aware fallback below applies to the payload). The anchor body
-      // is the post-block trimmed text, not the whole queued text. The
-      // envelope stays block-aware — the rebuild swaps the block and the
-      // body separately, so a plain before/after pair would re-embed the
-      // stale block ahead of the new one — and carries the payload segment
-      // ahead of the block (scheduled-task guide prefix) as `head` so the
-      // rebuild keeps it in place.
-      const splitMention = sessionMentionSplitter();
-      const split = typeof splitMention === "function" ? splitMention(raw) : null;
-      const blockText = split && split.refs.length && split.text
-        ? raw.slice(0, raw.length - split.text.length)
-        : "";
-      if (blockText && requested.startsWith(blockText)) {
+    const splitMention = sessionMentionSplitter();
+    const split = typeof splitMention === "function" ? splitMention(raw) : null;
+    const blockText = split && split.refs.length && split.text
+      ? raw.slice(0, raw.length - split.text.length)
+      : "";
+    const hasBlockPrefix = blockText && requested.startsWith(blockText);
+    if (bare === requested || hasBlockPrefix) {
+      // <block><mark><body> shape: detect the mention block independently of
+      // the strip result because a mid-payload mark is removed too. Read the
+      // anchor from the remainder after the block (same skip the block-aware
+      // fallback below applies to the payload). The anchor body is the
+      // post-block trimmed text, not the whole queued text. The envelope
+      // stays block-aware — the rebuild swaps the block and the body
+      // separately, so a plain before/after pair would re-embed the stale
+      // block ahead of the new one — and carries the payload segment ahead
+      // of the block (scheduled-task guide prefix) as `head` so the rebuild
+      // keeps it in place.
+      if (hasBlockPrefix) {
         const rest = requested.slice(blockText.length);
         const strippedRest = stripMark(rest);
         const innerBody = split.text.trim();
