@@ -12,13 +12,15 @@ import { cardBtnCls } from './card-buttons.mjs';
 
 // copy = { title, body, hint, ok, cancel } (the i18n keys differ per side; the caller maps them).
 /**
+ * Yolo-mode confirmation dialog shared by the ACP/codex sides.
  * @param {object} props
- * @param {'dark'|'light'} props.theme
+ * @param {'dark'|'light'} props.theme Color scheme; `dark` selects the dark surfaces.
  * @param {{ title: string, body: string, hint?: string, ok: string, cancel: string }} props.copy
- * @param {string|null} props.error
- * @param {boolean} props.busy
- * @param {() => void} props.onConfirm
- * @param {() => void} props.onCancel
+ *   Pre-resolved copy; the i18n keys differ per side and the caller maps them.
+ * @param {string|null} props.error Diagnostic line rendered under the body; null hides it.
+ * @param {boolean} props.busy Disables the confirm button and the Escape shortcut while true.
+ * @param {() => void} props.onConfirm Called when the confirm button is activated.
+ * @param {() => void} props.onCancel Called on cancel or on Escape (when not busy).
  */
 export function YoloConfirmCard({ theme, copy, error, busy, onConfirm, onCancel }) {
   const isDark = theme === 'dark';

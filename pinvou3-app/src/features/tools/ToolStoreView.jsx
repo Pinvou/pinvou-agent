@@ -1578,7 +1578,8 @@ const withUiTimeout = (promise, timeoutMs, fallbackResult) => {
             icon: tsSkillIconByName[x.icon] || Package, color: x.color || 'bg-gradient-to-b from-slate-400 to-slate-600',
             installed: mcpId ? (mcpInstalled || skillInstalled) : skillInstalled,
             updateAvailable: !!x.update_available,
-            actions: mcpId && !(!mcpInstalled && skillInstalled) ? actionsOf(mcpBs) : actionsOf(skillBs),          });
+            actions: mcpId && !(!mcpInstalled && skillInstalled) ? actionsOf(mcpBs) : actionsOf(skillBs),
+          });
         });
       const uploadedSkills = skillBackend.filter(x => x.user_uploaded).map(x => ({
         id: 'up-' + x.id, backendId: x.id, title: x.title, subtitle: x.subtitle || storeCopy.uploadedSkill,

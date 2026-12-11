@@ -62,6 +62,13 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+    # webpki-roots is exact-pinned (version + checksum) by
+    # scripts/guard-webpki-roots-exception.py across all three lockfiles;
+    # an automated bump can never pass that guard and would only produce
+    # dead-on-arrival PRs. Re-pin it through the reviewed guard table
+    # instead (2026-12-11 review).
+    ignore:
+      - dependency-name: "webpki-roots"
     groups:
       minor-and-patch:
         update-types:
@@ -74,6 +81,9 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+    # Same webpki-roots guard pin as the engine workspace (shared guard).
+    ignore:
+      - dependency-name: "webpki-roots"
     groups:
       minor-and-patch:
         update-types:
@@ -86,6 +96,9 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+    # Same webpki-roots guard pin as the engine workspace (shared guard).
+    ignore:
+      - dependency-name: "webpki-roots"
     groups:
       minor-and-patch:
         update-types:

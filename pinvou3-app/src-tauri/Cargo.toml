@@ -252,7 +252,8 @@ tempfile = "3"
 age = { version = "0.13", default-features = false, features = ["legacy"] }
 
 # Computer Use capability foundation (features/computer_use): screen capture via
-# xcap (0.9.8, reusing its re-exported image 0.25 for PNG encoding/scaling, no direct
+# xcap (req 0.9.8, lock resolves 0.9.11; reusing its re-exported image 0.25 for PNG
+# encoding/scaling, no direct
 # image dependency anymore), input injection via enigo 0.6 (Result-only,
 # Windows/macOS/X11). Both APIs are fully synchronous with unsafe FFI inside; always
 # construct/use/drop them on computer_use's dedicated worker thread.
@@ -338,9 +339,10 @@ tauri = { version = "2.13", features = ["tray-icon"] }
 # needed to query registration without losing Shell's S_FALSE success.
 tray-icon = { version = "0.27", default-features = false }
 # Win32_Graphics_Gdi: the in-repo monitor capture (computer_use) BitBlts the
-# desktop DC directly — xcap 0.9.8's capture_monitor leaks one GDI bitmap per
+# desktop DC directly — xcap 0.9.8's capture_monitor leaked one GDI bitmap per
 # call (DeleteObject runs while the bitmap is still selected into the memory
-# DC) and its selection is never restored.
+# DC) and its selection is never restored; the direct GDI path predates the
+# locked 0.9.11 and has not been re-evaluated against it.
 windows-sys = { version = "0.61", features = ["Wdk_Storage_FileSystem", "Win32_Foundation", "Win32_Globalization", "Win32_Graphics_Gdi", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Performance", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 webview2-com = "0.39"
 # Native Outlook .msg parsing (ingest_email.rs; same gating the retired
@@ -351,9 +353,10 @@ msg_parser = "0.3.0"
 # windows-core——不必拉入完整 windows crate。windows-core 已由 webview2-com 传递引入,
 # 此处显式声明只为把 app 直接依赖收敛到更轻的 windows-core(windows::core::* 即其 re-export)。
 # 0.62 与 codewhale-tui 的 windows 0.62.2、uiautomation 0.25 及 webview2-com 0.39
-# 收敛 app 直接依赖为单一版本；windows 0.61 系在 Windows target 的来源是主力的
-# enigo 0.6.1（0.6 线暂无更新），sysinfo 0.38 亦带同系 0.61 副本（次要来源），该
-# 拷贝保留到 enigo 发版；不跳 0.100——那会新增第三份拷贝。
+# 收敛 app 直接依赖为单一版本；windows 0.61 系在 Windows target 的唯一来源是
+# enigo 0.6.1（0.6 线暂无更新；sysinfo 0.38 实际要求 windows 0.62，与本直接依赖
+# 同线收敛，并非第二份 0.61 来源——2026-12-11 评审订正），该拷贝保留到 enigo 发版；
+# 不跳 0.100——那会新增第三份拷贝。
 windows-core = "0.62"
 # Computer Use accessibility tree (features/computer_use): Windows UI Automation.
 uiautomation = "0.25"

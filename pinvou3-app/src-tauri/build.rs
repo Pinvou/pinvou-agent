@@ -32,13 +32,16 @@ fn main() {
 
     // Windows test-resource note (2026-12-11, tauri-build 2.8): 2.7 linked the
     // Common Controls manifest resource into binaries only, so this script used
-    // to archive OUT_DIR/resource.lib into a pinvou3_lib_test_resource.lib for a
-    // cfg(test) #[link] in src/lib.rs. tauri-build 2.8 switched to
-    // embed-resource's compile_for_everything (cargo:rustc-link-arg, every
-    // artifact including test harnesses) precisely so test binaries get the
-    // manifest; keeping the archive would put two resource objects on the test
-    // link line and lld-link rejects that ("more than one resource obj file").
-    // The workaround is gone; tauri-build alone supplies the resource.
+    // to re-archive the generated resource for a cfg(test) #[link] in
+    // src/lib.rs. tauri-build 2.8 switched to embed-resource's
+    // compile_for_everything (cargo:rustc-link-arg, every artifact including
+    // test harnesses) precisely so test binaries get the manifest; keeping the
+    // archive would put two resource objects on the test link line and lld-link
+    // rejects that ("more than one resource obj file"). The workaround is gone
+    // (see windows_rust_test_manifest_contract.test.js, which pins its absence);
+    // tauri-build alone supplies the resource. A toolchain downgrade below
+    // tauri-build 2.8 must consciously restore the old archiver and flip that
+    // contract back.
 }
 
 fn fnv1a_64(bytes: &[u8]) -> u64 {
