@@ -11,10 +11,17 @@ import { randomUUID } from 'node:crypto';
 export const DEFAULT_CLOSE_TIMEOUT_MS = 30_000;
 export const MAX_CLOSE_TIMEOUT_MS = 120_000;
 
+// Last-resort hang guard: one unref'd deadline per scope, armed at the first
+// registration and only force-exiting while the scope was never closed. Generous
+// enough for the slowest legitimate suite (real-browser teardown legs run well
+// under a minute); small enough to turn a silent CI hang into a loud failure.
+const REGISTRATION_BACKSTOP_MS = 600_000;
+
 // Test resources only. Download/build caches never belong to this scope.
 export class FixtureScope {
   #resources = [];
   #closing;
+  #backstop;
   register({ kind, id = randomUUID(), close, verify = async () => true, remove = async () => {}, closeTimeoutMs = DEFAULT_CLOSE_TIMEOUT_MS }) {
     if (this.#closing) throw new Error('fixture scope is already closing');
     if (typeof id !== 'string' || typeof kind !== 'string' || !/^[a-zA-Z0-9_-]{1,80}$/.test(id) || !/^[a-z][a-z0-9-]{0,40}$/.test(kind) || typeof close !== 'function'
@@ -37,7 +44,23 @@ export class FixtureScope {
       await remove();
     })();
     const release = async () => { await closeOnly(); await destroy(); };
-    this.#resources.push({ closeOnly, destroy });
+    this.#resources.push({ kind, id, closeOnly, destroy });
+    // The exit/signal deadlines below can only arm once beforeExit fires, and
+    // beforeExit cannot fire while a leaked ref'd handle (an un-destroyed
+    // server, a wedged child) keeps the event loop busy — exactly the failure
+    // shape that turns one red test into a silent, unattributable runner hang.
+    // This backstop is armed unref'd at registration time and only fires when
+    // the process is STILL alive with the scope never closed: a clean run
+    // drains, hits beforeExit, and exits long before it; a hung run degrades
+    // to a loud forced exit carrying the resource receipts instead.
+    this.#backstop ||= setTimeout(() => {
+      if (stopping || !this.#resources.length) return;
+      console.error(`fixture registration backstop exceeded: the process is still alive with the scope never closed (a leaked ref'd handle keeps the event loop busy so beforeExit cannot fire); resource receipts retained:`);
+      for (const resource of this.#resources) console.error(`  - ${resource.kind} ${resource.id}`);
+      console.error('the leaking resource may also sit outside this scope; force-exiting with the reported verdict intact');
+      process.exit(process.exitCode || 1);
+    }, REGISTRATION_BACKSTOP_MS);
+    this.#backstop.unref();
     return release;
   }
   close() {
@@ -72,6 +95,15 @@ export const OWNED_DIRECTORY_REMOVAL = Object.freeze({ recursive: true, force: t
 
 export function ownedDirectory(label) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), `pinvou-${label}-`));
+  // dev/ino alone cannot prove identity on Linux: ext4 reuses the freed inode
+  // for an immediately recreated directory, so a replaced path passes the
+  // numeric comparison and the guard would remove a directory it does not
+  // own. A creation-time sentinel file pins content the replacement cannot
+  // inherit; the numeric check stays as a second layer (cheap, and catches
+  // cross-device swaps the sentinel would also see).
+  const token = randomUUID();
+  const sentinelPath = path.join(root, '.pinvou-owned-sentinel');
+  fs.writeFileSync(sentinelPath, token);
   const identity = fs.lstatSync(root, { bigint: true });
   return {
     path: root,
@@ -82,6 +114,17 @@ export function ownedDirectory(label) {
       const current = fs.lstatSync(root, { bigint: true, throwIfNoEntry: false });
       if (current === undefined) return;
       if (!current.isDirectory() || current.isSymbolicLink() || current.dev !== identity.dev || current.ino !== identity.ino) {
+        throw new Error('owned fixture directory identity changed');
+      }
+      let sentinelToken;
+      try {
+        sentinelToken = fs.readFileSync(sentinelPath, 'utf8');
+      } catch {
+        // Same dev/ino but no sentinel: the directory was replaced (the
+        // inode was reused for a fresh directory on ext4-style filesystems).
+        throw new Error('owned fixture directory identity changed');
+      }
+      if (sentinelToken !== token) {
         throw new Error('owned fixture directory identity changed');
       }
       // force only tolerates an already-gone path; the identity guard above
@@ -115,15 +158,31 @@ async function stop(signal) {
       process.exit(process.exitCode || 0);
     }, 30_000);
   }
+  let closeFailed = false;
   stopping ||= fixtureScope.close().catch(error => {
     console.error(error);
     // A cleanup failure at ordinary completion stays evidence on stderr: the
     // reported results already carry the verdict, and a smoke that tolerates a
     // launch failure must keep its own exit contract.
     if (signal) process.exitCode = process.exitCode || 1;
+    closeFailed = true;
   });
   await stopping;
-  if (!signal) clearTimeout(exitDeadline);
+  if (!signal) {
+    clearTimeout(exitDeadline);
+    if (closeFailed) {
+      // A failed close can leave ref'd handles alive (a wedged child, an
+      // un-destroyed server). beforeExit has already fired and cannot run
+      // again, so re-arm the deadline unref'd: a clean loop still exits
+      // immediately, a leaked handle is force-exited with its receipts
+      // retained instead of hanging the runner past its reported verdict.
+      exitDeadline = setTimeout(() => {
+        console.error('fixture exit cleanup deadline exceeded; unfinished resource receipts retained');
+        process.exit(process.exitCode || 1);
+      }, 30_000);
+      exitDeadline.unref();
+    }
+  }
   if (signal) {
     clearTimeout(signalDeadline);
     // exitCode alone cannot stop a listener left alive by a failed close.
