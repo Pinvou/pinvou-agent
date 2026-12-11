@@ -83,7 +83,12 @@ function ingestFile(text, source, turns) {
     if (!event?.turn_id || !event?.event) continue;
     const key = `${source}\0${event.turn_id}`;
     const turn = turns.get(key) || {};
-    if (event.event === 'user_start') turn.userStart = Number(event.timestamp);
+    if (event.event === 'user_start') {
+      // Strict like the three engine stamps: a corrupt sidecar value
+      // (`true` used to fabricate a 1 ms sample through Number-coercion)
+      // degrades the acquisition pairs to legacy rows instead.
+      turn.userStart = optionalNumber(event.timestamp);
+    }
     if (event.event === 'assistant_done' && event.engine_startup?.engine_acquire) {
       turn.engineReady = optionalNumber(event.engine_startup.engine_ready_timestamp);
       turn.engineTurnStarted = optionalNumber(event.engine_startup.engine_turn_started_timestamp);
