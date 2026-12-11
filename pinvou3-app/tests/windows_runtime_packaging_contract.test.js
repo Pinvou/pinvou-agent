@@ -1545,7 +1545,9 @@ const prValidationJob = prWorkflow.slice(
   windowsPrValidationStart,
   macosPrValidationStart,
 );
-assert.match(prValidationJob, /npm --prefix pinvou3-app run test:windows-runtime/);
+// $-anchored: `test:windows-runtime-manifest` shares the prefix, and an
+// unanchored match cannot tell the two steps apart.
+assert.match(prValidationJob, /npm --prefix pinvou3-app run test:windows-runtime$/m);
 assert.match(
   prValidationJob,
   /npm --prefix pinvou3-app run test:codex-acp-windows-runtime/,
