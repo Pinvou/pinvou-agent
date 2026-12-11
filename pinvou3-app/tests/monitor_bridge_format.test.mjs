@@ -38,7 +38,7 @@ assert.match(
 );
 // 仅钉赋值不够：删掉早退会退回慢响应上的叠轮询（原 bug），删掉 finally 重置
 // 会在首轮之后永久闩死（live dot 冻结，比原 bug 更糟）。两份手抄体单源之前，
-// 三个片段都是契约（评审变异实测：早退/重置删除在仅钉赋值时均保持绿）。
+// 三个片段都是契约（变异实测：早退/重置删除在仅钉赋值时均保持绿）。
 const pollBackendStatusEarlyReturn = /if \(backendStatusPollInFlight\) return;/;
 const pollBackendStatusReset = /finally \{\s*backendStatusPollInFlight = false;/;
 for (const lane of [

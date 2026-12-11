@@ -1,12 +1,12 @@
-// 保存确认计划的行为测试（2026-11-28 评审 P2-③；第二轮补充 flush 返回值）。
+// 保存确认计划的行为测试。
 //
 // 旧实现的保存成功路径无条件 setSaveState('saved') 并按落盘快照重绘编辑区：
 // 写入等待窗口内敲入的新草稿被旧文本从 DOM 里抹掉，继续输入的下一次投影
 // 又会覆盖缓存里的新草稿。planMarkdownSaveConfirmation 把确认时点的处置
 // 抽成纯函数，这里的用例证明：新编辑内容与未保存状态必须原样保留。
-// 第二轮（P2-③）：flush（关闭/切换前的兜底保存）的返回值沿用同一落定
+// flush（关闭/切换前的兜底保存）的返回值沿用同一落定
 // 口径——只有最新草稿（含未投影输入）确实已在磁盘时才能报告成功。
-// 第六轮（评审 P2·保存收尾撤销较新重读）：收尾交付核对
+// 保存收尾撤销较新重读：收尾交付核对
 // settleMarkdownSaveOutcome——写入确认之后启动的重读若已（或即将）更新
 // 编辑器基线与面板，收尾不得回填面板/缓存，落定口径改以活动已保存基线
 // 为参照。
@@ -59,7 +59,7 @@ test('draft advance and unprojected input together still keep the draft and the 
 });
 
 test('flush reports success only when the latest draft settled on disk', () => {
-  // 2026-11-28 评审 P2-③ 第二轮：flush 写入的是发起那一刻的快照，写入等待
+  // flush 写入的是发起那一刻的快照，写入等待
   // 窗口内继续输入时最新草稿并未落盘——旧实现把 saveNow 的写入成功原样当
   // 成 flush 成功，关闭/切换会带着未保存内容继续；卸载后的兜底保存一旦再
   // 失败，用户已离开能呈现失败的编辑器。判定复用保存确认的落定口径：
@@ -95,7 +95,7 @@ test('flush reports success only when the latest draft settled on disk', () => {
 });
 
 test('the cache discard is licensed only for a settled draft on a still-mounted editor', () => {
-  // 2026-11-28 评审 P2-② 第三轮：旧结算口径在草稿落定时必然清缓存，不问
+  // 旧结算口径在草稿落定时必然清缓存，不问
   // 这个编辑器是否还是该路径的活动实例——布局切换重挂后，旧实例的迟到
   // 结算会按路径清掉新实例续写的新稿；新稿保存失败后再次切换即彻底丢失。
   // 清退必须同时满足「草稿已落定」与「编辑器仍挂载」。
@@ -118,7 +118,7 @@ test('the cache discard is licensed only for a settled draft on a still-mounted 
 // test, breaking the {text, baseline} pairing still fails 5, and removing the
 // baseline gate still fails 1.
 
-// ── 评审修正：旧保存收尾会撤销同一 Markdown 较新重读 ──
+// ── 旧保存收尾会撤销同一 Markdown 较新重读 ──
 //
 // 写入确认推进保存版本之后、保存侧元信息返回之前，同文件的外部更新可以
 // 先完成一轮重读：成功采用（编辑器基线与面板已随新磁盘内容更新）或读取
@@ -178,7 +178,7 @@ test('a save superseded by a newer reload must not rebase the cache onto its sta
 test('the superseded settlement must differ from the legacy snapshot-referenced verdict', () => {
   // 变异负控（旧代码红）：把「写入确认后重读已采用」时序里的旧收尾决策
   // 原样内联——草稿以落盘快照为参照、缓存续记与面板回填无条件——证明它
-  // 恰好产出评审点名的三重错误，而新结算逐项纠正。
+  // 恰好产出旧实现的三重错误，而新结算逐项纠正。
   const adopted = { latestDraft: 'disk2', baseline: 'disk2', snapshot: 'draft1' };
   const legacy = (() => {
     // EditableMarkdownPreview.jsx 修复前的收尾（行 244–268 旧口径）。

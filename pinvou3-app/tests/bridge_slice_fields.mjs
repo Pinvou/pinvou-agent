@@ -1,5 +1,5 @@
 // 桌面 STATE_SLICE_FIELDS 解析器——域契约测试的单一真相源。
-// round-6 评审 P2 之前 web 侧契约测试手抄键集（单向锁：桌面加字段漏改 web
+// 此前 web 侧契约测试手抄键集（单向锁：桌面加字段漏改 web
 // 时测试看不见），现在 web/desktop 两侧都从这里的解析结果取期望值。
 // 注册表收敛到 shared/bridge-shared-helpers.js（两 lane 一份），
 // 这里读取同一份常量。
