@@ -88,7 +88,22 @@ jobs:
       - name: Download pinned connector binaries
         # windows runner 默认 pwsh 无法直接执行 .sh,必须显式走 bash。
         shell: bash
-        run: ./scripts/fetch-connectors.sh --platform ${{ matrix.platform }}
+        run: |
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            # Exercise the Windows ZIP fallback even on images with unzip.
+            command() {
+              if [[ "$#" == 2 && "$1" == -v && "$2" == unzip ]]; then
+                return 1
+              fi
+              builtin command "$@"
+            }
+            unzip() {
+              echo "connector verification expects the Windows ZIP fallback" >&2
+              return 127
+            }
+            export -f command unzip
+          fi
+          ./scripts/fetch-connectors.sh --platform ${{ matrix.platform }}
 
       - name: Inspect prepared binaries
         shell: bash
