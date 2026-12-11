@@ -156,12 +156,16 @@ assert.deepEqual(
   fs.rmSync(root, { recursive: true, force: true });
 }
 
-// Hermeticity stub for the linux/darwin/default-architecture fixtures:
-// without it the default stageWindowsRuntime call would exercise the real
-// windows-runtime module on every host. Disclosed side effect (round-5):
-// the stub also drops this file's only implicit pin of
-// stageWindowsRuntime's off-win32 null guard — the windows contracts cover
-// the win32 side; nothing pins that guard directly.
+// Hermeticity stub for the linux/default-architecture fixtures: without it
+// the default stageWindowsRuntime call would exercise the real windows-runtime
+// module on every host. Correction (round-7): the round-5 disclosure claimed
+// the stub drops this file's only implicit pin of stageWindowsRuntime's
+// off-win32 null guard — it does not. prepareTauriArgs calls stageRuntime
+// unconditionally on build/bundle paths, and the darwin build fixture below
+// deliberately carries no stub, so the off-win32 null return is still
+// exercised and pinned here (mutation-proven: breaking the guard turns that
+// fixture red). The stacked corpus's direct pin remains worthwhile since this
+// one is incidental.
 const noRuntime = () => null;
 
 // Windows 工具链与 rustc stack wrapper 的行为契约(隔离 RUSTUP_HOME、账号
@@ -1170,6 +1174,31 @@ devResult.then(
   },
 );
 
+// 非零退出码必须原样穿透 runTauri 的 Promise（round-7 补钉）：此前两个
+// fake child 都只发 exit(0, null)，把解析恒定成 0 的变异整个套件照绿——
+// 而 main() 恰好用这个解析值写 process.exitCode，丢掉子进程退出码会把
+// 失败的构建当成绿色 CI 交付。main() 的接线已在
+// windows_rust_toolchain_contract 里钉过语句；这里钉的是值本身。
+const failingLogs = [];
+const failingChild = new EventEmitter();
+failingChild.pid = 4244;
+const failingResult = runTauri(["build"], {
+  environment: {},
+  spawnChild: () => failingChild,
+  heartbeatIntervalMs: 0,
+  log: (message) => failingLogs.push(message),
+});
+failingChild.emit("exit", 3, null);
+assert.match(failingLogs[1], /phase=build, elapsed=0s, exit=3/);
+// eslint-disable-next-line unicorn/prefer-top-level-await -- CommonJS 脚本直跑（package.json 无 type:module），无法使用顶层 await；then/catch 承担退出码与错误兜底语义
+failingResult.then(
+  (exitCode) => assert.equal(exitCode, 3, "a non-zero child exit must resolve through runTauri unchanged"),
+  (error) => {
+    console.error(error);
+    process.exitCode = 1;
+  },
+);
+
 const linux = composeEffectiveConfig([
   platformConfigPath("linux"),
   linuxStartupOverlay,
@@ -1447,6 +1476,9 @@ if (fs.existsSync(generatedRuntimeConfig)) {
       `staged Windows resource manifest must contain ${requiredPrefix}`,
     );
   }
+} else {
+  console.log("    # skipped: no staged Windows runtime config on this host;"
+    + " the runtime/7zip overlay validation leg needs one to run");
 }
 
 // ---- NSIS validated-staging gate: the skip path must be verified, not trusted ----
@@ -1522,7 +1554,7 @@ assert.equal(
 );
 assert.doesNotThrow(() => assertValidatedNsisStaging({ tauriRoot: NSIS_TAURI_ROOT }));
 
-for (const [label, mutate] of [
+const stagingMutations = [
   ["the staging manifest is missing", () => fs.rmSync(
     path.join(NSIS_TAURI_ROOT, "target", "release", "nsis-stage", "manifest.json"),
   )],
@@ -1544,11 +1576,28 @@ for (const [label, mutate] of [
     config.bundle.targets = ["nsis", "msi"];
     fs.writeFileSync(configPath, JSON.stringify(config));
   }],
+  // The symlink mutation needs filesystem privilege; a host without it
+  // cannot stage the fixture, so the leg skips loudly below (the probe runs
+  // before the loop) instead of running its refusal assertion against the
+  // (valid) unmutated tree and false-failing — the same posture as the
+  // alias fixtures further down.
   ["the staged tree carries a symlink", () => fs.symlinkSync(
     path.join(NSIS_TAURI_ROOT, "target", "release", "nsis-stage", "resources", "runtime", "node", "node.exe"),
     path.join(NSIS_TAURI_ROOT, "target", "release", "nsis-stage", "resources", "runtime", "node", "link.dll"),
-  )],
-]) {
+  ), { needsSymlinkPrivilege: true }],
+];
+// Privilege probe for the symlink mutation leg.
+let symlinkPrivilege = true;
+try {
+  const probePath = path.join(NSIS_STAGING_ROOT, "symlink-privilege-probe");
+  fs.symlinkSync("probe-target", probePath, "file");
+  fs.rmSync(probePath);
+} catch {
+  symlinkPrivilege = false;
+  console.log("    # skipped: symlink privilege unavailable; the staged-symlink mutation leg cannot run");
+}
+for (const [label, mutate, { needsSymlinkPrivilege = false } = {}] of stagingMutations) {
+  if (needsSymlinkPrivilege && !symlinkPrivilege) continue;
   writeNsisStaging();
   mutate();
   assert.throws(
@@ -1694,6 +1743,39 @@ assert.throws(
     );
   } finally {
     Object.defineProperty(process, "platform", savedPlatform);
+  }
+}
+
+// The realpath identity closure (8.3 short-name aliases, trailing dots, and
+// ::$DATA stream spellings) is only as strong as fs.realpathSync.native
+// succeeding on those spellings — a libuv/Node behavior change would
+// silently demote them back to the legacy path (Linux-unobservable, so the
+// probe is win32-gated and skips loudly elsewhere).
+{
+  if (process.platform !== "win32") {
+    console.log("    # skipped: the Win32 realpath normalization probe runs only on win32");
+  } else {
+    const probeDir = fs.mkdtempSync(path.join(os.tmpdir(), "pinvou-realpath-"));
+    try {
+      const canonical = path.join(probeDir, "tauri.nsis-stage.conf.json");
+      fs.writeFileSync(canonical, "{}");
+      const shortName = path.join(probeDir, "TAURIN~1.JSON");
+      const trailingDot = `${canonical}.`;
+      const streamSpelling = `${canonical}:$DATA`;
+      for (const [label, spelling] of [
+        ["the 8.3 short-name alias", shortName],
+        ["the trailing-dot spelling", trailingDot],
+        ["the ::$DATA stream spelling", streamSpelling],
+      ]) {
+        assert.equal(
+          fs.realpathSync.native(spelling).toLowerCase(),
+          fs.realpathSync.native(canonical).toLowerCase(),
+          `${label} must canonicalize to the same file or the realpath identity closure silently reopens`,
+        );
+      }
+    } finally {
+      fs.rmSync(probeDir, { recursive: true, force: true });
+    }
   }
 }
 
