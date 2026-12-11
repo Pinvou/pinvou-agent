@@ -29,20 +29,21 @@ RustSec 在 2026-10-21 修订了 [RUSTSEC-2026-0381](https://github.com/RustSec/
 相关版本更新必须重新核对发布归档、公告修复范围与依赖图，更新守卫及回归；不能只
 扩大允许范围。这里的机器强制面仅为上述两个 `webpki-roots` 包的版本、来源、校验值
 及依赖边；`webpki-root-certs`、`rustls-webpki`、`rustls` 的修复版本由锁文件记录；
-Knowledge 与桌面主锁有 CI 公告扫描，CLI 目前只有下文的本地组合扫描命令，没有独立
-CI deny 步骤。此守卫没有固定所有 TLS 包。主锁之外的测试 harness 锁和 CodeWhale
+三个工作区锁在 CI 均有独立的公告扫描与守卫入口，CLI 不再只有下文的本地组合
+命令。此守卫没有固定所有 TLS 包。主锁之外的测试 harness 锁和 CodeWhale
 submodule 锁不在本守卫覆盖范围，不能把主锁验证当作它们的扫描结果。
 包装层消失或版本改变时应重新评审，并移除或更新专用守卫，不能直接跳过。
 
 **裸 `cargo deny` 不会执行上述图变更守卫**，但会正常扫描这些公告。
-CI 的两个共享策略入口（`knowledge-rust` 与 `rust-lint`）在同一个失败即停止的步骤内
-先执行守卫，再用 `--locked` 扫描，避免元数据解析修改已审查的锁文件。另有 bans 规则
+CI 的三个共享策略入口（`knowledge-rust`、`rust-lint` 与 `cli-lint`）在同一个
+失败即停止的步骤内先执行守卫，再用 `--locked` 扫描，避免元数据解析修改已审查
+的锁文件。另有 bans 规则
 独立拒绝 `webpki-roots >=1.0.0, <1.0.11` 和 `>=0.26.0, <0.26.11`，但它不能取代完整
-图守卫。两处扫描步骤显式使用 [GitHub 内置 `shell: bash`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idstepsshell)（`bash --noprofile --norc -eo pipefail {0}`），
+图守卫。三个扫描步骤显式使用 [GitHub 内置 `shell: bash`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idstepsshell)（`bash --noprofile --norc -eo pipefail {0}`），
 不依赖 workflow/job 的 shell 默认值；同时显式固定仓库根与桌面 crate 的工作目录。
-契约测试拒绝删除或替换这两个步骤的 shell 和工作目录。Draft PR 不运行这两个 job
-（`rust-lint` 另受 `RUN_HEAVY_RUST_CHECKS` 门控）；Ready PR、Merge Queue 与 main
-push 才执行相应检查。
+契约测试拒绝删除或替换这三个步骤的 shell 和工作目录。Draft PR 不运行这三个 job
+（`rust-lint` 另受 `RUN_HEAVY_RUST_CHECKS` 门控，三者各受自己的依赖路径过滤门控）；
+Ready PR、Merge Queue 与 main push 才执行相应检查。
 
 本地需 Python 3.11+ 和 cargo-deny 0.20.2（与 CI 钉定版本一致）。从仓库根运行以下
 组合命令；守卫失败时必须停止，不得直接执行下一条或新增全局忽略：

@@ -93,7 +93,7 @@ Pinvou 不全局安装 npm 包、不修改系统 `PATH`、不使用 `sudo`，也
 
 > 注（2026-11 归档）：本节为快照时点状态，多处「当前」已不成立——现行已带私有
 > Node Bridge（`pinvou3-app/scripts/prepare-codex-bridge-runtime.sh` 下载并 sha256 校验 Node
-> 24.22.1，`install.rs` 含随包 bridge 候选），缺口 1 已解决；bridge 构建会剪除
+> 24.24.0，`install.rs` 含随包 bridge 候选），缺口 1 已解决；bridge 构建会剪除
 > `@openai/codex` 与 `@anthropic-ai/claude-agent-sdk` 平台二进制，Codex CLI 由用户自行安装（`install.rs` 按
 > `PINVOU3_CODEX_ACP_BIN`/随包/私有目录/`PATH` 顺序解析的是 **adapter**；Codex CLI
 > 本体经 `resolve_codex_cli` 官方脚本→`PATH` 解析，Codex 二进制经
