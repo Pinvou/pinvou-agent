@@ -56,7 +56,6 @@ benchmark-hooks = ["dep:agent-backend-api", "deepseek-tui/benchmark-eval-control
 
 [build-dependencies]
 tauri-build = { version = "2.8", features = [] }
-cc = "1"
 
 [dev-dependencies]
 # test-util is unified onto the normal tokio build for test targets only:
