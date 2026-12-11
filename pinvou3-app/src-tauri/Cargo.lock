@@ -1701,7 +1701,7 @@ dependencies = [
  "objc2-foundation",
  "parking_lot",
  "portable-pty",
- "qrcode 0.14.1",
+ "qrcode",
  "ratatui",
  "regex",
  "reqwest 0.13.5",
@@ -6825,7 +6825,7 @@ dependencies = [
  "parking_lot",
  "pinvou-knowledge",
  "pipewire",
- "qrcode 0.15.0",
+ "qrcode",
  "quick-xml 0.42.0",
  "rand 0.10.5",
  "reqwest 0.13.5",
@@ -7166,12 +7166,6 @@ name = "qrcode"
 version = "0.14.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d68782463e408eb1e668cf6152704bd856c78c5b6417adaee3203d8f4c1fc9ec"
-
-[[package]]
-name = "qrcode"
-version = "0.15.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ace1a365f55004297f2cf24acfd96d02966246ca423385273b58a7dc873ee14d"
 
 [[package]]
 name = "quick-error"
