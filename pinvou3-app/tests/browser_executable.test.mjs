@@ -83,17 +83,18 @@ test('no available browser remains unavailable to mandatory smoke callers', () =
   assert.equal(findBrowserExecutable({ env: {}, exists: () => false }), undefined);
 });
 
-test('an unsupported Node runtime throws a distinguishable error instead of exiting the worker', () => {
-  // A required module must never call process.exit: the smokes turn this into
-  // their own SKIP contract instead of a mid-suite worker crash.
+test('an unsupported Node runtime keeps the SKIP contract: exit 2 with the line-start marker', () => {
+  // Every CommonJS smoke requires the bridge unguarded at top level before
+  // creating any resource, so the bridge itself must own the repo-wide SKIP
+  // contract: exit 2 after printing the SKIP marker instead of throwing (an
+  // uncaught throw would exit 1 with a stack and fail the lane).
   const bridge = fileURLToPath(new URL('./helpers/browser-executable.cjs', import.meta.url));
   const result = spawnSync(process.execPath, [
     '--no-experimental-require-module', '--input-type=commonjs', '--eval',
-    `try { require(${JSON.stringify(bridge)}); console.log('NO_THROW'); } catch (error) { console.log('THREW:' + error.code); }`,
+    `require(${JSON.stringify(bridge)});`,
   ], { encoding: 'utf8', timeout: 30_000 });
-  assert.equal(result.status, 0, result.stdout + result.stderr);
-  assert.doesNotMatch(result.stdout, /NO_THROW/u);
-  assert.match(result.stdout, /THREW:PINVOU_BROWSER_DISCOVERY_UNSUPPORTED_NODE/u);
+  assert.equal(result.status, 2, result.stdout + result.stderr);
+  assert.match(result.stderr, /^SKIP: browser discovery needs Node >= 22\.12/u);
 });
 
 test('the CJS bridge re-exports the ESM helper rather than re-implementing it', () => {

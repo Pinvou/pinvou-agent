@@ -166,9 +166,9 @@ function injectSource() {
   try { fs.rmSync(PROFILE, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch (error) { teardownErrors.push(error); }
   if (teardownErrors.length > 0) {
     if (!ok) {
-      console.error('WARN (fixture teardown):', teardownErrors[0]?.stack || teardownErrors[0]);
+      for (const teardownError of teardownErrors) console.error('WARN (fixture teardown):', teardownError?.stack || teardownError);
     } else {
-      console.error('FAIL (fixture teardown):', teardownErrors[0]?.stack || teardownErrors[0]);
+      for (const teardownError of teardownErrors) console.error('FAIL (fixture teardown):', teardownError?.stack || teardownError);
       ok = false;
     }
   }

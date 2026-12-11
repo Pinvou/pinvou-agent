@@ -475,11 +475,15 @@ async function main() {
     try { await browser.close(); } catch (error) { teardownErrors.push(error); }
     try { fs.rmSync(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch (error) { teardownErrors.push(error); }
     if (teardownErrors.length > 0) {
-      const detail = teardownErrors[0]?.stack || teardownErrors[0];
       // Warn rather than mask when an assertion already failed; a teardown
-      // failure on an otherwise green run must still fail the smoke.
-      if (primaryFailure) console.error('WARN (fixture teardown):', detail);
-      else teardownFailure = new Error(`fixture teardown failed: ${detail}`);
+      // failure on an otherwise green run must still fail the smoke. Every
+      // error is printed so one rejecting leg cannot hide the others.
+      if (primaryFailure) {
+        for (const teardownError of teardownErrors) console.error('WARN (fixture teardown):', teardownError?.stack || teardownError);
+      } else {
+        for (const teardownError of teardownErrors) console.error('FAIL (fixture teardown):', teardownError?.stack || teardownError);
+        teardownFailure = new Error(`fixture teardown failed: ${teardownErrors.length} error(s), stacks printed above`);
+      }
     }
   }
   if (teardownFailure) throw teardownFailure;
