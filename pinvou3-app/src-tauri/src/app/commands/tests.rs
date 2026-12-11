@@ -3207,6 +3207,31 @@ fn unreadable_previous_credential_refuses_the_replace() {
     });
 }
 
+#[test]
+fn unreachable_previous_credential_refuses_the_replace() {
+    crate::platform::test_support::with_temp_home("save-replace-keyring-unreachable", || {
+        seed_model_deletion_prefs(&[model_deletion_test_model("m-r", true)]);
+        let store = crate::platform::credential_store::RecordingCredentialStore::new();
+        store.set_keyring_unreachable();
+        let mut model = model_deletion_test_model("m-r", true);
+        model.api_key = "sk-new".to_string();
+
+        let error = super::settings::save_model_inner(model, Some(true), &store)
+            .expect_err("an ambiguous fallback miss must not count as verified absence");
+
+        assert!(error.contains("OS keyring is unreachable"), "{error}");
+        assert!(
+            store.ops().iter().all(|op| !op.starts_with("set:")),
+            "the refusal must precede the keyring overwrite: {:?}",
+            store.ops()
+        );
+        assert!(
+            UserPrefs::load().model_by_id("m-r").is_some(),
+            "the saved configuration survives the refusal"
+        );
+    });
+}
+
 // ---- commit-failure credential restore (review P2: the restore must run in
 // the same critical section as the overwrite it undoes) ----
 
@@ -3246,6 +3271,41 @@ fn commit_failure_restores_the_previous_secret() {
         assert!(
             ops.contains(&"set:pinvou3-model-api-key:model:m-r=sk-old".to_string()),
             "the recovery hook must restore the captured previous secret: {ops:?}"
+        );
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn commit_failure_deletes_the_new_secret_after_verified_absence() {
+    use std::os::unix::fs::PermissionsExt as _;
+    crate::platform::test_support::with_temp_home("save-model-restore-absent", || {
+        seed_model_deletion_prefs(&[model_deletion_test_model("m-r", true)]);
+        let store = crate::platform::credential_store::RecordingCredentialStore::new();
+        let mut model = model_deletion_test_model("m-r", true);
+        model.api_key = "sk-new".to_string();
+        std::fs::set_permissions(
+            crate::platform::paths::pinvou3_home(),
+            std::fs::Permissions::from_mode(0o555),
+        )
+        .expect("make PINVOU3_HOME read-only");
+        let error = super::settings::save_model_inner(model, None, &store)
+            .expect_err("the failing disk write must fail the save");
+        std::fs::set_permissions(
+            crate::platform::paths::pinvou3_home(),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .expect("restore PINVOU3_HOME permissions");
+
+        assert!(error.contains("save settings failed"), "{error}");
+        let ops = store.ops();
+        assert!(
+            ops.contains(&"set:pinvou3-model-api-key:model:m-r=sk-new".to_string()),
+            "the replacement must have been written before the commit failed: {ops:?}"
+        );
+        assert!(
+            ops.contains(&"delete:pinvou3-model-api-key:model:m-r".to_string()),
+            "verified prior absence requires deleting the failed save's secret: {ops:?}"
         );
     });
 }

@@ -530,8 +530,12 @@ impl SystemCredentialStore {
             started_at.elapsed().as_millis()
         );
         // 仅缓存 Ok 结果(含 Ok(None));Err 不缓存,允许下次重试自愈。
+        // 文件回退中的 None 可能只是 OS keyring 不可达,不能用它覆盖
+        // 进程里仍可用的旧凭据。
         if let Ok(value) = &result {
-            if let Ok(mut cache) = value_cache().lock() {
+            if (value.is_some() || !self.os_keyring_unreachable(reference))
+                && let Ok(mut cache) = value_cache().lock()
+            {
                 cache.insert(cache_key, value.clone());
             }
         }
@@ -1421,6 +1425,68 @@ mod tests {
     }
 
     #[test]
+    fn ambiguous_fallback_miss_preserves_the_cached_secret() {
+        let (_lock, _env) = crate::platform::test_support::locked_env(&[
+            "CODEWHALE_SECRET_BACKEND",
+            "CODEWHALE_HOME",
+        ]);
+        let home = std::env::temp_dir().join(format!(
+            "pinvou3-fallback-cache-{}-{}",
+            std::process::id(),
+            crate::platform::paths::tests::unique_suffix()
+        ));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        // SAFETY: locked_env holds platform::paths::tests::ENV_LOCK.
+        unsafe {
+            std::env::set_var("CODEWHALE_SECRET_BACKEND", "file");
+            std::env::set_var("CODEWHALE_HOME", &home);
+        }
+        let reference = CredentialReference::for_model("fallback-cache");
+        let store = SystemCredentialStore::new();
+        store.set(&reference, "working").expect("warm set succeeds");
+        codewhale_secrets::Secrets::file_backed()
+            .delete(&reference.account)
+            .expect("external delete succeeds");
+        store
+            .fallback_services
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(reference.service.clone(), ());
+
+        assert_eq!(
+            store
+                .get_authoritative(&reference)
+                .expect("fallback read succeeds"),
+            None,
+            "the fallback cannot see the OS-keyring secret"
+        );
+        assert_eq!(
+            store.get(&reference).expect("cached get succeeds"),
+            Some("working".to_string()),
+            "an ambiguous miss must not discard the usable cached secret"
+        );
+
+        store
+            .fallback_services
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&reference.service);
+        assert_eq!(
+            store
+                .get_authoritative(&reference)
+                .expect("authoritative read succeeds"),
+            None
+        );
+        assert_eq!(
+            store.get(&reference).expect("cached get succeeds"),
+            None,
+            "a verified absence still clears the cache"
+        );
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
     fn ima_reference_uses_separate_service() {
         let reference = CredentialReference::for_ima_secret("api_key");
         assert_eq!(reference.service, "pinvou3-ima-secret");
@@ -1473,6 +1539,7 @@ pub struct RecordingCredentialStore {
     fail_set: std::sync::Mutex<bool>,
     fail_delete: std::sync::Mutex<bool>,
     fail_get: std::sync::Mutex<bool>,
+    keyring_unreachable: std::sync::Mutex<bool>,
     // Pre-existing keyring entries for `get` (label → value): lets a test
     // exercise the Replace arm's previous-secret capture without a real
     // keyring.
@@ -1487,6 +1554,7 @@ impl RecordingCredentialStore {
             fail_set: std::sync::Mutex::new(false),
             fail_delete: std::sync::Mutex::new(false),
             fail_get: std::sync::Mutex::new(false),
+            keyring_unreachable: std::sync::Mutex::new(false),
             seeded: std::sync::Mutex::new(Vec::new()),
         }
     }
@@ -1520,6 +1588,13 @@ impl RecordingCredentialStore {
 
     pub fn fail_delete(&self) {
         *self.fail_delete.lock().expect("recording fail lock") = true;
+    }
+
+    pub fn set_keyring_unreachable(&self) {
+        *self
+            .keyring_unreachable
+            .lock()
+            .expect("recording fail lock") = true;
     }
 
     fn label(reference: &CredentialReference) -> String {
@@ -1581,5 +1656,12 @@ impl CredentialStore for RecordingCredentialStore {
             return Err(CredentialError::new("injected delete failure"));
         }
         Ok(())
+    }
+
+    fn os_keyring_unreachable(&self, _reference: &CredentialReference) -> bool {
+        *self
+            .keyring_unreachable
+            .lock()
+            .expect("recording fail lock")
     }
 }

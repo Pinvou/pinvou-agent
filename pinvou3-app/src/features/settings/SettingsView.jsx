@@ -164,6 +164,10 @@ const registerInFlightKeys = keys => {
 };
 const releaseInFlightKeys = keys => { for (const k of keys) inFlightModelCreates.delete(k); };
 const inFlightHits = keys => keysHit(keys, inFlightModelCreates);
+const inFlightReleaseListeners = new Set();
+const notifyInFlightRelease = () => {
+  for (const listener of [...inFlightReleaseListeners]) listener();
+};
 // 表单弹窗代数(复审 P2 r13:完成的保存关闭新弹窗):每次挂载自增,提交时
 // 捕获,完成时比对——被作废/取消的保存链的迟到成功不得关闭**当前**弹窗
 // (模块计数跨实例存活,实例级 ref做不到)。
@@ -1942,6 +1946,9 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
       );
       const renderLocalPicker = () => {
         const rows = localCandidateRows(localDetectResult);
+        const liveGenuineSavedKeys = savedModelKeys(
+          (models || []).filter(m => m && !m.first_run_synthesized),
+        );
         const mutedText = 'text-[#8A8A8E] dark:text-[#98989D]';
         const actionClass = `shrink-0 min-h-8 px-3 rounded-full text-[14px] font-medium bg-[#007AFF]/10 text-[#007AFF] hover:bg-[#007AFF]/[0.16] dark:bg-[#0A84FF]/20 dark:text-[#0A84FF] dark:hover:bg-[#0A84FF]/[0.28]`;
         return (
@@ -1985,10 +1992,8 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
                   // save (spec §2.6): a candidate row whose identity is saved
                   // — including the record being edited — disables with the
                   // Saved label so detect → re-add / double-click cannot land
-                  // one identity under two new ids. Like endpointSavedKeys,
-                  // deliberately not memoized (React Compiler early-return
-                  // structure constraint; rebuilding the key set is
-                  // sub-millisecond).
+                  // one identity under two new ids. The saved key set is built
+                  // once per picker render and shared by every detected row.
                   const rowKeys = modelDuplicationKeys(row.model, row.base_url, undefined, row.preset);
                   // 在途身份(任一入口,跨弹窗重开)与已保存同等禁行(复审 P2×2):
                   // 保存待定时旧列表不得把同一身份显示成可添加。双键查册
@@ -2012,9 +2017,6 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
                   // in-flight and pending arms stay unconditional — active
                   // and committed reservations hold until authoritative
                   // list evidence resolves them.
-                  const liveGenuineSavedKeys = savedModelKeys(
-                    (models || []).filter(m => m && !m.first_run_synthesized),
-                  );
                   const rowSaved = (
                     keysHit(rowKeys, liveGenuineSavedKeys)
                   ) || inFlightHits(rowKeys) || keysHit(rowKeys, pendingSavedKeys)
@@ -2130,13 +2132,12 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
         : null;
       const savedOthers = savedIdentityPairs((models || []).filter(saved => saved && saved.id !== initial.id))
         .filter(other => !editingPair || other.exact !== editingPair.exact);
-      const editingConflicted = editingPair
-        ? savedOthers.some(other => editingPair && pairConflict(editingPair, other))
-        : false;
+      const introducedConflict = other => pairConflict(formPair, other)
+        && (!editingPair || !pairConflict(editingPair, other));
       // Round-36 review (zhuowp P2-2): a conflict whose only source is the
       // stock first-run row does not block the add — the native first-run
       // replacement path absorbs it. firstRun rows ride the pair flag.
-      const introducedSaved = savedOthers.some(other => pairConflict(formPair, other) && !other.firstRun) && !editingConflicted;
+      const introducedSaved = savedOthers.some(other => introducedConflict(other) && !other.firstRun);
       // Read-failure freeze (review P2): the empty list must not retract
       // confirmed identities — the effect above skips the mirror refresh,
       // and this form-level check folds the frozen mirror in (pairwise,
@@ -2149,10 +2150,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
         // conflict universe through its new exact key (the opening-identity
         // exact filter alone missed it).
         .filter(other => !editingPair || (other.id !== initial.id && other.exact !== editingPair.exact));
-      const editingConflictedMirror = editingPair
-        ? frozenListed.some(other => editingPair && pairConflict(editingPair, other))
-        : false;
-      const introducedMirror = frozenListed.some(other => pairConflict(formPair, other) && !other.firstRun) && !editingConflictedMirror;
+      const introducedMirror = frozenListed.some(other => introducedConflict(other) && !other.firstRun);
       const duplicateSaved = introducedSaved
         || keysHit(formKeys, pendingSavedKeys)
         // Round-36 review (zhuowp P2, round thirteen): a surviving committed
@@ -3739,13 +3737,18 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
       // absence floor, when it lacks it (the record was deleted, review P2×2
       // late-completion; see the mirror effect above). Nothing is registered
       // on a thrown save, so retries stay possible.
-      // 渲染驱动专用:值无人读取(pendingSavedKeys 读模块簿),setState 只为
-      // 把落库后的禁用态刷进同一次提交。
-      const [, setJustSavedKeys] = useState(() => new Set());
+      // 渲染驱动专用:pendingSavedKeys 读模块簿,版本计数只负责刷新,
+      // 不保留历史身份集合。
+      const [, setJustSavedVersion] = useState(0);
       // 模块簿释放的渲染驱动(r13 复审 P3):提交实例卸载后 setSavingModel
       // 落在死实例上,重开的同身份表单必须借这次重渲重读模块簿。
       const [, setInFlightRegistryVersion] = useState(0);
       const bumpInFlightRegistryVersion = () => setInFlightRegistryVersion(v => v + 1);
+      useEffect(() => {
+        const listener = () => setInFlightRegistryVersion(v => v + 1);
+        inFlightReleaseListeners.add(listener);
+        return () => { inFlightReleaseListeners.delete(listener); };
+      }, []);
       // eslint-disable-next-line react-hooks/exhaustive-deps -- 依赖清单人工审阅:effect 消费 bs/userModels 派生 listed,并在有键退休时补一次渲染驱动(有界:退休后不再 setState,链路终止);补全依赖会造成渲染循环
       useEffect(() => {
         const failed = !!(bs && bs.modelsListLoadFailed);
@@ -3784,7 +3787,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
           // identity is confirmed deletion evidence — reconcile before
           // exiting, or Save/Add stays disabled until another successful
           // refresh or reload.
-          // eslint-disable-next-line react-hooks/set-state-in-effect -- 有界退休冲刷(与成功路径的 setJustSavedKeys 冲刷同一惯例):确有键释放时补一次重渲;后续 pass 无可释放,链路终止
+          // eslint-disable-next-line react-hooks/set-state-in-effect -- 有界退休冲刷(与成功路径的版本递增同一惯例):确有键释放时补一次重渲;后续 pass 无可释放,链路终止
           if (reconcileFailedReadAgainstRetainedSuccess(bridge)) bumpInFlightRegistryVersion();
           return;
         }
@@ -3870,7 +3873,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
         // present 路径此前总能搭上 notify 渲染,故未暴露)。值不被读取,
         // 只求一次重渲。
         // eslint-disable-next-line react-hooks/set-state-in-effect -- 有界退休冲刷:本次提交派生的 pendingSavedKeys 仍带退休前的簿,确有键退休时补一次重渲;后续 pass 不再退休,链路终止
-        if (retired) setJustSavedKeys(prev => new Set(prev));
+        if (retired) setJustSavedVersion(version => version + 1);
       });
 
       const markSaveCommitted = (key, opts) => {
@@ -3905,13 +3908,8 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
         } else {
           inFlightModelCreates.requestGenByKey.set(key, ackGen);
         }
-        // state Set 从此只作渲染驱动(pendingSavedKeys 改读模块簿):落库后
-        // 用一次重渲把禁用态刷出来;值本身不再被读取。
-        setJustSavedKeys(prev => {
-          const next = new Set(prev);
-          next.add(key);
-          return next;
-        });
+        // 落库后递增版本,用一次重渲把禁用态刷出来。
+        setJustSavedVersion(version => version + 1);
       };
       const searchOptions = [
         { key: 'bing', label: 'Bing', desc: settingsCopy.searchDescriptions.bing },
@@ -4666,7 +4664,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
               // 保存/错误提示由弹窗内部控制关闭(保存失败保持打开展示行内错误)。
               onSave={onSaveModel}
               onSaveCommitted={markSaveCommitted}
-              onInFlightRelease={bumpInFlightRegistryVersion} />
+              onInFlightRelease={notifyInFlightRelease} />
           )}
           {modelDeleteConfirm && <ModelDeleteDialog model={modelDeleteConfirm} settingsCopy={settingsCopy} onDeleteModel={onDeleteModel} setModelDeleteConfirm={setModelDeleteConfirm} />}
           {searchDeleteConfirm && <SearchDeleteDialog source={searchDeleteConfirm} settingsCopy={settingsCopy} onDeleteSearchProvider={onDeleteSearchProvider} setSearchDeleteConfirm={setSearchDeleteConfirm} setRestartDialog={setRestartDialog} />}

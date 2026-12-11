@@ -1363,27 +1363,24 @@ impl Pinvou3Bridge {
             || is_official_deepseek_base_url(&self.base_url())
     }
 
-    /// Explicit per-record wire declaration (round-16b, zhuowp P2): a
-    /// non-empty saved `endpoint_mode` is authoritative on the identity
-    /// ([`SavedModel::effective_route`] returns it verbatim, before any
-    /// derived arm) and must be authoritative on the wire too. Returns
-    /// `Some(true)` when the record explicitly declares the Responses wire
-    /// (`openai_responses` — the same string the identity books for the
-    /// preset-derived Responses route), `Some(false)` for any other
-    /// explicit declaration (Chat, full-Chat-Completions, Anthropic — none
-    /// of them is the Responses wire), and `None` when the record leaves
-    /// the mode empty and the derived arms decide. Consumed by
-    /// [`Self::uses_responses_wire`] and the `ModelPreset::OpenaiResponses`
-    /// arm of [`Self::provider`] so the wire gate and the engine landing
-    /// can never disagree — the same single-source rule the operator
-    /// suppression already follows.
+    /// Explicit per-record wire declaration. `openai_responses` forces
+    /// Responses; recognized Chat/Messages declarations suppress Responses
+    /// and leave provider selection to the normal vendor/preset dispatch.
+    /// Unknown metadata returns `None` so older and forward-compatible
+    /// records retain the derived routing they used before explicit modes
+    /// were honored. Consumed by [`Self::uses_responses_wire`] and the
+    /// `ModelPreset::OpenaiResponses` arm of [`Self::provider`].
     fn explicit_responses_mode(&self) -> Option<bool> {
         let mode = self
             .effective_model()
             .and_then(|m| m.endpoint_mode.as_deref())
             .map(str::trim)
             .filter(|mode| !mode.is_empty())?;
-        Some(mode.eq_ignore_ascii_case("openai_responses"))
+        match mode.to_ascii_lowercase().as_str() {
+            "openai_responses" => Some(true),
+            "chat" | "full_chat_completions" | "anthropic" | "anthropic_messages" => Some(false),
+            _ => None,
+        }
     }
 
     /// Whether the current route switches to the OpenAI Responses wire (the
@@ -10655,6 +10652,32 @@ mod tests {
             "the OpenaiResponses arm yields to the explicit chat mode too"
         );
         assert_eq!(d.engine_route_provider(), "openai");
+
+        for mode in ["responses", "future_mode"] {
+            d.prefs.advanced.saved_models[0].endpoint_mode = Some(mode.into());
+            assert_eq!(
+                d.prefs.advanced.saved_models[0].effective_route(),
+                "openai_responses",
+                "unknown mode metadata preserves the preset-derived identity"
+            );
+            assert!(
+                d.uses_responses_wire(),
+                "unknown mode metadata must not downgrade Responses to Chat"
+            );
+            assert_eq!(d.engine_route_provider(), RESPONSES_ROUTE_PROVIDER);
+        }
+
+        let mut e = fixture_bridge();
+        set_active_model(
+            &mut e,
+            ModelPreset::Openai,
+            "gpt-6-sol",
+            "https://api.openai.com/v1",
+            "k",
+        );
+        e.prefs.advanced.saved_models[0].endpoint_mode = Some("future_mode".into());
+        assert!(e.uses_responses_wire());
+        assert_eq!(e.engine_route_provider(), RESPONSES_ROUTE_PROVIDER);
     }
 
     /// The Responses named-custom table must carry the keyless declaration

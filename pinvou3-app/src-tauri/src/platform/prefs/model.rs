@@ -106,25 +106,56 @@ pub(crate) fn strip_chat_completions_suffix(value: &str) -> String {
     trimmed
 }
 
-/// 身份键的端点规范线（review P2）：strip `/chat/completions` 后缀 → 去尾
-/// 斜杠 → 仅 scheme+authority 小写。host 不区分大小写（DNS），但路径区分
-/// 大小写（RFC 3986 §6.2.2.1/§3.3）——网关路径段可能是租户/资源 id，两个
-/// 仅路径大小写不同的 base URL 是两个端点，不得被折叠成同一身份。与前端
-/// `normalizeBaseUrlKey` 的折叠同一契约（路径大小写原样保留）。
+/// 身份键的端点规范线：strip `/chat/completions` 后缀 → 去尾斜杠 →
+/// scheme+host 小写并省略默认端口。userinfo 与路径保持原始大小写：前者可能
+/// 是大小写敏感的凭据，后者可能是租户/资源 id。与前端 `normalizeBaseUrlKey`
+/// 使用同一契约。
 pub(crate) fn canonical_url_key(value: &str) -> String {
     let trimmed = trim_url_tail(&strip_chat_completions_suffix(value));
     let Some(scheme_end) = trimmed.find("://") else {
         return trimmed.to_lowercase();
     };
+    let scheme = trimmed[..scheme_end].to_ascii_lowercase();
     let authority_start = scheme_end + "://".len();
     let authority_len = trimmed[authority_start..]
         .find('/')
         .unwrap_or(trimmed.len() - authority_start);
     let authority_end = authority_start + authority_len;
+    let authority = &trimmed[authority_start..authority_end];
+    let host_start = authority.rfind('@').map(|index| index + 1).unwrap_or(0);
+    let host_port = authority[host_start..].to_ascii_lowercase();
+    let host_port = strip_default_port(&host_port, &scheme);
     let mut key = String::with_capacity(trimmed.len());
-    key.push_str(trimmed[..authority_end].to_lowercase().as_str());
+    key.push_str(&scheme);
+    key.push_str("://");
+    key.push_str(&authority[..host_start]);
+    key.push_str(host_port);
     key.push_str(&trimmed[authority_end..]);
     key
+}
+
+fn strip_default_port<'a>(host_port: &'a str, scheme: &str) -> &'a str {
+    let default_port = match scheme {
+        "http" => "80",
+        "https" => "443",
+        _ => return host_port,
+    };
+    let host_len = if host_port.starts_with('[') {
+        let Some(bracket) = host_port.find(']') else {
+            return host_port;
+        };
+        bracket + 1
+    } else {
+        if host_port.matches(':').count() != 1 {
+            return host_port;
+        }
+        host_port.rfind(':').unwrap_or(host_port.len())
+    };
+    if host_port[host_len..].strip_prefix(':') == Some(default_port) {
+        &host_port[..host_len]
+    } else {
+        host_port
+    }
 }
 
 /// Official-OpenAI endpoint check for the identity's route dimension
@@ -178,71 +209,32 @@ pub(crate) fn is_official_deepseek_base_url(base_url: &str) -> bool {
     matches!(normalized.as_str(), "https://api.deepseek.com")
 }
 
-/// Canonical identity spelling of an explicit `endpoint_mode` (round-16b
-/// follow-up, Jensen+zhuowp P2). The identity's protocol dimension is the
-/// effective WIRE, not the configuration spelling: the Chat family has two
-/// explicit spellings that — on the OpenAI family — ride the same Chat wire
-/// the derived arm books as the empty key (`chat`, and the catalog's
-/// full-URL mode `full_chat_completions`), so both fold to the empty key and
-/// an explicit Chat record can no longer sit beside an implicit Chat record
-/// for the same (model, base_url) as two selectable rows for one wire. Wire
-/// authority is unaffected (bridge `explicit_responses_mode` still honors
-/// the record's declaration); only the identity spelling converges.
-///
-/// The fold is CONDITIONED ON THE ACTUAL SELECTED WIRE (Jensen 14:39Z P2):
-/// the Anthropic preset's dispatch is preset-owned — `provider()` returns
-/// the native Messages route without reading `endpoint_mode` — so a
-/// Messages record carrying a retained `chat` spelling still rides the
-/// Messages wire, and folding it to the empty Chat key would merge it with
-/// a genuine Chat configuration whose wire it never shared. Those records
-/// fold to the Messages key instead (the wire they actually select, shared
-/// with their no-mode Anthropic siblings).
-///
-/// Unknown modes keep their verbatim spelling — fail-safe distinctness for
-/// spellings this fold has not learned. `responses`/`openai_responses` and
-/// `anthropic`/`anthropic_messages` also keep their verbatim spellings for
-/// now: the engine's wire treatment does not follow the identity for those
-/// families today (a literal `responses` mode is not recognized by
-/// `explicit_responses_mode`), so folding their spellings here would book an
-/// identity the wire never selected. Frontend mirror:
-/// endpoint-model-picker-logic.js `effectiveRouteKey`'s explicit branch
-/// (pinned mechanically by endpoint_model_picker.test.mjs).
-///
-/// The condition is VENDOR-BEFORE-PRESET (Jensen 15:16Z P2):
-/// `Bridge::provider()` resolves the saved `vendor` before its preset
-/// match, and only the `anthropic`|`claude` vendor arm is a Messages route —
-/// a record whose vendor maps to it rides Messages regardless of the
-/// preset, while a vendor that maps to a Chat provider (including
-/// `vendor = "openai"` on an Anthropic-preset record) rides Chat even
-/// though the preset alone would say Messages. Folding on the preset alone
-/// false-merges both directions.
-///
-/// The vendor resolution is RECOGNIZED-VENDORS-ONLY (Jensen 16:18Z P2):
-/// `Bridge::provider()` maps a vendor outside [`vendor_provider`] to `None`
-/// and CONTINUES to its preset match — an unknown relay stamp on an
-/// Anthropic-preset record still rides native Messages at runtime. Booking
-/// every nonempty vendor as the empty Chat key mis-books such a record and
-/// falsely collides it with a vendorless Chat sibling at the same
-/// (model, base_url). Unmapped vendor metadata must take the same preset
-/// fallback the dispatch takes; `vendor_provider` is the single source both
-/// layers fold through.
-pub(crate) fn canonical_route_key(mode: &str, preset: ModelPreset, vendor: Option<&str>) -> String {
+/// Maps a recognized explicit mode to the wire selected by the engine.
+/// `openai_responses` selects Responses. Chat and Messages declarations only
+/// suppress Responses; the final provider is still resolved vendor-before-
+/// preset, so `anthropic` and `anthropic_messages` select Messages only when
+/// the provider actually is Anthropic. Unknown metadata returns `None`, and
+/// the caller uses the same derived route as the engine's compatibility path.
+/// Frontend mirror: `effectiveRouteKey` in endpoint-model-picker-logic.js.
+pub(crate) fn canonical_route_key(
+    mode: &str,
+    preset: ModelPreset,
+    vendor: Option<&str>,
+) -> Option<String> {
     match mode {
-        "chat" | "full_chat_completions" => {
+        "openai_responses" => Some("openai_responses".to_string()),
+        "chat" | "full_chat_completions" | "anthropic" | "anthropic_messages" => {
             let lowered = vendor
                 .map(str::trim)
                 .filter(|value| !value.is_empty())
                 .map(|value| value.to_ascii_lowercase());
-            match lowered.as_deref().and_then(vendor_provider) {
+            Some(match lowered.as_deref().and_then(vendor_provider) {
                 Some("anthropic") => "anthropic_messages".to_string(),
                 Some(_) => String::new(),
-                // Unrecognized (or absent) vendor metadata: the dispatch
-                // falls through to the preset match, so the identity does
-                // too.
                 None => preset_route_key(preset),
-            }
+            })
         }
-        other => other.to_string(),
+        _ => None,
     }
 }
 

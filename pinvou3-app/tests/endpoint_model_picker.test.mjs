@@ -173,7 +173,7 @@ test('effectiveRouteKey derives the wire from the preset at null endpoint_mode (
   assert.equal(effectiveRouteKey(null, 'openai_compatible'), '');
   assert.equal(effectiveRouteKey('', 'openai_responses'), 'openai_responses');
   assert.equal(effectiveRouteKey('  ', 'openai_compatible'), '');
-  assert.equal(effectiveRouteKey('Anthropic', 'openai_compatible'), 'anthropic', 'an explicit endpoint_mode stays authoritative');
+  assert.equal(effectiveRouteKey('Anthropic', 'openai_compatible'), '', 'a Messages declaration on a Chat preset still follows the Chat provider');
 });
 test('effectiveRouteKey distinguishes Messages from Chat at null endpoint_mode (review P2)', () => {
   // The Anthropic Messages preset dispatches the foundation's native
@@ -225,10 +225,11 @@ test('effectiveRouteKey folds the official OpenAI catalog entry to the Responses
     '',
     'legacy chat-only ids stay on the Chat wire',
   );
-  // The explicit endpoint_mode still wins over the derived arm.
+  // A non-Responses declaration suppresses the derived Responses arm and
+  // follows the preset's OpenAI Chat provider.
   assert.equal(
     effectiveRouteKey('anthropic_messages', 'openai', 'gpt-6.1-sol', 'https://api.openai.com/v1'),
-    'anthropic_messages',
+    '',
   );
   // Without model/URL context the arm stays off — preset="openai" alone
   // is still the Chat configuration for an unknown id.
@@ -263,6 +264,7 @@ test('isOfficialDeepSeekBaseUrl mirrors the moved Rust predicate', () => {
   assert.equal(isOfficialDeepSeekBaseUrl('https://api.deepseek.com/v1'), true);
   assert.equal(isOfficialDeepSeekBaseUrl('https://api.deepseek.com/beta/'), true);
   assert.equal(isOfficialDeepSeekBaseUrl('https://api.deepseek.com'), true);
+  assert.equal(isOfficialDeepSeekBaseUrl('https://api.deepseek.com/v1/chat/completions'), true);
   assert.equal(
     isOfficialDeepSeekBaseUrl('https://api.deepseek.com.evil.test/v1'),
     false,
@@ -306,6 +308,18 @@ test('savedModelEffectiveRoute converges the official DeepSeek override (zhuowp 
     '',
     'an explicit mode yields to the dispatch override on the official base',
   );
+  const savedChat = savedModelKeys([{
+    model: 'deepseek-v4-pro',
+    base_url: 'https://api.deepseek.com/v1',
+    preset: 'deepseek',
+  }]);
+  const rawDraft = modelDuplicationKeys(
+    'deepseek-v4-pro',
+    'https://api.deepseek.com/v1/chat/completions',
+    draftEffectiveRoute(null, 'openai_responses', 'deepseek-v4-pro', 'https://api.deepseek.com/v1/chat/completions', ''),
+    'openai_responses',
+  );
+  assert.ok(keysHit(rawDraft, savedChat), 'the raw completion URL and saved Chat record share one identity');
   assert.equal(
     savedModelEffectiveRoute({
       preset: 'openai_compatible',
@@ -371,11 +385,16 @@ test('effectiveRouteKey canonicalizes the explicit Chat family (round-16b follow
   assert.equal(effectiveRouteKey('chat', 'openai_compatible'), '');
   assert.equal(effectiveRouteKey('  CHAT  ', 'openai_compatible'), '', 'case/whitespace folds first');
   assert.equal(effectiveRouteKey('full_chat_completions', 'openai_compatible'), '', "the catalog's full-URL mode rides the same Chat wire");
-  // Unknown modes keep their verbatim spelling (fail-safe distinctness),
-  // and the non-Chat families keep theirs — the engine's wire treatment
-  // does not follow the identity for those spellings today.
-  assert.equal(effectiveRouteKey('legacy_unknown_mode', 'openai_compatible'), 'legacy_unknown_mode');
-  assert.equal(effectiveRouteKey('Anthropic', 'openai_compatible'), 'anthropic');
+  assert.equal(effectiveRouteKey('legacy_unknown_mode', 'openai_compatible'), '');
+  assert.equal(effectiveRouteKey('future_mode', 'openai_responses'), 'openai_responses');
+  assert.equal(
+    effectiveRouteKey('future_mode', 'openai', 'gpt-6.1-sol', 'https://api.openai.com/v1'),
+    'openai_responses',
+    'unknown metadata preserves the derived Responses compatibility route',
+  );
+  assert.equal(effectiveRouteKey('Anthropic', 'openai_compatible'), '');
+  assert.equal(effectiveRouteKey('Anthropic', 'anthropic'), 'anthropic_messages');
+  assert.equal(effectiveRouteKey('anthropic_messages', 'anthropic'), 'anthropic_messages');
   // Mechanical cross-language pin: extract the Chat-family spellings from
   // prefs/model.rs canonical_route_key and compare with the JS literals —
   // a spelling added on one side would otherwise silently drift on the other.
@@ -386,13 +405,10 @@ test('effectiveRouteKey canonicalizes the explicit Chat family (round-16b follow
   const rustStart = rustSrc.indexOf('fn canonical_route_key(');
   assert.notStrictEqual(rustStart, -1, 'prefs/model.rs canonical_route_key moved — update this guard');
   const rustBody = rustSrc.slice(rustStart, rustSrc.indexOf('\n}', rustStart));
-  // Match-ARM spellings only: the arms sit on the single `"chat" | … =>`
-  // line — later lines carry vendor-literal comparisons that are not
-  // spellings, so scanning the whole body would over-match.
-  const armsLine = (rustBody.split('\n').find(line => /".*"\s*=>/.test(line)) || '');
+  const armsLine = (rustBody.split('\n').find(line => line.includes('| "anthropic_messages" =>')) || '');
   const rustSpellings = [...armsLine.matchAll(/"([^"]+)"/g)].map(m => m[1]).sort((a, b) => a.localeCompare(b));
-  const jsSpellings = ['chat', 'full_chat_completions'].sort((a, b) => a.localeCompare(b));
-  assert.deepStrictEqual(jsSpellings, rustSpellings, 'the Chat-family canonicalization map must match the Rust match arms');
+  const jsSpellings = ['chat', 'full_chat_completions', 'anthropic', 'anthropic_messages'].sort((a, b) => a.localeCompare(b));
+  assert.deepStrictEqual(jsSpellings, rustSpellings, 'the non-Responses declaration map must match the Rust match arms');
   // The Anthropic Messages fold target is part of the cross-language
   // contract too — both layers must carry it.
   assert.ok(rustBody.includes('"anthropic_messages"'), 'the Rust arm carries the Anthropic Messages fold target');
@@ -755,8 +771,8 @@ test('savedModelEffectiveRoute carries the vendor-stamped leg (bridge is_openai_
   );
   assert.equal(
     savedModelEffectiveRoute({ id: 'v6', model: 'gpt-6', base_url: 'https://api.openai.com/v1', preset: 'openai_compatible', endpoint_mode: '  Anthropic_Messages ', vendor: 'OpenAI' }),
-    'anthropic_messages',
-    'the explicit mode wins with case/whitespace folds applied',
+    '',
+    'case/whitespace folds apply, then the OpenAI vendor selects Chat',
   );
   assert.equal(
     savedModelEffectiveRoute({ id: 'v7', model: 'gpt-6', base_url: 'https://api.openai.com/v1', preset: 'openai_compatible', endpoint_mode: '   ', vendor: 'openai' }),
@@ -1201,35 +1217,6 @@ test('round-36 zhuowp witnesses: lane-tag separation holds for alias and stacked
     keysHit(modelDuplicationKeys('MiXeD', 'https://x/v1', '', 'openai_compatible'), savedMixed),
     'the byte-equal cross-form duplicate still collides',
   );
-});
-
-test('round-36 zhuowp witnesses: lane-tag separation holds for alias and stacked-tag pairs', () => {
-  // saved Local MiXeD must NOT block custom mixed (canonical slot only
-  // exists on the local side).
-  const savedMixed = savedModelKeys([
-    { id: 'm1', model: 'MiXeD', base_url: 'https://x/v1', preset: 'local_vllm' },
-  ]);
-  assert.ok(
-    !keysHit(modelDuplicationKeys('mixed', 'https://x/v1', '', 'openai_compatible'), savedMixed),
-    'custom mixed stays addable next to saved Local MiXeD',
-  );
-  // saved Local mixer:latest must NOT block custom mixer.
-  const savedLatest = savedModelKeys([
-    { id: 'm1', model: 'mixer:latest', base_url: 'https://x/v1', preset: 'local_vllm' },
-  ]);
-  assert.ok(
-    !keysHit(modelDuplicationKeys('mixer', 'https://x/v1', '', 'openai_compatible'), savedLatest),
-    'custom mixer stays addable next to saved Local mixer:latest',
-  );
-  // two distinct Local ids, mixer:latest vs mixer:latest:latest, stay distinct.
-  assert.ok(
-    !keysHit(modelDuplicationKeys('mixer:latest:latest', 'https://x/v1', '', 'local_vllm'), savedLatest),
-    'a stacked :latest tag is a different local id (one strip, not two)',
-  );
-  assert.ok(
-    keysHit(modelDuplicationKeys('MiXeD', 'https://x/v1', '', 'openai_compatible'), savedMixed),
-    'the byte-equal cross-form duplicate still collides',
-  );
   // Round-36 review (J inline): a custom id literally named `L:foo` shares
   // raw bytes with the local lane tag — the E: prefix on the exact channel
   // must keep them separate.
@@ -1270,6 +1257,31 @@ test('saved Local Foo does not block custom foo (round-35 J P2 false-collision w
 // from the raw form URL has to hash to the same identity as its own canonical
 // listed record, or the settled-book retirement and the saved-keys guard
 // never match and the identity stays blocked for the whole session.
+test('modelDuplicationKey folds default ports but preserves userinfo case', () => {
+  assert.equal(
+    modelDuplicationKey('demo', 'http://127.0.0.1/v1'),
+    modelDuplicationKey('demo', 'http://127.0.0.1:80/v1'),
+  );
+  assert.equal(
+    modelDuplicationKey('demo', 'https://gateway.test/v1'),
+    modelDuplicationKey('demo', 'https://gateway.test:443/v1'),
+  );
+  assert.equal(
+    modelDuplicationKey('demo', 'http://[::1]/v1'),
+    modelDuplicationKey('demo', 'http://[::1]:80/v1'),
+  );
+  assert.notEqual(
+    modelDuplicationKey('demo', 'https://User@gateway.test/v1'),
+    modelDuplicationKey('demo', 'https://user@gateway.test/v1'),
+    'userinfo remains case-sensitive even though the host folds',
+  );
+  assert.notEqual(
+    modelDuplicationKey('demo', 'http://gateway.test/v1'),
+    modelDuplicationKey('demo', 'http://gateway.test:8080/v1'),
+    'a non-default port remains a distinct endpoint',
+  );
+});
+
 test('modelDuplicationKey strips the /chat/completions suffix exactly like the Rust persistence arm', () => {
   assert.equal(
     modelDuplicationKey('glm-5', 'https://api.example.com/v1/chat/completions'),

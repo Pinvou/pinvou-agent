@@ -686,7 +686,7 @@ assert.match(
 );
 assert.match(
   settingsViewSource,
-  /const frozenListed = \(inFlightModelCreates\.listedPairs \|\| \[\]\)\s*\n\s*\/\/ Round-36 review \(zhuowp P2-1\): exclude the edited record by its[\s\S]{0,420}\.filter\(other => !editingPair \|\| \(other\.id !== initial\.id && other\.exact !== editingPair\.exact\)\);\s*\n\s*const editingConflictedMirror = editingPair\s*\n\s*\? frozenListed\.some\(other => editingPair && pairConflict\(editingPair, other\)\)\s*\n\s*: false;\s*\n\s*const introducedMirror = frozenListed\.some\(other => pairConflict\(formPair, other\) && !other\.firstRun\) && !editingConflictedMirror;/,
+  /const introducedConflict = other => pairConflict\(formPair, other\)\s*\n\s*&& \(!editingPair \|\| !pairConflict\(editingPair, other\)\);[\s\S]{0,1800}const introducedMirror = frozenListed\.some\(other => introducedConflict\(other\) && !other\.firstRun\);/,
   'the frozen mirror arm must use the same pairwise INTRODUCED rule over pairs minus the edited record exact key (round-36 J+zhuowp P2: per-record pairs make the legacy allowance erasure bug structurally impossible)',
 );
 assert.match(
@@ -701,7 +701,7 @@ assert.match(
 );
 assert.match(
   settingsViewSource,
-  /const rowKeys = modelDuplicationKeys\(row\.model, row\.base_url, undefined, row\.preset\);[\s\S]{0,1600}const liveGenuineSavedKeys = savedModelKeys\(\s*\n\s*\(models \|\| \[\]\)\.filter\(m => m && !m\.first_run_synthesized\),\s*\n\s*\);[\s\S]{0,900}const rowSaved = \(\s*\n\s*keysHit\(rowKeys, liveGenuineSavedKeys\)\s*\n\s*\) \|\| inFlightHits\(rowKeys\) \|\| keysHit\(rowKeys, pendingSavedKeys\)\s*\n\s*\|\| \(inFlightModelCreates\.listed\s*\n\s*&& keysHit\(rowKeys, inFlightModelCreates\.listedGenuine\)\);/,
+  /const liveGenuineSavedKeys = savedModelKeys\(\s*\n\s*\(models \|\| \[\]\)\.filter\(m => m && !m\.first_run_synthesized\),\s*\n\s*\);[\s\S]{0,6000}rows\.map\(row => \{[\s\S]{0,3000}const rowSaved = \(\s*\n\s*keysHit\(rowKeys, liveGenuineSavedKeys\)\s*\n\s*\) \|\| inFlightHits\(rowKeys\) \|\| keysHit\(rowKeys, pendingSavedKeys\)\s*\n\s*\|\| \(inFlightModelCreates\.listed\s*\n\s*&& keysHit\(rowKeys, inFlightModelCreates\.listedGenuine\)\);/,
   'local-detect row adds must reuse the picker dual keys over the provenance-FILTERED records (round-11: stock subtraction masked genuinely saved lane-shared records and its exemption set emptied on a failed refresh), PLUS the module-level in-flight registry (review P2×2: a pending save from ANY entry — surviving a modal remount — must disable the row the same way a saved identity does)',
 );
 // Round-11 (zhuowp P2): the mirror publishes its provenance-filtered twin
@@ -778,7 +778,7 @@ assert.match(
 // 派生解除);Escape/X 在飞禁关层。
 assert.match(
   settingsViewSource,
-  /const \[, setJustSavedKeys\] = useState\(\(\) => new Set\(\)\);/,
+  /const \[, setJustSavedVersion\] = useState\(0\);/,
   'the parent commit-mark state must exist as the render driver only (value elided) — the authority is the module-level committed book; the setState flushes blocked visuals in the same commit as the save',
 );
 assert.match(
@@ -788,7 +788,7 @@ assert.match(
 );
 assert.match(
   settingsViewSource,
-  /inFlightModelCreates\.committed\.add\(key\);[\s\S]{0,1400}const ackGen = typeof bridge\.models\?\.readModelsReadGeneration === 'function'[\s\S]{0,600}setJustSavedKeys\(prev => \{/,
+  /inFlightModelCreates\.committed\.add\(key\);[\s\S]{0,1400}const ackGen = typeof bridge\.models\?\.readModelsReadGeneration === 'function'[\s\S]{0,600}setJustSavedVersion\(version => version \+ 1\);/,
   'markSaveCommitted must record the identity in the LIVE module book before flushing the render — an unwired book left the refresh-failure branch blind to the batch loop (r5 review: the declared book was never populated); the round-35 exact companion rides the same window; and every booking records its ack-time read START boundary (round-36 review zhuowp P2 round five: a booking without a published seq still needs its post-write fence for the generation release arm)',
   'markSaveCommitted must record the identity in the LIVE module book before flushing the render — an unwired book left the refresh-failure branch blind to the batch loop (r5 review: the declared book was never populated); the round-35 exact companion rides the same window',
 );
@@ -799,7 +799,7 @@ assert.match(
 );
 assert.match(
   settingsViewSource,
-  /inFlightModelCreates\.listed = listed;[\s\S]{0,1600}inFlightModelCreates\.listedPairs = listedPairs;[\s\S]{0,300}if \(failed\) \{[\s\S]{0,700}if \(reconcileFailedReadAgainstRetainedSuccess\(bridge\)\) bumpInFlightRegistryVersion\(\);[\s\S]{0,600}let retired = false;[\s\S]{0,2400}const exactKey = inFlightModelCreates\.exactByKey\.get\(key\);[\s\S]{0,300}const presentGenuine =[\s\S]{0,300}const presentRaw =[\s\S]{0,200}if \(presentRaw && !presentGenuine\) \{[\s\S]{0,500}continue;[\s\S]{0,400}\}[\s\S]{0,600}const floorRetires = inFlightModelCreates\.absentRetirable\.has\(key\);[\s\S]{0,200}if \(!presentGenuine && !floorRetires\) \{[\s\S]{0,400}const bookedSeq = inFlightModelCreates\.requestSeqByKey\.get\(key\);[\s\S]{0,1200}if \(!newerEvidence\) continue;[\s\S]{0,1200}if \(retired\) setJustSavedKeys\(prev => new Set\(prev\)\);/,
+  /inFlightModelCreates\.listed = listed;[\s\S]{0,1600}inFlightModelCreates\.listedPairs = listedPairs;[\s\S]{0,300}if \(failed\) \{[\s\S]{0,700}if \(reconcileFailedReadAgainstRetainedSuccess\(bridge\)\) bumpInFlightRegistryVersion\(\);[\s\S]{0,600}let retired = false;[\s\S]{0,2400}const exactKey = inFlightModelCreates\.exactByKey\.get\(key\);[\s\S]{0,300}const presentGenuine =[\s\S]{0,300}const presentRaw =[\s\S]{0,200}if \(presentRaw && !presentGenuine\) \{[\s\S]{0,500}continue;[\s\S]{0,400}\}[\s\S]{0,600}const floorRetires = inFlightModelCreates\.absentRetirable\.has\(key\);[\s\S]{0,200}if \(!presentGenuine && !floorRetires\) \{[\s\S]{0,400}const bookedSeq = inFlightModelCreates\.requestSeqByKey\.get\(key\);[\s\S]{0,1200}if \(!newerEvidence\) continue;[\s\S]{0,1200}if \(retired\) setJustSavedVersion\(version => version \+ 1\);/,
   'the SettingsView effect must refresh the live listed mirror and retire committed keys on a successful list — present (confirmed, ⑦.8) or absent with the floor (deleted mid-tail, review P2×2: the save chain refresh is a post-upsert read under last-write-wins, so a later successful list lacking the identity means deletion; a stranded reservation would block the legitimate re-add until reload) — with the failed-read freeze preceding both; a retirement must flush one bounded re-render (the retiring commit\'s derived pendingSavedKeys still carries the pre-retirement book, so without the flush the consuming rows stay disabled forever — the r10 absent+floor path proved this live) — and a present-only booking carrying its superseded request seq releases when a NEWER accepted publication (live seq greater than the booked seq) confirms the absence (r13 late-deletion release; observations at or below the booked seq stay without evidence)',
 );
 assert.match(
@@ -842,8 +842,8 @@ assert.match(
 );
 assert.match(
   settingsViewSource,
-  /onSaveCommitted=\{markSaveCommitted\}\s*\n\s*onInFlightRelease=\{bumpInFlightRegistryVersion\} \/>/,
-  'the parent must hand the modal the commit mark — each write path registers its identity only after the save resolves (failure paths stay retryable); the book itself travels through the module, not props',
+  /onSaveCommitted=\{markSaveCommitted\}\s*\n\s*onInFlightRelease=\{notifyInFlightRelease\} \/>/,
+  'the parent must hand the modal the commit mark and the module-level release notifier so a save settling after a full Settings remount rerenders the current instance',
 );
 assert.match(
   settingsViewSource,
@@ -1067,8 +1067,8 @@ assert.match(
 // a behaviorally correct helper.
 assert.match(
   fs.readFileSync(path.join(__dirname, '..', 'src', 'features', 'settings', 'endpoint-model-picker-logic.js'), 'utf8'),
-  /const minimaxLegacyOrigin = 'https:\/\/api\.minimax\.chat';[\s\S]{0,1600}return text\.slice\(0, authorityEnd\)\.toLowerCase\(\) \+ text\.slice\(authorityEnd\);/,
-  'normalizeBaseUrlKey must fold the MiniMax legacy origin swap (migrated_minimax_base_url — api.minimax.chat to api.minimaxi.com, exact origin or legacy prefix plus a slash); the case fold covers scheme+authority only — the path keeps its case, the same contract as the Rust canonical_url_key identity line (r7 review P2: paths are case-sensitive, RFC 3986)',
+  /const minimaxLegacyOrigin = 'https:\/\/api\.minimax\.chat';[\s\S]{0,1600}const hostStart = authority\.lastIndexOf\('@'\) \+ 1;/,
+  'normalizeBaseUrlKey must fold the MiniMax legacy origin swap, then preserve userinfo/path case while folding scheme/host and default ports',
 );
 // The minimax swap (review P2) must sit AFTER the suffix loop and
 // BEFORE the return: positioned by index, immune to comment size.
@@ -1077,10 +1077,10 @@ assert.match(
   const suffixArm = pickerSource.indexOf("while (text.toLowerCase().endsWith('/chat/completions')) {");
   const reStrip = pickerSource.indexOf("while (text.endsWith('/')) text = text.slice(0, -1);", suffixArm);
   const minimax = pickerSource.indexOf("const minimaxLegacyOrigin = 'https://api.minimax.chat';");
-  const ret = pickerSource.indexOf('return text.slice(0, authorityEnd).toLowerCase() + text.slice(authorityEnd);');
+  const ret = pickerSource.indexOf('return `${scheme}://${authority.slice(0, hostStart)}${hostPort}${text.slice(authorityEnd)}`;');
   assert.ok(
     suffixArm >= 0 && reStrip > suffixArm && minimax > reStrip && ret > minimax,
-    'normalizeBaseUrlKey must keep the order idempotent suffix fold → exposed-slash re-trim → minimax swap → scheme+authority-only case fold (the repeated-separator slash folds before the canonical key — review P2)',
+    'normalizeBaseUrlKey must keep the order idempotent suffix fold → exposed-slash re-trim → minimax swap → scheme/host fold with userinfo preservation and default-port removal',
   );
 }
 // Round-16 (zhuowp P2): the identity fold must remap the official OpenAI
@@ -4351,6 +4351,60 @@ async function modalWidth(page, headingText) {
       && (twinGoneState.savedId === 'local-qwen' || twinGoneState.savedId === 'dup-twin-local-qwen'),
     JSON.stringify(twinGoneState));
 
+  // A legacy canonical twin must not mask a newly introduced collision with
+  // a third record. The old global editingConflicted boolean allowed this save.
+  await page.evaluate(async () => {
+    const records = [
+      ['legacy-foo', 'Foo'],
+      ['legacy-twin', 'foo:latest'],
+      ['legacy-target', 'target'],
+    ];
+    for (const [id, model] of records) {
+      await window.__TAURI__.core.invoke('save_model', { model: {
+        id, name: model, preset: 'local_vllm', model,
+        base_url: 'http://127.0.0.1:8333/v1',
+        context_window_tokens: null, max_output_tokens: null,
+        api_key: '', credential_action: 'keep_existing',
+      } });
+    }
+  });
+  await page.evaluate(() => window.TauriBridge.models.setActiveModel(window.__SETTINGS_TEST__.activeModelId()));
+  await sleep(400);
+  await clickRowAction(page, 'Foo', '编辑');
+  await sleep(300);
+  await page.evaluate(() => {
+    const root = document.querySelector('[data-testid="model-form-dialog"]');
+    const input = root && [...root.querySelectorAll('input')].filter(candidate => candidate.value === 'Foo').slice(-1)[0];
+    if (!input) throw new Error('legacy Foo editor not found');
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+    setter.call(input, 'target');
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  await sleep(300);
+  const thirdIdentityState = await page.evaluate(() => {
+    const root = document.querySelector('[data-testid="model-form-dialog"]');
+    const save = root && root.querySelector('[data-testid="model-form-save"]');
+    const hint = root && root.querySelector('[data-testid="model-form-duplicate-hint"]');
+    return {
+      saveDisabled: !!save && save.disabled,
+      hintShown: !!hint,
+      inputs: root ? [...root.querySelectorAll('input')].map(input => input.value) : [],
+      roster: window.__SETTINGS_TEST__.models().filter(item => item.base_url === 'http://127.0.0.1:8333/v1')
+        .map(item => ({ id: item.id, model: item.model, preset: item.preset, firstRun: item.first_run_synthesized })),
+    };
+  });
+  rec('⑦.2d 旧规范重复对不得掩盖与第三条身份的新冲突',
+    thirdIdentityState.saveDisabled && thirdIdentityState.hintShown,
+    JSON.stringify(thirdIdentityState));
+  await clickExact(page, '取消');
+  await page.evaluate(async () => {
+    for (const id of ['legacy-foo', 'legacy-twin', 'legacy-target']) {
+      await window.__TAURI__.core.invoke('delete_model', { id });
+    }
+  });
+  await page.evaluate(() => window.TauriBridge.models.setActiveModel(window.__SETTINGS_TEST__.activeModelId()));
+  await sleep(300);
+
   // ===== r3 复审补全活体场景(在作者注册表之上的三个剩余缺口):
   // ⑦.4 刷新失败分支身份不复活(查册落定即出册,loadModels 吞 list_models
   // 失败清空列表——lane G 实证空列表反而邀请全量重加)、⑦.5a/⑦.5b 在飞禁关
@@ -5978,6 +6032,8 @@ async function modalWidth(page, headingText) {
   const glmSavesBeforeL = await page.evaluate(() =>
     window.__SETTINGS_TEST__.calls.filter(item => item.cmd === 'save_model'
       && item.args && item.args.model && item.args.model.model === 'glm-5-turbo').length);
+  const doubaoWorldBeforeL = await page.evaluate(() =>
+    window.__SETTINGS_TEST__.models().filter(item => item.model === 'doubao-seed-evolving').length);
   await clickExact(page, '添加模型');
   await sleep(300);
   await clickExact(page, '豆包');
@@ -5998,16 +6054,21 @@ async function modalWidth(page, headingText) {
   await sleep(150);
   const glmDraft = await page.evaluate(() =>
     document.querySelector('input[placeholder="输入 API Key"]')?.value || '');
-  // 等旧保存链收尾(doubao 落库恰一笔)。
-  let doubaoSavesAfterL = doubaoSavesBeforeL;
-  for (let i = 0; i < 40; i += 1) {
-    doubaoSavesAfterL = await page.evaluate(() =>
-      window.__SETTINGS_TEST__.calls.filter(item => item.cmd === 'save_model'
-        && item.args && item.args.model && item.args.model.model === 'doubao-seed-evolving').length);
-    if (doubaoSavesAfterL === doubaoSavesBeforeL + 1) break;
+  // Wait for persistence, not merely the IPC invocation: the assertion below
+  // must run after the delayed completion had a chance to close the new dialog.
+  let doubaoLateCompletion = { saves: doubaoSavesBeforeL, world: doubaoWorldBeforeL };
+  for (let i = 0; i < 60; i += 1) {
+    doubaoLateCompletion = await page.evaluate(() => ({
+      saves: window.__SETTINGS_TEST__.calls.filter(item => item.cmd === 'save_model'
+        && item.args && item.args.model && item.args.model.model === 'doubao-seed-evolving').length,
+      world: window.__SETTINGS_TEST__.models().filter(item => item.model === 'doubao-seed-evolving').length,
+    }));
+    if (doubaoLateCompletion.saves === doubaoSavesBeforeL + 1
+      && doubaoLateCompletion.world === doubaoWorldBeforeL + 1) break;
     await sleep(100);
   }
-  await sleep(300); // 迟到成功路径(bookSaveOutcome+epoch 门)已走完
+  await sleep(300); // allow the bookSaveOutcome+epoch tail to finish
+  const doubaoSavesAfterL = doubaoLateCompletion.saves;
   const newerDialog = await page.evaluate(draft => {
     const root = document.querySelector('[data-testid="model-form-dialog"]');
     const key = root && root.querySelector('input[placeholder="输入 API Key"]');
@@ -6024,9 +6085,20 @@ async function modalWidth(page, headingText) {
   await page.evaluate(() => window.__SETTINGS_TEST__.setSaveModelDelay(0));
   rec('⑦.9l 迟到的保存成功不得关闭新弹窗:完成绑定提交弹窗代数,新编辑器草稿原样保留(旧保存恰一笔、新草稿零落库)',
     doubaoSavesAfterL === doubaoSavesBeforeL + 1
+      && doubaoLateCompletion.world === doubaoWorldBeforeL + 1
       && newerDialog.dialogStillOpen && newerDialog.draftIntact
       && newerDialog.glmSaves === glmSavesBeforeL,
     JSON.stringify({ doubao: doubaoSavesAfterL, newerDialog }));
+
+  // The late-save scenario must leave no persisted identity behind for the
+  // failed-save re-add scenarios below.
+  await page.evaluate(async () => {
+    const saved = window.__SETTINGS_TEST__.models()
+      .filter(item => item.model === 'doubao-seed-evolving');
+    for (const item of saved) await window.__TAURI__.core.invoke('delete_model', { id: item.id });
+  });
+  await page.evaluate(() => window.TauriBridge.models.setActiveModel(window.__SETTINGS_TEST__.activeModelId()));
+  await sleep(300);
 
   // ===== ⑦.9n review round-13 P3-G (a reopened form can stay disabled
   // after the earlier save fails) + ⑦.9o (a connection test result must
@@ -6039,6 +6111,8 @@ async function modalWidth(page, headingText) {
   const doubaoSavesBeforeN = await page.evaluate(() =>
     window.__SETTINGS_TEST__.calls.filter(item => item.cmd === 'save_model'
       && item.args && item.args.model && item.args.model.model === 'doubao-seed-evolving').length);
+  const doubaoWorldBeforeN = await page.evaluate(() =>
+    window.__SETTINGS_TEST__.models().filter(item => item.model === 'doubao-seed-evolving').length);
   await clickExact(page, '添加模型');
   await sleep(300);
   await clickExact(page, '豆包');
@@ -6078,16 +6152,65 @@ async function modalWidth(page, headingText) {
   }), doubaoSavesBeforeN);
   const failedSaves = worldCounts.failedSaves;
   const window_doubao_world_count = worldCounts.worldCount;
-  const doubaoWorldBefore = await page.evaluate(() =>
-    window.__SETTINGS_TEST__.models().filter(item => item.model === 'doubao-seed-evolving').length);
   await page.evaluate(() => document.querySelector('[data-testid="model-form-cancel"]')?.click());
   await sleep(200);
   await page.evaluate(() => { window.__SETTINGS_TEST__.setSaveModelError(null); window.__SETTINGS_TEST__.setSaveModelDelay(0); });
   rec('⑦.9n 失败保存在飞取消后重开同身份表单:簿释放对重开实例可见,失败落定后 Save 自动恢复可用(失败仅一次尝试、零落库)',
     reopenedBlocked.disabledWhilePending && !reopenedAfter.disabledAfterSettle
       && failedSaves === doubaoSavesBeforeN + 1
-      && window_doubao_world_count === doubaoWorldBefore,
-    JSON.stringify({ reopenedBlocked, reopenedAfter, failedSaves, before: doubaoSavesBeforeN, world: window_doubao_world_count, worldBefore: doubaoWorldBefore }));
+      && window_doubao_world_count === doubaoWorldBeforeN,
+    JSON.stringify({ reopenedBlocked, reopenedAfter, failedSaves, before: doubaoSavesBeforeN, world: window_doubao_world_count, worldBefore: doubaoWorldBeforeN }));
+
+  // A full Settings unmount must not strand the release notification on the
+  // old instance. Reopen the same form while the failed save is still pending.
+  await page.evaluate(() => {
+    window.__SETTINGS_TEST__.setSaveModelError('boom-settings-remount');
+    window.__SETTINGS_TEST__.setSaveModelDelay(1500);
+  });
+  await clickExact(page, '添加模型');
+  await sleep(300);
+  await clickExact(page, '豆包');
+  await sleep(300);
+  const remountKeyInput = await page.$('input[placeholder="输入 API Key"]');
+  await remountKeyInput.type('sk-remount');
+  await sleep(150);
+  await page.evaluate(() => document.querySelector('[data-testid="model-form-save"]').click());
+  await sleep(300);
+  await page.evaluate(() => document.querySelector('[data-testid="model-form-cancel"]')?.click());
+  await sleep(100);
+  await page.evaluate(() => document.querySelector('[data-testid="settings-close"]').click());
+  await sleep(250);
+  await page.evaluate(() => {
+    const button = [...document.querySelectorAll('button[title="设置"]')].pop();
+    if (button) button.click();
+  });
+  await page.waitForFunction(() => document.querySelector('[data-testid="app-root"]')?.getAttribute('data-current-view') === 'settings');
+  await page.click('[data-testid="settings-section-model"]');
+  await sleep(300);
+  await clickExact(page, '添加模型');
+  await sleep(300);
+  await clickExact(page, '豆包');
+  await sleep(300);
+  const remountKeyInputAfter = await page.$('input[placeholder="输入 API Key"]');
+  await remountKeyInputAfter.type('sk-remount');
+  await sleep(150);
+  let remountRelease = { disabled: true };
+  for (let i = 0; i < 40; i += 1) {
+    remountRelease = await page.evaluate(() => {
+      const save = document.querySelector('[data-testid="model-form-save"]');
+      return { disabled: !save || save.disabled };
+    });
+    if (!remountRelease.disabled) break;
+    await sleep(100);
+  }
+  rec('⑦.9n2 整个设置页重挂载后失败保存落定仍自动释放 Save',
+    !remountRelease.disabled, JSON.stringify(remountRelease));
+  await page.evaluate(() => document.querySelector('[data-testid="model-form-cancel"]')?.click());
+  await page.evaluate(() => {
+    window.__SETTINGS_TEST__.setSaveModelError(null);
+    window.__SETTINGS_TEST__.setSaveModelDelay(0);
+  });
+  await sleep(200);
 
   // ⑦.9o:测试结果随生效输入失效——同 URL 下 key 变化使已显示的结果清回默认提示。
   // normalize 以应用 i18n 文案覆盖 peer message(code ok → connectionMessages.ok),

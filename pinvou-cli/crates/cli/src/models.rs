@@ -1903,6 +1903,11 @@ fn edit<S: CredentialStore>(
                     let previous = store
                         .get_authoritative(&reference)
                         .map_err(|error| error.user_message())?;
+                    let previous = honest_reference_get(store, &reference, previous, || {
+                        "the previous credential could not be verified because the OS keyring is unreachable; \
+                         refusing to replace it — the saved configuration is left unchanged"
+                            .to_string()
+                    })?;
                     *written.borrow_mut() = Some((reference.clone(), previous));
                     store
                         .set(&reference, key)
@@ -10722,6 +10727,45 @@ mod tests {
             .expect("the record survives the refusal");
         assert_eq!(
             kept.credential_state,
+            CredentialState::Configured,
+            "the working credential posture is untouched"
+        );
+    }
+
+    #[test]
+    fn edit_replace_refuses_when_the_keyring_miss_is_ambiguous() {
+        let _env_lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _home = TempHome::new("edit-replace-keyring-unreachable");
+        let _key = TempEnv::set("MODELS_UNIT_TEST_KEY", "sk-old");
+        let store = RecordingStore::new();
+        let id = add_model(
+            &store,
+            "Rot",
+            "M",
+            "https://api.deepseek.com",
+            Some("MODELS_UNIT_TEST_KEY"),
+        );
+        let _new = TempEnv::set("MODELS_UNIT_TEST_KEY", "sk-new");
+        let unreachable = RecordingStore::unreachable_keyring();
+
+        let result = edit_credential(&unreachable, &id, Some("MODELS_UNIT_TEST_KEY"), false);
+
+        let error = result.expect_err("an ambiguous miss must refuse the replacement");
+        assert_eq!(error.exit_code(), ExitCode::Failed);
+        assert!(error.to_string().contains("OS keyring is unreachable"));
+        assert!(
+            unreachable
+                .operations()
+                .iter()
+                .all(|op| !op.starts_with("set:")),
+            "the refusal must precede the keyring overwrite: {:?}",
+            unreachable.operations()
+        );
+        assert_eq!(
+            UserPrefs::load()
+                .model_by_id(&id)
+                .expect("the record survives")
+                .credential_state,
             CredentialState::Configured,
             "the working credential posture is untouched"
         );

@@ -615,11 +615,9 @@ impl SavedModel {
     /// is_openai_route 三事实折叠），身份必须同折——否则官方
     /// `gpt-6.1-sol` 条目与经自定义 Responses 表单落库的同目的地记录各存
     /// 一行。非 GPT id、非官方主机保持 Chat 线；显式 endpoint_mode 仍优先
-    /// 于推导臂（线的权威），但不再持有私有身份拼写——Chat 族显式拼写
-    /// （`chat`/`full_chat_completions`）经 canonical_route_key 折到派生臂
-    /// 的空键，显式与隐式 Chat 在同一 (model, base_url) 收敛为一个身份
-    /// （round-16b follow-up, Jensen+zhuowp P2）。两谓词迁自 bridge.rs
-    /// （单一定义，见 model.rs）。
+    /// 于推导臂。已识别的显式声明经 canonical_route_key 映射到实际 provider
+    /// 线；未知声明为兼容旧配置继续走下方推导臂，不会把 Responses 配置
+    /// 静默降为 Chat。两谓词迁自 bridge.rs（单一定义，见 model.rs）。
     /// 与前端 effectiveRouteKey / savedModelEffectiveRoute 同一契约。
     pub fn effective_route(&self) -> String {
         // 官方 DeepSeek 端点的 provider 优先级（zhuowp 03:29Z P2 +
@@ -647,11 +645,11 @@ impl SavedModel {
                 // routes; every other mapped vendor (including `openai` on
                 // an Anthropic-preset record) rides Chat. Without the vendor
                 // precedence the fold false-merges both directions.
-                return canonical_route_key(
-                    &mode.to_lowercase(),
-                    self.preset,
-                    self.vendor.as_deref(),
-                );
+                if let Some(route) =
+                    canonical_route_key(&mode.to_lowercase(), self.preset, self.vendor.as_deref())
+                {
+                    return route;
+                }
             }
         }
         // 隐式臂镜像 engine_route_provider 的真实合成（round-19
@@ -2943,8 +2941,15 @@ mod tests {
         record.endpoint_mode = Some("Anthropic_Messages".into());
         assert_eq!(
             record.effective_route(),
+            "",
+            "a non-Responses declaration follows the OpenAI vendor's Chat route"
+        );
+        record.vendor = None;
+        record.preset = ModelPreset::Anthropic;
+        assert_eq!(
+            record.effective_route(),
             "anthropic_messages",
-            "an explicit endpoint_mode wins over every derived arm"
+            "the same declaration on an Anthropic preset selects Messages"
         );
     }
 
@@ -3516,30 +3521,32 @@ mod tests {
         assert_eq!(prefs.advanced.saved_models.len(), 2);
     }
 
-    /// The effective route is part of the identity (review P2): the same
-    /// model at the same base URL under a different endpoint_mode is a
-    /// genuinely distinct record — a gateway can serve both protocols —
-    /// while the same mode still conflicts.
     #[test]
-    fn upsert_identity_spans_the_endpoint_mode() {
+    fn upsert_identity_uses_effective_route_for_mode_aliases() {
         let mut prefs = UserPrefs::default();
         prefs.advanced.saved_models.clear();
-        let mut anthived = saved_record("anthropic", "glm-5", "https://example.test/v1");
-        anthived.endpoint_mode = Some("anthropic".into());
-        let _ = prefs.upsert_model(anthived);
+        let mut messages = saved_record("messages", "shared", "https://gateway.test/v1");
+        messages.preset = ModelPreset::Anthropic;
+        messages.endpoint_mode = Some("anthropic".into());
+        let _ = prefs.upsert_model(messages);
 
-        // Same model+URL under the default route: a distinct identity.
-        let fresh = prefs.upsert_model(saved_record("default", "glm-5", "https://example.test/v1"));
-        assert!(fresh.is_ok(), "a different route is a new identity");
-        assert_eq!(prefs.advanced.saved_models.len(), 2);
-
-        // The same route as an existing record still conflicts.
-        let mut second = saved_record("anthropic-2", "glm-5", "https://example.test/v1");
-        second.endpoint_mode = Some("anthropic".into());
+        let mut alias = saved_record("alias", "shared", "https://gateway.test/v1");
+        alias.preset = ModelPreset::Anthropic;
+        alias.endpoint_mode = Some("anthropic_messages".into());
         let error = prefs
-            .upsert_model(second)
-            .expect_err("the same route conflicts");
+            .upsert_model(alias)
+            .expect_err("both spellings select the same Messages wire");
         assert!(error.contains("already exists"), "{error}");
+        assert_eq!(prefs.advanced.saved_models.len(), 1);
+
+        let mut chat = saved_record("chat", "shared", "https://gateway.test/v1");
+        chat.preset = ModelPreset::OpenaiCompatible;
+        chat.endpoint_mode = Some("anthropic_messages".into());
+        let result = prefs.upsert_model(chat);
+        assert!(
+            result.is_ok(),
+            "the same mode spelling on a Chat preset is a distinct wire: {result:?}"
+        );
         assert_eq!(prefs.advanced.saved_models.len(), 2);
     }
 
@@ -3568,6 +3575,45 @@ mod tests {
             2,
             "a path-casing difference is a different identity"
         );
+    }
+
+    #[test]
+    fn upsert_folds_explicit_default_ports() {
+        for (plain, explicit) in [
+            ("http://gw.test/v1", "http://gw.test:80/v1"),
+            ("https://gw.test/v1", "https://gw.test:443/v1"),
+            ("http://[::1]/v1", "http://[::1]:80/v1"),
+        ] {
+            let mut prefs = UserPrefs::default();
+            prefs.advanced.saved_models.clear();
+            let _ = prefs.upsert_model(saved_record("plain", "shared", plain));
+            let error = prefs
+                .upsert_model(saved_record("explicit", "shared", explicit))
+                .expect_err("an explicit default port is the same transport endpoint");
+            assert!(error.contains("already exists"), "{error}");
+            assert_eq!(prefs.advanced.saved_models.len(), 1);
+        }
+    }
+
+    #[test]
+    fn upsert_preserves_case_sensitive_url_userinfo() {
+        let mut prefs = UserPrefs::default();
+        prefs.advanced.saved_models.clear();
+        let _ = prefs.upsert_model(saved_record(
+            "upper",
+            "shared",
+            "https://User@gateway.test/v1",
+        ));
+        let result = prefs.upsert_model(saved_record(
+            "lower",
+            "shared",
+            "https://user@gateway.test/v1",
+        ));
+        assert!(
+            result.is_ok(),
+            "URL userinfo is case-sensitive and must remain distinct: {result:?}"
+        );
+        assert_eq!(prefs.advanced.saved_models.len(), 2);
     }
 
     #[test]

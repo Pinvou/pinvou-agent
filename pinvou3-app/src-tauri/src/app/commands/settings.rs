@@ -192,6 +192,16 @@ pub(super) fn apply_model_credential(
                     } else {
                         None
                     };
+                    if previous.is_none()
+                        && old.is_some()
+                        && store.os_keyring_unreachable(&reference)
+                    {
+                        return Err(
+                            "the previous credential could not be verified because the OS keyring is unreachable; \
+                             refusing to replace it — the saved configuration is left unchanged"
+                                .to_string(),
+                        );
+                    }
                     store.set(&reference, &key).map_err(|e| e.user_message())?;
                     // Round-36 review (zhuowp P2 / J P2): a VERIFIED prior
                     // absence is recovery-relevant too — a failed commit

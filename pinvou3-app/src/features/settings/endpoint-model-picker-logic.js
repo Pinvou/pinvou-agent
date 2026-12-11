@@ -109,18 +109,30 @@ const normalizeBaseUrlKey = baseUrl => {
       text = 'https://api.minimaxi.com' + text.slice(minimaxLegacyOrigin.length);
     }
   }
-  // Hosts are case-insensitive (DNS), but paths are case-sensitive
-  // (RFC 3986 §6.2.2.1 / §3.3): a gateway path segment can be a
-  // tenant/resource id, so two case-variant paths are two distinct
-  // endpoints. Fold the scheme+authority only and keep the path's case —
-  // the same contract as the Rust canonical_url_key identity line
-  // (review P2: a path-casing difference must not merge two endpoints).
+  // Preserve case-sensitive userinfo and paths. Only scheme/host are
+  // case-folded; an explicit default port is the same transport endpoint.
   const schemeEnd = text.indexOf('://');
   if (schemeEnd === -1) return text.toLowerCase();
+  const scheme = text.slice(0, schemeEnd).toLowerCase();
   const authorityStart = schemeEnd + 3;
   const slash = text.indexOf('/', authorityStart);
   const authorityEnd = slash === -1 ? text.length : slash;
-  return text.slice(0, authorityEnd).toLowerCase() + text.slice(authorityEnd);
+  const authority = text.slice(authorityStart, authorityEnd);
+  const hostStart = authority.lastIndexOf('@') + 1;
+  let hostPort = authority.slice(hostStart).toLowerCase();
+  const defaultPort = scheme === 'http' ? '80' : (scheme === 'https' ? '443' : '');
+  const bracketEnd = hostPort.startsWith('[') ? hostPort.indexOf(']') : -1;
+  const hostColon = hostPort.lastIndexOf(':');
+  const hasSingleHostColon = hostPort.indexOf(':') === hostColon;
+  const hostLength = hostPort.startsWith('[')
+    ? (bracketEnd === -1 ? hostPort.length : bracketEnd + 1)
+    : (hasSingleHostColon && hostColon !== -1 ? hostColon : hostPort.length);
+  const validAuthority = !hostPort.startsWith('[') || bracketEnd !== -1;
+  if (defaultPort && validAuthority && (hostPort.startsWith('[') || hasSingleHostColon)
+    && hostPort.slice(hostLength) === `:${defaultPort}`) {
+    hostPort = hostPort.slice(0, hostLength);
+  }
+  return `${scheme}://${authority.slice(0, hostStart)}${hostPort}${text.slice(authorityEnd)}`;
 };
 
 /**
@@ -175,6 +187,14 @@ export const VENDOR_ROUTE_BY_PROVIDER_GROUP = {
   gemini: '',
   google: '',
 };
+
+const RECOGNIZED_EXPLICIT_MODES = new Set([
+  'openai_responses',
+  'chat',
+  'full_chat_completions',
+  'anthropic',
+  'anthropic_messages',
+]);
 
 export function isOpenaiResponsesWireModelId(modelId) {
   const lower = String(modelId || '').trim().toLowerCase();
@@ -243,6 +263,10 @@ export function isOfficialDeepSeekBaseUrl(baseUrl) {
   // equivalent quantified pattern.
   let normalized = String(baseUrl || '').trim();
   while (normalized.endsWith('/')) normalized = normalized.slice(0, -1);
+  while (normalized.toLowerCase().endsWith('/chat/completions')) {
+    normalized = normalized.slice(0, -'/chat/completions'.length);
+    while (normalized.endsWith('/')) normalized = normalized.slice(0, -1);
+  }
   while (normalized.endsWith('/beta')) normalized = normalized.slice(0, -'/beta'.length);
   while (normalized.endsWith('/v1')) normalized = normalized.slice(0, -'/v1'.length);
   return normalized.toLowerCase() === 'https://api.deepseek.com';
@@ -266,7 +290,7 @@ export function isOfficialDeepSeekBaseUrl(baseUrl) {
  * three facts — otherwise the official `gpt-6.1-sol` entry and the same
  * destination added through the custom Responses form save as two rows
  * for one wire. Non-GPT ids and aggregator hosts stay Chat, and the
- * explicit endpoint_mode still wins over the derived arm. This form-side
+ * recognized explicit endpoint_mode still wins over the derived arm. This form-side
  * fold takes the four UI inputs only; the vendor-stamped leg of the
  * engine's route check is carried by the record fold below
  * (savedModelEffectiveRoute), which mirrors SavedModel::effective_route.
@@ -279,39 +303,11 @@ export function isOfficialDeepSeekBaseUrl(baseUrl) {
 export function effectiveRouteKey(endpointMode, preset, modelId, baseUrl, vendor) {
   const explicit = (endpointMode || '').trim().toLowerCase();
   if (explicit) {
-    // Round-16b follow-up (Jensen+zhuowp P2): the explicit mode keeps its
-    // WIRE authority but not a private identity spelling — the Chat family's
-    // explicit spellings (`chat`, the catalog's full-URL mode
-    // `full_chat_completions`) fold to the key of the wire the record
-    // actually selects, or an explicit Chat record and an implicit Chat
-    // record for the same (model, base_url) pass every dedup guard as
-    // "distinct" while the bridge runs both on the same wire. CONDITIONED
-    // ON THE ACTUAL WIRE (Jensen 14:39Z P2), and the condition itself is
-    // VENDOR-BEFORE-PRESET (Jensen 15:16Z P2): `Bridge::provider()`
-    // resolves the saved vendor before its preset match, and only the
-    // `anthropic`|`claude` vendor arm is a native Messages route — a
-    // Messages record carrying a retained `chat` spelling folds to the
-    // Messages key whether that comes from its vendor or its preset, while
-    // a vendor that maps to a Chat provider (including `vendor = "openai"`
-    // on an Anthropic-preset record) folds to the empty Chat key even
-    // though the preset alone would say Messages. RECOGNIZED-VENDORS-ONLY
-    // (Jensen 16:18Z P2): the dispatch maps a vendor outside the
-    // recognized table (prefs/model.rs `vendor_provider`) to `None` and
-    // CONTINUES to its preset match — unknown relay stamps on an
-    // Anthropic-preset record still ride native Messages at runtime, so
-    // booking their empty Chat key falsely collides them with a vendorless
-    // Chat sibling at the same (model, base_url). Unknown vendor metadata
-    // takes the same preset fallback as the dispatch. Unknown modes keep their
-    // verbatim spelling (fail-safe distinctness); `responses`/`anthropic`
-    // families keep verbatim too — the engine's wire treatment does not
-    // follow the identity for those families today, so folding them here
-    // would book an identity the wire never selected. Rust mirror:
-    // prefs/model.rs canonical_route_key (pinned mechanically below).
-    if (explicit === 'chat' || explicit === 'full_chat_completions') {
+    // Recognized declarations map to the actual vendor/preset wire.
+    // Unknown metadata falls through to the derived compatibility path.
+    if (explicit === 'openai_responses') return 'openai_responses';
+    if (RECOGNIZED_EXPLICIT_MODES.has(explicit)) {
       const mapped = (vendor || '').trim().toLowerCase();
-      // Own-property membership (Jensen 18:51Z P2): a plain object inherits
-      // 'constructor' and '__proto__', so a free-form stamp with either
-      // spelling must NOT read as a recognized route.
       const recognized = Object.prototype.hasOwnProperty.call(
         VENDOR_ROUTE_BY_PROVIDER_GROUP,
         mapped,
@@ -321,7 +317,7 @@ export function effectiveRouteKey(endpointMode, preset, modelId, baseUrl, vendor
       if (recognized !== undefined) return recognized;
       return preset === 'anthropic' ? 'anthropic_messages' : '';
     }
-    return explicit;
+    // Unknown metadata follows the derived route for backward compatibility.
   }
   // Three-protocol fold (review P2): the Responses preset runs the
   // Responses wire, the anthropic preset runs the native Messages wire,
@@ -352,10 +348,8 @@ export function effectiveRouteKey(endpointMode, preset, modelId, baseUrl, vendor
  * vendor implies the openai preset — but CLI/native-created records can,
  * so the record-derived key books mirror the engine fold exactly.
  *
- * Precedence mirrors the Rust arm exactly (J round-16 P3 parity): an
- * explicit endpoint_mode wins FIRST, before the vendor-stamped leg is
- * even consulted — a record that explicitly configures a wire keeps that
- * wire regardless of a retained stamp, on both layers.
+ * Recognized explicit modes are resolved before the derived arms. Unknown
+ * values retain the derived routing used before explicit modes were honored.
  * @param {{endpoint_mode?: string|null, preset?: string|null, model?: string|null, base_url?: string|null, vendor?: string|null}} model SavedModel-shaped record.
  * @returns {string} Route key ('' = default Chat Completions wire).
  */
@@ -370,7 +364,10 @@ export function savedModelEffectiveRoute(model) {
   // openai_responses preset, or an explicit mode spelling.
   if (isOfficialDeepSeekBaseUrl(record.base_url)) return '';
   if ((record.endpoint_mode || '').trim()) {
-    return effectiveRouteKey(record.endpoint_mode, record.preset, record.model, record.base_url, record.vendor);
+    const explicit = record.endpoint_mode.trim().toLowerCase();
+    if (RECOGNIZED_EXPLICIT_MODES.has(explicit)) {
+      return effectiveRouteKey(explicit, record.preset, record.model, record.base_url, record.vendor);
+    }
   }
   // Omitted-mode arm mirrors the ENGINE'S FULL COMPOSITE (Jensen 18:51Z P2
   // + the two follow-ups): engine_route_provider = uses_responses_wire()
@@ -398,7 +395,7 @@ export function savedModelEffectiveRoute(model) {
     return 'openai_responses';
   }
   if (vendorRoute !== undefined) return vendorRoute;
-  return effectiveRouteKey(record.endpoint_mode, record.preset, record.model, record.base_url);
+  return effectiveRouteKey(null, record.preset, record.model, record.base_url);
 }
 
 /**
