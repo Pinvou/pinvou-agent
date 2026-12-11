@@ -299,6 +299,11 @@ const TAURI_VALUE_FLAGS = new Set([
 function tauriCommandIndex(args) {
   for (let index = 0; index < args.length; index += 1) {
     const argument = args[index];
+    // Post-`--` tokens are positionals upstream (clap's end-of-options
+    // rule): a `build`/`bundle` spelled after `--` is never applied as the
+    // subcommand, so the scan must not classify it. The same rule stops
+    // every scanner below.
+    if (argument === "--") break;
     if (TAURI_VALUE_FLAGS.has(argument)) {
       index += 1;
       continue;
@@ -368,6 +373,11 @@ function shortGroupValue(args, index, flagChar) {
 function configSpecs(args) {
   const specs = [];
   for (let index = 0; index < args.length; index += 1) {
+    // Post-`--` tokens are positionals: a config spelled there is never
+    // loaded by the CLI, so the gate must not see it (engaging on it would
+    // take the skip path for an argv whose merged config carries no staging
+    // overrides — installers without the runtime).
+    if (args[index] === "--") break;
     if (args[index] === "--config" || args[index] === "-c") {
       if (!args[index + 1]) throw new Error("--config 缺少配置值");
       specs.push(args[index + 1]);
@@ -415,6 +425,9 @@ function windowsBundleTargets(args) {
   const explicit = [];
   for (let index = 0; index < args.length; index += 1) {
     const argument = args[index];
+    // Post-`--` tokens are positionals: a bundle list spelled there is never
+    // applied by the CLI, so it must not enable the exactly-nsis skip path.
+    if (argument === "--") break;
     if (argument === "--bundles" || argument === "-b") {
       if (!args[index + 1]) throw new Error(`${argument} 缺少 bundle 类型`);
       // `--bundles` is a multi-value option upstream (`-b, --bundles
@@ -885,22 +898,33 @@ function isSpaceFormGroupBundles(argument) {
 function extractBundlesNone(args) {
   const rest = [];
   let none = false;
+  // Post-`--` tokens are positionals: a `none` request spelled there is
+  // never applied by the CLI, so absorbing it (and injecting `--no-bundle`
+  // for it) would rewrite an argv the CLI runs verbatim. Stop CLASSIFYING
+  // at the mark, but keep pushing the remaining tokens through unchanged —
+  // this function builds the argv the CLI receives.
+  let endOfOptions = false;
   for (let index = 0; index < args.length; index += 1) {
     const argument = args[index];
+    if (argument === "--") endOfOptions = true;
     if (
-      (argument === "--bundles" || argument === "-b")
+      !endOfOptions
+      && (argument === "--bundles" || argument === "-b")
       && args[index + 1] === "none"
     ) {
       none = true;
       index += 1;
     } else if (
-      argument === "--bundles=none"
-      || argument === "-b=none"
-      // Attached-short value, same spelling `windowsBundleTargets` reads:
-      // only the exact lowercase `none` is the wrapper-owned request; any
-      // other attached value (including case variants) fails upstream's
-      // value validation.
-      || (argument.startsWith("-b") && argument.length > 2 && argument.slice(2) === "none")
+      !endOfOptions
+      && (
+        argument === "--bundles=none"
+        || argument === "-b=none"
+        // Attached-short value, same spelling `windowsBundleTargets` reads:
+        // only the exact lowercase `none` is the wrapper-owned request; any
+        // other attached value (including case variants) fails upstream's
+        // value validation.
+        || (argument.startsWith("-b") && argument.length > 2 && argument.slice(2) === "none")
+      )
     ) {
       none = true;
     } else {
@@ -908,7 +932,7 @@ function extractBundlesNone(args) {
       // (`-dbnone`, or `-db none` — boolean shorts before `b`, probed
       // upstream as bundles=none). Same absorption family as `-bnone`; any
       // other group value is a real bundle request and stays for the CLI.
-      const group = shortGroupValue(args, index, "b");
+      const group = endOfOptions ? null : shortGroupValue(args, index, "b");
       if (group && group.value === "none") {
         none = true;
         if (group.consumesNext) index += 1;
@@ -1122,6 +1146,9 @@ function targetTriple(args) {
   let triple = null;
   for (let i = 0; i < args.length; i += 1) {
     const argument = args[i];
+    // Post-`--` tokens are runner positionals: a target spelled there is
+    // never applied by the CLI, so the scan must not classify it.
+    if (argument === "--") break;
     if (argument === "--target" || argument === "-t") {
       // A missing value, or a next token that is another flag, is reported as
       // such; otherwise `--bundles` would be parsed as the machine segment and
