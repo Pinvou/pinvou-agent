@@ -20,7 +20,7 @@ export function spawnNdjsonChild({
     env,
   });
   let stdout = '';
-  let stderrOutput = '';
+  let stderrTail = Buffer.alloc(0);
   let nextId = 1;
   const pending = new Map();
   const responses = [];
@@ -30,15 +30,19 @@ export function spawnNdjsonChild({
   let stdoutBytes = 0;
   // Diagnostics embed the child's stderr verbatim; a chatty child (the
   // wrapper logs phase diagnostics on every lifecycle edge) would grow this
-  // without bound for the whole child lifetime. Keep the last 64 KiB - far
-  // above any assertion content the consumers match on - plus the running
-  // byte count so truncation stays visible.
+  // without bound for the whole child lifetime. Keep the last 64 KiB of raw
+  // bytes - far above any assertion content the consumers match on - plus the
+  // running byte count so truncation stays visible.
   const STDERR_TAIL_BYTES = 64 * 1024;
   let stderrBytes = 0;
   let lastStdoutAt = null;
   let malformedLines = 0;
   // Kept (bounded excerpt only) so a dropped line is inspectable by a caller
-  // instead of vanishing; never holds protocol params or env.
+  // instead of vanishing; never holds protocol params or env. A garbage-line
+  // flood would grow the store without bound for the whole child lifetime, so
+  // only the first MALFORMED_EXCERPT_LIMIT excerpts are retained while the
+  // malformedLines counter keeps the true total.
+  const MALFORMED_EXCERPT_LIMIT = 50;
   const malformed = [];
   const state = { exited: false, closed: false };
   lifecycle.set(child, state);
@@ -100,7 +104,7 @@ export function spawnNdjsonChild({
       if (!waiter) continue;
       const observation = diagnostic();
       const error = new Error(
-        `ndjson child closed before answering request ${id}; child stderr: ${stderrOutput}; observation: ${JSON.stringify(observation)}`,
+        `ndjson child closed before answering request ${id}; child stderr: ${stderrText()}; observation: ${JSON.stringify(observation)}`,
       );
       error.childDiagnostic = observation;
       // A caller that started a request and then abandoned it without ever
@@ -123,7 +127,17 @@ export function spawnNdjsonChild({
     return waiter;
   };
 
-  child.stderr?.on('data', (chunk) => { stderrBytes += chunk.length; stderrOutput = (stderrOutput + chunk).slice(-STDERR_TAIL_BYTES); });
+  // The tail is accumulated as bytes: slicing the decoded string would count
+  // UTF-16 code units instead of bytes and would mangle a multi-byte character
+  // split across a chunk boundary. Decoding happens only at report/attach
+  // time; a truncation cut may split one leading multi-byte character, which
+  // is acceptable for diagnostics output.
+  child.stderr?.on('data', (chunk) => {
+    const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    stderrBytes += bytes.length;
+    stderrTail = Buffer.concat([stderrTail, bytes]).subarray(-STDERR_TAIL_BYTES);
+  });
+  const stderrText = () => stderrTail.toString('utf8');
   // Decode incrementally: a multi-byte character split across chunks must not
   // be replaced by U+FFFD before the line is parsed.
   const stdoutDecoder = new StringDecoder('utf8');
@@ -153,7 +167,7 @@ export function spawnNdjsonChild({
         // or its own deadline.
         malformedLines++;
         const excerpt = line.slice(0, 200);
-        malformed.push({ error: error.message, line: excerpt });
+        if (malformed.length < MALFORMED_EXCERPT_LIMIT) malformed.push({ error: error.message, line: excerpt });
         process.stderr.write(
           `[ndjson-child-driver] dropped a non-JSON stdout line: ${error.message}; line: ${excerpt}\n`,
         );
@@ -200,7 +214,7 @@ export function spawnNdjsonChild({
           observer_loop_max_delay_ms: Math.round(observerDelay.max / 1e6),
           child_exit_code: child.exitCode,
         });
-        const error = new Error(`${label} timed out after ${requestTimeoutMs}ms (request ${id}); observer: ${observer}; child stderr: ${stderrOutput}; observation: ${JSON.stringify(observation)}`);
+        const error = new Error(`${label} timed out after ${requestTimeoutMs}ms (request ${id}); observer: ${observer}; child stderr: ${stderrText()}; observation: ${JSON.stringify(observation)}`);
         error.childDiagnostic = observation;
         reject(error);
       }, requestTimeoutMs);
@@ -216,9 +230,10 @@ export function spawnNdjsonChild({
   return {
     child,
     responses,
-    stderrText: () => stderrOutput,
+    stderrText,
     diagnostic,
     droppedLines: () => malformed.map((entry) => ({ ...entry })),
+    droppedLineCount: () => malformedLines,
     send,
     notify(method, params = {}) {
       send({ jsonrpc: '2.0', method, params });
