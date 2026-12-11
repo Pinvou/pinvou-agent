@@ -134,10 +134,20 @@ async function listWebpFiles(directory) {
     }
     if (entry.isDirectory()) {
       files.push(...await listWebpFiles(entryPath));
-    } else if (entry.isFile() && entry.name.toLowerCase().endsWith('.webp')) {
-      // Case-insensitive: a stray `stray.WEBP` is still a WebP asset and must
-      // not ride through the unregistered-atlas scan on a case-only rename.
-      files.push(entryPath);
+    } else if (entry.isFile()) {
+      if (entry.name.toLowerCase().endsWith('.webp')) {
+        // Case-insensitive: a stray `stray.WEBP` is still a WebP asset and must
+        // not ride through the unregistered-atlas scan on a case-only rename.
+        files.push(entryPath);
+      }
+    } else {
+      // Neither symlink, directory nor regular file (FIFO, socket, device):
+      // the registered-slot legs refuse such entries outright, and a FIFO
+      // named `*.webp` must not be silently invisible to this scan — flag it
+      // like a symlink instead of skipping it without a sound (the scan never
+      // reads entries, so there is no wedge, but a non-regular entry is not a
+      // servable asset either).
+      errors.push(`non-regular entry is not allowed in the pet asset tree: ${path.relative(assetRoot, entryPath).replaceAll('\\', '/')}`);
     }
   }
   return files;
@@ -156,14 +166,19 @@ function webpDimensions(buffer) {
     throw new Error('WebP RIFF declared size exceeds the actual file length');
   }
 
+  // The chunk walk stays inside the DECLARED container: an under-declared
+  // size must not let dimensions be sourced from trailing bytes outside it
+  // (a VP8X-only declared region followed by a fake VP8L chunk used to
+  // return the fake chunk's dimensions instead of refusing the stub).
+  const riffEnd = 8 + buffer.readUInt32LE(4);
   let offset = 12;
   let extendedCanvas;
-  while (offset + 8 <= buffer.length) {
+  while (offset + 8 <= riffEnd) {
     const type = buffer.toString('ascii', offset, offset + 4);
     const size = buffer.readUInt32LE(offset + 4);
     const data = offset + 8;
-    if (data + size > buffer.length) {
-      throw new Error('WebP chunk data exceeds the actual file length');
+    if (data + size > riffEnd) {
+      throw new Error('WebP chunk data exceeds the declared RIFF payload');
     }
 
     // An extended-format file records its canvas in VP8X, but the canvas
@@ -211,6 +226,11 @@ async function main() {
 
   let manifest;
   try {
+    // Same symlink discipline as the asset reads below: the manifest is part
+    // of the shipped tree, so a symlinked manifest is a refusal, not
+    // whichever file the link happens to target this build.
+    const manifestStat = await lstat(manifestPath);
+    check(!manifestStat.isSymbolicLink(), symlinkRefusal(manifestPath));
     manifest = JSON.parse(await readFile(manifestPath, 'utf8'));
   } catch (error) {
     // Same separator normalization as every per-pet message: the raw Node
@@ -223,6 +243,8 @@ async function main() {
 
   let registry = null;
   try {
+    const registryStat = await lstat(registryPath);
+    check(!registryStat.isSymbolicLink(), symlinkRefusal(registryPath));
     const registrySource = await readFile(registryPath, 'utf8');
     registry = await loadRegistry(registrySource, manifest);
   } catch (error) {
@@ -230,11 +252,21 @@ async function main() {
   }
 
   if (registry) {
-    const loaderIds = Object.keys(registry.PET_LOADERS);
-    check(sameValues(loaderIds, manifestIds), 'manifest IDs and registry loader keys must match exactly');
-    for (const id of loaderIds) {
-      check(typeof registry.PET_LOADERS[id]?.cover === 'function', `${id} must have a cover loader`);
-      check(typeof registry.PET_LOADERS[id]?.atlas === 'function', `${id} must have an atlas loader`);
+    // A registry module without the PET_LOADERS export used to crash
+    // Object.keys with a bare TypeError, discarding the accumulated report —
+    // the same crash class the non-array manifest guard below fixes.
+    const loaderMap = registry.PET_LOADERS;
+    const loaderIds = loaderMap !== null && typeof loaderMap === 'object'
+      ? Object.keys(loaderMap)
+      : null;
+    if (loaderIds) {
+      check(sameValues(loaderIds, manifestIds), 'manifest IDs and registry loader keys must match exactly');
+      for (const id of loaderIds) {
+        check(typeof registry.PET_LOADERS[id]?.cover === 'function', `${id} must have a cover loader`);
+        check(typeof registry.PET_LOADERS[id]?.atlas === 'function', `${id} must have an atlas loader`);
+      }
+    } else {
+      check(false, 'registry must export a PET_LOADERS loader map');
     }
   }
 
@@ -343,9 +375,14 @@ async function main() {
     // Guard the iteration: a manifest that is not an array already failed
     // validateManifest above, but the raw value flowing into this loop used
     // to crash with a bare TypeError (discarding every accumulated error
-    // message) instead of reaching the formatted report below (probed).
+    // message) instead of reaching the formatted report below (probed). A
+    // JSON array can also carry null (or scalar) elements: guard the member
+    // access the same way — a non-object element is not a releasable pet, so
+    // it fails the same check (probed with a `[null]` manifest).
     for (const pet of Array.isArray(manifest) ? manifest : []) {
-      check(pet.placeholder === false, `${pet.id || 'unknown'} is still marked as a placeholder`);
+      const isObject = pet !== null && typeof pet === 'object';
+      check(isObject && pet.placeholder === false,
+        `${isObject && pet.id ? pet.id : 'unknown'} is still marked as a placeholder`);
     }
     const hashes = atlasBuffers.map(([id, buffer]) => [
       id,
