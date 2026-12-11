@@ -51,15 +51,24 @@ assert.ok(
   buildScript.indexOf("tauri_build::build();") < buildScript.indexOf("compile_for_everything"),
   "the resource note belongs after the tauri-build invocation it describes",
 );
+// The section scan stops at the next section header so a `[` inside a value
+// (e.g. `features = []`) cannot hide a cc line further down the same section.
+const buildDependencies = cargoManifest.slice(
+  cargoManifest.indexOf("[build-dependencies]"),
+  cargoManifest.indexOf("\n[", cargoManifest.indexOf("[build-dependencies]") + 1),
+);
 assert.doesNotMatch(
-  cargoManifest,
-  /\[build-dependencies\][^[]*\bcc\s*=/,
+  buildDependencies,
+  /\bcc\s*=/,
   "the cc build-dependency is unused since the archiver was removed",
 );
 
+// Shape-level guard: any cfg(test...) attribute immediately followed by a
+// #[link(...)] attribute is the workaround's silhouette, whatever the
+// resource crate ends up being renamed to.
 assert.doesNotMatch(
   rustLib,
-  /cfg\(all\(test, target_os = "windows", target_env = "msvc"\)\)\s*\n#\s*\[link\(/,
+  /#\[cfg\([^\n]*\btest\b[^\n]*\)\]\s*\n?\s*#\[link\(/,
   "lib.rs must not re-link the test resource; tauri-build 2.8 covers the harness",
 );
 assert.doesNotMatch(
