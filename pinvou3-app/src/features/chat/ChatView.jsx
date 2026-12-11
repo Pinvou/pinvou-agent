@@ -4745,9 +4745,8 @@ const ToolWelcomeCard = ({ toolId, t, onSend }) => {
                 {(() => {
                   // While busy, Stop is always shown (typing mid-generation
                   // must still allow "stop but keep the draft").
-                  // The send button while busy = steer into the current turn
-                  // (with attachments, local queuing); zap-send moved onto the
-                  // queued chips (one per entry), not the send area.
+                  // While busy, desktop follow-ups may be held in Unsent messages.
+                  // Messages with attachments queue and can be sent from their chip.
                   // While a voice rewrite preview is open, disable the primary send: sending is
                   // funneled into the preview card (apply and send), so buttons based on
                   // inputText cannot send the raw text or double-send during the preview.

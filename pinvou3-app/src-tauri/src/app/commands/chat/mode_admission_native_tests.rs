@@ -1,6 +1,12 @@
 // architecture-guard: allow-target-cfg -- Exercise the real command and EnginePool using the Windows native command fixture.
 #![cfg(windows)]
 
+//! The Windows-native `native_verified_mode_survives_knowledge_refresh` test is
+//! authoritative for the verified mode carried through `chat_with_reservation`.
+//! It changes the live mode during knowledge refresh and checks the mode used
+//! at submission through the real EnginePool. Portable source pins check call
+//! presence and order only.
+
 use super::{SerializableMode, chat_with_reservation};
 use crate::app::commands::interaction::exit_plan_to_yolo;
 use crate::app::commands::native_test_support::with_native_pool;

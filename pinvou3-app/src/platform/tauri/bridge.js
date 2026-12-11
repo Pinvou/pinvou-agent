@@ -677,7 +677,7 @@ function authoritySyncBufferSnapshot(sid, buf) { return pinvouSharedtauriMain().
       imageUnsupported: "当前模型不支持图片。请切换到支持图片的模型，或在模型设置中配置视觉模型。",
       imageUnknown: "当前模型的图片输入能力未知。如果它支持图片，请在模型设置中将图片输入能力设为“支持图片”后重试；也可以配置视觉模型。",
       sessionModelStale: id => `当前会话选择的模型配置已失效（缺失配置：${id}），请在对话中重新选择模型。`,
-      followUpRequiresResend: "无法确认原回合，已保留追加消息。确认后请重新发送。",
+      followUpRequiresResend: "无法确认原回合，已保留追加消息。准备好后请重新发送。",
       sessionModeChanged: "工作模式已变更或未能确认，请确认后重新发送。", queuedMessageModeChanged: "已保留排队消息。请确认工作模式，然后点击该消息上的闪电按钮发送。", turnAlreadyInProgress: "⚠️ 当前会话已有一轮正在处理，本次重复发送未执行。",
       steerDropped: "排队消息未送达（回合中断），内容已恢复到输入框",
       steerFailedTimedOut: "插队失败（引擎未及时响应），内容已恢复到输入框",

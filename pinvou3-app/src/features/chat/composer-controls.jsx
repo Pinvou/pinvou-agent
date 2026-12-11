@@ -329,7 +329,7 @@ const ComposerModeChip = ({ t, bs, compact, mode: modeProp, busy: busyProp, onSw
               <span className="flex flex-col items-start min-w-0">
                 <span className="font-semibold">{t.modeYolo}</span>
                 <span className="text-[11px] text-gray-400 group-hover:text-white/80">
-                  {isYolo && reconfirmCurrentMode ? t.queuedModeChanged : t.modeYoloDesc}
+                  {isYolo && reconfirmCurrentMode ? t.confirmQueuedMode : t.modeYoloDesc}
                 </span>
               </span>
               {isYolo && <Check size={15} className="shrink-0 text-[#007AFF] group-hover:text-white" />}
@@ -338,7 +338,7 @@ const ComposerModeChip = ({ t, bs, compact, mode: modeProp, busy: busyProp, onSw
               <span className="flex flex-col items-start min-w-0">
                 <span className="font-semibold">{t.modePlan}</span>
                 <span className="text-[11px] text-gray-400 group-hover:text-white/80">
-                  {isPlan && reconfirmCurrentMode ? t.queuedModeChanged : t.modePlanDesc}
+                  {isPlan && reconfirmCurrentMode ? t.confirmQueuedMode : t.modePlanDesc}
                 </span>
               </span>
               {isPlan && <Check size={15} className="shrink-0 text-[#007AFF] group-hover:text-white" />}

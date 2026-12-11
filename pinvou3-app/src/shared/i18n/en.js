@@ -561,9 +561,9 @@ export const dictEn = {
         sidebarCollapse: 'Collapse sidebar', sidebarExpand: 'Expand sidebar',
 
         unsentDraftsTitle: 'Unsent messages', restoreUnsentDraftHere: 'Restore to this draft', discardUnsentDraft: 'Discard',
-        queuedTag: 'Queued', queuedModeChanged: 'Confirm mode', queuedCancel: 'Remove', queuedPrioritize: 'Make next', queuedEdit: 'Edit queued message',
+        queuedTag: 'Queued', queuedModeChanged: 'Awaiting mode confirmation', confirmQueuedMode: 'Confirm mode', queuedCancel: 'Remove', queuedPrioritize: 'Make next', queuedEdit: 'Edit queued message',
         queuedSave: 'Save', queuedEditCancel: 'Cancel editing', queuedActionFailed: 'The action did not complete; the queued message was left unchanged. Try again later.', queuedEmpty: 'Message cannot be empty', queuedEditInterrupted: 'The queued message left the queue before this edit was saved; the modified text was discarded',
-        queueMsg: 'Send to chat', queueMsgTip: 'While generating: text goes into this turn when possible (otherwise queued); attachments always queue',
+        queueMsg: 'Send to chat', queueMsgTip: 'While generating, text follow-ups may be kept in Unsent messages. Messages with attachments queue.',
         interruptMsg: 'Interrupt & send', interruptMsgTip: 'Cancel current AI task and send immediately',
         attachParsing: 'Parsing…', attachFailed: 'Failed', attachProtectedLocation: 'File location is protected', attachAdd: 'Attach file',
         attachFromDevice: 'Upload from this device', attachFromHost: 'Choose from desktop instance', attachUploading: pct => `Uploading ${pct}%`,
