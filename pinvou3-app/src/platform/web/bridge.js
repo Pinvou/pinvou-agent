@@ -5479,7 +5479,7 @@ async function pickAndAttach() { return pinvouSharedweb().pickAndAttach(); }
     const id = ++attachIdSeq;
     const uploadId = uploader && typeof uploader.uploadId === "function"
       ? uploader.uploadId("webatt")
-      // eslint-disable-next-line sonarjs/pseudo-random -- not security-sensitive: temporary attachment upload ID; the sequence prefix already guarantees uniqueness
+      // not security-sensitive: temporary attachment upload ID; the sequence prefix already guarantees uniqueness
       : "webatt_" + id + "_" + Math.random().toString(36).slice(2, 12);
     const att = {
       id, uploadId, basename: file.name,
