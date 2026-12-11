@@ -56,7 +56,12 @@ assert.match(
 
 const purgeStart = sessionsBridge.indexOf('function purgeSessionBuffer');
 assert.ok(purgeStart >= 0, 'purgeSessionBuffer not found in sessions.js');
-const purgeBody = sessionsBridge.slice(purgeStart, purgeStart + 400);
+// Bounded by the next sibling declaration instead of a fixed char count: a
+// fixed slice silently grows to whole-file semantics if the function grows
+// past the bound before the pinned statement.
+const purgeEnd = sessionsBridge.indexOf('\nfunction ', purgeStart);
+assert.ok(purgeEnd > purgeStart, 'purgeSessionBuffer sibling declaration anchor must resolve (an unresolved end anchor would silently widen the slice)');
+const purgeBody = sessionsBridge.slice(purgeStart, purgeEnd);
 assert.match(purgeBody, /delete sessionStates\[/, 'real deletion must drop the buffer');
 
 // 真删除路径的 purge 调用点：上一版只钉了

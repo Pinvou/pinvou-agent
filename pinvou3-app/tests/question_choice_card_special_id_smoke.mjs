@@ -42,9 +42,10 @@ try {
     appType: 'mpa',
     logLevel: 'error',
     plugins: [react()],
-    // One-shot smoke page: file watching is never used and only ENOSPC-flakes
-    // server startup on hosts with low inotify limits.
-    server: { host: '127.0.0.1', port: 0, strictPort: false, watch: null },
+    // helpers/vite-fixture.mjs unconditionally overrides host, port,
+    // strictPort, hmr, ws and watch, so passing them here would be dead,
+    // misleading config (one-shot smoke page: watching is never used and only
+    // ENOSPC-flakes server startup on hosts with low inotify limits).
   });
   await vite.listen();
   const address = vite.httpServer.address();

@@ -214,7 +214,7 @@ function evalIsDeliverable(snippet, label) {
   // payload cluster 内 DELIVERABLE_EXTS 以惰性单元格传入，body 读取形如 .value，
   // 这里把 lane 里的数组字面量包装成同构的 getter 单元格。
   // #566 合并后形态适配：lane 内 DELIVERABLE_EXTS 为 `const` + new Set([...])
-  // （web/bridge.js:2752），统一改写为共享簇契约的惰性单元格 { value: <Set> }
+  // （web/bridge.js），统一改写为共享簇契约的惰性单元格 { value: <Set> }
   // （body 读 .value）。下面两条 replace 的 (?:var|const|let) 备选因此只在
   // 「将来改成 var/let」时才有区别——今天两条都是 no-op 形态归一。
   const extsCell = src.slice(extsStart, extsEnd)
