@@ -57,6 +57,12 @@ import { fileURLToPath } from 'node:url';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const appRoot = path.resolve(here, '..');
+// Skip tally for the hollow-suite guard at the bottom of the file: every
+// conditional skip increments it, and the final test fails when the count
+// grows past the legitimately skippable legs — a refactor that silently
+// skipped whole fixture families (or a runner that skipped everything)
+// would otherwise render green while testing nothing.
+let skipCount = 0;
 const realAssetRoot = path.join(appRoot, 'src', 'assets', 'pet');
 
 // Minimal RIFF/WEBP/VP8X+VP8 container. The validator reads the VP8X canvas
@@ -293,6 +299,7 @@ test('a non-regular file at a registered slot must fail the gate without hanging
     fs.rmSync(probeDir, { recursive: true, force: true });
   }
   if (!fifoWorks) {
+    skipCount += 1;
     t.skip('mkfifo cannot create a Node-visible FIFO on this host');
     return;
   }
@@ -382,6 +389,7 @@ test('a stray FIFO named *.webp must fail the scan instead of riding through sil
     fs.rmSync(probeDir, { recursive: true, force: true });
   }
   if (!fifoWorks) {
+    skipCount += 1;
     t.skip('mkfifo cannot create a Node-visible FIFO on this host');
     return;
   }
@@ -581,6 +589,7 @@ function linkOrSkip(t, target, linkPath, type) {
     fs.symlinkSync(target, linkPath, type);
   } catch (error) {
     if (error.code === 'EPERM' || error.code === 'EACCES') {
+      skipCount += 1;
       t.skip(`runner without symlink privilege (${error.code}); the leg needs it to stage the fixture`);
       return false;
     }
@@ -685,7 +694,7 @@ test('a symlinked registered cover slot must fail the gate', (t) => {
   const staged = stageAppRoot(t);
   const coverPath = path.join(staged.assetRoot, 'lingling', 'cover.webp');
   fs.rmSync(coverPath);
-  linkOrSkip(t, path.join(staged.assetRoot, 'langlang', 'cover.webp'), coverPath, 'file');
+  if (!linkOrSkip(t, path.join(staged.assetRoot, 'langlang', 'cover.webp'), coverPath, 'file')) return;
   const result = runValidator(staged);
   assert.equal(result.status, 1, 'a symlinked registered cover must fail closed');
   assert.match(result.stderr, /symlinked entry is not allowed in the pet asset tree: lingling\/cover\.webp/);
@@ -701,7 +710,7 @@ test('a symlinked pet.json must fail the gate', (t) => {
   const staged = stageAppRoot(t);
   const packagePath = path.join(staged.assetRoot, 'langlang', 'pet.json');
   fs.rmSync(packagePath);
-  linkOrSkip(t, path.join(staged.assetRoot, 'lingling', 'pet.json'), packagePath, 'file');
+  if (!linkOrSkip(t, path.join(staged.assetRoot, 'lingling', 'pet.json'), packagePath, 'file')) return;
   const result = runValidator(staged);
   assert.equal(result.status, 1, 'a symlinked pet.json must fail closed');
   assert.match(result.stderr, /symlinked entry is not allowed in the pet asset tree: langlang\/pet\.json/);
@@ -715,8 +724,19 @@ test('a symlinked asset root must fail the gate', (t) => {
   const staged = stageAppRoot(t);
   const real = staged.assetRoot;
   fs.rmSync(real, { recursive: true });
-  linkOrSkip(t, realAssetRoot, real, 'dir');
+  if (!linkOrSkip(t, realAssetRoot, real, 'dir')) return;
   const result = runValidator(staged);
   assert.equal(result.status, 1, 'a symlinked asset root must fail closed');
   assert.match(result.stderr, /the pet asset root itself must not be a symlink/);
+});
+
+test('the suite did not silently skip whole fixture families (skip guard)', () => {
+  // Seven legs can legitimately skip: five symlink fixtures on a runner
+  // without symlink privilege and two mkfifo fixtures without an effective
+  // mkfifo. Anything beyond that means whole families stopped running, so
+  // the suite went green while testing nothing — fail loudly instead.
+  assert.ok(
+    skipCount <= 5,
+    `${skipCount} legs skipped: whole fixture families are not running on this host`,
+  );
 });

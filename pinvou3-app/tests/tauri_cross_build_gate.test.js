@@ -553,7 +553,10 @@ test("main() refuses the validated-staging path when the staging cannot be verif
   const hostStagingRoot = path.join(
     __dirname, "..", "src-tauri", "target", "release", "nsis-stage");
   if (fs.existsSync(path.join(hostStagingRoot, "tauri.nsis-stage.conf.json"))) {
-    t.skip("this host carries a real nsis-stage tree; the refusal outcome is"
+    // `return` so the body stops with the skip: a bare t.skip() keeps
+    // running, and a later failure renders as a contradictory
+    // "not ok ... # SKIP" line while the summary still counts a skip.
+    return t.skip("this host carries a real nsis-stage tree; the refusal outcome is"
       + " covered by the effective-config verification fixtures");
   }
   windowsRuntimeCalls.length = 0;
