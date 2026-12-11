@@ -5647,6 +5647,22 @@
     }
   }
 
+  // NotPrompt tool-result block family (mirroring CodeWhale request.rs ContentBlock
+  // variants and shared/internal-message.mjs).
+  const TOOL_RESULT_BLOCK_TYPES = [
+    "tool_result",
+    "tool_search_tool_result",
+    "code_execution_tool_result",
+  ];
+
+  // Runtime image marker text blocks (`<image path="...">` / `</image>`) emitted
+  // alongside image tool results; stripped from tool-result carriers so only genuine
+  // user prose renders a bubble.
+  const IMAGE_MARKER_TEXT_RE = /^<\/?image(?:\s+path="[^"]*")?>$/;
+  function isImageMarkerTextBlock(b) {
+    return !!b && b.type === "text" && IMAGE_MARKER_TEXT_RE.test(String(b.text || "").trim());
+  }
+
   // web+tauriMain 共享（FE14 wave 5：rerenderFromMessages 共享核心）。
   // 重放主体两侧逐字一致；仅剩的 lane 差异点全部经 lane hooks 注入：
   //   itemIdSeq                重放前清零（cell）
@@ -5788,18 +5804,21 @@
           addChatItem({ type: "system", text: bt("compactDone"), time: "", compactionCheckpoint: true });
           continue;
         }
+        const toolResultCarrier = blocks.some(b => b && TOOL_RESULT_BLOCK_TYPES.includes(b.type));
         // Always strip exact internal envelopes: sessions saved before the
         // persistence alignment still carry the engine-baked <turn_meta>
         // block on mid-turn steered messages, and without the filter the
         // hydrated bubble rendered the raw envelope after a restart.
-        const utext = lane.userMessageDisplayText(blocks, true);
+        const utext = lane.userMessageDisplayText(
+          toolResultCarrier ? blocks.filter(b => !isImageMarkerTextBlock(b)) : blocks, true);
         // 场景路由载荷只给模型看：发送时气泡显示用户原文，落盘的却是
         // 路由包装后的全文，重放须还原成原文，否则重开会话后气泡里带着
         // 整段场景提示词（载荷互逆解析见 scenePayloadSplitter）。
         const sidecarScene = pinvouSceneForMessagePos(mi);
         const sceneSplit = utext && splitScenePayload ? splitScenePayload(utext, sidecarScene) : null;
         const userText = sceneSplit ? sceneSplit.text : utext;
-        if (userText) {
+        const stepBudgetNotice = utext && (utext.indexOf("Step budget soft landing:") === 0 || utext.indexOf("Your model-step budget was exhausted") === 0);
+        if (userText && !stepBudgetNotice) {
           // pinvouTransfer 是展示层标记、不在 messages → rerender 从转交固定措辞还原品/悟样式
           // 引擎 <context_update> 运行时消息（pinned 上下文漂移）按底座 era
           // 口径计 turn 边界而投影层不产生 turn：落下的每个都计入待消费
