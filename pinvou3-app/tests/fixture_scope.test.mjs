@@ -7,6 +7,7 @@ import {
   DEFAULT_CLOSE_TIMEOUT_MS,
   FixtureScope,
   MAX_CLOSE_TIMEOUT_MS,
+  OWNED_DIRECTORY_REMOVAL,
   ownedDirectory,
 } from './helpers/fixture-scope.mjs';
 
@@ -172,6 +173,64 @@ test('a tampered sentinel content is refused even when the inode matches', () =>
   fs.rmSync(directory.path, { recursive: true, force: true });
 });
 
+test('a missing sentinel file is still an identity failure', () => {
+  // ENOENT on the sentinel is the inode-reuse replacement shape, so it must
+  // never be tolerated the way transient Windows lock codes are.
+  const directory = ownedDirectory('missing-sentinel');
+  fs.rmSync(path.join(directory.path, '.pinvou-owned-sentinel'));
+  assert.throws(() => directory.remove(), /owned fixture directory identity changed/u);
+  fs.rmSync(directory.path, { recursive: true, force: true });
+});
+
+test('a transient sentinel read error retries and then removes the directory', () => {
+  // Windows watchers/indexers can hold the sentinel with EBUSY/EPERM for a
+  // moment; the guard must not fail the run over a lock that clears.
+  let attempts = 0;
+  const directory = ownedDirectory('transient', { readFile: sentinelPath => {
+    attempts += 1;
+    if (attempts <= 2) {
+      const error = new Error('locked');
+      error.code = 'EBUSY';
+      throw error;
+    }
+    return fs.readFileSync(sentinelPath, 'utf8');
+  } });
+  fs.writeFileSync(path.join(directory.path, 'keep.txt'), 'keep');
+  directory.remove();
+  assert.equal(fs.existsSync(directory.path), false);
+  assert.ok(attempts >= 3, `expected retries before success, got ${attempts}`);
+});
+
+test('a persistently locked sentinel leaves the directory in place without failing', () => {
+  // Deleting a directory whose identity could not be re-verified is exactly
+  // what the guard exists to prevent: the removal is skipped with a warning
+  // and the files stay, instead of failing the scope close.
+  const directory = ownedDirectory('locked', { readFile: () => {
+    const error = new Error('locked');
+    error.code = 'EBUSY';
+    throw error;
+  } });
+  const file = path.join(directory.path, 'keep.txt');
+  fs.writeFileSync(file, 'keep');
+  directory.remove();
+  assert.equal(fs.existsSync(directory.path), true, 'unverifiable files must stay in place');
+  assert.equal(fs.readFileSync(file, 'utf8'), 'keep');
+  fs.rmSync(directory.path, OWNED_DIRECTORY_REMOVAL);
+});
+
+test('a real EACCES on the sentinel leaves the directory in place', { skip: process.getuid?.() === 0 && 'root can read a 000-mode file, so EACCES cannot be exercised' }, () => {
+  const directory = ownedDirectory('eacces');
+  const sentinel = path.join(directory.path, '.pinvou-owned-sentinel');
+  fs.chmodSync(sentinel, 0o000);
+  try {
+    directory.remove();
+  } finally {
+    try { fs.chmodSync(sentinel, 0o644); } catch { /* removal may have skipped; handled below */ }
+  }
+  assert.equal(fs.existsSync(directory.path), true);
+  fs.rmSync(directory.path, OWNED_DIRECTORY_REMOVAL);
+});
+
 const scopeModule = new URL('./helpers/fixture-scope.mjs', import.meta.url).href;
 const browserFixtureModule = new URL('./helpers/browser-fixture.mjs', import.meta.url).href;
 
@@ -222,4 +281,44 @@ test('the beforeExit cleanup path is bounded by its own deadline', () => {
   assert.equal(result.error, undefined, 'the beforeExit path must not hang');
   assert.equal(result.status, 0, result.stdout + result.stderr);
   assert.match(result.stderr, /fixture exit cleanup deadline exceeded/u);
+});
+
+test('a failed beforeExit close re-arms the exit deadline behind a leaked handle', () => {
+  // The close creates a listening server (which re-refs the loop) and then
+  // rejects: the first exit deadline is cleared once the close settles, so
+  // without the re-arm the leaked handle would hang the runner forever past
+  // its reported verdict. The re-armed deadline must force-exit 1 with the
+  // receipts retained.
+  const source = [
+    "const realTimer = globalThis.setTimeout;",
+    "globalThis.setTimeout = (fn, ms, ...args) => realTimer(fn, ms === 30_000 ? 40 : ms, ...args);",
+    "const net = (await import('node:net')).default;",
+    `const { fixtureScope } = await import(${JSON.stringify(scopeModule)});`,
+    "fixtureScope.register({ kind: 'probe', id: 'wedged', close() { const server = net.createServer(() => {}); server.listen(0); throw new Error('wedged close failure'); }, verify: () => true });",
+  ].join('\n');
+  const result = spawnSync(process.execPath, ['--input-type=module', '--eval', source], { encoding: 'utf8', timeout: 20_000 });
+  assert.equal(result.error, undefined, 'the re-armed exit deadline must fire instead of hanging');
+  assert.equal(result.status, 1, result.stdout + result.stderr);
+  assert.match(result.stderr, /fixture exit cleanup deadline exceeded/u);
+  assert.match(result.stderr, /wedged close failure/u);
+});
+
+test('the registration backstop force-exits a process whose loop never drains', () => {
+  // A leaked ref'd handle prevents beforeExit from ever firing, so the
+  // exit/signal deadlines cannot cover this shape. The unref'd registration
+  // backstop is the last resort; here only its clock is accelerated.
+  const source = [
+    "const realTimer = globalThis.setTimeout;",
+    "globalThis.setTimeout = (fn, ms, ...args) => realTimer(fn, ms === 600_000 ? 50 : ms, ...args);",
+    "const net = (await import('node:net')).default;",
+    `const { fixtureScope } = await import(${JSON.stringify(scopeModule)});`,
+    "fixtureScope.register({ kind: 'probe', id: 'never-closed', close() {}, verify: () => true });",
+    "const server = net.createServer(() => {});",
+    "server.listen(0);",
+  ].join('\n');
+  const result = spawnSync(process.execPath, ['--input-type=module', '--eval', source], { encoding: 'utf8', timeout: 20_000 });
+  assert.equal(result.error, undefined, 'the registration backstop must fire instead of hanging');
+  assert.equal(result.status, 1, result.stdout + result.stderr);
+  assert.match(result.stderr, /fixture registration backstop exceeded/u);
+  assert.match(result.stderr, /never-closed/u);
 });

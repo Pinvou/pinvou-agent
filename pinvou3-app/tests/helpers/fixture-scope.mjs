@@ -93,7 +93,17 @@ export const fixtureScope = new FixtureScope();
 // retry instead of failing the whole scope close with EBUSY/EPERM.
 export const OWNED_DIRECTORY_REMOVAL = Object.freeze({ recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 
-export function ownedDirectory(label) {
+// Windows file locks (Defender, indexer, chrome profile drains) can hold the
+// sentinel file for a moment; that is not an identity change. ENOENT is the
+// inode-reuse replacement shape and must never be tolerated: with matching
+// dev/ino, a missing sentinel means the directory content is not ours.
+const TRANSIENT_SENTINEL_CODES = new Set(['EBUSY', 'EPERM', 'EACCES']);
+const SENTINEL_READ_ATTEMPTS = 5;
+const SENTINEL_RETRY_DELAY_MS = 100;
+
+const sleepSync = ms => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+
+export function ownedDirectory(label, { readFile = p => fs.readFileSync(p, 'utf8') } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), `pinvou-${label}-`));
   // dev/ino alone cannot prove identity on Linux: ext4 reuses the freed inode
   // for an immediately recreated directory, so a replaced path passes the
@@ -117,12 +127,29 @@ export function ownedDirectory(label) {
         throw new Error('owned fixture directory identity changed');
       }
       let sentinelToken;
-      try {
-        sentinelToken = fs.readFileSync(sentinelPath, 'utf8');
-      } catch {
-        // Same dev/ino but no sentinel: the directory was replaced (the
-        // inode was reused for a fresh directory on ext4-style filesystems).
-        throw new Error('owned fixture directory identity changed');
+      let verified = false;
+      let lastTransient;
+      for (let attempt = 0; attempt < SENTINEL_READ_ATTEMPTS; attempt += 1) {
+        try {
+          sentinelToken = readFile(sentinelPath);
+          verified = true;
+          break;
+        } catch (error) {
+          // Same dev/ino but no sentinel: the directory was replaced (the
+          // inode was reused for a fresh directory on ext4-style filesystems).
+          if (error?.code === 'ENOENT') throw new Error('owned fixture directory identity changed', { cause: error });
+          if (!TRANSIENT_SENTINEL_CODES.has(error?.code)) throw error;
+          lastTransient = error;
+          if (attempt + 1 < SENTINEL_READ_ATTEMPTS) sleepSync(SENTINEL_RETRY_DELAY_MS);
+        }
+      }
+      if (!verified) {
+        // Deleting a directory whose identity could not be re-verified is
+        // exactly what this guard exists to prevent, so a persistent transient
+        // leaves the files in place and stays visible instead of failing the
+        // whole scope close for an environmental hiccup.
+        console.error(`owned fixture directory ${label} left in place: sentinel read stayed ${lastTransient?.code} after ${SENTINEL_READ_ATTEMPTS} attempts`);
+        return;
       }
       if (sentinelToken !== token) {
         throw new Error('owned fixture directory identity changed');
