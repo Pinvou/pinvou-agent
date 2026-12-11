@@ -18,7 +18,7 @@ const source = fs.readFileSync(path.join(root, 'src/shared/render-stage-probe.js
 // Date 桩（覆盖回退分支）。时钟只在测试显式调用 h.clock.advance() 时前进。
 const CLOCK_BASE_MS = 1000;
 
-// 上游 round-4 卫生删除了测试缝 _liveEntry（snapshot 返回拷贝，避免暴露内部）。
+// 上游删除了测试缝 _liveEntry（snapshot 返回拷贝，避免暴露内部）。
 // 本套件的耗时模拟需要活条目引用（t_recv/t_frame 的时钟语义无法用拷贝表达），
 // 故在 vm 沙箱副本上按上游删除前的原样重建该缝：仅本沙箱持有，被测产物
 // src/shared/render-stage-probe.js 本身保持无缝。
@@ -162,7 +162,7 @@ test('环形缓冲有界', () => {
 });
 
 test('诊断模块不可用时探针不抛错、条目照常收尾，且在可用性守卫处早退', () => {
-  // 2026-12-07 评审 M3-F7 / C4-2：原用例只断言 `recorded.length === 0`——而
+  // 原用例只断言 `recorded.length === 0`——而
   // stallRecorded:false 时 harness 根本没装 record 桩，recorded 永远不会被写，
   // 该断言恒真；「不抛错」又由 render-stage-probe.js:129-135 的 try/catch 保证。
   // 结果：把 :123 的可用性守卫整行删掉，30/30 照样全绿（undefined.record 抛的
@@ -206,7 +206,7 @@ test('诊断模块不可用时探针不抛错、条目照常收尾，且在可�
 });
 
 test('诊断模块缺席是不记录的原因：同一 stall 装上诊断后必须记录', () => {
-  // M3-F7 的对照腿：证明上面的 0 条记录确实由「诊断模块不可用」导致，而不是
+  // 对照腿：证明上面的 0 条记录确实由「诊断模块不可用」导致，而不是
   // 这条 stall 本来就不该上报（否则上一条用例的 0 条记录同样可以是别的理由）。
   const h = harness({ stallRecorded: false });
   makeStall(h, 's6b');
@@ -218,7 +218,7 @@ test('诊断模块缺席是不记录的原因：同一 stall 装上诊断后必�
   assert.equal(recorded[0].event, 'render_stage_stall');
 });
 
-// ── 2026-12-07 评审 M3-F3：markScheduled 整段此前零行为覆盖 ──
+// ── markScheduled 整段此前零行为覆盖 ──
 // 把 render-stage-probe.js:235-238 的 markScheduled 整个函数体换成 no-op，30/30
 // 仍全绿：t_sched 只被 :268 当作派发新鲜度参考点（freshRef）消费，而唯一碰过它
 // 的用例是在 null 上做 `entry.t_sched -= 60000`——null 强制转成 -60000，同样
@@ -261,7 +261,7 @@ test('t_sched 兼作派发新鲜度参考点：新鲜的调度章让陈旧接收
     '新鲜的调度章必须让陈旧接收时刻的条目仍能盖章（freshRef 取 t_sched）');
 });
 
-// ── 2026-12-07 评审 M3-F6 / C4-3：finalize 的隐藏豁免此前零覆盖 ──
+// ── finalize 的隐藏豁免此前零覆盖 ──
 // 把 :103-108 的 `document.visibilityState === "hidden" && !entry.transitionFinalized`
 // 整块换成 false，30/30 全绿：隐藏期起源的条目已被 :114 的 hiddenOrigin 否决，
 // 而经 visibilitychange 转变收尾的条目带 transitionFinalized、本就绕过该豁免。
@@ -283,7 +283,7 @@ test('可见期起源的条目在未收到 visibilitychange 的隐藏窗口内�
     '隐藏窗口内的时差不可信：未收到 visibilitychange 时也不得上报');
 });
 
-// ---- 2026-10-21 评审 P2 三条：隐藏窗口误报 / 上报节流 / rAF 句柄取消 ----
+// ---- 隐藏窗口误报 / 上报节流 / rAF 句柄取消 ----
 
 function makeStall(h, sid) {
   h.probe.begin(sid);
@@ -380,11 +380,11 @@ test('周期被下一事件收尾时，已武装的帧回调被取消（隐藏�
 });
 
 
-// r2 P2-5① → r6 P2-B → r8 P2-3 → r12 P2-3：先章有效分支的收尾语义变迁。
-// r12 起：等待**未**超阈值的二次 markDispatched（终态 notify 的正常 ~16ms
+// 先章有效分支的收尾语义（多轮修订后的结论）。
+// 等待**未**超阈值的二次 markDispatched（终态 notify 的正常 ~16ms
 // 间隙）不 finalize、不取消刚武装的 rAF——帧腿保留，量终态提交 paint 的
 // 真实呈现；等待超阈值才补章并收尾（下方补章臂测试覆盖）。
-test('先章有效：等待未超阈值保留帧腿，帧回调自量 t_frame（r12 P2-3）', () => {
+test('先章有效：等待未超阈值保留帧腿，帧回调自量 t_frame', () => {
   const h = harness();
   h.probe.begin('dbl');
   h.probe.markDispatched('dbl');
@@ -405,7 +405,7 @@ test('先章有效：等待未超阈值保留帧腿，帧回调自量 t_frame（
     '帧腿保留后 dispatch→frame 有量值（原实现此段恒 null）');
 });
 
-// r12 P2-3 行为锁：等待**超**阈值的二次 markDispatched 仍走补章+收尾臂
+// 行为锁：等待**超**阈值的二次 markDispatched 仍走补章+收尾臂
 // （r7 P2-3 冻结中排队语义不变），补章收尾取消已武装的帧回调。
 test('先章有效：等待超阈值仍补章收尾并取消 rAF（r7 P2-3 语义保持）', () => {
   const h = harness();
@@ -421,10 +421,10 @@ test('先章有效：等待超阈值仍补章收尾并取消 rAF（r7 P2-3 语�
   assert.equal(h.recorded.length, 1, '真实冻结上报（dispatch→frame）');
 });
 
-// r12 P2-4：打标未派发条目在其 sid 永不再 begin 时，由**其它会话**的后续
+// 打标未派发条目在其 sid 永不再 begin 时，由**其它会话**的后续
 // 活动按 5s 新鲜度上界扫掉——currentBySession 不再无界滞留。先标后章窗口
 // （打标后 ~16-32ms 的合法补章）不受影响（既有 P2-2 测试覆盖）。
-test('滞留打标条目经跨会话活动有界收口（r12 P2-4）', () => {
+test('滞留打标条目经跨会话活动有界收口', () => {
   const h = harness();
   h.probe.begin('ghost');
   const ghost = h.probe._liveEntry('ghost');
@@ -441,7 +441,7 @@ test('滞留打标条目经跨会话活动有界收口（r12 P2-4）', () => {
   assert.ok(fresh && !fresh.finalized, '新鲜打标条目不被误扫');
 });
 
-// r12 P3（评审随批点名）：120ms 阈值的排他边界无行为锁——变异 `>` → `>=`
+// 120ms 阈值的排他边界无行为锁——变异 `>` → `>=`
 // 后全套件曾 21/21 假绿。两段各钉「恰 120 不上报、刚超即上报」。段差由
 // **手工对齐时间戳**构造（不靠回拨+真实时钟的 ε），边界值逐毫秒精确；
 // supersede 补章门读的是受控时钟（不自行前进），故也无 ε。
@@ -499,9 +499,9 @@ test('120ms 阈值边界锁：恰 120 不上报，>120 上报（两段）', () =
     '补章值等于中止时刻的等待时长（无墙钟 ε）');
 });
 
-// r12 P3（评审随批点名）：record 抛错不得烧掉 10s 节流窗口——诊断恢复后
+// record 抛错不得烧掉 10s 节流窗口——诊断恢复后
 // 同会话的下一条真实 stall 仍可上报。原实现只测「模块缺失」，未测「抛错」。
-test('record 抛错不烧节流配额（r12 P3）', () => {
+test('record 抛错不烧节流配额', () => {
   // 复用 harness()：同一严格 rAF 桩、同一缝构建器、同一受控时钟（早期这里
   // 另起了一个弱 rAF 桩 loader，已合并）。
   const recorded = [];
@@ -646,7 +646,7 @@ test('r9 P2：已盖章条目的真实冻结不得被迟到的 markThrottled 吞
   h.probe.markScheduled('fg');
   h.probe.markDispatched('fg');           // publish 已跑，条目在等下一帧
   entry.t_recv -= 490;                    // recv→dispatch 段保持 <120（聚焦帧段）
-  entry.t_dispatch -= 964;                // 帧等待 964ms 真实冻结（评审对照实验值）
+  entry.t_dispatch -= 964;                // 帧等待 964ms 真实冻结（实测值）
   h.probe.markThrottled('fg');            // 迟到的节流标记不得否决已盖章条目
   flushFrames(h);
   assert.equal(h.recorded.length, 1,
@@ -692,7 +692,7 @@ test('后台预览腿节流条目不上报但保留 snapshot（P2-2）', () => {
   assert.equal(h.recorded.length, 1, '无节流标记的同类时差是真实卡顿，必须上报');
 });
 
-// ── 变异空转补锁（评审点名）：以下四条此前无任何断言能翻红 ──────────────
+// ── 变异空转补锁：以下四条此前无任何断言能翻红 ──────────────
 // M-hidden-finalize：隐藏臂 markDispatched 删掉 finalize → 条目滞留
 // M-hidden-tframe：  隐藏臂删掉 t_frame=t_dispatch → dispatch→frame 恒 null
 // M-seq：            seq 从不递增 → 诊断 stage_seq 无法定位周期
