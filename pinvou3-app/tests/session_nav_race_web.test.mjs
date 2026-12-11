@@ -211,7 +211,7 @@ test('Web navigation retains only the live child receipt during remote terminal 
   }
 });
 
-test('Web routes late child recovery to an unopened session without claiming a foreground turn', async () => {
+test('Web routes late child recovery to an unopened session without claiming a foreground turn', { timeout: 10_000 }, async () => {
   const rt = bootWebBridge();
   rt.setHandler('web_access_load_session_chunk', ({ id }) => savedWithParentTurn(id));
   assert.equal(await rt.sessions.switchToSession('other'), true);
@@ -227,7 +227,7 @@ test('Web routes late child recovery to an unopened session without claiming a f
   assert.equal(rt.view().queued.length, 0);
 });
 
-test('Web recovery terminal settles the foreground notice without settling a live child', async () => {
+test('Web recovery terminal settles the foreground notice without settling a live child', { timeout: 10_000 }, async () => {
   const rt = bootWebBridge();
   rt.setHandler('web_access_load_session_chunk', ({ id }) => savedWithParentTurn(id));
   await rt.sessions.switchToSession('parent');
@@ -249,7 +249,7 @@ test('Web recovery terminal settles the foreground notice without settling a liv
   assert.equal(rt.view().chatItems.filter(modelRecovery.isActiveChildRecoveryNotice).length, 1);
 });
 
-test('Web recovery send retains a waiting child and removes a settled child notice', async () => {
+test('Web recovery send retains a waiting child and removes a settled child notice', { timeout: 10_000 }, async () => {
   const rt = bootWebBridge();
   rt.setHandler('web_access_load_session_chunk', ({ id }) => savedWithParentTurn(id));
   await rt.sessions.switchToSession('parent');
@@ -290,7 +290,7 @@ for (const operation of ['append', 'edit_last']) {
   });
 }
 
-test('Web recovery rejected edit retains new child receipts without resurrecting a recovered one', async () => {
+test('Web recovery rejected edit retains new child receipts without resurrecting a recovered one', { timeout: 10_000 }, async () => {
   const rt = bootWebBridge();
   rt.setHandler('web_access_load_session_chunk', ({ id }) => savedWithParentTurn(id));
   await rt.sessions.switchToSession('parent');
@@ -329,7 +329,7 @@ test('Web recovery rejected edit retains new child receipts without resurrecting
   }
 });
 
-test('Web recovery slow disk hydration retains the cached child notice of a terminal run', async () => {
+test('Web recovery slow disk hydration retains the cached child notice of a terminal run', { timeout: 10_000 }, async () => {
   const rt = bootWebBridge();
   let durableLoads = 0;
   rt.setHandler('web_access_load_session_chunk', ({ id }) => {
@@ -347,7 +347,7 @@ test('Web recovery slow disk hydration retains the cached child notice of a term
   assert.equal(rt.view().chatItems.filter(modelRecovery.isActiveChildRecoveryNotice).length, 1);
 });
 
-test('web cold replay preserves first duplicate tool matching and cached session navigation', async () => {
+test('web cold replay preserves first duplicate tool matching and cached session navigation', { timeout: 10_000 }, async () => {
   const rt = bootWebBridge();
   const loaded = [];
   rt.setHandler('web_access_load_session_chunk', ({ id }) => {
@@ -404,7 +404,7 @@ async function waitFor(predicate, label) {
 
 // ── ensureSession（经 equipPersona 物化链驱动）：再进草稿不劫持 ──
 
-test('web ensureSession：create_session 等待期间再进草稿 → 不物化、equip 放弃', async () => {
+test('web ensureSession：create_session 等待期间再进草稿 → 不物化、equip 放弃', { timeout: 10_000 }, async () => {
   const rt = bootWebBridge();
   const create = rt.defer('web_access_create_session');
   const equip = rt.defer('equip_persona');
@@ -419,7 +419,7 @@ test('web ensureSession：create_session 等待期间再进草稿 → 不物化�
   await p;
 });
 
-test('web ensureSession：无导航 → 正常物化（既有行为保持）', async () => {
+test('web ensureSession：无导航 → 正常物化（既有行为保持）', { timeout: 10_000 }, async () => {
   const rt = bootWebBridge();
   const create = rt.defer('web_access_create_session');
   const equip = rt.defer('equip_persona');
@@ -437,7 +437,7 @@ test('web ensureSession：无导航 → 正常物化（既有行为保持）', a
   assert.equal(view.activePersona && view.activePersona.id, 'persona-x');
 });
 
-test('web ensureSession：尾部 await 期间再进草稿 → 物化中止不漂移', async () => {
+test('web ensureSession：尾部 await 期间再进草稿 → 物化中止不漂移', { timeout: 10_000 }, async () => {
   const rt = bootWebBridge();
   const create = rt.defer('web_access_create_session');
   const list = rt.defer('list_sessions'); // 挂住尾部链，制造真实 await 窗口
@@ -489,7 +489,7 @@ async function primeScheduledRun(rt, sessionId) {
   assert.equal(rt.view().activeSessionId, sessionId, 'precondition: sched run active');
 }
 
-test('web archiveSession（普通会话）：归档失败但等待期间再进草稿 → 不回滚 active', async () => {
+test('web archiveSession（普通会话）：归档失败但等待期间再进草稿 → 不回滚 active', { timeout: 10_000 }, async () => {
   const rt = bootWebBridge();
   const create = rt.defer('web_access_create_session');
   const equip = rt.defer('equip_persona');
@@ -517,7 +517,7 @@ test('web archiveSession（普通会话）：归档失败但等待期间再进�
   assert.equal(rt.view().sessions.length, 1, '会话列表仍按失败语义回滚恢复');
 });
 
-test('web archiveSession（普通会话）：归档失败且无导航 → 回滚 active（既有行为保持）', async () => {
+test('web archiveSession（普通会话）：归档失败且无导航 → 回滚 active（既有行为保持）', { timeout: 10_000 }, async () => {
   const rt = bootWebBridge();
   const create = rt.defer('web_access_create_session');
   const equip = rt.defer('equip_persona');
@@ -541,7 +541,7 @@ test('web archiveSession（普通会话）：归档失败且无导航 → 回滚
   assert.equal(rt.view().activeSessionId, 'chat-a', '无新导航时仍应回滚恢复 active');
 });
 
-test('web archiveSession（scheduled run）：归档失败但等待期间再进草稿 → 不回滚 active/context', async () => {
+test('web archiveSession（scheduled run）：归档失败但等待期间再进草稿 → 不回滚 active/context', { timeout: 10_000 }, async () => {
   const rt = bootWebBridge();
   await primeScheduledRun(rt, 'sched-run-1');
 
@@ -557,7 +557,7 @@ test('web archiveSession（scheduled run）：归档失败但等待期间再进�
   assert.equal(rt.view().activeSessionId, null, '失败回滚不得劫持新草稿');
 });
 
-test('web archiveSession（scheduled run）：归档失败且无导航 → active/context 成对回滚（既有行为保持）', async () => {
+test('web archiveSession（scheduled run）：归档失败且无导航 → active/context 成对回滚（既有行为保持）', { timeout: 10_000 }, async () => {
   const rt = bootWebBridge();
   await primeScheduledRun(rt, 'sched-run-1');
 
@@ -571,7 +571,7 @@ test('web archiveSession（scheduled run）：归档失败且无导航 → activ
   assert.equal(rt.view().activeSessionId, 'sched-run-1', '无新导航时成对回滚');
 });
 
-test('web atomic first turn remains single-owner after a later model choice', async () => {
+test('web atomic first turn remains single-owner after a later model choice', { timeout: 10_000 }, async () => {
   const rt = bootWebBridge({ negotiated: true });
   const acceptance = rt.defer('web_access_create_session_and_chat');
   let separateCreates = 0;
@@ -586,7 +586,7 @@ test('web atomic first turn remains single-owner after a later model choice', as
 
 // ── 权威重载/对账的 tauri 对齐回归（FE14 分歧修复）──────────────────
 
-test('web 权威重载：旧 steered 消息携带的 <turn_meta> 信封必须在用户气泡中剥除', async () => {
+test('web 权威重载：旧 steered 消息携带的 <turn_meta> 信封必须在用户气泡中剥除', { timeout: 10_000 }, async () => {
   const rt = bootWebBridge();
   rt.setHandler('web_access_load_session_chunk', () => chunkResponse({
     metadata: { id: 'chat-meta', title: 'M' },
@@ -609,7 +609,7 @@ test('web 权威重载：旧 steered 消息携带的 <turn_meta> 信封必须在
     'the visible text must survive the envelope strip');
 });
 
-test('web 权威对账：运行中的后台 shell 卡必须在 reconcile 后保留（tauri 对齐）', async () => {
+test('web 权威对账：运行中的后台 shell 卡必须在 reconcile 后保留（tauri 对齐）', { timeout: 10_000 }, async () => {
   const rt = bootWebBridge();
   rt.setHandler('web_access_load_session_chunk', () => chunkResponse({
     metadata: { id: 'chat-bg', title: 'B' },
@@ -658,7 +658,7 @@ test('web 权威对账：运行中的后台 shell 卡必须在 reconcile 后保�
     '权威重载不得丢弃仍在运行的后台 shell 卡（transcript 无 taskId/background，无法重建）');
 });
 
-test('web discardPlan：成功路径必须回写 planResolutionConfirmed（tauri 对齐）', async () => {
+test('web discardPlan：成功路径必须回写 planResolutionConfirmed（tauri 对齐）', { timeout: 10_000 }, async () => {
   const rt = bootWebBridge();
   rt.setHandler('web_access_load_session_chunk', () => chunkResponse({
     metadata: { id: 'chat-plan', title: 'P' },
@@ -688,29 +688,29 @@ test('web discardPlan：成功路径必须回写 planResolutionConfirmed（tauri
 // ── Legacy snapshot pass-through: the web side of the 2026-11-28 review P2
 // scenario ──
 //
-// Disclosure — this is a KNOWN, UNFIXED web-lane gap, not deliberate
-// desktop-only behaviour. web/bridge.js:1336 `ensureSessionBufferLoaded` has
-// neither of the two guards desktop bridge/sessions.js gained:
+// Disclosure (updated 2026-12-11 against the current tree): the two race
+// guards this file's earlier disclosure called "KNOWN, UNFIXED" on web now
+// EXIST — the base commit 0c06ab52a landed them. web `ensureSessionBufferLoaded`
+// (bridge.js:1336) takes a batch sequence (`buf.backgroundLoadSeq`, :1351-1352)
+// and gates both commit doors on it (the saved-count early exit at :1356 and
+// the slow path at :1382), re-checking foreground ownership at each:
+// `if (loadSeq !== buf.backgroundLoadSeq || sid === state.activeSessionId)
+// return;` (:1363 and :1385). session_nav_race.test.mjs's ledger was updated
+// the same way; the one still-live web hydration defect (the inverted
+// loadedFromDisk ordering, bridge.js:2442-2444 vs sessions.js:995-996) lives
+// on the slow rehydration path and is tracked as a todo there.
 //
-//   * no batch sequencing (`buf.backgroundLoadSeq` / `loadSeq`): two
-//     concurrent background reads of the same idle session can both pass the
-//     post-await acceptance window (`buf.busy` / `buf.remoteTurnActive` / the
-//     saved-count early exit) and commit in either order, so a late older
-//     snapshot can still roll an already-committed buffer's messages,
-//     chatItems and turnTimeline back.
-//   * no commit-time foreground-ownership guard: `sid === state.activeSessionId`
-//     is only checked at entry, before every await, so a read that started in
-//     the background can still commit after the session moved to the
-//     foreground.
-//
-// The behavioural tests pinning both guards are therefore desktop-exclusive
-// (session_nav_race.test.mjs: "a late background read must not roll a newer
-// committed buffer back" / "a background read that lost the session to the
-// foreground must not commit"). What this file can still lock on web is
-// narrower: a snapshot carrying no revision field of its own passes the cold
-// read straight through, its timeline is rendered, and nothing is diagnosed
-// or gated.
-test('web cold read keeps the legacy pass-through when the snapshot itself has no revision', async () => {
+// What stays narrower here: the behavioural race legs ("a late background
+// read must not roll a newer committed buffer back" / "a background read that
+// lost the session to the foreground must not commit") are still driven only
+// against the desktop harness. The web harness's per-command deferreds can
+// carry web twins of both legs (the guard check at :1363/:1385 is
+// observable through deferred `web_access_load_session_chunk` responses);
+// porting them is a recorded follow-up, not a dropped obligation. What this
+// file locks now: a snapshot carrying no revision field of its own passes the
+// cold read straight through, its timeline is rendered, and nothing is
+// diagnosed or gated.
+test('web cold read keeps the legacy pass-through when the snapshot itself has no revision', { timeout: 10_000 }, async () => {
   const rt = bootWebBridge();
   const chunkLoads = [];
   rt.setHandler('web_access_load_session_chunk', ({ id }) => {
