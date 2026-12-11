@@ -37,7 +37,7 @@ function parseAppDomains(source) {
     .filter(Boolean);
 }
 
-// FE14 wave 5：STATE_SLICE_FIELDS 收敛为 shared/bridge-shared-helpers.js 的单一
+// STATE_SLICE_FIELDS 收敛为 shared/bridge-shared-helpers.js 的单一
 // 常量（root.PinvouBridgeShared.STATE_SLICE_FIELDS），两条 lane 都只消费它。
 // 这里锁定：共享表与 app 订阅列表同步、两条 lane 确实消费共享表、且 lane 文件
 // 不再各自维护会漂移的本地副本。
@@ -103,7 +103,7 @@ test('projects domain is fully wired (feature -> slice -> app)', () => {
 // getMany(APP_BRIDGE_STATE_DOMAINS) 抛 "Unknown Tauri bridge state slice",
 // 整个 WebUI 冒烟超时(#448 的根因,栈内所有 PR 的 frontend-test 全红)。
 //
-// FE14 wave 5 之后 web 不再有本地 fields 表：两条 lane 都直接消费
+// 注册表收敛之后 web 不再有本地 fields 表：两条 lane 都直接消费
 // shared/bridge-shared-helpers.js 的同一份 STATE_SLICE_FIELDS（上面的
 // "STATE_SLICE_FIELDS domains and app subscription domains match" 用例已钉住
 // 两条 lane 都引用共享常量、且都不保留本地副本）。

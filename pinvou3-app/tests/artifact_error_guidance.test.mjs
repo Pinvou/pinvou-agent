@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { artifactErrorCode, artifactErrorText } from '../src/shared/artifact-utils.js';
-// 2026-12-07 评审 M3-F1 / N-2：三语词典按**模块导出值**断言，而不是对源文本
+// 评审修正：三语词典按**模块导出值**断言，而不是对源文本
 // 跑正则。文本正则无法区分「活着的词条」与「被注释掉的词条」——把
 // i18n/ja.js:1327 或 i18n/zh.js:1189 的 artifactPreview 块整体加 `// ` 前缀或
 // 包进 /* … */ 后，四个 locale 用例照样全绿（只有整块删除才会红）。zh 是主
@@ -46,7 +46,7 @@ function sliceBetween(source, startNeedle, endNeedle, label) {
   return source.slice(start, end);
 }
 
-// 2026-12-07 评审 M-16 / N-9 / C4-1：上面的守卫只拒绝 indexOf === -1。若结束
+// 锚点唯一性评审修正：上面的守卫只拒绝 indexOf === -1。若结束
 // 锚点在源里出现**多次**，锚点被改名或删除时 indexOf 会落到更靠后的那一次，
 // end > start 依然成立，切片静默变宽成「从这里到文件尾」——正是 PR 自称已消除
 // 的缺陷形态，而本文件 :16-25 的注释还告诉维护者这个守卫是权威的。
@@ -204,7 +204,7 @@ test('the four consumers render the localized label on errorCode hits and keep t
   assert.match(knowledge, /errorCode: artifactErrorCode\(e\)/);
 });
 
-test('editor error text keeps the classification for actual Error shapes (round-14 review)', () => {
+test('editor error text keeps the classification for actual Error shapes', () => {
   // 评审场景：Web 桥拒绝是标准 Error 对象——旧实现先 String(error) 得到
   // "Error: web_artifact_edit_too_large"，前缀让稳定码 startsWith 失配，
   // 用户错过「改用下载」指引。save 与 reload 两条路径都必须经
@@ -227,7 +227,7 @@ test('editor error text keeps the classification for actual Error shapes (round-
     'raw String(e) would lose the stable-code classification');
 });
 
-test('over-limit guidance names the saved copy in all three locales (round-14 review)', () => {
+test('over-limit guidance names the saved copy in all three locales', () => {
   for (const [locale, marker] of [['zh', '已保存的版本'], ['en', 'saved copy'], ['ja', '保存済みのバージョン']]) {
     const group = LOCALES[locale].artifactPreview;
     assert.ok(group && typeof group === 'object', `${locale}.artifactPreview must exist`);
@@ -761,8 +761,8 @@ test('a late settlement from an unmounted editor cannot clear the path-keyed dra
   );
 });
 
-test('the save settlement yields panel delivery and cache rebase to a newer reload (round 6)', () => {
-  // 2026-11-28 评审 第六轮 P2：旧保存收尾会撤销同一 Markdown 较新重读的
+test('the save settlement yields panel delivery and cache rebase to a newer reload', () => {
+  // 评审修正：旧保存收尾会撤销同一 Markdown 较新重读的
   // 状态。写入确认推进保存版本之后、保存侧元信息返回之前，同文件的外部
   // 更新可以先完成重读：成功采用（编辑器基线与面板已随新磁盘内容更新）
   // 或读取故障（面板呈现重试入口）。收尾必须在写入确认点固定「已知悉的
