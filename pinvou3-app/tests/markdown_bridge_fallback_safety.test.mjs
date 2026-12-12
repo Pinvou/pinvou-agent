@@ -230,7 +230,7 @@ test('real bridge discards unsanitized partial HTML when the vendor purifier fai
 
 // ── Case 4: 守护渲染入口——最末级 fallback 不得退化为原文返回 ──
 // 防止未来重构再次把 escapeHtml 抽走、留下 fail-open 的 `return String(text || "")`。
-// #701 T4a/T4b 壳化：renderMarkdown/escapeHtml 只在 shared/bridge-shared-helpers.js
+// 壳化后 renderMarkdown/escapeHtml 只在 shared/bridge-shared-helpers.js
 // 定义（安全原语单一实现），两条 lane 仅保留 cluster 转发——分别守护。
 const sharedRenderSource = readApp('src', 'shared', 'bridge-shared-helpers.js');
 assert.match(

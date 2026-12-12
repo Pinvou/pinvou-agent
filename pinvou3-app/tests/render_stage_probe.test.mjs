@@ -49,7 +49,7 @@ function buildSeamSource() {
 // 十余处），不是公开契约；其余断言是公开行为断言。
 function harness({ stallRecorded = true, visibility = 'visible', record, clock = 'performance', nowMs = CLOCK_BASE_MS } = {}) {
   const recorded = [];
-  // rAF 桩用「++序号发句柄 + Map 按句柄删除」的真实浏览器语义（r2 P2-5④）：
+  // rAF 桩用「++序号发句柄 + Map 按句柄删除」的真实浏览器语义：
   // 句柄不复用、取消按身份删——按数组下标/位置删的桩会让「取消了错误回调」
   // 的实现假绿。**全文件唯一**的 loader 共用这个严格桩（早期第二个 loader 用
   // 的弱桩「push 到数组 + 空 cancel」会让取消语义假绿，已随 loader 合并移除）。
@@ -305,7 +305,7 @@ test('隐藏窗口不上报（定时器节流造成的假 stall 不挤占诊断�
   assert.equal(h.recorded.length, 1);
 });
 
-test('持续卡顿按会话节流：同一会话 10 秒内不重复，不同会话互不压制（P2-3）', () => {
+test('持续卡顿按会话节流：同一会话 10 秒内不重复，不同会话互不压制', () => {
   const h = harness();
   makeStall(h, 't1');
   makeStall(h, 't1');
@@ -331,12 +331,12 @@ test('节流记录随环形淘汰释放，已完成条目仍保留 10s 窗口', 
   assert.equal(h.recorded.length, 2, '会话被环形缓冲淘汰后节流记录一并释放');
 });
 
-// P2-1：隐藏→恢复可见不再产生横跨隐藏期的假 stall——窗口隐藏瞬间收尾武装条目。
-// r2 P2-5：旧版此处的 `h.flushFrames && h.flushFrames()` 是 no-op（flushFrames
+// 隐藏→恢复可见不再产生横跨隐藏期的假 stall——窗口隐藏瞬间收尾武装条目。
+// 旧版此处的 `h.flushFrames && h.flushFrames()` 是 no-op（flushFrames
 // 是模块函数而非 h 属性），「恢复可见补触发」分支从未真正执行。这里直接持有
 // 武装回调并在恢复可见后手动触发——等价于无 cancelAnimationFrame 环境里仍会
 // 进来的迟到回调，行为锁同时覆盖 markFrame 的 finalized 守卫。
-test('窗口隐藏时收尾武装条目，恢复可见的补触发 rAF 不再量到隐藏期（P2-1）', () => {
+test('窗口隐藏时收尾武装条目，恢复可见的补触发 rAF 不再量到隐藏期', () => {
   const h = harness();
   h.probe.begin('vis1');
   h.probe.markDispatched('vis1');          // rAF 已武装，尚未触发
@@ -354,8 +354,8 @@ test('窗口隐藏时收尾武装条目，恢复可见的补触发 rAF 不再量
     '迟到回调不得污染已收尾条目的段值');
 });
 
-// P2-2：流式中被下一条 begin 中止的超阈值帧等待要补报
-test('supersede 中止的帧等待超阈值时补报（流式中冻结不再失测，P2-2）', () => {
+// 流式中被下一条 begin 中止的超阈值帧等待要补报
+test('supersede 中止的帧等待超阈值时补报（流式中冻结不再失测）', () => {
   const h = harness();
   h.probe.begin('sup1');
   const entry = h.probe._liveEntry('sup1');
@@ -406,8 +406,8 @@ test('先章有效：等待未超阈值保留帧腿，帧回调自量 t_frame', 
 });
 
 // 行为锁：等待**超**阈值的二次 markDispatched 仍走补章+收尾臂
-// （r7 P2-3 冻结中排队语义不变），补章收尾取消已武装的帧回调。
-test('先章有效：等待超阈值仍补章收尾并取消 rAF（r7 P2-3 语义保持）', () => {
+// （冻结中排队语义不变），补章收尾取消已武装的帧回调。
+test('先章有效：等待超阈值仍补章收尾并取消 rAF', () => {
   const h = harness();
   h.probe.begin('frz');
   h.probe.markDispatched('frz');
@@ -423,7 +423,7 @@ test('先章有效：等待超阈值仍补章收尾并取消 rAF（r7 P2-3 语�
 
 // 打标未派发条目在其 sid 永不再 begin 时，由**其它会话**的后续
 // 活动按 5s 新鲜度上界扫掉——currentBySession 不再无界滞留。先标后章窗口
-// （打标后 ~16-32ms 的合法补章）不受影响（既有 P2-2 测试覆盖）。
+// （打标后 ~16-32ms 的合法补章）不受影响（既有流式中止补报的测试覆盖）。
 test('滞留打标条目经跨会话活动有界收口', () => {
   const h = harness();
   h.probe.begin('ghost');
@@ -540,9 +540,9 @@ test('隐藏期间的 markDispatched 不武装 rAF，恢复可见不补触发（
   assert.equal(h.recorded.length, 0, '隐藏期收尾被豁免，不产假 stall');
 });
 
-// r4 P2-A 行为锁：后台会话的陈旧条目（未派发存活数分钟）被任意 notify() 补盖
+// 行为锁：后台会话的陈旧条目（未派发存活数分钟）被任意 notify() 补盖
 // 派发标记时，不得盖章成分钟级假 stall——静默收尾。
-test('陈旧条目的 markDispatched 静默收尾，不盖章不上报（P2-A）', () => {
+test('陈旧条目的 markDispatched 静默收尾，不盖章不上报', () => {
   const h = harness();
   h.probe.begin('stale1');
   h.probe.markScheduled('stale1');
@@ -555,9 +555,9 @@ test('陈旧条目的 markDispatched 静默收尾，不盖章不上报（P2-A）
     '陈旧条目应已收尾');
 });
 
-// r4 P2-B 行为锁：begin 发生在隐藏期、恢复可见后定时器腿才落地的条目，
+// 行为锁：begin 发生在隐藏期、恢复可见后定时器腿才落地的条目，
 // recv→dispatch 含浏览器 ~1s 节流伪差——豁免上报；可见期起源的同类时差仍正常上报。
-test('隐藏期起源的条目恢复可见后不产节流假 stall（P2-B）', () => {
+test('隐藏期起源的条目恢复可见后不产节流假 stall', () => {
   const h = harness({ visibility: 'hidden' });
   h.probe.begin('hid2');                    // 隐藏期到达
   const entry = h.probe._liveEntry('hid2');
@@ -574,9 +574,9 @@ test('隐藏期起源的条目恢复可见后不产节流假 stall（P2-B）', (
   assert.equal(h.recorded.length, 1, '可见起源不受豁免影响');
 });
 
-// r5 P2-1 行为锁：→hidden 转变收尾的条目**必须能上报**（测量全在可见期，
+// 行为锁：→hidden 转变收尾的条目**必须能上报**（测量全在可见期，
 // 隐藏豁免不应吞掉真 stall——用户对冻结的自然反应就是切走窗口）。
-test('切走瞬间的真 stall 经转变收尾上报（P2-1）', () => {
+test('切走瞬间的真 stall 经转变收尾上报', () => {
   const h = harness();
   h.probe.begin('visStall');
   const entry = h.probe._liveEntry('visStall');
@@ -590,12 +590,12 @@ test('切走瞬间的真 stall 经转变收尾上报（P2-1）', () => {
     JSON.stringify(h.recorded[0].details));
 });
 
-// r6 P2-E（r7 P2-4 换真锁）：已有 t_dispatch 的条目，主线程冻结期间排队的
+// 行为锁：已有 t_dispatch 的条目，主线程冻结期间排队的
 // 终态 notify 解冻后二次 markDispatched——先章有效（t_dispatch 不被覆盖）+
 // 补章 t_frame（dispatch→frame 段诚实覆盖冻结时长）。上一版依赖两次调用间的
 // 真实墙钟差，同毫秒执行时 t_dispatch === firstDispatch 巧合为真（变异全绿的
 // 空转锁）；本版把 t_recv/t_dispatch 同步回拨模拟确定性冻结，不依赖时钟。
-test('冻结中排队的终态 notify：首章有效且 dispatch→frame 补章（P2-B+P2-3）', () => {
+test('冻结中排队的终态 notify：首章有效且 dispatch→frame 补章', () => {
   const h = harness();
   h.probe.begin('frozen');
   const entry = h.probe._liveEntry('frozen');
@@ -609,7 +609,7 @@ test('冻结中排队的终态 notify：首章有效且 dispatch→frame 补章�
   h.probe.markDispatched('frozen');        // 二次（终态 notify 路径）
   assert.equal(entry.t_dispatch, firstDispatch - 500,
     't_dispatch 首章值不被重章覆盖');
-  assert.equal(h.recorded.length, 1, '真实冻结必须产出记录（不补章则是零记录——r7 P2-3）');
+  assert.equal(h.recorded.length, 1, '真实冻结必须产出记录（不补章则是零记录）');
   const details = h.recorded[0].details;
   assert.ok(details.recv_to_dispatch_ms < 200,
     `recv→dispatch 保持在首章量级（~100ms），不被重章拉长：${JSON.stringify(details)}`);
@@ -617,7 +617,7 @@ test('冻结中排队的终态 notify：首章有效且 dispatch→frame 补章�
     `dispatch→frame 覆盖冻结时长：${JSON.stringify(details)}`);
 });
 
-// r7 P2-4：武装条目（已派发、帧未回）等待超阈值后切走——转变收尾的补章分支
+// 武装条目（已派发、帧未回）等待超阈值后切走——转变收尾的补章分支
 // （waited>120ms 时 t_frame=now）此前无测试覆盖（既有 visStall 用例 waited≈0
 // 触不到该分支）。
 test('武装条目帧等待超阈值后切走：dispatch→frame 经转变收尾上报', () => {
@@ -634,12 +634,12 @@ test('武装条目帧等待超阈值后切走：dispatch→frame 经转变收尾
     JSON.stringify(h.recorded[0].details));
 });
 
-// r9 P2：markThrottled 只对**未盖章**条目生效——已盖章（publish 已跑、React
+// markThrottled 只对**未盖章**条目生效——已盖章（publish 已跑、React
 // 状态已更新）的条目处于「等下一帧」段，它的 dispatch→frame 量的是真实渲染/
 // 冻结。迟到的节流标记（流中切走/冻结跨帧/多会话流三几何，受控时钟亲证）
 // 若能打到已盖章条目，真实冻结被 finalize 的 veto 吞掉、零记录。删掉
 // `entry.t_dispatch == null` 守卫此测试必红。
-test('r9 P2：已盖章条目的真实冻结不得被迟到的 markThrottled 吞掉', () => {
+test('已盖章条目的真实冻结不得被迟到的 markThrottled 吞掉', () => {
   const h = harness();
   h.probe.begin('fg');
   const entry = h.probe._liveEntry('fg');
@@ -655,8 +655,8 @@ test('r9 P2：已盖章条目的真实冻结不得被迟到的 markThrottled 吞
     JSON.stringify(h.recorded[0].details));
 });
 
-// r9 P2 对照臂：未盖章条目打节流标记的既有语义（r7 P2-2）不受守卫影响。
-test('r9 P2 对照：未盖章条目的节流标记照常抑制上报', () => {
+// 对照臂：未盖章条目打节流标记的既有语义不受守卫影响。
+test('对照：未盖章条目的节流标记照常抑制上报', () => {
   const h = harness();
   h.probe.begin('bg');
   h.probe._liveEntry('bg').t_recv -= 1032;
@@ -667,10 +667,10 @@ test('r9 P2 对照：未盖章条目的节流标记照常抑制上报', () => {
   assert.equal(h.recorded.length, 0, '未盖章条目的节流抑制语义不变');
 });
 
-// r7 P2-2：后台预览腿（1s 合并节流）的条目打了 throttledOrigin 标记后
+// 后台预览腿（1s 合并节流）的条目打了 throttledOrigin 标记后
 // finalize 不上报——节流不是冻结，节律性假信号（每会话每 10s 一条 ~1032ms）
 // 会支配诊断流。snapshot 仍保留段差可查。
-test('后台预览腿节流条目不上报但保留 snapshot（P2-2）', () => {
+test('后台预览腿节流条目不上报但保留 snapshot', () => {
   const h = harness();
   h.probe.begin('bg');
   const entry = h.probe._liveEntry('bg');

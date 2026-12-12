@@ -273,7 +273,7 @@ test('the editor delegates reloadFromDisk to the controller with current-path st
     'the snapshot must expose unprojected DOM edits');
   assert.match(body, /dirty: latestDraftRef\.current !== lastSavedRef\.current/);
   assert.match(body, /path: artifactPathRef\.current/);
-  // 重读恢复的是干净状态：不得把磁盘文本登记进未保存草稿缓存（P2-3）。
+  // 重读恢复的是干净状态：不得把磁盘文本登记进未保存草稿缓存。
   assert.doesNotMatch(body, /rememberMarkdownDraft/,
     'the reload adoption must not register disk text as an unsaved draft');
 });
@@ -487,8 +487,8 @@ test('the editor registers the unsaved draft and clears it only on save success'
   );
   // 确认保存结果必须按写入窗口内的草稿状态定夺——
   // 落盘的是发起保存那一刻的快照，新输入（含未投影的编辑区输入）不得被
-  // 旧文本重绘抹掉，也不得呈现「已保存」。处置由纯函数结算驱动；第六轮
-  // 收紧参照基线：落定看「当前草稿是否已被本轮写入覆盖」（以活动已保存
+  // 旧文本重绘抹掉，也不得呈现「已保存」。处置由纯函数结算驱动。
+  // 参照基线收紧为：落定看「当前草稿是否已被本轮写入覆盖」（以活动已保存
   // 基线为参照，与 flush 同口径）——写入确认后重读采用的新磁盘内容不得
   // 被当成「未保存输入」误报，也不得以过期快照续记缓存基线或回填面板。
   assert.match(
@@ -544,8 +544,8 @@ test('the editor registers the unsaved draft and clears it only on save success'
 
 test('the editor initializes the save baseline from the freshly read disk text', () => {
   // 恢复的未保存草稿必须保持「脏」：保存基线来自 initialSavedText（面板刚
-  // 读出的磁盘内容），不是草稿本身；否则关闭检查会因基线==草稿误报已保存
-  // （P2-3）。纯磁盘文本不进缓存，面板关闭期间的外部更新才不被旧记录盖掉。
+  // 读出的磁盘内容），不是草稿本身；否则关闭检查会因基线==草稿误报已保存。
+  // 纯磁盘文本不进缓存，面板关闭期间的外部更新才不被旧记录盖掉。
   const editor = readSource('src', 'features', 'artifacts', 'EditableMarkdownPreview.jsx');
   assert.match(editor, /initialSavedText,/, 'the disk baseline prop must be accepted');
   const body = sliceBetween(

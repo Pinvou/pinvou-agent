@@ -11,11 +11,11 @@ const read = (...parts) => fs.readFileSync(path.join(root, ...parts), 'utf8');
 // 两份 bridge(tauri 桌面 / web)的 TTFT/TPS 无数据回退必须统一为「—」,
 // 与 MonitorView.jsx 的 MonitorMetricCard(值为 — 时不渲染 unit)配套。
 // 防止某一侧单独回退成字面 "0 s"/"0 tok/s" 造成桌面/网页显示漂移。
-// #701 T0-a/C 壳化 + T4a web 大 C 面壳化：两侧 pollMonitor 均已委托
+// 桌面壳化与 web 大 C 面改造后：两侧 pollMonitor 均已委托
 // helpers（格式化本体在共享基座），两 lane 都钉共享基座（上游同形）——
 // 单次读取即可覆盖两 lane。
 const sharedBridgeSource = read('src', 'shared', 'bridge-shared-helpers.js');
-// T4a：web pollMonitor 壳必须保留（转发面结构钉）。
+// web pollMonitor 壳必须保留（转发面结构钉）。
 assert.match(
   read('src', 'platform', 'web', 'bridge.js'),
   /async function pollMonitor\(\) \{ return pinvouSharedweb\(\)\.pollMonitor\(\); \}/,

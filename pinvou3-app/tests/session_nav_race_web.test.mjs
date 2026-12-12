@@ -690,7 +690,7 @@ test('web discardPlan：成功路径必须回写 planResolutionConfirmed（tauri
 //
 // Disclosure (updated 2026-12-11 against the current tree): the two race
 // guards this file's earlier disclosure called "KNOWN, UNFIXED" on web now
-// EXIST — the base commit 0c06ab52a landed them. web `ensureSessionBufferLoaded`
+// EXIST — the base commit 0ca9fb425 landed them. web `ensureSessionBufferLoaded`
 // (bridge.js:1336) takes a batch sequence (`buf.backgroundLoadSeq`, :1351-1352)
 // and gates both commit doors on it (the saved-count early exit at :1356 and
 // the slow path at :1382), re-checking foreground ownership at each:
