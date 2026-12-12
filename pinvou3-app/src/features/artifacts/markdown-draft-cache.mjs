@@ -10,6 +10,23 @@
 // 盖住更新的磁盘。干净预览不登记：基线==磁盘==草稿的记录没有「未保存」
 // 语义，登记会让重开面板显示过期版本。
 //
+// 查找一律**逐字等值**（round-13 F-12）：round-12 M-F 的后缀关系回退
+// （lowercase + `/` 锚定互为后缀）会把草稿绑到**别的文件**——缓存是
+// 模块级全局、没有会话维度，`notes.md`（相对形）会命中一切以
+// `/notes.md` 结尾的绝对键（任意会话/工作区），大小写变体文件在大小写
+// 敏感文件系统上经小写折叠互相命中；基线巧合时把别人的未保存草稿恢复
+// 进当前编辑器并由 1s 自动保存写进错误文件，基线不符时把别人唯一的
+// 救援草稿当过期作废。路径形的迁移改在**换形发生点**做：
+// migrateMarkdownDraftKey 由 artifact-tracker 的 rel→abs 替换与
+// mergeHydratedArtifacts 的同型合并经
+// `window.__PINVOU_MARKDOWN_DRAFT_REKEY__` 钩子调用（本模块被面板/编辑器
+// 静态引用，装载即自注册——草稿只可能存在于面板装载过之后，钩子缺位时
+// 无需救援，两个方向都自洽）。换形发生点天然知道「同一产物」这一归属
+// 事实，跨文件误绑从根上消失；F-13 的换形后 stale 键幽灵（discard 逐字
+// 删不掉旧形键、撤销被反复吞掉）也随之消失——键迁移后
+// remember/discard/peek 三方回到同一逐字键。归属判定仍归
+// markdown-callback-ownership（逐字等值契约注释不变）。
+//
 // 上限只防极端堆积（逐 path 覆盖，正常至多几个 Markdown 产物在编辑）。
 const MARKDOWN_DRAFT_CACHE_LIMIT = 8;
 const markdownDraftCache = new Map();
@@ -31,52 +48,51 @@ const discardMarkdownDraft = (path) => {
   markdownDraftCache.delete(path);
 };
 
-// round-12 M-F：路径形不敏感查找。登记/查找两侧的 path 字符串可能携带
-// 不同「形」——artifact-tracker 对同名产物「新绝对路径替换旧相对路径」
-// （write_file 跟踪相对路径、disk watcher 推绝对路径），全屏↔侧栏重挂
-// 后重建的 sel 携带新形，逐字等值查找会漏掉旧形键下的草稿——恰在草稿
-// 救援的目标场景（持续保存失败）丢草稿。匹配规则：`\`→`/` + 小写归一后
-// 逐字相等，或一方以 `/另一方` 结尾（绝对形与同一文件的相对形互为后缀
-// 关系——tracker 的替换语义正是这一对）。缓存是查找辅助，不是归属判定
-// （归属仍用逐字等值，见 markdown-callback-ownership 的契约注释）。
-const normalizeDraftPath = (path) => String(path || '').replaceAll('\\', '/').toLowerCase();
-
-const sameDraftPath = (registered, requested) => {
-  const a = normalizeDraftPath(registered);
-  const b = normalizeDraftPath(requested);
-  if (!a || !b) return false;
-  return a === b || a.endsWith(`/${b}`) || b.endsWith(`/${a}`);
-};
-
-// 先逐字等值（快路径，语义不变），未命中再按后缀关系扫描——缓存帽 8，
-// 扫描成本可忽略。
 const peekMarkdownDraftRecord = (path) => {
-  if (!path) return;
-  const exact = markdownDraftCache.get(path);
-  if (exact) return { key: path, record: exact };
-  for (const [key, record] of markdownDraftCache) {
-    if (sameDraftPath(key, path)) {
-      return { key, record };
-    }
-  }
+  if (!path) return undefined;
+  const record = markdownDraftCache.get(path);
+  return record ? { key: path, record } : undefined;
 };
 
 // 仅当登记时的磁盘基线仍与当前磁盘一致才可恢复；不一致说明面板关闭期间
 // 发生过外部更新，作废并清除过期记录，返回 undefined（区分于空草稿 ''）。
-// 作废删除必须落在实际命中的键上（形不敏感命中可能是另一形的键）。
 const peekRestorableMarkdownDraft = (path, diskText) => {
   const found = peekMarkdownDraftRecord(path);
   if (!found) return;
-  const { key, record } = found;
-  if (record.baseline !== diskText) {
-    markdownDraftCache.delete(key);
+  if (found.record.baseline !== diskText) {
+    markdownDraftCache.delete(found.key);
     return;
   }
-  return record.text;
+  return found.record.text;
 };
+
+// round-13 F-12：路径形迁移（rel→abs 替换的换形发生点调用）。旧形键下
+// 的记录整体搬到新形键；新形键已有记录时以新形为准（重挂后的编辑器在
+// 新形下登记的是当前会话的最新草稿）。任一端缺省或两端相同则不动。
+const migrateMarkdownDraftKey = (fromPath, toPath) => {
+  if (!fromPath || !toPath || fromPath === toPath) return;
+  const record = markdownDraftCache.get(fromPath);
+  if (!record) return;
+  markdownDraftCache.delete(fromPath);
+  if (!markdownDraftCache.has(toPath)) {
+    markdownDraftCache.set(toPath, record);
+    while (markdownDraftCache.size > MARKDOWN_DRAFT_CACHE_LIMIT) {
+      markdownDraftCache.delete(markdownDraftCache.keys().next().value);
+    }
+  }
+};
+
+// 换形发生点钩子（artifact-tracker 的 trackArtifact 与 shared 的
+// mergeHydratedArtifacts 调用）。本模块被面板/编辑器静态引用——草稿
+// 存在的唯一前提正是面板装载过，装载即注册，因此钩子缺位 ⟺ 无草稿可
+// 迁移，两个方向都自洽。
+if (typeof window !== 'undefined') {
+  window.__PINVOU_MARKDOWN_DRAFT_REKEY__ = migrateMarkdownDraftKey;
+}
 
 export {
   rememberMarkdownDraft,
   discardMarkdownDraft,
   peekRestorableMarkdownDraft,
+  migrateMarkdownDraftKey,
 };
