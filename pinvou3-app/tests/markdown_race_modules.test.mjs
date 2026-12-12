@@ -29,6 +29,7 @@ import {
   rememberMarkdownDraft,
   discardMarkdownDraft,
   peekRestorableMarkdownDraft,
+  migrateMarkdownDraftKey,
 } from '../src/features/artifacts/markdown-draft-cache.mjs';
 import { isOwnedByCurrentEditor } from '../src/features/artifacts/markdown-callback-ownership.mjs';
 
@@ -119,38 +120,77 @@ test('draft cache evicts the oldest record beyond the cap of 8', () => {
   assert.equal(peekRestorableMarkdownDraft(paths[8], 'base-8'), 'text-8', 'newest kept');
 });
 
-test('draft cache peek survives a path-form swap for the same file', () => {
-  // round-12 M-F：artifact-tracker 会用绝对路径替换同一产物的相对路径
-  // （write_file 跟踪相对、disk watcher 推绝对）。重挂后面板携带新形
-  // 查找——逐字等值会漏掉旧形键下的草稿，恰在救援目标场景丢草稿。
+test('draft cache migrates the record at the path-form swap point', () => {
+  // round-13 F-12：查找回归逐字等值；rel→abs 换形由换形发生点
+  // （artifact-tracker trackArtifact / mergeHydratedArtifacts）经
+  // migrateMarkdownDraftKey 显式迁移——归属由换形点的「同名同一文件」
+  // 语义天然保证，跨文件误绑从根上消失（round-12 的后缀关系回退会把
+  // `notes.md` 相对键命中任意会话以 `/notes.md` 结尾的绝对键，基线巧合
+  // 时把别人的草稿写进错误文件、基线不符时把别人的救援草稿作废）。
   rememberMarkdownDraft('artifacts/notes.md', 'unsaved draft', 'baseline-swap');
+  migrateMarkdownDraftKey('artifacts/notes.md', '/home/u/proj/artifacts/notes.md');
   assert.equal(
     peekRestorableMarkdownDraft('/home/u/proj/artifacts/notes.md', 'baseline-swap'),
     'unsaved draft',
-    'absolute-form lookup must hit the relative-form record',
+    'the migrated record must be found under the new-form key',
   );
-  // 反向：绝对形登记、相对形查找。
-  rememberMarkdownDraft('/home/u/proj/artifacts/other.md', 'second draft', 'base-2');
+  assert.equal(
+    peekRestorableMarkdownDraft('artifacts/notes.md', 'baseline-swap'),
+    undefined,
+    'the old-form key must be gone after the migration',
+  );
+  // 新形键已有记录时以新形为准（重挂后的编辑器在新形下登记的是当前
+  // 会话的最新草稿——迁移不得覆盖它）。
+  rememberMarkdownDraft('/home/u/proj/artifacts/other.md', 'new-form draft', 'base-2');
+  rememberMarkdownDraft('artifacts/other.md', 'old-form draft', 'base-2');
+  migrateMarkdownDraftKey('artifacts/other.md', '/home/u/proj/artifacts/other.md');
+  assert.equal(
+    peekRestorableMarkdownDraft('/home/u/proj/artifacts/other.md', 'base-2'),
+    'new-form draft',
+    'an existing new-form record wins over the migrated one',
+  );
   assert.equal(
     peekRestorableMarkdownDraft('artifacts/other.md', 'base-2'),
-    'second draft',
-  );
-  // 归一形不同的文件不得互相命中。
-  assert.equal(
-    peekRestorableMarkdownDraft('/home/u/proj/artifacts/other.md.bak', 'base-2'),
     undefined,
+    'the stale old-form record must be dropped',
   );
-  // 基线不一致的作废删除必须落在实际命中的键上（旧形键被清，之后两种
-  // 形都查不到）。
+  // 迁移之后 remember/discard/peek 回到同一逐字键：净零撤销的
+  // discard（旧形幽灵键场景，F-43/C1）可以真正删掉记录。
+  discardMarkdownDraft('/home/u/proj/artifacts/other.md');
   assert.equal(
-    peekRestorableMarkdownDraft('artifacts/notes.md', 'external-update'),
+    peekRestorableMarkdownDraft('/home/u/proj/artifacts/other.md', 'base-2'),
     undefined,
+    'an explicit discard after migration must kill the record (no ghost resurrection)',
+  );
+  // 换形发生在不同文件之间不得产生任何可见性（跨文件误绑的反向钉）。
+  rememberMarkdownDraft('artifacts/solo.md', 'solo draft', 'base-3');
+  migrateMarkdownDraftKey('artifacts/other.md', '/home/u/proj/artifacts/other.md');
+  assert.equal(
+    peekRestorableMarkdownDraft('/home/u/proj/artifacts/solo.md', 'base-3'),
+    undefined,
+    'a swap of another file must never expose this file’s draft under a different key',
   );
   assert.equal(
-    peekRestorableMarkdownDraft('/home/u/proj/artifacts/notes.md', 'baseline-swap'),
-    undefined,
-    'the invalidated record must not resurrect under either form',
+    peekRestorableMarkdownDraft('artifacts/solo.md', 'base-3'),
+    'solo draft',
+    'the unrelated record stays under its own exact key',
   );
+  // 自注册钩子：换形发生点经 window.__PINVOU_MARKDOWN_DRAFT_REKEY__ 调
+  // 用——同一入口（防止实现分叉）。
+  if (typeof window !== 'undefined') {
+    assert.equal(
+      typeof window.__PINVOU_MARKDOWN_DRAFT_REKEY__,
+      'function',
+      'the swap sites call the self-registered rekey hook',
+    );
+    rememberMarkdownDraft('artifacts/hook.md', 'hook draft', 'base-4');
+    window.__PINVOU_MARKDOWN_DRAFT_REKEY__('artifacts/hook.md', '/abs/hook.md');
+    assert.equal(
+      peekRestorableMarkdownDraft('/abs/hook.md', 'base-4'),
+      'hook draft',
+      'the hook must migrate exactly like the direct call',
+    );
+  }
 });
 
 // ===================== markdown-save-confirmation =====================
@@ -403,6 +443,24 @@ test('read failure maps to read_failed and defers to staleness', async () => {
   savedVersion = 2;
   gate2.reject(new Error('io'));
   assert.equal(await run2, 'stale');
+
+  // round-13 F-74d（B7 审）：L14-2 的 catch 路径 notify-seq 核验此前
+  // 无钉——重试读取在飞时来了更新的磁盘通知，故障返回必须按 'stale'
+  // 让位（面板刚呈现的「外部更新未应用」横幅不得被 read_failed 顶掉）；
+  // 删除控制器 catch 中的 notify-seq 让位行本用例必须变红。
+  const notifySeq = { current: 0 };
+  const gate3 = deferred();
+  const supersededNotify = createMarkdownReload({
+    readText: () => gate3.promise,
+    fetchInfo: async () => null,
+    snapshot: () => cleanSnapshot(),
+    adopt: () => {},
+    notifySeqRef: notifySeq,
+  });
+  const run3 = supersededNotify({ force: true });
+  notifySeq.current = 7;
+  gate3.reject(new Error('io'));
+  assert.equal(await run3, 'stale', 'notify advanced mid-await must make even a read failure stale');
 });
 
 test('fetchInfo failure falls back to the fallback info and still adopts', async () => {

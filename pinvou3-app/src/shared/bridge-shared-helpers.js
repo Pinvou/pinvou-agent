@@ -4188,6 +4188,13 @@
       if (seen[identity] !== undefined) {
         const existingIndex = seen[identity];
         if (isAbsPath(path) && !isAbsPath(merged[existingIndex].path)) {
+          // round-13 F-12:路径形迁移点(与 artifact-tracker 的 trackArtifact
+          // 同一语义)——hydration 合并把相对形换成绝对形时,旧形键下的
+          // 未保存 Markdown 草稿必须搬到新形键(钩子由 features 层的
+          // markdown-draft-cache 自注册;缺位 = 面板从未装载 = 无草稿)。
+          if (typeof window !== "undefined" && typeof window.__PINVOU_MARKDOWN_DRAFT_REKEY__ === "function") {
+            try { window.__PINVOU_MARKDOWN_DRAFT_REKEY__(merged[existingIndex].path, path); } catch { /* 草稿迁移失败不阻塞合并 */ }
+          }
           merged[existingIndex] = { path, basename: identity };
         }
         return;
