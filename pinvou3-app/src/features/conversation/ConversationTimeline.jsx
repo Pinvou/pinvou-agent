@@ -624,9 +624,11 @@ function ToolGroup({ group, now, renderToolItem, onOpenExternal, onOpenResource,
   const failedSuffix = failedCount ? ` · ${c.failedItems(failedCount)}` : '';
   const summary = `${runningHead} · ${c.items(items.length)}${failedSuffix}`;
   const [open, setOpen] = useState(running);
-  // running 翻真的一刻自动展开（一旦展开不再自动收起）。用「渲染期调整状态」
-  // 官方模式替代 effect 镜像：wasRunning 逐帧复刻旧 effect 的 [running] 依赖语义，
-  // 同一次渲染内直接落 open=true，无 effect 级联（react-hooks/set-state-in-effect）。
+  // running 翻真的一刻自动展开（一次性 latch）。round-12 L15-1 行为披露：
+  // base 的 `expanded = running || open` 是强制联展（运行中不可收起、再次
+  // running 会重新展开）；本 latch 换成一次性展开——运行中可手动收起、
+  // 第二次 running 翻真不再自动展开。此为有意的 UX 差异（用户掌控优先），
+  // 非 base effect 的逐帧复刻（base 无此 effect）；勿当等价重构回退。
   const [wasRunning, setWasRunning] = useState(running);
   if (running && !wasRunning) {
     setWasRunning(true);

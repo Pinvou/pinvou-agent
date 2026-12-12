@@ -53,9 +53,9 @@ function classifyForkError(error, t) {
     const payload = message.match(KEEP_TOO_LARGE_PAYLOAD);
     const template = t.uiConversation.forkRejectKeepTooLarge;
     if (!payload) return template;
-    return template
-      .replace('{total}', payload[1])
-      .replace('{keep}', payload[2]);
+    // split/join：unicorn/no-unsafe-string-replacement 禁非字面 replace
+    // 替换值（$ 序列注入面）；split/join 无该语义。
+    return template.split('{total}').join(payload[1]).split('{keep}').join(payload[2]);
   }
   return t.uiConversation[FORK_MARKER_MESSAGE_KEYS[marker]];
 }

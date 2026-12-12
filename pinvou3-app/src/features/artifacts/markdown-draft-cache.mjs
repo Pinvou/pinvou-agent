@@ -51,7 +51,7 @@ const sameDraftPath = (registered, requested) => {
 // 先逐字等值（快路径，语义不变），未命中再按后缀关系扫描——缓存帽 8，
 // 扫描成本可忽略。
 const peekMarkdownDraftRecord = (path) => {
-  if (!path) return undefined;
+  if (!path) return;
   const exact = markdownDraftCache.get(path);
   if (exact) return { key: path, record: exact };
   for (const [key, record] of markdownDraftCache) {
@@ -59,7 +59,6 @@ const peekMarkdownDraftRecord = (path) => {
       return { key, record };
     }
   }
-  return undefined;
 };
 
 // 仅当登记时的磁盘基线仍与当前磁盘一致才可恢复；不一致说明面板关闭期间

@@ -1474,6 +1474,12 @@ impl<S: CredentialStore> MarketplaceManager<S> {
     /// `source` 即上传来源（`Upload(zip 展示名)`）：镜像写必须直接带正确来源，
     /// 不能依赖调用方事后补写（补写仅 log::warn，失败会让 source 停在 Preset，
     /// 下次卸载误删用户唯一副本 —— 四轮评审 BLOCKER 1）。
+    /// round-12 L9-4：本变体自取 per-id operation lock——调用方不得在持有
+    /// 全局 market flock 时进入（flock 持有者再排队 op lock 会与已持
+    /// flock 的写入形成等待环）；持 flock 的调用方一律走
+    /// `install_upload_under_global_flock`（同族 skip-op-lock 变体契约，
+    /// 见其文档）。当前生产调用面已全部迁移到 flock 变体，本函数仅存于
+    /// 测试与测试夹具。
     pub(crate) fn install_upload(
         &self,
         tool_id: &str,
