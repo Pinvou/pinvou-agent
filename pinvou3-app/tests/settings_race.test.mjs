@@ -166,3 +166,256 @@ test('stale loadModels failure keeps both the newer list and the newer snapshot'
   assert.equal(rt.state.lastConfirmedModels[0].id, 'new', '快照仍指向较新的成功读取');
   assert.notEqual(rt.state.modelsListLoadFailed, true, '陈旧失败不得置失败标记');
 });
+
+// ── SettingsView / endpoint picker behavioural pins (round-37 follow-up) ──
+// The five follow-up fixes live in JSX node cannot import, so each pin
+// EXTRACTS the shipped source of the unit under test and EXECUTES it in a vm
+// realm against the real identity logic (same strip-ESM vm loading as
+// tests/endpoint_model_picker.test.mjs). Reverting a fix changes what the
+// extracted code DOES, not merely what a source regex matches. Everything
+// runs inside the vm realm so Set/Map identity checks (keysHit) stay in-realm.
+
+const settingsViewSource = fs.readFileSync(path.join(here, '..', 'src', 'features', 'settings', 'SettingsView.jsx'), 'utf8');
+const endpointPickerSource = fs.readFileSync(path.join(here, '..', 'src', 'features', 'settings', 'endpoint-model-picker.jsx'), 'utf8');
+const pickerLogicSource = fs.readFileSync(path.join(here, '..', 'src', 'features', 'settings', 'endpoint-model-picker-logic.js'), 'utf8');
+const pickerLogicCode = pickerLogicSource.replace(/\bexport\s+\{[^}]+\};?/g, '').replace(/\bexport\s+/g, '');
+
+/** Run a program in a fresh realm that already has the identity logic loaded. */
+function runWithPickerLogic(program) {
+  const ctx = { console };
+  vm.createContext(ctx);
+  vm.runInContext(`${pickerLogicCode}\n${program}`, ctx);
+  return ctx.result;
+}
+
+const REGISTRY_SRC = `
+function makeRegistry() {
+  const registry = new Set();
+  registry.committed = new Set();
+  registry.absentRetirable = new Set();
+  registry.listed = new Set();
+  registry.listedGenuine = new Set();
+  registry.listedPairs = [];
+  registry.requestSeqByKey = new Map();
+  registry.requestGenByKey = new Map();
+  registry.committedExact = new Set();
+  registry.exactByKey = new Map();
+  registry.acceptedAbsence = new Set();
+  return registry;
+}`;
+
+const MIRROR_EFFECT_PARAMS = [
+  'bs', 'userModels', 'savedModelKeys', 'savedIdentityPairs', 'inFlightModelCreates', 'bridge',
+  'reconcileFailedReadAgainstRetainedSuccess', 'bumpInFlightRegistryVersion', 'setJustSavedVersion',
+  'renderModelsEvidence',
+];
+
+/** Body of the mirror effect (the one publishing inFlightModelCreates.listed). */
+function extractMirrorEffectBody() {
+  const anchor = settingsViewSource.indexOf('inFlightModelCreates.listed = listed;');
+  assert.ok(anchor > 0, 'the mirror effect must still publish the live listed mirror');
+  const open = 'useEffect(() => {';
+  const start = settingsViewSource.lastIndexOf(open, anchor);
+  const end = settingsViewSource.indexOf('\n      });\n', anchor);
+  assert.ok(start > 0 && end > start, 'the mirror effect body must stay extractable');
+  return settingsViewSource.slice(start + open.length, end);
+}
+
+test('mirror effect: a floor-less booking survives a pass pairing a pre-write list with post-write evidence (round-37)', () => {
+  const body = extractMirrorEffectBody();
+  const result = runWithPickerLogic(`
+${REGISTRY_SRC}
+const effect = new Function(${JSON.stringify(MIRROR_EFFECT_PARAMS.join(','))}, ${JSON.stringify(body)});
+const preWriteList = [{ id: 'other', model: 'other', base_url: 'https://x/v1' }];
+const keys = modelDuplicationKeys('demo', 'http://127.0.0.1:8000/v1', draftEffectiveRoute('', 'local_vllm', 'demo', 'http://127.0.0.1:8000/v1', ''), 'local_vllm');
+const primary = [...keys][0];
+function runPass(pairedEvidence) {
+  const registry = makeRegistry();
+  registry.committed.add(primary);
+  // Deferred batch booking: no absence floor, so only evidence can retire it.
+  registry.requestSeqByKey.set(primary, 2);
+  registry.requestGenByKey.set(primary, 2);
+  let retiredBumps = 0;
+  effect(
+    { modelsListLoadFailed: false },
+    preWriteList,
+    savedModelKeys,
+    savedIdentityPairs,
+    registry,
+    // The LIVE published evidence at effect time already names a post-write
+    // read (seq 5 > the booking boundary).
+    { models: { readPublishedModelsEvidence: () => ({ seq: 5, models: [], failed: false }) } },
+    () => false,
+    () => {},
+    () => { retiredBumps += 1; },
+    pairedEvidence,
+  );
+  return { survived: registry.committed.has(primary), retiredBumps };
+}
+this.result = {
+  stalePairing: runPass({ seq: 1, models: preWriteList, failed: false }),
+  freshPairing: runPass({ seq: 5, models: [], failed: false }),
+};
+`);
+  assert.equal(result.stalePairing.survived, true, 'a pre-write list paired with post-write evidence must NOT retire the booking (the absence belongs to the older read)');
+  assert.equal(result.stalePairing.retiredBumps, 0, 'the stale pairing must not even flush a retirement re-render');
+  assert.equal(result.freshPairing.survived, false, 'positive control: a post-write paired read that lacks the identity still retires it');
+});
+
+test('mirror effect: the provenance-filtered twin is computed once per pass (round-37)', () => {
+  const body = extractMirrorEffectBody();
+  const result = runWithPickerLogic(`
+${REGISTRY_SRC}
+const effect = new Function(${JSON.stringify(MIRROR_EFFECT_PARAMS.join(','))}, ${JSON.stringify(body)});
+const source = [
+  { id: 's1', model: 'stock', base_url: 'https://x/v1', first_run_synthesized: true },
+  { id: 'o1', model: 'other', base_url: 'https://x/v1' },
+];
+const calls = [];
+const spy = models => { calls.push(models.map(m => m.id).join(',')); return savedModelKeys(models); };
+effect(
+  { modelsListLoadFailed: false },
+  source,
+  spy,
+  savedIdentityPairs,
+  makeRegistry(),
+  { models: {} },
+  () => false,
+  () => {},
+  () => {},
+  { seq: 1, models: source, failed: false },
+);
+this.result = { calls };
+`);
+  const genuineCalls = result.calls.filter(ids => !ids.includes('s1'));
+  assert.equal(genuineCalls.length, 1, `the genuine twin must be derived once per pass (saw ${genuineCalls.length} provenance-filtered derivations)`);
+});
+
+test('local row add: the sibling committed/listed guards block the dispatch before the re-render (round-37)', async () => {
+  const start = settingsViewSource.indexOf('async function handleLocalModelAdd(row) {');
+  assert.ok(start > 0, 'handleLocalModelAdd must still exist');
+  const end = settingsViewSource.indexOf('\n      }\n', start) + '\n      }'.length;
+  const src = settingsViewSource.slice(start, end);
+  const result = runWithPickerLogic(`
+${REGISTRY_SRC}
+const row = { key: 'r1', model: 'demo', base_url: 'http://127.0.0.1:8000/v1', preset: 'local_vllm' };
+const keys = modelDuplicationKeys(row.model, row.base_url, undefined, row.preset);
+const primary = [...keys][0];
+const companion = [...keys][1];
+function runCase(seed) {
+  const registry = makeRegistry();
+  seed(registry);
+  let saves = 0;
+  const handleLocalModelAdd = new Function(
+    'localAddInFlightRef', 'savingModel', 'pickInFlightRef', 'addingAllModels', 'addAllModelsConfirm',
+    'modelDuplicationKeys', 'inFlightHits', 'keysHit', 'inFlightModelCreates', 'registerInFlightKeys',
+    'setLocalAddBusyKey', 'setLocalAddError', 'onSave', 'buildLocalModelPayload', 'bookSaveOutcome',
+    'onInFlightRelease', 'releaseInFlightKeys',
+    'return (' + ${JSON.stringify(src)} + ');',
+  )(
+    { current: false }, false, { current: false }, false, null,
+    modelDuplicationKeys,
+    candidate => keysHit(candidate, registry),
+    keysHit,
+    registry,
+    booked => { for (const k of booked) registry.add(k); },
+    () => {}, () => {},
+    async () => { saves += 1; return { refresh: 'deferred' }; },
+    candidate => ({ id: 'new-id', model: candidate.model, base_url: candidate.base_url, preset: candidate.preset }),
+    () => {},
+    () => {},
+    booked => { for (const k of booked) registry.delete(k); },
+  );
+  return handleLocalModelAdd(row).then(() => ({ saves, registry }));
+}
+this.result = {
+  committed: runCase(r => { r.committed.add(primary); }),
+  committedExact: runCase(r => { r.committedExact.add(companion); }),
+  listedGenuine: runCase(r => { r.listedGenuine.add(primary); }),
+  clear: runCase(() => {}),
+};
+`);
+  const settled = {
+    committed: await result.committed,
+    committedExact: await result.committedExact,
+    listedGenuine: await result.listedGenuine,
+    clear: await result.clear,
+  };
+  assert.equal(settled.committed.saves, 0, 'a surviving committed booking must block the local row add');
+  assert.equal(settled.committedExact.saves, 0, 'the exact companion of a committed booking must block the local row add');
+  assert.equal(settled.listedGenuine.saves, 0, 'a confirmed genuine identity in the mirror must block the local row add');
+  assert.equal(settled.clear.saves, 1, 'positive control: an unbooked identity still dispatches exactly one save');
+});
+
+test('add-all loop: the reservation keys are the identity the save actually persists (round-37)', () => {
+  const confirmStart = settingsViewSource.indexOf('async function confirmAddAllEndpointModels() {');
+  assert.ok(confirmStart > 0, 'confirmAddAllEndpointModels must still exist');
+  const rowKeysMatch = settingsViewSource.slice(confirmStart).match(/const rowKeys = [^\n]*;/);
+  assert.ok(rowKeysMatch, 'the batch loop must still derive rowKeys');
+  const payloadStart = settingsViewSource.indexOf('function buildEndpointModelPayload(row, overrides) {');
+  const payloadEnd = settingsViewSource.indexOf('\n      }\n', payloadStart) + '\n      }'.length;
+  const payloadSrc = settingsViewSource.slice(payloadStart, payloadEnd);
+  const result = runWithPickerLogic(`
+const settingsCopy = {};
+const makeModelId = () => 'generated-id';
+const isLocalPreset = false; const isCodingPlan = false; const noAuth = false; const noAuthActive = false;
+const localKeyEnabled = false; const apiKey = ''; const endpointListing = null;
+const providerKind = ''; const imageCapability = '';
+const cloudCredentialAction = () => 'keep_existing';
+// The form moved on while the confirmation dialog was open: the live draft
+// values differ from the frozen snapshot the loop saves with.
+const preset = 'local_vllm';
+const baseUrl = 'http://127.0.0.1:9999/v1';
+const endpointMode = ''; const vendor = '';
+const confirmBaseUrl = 'http://127.0.0.1:8000/v1';
+const confirmPreset = 'custom';
+${payloadSrc}
+const row = { id: 'demo', title: 'Demo', contextWindowTokens: 1, maxOutputTokens: 2 };
+const rowKeys = (() => {
+  ${rowKeysMatch[0]}
+  return rowKeys;
+})();
+const payload = buildEndpointModelPayload(row, { baseUrl: confirmBaseUrl, preset: confirmPreset });
+const persisted = modelDuplicationKeys(
+  payload.model,
+  payload.base_url,
+  draftEffectiveRoute(payload.endpoint_mode || '', payload.preset || '', payload.model, payload.base_url, payload.vendor || ''),
+  payload.preset || '',
+);
+const liveDraft = modelDuplicationKeys(row.id, confirmBaseUrl, draftEffectiveRoute(endpointMode, preset, row.id, confirmBaseUrl, vendor), preset);
+this.result = {
+  booked: [...rowKeys].sort(),
+  persisted: [...persisted].sort(),
+  liveDraft: [...liveDraft].sort(),
+};
+`);
+  assert.deepEqual(result.booked, result.persisted, 'the reservation must key exactly the identity the persisted record carries');
+  assert.notDeepEqual(result.booked, result.liveDraft, 'the reservation must not key the live-draft identity the save never writes');
+});
+
+test('picker addableCount: the count IS the plan splitBatchAdd builds (round-37)', () => {
+  const memo = endpointPickerSource.match(/const addableCount = useMemo\(\(\) => \{([\s\S]*?)\n {2}\}, \[[^\]]*\]\);/);
+  assert.ok(memo, 'the addable count must stay a single memo');
+  const result = runWithPickerLogic(`
+const countFn = new Function(
+  'rows', 'savedSet', 'baseUrl', 'endpointMode', 'preset', 'vendor', 'splitBatchAdd', 'ADD_ALL_BATCH_LIMIT',
+  'modelDuplicationKeys', 'draftEffectiveRoute', 'keysHit', 'normalizeDiscoveredRows',
+  ${JSON.stringify(memo[1])},
+);
+const baseUrl = 'http://127.0.0.1:8000/v1'; const preset = 'local_vllm';
+const endpointMode = ''; const vendor = '';
+const rows = normalizeDiscoveredRows({ models: [{ id: 'demo:latest' }, { id: 'demo' }] });
+// Only the exact key of the first row is taken: the saved-hitting row must
+// not register its other key into a seen-set the plan does not use.
+const savedKeys = modelDuplicationKeys('demo:latest', baseUrl, draftEffectiveRoute(endpointMode, preset, 'demo:latest', baseUrl, vendor), preset);
+const savedSet = new Set([[...savedKeys][0]]);
+const plan = splitBatchAdd(rows, savedSet, baseUrl, endpointMode, preset, ADD_ALL_BATCH_LIMIT, vendor);
+this.result = {
+  count: countFn(rows, savedSet, baseUrl, endpointMode, preset, vendor, splitBatchAdd, ADD_ALL_BATCH_LIMIT, modelDuplicationKeys, draftEffectiveRoute, keysHit, normalizeDiscoveredRows),
+  plan: plan.addable.length,
+  planIds: plan.addable.map(r => r.id),
+};
+`);
+  assert.equal(result.plan, 1, 'the plan would save exactly one legal row');
+  assert.equal(result.count, result.plan, 'the Add All button count must equal what splitBatchAdd would actually return');
+});

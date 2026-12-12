@@ -2921,7 +2921,7 @@ fn save_model_inner_commits_prefs_before_the_deferred_delete() {
 // into an edit of a record the user did not select) ----
 
 #[test]
-fn keyless_add_to_an_occupied_identity_is_idempotent() {
+fn keyless_add_to_an_occupied_identity_is_refused() {
     crate::platform::test_support::with_temp_home("save-add-keyless-idempotent", || {
         seed_model_deletion_prefs(&[model_deletion_test_model("m-a", true)]);
         // The fixture's fixed identity (deepseek-v4-pro @ api.deepseek.com)
@@ -2930,12 +2930,14 @@ fn keyless_add_to_an_occupied_identity_is_idempotent() {
         let model = model_deletion_test_model("m-fresh", false);
         let store = crate::platform::credential_store::RecordingCredentialStore::new();
 
-        let persisted = super::settings::save_model_inner(model, None, &store)
-            .expect("a keyless add onto an occupied identity must succeed idempotently");
+        // Review (follow-up): the keyless lane used to persist NOTHING and
+        // still report success, silently discarding the whole form payload.
+        let error = super::settings::save_model_inner(model, None, &store)
+            .expect_err("a keyless add onto an occupied identity must be refused");
 
-        assert_eq!(
-            persisted, "m-a",
-            "the existing id is reported, not the fresh one"
+        assert!(
+            error.contains("already exists"),
+            "the refusal must name the occupied identity: {error}"
         );
         let prefs = UserPrefs::load();
         assert_eq!(prefs.advanced.saved_models.len(), 1, "no second record");
@@ -3098,11 +3100,13 @@ fn anthropic_and_chat_presets_are_distinct_identities_at_null_mode() {
             "base_url": "https://gateway.test"
         }))
         .expect("deserialize second anthropic fixture");
-        let persisted_again = super::settings::save_model_inner(again, None, &store)
-            .expect("a repeated keyless Messages add must stay idempotent");
-        assert_eq!(
-            persisted_again, "m-messages",
-            "same protocol, same identity"
+        // Same protocol, same identity: an occupied identity is now a
+        // refusal rather than a success-shaped no-op (review follow-up).
+        let error = super::settings::save_model_inner(again, None, &store)
+            .expect_err("a repeated keyless Messages add must be refused");
+        assert!(
+            error.contains("already exists"),
+            "the refusal must name the occupied identity: {error}"
         );
         let prefs = UserPrefs::load();
         assert_eq!(
@@ -3137,12 +3141,14 @@ fn official_deepseek_endpoint_folds_keyless_protocol_metadata_into_one_identity(
         .expect("deserialize official-host messages fixture");
         let store = crate::platform::credential_store::RecordingCredentialStore::new();
 
-        let persisted = super::settings::save_model_inner(model, None, &store)
-            .expect("a keyless Messages add at the official host must fold, not fail");
+        // The identity converges, so the add is an Add onto an occupied
+        // identity — refused, not silently folded (review follow-up).
+        let error = super::settings::save_model_inner(model, None, &store)
+            .expect_err("a keyless add at the converged identity must be refused");
 
-        assert_eq!(
-            persisted, "m-chat",
-            "the add folds onto the existing chat record's id"
+        assert!(
+            error.contains("already exists"),
+            "the refusal must name the occupied identity: {error}"
         );
         let prefs = UserPrefs::load();
         assert_eq!(

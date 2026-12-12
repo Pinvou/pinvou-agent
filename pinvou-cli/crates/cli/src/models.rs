@@ -1547,16 +1547,15 @@ fn add<S: CredentialStore>(
                     if saved.vision_model_id.as_deref() == Some(saved.id.as_str()) {
                         saved.vision_model_id = None;
                     }
-                } else if saved.api_key.trim().is_empty() {
-                    let persisted = hit;
-                    retained_id.borrow_mut().clone_from(&persisted);
-                    if set_active {
-                        prefs.advanced.active_model_id = Some(persisted);
-                    }
-                    return Ok(());
                 } else {
+                    // Review (follow-up): a keyless Add onto an occupied
+                    // identity used to exit 0 while persisting NOTHING —
+                    // `--name`, the limits and every other flag were
+                    // silently discarded. An occupied identity is a
+                    // refusal in both shapes; the caller must edit the
+                    // record that already owns it.
                     return Err(format!(
-                        "a model with the same name and endpoint already exists (id {hit}); edit that record to replace its credential"
+                        "a model with the same name and endpoint already exists (id {hit}); edit that record to change its configuration or replace its credential"
                     ));
                 }
             }
@@ -1680,9 +1679,15 @@ fn rollback_keyring_write<S: CredentialStore>(
     wrote: Option<String>,
     previous: Option<Result<Option<String>, ()>>,
 ) {
+    // The comparison reads the BACKEND, not this process's cache: the
+    // cache was populated by this call's own `set`, so a cached read would
+    // always answer `wrote` and the guard would never fire (review
+    // follow-up).
     let peer_moved = match (
         wrote.as_deref(),
-        store.get(reference).map_err(|e| e.user_message()),
+        store
+            .get_authoritative(reference)
+            .map_err(|e| e.user_message()),
     ) {
         (Some(written_value), Ok(current)) => current.as_deref() != Some(written_value),
         _ => true,
@@ -1990,7 +1995,13 @@ fn edit<S: CredentialStore>(
             let Some((reference, previous)) = written.borrow_mut().take() else {
                 return Ok(());
             };
-            let current = store.get(&reference).map_err(|error| {
+            // The peer guard must read the BACKEND (`get_authoritative`),
+            // never the plain `get`: the process-local VALUE_CACHE was
+            // populated by this very transaction's `set`, so a cached read
+            // always answers what this call wrote, the guard could never
+            // fire in production, and the restore silently clobbered a peer
+            // process's committed secret (review follow-up).
+            let current = store.get_authoritative(&reference).map_err(|error| {
                 format!(
                     "restoring the previous credential failed: {}",
                     error.user_message()
@@ -9679,24 +9690,54 @@ mod tests {
     /// The `fail_sets` / `keyring_unreachable` constructors below shape it
     /// into the two failure doubles the credential-lane tests need.
     struct RecordingStore {
+        /// The SHARED backend state — what every process sees.
         state: std::sync::Mutex<std::collections::HashMap<(String, String), String>>,
+        /// The PROCESS-LOCAL cache a plain `get` serves from, mirroring
+        /// `SystemCredentialStore`'s VALUE_CACHE: `set`/`delete` and a
+        /// cache-missing `get` populate it, a peer process's committed
+        /// write does not. Without this boundary the double could not tell
+        /// a cached read from an authoritative one, and a peer guard that
+        /// calls `get` would look correct while being inert in production.
+        cache: std::sync::Mutex<std::collections::HashMap<(String, String), Option<String>>>,
         log: std::sync::Mutex<Vec<String>>,
         fail_sets: bool,
         fail_gets: bool,
         fail_deletes: bool,
         keyring_unreachable: bool,
+        /// A peer commit armed for the NEXT successful `set` on a given
+        /// reference: it lands in the shared backend right after this
+        /// call's own write, exactly where a concurrent writer's commit
+        /// lands before this transaction's recovery hook runs.
+        peer_after_set: std::sync::Mutex<Option<((String, String), String)>>,
     }
 
     impl RecordingStore {
         fn new() -> Self {
             Self {
                 state: std::sync::Mutex::new(std::collections::HashMap::new()),
+                cache: std::sync::Mutex::new(std::collections::HashMap::new()),
                 log: std::sync::Mutex::new(Vec::new()),
                 fail_sets: false,
                 fail_gets: false,
                 fail_deletes: false,
                 keyring_unreachable: false,
+                peer_after_set: std::sync::Mutex::new(None),
             }
+        }
+
+        /// Arms a peer commit for `reference`: the next successful `set`
+        /// on it is immediately followed by a backend-only write of
+        /// `value` — another process committing a newer secret for the same
+        /// reference while THIS process's cache keeps answering its own
+        /// write.
+        fn arm_peer_commit_after_set(&self, reference: &CredentialReference, value: &str) {
+            *self
+                .peer_after_set
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = Some((
+                (reference.service.clone(), reference.account.clone()),
+                value.to_owned(),
+            ));
         }
 
         /// A `RecordingStore` whose `get` fails from the first `get` on. Used
@@ -9759,6 +9800,37 @@ mod tests {
     }
 
     impl CredentialStore for RecordingStore {
+        /// Authoritative read: the SHARED backend, bypassing (and then
+        /// refreshing) this process's cache — the lane the transactional
+        /// capture and the peer guards must use.
+        fn get_authoritative(
+            &self,
+            reference: &CredentialReference,
+        ) -> Result<Option<String>, CredentialError> {
+            self.log
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(format!(
+                    "get_authoritative:{}/{}",
+                    reference.service, reference.account
+                ));
+            if self.fail_gets {
+                return Err(CredentialError::new("keyring unavailable".to_owned()));
+            }
+            let key = (reference.service.clone(), reference.account.clone());
+            let value = self
+                .state
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&key)
+                .cloned();
+            self.cache
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(key, value.clone());
+            Ok(value)
+        }
+
         fn get(&self, reference: &CredentialReference) -> Result<Option<String>, CredentialError> {
             self.log
                 .lock()
@@ -9767,12 +9839,27 @@ mod tests {
             if self.fail_gets {
                 return Err(CredentialError::new("keyring unavailable".to_owned()));
             }
-            Ok(self
+            let key = (reference.service.clone(), reference.account.clone());
+            if let Some(cached) = self
+                .cache
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&key)
+                .cloned()
+            {
+                return Ok(cached);
+            }
+            let value = self
                 .state
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .get(&(reference.service.clone(), reference.account.clone()))
-                .cloned())
+                .get(&key)
+                .cloned();
+            self.cache
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(key, value.clone());
+            Ok(value)
         }
 
         fn set(&self, reference: &CredentialReference, value: &str) -> Result<(), CredentialError> {
@@ -9786,11 +9873,31 @@ mod tests {
                     "set:{}/{}={}",
                     reference.service, reference.account, value
                 ));
-            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            state.insert(
-                (reference.service.clone(), reference.account.clone()),
-                value.to_owned(),
-            );
+            let key = (reference.service.clone(), reference.account.clone());
+            self.state
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(key.clone(), value.to_owned());
+            self.cache
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(key.clone(), Some(value.to_owned()));
+            // An armed peer commits straight into the shared backend: this
+            // process's cache keeps answering its own write, exactly like
+            // the real store under a concurrent writer.
+            let armed = self
+                .peer_after_set
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .take();
+            if let Some((peer_key, peer_value)) = armed
+                && peer_key == key
+            {
+                self.state
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .insert(key, peer_value);
+            }
             Ok(())
         }
 
@@ -9805,8 +9912,15 @@ mod tests {
             if self.fail_deletes {
                 return Err(CredentialError::new("keyring unavailable".to_owned()));
             }
-            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            state.remove(&(reference.service.clone(), reference.account.clone()));
+            let key = (reference.service.clone(), reference.account.clone());
+            self.state
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&key);
+            self.cache
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&key);
             Ok(())
         }
 
@@ -10169,6 +10283,96 @@ mod tests {
         assert!(
             store.entries().is_empty(),
             "no credential may outlive the failed add"
+        );
+    }
+
+    /// The commit-failure peer guard must read the BACKEND, not this
+    /// process's cache: the cache was populated by this very transaction's
+    /// `set`, so a plain `get` always answers what this call wrote, the
+    /// guard can never fire in production, and the restore silently
+    /// clobbers a peer process's committed secret (review follow-up).
+    /// Regression pin: with the guard switched back to `get`, the peer's
+    /// secret below is overwritten by the stale `sk-old` restore.
+    #[test]
+    #[cfg(unix)]
+    fn commit_failure_restore_leaves_a_peer_committed_secret_alone() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let _env_lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let home = TempHome::new("edit-peer-guard");
+        let _old = TempEnv::set("MODELS_UNIT_TEST_KEY", "sk-old");
+        let store = RecordingStore::new();
+        let id = add_model(
+            &store,
+            "Peer",
+            "M",
+            "https://api.deepseek.com",
+            Some("MODELS_UNIT_TEST_KEY"),
+        );
+        let _new = TempEnv::set("MODELS_UNIT_TEST_KEY", "sk-new");
+
+        // A concurrent writer commits its own secret for the same reference
+        // right after this transaction's write, before the commit fails.
+        store.arm_peer_commit_after_set(&CredentialReference::for_model(&id), "sk-peer");
+
+        std::fs::set_permissions(&*home, std::fs::Permissions::from_mode(0o555))
+            .expect("make the data dir read-only");
+        let result = edit_credential(&store, &id, Some("MODELS_UNIT_TEST_KEY"), false);
+        std::fs::set_permissions(&*home, std::fs::Permissions::from_mode(0o755))
+            .expect("restore the data dir");
+
+        let error = result.expect_err("must fail: the settings commit fails");
+        assert_eq!(error.exit_code(), ExitCode::Failed);
+        assert_eq!(
+            store.entries(),
+            vec!["sk-peer".to_owned()],
+            "the peer's committed secret must survive the failed save's restore"
+        );
+    }
+
+    /// A keyless `add` onto an occupied identity must be a REFUSAL, not an
+    /// exit-0 no-op: the old shape persisted nothing and silently discarded
+    /// `--name` and every limit (review follow-up).
+    #[test]
+    fn keyless_add_to_an_occupied_identity_is_refused() {
+        let _env_lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _home = TempHome::new("add-keyless-occupied");
+        let store = RecordingStore::new();
+        let id = add_model(&store, "First", "M", "https://api.deepseek.com", None);
+
+        let error = add(
+            &store,
+            AddModel {
+                preset: ModelPreset::Deepseek,
+                name: "Second".to_owned(),
+                model: "M".to_owned(),
+                base_url: "https://api.deepseek.com".to_owned(),
+                api_key_env: None,
+                api_key_stdin: false,
+                context_window: Some(4096),
+                max_output: None,
+                reasoning_effort: None,
+                metadata: ModelMetadata::default(),
+                set_active: false,
+            },
+            OutputMode::Human,
+        )
+        .expect_err("a keyless add onto an occupied identity must be refused");
+
+        assert_eq!(error.exit_code(), ExitCode::Failed);
+        assert!(
+            error.to_string().contains("already exists"),
+            "the refusal must name the occupied identity: {error}"
+        );
+        let prefs = UserPrefs::load();
+        let kept = prefs
+            .model_by_id(&id)
+            .expect("the occupying record survives");
+        assert_eq!(kept.name, "First", "the record must stay untouched");
+        assert!(
+            store.operations().iter().all(|op| !op.starts_with("set:")),
+            "the refusal must precede any credential effect: {:?}",
+            store.operations()
         );
     }
 
@@ -11033,8 +11237,17 @@ mod tests {
         // Empty THIS process's view of the reference: under an unreachable
         // keyring the file fallback answers the miss, which is exactly the
         // "absent vs unreadable" ambiguity the honest resolver exists for.
+        // Both views are cleared: the shared backend AND the process-local
+        // cache a plain `get` serves from (the double now models that
+        // boundary, so clearing only the backend would leave the warm
+        // cached value readable and defeat the fixture).
         store
             .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+        store
+            .cache
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clear();
@@ -11097,6 +11310,14 @@ mod tests {
         );
         store
             .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+        // The process-local cache a plain `get` serves from must be emptied
+        // with the backend, or the warm value stays readable and the
+        // honest-miss fixture is defeated.
+        store
+            .cache
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clear();

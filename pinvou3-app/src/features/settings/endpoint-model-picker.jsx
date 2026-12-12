@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react';
 import { RefreshCw, Search, X } from '../../components/icons.jsx';
 import {
+  ADD_ALL_BATCH_LIMIT,
   FILTER_VISIBLE_ROW_LIMIT,
   draftEffectiveRoute,
   factSourceLabelKey,
@@ -9,6 +10,7 @@ import {
   keysHit,
   modelDuplicationKeys,
   normalizeDiscoveredRows,
+  splitBatchAdd,
 } from './endpoint-model-picker-logic.js';
 
 // Shared row chrome, verbatim from the local-detection picker rows in
@@ -88,26 +90,13 @@ const EndpointModelPicker = ({ open, onClose, listing, loading, onPick, filterab
   // confirmed batch collapses in-listing duplicate ids (splitBatchAdd), so a
   // listing carrying the same id twice must not advertise two addable rows.
   const addableCount = useMemo(() => {
-    // Read side carries the SAME dual-key relation as the write guards
-    // (round-35 review J P3: the singular-key display could show Add for a
-    // byte-equal cross-form twin the handler then silently refuses).
-    // Round-36 review (J P3): count CONFIGURATIONS, not key strings — one
-    // unsaved local row contributes a dual-key set and must not advertise
-    // itself twice. A row is counted once, in discovery order, when its
-    // identity hits neither the saved set nor an earlier counted row.
-    const seenKeys = new Set();
-    let addable = 0;
-    for (const row of rows) {
-      const rowKeys = modelDuplicationKeys(row.id, baseUrl, draftEffectiveRoute(endpointMode, preset, row.id, baseUrl, vendor), preset);
-      if (keysHit(rowKeys, seenKeys)) continue;
-      for (const key of rowKeys) seenKeys.add(key);
-      if (!savedSet) {
-        addable += 1;
-        continue;
-      }
-      if (!keysHit(rowKeys, savedSet)) addable += 1;
-    }
-    return addable;
+    // Round-37 review: the count IS the plan. Derive it from splitBatchAdd —
+    // the same function the parent plans the confirmed batch with — instead
+    // of a second inline walk. The old walk registered saved-hitting rows
+    // into its seen-set while splitBatchAdd does not, so a row sharing keys
+    // with a saved row read as a duplicate here and as addable there: count 0
+    // disabled "Add All" for a row the plan would actually save.
+    return splitBatchAdd(rows, savedSet || new Set(), baseUrl, endpointMode, preset, ADD_ALL_BATCH_LIMIT, vendor).addable.length;
   }, [rows, savedSet, baseUrl, endpointMode, preset, vendor]);
   if (!open) return null;
   const dupKeyOf = row => modelDuplicationKeys(row.id, baseUrl, draftEffectiveRoute(endpointMode, preset, row.id, baseUrl, vendor), preset);

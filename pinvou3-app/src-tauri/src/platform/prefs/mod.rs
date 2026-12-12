@@ -1258,6 +1258,33 @@ impl UserPrefs {
         self.local_thinking_default_migrated = true;
     }
 
+    /// Move an unparseable settings file aside so a later load can recover.
+    /// The original bytes are preserved verbatim under a timestamped name in
+    /// the same directory; a failed rename leaves the file in place and keeps
+    /// the degraded-read gate active (never silently overwrite a file we
+    /// could not read).
+    fn quarantine_unparseable_settings(path: &std::path::Path) {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_millis())
+            .unwrap_or_default();
+        let mut name = path
+            .file_name()
+            .map(std::ffi::OsString::from)
+            .unwrap_or_default();
+        name.push(format!(".corrupt-{stamp}"));
+        let target = path.with_file_name(name);
+        match std::fs::rename(path, &target) {
+            Ok(()) => eprintln!(
+                "[pinvou3-app] settings.json could not be parsed; moved it to {} so saving can resume (the original content is preserved there)",
+                target.display()
+            ),
+            Err(error) => eprintln!(
+                "[pinvou3-app] settings.json could not be parsed and could not be moved aside ({error}); saving stays blocked until the file is fixed or removed"
+            ),
+        }
+    }
+
     /// 从 `~/.pinvou3/settings.json` 读。没有有效语言配置时跟随当前系统语言。
     pub fn load() -> Self {
         let _guard = lock_user_prefs();
@@ -1398,6 +1425,19 @@ impl UserPrefs {
         let raw = read_result.ok();
         let system_locale = crate::platform::os::current_system_locale();
         let mut parsed = Self::parse_settings_with_state(raw.as_deref(), system_locale.as_deref());
+        // Quarantine an unparseable file so the app can recover (review
+        // follow-up): the degraded-read gate below refuses every transaction
+        // while a settings.json exists but cannot be parsed, and nothing in
+        // the app can repair it — `save_boot_defaults_if_absent` is gated on
+        // `!exists()` and there is no reset command — so one corrupt file
+        // locked the user out of saving permanently. Moving the file aside
+        // preserves the original content verbatim and lets the NEXT load see
+        // a clean first-run state. This load still reports degraded, which is
+        // correct: the empty model list it returns is not an authoritative
+        // observation.
+        if parsed.degraded && raw.is_some() {
+            Self::quarantine_unparseable_settings(&path);
+        }
         let allow_normalization_persist = parsed.allow_normalization_persist;
         let color_scheme_derived = parsed.color_scheme_derived;
         let read_degraded = read_degraded || parsed.degraded;
@@ -2108,8 +2148,14 @@ impl UserPrefs {
         let m_url = canonical_url_key(&m.base_url);
         if self.advanced.saved_models.iter().any(|x| {
             let x_url = canonical_url_key(&x.base_url);
-            identity_ids_conflict(&m.model, m.preset, &x.model, x.preset)
-                && x_url == m_url
+            identity_ids_conflict(
+                &m.model,
+                m.preset,
+                &m.base_url,
+                &x.model,
+                x.preset,
+                &x.base_url,
+            ) && x_url == m_url
                 && x.effective_route() == m.effective_route()
         }) {
             return Err(format!(
@@ -2189,7 +2235,7 @@ impl UserPrefs {
                 // route derives from endpoint_mode else the preset. The id
                 // comparison is the round-35 dual line: exact bytes across
                 // forms, lane fold within the local family.
-                identity_ids_conflict(model, preset, &x.model, x.preset)
+                identity_ids_conflict(model, preset, base_url, &x.model, x.preset, &x.base_url)
                     && x_url == m_url
                     && x.effective_route().as_str() == route.unwrap_or("")
             })
@@ -2213,7 +2259,14 @@ impl UserPrefs {
         self.advanced.saved_models.iter().any(|x| {
             let x_url = canonical_url_key(&x.base_url);
             x.id != exclude_id
-                && identity_ids_conflict(&record.model, record.preset, &x.model, x.preset)
+                && identity_ids_conflict(
+                    &record.model,
+                    record.preset,
+                    &record.base_url,
+                    &x.model,
+                    x.preset,
+                    &x.base_url,
+                )
                 && x_url == record_url
                 && x.effective_route() == record.effective_route()
         })
@@ -2234,8 +2287,14 @@ impl UserPrefs {
         // identity is refused instead of silently persisting two
         // conflicting rows.
         let same_slot = |a: &SavedModel, b: &SavedModel| {
-            identity_ids_conflict(&a.model, a.preset, &b.model, b.preset)
-                && canonical_url_key(&a.base_url) == canonical_url_key(&b.base_url)
+            identity_ids_conflict(
+                &a.model,
+                a.preset,
+                &a.base_url,
+                &b.model,
+                b.preset,
+                &b.base_url,
+            ) && canonical_url_key(&a.base_url) == canonical_url_key(&b.base_url)
                 && a.effective_route().as_str() == b.effective_route().as_str()
         };
         self.advanced
@@ -3451,10 +3510,12 @@ mod tests {
         prefs.advanced.saved_models.clear();
         let mut local_demo = saved_record("local-demo", "demo", "https://registry.test/v1");
         local_demo.preset = ModelPreset::LocalVllm;
-        let _ = prefs.upsert_model(local_demo);
+        prefs.upsert_model(local_demo).expect("local demo persists");
         let mut custom_demo = saved_record("custom-demo", "Demo", "https://registry.test/v1");
         custom_demo.preset = ModelPreset::OpenaiCompatible;
-        let _ = prefs.upsert_model(custom_demo);
+        prefs
+            .upsert_model(custom_demo)
+            .expect("custom case variant stays distinct");
 
         // The lane switch (custom Demo → local Demo, id unchanged) lands on
         // the Local demo slot — a NEW conflict the old identity did not
@@ -3473,11 +3534,28 @@ mod tests {
         // proceeds (the conflict relation to the twin is identical).
         let mut local_twin = saved_record("local-twin", "demo2", "https://registry.test/v1");
         local_twin.preset = ModelPreset::LocalVllm;
-        let _ = prefs.upsert_model(local_twin);
+        prefs.upsert_model(local_twin).expect("first twin persists");
+        // A legacy pair that already exists on disk. The admission check
+        // refuses to CREATE it — that is the contract — so the second half
+        // has to be planted directly. The previous `let _ = upsert_model(..)`
+        // swallowed that Err, so no twin existed and the identity-preserving
+        // assertion below was vacuous: it passed against a single record.
         let mut twin_b = saved_record("twin-b", "demo2", "https://registry.test/v1");
         twin_b.preset = ModelPreset::LocalVllm;
         twin_b.alias = Some("twin alias".into());
-        let _ = prefs.upsert_model(twin_b);
+        assert!(
+            prefs.upsert_model(twin_b.clone()).is_err(),
+            "the admission check refuses to create a second row for one identity"
+        );
+        prefs.advanced.saved_models.push(twin_b);
+        let planted_twin = prefs
+            .model_by_id("twin-b")
+            .expect("planted twin present")
+            .clone();
+        assert!(
+            prefs.identity_occupied("local-twin", &planted_twin),
+            "the planted pair really is a duplicate pair, so the edit below is under test"
+        );
         let old_twin = prefs.model_by_id("local-twin").expect("twin present");
         let mut renamed = old_twin.clone();
         renamed.name = "renamed twin".into();
@@ -3485,6 +3563,86 @@ mod tests {
             !prefs.destination_conflicts("local-twin", &old_twin, &renamed),
             "an identity-preserving edit of a legacy duplicate proceeds"
         );
+    }
+
+    /// Review follow-up: the Ollama naming convention is a property of the
+    /// ENDPOINT, not of the preset a record carries. `ollama_canonical_name`
+    /// is applied by the probe/adoption gates with no preset parameter, so a
+    /// custom-preset record aimed at an Ollama endpoint resolves a tagless
+    /// name onto its `{name}:latest` form exactly like a `local_vllm` one —
+    /// before this, both persisted as two rows for one served model.
+    #[test]
+    fn ollama_endpoint_folds_tagless_name_onto_its_latest_form() {
+        let mut prefs = UserPrefs::default();
+        prefs.advanced.saved_models.clear();
+        let mut bare = saved_record("bare", "llama3", "http://127.0.0.1:11434/v1");
+        bare.preset = ModelPreset::OpenaiCompatible;
+        prefs.upsert_model(bare).expect("first row persists");
+
+        let mut tagged = saved_record("tagged", "llama3:latest", "http://127.0.0.1:11434/v1");
+        tagged.preset = ModelPreset::OpenaiCompatible;
+        assert!(
+            prefs.upsert_model(tagged).is_err(),
+            "one served Ollama model must not persist as two rows"
+        );
+
+        // Case is deliberately NOT folded: `ollama_canonical_name` preserves
+        // it, so folding here would invent an alias the server does not honour.
+        let mut cased = saved_record("cased", "LLAMA3:latest", "http://127.0.0.1:11434/v1");
+        cased.preset = ModelPreset::OpenaiCompatible;
+        prefs
+            .upsert_model(cased)
+            .expect("a case variant stays distinct on an Ollama endpoint");
+
+        // A non-Ollama gateway keeps exact ids, including the `:latest` literal.
+        let mut gateway_bare = saved_record("gw-bare", "llama3", "https://gateway.test/v1");
+        gateway_bare.preset = ModelPreset::OpenaiCompatible;
+        prefs
+            .upsert_model(gateway_bare)
+            .expect("gateway row persists");
+        let mut gateway_tagged =
+            saved_record("gw-tagged", "llama3:latest", "https://gateway.test/v1");
+        gateway_tagged.preset = ModelPreset::OpenaiCompatible;
+        prefs
+            .upsert_model(gateway_tagged)
+            .expect("a non-Ollama gateway keeps exact ids");
+    }
+
+    /// Review follow-up: the endpoint key must fold exactly where the route
+    /// predicate folds. `is_official_deepseek_base_url` (and its OpenAI twin)
+    /// treat the bare host, `/v1` and `/beta` as one endpoint, and
+    /// `effective_route` folds all three to one Chat route — keeping the path
+    /// in the identity key let those spellings persist as separate rows that
+    /// all ride one runtime route.
+    #[test]
+    fn official_endpoint_paths_fold_to_one_identity() {
+        let mut prefs = UserPrefs::default();
+        prefs.advanced.saved_models.clear();
+        let mut bare = saved_record("bare", "deepseek-chat", "https://api.deepseek.com");
+        bare.preset = ModelPreset::Deepseek;
+        prefs
+            .upsert_model(bare)
+            .expect("the bare official endpoint persists");
+        for (id, url) in [
+            ("v1", "https://api.deepseek.com/v1"),
+            ("beta", "https://api.deepseek.com/beta"),
+        ] {
+            let mut record = saved_record(id, "deepseek-chat", url);
+            record.preset = ModelPreset::Deepseek;
+            assert!(
+                prefs.upsert_model(record).is_err(),
+                "{url} must fold onto the bare official endpoint instead of persisting a second row for one runtime route"
+            );
+        }
+        // A non-official host keeps its path: a path segment may be a tenant id.
+        let mut tenant_a = saved_record("tenant-a", "deepseek-chat", "https://gw.test/t-a/v1");
+        tenant_a.preset = ModelPreset::Deepseek;
+        prefs.upsert_model(tenant_a).expect("tenant path persists");
+        let mut tenant_b = saved_record("tenant-b", "deepseek-chat", "https://gw.test/t-b/v1");
+        tenant_b.preset = ModelPreset::Deepseek;
+        prefs
+            .upsert_model(tenant_b)
+            .expect("a distinct path on a non-official host stays a distinct identity");
     }
 
     /// 生效路由按 preset 推导（review P2 r10 的实钉）：目录里两个自定义
@@ -3625,15 +3783,22 @@ mod tests {
         assert_eq!(prefs.advanced.saved_models.len(), 2);
     }
 
-    /// Degraded-read gate (review P2): a settings file that exists but
-    /// cannot be parsed must abort the whole-document transaction instead
-    /// of mutating fallback defaults and overwriting everything on disk.
+    /// Degraded-read gate (review P2) plus its recovery arm (review
+    /// follow-up): a settings file that exists but cannot be parsed must
+    /// abort the whole-document transaction instead of mutating fallback
+    /// defaults and overwriting everything on disk — and the unparseable
+    /// file is moved aside with its bytes preserved verbatim, so the NEXT
+    /// transaction can run. Without that recovery the gate was a permanent
+    /// lockout: nothing in the app can repair an unparseable file
+    /// (`save_boot_defaults_if_absent` is gated on `!exists()` and there is
+    /// no reset command), so one corrupt file blocked every save forever.
     #[test]
     fn transaction_refuses_to_write_over_a_degraded_read() {
         // with_temp_home already holds ENV_LOCK for the closure.
         with_temp_home("prefs-degraded-read-gate", || {
             let path = crate::platform::paths::settings_path();
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let dir = path.parent().unwrap().to_path_buf();
+            std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(&path, "{ not valid json").unwrap();
 
             let error = UserPrefs::update_transaction(|_prefs| {
@@ -3644,11 +3809,33 @@ mod tests {
                 error.contains("settings read degraded"),
                 "the error must name the degraded read: {error}"
             );
-            assert_eq!(
-                std::fs::read_to_string(&path).unwrap(),
-                "{ not valid json",
-                "the on-disk file must stay byte-identical"
+            assert!(
+                !path.exists(),
+                "the unparseable file must be moved aside so saving can resume"
             );
+            let quarantined: Vec<String> = std::fs::read_dir(&dir)
+                .unwrap()
+                .filter_map(|entry| entry.ok())
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .filter(|name| name.starts_with("settings.json.corrupt-"))
+                .collect();
+            assert_eq!(
+                quarantined.len(),
+                1,
+                "exactly one quarantine file must exist: {quarantined:?}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(dir.join(&quarantined[0])).unwrap(),
+                "{ not valid json",
+                "the quarantined bytes must be preserved verbatim"
+            );
+
+            // The recovery the gate used to lack: saving works again.
+            UserPrefs::update_transaction(|prefs| {
+                prefs.advanced.saved_models.clear();
+                Ok(())
+            })
+            .expect("the next transaction must be able to save again");
         });
     }
 

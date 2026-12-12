@@ -1159,6 +1159,12 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
         // 活册同样入快照(r5 复审补线):确认弹窗挂起期间另一入口落库的身份,
         // 即使刷新失败(.listed 与冻结快照都看不见)也绝不进批。
         for (const key of inFlightModelCreates.committed) batchSavedKeys.add(key);
+        // `committedExact` is the exact-channel companion of `committed`; the
+        // picker path consults it (and the batch loop's own row check does
+        // too), so leaving it out here let the confirm dialog's count and the
+        // plan disagree for a committedExact-only hit — Add All looked
+        // enabled for a row the loop then skips.
+        for (const key of inFlightModelCreates.committedExact) batchSavedKeys.add(key);
         for (const key of pendingSavedKeys) batchSavedKeys.add(key);
         // The frozen mirror joins the snapshot too (review P2): on a failed
         // read endpointSavedKeys is empty while .listed holds the last
@@ -1272,7 +1278,13 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
           for (const row of addable) {
             // 快照 URL/preset(round-5 审 m1):循环期间改 URL 只影响下一轮,
             // 本批行永远落在确认时刻的端点上。
-            const rowKeys = modelDuplicationKeys(row.id, confirmBaseUrl, draftEffectiveRoute(endpointMode, preset, row.id, confirmBaseUrl, vendor), preset);
+            // Round-37 review: the booking keys derive from exactly the
+            // values the save below persists — the CONFIRMED preset (the
+            // payload override) with the mode/vendor/base URL the payload
+            // carries. Keying on the LIVE preset books an identity no record
+            // will carry: it neither blocks a real duplicate nor retires
+            // cleanly against the list that confirms the row.
+            const rowKeys = modelDuplicationKeys(row.id, confirmBaseUrl, draftEffectiveRoute(endpointMode, confirmPreset, row.id, confirmBaseUrl, vendor), confirmPreset);
             // 复审 P2 r5:实时镜像(模块级 live listed set)是本行的权威——
             // 闭包三源停在首次 await 前,重开弹窗在本行等待期间落库的同一
             // 身份只出现在实时镜像里。双键查册(round-35 review P2):exact
@@ -1636,6 +1648,13 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
         // 入口)时拒发——模块级注册表跨重开存活(复审 P2×2)。
         const rowKeys = modelDuplicationKeys(row.model, row.base_url, undefined, row.preset);
         if (inFlightHits(rowKeys)) return;
+        // Round-37 review: the same sibling guards the endpoint pick entry
+        // applies. The in-flight registry alone leaves the pre-re-render
+        // window open — a second click while a committed booking has not yet
+        // reached the list dispatches a duplicate save the UI must not send.
+        if (keysHit(rowKeys, inFlightModelCreates.committed)) return;
+        if (keysHit(rowKeys, inFlightModelCreates.committedExact)) return;
+        if (keysHit(rowKeys, inFlightModelCreates.listedGenuine)) return;
         localAddInFlightRef.current = true;
         registerInFlightKeys(rowKeys);
         setLocalAddBusyKey(row.key);
@@ -3749,6 +3768,14 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
         inFlightReleaseListeners.add(listener);
         return () => { inFlightReleaseListeners.delete(listener); };
       }, []);
+      // Evidence paired with THIS render's list (round-37 review): the
+      // mirror effect below must not certify absence with a publication that
+      // belongs to a later read than the list it is walking. Captured during
+      // render — same synchronous snapshot as `bs`/`userModels` — so the
+      // effect's list and seq can never describe two different worlds.
+      const renderModelsEvidence = typeof bridge.models?.readPublishedModelsEvidence === 'function'
+        ? bridge.models.readPublishedModelsEvidence()
+        : null;
       // eslint-disable-next-line react-hooks/exhaustive-deps -- 依赖清单人工审阅:effect 消费 bs/userModels 派生 listed,并在有键退休时补一次渲染驱动(有界:退休后不再 setState,链路终止);补全依赖会造成渲染循环
       useEffect(() => {
         const failed = !!(bs && bs.modelsListLoadFailed);
@@ -3770,10 +3797,8 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
         // record in the retained confirmed list must not read as a saved
         // identity there (the exemption keyed off `models` went empty on a
         // failed refresh while this retained list still carried the stock).
-        // The save machinery keeps using the raw `listed`.
-        inFlightModelCreates.listedGenuine = savedModelKeys(
-          source.filter(model => model && !model.first_run_synthesized),
-        );
+        // The save machinery keeps using the raw `listed`. One computation
+        // only: the twin above is published by the assignment right after it.
         // Round-36 review (J+zhuowp P2): the pairwise mirror arm reads
         // record pairs, not string keys — a flat set cannot tell WHICH
         // record a shared key belongs to (the legacy-pair allowance
@@ -3848,12 +3873,20 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
           if (!presentGenuine && !floorRetires) {
             const bookedSeq = inFlightModelCreates.requestSeqByKey.get(key);
             const bookedGen = inFlightModelCreates.requestGenByKey.get(key);
-            const liveEvidence = typeof bridge.models?.readPublishedModelsEvidence === 'function'
-              ? bridge.models.readPublishedModelsEvidence()
-              : null;
-            const newerEvidence = liveEvidence && (
-              (bookedSeq != null && liveEvidence.seq > bookedSeq)
-              || (bookedSeq == null && bookedGen != null && liveEvidence.seq > bookedGen)
+            // Stale-start pairing (the hazard the batch closing arm fences
+            // with its own stale-start check): this pass's LIST is the render
+            // snapshot, so the evidence must be the publication that belongs
+            // to THAT list. Reading the published evidence LIVE at effect time
+            // can name a post-write generation while this pass still holds a
+            // pre-write list — its absence is then not deletion evidence, and
+            // retiring a floor-less booking on that pairing reopens the
+            // duplicate if the next read fails. The render-time capture pairs
+            // list and seq by construction; the next render pairs the fresh
+            // list with its own evidence.
+            const listEvidence = renderModelsEvidence;
+            const newerEvidence = listEvidence && listEvidence.seq != null && (
+              (bookedSeq != null && listEvidence.seq > bookedSeq)
+              || (bookedSeq == null && bookedGen != null && listEvidence.seq > bookedGen)
             );
             if (!newerEvidence) continue;
           }
