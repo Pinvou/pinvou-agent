@@ -18,6 +18,11 @@
 //! to the next env candidate), the native/external transcribe lanes, and the
 //! CLI's deterministic subset of the reasoning controls.
 //!
+//! One item beyond that mirrored subset is exposed here:
+//! `VOICE_EXTERNAL_CLI_ASR_TIMEOUT_SECS`, the external-CLI ASR lane's default
+//! wait budget. The lane's command resolution and the native lane stay
+//! unexported; only the budget both surfaces must agree on is shared.
+//!
 //! One verdict-level divergence the CLI inherited with this module (round-3
 //! review): on targets outside linux/macOS/windows the re-exported platform
 //! adapters answer the app's stub verdicts — engine name `sense-voice-main`
@@ -31,6 +36,18 @@ use std::time::Duration;
 pub use super::platform::engine_binary_name;
 pub use super::voice_asr::{AsrModelSpec, asr_dir, asr_download_max_bytes, current_model_spec};
 pub use crate::core::reasoning_dialect::kimi_supports_disabled_thinking;
+
+/// Wait budget (seconds) for the external-CLI ASR lane: the `asr --model
+/// --lang --input` protocol both surfaces drive through the
+/// `PINVOU3_ASR_CMD` / `PINVOU3_DEEPSPEECH2_CMD` / `PADDLESPEECH_BIN`
+/// fallback chain. It matches the native lane's own generous budget ("long
+/// recordings can take minutes", `voice_asr::transcribe`): a 60 s cut turns
+/// a legitimate multi-minute transcription into a spurious `asr_timeout` on
+/// whichever surface still carries it. Both surfaces honor the same
+/// `PINVOU3_ASR_TIMEOUT_SECS` / `PINVOU3_DEEPSPEECH2_TIMEOUT_SECS` override
+/// on top of this default (an invalid or non-positive value falls back to
+/// it).
+pub const VOICE_EXTERNAL_CLI_ASR_TIMEOUT_SECS: u64 = 300;
 
 pub(crate) fn normalize_voice_postprocess_mode(mode: &str) -> &'static str {
     match mode.trim() {
@@ -250,18 +267,27 @@ pub fn voice_postprocess_max_tokens(mode: &str, retry: bool) -> u32 {
 }
 
 /// Input truncation cap (characters) before the LLM: neither the ASR text nor
-/// the input-box draft should be passed through unbounded. 16000 covers the
-/// edit lane's realistic input-box drafts (dictation cannot approach it —
-/// minutes of continuous speech stay in the hundreds of characters, and the
-/// cap exists for the draft, not the dictation). Two honest limits ride with
-/// the cap: anything it clips is reported via the response's `truncated`
-/// flag (`postprocess_voice_text` and the CLI lane both OR input clipping
-/// into it) so the frontend's postprocess_truncated fallback refuses the
-/// write-back instead of letting a rewrite covering only the prefix destroy
-/// the draft tail; and the wall-clock budget (`voice_postprocess_timeout`)
-/// is NOT scaled with this cap — a near-cap draft must finish its rewrite in
-/// the same 12s edit window, so oversized inputs usually end in a timeout
-/// error (safe: no write-back) rather than a completed rewrite.
+/// the input-box draft should be passed through unbounded. It bounds the
+/// payload; it does NOT bound what the edit lane can rewrite. The edit prompt
+/// must emit the whole rewritten draft, so the usable draft length is capped
+/// by `voice_postprocess_max_tokens("edit")` (2048, 2560 on retry) long
+/// before this cap is reached, and a draft whose rewrite does not fit comes
+/// back `truncated` and is refused (dictation cannot approach this cap at
+/// all — minutes of continuous speech stay in the hundreds of characters).
+/// Three honest limits ride with the cap: anything it clips is reported via
+/// the response's `truncated` flag (`postprocess_voice_text` and the CLI
+/// lane both OR input clipping into it) so the frontend's
+/// postprocess_truncated fallback refuses the write-back instead of letting
+/// a rewrite covering only the prefix destroy the draft tail; the wall-clock
+/// budget (`voice_postprocess_timeout`) is NOT scaled with this cap — a
+/// near-cap draft must finish its rewrite in the same 12s edit window, so
+/// oversized inputs usually end in a timeout error (safe: no write-back)
+/// rather than a completed rewrite; and the output budget is not scaled with
+/// it either, so raising the cap widens the range of inputs that are refused
+/// visibly instead of extending the length of draft the edit lane can
+/// rewrite. Scaling the output budget and the wall clock with the cap (cost
+/// and latency) or lowering the cap to what the edit budget can honor is a
+/// product trade-off, not a constant choice.
 pub const VOICE_POSTPROCESS_MAX_INPUT_CHARS: usize = 16000;
 
 pub fn truncate_voice_postprocess_input(text: &str) -> String {
