@@ -1434,9 +1434,12 @@ test("clamps a sub-floor heartbeat to the five second floor", async (t) => {
   // The probe also registers as a desktop before observing pings: the relay
   // arms a 10 s authentication deadline on every connection (server.js
   // WS_AUTH_TIMEOUT_MS) and clears it only when the client authenticates,
-  // so an unauthenticated probe competes with a different timer — it is
-  // closed after at most one ping exactly when the second 5 s tick would
-  // land, and every retry repeats the same fixture conflict (review P2).
+  // so an unauthenticated probe races that deadline on top of the
+  // heartbeat loop's one-tick missed-pong terminate: a starved probe is
+  // terminated after seeing only one ping, and even a stalled survivor is
+  // guaranteed a misleading 1008 "authentication timeout" close at the
+  // 10 s deadline — every retry repeats the same fixture conflict
+  // (review P2).
   // Registration clears the auth timer, so the idle watchdog is the only
   // attempt bound; the cadence window and bounds stay untouched.
   const isolated = await spawnRelay({ HEARTBEAT_INTERVAL_MS: "1000" });
