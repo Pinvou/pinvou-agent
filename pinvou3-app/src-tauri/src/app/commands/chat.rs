@@ -42,11 +42,12 @@ pub async fn chat(
     attachments: Option<Vec<crate::features::files::file_ingest::IngestResult>>,
     session_id: Option<String>,
     restrict_tools: Option<bool>,
+    expected_mode: Option<crate::core::mode_state::SerializableMode>,
     pool: State<'_, EnginePool>,
     acp_pool: State<'_, crate::features::codex_acp::AcpPool>,
     store: State<'_, SessionStore>,
     app: AppHandle,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     let trimmed = message.trim();
     if trimmed.is_empty() && attachments.as_ref().is_none_or(|a| a.is_empty()) {
         return Err("empty message".to_string());
@@ -60,17 +61,22 @@ pub async fn chat(
     let reservation = pool
         .reserve_turn(&sid)
         .map_err(|error| format!("reserve chat turn: {error:#}"))?;
+    let turn_generation = expected_mode
+        .and_then(|_| reservation.turn_generation())
+        .map(|generation| generation.to_string());
     chat_with_reservation(
         message,
         attachments,
         sid,
         restrict_tools,
+        expected_mode,
         reservation,
         &pool,
         &store,
         &app,
     )
-    .await
+    .await?;
+    Ok(turn_generation)
 }
 
 /// Complete a turn after its session was atomically reserved. Web access uses
@@ -80,6 +86,7 @@ pub(crate) async fn chat_with_reservation(
     attachments: Option<Vec<crate::features::files::file_ingest::IngestResult>>,
     sid: String,
     restrict_tools: Option<bool>,
+    expected_mode: Option<crate::core::mode_state::SerializableMode>,
     reservation: TurnReservation,
     pool: &EnginePool,
     store: &SessionStore,
@@ -88,6 +95,9 @@ pub(crate) async fn chat_with_reservation(
     if message.trim().is_empty() && attachments.as_ref().is_none_or(|a| a.is_empty()) {
         return Err("empty message".to_string());
     }
+    // Use the same snapshot for verified admission and engine submission.
+    let (verified_mode, reservation) =
+        admit_reserved_chat_mode(expected_mode, || store.mode_state(&sid), reservation)?;
     // 默认标题会话用首条消息自动命名（原生代码会话与 ACP 同一语义）。
     // 命名失败不阻断发送——标题是展示层信息，正文投递才是关键路径。
     // A leading session-mention injection block is stripped before the
@@ -285,8 +295,8 @@ pub(crate) async fn chat_with_reservation(
             );
         }
     }
-    // 取该 session 的 mode 状态（mode + 多智能体开关）。
-    let mode_state = store.mode_state(&sid);
+    // Unchecked callers keep their mode read at the delegation boundary.
+    let mode_state = verified_mode.unwrap_or_else(|| store.mode_state(&sid));
     // 多智能体模式（ADR-0006）：所有产生模型 turn 的入口共用同一装配——快照
     // 与候选行同源捕获；蜂群契约本体在 spawn 级 instructions，用户内容逐字透传。
     // 候选匹配只看用户原文（raw_message），不看 full 里已拼接的 persona 正文 /
@@ -452,18 +462,18 @@ const STEER_CHAT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2
 ///   failure-recovery path
 /// - engine idle (no active turn to accept the steer) → Err; the frontend
 ///   takes its failure-recovery path
-/// - steer channel full → the foundation's `reserve_owned().await` suspends
-///   waiting for capacity (it does not error immediately); if the target
-///   turn changes while waiting, it reports "steer target changed". A wedged
+/// - with an expected generation, a changed turn or a full steer channel
+///   rejects the request without waiting for channel capacity
+/// - callers without a generation keep the legacy capacity wait. The
+///   foundation checks the target again before binding the request. A wedged
 ///   engine task that never drains is now bounded server-side too
 ///   (STEER_CHAT_TIMEOUT): the command settles Err with the specific
 ///   nothing-enqueued diagnosis before the frontend's own 25s fallback has
-///   given up. The timeout
-///   cancels the future at the `reserve_owned()` await, i.e. BEFORE a permit
-///   or registration exists — nothing was enqueued, so no `chat:steer_dropped`
-///   event is owed and the plain failure-recovery path (remove chip, restore
-///   composer) is the correct frontend reaction, same as the engine-absent
-///   Err.
+///   given up. The timeout cancels the future at the `reserve_owned()` await,
+///   i.e. BEFORE a permit or registration exists — nothing was enqueued, so
+///   no `chat:steer_dropped` event is owed and the plain failure-recovery
+///   path (remove chip, restore composer) is the correct frontend reaction,
+///   same as the engine-absent Err.
 ///
 /// Returns the opaque steer id — the engine-generated ordinal, stamped by the
 /// pool with the engine generation (`e{gen}-steer-{n}`) so ids stay
@@ -483,6 +493,7 @@ const STEER_CHAT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2
 pub async fn steer_chat(
     session_id: Option<String>,
     content: String,
+    expected_turn_generation: Option<String>,
     pool: State<'_, EnginePool>,
     store: State<'_, SessionStore>,
 ) -> Result<String, String> {
@@ -494,8 +505,15 @@ pub async fn steer_chat(
         return Err("empty steer content".to_string());
     }
     let sid = require_active_sid(session_id, &store)?;
-    tokio::time::timeout(STEER_CHAT_TIMEOUT, pool.steer(&sid, content))
-        .await
+    let expected_turn_generation = expected_turn_generation
+        .map(|generation| generation.parse::<u64>())
+        .transpose()
+        .map_err(|_| "invalid turn generation".to_string())?;
+    tokio::time::timeout(
+        STEER_CHAT_TIMEOUT,
+        pool.steer_for_turn(&sid, content, expected_turn_generation),
+    )
+    .await
         .map_err(|_| {
             // Same outcome style as the foundation's own bounded failure
             // ("steer target changed while waiting for channel capacity"):
@@ -584,6 +602,131 @@ fn display_chat_message(
         format!("📎 {names}")
     } else {
         format!("{message}\n\n📎 {names}")
+    }
+}
+
+fn admit_reserved_chat_mode(
+    expected_mode: Option<SerializableMode>,
+    read_mode: impl FnOnce() -> SessionModeState,
+    reservation: TurnReservation,
+) -> Result<(Option<SessionModeState>, TurnReservation), String> {
+    let Some(expected) = expected_mode else {
+        return Ok((None, reservation));
+    };
+    let mode_state = read_mode();
+    if expected != mode_state.mode {
+        return Err("session_mode_changed".into());
+    }
+    Ok((Some(mode_state), reservation))
+}
+
+#[cfg(test)]
+#[path = "chat/mode_admission_native_tests.rs"]
+mod mode_admission_native_tests;
+
+#[cfg(test)]
+mod mode_admission_tests {
+    use super::{SerializableMode, SessionModeState, admit_reserved_chat_mode};
+    use crate::features::assistant::engine::TurnLifecycle;
+    use std::sync::Arc;
+
+    fn command_body(signature: &str) -> String {
+        include_str!("chat.rs")
+            .split_once(signature)
+            .expect("production chat command must exist")
+            .1
+            .lines()
+            .take_while(|line| *line != "}")
+            .flat_map(|line| {
+                line.split("//")
+                    .next()
+                    .unwrap_or_default()
+                    .split_whitespace()
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    #[test]
+    fn reserved_chat_checks_mode_before_dispatch() {
+        let body = command_body("\npub(crate) async fn chat_with_reservation(");
+        let admission = body
+            .find(concat!(
+                "let (verified_mode, reservation) = ",
+                "admit_reserved_chat_mode(expected_mode, || store.mode_state(&sid), reservation)?;"
+            ))
+            .expect("the reservation must use the session mode snapshot and propagate rejection");
+        let preparation = body.find("let title_source =").unwrap();
+        let fallback = body
+            .find("let mode_state = verified_mode.unwrap_or_else(|| store.mode_state(&sid));")
+            .unwrap();
+        let delegation = body
+            .find("super::multiagent::prepare_delegation_turn(")
+            .unwrap();
+        let snapshot_mode = body.find("let mode = mode_state.mode;").unwrap();
+        let submit = body
+            .find(".send_reserved_user_message(")
+            .expect("the checked reservation must be submitted through the pool");
+        let submitted = &body[submit..body[submit..].find(") .await").unwrap() + submit];
+        assert!(submitted.contains("mode.to_app_mode(),"));
+        assert!(submitted.ends_with("reservation, "));
+        assert!(admission < preparation && preparation < fallback && fallback < delegation);
+        assert!(delegation < snapshot_mode && snapshot_mode < submit);
+    }
+
+    #[test]
+    fn checked_chat_returns_the_submitted_reservation_generation() {
+        let body = command_body("\npub async fn chat(");
+        let generation = body
+            .find(concat!(
+                "let turn_generation = expected_mode .and_then(|_| reservation.turn_generation()) ",
+                ".map(|generation| generation.to_string());"
+            ))
+            .expect("checked sends must capture the generation of their reservation");
+        let dispatch = body.find("chat_with_reservation(").unwrap();
+        let reply = body.find("Ok(turn_generation)").unwrap();
+        assert!(generation < dispatch && dispatch < reply);
+    }
+
+    #[test]
+    fn mode_mismatch_releases_the_reserved_chat_turn() {
+        let lifecycle = Arc::new(TurnLifecycle::default());
+        let reservation = lifecycle.reserve().unwrap();
+        assert!(lifecycle.reserve().is_err());
+
+        let result = admit_reserved_chat_mode(
+            Some(SerializableMode::Plan),
+            SessionModeState::default,
+            reservation,
+        );
+        assert!(matches!(result, Err(error) if error == "session_mode_changed"));
+
+        let retry = lifecycle
+            .reserve()
+            .expect("mode rejection must release the turn");
+        let (snapshot, retry) = admit_reserved_chat_mode(
+            Some(SerializableMode::Yolo),
+            SessionModeState::default,
+            retry,
+        )
+        .unwrap();
+        assert_eq!(snapshot.unwrap().mode, SerializableMode::Yolo);
+        retry.ensure_active().unwrap();
+    }
+
+    #[test]
+    fn unchecked_chat_defers_the_mode_read_and_keeps_the_reservation() {
+        let lifecycle = Arc::new(TurnLifecycle::default());
+        let reservation = lifecycle.reserve().unwrap();
+
+        let (snapshot, reservation) = admit_reserved_chat_mode(
+            None,
+            || panic!("unchecked chat reads its mode after preparation"),
+            reservation,
+        )
+        .unwrap();
+        assert!(snapshot.is_none());
+        reservation.ensure_active().unwrap();
     }
 }
 

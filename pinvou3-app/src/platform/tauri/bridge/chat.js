@@ -84,6 +84,14 @@ function setComposerDraft(value) { return pinvouSharedtauriChat().setComposerDra
     return true;
   }
 
+  function retainUnsentDraft(text) {
+    return window.PinvouBridgeShared.retainUnsentDraft(state, stripMentionBlockForComposerRestore(text), notify);
+  }
+
+  function takeUnsentDraft(id, destination) {
+    return window.PinvouBridgeShared.takeUnsentDraft(state, id, notify, destination, setComposerDraft);
+  }
+
   // Retained recovery for a task draft whose send was abandoned mid-await:
   // when the user moved on to another session (or the session creation
   // failed), the text cannot go into the unrelated active composer, so it is
@@ -337,7 +345,18 @@ function rebuiltQueuedMetaPayload(item, userText) { return pinvouSharedtauriChat
   }
   // 真正发送:在 sid 的工作集上加 user 气泡 + 流式占位 + busy,然后 invoke chat。
   // active/后台通用(后台走 runSyncOnSession 临时切工作集)。
-  function doSendFor(sid, text, displayText, attachmentsPayload, meta, restrictTools, surfaceFailure) {
+  const validSendModes = [undefined, "plan", "yolo"];
+
+  function sessionModeChanged(error) {
+    return error === "session_mode_changed" || error?.message === "session_mode_changed";
+  }
+
+  function sessionMode(sid) {
+    const modeState = sid === state.activeSessionId ? state.modeState : sessionStates[sid]?.modeState;
+    return modeState?.mode ?? null;
+  }
+
+  function doSendFor(sid, text, displayText, attachmentsPayload, meta, restrictTools, surfaceFailure, expectedMode, fromQueue = false) {
     safeConsoleInfo("[pinvou3][chat-ui] send start", {
       sid,
       textLen: (text || "").length,
@@ -354,8 +373,10 @@ function rebuiltQueuedMetaPayload(item, userText) { return pinvouSharedtauriChat
       recordAuthoritySyncDiagnostic("local_send_blocked_by_remote_sync", authoritySyncBufferSnapshot(sid, turnOwnerBuffer));
       return Promise.reject(new Error(bt("sessionSyncingTurn")));
     }
+    const admission = { mode: null, requestedMode: expectedMode };
     if (turnOwnerBuffer) {
       turnOwnerBuffer.localTurnOwned = true;
+      turnOwnerBuffer.localTurnAdmission = admission;
       turnOwnerBuffer.remoteTurnActive = false;
       turnOwnerBuffer.remoteTerminalSeen = false;
       turnOwnerBuffer.remoteCommittedRevision = "";
@@ -395,8 +416,17 @@ function rebuiltQueuedMetaPayload(item, userText) { return pinvouSharedtauriChat
     });
     notify();
     emitPetEvent("pet:turn_start", sid);
-    return invoke("chat", { message: text, attachments: attachmentsPayload, sessionId: sid, restrictTools: !!restrictTools })
-      .then(function () {
+    const submission = validSendModes.includes(expectedMode)
+      ? invoke("chat", {
+          message: text,
+          attachments: attachmentsPayload,
+          sessionId: sid,
+          restrictTools: !!restrictTools,
+          ...(expectedMode === undefined ? {} : { expectedMode }),
+        })
+      : Promise.reject(new Error("session_mode_changed"));
+    return submission
+      .then(function (turnGeneration) {
         // 新一轮已被后端受理：会话中未提交的「打开」（pending enable）自此进入
         // 上下文并锁死（ComposerToolMenu 监听）。bridge 层不反向依赖 features，
         // 与 chat-events.js 的 pinvou:tools-changed 一样内联派发。
@@ -404,7 +434,11 @@ function rebuiltQueuedMetaPayload(item, userText) { return pinvouSharedtauriChat
         recordAuthoritySyncDiagnostic("local_turn_admitted", Object.assign({
           operation: "send",
         }, authoritySyncBufferSnapshot(sid, turnOwnerBuffer)));
-        if (turnOwnerBuffer) turnOwnerBuffer.deferredRemoteUserEvent = null;
+        if (turnOwnerBuffer?.localTurnAdmission === admission) {
+          turnOwnerBuffer.deferredRemoteUserEvent = null;
+          admission.mode = expectedMode;
+          admission.generation = turnGeneration;
+        }
         if (meta && meta.pinvouScene) {
           runSyncOnSession(sid, function () {
             recordPinvouSceneForMessage(sid, submittedMessagePos, meta.pinvouScene);
@@ -417,7 +451,8 @@ function rebuiltQueuedMetaPayload(item, userText) { return pinvouSharedtauriChat
           sid,
           error: err && err.toString ? err.toString() : err,
         });
-        emitPetEvent("pet:turn_end", sid);
+        const ownsPresentation = !turnOwnerBuffer || turnOwnerBuffer.localTurnAdmission === admission;
+        if (ownsPresentation) emitPetEvent("pet:turn_end", sid);
         const errorText = String(err && err.message ? err.message : err || "");
         const concurrentTurn = errorText.includes("session_turn_in_progress");
         recordAuthoritySyncDiagnostic("local_turn_admission_failed", Object.assign({
@@ -426,15 +461,20 @@ function rebuiltQueuedMetaPayload(item, userText) { return pinvouSharedtauriChat
           error_category: concurrentTurn ? "session_turn_in_progress" : "command_rejected",
           error_present: true,
         }, authoritySyncBufferSnapshot(sid, turnOwnerBuffer)));
-        if (turnOwnerBuffer) turnOwnerBuffer.localTurnOwned = false;
+        if (turnOwnerBuffer && ownsPresentation) {
+          turnOwnerBuffer.localTurnOwned = false;
+          turnOwnerBuffer.localTurnAdmission = null;
+        }
         runSyncOnSession(sid, function () {
           state.messages = state.messages.filter(function (message) { return message !== submittedMessage; });
           state.chatItems = state.chatItems.filter(function (item) {
             return item.id !== submittedUserItemId && item.id !== submittedStreamId;
           });
-          resetPendingAssistant();
-          state.busy = false;
-          stopThinking();
+          if (ownsPresentation) {
+            resetPendingAssistant();
+            state.busy = false;
+            stopThinking();
+          }
         });
         // The failed turn's bubble never rendered, so its <context_update>
         // boundary count was never handed out: return it to the trailing
@@ -444,7 +484,7 @@ function rebuiltQueuedMetaPayload(item, userText) { return pinvouSharedtauriChat
           turnOwnerBuffer.runtimeContextUpdatesPending =
             (turnOwnerBuffer.runtimeContextUpdatesPending || 0) + submittedContextUpdates;
         }
-        if (concurrentTurn && turnOwnerBuffer) {
+        if (concurrentTurn && ownsPresentation && turnOwnerBuffer) {
           markRemoteTurn(sid, turnOwnerBuffer, false, "local_send_concurrent_turn");
         }
         runSyncOnSession(sid, function () {
@@ -456,7 +496,9 @@ function rebuiltQueuedMetaPayload(item, userText) { return pinvouSharedtauriChat
           // the web bridge: toString() prepends "Error: " and would defeat
           // the stable-code prefix matching.
           let errorText = String(err && err.message ? err.message : err || "");
-          if (errorText.indexOf("image_input_unsupported") === 0) {
+          if (errorText === "session_mode_changed") {
+            errorText = bt(fromQueue ? "queuedMessageModeChanged" : "sessionModeChanged");
+          } else if (errorText.indexOf("image_input_unsupported") === 0) {
             errorText = errorText.includes("能力未知")
               ? bt("imageUnknown")
               : bt("imageUnsupported");
@@ -482,6 +524,9 @@ function rebuiltQueuedMetaPayload(item, userText) { return pinvouSharedtauriChat
           });
         });
         notify();
+        if (!fromQueue && errorText === "session_mode_changed" && state.activeSessionId === sid) {
+          void context.refreshActiveMode();
+        }
         if (surfaceFailure) throw err;
         return false;
       });
@@ -511,21 +556,23 @@ function rebuiltQueuedMetaPayload(item, userText) { return pinvouSharedtauriChat
     // The queue head is a steer chip already delivered to the engine (waiting
     // for chat:steer_committed → bubble / dropped → removal) → yield. It is
     // already queued engine-side; a duplicate doSendFor would send it twice.
-    if (q[0].steered) return;
+    if (q[0].steered || q[0].modeChanged) return;
     const item = q.shift();
     const attachments = item.attachments || [];
     const displayText = item.displayText == null
       ? formatAttachmentDisplayText(item.text, attachments)
       : item.displayText;
     notify();
-    doSendFor(sid, item.payloadText == null ? item.text : item.payloadText, displayText, attachments, item.meta || null, !!item.restrictTools, true)
-      .catch(function () {
+    doSendFor(sid, item.payloadText == null ? item.text : item.payloadText, displayText, attachments, item.meta || null, !!item.restrictTools, true, item.expectedMode, true)
+      .catch(function (error) {
+        if (sessionModeChanged(error)) item.modeChanged = true;
         const retryQueue = sid === state.activeSessionId
           ? state.queued
           : (sessionStates[sid] && sessionStates[sid].queued);
         if (!retryQueue) return;
         retryQueue.unshift(item);
         notify();
+        if (item.modeChanged && sid === state.activeSessionId) void context.refreshActiveMode();
       });
   }
 
@@ -663,8 +710,13 @@ function rebuiltQueuedMetaPayload(item, userText) { return pinvouSharedtauriChat
   //                restore, the voice lane's restoreTaskDraft retry).
   // Main-path send failures still throw (surfaceFailure) and the caller
   // restores through its catch.
+  function sendMessage(text, meta, voiceOwner, composerMode, options) {
+    return window.PinvouBridgeShared.trackComposerSend(state, composerSource =>
+      sendComposerMessage(text, meta, voiceOwner, composerMode, options, composerSource));
+  }
+
   // eslint-disable-next-line sonarjs/cognitive-complexity -- single send state machine (ownership guard + first-turn materialization + busy steer); split tracked separately
-  async function sendMessage(text, meta, voiceOwner) {let pinvouSharedtauriChatN31666Cache = null;
+  async function sendComposerMessage(text, meta, voiceOwner, composerMode, options, composerSource) {let pinvouSharedtauriChatN31666Cache = null;
 function pinvouSharedtauriChatN31666() {
   if (!pinvouSharedtauriChatN31666Cache) pinvouSharedtauriChatN31666Cache = window.PinvouBridgeShared.create("tauriChat:31666", { state, sid: { get value() { return sid; } } });
   return pinvouSharedtauriChatN31666Cache;
@@ -677,12 +729,46 @@ function pinvouSharedtauriChatN31666() {
     // must not be admitted into whichever session is active now.
     if (voiceOwner && ((state.activeSessionId || null) !== voiceOwner.sessionId
       || (!voiceOwner.sessionId && Number(state.draftEpoch || 0) !== voiceOwner.draftEpoch))) return false;
+    const requiredVisibleMode = options?.requiredVisibleMode;
+    function isVisibleModeAllowed() {
+      if (!requiredVisibleMode || state.modeState?.mode === requiredVisibleMode) return true;
+      addSystemItem(bt("sessionModeChanged"), { turnErrorNotice: true });
+      notify();
+      return false;
+    }
+    if (!isVisibleModeAllowed()) return false;
+    const expectedMode = requiredVisibleMode ?? (composerMode === undefined ? state.modeState?.mode : composerMode);
     text = (text || "").trim();
+    if (meta?.followUpSessionId && state.activeSessionId !== meta.followUpSessionId) {
+      return options?.restoreToDraft !== false && retainUnsentDraft(text) ? "restored" : false;
+    }
     const readyAttachments = state.attachments.filter(function (a) { return a.status === "ready" && a.result; });
     if (!text && readyAttachments.length === 0) return false;
+    if (!validSendModes.includes(expectedMode)) {
+      addSystemItem("⚠️ " + bt("sessionModeChanged"), { turnErrorNotice: true });
+      void context.refreshActiveMode();
+      throw new Error("session_mode_changed");
+    }
     if (state.attachments.some(function (a) { return a.status === "parsing"; })) {
       addSystemItem(bt("attachStillParsing"));
       return false;
+    }
+
+    function holdUnverifiedFollowUp() {
+      // Even a confirmed host admission cannot identify the engine's active turn.
+      const body = stripMentionBlockForComposerRestore(text);
+      if (options?.restoreToDraft === false || !body) return false;
+      addSystemItem(bt("followUpRequiresResend"), { turnErrorNotice: true });
+      window.PinvouBridgeShared.retainUnsentDraft(state, body, notify);
+      return "restored";
+    }
+    const activeSid = state.activeSessionId;
+    const requestedTurnMode = sessionStates[activeSid]?.localTurnAdmission?.requestedMode;
+    const busyWithSameOrUnknownMode = activeSid && isBusyFor(activeSid) && (!requestedTurnMode || requestedTurnMode === expectedMode);
+    if (composerMode !== undefined && !requiredVisibleMode && !readyAttachments.length &&
+        !state.scheduledTaskPendingGuide && !queuedMetaNeedsAdmission(meta) &&
+        (meta?.followUpSessionId || busyWithSameOrUnknownMode)) {
+      return holdUnverifiedFollowUp();
     }
 
     if (!state.activeSessionId) {
@@ -732,6 +818,7 @@ function pinvouSharedtauriChatN31666() {
       if (meta) meta.materializedSessionId = materialized;
     }
     const sid = state.activeSessionId;
+    composerSource.sessionId = sid;
     // An async writeback/task send explicitly carries its operationId: hand it
     // to the submission gate before the bridge resolves the current session
     // (the first turn's backend admission associates the real session).
@@ -753,20 +840,23 @@ function pinvouSharedtauriChatN31666() {
     // armed (round-8 M1).
     function abandonToOwnSession() {
       abandonPreparedAttachments();
-      return restoreSteerText(sid, text) ? "restored" : false;
+      if (options?.restoreToDraft === false) return false;
+      if (!composerSource.deleted && restoreSteerText(sid, text)) return "restored";
+      return retainUnsentDraft(text) ? "restored" : false;
     }
     try {
       await adoptManagedAttachments(readyAttachments, sid);
     } catch (error) {
-      if (state.activeSessionId !== sid) {
+      if (composerSource.deleted || state.activeSessionId !== sid) {
         return abandonToOwnSession();
       }
       addSystemItem(bt("deviceUploadFailed") + String(error && error.message ? error.message : error));
       return false;
     }
-    if (state.activeSessionId !== sid) {
+    if (composerSource.deleted || state.activeSessionId !== sid) {
       return abandonToOwnSession();
     }
+    if (!isVisibleModeAllowed()) return false;
     const activeTurnBuffer = getBuffer(sid);
     // 展示文本：把附件 chip 名附在用户消息末尾
     const displayText = formatAttachmentDisplayText(text, readyAttachments);
@@ -794,7 +884,7 @@ function pinvouSharedtauriChatN31666() {
     }
 function restoreUiTurnState(consumed) { return pinvouSharedtauriChatN31666().restoreUiTurnState(consumed); }
     function queuePrepared(prepared) {
-      state.queued.push(makeQueuedMessage(
+      state.queued.push({ ...makeQueuedMessage(
         ++context.itemIdSeq,
         text,
         prepared.payloadText,
@@ -802,7 +892,7 @@ function restoreUiTurnState(consumed) { return pinvouSharedtauriChatN31666().res
         attachmentsPayload,
         meta || null,
         prepared.restrictTools,
-      ));
+      ), expectedMode, ...(requiredVisibleMode ? { requiredVisibleMode } : {}) });
       state.attachments = state.attachments.filter(function (attachment) {
         return !readyAttachments.includes(attachment);
       });
@@ -831,12 +921,18 @@ function restoreUiTurnState(consumed) { return pinvouSharedtauriChatN31666().res
         const steerPreparation = consumeUiTurnState();
         const steerText = steerPreparation.payloadText;
         const steerInputText = text;
-        const steerEligible = steerText === steerInputText &&
+        const steerEligible = !requiredVisibleMode && steerText === steerInputText &&
           !steerPreparation.restrictTools &&
           !queuedMetaNeedsAdmission(meta);
-        if (!steerEligible) {
+        const admission = activeTurnBuffer?.localTurnAdmission;
+        const nextTurnMode = composerMode !== undefined && admission?.requestedMode && admission.requestedMode !== expectedMode;
+        if (!steerEligible || nextTurnMode) {
           queuePrepared(steerPreparation);
           return;
+        }
+        if (composerMode !== undefined) {
+          restoreUiTurnState(steerPreparation.snapshot);
+          return holdUnverifiedFollowUp();
         }
         // Clear the composer draft (mirrors sendMessage's success path).
         // setComposerDraft syncs the session buffer so switching away and back
@@ -860,6 +956,7 @@ function restoreUiTurnState(consumed) { return pinvouSharedtauriChatN31666().res
           false,
         ), {
           queuedAt: Date.now(),
+          expectedMode,
           steered: true,
           steerId: null,
           cancelled: false,
@@ -895,7 +992,8 @@ function restoreUiTurnState(consumed) { return pinvouSharedtauriChatN31666().res
     };
 
     if (isBusyFor(sid)) {
-      busySteerBranch();
+      const held = busySteerBranch();
+      if (held !== undefined) return held;
       settleAcceptedVoiceSubmission(meta, sid);
       return true;
     }
@@ -910,7 +1008,7 @@ function restoreUiTurnState(consumed) { return pinvouSharedtauriChatN31666().res
     }
     if (activeTurnBuffer && activeTurnBuffer.remoteTurnActive &&
         !(await reconcileRemoteTurn(sid))) {
-      if (state.activeSessionId !== sid) {
+      if (composerSource.deleted || state.activeSessionId !== sid) {
         return abandonToOwnSession();
       }
       recordAuthoritySyncDiagnostic("remote_sync_blocked_action", Object.assign({
@@ -919,24 +1017,28 @@ function restoreUiTurnState(consumed) { return pinvouSharedtauriChatN31666().res
       addAuthoritySyncNotice(bt("remoteTurnSyncing"));
       return false;
     }
-    if (state.activeSessionId !== sid) {
+    if (composerSource.deleted || state.activeSessionId !== sid) {
       return abandonToOwnSession();
     }
-    if (isBusyFor(sid) || state.queued.length > 0) {
-      const racedQueuePreparation = consumeUiTurnState();
-      queuePrepared(racedQueuePreparation);
-      if (!isBusyFor(sid)) flushQueued(sid);
+    if (!isVisibleModeAllowed()) return false;
+    const busyAfterReconcile = isBusyFor(sid);
+    if (busyAfterReconcile || state.queued.length > 0) {
+      if (busyAfterReconcile && composerMode !== undefined) {
+        const held = busySteerBranch();
+        if (held !== undefined) return held;
+      } else {
+        const racedQueuePreparation = consumeUiTurnState();
+        queuePrepared(racedQueuePreparation);
+        if (!isBusyFor(sid)) flushQueued(sid);
+      }
       settleAcceptedVoiceSubmission(meta, sid);
       return true;
     }
 
     const preparation = consumeUiTurnState();
-    // surfaceFailure=true: a main-path failure (reserve conflict / command
-    // rejection) must reject up to ChatView — it has already cleared the
-    // composer and owns restoring the text; swallowing the error in the
-    // bridge would hollow out the "never silently lose a message" promise
-    // (fifth review round follow-up). With surfaceFailure, doSendFor either
-    // resolves(true) or throws — there is no false branch.
+    // A rejected submission reaches ChatView when it still owns the composer.
+    // After navigation, recover to the source session unless the caller owns
+    // recovery for an internally generated prompt.
     try {
       await doSendFor(
         sid,
@@ -946,13 +1048,16 @@ function restoreUiTurnState(consumed) { return pinvouSharedtauriChatN31666().res
         meta,
         preparation.restrictTools,
         true,
+        expectedMode,
       );
     } catch (err) {
-      if (state.activeSessionId === sid) {
+      if (!composerSource.deleted && state.activeSessionId === sid) {
         restoreUiTurnState(preparation.snapshot);
         notify();
-      } else {
+      } else if (options?.restoreToDraft === false) {
         abandonPreparedAttachments();
+      } else {
+        return abandonToOwnSession();
       }
       throw err;
     }
@@ -984,8 +1089,10 @@ function prefillComposer(text, append) { return pinvouSharedtauriChat().prefillC
       removed.attachments.forEach(discardManagedAttachment);
     }
     state.queued = state.queued.filter(function (q) { return q.id !== id; });
-    if (removed && removed.steered) withdrawSteerChip(state.activeSessionId, removed);
+    const sid = state.activeSessionId;
+    if (removed && removed.steered) withdrawSteerChip(sid, removed);
     notify();
+    if (removed?.modeChanged) flushQueued(sid);
   }
 
   function queuedItemIndex(queue, queuedId) {
@@ -1236,7 +1343,7 @@ function recordPinvouReview(review, seq) { return pinvouSharedtauriChat().record
 
   // §2 按勾选裁决:resolution 已由前端写回 review 对象(引用→sidecar),这里持久化 +
   // 把勾「让AI改」的条目走 B1 发定向修订指令(只改对应段落、禁全文重写)。Boss 驾驶,非自动。
-async function resolvePinvouReview(resolutions, actions) { return pinvouSharedtauriChat().resolvePinvouReview(resolutions, actions); }
+async function resolvePinvouReview(resolutions, actions, expectedMode) { return pinvouSharedtauriChat().resolvePinvouReview(resolutions, actions, expectedMode); }
 
   // 整卡跳过:Boss 看了不处理这次检阅 → 直接关窗(sidecar entry 留着、无 resolution,无害)。
 function dismissPinvouReview() { return pinvouSharedtauriChat().dismissPinvouReview(); }
@@ -1250,7 +1357,7 @@ function persistPinvouReviews() { return pinvouSharedtauriChat().persistPinvouRe
   // success and rejects when the session does not exist or the engine is not
   // running. Plain sends while busy go through here (see sendMessage);
   // remote control and other hosts may use it too.
-  async function steer(sid, content) {
+  async function steer(sid, content, expectedTurnGeneration) {
     safeConsoleInfo("[pinvou3][chat-ui] steer start", { sid, len: (content || "").length });
     // The backend bounds this invoke itself (STEER_CHAT_TIMEOUT, 20s in
     // app/commands/chat.rs): a wedged engine fails the invoke with the
@@ -1259,7 +1366,11 @@ function persistPinvouReviews() { return pinvouSharedtauriChat().persistPinvouRe
     // the case the backend bound cannot see (engine accepted the steer,
     // then wedged before the chip resolves) and goes to the catch-side
     // failure recovery (remove chip, restore composer).
-    const invokePromise = invoke("steer_chat", { sessionId: sid, content: String(content || "") });
+    const invokePromise = invoke("steer_chat", {
+      sessionId: sid,
+      content: String(content || ""),
+      ...(expectedTurnGeneration === undefined ? {} : { expectedTurnGeneration }),
+    });
     let timeoutId = null;
     let timedOut = false;
     const timeout = new Promise(function (_, reject) {
@@ -1991,7 +2102,7 @@ function persistPinvouReviews() { return pinvouSharedtauriChat().persistPinvouRe
     }
   }
 
-  async function interruptAndSend(sid, text, displayText, attachments, meta, restrictTools) {
+  async function interruptAndSend(sid, text, displayText, attachments, meta, restrictTools, expectedMode) {
     safeConsoleInfo("[pinvou3][chat-ui] interrupt-and-send start", { sid });
     interruptInFlight[sid] = true;
     try {
@@ -2091,7 +2202,7 @@ function persistPinvouReviews() { return pinvouSharedtauriChat().persistPinvouRe
       const attachmentPayload = attachments || [];
       // 4) Actually send the new message; on failure the caller owns
       //    recovery (chip zap restores back into the queue overlay).
-      const result = await doSendFor(sid, text, displayText, attachmentPayload, meta, restrictTools, true);
+      const result = await doSendFor(sid, text, displayText, attachmentPayload, meta, restrictTools, true, expectedMode, expectedMode !== undefined);
       return result;
     } finally {
       interruptInFlight[sid] = false;
@@ -2154,7 +2265,14 @@ function persistPinvouReviews() { return pinvouSharedtauriChat().persistPinvouRe
     armOutcomeReconcileWatchdog(sid, item);
   }
 
-  async function interruptAndSendQueued(sid, queuedId) {
+  async function interruptAndSendQueued(sid, queuedId, expectedMode = sessionMode(sid)) {
+    if (expectedMode !== "plan" && expectedMode !== "yolo") {
+      runSyncOnSession(sid, function () {
+        addSystemItem("⚠️ " + bt("sessionModeChanged"), { turnErrorNotice: true });
+      });
+      if (state.activeSessionId === sid) await context.refreshActiveMode();
+      return false;
+    }
     if (interruptInFlight[sid] || queueMutationInFlight[sid]) {
       runSyncOnSession(sid, function () {
         addSystemItem("⚠️ " + bt("interruptBusy"));
@@ -2164,7 +2282,7 @@ function persistPinvouReviews() { return pinvouSharedtauriChat().persistPinvouRe
     }
     interruptInFlight[sid] = true;
     try {
-      return await runQueuedZap(sid, queuedId);
+      return await runQueuedZap(sid, queuedId, expectedMode);
     } finally {
       interruptInFlight[sid] = false;
     }
@@ -2190,7 +2308,7 @@ function persistPinvouReviews() { return pinvouSharedtauriChat().persistPinvouRe
     return forbidsResend;
   }
 
-  async function runQueuedZap(sid, queuedId) {
+  async function runQueuedZap(sid, queuedId, expectedMode) {
     const q = steeredQueueFor(sid);
     if (!q) return false;
     let index = -1;
@@ -2199,6 +2317,16 @@ function persistPinvouReviews() { return pinvouSharedtauriChat().persistPinvouRe
     }
     if (index < 0) return false; // chip already gone (double click / cancelled) — naturally single-flight
     const item = q[index];
+    const requiredVisibleMode = item.requiredVisibleMode;
+    if (requiredVisibleMode &&
+        (expectedMode !== requiredVisibleMode || sessionMode(sid) !== requiredVisibleMode)) {
+      runSyncOnSession(sid, function () {
+        addSystemItem(bt("sessionModeChanged"), { turnErrorNotice: true });
+      });
+      notify();
+      return false;
+    }
+    const precedingIds = new Set(q.slice(0, index).map(entry => entry?.id));
     q.splice(index, 1);
     let skipResend = false;
     let steerSettlement = null;
@@ -2278,39 +2406,58 @@ function persistPinvouReviews() { return pinvouSharedtauriChat().persistPinvouRe
         item.attachments || [],
         item.meta || null,
         !!item.restrictTools,
+        expectedMode,
       );
     } catch (e) {
-      console.warn("[pinvou3][chat-ui] interrupt-queued failed, restoring chip", {
-        sid, error: e && e.toString ? e.toString() : e,
-      });
-      // The restored chip is degraded to non-steered (plain local queue
-      // entry): the withdrawal was already sent and the engine only settles
-      // it with a steer_dropped at the next drain; the chat send has failed,
-      // so keeping the steered flag would make flushQueued yield to a steered
-      // queue head whose next round never comes — queue deadlock. Degraded,
-      // the chip is consumed normally by flushQueued; engine-side leftovers
-      // (if the withdrawal lands too late) are bubbled by a late
-      // steer_committed, dedup already handled.
-      if (item.steered) {
-        item.steered = false;
-        item.steerId = null;
-        item.cancelled = false;
-      }
-      const retryQueue = steeredQueueFor(sid);
-      if (retryQueue) retryQueue.splice(Math.min(index, retryQueue.length), 0, item);
-      runSyncOnSession(sid, function () {
-        addSystemItem("⚠️ " + bt("interruptQueuedFailed"));
-      });
+      return restoreFailedQueuedZap(sid, item, precedingIds, e);
+    }
+  }
+
+  function restoreFailedQueuedZap(sid, item, precedingIds, error) {
+    console.warn("[pinvou3][chat-ui] interrupt-queued failed, restoring chip", {
+      sid, error: error && error.toString ? error.toString() : error,
+    });
+    // The restored chip is degraded to non-steered (plain local queue
+    // entry): the withdrawal was already sent and the engine only settles
+    // it with a steer_dropped at the next drain; the chat send has failed,
+    // so keeping the steered flag would make flushQueued yield to a steered
+    // queue head whose next round never comes — queue deadlock. Degraded,
+    // the chip is consumed normally by flushQueued; engine-side leftovers
+    // (if the withdrawal lands too late) are bubbled by a late
+    // steer_committed, dedup already handled.
+    if (item.steered) {
+      item.steered = false;
+      item.steerId = null;
+      item.cancelled = false;
+    }
+    const modeChanged = sessionModeChanged(error);
+    if (modeChanged) item.modeChanged = true;
+    const retryQueue = steeredQueueFor(sid);
+    if (retryQueue) {
+      // Earlier entries can disappear while cancellation or withdrawal is pending.
+      const firstLater = retryQueue.findIndex(entry => !precedingIds.has(entry?.id));
+      retryQueue.splice(firstLater === -1 ? retryQueue.length : firstLater, 0, item);
+    }
+    if (modeChanged) {
       notify();
-      // If the turn ended inside the wait window, its chat:done flush
-      // already yielded — compensate once to prevent a hanging chip. The
-      // notice is unconditional: the compensating flush retries
-      // asynchronously and its outcome is unknown now — if the retry also
-      // fails, flush's internal catch silently re-queues the chip, and a
-      // conditional notice would leave the user with zero feedback.
+      if (state.activeSessionId === sid) void context.refreshActiveMode();
+      // An earlier chip can still send. flushQueued leaves a stale head
+      // parked for an explicit retry.
       if (!isBusyFor(sid)) flushQueued(sid);
       return false;
     }
+    runSyncOnSession(sid, function () {
+      addSystemItem("⚠️ " + bt("interruptQueuedFailed"));
+    });
+    notify();
+    // If the turn ended inside the wait window, its chat:done flush
+    // already yielded — compensate once to prevent a hanging chip. The
+    // notice is unconditional: the compensating flush retries
+    // asynchronously and its outcome is unknown now — if the retry also
+    // fails, flush's internal catch silently re-queues the chip, and a
+    // conditional notice would leave the user with zero feedback.
+    if (!isBusyFor(sid)) flushQueued(sid);
+    return false;
   }
 
   async function cancelGeneration() {
@@ -2377,6 +2524,8 @@ function persistPinvouReviews() { return pinvouSharedtauriChat().persistPinvouRe
       retryFirstTurn,
       prefillComposer,
       restoreTaskDraft,
+      retainUnsentDraft,
+      takeUnsentDraft,
       removeQueued,
       prioritizeQueued,
       editQueued,

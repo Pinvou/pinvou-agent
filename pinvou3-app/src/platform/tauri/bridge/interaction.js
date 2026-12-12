@@ -6,7 +6,7 @@
   const registry = window.__PINVOU_TAURI_BRIDGE_FEATURES__ = window.__PINVOU_TAURI_BRIDGE_FEATURES__ || {};
   registry.interaction = function (context) {let pinvouSharedtauriInteractionCache = null;
 function pinvouSharedtauriInteraction() {
-  if (!pinvouSharedtauriInteractionCache) pinvouSharedtauriInteractionCache = window.PinvouBridgeShared.create("tauriInteraction", { state, invoke, notify, currentDraftModeState, runSyncOnSession, addSystemItem, setDraftMode, applyAuthoritativeModeState, bt, sendMessage, pushUserEcho, flushAssistantMessageToHistory });
+  if (!pinvouSharedtauriInteractionCache) pinvouSharedtauriInteractionCache = window.PinvouBridgeShared.create("tauriInteraction", { state, sessionStates: context.sessionStates, invoke, notify, currentDraftModeState, runSyncOnSession, addSystemItem, setDraftMode, applyAuthoritativeModeState, bt, sendMessage, pushUserEcho, flushAssistantMessageToHistory });
   return pinvouSharedtauriInteractionCache;
 }
 
@@ -60,8 +60,9 @@ async function toggleSuperPerm() { return pinvouSharedtauriInteraction().toggleS
   //    才返回"的顺序（审计意见），epoch 一并覆盖在途与已完成两种顺序。
   //    epoch 表与 bump/权威写回由 bridge.js 共享（评审 P1）：任何权威
   //    modeState 写回一律走 applyAuthoritativeModeState，禁止散点手工写。
-  async function syncModeState() {
+  async function syncModeState(queueConfirmation) {
     const sid = state.activeSessionId;
+    if (queueConfirmation && queueConfirmation.sessionId !== sid) return;
     if (!sid) {
       // Draft state: show the current lane's global default (two-lane
       // semantics), no longer a constant yolo.
@@ -69,28 +70,34 @@ async function toggleSuperPerm() { return pinvouSharedtauriInteraction().toggleS
       return;
     }
     if (multiAgentToggleInFlight.has(sid)) return;
-    const epoch = modeStateEpochs[sid] || 0;
+    bumpModeStateEpoch(sid);
+    const epoch = modeStateEpochs[sid];
     try {
       // invoke 形状保持 { sessionId: state.activeSessionId }（协议指纹按文本
       // 计算）；发起瞬间 activeSessionId === sid，await 返回后按 sid 校验归属。
       const ms = await invoke("get_mode_state", { sessionId: state.activeSessionId });
-      // 响应返回后校验 epoch：期间任何本地权威改写（开关翻转、plan/模式切换）
-      // 都会使该读取成为陈旧值，丢弃——权威值由对应操作写回。此检查覆盖
-      // 两种返回顺序：改写仍在途（原 in-flight 闸场景）与改写已完成（旧读取
-      // 最后返回的顺序，in-flight 集合已清空、仅靠集合识别不了）。
+      // 新的读取或权威写回都会使旧的响应失效。
       if ((modeStateEpochs[sid] || 0) !== epoch) return;
       if (state.activeSessionId !== sid) {
         runSyncOnSession(sid, function () {
-          state.modeState = { mode: ms.mode || "yolo", multiAgent: !!ms.multi_agent };
+          state.modeState = { mode: ms.mode ?? null, multiAgent: !!ms.multi_agent };
         });
         return;
       }
-      state.modeState = { mode: ms.mode || "yolo", multiAgent: !!ms.multi_agent };
+      const parkedHead = queueConfirmation && state.queued?.[0];
+      if (queueConfirmation && parkedHead?.modeChanged
+        && parkedHead.id === queueConfirmation.itemId
+        && parkedHead.expectedMode === queueConfirmation.mode
+        && ms.mode === queueConfirmation.mode) {
+        applyAuthoritativeModeState(sid, ms, queueConfirmation.mode);
+      } else {
+        state.modeState = { mode: ms.mode ?? null, multiAgent: !!ms.multi_agent };
+      }
     } catch {
       // get 失败同样不得用默认值覆盖已发生的权威改写。
       if ((modeStateEpochs[sid] || 0) !== epoch) return;
       if (state.activeSessionId !== sid) return;
-      state.modeState = { mode: "yolo", multiAgent: false };
+      state.modeState = { ...state.modeState, mode: null };
     }
   }
 
@@ -215,6 +222,7 @@ function isActionablePlanCard(sid, itemId, planId) { return pinvouSharedtauriInt
     if (isBusyFor(sid) || !isActionablePlanCard(sid, itemId, planTicket)) return;
     if (planBuffer) {
       planBuffer.localTurnOwned = true;
+      planBuffer.localTurnAdmission = null;
       planBuffer.remoteTurnActive = false;
       planBuffer.remoteTerminalSeen = false;
       planBuffer.remoteCommittedRevision = "";
@@ -265,7 +273,9 @@ function isActionablePlanCard(sid, itemId, planId) { return pinvouSharedtauriInt
   // discardPlan / exitPlanToYolo payload 统一在 shared/bridge-shared-helpers.js
   // （web 车道同段逐字一致）；lane 只保留转发壳。
   async function discardPlan(itemId, planId) { return pinvouSharedtauriInteraction().discardPlan(itemId, planId); }
-  async function exitPlanToYolo(targetSessionId) { return pinvouSharedtauriInteraction().exitPlanToYolo(targetSessionId); }
+  async function exitPlanToYolo(targetSessionId, options) {
+    return pinvouSharedtauriInteraction().exitPlanToYolo(targetSessionId, options);
+  }
   // 灯泡 toggle：plan ↔ yolo
 async function setPlanModeNext() { return pinvouSharedtauriInteraction().setPlanModeNext(); }
   // 多智能体开关（ADR-0006）：模型列表下方的会话级开关。后端做名册装配
@@ -287,7 +297,7 @@ async function setPlanModeNext() { return pinvouSharedtauriInteraction().setPlan
         // 后端返回为准。
         state.pendingDraftMultiAgent = !!enabled;
         state.modeState = {
-          mode: (state.modeState && state.modeState.mode) || "yolo",
+          mode: state.modeState?.mode ?? null,
           multiAgent: !!enabled,
         };
         // 草稿分支会从 try 内提前返回，走不到函数末尾的 notify()。
@@ -304,7 +314,7 @@ async function setPlanModeNext() { return pinvouSharedtauriInteraction().setPlan
       // 丢弃，权威值由下方 set_multi_agent_mode 返回后写回（审计意见）。
       bumpModeStateEpoch(sid);
       state.modeState = {
-        mode: (state.modeState && state.modeState.mode) || "yolo",
+        mode: state.modeState?.mode ?? null,
         multiAgent: !!enabled,
       };
       notify();
@@ -316,7 +326,7 @@ async function setPlanModeNext() { return pinvouSharedtauriInteraction().setPlan
         // 全局 modeState 会把回滚砸进别的会话、报错落错聊天（复核 P1）。
         runOnSession(sid, function () {
           state.modeState = {
-            mode: (state.modeState && state.modeState.mode) || "yolo",
+            mode: state.modeState?.mode ?? null,
             multiAgent: previousMultiAgent,
           };
           addSystemItem(bt("switchModeFailed") + invokeError);
@@ -330,7 +340,12 @@ async function setPlanModeNext() { return pinvouSharedtauriInteraction().setPlan
     notify();
   }
   // plan-stuck / fallback / execution-stuck 卡片动作
-async function planStuckReplan(itemId) { return pinvouSharedtauriInteraction().planStuckReplan(itemId); }
+  async function planStuckReplan(itemId) {
+    return pinvouSharedtauriInteraction().planStuckReplan(itemId, {
+      restoreToDraft: false,
+      requiredVisibleMode: "plan",
+    });
+  }
   async function planStuckGo(itemId, targetSessionId) {
     // The plan-stuck card's session is captured when the card is rendered;
     // gate callers pass it explicitly. A no-arg call (legacy) targets
@@ -390,6 +405,7 @@ async function submitUserInput(itemId, toolCallId, answers, questions) { return 
     // 状态下跨回合串用(与 web bridge 的 editLastTurn 对齐)。
     if (editBuffer) {
       editBuffer.localTurnOwned = true;
+      editBuffer.localTurnAdmission = null;
       editBuffer.remoteTurnActive = false;
       editBuffer.remoteTerminalSeen = false;
       editBuffer.remoteCommittedRevision = "";
@@ -461,7 +477,7 @@ async function submitUserInput(itemId, toolCallId, answers, questions) { return 
       stopThinking,
       acceptPlan,
       discardPlan,
-      exitPlanToYolo,
+      exitPlanToYolo: (targetSessionId) => exitPlanToYolo(targetSessionId, { resumeQueued: true }),
       setPlanModeNext,
       setDraftMode,
       setModeLane,

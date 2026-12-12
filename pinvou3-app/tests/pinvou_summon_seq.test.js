@@ -40,6 +40,160 @@ function extractSummonBlock(source) {
   return match[0];
 }
 
+function commandRange(from, until) {
+  const start = sharedBaseSource.indexOf(from);
+  const end = sharedBaseSource.indexOf(until, start + from.length);
+  assert.ok(start >= 0 && end > start);
+  return sharedBaseSource.slice(start, end);
+}
+
+function modeRetryCommands(state, overrides) {
+  const patchItemById = (id, patch) => Object.assign(state.chatItems.find(item => item.id === id), patch);
+  const context = vm.createContext({
+    state, patchItemById, bt: key => key, notify() {},
+    sessionStates: { value: { [state.activeSessionId]: { chatItems: state.chatItems } } },
+    persistPinvouReviews: async () => {},
+    ...overrides,
+  });
+  return vm.runInContext(
+    commandRange('function isModeRejection(', 'async function submitUserInput(') +
+    commandRange('async function resolvePinvouReview(', 'function interruptedDisplayRange(') +
+    '\n({ planStuckReplan, resolvePinvouReview })',
+    context,
+  );
+}
+
+test('mode rejection reopens the Plan card and allows a single retry', async () => {
+  const card = { id: 7, resolved: false, statusLabel: 'waiting' };
+  const state = { activeSessionId: 'session-a', chatItems: [card] };
+  const pendingSend = makeDeferredInvoke([]);
+  const { planStuckReplan } = modeRetryCommands(state, { sendMessage: pendingSend.invoke });
+  const first = planStuckReplan(card.id);
+  assert.equal(card.resolved, true);
+  await planStuckReplan(card.id);
+  assert.equal(pendingSend.pending.length, 1);
+  pendingSend.pending[0].reject(new Error('session_mode_changed'));
+  await first;
+  assert.equal(card.resolved, false);
+  assert.equal(card.statusLabel, 'waiting');
+
+  const retry = planStuckReplan(card.id);
+  pendingSend.pending[1].resolve(true);
+  await retry;
+  assert.equal(card.resolved, true);
+  assert.equal(card.statusLabel, 'replanRequested');
+});
+
+test('a late mode rejection only reopens the Plan card that made the request', async () => {
+  const card = { id: 7, resolved: false };
+  const destinationCard = { id: 7, resolved: true, statusLabel: 'completed in another session' };
+  const state = { activeSessionId: 'session-a', chatItems: [card] };
+  const pendingSend = makeDeferredInvoke([]);
+  const { planStuckReplan } = modeRetryCommands(state, { sendMessage: pendingSend.invoke });
+  const first = planStuckReplan(card.id);
+  state.activeSessionId = 'session-b';
+  state.chatItems = [destinationCard];
+  pendingSend.pending[0].reject('session_mode_changed');
+  await first;
+  assert.equal(card.resolved, false);
+  assert.equal(destinationCard.resolved, true);
+  assert.equal(destinationCard.statusLabel, 'completed in another session');
+});
+
+test('a refused replan reopens the visible card after history rekeys it', async () => {
+  const card = { id: 7, resolved: false, statusLabel: 'waiting' };
+  const state = { activeSessionId: 'session-a', chatItems: [card] };
+  const pendingSend = makeDeferredInvoke([]);
+  const { planStuckReplan } = modeRetryCommands(state, { sendMessage: pendingSend.invoke });
+  const first = planStuckReplan(card.id);
+  const hydrated = Object.assign({}, card, { id: 12 });
+  state.chatItems = [hydrated];
+  pendingSend.pending[0].resolve(false);
+  await first;
+  assert.equal(hydrated.resolved, false);
+  assert.equal(hydrated.statusLabel, 'waiting');
+  assert.deepEqual(Object.getOwnPropertySymbols(hydrated), []);
+});
+
+test('a refused review transfer retains the same review and persisted decisions for retry', async () => {
+  const modal = { review: { issues: [{}] } };
+  const state = { activeSessionId: 'session-a', pinvouModal: modal };
+  const pendingSend = makeDeferredInvoke([]);
+  const persisted = [];
+  const { resolvePinvouReview } = modeRetryCommands(state, {
+    sendMessage: pendingSend.invoke,
+    persistPinvouReviews: async () => { persisted.push(modal.review.issues[0].resolution); },
+  });
+  const decisions = { issues: ['modify'] };
+  const actions = [{ t: 'fix', text: 'apply this correction' }];
+  const first = resolvePinvouReview(decisions, actions);
+  await resolvePinvouReview(decisions, actions);
+  assert.equal(pendingSend.pending.length, 1);
+  pendingSend.pending[0].reject('session_mode_changed');
+  await first;
+  assert.equal(state.pinvouModal, modal);
+  assert.equal(modal.transferPending, false);
+  assert.equal(modal.transferError, 'sessionModeChanged');
+  assert.equal(modal.requiresModeConfirmation, true);
+  assert.deepEqual(persisted, ['modify']);
+
+  const retry = resolvePinvouReview(decisions, actions);
+  await drain();
+  assert.equal(pendingSend.pending[1].call.command, pendingSend.pending[0].call.command);
+  pendingSend.pending[1].resolve(false);
+  await retry;
+  assert.equal(state.pinvouModal, modal);
+  assert.equal(modal.transferError, 'unsent');
+  assert.equal(modal.requiresModeConfirmation, true);
+
+  const accepted = resolvePinvouReview(decisions, actions, 'plan');
+  await drain();
+  pendingSend.pending[2].resolve(true);
+  await accepted;
+  assert.equal(state.pinvouModal, null);
+  assert.deepEqual(persisted, ['modify', 'modify', 'modify']);
+});
+
+test('a review awaiting persistence cannot send into a different conversation', async () => {
+  const modal = { review: { issues: [{}] } };
+  const destination = { review: {} };
+  const state = { activeSessionId: 'session-a', pinvouModal: modal };
+  const save = makeDeferredInvoke([]);
+  let sends = 0;
+  const { resolvePinvouReview } = modeRetryCommands(state, {
+    persistPinvouReviews: save.invoke,
+    sendMessage: async () => {
+      sends += 1;
+      return false;
+    },
+  });
+  const settle = resolvePinvouReview({ issues: ['modify'] }, [{ t: 'fix', text: 'repair' }]);
+  assert.equal(save.pending.length, 1);
+  state.activeSessionId = 'session-b';
+  state.pinvouModal = destination;
+  save.pending[0].resolve();
+  await settle;
+  assert.equal(sends, 0, 'a stale review must not send');
+  assert.equal(state.pinvouModal, destination);
+  assert.equal(modal.transferPending, false);
+  assert.equal(modal.review.issues[0].resolution, 'modify');
+});
+
+test('a non-dispatch result leaves both programmatic actions retryable', async () => {
+  const card = { id: 7, resolved: false };
+  const modal = { review: { issues: [{}] } };
+  const state = { activeSessionId: 'session-a', chatItems: [card], pinvouModal: modal };
+  const { planStuckReplan, resolvePinvouReview } = modeRetryCommands(state, {
+    sendMessage: async () => false,
+  });
+  await planStuckReplan(card.id);
+  assert.equal(card.resolved, false);
+  await resolvePinvouReview({ issues: ['modify'] }, [{ t: 'fix', text: 'repair' }]);
+  assert.equal(state.pinvouModal, modal);
+  assert.equal(modal.transferError, 'unsent');
+  assert.equal(modal.transferPending, false);
+});
+
 // r9 审 m7：restore 路径解守卫（r5 修复）此前零自动化覆盖——删
 // `state.pinvouSummoning = false` 那行全绿。抽取真实 loadWorkingSetFrom
 // 行为级复放：守卫被解、弹窗被关、数组按 buffer rebind。
@@ -703,4 +857,40 @@ test('session-buffer restore releases the summon guard and closes the modal (r5 
     9,
     'rebind takes the buffer array wholesale (hydrate rebind semantics)',
   );
+});
+
+test('non-mode send rejections keep the replan and review transfer retryable', async () => {
+  const card = { id: 7, resolved: false, statusLabel: 'waiting' };
+  const modal = { review: { issues: [{}] } };
+  const state = { activeSessionId: 'session-a', chatItems: [card], pinvouModal: modal };
+  const pending = makeDeferredInvoke([]);
+  const { planStuckReplan, resolvePinvouReview } = modeRetryCommands(state, { sendMessage: pending.invoke });
+  const replan = planStuckReplan(card.id);
+  pending.pending[0].reject(new Error('reserve chat turn: session_turn_in_progress'));
+  await replan;
+  assert.equal(card.resolved, false);
+  assert.equal(card.statusLabel, 'waiting');
+
+  const retry = planStuckReplan(card.id);
+  pending.pending[1].resolve(true);
+  await retry;
+  assert.equal(card.resolved, true);
+
+  const decisions = { issues: ['modify'] };
+  const actions = [{ t: 'fix', text: 'apply this correction' }];
+  const transfer = resolvePinvouReview(decisions, actions);
+  await drain();
+  pending.pending[2].reject(new Error('session_model_binding_stale'));
+  await transfer;
+  assert.equal(state.pinvouModal, modal);
+  assert.equal(modal.transferPending, false);
+  assert.equal(modal.transferError, 'unsent');
+  assert.equal(modal.review.issues[0].resolution, 'modify');
+  assert.equal(modal.requiresModeConfirmation, undefined);
+
+  const next = resolvePinvouReview(decisions, actions);
+  await drain();
+  pending.pending[3].resolve(true);
+  await next;
+  assert.equal(state.pinvouModal, null);
 });

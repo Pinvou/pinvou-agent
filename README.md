@@ -37,6 +37,14 @@ Use a local model for a fully private loop, connect any OpenAI-compatible endpoi
 
 Combine attachments, personal knowledge, specialist personas, Skills, MCP tools, and workflows to research, analyze, write, and deliver reusable files — not just another block of chat text.
 
+When you send a new message from the desktop Work composer, the app verifies the displayed mode against the session. If the app cannot read the session mode, the mode control indicates **Mode unconfirmed**. If the mode changed before admission, check the refreshed mode and send again. Once admitted, the turn uses the verified mode even if the setting changes during preparation. The Code composer and editing or regenerating a previous turn use their existing send paths.
+
+If the desktop Work composer cannot confirm the intended reply is still active, the follow-up moves to **Unsent messages**. Restore it to a draft and send it when you are ready. Messages that need a separate turn, such as a message with attachments, can still be queued. If a mode change pauses the queue, select the first message's original mode in the mode menu. Select it again if the menu already shows that mode. Once the session confirms it, the queue can resume in order. Use a message's lightning button to request that it be sent next. This can interrupt a turn in progress.
+
+If a send fails after you delete its conversation, **Unsent messages** keeps the text available while the app is open. Open the conversation or new draft you want, then select **Restore to this draft**, or discard the text from the list.
+
+When you send review decisions to the AI from the desktop Work view, an immediate send refusal leaves the review open with your decisions so you can retry. If a queued review message later fails to send, it stays in the queue for retry.
+
 ### 🎨 Design: from a prompt to an editable visual
 
 Create posters and data visualizations in natural language. Open the result in design mode, select elements directly, and adjust copy, fonts, colors, dimensions, and layout — or keep describing changes and let the agent iterate on the current design.

@@ -28,7 +28,7 @@ const pvRole = (isWu, isDark) => isWu
 //     -> let the AI fix / accept as is (preselected for high severity).
 // "Hand to AI" assembles targeted instructions from the chosen actions. This is
 // a separate component so its useState calls keep a stable hook order.
-const PinvouRows = ({ review, t, role }) => {
+const PinvouRows = ({ review, t, role, transferPending, transferError, requiresModeConfirmation, workMode }) => {
   const roleLabel = role || pvRole(false, false);
   const body = 'text-[#000] dark:text-[#fff]';
   const muted = 'text-[#3C3C43]/60 dark:text-[#EBEBF5]/60';
@@ -69,6 +69,8 @@ const PinvouRows = ({ review, t, role }) => {
   });
   const setOne = (k, v) => setRes(p => ({ ...p, [k]: p[k] === v ? null : v }));
   const activeCount = rows.filter(it => ACTIVE[res[it.k]]).length;
+  const confirmedMode = workMode === 'plan' || workMode === 'yolo' ? workMode : null;
+  const modeLabel = ({ plan: t.modePlan, yolo: t.modeYolo })[confirmedMode] || t.modeUnconfirmed;
   // iOS segmented-control style: selected + handed to AI = role-color fill
   // (background via style); selected but self-handled = gray fill;
   // unselected = outline.
@@ -96,7 +98,7 @@ const PinvouRows = ({ review, t, role }) => {
       else if (a === 'ask') actions.push({ t: 'ask', topic: it.raw.topic || it.head });
       else if (a === 'fill') actions.push({ t: 'fill', dimension: it.raw.dimension || '', suggestion: it.raw.suggestion || '' });
     });
-    bridge.interaction.resolvePinvouReview(resolutions, actions);
+    bridge.interaction.resolvePinvouReview(resolutions, actions, requiresModeConfirmation ? confirmedMode : undefined);
   };
   return (
     <div>
@@ -116,7 +118,7 @@ const PinvouRows = ({ review, t, role }) => {
                   {it.sub && <div className={`text-[13px] mt-0.5 ${muted}`}>{it.sub}</div>}
                   <div className="flex gap-2 mt-2">
                     {ACT[it.kind].map(([v, label]) => (
-                      <button type="button" key={v} onClick={() => setOne(it.k, v)} className={chip(decided === v, !!ACTIVE[v])}
+                      <button type="button" key={v} onClick={() => setOne(it.k, v)} disabled={transferPending} className={chip(decided === v, !!ACTIVE[v])}
                         style={decided === v && ACTIVE[v] ? { background: roleLabel.accentHex } : undefined}>{label}</button>
                     ))}
                   </div>
@@ -126,15 +128,21 @@ const PinvouRows = ({ review, t, role }) => {
           );
         })}
       </div>
+      {(transferError || requiresModeConfirmation) && (
+        <p role={transferError ? 'alert' : undefined} className="mt-3 text-[13px] text-amber-800 dark:text-amber-300">
+          {transferError === 'unsent' ? t.pvTransferUnsent : transferError}
+          {requiresModeConfirmation && <strong className="ml-1">{modeLabel}</strong>}
+        </p>
+      )}
       <div className="flex items-center gap-2 mt-4 pt-1">
         {activeCount > 0 && (
-          <button type="button" onClick={onResolve}
-            className="px-4 py-2 rounded-full text-[14px] font-semibold text-white active:scale-[0.97] transition-transform"
+          <button type="button" onClick={onResolve} disabled={transferPending}
+            className="px-4 py-2 rounded-full text-[14px] font-semibold text-white active:scale-[0.97] transition-transform disabled:opacity-50"
             style={{ background: roleLabel.accentHex }}>
             {t.pvHandToAi(activeCount)}
           </button>
         )}
-        <button type="button" onClick={() => bridge.available && bridge.interaction.dismissPinvouReview()} title={t.pvSkipTitle}
+        <button type="button" onClick={() => bridge.available && bridge.interaction.dismissPinvouReview()} disabled={transferPending} title={t.pvSkipTitle}
           className={`px-4 py-2 rounded-full text-[14px] font-medium transition-colors text-[#3C3C43]/70 hover:bg-black/5 dark:text-[#EBEBF5]/70 dark:hover:bg-white/5`}>
           {t.pvSkip}
         </button>
@@ -179,7 +187,7 @@ const PinvouLoading = ({ isWu, isDark, t, isLocal }) => {
 
 // Review result card (rendered inside the modal without an outer card frame;
 // Pin = orange / Wu = purple, matching the artifact card).
-export const PinvouSummonCard = ({ item, theme, t, isLocal }) => {
+export const PinvouSummonCard = ({ item, theme, t, isLocal, workMode }) => {
   const isDark = theme === 'dark';
   const isWu = !!item.coverage; // Wu = divergent (coverage); Pin = error check
   const role = pvRole(isWu, isDark);
@@ -220,7 +228,10 @@ export const PinvouSummonCard = ({ item, theme, t, isLocal }) => {
           <span className="opacity-70">{t.pvFramework} · {(r.framework || []).length}{t.pvDims}: </span>{(r.framework || []).join(' · ')}
         </div>
       )}
-      {hasRows && <PinvouRows review={r} t={t} role={role} />}
+      {hasRows && (
+        <PinvouRows review={r} t={t} role={role} transferPending={item.transferPending}
+          transferError={item.transferError} requiresModeConfirmation={item.requiresModeConfirmation} workMode={workMode} />
+      )}
     </div>
   );
 };
@@ -228,13 +239,13 @@ export const PinvouSummonCard = ({ item, theme, t, isLocal }) => {
 // Global review modal: centered dialog over a frosted backdrop that blurs the
 // app behind it. It is lazy-loaded because summoned reviews are rare and should
 // stay out of the startup chunk.
-export function PinvouSummonModal({ item, theme, t, isLocal }) {
+export function PinvouSummonModal({ item, theme, t, isLocal, workMode }) {
   return (
     // biome-ignore lint/a11y/useKeyWithClickEvents: keyboard users close the dialog through its real close button
     // biome-ignore lint/a11y/noStaticElementInteractions: this is a pointer-only backdrop around an accessible dialog card
     <div className="fixed inset-0 z-[55] flex items-center justify-center p-6"
          style={{ background: theme === 'dark' ? 'rgba(0,0,0,.45)' : 'rgba(255,255,255,.35)', backdropFilter: 'blur(20px) saturate(140%)', WebkitBackdropFilter: 'blur(20px) saturate(140%)' }}
-         onClick={() => { if (!item.loading) bridge.interaction.dismissPinvouReview(); }}>
+         onClick={() => { if (!item.loading && !item.transferPending) bridge.interaction.dismissPinvouReview(); }}>
       {/* Backdrop clicks cannot close the modal while loading: the summon call
           (direct to the model; up to 3min on cloud reasoning models) is still
           running and its guard is held, so an accidental close would look like
@@ -252,12 +263,13 @@ export function PinvouSummonModal({ item, theme, t, isLocal }) {
             even though the modal is gone (a re-summon in between only ever
             sees its own settle: the stale settle is sequence-gated to
             ledger-only, bridge-shared-helpers summonPinvou). */}
-        <button type="button" onClick={() => bridge.available && bridge.interaction.dismissPinvouReview()} aria-label={t.pvSkip}
+        {/* Closing during the save stops the pending handoff. */}
+        <button type="button" onClick={() => bridge.available && bridge.interaction.dismissPinvouReview()} disabled={item.transferDispatching} aria-label={t.pvSkip}
           className="absolute top-3.5 right-3.5 z-10 w-7 h-7 flex items-center justify-center rounded-full bg-black/[0.06] dark:bg-white/10 text-[#8E8E93] hover:bg-black/10 dark:hover:bg-white/15 active:scale-90 transition-colors">
           <X size={16} />
         </button>
         <div className="max-h-[90vh] overflow-y-auto custom-scrollbar px-5 pt-5 pb-6">
-          <PinvouSummonCard item={item} theme={theme} t={t} isLocal={isLocal} />
+          <PinvouSummonCard item={item} theme={theme} t={t} isLocal={isLocal} workMode={workMode} />
         </div>
       </div>
     </div>

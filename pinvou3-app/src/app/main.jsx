@@ -4654,7 +4654,7 @@ const App = () => {
             {bs && bs.pinvouModal && browserOverlayPublicationReady && (
               <ViewErrorBoundary t={t}>
                 <Suspense fallback={null}>
-                  <LazyPinvouSummonModal item={bs.pinvouModal} theme={activeTheme} t={t} isLocal={activeModelIsLocal(bs)} />
+                  <LazyPinvouSummonModal item={bs.pinvouModal} theme={activeTheme} t={t} isLocal={activeModelIsLocal(bs)} workMode={bs.modeState?.mode} />
                 </Suspense>
               </ViewErrorBoundary>
             )}

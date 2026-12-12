@@ -290,48 +290,56 @@ const ComposerKbSelector = ({
 
 // [plan/yolo] composer 模式 chip:默认 Yolo,下拉手切 Plan。进 Plan=只读调研
 // (底座 ReadOnly+只读工具集),调 update_plan 出方案卡决策。切换逻辑搬自旧 ModeHeader。
-const ComposerModeChip = ({ t, bs, compact, mode: modeProp, busy: busyProp, onSwitch }) => {
+const ComposerModeChip = ({ t, bs, compact, mode: modeProp, busy: busyProp, onSwitch, reconfirmCurrentMode }) => {
   const [open, setOpen] = useState(false);
   const triggerRef = useRef(null);
   // 显式会话态驱动（代码车道）优先；否则读 bridge 聊天 active 的 mode/busy。
   const ms = modeProp == null ? ((bs && bs.modeState) || { mode: 'yolo' }) : { mode: modeProp };
   const isPlan = ms.mode === 'plan';
+  const isYolo = ms.mode === 'yolo';
+  const modeLabel = isPlan ? t.modePlan : isYolo ? t.modeYolo : t.modeUnconfirmed;
   const busy = busyProp === undefined ? (bs && bs.busy) : busyProp;
   async function switchTo(target) {
     setOpen(false);
-    // 点击已激活模式：无状态变更，早退避免冗余刷新（代码车道 onSwitch 路径
-    // 会触发一次 refreshNativeControls 3 次 invoke；ChatView bridge 路径同样受益）。
-    if ((target === 'plan' && isPlan) || (target === 'yolo' && !isPlan)) return;
+    // A parked chat message can require fresh confirmation of the active mode.
+    if (target === ms.mode) {
+      if (reconfirmCurrentMode && onSwitch) await onSwitch(target, { isPlan, busy, reconfirm: true });
+      return;
+    }
     if (onSwitch) { onSwitch(target, { isPlan, busy }); return; }
     if (!bridge.available) return;
     if (target === 'plan' && !isPlan) {
       await bridge.interaction.setPlanModeNext();
-    } else if (target === 'yolo' && isPlan) {
+    } else if (target === 'yolo') {
       await bridge.interaction.exitPlanToYolo();
     }
   }
   const optCls = COMPOSER_MENU_ENTRY_OPTION_CLASS;
   return (
     <div className="relative">
-      <button type="button" ref={triggerRef} onClick={() => setOpen(!open)} title={t.modeSwitchTitle + ' · ' + (isPlan ? t.modePlan : t.modeYolo)}
+      <button type="button" ref={triggerRef} onClick={() => setOpen(!open)} title={t.modeSwitchTitle + ' · ' + modeLabel} aria-label={t.modeSwitchTitle + ' · ' + modeLabel}
         className={`${COMPOSER_ICON_BUTTON_CLASS} font-semibold ${isPlan ? 'text-[#1A73E8] dark:text-[#A8C7FA]' : ''}`}>
         {isPlan
           ? <ClipboardList size={18} className="shrink-0" />
-          : <Zap size={18} className="shrink-0" />}
+          : isYolo ? <Zap size={18} className="shrink-0" /> : <span aria-hidden="true">?</span>}
       </button>
       <ComposerPopover open={open} onClose={() => setOpen(false)} triggerRef={triggerRef} compact={compact}
         desktopClassName="absolute bottom-full left-0 mb-2 z-50 w-60 bg-white dark:bg-[#1E1E20] border border-black/5 dark:border-white/10 rounded-2xl shadow-xl p-1.5">
             <button type="button" onClick={() => switchTo('yolo')} className={optCls}>
               <span className="flex flex-col items-start min-w-0">
                 <span className="font-semibold">{t.modeYolo}</span>
-                <span className="text-[11px] text-gray-400 group-hover:text-white/80">{t.modeYoloDesc}</span>
+                <span className="text-[11px] text-gray-400 group-hover:text-white/80">
+                  {isYolo && reconfirmCurrentMode ? t.confirmQueuedMode : t.modeYoloDesc}
+                </span>
               </span>
-              {!isPlan && <Check size={15} className="shrink-0 text-[#007AFF] group-hover:text-white" />}
+              {isYolo && <Check size={15} className="shrink-0 text-[#007AFF] group-hover:text-white" />}
             </button>
             <button type="button" onClick={() => switchTo('plan')} className={optCls}>
               <span className="flex flex-col items-start min-w-0">
                 <span className="font-semibold">{t.modePlan}</span>
-                <span className="text-[11px] text-gray-400 group-hover:text-white/80">{t.modePlanDesc}</span>
+                <span className="text-[11px] text-gray-400 group-hover:text-white/80">
+                  {isPlan && reconfirmCurrentMode ? t.confirmQueuedMode : t.modePlanDesc}
+                </span>
               </span>
               {isPlan && <Check size={15} className="shrink-0 text-[#007AFF] group-hover:text-white" />}
             </button>

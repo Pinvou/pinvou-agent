@@ -1283,10 +1283,9 @@ try {
     && composerControls.includes('if (onUnmount) onUnmount();')
     && composerControls.includes('if (onSwitch) { onSwitch(target, { isPlan, busy }); return; }'),
   'extracted controls must keep explicit Code mounts local while preserving the bridge fallback');
-  // 等值守卫：点击已激活模式必须早退，避免代码车道 onSwitch 路径每次点击都触发
-  // 冗余 refreshNativeControls（3 次 invoke）；ChatView bridge 路径同样受益。
-  assert.ok(composerControls.includes("(target === 'plan' && isPlan) || (target === 'yolo' && !isPlan)"),
-  'ComposerModeChip must early-return when the clicked mode equals the active mode');
+  // Keep the Code composer a no-op when the active mode is selected again.
+  assert.match(composerControls, /if \(target === ms\.mode\) \{\s*if \(reconfirmCurrentMode && onSwitch\)[^\n]+\s*return;/);
+  assert.doesNotMatch(codexView, /reconfirmCurrentMode/);
   const sharedModeSwitch = composerControls.slice(
     composerControls.indexOf('async function switchTo(target)'),
     composerControls.indexOf('const optCls'),

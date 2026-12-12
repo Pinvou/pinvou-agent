@@ -243,7 +243,10 @@ const EXPECTED_SURFACE = {
   // read START boundary for absence proofs) reads only the shared closure's
   // modelsLoadSeq counter — no invoke, no cluster-visible dependency. Count
   // only.
-  sharedFnCount: 333,
+  // Mode refusal and review transfer formatting are private helpers (this
+  // PR). The affected interaction and chat clusters already provide state,
+  // notify, sendMessage, and bt.
+  sharedFnCount: 335,
 };
 
 assert.equal(
@@ -361,6 +364,7 @@ const EXPECTED_CLUSTER_KEYS = {
     'pushUserEcho',
     'runSyncOnSession',
     'sendMessage',
+    'sessionStates',
     'setDraftMode',
     'state',
   ],
@@ -477,12 +481,14 @@ const EXPECTED_CLUSTER_KEYS = {
     'addSystemItem',
     'basename',
     'bt',
+    'currentDraftModeState',
     'currentStreamId',
     'currentStreamText',
     'enterDraft',
     'evictedSessionDrafts',
     'historyRefreshPending',
     'historyRefreshTimer',
+    'initialSessionMode',
     'invalidateScheduledRecentRunsForSession',
     'invoke',
     'itemIdSeq',

@@ -397,6 +397,33 @@ const chatViewSource = read('src', 'features', 'chat', 'ChatView.jsx');
   assert.equal(result, false, 'tauri 空发送必须返回 false');
 }
 
+{
+  let rejectAdmission;
+  const admission = new Promise((_, reject) => { rejectAdmission = reject; });
+  let sentSessionId;
+  const { feature, state, sessionStates } = createTauriChat({
+    invoke: async (command, args) => {
+      if (command !== 'chat') return null;
+      sentSessionId = args.sessionId;
+      return admission;
+    },
+  });
+  const send = feature.sendMessage('unsent source text', null);
+  await waitFor(() => sentSessionId === 's1', 'the native request reached the source');
+  state.activeSessionId = 's2';
+  state.composerDraft = 'destination text';
+  delete sessionStates.s1;
+  rejectAdmission(new Error('admission rejected'));
+
+  assert.equal(await send, 'restored');
+  assert.equal(state.composerDraft, 'destination text');
+  const [draft] = state.unsentDrafts;
+  assert.equal(draft.text, 'unsent source text');
+  assert.equal(feature.takeUnsentDraft(draft.id), true);
+  assert.equal(feature.takeUnsentDraft(draft.id), false);
+  assert.equal(state.unsentDrafts.length, 0);
+}
+
 // ── web 行为 ──────────────────────────────────────────────────────────
 {
   // 附件仍在解析 → false（web bt 是内置真实三语文案，断言用条目形状而非文本）。
@@ -499,14 +526,31 @@ const chatViewSource = read('src', 'features', 'chat', 'ChatView.jsx');
 // returned, not accepted) from a genuine acceptance.
 assert.match(
   chatViewSource,
-  /dispatchResult = await bridge\.chat\.sendMessage\(visibleOutgoing, meta, voiceOwner\);[\s\S]*?return dispatchResult;/,
+  /dispatchResult = await bridge\.chat\.sendMessage\(visibleOutgoing, meta, voiceOwner, composerMode\);[\s\S]*?return dispatchResult;/,
   'dispatchChatMessage 必须保留 sendMessage 的三态返回协议',
 );
 // handleSend 的恢复必须保留 empty-vs-typed 区分（空输入框整体还原，非空降级为 append prefill）。
 assert.match(
   chatViewSource,
-  /if \(!accepted\) \{\s*\n\s*if \(inputTextRef\.current === ''\) setInputText\(text\);\s*\n\s*else if \(text\) bridge\.chat\.prefillComposer\(text, true\);/,
+  /if \(!accepted\) restoreRejectedText\(\);/,
   'handleSend 的 !accepted 恢复分支必须保留 empty-vs-typed 区分',
 );
+
+{
+  const start = chatViewSource.indexOf('function restoreUnsentDraft(draft)');
+  const end = chatViewSource.indexOf('async function handleSend()', start);
+  assert.ok(start >= 0 && end > start);
+  const calls = [];
+  let limitReached = false;
+  const sandbox = {
+    activeSessionId: 'destination', draftEpoch: 5, CHAT_INPUT_MAX_LENGTH: 40,
+    bridge: { chat: { takeUnsentDraft: (...args) => { calls.push(args); return 'too_long'; } } },
+    setInputLimitReached: reached => { limitReached = reached; },
+  };
+  vm.runInNewContext(`${chatViewSource.slice(start, end)}\nthis.restore = restoreUnsentDraft;`, sandbox);
+  sandbox.restore({ id: 1, text: 'recovered text' });
+  assert.equal(limitReached, true);
+  assert.equal(JSON.stringify(calls), JSON.stringify([[1, { sessionId: 'destination', draftEpoch: 5, maxLength: 40 }]]));
+}
 
 console.log('send_draft_restore_logic: all assertions passed');

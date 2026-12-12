@@ -146,6 +146,7 @@ function bootWebBridge() {
     emit(name, payload) { (listeners[name] || []).forEach(fn => fn({ event: name, payload })); },
     fireWindow(type, detail) { windowObject.dispatchEvent({ type, detail }); },
     personas: api.personas,
+    chat: api.chat,
     sessions: api.sessions,
     interaction: api.interaction,
   };
@@ -159,6 +160,75 @@ function chunkResponse(saved) {
     data_base64: encoded.toString('base64'), eof: true,
   };
 }
+
+test('web admission rejection after navigation restores only the sending session draft', async () => {
+  const rt = bootWebBridge();
+  rt.setHandler('web_access_load_session_chunk', ({ id }) => chunkResponse({
+    metadata: { id, title: id }, messages: [], artifacts: [], transcript_revision: 1,
+  }));
+  const calls = [];
+  const admission = rt.defer('admission');
+  rt.setHandler('web_access_chat', args => {
+    calls.push(args.sessionId);
+    return admission.promise;
+  });
+  assert.equal(await rt.sessions.switchToSession('source'), true);
+  rt.chat.setComposerDraft('draft already in source');
+  const send = rt.chat.sendMessage('rejected text');
+  assert.deepEqual(calls, ['source']);
+  assert.equal(await rt.sessions.switchToSession('destination'), true);
+  rt.chat.setComposerDraft('draft already in destination');
+  admission.reject(new Error('admission rejected'));
+
+  assert.equal(await send, 'restored');
+  assert.equal(rt.view().activeSessionId, 'destination');
+  assert.equal(rt.chat.getComposerDraft(), 'draft already in destination');
+  assert.equal(await rt.sessions.switchToSession('source'), true);
+  assert.equal(rt.chat.getComposerDraft(), 'draft already in source\nrejected text');
+  assert.deepEqual(calls, ['source']);
+});
+
+test('web admission rejection retains text after a deleted source receives late child recovery', async () => {
+  const rt = bootWebBridge();
+  rt.setHandler('web_access_load_session_chunk', ({ id }) => chunkResponse({
+    metadata: { id, title: id }, messages: [], artifacts: [], transcript_revision: 1,
+  }));
+  const admission = rt.defer('admission');
+  rt.setHandler('web_access_chat', ({ sessionId }) => {
+    assert.equal(sessionId, 'source');
+    return admission.promise;
+  });
+  assert.equal(await rt.sessions.switchToSession('source'), true);
+  const send = rt.chat.sendMessage('unsent source text');
+  assert.equal(await rt.sessions.switchToSession('destination'), true);
+  rt.chat.setComposerDraft('destination text');
+  assert.equal(await rt.sessions.deleteSession('source'), true);
+  rt.emit('chat:transient_error', childRecoveryPayload('source', 'stopped'));
+  admission.reject(new Error('admission rejected'));
+
+  assert.equal(await send, 'restored');
+  assert.equal(rt.chat.getComposerDraft(), 'destination text');
+  const [draft] = rt.view().unsentDrafts;
+  assert.equal(draft.text, 'unsent source text');
+  const destination = { sessionId: 'destination', draftEpoch: rt.view().draftEpoch, maxLength: 100 };
+  assert.equal(rt.chat.takeUnsentDraft(draft.id, { ...destination, sessionId: 'other' }), false);
+  assert.equal(rt.chat.takeUnsentDraft(draft.id, { ...destination, maxLength: 2 }), 'too_long');
+  assert.equal(rt.view().unsentDrafts.length, 1);
+  assert.equal(rt.chat.getComposerDraft(), 'destination text');
+  assert.equal(rt.chat.takeUnsentDraft(draft.id, destination), true);
+  assert.equal(rt.chat.takeUnsentDraft(draft.id), false);
+  assert.equal(rt.view().unsentDrafts.length, 0);
+  assert.equal(rt.chat.getComposerDraft(), 'destination text\nunsent source text');
+
+  assert.equal(rt.chat.retainUnsentDraft('second source text'), true);
+  await rt.sessions.createNewSession();
+  rt.chat.setComposerDraft('new draft text');
+  const { draftEpoch, composerDraftRevision, unsentDrafts: [next] } = rt.view();
+  assert.equal(rt.chat.takeUnsentDraft(next.id, { sessionId: null, draftEpoch, maxLength: 100 }), true);
+  assert.equal(rt.view().draftEpoch, draftEpoch, 'restoring text must keep the new draft identity');
+  assert.equal(rt.view().composerDraftRevision, composerDraftRevision + 1);
+  assert.equal(rt.chat.getComposerDraft(), 'new draft text\nsecond source text');
+});
 
 function childRecoveryPayload(sessionId, state = 'waiting') {
   return {

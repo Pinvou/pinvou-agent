@@ -2412,6 +2412,8 @@ jobs:
             'platform::paths::tests::managed_python_' \
             'cross_process_lock' \
             'features::assistant::engine::forwarder::native_tests::native_forwarder_persists_only_current_recovery_and_settles_terminal_once' \
+            'app::commands::chat::mode_admission_native_tests::native_mode_refusal_releases_the_chat_reservation' \
+            'app::commands::chat::mode_admission_native_tests::native_verified_mode_survives_knowledge_refresh' \
             'features::assistant::engine_pool::marketplace_uninstall::tests::upload_uninstall_' \
             'features::marketplace::file_lock::tests::upload_uninstall_' \
             'app::commands::marketplace::uninstall_native_tests::upload_uninstall_native_command_uses_the_real_pool_and_preserves_retry_and_next_use' \
