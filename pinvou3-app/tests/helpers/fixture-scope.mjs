@@ -50,11 +50,15 @@ export class FixtureScope {
     // server, a wedged child) keeps the event loop busy - exactly the failure
     // shape that turns one red test into a silent, unattributable runner hang.
     // This backstop is armed unref'd at registration time and only fires when
-    // the process is STILL alive with the scope never closed: a clean run
-    // drains, hits beforeExit, and exits long before it; a hung run degrades
-    // to a loud forced exit carrying the resource receipts instead.
+    // the process is STILL alive with the scope never closed and never
+    // closing: a clean run drains, hits beforeExit, and exits long before it;
+    // a hung run degrades to a loud forced exit carrying the resource
+    // receipts instead. close() is idempotent and never clears the registry,
+    // so #closing is the only live signal that a finished scope must stay
+    // exempt - without it a healthy file running long past its closes would
+    // be force-exited mid-run with a misleading receipt dump.
     this.#backstop ||= setTimeout(() => {
-      if (stopping || !this.#resources.length) return;
+      if (stopping || this.#closing || !this.#resources.length) return;
       console.error('fixture registration backstop exceeded: the process is still alive with the scope never closed (a leaked ref\'d handle keeps the event loop busy so beforeExit cannot fire); resource receipts retained:');
       for (const resource of this.#resources) console.error(`  - ${resource.kind} ${resource.id}`);
       console.error('the leaking resource may also sit outside this scope; force-exiting with the reported verdict intact');

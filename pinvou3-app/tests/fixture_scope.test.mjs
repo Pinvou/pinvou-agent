@@ -322,3 +322,22 @@ test('the registration backstop force-exits a process whose loop never drains', 
   assert.match(result.stderr, /fixture registration backstop exceeded/u);
   assert.match(result.stderr, /never-closed/u);
 });
+
+test('a cleanly-closed scope never trips the registration backstop', () => {
+  // close() never clears the registry, so a finished scope is only exempt
+  // while the closing flag survives. The child closes cleanly and then keeps
+  // the loop alive past the accelerated backstop with a ref'd timer: without
+  // the closing-aware guard the backstop force-exits this healthy process.
+  const source = [
+    "const realTimer = globalThis.setTimeout;",
+    "globalThis.setTimeout = (fn, ms, ...args) => realTimer(fn, ms === 600_000 ? 50 : ms, ...args);",
+    `const { fixtureScope } = await import(${JSON.stringify(scopeModule)});`,
+    "fixtureScope.register({ kind: 'probe', id: 'closed-clean', close() {}, verify: () => true });",
+    "await fixtureScope.close();",
+    "await new Promise((resolve) => setTimeout(resolve, 150));",
+  ].join('\n');
+  const result = spawnSync(process.execPath, ['--input-type=module', '--eval', source], { encoding: 'utf8', timeout: 20_000 });
+  assert.equal(result.error, undefined, 'a cleanly-closed scope must not trip the registration backstop');
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.doesNotMatch(result.stderr, /fixture registration backstop exceeded/u);
+});
