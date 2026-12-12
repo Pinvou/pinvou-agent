@@ -1507,10 +1507,6 @@ test("clamps a sub-floor heartbeat to the five second floor", async (t) => {
           // accepted the registration (its auth timer is cleared there);
           // a rejected registration fails the attempt through the same
           // close/error path instead of hanging on the idle budget.
-          // Register first, then arm the watchdog only once the relay has
-          // accepted the registration (its auth timer is cleared there);
-          // a rejected registration fails the attempt through the same
-          // close/error path instead of hanging on the idle budget.
           const registered = nextMessage(ws, "desktop_endpoint_registered", 5000);
           registered.then(armIdle, (error) => {
             cleanup();
