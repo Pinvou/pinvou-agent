@@ -724,11 +724,10 @@ function hasStoredCredential(record) {
       async function handleTest() {
         if (!bridge.available) return;
         setTesting(true); setTestResult(null);
+        const enteredAuthKey = keyAction === 'replace' || (isLocalPreset && localKeyEnabled) ? apiKey.trim() : '';
         // 测试连接要与保存后的鉴权形态一致：免鉴权声明生效时不携带已输入
         // 的 key（开关开着时 key 行隐藏，但已输入的 key 仍残留 state）。
-        const testKey = !isLocalPreset && !isCodingPlan && noAuth
-          ? ''
-          : keyAction === 'replace' || (isLocalPreset && localKeyEnabled) ? apiKey.trim() : '';
+        const testKey = !isLocalPreset && !isCodingPlan && noAuth ? '' : enteredAuthKey;
         // resolve 时刻守卫(复审 M5):点击瞬间快照 base URL,resolve 时发现
         // 表单已改走就整份丢弃——结果(含失败结果)属于旧端点,静默丢弃,
         // 不打扰用户。
@@ -760,7 +759,8 @@ function hasStoredCredential(record) {
         if (!bridge.available || typeof bridge.models.probeEndpointModels !== 'function' || fetchingModels) return;
         const probedBaseUrl = baseUrl.trim();
         if (!probedBaseUrl) return;
-        const probedAuth = !isLocalPreset && !isCodingPlan && noAuth ? '' : keyAction === 'replace' || (isLocalPreset && localKeyEnabled) ? apiKey.trim() : '';
+        const enteredAuthKey = keyAction === 'replace' || (isLocalPreset && localKeyEnabled) ? apiKey.trim() : '';
+        const probedAuth = !isLocalPreset && !isCodingPlan && noAuth ? '' : enteredAuthKey;
         const probedPreset = preset;
         // 探测序号递增:picker 以此为 key 重挂,新列表的 filter/滚动干净复位。
         setEndpointFetchSeq(seq => seq + 1);
@@ -949,10 +949,9 @@ function hasStoredCredential(record) {
       async function handleImageCapabilityTest() {
         if (!bridge.available || !bridge.models.testImageInputCapability) return;
         setImageTesting(true); setImageTestResult(null);
+        const enteredAuthKey = keyAction === 'replace' || (isLocalPreset && localKeyEnabled) ? apiKey.trim() : '';
         // 与 handleTest 同口径：免鉴权声明生效时不携带残留的已输入 key。
-        const testKey = !isLocalPreset && !isCodingPlan && noAuth
-          ? ''
-          : keyAction === 'replace' || (isLocalPreset && localKeyEnabled) ? apiKey.trim() : '';
+        const testKey = !isLocalPreset && !isCodingPlan && noAuth ? '' : enteredAuthKey;
         try {
           // 与 handleTest 同口径：noAuth 随请求下发，后端据此跳过已保存凭据回退。
           const result = await bridge.models.testImageInputCapability(model.trim(), baseUrl.trim(), testKey, initial.__new ? null : initial.id, !isLocalPreset && !isCodingPlan && noAuth);
@@ -963,12 +962,13 @@ function hasStoredCredential(record) {
         finally { setImageTesting(false); }
       }
       const isLocalPreset = preset === 'local_vllm';
+      const enteredAuthKey = keyAction === 'replace' || (isLocalPreset && localKeyEnabled) ? apiKey.trim() : '';
       // 端点探测的有效鉴权载荷同款镜像(review P2 2026-11-17):探测在飞时换 key
       // 或切免鉴权姿态,旧账号的列表不得在新凭证下打开——凭据维度并入失效键。
       // (镜像必须位于 isLocalPreset/isCodingPlan 声明之后:render 路径在此处
       // 直读它们,声明前直读是 TDZ 崩溃——noInvalidUseBeforeDeclaration。)
       const probeAuthRef = useRef('');
-      probeAuthRef.current = !isLocalPreset && !isCodingPlan && noAuth ? '' : keyAction === 'replace' || (isLocalPreset && localKeyEnabled) ? apiKey.trim() : ''; // eslint-disable-line react-hooks/refs -- synchronously mirror the effective auth payload
+      probeAuthRef.current = !isLocalPreset && !isCodingPlan && noAuth ? '' : enteredAuthKey; // eslint-disable-line react-hooks/refs -- synchronously mirror the effective auth payload
       // 协议 preset 同款镜像:同 URL 同凭证但 preset 切换,列表语义同样属于旧协议。
       const probePresetRef = useRef(preset);
       probePresetRef.current = preset; // eslint-disable-line react-hooks/refs -- synchronously mirror the live protocol preset
@@ -995,7 +995,7 @@ function hasStoredCredential(record) {
       const showDisplayNameField = isLocalPreset && !initial.__new;
       const showAliasField = !isLocalPreset;
       const showConfigFields = showAliasField || showDisplayNameField || showModelIdField || showBaseUrlField || showCustomCloudKeyField || showNoAuthToggle;
-      const selectedProvider = isLocalPreset ? presetProviderLabel(preset, t) : (activeProvider ? (activeProvider.configTitle || activeProvider.title) : presetProviderLabel(preset, t));
+      const selectedProvider = isLocalPreset || !activeProvider ? presetProviderLabel(preset, t) : activeProvider.configTitle || activeProvider.title;
       const selectedModelLabel = model || settingsCopy.customModel;
       const modalTitle = initial.__new
         ? (isCodingPlan ? settingsCopy.addProvider(selectedProvider) : t.modelFormAddTitle)
@@ -1115,7 +1115,7 @@ function hasStoredCredential(record) {
         }
       }
       function makeModelId() {
-      // eslint-disable-next-line react-hooks/purity, sonarjs/pseudo-random -- id generation via Date.now/Math.random is existing behavior, runs only once at creation
+      // eslint-disable-next-line react-hooks/purity -- id generation via Date.now/Math.random is existing behavior, runs only once at creation
         return 'm_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
       }
       function localCandidateRows(result) {
@@ -2215,15 +2215,14 @@ function hasStoredCredential(record) {
       // lines REPLACE it. With the pref OFF the "Off —" copy is true and
       // stays, with the fact line appended.
       const replaceDisabledLine = virtualState === 'disabled' && physicalLive && promiseIsolated;
-      const virtualHint = virtualState === 'ready'
-        ? t.uiComputerUse.virtualStateReady
-        : virtualState === 'active'
-          ? t.uiComputerUse.virtualStateActive
-          : replaceDisabledLine
-            ? null
-            : virtualState === 'disabled'
-              ? t.uiComputerUse.virtualStateDisabled
-              : null;
+      let virtualHint = null;
+      if (virtualState === 'ready') {
+        virtualHint = t.uiComputerUse.virtualStateReady;
+      } else if (virtualState === 'active') {
+        virtualHint = t.uiComputerUse.virtualStateActive;
+      } else if (!replaceDisabledLine && virtualState === 'disabled') {
+        virtualHint = t.uiComputerUse.virtualStateDisabled;
+      }
       const virtualUnavailable = virtualState === 'unavailable';
       // The FACT is true whenever a physical session is live — INCLUDING
       // the replace-disabled leg: there the "Off —" copy is replaced, but

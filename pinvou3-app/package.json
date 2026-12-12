@@ -3,6 +3,9 @@
   "version": "1.0.4",
   "description": "品悟智能助手桌面应用",
   "private": true,
+  "engines": {
+    "node": "^22.22.2 || >=24.15.0"
+  },
   "scripts": {
     "tauri": "node scripts/tauri/build.js",
     "dev": "node scripts/tauri/build.js dev",
@@ -156,7 +159,7 @@
     "@eslint/js": "^10.0.1",
     "@mixmark-io/domino": "^2.2.0",
     "@tauri-apps/cli": "^2.12.6",
-    "@types/react": "^19.3.0",
+    "@types/react": "^19.3.3",
     "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "^6.1.2",
     "acorn": "^8.19.0",
@@ -164,12 +167,12 @@
     "eslint": "^10.15.0",
     "eslint-plugin-compat": "^7.0.2",
     "eslint-plugin-import-x": "^4.18.1",
-    "eslint-plugin-jsdoc": "65.3.2",
+    "eslint-plugin-jsdoc": "65.7.5",
     "eslint-plugin-n": "^18.5.0",
     "eslint-plugin-react": "^7.37.5",
     "eslint-plugin-react-hooks": "^7.1.1",
     "eslint-plugin-sonarjs": "^4.2.3",
-    "eslint-plugin-unicorn": "^79.0.0",
+    "eslint-plugin-unicorn": "^80.0.0",
     "globals": "^17.13.0",
     "jscpd": "^5.4.2",
     "knip": "^6.42.1",
@@ -177,7 +180,7 @@
     "madge": "^8.0.0",
     "oxlint": "^1.89.0",
     "postcss": "^8.5.31",
-    "puppeteer-core": "^25.16.0",
+    "puppeteer-core": "^26.1.0",
     "tailwindcss": "^3.4.19",
     "typescript": "^5.9.3",
     "vite": "^8.3.5"

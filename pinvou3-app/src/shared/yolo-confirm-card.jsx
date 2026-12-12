@@ -11,6 +11,18 @@ import { createPortal } from 'react-dom';
 import { cardBtnCls } from './card-buttons.mjs';
 
 // copy = { title, body, hint, ok, cancel } (the i18n keys differ per side; the caller maps them).
+/**
+ * Yolo-mode confirmation dialog shared by the ACP/codex sides.
+ * @param {object} props Component props.
+ * @param {'dark'|'light'} props.theme Color scheme; `dark` selects the dark surfaces.
+ * @param {{ title: string, body: string, hint?: string, ok: string, cancel: string }} props.copy
+ *   Pre-resolved copy; the i18n keys differ per side and the caller maps them.
+ * @param {string|null} props.error Diagnostic line rendered under the body; null hides it.
+ * @param {boolean} props.busy Disables the confirm button, the cancel button, the
+ *   backdrop-dismiss overlay and the Escape shortcut while true.
+ * @param {() => void} props.onConfirm Called when the confirm button is activated.
+ * @param {() => void} props.onCancel Called on cancel or on Escape (when not busy).
+ */
 export function YoloConfirmCard({ theme, copy, error, busy, onConfirm, onCancel }) {
   const isDark = theme === 'dark';
   const dialogRef = useRef(/** @type {HTMLDivElement|null} */(null));
@@ -35,7 +47,7 @@ export function YoloConfirmCard({ theme, copy, error, busy, onConfirm, onCancel 
   // controls. Re-registering the listener is harmless and has no focus side
   // effects.
   useEffect(() => {
-    const onKey = (e) => {
+    const onKey = (/** @type {KeyboardEvent} */ e) => {
       if (e.key === 'Escape' && !busy) {
         e.preventDefault();
         onCancel();

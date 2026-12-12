@@ -1718,7 +1718,7 @@ const ToolWelcomeCard = ({ toolId, t, onSend }) => {
         const element = payload && payload.element;
         const changes = Array.isArray(payload && payload.changes) ? payload.changes : [];
         if (!element || !changes.length) return;
-        // eslint-disable-next-line sonarjs/pseudo-random -- Math.random only generates local design-edit group ids; no security or fairness use
+        // Math.random only generates local design-edit group ids; no security or fairness use
         const groupId = `design-group-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
         const groupLabel = payload.groupLabel || chatViewCopy.designEditGroup;
         changes.forEach((item) => {

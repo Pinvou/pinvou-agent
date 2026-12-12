@@ -10,11 +10,15 @@ edition = "2024"
 # MSRV: rust-version is the lower bound "the minimum rustc that can compile
 # this crate"; the actual toolchain is pinned to an exact version by
 # rust-toolchain.toml (reproducible). The two are complementary.
-# 1.90 is the floor required by the Tauri 2.12 line (tauri 2.12 / tauri-build
-# 2.7 and the 2.12-era plugins declare rust-version 1.90; wry 0.57 itself
-# declares 1.85, so tauri sets the floor);
+# 1.94 is the effective floor of the Tauri 2.13 line: tauri 2.13 /
+# tauri-build 2.8 / wry 0.58 declare 1.92, but the line's tauri-plugin-dialog
+# 2.9 (+ its companion tauri-plugin-fs 2.8) declare 1.94, and dialog <= 2.8.4
+# cannot ride the 2.13 stack at all — its rfd 0.17 requires gtk-sys 0.18,
+# which links-conflicts with the gtk 0.19 stack's gtk-sys 0.19 on
+# links = "gtk-3" (verified: `cargo update tauri-plugin-dialog --precise
+# 2.8.4` fails to resolve next to tauri 2.13);
 # above the 1.85 floor of edition 2024.
-rust-version = "1.90"
+rust-version = "1.94"
 # The main binary is the Tauri app (src/main.rs); src/bin/dump_system_prompt.rs
 # is a dev tool. This key makes `cargo run` (without --bin) default to the
 # main app instead of erroring out due to multiple bins. Must live directly in
@@ -51,8 +55,7 @@ dev-tools = []
 benchmark-hooks = ["dep:agent-backend-api", "deepseek-tui/benchmark-eval-controls"]
 
 [build-dependencies]
-tauri-build = { version = "2.7", features = [] }
-cc = "1"
+tauri-build = { version = "2.8", features = [] }
 
 [dev-dependencies]
 # test-util is unified onto the normal tokio build for test targets only:
@@ -70,7 +73,10 @@ serde = { version = "1.0", features = ["derive"] }
 semver = "1"
 toml = "1"
 log = "0.4"
-tauri = { version = "2.12", features = ["unstable"] }
+# Tauri 3 hold (2026-12 sweep): the 3.x line is alpha-only with no OS-floor
+# commitments; macOS 11 / glibc 2.35 remain the shipped floors — revisit after
+# a stable 3.x declares them.
+tauri = { version = "2.13", features = ["unstable"] }
 tauri-plugin-log = "2"
 tauri-plugin-dialog = "2"
 tauri-plugin-single-instance = "2.4.2"
@@ -136,13 +142,16 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls", "j
 wait-timeout = "0.2"
 
 # ACP resource ledger: aggregate RSS + process-tree ownership on Linux/macOS/Windows.
-# Pin 0.36.x for the project's MSRV line; newer sysinfo majors require a newer
-# rustc. Disable disk/network/user/component probes because the ledger only
-# samples processes.
-sysinfo = { version = "=0.36.1", default-features = false, features = ["system"] }
+# 0.39+/0.40 need rustc 1.95 > the project's 1.94 MSRV floor, so 0.38.x is the
+# ceiling the resolver can reach anyway. Disable disk/network/user/component
+# probes because the ledger only samples processes.
+sysinfo = { version = "0.38", default-features = false, features = ["system"] }
 
 # rustls 直依赖:仅为在启动时调 aws_lc_rs::default_provider().install_default()
 # 选定进程级 CryptoProvider(见上方 panic 根因)。只声明 aws-lc-rs;ring 由传递依赖启用。
+# 锁 hold 0.23.46:0.23.48 把 ring 的 default_provider 标记为 deprecated("no support
+# for post-quantum algorithms"),而 CodeWhale 子模块 codewhale-release 直接调用该函数
+# 且 deny warnings——在该子模块迁移前,cargo update 到 0.23.48 会挂掉整个 workspace 构建。
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs"] }
 
 # Updater 用：sha256 校验；产物卡封面读 .pptx 里的 thumbnail。
@@ -180,11 +189,12 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "serd
 
 # File watcher：监听 ~/.pinvou3/sessions/*/workspace/ 新文件产出，
 # 自动入 session.artifacts (覆盖 write_file 之外的工具如 exec_shell pandoc 产出的 docx)
-# 8.x：把 mio 收敛到 1.x、连带消除 windows-sys 0.48.0，并修 Windows
-# FILE_NOTIFY_INFORMATION 未对齐 UB。
-# 项目仅用稳定高层 API（recommended_watcher / Watcher::watch / EventKind / RecursiveMode），
-# 6→8 公开签名零变化，watcher.rs / file_watcher.rs 源码无需改动。
-notify = "8"
+# 项目仅用稳定高层 API（recommended_watcher / RecommendedWatcher::new /
+# Watcher::watch / EventKind / RecursiveMode），6→8→9 公开签名零变化
+# （8.x 收敛 mio 到 1.x 并修 Windows FILE_NOTIFY_INFORMATION 未对齐 UB，9.x
+# 继续收敛 mio/Windows 修复），watcher.rs / file_watcher.rs / knowledge/watcher.rs
+# 源码无需改动。
+notify = "9"
 
 # 本地知识底座 L0：全系统元数据索引 + 秒搜 + 去重
 # rusqlite bundled —— 自带 SQLite + FTS5（名/路径秒搜），不依赖系统 libsqlite，
@@ -202,8 +212,11 @@ walkdir = "2"
 # 把图中 range requirement 边（errno/tempfile/cssparser-macros 等对 windows-sys/
 # getrandom/syn 的 ">=x,<y" 需求）重 pick 到较旧版本——21 个条目共 22 条边随本
 # bump 移动,系 cargo 1.99 的规范输出（byte-reproducible）,非人工改动,勿手工回改。
+# 0.40：ODS 错误单元格（如 #N/#REF!）从字符串改为 Data::Error 变体承载；本仓
+# 消费方（ingest_office.rs）只用 DataType::is_empty() + Display（不 match Data::）,
+# Error 单元格 is_empty()==false 且 Display 原样输出错误串,行为等价,无需补臂。
 # 残留的 quick-xml 0.41 仅来自 wayland-scanner/xcb 的 Linux 构建链（`cargo tree -i quick-xml`）。
-calamine = "0.39"
+calamine = "0.40"
 # XLSX structure preservation: inspect OOXML cell styles, formulas, and merged
 # ranges that calamine's value-only Range intentionally does not expose.
 quick-xml = "0.42"
@@ -214,21 +227,26 @@ encoding_rs = "0.8"
 # CLI 连接器(飞书/企微)扫码授权:把授权 URL 渲染成二维码(SVG data URL,前端 <img> 直显)。
 # 纯 Rust,不依赖各 CLI 自带的 qrcode 子命令(wecom-cli 就没有)。关默认的 image 渲染器
 # (省掉 image crate 依赖),只用 svg 渲染器。
+# 0.14 held: codewhale-tui in the submodule still requires 0.14, so taking
+# 0.15 here would carry a second copy of the crate in every lock. The svg
+# renderer surface used for the connector auth QR is unchanged between them.
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 # 0.30:Message::Text 的 String→Utf8Bytes、Ping/Pong 的 Vec→Bytes,relay_client.rs 已适配。
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
 futures-util = "0.3"
 rand = "0.10"
-# Keep 0.22: age, codewhale-tui, reqwest 0.12, ureq 2.12, termwiz,
-# pinvou-knowledge and this crate itself still require 0.22 (hf-hub and
-# ort-sys have no direct base64 dependency — theirs arrives transitively
-# via reqwest and ureq; verify against Cargo.lock before listing a
-# holdout here). rmcp 3 declares
+# Keep 0.22: the real 0.22 requirer chain is codewhale-tui, oauth2 (via
+# codewhale-tui and rmcp 3.13's auth+client), pinvou-knowledge,
+# pinvou3-tauri (this crate), reqwest 0.12.28 (via hf-hub 0.4.3), ureq
+# 2.12.1 (hf-hub runtime + ort-sys build) and termwiz — age 0.13 already
+# requires ^0.23 (hf-hub and ort-sys have no direct base64 dependency —
+# theirs arrives transitively via reqwest and ureq; verify against
+# Cargo.lock before listing a holdout here). rmcp 3 declares
 # base64 0.23 as an optional dependency enabled only by its
-# default/request-state/client-side-sse/auth-enterprise-managed/
+# default/request-state/client-side-sse/skills-fs/auth-enterprise-managed/
 # server-side-http features; this graph enables just auth + client
-# (default-features = false), so rmcp adds no base64 requirement
-# here. A solo 0.23 bump would leave those holdouts on a separate
+# (default-features = false), so rmcp adds no 0.23 requirement
+# here either. A solo 0.23 bump would leave those holdouts on a separate
 # 0.22 copy. Revisit once upstreams align.
 base64 = "0.22"
 tempfile = "3"
@@ -237,7 +255,8 @@ tempfile = "3"
 age = { version = "0.13", default-features = false, features = ["legacy"] }
 
 # Computer Use capability foundation (features/computer_use): screen capture via
-# xcap (0.9.8, reusing its re-exported image 0.25 for PNG encoding/scaling, no direct
+# xcap (req 0.9.8, lock resolves 0.9.11; reusing its re-exported image 0.25 for PNG
+# encoding/scaling, no direct
 # image dependency anymore), input injection via enigo 0.6 (Result-only,
 # Windows/macOS/X11). Both APIs are fully synchronous with unsafe FFI inside; always
 # construct/use/drop them on computer_use's dedicated worker thread.
@@ -257,7 +276,7 @@ enigo = "0.6"
 # 期望的 objc2 family major 一致即可。具体 patch 由 Cargo.lock 在 lockfile 阶段
 # 固定(当前 0.6.4 / 0.3.2)。如未来需要绝对复现同一 ABI,改为精确锁 `=0.6.4`。
 [target.'cfg(target_os = "macos")'.dependencies]
-tauri = { version = "2.12", features = ["macos-private-api"] }
+tauri = { version = "2.13", features = ["macos-private-api"] }
 objc2 = "0.6"
 objc2-app-kit = "0.3"
 objc2-foundation = "0.3"
@@ -317,15 +336,16 @@ objc2-screen-capture-kit = { version = "0.3", default-features = false, features
 ] }
 
 [target.'cfg(windows)'.dependencies]
-tauri = { version = "2.12", features = ["tray-icon"] }
+tauri = { version = "2.13", features = ["tray-icon"] }
 # Keep this aligned with Tauri's resolved tray-icon/muda versions: Tauri
 # forwards their native events. Direct access supplies the public GUID API
 # needed to query registration without losing Shell's S_FALSE success.
-tray-icon = { version = "=0.25.1", default-features = false }
+tray-icon = { version = "0.27", default-features = false }
 # Win32_Graphics_Gdi: the in-repo monitor capture (computer_use) BitBlts the
-# desktop DC directly — xcap 0.9.8's capture_monitor leaks one GDI bitmap per
+# desktop DC directly — xcap 0.9.8's capture_monitor leaked one GDI bitmap per
 # call (DeleteObject runs while the bitmap is still selected into the memory
-# DC) and its selection is never restored.
+# DC) and its selection is never restored; the direct GDI path predates the
+# locked 0.9.11 and has not been re-evaluated against it.
 windows-sys = { version = "0.61", features = ["Wdk_Storage_FileSystem", "Win32_Foundation", "Win32_Globalization", "Win32_Graphics_Gdi", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Performance", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 webview2-com = "0.39"
 # Native Outlook .msg parsing (ingest_email.rs; same gating the retired
@@ -336,9 +356,10 @@ msg_parser = "0.3.0"
 # windows-core——不必拉入完整 windows crate。windows-core 已由 webview2-com 传递引入,
 # 此处显式声明只为把 app 直接依赖收敛到更轻的 windows-core(windows::core::* 即其 re-export)。
 # 0.62 与 codewhale-tui 的 windows 0.62.2、uiautomation 0.25 及 webview2-com 0.39
-# 收敛 app 直接依赖为单一版本；enigo 0.6.1（0.6 线暂无更新）在 Windows target 仍拉
-# windows 0.61.3/windows-core 0.61.2，该副本保留到 enigo 发版；不跳 0.100——那会新增
-# 第三份拷贝。
+# 收敛 app 直接依赖为单一版本；windows 0.61 系在 Windows target 的唯一来源是
+# enigo 0.6.1（0.6 线暂无更新；sysinfo 0.38 实际要求 windows 0.62，与本直接依赖
+# 同线收敛，并非第二份 0.61 来源——2026-12-11 评审订正），该拷贝保留到 enigo 发版；
+# 不跳 0.100——那会新增第三份拷贝。
 windows-core = "0.62"
 # Computer Use accessibility tree (features/computer_use): Windows UI Automation.
 uiautomation = "0.25"
@@ -377,7 +398,7 @@ windows = { version = "0.62", features = [
 libc = "0.2"
 
 # Linux webview(webkit2gtk)默认拒绝 getUserMedia → 语音输入点麦克风被拒。
-# 连 permission-request 信号放行 UserMedia(麦克风)请求。版本对齐 wry 0.57 用的 2.0.x。
+# 连 permission-request 信号放行 UserMedia(麦克风)请求。版本对齐 wry 的 Linux 栈。
 [target.'cfg(target_os = "linux")'.dependencies]
 # Wayland same-session screen capture (features/computer_use/platform/wayland_capture, a
 # Linux-only module): the ScreenCast stream of the portal RemoteDesktop session takes frames
@@ -391,8 +412,8 @@ pipewire = "0.10"
 
 # Tauri 的 show/set_focus 是两条独立主循环消息；隐藏启动窗口在 release 下可能
 # 尚未完成 map 就执行 present。直接在 GTK 主线程原子 show/deiconify/present。
-gtk = "0.18"
-webkit2gtk = "2.0"
+gtk = "0.19"
+webkit2gtk = "3"
 # 输入框粘贴图片兜底(platform/os/linux/linux_clipboard.rs):WebKitGTK 的 paste
 # 事件不携带图像数据,经 GTK 剪贴板读图(gtk::gdk::SELECTION_CLIPBOARD)并编码
 # PNG;gdk 经 gtk 的 re-export 访问,不引入直接依赖(避免双 Cargo.lock 同步)。
@@ -406,21 +427,22 @@ x11 = { version = "2.21", features = ["xlib"] }
 # BrowserCore reads JSON results from WebKitGTK's evaluate_javascript callback.
 # This is already a transitive WebKit dependency; declaring it directly keeps
 # the platform driver on the public typed API instead of reaching into FFI.
-javascriptcore = { package = "javascriptcore-rs", version = "1.1" }
+javascriptcore = { package = "javascriptcore-rs", version = "2" }
 # Computer Use accessibility tree (features/computer_use): Linux AT-SPI (D-Bus).
 atspi = "0.30"
 # Computer Use Wayland input injection (features/computer_use): xdg-desktop-portal
 # RemoteDesktop (D-Bus). The feature set matches atspi, sharing the same zbus compilation.
 # Held on 5.x even though zbus 6.0.0 (2026-10, MSRV 1.89) exists: atspi 0.30 pins
-# zbus ^5.5 and secret-service keeps the 4.4 copy in the lock, so a direct 6 would
-# be a third zbus major; the 5.x companion crates (zbus_names/zvariant) now carry
+# zbus ^5.5, so a bump moves atspi with it. The 6.x major already exists in this
+# graph as a target-gated second copy (xcap 0.9.11's ashpd 0.14 and notify-rust
+# 4.19 both require it); the 5.x companion crates (zbus_names/zvariant) now carry
 # unmaintained advisories, suppressed by unmaintained="workspace" in deny.toml.
 # Move together with atspi.
 zbus = { version = "5.5", default-features = false, features = ["async-io"] }
 # Tauri's unstable Wry plugin API lets the browser feature pre-register its
 # dedicated WebKit context with automation enabled. Keep this exact version
 # aligned with Tauri's resolved runtime so the unstable runtime API cannot drift.
-tauri-runtime-wry = "=2.12.5"
+tauri-runtime-wry = "=2.13.0"
 # Computer Use virtual display (features/computer_use/platform/linux_virtual):
 # pure-Rust X11 connection for Xvfb readiness polling and full-screen GetImage
 # capture. default-features = false keeps the pure-Rust RustConnection path —

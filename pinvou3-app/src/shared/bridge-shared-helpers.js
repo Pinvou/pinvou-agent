@@ -4542,7 +4542,7 @@
     const raw = await invoke(wantsSkipped ? "list_deliverable_index_v2" : "list_deliverable_index");
     const legacyArray = Array.isArray(raw);
     const disk = legacyArray ? raw : (raw && Array.isArray(raw.rows) ? raw.rows : []);
-    const skipped = legacyArray ? [] : (raw && Array.isArray(raw.skipped) ? raw.skipped : []);
+    const skipped = legacyArray || !(raw && Array.isArray(raw.skipped)) ? [] : raw.skipped;
     const byPath = {};
     disk.forEach(function (x) { if (x && x.path) byPath[x.path] = x; });
     const mem = currentMemoryArtifacts().filter(function (x) { return x.path && !byPath[x.path]; });

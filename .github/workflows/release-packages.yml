@@ -81,7 +81,7 @@ jobs:
       - name: Node.js
         uses: actions/setup-node@v7
         with:
-          node-version: '24'
+          node-version: '26'
 
       - name: 版本同步脚本测试
         run: node --test scripts/tests/sync-version.test.mjs
@@ -110,6 +110,13 @@ jobs:
     # 在更新的 Ubuntu runner(当前 latest 指向 24.04/glibc 2.39)上构建会引入
     # 22.04 没有的 GLIBC_2.3x+ 符号引用,导致 22.04 用户启动即崩。runner 必须钉在
     # ubuntu-22.04,升级前先确认新基线决策(配套 glibc 下限守护步骤见构建尾部)。
+    # KEEP 22.04 (do not bump this job to a newer runner image): this job
+    # builds the distributable deb, whose glibc floor equals the build
+    # runner's glibc. The README declares Linux release artifacts support
+    # Ubuntu 22.04+ (glibc 2.35); building on a newer image (24.04 ships
+    # glibc 2.39) would silently raise the floor and break the minimum-system
+    # claim. Enforced by the glibc floor guard step below and
+    # scripts/tests/test_release_linux_floor_policy.py.
     runs-on: ubuntu-22.04
     timeout-minutes: 90
     env:
@@ -224,7 +231,7 @@ jobs:
       - name: Node.js
         uses: actions/setup-node@v7
         with:
-          node-version: '24'
+          node-version: '26'
           # No npm cache. setup-node cannot be told not to save, so keeping
           # cache: 'npm' re-mints a main-scope single-lockfile entry
           # whenever the previous one is gone — evicted, or displaced by a
@@ -296,6 +303,9 @@ jobs:
     if: needs.check-version-bump.outputs.build_required == 'true'
     # 与 build-linux-x64 同理:Linux 发布基线是 Ubuntu 22.04 (glibc 2.35),
     # runner 钉在 ubuntu-22.04-arm,升级前先确认新基线决策。
+    # KEEP 22.04-arm (do not bump this job to a newer runner image): same
+    # reason as build-linux-x64 — the distributable deb links the build
+    # runner's glibc and the README floor is Ubuntu 22.04+ (glibc 2.35).
     runs-on: ubuntu-22.04-arm
     # 2026-10 实测:近 19 次完全成功的 release 构建 37m12s–46m22s
     # (历史观测峰值 48m14s 出自一次被取消 run 中的 arm64 job),
@@ -388,7 +398,7 @@ jobs:
       - name: Node.js
         uses: actions/setup-node@v7
         with:
-          node-version: '24'
+          node-version: '26'
           # No npm cache — same policy and rationale as the first
           # setup-node above (dropping it stops the per-release main-scope
           # re-mint; the lost warmth is seconds of npm ci), pinned by
@@ -461,6 +471,15 @@ jobs:
     # 实测上界(46m22s)的 ~1.2x——"交叉构建显著慢于原生"的旧假设偏悲观。
     # timeout 仍按 arm64 上限的 ~1.5x 放大(120 → 180,policy test 按联动
     # 公式钉住),对实测 ~3.3x 余量;样本尚少(n=1),先保持策略比率。
+    # KEEP 22.04 (do not bump this job to a newer runner image): it builds
+    # the distributable loong64 deb. The artifact's glibc floor comes from
+    # the sha256-pinned cross toolchain + deepin glibc-2.38 sysroot, not from
+    # the host runner's glibc, so it is not floor-coupled the way x64/arm64
+    # are; it stays on 22.04 conservatively because the host-side setup pins
+    # apt.llvm.org's jammy suite (llvm-toolchain-jammy-18 / libclang-18-dev),
+    # the shared cache keys carry the jammy name, and
+    # scripts/tests/test_release_loongarch64_policy.py pins this runner.
+    # Any image move must re-verify those three together.
     runs-on: ubuntu-22.04
     timeout-minutes: 180
     env:
@@ -586,7 +605,7 @@ jobs:
       - name: Node.js
         uses: actions/setup-node@v7
         with:
-          node-version: '24'
+          node-version: '26'
           # No npm cache — same policy and rationale as the first
           # setup-node above (dropping it stops the per-release main-scope
           # re-mint; the lost warmth is seconds of npm ci), pinned by
@@ -737,7 +756,7 @@ jobs:
       - name: Node.js
         uses: actions/setup-node@v7
         with:
-          node-version: '24'
+          node-version: '26'
           # No npm cache — same policy and rationale as the first
           # setup-node above (dropping it stops the per-release main-scope
           # re-mint; the lost warmth is seconds of npm ci), pinned by
@@ -868,7 +887,7 @@ jobs:
       - name: Node.js
         uses: actions/setup-node@v7
         with:
-          node-version: '24'
+          node-version: '26'
           # No npm cache — same policy and rationale as the first
           # setup-node above (dropping it stops the per-release main-scope
           # re-mint; the lost warmth is seconds of npm ci), pinned by

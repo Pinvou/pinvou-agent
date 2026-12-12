@@ -4791,7 +4791,7 @@ fn prune_sweeps_stale_atomic_write_temps() {
     // just-now mtime from the write above.
     let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
     // Method form only: the std::fs::set_times free function is stable
-    // since Rust 1.99, past this workspace's MSRV (1.90).
+    // since Rust 1.99, past this workspace's MSRV (1.94).
     std::fs::File::options()
         .write(true)
         .open(&stale)

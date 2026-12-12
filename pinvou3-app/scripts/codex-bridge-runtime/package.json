@@ -2,8 +2,11 @@
   "name": "pinvou3-acp-bridge-runtime",
   "version": "1.0.0",
   "private": true,
+  "engines": {
+    "node": ">=22"
+  },
   "dependencies": {
-    "@agentclientprotocol/claude-agent-acp": "0.95.0",
-    "@agentclientprotocol/codex-acp": "2.2.2"
+    "@agentclientprotocol/claude-agent-acp": "0.116.0",
+    "@agentclientprotocol/codex-acp": "2.13.0"
   }
 }

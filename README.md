@@ -123,7 +123,10 @@ Endpoints, model names, and API keys can also be managed directly in the applica
 ### Prerequisites
 
 - Git with submodule support
-- Node.js and npm
+- Node.js and npm (22.22.2+ on the 22 line, or 24.15.0+, for the app
+  toolchain — the locked dev graph requires it; the relay accepts Node
+  20+, the bundled bridge runtime Node 22+ — claude-agent-acp declares
+  >=22)
 - A current Rust toolchain
 - The [Tauri 2 system dependencies](https://v2.tauri.app/start/prerequisites/) for your platform
 - An accessible OpenAI-compatible model endpoint

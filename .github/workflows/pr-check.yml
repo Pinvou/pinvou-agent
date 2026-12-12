@@ -28,6 +28,8 @@ name: PR Check
 #   rust-lint: clippy-driver artifacts are not reusable by the test
 #   compilers). Warn-visible until the pinvou-cli [lints] table and the
 #   measured debt cleanup land; fails closed on compile errors either way.
+#   cargo-deny 仅在 cli 依赖或策略路径变化时追加（cli 图经 src-tauri path
+#   依赖是 app/knowledge 图的超集），共享 deny.toml 与 webpki 锁图守卫。
 # - rust-lint:Draft 只跑 fmt；Ready/Queue 跑 clippy；main push 无条件跑(刷新
 #   rust-lint-v2 存档)；cargo-deny 仅在依赖或策略路径变化时追加，三项均无
 #   continue-on-error。
@@ -165,7 +167,7 @@ jobs:
       - name: Node.js
         uses: actions/setup-node@v7
         with:
-          node-version: "24"
+          node-version: "26"
 
       - name: 版本与 CI 路由脚本测试
         run: >-
@@ -205,6 +207,7 @@ jobs:
       cli_rust: ${{ steps.filter.outputs.cli_rust }}
       knowledge_rust: ${{ steps.filter.outputs.knowledge_rust }}
       knowledge_dependencies: ${{ steps.filter.outputs.knowledge_dependencies }}
+      cli_dependencies: ${{ steps.filter.outputs.cli_dependencies }}
       release_contract: ${{ steps.filter.outputs.release_contract }}
       pet: ${{ steps.filter.outputs.pet }}
       frontend: ${{ steps.filter.outputs.frontend }}
@@ -378,6 +381,13 @@ jobs:
               - 'scripts/tests/test_webpki_roots_exception.py'
               - 'pinvou-knowledge/Cargo.toml'
               - 'pinvou-knowledge/Cargo.lock'
+              - 'pinvou3-app/src-tauri/deny.toml'
+              - '.github/workflows/pr-check.yml'
+            cli_dependencies:
+              - 'scripts/guard-webpki-roots-exception.py'
+              - 'scripts/tests/test_webpki_roots_exception.py'
+              - 'pinvou-cli/Cargo.toml'
+              - 'pinvou-cli/Cargo.lock'
               - 'pinvou3-app/src-tauri/deny.toml'
               - '.github/workflows/pr-check.yml'
             release_contract:
@@ -760,7 +770,7 @@ jobs:
 
       - uses: actions/setup-node@v7
         with:
-          node-version: "24"
+          node-version: "26"
           cache: npm
           cache-dependency-path: |
             pinvou3-app/package-lock.json
@@ -870,7 +880,7 @@ jobs:
 
       - uses: actions/setup-node@v7
         with:
-          node-version: "24"
+          node-version: "26"
           # No npm cache here: the install is seconds and setup-node would
           # still write a 107MB PR-scoped cache copy per run (invisible to
           # other PRs — pure quota weight). Same policy as release-contract-test.
@@ -898,7 +908,7 @@ jobs:
 
       - uses: actions/setup-node@v7
         with:
-          node-version: "24"
+          node-version: "26"
           # No npm cache here: a PR-scoped copy is never shared cross-PR, so
           # it is pure quota weight. Unlike relay-test this install is the
           # full pinvou3-app tree (~1 min, not seconds) — the quota win is
@@ -1199,7 +1209,7 @@ jobs:
       #    this PR such as undocumented_unsafe_blocks/expect_used/unwrap_used).
       # 2) --lib --bins --tests: test code under the deny hard gate
       #    (todo!/dbg!/get_unwrap are banned in tests too); warn-level lints
-      #    (unwrap/expect are a testing convention, ~3400 existing) are not
+      #    (unwrap/expect are a testing convention, ~13k existing) are not
       #    enforced on test targets to keep the noise floor useful.
       # --no-deps: dependencies are not linted; warnings from the CodeWhale
       # submodule (a path dependency) are outside this [lints] table —
@@ -1213,7 +1223,7 @@ jobs:
 
       # pinvou-knowledge clippy hard gate lives in the knowledge-rust job: the
       # standalone workspace is compiled and linted there in a single shared
-      # cache instead of once more here (cargo shear below still covers both
+      # cache instead of once more here (cargo shear below covers all three
       # workspaces statically).
 
       # rustdoc hard gate: the module-level documentation map once accumulated 46
@@ -1242,11 +1252,12 @@ jobs:
         uses: taiki-e/install-action@v2
         with:
           tool: cargo-shear@1.14.0
-      - name: cargo shear (hard gate, both workspaces)
+      - name: cargo shear (hard gate, three workspaces)
         if: ${{ env.RUN_HEAVY_RUST_CHECKS == 'true' && needs.changes.outputs.rust_code == 'true' }}
         run: |
           cargo shear --deny-warnings pinvou3-app/src-tauri
           cargo shear --deny-warnings pinvou-knowledge
+          cargo shear --deny-warnings pinvou-cli
 
       # dump_system_prompt is isolated behind the dev-tools feature: the
       # default lib/clippy/test targets never compile it. Its compile contract
@@ -1475,7 +1486,7 @@ jobs:
         if: ${{ github.event_name != 'push' }}
         uses: actions/setup-node@v7
         with:
-          node-version: "24"
+          node-version: "26"
           cache: npm
           # Same two-lockfile key as frontend-test/windows-codex-runtime-test:
           # one shared npm cache namespace instead of per-job keys fragmenting
@@ -1771,10 +1782,11 @@ jobs:
   # to the pinvou-cli workspace. This job runs clippy on every CLI-triggering
   # PR, Merge Queue combined tree, and main push.
   # Scope decision — warn-visible only, deliberately NOT `-D warnings` yet:
-  # the workspace carries a three-digit clippy warning count on this tree
-  # (round-48 review measured 114: ~70 in crates/cli/src lib code, the rest
-  # in test targets — the count drifts as waves land; the point is the
-  # order of magnitude), so a deny gate would ship red on this very PR. The app crate went through the same sequence
+  # the workspace's clippy warning count on this tree is small and drifts
+  # as waves land (round-48 review measured 114; 2026-12-11 re-measure on
+  # the #973 tree: 1 warn-level `needless_option_as_deref`), so the debt
+  # is nearly paid and the deny flip is close. Until the flip lands, the
+  # warn-visible gate still fails closed on compile errors. The app crate went through the same sequence
   # (see its rust-lint comment): pay the debt, then flip. Lint configuration
   # belongs in pinvou-cli/Cargo.toml [lints] — a per-repository convention
   # (never CLI -W/-D, to avoid divergence from local runs) for which crates
@@ -1794,7 +1806,11 @@ jobs:
     needs: changes
     # Same trigger set as cli-test: ready cli_rust/rust_full PRs, the
     # matching Merge Queue combined tree, and main push (cumulative
-    # verification independent of a single push's paths-filter).
+    # verification independent of a single push's paths-filter), plus
+    # cli_dependencies: a dependency-policy-only PR (deny.toml / guard
+    # scripts / pr-check.yml) must reach the cargo-deny steps pre-merge,
+    # mirroring rust-lint's "deny.toml 策略改动不静默漏检" contract
+    # (2026-12-11 review: the job trigger previously lagged the step gate).
     if: >-
       ${{
         !cancelled() &&
@@ -1805,7 +1821,8 @@ jobs:
             github.event_name == 'merge_group' &&
             (
               needs.changes.outputs.cli_rust == 'true' ||
-              needs.changes.outputs.rust_full == 'true'
+              needs.changes.outputs.rust_full == 'true' ||
+              needs.changes.outputs.cli_dependencies == 'true'
             )
           ) ||
           (
@@ -1813,7 +1830,8 @@ jobs:
             github.event.pull_request.draft == false &&
             (
               needs.changes.outputs.cli_rust == 'true' ||
-              needs.changes.outputs.rust_full == 'true'
+              needs.changes.outputs.rust_full == 'true' ||
+              needs.changes.outputs.cli_dependencies == 'true'
             )
           )
         )
@@ -1921,6 +1939,32 @@ jobs:
         run: >-
           cargo check --manifest-path pinvou-cli/Cargo.toml
           --workspace --all-targets --no-default-features --locked
+
+      # Dependency/policy gate for the CLI workspace graph (which is a superset
+      # of the app and knowledge graphs via the src-tauri path dependency).
+      # Mirrors the knowledge-rust deny pair: version-pinned install-action,
+      # the lock-graph guard before the --locked scan, and the shared deny
+      # config. Gated on cli_dependencies so only dependency/policy paths
+      # spend the resolve.
+      - name: cargo-deny
+        if: ${{ needs.changes.outputs.cli_dependencies == 'true' }}
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny@0.20.2
+
+      - name: Python for dependency exception guard
+        if: ${{ needs.changes.outputs.cli_dependencies == 'true' }}
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: cargo deny check
+        if: ${{ needs.changes.outputs.cli_dependencies == 'true' }}
+        shell: bash
+        working-directory: .
+        run: |
+          python3 scripts/guard-webpki-roots-exception.py
+          cargo deny --locked --manifest-path pinvou-cli/Cargo.toml --config pinvou3-app/src-tauri/deny.toml check advisories licenses bans sources
 
   windows-rust-test:
     name: windows-rust-test (${{ matrix.phase }})
@@ -2122,7 +2166,7 @@ jobs:
 
       # This job's cargo steps do not need frontend dependencies: under the
       # debug profile tauri's generate_context! uses devUrl, dist/ is never
-      # packaged, and build.rs only depends on tauri-build/cc (verified on
+      # packaged, and build.rs only depends on tauri-build (verified on
       # macOS in 2026-08: cargo check --all-targets passes after moving
       # node_modules away). So node/npm setup is dropped, saving 3-5 minutes
       # per run.
@@ -2271,10 +2315,13 @@ jobs:
           Write-Host "Windows Rust 测试 exe: $testExe"
 
       # 0xc0000139 根因(已由诊断定位):muda 静态导入 TaskDialogIndirect,该符号仅
-      # 存在于 Common-Controls v6 side-by-side 程序集;主 exe 由 tauri-build 嵌入声明该
-      # 依赖的清单,而 cargo test 的 pinvou3_lib-*.exe 没有 v6 依赖声明。
-      # link.exe 已给测试 exe 嵌入默认清单,Windows 会优先使用内嵌资源而忽略同目录
-      # <exe>.manifest；因此必须用 runner 自带的 Windows SDK mt.exe 更新 resource #1。
+      # 存在于 Common-Controls v6 side-by-side 程序集;link.exe 会给测试 exe 嵌入
+      # 默认清单,Windows 优先使用内嵌资源而忽略同目录 <exe>.manifest。
+      # 清单来源现状(2026-12 起):tauri-build 2.8 的 compile_for_everything 已把
+      # 清单资源链接进包括测试 harness 在内的每个目标,build.rs 侧旧的测试资源
+      # 归档 workaround 因此移除(重复 resource obj 会被 lld-link 拒绝)。下面
+      # mt.exe 对 resource #1 的重嵌入属于链接后 PE 编辑,冗余但无害,保留作
+      # belt-and-braces。
       - name: Windows 测试 exe 嵌入 Common-Controls v6 清单
         if: ${{ matrix.phase == 'regression' }}
         shell: pwsh
@@ -2930,7 +2977,7 @@ jobs:
         if: ${{ github.event_name == 'push' && needs.changes.outputs.bundle_chain == 'true' }}
         uses: actions/setup-node@v7
         with:
-          node-version: '24'
+          node-version: "26"
           cache: 'npm'
           cache-dependency-path: pinvou3-app/package-lock.json
 
@@ -3088,7 +3135,7 @@ jobs:
       - name: Node.js
         uses: actions/setup-node@v7
         with:
-          node-version: "24"
+          node-version: "26"
           cache: npm
           # Same two-lockfile key as frontend-test/rust-test: one shared npm
           # cache namespace instead of per-job keys.
@@ -3149,7 +3196,7 @@ jobs:
       - name: Node.js
         uses: actions/setup-node@v7
         with:
-          node-version: "24"
+          node-version: "26"
 
       - name: 准备 macOS universal ACP Bridge
         run: ./pinvou3-app/scripts/prepare-codex-bridge-runtime.sh
@@ -3177,7 +3224,7 @@ jobs:
       - name: Node.js
         uses: actions/setup-node@v7
         with:
-          node-version: "24"
+          node-version: "26"
 
       - name: Install the configured Rust toolchain
         shell: pwsh

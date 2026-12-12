@@ -43,10 +43,10 @@ fn present_linux_main_window(
                 // features/pet/pet_window.rs): hide (withdraw) first, then
                 // show — equivalent to a fresh window map, which the WM must
                 // honor. Only a genuinely iconic window takes this path; a
-                // visible window is not made to flicker needlessly. gtk 0.18
-                // does not bind GtkWindowExt::is_iconified, so test the
-                // equivalent GDK window state bits (WidgetExt::window →
-                // gdk::Window::state contains ICONIFIED).
+                // visible window is not made to flicker needlessly. The gtk3
+                // bindings (0.18/0.19) do not bind GtkWindowExt::is_iconified,
+                // so test the equivalent GDK window state bits
+                // (WidgetExt::window → gdk::Window::state contains ICONIFIED).
                 if gtk_window.window().is_some_and(|gdk_window| {
                     gdk_window
                         .state()

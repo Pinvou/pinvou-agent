@@ -126,9 +126,9 @@ assert.equal(
 // line at column 0 terminates the enclosing list item, demoting an indented
 // persona-card fence to an inline codespan inside a paragraph -- so the card
 // stops parsing and its hidden prompt copies out as literal text, a disclosure
-// regression (reproduced on 17.0.6 and 18.1.1 with the list blockquote fixture
-// below). Bumping marked means re-verifying every concealment variant in this
-// suite.
+// regression (reproduced on 17.0.6, 18.1.1, and 18.4.1 with the list
+// blockquote fixture below). Bumping marked means re-verifying every
+// concealment variant in this suite.
 const personaOnly = [
   '```persona-card',
   '{"name":"代码审查员","emoji":"🔎","description":"检查设计与副作用","body":"完整内部提示词"}',
