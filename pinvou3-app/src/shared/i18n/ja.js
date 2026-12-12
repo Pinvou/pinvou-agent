@@ -806,7 +806,7 @@ dictJa.uiKnowledge = {
 
 Object.assign(dictJa.uiConversation, {
   retryReply: '再生成',
-  forkTurn: 'このターンから分岐', forkTurnTip: 'このターンを終点として、会話内容を損なわない新規セッション分岐を作成します', forkFailed: 'セッションの分岐に失敗しました', forkSwitchFailed: '分岐は保存されましたが、切り替えに失敗しました', unknownError: '不明なエラー',
+  forkTurn: 'このターンから分岐', forkTurnTip: 'このターンを終点として、会話内容を損なわない新規セッション分岐を作成します', forkFailed: 'セッションの分岐に失敗しました', forkSwitchFailed: '分岐は保存されましたが、切り替えに失敗しました', forkRejectTurnActive: 'ターン実行中です。終了してから分岐してください', forkRejectCompacting: 'コンテキスト圧縮中です。終了してから分岐してください', forkRejectBusy: 'セッションがビジーです（ターン予約を確保できません）。しばらくしてから再試行してください', forkRejectScheduled: '定時タスク実行セッションは分岐できません', forkRejectAux: '補助会話は分岐できません', forkRejectCode: 'ネイティブコードセッションは分岐できません（プロジェクトバインディングとワークツリー状態は分岐に引き継がれません）', forkRejectBinding: 'ソースセッションのワークスペースバインディングを読み取れませんでした（ファイル破損または新バージョンによる書き込み）。バインディングの無音脱落を避けるため分岐を拒否しました', forkRejectNoTurns: '分岐可能なユーザーターンがまだありません', forkRejectKeepTooLarge: 'セッションのターンは {total} 件のみです。ターン {keep} まで分岐できません', unknownError: '不明なエラー',
   callingTool: name => `${name} を呼び出し中`,
   copyCode: 'コードをコピー',
   inputPlaceholder: '入力してください',

@@ -830,7 +830,7 @@ dictZh.uiKnowledge = {
 // features/conversation 追加词条（uiConversation 已存在，合并而非覆盖）
 Object.assign(dictZh.uiConversation, {
   retryReply: '重新生成',
-  forkTurn: '从此轮分叉', forkTurnTip: '以这一轮为终点，创建一个无损的新会话分支', forkFailed: '分叉会话失败', forkSwitchFailed: '分支已保存，但切换到新分支失败', unknownError: '未知错误',
+  forkTurn: '从此轮分叉', forkTurnTip: '以这一轮为终点，创建一个无损的新会话分支', forkFailed: '分叉会话失败', forkSwitchFailed: '分支已保存，但切换到新分支失败', forkRejectTurnActive: '会话正在执行，请等当前轮结束再分叉', forkRejectCompacting: '会话正在压缩上下文，请等压缩结束再分叉', forkRejectBusy: '会话正忙（回合预约未就绪），请稍后重试分叉', forkRejectScheduled: '定时任务运行会话不支持分叉', forkRejectAux: '辅助对话不支持分叉', forkRejectCode: '原生代码会话不支持分叉（项目绑定与工作树状态不随分支走）', forkRejectBinding: '无法读取源会话的工作区绑定（文件损坏或由更新版本写入），已拒绝分叉以避免分支静默降级', forkRejectNoTurns: '会话还没有可分叉的用户轮次', forkRejectKeepTooLarge: '会话当前只有 {total} 轮，无法分叉到第 {keep} 轮末尾', unknownError: '未知错误',
   callingTool: name => `正在调用 ${name}`,
   copyCode: '复制代码',
   inputPlaceholder: '请输入',

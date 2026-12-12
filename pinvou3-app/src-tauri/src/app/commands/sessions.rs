@@ -1242,14 +1242,20 @@ pub async fn fork_session(
     projects: State<'_, ProjectStore>,
 ) -> Result<SessionMetadata, String> {
     if pool.is_turn_active(&session_id) {
-        return Err("会话正在执行，请等当前轮结束再分叉".to_string());
+        // round-12 审：分叉拒绝统一走稳定 marker 契约（见 fork.rs）——
+        // 忙碌/压缩窗口在菜单预检之外仍可达（陈旧侧栏计数、点击竞窗），
+        // 中文裸串对 en/ja 用户不可读。
+        return Err("FORK_REJECT_TURN_ACTIVE".to_string());
     }
     if pool.is_compaction_in_flight(&session_id) {
-        return Err("会话正在压缩上下文，请等压缩结束再分叉".to_string());
+        return Err("FORK_REJECT_COMPACTING".to_string());
     }
-    let reservation = pool
-        .reserve_turn(&session_id)
-        .map_err(|error| format!("预约会话 turn 失败（会话忙碌？）: {error:#}"))?;
+    let reservation = pool.reserve_turn(&session_id).map_err(|error| {
+        // 诊断细节不进 UI（marker 映射的三语文案只描述处境），原文保留在
+        // 后端日志链。
+        log::warn!("fork reserve_turn failed for {session_id}: {error:#}");
+        "FORK_REJECT_RESERVE".to_string()
+    })?;
     let store_inner = store.inner().clone();
     let projects_inner = projects.inner().clone();
     let forked = tauri::async_runtime::spawn_blocking(move || {

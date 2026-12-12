@@ -804,7 +804,7 @@ dictEn.uiKnowledge = {
 
 Object.assign(dictEn.uiConversation, {
   retryReply: 'Regenerate',
-  forkTurn: 'Fork from here', forkTurnTip: 'Create a lossless new session branch ending at this turn', forkFailed: 'Failed to fork the session', forkSwitchFailed: 'Branch saved, but switching to it failed', unknownError: 'Unknown error',
+  forkTurn: 'Fork from here', forkTurnTip: 'Create a lossless new session branch ending at this turn', forkFailed: 'Failed to fork the session', forkSwitchFailed: 'Branch saved, but switching to it failed', forkRejectTurnActive: 'A turn is running — wait for it to finish before forking', forkRejectCompacting: 'Context compaction is running — wait for it to finish before forking', forkRejectBusy: 'The session is busy (turn reservation unavailable) — retry the fork shortly', forkRejectScheduled: 'Scheduled-task sessions cannot be forked', forkRejectAux: 'Auxiliary conversations cannot be forked', forkRejectCode: 'Native code sessions cannot be forked (project binding and worktree state do not follow the branch)', forkRejectBinding: 'The source session workspace binding could not be read (corrupt file or written by a newer version); the fork was refused to avoid silently dropping the binding', forkRejectNoTurns: 'The session has no user turns to fork from yet', forkRejectKeepTooLarge: 'The session only has {total} turns — cannot fork up to turn {keep}', unknownError: 'Unknown error',
   callingTool: name => `Calling ${name}`,
   copyCode: 'Copy code',
   inputPlaceholder: 'Enter a value',
