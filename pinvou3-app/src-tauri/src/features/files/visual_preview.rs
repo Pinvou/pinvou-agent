@@ -13,7 +13,8 @@ use base64::Engine as _;
 
 use super::IngestResult;
 use super::ingest_deps::{
-    add_ocr_tessdata_arg, ocr_lang_arg, ocr_tool_command, pdf_tool_command, system_tools,
+    add_ocr_tessdata_arg, ocr_lang_arg, ocr_tool_command, pdf_tool_command, read_capped_text,
+    system_tools,
 };
 
 // ============== 产物可视化预览助手（commands::render_artifact_visual 复用）==============
@@ -119,6 +120,18 @@ fn inline_html_images(html: &str, dir: &Path) -> String {
     result
 }
 
+/// Read the soffice-converted HTML and inline its sidecar images.
+///
+/// The converted HTML is soffice output whose size is bounded only by the
+/// conversion's kill-tree window, so it goes through the module's capped text
+/// read — the same bound every other soffice/pdftotext product read-back uses
+/// — instead of an unbounded `read_to_string`: an over-cap product is refused
+/// with this lane's error shape, never truncated.
+fn read_converted_html(pick: &Path, tmpdir: &Path) -> Result<String, String> {
+    let html = read_capped_text(pick).map_err(|e| format!("读取转换 HTML 失败: {e}"))?;
+    Ok(inline_html_images(&html, tmpdir))
+}
+
 /// office 文档 → 可视化 HTML（版式/图片还原）。soffice `--convert-to html`,旁置图片
 /// inlined into a self-contained HTML returned to the frontend, which feeds it directly to iframe srcDoc. Reuses the dedicated UserInstallation profile
 /// + temp-dir conventions (see `ingest_deps::run_libreoffice_convert`).
@@ -154,9 +167,7 @@ pub fn libreoffice_to_inline_html(path: &Path) -> Result<String, String> {
                 .find(|p| p.file_stem().and_then(|s| s.to_str()) == Some(stem))
                 .or_else(|| htmls.first())
                 .ok_or_else(|| "LibreOffice 未产出 HTML".to_string())?;
-            let html =
-                std::fs::read_to_string(pick).map_err(|e| format!("读取转换 HTML 失败: {e}"))?;
-            Ok(inline_html_images(&html, tmpdir))
+            read_converted_html(pick, tmpdir)
         },
     )
 }
@@ -449,4 +460,112 @@ pub(super) fn ocr_pdf(
 
     let _ = std::fs::remove_dir_all(&tmpdir);
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::ingest_deps::EXTRACTED_TEXT_READ_CAP;
+    use super::*;
+
+    /// Value pin: the behavioural tests below take the constant as input, so
+    /// nothing else would catch a silent resize of the audited per-image
+    /// preview bound.
+    #[test]
+    fn preview_image_byte_cap_stays_at_64_mib() {
+        assert_eq!(MAX_PREVIEW_IMAGE_BYTES, 64 * 1024 * 1024);
+    }
+
+    /// Wiring pin for the read-side bound: the memory property ("never read
+    /// past `cap + 1` bytes") is not observable from a unit test — a mutant
+    /// that drops the `Take` but keeps the post-read length check still
+    /// refuses over-cap files — so the `Take` itself is pinned. Scanned over
+    /// the production region only, so the needle cannot self-match.
+    #[test]
+    fn read_image_capped_take_limited_read_stays_wired() {
+        let source = include_str!("visual_preview.rs");
+        let prod_end = source.find("#[cfg(test)]").expect("tests module present");
+        assert!(
+            source[..prod_end].contains("file.take(MAX_PREVIEW_IMAGE_BYTES + 1)"),
+            "read_image_capped must keep its Take-limited read; dropping it \
+             re-opens the pre-check→read TOCTOU the r4 wave closed"
+        );
+    }
+
+    /// The read side must refuse an over-cap file on its own: the metadata
+    /// pre-check is advisory only (TOCTOU), so restoring an unbounded
+    /// `std::fs::read` must turn this red even while the pre-check stays.
+    /// The fixture is sparse (`set_len`), so it costs no real disk blocks.
+    #[test]
+    fn read_image_capped_refuses_over_cap_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("over-cap.png");
+        std::fs::File::create(&path)
+            .unwrap()
+            .set_len(MAX_PREVIEW_IMAGE_BYTES + 1)
+            .unwrap();
+        let error = read_image_capped(&path).unwrap_err();
+        assert!(error.contains("预览上限"), "{error}");
+    }
+
+    /// Exactly at the cap is allowed; only "cap or more" is refused.
+    #[test]
+    fn read_image_capped_accepts_exactly_at_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("at-cap.png");
+        std::fs::File::create(&path)
+            .unwrap()
+            .set_len(MAX_PREVIEW_IMAGE_BYTES)
+            .unwrap();
+        let bytes = read_image_capped(&path).unwrap();
+        assert_eq!(bytes.len() as u64, MAX_PREVIEW_IMAGE_BYTES);
+    }
+
+    /// The metadata pre-check rejects before any byte is read, and reports the
+    /// real file size; the Take arm can only ever report `cap + 1`, so the
+    /// size assertion is what distinguishes the two arms.
+    #[test]
+    fn image_file_to_data_uri_rejects_over_cap_before_reading() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("over-cap.png");
+        let size = MAX_PREVIEW_IMAGE_BYTES + 4096;
+        std::fs::File::create(&path).unwrap().set_len(size).unwrap();
+        let error = image_file_to_data_uri(&path).unwrap_err();
+        assert!(error.contains("预览上限"), "{error}");
+        assert!(error.contains(&size.to_string()), "{error}");
+    }
+
+    #[test]
+    fn image_file_to_data_uri_inlines_small_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("small.png");
+        std::fs::write(&path, b"\x89PNG\r\n\x1a\n").unwrap();
+        let uri = image_file_to_data_uri(&path).unwrap();
+        assert!(uri.starts_with("data:image/png;base64,"), "{uri}");
+    }
+
+    /// The converted HTML is soffice output bounded only by the conversion
+    /// window, so it is read through the module's capped text read: an
+    /// over-cap product is refused, never truncated.
+    #[test]
+    fn read_converted_html_refuses_over_cap_product() {
+        let dir = tempfile::tempdir().unwrap();
+        let pick = dir.path().join("converted.html");
+        std::fs::File::create(&pick)
+            .unwrap()
+            .set_len(EXTRACTED_TEXT_READ_CAP + 1)
+            .unwrap();
+        let error = read_converted_html(&pick, dir.path()).unwrap_err();
+        assert!(error.contains("读取转换 HTML 失败"), "{error}");
+        assert!(error.contains("读回上限"), "{error}");
+    }
+
+    #[test]
+    fn read_converted_html_inlines_sidecar_images() {
+        let dir = tempfile::tempdir().unwrap();
+        let pick = dir.path().join("converted.html");
+        std::fs::write(&pick, "<img src=\"side.png\">").unwrap();
+        std::fs::write(dir.path().join("side.png"), b"png-bytes").unwrap();
+        let html = read_converted_html(&pick, dir.path()).unwrap();
+        assert!(html.contains("data:image/png;base64,"), "{html}");
+    }
 }
