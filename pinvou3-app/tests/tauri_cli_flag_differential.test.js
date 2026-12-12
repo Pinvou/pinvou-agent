@@ -12,8 +12,16 @@
 // file pins the mirror to the pinned CLI itself: it parses the value flags
 // out of the installed CLI's own `--help` output for every subcommand and
 // asserts set equality, so the first routine `@tauri-apps/cli` refresh
-// that adds, removes, or re-shapes a value flag fails loudly here instead
-// of drifting the scanners silently.
+// that adds, removes, or reshapes a value flag into a boolean fails loudly
+// here instead of drifting the scanners silently. Round 10 adds two more
+// nets: the optional-multi ARITY class (`[<X>...]` — the space-run family
+// the dev boundary consumes as a run; a bump that re-arms a single-value
+// flag as a run flips that boundary into a fail-open hole while the
+// membership assertions above stay green), and the ROOT help (a root-local
+// value flag could shadow the subcommand with no earlier bare token, which
+// no subcommand help exposes). What still has no automated net here is a
+// required-to-optional arity reshape and the group-consumption grammar —
+// the CLI-bump runbook in docs/fork-modifications.md owns those.
 //
 // Skips loudly when the CLI package is not resolvable (a bare checkout
 // without node_modules); CI always runs after `npm ci`. Round 9: the CLI
@@ -28,6 +36,7 @@ const test = require("node:test");
 
 const {
   SHORT_VALUE_CHARS,
+  TAURI_SPACE_RUN_FLAGS,
   TAURI_VALUE_FLAGS,
 } = require("../scripts/tauri/build.js");
 
@@ -54,6 +63,9 @@ function parseHelpLine(line) {
     long,
     short: short ?? null,
     valueTakes: tail.includes("<"),
+    // `<X>` is a required single value; `[<X>...]` is clap's optional-multi
+    // spelling (the greedy space run).
+    multiValue: /\[<[^>]+>\.{3}\]/u.test(tail),
   };
 }
 
@@ -67,6 +79,25 @@ test(
     const cliLongValueFlags = new Set();
     const cliShortValueChars = new Set();
     const cliBooleanShorts = new Set();
+    const cliMultiLongs = new Set();
+    const cliMultiShorts = new Set();
+    // The root help: the slot model assumes a root-level token can never be
+    // a value flag (a root-local value flag could shadow the subcommand with
+    // no earlier bare token, and no subcommand help would expose it).
+    const rootHelp = spawnSync(process.execPath, [cliPath, "--help"], {
+      encoding: "utf8",
+      timeout: 60_000,
+      maxBuffer: 4 * 1024 * 1024,
+    });
+    assert.equal(rootHelp.status, 0, `tauri --help must exit 0 (stderr: ${rootHelp.stderr})`);
+    for (const line of rootHelp.stdout.split("\n")) {
+      const parsed = parseHelpLine(line);
+      if (!parsed) continue;
+      assert.ok(
+        !parsed.valueTakes,
+        `the root help carries a value flag --${parsed.long}: the slot model assumes none exists`,
+      );
+    }
     for (const subcommand of ["build", "bundle", "dev"]) {
       const help = spawnSync(process.execPath, [cliPath, subcommand, "--help"], {
         encoding: "utf8",
@@ -80,6 +111,10 @@ test(
         if (parsed.valueTakes) {
           cliLongValueFlags.add(`--${parsed.long}`);
           if (parsed.short) cliShortValueChars.add(parsed.short);
+          if (parsed.multiValue) {
+            cliMultiLongs.add(`--${parsed.long}`);
+            if (parsed.short) cliMultiShorts.add(parsed.short);
+          }
         } else if (parsed.short) {
           cliBooleanShorts.add(parsed.short);
         }
@@ -121,6 +156,28 @@ test(
         `-${boolShort} is boolean/count upstream and must not sit in SHORT_VALUE_CHARS`,
       );
     }
+    // Round 10: the optional-multi ARITY class. The dev boundary consumes a
+    // value RUN only for the space-run family; a CLI bump that re-arms a
+    // single-value flag as `[<X>...]` (e.g. --port) would flip the
+    // boundary's single-value skip into a fail-open hole while the
+    // membership assertions above stay green. Both directions are pinned:
+    // a help-derived multi flag outside the table, and a table member the
+    // CLI no longer reads as a run, both fail.
+    assert.deepEqual(
+      [...cliMultiLongs].sort(byByteOrder),
+      [...TAURI_SPACE_RUN_FLAGS].filter((flag) => flag.startsWith("--")).sort(byByteOrder),
+      "the CLI's optional-multi value flags drifted from TAURI_SPACE_RUN_FLAGS"
+        + ` (CLI: ${[...cliMultiLongs].sort(byByteOrder).join(", ")})`,
+    );
+    assert.deepEqual(
+      [...cliMultiShorts].sort(byByteOrder),
+      [...TAURI_SPACE_RUN_FLAGS]
+        .filter((flag) => !flag.startsWith("--"))
+        .map((flag) => flag.slice(1))
+        .sort(byByteOrder),
+      "the CLI's optional-multi shorts drifted from TAURI_SPACE_RUN_FLAGS"
+        + ` (CLI: ${[...cliMultiShorts].sort(byByteOrder).join(", ")})`,
+    );
     console.log(`    # pinned against @tauri-apps/cli at ${cliPath}`);
     console.log(
       `    # CLI value flags: ${[...cliLongValueFlags].sort(byByteOrder).join(", ")}`,

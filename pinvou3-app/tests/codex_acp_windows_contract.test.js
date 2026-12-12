@@ -291,4 +291,14 @@ assert.match(
   "Bridge preparation must validate and reuse the supplied Node runtime",
 );
 
+assert.match(
+  // Round 10: the exported function defaults its `spawn` option to spawnSync,
+  // so a no-options call must validate too — it used to crash on `spawn is
+  // not a function` before reaching the Node check. This default branch has
+  // no production caller yet; the row keeps it honest if one appears.
+  validateNodeRuntime(process.execPath),
+  /^v\d+\./,
+  "the no-options call must use the spawnSync default instead of crashing",
+);
+
 console.log("✓ Windows Codex ACP packaging and command-shim contract passed");

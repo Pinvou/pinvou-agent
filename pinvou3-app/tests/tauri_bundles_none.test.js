@@ -25,10 +25,13 @@ const {
   prepareTauriArgs,
 } = require("../scripts/tauri/build.js");
 
-const BUILD_SCRIPT_SOURCE = fs.readFileSync(
-  path.join(__dirname, "..", "scripts", "tauri", "build.js"),
-  "utf8",
-);
+// Read-time CRLF normalization (same pitfall and rationale as
+// tauri_cross_build_gate.test.js: every anchor here is newline-structured,
+// and a Windows core.autocrlf=true checkout produced CR+LF that matched
+// nothing while CI stayed green on Linux).
+const BUILD_SCRIPT_SOURCE = fs
+  .readFileSync(path.join(__dirname, "..", "scripts", "tauri", "build.js"), "utf8")
+  .replace(/\r\n/gu, "\n");
 
 const LINUX_X64 = { platform: "linux", architecture: "x64", stageRuntime: () => null };
 
