@@ -26,6 +26,7 @@ const {
   tauriCommandIndex,
   tauriSubcommand,
   tauriPhase,
+  targetTriple,
   usesValidatedNsisStaging,
   supportsChromeDevtoolsMcp,
   windowsBundleTargets,
@@ -515,6 +516,113 @@ assert.equal(
   tauriCommandIndex(["-dc", "build", "bundle"]),
   2,
   "the group value run must not shadow the real subcommand index",
+);
+// Round-9 P2: `dev` streams every token after its first bare positional to
+// the runner (clap trailing_var_arg — probed on the pinned CLI: `tauri dev
+// build -c x` ran dev with `-c` streamed to the runner, unvalidated), so a
+// `build`/`bundle` spelled after `dev` is a runner argument, never the
+// subcommand. The old scan bound ANY bare build/bundle token as the command
+// index: `dev build` flipped a dev run into the build branch (full build
+// preparation, win32 runtime staging, overlays spliced into the runner
+// args). `npm run dev -- build` reaches the shape through the shipped
+// wiring. Every row below is RED against the scan-anywhere model.
+assert.equal(
+  tauriCommandIndex(["dev", "build"]),
+  -1,
+  "a bare build after dev is dev's runner argument, not the subcommand",
+);
+assert.equal(
+  tauriCommandIndex(["dev", "-f", "a", "build"]),
+  -1,
+  "dev runner args after a multi-value flag's run must not expose a subcommand either",
+);
+assert.equal(
+  tauriCommandIndex(["dev", "--additional-watch-folders", "x", "build"]),
+  -1,
+  "dev runner args after a dev value flag must not expose a subcommand",
+);
+assert.equal(
+  tauriCommandIndex(["dev", "--no-watch", "build"]),
+  -1,
+  "dev boolean flags do not change the runner-positional rule",
+);
+assert.equal(
+  tauriCommandIndex(["dev", "--", "build"]),
+  -1,
+  "a build spelled after dev's -- mark is streamed to the runner",
+);
+assert.equal(
+  tauriCommandIndex(["dev", "bundle"]),
+  -1,
+  "the same rule covers a runner argument spelled bundle",
+);
+assert.equal(
+  tauriCommandIndex(["dev", "-", "build"]),
+  -1,
+  "dev's runner region starts even at a lone-dash positional",
+);
+// Round-9: the value scanners must not read past dev's runner positionals —
+// the CLI never parses flags there, so classifying them produced false-reds
+// (`dev --no-watch build -c <staging>` refused "serves only the `tauri
+// bundle` flow" while upstream ran plain dev). The door contract below
+// stays intact: a staging config in dev's OWN flag region loads upstream
+// and is still refused, now naming the real subcommand. (Local literal: the
+// shared `validatedNsisOverlay` fixture is declared further down.)
+const devStagingSpec = "src-tauri/target/release/nsis-stage/tauri.nsis-stage.conf.json";
+assert.deepEqual(
+  configSpecs(["dev", "build", "-c", devStagingSpec]),
+  [],
+  "a config after dev's runner positional is never loaded upstream — the scan must not see it",
+);
+assert.deepEqual(
+  windowsBundleTargets(["dev", "build", "-b", "nsis"]),
+  ["msi", "nsis"],
+  "a bundle list after dev's runner positional must not enable the exactly-nsis path",
+);
+assert.equal(
+  targetTriple(["dev", "build", "-t", "aarch64-pc-windows-msvc"]),
+  null,
+  "a target after dev's runner positional is never applied upstream",
+);
+assert.equal(
+  extractBundlesNone(["dev", "build", "-b", "none"]).noBundle,
+  false,
+  "a none request in dev's streamed region is not a wrapper-owned request to absorb",
+);
+assert.equal(
+  extractBundlesNone(["dev", "-b", "none"]).noBundle,
+  true,
+  "dev's own flag region keeps the none absorption (upstream rejects -b there, so the rewrite is the requested semantics)",
+);
+assert.deepEqual(
+  configSpecs(["dev", "-f", "x", "y", "build", "-c", devStagingSpec]),
+  [devStagingSpec],
+  "bare tokens after a multi-value flag are its VALUES — the config behind the run still loads upstream",
+);
+assert.equal(
+  usesValidatedNsisStaging(["dev", "--no-watch", "build", "-c", devStagingSpec]),
+  false,
+  "the staging skip must not engage — and not refuse — on a config dev never loads (round-9 false-red)",
+);
+assert.throws(
+  () => usesValidatedNsisStaging(["dev", "-c", devStagingSpec]),
+  /serves only the `tauri bundle` flow \(subcommand: dev\)/u,
+  "a staging config in dev's own flag region loads upstream and must refuse, naming dev",
+);
+// Round-9: dev overlays inject at the subcommand slot — right after `dev`,
+// inside dev's own flag region (upstream still parses flags there) — and
+// never after a runner positional (`dev -f a build` used to splice the
+// configs into the runner args). A `dev` spelled after `--` is a positional
+// the CLI rejects ("remove the '--' before it"), so nothing injects.
+assert.deepEqual(
+  prepareTauriArgs(["dev", "-f", "a", "build"], { platform: "linux", stageRuntime: noRuntime }),
+  ["dev", "--config", linuxStartupOverlay, "-f", "a", "build"],
+  "dev configs must land in dev's flag region, before any runner positional",
+);
+assert.deepEqual(
+  prepareTauriArgs(["--", "dev"], { platform: "linux", stageRuntime: noRuntime }),
+  ["--", "dev"],
+  "a post-`--` dev is not a subcommand — no overlay injection into doomed argv",
 );
 // The phase label reads the same value-aware scan: `tauri -v dev` used to
 // log phase=command while the dev branch injected correctly.
