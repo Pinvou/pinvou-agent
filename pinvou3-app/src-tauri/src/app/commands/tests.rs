@@ -3595,7 +3595,9 @@ fn explicit_context_edit_records_a_choice_without_claiming_untouched_or_machine_
             );
             if expected {
                 UserPrefs::update_transaction(|prefs| {
-                    prefs.upsert_model(model_deletion_test_model("spare", false))?;
+                    let mut spare = model_deletion_test_model("spare", false);
+                    spare.base_url = "https://spare.example/v1".to_string();
+                    prefs.upsert_model(spare)?;
                     Ok(())
                 })
                 .unwrap();

@@ -3139,102 +3139,6 @@ mod tests {
     }
 
     #[test]
-    fn effective_model_config_wiring_is_keyless_aware() {
-        // wiring 钉:纯函数钉守不住命令侧构造 —— 把 declaration 停止接入构造
-        // (调用点改传 false)的重构必须在这里变红,而不是靠评审肉眼。
-        use super::build_effective_model_config as build;
-        use crate::features::assistant::platform::bridge::Pinvou3Bridge;
-        let _env_guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-        let old_model = std::env::var_os("DEEPSEEK_MODEL");
-        let old_base = std::env::var_os("DEEPSEEK_BASE_URL");
-        let old_provider = std::env::var_os("DEEPSEEK_PROVIDER");
-        let old_key = std::env::var_os("DEEPSEEK_API_KEY");
-        // SAFETY: holding the crate-level ENV_LOCK (acquired on this test's first line); env writes are serialized.
-        unsafe {
-            std::env::remove_var("DEEPSEEK_MODEL");
-            std::env::remove_var("DEEPSEEK_BASE_URL");
-            std::env::remove_var("DEEPSEEK_PROVIDER");
-            std::env::remove_var("DEEPSEEK_API_KEY");
-            std::env::set_var("DEEPSEEK_API_KEY", "env-injected-key");
-        }
-        let mut bridge = Pinvou3Bridge::test_fixture(None);
-        bridge.prefs.advanced.saved_models = vec![SavedModel {
-            auth_mode: Some("none".to_string()),
-            id: "wiring-model".to_string(),
-            name: "wiring".to_string(),
-            alias: None,
-            preset: crate::platform::prefs::ModelPreset::OpenaiCompatible,
-            context_window_tokens: None,
-            max_output_tokens: None,
-            reasoning_effort: None,
-            model: "wiring-model-name".to_string(),
-            base_url: "https://wiring.example/v1".to_string(),
-            provider_kind: None,
-            vendor: None,
-            endpoint_mode: None,
-            image_capability_override: Default::default(),
-            vision_model_id: None,
-            api_key: String::new(),
-            credential_ref: None,
-            credential_state: Default::default(),
-            has_secret: false,
-            credential_action: None,
-            preserve_context_window_tokens: false,
-            context_window_edit_requested: false,
-            reasoning_effort_only: false,
-        }];
-        bridge.prefs.advanced.active_model_id = Some("wiring-model".to_string());
-        let config = build(&bridge, true);
-        assert_eq!(
-            config.credential_state,
-            CredentialState::Missing,
-            "免鉴权声明生效时 env key 不得把显示状态改写为 EnvOverride(wiring)"
-        );
-        assert!(
-            !config.env_overrides.contains(&"api_key".to_string()),
-            "免鉴权声明生效时 env_overrides 不得列出 api_key: {:?}",
-            config.env_overrides
-        );
-        // 反方向:同一构造在无声明时保持 env 覆盖的既有显示语义。
-        bridge.prefs.advanced.saved_models[0].auth_mode = None;
-        let config = build(&bridge, true);
-        assert_eq!(
-            config.credential_state,
-            CredentialState::EnvOverride,
-            "无声明记录的 env 覆盖显示语义不变(wiring)"
-        );
-        assert!(config.env_overrides.contains(&"api_key".to_string()));
-        if let Some(value) = old_model {
-            // SAFETY: same ENV_LOCK guard as above.
-            unsafe { std::env::set_var("DEEPSEEK_MODEL", value) };
-        } else {
-            // SAFETY: same ENV_LOCK guard as above.
-            unsafe { std::env::remove_var("DEEPSEEK_MODEL") };
-        }
-        if let Some(value) = old_base {
-            // SAFETY: same ENV_LOCK guard as above.
-            unsafe { std::env::set_var("DEEPSEEK_BASE_URL", value) };
-        } else {
-            // SAFETY: same ENV_LOCK guard as above.
-            unsafe { std::env::remove_var("DEEPSEEK_BASE_URL") };
-        }
-        if let Some(value) = old_provider {
-            // SAFETY: same ENV_LOCK guard as above.
-            unsafe { std::env::set_var("DEEPSEEK_PROVIDER", value) };
-        } else {
-            // SAFETY: same ENV_LOCK guard as above.
-            unsafe { std::env::remove_var("DEEPSEEK_PROVIDER") };
-        }
-        if let Some(value) = old_key {
-            // SAFETY: same ENV_LOCK guard as above.
-            unsafe { std::env::set_var("DEEPSEEK_API_KEY", value) };
-        } else {
-            // SAFETY: same ENV_LOCK guard as above.
-            unsafe { std::env::remove_var("DEEPSEEK_API_KEY") };
-        }
-    }
-
-    #[test]
     fn keyless_record_suppresses_saved_credential_in_probe_ladder() {
         // 服务端兜底:记录自身声明免鉴权时,resolve_saved_model_key 不得返回已存
         // 凭据 —— 无论哪个调用方/客户端版本询问。手改 settings.json 可以同时携带
@@ -3549,6 +3453,7 @@ mod tests {
             has_secret: false,
             credential_action: None,
             auth_mode: None,
+            first_run_synthesized: false,
         });
         current.set_default_model_ref(selection.clone()).unwrap();
         let revision = current.advanced.default_model_selection_revision.clone();

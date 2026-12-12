@@ -64,18 +64,18 @@ export async function runRebindWorkspace(confirmExisting, {
           await refreshCodexSessions().catch((error) => {
             // Failure is not swallowed: the session list self-heals via the
             // session:list_changed event, but a silent gap after an explicit
-            // failure must stay visible for troubleshooting
-            // .
+            // failure must stay visible for troubleshooting, so the warning
+            // goes to the console with the full error attached.
             console.warn('refresh sessions after rebind failed', error);
           });
         } catch (error) {
-          // Typed-marker matching : the
+          // Typed-marker matching: the
           // backend prefixes every user-reachable outcome with a stable ASCII
           // marker and we match only that prefix, never human copy. The mapping
           // lives in a pure helper so both halves of the contract are unit
-          // tested .
+          // tested in isolation.
           const classified = classifyRebindError(error, t);
-          // Carryover honesty : a
+          // Carryover honesty: a
           // roots-commit failure carries this run's moved ids as an error
           // suffix — the session lanes were already durable at `to`. Feed
           // them into the retry's post-busy carryover, or a refused eviction
@@ -99,7 +99,7 @@ export async function runRebindWorkspace(confirmExisting, {
                   prev.partial && prev.partial.postBusyIds,
                   classified.reboundIds,
                 );
-                // Spread first, counts after : a
+                // Spread first, counts after: a
                 // trailing spread dragged the PREVIOUS run's rebound/failed
                 // counts into this error state — a mixed-run report where
                 // the same id could appear in two contradicting rows. This

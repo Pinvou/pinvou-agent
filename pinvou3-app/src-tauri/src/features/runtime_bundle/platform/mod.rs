@@ -2855,7 +2855,7 @@ mod tests {
         crate::platform::test_support::with_temp_home("pinvou3-work-pptx-output", || {
             let bundle = Pinvou3Bundle::paths();
             std::fs::create_dir_all(bundle.mcp_json.parent().unwrap()).unwrap();
-            let package = paths::bundle_mcp_package_dir("pptx");
+            let package = paths::bundle_mcp_package_dir("pptx").expect("literal id");
             let script = package.join("server.py");
             let site_packages = paths::marketplace_python_envs_dir()
                 .join("a".repeat(64))
@@ -2932,7 +2932,9 @@ mod tests {
             let bundle = Pinvou3Bundle::paths();
             std::fs::create_dir_all(bundle.mcp_json.parent().unwrap()).unwrap();
             mcp_catalog::ensure_package_released("pptx").unwrap();
-            let script = paths::bundle_mcp_package_dir("pptx").join("server.py");
+            let script = paths::bundle_mcp_package_dir("pptx")
+                .expect("literal id")
+                .join("server.py");
             let site_packages = paths::marketplace_python_envs_dir()
                 .join("b".repeat(64))
                 .join("site-packages");
@@ -2980,7 +2982,9 @@ mod tests {
             let bundle = Pinvou3Bundle::paths();
             std::fs::create_dir_all(bundle.mcp_json.parent().unwrap()).unwrap();
             mcp_catalog::ensure_package_released("pptx").unwrap();
-            let script = paths::bundle_mcp_package_dir("pptx").join("server.py");
+            let script = paths::bundle_mcp_package_dir("pptx")
+                .expect("literal id")
+                .join("server.py");
             let site_packages = paths::marketplace_python_envs_dir()
                 .join("c".repeat(64))
                 .join("site-packages");
@@ -3012,7 +3016,9 @@ mod tests {
             let bundle = Pinvou3Bundle::paths();
             std::fs::create_dir_all(bundle.mcp_json.parent().unwrap()).unwrap();
             mcp_catalog::ensure_package_released("pptx").unwrap();
-            let script = paths::bundle_mcp_package_dir("pptx").join("server.py");
+            let script = paths::bundle_mcp_package_dir("pptx")
+                .expect("literal id")
+                .join("server.py");
             // 篡改盘上脚本,模拟陈旧部署（核验以盘上内容为准）。
             std::fs::write(&script, "print('stale')\n").unwrap();
             let site_packages = paths::marketplace_python_envs_dir()
@@ -3043,7 +3049,9 @@ mod tests {
             let bundle = Pinvou3Bundle::paths();
             std::fs::create_dir_all(bundle.mcp_json.parent().unwrap()).unwrap();
             mcp_catalog::ensure_package_released("gongwen").unwrap();
-            let script = paths::bundle_mcp_package_dir("gongwen").join("server.py");
+            let script = paths::bundle_mcp_package_dir("gongwen")
+                .expect("literal id")
+                .join("server.py");
             let site_packages = paths::marketplace_python_envs_dir()
                 .join("a".repeat(64))
                 .join("site-packages");
@@ -3121,7 +3129,7 @@ mod tests {
             std::fs::create_dir_all(bundle.mcp_json.parent().unwrap()).unwrap();
             let base = serde_json::json!({"servers": {"pptx": {
                 "command": paths::python_command(),
-                "args": [paths::bundle_mcp_package_dir("pptx").join("server.py")],
+                "args": [paths::bundle_mcp_package_dir("pptx").expect("literal id").join("server.py")],
             }}});
             std::fs::write(&bundle.mcp_json, base.to_string()).unwrap();
             let profile_dir = paths::browser_session_mcp_dir();

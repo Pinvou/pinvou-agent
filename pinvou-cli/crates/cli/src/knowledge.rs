@@ -2318,6 +2318,7 @@ mod phase_tests {
             total: 3,
             completed: 2u64.saturating_sub(failed),
             skipped: 0,
+            skipped_by_excluder: 0,
             failed,
             current_path: None,
             current_chunks_done: 0,

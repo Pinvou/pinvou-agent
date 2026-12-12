@@ -495,10 +495,6 @@ const ACP_SESSION_NEW_TIMEOUT: std::time::Duration = std::time::Duration::from_s
 /// skipped value (the spawn continues) or the live call as an error.
 const ACP_CONFIG_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// Retry hints of at least this many milliseconds are phrased in seconds
-/// instead of raw ms, so long backoffs read as actionable waits.
-const RETRY_HINT_SECONDS_MIN_MS: u128 = 2_000;
-
 /// Complete a claimed turn in the shared order: timing, then admission gate.
 ///
 /// The claim itself is performed by the caller because it also emits the
