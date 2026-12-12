@@ -668,8 +668,12 @@ fn finish_turn_internal(
 /// 刻意不做幽灵回收:认领点之前的未绑定条目可能是「等 gate 的合法新登记」
 /// (编辑重发在登记后才取 turn gate),扫掉会把活登记变成无终态孤儿。每个
 /// 条目都有自身的收口路径(引擎终态按提交令牌、发送失败按 id、
-/// 取消认领按 epoch),全部位置无关;真正失去主的登记由那几条路径清理,残留
-/// 条目的可见症状(孤儿 user_start 徽「已中断」)与进程崩溃一致,是诚实方向。
+/// 取消认领按 epoch),全部位置无关。孤儿残留:「注册与失败臂之间 future 被
+/// 丢弃」的发送者会让带 epoch 条目滞留(reservation 的 Drop 只重开门不放
+/// 时序,见 record_first_event 处的诚实陈述)——该 bound 条目会让
+/// preferred_live_turn 的 miss 回退保持 Unresolved 直至条目消亡,其后同
+/// 会话的 epochless(预约/计划)turn 渲染「已中断」;可见症状与进程崩溃
+/// 孤儿一致,是文档化的诚实方向,非本函数缺陷。
 fn claim_turn_tail(
     session_id: &str,
     submission_id: Option<&str>,

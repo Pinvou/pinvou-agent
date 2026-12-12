@@ -1246,7 +1246,7 @@ async function openScheduledNav(page) {
     templateEditState.repeat === 'workdays' &&
     templateEditState.time === '09:30' &&
     hoverStabilityState.sameNode &&
-    hoverStabilityState.sameNode &&
+    hoverStabilityState.hovered &&
     sidebarRecordMenuState.itemVisible &&
     sidebarRecordMenuState.moreVisible &&
     sidebarRecordMenuState.hasRename &&

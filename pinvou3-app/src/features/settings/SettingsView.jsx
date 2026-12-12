@@ -1071,12 +1071,13 @@ function hasStoredCredential(record) {
       async function doSave() {
         if (!canSave || savingModel) return;
         const id = initial.__new ? makeModelId() : initial.id;
-        // Endpoint rows may carry unit-suffixed probe values; parseInt's leading-prefix
-      // parse is intentional (Number() would NaN them) — unicorn/prefer-number-coercion.
-      // eslint-disable-next-line unicorn/prefer-number-coercion
-      const contextTokens = Number.parseInt(contextWindow, 10);
+        // 整数防御解析与 Number() 等价于当前形态（onChange 只放行数字；
+        // round-12 L16-2 修正：此处并无可触达的「单位后缀探测值」），保留
+        // parseInt 只是口径保守——lint 例外按原样保留。
+        // eslint-disable-next-line unicorn/prefer-number-coercion
+        const contextTokens = Number.parseInt(contextWindow, 10);
         // eslint-disable-next-line unicorn/prefer-number-coercion -- see contextTokens above
-      const outputTokens = Number.parseInt(maxOutput, 10);
+        const outputTokens = Number.parseInt(maxOutput, 10);
         const nextKeyAction = isLocalPreset
           ? (localKeyEnabled && apiKey.trim() ? 'replace' : 'keep_existing')
           : cloudCredentialAction();
@@ -2149,7 +2150,9 @@ function hasStoredCredential(record) {
               <button type="button" onClick={() => {
                 if (!canSaveSearch) return;
                 if (isNew) onAddSearchProvider && onAddSearchProvider(provider);
-                if (draftKey.trim()) setSearchApiKey(draftKey, provider);
+                // round-12 L16-4：Bing 无密钥语义——录入的 key 不落库（后端
+                // supports_api_key 对 Bing 恒 false，写了也无人读取）。
+                if (draftKey.trim() && provider !== 'bing') setSearchApiKey(draftKey, provider);
                 onClose();
                 setRestartDialog('search');
               }} disabled={!canSaveSearch} className="h-10 px-5 rounded-full bg-[#007AFF] text-white text-[15px] font-semibold transition-colors disabled:opacity-35">{settingsCopy.save}</button>

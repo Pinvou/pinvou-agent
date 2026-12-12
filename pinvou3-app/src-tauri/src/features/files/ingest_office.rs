@@ -205,9 +205,7 @@ pub(super) fn spreadsheet_text_from_bytes(
         formula_span_limits,
         super::spreadsheet_structure::FormulaSpanLimits::OdsOverBound
     ) {
-        return Err(
-            "ODS 表格内容跨度超过值量程策略，已拒绝解析（内容物化成本超限）".to_string(),
-        );
+        return Err("ODS 表格内容跨度超过值量程策略，已拒绝解析（内容物化成本超限）".to_string());
     }
 
     let mut wb = open_workbook_auto_from_rs(std::io::Cursor::new(bytes))
@@ -234,13 +232,8 @@ pub(super) fn spreadsheet_text_from_bytes(
         // fail-closed 同向：该表值降级，其余表与 XLS/ODS 不受影响；
         // Xlsb 形仍由 calamine 自身 1e8 上限兜底——见
         // values_extraction_allowed 的披露）。
-        if !super::spreadsheet_structure::values_extraction_allowed(
-            &formula_span_limits,
-            &name,
-        ) {
-            log::warn!(
-                "spreadsheet sheet {name} skipped: cells span over the values policy cap"
-            );
+        if !super::spreadsheet_structure::values_extraction_allowed(&formula_span_limits, &name) {
+            log::warn!("spreadsheet sheet {name} skipped: cells span over the values policy cap");
             continue;
         }
         let range = match wb.worksheet_range(&name) {

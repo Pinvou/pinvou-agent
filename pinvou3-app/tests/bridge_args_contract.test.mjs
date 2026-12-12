@@ -29,6 +29,8 @@ const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 // technique as bridge_domain_protocol.test.mjs).
 function extractCalls(source, callee) {
   const calls = [];
+  // round-12 L22-1：无法解出的括号配对计数（见下方断言）。
+  let unresolved = 0;
   const needle = `${callee}(`;
   let cursor = 0;
   while ((cursor = source.indexOf(needle, cursor)) !== -1) {
@@ -43,12 +45,17 @@ function extractCalls(source, callee) {
       // 引号打开了伪引用态）此前会放弃整个文件的余下扫描——其后新增的
       // invoke 会在 324/62 总数钉之外静默漏检。改为只跳过这一个命中点，
       // 从命中点之后继续扫描；解不出本身仍是当前树零命中的不变量。
+      // round-12 L22-1：不变量升格为断言——扫描器将来若被新源码形态打
+      // 破（误跳过真 invoke），总数钉可能侥幸存活（漏检与新增互相抵消），
+      // 这里的计数钉直接红。
+      unresolved += 1;
       cursor += needle.length;
       continue;
     }
     calls.push(source.slice(cursor, end + 1));
     cursor = end + 1;
   }
+  assert.equal(unresolved, 0, `${callee}: unresolvable paren scan hits must stay zero (a nonzero count means the scanner mis-skipped real invokes — extend the scanner instead of raising this)`);
   return calls;
 }
 

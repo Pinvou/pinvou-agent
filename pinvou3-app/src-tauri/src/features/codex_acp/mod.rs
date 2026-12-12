@@ -1329,6 +1329,10 @@ struct AcpSession {
     /// PID of the process directly spawned by Pinvou. Resource sampling walks
     /// descendants from this stable ownership anchor and never records argv.
     root_pid: u32,
+    /// Lifecycle of this spawned runtime generation (running / expected
+    /// shutdown / unexpected exit). `get_or_spawn` consults it under the pool
+    /// lock so a dead runtime is reclaimed instead of reused blindly, and its
+    /// exit feeds the session's crash budget exactly once.
     lifecycle: Arc<RuntimeLifecycle>,
     /// 最近一次请求/响应时刻（空闲回收巡检用）。任何直接到达该会话的请求
     /// （发消息、改配置、状态查询复用）与 prompt 响应返回都会刷新。

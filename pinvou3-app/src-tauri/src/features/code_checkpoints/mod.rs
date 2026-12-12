@@ -41,8 +41,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
-use std::sync::atomic::AtomicU64;
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::AtomicU64;
 
 mod platform;
 pub(crate) mod turns;
@@ -1924,8 +1924,8 @@ pub fn restore_checkpoint(
         } else {
             preserve_keep_dir(&keep_dir, ledger_root)
         };
-        let stranded_location = (reinstated.is_err())
-            .then(|| relocated.unwrap_or(keep_dir).display().to_string());
+        let stranded_location =
+            (reinstated.is_err()).then(|| relocated.unwrap_or(keep_dir).display().to_string());
         bail!(
             "清理快照后新建文件失败（checkpoint 写回已完成，新建文件未清理；敏感文件{kept}{}）: {clean_error:#}{}",
             stranded_location
@@ -2624,6 +2624,12 @@ mod tests {
     /// windows-rust-test (regression) 上确定性崩溃）。文件与目录同入口，
     /// 消灭「测试只在 Linux 跑得动」的写法漂移。
     fn backdate_mtime(path: &Path, modified: SystemTime) {
+        // filetime 的 deprecation 指向 std 的 `File::set_times`——那正是
+        // Windows 上打不开目录的那条路（std `File::open` 目录需要
+        // FILE_FLAG_BACKUP_SEMANTICS，本仓库不该为测试手写裸 CreateFileW）。
+        // filetime 内部就是正确的跨平台实现，此处的 deprecated 噪声按
+        // 已证实的理由静默。
+        #[allow(deprecated)]
         filetime::set_file_mtime(path, filetime::FileTime::from_system_time(modified)).unwrap();
     }
 
@@ -4102,7 +4108,11 @@ mod tests {
         #[cfg(unix)]
         {
             assert!(
-                !exec.path().join("escaped-target").join("inside.env").exists(),
+                !exec
+                    .path()
+                    .join("escaped-target")
+                    .join("inside.env")
+                    .exists(),
                 "明文不得穿链写入 symlink 目标"
             );
             assert!(
@@ -4110,10 +4120,7 @@ mod tests {
                 "悬空 symlink 必须原样保留"
             );
         }
-        assert!(
-            !keep.exists(),
-            "symlink 目的地必须触发整目录保护性改名"
-        );
+        assert!(!keep.exists(), "symlink 目的地必须触发整目录保护性改名");
         assert!(
             checkpoints_dir(ledger.path())
                 .join(RESTORE_KEEP_PRESERVED_DIR)
@@ -4363,6 +4370,65 @@ mod tests {
             !keep.path().join("server.pem").exists(),
             "ignored 候选的明文副本不得落盘"
         );
+    }
+
+    /// round-12 L3-5：非普通文件候选（FIFO/socket/device）必须在暂存侧
+    /// 被跳过——read_to_end/open 一个 FIFO 会阻塞在工作区锁内（round-10
+    /// 修复的行为），此前的跳过分支没有任何行为钉，改回 `is_file() ||
+    /// is_fifo()` 这类「宽放」不会红。变异检测：跳过分支删除后 open(FIFO)
+    /// 阻塞（测试超时自杀）或把 FIFO 内容当明文暂存。unix-gated：mkfifo
+    /// 是 POSIX 语义。
+    #[cfg(unix)]
+    #[test]
+    fn rescue_staging_skips_fifo_candidates_without_blocking() {
+        if !git_available() {
+            return;
+        }
+        let ledger = TestDir::new("rescue-fifo-ledger");
+        let exec = TestDir::new("rescue-fifo-exec");
+        exec.write(".gitignore", "!.env\n");
+        exec.write(".env", "TOKEN=1\n");
+        // FIFO 命中敏感模式（.env 系）且被否定规则豁免——走到暂存判定。
+        let fifo = exec.path().join("payload.env");
+        libc_mknod_fifo(&fifo);
+        let _first = create_checkpoint(
+            ledger.path(),
+            exec.path(),
+            Some(1),
+            CheckpointKind::Turn,
+            "t1",
+        )
+        .unwrap();
+
+        let repo = repo_dir(ledger.path());
+        let keep = TestDir::new("rescue-fifo-keep");
+        let staged = stage_rescue_candidates(&repo, exec.path(), keep.path()).unwrap();
+        let staged_paths: Vec<&str> = staged.iter().map(|entry| entry.relative.as_str()).collect();
+        assert_eq!(
+            staged_paths,
+            vec![".env"],
+            "FIFO 候选必须被跳过（既不阻塞也不入清单）"
+        );
+        assert!(
+            !keep.path().join("payload.env").exists(),
+            "FIFO 不得落盘暂存"
+        );
+        // FIFO 原样保留（未被消费/删除）。
+        assert!(
+            exec.path().join("payload.env").symlink_metadata().is_ok(),
+            "FIFO 本身不得被改动"
+        );
+    }
+
+    /// mkfifo 的 libc 细节收进一个小助手（tests 模块内）。
+    #[cfg(unix)]
+    fn libc_mknod_fifo(path: &std::path::Path) {
+        use std::os::unix::ffi::OsStrExt as _;
+        let c = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c` owns a valid NUL-terminated allocation for the duration
+        // of the call; mknod's mode/dev arguments are plain values.
+        let created = unsafe { libc::mknod(c.as_ptr(), libc::S_IFIFO | 0o600, 0) };
+        assert_eq!(created, 0);
     }
 
     /// 恢复收尾的 `clean` 必须静默（RESTORE_CLEAN_ARGS 带 -q）：clean 默认

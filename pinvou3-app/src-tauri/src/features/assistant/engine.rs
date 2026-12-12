@@ -3866,10 +3866,14 @@ mod turn_lifecycle_tests {
     }
 
     #[test]
-    fn concurrent_rejection_happens_before_one_shot_state_is_consumed() {
+    // round-12 L8-2：旧名里的 "one_shot state is consumed" 半段只对本地
+    // 变量断言（生产 one-shot 状态的消费由 reserve/Drop 契约承担，见
+    // 下方 real_turn_started_* 套件）——按本测试实际钉住的重拒/恢复
+    // 语义改名，删除自证自话的假腿（strict_mode_validation_tests 的
+    // 自建 helper 禁令同口径）。
+    fn concurrent_reserve_rejection_leaves_admission_restorable() {
         let lifecycle = Arc::new(TurnLifecycle::default());
         let first = lifecycle.reserve().expect("first admission");
-        let mut one_shot = Some("skill body".to_string());
 
         let rejected = lifecycle.reserve();
         assert!(
@@ -3877,10 +3881,7 @@ mod turn_lifecycle_tests {
                 .as_ref()
                 .is_err_and(|error| error.to_string().contains("session_turn_in_progress"))
         );
-        assert_eq!(one_shot.as_deref(), Some("skill body"));
 
-        let consumed_after_admission = one_shot.take();
-        assert_eq!(consumed_after_admission.as_deref(), Some("skill body"));
         drop(first);
         assert!(lifecycle.reserve().is_ok(), "drop restores admission");
     }

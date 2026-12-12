@@ -1144,7 +1144,9 @@ function recordPinvouSceneForMessage(sid, pos, scene) { return pinvouSharedtauri
       // unbounded accumulation across historical sessions (~5MB shared
       // quota).
       if (id && reason === "delete" && window.localStorage) {
-        try { window.localStorage.removeItem(PINVOU_SCENE_EVENTS_STORAGE_PREFIX + id); } catch { /* no-op by design; see surrounding context */ }
+        // 移除失败非致命：存储键只是场景事件的去重缓存，丢失只会退回事件
+        // 重放（round-12 L20-3 恢复丢失的理由）。
+        try { window.localStorage.removeItem(PINVOU_SCENE_EVENTS_STORAGE_PREFIX + id); } catch { /* 缓存清理失败不致命 */ }
       }
       // Steer intermediates (stashed events / withdrawn texts / the
       // in-flight interrupt flag) are cleared together with the session: on
@@ -2196,7 +2198,7 @@ function composePlanMarkdown(snapshots) { return pinvouSharedtauriMain().compose
   const setRemoteCollectionEnabled = personasFeature.setRemoteCollectionEnabled;
   const removeRemoteCollection = personasFeature.removeRemoteCollection;
   const syncMountedCollection = personasFeature.syncMountedCollection;
-  const updaterFeature = installBridgeFeature("updater", { state, notify, invoke, refreshHistoryList, listen, getBuffer, bt });
+  const updaterFeature = installBridgeFeature("updater", { state, notify, invoke, listen });
   const loadAppVersion = updaterFeature.loadAppVersion;
   const checkForUpdateSilently = updaterFeature.checkForUpdateSilently;
   const checkForUpdate = updaterFeature.checkForUpdate;

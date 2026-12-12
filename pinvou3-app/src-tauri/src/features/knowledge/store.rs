@@ -251,10 +251,9 @@ fn schema_sql() -> String {
     format!("{SCHEMA_HEAD}{FILES_AU_TRIGGER}{SCHEMA_TAIL}")
 }
 
-// hash 只剩历史库里的遗留值（去重功能已下线，扫描器 upsert 不再写入/读取）；列保留
-// nullable 以兼容用户的既有 index.db。本 UPSERT（扫描器路径）不再触碰它；watcher 侧的
-// UPSERT_IF_CHANGED_SQL 仍保留 size 失效写，仅作为回归钉
-// watcher_upsert_skips_a_content_identical_row 的断言目标（见该 SQL 处注释）。
+// hash 只剩历史库里的遗留值（去重功能已下线，两条 upsert 都不再写入/
+// 读取——round-12 L12-2 撤下了 watcher 侧仅作为回归钉目标的 NULL 失效
+// 写）；列保留 nullable 以兼容用户的既有 index.db，遗留值原样保留。
 const UPSERT_SQL: &str = r#"
 INSERT INTO files(path, name, ext, size, mtime, is_dir, status, indexed_at)
 VALUES(?1, ?2, ?3, ?4, ?5, ?6, 'indexed', strftime('%s','now'))
@@ -283,14 +282,17 @@ ON CONFLICT(path) DO UPDATE SET
 /// lives only on the incremental side. The WHERE uses bare column names for
 /// the old row and `excluded.` for the new one; `IS NOT` is NULL-safe
 /// (SQLite's NULL-safe comparison).
+// round-12 L12-2：`hash` 列的 NULL 失效写随回归钉一起撤下——该写只为
+// 钉存在（生产 schema churn 服务测试目标），撤除后 watcher upsert 与
+// scanner 的 UPSERT_SQL 同形（遗留 hash 值原样保留；列本身仍 nullable
+// 兼容旧库，无人读取）。
 const UPSERT_IF_CHANGED_SQL: &str = r#"
-INSERT INTO files(path, name, ext, size, mtime, is_dir, status, indexed_at, hash)
-VALUES(?1, ?2, ?3, ?4, ?5, ?6, 'indexed', strftime('%s','now'), NULL)
+INSERT INTO files(path, name, ext, size, mtime, is_dir, status, indexed_at)
+VALUES(?1, ?2, ?3, ?4, ?5, ?6, 'indexed', strftime('%s','now'))
 ON CONFLICT(path) DO UPDATE SET
     name=excluded.name, ext=excluded.ext, size=excluded.size,
     mtime=excluded.mtime, is_dir=excluded.is_dir, status='indexed',
-    indexed_at=excluded.indexed_at,
-    hash=CASE WHEN files.size != excluded.size THEN NULL ELSE files.hash END
+    indexed_at=excluded.indexed_at
 WHERE excluded.name IS NOT name OR excluded.ext IS NOT ext
    OR excluded.size IS NOT size OR excluded.mtime IS NOT mtime
    OR excluded.is_dir IS NOT is_dir
@@ -2325,19 +2327,20 @@ mod tests {
     /// repeat upsert with identical content skips the whole row (indexed_at
     /// keeps the time of the last actual change — asserted with a sentinel
     /// instead of the real clock, deterministically), and any content-column
-    /// change rewrites as usual. A size change also invalidates the retired
-    /// `hash` column here — the watcher's `UPSERT_IF_CHANGED_SQL` keeps that
-    /// write solely as this pin's assertion target; the scanner's upsert no
-    /// longer maintains `hash` at all. This is
+    /// change rewrites as usual. This is
     /// the WHERE pin of [`UPSERT_IF_CHANGED_SQL`]: the WHERE-removal mutation
     /// lets strftime('now') overwrite the sentinel and goes red.
+    /// round-12 L12-2: the retired `hash` invalidation write (kept only as
+    /// this pin's former assertion target) is gone; the pin now leans solely
+    /// on the indexed_at sentinel legs.
     #[test]
     fn watcher_upsert_skips_a_content_identical_row() {
         let s = Store::open_in_memory().unwrap();
         s.upsert_many_if_changed(&[rec("/t/f.md", "f.md", Some("md"), 10, 100)])
             .unwrap();
-        // Sentinels: set indexed_at to a definite past value and hash to a
-        // value that must survive an identical update but not a size change.
+        // Sentinels: set indexed_at to a definite past value (and a legacy
+        // hash value that must now simply survive untouched — the retired
+        // column is never written by either upsert).
         s.conn
             .lock()
             .execute(
@@ -2363,7 +2366,8 @@ mod tests {
         assert_eq!(hash.as_deref(), Some("sentinel"));
 
         // Any content-column change: rewrite as usual (the indexed_at
-        // sentinel is replaced), row content updated, stale hash invalidated.
+        // sentinel is replaced), row content updated; the legacy hash value
+        // stays untouched (round-12 L12-2: no upsert writes the column).
         s.upsert_many_if_changed(&[rec("/t/f.md", "f.md", Some("md"), 11, 100)])
             .unwrap();
         let (at, size, hash): (i64, i64, Option<String>) = s
@@ -2377,7 +2381,11 @@ mod tests {
             .unwrap();
         assert!(at != 1234567890, "a real change must rewrite the row");
         assert_eq!(size, 11);
-        assert_eq!(hash, None);
+        assert_eq!(
+            hash.as_deref(),
+            Some("sentinel"),
+            "legacy hash must survive untouched"
+        );
     }
 
     /// A delete input that names a whole filesystem root must be skipped,

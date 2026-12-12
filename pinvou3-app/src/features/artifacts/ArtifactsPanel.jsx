@@ -550,6 +550,11 @@ const ArtifactTileIcon = ({ name, tileCls = 'w-9 h-9 rounded-[10px]', glyphCls =
             applyMarkdownReloadOutcome(result);
             return;
           }
+          // round-12 L14-3：base 的取消守卫在 race-cluster 重构中从非-md
+          // 分支脱落——effect 清理（新 seq 或卸载）后的 stale 续体仍会带
+          // 旧选择触发父级 preview 回调。恢复同向守卫（md 分支的三重守卫
+          // 语义在这里的轻量对应）。
+          if (cancelled) return;
           if (sel) await preview(sel);
         })();
         return () => { cancelled = true; };

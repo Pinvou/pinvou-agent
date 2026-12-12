@@ -260,7 +260,8 @@ impl<S: crate::platform::credential_store::CredentialStore> MarketplaceManager<S
             round_errors.join("; ")
         ))
     }
-    /// `add_local_to_mcp_json`(本地:command/args/env)→ 落盘。
+    /// facade：manifest 声明了 servers（remote）→ `add_remote_to_mcp_json`；
+    /// 否则（本地 command/args/env）→ `add_local_to_mcp_json`。两条臂落盘同径。
     pub(super) fn add_to_mcp_json(
         &self,
         manifest: &ToolManifest,

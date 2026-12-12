@@ -64,7 +64,15 @@
     notice: new Set(["desktop_done_sync_pending", "remote_done_unsynced"]),
     terminal_status: new Set(["Cancelled", "Canceled", "Completed", "Failed", "Interrupted", "cancelled", "canceled", "completed", "failed", "interrupted"]),
     transport_kind: new Set(["desktop_invoke", "web_chunked_rpc"]),
-    status: new Set(["connected", "connecting", "desktop_offline", "error", "idle", "local", "unknown"]),
+    // round-12 L21-2：与 connection_status 的 12 值白名单对齐——此前 5 个
+    // 终态（credentials_missing/denied/incompatible_desktop/replaced/
+    // revoked）能进 connection_status，却会在 status 明细字段上被丢（
+    // closePermanently 进入终态时 connection_state_changed 的 status 明细
+    // 静默消失）。Rust 侧 diagnostics.rs 的同名枚举同批扩展。
+    status: new Set([
+      "connected", "connecting", "credentials_missing", "denied", "desktop_offline", "error",
+      "idle", "incompatible_desktop", "local", "replaced", "revoked", "unknown",
+    ]),
     visibility: new Set(["hidden", "prerender", "unknown", "visible"]),
   };
   let queue = [];

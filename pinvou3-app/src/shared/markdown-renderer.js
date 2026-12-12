@@ -8,6 +8,8 @@ const DANGEROUS_TAGS_RE = /<(\/?(?:script|style|iframe|object|embed|link|meta)\b
 // 不要各自再抄一份(此前 pet 副本漏了 u 标志,就是双写的实际事故面)。
 export const MARKDOWN_FORBID_TAGS = ['style', 'iframe', 'object', 'embed', 'link', 'meta'];
 export const MARKDOWN_FORBID_ATTR = ['onerror', 'onload', 'onclick', 'onmouseover', 'onfocus', 'onblur'];
+// SANITIZE_OPTIONS 单一来源警告（round-12 L21-5 恢复）：pet 窗口等其它
+// DOMPurify 消费方直接复用本表，不要各自再拼一份。
 export const SANITIZE_OPTIONS = {
   USE_PROFILES: { html: true },
   FORBID_TAGS: MARKDOWN_FORBID_TAGS,

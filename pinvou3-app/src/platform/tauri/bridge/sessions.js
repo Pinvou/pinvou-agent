@@ -936,8 +936,11 @@ function interruptedDisplayRange(item) { return pinvouSharedtauriSessionsN47342(
     const steeredMessages = await syncSteeredMessagesForSession(id);
     const personaEvents = await loadPersonaEventsForSession(id);
     const pinvouReviews = await loadPinvouReviewsForSession(id);
-    let turnTimeline = [];
-    try { turnTimeline = await invoke("get_session_timeline", { sessionId: id }) || []; } catch { /* optional data; default to empty */ }
+    // round-12 L20-1：与后台加载路径（round-7 B-14）同一「降级不静默」
+    // 约定——此前前台切换的静默 catch 让损坏的时间线侧车伪装成「无历
+    // 史」，而这是最常见的读取路径。
+    const turnTimeline = await invoke("get_session_timeline", { sessionId: id })
+      .catch((error) => { reportSidecarReadFailure("turn timeline", id, error); return []; });
     if (requestToken !== sessionSwitchRequestToken) return false;
     raisePinvouSummonHighwater(pinvouReviews); // 验收后才抬底:被拒导航不得抬账目底(JensenChen28 审 P2)
 

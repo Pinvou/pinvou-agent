@@ -4781,6 +4781,14 @@ fn durable_sidecar_readers_hold_the_io_mutex() {
             "let _io = self.session_mode_states_io.lock();",
             "durable_mode_entry must hold session_mode_states_io",
         ),
+        // round-12 L7-6：第三个 durable 读者（round-11 修复项）此前缺席
+        // 本位置钉——删掉它的读侧锁不会让任何测试变红。同一形状补齐。
+        (
+            include_str!("sidecars.rs"),
+            "pub fn durable_pinned_sessions",
+            "let _io = self.pinned_sessions_io.lock();",
+            "durable_pinned_sessions must hold pinned_sessions_io",
+        ),
     ] {
         let start = source
             .find(reader_marker)

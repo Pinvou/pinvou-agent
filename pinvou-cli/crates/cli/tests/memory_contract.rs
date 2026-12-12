@@ -41,7 +41,7 @@ fn seed_pending_row_raw(home: &HomeGuard, id: &str, kind: &str, content: &str) -
         topic: String::new(),
         content: content.to_owned(),
         source: "contract-test".to_owned(),
-        status: "pending".to_owned(),
+        status: "pending_confirm".to_owned(),
         seen_count: 1,
         created_at: now.to_rfc3339(),
         updated_at: now.to_rfc3339(),
@@ -2516,8 +2516,10 @@ fn memory_pending_confirm_refuses_block_marker_content_before_materializing() {
     let _guard = env_lock();
     let home = temp_home("confirm-marker");
 
-    // The fixture writes through the feature writer itself (the same way the
-    // GUI's ungated path would enqueue it), bypassing the CLI add gate.
+    // The fixture writes the queue file directly (seed_pending_row_raw):
+    // the round-11 enqueue gate refuses marker-bearing candidates by design,
+    // so an ungated writer — an older build, a non-Pinvou process, or a hand
+    // edit — is exactly the residue the CLI confirm-side guard pins here.
     let row = seed_pending_row_raw(
         &home,
         "pending-raw-marker",

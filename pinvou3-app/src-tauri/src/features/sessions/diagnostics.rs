@@ -309,12 +309,21 @@ fn normalize_frontend_details(value: Option<&Value>) -> Value {
             "status" => allowed_enum(
                 Some(value),
                 &[
+                    // round-12 L21-2：与 JS 侧 ENUM_FIELDS.status /
+                    // connection_status 白名单同批对齐到 12 值——终态
+                    // （revoked/replaced/denied/incompatible_desktop/
+                    // credentials_missing）此前会在桌面侧被拒。
                     "connected",
                     "connecting",
+                    "credentials_missing",
+                    "denied",
                     "desktop_offline",
                     "error",
                     "idle",
+                    "incompatible_desktop",
                     "local",
+                    "replaced",
+                    "revoked",
                     "unknown",
                 ],
             )

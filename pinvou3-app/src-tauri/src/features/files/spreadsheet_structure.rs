@@ -959,8 +959,7 @@ fn ods_materialization_bound(content_xml: &str) -> u64 {
                 let local = element.local_name();
                 let name = local.as_ref();
                 if name == "table-cell" || name == "covered-table-cell" {
-                    let repeats = match attr_raw_first(&element, "table:number-columns-repeated")
-                    {
+                    let repeats = match attr_raw_first(&element, "table:number-columns-repeated") {
                         Ok(Some(raw)) => raw.trim().parse::<u64>().unwrap_or(1),
                         Ok(None) => 1,
                         Err(()) => 1,
@@ -972,16 +971,11 @@ fn ods_materialization_bound(content_xml: &str) -> u64 {
                     // boolean-value/currency… 中 reader 只认其中一部分，
                     // 多记只抬高上界）。table:formula 不算——reader 的
                     // get_range 只按 Data 非空定包围盒，公式格是 Data::Empty。
-                    let saw_content = element
-                        .attributes()
-                        .with_checks(false)
-                        .any(|attribute| {
-                            attribute
-                                .map(|attribute| {
-                                    attribute.key.as_ref().starts_with("office:")
-                                })
-                                .unwrap_or(false)
-                        });
+                    let saw_content = element.attributes().with_checks(false).any(|attribute| {
+                        attribute
+                            .map(|attribute| attribute.key.as_ref().starts_with("office:"))
+                            .unwrap_or(false)
+                    });
                     cell_stack.push((capped, saw_content));
                     continue;
                 }
@@ -997,7 +991,8 @@ fn ods_materialization_bound(content_xml: &str) -> u64 {
                     if saw_content {
                         // 冲销待定的空 repeat（reader 在非空格落位前以帽
                         // 冲销空 repeat，它们占真实列位、推进包围盒）。
-                        let capped_empty = pending_empty.min(ODS_MAX_COLUMNS.saturating_sub(position));
+                        let capped_empty =
+                            pending_empty.min(ODS_MAX_COLUMNS.saturating_sub(position));
                         position += capped_empty;
                         pending_empty = 0;
                         position += capped;
@@ -1035,11 +1030,9 @@ fn ods_materialization_bound(content_xml: &str) -> u64 {
         // 物化为空。空 repeat 不得进入求和。
         return 0;
     };
-    row_repeats
-        .iter()
-        .fold(0u64, |total, repeats| {
-            total.saturating_add(repeats.saturating_mul(col_width))
-        })
+    row_repeats.iter().fold(0u64, |total, repeats| {
+        total.saturating_add(repeats.saturating_mul(col_width))
+    })
 }
 
 fn read_zip_text<R: Read + Seek>(
@@ -2049,7 +2042,10 @@ mod tests {
 </office:document-content>"#;
         let bytes = xlsx_fixture(&[
             ("content.xml", content),
-            ("META-INF/manifest.xml", r#"<?xml version="1.0"?><manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0"><manifest:file-entry manifest:full-path="/"/></manifest:manifest>"#),
+            (
+                "META-INF/manifest.xml",
+                r#"<?xml version="1.0"?><manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0"><manifest:file-entry manifest:full-path="/"/></manifest:manifest>"#,
+            ),
         ]);
         // 非空格最大列位：16000 个空 repeat 冲销后落位在 16000（0 基
         // 16000）→ 全局列宽 16001；行 repeat 9000000 × 16001 ≈ 1.44e11
@@ -2089,7 +2085,10 @@ mod tests {
 </office:document-content>"#;
         let bytes = xlsx_fixture(&[
             ("content.xml", content),
-            ("META-INF/manifest.xml", r#"<?xml version="1.0"?><manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0"><manifest:file-entry manifest:full-path="/"/></manifest:manifest>"#),
+            (
+                "META-INF/manifest.xml",
+                r#"<?xml version="1.0"?><manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0"><manifest:file-entry manifest:full-path="/"/></manifest:manifest>"#,
+            ),
         ]);
         // 非空格止于第 2 列（0 基 1）→ 列宽 2；行 repeat 4000 × 2 + 首行
         // 1 × 2 = 8002 ≤ 4M → NotApplicable 放行（值与公式都不受影响）。
@@ -2268,10 +2267,7 @@ mod tests {
             &[("xl/worksheets/sheet1.xml", worksheet)],
         );
         let limits = xlsx_formula_span_limits(&bytes);
-        assert_eq!(
-            xlsx_values_span_map(&bytes).get("Map"),
-            Some(&(2, 2))
-        );
+        assert_eq!(xlsx_values_span_map(&bytes).get("Map"), Some(&(2, 2)));
         assert!(values_extraction_allowed(&limits, "Map"));
         assert!(formula_extraction_allowed(&limits, "Map"));
     }
@@ -2579,7 +2575,10 @@ mod tests {
         // the exact reader span (from_sparse bounds (0,0)-(2,1) → (3, 2));
         // the old (4, 2) pin carried a one-row drift from keeping the
         // `<row r>` attribute 1-based.
-        assert_eq!(formula_cell_span(basics).map(|spans| spans.formulas), Some((3, 2)));
+        assert_eq!(
+            formula_cell_span(basics).map(|spans| spans.formulas),
+            Some((3, 2))
+        );
 
         // Self-closing cells also advance the running column (the reader
         // config expands empty elements), so a run of `<c/>` placeholders
@@ -2589,7 +2588,10 @@ mod tests {
             </sheetData></worksheet>";
         // A1 sets col 0 → advance 1; two bare `<c/>` advance to 3; the
         // formula cell sits at (0,3) → span (1, 4).
-        assert_eq!(formula_cell_span(placeholders).map(|spans| spans.formulas), Some((1, 4)));
+        assert_eq!(
+            formula_cell_span(placeholders).map(|spans| spans.formulas),
+            Some((1, 4))
+        );
 
         // The attack shape: one cheap `<row r="1048576">` attribute moves
         // 95 r-less formula cells to row 1048576 — well under calamine's
@@ -2655,7 +2657,10 @@ mod tests {
             <row r=\"1\"><c r=\"A1\"><f>1</f></c></row>\
             <row r=\"A1048576\"><c r=\"CO1\"><f>1</f></c><c><f>1</f></c></row>\
             </sheetData></worksheet>";
-        assert_eq!(formula_cell_span(attack).map(|spans| spans.formulas), Some((1_048_576, 94)));
+        assert_eq!(
+            formula_cell_span(attack).map(|spans| spans.formulas),
+            Some((1_048_576, 94))
+        );
 
         // `xml:r` 前缀键：reader 的 raw 全键匹配不认它——纯数字的真 `r`
         // 必须胜出；旧 local-name 匹配会让 `xml:r="1"` 首位命中、把行号
@@ -2664,7 +2669,10 @@ mod tests {
         let decoy = "<worksheet><sheetData>\
             <row xml:r=\"1\" r=\"1048576\"><c><f>1</f></c></row>\
             </sheetData></worksheet>";
-        assert_eq!(formula_cell_span(decoy).map(|spans| spans.formulas), Some((1_048_576, 1)));
+        assert_eq!(
+            formula_cell_span(decoy).map(|spans| spans.formulas),
+            Some((1_048_576, 1))
+        );
     }
 
     /// reader 对解析失败的 `<row r>` 以 `get_row(r)?` 中止整表公式读取

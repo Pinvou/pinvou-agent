@@ -777,9 +777,9 @@ mod tests {
         );
     }
 
-    // Message came from the commands prelude while save_session_messages was
-    // alive; the prelude re-export died with it, so the test helpers import
-    // it directly.
+    // Message 由 commands prelude 重导出提供（round-11 minor 集群为
+    // save_session_messages 的 `Vec<Message>` 形参重新加回了该 re-export，
+    // 生产路径 sessions.rs 也在消费）；测试助手为与生产同源而走同一入口。
     use deepseek_tui::models::Message;
     // git 可用性探测与 feature 层测试共用（features/code_checkpoints 内唯一实现）。
     use checkpoints::git_available;

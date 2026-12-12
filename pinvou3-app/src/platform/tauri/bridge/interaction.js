@@ -366,7 +366,8 @@ async function submitUserInput(itemId, toolCallId, answers, questions) { return 
   async function cancelUserInput(itemId, toolCallId) {
     const sid = state.activeSessionId;
     if (!sid) return;
-    try { await invoke("cancel_user_input", { toolCallId, sessionId: sid }); } catch { /* no-op by design; see surrounding context */ }
+    // 取消失败按设计吞掉：卡片清理由后端超时兜底（round-12 L20-3 恢复丢失的理由）。
+    try { await invoke("cancel_user_input", { toolCallId, sessionId: sid }); } catch { /* 后端超时兜底 */ }
     patchItemByIdFor(sid, itemId, { resolved: true, cardState: "cancelled" });
     notify();
   }

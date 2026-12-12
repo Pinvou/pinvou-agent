@@ -599,8 +599,11 @@ pub(crate) fn recycle_upload_package(
 /// import → recycle → store), serializing the restore chain (take_back
 /// → registration rebuild → supply) against concurrent same-id **skill-channel**
 /// imports — the lock is taken before take_back so a concurrent import's
-/// "rename → backup re-baseline" cannot interleave; `install_upload`
-/// takes only the global transaction lock and does not re-enter this one.
+/// "rename → backup re-baseline" cannot interleave. restore itself holds
+/// the global market flock and goes through `install_upload_under_global_flock`
+/// (the skip-op-lock variant); the op-lock-taking `install_upload` sibling
+/// must never be called while holding the flock (round-12 L9-2: the old
+/// sentence described the pre-funnel contract).
 /// Round-33 minor 2 (review #455), stated the honest way (same style as
 /// mod.rs's boundary note): the **MCP channel's uninstall holds only the
 /// transaction lock** and its consent cleanup takes no per-id lock, so the two
