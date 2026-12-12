@@ -437,6 +437,26 @@ fn is_ledger_closed(resolution: Option<&str>) -> bool {
     matches!(resolution, Some("accept") | Some("confirmed"))
 }
 
+/// Outcome of the bounded ledger read, kept distinguishable so the
+/// reconcile → free-critique flip caused by the read bound is never silent
+/// (r18 limits audit follow-up). An absent ledger is the normal first-summon
+/// case and stays quiet; a refused read — over the 16 MiB state-file cap, or
+/// a non-regular file — is the one case that changes the review mode, so the
+/// caller must be able to see it.
+enum LedgerRead {
+    Bytes(Vec<u8>),
+    Absent,
+    Refused(std::io::ErrorKind),
+}
+
+fn read_ledger_bytes(path: &Path) -> LedgerRead {
+    match crate::platform::filesystem::read_private_data_file_bytes(path) {
+        Ok(bytes) => LedgerRead::Bytes(bytes),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => LedgerRead::Absent,
+        Err(error) => LedgerRead::Refused(error.kind()),
+    }
+}
+
 /// 读 sidecar(`pinvou_reviews.json`)里针对同一产出物的最近一轮账目(issues)。有则进
 /// 核账模式（§5，激活原未做项「连续召唤接续」）。sidecar 由前端 recordPinvouReview 落盘，后端只读。
 /// 读失败/解析失败静默降级为自由批评（返回 None）——刻意为之并在此记载：账目
@@ -453,11 +473,23 @@ fn read_prior_ledger(
     // the ledger grows one entry per settle and the frontend writer never
     // trims it, so this was the summon lane's last unbounded read. The
     // hardened primitive adds the regular-file/no-follow gate and re-checks
-    // the 16 MiB state-file cap past the open-time gate; over-cap or
-    // unreadable degrades to None per the documented silent-degrade
-    // semantics above (a wedged ledger cannot block the summon, and the
-    // next settle's overwrite still heals it).
-    let bytes = crate::platform::filesystem::read_private_data_file_bytes(&path).ok()?;
+    // the 16 MiB state-file cap past the open-time gate. The summon still
+    // degrades to free critique on a refusal (a wedged ledger cannot block
+    // the summon, and the next settle's overwrite still heals it), but the
+    // refusal is no longer indistinguishable from "no ledger yet": it is
+    // logged, because this is the one bound in the lane whose outcome
+    // changes the review mode.
+    let bytes = match read_ledger_bytes(&path) {
+        LedgerRead::Bytes(bytes) => bytes,
+        LedgerRead::Absent => return None,
+        LedgerRead::Refused(kind) => {
+            log::warn!(
+                "[pinvou3][review] prior ledger read refused ({kind:?}); this \
+                 summon degrades to free critique instead of reconcile"
+            );
+            return None;
+        }
+    };
     let txt = String::from_utf8(bytes).ok()?;
     let arr: Vec<Value> = serde_json::from_str(&txt).ok()?;
     ledger_from_entries(&arr, artifact_path, current_pos)
@@ -3870,10 +3902,36 @@ mod tests {
         let source = include_str!("mod.rs");
         let prod_end = source.find("mod tests {").expect("tests module present");
         assert!(
-            source[..prod_end].contains("read_private_data_file_bytes(&path).ok()"),
+            source[..prod_end].contains("read_private_data_file_bytes(path)"),
             "read_prior_ledger must go through the hardened capped read; \
              reverting it to an unbounded read_to_string re-opens the \
              summon lane's unbounded sidecar read (r17 review K-1)"
+        );
+    }
+
+    /// r18 limits audit follow-up: the 16 MiB bound must not flip reconcile →
+    /// free critique indistinguishably from "no ledger yet". The read outcome
+    /// keeps the two apart; collapsing them (the old `.ok()?`) re-opens the
+    /// silent mode flip this test pins.
+    #[test]
+    fn prior_ledger_read_distinguishes_refusal_from_absence() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("pinvou_reviews.json");
+        assert!(
+            matches!(read_ledger_bytes(&path), LedgerRead::Absent),
+            "a missing ledger is the quiet first-summon case"
+        );
+        // One byte past the platform's 16 MiB private-state read cap.
+        let over_cap = vec![b' '; 16 * 1024 * 1024 + 1];
+        std::fs::write(&path, &over_cap).expect("write over-cap ledger");
+        assert!(
+            matches!(read_ledger_bytes(&path), LedgerRead::Refused(_)),
+            "an over-cap ledger must be a visible refusal, not an absent ledger"
+        );
+        std::fs::write(&path, b"[]").expect("write small ledger");
+        assert!(
+            matches!(read_ledger_bytes(&path), LedgerRead::Bytes(ref bytes) if bytes == b"[]"),
+            "a readable ledger must still yield its bytes"
         );
     }
 

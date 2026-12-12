@@ -450,7 +450,6 @@ pub async fn read_artifact_image_b64(path: String) -> Result<String, String> {
 /// validate_user_path 防路径穿越；跨平台（zip 纯 Rust，Windows/Linux 一致）。
 #[tauri::command]
 pub async fn read_artifact_thumbnail(path: String) -> Result<Option<String>, String> {
-    use std::io::Read;
     let p = validate_user_path(&path).map_err(|_| "路径不允许".to_string())?;
     if !p.is_file() {
         return Ok(None);
@@ -470,11 +469,15 @@ pub async fn read_artifact_thumbnail(path: String) -> Result<Option<String>, Str
             Ok(e) => e,
             Err(_) => continue,
         };
-        if entry.size() > 25_000_000 {
-            return Ok(None);
-        }
-        let mut buf = Vec::new();
-        if entry.read_to_end(&mut buf).is_err() || buf.is_empty() {
+        let declared_size = entry.size();
+        let buf = match read_thumbnail_entry_bounded(&mut entry, declared_size) {
+            Ok(Some(buf)) => buf,
+            // Over the cap (declared or actually inflated): compact card.
+            Ok(None) => return Ok(None),
+            // A read failure keeps trying the next thumbnail name.
+            Err(_) => continue,
+        };
+        if buf.is_empty() {
             continue;
         }
         let mime = if name.ends_with(".png") {
@@ -489,6 +492,29 @@ pub async fn read_artifact_thumbnail(path: String) -> Result<Option<String>, Str
         return Ok(Some(format!("data:{mime};base64,{b64}")));
     }
     Ok(None)
+}
+
+/// Bounded read of one zip thumbnail entry. `declared_size` is only the
+/// zip header's claim: a crafted archive can declare a small size and still
+/// inflate past it, so the read itself goes through the shared
+/// `read_capped` (`Take(cap + 1)`) instead of an unbounded `read_to_end`
+/// (r18 limits audit follow-up — the same "declared size then unbounded
+/// read" shape the text and image lanes in this file already closed).
+/// `Ok(None)` = over cap, declared or actual → the caller falls back to the
+/// compact card, the outcome the declared-size guard already had; `Err` = a
+/// read failure, which keeps trying the next thumbnail name.
+fn read_thumbnail_entry_bounded<R: std::io::Read>(
+    entry: &mut R,
+    declared_size: u64,
+) -> std::io::Result<Option<Vec<u8>>> {
+    if declared_size > MAX_ARTIFACT_IMAGE_BYTES {
+        return Ok(None);
+    }
+    match crate::platform::filesystem::read_capped(entry, MAX_ARTIFACT_IMAGE_BYTES) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::InvalidData => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 pub(crate) fn artifact_info_impl(path: &str) -> Result<ArtifactInfo, String> {
@@ -1310,5 +1336,115 @@ mod artifact_read_cap_pins {
     #[test]
     fn artifact_image_byte_cap_stays_at_25mb() {
         assert_eq!(MAX_ARTIFACT_IMAGE_BYTES, 25_000_000);
+    }
+}
+
+#[cfg(test)]
+mod thumbnail_read_tests {
+    use super::{MAX_ARTIFACT_IMAGE_BYTES, read_thumbnail_entry_bounded};
+
+    /// A zip entry whose header lies: the declared size is small while the
+    /// stream yields far more. Counts what was actually consumed so a test
+    /// can prove the read stopped at the cap instead of draining the entry.
+    struct LyingEntry {
+        left: u64,
+        consumed: u64,
+    }
+
+    impl std::io::Read for LyingEntry {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.left == 0 {
+                return Ok(0);
+            }
+            let n = buf.len().min(self.left as usize);
+            buf[..n].fill(b'x');
+            self.left -= n as u64;
+            self.consumed += n as u64;
+            Ok(n)
+        }
+    }
+
+    /// r18 limits audit follow-up: the thumbnail lane guarded only the zip
+    /// header's declared size and then read the entry unbounded. A header that
+    /// under-declares must neither inflate past the cap into memory nor be
+    /// returned as a thumbnail.
+    #[test]
+    fn thumbnail_entry_read_stops_at_the_cap_when_the_header_lies() {
+        let mut entry = LyingEntry {
+            left: MAX_ARTIFACT_IMAGE_BYTES + 4096,
+            consumed: 0,
+        };
+        match read_thumbnail_entry_bounded(&mut entry, 1024) {
+            Ok(None) => {}
+            other => panic!("an entry inflating past the cap must be refused, got {other:?}"),
+        }
+        assert!(
+            entry.consumed <= MAX_ARTIFACT_IMAGE_BYTES + 1,
+            "the read must stop at cap + 1, consumed {}",
+            entry.consumed
+        );
+    }
+
+    #[test]
+    fn thumbnail_entry_over_cap_declared_size_is_refused_without_reading() {
+        let mut entry = LyingEntry {
+            left: 8,
+            consumed: 0,
+        };
+        match read_thumbnail_entry_bounded(&mut entry, MAX_ARTIFACT_IMAGE_BYTES + 1) {
+            Ok(None) => {}
+            other => panic!("a declared size over the cap must be refused, got {other:?}"),
+        }
+        assert_eq!(entry.consumed, 0, "the declared-size guard must not read a byte");
+    }
+
+    #[test]
+    fn thumbnail_entry_under_cap_returns_the_bytes() {
+        let mut entry = std::io::Cursor::new(b"jpeg-bytes".to_vec());
+        let buf = read_thumbnail_entry_bounded(&mut entry, 10)
+            .expect("read")
+            .expect("an under-cap entry must yield bytes");
+        assert_eq!(buf, b"jpeg-bytes");
+    }
+
+    #[test]
+    fn thumbnail_entry_read_error_stays_an_error() {
+        struct Failing;
+        impl std::io::Read for Failing {
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("boom"))
+            }
+        }
+        let mut entry = Failing;
+        assert!(
+            read_thumbnail_entry_bounded(&mut entry, 10).is_err(),
+            "a read failure must stay an error so the caller tries the next \
+             thumbnail name instead of treating it as an over-cap entry"
+        );
+    }
+
+    /// The command must keep routing the entry through the bounded helper and
+    /// must share the image cap instead of a second literal.
+    #[test]
+    fn thumbnail_lane_stays_on_the_bounded_entry_read() {
+        let source = include_str!("artifacts.rs");
+        let prod_end = source
+            .find("mod visual_cache_tests {")
+            .expect("tests module present");
+        let prod = &source[..prod_end];
+        assert!(
+            prod.contains("read_thumbnail_entry_bounded(&mut entry, declared_size)"),
+            "the thumbnail lane must read the zip entry through the bounded \
+             helper; an inline unbounded read re-opens the crafted-archive hole"
+        );
+        assert!(
+            !prod.contains("entry.read_to_end(&mut buf)"),
+            "the thumbnail lane must not read a zip entry unbounded"
+        );
+        assert!(
+            !prod.contains("> 25_000_000"),
+            "the thumbnail lane must share MAX_ARTIFACT_IMAGE_BYTES, not a \
+             second literal that can drift from it"
+        );
     }
 }
