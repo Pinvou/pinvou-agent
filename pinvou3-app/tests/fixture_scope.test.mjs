@@ -221,7 +221,7 @@ test('a persistently locked sentinel leaves the directory in place without faili
   fs.rmSync(directory.path, OWNED_DIRECTORY_REMOVAL);
 });
 
-test('a real EACCES on the sentinel leaves the directory in place', { skip: process.getuid?.() === 0 && 'root can read a 000-mode file, so EACCES cannot be exercised' }, () => {
+test('a real EACCES on the sentinel leaves the directory in place', { skip: (process.getuid?.() === 0 || process.platform === 'win32') && 'root can read a 000-mode file, and the Windows read-only attribute does not block reads, so EACCES cannot be exercised here' }, () => {
   const directory = ownedDirectory('eacces');
   const sentinel = path.join(directory.path, '.pinvou-owned-sentinel');
   fs.chmodSync(sentinel, 0o000);
