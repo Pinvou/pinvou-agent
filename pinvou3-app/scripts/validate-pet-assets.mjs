@@ -115,9 +115,15 @@ async function loadRegistry(registrySource, manifest) {
 
 // One message shape for every symlink refusal: the tree-relative path is
 // separator-normalized so Windows reports the same forward-slash form the
-// CI leg pins (the raw relative path carries native separators there).
+// CI leg pins (the raw relative path carries native separators there). A
+// target outside the asset tree renders as a misleading `../../` crawl, so
+// those print the absolute target path (forward-slash normalized) instead.
 function symlinkRefusal(filePath) {
-  return `symlinked entry is not allowed in the pet asset tree: ${path.relative(assetRoot, filePath).replaceAll('\\', '/')}`;
+  const relative = path.relative(assetRoot, filePath).replaceAll('\\', '/');
+  if (relative.startsWith('../')) {
+    return `symlinked entry is not allowed in the pet asset tree: ${filePath.replaceAll('\\', '/')}`;
+  }
+  return `symlinked entry is not allowed in the pet asset tree: ${relative}`;
 }
 
 async function listWebpFiles(directory) {
@@ -133,6 +139,15 @@ async function listWebpFiles(directory) {
       continue;
     }
     if (entry.isDirectory()) {
+      // A DIRECTORY named `*.webp` (case-insensitive) used to ride through:
+      // the scan recursed into it, found no regular .webp files inside, and
+      // the exact-set comparison never saw it — while a same-named FIFO was
+      // refused as non-regular below. Refuse it outright instead of walking
+      // in: a webp-named directory is not a servable asset either.
+      if (entry.name.toLowerCase().endsWith('.webp')) {
+        errors.push(`webp-named directory is not allowed in the pet asset tree: ${path.relative(assetRoot, entryPath).replaceAll('\\', '/')}`);
+        continue;
+      }
       files.push(...await listWebpFiles(entryPath));
     } else if (entry.isFile()) {
       if (entry.name.toLowerCase().endsWith('.webp')) {
@@ -151,6 +166,21 @@ async function listWebpFiles(directory) {
     }
   }
   return files;
+}
+
+// A renderer honors the VP8X canvas, not the payload chunk's dimensions, so
+// an extended-format file whose real image chunk disagrees with the canvas is
+// two different images depending on the consumer (canvas 100x100 + payload
+// 192x208 used to pass the cover check while renderers showed 100x100).
+// Plain VP8/VP8L files carry no VP8X and are unaffected.
+function checkedImageDimensions(extendedCanvas, dimensions) {
+  if (extendedCanvas
+    && (extendedCanvas.width !== dimensions.width || extendedCanvas.height !== dimensions.height)) {
+    throw new Error(
+      `WebP VP8X canvas ${extendedCanvas.width}x${extendedCanvas.height} does not match the image payload ${dimensions.width}x${dimensions.height}`,
+    );
+  }
+  return dimensions;
 }
 
 function webpDimensions(buffer) {
@@ -193,17 +223,17 @@ function webpDimensions(buffer) {
     }
     if (type === 'VP8L' && size >= 5 && buffer[data] === 0x2f) {
       const bits = buffer.readUInt32LE(data + 1);
-      return {
+      return checkedImageDimensions(extendedCanvas, {
         width: 1 + (bits & 0x3fff),
         height: 1 + ((bits >>> 14) & 0x3fff),
-      };
+      });
     }
     if (type === 'VP8 ' && size >= 10
       && buffer[data + 3] === 0x9d && buffer[data + 4] === 0x01 && buffer[data + 5] === 0x2a) {
-      return {
+      return checkedImageDimensions(extendedCanvas, {
         width: buffer.readUInt16LE(data + 6) & 0x3fff,
         height: buffer.readUInt16LE(data + 8) & 0x3fff,
-      };
+      });
     }
 
     offset = data + size + (size % 2);

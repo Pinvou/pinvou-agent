@@ -253,7 +253,10 @@ function checkedSpawn(spawn, command, args, options, label) {
   return result;
 }
 
-function validateNodeRuntime(nodeExecutable, { environment, spawn } = {}) {
+function validateNodeRuntime(nodeExecutable, { environment, spawn = spawnSync } = {}) {
+  // Same spawn default as the prepare siblings: this function is exported,
+  // so a no-options call used to crash on `spawn is not a function` before
+  // reaching the Node check.
   if (!nonemptyFile(nodeExecutable)) {
     throw new Error(`Codex Bridge 缺少可用 Node：${nodeExecutable}`);
   }

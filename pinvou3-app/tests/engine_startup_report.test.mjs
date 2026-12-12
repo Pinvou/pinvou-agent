@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -392,6 +393,114 @@ test('a corrupt user_start timestamp degrades to legacy rows (round-8)', async (
   } finally {
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test('a corrupt acquire total_ms must not produce a sample (round-9)', async () => {
+  // total_ms is strict-parsed like the stamps: `Number(true)` used to
+  // fabricate a plausible 1 ms sample and a numeric string was silently
+  // coerced. A non-finite-number total_ms now degrades the WHOLE sample
+  // (skip) — the same fail-visible direction as the corrupt stamps
+  // degrading to legacy rows. Reverting to bare Number() turns this red:
+  // `true` would produce a 1 ms cold sample.
+  const corrupt = [
+    ['boolean-true', true],
+    ['numeric-string', '12000'],
+  ];
+  for (const [label, value] of corrupt) {
+    const root = await mkdtemp(path.join(os.tmpdir(), `pinvou-total-corrupt-${label}-`));
+    try {
+      const session = path.join(root, 'private-session-id');
+      await mkdir(session);
+      const events = turnEvents(`corrupt-total-${label}`, 'cold', 420, 1_000).split('\n')
+        .map((line) => {
+          const event = JSON.parse(line);
+          if (event.engine_startup) {
+            event.engine_startup.engine_acquire.total_ms = value;
+          }
+          return JSON.stringify(event);
+        })
+        .join('\n');
+      await writeFile(path.join(session, 'timing_events.jsonl'), events);
+      const samples = await collectEngineStartupSamples(root);
+      assert.equal(samples.length, 0,
+        `${label}: a corrupt total_ms must skip the sample, not fabricate one`);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  }
+});
+
+test('a corrupt stage value must omit the stage key instead of merging as a 0 ms bucket (round-9)', async () => {
+  // `Number(turn.acquire[stage]) || 0` used to coerce a corrupt stage value
+  // (a boolean became 1, an empty array became 0) into a bucket
+  // indistinguishable from a genuine instant stage. A non-finite-number
+  // stage now omits the key: summarizeEngineStartup aggregates each stage
+  // through distribution(), which filters non-finite entries, so the
+  // omitted stage shrinks its own sample count while the row keeps one
+  // entry per known stage and a genuine zero control still counts. Dropping
+  // the strict filter turns this red (the corrupt stage re-merges as a 0/1).
+  const corrupt = [
+    ['boolean-true', true],
+    ['numeric-string', '7'],
+  ];
+  for (const [label, value] of corrupt) {
+    const root = await mkdtemp(path.join(os.tmpdir(), `pinvou-stage-corrupt-${label}-`));
+    try {
+      const session = path.join(root, 'private-session-id');
+      await mkdir(session);
+      await writeFile(path.join(session, 'timing_events.jsonl'), [
+        JSON.stringify({ event: 'user_start', turn_id: 'stage-turn', timestamp: 1_000 }),
+        JSON.stringify({
+          event: 'assistant_done',
+          turn_id: 'stage-turn',
+          timestamp: 1_520,
+          engine_startup: {
+            engine_ready_timestamp: 1_505,
+            engine_turn_started_timestamp: 1_510,
+            first_output_timestamp: 1_545,
+            engine_acquire: {
+              kind: 'cold',
+              total_ms: 420,
+              runtime_lock_ms: 0,
+              prepare_model_ms: 2,
+              spawn_engine_ms: value,
+            },
+          },
+        }),
+      ].join('\n'));
+      const samples = await collectEngineStartupSamples(root);
+      assert.equal(samples.length, 1, `${label}: the row itself must still collect`);
+      assert.equal('spawn_engine_ms' in samples[0].stages, false,
+        `${label}: the corrupt stage key must be omitted, not coerced`);
+      assert.equal(samples[0].stages.runtime_lock_ms, 0,
+        `${label}: genuine zero stages stay intact`);
+      const report = summarizeEngineStartup(samples);
+      assert.equal(report.groups.cold.stages.spawn_engine_ms.count, 0,
+        `${label}: the corrupt stage must not merge into the distribution as a 0/1 ms bucket`);
+      assert.equal(report.groups.cold.stages.runtime_lock_ms.count, 1,
+        `${label}: the genuine zero control must still count`);
+      assert.equal(report.groups.cold.stages.runtime_lock_ms.p50_ms, 0,
+        `${label}: the genuine zero control must keep its value`);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  }
+});
+
+test('importing the entry under node -e must not crash on the CLI main block', () => {
+  // The main block used to evaluate pathToFileURL(process.argv[1]) even when
+  // argv[1] is undefined (`node -e`, the REPL), throwing a bare TypeError
+  // and breaking every import of the module. The audit-compat-style guard
+  // skips the CLI block instead; a revert turns this red.
+  const entryUrl = new URL('../scripts/engine-startup-report.mjs', import.meta.url);
+  const result = spawnSync(process.execPath, [
+    '-e',
+    `import(${JSON.stringify(entryUrl.href)}).then(() => process.stdout.write('imported-clean'))`,
+  ], { encoding: 'utf8', timeout: 60_000 });
+  assert.equal(result.status, 0, `the module must import cleanly: ${result.stderr}`);
+  assert.equal(result.stdout, 'imported-clean',
+    'the CLI main block must not run when argv[1] is missing');
+  assert.doesNotMatch(result.stderr, /TypeError/);
 });
 
 test('computes max without spreading an unbounded sample array', () => {

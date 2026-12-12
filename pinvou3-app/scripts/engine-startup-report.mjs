@@ -108,10 +108,16 @@ export async function collectEngineStartupSamples(input) {
   const samples = [];
   for (const turn of turns.values()) {
     const kind = turn.acquire?.kind;
-    if (!KINDS.includes(kind) || !Number.isFinite(Number(turn.acquire.total_ms))) continue;
+    // Strict like the stamps: total_ms is app-written i64 milliseconds, and
+    // `Number(true)` used to fabricate a 1 ms sample while a numeric string
+    // was silently coerced. A non-finite-number total_ms degrades the whole
+    // sample (skip), the same fail-visible direction as the corrupt stamps
+    // degrading to legacy rows.
+    const totalMs = optionalNumber(turn.acquire?.total_ms);
+    if (!KINDS.includes(kind) || totalMs === null) continue;
     samples.push({
       kind,
-      total_ms: Number(turn.acquire.total_ms),
+      total_ms: totalMs,
       send_to_ready_ms: Number.isFinite(turn.userStart) && Number.isFinite(turn.engineReady)
         ? Math.max(0, turn.engineReady - turn.userStart)
         : null,
@@ -138,7 +144,19 @@ export async function collectEngineStartupSamples(input) {
       send_to_first_output_ms: Number.isFinite(turn.userStart) && Number.isFinite(turn.firstOutput)
         ? Math.max(0, turn.firstOutput - turn.userStart)
         : null,
-      stages: Object.fromEntries(STAGES.map(stage => [stage, Number(turn.acquire[stage]) || 0])),
+      // Strict like the stamps: `Number(turn.acquire[stage]) || 0` used to
+      // coerce a corrupt stage value (a boolean, say) into 0, merging it
+      // with genuine instant-stage zeros. A non-finite-number stage instead
+      // omits the key: summarizeEngineStartup aggregates each stage through
+      // distribution(), which filters non-finite entries, so an omitted key
+      // shrinks that stage's own sample count (fail-visible, like the legacy
+      // pairs) while the row keeps one entry per known stage and the other
+      // stages stay intact. Omitting is the least-invasive degrade here —
+      // the stages object is only ever read per known stage name, never
+      // iterated, so no consumer sees a changed row shape.
+      stages: Object.fromEntries(STAGES
+        .filter(stage => optionalNumber(turn.acquire[stage]) !== null)
+        .map(stage => [stage, turn.acquire[stage]])),
     });
   }
   return samples;
@@ -287,7 +305,10 @@ async function main() {
   process.stdout.write(`${options.json ? JSON.stringify(report, null, 2) : formatEngineStartupReport(report)}\n`);
 }
 
-if (import.meta.url === pathToFileURL(process.argv[1]).href) {
+// Same guard as audit-compat.mjs: under `node -e`/the REPL argv[1] is
+// undefined and pathToFileURL would throw a bare TypeError, breaking every
+// import of this module — skip the CLI main block instead.
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   try {
     await main();
   } catch (error) {
