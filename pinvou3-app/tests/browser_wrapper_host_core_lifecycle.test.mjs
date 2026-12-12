@@ -176,6 +176,12 @@ function driveWrapper(root, env = {}) {
       PINVOU3_BROWSER_SESSION_TOKEN: SESSION_TOKEN,
       ...env,
     },
+    // Spawn-heavy path (worker + wrapper + fake-MCP startup) under
+    // --test-concurrency=4: the driver's 10s default expired on saturated
+    // runners in the sibling windows file (documented flake history), so the
+    // legs here get the same 15s headroom. Leg-specific overrides (45s)
+    // still win.
+    timeoutMs: 15_000,
     collectResponses: true,
   });
   return {
@@ -205,6 +211,10 @@ async function initializeWrapper(wrapper, clientName) {
 // Independent teardown legs: a throwing host.close() or a failing
 // post-shutdown assertion must neither skip child termination and directory
 // removal nor replace the primary body failure.
+// Not cleanupBrowserFixture on purpose: that helper folds the primary into
+// the AggregateError it throws, while these legs must keep rethrowing the
+// primary body failure as the leg's own reported error after logging the
+// teardown diagnostics - a different surfacing contract.
 async function finishLeg({ primary, host, wrapper, root, checks = [] }) {
   const errors = [];
   try { host.close(); } catch (error) { errors.push(error); }
