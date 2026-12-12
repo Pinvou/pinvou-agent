@@ -147,6 +147,12 @@ pub(super) fn ingest_spreadsheet(
         Ok(body) if !body.trim().is_empty() => (Some(body), None),
         other => {
             let fb_err = other.err();
+            // round-13 F-36（B4 审）：守卫拒绝（含 OverBound）不能在 CSV
+            // 回退成功时无声消失——响亮拒绝的承诺在回退成功路径上也必须
+            // 可观察（否则同一个敌意文件会被静默转交给 soffice 解析）。
+            if let Some(refusal) = &fb_err {
+                log::warn!("spreadsheet 解析被拒绝，回退 LibreOffice CSV: {refusal}");
+            }
             match libreoffice_convert_text(path, "csv:Text - txt - csv (StarCalc)", "csv") {
                 Ok(content) => (
                     Some(format!(
@@ -199,13 +205,15 @@ pub(super) fn spreadsheet_text_from_bytes(
     // round-12 M-C：预扫必须在 open **之前**——ODS 的物化就发生在 open
     // 内部（Ods::new 全表预构建，get_range 按 row-repeat × 非空包围盒展开
     // 到 MAX_CELLS=1e8），per-sheet 量程门无效，超界的 ODS 在 open 前整
-    // 文件拒绝（响亮拒绝，绝不静默截断）。
+    // 文件拒绝（响亮拒绝，绝不静默截断）。round-13：OverBound 的判定面
+    // 扩到全部 zip 形（content.xml 预扫不再依赖根 rels、声明尺寸门、
+    // 工作表声明数帽），错误文案同步去 ODS 专名化。
     let formula_span_limits = super::spreadsheet_structure::xlsx_formula_span_limits(bytes);
     if matches!(
         formula_span_limits,
-        super::spreadsheet_structure::FormulaSpanLimits::OdsOverBound
+        super::spreadsheet_structure::FormulaSpanLimits::OverBound
     ) {
-        return Err("ODS 表格内容跨度超过值量程策略，已拒绝解析（内容物化成本超限）".to_string());
+        return Err("表格内容跨度超过值量程策略，已拒绝解析（内容物化成本超限）".to_string());
     }
 
     let mut wb = open_workbook_auto_from_rs(std::io::Cursor::new(bytes))
