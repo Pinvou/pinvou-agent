@@ -378,6 +378,11 @@ npm_ci_for_target() {
     --no-audit
     --no-fund
     --omit=dev
+    # Portable hang bound (same rationale as scripts/ci/npm-ci-bounded.sh):
+    # the `timeout` prefix below is absent on macOS images, and a wedged
+    # registry must fail this step rather than burn the job window.
+    "--fetch-timeout=${NPM_FETCH_TIMEOUT_MS:-120000}"
+    "--fetch-retries=${NPM_FETCH_RETRIES:-2}"
   )
   if [ "$target_os" = "linux" ]; then
     npm_args+=(--libc=glibc)
