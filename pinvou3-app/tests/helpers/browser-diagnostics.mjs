@@ -128,6 +128,13 @@ export function snapshotDocument({ maxCharacters, secretPattern, maskForScreensh
     }
     if (element.matches('textarea, [contenteditable], [data-sensitive], [data-private]')) element.textContent = '[redacted]';
   }
+  // Stamp this exact document so the later screenshot can be bound back to
+  // the snapshot that was validated and masked: the screenshot is a separate
+  // asynchronous operation, and only the id surviving in the live document
+  // proves it belongs to the same document (review P2). Set after the clone,
+  // so the DOM artifact carries no capture bookkeeping.
+  const captureId = globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  document.documentElement.setAttribute('data-pinvou-capture', captureId);
   // Mask the real page only after assertions have finished, for the bounded
   // last-state screenshot. A failed mask means no screenshot is taken.
   if (maskForScreenshot) {
@@ -139,6 +146,7 @@ export function snapshotDocument({ maxCharacters, secretPattern, maskForScreensh
     while ((node = walker.nextNode()) && count++ < 5000) node.data = node.data.replace(new RegExp(secretPattern, 'gi'), '[redacted]');
   }
   return {
+    captureId,
     url: location.href, title: document.title, readyState: document.readyState,
     elements: document.body?.querySelectorAll('*').length || 0,
     scripts: [...document.scripts].slice(-12).map(node => ({ src: node.src, type: node.type })),
@@ -210,8 +218,19 @@ export function observeBrowser(browser, { ledger = process.env.PINVOU_CI_RESOURC
       if (failure) return metadata;
       if (typeof page.screenshot === 'function') {
         const image = await page.screenshot({ type: 'jpeg', quality: 35, fullPage: false });
-        if (image.length <= limits.image) writer.write(`page-${state.number}.jpg`, image);
-        else record({ kind: 'screenshot-skipped', page: state.number, reason: 'image byte limit' });
+        // The screenshot is a separate asynchronous operation: the loopback
+        // checks above cover only the snapshot document, and the page can
+        // navigate while the image resolves (review P2). Retain the image
+        // only when the live document still carries the capture id stamped
+        // by snapshotDocument; a new document, or an evaluate that fails
+        // because the page is gone, skips the image.
+        const liveCaptureId = await page.evaluate(() => document.documentElement?.getAttribute('data-pinvou-capture') ?? null).catch(() => null);
+        if (liveCaptureId === snapshot.captureId) {
+          if (image.length <= limits.image) writer.write(`page-${state.number}.jpg`, image);
+          else record({ kind: 'screenshot-skipped', page: state.number, reason: 'image byte limit' });
+        } else {
+          record({ kind: 'screenshot-skipped', page: state.number, reason: 'document changed since snapshot' });
+        }
       }
     } catch { record({ kind: 'snapshot-unavailable', page: state.number }); }
   };
