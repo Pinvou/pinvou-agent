@@ -1068,11 +1068,14 @@ assert.ok(
 // Search from the loop header, not from the file start: a defense-in-depth
 // pre-validation call outside the loop (e.g. inside New-RuntimeReleaseHttpClient)
 // must not make the in-loop per-hop re-assertion look relocated.
-const perHopAllowlist = releaseAssetsScript.indexOf(
+// Comment-stripped (offset-preserving, so the raw anchors stay valid): a `<#
+// … #>` block comment around the in-loop re-assertion must not satisfy an
+// ordering pin whose message claims every hop is validated.
+const perHopAllowlist = releaseAssetsStripped.indexOf(
   "Assert-RuntimeReleaseUri -Uri $Uri",
   redirectLoopStart,
 );
-const perHopFetch = releaseAssetsScript.indexOf("$client.GetAsync($Uri", redirectLoopStart);
+const perHopFetch = releaseAssetsStripped.indexOf("$client.GetAsync($Uri", redirectLoopStart);
 assert.ok(
   perHopAllowlist > redirectLoopStart &&
     perHopAllowlist < redirectLoopEnd,
@@ -1173,8 +1176,11 @@ assert.match(
   /cancellation\.Register\(delegate \{[\s\S]*?input\.Dispose\(\);/u,
   "cancellation must dispose the token-ignoring content stream so a stalled read unblocks instead of hanging past the budget",
 );
+// Comment-stripped: a block-commented `AllowAutoRedirect = $false` would let
+// .NET auto-follow redirect hops into any host while the raw text still
+// carries the assignment.
 assert.match(
-  releaseAssetsScript,
+  releaseAssetsStripped,
   /AllowAutoRedirect = \$false/u,
   "redirects must be re-asserted through the endpoint allowlist per hop, not followed blindly",
 );
@@ -1196,7 +1202,9 @@ assert.ok(
   allowlistFnStart !== -1 && allowlistFnEnd > allowlistFnStart,
   "the Assert-RuntimeReleaseUri body anchors must resolve (an unresolved end anchor would silently widen the slice to the file tail and pass on unrelated copies)",
 );
-const allowlistFn = releaseAssetsScript.slice(allowlistFnStart, allowlistFnEnd);
+// Comment-stripped at raw offsets: `.includes` pins on raw text survive a
+// block comment wrapped around the whole guard body.
+const allowlistFn = releaseAssetsStripped.slice(allowlistFnStart, allowlistFnEnd);
 assert.ok(
   allowlistFn.includes("-cne 'https'") &&
     allowlistFn.includes("-not $Uri.IsDefaultPort") &&
@@ -1218,7 +1226,10 @@ assert.ok(
   proxyFnStart !== -1 && proxyFnEnd > proxyFnStart,
   "the Get-RuntimeReleaseProxy body anchors must resolve (an unresolved end anchor would silently widen the slice to the file tail and pass on unrelated copies)",
 );
-const proxyFn = releaseAssetsScript.slice(proxyFnStart, proxyFnEnd);
+// Comment-stripped at raw offsets: the scrub and TryParse pins below claim
+// statement anchoring, and a `<# … #>` wrapper around their statements must
+// blank the text instead of satisfying the match.
+const proxyFn = releaseAssetsStripped.slice(proxyFnStart, proxyFnEnd);
 assert.match(
   proxyFn,
   /\$address\.UserName = ''; \$address\.Password = ''/u,
@@ -1246,7 +1257,9 @@ assert.ok(
   clientFnStart !== -1 && clientFnEnd > clientFnStart,
   "the New-RuntimeReleaseHttpClient body anchors must resolve (an unresolved end anchor would silently widen the slice to the file tail and pass on unrelated copies)",
 );
-const clientFn = releaseAssetsScript.slice(clientFnStart, clientFnEnd);
+// Comment-stripped at raw offsets: the UseProxy bypass pin must fail when the
+// statement is block-commented, not match the commented text.
+const clientFn = releaseAssetsStripped.slice(clientFnStart, clientFnEnd);
 assert.match(
   clientFn,
   /\$client\.Timeout = \[TimeSpan\]::FromMinutes\(10\)/u,
@@ -1259,6 +1272,11 @@ assert.ok(
   "the Write-RuntimeReleaseDownload body anchors must resolve (an unresolved end anchor would silently widen the slice to the file tail and pass on unrelated copies)",
 );
 const downloadFn = releaseAssetsScript.slice(downloadFnStart, downloadFnEnd);
+// Comment-stripped at raw offsets: the tunnel-cluster pins below claim
+// statement anchoring, and a `<# … #>` wrapper around a guarded statement
+// (the in-loop re-assertion, the per-hop bypass consult, the bypass verdicts)
+// must blank the text instead of satisfying the match.
+const downloadFnStripped = stripPowerShellComments(downloadFn);
 assert.match(
   downloadFn,
   /\$previousTls = \[Net\.ServicePointManager\]::SecurityProtocol/u,
@@ -1341,7 +1359,9 @@ assert.ok(
   downloadFnHeadStart !== -1 && downloadFnHeadEnd > downloadFnHeadStart,
   "the download request-guard anchors must resolve (an unresolved end anchor would silently widen the slice to the file tail and pass on unrelated copies)",
 );
-const downloadFnHead = releaseAssetsScript.slice(downloadFnHeadStart, downloadFnHeadEnd);
+// Comment-stripped at raw offsets: the request-guard statement pin must fail
+// when the guard is block-commented, not match the commented text.
+const downloadFnHead = releaseAssetsStripped.slice(downloadFnHeadStart, downloadFnHeadEnd);
 assert.match(
   downloadFnHead,
   /if \(\$ExpectedBytes -le 0 -or \$ExpectedBytes -ge 2GB\) \{ throw 'Invalid locked runtime asset size\.' \}/u,
@@ -1358,7 +1378,9 @@ assert.ok(
   downloadLegStart !== -1 && downloadLegEnd > downloadLegStart,
   "the download-leg anchors must resolve (a renamed cache publication call would otherwise widen this slice to the file tail and let the unscoped materialization leg satisfy the pin)",
 );
-const downloadLeg = releaseAssetsScript.slice(downloadLegStart, downloadLegEnd);
+// Comment-stripped at raw offsets: a block-commented post-download re-verify
+// must not satisfy the per-leg pin while unverified bytes enter the cache.
+const downloadLeg = releaseAssetsStripped.slice(downloadLegStart, downloadLegEnd);
 assert.match(
   downloadLeg,
   /if \(-not \(Test-RuntimeReleaseFile -Path \$temporary -Entry \$entry\)\) \{\s*throw "Pinned runtime Release asset size\/SHA256 mismatch/u,
@@ -1500,42 +1522,58 @@ assert.match(
 // redirect moving between hosts with different NO_PROXY verdicts cannot ride
 // a stale decision.
 assert.match(
-  downloadFn,
+  downloadFnStripped,
   /\[string\]\$proxy\.Address\.Scheme -ceq 'https'/u,
   "the tunnel branch must gate on the exact https proxy scheme so http proxies keep the HttpClient branch",
 );
 assert.match(
-  downloadFn,
+  downloadFnStripped,
   /\$bypassPatterns = Get-RuntimeReleaseBypassPatterns/u,
   "NO_PROXY must be evaluated once per download, independently of HTTPS_PROXY (a NO_PROXY-only operator still gets direct hops)",
 );
 assert.match(
-  downloadFn,
+  downloadFnStripped,
   /Test-RuntimeReleaseProxyBypass -Patterns \$bypassPatterns -Uri \$Uri/u,
   "every hop must consult the same bypass patterns before tunneling or defaulting",
 );
+// The bypass CONSULT above is only half the enforcement: the verdict must
+// actually keep bypassed hops out of both branch gates. Pin each gate's full
+// condition so deleting the `-not $bypassed` leg flips red — dropping it from
+// the tunnel gate would CONNECT-tunnel a NO_PROXY-excluded host through the
+// excluded proxy, and dropping it from the client gate would hand the hop to
+// the configured proxy.
 assert.match(
-  downloadFn,
+  downloadFnStripped,
+  /if \(\$null -ne \$proxy -and -not \$bypassed -and \[string\]\$proxy\.Address\.Scheme -ceq 'https'\)/u,
+  "the tunnel branch must stay closed for bypassed hops (dropping -not $bypassed would tunnel NO_PROXY-excluded hosts through the excluded proxy)",
+);
+assert.match(
+  downloadFnStripped,
+  /New-RuntimeReleaseHttpClient -Proxy \$\(if \(\$null -ne \$proxy -and -not \$bypassed\) \{ \$proxy \} else \{ \$null \}\)/u,
+  "the HttpClient branch must pass a null proxy for bypassed hops (dropping -not $bypassed would hand excluded hops to the configured proxy)",
+);
+assert.match(
+  downloadFnStripped,
   /-Direct:\(\$bypassed\)/u,
   "a bypassed hop passes the explicit direct mode down regardless of whether an override exists",
 );
 assert.match(
-  downloadFn,
+  downloadFnStripped,
   /Connect-RuntimeReleaseTunnel -Proxy \$proxy -Target \$Uri -Cancellation \$deadline\.Token/u,
   "the https-proxy hop must be carried by the CONNECT tunnel",
 );
 assert.match(
-  downloadFn,
+  downloadFnStripped,
   /\$tunnel\.SendRequest\(\$Uri, 'pinvou-windows-runtime\/1', \$deadline\.Token\)/u,
   "the tunneled hop must identify itself with the pinned transport user agent",
 );
 assert.match(
-  downloadFn,
+  downloadFnStripped,
   /\$body = \$tunnel\.BodyStream/u,
   "the tunneled body stream must feed the exact-byte copy",
 );
 assert.match(
-  downloadFn,
+  downloadFnStripped,
   /\$tunnel\.ContentLength/u,
   "the tunneled response must cross-check Content-Length against the locked size like the HttpClient branch",
 );
@@ -1727,11 +1765,6 @@ assert.match(
   clientFn,
   /if \(\$Direct\) \{\s*\n\s*\$handler\.UseProxy = \$false/u,
   "an explicit bypass must turn UseProxy off so neither the configured proxy nor the system default sees the hop",
-);
-assert.match(
-  downloadFn,
-  /-Direct:\(\$bypassed\)/u,
-  "the bypassed hop must pass the explicit direct mode down to the client factory (a NO_PROXY-only operator bypasses the system default too)",
 );
 
 assert.match(runtimeWrapper, /runtime-descriptor\.json/);
