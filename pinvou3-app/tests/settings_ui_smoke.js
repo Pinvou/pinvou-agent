@@ -736,8 +736,8 @@ assert.match(
 );
 assert.match(
   settingsViewSource,
-  /const batchSavedKeys = new Set\(endpointGenuineSavedKeys\);[\s\S]{0,900}for \(const key of inFlightModelCreates\.listedGenuine\) batchSavedKeys\.add\(key\);/,
-  "the batch planner must plan from genuine-record keys and join the genuine mirror (a stock-only list opens no empty confirmation)",
+  /const batchSavedKeys = new Set\(endpointGenuineSavedKeys\);[\s\S]{0,1600}for \(const key of inFlightModelCreates\.committed\) batchSavedKeys\.add\(key\);[\s\S]{0,600}for \(const key of inFlightModelCreates\.committedExact\) batchSavedKeys\.add\(key\);[\s\S]{0,600}for \(const key of pendingSavedKeys\) batchSavedKeys\.add\(key\);[\s\S]{0,600}for \(const key of inFlightModelCreates\.listedGenuine\) batchSavedKeys\.add\(key\);/,
+  "the batch planner must plan from genuine-record keys and join every live source — in-flight, committed, committedExact, pending and the genuine mirror (a stock-only list opens no empty confirmation; a committedExact-only hit must not read as addable in the dialog while the confirmation loop skips it)",
 );
 assert.match(
   settingsViewSource,
@@ -887,8 +887,8 @@ assert.match(
 );
 assert.match(
   tauriSaveCommandSource,
-  /Some\(CredentialRestore::Absent \{ reference \}\) => \{\s*\n\s*\/\/ Round-36 review \(zhuowp P2 \/ J P2\): the prior absence\s*\n\s*\/\/ was VERIFIED before the save wrote the new entry[\s\S]{0,300}store\.delete\(&reference\)\.map_err\(\|e\| e\.user_message\(\)\)/,
-  'the rollback must DELETE the newly written entry when the prior absence was verified (round-36 zhuowp P2 / J P2: a failed commit otherwise leaves the resolved credential working despite the reported failure, including the prior-empty-configuration case)',
+  /Some\(CredentialRestore::Absent \{ reference, written \}\) => \{[\s\S]{0,400}if peer_moved_our_reference\(store, &reference, &written\)\? \{[\s\S]{0,160}return Ok\(\(\)\);[\s\S]{0,160}store\.delete\(&reference\)\.map_err\(\|e\| e\.user_message\(\)\)/,
+  'the rollback must DELETE the newly written entry when the prior absence was verified (round-36 zhuowp P2 / J P2: a failed commit otherwise leaves the resolved credential working despite the reported failure, including the prior-empty-configuration case) — and must NOT delete when a peer moved the reference meanwhile (review follow-up: a cache-served `get` made that guard inert in production, so the restore could clobber a peer\'s committed secret)',
 );
 assert.match(
   settingsViewSource,
@@ -1149,8 +1149,8 @@ assert.match(
 );
 assert.match(
   settingsViewSource,
-  /for \(const key of inFlightModelCreates\.committed\) batchSavedKeys\.add\(key\);\s*for \(const key of pendingSavedKeys\) batchSavedKeys\.add\(key\);/,
-  'the add-all snapshot must exclude committed-but-unlisted identities, reading the LIVE module book (a swallowed list_models refresh makes the rendered fold and the live mirror blind — only the committed book still knows; r3 review: the empty list invited re-adding everything)',
+  /for \(const key of inFlightModelCreates\.committed\) batchSavedKeys\.add\(key\);[\s\S]{0,600}for \(const key of inFlightModelCreates\.committedExact\) batchSavedKeys\.add\(key\);[\s\S]{0,200}for \(const key of pendingSavedKeys\) batchSavedKeys\.add\(key\);/,
+  'the add-all snapshot must exclude committed-but-unlisted identities AND their exact-channel companions, reading the LIVE module book (a swallowed list_models refresh makes the rendered fold and the live mirror blind — only the committed book still knows; r3 review: the empty list invited re-adding everything; review follow-up: the picker path consults committedExact, so a snapshot without it made the dialog count and the confirmation loop disagree)',
 );
 assert.match(
   settingsViewSource,

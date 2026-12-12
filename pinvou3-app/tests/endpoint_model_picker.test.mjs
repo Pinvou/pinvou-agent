@@ -36,7 +36,12 @@ vm.runInContext(
   `this.splitBatchAdd = splitBatchAdd;\n` +
   `this.FILTER_VISIBLE_ROW_LIMIT = FILTER_VISIBLE_ROW_LIMIT;\n` +
   `this.ADD_ALL_BATCH_LIMIT = ADD_ALL_BATCH_LIMIT;\n` +
-  `this.VENDOR_ROUTE_BY_PROVIDER_GROUP = VENDOR_ROUTE_BY_PROVIDER_GROUP;\n`,
+  `this.VENDOR_ROUTE_BY_PROVIDER_GROUP = VENDOR_ROUTE_BY_PROVIDER_GROUP;\n` +
+  `this.isOllamaEndpoint = isOllamaEndpoint;\n` +
+  `this.ollamaCanonicalName = ollamaCanonicalName;\n` +
+  `this.ollamaModelKey = ollamaModelKey;\n` +
+  `this.identityPair = identityPair;\n` +
+  `this.pairConflict = pairConflict;\n`,
   ctx,
   { filename: srcPath },
 );
@@ -60,6 +65,11 @@ const {
   FILTER_VISIBLE_ROW_LIMIT,
   ADD_ALL_BATCH_LIMIT,
   VENDOR_ROUTE_BY_PROVIDER_GROUP,
+  isOllamaEndpoint,
+  ollamaCanonicalName,
+  ollamaModelKey,
+  identityPair,
+  pairConflict,
 } = ctx;
 
 // vm 里创建的数组/对象/Set 属于另一个 realm,与宿主字面量 deepStrictEqual 会因
@@ -948,8 +958,13 @@ test('component treats non-Set savedKeys as "nothing saved" and onAddAll as opti
   );
   assert.match(
     componentSource,
-    /if \(!savedSet\) \{\s*\n\s*addable \+= 1;\s*\n\s*continue;\s*\n\s*\}/,
-    'with no saved set every (unique) row must stay addable (ACP line has no saved-model dedup)',
+    /splitBatchAdd\(rows, savedSet \|\| new Set\(\),/,
+    'with no saved set the count must plan against an EMPTY saved set, so every unique row stays addable (ACP line has no saved-model dedup)',
+  );
+  assert.deepEqual(
+    toHost(splitBatchAdd([{ id: 'a' }, { id: 'b' }, { id: 'a' }], savedModelKeys([]), 'https://x/v1').addable).map(row => row.id),
+    ['a', 'b'],
+    'an empty saved set must leave every unique row addable (the plan the count now derives from)',
   );
   assert.match(
     componentSource,
@@ -986,8 +1001,8 @@ test('rows pipeline is memoized and the render is capped with an "N more" footer
   );
   assert.match(
     componentSource,
-    /const addableCount = useMemo\(\(\) => \{[\s\S]*?const rowKeys = modelDuplicationKeys\(row\.id, baseUrl, draftEffectiveRoute\(endpointMode, preset, row\.id, baseUrl, vendor\), preset\);[\s\S]*?if \(keysHit\(rowKeys, seenKeys\)\) continue;[\s\S]*?if \(!savedSet\) \{\s*\n\s*addable \+= 1;[\s\S]*?\}, \[rows, savedSet, baseUrl, endpointMode, preset, vendor\]\);/,
-    'the addable count must be memoized on [rows, savedSet, baseUrl, endpointMode, preset, vendor] and counted over CONFIGURATIONS (rows), not key strings — one unsaved local row contributes a dual-key set and must not advertise itself twice (round-36 J P3); each row derives its own effective route (round-16 zhuowp P2: the official-host GPT arm is per-row, so a shared form-level route string would misfold mixed listings; round-16b zhuowp P2: the row fold carries the retained vendor stamp the save lands), the preset joins the memo with the scoped :latest alias',
+    /const addableCount = useMemo\(\(\) => \{[\s\S]*?return splitBatchAdd\(rows, savedSet \|\| new Set\(\), baseUrl, endpointMode, preset, ADD_ALL_BATCH_LIMIT, vendor\)\.addable\.length;\s*\n\s*\}, \[rows, savedSet, baseUrl, endpointMode, preset, vendor\]\);/,
+    'the addable count must be memoized on [rows, savedSet, baseUrl, endpointMode, preset, vendor] and derived from splitBatchAdd — the same function the parent plans the confirmed batch with, so the count and the plan cannot disagree (review follow-up: the old inline walk registered saved-hitting rows into its seen-set while splitBatchAdd does not, so a row sharing keys with a saved row read as a duplicate here and as addable there, disabling Add All for a row the plan would actually save). The behavioural count-equals-plan pin lives in tests/settings_race.test.mjs.',
   );
   assert.match(
     componentSource,
@@ -1388,4 +1403,82 @@ test('splitBatchAdd keeps exact ids distinct from the :latest literal for custom
   const result = splitBatchAdd([{ id: 'llama3:latest' }, { id: 'llama3' }], saved, baseUrl, '', 'openai_compatible');
   assert.deepEqual(toHost(result.addable), [{ id: 'llama3:latest' }], 'the :latest literal is addable next to the saved bare id');
   assert.equal(result.duplicates, 1, 'the exact id itself is already saved');
+});
+
+// --- Ollama endpoint alias (mirror of the native identity_ids_conflict third arm) ---
+test('isOllamaEndpoint: only an explicit :11434 matches', () => {
+  assert.equal(isOllamaEndpoint('http://127.0.0.1:11434/v1'), true);
+  assert.equal(isOllamaEndpoint('http://localhost:11434'), true);
+  assert.equal(isOllamaEndpoint('http://[::1]:11434/v1'), true);
+  assert.equal(isOllamaEndpoint('http://user@127.0.0.1:11434/v1'), true);
+  assert.equal(isOllamaEndpoint('http://127.0.0.1:8000/v1'), false);
+  assert.equal(isOllamaEndpoint('https://gateway.test/v1'), false);
+  assert.equal(isOllamaEndpoint('http://127.0.0.1/v1'), false, 'no spelled-out port is the scheme default, never 11434');
+  assert.equal(isOllamaEndpoint('not a url'), false);
+  assert.equal(isOllamaEndpoint(''), false);
+  assert.equal(isOllamaEndpoint(null), false);
+});
+
+test('ollamaCanonicalName mirrors the Rust tagless fold and preserves case', () => {
+  assert.equal(ollamaCanonicalName('llama3'), 'llama3:latest');
+  assert.equal(ollamaCanonicalName('llama3:latest'), 'llama3:latest');
+  assert.equal(ollamaCanonicalName('ns/llama3'), 'ns/llama3:latest');
+  assert.equal(ollamaCanonicalName('host:5000/ns/model'), 'host:5000/ns/model:latest');
+  assert.equal(ollamaCanonicalName('LLAMA3'), 'LLAMA3:latest', 'case is preserved — the server canonical form does not fold it');
+});
+
+test('a custom-preset record at an Ollama endpoint collides on the tagless alias', () => {
+  const baseUrl = 'http://127.0.0.1:11434/v1';
+  const saved = savedModelKeys([{ model: 'llama3', base_url: baseUrl, preset: 'openai_compatible' }]);
+  assert.equal(
+    keysHit(modelDuplicationKeys('llama3:latest', baseUrl, '', 'openai_compatible'), saved),
+    true,
+    'one served Ollama model must not be addable as a second row',
+  );
+  assert.equal(
+    keysHit(modelDuplicationKeys('LLAMA3:latest', baseUrl, '', 'openai_compatible'), saved),
+    false,
+    'case stays exact — folding it would invent an alias the server does not honour',
+  );
+  assert.equal(
+    keysHit(modelDuplicationKeys('llama3', baseUrl, '', 'openai_compatible'), saved),
+    true,
+    'the exact spelling still collides through the E: channel',
+  );
+});
+
+test('a non-Ollama gateway keeps the :latest literal distinct', () => {
+  const baseUrl = 'https://gateway.test/v1';
+  const saved = savedModelKeys([{ model: 'llama3', base_url: baseUrl, preset: 'openai_compatible' }]);
+  assert.equal(
+    keysHit(modelDuplicationKeys('llama3:latest', baseUrl, '', 'openai_compatible'), saved),
+    false,
+    'the endpoint alias must stay scoped to Ollama endpoints',
+  );
+});
+
+test('pairConflict mirrors the native three-arm predicate', () => {
+  const bare = identityPair('llama3', 'http://127.0.0.1:11434/v1', '', 'openai_compatible');
+  const tagged = identityPair('llama3:latest', 'http://127.0.0.1:11434/v1', '', 'openai_compatible');
+  const gateway = identityPair('llama3:latest', 'https://gateway.test/v1', '', 'openai_compatible');
+  assert.equal(pairConflict(bare, tagged), true);
+  assert.equal(pairConflict(bare, gateway), false);
+  assert.equal(ollamaModelKey('llama3', 'http://127.0.0.1:11434/v1', ''), ollamaModelKey('llama3:latest', 'http://127.0.0.1:11434/v1', ''));
+});
+
+test('official endpoint paths fold to one identity (bare / /v1 / /beta)', () => {
+  const saved = savedModelKeys([{ model: 'deepseek-chat', base_url: 'https://api.deepseek.com', preset: 'deepseek' }]);
+  for (const url of ['https://api.deepseek.com/v1', 'https://api.deepseek.com/beta', 'https://api.deepseek.com/v1/']) {
+    assert.equal(
+      keysHit(modelDuplicationKeys('deepseek-chat', url, '', 'deepseek'), saved),
+      true,
+      `${url} must fold onto the bare official endpoint`,
+    );
+  }
+  const tenant = savedModelKeys([{ model: 'deepseek-chat', base_url: 'https://gw.test/t-a/v1', preset: 'deepseek' }]);
+  assert.equal(
+    keysHit(modelDuplicationKeys('deepseek-chat', 'https://gw.test/t-b/v1', '', 'deepseek'), tenant),
+    false,
+    'a non-official host keeps its path — a path segment may be a tenant id',
+  );
 });
