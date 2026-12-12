@@ -41,14 +41,16 @@ const HEARTBEAT: u64 = 5000;
 /// 藏在这一层。
 ///
 /// `on_skipped_file` 在每个被 Excluder **直接拒绝的文件** entry 上回调
-/// （round-51 limits audit：显式导入用它披露被排除规则剪掉的文件数）。被剪枝
+/// （round-51 limits audit：显式导入用它披露被排除规则剪掉的文件数），
+/// 并把该 entry 的路径交给回调——导入侧要按与幸存文件同一套路径身份键去重
+/// （重叠根不得把同一个被拒路径数两次，r6 review）。被剪枝
 /// 的目录整株不枚举，其下文件既不走也不计——回调计数因此是被排除文件数的
 /// 下界。导入侧用计数披露；全盘扫描传空闭包保持原行为。
 pub(super) fn walk_pruned_with(
     root: &Path,
     ex: &Excluder,
     mut on_raw: impl FnMut(),
-    mut on_skipped_file: impl FnMut(),
+    mut on_skipped_file: impl FnMut(&Path),
 ) -> impl Iterator<Item = walkdir::Result<DirEntry>> {
     let mut raw = 0u64;
     WalkDir::new(root)
@@ -68,7 +70,7 @@ pub(super) fn walk_pruned_with(
                 // skippedByExcluder surface exists to expose (r5 review).
                 // Nested pruned directories stay uncounted (the documented
                 // lower bound).
-                on_skipped_file();
+                on_skipped_file(e.path());
             }
             keep
         })
@@ -93,7 +95,7 @@ pub fn scan(
     let mut walked: u64 = 0;
     let mut walk_errors: u64 = 0;
 
-    for entry in walk_pruned_with(root, ex, &mut on_raw, || {}) {
+    for entry in walk_pruned_with(root, ex, &mut on_raw, |_| {}) {
         let Ok(entry) = entry else {
             walk_errors += 1;
             continue;

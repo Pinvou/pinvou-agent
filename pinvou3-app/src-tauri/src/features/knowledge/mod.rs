@@ -40,6 +40,7 @@ pub use import_jobs::{FailedImportFilePage, ImportJobState as IndexState};
 pub use kb_tool::{KbOpenSourceTool, KbSearchTool};
 pub use l1::{Collection, Document};
 
+use std::collections::HashSet;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -628,8 +629,16 @@ impl KnowledgeService {
                     };
                     let (files, skipped_by_excluder) =
                         expand_import_roots(&roots, &cancel, &heartbeat);
-                    imports.prepare_items(&job_id, &files)?;
-                    imports.set_skipped_by_excluder(&job_id, skipped_by_excluder)
+                    // r6 review MAJOR: write the disclosure BEFORE staging
+                    // items. `prepare_items` commits them and `index resume`
+                    // short-circuits on `item_count > 0`, so a count write that
+                    // fails AFTER staging leaves the job permanently reporting
+                    // `skippedByExcluder: 0` with no walk left to re-derive it.
+                    // Ordered first, a failure here (or in `prepare_items`)
+                    // leaves zero staged items, so the retry re-walks and
+                    // overwrites the count.
+                    imports.set_skipped_by_excluder(&job_id, skipped_by_excluder)?;
+                    imports.prepare_items(&job_id, &files)
                 });
                 if prepare_result.is_err() {
                     imports.interrupt(&job_id);
@@ -929,6 +938,15 @@ fn expand_import_roots(
     let ex = Excluder::default();
     let mut files = Vec::new();
     let mut skipped_by_excluder: u64 = 0;
+    // r6 review MAJOR: survivors are deduplicated across roots by
+    // `filesystem_path_identity_key`, so overlapping roots (`/docs` and
+    // `/docs/sub`) must not count the SAME rejected path twice — the
+    // disclosure is the number the GUI and CLI print, not a per-root tally.
+    // One root cannot double-count (walkdir yields each entry once), so the
+    // key set is only maintained for multi-root walks: a huge flat directory
+    // of rejected files must not pay a key per entry on the common path.
+    let dedup_skips = roots.len() > 1;
+    let mut counted_skips: HashSet<String> = HashSet::new();
     // Round-37 review MAJOR: tick the job row while the walk runs. Nothing
     // else observable moves during the walk (items are only staged
     // afterwards), so a healthy walk used to be indistinguishable from a
@@ -957,8 +975,14 @@ fn expand_import_roots(
             root,
             &ex,
             || heartbeat(),
-            || {
-                skipped_by_excluder += 1;
+            |path| {
+                if !dedup_skips
+                    || counted_skips.insert(crate::platform::os::filesystem_path_identity_key(
+                        &path.to_string_lossy(),
+                    ))
+                {
+                    skipped_by_excluder += 1;
+                }
             },
         )
         .flatten()
@@ -2408,6 +2432,64 @@ mod tests {
         assert_eq!(files.len(), 0, "a name-excluded root is not descended into");
         assert_eq!(skipped, 1, "the excluded root itself is the counted entry");
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// r6 review MAJOR: overlapping roots walk the same entries twice.
+    /// Survivors are deduplicated by path identity, so the rejected-entry
+    /// disclosure must be deduplicated the same way — otherwise
+    /// `skippedByExcluder` reports a per-root tally instead of the number of
+    /// distinct paths the rules rejected, which is what the GUI and CLI print.
+    #[test]
+    fn expand_import_roots_counts_each_rejected_path_once_across_overlapping_roots() {
+        let base = std::env::temp_dir().join(format!(
+            "pinvou3-kb-overlapping-roots-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let nested = base.join("sub");
+        std::fs::create_dir_all(&nested).expect("walk root");
+        std::fs::write(nested.join("kept.md"), b"# kept").unwrap();
+        std::fs::write(nested.join("skipped.rs"), b"fn main() {}").unwrap();
+        std::fs::write(nested.join(".env"), b"SECRET=1").unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let noop = || {};
+        let roots = vec![base.clone(), nested.clone()];
+        let (files, skipped) = expand_import_roots(&roots, &cancel, &noop);
+        assert_eq!(files.len(), 1, "the survivor is deduplicated across roots");
+        assert_eq!(
+            skipped, 2,
+            "each rejected path is counted once, not once per overlapping root"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// r6 review MAJOR shape pin: the disclosure write must be ordered BEFORE
+    /// `prepare_items` stages items. `index resume` short-circuits on
+    /// `item_count > 0`, so a count write failing after staging leaves the
+    /// job permanently reporting 0 with no walk left to re-derive it;
+    /// written first, any failure leaves zero staged items and the retry
+    /// re-walks and overwrites the count.
+    #[test]
+    fn the_excluder_disclosure_is_written_before_items_are_staged() {
+        let source = include_str!("mod.rs");
+        let start = source
+            .find("let prepare_result = imports.item_count(&job_id)")
+            .expect("the prepare arm must exist");
+        let end = source[start..]
+            .find("if prepare_result.is_err()")
+            .expect("the prepare-result arm must exist");
+        let body = &source[start..start + end];
+        let staged = body
+            .find("imports.prepare_items(")
+            .expect("the prepare arm must stage items");
+        let written = body
+            .find("imports.set_skipped_by_excluder(")
+            .expect("the prepare arm must persist the disclosure");
+        assert!(
+            written < staged,
+            "the disclosure must be persisted before items are staged, or a failed write is permanent"
+        );
     }
 
     /// Round-44 review: the collapse parks the zombie's collection badge at
