@@ -938,9 +938,16 @@ function interruptedDisplayRange(item) { return pinvouSharedtauriSessionsN47342(
     const pinvouReviews = await loadPinvouReviewsForSession(id);
     // round-12 L20-1：与后台加载路径（round-7 B-14）同一「降级不静默」
     // 约定——此前前台切换的静默 catch 让损坏的时间线侧车伪装成「无历
-    // 史」，而这是最常见的读取路径。
-    const turnTimeline = await invoke("get_session_timeline", { sessionId: id })
-      .catch((error) => { reportSidecarReadFailure("turn timeline", id, error); return []; });
+    // 史」，而这是最常见的读取路径。round-13 审 F-1：改写时把旧代码的
+    // `|| []` 假值归一化弄丢了——bridge mock/UI-test shim 对未 mock 的
+    // 命令解析为 null（tests/scene_cards_smoke.js:139 default 臂），
+    // null 流到 state.turnTimeline = turnTimeline.length 在切换半途抛
+    // TypeError，会话切换中断、产物面板拿不到 artifacts（CI
+    // frontend-test 红、required-gate 红）。后台孪生路径（本文件
+    // .then((timeline) => timeline || [])）一直保留着这层归一化——
+    // 恢复同款，两种失败形态（拒绝→[]、假值→[]）都收口为数组。
+    const turnTimeline = (await invoke("get_session_timeline", { sessionId: id })
+      .catch((error) => { reportSidecarReadFailure("turn timeline", id, error); return []; })) || [];
     if (requestToken !== sessionSwitchRequestToken) return false;
     raisePinvouSummonHighwater(pinvouReviews); // 验收后才抬底:被拒导航不得抬账目底(JensenChen28 审 P2)
 
