@@ -1266,8 +1266,20 @@ additions:
   symlinked asset ROOT is refused (the scan's refusal was one level deep).
   The registry-injection comment and its test pin now state the correct
   causality: `$'` corrupts the module loudly; `` $` `` is silent only while
-  the import line is the file's first; `$&` corrupts the inlined manifest
-  silently — the worse direction.
+  the import line is the file's first; `$&` slips inside the JSON string and
+  corrupts the inlined manifest copy silently — the worse direction the old
+  string replacer allowed. (Closed as of round 9: the injection replaces
+  through a function, so `$`-sequences in the inlined manifest JSON are
+  inert and none of the three legs can corrupt the inlined copy anymore;
+  the causality above is the record of what the conversion eliminated.)
+- Round-9 production change, recorded in place with the hazard it closes:
+  the registry injection in `scripts/validate-pet-assets.mjs` replaces the
+  import line through a function —
+  `` () => `const manifest = ${JSON.stringify(manifest)};` `` — instead of a
+  string replacement, so `$`-sequences in the inlined manifest JSON are
+  inert: `$&`/`$$`/`` $` `` cannot corrupt the inlined copy any more than
+  the loud `$'` leg can (the silent direction the string replacer above
+  still allowed).
 - Fingerprints: the registered script behaviors above now carry APP-side
   anchors in `scripts/fork-guard.sh` (14 needles across the gate, the
   parsers, the report clamp, the walk, the pet legs and the replacers) —
@@ -1534,9 +1546,10 @@ pre-fix code):
   staging manifest would close the content-swap window the name-set
   verification cannot see (fold into the recorded `stageId` cross-check);
   strict-parse the report's `user_start` timestamp like the three startup
-  stamps (a corrupt `true` currently fabricates a plausible sample);
-  hard-code the unbounded number flags' range tails in the `parseArgs`
-  message anchors (substring anchors currently admit a finite-max mutant).
+  stamps (a corrupt `true` currently fabricates a plausible sample; closed
+  in the round-8 wave below); hard-code the unbounded number flags' range
+  tails in the `parseArgs` message anchors (substring anchors currently
+  admit a finite-max mutant; closed in the round-8 wave below).
 
 ## Round-7 review wave (2026-12-11)
 
@@ -1741,6 +1754,19 @@ code (mutation-checked) and PASS on the fixed tree.
   `--x:{…}` block inside an at-rule grouping frame or at the stylesheet
   top level; an escape-led `\--x:{…}` custom property) — all
   conservative-direction and unreachable from lightningcss output.
+  Round-9 recording adds two clause-side residuals to the same note, both
+  not previously listed: the pre-existing clause regex cannot see `)layer(`
+  when the token before the clause is a media query's closing paren rather
+  than the URL (`@import url(a) screen and (min-width:1px)layer(nav);`
+  scans clean — the URL peel leaves the media query's own parentheses in
+  the remainder, and the regex requires whitespace or line start before
+  `layer`), unreachable from the audited producer because lightningcss at
+  the safari14 floor rejects media-query layered imports outright; and the
+  malformed-only boundary `x{}@layer(...)` — the token-boundary legs
+  (`{`, and the round-7 `;`) do not extend to a directly-attached `(`, the
+  shape is invalid CSS grammar (the layer function exists only as an
+  `@import` clause form), and the direction is the usual conservative
+  false negative.
 - Pins: the group space-run refusal (RED against the first-value scanner),
   the valueless-group default-target rows, mid-run empty refusals, the
   `-`-leading value refusals (config long/short/group, target long/short/
@@ -1789,4 +1815,101 @@ extraction follow-up to the target design — it would make the gate
 spelling-agnostic by construction and delete the mirror's load-bearing
 role; fold the register's sha256/`stageId`/consistently-lying-pair trust
 family into it. The Windows identity classes (drive-letter case, `\\?\`
-prefix forms) remain code-level-only residuals.
+prefix forms) are handled at the code level — drive-letter case folds
+through `samePath`'s win32 case-folding and the `\\?\` prefix forms
+collapse in the realpath equality leg — but unlike the
+8.3/trailing-dot/`::$DATA` classes they carry no dedicated win32-gated
+probe, so they remain probe-level residuals only. Recorded residual, kept
+intentionally: `usesValidatedNsisStaging` munges backslashes to forward
+slashes before `path.resolve` on every platform, and on POSIX a literal
+backslash is a legal filename character, so a locally crafted
+backslash-named config could engage the gate on a different file than the
+CLI opens. The munge stays: win32 is the deployment target where it is
+correct, the shape requires deliberately crafted local filenames, and it
+sits inside the gate's documented local-tamper model (the same trust family
+as the recorded verification TOCTOU window and the sha256/`stageId`
+follow-ups).
+
+## Round-9 review wave (2026-12-12)
+
+A brand-new from-scratch review (20 independent lanes) confirmed the
+round-8 tree sound (no P0, no functional P1) and this wave lands the
+findings worth fixing. Production behavior changes, each with its
+behavior tests landed in the same PR:
+
+- `scripts/tauri/build.js` — the dev positional boundary (round-9 P2,
+  probed on the pinned CLI 2.12.6): clap's `dev` streams every token
+  after its first bare positional to the runner (`tauri dev build -c x`
+  runs dev with `-c` streamed, unvalidated), so a bare `build`/`bundle`
+  spelled after `dev` is a runner argument, never the subcommand. The
+  command index now reads the subcommand slot only
+  (`tauriSubcommandIndex`), the value scanners bound their loops at
+  dev's runner region (`tauriDevArgsStart` + `tauriScanLimit`, with the
+  bundles/features inline-value family `bundlesFeaturesInlineValues`
+  consuming the greedy multi-value runs), dev overlays inject at the
+  subcommand slot inside dev's own flag region, and a `dev` spelled
+  after `--` injects nothing. This closes the false-red staging-gate
+  refusals on legal dev argv (`dev --no-watch build -c <staging config>`
+  refused while upstream ran plain dev), the build-preparation misfire
+  behind `npm run dev -- build`, and the runner-arg overlay splice. The
+  door contract is unchanged: a staging config in dev's own flag region
+  still refuses, now naming the real subcommand. Also: the
+  none-continuation conflict scan splits comma segments and counts a
+  repeated `none` (`--bundles none deb,rpm`, `--bundles none none` —
+  previously the wrapper absorbed only `none` and lost the upstream
+  arg-parse error that names `--bundles`), and three comment-accuracy
+  corrections (the lone `-` config value fails at the config read, not
+  arg-parse; the Linux `-b` arg-parse set includes `nsis`; the `-dt=`
+  empty-value failure stage recorded as probed).
+- `scripts/engine-startup-report.mjs` — the strict-number migration now
+  covers `total_ms` and the stage values (a corrupted sidecar can no
+  longer fabricate a 1 ms acquisition sample from `true` or merge a
+  garbage stage as 0; a corrupt stage omits its key so the stage's own
+  distribution count shrinks — fail-visible, like the legacy pairs), and
+  the CLI entry guards `argv[1]` like `audit-compat.mjs`.
+- `scripts/validate-pet-assets.mjs` — the unregistered-atlas scan
+  refuses a directory named `*.webp` (it used to recurse through while a
+  same-named FIFO was refused), `webpDimensions` cross-checks an
+  extended-format VP8X canvas against the real image chunk's dimensions
+  (renderers honor the canvas, so a crafted canvas≠payload cover passed
+  the exact-size check; the real assets have canvas == payload, probed),
+  and the symlink refusal prints an absolute separator-normalized path
+  when the target escapes the asset tree (inside-tree shapes unchanged).
+- `scripts/tauri/codex-bridge.js` — the exported `validateNodeRuntime`
+  gives its `spawn` option the sibling's default, so a no-options call
+  no longer crashes on `spawn` being undefined.
+- `.github/workflows/pr-check.yml` — the pet-gate explanatory comment
+  moved above the step it describes (no step or filter line changed).
+- Tests: 18 dev-boundary rows in `tests/tauri_effective_config.test.js`
+  (all RED against the scan-anywhere and unbounded-limit mutants), the
+  manifest-side installer-hooks leg, the mapping-inventory consistency
+  leg, and the upper-case suffix-decoy engagement row (each RED-checked
+  against its own mutant); five comma/repeated continuation rows in
+  `tests/tauri_bundles_none.test.js`; the else-arm, NSIS root-literal,
+  codex-acp anchoring, short-membership and real-skip pins (each
+  RED-checked); corrupt `total_ms`/stage rows; the webp-named-directory
+  and canvas-mismatch fixture rows.
+- `scripts/fork-guard.sh` — the register now floors its own fingerprint
+  count (CI runs the repo's own copy; without a total floor, mass anchor
+  deletion stayed green), malformed entries with an empty pattern fail
+  loudly with their line number instead of `grep -qF ""` matching every
+  file, a missing anchor file reports distinct from a vanished pattern,
+  and five anchors pin the round-9 helpers plus the pet registry
+  function replacer. The "Audit accepts the anonymous layer statement"
+  description was renamed to "reports" (the statement is flagged; the
+  pattern is byte-identical).
+- Docs corrections recorded above in place: the registry replacer
+  production bullet and closed-hazard tense, the two round-6 follow-ups
+  annotated as closed in round 8, the probe-level-only wording for the
+  Windows identity classes, the two audit clause-side residual shapes,
+  and the POSIX backslash-spec recorded residual.
+
+Recorded in this wave, binding as the next stacked change rather than an
+open follow-up: the content-based redesign — wrapper-owned staging
+injection (append the staging config last in `prepareTauriArgs`),
+`assertStagedRuntimeSurvivesMerge` over the composed effective config at
+the existing `composeEffectiveConfig` seam, and a single
+`classifyTauriArgs` pass for the three residual scanners — promoted from
+the extraction follow-up above to the committed direction; the round-9
+boundary model keeps the mirror faithful until it lands, and the
+differential pin keeps it honest at CLI bumps.

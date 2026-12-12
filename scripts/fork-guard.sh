@@ -512,19 +512,51 @@ fingerprints=(
   "APP|Pet manifest read refuses a symlinked manifest      |pinvou3-app/scripts/validate-pet-assets.mjs|const manifestStat = await lstat(manifestPath);"
   "APP|Registry loader map absence reports formatted       |pinvou3-app/scripts/validate-pet-assets.mjs|registry must export a PET_LOADERS loader map"
   "APP|Release placeholder guard covers null elements      |pinvou3-app/scripts/validate-pet-assets.mjs|const isObject = pet !== null"
-  "APP|Audit accepts the anonymous layer statement         |pinvou3-app/scripts/audit-compat.mjs|return code === BYTE_OPEN_BRACE || code === BYTE_SEMICOLON;"
+  "APP|Audit reports the anonymous layer statement         |pinvou3-app/scripts/audit-compat.mjs|return code === BYTE_OPEN_BRACE || code === BYTE_SEMICOLON;"
   "APP|Report prints the inverted suffix only when counted |pinvou3-app/scripts/engine-startup-report.mjs|, inverted="
+  # Round-9 (2026-12-12): the dev boundary moved into explicit helpers — the
+  # subcommand slot index, dev's runner-args start, the exclusive scan limit
+  # derived from it, and the bundles/features inline-value family the
+  # boundary consumes; the pet gate's registry injection switched to a
+  # function replacer, so $-sequences in the inlined manifest JSON are
+  # inert. Five anchors pin the helper declarations and the replacer line.
+  "APP|Subcommand slot index shared by all scanners        |pinvou3-app/scripts/tauri/build.js|function tauriSubcommandIndex(args) {"
+  "APP|Dev runner args start located at one source         |pinvou3-app/scripts/tauri/build.js|function tauriDevArgsStart(args) {"
+  "APP|Value scanners honor the exclusive scan limit       |pinvou3-app/scripts/tauri/build.js|function tauriScanLimit(args) {"
+  "APP|Bundles/features inline values classified once      |pinvou3-app/scripts/tauri/build.js|function bundlesFeaturesInlineValues(args, index) {"
+  "APP|Pet registry injection replaces through a function  |pinvou3-app/scripts/validate-pet-assets.mjs|() => \`const manifest = \${JSON.stringify(manifest)};\`"
 )
 
 for fp in "${fingerprints[@]}"; do
   IFS='|' read -r theme desc file pat <<<"$fp"
-  if grep -qF -- "$pat" "$REPO/$file" 2>/dev/null; then
+  if [[ -z $pat ]]; then
+    # 少于 4 段的畸形条目会让 pat 为空，而 `grep -qF -- ""` 匹配每一个
+    # 文件——该锚点从此永久绿。失败时带回条目在本脚本内的行号，便于定位。
+    entry_line="$(grep -nF -- "$fp" "$REPO/scripts/fork-guard.sh" | head -1 | cut -d: -f1)"
+    red "  ✗ ${theme} ${desc} — 指纹锚点模式为空（scripts/fork-guard.sh 第 ${entry_line:-?} 行，条目不足 4 段）"
+    fail=1
+  elif [[ ! -f "$REPO/$file" ]]; then
+    red "  ✗ ${theme} ${desc} — 指纹文件缺失或已改名：$file"
+    fail=1
+  elif grep -qF -- "$pat" "$REPO/$file" 2>/dev/null; then
     green "  ✓ ${theme} ${desc}"
   else
     red "  ✗ ${theme} ${desc} — 指纹消失于 $file"
     fail=1
   fi
 done
+
+# 自引用守卫：CI 运行的是仓内这份脚本，指纹数组本身就是被守护的登记面——
+# 逐条循环没有总数下限时，批量删除锚点只会让这一层空转着保持全绿（恰好
+# 是 >= 64 名字下限堵住的同一类静默收缩）。下限钉死在当前登记数：任何
+# 有意增删锚点都必须同步改这个字面量，删除从此有声。
+fingerprint_total="${#fingerprints[@]}"
+if [[ "$fingerprint_total" -ge 354 ]]; then
+  green "  ✓ 指纹层至少保留 354 条登记锚点（实际 ${fingerprint_total}）"
+else
+  red "  ✗ 指纹层锚点仅 ${fingerprint_total:-0}，登记下限为 354"
+  fail=1
+fi
 
 forkguard_count="$(grep -Rho --include='*.rs' 'forkguard_[A-Za-z0-9_]*' "$CODEWHALE/crates" 2>/dev/null | sort -u | wc -l | tr -d ' ')"
 if [[ "$forkguard_count" -ge 64 ]]; then
