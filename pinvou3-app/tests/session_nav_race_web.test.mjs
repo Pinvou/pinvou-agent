@@ -268,7 +268,7 @@ test('Web recovery send retains a waiting child and removes a settled child noti
 });
 
 for (const operation of ['append', 'edit_last']) {
-  test(`Web recovery remote ${operation} retains a waiting child receipt`, async () => {
+  test(`Web recovery remote ${operation} retains a waiting child receipt`, { timeout: 10_000 }, async () => {
     const rt = bootWebBridge();
     rt.setHandler('web_access_load_session_chunk', ({ id }) => savedWithParentTurn(id));
     await rt.sessions.switchToSession('parent');
