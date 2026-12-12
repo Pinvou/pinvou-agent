@@ -3337,6 +3337,12 @@ jobs:
         run: bash scripts/ci/npm-ci-bounded.sh 600 --prefix pinvou3-app
 
       # The pet gate is hermetic (Node built-ins only, staged temp roots).
+      # Its `\\`→`/` message-normalization legs are only observable under
+      # Windows filesystem semantics (Linux never emits backslashes in the
+      # raw Node error paths); its symlink fixtures skip themselves on a
+      # runner without symlink privilege instead of failing, and the FIFO
+      # fixture probes mkfifo EFFECTIVITY (Git-for-Windows ships an mkfifo
+      # whose FIFO is not Node-visible) instead of mere availability.
       - name: Pet asset validation gate suite
         run: npm --prefix pinvou3-app run test:pet-asset-gate
 
@@ -3358,13 +3364,6 @@ jobs:
       # smoke block that the Linux frontend-test lane cannot run.
       - name: NSIS resource staging contract
         run: npm --prefix pinvou3-app run test:nsis-resource-staging
-
-      # The gate's `\\`→`/` message-normalization legs are only observable
-      # under Windows filesystem semantics (Linux never emits backslashes in
-      # the raw Node error paths); its symlink fixtures skip themselves on a
-      # runner without symlink privilege instead of failing, and the FIFO
-      # fixture probes mkfifo EFFECTIVITY (Git-for-Windows ships an mkfifo
-      # whose FIFO is not Node-visible) instead of mere availability.
 
       - name: Windows ACP bridge runtime smoke
         run: npm --prefix pinvou3-app run test:codex-acp-windows-runtime
