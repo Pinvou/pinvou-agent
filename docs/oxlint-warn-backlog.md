@@ -9,10 +9,13 @@ commit-message ledgers drift; this file is the durable record.
 
 ## `react/memo-dependencies` (added warn 2026-12-11, PR #973)
 
-The rule is real in oxlint 1.97 (absent in the previous 1.89 lock
-resolution) and sits in the `correctness` category, so it would be an
-error at default severity. It fires **17 sites across 7 files** on the
-2026-12-11 tree (re-measure from `pinvou3-app/` with
+The rule exists in both the previous 1.89 lock resolution and oxlint
+1.97 — on the 1.89 tree it fired 0 sites; the 1.97 tree fires the 17
+counted below. It sits in the `suspicious` category with an empty
+default column in both versions, so it is not enabled at default
+severity at all: the explicit `warn` line is an opt-in tracking rule,
+not a downgrade of a default error. It fires **17 sites across 7 files**
+on the 2026-12-11 tree (re-measure from `pinvou3-app/` with
 `npx oxlint src -f unix | grep memo-dependencies | cut -d: -f1 | sort | uniq -c`
 before editing). For the whole-tree census: `npx oxlint src` reported
 **445 warnings, 0 errors** at the 2026-12-12 re-measure (323 files, 291
