@@ -59,7 +59,7 @@ export function factSourceLabelKey(source) {
   return null;
 }
 
-const normalizeBaseUrlKey = baseUrl => {
+const normalizeBaseUrlKeyRaw = baseUrl => {
   // while + endsWith instead of a /\/+$/ regex: sonarjs/super-linear-regex
   // flags the trailing-slash strip and the loop is just as clear. The
   // scheme+authority lowercases at the end of this function (hosts are
@@ -133,6 +133,23 @@ const normalizeBaseUrlKey = baseUrl => {
     hostPort = hostPort.slice(0, hostLength);
   }
   return `${scheme}://${authority.slice(0, hostStart)}${hostPort}${text.slice(authorityEnd)}`;
+};
+
+/**
+ * Identity endpoint key — mirrors the Rust `canonical_url_key`: the raw
+ * canonical line above is path-preserving (a path segment may be a tenant
+ * id), but the two OFFICIAL endpoints are already folded by their route
+ * predicates (`isOfficialOpenaiBaseUrl` / `isOfficialDeepSeekBaseUrl` treat
+ * the bare host, `/v1` and `/beta` as one endpoint, and the effective route
+ * folds all three to one wire). Keeping the path in the identity key let
+ * those spellings persist as separate rows that all ride one runtime route,
+ * so official hosts collapse to their canonical origin here too.
+ */
+const normalizeBaseUrlKey = baseUrl => {
+  const key = normalizeBaseUrlKeyRaw(baseUrl);
+  if (isOfficialOpenaiBaseUrl(key)) return 'https://api.openai.com';
+  if (isOfficialDeepSeekBaseUrl(key)) return 'https://api.deepseek.com';
+  return key;
 };
 
 /**
@@ -474,6 +491,66 @@ export function draftEffectiveRoute(endpointMode, preset, modelId, baseUrl, vend
  *   lowercases and strips one trailing `:latest`; custom/cloud keep exact
  *   case.
  */
+/**
+ * Ollama endpoint gate — the JS mirror of `is_ollama_endpoint`
+ * (src-tauri/src/core/model_endpoint.rs): the same default management port
+ * the discovery ladder probes.
+ *
+ * Parsed by hand rather than with `new URL`: this module must stay
+ * import-free and vm-loadable (endpoint_model_picker.test.mjs evaluates it
+ * in a bare `node:vm` context that has no Node globals), and a `URL`
+ * reference would throw there — inside a try/catch that would silently
+ * disable the gate in every test. Only an EXPLICIT `:11434` matches, which
+ * is what Rust's `port_or_known_default()` yields for these URLs (a URL
+ * without a spelled-out port resolves to the scheme default, never 11434).
+ * @param {string|null|undefined} baseUrl Endpoint base URL.
+ * @returns {boolean} Whether the URL points at an Ollama endpoint.
+ */
+export function isOllamaEndpoint(baseUrl) {
+  const text = String(baseUrl || '').trim();
+  const schemeEnd = text.indexOf('://');
+  if (schemeEnd === -1) return false;
+  const authorityStart = schemeEnd + 3;
+  const slash = text.indexOf('/', authorityStart);
+  const authority = text.slice(authorityStart, slash === -1 ? text.length : slash);
+  const hostPort = authority.slice(authority.lastIndexOf('@') + 1);
+  if (hostPort.startsWith('[')) {
+    const bracket = hostPort.indexOf(']');
+    return bracket !== -1 && hostPort.slice(bracket + 1) === ':11434';
+  }
+  const colon = hostPort.lastIndexOf(':');
+  return colon !== -1 && hostPort.slice(colon + 1) === '11434';
+}
+
+/**
+ * Ollama canonical name — the JS mirror of `ollama_canonical_name`
+ * (src-tauri/src/core/model_endpoint.rs): a tagless model segment resolves
+ * to `{name}:latest`; a name that already carries a tag is returned
+ * verbatim. Case is preserved: the server's canonical form does not fold it.
+ * @param {string|null|undefined} name Wire model id.
+ * @returns {string} Canonical Ollama name.
+ */
+export function ollamaCanonicalName(name) {
+  const raw = String(name || '');
+  const segment = raw.slice(raw.lastIndexOf('/') + 1);
+  return segment.includes(':') ? raw : `${raw}:latest`;
+}
+
+/**
+ * Ollama-endpoint identity key (own `O:` namespace, unreachable from raw id
+ * bytes). Two records at the SAME Ollama endpoint and route collide when
+ * their Ollama-canonical names are equal — a tagless `llama3` and
+ * `llama3:latest` are one served model. This is endpoint-scoped, not
+ * preset-scoped: the probe/adoption gates apply the same canonicalization
+ * with no preset parameter, so a custom-preset record aimed at an Ollama
+ * endpoint resolves identically and must not persist a second row.
+ */
+export function ollamaModelKey(modelId, baseUrl, route) {
+  const id = ollamaCanonicalName((modelId || '').trim());
+  const routeKey = (route || '').trim().toLowerCase();
+  return `O:${id}\n${normalizeBaseUrlKey(baseUrl)}\n${routeKey}`;
+}
+
 export function foldLatestForPreset(modelId, preset) {
   const raw = (modelId || '').trim();
   if (preset !== 'local_vllm') return raw;
@@ -533,6 +610,11 @@ export function modelDuplicationKeys(modelId, baseUrl, route, preset) {
   if (preset === 'local_vllm') {
     keys.add(`L:${modelDuplicationKey(modelId, baseUrl, route, preset)}`);
   }
+  // Third channel: the Ollama endpoint alias (tagless ≡ `:latest`), scoped
+  // to the endpoint rather than the preset — see ollamaModelKey.
+  if (isOllamaEndpoint(baseUrl)) {
+    keys.add(ollamaModelKey(modelId, baseUrl, route));
+  }
   return keys;
 }
 
@@ -583,6 +665,8 @@ export function identityPair(modelId, baseUrl, route, preset) {
     exact,
     canonical: modelDuplicationKey(modelId, baseUrl, route, preset),
     local: preset === 'local_vllm',
+    ollama: isOllamaEndpoint(baseUrl),
+    ollamaKey: ollamaModelKey(modelId, baseUrl, route),
     url: normalizeBaseUrlKey(baseUrl),
     route: (route || '').trim().toLowerCase(),
   };
@@ -595,7 +679,8 @@ export function identityPair(modelId, baseUrl, route, preset) {
  */
 export function pairConflict(a, b) {
   return (a.exact === b.exact)
-    || (a.local && b.local && a.canonical === b.canonical);
+    || (a.local && b.local && a.canonical === b.canonical)
+    || (a.ollama && b.ollama && a.ollamaKey === b.ollamaKey);
 }
 
 /**
