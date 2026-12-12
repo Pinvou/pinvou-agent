@@ -23,9 +23,14 @@
 // fake chunk past the declared RIFF payload is not parsed), the ENOENT legs
 // (missing cover), the pet.json displayName cross-check, the
 // unregistered-atlas scan (stray file, missing registered file, symlinked
-// file, symlinked directory, non-regular entry, case-variant `*.WEBP`), the
+// file, symlinked directory, non-regular entry, case-variant `*.WEBP`,
+// webp-named directory), the VP8X canvas/payload cross-check (a crafted
+// canvas that disagrees with the image chunk is refused; a matching canvas
+// still passes), the
 // manifest key-set/shape checks (scalar manifest and a `[null]` element both
-// reach the formatted report), the manifest/registry symlink refusals, the
+// reach the formatted report), the manifest/registry symlink refusals
+// (outside-tree targets render as the absolute forward-slash path, not the
+// misleading `../../` crawl), the
 // PET_LOADERS-missing-export formatted refusal, the release-mode placeholder
 // leg, the function-replacer shape of the registry injection (its
 // `$`-sequence inertness is only observable at the source level while the
@@ -69,8 +74,12 @@ const realAssetRoot = path.join(appRoot, 'src', 'assets', 'pet');
 // fields but refuses a VP8X-only file (no image payload — a header-valid
 // stub with junk once passed the gate), so the fixture carries a minimal
 // lossy `VP8 ` chunk with the same dimensions. The canvas fields stay
-// authoritative for the dimension legs.
-function vp8xWebp(width, height) {
+// authoritative for the dimension legs. `payload` overrides the image
+// chunk's own dimensions so a canvas/payload mismatch fixture can be built
+// (renderers honor the VP8X canvas, so the mismatch must be refused).
+function vp8xWebp(width, height, { payload = {} } = {}) {
+  const payloadWidth = payload.width ?? width;
+  const payloadHeight = payload.height ?? height;
   const vp8x = Buffer.alloc(18);
   vp8x.write('VP8X', 0, 'ascii');
   vp8x.writeUInt32LE(10, 4); // VP8X chunk payload size
@@ -84,8 +93,8 @@ function vp8xWebp(width, height) {
   vp8[8 + 3] = 0x9d; // start code, same layout vp8Webp pins below
   vp8[8 + 4] = 0x01;
   vp8[8 + 5] = 0x2a;
-  vp8.writeUInt16LE(width & 0x3fff, 8 + 6);
-  vp8.writeUInt16LE(height & 0x3fff, 8 + 8);
+  vp8.writeUInt16LE(payloadWidth & 0x3fff, 8 + 6);
+  vp8.writeUInt16LE(payloadHeight & 0x3fff, 8 + 8);
   const header = Buffer.alloc(12);
   header.write('RIFF', 0, 'ascii');
   // RIFF payload size = file size - 8 = the 4-byte 'WEBP' marker + both
@@ -367,6 +376,30 @@ test('a VP8X-only declared region with a trailing fake VP8L must refuse the stub
   );
 });
 
+test('an extended canvas that disagrees with the image payload must fail the gate', (t) => {
+  // webpDimensions used to parse the VP8X canvas and then DISCARD it once a
+  // real VP8/VP8L chunk followed, so a crafted asset (canvas 100x100 +
+  // payload 192x208) passed the cover check that requires 192x208 — while
+  // renderers honor the VP8X canvas and show 100x100. The mismatch is now
+  // refused naming both dims; a matching canvas still passes (control), and
+  // plain VP8/VP8L files without a VP8X are unaffected (the vp8Webp leg).
+  const staged = stageAppRoot(t);
+  const coverPath = path.join(staged.assetRoot, 'lingling', 'cover.webp');
+
+  fs.writeFileSync(coverPath, vp8xWebp(100, 100, { payload: { width: 192, height: 208 } }));
+  const mismatched = runValidator(staged);
+  assert.equal(mismatched.status, 1, 'a canvas/payload mismatch must fail closed');
+  assert.match(
+    mismatched.stderr,
+    /lingling cover is invalid or missing: WebP VP8X canvas 100x100 does not match the image payload 192x208/,
+  );
+
+  fs.writeFileSync(coverPath, vp8xWebp(192, 208));
+  const control = runValidator(staged);
+  assert.equal(control.status, 0, `a matching canvas must still pass: ${control.stderr}`);
+  assert.match(control.stdout, /pet asset validation passed/);
+});
+
 test('a stray FIFO named *.webp must fail the scan instead of riding through silently', (t) => {
   // The scan collected only regular files, so a FIFO/socket/device named
   // `*.webp` was silently invisible while the registered-slot legs refuse
@@ -404,11 +437,30 @@ test('a stray FIFO named *.webp must fail the scan instead of riding through sil
   );
 });
 
+test('a directory named *.webp must fail the scan instead of riding through', (t) => {
+  // The scan recursed into directories, so a DIRECTORY named `stray.webp`
+  // rode through the exact-set comparison (no regular .webp files inside)
+  // while a same-named FIFO was refused as non-regular — an inconsistent
+  // posture. The scan now refuses a webp-named directory outright instead
+  // of walking into it; a revert (or a case-sensitive name check) turns
+  // this red.
+  const staged = stageAppRoot(t);
+  fs.mkdirSync(path.join(staged.assetRoot, 'stray.webp'));
+  const result = runValidator(staged);
+  assert.equal(result.status, 1, 'a webp-named directory must fail closed');
+  assert.match(
+    result.stderr,
+    /webp-named directory is not allowed in the pet asset tree: stray\.webp/,
+  );
+});
+
 test('a symlinked manifest must fail the gate', (t) => {
   // The asset-tree reads all lstat before reading; the manifest and the
   // registry are part of the same shipped tree and used to be read through
-  // symlinks without a sound. The refusal message reuses the shared helper,
-  // so the tree-relative path points outside the asset root (../../...).
+  // symlinks without a sound. The refusal message reuses the shared helper;
+  // the link lives outside the asset root, so it renders as the absolute
+  // forward-slash path instead of the misleading `../../` crawl (targets
+  // inside the tree keep the tree-relative form).
   const staged = stageAppRoot(t);
   const manifestPath = path.join(staged.root, 'src', 'features', 'pet', 'pet-manifest.json');
   fs.rmSync(manifestPath);
@@ -417,11 +469,15 @@ test('a symlinked manifest must fail the gate', (t) => {
   assert.equal(result.status, 1, 'a symlinked manifest must fail closed');
   assert.match(
     result.stderr,
-    /symlinked entry is not allowed in the pet asset tree: \.\.\/\.\.\/features\/pet\/pet-manifest\.json/,
+    refusalRegex(staged.root, 'src/features/pet/pet-manifest.json'),
   );
+  assert.doesNotMatch(result.stderr, /pet asset tree: \.\.\//u,
+    'an outside-tree target must not render as a ../../ crawl');
 });
 
 test('a symlinked registry must fail the gate', (t) => {
+  // Same outside-tree rendering as the manifest leg: the absolute
+  // forward-slash path, not a `../../` crawl from the asset root.
   const staged = stageAppRoot(t);
   const registryPath = path.join(staged.root, 'src', 'features', 'pet', 'pet-registry.js');
   fs.rmSync(registryPath);
@@ -430,7 +486,7 @@ test('a symlinked registry must fail the gate', (t) => {
   assert.equal(result.status, 1, 'a symlinked registry must fail closed');
   assert.match(
     result.stderr,
-    /symlinked entry is not allowed in the pet asset tree: \.\.\/\.\.\/features\/pet\/pet-registry\.js/,
+    refusalRegex(staged.root, 'src/features/pet/pet-registry.js'),
   );
 });
 
@@ -578,6 +634,19 @@ test('a tampered manifest must fail the gate', (t) => {
   assert.match(result.stderr, /manifest\[0\] must have exactly/);
   assert.match(result.stderr, /manifest\[0\]\.themeColor must be a six-digit hex color/);
 });
+
+// Outside-tree symlink refusals print the absolute forward-slash target
+// path (see symlinkRefusal in the validator); this builds the expected
+// message regex for a staged-root path, escaping the metacharacters a temp
+// path may carry.
+function refusalRegex(root, normalizedRelative) {
+  const absolute = `${root.replaceAll('\\', '/')}/${normalizedRelative}`;
+  return new RegExp(`symlinked entry is not allowed in the pet asset tree: ${escapeRegExp(absolute)}`);
+}
+
+function escapeRegExp(value) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
 
 // Creating the fixture symlinks needs filesystem privilege on Windows; a
 // runner without it skips the leg loudly instead of failing the suite (the
