@@ -88,6 +88,15 @@ export class FixtureScope {
       if (failures.length) throw new AggregateError(failures, 'fixture files could not be retired');
     })();
   }
+  // Synchronous diagnostics for the loud-exit paths below: exit cannot await
+  // teardown, and the force-exit deadlines fire while closes are still in
+  // flight, so both need the plain registry view.
+  receipts() {
+    return this.#resources.map((resource) => `${resource.kind} ${resource.id}`);
+  }
+  closeStarted() {
+    return this.#closing !== undefined;
+  }
 }
 
 export const fixtureScope = new FixtureScope();
@@ -173,19 +182,30 @@ let exitDeadline;
 // Vite's own SIGTERM callback awaits server.close() before calling process.exit.
 // During shared shutdown it must join the whole scope, not only its own lease.
 export function pendingFixtureShutdown() { return stopping; }
+function printResourceReceipts(header) {
+  const receipts = fixtureScope.receipts();
+  if (!receipts.length) return;
+  console.error(`${header}:`);
+  for (const receipt of receipts) console.error(`  - ${receipt}`);
+}
 async function stop(signal) {
   if (signal && !signalDeadline) {
     signalDeadline = setTimeout(() => {
       console.error('fixture signal cleanup deadline exceeded; unfinished resource receipts retained');
+      printResourceReceipts('unfinished fixture resources');
       process.exit(process.exitCode || 1);
     }, 30_000);
   }
-  // beforeExit runs after every test result was already reported, so this path
-  // needs its own bound (N stuck resources would otherwise cost N deadlines)
-  // and must never invent a failure nobody can attribute.
+  // beforeExit runs at end-of-file on a green file: the runner keeps the loop
+  // ref'd while tests run, and a failing file ends with process.exit, which
+  // skips beforeExit entirely (the exit listener below covers receipts for
+  // that shape). This path needs its own bound (N stuck resources would
+  // otherwise cost N deadlines) and must never invent a failure nobody can
+  // attribute.
   if (!signal && !exitDeadline) {
     exitDeadline = setTimeout(() => {
       console.error('fixture exit cleanup deadline exceeded; unfinished resource receipts retained');
+      printResourceReceipts('unfinished fixture resources');
       process.exit(process.exitCode || 0);
     }, 30_000);
   }
@@ -209,6 +229,7 @@ async function stop(signal) {
       // retained instead of hanging the runner past its reported verdict.
       exitDeadline = setTimeout(() => {
         console.error('fixture exit cleanup deadline exceeded; unfinished resource receipts retained');
+        printResourceReceipts('unfinished fixture resources');
         process.exit(process.exitCode || 1);
       }, 30_000);
       exitDeadline.unref();
@@ -223,6 +244,17 @@ async function stop(signal) {
   }
 }
 process.once('beforeExit', () => stop());
+// The cleanup contract rides on beforeExit, which fires whenever the loop
+// drains - including on red files. But every force-exit path skips it: the
+// exit/signal deadlines below, a leaked ref'd handle that makes a runner give
+// up on the file, or an embedder calling process.exit directly. Exit cannot
+// await teardown, but the leak must stay loud: an unclosed scope here means
+// registered resources were never torn down and their temp state may have
+// leaked.
+process.on('exit', () => {
+  if (stopping || fixtureScope.closeStarted() || !fixtureScope.receipts().length) return;
+  printResourceReceipts('fixture scope was never closed at exit: the process was force-exited before its beforeExit cleanup, so these resources were not torn down');
+});
 // Keep listeners present throughout async cleanup. Dependencies such as
 // signal-exit re-send the OS signal if they appear to be its sole listener.
 // stop() still shares one close promise and never resets the deadline.

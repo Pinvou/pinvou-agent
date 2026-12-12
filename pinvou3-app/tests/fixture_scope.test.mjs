@@ -281,6 +281,7 @@ test('the beforeExit cleanup path is bounded by its own deadline', () => {
   assert.equal(result.error, undefined, 'the beforeExit path must not hang');
   assert.equal(result.status, 0, result.stdout + result.stderr);
   assert.match(result.stderr, /fixture exit cleanup deadline exceeded/u);
+  assert.match(result.stderr, /probe stalled/u);
 });
 
 test('a failed beforeExit close re-arms the exit deadline behind a leaked handle', () => {
@@ -340,4 +341,20 @@ test('a cleanly-closed scope never trips the registration backstop', () => {
   assert.equal(result.error, undefined, 'a cleanly-closed scope must not trip the registration backstop');
   assert.equal(result.status, 0, result.stdout + result.stderr);
   assert.doesNotMatch(result.stderr, /fixture registration backstop exceeded/u);
+});
+
+test('a force-exited process still reports its unclosed fixture receipts', () => {
+  // Every force-exit path skips beforeExit: the exit/signal deadlines below,
+  // a runner giving up on a leaked ref'd handle, or an embedder calling
+  // process.exit directly. Exit cannot await teardown, but the receipts must
+  // stay loud instead of silently orphaning the resource and its temp state.
+  const source = [
+    `const { fixtureScope } = await import(${JSON.stringify(scopeModule)});`,
+    "fixtureScope.register({ kind: 'probe', id: 'never-closed-at-exit', close() {}, verify: () => true });",
+    "process.exit(1);",
+  ].join('\n');
+  const result = spawnSync(process.execPath, ['--input-type=module', '--eval', source], { encoding: 'utf8', timeout: 20_000 });
+  assert.equal(result.status, 1, result.stdout + result.stderr);
+  assert.match(result.stderr, /fixture scope was never closed at exit/u);
+  assert.match(result.stderr, /probe never-closed-at-exit/u);
 });
