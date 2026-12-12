@@ -820,8 +820,53 @@ jobs:
       - name: WebView compatibility audit (Safari 14 baseline)
         run: npm run audit:compat
 
+      # The fixture scope only files resource receipts, and browser-diagnostics
+      # only writes evidence, when both variables point at plain absolute
+      # directories that already exist; the real-browser diagnostic probe
+      # additionally needs a discoverable browser executable, which hosted
+      # ubuntu-22.04 runners provide. Create the two directories here so the
+      # node --test run below files its receipts into the ledger that the two
+      # steps after the suite check and upload.
+      - name: 准备 fixture 回执台账与 fixture 根目录
+        run: |
+          ledger="${{ runner.temp }}/pinvou-ci-ledger"
+          fixture_root="${{ runner.temp }}/pinvou-ci-fixtures"
+          mkdir -p "$ledger" "$fixture_root"
+          echo "PINVOU_CI_RESOURCE_LEDGER=$ledger" >> "$GITHUB_ENV"
+          echo "PINVOU_CI_FIXTURE_ROOT=$fixture_root" >> "$GITHUB_ENV"
+
       - name: 前端逻辑测试 (pet 全套 + diff parser + markdown)
         run: npm test
+
+      # Deleting or renaming the variables above would silently return the
+      # receipt subsystem to its pre-#965 dormancy with the suite still green,
+      # so assert production instead of trusting the wiring. Runs on failure
+      # too: evidence value survives a red suite.
+      - name: 校验 fixture 回执台账非空
+        if: ${{ !cancelled() }}
+        run: |
+          ledger="${RUNNER_TEMP}/pinvou-ci-ledger"
+          if [ ! -d "$ledger" ]; then
+            echo "::error::fixture receipt ledger directory is missing: $ledger (was the prep step removed or renamed?)"
+            exit 1
+          fi
+          count="$(find "$ledger" -maxdepth 1 -name '*.json' | wc -l | tr -d ' ')"
+          echo "fixture receipts filed: $count"
+          if [ "$count" -eq 0 ]; then
+            echo "::error::fixture receipt ledger at $ledger holds no receipts; the receipt producer did not run"
+            exit 1
+          fi
+
+      - name: 上传 fixture 证据 (回执台账与浏览器诊断)
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: frontend-fixture-evidence
+          path: |
+            ${{ runner.temp }}/pinvou-ci-ledger
+            ${{ runner.temp }}/pinvou-ci-fixtures
+          retention-days: 7
+          if-no-files-found: warn
 
       - name: 准备浏览器
         if: ${{ github.event_name == 'merge_group' || github.event.pull_request.draft == false }}
