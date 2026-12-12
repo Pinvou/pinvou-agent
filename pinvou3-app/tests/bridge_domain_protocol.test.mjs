@@ -280,7 +280,10 @@ const expectedProtocolHashes = {
   // consumption rides in the shared payload body, so no lane signature moved.
   // Chat sends may pin the displayed mode; native steer may pin its originating turn.
   // Keep the desktop chat and steer argument objects within their invoke signatures.
-  chat: '42d73fb94c9c0234fe6e1cff979f3761a45fa5dee206b8431327d6579587acdb',
+  // Recomputed for the rebase onto main's steer-timeout bound (STEER_CHAT_TIMEOUT):
+  // the steer invoke keeps the PR-final argument-object shape; only the merged
+  // comment above it changed, and the desktop signature set is unchanged.
+  chat: 'd1a71b9e04da52692f0d008cd691e2c8f29a8daa48e0ce556b6248a10a2507df',
   // Recomputed for the shared-helper dedup (see batch note above).
   dependencies: 'bcc3fb2ec60c5e80df5ac86bc8b4e14c810aa449d5ee5f4e3bc8ab1f32ffdff3',
   // Recomputed for #445 round-8: exitPlanToYolo accepts an explicit target

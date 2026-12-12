@@ -474,7 +474,6 @@ const STEER_CHAT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2
 ///   no `chat:steer_dropped` event is owed and the plain failure-recovery
 ///   path (remove chip, restore composer) is the correct frontend reaction,
 ///   same as the engine-absent Err.
-)
 ///
 /// Returns the opaque steer id — the engine-generated ordinal, stamped by the
 /// pool with the engine generation (`e{gen}-steer-{n}`) so ids stay

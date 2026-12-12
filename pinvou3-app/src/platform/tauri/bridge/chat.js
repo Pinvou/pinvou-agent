@@ -1366,10 +1366,11 @@ function persistPinvouReviews() { return pinvouSharedtauriChat().persistPinvouRe
     // the case the backend bound cannot see (engine accepted the steer,
     // then wedged before the chip resolves) and goes to the catch-side
     // failure recovery (remove chip, restore composer).
-    const payload = { sessionId: sid, content: String(content || "") };
-    if (expectedTurnGeneration !== undefined) payload.expectedTurnGeneration = expectedTurnGeneration;
-    const invokePromise = invoke("steer_chat", payload);
-)
+    const invokePromise = invoke("steer_chat", {
+      sessionId: sid,
+      content: String(content || ""),
+      ...(expectedTurnGeneration === undefined ? {} : { expectedTurnGeneration }),
+    });
     let timeoutId = null;
     let timedOut = false;
     const timeout = new Promise(function (_, reject) {

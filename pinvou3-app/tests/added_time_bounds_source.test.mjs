@@ -24,9 +24,12 @@ assert.match(
   'STEER_CHAT_TIMEOUT must stay at the shipped 20s',
 );
 // The value alone is not the bound: the wrap must sit on the real steer call.
+// Recomputed for the PR #969 rebase onto main's steer-timeout bound: the call
+// is now steer_for_turn (optional turn-generation binding); the timeout wrap
+// must sit on that call, whatever the generation argument.
 assert.match(
   chat,
-  /tokio::time::timeout\(STEER_CHAT_TIMEOUT, pool\.steer\(&sid, content\)\)/,
+  /tokio::time::timeout\(\s*STEER_CHAT_TIMEOUT,\s*pool\.steer_for_turn\(&sid, content, expected_turn_generation\),\s*\)/,
   'the steer call must stay wrapped in the STEER_CHAT_TIMEOUT timeout',
 );
 
@@ -85,7 +88,7 @@ assert.match(
 // unbound the hanging-chip scenario the timer exists for).
 assert.match(
   chatBridge,
-  /invoke\("steer_chat", \{ sessionId: sid, content: String\(content \|\| ""\) \}\).{0,400}?reject\(new Error\("steer_chat timed out"\)\).{0,80}?\}, STEER_INVOKE_TIMEOUT_MS\);/,
+  /invoke\("steer_chat", \{[\s\S]{0,360}?reject\(new Error\("steer_chat timed out"\)\).{0,80}?\}, STEER_INVOKE_TIMEOUT_MS\);/,
   'the steer_chat invoke must stay raced against STEER_INVOKE_TIMEOUT_MS',
 );
 // Enforce the ordering contract itself, not just the two constants: moving

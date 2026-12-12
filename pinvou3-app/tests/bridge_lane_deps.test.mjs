@@ -247,7 +247,6 @@ const EXPECTED_SURFACE = {
   // PR). The affected interaction and chat clusters already provide state,
   // notify, sendMessage, and bt.
   sharedFnCount: 335,
-)
 };
 
 assert.equal(
