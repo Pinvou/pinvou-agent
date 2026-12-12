@@ -10594,3 +10594,132 @@ fn create_scheduled_run_draws_candidates_through_the_occupancy_probe() {
         "the in-memory ownership metadata must exist for the injected id"
     );
 }
+
+// --- save-path retention sweep throttle ---------------------------------
+//
+// The sweep is observable here through its orphan-aux reclaim: an
+// `aux-<main>.json` whose main record was never written is reclaimed by the
+// first sweep that runs. Seeding one before a persist therefore answers
+// "did this persist sweep?" without needing 500 sessions on disk.
+
+/// Persist an aux record whose main record does not exist, so the next
+/// retention sweep reclaims it.
+fn seed_orphan_aux_record(store: &SessionStore, aux_id: &str) {
+    let session = create_saved_session_with_id_and_mode(
+        aux_id.to_string(),
+        &[],
+        "/model",
+        &std::env::temp_dir(),
+        0,
+        None,
+        None,
+    );
+    store
+        .save_session_atomic(&session)
+        .expect("seed the orphan aux record");
+}
+
+#[test]
+fn save_path_retention_sweep_is_throttled_between_update_persists() {
+    let (store, _g) = isolated_store();
+    let session = store
+        .create_new("/model".into(), None, std::env::temp_dir())
+        .expect("create");
+    let probe = store.manager.sessions_dir().join("aux-sweepprobe.json");
+
+    // First save-path sweep of the process: always due.
+    store.clear_last_retention_sweep_for_test();
+    seed_orphan_aux_record(&store, "aux-sweepprobe");
+    store
+        .persist_then_reconcile(&session, "test update")
+        .expect("persist");
+    assert!(!probe.exists(), "the first save-path sweep must run");
+
+    // An update persist inside the interval must not rescan the directory.
+    seed_orphan_aux_record(&store, "aux-sweepprobe");
+    store
+        .persist_then_reconcile(&session, "test update")
+        .expect("persist");
+    assert!(
+        probe.exists(),
+        "an update persist inside RETENTION_SWEEP_MIN_INTERVAL must not sweep"
+    );
+
+    // Past the interval the sweep is due again.
+    store.backdate_last_retention_sweep_for_test();
+    store
+        .persist_then_reconcile(&session, "test update")
+        .expect("persist");
+    assert!(
+        !probe.exists(),
+        "an update persist past the interval must sweep"
+    );
+}
+
+#[test]
+fn a_persist_that_adds_a_record_sweeps_even_inside_the_interval() {
+    let (store, _g) = isolated_store();
+    let existing = store
+        .create_new("/model".into(), None, std::env::temp_dir())
+        .expect("create");
+    let probe = store.manager.sessions_dir().join("aux-sweepprobe.json");
+
+    // Stamp the throttle with a real update-persist sweep.
+    store.clear_last_retention_sweep_for_test();
+    seed_orphan_aux_record(&store, "aux-sweepprobe");
+    store
+        .persist_then_reconcile(&existing, "test update")
+        .expect("persist");
+    assert!(!probe.exists(), "the stamping sweep must run");
+
+    // A persist that ADDS a record changes the population the budgets count,
+    // so it must sweep immediately instead of waiting out the interval.
+    seed_orphan_aux_record(&store, "aux-sweepprobe");
+    let added = create_saved_session_with_id_and_mode(
+        "throttleadded1".to_string(),
+        &[],
+        "/model",
+        &std::env::temp_dir(),
+        0,
+        None,
+        None,
+    );
+    store
+        .persist_then_reconcile(&added, "test add")
+        .expect("persist");
+    assert!(
+        !probe.exists(),
+        "a persist that adds a record must sweep even inside the interval"
+    );
+}
+
+#[test]
+fn explicit_retention_reconciliation_is_never_throttled() {
+    let (store, _g) = isolated_store();
+    let session = store
+        .create_new("/model".into(), None, std::env::temp_dir())
+        .expect("create");
+    let probe = store.manager.sessions_dir().join("aux-sweepprobe.json");
+
+    store.clear_last_retention_sweep_for_test();
+    seed_orphan_aux_record(&store, "aux-sweepprobe");
+    store
+        .persist_then_reconcile(&session, "test update")
+        .expect("persist");
+    assert!(!probe.exists(), "the stamping sweep must run");
+
+    seed_orphan_aux_record(&store, "aux-sweepprobe");
+    store.reconcile_retention("test explicit");
+    assert!(
+        !probe.exists(),
+        "an explicit reconcile must sweep even inside the interval"
+    );
+}
+
+#[test]
+fn retention_sweep_min_interval_stays_at_60s() {
+    assert_eq!(
+        super::retention::RETENTION_SWEEP_MIN_INTERVAL,
+        std::time::Duration::from_secs(60)
+    );
+}

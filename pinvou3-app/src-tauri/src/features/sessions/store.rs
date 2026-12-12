@@ -327,6 +327,7 @@ impl SessionStore {
             session_mode_states_io: Arc::new(Mutex::new(())),
             list_cache: Arc::new(RwLock::new(None)),
             list_cache_generation: Arc::new(AtomicU64::new(0)),
+            last_retention_sweep_at: Arc::new(Mutex::new(None)),
             session_models: Arc::new(RwLock::new(HashMap::new())),
             pinned_sessions: Arc::new(RwLock::new(HashMap::new())),
             pinned_sessions_loaded: Arc::new(AtomicBool::new(false)),
