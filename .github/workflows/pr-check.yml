@@ -526,6 +526,19 @@ jobs:
               - 'pinvou3-app/src-tauri/src/features/marketplace/connectors.rs'
               - 'pinvou3-app/src-tauri/src/features/runtime_bundle/platform/mod.rs'
               - 'pinvou3-app/src-tauri/src/features/runtime_bundle/platform/extraction.rs'
+              # added_time_bounds_source.test.mjs and
+              # macos_ui_tree_deadline.test.mjs pin shipped timeout literals
+              # (steer 20s, rebind drain 60s, dbus-send 5s, GTK ack, ui_tree 20s,
+              # private-file read cap) by reading the Rust sources below. The
+              # pins are the only teeth on those values, so a Rust-only change
+              # to any of them must not silently skip this node gate
+              # (test_ci_gate_policy derives and locks this routing).
+              - 'pinvou3-app/src-tauri/src/app/commands/projects.rs'
+              - 'pinvou3-app/src-tauri/src/app/commands/settings.rs'
+              - 'pinvou3-app/src-tauri/src/features/browser/core.rs'
+              - 'pinvou3-app/src-tauri/src/features/browser/platform/linux_surface.rs'
+              - 'pinvou3-app/src-tauri/src/platform/os/linux/linux_system.rs'
+              - 'pinvou3-app/src-tauri/src/features/computer_use/platform/macos.rs'
               - 'pinvou3-app/src-tauri/resources/platforms/**'
               - 'pinvou3-app/scripts/tauri/**'
               - 'pinvou3-app/src-tauri/config/**'
