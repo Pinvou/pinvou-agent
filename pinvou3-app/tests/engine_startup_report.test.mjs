@@ -219,6 +219,66 @@ test('corrupt timestamp values degrade to legacy rows instead of fabricating sam
   }
 });
 
+test('negative sidecar values are corrupt and must not become samples', async () => {
+  // Round 10: the strict reader accepted any finite number, so a negative
+  // `total_ms` or stamp from a hand-edited sidecar entered the
+  // distributions and biased the verdict toward "no issue" (probed: a
+  // negative cold P95 satisfies the threshold). The producer writes u64
+  // durations and positive epoch millis, so negativity is corruption, and
+  // the strict policy rejects it like the non-finite shapes: a negative
+  // total_ms skips the sample, a negative stamp degrades its pair to a
+  // legacy row, a negative stage omits its key.
+  const root = await mkdtemp(path.join(os.tmpdir(), 'pinvou-engine-negative-'));
+  try {
+    const session = path.join(root, 'private-session-id');
+    await mkdir(session);
+    const events = [
+      turnEvents('neg-total', 'cold', -2, 1_000),
+      turnEvents('neg-stage', 'cold', 420, 1_000),
+    ].join('\n').split('\n').map((line) => {
+      const event = JSON.parse(line);
+      if (event.event === 'assistant_done' && event.engine_startup.engine_acquire.total_ms === 420) {
+        event.engine_startup.engine_acquire.runtime_lock_ms = -7;
+      }
+      return JSON.stringify(event);
+    }).join('\n');
+    await writeFile(path.join(session, 'timing_events.jsonl'), events);
+    const samples = await collectEngineStartupSamples(root);
+    assert.deepEqual(samples.map(sample => sample.kind), ['cold'],
+      'a negative total_ms must skip the sample, not fabricate a -2 ms acquisition');
+    assert.equal(samples[0].stages.runtime_lock_ms, undefined,
+      'a negative stage must omit its key, not fabricate a -7 ms sample');
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('a rebuilt acquisition collects like cold and reused', async () => {
+  // Round 10: the rebuilt kind is producer-emitted (engine_pool.rs) and
+  // every column applies to it, but no fixture reached it — a regression in
+  // the rebuilt path itself would have stayed invisible. It shares the
+  // cold/reused ingestion and aggregation code, so a representative row is
+  // the net.
+  const root = await mkdtemp(path.join(os.tmpdir(), 'pinvou-engine-rebuilt-'));
+  try {
+    const session = path.join(root, 'private-session-id');
+    await mkdir(session);
+    await writeFile(path.join(session, 'timing_events.jsonl'), [
+      turnEvents('rebuilt-turn', 'rebuilt', 500, 1_000),
+      turnEvents('cold-turn', 'cold', 420),
+    ].join('\n'));
+    const samples = await collectEngineStartupSamples(root);
+    assert.deepEqual(samples.map(sample => sample.kind), ['rebuilt', 'cold']);
+    assert.equal(samples[0].total_ms, 500);
+    assert.equal(samples[0].ready_to_turn_started_ms, 10);
+    const report = summarizeEngineStartup(samples, { minSamples: 2 });
+    assert.equal(report.groups.rebuilt.acquisition.count, 1,
+      'the rebuilt group must collect like cold/reused, not fall out of the report');
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('requires enough cold and reused samples before confirming an issue', () => {
   const sample = (kind, total_ms) => ({
     kind,
