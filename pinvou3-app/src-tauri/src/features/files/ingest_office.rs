@@ -183,21 +183,35 @@ fn spreadsheet_all_sheets_text(path: &Path) -> Result<String, String> {
 }
 
 /// 抽取核心（接收字节，便于单测喂 fixture）。见 [`spreadsheet_all_sheets_text`]。
-fn spreadsheet_text_from_bytes(
+/// `pub(super)`：守卫单测（spreadsheet_structure）直接喂敌意 fixture 验证
+/// open 前拒绝（round-12 M-C）。
+pub(super) fn spreadsheet_text_from_bytes(
     bytes: &[u8],
     preserve_xlsx_structure: bool,
 ) -> Result<String, String> {
     // DataType trait 提供 Data::is_empty()（calamine 0.26 是 trait 方法，非固有）。
     use calamine::{Data, DataType, Reader, open_workbook_auto_from_rs};
 
-    let mut wb = open_workbook_auto_from_rs(std::io::Cursor::new(bytes))
-        .map_err(|e| format!("calamine 解析失败: {e}"))?;
-
     // calamine 对 XLSX 公式 Range 按公式格极值做稠密物化（见
     // spreadsheet_structure::MAX_FORMULA_SPAN_CELLS），必须先按内容预扫跨度；
-    // XLS/ODS 是打开时预构建、网格有界，守卫返回 NotApplicable 直接放行
-    // （见 FormulaSpanLimits 的适用性区分）。
+    // XLS 是打开时预构建、网格有界（BIFF 65536×256），守卫返回
+    // NotApplicable 直接放行（见 FormulaSpanLimits 的适用性区分）。
+    // round-12 M-C：预扫必须在 open **之前**——ODS 的物化就发生在 open
+    // 内部（Ods::new 全表预构建，get_range 按 row-repeat × 非空包围盒展开
+    // 到 MAX_CELLS=1e8），per-sheet 量程门无效，超界的 ODS 在 open 前整
+    // 文件拒绝（响亮拒绝，绝不静默截断）。
     let formula_span_limits = super::spreadsheet_structure::xlsx_formula_span_limits(bytes);
+    if matches!(
+        formula_span_limits,
+        super::spreadsheet_structure::FormulaSpanLimits::OdsOverBound
+    ) {
+        return Err(
+            "ODS 表格内容跨度超过值量程策略，已拒绝解析（内容物化成本超限）".to_string(),
+        );
+    }
+
+    let mut wb = open_workbook_auto_from_rs(std::io::Cursor::new(bytes))
+        .map_err(|e| format!("calamine 解析失败: {e}"))?;
 
     let cell = |c: &Data| -> String {
         if c.is_empty() {
@@ -213,6 +227,22 @@ fn spreadsheet_text_from_bytes(
     let mut out = String::new();
     let names: Vec<String> = wb.sheet_names().clone();
     for name in names {
+        // round-12 M-B：值路径与公式路径同一 DoS 类——`worksheet_range`
+        // 把走查的每个 `<c>` 推进 sparse 并按包围盒稠密物化，此前完全没有
+        // 量程：两个对角值格即可触发 ~99.6M 格（~3GB DataRef + ~4GB
+        // Range 转换，<1KB 敌意文件可达）。超限表响亮跳过（与公式的
+        // fail-closed 同向：该表值降级，其余表与 XLS/ODS 不受影响；
+        // Xlsb 形仍由 calamine 自身 1e8 上限兜底——见
+        // values_extraction_allowed 的披露）。
+        if !super::spreadsheet_structure::values_extraction_allowed(
+            &formula_span_limits,
+            &name,
+        ) {
+            log::warn!(
+                "spreadsheet sheet {name} skipped: cells span over the values policy cap"
+            );
+            continue;
+        }
         let range = match wb.worksheet_range(&name) {
             Ok(r) => r,
             // calamine 0.37 turns some malformed cells (e.g. boolean text
@@ -429,13 +459,19 @@ mod tests {
     }
 
     #[test]
-    fn distant_formula_span_sheet_keeps_values_without_formulas() {
+    fn distant_formula_span_sheet_degrades_whole_sheet() {
         // 守卫缺席时，calamine 0.39 会按该 fixture 的极值跨度做一次约
-        // 2.4 GB 的稠密分配（越过其 1e8 格上限则为干净错误）；守卫在场时
-        // 超限公式的注记按策略整段跳过——本测试断言值路径不受影响。
+        // 2.4 GB 的稠密分配（越过其 1e8 格上限则为干净错误）。round-12
+        // M-B 后值路径与公式路径同受量程策略约束——该表的极值 bbox 对
+        // `worksheet_range` 同样是 ~99.6M 格的稠密物化（<1KB 敌意文件
+        // 可达 ~3GB DataRef + ~4GB Range 转换），因此值与公式注记一同
+        // 响亮降级：整表跳过，其余表不受影响，绝不静默。
         let bytes = super::super::spreadsheet_structure::distant_formula_fixture();
         let txt = spreadsheet_text_from_bytes(&bytes, true).expect("ingest 应安全完成");
-        assert!(txt.contains("## 工作表：Map"), "值路径不受守卫影响");
+        assert!(
+            !txt.contains("## 工作表：Map"),
+            "超限量程的表必须整表降级（值与公式同弃）: {txt}"
+        );
         assert!(
             !txt.contains("### 工作表公式"),
             "超限公式的注记应整段跳过: {txt}"

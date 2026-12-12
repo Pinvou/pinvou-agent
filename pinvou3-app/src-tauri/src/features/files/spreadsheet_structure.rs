@@ -22,6 +22,12 @@ const MAX_XML_ENTRY_BYTES: u64 = 32 * 1024 * 1024;
 /// 内容预扫跨度，把物化上限压回本仓库的策略值。
 pub(super) const MAX_FORMULA_SPAN_CELLS: u64 = 4 * 1024 * 1024;
 
+/// 值路径（`worksheet_range`）的同一策略上限（round-12 M-B）：公式格与
+/// 全格共用 4M 格量程——值路径此前完全没有量程，两个对角格就能让 reader
+/// 物化 ~99.6M 格（~3GB DataRef + ~4GB Range 转换，calamine 自身 1e8 上限
+/// 只把最坏情形挡在 1e8 以上）。
+pub(super) const MAX_VALUES_SPAN_CELLS: u64 = MAX_FORMULA_SPAN_CELLS;
+
 /// 守卫侧同时追踪的数组公式区间上限。合法工作表的数组锚点以个位数计；超出
 /// 即视为攻击者形状（守卫的区间×单元格成员判定成本必须自封顶），整表按
 /// 未知跨度 fail closed。
@@ -159,7 +165,21 @@ pub(super) enum FormulaSpanLimits {
     /// the guard could not run at all (a >`MAX_XML_ENTRY_BYTES` entry, a
     /// non-UTF-8 zip name, a mirror-strict relationship parse failure) and
     /// every sheet must be treated as unknown-span.
-    Limits(Option<HashMap<String, (u64, u64)>>),
+    Limits(Option<FormulaSheetLimits>),
+    /// round-12 M-C：ODS 形 zip（有 content.xml、无根 officeDocument rels、
+    /// 无 xl/workbook.bin）的物化上界超过值策略上限。ODS 的稠密物化发生在
+    /// `Ods::new`（打开时全表预构建，先于任何 per-sheet API），per-sheet
+    /// 量程门形同虚设——整个文件必须在 open 之前拒绝。
+    OdsOverBound,
+}
+
+/// 单个 OOXML 包的两张每表量程图：公式格包围盒（`worksheet_formula`）与
+/// 全格包围盒（`worksheet_range` 的稠密物化尺寸，round-12 M-B）。同一
+/// 次预扫产出两份，值路径不额外付出解析成本。
+#[derive(Debug)]
+pub(super) struct FormulaSheetLimits {
+    pub formulas: HashMap<String, (u64, u64)>,
+    pub values: HashMap<String, (u64, u64)>,
 }
 
 /// Per-sheet formula-cell span `(rows, cols)` (by sheet name) for an OOXML
@@ -201,7 +221,26 @@ pub(super) fn xlsx_formula_span_limits(bytes: &[u8]) -> FormulaSpanLimits {
         // root relationships. Packages carrying that entry are already
         // rejected above; what remains here (no root rels, no bin) is
         // ODS-shaped, and OLE2 containers never reach this function.
-        return FormulaSpanLimits::NotApplicable;
+        // round-12 M-C：ODS 的物化发生在 `Ods::new` 打开时（全表预构建，
+        // `get_range` 按 `table:number-rows-repeated` × 包围盒宽度展开到
+        // MAX_CELLS=1e8 ≈ ~3-4GB），先于任何 per-sheet API——per-sheet 量
+        // 程门无效，必须在 open 前按内容预扫出物化上界并整文件拒绝。
+        // content.xml 缺失/读不了时 `Ods::new` 自身会失败（无物化），
+        // 放行同向安全；预扫失败（>32MiB 条目、非 UTF-8）→ `Ods::new`
+        // 读整个 content.xml 也读不了（同帽）→ 放行同向；这里保守按
+        // over-bound 拒绝（fail-closed 方向，与公式路径 Limits(None) 同
+        // 一姿态）。
+        return match read_formula_zip_text(&mut archive, &paths, "content.xml") {
+            Ok(Some(content)) => {
+                if ods_materialization_bound(&content) > MAX_VALUES_SPAN_CELLS {
+                    FormulaSpanLimits::OdsOverBound
+                } else {
+                    FormulaSpanLimits::NotApplicable
+                }
+            }
+            Ok(None) => FormulaSpanLimits::NotApplicable,
+            Err(_) => FormulaSpanLimits::OdsOverBound,
+        };
     };
     let Some(workbook) = read_formula_zip_text(&mut archive, &paths, &format!("{base}{name}"))
         .ok()
@@ -222,7 +261,8 @@ pub(super) fn xlsx_formula_span_limits(bytes: &[u8]) -> FormulaSpanLimits {
     let Ok(sheets) = parse_sheets(&workbook) else {
         return FormulaSpanLimits::Limits(None);
     };
-    let mut limits = HashMap::new();
+    let mut formulas = HashMap::new();
+    let mut values = HashMap::new();
     for (sheet_name, relationship_id) in sheets {
         let Some(target) = relationship_targets.get(&relationship_id) else {
             continue;
@@ -238,17 +278,18 @@ pub(super) fn xlsx_formula_span_limits(bytes: &[u8]) -> FormulaSpanLimits {
         // Duplicate `<sheet name="X">` declarations: calamine resolves names
         // with a first-match find, so the first workbook entry owns the
         // name — record only it (insert-if-absent).
-        if limits.contains_key(&sheet_name) {
+        if formulas.contains_key(&sheet_name) {
             continue;
         }
         // A span that cannot be computed stays absent: the sheet is then
         // unknown-span and blocked, never unlocked.
-        let Some((rows, cols)) = formula_cell_span(&xml) else {
+        let Some(spans) = formula_cell_span(&xml) else {
             continue;
         };
-        limits.insert(sheet_name, (rows, cols));
+        formulas.insert(sheet_name.clone(), spans.formulas);
+        values.insert(sheet_name, spans.values);
     }
-    FormulaSpanLimits::Limits(Some(limits))
+    FormulaSpanLimits::Limits(Some(FormulaSheetLimits { formulas, values }))
 }
 
 /// Whether `worksheet_formula` may run for `sheet_name`. Fail-closed by
@@ -262,8 +303,36 @@ pub(super) fn formula_extraction_allowed(limits: &FormulaSpanLimits, sheet_name:
     match limits {
         FormulaSpanLimits::NotApplicable => true,
         FormulaSpanLimits::Limits(None) => false,
-        FormulaSpanLimits::Limits(Some(limits)) => match limits.get(sheet_name) {
+        // round-12 M-C：超界 ODS 在 ingest 处整文件拒绝，此处按同一
+        // fail-closed 方向兜底。
+        FormulaSpanLimits::OdsOverBound => false,
+        FormulaSpanLimits::Limits(Some(limits)) => match limits.formulas.get(sheet_name) {
             Some(&(rows, cols)) => rows.saturating_mul(cols) <= MAX_FORMULA_SPAN_CELLS,
+            // The guard ran but this sheet's span is unknown.
+            None => false,
+        },
+    }
+}
+
+/// round-12 M-B：值路径（`worksheet_range`）的量程策略。`worksheet_range`
+/// 把走查的每个 `<c>` 推进 sparse 并按包围盒稠密物化——与公式路径同一
+/// DoS 类，此前完全没有量程（两个对角格 = ~99.6M 格 ≈ 3GB DataRef +
+/// ~4GB Range 转换）。与 [`MAX_FORMULA_SPAN_CELLS`] 同一策略上限：超限
+/// 的工作表整表跳过（响亮跳过，不静默），值降级与公式降级同向。
+/// - `NotApplicable`（XLS/ODS）→ 放行：打开时预构建、网格有界。
+/// - `Limits(None)`（Xlsb 形/unmeasurable）→ 放行 + 已披露残差：二进制
+///   工作表无法廉价预扫，calamine 自身 MAX_CELLS（1e8 ≈ ~3GB）仍是
+///   唯一界限；拒绝会切断合法 .xlsb 值摄取（round-12 修复同时记录）。
+/// - OOXML 中 span 缺席（守卫量不了）→ 拒绝，与公式路径同 fail-closed。
+pub(super) fn values_extraction_allowed(limits: &FormulaSpanLimits, sheet_name: &str) -> bool {
+    match limits {
+        FormulaSpanLimits::NotApplicable => true,
+        FormulaSpanLimits::Limits(None) => true,
+        // round-12 M-C：超界 ODS 整文件拒绝（物化在 Ods::new 打开时发生，
+        // per-sheet 门无效）；此处兜底同向。
+        FormulaSpanLimits::OdsOverBound => false,
+        FormulaSpanLimits::Limits(Some(limits)) => match limits.values.get(sheet_name) {
+            Some(&(rows, cols)) => rows.saturating_mul(cols) <= MAX_VALUES_SPAN_CELLS,
             // The guard ran but this sheet's span is unknown.
             None => false,
         },
@@ -403,7 +472,16 @@ fn office_document_target(element: &BytesStart<'_>) -> Result<Option<String>, St
 /// attacker-shaped cells, and with empty-element expansion left off a
 /// self-closing `<c/>` would shift the reader's running column without
 /// moving the guard's.
-fn formula_cell_span(xml: &str) -> Option<(u64, u64)> {
+/// 单张工作表的预扫量程：公式格包围盒（`worksheet_formula` 的稠密物化
+/// 尺寸）+ 全格包围盒（`worksheet_range` 的稠密物化尺寸，round-12 M-B
+/// ——值路径此前完全没有量程，两个对角格就能让 reader 物化 ~99.6M 格）。
+#[derive(Clone, Copy, Debug)]
+pub(super) struct SheetCellSpans {
+    pub formulas: (u64, u64),
+    pub values: (u64, u64),
+}
+
+fn formula_cell_span(xml: &str) -> Option<SheetCellSpans> {
     let mut reader = Reader::from_str(xml);
     let config = reader.config_mut();
     // trim_text(false)：数组公式的文本判空必须镜像 reader 的未裁剪累积
@@ -414,6 +492,12 @@ fn formula_cell_span(xml: &str) -> Option<(u64, u64)> {
     config.expand_empty_elements = true;
     let mut max_row = 0u64;
     let mut max_col = 0u64;
+    // round-12 M-B：值路径包围盒——`worksheet_range` 把 reader 走查的
+    // 每个 `<c>`（含无 `<f>` 的格与自闭合空格，`Cell::new(pos, …)` 无条件
+    // 推进 sparse）都计入，`Range::from_sparse` 按全部被推送格的包围盒
+    // 稠密物化。守卫在同一个 `</c>` 收束点用同一格位更新。
+    let mut values_max_row = 0u64;
+    let mut values_max_col = 0u64;
     let mut running_row = 0u64;
     let mut running_col = 0u64;
     let mut current_cell: Option<(u64, u64)> = None;
@@ -515,21 +599,38 @@ fn formula_cell_span(xml: &str) -> Option<(u64, u64)> {
                         }
                     }
                     b"c" => {
-                        // 镜像 `get_attrs!(c, "r"/"s"/"t")`（attrs_last）：
-                        // 重复 `r` 属性时 reader 取末匹配——首匹配会让守卫
-                        // 把格位留在原地，量远小于 reader 实际物化的位置。
+                        // round-12 M-A：镜像 `worksheet_formula` 的格位读取
+                        // （cells_reader.rs:638）——`raw_attr("r")` 是 raw 完整
+                        // 键名、**首匹配胜出**（attrs.rs:120 起命中即返回）。
+                        // round-10 误把值迭代（`next_cell` 的
+                        // `get_attrs!(c, "r"/"s"/"t")` 末匹配）当成公式路径的
+                        // 镜像：首/末相反时守卫把格位留在原地，reader 却物化
+                        // 到远端位置—— hostile 文件在守卫放行下触发 ~2.4GB
+                        // 稠密分配。畸形/越界引用时 reader 的 `get_row_column`
+                        // 报错中止整表公式读取（无产出）——守卫 fail-closed
+                        // 整表未知跨度，不得沿用运行位（round-12 同时修复
+                        // 纯数字/越列界引用的 fail-open 回退）。
                         cell_open = true;
-                        current_cell = match attrs_last(&element, ["r", "s", "t"]) {
-                            Ok(values) => values[0]
-                                .as_deref()
-                                .and_then(parse_cell_reference)
-                                .map(|(row, col)| {
+                        current_cell = match attr_raw_first(&element, "r") {
+                            Ok(Some(raw)) => match parse_cell_reference(&raw) {
+                                Some((row, col)) => {
                                     running_col = col;
                                     Some((row, col))
-                                })
-                                .unwrap_or_else(|| Some((running_row, running_col))),
+                                }
+                                None => return None,
+                            },
+                            Ok(None) => Some((running_row, running_col)),
                             Err(()) => return None,
                         };
+                        // round-12 M-B：值路径包围盒在格 START 处更新——
+                        // reader 在走查到 `<c>` 时即以该格位推进 sparse（物
+                        // 化尺寸只由格位集合决定），而 `<v>`/`<is>` 子树的
+                        // swallow 会让 `</c>` 收束事件到不了下方 End 臂（带
+                        // 值的格全部如此），放在收束点会漏掉所有带值格。
+                        if let Some((row, col)) = current_cell {
+                            values_max_row = values_max_row.max(row);
+                            values_max_col = values_max_col.max(col);
+                        }
                     }
                     // 格外的 f/v/is：reader 外层循环无对应臂，忽略。
                     _ => {}
@@ -637,25 +738,68 @@ fn formula_cell_span(xml: &str) -> Option<(u64, u64)> {
             _ => {}
         }
     }
-    Some((max_row.saturating_add(1), max_col.saturating_add(1)))
+    Some(SheetCellSpans {
+        formulas: (max_row.saturating_add(1), max_col.saturating_add(1)),
+        values: (
+            values_max_row.saturating_add(1),
+            values_max_col.saturating_add(1),
+        ),
+    })
 }
 
-/// A1 风格引用 → 零基 `(row, col)`；畸形输入返回 `None`。
+/// A1 风格引用 → 零基 `(row, col)`，逐分支镜像 calamine
+/// `get_row_and_optional_column`/`get_row_column`（xlsx/mod.rs:3175 起，
+/// round-12 M-A）：字母列 base-26 逐字符累计并**逐字符**检查列界 16384
+/// （`ColumnNumberOverflow`），首个数字转入行循环、其后必须全为数字
+/// （否则 `Alphanumeric` 错），行号逐字符检查行界 1048576
+/// （`RowNumberOverflow`），末尾 `checked_sub(1)` 产出 0 基行/列——行号为
+/// 0 报 `RangeWithoutRowComponent`，无列成分报
+/// `RangeWithoutColumnComponent`。`None` = reader 同点会 Err 中止整表
+/// 公式读取（无产出），调用方必须 fail-closed。
 fn parse_cell_reference(reference: &str) -> Option<(u64, u64)> {
+    const CALAMINE_MAX_ROWS_1BASED: u64 = 1_048_576;
+    const CALAMINE_MAX_COLUMNS_1BASED: u64 = 16_384;
     let bytes = reference.as_bytes();
-    let mut columns = 0u64;
-    let mut digits = 0usize;
-    while digits < bytes.len() && bytes[digits].is_ascii_alphabetic() {
-        columns = columns
-            .checked_mul(26)?
-            .checked_add(u64::from(bytes[digits].to_ascii_uppercase() - b'A') + 1)?;
-        digits += 1;
+    let mut index = 0usize;
+    let mut column: u64 = 0;
+    let mut row: u64 = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            letter @ (b'A'..=b'Z' | b'a'..=b'z') => {
+                column = column
+                    .checked_mul(26)?
+                    .checked_add(u64::from(letter.to_ascii_uppercase() - b'A') + 1)?;
+            }
+            digit @ b'0'..=b'9' => {
+                row = u64::from(digit - b'0');
+                index += 1;
+                break;
+            }
+            _ => return None,
+        }
+        if column > CALAMINE_MAX_COLUMNS_1BASED {
+            return None;
+        }
+        index += 1;
     }
-    if digits == 0 || digits == bytes.len() {
+    while index < bytes.len() {
+        match bytes[index] {
+            digit @ b'0'..=b'9' => {
+                row = row.checked_mul(10)?.checked_add(u64::from(digit - b'0'))?;
+            }
+            _ => return None,
+        }
+        if row > CALAMINE_MAX_ROWS_1BASED {
+            return None;
+        }
+        index += 1;
+    }
+    if column == 0 {
+        // 纯数字引用（如 `r="1048576"`）：reader 报
+        // RangeWithoutColumnComponent 中止整表。
         return None;
     }
-    let row: u64 = reference[digits..].parse().ok()?;
-    Some((row.checked_sub(1)?, columns.checked_sub(1)?))
+    Some((row.checked_sub(1)?, column.checked_sub(1)?))
 }
 
 /// `<row r>` 行号解析，逐分支镜像 calamine `get_row`（xlsx/mod.rs:3146 起
@@ -759,6 +903,143 @@ fn array_formula_range_from(
 /// 路径同样折叠，防止用字符引用（如 `&#10;`）伪造 `###` 节结构。
 pub(super) fn flatten_text(value: &str) -> String {
     value.replace(['\n', '\r', '\t'], " ")
+}
+
+/// round-12 M-C：ODS content.xml 的稠密物化上界（格数）。`Ods::new` 打开
+/// 时全表预构建：读循环按 `table:number-columns-repeated`（帽 16384/行）
+/// 推进格、`table:number-rows-repeated` 原样累计，随后 `get_range` 把
+/// [首非空行, 末非空行] 内的全部行（含空行 repeat）× 非空包围盒宽度展开，
+/// 累计超过 MAX_CELLS(1e8) 才报错——两个远角非空格 + 一条大 row repeat
+/// 即可从 <1KB 文件触发 ~3-4GB 分配。本走查按 reader 的语义计算
+/// Σ(行 repeat) × (全局非空列最大值 + 1) ≥ 实际物化格数（不小于实物的
+/// 上界），超过 [`MAX_VALUES_SPAN_CELLS`] 时整文件拒绝。
+///
+/// 走查刻意偏松（宁可高估）：reader 用完整 QName 匹配 `table:` 前缀、
+/// 外层循环对未知元素报 Mismatch——本走查用 local-name 匹配、任何属性/
+/// 文本都记为内容，歧义一律向上界方向。reader 在同类歧义点会中止打开
+/// （无物化），高估只影响合法文件的放行裕度，不影响敌意文件的拦截。
+fn ods_materialization_bound(content_xml: &str) -> u64 {
+    const ODS_MAX_COLUMNS: u64 = 16_384; // ods.rs:40 `const MAX_COLUMNS: u32 = 16_384`
+    let mut reader = Reader::from_str(content_xml);
+    let config = reader.config_mut();
+    // 镜像 Ods::new 的读配置（ods.rs:338-341）：自闭合格展开为 Start+End、
+    // 不查名配对、文本不裁剪。
+    config.expand_empty_elements = true;
+    config.check_end_names = false;
+    config.trim_text(false);
+
+    // 每行状态（镜像读循环）：position = 已落位的非空格列数（空 repeat
+    // 只在非空格到来时按帽冲销推进），pending_empty = 待冲销的空 repeat。
+    let mut position: u64 = 0;
+    let mut pending_empty: u64 = 0;
+    // 格栈（嵌套格非法但敌意输入可能存在；栈式处理使嵌套格被重复计数
+    // ——上界方向）。
+    let mut cell_stack: Vec<(u64, bool)> = Vec::new();
+    let mut col_max_global: Option<u64> = None;
+    // 行 repeat 累计（u64 溢出即饱和——reader 的 usize 解析对同样超长
+    // 数字会 Err 中止打开，饱和只影响放行裕度）。
+    let mut row_repeats: Vec<u64> = Vec::new();
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(element)) => {
+                // local_name() 的借用链经临时值（quick-xml 0.42 的
+                // LocalName 缓冲），绑定会悬垂——在比较点内联使用。
+                if element.local_name().as_ref() == "table-row" {
+                    let repeats = match attr_raw_first(&element, "table:number-rows-repeated") {
+                        Ok(Some(raw)) => raw.trim().parse::<u64>().unwrap_or(1),
+                        Ok(None) => 1,
+                        Err(()) => 1,
+                    };
+                    row_repeats.push(repeats.max(1));
+                    position = 0;
+                    pending_empty = 0;
+                    continue;
+                }
+                let local = element.local_name();
+                let name = local.as_ref();
+                if name == "table-cell" || name == "covered-table-cell" {
+                    let repeats = match attr_raw_first(&element, "table:number-columns-repeated")
+                    {
+                        Ok(Some(raw)) => raw.trim().parse::<u64>().unwrap_or(1),
+                        Ok(None) => 1,
+                        Err(()) => 1,
+                    }
+                    .max(1);
+                    let capped = repeats.min(ODS_MAX_COLUMNS.saturating_sub(position));
+                    // 内容判定偏松：任何 office:* 属性都算内容（office:
+                    // value-type/value/string-value/date-value/time-value/
+                    // boolean-value/currency… 中 reader 只认其中一部分，
+                    // 多记只抬高上界）。table:formula 不算——reader 的
+                    // get_range 只按 Data 非空定包围盒，公式格是 Data::Empty。
+                    let saw_content = element
+                        .attributes()
+                        .with_checks(false)
+                        .any(|attribute| {
+                            attribute
+                                .map(|attribute| {
+                                    attribute.key.as_ref().starts_with("office:")
+                                })
+                                .unwrap_or(false)
+                        });
+                    cell_stack.push((capped, saw_content));
+                    continue;
+                }
+            }
+            Ok(Event::End(element)) => {
+                let name = element.local_name();
+                if name.as_ref() == "table-cell" || name.as_ref() == "covered-table-cell" {
+                    let Some((capped, saw_content)) = cell_stack.pop() else {
+                        // 杂散闭标签：reader 的行循环同点报 Mismatch 中止
+                        // 打开（无物化）——忽略同向安全。
+                        continue;
+                    };
+                    if saw_content {
+                        // 冲销待定的空 repeat（reader 在非空格落位前以帽
+                        // 冲销空 repeat，它们占真实列位、推进包围盒）。
+                        let capped_empty = pending_empty.min(ODS_MAX_COLUMNS.saturating_sub(position));
+                        position += capped_empty;
+                        pending_empty = 0;
+                        position += capped;
+                        col_max_global = Some(col_max_global.unwrap_or(0).max(position - 1));
+                    } else {
+                        // 空 repeat 延期冲销（reader：empty_col_repeats
+                        // 累计，尾随空格永不落位——LibreOffice 的常规
+                        // 行尾 16384 空格 repeat 不进包围盒）。
+                        pending_empty = pending_empty.saturating_add(capped);
+                    }
+                }
+            }
+            Ok(Event::Text(text)) => {
+                // 内容判定偏松：格内任何文本（含纯空白——string 类型格里
+                // 空白是真实内容）都算内容。reader 对行循环里的纯空白
+                // 文本跳过，但格内文本由 get_datatype 消费；歧义向上界。
+                if !cell_stack.is_empty() && !text.xml10_content().trim().is_empty() {
+                    if let Some(entry) = cell_stack.last_mut() {
+                        entry.1 = true;
+                    }
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(_) => {
+                // 预扫解析失败：reader 读同一 XML 同点也会 Err 中止打开
+                // （无物化）——放行同向安全。保守仍按已收集部分计算
+                // （已见内容不因中途放弃而消失）。
+                break;
+            }
+            _ => {}
+        }
+    }
+    let Some(col_width) = col_max_global.map(|col_max| col_max.saturating_add(1)) else {
+        // 无任何非空格：get_range 走 row_min=None → Range::default()，
+        // 物化为空。空 repeat 不得进入求和。
+        return 0;
+    };
+    row_repeats
+        .iter()
+        .fold(0u64, |total, repeats| {
+            total.saturating_add(repeats.saturating_mul(col_width))
+        })
 }
 
 fn read_zip_text<R: Read + Seek>(
@@ -1169,7 +1450,16 @@ pub(super) fn synthetic_xlsx_fixture() -> Vec<u8> {
 #[cfg(test)]
 fn xlsx_formula_span_map(bytes: &[u8]) -> HashMap<String, (u64, u64)> {
     match xlsx_formula_span_limits(bytes) {
-        FormulaSpanLimits::Limits(Some(map)) => map,
+        FormulaSpanLimits::Limits(Some(limits)) => limits.formulas,
+        other => panic!("expected per-sheet limits, got {other:?}"),
+    }
+}
+
+/// round-12 M-B：值路径量程的测试侧读取入口（与公式图同一形状）。
+#[cfg(test)]
+fn xlsx_values_span_map(bytes: &[u8]) -> HashMap<String, (u64, u64)> {
+    match xlsx_formula_span_limits(bytes) {
+        FormulaSpanLimits::Limits(Some(limits)) => limits.values,
         other => panic!("expected per-sheet limits, got {other:?}"),
     }
 }
@@ -1561,7 +1851,7 @@ mod tests {
         let FormulaSpanLimits::Limits(Some(map)) = &limits else {
             panic!("OOXML fixture 应产出 Limits(Some(_))");
         };
-        let &(rows, cols) = map.get("Map").expect("锚点与占位格都应计入跨度");
+        let &(rows, cols) = map.formulas.get("Map").expect("锚点与占位格都应计入跨度");
         assert_eq!(
             (rows, cols),
             (100_000, 1_000),
@@ -1732,6 +2022,104 @@ mod tests {
     #[cfg(test)]
     const STANDARD_WORKBOOK_RELS: &str = r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#;
 
+    /// round-12 M-C：ODS 形包（content.xml + 无根 officeDocument rels +
+    /// 无 workbook.bin）的物化上界预扫。敌意形状：首尾两个非空格定出
+    /// 全局列宽，中间一条 `table:number-rows-repeated` 大行 repeat——
+    /// `Ods::new` 的 get_range 会在打开时把它展开到 MAX_CELLS(1e8) 量级
+    /// （~3-4GB），守卫必须在 open 前拒绝整文件。
+    #[test]
+    fn hostile_ods_row_repeats_are_refused_before_open() {
+        let content = r#"<?xml version="1.0" encoding="UTF-8"?>
+<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0">
+<office:body><office:spreadsheet>
+<table:table table:name="Huge">
+<table:table-row>
+<table:table-cell office:value-type="string"><text:p>a</text:p></table:table-cell>
+</table:table-row>
+<table:table-row table:number-rows-repeated="9000000">
+<table:table-cell table:number-columns-repeated="16000"/>
+<table:table-cell office:value-type="string"><text:p>b</text:p></table:table-cell>
+</table:table-row>
+<table:table-row>
+<table:table-cell table:number-columns-repeated="100"/>
+<table:table-cell office:value-type="string"><text:p>c</text:p></table:table-cell>
+</table:table-row>
+</table:table>
+</office:spreadsheet></office:body>
+</office:document-content>"#;
+        let bytes = xlsx_fixture(&[
+            ("content.xml", content),
+            ("META-INF/manifest.xml", r#"<?xml version="1.0"?><manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0"><manifest:file-entry manifest:full-path="/"/></manifest:manifest>"#),
+        ]);
+        // 非空格最大列位：16000 个空 repeat 冲销后落位在 16000（0 基
+        // 16000）→ 全局列宽 16001；行 repeat 9000000 × 16001 ≈ 1.44e11
+        // ≫ 4M 策略 → OdsOverBound。
+        assert!(matches!(
+            xlsx_formula_span_limits(&bytes),
+            FormulaSpanLimits::OdsOverBound
+        ));
+        // 单测直接喂 ingest 核心：open 之前必须响亮拒绝，绝不进入
+        // Ods::new 的物化。
+        let error = super::super::ingest_office::spreadsheet_text_from_bytes(&bytes, true)
+            .expect_err("超界 ODS 必须在 open 前拒绝");
+        assert!(
+            error.contains("值量程策略"),
+            "拒绝错误必须说明量程策略: {error}"
+        );
+    }
+
+    /// round-12 M-C：常规 ODS（LibreOffice 行尾大段空 repeat 是标准输出）
+    /// 不得误伤——空 repeat 不进非空包围盒，上界仍远低于策略。
+    #[test]
+    fn ordinary_ods_trailing_empty_repeats_stay_allowed() {
+        let content = r#"<?xml version="1.0" encoding="UTF-8"?>
+<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0">
+<office:body><office:spreadsheet>
+<table:table table:name="Data">
+<table:table-row>
+<table:table-cell office:value-type="string"><text:p>name</text:p></table:table-cell>
+<table:table-cell office:value-type="float" office:value="1"><text:p>1</text:p></table:table-cell>
+<table:table-cell table:number-columns-repeated="16380"/>
+</table:table-row>
+<table:table-row table:number-rows-repeated="4000">
+<table:table-cell table:number-columns-repeated="2"/>
+</table:table-row>
+</table:table>
+</office:spreadsheet></office:body>
+</office:document-content>"#;
+        let bytes = xlsx_fixture(&[
+            ("content.xml", content),
+            ("META-INF/manifest.xml", r#"<?xml version="1.0"?><manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0"><manifest:file-entry manifest:full-path="/"/></manifest:manifest>"#),
+        ]);
+        // 非空格止于第 2 列（0 基 1）→ 列宽 2；行 repeat 4000 × 2 + 首行
+        // 1 × 2 = 8002 ≤ 4M → NotApplicable 放行（值与公式都不受影响）。
+        assert!(matches!(
+            xlsx_formula_span_limits(&bytes),
+            FormulaSpanLimits::NotApplicable
+        ));
+    }
+
+    /// round-12 M-C：走查上界的构成单元——空 repeat 冲销进列位、尾随空
+    /// repeat 不进包围盒、行 repeat 与全局列宽相乘。
+    #[test]
+    fn ods_materialization_bound_mirror_units() {
+        // 两非空格 + 中间空 repeat 2 定列宽 4：首格 0 基 0，空 repeat 占
+        // 0 基 1-2，第二非空格在 0 基 3 → col_max=3，列宽 4。
+        let content = r#"<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0"><office:body><office:spreadsheet><table:table>
+<table:table-row><table:table-cell office:value-type="string"/><table:table-cell table:number-columns-repeated="2"/><table:table-cell office:value-type="string"/></table:table-row>
+<table:table-row table:number-rows-repeated="1000"><table:table-cell table:number-columns-repeated="3"/></table:table-row>
+<table:table-row><table:table-cell table:number-columns-repeated="2"/><table:table-cell office:value-type="string"/></table:table-row>
+</table:table></office:spreadsheet></office:body></office:document-content>"#;
+        // 末行：空 repeat 2 冲销占 0 基 0-1，非空格在 0 基 2 ≤ col_max。
+        // Σ repeats = 1 + 1000 + 1 = 1002 → 1002 × 4 = 4008。
+        assert_eq!(ods_materialization_bound(content), 4008);
+        // 无任何非空格：物化为空（Range::default()），上界 0。
+        let empty = r#"<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0"><office:body><office:spreadsheet><table:table>
+<table:table-row table:number-rows-repeated="999999"><table:table-cell table:number-columns-repeated="16384"/></table:table-row>
+</table:table></office:spreadsheet></office:body></office:document-content>"#;
+        assert_eq!(ods_materialization_bound(empty), 0);
+    }
+
     /// `get_attrs!` 末匹配镜像（`<f>` 的重复 `ref`）：reader 的 3 键读取对
     /// 每个键的每次出现都覆盖前值（attrs.rs:153-182 的 `get_attrs!` 宏），
     /// 重复 `ref` 时取最后一个——首匹配会把守卫钉在小区间上，而 reader
@@ -1752,13 +2140,78 @@ mod tests {
         assert!(!formula_extraction_allowed(&limits, "Map"));
     }
 
-    /// `get_attrs!` 末匹配镜像（`<c>` 的重复 `r`）：格位置读取同样是 3 键
-    /// `get_attrs!(c, "r"/"s"/"t")`（cells_reader.rs:278/352/555，末匹配 +
-    /// 计数早退）——重复 `r` 时 reader 以最后一个定位，首匹配把守卫的
-    /// 格位留在原地。
+    /// round-12 M-A（reader 镜像回归钉，双向）：`worksheet_formula` 的格位
+    /// 来自 `raw_attr("r")`（cells_reader.rs:638，attrs.rs:120 起命中即返回）
+    /// ——重复 `r` 属性时 reader 取**首个**。round-10 曾镜像成值迭代的
+    /// `get_attrs!` 末匹配：把远端位置放在首个 `r` 时（攻击形状），守卫把
+    /// 格位留在原地放行、reader 却物化到远端（~2.4GB 稠密分配可达）。
+    /// 两个方向都必须钉住：近端首个 → 守卫量近端；远端首个 → 守卫必须
+    /// 量到远端（拒绝）。
     #[test]
-    fn duplicate_cell_r_takes_the_readers_last() {
+    fn duplicate_cell_r_takes_the_readers_first() {
         let worksheet = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" r="ALP100000"><f>SUM(1)</f></c></row></sheetData></worksheet>"#;
+        let bytes = guarded_package(
+            STANDARD_WORKBOOK_RELS,
+            &[("xl/worksheets/sheet1.xml", worksheet)],
+        );
+        assert_eq!(
+            xlsx_formula_span_map(&bytes).get("Map"),
+            Some(&(1, 1)),
+            "首匹配 r=A1：公式格必须落在 reader 实际推送的位置"
+        );
+        let worksheet_reversed = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="ALP100000" r="A1"><f>SUM(1)</f></c></row></sheetData></worksheet>"#;
+        let reversed_bytes = guarded_package(
+            STANDARD_WORKBOOK_RELS,
+            &[("xl/worksheets/sheet1.xml", worksheet_reversed)],
+        );
+        let limits = xlsx_formula_span_limits(&reversed_bytes);
+        assert_eq!(
+            xlsx_formula_span_map(&reversed_bytes).get("Map"),
+            Some(&(100_000, 1_004)),
+            "首匹配 r=ALP100000：守卫必须量到 reader 实际物化的远端位置"
+        );
+        assert!(!formula_extraction_allowed(&limits, "Map"));
+    }
+
+    /// round-12 M-A（get_row_column 中止镜像）：畸形/越界的 `<c r>` 引用
+    /// 会让 reader 的 `get_row_column` 报错中止整表公式读取（无产出）——
+    /// 守卫必须 fail-closed 整表未知跨度，不得沿用运行位继续测量
+    /// （round-10/11 的回退是 fail-open 方向的镜像缺口）。
+    #[test]
+    fn malformed_cell_r_reference_aborts_the_whole_sheet() {
+        for (label, reference) in [
+            ("pure digit (no column)", "1048576"),
+            ("row zero (A0)", "A0"),
+            ("column overflow (XFE1)", "XFE1"),
+            ("row overflow (A1048577)", "A1048577"),
+            ("mixed junk (A1B2)", "A1B2"),
+        ] {
+            let worksheet = format!(
+                r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><f>SUM(1)</f></c><c r="{reference}"><f>SUM(2)</f></c></row></sheetData></worksheet>"#
+            );
+            let bytes = guarded_package(
+                STANDARD_WORKBOOK_RELS,
+                &[("xl/worksheets/sheet1.xml", worksheet.as_str())],
+            );
+            let limits = xlsx_formula_span_limits(&bytes);
+            assert!(
+                !formula_extraction_allowed(&limits, "Map"),
+                "{label}: 畸形/越界引用必须 fail-closed 拒绝公式抽取"
+            );
+            assert!(
+                matches!(&limits, FormulaSpanLimits::Limits(Some(map)) if !map.formulas.contains_key("Map")),
+                "{label}: 整表未知跨度（span 缺席）而不是带量拒绝"
+            );
+        }
+    }
+
+    /// round-12 M-B：值路径量程——两个对角值格让全格包围盒达到
+    /// 1048576×95（≈99.6M 格，`worksheet_range` 会稠密物化 ~3GB DataRef +
+    /// ~4GB Range 转换），必须被 `values_extraction_allowed` 拒绝；同一表
+    /// 无公式，公式 span 保持 (1,1) 放行（值降级不连带公式降级，反之亦然）。
+    #[test]
+    fn distant_value_cells_exceed_the_values_span_policy() {
+        let worksheet = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><v>1</v></c></row><row r="2"><c r="CQ1048576"><v>1</v></c></row></sheetData></worksheet>"#;
         let bytes = guarded_package(
             STANDARD_WORKBOOK_RELS,
             &[("xl/worksheets/sheet1.xml", worksheet)],
@@ -1766,10 +2219,61 @@ mod tests {
         let limits = xlsx_formula_span_limits(&bytes);
         assert_eq!(
             xlsx_formula_span_map(&bytes).get("Map"),
-            Some(&(100_000, 1_004)),
-            "末匹配 r=ALP100000：公式格必须落在 reader 实际推送的位置"
+            Some(&(1, 1)),
+            "无公式：公式 span 保持 (1,1)"
         );
-        assert!(!formula_extraction_allowed(&limits, "Map"));
+        assert!(formula_extraction_allowed(&limits, "Map"));
+        assert_eq!(
+            xlsx_values_span_map(&bytes).get("Map"),
+            Some(&(1048576, 95)),
+            "全格包围盒必须按 reader 的无条件推进计算到远端角点"
+        );
+        assert!(
+            !values_extraction_allowed(&limits, "Map"),
+            "超过值策略上限的表必须拒绝值物化"
+        );
+    }
+
+    /// round-12 M-B：值 bbox 必须计入 r-less 运行格与自闭合空格——
+    /// `worksheet_range` 对走查的每个 `<c>`（含 `<c/>`，展开后同样推进
+    /// sparse）无条件 `Cell::new`，守卫在 `</c>` 收束点用同一格位更新。
+    #[test]
+    fn values_span_tracks_running_and_self_closing_cells() {
+        let worksheet = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="2"><c r="B2"><v>1</v></c><c/><c><v>2</v></c></row></sheetData></worksheet>"#;
+        let bytes = guarded_package(
+            STANDARD_WORKBOOK_RELS,
+            &[("xl/worksheets/sheet1.xml", worksheet)],
+        );
+        // 行 2 起、三个连续格（B2 显式 + 两个运行位 C2/D2）→ 全格包围盒
+        // 2 行 × 3 列（从 A1 起算的 1 基 span）。
+        assert_eq!(
+            xlsx_values_span_map(&bytes).get("Map"),
+            Some(&(2, 4)),
+            "运行位与自闭合格都必须进值包围盒"
+        );
+        assert_eq!(
+            xlsx_formula_span_map(&bytes).get("Map"),
+            Some(&(1, 1)),
+            "无 <f>：公式 span 停在基线 (1,1)（该表公式放行，量程不放大）"
+        );
+    }
+
+    /// round-12 M-B：常规小表两个 span 都在策略内——值量程不误伤合法
+    /// 工作表。
+    #[test]
+    fn ordinary_sheet_values_span_stays_allowed() {
+        let worksheet = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><v>1</v></c><c r="B1"><v>2</v></c></row><row r="2"><c r="A2"><v>3</v></c></row></sheetData></worksheet>"#;
+        let bytes = guarded_package(
+            STANDARD_WORKBOOK_RELS,
+            &[("xl/worksheets/sheet1.xml", worksheet)],
+        );
+        let limits = xlsx_formula_span_limits(&bytes);
+        assert_eq!(
+            xlsx_values_span_map(&bytes).get("Map"),
+            Some(&(2, 2))
+        );
+        assert!(values_extraction_allowed(&limits, "Map"));
+        assert!(formula_extraction_allowed(&limits, "Map"));
     }
 
     /// 关系表只在第一个 `</Relationships>` 块内读取（xlsx/mod.rs:831 同款
@@ -2024,15 +2528,18 @@ mod tests {
     /// 限"才放行；`NotApplicable`（非 OOXML 字节）例外放行。
     #[test]
     fn formula_extraction_is_fail_closed_on_unknown_spans() {
-        let mut limits = HashMap::new();
-        limits.insert("ok".to_string(), (10u64, 10u64));
-        limits.insert("huge".to_string(), (4_294_967_295u64, 16_384u64));
-        // Boundary stays exactly on the existing consumer contract (`<=`):
-        // 256 rows × 16384 cols == MAX_FORMULA_SPAN_CELLS is allowed, one
-        // more row is not.
-        limits.insert("at_limit".to_string(), (256u64, 16_384u64));
-        limits.insert("past_limit".to_string(), (257u64, 16_384u64));
-        let limits = FormulaSpanLimits::Limits(Some(limits));
+        let limits = FormulaSpanLimits::Limits(Some(FormulaSheetLimits {
+            formulas: HashMap::from([
+                ("ok".to_string(), (10u64, 10u64)),
+                ("huge".to_string(), (4_294_967_295u64, 16_384u64)),
+                // Boundary stays exactly on the existing consumer contract
+                // (`<=`): 256 rows × 16384 cols == MAX_FORMULA_SPAN_CELLS is
+                // allowed, one more row is not.
+                ("at_limit".to_string(), (256u64, 16_384u64)),
+                ("past_limit".to_string(), (257u64, 16_384u64)),
+            ]),
+            values: HashMap::new(),
+        }));
         assert!(formula_extraction_allowed(&limits, "ok"));
         assert!(formula_extraction_allowed(&limits, "at_limit"));
         assert!(!formula_extraction_allowed(&limits, "past_limit"));
@@ -2072,7 +2579,7 @@ mod tests {
         // the exact reader span (from_sparse bounds (0,0)-(2,1) → (3, 2));
         // the old (4, 2) pin carried a one-row drift from keeping the
         // `<row r>` attribute 1-based.
-        assert_eq!(formula_cell_span(basics), Some((3, 2)));
+        assert_eq!(formula_cell_span(basics).map(|spans| spans.formulas), Some((3, 2)));
 
         // Self-closing cells also advance the running column (the reader
         // config expands empty elements), so a run of `<c/>` placeholders
@@ -2082,7 +2589,7 @@ mod tests {
             </sheetData></worksheet>";
         // A1 sets col 0 → advance 1; two bare `<c/>` advance to 3; the
         // formula cell sits at (0,3) → span (1, 4).
-        assert_eq!(formula_cell_span(placeholders), Some((1, 4)));
+        assert_eq!(formula_cell_span(placeholders).map(|spans| spans.formulas), Some((1, 4)));
 
         // The attack shape: one cheap `<row r="1048576">` attribute moves
         // 95 r-less formula cells to row 1048576 — well under calamine's
@@ -2096,9 +2603,9 @@ mod tests {
             attack.push_str("<c><f>1</f></c>");
         }
         attack.push_str("</row></sheetData></worksheet>");
-        let (rows, cols) = formula_cell_span(&attack).expect("attack sheet XML must parse");
-        assert_eq!((rows, cols), (1048576, 95));
-        assert!(rows.saturating_mul(cols) > MAX_FORMULA_SPAN_CELLS);
+        let spans = formula_cell_span(&attack).expect("attack sheet XML must parse");
+        assert_eq!(spans.formulas, (1048576, 95));
+        assert!(spans.formulas.0.saturating_mul(spans.formulas.1) > MAX_FORMULA_SPAN_CELLS);
 
         // Through the real fixture path the sheet is recorded with the
         // mirrored span and blocked by the policy limit.
@@ -2120,7 +2627,7 @@ mod tests {
         let FormulaSpanLimits::Limits(Some(map)) = &limits else {
             panic!("OOXML fixture must produce a span map");
         };
-        assert_eq!(map.get("Attack"), Some(&(1048576, 95)));
+        assert_eq!(map.formulas.get("Attack"), Some(&(1048576, 95)));
         assert!(!formula_extraction_allowed(&limits, "Attack"));
     }
 
@@ -2148,7 +2655,7 @@ mod tests {
             <row r=\"1\"><c r=\"A1\"><f>1</f></c></row>\
             <row r=\"A1048576\"><c r=\"CO1\"><f>1</f></c><c><f>1</f></c></row>\
             </sheetData></worksheet>";
-        assert_eq!(formula_cell_span(attack), Some((1_048_576, 94)));
+        assert_eq!(formula_cell_span(attack).map(|spans| spans.formulas), Some((1_048_576, 94)));
 
         // `xml:r` 前缀键：reader 的 raw 全键匹配不认它——纯数字的真 `r`
         // 必须胜出；旧 local-name 匹配会让 `xml:r="1"` 首位命中、把行号
@@ -2157,7 +2664,7 @@ mod tests {
         let decoy = "<worksheet><sheetData>\
             <row xml:r=\"1\" r=\"1048576\"><c><f>1</f></c></row>\
             </sheetData></worksheet>";
-        assert_eq!(formula_cell_span(decoy), Some((1_048_576, 1)));
+        assert_eq!(formula_cell_span(decoy).map(|spans| spans.formulas), Some((1_048_576, 1)));
     }
 
     /// reader 对解析失败的 `<row r>` 以 `get_row(r)?` 中止整表公式读取
@@ -2170,7 +2677,7 @@ mod tests {
             <row r=\"B2X\"><c><f>1</f></c><c><f>1</f></c></row>\
             </sheetData></worksheet>";
         assert_eq!(
-            formula_cell_span(aborted),
+            formula_cell_span(aborted).map(|spans| spans.formulas),
             None,
             "reader 同点中止的输入守卫必须放弃量程"
         );
@@ -2323,14 +2830,12 @@ mod tests {
         // distant cells were seen, exactly where calamine's own reader
         // errors. The span is therefore unknown, not a tiny partial one:
         // the entry is absent and the sheet is blocked.
-        let FormulaSpanLimits::Limits(Some(limits)) = xlsx_formula_span_limits(&bytes) else {
+        let limits = xlsx_formula_span_limits(&bytes);
+        let FormulaSpanLimits::Limits(Some(sheet_limits)) = &limits else {
             panic!("per-sheet map expected: only the Trap sheet's span is unknown");
         };
-        assert!(!limits.contains_key("Trap"));
-        assert!(!formula_extraction_allowed(
-            &FormulaSpanLimits::Limits(Some(limits)),
-            "Trap"
-        ));
+        assert!(!sheet_limits.formulas.contains_key("Trap"));
+        assert!(!formula_extraction_allowed(&limits, "Trap"));
     }
 
     /// 截断的工作表 XML：quick-xml 对截断按 Eof 结束（非 Err），守卫记录
@@ -2396,15 +2901,15 @@ mod tests {
                 r#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="2"><c r="B2"><f>A1</f></c></row></sheetData></worksheet>"#,
             ),
         ]);
-        let limits = xlsx_formula_span_map(&bytes);
+        let limits = xlsx_formula_span_limits(&bytes);
+        let FormulaSpanLimits::Limits(Some(sheet_limits)) = &limits else {
+            panic!("per-sheet map expected");
+        };
         // First workbook entry wins: the over-cap span (cell ALP1048576 →
         // 1048576×1004 cells > MAX_FORMULA_SPAN_CELLS) is recorded, never the
         // tiny one from the second declaration.
-        assert_eq!(limits.get("Dup"), Some(&(1_048_576, 1_004)));
-        assert!(!formula_extraction_allowed(
-            &FormulaSpanLimits::Limits(Some(limits)),
-            "Dup"
-        ));
+        assert_eq!(sheet_limits.formulas.get("Dup"), Some(&(1_048_576, 1_004)));
+        assert!(!formula_extraction_allowed(&limits, "Dup"));
     }
 
     /// 反斜杠 rels Target 不能绕过跨度守卫：对角公式格必须仍被计入跨度。
