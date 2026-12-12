@@ -554,7 +554,10 @@ fingerprint_total="${#fingerprints[@]}"
 if [[ "$fingerprint_total" -ge 354 ]]; then
   green "  ✓ 指纹层至少保留 354 条登记锚点（实际 ${fingerprint_total}）"
 else
-  red "  ✗ 指纹层锚点仅 ${fingerprint_total:-0}，登记下限为 354"
+  # 措辞刻意区别于 forkguard 名字下限的「登记下限为」：守卫一致性测试
+  # (scripts/tests/test_fork_guard_floor.py) 按短语逐条配对条件与消息，
+  # 两层下限共用同一短语会让它的搜索匹配到错误的那条。
+  red "  ✗ 指纹层锚点仅 ${fingerprint_total:-0}，低于登记下限 354"
   fail=1
 fi
 
