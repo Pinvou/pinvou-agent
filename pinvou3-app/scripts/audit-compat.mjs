@@ -85,6 +85,25 @@ function lineOfOffset(source, offset) {
   return { line, text: source.slice(lineStart, lineEnd) };
 }
 
+// Match lineOfOffset's LF/UTF-16 offset convention without scanning the same
+// source prefix for every AST node in a file with a guarded-API marker.
+function indexedLineNumber(source) {
+  const starts = [0];
+  for (let at = source.indexOf('\n'); at !== -1; at = source.indexOf('\n', at + 1)) {
+    starts.push(at + 1);
+  }
+  return (offset) => {
+    let low = 0;
+    let high = starts.length;
+    while (low < high) {
+      const middle = Math.floor((low + high) / 2);
+      if (starts[middle] <= offset) low = middle + 1;
+      else high = middle;
+    }
+    return low;
+  };
+}
+
 // A `safari14-ok` marker on the same line acknowledges a guarded call with a
 // runtime fallback (e.g. `typeof structuredClone === 'function'` + JSON
 // fallback) and suppresses the report, mirroring eslint-disable practice.
@@ -150,6 +169,7 @@ function auditSource(label, code, {
 } = {}) {
   const violations = [];
   const suppressed = suppressedLines(code);
+  const markedLineNumber = suppressed.size > 0 ? indexedLineNumber(code) : null;
   let ast;
   try {
     ast = acorn.parse(code, {
@@ -176,10 +196,9 @@ function auditSource(label, code, {
     return null;
   };
   walk(ast, (node) => {
-    // Minified dist chunks carry no safari14-ok comments, so an empty marker
-    // set skips the per-node line lookup — quadratic on multi-MB chunks and
-    // the audit's dominant cost (minutes) without this guard.
-    if (suppressed.size > 0 && suppressed.has(lineOfOffset(code, node.start).line)) return;
+    // A marked source still visits every node; use its shared line index so
+    // guarded static scripts do not perform a quadratic prefix scan either.
+    if (markedLineNumber && suppressed.has(markedLineNumber(node.start))) return;
     if (node.type === 'Literal' && node.regex) {
       const { pattern, flags } = node.regex;
       for (const message of regexViolations(pattern, flags, `/${pattern.slice(0, 60)}/`)) {
@@ -283,11 +302,16 @@ function collectStaticRuntimeScripts() {
 // don't match either: in both, `inset` is not followed by `:`.
 // Replace CSS comments, quoted strings, and unquoted url() token bodies with
 // same-length space runs so the layer scans cannot fire inside them. Offsets
-// in the stripped copy index the original string 1:1. An unquoted url() token
-// is recognized before the comment arm: CSS consumes a `/*` inside it as
-// token content, so treating it as a comment opener would blank the rest of
-// the stylesheet and hide a real layer behind it (lightningcss emits a URL
-// unquoted whenever it needs no escaping — a quoted source url ships
+// in the stripped copy index the original string 1:1. Default-state escapes
+// are consumed first (`\X` is one token character): CSS tokenizes `.foo\"bar`
+// as the ident `foo"bar`, so an escaped quote must not open a string that
+// blanks the rest of the stylesheet and hides a real layer behind it. Hex
+// escapes are consumed as `\` + first digit — producers emit at-keywords
+// literally, so no escape-decoded form needs to match. An unquoted url()
+// token is recognized before the comment arm: CSS consumes a `/*` inside it
+// as token content, so treating it as a comment opener would blank the rest
+// of the stylesheet and hide a real layer behind it (lightningcss emits a
+// URL unquoted whenever it needs no escaping — a quoted source url ships
 // unquoted in dist). `url(` only starts a token at an ident boundary
 // (`svg-url(` is a function name, not a url token). A quoted body falls
 // through to the string arm; an unterminated comment, string, or url() token
@@ -297,12 +321,23 @@ function stripCssCommentsAndStrings(code) {
   let i = 0;
   while (i < code.length) {
     const ch = code[i];
-    if (ch === '/' && code[i + 1] === '*') {
+    if (ch === '\\' && i + 1 < code.length) {
+      out += code.slice(i, i + 2);
+      i += 2;
+    } else if (ch === '/' && code[i + 1] === '*') {
       const end = code.indexOf('*/', i + 2);
       const stop = end === -1 ? code.length : end + 2;
       out += ' '.repeat(stop - i);
       i = stop;
     } else if (ch === '"' || ch === "'") {
+      // Divergence from CSS bad-string tokens (which end at an unescaped
+      // newline): a string whose quote never closes blanks to EOF. The
+      // default-state escape arm above keeps escaped quotes inside idents
+      // from entering here, so this fires only when the stylesheet really
+      // ships an unclosed quote — a shape minified dist CSS never has.
+      // Over-blanking on such malformed input loses a survivor behind it
+      // (a false negative, bounded to that invalid prefix); it keeps the
+      // single pass linear without ever inventing a violation.
       let j = i + 1;
       while (j < code.length && code[j] !== ch) {
         if (code[j] === '\\') j += 1;
@@ -317,22 +352,27 @@ function stripCssCommentsAndStrings(code) {
       && (i === 0 || !/[-\w\\]/.test(code[i - 1]))
     ) {
       // Copy `url(` and its leading whitespace, blank the token body, copy
-      // the closer (an escape may hide that paren from the scan).
+      // the closer (an escape may hide that paren from the scan). The body
+      // span is padded from its own start (after the copied whitespace), so
+      // the masked copy keeps indexing the original 1:1 — padding measured
+      // from `url(` would double-count the whitespace and shift every later
+      // line/excerpt attribution.
       out += code.slice(i, i + 4);
       let j = i + 4;
       while (j < code.length && /\s/.test(code[j])) j += 1;
       out += code.slice(i + 4, j);
+      const bodyStart = j;
       if (code[j] !== '"' && code[j] !== "'") {
         while (j < code.length && code[j] !== ')') {
           if (code[j] === '\\') j += 1;
           j += 1;
         }
         if (j < code.length) {
-          out += ' '.repeat(j - i - 4);
+          out += ' '.repeat(j - bodyStart);
           out += ')';
           i = j + 1;
         } else {
-          out += ' '.repeat(code.length - i - 4);
+          out += ' '.repeat(code.length - bodyStart);
           i = code.length;
         }
       } else {
@@ -346,6 +386,325 @@ function stripCssCommentsAndStrings(code) {
   return out;
 }
 
+// Byte classification for the context walk. The two hot tests used to be
+// regexes (`/\s/` and `/[-\w]/`) evaluated per character, and the walk ran
+// once per keyword; a single charCode comparison set plus one walk that
+// collects both keywords keeps the scan close to the native regex scans it
+// replaced.
+const BYTE_SPACE = 32;
+const BYTE_TAB = 9;
+const BYTE_LF = 10;
+const BYTE_CR = 13;
+const BYTE_FF = 12;
+const BYTE_BOM = 0xfeff;
+const BYTE_BACKSLASH = 92;
+const BYTE_AT = 64;
+const BYTE_COLON = 58;
+const BYTE_SEMICOLON = 59;
+const BYTE_OPEN_BRACE = 123;
+const BYTE_CLOSE_BRACE = 125;
+const BYTE_OPEN_PAREN = 40;
+const BYTE_CLOSE_PAREN = 41;
+const BYTE_OPEN_BRACKET = 91;
+const BYTE_CLOSE_BRACKET = 93;
+const BYTE_DOUBLE_QUOTE = 34;
+const BYTE_SINGLE_QUOTE = 39;
+const BYTE_HYPHEN = 45;
+
+// CSS whitespace plus U+FEFF. A byte-order mark is not syntax: treating it as
+// ident content would make a BOM-prefixed `@layer` look like a mid-token
+// substring and silently drop a real survivor.
+function isSpaceByte(code) {
+  return code === BYTE_SPACE || code === BYTE_TAB || code === BYTE_LF
+    || code === BYTE_CR || code === BYTE_FF || code === BYTE_BOM;
+}
+
+function isIdentByte(code) {
+  return (code >= 97 && code <= 122)
+    || (code >= 65 && code <= 90)
+    || (code >= 48 && code <= 57)
+    || code === BYTE_HYPHEN
+    || code === 95
+    || code > 127;
+}
+
+// True when scan[index] sits where a rule may start: the previous
+// non-whitespace scan byte is a block/declaration delimiter or the
+// stylesheet starts here. The stripped copy keeps every byte outside the
+// blanked regions verbatim, so any non-space byte before the `@` is real
+// syntax — a `\` (escape content) or `:` / ident character (selector or
+// declaration value) means this `@layer` substring is not an at-rule.
+// This is only the byte-level gate; findAtRulePositions additionally
+// tracks block and declaration context around it.
+function isAtRulePosition(scan, index) {
+  for (let k = index - 1; k >= 0; k -= 1) {
+    const code = scan.charCodeAt(k);
+    if (!isSpaceByte(code)) {
+      return code === BYTE_OPEN_BRACE || code === BYTE_CLOSE_BRACE || code === BYTE_SEMICOLON;
+    }
+  }
+  return true;
+}
+
+// A complete at-keyword: the exact case-insensitive token followed by a token
+// boundary. `@layer` needs whitespace or `{`; `@import` also accepts a
+// directly-attached string delimiter (`@import"a.css"` is valid CSS) and EOF —
+// an identifier character after the keyword extends it (`@importurl(...)`
+// tokenizes as one unknown at-rule, never as @import).
+function completesAtKeyword(scan, index, keyword) {
+  if (scan.slice(index, index + keyword.length).toLowerCase() !== keyword) return false;
+  const next = index + keyword.length;
+  if (next >= scan.length) return keyword === '@import';
+  const code = scan.charCodeAt(next);
+  if (isSpaceByte(code)) return true;
+  if (keyword === '@layer') {
+    // `@layer;` (anonymous statement, no space before the `;`) is valid CSS
+    // per css-cascade-5 and the base scan flagged it — accepting only
+    // whitespace and `{` made it a false negative. A directly-attached `;`
+    // is still a token boundary, while an identifier character extends the
+    // keyword (`@layerx` tokenizes as one unknown at-rule, never @layer).
+    return code === BYTE_OPEN_BRACE || code === BYTE_SEMICOLON;
+  }
+  return code === BYTE_DOUBLE_QUOTE || code === BYTE_SINGLE_QUOTE;
+}
+
+// One linear pass over the stripped copy reporting every offset where the
+// `@layer`/`@import` at-keyword starts an at-rule (complete keyword,
+// case-insensitive). A rule-start byte alone is not enough: minified dist
+// keeps custom-property values verbatim (lightningcss does not touch their
+// tokens at cssTarget safari14), and CSS Variables §2.1 lets such values
+// carry balanced `(`/`[`/`{` component blocks and escaped characters —
+// `a{--token:{@layer demo{b{color:red}}}}`, `a{--x:red\;@layer demo{…}}`,
+// and `a{--x:f(;@layer demo{…})}` are all legal non-layer CSS whose
+// `@layer` substrings sit right after a `{`/`;` byte. The walk therefore
+// tracks context:
+//   - `(`/`[` always open component context — no at-rule starts inside;
+//
+// Residual conservative divergences on MALFORMED input (lightningcss never
+// emits these shapes; both fire in the base scan too, so they are
+// conservative-direction, not regressions): a bare `{}` component block in a
+// plain declaration value re-opens rule-list position, so a later `@layer`
+// in the same value is flagged; and mismatched closers pop arbitrary frames
+// (`}` popping a component frame), which can resurface a `@layer` an
+// unclosed `(` should have swallowed. Round 8 adds the same class's
+// remaining shapes: a `--x:{…}` block directly inside an at-rule
+// (grouping) frame (`@media s{--x:{@layer q{b:c}}}`) or at the stylesheet
+// top level re-opens rule-list position the same way, and an escape-led
+// custom property (`\--x:{…}`) is not seen as a `--*` declaration at all —
+// lightningcss recovers or normalizes every one of these to a shape the
+// walk handles, so all stay unreachable from real build output. The
+// documented residual
+// false-negative direction (an unclosed `(`/`[` swallowing the rest) is the
+// opposite side of the same malformed-input class.
+//   - a `{` opens a rule body at the stylesheet top level, inside a rule
+//     body with no declaration open, or after a non-custom `ident:` (CSS
+//     nesting re-opens a rule there, so nested real layers stay detected);
+//     inside a `--*` declaration it is a value block — `@layer` inside any
+//     non-rule frame or open declaration is value content. Opening a rule
+//     body also closes the parent frame's pending "declaration": in a
+//     rule-list frame a preceding `:` belonged to selector syntax
+//     (`.x:hover`), not a declaration opener, so the stale state must not
+//     suppress a sibling at-rule after that nested rule closes;
+//   - rule bodies whose prelude started with an at-keyword (@media,
+//     @supports, @layer, @scope, …) are rule-list frames: every `:` in
+//     their prelude or selector text is selector syntax and never opens a
+//     declaration, so a `--`-prefixed selector compound cannot poison the
+//     frame — `@media screen{.--x:hover{color:red}@layer real{…}}` is
+//     valid, minifier-surviving CSS whose real sibling layer must stay
+//     reported (a `--*` declaration is only legal inside a style-rule
+//     body, which has no `@` in its prelude);
+//   - a declaration opens when an ident is followed by `:` in a rule body
+//     and closes at `;` — an escaped `\;` is ident content, not a
+//     terminator (consumed like the stripper does), and the declaration
+//     ends with its frame. The ident only counts as a `--*` custom property
+//     when it starts at a declaration position (after `{`/`;`/`}` or at
+//     the start of the scan): `.--x:hover`/`#--x`/`&--x` are selector
+//     compounds, so their `--` prefix must not mark the enclosing frame as
+//     "custom property open". Closing a nested non-rule frame therefore does
+//     NOT clear the parent's marker — that frame is a `{}` component block
+//     inside the custom property's VALUE (`a{--x:{a:b}@layer real{…}}`), and
+//     everything after it is still value content.
+// Escapes are consumed as `\` + next character; hex escapes keep their
+// remaining digits as ordinary ident characters, which cannot produce a
+// structural byte at that position. `@import` is followed by its URL
+// token, and whitespace before it is optional (`@import"a.css"` is valid
+// CSS), so whitespace or a quote delimiter completes the keyword here; an
+// identifier extension (`@importurl(...)`) never does. A bare `@import` at
+// EOF also passes the boundary check, but its empty prelude can never
+// produce a violation, so it does not count in practice.
+//
+// Why hand-rolled instead of a parser: postcss and lightningcss are both in
+// devDependencies, but neither fits this gate. The audit inspects what
+// *survived the build* at the byte level, and it must never throw on the
+// pathological minified input it exists to judge — a parser-based audit
+// would need parse/try/catch around exactly the malformed files where
+// coverage matters most, and would silently lose them (postcss in fact
+// parses the four detection cases below correctly; the disqualifiers are
+// the never-throw requirement and byte-level independence, not detection
+// correctness). Parsing lightningcss's output with lightningcss is also
+// circular for exactly the misconfiguration (a lowered/old transform
+// target) this gate watches for.
+function findAtRulePositions(scan) {
+  // Fast path: without a single `@` in the stripped copy there is no
+  // at-keyword to classify, and the context walk cannot change that. A
+  // native substring search costs far less than walking the bytes.
+  if (!scan.includes('@')) return { layer: [], import: [] };
+  const layer = [];
+  const imports = [];
+  const stack = [];
+  let identLen = 0;
+  let identCustom = false;
+  let firstIdentChar = 0;
+  // Whether the ident that is currently being read started at a declaration
+  // position — right after a `{`, `;` or `}`, or at the start of the scan.
+  // Only such an ident can be a `--*` custom property; `.--x`/`#--x`/`&--x`
+  // are selector compounds whose `--` prefix must not open a declaration
+  // (see the note on the removed close-brace clearing below).
+  let identAtDeclStart = false;
+  let nextIdentAtDeclStart = true;
+  // Whether the current prelude (text since the last `{`/`}`/`;`) started
+  // with an at-keyword: the rule body a following `{` opens is then a rule
+  // list (@media/@supports/@layer/…) rather than a declaration block, so
+  // colons inside it are selector syntax, never `--*` declaration openers.
+  let hasAtPrelude = false;
+  const resetIdent = () => {
+    identLen = 0;
+    identCustom = false;
+    firstIdentChar = 0;
+    identAtDeclStart = false;
+  };
+  for (let i = 0; i < scan.length; i += 1) {
+    const code = scan.charCodeAt(i);
+    if (isSpaceByte(code)) continue;
+    if (code === BYTE_BACKSLASH && i + 1 < scan.length) {
+      // `\X` is one token character. An escape-led ident must record its own
+      // first character, or it inherits the previous ident's.
+      if (identLen === 0) {
+        firstIdentChar = code;
+        identAtDeclStart = nextIdentAtDeclStart;
+      }
+      identLen += 1;
+      nextIdentAtDeclStart = false;
+      i += 1;
+      continue;
+    }
+    if (code === BYTE_AT) {
+      const top = stack[stack.length - 1];
+      hasAtPrelude = true;
+      if (isAtRulePosition(scan, i) && (!top || (top.rule && top.decl === null))) {
+        if (completesAtKeyword(scan, i, '@layer')) layer.push(i);
+        if (completesAtKeyword(scan, i, '@import')) imports.push(i);
+      }
+      nextIdentAtDeclStart = false;
+      resetIdent();
+      continue;
+    }
+    if (code === BYTE_COLON) {
+      const top = stack[stack.length - 1];
+      if (top && top.rule && top.decl === null && !top.grouping) {
+        top.decl = identLen === 0 ? '' : identCustom ? 'custom' : 'plain';
+      }
+      nextIdentAtDeclStart = false;
+      resetIdent();
+      continue;
+    }
+    if (code === BYTE_SEMICOLON) {
+      const top = stack[stack.length - 1];
+      if (top && top.rule) top.decl = null;
+      hasAtPrelude = false;
+      nextIdentAtDeclStart = true;
+      resetIdent();
+      continue;
+    }
+    if (code === BYTE_OPEN_BRACE) {
+      const top = stack[stack.length - 1];
+      const rule = !top || (top.rule && top.decl !== 'custom');
+      if (rule && top && top.rule) top.decl = null;
+      // Rule-frame state: `decl` is null (no declaration open), '' (a `:`
+      // was seen with no ident before it), 'custom' (a `--*` declaration is
+      // open — `{}` component blocks in its value must not re-open rule-list
+      // position) or 'plain' (a normal declaration is open). `grouping`
+      // marks an at-rule prelude frame whose `{` opens a rule list, so the
+      // colon arm treats its colons as selector syntax.
+      stack.push({ rule, decl: null, grouping: rule && hasAtPrelude });
+      hasAtPrelude = false;
+      nextIdentAtDeclStart = true;
+      resetIdent();
+      continue;
+    }
+    if (code === BYTE_CLOSE_BRACE) {
+      // The parent frame's pending declaration is deliberately NOT cleared
+      // here. A non-rule frame closed inside a style rule is either a
+      // nested selector compound (`.--x:hover{…}`, now handled at the ident
+      // level by identAtDeclStart) or a `{}` component block inside a
+      // custom-property VALUE (`a{--x:{a:b}@layer real{…}}`); in the latter
+      // case the declaration is still open and every later `@layer` is value
+      // content. Clearing it here re-classified the rest of the value as a
+      // rule list and produced a false positive on a stylesheet with no
+      // cascade layer at all.
+      stack.pop();
+      hasAtPrelude = false;
+      nextIdentAtDeclStart = true;
+      resetIdent();
+      continue;
+    }
+    if (code === BYTE_OPEN_PAREN || code === BYTE_OPEN_BRACKET) {
+      stack.push({ rule: false, decl: null });
+      nextIdentAtDeclStart = false;
+      resetIdent();
+      continue;
+    }
+    if (code === BYTE_CLOSE_PAREN || code === BYTE_CLOSE_BRACKET) {
+      stack.pop();
+      nextIdentAtDeclStart = false;
+      resetIdent();
+      continue;
+    }
+    if (isIdentByte(code)) {
+      if (identLen === 0) {
+        firstIdentChar = code;
+        identAtDeclStart = nextIdentAtDeclStart;
+      } else if (identLen === 1) {
+        identCustom = identAtDeclStart && firstIdentChar === BYTE_HYPHEN && code === BYTE_HYPHEN;
+      }
+      identLen += 1;
+      nextIdentAtDeclStart = false;
+      continue;
+    }
+    nextIdentAtDeclStart = false;
+    resetIdent();
+  }
+  return { layer, import: imports };
+}
+
+// Removes every `supports(…)` region from an @import prelude so the clause
+// scan only sees text outside those parentheses: a `layer(` token inside a
+// condition value (`supports(display: layer(x))`) is a feature argument,
+// not an import layer clause. Strings and url() bodies are already blank,
+// so paren depth is reliable; the cursor jumps to the region's end (an
+// unclosed region consumes the rest of the prelude), keeping the read
+// linear by construction.
+function stripSupportsConditions(prelude) {
+  let out = '';
+  let i = 0;
+  while (i < prelude.length) {
+    if (/^supports\(/i.test(prelude.slice(i, i + 9))) {
+      let depth = 1;
+      let j = i + 9;
+      while (j < prelude.length && depth > 0) {
+        if (prelude[j] === '(') depth += 1;
+        else if (prelude[j] === ')') depth -= 1;
+        j += 1;
+      }
+      i = j;
+    } else {
+      out += prelude[i];
+      i += 1;
+    }
+  }
+  return out;
+}
+
 // Exported for the tests' perf pin only: timing a full runAudit re-parses
 // every static runtime script and drowns the CSS-scan signal.
 export function auditDistCss(assetsDir) {
@@ -353,53 +712,87 @@ export function auditDistCss(assetsDir) {
   for (const name of readdirSync(assetsDir)) {
     if (!name.endsWith('.css')) continue;
     const code = readFileSync(join(assetsDir, name), 'utf8');
+    // One line index per file: every violation below used to re-scan the
+    // source prefix up to its offset, which is quadratic in the number of
+    // violations on a minified single-line stylesheet.
+    const lineNumber = indexedLineNumber(code);
+    // The stripped copy is computed once and shared by every scan below
+    // (the inset shorthand included): comments, quoted strings and url()
+    // token bodies cannot carry a real `inset:` declaration, and running
+    // the regex over the raw text flagged `content:"a;inset:0"` and license
+    // headers containing `;inset:` (probed). The replacement is
+    // space-padded with the 1:1 offset invariant, so match indexes and the
+    // excerpt/line attribution below are identical on either copy.
+    const scan = stripCssCommentsAndStrings(code);
     const pattern = /(^|[{};\s])inset\s*:/g;
     let match;
-    while ((match = pattern.exec(code)) !== null) {
+    while ((match = pattern.exec(scan)) !== null) {
       const excerpt = code.slice(Math.max(0, match.index - 40), match.index + 50).replaceAll(/\s+/g, ' ');
       violations.push(
-        `dist:${name}:${lineOfOffset(code, match.index).line}: inset shorthand survives the build — Safari 14.0 cannot parse it (needs 14.1); context: …${excerpt}…`,
+        `dist:${name}:${lineNumber(match.index)}: inset shorthand survives the build — Safari 14.0 cannot parse it (needs 14.1); context: …${excerpt}…`,
       );
     }
     // Cascade layers ship in Safari 15.4+ and lightningcss does not flatten
     // them at cssTarget safari14; a Tailwind 4 build puts ~90% of its output
     // inside @layer blocks, so any survivor means the macOS 11 / Safari 14.0
-    // floor renders unstyled (same verdict as the #665 TW4 investigation).
-    // Comments, quoted strings, and url() token bodies cannot create layers,
-    // but lightningcss keeps `/*! … */` license headers verbatim and
-    // `content` strings can quote at-rule syntax, so both scans run over the
-    // stripped copy. The replacement is space-padded, preserving offsets for
-    // the excerpt/line attribution. Covers the block/anonymous/statement
-    // `@layer` forms, case-insensitively (CSS at-keywords are ASCII
-    // case-insensitive). The import form (`@import … layer|layer(name)`)
-    // carries no `@layer` substring, so the @import preludes are parsed
-    // separately: the prelude reader consumes through the rule's `;` (an
-    // unquoted data URL may contain `;`, but its body is blanked with the
-    // token) and strips the leading URL token, so only a standalone layer
-    // clause after it fires — `layer(` inside the URL never does and the
-    // clause is caught in any position (after supports(), before/after the
-    // media query, bare or named).
-    const scan = stripCssCommentsAndStrings(code);
-    const layerPattern = /@layer/gi;
-    let layerMatch;
-    while ((layerMatch = layerPattern.exec(scan)) !== null) {
-      const excerpt = code.slice(Math.max(0, layerMatch.index - 30), layerMatch.index + 50).replaceAll(/\s+/g, ' ');
+    // floor renders unstyled (same verdict as the earlier Tailwind 4 deps-bump audit).
+    // Comments, quoted strings, url() token bodies, and default-state escapes
+    // cannot create layers, but lightningcss keeps `/*! … */` license headers
+    // verbatim and `content` strings can quote at-rule syntax, so both scans
+    // run over the stripped copy. The replacement is space-padded, preserving
+    // offsets for the excerpt/line attribution. A survivor must be the
+    // complete at-keyword at a real rule position — findAtRulePositions
+    // combines the rule-start byte check (escaped selector characters
+    // (`.\@layer`) and declaration values (`a{--token:@layer}`) do not fire;
+    // `@layered` is an ident) with block/declaration-context tracking, so
+    // `@layer` tokens inside custom-property value blocks, behind escaped
+    // terminators, or after a `;` inside function blocks do not fire either.
+    // Residual false negatives on malformed input: an unterminated `(`/`[`
+    // component swallows the rest of the sheet per CSS error recovery, and
+    // a bare ident token ending right before `@` (`q@layer …`) is not a
+    // rule start — neither shape is emitted by lightningcss. Covers the
+    // block/anonymous/statement `@layer`
+    // forms, case-insensitively (CSS at-keywords are ASCII case-insensitive).
+    // The import form (`@import … layer|layer(name)`) carries no `@layer`
+    // substring, so the @import preludes are parsed separately: the prelude
+    // reader consumes through the rule's `;` (an unquoted data URL may
+    // contain `;`, but its body is blanked with the token), strips the
+    // leading URL token, then removes supports() conditions (a `layer(`
+    // feature argument inside them is not a clause), so only a standalone
+    // layer clause after it fires — `layer(` inside the URL never does and
+    // the clause is caught in any position (after supports(), before/after
+    // the media query, bare or named).
+    // One context walk collects both keywords; the violation line numbers
+    // come from a shared index instead of a per-violation prefix scan.
+    const atRules = findAtRulePositions(scan);
+    for (const at of atRules.layer) {
+      const excerpt = code.slice(Math.max(0, at - 30), at + 50).replaceAll(/\s+/g, ' ');
       violations.push(
-        `dist:${name}:${lineOfOffset(code, layerMatch.index).line}: @layer survives the build — cascade layers need Safari 15.4, below the Safari 14.0 floor; context: …${excerpt}…`,
+        `dist:${name}:${lineNumber(at)}: @layer survives the build — cascade layers need Safari 15.4, below the Safari 14.0 floor; context: …${excerpt}…`,
       );
     }
     // The prelude is read with the same single-pass shape as the stripper,
     // not a repetition regex: alternation arms that can both consume a
     // `url(…)` token backtrack exponentially on an unterminated prelude.
-    // Each prelude consumes through its `;` exactly once and the match
-    // cursor jumps past it, so the scan stays linear by construction.
-    const importPattern = /@import/gi;
-    let importMatch;
-    while ((importMatch = importPattern.exec(scan)) !== null) {
-      const preludeStart = importMatch.index + importMatch[0].length;
+    // Each prelude consumes through its `;` exactly once and the scan stays
+    // linear by construction. The candidate positions come from the same
+    // context walk as the @layer scan, so an `@import` token that is not an
+    // at-rule never starts a prelude: a custom-property value is token
+    // content, not a rule list — `a{--tokens:@IMPORT "x.css" LAYER(fake)}`
+    // (uppercase custom-property values survive the real build verbatim)
+    // must not fail the audit, while `@import` preludes after a sibling
+    // rule keep firing.
+    // Each prelude consumes through its `;` exactly once: the cursor keeps
+    // later @import tokens that already sit inside a consumed prelude from
+    // re-reading the rest of the stylesheet, which is what made an
+    // unterminated prelude quadratic.
+    let cursor = 0;
+    for (const at of atRules.import) {
+      if (at < cursor) continue;
+      const preludeStart = at + 7;
       const preludeEnd = scan.indexOf(';', preludeStart);
       const stop = preludeEnd === -1 ? scan.length : preludeEnd;
-      importPattern.lastIndex = stop;
+      cursor = stop;
       // @import grammar: [ <url> | <string> ] first, then the optional
       // layer clause and import conditions — only a clause after the URL
       // token creates a cascade layer. Bodies of strings and unquoted url()
@@ -410,10 +803,11 @@ export function auditDistCss(assetsDir) {
         const close = rest.indexOf(')');
         rest = close === -1 ? '' : rest.slice(close + 1);
       }
+      rest = stripSupportsConditions(rest);
       if (!/(?:^|\s)layer(?:\s*\(|(?=\s|$))/i.test(rest)) continue;
-      const excerpt = code.slice(Math.max(0, importMatch.index - 30), importMatch.index + 50).replaceAll(/\s+/g, ' ');
+      const excerpt = code.slice(Math.max(0, at - 30), at + 50).replaceAll(/\s+/g, ' ');
       violations.push(
-        `dist:${name}:${lineOfOffset(code, importMatch.index).line}: @import layer survives the build — cascade layers need Safari 15.4, below the Safari 14.0 floor; context: …${excerpt}…`,
+        `dist:${name}:${lineNumber(at)}: @import layer survives the build — cascade layers need Safari 15.4, below the Safari 14.0 floor; context: …${excerpt}…`,
       );
     }
   }

@@ -25,10 +25,13 @@ const {
   prepareTauriArgs,
 } = require("../scripts/tauri/build.js");
 
-const BUILD_SCRIPT_SOURCE = fs.readFileSync(
-  path.join(__dirname, "..", "scripts", "tauri", "build.js"),
-  "utf8",
-);
+// Read-time CRLF normalization (same pitfall and rationale as
+// tauri_cross_build_gate.test.js: every anchor here is newline-structured,
+// and a Windows core.autocrlf=true checkout produced CR+LF that matched
+// nothing while CI stayed green on Linux).
+const BUILD_SCRIPT_SOURCE = fs
+  .readFileSync(path.join(__dirname, "..", "scripts", "tauri", "build.js"), "utf8")
+  .replace(/\r\n/gu, "\n");
 
 const LINUX_X64 = { platform: "linux", architecture: "x64", stageRuntime: () => null };
 
@@ -305,6 +308,40 @@ test("a bundle type following the equals-form absorbed none fails loudly", () =>
   // A `=`-form `none` with no following bundle-type word stays valid.
   const prepared = prepareTauriArgs(["build", "--bundles=none"], LINUX_X64);
   assert.ok(prepared.includes("--no-bundle"), `missing --no-bundle: ${prepared}`);
+});
+
+test("comma-joined and repeated continuations of the absorbed none fail loudly", () => {
+  // Round 9: the continuation checks compared the raw next token against the
+  // bundle-type set, so `deb,rpm` (ONE comma-joined multi-value upstream —
+  // windowsBundleTargets already comma-splits its values) and a repeated
+  // `none` slipped through: the wrapper absorbed only `none` and let the
+  // token ride as a bare positional, losing the upstream arg-parse error
+  // that names --bundles for an error that never mentions it.
+  assert.throws(
+    () => prepareTauriArgs(["build", "--bundles", "none", "deb,rpm"], LINUX_X64),
+    /conflicting --bundles requests/u,
+    "a comma-joined continuation must fail loudly",
+  );
+  assert.throws(
+    () => prepareTauriArgs(["build", "--bundles", "none", "none"], LINUX_X64),
+    /conflicting --bundles requests/u,
+    "a repeated none continuation must fail loudly",
+  );
+  assert.throws(
+    () => prepareTauriArgs(["build", "-bnone", "deb,rpm"], LINUX_X64),
+    /conflicting --bundles requests/u,
+    "the attached spelling with a comma-joined continuation must fail loudly",
+  );
+  assert.throws(
+    () => prepareTauriArgs(["build", "-db", "none", "deb,rpm"], LINUX_X64),
+    /conflicting --bundles requests/u,
+    "the group-space spelling with a comma-joined continuation must fail loudly",
+  );
+  // Control: a comma-joined non-bundle, non-none token after the absorbed
+  // none is a runner passthrough, not a conflict.
+  const control = prepareTauriArgs(["build", "--bundles", "none", "--", "a,b"], LINUX_X64);
+  assert.ok(control.includes("--no-bundle"), `missing --no-bundle: ${control}`);
+  assert.deepEqual(control.slice(-2), ["--", "a,b"]);
 });
 
 test("a non-bundle token after the absorbed none is not a conflict", () => {

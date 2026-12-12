@@ -288,6 +288,36 @@ assert.match(
   /^[^\r\n#]*throw "NSIS staging manifest\.json could not be serialized \(/mu,
   "the writer's ~2 MB serializer-cap throw must stay named (statement-anchored)",
 );
+// Defense-in-depth behind the exact-coverage layer: the release root and
+// every per-file destination must pass the containment guard before any
+// write. Pinned on the guard's throw message and its call sites so deleting
+// the guard or unwiring one flips red instead of rotting quietly. (The
+// comparison body itself is statement-anchored inside Assert-ChildPath by
+// the traversal-guard pin above; these cover the message and the wiring.)
+assert.match(
+  stageScript,
+  /^[^\r\n#]*if \(-not \$pathFull\.StartsWith\(\$rootFull, \[System\.StringComparison\]::OrdinalIgnoreCase\)\) \{\s*throw "Refusing to use a path outside the staging root: \$Path"/mu,
+  "the staging containment guard must compare the resolved path against its root and throw on escape (statement-anchored)",
+);
+assert.ok(
+  (stageScript.match(/Assert-ChildPath -Root /gu) || []).length >= 2,
+  "both staging roots (the release root and every staged destination) must stay wired through the containment guard",
+);
+// Round 9: the count above cannot attribute which call mutated — re-pointing
+// the release-root call at $stagingResourcesRoot keeps the count at 2 while
+// the release tree silently loses its containment check. Pin each call's
+// literal arguments (statement-anchored like the sibling guard pins above)
+// so a re-pointed root or a dropped call fails at its own site.
+assert.match(
+  stageScript,
+  /^[^\r\n#]*Assert-ChildPath -Root \$releaseRoot -Path \$stagingRoot/mu,
+  "the release root itself must stay wired through the containment guard with $releaseRoot as the root (literal pin: a re-pointed root keeps the count above green)",
+);
+assert.match(
+  stageScript,
+  /^[^\r\n#]*Assert-ChildPath -Root \$stagingResourcesRoot -Path \$destinationPath/mu,
+  "every staged destination must stay wired through the containment guard with the staging resources root as the root (literal pin)",
+);
 
 assert.match(installerTemplate, /!insertmacro PINVOU_INSTALL_STAGED_RESOURCES/u);
 assert.match(installerTemplate, /!insertmacro PINVOU_UNINSTALL_STAGED_RESOURCES/u);
@@ -811,6 +841,9 @@ const localBundleArgs = prepareTauriArgs(
     platform: "win32",
     stageRuntime: () => null,
     additionalConfigs: [WINDOWS_BRIDGE_CONFIG_PATH],
+    // This case composes the argv only; the real gate verifies the staging on
+    // disk, which does not exist in a clean checkout.
+    verifyValidatedNsisStaging: () => {},
   },
 );
 for (const [phase, args] of [["compile", localStageArgs], ["bundle", localBundleArgs]]) {

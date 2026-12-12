@@ -127,6 +127,11 @@ assert.match(
   "the packaged ACP Bridge must hide the Codex CLI process it starts on Windows",
 );
 assert.match(
+  bridgeBuildScript,
+  /\.replace\(\s*visibleSpawn,\s*\(\) => hiddenSpawn\)/,
+  "the entrypoint patch must replace through a function so `$`-sequences in the replacement literal stay inert",
+);
+assert.match(
   codexAcpInstall,
   /fn resolve_codex_cli\([\s\S]*?platform::codex_official_install_path\(\)/,
   "Windows must discover the official installer path without relying on a restarted PATH",
@@ -284,6 +289,16 @@ assert.match(
   }),
   /^v\d+\./,
   "Bridge preparation must validate and reuse the supplied Node runtime",
+);
+
+assert.match(
+  // Round 10: the exported function defaults its `spawn` option to spawnSync,
+  // so a no-options call must validate too — it used to crash on `spawn is
+  // not a function` before reaching the Node check. This default branch has
+  // no production caller yet; the row keeps it honest if one appears.
+  validateNodeRuntime(process.execPath),
+  /^v\d+\./,
+  "the no-options call must use the spawnSync default instead of crashing",
 );
 
 console.log("✓ Windows Codex ACP packaging and command-shim contract passed");

@@ -976,3 +976,1051 @@ Official 的骨架拆分 composer、受限 AGENTS.md 注入链、无人值守 sh
 Rust 行为按 Official 现状手工落位：`tool_policy::PINVOU3_ALWAYS_LOADED_TOOLS` 增加 `mcp_pinvou3_present_artifact`（deny 仍优先；code 模式由 `SessionPolicy::unavailable_tools` 隐藏，不扩权）；`engine.rs` 的 `SCHEDULED_TURN_REMINDER` 换为三行无人值守契约（目标不改写、授权范围内直接推进且不发起等待用户确认的操作、缺条件或授权时如实报告阻塞后结束本轮），`unattended_disallowed_tools` 与对应 shield 测试增加 `request_user_input`（保留 Official 既有 MESSAGING/registry 条目）；`session_policy.rs` 的 `PLAN_REMINDER` 换为 todo_write 提交方案步骤契约并补三处文案断言；`bridge.rs` 在 project rules 注入后、execution root 已绑定时追加 `pinvou3:project-rule-scopes` inline 注入（已加载规则按来源路径作用域生效 + 附加根与更深层规则按需发现的 caveat，中英双语），新增 `project_rules_keep_additional_roots_for_on_demand_discovery` 并按来源改写 symlink/多根断言；`runtime_bundle/platform/mod.rs` 的 `MODE_EXECUTE_MD` 改为跟随本轮 `<turn_meta>` 权限/沙箱姿态、拒绝后仅在授权或运行时条件实际变化时重议且不换通道绕过，`MEMORY_SECTION_MD`/`MEMORY_OFF_NOTICE_MD` 改为「未取得保存结果前不断言已持久保存」，composer/canonical 测试随新语义改写（骨架占位顺序含「验证与交付」节、code 模式不再携带 auto-approval 宿主注、canonical 断言按新骨架）。
 
 行为回归：`artifact_delivery_is_loaded_without_widening_code_mode_tools`、`unattended_turn_denies_scheduled_task_write_family`（含 `request_user_input`）、`plan_reminder_is_same_text_for_both_modes_for_now`、`project_rules_keep_additional_roots_for_on_demand_discovery`、`code_session_project_rules_rejects_symlinked_agents_md`（含附加根不注入）、`shared_skeleton_keeps_mode_placeholder_rows_in_place`、`code_instructions_preserve_core_permissions_without_a_host_override`、`mode_execute_defers_to_read_only_turn_reminders`、`work_instructions_use_canonical_tools_without_hidden_bash_surface`、`work_instructions_include_browser_capability_section`。fork-guard 指纹层新增 10 条 T3（钉 CodeWhale 字符串，gitlink `f1eb10ef` 已含全部目标串）与 8 条 APP 指纹；来源的「Registry start preserves bounded fallback」needle Official 已有等价登记，未重复添加。不修改底座 gitlink 或底座行为。bundle 版本处置：instructions 四文件受 `BUNDLE_INSTRUCTIONS_HASH` 覆盖，`BUNDLE_VERSION` 哈希位随内容自动变化，已装机启动即整包刷新；`present_artifact_server.py` 与内置技能内容不参与哈希，但前者每次启动按 `write_if_changed` 内容比对重写（同 0.35 登记），后者随本次版本变化一并刷新，故不 bump 语义版本槽位（与来源 PR 及 mod.rs 版本登记惯例一致）。
+
+## 2026-12-01 packaging and script changes (split out of #941)
+
+#941 was a test-corpus port that also carried production-script changes. Those
+changes are split into this PR so the script behavior can be reviewed on its
+own; #941 keeps the corpus and is stacked on this branch.
+
+- `scripts/tauri/build.js`: the NSIS validated-staging gate skips
+  `stage-runtime.ps1` and the runtime resource overlay on the `bundle:nsis`
+  path. The gate is fail-closed — `assertValidatedNsisStaging` verifies the
+  staged tree on disk (required paths, manifest schema 3, mapping coverage,
+  staged file set, the staging config's hook reference and its null-only
+  resource overrides) and build.js refuses instead of falling back to the
+  legacy double-staging path. The staging-config suffix comparison is
+  case-insensitive and separator-normalized.
+- `scripts/tauri/codex-bridge.js`: the Windows child-process entrypoint patch
+  uses a function replacer, so `$`-sequences in the replacement literal are
+  inert.
+- `scripts/audit-compat.mjs`: detection-semantics rewrite — a context walk that
+  suppresses false positives inside custom-property values, plus a regression
+  guard for that walk (a `--`-prefixed ident opens a custom property only at a
+  declaration position, so a closed nested selector compound cannot mark the
+  enclosing frame and a `{}` component block inside a custom-property value
+  cannot re-open rule-list position). The same rewrite carries three smaller
+  detection fixes: the stripper consumes an escaped `\X` as one token, the
+  `url()` body no longer double-counts copied whitespace (line/excerpt
+  attribution drifted for every later violation in the same file), and
+  `layer(` inside an `@import`'s `supports(...)` condition is no longer
+  flagged. The `@import` prelude reader is hand-rolled like the walk (the
+  base regex scan there was already linear; the single-pass cursor trades a
+  ~7x constant factor at the audited sizes — <25 ms measured — for the
+  detection semantics and a never-exponential
+  prelude), and the per-violation line lookup in `auditDistCss` is no longer
+  quadratic. The sibling inset scan still ran on the raw code at this point
+  (a `content:"…;inset:…"` string or a license comment could phantom-match);
+  recorded as a follow-up and closed in the round-5 wave below by running
+  that scan over the stripped copy (the stripper already preserves offsets
+  1:1, so attribution is unchanged).
+- `scripts/engine-startup-report.mjs`: ingests `engine_turn_started_timestamp`
+  (`src-tauri/src/features/assistant/timing.rs`) and reports
+  `ready_to_turn_started_ms` / `turn_started_to_first_output_ms`. Both stamps
+  are `chrono::Utc::now()` in the same OS process, so `inverted > 0`
+  indicates an ordering/attribution anomaly rather than two clocks
+  disagreeing (a same-process wall-clock step backward such as an NTP
+  correction can also invert a pair): the duration is clamped at 0 per
+  sample and the anomaly stays visible through
+  `ready_to_turn_started_inverted` / `turn_started_to_first_output_inverted`,
+  the per-distribution `inverted_count`, and the `(n=…, inverted=…)` cell
+  printed next to every P95 column (the `inverted=…` suffix prints only when
+  the count is non-zero). The clamped samples still participate in their
+  distributions, so the cells stay honest only together with the
+  `inverted=` annotation; excluding inverted samples from the distributions
+  is part of the recorded follow-up below.
+- `scripts/validate-pet-assets.mjs`: keeps reading no environment variable
+  (the pre-split #941 drafts had an ambient root override; it is not
+  carried), and the asset root is derived from the script's own location
+  because it is the release asset gate (`src-tauri/tauri.conf.json`
+  `beforeBuildCommand` runs it with `--release`). The unregistered-atlas
+  scan rejects symlinked entries (message paths separator-normalized) and
+  compares the `.webp` extension case-insensitively.
+- `src/shared/bridge-shared-helpers.js`: one `||` expression collapsed onto a
+  single line with its `biome-ignore` comment moved — a behavior-neutral
+  reformat required by the aux-isolation ruler pin in
+  `tests/chat_send_session_contract.test.mjs` (stacked #941).
+- `docs/engine-startup-observation.md` documents the two new columns.
+- Behavior tests for the above ship in this PR:
+  `tests/tauri_effective_config.test.js`,
+  `tests/tauri_cross_build_gate.test.js`,
+  `tests/nsis_resource_staging_contract.test.js`,
+  `tests/compat_audit.test.mjs`,
+  `tests/engine_startup_report.test.mjs`,
+  `tests/pet_asset_validation_gate.test.mjs`.
+- Round-5/round-6 review pins that belong to this PR:
+  `tests/tauri_effective_config.test.js` pins the real `bundle:nsis` argv
+  through the validated-staging detector together with its fail-open
+  `endsWith` boundary (round-1 wording; superseded from round-4 — the match
+  runs on the RESOLVED spec plus the identity loop, and suffix-matching
+  non-canonical specs are refused, not failed open), both directions of the
+  on-disk verification, and `--validate-only`'s exit code; `tests/nsis_resource_staging_contract.test.js`
+  gains the statement-anchored `Assert-ChildPath` containment-guard pin (that
+  test still stubs `stageRuntime`, so the gate itself stays unobservable there);
+  `tests/pet_asset_validation_gate.test.mjs` pins the scan's missing-atlas leg
+  as a fail-closed outcome fixture (in the current validator the per-id read
+  loop refuses with ENOENT even if the scan's exact-set comparison were
+  relaxed to a subset check, so the fixture pins the outcome, not the scan
+  leg in isolation) and discloses the stray-`cover.webp` and non-`.webp`
+  exemptions in its scope header; `tests/engine_startup_report.test.mjs` adds
+  out-of-order fixtures pinning the `Math.max(0, …)` clamp on both turn_started
+  pairs; `tests/compat_audit.test.mjs` carries the regression guard for the
+  context walk (a closed nested selector compound must not suppress a sibling
+  `@layer`).
+- Recorded follow-up, not fixed here: `engine_turn_started_timestamp` is bound
+  through `VecDeque::back_mut()` in
+  `src-tauri/src/features/assistant/timing.rs`, so the report can only surface
+  an attribution anomaly. Binding the stamp by the engine-echoed
+  `submission_id` (epochs already cover reserved sends) would make the
+  anomaly impossible for submitted turns instead of merely visible;
+  `ActiveTurnTiming.turn_id` is host-minted and never echoed by the engine
+  event, so it cannot serve as the binding key. The same follow-up should
+  exclude inverted samples from the clamped distributions and may extend the
+  clamp discipline to the pre-existing acquisition pairs (a negative
+  `total_ms` still enters them un-clamped today). Two audit-compat polish
+  items ride in the same follow-up bucket: build the per-file line index
+  lazily on the first violation (it currently costs O(lines) even for clean
+  stylesheets), and reuse that index on the JS-side `auditSource` push path
+  (still per-violation `lineOfOffset`). Round-6 note: the adjacent
+  suppression lookup inside `auditSource` WAS converted to the shared
+  `indexedLineNumber` index in this PR (perf-only, behavior-identical —
+  disclosed in the round-5 section's ride-along bullet, whose itemization
+  round-6 completed); only the violation push
+  path remains per-violation.
+- `tests/pet_asset_validation_gate.test.mjs` stages a complete app root
+  (`scripts/`, `src/features/pet/`, `src/assets/pet/`) in a temp directory and
+  runs the staged copy. `PINVOU_CI_FIXTURE_ROOT` is test-only: it can redirect
+  that base, it defaults to `os.tmpdir()` when unset, and no production script
+  reads it. The stacked corpus PR #941 carries the variable only inside its
+  pre-split seed copies of these fixtures (its `tests/helpers/fixture-scope.mjs`
+  is a receipt/close-budget helper that deliberately reads no environment);
+  the restack onto this branch supersedes those seed copies, and the
+  shared-helper integration of the variable lands with #965.
+- Two base contract tests pin `build.js` text, so their anchors move with the
+  gate in this PR: `tests/windows_runtime_packaging_contract.test.js` (the
+  dev-only ONNX staging arm, and the positive build/bundle arm which now pins
+  the gate's hoisted detector result — the ternary
+  `validatedNsisStaging ? describeWindowsRuntime() : stageWindowsRuntime()`
+  reading the single `usesValidatedNsisStaging(args)` call — and) and
+  `tests/windows_rust_toolchain_contract.test.js` (the toolchain-before-staging
+  ordering anchor, and the Tauri-entry wrapper injection anchor which now pins
+  `return runTauri(...)`). The stacked corpus PR carries the rest of
+  `windows_runtime_packaging_contract.test.js`'s ported content;
+  `windows_rust_toolchain_contract.test.js` is fully carried here
+  (byte-identical on the stacked tree).
+- Round-2 review hardening (same PR): `windowsBundleTargets` now consumes the
+  full space-separated value run after `--bundles`/`-b` (the pinned CLI takes
+  `[<BUNDLES>...]`, space or comma separated) and recognizes the `-b=` and
+  attached-short spellings, so `--bundles nsis msi` can no longer read as
+  nsis-only and walk through the target gate. `usesValidatedNsisStaging`
+  refuses when the resolved bundle targets are not exactly nsis (the staging
+  config's nulled resource mappings must never leak into another bundle) and
+  `assertValidatedNsisStaging` refuses an empty staged inventory (stricter
+  than the ps1 authority's mapping-coverage check); the detector JSDoc now
+  maps the unnormalized dot/separator spellings to their real outcomes
+  (dot segments that are the only deviation resolve canonical and apply the
+  gate, other out-of-tail deviations resolve elsewhere and are refused,
+  anchor-breaking spellings fail open). New pins:
+  `tests/tauri_effective_config.test.js` covers the target refusals (combined
+  comma and space spellings, non-nsis, and default config-driven targets),
+  the `-b=`/attached nsis spellings keeping the skip path, and the empty
+  inventory, `tests/codex_acp_windows_contract.test.js` pins the entrypoint
+  patch's function-replacer shape,
+  `tests/knowledge_host_packaging.test.mjs` pins the development-marker
+  function-replacer shape, `tests/pet_asset_validation_gate.test.mjs` gains
+  the release-mode placeholder fixture and the registry-injection replacer
+  shape pin, and `tests/compat_audit.test.mjs` gains a wall-clock pin keeping
+  the per-violation line lookup off the quadratic prefix scan.
+  `scripts/tauri/knowledge-host.js` switches its development-marker injection
+  to a function replacer. `unicorn/no-unsafe-string-replacement` (error level
+  on `scripts/`) forces the function-or-inline-literal shape and forced the
+  `codex-bridge.js` conversion; it does not check `$`-freeness, so the
+  remaining constant string-replacer sites in `scripts/` are verified
+  `$`-free by review, and the function shape keeps any future literal
+  verbatim regardless.
+- Test-file ride-alongs in this PR, beyond the functional pins above:
+  `tests/tauri_cross_build_gate.test.js` and
+  `tests/tauri_effective_config.test.js` carry a pure English→Chinese
+  translation of pre-existing test names, comments and assertion messages
+  (behavior-neutral; production-text anchors stay verbatim — the Chinese
+  `预构建` error anchors included). The ported
+  cross-build gate file also carries the corpus's CRLF normalization of the
+  `build.js` source read (Windows `autocrlf` checkouts previously failed the
+  `main()` entry-point anchor misleadingly) plus a `\r?\n`-tolerant
+  `main()` extraction regex as belt-and-braces on top of the read-time
+  normalization. The translation pass is partial
+  by boundary: the newly added functional sections stay English, and
+  finishing the sweep belongs to the stacked corpus PR #941.
+
+Round-3 review wave (2026-12-09, same PR): a fresh 14-lane re-review found the
+gate's refusal reachable only through the `bundle` subcommand, so a staging
+config carried by `tauri build` (or `dev`, or no subcommand) walked the legacy
+path, where the wrapper re-injects the runtime overlay ahead of the caller's
+`--config` and the staging config's null overrides then delete the runtime's
+resource mappings from the merged config — installers packaged silently
+without the runtime, exactly the outcome the gate refuses. `npm run
+build:nsis:stage` passes no staging config and `bundle:nsis` uses the `bundle`
+door, so no documented flow changes. Fixes and additions:
+
+- `usesValidatedNsisStaging` now performs the suffix match, the canonical-path
+  check, and its refusals on every subcommand: a suffix-matching config on any
+  door other than `bundle` + exactly-nsis + a verified staging is refused, and
+  the canonical-path check fires regardless of subcommand. The detector JSDoc
+  states the door contract.
+- `tauriCommandIndex`'s value-flag skip (`TAURI_VALUE_FLAGS`: `--bundles`,
+  `--config`, `--features`, `--target`, `-b`, `-c`, `-f` — so `--config build`
+  can no longer shadow a real subcommand) is now disclosed here for the first
+  time (it shipped with the split commit) and pinned directly in
+  `tests/tauri_effective_config.test.js`.
+- `extractBundlesNone` absorbs the attached-short `-bnone` spelling (its
+  JSDoc's "mirror `windowsBundleTargets`" claim was false for that spelling —
+  the wrapper read `-bnone` as a `none` target while the absorber left it for
+  the CLI to reject) and the conflict scan covers `-bnone deb`;
+  `windowsBundleTargets` refuses explicit value tokens that filter to nothing
+  (`--bundles ,`, `-b=`) instead of resolving an empty target list.
+- Pinned: the build/dev-door refusals (including nsis-targets-on-`build` and
+  the subcommand-agnostic canonical check), the empty value-run refusals, the
+  `-bnone` absorption and its continuation conflict, and the
+  `tauriCommandIndex` value-shadow shapes.
+- `tests/compat_audit.test.mjs` tightens the wall-clock pin bounds (inset
+  lookup 2000→1000 ms, import-prelude 5000→2000 ms): the pass side keeps a
+  14-100× margin while the reverted quadratic implementations (measured
+  5.3-13.7 s and ~6.4 s) now fail by >3x on a fast CI host too.
+- Comment precision: the hand-rolled-walk rationale now grounds the rejection
+  of parser-based auditing on the never-throw requirement and byte-level
+  independence (postcss in fact parses the four detection cases correctly);
+  the walk's declaration-state field is renamed `nextIdentAtDeclStart` and the
+  frame-state encoding documented; the fourth inverted-pair comment hedges
+  like the other three; the knowledge-host pin comment no longer misattributes
+  the `$`-hazard to the searched source.
+- Documentation: the observation doc states that inversion depth is not
+  retained on any output surface (only the clamped value and the flag) and
+  that the `-` cell prints only when every row in the group is legacy; the
+  detector JSDoc's prose outcome mapping (there is no literal table) is
+  corrected as above. The pet-gate test header
+  now also lists what lies beyond the gate's claim: WebP container semantics
+  beyond header dimensions, extra `pet.json` keys, cross-wired registry
+  loader paths, cover distinctness, and the Windows-side filesystem semantics
+  of the symlink/case legs.
+- Recorded follow-ups, not fixed here: cross-check the staged tree against
+  the runtime descriptor's `stageId` (a re-stage with a different runtime lock
+  between `build:nsis:stage` and `bundle:nsis` ships the old staged runtime
+  while the descriptor describes the new one — the two validators never check
+  each other, and the documented flow runs them adjacently); validate that
+  each registry loader's import path points at its own pet's assets;
+  `auditHtmlInlineScripts`' inline-script regex is quadratic on many
+  `<script` prefixes without `>` (measured ~5.8 s on 140 KB of repeats;
+  pre-existing, realistic dist HTML is small), and `suppressedLines` still
+  does a per-marker prefix scan (same class as the disclosed JS push-path
+  debt).
+
+Round-4 review wave (2026-12-09, same PR): a fresh 16-lane re-review (rebased
+onto the parent's round-7 wave, `c1f08d8e2`) found the gate's argv-side
+matching bypassable by OS-equivalent spellings — the raw-string end-anchor
+missed `nsis-stage/./tauri…`, in-tail `..`/`//` and trailing-`/` spellings
+that the pinned CLI loads as the same file, and the attached-short `-c=v` /
+`-cv` config spellings were invisible to `configSpecs` entirely — so a real
+staging config silently degraded to the legacy double-staging path: the
+re-injected overlay lands ahead of the caller's `--config` and the null
+overrides delete the runtime's resource mappings (`mergeConfig` proven with
+the repo's own `composeEffectiveConfig`), the exact silent-runtime-less
+outcome the round-3 fix closed for the canonical spelling. Fixes and
+additions:
+
+- `usesValidatedNsisStaging` matches on the RESOLVED spec: `path.resolve`
+  collapses dot segments, duplicate separators and trailing separators before
+  the end-anchor comparison, so every lexical OS-equivalent spelling engages
+  the gate and refuses on foreign doors. (Two alias classes still missed —
+  symlinked parent segments and Win32 normalization names — closed in the
+  round-5 wave below.) The JSDoc outcome map is rewritten accordingly.
+- `configSpecs` recognizes the clap-legal attached-short config spellings
+  (`-c=v`, `-cv`; probed on the pinned CLI: both reach the config reader) and
+  refuses an empty `-c=` like a missing `--config` value, so the gate and the
+  effective-config artifact see the same specs the CLI applies.
+- `main()` runs the detector on every subcommand and platform instead of
+  gating it behind `hasTauriBuildCommand && win32`: the door refusal is now
+  the documented contract end to end (previously `dev`/`info` doors never
+  reached the detector), and the ternary reads the single hoisted result.
+- `TAURI_VALUE_FLAGS` gains the pinned CLI's remaining value-taking flags
+  (`-t`, `-r`, `--runner`; `-t build bundle` previously mis-detected the
+  subcommand index). The set is exported and pinned member-by-member —
+  deleting any member previously passed the whole suite silently.
+  Round-6 note: that first pin iterated the set itself, so deleting a
+  member only shrank the loop; it was replaced by a hard-coded membership
+  `deepEqual` (see the round-6 wave).
+- The `--bundles none` conflict scan covers the attached-short real-type
+  spellings (`-bmsi`, `-bnsis,deb`): unscanned, they sat next to the injected
+  `--no-bundle`, where the CLI silently lets `--no-bundle` win and the
+  requested bundles disappear at exit 0 (probed). Case variants stay behind —
+  upstream rejects them loudly at arg-parse.
+- `assertValidatedNsisStaging` constrains the staging config's key set to
+  exactly what `stage-resources.ps1` writes (`bundle` → `resources` +
+  `windows.nsis.installerHooks`): a tampered staging config could otherwise
+  widen the merge (e.g. re-add `bundle.targets`) from inside the config the
+  skip path trusts, past the argv-verified exactly-nsis gate. The staged-tree
+  walk refuses symlinks — the ps1 stages via `robocopy /E`, which follows
+  links rather than refusing them, so this walk is the only symlink refusal
+  in the staging pipeline — and the verification JSDoc states the residual
+  local-tamper TOCTOU window.
+- `validate-pet-assets.mjs` extends the symlink discipline to the read legs:
+  a registered `cover.webp`/`spritesheet.webp`/`pet.json` slot pointing
+  outside the tree is refused by `lstat` before `readFile` follows it, and a
+  symlinked asset ROOT is refused (the scan's refusal was one level deep).
+  The registry-injection comment and its test pin now state the correct
+  causality: `$'` corrupts the module loudly; `` $` `` is silent only while
+  the import line is the file's first; `$&` slips inside the JSON string and
+  corrupts the inlined manifest copy silently — the worse direction the old
+  string replacer allowed. (Closed as of round 9: the injection replaces
+  through a function, so `$`-sequences in the inlined manifest JSON are
+  inert and none of the three legs can corrupt the inlined copy anymore;
+  the causality above is the record of what the conversion eliminated.)
+- Round-9 production change, recorded in place with the hazard it closes:
+  the registry injection in `scripts/validate-pet-assets.mjs` replaces the
+  import line through a function —
+  `` () => `const manifest = ${JSON.stringify(manifest)};` `` — instead of a
+  string replacement, so `$`-sequences in the inlined manifest JSON are
+  inert: `$&`/`$$`/`` $` `` cannot corrupt the inlined copy any more than
+  the loud `$'` leg can (the silent direction the string replacer above
+  still allowed).
+- Fingerprints: the registered script behaviors above now carry APP-side
+  anchors in `scripts/fork-guard.sh` (14 needles across the gate, the
+  parsers, the report clamp, the walk, the pet legs and the replacers) —
+  previously `scripts/` had zero fingerprint coverage, so the guard was
+  blind to exactly the behaviors this register documents.
+- Pinned: the OS-equivalent spellings (gate applies on `bundle`, refuses on
+  `build`), the attached `-c` forms, the empty `-c=`, the attached-short
+  none-conflicts, every `TAURI_VALUE_FLAGS` member, the key-set refusals,
+  the staged-tree symlink refusal, the symlinked registered slots and asset
+  root, a `$`-bearing manifest description passing the gate (behavioral, on
+  the staged copy), the `main()`-level exit-code propagation shim, the
+  equal-timestamp non-inversion boundary, and all five P95 columns printing
+  through `metricCell`. The cross-build `main()` refusal test now skips
+  itself explicitly on a host that carries a real `nsis-stage` tree instead
+  of trusting the documented host-state assumption.
+- Also shipped in this wave (previously misfiled under the follow-ups
+  bullet): the pet-gate suite now runs on the `windows-codex-runtime-test`
+  CI leg (its symlink fixtures skip themselves on a runner without symlink
+  privilege), closing the earlier red-nowhere gap for the `\\`→`/`
+  separator normalization — the case-insensitive `.webp` compare is
+  platform-independent and was already exercised on Linux; the
+  spelling-completeness matrix in `tests/tauri_effective_config.test.js`
+  nets every CLI-applied spelling of each wrapper-owned token to its owning
+  scanner; the audit-compat attribution pins cover newline-carrying `url()`
+  bodies and hex escapes.
+- Recorded follow-ups, not fixed here: extract the hand-maintained argv
+  spelling mirror (`tauriCommandIndex`/`configSpecs`/`windowsBundleTargets`/
+  `extractBundlesNone`) into one classification pass (this PR's own history
+  — space-form, `-bnone`, `-c=`, and in round-5 the combined-short groups —
+  shows the drift cost); scope `tauriCommandIndex`'s value-flag mirror to
+  build/bundle argv or extend it to the dev subcommand's value flags (it
+  currently mirrors `tauri build --help` only, so a dev value flag whose
+  value reads `build` mis-detects the subcommand); teach the four argv
+  scanners to stop at a bare `--` separator; extract the on-disk
+  staging verifier into `scripts/tauri/nsis-stage.js` (the staging path is
+  currently encoded three times in build.js); a staging-config COPY carried
+  at another path (or inline JSON with null-override content) still rides the
+  legacy path by design (round-4 wording; since round-8 the AFTER-position
+  inline-JSON shape refuses via the position-aware gate — the residual is
+  the BEFORE position and a copy at another path) — the gate's contract is
+  the staged file's identity, so this belongs with the recorded `stageId`
+  cross-check above.
+  `isAtRulePosition`'s backward whitespace walk was recorded as
+  worst-case quadratic; measurement (round-5) shows it is amortized-linear
+  (the walk stops at the previous non-space byte, and `@` is non-space —
+  worst measured spike 39 ms at 4 MB), so it is not a debt.
+
+Round-5 review wave (2026-12-09, same PR): a fresh 16-lane re-review on the
+restacked tree (`f2959989a`) found the round-4 closure incomplete on two
+spelling axes and the new pet gate's CI leg red on Windows. Every fix below
+was probed personally before landing (live pinned-CLI argv probes, an
+end-to-end symlinked-parent replay, and the Windows CI logs); the new pins
+are RED against the pre-fix code and PASS on the fixed tree:
+
+- `scripts/tauri/build.js` (alias spellings, probed end-to-end): a staging
+  config reached through a symlinked parent segment (`alias → src-tauri`,
+  spelled `-c alias/target/release/nsis-stage/tauri.nsis-stage.conf.json`)
+  lexically missed the resolved-spec end-anchor while the CLI's file reads
+  opened the real staging config — the gate silently returned false and the
+  legacy path produced the installer without the runtime. The same class
+  covers the Win32 normalization names (`trailing dot/space`, `::$DATA`,
+  8.3 short names). The matcher now compares `fs.realpathSync.native()`
+  identity for every spec whose basename resembles the staging config's
+  (case-folded, `::$DATA`-stripped, trailing dots/spaces stripped): a spec
+  that realpaths to the canonical config engages the gate on any spelling;
+  an alias that realpaths elsewhere keeps riding the legacy path by design
+  (the gate's contract stays the staged file's identity — the recorded
+  copy-at-another-path follow-up is unchanged); a non-existent file stays
+  false (the CLI cannot open it either). The round-4 JSDoc claim that the
+  only fail-open shape is "a genuinely different file" was false for these
+  classes and is rewritten. (Worded accurately as of round 6: the
+  basename-resemblance pre-gate described here silently excluded a
+  differently-named symlink AND the 8.3 filename aliases from the identity
+  pass — both rode the legacy path while the CLI opened the real staging
+  config; the round-6 wave below drops the pre-gate so the identity check
+  runs on every existing spec.)
+- `scripts/tauri/build.js` (combined-short groups, probed on the pinned
+  CLI): clap merges boolean shorts with one value-taking short in a single
+  token — `-dc x`, `-dcx`, `-dc=x` all feed `x` to `--config`, and `-db
+  nsis`/`-dbnsis` feed `nsis` to `--bundles` — and none of the four argv
+  scanners saw them, so a staging config carried as `-dc <path>` was
+  invisible to the gate and door refusal alike (the same silent legacy
+  degradation). A shared `shortGroupValue` expansion now feeds the group
+  values into `configSpecs`, `windowsBundleTargets` and
+  `extractBundlesNone` (a value short in the first position still owns the
+  whole remainder; another value short before the scanned one suppresses
+  the member, mirroring clap); the `--bundles none` conflict scan covers
+  the group spellings next to the injected `--no-bundle`
+  (`attachedOrGroupBundleValues` for the attached forms,
+  `isSpaceFormGroupBundles` for the space forms); empty group values
+  (`-dc=`, `-db=`) refuse like their standalone spellings, and the long
+  `--config=` empty value refuses too (it used to push an invisible `""`
+  spec).
+- `scripts/validate-pet-assets.mjs` (the Windows CI red + hardening):
+  the ENOENT/pet.json catch legs embedded Node's raw error, whose paths
+  render with native separators on Windows — the gate's own CI leg failed
+  on `langlang\spritesheet.webp` while the fixture pinned the
+  forward-slash form (the round-2 fix normalized only the symlink
+  messages). Both catch legs now normalize like their siblings. The
+  registered-slot `lstat` legs additionally require a REGULAR file:
+  `readFile` on a FIFO with no writer blocks forever and wedged the
+  release build (probed). `webpDimensions` refuses a RIFF declared size
+  larger than the actual file and requires a real `VP8 `/`VP8L` payload
+  chunk before returning VP8X canvas dimensions (a header-valid stub with
+  junk bytes once passed both modes, probed). The release-mode placeholder
+  loop guards a non-array manifest (a scalar manifest crashed with a bare
+  TypeError, discarding every accumulated error, probed), and unknown argv
+  refuses with exit 2 instead of silently running normal mode (a typo'd
+  `--Release` relay used to skip the placeholder and SHA legs at exit 0).
+  The `$`-causality comment is corrected again (`` $` `` is silent only
+  while the import line is first; `$$` corrupts silently too — probed).
+- `scripts/engine-startup-report.mjs`: `optionalNumber` is strict (a
+  finite JSON number or null). `Number(true)`/`Number([])` fabricated 1/0 ms
+  samples from corrupt sidecar values (probed); corrupt stamps now degrade
+  to legacy rows, the same fail-visible direction as the clamps.
+- `scripts/audit-compat.mjs`: the inset scan runs over the stripped copy
+  (closing a recorded follow-up) — a `content:"a;inset:0"` string, a
+  license header quoting `;inset:`, and a `url( ;inset:0 )` body no longer
+  phantom-match; attribution is unchanged by the 1:1 offset invariant.
+  The residual false-negative classes on malformed input are documented
+  in the scan rationale (an unterminated `(`/`[` component swallows the
+  rest per CSS error recovery; a bare ident token ending right before `@`
+  is not a rule start — `q@layer …`; neither shape is emitted by
+  lightningcss). The `isAtRulePosition` "worst-case quadratic" record is
+  downgraded: measurement shows the walk amortizes linear (39 ms at 4 MB).
+- `scripts/tauri/build.js` comment corrections: the staged-tree walk's
+  "the ps1 authority refuses reparse points" rationale was unsupported
+  (the ps1 stages via `robocopy /E`, which follows links — the walk is the
+  only link refusal), and the `-bnone deb` continuation comment claimed a
+  multi-value upstream reading the pinned CLI does not have (probed:
+  `bundle -bnsis msi` rejects the trailing token at arg-parse — the
+  conflict throw is belt-and-braces over-refusal).
+- `.github/workflows/pr-check.yml` comments corrected: the pet gate's
+  Linux-unobservable legs are the `\\`→`/` message normalization and the
+  unprivileged-symlink skip path (the symlink and case fixtures themselves
+  run and pass on Linux).
+- `docs/engine-startup-observation.md`: the `-` cell condition is
+  restated (a row carrying `engine_turn_started_timestamp` but no first
+  output is excluded from the second column without being legacy; a
+  smaller `n=` is itself a signal).
+- Pinned (all RED against the pre-fix tree): the combined-short matrix
+  rows (config × 3 forms engaging the gate and refusing on `build`; bundle
+  × 3 keeping the skip path; `-dbnsis,msi` refusing; `-dbnone`/`-db none`
+  absorption; `-dbnsis`/`-db nsis` conflicts next to `--no-bundle`; empty
+  `-dc=`/`--config=` refusals), the symlinked-parent alias (engages on
+  `bundle`, refuses on `build`, engages through `-dc`, lexical control
+  — skips itself without symlink privilege), the VP8X-only stub refusing
+  in both modes, the RIFF declared-size refusal, the FIFO slot refusal
+  (skips itself without `mkfifo`), the release-mode scalar-manifest
+  report, the unknown-argv refusal, corrupt timestamps degrading to
+  legacy rows, the inset stripped-copy suppressions, the widened
+  unterminated-prelude wall-clock fixture (the 8k shape left the
+  reverted implementation only ~3x over the bound — a faster CI host
+  could absorb it; 24k fails it >10x), the widened multiline `url()`
+  attribution fixture (a 2-space body could never cross the newline under
+  the reverted padding; 48 does), the strengthened symlinked-pet.json pin
+  (asserts the cross-check errors are absent, distinguishing the per-id
+  lstat from the scan's identical message), the two short comma-list rows,
+  and the `PINVOU_CI_FIXTURE_ROOT` base creation.
+- This register now also carries the comment/test-only ride-alongs the PR
+  body itemized without a register entry (the pinned-version reference
+  bumps 2.12.4→2.12.6 / 2.10.4→2.10.6, the `parseArgs` anchor tightening,
+  the cross-build shared `TEMP_ROOT` with `test.after` cleanup — a property
+  CARRIED from the parent tip, not introduced here — the six
+  `tauri_effective_config.test.js` harness adaptations (the
+  default-architecture `buildArgs` fixture, the `stageRuntime` overlay-string
+  stub, the `windowsDescriptorArgs` combined-order move, the `.then()`
+  exit-code chains, the dev `noRuntime` hermeticity stubs whose disclosed
+  side effect is dropping this file's only implicit pin of
+  `stageWindowsRuntime`'s off-win32 null guard, and the conditional
+  Windows-overlay validation block asserting the generated runtime manifest
+  destinations incl. `runtime/7zip`), and the one production zh→en comment in
+  `validate-pet-assets.mjs`) — behavior-neutral, listed so the register is
+  the single complete source of truth. Round-6 completes the itemization
+  with what round-5 missed: the `#665 TW4` comment reword (both sites, no
+  issue reference), the `auditSource` suppression lookup's conversion to the
+  shared `indexedLineNumber` binary-search index (production, perf-only,
+  behavior-identical — the violation push path stays per-violation
+  `lineOfOffset` per the recorded follow-up), the stack-wrapper
+  injection-ordering pin in `tauri_effective_config.test.js`, and the
+  `compat_audit.test.mjs` CRLF line-offset fixture with its `minify` helper.
+- Recorded follow-ups, not fixed here: everything carried from round-4
+  (the `stageId` cross-check; the copy-at-another-path and inline-JSON
+  rides by design — since round-8 only the BEFORE position and a copy at
+  another path, the AFTER position refuses; the `nsis-stage.js` extraction; the argv
+  classification-pass extraction, now with the combined-short history as
+  further drift evidence; `tauriCommandIndex` dev-flag scoping and `--`
+  handling), plus: exclude inverted samples from the clamped distributions
+  and extend the clamp discipline to the pre-existing acquisition pairs
+  (`ready_to_first_output` and the send pairs still clamp silently without
+  an inverted counter, so a decomposition sum mismatch cannot be
+  attributed); gate the report's verdict-driving `total_ms` against
+  negative/absurd producer values (a corrupted producer currently yields
+  the healthiest verdict — probed); `auditHtmlInlineScripts`' quadratic
+  inline-script regex and the `suppressedLines` per-marker scan (both
+  pre-existing, measured, bounded).
+
+Round-6 review wave (2026-12-10, same PR): a fresh 14-lane re-review on the
+tree rebased onto the parent's current tip (`f3acdab56`) found one MAJOR
+spelling hole left in the gate's identity pass, one HIGH extraction gap, the
+pet gate's own new Windows CI leg red, one mutant-insensitive fingerprint,
+and an incompletely itemized register. Fixes (every behavior fix probed
+against the pinned CLI or a live fixture; the new pins are RED against the
+pre-fix code):
+
+- `scripts/tauri/build.js` (MAJOR, probed end-to-end): the alias-spelling
+  identity pass was pre-gated on exact basename resemblance, so a
+  DIFFERENTLY-NAMED symlink to the canonical staging config (reproduced:
+  `stage.json` → the staging config made the gate return false while the CLI
+  opened the real config; with no `-b` the default targets `[msi, nsis]`
+  shipped an MSI without the runtime) and the Win32 8.3 filename aliases
+  (`TAURIN~1.JSON` — the runner's own `RUNNER~1` shows the class is live)
+  never reached the realpath comparison and silently rode the legacy path.
+  The pre-gate is gone: the `fs.realpathSync.native()` identity check now
+  runs on EVERY existing spec, so identity — not name — decides; a spec
+  that realpaths elsewhere (a copy under another name) or that does not
+  exist still rides the legacy path by design, and the suffix-anchored
+  spellings behave exactly as before. The JSDoc's "8.3 short names are
+  closed" claim is now true.
+- `scripts/tauri/build.js` (HIGH, probed on the pinned CLI): `-t <triple>`,
+  `-t=<triple>` and the attached `-t<triple>` are legal and applied by the
+  CLI, but `targetTriple` read only `--target`/`--target=` — a `-t` cross
+  build returned null, `crossBuildViolations` let it through, and the
+  package shipped with host-architecture overlays and sidecars (the silent
+  wrong-package direction the gate exists to prevent). `targetTriple` now
+  reads all five spellings, and the empty `-t=`/`-t`-without-value throw
+  like their long forms.
+- `scripts/tauri/build.js` (probed): `-dc=`/`-db=` with a FOLLOWING token no
+  longer consume it — the CLI strips the `=` and fails on the empty value,
+  never applying the next token (`bundle -dc= x` dies on the empty config
+  value), so the scanners refuse the attached-empty value instead of
+  verifying a config the CLI never loads (`-dc x`/`-dcx`/`-dc=x` unchanged).
+  The `-c=`/`-dc=` comment verdicts now name the real CLI stage (config
+  read, not the "a value is required" arg-parse error), the
+  `CLI_BUNDLE_TYPES` JSDoc states the set is a deliberate platform-gated
+  SUPERSET (probed: `-b dmg`/`-b all` fail arg-parse on Linux; only
+  `updater` applies everywhere; over-matching in the none-conflict scan
+  only refuses argv the CLI rejects anyway), and the `-bnone deb`
+  continuation comment quotes the real probed verdict (value validation
+  "invalid value 'none'" precedes positional detection).
+- `tests/pet_asset_validation_gate.test.mjs` (the PR's own Windows CI red):
+  the FIFO fixture probed mkfifo AVAILABILITY, but Git-for-Windows runners
+  ship an mkfifo whose FIFO is not Node-visible — the creation "succeeded",
+  the gate rightly reported ENOENT, and the leg failed. The fixture now
+  probes EFFECTIVITY (stage a probe FIFO, require `lstat(...).isFIFO()`,
+  skip loudly when it is not one), and `linkOrSkip` returns after the skip
+  instead of throwing (the throw rendered the skip as a diagnostic failure
+  line). The suite also gained an npm script (`test:pet-asset-gate`) so the
+  Windows CI step uses the sibling `npm --prefix` pattern, and the gate's
+  three global catch legs (`cannot read manifest`, `cannot load registry`,
+  `cannot scan pet assets`) now normalize separators like every per-pet
+  message, with the three identical symlink-refusal strings consolidated
+  into one `symlinkRefusal` helper.
+- Pins: the differently-named-symlink alias rows (engage on `bundle`, refuse
+  on `build` — RED against the basename pre-gate), the `-t` extraction rows
+  (space/attached/`=` forms, last-wins across long+short, the missing-value
+  and empty-`-t=` refusals, the loongarch64 mapping row), the hard-coded
+  `TAURI_VALUE_FLAGS` membership pin (the per-member loop iterated the set
+  itself, so deleting `-t`/`--config` passed the whole suite silently —
+  mutation-proven), the `-dc=`/`-db=` attached-empty-with-next-token
+  refusals, and the FIFO effectivity probe.
+- Fingerprints: 3 new APP anchors pin the `-t` attached-short arm, the
+  attached-empty group return, and the shared symlink-refusal helper; the
+  inset-scan anchor is repinned from the shared `const scan = …` declaration
+  (which pre-existed at base and survived a behavior revert) to the unique
+  `exec(scan)` behavior line — 99 anchors total.
+- Recorded follow-ups added, not fixed here: a per-file sha256 in the
+  staging manifest would close the content-swap window the name-set
+  verification cannot see (fold into the recorded `stageId` cross-check);
+  strict-parse the report's `user_start` timestamp like the three startup
+  stamps (a corrupt `true` currently fabricates a plausible sample; closed
+  in the round-8 wave below); hard-code the unbounded number flags' range
+  tails in the `parseArgs` message anchors (substring anchors currently
+  admit a finite-max mutant; closed in the round-8 wave below).
+
+## Round-7 review wave (2026-12-11)
+
+A fresh 14-lane review on the tree re-planted onto the parent's round-10 tip
+(`4fca8ae85`) reproduced one P0 and one MAJOR scanner hole plus a set of edge
+classes; every fix below landed with its own pin (mutation-checked where
+noted), and the first bullet supersedes the round-6 verification narrative
+about the Windows CI leg:
+
+- `.github/workflows/pr-check.yml` (P0, record correction): the round-6 CI
+  commits spelled the app directory `pinvu3-app` (missing the `o`) on 9
+  lines — the self-heal step, the pet-gate step, the post-runtime
+  diagnostic, and a no-op-looking rewrite of the ACP smoke line. The real
+  directory is `pinvou3-app`, so `git checkout -- pinvu3-app` exited 1 on
+  every run (a pathspec error even on a pristine tree), the pet-gate and
+  ACP steps pointed at a nonexistent directory, and every `Test-Path`
+  diagnostic was born typo'd and printed False on every run. The
+  "intermittent Windows npm ENOENT" that started the round-6
+  vanishing-files investigation was this typo: the first misspelled commit
+  landed one commit before the run its successor cites, and the sibling
+  invocations that "read it fine" were the correctly spelled ones. The
+  host-side deleter and runner-image theories, the pre/post bisect, and
+  the "#940 owes the fix" hand-off are invalidated by this — the claimed
+  "pre-runtime diagnostic reports both paths True" cannot have come from
+  any run of these commits. The self-heal and diagnostic steps are removed
+  (their premise is gone), the ACP smoke line is restored, and the pet
+  gate runs through the sibling `npm --prefix` pattern (which also makes
+  the round-5 bullet above true). #940 owes no fix for this.
+- `scripts/tauri/build.js` (MAJOR, probed on the pinned CLI):
+  `targetTriple` missed the combined-short group spellings (`-dt X`,
+  `-dtX`, `-dt=X`) — round 6 closed the bare short forms and stopped
+  there, while `configSpecs`/`windowsBundleTargets`/`extractBundlesNone`
+  all carry the group expansion. A `-dt <triple>` cross build returned
+  null and shipped host-architecture overlays and sidecars with a
+  cross-arch main binary — the same wrong-package direction. The group arm
+  now reads all three forms (an attached-empty `-dt=` refuses like `-t=`
+  and never consumes the next token), with last-wins, loongarch64 and
+  `-bt` suppression rows. Mutation-checked: the new rows are RED against
+  the round-6 shape.
+- `scripts/tauri/build.js`: all four argv scanners (`tauriCommandIndex`,
+  `configSpecs`, `windowsBundleTargets`, `targetTriple`) stop at a bare
+  `--` and `extractBundlesNone` switches to pass-through there (it builds
+  the argv the CLI receives). Post-`--` tokens are positionals upstream,
+  so `bundle -- --config <staging> --bundles nsis` used to engage the gate
+  on a merged config that carries no staging overrides — installers
+  without the runtime. Refusing to see post-`--` flags is the safe
+  direction on every door; this closes the bare-`--` follow-up recorded
+  under round-4. Mutation-checked.
+- `scripts/tauri/build.js`: `windowsBundleTargets` no longer refuses a
+  dangling `--bundles`/`-b` at end-of-argv — `[<BUNDLES>...]` is a
+  multi-value option upstream and a zero-value request proceeds with the
+  default targets (probed); an explicit empty-string token stays refused.
+  The old refusal pins are inverted to pin the CLI-accurate verdict.
+- `scripts/tauri/build.js`: dev detection is value-aware —
+  `args.includes("dev")` (any flag VALUE spelled `dev`) became a
+  `tauriSubcommand` scan that skips value-taking-flag values, skips flag
+  tokens and stops at `--`; `tauriPhase` reads the same scan, so
+  `tauri -v dev` no longer logs `phase=command`.
+- `scripts/validate-pet-assets.mjs`: the release placeholder loop also
+  guards null (non-object) array elements (a `[null]` manifest still
+  crashed with the bare TypeError the round-5 comment claims was fixed);
+  the WebP chunk walk stays inside the DECLARED RIFF container (a
+  VP8X-only declared region followed by a trailing fake VP8L used to
+  return the fake chunk's dimensions — a header-valid junk file could pass
+  the cover leg outright; the fixtures' `vp8xWebp` builder was itself
+  under-declaring by the 4-byte WEBP marker, which the old walk masked);
+  the unregistered-atlas scan flags non-regular entries (a stray FIFO
+  named `*.webp` was silently invisible while the slot legs refuse the
+  same entry type); the manifest and registry reads refuse symlinks
+  through the shared helper; and a registry without a `PET_LOADERS`
+  export reports a formatted refusal instead of a bare TypeError.
+- `scripts/audit-compat.mjs`: `completesAtKeyword` accepts the anonymous
+  statement `@layer;` (valid CSS per css-cascade-5; the base scan flagged
+  it) — a directly-attached `;` is a token boundary while identifier
+  characters still extend the keyword. The walk's rationale comment
+  records the two conservative malformed-input divergences (a bare `{}`
+  component block in a plain declaration value re-opening rule-list
+  position; mismatched closers popping arbitrary frames) alongside the
+  documented false-negative direction — both fire in the base scan too,
+  so neither is a regression.
+- Pins: the runTauri exit-code propagation is pinned by value (both fake
+  children emitted `exit(0, null)`, so a constant-0 mutant passed the
+  whole suite silently while `main()` writes exactly that resolved value
+  to `process.exitCode`); the remaining three `linkOrSkip` call sites now
+  return after the skip (an unprivileged host used to render
+  `not ok … # SKIP` with a green exit, masking real regressions in those
+  legs; round-8 census correction: the suite has SEVEN `linkOrSkip` call
+  sites in total — one fixed in round 6, these three in round 7, and the
+  other three already returned); the pet suite gains a skip-tally guard
+  (round-8 bound correction: nine legitimately skippable sites — seven
+  symlink `linkOrSkip` legs plus two mkfifo probes; growth past that is
+  red, not green-but-hollow); the
+  cross-build host-state `t.skip` returns instead of running on; the
+  conditional runtime/7zip block and the staged-symlink mutation skip
+  loudly (the latter via a privilege probe) instead of silently not
+  running or false-failing on unprivileged hosts; a win32-gated probe
+  pins `fs.realpathSync.native`'s Win32 normalization classes (8.3 short
+  name, trailing dot, `::$DATA`) that the realpath identity closure stands
+  on; the windows-runtime step anchor is `$`-anchored
+  (`test:windows-runtime-manifest` shared the prefix); the
+  nested-compound guard pins the `@layer` violation kind; and the vacuous
+  `engineTurnStarted` sample assertion (a field production never emits)
+  is dropped.
+- Corrections in place: the round-1 ternary wording now names the hoisted
+  form it actually pins; the round-4 `TAURI_VALUE_FLAGS` pin bullet notes
+  the round-6 hard-coded replacement superseded the iterating loop; the
+  round-1 pointer to the suppression-lookup disclosure now names the
+  round-5 ride-along bullet; the `knip.json` `ignoreBinaries: ["mkfifo"]`
+  ride-along (the pet fixture spawns mkfifo, and knip parses entry sources
+  for spawned binaries) is itemized here for the first time; and the
+  round-5 anchor batch is now counted (8 needles — 74 base + 14 + 8 + 3 =
+  99 before this wave).
+- Fingerprints: 14 new APP anchors pin the `--` stops, the bundles value
+  run, the attached-short none absorption and config spellings, the target
+  group arm, the dev scan, the WebP declared-container clamp, the
+  non-regular scan leg, the manifest lstat, the loader-map guard, the
+  `[null]` guard, the anonymous-`@layer` acceptance and the inverted cell;
+  the walk anchor is repinned from the shared `nextIdentAtDeclStart`
+  variable (13 matches — a partial revert of one registered walk behavior
+  kept it green) to the unique declaration-classification decision line,
+  and the space-form group-conflict anchor is repinned to its call site
+  (the bare call name matched its own dead declaration) — 113 anchors on
+  this wave's tree; the APP layer counts 115 with the parent's
+  relaxed-schema pair (round-11 of #940, advanced through this rebase).
+- Recorded follow-ups added, not fixed here:
+  `assertValidatedNsisStaging` validates manifest/config self-consistency
+  only, never against the base config — a crafted pair that consistently
+  lies about a nulled source key passes verification and silently drops
+  that resource from the merge (a distinct vector from the recorded
+  per-file sha256; same local-tamper trust family, fold together).
+
+## Round-8 review wave (2026-12-12)
+
+A fresh 18-lane review on the tree planted at the parent's round-11 tip
+(`f843385189`). All fixes below were probed against the pinned CLI 2.12.6
+or live fixtures before landing; the new pins are RED against the pre-fix
+code (mutation-checked) and PASS on the fixed tree.
+
+- `scripts/tauri/build.js` (P2, probed end to end): a second `--config`
+  spec merging AFTER the staging config neutralized the gate — an inline
+  JSON `{"bundle":{"windows":{"nsis":{"installerHooks":null}}}}` (schema-
+  valid after the merge) passed next to the staging config engaged the
+  skip path while the last-wins merge deleted the hooks key: makensis ran
+  hookless, the staged resources were never embedded, exit 0. The refusal
+  is position-aware by design: the wrapper's own platform config merges
+  BEFORE the caller's staging config on the real `bundle:nsis` flow, and a
+  spec merging before cannot neutralize (every staging key wins the
+  last-wins merge), so only non-matching specs after the LAST staging
+  match are refused; duplicate spellings of the staging config itself are
+  idempotent and stay allowed.
+- `scripts/tauri/build.js` (P2, probed): `TAURI_VALUE_FLAGS` mirrored only
+  `tauri build --help` — the dev-only value flags
+  (`--additional-watch-folders`, `--port`) were missing, so a dev folder
+  named `build` flipped a dev run into the build branch (probed: `dev
+  --additional-watch-folders build` passes CLI arg-parse and the wrapper
+  read `build` as the subcommand; a staging config carried the same way
+  engaged the skip path on a dev run). The set now covers all three
+  subcommand helps, and a new differential test
+  (`tests/tauri_cli_flag_differential.test.js`) pins both classification
+  tables against the installed CLI's own `--help` output at CI time.
+- `scripts/tauri/build.js` (probed on the pinned CLI): the group space
+  form is the same multi-value option upstream (`build -db nsis msi` dies
+  on 'msi' as the SECOND bundles value), but the scanner read only the
+  first value — the round-2 space-form hole reborn in group form, walking
+  the exactly-nsis gate on an nsis+msi request on Windows. The group form
+  now consumes the run like the bare flag, a valueless group (dangling
+  `-db`, `-db -c x`) resolves the default targets like the bare dangling
+  flag, and `-d=c` (`=` behind boolean shorts, CLI-rejected) passes
+  through unclassified. An empty token anywhere in a multi-value run is
+  refused, not only in the immediate-next position.
+- `scripts/tauri/build.js` (probed): `-`-leading tokens can never be flag
+  values upstream (`build --target -d` → "a value is required"), so the
+  config and target scanners refuse them instead of classifying a
+  flag-looking token as a value; a repeated `--target` is refused — the
+  pinned CLI is single-valued there ("cannot be used multiple times",
+  unlike cargo's own `--target`) and the old last-wins extraction silently
+  rewrote that verdict. Subcommand scans skip a combined-short group's
+  space-form value (`tauriSubcommand(["-dc","dev","build"])` returned
+  "dev"; upstream applies "dev" as the config value).
+- `scripts/tauri/build.js`: hard links are path-invisible to realpath, so
+  a hard link to the canonical staging config rode the legacy path while
+  the CLI opened the same inode — the silent runtime-less direction. The
+  identity pass gained an inode comparison (nonzero inodes, equal device
+  ids) beside the realpath pass, and the staged-tree walk refuses
+  non-regular entries (a name-consistent FIFO used to pass and would have
+  wedged makensis `File /a /r` forever). The copy-case and realpath-cost
+  JSDoc claims that the round-8 audit falsified are rewritten.
+- `scripts/engine-startup-report.mjs`: `user_start` is strict-parsed like
+  the three engine stamps (a corrupt `true` used to fabricate a 1 ms
+  sample through Number-coercion).
+- `tests/pet_asset_validation_gate.test.mjs` (round-8 audit): the
+  skip-tally guard allowed five skips while its own comment counted seven
+  symlink legs — the real census is nine skippable sites (seven symlink
+  `linkOrSkip` legs + two mkfifo probes), and the bound now matches it
+  (the old bound false-red a symlink-unprivileged runner).
+- `tests/compat_audit.test.mjs`: the inset wall-clock fixture resized
+  32k → 100k violations — the reverted scan measured only ~3.4x over the
+  1000 ms bound at 32k on the round-8 host; at 100k it fails by >10x while
+  the pass side stays in the tens of milliseconds.
+- `scripts/audit-compat.mjs` (comment-only): the residual-divergence note
+  now enumerates the round-8 malformed-only false-positive shapes (a
+  `--x:{…}` block inside an at-rule grouping frame or at the stylesheet
+  top level; an escape-led `\--x:{…}` custom property) — all
+  conservative-direction and unreachable from lightningcss output.
+  Round-9 recording adds two clause-side residuals here in the register
+  (doc-only recording — the script's residual-divergence comment is not
+  edited), both not previously listed: the pre-existing clause regex cannot see `)layer(`
+  when the token before the clause is a media query's closing paren rather
+  than the URL (`@import url(a) screen and (min-width:1px)layer(nav);`
+  scans clean — the URL peel leaves the media query's own parentheses in
+  the remainder, and the regex requires whitespace or line start before
+  `layer`), unreachable from the audited producer because lightningcss at
+  the safari14 floor rejects media-query layered imports outright; and the
+  malformed-only boundary `x{}@layer(...)` — the token-boundary legs
+  (`{`, and the round-7 `;`) do not extend to a directly-attached `(`, the
+  shape is invalid CSS grammar (the layer function exists only as an
+  `@import` clause form), and the direction is the usual conservative
+  false negative.
+- Pins: the group space-run refusal (RED against the first-value scanner),
+  the valueless-group default-target rows, mid-run empty refusals, the
+  `-`-leading value refusals (config long/short/group, target long/short/
+  group), the `-d=c` no-spec row, the repeated-`--target` refusal matrix
+  (inverting the false last-wins rows), the dev-flag subcommand rows, the
+  group-value subcommand rows, the multi-config refusal (after-position,
+  both inline-JSON and file shapes) with the before-position boundary row
+  and the duplicate-staging allowed row, the hard-link engagement rows,
+  the FIFO and symlink walk-refusal message pins (effectivity-probed), the
+  full-tail parseArgs anchors plus the no-upper-bound row, the corrupt
+  `user_start` legacy-row fixture, and the enlarged inset wall-clock
+  fixture. The comment-accuracy sweep corrected the copy-case justification
+  ("the CLI opens the copy"), the hard-link rationale, the "Complete set"
+  flag comment, the mid-run empty-token comment, and the realpath-cost
+  arithmetic, and restored the module.exports order the round-6 commits
+  had re-sorted (behavior-neutral noise).
+
+### CLI bump re-validation runbook
+
+The pins prove wrapper/CLI parity only at authoring time. When
+`@tauri-apps/cli` moves (the dependency is pinned `^2.12.6`, so bumps
+arrive via routine lockfile refresh), re-validate in this order:
+
+1. `node --test tests/tauri_cli_flag_differential.test.js` — the
+   differential pin parses the new CLI's own help output and fails on any
+   value-flag drift; update `TAURI_VALUE_FLAGS`/`SHORT_VALUE_CHARS` and
+   the membership pin together with it.
+2. Re-probe the spelling matrices against the new CLI and update the rows
+   (config × long/short/attached/`=`/group; bundle × same + none-family +
+   multi-value run; target × same + repeats; dangling values; bare `--`).
+   A grammar change makes rows silently wrong, not red — this step has no
+   automated net.
+3. Re-check the verdict-stage comments quoting CLI error strings (config
+   read vs arg-parse stage, `invalid value` wordings) — they drift with
+   the CLI's internal failure ordering.
+4. Re-probe the door/merge semantics the gate leans on: config merge
+   order (last wins), inline JSON acceptance, optional-multi `-b`/`-f`
+   shapes, post-`--` positional rules.
+5. `./scripts/fork-guard.sh --fast` pins build.js text, not the CLI — no
+   CLI-coupled churn there, but run it after any build.js edit.
+
+Recorded follow-ups added in this wave, not fixed here: extend the
+content-based classification idea (checking the merged effective config
+via `composeEffectiveConfig` instead of mirroring argv) from an
+extraction follow-up to the target design — it would make the gate
+spelling-agnostic by construction and delete the mirror's load-bearing
+role; fold the register's sha256/`stageId`/consistently-lying-pair trust
+family into it. The Windows identity classes (drive-letter case, `\\?\`
+prefix forms) are handled at the code level — drive-letter case folds
+through `samePath`'s win32 case-folding and the `\\?\` prefix forms
+collapse in the realpath equality leg — but unlike the
+8.3/trailing-dot/`::$DATA` classes they carry no dedicated win32-gated
+probe, so they remain probe-level residuals only. Recorded residual, kept
+intentionally: `usesValidatedNsisStaging` munges backslashes to forward
+slashes before `path.resolve` on every platform, and on POSIX a literal
+backslash is a legal filename character, so a locally crafted
+backslash-named config could engage the gate on a different file than the
+CLI opens. The munge stays: win32 is the deployment target where it is
+correct, the shape requires deliberately crafted local filenames, and it
+sits inside the gate's documented local-tamper model (the same trust family
+as the recorded verification TOCTOU window and the sha256/`stageId`
+follow-ups).
+
+## Round-9 review wave (2026-12-12)
+
+A brand-new from-scratch review (20 independent lanes) confirmed the
+round-8 tree sound (no P0, no functional P1) and this wave lands the
+findings worth fixing. Production behavior changes, each with its
+behavior tests landed in the same PR:
+
+- `scripts/tauri/build.js` — the dev positional boundary (round-9 P2,
+  probed on the pinned CLI 2.12.6): clap's `dev` streams every token
+  after its first bare positional to the runner (`tauri dev build -c x`
+  runs dev with `-c` streamed, unvalidated), so a bare `build`/`bundle`
+  spelled after `dev` is a runner argument, never the subcommand. The
+  command index now reads the subcommand slot only
+  (`tauriSubcommandIndex`), the value scanners bound their loops at
+  dev's runner region (`tauriDevArgsStart` + `tauriScanLimit`, with the
+  bundles/features inline-value family `bundlesFeaturesInlineValues`
+  consuming the greedy multi-value runs), dev overlays inject at the
+  subcommand slot inside dev's own flag region, and a `dev` spelled
+  after `--` injects nothing. This closes the false-red staging-gate
+  refusals on legal dev argv (`dev --no-watch build -c <staging config>`
+  refused while upstream ran plain dev), the build-preparation misfire
+  behind `npm run dev -- build`, and the runner-arg overlay splice. The
+  door contract is unchanged: a staging config in dev's own flag region
+  still refuses, now naming the real subcommand. Also: the
+  none-continuation conflict scan splits comma segments and counts a
+  repeated `none` (`--bundles none deb,rpm`, `--bundles none none` —
+  previously the wrapper absorbed only `none` and lost the upstream
+  arg-parse error that names `--bundles`), and three comment-accuracy
+  corrections (the lone `-` config value fails at the config read, not
+  arg-parse; the Linux `-b` arg-parse set includes `nsis`; the `-dt=`
+  empty-value failure stage recorded as probed).
+- `scripts/engine-startup-report.mjs` — the strict-number migration now
+  covers `total_ms` and the stage values (a corrupted sidecar can no
+  longer fabricate a 1 ms acquisition sample from `true` or merge a
+  garbage stage as 0; a corrupt stage omits its key so the stage's own
+  distribution count shrinks — fail-visible, like the legacy pairs), and
+  the CLI entry guards `argv[1]` like `audit-compat.mjs`.
+- `scripts/validate-pet-assets.mjs` — the unregistered-atlas scan
+  refuses a directory named `*.webp` (it used to recurse through while a
+  same-named FIFO was refused), `webpDimensions` cross-checks an
+  extended-format VP8X canvas against the real image chunk's dimensions
+  (renderers honor the canvas, so a crafted canvas≠payload cover passed
+  the exact-size check; the real assets have canvas == payload, probed),
+  and the symlink refusal prints an absolute separator-normalized path
+  when the target escapes the asset tree (inside-tree shapes unchanged).
+- `scripts/tauri/codex-bridge.js` — the exported `validateNodeRuntime`
+  gives its `spawn` option the sibling's default, so a no-options call
+  no longer crashes on `spawn` being undefined.
+- `.github/workflows/pr-check.yml` — the pet-gate explanatory comment
+  moved above the step it describes (no step or filter line changed).
+- Tests: 18 dev-boundary rows in `tests/tauri_effective_config.test.js`
+  (all RED against the scan-anywhere and unbounded-limit mutants), the
+  manifest-side installer-hooks leg, the mapping-inventory consistency
+  leg, and the upper-case suffix-decoy engagement row (each RED-checked
+  against its own mutant); five comma/repeated continuation rows in
+  `tests/tauri_bundles_none.test.js`; the else-arm, NSIS root-literal,
+  codex-acp anchoring, short-membership and real-skip pins (each
+  RED-checked); corrupt `total_ms`/stage rows; the webp-named-directory
+  and canvas-mismatch fixture rows.
+- `scripts/fork-guard.sh` — the register now floors its own fingerprint
+  count (CI runs the repo's own copy; without a total floor, mass anchor
+  deletion stayed green), malformed entries with an empty pattern fail
+  loudly with their line number instead of `grep -qF ""` matching every
+  file, a missing anchor file reports distinct from a vanished pattern,
+  and five anchors pin the round-9 helpers plus the pet registry
+  function replacer. The "Audit accepts the anonymous layer statement"
+  description was renamed to "reports" (the statement is flagged; the
+  pattern is byte-identical).
+- Docs corrections recorded above in place: the registry replacer
+  production bullet and closed-hazard tense, the two round-6 follow-ups
+  annotated as closed in round 8, the probe-level-only wording for the
+  Windows identity classes, the two audit clause-side residual shapes,
+  and the POSIX backslash-spec recorded residual.
+
+Recorded in this wave, binding as the next stacked change rather than an
+open follow-up: the content-based redesign — wrapper-owned staging
+injection (append the staging config last in `prepareTauriArgs`),
+`assertStagedRuntimeSurvivesMerge` over the composed effective config at
+the existing `composeEffectiveConfig` seam, and a single
+`classifyTauriArgs` pass for the three residual scanners — promoted from
+the extraction follow-up above to the committed direction; the round-9
+boundary model keeps the mirror faithful until it lands, and the
+differential pin keeps it honest at CLI bumps.
+
+## Round-10 review wave (2026-12-12)
+
+A brand-new from-scratch review (24 independent lanes, no prior-round hints)
+ran on the branch re-planted onto the parent's round-12 tip (`f3462230c`).
+Verdict: no P0, no current-code functional P1; scope-clean (all 115 hunks
+disclosed or mechanical support); two reproduced P2 code fixes and a set of
+narrow coverage/hardening gaps. Every fix below was probed before landing
+(the pinned CLI 2.12.6 for the argv semantics, live repro harnesses for the
+crash class), and the new pins are RED against the pre-fix code except where
+noted as mutant-survivability nets.
+
+- `scripts/tauri/build.js` (P2, probed end to end): the dev runner boundary
+  consumed a value RUN after the inline-value spellings too (`--bundles=x`,
+  `--features=x`, the attached shorts `-bx`), but the pinned CLI ends those
+  spellings at their own token — `bundle --bundles=nsis msi` and `bundle
+  -bnsis msi` both die on "unexpected argument 'msi'" while `-db nsis msi`
+  and `--bundles nsis msi` read `msi` as a SECOND value (probed round 10).
+  So `dev --features=x build -c <staging>` — which upstream runs as plain
+  dev with `-c` streamed to the runner — false-red'd the staging door
+  refusal, reintroducing the round-9 false-red class in the `=` spelling
+  family. `bundlesFeaturesInlineValues` now returns a three-way spelling
+  class (0 = bare flag with a following run, 1 = inline value that ENDS
+  there, 2 = group-space form whose run continues), the boundary skips the
+  run only for 0/2, and a dangling group takes zero values. The exported
+  `TAURI_SPACE_RUN_FLAGS` table names the run-carrying family for the
+  differential test's new arity pin.
+- `scripts/tauri/build.js` (minor): the six NSIS required-path presence
+  checks use `lstat` — a symlinked required path passed the `stat` probe
+  while the reads below went outside the staging tree (the same discipline
+  the staged-tree walk and the pet gate enforce); the four `--config`
+  missing-value refusals share one `configValueMissingError` builder so the
+  wording cannot drift; the `bundlesNonePlan` conflict-scan block is
+  re-indented (was uniformly over-indented by 2, a round-9 extraction
+  artifact); the `tauriDevArgsStart`/`tauriScanLimit` JSDocs now state the
+  probed truth for `build` (flags are parsed even after bare runner
+  positionals — `build foo -c x` applies the config — so the unbounded scan
+  is verdict-consistent) instead of the old "bundle takes no positionals"
+  claim that was false for `build`.
+- `scripts/validate-pet-assets.mjs` (P2): a manifest element whose `id` is
+  missing or non-string crashed the per-id legs on
+  `path.join(assetRoot, undefined, …)` with a bare TypeError that discarded
+  the accumulated report — the same crash class the non-array and `[null]`
+  guards close; only a checked non-empty string joins the id list now. An
+  id is also constrained to a plain directory name (no path separators or
+  dot segments) and the per-id legs skip such an id, so a crafted
+  `../..` never makes them lstat, read or hash anything outside the asset
+  tree. `checkedImageDimensions` skips the canvas/payload cross-check while
+  the canvas exceeds the payload chunks' 14-bit representable range (a
+  legitimate extended file larger than 16384px necessarily differs by
+  construction).
+- `scripts/engine-startup-report.mjs` (minor): `optionalNumber` rejects
+  negative values (a hand-edited negative `total_ms` biased the verdict
+  toward "no issue" — probed); a sidecar larger than the 32 MiB reader cap
+  the Rust reader applies is read as a capped prefix with a stderr notice
+  (the sidecar is append-only and never rotated); a symlinked session
+  directory announces its skip instead of silently skewing the sample
+  counts.
+- `scripts/fork-guard.sh` (P2): a `bash -n` self-check refuses a corrupted
+  registration array before any layer runs — a quoting error used to abort
+  bash mid-script with exit 0 on the reproduced shape, handing CI a
+  zero-check green. The per-entry guard refuses whitespace-only patterns
+  (a non-empty pattern of spaces matches any line containing a space) and
+  falls back to the description field when locating a malformed entry's
+  line (escaped entries store `\"`-forms the raw-pattern grep cannot find).
+  Ten APP anchors pin the new behavior lines; the fingerprint floor moves
+  354 → 364 (registered HERE as the single source of truth: the floor
+  literal is 364, the policy-test constant is 364, and this paragraph is
+  the registration the round-9 cross-reference assumed). The policy test
+  `scripts/tests/test_fork_guard_floor.py` is itemized here as the
+  consistency-test ride-along it has been since round-9.
+- Test-side (all in this wave): `tests/tauri_bundles_none.test.js`
+  normalizes CRLF at read time (a Windows autocrlf checkout could not match
+  any newline-structured anchor; same fix the cross-build gate file already
+  carries); `tests/tauri_effective_config.test.js` gains the round-10 dev
+  spelling rows (inline `=`/attached rows RED against the pre-fix boundary,
+  bare/group-space controls, the dangling-group row), the multi-spelling
+  interaction row (`bundle -db nsis --bundles msi -c <staging>` must refuse
+  with `resolved targets: nsis, msi` — a net against the group-run
+  off-by-one mutant, green on the correct code by design), the attached-
+  group slot rows (`-dcx build` detection + overlay wiring — same
+  net status), the required-path deletion rows (release executable,
+  installer hooks), the corrupt-JSON rows, the never-varied
+  `overrides.source` row, and the symlinked-required-path row (RED against
+  the `stat` probe); `tests/pet_asset_validation_gate.test.mjs` gains the
+  missing/non-string id rows (RED against the crash), the traversal-id row,
+  the upper-case `STRAY.WEBP` directory row, a real `VP8L` decode leg
+  (lossless cover at spec passing + canvas mismatch via the lossless
+  payload — the branch previously had no fixture reaching it) and the
+  under-declared RIFF row; `tests/engine_startup_report.test.mjs` gains
+  the negative-value rows (RED against the finite-only policy) and the
+  `rebuilt`-kind row; `tests/tauri_cli_flag_differential.test.js` pins the
+  optional-multi ARITY class (help-derived `[<X>...]` set must equal
+  `TAURI_SPACE_RUN_FLAGS`, both directions — a bump re-arming a
+  single-value flag as a run expires loudly) and the ROOT help (no value
+  flags may exist there; the slot model assumes it), and its header now
+  states exactly which grammar classes the automated net cannot see
+  (required→optional reshapes, group-consumption grammar — the CLI-bump
+  runbook owns them); `tests/windows_rust_toolchain_contract.test.js`
+  asserts both ordering anchors exist before comparing them (a deleted
+  antecedent made `-1 < N` pass vacuously); the vcredist preflight smoke
+  registers a loud skip off win32; `tests/codex_acp_windows_contract.test.js`
+  exercises the `validateNodeRuntime` no-options default (round-9's
+  `spawn = spawnSync` default had zero coverage).

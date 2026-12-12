@@ -194,9 +194,22 @@ test("the Windows build entry checks the toolchain before building", () => {
     /if \(process\.platform === "win32" && \(hasTauriBuildCommand \|\| isDev\)\) \{\s*await ensureWindowsRustToolchain\(\);/u,
     "dev compiles with cargo too, so the toolchain check must cover dev, not only build/bundle",
   );
+  // Official's runtime staging widens through the NSIS-staging validator:
+  // the detector call is hoisted above the build/dev gate (the door refusal
+  // runs on every subcommand), and the `windowsRuntime` ternary reads its
+  // single result (`? (validatedNsisStaging ? describeWindowsRuntime()
+  // : stageWindowsRuntime())`), so the ordering anchor points at the
+  // hoisted detector call instead of the ternary expression.
+  // Both anchors must EXIST before they can be ordered: a deleted/renamed
+  // antecedent would make indexOf return -1 and `-1 < N` pass vacuously
+  // (the same hazard nsis_resource_staging_contract.test.js documents), so
+  // each leg carries its own presence assertion.
+  const toolchainAt = buildScript.indexOf("await ensureWindowsRustToolchain();");
+  const stagingAt = buildScript.indexOf("const validatedNsisStaging = usesValidatedNsisStaging(args);");
+  assert.ok(toolchainAt !== -1, "the hoisted toolchain call anchor must exist in build.js");
+  assert.ok(stagingAt !== -1, "the validated-staging const anchor must exist in build.js");
   assert.ok(
-    buildScript.indexOf("await ensureWindowsRustToolchain();") <
-      buildScript.indexOf("? stageWindowsRuntime()"),
+    toolchainAt < stagingAt,
     "the toolchain must be ready before the runtime is staged and Tauri starts",
   );
 });
@@ -827,7 +840,20 @@ test("the shell selector compiles the wrapper atomically and the ignore covers i
 test("the npm/Tauri entry injects the wrapper into the Tauri child environment", () => {
   assert.match(
     buildScript,
-    /prepareWindowsRustcStackWrapper\(\{ environment: tauriEnvironment \}\);\s*process\.exitCode = await runTauri\(preparedArgs, \{ environment: tauriEnvironment \}\);/u,
+    /prepareWindowsRustcStackWrapper\(\{ environment: tauriEnvironment \}\);\s*return runTauri\(preparedArgs, \{ environment: tauriEnvironment \}\);/u,
     "dev and build must both go through the Windows compiler stack wrapper",
+  );
+});
+
+test("the entry shim propagates main()'s exit code and failure exit status", () => {
+  // `main` returns the Tauri exit code and the shim assigns it to
+  // process.exitCode; a shim that drops the resolved value
+  // (`.then(() => {})`) would exit 0 on a failed build while every
+  // assertion in every suite stays green — the propagation is the
+  // load-bearing half of the `return runTauri(...)` refactor above.
+  assert.match(
+    buildScript,
+    /main\(\)\.then\(\(exitCode\) => \{\s*process\.exitCode = exitCode;[\s\S]*?\}\)\.catch\(\(error\) => \{\s*console\.error\(`\[build\] \$\{error\.message\}`\);\s*process\.exitCode = 1;\s*\}\);/u,
+    "the require.main shim must assign main()'s resolved exit code and fail closed on rejection",
   );
 });

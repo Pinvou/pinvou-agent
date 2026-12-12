@@ -581,6 +581,13 @@ jobs:
               - 'pinvou3-app/scripts/tauri/codex-bridge.js'
               - 'pinvou3-app/scripts/tauri/effective-config.js'
               - 'pinvou3-app/scripts/tauri/windows-runtime.js'
+              # The pet-asset gate suite runs on this Windows leg: the legs
+              # it cannot observe on the Linux frontend-test lane are the
+              # `\\`→`/` message normalization (Linux never emits backslashes)
+              # and the unprivileged-symlink skip path — the symlink and
+              # case-insensitivity fixtures themselves run and pass on Linux.
+              - 'pinvou3-app/scripts/validate-pet-assets.mjs'
+              - 'pinvou3-app/tests/pet_asset_validation_gate.test.mjs'
               - 'pinvou3-app/src-tauri/config/platforms/windows/runtime/**'
               # The windows platform conf is a direct assertion target of the
               # NSIS staging contract test (installer languages, nsis wiring).
@@ -3114,6 +3121,16 @@ jobs:
 
       - name: 安装构建依赖
         run: npm --prefix pinvou3-app ci --prefer-offline --no-audit
+
+      # The pet gate is hermetic (Node built-ins only, staged temp roots).
+      # Its `\\`→`/` message-normalization legs are only observable under
+      # Windows filesystem semantics (Linux never emits backslashes in the
+      # raw Node error paths); its symlink fixtures skip themselves on a
+      # runner without symlink privilege instead of failing, and the FIFO
+      # fixture probes mkfifo EFFECTIVITY (Git-for-Windows ships an mkfifo
+      # whose FIFO is not Node-visible) instead of mere availability.
+      - name: Pet asset validation gate suite
+        run: npm --prefix pinvou3-app run test:pet-asset-gate
 
       # One npm invocation per step: a multi-command pwsh run block only
       # reports the last command's exit code, so a harness that dies before
