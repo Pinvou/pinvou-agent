@@ -435,6 +435,15 @@ pub(crate) async fn chat_with_reservation(
 /// are both correct (see `steer_chat`'s failure-modes note).
 const STEER_CHAT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
+/// Machine-readable prefix of the `steer_chat` timeout rejection. The frontend
+/// classifies on it (`platform/tauri/bridge/chat.js` `classifySteerFailure`):
+/// this verdict is PROVEN non-delivery — the timeout cancels the future at the
+/// foundation's `reserve_owned()` await, before any permit or registration
+/// exists — so the chip may degrade to a queued entry and auto-resend, unlike
+/// the frontend's own transport timeout whose delivery state is unproven.
+/// Keep the prefix and the classifier in step.
+const STEER_NOT_ENQUEUED: &str = "steer_chat_not_enqueued:";
+
 /// Mid-turn inject: while the current turn is still running, deliver a
 /// user message to the next step boundary. The foundation's
 /// `EngineHandle::steer` appends to session.messages automatically after
@@ -499,9 +508,11 @@ pub async fn steer_chat(
         .map_err(|_| {
             // Same outcome style as the foundation's own bounded failure
             // ("steer target changed while waiting for channel capacity"):
-            // an Err the frontend maps to its failure-recovery path.
-            log::warn!("[pinvou3][chat] steer_chat timed out after 20s waiting for engine channel capacity sid={sid}");
-            "steer_chat timed out waiting for engine channel capacity; nothing was enqueued".to_string()
+            // an Err the frontend maps to its failure-recovery path, prefixed
+            // with the machine token it classifies on.
+            let secs = STEER_CHAT_TIMEOUT.as_secs();
+            log::warn!("[pinvou3][chat] steer_chat timed out after {secs}s waiting for engine channel capacity sid={sid}");
+            format!("{STEER_NOT_ENQUEUED} timed out after {secs}s waiting for engine channel capacity; nothing was enqueued")
         })?
         .map_err(|e| format!("steer_chat: {e:#}"))
 }
