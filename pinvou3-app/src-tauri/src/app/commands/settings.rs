@@ -208,13 +208,18 @@ pub(super) fn apply_model_credential(
                     // must DELETE the newly written entry, or the reported
                     // failure still leaves the resolved credential working
                     // (including the prior-empty-configuration case).
+                    // `written` is what THIS save stored, so the
+                    // commit-failure restore can tell its own write from a
+                    // peer process's committed secret (review follow-up).
                     credential_restore = Some(match previous {
                         Some(previous) => CredentialRestore::Previous {
                             reference: reference.clone(),
                             previous,
+                            written: key.clone(),
                         },
                         None => CredentialRestore::Absent {
                             reference: reference.clone(),
+                            written: key.clone(),
                         },
                     });
                     model.mark_configured(reference);
@@ -244,13 +249,21 @@ pub(super) enum CredentialRestore {
     Previous {
         reference: CredentialReference,
         previous: String,
+        /// The value this save wrote under `reference`; the restore only
+        /// undoes OUR write.
+        written: String,
     },
     /// Round-36 review (zhuowp P2 / J P2): the reference was verified
     /// ABSENT before the save wrote it — a failed commit must DELETE the
     /// newly written entry, or the reported failure still leaves the
     /// resolved credential working (the prior absence, including the
     /// empty-prior-configuration case, is preserved by the rollback).
-    Absent { reference: CredentialReference },
+    Absent {
+        reference: CredentialReference,
+        /// The value this save wrote under `reference`; the restore only
+        /// undoes OUR write.
+        written: String,
+    },
 }
 
 /// 探测用凭据解析的模型选择规则:指定了 id 却查不到(如前端即时生成、
@@ -629,6 +642,27 @@ pub async fn save_model(
     Ok(())
 }
 
+/// Whether a concurrent writer committed a different secret for
+/// `reference` after this transaction wrote `written` — in which case the
+/// commit-failure restore must leave the reference alone.
+///
+/// The comparison reads the BACKEND (`get_authoritative`), never the plain
+/// `get`: this process's VALUE_CACHE was populated by this very
+/// transaction's `set`, so a cached read always answers `written` and the
+/// guard could never fire in production — the restore would then silently
+/// clobber a peer process's committed secret. A read error propagates, so
+/// an unverifiable reference is never overwritten.
+fn peer_moved_our_reference(
+    store: &dyn CredentialStore,
+    reference: &CredentialReference,
+    written: &str,
+) -> Result<bool, String> {
+    let current = store
+        .get_authoritative(reference)
+        .map_err(|e| e.user_message())?;
+    Ok(current.as_deref() != Some(written))
+}
+
 /// Testable core of [`save_model`]: the engine-pool notification stays with
 /// the command, mirroring [`delete_model_inner`].
 pub(super) fn save_model_inner(
@@ -739,14 +773,20 @@ pub(super) fn save_model_inner(
                         model.vision_model_id = None;
                     }
                     (hit.clone(), None)
-                } else if model.api_key.trim().is_empty() {
-                    resolved.borrow_mut().clone_from(&hit);
-                    return Ok(());
                 } else {
+                    // Review (follow-up): BOTH shapes of an Add onto an
+                    // occupied identity are refusals, surfaced through the
+                    // same sanitize_command_error path. A keyless Add used
+                    // to report the retained id and return Ok(()) while
+                    // persisting NOTHING: save_model returns (), so the UI
+                    // closed with success and the whole form payload (name,
+                    // limits, vision model, ...) was silently discarded. A
+                    // success-shaped no-op is not an option — the user must
+                    // be told a record already owns that identity.
                     return Err(sanitize_command_error(
                         "save_model",
                         format!(
-                            "a model with the same name and endpoint already exists (id {hit}); edit that record to replace its credential"
+                            "a model with the same name and endpoint already exists (id {hit}); edit that record to change its configuration or replace its credential"
                         ),
                     ));
                 }
@@ -817,14 +857,24 @@ pub(super) fn save_model_inner(
         || {
             match credential_restore.borrow_mut().take() {
                 None => Ok(()),
-                Some(CredentialRestore::Previous { reference, previous }) => {
+                Some(CredentialRestore::Previous {
+                    reference,
+                    previous,
+                    written,
+                }) => {
+                    if peer_moved_our_reference(store, &reference, &written)? {
+                        return Ok(());
+                    }
                     store.set(&reference, &previous).map_err(|e| e.user_message())
                 }
-                Some(CredentialRestore::Absent { reference }) => {
+                Some(CredentialRestore::Absent { reference, written }) => {
                     // Round-36 review (zhuowp P2 / J P2): the prior absence
                     // was VERIFIED before the save wrote the new entry — a
                     // failed commit must delete it, or the reported failure
                     // still leaves the resolved credential working.
+                    if peer_moved_our_reference(store, &reference, &written)? {
+                        return Ok(());
+                    }
                     store.delete(&reference).map_err(|e| e.user_message())
                 }
             }
