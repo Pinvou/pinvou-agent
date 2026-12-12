@@ -12016,6 +12016,9 @@ mod tests {
                 has_secret: false,
                 credential_action: None,
                 first_run_synthesized: true,
+                preserve_context_window_tokens: false,
+                context_window_edit_requested: false,
+                reasoning_effort_only: false,
             });
             prefs.advanced.active_model_id = Some("default".to_owned());
             Ok(())

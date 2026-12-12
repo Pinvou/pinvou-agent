@@ -1,22 +1,22 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { createPortal } from 'react-dom';
-import { BookOpen, Check, ChevronLeft, Download, Globe, Package, Server, Settings, Trash2, Upload, XIcon, Zap } from '../../components/icons.jsx';
-import { IosSearchField } from '../../components/IosControls.jsx';
-import { EmptyState } from '../../components/EmptyState.jsx';
-import { Spinner } from '../../components/Spinner.jsx';
 import { ConfirmDialog } from '../../components/ConfirmDialog.jsx';
-import { resolveOAuthInstallOutcome } from './oauth-marketplace-logic.js';
-import { notifyComposerToolsChanged } from './tool-events.js';
-import { localizeTool, mergeConfigFields, TsActionBtn, BuiltinPluginCard, tsCategories, tsSkillIconByName, tsSkillsData, tsToolsData, tsToolWelcomeData, TOOL_TYPE_GROUPS, getToolTypeGroup, TOOL_BUSINESS_GROUPS, getToolBusinessGroup } from './tool-common.jsx';
-import { isBuiltinPlugin } from './builtin-plugin-logic.js';
-import { uninstallErrorCopy } from './uninstall-logic.js';
-import { MAX_SKILL_ZIP_BYTES, pickSkillDrop, fileToBase64 } from './skill-import-logic.js';
+import { EmptyState } from '../../components/EmptyState.jsx';
+import { IosSearchField } from '../../components/IosControls.jsx';
+import { BookOpen, Check, ChevronLeft, Download, Globe, Package, Server, Settings, Trash2, Upload, XIcon, Zap } from '../../components/icons.jsx';
+import { Spinner } from '../../components/Spinner.jsx';
 import { invokeTauri, isTauriAvailable, tauriEvents } from '../../platform/tauri/client.js';
-import { can } from '../../shared/platform.js';
-import { applyConnectorFailure, CONNECT_CONSENT_SYNC_FAILURE_MARKER, CONNECT_GRANT_COMMIT_FAILURE_MARKER, CONSENT_SYNC_FAILURE_MARKER, connectorErrorCopy, connectorFailure, connectorUiStep, releaseBusy } from './connector-ui-state.js';
+import { companionPackageMap } from '../../shared/companion-packages.js';
 import { isImeComposing } from '../../shared/ime-guard.mjs';
 import { pathBasename } from '../../shared/path-utils.js';
-import { companionPackageMap } from '../../shared/companion-packages.js';
+import { can } from '../../shared/platform.js';
+import { isBuiltinPlugin } from './builtin-plugin-logic.js';
+import { applyConnectorFailure, CONNECT_CONSENT_SYNC_FAILURE_MARKER, CONNECT_GRANT_COMMIT_FAILURE_MARKER, CONSENT_SYNC_FAILURE_MARKER, connectorErrorCopy, connectorFailure, connectorUiStep, releaseBusy } from './connector-ui-state.js';
+import { resolveOAuthInstallOutcome } from './oauth-marketplace-logic.js';
+import { fileToBase64, MAX_SKILL_ZIP_BYTES, pickSkillDrop } from './skill-import-logic.js';
+import { BuiltinPluginCard, getToolBusinessGroup, getToolTypeGroup, localizeTool, mergeConfigFields, TOOL_BUSINESS_GROUPS, TOOL_TYPE_GROUPS, TsActionBtn, tsCategories, tsSkillIconByName, tsSkillsData, tsToolsData, tsToolWelcomeData } from './tool-common.jsx';
+import { notifyComposerToolsChanged } from './tool-events.js';
+import { uninstallErrorCopy } from './uninstall-logic.js';
 
 // 10 分钟:等待的是人完成浏览器 OAuth(2FA、慢邮箱登录、跨设备取码都可能
 // 超过旧值 90s)。后端本地回调等待自身有 300s 上限,到时后端先显式失败;
@@ -160,9 +160,12 @@ const oauthUiTimeoutResult = (serverName) => ({
   server_name: serverName,
 });
 
-// round-12 L19-1 披露：`serverName` 回退在 base 被刻意删除（“never had a
-// producer”），此处随闭源树 parity 位恢复——开源树两字段均无生产者（恒
-// undefined），属于与上游同形的死形状，勿删。
+// round-12 L19-1 披露（round-13 F-83 修正范围）：仅**回退腿**
+// `tool?.serverName` 无生产者——base 曾刻意删除（“never had a producer”），
+// 此处随闭源树 parity 位恢复，属与上游同形的死形状，勿删。`oauthServerName`
+// **有**生产者：tool-common.jsx 的 3 个 tsToolsData 目录项（qcc-company/
+// canva_mcp/yuandian_mcp）设置它且 doInstall 的 oauthMcp 门依赖它，不属
+// 死形状。
 const oauthServerNameForTool = (tool) => tool?.oauthServerName || tool?.serverName || null;
 
 const withUiTimeout = (promise, timeoutMs, fallbackResult) => {

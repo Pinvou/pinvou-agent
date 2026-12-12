@@ -388,7 +388,7 @@ test('every literal-payload bridge invoke resolves to a Rust command with matchi
   // vacuously. Bump these deliberately when the call surface really changes.
   assert.equal(
     commandKeys.size,
-    324,
+    327,
     `literal-payload invoke commands extracted: ${commandKeys.size}`,
   );
 

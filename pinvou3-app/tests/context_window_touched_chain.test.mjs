@@ -20,23 +20,46 @@ const source = readFileSync(
   'utf8',
 );
 
+// round-13 F-61：函数体边界（从声明行到下一个同缩进或更浅的兄弟声明
+// 行），取代 round-12 的 4000 字符定长窗口——定长窗口把相邻函数的标记
+// 调用也圈进来：catalog 用例的窗口同时含有 55 行外 handleModelIdChange
+// 的标记，删除 applyCatalogItem 自己的标记后用例仍然绿（mutation 盲），
+// 该点位在全部测试里没有第二根钉。每个用例还带「窗口内恰好一次标记」
+// 的排他断言——窗口一旦再次圈进第二个标记位点，用例自行报红。
 function siteBody(fnHeader) {
-  const start = source.indexOf(fnHeader);
-  assert.ok(start >= 0, `${fnHeader} must exist`);
-  return source.slice(start, start + 4000);
+  const at = source.indexOf(fnHeader);
+  assert.ok(at >= 0, `${fnHeader} must exist`);
+  const lineStart = source.lastIndexOf('\n', at) + 1;
+  const headerLine = source.slice(lineStart, source.indexOf('\n', at));
+  const headerIndent = headerLine.match(/^\s*/)[0].length;
+  const rest = source.slice(at);
+  const lines = rest.split('\n');
+  for (let index = 1; index < lines.length; index++) {
+    const line = lines[index];
+    const indent = line.match(/^\s*/)[0].length;
+    if (indent <= headerIndent && /^\s*(function |const )/.test(line)) {
+      return lines.slice(0, index).join('\n');
+    }
+  }
+  return rest;
+}
+
+function assertExactlyOneMark(body, label) {
+  const marks = body.split('setContextWindowTouched(true)').length - 1;
+  assert.equal(marks, 1, `${label}: the bounded body must contain exactly its own marking call (got ${marks}) — a second one means the function extent leaked into a sibling`);
 }
 
 test('catalog apply marks the context window touched', () => {
-  assert.match(
-    siteBody('function applyCatalogItem'),
-    /setContextWindowTouched\(true\)/,
-  );
+  const body = siteBody('function applyCatalogItem');
+  assert.match(body, /setContextWindowTouched\(true\)/);
+  assertExactlyOneMark(body, 'applyCatalogItem');
 });
 
 test('manual model-ID entry clears the window and marks it touched', () => {
   const body = siteBody('function handleModelIdChange');
   assert.match(body, /setContextWindowTouched\(true\)/);
   assert.match(body, /setContextWindow\(/, 'the manual entry must reset the window field');
+  assertExactlyOneMark(body, 'handleModelIdChange');
 });
 
 test('endpoint probe fill marks touched only when it actually fills', () => {
@@ -47,13 +70,13 @@ test('endpoint probe fill marks touched only when it actually fills', () => {
     body.includes("setContextWindow(String(probedContext)); setContextWindowTouched(true); filled = true;"),
     'the probe fill arm must mark touched inline with the fill',
   );
+  assertExactlyOneMark(body, 'applyProbedFacts');
 });
 
 test('local manual model route marks the window touched', () => {
-  assert.match(
-    siteBody('function startManualLocalModel'),
-    /setContextWindowTouched\(true\)/,
-  );
+  const body = siteBody('function startManualLocalModel');
+  assert.match(body, /setContextWindowTouched\(true\)/);
+  assertExactlyOneMark(body, 'startManualLocalModel');
 });
 
 test('in-provider chooseModel marks the window touched after both arms merge', () => {
@@ -62,6 +85,7 @@ test('in-provider chooseModel marks the window touched after both arms merge', (
   // The custom and preset arms share one reset+mark tail reached by both:
   // pin the reset (clears the old record's window) followed by the marking.
   assert.match(body, /setContextWindow\(''\);\s*setContextWindowTouched\(true\);/);
+  assertExactlyOneMark(body, 'chooseModel');
 });
 
 test('direct context-window edit marks touched on every keystroke', () => {

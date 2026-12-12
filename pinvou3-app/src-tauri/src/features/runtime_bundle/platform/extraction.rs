@@ -99,7 +99,14 @@ fn bind_work_session_artifact_output(
         _ => return Err(()),
     };
     let script = std::path::Path::new(script);
-    let managed = paths::bundle_mcp_package_dir(package).join("server.py");
+    // round-13 F-26：id 校验运行时化——None = id 不是单分量普通文件名
+    // （外部透传），派生路径不可信：按「非受管脚本」处理（与下方
+    // script != managed 分支同一出口——不追加会话隔离旗标，保持 base 行
+    // 为；release 下同样生效，不再只是 debug_assert）。
+    let managed = match paths::bundle_mcp_package_dir(package) {
+        Some(dir) => dir.join("server.py"),
+        None => return Ok(false),
+    };
     let legacy = paths::bundle_mcp_servers_dir()
         .join(package)
         .join("server.py");

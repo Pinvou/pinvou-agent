@@ -71,7 +71,7 @@ struct ActiveTurnTiming {
     /// 引擎 admission 落盘后才进入会话记录。置位期间(登记→替换落盘),冷加载
     /// 读取方的内容快照仍是旧问题,锚点若照常配对会把旧问答套上新轮次的
     /// running 状态(2026-11-26 review 指控 2)。发送方在替换落盘后清除
-    /// (`clear_anchor_pending_replacement`),读取接口随 live 标记带出,前端
+    /// (`clear_admitted_anchor_pending_replacement`),读取接口随 live 标记带出,前端
     /// 对置位的记录不参与锚点/位置配对。
     anchor_pending_replacement: bool,
     #[cfg(any(feature = "benchmark-hooks", test))]
