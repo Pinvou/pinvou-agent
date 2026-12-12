@@ -146,6 +146,38 @@ function vp8Webp(width, height, { startCode = true } = {}) {
   return Buffer.concat([header, chunk, payload]);
 }
 
+// Minimal RIFF/WEBP container with a lossless `VP8L` chunk (round 10: the
+// decode branch previously had NO fixture reaching it — the only VP8L-shaped
+// fixture sat beyond a declared RIFF end, so a width/height swap or a dropped
+// 0x2f signature check passed the whole suite). The dims are the 14-bit
+// fields behind the 0x2f signature byte, the same layout the validator reads.
+// `canvas` optionally wraps the chunk in a VP8X extended container to pin
+// the canvas/payload cross-check on the lossless leg.
+function vp8lWebp(width, height, { canvas = null } = {}) {
+  const payload = Buffer.alloc(5);
+  payload[0] = 0x2f; // lossless signature
+  const bits = (height - 1) << 14 | (width - 1);
+  payload.writeUInt32LE(bits, 1);
+  const chunk = Buffer.alloc(8);
+  chunk.write('VP8L', 0, 'ascii');
+  chunk.writeUInt32LE(payload.length, 4);
+  const header = Buffer.alloc(12);
+  header.write('RIFF', 0, 'ascii');
+  header.write('WEBP', 8, 'ascii');
+  if (canvas) {
+    const vp8x = Buffer.alloc(18);
+    vp8x.write('VP8X', 0, 'ascii');
+    vp8x.writeUInt32LE(10, 4);
+    vp8x.writeUInt8(0, 8);
+    vp8x.writeUIntLE(canvas.width - 1, 12, 3);
+    vp8x.writeUIntLE(canvas.height - 1, 15, 3);
+    header.writeUInt32LE(4 + vp8x.length + chunk.length + payload.length, 4);
+    return Buffer.concat([header, vp8x, chunk, payload]);
+  }
+  header.writeUInt32LE(4 + chunk.length + payload.length, 4);
+  return Buffer.concat([header, chunk, payload]);
+}
+
 // A full app root is staged rather than only the asset tree: the validator
 // resolves its manifest, registry and asset paths from its own location, so
 // staging the script alongside them is what makes every gate reachable
@@ -350,6 +382,89 @@ test('a `[null]` manifest element must reach the formatted report in release mod
   assert.doesNotMatch(result.stderr, /TypeError/);
 });
 
+test('a manifest element whose id is missing or non-string must reach the formatted report', (t) => {
+  // Round 10: an object element that failed the id check still pushed its
+  // raw `pet.id` into the id list, so the per-id legs crashed on
+  // `path.join(assetRoot, undefined, …)` with a bare TypeError that
+  // discarded the accumulated report — the same crash class the non-array
+  // and `[null]` guards close. Only a checked non-empty string may join the
+  // id list now.
+  for (const [label, broken] of [['missing', () => ({ name: 'x' })], ['non-string', () => ({ id: 7, name: 'x' })]]) {
+    const staged = stageAppRoot(t);
+    const manifestPath = path.join(staged.root, 'src', 'features', 'pet', 'pet-manifest.json');
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+    manifest[0] = broken();
+    fs.writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
+    const result = runValidator(staged);
+    assert.equal(result.status, 1, `an element with a ${label} id must fail closed`);
+    assert.match(result.stderr, /manifest\[0\]\.id must be a non-empty string/);
+    assert.doesNotMatch(result.stderr, /TypeError/, `a ${label} id must not crash the report`);
+    assert.match(result.stderr, /pet asset validation failed/i, 'the accumulated report must still print');
+  }
+});
+
+test('a manifest id that is a path must be refused and never probed outside the tree', (t) => {
+  // Round 10: an id is a single directory name under the asset root; a
+  // crafted id like `../..` made the per-id legs lstat, read and hash
+  // whatever the traversal named (fail-closed exit, but probing outside the
+  // tree violates the same containment family as the symlink discipline).
+  const staged = stageAppRoot(t);
+  const manifestPath = path.join(staged.root, 'src', 'features', 'pet', 'pet-manifest.json');
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+  manifest[0].id = '../../..';
+  fs.writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
+  const result = runValidator(staged);
+  assert.equal(result.status, 1, 'a traversal id must fail closed');
+  assert.match(result.stderr, /manifest\[0\]\.id must be a plain directory name/);
+  assert.doesNotMatch(result.stderr, /TypeError/);
+});
+
+test('a lossless VP8L payload is decoded and cross-checked like the lossy leg', (t) => {
+  // Round 10: the VP8L decode branch had no fixture reaching it — the only
+  // VP8L-shaped fixture sat beyond a declared RIFF end, so swapping the
+  // width/height fields or dropping the 0x2f signature check passed the
+  // whole suite. A real lossless cover at spec must pass (the decode branch
+  // returns the right dims), and a lossless payload that disagrees with the
+  // VP8X canvas must hit the same mismatch refusal as the lossy leg.
+  const staged = stageAppRoot(t);
+  const coverPath = path.join(staged.assetRoot, 'lingling', 'cover.webp');
+
+  fs.writeFileSync(coverPath, vp8lWebp(192, 208));
+  const plain = runValidator(staged);
+  assert.equal(plain.status, 0, `a plain lossless cover at spec must pass: ${plain.stderr}`);
+  assert.match(plain.stdout, /pet asset validation passed/);
+
+  fs.writeFileSync(coverPath, vp8lWebp(192, 208, { canvas: { width: 192, height: 208 } }));
+  const matching = runValidator(staged);
+  assert.equal(matching.status, 0, `a matching lossless canvas must pass: ${matching.stderr}`);
+
+  fs.writeFileSync(coverPath, vp8lWebp(100, 100, { canvas: { width: 192, height: 208 } }));
+  const mismatched = runValidator(staged);
+  assert.equal(mismatched.status, 1, 'a lossless canvas/payload mismatch must fail closed');
+  assert.match(
+    mismatched.stderr,
+    /WebP VP8X canvas 192x208 does not match the image payload 100x100/,
+  );
+});
+
+test('an under-declared RIFF size must refuse instead of walking outside the container', (t) => {
+  // Round 10 corpus gap: only the over-declared shape was pinned; an
+  // under-declared declared-size must hit the chunk-boundary refusal (a
+  // chunk's data runs past the declared payload) rather than silently
+  // truncating the walk.
+  const staged = stageAppRoot(t);
+  const complete = vp8xWebp(192, 208);
+  const under = Buffer.from(complete);
+  under.writeUInt32LE(complete.readUInt32LE(4) - 4, 4);
+  fs.writeFileSync(path.join(staged.assetRoot, 'lingling', 'cover.webp'), under);
+  const result = runValidator(staged);
+  assert.equal(result.status, 1, 'an under-declared RIFF size must fail closed');
+  assert.match(
+    result.stderr,
+    /lingling cover is invalid or missing: WebP chunk data exceeds the declared RIFF payload/,
+  );
+});
+
 test('a VP8X-only declared region with a trailing fake VP8L must refuse the stub', (t) => {
   // The chunk walk used to run to buffer.length, so bytes past the declared
   // RIFF payload were parsed: a VP8X-only stub followed by a trailing fake
@@ -442,8 +557,7 @@ test('a directory named *.webp must fail the scan instead of riding through', (t
   // rode through the exact-set comparison (no regular .webp files inside)
   // while a same-named FIFO was refused as non-regular — an inconsistent
   // posture. The scan now refuses a webp-named directory outright instead
-  // of walking into it; a revert (or a case-sensitive name check) turns
-  // this red.
+  // of walking into it; a revert turns this red.
   const staged = stageAppRoot(t);
   fs.mkdirSync(path.join(staged.assetRoot, 'stray.webp'));
   const result = runValidator(staged);
@@ -451,6 +565,21 @@ test('a directory named *.webp must fail the scan instead of riding through', (t
   assert.match(
     result.stderr,
     /webp-named directory is not allowed in the pet asset tree: stray\.webp/,
+  );
+});
+
+test('an upper-case webp-named directory must fail the scan like its lower-case form', (t) => {
+  // Round 10: the directory name check is case-insensitive (matching the
+  // file-branch discipline), but no fixture reached an UPPER-case name — a
+  // case-sensitivity mutant passed the whole suite. STRAY.WEBP must refuse
+  // exactly like stray.webp.
+  const staged = stageAppRoot(t);
+  fs.mkdirSync(path.join(staged.assetRoot, 'STRAY.WEBP'));
+  const result = runValidator(staged);
+  assert.equal(result.status, 1, 'an upper-case webp-named directory must fail closed');
+  assert.match(
+    result.stderr,
+    /webp-named directory is not allowed in the pet asset tree: STRAY\.WEBP/,
   );
 });
 

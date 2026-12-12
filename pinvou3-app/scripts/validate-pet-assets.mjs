@@ -64,6 +64,15 @@ function validateManifest(manifest) {
 
     check(sameValues(Object.keys(pet), requiredKeys), `${label} must have exactly ${requiredKeys.join(', ')}`);
     check(typeof pet.id === 'string' && pet.id.length > 0, `${label}.id must be a non-empty string`);
+    // An id is used as a single path segment under the asset root, so path
+    // separators and dot segments would make the per-id legs probe (and
+    // SHA-256) files OUTSIDE the tree — same containment family as the
+    // symlink discipline. Accumulated here, and the per-id legs skip such an
+    // id below, so nothing outside the tree is ever read.
+    check(
+      typeof pet.id === 'string' && !/[/\\]/.test(pet.id) && pet.id !== '.' && pet.id !== '..',
+      `${label}.id must be a plain directory name`,
+    );
     check(typeof pet.name === 'string' && pet.name.length > 0, `${label}.name must be a non-empty string`);
     check(
       typeof pet.description === 'string' && pet.description.length > 0,
@@ -79,7 +88,14 @@ function validateManifest(manifest) {
         && Object.hasOwn(atlasRowsByVersion, pet.spriteVersionNumber),
       `${label}.spriteVersionNumber must be 1 or 2`,
     );
-    ids.push(pet.id);
+    // Only a non-empty string id can join the per-id legs: the checks above
+    // accumulate the formatted error for anything else, and pushing the raw
+    // value used to crash `path.join(assetRoot, id, …)` with a bare TypeError
+    // that discarded the whole accumulated report (the same crash class the
+    // non-array and `[null]` manifest guards close).
+    if (typeof pet.id === 'string' && pet.id.length > 0) {
+      ids.push(pet.id);
+    }
   });
 
   check(new Set(ids).size === ids.length, 'manifest pet IDs must be unique');
@@ -172,9 +188,14 @@ async function listWebpFiles(directory) {
 // an extended-format file whose real image chunk disagrees with the canvas is
 // two different images depending on the consumer (canvas 100x100 + payload
 // 192x208 used to pass the cover check while renderers showed 100x100).
-// Plain VP8/VP8L files carry no VP8X and are unaffected.
+// Plain VP8/VP8L files carry no VP8X and are unaffected. The cross-check
+// only applies while the canvas is representable in the payload chunks'
+// 14-bit fields: a legitimate extended file larger than 16384px necessarily
+// has canvas ≠ payload by construction, and refusing it as a "mismatch"
+// would reject a servable asset.
 function checkedImageDimensions(extendedCanvas, dimensions) {
   if (extendedCanvas
+    && extendedCanvas.width <= 16383 && extendedCanvas.height <= 16383
     && (extendedCanvas.width !== dimensions.width || extendedCanvas.height !== dimensions.height)) {
     throw new Error(
       `WebP VP8X canvas ${extendedCanvas.width}x${extendedCanvas.height} does not match the image payload ${dimensions.width}x${dimensions.height}`,
@@ -302,6 +323,10 @@ async function main() {
 
   const atlasBuffers = [];
   for (const id of manifestIds) {
+    // The containment check in validateManifest already accumulated the
+    // formatted error; skip the legs so a crafted id (`../..`) never makes
+    // them lstat, read, or hash anything outside the asset tree.
+    if (/[/\\]/.test(id) || id === '.' || id === '..') continue;
     const pet = manifest.find((entry) => entry?.id === id);
     const coverPath = path.join(assetRoot, id, 'cover.webp');
     const atlasPath = path.join(assetRoot, id, 'spritesheet.webp');
