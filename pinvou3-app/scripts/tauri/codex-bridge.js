@@ -77,6 +77,11 @@ const WINDOWS_NPM_CI_ARGS = [
   "--include=optional",
   "--os=win32",
   "--cpu=x64",
+  // Portable hang bound (same rationale as scripts/ci/npm-ci-bounded.sh): the
+  // spawnSync timeout below kills only the direct child, so a wedged registry
+  // that leaves grandchildren running must fail npm itself instead.
+  "--fetch-timeout=120000",
+  "--fetch-retries=2",
 ];
 
 function fileSha256(filePath) {

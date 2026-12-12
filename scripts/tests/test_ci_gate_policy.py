@@ -5501,6 +5501,63 @@ class NpmCiBoundsPolicyTests(unittest.TestCase):
             "checkedSpawn must re-label spawn errors — a budget expiry surfaces as a bare ETIMEDOUT with a null exit code, never reaching the labeled status branch (r13 review)",
         )
 
+    def test_npm_ci_lanes_carry_a_portable_fetch_bound(self):
+        # The `timeout` prefix only exists where GNU coreutils is on PATH; on
+        # the macOS images and the Windows lanes every helper degrades to a
+        # bare `npm ci`, so the per-leg total bound silently disappears and a
+        # wedged registry burns the whole job window — the exact failure this
+        # discipline exists to prevent. npm's own --fetch-timeout /
+        # --fetch-retries bound that hang class portably, so every npm ci lane
+        # must carry them. Full-line comments are stripped first: moving a flag
+        # into a comment must not keep this green with an unbounded lane.
+        def _code_lines(path, marker):
+            return [
+                line
+                for line in path.read_text(encoding="utf-8").splitlines()
+                if not line.lstrip().startswith(marker)
+            ]
+
+        helper = "\n".join(
+            _code_lines(ROOT / "scripts/ci/npm-ci-bounded.sh", "#")
+        )
+        # Both branches of the helper: the bounded one and the degrade one.
+        for branch in ("exec timeout --kill-after=15", "exec npm ci"):
+            self.assertIn(branch, helper, f"npm-ci-bounded.sh lost its {branch!r} branch")
+        self.assertEqual(
+            helper.count("--fetch-timeout="),
+            2,
+            "npm-ci-bounded.sh must apply --fetch-timeout on BOTH branches "
+            "(the degrade branch is the unbounded one)",
+        )
+        self.assertEqual(
+            helper.count("--fetch-retries="),
+            2,
+            "npm-ci-bounded.sh must apply --fetch-retries on BOTH branches",
+        )
+
+        prepare = "\n".join(
+            _code_lines(
+                ROOT / "pinvou3-app/scripts/prepare-codex-bridge-runtime.sh", "#"
+            )
+        )
+        self.assertIn(
+            "--fetch-timeout=",
+            prepare,
+            "bridge-prep npm ci must carry the portable fetch bound",
+        )
+        self.assertIn("--fetch-retries=", prepare)
+
+        bridge = "\n".join(
+            _code_lines(ROOT / "pinvou3-app/scripts/tauri/codex-bridge.js", "//")
+        )
+        self.assertIn(
+            "--fetch-timeout=",
+            bridge,
+            "the Windows bridge-prep spawnSync npm ci must carry the portable "
+            "fetch bound (spawnSync's timeout kills only the direct child)",
+        )
+        self.assertIn("--fetch-retries=", bridge)
+
     def test_journey_timeout_helper_body_is_bounded(self):
         # The lane pins above only see `run_with_timeout <secs>` at the CALL
         # sites; the bound itself lives in the helper body (r13 review). A

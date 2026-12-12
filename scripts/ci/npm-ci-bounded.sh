@@ -8,8 +8,10 @@
 # "Invalid syntax" and fails the leg before npm even starts. Both host classes
 # call this helper under `bash` instead: where `timeout` exists it is used with
 # the same --kill-after discipline as the Ubuntu lanes; where it does not, the
-# step degrades to the job's timeout-minutes cap with a loud annotation rather
-# than dying with exit 127 (or 1) at the first build step.
+# step degrades to a loud annotation rather than dying with exit 127 (or 1) at
+# the first build step. The degrade loses the TOTAL per-leg bound, so npm's own
+# --fetch-timeout/--fetch-retries are applied on both branches: a wedged
+# registry then still fails the leg instead of burning the job window.
 #
 # One bound per invocation line, mirroring the NpmCiBoundsPolicyTests contract:
 # every npm ci lane in CI carries a per-leg bound so a wedged registry fails
@@ -19,6 +21,13 @@
 set -euo pipefail
 secs="${1:?usage: npm-ci-bounded.sh <seconds> [extra npm ci args...]}"
 shift
+# Portable hang bound. The `timeout` prefix below only exists where GNU
+# coreutils is on PATH; on the macOS images and the Windows lanes this helper
+# degrades to a bare `npm ci`, and a wedged registry then burns the whole
+# job window instead of failing the leg. npm's own fetch bounds close that
+# hang class on every host, so they are applied on BOTH branches.
+NPM_FETCH_TIMEOUT_MS="${NPM_FETCH_TIMEOUT_MS:-120000}"
+NPM_FETCH_RETRIES="${NPM_FETCH_RETRIES:-2}"
 # Probe GNU-ness, not mere existence (r12 review): Windows images put
 # System32's `timeout.exe` on PATH ahead of Git's coreutils, and it rejects
 # `--version` — so an existence-only `command -v` probe could silently select
@@ -26,7 +35,9 @@ shift
 # image PATH order changes. GNU timeout answers `--version`; System32's
 # errors, sending us to the degrade branch.
 if timeout --version >/dev/null 2>&1; then
-  exec timeout --kill-after=15 "$secs" npm ci --prefer-offline --no-audit "$@"
+  exec timeout --kill-after=15 "$secs" npm ci --prefer-offline --no-audit \
+    --fetch-timeout="$NPM_FETCH_TIMEOUT_MS" --fetch-retries="$NPM_FETCH_RETRIES" "$@"
 fi
-echo "::warning::GNU timeout unavailable on $(uname -s); npm ci runs without a per-leg bound (under CI the job's timeout-minutes cap still applies)"
-exec npm ci --prefer-offline --no-audit "$@"
+echo "::warning::GNU timeout unavailable on $(uname -s); npm ci runs without a total per-leg bound, but the fetch bounds below still fail a wedged registry (the job's timeout-minutes cap remains the outer bound)"
+exec npm ci --prefer-offline --no-audit \
+  --fetch-timeout="$NPM_FETCH_TIMEOUT_MS" --fetch-retries="$NPM_FETCH_RETRIES" "$@"
