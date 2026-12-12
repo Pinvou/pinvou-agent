@@ -1209,7 +1209,7 @@ jobs:
       #    this PR such as undocumented_unsafe_blocks/expect_used/unwrap_used).
       # 2) --lib --bins --tests: test code under the deny hard gate
       #    (todo!/dbg!/get_unwrap are banned in tests too); warn-level lints
-      #    (unwrap/expect are a testing convention, ~3400 existing) are not
+      #    (unwrap/expect are a testing convention, ~13k existing) are not
       #    enforced on test targets to keep the noise floor useful.
       # --no-deps: dependencies are not linted; warnings from the CodeWhale
       # submodule (a path dependency) are outside this [lints] table —

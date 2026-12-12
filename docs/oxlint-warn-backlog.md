@@ -25,7 +25,6 @@ that total:
 - `src/features/chat/ChatView.jsx` × 10 (lines ≈1417, 1596, 1797, 2496,
   2544, 2563, 2854, 2894, 2940, 2981)
 - `src/features/knowledge/KnowledgeView.jsx` × 2 (≈508, 580)
-
 - `src/features/artifacts/EditableMarkdownPreview.jsx` × 1 (≈201)
 - `src/features/conversation/ConversationTimeline.jsx` × 1 (≈124)
 - `src/features/codex/CodeViewerContent.jsx` × 1 (≈86)
