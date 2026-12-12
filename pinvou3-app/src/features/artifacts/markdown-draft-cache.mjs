@@ -31,17 +31,46 @@ const discardMarkdownDraft = (path) => {
   markdownDraftCache.delete(path);
 };
 
-const peekMarkdownDraftRecord = (path) => (
-  path && markdownDraftCache.has(path) ? markdownDraftCache.get(path) : undefined
-);
+// round-12 M-F：路径形不敏感查找。登记/查找两侧的 path 字符串可能携带
+// 不同「形」——artifact-tracker 对同名产物「新绝对路径替换旧相对路径」
+// （write_file 跟踪相对路径、disk watcher 推绝对路径），全屏↔侧栏重挂
+// 后重建的 sel 携带新形，逐字等值查找会漏掉旧形键下的草稿——恰在草稿
+// 救援的目标场景（持续保存失败）丢草稿。匹配规则：`\`→`/` + 小写归一后
+// 逐字相等，或一方以 `/另一方` 结尾（绝对形与同一文件的相对形互为后缀
+// 关系——tracker 的替换语义正是这一对）。缓存是查找辅助，不是归属判定
+// （归属仍用逐字等值，见 markdown-callback-ownership 的契约注释）。
+const normalizeDraftPath = (path) => String(path || '').replaceAll('\\', '/').toLowerCase();
+
+const sameDraftPath = (registered, requested) => {
+  const a = normalizeDraftPath(registered);
+  const b = normalizeDraftPath(requested);
+  if (!a || !b) return false;
+  return a === b || a.endsWith(`/${b}`) || b.endsWith(`/${a}`);
+};
+
+// 先逐字等值（快路径，语义不变），未命中再按后缀关系扫描——缓存帽 8，
+// 扫描成本可忽略。
+const peekMarkdownDraftRecord = (path) => {
+  if (!path) return undefined;
+  const exact = markdownDraftCache.get(path);
+  if (exact) return { key: path, record: exact };
+  for (const [key, record] of markdownDraftCache) {
+    if (sameDraftPath(key, path)) {
+      return { key, record };
+    }
+  }
+  return undefined;
+};
 
 // 仅当登记时的磁盘基线仍与当前磁盘一致才可恢复；不一致说明面板关闭期间
 // 发生过外部更新，作废并清除过期记录，返回 undefined（区分于空草稿 ''）。
+// 作废删除必须落在实际命中的键上（形不敏感命中可能是另一形的键）。
 const peekRestorableMarkdownDraft = (path, diskText) => {
-  const record = peekMarkdownDraftRecord(path);
-  if (!record) return;
+  const found = peekMarkdownDraftRecord(path);
+  if (!found) return;
+  const { key, record } = found;
   if (record.baseline !== diskText) {
-    markdownDraftCache.delete(path);
+    markdownDraftCache.delete(key);
     return;
   }
   return record.text;
