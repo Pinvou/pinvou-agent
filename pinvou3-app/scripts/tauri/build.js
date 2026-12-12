@@ -307,14 +307,25 @@ const TAURI_VALUE_FLAGS = new Set([
   "-t",
 ]);
 
-function tauriCommandIndex(args) {
+/**
+ * Index of the subcommand slot: the first bare token (skipping flags, their
+ * values, and combined-short groups that consume the next token), or -1 when
+ * a `--` mark or argv end comes first. clap binds exactly this token as the
+ * subcommand — `tauri dev build` runs `dev` with `build` as its runner
+ * argument (probed round 9: the CLI executed dev and streamed `-c` to the
+ * runner unvalidated), so a `build`/`bundle` spelled after another bare
+ * token is never a subcommand.
+ *
+ * @param {string[]} args Full argument list passed to tauri.
+ * @returns {number} Subcommand slot index, or -1 when argv has no bare token
+ *   before `--`/end.
+ */
+function tauriSubcommandIndex(args) {
   for (let index = 0; index < args.length; index += 1) {
     const argument = args[index];
     // Post-`--` tokens are positionals upstream (clap's end-of-options
-    // rule): a `build`/`bundle` spelled after `--` is never applied as the
-    // subcommand, so the scan must not classify it. The same rule stops
-    // every scanner below.
-    if (argument === "--") break;
+    // rule): none of them is the subcommand.
+    if (argument === "--") return -1;
     if (TAURI_VALUE_FLAGS.has(argument)) {
       index += 1;
       continue;
@@ -328,9 +339,109 @@ function tauriCommandIndex(args) {
       index += 1;
       continue;
     }
-    if (argument === "build" || argument === "bundle") return index;
+    // Boolean flags (`-v`, `--no-watch`), unknown flags (argv the CLI
+    // rejects outright), and count flags never occupy the subcommand slot.
+    if (argument.startsWith("-")) continue;
+    return index;
   }
   return -1;
+}
+
+/**
+ * Whether the token at `index` is a `--bundles`/`--features`/`-b`/`-f`
+ * spelling, and how many value tokens that spelling carries INLINE (0 for a
+ * bare flag whose values follow as a space run, 1 for the `=` forms, the
+ * attached shorts, and the combined-short group space forms). Multi-value
+ * upstream (`[<BUNDLES>...]`, `[<FEATURES>...]`), which matters for the dev
+ * boundary below: bare tokens after such a spelling are VALUES until the
+ * next dash-leading token, never runner positionals. Returns -1 for any
+ * other token.
+ *
+ * @param {string[]} args Full argument list passed to tauri.
+ * @param {number} index Candidate token index.
+ * @returns {number} Inline value count (0 or 1), or -1 when not the family.
+ */
+function bundlesFeaturesInlineValues(args, index) {
+  const argument = args[index];
+  if (
+    argument === "--bundles" || argument === "--features"
+    || argument === "-b" || argument === "-f"
+  ) {
+    return 0;
+  }
+  if (argument.startsWith("--bundles=") || argument.startsWith("--features=")) return 1;
+  if (/^-[bf]=/.test(argument) || (argument.length > 2 && /^-[bf]/.test(argument))) return 1;
+  if (shortGroupConsumesNext(args, index) && "bf".includes(argument[argument.length - 1])) {
+    return 1;
+  }
+  return -1;
+}
+
+/**
+ * Where `dev`'s runner arguments begin. clap's `dev` streams every token
+ * after its first bare positional to the wrapped command: flags there are
+ * never applied by tauri (probed round 9: `tauri dev build -c x` runs dev
+ * with `-c` streamed to the runner, unvalidated), while flags between `dev`
+ * and that positional are dev's own and still parse. Bare tokens after a
+ * bundles/features spelling are that option's VALUES (greedy
+ * `num_args(0..)`, probed: `dev -f x y build` swallows `x y build` as
+ * features — none of them is a positional), so the boundary consumes the
+ * whole run. Non-dev subcommands have no positionals (`tauri bundle build`
+ * → "unexpected argument"), so their scans run to the end of argv
+ * unchanged.
+ *
+ * @param {string[]} args Full argument list passed to tauri.
+ * @returns {number} Index of dev's first runner positional (or `--` mark),
+ *   `args.length` when dev takes none, or -1 when the subcommand is not dev.
+ */
+function tauriDevArgsStart(args) {
+  const commandIndex = tauriSubcommandIndex(args);
+  if (commandIndex < 0 || args[commandIndex] !== "dev") return -1;
+  for (let index = commandIndex + 1; index < args.length; index += 1) {
+    const argument = args[index];
+    if (argument === "--") return index;
+    const inlineValues = bundlesFeaturesInlineValues(args, index);
+    if (inlineValues >= 0) {
+      let cursor = index + inlineValues;
+      while (cursor + 1 < args.length && !args[cursor + 1].startsWith("-")) cursor += 1;
+      index = cursor;
+      continue;
+    }
+    if (TAURI_VALUE_FLAGS.has(argument)) {
+      index += 1;
+      continue;
+    }
+    if (shortGroupConsumesNext(args, index)) {
+      index += 1;
+      continue;
+    }
+    // A lone `-` is a positional upstream, not a flag.
+    if (argument.startsWith("-") && argument !== "-") continue;
+    return index;
+  }
+  return args.length;
+}
+
+/**
+ * Exclusive scan limit for the value scanners: under `dev`, reading past
+ * dev's runner positionals made the gate classify arguments the CLI never
+ * parses — `dev --no-watch build -c <staging config>` refused with "serves
+ * only the `tauri bundle` flow" while upstream ran plain dev (round-9
+ * false-red). Build/bundle keep the unbounded scan (a bare token there is
+ * an upstream arg-parse error, so over-reading it is verdict-consistent).
+ *
+ * @param {string[]} args Full argument list passed to tauri.
+ * @returns {number} Exclusive end index for scanner loops.
+ */
+function tauriScanLimit(args) {
+  const devArgsStart = tauriDevArgsStart(args);
+  return devArgsStart < 0 ? args.length : devArgsStart;
+}
+
+function tauriCommandIndex(args) {
+  const index = tauriSubcommandIndex(args);
+  if (index < 0) return -1;
+  return args[index] === "build" || args[index] === "bundle" ? index : -1;
 }
 
 /**
@@ -429,11 +540,14 @@ function shortGroupValue(args, index, flagChar) {
 
 function configSpecs(args) {
   const specs = [];
-  for (let index = 0; index < args.length; index += 1) {
+  const scanLimit = tauriScanLimit(args);
+  for (let index = 0; index < scanLimit; index += 1) {
     // Post-`--` tokens are positionals: a config spelled there is never
     // loaded by the CLI, so the gate must not see it (engaging on it would
     // take the skip path for an argv whose merged config carries no staging
-    // overrides — installers without the runtime).
+    // overrides — installers without the runtime). The same holds for every
+    // token after dev's first runner positional (round 9 — see
+    // `tauriScanLimit`, which is the loop bound here).
     if (args[index] === "--") break;
     if (args[index] === "--config" || args[index] === "-c") {
       // `--config` requires a value (single-value option): a missing next
@@ -441,6 +555,10 @@ function configSpecs(args) {
       // (`build --config -bnsis` → "a value is required for '--config
       // <CONFIG>'"; clap never takes a flag-looking token as a value) all
       // fail the CLI at arg-parse, so refuse here with the same verdict.
+      // (Round-9 stage precision: a lone `-` value is accepted at arg-parse
+      // and fails later at the config read — "invalid value '-' ... failed
+      // to read configuration file -" — so this refusal matches the CLI's
+      // overall death with a stage that differs for that one spelling.)
       if (!args[index + 1] || args[index + 1].startsWith("-")) {
         throw new Error("--config 缺少配置值");
       }
@@ -518,10 +636,13 @@ function collectBundleRun(args, startIndex, flag) {
 
 function windowsBundleTargets(args) {
   const explicit = [];
-  for (let index = 0; index < args.length; index += 1) {
+  const scanLimit = tauriScanLimit(args);
+  for (let index = 0; index < scanLimit; index += 1) {
     const argument = args[index];
     // Post-`--` tokens are positionals: a bundle list spelled there is never
     // applied by the CLI, so it must not enable the exactly-nsis skip path.
+    // The same holds past dev's first runner positional (round 9 —
+    // `tauriScanLimit`).
     if (argument === "--") break;
     if (argument === "--bundles" || argument === "-b") {
       // `[<BUNDLES>...]` is a multi-value option upstream: a flag with NO
@@ -976,12 +1097,12 @@ function usesValidatedNsisStaging(args, options = {}) {
   // staging config's null overrides would then delete the runtime's resource
   // mappings from the merged config and package installers without the
   // runtime. Refuse rather than fall back.
-  const commandIndex = tauriCommandIndex(args);
-  if (commandIndex < 0 || args[commandIndex] !== "bundle") {
+  const subcommand = tauriSubcommand(args);
+  if (subcommand !== "bundle") {
     throw new Error(
       `Refusing to skip Windows runtime staging: the NSIS staging config`
       + ` serves only the \`tauri bundle\` flow (subcommand:`
-      + ` ${commandIndex >= 0 ? args[commandIndex] : "none"}). Run`
+      + ` ${subcommand ?? "none"}). Run`
       + " `npm run bundle:nsis` with the staging config, or the regular build"
       + " flow without it.",
     );
@@ -1089,9 +1210,15 @@ function extractBundlesNone(args) {
   // at the mark, but keep pushing the remaining tokens through unchanged —
   // this function builds the argv the CLI receives.
   let endOfOptions = false;
+  // Round 9: classification also stops at dev's first runner positional —
+  // the CLI streams that region to the runner and rejects `-b` under `dev`
+  // outright, so a `none` spelled there is not a wrapper-owned request to
+  // absorb (absorbing it would silently rewrite an argv the CLI rejects
+  // into a different dev run).
+  const scanLimit = tauriScanLimit(args);
   for (let index = 0; index < args.length; index += 1) {
     const argument = args[index];
-    if (argument === "--") endOfOptions = true;
+    if (argument === "--" || index >= scanLimit) endOfOptions = true;
     if (
       !endOfOptions
       && (argument === "--bundles" || argument === "-b")
@@ -1162,7 +1289,10 @@ function bundlesNoneConflictError() {
  * the CLI's BundleFormat value enum (verified against the CLI source; the
  * --help listing filters them by host platform and hides `updater`). The
  * value parser is platform-gated too (probed round-6: `-b dmg`/`-b all`
- * fail arg-parse on Linux; only `updater` applies everywhere), so this
+ * fail arg-parse on Linux; round-9 re-probe of the Linux arg-parse set:
+ * deb, rpm, appimage, nsis, updater — so `nsis` also applies everywhere,
+ * and the original "only updater applies everywhere" note was stale), so
+ * this
  * set is deliberately a SUPERSET: its only use is the none-conflict scan
  * below, where over-matching merely refuses argv the CLI rejects anyway,
  * while under-matching would let a real type sit next to the injected
@@ -1205,13 +1335,51 @@ const CLI_BUNDLE_TYPES = new Set([
  * @returns {{args: string[], noBundle: boolean}} The args without the
  *   request, and whether at least one `none` request was found.
  */
+/**
+ * Index of a bare `build` token outside the subcommand slot, skipping flag
+ * values like the scanners do. Round 9: the conflict scans below need this
+ * for the flag-first shapes (`--bundles none deb build ...`) where a stray
+ * continuation value occupies the subcommand slot — the CLI would reject
+ * that argv as an unrecognized subcommand, and naming the `--bundles`
+ * conflict beats an error that never mentions `--bundles` (the scans'
+ * stated purpose). A `build` spelled after `--` is a positional and never
+ * matches.
+ *
+ * @param {string[]} args Full argument list passed to tauri.
+ * @returns {number} Index of a bare `build` token, or -1.
+ */
+function bareBuildTokenIndex(args) {
+  for (let index = 0; index < args.length; index += 1) {
+    const argument = args[index];
+    if (argument === "--") return -1;
+    if (TAURI_VALUE_FLAGS.has(argument)) {
+      index += 1;
+      continue;
+    }
+    if (shortGroupConsumesNext(args, index)) {
+      index += 1;
+      continue;
+    }
+    if (argument === "build") return index;
+  }
+  return -1;
+}
+
 function bundlesNonePlan(args) {
   const { args: rest, noBundle } = extractBundlesNone(args);
   if (noBundle) {
     const commandIndex = tauriCommandIndex(rest);
-    if (commandIndex >= 0) {
-      if (rest[commandIndex] === "bundle") throw bundlesNoneCommandError();
-      if (rest[commandIndex] === "build") {
+    if (commandIndex >= 0 && rest[commandIndex] === "bundle") {
+      throw bundlesNoneCommandError();
+    }
+    // Slot-model build, or the flag-first doomed shapes above. Under `dev`
+    // a later `build` is a runner argument, not a subcommand — but that
+    // argv carries `-b`, which upstream rejects under `dev` outright, so
+    // the scans either name the conflict or stay silent on argv the CLI
+    // never runs; no runnable shape regresses.
+    const buildSubcommand = (commandIndex >= 0 && rest[commandIndex] === "build")
+      || bareBuildTokenIndex(rest) !== -1;
+    if (buildSubcommand) {
         // Every remaining `--bundles`/`-b` spelling carries a real bundle
         // type: the `none` values were absorbed above.
         const conflicting = rest.some((argument) =>
@@ -1284,7 +1452,6 @@ function bundlesNonePlan(args) {
         }
       }
     }
-  }
   return { args: rest, noBundle };
 }
 
@@ -1342,10 +1509,12 @@ function targetTriple(args) {
     seen = true;
     triple = value;
   };
-  for (let i = 0; i < args.length; i += 1) {
+  const scanLimit = tauriScanLimit(args);
+  for (let i = 0; i < scanLimit; i += 1) {
     const argument = args[i];
     // Post-`--` tokens are runner positionals: a target spelled there is
-    // never applied by the CLI, so the scan must not classify it.
+    // never applied by the CLI, so the scan must not classify it. The same
+    // holds past dev's first runner positional (round 9 — `tauriScanLimit`).
     if (argument === "--") break;
     if (argument === "--target" || argument === "-t") {
       // A missing value, or a next token that starts with `-` (another flag
@@ -1395,11 +1564,14 @@ function targetTriple(args) {
         // stopped there — the group spellings kept extracting null, and a
         // `-dt <triple>` cross build silently picked the host
         // architecture's overlays and sidecars, the same wrong-package
-        // direction. An attached-empty group value (`-dt=`) fails the CLI
-        // at value validation like `-t=` and must NOT consume the next
-        // token (the CLI never applies it); a dangling `-dt` or a
-        // `-`-leading next token is the CLI's "a value is required"
-        // arg-parse error (round 8).
+        // direction. An attached-empty group value (`-dt=`) must NOT
+        // consume the next token (the CLI never applies it); round-9 stage
+        // precision: the empty value passes upstream arg-parse (probed:
+        // `build --target= -b bogusv` dies on `bogusv` first) and its
+        // downstream target-validation fate was not probed, so this
+        // refusal matches the unusable-value direction without claiming
+        // the stage. A dangling `-dt` or a `-`-leading next token is the
+        // CLI's "a value is required" arg-parse error (round 8).
         if (!group.value || group.value.startsWith("-")) {
           throw new Error(
             "--target must be followed by a target triple (e.g. aarch64-unknown-linux-gnu);"
@@ -1665,14 +1837,22 @@ function prepareTauriArgs(
     // dev 不注入 packaging overlay。macOS 复用平台 overlay 保持原生顶栏一致；
     // Linux 只注入 dev overlay，让冷启动窗口等 React 首次提交后再显示，避开
     // Mutter/XWayland 首次映射期间视觉表面与输入表面短暂错位。
-    const devIndex = prepared.indexOf("dev");
+    // Round 9: dev is identified at the subcommand slot, not by any bare
+    // `dev` token — a `dev` spelled after `--` is a positional the CLI
+    // rejects ("remove the '--' before it"), and a `build`/`bundle` spelled
+    // after `dev` is its runner argument (round-9 probe). Injecting right
+    // after the dev token keeps the configs inside dev's own flag region,
+    // which the CLI still parses (`dev --config x build` applies the
+    // config, then streams `build` to the runner).
+    const devIndex = tauriSubcommandIndex(prepared);
+    const isDevSubcommand = devIndex >= 0 && prepared[devIndex] === "dev";
     const devConfig = platform === "darwin"
       ? platformConfigPath(platform)
       : platform === "linux"
         ? linuxStartupWindowConfigSpec()
         : null;
     const automaticConfigs = [devConfig, ...additionalConfigs].filter(Boolean);
-    if (devIndex >= 0 && automaticConfigs.length > 0) {
+    if (isDevSubcommand && automaticConfigs.length > 0) {
       // 与 build/bundle 保持相同优先级:自动平台配置在前,调用方显式
       // --config 在后,从而仍可有意覆盖平台默认值。
       const injected = automaticConfigs.flatMap((configPath) => ["--config", configPath]);
