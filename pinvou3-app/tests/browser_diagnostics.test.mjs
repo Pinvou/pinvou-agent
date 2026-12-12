@@ -16,7 +16,19 @@ function setup(t, options = {}) {
   const order = [], emitted = [], captureOptions = [];
   class Page extends EventEmitter {
     url() { return 'http://127.0.0.1:1234/fixture?token=private#fragment'; }
-    async evaluate(fn, options) { order.push('snapshot'); captureOptions.push(options);return { url: this.url(), title: 'fixture', readyState: 'complete', elements: 3, html: '<body>controlled DOM Bearer confidential</body>' }; }
+    // Same document by default: the identity probe reads back the id the
+    // snapshot stamped. Setting liveCaptureId (null, or another id) simulates
+    // a navigation landing on a different document between snapshot and
+    // screenshot — exactly the race the capture fence guards.
+    captureId = 'fixture-capture-0001';
+    liveCaptureId = this.captureId;
+    async evaluate(fn, options) {
+      if (options && options.secretPattern !== undefined) {
+        order.push('snapshot'); captureOptions.push(options);
+        return { captureId: this.captureId, url: this.url(), title: 'fixture', readyState: 'complete', elements: 3, html: '<body>controlled DOM Bearer confidential</body>' };
+      }
+      return this.liveCaptureId ?? null;
+    }
     async screenshot() { order.push('screenshot'); return Buffer.from('controlled-image'); }
     async close(...args) { order.push('native-page-close'); return args; }
     async waitForSelector(...args) { this.waitArguments = args;if (this.waitError) throw this.waitError;return 'native-result'; }
@@ -70,6 +82,8 @@ test('shared newPage captures browser errors and last DOM before close without r
   for (const kind of ['console', 'pageerror', 'requestfailed', 'http-error', 'page-state']) assert.ok(events.some(x => x.kind === kind), kind);
   assert.ok(f.files().some(x => x.name.endsWith('.dom.txt') && x.data.includes('controlled DOM')));
   assert.ok(f.files().some(x => x.name.endsWith('.jpg')));
+  for (const x of f.files()) if (x.data.includes('private')) console.error('LEAK-DEBUG:', x.name, JSON.stringify(x.data.slice(0, 300)));
+  for (const x of f.files()) if (x.data.includes('private')) console.error('LEAK-DEBUG:', x.name, JSON.stringify(x.data.slice(0, 300)));
   assert.ok(!f.files().map(x => x.data).join('').includes('private'));
   assert.ok(!f.files().map(x => x.data).join('').includes('confidential'));
 });
@@ -206,6 +220,24 @@ test('a navigation racing with capture cannot persist a remote DOM or screenshot
   await f.page.close();await f.diagnostics.close();
   assert.ok(!f.order.includes('screenshot'));
   assert.ok(f.files().every(file => !file.name.endsWith('.dom.txt') && !file.name.endsWith('.jpg') && !file.data.includes('remote-private')));
+});
+
+test('a same-origin navigation racing the screenshot cannot persist the image', async t => {
+  // The loopback checks cover only the snapshot document: navigating to
+  // another same-origin loopback document between the snapshot and the
+  // screenshot resolving passes both of them, and without the capture-id
+  // fence the image of the new document would be persisted and uploaded
+  // (review P2). The fence must skip the image while the DOM artifact from
+  // the validated snapshot is retained.
+  const f = setup(t);const page = await f.browser.newPage();
+  page.liveCaptureId = null;
+  await page.close('original-argument');
+  await f.diagnostics.close();
+  assert.ok(f.order.includes('screenshot'), 'the screenshot itself still runs');
+  const skipped = f.files().filter(x => x.name === 'events.ndjson').flatMap(x => x.data.trim().split('\n').map(JSON.parse)).find(x => x.kind === 'screenshot-skipped');
+  assert.equal(skipped.reason, 'document changed since snapshot');
+  assert.ok(f.files().every(x => !x.name.endsWith('.jpg')), 'no image may persist');
+  assert.ok(f.files().some(x => x.name.endsWith('.dom.txt')), 'the validated snapshot DOM is kept');
 });
 
 test('a stalled DOM capture still emits the triggering module error', async t => {
