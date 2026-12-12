@@ -1,6 +1,7 @@
 use super::prelude::*;
 use crate::features::voice::contract::{
-    normalize_voice_postprocess_mode, sanitize_voice_postprocess_output,
+    VOICE_EXTERNAL_CLI_ASR_TIMEOUT_SECS, normalize_voice_postprocess_mode,
+    sanitize_voice_postprocess_output,
     truncate_voice_postprocess_input, voice_postprocess_input_clipped,
     voice_postprocess_max_tokens, voice_postprocess_prompt, voice_postprocess_retry_prompt,
     voice_postprocess_timeout, voice_postprocess_user_content,
@@ -159,12 +160,19 @@ fn local_asr_language() -> String {
 }
 
 fn local_asr_timeout() -> std::time::Duration {
+    // GUI/CLI parity: the CLI drives this exact protocol under the same env
+    // override, so both surfaces take the default from the shared contract
+    // constant instead of carrying their own literal — the previous 60 s
+    // GUI-only default cut a legitimate multi-minute transcription into a
+    // spurious `asr_timeout` while the CLI on the same machine allowed 300 s
+    // (the native lane's own budget, `features::voice::voice_asr`, is 300 s
+    // for the same reason).
     let secs = std::env::var("PINVOU3_ASR_TIMEOUT_SECS")
         .or_else(|_| std::env::var("PINVOU3_DEEPSPEECH2_TIMEOUT_SECS"))
         .ok()
         .and_then(|raw| raw.parse::<u64>().ok())
         .filter(|secs| *secs > 0)
-        .unwrap_or(60);
+        .unwrap_or(VOICE_EXTERNAL_CLI_ASR_TIMEOUT_SECS);
     std::time::Duration::from_secs(secs)
 }
 
@@ -1137,6 +1145,42 @@ mod voice_postprocess_tests {
             has_explicit_asr_cli_fallback(),
             "a non-empty override must open the CLI fallback gate"
         );
+    }
+
+    /// GUI/CLI parity pin for the external-CLI ASR lane: the default wait
+    /// budget must be the shared contract constant (300 s, the value the CLI
+    /// lane and the native lane already use), and the env override must keep
+    /// winning over it on both variables. A silent revert to the previous
+    /// GUI-only 60 s default must turn this red.
+    #[test]
+    fn local_asr_timeout_defaults_to_shared_external_cli_budget() {
+        use crate::features::voice::contract::VOICE_EXTERNAL_CLI_ASR_TIMEOUT_SECS;
+        let (_lock, _env) = crate::platform::test_support::locked_env(&[
+            "PINVOU3_ASR_TIMEOUT_SECS",
+            "PINVOU3_DEEPSPEECH2_TIMEOUT_SECS",
+        ]);
+        // SAFETY: ENV_LOCK held by locked_env above; env writes are
+        // serialized against the other env-writing tests.
+        unsafe {
+            std::env::remove_var("PINVOU3_ASR_TIMEOUT_SECS");
+            std::env::remove_var("PINVOU3_DEEPSPEECH2_TIMEOUT_SECS");
+        }
+        assert_eq!(VOICE_EXTERNAL_CLI_ASR_TIMEOUT_SECS, 300);
+        assert_eq!(local_asr_timeout(), Duration::from_secs(300));
+        // SAFETY: ENV_LOCK held.
+        unsafe { std::env::set_var("PINVOU3_ASR_TIMEOUT_SECS", "45") };
+        assert_eq!(local_asr_timeout(), Duration::from_secs(45));
+        // A non-positive override is not a budget: it falls back to the
+        // shared default rather than disabling the wait.
+        // SAFETY: ENV_LOCK held.
+        unsafe { std::env::set_var("PINVOU3_ASR_TIMEOUT_SECS", "0") };
+        assert_eq!(local_asr_timeout(), Duration::from_secs(300));
+        // SAFETY: ENV_LOCK held.
+        unsafe {
+            std::env::remove_var("PINVOU3_ASR_TIMEOUT_SECS");
+            std::env::set_var("PINVOU3_DEEPSPEECH2_TIMEOUT_SECS", "77");
+        }
+        assert_eq!(local_asr_timeout(), Duration::from_secs(77));
     }
 
     #[test]
