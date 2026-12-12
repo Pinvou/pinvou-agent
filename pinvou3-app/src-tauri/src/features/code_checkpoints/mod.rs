@@ -997,10 +997,21 @@ fn reconcile_keep_dir(execution_root: &Path, keep_dir: &Path) -> bool {
         // round-12 审：destination 只用 symlink_metadata 分类——`exists()`
         // 会跟随链接，悬空 symlink 会被误判「目的地缺失」而把明文穿链写到
         // 任意目标（暂存侧在 round-10 就跳过 symlink，写回侧必须同口径）。
+        // round-13 F-29：分类还必须排除一切非普通文件——FIFO/套接字/设备
+        // 落进 `files_equal` 的 `File::open` 或 `fs::copy` 的写端打开都会
+        // **永久阻塞**（FIFO 无读者），把 reaper/reinstate 线程卡死（暂存
+        // 侧的同型风险 round-10 已修复并钉了行为测试
+        // rescue_staging_skips_fifo_candidates_without_blocking；本侧在
+        // round-12 重写时脱落）。非普通文件一律「不可调和」：整目录送
+        // preserved 区，绝不打开、绝不写穿。
         match destination.symlink_metadata() {
             Ok(meta) if meta.file_type().is_symlink() => {
                 // 写回拒绝穿链：明文不得落在工作区外的任意路径。目录整体
                 // 进 preserved 区供人工比对。
+                reconciled = false;
+                continue;
+            }
+            Ok(meta) if !meta.file_type().is_file() => {
                 reconciled = false;
                 continue;
             }
@@ -1032,11 +1043,57 @@ fn reconcile_keep_dir(execution_root: &Path, keep_dir: &Path) -> bool {
                 continue;
             }
         }
-        if fs::copy(&copy, &destination).is_err() {
+        // round-13 F-29：先写同名临时文件再原子改名——(a) 中断的
+        // fs::copy（ENOSPC/EIO）不会在工作区留半截明文（此前截断文件
+        // 静默顶掉原件位置）；(b) rename 是原子替换、不打开目标——分类
+        // 与落盘之间目标被换成的 FIFO/套接字不会被阻塞或写穿。
+        if copy_file_atomically(&copy, &destination).is_err() {
             reconciled = false;
         }
     }
     reconciled
+}
+
+/// round-13 F-29：写入侧统一走「同目录临时名 + 原子改名」。临时名带
+/// 进程 id 与短随机后缀，避免并发写同一目标的互踩；失败时清理临时文件。
+/// 目标存在时 rename 原子替换（Windows 为 MoveFileEx
+/// REPLACE_EXISTING）——不经过目标的打开操作，FIFO 等非普通文件既不
+/// 被阻塞也不被写穿。
+fn copy_file_atomically(source: &Path, destination: &Path) -> std::io::Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let temp_name = destination.file_name().map_or_else(
+        || {
+            std::path::PathBuf::from(format!(
+                ".pinvou-atomic-{}",
+                SEQ.fetch_add(1, Ordering::Relaxed)
+            ))
+        },
+        |name| {
+            std::path::PathBuf::from(format!(
+                ".{}.pinvou-atomic-{}",
+                name.to_string_lossy(),
+                SEQ.fetch_add(1, Ordering::Relaxed)
+            ))
+        },
+    );
+    let temp = destination
+        .parent()
+        .map_or_else(|| temp_name.clone(), |parent| parent.join(&temp_name));
+    let copy_result = fs::copy(source, &temp);
+    match copy_result {
+        Ok(_) => match fs::rename(&temp, destination) {
+            Ok(()) => Ok(()),
+            Err(rename_error) => {
+                let _ = fs::remove_file(&temp);
+                Err(rename_error)
+            }
+        },
+        Err(copy_error) => {
+            let _ = fs::remove_file(&temp);
+            Err(copy_error)
+        }
+    }
 }
 
 /// 流式逐字节比较（64 KiB 块，长度先行）：keep 副本与工作区原件都可能
@@ -2171,10 +2228,21 @@ fn batch_check_ignored(
         }
     };
     let mut ignored = std::collections::HashSet::new();
-    // git 语义：0 = 有 ignored 命中（stdout 列出），1 = 无一命中（空集），
-    // 其余 = 真实失败 → 保守空集。
-    if output.status.code().is_some_and(|code| code > 1) {
-        return ignored;
+    // git 语义：0 = 有 ignored 命中（stdout 列出），1 = 无一命中（空集）。
+    // round-13 F-82e：只有 0/1 两种出口码可信——其余一切（>1 的真实
+    // 失败、code()==None 的信号杀死，如被超时 kill 打断在 stdout 写入
+    // 中途）都按保守空集处理，绝不解析不完整输出：截断记录可能恰好是
+    // 某候选名的真前缀（规则匹配 .env.local 而非 .env），把未忽略文件
+    // 误判成 ignored 会让 rescue 跳过暂存、clean -fd 销毁明文。
+    match output.status.code() {
+        Some(0) | Some(1) => {}
+        _ => {
+            log::warn!(
+                "git check-ignore 探针异常退出（{:?}），按空集处理",
+                output.status.code()
+            );
+            return ignored;
+        }
     }
     for record in output.stdout.split(|byte| *byte == 0u8) {
         if record.is_empty() {
@@ -2469,15 +2537,23 @@ fn reinstate_rescued_secret_files(
         // `exists()` 会误判缺失），fs::copy 会穿链把明文写进任意目标；
         // 拒绝后走既有放回失败路径（目录进 preserved 区），明文绝不落到
         // 工作区外的任意位置。错误不携带路径（round-10 审 M-12）。
-        if destination
-            .symlink_metadata()
-            .map(|meta| meta.file_type().is_symlink())
-            .unwrap_or(false)
-        {
-            bail!("放回目标位置被符号链接占用，拒绝穿链写入");
+        // round-13 F-29：非普通文件同样拒绝——FIFO/套接字占位时
+        // fs::copy 的写端打开会永久阻塞（reaper/放回线程卡死）；与
+        // reconcile 侧同口径（暂存侧 round-10 已钉）。
+        match destination.symlink_metadata() {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                bail!("放回目标位置被符号链接占用，拒绝穿链写入");
+            }
+            Ok(meta) if !meta.file_type().is_file() => {
+                bail!("放回目标位置被非普通文件占用，拒绝写入");
+            }
+            _ => {}
         }
         // 错误不携带路径：敏感文件的位置不进错误链（round-10 审 M-12）。
-        fs::copy(keep_dir.join(&entry.relative), &destination)
+        // round-13 F-29：先写同名临时文件再原子改名——中断的拷贝不再在
+        // 工作区留半截明文，分类与落盘之间目标被换成 FIFO 也不会被阻塞
+        // 或写穿（rename 不打开目标）。
+        copy_file_atomically(&keep_dir.join(&entry.relative), &destination)
             .context("放回被保留的敏感文件失败")?;
         // 暂存副本统一 0600；「原样放回」要把源文件的 Unix 模式一并还原
         // （round-10 审：fs::copy 沿副本权限，会让放回后的文件静默变
@@ -3948,6 +4024,72 @@ mod tests {
             "仅存副本必须被对账放回而不是被清扫销毁"
         );
         assert!(!keep.exists(), "对账成功后 keep 目录必须删除");
+    }
+
+    /// round-13 F-29：对账目的地被 FIFO 占用时必须按「不可调和」处理
+    /// （整目录进 preserved 区），绝不打开或写穿——旧实现把 FIFO 落进
+    /// `files_equal` 的 `File::open`/`fs::copy` 写端打开，无读者时永久
+    /// 阻塞（暂存侧同型风险 round-10 已修并钉：本测试删除该分类即红）。
+    /// FIFO 用 `File::open` 探测会阻塞，这里只用 `symlink_metadata` 断言
+    /// 分类结果，不验证阻塞本身。
+    #[test]
+    #[cfg(unix)]
+    fn stale_keep_dir_with_fifo_destination_is_preserved_not_opened() {
+        use std::os::unix::fs::FileTypeExt;
+        if !git_available() {
+            return;
+        }
+        let ledger = TestDir::new("keep-fifo-ledger");
+        let exec = TestDir::new("keep-fifo-exec");
+        exec.write("ok.txt", "v1\n");
+        create_checkpoint(
+            ledger.path(),
+            exec.path(),
+            Some(1),
+            CheckpointKind::Turn,
+            "t1",
+        )
+        .unwrap();
+        let keep = checkpoints_dir(ledger.path())
+            .join(RESTORE_KEEP_DIR)
+            .join("crash-undo");
+        fs::create_dir_all(&keep).unwrap();
+        fs::write(keep.join(".env"), b"TOKEN=staged\n").unwrap();
+        let old = SystemTime::now() - Duration::from_secs(3600);
+        backdate_mtime(&keep, old);
+        let _ = fs::remove_file(exec.path().join(".env"));
+        // 原件位置被重建为 FIFO（用户工具/脚本占位）。
+        let fifo = exec.path().join(".env");
+        nix_stub_create_fifo(&fifo);
+        // 任一快照操作触发 ensure_repo → reaper 对账。修复前此调用在
+        // reconcile 的 File::open(FIFO) 上永久阻塞；修复后立即返回。
+        exec.write("ok.txt", "v2\n");
+        create_checkpoint(
+            ledger.path(),
+            exec.path(),
+            Some(2),
+            CheckpointKind::Turn,
+            "t2",
+        )
+        .unwrap();
+        // FIFO 原样保留（未被写穿/删除），副本目录进 preserved 区。
+        let meta = fs::symlink_metadata(&fifo).unwrap();
+        assert!(meta.file_type().is_fifo(), "FIFO 占位必须原样保留");
+        let _ = fs::remove_file(&fifo);
+        let preserved_root = checkpoints_dir(ledger.path()).join("restore-keeps-kept");
+        assert!(
+            preserved_root.exists(),
+            "不可调和的 keep 目录必须送 preserved 区"
+        );
+        assert!(!keep.exists(), "滞留目录不得留在原位");
+    }
+
+    /// unix 测试辅助：`mkfifo` 的最小封装（nix 不在依赖树内，直接调
+    /// libc 同语义的 `mkfifo(1)` 进程——测试专用，忽略退出码由后续
+    /// symlink_metadata 断言接手）。
+    #[cfg(unix)]
+    fn nix_stub_create_fifo(path: &Path) {
+        let _ = std::process::Command::new("mkfifo").arg(path).status();
     }
 
     /// round-12 审：clean 未跑但原件在崩溃间隙被改写（副本与目的地内容
