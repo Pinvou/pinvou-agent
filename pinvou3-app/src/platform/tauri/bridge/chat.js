@@ -281,6 +281,28 @@ function setComposerDraft(value) { return pinvouSharedtauriChat().setComposerDra
   // enqueues synchronously, so 25s only catches a real wedge.
   const STEER_INVOKE_TIMEOUT_MS = 25000;
 
+  // The local transport timer rejects with this exact message (kept a literal
+  // at the reject site: added_time_bounds_source.test.mjs pins that shape).
+  const STEER_TRANSPORT_TIMEOUT = "steer_chat timed out";
+  // The backend's own 20s bound (chat.rs STEER_CHAT_TIMEOUT) rejects with a
+  // raw STRING carrying this prefix — a Tauri command `Err(String)` arrives as
+  // the string itself, so `err.message` is undefined for it. It is a DIFFERENT
+  // verdict from the transport timer: the bound cancels the future at the
+  // foundation's `reserve_owned()` await, BEFORE a permit or registration
+  // exists, so nothing was enqueued and no `chat:steer_dropped` is owed —
+  // non-delivery is proven and the chip may degrade and auto-resend. The
+  // transport timeout's delivery state is unproven, so it must not.
+  const STEER_NOT_ENQUEUED_PREFIX = "steer_chat_not_enqueued:";
+  // → "transport_timeout" | "backend_not_enqueued" | "rejected"
+  function classifySteerFailure(err) {
+    // Error.message first (same convention as the submit-failure classifier
+    // above); a raw string rejection falls through to itself.
+    const text = String((err && err.message) || err || "");
+    if (text === STEER_TRANSPORT_TIMEOUT) return "transport_timeout";
+    if (text.indexOf(STEER_NOT_ENQUEUED_PREFIX) === 0) return "backend_not_enqueued";
+    return "rejected";
+  }
+
   // ── Chat Items (display format for React) ────────────────────────
   function addChatItem(item) {
     item.id = ++context.itemIdSeq;
@@ -574,7 +596,11 @@ function rebuiltQueuedMetaPayload(item, userText) { return pinvouSharedtauriChat
     // The 25s transport timeout leaves delivery UNPROVEN (the engine is
     // typically alive-but-wedged, not gone) — round-26 asto m3: a chip that
     // degraded back to a queued entry must not auto-resend on that verdict.
-    const steerTimedOut = String(err && err.message) === "steer_chat timed out";
+    // The backend's own bound is the opposite verdict (proven non-delivery),
+    // so it keeps the auto-resend and shares only the timed-out CAUSE.
+    const steerFailureKind = classifySteerFailure(err);
+    const steerTimedOut = steerFailureKind === "transport_timeout";
+    const steerTimedOutCause = steerFailureKind !== "rejected";
     const failureQueue = steeredQueueFor(sid);
     const failureIndex = failureQueue ? failureQueue.indexOf(queuedItem) : -1;
     // Snapshot restore is sid-guarded (do not clobber the new session's UI
@@ -628,8 +654,10 @@ function rebuiltQueuedMetaPayload(item, userText) { return pinvouSharedtauriChat
       // 25s-timeout rejection keeps the reason clause accurate (round-25
       // asto minor 5): the engine is typically alive-but-wedged there, so
       // the "session unavailable or engine not running" cause gets its own
-      // timed-out variants instead of misattributing the failure.
-      const steerFailedKey = steerTimedOut
+      // timed-out variants instead of misattributing the failure — the
+      // backend's nothing-enqueued bound included, which is the whole point
+      // of its 5s head start (chat.rs STEER_CHAT_TIMEOUT).
+      const steerFailedKey = steerTimedOutCause
         ? (steerFailureNoticeRestored ? "steerFailedTimedOut" : "steerFailedQueuedTimedOut")
         : (steerFailureNoticeRestored ? "steerFailed" : "steerFailedQueued");
       runSyncOnSession(sid, function () {
@@ -887,7 +915,9 @@ function restoreUiTurnState(consumed) { return pinvouSharedtauriChatN31666().res
             onSteerFailure(queuedItem, sid, steerPreparation, steerInputText, err);
             return {
               ok: false,
-              timedOut: String(err && err.message) === "steer_chat timed out",
+              // Only the transport verdict is unproven; the backend's
+              // nothing-enqueued bound stays a deterministic rejection.
+              timedOut: classifySteerFailure(err) === "transport_timeout",
             };
           }
         ));
