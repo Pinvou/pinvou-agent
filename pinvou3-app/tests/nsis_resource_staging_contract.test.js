@@ -303,6 +303,21 @@ assert.ok(
   (stageScript.match(/Assert-ChildPath -Root /gu) || []).length >= 2,
   "both staging roots (the release root and every staged destination) must stay wired through the containment guard",
 );
+// Round 9: the count above cannot attribute which call mutated — re-pointing
+// the release-root call at $stagingResourcesRoot keeps the count at 2 while
+// the release tree silently loses its containment check. Pin each call's
+// literal arguments (statement-anchored like the sibling guard pins above)
+// so a re-pointed root or a dropped call fails at its own site.
+assert.match(
+  stageScript,
+  /^[^\r\n#]*Assert-ChildPath -Root \$releaseRoot -Path \$stagingRoot/mu,
+  "the release root itself must stay wired through the containment guard with $releaseRoot as the root (literal pin: a re-pointed root keeps the count above green)",
+);
+assert.match(
+  stageScript,
+  /^[^\r\n#]*Assert-ChildPath -Root \$stagingResourcesRoot -Path \$destinationPath/mu,
+  "every staged destination must stay wired through the containment guard with the staging resources root as the root (literal pin)",
+);
 
 assert.match(installerTemplate, /!insertmacro PINVOU_INSTALL_STAGED_RESOURCES/u);
 assert.match(installerTemplate, /!insertmacro PINVOU_UNINSTALL_STAGED_RESOURCES/u);
