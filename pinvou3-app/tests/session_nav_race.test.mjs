@@ -613,7 +613,7 @@ test('a background read that lost the session to the foreground must not commit'
 // ── web 镜像已知缺陷台账──────────────────────
 // 本文件只锁定 tauri lane（platform/tauri/bridge/sessions.js）。web 桥
 // （platform/web/bridge.js）是独立文本镜像。移植时登记的四处 web hydration
-// 缺陷已按当前树核对：其中三处在基座提交 0c06ab52a（"dedupe bridge
+// 缺陷已按当前树核对：其中三处在基座提交 0ca9fb425（"dedupe bridge
 // forwarding and dead state"）中已修复，只剩一处仍活——台账从四处 test.todo
 // 缩减为一处，其余三处改为交叉引用已落地的 web 覆盖。
 //
