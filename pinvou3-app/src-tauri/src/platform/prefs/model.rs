@@ -51,14 +51,273 @@ pub(super) fn trim_url_tail(value: &str) -> String {
     value.trim().trim_end_matches('/').to_string()
 }
 
-pub(crate) fn strip_chat_completions_suffix(value: &str) -> String {
-    let trimmed = trim_url_tail(value);
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.ends_with("/chat/completions") {
-        trimmed[..trimmed.len() - "/chat/completions".len()].to_string()
-    } else {
-        trimmed
+/// 身份键的模型规范线（review P2，作用域化别名）：trim；仅当 preset 属于
+/// 本地家族（`local_vllm`——唯一会跑 Ollama 命名约定的 lane，其探测丰富
+/// 器把裸名解析为规范 `{name}:latest`）时再小写并剥一个尾 `:latest`。
+/// custom/云网关对精确 ID 定义各自语义——精确匹配网关（如 FastChat 可同
+/// 时注册 `Foo` 与 `foo` 两个不同 ID 并按精确匹配校验）要求保留精确大小
+/// 写，不做任何别名折叠——同一网关的精确 ID 与带 `:latest` 字面量后缀
+/// 的 ID 是两条合法配置。
+pub(crate) fn canonical_model_id(model: &str, preset: ModelPreset) -> String {
+    let trimmed = model.trim();
+    if preset == ModelPreset::LocalVllm {
+        let id = trimmed.to_lowercase();
+        return id.strip_suffix(":latest").map(str::to_owned).unwrap_or(id);
     }
+    trimmed.to_owned()
+}
+
+/// 双线身份比较（review P2 round-35，跨表单精确同一性）：端点+路由一致
+/// 的前提下，精确字节相等即同一配置——Local `MiXeD` 与 custom `MiXeD` 是
+/// 同一 wire ID 的同一落点（同 URL 同路由），无论表单都算一条；否则仅当
+/// 两侧都是本地家族时按 lane 规范线（大小写 + 一层 `:latest`）折叠——
+/// custom 的 `Foo`/`foo` 大小写变体与跨表单的 `llama3`(local)/`LLAMA3`
+/// (custom) 保持各自独立。
+pub(crate) fn identity_ids_conflict(
+    a_model: &str,
+    a_preset: ModelPreset,
+    b_model: &str,
+    b_preset: ModelPreset,
+) -> bool {
+    if a_model.trim() == b_model.trim() {
+        return true;
+    }
+    a_preset == ModelPreset::LocalVllm
+        && b_preset == ModelPreset::LocalVllm
+        && canonical_model_id(a_model, a_preset) == canonical_model_id(b_model, b_preset)
+}
+
+pub(crate) fn strip_chat_completions_suffix(value: &str) -> String {
+    // 幂等折叠（review P2，三重后缀证人）：归一化在多个阶段各跑一次
+    // （save_model_inner 的 normalize_model_record、upsert_model 的记录
+    // 三连、save_unlocked 的整列表 normalize_saved_model_metadata）——单条
+    // strip 让每阶段只剥一个后缀，`destination_conflicts` 用同一规范线比较
+    // 的是中间态 URL（`/v1/chat/completions`），漏判会在持久化终点与既有
+    // `/v1` 身份相撞的编辑。循环剥到无后缀为止（每轮剥后重trim 尾斜杠，
+    // 与多阶段持久化的实际折叠结果逐字节一致），身份在任一阶段都取终态。
+    let mut trimmed = trim_url_tail(value);
+    loop {
+        let lower = trimmed.to_ascii_lowercase();
+        if !lower.ends_with("/chat/completions") {
+            break;
+        }
+        trimmed = trim_url_tail(&trimmed[..trimmed.len() - "/chat/completions".len()]);
+    }
+    trimmed
+}
+
+/// 身份键的端点规范线：strip `/chat/completions` 后缀 → 去尾斜杠 →
+/// scheme+host 小写并省略默认端口。userinfo 与路径保持原始大小写：前者可能
+/// 是大小写敏感的凭据，后者可能是租户/资源 id。与前端 `normalizeBaseUrlKey`
+/// 使用同一契约。
+pub(crate) fn canonical_url_key(value: &str) -> String {
+    let trimmed = trim_url_tail(&strip_chat_completions_suffix(value));
+    let Some(scheme_end) = trimmed.find("://") else {
+        return trimmed.to_lowercase();
+    };
+    let scheme = trimmed[..scheme_end].to_ascii_lowercase();
+    let authority_start = scheme_end + "://".len();
+    let authority_len = trimmed[authority_start..]
+        .find('/')
+        .unwrap_or(trimmed.len() - authority_start);
+    let authority_end = authority_start + authority_len;
+    let authority = &trimmed[authority_start..authority_end];
+    let host_start = authority.rfind('@').map(|index| index + 1).unwrap_or(0);
+    let host_port = authority[host_start..].to_ascii_lowercase();
+    let host_port = strip_default_port(&host_port, &scheme);
+    let mut key = String::with_capacity(trimmed.len());
+    key.push_str(&scheme);
+    key.push_str("://");
+    key.push_str(&authority[..host_start]);
+    key.push_str(host_port);
+    key.push_str(&trimmed[authority_end..]);
+    key
+}
+
+fn strip_default_port<'a>(host_port: &'a str, scheme: &str) -> &'a str {
+    let default_port = match scheme {
+        "http" => "80",
+        "https" => "443",
+        _ => return host_port,
+    };
+    let host_len = if host_port.starts_with('[') {
+        let Some(bracket) = host_port.find(']') else {
+            return host_port;
+        };
+        bracket + 1
+    } else {
+        if host_port.matches(':').count() != 1 {
+            return host_port;
+        }
+        host_port.rfind(':').unwrap_or(host_port.len())
+    };
+    if host_port[host_len..].strip_prefix(':') == Some(default_port) {
+        &host_port[..host_len]
+    } else {
+        host_port
+    }
+}
+
+/// Official-OpenAI endpoint check for the identity's route dimension
+/// (round-16, zhuowp P2). The remap must not silently switch a hand-edited
+/// `preset = "openai"` (or vendor-stamped) record pointed at an aggregator
+/// or private host: those keep the Chat wire today, and a
+/// strictly-Responses-only feature set is exactly what the
+/// `openai_responses` preset group is the explicit opt-in for. Moved here
+/// from bridge.rs (2026-12-06) so `SavedModel::effective_route` and the
+/// engine's `uses_responses_wire` share one definition — features→platform
+/// 依赖方向允许 prefs 定义、bridge 消费。
+pub(crate) fn is_official_openai_base_url(base_url: &str) -> bool {
+    // Lowercase before stripping the `/v1` suffix: the strip is
+    // case-sensitive, so `https://api.openai.com/V1` (an odd-but-legitimate
+    // spelling of the official host) must normalize to the official form
+    // rather than silently keep the Chat wire for a GPT id.
+    let normalized = base_url
+        .trim()
+        .trim_end_matches('/')
+        .to_ascii_lowercase()
+        .trim_end_matches("/v1")
+        .to_string();
+    matches!(normalized.as_str(), "https://api.openai.com")
+}
+
+/// Official-DeepSeek endpoint check — the provider-selection FIRST arm
+/// (`bridge::provider` returns `deepseek` before any vendor metadata is
+/// read, and the Responses remap stays suppressed there). Moved here from
+/// bridge.rs (2026-12-09) so the identity fold
+/// (`SavedModel::effective_route`) and the dispatch share one definition,
+/// the same single-source pattern as [`is_official_openai_base_url`] —
+/// otherwise an `openai_compatible` record carrying a retained
+/// `vendor = claude` stamp and a Deepseek-preset record for the same
+/// official base fold to DIFFERENT identities while the dispatch sends
+/// both down the same DeepSeek Chat wire (two selectable rows for one
+/// runtime route).
+pub(crate) fn is_official_deepseek_base_url(base_url: &str) -> bool {
+    // Verbatim move from bridge.rs (normalization order preserved: the
+    // suffix strips stay case-sensitive and lowercase runs last).
+    // api.deepseeki.com used to be in this list; removed on 2026-09-11:
+    // the official documentation never listed the domain, and the
+    // community reported it as a non-resolvable unofficial domain
+    // (deepseek-ai/awesome-deepseek-agent#311), so it must not trigger the
+    // official DeepSeek provider/model-name rewriting.
+    let normalized = base_url
+        .trim()
+        .trim_end_matches('/')
+        .trim_end_matches("/beta")
+        .trim_end_matches("/v1")
+        .to_ascii_lowercase();
+    matches!(normalized.as_str(), "https://api.deepseek.com")
+}
+
+/// Maps a recognized explicit mode to the wire selected by the engine.
+/// `openai_responses` selects Responses. Chat and Messages declarations only
+/// suppress Responses; the final provider is still resolved vendor-before-
+/// preset, so `anthropic` and `anthropic_messages` select Messages only when
+/// the provider actually is Anthropic. Unknown metadata returns `None`, and
+/// the caller uses the same derived route as the engine's compatibility path.
+/// Frontend mirror: `effectiveRouteKey` in endpoint-model-picker-logic.js.
+pub(crate) fn canonical_route_key(
+    mode: &str,
+    preset: ModelPreset,
+    vendor: Option<&str>,
+) -> Option<String> {
+    match mode {
+        "openai_responses" => Some("openai_responses".to_string()),
+        "chat" | "full_chat_completions" | "anthropic" | "anthropic_messages" => {
+            let lowered = vendor
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(|value| value.to_ascii_lowercase());
+            Some(match lowered.as_deref().and_then(vendor_provider) {
+                Some("anthropic") => "anthropic_messages".to_string(),
+                Some(_) => String::new(),
+                None => preset_route_key(preset),
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Preset-owned route of the dispatch's final fallback (the wire a record
+/// rides when no recognized vendor claims it).
+fn preset_route_key(preset: ModelPreset) -> String {
+    if preset == ModelPreset::Anthropic {
+        "anthropic_messages".to_string()
+    } else {
+        String::new()
+    }
+}
+
+/// Single source of the vendor→provider table the engine dispatch resolves
+/// BEFORE the preset match (`bridge.rs Bridge::provider`). `None` = the
+/// vendor is not recognized and the dispatch continues to the preset — the
+/// identity fold (`canonical_route_key`) must treat it the same way. The
+/// siliconflow CN fork is resolved by the caller (it needs the base URL);
+/// both spellings ride the Chat wire either way.
+/// Mechanical cross-language pin: endpoint_model_picker.test.mjs extracts
+/// the match-arm spellings below and compares them with the JS map.
+pub(crate) fn vendor_provider(vendor_lowered: &str) -> Option<&'static str> {
+    match vendor_lowered {
+        "deepseek" => Some("deepseek"),
+        "kimi" | "moonshot" => Some("moonshot"),
+        "glm" | "zai" | "zhipu" => Some("zai"),
+        "minimax" => Some("minimax"),
+        // Aggregators have dedicated foundation routes
+        // (reasoning_content replay, thinking toggle at off, and
+        // OpenRouter's effort passthrough); routing by the saved
+        // vendor keeps those semantics instead of degrading to the
+        // generic openai wire (catalog groups added 2026-09-28).
+        "openrouter" => Some("openrouter"),
+        "siliconflow" => Some("siliconflow"),
+        "mimo" | "xiaomi" | "xiaomi-mimo" => Some("xiaomi-mimo"),
+        "doubao" | "volcengine" => Some("volcengine"),
+        // Anthropic uses the foundation's built-in anthropic provider
+        // (native Messages protocol, x-api-key auth) and must not fall
+        // into the OpenAI Chat Completions route.
+        "anthropic" | "claude" => Some("anthropic"),
+        "xai" | "grok" => Some("xai"),
+        // DashScope, Tencent Coding Plan, and Gemini have no
+        // corresponding built-in provider yet; keep the OpenAI Chat
+        // Completions wire route (Gemini officially offers an
+        // OpenAI-compatible endpoint), with the explicit
+        // reasoning_stream_style below preserving the separate
+        // thinking field.
+        "qwen" | "tencent" | "openai" | "gemini" | "google" => Some("openai"),
+        _ => None,
+    }
+}
+
+/// GPT-model predicate for "the Responses API supports function calling"
+/// under OpenAI's official wording (whether the OpenAI preset switches to
+/// the Responses wire for a model id).
+///
+/// Scope = Pinvou catalog ∩ official OpenAI Responses support (verified
+/// 2026-09-29 against the per-model pages,
+/// developers.openai.com/api/docs/models/*: every model's endpoint table
+/// lists `v1/responses` Supported with supported features including
+/// function_calling):
+/// - gpt-6 family (sol/luna/astra and later gpt-6* names): astra's tool
+///   calling is Responses-only, and sol/luna support function calling on the
+///   Chat protocol only at effort=none;
+/// - gpt-5.6 family (sol/terra/luna and date snapshots), gpt-5.5 family
+///   (incl. -pro and date snapshots, matching the base
+///   `is_openai_gpt_55_api_model` snapshot rule), and gpt-5.4-mini.
+/// Hand-typed ids outside the catalog (possibly Chat-only legacy models) do
+/// not match and keep the Chat wire; endpoints that must force Responses
+/// should use the dedicated `openai_responses` preset.
+/// Frontend mirrors: model-catalog.js `isOpenaiResponsesWireModel` (the
+/// tier UI depends on it) and endpoint-model-picker-logic.js
+/// `isOpenaiResponsesWireModelId` (the identity fold depends on it;
+/// endpoint_model_picker.test.mjs pins the prefix sets equal mechanically).
+/// Moved here from bridge.rs (2026-12-06) alongside
+/// [`is_official_openai_base_url`] — one definition shared by
+/// `SavedModel::effective_route` and the engine's `uses_responses_wire`.
+pub(crate) fn openai_responses_wire_model(model: &str) -> bool {
+    let lower = model.trim().to_ascii_lowercase();
+    lower.starts_with("gpt-6")
+        || lower.starts_with("gpt-5.6")
+        || lower.starts_with("gpt-5.5")
+        || lower.starts_with("gpt-5.4-mini")
 }
 
 pub(super) fn migrated_minimax_base_url(value: &str) -> Option<String> {

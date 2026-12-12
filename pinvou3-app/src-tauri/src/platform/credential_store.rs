@@ -251,6 +251,19 @@ impl std::error::Error for CredentialError {}
 
 pub trait CredentialStore {
     fn get(&self, reference: &CredentialReference) -> Result<Option<String>, CredentialError>;
+    /// Authoritative read for transactional snapshots (review P2): must
+    /// reflect the SHARED backend state rather than any process-local
+    /// cache. `SystemCredentialStore` overrides this to skip VALUE_CACHE
+    /// (its process-local cache survives other processes' committed
+    /// writes, so a cached capture would restore a stale value over the
+    /// last committed one on rollback); stores without a cache boundary
+    /// keep the default, which is authoritative by construction.
+    fn get_authoritative(
+        &self,
+        reference: &CredentialReference,
+    ) -> Result<Option<String>, CredentialError> {
+        self.get(reference)
+    }
     fn set(&self, reference: &CredentialReference, value: &str) -> Result<(), CredentialError>;
     fn delete(&self, reference: &CredentialReference) -> Result<(), CredentialError>;
     /// Whether `reference.service`'s reads are currently served by the
@@ -451,27 +464,31 @@ impl SystemCredentialStore {
             .cloned()
             .collect()
     }
-}
 
-impl std::fmt::Debug for SystemCredentialStore {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SystemCredentialStore").finish()
-    }
-}
-
-impl CredentialStore for SystemCredentialStore {
-    fn get(&self, reference: &CredentialReference) -> Result<Option<String>, CredentialError> {
+    /// Shared read path: `bypass_cache = false` keeps the prompt-avoidance
+    /// cache semantics (fast path + double-check); `true` skips both cache
+    /// lookups and reads the shared backend directly (the authoritative
+    /// snapshot the transactional capture needs), while still taking the
+    /// per-key lock and writing the observed value back so the cache ends
+    /// up coherent with the backend.
+    fn get_with_cache_policy(
+        &self,
+        reference: &CredentialReference,
+        bypass_cache: bool,
+    ) -> Result<Option<String>, CredentialError> {
         let cache_key = (reference.service.clone(), reference.account.clone());
         // 快路径:命中进程级缓存(含"已知不存在"的 None)即直接返回,不触碰 Keychain —— 这是
         // macOS ad-hoc 签名下避免反复弹窗的关键(见 VALUE_CACHE 注释)。
-        if let Ok(cache) = value_cache().lock() {
-            if let Some(cached) = cache.get(&cache_key) {
-                log::info!(
-                    "[credential_store] get cache hit service={} account={}",
-                    reference.service,
-                    reference.account
-                );
-                return Ok(cached.clone());
+        if !bypass_cache {
+            if let Ok(cache) = value_cache().lock() {
+                if let Some(cached) = cache.get(&cache_key) {
+                    log::info!(
+                        "[credential_store] get cache hit service={} account={}",
+                        reference.service,
+                        reference.account
+                    );
+                    return Ok(cached.clone());
+                }
             }
         }
         // 未命中:取 per-key 锁,在持锁临界区内"再次检查缓存(double-check)→ 访问 Keychain
@@ -479,14 +496,16 @@ impl CredentialStore for SystemCredentialStore {
         let lock = key_lock_for(&reference.service, &reference.account);
         let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         // double-check:另一线程可能刚把结果写入缓存,命中即避免重复访问 Keychain/重复弹窗。
-        if let Ok(cache) = value_cache().lock() {
-            if let Some(cached) = cache.get(&cache_key) {
-                log::info!(
-                    "[credential_store] get cache hit (double-check) service={} account={}",
-                    reference.service,
-                    reference.account
-                );
-                return Ok(cached.clone());
+        if !bypass_cache {
+            if let Ok(cache) = value_cache().lock() {
+                if let Some(cached) = cache.get(&cache_key) {
+                    log::info!(
+                        "[credential_store] get cache hit (double-check) service={} account={}",
+                        reference.service,
+                        reference.account
+                    );
+                    return Ok(cached.clone());
+                }
             }
         }
         let started_at = Instant::now();
@@ -511,12 +530,43 @@ impl CredentialStore for SystemCredentialStore {
             started_at.elapsed().as_millis()
         );
         // 仅缓存 Ok 结果(含 Ok(None));Err 不缓存,允许下次重试自愈。
+        // 文件回退中的 None 可能只是 OS keyring 不可达,不能用它覆盖
+        // 进程里仍可用的旧凭据。
         if let Ok(value) = &result {
-            if let Ok(mut cache) = value_cache().lock() {
+            if (value.is_some() || !self.os_keyring_unreachable(reference))
+                && let Ok(mut cache) = value_cache().lock()
+            {
                 cache.insert(cache_key, value.clone());
             }
         }
         result
+    }
+}
+
+impl std::fmt::Debug for SystemCredentialStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SystemCredentialStore").finish()
+    }
+}
+
+impl CredentialStore for SystemCredentialStore {
+    fn get(&self, reference: &CredentialReference) -> Result<Option<String>, CredentialError> {
+        self.get_with_cache_policy(reference, false)
+    }
+
+    /// Authoritative override (review P2): skips both VALUE_CACHE lookups —
+    /// the process-local cache survives other processes' committed writes
+    /// (GUI and CLI share the persisted credential reference against the
+    /// same backend), so a cached capture would let a failed commit's
+    /// recovery restore a stale locally-observed value over the last
+    /// committed one. The backend read itself keeps the per-key lock and
+    /// writes the observed value back into the cache, so the cache ends up
+    /// coherent with the shared backend after an authoritative read.
+    fn get_authoritative(
+        &self,
+        reference: &CredentialReference,
+    ) -> Result<Option<String>, CredentialError> {
+        self.get_with_cache_policy(reference, true)
     }
 
     fn set(&self, reference: &CredentialReference, value: &str) -> Result<(), CredentialError> {
@@ -1295,6 +1345,147 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
     }
 
+    /// The transactional capture must read AUTHORITATIVE backend state, not
+    /// the process-local VALUE_CACHE (review P2): the GUI and CLI are
+    /// separate processes sharing the persisted credential reference and
+    /// the same backend. Sequence: this process warms the cache with A,
+    /// an external writer commits B straight into the shared backend (its
+    /// own process cache, our shared file), and only then does this
+    /// process's replacement capture run — `get` still answers stale A
+    /// while `get_authoritative` reads B. Verified absence: an external
+    /// delete must read back as None (not the cached stale Some) so the
+    /// fail-closed capture treats the reference as genuinely absent.
+    #[test]
+    fn authoritative_capture_reads_the_backend_not_the_process_cache() {
+        let (_lock, _env) = crate::platform::test_support::locked_env(&[
+            "CODEWHALE_SECRET_BACKEND",
+            "CODEWHALE_HOME",
+        ]);
+        let home = std::env::temp_dir().join(format!(
+            "pinvou3-authoritative-capture-{}-{}",
+            std::process::id(),
+            crate::platform::paths::tests::unique_suffix()
+        ));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        // SAFETY: locked_env holds platform::paths::tests::ENV_LOCK; env
+        // writes are serialized in-process.
+        unsafe {
+            std::env::set_var("CODEWHALE_SECRET_BACKEND", "file");
+            std::env::set_var("CODEWHALE_HOME", &home);
+        }
+
+        let reference = CredentialReference::for_model("authoritative-capture");
+        let store = SystemCredentialStore::new();
+        // Warm the process cache with A (set writes the backend AND the cache).
+        store.set(&reference, "A").expect("warm set succeeds");
+
+        // The external writer commits B straight into the shared backend,
+        // bypassing THIS process's VALUE_CACHE entirely (separate process).
+        let external = codewhale_secrets::Secrets::file_backed();
+        external
+            .set(&reference.account, "B")
+            .expect("external write succeeds");
+
+        // The plain get answers from the process cache (stale A).
+        assert_eq!(
+            store.get(&reference).expect("cached get succeeds"),
+            Some("A".to_string()),
+            "the warmed cache must serve the stale locally observed value"
+        );
+        // The transactional capture reads the authoritative committed value.
+        assert_eq!(
+            store
+                .get_authoritative(&reference)
+                .expect("authoritative get succeeds"),
+            Some("B".to_string()),
+            "the capture must read the last committed value, not the process cache"
+        );
+
+        // Verified absence: the authoritative read above wrote B back into
+        // the cache, so the external delete makes THAT value stale — the
+        // plain get still answers B while the authoritative read reports
+        // the verified absence.
+        external
+            .delete(&reference.account)
+            .expect("external delete succeeds");
+        assert_eq!(
+            store.get(&reference).expect("cached get succeeds"),
+            Some("B".to_string()),
+            "the refreshed cache serves the pre-delete value"
+        );
+        assert_eq!(
+            store
+                .get_authoritative(&reference)
+                .expect("authoritative get succeeds"),
+            None,
+            "verified absence must read as None, not the cached stale Some"
+        );
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn ambiguous_fallback_miss_preserves_the_cached_secret() {
+        let (_lock, _env) = crate::platform::test_support::locked_env(&[
+            "CODEWHALE_SECRET_BACKEND",
+            "CODEWHALE_HOME",
+        ]);
+        let home = std::env::temp_dir().join(format!(
+            "pinvou3-fallback-cache-{}-{}",
+            std::process::id(),
+            crate::platform::paths::tests::unique_suffix()
+        ));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        // SAFETY: locked_env holds platform::paths::tests::ENV_LOCK.
+        unsafe {
+            std::env::set_var("CODEWHALE_SECRET_BACKEND", "file");
+            std::env::set_var("CODEWHALE_HOME", &home);
+        }
+        let reference = CredentialReference::for_model("fallback-cache");
+        let store = SystemCredentialStore::new();
+        store.set(&reference, "working").expect("warm set succeeds");
+        codewhale_secrets::Secrets::file_backed()
+            .delete(&reference.account)
+            .expect("external delete succeeds");
+        store
+            .fallback_services
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(reference.service.clone(), ());
+
+        assert_eq!(
+            store
+                .get_authoritative(&reference)
+                .expect("fallback read succeeds"),
+            None,
+            "the fallback cannot see the OS-keyring secret"
+        );
+        assert_eq!(
+            store.get(&reference).expect("cached get succeeds"),
+            Some("working".to_string()),
+            "an ambiguous miss must not discard the usable cached secret"
+        );
+
+        store
+            .fallback_services
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&reference.service);
+        assert_eq!(
+            store
+                .get_authoritative(&reference)
+                .expect("authoritative read succeeds"),
+            None
+        );
+        assert_eq!(
+            store.get(&reference).expect("cached get succeeds"),
+            None,
+            "a verified absence still clears the cache"
+        );
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
     #[test]
     fn ima_reference_uses_separate_service() {
         let reference = CredentialReference::for_ima_secret("api_key");
@@ -1347,6 +1538,12 @@ pub struct RecordingCredentialStore {
     ops: std::sync::Mutex<Vec<String>>,
     fail_set: std::sync::Mutex<bool>,
     fail_delete: std::sync::Mutex<bool>,
+    fail_get: std::sync::Mutex<bool>,
+    keyring_unreachable: std::sync::Mutex<bool>,
+    // Pre-existing keyring entries for `get` (label → value): lets a test
+    // exercise the Replace arm's previous-secret capture without a real
+    // keyring.
+    seeded: std::sync::Mutex<Vec<(String, String)>>,
 }
 
 #[cfg(test)]
@@ -1356,11 +1553,23 @@ impl RecordingCredentialStore {
             ops: std::sync::Mutex::new(Vec::new()),
             fail_set: std::sync::Mutex::new(false),
             fail_delete: std::sync::Mutex::new(false),
+            fail_get: std::sync::Mutex::new(false),
+            keyring_unreachable: std::sync::Mutex::new(false),
+            seeded: std::sync::Mutex::new(Vec::new()),
         }
     }
 
     pub fn ops(&self) -> Vec<String> {
         self.ops.lock().expect("recording ops lock").clone()
+    }
+
+    /// Seeds an existing keyring entry so a later `get` observes it (the
+    /// Replace arm's previous-secret capture lane).
+    pub fn seed(&self, label: &str, value: &str) {
+        self.seeded
+            .lock()
+            .expect("recording seed lock")
+            .push((label.to_string(), value.to_string()));
     }
 
     /// Makes every `set` fail, so tests can force a mid-transaction failure
@@ -1370,8 +1579,22 @@ impl RecordingCredentialStore {
         *self.fail_set.lock().expect("recording fail lock") = true;
     }
 
+    /// Injects a `get` read failure (the Replace arm's previous-secret
+    /// capture lane must refuse the replacement instead of treating the
+    /// unreadable secret as absent).
+    pub fn fail_get(&self) {
+        *self.fail_get.lock().expect("recording fail lock") = true;
+    }
+
     pub fn fail_delete(&self) {
         *self.fail_delete.lock().expect("recording fail lock") = true;
+    }
+
+    pub fn set_keyring_unreachable(&self) {
+        *self
+            .keyring_unreachable
+            .lock()
+            .expect("recording fail lock") = true;
     }
 
     fn label(reference: &CredentialReference) -> String {
@@ -1381,12 +1604,35 @@ impl RecordingCredentialStore {
 
 #[cfg(test)]
 impl CredentialStore for RecordingCredentialStore {
-    fn get(&self, _reference: &CredentialReference) -> Result<Option<String>, CredentialError> {
+    /// Records the authoritative lane separately so caller pins can assert
+    /// the transactional capture goes through it (the cache-bypass wiring).
+    fn get_authoritative(
+        &self,
+        reference: &CredentialReference,
+    ) -> Result<Option<String>, CredentialError> {
+        self.ops
+            .lock()
+            .expect("recording ops lock")
+            .push("get_authoritative".to_string());
+        self.get(reference)
+    }
+
+    fn get(&self, reference: &CredentialReference) -> Result<Option<String>, CredentialError> {
         self.ops
             .lock()
             .expect("recording ops lock")
             .push("get".to_string());
-        Ok(None)
+        if *self.fail_get.lock().expect("recording fail lock") {
+            return Err(CredentialError::new("injected get failure"));
+        }
+        let label = Self::label(reference);
+        Ok(self
+            .seeded
+            .lock()
+            .expect("recording seed lock")
+            .iter()
+            .find(|(seeded_label, _)| *seeded_label == label)
+            .map(|(_, value)| value.clone()))
     }
 
     fn set(&self, reference: &CredentialReference, value: &str) -> Result<(), CredentialError> {
@@ -1410,5 +1656,12 @@ impl CredentialStore for RecordingCredentialStore {
             return Err(CredentialError::new("injected delete failure"));
         }
         Ok(())
+    }
+
+    fn os_keyring_unreachable(&self, _reference: &CredentialReference) -> bool {
+        *self
+            .keyring_unreachable
+            .lock()
+            .expect("recording fail lock")
     }
 }

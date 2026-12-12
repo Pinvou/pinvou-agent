@@ -93,6 +93,9 @@ async function getImageInputCapability(...args) { return pinvouSharedtauriSettin
   // overwrite a newer one (audit b). The last request sequence wins.
   let modelsLoadSeq = 0;
 async function loadModels() { return pinvouSharedtauriSettings().loadModels(); }
+function readPublishedModelsEvidence() { return pinvouSharedtauriSettings().readPublishedModelsEvidence(); }
+function readLastSuccessfulModelsEvidence() { return pinvouSharedtauriSettings().readLastSuccessfulModelsEvidence(); }
+function readModelsReadGeneration() { return pinvouSharedtauriSettings().readModelsReadGeneration(); }
   // model 对象字段须与 Rust 侧 SavedModel 的 serde 契约逐字段一致(snake_case):
   // 字段清单以 src-tauri/src/platform/prefs/mod.rs 的 SavedModel 定义为准,此处
   // 不逐一列举以免两处漂移。
@@ -102,11 +105,94 @@ async function loadModels() { return pinvouSharedtauriSettings().loadModels(); }
    // 100x IPC storm. The caller reloads once via reloadSavedModels() when the
    // loop finishes. Default (no options) keeps the save-then-refresh chain
    // every single-row caller relies on.
-   await invoke("save_model", { model });
-   if (options && options.deferRefresh) return;
-   await loadModels();
+   // options.editIntent (review P2): the editor passes the edit-vs-add
+   // intent through to the native writer — an edit whose selected id has
+   // vanished must be rejected, not folded into an identity hit. The key
+   // is camelCase: Tauri's top-level command arguments decode under their
+   // camelCase spelling (the same convention probe_local_server_kind's
+   // baseUrl/modelId/noAuth payload uses); a snake_case key decodes as
+   // absent and the native guard would never fire.
+   await invoke("save_model", { model, editIntent: !!(options && options.editIntent) });
+   if (options && options.deferRefresh) return { refresh: 'deferred' };
+   // Chain-end verdict (review P2, late compound-save completion): loadModels
+   // starts AFTER the upsert resolves, so an ACCEPTED response is a confirmed
+   // post-upsert observation. A successful accepted list that lacks the
+   // saved identity means the record was deleted inside the refresh tail —
+   // the caller must not book that identity into its settled-but-unlisted
+   // registry, because no later successful list can ever contain it and the
+   // reservation would block a legitimate re-add until reload. A failed
+   // accepted read keeps the caller booking (protect the genuinely committed
+   // but unlisted save, r3 lane G) while granting the absence floor: any
+   // later accepted successful list reflects a read that started after this
+   // chain's loadModels started, i.e. after the upsert, so an absent
+   // identity there is a deleted one.
+   // A SUPERSEDED read (review round 10 P2: a concurrent newer loadModels
+   // started before ours resolved — last-write-wins discards our response
+   // without publishing anything) publishes nothing — but the chain-end
+   // state may meanwhile have been republished by that newer request's own
+   // accepted response (review round 11 P2: N+1 lands [B,A], the user then
+   // deletes A whose newer refresh lands [B], and only then does our tail
+   // finish — the published world is a confirmed post-upsert post-delete
+   // observation, and treating our superseded read as "no evidence" would
+   // strand the reservation for a record the accepted list already proves
+   // deleted). Classify by published generation: when the last accepted
+   // publication used a seq GREATER than our own request's seq, it started
+   // after our chain handed its seq — i.e. after the upsert completed — so
+   // it is a confirmed post-upsert observation and its absence IS deletion;
+   // otherwise the published world predates our read (still the pre-upsert
+   // accepted write) and absence there is not evidence. A failed published
+   // read stays without evidence too.
+   // The superseded classification must read LIVE evidence (review round 12
+   // P2): the discarded return's published* fields are a snapshot captured
+   // when loadModels returned — publications accepted DURING the remaining
+   // refresh below (that newer chain's own accepted read, the user's delete
+   // of the just-saved record) are invisible to it, so the original schedule
+   // (N returns discarded first; N+1 and the delete publish while get_settings
+   // is still pending) still stranded the reservation. Read the shared
+   // closure's current accepted state at chain completion instead: no extra
+   // read is issued and the request sequence stays fixed; the publication
+   // counter is monotonic, so the live values never lag the snapshot.
+   // Round-36 review (zhuowp P2-3, confirmed deletion through the rest of
+   // a single save): the ACCEPTED tail list can still be an EARLIER
+   // present row — a newer accepted read may confirm a deletion while the
+   // chain is still completing, and a later display refresh failing does
+   // not un-publish that confirmation. Snapshot the accepted state before
+   // the tail and classify against the retained evidence at completion:
+   // whenever the newest accepted publication moved past our pre-tail
+   // read, its list outranks the stale tail row.
+   const evidenceBeforeTail = readLastSuccessfulModelsEvidence();
+   const tail = await loadModels();
+   const superseded = !tail || !tail.accepted;
+   const listFailed = !superseded && tail.failed === true;
+   // (classification below reconciles against the retained accepted state —
+   // restored after the mutation verification)
    await loadSettings();
    await loadEffectiveModelConfig();
+   if (superseded) {
+     // Round-36 review (J+zhuowp P2, round two): a FAILED display read
+     // (fallback/catch) clears the display list yet still advances the
+     // published seq — the published evidence cannot distinguish a
+     // confirmed deletion from a swallowed display failure. Reconcile the
+     // superseded completion against the last SUCCESSFUL read (kept with
+     // its own request order, independently of the display failure): if it
+     // covers our request (newer seq) and omits the identity, the deletion
+     // is confirmed even though the latest display read failed.
+     const live = readLastSuccessfulModelsEvidence();
+     if (live.seq > tail.requestedSeq) {
+       return { refresh: 'ok', models: live.models, requestedSeq: live.seq };
+     }
+     return { refresh: 'superseded', requestedSeq: tail.requestedSeq };
+   }
+   // Round-36 review (zhuowp P2-3): the same reconciliation for accepted
+   // completions — if a successful read newer than our pre-tail snapshot
+   // already classified the identity, its list outranks our tail outcome.
+   const evidenceAfter = readLastSuccessfulModelsEvidence();
+   if (evidenceAfter.seq > evidenceBeforeTail.seq) {
+     return { refresh: 'ok', models: evidenceAfter.models, requestedSeq: evidenceAfter.seq };
+   }
+   return listFailed
+     ? { refresh: 'failed', requestedSeq: tail.requestedSeq }
+     : { refresh: 'ok', models: tail.models, requestedSeq: tail.requestedSeq };
  }
 // Post-batch refresh twin of saveModel's reload tail (round-1 review M9):
 // exactly the three loaders the save chain runs, executed once for the whole
@@ -248,6 +334,9 @@ async function probeEndpointModels(request) { return pinvouSharedtauriSettings()
       discoverLocalVllm,
       getImageInputCapability,
       loadModels,
+      readPublishedModelsEvidence,
+      readLastSuccessfulModelsEvidence,
+      readModelsReadGeneration,
       saveModel,
       reloadSavedModels,
       revealModelApiKey,

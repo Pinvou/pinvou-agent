@@ -19,6 +19,9 @@ pub(crate) use crate::features::runtime_bundle::platform as bundle;
 use crate::features::sessions;
 pub use crate::platform::paths;
 pub use crate::platform::prefs;
+use crate::platform::prefs::{
+    is_official_deepseek_base_url, is_official_openai_base_url, openai_responses_wire_model,
+};
 
 use std::{collections::HashMap, path::PathBuf, sync::Arc};
 
@@ -232,40 +235,12 @@ fn configure_provider(
     }
 }
 
-fn is_official_deepseek_base_url(base_url: &str) -> bool {
-    let normalized = base_url
-        .trim()
-        .trim_end_matches('/')
-        .trim_end_matches("/beta")
-        .trim_end_matches("/v1")
-        .to_ascii_lowercase();
-    // api.deepseeki.com used to be in this list; removed on 2026-09-11: the
-    // official documentation never listed the domain, and the community
-    // reported it as a non-resolvable unofficial domain
-    // (deepseek-ai/awesome-deepseek-agent#311),
-    // so it must not trigger the official DeepSeek provider/model-name
-    // rewriting.
-    matches!(normalized.as_str(), "https://api.deepseek.com")
-}
-
-/// Official-OpenAI endpoint check for the Responses remap. The remap must not
-/// silently switch a hand-edited `preset = "openai"` (or vendor-stamped)
-/// record pointed at an aggregator or private host: those keep the Chat wire
-/// today, and a strictly-Responses-only feature set is exactly what the
-/// `openai_responses` preset group is the explicit opt-in for.
-fn is_official_openai_base_url(base_url: &str) -> bool {
-    // Lowercase before stripping the `/v1` suffix: the strip is
-    // case-sensitive, so `https://api.openai.com/V1` (an odd-but-legitimate
-    // spelling of the official host) must normalize to the official form
-    // rather than silently keep the Chat wire for a GPT id.
-    let normalized = base_url
-        .trim()
-        .trim_end_matches('/')
-        .to_ascii_lowercase()
-        .trim_end_matches("/v1")
-        .to_string();
-    matches!(normalized.as_str(), "https://api.openai.com")
-}
+// `is_official_deepseek_base_url` moved to `prefs::model` (2026-12-09) so
+// the identity fold (`SavedModel::effective_route`) shares the provider
+// selection's FIRST arm as one definition — a vendor=claude
+// `openai_compatible` record and a Deepseek-preset record on the official
+// base both dispatch to DeepSeek Chat, and their identities must fold the
+// same way instead of growing two selectable rows for one runtime route.
 
 /// Conversation key for engine configs that carry no session identity
 /// (global bridge clones, preview/headless builds). Session-bound bridges
@@ -283,34 +258,6 @@ fn is_siliconflow_cn_base_url(base_url: &str) -> bool {
     let normalized = base_url.trim().to_ascii_lowercase();
     normalized.starts_with("https://api.siliconflow.cn/")
         || normalized == "https://api.siliconflow.cn"
-}
-
-/// GPT-model predicate for "the Responses API supports function calling"
-/// under OpenAI's official wording (whether the OpenAI preset switches to
-/// the Responses wire for a model id).
-///
-/// Scope = Pinvou catalog ∩ official OpenAI Responses support (verified
-/// 2026-09-29 against the per-model pages,
-/// developers.openai.com/api/docs/models/*: every model's endpoint table
-/// lists `v1/responses` Supported with supported features including
-/// function_calling):
-/// - gpt-6 family (sol/luna/astra and later gpt-6* names): astra's tool
-///   calling is Responses-only, and sol/luna support function calling on the
-///   Chat protocol only at effort=none;
-/// - gpt-5.6 family (sol/terra/luna and date snapshots), gpt-5.5 family
-///   (incl. -pro and date snapshots, matching the base
-///   `is_openai_gpt_55_api_model` snapshot rule), and gpt-5.4-mini.
-/// Hand-typed ids outside the catalog (possibly Chat-only legacy models) do
-/// not match and keep the Chat wire; endpoints that must force Responses
-/// should use the dedicated `openai_responses` preset.
-/// Frontend mirror: model-catalog.js `isOpenaiResponsesWireModel` (the tier
-/// UI depends on it).
-fn openai_responses_wire_model(model: &str) -> bool {
-    let lower = model.trim().to_ascii_lowercase();
-    lower.starts_with("gpt-6")
-        || lower.starts_with("gpt-5.6")
-        || lower.starts_with("gpt-5.5")
-        || lower.starts_with("gpt-5.4-mini")
 }
 
 pub(crate) fn base_url_uses_loopback(base_url: &str) -> bool {
@@ -1295,38 +1242,19 @@ impl Pinvou3Bridge {
             .map(str::trim)
             .filter(|vendor| !vendor.is_empty())
         {
-            let provider = match vendor.to_ascii_lowercase().as_str() {
-                "deepseek" => Some("deepseek"),
-                "kimi" | "moonshot" => Some("moonshot"),
-                "glm" | "zai" | "zhipu" => Some("zai"),
-                "minimax" => Some("minimax"),
-                // Aggregators have dedicated foundation routes
-                // (reasoning_content replay, thinking toggle at off, and
-                // OpenRouter's effort passthrough); routing by the saved
-                // vendor keeps those semantics instead of degrading to the
-                // generic openai wire (catalog groups added 2026-09-28).
-                "openrouter" => Some("openrouter"),
-                "siliconflow" => Some(if is_siliconflow_cn_base_url(&self.base_url()) {
-                    "siliconflow-cn"
-                } else {
-                    "siliconflow"
-                }),
-                "mimo" | "xiaomi" | "xiaomi-mimo" => Some("xiaomi-mimo"),
-                "doubao" | "volcengine" => Some("volcengine"),
-                // Anthropic uses the foundation's built-in anthropic provider
-                // (native Messages protocol, x-api-key auth) and must not fall
-                // into the OpenAI Chat Completions route.
-                "anthropic" | "claude" => Some("anthropic"),
-                "xai" | "grok" => Some("xai"),
-                // DashScope, Tencent Coding Plan, and Gemini have no
-                // corresponding built-in provider yet; keep the OpenAI Chat
-                // Completions wire route (Gemini officially offers an
-                // OpenAI-compatible endpoint), with the explicit
-                // reasoning_stream_style below preserving the separate
-                // thinking field.
-                "qwen" | "tencent" | "openai" | "gemini" | "google" => Some("openai"),
-                _ => None,
-            };
+            // Single-source vendor table (prefs::model::vendor_provider):
+            // the identity fold (canonical_route_key) resolves the SAME
+            // table, and an unrecognized vendor returns None here — the
+            // dispatch continues to the preset match below, and the identity
+            // must take that same preset fallback (Jensen 16:18Z P2).
+            let provider =
+                prefs::model::vendor_provider(&vendor.to_ascii_lowercase()).map(|provider| {
+                    if provider == "siliconflow" && is_siliconflow_cn_base_url(&self.base_url()) {
+                        "siliconflow-cn"
+                    } else {
+                        provider
+                    }
+                });
             if let Some(provider) = provider {
                 return provider.to_string();
             }
@@ -1407,8 +1335,14 @@ impl Pinvou3Bridge {
             // entirely user-entered, with no model-name matching. The same
             // operator suppression as [`Self::uses_responses_wire`] applies,
             // landing the group on its vendor "openai" Chat route so this
-            // arm and the wire gate stay consistent.
-            ModelPreset::OpenaiResponses if !self.responses_wire_suppressed() => {
+            // arm and the wire gate stay consistent. Round-16b (zhuowp P2):
+            // an explicit per-record endpoint_mode yields the same way — a
+            // record explicitly configured for Chat keeps the vendor "openai"
+            // Chat route on both layers.
+            ModelPreset::OpenaiResponses
+                if !self.responses_wire_suppressed()
+                    && self.explicit_responses_mode() != Some(false) =>
+            {
                 RESPONSES_ROUTE_PROVIDER.to_string()
             }
             ModelPreset::OpenaiResponses => "openai".to_string(),
@@ -1427,6 +1361,26 @@ impl Pinvou3Bridge {
         std::env::var("DEEPSEEK_PROVIDER").is_ok()
             || std::env::var("DEEPSEEK_MODEL").is_ok()
             || is_official_deepseek_base_url(&self.base_url())
+    }
+
+    /// Explicit per-record wire declaration. `openai_responses` forces
+    /// Responses; recognized Chat/Messages declarations suppress Responses
+    /// and leave provider selection to the normal vendor/preset dispatch.
+    /// Unknown metadata returns `None` so older and forward-compatible
+    /// records retain the derived routing they used before explicit modes
+    /// were honored. Consumed by [`Self::uses_responses_wire`] and the
+    /// `ModelPreset::OpenaiResponses` arm of [`Self::provider`].
+    fn explicit_responses_mode(&self) -> Option<bool> {
+        let mode = self
+            .effective_model()
+            .and_then(|m| m.endpoint_mode.as_deref())
+            .map(str::trim)
+            .filter(|mode| !mode.is_empty())?;
+        match mode.to_ascii_lowercase().as_str() {
+            "openai_responses" => Some(true),
+            "chat" | "full_chat_completions" | "anthropic" | "anthropic_messages" => Some(false),
+            _ => None,
+        }
     }
 
     /// Whether the current route switches to the OpenAI Responses wire (the
@@ -1449,9 +1403,19 @@ impl Pinvou3Bridge {
     /// prefix match); the official-DeepSeek endpoint guard likewise wins.
     /// [`Self::provider`]'s preset arm applies the same predicate, so the
     /// gate documented here is the sole decider of the engine landing.
+    ///
+    /// Round-16b (zhuowp P2): also yields to an explicit per-record
+    /// `endpoint_mode` ([`Self::explicit_responses_mode`]) — the identity
+    /// honors it before every derived arm, so an official OpenAI record
+    /// explicitly configured for Chat keeps the Chat wire instead of
+    /// silently riding Responses while dedup books the two records as
+    /// distinct identities for the same actual wire.
     fn uses_responses_wire(&self) -> bool {
         if self.responses_wire_suppressed() {
             return false;
+        }
+        if let Some(explicit) = self.explicit_responses_mode() {
+            return explicit;
         }
         let model = self.effective_model();
         let preset = model
@@ -6100,6 +6064,7 @@ mod tests {
             credential_state: crate::platform::credential_store::CredentialState::Missing,
             has_secret: false,
             credential_action: None,
+            first_run_synthesized: false,
         }];
         bridge.prefs.advanced.active_model_id = Some("test-model".to_string());
     }
@@ -6128,6 +6093,7 @@ mod tests {
             credential_state: crate::platform::credential_store::CredentialState::Missing,
             has_secret: false,
             credential_action: None,
+            first_run_synthesized: false,
         });
     }
 
@@ -10603,6 +10569,131 @@ mod tests {
             "openai",
             "gate and engine landing must agree under the pin"
         );
+    }
+
+    /// An explicit per-record `endpoint_mode` wins before every derived arm
+    /// (round-16b, zhuowp P2): the identity (`SavedModel::effective_route`)
+    /// honors it first, so the wire gate and the `OpenaiResponses` preset arm
+    /// must fold the same input — an official OpenAI record explicitly
+    /// configured for Chat keeps the Chat wire on BOTH layers, and an
+    /// explicit `openai_responses` declaration at a non-official host rides
+    /// the Responses wire the identity already books. Without the fold an
+    /// official-Chat record and a custom Responses entry for the same
+    /// (model, base_url) pass dedup as distinct identities while the bridge
+    /// lands both on the same named Responses route — two selectable rows,
+    /// one actual wire.
+    #[test]
+    fn explicit_endpoint_mode_wins_on_the_responses_wire() {
+        let (_lock, _env) = locked_env(&[
+            "DEEPSEEK_MODEL",
+            "DEEPSEEK_PROVIDER",
+            "DEEPSEEK_BASE_URL",
+            "DEEPSEEK_API_KEY",
+        ]);
+
+        // A. official OpenAI × GPT id × explicit `chat`: the derived arm
+        //    would flip this record to Responses; the explicit mode must win
+        //    on the identity, the wire gate, and the engine landing.
+        let mut a = fixture_bridge();
+        set_active_model(
+            &mut a,
+            ModelPreset::Openai,
+            "gpt-6-sol",
+            "https://api.openai.com/v1",
+            "k",
+        );
+        a.prefs.advanced.saved_models[0].endpoint_mode = Some("chat".into());
+        assert_eq!(
+            a.prefs.advanced.saved_models[0].effective_route(),
+            "",
+            "the identity books the canonical empty Chat key (round-16b follow-up: explicit and implicit Chat are one spelling); the WIRE still follows the explicit declaration below"
+        );
+        assert!(
+            !a.uses_responses_wire(),
+            "explicit chat must keep the Chat wire"
+        );
+        assert_eq!(a.engine_route_provider(), "openai");
+
+        // B. the same record without the explicit mode rides Responses (the
+        //    derived arm this pin guards) — proves A's suppression is the
+        //    endpoint_mode, not the fixture.
+        let mut b = fixture_bridge();
+        set_active_model(
+            &mut b,
+            ModelPreset::Openai,
+            "gpt-6-sol",
+            "https://api.openai.com/v1",
+            "k",
+        );
+        assert!(b.uses_responses_wire());
+        assert_eq!(b.engine_route_provider(), RESPONSES_ROUTE_PROVIDER);
+
+        // C. explicit `openai_responses` at a non-official host: the derived
+        //    arm cannot fire (aggregator), but the explicit declaration is
+        //    the same opt-in the custom Responses group encodes — identity
+        //    and wire agree on Responses.
+        let mut c = fixture_bridge();
+        set_active_model(
+            &mut c,
+            ModelPreset::OpenaiCompatible,
+            "gpt-6-sol",
+            "https://relay.example.test/v1",
+            "k",
+        );
+        c.prefs.advanced.saved_models[0].endpoint_mode = Some("openai_responses".into());
+        assert_eq!(
+            c.prefs.advanced.saved_models[0].effective_route(),
+            "openai_responses"
+        );
+        assert!(c.uses_responses_wire());
+        assert_eq!(c.engine_route_provider(), RESPONSES_ROUTE_PROVIDER);
+
+        // D. the custom Responses group with an explicit `chat` override:
+        //    the preset arm must yield the same way the gate does (the
+        //    group's by-definition opt-in loses to the record's explicit
+        //    mode, exactly like the operator suppression does).
+        let mut d = fixture_bridge();
+        set_active_model(
+            &mut d,
+            ModelPreset::OpenaiResponses,
+            "gpt-6-sol",
+            "https://relay.example.test/v1",
+            "k",
+        );
+        d.prefs.advanced.saved_models[0].endpoint_mode = Some("chat".into());
+        assert!(!d.uses_responses_wire());
+        assert_eq!(
+            d.provider(),
+            "openai",
+            "the OpenaiResponses arm yields to the explicit chat mode too"
+        );
+        assert_eq!(d.engine_route_provider(), "openai");
+
+        for mode in ["responses", "future_mode"] {
+            d.prefs.advanced.saved_models[0].endpoint_mode = Some(mode.into());
+            assert_eq!(
+                d.prefs.advanced.saved_models[0].effective_route(),
+                "openai_responses",
+                "unknown mode metadata preserves the preset-derived identity"
+            );
+            assert!(
+                d.uses_responses_wire(),
+                "unknown mode metadata must not downgrade Responses to Chat"
+            );
+            assert_eq!(d.engine_route_provider(), RESPONSES_ROUTE_PROVIDER);
+        }
+
+        let mut e = fixture_bridge();
+        set_active_model(
+            &mut e,
+            ModelPreset::Openai,
+            "gpt-6-sol",
+            "https://api.openai.com/v1",
+            "k",
+        );
+        e.prefs.advanced.saved_models[0].endpoint_mode = Some("future_mode".into());
+        assert!(e.uses_responses_wire());
+        assert_eq!(e.engine_route_provider(), RESPONSES_ROUTE_PROVIDER);
     }
 
     /// The Responses named-custom table must carry the keyless declaration

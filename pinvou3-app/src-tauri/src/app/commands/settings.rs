@@ -89,7 +89,14 @@ pub(super) fn apply_model_credential(
     mut model: SavedModel,
     old: Option<&SavedModel>,
     store: &dyn CredentialStore,
-) -> Result<(SavedModel, Option<CredentialReference>), String> {
+) -> Result<
+    (
+        SavedModel,
+        Option<CredentialReference>,
+        Option<CredentialRestore>,
+    ),
+    String,
+> {
     let action = model.credential_action.unwrap_or_else(|| {
         if model.api_key.trim().is_empty() {
             CredentialEditAction::KeepExisting
@@ -103,6 +110,11 @@ pub(super) fn apply_model_credential(
     // inside the transaction would leave the model configured-but-secretless
     // when the save then fails — the same defect class `delete_model` fixed.
     let mut deferred_delete: Option<CredentialReference> = None;
+    // Captured when a Replace overwrites a live secret (review P2): if the
+    // preferences commit then fails, the caller restores this so the saved
+    // model keeps its working credential instead of silently using the new
+    // key the failed save wrote.
+    let mut credential_restore: Option<CredentialRestore> = None;
     // Defense in depth: a keyless declaration is the endpoint's contract —
     // no credential may be materialized for the record, whatever the client
     // action says. The GUI scopes its delete/replace to the same posture,
@@ -150,7 +162,61 @@ pub(super) fn apply_model_credential(
                     model.mark_missing();
                 } else {
                     let reference = model.credential_reference();
+                    // Capture the working secret before the overwrite (review
+                    // P2): the commit may still fail after this set, and the
+                    // caller must restore the old value so the saved model's
+                    // credential keeps working. Three-way read (review P2):
+                    // a keystore READ ERROR must not collapse into "no
+                    // previous secret" — the replacement would then proceed
+                    // without a restore record and a failed commit would
+                    // leave the working credential replaced by the key the
+                    // failed save wrote. Refuse the save here, before any
+                    // keyring effect: the working configuration is left
+                    // exactly as it was. The read is AUTHORITATIVE (review
+                    // P2): the process-local VALUE_CACHE survives other
+                    // processes' committed writes for the same reference, so
+                    // a cached capture would restore a stale locally
+                    // observed value over the last committed one on
+                    // rollback.
+                    let previous = if old.is_some() {
+                        match store.get_authoritative(&reference) {
+                            Ok(value) => value,
+                            Err(e) => {
+                                return Err(format!(
+                                    "the previous credential could not be read from the keyring ({}); \
+                                     refusing to replace it — the saved configuration is left unchanged",
+                                    e.user_message()
+                                ));
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    if previous.is_none()
+                        && old.is_some()
+                        && store.os_keyring_unreachable(&reference)
+                    {
+                        return Err(
+                            "the previous credential could not be verified because the OS keyring is unreachable; \
+                             refusing to replace it — the saved configuration is left unchanged"
+                                .to_string(),
+                        );
+                    }
                     store.set(&reference, &key).map_err(|e| e.user_message())?;
+                    // Round-36 review (zhuowp P2 / J P2): a VERIFIED prior
+                    // absence is recovery-relevant too — a failed commit
+                    // must DELETE the newly written entry, or the reported
+                    // failure still leaves the resolved credential working
+                    // (including the prior-empty-configuration case).
+                    credential_restore = Some(match previous {
+                        Some(previous) => CredentialRestore::Previous {
+                            reference: reference.clone(),
+                            previous,
+                        },
+                        None => CredentialRestore::Absent {
+                            reference: reference.clone(),
+                        },
+                    });
                     model.mark_configured(reference);
                 }
             }
@@ -166,7 +232,25 @@ pub(super) fn apply_model_credential(
         }
     }
     model.clear_plaintext_key();
-    Ok((model, deferred_delete))
+    Ok((model, deferred_delete, credential_restore))
+}
+
+/// A captured working secret to restore when the preferences commit fails
+/// after a Replace overwrote it (review P2): restoring keeps the saved
+/// model's credential working instead of silently switching it to the key
+/// the failed save wrote.
+pub(super) enum CredentialRestore {
+    /// A Replace overwrote a working secret — restore the previous value.
+    Previous {
+        reference: CredentialReference,
+        previous: String,
+    },
+    /// Round-36 review (zhuowp P2 / J P2): the reference was verified
+    /// ABSENT before the save wrote it — a failed commit must DELETE the
+    /// newly written entry, or the reported failure still leaves the
+    /// resolved credential working (the prior absence, including the
+    /// empty-prior-configuration case, is preserved by the rollback).
+    Absent { reference: CredentialReference },
 }
 
 /// 探测用凭据解析的模型选择规则:指定了 id 却查不到(如前端即时生成、
@@ -404,11 +488,18 @@ impl From<SavedModel> for ModelListItem {
 pub struct ModelsView {
     pub models: Vec<ModelListItem>,
     pub active_model_id: Option<String>,
+    /// 读取降级标记(r13 复审 P2):settings.json 存在但读不出(非 NotFound
+    /// 错误)或内容不可解析时,list_models 仍以成功响应回退安全默认值——
+    /// 该(空)列表不是权威观察。前端按失败等价处理(冻结守卫、缺席不算
+    /// 删除证据),存储恢复前的重复保存不会落第二个记录 id。正常读取恒为
+    /// false(含全新安装的干净空态)。
+    pub fallback: bool,
 }
 
 #[tauri::command]
 pub async fn list_models() -> Result<ModelsView, String> {
-    let prefs = refresh_safe_prefs(UserPrefs::load());
+    let (prefs, read_degraded) = UserPrefs::load_with_read_provenance();
+    let prefs = refresh_safe_prefs(prefs);
     Ok(ModelsView {
         models: prefs
             .advanced
@@ -418,6 +509,7 @@ pub async fn list_models() -> Result<ModelsView, String> {
             .map(ModelListItem::from)
             .collect(),
         active_model_id: prefs.advanced.active_model_id.clone(),
+        fallback: read_degraded,
     })
 }
 
@@ -515,8 +607,11 @@ pub async fn reveal_model_api_key(id: String) -> Result<Option<String>, String> 
 /// (pinvou 档,内置已验证能力表兜底,见 `effective_image_capability`);
 /// 需要确证时用户可在表单里手动「测试图片能力」。
 #[tauri::command]
-pub async fn save_model(model: SavedModel, pool: State<'_, EnginePool>) -> Result<(), String> {
-    let model_id = model.id.clone();
+pub async fn save_model(
+    model: SavedModel,
+    edit_intent: Option<bool>,
+    pool: State<'_, EnginePool>,
+) -> Result<(), String> {
     // Round-51 review: the settings transaction holds the cross-process
     // settings.json.lock across keychain I/O (the CLI's models family writes
     // the same transaction from a second process), so the blocking body
@@ -524,17 +619,23 @@ pub async fn save_model(model: SavedModel, pool: State<'_, EnginePool>) -> Resul
     // codex.rs conversion: these runtime workers also drive the engine
     // session pumps.
     let store = SystemCredentialStore::new();
-    join_blocking("save_model", move || save_model_inner(model, &store)).await?;
-    pool.mark_model_updated(&model_id);
+    let persisted = join_blocking("save_model", move || {
+        save_model_inner(model, edit_intent, &store)
+    })
+    .await?;
+    // Notify with the ACTUAL persisted id (review P2): the transaction may
+    // have reconciled the fresh allocation onto an existing record.
+    pool.mark_model_updated(&persisted);
     Ok(())
 }
 
 /// Testable core of [`save_model`]: the engine-pool notification stays with
 /// the command, mirroring [`delete_model_inner`].
 pub(super) fn save_model_inner(
-    model: SavedModel,
+    mut model: SavedModel,
+    edit_intent: Option<bool>,
     store: &dyn CredentialStore,
-) -> Result<(), String> {
+) -> Result<String, String> {
     let model_id = model.id.clone();
     // Same ordering contract as `delete_model`: the destructive keyring
     // delete returned by `apply_model_credential` runs in the post-commit
@@ -544,13 +645,153 @@ pub(super) fn save_model_inner(
     // replacement of the same model credential, whose keyring write also
     // runs under the prefs lock.
     let deferred_delete = std::cell::RefCell::new(None);
-    UserPrefs::update_transaction_with_post_commit(
+    // A captured working secret for the commit-failure restore (review P2):
+    // see apply_model_credential's Replace arm.
+    let credential_restore = std::cell::RefCell::new(None);
+    // Identity resolution BEFORE credential processing (review P2): the
+    // upsert may reconcile a freshly allocated id onto an existing record
+    // with the same canonical identity — the retained record carries the
+    // credential reference/state and any other stored configuration, so the
+    // credential arm must see THAT record as `old` (a keep-existing key
+    // must keep the retained record's secret, not degrade to Missing), and
+    // the reconciled id must never overwrite the retained record's stored
+    // configuration. Mirrors the frontend canonical identity (trim +
+    // lowercase + one trailing :latest on the model; trim → strip suffix →
+    // trim on the endpoint) so the resolution agrees with the guard.
+    let resolved = std::cell::RefCell::new(model.id.clone());
+    // Round-36 review (zhuowp P2, round four): a synthesized-replacement Add
+    // converts the stock row — the stock id is PRESERVED and active carries
+    // forward when the stock row was the active model.
+    let retired_stock_active = std::cell::Cell::new(false);
+    UserPrefs::update_transaction_with_recovery(
         |prefs| {
-            let old = prefs.model_by_id(&model.id).cloned();
-            let (model, deferred) = apply_model_credential(model, old.as_ref(), store)
+            prefs.normalize_model_record(&mut model);
+            // An explicitly selected existing id takes precedence over the
+            // identity fallback (review P2): the SettingsView intentionally
+            // allows identity-unchanged edits of legacy twin records, and
+            // resolving B's identity to first-match A would overwrite A and
+            // never edit B. Canonical reconciliation applies only when the
+            // incoming id does not exist — a genuinely fresh allocation.
+            //
+            // A fresh allocation whose identity resolves to an EXISTING
+            // record (review P2, the delayed-rewrite witness: the previous
+            // shape adopted the hit as the target id, destination_conflicts
+            // saw an unchanged identity and upsert took its same-ID
+            // replacement arm — the fresh-Add conflict arm never fired and
+            // the unselected record's name/limits/options were replaced by
+            // the form's fresh defaults) is an ADD onto an occupied
+            // identity, never an edit of a record the user selected:
+            // keyless is idempotent — report the existing id and touch
+            // nothing; a key is a conflict surfaced BEFORE any credential
+            // effect (silently reporting success with the key unused would
+            // leave the user believing they configured a credential that
+            // was never stored).
+            let (target_id, old) = if prefs.model_by_id(&model.id).is_some() {
+                let retained = prefs.model_by_id(&model.id).cloned();
+                (model.id.clone(), retained)
+            } else if edit_intent.unwrap_or(false) {
+                // 编辑意图 + 已选 id 消失（review P2）：表单在保存用户显式
+                // 选中的既有记录；id 已不在表（编辑期间被删，身份可能已
+                // 被重建或没有）时，把这次编辑折叠进撞身份的既有记录会静默
+                // 丢弃用户的修改。拒绝并让编辑器保持打开——无键 Add 的
+                // 幂等契约属于真正的 Add（edit_intent=false/None），在下一
+                // 分支原样保留。
+                return Err(sanitize_command_error(
+                    "save_model",
+                    "the selected model was removed while this editor was open; reopen the model list and edit the current record",
+                ));
+            } else if let Some(hit) = prefs.resolve_model_identity(
+                &model.model,
+                model.preset,
+                &model.base_url,
+                Some(&model.effective_route()),
+            ) {
+                // Round-36 review (zhuowp P2-3): a fresh install synthesizes
+                // the stock first-run row (id "default", keyless). An add
+                // resolving onto it REPLACES that row — proceed as a fresh
+                // add instead of idempotent-reporting the stock id or
+                // conflicting on an identity the user never chose.
+                let stock_was_active =
+                    prefs.advanced.active_model_id.as_deref() == Some(hit.as_str());
+                if prefs.remove_synthesized_default_row(&hit) {
+                    // Round-36 review (zhuowp P2, round four): the replacement
+                    // CONVERTS the stock row — keep its id so conversations
+                    // bound to the stock id and vision references to it stay
+                    // valid instead of failing the next engine spawn, and the
+                    // active pointer carries forward rather than silently
+                    // falling to an unrelated earlier model.
+                    retired_stock_active.set(stock_was_active);
+                    model.id = hit.clone();
+                    // Round-36 review (J P2 + zhuowp P2, round eight): the
+                    // retained stock id can exact-match a SURVIVING
+                    // cross-family spelling; refuse BEFORE the credential
+                    // side effect (the in-lock recovery covers any later
+                    // mutation error, but the common case stays
+                    // side-effect-free). Same normalization for a vision
+                    // fallback the retained id turns into a self-reference.
+                    if prefs.identity_occupied(&model.id, &model) {
+                        return Err(sanitize_command_error(
+                            "save_model",
+                            "another model already exists at the converted stock identity after normalization; pick a distinct endpoint or model name",
+                        ));
+                    }
+                    if model.vision_model_id.as_deref() == Some(model.id.as_str()) {
+                        model.vision_model_id = None;
+                    }
+                    (hit.clone(), None)
+                } else if model.api_key.trim().is_empty() {
+                    resolved.borrow_mut().clone_from(&hit);
+                    return Ok(());
+                } else {
+                    return Err(sanitize_command_error(
+                        "save_model",
+                        format!(
+                            "a model with the same name and endpoint already exists (id {hit}); edit that record to replace its credential"
+                        ),
+                    ));
+                }
+            } else {
+                // Genuinely new identity: keep the fresh allocation; there
+                // is no retained record, so no destination check (the
+                // identity is unoccupied by the resolver's own miss) — the
+                // upsert's locked collision line stays as defense in depth.
+                (model.id.clone(), None)
+            };
+            resolved.borrow_mut().clone_from(&target_id);
+            if let Some(old_ref) = old.as_ref() {
+                // Identity-CHANGING edit: the final normalized destination
+                // must not collide with ANOTHER record — the form key check
+                // ran against a possibly stale list, and a double trailing
+                // completion segment can pass it and normalize onto an
+                // occupied identity (review P2). Edits that keep the
+                // record's own legacy identity are exempt (the twin-edit
+                // case above).
+                if prefs.destination_conflicts(&target_id, old_ref, &model) {
+                    return Err(sanitize_command_error(
+                        "save_model",
+                        "another model already exists at the target identity after normalization; pick a distinct endpoint or model name",
+                    ));
+                }
+                // Keep the retained record's id so its references stay
+                // stable; the rest of the record is the caller's new data.
+                model.id = target_id.clone();
+            }
+            let (model, deferred, restore) = apply_model_credential(model, old.as_ref(), store)
                 .map_err(|e| sanitize_command_error("save_model", e))?;
             *deferred_delete.borrow_mut() = deferred;
-            prefs.upsert_model(model);
+            *credential_restore.borrow_mut() = restore;
+            // Conflict propagation (review P2): an Add reaching an occupied
+            // identity must surface as an error (the frontend guard is the
+            // first line; this locked check is the last) — the caller then
+            // reports "already exists" instead of silently replacing a
+            // record the user did not select.
+            let persisted_id = prefs
+                .upsert_model(model)
+                .map_err(|e| sanitize_command_error("save_model", e))?;
+            if retired_stock_active.get() {
+                prefs.advanced.active_model_id = Some(persisted_id.clone());
+            }
+            resolved.borrow_mut().clone_from(&persisted_id);
             Ok(())
         },
         || {
@@ -564,9 +805,39 @@ pub(super) fn save_model_inner(
                 }
             }
         },
+        // Commit failure after a Replace (review P2): restore the captured
+        // working secret so the saved model's credential keeps working
+        // instead of silently using the key the failed save wrote. The
+        // recovery hook runs INSIDE the transaction's critical section —
+        // a restore executed after the locks were released would race a
+        // concurrent writer that commits a newer secret for the same
+        // reference and silently undo it (review P2, delayed-restore
+        // witness). Restoration errors are returned and appended to the
+        // transaction error (never swallowed).
+        || {
+            match credential_restore.borrow_mut().take() {
+                None => Ok(()),
+                Some(CredentialRestore::Previous { reference, previous }) => {
+                    store.set(&reference, &previous).map_err(|e| e.user_message())
+                }
+                Some(CredentialRestore::Absent { reference }) => {
+                    // Round-36 review (zhuowp P2 / J P2): the prior absence
+                    // was VERIFIED before the save wrote the new entry — a
+                    // failed commit must delete it, or the reported failure
+                    // still leaves the resolved credential working.
+                    store.delete(&reference).map_err(|e| e.user_message())
+                }
+            }
+        },
     )
-    .map_err(|e| sanitize_command_error("save_model", e))?;
-    Ok(())
+    .map_err(|error| sanitize_command_error("save_model", error))?;
+    // The ACTUAL persisted id (review P2): identity reconciliation can keep
+    // an existing record, and the pool notification must bump THAT record —
+    // a key replacement updates its credential reference without changing
+    // any sanitized SavedModel field, so a wrong-id bump leaves both the
+    // fields and the retained id's revision unchanged and a cached engine
+    // keeps running with its previously captured key.
+    Ok(resolved.into_inner())
 }
 
 /// 删一条模型。至少保留一条;删到当前 active 会自动回退列表首条。
@@ -2420,6 +2691,7 @@ mod tests {
             credential_state: Default::default(),
             has_secret: false,
             credential_action: None,
+            first_run_synthesized: false,
         };
         prefs.advanced.saved_models = vec![active];
         prefs.advanced.active_model_id = Some("saved-active".to_string());
@@ -2503,6 +2775,7 @@ mod tests {
             credential_state: Default::default(),
             has_secret: false,
             credential_action: None,
+            first_run_synthesized: false,
         }];
         bridge.prefs.advanced.active_model_id = Some("wiring-model".to_string());
         let config = build(&bridge, true);
@@ -2651,6 +2924,7 @@ mod tests {
             credential_state: Default::default(),
             has_secret: ref_seeded,
             credential_action: None,
+            first_run_synthesized: false,
         };
         let _env_guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let old_home = std::env::var_os("PINVOU3_HOME");
@@ -2766,12 +3040,13 @@ mod tests {
             credential_state: Default::default(),
             has_secret: false,
             credential_action: None,
+            first_run_synthesized: false,
         };
         let store = RecordingStore::new();
         // 旧写入方送 keep_existing(缺省动作)但记录带声明:残留引用必须收敛为
         // missing + 延迟删除,且不落任何新 keyring 写。
         let old = record(None, "", Some("old-fixtured"));
-        let (saved, deferred) = apply_model_credential(
+        let (saved, deferred, _) = apply_model_credential(
             record(Some("none"), "", Some("stale-on-record")),
             Some(&old),
             &store,
@@ -2796,7 +3071,7 @@ mod tests {
             store.ops.borrow()
         );
         // 带类型化 key 的声明记录:不得落 store,连同确定性引用一起延迟删除。
-        let (saved, deferred) =
+        let (saved, deferred, _) =
             apply_model_credential(record(Some("none"), "sk-typed-legacy", None), None, &store)
                 .unwrap();
         assert!(saved.credential_ref.is_none());
@@ -2809,12 +3084,12 @@ mod tests {
         // 反方向:GUI 的干净免鉴权保存(replace 空 key)不触碰 keyring,原形态不变。
         let mut clean = record(Some("none"), "", None);
         clean.credential_action = Some(CredentialEditAction::Replace);
-        let (saved, deferred) = apply_model_credential(clean, None, &store).unwrap();
+        let (saved, deferred, _) = apply_model_credential(clean, None, &store).unwrap();
         assert!(deferred.is_none(), "干净免鉴权保存不得产生 keyring 删除");
         assert!(matches!(saved.credential_state, CredentialState::Missing));
         // 过度抑制守卫:无声明记录的 keep_existing 语义原样保留。
         let old = record(None, "", Some("kept-on-record"));
-        let (saved, deferred) =
+        let (saved, deferred, _) =
             apply_model_credential(record(None, "", Some("kept-on-record")), Some(&old), &store)
                 .unwrap();
         assert_eq!(
@@ -3232,7 +3507,7 @@ mod tests {
         unsafe { std::env::set_var("PINVOU3_HOME", &tmp) };
         UserPrefs::update_transaction(|prefs| {
             prefs.migrate_models();
-            prefs.upsert_model(SavedModel {
+            let _ = prefs.upsert_model(SavedModel {
                 id: "m-list".to_string(),
                 name: "listed".to_string(),
                 alias: None,
@@ -3252,9 +3527,10 @@ mod tests {
                 credential_state: Default::default(),
                 has_secret: false,
                 credential_action: None,
+                first_run_synthesized: false,
                 auth_mode: None,
             });
-            prefs.upsert_model(SavedModel {
+            let _ = prefs.upsert_model(SavedModel {
                 id: "m-miss".to_string(),
                 name: "missing".to_string(),
                 alias: None,
@@ -3274,6 +3550,7 @@ mod tests {
                 credential_state: Default::default(),
                 has_secret: false,
                 credential_action: None,
+                first_run_synthesized: false,
                 auth_mode: None,
             });
             Ok(())
