@@ -336,26 +336,52 @@ pub fn load_profile() -> io::Result<MemoryProfile> {
     }
 }
 
+/// round-12 M-E：`<pinvou_user_memory>` 边界在**所有**内容写入位的统一
+/// 门。round-11 把门放在候选入口（`pending_item_from_suggestion`），但
+/// render.rs 会把下列字段的存储文本原样插进模型可见块——任何绕过 enqueue
+/// 的写入（老版本遗留队列行、非 Pinvou 进程直写、编辑 lane、confirm 物
+/// 化）都是持久化的跨会话注入。CLI 侧同名守卫（`memory_marker_refused`）
+/// 自 add/update/confirm 起就存在；这里让 app 侧的每条写入 lane 与之对齐。
+fn refuse_memory_block_marker(field: &'static str, content: &str) -> io::Result<()> {
+    if contains_memory_block_marker(content) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{field} contains a prompt-block marker"),
+        ));
+    }
+    Ok(())
+}
+
 pub fn update_profile(patch: ProfilePatch) -> io::Result<MemoryProfile> {
     let _guard = write_lock().lock();
     let mut profile = load_profile()?;
     if let Some(value) = patch.call_name {
+        // 身份字段由 normalize 的 12 字符帽兜底（标记名 18 字符放不进），
+        // 仍显式拒绝以保持单一边界规则。
+        refuse_memory_block_marker("profile identity", &value)?;
         profile.identity.call_name = value;
     }
     if let Some(value) = patch.assistant_alias {
+        refuse_memory_block_marker("profile identity", &value)?;
         profile.identity.assistant_alias = value;
     }
     if let Some(value) = patch.language {
+        refuse_memory_block_marker("profile conventions", &value)?;
         profile.conventions.language = value;
     }
     if let Some(value) = patch.doc_standard {
+        refuse_memory_block_marker("profile conventions", &value)?;
         profile.conventions.doc_standard = value;
     }
     if let Some(value) = patch.number_usage {
+        refuse_memory_block_marker("profile conventions", &value)?;
         profile.conventions.number_usage = value;
     }
-    if let Some(value) = patch.style_notes {
-        profile.conventions.style_notes = value;
+    if let Some(values) = patch.style_notes {
+        for value in &values {
+            refuse_memory_block_marker("profile conventions", value)?;
+        }
+        profile.conventions.style_notes = values;
     }
     profile.updated_at = Utc::now().to_rfc3339();
     profile.normalize();
@@ -408,6 +434,10 @@ pub(super) fn upsert_recent_work_unlocked(patch: RecentWorkPatch) -> io::Result<
             io::ErrorKind::InvalidInput,
             "recent work title is empty",
         ));
+    }
+    refuse_memory_block_marker("recent work title", &title)?;
+    if let Some(summary) = patch.summary.as_deref() {
+        refuse_memory_block_marker("recent work summary", &clean_text(summary, 80))?;
     }
     let id = patch
         .id
@@ -989,6 +1019,7 @@ pub(super) fn update_work_context_unlocked(
         .as_deref()
         .map(|s| clean_candidate_sentence(s, WORK_CONTEXT_TEXT_MAX_CHARS))
         .unwrap_or_else(|| existing.text.clone());
+    refuse_memory_block_marker("work context", &text)?;
     if text.is_empty() || looks_sensitive(&text) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -1203,6 +1234,7 @@ pub(super) fn update_timed_memory_unlocked(
     }
     if let Some(text) = patch.text.as_deref() {
         let text = clean_candidate_sentence(text, TIMED_TEXT_MAX_CHARS);
+        refuse_memory_block_marker("timed memory", &text)?;
         if text.is_empty() || looks_sensitive(&text) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -1579,6 +1611,13 @@ pub fn confirm_pending_memory(id: &str) -> io::Result<Option<MemoryWriteEvent>> 
         }));
     }
 
+    // round-12 M-E：物化前重查标记边界。enqueue 门（round-11）只挡得住
+    // 走候选入口的新内容；队列文件是 JSONL，老版本 app、非 Pinvou 进程、
+    // 手工编辑都能塞入带标记的行——CLI 的 confirm 侧守卫
+    // （`memory_marker_refused`）为此存在，app 侧 confirm 必须同规则，
+    // 否则 GUI 确认就成了绕过 enqueue 门的后门。
+    refuse_memory_block_marker("pending memory candidate", &item.content)?;
+
     match item.kind.as_str() {
         "preference" => write_preference_unlocked(item)?,
         "profile" if matches!(item.topic.as_str(), "call_name" | "assistant_alias") => {
@@ -1846,6 +1885,7 @@ pub(super) fn update_preference_unlocked(
         .as_deref()
         .map(|s| clean_candidate_sentence(s, PREFERENCE_TEXT_MAX_CHARS))
         .unwrap_or_else(|| existing.text.clone());
+    refuse_memory_block_marker("preference", &text)?;
     if text.is_empty()
         || looks_sensitive_or_task_like(&text)
         || looks_like_profile_preference_text(&text)
