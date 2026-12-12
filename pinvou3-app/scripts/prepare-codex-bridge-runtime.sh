@@ -280,6 +280,10 @@ node_archive_ext() {
 }
 
 node_sha256() {
+  # Hashes are per-archive-format: linux entries are the tar.xz rows and
+  # darwin entries the tar.gz rows of the same SHASUMS256.txt (matching
+  # node_archive_ext below) — cross-checking a darwin hash against the
+  # tar.xz row will not match by design.
   case "$1" in
     linux-x64) echo "e18f625c59096773a08eabc889e41a9b44a265478ca3ad36441b66f8216dde17" ;;
     linux-arm64) echo "1d72b6c0f94bed300f455af7a57c373b1b899cf6768c51176b336a200db5de31" ;;

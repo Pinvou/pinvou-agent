@@ -236,7 +236,7 @@ tokio-tungstenite = { version = "0.30", default-features = false, features = ["c
 futures-util = "0.3"
 rand = "0.10"
 # Keep 0.22: the real 0.22 requirer chain is codewhale-tui, oauth2 (via
-# codewhale-tui and rmcp 3.9's auth+client), pinvou-knowledge,
+# codewhale-tui and rmcp 3.13's auth+client), pinvou-knowledge,
 # pinvou3-tauri (this crate), reqwest 0.12.28 (via hf-hub 0.4.3), ureq
 # 2.12.1 (hf-hub runtime + ort-sys build) and termwiz — age 0.13 already
 # requires ^0.23 (hf-hub and ort-sys have no direct base64 dependency —
