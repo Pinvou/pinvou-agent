@@ -235,7 +235,19 @@ pub fn bundles_root() -> PathBuf {
 }
 
 /// Released executable files for one marketplace MCP package.
+/// round-12 L10-4：id 必须是单分量普通文件名——`../` 形 id 会让派生路径
+/// 逃出 `bundles/`（当前两个调用方的 id 都是受控字面量/已核验 argv，防御
+/// 性收紧以防后续调用方直接透传外部 id）。
 pub(crate) fn bundle_mcp_package_dir(id: &str) -> PathBuf {
+    debug_assert!(
+        !id.is_empty()
+            && id != "."
+            && id != ".."
+            && !id.contains('/')
+            && !id.contains('\\')
+            && id != ".pinvou3",
+        "bundle_mcp_package_dir id must be a single plain component"
+    );
     bundles_root().join(id).join("mcp")
 }
 pub(crate) fn marketplace_python_envs_dir() -> PathBuf {

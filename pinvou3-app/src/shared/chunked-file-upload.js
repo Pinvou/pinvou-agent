@@ -149,7 +149,7 @@
             result,
             commitAcknowledged,
           });
-        } catch { /* no-op by design; see surrounding context */ }
+        } catch { /* 清理失败不得吞掉原始上传错误（不变量，round-12 L21-5 恢复） */ }
       }
       throw error;
     }

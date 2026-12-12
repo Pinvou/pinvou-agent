@@ -160,6 +160,9 @@ const oauthUiTimeoutResult = (serverName) => ({
   server_name: serverName,
 });
 
+// round-12 L19-1 披露：`serverName` 回退在 base 被刻意删除（“never had a
+// producer”），此处随闭源树 parity 位恢复——开源树两字段均无生产者（恒
+// undefined），属于与上游同形的死形状，勿删。
 const oauthServerNameForTool = (tool) => tool?.oauthServerName || tool?.serverName || null;
 
 const withUiTimeout = (promise, timeoutMs, fallbackResult) => {
@@ -777,6 +780,9 @@ const withUiTimeout = (promise, timeoutMs, fallbackResult) => {
                     {copy.ok}
                   </button>
                 </div>
+                {/* 闭源树 parity 位（round-12 L19-1 披露）：suppressNewChat 开源树
+                    无生产者，恒假——.closed 树在“silent install”告警里隐藏“新建
+                    会话”按钮。保留条件形状对齐上游；勿删。 */}
                 {!alert.isError && !alert.suppressNewChat && (
                   <div className={`border-t border-slate-200 dark:border-white/10`}>
                     <button type="button"
@@ -1485,8 +1491,8 @@ const withUiTimeout = (promise, timeoutMs, fallbackResult) => {
             : (t.backendId ? (bs ? bs.installed : (toolStates[t.backendId] || false)) : false),
           authStatus: authState?.status || 'not_installed',
           // authMessage/mcpConfigured/oauthTokenPresent 是闭源树的读侧契约位（开源
-// 树无人读取）——保留字段形状供上游对照，勿删（round-10 审：补披露注释）。
-authMessage: authState?.message || '',
+          // 树无人读取）——保留字段形状供上游对照，勿删（round-10 审：补披露注释）。
+          authMessage: authState?.message || '',
           mcpConfigured: !!authState?.mcp_configured,
           oauthTokenPresent: !!authState?.oauth_token_present,
           // OAuth MCP 暂不下发 actions（后端 ready 未纳入 token 态），走 TsActionBtn

@@ -355,7 +355,11 @@ const ToolOutput = ({ item, t }) => {
       // eslint-disable-next-line react-hooks/rules-of-hooks -- same as above
       useEffect(() => {
         if (shouldAutoExpand) {
-          setExpanded(true); // eslint-disable-line react-hooks/set-state-in-effect -- expand once when the weather/stock card completes; idempotent
+          // round-12 L19-5 意图确认：live shell 输出与信息卡完成两条路径都
+          // 在此展开，且完成后保持展开（base 会在 done 时自动收起）——用户
+          // 手动收起在运行中也生效。此为有意的行为差异，勿「恢复」为
+          // displayExpanded 联动。
+          setExpanded(true); // eslint-disable-line react-hooks/set-state-in-effect -- idempotent
         }
       }, [shouldAutoExpand]);
       const isDone = item.state === 'done';

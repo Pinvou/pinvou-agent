@@ -204,6 +204,10 @@ const NavItem = memo(function NavItem({ icon, label, active, unread = false, unr
           {/* 等待选择时模型不在生成：橙点替代灰点，避免两个徽标叠加 */}
           {chat.working && !chat.waitingInput && <span className="shrink-0 mr-1 inline-block w-2 h-2 rounded-full bg-current opacity-70 animate-pulse" title={t.riGenerating}></span>}
           {chat.waitingInput && <span className="shrink-0 mr-1 inline-block w-2 h-2 rounded-full bg-[#F9AB00] opacity-90 animate-pulse" title={t.riAwaitingInput}></span>}
+          {/* 闭源树 parity 字段（round-12 L19-1 披露）：chat.skill / chat.unread 在
+              开源树无生产者——closed sidecar row 的列内徽标形，留着以保持行渲染
+              契约与 closed 树逐字段同形；运行时恒假。勿删（对齐 ToolStoreView
+              authMessage 的披露口径）。 */}
           {chat.skill && <span className="text-[11px] shrink-0 opacity-70 mr-1" title={chat.skill}>🧭</span>}
           {chat.unread && (
             <span role="img" data-testid="scheduled-run-sidebar-unread" aria-label={t.uiScheduled.unread}

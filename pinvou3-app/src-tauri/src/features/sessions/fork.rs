@@ -86,7 +86,9 @@ impl SessionStore {
         // 私有执行根，且 mode_state 默认从 Plan 翻成 Yolo——如实拒绝，分叉
         // 语义只定义在 chat 会话上。
         if self.is_code_session(session_id) {
-            anyhow::bail!("FORK_REJECT_CODE: 原生代码会话不支持分叉（项目绑定与工作树状态不随分支走）");
+            anyhow::bail!(
+                "FORK_REJECT_CODE: 原生代码会话不支持分叉（项目绑定与工作树状态不随分支走）"
+            );
         }
         // 绑定源三态探测（先于 load/落盘 fail fast，见 workspace_bindings 的
         // 探针文档）：Unbound 分支保持无绑定；Unknown（sidecar 损坏/不可读/
@@ -330,7 +332,9 @@ mod tests {
         // round-12：拒绝携带稳定 marker + total/keep 数据（前端解析填三语
         // 模板），原始措辞不再是用户面。
         assert!(
-            error.to_string().contains("FORK_REJECT_KEEP_TOO_LARGE: total=2 keep=3"),
+            error
+                .to_string()
+                .contains("FORK_REJECT_KEEP_TOO_LARGE: total=2 keep=3"),
             "must carry the marker and the turn-count payload: {error:#}"
         );
     }
@@ -630,7 +634,10 @@ mod tests {
         let error = store
             .fork_session_record(&source.metadata.id, 1)
             .expect_err("corrupt sidecar must refuse fork even with warm cache");
-        assert!(error.to_string().contains("FORK_REJECT_BINDING_UNKNOWN"), "{error:#}");
+        assert!(
+            error.to_string().contains("FORK_REJECT_BINDING_UNKNOWN"),
+            "{error:#}"
+        );
         let entries: Vec<_> = std::fs::read_dir(store.sessions_dir())
             .expect("list sessions")
             .filter_map(Result::ok)

@@ -100,11 +100,15 @@ export const createMarkdownReload = ({
     } catch {
       // 读取故障（P2-⑤）：统一按 'read_failed' 交调用方呈现重试入口，不再
       // 按编辑器是否脏分流。作废代际、已切换文件与窗口内保存提交同样静默
-      // 让位——这轮读取已与编辑器持有的内容无关。
+      // 让位——这轮读取已与编辑器持有的内容无关。round-12 L14-2：通知序
+      // 号核对与成功路径同构——重试读取在飞时来了更新的磁盘通知（脏稿早
+      // 退的那条），故障返回不得顶掉面板刚呈现的「外部更新未应用」冲突
+      // 横幅；按 'stale' 让位，横幅保持原状。
       if (gen !== generation.current) return 'stale';
       const now = snapshot();
       if (now.path !== before.path) return 'stale';
       if (now.savedVersion !== before.savedVersion) return 'stale';
+      if (notifySeqRef && notifySeqAtStart != null && notifySeqRef.current !== notifySeqAtStart) return 'stale';
       return 'read_failed';
     }
   };
