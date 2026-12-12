@@ -133,6 +133,18 @@ for (const runtime of ['tauri', 'web']) {
       bubble && !bubble.text.includes('⟦pinvu:'),
       `the machine mark must not reach the bubble: ${JSON.stringify(bubble && bubble.text)}`,
     );
+    // round-13 F-74r（B14 审）：把重放气泡钉到逐字值。实际值 =
+    // 引导前缀 + 未标记 payload 全文——scheduled 引导前缀仍留在重放气泡
+    // 里（发送端只显示用户正文，重放侧发散）是已披露残差（引导剥离
+    // “随其消费方落地”）；逐字钉让残差可见，任何一端变化都必须有意。
+    // 实际值：admission 的场景拆分把气泡收敛为「引导前缀 + 用户正文」
+    // （payload 的路由/自检段不进气泡）；引导前缀仍在 = B14 披露的残差。
+    const expected = `${guidePrefix}\n\n写一份通知`;
+    assert.equal(
+      bubble && bubble.text,
+      expected,
+      'the exact replay text changed — if the guide-prefix leak was fixed (or grew), update this pin deliberately',
+    );
   });
 }
 

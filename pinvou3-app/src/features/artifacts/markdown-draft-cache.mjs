@@ -49,7 +49,7 @@ const discardMarkdownDraft = (path) => {
 };
 
 const peekMarkdownDraftRecord = (path) => {
-  if (!path) return undefined;
+  if (!path) return;
   const record = markdownDraftCache.get(path);
   return record ? { key: path, record } : undefined;
 };

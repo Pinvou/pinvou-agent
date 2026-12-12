@@ -390,7 +390,11 @@ pub fn update_profile(patch: ProfilePatch) -> io::Result<MemoryProfile> {
     Ok(profile)
 }
 
-pub fn save_profile(profile: &MemoryProfile) -> io::Result<()> {
+// round-13 F-51（B2 审）：改 pub(super)——全量写 profile 的入口此前在
+// facade 上裸露（无 marker 门），任何未来调用方都会继承旁路。树内唯一
+// 调用方是下方 clear_profile（写默认值），CLI 的 profile set 走的是
+// 带门的 update_profile。
+pub(super) fn save_profile(profile: &MemoryProfile) -> io::Result<()> {
     let _guard = write_lock().lock();
     let mut normalized = profile.clone();
     normalized.normalize();

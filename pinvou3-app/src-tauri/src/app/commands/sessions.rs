@@ -2315,7 +2315,12 @@ pub async fn save_session_messages(
     ensure_chat_session(&store, &id, "save_session_messages")?;
     store
         .update_messages(&id, messages)
-        .map_err(|e| format!("save_session_messages({id}): {e:#}"))
+        // round-13 F-82d（B7 审）：兄弟 mutation 命令统一折 redact_storage_prefix
+        // ——anyhow 链可携带 <home>/ 绝对路径（persist/load 上下文）；该命令
+        // 当前是无调用方的 parity 表面，接线前先补齐同一口径。
+        .map_err(|e| {
+            crate::platform::paths::redact_storage_prefix(&format!("save_session_messages({id}): {e:#}"))
+        })
 }
 
 // ===================== Auxiliary conversation (aux session) =====================

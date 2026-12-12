@@ -266,11 +266,12 @@ ON CONFLICT(path) DO UPDATE SET
 /// Watcher incremental path only ([`upsert_many_if_changed`]): the
 /// differences from [`UPSERT_SQL`] are a WHERE in the conflict branch — the
 /// whole row is skipped when its content (name/ext/size/mtime/is_dir) is
-/// fully identical to the store's — plus the retired dedup column's
-/// maintenance: `hash` is inserted as NULL and invalidated on a size
-/// change, a shape kept only because a regression pin
-/// [`watcher_upsert_skips_a_content_identical_row`] asserts that
-/// invalidation; nothing reads `hash` any more. Burst events for the same file within a
+/// fully identical to the store's. The retired dedup column is untouched by
+/// both upserts (round-12 L12-2 withdrew the hash-invalidation write; the
+/// regression pin [`watcher_upsert_skips_a_content_identical_row`] now pins
+/// the indexed_at sentinel legs, and a companion pin asserts a legacy `hash`
+/// value survives both upserts untouched — nothing reads the column).
+/// Burst events for the same file within a
 /// second, chmod and other pure-metadata churn no longer rewrite the row per
 /// event. When a row is skipped, its indexed_at keeps the time of the last
 /// actual change. The restart fallback in `last_scan_finished_at` reads
@@ -931,9 +932,10 @@ impl Store {
         rows.collect()
     }
 
-    /// 索引概况。去重统计已随去重功能一起下线：扫描器不再写 hash，watcher 侧
-    /// 仅保留回归钉所需的失效写；新行该列为 NULL，历史库中的旧值经
-    /// UPSERT_IF_CHANGED_SQL 的 size 失效臂逐渐清为 NULL。前端只消费 totalFiles。
+    /// 索引概况。去重统计已随去重功能一起下线：扫描器不再写 hash，
+    /// watcher 的两条 upsert 也完全不触碰该列（round-12 L12-2 撤销了
+    /// NULL 失效写）——新行该列为 NULL，历史库中的旧值原样留存。前端只
+    /// 消费 totalFiles。
     pub fn stats(&self) -> rusqlite::Result<Stats> {
         let guard = self.read.lock();
         let total_files = guard.query_row(

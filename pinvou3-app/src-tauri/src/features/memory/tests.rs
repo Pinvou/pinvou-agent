@@ -2204,6 +2204,32 @@ fn marker_gate_covers_every_content_write_lane() {
     })
     .expect_err("recent work title 必须拒绝标记");
     assert!(title_error.to_string().contains("prompt-block marker"));
+    // round-13 F-50（B2/D1 审）：summary 门此前不在钉内——summary 走
+    // clean_text(…, 80)，18 字符标记名放得进去，render 逐字插值；删掉
+    // 该门本用例必须变红。
+    let summary_error = upsert_recent_work(RecentWorkPatch {
+        // title 必须非空——空标题错误先于 summary 门（io.rs:435）。
+        title: "guard rewrite".to_string(),
+        summary: Some(marker.to_string()),
+        ..RecentWorkPatch::default()
+    })
+    .expect_err("recent work summary 必须拒绝标记");
+    assert!(summary_error.to_string().contains("prompt-block marker"));
+
+    // round-13 F-50：profile language 与 number_usage 门此前也不在钉内
+    // （clean_scalar 200 放得进标记；render 逐字插值两者）。
+    let language_error = update_profile(ProfilePatch {
+        language: Some(marker.to_string()),
+        ..ProfilePatch::default()
+    })
+    .expect_err("profile language 必须拒绝标记");
+    assert!(language_error.to_string().contains("prompt-block marker"));
+    let number_error = update_profile(ProfilePatch {
+        number_usage: Some(marker.to_string()),
+        ..ProfilePatch::default()
+    })
+    .expect_err("profile number_usage 必须拒绝标记");
+    assert!(number_error.to_string().contains("prompt-block marker"));
 
     drop(home);
 }

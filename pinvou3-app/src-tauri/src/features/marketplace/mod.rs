@@ -1010,6 +1010,33 @@ fn tool_operation_lock(tool_id: &str) -> std::sync::Arc<std::sync::Mutex<()>> {
         .clone()
 }
 
+/// round-13 F-27（B10 审）：操作完成后清扫注册表——`try_lock` 成功即
+/// 「无等待者」，本线程最后一个使用者，把条目从注册表移除（否则每次
+/// 操作的条目无限累积；id 来自用户控制的包清单）。竞态安全：清扫与另
+/// 一线程刚从注册表取出同一 Arc 并行时，对方持有自己的 Arc 克隆照常加
+/// 锁等待/执行，注册表条目的缺失只会让更晚的调用方重建条目，语义不
+/// 变。try_lock 的 Poisoned 分支按「持锁者刚 panic」处理，不清扫。
+fn release_tool_operation_lock(tool_id: &str) {
+    static LOCKS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::BTreeMap<String, std::sync::Arc<std::sync::Mutex<()>>>>,
+    > = std::sync::OnceLock::new();
+    let locks = LOCKS.get_or_init(|| std::sync::Mutex::new(std::collections::BTreeMap::new()));
+    let Some(entry) = locks
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(tool_id)
+        .cloned()
+    else {
+        return;
+    };
+    if entry.try_lock().is_ok() {
+        locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(tool_id);
+    }
+}
+
 /// Withdraw a builtin CLI connector's materialized pack dir during uninstall.
 /// Every removal error propagates: the caller runs inside
 /// the uninstall transaction, so a failure rolls the whole uninstall back and
@@ -1462,10 +1489,13 @@ impl<S: CredentialStore> MarketplaceManager<S> {
         user_config: &std::collections::HashMap<String, String>,
     ) -> Result<(), String> {
         let operation_lock = tool_operation_lock(tool_id);
-        let _operation = operation_lock
+        let operation = operation_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        self.install_inner(tool_id, user_config, store::BundleSource::Preset, None)
+        let result = self.install_inner(tool_id, user_config, store::BundleSource::Preset, None);
+        drop(operation);
+        release_tool_operation_lock(tool_id);
+        result
     }
 
     /// 上传/导入包的 MCP 供给（plugin_import 统一上传路径）：与 `install` 同一管线，
@@ -1486,10 +1516,13 @@ impl<S: CredentialStore> MarketplaceManager<S> {
         source: store::BundleSource,
     ) -> Result<(), String> {
         let operation_lock = tool_operation_lock(tool_id);
-        let _operation = operation_lock
+        let operation = operation_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        self.install_inner(tool_id, &std::collections::HashMap::new(), source, None)
+        let result = self.install_inner(tool_id, &std::collections::HashMap::new(), source, None);
+        drop(operation);
+        release_tool_operation_lock(tool_id);
+        result
     }
 
     /// Install for a caller that already holds the GLOBAL write flock (the
@@ -1745,10 +1778,13 @@ impl<S: CredentialStore> MarketplaceManager<S> {
         // lease → operation lock → transaction lock 加锁顺序，
         // 避免与「先 lease 再 operation lock」的导入路径形成 ABBA 死锁。
         let operation_lock = tool_operation_lock(tool_id);
-        let _operation = operation_lock
+        let operation = operation_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        self.uninstall_inner(tool_id, upload_preflight)
+        let result = self.uninstall_inner(tool_id, upload_preflight);
+        drop(operation);
+        release_tool_operation_lock(tool_id);
+        result
     }
 
     /// Uninstall for a caller that already holds the GLOBAL write flock (the
@@ -3238,6 +3274,61 @@ pub(crate) mod tests {
     /// test green; this PR itself shipped the order inverted once before
     /// fixing it. (The acquire-order ABBA risk is the struct doc's subject;
     /// this pin guards the Drop half of that contract.)
+    /// round-13 F-28（B10 审）：flock 持有者必须走 skip-op-lock 变体——
+    /// 契约此前仅由文档注释承载：flock 持有者再取 per-id op lock 会与
+    /// `MarketplaceWriteTxn::begin` 的 `LOCK_SECTION` 内 op-lock 等待互相
+    /// 永久阻塞（进程级死锁，一切行为测试照绿——正是源码钉的目标类）。
+    /// 三条边界：(a) 取 op-lock 的 `install_upload` 在生产代码里没有调用
+    /// 方（仅 cfg(test) 夹具）；(b) plugin_import / recycle_bin 的供给
+    /// 调用全部经 `install_upload_under_global_flock`（持 flock 后进）；
+    /// (c) runtime_bundle 的退役清扫持 flock 调 `uninstall_leased`，
+    /// 不碰取 op-lock 的 `uninstall_leased_with_upload_preflight`。
+    #[test]
+    fn flock_holders_use_the_skip_op_lock_variants() {
+        let mod_source = include_str!("mod.rs");
+        // (a) `.install_upload(`（带括号，排除 under_global_flock 前缀命中）
+        // 只允许出现在 tests 区之后——生产区（tests 模块之前）出现即红。
+        // 本测试自身的源码文本也含该串，必须先切掉 tests 区再扫。
+        let tests_region = mod_source
+            .find("mod tests {")
+            .expect("mod.rs must carry a tests module");
+        let production_source = &mod_source[..tests_region];
+        assert!(
+            !production_source.contains(".install_upload("),
+            "install_upload (op-lock-taking) gained a production caller — flock holders must use install_upload_under_global_flock"
+        );
+        // (b) 供给调用方走 flock 变体，不直接取 op-lock。
+        let plugin_import = include_str!("plugin_import.rs");
+        assert!(
+            plugin_import.contains("install_upload_under_global_flock("),
+            "plugin_import must supply through install_upload_under_global_flock"
+        );
+        assert!(
+            !plugin_import.contains(".install_upload("),
+            "plugin_import must not take the per-id op lock while holding the flock"
+        );
+        let recycle_bin = include_str!("recycle_bin.rs");
+        assert!(
+            recycle_bin.contains("install_upload_under_global_flock("),
+            "recycle_bin restore must supply through install_upload_under_global_flock"
+        );
+        assert!(
+            !recycle_bin.contains(".install_upload("),
+            "recycle_bin must not take the per-id op lock while holding the flock"
+        );
+        // (c) 退役清扫走 lease 变体（flock 已持），不碰取 op-lock 的
+        // with_upload_preflight 形。
+        let extraction = include_str!("../runtime_bundle/platform/extraction.rs");
+        assert!(
+            extraction.contains(".uninstall_leased("),
+            "the retired-tool sweep must uninstall through uninstall_leased"
+        );
+        assert!(
+            !extraction.contains("uninstall_leased_with_upload_preflight"),
+            "the retired-tool sweep holds the flock and must not take the per-id op lock"
+        );
+    }
+
     #[test]
     fn write_transaction_drops_the_market_lock_last() {
         let source = include_str!("mod.rs");

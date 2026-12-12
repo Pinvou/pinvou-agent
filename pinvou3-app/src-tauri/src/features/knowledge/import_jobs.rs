@@ -756,6 +756,11 @@ mod tests {
         let recovered = jobs.recover_interrupted().unwrap().unwrap();
         assert!(recovered.resumable);
         assert_eq!(recovered.completed, 1);
+        // round-13 F-74n（B11 审）：done 是 completed+skipped+failed 的
+        // 派生值、total 是 SQL SUM——两者此前被本次削弱掉，错导 done 的
+        // 回归（如 done:=completed 或 SUM 块 off-by-one）不会再变红。
+        assert_eq!(recovered.done, 1);
+        assert_eq!(recovered.total, 2);
         let pending: String = jobs
             .conn
             .lock()

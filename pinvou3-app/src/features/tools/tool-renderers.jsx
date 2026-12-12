@@ -1,28 +1,28 @@
 import { lazy, Suspense, useEffect, useState } from 'react';
-import { ViewErrorBoundary as ScheduledTaskLoadBoundary } from '../../shared/ViewErrorBoundary.jsx';
 import { ChevronDown, Wrench } from '../../components/icons.jsx';
 import { StatusDot } from '../../components/StatusDot.jsx';
-import { isShellExecutionTool } from '../../shared/shell-tools.mjs';
-import { cardBtnCls } from '../../shared/card-buttons.mjs';
 import { bridge, useBridgeState } from '../../hooks/useBridge.js';
+import { cardBtnCls } from '../../shared/card-buttons.mjs';
 import { can } from '../../shared/platform.js';
-import { isAgentWaitCall, isExpertDelegationCall } from '../conversation/conversation-model.js';
-import { spawnGroupOf } from '../multiagent/spawn-aggregation.mjs';
-import { dispatchOpenSubagent } from '../multiagent/subagent-panel-event.mjs';
-import { QuestionChoiceCard } from '../conversation/QuestionChoiceCard.jsx';
+import { isShellExecutionTool } from '../../shared/shell-tools.mjs';
 import {
   buildUserInputAnswers,
   normalizeUserInputQuestions,
 } from '../../shared/user-input-shared.js';
+import { ViewErrorBoundary as ScheduledTaskLoadBoundary } from '../../shared/ViewErrorBoundary.jsx';
 import { useShellTaskCancel } from '../chat/shell-task-cancel.js';
 import { extractComputerUseScreenshotPath } from '../computer-use/computer-use-logic.js';
+import { isAgentWaitCall, isExpertDelegationCall } from '../conversation/conversation-model.js';
+import { QuestionChoiceCard } from '../conversation/QuestionChoiceCard.jsx';
+import { spawnGroupOf } from '../multiagent/spawn-aggregation.mjs';
+import { dispatchOpenSubagent } from '../multiagent/subagent-panel-event.mjs';
 import {
   SCHEDULED_TASK_CREATE_TOOL,
   SCHEDULED_TASK_DELETE_TOOL,
   SCHEDULED_TASK_UPDATE_TOOL,
 } from './scheduled-task-tool-logic.js';
 
-import { DiffView, GrepView, ListDirView, OutputError, OutputPre, ReceiptBlock, ShellTextView, ShellView, StockQuoteCard, TODO_TOOLS, TodoView, WeatherCard, isQuietTool, isReceipt, isStockQuoteTool, isWeatherTool, looksDiff, toolSummary, tryParseJson, tryTailJson, unwrapMcpTextEnvelope } from './tool-common.jsx';
+import { DiffView, GrepView, isQuietTool, isReceipt, isStockQuoteTool, isWeatherTool, ListDirView, looksDiff, OutputError, OutputPre, ReceiptBlock, ShellTextView, ShellView, StockQuoteCard, TODO_TOOLS, TodoView, toolSummary, tryParseJson, tryTailJson, unwrapMcpTextEnvelope, WeatherCard } from './tool-common.jsx';
 
 // P1-C：专家卡是桌面能力。Web 构建没有 multiAgent bridge（capability 关闭），
 // 强行渲染专家卡会吞掉原生 agent 工具的输出、点开只得空面板——capability
@@ -358,7 +358,7 @@ const ToolOutput = ({ item, t }) => {
           // round-12 L19-5 意图确认：live shell 输出与信息卡完成两条路径都
           // 在此展开，且完成后保持展开（base 会在 done 时自动收起）——用户
           // 手动收起在运行中也生效。此为有意的行为差异，勿「恢复」为
-          // displayExpanded 联动。
+          // displayExpanded 联动。round-13：仅限非时间线泳道（见上）。
           setExpanded(true); // eslint-disable-line react-hooks/set-state-in-effect -- idempotent
         }
       }, [shouldAutoExpand]);
@@ -701,4 +701,4 @@ const ToolOutput = ({ item, t }) => {
       );
     };
 
-export { ToolOutput, ToolCard, PlanLayer, cardBoxCls, PlanCard, PlanStuckCard, CarefulBlockedCard, UserInputCard };
+export { CarefulBlockedCard, cardBoxCls, PlanCard, PlanLayer, PlanStuckCard, ToolCard, ToolOutput, UserInputCard };
