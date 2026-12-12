@@ -69,9 +69,12 @@ test('failed signal cleanup exits and keeps the original failure and unfinished 
 
 test('signal watchdog bounds a blocked verification without authorizing removal', async t => {
   // Only the watchdog clock is accelerated; the actual signal hook and exit run.
+  // A blocked verify is bounded by either the verification deadline inside the
+  // close or the signal watchdog behind it; both name the failure and neither
+  // authorizes the remove.
   const result = await signalProbe(t, { blockedVerification: true });
   assert.equal(result.code, 1);
-  assert.match(result.output, /fixture signal cleanup deadline exceeded/);
+  assert.match(result.output, /fixture (?:signal cleanup|probe shutdown verification) deadline exceeded/);
   assert.equal(result.removed, false);
 });
 
@@ -341,6 +344,28 @@ test('a cleanly-closed scope never trips the registration backstop', () => {
   assert.equal(result.error, undefined, 'a cleanly-closed scope must not trip the registration backstop');
   assert.equal(result.status, 0, result.stdout + result.stderr);
   assert.doesNotMatch(result.stderr, /fixture registration backstop exceeded/u);
+});
+
+test('a hung verify is bounded by its own deadline on a plain close', () => {
+  // The close race bounds close() only; the confirmation phase previously ran
+  // unbounded, so an in-test close with a never-settling verify parked the
+  // whole file. The verify deadline reuses the close budget.
+  const source = [
+    `const { fixtureScope } = await import(${JSON.stringify(scopeModule)});`,
+    "fixtureScope.register({ kind: 'probe', id: 'stuck-verify', closeTimeoutMs: 50, close() {}, verify: () => new Promise(() => {}) });",
+    "try {",
+    "  await fixtureScope.close();",
+    "  console.log('UNREACHABLE');",
+    "} catch (error) {",
+    "  const messages = (error.errors ?? [error]).map((e) => String(e?.message ?? e));",
+    "  console.log('VERIFY-OUTCOME:' + messages.some((m) => /shutdown verification deadline exceeded/.test(m)));",
+    "}",
+  ].join('\n');
+  const result = spawnSync(process.execPath, ['--input-type=module', '--eval', source], { encoding: 'utf8', timeout: 60_000 });
+  assert.equal(result.error, undefined, 'a hung verify must be bounded, not park the file');
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.stdout, /VERIFY-OUTCOME:true/u);
+  assert.doesNotMatch(result.stdout, /UNREACHABLE/u);
 });
 
 test('a force-exited process still reports its unclosed fixture receipts', () => {
