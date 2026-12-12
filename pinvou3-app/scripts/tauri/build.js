@@ -308,6 +308,20 @@ const TAURI_VALUE_FLAGS = new Set([
 ]);
 
 /**
+ * The members of `TAURI_VALUE_FLAGS` that are OPTIONAL-MULTI upstream
+ * (`[<BUNDLES>...]` / `[<FEATURES>...]`, greedy space runs): bare and
+ * group-space spellings take a run of values, while every other value flag
+ * is single-value per occurrence (probed round 10: `--port`,
+ * `--additional-watch-folders`, `--target`, `--runner` and `--config` all
+ * stop after one). The CLI-flag differential test derives the optional-multi
+ * set from the installed CLI's own `--help` output and holds it equal to
+ * this table, so a CLI bump that re-arms a single-value flag as a run —
+ * which would flip the dev boundary's single-value skip into a fail-open
+ * hole — expires loudly.
+ */
+const TAURI_SPACE_RUN_FLAGS = new Set(["--bundles", "--features", "-b", "-f"]);
+
+/**
  * Index of the subcommand slot: the first bare token (skipping flags, their
  * values, and combined-short groups that consume the next token), or -1 when
  * a `--` mark or argv end comes first. clap binds exactly this token as the
@@ -348,31 +362,44 @@ function tauriSubcommandIndex(args) {
 }
 
 /**
- * Whether the token at `index` is a `--bundles`/`--features`/`-b`/`-f`
- * spelling, and how many value tokens that spelling carries INLINE (0 for a
- * bare flag whose values follow as a space run, 1 for the `=` forms, the
- * attached shorts, and the combined-short group space forms). Multi-value
- * upstream (`[<BUNDLES>...]`, `[<FEATURES>...]`), which matters for the dev
- * boundary below: bare tokens after such a spelling are VALUES until the
- * next dash-leading token, never runner positionals. Returns -1 for any
- * other token.
+ * Classify the token at `index` within the `--bundles`/`--features`/`-b`/`-f`
+ * family, whose members are multi-value upstream (`[<BUNDLES>...]`,
+ * `[<FEATURES>...]`) but whose spellings differ in where the values live and
+ * whether a value run continues past the first one (all probed on the pinned
+ * CLI):
+ *
+ * - 0 — a bare flag (`--bundles`, `-b`, …): values follow as a space run
+ *   until the next dash-leading token (`--bundles nsis msi` reads BOTH as
+ *   bundle values — "invalid value 'msi'" proves the run continued).
+ * - 1 — an inline-value spelling (`--bundles=x`, `-b=x`, the attached shorts
+ *   `-bx`): the value is inside the token and the spelling ENDS there — the
+ *   next bare token is a positional, never a further value (`bundle
+ *   --bundles=nsis msi` and `bundle -bnsis msi` both die on "unexpected
+ *   argument 'msi'", probed round 10).
+ * - 2 — a combined-short group space form (`-db` with the value in the next
+ *   token): the group consumes that token and the run CONTINUES after it
+ *   (`build -db nsis msi` dies on 'msi' as the SECOND bundles value, probed
+ *   round 8 — the same multi-value option as the bare spelling).
+ * - -1 — any other token.
+ *
+ * This drives the dev runner boundary below: bare tokens after a 0/2
+ * spelling are VALUES until the next dash-leading token, never runner
+ * positionals, while a 1 spelling leaves the very next token to the normal
+ * scan (where a bare one is dev's first runner positional).
  *
  * @param {string[]} args Full argument list passed to tauri.
  * @param {number} index Candidate token index.
- * @returns {number} Inline value count (0 or 1), or -1 when not the family.
+ * @returns {number} Spelling class (0, 1, or 2), or -1 when not the family.
  */
 function bundlesFeaturesInlineValues(args, index) {
   const argument = args[index];
-  if (
-    argument === "--bundles" || argument === "--features"
-    || argument === "-b" || argument === "-f"
-  ) {
+  if (TAURI_SPACE_RUN_FLAGS.has(argument)) {
     return 0;
   }
   if (argument.startsWith("--bundles=") || argument.startsWith("--features=")) return 1;
   if (/^-[bf]=/.test(argument) || (argument.length > 2 && /^-[bf]/.test(argument))) return 1;
   if (shortGroupConsumesNext(args, index) && "bf".includes(argument[argument.length - 1])) {
-    return 1;
+    return 2;
   }
   return -1;
 }
@@ -383,12 +410,19 @@ function bundlesFeaturesInlineValues(args, index) {
  * never applied by tauri (probed round 9: `tauri dev build -c x` runs dev
  * with `-c` streamed to the runner, unvalidated), while flags between `dev`
  * and that positional are dev's own and still parse. Bare tokens after a
- * bundles/features spelling are that option's VALUES (greedy
- * `num_args(0..)`, probed: `dev -f x y build` swallows `x y build` as
- * features — none of them is a positional), so the boundary consumes the
- * whole run. Non-dev subcommands have no positionals (`tauri bundle build`
- * → "unexpected argument"), so their scans run to the end of argv
- * unchanged.
+ * bundles/features spelling in the space-run classes (0 and 2 above) are
+ * that option's VALUES (greedy `num_args(0..)`, probed: `dev -f x y build`
+ * swallows `x y build` as features — none of them is a positional), so the
+ * boundary consumes the whole run. An inline-value spelling (1) ends at its
+ * own token: the next token is scanned normally, so a bare one becomes dev's
+ * first runner positional (`dev --features=x build` runs dev with `build`
+ * streamed — probed round 10, where consuming it as a feature value
+ * mis-bounded the scan and false-red'd legal dev argv).
+ *
+ * `bundle` takes no positionals (`tauri bundle build` → "unexpected
+ * argument"), and `build` parses flags even after its runner positionals
+ * (`build foo -c x` applies the config, probed round 10), so neither needs a
+ * bound: their scans run to the end of argv unchanged.
  *
  * @param {string[]} args Full argument list passed to tauri.
  * @returns {number} Index of dev's first runner positional (or `--` mark),
@@ -400,9 +434,25 @@ function tauriDevArgsStart(args) {
   for (let index = commandIndex + 1; index < args.length; index += 1) {
     const argument = args[index];
     if (argument === "--") return index;
-    const inlineValues = bundlesFeaturesInlineValues(args, index);
-    if (inlineValues >= 0) {
-      let cursor = index + inlineValues;
+    const spelling = bundlesFeaturesInlineValues(args, index);
+    if (spelling === 1) {
+      // The value is inline and the spelling ends there (`--features=x`,
+      // `-bx`): upstream reads the next token as a positional, so leave it
+      // for the normal scan below instead of consuming a value run.
+      continue;
+    }
+    if (spelling === 0 || spelling === 2) {
+      // Space-run classes: values follow until the next dash-leading token.
+      // For 0 the run starts at the next token; for 2 the group's value
+      // token is consumed first and the run continues after it (both probed,
+      // see `bundlesFeaturesInlineValues`). A dash-leading token ends an
+      // empty run (dangling `-b`/`-db` = zero values, probed round 8): the
+      // dash token is dev's own flag, so resume the normal scan on it.
+      const next = args[index + 1];
+      if (spelling === 2 && (next === undefined || next.startsWith("-"))) {
+        continue;
+      }
+      let cursor = index + spelling;
       while (cursor + 1 < args.length && !args[cursor + 1].startsWith("-")) cursor += 1;
       index = cursor;
       continue;
@@ -427,8 +477,11 @@ function tauriDevArgsStart(args) {
  * dev's runner positionals made the gate classify arguments the CLI never
  * parses — `dev --no-watch build -c <staging config>` refused with "serves
  * only the `tauri bundle` flow" while upstream ran plain dev (round-9
- * false-red). Build/bundle keep the unbounded scan (a bare token there is
- * an upstream arg-parse error, so over-reading it is verdict-consistent).
+ * false-red). Build/bundle keep the unbounded scan: `bundle` takes no
+ * positionals (they die at arg-parse), and `build` parses flags even after
+ * its runner positionals (`build foo -c x` applies the config, probed
+ * round 10), so every token there is gate-relevant and over-reading is
+ * verdict-consistent.
  *
  * @param {string[]} args Full argument list passed to tauri.
  * @returns {number} Exclusive end index for scanner loops.
@@ -538,6 +591,16 @@ function shortGroupValue(args, index, flagChar) {
   return { value: rest, consumesNext: false };
 }
 
+/**
+ * The wrapper-owned error for a `--config`/`-c` spelling whose value is
+ * missing, empty, or flag-like. Shared by every spelling family's refusal
+ * (long, attached short, `=`, combined-short group) so the wording cannot
+ * drift between the sites, like the bundles-none builders above.
+ */
+function configValueMissingError() {
+  return new Error("--config 缺少配置值");
+}
+
 function configSpecs(args) {
   const specs = [];
   const scanLimit = tauriScanLimit(args);
@@ -560,7 +623,7 @@ function configSpecs(args) {
       // to read configuration file -" — so this refusal matches the CLI's
       // overall death with a stage that differs for that one spelling.)
       if (!args[index + 1] || args[index + 1].startsWith("-")) {
-        throw new Error("--config 缺少配置值");
+        throw configValueMissingError();
       }
       specs.push(args[index + 1]);
       index += 1;
@@ -570,7 +633,7 @@ function configSpecs(args) {
       // no scanner can classify, and the CLI fails it at config read
       // ("failed to read configuration file"), so refuse here like the
       // attached short does instead of pushing an invisible "" spec.
-      if (!value) throw new Error("--config 缺少配置值");
+      if (!value) throw configValueMissingError();
       specs.push(value);
     } else if (args[index].startsWith("-c=")) {
       // clap strips the `=` from an attached short value, so `-c=x` applies
@@ -579,7 +642,7 @@ function configSpecs(args) {
       // config read ("invalid value '' for '--config <CONFIG>'") — refuse
       // here with the same verdict instead of pushing an invisible "" spec.
       const value = args[index].slice("-c=".length);
-      if (!value) throw new Error("--config 缺少配置值");
+      if (!value) throw configValueMissingError();
       specs.push(value);
     } else if (args[index].startsWith("-c") && args[index].length > 2) {
       // clap-legal attached-short value, `-cx` — the same spelling family
@@ -597,7 +660,7 @@ function configSpecs(args) {
         // (`-dc -bnsis`) is the same "a value is required" arg-parse error
         // as the long form (round-8).
         if (!group.value || group.value.startsWith("-")) {
-          throw new Error("--config 缺少配置值");
+          throw configValueMissingError();
         }
         specs.push(group.value);
         if (group.consumesNext) index += 1;
@@ -833,7 +896,13 @@ function assertValidatedNsisStaging({ tauriRoot = TAURI_ROOT } = {}) {
     [manifestPath, "file", "the staging manifest"],
     [vcRedistPath, "file", "the VC++ redistributable"],
   ]) {
-    const stat = fs.statSync(requiredPath, { throwIfNoEntry: false });
+    // lstat, not stat: a symlinked required path would otherwise pass the
+    // presence check while the reads below followed the link OUTSIDE the
+    // staging tree — the same discipline the staged-tree walk enforces for
+    // everything under resources/ (it refuses symlinks) and the pet gate
+    // applies to every slot it reads. lstat never follows, so a symlinked
+    // path fails both the isDirectory and isFile probes.
+    const stat = fs.lstatSync(requiredPath, { throwIfNoEntry: false });
     const present = kind === "directory" ? stat?.isDirectory() : stat?.isFile();
     if (!present) refuse(`NSIS staging is incomplete, missing ${label}: ${requiredPath}.`);
   }
@@ -1399,77 +1468,77 @@ function bundlesNonePlan(args) {
     const buildSubcommand = (commandIndex >= 0 && rest[commandIndex] === "build")
       || bareBuildTokenIndex(rest) !== -1;
     if (buildSubcommand) {
-        // Every remaining `--bundles`/`-b` spelling carries a real bundle
-        // type: the `none` values were absorbed above.
-        const conflicting = rest.some((argument) =>
-          argument === "--bundles"
-          || argument === "-b"
-          || argument.startsWith("--bundles=")
-          || argument.startsWith("-b=")
-          // clap-legal attached-short value (`-bmsi`, `-bnsis,deb`) and the
-          // combined-short group members (`-dbnsis`, `-db=nsis,deb`): the
-          // same spelling families `extractBundlesNone` reads for `-bnone`/
-          // `-dbnone`. Left unscanned they would sit next to the injected
-          // `--no-bundle`, where the CLI silently lets --no-bundle win — so
-          // scan the value for a real bundle type like the other spellings.
-          // Case variants (`-bNone`) stay behind: upstream rejects them at
-          // arg-parse.
-          || attachedOrGroupBundleValues(argument)
-            .some((value) => CLI_BUNDLE_TYPES.has(value))
-          // Combined-short space form (`-db` with the value in the next
-          // token): the group is another bundles spelling whose value the
-          // CLI applies, so it conflicts like the bare flags above. Its
-          // value word sits in the next token, so the real-type scan above
-          // cannot see it.
-          || isSpaceFormGroupBundles(argument));
-        if (conflicting) throw bundlesNoneConflictError();
-        // The space-separated continuation of the absorbed spelling, same
-        // conflict: `--bundles none deb` is one multi-value option upstream,
-        // so the wrapper absorbs `none` and `deb` is left behind as a bare
-        // runner positional (the CLI's usage is `tauri build [OPTIONS]
-        // [ARGS]...`, so the bare word passes arg-parse and only dies deep in
-        // the build with an error that never mentions --bundles). Both the
-        // space form and the `=` form of the absorbed spelling are scanned,
-        // and the raw args cover both flag orders.
-        for (let index = 0; index < args.length; index += 1) {
-          if (
-            (args[index] === "--bundles" || args[index] === "-b")
-            && args[index + 1] === "none"
-            && bundlesNoneConflictContinuation(args[index + 2])
-          ) {
-            throw bundlesNoneConflictError();
-          }
-          if (
-            (args[index] === "--bundles=none" || args[index] === "-b=none")
-            && bundlesNoneConflictContinuation(args[index + 1])
-          ) {
-            throw bundlesNoneConflictError();
-          }
-          if (
-            (
-              args[index] === "-bnone"
-              || shortGroupValue(args, index, "b")?.value === "none"
-            )
-            && bundlesNoneConflictContinuation(
-              // `-bnone deb`/`-dbnone deb` take the continuation from the
-              // next token; the group-space form `-db none deb` takes it
-              // from the one after (the group consumed `none`).
-              shortGroupValue(args, index, "b")?.consumesNext
-                ? args[index + 2]
-                : args[index + 1],
-            )
-          ) {
-            // Attached-short or group spelling of the absorbed request,
-            // same continuation conflict. Probed on the pinned CLI,
-            // upstream rejects `-bnone deb` outright at arg-parse — the
-            // `none` value fails validation first ("invalid value 'none'
-            // for '--bundles [<BUNDLES>...]'"), and the group spellings
-            // die the same way — so the throw is belt-and-braces
-            // over-refusal: the CLI never completes such an invocation.
-            throw bundlesNoneConflictError();
-          }
+      // Every remaining `--bundles`/`-b` spelling carries a real bundle
+      // type: the `none` values were absorbed above.
+      const conflicting = rest.some((argument) =>
+        argument === "--bundles"
+        || argument === "-b"
+        || argument.startsWith("--bundles=")
+        || argument.startsWith("-b=")
+        // clap-legal attached-short value (`-bmsi`, `-bnsis,deb`) and the
+        // combined-short group members (`-dbnsis`, `-db=nsis,deb`): the
+        // same spelling families `extractBundlesNone` reads for `-bnone`/
+        // `-dbnone`. Left unscanned they would sit next to the injected
+        // `--no-bundle`, where the CLI silently lets --no-bundle win — so
+        // scan the value for a real bundle type like the other spellings.
+        // Case variants (`-bNone`) stay behind: upstream rejects them at
+        // arg-parse.
+        || attachedOrGroupBundleValues(argument)
+          .some((value) => CLI_BUNDLE_TYPES.has(value))
+        // Combined-short space form (`-db` with the value in the next
+        // token): the group is another bundles spelling whose value the
+        // CLI applies, so it conflicts like the bare flags above. Its
+        // value word sits in the next token, so the real-type scan above
+        // cannot see it.
+        || isSpaceFormGroupBundles(argument));
+      if (conflicting) throw bundlesNoneConflictError();
+      // The space-separated continuation of the absorbed spelling, same
+      // conflict: `--bundles none deb` is one multi-value option upstream,
+      // so the wrapper absorbs `none` and `deb` is left behind as a bare
+      // runner positional (the CLI's usage is `tauri build [OPTIONS]
+      // [ARGS]...`, so the bare word passes arg-parse and only dies deep in
+      // the build with an error that never mentions --bundles). Both the
+      // space form and the `=` form of the absorbed spelling are scanned,
+      // and the raw args cover both flag orders.
+      for (let index = 0; index < args.length; index += 1) {
+        if (
+          (args[index] === "--bundles" || args[index] === "-b")
+          && args[index + 1] === "none"
+          && bundlesNoneConflictContinuation(args[index + 2])
+        ) {
+          throw bundlesNoneConflictError();
+        }
+        if (
+          (args[index] === "--bundles=none" || args[index] === "-b=none")
+          && bundlesNoneConflictContinuation(args[index + 1])
+        ) {
+          throw bundlesNoneConflictError();
+        }
+        if (
+          (
+            args[index] === "-bnone"
+            || shortGroupValue(args, index, "b")?.value === "none"
+          )
+          && bundlesNoneConflictContinuation(
+            // `-bnone deb`/`-dbnone deb` take the continuation from the
+            // next token; the group-space form `-db none deb` takes it
+            // from the one after (the group consumed `none`).
+            shortGroupValue(args, index, "b")?.consumesNext
+              ? args[index + 2]
+              : args[index + 1],
+          )
+        ) {
+          // Attached-short or group spelling of the absorbed request,
+          // same continuation conflict. Probed on the pinned CLI,
+          // upstream rejects `-bnone deb` outright at arg-parse — the
+          // `none` value fails validation first ("invalid value 'none'
+          // for '--bundles [<BUNDLES>...]'"), and the group spellings
+          // die the same way — so the throw is belt-and-braces
+          // over-refusal: the CLI never completes such an invocation.
+          throw bundlesNoneConflictError();
         }
       }
+        }
     }
   return { args: rest, noBundle };
 }
@@ -2296,6 +2365,7 @@ module.exports = {
   TARGET_MACHINE_ARCHITECTURES,
   SHORT_VALUE_CHARS,
   TAURI_VALUE_FLAGS,
+  TAURI_SPACE_RUN_FLAGS,
   assertValidatedNsisStaging,
   architectureConfigWithoutAsr,
   configWithoutResources,
