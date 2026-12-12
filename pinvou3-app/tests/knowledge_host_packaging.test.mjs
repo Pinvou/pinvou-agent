@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import test from 'node:test';
@@ -42,6 +43,32 @@ const remoteKnowledgeView = readFileSync(
   'utf8',
 );
 const runDev = readFileSync(path.join(appRoot, 'run-dev.sh'), 'utf8');
+// The completeness probe mirrors pinvou-knowledge's layout table. Read the Rust
+// source instead of hardcoding the entries, so a fourth candidate added there
+// turns this test red instead of silently going unpinned.
+const modelLayoutSource = readFileSync(
+  path.join(appRoot, '..', 'pinvou-knowledge', 'src', 'model_layout.rs'),
+  'utf8',
+);
+
+/** Parse a `pub const NAME: [&str; N] = ["a", "b"];` literal out of Rust source. */
+function rustStringArray(source, name) {
+  const declaration = source.indexOf(`pub const ${name}: [&str;`);
+  assert.ok(declaration > 0, `${name} must be declared in model_layout.rs`);
+  // The '[' after the declaration is the type bracket (`[&str; N]`); the
+  // literal's own '[' is the one after the assignment '='. Anchoring on the
+  // assignment keeps the slice correct even if a quoted '[' ever appears
+  // inside the type annotation.
+  const assignment = source.indexOf('=', declaration);
+  assert.ok(assignment > declaration, `${name} must declare an array literal`);
+  const open = source.indexOf('[', assignment);
+  assert.ok(open > assignment, `${name} must assign a literal array`);
+  const close = source.indexOf('];', open);
+  assert.ok(close > open, `${name} must be a closed array literal`);
+  const literals = [...source.slice(open + 1, close).matchAll(/"([^"]+)"/gu)].map((match) => match[1]);
+  assert.ok(literals.length > 0, `${name} must not parse as an empty list`);
+  return literals;
+}
 
 test('Linux package embeds the host helper and standalone server build', () => {
   assert.match(platformConfig, /resources\/platforms\/linux\/knowledge-host\//u);
@@ -66,6 +93,65 @@ test('Linux package embeds the host helper and standalone server build', () => {
     { cwd: repositoryRoot, encoding: 'utf8' },
   ).trim();
   assert.match(eolAttribute, /: eol: lf$/u);
+});
+
+test('host helper completeness probe accepts every MODEL_ONNX_CANDIDATES entry', () => {
+  // model_layout.rs lists the ONNX candidates in priority order; the Linux
+  // helper's model_complete() must accept the same set, otherwise a directory
+  // holding only a later candidate is misjudged as incomplete and the legacy
+  // migration copies an old root-level model in, which the loader then silently
+  // prefers. Both lists are derived from the Rust source, so adding a candidate
+  // there fails here instead of leaving it unpinned.
+  const candidates = rustStringArray(modelLayoutSource, 'MODEL_ONNX_CANDIDATES');
+  const tokenizerFiles = rustStringArray(modelLayoutSource, 'MODEL_TOKENIZER_FILES');
+  assert.deepEqual(
+    candidates,
+    ['model.onnx', 'onnx/model_int8.onnx', 'onnx/model.onnx'],
+    'the derived candidate list must be the priority order the loader actually uses',
+  );
+
+  const start = helper.indexOf('model_complete() {');
+  assert.ok(start >= 0, 'model_complete must exist in the host helper');
+  const end = helper.indexOf('\n}', start);
+  assert.ok(end > start, 'model_complete must be a closed shell function');
+  const modelComplete = helper.slice(start, end + 2);
+  for (const candidate of candidates) {
+    assert.ok(
+      modelComplete.includes(`[ -f "$root/${candidate}" ]`),
+      `model_complete must probe the Rust candidate ${candidate}`,
+    );
+  }
+
+  if (process.platform === 'win32') return;
+  const script = `set -eu
+${modelComplete}
+model_complete "$1"`;
+  const stage = (present) => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'pinvou-model-complete-'));
+    for (const file of tokenizerFiles) writeFileSync(path.join(dir, file), '');
+    for (const candidate of present) {
+      const target = path.join(dir, candidate);
+      mkdirSync(path.dirname(target), { recursive: true });
+      writeFileSync(target, '');
+    }
+    return dir;
+  };
+  for (const candidate of candidates) {
+    const dir = stage([candidate]);
+    try {
+      execFileSync('/bin/sh', ['-c', script, 'model-complete', dir]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+  // No candidate at all must still read as incomplete, otherwise the legacy
+  // migration is skipped and an empty model directory is adopted.
+  const empty = stage([]);
+  try {
+    assert.throws(() => execFileSync('/bin/sh', ['-c', script, 'model-complete', empty], { stdio: 'pipe' }));
+  } finally {
+    rmSync(empty, { recursive: true, force: true });
+  }
 });
 
 test('Linux dev stages an explicit user-owned host resource without weakening packages', () => {

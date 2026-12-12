@@ -1,0 +1,273 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { randomUUID } from 'node:crypto';
+
+// Per-resource close budget. A real browser shutdown (measured browser.close()
+// at 10.5s) does not fit a 10s budget, so the shared default leaves headroom
+// instead of deterministically burning the whole deadline and filing an
+// unconfirmed receipt. Every resource stays bounded: the deadline is still a
+// hard timeout, never an unbounded wait.
+export const DEFAULT_CLOSE_TIMEOUT_MS = 30_000;
+export const MAX_CLOSE_TIMEOUT_MS = 120_000;
+
+// Last-resort hang guard: one unref'd deadline per scope, armed at the first
+// registration and only force-exiting while the scope was never closed. Generous
+// enough for the slowest legitimate suite (real-browser teardown legs run well
+// under a minute); small enough to turn a silent CI hang into a loud failure.
+const REGISTRATION_BACKSTOP_MS = 600_000;
+
+// Test resources only. Download/build caches never belong to this scope.
+export class FixtureScope {
+  #resources = [];
+  #closing;
+  #backstop;
+  register({ kind, id = randomUUID(), close, verify = async () => true, remove = async () => {}, closeTimeoutMs = DEFAULT_CLOSE_TIMEOUT_MS }) {
+    if (this.#closing) throw new Error('fixture scope is already closing');
+    if (typeof id !== 'string' || typeof kind !== 'string' || !/^[a-zA-Z0-9_-]{1,80}$/.test(id) || !/^[a-z][a-z0-9-]{0,40}$/.test(kind) || typeof close !== 'function'
+      || !Number.isSafeInteger(closeTimeoutMs) || closeTimeoutMs < 1 || closeTimeoutMs > MAX_CLOSE_TIMEOUT_MS) {
+      throw new Error('invalid fixture resource registration');
+    }
+    let closing;
+    let removing;
+    const closeOnly = () => closing ||= (async () => {
+      let timer;
+      try {
+        await Promise.race([Promise.resolve().then(close), new Promise((resolve, reject) => {
+          timer = setTimeout(() => reject(new Error(`fixture ${kind} close deadline exceeded`)), closeTimeoutMs);
+        })]);
+      } finally { clearTimeout(timer); }
+      // verify sits outside the close race above: a hung verify would park
+      // closeOnly forever on a plain in-test close (nothing bounds this path
+      // except the stop()-level watchdogs, which do not exist there).
+      // Confirmations get the same budget as the close itself - an
+      // unconfirmed shutdown is the same failure class, just a later phase.
+      try {
+        await Promise.race([Promise.resolve(verify()).then((confirmed) => {
+          if (!confirmed) throw new Error(`fixture ${kind} shutdown was not confirmed`);
+        }), new Promise((resolve, reject) => {
+          timer = setTimeout(() => reject(new Error(`fixture ${kind} shutdown verification deadline exceeded`)), closeTimeoutMs);
+        })]);
+      } finally { clearTimeout(timer); }
+    })();
+    const destroy = () => removing ||= (async () => {
+      await closeOnly();
+      await remove();
+    })();
+    const release = async () => { await closeOnly(); await destroy(); };
+    this.#resources.push({ kind, id, closeOnly, destroy });
+    // The exit/signal deadlines below can only arm once beforeExit fires, and
+    // beforeExit cannot fire while a leaked ref'd handle (an un-destroyed
+    // server, a wedged child) keeps the event loop busy - exactly the failure
+    // shape that turns one red test into a silent, unattributable runner hang.
+    // This backstop is armed unref'd at registration time and only fires when
+    // the process is STILL alive with the scope never closed and never
+    // closing: a clean run drains, hits beforeExit, and exits long before it;
+    // a hung run degrades to a loud forced exit carrying the resource
+    // receipts instead. close() is idempotent and never clears the registry,
+    // so #closing is the only live signal that a finished scope must stay
+    // exempt - without it a healthy file running long past its closes would
+    // be force-exited mid-run with a misleading receipt dump.
+    this.#backstop ||= setTimeout(() => {
+      if (stopping || this.#closing || !this.#resources.length) return;
+      console.error('fixture registration backstop exceeded: the process is still alive with the scope never closed (a leaked ref\'d handle keeps the event loop busy so beforeExit cannot fire); resource receipts retained:');
+      for (const resource of this.#resources) console.error(`  - ${resource.kind} ${resource.id}`);
+      console.error('the leaking resource may also sit outside this scope; force-exiting with the reported verdict intact');
+      process.exit(process.exitCode || 1);
+    }, REGISTRATION_BACKSTOP_MS);
+    this.#backstop.unref();
+    return release;
+  }
+  close() {
+    return this.#closing ||= (async () => {
+      const failures = [];
+      for (const resource of [...this.#resources].reverse()) {
+        try { await resource.closeOnly(); } catch (error) {
+          // A later resource can stall until the signal watchdog exits. Keep
+          // this failure visible now, before the final aggregate is available.
+          console.error(error);
+          failures.push(error);
+        }
+      }
+      if (failures.length) throw new AggregateError(failures, 'fixture scope did not become clean');
+      for (const resource of [...this.#resources].reverse()) {
+        try { await resource.destroy(); } catch (error) {
+          console.error(error);
+          failures.push(error);
+        }
+      }
+      if (failures.length) throw new AggregateError(failures, 'fixture files could not be retired');
+    })();
+  }
+  // Synchronous diagnostics for the loud-exit paths below: exit cannot await
+  // teardown, and the force-exit deadlines fire while closes are still in
+  // flight, so both need the plain registry view.
+  receipts() {
+    return this.#resources.map((resource) => `${resource.kind} ${resource.id}`);
+  }
+  closeStarted() {
+    return this.#closing !== undefined;
+  }
+}
+
+export const fixtureScope = new FixtureScope();
+
+// Shared owned-directory retirement options. Windows file handles (Defender,
+// indexer, chrome profile drains) can hold a just-written fixture dir briefly;
+// retry instead of failing the whole scope close with EBUSY/EPERM.
+export const OWNED_DIRECTORY_REMOVAL = Object.freeze({ recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+
+// Windows file locks (Defender, indexer, chrome profile drains) can hold the
+// sentinel file for a moment; that is not an identity change. ENOENT is the
+// inode-reuse replacement shape and must never be tolerated: with matching
+// dev/ino, a missing sentinel means the directory content is not ours.
+const TRANSIENT_SENTINEL_CODES = new Set(['EBUSY', 'EPERM', 'EACCES']);
+const SENTINEL_READ_ATTEMPTS = 5;
+const SENTINEL_RETRY_DELAY_MS = 100;
+
+const sleepSync = ms => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+
+export function ownedDirectory(label, { readFile = p => fs.readFileSync(p, 'utf8') } = {}) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), `pinvou-${label}-`));
+  // dev/ino alone cannot prove identity on Linux: ext4 reuses the freed inode
+  // for an immediately recreated directory, so a replaced path passes the
+  // numeric comparison and the guard would remove a directory it does not
+  // own. A creation-time sentinel file pins content the replacement cannot
+  // inherit; the numeric check stays as a second layer (cheap, and catches
+  // cross-device swaps the sentinel would also see).
+  const token = randomUUID();
+  const sentinelPath = path.join(root, '.pinvou-owned-sentinel');
+  fs.writeFileSync(sentinelPath, token);
+  const identity = fs.lstatSync(root, { bigint: true });
+  return {
+    path: root,
+    remove() {
+      // An already-retired directory is a no-op: retirement is idempotent, so a
+      // second remove() (or an externally removed path) must not throw ENOENT
+      // from the identity guard below.
+      const current = fs.lstatSync(root, { bigint: true, throwIfNoEntry: false });
+      if (current === undefined) return;
+      if (!current.isDirectory() || current.isSymbolicLink() || current.dev !== identity.dev || current.ino !== identity.ino) {
+        throw new Error('owned fixture directory identity changed');
+      }
+      let sentinelToken;
+      let verified = false;
+      let lastTransient;
+      for (let attempt = 0; attempt < SENTINEL_READ_ATTEMPTS; attempt += 1) {
+        try {
+          sentinelToken = readFile(sentinelPath);
+          verified = true;
+          break;
+        } catch (error) {
+          // Same dev/ino but no sentinel: the directory was replaced (the
+          // inode was reused for a fresh directory on ext4-style filesystems).
+          if (error?.code === 'ENOENT') throw new Error('owned fixture directory identity changed', { cause: error });
+          if (!TRANSIENT_SENTINEL_CODES.has(error?.code)) throw error;
+          lastTransient = error;
+          if (attempt + 1 < SENTINEL_READ_ATTEMPTS) sleepSync(SENTINEL_RETRY_DELAY_MS);
+        }
+      }
+      if (!verified) {
+        // Deleting a directory whose identity could not be re-verified is
+        // exactly what this guard exists to prevent, so a persistent transient
+        // leaves the files in place and stays visible instead of failing the
+        // whole scope close for an environmental hiccup.
+        console.error(`owned fixture directory ${label} left in place: sentinel read stayed ${lastTransient?.code} after ${SENTINEL_READ_ATTEMPTS} attempts`);
+        return;
+      }
+      if (sentinelToken !== token) {
+        throw new Error('owned fixture directory identity changed');
+      }
+      // force only tolerates an already-gone path; the identity guard above
+      // still refuses anything unexpected.
+      fs.rmSync(root, OWNED_DIRECTORY_REMOVAL);
+    },
+  };
+}
+
+// The supervisor handles killed processes. These hooks cover cooperative
+// cancellation and ordinary completion without replacing the primary failure.
+let stopping;
+let signalDeadline;
+let exitDeadline;
+// Vite's own SIGTERM callback awaits server.close() before calling process.exit.
+// During shared shutdown it must join the whole scope, not only its own lease.
+export function pendingFixtureShutdown() { return stopping; }
+function printResourceReceipts(header) {
+  const receipts = fixtureScope.receipts();
+  if (!receipts.length) return;
+  console.error(`${header}:`);
+  for (const receipt of receipts) console.error(`  - ${receipt}`);
+}
+async function stop(signal) {
+  if (signal && !signalDeadline) {
+    signalDeadline = setTimeout(() => {
+      console.error('fixture signal cleanup deadline exceeded; unfinished resource receipts retained');
+      printResourceReceipts('unfinished fixture resources');
+      process.exit(process.exitCode || 1);
+    }, 30_000);
+  }
+  // beforeExit runs at end-of-file on a green file: the runner keeps the loop
+  // ref'd while tests run, and a failing file ends with process.exit, which
+  // skips beforeExit entirely (the exit listener below covers receipts for
+  // that shape). This path needs its own bound (N stuck resources would
+  // otherwise cost N deadlines) and must never invent a failure nobody can
+  // attribute.
+  if (!signal && !exitDeadline) {
+    exitDeadline = setTimeout(() => {
+      console.error('fixture exit cleanup deadline exceeded; unfinished resource receipts retained');
+      printResourceReceipts('unfinished fixture resources');
+      process.exit(process.exitCode || 0);
+    }, 30_000);
+  }
+  let closeFailed = false;
+  stopping ||= fixtureScope.close().catch(error => {
+    console.error(error);
+    // A cleanup failure at ordinary completion stays evidence on stderr: the
+    // reported results already carry the verdict, and a smoke that tolerates a
+    // launch failure must keep its own exit contract.
+    if (signal) process.exitCode = process.exitCode || 1;
+    closeFailed = true;
+  });
+  await stopping;
+  if (!signal) {
+    clearTimeout(exitDeadline);
+    if (closeFailed) {
+      // A failed close can leave ref'd handles alive (a wedged child, an
+      // un-destroyed server). beforeExit has already fired and cannot run
+      // again, so re-arm the deadline unref'd: a clean loop still exits
+      // immediately, a leaked handle is force-exited with its receipts
+      // retained instead of hanging the runner past its reported verdict.
+      exitDeadline = setTimeout(() => {
+        console.error('fixture exit cleanup deadline exceeded; unfinished resource receipts retained');
+        printResourceReceipts('unfinished fixture resources');
+        process.exit(process.exitCode || 1);
+      }, 30_000);
+      exitDeadline.unref();
+    }
+  }
+  if (signal) {
+    clearTimeout(signalDeadline);
+    // exitCode alone cannot stop a listener left alive by a failed close.
+    // A nonzero primary failure and unfinished receipts remain authoritative;
+    // only the owning supervisor may retire any surviving child processes.
+    process.exit(process.exitCode || (signal === 'SIGINT' ? 130 : 143));
+  }
+}
+process.once('beforeExit', () => stop());
+// The cleanup contract rides on beforeExit, which fires whenever the loop
+// drains - including on red files. But every force-exit path skips it: the
+// exit/signal deadlines below, a leaked ref'd handle that makes a runner give
+// up on the file, or an embedder calling process.exit directly. Exit cannot
+// await teardown, but the leak must stay loud: an unclosed scope here means
+// registered resources were never torn down and their temp state may have
+// leaked.
+process.on('exit', () => {
+  if (stopping || fixtureScope.closeStarted() || !fixtureScope.receipts().length) return;
+  printResourceReceipts('fixture scope was never closed at exit: the process was force-exited before its beforeExit cleanup, so these resources were not torn down');
+});
+// Keep listeners present throughout async cleanup. Dependencies such as
+// signal-exit re-send the OS signal if they appear to be its sole listener.
+// stop() still shares one close promise and never resets the deadline.
+process.on('SIGINT', () => stop('SIGINT'));
+process.on('SIGTERM', () => stop('SIGTERM'));

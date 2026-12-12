@@ -52,6 +52,54 @@ const srcJsxFiles = [
   'src/platform/**/*.{js,jsx}',
   'src/shared/**/*.{js,jsx}',
 ];
+// Shared wiring for the Node-side ESM lane and the CommonJS helper lane
+// below. Only the module format, the n plugin preset (module vs script),
+// the resolver extension list, and top-level await (a syntax error in
+// CommonJS) genuinely differ per lane; everything else is factored here so
+// the two lanes cannot drift.
+// Tests evaluate frontend sources in vm sandboxes and puppeteer pages, so
+// window/document appear as identifiers there too.
+const nodeGlobals = { ...globals.node, ...globals.browser };
+const nodePlugins = { n: nPlugin, jsdoc, unicorn, sonarjs, 'import-x': importX };
+const nodeSettings = {
+  // CI runs Node 24; local dev tracks latest 22.x (>= 22.16, where
+  // import.meta.dirname landed). Pinning the n plugin to that dev floor
+  // stops it from falling back to its built-in >=16 floor and flagging
+  // every modern builtin.
+  n: { version: '>=22.16.0 <23' },
+};
+// Entries layered on top of the core/import/n presets in both lanes. The
+// preset spreads stay per-lane because the n preset differs; the lanes keep
+// the layering order core → n → import-x → these entries.
+const nodeRuleOverrides = {
+  'no-var': 'error',
+  'prefer-const': 'error',
+  eqeqeq: ['error', 'smart'],
+  'no-throw-literal': 'error',
+  'no-promise-executor-return': 'error',
+  'prefer-promise-reject-errors': 'error',
+  'no-useless-catch': 'error',
+  'object-shorthand': ['error', 'properties'],
+  'unicorn/no-useless-undefined': 'error',
+  'unicorn/prefer-includes': 'error',
+  'unicorn/prefer-spread': 'error',
+  'unicorn/no-unsafe-string-replacement': 'error',
+  'unicorn/prefer-top-level-await': 'error',
+  'unicorn/no-lonely-if': 'error',
+  'unicorn/require-array-sort-compare': 'error',
+  // Harness scripts deliberately exit with a code from any depth.
+  'n/no-process-exit': 'off',
+  // localStorage/navigator look like experimental Node globals to the n
+  // plugin, but in tests they run inside puppeteer page.evaluate()
+  // browser contexts where they are ordinary web APIs, not Node builtins.
+  'n/no-unsupported-features/node-builtins': [
+    'error',
+    { ignores: ['localStorage', 'navigator'] },
+  ],
+  // Many test entries are run directly by URL in package.json scripts
+  // without extensions in shebang form; hashbangs are intentional there.
+  'n/hashbang': 'off',
+};
 
 export default defineConfig([
   {
@@ -242,50 +290,43 @@ export default defineConfig([
     languageOptions: {
       ecmaVersion: 2024,
       sourceType: 'module',
-      // Tests evaluate frontend sources in vm sandboxes and puppeteer pages,
-      // so window/document appear as identifiers there too.
-      globals: { ...globals.node, ...globals.browser },
+      globals: nodeGlobals,
     },
-    plugins: { n: nPlugin, jsdoc, unicorn, sonarjs, 'import-x': importX },
+    plugins: nodePlugins,
     settings: {
       'import-x/resolver': { node: { extensions: ['.js', '.mjs'] } },
-      // CI runs Node 24; local dev tracks latest 22.x (>= 22.16, where
-      // import.meta.dirname landed). Pinning the n plugin to that dev floor
-      // stops it from falling back to its built-in >=16 floor and flagging
-      // every modern builtin.
-      n: { version: '>=22.16.0 <23' },
+      ...nodeSettings,
     },
     rules: {
       ...js.configs.recommended.rules,
       ...nPlugin.configs['flat/recommended-module'].rules,
       ...importX.configs.recommended.rules,
-      'no-var': 'error',
-      'prefer-const': 'error',
-      eqeqeq: ['error', 'smart'],
-      'no-throw-literal': 'error',
-      'no-promise-executor-return': 'error',
-      'prefer-promise-reject-errors': 'error',
-      'no-useless-catch': 'error',
-      'object-shorthand': ['error', 'properties'],
-      'unicorn/no-useless-undefined': 'error',
-      'unicorn/prefer-includes': 'error',
-      'unicorn/prefer-spread': 'error',
-      'unicorn/no-unsafe-string-replacement': 'error',
-      'unicorn/prefer-top-level-await': 'error',
-      'unicorn/no-lonely-if': 'error',
-      'unicorn/require-array-sort-compare': 'error',
-      // Harness scripts deliberately exit with a code from any depth.
-      'n/no-process-exit': 'off',
-      // localStorage/navigator look like experimental Node globals to the n
-      // plugin, but in tests they run inside puppeteer page.evaluate()
-      // browser contexts where they are ordinary web APIs, not Node builtins.
-      'n/no-unsupported-features/node-builtins': [
-        'error',
-        { ignores: ['localStorage', 'navigator'] },
-      ],
-      // Many test entries are run directly by URL in package.json scripts
-      // without extensions in shebang form; hashbangs are intentional there.
-      'n/hashbang': 'off',
+      ...nodeRuleOverrides,
+    },
+  },
+  // CommonJS helpers are loaded with require(). Parsing them as ES modules
+  // lets import/export and top-level await lint clean while Node rejects them
+  // at runtime, and prefer-top-level-await actively pushes toward that syntax.
+  {
+    files: ['tests/**/*.cjs'],
+    languageOptions: {
+      ecmaVersion: 2024,
+      sourceType: 'commonjs',
+      globals: nodeGlobals,
+    },
+    plugins: nodePlugins,
+    settings: {
+      'import-x/resolver': { node: { extensions: ['.js', '.mjs', '.cjs'] } },
+      ...nodeSettings,
+    },
+    rules: {
+      ...js.configs.recommended.rules,
+      ...nPlugin.configs['flat/recommended-script'].rules,
+      ...importX.configs.recommended.rules,
+      ...nodeRuleOverrides,
+      // Top-level await is a syntax error in CommonJS; it overrides the
+      // shared entry above in place, keeping both lanes' rule order intact.
+      'unicorn/prefer-top-level-await': 'off',
     },
   },
   // eslint.config.mjs is linted too (it used to fall through every block and

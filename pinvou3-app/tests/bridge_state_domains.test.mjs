@@ -23,22 +23,10 @@ import test from 'node:test';
 import { readFileSync } from 'node:fs';
 
 import { desktopOnlyBridgeDomains } from './bridge_domain_contract.mjs';
+import { parseSliceFields } from './bridge_slice_fields.mjs';
 
 const read = (relative) =>
   readFileSync(new URL(`../src/${relative}`, import.meta.url), 'utf8');
-
-function parseSliceFields(source) {
-  const match = source.match(/const STATE_SLICE_FIELDS = \{([\s\S]*?)\n {2}\};/);
-  assert.ok(match, 'STATE_SLICE_FIELDS not found in shared/bridge-shared-helpers.js');
-  const domains = {};
-  for (const entry of match[1].matchAll(/(\w+): \[([^\]]*)\]/g)) {
-    domains[entry[1]] = entry[2]
-      .split(',')
-      .map((field) => field.trim().replace(/^"|"$/g, ''))
-      .filter(Boolean);
-  }
-  return domains;
-}
 
 function parseAppDomains(source) {
   const match = source.match(/const APP_BRIDGE_STATE_DOMAINS = \[([^\]]*)\]/);
@@ -49,7 +37,7 @@ function parseAppDomains(source) {
     .filter(Boolean);
 }
 
-// FE14 wave 5：STATE_SLICE_FIELDS 收敛为 shared/bridge-shared-helpers.js 的单一
+// STATE_SLICE_FIELDS 收敛为 shared/bridge-shared-helpers.js 的单一
 // 常量（root.PinvouBridgeShared.STATE_SLICE_FIELDS），两条 lane 都只消费它。
 // 这里锁定：共享表与 app 订阅列表同步、两条 lane 确实消费共享表、且 lane 文件
 // 不再各自维护会漂移的本地副本。
@@ -114,28 +102,23 @@ test('projects domain is fully wired (feature -> slice -> app)', () => {
 // Web 端的 fields 注册表与桌面订阅列表必须同步:否则 web 启动期
 // getMany(APP_BRIDGE_STATE_DOMAINS) 抛 "Unknown Tauri bridge state slice",
 // 整个 WebUI 冒烟超时(#448 的根因,栈内所有 PR 的 frontend-test 全红)。
-// FE14 wave 5 之后 web 不再有本地 fields 表：直接消费共享注册表，
-// 因此 web 覆盖面 == 桌面切片声明面（同一对象），这里保留覆盖断言作为
-// 共享表自身的回归守卫（防止共享表漏掉某个订阅域）。
-function parseWebFields(source) {
-  const match = source.match(/const STATE_SLICE_FIELDS = \{([\s\S]*?)\n {2}\};/);
-  assert.ok(match, 'STATE_SLICE_FIELDS not found in shared/bridge-shared-helpers.js');
-  const domains = {};
-  for (const entry of match[1].matchAll(/(\w+): \[([^\]]*)\]/g)) {
-    domains[entry[1]] = entry[2]
-      .split(',')
-      .map((field) => field.trim().replace(/^"|"$/g, ''))
-      .filter(Boolean);
-  }
-  return domains;
-}
+//
+// 注册表收敛之后 web 不再有本地 fields 表：两条 lane 都直接消费
+// shared/bridge-shared-helpers.js 的同一份 STATE_SLICE_FIELDS（上面的
+// "STATE_SLICE_FIELDS domains and app subscription domains match" 用例已钉住
+// 两条 lane 都引用共享常量、且都不保留本地副本）。
+//
+// 因此本用例**不再**自带一份 parseWebFields：它曾是 parseSliceFields 的逐字节
+// 副本，两边对同一份源码解析出的结果必然相同，于是 "web 桩字段必须与桌面切片
+// 逐键一致" 的 deepEqual 是在拿同一个对象和自己比——一个恒真的断言，解析逻辑
+// 漂移时也不会翻红。单一真相源是 tests/bridge_slice_fields.mjs；web 的覆盖面
+// 由「订阅域必须在共享表里」+「web 桥必须真的播种每个字段」两条真断言锁定。
 
 test('web domain-adapter fields registry covers every subscribed domain', () => {
-  const webFields = parseWebFields(read('shared/bridge-shared-helpers.js'));
   const appDomains = parseAppDomains(read('app/main.jsx'));
   const sliceFields = parseSliceFields(read('shared/bridge-shared-helpers.js'));
   const webBridge = read('platform/web/bridge.js');
-  const missing = appDomains.filter((domain) => !webFields[domain]);
+  const missing = appDomains.filter((domain) => !sliceFields[domain]);
   assert.deepEqual(
     missing,
     [],
@@ -150,15 +133,10 @@ test('web domain-adapter fields registry covers every subscribed domain', () => 
   const stubbed = desktopOnlyBridgeDomains.filter((domain) => appDomains.includes(domain));
   assert.ok(stubbed.length > 0, 'expected at least one subscribed desktop-only domain to lock');
   for (const domain of stubbed) {
-    const declared = webFields[domain] || [];
+    const declared = sliceFields[domain] || [];
     assert.ok(
       declared.length > 0,
       `web stub for desktop-only domain "${domain}" must declare its fields (empty list vacuates the seed check)`,
-    );
-    assert.deepEqual(
-      [...declared].sort((a, b) => a.localeCompare(b)),
-      [...(sliceFields[domain] || [])].sort((a, b) => a.localeCompare(b)),
-      `web stub fields for "${domain}" must mirror STATE_SLICE_FIELDS exactly`,
     );
     for (const field of declared) {
       // 行首锚定,避免子串匹配命中注释。
