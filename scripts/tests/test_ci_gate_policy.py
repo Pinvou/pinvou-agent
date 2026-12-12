@@ -164,6 +164,39 @@ def _extract_consent_marker_read_targets(consent_test):
     return sorted(targets)
 
 
+def _extract_limit_pin_read_targets(source):
+    """Derive every src-tauri read target of a limit-pin node test.
+
+    Two call shapes are used by the limit pins:
+
+    - `read('app', 'commands', 'chat.rs')` — a local helper that prefixes
+      `src-tauri/src`;
+    - `path.join(here, '..', 'src-tauri', 'src', 'features', ..., 'macos.rs')`
+      — an explicit join from the test directory.
+
+    Both normalize to a repo-relative `pinvou3-app/src-tauri/src/...` path.
+    Only `.rs` targets are returned: `readSrc(...)` reads the frontend tree,
+    which `pinvou3-app/src/**` already routes, and the local helper
+    definitions resolve to non-`.rs` paths.
+
+    Fail-closed: the caller pins the derived count, so a refactor to template
+    literals that would silently shrink the routed set turns red instead of
+    un-routing a source.
+    """
+    targets = set()
+    for call in re.findall(r"\b(?:read|path\.join)\(([^()]*)\)", source):
+        parts = re.findall(r"['\"]([^'\"]*)['\"]", call)
+        if not parts:
+            continue
+        if "src-tauri" in parts:
+            relative = "/".join(parts[parts.index("src-tauri"):])
+        else:
+            relative = "src-tauri/src/" + "/".join(parts)
+        if relative.endswith(".rs"):
+            targets.add("pinvou3-app/" + relative)
+    return sorted(targets)
+
+
 def _extract_readme_claims_read_targets(claims_test):
     """从 readme_connector_claims.test.js 源码派生全部仓库根 README 读取目标。
 
@@ -1036,6 +1069,35 @@ class CiGatePolicyTests(unittest.TestCase):
                 f"consent marker 契约测试读取的 {target} 未被 frontend filter 覆盖,"
                 "Rust-only 改动会静默跳过该 node 门禁",
             )
+
+    def test_limit_pin_sources_route_to_frontend_test(self):
+        # added_time_bounds_source.test.mjs and macos_ui_tree_deadline.test.mjs
+        # pin shipped timeout literals (steer 20s, rebind drain 60s, dbus-send
+        # 5s, GTK running-ack, private-file read cap, ui_tree 20s) by reading
+        # the Rust sources directly. Those source pins are the only teeth on
+        # the values, so a Rust-only change to any source they read must not
+        # silently skip this node gate. Derive the targets from the test
+        # sources and assert the frontend filter covers each one; the count
+        # pin keeps a refactor that shrinks the derived set fail-closed.
+        changes = _without_yaml_comments(_changes_block(self.pr_workflow))
+        frontend_paths = _extract_quoted_paths(_frontend_filter_paths(changes))
+        for name, expected in (
+            ("added_time_bounds_source.test.mjs", 8),
+            ("macos_ui_tree_deadline.test.mjs", 1),
+        ):
+            source = (ROOT / "pinvou3-app/tests" / name).read_text(encoding="utf-8")
+            targets = _extract_limit_pin_read_targets(source)
+            self.assertEqual(
+                len(targets),
+                expected,
+                f"{name}: derived src-tauri read targets drifted, parsed: {targets}",
+            )
+            for target in targets:
+                self.assertTrue(
+                    _is_covered_by_trigger(target, frontend_paths),
+                    f"{name} reads {target}, which the frontend filter does not "
+                    "cover — a Rust-only change to it silently skips this node gate",
+                )
 
     def test_readme_claims_reads_fully_routed(self):
         # readme_connector_claims.test.js 读取仓库根 README*.md 做连接器宣示
