@@ -119,6 +119,40 @@ test('draft cache evicts the oldest record beyond the cap of 8', () => {
   assert.equal(peekRestorableMarkdownDraft(paths[8], 'base-8'), 'text-8', 'newest kept');
 });
 
+test('draft cache peek survives a path-form swap for the same file', () => {
+  // round-12 M-F：artifact-tracker 会用绝对路径替换同一产物的相对路径
+  // （write_file 跟踪相对、disk watcher 推绝对）。重挂后面板携带新形
+  // 查找——逐字等值会漏掉旧形键下的草稿，恰在救援目标场景丢草稿。
+  rememberMarkdownDraft('artifacts/notes.md', 'unsaved draft', 'baseline-swap');
+  assert.equal(
+    peekRestorableMarkdownDraft('/home/u/proj/artifacts/notes.md', 'baseline-swap'),
+    'unsaved draft',
+    'absolute-form lookup must hit the relative-form record',
+  );
+  // 反向：绝对形登记、相对形查找。
+  rememberMarkdownDraft('/home/u/proj/artifacts/other.md', 'second draft', 'base-2');
+  assert.equal(
+    peekRestorableMarkdownDraft('artifacts/other.md', 'base-2'),
+    'second draft',
+  );
+  // 归一形不同的文件不得互相命中。
+  assert.equal(
+    peekRestorableMarkdownDraft('/home/u/proj/artifacts/other.md.bak', 'base-2'),
+    undefined,
+  );
+  // 基线不一致的作废删除必须落在实际命中的键上（旧形键被清，之后两种
+  // 形都查不到）。
+  assert.equal(
+    peekRestorableMarkdownDraft('artifacts/notes.md', 'external-update'),
+    undefined,
+  );
+  assert.equal(
+    peekRestorableMarkdownDraft('/home/u/proj/artifacts/notes.md', 'baseline-swap'),
+    undefined,
+    'the invalidated record must not resurrect under either form',
+  );
+});
+
 // ===================== markdown-save-confirmation =====================
 
 test('planMarkdownSaveConfirmation truth table splits the three outcomes', () => {
