@@ -1455,11 +1455,14 @@ assert.match(
 // subcommand), and the widened arm reads its single result
 // (`? (validatedNsisStaging ? describeWindowsRuntime()
 // : stageWindowsRuntime())`), so the anchor pins that expression together
-// with the hoisted call feeding it.
+// with the hoisted call feeding it. Round 9: the anchor must also cover the
+// outer ternary's fallback arm — stopping at the inner `stageWindowsRuntime()`
+// call let a `: null` → `: stageWindowsRuntime()` edit stage the full
+// packaging runtime on every platform and subcommand without turning red.
 assert.match(
   buildScript,
-  /const validatedNsisStaging = usesValidatedNsisStaging\(args\);\s*const windowsRuntime = hasTauriBuildCommand && process\.platform === "win32"\s*\?\s*\(\s*validatedNsisStaging\s*\?\s*describeWindowsRuntime\(\)\s*:\s*stageWindowsRuntime\(\)/u,
-  "only a build/bundle command must stage the complete packaging runtime",
+  /const validatedNsisStaging = usesValidatedNsisStaging\(args\);\s*const windowsRuntime = hasTauriBuildCommand && process\.platform === "win32"\s*\?\s*\(\s*validatedNsisStaging\s*\?\s*describeWindowsRuntime\(\)\s*:\s*stageWindowsRuntime\(\)\s*\)\s*:\s*null;/u,
+  "only a build/bundle command must stage the complete packaging runtime (the outer fallback arm must stay null on every other platform and subcommand)",
 );
 assert.match(
   buildScript,
@@ -1548,9 +1551,13 @@ const prValidationJob = prWorkflow.slice(
 // $-anchored: `test:windows-runtime-manifest` shares the prefix, and an
 // unanchored match cannot tell the two steps apart.
 assert.match(prValidationJob, /npm --prefix pinvou3-app run test:windows-runtime$/m);
+// Round 9: $-anchored like the windows-runtime pin above — a future step
+// sharing the `test:codex-acp-windows-runtime` prefix (a `-cache` sibling,
+// for example) would otherwise satisfy this pin while never running the
+// suite itself.
 assert.match(
   prValidationJob,
-  /npm --prefix pinvou3-app run test:codex-acp-windows-runtime/,
+  /npm --prefix pinvou3-app run test:codex-acp-windows-runtime$/m,
 );
 assert.doesNotMatch(
   prValidationJob,
