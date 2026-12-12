@@ -23,9 +23,10 @@ FORK_GUARD = ROOT / "scripts" / "fork-guard.sh"
 # 随 fork 登记同步推进)。
 REGISTERED_FLOOR = 64
 
-# 指纹层登记下限(#963 round-9 起与 fork-guard.sh 的字面量同步推进;
-# docs/fork-modifications.md round-9 节登记为 354)。
-REGISTERED_FINGERPRINT_FLOOR = 354
+# 指纹层登记下限(#963 round-9 起,round-10 随 10 条新锚点推进到 364;与
+# fork-guard.sh 的字面量同步推进,docs/fork-modifications.md round-10 节
+# 登记为 364)。
+REGISTERED_FINGERPRINT_FLOOR = 364
 
 
 class ForkGuardFloorTest(unittest.TestCase):
