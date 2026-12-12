@@ -388,7 +388,7 @@ test('archiveSession（scheduled run）：归档失败且无导航 → active/co
 // newer navigation or a failed creation never hijacks the draft it does not own.
 for (const rejectCreation of [false, true]) {
   for (const navigateAway of [false, true]) {
-    test(`coalesced materialization keeps its renewed navigation owner: ${rejectCreation ? 'reject' : 'resolve'}/${navigateAway ? 'new-draft' : 'current'}`, async () => {
+    test(`coalesced materialization keeps its renewed navigation owner: ${rejectCreation ? 'reject' : 'resolve'}/${navigateAway ? 'new-draft' : 'current'}`, { timeout: LEG_TIMEOUT_MS }, async () => {
       const rt = loadSessionsFeature();
       rt.state.composerDraft = 'owned draft';
       const originalEpoch = rt.state.draftEpoch;
@@ -435,7 +435,7 @@ for (const rejectCreation of [false, true]) {
 for (const outcome of ['resolve', 'reject', 'new-draft-resolve', 'new-draft-reject']) {
   const rejected = outcome.endsWith('reject');
   const newDraft = outcome.startsWith('new-draft');
-  test(`real chat sends materialize once and keep the draft: ${outcome}`, async () => {
+  test(`real chat sends materialize once and keep the draft: ${outcome}`, { timeout: LEG_TIMEOUT_MS }, async () => {
     const rt = loadSessionsFeature();
     rt.state.attachments = [];
     rt.state.composerPrefill = { id: 0, text: '' };
