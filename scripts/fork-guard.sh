@@ -49,6 +49,15 @@ red()   { printf '\033[31m%s\033[0m\n' "$*"; }
 green() { printf '\033[32m%s\033[0m\n' "$*"; }
 bold()  { printf '\033[1m%s\033[0m\n' "$*"; }
 
+# 自检：指纹登记数组的引号一旦写坏（截断的 pattern、漏掉的收尾引号），bash
+# 会在读入时中止——中止发生在哪一行取决于坏点位置，直接运行时最坏以 0 退出
+# （复现于 bash 5.2），CI 拿到的是零检查的全绿。先做一次纯语法解析，解析
+# 不过就大声失败，保证「守卫自身损坏」不可能再静默。
+if ! bash -n "$BASH_SOURCE" 2>/dev/null; then
+  red "  ✗ fork-guard.sh 自身语法解析失败——登记数组可能损坏，本次守卫未运行"
+  exit 1
+fi
+
 fail=0
 
 bold "── Layer 0: v0.9.12 registered maintenance topology ──"
@@ -498,7 +507,7 @@ fingerprints=(
   # argv scanners gained the bare `--` stop, the target group arm, the
   # zero-value `-b` verdict, and a value-aware dev scan; the pet gate gained
   # the declared-container clamp, the non-regular scan leg, the manifest/
-  # registry lstat legs and the loader-map guard; the audit walk accepts the
+  # registry lstat legs and the loader-map guard; the audit walk reports the
   # anonymous `@layer;` statement; the report prints the inverted cell.
   "APP|Config scanner stops at the end-of-options mark     |pinvou3-app/scripts/tauri/build.js|if (args[index] === \"--\") break;"
   "APP|None absorption stops at the end-of-options mark    |pinvou3-app/scripts/tauri/build.js|let endOfOptions = false;"
@@ -525,15 +534,37 @@ fingerprints=(
   "APP|Value scanners honor the exclusive scan limit       |pinvou3-app/scripts/tauri/build.js|function tauriScanLimit(args) {"
   "APP|Bundles/features inline values classified once      |pinvou3-app/scripts/tauri/build.js|function bundlesFeaturesInlineValues(args, index) {"
   "APP|Pet registry injection replaces through a function  |pinvou3-app/scripts/validate-pet-assets.mjs|() => \`const manifest = \${JSON.stringify(manifest)};\`"
+  # Round-10 (2026-12-12): the dev boundary learned that inline-value
+  # spellings (`=`, attached shorts) END their value where the space-run
+  # spellings continue it; the staging presence checks follow no symlinks;
+  # manifest pet ids are contained to plain directory names; the engine
+  # report rejects negative corrupt values, caps oversized sidecars and
+  # announces skipped symlinked session dirs; the guard itself refuses a
+  # corrupted registration array via a syntax self-check.
+  "APP|Dev boundary ends inline value spellings there    |pinvou3-app/scripts/tauri/build.js|if (spelling === 1) {"
+  "APP|Space-run value flags registered once             |pinvou3-app/scripts/tauri/build.js|const TAURI_SPACE_RUN_FLAGS = new Set(["
+  "APP|Config refusal wording shared across spellings    |pinvou3-app/scripts/tauri/build.js|function configValueMissingError() {"
+  "APP|Staging presence checks follow no symlinks        |pinvou3-app/scripts/tauri/build.js|const stat = fs.lstatSync(requiredPath, { throwIfNoEntry: false });"
+  "APP|Manifest pet ids stay plain directory names       |pinvou3-app/scripts/validate-pet-assets.mjs|must be a plain directory name"
+  "APP|Per-id legs skip path-bearing ids                 |pinvou3-app/scripts/validate-pet-assets.mjs|id === '.' || id === '..') continue;"
+  "APP|Sidecar numbers must be finite and non-negative  |pinvou3-app/scripts/engine-startup-report.mjs|Number.isFinite(value) && value >= 0 ? value : null"
+  "APP|Oversized sidecars read a capped prefix           |pinvou3-app/scripts/engine-startup-report.mjs|const SIDECAR_READ_CAP = 32 * 1024 * 1024;"
+  "APP|Symlinked session dirs announce their skip        |pinvou3-app/scripts/engine-startup-report.mjs|skipping symlinked session directory"
+  "APP|Guard syntax self-check keeps corruption loud     |scripts/fork-guard.sh|if ! bash -n \"\$BASH_SOURCE\" 2>/dev/null; then"
 )
 
 for fp in "${fingerprints[@]}"; do
   IFS='|' read -r theme desc file pat <<<"$fp"
-  if [[ -z $pat ]]; then
-    # 少于 4 段的畸形条目会让 pat 为空，而 `grep -qF -- ""` 匹配每一个
-    # 文件——该锚点从此永久绿。失败时带回条目在本脚本内的行号，便于定位。
+  # 空模式与全空白模式一并拒绝：`grep -qF -- ""` 匹配每一个文件，全空白
+  # 模式匹配任何含空格的行——两者都让锚点从此永久绿。
+  if [[ -z ${pat//[[:space:]]/} ]]; then
+    # 失败时带回条目在本脚本内的行号，便于定位。整条原文含转义（脚本里存
+    # 的是 \"、\` 等），按原文搜不到时退回按描述字段搜。
     entry_line="$(grep -nF -- "$fp" "$REPO/scripts/fork-guard.sh" | head -1 | cut -d: -f1)"
-    red "  ✗ ${theme} ${desc} — 指纹锚点模式为空（scripts/fork-guard.sh 第 ${entry_line:-?} 行，条目不足 4 段）"
+    if [[ -z $entry_line ]]; then
+      entry_line="$(grep -nF -- "$desc" "$REPO/scripts/fork-guard.sh" | head -1 | cut -d: -f1)"
+    fi
+    red "  ✗ ${theme} ${desc} — 指纹锚点模式为空或全空白（scripts/fork-guard.sh 第 ${entry_line:-?} 行）"
     fail=1
   elif [[ ! -f "$REPO/$file" ]]; then
     red "  ✗ ${theme} ${desc} — 指纹文件缺失或已改名：$file"
@@ -548,16 +579,17 @@ done
 
 # 自引用守卫：CI 运行的是仓内这份脚本，指纹数组本身就是被守护的登记面——
 # 逐条循环没有总数下限时，批量删除锚点只会让这一层空转着保持全绿（恰好
-# 是 >= 64 名字下限堵住的同一类静默收缩）。下限钉死在当前登记数：任何
-# 有意增删锚点都必须同步改这个字面量，删除从此有声。
+# 是 >= 64 名字下限堵住的同一类静默收缩）。下限钉死在当前登记数：删除锚点
+# 而不同步下调这个字面量就会红（删除从此有声）；新增锚点让实际数高于下限
+# 依然绿，无需改动字面量。
 fingerprint_total="${#fingerprints[@]}"
-if [[ "$fingerprint_total" -ge 354 ]]; then
-  green "  ✓ 指纹层至少保留 354 条登记锚点（实际 ${fingerprint_total}）"
+if [[ "$fingerprint_total" -ge 364 ]]; then
+  green "  ✓ 指纹层至少保留 364 条登记锚点（实际 ${fingerprint_total}）"
 else
   # 措辞刻意区别于 forkguard 名字下限的「登记下限为」：守卫一致性测试
   # (scripts/tests/test_fork_guard_floor.py) 按短语逐条配对条件与消息，
   # 两层下限共用同一短语会让它的搜索匹配到错误的那条。
-  red "  ✗ 指纹层锚点仅 ${fingerprint_total:-0}，低于登记下限 354"
+  red "  ✗ 指纹层锚点仅 ${fingerprint_total:-0}，低于登记下限 364"
   fail=1
 fi
 
