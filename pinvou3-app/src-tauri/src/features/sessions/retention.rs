@@ -41,6 +41,28 @@ use deepseek_tui::session_manager::create_saved_session_with_id_and_mode;
 use deepseek_tui::session_manager::{SavedSession, SessionMetadata};
 use std::path::PathBuf;
 
+/// Minimum interval between two retention sweeps started from the SAVE path
+/// (`persist_then_reconcile*` over a record that already existed).
+///
+/// Every persist invalidates the list cache, so the sweep that follows it is a
+/// guaranteed cache miss: a full `list_sessions()` directory scan plus the
+/// orphan pass's `read_dir`, all under the store write lock, on every message.
+/// That cost is linear in the retained session count, and PR #847 raised the
+/// caps 10x (50 -> 500 per bucket) without re-bounding the sweep, so each
+/// transcript persist now pays roughly 10x the I/O it used to.
+///
+/// A persist that UPDATES a record cannot change the session population the
+/// budgets count, so the sweep it triggers is amortization work rather than
+/// correctness work: throttling it changes only how OFTEN the sweep runs, never
+/// which session it evicts. Persists that ADD a record (create / fork / import
+/// / scheduled create), the boot sweep, and every explicit
+/// [`SessionStore::reconcile_retention`] call stay unthrottled, so the state
+/// "more sessions on disk than the caps allow" can still only be entered
+/// through a path that sweeps immediately. Same shape as the fork-side
+/// save-path janitor throttle (see `docs/fork-modifications.md`).
+pub(crate) const RETENTION_SWEEP_MIN_INTERVAL: std::time::Duration =
+    std::time::Duration::from_secs(60);
+
 /// Absolute lifetime total from the spawn-time durable base plus the
 /// engine-cumulative usage accumulated since that spawn. The single encoding
 /// shared by `persist_scheduled_engine_state` and
@@ -162,12 +184,17 @@ pub(super) fn fabricated_tool_output_record(
 }
 
 impl SessionStore {
+    /// The durable record path for `id` (`<sessions_dir>/<id>.json`). Shared by
+    /// [`Self::save_session_atomic`] and the save-path sweep gate below, so the
+    /// gate's "did this persist add a record" probe and the write itself can
+    /// never disagree about which file the persist touched.
+    fn session_record_path(&self, id: &str) -> PathBuf {
+        self.manager.sessions_dir().join(format!("{id}.json"))
+    }
+
     pub(crate) fn save_session_atomic(&self, session: &SavedSession) -> Result<PathBuf> {
         validate_session_id(&session.metadata.id)?;
-        let path = self
-            .manager
-            .sessions_dir()
-            .join(format!("{}.json", session.metadata.id));
+        let path = self.session_record_path(&session.metadata.id);
         let payload = serde_json::to_vec_pretty(session).context("serialize saved session")?;
         crate::platform::filesystem::atomic_write_private(&path, &payload)
             // Boundary fold at the formation point (R2 SHOULD-2): this reason
@@ -660,15 +687,61 @@ impl SessionStore {
         event: &'static str,
         reconcile_retention: bool,
     ) -> Result<PathBuf> {
+        // Probe BEFORE the write: a persist that ADDS a record changes the
+        // session population the retention budgets count, so it must always
+        // sweep; only an update of an existing record may be throttled. An
+        // unreadable path reads as "new" — the safe direction, since it only
+        // costs one extra sweep.
+        let record_is_new = !self.session_record_path(&session.metadata.id).exists();
         let path = self
             .save_session_atomic(session)
             .with_context(save_context)?;
-        if reconcile_retention {
+        if reconcile_retention && self.claim_save_path_retention_sweep(record_is_new) {
             if let Err(error) = self.enforce_session_retention_locked() {
                 eprintln!("[sessions] retention reconciliation failed after {event}: {error:#}");
             }
         }
         Ok(path)
+    }
+
+    /// Claim the save-path retention sweep: `true` when the caller must run
+    /// [`Self::enforce_session_retention_locked`] now, `false` when the
+    /// previous save-path sweep started less than [`RETENTION_SWEEP_MIN_INTERVAL`]
+    /// ago and this persist may skip it.
+    ///
+    /// The stamp is taken under one lock together with the comparison, so two
+    /// concurrent persists cannot both pass the gate. A persist that adds a
+    /// record (`record_is_new`) always passes and re-stamps: it is the only
+    /// save-path event that can push the store over a cap, so it never waits.
+    /// The stamp is taken whether or not the sweep itself then succeeds, so a
+    /// sweep that fails on a broken pin file cannot turn every persist into a
+    /// full-directory rescan.
+    fn claim_save_path_retention_sweep(&self, record_is_new: bool) -> bool {
+        let mut last = self.last_retention_sweep_at.lock();
+        let now = std::time::Instant::now();
+        let throttled = last.is_some_and(|at| {
+            now.saturating_duration_since(at) < RETENTION_SWEEP_MIN_INTERVAL
+        });
+        if throttled && !record_is_new {
+            return false;
+        }
+        *last = Some(now);
+        true
+    }
+
+    /// Pretend the last save-path sweep ran just past
+    /// [`RETENTION_SWEEP_MIN_INTERVAL`] ago, so the next update persist is
+    /// due without the test sleeping for a minute.
+    #[cfg(test)]
+    pub(crate) fn backdate_last_retention_sweep_for_test(&self) {
+        *self.last_retention_sweep_at.lock() = std::time::Instant::now()
+            .checked_sub(RETENTION_SWEEP_MIN_INTERVAL + std::time::Duration::from_secs(1));
+    }
+
+    /// Forget the last save-path sweep, so the next persist is due.
+    #[cfg(test)]
+    pub(crate) fn clear_last_retention_sweep_for_test(&self) {
+        *self.last_retention_sweep_at.lock() = None;
     }
 
     pub(crate) fn reconcile_retention(&self, event: &'static str) {

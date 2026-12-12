@@ -414,6 +414,11 @@ pub struct SessionStore {
     /// during the miss must not be backfilled (a resurrected stale snapshot
     /// would linger until the next write). See store.rs.
     pub(crate) list_cache_generation: Arc<AtomicU64>,
+    /// Start instant of the last retention sweep this store started from the
+    /// save path, used to throttle it to [`RETENTION_SWEEP_MIN_INTERVAL`].
+    /// `None` = no save-path sweep has run yet in this process; the boot sweep
+    /// and the explicit `reconcile_retention` calls do not stamp it.
+    pub(crate) last_retention_sweep_at: Arc<Mutex<Option<std::time::Instant>>>,
     /// Session-purged hook (dependency inversion): see
     /// [`SessionPurgedHook`]. None = nobody registered (tests/early
     /// startup); deletion proceeds and only the process-level state goes
