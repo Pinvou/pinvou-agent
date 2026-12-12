@@ -1431,6 +1431,14 @@ test("clamps a sub-floor heartbeat to the five second floor", async (t) => {
   //    a per-attempt *idle* watchdog (reset by every observed ping) bounds
   //    each attempt instead of an absolute deadline. The cadence assertion
   //    itself is unchanged.
+  // The probe also registers as a desktop before observing pings: the relay
+  // arms a 10 s authentication deadline on every connection (server.js
+  // WS_AUTH_TIMEOUT_MS) and clears it only when the client authenticates,
+  // so an unauthenticated probe competes with a different timer — it is
+  // closed after at most one ping exactly when the second 5 s tick would
+  // land, and every retry repeats the same fixture conflict (review P2).
+  // Registration clears the auth timer, so the idle watchdog is the only
+  // attempt bound; the cadence window and bounds stay untouched.
   const isolated = await spawnRelay({ HEARTBEAT_INTERVAL_MS: "1000" });
   try {
     const bootedHeartbeat = /\bheartbeat=(\d+)ms/.exec(isolated.output());
@@ -1478,16 +1486,43 @@ test("clamps a sub-floor heartbeat to the five second floor", async (t) => {
             }
             armIdle();
           };
-          const onClose = () => {
+          const onClose = (closeCode, closeReason) => {
             cleanup();
+            // Attribute the close from its actual frame evidence (the close
+            // event carries code and reason) before blaming the missed-pong
+            // terminate: an authentication timeout would mean the probe
+            // itself failed to register, not that the server's ping/terminate
+            // loop fired (review P2).
+            const code = typeof closeCode === "number" ? closeCode : "n/a";
             reject(new Error(
-              `relay closed the socket after ${pings.length} ping(s) — the`
-              + ` missed-pong terminate (late pong under load) reads like this`,
+              `relay closed the socket after ${pings.length} ping(s)`
+              + ` (close code ${code}, reason ${JSON.stringify(String(closeReason ?? ""))})`
+              + ` — on an authenticated probe this reads like the missed-pong`
+              + ` terminate (late pong under load)`,
             ));
           };
           ws.on("ping", onPing);
           ws.on("close", onClose);
-          armIdle();
+          // Register first, then arm the watchdog only once the relay has
+          // accepted the registration (its auth timer is cleared there);
+          // a rejected registration fails the attempt through the same
+          // close/error path instead of hanging on the idle budget.
+          // Register first, then arm the watchdog only once the relay has
+          // accepted the registration (its auth timer is cleared there);
+          // a rejected registration fails the attempt through the same
+          // close/error path instead of hanging on the idle budget.
+          const registered = nextMessage(ws, "desktop_endpoint_registered", 5000);
+          registered.then(armIdle, (error) => {
+            cleanup();
+            reject(error);
+          });
+          ws.send(JSON.stringify({
+            v: 2,
+            type: "desktop_endpoint_register",
+            endpoint_id: `heartbeat_probe_${attempt}`,
+            access_token: `heartbeat-probe-token-${String(attempt).padStart(22, "0")}`,
+            desktop_secret: `heartbeat-probe-secret-${String(attempt).padStart(20, "0")}`,
+          }));
         });
         cadence = pings[1] - pings[0];
       } catch (error) {
