@@ -1051,8 +1051,10 @@ own; #941 keeps the corpus and is stacked on this branch.
 - Round-5/round-6 review pins that belong to this PR:
   `tests/tauri_effective_config.test.js` pins the real `bundle:nsis` argv
   through the validated-staging detector together with its fail-open
-  `endsWith` boundary, both directions of the on-disk verification, and
-  `--validate-only`'s exit code; `tests/nsis_resource_staging_contract.test.js`
+  `endsWith` boundary (round-1 wording; superseded from round-4 — the match
+  runs on the RESOLVED spec plus the identity loop, and suffix-matching
+  non-canonical specs are refused, not failed open), both directions of the
+  on-disk verification, and `--validate-only`'s exit code; `tests/nsis_resource_staging_contract.test.js`
   gains the statement-anchored `Assert-ChildPath` containment-guard pin (that
   test still stubs `stageRuntime`, so the gate itself stays unobservable there);
   `tests/pet_asset_validation_gate.test.mjs` pins the scan's missing-atlas leg
@@ -1317,8 +1319,11 @@ additions:
   staging verifier into `scripts/tauri/nsis-stage.js` (the staging path is
   currently encoded three times in build.js); a staging-config COPY carried
   at another path (or inline JSON with null-override content) still rides the
-  legacy path by design — the gate's contract is the staged file's identity,
-  so this belongs with the recorded `stageId` cross-check above.
+  legacy path by design (round-4 wording; since round-8 the AFTER-position
+  inline-JSON shape refuses via the position-aware gate — the residual is
+  the BEFORE position and a copy at another path) — the gate's contract is
+  the staged file's identity, so this belongs with the recorded `stageId`
+  cross-check above.
   `isAtRulePosition`'s backward whitespace walk was recorded as
   worst-case quadratic; measurement (round-5) shows it is amortized-linear
   (the walk stops at the previous non-space byte, and `@` is non-space —
@@ -1460,7 +1465,8 @@ are RED against the pre-fix code and PASS on the fixed tree:
   `compat_audit.test.mjs` CRLF line-offset fixture with its `minify` helper.
 - Recorded follow-ups, not fixed here: everything carried from round-4
   (the `stageId` cross-check; the copy-at-another-path and inline-JSON
-  rides by design; the `nsis-stage.js` extraction; the argv
+  rides by design — since round-8 only the BEFORE position and a copy at
+  another path, the AFTER position refuses; the `nsis-stage.js` extraction; the argv
   classification-pass extraction, now with the combined-short history as
   further drift evidence; `tauriCommandIndex` dev-flag scoping and `--`
   handling), plus: exclude inverted samples from the clamped distributions
@@ -1754,8 +1760,9 @@ code (mutation-checked) and PASS on the fixed tree.
   `--x:{…}` block inside an at-rule grouping frame or at the stylesheet
   top level; an escape-led `\--x:{…}` custom property) — all
   conservative-direction and unreachable from lightningcss output.
-  Round-9 recording adds two clause-side residuals to the same note, both
-  not previously listed: the pre-existing clause regex cannot see `)layer(`
+  Round-9 recording adds two clause-side residuals here in the register
+  (doc-only recording — the script's residual-divergence comment is not
+  edited), both not previously listed: the pre-existing clause regex cannot see `)layer(`
   when the token before the clause is a media query's closing paren rather
   than the URL (`@import url(a) screen and (min-width:1px)layer(nav);`
   scans clean — the URL peel leaves the media query's own parentheses in
@@ -1913,3 +1920,107 @@ the existing `composeEffectiveConfig` seam, and a single
 the extraction follow-up above to the committed direction; the round-9
 boundary model keeps the mirror faithful until it lands, and the
 differential pin keeps it honest at CLI bumps.
+
+## Round-10 review wave (2026-12-12)
+
+A brand-new from-scratch review (24 independent lanes, no prior-round hints)
+ran on the branch re-planted onto the parent's round-12 tip (`f3462230c`).
+Verdict: no P0, no current-code functional P1; scope-clean (all 115 hunks
+disclosed or mechanical support); two reproduced P2 code fixes and a set of
+narrow coverage/hardening gaps. Every fix below was probed before landing
+(the pinned CLI 2.12.6 for the argv semantics, live repro harnesses for the
+crash class), and the new pins are RED against the pre-fix code except where
+noted as mutant-survivability nets.
+
+- `scripts/tauri/build.js` (P2, probed end to end): the dev runner boundary
+  consumed a value RUN after the inline-value spellings too (`--bundles=x`,
+  `--features=x`, the attached shorts `-bx`), but the pinned CLI ends those
+  spellings at their own token — `bundle --bundles=nsis msi` and `bundle
+  -bnsis msi` both die on "unexpected argument 'msi'" while `-db nsis msi`
+  and `--bundles nsis msi` read `msi` as a SECOND value (probed round 10).
+  So `dev --features=x build -c <staging>` — which upstream runs as plain
+  dev with `-c` streamed to the runner — false-red'd the staging door
+  refusal, reintroducing the round-9 false-red class in the `=` spelling
+  family. `bundlesFeaturesInlineValues` now returns a three-way spelling
+  class (0 = bare flag with a following run, 1 = inline value that ENDS
+  there, 2 = group-space form whose run continues), the boundary skips the
+  run only for 0/2, and a dangling group takes zero values. The exported
+  `TAURI_SPACE_RUN_FLAGS` table names the run-carrying family for the
+  differential test's new arity pin.
+- `scripts/tauri/build.js` (minor): the six NSIS required-path presence
+  checks use `lstat` — a symlinked required path passed the `stat` probe
+  while the reads below went outside the staging tree (the same discipline
+  the staged-tree walk and the pet gate enforce); the four `--config`
+  missing-value refusals share one `configValueMissingError` builder so the
+  wording cannot drift; the `bundlesNonePlan` conflict-scan block is
+  re-indented (was uniformly over-indented by 2, a round-9 extraction
+  artifact); the `tauriDevArgsStart`/`tauriScanLimit` JSDocs now state the
+  probed truth for `build` (flags are parsed even after bare runner
+  positionals — `build foo -c x` applies the config — so the unbounded scan
+  is verdict-consistent) instead of the old "bundle takes no positionals"
+  claim that was false for `build`.
+- `scripts/validate-pet-assets.mjs` (P2): a manifest element whose `id` is
+  missing or non-string crashed the per-id legs on
+  `path.join(assetRoot, undefined, …)` with a bare TypeError that discarded
+  the accumulated report — the same crash class the non-array and `[null]`
+  guards close; only a checked non-empty string joins the id list now. An
+  id is also constrained to a plain directory name (no path separators or
+  dot segments) and the per-id legs skip such an id, so a crafted
+  `../..` never makes them lstat, read or hash anything outside the asset
+  tree. `checkedImageDimensions` skips the canvas/payload cross-check while
+  the canvas exceeds the payload chunks' 14-bit representable range (a
+  legitimate extended file larger than 16384px necessarily differs by
+  construction).
+- `scripts/engine-startup-report.mjs` (minor): `optionalNumber` rejects
+  negative values (a hand-edited negative `total_ms` biased the verdict
+  toward "no issue" — probed); a sidecar larger than the 32 MiB reader cap
+  the Rust reader applies is read as a capped prefix with a stderr notice
+  (the sidecar is append-only and never rotated); a symlinked session
+  directory announces its skip instead of silently skewing the sample
+  counts.
+- `scripts/fork-guard.sh` (P2): a `bash -n` self-check refuses a corrupted
+  registration array before any layer runs — a quoting error used to abort
+  bash mid-script with exit 0 on the reproduced shape, handing CI a
+  zero-check green. The per-entry guard refuses whitespace-only patterns
+  (a non-empty pattern of spaces matches any line containing a space) and
+  falls back to the description field when locating a malformed entry's
+  line (escaped entries store `\"`-forms the raw-pattern grep cannot find).
+  Ten APP anchors pin the new behavior lines; the fingerprint floor moves
+  354 → 364 (registered HERE as the single source of truth: the floor
+  literal is 364, the policy-test constant is 364, and this paragraph is
+  the registration the round-9 cross-reference assumed). The policy test
+  `scripts/tests/test_fork_guard_floor.py` is itemized here as the
+  consistency-test ride-along it has been since round-9.
+- Test-side (all in this wave): `tests/tauri_bundles_none.test.js`
+  normalizes CRLF at read time (a Windows autocrlf checkout could not match
+  any newline-structured anchor; same fix the cross-build gate file already
+  carries); `tests/tauri_effective_config.test.js` gains the round-10 dev
+  spelling rows (inline `=`/attached rows RED against the pre-fix boundary,
+  bare/group-space controls, the dangling-group row), the multi-spelling
+  interaction row (`bundle -db nsis --bundles msi -c <staging>` must refuse
+  with `resolved targets: nsis, msi` — a net against the group-run
+  off-by-one mutant, green on the correct code by design), the attached-
+  group slot rows (`-dcx build` detection + overlay wiring — same
+  net status), the required-path deletion rows (release executable,
+  installer hooks), the corrupt-JSON rows, the never-varied
+  `overrides.source` row, and the symlinked-required-path row (RED against
+  the `stat` probe); `tests/pet_asset_validation_gate.test.mjs` gains the
+  missing/non-string id rows (RED against the crash), the traversal-id row,
+  the upper-case `STRAY.WEBP` directory row, a real `VP8L` decode leg
+  (lossless cover at spec passing + canvas mismatch via the lossless
+  payload — the branch previously had no fixture reaching it) and the
+  under-declared RIFF row; `tests/engine_startup_report.test.mjs` gains
+  the negative-value rows (RED against the finite-only policy) and the
+  `rebuilt`-kind row; `tests/tauri_cli_flag_differential.test.js` pins the
+  optional-multi ARITY class (help-derived `[<X>...]` set must equal
+  `TAURI_SPACE_RUN_FLAGS`, both directions — a bump re-arming a
+  single-value flag as a run expires loudly) and the ROOT help (no value
+  flags may exist there; the slot model assumes it), and its header now
+  states exactly which grammar classes the automated net cannot see
+  (required→optional reshapes, group-consumption grammar — the CLI-bump
+  runbook owns them); `tests/windows_rust_toolchain_contract.test.js`
+  asserts both ordering anchors exist before comparing them (a deleted
+  antecedent made `-1 < N` pass vacuously); the vcredist preflight smoke
+  registers a loud skip off win32; `tests/codex_acp_windows_contract.test.js`
+  exercises the `validateNodeRuntime` no-options default (round-9's
+  `spawn = spawnSync` default had zero coverage).
