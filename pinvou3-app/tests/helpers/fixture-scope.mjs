@@ -37,7 +37,18 @@ export class FixtureScope {
           timer = setTimeout(() => reject(new Error(`fixture ${kind} close deadline exceeded`)), closeTimeoutMs);
         })]);
       } finally { clearTimeout(timer); }
-      if (!await verify()) throw new Error(`fixture ${kind} shutdown was not confirmed`);
+      // verify sits outside the close race above: a hung verify would park
+      // closeOnly forever on a plain in-test close (nothing bounds this path
+      // except the stop()-level watchdogs, which do not exist there).
+      // Confirmations get the same budget as the close itself - an
+      // unconfirmed shutdown is the same failure class, just a later phase.
+      try {
+        await Promise.race([Promise.resolve(verify()).then((confirmed) => {
+          if (!confirmed) throw new Error(`fixture ${kind} shutdown was not confirmed`);
+        }), new Promise((resolve, reject) => {
+          timer = setTimeout(() => reject(new Error(`fixture ${kind} shutdown verification deadline exceeded`)), closeTimeoutMs);
+        })]);
+      } finally { clearTimeout(timer); }
     })();
     const destroy = () => removing ||= (async () => {
       await closeOnly();
