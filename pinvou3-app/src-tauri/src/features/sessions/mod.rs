@@ -158,6 +158,16 @@ pub use self::scheduled::{
 // Only the benchmark-gated headless runner (agentic_task) mints headless ids
 // and warns about retention eviction, so both re-exports follow its gate.
 // Retention itself reaches `store` directly and needs neither.
+/// Re-export the cross-process rewind-backup flock for the rewind
+/// orchestration's operation-level admission token (limits-audit review P2):
+/// `rewind_to_turn` takes it before the backup precheck and holds it across
+/// precheck → restore → truncate, and `undo_last_rewind` takes it before the
+/// undoability precheck and holds it across precheck → code restore →
+/// transcript restore. `pub` (not `pub(crate)`) because the product CLI is a
+/// separate crate and its `code checkpoints rewind/undo` entries must take
+/// the same admission before mutating the workspace. The rewind module
+/// itself stays private.
+pub use self::rewind::lock_rewound_turns_file;
 /// Re-export the headless session id prefix: the runner mints ids from it and
 /// retention keys the separate headless eviction budget on it, so the two must
 /// not drift into separate literals.
@@ -170,11 +180,12 @@ pub(crate) use self::store::HEADLESS_SESSION_PREFIX;
 pub(crate) use self::store::MAX_HEADLESS_SESSIONS;
 /// Re-exported for the observer-filter test: the same sweep can also evict
 /// from the chat budget, and the test must pin that such evictions are NOT
-/// reported as headless ones. Gated to the same cfg as its only consumer
-/// (the `agentic_task` tests module) — a plain `#[cfg(test)]` re-export is
-/// unused, and therefore a `[lints]`-denied error, in every test build that
-/// compiles without `benchmark-hooks` (plain `cargo test`, rust-lint).
-#[cfg(all(test, feature = "benchmark-hooks"))]
+/// reported as headless ones. Consumers are the `agentic_task` tests module
+/// and the `session_creation` budget-gate tests (both `#[cfg(test)]`, no
+/// feature gate), so the re-export is a plain `#[cfg(test)]` one — a feature
+/// gate would leave it unused in plain `cargo test` builds, which is a
+/// `[lints]`-denied error.
+#[cfg(test)]
 pub(crate) use self::store::MAX_SESSIONS_PER_KIND;
 /// Re-export the new-chat placeholder sentinel: the auto-rename trigger in
 /// the command layer must compare against the same value GUI-created and kept

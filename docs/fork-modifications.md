@@ -107,7 +107,7 @@
 
 - 每次普通 shell 执行都会叠加 hook/task 环境（包括空映射）。旧 `CommandSpec::with_env` 会替换整个构造器映射，丢弃 `PYTHONIOENCODING=utf-8`，导致 Python 回退到 Windows 本地编码，而 PowerShell 和工具输出读取器仍期望 UTF-8。修复改为合并叠加值，并按 Windows 大小写不敏感规则处理显式覆盖；环境清理器、显式覆盖值及 Python 文件/默认文本编码策略不变。
 - 共用 shell 构造器覆盖前台、后台/PTY、交互式和编码 PowerShell 重试。既有直接 `CommandSpec::program` 消费方（只读命令的直接 argv 路径及 `codew sandbox run`）从未设置此 shell 默认值，不在本修复的覆盖声明内。
-- 已合入：公开维护头 `11cba403d` 已包含 [Pinvou/CodeWhale#115](https://github.com/Pinvou/CodeWhale/pull/115)–[Pinvou/CodeWhale#122](https://github.com/Pinvou/CodeWhale/pull/122)、[Pinvou/CodeWhale#114](https://github.com/Pinvou/CodeWhale/pull/114)/[Pinvou/CodeWhale#125](https://github.com/Pinvou/CodeWhale/pull/125) 与 [Pinvou/CodeWhale#123](https://github.com/Pinvou/CodeWhale/pull/123)/[Pinvou/CodeWhale#124](https://github.com/Pinvou/CodeWhale/pull/124)/[Pinvou/CodeWhale#129](https://github.com/Pinvou/CodeWhale/pull/129)/[Pinvou/CodeWhale#131](https://github.com/Pinvou/CodeWhale/pull/131)/[Pinvou/CodeWhale#133](https://github.com/Pinvou/CodeWhale/pull/133)/[Pinvou/CodeWhale#134](https://github.com/Pinvou/CodeWhale/pull/134)/[Pinvou/CodeWhale#135](https://github.com/Pinvou/CodeWhale/pull/135)，当前 gitlink 见第 0 节；原候选提交的测试证据仍按下述执行边界保留。
+- 已合入：公开维护头 `42a4a9833` 已包含 [Pinvou/CodeWhale#115](https://github.com/Pinvou/CodeWhale/pull/115)–[Pinvou/CodeWhale#122](https://github.com/Pinvou/CodeWhale/pull/122)、[Pinvou/CodeWhale#114](https://github.com/Pinvou/CodeWhale/pull/114)/[Pinvou/CodeWhale#125](https://github.com/Pinvou/CodeWhale/pull/125) 与 [Pinvou/CodeWhale#123](https://github.com/Pinvou/CodeWhale/pull/123)/[Pinvou/CodeWhale#124](https://github.com/Pinvou/CodeWhale/pull/124)/[Pinvou/CodeWhale#129](https://github.com/Pinvou/CodeWhale/pull/129)/[Pinvou/CodeWhale#131](https://github.com/Pinvou/CodeWhale/pull/131)/[Pinvou/CodeWhale#133](https://github.com/Pinvou/CodeWhale/pull/133)/[Pinvou/CodeWhale#134](https://github.com/Pinvou/CodeWhale/pull/134)/[Pinvou/CodeWhale#135](https://github.com/Pinvou/CodeWhale/pull/135)、[Pinvou/CodeWhale#136](https://github.com/Pinvou/CodeWhale/pull/136)/[Pinvou/CodeWhale#142](https://github.com/Pinvou/CodeWhale/pull/142)/[Pinvou/CodeWhale#148](https://github.com/Pinvou/CodeWhale/pull/148)/[Pinvou/CodeWhale#150](https://github.com/Pinvou/CodeWhale/pull/150)/[Pinvou/CodeWhale#152](https://github.com/Pinvou/CodeWhale/pull/152)、[Pinvou/CodeWhale#156](https://github.com/Pinvou/CodeWhale/pull/156)、[Pinvou/CodeWhale#157](https://github.com/Pinvou/CodeWhale/pull/157) 与限制审计 [Pinvou/CodeWhale#154](https://github.com/Pinvou/CodeWhale/pull/154)，当前 gitlink 见第 0 节；原候选提交的测试证据仍按下述执行边界保留。
 - 父仓祖先门禁回归同时隔离 fixture Git 命令与门禁子进程的继承 `GIT_*` 变量；污染环境指向独立临时仓库时，三种真实拓扑条件仍得到预期结果，外部仓库、工作区和索引逐字节不变。明确断言拓扑/指纹分界，避免静默跳过新插入的层。
 - 默认 Windows 子进程环境回归持有进程环境锁，在空/无关叠加测试前设置 GBK 哨兵，防止继承 UTF-8 设置而掩盖缺陷。探测使用实际 shell 语法，仅 PowerShell 执行编码命令，并强制 30 秒超时及子进程清理。此前作者在外层 `PYTHONIOENCODING=utf-8` 下恢复旧替换逻辑，强化回归失败（0 通过、1 失败），恢复最终源码后通过。
 - 原生端到端回归覆盖实际小写 `bash` 工具和后台 ShellManager，在 GBK 父环境下检查 Python stdout/stderr 及 64 KiB 前置输出。需 PATH 中的 Windows Python 和 PowerShell dispatcher；从 PowerShell 或 cmd 运行且取消 `SHELL` 设置。显式命令：`cargo test -p codewhale-tui --lib --locked forkguard_windows_python_stdio -- --ignored --test-threads=1`，可用 `CODEWHALE_TEST_PYTHON` 选择解释器。
@@ -115,6 +115,8 @@
 - 父仓 Windows regression 步骤新增执行默认值合并、shell 默认值接线及大小写覆盖三个确定性筛选器；每个筛选器都要求至少执行一项测试。`91e262ba2`（父仓提交，公开对象库不可解析，以下游 Actions run 为据）的远端 [Windows regression job](https://github.com/Pinvou/pinvou-agent/actions/runs/39761405525/job/119767350755) 已实际执行并通过这三个筛选器；该证据对应这个旧头及不变的底座，不代替后续提交的 CI。两个需 Python 的显式测试仍为作者本地证据。`pinvou3-clean` CI 仅 Ubuntu，不运行 Windows 限定回归。Linux 上的 `windows_shell_default_env_forces_python_pipe_stdio_utf8` 只验证 helper 返回值，不验证构造器接线；Windows 大小写覆盖逻辑也需原生 Windows 回归。上游 codewhale-hq/Codewhale#7041 是未来上游 Windows CI 的贡献路径，不证明该 CI 已执行。未验证客户设备、PowerShell 7 或安装包发布。
 
 ## 0. 当前状态（2026-12-11）
+
+> 本轮收口（评审 P2 确认，r17 复核仍立）：`verify-public-submodule` 是失败关闭门——gitlink 必须等于公开维护分支头；审计分支头（`1668e914f`）在 CodeWhale#154 上游合并前不可作为父仓钉面。本 PR 因此按既有过渡规则跟随公开维护头为子仓钉面（本波 rebase 时该头为 `44142616a`，即 #926 对齐后的公共面，含晚到用量持久化修复；本节下方的历史快照节按其各自时点原样保留），子仓侧限制审计随上游 #154 合并后在后续消费批进入；父仓侧限制改动（本节及 §3 的父仓登记）不受影响。本 PR 随后的父仓钉同步提交按同一规则把该头跟随至 rebase 时点的公开维护头 `cf38ab2c8`（见下）。
 
 - 当前公开维护头与父仓 gitlink：`8f6cdac70f52ca1f918f311bc4996dd05cdc8f93`（2026-12-11）。在 2026-12-10 头 `75b08f7e4` 上消费 3 个带 DCO 签署的公开维护提交（[CodeWhale #205](https://github.com/Pinvou/CodeWhale/pull/205)，把上游已发布的 serde_json 1.0.157 回移到 fork 根 lockfile；[#207](https://github.com/Pinvou/CodeWhale/pull/207)，Windows 凭据目录在 AV 瞬态锁下的打开重试；[#206](https://github.com/Pinvou/CodeWhale/pull/206)，Windows 凭据目录 DACL 重开并以核验属主为前提再施加保护 ACL）；早前批次仍为其祖先。父仓只消费已公开提交，不推进维护分支、不移动标签。
 - 实测历史：上游 v0.9.12 `dcd4c200f` 之上 145 个提交，r1 `1fafee7e2` 之上 130 个；142 个带 DCO sign-off。未签名的提交仍为 [Pinvou/CodeWhale#107](https://github.com/Pinvou/CodeWhale/pull/107) `f27672935`、[Pinvou/CodeWhale#116](https://github.com/Pinvou/CodeWhale/pull/116) `e9a7f48da1` 与 [Pinvou/CodeWhale#157](https://github.com/Pinvou/CodeWhale/pull/157) `687358f7e`（CodeWhale 仓 squash 合入未携带签署；父仓侧跟进提交带签署），2026-11-24 批的 21 个提交、2026-11-28 批的 7 个提交、2026-12-06 批的 6 个提交、2026-12-08 的兼容修复提交、2026-12-10 批的 7 个提交与 2026-12-11 的消费提交全部带签署，未签名集合不变；未签集合已不能由历史上两个提交所概括。保留已发布历史，不改写维护分支。
@@ -142,6 +144,13 @@
 - guard 同步：登记头 `cf38ab2c8`→`75b08f7e4`、提交数 135→142（r1 之上 120→127）、sign-off 132→139、未签名集合不变（#107/#116/#157）；实测 drift 588 files +154859/−55040（净 +99819）→ 633 files +184528/−51244（净 +133284）；`forkguard_*` 行为名 388→388（[#154](https://github.com/Pinvou/CodeWhale/pull/154) 将 64 KiB 边界钉原位翻转为 256 KiB）；guard `EXPECTED_HEAD`/`EXPECTED_COMMITS`、两份 fork-policy 与两份修改清单、MCP schema 契约的钉定 gitlink、THIRD_PARTY_NOTICES 与两处文档 gitlink 叙事链同步翻转。
 - MCP 契约镜像随 [#176](https://github.com/Pinvou/CodeWhale/pull/176) 和解：`strip_mfjs_advisory_keywords` 的引擎剥离集缩为注解三元组（title/$comment/$id），inclusive bounds 改为 fail-closed（`kimi_parameters_rejects_bounds_instead_of_stripping_real_constraints`）；`scripts/mcp-server-contract-smoke.py` 的 advisory 集同步缩为 3、契约测试的 bounds fixture 翻成 fail-closed 红钉并补 2026-12-10 对齐注记；捆绑 server schema 零触雷。
 - 父仓同批附带（依赖收口，属 cargo-deny 硬门首次扫到 fork 侧依赖树的暴露）：`p521` 0.14.0→0.14.1（RustCrypto elliptic-curves#2010，P-521 长 prehash 确定性 nonce 复用；经 `age` 0.13→`hpke` 0.15 传入，单锁 3 行补丁级升级，fork 侧跟进留 follow-up）。
+
+## 0. 历史快照（2026-11-16，已被上方 2026-11-28 节取代）
+
+- 维护候选头与父仓 gitlink：`42a4a9833fe3fcf178fc290bca2844f931137eae`（2026-11-16，#154 round-7 修复波后；census 151）；公开维护分支 `pinvou3-clean` 仍在 `687358f7e`；#154 快进合并后分支先行越过该钉（引用时为 `19d8d12e4`，或其已签名后继），父仓以跟进 roll 至实时头随之追平（追平前公开门禁保持红色）。#123 已合入为 `e5a8af221`，#124 为 `449edbf0b`，#129 为 `4e560354c`，#131 为 `e2a0e14fd`，#133 为 `4e75c6a07`，#134 为 `8a4719fd4`，#135 为 `11cba403d`；#136 为 `37be2844f`，#142 为 `78804c83e`，#148 为 `5f15cce57`，#150 为 `e972a9a05`，#152 为 `6f7a3a748`，#156 为 `8e8d52fdb`，#157 为 `687358f7e`，限制审计 #154 为 `42a4a9833`（squash `841fe98f` + 评审修复波 r1–r7，已 rebase 到 `pinvou3-clean` `687358f7e` 之上）。本轮维护分支以限制审计分支的 rebase 跟进（见 §3 表首行），父仓 gitlink 随之跟随。
+- 实测历史：上游 v0.9.12 `dcd4c200f` 之上 151 个提交，r1 `1fafee7e2` 之上 136 个；148 个带 DCO sign-off。未签名的提交为 #107 `f27672935`、#116 `e9a7f48da1` 与 #157 `687358f7e`（CodeWhale 仓 squash 合入未携带签署；父仓侧跟进提交带签署；限制审计 #154 的 51 个提交全部带签署），不能声称未签名集合有界于历史两项。保留已发布历史，不改写维护分支。
+- 不可变 tag `pinvou-v0.9.12-r3` 仍在 `61cb769be5b33abc64f64da4272f5b39a8b6c1fd`；r1 仍在 `1fafee7e26b60a59457a43bce50c63aa2ad9dbaf`。公开门禁仍要求 gitlink 等于维护头并验证 r3 标签，未放宽任何条件。
+- 实测 drift：577 files, +125293/-50424，净增 74869；301 个独立 `forkguard_*` 行为名（登记下限仍为 64）。原生 Windows 证据仅适用于原记录的执行提交，不扩展为本次集成树已执行；当前父仓 CI 和最终集成树审核仍须独立确认。
 
 ### 2026-12-06 公开维护头对齐（2026-12-06 批次 6 提交，`44142616`→`fc93cfb9`，含其后 2026-12-08 兼容修复 `cf38ab2c8`；来源 PR [pinvou-agent#959](https://github.com/Pinvou/pinvou-agent/pull/959)）
 
@@ -265,6 +274,7 @@
 
 | Commit | 主题 | 说明 |
 |---|---|---|
+| `42a4a9833` | 限制审计 | fork 限制行为全量审计批次（squash `841fe98f` + 评审修复波，分支已 rebase 到 `pinvou3-clean` `687358f7e` 之上——#156 的 1.100 lint 适配与 #157 的 session-reader 只读分类保持为祖先）：放宽误伤真实使用的上限（MAX_SESSIONS 50→1000 且 archived 豁免清理改为只对非 archived 计数、宪法子句 280→2000 带幂等截断标记、routed-usage 64→2048 且分批持久化（16 条/批，批次仅在写盘落地后清除）、ACP 轮次 50→200、路由分类器超时 4s→15s、sandbox 钳制 600s→4h、cloud prompt 4k→64k 带标记、PR title/body 96/6000→200/60000、restored 拓扑 24→64 带省略注记、cargo-test/verifier 输出改保尾部、grep 120s/250、web 搜索 25/10、write 256KiB、file_search 1000、lsp lint 路径 16→64、finance 错误摘录 120→600、子代理证据 clip 改保头 2500+尾 1500 带截断标记、终端窗口 32KiB 且 prune_output 保真实尾部、dev-server 600s、pdftotext 300s、git 输出 100k、github 摘录阈值 32KB/64KB、fleet 证据 10MB、digest 1024、display_name 钳制不拒绝、插件安装 64MB、/workflow 8000、voice 录音 60s）；补齐缺失的活性边界（git/gh 子进程 120s/60s 且 git_history 共享 git 工具的有界 runner、hooks unix-socket emit 5s、录音管道 2s 空闲超时与 10s 启动宽限、gist（/share）300s、/update 15min、remote_env git 5s、config_bundles 120s、secrets 读/写两侧 16MiB、SKILL.md 发现读取 512KiB 与 audit 上限一致+符号链接拒绝）；删除死限制（TOOL_ACTIVATION_CACHE_MAX_* 的越界文案机制——sentinel-disabled 强制执行代码保留、cfg(test)-only WALK_DEPTH、config.example.toml 30s 陈旧注释、max_subagents=10 示例注释化）；扩展侧 vscode 10s/列表 50、verifiers harness 1800s fail-closed、computer-use exec 截断标记（UTF-8 字节真实计数）、facts-drift 200；修复波另含：retention 扫描移出 lifecycle-edit 保存路径（save 路径 janitor 以 60s 最小间隔节流）、零位截断标记按纯文本解析、删除过时的 grep/file_search 预算镜像注记、forge 上界钉改 const-assert；技能文档补续跑指引。父仓同批更新 T2 指纹（write 上限：钉面 44142616a 现行 64KiB；256KiB 待 CodeWhale#154 消费后生效）、会话/定时保留 500、检查点与回退备份 20→100、记忆 pending/organize 20→200 与 timed TTL 钳制 90→3650 天（字面量钉）、产物读取 50MiB 有界、archive ingest 50→200、review 与 voice 上限、CLI voice 裁剪披露、知识库 offset 分页与 skippedByExcluder 披露、vite 启动字节门曾随各轮 rebase 重测上调（492k→495k→496k→498k，web 129k 不变）；r17 评审裁定撤除——main 的 #912（2026-11-24）已删除同一机制并以测量-重构制替代每 PR 上调仪式，两文件已回到 main 的 #912 后形态（字节一致）、提交主题 72 字符（#154）；round-5 修复波（#154 评审 r5）：搜索超时改用 walk 本地 child token（不再取消共享 per-turn token 毒化整轮）、结算快照在 settles 之后同一 mutation 锁内重建（in-gap staged usage 存活）、PR 正文 summary 轴预算化（receipts 永不被截断）、updater drain 16MiB 捕获上限、remote_env 钻取测试重现真实 grandchild 场景并记录线程/fd 保留权衡、voice Disconnected 退出 kill + tick-cap 前置、证据 clip 不再物化整块、hooks emit 失败 debug 日志、dispatch show prompt 行有界、字面量钉（digest 1024/lint 64/github 32k+64k/宪法 12-13 位边界/secrets 读取侧 16MiB）、会话 save split 文档守卫；round-5 声称的消息改写（DCO 身份一致 + 描述 ≤50 字符）经 round-6 复核证实未落地——12 个提交保留非规范作者身份（`asto` ×11、`users.noreply.github.com` ×1）、20 个主题超 50 字符；全部签署与邮箱一致、仓 DCO 门通过，已在 #154 正文披露修正而不改写历史（避免搅动各节引用的 SHA），最终树字节同一 `03ca781265`；round-6 修复波（#154 评审 r6）：监控失败结算路径 `settle_claimed_turn_failure` 改在 settles 之后同一 mutation 锁内重建快照并保存（round-5 只修了 happy path 的同形缺口——失败路上 detached-child lease 维持注册的 sink 在间隙内投递的 staged usage 曾被陈旧快照写回加 stage 清除静默抹除，且 sink 返回 true 无 journal 兜底）+ 确定性 wiring 测试（在 item-failure emit 内经 event_emit 锁停驻、持 lease 经生产投递路径注入、旧序实证红/新序绿，钉存活/空 stage/无 journal 侧）、PR 正文 summary 截断标记仅在真截断时附加（原无条件附加使每条短摘要谎报截断）、`remove_turn` 经 `turn_mutation` 与 staged append 串行化（堵 append 慢路径载入-插入窗口的幽灵 stage 条目）、computer-use exec 原始块拼接单次解码且截断丢弃尾部不完整序列（不再在管道块接缝与切断处伪造替换符；CJK 测试钉精确保留前缀 33 字符/99 字节）、宪法 12 位天花板钉武装化（恰满上限的正文使 `<=`→`<` 变异可杀）、`save_session` 文档写明保留扫描副作用与 lifecycle 编辑必须走 `save_session_edit`；round-7 修复波（#154 评审 r7）：五个 stdout-as-result git 工具点位（git_status/git_diff/git_log/git_show/git_blame）把 drain_truncated OR 进 truncated 元数据（drain 截断的输出不再被报告为完整）、computer-use exec 的错误事件诊断移出捕获上限（超限 stderr 下 spawn 错误仍可见）、verifiers harness 补挂起预检钉（版本检查/安装两个 fail-closed 路径）、exec 捕获补块拆分 join 钉（单次解码契约）、四处过时边界注释修正 |
 | `cc2adf8ef` | T2 修复 | 工具 schema 收口（即 `builtin-toolset-contract.md` 的 T11 主题）：Moonshot 工具 schema 按已发布 MFJS 文档精确重写——advisory 关键字剥离（`strip_mfjs_advisory_keywords`）、空 items 修复（`remove_empty_mfjs_items_schemas`）、scalar const→enum 转换（string/number/integer 含类型推断；bool/null/object/array 仍失败关闭）、预算对齐 walle conf.go 默认值（anyOf 10→500 等），嵌套多分支 allOf 保持失败关闭（`UnsupportedNestedAllOf`）；pptx schema fixture 与 engine 测试随附。父仓同 PR 完成 close-out re-pin：guard 登记头/census、镜像与单元测试注记、gitlink 钉一并翻转至已发布面；[Pinvou/CodeWhale#147](https://github.com/Pinvou/CodeWhale/pull/147)（DeepSeek 面）上游已关闭未合并，不在本镜像范围 ([Pinvou/CodeWhale#143](https://github.com/Pinvou/CodeWhale/pull/143)) |
 | `e14f25733` | T2 修复 | Anthropic 输入 schema 原样下发（verbatim），Anthropic wire 不再经 Moonshot 面改写；provider 面收尾之一 ([Pinvou/CodeWhale#146](https://github.com/Pinvou/CodeWhale/pull/146)) |
 | `d39ebb862` | deps | rusqlite 0.43.0（soundness fixes 线；rust-version 1.89 地板同步）；父仓同 PR 抬 `pinvou3-app/src-tauri` 工作区的 `pinvou-knowledge` 声明并重锁（bundled libsqlite3-sys 带 links 键，双 major 不能共存）([Pinvou/CodeWhale#170](https://github.com/Pinvou/CodeWhale/pull/170)) |
@@ -976,3 +986,90 @@ Official 的骨架拆分 composer、受限 AGENTS.md 注入链、无人值守 sh
 Rust 行为按 Official 现状手工落位：`tool_policy::PINVOU3_ALWAYS_LOADED_TOOLS` 增加 `mcp_pinvou3_present_artifact`（deny 仍优先；code 模式由 `SessionPolicy::unavailable_tools` 隐藏，不扩权）；`engine.rs` 的 `SCHEDULED_TURN_REMINDER` 换为三行无人值守契约（目标不改写、授权范围内直接推进且不发起等待用户确认的操作、缺条件或授权时如实报告阻塞后结束本轮），`unattended_disallowed_tools` 与对应 shield 测试增加 `request_user_input`（保留 Official 既有 MESSAGING/registry 条目）；`session_policy.rs` 的 `PLAN_REMINDER` 换为 todo_write 提交方案步骤契约并补三处文案断言；`bridge.rs` 在 project rules 注入后、execution root 已绑定时追加 `pinvou3:project-rule-scopes` inline 注入（已加载规则按来源路径作用域生效 + 附加根与更深层规则按需发现的 caveat，中英双语），新增 `project_rules_keep_additional_roots_for_on_demand_discovery` 并按来源改写 symlink/多根断言；`runtime_bundle/platform/mod.rs` 的 `MODE_EXECUTE_MD` 改为跟随本轮 `<turn_meta>` 权限/沙箱姿态、拒绝后仅在授权或运行时条件实际变化时重议且不换通道绕过，`MEMORY_SECTION_MD`/`MEMORY_OFF_NOTICE_MD` 改为「未取得保存结果前不断言已持久保存」，composer/canonical 测试随新语义改写（骨架占位顺序含「验证与交付」节、code 模式不再携带 auto-approval 宿主注、canonical 断言按新骨架）。
 
 行为回归：`artifact_delivery_is_loaded_without_widening_code_mode_tools`、`unattended_turn_denies_scheduled_task_write_family`（含 `request_user_input`）、`plan_reminder_is_same_text_for_both_modes_for_now`、`project_rules_keep_additional_roots_for_on_demand_discovery`、`code_session_project_rules_rejects_symlinked_agents_md`（含附加根不注入）、`shared_skeleton_keeps_mode_placeholder_rows_in_place`、`code_instructions_preserve_core_permissions_without_a_host_override`、`mode_execute_defers_to_read_only_turn_reminders`、`work_instructions_use_canonical_tools_without_hidden_bash_surface`、`work_instructions_include_browser_capability_section`。fork-guard 指纹层新增 10 条 T3（钉 CodeWhale 字符串，gitlink `f1eb10ef` 已含全部目标串）与 8 条 APP 指纹；来源的「Registry start preserves bounded fallback」needle Official 已有等价登记，未重复添加。不修改底座 gitlink 或底座行为。bundle 版本处置：instructions 四文件受 `BUNDLE_INSTRUCTIONS_HASH` 覆盖，`BUNDLE_VERSION` 哈希位随内容自动变化，已装机启动即整包刷新；`present_artifact_server.py` 与内置技能内容不参与哈希，但前者每次启动按 `write_if_changed` 内容比对重写（同 0.35 登记），后者随本次版本变化一并刷新，故不 bump 语义版本槽位（与来源 PR 及 mod.rs 版本登记惯例一致）。
+
+The submodule gitlink follows pinvou3-clean to cc2adf8ef, a 21-commit
+batch (#127/#137/#139/#141/#143/#144/#145/#146/#149/#151/#155/#158/#160/
+#164/#165/#166/#167/#168/#169/#170/#171): the T11 close-out faces (the
+document-precise Moonshot sanitizer #143 with the provider faces
+#144/#145/#146), engine features (bounded model rate-limit recovery
+#141 whose new core/capacity module now hosts the T6 DynamicGate, host
+model HTTP policies #151, idle engine retirement #149, shared route
+output budget composition #155), provider/wire fixes (kimi k3.1 family
+#137, shell stdin EOF #139, MiniMax reasoning_details mirroring #145,
+unified MCP read-only classifier lists #160), a session metadata perf
+follow (#127), the rusqlite 0.43 line (#170), and the maintenance-line
+deps/docs/chore commits (#164/#165/#166/#167/#168/#169/#171 plus the
+Unix fixture leak test fix #158). All 21 carry DCO sign-offs, so the
+documented unsigned set stays at three commits (see §0). The parent
+side carries the coupled updates in the same PR: the rusqlite 0.41→0.43
+follow (pinvou3-app and pinvou-knowledge declarations plus lock
+regeneration; a single rusqlite major is mandatory because bundled
+libsqlite3-sys carries a links key), the assistant-forwarder arm for
+the new Event::ModelRecovery event (the app's engine-event match is
+exhaustive by design, so #141's new event required conscious adoption;
+the arm logs the recovery receipt, mirroring the parity Status face),
+and the T11 close-out re-pin the
+schema-contract tripwire was designed for (guard head/census/T6
+fingerprint relocation, mirror notes flipped from the interim window to
+the shipped face, the gitlink pin re-blessed to cc2adf8ef; the DeepSeek
+face #147 remains open upstream and outside that mirror's scope).
+fork-guard re-registers the review head (cc2adf8ef) and the
+commits-above-v0.9.12 census (121); the maintenance base (11cba403d),
+the official v0.9.12 root (dcd4c200) and the immutable r1 closure are
+unchanged ancestors, and the public-head transition contract stays
+gitlink == branch head with the r3 tag pinned at its closure
+(61cb769be).
+The submodule gitlink moves from pinvou3-clean 687358f7e to the limits-audit
+branch head f47cb9f36 (CodeWhale#154's 16 commits: the `841fe98fe` squash plus
+the review fixwave). During the parent PR's rebase onto the 2026-11-15 main,
+the companion branch was itself rebased onto 687358f7e so CodeWhale#156's
+rustc/clippy 1.100 adaptations and #157's session-reader read-only
+classification stay ancestors of the pinned head — merging the parent PR
+cannot move the parent's engine backwards. The fork line grows 100→116 commits
+above dcd4c200f (101 above r1); all 16 audit commits carry DCO sign-offs, so
+the unsigned set stays the historical three (see §0). The audit's shipped
+content on top of the previously registered 1d736ce8d fixwave adds: the
+retention scan moved off the lifecycle-edit save path, routed-usage batches
+cleared only after the write lands, the git tool's bounded runner shared with
+git_history, zero-digit truncation markers parsed as plain text, the stale
+grep/file_search budget mirror note dropped, and forge-bound upper pins
+const-asserted. fork-guard re-registers the review head (f47cb9f36) and the
+census (116), and the write-cap T2 fingerprints move 64 KiB → 256 KiB with the
+audit; the register stays at 301 forkguard_* behavior names. The maintenance
+base (11cba403d), the official v0.9.12 root (dcd4c200) and the immutable r1
+closure are unchanged ancestors, and the public-head transition contract stays
+gitlink == branch head with the r3 tag pinned at its closure (61cb769be). The
+parent side of the batch (app/CLI/frontend/docs/CI) is registered in
+pinvou-agent#847.
+
+## CodeWhale limits-audit follow to 00a7a6427 (2026-11-16)
+
+The submodule gitlink moves from the limits-audit round-4 head `f47cb9f36` to
+`00a7a6427` (CodeWhale#154 now 41 commits: the `841fe98fe` squash plus the
+r1–r4 review fixwaves plus the round-5 fixwave of 14 thematic commits). The
+round-5 wave fixes the two regressions the fresh review found in this PR's
+own earlier fixwaves — the search/file_search timeout had been cancelling the
+shared per-turn token (a timeout aborted the turn and masqueraded as a user
+stop; it now cancels a walk-local `child_token()`), and the terminal
+settlement rebuilt its snapshot before the settle awaits and saved it after,
+wiping routed-usage records staged in the gap (the snapshot is now rebuilt
+under the same mutation hold that saves, after the settles) — and carries the
+m-level hardening (PR-body summary axis budgeted so receipts always survive,
+updater drain capture cap, remote_env grandchild-shaped drain test and
+recorded thread/fd trade, voice disconnect kill plus tick-cap ordering,
+evidence clip without materializing the block, hooks emit debug log,
+bounded `/dispatch show` prompt line), five new literal pins (digest 1024,
+read_lints 64, github 32k/64k thresholds, the constitution 12/13-digit
+boundary, the secrets load-side 16 MiB refusal), and truthful session
+save-split docs. The branch history was reworded message-only: all sign-off
+identities match their authors and every description is ≤ 50 chars; the
+final tree is byte-identical to the pre-reword head (`03ca781265`). The fork
+line grows 116→141 commits above `dcd4c200f`; all 41 commits carry DCO
+sign-offs, so the unsigned set stays the historical three (see §0).
+fork-guard re-registers the review head (`00a7a6427`) and the census (141);
+the register stays at 301 forkguard_* behavior names (no new parent-side
+behavior tests; the wave's tests live in the CodeWhale side). The maintenance
+base (11cba403d), the official v0.9.12 root (dcd4c200) and the immutable r1
+closure are unchanged ancestors, and the public-head transition contract
+stays gitlink == branch head with the r3 tag pinned at its closure
+(61cb769be). The parent side of the batch is registered in pinvou-agent#847.

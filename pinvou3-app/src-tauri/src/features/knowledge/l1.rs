@@ -366,10 +366,13 @@ impl L1Store {
     }
 
     /// 列出某知识集文档（collection_id<=0 则列出全部知识集的，按最近解析倒序，给"知识库内文件"表）。
+    /// `offset` 支持分页读取：排序键带 `d.id` 决胜（name 分支此前并列名次序不定，
+    /// 分页翻页会重/漏行），保证相邻两页的全序稳定。
     pub fn list_documents(
         &self,
         collection_id: i64,
         limit: usize,
+        offset: usize,
     ) -> rusqlite::Result<Vec<Document>> {
         let c = self.conn.lock();
         // Clamp the limit with the same policy as Store::search: a raw
@@ -381,18 +384,56 @@ impl L1Store {
         } else {
             limit.min(crate::features::knowledge::store::SEARCH_LIMIT_CAP)
         } as i64;
+        // Clamp instead of casting: usize→i64 would wrap on a hostile offset
+        // (SQLite reads negative OFFSET as 0, silently serving page 0) — same
+        // policy as import_jobs.rs failed_files_page.
+        let off = i64::try_from(offset).unwrap_or(i64::MAX);
         let sql = if collection_id > 0 {
             "SELECT d.id,d.collection_id,c.name,d.path,d.name,d.ext,d.size,d.mtime,d.parse_status,d.n_chunks \
              FROM documents d JOIN collections c ON c.id=d.collection_id \
-             WHERE d.collection_id=?1 ORDER BY d.name LIMIT ?2"
+             WHERE d.collection_id=?1 ORDER BY d.name, d.id LIMIT ?2 OFFSET ?3"
         } else {
             "SELECT d.id,d.collection_id,c.name,d.path,d.name,d.ext,d.size,d.mtime,d.parse_status,d.n_chunks \
              FROM documents d JOIN collections c ON c.id=d.collection_id \
-             ORDER BY d.parsed_at DESC, d.id DESC LIMIT ?2"
+             ORDER BY d.parsed_at DESC, d.id DESC LIMIT ?2 OFFSET ?3"
         };
         let mut stmt = c.prepare(sql)?;
-        let rows = stmt.query_map(params![collection_id, lim], Self::document_from_row)?;
+        let rows = stmt.query_map(params![collection_id, lim, off], Self::document_from_row)?;
         rows.collect()
+    }
+
+    /// publish 全量枚举专用单查询快照（limits-audit review P2）：整个枚举 =
+    /// 一次 SELECT，在 `self.conn.lock()` 保护下执行，对库自身的全部写方
+    /// （导入 / 删除通道同进程经同一互斥串行）天然构成一致快照。此前的
+    /// keyset 分页修好了位置 OFFSET 的读缝漏行，但每页仍是独立快照——页间
+    /// 「删一加一」的成员漂移（队列保留已删源、混入或遗漏其替换行）仍以
+    /// 「计数对、成员错」的形态穿过短页完整性证明；单查询语义下该形态在
+    /// 构造上不存在。展示表继续用 [`Self::list_documents`]（OFFSET），本
+    /// 方法只服务 publish 的全量枚举路径。
+    ///
+    /// `cap` 是硬上界（runaway guard）：结果行数超过 `cap` 时 `capped=true`
+    /// 并截断为 `(name, id)` 全序的前 `cap` 行（确定性前缀），由调用方如实
+    /// 报告不完整，绝不按「完整」准备发布。LIMIT 以 clamp 构造（与
+    /// [`Self::list_documents`] 同一 cast 政策：usize→i64 裸转换会在
+    /// `cap+1` 溢出时回绕成负数，SQLite 读作无界，整表物化）。
+    pub fn list_documents_snapshot(
+        &self,
+        collection_id: i64,
+        cap: usize,
+    ) -> rusqlite::Result<(Vec<Document>, bool)> {
+        let c = self.conn.lock();
+        let lim = i64::try_from(cap.saturating_add(1)).unwrap_or(i64::MAX);
+        let sql = "SELECT d.id,d.collection_id,c.name,d.path,d.name,d.ext,d.size,d.mtime,d.parse_status,d.n_chunks \
+                   FROM documents d JOIN collections c ON c.id=d.collection_id \
+                   WHERE d.collection_id=?1 \
+                   ORDER BY d.name, d.id LIMIT ?2";
+        let mut stmt = c.prepare(sql)?;
+        let mut rows: Vec<Document> = stmt
+            .query_map(params![collection_id, lim], Self::document_from_row)?
+            .collect::<rusqlite::Result<_>>()?;
+        let capped = rows.len() > cap;
+        rows.truncate(cap);
+        Ok((rows, capped))
     }
 
     /// 按 id 读取当前知识集内的一份文档。`collection_id` 是权限边界：即使调用方猜到
@@ -1280,6 +1321,119 @@ mod tests {
         );
     }
 
+    /// publish 全量枚举的单查询快照（limits-audit review P2）：一次 SELECT
+    /// 返回 (name, id) 全序下的完整成员——快照一致性由「单条语句 + conn
+    /// 互斥」在构造上成立，页间删一加一的成员漂移（keyset 分页的残留形态）
+    /// 无从发生。cap 溢出必须截断为确定性前缀并如实置 capped=true；恰好
+    /// cap 行不得误报 capped；空集如实返回空且 capped=false。
+    #[test]
+    fn list_documents_snapshot_is_one_ordered_bounded_read() {
+        let l1 = mem();
+        // 26 行：doc-00..doc-25（零填充，字典序 == 数值序），id 随插入递增。
+        let cid = l1
+            .create_collection("publish-snapshot", None, None)
+            .unwrap();
+        let ids: Vec<i64> = (0..26usize)
+            .map(|i| {
+                l1.upsert_document(
+                    cid,
+                    &format!("/tmp/doc-{i:02}.md"),
+                    &format!("doc-{i:02}.md"),
+                    Some("md"),
+                    10,
+                    0,
+                )
+                .unwrap()
+            })
+            .collect();
+
+        // 完整快照：cap 大于行数 → 全部行按 (name, id) 全序返回，capped=false。
+        let (documents, capped) = l1.list_documents_snapshot(cid, 100).unwrap();
+        assert!(!capped, "a cap above the row count must read as complete");
+        assert_eq!(documents.len(), 26);
+        let names: Vec<&str> = documents.iter().map(|d| d.name.as_str()).collect();
+        let mut sorted = names.clone();
+        sorted.sort_unstable();
+        assert_eq!(names, sorted, "the snapshot must be in (name, id) order");
+        assert_eq!(
+            documents[0].name, "doc-00.md",
+            "the order must be by (name, id), matching the publish enumeration contract"
+        );
+        let mut snapshot_ids: Vec<i64> = documents.iter().map(|d| d.id).collect();
+        snapshot_ids.sort_unstable();
+        let mut expected_ids = ids.clone();
+        expected_ids.sort_unstable();
+        assert_eq!(snapshot_ids, expected_ids, "no live row may be omitted");
+
+        // cap 溢出：截断为 (name, id) 全序的确定性前缀，capped=true 如实上报。
+        let (prefix, capped) = l1.list_documents_snapshot(cid, 10).unwrap();
+        assert!(capped, "a result above the cap must read as truncated");
+        assert_eq!(prefix.len(), 10);
+        assert_eq!(prefix[0].name, "doc-00.md");
+        assert_eq!(prefix[9].name, "doc-09.md");
+        assert!(
+            prefix
+                .iter()
+                .all(|d| documents[0..10].iter().any(|full| full.id == d.id)),
+            "the truncated snapshot must be the exact (name, id) prefix of the full one"
+        );
+
+        // cap 恰好等于行数：不溢出，capped=false（LIMIT cap+1 的判定口径）。
+        let (exact, capped) = l1.list_documents_snapshot(cid, 26).unwrap();
+        assert!(!capped, "exactly-cap results must not read as truncated");
+        assert_eq!(exact.len(), 26);
+
+        // 退化 cap=0：LIMIT 1 读到 1 行 > 0 → capped=true 且空集，绝不假装完整。
+        let (empty, capped) = l1.list_documents_snapshot(cid, 0).unwrap();
+        assert!(
+            capped,
+            "cap=0 over a non-empty collection must read as truncated"
+        );
+        assert!(empty.is_empty());
+
+        // 空知识集：空集 + capped=false（诚实空态，与「帽满截断」可区分）。
+        let other = l1
+            .create_collection("publish-snapshot-empty", None, None)
+            .unwrap();
+        let (none, capped) = l1.list_documents_snapshot(other, 10).unwrap();
+        assert!(!capped);
+        assert!(none.is_empty());
+
+        // 集合边界：另一集合的行不得混入（collection_id 是权限边界）。
+        l1.upsert_document(other, "/tmp/foreign.md", "doc-00.md", Some("md"), 10, 0)
+            .unwrap();
+        let (documents, _) = l1.list_documents_snapshot(cid, 100).unwrap();
+        assert_eq!(
+            documents.len(),
+            26,
+            "a sibling collection's rows must not leak in"
+        );
+    }
+
+    /// 快照形状钉（limits-audit review P2）：整个枚举 = 一次 SELECT——方法
+    /// 体内恰好一条 prepare（无分页循环、无 OFFSET）。多一页读取就多一个
+    /// 并发写窗口，「删一加一」成员漂移正是从页间窗口进来的。
+    #[test]
+    fn list_documents_snapshot_is_a_single_query_by_shape() {
+        let source = include_str!("l1.rs");
+        let start = source
+            .find("pub fn list_documents_snapshot")
+            .expect("the snapshot reader must exist");
+        let end = source[start..]
+            .find("pub fn document_in_collection")
+            .expect("the next public fn must exist");
+        let body = &source[start..start + end];
+        assert_eq!(
+            body.matches(".prepare(").count(),
+            1,
+            "the snapshot must be exactly one prepared query (a page loop re-opens the inter-page write window)"
+        );
+        assert!(
+            !body.contains("OFFSET"),
+            "the snapshot must carry no positional paging"
+        );
+    }
+
     #[test]
     fn multi_collection_retrieval_deduplicates_same_source_and_keeps_mount_order() {
         let l1 = mem();
@@ -1454,7 +1608,7 @@ mod tests {
             l1.ingest_import_item(&job_id, item_id, cid, &f, &AtomicBool::new(false)),
             ImportIngestOutcome::Completed
         ));
-        let docs = l1.list_documents(cid, 0).unwrap();
+        let docs = l1.list_documents(cid, 0, 0).unwrap();
         assert_eq!(docs.len(), 1);
         assert_eq!(docs[0].parse_status, "parsed");
         assert!(docs[0].n_chunks >= 1);
@@ -1652,7 +1806,11 @@ mod tests {
                 .hits
                 .is_empty()
         );
-        let document = l1.list_documents(collection_id, 0).unwrap().pop().unwrap();
+        let document = l1
+            .list_documents(collection_id, 0, 0)
+            .unwrap()
+            .pop()
+            .unwrap();
         assert_eq!(document.parse_status, "skipped");
         assert_eq!(document.n_chunks, 0);
         let _ = fs::remove_dir_all(dir);
@@ -1681,7 +1839,11 @@ mod tests {
             ),
             ImportIngestOutcome::Completed
         ));
-        let before = l1.list_documents(collection_id, 0).unwrap().pop().unwrap();
+        let before = l1
+            .list_documents(collection_id, 0, 0)
+            .unwrap()
+            .pop()
+            .unwrap();
 
         fs::write(&file, "取消后不能覆盖的全新内容").unwrap();
         let (jobs, job_id, item_id) = prepare_import(&l1, collection_id, &file);
@@ -1708,7 +1870,11 @@ mod tests {
             ImportIngestOutcome::Cancelled
         ));
 
-        let after = l1.list_documents(collection_id, 0).unwrap().pop().unwrap();
+        let after = l1
+            .list_documents(collection_id, 0, 0)
+            .unwrap()
+            .pop()
+            .unwrap();
         assert_eq!(after.id, before.id);
         assert_eq!(after.parse_status, before.parse_status);
         assert_eq!(after.n_chunks, before.n_chunks);

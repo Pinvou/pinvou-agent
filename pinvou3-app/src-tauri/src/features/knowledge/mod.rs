@@ -626,8 +626,10 @@ impl KnowledgeService {
                     let heartbeat = || {
                         let _ = imports.touch(&job_id);
                     };
-                    let files = expand_import_roots(&roots, &cancel, &heartbeat);
-                    imports.prepare_items(&job_id, &files)
+                    let (files, skipped_by_excluder) =
+                        expand_import_roots(&roots, &cancel, &heartbeat);
+                    imports.prepare_items(&job_id, &files)?;
+                    imports.set_skipped_by_excluder(&job_id, skipped_by_excluder)
                 });
                 if prepare_result.is_err() {
                     imports.interrupt(&job_id);
@@ -915,13 +917,18 @@ impl KnowledgeService {
 /// reload_embedder_if_import_needed`（导入线程持有服务句柄，补载必须经
 /// install_embedder 启动空闲巡检，自由函数直写 l1 槽会绕过巡检启动）。
 /// 剪枝遍历复用 `scanner::walk_pruned_with`（与全盘扫描同一排除语义）。
+/// 返回（幸存文件，被 Excluder 直接拒绝的文件数）：白名单按设计静默剪枝，
+/// 但显式导入把非白名单根（如源码树）剪空时，此前只有幸存数可见——拒绝
+/// 计数随任务状态一并披露（round-51 limits audit）。目录整株剪枝时其下
+/// 文件不可枚举，计数为下界；显式选中的单文件根绕过 Excluder（原行为）。
 fn expand_import_roots(
     roots: &[PathBuf],
     cancel: &AtomicBool,
     heartbeat: &dyn Fn(),
-) -> Vec<PathBuf> {
+) -> (Vec<PathBuf>, u64) {
     let ex = Excluder::default();
     let mut files = Vec::new();
+    let mut skipped_by_excluder: u64 = 0;
     // Round-37 review MAJOR: tick the job row while the walk runs. Nothing
     // else observable moves during the walk (items are only staged
     // afterwards), so a healthy walk used to be indistinguishable from a
@@ -946,7 +953,16 @@ fn expand_import_roots(
         }
         // 导入侧沿用「错误即跳过」：导入的目的是收录可读文件，单个不可读
         // 子树不否定其余条目（与全盘扫描的删除授权不同，那边必须否决）。
-        for entry in scanner::walk_pruned_with(root, &ex, || heartbeat()).flatten() {
+        for entry in scanner::walk_pruned_with(
+            root,
+            &ex,
+            || heartbeat(),
+            || {
+                skipped_by_excluder += 1;
+            },
+        )
+        .flatten()
+        {
             if cancel.load(Ordering::Relaxed) {
                 break;
             }
@@ -955,7 +971,10 @@ fn expand_import_roots(
             }
         }
     }
-    import_jobs::unique_existing_files(files)
+    (
+        import_jobs::unique_existing_files(files),
+        skipped_by_excluder,
+    )
 }
 
 /// Round-42 review: `resume_index`/`retry_index_item` launch an importer
@@ -1392,17 +1411,56 @@ pub fn kb_collection_add_sources(
 }
 
 /// 列出知识集文档（collectionId<=0 列出全部知识集，给「知识库内文件」表）。
+/// `offset` 为可选分页起点（缺省 0，旧前端不传即保持原行为）；GUI 展示表以
+/// 固定 limit=200、每页按返回条数递增 offset 翻页，避免大库整表一次性渲染。
 pub async fn kb_documents(
     state: State<'_, KnowledgeService>,
     collection_id: i64,
     limit: Option<usize>,
+    offset: Option<usize>,
 ) -> Result<Vec<Document>, String> {
     let l1 = state.l1().clone();
     spawn_db(move || {
-        l1.list_documents(collection_id, limit.unwrap_or(0))
+        l1.list_documents(collection_id, limit.unwrap_or(0), offset.unwrap_or(0))
             .map_err(|e| e.to_string())
     })
     .await
+}
+
+/// publish 全量枚举的返回：单查询快照的行集 + 截断标志。`capped=true` =
+/// 结果被安全帽截断、成员不完整，调用方必须如实拒绝发布，绝不按「完整」
+/// 准备上传队列。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KbPublishEnumeration {
+    pub documents: Vec<Document>,
+    pub capped: bool,
+}
+
+/// 缺省安全帽：与前端钉死的 audited 上界同值（100 页 × 200 行的旧口径
+/// 折算成一次性枚举的总行数上界）。仅兜底未传 `cap` 的调用方；生产前端
+/// 恒显式传入。
+const KB_PUBLISH_SNAPSHOT_DEFAULT_CAP: usize = 20_000;
+
+/// publish 准备专用：以**一次查询**读取整个集合的文档快照（limits-audit
+/// review P2）。此前的 publish 走逐页 `kb_documents` keyset 分页——每页独立
+/// 快照，页间「删一加一」会让队列保留已删源、混入或遗漏其替换行，却仍以
+/// 短页证明「枚举完整」。单查询快照在存储互斥保护下构成一致读，成员漂移
+/// 形态在构造上消失；`cap` 溢出经 `capped` 如实上报。展示表分页继续走
+/// [`kb_documents`]。
+pub async fn kb_documents_for_publish(
+    state: State<'_, KnowledgeService>,
+    collection_id: i64,
+    cap: Option<usize>,
+) -> Result<KbPublishEnumeration, String> {
+    let l1 = state.l1().clone();
+    let cap = cap.unwrap_or(KB_PUBLISH_SNAPSHOT_DEFAULT_CAP);
+    spawn_db(move || {
+        l1.list_documents_snapshot(collection_id, cap)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map(|(documents, capped)| KbPublishEnumeration { documents, capped })
 }
 pub async fn kb_remove_document(
     state: State<'_, KnowledgeService>,
@@ -2295,6 +2353,61 @@ mod tests {
             !collapsed.running,
             "the frozen zombie must be collapsed before the new job is created"
         );
+    }
+
+    /// Round-51 limits audit disclosure pin: the explicit-import walk counts
+    /// the files the exclusion rules reject directly, so a fully-pruned root
+    /// (a source tree under the documents/media allowlist) no longer stages
+    /// zero files with only the survivor count visible. A pruned DIRECTORY
+    /// cuts its subtree before enumeration, so the count is a lower bound —
+    /// this fixture uses flat files to keep it exact.
+    #[test]
+    fn expand_import_roots_counts_files_the_excluder_rejects() {
+        let root = std::env::temp_dir().join(format!(
+            "pinvou3-kb-excluder-count-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&root).expect("walk root");
+        std::fs::write(root.join("kept.md"), b"# kept").unwrap();
+        std::fs::write(root.join("kept.png"), b"png").unwrap();
+        std::fs::write(root.join("skipped.rs"), b"fn main() {}").unwrap();
+        std::fs::write(root.join("Makefile"), b"all:").unwrap();
+        std::fs::write(root.join(".env"), b"SECRET=1").unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let noop = || {};
+        let (files, skipped) = expand_import_roots(std::slice::from_ref(&root), &cancel, &noop);
+        assert_eq!(files.len(), 2, "only allowlisted files survive the walk");
+        assert_eq!(skipped, 3, "every directly rejected file is counted");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// r5 review: a root whose own basename an exclusion rule matches
+    /// enumerates NOTHING — before the depth-0 count, that shape staged zero
+    /// files AND reported zero skips, indistinguishable from a genuinely
+    /// empty folder on every surface (the skippedByExcluder disclosure and
+    /// the GUI import card both stay silent). The root itself now counts as
+    /// the one rejected entry.
+    #[test]
+    fn expand_import_roots_counts_a_name_excluded_root() {
+        let base = std::env::temp_dir().join(format!(
+            "pinvou3-kb-excluded-root-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let root = base.join("node_modules");
+        std::fs::create_dir_all(&root).expect("excluded walk root");
+        // A file inside proves the subtree was never walked: if the root
+        // were (wrongly) descended, this file would show up in `files`.
+        std::fs::write(root.join("index.js"), b"module.exports = 1;").unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let noop = || {};
+        let (files, skipped) = expand_import_roots(std::slice::from_ref(&root), &cancel, &noop);
+        assert_eq!(files.len(), 0, "a name-excluded root is not descended into");
+        assert_eq!(skipped, 1, "the excluded root itself is the counted entry");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// Round-44 review: the collapse parks the zombie's collection badge at
