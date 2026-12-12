@@ -1824,6 +1824,20 @@ const stagingMutations = [
   })],
   ["the staging manifest schema is outdated", () => writeNsisStaging({ schemaVersion: 2 })],
   ["the installer hooks reference drifted", () => writeNsisStaging({ configHooks: "target/release/other.nsh" })],
+  // Round 9: the manifest-side hooks reference is a separate leg from the
+  // config-side one above — removing only the manifest check (a `false`
+  // mutant at the `manifest.installerHooks` comparison) used to pass the
+  // whole suite silently.
+  ["the staging manifest's installer hooks reference drifted", () => writeNsisStaging({
+    manifestHooks: "target/release/other.nsh",
+  })],
+  // Round 9: the manifest's mapping inventory must exactly cover its file
+  // list — removing only that internal-consistency comparison (a mutant at
+  // the sameStringList(expectedFiles, mappedFiles) call) used to pass, and
+  // no other leg reads the mappings.
+  ["the staging manifest's mappings do not cover the staged file set", () => writeNsisStaging({
+    mappingFiles: ["runtime/node/node.exe"],
+  })],
   ["the staging config carries keys outside the ps1 shape", () => {
     const configPath = path.join(NSIS_TAURI_ROOT, "target", "release", "nsis-stage", "tauri.nsis-stage.conf.json");
     const config = JSON.parse(fs.readFileSync(configPath, "utf8"));
@@ -1860,6 +1874,29 @@ for (const [label, mutate, { needsSymlinkPrivilege = false } = {}] of stagingMut
     `the gate must refuse when ${label}`,
   );
 }
+
+// Round 9: the suffix match is case-insensitive by contract (the JSDoc
+// states it; win32 filenames are case-preserving), so an UPPER-case decoy
+// spelling must still ENGAGE the gate — and then be refused by the identity
+// loop, because the CLI would open that different file. Dropping the
+// toLowerCase used to pass the whole suite silently, letting an upper-case
+// decoy ride the legacy path.
+writeNsisStaging();
+const upperDecoyPath = path.join(NSIS_TAURI_ROOT, "target", "release", "nsis-stage", "TAURI.NSIS-STAGE.CONF.JSON");
+fs.writeFileSync(upperDecoyPath, JSON.stringify({ bundle: {} }));
+assert.throws(
+  () => usesValidatedNsisStaging(
+    ["bundle", "--bundles", "nsis", "--config", upperDecoyPath],
+    { tauriRoot: NSIS_TAURI_ROOT },
+  ),
+  /is not the\s+NSIS staging config/u,
+  "an upper-case suffix decoy must engage the gate and be refused by the identity loop",
+);
+assert.equal(
+  usesValidatedNsisStaging(stagingArgv, { tauriRoot: NSIS_TAURI_ROOT }),
+  true,
+  "the canonical staging must still pass after the decoy probes",
+);
 
 // The walk's own refusal messages are part of the pipeline's contract: the
 // symlink refusal is the only symlink refusal in the staging pipeline, and
