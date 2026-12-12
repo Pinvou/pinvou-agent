@@ -10,8 +10,9 @@ const { findBrowserExecutable } = require('./helpers/browser-executable.cjs');
 function loadPuppeteer() {
   try { return require('./helpers/puppeteer-fixture.cjs'); } catch { /* the helper already scanned the npx cache */ }
   // Same skip contract as every sibling smoke: line-start SKIP marker plus
-  // exit 2, consumed by scripts/run-frontend-smokes.mjs (a bare throw would
-  // exit 1 with a stack and fail the browser lane instead of skipping it).
+  // exit 2. run-user-journey-tests.sh skips on that pairing;
+  // run-frontend-smokes.mjs suppresses its retry on exit 2 and still reports
+  // the lane red, with the marker naming the cause.
   console.error('SKIP: puppeteer-core not found');
   process.exit(2);
 }
